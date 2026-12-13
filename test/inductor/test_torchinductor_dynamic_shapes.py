@@ -1619,6 +1619,18 @@ class TestInductorDynamic(DynamicShapesTestCase):
 
         f(torch.tensor([3], device=device))
 
+    def test_dynamic_size_one_stride(self, device):
+        def f(x):
+            return x.sin() + 1
+
+        cnt = CompileCounterWithBackend("inductor")
+        opt_f = torch.compile(f, backend=cnt, fullgraph=True)
+        base = torch.randn(64, device=device)
+        for stride in (4, 8, 0, 1, 48, 4):
+            x = base.as_strided((1, 64), (stride, 1))
+            self.assertEqual(opt_f(x), f(x))
+        self.assertEqual(cnt.frame_count, 2)
+
     @unittest.skipIf(
         IS_SM89,
         "Fails(with OOMS) on SM89, see https://github.com/pytorch/pytorch/issues/141915",

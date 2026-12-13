@@ -785,6 +785,40 @@ class RecompileTests(torch._dynamo.test_case.TestCase):
             self.assertEqual(f(xs, ys), (xs * 2, ys + 1))
         self.assertEqual(counter.frame_count, 3)
 
+    def test_dynamic_noncontiguous_stride_not_respecialized_to_one(self):
+        counter = torch._dynamo.testing.CompileCounter()
+
+        @torch.compile(backend=counter)
+        def f(x, y):
+            return x * 2, y + 1
+
+        def a():
+            return torch.zeros(2).as_strided((1, 1), (1, 2))
+
+        def b():
+            return torch.zeros(96).as_strided((1, 1), (48, 2))
+
+        for x, y in [(a, a), (b, a), (a, b), (b, b), (a, a), (b, a), (a, b)]:
+            xs, ys = x(), y()
+            self.assertEqual(f(xs, ys), (xs * 2, ys + 1))
+        self.assertEqual(counter.frame_count, 3)
+
+    @parametrize("size", [1, 3])
+    def test_dynamic_zero_stride(self, size):
+        def f(x):
+            if x.stride(0) == 0:
+                return x + 1
+            return x - 1
+
+        opt_f = torch.compile(f, backend="eager", fullgraph=True)
+        inputs = [
+            torch.randn(size, 4),
+            torch.randn(size, 8)[:, :4],
+            torch.randn(4).as_strided((size, 4), (0, 1)),
+        ]
+        for x in inputs:
+            self.assertEqual(opt_f(x), f(x))
+
     @patch.object(torch._dynamo.config, "recompile_limit", 2)
     def test_run_mode_after_cache_limit_hit(self):
         def f(x, n):
