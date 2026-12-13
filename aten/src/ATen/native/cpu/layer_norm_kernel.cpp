@@ -195,6 +195,44 @@ void LayerNormKernelImpl(
   });
 }
 
+// Keeps the per-thread dgamma/dbeta partial sums in opmath_t. Rounding them to
+// a reduced floating type after every row loses most of the sum.
+template <typename T, typename Op>
+void accumulate_row(
+    opmath_type<T>* acc,
+    const T* dy,
+    const T* x,
+    int64_t N,
+    const Op& op) {
+  if constexpr (is_reduced_floating_point_v<T>) {
+    using bVec = vec::Vectorized<T>;
+    using fVec = vec::Vectorized<float>;
+    int64_t d = 0;
+    for (; d < N - (N % bVec::size()); d += bVec::size()) {
+      auto [dy_fvec0, dy_fvec1] = convert_to_float<T>(bVec::loadu(dy + d));
+      auto [x_fvec0, x_fvec1] = convert_to_float<T>(bVec::loadu(x + d));
+      op(fVec::loadu(acc + d), dy_fvec0, x_fvec0).store(acc + d);
+      op(fVec::loadu(acc + d + fVec::size()), dy_fvec1, x_fvec1)
+          .store(acc + d + fVec::size());
+    }
+    const int64_t rem = N - d;
+    if (rem > 0) {
+      auto [dy_fvec0, dy_fvec1] = convert_to_float<T>(bVec::loadu(dy + d, rem));
+      auto [x_fvec0, x_fvec1] = convert_to_float<T>(bVec::loadu(x + d, rem));
+      if (rem > fVec::size()) {
+        const int64_t rem1 = rem - fVec::size();
+        op(fVec::loadu(acc + d), dy_fvec0, x_fvec0).store(acc + d);
+        op(fVec::loadu(acc + d + fVec::size(), rem1), dy_fvec1, x_fvec1)
+            .store(acc + d + fVec::size(), rem1);
+      } else {
+        op(fVec::loadu(acc + d, rem), dy_fvec0, x_fvec0).store(acc + d, rem);
+      }
+    }
+  } else {
+    vec::map3<T>(op, acc, acc, dy, x, N);
+  }
+}
+
 template <typename T, typename T2, typename opmath_t>
 void layer_norm_backward_frame(
     const T* dY_data,
@@ -203,8 +241,8 @@ void layer_norm_backward_frame(
     const T2* rstd_data,
     const T2* gamma_data,
     T* dX_data,
-    T* dgamma_buffer_ptr,
-    T* dbeta_buffer_ptr,
+    opmath_t* dgamma_buffer_ptr,
+    opmath_t* dbeta_buffer_ptr,
     // NOTE: the below @lint-ignore is only necessary because we compile
     // specializations of this function for c10::complex.
     // It's extremely likely that nobody actually takes layer norms of
@@ -230,27 +268,24 @@ void layer_norm_backward_frame(
     // for (const auto j : c10::irange(N)) {
     //   dgamma_data[j] += dY_ptr[j] * (a * X_ptr[j] + b);
     // }
-    vec::map3<T>(
-        [a, b](Vec dgamma, Vec dy, Vec x) {
-          return dgamma + dy * (Vec(a) * x + Vec(b));
-        },
-        dgamma_buffer_ptr,
+    accumulate_row<T>(
         dgamma_buffer_ptr,
         dY_ptr,
         X_ptr,
-        N);
+        N,
+        [a, b](Vec dgamma, Vec dy, Vec x) {
+          return dgamma + dy * (Vec(a) * x + Vec(b));
+        });
   }
   if (!dbeta_null) {
     // Scalar math:
     // for (const auto j : c10::irange(N)) {
     //   dbeta_data[j] += dY_ptr[j];
     // }
-    vec::map2<T>(
-        [](Vec dbeta, Vec dy) { return dbeta + dy; },
-        dbeta_buffer_ptr,
-        dbeta_buffer_ptr,
-        dY_ptr,
-        N);
+    accumulate_row<T>(
+        dbeta_buffer_ptr, dY_ptr, dY_ptr, N, [](Vec dbeta, Vec dy, Vec) {
+          return dbeta + dy;
+        });
   }
   if (!dX_null) {
     T* dX_ptr = dX_data + i * N;
@@ -326,9 +361,9 @@ void layer_norm_backward_frame(
     const float* rstd_data,
     const float* gamma_data,
     T* dX_data,
-    T* dgamma_buffer_ptr,
-    T* dbeta_buffer_ptr,
-    const float scale,
+    opmath_t* dgamma_buffer_ptr,
+    opmath_t* dbeta_buffer_ptr,
+    const opmath_t scale,
     const bool gamma_null,
     const bool dX_null,
     const bool dgamma_null,
@@ -346,27 +381,24 @@ void layer_norm_backward_frame(
     // for (const auto j : c10::irange(N)) {
     //   dgamma_data[j] += dY_ptr[j] * (a * X_ptr[j] + b);
     // }
-    vec::map3<T>(
-        [a, b](fVec dgamma, fVec dy, fVec x) {
-          return dgamma + dy * (fVec(a) * x + fVec(b));
-        },
-        dgamma_buffer_ptr,
+    accumulate_row<T>(
         dgamma_buffer_ptr,
         dY_ptr,
         X_ptr,
-        N);
+        N,
+        [a, b](fVec dgamma, fVec dy, fVec x) {
+          return dgamma + dy * (fVec(a) * x + fVec(b));
+        });
   }
   if (!dbeta_null) {
     // Scalar math:
     // for (const auto j : c10::irange(N)) {
     //   dbeta_data[j] += dY_ptr[j];
     // }
-    vec::map2<T>(
-        [](fVec dbeta, fVec dy) { return dbeta + dy; },
-        dbeta_buffer_ptr,
-        dbeta_buffer_ptr,
-        dY_ptr,
-        N);
+    accumulate_row<T>(
+        dbeta_buffer_ptr, dY_ptr, dY_ptr, N, [](fVec dbeta, fVec dy, fVec) {
+          return dbeta + dy;
+        });
   }
   if (!dX_null) {
     T* dX_ptr = dX_data + i * N;
@@ -552,12 +584,13 @@ void LayerNormBackwardKernelImplInternal(
   // cache.
   //
   int num_threads = at::get_num_threads();
-  Tensor buffer = at::empty({0}, X.options());
-  T* buffer_data = nullptr;
+  Tensor buffer = at::empty(
+      {0}, X.options().dtype(c10::CppTypeToScalarType<opmath_t>::value));
+  opmath_t* buffer_data = nullptr;
   if (!dgamma_null || !dbeta_null) {
     // zero the immediate buffer and skip zero dgamma and dbeta
     buffer.resize_({2, num_threads, N}).zero_();
-    buffer_data = buffer.template data_ptr<T>();
+    buffer_data = buffer.template data_ptr<opmath_t>();
   }
 
   // First path of dgamma/dbeta and dX
@@ -569,8 +602,8 @@ void LayerNormBackwardKernelImplInternal(
         num_threads,
         ", got thread id ",
         tid);
-    T* dgamma_buffer_ptr = dgamma_null ? nullptr : buffer_data + tid * N;
-    T* dbeta_buffer_ptr =
+    opmath_t* dgamma_buffer_ptr = dgamma_null ? nullptr : buffer_data + tid * N;
+    opmath_t* dbeta_buffer_ptr =
         dbeta_null ? nullptr : buffer_data + num_threads * N + tid * N;
     for (const auto i : c10::irange(start, end)) {
       layer_norm_backward_frame<T, T2, opmath_t>(dY_data, X_data, mean_data, rstd_data, gamma_data, dX_data, dgamma_buffer_ptr, dbeta_buffer_ptr, scale, gamma_null, dX_null, dgamma_null, dbeta_null, N, i);
