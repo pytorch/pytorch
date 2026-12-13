@@ -540,7 +540,7 @@ class TestRefs(TestCase):
         expect = torch.linspace(2, 10 + 5j, steps=5, device=device)
         self.assertEqual(actual, expect)
 
-    @parametrize("dst_shape,src_shape", [((6,), (1,)), ((2, 3), (3,)), ((2, 3), (2, 1)), ((2, 3), ())])
+    @parametrize("dst_shape,src_shape", [((6,), (1,)), ((2, 3), (3,)), ((2, 3), (2, 1)), ((2, 3), ()), ((0, 3), (1, 3))])
     def test_copy_broadcast_refs_mode(self, device, dst_shape, src_shape):
         from torch._prims.context import TorchRefsMode
 
@@ -551,25 +551,26 @@ class TestRefs(TestCase):
             actual.copy_(src)
         self.assertEqual(actual, expect)
 
-    @parametrize("dst_shape,src_shape", [((2, 3), (3, 2)), ((6,), (2, 3)), ((3,), (2, 3))])
+    @parametrize("dst_shape,src_shape", [((2, 3), (3, 2)), ((6,), (2, 3)), ((3,), (2, 3)), ((1, 3), (0, 3))])
     def test_copy_to_meta_not_broadcastable(self, device, dst_shape, src_shape):
         dst = torch.empty(dst_shape, device="meta")
         src = torch.empty(src_shape, device="meta")
         with self.assertRaisesRegex(RuntimeError, "not broadcastable"):
             torch.ops.prims.copy_to(dst, src)
 
-    @parametrize("src_shape", [(1,), (3,)])
-    def test_copy_to_unbacked_dst(self, device, src_shape):
+    def test_copy_to_unbacked(self, device):
         from torch.fx.experimental.proxy_tensor import make_fx
 
-        def f(mask, src):
-            dst = torch.zeros(mask.nonzero().shape[0], device=device)
-            return torch.ops.prims.copy_to(dst, src)
+        def f(dst_mask, src_mask):
+            dst = torch.zeros(dst_mask.nonzero().shape[0], device=device)
+            return torch.ops.prims.copy_to(dst, src_mask.nonzero()[:, 0].float())
 
-        mask = torch.tensor([1, 0, 1, 1], device=device)
-        src = torch.randn(src_shape, device=device)
-        gm = make_fx(f, tracing_mode="symbolic")(mask, src)
-        self.assertEqual(gm(mask, src), torch.zeros(3, device=device).copy_(src))
+        t = partial(torch.tensor, device=device)
+        gm = make_fx(f, tracing_mode="symbolic")(t([1, 1, 1]), t([1, 1, 1]))
+        self.assertEqual(gm(t([1, 1, 1]), t([0, 1, 0])), torch.ones(3, device=device))
+        self.assertEqual(gm(t([1, 1, 1]), t([1, 1, 1])), torch.arange(3.0, device=device))
+        with self.assertRaisesRegex(RuntimeError, "not broadcastable"):
+            gm(t([1, 1, 1]), t([1, 1, 0]))
 
     # From https://github.com/pytorch/pytorch/issues/109558
     def test_infinite_loop_from_py_dispatcher(self, device):
