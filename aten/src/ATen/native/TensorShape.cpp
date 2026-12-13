@@ -34,6 +34,7 @@
 #include <c10/util/SmallVector.h>
 #include <c10/util/accumulate.h>
 #include <c10/util/irange.h>
+#include <c10/util/safe_numerics.h>
 #include <optional>
 
 #ifndef AT_PER_OPERATOR_HEADERS
@@ -1885,9 +1886,13 @@ Tensor repeat(const Tensor& self, IntArrayRef repeats) {
       padded_size.end(), self.sizes().begin(), self.sizes().end());
   DimVector target_size(repeats.size());
   bool zero_tensor = false;
+  bool has_negative_repeat = false;
   for (const auto idx : c10::irange(repeats.size())) {
     if (repeats[idx] == 0) {
       zero_tensor = true;
+    }
+    if (repeats[idx] < 0) {
+      has_negative_repeat = true;
     }
 
     int64_t dim_size;
@@ -1903,13 +1908,16 @@ Tensor repeat(const Tensor& self, IntArrayRef repeats) {
     target_size[idx] = dim_size;
   }
 
-  uint64_t numel;
-  TORCH_CHECK_VALUE(
-      !c10::safe_multiplies_u64(target_size, &numel) &&
-          numel <= static_cast<uint64_t>(std::numeric_limits<int64_t>::max()),
-      "repeat: the number of elements in the resulting tensor (",
-      numel,
-      ") has too many elements.");
+  if (!has_negative_repeat) {
+    uint64_t numel;
+    bool overflowed = c10::safe_multiplies_u64(target_size, &numel);
+    TORCH_CHECK_VALUE(
+        !overflowed && numel &&
+            numel <= static_cast<uint64_t>(std::numeric_limits<int64_t>::max()),
+        "repeat: the resulting output tensor (",
+        target_size,
+        ") has too many elements.");
+  };
 
   Tensor xtensor = self.expand(padded_size);
 
