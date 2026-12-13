@@ -14,6 +14,7 @@ import torch._dynamo.testing
 from torch._dynamo.variables.optimizer import OptimizerVariable
 from torch.nn import Parameter
 from torch.testing._internal.common_utils import HardwareClassification
+from torch.utils._pytree import tree_leaves
 
 
 class MyOptimizer(torch.optim.Optimizer):
@@ -186,90 +187,91 @@ class End2EndTests(torch._dynamo.test_case.TestCase):
                     f"{device_type} should NOT be capturable",
                 )
 
+    _DOUBLE_PRECISION_OPT_CONFIGS = (
+        (torch.optim.Adam, {"lr": 1e-3}),
+        (torch.optim.AdamW, {"lr": 1e-3}),
+        (torch.optim.NAdam, {"lr": 2e-3}),
+        (torch.optim.RAdam, {"lr": 1e-3}),
+        (torch.optim.Adamax, {"lr": 2e-3}),
+        (torch.optim.Adagrad, {"lr": 1e-2, "lr_decay": 1e-2}),
+    )
+
+    @staticmethod
+    def _make_init_and_grads(dtype, num_steps):
+        if dtype.is_complex:
+            init_p = torch.randn(8, dtype=torch.float64) + 1j * torch.randn(
+                8, dtype=torch.float64
+            )
+            grads = [
+                torch.randn(8, dtype=torch.float64)
+                + 1j * torch.randn(8, dtype=torch.float64)
+                for _ in range(num_steps)
+            ]
+        else:
+            init_p = torch.randn(8, dtype=dtype)
+            grads = [torch.randn(8, dtype=dtype) for _ in range(num_steps)]
+        return init_p, grads
+
+    @staticmethod
+    def _run_eager_and_compiled(params_e, opt_e, params_c, opt_c, grad_steps):
+        torch._dynamo.reset()
+        compiled_step = torch.compile(opt_c.step, backend="aot_eager")
+        for grads in grad_steps:
+            for p, g in zip(params_e, grads):
+                p.grad = g.clone()
+            opt_e.step()
+            for p, g in zip(params_c, grads):
+                p.grad = g.clone()
+            compiled_step()
+
     def test_compiled_optimizer_float64_step_precision(self):
         # Regression test for https://github.com/pytorch/pytorch/issues/204992
         # Step-derived constants must retain float64 precision when compiling
         # optimizers over float64/complex128 params under float32 default dtype.
         self.assertEqual(torch.get_default_dtype(), torch.float32)
 
-        opt_configs = [
-            (torch.optim.Adam, {"lr": 1e-3}),
-            (torch.optim.AdamW, {"lr": 1e-3}),
-            (torch.optim.NAdam, {"lr": 2e-3}),
-            (torch.optim.RAdam, {"lr": 1e-3}),
-            (torch.optim.Adamax, {"lr": 2e-3}),
-            (torch.optim.Adagrad, {"lr": 1e-2, "lr_decay": 1e-2}),
-            (torch.optim.ASGD, {"lr": 1e-2, "t0": 3.0}),
-        ]
+        # ASGD only has a scalar-constant path in _single_tensor_asgd (foreach=False).
+        cases = [
+            (opt_cls, kwargs, foreach)
+            for foreach in (False, True)
+            for opt_cls, kwargs in self._DOUBLE_PRECISION_OPT_CONFIGS
+        ] + [(torch.optim.ASGD, {"lr": 1e-2, "t0": 3.0}, False)]
 
         # Run 6 steps so RAdam exercises both unrectified (rho_t <= 5) and
         # rectified (rho_t > 5) branches.
         num_steps = 6
         for dtype in (torch.float64, torch.complex128):
-            for foreach in (False, True):
-                for opt_cls, kwargs in opt_configs:
-                    with self.subTest(
-                        opt=opt_cls.__name__, dtype=dtype, foreach=foreach
-                    ):
-                        torch.manual_seed(0)
-                        if dtype.is_complex:
-                            init_p = torch.randn(
-                                8, dtype=torch.float64
-                            ) + 1j * torch.randn(8, dtype=torch.float64)
-                            grads = [
-                                torch.randn(8, dtype=torch.float64)
-                                + 1j * torch.randn(8, dtype=torch.float64)
-                                for _ in range(num_steps)
-                            ]
-                        else:
-                            init_p = torch.randn(8, dtype=dtype)
-                            grads = [
-                                torch.randn(8, dtype=dtype) for _ in range(num_steps)
-                            ]
+            for opt_cls, kwargs, foreach in cases:
+                with self.subTest(opt=opt_cls.__name__, dtype=dtype, foreach=foreach):
+                    torch.manual_seed(0)
+                    init_p, grads = self._make_init_and_grads(dtype, num_steps)
 
-                        p_eager = Parameter(init_p.clone())
-                        p_comp = Parameter(init_p.clone())
-                        opt_eager = opt_cls([p_eager], foreach=foreach, **kwargs)
-                        opt_comp = opt_cls([p_comp], foreach=foreach, **kwargs)
+                    p_eager = Parameter(init_p.clone())
+                    p_comp = Parameter(init_p.clone())
+                    opt_eager = opt_cls([p_eager], foreach=foreach, **kwargs)
+                    opt_comp = opt_cls([p_comp], foreach=foreach, **kwargs)
 
-                        torch._dynamo.reset()
-                        compiled_step = torch.compile(
-                            opt_comp.step, backend="aot_eager"
-                        )
-                        for g in grads:
-                            p_eager.grad = g.clone()
-                            opt_eager.step()
-                            p_comp.grad = g.clone()
-                            compiled_step()
+                    self._run_eager_and_compiled(
+                        [p_eager], opt_eager, [p_comp], opt_comp, [(g,) for g in grads]
+                    )
 
-                        torch.testing.assert_close(p_comp, p_eager, atol=0, rtol=1e-12)
-                        self.assertEqual(
-                            opt_comp.state[p_comp]["step"].dtype, torch.float32
-                        )
+                    torch.testing.assert_close(p_comp, p_eager, atol=0, rtol=1e-12)
+                    self.assertEqual(
+                        opt_comp.state[p_comp]["step"].dtype, torch.float32
+                    )
 
     def test_compiled_optimizer_float64_mixed_dtype_and_checkpoint(self):
         self.assertEqual(torch.get_default_dtype(), torch.float32)
 
-        opt_configs = [
-            (torch.optim.Adam, {"lr": 1e-3}),
-            (torch.optim.AdamW, {"lr": 1e-3}),
-            (torch.optim.NAdam, {"lr": 2e-3}),
-            (torch.optim.RAdam, {"lr": 1e-3}),
-            (torch.optim.Adamax, {"lr": 2e-3}),
-            (torch.optim.Adagrad, {"lr": 1e-2, "lr_decay": 1e-2}),
-        ]
-
         # 1. Mixed float32 + float64 params in the same param group
         for foreach in (False, True):
-            for opt_cls, kwargs in opt_configs:
+            for opt_cls, kwargs in self._DOUBLE_PRECISION_OPT_CONFIGS:
                 with self.subTest(
                     case="mixed_dtype", opt=opt_cls.__name__, foreach=foreach
                 ):
                     torch.manual_seed(1)
-                    p32_init = torch.randn(8, dtype=torch.float32)
-                    p64_init = torch.randn(8, dtype=torch.float64)
-                    g32s = [torch.randn(8, dtype=torch.float32) for _ in range(6)]
-                    g64s = [torch.randn(8, dtype=torch.float64) for _ in range(6)]
+                    p32_init, g32s = self._make_init_and_grads(torch.float32, 6)
+                    p64_init, g64s = self._make_init_and_grads(torch.float64, 6)
 
                     p32_e, p64_e = (
                         Parameter(p32_init.clone()),
@@ -282,23 +284,22 @@ class End2EndTests(torch._dynamo.test_case.TestCase):
                     opt_e = opt_cls([p32_e, p64_e], foreach=foreach, **kwargs)
                     opt_c = opt_cls([p32_c, p64_c], foreach=foreach, **kwargs)
 
-                    torch._dynamo.reset()
-                    compiled_step = torch.compile(opt_c.step, backend="aot_eager")
-                    for g32, g64 in zip(g32s, g64s):
-                        p32_e.grad, p64_e.grad = g32.clone(), g64.clone()
-                        opt_e.step()
-                        p32_c.grad, p64_c.grad = g32.clone(), g64.clone()
-                        compiled_step()
+                    self._run_eager_and_compiled(
+                        [p32_e, p64_e],
+                        opt_e,
+                        [p32_c, p64_c],
+                        opt_c,
+                        list(zip(g32s, g64s)),
+                    )
 
                     torch.testing.assert_close(p64_c, p64_e, atol=0, rtol=1e-12)
                     torch.testing.assert_close(p32_c, p32_e, atol=1e-6, rtol=1e-6)
 
         # 2. Loading a checkpoint with float32 step state before compiling
-        for opt_cls, kwargs in opt_configs:
+        for opt_cls, kwargs in self._DOUBLE_PRECISION_OPT_CONFIGS:
             with self.subTest(case="checkpoint", opt=opt_cls.__name__):
                 torch.manual_seed(2)
-                init_p = torch.randn(8, dtype=torch.float64)
-                grads = [torch.randn(8, dtype=torch.float64) for _ in range(6)]
+                init_p, grads = self._make_init_and_grads(torch.float64, 6)
 
                 p_init = Parameter(init_p.clone())
                 opt_init = opt_cls([p_init], **kwargs)
@@ -315,57 +316,218 @@ class End2EndTests(torch._dynamo.test_case.TestCase):
                 opt_e.load_state_dict(deepcopy(sd))
                 opt_c.load_state_dict(deepcopy(sd))
 
-                torch._dynamo.reset()
-                compiled_step = torch.compile(opt_c.step, backend="aot_eager")
-                for g in grads[2:]:
-                    p_e.grad = g.clone()
-                    opt_e.step()
-                    p_c.grad = g.clone()
-                    compiled_step()
+                self._run_eager_and_compiled(
+                    [p_e], opt_e, [p_c], opt_c, [(g,) for g in grads[2:]]
+                )
 
                 torch.testing.assert_close(p_c, p_e, atol=0, rtol=1e-12)
+
+    def test_compiled_functional_optimizer_non_capturable_float64(self):
+        # Compiling functional APIs directly with capturable=False exercises the
+        # _get_value() non-capturable paths that OptimizerVariable otherwise
+        # redirects to capturable=True.
+        self.assertEqual(torch.get_default_dtype(), torch.float32)
+        F = torch.optim._functional
+
+        def make_cases():
+            return [
+                (
+                    "adam",
+                    lambda p, g, s, fe: F.adam(
+                        [p],
+                        [g],
+                        [s["exp_avg"]],
+                        [s["exp_avg_sq"]],
+                        [],
+                        [s["step"]],
+                        amsgrad=False,
+                        beta1=0.9,
+                        beta2=0.999,
+                        lr=1e-3,
+                        weight_decay=0.0,
+                        eps=1e-8,
+                        maximize=False,
+                        foreach=fe,
+                        capturable=False,
+                        differentiable=False,
+                        fused=False,
+                    ),
+                    lambda p: {
+                        "exp_avg": torch.zeros_like(p),
+                        "exp_avg_sq": torch.zeros_like(p),
+                        "step": torch.tensor(0.0, dtype=torch.float32),
+                    },
+                    (False, True),
+                ),
+                (
+                    "nadam",
+                    lambda p, g, s, fe: F.nadam(
+                        [p],
+                        [g],
+                        [s["exp_avg"]],
+                        [s["exp_avg_sq"]],
+                        [s["mu_product"]],
+                        [s["step"]],
+                        beta1=0.9,
+                        beta2=0.999,
+                        lr=2e-3,
+                        weight_decay=0.0,
+                        momentum_decay=4e-3,
+                        eps=1e-8,
+                        foreach=fe,
+                        capturable=False,
+                        differentiable=False,
+                    ),
+                    lambda p: {
+                        "exp_avg": torch.zeros_like(p),
+                        "exp_avg_sq": torch.zeros_like(p),
+                        "mu_product": torch.tensor(1.0, dtype=torch.float32),
+                        "step": torch.tensor(0.0, dtype=torch.float32),
+                    },
+                    (False, True),
+                ),
+                (
+                    "radam",
+                    lambda p, g, s, fe: F.radam(
+                        [p],
+                        [g],
+                        [s["exp_avg"]],
+                        [s["exp_avg_sq"]],
+                        [s["step"]],
+                        beta1=0.9,
+                        beta2=0.999,
+                        lr=1e-3,
+                        weight_decay=0.0,
+                        eps=1e-8,
+                        foreach=fe,
+                        capturable=False,
+                        differentiable=False,
+                    ),
+                    lambda p: {
+                        "exp_avg": torch.zeros_like(p),
+                        "exp_avg_sq": torch.zeros_like(p),
+                        "step": torch.tensor(0.0, dtype=torch.float32),
+                    },
+                    (False, True),
+                ),
+                (
+                    "adamax",
+                    lambda p, g, s, fe: F.adamax(
+                        [p],
+                        [g],
+                        [s["exp_avg"]],
+                        [s["exp_inf"]],
+                        [s["step"]],
+                        eps=1e-8,
+                        beta1=0.9,
+                        beta2=0.999,
+                        lr=2e-3,
+                        weight_decay=0.0,
+                        foreach=fe,
+                        capturable=False,
+                        differentiable=False,
+                    ),
+                    lambda p: {
+                        "exp_avg": torch.zeros_like(p),
+                        "exp_inf": torch.zeros_like(p),
+                        "step": torch.tensor(0.0, dtype=torch.float32),
+                    },
+                    # _multi_tensor_adamax non-capturable does not stack step_size for compile.
+                    (False,),
+                ),
+                (
+                    "asgd",
+                    lambda p, g, s, fe: F.asgd(
+                        [p],
+                        [g],
+                        [s["ax"]],
+                        [s["mu"]],
+                        [s["eta"]],
+                        [s["step"]],
+                        lambd=1e-4,
+                        lr=1e-2,
+                        t0=3.0,
+                        alpha=0.75,
+                        weight_decay=0.0,
+                        foreach=fe,
+                        capturable=False,
+                        differentiable=False,
+                    ),
+                    lambda p: {
+                        "ax": torch.zeros_like(p),
+                        "mu": torch.tensor(1.0, dtype=torch.float32),
+                        "eta": torch.tensor(1e-2, dtype=torch.float32),
+                        "step": torch.tensor(0.0, dtype=torch.float32),
+                    },
+                    (False,),
+                ),
+            ]
+
+        for name, step_fn, make_state, foreach_opts in make_cases():
+            for foreach in foreach_opts:
+                with self.subTest(fn=name, foreach=foreach):
+                    torch.manual_seed(3)
+                    init_p, grads = self._make_init_and_grads(torch.float64, 6)
+                    p_e, p_c = init_p.clone(), init_p.clone()
+                    state_e, state_c = make_state(p_e), make_state(p_c)
+
+                    # Foreach non-capturable passes stacked CPU scalar tensors to
+                    # _foreach_addcdiv_, which requires eager backend under Dynamo.
+                    backend = "eager" if foreach else "aot_eager"
+                    torch._dynamo.reset()
+
+                    def fn(p, g, s):
+                        step_fn(p, g, s, foreach)
+
+                    compiled_fn = torch.compile(fn, backend=backend)
+                    for g in grads:
+                        fn(p_e, g, state_e)
+                        compiled_fn(p_c, g, state_c)
+
+                    torch.testing.assert_close(p_c, p_e, atol=0, rtol=1e-12)
 
     def test_compiled_optimizer_float32_no_float64_upcast(self):
         self.assertEqual(torch.get_default_dtype(), torch.float32)
 
-        for opt_cls in (
-            torch.optim.Adam,
-            torch.optim.AdamW,
-            torch.optim.NAdam,
-            torch.optim.RAdam,
-            torch.optim.Adamax,
-            torch.optim.Adagrad,
-            torch.optim.ASGD,
-        ):
-            for foreach in (False, True):
-                with self.subTest(opt=opt_cls.__name__, foreach=foreach):
-                    p = Parameter(torch.randn(8, dtype=torch.float32))
-                    opt = opt_cls([p], foreach=foreach)
-                    p.grad = torch.randn(8, dtype=torch.float32)
-                    opt.step()
+        cases = [
+            (opt_cls, foreach)
+            for foreach in (False, True)
+            for opt_cls, _ in self._DOUBLE_PRECISION_OPT_CONFIGS
+        ] + [(torch.optim.ASGD, False)]
 
-                    found_f64 = []
+        for opt_cls, foreach in cases:
+            with self.subTest(opt=opt_cls.__name__, foreach=foreach):
+                p = Parameter(torch.randn(8, dtype=torch.float32))
+                opt = opt_cls([p], foreach=foreach)
+                p.grad = torch.randn(8, dtype=torch.float32)
+                opt.step()
 
-                    def check_backend(gm, example_inputs):
-                        for node in gm.graph.nodes:
+                found_f64 = []
+                backend_calls = 0
+
+                def check_backend(gm, example_inputs):
+                    nonlocal backend_calls
+                    backend_calls += 1
+                    for node in gm.graph.nodes:
+                        if any(
+                            leaf is torch.float64
+                            for leaf in tree_leaves((node.args, node.kwargs))
+                        ):
+                            found_f64.append(str(node))
+                        for leaf in tree_leaves(node.meta.get("example_value")):
                             if (
-                                torch.float64 in node.args
-                                or torch.float64 in node.kwargs.values()
+                                isinstance(leaf, torch.Tensor)
+                                and leaf.dtype == torch.float64
                             ):
                                 found_f64.append(str(node))
-                            val = node.meta.get("example_value")
-                            if (
-                                isinstance(val, torch.Tensor)
-                                and val.dtype == torch.float64
-                            ):
-                                found_f64.append(str(node))
-                        return gm.forward
+                    return gm.forward
 
-                    torch._dynamo.reset()
-                    compiled_step = torch.compile(opt.step, backend=check_backend)
-                    p.grad = torch.randn(8, dtype=torch.float32)
-                    compiled_step()
-                    self.assertEqual(found_f64, [])
+                torch._dynamo.reset()
+                compiled_step = torch.compile(opt.step, backend=check_backend)
+                p.grad = torch.randn(8, dtype=torch.float32)
+                compiled_step()
+                self.assertGreater(backend_calls, 0)
+                self.assertEqual(found_f64, [])
 
 
 if __name__ == "__main__":

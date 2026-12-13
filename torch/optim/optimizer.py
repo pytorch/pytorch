@@ -134,10 +134,7 @@ def _maybe_upcast_scalars(
 ) -> list[torch.Tensor]:
     if any(p.dtype in (torch.float64, torch.complex128) for p in params):
         return [
-            x.to(torch.float64)
-            if p.dtype in (torch.float64, torch.complex128) and x.dtype != torch.float64
-            else x
-            for x, p in zip(xs, params, strict=True)
+            _maybe_upcast_scalar(x, p.dtype) for x, p in zip(xs, params, strict=True)
         ]
     return xs
 

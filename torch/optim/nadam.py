@@ -546,8 +546,6 @@ def _multi_tensor_nadam(
                 grouped_mu_products,
                 [
                     m.to(mp.dtype)
-                    if isinstance(m, Tensor) and m.dtype != mp.dtype
-                    else m
                     for m, mp in zip(mus, grouped_mu_products, strict=True)
                 ],
             )
@@ -603,27 +601,15 @@ def _multi_tensor_nadam(
             ]
             step_size_grads = _stack_if_compiling(
                 [
-                    (
-                        _maybe_upcast_scalar(lr_val, p.dtype)
-                        * (1.0 - mu)
-                        / (1.0 - mu_product)
-                    )
-                    * -1
-                    for mu_product, mu, p in zip(
-                        mu_products_val, mus, grouped_params, strict=True
-                    )
+                    (lr_val * (1.0 - mu) / (1.0 - mu_product)) * -1
+                    for mu_product, mu in zip(mu_products_val, mus, strict=True)
                 ]
             )
             step_size_expavg = _stack_if_compiling(
                 [
-                    (
-                        _maybe_upcast_scalar(lr_val, p.dtype)
-                        * mu_next
-                        / (1.0 - mu_product * mu_next)
-                    )
-                    * -1
-                    for mu_product, mu_next, p in zip(
-                        mu_products_val, mu_nexts, grouped_params, strict=True
+                    (lr_val * mu_next / (1.0 - mu_product * mu_next)) * -1
+                    for mu_product, mu_next in zip(
+                        mu_products_val, mu_nexts, strict=True
                     )
                 ]
             )

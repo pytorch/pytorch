@@ -422,11 +422,7 @@ def _multi_tensor_adamax(
                 1 - beta1 ** _maybe_upcast_scalar(_get_value(step), p.dtype)
                 for step, p in zip(grouped_state_steps, grouped_params, strict=True)
             ]
-            lr_val = _get_value(lr)
-            step_size = [
-                (_maybe_upcast_scalar(lr_val, p.dtype) / bc) * -1
-                for bc, p in zip(bias_corrections, grouped_params, strict=True)
-            ]
+            step_size = [(_get_value(lr) / bc) * -1 for bc in bias_corrections]
             torch._foreach_addcdiv_(  # type: ignore[arg-type]
                 grouped_params, grouped_exp_avgs, grouped_exp_infs, step_size
             )
