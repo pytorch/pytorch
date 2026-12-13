@@ -14,7 +14,7 @@ from torch._subclasses.fake_tensor import maybe_get_fake_constant
 from .. import variables
 from ..exc import raise_observed_exception
 from ..utils import guard_if_dyn, specialize_symnode
-from .base import VariableTracker
+from .base import NO_SUCH_SUBOBJ, VariableTracker
 
 
 if TYPE_CHECKING:
@@ -123,13 +123,23 @@ class HashableTracker:
         # For unhashable types, tp_hash_impl raises ObservedTypeError.
         from torch._dynamo.symbolic_convert import InstructionTranslator
 
-        from .object_protocol import generic_hash_impl
+        from .object_protocol import generic_hash_impl, guard_no_aliasing
 
         tx = InstructionTranslator.current_tx()
         # is_fake marks an identity-based hash (e.g. id(fake_tensor)); such VTs
         # have no python-constant value, so their key equality is identity.
         self._hash, self._hash_is_identity = generic_hash_impl(tx, vt)
         self.vt = vt
+
+        # The hash of an input that uses object.__hash__ is its identity, so
+        # which keys of a dict or set match depends on which inputs alias.
+        value = vt.get_real_python_backed_value()
+        if (
+            not self._hash_is_identity
+            and value is not NO_SUCH_SUBOBJ
+            and type(value).__hash__ is object.__hash__
+        ):
+            guard_no_aliasing(tx, vt)
 
     @classmethod
     def _maybe_constant_torch_size(cls, vt: VariableTracker) -> object:

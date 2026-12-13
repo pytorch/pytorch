@@ -2159,7 +2159,11 @@ class VariableTracker(metaclass=VariableTrackerMeta):
         """
         from .builder import SourcelessBuilder
         from .constant import ConstantVariable
-        from .object_protocol import is_richcompare_not_implemented, vt_identity_compare
+        from .object_protocol import (
+            guard_no_aliasing,
+            is_richcompare_not_implemented,
+            vt_identity_compare,
+        )
 
         value = self.get_real_python_backed_value()
         if value is NO_SUCH_SUBOBJ and self.source:
@@ -2186,6 +2190,8 @@ class VariableTracker(metaclass=VariableTrackerMeta):
             identity = vt_identity_compare(self, other)
             if identity is not None and identity.as_python_constant():
                 return ConstantVariable.create(True)
+            if identity is not None:
+                guard_no_aliasing(tx, self, other)
             return ConstantVariable.create(NotImplemented)
         if op == "__ne__":
             # __ne__ delegates to Py_TYPE(self)->tp_richcompare(Py_EQ) and

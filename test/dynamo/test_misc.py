@@ -209,6 +209,13 @@ def compare_deleted_cell(x):
     return x + (1 if ca < cb else 0)
 
 
+class _IdentityEqKey:
+    pass
+
+
+_IDENTITY_EQ_GLOBAL_KEY = _IdentityEqKey()
+
+
 class UserDefineSetAttr:
     setup = False
 
@@ -3261,6 +3268,131 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
         self.assertEqual(opt_fn2({"a": v1, "b": v2}), 302)
         self.assertEqual(cnts.frame_count, 1)
         self.assertEqual(cnts.op_count, 4)
+
+    @parametrize(
+        "op",
+        [
+            "eq",
+            "ne",
+            "operator_eq",
+            "dunder_eq",
+            "in_list",
+            "in_tuple",
+            "in_dict",
+            "not_in_dict",
+            "in_set",
+            "dict_get",
+            "set_len",
+        ],
+    )
+    def test_identity_eq_guards_aliasing(self, op):
+        # https://github.com/pytorch/pytorch/issues/205158
+        # _IdentityEqKey has no __eq__ or __hash__, so all of these fold from
+        # object identity and must not reuse the answer for other objects.
+        cond = {
+            "eq": lambda p, q: p == q,
+            "ne": lambda p, q: p != q,
+            "operator_eq": lambda p, q: operator.eq(p, q),
+            "dunder_eq": lambda p, q: p.__eq__(q) is True,
+            "in_list": lambda p, q: p in [q],
+            "in_tuple": lambda p, q: p in (q,),
+            "in_dict": lambda p, q: p in {q: 1},
+            "not_in_dict": lambda p, q: p not in {q: 1},
+            "in_set": lambda p, q: p in {q},
+            "dict_get": lambda p, q: {q: 1}.get(p) is not None,
+            "set_len": lambda p, q: len({p, q}) == 1,
+        }[op]
+
+        def fn(x, p, q):
+            return x + 1 if cond(p, q) else x - 1
+
+        a, b = _IdentityEqKey(), _IdentityEqKey()
+        x = torch.ones(2)
+        cnt = torch._dynamo.testing.CompileCounter()
+        opt_fn = torch.compile(fn, backend=cnt, fullgraph=True)
+        for p, q in [(a, b), (a, a), (b, b), (b, a), (a, b)]:
+            self.assertEqual(opt_fn(x, p, q), fn(x, p, q))
+        # One entry for distinct objects and one for aliased ones.
+        self.assertEqual(cnt.frame_count, 2)
+
+    def test_identity_eq_new_objects_do_not_recompile(self):
+        def fn(x, p, q):
+            return x + 1 if p == q else x - 1
+
+        x = torch.ones(2)
+        cnt = torch._dynamo.testing.CompileCounter()
+        opt_fn = torch.compile(fn, backend=cnt, fullgraph=True)
+        for _ in range(10):
+            p, q = _IdentityEqKey(), _IdentityEqKey()
+            self.assertEqual(opt_fn(x, p, q), fn(x, p, q))
+        self.assertEqual(cnt.frame_count, 1)
+
+    def test_identity_eq_guards_aliasing_with_global(self):
+        def fn(x, p):
+            return x + 1 if p == _IDENTITY_EQ_GLOBAL_KEY else x - 1
+
+        a = _IdentityEqKey()
+        x = torch.ones(2)
+        for order in ([a, _IDENTITY_EQ_GLOBAL_KEY], [_IDENTITY_EQ_GLOBAL_KEY, a]):
+            torch._dynamo.reset()
+            cnt = torch._dynamo.testing.CompileCounter()
+            opt_fn = torch.compile(fn, backend=cnt, fullgraph=True)
+            for p in order * 2:
+                self.assertEqual(opt_fn(x, p), fn(x, p))
+            self.assertEqual(cnt.frame_count, 2)
+
+    def test_identity_eq_through_attributes(self):
+        class Holder:
+            def __init__(self, left, right):
+                self.left = left
+                self.right = right
+
+        def fn(x, h):
+            return x + 1 if h.left == h.right else x - 1
+
+        a, b = _IdentityEqKey(), _IdentityEqKey()
+        x = torch.ones(2)
+        cnt = torch._dynamo.testing.CompileCounter()
+        opt_fn = torch.compile(fn, backend=cnt, fullgraph=True)
+        for h in [Holder(a, b), Holder(a, a), Holder(b, a), Holder(b, b)]:
+            self.assertEqual(opt_fn(x, h), fn(x, h))
+        self.assertEqual(cnt.frame_count, 2)
+
+    def test_identity_eq_nn_module_modules(self):
+        # modules() dedups submodules through a memo set keyed by identity.
+        def make(shared):
+            a = torch.nn.Linear(2, 2)
+            return torch.nn.Sequential(a, a if shared else torch.nn.Linear(2, 2))
+
+        def fn(x, mod):
+            return x + len(list(mod.modules()))
+
+        x = torch.ones(2)
+        cnt = torch._dynamo.testing.CompileCounter()
+        opt_fn = torch.compile(fn, backend=cnt, fullgraph=True)
+        for mod in [make(False), make(True), make(False), make(True)]:
+            self.assertEqual(opt_fn(x, mod), fn(x, mod))
+        self.assertEqual(cnt.frame_count, 2)
+
+    def test_identity_eq_with_id_matched_global(self):
+        def fn(x, cls):
+            return x + 1 if cls == _IdentityEqKey else x - 1
+
+        x = torch.ones(2)
+        cnt = torch._dynamo.testing.CompileCounter()
+        opt_fn = torch.compile(fn, backend=cnt, fullgraph=True)
+        for cls in [UserDefineSetAttr, _IdentityEqKey, UserDefineSetAttr]:
+            self.assertEqual(opt_fn(x, cls), fn(x, cls))
+        self.assertEqual(cnt.frame_count, 2)
+
+    def test_identity_eq_single_object_not_guarded(self):
+        def fn(x, p):
+            return x + {p: 1}[p]
+
+        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
+        opt_fn(torch.ones(2), _IdentityEqKey())
+        guards = str(_debug_get_cache_entry_list(fn)[0].guard_manager)
+        self.assertNotIn("len({", guards)
 
     def test_is_floating_point(self):
         def fn(a, b):

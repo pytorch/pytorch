@@ -5050,6 +5050,20 @@ class TestGuardSerialization(TestGuardSerializationBase):
         self._test_check_fn(ref, loaded, {"x": x, "x_": x}, True)
         self._test_check_fn(ref, loaded, {"x": x, "x_": torch.randn(3, 2)}, False)
 
+    def test_no_object_aliasing(self):
+        class Key:
+            pass
+
+        def fn(x, a, b):
+            return x + 1 if a == b else x - 1
+
+        x = torch.randn(3)
+        a, b = Key(), Key()
+        ref, loaded = self._test_serialization("NO_OBJECT_ALIASING", fn, x, a, b)
+
+        self._test_check_fn(ref, loaded, {"x": x, "a": a, "b": Key()}, True)
+        self._test_check_fn(ref, loaded, {"x": x, "a": a, "b": a}, False)
+
     def test_weakref_alive(self):
         mod = torch.nn.Linear(10, 10, bias=False)
         for p in mod.parameters():

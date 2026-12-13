@@ -923,6 +923,11 @@ class GuardBuilder(GuardBuilderBase):
         self.no_tensor_aliasing_sources: list[Source] = []
         self.no_tensor_aliasing_guard_managers: list[GuardManager] = []
 
+        # Arg ref -> id of the objects that NO_OBJECT_ALIASING keeps apart, and
+        # the arg refs pinned by an ID_MATCH guard.
+        self.no_object_aliasing_ids: dict[str, int] = {}
+        self.id_matched_refs: set[str] = set()
+
         self.check_fn_manager: CheckFunctionManager = check_fn_manager
 
         self.guard_tree_values: dict[int, Any] = {}
@@ -2103,6 +2108,7 @@ class GuardBuilder(GuardBuilderBase):
         id_val = self.id_ref(val, guard.name)
         type_repr = _safe_type_repr(val if inspect.isclass(val) else type(val))
         code = f"___check_obj_id({ref}, {id_val}), type={type_repr}"
+        self.id_matched_refs.add(ref)
         self._set_guard_export_info(guard, [code], provided_func_name="ID_MATCH")
         self.get_guard_manager(guard).add_id_match_guard(
             id_val,
@@ -2929,6 +2935,26 @@ class GuardBuilder(GuardBuilderBase):
                 get_verbose_code_parts(code, guard),
                 guard.user_stack,
             )
+
+    # Group guard: every object marked NO_OBJECT_ALIASING must stay a distinct
+    # object, as it was while tracing. Dynamo constant-folds identity-based
+    # comparisons (`==` on a class without __eq__, dict/set lookups keyed by
+    # identity hash) between such objects, so the folded answer only holds
+    # while none of them alias. The group is checked by one epilogue lambda.
+    @skip_guard_check_spec
+    def NO_OBJECT_ALIASING(self, guard: Guard) -> None:
+        if is_from_skip_guard_source(
+            guard.originating_source
+        ) or is_from_optimizer_source(guard.originating_source):
+            return
+        value_id = id(self.get(guard))
+        if value_id in self.no_object_aliasing_ids.values():
+            # The same object reached through another source: it can't be kept
+            # apart from itself.
+            return
+        ref = self.arg_ref(guard)
+        self.no_object_aliasing_ids[ref] = value_id
+        self._set_guard_export_info(guard, [f"{ref} not aliased"])
 
     @register_guard_check_spec(
         get_metadata_fn=lambda guard, value: None,
@@ -5589,6 +5615,20 @@ class CheckFunctionManager:
                 aliasing_code_parts, aliasing_verbose_code_parts
             )
 
+        # A group of one object can't alias. An object pinned by ID_MATCH has a
+        # known id, so only the others are read at runtime, and a group that is
+        # all pinned needs no check.
+        no_object_aliasing_ids = builder.no_object_aliasing_ids
+        if len(no_object_aliasing_ids) > 1 and any(
+            ref not in builder.id_matched_refs for ref in no_object_aliasing_ids
+        ):
+            ids = ", ".join(
+                str(value_id) if ref in builder.id_matched_refs else f"id({ref})"
+                for ref, value_id in no_object_aliasing_ids.items()
+            )
+            code_part = f"len({{{ids}}}) == {len(no_object_aliasing_ids)}"
+            builder.add_python_lambda_leaf_guard_to_root([code_part], [code_part])
+
         aotautograd_guards: list[GuardEnvExpr] = (
             self.output_graph.aotautograd_guards if self.output_graph else []
         )
@@ -5855,10 +5895,8 @@ def make_dupe_guard(
                 f" Please do a clone for corresponding input."
             )
 
-        # Note - both must be local, or global, or we will run afoul of a lack of merging in how we currently
-        # reconcile guards builder scopes in compile_check_fn. This technically means we miss a guard here,
-        # so maybe we should do this refactor before we land this...
-        # TODO(voz): Combine local and global guard builders.
+        # Note - a local aliasing a global returns None here, so the caller must
+        # guard that pair itself, as VariableBuilder._reuse_tracked_variable does.
         if ser_source_is_local == source_is_local:
             # Note - this is a little aggressive - these being duplicate input does not always matter.
             # However, this should always be a sound guard to add here.

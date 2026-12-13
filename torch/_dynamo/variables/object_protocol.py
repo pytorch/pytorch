@@ -176,6 +176,33 @@ def vt_identity_compare(
     return None
 
 
+def guard_no_aliasing(tx: "InstructionTranslatorBase", *vts: VariableTracker) -> None:
+    """Guard that the frame objects behind vts stay distinct from each other
+    and from every other object marked this way.
+
+    For results Dynamo constant-folds from object identity, such as `==` on a
+    class without __eq__ or a dict lookup keyed by an identity hash. Without
+    this guard, a later call that passes the same object twice reuses the
+    answer computed for distinct objects. If any vt is not an object read from
+    the frame, it cannot alias the others and nothing is guarded.
+    """
+    sources = []
+    for vt in vts:
+        if (
+            vt.source is None
+            or is_constant_source(vt.source)
+            or vt.get_real_python_backed_value() is NO_SUCH_SUBOBJ
+        ):
+            return
+        try:
+            tx.output.resolve_source_value(vt.source)
+        except Exception:
+            # Sources that need guard-scope helpers can't be resolved here.
+            return
+        sources.append(vt.source)
+    install_guard(*(s.make_guard(GuardBuilder.NO_OBJECT_ALIASING) for s in sources))
+
+
 def binop_type_error(
     tx: "InstructionTranslatorBase",
     v: VariableTracker,
@@ -2223,6 +2250,8 @@ def generic_richcompare(
     if op in ("__eq__", "__ne__"):
         identity = vt_identity_compare(v, w)
         if identity is not None:
+            if not identity.as_python_constant():
+                guard_no_aliasing(tx, v, w)
             if op == "__ne__":
                 return ConstantVariable.create(not identity.as_python_constant())
             return identity
