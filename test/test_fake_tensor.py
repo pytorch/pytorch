@@ -2634,6 +2634,35 @@ def forward(self, x_1):
             self.assertEqual(actual.storage_offset(), expected.storage_offset())
             self.assertIs(maybe_get_fake_mode(actual), mode)
 
+    @parametrize("name", ["lt", "le", "gt", "ge"])
+    @parametrize("transpose", [False, True])
+    def test_fast_ordered_comparison(self, name, transpose):
+        from torch._subclasses import fake_impls
+
+        shape_env = ShapeEnv()
+        mode = FakeTensorMode(shape_env=shape_env)
+        size = shape_env.create_unbacked_symint()
+        with mode:
+            x = torch.empty(size, 3, 4, dtype=torch.int64)
+            y = torch.empty(1, 3, 4, dtype=torch.float32)
+            if transpose:
+                x, y = x.transpose(1, 2), y.transpose(1, 2)
+            expected = getattr(torch._refs, name)(x, y)
+
+        op = getattr(torch.ops.aten, name).Tensor
+        fast = fake_impls.get_fast_op_impls()[op]
+        label = "slow no contiguity match" if transpose else "fast is_contiguous"
+        if isinstance(mode, CppFakeTensorMode):
+            label = "slow native fast path fallback"
+        with patch.object(fake_impls, "count_label") as count:
+            result = fast(mode, x, y)
+        count.assert_any_call(label)
+        for actual in (result, op(x, y)):
+            self.assertEqual(actual.dtype, torch.bool)
+            self.assertEqual(actual.shape, expected.shape)
+            self.assertEqual(actual.stride(), expected.stride())
+            self.assertIs(maybe_get_fake_mode(actual), mode)
+
     def test_nanmean_out(self):
         # Regression test to ensure we don't error out.
         with torch._subclasses.fake_tensor.FakeTensorMode() as mode:
