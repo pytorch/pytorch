@@ -937,31 +937,17 @@ class FilterVariable(IteratorVariable):
 
 
 class DictViewIterator(IteratorVariable):
-    """Base class for dict view iterators (keys, values, or items)."""
+    """Base class for iterators over a dict's or a set's items.
 
-    _nonvar_fields = {
-        "view_type",
-        *IteratorVariable._nonvar_fields,
-    }
-
-    view_type: str = "keys"
+    Subclasses pick what each step yields and declare the CPython iterator
+    type they model; python_type() reports exactly that type.
+    """
 
     def __init__(
-        self,
-        items: dict[HashableTracker, VariableTracker],
-        **kwargs: Any,
+        self, items: dict[HashableTracker, VariableTracker], **kwargs: Any
     ) -> None:
         super().__init__(**kwargs)
-        if self.view_type == "keys":
-            self._iter = iter(items)
-        elif self.view_type == "values":
-            self._iter = iter(items.values())  # type: ignore[bad-assignment]
-        else:
-            if self.view_type != "items":
-                raise AssertionError(
-                    f"Expected view_type 'items', got {self.view_type!r}"
-                )
-            self._iter = iter(items.items())  # type: ignore[bad-assignment]
+        self._iter = iter(items.items())
 
     @classmethod
     def create(
@@ -969,26 +955,26 @@ class DictViewIterator(IteratorVariable):
     ) -> "DictViewIterator":
         return cls(items)
 
-    def tp_iternext_impl(self, tx: "InstructionTranslatorBase") -> VariableTracker:
-        # dictiter_iternextitem: https://github.com/python/cpython/blob/v3.13.3/Objects/dictobject.c#L5538-L5578
-        # dictiter_iternextkey: https://github.com/python/cpython/blob/v3.13.3/Objects/dictobject.c#L5125-L5144
-        # dictiter_iternextvalue: https://github.com/python/cpython/blob/v3.13.3/Objects/dictobject.c#L5248-L5267
-        try:
-            item = next(self._iter)
+    def yield_item(
+        self,
+        tx: "InstructionTranslatorBase",
+        key: HashableTracker,
+        value: VariableTracker,
+    ) -> VariableTracker:
+        raise NotImplementedError
 
-            if self.view_type == "keys":
-                return item.vt
-            elif self.view_type == "values":
-                return item  # type: ignore[bad-return]
-            else:  # items
-                k, v = item  # type: ignore[not-iterable]
-                return VariableTracker.build(tx, (k.vt, v))
+    def tp_iternext_impl(self, tx: "InstructionTranslatorBase") -> VariableTracker:
+        # dictiter_iternextkey/value/item and setiter_iternext:
+        # https://github.com/python/cpython/blob/v3.13.3/Objects/dictobject.c#L5125-L5578
+        try:
+            key, value = next(self._iter)
         except (RuntimeError, StopIteration) as e:
             raise_observed_exception(
                 type(e),
                 tx,
                 args=[VariableTracker.build(tx, a) for a in e.args],
             )
+        return self.yield_item(tx, key, value)
 
     def dict_view_iter_length_hint(
         self,
@@ -1008,45 +994,63 @@ class DictViewIterator(IteratorVariable):
     }
 
     def python_type(self) -> type:
-        if self.view_type == "keys":
-            return type(iter({}))
-        elif self.view_type == "values":
-            return type(iter({}.values()))
-        else:  # items
-            return type(iter({}.items()))
-
-
-class DictIterator(DictViewIterator):
-    _cpython_type = type(iter({}))
-    view_type = "keys"
+        if not isinstance(self._cpython_type, type):
+            raise AssertionError(f"{type(self).__name__} must declare _cpython_type")
+        return self._cpython_type
 
 
 class DictKeysIterator(DictViewIterator):
-    _cpython_type = type(iter({}.keys()))
-    view_type = "keys"
+    # iter(d) and iter(d.keys()) are both dict_keyiterator.
+    _cpython_type = type(iter({}))
+
+    def yield_item(
+        self,
+        tx: "InstructionTranslatorBase",
+        key: HashableTracker,
+        value: VariableTracker,
+    ) -> VariableTracker:
+        return key.vt
 
 
 class DictValuesIterator(DictViewIterator):
     _cpython_type = type(iter({}.values()))
-    view_type = "values"
+
+    def yield_item(
+        self,
+        tx: "InstructionTranslatorBase",
+        key: HashableTracker,
+        value: VariableTracker,
+    ) -> VariableTracker:
+        return value
 
 
 class DictItemsIterator(DictViewIterator):
     _cpython_type = type(iter({}.items()))
-    view_type = "items"
+
+    def yield_item(
+        self,
+        tx: "InstructionTranslatorBase",
+        key: HashableTracker,
+        value: VariableTracker,
+    ) -> VariableTracker:
+        return VariableTracker.build(tx, (key.vt, value))
 
 
-_ORDERED_DICT_ITERATOR_TYPE = type(iter(collections.OrderedDict().items()))
+# OrderedDict has one iterator type for its keys, values and items.
+_ORDERED_DICT_ITERATOR_TYPE = type(iter(collections.OrderedDict()))
 
 
-class OrderedDictItemsIterator(DictViewIterator):
+class OrderedDictKeysIterator(DictKeysIterator):
     _cpython_type = _ORDERED_DICT_ITERATOR_TYPE
-    view_type = "items"
-
-    def python_type(self) -> type:
-        return _ORDERED_DICT_ITERATOR_TYPE
 
 
-class SetIterator(DictViewIterator):
+class OrderedDictValuesIterator(DictValuesIterator):
+    _cpython_type = _ORDERED_DICT_ITERATOR_TYPE
+
+
+class OrderedDictItemsIterator(DictItemsIterator):
+    _cpython_type = _ORDERED_DICT_ITERATOR_TYPE
+
+
+class SetIterator(DictKeysIterator):
     _cpython_type = type(iter(set()))
-    view_type = "keys"
