@@ -1904,7 +1904,7 @@ Tensor repeat(const Tensor& self, IntArrayRef repeats) {
         padded_size[idx],
         ") times repeat count (",
         repeats[idx],
-        ") is too large and overflows an int64_t");
+        ") is too large.");
     target_size[idx] = dim_size;
   }
 
