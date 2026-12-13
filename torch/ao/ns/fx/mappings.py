@@ -569,6 +569,7 @@ def get_node_type_to_io_type_map() -> dict[str, set[NSNodeTargetType]]:
         torch.mean,
         torch.min,
         torch.narrow,
+        torch.repeat,
         torch.repeat_interleave,
         torch.sort,
         torch.squeeze,

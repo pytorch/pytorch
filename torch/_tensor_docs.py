@@ -4129,7 +4129,25 @@ add_docstr_all(
     r"""
 repeat(*repeats) -> Tensor
 
-See :func:`torch.repeat`
+Repeats this tensor along the specified dimensions.
+
+Unlike :meth:`~Tensor.expand`, this function copies the tensor's data.
+
+See :func:`torch.repeat`.
+
+Args:
+    repeat (torch.Size, int..., tuple of int or list of int): The number of times to repeat this tensor along each dimension
+
+Example::
+
+    >>> x = torch.tensor([1, 2, 3])
+    >>> x.repeat(4, 2)
+    tensor([[ 1,  2,  3,  1,  2,  3],
+            [ 1,  2,  3,  1,  2,  3],
+            [ 1,  2,  3,  1,  2,  3],
+            [ 1,  2,  3,  1,  2,  3]])
+    >>> x.repeat(4, 2, 1).size()
+    torch.Size([4, 2, 3])
 """,
 )
 

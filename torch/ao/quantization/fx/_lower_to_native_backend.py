@@ -158,6 +158,7 @@ def is_general_tensor_shape_node(node, modules):
     func_list = [
         torch.narrow,
         torch.transpose,
+        torch.repeat,
         torch.repeat_interleave,
         torch.squeeze,
         torch.stack,
