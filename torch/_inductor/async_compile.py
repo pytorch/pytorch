@@ -527,6 +527,7 @@ class AsyncCompile:
         source_code: str,
         device_str: str = "cuda",
         optional: bool = False,
+        compile_on_first_launch: bool = False,
     ):
         """
         Async_compile.triton is more complicated than the other backends because
@@ -550,6 +551,9 @@ class AsyncCompile:
           and pickled to us via `CachingAutotuner.save_cache_hook`.
 
         An optional kernel that fails to compile comes back as its exception, which MultiKernelCall drops.
+
+        A compile_on_first_launch kernel comes back built but not compiled: its first
+        launch compiles it (CachingAutotuner.run), unless compilation is forbidden here.
         """
         load_kernel = functools.partial(
             _load_triton_kernel_from_source, kernel_name, source_code
@@ -634,6 +638,13 @@ class AsyncCompile:
                 return future
             else:
                 return future.result()
+
+        if compile_on_first_launch and not is_compilation_forbidden():
+            _set_triton_ptxas_path()
+            _set_triton_libdevice_path()
+            kernel = load_kernel()
+            kernel.set_compile_info(compile_id, is_backward)
+            return kernel
 
         # Cache miss
         if optional and is_compilation_forbidden():
@@ -1214,6 +1225,7 @@ class AsyncCompile:
             if isinstance(value, CachingAutotuner)
             and not value.compile_results
             and not value.launchers
+            and not value.inductor_meta.get("compile_on_first_launch", False)
         }
         if not pending:
             return

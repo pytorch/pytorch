@@ -4918,6 +4918,7 @@ class PythonWrapperCodegen(CodeGen):
         metadata: str | None = None,
         pin_config: bool = False,
         optional: bool = False,
+        compile_on_first_launch: bool = False,
     ) -> None:
         """Bind ``kernel_name`` to a launchable Triton kernel at module scope.
 
@@ -4927,12 +4928,18 @@ class PythonWrapperCodegen(CodeGen):
         own launches the kernel with the config compile-time autotuning chose
         (KERNEL_CONFIGS). An ``optional`` kernel keeps the string form, so AsyncCompile
         returns its compile failure for MultiKernelCall to drop instead of raising it.
+        A ``compile_on_first_launch`` kernel is not compiled when the module loads, but
+        by its first launch (Kernel.compile_on_first_launch).
         """
         if optional or not self.defines_triton_kernels_as_code():
             self.define_kernel(
                 kernel_name,
                 self.async_compile_triton_body(
-                    subs_name, src_code, device_type, optional=optional
+                    subs_name,
+                    src_code,
+                    device_type,
+                    optional=optional,
+                    compile_on_first_launch=compile_on_first_launch,
                 ),
                 metadata,
             )
@@ -4945,10 +4952,16 @@ class PythonWrapperCodegen(CodeGen):
         # from this source rather than compiling itself in process, so the worker pool
         # can start on it now, as it does for a string kernel. It gets the source the
         # string form would have compiled, so both forms share every compile cache.
-        self.kernel_sources[kernel_name] = (subs_name, src_code)
+        # A compile_on_first_launch kernel is left to its def, which builds it without
+        # compiling it; its first launch compiles it.
+        if not compile_on_first_launch:
+            self.kernel_sources[kernel_name] = (subs_name, src_code)
         kernel_key = get_hash(src_code.strip())
         kernel_file = f"{kernel_key}.py"
-        if async_compile.AsyncCompile.use_process_pool():
+        if (
+            async_compile.AsyncCompile.use_process_pool()
+            and not compile_on_first_launch
+        ):
             async_compile.AsyncCompile().triton(subs_name, src_code)
         autotune_body = (
             self.async_compile_triton_body(
@@ -5019,11 +5032,14 @@ class PythonWrapperCodegen(CodeGen):
         src_code: str,
         device_type: str,
         optional: bool = False,
+        compile_on_first_launch: bool = False,
     ) -> str:
         compile_wrapper = IndentedBuffer()
         compile_wrapper.writeline(f"async_compile.triton({subs_name!r}, '''")
         compile_wrapper.splice(src_code, strip=True)
         optional_arg = ", optional=True" if optional else ""
+        if compile_on_first_launch:
+            optional_arg += ", compile_on_first_launch=True"
         compile_wrapper.writeline(f"''', device_str='{device_type}'{optional_arg})")
         return compile_wrapper.getvalue()
 
