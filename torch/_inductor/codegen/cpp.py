@@ -2345,8 +2345,10 @@ class CppKernel(Kernel):
         self.stores.writeline(DeferredLine(name, line))
 
     def device_assert_async(self, cond, msg):
+        from .cpp_wrapper_gpu import cpp_string_literal
+
         self.compute.writeline(
-            f'({cond} ? 0 : (throw std::runtime_error("{msg}"), 0));'
+            f"({cond} ? 0 : (throw std::runtime_error({cpp_string_literal(msg)}), 0));"
         )
 
     def _gen_reduction_prefix(

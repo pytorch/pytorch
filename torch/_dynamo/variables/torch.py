@@ -3326,19 +3326,21 @@ class TorchInGraphFunctionVariable(BaseTorchVariable):
             if message_vt is None:
                 message_vt = ConstantVariable.create(None)
             message_vt = message_vt.realize()
+            is_const = isinstance(message_vt, ConstantVariable)
+            message = message_vt.value if is_const else ""
             if (
-                not config.capture_scalar_outputs
+                not tx.one_graph
+                and not config.capture_scalar_outputs
                 and error_type is RuntimeError
-                and isinstance(message_vt, ConstantVariable)
-                and isinstance(message_vt.value, (str, type(None)))
+                and (message is None or (isinstance(message, str) and message))
+                and "\x00" not in (message or "")
             ):
-                message = message_vt.value
-                if message is None:
-                    message = "Expected cond to be True, but got False."
+                message = message or "Expected cond to be True, but got False."
+                all_true_cpu_vt = all_true_vt.call_method(tx, "cpu", [], {})
                 tx.output.create_proxy(
                     "call_function",
                     torch._assert_async,
-                    (all_true_vt.as_proxy(), message),
+                    (all_true_cpu_vt.as_proxy(), message),
                     {},
                 )
                 return ConstantVariable.create(None)
