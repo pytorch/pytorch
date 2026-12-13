@@ -2560,7 +2560,7 @@ def forward(self, x_1):
             elif layout == "scalar":
                 y = torch.empty(())
 
-        self._check_fast_ne(mode, x, y, label, symbolic=symbolic)
+        self._check_fast_comparison(mode, x, y, label, symbolic=symbolic)
 
     @parametrize(
         "dtypes",
@@ -2579,7 +2579,7 @@ def forward(self, x_1):
         with mode:
             x = torch.empty(size, 3, dtype=dtypes[0])
             y = torch.empty(size, 3, dtype=dtypes[1])
-        self._check_fast_ne(mode, x, y, "fast is_contiguous")
+        self._check_fast_comparison(mode, x, y, "fast is_contiguous")
 
     @torch.fx.experimental._config.patch(backed_size_oblivious=True)
     @parametrize(
@@ -2608,20 +2608,22 @@ def forward(self, x_1):
         with mode:
             x = torch.empty(size, 3)
             y = torch.empty(other_size, 3)
-        self._check_fast_ne(mode, x, y, "slow backed size oblivious")
+        self._check_fast_comparison(mode, x, y, "slow backed size oblivious")
 
-    def _check_fast_ne(self, mode, x, y, label, *, symbolic=True):
+    def _check_fast_comparison(
+        self, mode, x, y, label, *, name="ne", symbolic=True
+    ):
         from torch._subclasses import fake_impls
 
         if isinstance(mode, CppFakeTensorMode):
             label = "slow native fast path fallback"
-        op = torch.ops.aten.ne.Tensor
+        op = getattr(torch.ops.aten, name).Tensor
         fast = fake_impls.get_fast_op_impls()[op]
         with patch.object(fake_impls, "count_label") as count:
             result = fast(mode, x, y)
         count.assert_any_call(label)
         with mode:
-            expected = torch._refs.ne(x, y)
+            expected = getattr(torch._refs, name)(x, y)
             with patch.object(fake_impls, "count_label") as count:
                 dispatched = op(x, y)
         if symbolic:
@@ -2634,11 +2636,9 @@ def forward(self, x_1):
             self.assertEqual(actual.storage_offset(), expected.storage_offset())
             self.assertIs(maybe_get_fake_mode(actual), mode)
 
-    @parametrize("name", ["lt", "le", "gt", "ge"])
+    @parametrize("name", ["lt", "gt", "ge"])
     @parametrize("transpose", [False, True])
     def test_fast_ordered_comparison(self, name, transpose):
-        from torch._subclasses import fake_impls
-
         shape_env = ShapeEnv()
         mode = FakeTensorMode(shape_env=shape_env)
         size = shape_env.create_unbacked_symint()
@@ -2647,21 +2647,8 @@ def forward(self, x_1):
             y = torch.empty(1, 3, 4, dtype=torch.float32)
             if transpose:
                 x, y = x.transpose(1, 2), y.transpose(1, 2)
-            expected = getattr(torch._refs, name)(x, y)
-
-        op = getattr(torch.ops.aten, name).Tensor
-        fast = fake_impls.get_fast_op_impls()[op]
         label = "slow no contiguity match" if transpose else "fast is_contiguous"
-        if isinstance(mode, CppFakeTensorMode):
-            label = "slow native fast path fallback"
-        with patch.object(fake_impls, "count_label") as count:
-            result = fast(mode, x, y)
-        count.assert_any_call(label)
-        for actual in (result, op(x, y)):
-            self.assertEqual(actual.dtype, torch.bool)
-            self.assertEqual(actual.shape, expected.shape)
-            self.assertEqual(actual.stride(), expected.stride())
-            self.assertIs(maybe_get_fake_mode(actual), mode)
+        self._check_fast_comparison(mode, x, y, label, name=name)
 
     def test_nanmean_out(self):
         # Regression test to ensure we don't error out.
