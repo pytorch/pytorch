@@ -650,12 +650,14 @@ bool writeAll(int fd, const char* data, size_t size) {
     ssize_t written = ::write(fd, data + offset, size - offset);
 #endif
     if (written < 0) {
-      if (errno == EINTR) {
+      const int savedErrno = errno;
+      if (savedErrno == EINTR) {
         continue;
       }
       LOG(ERROR) << "PerfettoTraceLogger: failed writing trace to fd: "
                  // @lint-ignore CLANGTIDY facebook-hte-BadCall-strerror
-                 << std::strerror(errno);
+                 << std::strerror(savedErrno);
+      errno = savedErrno;
       return false;
     }
     if (written == 0) {
@@ -4039,7 +4041,7 @@ void PerfettoTraceLogger::handleCounterActivity(
         auto* interned = packet->set_interned_data();
         auto* desc = interned->add_gpu_counter_descriptors();
         desc->set_iid(descriptorIid);
-        if (gpuId >= 0 && gpuId <= std::numeric_limits<int32_t>::max()) {
+        if (hasConcreteGpu) {
           desc->set_gpu_id(static_cast<int32_t>(gpuId));
         }
         if (deviceId != gpuId && deviceId >= 0 &&
@@ -4089,10 +4091,12 @@ void PerfettoTraceLogger::handleCounterActivity(
       }
     };
 
-    // FORWARDS_LOOKING: a sample holds until the next one, so value@start +
-    // 0@end confines the counter to [startTime, endTime).
+    // FORWARDS_LOOKING: value@start + 0@end confines positive intervals to
+    // [startTime, endTime); skip the trailing zero for zero-width samples.
     emitCounterPacket(startTime, /*fillZero=*/false);
-    emitCounterPacket(endTime, /*fillZero=*/true);
+    if (endTime > startTime) {
+      emitCounterPacket(endTime, /*fillZero=*/true);
+    }
   });
 }
 
