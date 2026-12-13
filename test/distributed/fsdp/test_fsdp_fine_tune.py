@@ -16,7 +16,7 @@ from torch.distributed.fsdp.fully_sharded_data_parallel import (
 from torch.distributed.fsdp.wrap import ModuleWrapPolicy
 from torch.nn.parallel import DistributedDataParallel as DDP
 from torch.testing._internal.common_device_type import instantiate_device_type_tests
-from torch.testing._internal.common_distributed import requires_world_size
+from torch.testing._internal.common_distributed import skip_if_lt_x_gpu
 from torch.testing._internal.common_fsdp import FSDPTestContinuous
 from torch.testing._internal.common_utils import (
     HardwareClassification,
@@ -68,7 +68,7 @@ class TestFSDPFineTune(FSDPTestContinuous):
 
     @property
     def world_size(self) -> int:
-        return min(2, _get_device_module(self.device_type).device_count())
+        return min(_get_device_module(self.device_type).device_count(), 2)
 
     def _init_seq_module(self, device) -> nn.Module:
         torch.manual_seed(42)
@@ -88,7 +88,7 @@ class TestFSDPFineTune(FSDPTestContinuous):
                 for param in seq[i * 2].parameters(recurse=True):
                     param.requires_grad = requires_grad
 
-    @requires_world_size(2)
+    @skip_if_lt_x_gpu(2)
     def test_backward_reshard_hooks(self, device):
         """
         Tests that the post-backward reshard happens even for flat parameters
@@ -214,7 +214,7 @@ class TestFSDPFineTune(FSDPTestContinuous):
 
         return TestModule()
 
-    @requires_world_size(2)
+    @skip_if_lt_x_gpu(2)
     def test_hooks_multi_traversal(self, device):
         """
         Tests that the hooks do reshard / unshard correctly in the case of same
@@ -273,7 +273,7 @@ class TestFSDPFineTune(FSDPTestContinuous):
             torch.testing.assert_close(losses[0], losses[1])
             losses.clear()
 
-    @requires_world_size(2)
+    @skip_if_lt_x_gpu(2)
     def test_parity_with_ddp(self, device):
         """
         Tests parity with DDP when mixing flat parameters that require and do
@@ -328,7 +328,7 @@ class TestFSDPFineTune(FSDPTestContinuous):
                 torch.testing.assert_close(losses[0], losses[1], atol=1e-03, rtol=1e-03)
             losses.clear()
 
-    @requires_world_size(2)
+    @skip_if_lt_x_gpu(2)
     def test_parity_with_non_frozen_fsdp(self, device):
         """
         For frozen modules with unused input, reshard could happen without unshard
