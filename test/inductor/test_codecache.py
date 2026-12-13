@@ -837,6 +837,42 @@ class TestFxGraphCache(TestCase):
         self.assertEqual(counters["inductor"]["fxgraph_cache_miss"], 1)
         self.assertEqual(counters["inductor"]["fxgraph_cache_hit"], 1)
 
+    @config.patch({"fx_graph_cache": True, "fx_graph_remote_cache": False})
+    @parametrize("aot_cache", [False, True])
+    def test_cache_guard_different_dynamic_ranges(self, aot_cache):
+        # Both functions trace to the same FX graph, but only the first
+        # trace requires size(0) < 10. See #194001.
+        def guarded(x):
+            if x.size(0) < 10:
+                pass
+            return x * 10
+
+        def plain(x):
+            return x * 10
+
+        with fresh_cache(), functorch_config.patch(enable_autograd_cache=aot_cache):
+            x = torch.rand(5, 10)
+            torch._dynamo.mark_dynamic(x, 0)
+            self.assertEqual(torch.compile(guarded, fullgraph=True)(x), guarded(x))
+
+            for size in (5, 7):
+                torch._dynamo.reset()
+                counters.clear()
+                x = torch.rand(size, 10)
+                torch._dynamo.mark_dynamic(x, 0, min=3, max=10)
+                compiled = torch.compile(plain, fullgraph=True)
+                self.assertEqual(compiled(x), plain(x))
+                if aot_cache:
+                    hits = counters["aot_autograd"]["autograd_cache_hit"]
+                else:
+                    hits = counters["inductor"]["fxgraph_cache_hit"]
+                # The changed range must miss. The same range with a new
+                # hint must still hit and allow its upper endpoint.
+                self.assertEqual(hits, 0 if size == 5 else 1)
+                upper = torch.rand(10, 10)
+                with torch.compiler.set_stance("fail_on_recompile"):
+                    self.assertEqual(compiled(upper), plain(upper))
+
     def test_lookup_graph_preserves_positional_evaluate_guards(self) -> None:
         shape_env = mock.Mock()
         evaluate_guards = mock.Mock()

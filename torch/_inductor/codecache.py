@@ -1640,6 +1640,15 @@ class FxGraphHashDetails:
             else:
                 processed_inputs.append(inp)
         self.example_inputs = processed_inputs
+        # Both FX and AOTAutograd replay saved guards into the current
+        # ShapeEnv on a hit. The same example size can satisfy a cached guard
+        # (e.g. s < 10) that would invalidate the new declared range [3, 10].
+        # Key by bounds in placeholder order, independently of concrete hints.
+        symints = FxGraphCache._filter_backed_symints(example_inputs)
+        if symints and (shape_env := FxGraphCache._get_shape_env()) is not None:
+            self.input_symbol_ranges = tuple(
+                str(shape_env.var_to_range.get(s.node.expr)) for s in symints
+            )
         self.cache_key_tag = cconfig.cache_key_tag
         self.nested_inductor_config_patches = (
             _collect_nested_region_inductor_config_patches_for_hash(gm)
