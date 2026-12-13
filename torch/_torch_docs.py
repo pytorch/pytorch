@@ -13785,7 +13785,7 @@ add_docstr(
     r"""
 repeat(input, repeats) -> Tensor
 
-Repeat this tensor along the specified dimensions.
+Repeat :attr:`input` along the specified dimensions.
 
 Unlike :meth:`~Tensor.expand`, this function copies the tensor's data.
 
