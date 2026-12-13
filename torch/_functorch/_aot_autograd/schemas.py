@@ -124,6 +124,9 @@ class OutputAliasInfo:
     # we compare the ViewMeta elements appropriately, i.e. their type and
     # the elements returned by the `as_tuple()` call.
     view_meta_sequence: ViewMetaSequence | None = None
+    # Suppress the backward edge for an input or intermediate view created under no_grad
+    # during an otherwise grad-enabled trace.
+    replay_under_no_grad: bool = False
 
 
 class MutationType(Enum):
@@ -181,6 +184,23 @@ class InputAliasInfo:
         return MutationType.MUTATED_OUT_GRAPH
 
 
+def _has_internal_overlap(t: torch.Tensor) -> bool:
+    # A tensor's strides overlap when two distinct offsets address the same
+    # storage element. Sort dims by stride; each dim's stride must exceed the
+    # total span of all smaller-stride dims, otherwise the dim's elements
+    # collide with the span below it. (torch._debug_has_internal_overlap
+    # returns 2 ("too hard") for cases like unfold, so check it directly.)
+    # Size-1 dims cannot overlap and contribute no span.
+    span = 0
+    for stride, size in sorted(zip(t.stride(), t.size())):
+        if size <= 1:
+            continue
+        if stride <= span:
+            return True
+        span += stride * (size - 1)
+    return False
+
+
 @dataclass
 class MemoryFormatMeta:
     # For static shapes we assume tangents have the same strideness as outputs
@@ -211,10 +231,11 @@ class MemoryFormatMeta:
         if (
             not use_memory_format
             and t.layout == torch.strided
-            and torch._debug_has_internal_overlap(t) == 1
+            and _has_internal_overlap(t)
         ):
-            # An internally overlapping output, e.g. from expand(), cannot
-            # represent arbitrary incoming gradients with its own strides.
+            # An internally overlapping output, e.g. from expand() or
+            # unfold(), cannot represent arbitrary incoming gradients with
+            # its own strides.
             use_memory_format = True
 
         if use_memory_format:
@@ -519,6 +540,16 @@ class ViewAndMutationMeta:
 
     # Whether each saved tensor is also a graph input.
     saved_tensor_is_graph_input: list[bool] = field(default_factory=list)
+    # For each saved tensor (by its position among the saved tensors) that is a
+    # graph input the backward writes to, the index of that input in
+    # CompiledFunction.forward's args (deduplicated and with synthetic bases
+    # merged, without effect tokens, with tensor subclasses still wrapped). The
+    # forward saves the caller's tensor for these, because under cudagraphs the
+    # compiled forward returns a static copy. Only plain tensor inputs are
+    # recorded: an inner tensor of a subclass input has no arg of its own, so
+    # that case can still lose the write under cudagraphs, and graphs with
+    # AsyncCollectiveTensor inputs are left out.
+    saved_tensor_inputs_mutated_in_bw: dict[int, int] = field(default_factory=dict)
     # The grad_enabled mutation that will be emitted in the runtime_wrapper epilogue
     # NOTE: AOTAutograd will assume that the ambient `is_grad_enabled` is the grad mode
     # that is intended to be in effect prior to running the graph, in keeping with
@@ -889,6 +920,7 @@ class ViewAndMutationMeta:
                 x.shape == y.shape and x.dtype == y.dtype
                 for x, y in zip(self.traced_tangents, other.traced_tangents)
             )
+            and len(self.tokens) == len(other.tokens)
             and self.num_backward_tokens == other.num_backward_tokens
         )
 

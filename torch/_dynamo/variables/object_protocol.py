@@ -26,12 +26,14 @@ from typing_extensions import TypeIs
 import torch
 from torch._C._dynamo import (
     get_type_slots,
+    get_type_tp_name,
     has_slot,
     PyMappingSlots,
     PyNumberSlots,
     PySequenceSlots,
     PyTypeSlots,
 )
+from torch.fx.experimental.symbolic_shapes import guard_or_false
 
 from .. import config, graph_break_hints, polyfills, variables
 from ..exc import (
@@ -41,6 +43,7 @@ from ..exc import (
     raise_attribute_error,
     raise_observed_exception,
     raise_type_error,
+    raise_value_error,
     UnhandledDescriptorError,
     unimplemented,
 )
@@ -505,6 +508,11 @@ def pycallable_check(obj_type: type) -> bool:
     return type_implements_tp_call(obj_type)
 
 
+def wrapper_check(obj_type: type) -> bool:
+    # ref: https://github.com/python/cpython/blob/3.13/Objects/descrobject.c#L1306
+    return obj_type is types.MethodWrapperType
+
+
 def pyiter_send(
     tx: "InstructionTranslatorBase", iter_: VariableTracker, arg: VariableTracker
 ) -> VariableTracker:
@@ -545,6 +553,60 @@ def generic_size(
     if obj.tp_as_sequence.sq_length:
         return obj.sq_length_impl(tx)
     return pymapping_size(tx, obj)
+
+
+def pyobject_length_hint(
+    tx: "InstructionTranslatorBase", obj: VariableTracker, default: int
+) -> VariableTracker:
+    """Mirrors PyObject_LengthHint: try __len__, then __length_hint__, falling
+    back to default for a missing slot, a TypeError raised by the slot, or a
+    NotImplemented result.
+
+    ref: https://github.com/python/cpython/blob/v3.13.3/Objects/abstract.c#L88-L150
+    """
+    from .tensor import SymNodeVariable
+
+    obj_type = maybe_get_python_type(obj)
+    if obj.tp_as_sequence.sq_length or obj.tp_as_mapping.mp_length:
+        try:
+            return generic_size(tx, obj)
+        except ObservedTypeError:
+            handle_observed_exception(tx)
+
+    if mro_lookup(obj_type, "__length_hint__") is NO_SUCH_SUBOBJ:
+        return ConstantVariable.create(default)
+    try:
+        hint = obj.call_method(tx, "__length_hint__", [], {})
+    except ObservedTypeError:
+        handle_observed_exception(tx)
+        return ConstantVariable.create(default)
+
+    if hint.is_constant_match(NotImplemented):
+        return ConstantVariable.create(default)
+    hint_type = maybe_get_python_type(hint)
+    if not issubclass(hint_type, int):
+        if sys.version_info >= (3, 15):
+            err_msg = f"{obj.python_qualified_name()}.__length_hint__() must return an int, not {hint.python_qualified_name()}"
+        else:
+            err_msg = f"__length_hint__ must be an integer, not {hint_type.__name__}"
+        raise_type_error(tx, err_msg)
+    if sys.version_info >= (3, 15):
+        negative_msg = f"{obj.python_qualified_name()}.__length_hint__() must return a non-negative int"
+    else:
+        negative_msg = "__length_hint__() should return >= 0"
+    if isinstance(hint, SymNodeVariable) and isinstance(hint.sym_num, torch.SymInt):
+        # Stay symbolic so a size-derived hint does not recompile per size.
+        if guard_or_false(hint.sym_num < 0):
+            raise_value_error(tx, negative_msg)
+        return hint
+    hint = specialize_symnode(hint)
+    if not hint.is_python_constant():
+        # e.g. a compile-time-only id(): cannot be range-checked, so unchecked.
+        return hint
+    val = pylong_as_ssize_t(tx, hint)
+    if val < 0:
+        raise_value_error(tx, negative_msg)
+    return ConstantVariable.create(val)
 
 
 def generic_is_true(
@@ -662,6 +724,48 @@ def generic_str(
         else:
             err_str = f"__str__ returned non-string (type {result_type.__name__})"
         raise_type_error(tx, err_str)
+    return result
+
+
+def object_format(
+    tx: "InstructionTranslatorBase",
+    obj: VariableTracker,
+    format_spec: VariableTracker,
+) -> VariableTracker:
+    """Mirrors object.__format__: str(obj) for an empty spec, TypeError otherwise.
+
+    https://github.com/python/cpython/blob/v3.13.3/Objects/typeobject.c#L7143-L7157
+    """
+    if not issubclass(format_spec.python_type(), str):
+        raise_type_error(
+            tx,
+            f"__format__() argument must be str, not {format_spec.python_type_name()}",
+        )
+    if format_spec.as_python_constant():
+        tp_name = get_type_tp_name(obj.python_type())
+        msg = f"unsupported format string passed to {tp_name}.__format__"
+        raise_type_error(tx, msg)
+    return generic_str(tx, obj)
+
+
+def pyobject_format(
+    tx: "InstructionTranslatorBase",
+    obj: VariableTracker,
+    format_spec: VariableTracker,
+) -> VariableTracker:
+    if isinstance(obj, (variables.TensorVariable, variables.SymNodeVariable)):
+        fmt = "{:" + format_spec.as_python_constant() + "}"
+        return variables.StringFormatVariable.create(tx, fmt, [obj], {})
+    obj_type = maybe_get_python_type(obj)
+    if format_spec.as_python_constant() == "":
+        if obj_type is str:
+            return obj
+        if obj_type is int:
+            return generic_str(tx, obj)
+    result = obj.call_method(tx, "__format__", [format_spec], {})
+    if not issubclass(maybe_get_python_type(result), str):
+        msg = f"__format__ must return a str, not {result.python_type_name()}"
+        raise_type_error(tx, msg)
     return result
 
 

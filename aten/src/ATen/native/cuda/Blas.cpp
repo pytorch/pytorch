@@ -343,10 +343,9 @@ static bool canUseAddmmCudaLtWithDistinctCAndD(
     return false;
   }
   // Match the existing cuBLASLt shape guard (k > 1, n > 1), and additionally
-  // exclude m == 1 as a defensive backstop: that is where cuBLASLt was seen to
-  // leave D unwritten for alpha == 0 and beta == 1, which is only correct while
-  // C has already been copied into D and the two pointers alias. The caller
-  // (addmm_out_cuda_impl) already excludes alpha == 0 from this path.
+  // exclude m == 1: on a degenerate row cuBLASLt may pick a kernel that leaves
+  // D unwritten, which is only correct while C has already been copied into D
+  // and the two pointers alias.
   return mat1.sizes()[0] > 1 && mat2.sizes()[0] > 1 && mat2.sizes()[1] > 1;
 #endif
 }
