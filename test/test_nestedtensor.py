@@ -6183,17 +6183,32 @@ class TestNestedTensorSubclass(NestedTensorTestCase):
             self.assertEqual(orig_t.grad, torch.ones_like(orig_t) * 2)
 
     @dtypes(torch.float64)
-    def test_empty_batch_contiguous(self, device, dtype):
+    @parametrize("offset_dtype", [torch.int32, torch.int64])
+    def test_empty_batch_contiguous(self, device, dtype, offset_dtype):
         values = torch.randn(4, 3, device=device, dtype=dtype)
-        offsets = torch.zeros(1, device=device, dtype=torch.int64)
+        offsets = torch.zeros(1, device=device, dtype=offset_dtype)
         nt = torch.nested.nested_tensor_from_jagged(values, offsets, lengths=offsets[:0])
         self.assertFalse(nt.is_contiguous())
         result = nt.contiguous()
         self.assertTrue(result.is_contiguous())
         self.assertIsNone(result.lengths())
         self.assertEqual(result.values(), values[:0], exact_device=True)
-        self.assertEqual(result.offsets(), offsets, exact_device=True)
+        self.assertEqual(result.offsets(), offsets.long(), exact_device=True)
         self.assertEqual(result.unbind(), ())
+
+    @dtypes(torch.int32, torch.int64)
+    def test_empty_list_with_offsets(self, device, dtype):
+        from torch.nested._internal.nested_tensor import jagged_from_list
+
+        offsets = torch.zeros(1, device=device, dtype=dtype)
+        result, returned_offsets = jagged_from_list([], offsets)
+        self.assertIs(returned_offsets, offsets)
+        self.assertEqual(result.values().device, offsets.device)
+        self.assertEqual(result.offsets(), offsets)
+        with self.assertRaisesRegex(RuntimeError, "expected int32 or int64 offsets"):
+            jagged_from_list([], offsets.new_zeros(2))
+        with self.assertRaisesRegex(RuntimeError, "expected int32 or int64 offsets"):
+            jagged_from_list([], offsets.float())
 
     @dtypes(torch.float32, torch.float64)
     def test_construction_from_list(self, device, dtype):
