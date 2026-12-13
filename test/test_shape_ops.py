@@ -858,6 +858,15 @@ class TestShapeOps(TestCase):
         with self.assertRaisesRegex(RuntimeError, "size is -1 but must be >= 0"):
             torch.ops.aten.unfold_backward(grad_in, input_sizes, 0, -1, 1)
 
+    def test_repeat_overflow_dims(self, device):
+        x = torch.ones(4, device=device)
+        with self.assertRaisesRegex(ValueError, "overflow"):
+            x.repeat(2**62)
+        with self.assertRaisesRegex(ValueError, "overflow"):
+            torch.repeat(x, (2**62,))
+        with self.assertRaisesRegex(ValueError, "too many elements|overflow"):
+            torch.ones(1).repeat(2**32, 2**32)
+
 
 class TestShapeOpsCPUOnly(TestCase):
     hw_classification = HardwareClassification.CPU
