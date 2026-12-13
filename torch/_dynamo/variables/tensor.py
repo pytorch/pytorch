@@ -3323,12 +3323,19 @@ class SymNodeVariable(VariableTracker):
         other: VariableTracker,
         op: str,
     ) -> VariableTracker:
-        """SymNode tp_richcompare: symbolic numeric comparison."""
+        """SymNode tp_richcompare: symbolic numeric comparison.
+
+        A SymNode is an int, float or bool, so like those it returns
+        NotImplemented for anything that isn't a number. generic_richcompare
+        then tries the reflected operation and, for == and !=, falls back to
+        identity, exactly as CPython does.
+        """
+        if isinstance(other, ConstantVariable) and not isinstance(
+            other.value, (int, float)
+        ):
+            return ConstantVariable.create(NotImplemented)
         other_arg = _richcompare_operand(other)
         if other_arg is NotImplemented:
-            if op in ("__eq__", "__ne__"):
-                op_fn = cmp_name_to_op_mapping[op]
-                return VariableTracker.build(tx, op_fn(object(), None))
             return ConstantVariable.create(NotImplemented)
         op_fn = cmp_name_to_op_mapping[op]
         proxy = tx.output.create_proxy(

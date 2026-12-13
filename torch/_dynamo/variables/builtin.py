@@ -1149,31 +1149,12 @@ class BuiltinVariable(TypeVariable):
             ] = [((ConstantVariable, ConstantVariable), compare_by_value)]
 
             if op in _OPERATOR_TO_DUNDER:
-                # For constants, speedup the comparison instead of going
-                # through generic_richcompare. Removing this line causes
-                # major regression for pr time benchmark - add_loop_eager.
-                result = [
-                    ((ConstantVariable, ConstantVariable), compare_by_value),
-                ]
-
-                op_var = SourcelessBuilder.create_internal_builtin(op)
-                # Special handling of SymNode variable
-                result.extend(
-                    [
-                        (
-                            (SymNodeVariable, VariableTracker),
-                            op_var._comparison_with_symnode,
-                        ),
-                        (
-                            (VariableTracker, SymNodeVariable),
-                            op_var._comparison_with_symnode,
-                        ),
-                    ]
-                )
-
-                # COMPARE_OP (a == b) dispatches through generic_richcompare,
-                # which implements do_richcompare via tp_richcompare_impl slots.
-                # See object_protocol.py for details.
+                # The ConstantVariable pair above skips generic_richcompare as a
+                # speedup; removing it regresses the add_loop_eager pr time
+                # benchmark. Everything else, Tensors and SymNodes included,
+                # goes through generic_richcompare, which implements
+                # do_richcompare via tp_richcompare_impl slots, reflected
+                # operands and all. See object_protocol.py for details.
                 dunder = _OPERATOR_TO_DUNDER[op]
 
                 def handler(
@@ -1230,22 +1211,10 @@ class BuiltinVariable(TypeVariable):
                 op_var = SourcelessBuilder.create_internal_builtin(op)
                 result.extend(
                     [
-                        (
-                            (TensorVariable, VariableTracker),
-                            op_var._comparison_with_tensor,
-                        ),
-                        (
-                            (VariableTracker, TensorVariable),
-                            op_var._comparison_with_tensor,
-                        ),
-                        (
-                            (SymNodeVariable, VariableTracker),
-                            op_var._comparison_with_symnode,
-                        ),
-                        (
-                            (VariableTracker, SymNodeVariable),
-                            op_var._comparison_with_symnode,
-                        ),
+                        ((TensorVariable, VariableTracker), op_var._tensor_identity),
+                        ((VariableTracker, TensorVariable), op_var._tensor_identity),
+                        ((SymNodeVariable, VariableTracker), op_var._symnode_identity),
+                        ((VariableTracker, SymNodeVariable), op_var._symnode_identity),
                     ]
                 )
 
@@ -3014,101 +2983,46 @@ class BuiltinVariable(TypeVariable):
             ],
         )
 
-    def _comparison_with_tensor(
+    def _tensor_identity(
         self,
         tx: "InstructionTranslatorBase",
         left: VariableTracker,
         right: VariableTracker,
     ) -> VariableTracker:
-        from .builder import wrap_fx_proxy_cls
-        from .tensor import supported_tensor_comparison_op_values
-
-        op = self.fn
-
-        if op in [operator.is_, operator.is_not]:
-            is_result = (
-                left.is_tensor()
-                and right.is_tensor()
-                and id(extract_fake_example_value(left.as_proxy().node))
-                == id(extract_fake_example_value(right.as_proxy().node))
-            )
-            if op is operator.is_:
-                return VariableTracker.build(tx, is_result)
-            else:
-                return VariableTracker.build(tx, not is_result)
-
-        if op not in supported_tensor_comparison_op_values:
-            unimplemented(
-                gb_type="unsupported Tensor comparison op",
-                context=f"{op.__name__}({left}, {right})",
-                explanation=f"Dynamo does not support the comparison op {op.__name__} "
-                f"with Tensor arguments {left}, {right}",
-                hints=[*graph_break_hints.SUPPORTABLE],
-            )
-        if (
-            isinstance(left, TensorVariable)
-            and isinstance(right, TensorVariable)
-            and (left.size and right.size) is not None
-            and left.size != right.size
-        ):
-            try:
-                torch.broadcast_shapes(left.size, right.size)
-            except RuntimeError:
-                # not broadcastable, can't be compared
-                unimplemented(
-                    gb_type="failed to broadcast when attempting Tensor comparison op",
-                    context=f"{op.__name__}({left}, {right})",
-                    explanation=f"Dynamo was unable to broad cast the arguments {left}, {right} "
-                    f"when attempting to trace the comparison op {op.__name__}.",
-                    hints=[*graph_break_hints.USER_ERROR],
-                )
-        tensor_cls = left if left.is_tensor() else right
-        proxy = tx.output.create_proxy(
-            "call_function", op, (left.as_proxy(), right.as_proxy()), {}
+        """`is` / `is not` with a Tensor operand: same fake tensor, same object."""
+        is_result = (
+            left.is_tensor()
+            and right.is_tensor()
+            and id(extract_fake_example_value(left.as_proxy().node))
+            == id(extract_fake_example_value(right.as_proxy().node))
         )
-        return wrap_fx_proxy_cls(
-            type(tensor_cls),  # handle Ndarrays and Tensors
-            tx,
-            proxy,
+        return VariableTracker.build(
+            tx, is_result if self.fn is operator.is_ else not is_result
         )
 
-    def _comparison_with_symnode(
+    def _symnode_identity(
         self,
         tx: "InstructionTranslatorBase",
         left: VariableTracker,
         right: VariableTracker,
     ) -> VariableTracker:
-        from .tensor import _richcompare_operand, supported_tensor_comparison_op_values
+        """`is` / `is not` with a SymNode operand.
 
-        op = self.fn
+        Against another number this is traced, since whether two ints are the
+        same object depends on their runtime values. Against anything else the
+        operands are different objects.
+        """
+        from .tensor import _richcompare_operand
 
-        if op not in supported_tensor_comparison_op_values:
-            unimplemented(
-                gb_type="unsupported SymNode comparison op",
-                context=f"{op.__name__}({left}, {right})",
-                explanation=f"Dynamo does not support the comparison op {op.__name__} "
-                f"with SymNode arguments {left}, {right}",
-                hints=[*graph_break_hints.SUPPORTABLE],
-            )
-
-        # SymNodes are numeric (int/float/bool). The non-SymNode operand
-        # must be a type that can participate in a traced numeric comparison.
-        # Anything else (classes, DataPtrVariable, etc.) is a different type
-        # entirely — the comparison result is known at compile time.
         if isinstance(left, SymNodeVariable):
             args = (left.as_proxy(), _richcompare_operand(right))
         else:
             args = (_richcompare_operand(left), right.as_proxy())
         if any(arg is NotImplemented for arg in args):
-            # pyrefly: ignore [bad-argument-type]
-            return VariableTracker.build(tx, op(object(), None))
+            return VariableTracker.build(tx, self.fn is operator.is_not)
 
-        proxy = tx.output.create_proxy("call_function", op, args, {})
-        return SymNodeVariable.create(
-            tx,
-            proxy,
-            sym_num=None,
-        )
+        proxy = tx.output.create_proxy("call_function", self.fn, args, {})
+        return SymNodeVariable.create(tx, proxy, sym_num=None)
 
     def call_xor(
         self, tx: "InstructionTranslatorBase", a: VariableTracker, b: VariableTracker
