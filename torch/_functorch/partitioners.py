@@ -623,10 +623,7 @@ def _extract_graph_with_inputs_outputs(
                     # to the underlying deps via _control_deps_see_through.
                     if (
                         subgraph == "backward"
-                        and not (
-                            _has_tag_is_backward(node)
-                            or _has_tag_must_be_in_backward(node)
-                        )
+                        and not _must_be_in_backward(node)
                         and _control_deps_has_sync_op(node)
                     ):
                         _control_deps_see_through[node] = _build_see_through_map(node)
@@ -639,6 +636,14 @@ def _extract_graph_with_inputs_outputs(
                         env[node] = new_cd_node[0]
                         _control_deps_idx_remap[node] = new_cd_node[1]
                         continue
+                if (
+                    not ignore_must_be_in_fw_bw
+                    and subgraph == "forward"
+                    and _has_tag_must_be_in_forward(node)
+                ):
+                    raise AssertionError(
+                        f"must_be_in_forward node {node} became invalid in forward graph"
+                    )
                 env[node] = InvalidNode  # type: ignore[assignment]
                 continue
             # During backward extraction, eliminate forward sync control_deps
@@ -646,9 +651,7 @@ def _extract_graph_with_inputs_outputs(
             if (
                 node.target is control_deps_hop
                 and subgraph == "backward"
-                and not (
-                    _has_tag_is_backward(node) or _has_tag_must_be_in_backward(node)
-                )
+                and not _must_be_in_backward(node)
                 and _control_deps_has_sync_op(node)
             ):
                 _control_deps_see_through[node] = _build_see_through_map(node)
@@ -752,7 +755,7 @@ def _must_be_in_forward(node: fx.Node) -> bool:
 def _must_be_in_backward(node: fx.Node) -> bool:
     if _has_tag_must_be_in_backward(node):
         return True
-    is_mutable_or_side_effectful = (
+    is_mutable_or_sync = (
         (
             isinstance(node.target, torch._ops.OpOverload)
             and node.target._schema.is_mutable
@@ -760,7 +763,7 @@ def _must_be_in_backward(node: fx.Node) -> bool:
         or node.target is control_deps_hop
         or node.target in _SYNC_OPS
     )
-    return _has_tag_is_backward(node) and is_mutable_or_side_effectful
+    return _has_tag_is_backward(node) and is_mutable_or_sync
 
 
 def _iter_input_exprs_without_replacements(val: Any) -> Iterator[sympy.Basic]:
@@ -4133,10 +4136,6 @@ def classify_nodes(
                 # deps.  Only propagate required_bw to getitem users that
                 # extract a backward-only dep.  getitem(cd, k) with k>=1 maps
                 # to deps[k-1] (args[k+1]).
-                # Backward control_deps (_must_be_in_backward) are invalidated
-                # wholesale during forward extraction, so all of their users
-                # (including passthrough getitems of forward values) must stay
-                # in backward.
                 deps = node.args[2:]
                 for user in node.users:
                     if (
@@ -4153,6 +4152,10 @@ def classify_nodes(
                         # conservatively.
                         required_bw_nodes.add(user)
             else:
+                # Backward control_deps (_must_be_in_backward) are invalidated
+                # wholesale during forward extraction, so all of their users
+                # (including passthrough getitems of forward values) must stay
+                # in backward.
                 required_bw_nodes.update(node.users)
 
     primal_inputs = list(filter(_is_primal, joint_module.graph.nodes))

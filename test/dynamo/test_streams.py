@@ -467,6 +467,47 @@ class TestStreamsGeneric(torch._dynamo.test_case.TestCase):
         self.assertIs(copy.args[1].args[0], ctrl)
         graph.lint()
 
+    @parametrize("bwd_tag", ["is_backward", "must_be_in_backward"])
+    def test_bwd_sync_does_not_rewire_forward_users(self, bwd_tag: str) -> None:
+        import operator
+
+        from torch._functorch._aot_autograd.streams import (
+            wrap_all_sync_nodes_with_control_deps,
+        )
+        from torch._inductor.fx_passes.control_dependencies import control_deps
+
+        graph = torch.fx.Graph()
+        buf = graph.placeholder("buf")
+        buf.meta["val"] = torch.ones(1)
+        x = graph.placeholder("x")
+        x.meta["val"] = torch.ones(1)
+        fwd_val = graph.call_function(torch.ops.aten.add.Tensor, (buf, x))
+        fwd_val.meta.update({"val": torch.ones(1), "partitioner_tag": "is_forward"})
+
+        bwd_sync = graph.call_function(torch.ops.streams.record_event.default, (0, 0))
+        bwd_sync.meta["partitioner_tag"] = bwd_tag
+
+        bwd_user = graph.call_function(torch.ops.aten.mul.Tensor, (fwd_val, 2))
+        bwd_user.meta.update({"val": torch.ones(1), "partitioner_tag": "is_backward"})
+
+        epi_copy = graph.call_function(torch.ops.aten.copy_.default, (buf, fwd_val))
+        epi_copy.meta.update(
+            {"val": torch.ones(1), "partitioner_tag": "must_be_in_forward"}
+        )
+
+        graph.output((bwd_user,))
+        gm = torch.fx.GraphModule({}, graph)
+
+        wrap_all_sync_nodes_with_control_deps(gm)
+
+        (ctrl,) = graph.find_nodes(op="call_function", target=control_deps)
+        self.assertEqual(epi_copy.args, (buf, fwd_val))
+        bwd_arg = bwd_user.args[0]
+        self.assertIs(bwd_arg.target, operator.getitem)
+        self.assertIs(bwd_arg.args[0], ctrl)
+        self.assertEqual(bwd_arg.meta.get("partitioner_tag"), bwd_tag)
+        graph.lint()
+
     def test_empty_synchronize_event_anchors_record(self) -> None:
         self._assert_empty_sync_anchors_record(
             torch.ops.streams.synchronize_event.default, (0,)

@@ -99,6 +99,11 @@ def is_bwd_node(node: Node) -> Partition:
     return tag == "is_backward" or tag == "must_be_in_backward"
 
 
+def is_fwd_node(node: Node) -> bool:
+    tag = node.meta.get("partitioner_tag")
+    return tag == "is_forward" or tag == "must_be_in_forward"
+
+
 def get_device(node: Node) -> torch.device:
     return node.meta["val"].device
 
@@ -485,7 +490,16 @@ def _wrap_sync_node(
         dep_is_bwd = is_bwd_node(dep)
 
         def pred(user: Node) -> bool:
-            return user not in visited and (user.op != "output" or dep_is_bwd)
+            if user in visited:
+                return False
+            if user.op == "output":
+                return dep_is_bwd
+            # Backward syncs are invalidated wholesale during forward extraction,
+            # so forward-partition users (e.g. epilogue must_be_in_forward copy_
+            # nodes at the end of the joint graph) must never depend on them.
+            if sync_is_bwd and is_fwd_node(user):
+                return False
+            return True
 
         return pred
 
@@ -553,6 +567,14 @@ def _wrap_sync_node(
                 args=(control_deps_node, i + 1),  # +1 because index 0 is sync result
             )
             getitem_node.meta.update(dep.meta)
+            # Keep backward sync passthroughs tagged as backward so they do not
+            # inherit a forward tag (e.g. "is_forward") from dep and mis-mark
+            # the end of forward in default_partition or get dropped by
+            # is_bwd_node filtering on later backward syncs.
+            if sync_is_bwd:
+                getitem_node.meta["partitioner_tag"] = control_deps_node.meta[
+                    "partitioner_tag"
+                ]
             # The getitem is a passthrough projection of an existing value, not
             # a node that *produces* an unbacked symbol - the original ``dep``
             # (still inside the subgraph) is the binding site. Leaving the
