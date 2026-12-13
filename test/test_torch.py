@@ -2891,14 +2891,7 @@ class TestTorchDeviceType(TestCase):
         # Check that output maintained correct shape
         self.assertEqual(raw_tensor.shape, raw_tensor.grad.shape)
 
-    @skipIfTorchDynamo("functorch jacfwd hits an internal assert in _make_dual under dynamo's fake tensors")
-    @dtypes(torch.double)
-    @parametrize("dim", [0, 1, -1])
-    def test_cumprod_second_order_forward_ad(self, device, dtype, dim):
-        # Regression test for https://github.com/pytorch/pytorch/issues/196701:
-        # cumprod_jvp handled zeros of the input with masks, so second
-        # derivatives taken through it dropped the terms that move a zero.
-        # Both references below are computed in reverse mode only.
+    def _cumprod_second_order_inputs(self, device, dtype, dim):
         gen = torch.Generator(device=device).manual_seed(0)
         x = torch.randn(3, 6, generator=gen, device=device, dtype=dtype)
         x[0, 1] = 0
@@ -2910,15 +2903,54 @@ class TestTorchDeviceType(TestCase):
         def f(inp):
             return (torch.cumprod(inp, dim) * w).sum()
 
-        hessian = torch.autograd.functional.hessian(f, x)
-        self.assertEqual(torch.func.jacfwd(torch.func.jacfwd(f))(x), hessian)
+        return f, x, v
+
+    # Regression tests for https://github.com/pytorch/pytorch/issues/196701:
+    # cumprod_jvp handled zeros of the input with masks, so second derivatives
+    # taken through it dropped the terms that move a zero. The references are
+    # computed in reverse mode only.
+    @skipIfTorchDynamo("functorch jacfwd intermittently hits an internal assert in _make_dual under dynamo")
+    @dtypes(torch.double)
+    @parametrize("dim", [0, 1, -1])
+    def test_cumprod_second_order_forward_ad(self, device, dtype, dim):
+        f, x, _ = self._cumprod_second_order_inputs(device, dtype, dim)
+        self.assertEqual(torch.func.jacfwd(torch.func.jacfwd(f))(x), torch.autograd.functional.hessian(f, x))
+
+    @xfailIfTorchDynamo  # compiled autograd has no compiled_args for the Identity node of make_dual
+    @dtypes(torch.double)
+    @parametrize("dim", [0, 1, -1])
+    def test_cumprod_grad_of_forward_ad(self, device, dtype, dim):
+        f, x, v = self._cumprod_second_order_inputs(device, dtype, dim)
+        xg = x.clone().requires_grad_()
+        grad = torch.autograd.grad(f(xg), xg, create_graph=True)[0]
+        hvp = torch.autograd.grad((grad * v).sum(), xg)[0]
 
         fwAD = torch.autograd.forward_ad
-        xg = x.clone().requires_grad_()
         with fwAD.dual_level():
             tangent = fwAD.unpack_dual(f(fwAD.make_dual(xg, v))).tangent
-        grad = torch.autograd.grad(tangent, xg)[0]
-        self.assertEqual(grad, (hessian.reshape(18, 18) @ v.reshape(18)).reshape(3, 6))
+        self.assertEqual(torch.autograd.grad(tangent, xg)[0], hvp)
+
+        # Only the tangent requires grad: the tangent is linear in it.
+        vg = v.clone().requires_grad_()
+        with fwAD.dual_level():
+            tangent = fwAD.unpack_dual(f(fwAD.make_dual(x, vg))).tangent
+        self.assertEqual(torch.autograd.grad(tangent, vg)[0], grad.detach())
+
+    @dtypes(torch.half, torch.bfloat16)
+    def test_cumprod_jvp_reduced_precision(self, device, dtype):
+        # t / x overflows in half for these inputs, and past a zero it is
+        # multiplied by 0, so it has to be computed in opmath.
+        x = torch.tensor([1e-3, 0, 2], device=device, dtype=dtype)
+        t = torch.tensor([100, 1, 1], device=device, dtype=dtype)
+        x0 = x[0].double()
+        expected = torch.stack((torch.full_like(x0, 100), x0, 2 * x0)).to(dtype)
+        self.assertEqual(torch.func.jvp(lambda u: torch.cumprod(u, 0), (x,), (t,))[1], expected)
+
+        x = torch.tensor([1e-6, 0, 2], device=device, dtype=dtype)
+        x0 = x[0].double()
+        expected = torch.tensor([[1, 0, 0], [0, 1, 0], [0, 2, 0]], device=device, dtype=torch.double)
+        expected[1:, 1] *= x0
+        self.assertEqual(torch.func.jacfwd(lambda u: torch.cumprod(u, 0))(x), expected.to(dtype))
 
     @dtypes(torch.double, torch.cdouble)
     def test_cumprod_nested_jvp_polynomial(self, device, dtype):
