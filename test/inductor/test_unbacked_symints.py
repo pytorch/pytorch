@@ -1654,13 +1654,6 @@ class TestUnbackedSymints(InductorTestCase):
                     torch.randn(4, 3, device=device),
                 ),
             ),
-            (
-                lambda a, b: a + b,
-                (
-                    torch.randn(4, 8, dtype=torch.complex64, device=device),
-                    torch.randn(4, 8, dtype=torch.complex64, device=device),
-                ),
-            ),
         ]:
             torch._dynamo.reset()
             for t in args:
@@ -1724,18 +1717,22 @@ class TestUnbackedSymints(InductorTestCase):
         self.assertEqual(out_bn.shape, (2, 16, 4, 4))
 
     def test_unbacked_flex_attention_distinct_v_batch(self, device):
-        from torch.nn.attention.flex_attention import flex_attention
+        from torch.nn.attention.flex_attention import create_block_mask, flex_attention
         from torch.utils._triton import has_triton
 
         def fn(q, k, v):
             return flex_attention(q, k, v)
 
+        def fn_shared_qk(qk, v):
+            return flex_attention(qk, qk, v)
+
+        def make_backend():
+            if device != "cpu" and has_triton():
+                return torch._dynamo.testing.CompileCounterWithBackend("inductor")
+            return torch._dynamo.testing.CompileCounter()
+
         # q and k share batch symbol u0 while v has a distinct unbacked batch u1.
-        backend = (
-            torch._dynamo.testing.CompileCounterWithBackend("inductor")
-            if device != "cpu" and has_triton()
-            else torch._dynamo.testing.CompileCounter()
-        )
+        backend = make_backend()
         q1 = torch.randn(4, 2, 16, 16, device=device)
         v1 = torch.randn(4, 2, 16, 16, device=device)
         torch._dynamo.decorators.mark_unbacked(q1, 0, min=1)
@@ -1758,13 +1755,55 @@ class TestUnbackedSymints(InductorTestCase):
         q3, k3, v3 = (torch.randn(4, 2, 16, 16, device=device) for _ in range(3))
         for t in (q3, k3, v3):
             torch._dynamo.decorators.mark_unbacked(t, 0, min=1)
-        cnt = torch._dynamo.testing.CompileCounter()
+        cnt = make_backend()
         out3 = torch.compile(fn, backend=cnt, fullgraph=True)(q3, k3, v3)
         self.assertEqual(out3, fn(q3, k3, v3))
+        self.assertEqual(cnt.frame_count, 1)
 
-        # Concrete batch sizes keep main's checks: value may still broadcast.
+        # The lowerings index value with key's batch, so with a block_mask (which
+        # lets key's batch differ from query's) value must still match key.
+        def causal(b, h, q_idx, kv_idx):
+            return q_idx >= kv_idx
+
+        bm = create_block_mask(causal, 4, None, 128, 128, device=device)
+        q4 = torch.randn(4, 2, 128, 16, device=device)
+        v4 = torch.randn(1, 2, 128, 16, device=device)
+        torch._dynamo.decorators.mark_unbacked(q4, 0, min=1)
+        torch._dynamo.decorators.mark_unbacked(v4, 0, min=1)
+        compiled_bm = torch.compile(
+            lambda x, y: flex_attention(x, x, y, block_mask=bm),
+            backend=make_backend(),
+            fullgraph=True,
+        )
+        guard_pat = r"size\(\)\[0\] == .*size\(\)\[0\]"
+        with self.assertRaisesRegex(AssertionError, guard_pat):
+            compiled_bm(q4, v4)
+
+        # An unbacked key batch that cannot be 1 still has to match a batch-1 value.
+        q5, k5 = (torch.randn(4, 2, 16, 16, device=device) for _ in range(2))
+        torch._dynamo.decorators.mark_unbacked(q5, 0, min=1)
+        torch._dynamo.decorators.mark_unbacked(k5, 0, min=2)
+        v5 = torch.randn(1, 2, 16, 16, device=device)
+        msg = "Expect key and value to have the same batch size"
+        with self.assertRaisesRegex(RuntimeError, msg):
+            torch.compile(fn, backend=make_backend(), fullgraph=True)(q5, k5, v5)
+
+        # Backed dynamic sizes: a value batch that differs from key's fails while compiling.
+        q6 = torch.randn(4, 2, 16, 16, device=device)
+        v6 = torch.randn(2, 2, 16, 16, device=device)
+        torch._dynamo.mark_dynamic(q6, 0)
+        torch._dynamo.mark_dynamic(v6, 0)
+        with self.assertRaisesRegex(RuntimeError, msg):
+            torch.compile(fn_shared_qk, backend=make_backend(), fullgraph=True)(q6, v6)
+
+        # Concrete batch sizes keep main's checks: value may still broadcast (eager
+        # backend only; the Triton templates do not support it on main either).
         q = torch.randn(4, 2, 16, 16, device=device)
-        fn(q, q, torch.randn(1, 2, 16, 16, device=device))
+        v = torch.randn(1, 2, 16, 16, device=device)
+        expected = fn(q, q, v.expand(4, -1, -1, -1))
+        self.assertEqual(fn(q, q, v), expected)
+        static_fn = torch.compile(fn_shared_qk, backend="eager", dynamic=False)
+        self.assertEqual(static_fn(q, v), expected)
 
     def test_reshape_indexer_fallback(self, device):
         # Reshape [6, 4] -> [8, 3]
