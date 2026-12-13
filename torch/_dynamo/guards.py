@@ -5626,7 +5626,11 @@ class CheckFunctionManager:
                 for value_id, ref in no_object_aliasing_refs.items()
             )
             code_part = f"len({{{ids}}}) == {len(no_object_aliasing_refs)}"
-            builder.add_python_lambda_leaf_guard_to_root([code_part], [code_part])
+            refs = ", ".join(no_object_aliasing_refs.values())
+            verbose_code_part = f"NO_OBJECT_ALIASING: {refs} must be distinct objects"
+            builder.add_python_lambda_leaf_guard_to_root(
+                [code_part], [verbose_code_part]
+            )
 
         aotautograd_guards: list[GuardEnvExpr] = (
             self.output_graph.aotautograd_guards if self.output_graph else []

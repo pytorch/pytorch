@@ -112,6 +112,7 @@ from torch.testing._internal.common_utils import (
     TEST_XPU,
     wrapDeterministicFlagAPITest,
 )
+from torch.testing._internal.logging_utils import logs_to_string
 from torch.utils._sympy.numbers import int_oo
 
 
@@ -3383,11 +3384,35 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
         x = torch.ones(2)
         cnt = torch._dynamo.testing.CompileCounter()
         opt_fn = torch.compile(fn, backend=cnt, fullgraph=True)
-        for p, q in [(a, b), (a, a), (b, a), (b, b)]:
-            self.assertEqual(opt_fn(x, p, q), fn(x, p, q))
+        log_stream, ctx = logs_to_string("torch._dynamo.guards", "guards")
+        with ctx():
+            for p, q in [(a, b), (a, a), (b, a), (b, b)]:
+                self.assertEqual(opt_fn(x, p, q), fn(x, p, q))
         self.assertEqual(cnt.frame_count, 2)
+        # The guard code reads the class as its literal id, not through G.
+        self.assertIn(f"{id(_IdentityEqKey)}}}) == 3", log_stream.getvalue())
         guards = "".join(str(e.guard_manager) for e in _debug_get_cache_entry_list(fn))
-        self.assertIn(f"{id(_IdentityEqKey)}}}) == 3", guards)
+        self.assertIn(
+            "NO_OBJECT_ALIASING: L['p'], L['q'], G['_IdentityEqKey'] must be", guards
+        )
+
+    def test_identity_eq_recompile_reason(self):
+        def fn(x, p, q):
+            return x + 1 if p == q else x - 1
+
+        reasons = []
+
+        def guard_fail_fn(failure):
+            reasons.append(failure.reason)
+
+        a, b = _IdentityEqKey(), _IdentityEqKey()
+        x = torch.ones(2)
+        # torch.compile does not expose guard_fail_fn.
+        opt_fn = torch._dynamo.optimize("eager", guard_fail_fn=guard_fail_fn)(fn)
+        opt_fn(x, a, b)
+        opt_fn(x, a, a)
+        self.assertEqual(len(reasons), 1)
+        self.assertIn("NO_OBJECT_ALIASING: p, q must be distinct objects", reasons[0])
 
     def test_identity_eq_single_object_not_guarded(self):
         def fn(x, p):
@@ -3396,7 +3421,7 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
         opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
         opt_fn(torch.ones(2), _IdentityEqKey())
         guards = str(_debug_get_cache_entry_list(fn)[0].guard_manager)
-        self.assertNotIn("len({", guards)
+        self.assertNotIn("NO_OBJECT_ALIASING", guards)
 
     def test_is_floating_point(self):
         def fn(a, b):
