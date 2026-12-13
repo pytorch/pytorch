@@ -394,7 +394,8 @@ class SequenceParallel(ParallelStyle):
             # simple replication with fixed ones_ init from LayerNorm/RMSNorm, which allow
             # us to simply just use from_local
             replicated_param = torch.nn.Parameter(
-                DTensor.from_local(param, device_mesh, [Replicate()], run_check=False)
+                DTensor.from_local(param, device_mesh, [Replicate()], run_check=False),
+                requires_grad=param.requires_grad,
             )
             module.register_parameter(p_name, replicated_param)
 
