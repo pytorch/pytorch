@@ -462,6 +462,48 @@ def dictview_richcompare(
     return all(item in self for item in other)
 
 
+_dict_view_set_types = (type({}.keys()), type({}.items()))
+
+
+# The dict view number slots are called with the operands in source order, so
+# `left` is the left operand even when only the right one is a dict view.
+# https://github.com/python/cpython/blob/v3.13.0/Objects/dictobject.c#L5995-L6260
+def dictview_or(left: Iterable[T], right: Iterable[T]) -> set[T]:
+    result = set(left)
+    result.update(right)
+    return result
+
+
+def dictview_sub(left: Iterable[T], right: Iterable[T]) -> set[T]:
+    result = set(left)
+    result.difference_update(right)
+    return result
+
+
+def dictview_xor(left: Iterable[T], right: Iterable[T]) -> set[T]:
+    # Skips the items ^ items fast path (dictitems_xor), which builds the same set.
+    result = set(left)
+    result.symmetric_difference_update(right)
+    return result
+
+
+def dictview_and(left: Iterable[T], right: Iterable[T]) -> set[T]:
+    """Mirrors _PyDictView_Intersect, which picks the operand to iterate.
+
+    The result holds the iterated operand's elements, so which side wins
+    decides e.g. whether `{True: 0}.keys() & [1]` is `{1}` or `{True}`.
+    """
+    view, other = (
+        (left, right) if isinstance(left, _dict_view_set_types) else (right, left)
+    )
+    if type(other) is set and len(view) <= len(other):  # type: ignore[arg-type]
+        # CPython returns other.intersection(view), which iterates view.
+        return {item for item in view if item in other}
+    if isinstance(other, _dict_view_set_types) and len(other) > len(view):  # type: ignore[arg-type]
+        view, other = other, view
+    return {item for item in other if item in view}
+
+
 def dictview_isdisjoint(self: Iterable[T], other: Iterable[T]) -> bool:
     """Mirrors dictviews_isdisjoint in Objects/dictobject.c, without its
     iterate-the-shorter-operand optimization, which does not change the result.
