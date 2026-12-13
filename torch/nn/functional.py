@@ -1030,8 +1030,8 @@ def max_unpool1d(
 ) -> Tensor:
     r"""Compute a partial inverse of :class:`MaxPool1d`.
 
-    :attr:`indices` must be an int64 tensor containing the indices returned by
-    :func:`max_pool1d` with ``return_indices=True``.
+    :attr:`indices` must be an int64 tensor with the same shape as :attr:`input`.
+    Use the indices returned by :func:`max_pool1d` with ``return_indices=True``.
 
     See :class:`~torch.nn.MaxUnpool1d` for details.
     """
@@ -2075,7 +2075,7 @@ def rrelu(
         lower (float, optional): lower bound of the uniform distribution. Default: ``1/8``.
         upper (float, optional): upper bound of the uniform distribution. Default: ``1/3``.
         training (bool, optional): If ``True``, sample a slope uniformly from
-            ``lower`` to ``upper`` for each negative input element. If ``False``,
+            ``lower`` to ``upper`` for each non-positive input element. If ``False``,
             use ``(lower + upper) / 2`` as the slope. Default: ``False``.
         inplace (bool, optional): modify the input in place. Default: ``False``.
     """

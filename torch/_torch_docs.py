@@ -1767,13 +1767,14 @@ add_docstr(
     r"""
 bitwise_and(input, other, *, out=None) -> Tensor
 
-Computes the bitwise AND of :attr:`input` and :attr:`other`. The input tensor must be of
-integral or Boolean types. For bool tensors, it computes the logical AND.
-At least one operand must be a tensor.
+Computes the bitwise AND of :attr:`input` and :attr:`other`. Tensor operands must have
+integral or Boolean dtypes. For bool tensors, it computes the logical AND.
+At least one operand must be a tensor. If the first operand is a scalar, pass it
+positionally. The ``out`` argument is only supported when the first operand is a tensor.
 
 Args:
-    input (Tensor or int): the first operand.
-    other (Tensor or int): the second operand.
+    input (Tensor or int or bool): the first operand.
+    other (Tensor or int or bool): the second operand.
 
 Keyword args:
     {out}
@@ -1792,13 +1793,14 @@ add_docstr(
     r"""
 bitwise_or(input, other, *, out=None) -> Tensor
 
-Computes the bitwise OR of :attr:`input` and :attr:`other`. The input tensor must be of
-integral or Boolean types. For bool tensors, it computes the logical OR.
-At least one operand must be a tensor.
+Computes the bitwise OR of :attr:`input` and :attr:`other`. Tensor operands must have
+integral or Boolean dtypes. For bool tensors, it computes the logical OR.
+At least one operand must be a tensor. If the first operand is a scalar, pass it
+positionally. The ``out`` argument is only supported when the first operand is a tensor.
 
 Args:
-    input (Tensor or int): the first operand.
-    other (Tensor or int): the second operand.
+    input (Tensor or int or bool): the first operand.
+    other (Tensor or int or bool): the second operand.
 
 Keyword args:
     {out}
@@ -2728,8 +2730,9 @@ components of complex numbers.
     :func:`view_as_complex` is only supported for tensors with
     :class:`torch.dtype` ``torch.float16``, ``torch.float32``, or ``torch.float64``. The input is
     expected to have the last dimension of :attr:`size` 2. In addition, the
-    tensor must have a `stride` of 1 for its last dimension. The strides of all
-    other dimensions and the storage offset must be even numbers.
+    tensor must have a `stride` of 1 for its last dimension. The storage offset
+    must be even. Each preceding dimension with size other than 1 must have an
+    even stride.
 
 Args:
     {input}
