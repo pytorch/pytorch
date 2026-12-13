@@ -2833,6 +2833,13 @@ class _AutogradForwardEpilogue:
                         f"got {len(user_mutated_inputs_raw)} != {len(mut_inp_infos)}"
                     )
 
+        # detach() removes view metadata while sharing the version counter
+        # with tensors saved for backward. _unsafe_view would lose that check.
+        # The custom Function attaches its backward edge after forward returns.
+        for idx in self.metadata.detach_in_forward_indices:
+            ri = num_mutated_runtime_inps + idx
+            raw_returns[ri] = raw_returns[ri].detach()
+
         if self.metadata.num_unsafe_view_outputs > 0:
             for idx in self.metadata.unsafe_view_out_indices:
                 raw_return_idx = num_mutated_runtime_inps + idx
@@ -3628,6 +3635,10 @@ class _AOTDispatchAutogradFunctionFactory:
                 info = fw_metadata.input_info[idx]
                 if info.mutates_metadata and not info.mutates_data:
                     buf.writeline(f"raw_returns[{i}] = TensorAlias(raw_returns[{i}])")
+
+            for idx in fw_metadata.detach_in_forward_indices:
+                ri = num_mutated_runtime_inps + idx
+                buf.writeline(f"raw_returns[{ri}] = raw_returns[{ri}].detach()")
 
             if fw_metadata.num_unsafe_view_outputs > 0:
                 for idx in fw_metadata.unsafe_view_out_indices:

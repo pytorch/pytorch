@@ -127,6 +127,9 @@ class OutputAliasInfo:
     # Suppress the backward edge for an input or intermediate view created under no_grad
     # during an otherwise grad-enabled trace.
     replay_under_no_grad: bool = False
+    # Drop a view introduced by functionalization before autograd wraps this
+    # output, preserving the version counter of any saved tensors.
+    detach_in_forward: bool = False
 
 
 class MutationType(Enum):
@@ -688,6 +691,9 @@ class ViewAndMutationMeta:
         # of output_info that corresponds to an alias (either of an input or intermediate)
         self.aliased_out_indices = aliased_out_indices
         self.unsafe_view_out_indices = unsafe_view_out_indices
+        self.detach_in_forward_indices = [
+            i for i, m in enumerate(self.output_info) if m.detach_in_forward
+        ]
         self.num_outputs = len(self.output_info)
         self.num_outputs_non_aliased = len(
             [

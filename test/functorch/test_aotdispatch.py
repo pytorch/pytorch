@@ -3034,28 +3034,37 @@ def forward(self, primals_1):
     return (view, mul, detach)""",
         )
 
-    def test_output_aliases_intermediate_inplace_view(self):
-        def f(a):
-            out = torch.mul(a, 3)
-            out.t_()
-            return out
-
-        inp = [torch.randn(2, 4, requires_grad=True)]
-        self.verify_aot_autograd(f, inp, test_mutation=True)
-
-    def test_inplace_unsqueeze_intermediate_output(self):
+    @parametrize("op", ["t_", "unsqueeze_"])
+    def test_output_aliases_intermediate_inplace_view(self, op):
         # https://github.com/pytorch/pytorch/issues/90507
-        def f(x):
-            out = x * 2
-            out.unsqueeze_(0)
+        def f(a):
+            out = a * 2
+            if op == "t_":
+                out.t_()
+            else:
+                out.unsqueeze_(0)
             return out
 
-        x = torch.randn(3, requires_grad=True)
-        result = aot_function(f, fw_compiler=nop)(x)
+        x = torch.randn(2, 4, requires_grad=True)
+        self.verify_aot_autograd(f, [x], test_mutation=True)
+        result = self.run_autograd(f, [None], None, False, False)(x)
         self.assertFalse(result._is_view())
-        self.assertEqual(result, f(x))
         result.mul_(3).sum().backward()
         self.assertEqual(x.grad, torch.full_like(x, 6))
+
+    def test_inplace_view_output_saved_for_backward(self):
+        def f(a, b):
+            out = a * 2
+            out.t_()
+            return out, out * b
+
+        a = torch.randn(2, 4, requires_grad=True)
+        b = torch.randn(4, 2, requires_grad=True)
+        self.verify_aot_autograd(f, [a, b])
+        out, product = self.run_autograd(f, [None], None, False, False)(a, b)
+        out.mul_(3)
+        with self.assertRaisesRegex(RuntimeError, "modified by an inplace operation"):
+            product.sum().backward()
 
     def test_output_aliases_intermediate_inplace_view_with_detach(self):
         def f(a):
