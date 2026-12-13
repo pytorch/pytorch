@@ -76,6 +76,15 @@ from .base import (
 )
 from .constant import ConstantVariable
 from .hashable import HashableTracker, is_hashable
+from .iter import (
+    DictItemsIterator,
+    DictKeysIterator,
+    DictValuesIterator,
+    DictViewIterator,
+    OrderedDictItemsIterator,
+    OrderedDictKeysIterator,
+    OrderedDictValuesIterator,
+)
 from .object_protocol import (
     _is_method_type,
     binary_op,
@@ -181,6 +190,11 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
 
     CONTAINS_GUARD = GuardBuilder.DICT_CONTAINS
     NOT_CONTAINS_GUARD = GuardBuilder.DICT_NOT_CONTAINS
+
+    # What iter(d) or iter(d.keys()), iter(d.values()) and iter(d.items()) return.
+    keys_iterator_cls: type[DictViewIterator] = DictKeysIterator
+    values_iterator_cls: type[DictViewIterator] = DictValuesIterator
+    items_iterator_cls: type[DictViewIterator] = DictItemsIterator
 
     _nonvar_fields = {
         "_checking_python_constant",
@@ -754,8 +768,6 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
         return VariableTracker.build(tx, contains)
 
     def tp_iter_impl(self, tx: "InstructionTranslatorBase") -> VariableTracker:
-        from .iter import DictIterator
-
         name = strip_local_scope(self.source.name) if self.source else "dict"
         self.install_dict_order_guard(
             tx,
@@ -767,7 +779,7 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
                 '`fn(d["a"])` instead of iterating the dictionary.'
             ),
         )
-        return DictIterator.create(self.items)
+        return self.keys_iterator_cls.create(self.items)
 
     def tp_init_impl(
         self,
@@ -1386,6 +1398,10 @@ class OrderedDictVariable(ConstDictVariable):  # noqa: RVT001
     # gives move_to_end/popitem(last=) below their real backing storage.
     items: "collections.OrderedDict[HashableTracker, VariableTracker]"  # pyrefly: ignore[bad-override]
 
+    keys_iterator_cls = OrderedDictKeysIterator
+    values_iterator_cls = OrderedDictValuesIterator
+    items_iterator_cls = OrderedDictItemsIterator
+
     def install_dict_order_guard(
         self, tx: "InstructionTranslatorBase", *, recompile_hint: str | None = None
     ) -> None:
@@ -1417,8 +1433,6 @@ class OrderedDictVariable(ConstDictVariable):  # noqa: RVT001
         args: list[VariableTracker],
         kwargs: dict[str, VariableTracker],
     ) -> VariableTracker | None:
-        from .iter import OrderedDictItemsIterator
-
         if type(self) is not OrderedDictVariable or not self.is_python_constant():
             return None
 
@@ -1877,6 +1891,14 @@ class BaseDictViewVariable(VariableTracker):
                 )
         return VariableTracker.build(tx, f"{self.python_type_name()}([{items}])")
 
+    def iterator_cls(self) -> type[DictViewIterator]:
+        raise NotImplementedError
+
+    def tp_iter_impl(self, tx: "InstructionTranslatorBase") -> VariableTracker:
+        if self.dv_dict.source and not is_constant_source(self.dv_dict.source):
+            tx.output.guard_on_key_order.add(self.dv_dict.source)
+        return self.iterator_cls().create(self.dv_dict.items)
+
     def dict_view_reversed(
         self,
         tx: "InstructionTranslatorBase",
@@ -2018,12 +2040,8 @@ class DictKeysVariable(DictViewSetSlots, BaseDictViewVariable):
     def python_type(self) -> type:
         return dict_keys
 
-    def tp_iter_impl(self, tx: "InstructionTranslatorBase") -> VariableTracker:
-        from .iter import DictKeysIterator
-
-        if self.dv_dict.source and not is_constant_source(self.dv_dict.source):
-            tx.output.guard_on_key_order.add(self.dv_dict.source)
-        return DictKeysIterator.create(self.dv_dict.items)
+    def iterator_cls(self) -> type[DictViewIterator]:
+        return self.dv_dict.keys_iterator_cls
 
     def debug_repr(self) -> str:
         if not self.view_items:
@@ -2062,12 +2080,8 @@ class DictValuesVariable(BaseDictViewVariable):
     def python_type(self) -> type:
         return dict_values
 
-    def tp_iter_impl(self, tx: "InstructionTranslatorBase") -> VariableTracker:
-        from .iter import DictValuesIterator
-
-        if self.dv_dict.source and not is_constant_source(self.dv_dict.source):
-            tx.output.guard_on_key_order.add(self.dv_dict.source)
-        return DictValuesIterator.create(self.dv_dict.items)
+    def iterator_cls(self) -> type[DictViewIterator]:
+        return self.dv_dict.values_iterator_cls
 
     def debug_repr(self) -> str:
         if not self.view_items:
@@ -2134,12 +2148,8 @@ class DictItemsVariable(DictViewSetSlots, BaseDictViewVariable):
             return ConstantVariable.create(False)
         return generic_richcompare_bool(tx, stored, val, "__eq__")
 
-    def tp_iter_impl(self, tx: "InstructionTranslatorBase") -> VariableTracker:
-        from .iter import DictItemsIterator
-
-        if self.dv_dict.source and not is_constant_source(self.dv_dict.source):
-            tx.output.guard_on_key_order.add(self.dv_dict.source)
-        return DictItemsIterator.create(self.dv_dict.items)
+    def iterator_cls(self) -> type[DictViewIterator]:
+        return self.dv_dict.items_iterator_cls
 
     tp_methods = {
         "isdisjoint": Method(BaseDictViewVariable.isdisjoint),
