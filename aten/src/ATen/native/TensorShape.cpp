@@ -1889,8 +1889,27 @@ Tensor repeat(const Tensor& self, IntArrayRef repeats) {
     if (repeats[idx] == 0) {
       zero_tensor = true;
     }
-    target_size[idx] = padded_size[idx] * repeats[idx];
+
+    int64_t dim_size;
+    TORCH_CHECK_VALUE(
+        !c10::mul_overflows(padded_size[idx], repeats[idx], &dim_size),
+        "repeat: size of dimension ",
+        idx,
+        " (",
+        padded_size[idx],
+        ") times repeat count (",
+        repeats[idx],
+        ") is too large and overflows an int64_t");
+    target_size[idx] = dim_size;
   }
+
+  uint64_t numel;
+  TORCH_CHECK_VALUE(
+      !c10::safe_multiplies_u64(target_size, &numel) &&
+          numel <= static_cast<uint64_t>(std::numeric_limits<int64_t>::max()),
+      "repeat: the number of elements in the resulting tensor (",
+      numel,
+      ") has too many elements.");
 
   Tensor xtensor = self.expand(padded_size);
 
