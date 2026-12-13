@@ -2209,6 +2209,12 @@ class PreDispatchTorchFunctionMode(TorchFunctionMode):
                 # pyrefly: ignore [bad-argument-type]
                 func(*args, **kwargs)
             return node
+        # Tensor.requires_grad_ changes autograd metadata without going through
+        # the dispatcher. Route it through aten so the proxy for the mutated
+        # tensor is updated even if the caller ignores the return value.
+        if func is torch.Tensor.requires_grad_:
+            return aten.requires_grad_.default(*args, **kwargs)
+
         # We need more complicated handling here because the inputs
         # to these functions are sometimes tensors or symints where
         # we need to fetch the proxies properly.

@@ -220,6 +220,32 @@ def forward(self, a_1):
         out2.sum().backward()
         self.assertEqual(a1.grad, a2.grad)
 
+    def test_pre_dispatch_requires_grad_(self):
+        def f(x):
+            y = x.clone()
+            y.requires_grad_()
+            return y, y.sin()
+
+        x = torch.randn(4)
+        gm = make_fx(f, pre_dispatch=True, tracing_mode=self.tracing_mode)(x)
+        gm.graph.eliminate_dead_code()
+        gm.recompile()
+        y, z = gm(x)
+        self.assertTrue(y.requires_grad)
+        self.assertEqual(z, x.sin())
+        self.assertEqual(torch.autograd.grad(z.sum(), y)[0], x.cos())
+
+    def test_pre_dispatch_disable_requires_grad_(self):
+        def f(x):
+            x.requires_grad_(requires_grad=False)
+            return x.cos()
+
+        x = torch.randn(4, requires_grad=True)
+        gm = make_fx(f, pre_dispatch=True, tracing_mode=self.tracing_mode)(x)
+        other = torch.randn(4, requires_grad=True)
+        self.assertFalse(gm(other).requires_grad)
+        self.assertFalse(other.requires_grad)
+
     def test_pre_dispatch_autocast_in_nested_make_fx(self):
         def g(x):
             with torch.autocast("cpu", dtype=torch.bfloat16):
