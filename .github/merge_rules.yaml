@@ -761,6 +761,7 @@
   - torch/_C/_dynamo/**
   - test/cpython/**
   - test/dynamo/**
+  - test/higher_order_ops/test_hop_opinfo.py
   - test/dynamo_expected_failures/**
   - test/dynamo_skips/**
   - test/inductor_expected_failures/**

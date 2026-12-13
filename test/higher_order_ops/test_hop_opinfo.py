@@ -1,23 +1,22 @@
-# Owner(s): ["module: higher order operators", "oncall: export", "module: inductor"]
+# Owner(s): ["module: higher order operators", "oncall: export", "module: dynamo", "module: inductor"]
 
-"""Higher-order operator OpInfo tests shared by the compiler test suites."""
+"""OpInfo tests for higher-order operators."""
 
 import io
+import os
 import unittest
 from copy import deepcopy
+from importlib.util import find_spec
 
 import torch
 import torch._dynamo
 import torch.utils._pytree as pytree
 from torch._dynamo import compiled_autograd, config
-from torch._dynamo.backends.debugging import aot_eager
-from torch._dynamo.utils import counters
 from torch._dynamo.test_case import TestCase as DynamoTestCase
 from torch._inductor.test_case import TestCase as InductorTestCase
 from torch.export import export, load, save
 from torch.export._trace import _export
 from torch.testing._internal.common_device_type import (
-    get_desired_device_type_test_bases,
     instantiate_device_type_tests,
     ops,
     skipOps,
@@ -26,13 +25,17 @@ from torch.testing._internal.common_device_type import (
 from torch.testing._internal.common_utils import (
     decorateIf,
     HardwareClassification,
+    IS_WINDOWS,
     parametrize,
     run_tests,
+    skipIfCrossRef,
+    skipIfTorchDynamo,
 )
 from torch.testing._internal.hop_db import (
     FIXME_hop_that_doesnt_have_opinfo_test_allowlist,
     hop_db,
 )
+from torch.testing._internal.inductor_utils import HAS_CPU
 from torch.testing._internal.triton_utils import requires_gpu_and_triton
 
 
@@ -55,7 +58,8 @@ hop_export_failures = {
 }
 
 
-@unittest.skipIf(not torch._dynamo.is_dynamo_supported(), "dynamo isn't support")
+@skipIfTorchDynamo("Export cannot run inside another Dynamo frame")
+@unittest.skipUnless(torch._dynamo.is_dynamo_supported(), "Dynamo is not supported")
 class TestHOPDevice(DynamoTestCase):
     hw_classification = HardwareClassification.ACCELERATOR
 
@@ -171,6 +175,18 @@ xfail_hops_compile = {
 }
 
 
+# Match torch._dynamo.test_case.run_tests without skipping the export tests.
+skip_windows_compiler_tests = unittest.skipIf(
+    IS_WINDOWS
+    and not torch.xpu.is_available()
+    and os.environ.get("TORCHINDUCTOR_WINDOWS_TESTS", "0") == "0",
+    "Compiler tests are disabled on Windows",
+)
+
+
+@skipIfTorchDynamo("This test calls torch.compile")
+@skipIfCrossRef
+@skip_windows_compiler_tests
 class TestHigherOrderOpsOpInfo(DynamoTestCase):
     hw_classification = HardwareClassification.ACCELERATOR
 
@@ -188,13 +204,6 @@ class TestHigherOrderOpsOpInfo(DynamoTestCase):
         allowed_dtypes=(torch.float,),
     )
     def test_hops_compile(self, device, dtype, op, backend):
-        # Ensure HOPs can be compiled
-
-        if backend == "aot_eager" and op.name == "invoke_quant":
-            raise unittest.SkipTest(
-                "TODO: partitioner fails. migrate canonicalization to aot eager backend"
-            )
-
         sample_inputs_itr = op.sample_inputs(
             device, dtype, requires_grad=op.supports_autograd
         )
@@ -221,27 +230,23 @@ hop_test_hops_in_bwd_failures = {
 }
 
 
-def _reset_compiled_autograd():
-    torch._logging.set_logs(compiled_autograd_verbose=False)
-    config.compiled_autograd = False
-    compiled_autograd.reset()
-    counters.clear()
-
-
-def _compile_backward(gm):
-    return torch.compile(gm, backend=aot_eager, fullgraph=True, dynamic=True)
-
-
+@skipIfTorchDynamo("Compiled autograd cannot run inside another Dynamo frame")
+@skipIfCrossRef
+@skip_windows_compiler_tests
 class TestCompiledAutogradOpInfo(InductorTestCase):
     hw_classification = HardwareClassification.ACCELERATOR
 
-    def setUp(self) -> None:
-        super().setUp()
-        _reset_compiled_autograd()
+    @classmethod
+    def setUpClass(cls):
+        if not HAS_CPU or find_spec("filelock") is None:
+            raise unittest.SkipTest("Requires CPU support for Inductor and filelock")
+        super().setUpClass()
 
-    def tearDown(self) -> None:
-        super().tearDown()
-        _reset_compiled_autograd()
+    def setUp(self):
+        super().setUp()
+        self.enterContext(config.patch(compiled_autograd=False))
+        compiled_autograd.reset()
+        self.addCleanup(compiled_autograd.reset)
 
     @ops(
         list(filter(lambda op: op.name not in xfail_hops, hop_db)),
@@ -288,7 +293,9 @@ class TestCompiledAutogradOpInfo(InductorTestCase):
             torch.manual_seed(123)
             dummy = torch.randn(2, 2, dtype=dtype, device=device, requires_grad=True)
             fn, op_out_ref = create_bwd_fn_closure(compiled_args, compiled_kwargs)
-            with compiled_autograd._enable(_compile_backward):
+            with compiled_autograd._enable(
+                torch.compile(backend="aot_eager", fullgraph=True, dynamic=True)
+            ):
                 fn(dummy).backward()
             self.assertEqual(len(op_out_ref), 1)
             actual = op_out_ref[0]
@@ -297,17 +304,8 @@ class TestCompiledAutogradOpInfo(InductorTestCase):
 
 
 instantiate_device_type_tests(TestHOPDevice, globals(), allow_xpu=True)
-# The compile cases currently cover the CUDA and XPU Triton backends.
-unsupported_compile_devices = tuple(
-    base.device_type
-    for base in get_desired_device_type_test_bases(allow_xpu=True)
-    if base.device_type not in ("cuda", "xpu")
-)
 instantiate_device_type_tests(
-    TestHigherOrderOpsOpInfo,
-    globals(),
-    except_for=unsupported_compile_devices,
-    allow_xpu=True,
+    TestHigherOrderOpsOpInfo, globals(), except_for="cpu", allow_xpu=True
 )
 instantiate_device_type_tests(TestCompiledAutogradOpInfo, globals(), allow_xpu=True)
 
