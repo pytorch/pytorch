@@ -1891,13 +1891,13 @@ class BaseDictViewVariable(VariableTracker):
                 )
         return VariableTracker.build(tx, f"{self.python_type_name()}([{items}])")
 
-    def iterator_cls(self) -> type[DictViewIterator]:
+    def view_iterator_cls(self) -> type[DictViewIterator]:
         raise NotImplementedError
 
     def tp_iter_impl(self, tx: "InstructionTranslatorBase") -> VariableTracker:
         if self.dv_dict.source and not is_constant_source(self.dv_dict.source):
             tx.output.guard_on_key_order.add(self.dv_dict.source)
-        return self.iterator_cls().create(self.dv_dict.items)
+        return self.view_iterator_cls().create(self.dv_dict.items)
 
     def dict_view_reversed(
         self,
@@ -1939,9 +1939,10 @@ class BaseDictViewVariable(VariableTracker):
 class DictViewSetSlots(VariableTracker):
     """Slots of the set-like dict views, dict_keys and dict_items.
 
-    Shared by DictKeysVariable, DictItemsVariable and DictKeySetVariable (a
-    dict_keys passed into the region). The number slots accept any iterable on
-    either side and always return a plain set.
+    Shared by DictKeysVariable and DictItemsVariable, including the sourced
+    views that wrap an input dict_keys or dict_items. DictKeySetVariable
+    inherits them too so it cannot drift again. The number slots accept any
+    iterable on either side and always return a plain set.
     https://github.com/python/cpython/blob/v3.13.0/Objects/dictobject.c#L6333-L6350
     """
 
@@ -2040,7 +2041,7 @@ class DictKeysVariable(DictViewSetSlots, BaseDictViewVariable):
     def python_type(self) -> type:
         return dict_keys
 
-    def iterator_cls(self) -> type[DictViewIterator]:
+    def view_iterator_cls(self) -> type[DictViewIterator]:
         return self.dv_dict.keys_iterator_cls
 
     def debug_repr(self) -> str:
@@ -2080,7 +2081,7 @@ class DictValuesVariable(BaseDictViewVariable):
     def python_type(self) -> type:
         return dict_values
 
-    def iterator_cls(self) -> type[DictViewIterator]:
+    def view_iterator_cls(self) -> type[DictViewIterator]:
         return self.dv_dict.values_iterator_cls
 
     def debug_repr(self) -> str:
@@ -2148,7 +2149,7 @@ class DictItemsVariable(DictViewSetSlots, BaseDictViewVariable):
             return ConstantVariable.create(False)
         return generic_richcompare_bool(tx, stored, val, "__eq__")
 
-    def iterator_cls(self) -> type[DictViewIterator]:
+    def view_iterator_cls(self) -> type[DictViewIterator]:
         return self.dv_dict.items_iterator_cls
 
     tp_methods = {
