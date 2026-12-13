@@ -14,7 +14,7 @@ from torch.distributed.fsdp.fully_sharded_data_parallel import ShardingStrategy
 from torch.distributed.fsdp.wrap import ModuleWrapPolicy
 from torch.nn.parallel.distributed import DistributedDataParallel as DDP
 from torch.testing._internal.common_device_type import instantiate_device_type_tests
-from torch.testing._internal.common_distributed import requires_world_size
+from torch.testing._internal.common_distributed import skip_if_lt_x_gpu
 from torch.testing._internal.common_fsdp import (
     DEVICEInitMode,
     FSDPInitMode,
@@ -201,7 +201,7 @@ class TestCommunication(FSDPTestContinuous):
             f"Number of all-gathers: {num_all_gathers}"
         )
 
-    @requires_world_size(2)
+    @skip_if_lt_x_gpu(2)
     @parametrize("nested_model", [False, True])
     @parametrize("use_no_sync", [False, True])
     @parametrize("sharding_strategy", [ShardingStrategy.SHARD_GRAD_OP, None])
@@ -297,7 +297,7 @@ class TestExplicitUnshard(FSDPTestContinuous):
     def world_size(self) -> int:
         return min(_get_device_module(self.device_type).device_count(), 2)
 
-    @requires_world_size(2)
+    @skip_if_lt_x_gpu(2)
     @parametrize("use_orig_params", [False, True])
     def test_unshard_async(self, device, use_orig_params: bool):
         device_type = torch.device(device).type
@@ -384,7 +384,7 @@ class TestExplicitUnshard(FSDPTestContinuous):
             self.assertEqual(losses[0], losses[1])
             model.module.mlps._wait_unshard_streams_on_current_stream()
 
-    @requires_world_size(2)
+    @skip_if_lt_x_gpu(2)
     @parametrize("use_orig_params", [False, True])
     @parametrize("async_op", [False, True])
     def test_unshard_after_backward(
