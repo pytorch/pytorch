@@ -1271,6 +1271,15 @@ class TestSympyFunctions(TestCase):
         with self.assertRaisesRegex(ValueError, "negative shift count"):
             RShift(x, -1)
 
+    def test_python_mod_negative_divisor(self):
+        n = sympy.Symbol("n", integer=True, positive=True)
+        expr = PythonMod(-2 * n - 5, -3)
+        # p < q and p / q is positive, but floor(p / q) is not 0 when
+        # the divisor is negative, so this must not fold to -2 * n - 5.
+        self.assertIsInstance(expr, PythonMod)
+        for nv in range(1, 20):
+            self.assertEqual(int(expr.subs(n, nv)), (-2 * nv - 5) % -3)
+
     def test_pickle(self):
         x = OpaqueUnaryFn_cos(sympy.Symbol("a"))
         r = pickle.loads(pickle.dumps(x))
