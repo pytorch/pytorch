@@ -22,7 +22,7 @@ import inspect
 import logging
 import operator
 import textwrap
-from collections.abc import Callable, ItemsView, KeysView, ValuesView
+from collections.abc import Callable, ItemsView, Iterable, KeysView, ValuesView
 from contextvars import ContextVar
 from enum import Enum, IntFlag
 from typing import Any, NamedTuple, NoReturn, TYPE_CHECKING, TypeAlias
@@ -39,7 +39,12 @@ from torch._C._dynamo import (
 from .. import graph_break_hints, variables
 from .._source_range_format import format_source_range
 from ..current_scope_id import current_scope_id
-from ..exc import raise_attribute_error, raise_type_error, unimplemented
+from ..exc import (
+    raise_attribute_error,
+    raise_observed_exception,
+    raise_type_error,
+    unimplemented,
+)
 from ..guards import GuardBuilder, install_guard
 from ..source import AttrSource, Source
 from ..utils import check_num_args, check_positional, istype
@@ -641,6 +646,28 @@ class AsPythonConstantNotImplementedError(NotImplementedError):
         msg = f"{vt} is not a constant" if msg is None else msg
         super().__init__(msg)
         self.vt = vt
+
+
+def call_with_constant_args(
+    tx: InstructionTranslatorBase,
+    fn: Callable[..., Any],
+    args: Iterable[VariableTracker],
+    kwargs: dict[str, VariableTracker] | None = None,
+) -> Any:
+    """Run fn at trace time on the constant values of args and kwargs.
+
+    Whatever fn raises becomes an observed exception, so the traced code's
+    `except` clauses see it as they would in eager. The constants are read
+    before the call: an argument without a constant value raises
+    NotImplementedError (usually AsPythonConstantNotImplementedError), which
+    is a Dynamo limitation and must not reach the traced code.
+    """
+    const_args = [a.as_python_constant() for a in args]
+    const_kwargs = {k: v.as_python_constant() for k, v in (kwargs or {}).items()}
+    try:
+        return fn(*const_args, **const_kwargs)
+    except Exception as e:
+        raise_observed_exception(type(e), tx, args=list(e.args))
 
 
 # ---------------------------------------------------------------------------

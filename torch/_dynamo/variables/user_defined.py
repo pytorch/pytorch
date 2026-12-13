@@ -120,6 +120,7 @@ from .base import (
     AsPythonConstantNotImplementedError,
     attr_getset,
     AttrMutationKind,
+    call_with_constant_args,
     GetSet,
     Member,
     Method,
@@ -2248,13 +2249,7 @@ class UserDefinedClassVariable(UserDefinedVariable):
             random_object = random.Random(seed)
             return SourcelessUserDefinedObjectBuilder.create(tx, random_object)
         elif self.value is typing.TypeVar and constant_args:
-            try:
-                type_var = self.value(
-                    *[x.as_python_constant() for x in args],
-                    **{k: v.as_python_constant() for k, v in kwargs.items()},
-                )
-            except Exception as e:
-                raise_observed_exception(type(e), tx, args=list(e.args))
+            type_var = call_with_constant_args(tx, self.value, args, kwargs)
             # CPython's typevar_new sets __module__ from the calling function;
             # at trace time that would be Dynamo's frame, not the user's.
             module: Any = tx.f_globals.get("__name__")

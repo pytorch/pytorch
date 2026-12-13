@@ -86,7 +86,7 @@ from ..utils import (
     unpack_iterable,
 )
 from .base import (
-    AsPythonConstantNotImplementedError,
+    call_with_constant_args,
     GetSet,
     Member,
     Method,
@@ -1599,69 +1599,32 @@ class BuiltinVariable(TypeVariable):
             handlers.append(call_self_handler)
 
         if obj.can_constant_fold_through():
-            if (
-                all(issubclass(x, ConstantVariable) for x in arg_types)
-                and not has_kwargs
-            ):
+            # Arguments that are all ConstantVariable at handler-creation time
+            # skip the per-call check.
+            always_constant = not has_kwargs and all(
+                issubclass(x, ConstantVariable) for x in arg_types
+            )
 
-                def constant_fold_handler(
-                    tx: "InstructionTranslatorBase",
-                    args: list[VariableTracker],
-                    kwargs: dict[str, VariableTracker],
-                ) -> VariableTracker | None:
-                    # fast path
-                    try:
-                        res = fn(
-                            *[x.as_python_constant() for x in args],
-                        )
-                    except Exception as exc:
-                        raise_observed_exception(
-                            type(exc),
-                            tx,
-                            args=list(exc.args),
-                        )
-                    except AsPythonConstantNotImplementedError as exc:
-                        unimplemented(
-                            gb_type="constant fold exception",
-                            context=f"attempted to run function {fn} with arguments {args}",
-                            explanation="Encountered exception when attempting to constant fold.",
-                            hints=[*graph_break_hints.DYNAMO_BUG],
-                            from_exc=exc,
-                        )
-                    return VariableTracker.build(tx, res)
-
-            else:
-
-                def constant_fold_handler(
-                    tx: "InstructionTranslatorBase",
-                    args: list[VariableTracker],
-                    kwargs: dict[str, VariableTracker],
-                ) -> VariableTracker | None:
-                    # path with a runtime check
-                    if check_unspec_or_constant_args(args, kwargs):
-                        try:
-                            res = fn(
-                                *[x.as_python_constant() for x in args],
-                                **{
-                                    k: v.as_python_constant() for k, v in kwargs.items()
-                                },
-                            )
-                        except AsPythonConstantNotImplementedError as exc:
-                            unimplemented(
-                                gb_type="constant fold exception",
-                                context=f"attempted to run function {fn} with arguments {args}",
-                                explanation="Encountered exception when attempting to constant fold.",
-                                hints=[*graph_break_hints.DYNAMO_BUG],
-                                from_exc=exc,
-                            )
-                        except Exception as exc:
-                            raise_observed_exception(
-                                type(exc),
-                                tx,
-                                args=list(exc.args),
-                            )
-                        return VariableTracker.build(tx, res)
+            def constant_fold_handler(
+                tx: "InstructionTranslatorBase",
+                args: list[VariableTracker],
+                kwargs: dict[str, VariableTracker],
+            ) -> VariableTracker | None:
+                if not always_constant and not check_unspec_or_constant_args(
+                    args, kwargs
+                ):
                     return None
+                try:
+                    res = call_with_constant_args(tx, fn, args, kwargs)
+                except NotImplementedError as exc:
+                    unimplemented(
+                        gb_type="constant fold exception",
+                        context=f"attempted to run function {fn} with arguments {args}",
+                        explanation="Encountered exception when attempting to constant fold.",
+                        hints=[*graph_break_hints.DYNAMO_BUG],
+                        from_exc=exc,
+                    )
+                return VariableTracker.build(tx, res)
 
             handlers.append(constant_fold_handler)
 
@@ -3561,17 +3524,7 @@ class GetAttrBuiltinVariable(BuiltinVariable):
         tx: "InstructionTranslatorBase",
         args: list[VariableTracker],
     ) -> VariableTracker:
-        try:
-            result = getattr(*[a.as_python_constant() for a in args])
-        except AttributeError:
-            raise_observed_exception(AttributeError, tx)
-            raise
-        except AsPythonConstantNotImplementedError:
-            raise
-        except Exception as exc:
-            raise_observed_exception(type(exc), tx, args=list(exc.args))
-            raise
-        return VariableTracker.build(tx, result)
+        return VariableTracker.build(tx, call_with_constant_args(tx, getattr, args))
 
     def _call_getattr(
         self,
@@ -3742,14 +3695,7 @@ def constant_fold(
             explanation=f"Dynamo only evaluates {fn.__name__}() at trace time when all arguments are constants.",
             hints=[*graph_break_hints.SUPPORTABLE],
         )
-    try:
-        res = fn(
-            *(a.as_python_constant() for a in args),
-            **{k: v.as_python_constant() for k, v in kwargs.items()},
-        )
-    except Exception as e:
-        raise_observed_exception(type(e), tx, args=list(e.args))
-    return VariableTracker.build(tx, res)
+    return VariableTracker.build(tx, call_with_constant_args(tx, fn, args, kwargs))
 
 
 def _constant_fold_classmethod(name: str) -> Method:
@@ -3824,13 +3770,7 @@ class ByteArrayBuiltinVariable(TypeVariable):
     ) -> VariableTracker | None:
         if not check_constant_args(args, kwargs):
             return None
-        try:
-            table = bytearray.maketrans(
-                *(arg.as_python_constant() for arg in args),
-                **{key: val.as_python_constant() for key, val in kwargs.items()},
-            )
-        except (TypeError, ValueError) as exc:
-            raise_observed_exception(type(exc), tx, args=list(exc.args))
+        table = call_with_constant_args(tx, bytearray.maketrans, args, kwargs)
         return VariableTracker.build(tx, table)
 
     tp_methods = {
