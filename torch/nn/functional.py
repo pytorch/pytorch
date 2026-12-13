@@ -2922,36 +2922,6 @@ def _verify_batch_size(size: list[int]) -> None:
 
 
 @_jit_unused
-def _check_batch_norm_unbacked_1d_params(
-    input: Tensor,
-    running_mean: Tensor | None,
-    running_var: Tensor | None,
-    weight: Tensor | None,
-    bias: Tensor | None,
-) -> None:
-    # Unbacked sizes only exist while compiling; keep eager calls cheap.
-    if not torch.compiler.is_compiling() or input.ndim < 2:
-        return
-    num_features = input.size(1)
-    for param in (running_mean, running_var, weight, bias):
-        if param is not None and param.ndim == 1:
-            p0 = param.size(0)
-            if isinstance(p0, torch.SymInt):
-                from torch.fx.experimental.symbolic_shapes import (
-                    has_free_unbacked_symbols,
-                )
-
-                if has_free_unbacked_symbols(p0):
-                    torch._check(
-                        p0 == num_features,
-                        lambda p0=p0: (
-                            f"Expected batch_norm 1D parameter size to match channel dim "
-                            f"{num_features}, got {p0}"
-                        ),
-                    )
-
-
-@_jit_unused
 def _sizes_differ_for_warning(
     target_size: _Sequence[int], input_size: _Sequence[int]
 ) -> bool:
@@ -3006,11 +2976,6 @@ def batch_norm(
         )
     elif eps < 0.0:
         raise ValueError(f"batch_norm eps must be non-negative, but got {eps}")
-
-    if not torch.jit.is_scripting():
-        _check_batch_norm_unbacked_1d_params(
-            input, running_mean, running_var, weight, bias
-        )
 
     return torch.batch_norm(
         input,
