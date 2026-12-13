@@ -2804,11 +2804,12 @@ class TestFlexAttention(InductorTestCase):
             "input_strided",
         ],
     )
+    @temp_float32_matmul_precision("highest")
     def test_captured_buffer_layouts(self, device, capture):
         make_pad = {
             "computed": lambda m, m2x: m.bool(),
             "computed_permuted": lambda m, m2x: m.t().contiguous().bool().t(),
-            "computed_expanded": lambda m, m2x: m[1:].bool().expand(B, S),
+            "computed_expanded": lambda m, m2x: m[-1:].bool().expand(B, S),
             "computed_strided": lambda m, m2x: m.repeat_interleave(2, 1).bool()[:, ::2],
             "input_strided": lambda m, m2x: m2x[:, ::2],
         }[capture]
@@ -2827,10 +2828,10 @@ class TestFlexAttention(InductorTestCase):
 
         q, k, v = (torch.randn(B, H, S, D, device=device) for _ in range(3))
         attn_mask = torch.ones(B, S, dtype=torch.long, device=device)
-        attn_mask[1, S // 2 :] = 0
+        attn_mask[1, S // 2 + 7 :] = 0
         attn_mask_2x = attn_mask.repeat_interleave(2, 1).bool()
         inputs = (q, k, v, attn_mask, attn_mask_2x)
-        out = torch.compile(fn)(*inputs)
+        out = torch.compile(fn, fullgraph=True)(*inputs)
         self.assertEqual(out, fn(*inputs), atol=2e-5, rtol=2e-5)
 
     @supported_platform
