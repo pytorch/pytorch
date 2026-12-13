@@ -404,6 +404,8 @@ class InductorMeta(typing.TypedDict, total=False):
     # runtime heuristics.
     extra_autotune_configs: list[dict[str, int]]
 
+    reduction_rule_group: bool
+
     # Injected at runtime (CachingAutotuner, reduction heuristics, combo kernels)
     warp_size: int | None
     max_threads_per_block: int | None

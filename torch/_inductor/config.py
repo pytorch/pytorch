@@ -2442,6 +2442,20 @@ class triton:
     Config specific to codegen/triton.py
     """
 
+    # Race extra configs at the first call for CUDA (cc 90/100) single-dim
+    # reductions: looped reductions in the shape-only R0_BLOCK group from
+    # heuristics/triton_codegen/reduction_rules.group_r0, and persistent
+    # reductions (which have no R0_BLOCK). Anchoring looped reductions to one
+    # R0_BLOCK group lets strict-order online tuning vary XBLOCK/num_warps
+    # without changing summation order, unlike max_autotune_reduction which
+    # sweeps multiple R0_BLOCK values. Turns single-config kernels into raced
+    # ones, increasing first-call compile time and making non-deterministic
+    # output bits depend on the race. Not applied under batch_invariant or
+    # deterministic modes.
+    reduction_rule_group: bool = (
+        os.environ.get("TORCHINDUCTOR_REDUCTION_RULE_GROUP", "0") == "1"
+    )
+
     # torchTLX enablement. None (off) means TLX is never considered (standard
     # Inductor behavior); "allow" lets TLX compete via autotuning; "force"
     # uses only TLX templates plus forced epilogue fusion. Also a no-op
