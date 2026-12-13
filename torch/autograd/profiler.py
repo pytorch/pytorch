@@ -589,7 +589,8 @@ class profile:
             raise RuntimeError(
                 "export_perfetto_trace() requires PyTorch built with Kineto support"
             )
-        if getattr(self, "kineto_results", None) is None:
+        kineto_results = getattr(self, "kineto_results", None)
+        if kineto_results is None:
             raise RuntimeError(
                 "Profiler must be exited before exporting perfetto trace"
             )
@@ -600,7 +601,7 @@ class profile:
                 "torch.autograd.profiler.profile.export_perfetto_trace(); "
                 "use torch.profiler.profile.export_perfetto_trace() instead"
             )
-        self.kineto_results.save_perfetto(path)
+        kineto_results.save_perfetto(path)
 
     def export_stacks(self, path: str, metric: str = "self_cpu_time_total"):
         self._ensure_function_events()
