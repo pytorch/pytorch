@@ -1740,6 +1740,33 @@ class TestFakeTensor(_TestFakeTensorHelpers, TestCase):
             with FakeTensorMode():
                 y = x[0]
 
+    @skipIfCppFakeTensor("C++ fallback constant-props before validating inputs")
+    def test_fake_mode_error_number_ops(self):
+        # _to_copy/add/... allow numbers as tensors, which used to constant-prop
+        # a real tensor input instead of rejecting it, see gh-107582.
+        from torch._subclasses.fake_tensor import fake_tensor_tls
+
+        x = torch.tensor(0.5)
+        with FakeTensorMode():
+            for fn in (
+                lambda: x.to(torch.int),
+                lambda: x.to(torch.float64),
+                lambda: torch.ops.aten._to_copy(x, dtype=torch.int),
+                lambda: torch.add(x, 1),
+            ):
+                with self.assertRaisesRegex(AssertionError, "convert all Tensors"):
+                    fn()
+            self.assertIsInstance(torch.mul(2, 3), FakeTensor)
+
+        with FakeTensorMode(allow_non_fake_inputs=True) as mode:
+            self.assertIs(maybe_get_fake_mode(x.to(torch.int)), mode)
+
+        with (
+            patch.object(fake_tensor_tls, "allow_non_fake_inputs_override", True),
+            FakeTensorMode() as mode,
+        ):
+            self.assertIs(maybe_get_fake_mode(x.to(torch.int)), mode)
+
     def test_no_tag_func(self):
         import functools
 

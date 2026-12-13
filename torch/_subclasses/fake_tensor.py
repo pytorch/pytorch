@@ -1681,6 +1681,11 @@ class FakeTensorConverter:
         return out
 
 
+def _non_fake_inputs_allowed(fake_mode: FakeTensorMode | CppFakeTensorMode) -> bool:
+    override = fake_tensor_tls.allow_non_fake_inputs_override
+    return fake_mode.allow_non_fake_inputs if override is None else override
+
+
 @overload
 def _validate_and_convert_non_fake_tensors(
     fake_mode: FakeTensorMode,
@@ -1727,12 +1732,7 @@ def _validate_and_convert_non_fake_tensors(
                 raise AssertionError(
                     f"Can't call metadata mutating ops on non-Fake Tensor inputs. Found in {render_call(func, args, kwargs)}"
                 )
-            allow_non_fake_inputs = (
-                fake_mode.allow_non_fake_inputs
-                if fake_tensor_tls.allow_non_fake_inputs_override is None
-                else fake_tensor_tls.allow_non_fake_inputs_override
-            )
-            if not allow_non_fake_inputs:
+            if not _non_fake_inputs_allowed(fake_mode):
                 if is_fake_tensor(x):
                     x_fake_mode = maybe_get_fake_mode(x)
                     if x_fake_mode is not fake_mode:
@@ -3856,11 +3856,17 @@ class FakeTensorMode(TorchDispatchMode, metaclass=abc.ABCMeta):
         #    (Note that you can always call a lift fn manually, so we do
         #    have to check if there are any fake tensors!)
         # 2, Some functions that allow Python numbers to bind to Tensors, e.g, torch.div
+        #    The numbers arrive as Python scalars, so any Tensor here is a real
+        #    one and must go through validate_and_convert_non_fake_tensors.
         if (is_lift_func and not flat_arg_fake_tensors) or (
             should_allow_numbers_as_tensors(func)
             and not has_symbolic_sizes
             and not flat_arg_fake_tensors
             and not device_conversion_skip_const_prop
+            and (
+                _non_fake_inputs_allowed(self)
+                or not any(isinstance(a, Tensor) for a in flat_args)
+            )
         ):
             if not all(t.constant is not None for t in flat_arg_fake_tensors):
                 raise AssertionError(
