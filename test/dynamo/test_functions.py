@@ -7504,6 +7504,47 @@ class GraphModule(torch.nn.Module):
         self.assertEqual(name, "add")
         self.assertTrue(is_method)
 
+    def test_types_method_type(self):
+        class Foo:
+            pass
+
+        def add(self, x):
+            return x + 1
+
+        obj = Foo()
+
+        @torch.compile(backend="eager", fullgraph=True)
+        def fn(x):
+            m_user = types.MethodType(add, obj)
+            m_lambda = types.MethodType(lambda s, y: y * 2, obj)
+            m_builtin = types.MethodType(id, obj)
+            obj.m = m_builtin
+            out = (m_user(x), m_lambda(x), m_builtin() == id(obj))
+            return out, m_user.__self__ is obj, m_builtin.__func__ is id, m_lambda
+
+        x = torch.ones(3)
+        (out_user, out_lambda, same_id), self_ok, func_ok, m_lambda = fn(x)
+        self.assertEqual(out_user, x + 1)
+        self.assertEqual(out_lambda, x * 2)
+        self.assertTrue(same_id and self_ok and func_ok)
+        self.assertIsInstance(obj.m, types.MethodType)
+        self.assertEqual(obj.m(), id(obj))
+        self.assertIsInstance(m_lambda, types.MethodType)
+        self.assertIs(m_lambda.__self__, obj)
+        self.assertEqual(m_lambda(x), x * 2)
+
+    def test_types_method_type_none_instance(self):
+        @torch.compile(backend="eager", fullgraph=True)
+        def fn(x):
+            try:
+                types.MethodType(id, None)
+            except TypeError:
+                return x + 1
+            return x
+
+        x = torch.ones(3)
+        self.assertEqual(fn(x), x + 1)
+
     def test_disable_on_method_still_graph_breaks(self):
         """`torch.compiler.disable` on a method must keep skipping inlining.
 
