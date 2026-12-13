@@ -36,7 +36,6 @@ from ..exc import (
     handle_observed_exception,
     ObservedException,
     ObservedTypeError,
-    ObservedUserStopIteration,
     raise_observed_exception,
     raise_type_error,
     unimplemented,
@@ -79,7 +78,7 @@ from .object_protocol import (
     generic_richcompare_bool,
     maybe_get_python_type,
     pyindex_check,
-    pyiter_next,
+    pyiter_next_or_none,
     pylist_check,
     pylong_as_ssize_t,
     pynumber_as_ssize_t,
@@ -581,12 +580,7 @@ class BaseListVariable(VariableTracker):
             with config.patch(nested_graph_breaks=False):
                 iterator = generic_getiter(tx, iterable)
                 pyobject_length_hint(tx, iterable, 8)
-                while True:
-                    try:
-                        item = pyiter_next(tx, iterator)
-                    except ObservedUserStopIteration:
-                        handle_observed_exception(tx)
-                        break
+                while (item := pyiter_next_or_none(tx, iterator)) is not None:
                     self.list_append(tx, [item], {})
 
         if len(self.items) > sz:
@@ -2705,12 +2699,7 @@ class ByteArrayVariable(VariableTracker):
             pyobject_length_hint(tx, iterable, 32)
             # One item at a time, like CPython: a bad byte must leave the rest
             # of the iterator unread, and __index__ may grow the iterable.
-            while True:
-                try:
-                    item = pyiter_next(tx, iterator)
-                except ObservedUserStopIteration:
-                    handle_observed_exception(tx)
-                    break
+            while (item := pyiter_next_or_none(tx, iterator)) is not None:
                 item = pynumber_index(tx, item)
                 if not item.is_python_constant():
                     return None
