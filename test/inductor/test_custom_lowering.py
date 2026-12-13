@@ -74,6 +74,28 @@ class TestCustomLowering(InductorTestCase):
         if torch.ops.helion_test.foo in torch._inductor.lowering.lowerings:
             raise AssertionError
 
+    def test_symint_args_lowering_promotes_with_symint(self):
+        @torch.library.custom_op("symint_lowering_test::promote", mutates_args={})
+        def promote(x: torch.Tensor, s: int) -> torch.Tensor:
+            return x.to(torch.result_type(x, s))
+
+        @promote.register_fake
+        def _(x, s):
+            return x.to(torch.result_type(x, s))
+
+        @register_lowering(torch.ops.symint_lowering_test.promote, symint_args=True)
+        def promote_lowering(x, s):
+            self.assertIsInstance(s, torch.SymInt)
+            return x
+
+        def fn(x):
+            return torch.ops.symint_lowering_test.promote(x, x.shape[0] // 2)
+
+        x = torch.arange(6) % 2 == 0
+        out = torch.compile(fn, dynamic=True, fullgraph=True)(x)
+        self.assertEqual(out.dtype, torch.int64)
+        self.assertEqual(out, fn(x))
+
     @config.patch(joint_graph_constant_folding=False)
     def test_constant_creation(self):
         class M(torch.nn.Module):

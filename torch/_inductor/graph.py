@@ -112,6 +112,7 @@ from .lowering import (
     mutate_to,
     needs_realized_inputs,
     require_contiguous,
+    symint_lowerings,
     tag_to_layout_constraint,
     unsupported_output_tensor,
     user_lowerings,
@@ -2049,6 +2050,20 @@ class GraphLowering(torch.fx.Interpreter):
             ir_value = self.env.get(input_node)
             if isinstance(ir_value, ir.TensorBox):
                 ir_value.realize()
+
+    def fetch_args_kwargs_from_env(
+        self, n: torch.fx.Node
+    ) -> tuple[tuple[Any, ...], dict[str, Any]]:
+        if n.target not in symint_lowerings:
+            return super().fetch_args_kwargs_from_env(n)
+
+        def fetch(a: torch.fx.Node) -> Any:
+            # The env holds sympy.Expr for symbolic scalars; pass the SymInts
+            # recorded on the FX nodes instead of rebuilding them from sympy.
+            val = a.meta.get("val")
+            return val if isinstance(val, SymTypes) else self.env[a]
+
+        return torch.fx.node.map_arg((n.args, n.kwargs), fetch)  # type: ignore[return-value]
 
     def run_node(self, n: torch.fx.Node) -> object:
         """Lower and execute a single FX node into Inductor IR."""
