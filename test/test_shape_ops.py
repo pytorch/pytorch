@@ -859,7 +859,7 @@ class TestShapeOps(TestCase):
             torch.ops.aten.unfold_backward(grad_in, input_sizes, 0, -1, 1)
 
     def test_repeat_zero_dims(self, device):
-        # this is a regression test checking repeatt with 0 dims
+        # this is a regression test checking repeat with 0 dims
         x = torch.ones(4, device=device)
         ret = x.repeat(0)
         self.assertEqual(ret.shape, (0,))
