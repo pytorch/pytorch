@@ -387,7 +387,7 @@ class TokenSwitchNCCL(TokenSwitch):
 
     Callers must serialize conflicting host access to mutable routing state.
     Native operations use the caller's current CUDA stream. Routing creation,
-    updates, dispatch, combine and their backward passes share staging buffers
+    dispatch, combine and their backward passes share staging buffers
     across all routing handles in a group. Use one stream per group, or
     explicitly order operations when switching streams. Receive-count reads
     and graph replays must also be ordered with all other group work. Reading
