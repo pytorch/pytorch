@@ -3097,13 +3097,31 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
                 ok = False
             return x + 1, ok
 
-        # The lru_cache wrapper is not a FunctionType, so eager allows the write.
-        # Replaying it onto the wrapper's __dict__ is tracked in #202350.
+        # The lru_cache wrapper is not a FunctionType, so eager allows the write
+        # and stores it in the wrapper's __dict__. The compiled call must replay
+        # it there too (#202350).
         x = torch.ones(1)
         ref = fn(x)
+        g.__dict__.pop("__closure__")
         res = torch.compile(fn, backend="eager")(x)
         self.assertEqual(ref, res)
         self.assertTrue(res[1])
+        self.assertIn("__closure__", g.__dict__)
+        self.assertIsNone(g.__closure__)
+        self.assertNotIn("__closure__", g.__wrapped__.__dict__)
+
+    def test_setattr_on_lru_cache_wrapper_is_replayed(self):
+        @functools.lru_cache
+        def g():
+            return 1
+
+        def fn(x):
+            g.custom_attr = 5
+            return x + 1
+
+        torch.compile(fn, backend="eager", fullgraph=True)(torch.ones(1))
+        self.assertEqual(g.custom_attr, 5)
+        self.assertNotIn("custom_attr", g.__wrapped__.__dict__)
 
     # Asserting on the graph break counters rather than on the compiled result:
     # with PYTORCH_TEST_WITH_DYNAMO=1 the harness compiles the whole test method
