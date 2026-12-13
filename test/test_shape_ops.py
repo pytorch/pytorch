@@ -858,6 +858,12 @@ class TestShapeOps(TestCase):
         with self.assertRaisesRegex(RuntimeError, "size is -1 but must be >= 0"):
             torch.ops.aten.unfold_backward(grad_in, input_sizes, 0, -1, 1)
 
+    def test_repeat_zero_dims(self, device):
+        # this is a regression test checking repeatt with 0 dims
+        x = torch.ones(4, device=device)
+        ret = x.repeat(0)
+        self.assertEqual(ret.shape, (0,))
+
     def test_repeat_negative_dims(self, device):
         x = torch.ones(4, device=device)
         with self.assertRaisesRegex(
@@ -874,20 +880,7 @@ class TestShapeOps(TestCase):
             torch.ones(1, device=device).repeat(2**32, 2**32)
 
         # original issue #106124 reported code snippet
-        erb_indices = [
-            2,
-            2,
-            2,
-            2,
-            2,
-            2,
-            2,
-            2,
-            2,
-            2,
-            2,
-            2,
-            2,
+        erb_indices = [2] * 13 + [
             5,
             5,
             7,

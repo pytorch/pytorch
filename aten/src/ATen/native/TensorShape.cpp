@@ -1912,12 +1912,12 @@ Tensor repeat(const Tensor& self, IntArrayRef repeats) {
     uint64_t numel;
     bool overflowed = c10::safe_multiplies_u64(target_size, &numel);
     TORCH_CHECK_VALUE(
-        !overflowed && numel &&
+        !overflowed &&
             numel <= static_cast<uint64_t>(std::numeric_limits<int64_t>::max()),
         "repeat: the resulting output tensor (",
         target_size,
         ") has too many elements.");
-  };
+  }
 
   Tensor xtensor = self.expand(padded_size);
 
