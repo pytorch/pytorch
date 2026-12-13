@@ -2607,8 +2607,14 @@ class Kernel(CodeGen, Generic[CSEVariableType]):
         """Whether the Triton backend compiles this kernel on its first launch rather
         than with the rest of the graph's kernels. True for the int64 version of a
         dual kernel: it only runs once a size passes int32, which most graphs never
-        see, so compiling it up front would only add compile time."""
-        return self.dual_index_dtype_version == "i64"
+        see, so compiling it up front would only add compile time. Not with
+        triton.autotune_at_compile_time (AOTInductor, precompile): the compile-time
+        autotune block launches it, and the output is meant to need no compilation
+        when it runs."""
+        return (
+            self.dual_index_dtype_version == "i64"
+            and not config.triton.autotune_at_compile_time
+        )
 
     @contextlib.contextmanager
     def set_current_node(self, node: SchedulerNode) -> Iterator[None]:
