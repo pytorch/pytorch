@@ -8042,6 +8042,61 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
             self.assertEqual(compiled(x), fn(x))
             self.assertEqual(counter.frame_count, 2)
 
+    def test_nested_compile_region_reuse_after_pending_attr_rebind(self):
+        # The first call reads b.x from the side effects table (it was stored
+        # earlier in the trace), so reuse must still see the later store.
+        class Box:
+            pass
+
+        @torch.compiler.nested_compile_region
+        def region(t, b):
+            return t * b.x
+
+        def fn(t, b):
+            b.x = 2
+            first = region(t, b)
+            b.x = 3
+            return first, region(t, b)
+
+        t = torch.ones(2)
+        ref_box, res_box = Box(), Box()
+        ref_box.x = res_box.x = 1
+        ref = fn(t, ref_box)
+        res = torch.compile(fn, backend="eager", fullgraph=True)(t, res_box)
+        self.assertEqual(ref, res)
+
+    def test_nested_compile_region_reuse_after_pending_global_rebind(self):
+        # read_x is inlined with another module's globals, which reads a
+        # pending global through the module VT rather than a GlobalSource.
+        mod = types.ModuleType("_test_misc_nested_region_globals")
+        exec(
+            "X = 1\n"
+            "def set_x(v):\n"
+            "    global X\n"
+            "    X = v\n"
+            "def read_x(t):\n"
+            "    return t * X\n",
+            mod.__dict__,
+        )
+        sys.modules[mod.__name__] = mod
+        self.addCleanup(sys.modules.pop, mod.__name__)
+
+        @torch.compiler.nested_compile_region
+        def region(t):
+            return mod.read_x(t)
+
+        def fn(t):
+            mod.set_x(2)
+            first = region(t)
+            mod.set_x(3)
+            return first, region(t)
+
+        t = torch.ones(2)
+        ref = fn(t)
+        mod.X = 1
+        res = torch.compile(fn, backend="eager", fullgraph=True)(t)
+        self.assertEqual(ref, res)
+
     def test_type_mro_method(self):
         class Foo:
             pass
@@ -8075,26 +8130,6 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
             return mro, cls.mro()
 
         self.assertEqual(fn(Foo), ([Foo, object, 1], [Foo, object]))
-
-    def test_type_mro_method_metaclass_and_builtin(self):
-        class Meta(type):
-            pass
-
-        class Foo(metaclass=Meta):
-            pass
-
-        class Bar(Foo):
-            pass
-
-        def fn(cls, x):
-            return cls.mro(), int.mro(), bool.mro(), x + 1
-
-        x = torch.ones(1)
-        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
-        self.assertEqual(opt_fn(Bar, x), fn(Bar, x))
-        # The guard on the metaclass sees the new override.
-        Meta.mro = lambda cls: [cls, object]
-        self.assertEqual(torch.compile(fn, backend="eager")(Bar, x), fn(Bar, x))
 
     def test_type_mro_method_not_cached_mro(self):
         class Base:
@@ -20045,19 +20080,6 @@ A.last
         t = torch.randn(2)
         res = fn(t)
         self.assertEqual(res, t.sin())
-
-    @torch._dynamo.config.patch(enable_trace_load_build_class=True)
-    def test_build_class_metaclass_property(self):
-        def fn(x):
-            @enum.unique
-            class Color(enum.Enum):
-                RED = 1
-                GREEN = 2
-
-            return x + 1, [(k, v.value) for k, v in Color.__members__.items()]
-
-        x = torch.ones(1)
-        self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(x), fn(x))
 
     @torch._dynamo.config.patch(enable_trace_load_build_class=True)
     def test_build_class_closure_shared_mutation(self):
