@@ -13,6 +13,7 @@
 #include <atomic>
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <memory>
 #include <optional>
 #include <set>
@@ -20,6 +21,8 @@
 #include <string_view>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
+#include <vector>
 
 namespace perfetto::protos::pbzero {
 class TrackEvent;
@@ -27,6 +30,14 @@ class TrackEvent;
 
 // @lint-ignore CLANGTIDY facebook-modularize-issue-check
 namespace KINETO_NAMESPACE {
+
+// The reserved `GpuCounterDescriptor.GpuCounterGroup` ids a producer can name.
+// Values match `perfetto::protos::pbzero::GpuCounterDescriptor` (verified via
+// static_assert in output_perfetto.cpp so this header stays pbzero-free).
+inline constexpr uint32_t kCounterGroupSystem = 1;
+inline constexpr uint32_t kCounterGroupMemory = 5;
+inline constexpr uint32_t kCounterGroupCompute = 6;
+inline constexpr uint32_t kMaxReservedCounterGroupId = 7;
 
 // Identity of a process within a distributed (multi-rank) run, resolved from
 // the trace's `distributedInfo` metadata. Gates the per-rank render-stage
@@ -135,6 +146,25 @@ class PerfettoTraceLogger {
   virtual bool handleCustomActivity(
       const ITraceActivity& activity,
       const std::string& category);
+  // Extract counter group names attached to a counter activity.
+  virtual std::vector<std::string> extractCounterGroupNames(
+      const ITraceActivity& activity) const;
+  // Return true when `deviceProperties` entries for `vendor` carry host-global
+  // physical device ids (so single-visible devices still get `#N` suffixes).
+  virtual bool deviceVendorReportsGlobalDeviceId(std::string_view vendor) const;
+  // Resolve a custom process-scoped logical-queue API label from `vendor` when
+  // the device is neither CUDA nor HIP.
+  virtual std::string resolveCustomLogicalQueueApiName(
+      std::string_view vendor) const;
+
+  void handleCounterActivity(const ITraceActivity& activity);
+  // Draw an activity as an ordinary slice on its device resource. Draws
+  // nothing when the producer registered no resource for it.
+  void emitResourceSlice(
+      const ITraceActivity& activity,
+      const std::string& category,
+      const MetadataFieldFilter& skipField = {},
+      const TrackEventExtensionWriter& writeExtension = {});
 
  private:
   enum class TrackEventKind {
@@ -174,8 +204,18 @@ class PerfettoTraceLogger {
       const MetadataFieldFilter& skipField = {},
       const TrackEventExtensionWriter& writeExtension = {});
   void emitEndEvent(const ITraceActivity& activity, uint64_t trackUuid) const;
+  uint64_t getOrCreateGenericGpuTrackUuid(const std::string& identity);
+  uint64_t getOrCreateGenericGpuRootUuid(int64_t deviceId);
+  std::string genericGpuDisplayName(int64_t deviceId) const;
   uint64_t getOrAllocateOverheadTrackUuid(const std::string& name);
   struct TraceContext;
+  uint64_t emitPhysicalGpuRootDescriptor(TraceContext& ctx, int64_t gpuId);
+  uint64_t emitDeviceChainDescriptors(
+      TraceContext& ctx,
+      int64_t deviceId,
+      bool emitUnregisteredRoot = false);
+  uint64_t getOrAllocateResourceTrackUuid(int64_t deviceId, int64_t resourceId);
+  int64_t rootDeviceId(int64_t deviceId) const;
   // Volume-driven buffer drain, called once per handleActivity call. Drains to
   // the output file every drainEveryNEvents_ emits (see drainToFile).
   void maybeFlush();
@@ -204,6 +244,23 @@ class PerfettoTraceLogger {
   uint64_t processUuid_{0};
   uint64_t profilerTrackUuid_{0};
   uint64_t nextUuid_{1};
+
+  struct DeviceCounterRegistry {
+    uint64_t iid{0};
+    std::unordered_map<std::string, uint32_t> ids;
+    uint32_t nextCounterId{1};
+    struct CounterGroup {
+      uint32_t groupId{0};
+      std::vector<uint32_t> counterIds;
+    };
+    std::map<std::string, CounterGroup> counterGroups{
+        {"compute", {kCounterGroupCompute, {}}},
+        {"system", {kCounterGroupSystem, {}}},
+        {"memory", {kCounterGroupMemory, {}}}};
+    uint32_t nextGroupId{kMaxReservedCounterGroupId + 1};
+  };
+  std::unordered_map<int64_t, DeviceCounterRegistry> deviceCounters_;
+  uint64_t nextGpuCounterDescriptorIid_{1};
 
   // Resolved once in `handleTraceStart`; default (non-distributed) until then.
   DistributedIdentity distributedIdentity_{};
@@ -235,6 +292,12 @@ class PerfettoTraceLogger {
     std::unordered_map<int64_t, ResourceEntry> resources;
   };
   std::unordered_map<int64_t, DeviceEntry> devices_;
+
+  std::string logicalQueueApiName_;
+  std::unordered_map<int64_t, std::string> gpuDisplayNames_;
+  std::unordered_map<std::string, uint64_t> genericGpuUuidByIdentity_;
+  std::unordered_map<uint64_t, std::string> genericGpuIdentityByUuid_;
+  std::unordered_map<int64_t, uint64_t> genericGpuRootUuidByDevice_;
 
   size_t activityCount_{0};
   std::set<std::string> jsonFallbackFields_;
