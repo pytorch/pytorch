@@ -381,6 +381,8 @@ class PerfettoTraceLogger : public ActivityLogger {
   void maybeFlush();
   // Serialize and flush `writer_->batch` to `outputFd_`.
   void drainToFile();
+  // Drain buffered packets and close `outputFd_` without renaming `.tmp`.
+  void flushAndCloseOutput();
   // Latched true on the first `finalizeTrace()` call. Lets the
   // destructor short-circuit a redundant second call.
   bool finalized_{false};
