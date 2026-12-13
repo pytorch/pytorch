@@ -724,7 +724,47 @@ class TestTorchDlPackDevice(TestCase):
                     error_kind == "BufferError",
                     "expected BufferError, got ",
                     error_kind);
-            }
+  }
+  {
+    // A 1 PiB request cannot be satisfied, so the allocator must
+    // report the out-of-memory kind, with no backtrace in the message.
+    struct OomError {
+      std::string kind;
+      std::string message;
+    };
+    OomError oom_error;
+    auto set_oom_error = [](void* ctx, const char* kind,
+                            const char* message) {
+      auto* error = static_cast<OomError*>(ctx);
+      error->kind = kind;
+      error->message = message;
+    };
+    DLTensor huge_prototype{};
+    huge_prototype.device.device_type = kDLCPU;
+    huge_prototype.device.device_id = 0;
+    huge_prototype.ndim = 1;
+    // 2^48 float32 elements is 1 PiB.
+    int64_t huge_shape[1] = {int64_t{1} << 48};
+    huge_prototype.shape = huge_shape;
+    huge_prototype.dtype.code = kDLFloat;
+    huge_prototype.dtype.bits = 32;
+    huge_prototype.dtype.lanes = 1;
+    DLManagedTensorVersioned* huge_out = nullptr;
+    int huge_result = api->managed_tensor_allocator(
+        &huge_prototype, &huge_out, &oom_error, set_oom_error);
+    TORCH_CHECK(
+        huge_result == -1, "Allocator should fail for a 1 PiB request");
+    TORCH_CHECK(huge_out == nullptr);
+    TORCH_CHECK(
+        oom_error.kind == "OutOfMemoryError",
+        "expected OutOfMemoryError, got ",
+        oom_error.kind);
+    TORCH_CHECK(
+        oom_error.message.find("Exception raised from") ==
+            std::string::npos,
+        "error message should not contain a C++ backtrace, got ",
+        oom_error.message);
+  }
             // Test 3: managed_tensor_from_py_object_no_sync
             {
                 std::unique_ptr<PyObject, decltype(&Py_DecRef)> py_obj(
