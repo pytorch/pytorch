@@ -2025,18 +2025,21 @@ def forward(self, arg0_1, arg1_1, arg2_1):
             (torch.empty(0, 5, dtype=torch.float32), 1, 3, 1),
         ]
         for x, dim, size, step in cases:
-            def fn(t, dim=dim, size=size, step=step):
-                y = t.clone()
-                v = y.unfold(dim, size, step)
-                v.mul_(-1)
-                return y
+            with self.subTest(shape=tuple(x.shape), dim=dim, size=size, step=step):
 
-            expected = fn(x)
-            out_func = _functionalize(fn, reapply_views=True, crossref=self.crossref)(x)
-            self.assertEqual(out_func, expected)
+                def fn(t, dim=dim, size=size, step=step):
+                    y = t.clone()
+                    v = y.unfold(dim, size, step)
+                    v.mul_(-1)
+                    return y
 
-            out_compiled = torch.compile(fn, backend="aot_eager", fullgraph=True)(x)
-            self.assertEqual(out_compiled, expected)
+                if not self.crossref:
+                    self.assert_functionalization(fn, x, reapply_views=False)
+                self.assert_functionalization(fn, x, reapply_views=True)
+
+                torch._dynamo.reset()
+                out_compiled = torch.compile(fn, backend="aot_eager", fullgraph=True)(x)
+                self.assertEqual(out_compiled, fn(x))
 
     def test_unfold_mutation_dynamic_shapes(self):
         def fn(x):

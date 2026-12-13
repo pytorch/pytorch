@@ -410,15 +410,16 @@ Tensor FunctionalInverses::unfold_inverse(const Tensor& base, const Tensor& muta
       return mutated_view.as_strided_symint(
           base.sym_sizes(), base.sym_strides(), base.sym_storage_offset());
     } else {
-      // I think autograd and the functionalization pass want the exact same thing here, but need to test to confirm.
-      // unfold_backward() is safe to use here because it is NOT a view op.
-      // (note: technically, we'll have an extra memory copy.
-      // We'd need to add an aliasing version of unfold_backward to fix that though).
+      // unfold_backward() is not a view op, so it is safe to use here.
+      // Unlike autograd (which zero-fills elements not covered by any window),
+      // functionalization must preserve uncovered elements from `base`.
+      const bool has_dims = base.dim() > 0;
+      const int64_t dim = has_dims ? at::maybe_wrap_dim(dimension, base.dim()) : 0;
+      const c10::SymInt num_windows = has_dims ? mutated_view.sym_size(dim) : c10::SymInt(1);
+
       bool has_internal_overlap = false;
       if (inverse_return_mode == InverseReturnMode::ViewOrScatterInverse &&
-          size > step && base.dim() > 0) {
-        const auto dim = at::maybe_wrap_dim(dimension, base.dim());
-        const auto num_windows = mutated_view.sym_size(dim);
+          size > step && has_dims) {
         has_internal_overlap =
             TORCH_GUARD_OR_TRUE(num_windows.sym_gt(1)) &&
             TORCH_GUARD_OR_TRUE(base.sym_numel().sym_ne(0));
@@ -433,9 +434,7 @@ or removing the mutation from your model."
       auto scattered = at::unfold_backward_symint(
           mutated_view, base.sym_sizes(), dimension, size, step);
       bool fully_covered = size > 0;
-      if (fully_covered && base.dim() > 0) {
-        const auto dim = at::maybe_wrap_dim(dimension, base.dim());
-        const auto num_windows = mutated_view.sym_size(dim);
+      if (fully_covered && has_dims) {
         const auto dim_size = base.sym_size(dim);
         fully_covered =
             (size >= step || TORCH_STATICALLY_KNOWN_TRUE(num_windows.sym_le(1))) &&
