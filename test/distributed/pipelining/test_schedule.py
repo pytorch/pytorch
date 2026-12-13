@@ -5,6 +5,7 @@ import csv
 import logging
 import os
 from datetime import timedelta
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 from model_registry import MultiMLP
@@ -2085,6 +2086,78 @@ class TestSchedulePlan(TestCase):
             },
         )
 
+    @parametrize("overlap", [False, True])
+    @parametrize("backward_type", [B, I])
+    def test_backward_send_waits_for_peer_consumption(self, overlap, backward_type):
+        forward = _Action(1, F, 1)
+        if overlap:
+            forward = _Action(-1, OVERLAP_F_B, sub_actions=(forward,))
+        actions = {
+            0: [
+                _Action(0, SEND_F, 0),
+                _Action(0, RECV_B, 0),
+                _Action(0, backward_type, 0),
+                _Action(0, SEND_F, 1),
+            ],
+            1: [
+                _Action(1, RECV_F, 0),
+                _Action(1, F, 0),
+                _Action(1, backward_type, 0),
+                _Action(1, SEND_B, 0),
+                _Action(1, RECV_F, 1),
+                forward,
+                _Action(1, B, 1),
+            ],
+        }
+        lowered = _add_wait_send(actions)
+        wait = _Action(1, WAIT_SEND_B, 0)
+        self.assertEqual(lowered[1].index(wait), lowered[1].index(forward) + 1)
+        _validate_send_waits(lowered)
+
+    @parametrize("group_size", [2, 4])
+    @parametrize("local_stages", [2, 4])
+    def test_interleaved_backward_sends_do_not_grow_with_microbatches(
+        self, group_size, local_stages
+    ):
+        peaks = []
+        for n_microbatches in (32, 128):
+            stages = [
+                MockPipelineStage(
+                    group_size=group_size,
+                    group_rank=0,
+                    num_stages=group_size * local_stages,
+                )
+                for _ in range(local_stages)
+            ]
+            schedule = ScheduleInterleaved1F1B(stages, n_microbatches)
+            rank_peaks = []
+            for actions in schedule.pipeline_order_with_comms.values():
+                pending = peak = 0
+                for action in actions:
+                    if action.computation_type == SEND_B:
+                        pending += 1
+                        peak = max(peak, pending)
+                    elif action.computation_type == WAIT_SEND_B:
+                        pending -= 1
+                self.assertEqual(pending, 0)
+                rank_peaks.append(peak)
+            peaks.append(rank_peaks)
+            _validate_send_waits(schedule.pipeline_order_with_comms)
+            _simulate_comms_compute(
+                {
+                    rank: [
+                        a
+                        for a in actions
+                        if a.computation_type
+                        not in (UNSHARD, RESHARD, REDUCE_GRAD, WAIT_REDUCE_GRAD)
+                    ]
+                    for rank, actions in schedule.pipeline_order_with_comms.items()
+                },
+                lambda stage: schedule.stage_index_to_group_rank[stage],
+                schedule._num_stages,
+            )
+        self.assertEqual(peaks[0], peaks[1])
+
     @parametrize(
         "actions,error",
         [
@@ -2311,6 +2384,34 @@ class TestSchedulePlan(TestCase):
             _, uncapped_remaining = self._outstanding_sends(uncapped[rank])
             self.assertLessEqual(peak, 4)
             self.assertLessEqual(remaining, uncapped_remaining)
+
+    @parametrize("n_microbatches", [32, 128])
+    @parametrize("cap", [8, 16])
+    def test_interleaved_send_budget_preserves_progress(self, n_microbatches, cap):
+        stages = [
+            MockPipelineStage(group_size=4, group_rank=0, num_stages=16)
+            for _ in range(4)
+        ]
+        schedule = ScheduleInterleaved1F1B(
+            stages, n_microbatches, max_outstanding_sends=cap
+        )
+        for actions in schedule.pipeline_order_with_comms.values():
+            peak, remaining = self._outstanding_sends(actions)
+            self.assertLessEqual(peak, cap)
+            self.assertEqual(remaining, 0)
+        _simulate_comms_compute(
+            {
+                rank: [
+                    action
+                    for action in actions
+                    if action.computation_type
+                    not in (UNSHARD, RESHARD, REDUCE_GRAD, WAIT_REDUCE_GRAD)
+                ]
+                for rank, actions in schedule.pipeline_order_with_comms.items()
+            },
+            lambda stage: schedule.stage_index_to_group_rank[stage],
+            schedule._num_stages,
+        )
 
     def test_send_budget_preserves_non_wait_actions(self):
         uncapped = self._wait_send_schedule()
@@ -3660,6 +3761,43 @@ class TestScheduleLowering(ScheduleLoweringTestBase):
 
 class TestScheduleLoweringDevice(ScheduleLoweringTestBase):
     hw_classification = HardwareClassification.ACCELERATOR
+
+    def test_backward_send_buffer_memory_is_bounded(self, device):
+        device_module = torch.get_device_module(torch.device(device).type)
+        peaks = []
+        for n_microbatches in (32, 128):
+            stages = [
+                MockPipelineStage(group_size=2, group_rank=0, num_stages=8)
+                for _ in range(4)
+            ]
+            schedule = ScheduleInterleaved1F1B(stages, n_microbatches)
+            tracker = _PendingSendTracker()
+            device_module.synchronize(device)
+            start = device_module.memory_allocated(device)
+            device_module.reset_peak_memory_stats(device)
+            for action in schedule.pipeline_order_with_comms[1]:
+                key = (SEND_B, action.stage_index, action.microbatch_index)
+                if action.computation_type == SEND_B:
+                    # Keep real device storage alive through the same ownership
+                    # path as P2POp.tensor, without requiring a second GPU.
+                    tracker.register(
+                        key,
+                        [
+                            SimpleNamespace(
+                                tensor=torch.empty(
+                                    1024 * 1024, dtype=torch.uint8, device=device
+                                )
+                            )
+                        ],
+                        [MagicMock()],
+                    )
+                elif action.computation_type == WAIT_SEND_B:
+                    tracker.wait(key)
+            tracker.assert_empty()
+            device_module.synchronize(device)
+            peaks.append(device_module.max_memory_allocated(device) - start)
+            self.assertEqual(device_module.memory_allocated(device), start)
+        self.assertEqual(peaks[0], peaks[1])
 
     def test_grad_with_v_schedule(self, device):
         """
