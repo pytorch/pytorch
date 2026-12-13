@@ -45,6 +45,7 @@ from torch.distributed._shard.sharded_tensor import (
     ShardMetadata,
 )
 from torch.nn.parallel import DistributedDataParallel
+from torch.nn.parallel.distributed import _MixedPrecision
 from torch.testing._internal.common_distributed import (
     create_device,
     MultiProcessTestCase,
@@ -2243,6 +2244,21 @@ class DistributedDataParallelTest(
     @requires_gloo()
     def test_gloo_backend_cpu_module(self):
         self._test_gloo_backend([torch.device("cpu")], None)
+
+    @requires_gloo()
+    def test_mixed_precision_casts_only_floating_point_buffers(self):
+        c10d.init_process_group(
+            backend="gloo",
+            store=c10d.FileStore(self.file_name, self.world_size),
+            rank=self.rank,
+            world_size=self.world_size,
+        )
+        model = DistributedDataParallel(
+            nn.BatchNorm1d(4),
+            mixed_precision=_MixedPrecision(buffer_dtype=torch.bfloat16),
+        )
+        self.assertEqual(model.module.running_mean.dtype, torch.bfloat16)
+        self.assertEqual(model.module.num_batches_tracked.dtype, torch.int64)
 
     @requires_gloo()
     def test_gloo_backend_cpu_module_grad_is_view(self):
