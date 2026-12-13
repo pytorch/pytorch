@@ -1215,7 +1215,9 @@ def _thread_patches() -> dict[
 ]:
     patches = getattr(_thread_patches_tls, "patches", None)
     if patches is None:
-        patches = {}
+        patches: dict[
+            tuple[int, str], list[tuple["_PatchedFn", Callable[..., Any]]]
+        ] = {}
         _thread_patches_tls.patches = patches
     return patches
 
@@ -1263,16 +1265,18 @@ def _make_trampoline(original: Any, key: tuple[int, str]) -> Callable[..., Any]:
     trampoline._fx_patch_keys = [key]  # type: ignore[attr-defined]
     _known_trampolines.add(trampoline)
     if fallback is not _MISSING and fallback is not None:
-        setattr(trampoline, "__wrapped__", fallback)
+        trampoline.__wrapped__ = fallback  # type: ignore[attr-defined]
         prepare = getattr(fallback, "__prepare_scriptable__", None)
         if callable(prepare):
-            setattr(trampoline, "__prepare_scriptable__", prepare)
+            trampoline.__prepare_scriptable__ = prepare  # type: ignore[attr-defined]
         else:
 
             def __prepare_scriptable__() -> Any:
                 return fallback
 
-            setattr(trampoline, "__prepare_scriptable__", __prepare_scriptable__)
+            trampoline.__prepare_scriptable__ = (  # type: ignore[attr-defined]
+                __prepare_scriptable__
+            )
         for attr in ("__name__", "__qualname__", "__doc__", "__module__"):
             value = getattr(fallback, attr, None)
             if value is not None:
@@ -1704,12 +1708,14 @@ def _resolve_lazy_imports(
     in, reverted.
 
     Reading an unresolved lazy import runs its module body with this thread's
-    patches suspended and FX's tracing flag cleared. The shared slot still holds
-    the trampoline (so identity checks and ``from m import f`` see it, and a
-    captured trampoline keeps dispatching to the original once this thread has
-    no patch); a *call* through the trampoline uses the original. This covers
-    only the scopes FX scans (the traced function's globals, the autowrap
-    modules, the wrapped names and each called submodule's
+    patches suspended and FX's tracing flag cleared. Shared slots still hold
+    their trampolines (other threads keep seeing them; a *call* through a
+    trampoline uses the original while this thread has no patch). A resolve that
+    reads such a slot would otherwise permanently bind the trampoline into
+    ``frame_dict``; after each name resolves we replace a trampoline binding
+    with the original so the importer matches a fully reverted patch window.
+    This covers only the scopes FX scans (the traced function's globals, the
+    autowrap modules, the wrapped names and each called submodule's
     ``forward.__globals__``); a lazy global read by any other code during the
     trace still resolves under FX's patches.
     ``importlib.is_lazy_import`` exists only on PEP 690-style lazy-import runtimes
@@ -1736,7 +1742,12 @@ def _resolve_lazy_imports(
             stack.enter_context(_maybe_revert_all_patches(current))
             current = current.outer
         for name in lazy_names:
-            _ = frame_dict[name]
+            value = frame_dict[name]
+            # Suspend leaves trampolines in other modules' slots; do not let a
+            # from-import capture one as the importer's permanent binding.
+            unwrapped = _unwrap_fx_trampoline(value)
+            if unwrapped is not value:
+                frame_dict[name] = unwrapped
 
 
 def _is_defined_in(fn: Callable[..., Any], frame_dict: dict[str, Any]) -> bool:
