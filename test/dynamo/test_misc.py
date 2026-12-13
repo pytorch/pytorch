@@ -21488,6 +21488,29 @@ def forward(self, L_x_ : torch.Tensor):
         self.assertEqual(fn_compile_and_search(t), torch.tensor(15))
         self.assertEqual(fn_escape(t), torch.tensor(11))
 
+    def test_constant_folded_call_exception_is_catchable(self):
+        # A constant-folded method that raises must surface as an exception the
+        # traced code can catch, whatever its type.
+        pattern = re.compile("(a)")
+        match = pattern.match("a")
+
+        def fn(x):
+            results = []
+            for call in (
+                lambda: match.group(5),
+                lambda: pattern.match("a").span("missing"),
+                lambda: "{:{}}".format(1, "xx"),
+                lambda: bytearray.maketrans(b"ab", b"a"),
+            ):
+                try:
+                    call()
+                except (IndexError, ValueError) as e:
+                    results.append((type(e).__name__, str(e)))
+            return x + 1, results
+
+        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
+        self.assertEqual(fn(torch.zeros(1)), opt_fn(torch.zeros(1)))
+
     @torch._dynamo.config.patch(recompile_limit=2)
     def test_compile_exec_function_no_cache_thrash(self):
         # Issue #124269: exec'd functions must not go through wrap_inline,
