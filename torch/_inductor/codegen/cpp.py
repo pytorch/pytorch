@@ -2713,7 +2713,17 @@ class CppKernel(Kernel):
                 in_reduction: bool = False,
             ):
                 if _loop_nest.loops is None or depth == len(_loop_nest.loops):  # type: ignore[arg-type]
-                    gen_kernel(_loop_nest)
+                kernel = _loop_nest.get_kernel()
+                singleton_reduction = isinstance(kernel, CppKernelProxy) and not any(
+                    loop.is_reduction for loop in (_loop_nest.loops or [])
+                )
+                if singleton_reduction:
+                    code.splice(get_reduction_prefix_suffix(kernel))
+                gen_kernel(_loop_nest)
+                if singleton_reduction:
+                    code.splice(
+                        get_reduction_prefix_suffix(kernel, is_suffix=True)
+                    )
                 else:
                     gen_loop_with_reduction(_loop_nest, depth, in_reduction)
 
