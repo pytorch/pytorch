@@ -6,7 +6,6 @@ from typing import ClassVar
 
 import torch
 from torch import distributed as dist
-from torch._utils import _get_device_module
 from torch.distributed.device_mesh import init_device_mesh
 from torch.distributed.fsdp.fully_sharded_data_parallel import (
     CPUOffload,
@@ -27,7 +26,7 @@ from torch.distributed.tensor.parallel import (
     RowwiseParallel,
 )
 from torch.testing._internal.common_device_type import instantiate_device_type_tests
-from torch.testing._internal.common_distributed import requires_world_size
+from torch.testing._internal.common_distributed import skip_if_lt_x_gpu
 from torch.testing._internal.common_fsdp import FSDPTestContinuous
 from torch.testing._internal.common_utils import (
     HardwareClassification,
@@ -89,10 +88,6 @@ class TestTPFSDPIntegration(FSDPTestContinuous):
     """Tests TP + FSDP integration."""
 
     hw_classification = HardwareClassification.ACCELERATOR
-
-    @property
-    def world_size(self) -> int:
-        return _get_device_module(self.device_type).device_count()
 
     # The workers are reused for every test in this class, and each new mesh adds
     # NCCL communicators that hold /dev/shm until the workers exit, so build the
@@ -255,7 +250,7 @@ class TestTPFSDPIntegration(FSDPTestContinuous):
                 ).reshape(-1)
         return torch.cat(all_grads_per_param).contiguous()
 
-    @requires_world_size(4)
+    @skip_if_lt_x_gpu(4)
     def test_fsdp_tp_integration(self, device):
         self.run_subtests(
             {
@@ -381,7 +376,7 @@ class TestTPFSDPIntegration(FSDPTestContinuous):
         tp_fsdp_out = tp_fsdp_model(inp)
         self.assertEqual(fsdp_out, tp_fsdp_out)
 
-    @requires_world_size(4)
+    @skip_if_lt_x_gpu(4)
     def test_fsdp_tp_extension_grad(self, device):
         """
         Tests TP + FSDP extension with correct gradient (i.e. no ACT)
@@ -434,7 +429,7 @@ class TestTPFSDPIntegration(FSDPTestContinuous):
         for grad in grads:
             self.assertFalse(grad.isnan().any().item())
 
-    @requires_world_size(4)
+    @skip_if_lt_x_gpu(4)
     def test_fsdp_tp_sync_module_state(self, device):
         mesh_2d = self._get_dp_tp_mesh(torch.device(device).type)
         tp_mesh = mesh_2d["tp"]
