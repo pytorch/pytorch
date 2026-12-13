@@ -776,6 +776,9 @@ class ConditionalMultiKernel(MultiKernelBase):
                     wrapper.writeline(wrapper.make_buffer_allocation(ws))
                     if ws.zero_mode != WorkspaceZeroMode.UNINITIALIZED:
                         wrapper.writeline(wrapper.make_zero_buffer(ws.get_name()))
+                    # The compile-time autotune block launches every choice, with no
+                    # branches, so it allocates each choice's workspaces.
+                    wrapper.generate_autotune_workspace_allocation(ws)
                 kernel.call_kernel(kernel.kernel_name)
                 if names := [*buffers, *(ws.get_name() for ws in in_branch)]:
                     wrapper.writeline(wrapper.make_free_by_names(names))
