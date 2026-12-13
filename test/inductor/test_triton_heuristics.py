@@ -841,9 +841,13 @@ class TestTritonHeuristics(TestCase):
             expected_max_configs,
         )
 
-    def test_rocm_persistent_tiled_max_autotune_configs_remain_tiled(self):
+    @parametrize("gfx1250", (False, True))
+    def test_rocm_persistent_tiled_max_autotune_configs_remain_tiled(self, gfx1250):
         size_hints = {"x": 2048, "y": 16, "r0_": 512}
-        triton_meta = {"device": self._fake_rocm_device_properties()}
+        device = self._fake_rocm_device_properties()
+        if gfx1250:
+            device = device._replace(cc="gfx1250", warp_size=32)
+        triton_meta = {"device": device}
         heuristic = ROCmReductionHeuristic()
 
         default_configs = heuristic.get_persistent_configs(
@@ -986,6 +990,9 @@ class TestTritonHeuristics(TestCase):
         for case, base_case in zip(cases, base):
             self.assertLessEqual(set(base_case[3]), set(case[3]), case[:3])
             extended += len(set(case[3])) > len(set(base_case[3]))
+            if case[0] == "reduction" and len(set(case[3])) > len(set(base_case[3])):
+                # The added short-row configs are not benchmarked twice.
+                self.assertEqual(len(case[3]), len(set(case[3])), case[:3])
         self.assertGreater(extended, 0)
         one_wave = triton_config_to_hashable(
             triton.Config({"XBLOCK": 256}, num_warps=1, num_stages=1)
