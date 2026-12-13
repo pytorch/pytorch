@@ -69,7 +69,8 @@ import torch._guards
 from torch._utils_internal import get_file_path_2
 
 from . import config
-from .utils import counters, format_source_range
+from ._source_range_format import format_source_range
+from .utils import counters
 
 
 if TYPE_CHECKING:
@@ -611,6 +612,22 @@ def raise_type_error(tx: InstructionTranslatorBase, msg: str) -> NoReturn:
 def raise_value_error(tx: InstructionTranslatorBase, msg: str) -> NoReturn:
     """Raise a ValueError as an observed exception during tracing."""
     raise_observed_exception(ValueError, tx, args=[msg])
+
+
+def raise_name_error(tx: InstructionTranslatorBase, name: str) -> NoReturn:
+    """Raise a NameError as an observed exception during tracing.
+
+    `kwargs` keeps the built exception's `.name` set to `name`, matching what
+    CPython sets; test_exceptions.py asserts it.
+    """
+    from .variables import ConstantVariable
+
+    raise_observed_exception(
+        NameError,
+        tx,
+        args=[f"name '{name}' is not defined"],
+        kwargs={"name": ConstantVariable.create(name)},
+    )
 
 
 def handle_observed_exception(tx: Any) -> None:

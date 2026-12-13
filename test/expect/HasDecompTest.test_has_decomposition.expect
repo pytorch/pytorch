@@ -180,6 +180,9 @@ aten::_foreach_atan_
 aten::_foreach_ceil
 aten::_foreach_ceil.out
 aten::_foreach_ceil_
+aten::_foreach_clamp
+aten::_foreach_clamp.out
+aten::_foreach_clamp_
 aten::_foreach_clamp_max.List
 aten::_foreach_clamp_max.List_out
 aten::_foreach_clamp_max.Scalar
@@ -397,6 +400,7 @@ aten::_grid_sampler_2d_cpu_fallback
 aten::_grid_sampler_2d_cpu_fallback.out
 aten::_grid_sampler_2d_cpu_fallback_backward
 aten::_grouped_mm
+aten::_grouped_mm.out
 aten::_has_same_storage_numel
 aten::_histogramdd_bin_edges
 aten::_histogramdd_bin_edges.out
@@ -516,8 +520,11 @@ aten::_philox_key_fold_in
 aten::_philox_key_fold_in.Tensor
 aten::_philox_key_split
 aten::_philox_normal
+aten::_philox_normal.Tensor
+aten::_philox_normal.Tensor_out
 aten::_philox_normal.out
 aten::_philox_normal_
+aten::_philox_normal_.Tensor
 aten::_philox_randint
 aten::_philox_randint.out
 aten::_philox_randint_
@@ -673,6 +680,8 @@ aten::_upsample_bilinear2d_aa
 aten::_upsample_bilinear2d_aa.out
 aten::_upsample_bilinear2d_aa_backward
 aten::_upsample_bilinear2d_aa_backward.grad_input
+aten::_upsample_inter_area2d
+aten::_upsample_inter_area2d.out
 aten::_upsample_lanczos2d_aa
 aten::_upsample_lanczos2d_aa.out
 aten::_upsample_lanczos2d_aa_backward

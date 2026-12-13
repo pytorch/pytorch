@@ -28,6 +28,7 @@ from torch._dynamo.testing import (
     CompileCounterWithBackend,
     normalize_gm,
 )
+from torch._functorch._aot_autograd.utils import get_device_rng_state
 from torch._functorch.partitioners import has_recomputable_rng_ops, is_rng_op
 from torch._higher_order_ops.wrap import tag_activation_checkpoint
 from torch.fx.experimental.sym_node import SymNode
@@ -50,6 +51,7 @@ from torch.testing._internal.common_utils import (
     parametrize,
     skipIfXpu,
     TEST_CUDA,
+    TEST_XPU,
 )
 from torch.testing._internal.inductor_utils import HAS_TRITON, requires_triton
 from torch.testing._internal.two_tensor import TwoTensor
@@ -898,7 +900,6 @@ class ActivationCheckpointingViaTagsTests(ActivationCheckpointingViaTagsTestBase
         wrap_node = find_first_node(cnt.graphs[0], tag_activation_checkpoint)
         self.assertEqual(len(wrap_node.args), 3)
 
-    @unittest.skipIf(IS_WINDOWS, "torch.compile doesn't work with windows")
     @parametrize(
         "partition_fn",
         [
@@ -1037,7 +1038,6 @@ class ActivationCheckpointingViaTagsTests(ActivationCheckpointingViaTagsTestBase
         "requires_triton for CUDA and XPU",
         device_type=("cuda", "xpu"),
     )
-    @unittest.skipIf(IS_WINDOWS, "torch.compile doesn't work with windows")
     @parametrize(
         "partition_fn",
         [
@@ -1097,7 +1097,6 @@ class ActivationCheckpointingViaTagsTests(ActivationCheckpointingViaTagsTestBase
         "requires_triton for CUDA and XPU",
         device_type=("cuda", "xpu"),
     )
-    @unittest.skipIf(IS_WINDOWS, "torch.compile doesn't work with windows")
     @parametrize(
         "partition_fn",
         [
@@ -1153,7 +1152,6 @@ class ActivationCheckpointingViaTagsTests(ActivationCheckpointingViaTagsTestBase
         self._compare_orig_and_checkpointed_fns(gn, fn, x, y)
 
     @requires_triton()
-    @unittest.skipIf(IS_WINDOWS, "torch.compile doesn't work with windows")
     @parametrize(
         "partition_fn",
         [
@@ -1231,7 +1229,6 @@ class ActivationCheckpointingViaTagsTests(ActivationCheckpointingViaTagsTestBase
         "requires_triton for CUDA and XPU",
         device_type=("cuda", "xpu"),
     )
-    @unittest.skipIf(IS_WINDOWS, "torch.compile doesn't work with windows")
     @parametrize(
         "partition_fn",
         [
@@ -1292,7 +1289,6 @@ class ActivationCheckpointingViaTagsTests(ActivationCheckpointingViaTagsTestBase
         "requires_triton for CUDA and XPU",
         device_type=("cuda", "xpu"),
     )
-    @unittest.skipIf(IS_WINDOWS, "torch.compile doesn't work with windows")
     @parametrize(
         "partition_fn",
         [
@@ -1368,7 +1364,6 @@ class ActivationCheckpointingViaTagsTests(ActivationCheckpointingViaTagsTestBase
         "requires_triton for CUDA and XPU",
         device_type=("cuda", "xpu"),
     )
-    @unittest.skipIf(IS_WINDOWS, "torch.compile doesn't work with windows")
     @parametrize(
         "partition_fn",
         [
@@ -1425,7 +1420,6 @@ class ActivationCheckpointingViaTagsTests(ActivationCheckpointingViaTagsTestBase
         "requires_triton for CUDA and XPU",
         device_type=("cuda", "xpu"),
     )
-    @unittest.skipIf(IS_WINDOWS, "torch.compile doesn't work with windows")
     @parametrize(
         "partition_fn",
         [
@@ -1481,7 +1475,6 @@ class ActivationCheckpointingViaTagsTests(ActivationCheckpointingViaTagsTestBase
         "requires_triton for CUDA and XPU",
         device_type=("cuda", "xpu"),
     )
-    @unittest.skipIf(IS_WINDOWS, "torch.compile doesn't work with windows")
     @parametrize(
         "partition_fn",
         [
@@ -1597,7 +1590,6 @@ class ActivationCheckpointingViaTagsTests(ActivationCheckpointingViaTagsTestBase
         "requires_triton for CUDA and XPU",
         device_type=("cuda", "xpu"),
     )
-    @unittest.skipIf(IS_WINDOWS, "torch.compile doesn't work with windows")
     @torch._inductor.config.patch(fallback_random=True)
     @parametrize(
         "partition_fn",
@@ -1835,6 +1827,10 @@ class ActivationCheckpointingViaTagsTests(ActivationCheckpointingViaTagsTestBase
         prefer_cudnn = cudnn_version > 91500 and dprops.major in (9, 10)
         if prefer_cudnn and torch.version.cuda and TEST_CUDA:
             sdpa_op = torch.ops.aten._scaled_dot_product_cudnn_attention.default
+        elif torch.version.xpu and TEST_XPU:
+            sdpa_op = (
+                torch.ops.aten._scaled_dot_product_fused_attention_overrideable.default
+            )
         else:
             sdpa_op = torch.ops.aten._scaled_dot_product_flash_attention.default
         self.assertTrue(count_ops(fwd_graph, [], freq=1, op=sdpa_op))
@@ -2783,6 +2779,23 @@ cos: aten.cos.default -> PREFER_RECOMPUTE""",
         x = torch.randn(8, 8, requires_grad=True)
         with self.assertRaisesRegex(RuntimeError, "conflicting budgets"):
             cfn(x).backward()
+
+    @parametrize("case", ["identity", "sin_of_identity", "identity_of_other_input"])
+    def test_checkpoint_noop_folded_into_graph_input(self, case):
+        # Inductor's no-op removal folds `t * 1` into the graph input t and copies
+        # the checkpoint recompute tag onto it (#199258).
+        body = {
+            "identity": lambda x, c: x * 1,
+            "sin_of_identity": lambda x, c: (x * 1).sin(),
+            "identity_of_other_input": lambda x, c: x * (c * 1.0),
+        }[case]
+
+        def fn(x, c):
+            return checkpoint(body, x, c, use_reentrant=False)
+
+        x = torch.randn(32, requires_grad=True)
+        c = torch.randn(32)
+        self._validate(fn, "inductor", x, c)
 
 
 instantiate_parametrized_tests(ActivationCheckpointingViaTagsGenericTests)
@@ -3810,6 +3823,56 @@ instantiate_device_type_tests(
 )
 
 
+class ActivationCheckpointingRngStateTests(torch._dynamo.test_case.TestCase):
+    hw_classification = HardwareClassification.ACCELERATOR
+
+    @skipIf(
+        not HAS_TRITON,
+        "requires_triton for CUDA and XPU",
+        device_type=("cuda", "xpu"),
+    )
+    @unittest.skipIf(IS_WINDOWS, "torch.compile doesn't work with windows")
+    @torch._inductor.config.patch(fallback_random=True)
+    def test_compile_checkpoint_random_op_input_dim_matches_rng_state(self, device):
+        def gn(x):
+            return F.dropout(x, p=0.1, training=True).square()
+
+        def context_fn():
+            return create_selective_checkpoint_contexts(
+                _get_custom_policy(
+                    must_recompute_list=[torch.ops.aten.native_dropout.default]
+                )
+            )
+
+        def fn(x):
+            return torch.utils.checkpoint.checkpoint(
+                gn, x, use_reentrant=False, context_fn=context_fn
+            )
+
+        cnt = CompileCounterWithBackend("inductor")
+        compiled_fn = torch.compile(fn, backend=cnt, fullgraph=True, dynamic=True)
+        # An input dim equal to the RNG state size must not share its symbol.
+        rng_state_size = get_device_rng_state(torch.device(device)).numel()
+        for size in (rng_state_size, rng_state_size + 12):
+            x = torch.randn(size, 32, device=device, requires_grad=True)
+            x_ref = x.detach().clone().requires_grad_()
+            torch.manual_seed(5678)
+            ref = fn(x_ref)
+            ref.sum().backward()
+            torch.manual_seed(5678)
+            out = compiled_fn(x)
+            out.sum().backward()
+            self.assertEqual(out, ref)
+            self.assertEqual(x.grad, x_ref.grad)
+        # A recompile for the second size would skip the size check under test.
+        self.assertEqual(cnt.frame_count, 1)
+
+
+instantiate_device_type_tests(
+    ActivationCheckpointingRngStateTests, globals(), allow_xpu=True
+)
+
+
 class ActivationCheckpointingNonStrictTracerTests(torch._dynamo.test_case.TestCase):
     """Tests for non-strict tracing flag interaction with checkpoint."""
 
@@ -4137,6 +4200,212 @@ def forward(self, arg0_1, arg1_1):
     mm_2 = torch.ops.aten.mm.default(t, mul_2);  t = mul_2 = None
     return (mm_2,)""",
         )
+
+    def test_sac_in_scan_body_under_non_strict(self):
+        # scan min-cuts its own body, so the SAC policy must reach min-cut as
+        # recompute tags even under non-strict tracing.
+        from torch._guards import tracing, TracingContext
+        from torch._higher_order_ops.scan import scan
+        from torch._subclasses.fake_tensor import FakeTensorMode
+        from torch.fx.experimental.proxy_tensor import make_fx
+        from torch.fx.traceback import preserve_node_meta
+
+        def policy_fn(ctx, func, *args, **kwargs):
+            if func == torch.ops.aten.sin.default:
+                return CheckpointPolicy.MUST_SAVE
+            return CheckpointPolicy.MUST_RECOMPUTE
+
+        def body(c, w):
+            y = checkpoint(
+                lambda c, w: torch.mm(c, w).sin().cos(),
+                c,
+                w,
+                use_reentrant=False,
+                context_fn=functools.partial(
+                    create_selective_checkpoint_contexts, policy_fn
+                ),
+            )
+            return y, y.new_zeros(())
+
+        def train_step(init, xs):
+            out = scan(body, init, xs)[0]
+            return torch.autograd.grad(out.sum(), (init, xs))
+
+        init = torch.randn(2, 4, requires_grad=True)
+        xs = torch.randn(3, 4, 4, requires_grad=True)
+        fake_mode = FakeTensorMode()
+        with (
+            fake_mode,
+            tracing(TracingContext(fake_mode)),
+            torch.compiler._non_strict_tracing_context(),
+            torch.compiler._patch_autograd_grad(),
+            preserve_node_meta(),
+        ):
+            fake_args = [fake_mode.from_tensor(t) for t in (init, xs)]
+            gm = make_fx(train_step)(*fake_args)
+
+        def source(n):
+            # Look through copies and transposes to the node that made the value.
+            copies = (
+                torch.ops.aten.alias_copy.default,
+                torch.ops.aten.clone.default,
+                torch.ops.aten.t_copy.default,
+            )
+            while n.op == "call_function" and n.target in copies:
+                n = n.args[0]
+            return n
+
+        # The forward body saves only sin and the carry, not mm or xs.
+        fw = gm.scan_combine_graph_0
+        carry = fw.graph.find_nodes(op="placeholder")[0]
+        (sin,) = fw.graph.find_nodes(
+            op="call_function", target=torch.ops.aten.sin.default
+        )
+        saved = fw.graph.output_node().args[0][2:]
+        self.assertEqual({source(n) for n in saved}, {carry, sin})
+        # The backward body recomputes mm from the carry and xs.
+        bw = gm.scan_combine_graph_1
+        recomputed = [
+            n
+            for n in bw.graph.find_nodes(
+                op="call_function", target=torch.ops.aten.mm.default
+            )
+            if all(a.op == "placeholder" for a in n.args)
+        ]
+        self.assertEqual(len(recomputed), 1)
+        self.assertEqual(gm(init, xs), train_step(init, xs))
+
+    @parametrize("preserve", [True, False])
+    def test_plain_checkpoint_in_scan_body_under_non_strict(self, preserve):
+        # Plain checkpoint in a scan body recomputes its whole region, as under
+        # torch.compile, with or without an outer preserve_node_meta().
+        import contextlib
+
+        from torch._guards import tracing, TracingContext
+        from torch._higher_order_ops.scan import scan
+        from torch._subclasses.fake_tensor import FakeTensorMode
+        from torch.fx.experimental.proxy_tensor import make_fx
+        from torch.fx.traceback import preserve_node_meta
+
+        def body(c, w):
+            y = checkpoint(
+                lambda c, w: torch.mm(c.relu(), w).tanh(), c, w, use_reentrant=False
+            )
+            y = torch.mm(y, w).sigmoid()
+            return y, y.new_zeros(())
+
+        def train_step(init, xs):
+            out = scan(body, init, xs)[0]
+            return torch.autograd.grad(out.sum(), (init, xs))
+
+        def source(n):
+            # Look through copies to the node that made the value.
+            copies = (torch.ops.aten.alias_copy.default, torch.ops.aten.clone.default)
+            while n.op == "call_function" and n.target in copies:
+                n = n.args[0]
+            return n
+
+        init = torch.randn(2, 4, requires_grad=True)
+        xs = torch.randn(3, 4, 4, requires_grad=True)
+        fake_mode = FakeTensorMode()
+        with (
+            fake_mode,
+            tracing(TracingContext(fake_mode)),
+            torch.compiler._non_strict_tracing_context(),
+            torch.compiler._patch_autograd_grad(),
+            preserve_node_meta() if preserve else contextlib.nullcontext(),
+        ):
+            fake_args = [fake_mode.from_tensor(t) for t in (init, xs)]
+            gm = make_fx(train_step)(*fake_args)
+        fw = gm.scan_combine_graph_0
+        saved = {
+            source(n).target if source(n).op == "call_function" else "carry"
+            for n in fw.graph.output_node().args[0][2:]
+        }
+        # Nothing inside the checkpoint region (relu, mm, tanh) is saved.
+        self.assertEqual(saved, {"carry", torch.ops.aten.sigmoid.default})
+        self.assertEqual(gm(init, xs), train_step(init, xs))
+
+    @parametrize("sac", [False, True])
+    def test_checkpoint_in_eager_scan_body(self, sac):
+        # Eager scan compiles its body; checkpoint's recompute tags reach
+        # min-cut, so only the policy's saves cross into the backward.
+        from unittest import mock
+
+        from torch._higher_order_ops.partitioner import (
+            _find_hop_subgraph_outputs,
+            HopGraphMinCutPartitioner,
+        )
+        from torch._higher_order_ops.scan import scan
+        from torch.utils.checkpoint import (
+            CheckpointPolicy,
+            create_selective_checkpoint_contexts,
+        )
+
+        def policy(ctx, op, *args, **kwargs):
+            if op == torch.ops.aten.tanh.default:
+                return CheckpointPolicy.MUST_SAVE
+            return CheckpointPolicy.PREFER_RECOMPUTE
+
+        kwargs = {}
+        if sac:
+            kwargs["context_fn"] = functools.partial(
+                create_selective_checkpoint_contexts, policy
+            )
+
+        def body(c, w):
+            y = checkpoint(
+                lambda c, w: torch.mm(c.relu(), w).tanh(),
+                c,
+                w,
+                use_reentrant=False,
+                **kwargs,
+            )
+            y = torch.mm(y, w).sigmoid()
+            return y, y.new_zeros(())
+
+        graphs = []
+        create = HopGraphMinCutPartitioner.create_partitioned_graph
+
+        def record(*args, **kw):
+            graphs.append(create(*args, **kw))
+            return graphs[-1]
+
+        init = torch.randn(2, 4, requires_grad=True)
+        xs = torch.randn(3, 4, 4, requires_grad=True)
+        with mock.patch.object(
+            HopGraphMinCutPartitioner, "create_partitioned_graph", record
+        ):
+            out = scan(body, init, xs)[0]
+            grads = torch.autograd.grad(out.sum(), (init, xs))
+
+        # Eager scan partitions its body more than once (same graph each time).
+        self.assertGreaterEqual(len(graphs), 1)
+        hop_graph = graphs[-1]
+        fw_outputs = _find_hop_subgraph_outputs(hop_graph.fw_gm)
+        outputs = fw_outputs[hop_graph.n_fw_outputs :]
+        copies = (torch.ops.aten.alias_copy.default, torch.ops.aten.clone.default)
+
+        def source(n):
+            # Look through copies to the node that made the value.
+            while n.op == "call_function" and n.target in copies:
+                n = n.args[0]
+            return n.target if n.op == "call_function" else "input"
+
+        saved = {source(n) for n in outputs}
+        expected = {"input", torch.ops.aten.sigmoid.default}
+        if sac:
+            expected.add(torch.ops.aten.tanh.default)
+        self.assertEqual(saved, expected)
+
+        # Same grads as running the body step by step.
+        c = init
+        for t in range(3):
+            c = torch.mm(torch.mm(c.relu(), xs[t]).tanh(), xs[t]).sigmoid()
+        self.assertEqual(grads, torch.autograd.grad(c.sum(), (init, xs)))
+
+
+instantiate_parametrized_tests(ActivationCheckpointingNonStrictTracerTests)
 
 
 class ActivationCheckpointingNestedCompileTests(torch._dynamo.test_case.TestCase):
