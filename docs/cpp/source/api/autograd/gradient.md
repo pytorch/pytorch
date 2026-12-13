@@ -67,7 +67,7 @@ std::cout << x.grad() << std::endl;
 auto grads = torch::autograd::grad({(x * x).sum()}, {x});
 ```
 
-## Higher-order derivatives
+## Higher-Order Derivatives
 
 Pass `create_graph=true` to `torch::autograd::grad` when the returned gradient
 will itself be differentiated. For a scalar output, `grad_outputs` can be empty.
