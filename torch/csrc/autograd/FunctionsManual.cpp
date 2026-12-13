@@ -6851,44 +6851,92 @@ Tensor cumprod_jvp(
     int dim) {
   // The masks below make this formula right only to first order. When the
   // tangent may be differentiated again (see linalg_det_jvp: this includes
-  // every functorch transform), write x as its nonzero entries times its zeros.
-  // The nonzero part uses the generic formula; for the zeros, a log2(n)-step
-  // scan takes the cumulative product of the dual numbers x_k + eps * t_k
-  // (1 off the zeros) with multiplies and adds only. It runs in opmath so that
-  // t / x can't overflow for reduced precision types: past a zero it is
-  // multiplied by 0.
+  // every functorch transform), split sum_j t_j prod_{i != j} x_i by where t_j
+  // is. Over the nonzero x_j it is result * sum_j t_j / x_j. For the first
+  // zero it is the term the formula below uses. For the later zeros it is
+  // cumprod(x without them), which is 0 past the first zero, times the
+  // cumulative product of the dual numbers x_k + eps * t_k (1 off those
+  // zeros), taken by a log2(n)-step scan of multiplies and adds. So first-order
+  // values are those of the formula below, nothing is masked, and no product
+  // can overflow where the result is 0. For a symbolic n the scan runs 63
+  // steps, enough for any size, so that n isn't specialized. It runs in opmath
+  // so that t / x doesn't overflow in half.
   if ((at::GradMode::is_enabled() &&
        (self_p.requires_grad() || self_t.requires_grad())) ||
       areAnyTensorSubclassLike({self_p, self_t})) {
-    const int64_t n = self_p.dim() == 0
-        ? 1
-        : self_p.sym_size(dim).guard_int(__FILE__, __LINE__);
-    if (n <= 1) {
+    if (self_p.dim() == 0) {
       return self_t.clone();
     }
-    const auto is_zero = self_p.eq(0);
-    if (!areAnyTensorSubclassLike({self_p, self_t}) &&
-        is_zero.any().item<uint8_t>() == 0) {
-      return (self_t / self_p).cumsum(dim) * result;
+    const auto n = self_p.sym_size(dim);
+    const auto n_int = n.maybe_as_int();
+    if (n_int.has_value() && *n_int <= 1) {
+      return self_t.clone();
+    }
+    const auto x = self_p.to(result.scalar_type());
+    const auto is_zero = x.eq(0);
+    // Without zeros the formula below is exact to every order, and with at
+    // most one zero per slice there are no later zeros. Like cumprod_backward,
+    // this syncs with the device.
+    int64_t max_zeros = 2;
+    if (!areAnyTensorSubclassLike({self_p, self_t})) {
+      max_zeros = x.numel() == 0 ? 0 : is_zero.sum(dim).max().item<int64_t>();
+      if (max_zeros == 0) {
+        return (self_t / self_p).cumsum(dim) * result;
+      }
     }
     const auto opmath = at::toOpMathType(result.scalar_type());
-    const auto nonzero_p = self_p.masked_fill(is_zero, 1).to(opmath);
-    auto zeros_p = self_p.masked_fill(~is_zero, 1).to(opmath);
-    auto zeros_t = self_t.masked_fill(~is_zero, 0).to(opmath);
-    for (int64_t d = 1; d < n; d *= 2) {
-      const auto p_lo = zeros_p.narrow(dim, 0, n - d);
-      const auto p_hi = zeros_p.narrow(dim, d, n - d);
-      const auto t_hi = zeros_t.narrow(dim, d, n - d);
-      zeros_t = at::cat(
-          {zeros_t.narrow(dim, 0, d),
-           p_hi * zeros_t.narrow(dim, 0, n - d) + t_hi * p_lo},
-          dim);
-      zeros_p = at::cat({zeros_p.narrow(dim, 0, d), p_hi * p_lo}, dim);
-    }
+    const auto x_op = x.to(opmath);
+    const auto t_op = self_t.to(opmath);
+    const auto num_zeros = is_zero.cumsum(dim);
+    const auto first_zero = is_zero.logical_and(num_zeros.eq(1));
     const auto nonzero_t =
-        (self_t.masked_fill(is_zero, 0).to(opmath) / nonzero_p).cumsum(dim);
-    return (nonzero_p.cumprod(dim) * (zeros_p * nonzero_t + zeros_t))
-        .to(result.scalar_type());
+        (t_op.masked_fill(is_zero, 0) / x_op.masked_fill(is_zero, 1))
+            .cumsum(dim);
+    const auto first_zero_t = at::where(
+        num_zeros.gt(0), at::where(first_zero, t_op, x_op).cumprod(dim), 0);
+    auto out = result.to(opmath) * nonzero_t + first_zero_t;
+    if (max_zeros < 2) {
+      return out.to(result.scalar_type());
+    }
+    const auto later_zero = is_zero.logical_and(num_zeros.gt(1));
+    const auto before_later_zeros = at::where(
+        num_zeros.gt(1), x_op.masked_fill(later_zero, 1).cumprod(dim), 0);
+    int64_t steps = 63;
+    if (n_int.has_value()) {
+      steps = 0;
+      while ((int64_t(1) << steps) < *n_int) {
+        steps++;
+      }
+    }
+    const auto wrapped_dim = at::maybe_wrap_dim(dim, self_p.dim());
+    // x[k - d] along dim, and fill for k < d. Padding by min(d, n) needs no
+    // guard on n, unlike narrowing to n - d, and makes the steps past n no-ops.
+    const auto shift = [&](const Tensor& t, int64_t d, double fill) {
+      std::vector<c10::SymInt> pad(2 * (self_p.dim() - wrapped_dim), 0);
+      pad[pad.size() - 2] = n.min(d);
+      return at::constant_pad_nd_symint(t, pad, fill)
+          .narrow_symint(wrapped_dim, 0, n);
+    };
+    auto zeros_p = x_op.masked_fill(~later_zero, 1);
+    auto zeros_t = t_op.masked_fill(~later_zero, 0);
+    for (int64_t i = 0; i < steps; i++) {
+      const int64_t d = int64_t(1) << i;
+      if (n_int.has_value()) {
+        const auto p_lo = zeros_p.narrow(dim, 0, *n_int - d);
+        const auto p_hi = zeros_p.narrow(dim, d, *n_int - d);
+        const auto t_hi = zeros_t.narrow(dim, d, *n_int - d);
+        zeros_t = at::cat(
+            {zeros_t.narrow(dim, 0, d),
+             p_hi * zeros_t.narrow(dim, 0, *n_int - d) + t_hi * p_lo},
+            dim);
+        zeros_p = at::cat({zeros_p.narrow(dim, 0, d), p_hi * p_lo}, dim);
+      } else {
+        const auto p_lo = shift(zeros_p, d, 1);
+        zeros_t = zeros_p * shift(zeros_t, d, 0) + zeros_t * p_lo;
+        zeros_p = zeros_p * p_lo;
+      }
+    }
+    return (out + before_later_zeros * zeros_t).to(result.scalar_type());
   }
 
   // Generic formula when no 0. is involved
