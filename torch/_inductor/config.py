@@ -2095,7 +2095,8 @@ avoid_32bit_indexing_guards: bool = False
 # So far covers Triton pointwise and reduction kernels from the main SIMD codegen path.
 # Takes precedence over avoid_32bit_indexing_guards for the kernels it covers;
 # assume_32bit_indexing takes precedence over it. Not applied with the cpp or FX
-# wrapper or triton.autotune_at_compile_time.
+# wrapper. With triton.autotune_at_compile_time (precompile capture), both kernels are
+# compiled with the graph.
 dual_index_dtype_kernels: bool = False
 
 # With dual_index_dtype_kernels, generate the body of a kernel's int64 version from its
