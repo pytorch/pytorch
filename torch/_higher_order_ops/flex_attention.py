@@ -303,8 +303,11 @@ def math_attention(
     )
 
     # Set fully masked rows' sumexp to 0.0
-    logsumexp = post_mod_scores.logsumexp(dim=-1)
     masked_rows = torch.all(post_mod_scores == -float("inf"), dim=-1)
+    # A logsumexp of all -inf has undefined derivatives. Mask its inputs as
+    # well as its output so the dense autograd path gives these rows zero grad.
+    lse_scores = torch.where(masked_rows.unsqueeze(-1), 0.0, post_mod_scores)
+    logsumexp = lse_scores.logsumexp(dim=-1)
     logsumexp = torch.where(masked_rows, -float("inf"), logsumexp)
 
     # working precision will be used so no need to cast to fp32
@@ -1074,6 +1077,39 @@ def flex_attention_autograd(
                     "BlockMask q_indices is None. Backward pass requires q_indices to be computed. "
                     "Please create the BlockMask with compute_q_blocks=True"
                 )
+            if query.device.type == "cpu" and (
+                query.dtype == torch.float64
+                or any(
+                    not isinstance(t, torch.Tensor)
+                    for t in (*score_mod_other_buffers, *mask_mod_other_buffers)
+                )
+                or any(
+                    isinstance(t, torch.Tensor) and t.requires_grad
+                    for t in score_mod_other_buffers
+                )
+            ):
+                # Keep the dense fallback for cases not yet handled by the
+                # native CPU templates.
+                if any(
+                    isinstance(buffer, torch.Tensor) and buffer.requires_grad
+                    for buffer in mask_mod_other_buffers
+                ):
+                    raise AssertionError(
+                        "Captured buffers from mask mod that require grad are not supported."
+                    )
+                out, lse, max_scores = sdpa_dense(
+                    query,
+                    key,
+                    value,
+                    score_mod,
+                    block_mask,
+                    scale,
+                    kernel_options,
+                    score_mod_other_buffers,
+                    mask_mod_other_buffers,
+                    out_dtype=out_dtype,
+                )
+                return out, lse, max_scores.detach()
             example_vals = (
                 query.new_zeros((), requires_grad=input_requires_grad),
                 query.new_zeros((), dtype=torch.int),
