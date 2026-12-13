@@ -283,6 +283,20 @@ def flex_attention(
             f"{query.get_device().type}."
         )
     if query.get_device().type == "cpu":
+        if kernel_options["OUTPUT_LOGSUMEXP"]:
+            from .flex_cpu_training import lower_cpu_training
+
+            return lower_cpu_training(
+                query,
+                key,
+                value,
+                subgraph,
+                block_mask,
+                scale,
+                kernel_options,
+                score_mod_other_buffers,
+                mask_mod_other_buffers,
+            )
         return lower_cpu(
             query,
             key,
@@ -1006,6 +1020,22 @@ def flex_attention_backward(
     if grad_dtype != query.get_dtype() and query.get_device().type == "cpu":
         raise NotImplementedError(
             f"flex_attention_backward grad_dtype={grad_dtype} is not supported on cpu."
+        )
+    if query.get_device().type == "cpu":
+        from .flex_cpu_training import lower_cpu_training
+
+        return lower_cpu_training(
+            query,
+            key,
+            value,
+            fw_graph,
+            block_mask,
+            scale,
+            kernel_options,
+            score_mod_other_buffers,
+            mask_mod_other_buffers,
+            backward_inputs=(out, logsumexp, grad_out, grad_logsumexp),
+            joint_graph=joint_graph,
         )
     (
         _,  # q_length

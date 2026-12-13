@@ -2235,9 +2235,12 @@ def _apply_kernel_options(
         # we always write unless in no_grad
         kernel_options["OUTPUT_LOGSUMEXP"] = torch.is_grad_enabled()
         if any_inputs_on_cpu_device or any_inputs_on_mps_device:
-            # CPU/MPS support inference only, no LSE/backward yet.
-            # TODO: support CPU for training and return lse
-            kernel_options["OUTPUT_LOGSUMEXP"] = False
+            # Save LSE for the CPU training kernels; MPS supports inference only.
+            kernel_options["OUTPUT_LOGSUMEXP"] = (
+                any_inputs_on_cpu_device
+                and torch.is_grad_enabled()
+                and any(x.requires_grad for x in (query, key, value))
+            )
 
     # If forward kernel needs to return max is decided by this rule internally.
     if "OUTPUT_MAX" in kernel_options:
@@ -2268,12 +2271,6 @@ def _validate_device(query: Tensor, key: Tensor, value: Tensor) -> None:
     """TODO: Remove once non cuda/cpu devices support is added
     We only need to check query since we have already that q,k,v are on the same device
     """
-    if query.device.type == "cpu" and (
-        query.requires_grad or key.requires_grad or value.requires_grad
-    ):
-        raise NotImplementedError(
-            "FlexAttention does not support backward on CPU. Please set the input requires_grad to False or use another device."
-        )
     if query.device.type == "mps" and (
         query.requires_grad or key.requires_grad or value.requires_grad
     ):
@@ -2479,6 +2476,12 @@ def flex_attention(
         - ``batch``, ``head``, ``q_idx``, ``k_idx``: Scalar tensors indicating
           the batch index, query head index, query index, and key/value index, respectively.
           These should have the ``torch.int`` data type and be located on the same device as the score tensor.
+
+    .. note::
+        Compiled CPU training uses tiled C++ kernels for float32, float16 and
+        bfloat16 inputs. Float64 inputs and differentiable or scalar captures use
+        a dense math fallback that materializes the attention scores. The fallback
+        needs memory proportional to the product of query and key sequence lengths.
 
     Args:
         query (Tensor): Query tensor; shape :math:`(B, Hq, L, E)`. For FP8 dtypes, should be in row-major memory layout for optimal performance.

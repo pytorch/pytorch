@@ -8647,21 +8647,15 @@ class GraphModule(torch.nn.Module):
 
     @supported_platform
     @skip_on_cuda
-    def test_cpu_error_message_return_lse(self, device):
-        make_tensor = functools.partial(
-            torch.randn,
-            (2, 2, 128, 16),
-            device="cpu",
-            dtype=torch.float32,
-            requires_grad=False,
+    def test_cpu_return_lse(self, device):
+        query, key, value = [torch.randn(2, 2, 128, 16, device="cpu") for _ in range(3)]
+        out, aux = torch.compile(flex_attention)(
+            query, key, value, return_aux=AuxRequest(lse=True)
         )
-        query, key, value = make_tensor(), make_tensor(), make_tensor()
-        attention = torch.compile(flex_attention)
-        with self.assertRaisesRegex(
-            torch._inductor.exc.InductorError,
-            r"NotImplementedError: torch.compile on CPU only supports inference and `return_lse` is not supported yet.",
-        ):
-            attention(query, key, value, return_lse=True)
+        expected = torch.nn.functional.scaled_dot_product_attention(query, key, value)
+        expected_lse = (query @ key.transpose(-2, -1) / 4).logsumexp(-1)
+        self.assertEqual(out, expected, atol=1e-5, rtol=1e-4)
+        self.assertEqual(aux.lse, expected_lse, atol=1e-5, rtol=1e-4)
 
     @skipIfCppFakeTensor("no nested tensor support")
     @supported_platform
