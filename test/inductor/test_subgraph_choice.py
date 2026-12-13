@@ -152,7 +152,8 @@ class TestSubgraphChoice(TestCase):
     @requires_triton()
     def test_subgraph_decompose_k_aten(self, device, dtype):
         if (
-            dtype is torch.bfloat16
+            self.device_type == "cuda"
+            and dtype is torch.bfloat16
             and isRocmArchAnyOf(("gfx1151",))
             and torch.backends.cuda.preferred_blas_library()
             == torch._C._BlasBackend.Cublaslt
