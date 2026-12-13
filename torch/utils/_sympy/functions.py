@@ -504,12 +504,12 @@ class PythonMod(sympy.Function):
         if r.is_integer:
             return S.Zero
 
-        # If p < q and its ratio is positive, then:
+        # If p < q and 0 < p / q < 1, then:
         #   - floor(p / q) = 0
         #   - p % q = p - floor(p / q) * q = p
         less = p < q
         # pyrefly: ignore [missing-attribute]
-        if less.is_Boolean and bool(less) and r.is_positive:
+        if less.is_Boolean and bool(less) and r.is_positive and (r - 1).is_negative:
             return p
 
         if sympy.Mod(p, q) == 0:
