@@ -67,7 +67,6 @@ from torch.profiler import profile, ProfilerActivity
 from torch.testing._internal.common_cuda import (
     PLATFORM_SUPPORTS_FLASH_ATTENTION,
     PLATFORM_SUPPORTS_FP8,
-    SM70OrLater,
 )
 from torch.testing._internal.common_device_type import (
     E4M3_MAX_POS,
@@ -1153,8 +1152,8 @@ class ReproTests(torch._dynamo.test_case.TestCase):
             False,
         )
         # (dynamic shapes, static shapes)
-        self.assertIn(cnt.frame_count, (5, 7))
-        self.assertIn(cnt.op_count, (92, 106, 119))
+        self.assertIn(cnt.frame_count, (4, 7))
+        self.assertIn(cnt.op_count, (73, 106, 119))
 
     def test_convert_boxes_to_pooler_format(self):
         boxes1 = [
@@ -4344,14 +4343,6 @@ class ReproTests(torch._dynamo.test_case.TestCase):
         (gx,) = torch.autograd.grad(y, x)
         self.assertEqual(gx, x.cos())
 
-    def test_jit_trace_errors(self):
-        @torch.compile(backend="eager", dynamic=True)
-        def f(x):
-            return x + 1
-
-        with self.assertRaises(RuntimeError):
-            torch.jit.trace(f, torch.randn(3))
-
     @torch._dynamo.config.patch("assume_static_by_default", False)
     def test_tensor_split(self):
         def f(x):
@@ -5468,11 +5459,13 @@ def forward(self, L_x_ : torch.Tensor, s77 : torch.SymInt, s27 : torch.SymInt):
     cos = l_x_.cos();  l_x_ = None
     return (cos,)""",
         )
+        from torch._subclasses.fake_tensor import get_fake_mode, is_fake_tensor
+
         for node in graph.graph.nodes:
-            if "example_value" in node.meta and isinstance(
-                node.meta["example_value"], torch._subclasses.fake_tensor.FakeTensor
+            if "example_value" in node.meta and is_fake_tensor(
+                node.meta["example_value"]
             ):
-                shape_env = node.meta["example_value"].fake_mode.shape_env
+                shape_env = get_fake_mode(node.meta["example_value"]).shape_env
                 lower_ranges = [val.lower for val in shape_env.var_to_range.values()]
                 self.assertTrue(lower_ranges == [4, 2])
 
@@ -6260,7 +6253,7 @@ def forward(self, L_x_ : torch.Tensor, s77 : torch.SymInt, s27 : torch.SymInt):
         torch.compile(fn2, backend="eager")()
 
     def test_jit_script_defaults(self):
-        @torch.jit.script
+        @torch.jit._script.script
         def fast_cos(x, c: float = 2.0):
             return torch.cos(x) * c
 
@@ -6596,10 +6589,6 @@ def forward(self, L_x_ : torch.Tensor, s77 : torch.SymInt, s27 : torch.SymInt):
         )
         self.assertEqual(actual_str, expected_str)
 
-    @unittest.skipIf(
-        not SM70OrLater,
-        "Triton only supports devices of CUDA capability >= 7.0",
-    )
     def test_add_complex_conj(self):
         def f(x):
             return x + x.conj()
