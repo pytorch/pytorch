@@ -1019,7 +1019,7 @@ class NestedCatPaddingTest(TestCase):
     returned views read past their storage and chunks read wrong values.
     """
 
-    def _compile_with_padding(self, fn, *args):
+    def _compile_with_padding(self, fn, *args, dynamic=None):
         metrics.reset()
         # The bug depends on the traced output order, which the Dynamo test
         # harness would otherwise canonicalize.
@@ -1034,7 +1034,7 @@ class NestedCatPaddingTest(TestCase):
             ),
             torch.no_grad(),
         ):
-            actual = torch.compile(fn, fullgraph=True)(*args)
+            actual = torch.compile(fn, fullgraph=True, dynamic=dynamic)(*args)
         self.assertGreater(metrics.num_comprehensive_padding, 0)
         # Check bounds before reading any output: an out-of-bounds view reads
         # unrelated memory.
@@ -1050,6 +1050,27 @@ class NestedCatPaddingTest(TestCase):
                 msg=geometry,
             )
         return actual
+
+    def test_repeated_cat_transposed_source(self, device):
+        # https://github.com/pytorch/pytorch/issues/204347
+        def fn(x, bias):
+            t = x + bias
+            # The pooling consumer keeps the permuted source live across the
+            # repeated-input cat. Both branches return the second copy.
+            pooled = torch.nn.functional.avg_pool2d(t, 1, stride=3)
+            return (
+                torch.cat((pooled, pooled)).chunk(2)[1],
+                torch.cat((t, t)).chunk(2)[1],
+            )
+
+        # Each batch has 26 * 10 * 4 = 1040 floats, just past the padding
+        # threshold. Distinct coordinates expose reads in destination order.
+        x = torch.arange(260, device=device, dtype=torch.float32)
+        x = x.view(10, 26, 1).transpose(0, 1)
+        bias = torch.arange(58 * 4, device=device, dtype=torch.float32)
+        bias = (bias * 260).view(58, 1, 1, 4)
+        actual = self._compile_with_padding(fn, x, bias, dynamic=False)
+        self.assertEqual(actual, fn(x, bias), atol=0, rtol=0)
 
     def test_nested_cat_returned_expand(self, device):
         def fn(x, scale):
