@@ -1917,9 +1917,10 @@ class BaseDictViewVariable(VariableTracker):
 class DictViewSetSlots(VariableTracker):
     """Slots of the set-like dict views, dict_keys and dict_items.
 
-    Shared by DictKeysVariable, DictItemsVariable and DictKeySetVariable (a
-    dict_keys passed into the region). The number slots accept any iterable on
-    either side and always return a plain set.
+    Shared by DictKeysVariable and DictItemsVariable, including the sourced
+    views that wrap an input dict_keys or dict_items. DictKeySetVariable
+    inherits them too so it cannot drift again. The number slots accept any
+    iterable on either side and always return a plain set.
     https://github.com/python/cpython/blob/v3.13.0/Objects/dictobject.c#L6333-L6350
     """
 
