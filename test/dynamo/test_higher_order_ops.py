@@ -29,12 +29,8 @@ from torch._functorch.apis import _DYNAMO_WRAPPER_ATTRS
 from torch._higher_order_ops.hints_wrap import hints_wrapper
 from torch._higher_order_ops.strict_mode import strict_mode
 from torch._higher_order_ops.wrap import wrap
-from torch.testing._internal.common_device_type import (
-    instantiate_device_type_tests,
-    ops,
-)
+from torch.testing._internal import hop_opinfo_tests
 from torch.testing._internal.common_utils import (
-    decorateIf,
     IS_LINUX,
     munge_exc,
     parametrize,
@@ -43,7 +39,6 @@ from torch.testing._internal.common_utils import (
     TEST_WITH_TORCHDYNAMO,
     xfailIfTorchDynamo,
 )
-from torch.testing._internal.hop_db import hop_db
 from torch.testing._internal.inductor_utils import GPU_TYPE
 from torch.testing._internal.logging_utils import LoggingTestCase, make_logging_test
 from torch.testing._internal.triton_utils import requires_gpu_and_triton
@@ -7618,64 +7613,8 @@ class ActivationCheckpointingTests(torch._dynamo.test_case.TestCase):
         )
 
 
-xfail_hops_compile = {
-    # aot_eager
-    "map",  # assert type(args[1].realize()) is TensorVariable
-    "scan",  # scan is not an OpOverload
-    "local_map_hop",  # can't retrace
-    "register_hook",  # only generated internally by Dynamo, not callable directly
-    # inductor
-    "while_loop",  # LoweringException: AssertionError
-    "flex_attention",  # LoweringException: AssertionError
-    "switch",  # no inductor lowering registered
-}
+hop_opinfo_tests.register_compile_tests(globals())
 
-
-class TestHigherOrderOpsOpInfo(torch._dynamo.test_case.TestCase):
-    @decorateIf(
-        unittest.skip(
-            "TODO: partitioner fails. migrate canonicalization to aot eager backend"
-        ),
-        lambda params: params["backend"] == "aot_eager"
-        and params["op"].name == "invoke_quant",
-    )
-    @requires_gpu_and_triton
-    @parametrize("backend", ("aot_eager", "inductor"))
-    @ops(
-        list(filter(lambda op: op.name not in xfail_hops_compile, hop_db)),
-        allowed_dtypes=(torch.float,),
-    )
-    def test_hops_compile(self, device, dtype, op, backend):
-        # Ensure HOPs can be compiled
-
-        if backend == "aot_eager" and op.name == "invoke_quant":
-            raise unittest.SkipTest(
-                "TODO: partitioner fails. migrate canonicalization to aot eager backend"
-            )
-
-        sample_inputs_itr = op.sample_inputs(
-            device, dtype, requires_grad=op.supports_autograd
-        )
-        for inp in sample_inputs_itr:
-            input = inp.input if isinstance(inp.input, tuple) else (inp.input,)
-            eager_args = (*input, *inp.args)
-            eager_kwargs = inp.kwargs
-            compiled_args = deepcopy(eager_args)
-            compiled_kwargs = deepcopy(eager_kwargs)
-
-            def fn(args, kwargs):
-                return op.op(*args, **(kwargs))
-
-            compiled_fn = torch.compile(fn, backend=backend, fullgraph=True)
-
-            eager_out = fn(eager_args, eager_kwargs)
-            compiled_out = compiled_fn(compiled_args, compiled_kwargs)
-            self.assertEqual(eager_out, compiled_out)
-
-
-instantiate_device_type_tests(
-    TestHigherOrderOpsOpInfo, globals(), only_for=("cuda", "xpu"), allow_xpu=True
-)
 
 if __name__ == "__main__":
     from torch._dynamo.test_case import run_tests
