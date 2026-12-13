@@ -4136,7 +4136,7 @@ Unlike :meth:`~Tensor.expand`, this function copies the tensor's data.
 See :func:`torch.repeat`.
 
 Args:
-    repeat (torch.Size, int..., tuple of int or list of int): The number of times to repeat this tensor along each dimension
+    repeats (torch.Size, int..., tuple of int or list of int): The number of times to repeat this tensor along each dimension
 
 Example::
 
