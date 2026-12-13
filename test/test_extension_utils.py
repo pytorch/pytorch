@@ -86,6 +86,22 @@ class TestExtensionUtils(TestCase):
         self.assertEqual(torch._utils._get_device_index("foo:1"), 1)
         self.assertEqual(torch._utils._get_device_index(torch.device("foo:2")), 2)
 
+    def test_autocast_disabled_skips_get_amp_supported_dtype(self):
+        custom_backend_name = torch._C._get_privateuse1_backend_name()
+        called = False
+
+        class NoAmpSupportModule(DummyPrivateUse1Module):
+            @staticmethod
+            def get_amp_supported_dtype():
+                nonlocal called
+                called = True
+                return [torch.float16]
+
+        torch._register_device_module(custom_backend_name, NoAmpSupportModule)
+        with torch.autocast(device_type=custom_backend_name, enabled=False):
+            pass
+        self.assertFalse(called)
+
 
 if __name__ == "__main__":
     run_tests()
