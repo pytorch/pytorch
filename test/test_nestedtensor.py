@@ -6332,6 +6332,36 @@ class TestNestedTensorSubclass(NestedTensorTestCase):
                         t.transpose(0, ragged_idx - 1), tensor_list[i]
                     )  # transpose back each element of result
 
+    @parametrize("with_holes", [False, True])
+    @parametrize("dim", [1, -1])
+    def test_slice_transposed_jagged(self, device, with_holes, dim):
+        values = torch.randn(7, 4, 6, device=device, requires_grad=True)
+        offsets = torch.tensor([0, 3, 7], device=device)
+        lengths = torch.tensor([2, 3], device=device) if with_holes else None
+        nt = torch.nested.nested_tensor_from_jagged(
+            values, offsets, lengths=lengths
+        ).transpose(1, 2)
+
+        # Slice a dense dimension on either side of the ragged dimension.
+        # An explicit leading ':' would also slice the unsupported batch dim.
+        result = (
+            torch.ops.aten.slice.Tensor(nt, 1, 1, None, 2)
+            if dim == 1
+            else nt[..., 1::2]
+        )
+        packed = values.transpose(0, 1)
+        expected = packed[1::2] if dim == 1 else packed[..., 1::2]
+        self.assertTrue(result._is_view())
+        self.assertEqual(result.offsets(), offsets)
+        self.assertEqual(result.lengths(), lengths)
+        self.assertEqual(result.values(), expected)
+
+        grad = torch.randn_like(expected)
+        self.assertEqual(
+            torch.autograd.grad(result.values(), values, grad)[0],
+            torch.autograd.grad(expected, values, grad)[0],
+        )
+
     def test_unbind_transpose_ragged_idx_last_dim(self, device):
         for tensor_list in self._get_example_tensor_lists():
             nt = torch.nested.nested_tensor(

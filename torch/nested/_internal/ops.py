@@ -1925,7 +1925,7 @@ def select_int(func, *args, **kwargs):
 
 @register_jagged_func(
     torch.ops.aten.slice.Tensor,
-    "self: jt, dim: any?, start: any?, end: any?, step: any?",
+    "self: jt_all, dim: any?, start: any?, end: any?, step: any?",
 )
 def slice_tensor(func, *args, **kwargs):
     _, new_kwargs = normalize_function(  # type: ignore[misc]
@@ -1938,6 +1938,25 @@ def slice_tensor(func, *args, **kwargs):
     )
 
     return NestedTensor(func(inp._values, **new_kwargs), **extract_kwargs(inp))
+
+
+@register_jagged_func(
+    torch.ops.aten.slice_backward.default,
+    "grad_output: jt_all, input_sizes: any, dim: any, start: any, end: any, step: any",
+)
+def slice_backward(func, *args, **kwargs):
+    _, new_kwargs = normalize_function(  # type: ignore[misc]
+        func, args=args, kwargs=kwargs, normalize_to_only_use_kwargs=True
+    )
+    grad = new_kwargs.pop("grad_output")
+    new_kwargs["dim"] = _wrap_jagged_dim(
+        grad.dim(), new_kwargs["dim"], grad._ragged_idx, "slice_backward"
+    )
+    # Slicing a dense dimension preserves the packed length of the ragged dimension.
+    sizes = list(new_kwargs["input_sizes"][1:])
+    sizes[grad._ragged_idx - 1] = grad._values.size(grad._ragged_idx - 1)
+    new_kwargs["input_sizes"] = sizes
+    return NestedTensor(func(grad._values, **new_kwargs), **extract_kwargs(grad))
 
 
 @register_jagged_func(
