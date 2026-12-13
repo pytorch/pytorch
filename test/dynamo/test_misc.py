@@ -4377,6 +4377,23 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
         self.assertIsInstance(b, warnings.catch_warnings)
         self.assertIsNot(a, b)
 
+    def test_catch_warnings_explicit_enter_exit(self):
+        cnt = CompileCounter()
+
+        @torch.compile(backend=cnt, fullgraph=True)
+        def fn(x):
+            cm = warnings.catch_warnings(record=True)
+            log = cm.__enter__()
+            y = x.sin()
+            cm.__exit__(None, None, None)
+            return y, log
+
+        x = torch.randn(8)
+        y, log = fn(x)
+        self.assertEqual(y, x.sin())
+        self.assertEqual(log, [])
+        self.assertEqual(cnt.frame_count, 1)
+
     def test_tensor_build_list_unpack(self):
         def fn(x):
             # seen in fastNLP_Bert
