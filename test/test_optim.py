@@ -57,6 +57,15 @@ from torch.utils._pytree import tree_leaves, tree_map_only
 
 
 FP16_REDUCED_PRECISION = {"atol": 1e-5, "rtol": 1e-4}
+# Sparse Rosenbrock gradients split x into x / 4 and x - x / 4 before summing.
+SPARSE_ROSENBROCK_TOLERANCES = {"atol": 5e-6, "rtol": 5e-6}
+
+
+def _optimizer_step_tolerances(dtype: torch.dtype) -> dict[str, float]:
+    # An optimizer step combines several operations, so allow more rounding
+    # error than the default tolerance for a single operation.
+    rtol, atol = torch.testing._comparison.get_tolerances(dtype, rtol=None, atol=None)
+    return {"rtol": 5 * rtol, "atol": 5 * atol}
 
 
 def rosenbrock(tensor):
@@ -584,9 +593,7 @@ class TestOptimRenewed(TestCase):
                             scheduler.step(rosenbrock(params_c[0]))
                         else:
                             scheduler.step()
-                    # Tolerance is increased due to floating point error from different
-                    # code path for dense case: x v.s. x - x / 4.0 + x / 4.0
-                    self.assertEqual(params, params_c, atol=5e-6, rtol=5e-6)
+                    self.assertEqual(params, params_c, **SPARSE_ROSENBROCK_TOLERANCES)
 
             if not kwargs.get("maximize", False):
                 self.assertLessEqual(
@@ -1069,23 +1076,15 @@ class TestOptimRenewed(TestCase):
 
             og_state, new_state = state
             for og_p, new_p in zip(updated_params[0], updated_params[1]):
-                # Increasing the tolerance as we are collating lots of ops together for optimizers and
-                # the designated tolerances are for single op only.
-                single_rtol, single_atol = torch.testing._comparison.get_tolerances(
-                    new_p.dtype, rtol=None, atol=None
-                )
-                rtol = 5 * single_rtol
-                atol = 5 * single_atol
-
-                self.assertEqual(og_p, new_p, rtol=rtol, atol=atol)
+                tolerances = _optimizer_step_tolerances(new_p.dtype)
+                self.assertEqual(og_p, new_p, **tolerances)
 
                 # check that optimizer states are the same
                 og_p_state = og_state[og_p]
                 new_p_state = new_state[new_p]
 
                 for k in og_p_state:
-                    actual = new_p_state[k]
-                    self.assertEqual(og_p_state[k], actual, rtol=rtol, atol=atol)
+                    self.assertEqual(og_p_state[k], new_p_state[k], **tolerances)
 
     @skipMPS  # MPS does not support float64
     @onlyAccelerator
