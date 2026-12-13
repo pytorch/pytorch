@@ -65,11 +65,17 @@ class ActivityLoggerFactory {
       return factory(stripProtocol(url));
     }
     if (format == TraceFormat::Perfetto) {
+#ifndef KINETO_HAS_PERFETTO
+      KINETO_THROW(
+          std::invalid_argument,
+          "Perfetto trace export support is not enabled in this build");
+#else
       KINETO_THROW(
           std::invalid_argument,
           fmt::format(
               "No Perfetto logger registered for the {} protocol prefix",
               protocol));
+#endif
     }
     KINETO_THROW(
         std::invalid_argument,
