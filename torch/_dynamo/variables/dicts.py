@@ -492,6 +492,9 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
             not isinstance(x, variables.DeletedVariable) for x in self.items.values()
         )
 
+    def should_clear_before_replay(self) -> bool:
+        return self.should_reconstruct_all
+
     def has_new_items(self) -> bool:
         return self.should_reconstruct_all or any(
             self.is_new_item(self.original_items.get(key.vt), value)
