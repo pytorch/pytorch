@@ -824,6 +824,7 @@ class ROCmReductionHeuristic(ReductionHeuristic):
             make_config(1024, 8, num_warps=4, num_stages=1, waves_per_eu=2),
             make_config(512, 8, num_warps=4, num_stages=1, waves_per_eu=1),
         ]
+        short_row_configs = []
         if _on_gfx1250(triton_meta):
             rnumel = math.prod(
                 size_hints[p] for p in size_hints if prefix_is_reduction(p)
@@ -839,8 +840,13 @@ class ROCmReductionHeuristic(ReductionHeuristic):
                 # make_config clamps num_warps to at least 2.
                 for r_block, num_warps in ((2048, 2), (512, 1), (256, 1)):
                     cfg = make_config(1, min(rnumel, r_block), num_warps=2)
-                    hip_configs.append(_with_num_warps(cfg, num_warps))
+                    short_row_configs.append(_with_num_warps(cfg, num_warps))
         configs.extend(hip_configs)
+        if short_row_configs:
+            # For rnumel <= 512 some of these configs coincide.
+            from torch._inductor.runtime.triton_heuristics import unique_configs
+
+            configs = unique_configs(configs + short_row_configs)
 
         max_persistent_rblock = inductor_meta.get("max_persistent_rblock", 0)
         if max_persistent_rblock > 0:
@@ -872,6 +878,7 @@ class ROCmReductionHeuristic(ReductionHeuristic):
             _on_gfx1250(triton_meta)
             and _max_autotune_reduction_enabled(inductor_meta or {})
             and not triton_meta.get("native_matmul")
+            and "y" not in size_hints
         ):
             # gfx1250 runs persistent row reductions fastest with one or two
             # waves per work-group; the shared warp heuristic picks up to 8.
