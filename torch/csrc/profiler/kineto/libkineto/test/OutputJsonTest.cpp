@@ -313,6 +313,30 @@ TEST(OutputJsonTest, MissingDirectoryReportsWriteError) {
   EXPECT_EQ(error, std::errc::no_such_file_or_directory) << error.message();
 }
 
+// The trace path is UTF-8. A non-ASCII directory and file name must end up at
+// the requested path, which Windows gets wrong if the path is handed to the
+// narrow-character file APIs.
+TEST(OutputJsonTest, NonAsciiPathIsWrittenWhereRequested) {
+  namespace fs = std::filesystem;
+  const fs::path dir = fs::temp_directory_path() /
+      (u8"OutputJsonTest.\u6570\u636e." +
+       fs::path(std::to_string(processId())).u8string());
+  const fs::path destination = dir / u8"donn\u00e9es.json";
+  fs::create_directories(dir);
+  const std::u8string utf8 = destination.u8string();
+
+  TestableChromeTraceLogger logger(std::string(utf8.begin(), utf8.end()));
+  logger.handleTraceStart({}, "");
+  logger.finalizeTrace(/*endTime=*/300);
+  const auto error = logger.writeError();
+  const bool written = fs::exists(destination);
+
+  std::error_code ignored;
+  fs::remove_all(dir, ignored);
+  EXPECT_FALSE(error) << error.message();
+  EXPECT_TRUE(written) << "no trace at the requested non-ASCII path";
+}
+
 // A non-empty directory at the destination can be neither removed nor
 // replaced, so the trace is written but the final rename fails.
 TEST(OutputJsonTest, RenameFailureReportsWriteError) {
