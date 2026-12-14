@@ -4,6 +4,7 @@ import sys
 import types
 import unittest
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import sympy
 
@@ -12,7 +13,14 @@ from torch._dynamo.source import ConstantSource
 from torch._inductor import config
 from torch._inductor.codegen.cpp import cexpr
 from torch._inductor.codegen.simd_kernel_features import SIMDKernelFeatures
-from torch._inductor.codegen.triton import texpr
+from torch._inductor.codegen.triton import (
+    _index_expr_fits_in_int32,
+    _simplify_index_with_mask_axioms,
+    texpr,
+    TritonCSEVariable,
+    TritonKernel,
+    TritonKernelOverrides,
+)
 from torch._inductor.codegen.wrapper import pexpr
 from torch._inductor.dependencies import MemoryDep
 from torch._inductor.runtime.benchmarking import benchmarker
@@ -28,6 +36,7 @@ from torch._inductor.utils import (
     run_and_get_kernels,
     run_and_get_triton_code,
 )
+from torch._inductor.virtualized import V
 from torch.testing import FileCheck
 from torch.testing._internal.common_utils import (
     instantiate_parametrized_tests,
@@ -53,6 +62,7 @@ from torch.utils._sympy.functions import (
     RoundToInt,
 )
 from torch.utils._sympy.numbers import int_oo
+from torch.utils._sympy.value_ranges import ValueRanges
 
 
 # int64_t is long long on MacOS, but long on 64-bit Linux
@@ -66,6 +76,293 @@ REDUCTION_DEPENDENT_LOAD = r"tl\.load\([^\n]*r0_"
 
 @instantiate_parametrized_tests
 class TestIndexingSimplification(InductorTestCase):
+    def test_mask_axioms_simplify_guarded_modular_indexing(self):
+        sizevars = SizeVarAllocator()
+        i = sympy.Symbol("i", integer=True, nonnegative=True)
+        r = sympy.Symbol("r", integer=True, nonnegative=True)
+        modulus = sympy.Symbol("modulus", integer=True, positive=True)
+        base = i + 64 * r
+        bound = 64 * modulus
+        ranges = {i: 64, r: 1024}
+        axiom = sympy.Lt(base, bound)
+
+        direct = ModularIndexing(base, 1, bound)
+        quotient = ModularIndexing(base, 64, modulus)
+        self.assertEqual(sizevars.simplify_with_ranges(direct, ranges), direct)
+        self.assertEqual(
+            sizevars.simplify_with_ranges(quotient, ranges),
+            ModularIndexing(r, 1, modulus),
+        )
+        self.assertEqual(
+            sizevars.simplify_with_ranges(direct, ranges, (axiom,)),
+            base,
+        )
+        self.assertEqual(
+            sizevars.simplify_with_ranges(quotient, ranges, (axiom,)),
+            r,
+        )
+
+        unrelated = sympy.Lt(base, 64 * (modulus + 1))
+        self.assertEqual(
+            sizevars.simplify_with_ranges(direct, ranges, (unrelated,)),
+            direct,
+        )
+        self.assertEqual(
+            sizevars.simplify_with_ranges(direct, ranges, (sympy.false,)),
+            direct,
+        )
+
+        loop = sympy.Symbol("loop", integer=True)
+        group = sympy.Symbol("group", integer=True)
+        extent = sympy.Symbol("extent", integer=True)
+        captured_base = loop + group * FloorDiv(68 * extent + 1446, 1447)
+        captured_bound = 68 * extent
+        captured_ranges = {loop: 68, group: 1447}
+        captured_axiom = sympy.Lt(captured_base, captured_bound)
+        self.assertEqual(
+            sizevars.simplify_with_ranges(
+                ModularIndexing(captured_base, 1, captured_bound),
+                captured_ranges,
+                (captured_axiom,),
+            ),
+            captured_base,
+        )
+        self.assertEqual(
+            sizevars.simplify_with_ranges(
+                ModularIndexing(captured_base, 68, extent),
+                captured_ranges,
+                (captured_axiom,),
+            ),
+            FloorDiv(captured_base, 68),
+        )
+        negative_base = loop - 1
+        self.assertEqual(
+            sizevars.simplify_with_ranges(
+                ModularIndexing(negative_base, 1, captured_bound),
+                captured_ranges,
+                (sympy.Lt(negative_base, captured_bound),),
+            ),
+            ModularIndexing(negative_base, 1, captured_bound),
+        )
+
+    def test_mask_axiom_simplification_uses_ranges_cache(self):
+        sizevars = SizeVarAllocator()
+        index = sympy.Symbol("index", integer=True, nonnegative=True)
+        extent = sympy.Symbol("extent", integer=True, positive=True)
+        expr = ModularIndexing(index, 1, extent)
+        ranges = {index: 1024}
+        axiom = sympy.Lt(index, extent)
+
+        with patch.object(
+            sizevars,
+            "_simplify_with_ranges",
+            wraps=sizevars._simplify_with_ranges,
+        ) as simplify:
+            self.assertEqual(
+                sizevars.simplify_with_ranges(expr, ranges, (axiom,)),
+                index,
+            )
+            first_call_count = simplify.call_count
+            self.assertEqual(
+                sizevars.simplify_with_ranges(expr, ranges, (axiom,)),
+                index,
+            )
+            self.assertEqual(simplify.call_count, first_call_count)
+
+        unrelated_axiom = sympy.Lt(index, extent + 1)
+        self.assertEqual(
+            sizevars.simplify_with_ranges(expr, ranges, (unrelated_axiom,)),
+            expr,
+        )
+
+    def test_triton_cse_variable_tracks_mask_axioms(self):
+        i = sympy.Symbol("i", integer=True, nonnegative=True)
+        modulus = sympy.Symbol("modulus", integer=True, positive=True)
+        lhs = TritonCSEVariable("tmp0", ValueRanges.unknown(), torch.int32, shape=(1,))
+        lhs.index_expr = i
+        rhs = TritonCSEVariable("tmp1", ValueRanges.unknown(), torch.int32, shape=(1,))
+        rhs.index_expr = modulus
+        predicate = TritonCSEVariable(
+            "tmp2", ValueRanges.unknown(), torch.bool, shape=(1,)
+        )
+        predicate.update_on_args("lt", (lhs, rhs), {})
+        self.assertEqual(predicate.mask_axioms, ())
+
+        with config.patch({"triton.mask_aware_index_simplification": True}):
+            predicate.update_on_args("lt", (lhs, rhs), {})
+            self.assertEqual(predicate.mask_axioms, (sympy.Lt(i, modulus),))
+
+            other = TritonCSEVariable(
+                "tmp3", ValueRanges.unknown(), torch.bool, shape=(1,)
+            )
+            other.mask_axioms = (sympy.Ge(i, 0),)
+            for name in ("and_", "logical_and"):
+                with self.subTest(name=name):
+                    conjunction = TritonCSEVariable(
+                        "tmp4", ValueRanges.unknown(), torch.bool, shape=(1,)
+                    )
+                    conjunction.update_on_args(name, (predicate, other), {})
+                    self.assertEqual(
+                        conjunction.mask_axioms,
+                        (sympy.Lt(i, modulus), sympy.Ge(i, 0)),
+                    )
+
+            narrowed = TritonCSEVariable(
+                "tmp5", ValueRanges.unknown(), torch.float32, shape=(1,)
+            )
+            narrowed.index_expr = i
+            rejected = TritonCSEVariable(
+                "tmp6", ValueRanges.unknown(), torch.bool, shape=(1,)
+            )
+            rejected.update_on_args("lt", (narrowed, rhs), {})
+            self.assertEqual(rejected.mask_axioms, ())
+
+            non_integer = TritonCSEVariable(
+                "tmp7", ValueRanges.unknown(), torch.bool, shape=(1,)
+            )
+            non_integer.update_on_args("lt", (lhs, sympy.Rational(1, 2)), {})
+            self.assertEqual(non_integer.mask_axioms, ())
+
+            always_true = TritonCSEVariable(
+                "tmp8", ValueRanges.unknown(), torch.bool, shape=(1,)
+            )
+            always_true.update_on_args("le", (lhs, lhs), {})
+            self.assertEqual(always_true.mask_axioms, ())
+
+            always_false = TritonCSEVariable(
+                "tmp9", ValueRanges.unknown(), torch.bool, shape=(1,)
+            )
+            always_false.update_on_args("lt", (lhs, lhs), {})
+            self.assertEqual(always_false.mask_axioms, (sympy.false,))
+
+            bool_bound = TritonCSEVariable(
+                "tmp10", ValueRanges.unknown(), torch.bool, shape=(1,)
+            )
+            bool_bound.update_on_args("lt", (lhs, True), {})
+            self.assertEqual(bool_bound.mask_axioms, ())
+
+    def test_mask_axioms_simplify_load_index(self):
+        sizevars = SizeVarAllocator()
+        loop = sympy.Symbol("loop", integer=True)
+        group = sympy.Symbol("group", integer=True)
+        extent = sympy.Symbol("extent", integer=True)
+        base = loop + group * FloorDiv(68 * extent + 1446, 1447)
+        bound = 68 * extent
+        index = ModularIndexing(base, 1, bound)
+        ranges = {loop: 68, group: 1447}
+        axiom = sympy.Lt(base, bound)
+
+        with V.set_graph_handler(SimpleNamespace(sizevars=sizevars)):
+            self.assertEqual(
+                _simplify_index_with_mask_axioms(index, ranges, (axiom,)),
+                base,
+            )
+
+            with patch.object(
+                sizevars,
+                "simplify_with_ranges",
+                return_value=sympy.Integer(0),
+            ):
+                self.assertEqual(
+                    _simplify_index_with_mask_axioms(index, ranges, (axiom,)),
+                    index,
+                )
+
+            with patch.object(sizevars, "simplify_with_ranges") as simplify:
+                self.assertEqual(
+                    _simplify_index_with_mask_axioms(index, ranges, (sympy.false,)),
+                    index,
+                )
+                simplify.assert_not_called()
+
+    def test_mask_index_int32_narrowing_uses_kernel_ranges(self):
+        sizevars = SizeVarAllocator()
+        xnumel = sympy.Integer(128)
+        rnumel = sympy.Integer(1)
+        with V.set_graph_handler(SimpleNamespace(sizevars=sizevars)):
+            kernel = TritonKernel(
+                {"x": xnumel, "r0_": rnumel},
+                features=SIMDKernelFeatures([], xnumel, rnumel),
+                override_persistent_reduction=False,
+                override_cooperative_reduction=False,
+            )
+
+            with V.set_kernel_handler(kernel):
+                x_index = kernel.range_trees[0].full_range().symbol()
+                self.assertTrue(_index_expr_fits_in_int32(x_index))
+                self.assertFalse(_index_expr_fits_in_int32(x_index + 2**31))
+                kernel._index_dtype = torch.int64
+                with config.patch({"triton.mask_aware_index_simplification": True}):
+                    narrowed = TritonKernelOverrides.value_expr(x_index, torch.int32)
+                    out_of_range = TritonKernelOverrides.value_expr(
+                        x_index + 2**31, torch.int32
+                    )
+                self.assertEqual(narrowed.index_expr, x_index)
+                self.assertIsNone(out_of_range.index_expr)
+
+    @unittest.skipIf(not HAS_CUDA_AND_TRITON, "requires CUDA and Triton")
+    @config.patch({"force_disable_caches": True})
+    def test_mask_aware_index_simplification_removes_split_reduction_mod(self):
+        def fn(x):
+            return x.sum()
+
+        x = torch.randn(5803, 68, device=GPU_TYPE)
+        torch._dynamo.mark_dynamic(x, 0)
+
+        def compile_kernels(enabled):
+            with config.patch({"triton.mask_aware_index_simplification": enabled}):
+                compiled = torch.compile(fn, fullgraph=True)
+                result, kernels = run_and_get_kernels(compiled, x)
+            return result, kernels
+
+        native, native_kernels = compile_kernels(False)
+        actual, kernels = compile_kernels(True)
+        self.assertEqual(native, actual, atol=0, rtol=0)
+        self.assertEqual(fn(x), actual, atol=1e-2, rtol=1e-4)
+        native_split = next(kernel for kernel in native_kernels if "ks0*x0" in kernel)
+        narrowed_split = next(kernel for kernel in kernels if "ks0*x0" in kernel)
+        FileCheck().check_regex(
+            r"tl\.load\(in_ptr0 \+ \(\(\(r0_\d+ \+ ks0\*x0\) % \(68\*ks1\)\)\),"
+        ).run(native_split)
+        FileCheck().check_regex(r"tl\.load\(in_ptr0 \+ \(r0_\d+ \+ ks0\*x0\),").run(
+            narrowed_split
+        )
+
+    def test_mask_aware_index_simplification_rejects_unproven_and_cast(self):
+        sizevars = SizeVarAllocator()
+        loop = sympy.Symbol("loop", integer=True)
+        group = sympy.Symbol("group", integer=True)
+        extent = sympy.Symbol("extent", integer=True, positive=True)
+        base = loop + group * FloorDiv(68 * extent + 415, 416)
+        bound = 68 * extent
+        index = ModularIndexing(base, 1, bound)
+        ranges = {loop: 68, group: 416}
+
+        unrelated = sympy.Lt(base, bound + 1)
+        with V.set_graph_handler(SimpleNamespace(sizevars=sizevars)):
+            self.assertEqual(
+                _simplify_index_with_mask_axioms(index, ranges, (unrelated,)),
+                index,
+            )
+
+        lhs = TritonCSEVariable(
+            "tmp0", ValueRanges.unknown(), torch.float32, shape=(1,)
+        )
+        lhs.index_expr = base
+        rhs = TritonCSEVariable("tmp1", ValueRanges.unknown(), torch.int64, shape=(1,))
+        rhs.index_expr = bound
+        predicate = TritonCSEVariable(
+            "tmp2", ValueRanges.unknown(), torch.bool, shape=(1,)
+        )
+        with config.patch({"triton.mask_aware_index_simplification": True}):
+            predicate.update_on_args("lt", (lhs, rhs), {})
+        self.assertEqual(predicate.mask_axioms, ())
+        with V.set_graph_handler(SimpleNamespace(sizevars=sizevars)):
+            self.assertEqual(
+                _simplify_index_with_mask_axioms(index, ranges, predicate.mask_axioms),
+                index,
+            )
+
     def test_simplify_index_in_vec_range(self):
         i = sympy.Symbol("i", integer=True, nonnegative=True)
 
@@ -583,7 +880,15 @@ class TestIndexingSimplification(InductorTestCase):
         triton_code = run_and_get_triton_code(f, x)
         # Make sure the 2 load uses simplified indexing rather than something like
         # tl.load(in_ptr0 + ((5504*x1) + (x0 // 2)),
-        self.assertEqual(2, triton_code.count("tl.load(in_ptr0 + (x2 // 2),"))
+        numel = 2 * x.numel()
+        if V.choices.use_modular_indexing(GPU_TYPE, numel=numel, kind="view_pass"):
+            self.assertEqual(2, triton_code.count("tl.load(in_ptr0 + (x2 // 2),"))
+        else:
+            # Where indices must be affine the stacked halves are realized and
+            # multiplied in place by the same kernel, which iterates them as
+            # [x1, x0] with x1 = xindex // 2.
+            self.assertIn("x1 = xindex // 2", triton_code)
+            self.assertEqual(2, triton_code.count("tl.load(in_ptr0 + (x1),"))
         if DO_PERF_TEST:
             ms = benchmarker.benchmark_gpu(lambda: f(x))
             print(f"{ms=:.03f}")
@@ -604,7 +909,9 @@ class TestIndexingSimplification(InductorTestCase):
         triton_code = run_and_get_triton_code(f, x)
         # Dynamic shape coefficients should still be coalesced through the
         # pointwise-cat view instead of loading from s*x1 + x0//2.
-        self.assertEqual(2, triton_code.count("tl.load(in_ptr0 + (x2 // 2),"))
+        numel = 2 * x.numel()
+        if V.choices.use_modular_indexing(GPU_TYPE, numel=numel, kind="view_pass"):
+            self.assertEqual(2, triton_code.count("tl.load(in_ptr0 + (x2 // 2),"))
 
     @unittest.skipUnless(HAS_GPU, "Need GPU for this test")
     def test_floordiv_div_sympy_is_integer_bug(self):
@@ -1115,6 +1422,27 @@ class TestPrecomputedSizeHinting(InductorTestCase):
         # optimization_hint should resolve ps0 -> s0*5 -> 50, then add 3 -> 53
         hint = sizevars.optimization_hint(expr)
         self.assertEqual(hint, 53)
+
+    def test_optimization_hint_overrides_replaced_symbol(self):
+        """An override of a symbol also applies to a symbol the shape env has since
+        replaced with an expression of it."""
+        from torch.fx.experimental.symbolic_shapes import DimDynamic, ShapeEnv
+
+        shape_env = ShapeEnv()
+        a, b = (
+            shape_env.create_symbol(
+                v, ConstantSource(n), dynamic_dim=DimDynamic.DYNAMIC
+            )
+            for n, v in (("a", 64), ("b", 65))
+        )
+        shape_env.evaluate_expr(sympy.Eq(a, b - 1))
+        ((replaced, expr),) = shape_env.replacements.items()
+        (canonical,) = expr.free_symbols
+        sizevars = SizeVarAllocator(shape_env)
+        with sizevars.optimization_hint_overrides({canonical: 1000}):
+            self.assertEqual(
+                sizevars.optimization_hint(replaced), int(expr.subs(canonical, 1000))
+            )
 
 
 class TestHintDisproves(InductorTestCase):
@@ -1901,12 +2229,9 @@ class TestOptimizationHintIdentityExpansion(InductorTestCase):
         sizevars = SizeVarAllocator()
         u0 = sizevars.shape_env.create_unbacked_symint().node.expr
 
-        # Mirrors the real bug: -u0 * (-Identity(1) + Identity(0))
-        # simplifies to -u0 * (0 - 1) = u0.
-        # Without expand(identity=True) after _sub_unbacked_exprs,
-        # subs({u0: fallback}) leaves -Identity(1) + Identity(0) unexpanded,
-        # causing RuntimeError("Failed to realize expression to int").
-        expr = -u0 * (-Identity(sympy.Integer(1)) + Identity(sympy.Integer(0)))
+        one = Identity(sympy.Integer(1), evaluate=False)
+        zero = Identity(sympy.Integer(0), evaluate=False)
+        expr = -u0 * (-one + zero)
         hint = sizevars.optimization_hint(expr, fallback=42)
         self.assertEqual(hint, 42)
 
