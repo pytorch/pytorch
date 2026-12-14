@@ -1,10 +1,10 @@
 
 #include <ATen/FunctionalTensorWrapper.h>
-#include <ATen/FunctionalizeFallbackKernel.h>
 
 #include <ATen/core/IListRef.h>
 #include <ATen/core/LegacyTypeDispatch.h>
 #include <c10/util/Exception.h>
+#include <c10/util/ScopeExit.h>
 
 #include <c10/util/irange.h>
 
@@ -183,6 +183,8 @@ bool FunctionalTensorWrapper::is_up_to_date() const {
 
 // See Note [Functionalization Pass - Inplace View Ops]
 void FunctionalTensorWrapper::mutate_view_meta(const std::shared_ptr<at::functionalization::ViewMeta>& meta) {
+  at::AutoDispatchSkipFunctionalize guard;
+  auto new_value = meta->forward(value_);
   view_metas_.push_back(meta);
   // Manually track the fact that this tensor received a metadata mutation!
   has_metadata_mutation_ = true;
@@ -192,29 +194,20 @@ void FunctionalTensorWrapper::mutate_view_meta(const std::shared_ptr<at::functio
   // So, these ops are special - they're mutation AND view ops. They get special codegen.
   // An example is transpose_, e.g. `a.transpose_()`
   // Calling transpose_() should ensure that a gets an alias, and append the new ViewMeta to a's current list of ViewMetas.
-  at::AutoDispatchSkipFunctionalize guard;
-  value_ = meta->forward(value_);
+  value_ = std::move(new_value);
   TORCH_INTERNAL_ASSERT(!value_.key_set().has(c10::DispatchKey::Functionalize));
 }
 
-void FunctionalTensorWrapper::mutate_resize_view_meta(
-    const std::shared_ptr<functionalization::resize__ViewMeta>& meta) {
-  // A view preceding the resizes may not cover the full resized range.
-  const auto* previous = view_metas_.size() == 1
-      ? dynamic_cast<const functionalization::resize__ViewMeta*>(
-            view_metas_.back().get())
-      : nullptr;
-  if (previous && previous->can_coalesce && meta->can_coalesce &&
-      functional_storage_impl()->base().is_contiguous()) {
-    // The resizes preserve the offset. Replaying through the old size would
-    // truncate writes to elements that a later resize exposes.
-    TORCH_INTERNAL_ASSERT(is_up_to_date());
-    view_metas_.back() = meta;
-    has_metadata_mutation_ = true;
-    regenerate_from_base();
-    return;
-  }
-  mutate_view_meta(meta);
+void FunctionalTensorWrapper::replace_last_view_meta(
+    const std::shared_ptr<functionalization::ViewMeta>& meta) {
+  TORCH_INTERNAL_ASSERT(is_up_to_date() && !view_metas_.empty());
+  auto previous = std::exchange(view_metas_.back(), meta);
+  auto restore = c10::make_scope_exit(
+      [&] { view_metas_.back() = std::move(previous); });
+  regenerate_from_base();
+  restore.release();
+  has_metadata_mutation_ = true;
+  maybe_mark_symbolic(meta.get());
 }
 
 // Note [Functionalization: Mutation Removal]

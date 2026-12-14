@@ -13,10 +13,6 @@
 
 namespace at {
 
-namespace functionalization {
-struct resize__ViewMeta;
-}
-
 // Note [Functionalization Pass In Core]
 // The Functionalization pass is used to remove aliasing from a pytorch program.
 //
@@ -66,6 +62,13 @@ struct TORCH_API FunctionalTensorWrapper : public c10::TensorImpl {
   // functionalization.
   const Tensor& value() const {
     return value_;
+  }
+  // The shared tensor from which this wrapper's views are replayed.
+  const Tensor& base() const {
+    return functional_storage_impl()->base();
+  }
+  bool has_contiguous_base() const {
+    return functional_storage_impl()->has_contiguous_base();
   }
   // The concept of "level" is only ever important to functorch; it's exposed
   // here as more of a hook for functorch to use.
@@ -153,8 +156,10 @@ struct TORCH_API FunctionalTensorWrapper : public c10::TensorImpl {
   void mutate_view_meta(
       const std::shared_ptr<at::functionalization::ViewMeta>& meta);
 
-  void mutate_resize_view_meta(
-      const std::shared_ptr<functionalization::resize__ViewMeta>& meta);
+  // The caller must sync first. Replace the last view on this wrapper only
+  // and replay the updated chain from the shared base.
+  void replace_last_view_meta(
+      const std::shared_ptr<functionalization::ViewMeta>& meta);
 
   // Custom implementation of self.set_(src)
   void set__impl(const FunctionalTensorWrapper* other);

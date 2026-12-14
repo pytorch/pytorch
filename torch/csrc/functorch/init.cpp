@@ -5,6 +5,7 @@
 // LICENSE file in the root directory of this source tree.
 
 #include <ATen/FunctionalTensorWrapper.h>
+#include <ATen/FunctionalizeFallbackKernel.h>
 #include <ATen/WrapDimUtils.h>
 #include <torch/csrc/autograd/python_variable.h>
 #include <torch/csrc/functorch/init.h>
@@ -81,6 +82,22 @@ static void _propagate_functional_input_mutation(
   // the alias.
   wrapped_impl->sync_();
   auto& wrapped_inner = wrapped_impl->value();
+  // An alias can write beyond the final size of a resized input. Copy the
+  // synchronized base before shrinking so external aliases see those writes.
+  const auto& views = wrapped_impl->view_metas();
+  if (!views.empty() &&
+      at::functionalization::resize__ViewMeta::is_resize(*views.front())) {
+    const auto& base = wrapped_impl->base();
+    TORCH_CHECK(
+        views.size() == 1 && unwrapped.sym_sizes() == base.sym_sizes(),
+        "functionalization cannot propagate resize_ combined with storage growth or additional input views");
+    if (wrapped_impl->has_data_mutation()) {
+      unwrapped.copy_(base);
+    }
+    unwrapped.resize__symint(
+        wrapped_inner.sym_sizes(), at::MemoryFormat::Contiguous);
+    return;
+  }
   // It would probably be more reasonable to check that the two tensors are
   // aliased, but we can't do that unless we give BatchedTensorImpl a notion of
   // storage.

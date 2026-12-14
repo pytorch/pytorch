@@ -2768,12 +2768,13 @@ def gen_source_files(
     cpu_fm.write(
         "ViewMetaClasses.h",
         lambda: {
+            "has_view_meta_classes": int(selector.include_all_operators),
             "view_meta_declarations": list(
                 concatMap(
                     lambda g: gen_functionalization_view_meta_classes_decl(selector, g),
                     view_groups,
                 )
-            )
+            ),
         },
     )
 

@@ -9,6 +9,7 @@
 #include <torch/library.h>
 #include <c10/util/irange.h>
 #include <c10/util/strides.h>
+#include <algorithm>
 
 #ifndef AT_PER_OPERATOR_HEADERS
 #include <ATen/ATen.h>
@@ -26,9 +27,17 @@
 #include <utility>
 #endif
 
+#include <ATen/ViewMetaClasses.h>
+
 namespace at::functionalization {
 
 Tensor resize__ViewMeta::forward(const Tensor& base) {
+  // The parent may cover only part of its storage. Its inverse can only
+  // propagate writes within that part, even if as_strided would succeed.
+  TORCH_CHECK(
+      at::detail::computeStorageNbytesContiguous(size, /*itemsize=*/1) <=
+          static_cast<size_t>(base.numel()),
+      "resize_ in functionalization cannot grow beyond the parent view");
   if (!reapply_views) {
     return at::as_strided_copy(base, size, c10::contiguous_strides(size));
   }
@@ -171,56 +180,68 @@ namespace {
   }
 }
 
-// resize_() is special because:
-// - when we resize to a larger size, it acts as a mutation
-// - when we resize to a smaller size, it acts as a view
-// See Note [resize_ in Functionalization] for more dtails
-static const at::Tensor & resize__functionalization(c10::DispatchKeySet dispatchKeySet [[maybe_unused]], const at::Tensor & self, at::IntArrayRef size, std::optional<at::MemoryFormat> memory_format) {
-  // First unwrap the tensor arguments
-  at::Tensor self_;
-  if (at::functionalization::impl::isFunctionalTensor(self)) {
-    at::functionalization::impl::sync(self);
-    self_ = at::functionalization::impl::from_functional_tensor(self);
-  } else {
-    self_ = self;
-  }
-  // Case 1: arguments are not functional tensors, so we no-op and redispatch.
-  if (!at::functionalization::impl::isFunctionalTensor(self)) {
-     at::AutoDispatchSkipFunctionalize guard;
-     self_.resize_(size, memory_format);
-     return self;
-  }
-
-  // Case 2: actually functionalize resize_()
-  at::Tensor tmp_output;
-  {
+// Note [resize_ in Functionalization]
+// Storage growth is a mutation (see Note [resize_() in functionalization pass]).
+// Within storage, resize_ takes a contiguous prefix of its parent. Consecutive
+// resizes share the same parent: replaying through an intermediate shrink
+// would truncate writes on the way back, or read past a materialized copy.
+// Aliases taken after the shrink keep their own view chains.
+static const at::Tensor& resize__functionalization(
+    c10::DispatchKeySet /*dispatchKeySet*/,
+    const at::Tensor& self,
+    at::IntArrayRef size,
+    std::optional<at::MemoryFormat> memory_format) {
+  using namespace at::functionalization;
+  if (!impl::isFunctionalTensor(self)) {
     at::AutoDispatchSkipFunctionalize guard;
-    tmp_output = at::resize(self_, size, memory_format);
+    return self.resize_(size, memory_format);
   }
 
-  auto itemsize = self.dtype().itemsize();
-  auto storage_offset = self.storage_offset();
-  auto new_size_bytes = at::detail::computeStorageNbytesContiguous(size, itemsize, storage_offset);
-  auto needs_resize_storage = new_size_bytes > self.storage().nbytes();
-  auto func_impl = at::functionalization::impl::unsafeGetFunctionalWrapper(self);
+  auto* func_impl = impl::unsafeGetFunctionalWrapper(self);
+  func_impl->sync_();
+  const auto& base = func_impl->base();
+  TORCH_CHECK(
+      func_impl->has_contiguous_base() &&
+          (!memory_format || *memory_format == at::MemoryFormat::Contiguous),
+      "resize_ in functionalization requires a contiguous parent and memory format");
 
-  if (needs_resize_storage) {
-    // If resize_() actually increases the size of the storage, then we need to tell FunctionalTensorWrapper about it.
-    // See Note[resize_() in functionalization pass]
-    func_impl->maybe_replace_storage(tmp_output);
-    // See the note - we're guaranteed at this point that "self" is *not* a view (and has no outstanding views)
-    // So we don't need to treat the output of resize as view tensor.
+  // Check sizes and strides (including overflow on empty shapes) without
+  // cloning the input. Only storage growth needs the allocating resize.
+  const auto target = at::detail::empty_meta(size, self.scalar_type());
+  if (target.nbytes() > base.nbytes()) {
+    // A clone cannot recover data outside the original base's visible span.
+    TORCH_CHECK(
+        func_impl->get_storage_size(/*before=*/true) <= base.sym_nbytes(),
+        "functionalization cannot grow a tensor with partially visible storage");
+    at::AutoDispatchSkipFunctionalize guard;
+    func_impl->maybe_replace_storage(
+        at::resize(func_impl->value(), size, memory_format));
     return self;
   }
 
-  // Otherwise, the new size fits in the existing storage and resize_() acts as a view.
-  // The output of resizing is equivalent to taking a slice of a larger tensor.
-  // We have to emulate this "slicing" with an as_strided call.
-  auto reapply_views = at::functionalization::impl::getFunctionalizationReapplyViewsTLS();
-  const bool can_coalesce = !memory_format || *memory_format == at::MemoryFormat::Contiguous;
-  auto view_meta = std::make_shared<at::functionalization::resize__ViewMeta>(
-      reapply_views, size.vec(), can_coalesce);
-  func_impl->mutate_resize_view_meta(view_meta);
+  // A view_copy can look contiguous even when the original view was strided.
+  // Check the chain back to the last resize, which checked its own parent.
+  const auto& views = func_impl->view_metas();
+  const auto parent = std::find_if_not(
+      views.rbegin(), views.rend(), [](const auto& view) {
+        return preserves_contiguous_range(*view);
+      });
+  TORCH_CHECK(
+      parent == views.rend() || resize__ViewMeta::is_resize(**parent),
+      "resize_ in functionalization cannot establish a contiguous parent view");
+  // A same-shape resize without a memory format preserves singleton strides.
+  if (!memory_format && self.sizes().equals(size)) {
+    return self;
+  }
+  auto view_meta = std::make_shared<resize__ViewMeta>(
+      impl::getFunctionalizationReapplyViewsTLS(), size.vec());
+  if (!views.empty() && parent == views.rbegin()) {
+    func_impl->replace_last_view_meta(view_meta);
+  } else {
+    func_impl->mutate_view_meta(view_meta);
+    // Unlike other in-place views, resize_ can change the cached numel.
+    impl::set_sizes_strides_offset(self, func_impl->value());
+  }
   return self;
 }
 

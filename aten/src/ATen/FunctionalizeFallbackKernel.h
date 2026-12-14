@@ -1,6 +1,7 @@
 #pragma once
 
 #include <ATen/FunctionalStorageImpl.h>
+#include <typeinfo>
 
 namespace at::functionalization {
 
@@ -14,14 +15,14 @@ struct TORCH_API resize__ViewMeta : public ViewMeta {
   resize__ViewMeta(const SerializableTuple& tpl)
       : resize__ViewMeta(std::get<0>(tpl), std::get<1>(tpl)) {}
 
-  resize__ViewMeta(
-      bool reapply_views,
-      const std::vector<int64_t>& size,
-      bool can_coalesce = false)
+  resize__ViewMeta(bool reapply_views, const std::vector<int64_t>& size)
       : ViewMeta(/*has_symbolic_inputs=*/false),
         reapply_views(reapply_views),
-        size(size),
-        can_coalesce(can_coalesce) {}
+        size(size) {}
+
+  static bool is_resize(const ViewMeta& meta) {
+    return typeid(meta) == typeid(resize__ViewMeta);
+  }
 
   Tensor forward(const Tensor& base) override;
   Tensor reverse(const Tensor& base, const Tensor& mutated_view) override;
@@ -32,8 +33,6 @@ struct TORCH_API resize__ViewMeta : public ViewMeta {
 
   bool reapply_views;
   std::vector<int64_t> size;
-  // Resizes with a noncontiguous result cannot be replayed from the size alone.
-  bool can_coalesce;
 };
 
 // `ViewMeta` implementation for `_unsafe_view` operation.
