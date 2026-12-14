@@ -65,7 +65,7 @@ struct TORCH_API StringCordView {
   }
 
   // General-case iterator implementation.
-  struct IteratorImpl {
+  struct TORCH_API IteratorImpl {
     IteratorImpl(
         const StringCordView* str,
         size_t start_line,
