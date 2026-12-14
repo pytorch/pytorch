@@ -3930,12 +3930,16 @@ assert not torch.cuda.is_initialized()
     @unittest.skipIf(not TEST_CUDNN, "requires cuDNN")
     def test_use_cudnn_ctc_loss_reads_cudnn_flag(self):
         args = _ctc_args()
+        FakeTensorMode.cache_clear()
         with FakeTensorMode(allow_fallback_kernels=False) as mode:
             fake_args = _fake_args(mode, args)
             self.assertTrue(torch._use_cudnn_ctc_loss(*fake_args))
             # same args, so this would hit the cached True without the bypass
             with torch.backends.cudnn.flags(enabled=False):
                 self.assertFalse(torch._use_cudnn_ctc_loss(*fake_args))
+        if not torch._functorch.config.fake_tensor_propagate_real_tensors:
+            bypasses = FakeTensorMode.cache_info().bypasses
+            self.assertEqual(bypasses["reads cudnn flag"], 2)
 
     @skipIfRocm
     @unittest.skipIf(not TEST_CUDNN, "requires cuDNN")
@@ -3979,6 +3983,22 @@ assert not torch.cuda.is_initialized()
             fake_out = torch._cudnn_ctc_loss(*_fake_args(mode, args))
         for r, f in zip(real_out, fake_out, strict=True):
             prims.utils.compare_tensor_meta(f, r, check_strides=True)
+
+    @skipIfRocm
+    @unittest.skipIf(not TEST_CUDNN, "requires cuDNN")
+    @torch._dynamo.config.patch(capture_dynamic_output_shape_ops=True)
+    @parametrize("tensor_lengths", [False, True])
+    @parametrize("reduction", ["none", "sum"])
+    def test_compile_ctc_loss_dynamic(self, tensor_lengths, reduction):
+        log_probs, *args, _ = _ctc_args(tensor_lengths=tensor_lengths)
+        log_probs.requires_grad_()
+        f = partial(torch.nn.functional.ctc_loss, reduction=reduction)
+        cf = torch.compile(f, dynamic=True, fullgraph=True, backend="aot_eager")
+        expected, actual = f(log_probs, *args), cf(log_probs, *args)
+        self.assertEqual(actual, expected)
+        grad = torch.autograd.grad(expected.sum(), log_probs)
+        actual_grad = torch.autograd.grad(actual.sum(), log_probs)
+        self.assertEqual(actual_grad, grad, atol=1e-4, rtol=1e-4)
 
 
 instantiate_parametrized_tests(TestFakeTensorCUDA)

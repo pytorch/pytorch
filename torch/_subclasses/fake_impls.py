@@ -1515,7 +1515,7 @@ def _use_cudnn_ctc_loss(
     )
 
 
-@register_op_impl(aten._use_cudnn_ctc_loss.Tensor) 
+@register_op_impl(aten._use_cudnn_ctc_loss.Tensor)
 def _use_cudnn_ctc_loss_tensor(
     fake_mode: FakeTensorMode,
     func: OpOverload,
@@ -1525,18 +1525,27 @@ def _use_cudnn_ctc_loss_tensor(
     target_lengths: FakeTensor,
     blank: int,
 ) -> bool:
-    # eager also reads the lengths' values, which only exist under 
-    # propagate_real_tensors; without them use the native kernel, which
-    # supports every input
+    # Eager also reads the lengths' values, which only exist under
+    # propagate_real_tensors; without them fall back to the native
+    # _ctc_loss.Tensor, which supports every input.
     il = maybe_get_real_tensor(input_lengths)
     tl = maybe_get_real_tensor(target_lengths)
-    if il is None or tl is None: 
+    if il is None or tl is None:
         return False
-    return ( 
+    return (
         _cudnn_ctc_eligible(log_probs, targets, blank)
         and il.dtype == tl.dtype == torch.int
         and _cudnn_ctc_lengths_ok(il.reshape(-1).tolist(), tl.reshape(-1).tolist())
     )
+
+
+@register_op_impl(aten._use_miopen_ctc_loss.default)
+@register_op_impl(aten._use_miopen_ctc_loss.Tensor)
+def _use_miopen_ctc_loss(
+    fake_mode: FakeTensorMode, func: OpOverload, *args: Any, **kwargs: Any
+) -> bool:
+    # eager returns False on non-ROCm builds
+    return False if torch.version.hip is None else NotImplemented
 
 
 @register_op_impl(aten._cudnn_ctc_loss.default)
@@ -1552,7 +1561,7 @@ def _cudnn_ctc_loss(
     deterministic: bool,
     zero_infinity: bool,
 ) -> tuple[FakeTensor, FakeTensor]:
-    torch._check(log_probs.dim() == 3, lambda: "log_probs must be 3-D") 
+    torch._check(log_probs.dim() == 3, lambda: "log_probs must be 3-D")
     torch._check(log_probs.dtype == torch.float, lambda: "log_probs must be float")
     torch._check(log_probs.device.type == "cuda", lambda: "log_probs must be on cuda")
     torch._check(targets.dim() == 1, lambda: "targets must be 1-D")
