@@ -704,9 +704,9 @@ PyObject* unload_kernel(PyObject* self, PyObject* args) {
   END_HANDLE_TH_ERRORS
 }
 
-// Per-position cache of host-side TMA descriptors, used by the Python launcher's
-// expand_host_tma_descriptor. Each entry maps a base address (with the shape
-// and strides it was encoded for) to the expanded kernel params
+// Per-position cache of host-side TMA descriptors, used by the Python
+// launcher's expand_host_tma_descriptor. Each entry maps a base address (with
+// the shape and strides it was encoded for) to the expanded kernel params
 // (CUtensorMap object, *shape, *strides). On a miss with a full cache, the
 // least recently used entry with the same shape and strides is re-pointed at
 // the new address in place with cuTensorMapReplaceAddress instead of encoding
@@ -748,7 +748,8 @@ int sameGeometry(
     const TmaDescriptorCache::Entry& e,
     PyObject* shape,
     PyObject* strides) {
-  int same = e.shape == shape ? 1 : PyObject_RichCompareBool(e.shape, shape, Py_EQ);
+  int same =
+      e.shape == shape ? 1 : PyObject_RichCompareBool(e.shape, shape, Py_EQ);
   if (same != 1) {
     return same;
   }
@@ -901,12 +902,14 @@ std::array<PyMethodDef, 6> StaticCudaLauncherMethods = {
         "New host-side TMA descriptor cache"},
     PyMethodDef{
         "_tma_cache_lookup",
-        reinterpret_cast<PyCFunction>(reinterpret_cast<void (*)()>(tma_cache_lookup)),
+        reinterpret_cast<PyCFunction>(
+            reinterpret_cast<void (*)()>(tma_cache_lookup)),
         METH_FASTCALL,
         "Cached (or re-pointed) host-side TMA descriptor, or None"},
     PyMethodDef{
         "_tma_cache_insert",
-        reinterpret_cast<PyCFunction>(reinterpret_cast<void (*)()>(tma_cache_insert)),
+        reinterpret_cast<PyCFunction>(
+            reinterpret_cast<void (*)()>(tma_cache_insert)),
         METH_FASTCALL,
         "Add a host-side TMA descriptor to the cache"}};
 
