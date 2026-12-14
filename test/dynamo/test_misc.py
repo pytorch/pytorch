@@ -21488,6 +21488,24 @@ def forward(self, L_x_ : torch.Tensor):
         self.assertEqual(fn_compile_and_search(t), torch.tensor(15))
         self.assertEqual(fn_escape(t), torch.tensor(11))
 
+    @torch._dynamo.config.patch(nested_graph_breaks=False)
+    def test_data_dependent_branch_before_any_graph_node(self):
+        # random.random() becomes a graph input, so the graph break in the
+        # inlined helper bubbles up before the graph has any node to print.
+        def helper(r):
+            if r:
+                return 2
+            return 3
+
+        def fn(x):
+            return x * helper(random.random())
+
+        x = torch.ones(3)
+        random.seed(0)
+        ref = fn(x)
+        random.seed(0)
+        self.assertEqual(torch.compile(fn, backend="eager")(x), ref)
+
     @torch._dynamo.config.patch(recompile_limit=2)
     def test_compile_exec_function_no_cache_thrash(self):
         # Issue #124269: exec'd functions must not go through wrap_inline,
