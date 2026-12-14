@@ -15149,7 +15149,6 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
         "Only valid for CUDA!",
     )
     @xfail_if_mps  # Only works for Triton on CUDA
-    @config.patch(use_rand4x=True)
     def test_randn_uses_randn4x(self):
         if self.device != "cuda":
             raise unittest.SkipTest("Only valid for CUDA!")
@@ -15169,8 +15168,7 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
         "Only valid for CUDA!",
     )
     @xfail_if_mps  # Only works for Triton on CUDA
-    @config.patch(use_rand4x=True)
-    def test_rand4x_falls_back_in_reduction(self):
+    def test_rand4x_in_reduction(self):
         if self.device != "cuda":
             raise unittest.SkipTest("Only valid for CUDA!")
 
@@ -15180,15 +15178,56 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
 
         result, (code,) = run_and_get_code(fn, torch.ones([8, 32], device=self.device))
         self.assertEqual(result.shape, (8,))
-        self.assertEqual(code.count("triton_helpers.rand4x"), 0)
-        self.assertEqual(code.count("tl.rand("), 1)
+        self.assertEqual(code.count("triton_helpers.rand4x"), 1)
+        self.assertEqual(code.count("tl.rand("), 0)
 
     @skip_if_device(
         lambda device: device != "cuda" and not is_mps_backend(device),
         "Only valid for CUDA!",
     )
     @xfail_if_mps  # Only works for Triton on CUDA
-    @config.patch(align_random_eager=True, use_rand4x=True)
+    def test_rand4x_strided_dropout_and_checkpoint(self):
+        if self.device != "cuda":
+            raise unittest.SkipTest("Only valid for CUDA!")
+
+        # Regression test for https://github.com/pytorch/pytorch/issues/198333
+        def block(x):
+            h = x.transpose(1, 2).contiguous()
+            h = torch.nn.functional.dropout(h, p=0.5, training=True)
+            return h.transpose(1, 2).contiguous()
+
+        x = torch.ones((2, 64, 256), device=self.device, requires_grad=True)
+        torch.manual_seed(1234)
+        with torch.no_grad():
+            out_no_grad, (no_grad_code,) = run_and_get_code(torch.compile(block), x)
+        self.assertEqual(no_grad_code.count("triton_helpers.rand4x"), 1)
+
+        torch.manual_seed(1234)
+        compiled_ckpt = torch.compile(
+            lambda t: torch.utils.checkpoint.checkpoint(block, t, use_reentrant=False)
+        )
+        out, ckpt_codes = run_fw_bw_and_get_code(lambda: compiled_ckpt(x))
+        self.assertGreaterEqual(
+            sum(c.count("triton_helpers.rand4x") for c in ckpt_codes), 2
+        )
+
+        # No 4-channel mask duplication (Symptom A) and exact forward/backward
+        # agreement across 1D forward and 2D recompute kernels (Symptom B).
+        self.assertFalse((out_no_grad[:, 0::4] == out_no_grad[:, 1::4]).all().item())
+        self.assertEqual(x.grad, out)
+
+        scalar_out, (scalar_code,) = run_and_get_code(
+            torch.compile(lambda: torch.rand((), device=self.device))
+        )
+        self.assertEqual(scalar_out.shape, ())
+        self.assertEqual(scalar_code.count("triton_helpers.rand4x"), 1)
+
+    @skip_if_device(
+        lambda device: device != "cuda" and not is_mps_backend(device),
+        "Only valid for CUDA!",
+    )
+    @xfail_if_mps  # Only works for Triton on CUDA
+    @config.patch(align_random_eager=True)
     def test_align_random_eager_skips_rand4x(self):
         if self.device != "cuda":
             raise unittest.SkipTest("Only valid for CUDA!")

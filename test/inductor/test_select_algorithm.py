@@ -810,8 +810,8 @@ class TestSelectAlgorithm(TestCase):
             torch.tensor(12345, device=GPU_TYPE),
         )
         if GPU_TYPE == "cuda" and not torch.version.hip:
-            self.assertEqual(code.count("triton_helpers.rand4x"), 0)
-            self.assertEqual(code.count("tl.rand("), 1)
+            self.assertEqual(code.count("triton_helpers.rand4x"), 1)
+            self.assertEqual(code.count("tl.rand("), 0)
         if not torch.version.hip:  # autotuning is not guaranteed to run on ROCm
             self.assertEqual(counters["inductor"]["select_algorithm_autotune"], 1)
 

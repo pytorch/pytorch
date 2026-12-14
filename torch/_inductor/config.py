@@ -1175,9 +1175,8 @@ fallback_random = False
 # fp64 offsets), randn/randint/bernoulli/uniform_, and multi-round Halide kernels.
 align_random_eager = False
 
-# Use tl.rand4x/randn4x for 1D CUDA Triton random. Disabled pending
-# https://github.com/pytorch/pytorch/issues/198333
-use_rand4x = os.environ.get("TORCHINDUCTOR_USE_RAND4X") == "1"
+# Use tl.rand4x/randn4x for CUDA Triton random.
+use_rand4x = os.environ.get("TORCHINDUCTOR_USE_RAND4X", "1") == "1"
 
 # fallback embedding_bag_byte_unpack to eager
 fallback_embedding_bag_byte_unpack = False
