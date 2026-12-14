@@ -13,6 +13,8 @@ import unittest
 from torch.testing._internal.common_utils import (
     HardwareClassification,
     TestCase,
+    instantiate_parametrized_tests,
+    parametrize,
     run_tests,
     TEST_WITH_CROSSREF,
     TEST_WITH_TORCHDYNAMO,
@@ -392,6 +394,7 @@ class TensorLike:
         # In this case _torch_function_ should override TensorLike objects
         return HANDLED_FUNCTIONS_TENSOR_LIKE[func](*args, **kwargs)
 
+@instantiate_parametrized_tests
 class TestTorchFunctionOverride(TestCase):
     hw_classification = HardwareClassification.GENERIC
 
@@ -628,6 +631,55 @@ class TestTorchFunctionOverride(TestCase):
                 return NotImplemented
 
         self.assertEqual(NothingImplemented() ** RPowOnly(), -1)
+
+    @parametrize(
+        "op",
+        [torch.atleast_1d, torch.atleast_2d, torch.atleast_3d, torch.meshgrid],
+        name_fn=lambda op: op.__name__,
+    )
+    @parametrize("sequence", [list, tuple], name_fn=lambda seq: seq.__name__)
+    @parametrize("custom_iterator", [False, True])
+    def test_torch_function_in_tensor_sequence(self, op, sequence, custom_iterator):
+        class Subclass(torch.Tensor):
+            @classmethod
+            def __torch_function__(cls, func, types, args=(), kwargs=None):
+                return func, args, kwargs
+
+        if custom_iterator:
+            class CustomSequence(sequence):
+                def __iter__(self):
+                    raise AssertionError("The tensor sequence should not be iterated")
+
+            sequence = CustomSequence
+
+        tensors = sequence([torch.ones(2), Subclass([1, 2])])
+        kwargs = {"indexing": "xy"} if op is torch.meshgrid else {}
+        func, args, received_kwargs = op(tensors, **kwargs)
+        self.assertIs(func, op)
+        self.assertEqual(len(args), 1)
+        self.assertIs(args[0], tensors)
+        self.assertEqual(received_kwargs, kwargs)
+
+    def test_redispatch_with_tensor_sequence(self):
+        calls = []
+
+        class Subclass(torch.Tensor):
+            @classmethod
+            def __torch_function__(cls, func, types, args=(), kwargs=None):
+                calls.append(func)
+                self.assertEqual(len(calls), 1)
+                return redispatch_function(func, types, args, kwargs)
+
+        tensor = torch.ones(2)
+        wrapped = tensor.as_subclass(Subclass)
+        for op in (torch.atleast_1d, torch.atleast_2d, torch.atleast_3d, torch.meshgrid):
+            with self.subTest(op=op.__name__):
+                calls.clear()
+                kwargs = {"indexing": "xy"} if op is torch.meshgrid else {}
+                result = op([wrapped], **kwargs)
+                self.assertEqual(calls, [op])
+                with torch._C.DisableTorchFunctionSubclass():
+                    self.assertEqual(result, op([tensor], **kwargs))
 
     def test_torch_function_in_lists(self):
         """Test that __torch_function__ is called for objects inside lists"""

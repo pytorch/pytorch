@@ -489,9 +489,33 @@ else:
         return _meshgrid(*tensors, indexing=indexing)
 
 
-def _meshgrid(*tensors, indexing: str | None):
+def _tensor_args_for_dispatch(tensors):
+    sequence = tensors[0] if len(tensors) == 1 else None
+    if (
+        isinstance(sequence, (list, tuple))
+        and torch._C._peek_should_skip_torch_function()
+    ):
+        # Let the native implementation consume the skip when redispatching.
+        return None
     if has_torch_function(tensors):
-        return handle_torch_function(meshgrid, tensors, *tensors, indexing=indexing)
+        return tensors
+    if type(sequence) not in (list, tuple):
+        # Match the native argument parser, which reads the stored items.
+        if isinstance(sequence, list):
+            sequence = list.copy(sequence)
+        elif isinstance(sequence, tuple):
+            sequence = tuple(tuple.__iter__(sequence))
+        else:
+            return None
+    if has_torch_function(sequence):
+        return sequence
+    return None
+
+
+def _meshgrid(*tensors, indexing: str | None):
+    relevant_args = _tensor_args_for_dispatch(tensors)
+    if relevant_args is not None:
+        return handle_torch_function(meshgrid, relevant_args, *tensors, indexing=indexing)
     if len(tensors) == 1 and isinstance(tensors[0], (list, tuple)):
         # the old interface of passing the operands as one list argument
         tensors = tensors[0]  # type: ignore[assignment]
@@ -1572,8 +1596,9 @@ def atleast_1d(*tensors):
         ()
     """
     # This wrapper exists to support variadic args.
-    if has_torch_function(tensors):
-        return handle_torch_function(atleast_1d, tensors, *tensors)
+    relevant_args = _tensor_args_for_dispatch(tensors)
+    if relevant_args is not None:
+        return handle_torch_function(atleast_1d, relevant_args, *tensors)
     if len(tensors) == 1:
         tensors = tensors[0]
     return _VF.atleast_1d(tensors)  # type: ignore[attr-defined]
@@ -1612,8 +1637,9 @@ def atleast_2d(*tensors):
         ()
     """
     # This wrapper exists to support variadic args.
-    if has_torch_function(tensors):
-        return handle_torch_function(atleast_2d, tensors, *tensors)
+    relevant_args = _tensor_args_for_dispatch(tensors)
+    if relevant_args is not None:
+        return handle_torch_function(atleast_2d, relevant_args, *tensors)
     if len(tensors) == 1:
         tensors = tensors[0]
     return _VF.atleast_2d(tensors)  # type: ignore[attr-defined]
@@ -1660,8 +1686,9 @@ def atleast_3d(*tensors):
         ()
     """
     # This wrapper exists to support variadic args.
-    if has_torch_function(tensors):
-        return handle_torch_function(atleast_3d, tensors, *tensors)
+    relevant_args = _tensor_args_for_dispatch(tensors)
+    if relevant_args is not None:
+        return handle_torch_function(atleast_3d, relevant_args, *tensors)
     if len(tensors) == 1:
         tensors = tensors[0]
     return _VF.atleast_3d(tensors)  # type: ignore[attr-defined]
