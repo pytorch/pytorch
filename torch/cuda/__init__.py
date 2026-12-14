@@ -985,10 +985,8 @@ class StreamContext:
     def __enter__(self):
         # Local cur_stream variable for type refinement
         cur_stream = self.stream
-        if cur_stream is None:
-            return
         if torch.jit.is_scripting():
-            if self.idx == -1:
+            if cur_stream is None or self.idx == -1:
                 return
             self.src_prev_stream = torch.cuda.current_stream(None)
             if self.src_prev_stream.device != cur_stream.device:
@@ -997,8 +995,15 @@ class StreamContext:
             torch.cuda.set_stream(cur_stream)
             return
 
+        if cur_stream is None:
+            self._prev_stream_id = None
+            self._dst_prev_stream_id = None
+            return
+
         if not _initialized or _is_in_bad_fork():
             if not _initialized and not is_available():
+                self._prev_stream_id = None
+                self._dst_prev_stream_id = None
                 return
             _lazy_init()
 
@@ -1006,6 +1011,8 @@ class StreamContext:
         prev_id, _, prev_device_type = _cuda_get_current_stream(src_dev)
         device_type = cur_stream.device_type
         if device_type != prev_device_type:
+            self._prev_stream_id = None
+            self._dst_prev_stream_id = None
             raise ValueError(f"Expected a cuda device, but got: {cur_stream.device}")
 
         dst_dev = cur_stream.device_index

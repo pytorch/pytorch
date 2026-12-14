@@ -2513,12 +2513,18 @@ print(mem_after_first, mem_after_set, torch.cuda.memory_allocated())
                 raise RuntimeError("boom")
         self.assertEqual(torch.cuda.current_stream(), orig_stream)
 
-        # Sequential reuse of a StreamContext instance
+        # Sequential reuse of a StreamContext instance (including clearing stream to None)
         ctx_reuse = torch.cuda.stream(s1)
         for _ in range(2):
             with ctx_reuse:
                 self.assertEqual(torch.cuda.current_stream(), s1)
             self.assertEqual(torch.cuda.current_stream(), orig_stream)
+        ctx_reuse.stream = None
+        with torch.cuda.stream(s1):
+            with ctx_reuse:
+                self.assertEqual(torch.cuda.current_stream(), s1)
+            self.assertEqual(torch.cuda.current_stream(), s1)
+        self.assertEqual(torch.cuda.current_stream(), orig_stream)
 
         # Bare generic torch.Stream on CUDA works
         generic_cuda = torch.Stream("cuda")
