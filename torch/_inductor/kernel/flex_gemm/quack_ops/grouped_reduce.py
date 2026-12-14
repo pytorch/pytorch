@@ -924,6 +924,11 @@ class GroupedReduceBase(EpiOp):
         return 1 - self.axis if const_expr(gemm.a_transposed) else self.axis
 
     def to_params(self, gemm, args):
+        # On SM100, epi_tile entries are Layouts built in host __call__. Sizing
+        # them inside the kernel (get_smem_tensor) emits an op on a value the
+        # isolated kernel region cannot use, so compute the smem shape here and
+        # stash it on the gemm, as QuACK's GroupedColStatsBase does.
+        setattr(gemm, self._smem_shape_gemm_attr(), self._compute_smem_shape(gemm))
         tensor = getattr(args, self.name)
         if self.output_layout is not None:
             tensor = self.output_layout.tensor_fn(tensor, gemm.a_transposed)
@@ -992,7 +997,10 @@ class GroupedReduceBase(EpiOp):
             unstaged=cta_tile_shape_mnk[1] * planes * (Float32.width // 8)
         )
 
-    def _smem_shape(self, gemm):
+    def _smem_shape_gemm_attr(self):
+        return f"_grouped_smem_shape_{self.name}"
+
+    def _compute_smem_shape(self, gemm):
         warp_shape = gemm.epi_smem_warp_shape_mnk()
         if not self._uses_smem(
             self._epi_rows_per_warp(gemm.epi_tile, warp_shape), gemm
@@ -1000,6 +1008,9 @@ class GroupedReduceBase(EpiOp):
             return None
         planes = self._smem_warps(warp_shape[0])
         return (gemm.cta_tile_shape_mnk[1], planes) if planes else None
+
+    def _smem_shape(self, gemm):
+        return getattr(gemm, self._smem_shape_gemm_attr())
 
     def smem_struct_field(self, gemm, params):
         shape = self._smem_shape(gemm)
