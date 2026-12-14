@@ -2682,6 +2682,10 @@ class Kernel(CodeGen, Generic[CSEVariableType]):
     def assert_function(self) -> str:
         raise NotImplementedError
 
+    def hint_indirect_index(self, var: CSEVariable, size: sympy.Expr) -> CSEVariable:
+        """Return ``var``, or a copy carrying backend hints, as an indirect index."""
+        return var
+
     def indirect_assert(
         self,
         var: CSEVariable | str,
@@ -3221,6 +3225,7 @@ class CSEProxy(DefaultHandler):
                 wrapped.update_on_args("indirect_indexing", (var,), {})
             var = wrapped
 
+        var = self.kernel.hint_indirect_index(var, size)
         sympy_var = self.parent_handler.indirect_indexing(var, size, check)
         if generate_assert(check):
             assert_lower = not (var.bounds.lower >= 0)
