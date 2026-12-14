@@ -1,3 +1,5 @@
+"""Low-level Linux ``libibverbs`` RDMA bindings (experimental)."""
+
 import sys
 from enum import IntEnum
 
@@ -23,7 +25,7 @@ if _HAS_BINDINGS:
 else:
 
     class IbVerbsError(OSError, torch._C._DistNetworkError):  # type: ignore[no-redef]
-        pass
+        """Raised when an ibverbs call fails; inherits OSError and carries errno."""
 
 
 __all__ = [
@@ -48,6 +50,8 @@ if _HAS_BINDINGS:
 
 
 class MTU(IntEnum):
+    """InfiniBand / RoCE path MTU encoding (``ibv_mtu``)."""
+
     MTU_256 = 1
     MTU_512 = 2
     MTU_1024 = 3
@@ -56,6 +60,8 @@ class MTU(IntEnum):
 
 
 class PortState(IntEnum):
+    """Logical port state (``ibv_port_state``)."""
+
     NOP = 0
     DOWN = 1
     INIT = 2
@@ -65,6 +71,8 @@ class PortState(IntEnum):
 
 
 class LinkLayer(IntEnum):
+    """Port link layer protocol (``IBV_LINK_LAYER_*``)."""
+
     UNSPECIFIED = 0
     INFINIBAND = 1
     ETHERNET = 2
