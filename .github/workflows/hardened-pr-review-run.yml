@@ -1467,6 +1467,9 @@ jobs:
         # Only for a re-run that run requested and that has no review of its
         # own; the post step then posts the held-back one. GITHUB_TOKEN for
         # the download: the App token has no `actions` scope.
+        # Not after a cancelled review: the per-PR concurrency above cancels
+        # it for a newer run, which is still reviewing.
+        if: needs.review.result != 'cancelled'
         continue-on-error: true
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token || secrets.GITHUB_TOKEN }}

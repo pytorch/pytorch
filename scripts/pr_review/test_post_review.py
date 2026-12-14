@@ -2385,6 +2385,7 @@ class TestWorkflowWiring(unittest.TestCase):
         fetch, post, keep = steps.values()
         name, file = post_review.WITHHELD_ARTIFACT, post_review.WITHHELD_FILE
         self.assertIn(f"--name {name} --dir withheld", fetch)
+        self.assertIn("if: needs.review.result != 'cancelled'\n", fetch)
         self.assertIn(f"WITHHELD_FILE: withheld/{file}", post)
         self.assertIn(f"name: {name}\n", keep)
         self.assertIn(f"path: {file}\n", keep)
