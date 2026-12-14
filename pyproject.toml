@@ -76,6 +76,33 @@ env.CXX = "cl"
 # -- all BUILD_*/USE_* env vars and additional passthrough variables are
 # forwarded by cmake/EnvVarForwarding.cmake so there is a single source of truth.
 
+# One build variant token. PYTORCH_VARIANT (or -C torch.variant=...) names the
+# accelerator build in the same spelling CD uses for DESIRED_CUDA, and keys the
+# build tree on it. The editable install tree follows the build tree
+# (editable.rebuild-dir), so two toolkits built from one checkout never share
+# build/ or build/install/<wheel tag>/. Unset means today's layout. The
+# environment variable wins over -C, like every declared setting, and
+# SKBUILD_BUILD_DIR still overrides build-dir.
+# The {variant} key is declared in the override, not at the top level: a
+# top-level key is an error while the setting is unset, and unset has to keep
+# build/. The test in tools/test/test_build_config_settings.py keeps the help
+# text and the regex below in step with each other.
+[tool.scikit-build.config-setting."torch.variant"]
+type = "str"
+env = "PYTORCH_VARIANT"
+help = "Build variant, keys build/<variant>/: cpu, cu132, cu134, cu135, rocm10.1, rocm10.2, rocmpreview, xpu."
+
+[[tool.scikit-build.overrides]]
+if.config-setting."torch.variant" = ".+"
+build-dir = "build/{variant}"
+format-keys.variant = { config-setting = "torch.variant" }
+
+[[tool.scikit-build.overrides]]
+# Any other value is a typo, not a request to build into build/.
+if.config-setting."torch.variant" = "^(?!(cpu|cu132|cu134|cu135|rocm10\\.1|rocm10\\.2|rocmpreview|xpu)$).+"
+fail = true
+messages.after-failure = "Unknown torch.variant / PYTORCH_VARIANT value; expected one of cpu, cu132, cu134, cu135, rocm10.1, rocm10.2, rocmpreview, xpu."
+
 [[tool.dynamic-metadata]]
 # Delegates to tools/generate_torch_version.py which resolves the version from
 # PYTORCH_BUILD_VERSION (release/nightly), PKG-INFO (sdist), or version.txt.
