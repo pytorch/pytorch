@@ -2336,6 +2336,16 @@ class TestShardedTensorEnumerable(ShardedTensorTestBase):
                 self.assertEqual((5, 5), shard.tensor.size())
 
 
+def _disable_cuda_test_hooks(cls):
+    """CUDATestBase adds these on instantiation; these classes spawn workers."""
+    for name, value in vars(cls).items():
+        if name.startswith("test_") and callable(value):
+            value._do_cuda_memory_leak_check = False
+            value._do_cuda_non_default_stream = False
+    return cls
+
+
+@_disable_cuda_test_hooks
 class TestShardedTensorFromLocalTensor(ShardedTensorTestBase):
     hw_classification = HardwareClassification.ACCELERATOR
 
@@ -2456,6 +2466,7 @@ class TestShardedTensorFromLocalTensor(ShardedTensorTestBase):
             )
 
 
+@_disable_cuda_test_hooks
 class TestShardedTensorFromLocalShards(ShardedTensorTestBase):
     hw_classification = HardwareClassification.ACCELERATOR
 
@@ -2676,6 +2687,7 @@ class TestShardedTensorFromLocalShards(ShardedTensorTestBase):
             st.local_shards()[0].metadata.placement, local_shard_metadata.placement
         )
 
+    @with_comms(init_rpc=False)
     @skip_if_lt_x_gpu(4)
     def test_st_base_init_from_local_shards_and_global_metadata(self, device):
         device_type = torch.device(device).type
@@ -3188,46 +3200,6 @@ class TestShardedTensorFromLocalShards(ShardedTensorTestBase):
             placement=f"rank:{self.rank}/cpu",
         )
 
-    @with_comms(init_rpc=False, backend="gloo")
-    @skip_if_lt_x_gpu(4)
-    def test_init_from_local_shards_invalid_pin_memory(self, device):
-        # pin memory can only be on dense cpu; an explicit backend keeps this
-        # CPU-shard case on Gloo instead of the variant's accelerator backend.
-        self.assertEqual(dist.get_backend(), "gloo")
-        local_shard_metadata = ShardMetadata(
-            shard_offsets=[(self.rank // 2) * 5, (self.rank % 2) * 5],
-            shard_sizes=[5, 5],
-            placement=f"rank:{self.rank}/cpu",
-        )
-        wrong_pin_memory_local_shards = [
-            sharded_tensor.Shard(
-                torch.randn(5, 5, pin_memory=True), local_shard_metadata
-            ),
-            sharded_tensor.Shard(
-                torch.randn(5, 5, pin_memory=False), local_shard_metadata
-            ),
-        ]
-        with self.assertRaisesRegex(
-            ValueError, "Local shards' tensor pin_memory property need to be the same"
-        ):
-            sharded_tensor.init_from_local_shards(
-                wrong_pin_memory_local_shards, [10, 10], init_rrefs=True
-            )
-
-        tensor_pin_memory = self.rank == 0
-        wrong_pin_memory_shards_cross_ranks = [
-            sharded_tensor.Shard(
-                torch.randn(5, 5, pin_memory=tensor_pin_memory), local_shard_metadata
-            )
-        ]
-        with self.assertRaisesRegex(
-            ValueError,
-            "ShardedTensor pin_memory property does not match from different ranks!",
-        ):
-            sharded_tensor.init_from_local_shards(
-                wrong_pin_memory_shards_cross_ranks, [10, 10], init_rrefs=True
-            )
-
     @with_comms
     @skip_if_lt_x_gpu(4)
     def test_init_from_local_shards_invalid_shards_overlap(self, device):
@@ -3423,6 +3395,50 @@ class TestShardedTensorFromLocalShards(ShardedTensorTestBase):
             )
 
 
+class TestShardedTensorPinMemoryHost(ShardedTensorTestBase):
+    hw_classification = HardwareClassification.GENERIC
+
+    @with_comms(init_rpc=False, backend="gloo")
+    def test_init_from_local_shards_invalid_pin_memory(self):
+        # pin memory can only be on dense cpu; an explicit backend keeps this
+        # CPU-shard case on Gloo instead of the variant's accelerator backend.
+        self.assertEqual(dist.get_backend(), "gloo")
+        local_shard_metadata = ShardMetadata(
+            shard_offsets=[(self.rank // 2) * 5, (self.rank % 2) * 5],
+            shard_sizes=[5, 5],
+            placement=f"rank:{self.rank}/cpu",
+        )
+        wrong_pin_memory_local_shards = [
+            sharded_tensor.Shard(
+                torch.randn(5, 5, pin_memory=True), local_shard_metadata
+            ),
+            sharded_tensor.Shard(
+                torch.randn(5, 5, pin_memory=False), local_shard_metadata
+            ),
+        ]
+        with self.assertRaisesRegex(
+            ValueError, "Local shards' tensor pin_memory property need to be the same"
+        ):
+            sharded_tensor.init_from_local_shards(
+                wrong_pin_memory_local_shards, [10, 10], init_rrefs=True
+            )
+
+        tensor_pin_memory = self.rank == 0
+        wrong_pin_memory_shards_cross_ranks = [
+            sharded_tensor.Shard(
+                torch.randn(5, 5, pin_memory=tensor_pin_memory), local_shard_metadata
+            )
+        ]
+        with self.assertRaisesRegex(
+            ValueError,
+            "ShardedTensor pin_memory property does not match from different ranks!",
+        ):
+            sharded_tensor.init_from_local_shards(
+                wrong_pin_memory_shards_cross_ranks, [10, 10], init_rrefs=True
+            )
+
+
+@_disable_cuda_test_hooks
 class TestShardedTensorCustomOps(ShardedTensorTestBase):
     hw_classification = HardwareClassification.ACCELERATOR
 
@@ -3494,6 +3510,7 @@ class TestShardedTensorCustomOpsHost(TestCase):
                 pass
 
 
+@_disable_cuda_test_hooks
 class TestShardMetadata(ShardedTensorTestBase):
     hw_classification = HardwareClassification.ACCELERATOR
 
@@ -3507,7 +3524,13 @@ class TestShardMetadata(ShardedTensorTestBase):
         with self.assertRaisesRegex(ValueError, "remote device is None"):
             _parse_and_validate_remote_device(pg, md.placement)
 
-        # String placement gets converted by ctor
+        # String placement gets converted by ctor; CPU stays unindexed.
+        md = ShardMetadata([10], [0], "rank:0/cpu")
+        self.assertEqual(md.placement, _remote_device("rank:0/cpu"))
+        rank, parsed_device = _parse_and_validate_remote_device(pg, md.placement)
+        self.assertEqual(0, rank)
+        self.assertEqual(parsed_device, torch.device("cpu"))
+
         md = ShardMetadata([10], [0], f"rank:0/{device_type}:0")
         self.assertEqual(md.placement, _remote_device(f"rank:0/{device_type}:0"))
         rank, parsed_device = _parse_and_validate_remote_device(pg, md.placement)
@@ -3639,16 +3662,16 @@ class TestCreateTensorNoProcessGroupMode(TestCase):
 
 
 instantiate_device_type_tests(
-    TestShardedTensorFromLocalTensor, globals(), except_for="cpu", allow_xpu=True
+    TestShardedTensorFromLocalTensor, globals(), except_for=["cpu"], allow_xpu=True
 )
 instantiate_device_type_tests(
-    TestShardedTensorFromLocalShards, globals(), except_for="cpu", allow_xpu=True
+    TestShardedTensorFromLocalShards, globals(), except_for=["cpu"], allow_xpu=True
 )
 instantiate_device_type_tests(
-    TestShardedTensorCustomOps, globals(), except_for="cpu", allow_xpu=True
+    TestShardedTensorCustomOps, globals(), except_for=["cpu"], allow_xpu=True
 )
 instantiate_device_type_tests(
-    TestShardMetadata, globals(), except_for="cpu", allow_xpu=True
+    TestShardMetadata, globals(), except_for=["cpu"], allow_xpu=True
 )
 
 
