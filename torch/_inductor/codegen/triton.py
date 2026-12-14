@@ -2583,13 +2583,7 @@ class TritonKernelOverrides(TritonOverrides):
         # because the libdevice registrations are populated during lowerings
         self._setup_libdevice_routing()
 
-    def indirect_indexing(
-        self,
-        var: CSEVariable,
-        size: sympy.Expr | int,
-        check: bool = True,
-        wrap_neg: bool = True,
-    ) -> sympy.Symbol:
+    def indirect_indexing(self, var, size, check=True, wrap_neg=True):
         symbol = super().indirect_indexing(var, size, check, wrap_neg)
         if isinstance(V.kernel, TritonKernel):
             V.kernel.record_benchmark_index(symbol, var, size)
