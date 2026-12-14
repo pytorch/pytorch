@@ -1443,6 +1443,43 @@ class TestOptimRenewed(TestCase):
             optim_cls([ref], fused=True, **optim_input.kwargs).step()
             self.assertEqual(params[0][0], ref[0])
 
+    @optims(
+        [optim for optim in optim_db if "fused" in optim.supported_impls],
+        dtypes=[torch.float32],
+    )
+    @decorateIf(
+        unittest.skip("Optimizer does not support this device or implementation"),
+        lambda p: _get_device_type(p["device"])
+        not in p["optim_info"].supports_fused_on,
+    )
+    def test_fused_skipped_first_step_does_not_change_later_steps(
+        self, device, dtype, optim_info
+    ):
+        # GradScaler skips a step by passing found_inf=1. A skipped first step must
+        # not change what later steps do: compare with an optimizer that never saw it.
+        optim_cls = optim_info.optim_cls
+        for optim_input in optim_info.optim_inputs_func(device=device):
+            params = [torch.randn(5, 3, device=device, dtype=dtype) for _ in range(3)]
+            params_ref = [p.clone() for p in params]
+            grads = [[torch.randn_like(p) for p in params] for _ in range(3)]
+            optimizer = optim_cls(params, fused=True, **optim_input.kwargs)
+            optimizer_ref = optim_cls(params_ref, fused=True, **optim_input.kwargs)
+
+            for p in params:
+                p.grad = torch.full_like(p, float("inf"))
+            optimizer.found_inf = torch.ones((), device=device)
+            optimizer.step()
+
+            optimizer.found_inf = torch.zeros((), device=device)
+            optimizer_ref.found_inf = torch.zeros((), device=device)
+            for step_grads in grads:
+                for p, p_ref, g in zip(params, params_ref, step_grads, strict=True):
+                    p.grad = g.clone()
+                    p_ref.grad = g.clone()
+                optimizer.step()
+                optimizer_ref.step()
+            self.assertEqual(params, params_ref, atol=0, rtol=0)
+
     @onlyAccelerator
     @optims(
         [optim for optim in optim_db if "fused" in optim.supported_impls],
