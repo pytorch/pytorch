@@ -4527,7 +4527,8 @@ class GuardManager {
   void stash_tensor_metadata(
       PyObject* value,
       std::vector<RecordedTensorMetadata>&& tensor_metadata) {
-    _tensor_metadata_pointers.insert_or_assign(value, std::move(tensor_metadata));
+    _tensor_metadata_pointers.insert_or_assign(
+        value, std::move(tensor_metadata));
   }
 
   void stash_dict_tag_guards(
