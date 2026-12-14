@@ -775,15 +775,16 @@ test_distributed_rdma() {
 
   # Fail loudly if runtime ibverbs/mlx5 deps are missing instead of skipping tests.
   (cd test && python -c "
-from cuda.bindings import driver
+from torch.cuda._utils import _HAS_CUDA_BINDINGS
 from torch.distributed import _ibverbs as ibverbs
 from torch.distributed._ibverbs import mlx5
+assert _HAS_CUDA_BINDINGS, 'cuda.bindings is not available'
 assert ibverbs.is_available(), ibverbs.unavailable_reason()
 assert ibverbs.has_dmabuf(), 'libibverbs lacks ibv_reg_dmabuf_mr'
 assert mlx5.is_available(), mlx5.unavailable_reason()
 ")
   time "${run_test[@]}" \
-    --include distributed/test_ibverbs --verbose --upload-artifacts-while-running
+    --include distributed/ibverbs/test_ibverbs --verbose --upload-artifacts-while-running
 
   assert_git_not_dirty
 }
