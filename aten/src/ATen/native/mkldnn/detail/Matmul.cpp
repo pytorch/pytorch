@@ -176,9 +176,7 @@ void do_prepare(
   param.primitive = dnnl::matmul(param.pd);
 #endif
   if (param.op_attr.has_scales()) {
-    if (!param.all_scales) {
-      param.all_scales.reset(new std::unordered_map<int, MkldnnMemory>);
-    }
+    param.all_scales.reset(new std::unordered_map<int, MkldnnMemory>);
     for (auto& arg_scale_pair : param.op_attr.get_all_scales()) {
       int dnnl_arg = arg_scale_pair.first;
       const std::vector<float>& scale = arg_scale_pair.second.first;
@@ -399,9 +397,7 @@ void do_prepare_static_quant(
   param.primitive = dnnl::matmul(param.pd);
 #endif
   if (param.op_attr.has_scales()) {
-    if (!param.all_scales) {
-      param.all_scales.reset(new std::unordered_map<int, MkldnnMemory>);
-    }
+    param.all_scales.reset(new std::unordered_map<int, MkldnnMemory>);
     for (auto& arg_scale_pair : param.op_attr.get_all_scales()) {
       int dnnl_arg = arg_scale_pair.first;
       const std::vector<float>& scale = arg_scale_pair.second.first;
@@ -410,9 +406,7 @@ void do_prepare_static_quant(
     }
   }
   if (param.op_attr.has_zero_points()) {
-    if (!param.all_zero_points) {
-      param.all_zero_points.reset(new std::unordered_map<int, MkldnnMemory>);
-    }
+    param.all_zero_points.reset(new std::unordered_map<int, MkldnnMemory>);
     for (auto& arg_zp_pair : param.op_attr.get_all_zero_points()) {
       int dnnl_arg = arg_zp_pair.first;
       const std::vector<int32_t>& zp = arg_zp_pair.second.first;
@@ -579,9 +573,7 @@ void do_prepare_dynamic_quant(
   param.dq_param_ptr->src_reorder = dnnl::reorder(src_reorder_pd);
 
   if (param.op_attr.has_scales()) {
-    if (!param.all_scales) {
-      param.all_scales.reset(new std::unordered_map<int, MkldnnMemory>);
-    }
+    param.all_scales.reset(new std::unordered_map<int, MkldnnMemory>);
     for (auto& arg_scale_pair : param.op_attr.get_all_scales()) {
       int dnnl_arg = arg_scale_pair.first;
       const std::vector<float>& scale = arg_scale_pair.second.first;
@@ -932,6 +924,8 @@ void matmul_forward_prepare(
     const Attr& attr,
     const dnnl::memory::data_type dst_type,
     const lowp_kind alowp_kind) {
+  // The prepares only set some fields, so a reused param must start fresh.
+  param = matmul_forward_params();
   if (is_dynamic) {
     if (bias.is_empty()) {
       do_prepare_dynamic_quant</*with_bias=*/false>(
