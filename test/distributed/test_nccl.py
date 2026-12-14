@@ -237,6 +237,7 @@ class TestNCCL(TestCase):
     @skip_but_pass_in_sandcastle_if(IS_WINDOWS, "NCCL doesn't support Windows")
     def test_invalid_op_raises(self, device):
         # https://github.com/pytorch/pytorch/issues/150836
+        # An invalid op must raise RuntimeError, not abort the process.
         t = torch.tensor([1.0, 2.0, 3.0], device="cuda:0")
         out = torch.zeros_like(t)
         for op in (0xFF, 0xAA):
@@ -244,6 +245,13 @@ class TestNCCL(TestCase):
                 nccl.reduce([t], output=out, root=0, op=op)
             with self.assertRaisesRegex(RuntimeError, "NCCL Error"):
                 nccl.all_reduce([t], op=op)
+
+        # Verify the NCCL group was properly closed after the errors above:
+        # a valid reduce must still work, proving the group is not stuck open.
+        out2 = torch.zeros_like(t)
+        nccl.reduce([t], output=out2, root=0)
+        torch.cuda.synchronize()
+        self.assertEqual(out2, t)
 
     @skip_but_pass_in_sandcastle_if(IS_WINDOWS, "NCCL doesn't support Windows")
     @skip_but_pass_in_sandcastle_if(not TEST_MULTIGPU, "only one GPU detected")
