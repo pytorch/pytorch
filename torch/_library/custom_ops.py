@@ -15,6 +15,7 @@ from torch.utils._exposed_in import exposed_in
 
 from . import autograd, utils
 from .effects import EffectType
+from .opaque_object import _resolve_opaque_type_names_in_schema
 
 
 device_types_t: TypeAlias = str | Sequence[str] | None  # noqa: PYI042
@@ -92,8 +93,9 @@ def custom_op(
             To avoid name collisions, please use your project name as the namespace;
             e.g. all custom ops in pytorch/fbgemm use "fbgemm" as the namespace.
         mutates_args (Iterable[str] or "unknown"): The names of args that the function mutates.
-            This MUST be accurate, otherwise, the behavior is undefined. If "unknown",
-            it pessimistically assumes that all inputs to the operator are being mutated.
+            This MUST be accurate, otherwise, the behavior is undefined. When the schema
+            is inferred, "unknown" assumes that all Tensor inputs are mutated. With an
+            explicit schema, pass the names of the mutated arguments.
         device_types (str | None | Sequence[str]): The device type(s) the function
             is valid for. If no device type is provided, then the function
             is used as the default implementation for all device types.
@@ -243,7 +245,12 @@ def custom_op(
                 tags=normalized_tags,
             )
         else:
-            schema_str = schema
+            if isinstance(mutates_args, str) and mutates_args == "unknown":
+                raise ValueError(
+                    '`mutates_args="unknown"` cannot be used with an explicit schema. '
+                    "Pass the names of the mutated arguments in `mutates_args` instead."
+                )
+            schema_str = _resolve_opaque_type_names_in_schema(schema)
 
         namespace, opname = name.split("::")
         result = CustomOpDef(namespace, opname, schema_str, fn, normalized_tags)
@@ -261,6 +268,11 @@ def custom_op(
                     f"Please make these consistent."
                 )
         result.register_kernel(device_types)(fn)
+        # The op's own kernel, not one the module running custom_op overrides it with.
+        if isinstance(module := getattr(fn, "__module__", None), str):
+            result._backend_fn_callers = dict.fromkeys(
+                result._backend_fn_callers, module
+            )
         result._opoverload._enable_pyobj_dispatch(True)
         return result
 
@@ -296,6 +308,9 @@ class CustomOpDef:
         self._init_fn = fn
 
         self._backend_fns: dict[str | None, Callable] = {}
+        # The utils.caller_module() of each register_kernel call, by dispatch key,
+        # as the dispatcher records only this file.
+        self._backend_fn_callers: dict[str, str] = {}
         self._abstract_fn: Callable | None = None
         self._setup_context_fn: Callable | None = None
         self._backward_fn: Callable | None = None
@@ -502,20 +517,15 @@ class CustomOpDef:
             else:
                 dtypes = list(device_types)
             for device_type in dtypes:
+                key = "CompositeExplicitAutograd"
+                if device_type is not None:
+                    key = _C._dispatch_key_for_device(device_type)
                 if device_type not in self._backend_fns:
                     backend_impl = self._make_backend_impl(device_type)
-                    if device_type is None:
-                        self._lib.impl(
-                            self._name, backend_impl, "CompositeExplicitAutograd"
-                        )
-                    else:
-                        self._lib.impl(
-                            self._name,
-                            backend_impl,
-                            _C._dispatch_key_for_device(device_type),
-                        )
+                    self._lib.impl(self._name, backend_impl, key)
 
                 self._backend_fns[device_type] = self._make_backend_fn(device_type, fn)
+                self._backend_fn_callers[key] = utils.caller_module()
             return fn
 
         if device_types is not None and not utils.has_tensor_arg(
@@ -870,8 +880,24 @@ class CustomOpDef:
         Switch on the device argument to select the correct backend to dispatch to.
         """
 
+        device_arg = self._opoverload._schema.arguments[device_arg_index]
+        device_arg_name = device_arg.name
+        default_value = device_arg.default_value
+        default_device_type = default_value.type if default_value is not None else None
+
         def backend_select(keyset, *args, **kwargs):
-            device = args[device_arg_index].type
+            if device_arg_index < len(args):
+                device = args[device_arg_index].type
+            elif device_arg_name in kwargs:
+                device = kwargs[device_arg_name].type
+            elif default_device_type is not None:
+                # The dispatcher drops trailing arguments equal to their
+                # default, so an omitted or default device is not passed.
+                device = default_device_type
+            else:
+                raise RuntimeError(
+                    f"{self._name} requires a `{device_arg_name}` argument."
+                )
             if device not in self._backend_fns:
                 raise RuntimeError(
                     f"{self._name} does not have a kernel registered for {device}. "

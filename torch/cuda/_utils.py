@@ -1,4 +1,5 @@
 import ctypes
+import functools
 import re
 import sys
 from typing import Any
@@ -73,6 +74,94 @@ def _get_cuda_library() -> ctypes.CDLL:
         return ctypes.CDLL("libcuda.so.1")
 
 
+@functools.cache
+def _get_driver_version() -> int:
+    # The driver version is fixed for the process. Avoid initializing CUDA or
+    # loading cuda.bindings' driver dispatch, which can interfere with NVML/fork.
+    try:
+        driver = _get_cuda_library()
+    except OSError as e:
+        raise RuntimeError(f"CUDA driver library could not be loaded: {e}") from e
+    version = ctypes.c_int()
+    _check_cuda(driver.cuDriverGetVersion(ctypes.byref(version)))
+    return version.value
+
+
+def _ensure_cuda_version(version: int, message: str) -> None:
+    if _get_driver_version() < version:
+        raise RuntimeError(message)
+    _ensure_cuda_bindings_version(version, message)
+
+
+def _ensure_green_context_supported() -> None:
+    if torch.version.cuda is None or torch.version.hip is not None:
+        raise RuntimeError("Green Context is only supported on Nvidia CUDA")
+    if sys.platform == "win32":
+        raise RuntimeError("Green Context is not supported on Windows")
+    if not _HAS_CUDA_BINDINGS:
+        raise RuntimeError("GreenContext requires the cuda.bindings package")
+    _ensure_cuda_version(
+        12080, "Green Context requires CUDA driver and cuda.bindings 12.8+"
+    )
+
+
+def _ensure_resource_partitioning_supported() -> None:
+    _ensure_cuda_version(
+        13010,
+        "SM splitting and workqueue configuration require CUDA driver and cuda.bindings 13.1+",
+    )
+
+
+def _ensure_locality_supported() -> None:
+    _ensure_cuda_version(
+        13040, "Locality domains require CUDA driver and cuda.bindings 13.4+"
+    )
+
+
+def _ensure_supplemental_sms_supported() -> None:
+    _ensure_cuda_version(
+        13050,
+        "Supplemental locality-domain SMs require CUDA driver and cuda.bindings 13.5+",
+    )
+
+
+def _is_locality_software_supported() -> bool:
+    if (
+        torch.version.cuda is None
+        or torch.version.hip is not None
+        or sys.platform == "win32"
+        or not _HAS_CUDA_BINDINGS
+    ):
+        return False
+    if _get_driver_version() < 13040:
+        return False
+    try:
+        _ensure_locality_supported()
+    except RuntimeError:
+        return False
+    return True
+
+
+def _get_cuda_device_attribute(device: int, attribute: int) -> int:
+    # This query must not initialize the driver: locality predicates use it
+    # before initialization to preserve fork safety.
+    value = ctypes.c_int()
+    _check_cuda(
+        _get_cuda_library().cuDeviceGetAttribute(ctypes.byref(value), attribute, device)
+    )
+    return value.value
+
+
+def _query_cuda_device_attribute(device_id: int | None, attribute: int) -> int:
+    if device_id is None:
+        device_id = torch.cuda.current_device()
+    driver = _get_cuda_library()
+    _check_cuda(driver.cuInit(0))
+    device = ctypes.c_int()
+    _check_cuda(driver.cuDeviceGet(ctypes.byref(device), device_id))
+    return _get_cuda_device_attribute(device.value, attribute)
+
+
 # Load GPU driver runtime
 def _get_gpu_runtime_library() -> ctypes.CDLL:
     if torch.version.hip:
@@ -137,32 +226,8 @@ def _check_cuda_bindings(result: Any, *, msg: str = "CUDA error") -> Any:
     return out
 
 
-def _check_cuda_bindings_driver(result: Any) -> Any:
-    """Check a cuda.bindings (cuda-python) driver call result for errors.
-
-    Like ``_check_cuda_bindings`` but for the CUDA driver API, whose calls
-    return ``(CUresult, *outputs)`` and report errors via ``cuGetErrorString``.
-    """
-    if not _HAS_CUDA_BINDINGS:
-        raise RuntimeError("cuda.bindings is not available")
-    err, *out = result
-    if (
-        err
-        != _cuda_bindings_driver.CUresult.CUDA_SUCCESS  # pyrefly: ignore[missing-attribute]
-    ):
-        _, err_str = (
-            _cuda_bindings_driver.cuGetErrorString(  # pyrefly: ignore[missing-attribute]
-                err
-            )
-        )
-        if isinstance(err_str, bytes):
-            err_str = err_str.decode()
-        raise RuntimeError(f"CUDA driver error: {err} ({err_str})")
-    if len(out) == 0:
-        return None
-    if len(out) == 1:
-        return out[0]
-    return out
+# Compatibility alias: driver and runtime results share the same checker.
+_check_cuda_bindings_driver = _check_cuda_bindings
 
 
 def _get_hiprtc_library() -> ctypes.CDLL:
@@ -547,11 +612,11 @@ class _CudaKernel:
             # TODO: read shared_memory_per_block_optin here as well once its
             # values on gfx950 and gfx1250 are confirmed to match the sizes below.
             # navi, CDNA1-CDNA3 allows a max of 64KB shared memory,
-            # CDNA4 (gfx950) 160KB, and CDNA5 (gfx1250) 320KB.
+            # CDNA4 (gfx950) 160KB, and CDNA5 (gfx1250/gfx1250-strict) 320KB.
             gcn_arch = device_props.gcnArchName.split(":", 1)[0]
             if gcn_arch == "gfx950":
                 max_shared_mem = 160 * 1024
-            elif gcn_arch == "gfx1250":
+            elif gcn_arch in ("gfx1250", "gfx1250-strict"):
                 max_shared_mem = 320 * 1024
             else:
                 max_shared_mem = 65536

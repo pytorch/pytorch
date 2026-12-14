@@ -16,7 +16,9 @@ namespace at {
 ThreadLocalState::ThreadLocalState()
     : dispatch_key_(c10::impl::tls_local_dispatch_key_set()),
       fake_tensor_mode_state_(c10::impl::FakeTensorModeTLS::get_state()),
+      in_kernel_invocation_state_(c10::impl::FakeTensorModeTLS::in_kernel_invocation()),
       debug_info_(c10::ThreadLocalDebugInfo::current()),
+      tunableop_binding_(GetTunableOpBinding()),
       rf_tls_(at::get_record_function_tls_()), functorch_tls_(functorch::getCopyOfFuncTorchTLS()),
       autograd_tls_(c10::AutogradState::get_tls_state()),
       graph_exec_group_state_(c10::GraphExecGroupState::get_tls_state()),
@@ -26,6 +28,7 @@ ThreadLocalState::ThreadLocalState()
       node_creation_hooks_state_(at::impl::NodeCreationHooks::get_tls_state()),
       functionalization_reapply_views_state_(at::functionalization::impl::getFunctionalizationReapplyViewsTLS()),
       dtensor_allow_implicit_replication_(at::get_dtensor_allow_implicit_replication()),
+      deterministic_algorithms_override_(at::getDeterministicAlgorithmsOverride()),
       saved_objects_(at::impl::ThreadLocalPythonObjects::get_state()) {
 #if !defined(CAFFE2_IS_XPLAT_BUILD) && !defined(C10_MOBILE) && !defined(BUILD_LITE_INTERPRETER)
   for(size_t i=0; i<autocast_dtypes_.size(); i++) {
@@ -66,11 +69,17 @@ void ThreadLocalState::setThreadLocalState(
 
   c10::impl::PythonDispatcherTLS::set_state(state.python_dispatcher_state_);
 
-  c10::impl::FakeTensorModeTLS::create_state(state.fake_tensor_mode_state_);
+  // Released at the end, once the dispatch key set is restored
+  auto prev_fake_tensor_mode_state =
+      c10::impl::FakeTensorModeTLS::create_state(state.fake_tensor_mode_state_);
+  c10::impl::FakeTensorModeTLS::set_in_kernel_invocation(state.in_kernel_invocation_state_);
 
   at::set_dtensor_allow_implicit_replication(state.dtensor_allow_implicit_replication_);
 
+  at::setDeterministicAlgorithmsOverride(state.deterministic_algorithms_override_);
+
   c10::ThreadLocalDebugInfo::_forceCurrentDebugInfo(state.debug_info_);
+  SetTunableOpBinding(state.tunableop_binding_);
 
   c10::impl::_force_tls_local_dispatch_key_set(state.dispatch_key_);
 

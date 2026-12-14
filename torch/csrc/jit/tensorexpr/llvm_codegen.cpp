@@ -519,6 +519,12 @@ LLVMCodeGenImpl::LLVMCodeGenImpl(
       irb_(getContext()),
       kernel_func_name_(std::move(kernel_func_name)),
       bufsExtAlloc_(ExternalAllocBufFinder::find(stmt)) {
+#if LLVM_VERSION_MAJOR >= 24
+  // LLVM 24 uses IR-level contraction flags instead of AllowFPOpFusion.
+  llvm::FastMathFlags fast_math_flags;
+  fast_math_flags.setAllowContract(true);
+  irb_.setFastMathFlags(fast_math_flags);
+#endif
   if (!triple) {
     triple = LLVMTargetTriple();
   }
@@ -1381,7 +1387,7 @@ void LLVMCodeGenImpl::visit(const RampPtr& v) {
           llvm::dyn_cast<llvm::ConstantInt>(stride)) {
     std::vector<llvm::Constant*> vals = {
         llvm::ConstantInt::get(base->getType(), 0)};
-    for (int i = 1; i < lanes; ++i) {
+    for ([[maybe_unused]] const auto _ : c10::irange(1, lanes)) {
       vals.push_back(llvm::ConstantExpr::getAdd(vals.back(), const_stride));
     }
 
@@ -1414,7 +1420,7 @@ void LLVMCodeGenImpl::visit(const RampPtr& v) {
   }
 
   value_ = llvm::UndefValue::get(vecType);
-  for (int i = 0; i < lanes; ++i) {
+  for (const auto i : c10::irange(lanes)) {
     value_ = irb_.CreateInsertElement(value_, base, i);
     base = irb_.CreateAdd(base, stride);
   }
@@ -2069,7 +2075,7 @@ LLVMCodeGenImpl::SimdCallee LLVMCodeGenImpl::getSimdFunction(
       fntype = llvm::FunctionType::get(type, {type, type}, false);
       break;
   }
-  FunctionCallee callee = module_->getOrInsertFunction(name, fntype, {});
+  FunctionCallee callee = module_->getOrInsertFunction(name, fntype);
   applyMathFunctionAttributes(llvm::cast<llvm::Function>(callee.getCallee()));
   return SimdCallee{callee.getFunctionType(), callee.getCallee(), simdLanes};
 }
@@ -2164,7 +2170,7 @@ void LLVMCodeGenImpl::visit(const IntrinsicsPtr& v) {
         SIMD_UNARY_MATH_CASE(kFloor, "floorf", FloatTy_)
         SIMD_UNARY_MATH_CASE(kCeil, "ceilf", FloatTy_)
         SIMD_UNARY_MATH_CASE(kTrunc, "truncf", FloatTy_)
-        SIMD_UNARY_MATH_CASE(kRound, "nearbyint", FloatTy_)
+        SIMD_UNARY_MATH_CASE(kRound, "nearbyintf", FloatTy_)
         SIMD_UNARY_MATH_CASE(kErf, "erff", FloatTy_)
         SIMD_UNARY_MATH_CASE(kErfc, "erfcf", FloatTy_)
         SIMD_UNARY_MATH_CASE(kTan, "tanf", FloatTy_)
@@ -2191,8 +2197,7 @@ void LLVMCodeGenImpl::visit(const IntrinsicsPtr& v) {
       case kRemainder: {
         FunctionCallee callee = module_->getOrInsertFunction(
             "remainderf",
-            llvm::FunctionType::get(FloatTy_, {FloatTy_, FloatTy_}, false),
-            {});
+            llvm::FunctionType::get(FloatTy_, {FloatTy_, FloatTy_}, false));
         call_ty = callee.getFunctionType();
         call_fn = callee.getCallee();
         applyMathFunctionAttributes(llvm::cast<llvm::Function>(call_fn));
@@ -2260,8 +2265,7 @@ void LLVMCodeGenImpl::visit(const IntrinsicsPtr& v) {
       case kRemainder: {
         FunctionCallee callee = module_->getOrInsertFunction(
             "remainder",
-            llvm::FunctionType::get(DoubleTy_, {DoubleTy_, DoubleTy_}, false),
-            {});
+            llvm::FunctionType::get(DoubleTy_, {DoubleTy_, DoubleTy_}, false));
         call_ty = callee.getFunctionType();
         call_fn = callee.getCallee();
         applyMathFunctionAttributes(llvm::cast<llvm::Function>(call_fn));
@@ -2305,7 +2309,7 @@ void LLVMCodeGenImpl::visit(const IntrinsicsPtr& v) {
   } else if (call_simd_lanes == 1) {
     llvm::Type* vecType = params[0]->getType();
     value_ = llvm::UndefValue::get(vecType);
-    for (int i = 0; i < lanes; ++i) {
+    for (const auto i : c10::irange(lanes)) {
       std::vector<llvm::Value*> call_operands;
       for (auto p : params) {
         call_operands.push_back(irb_.CreateExtractElement(p, i));
@@ -2718,7 +2722,11 @@ void LLVMCodeGenImpl::visit(const AllocatePtr& v) {
     }
   }
 
-#if LLVM_VERSION_MAJOR > 17
+#if LLVM_VERSION_MAJOR >= 24
+  irb_.SetInsertPoint(irb_.GetInsertBlock());
+  llvm::Instruction* I = irb_.CreateMalloc(LongTy_, size, nullptr, nullptr, "");
+  varToVal_[v->buffer_var()] = I;
+#elif LLVM_VERSION_MAJOR > 17
   irb_.SetInsertPoint(irb_.GetInsertBlock());
   llvm::Instruction* I = irb_.CreateMalloc(
       LongTy_, dtypeToLLVM(v->dtype()), size, nullptr, nullptr, "");
@@ -2895,7 +2903,11 @@ void LLVMCodeGenImpl::optimize(llvm::Module& M) {
   // Take a look at the PassBuilder constructor parameters for more
   // customization, e.g. specifying a TargetMachine or various debugging
   // options.
+#if LLVM_VERSION_MAJOR >= 24
+  llvm::PassBuilder PB(M.getContext(), &TM);
+#else
   llvm::PassBuilder PB(&TM);
+#endif
 
 #if LLVM_VERSION_MAJOR >= 18 && LLVM_VERSION_MAJOR < 19
   TM.registerPassBuilderCallbacks(PB, false);

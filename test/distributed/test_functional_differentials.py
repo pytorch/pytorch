@@ -26,7 +26,6 @@ if not dist.is_available():
 
 
 # Determine available devices
-DEVICE = "cuda"
 devices = ["cpu"]
 if acc := torch.accelerator.current_accelerator(True):
     devices += [acc.type]
@@ -73,13 +72,13 @@ def with_comms(func=None):
     @wraps(func)
     def wrapper(self, *args, **kwargs):
         if (
-            torch.cuda.is_available()
+            torch.accelerator.is_available()
             and torch.accelerator.device_count() < self.world_size
         ):
             sys.exit(TEST_SKIPS[f"multi-device-{self.world_size}"].exit_code)
 
-        self.pg = self.create_pg(device=DEVICE)
-        self.device = DEVICE
+        self.pg = self.create_pg(device=self.device_type)
+        self.device = self.device_type
         try:
             return func(self, *args, **kwargs)
         finally:
@@ -643,8 +642,8 @@ class TestFunctionalDifferentials(MultiThreadedTestCase):
             torch.ops._c10d_functional.scatter(input_tensor, 0, group_name)
 
     @parametrize("device", devices)
-    def test_gather(self, device):
-        """Test gather forward and that backward scatters the dst grad."""
+    def test_gather_single(self, device):
+        """Test gather_single forward and that backward scatters the dst grad."""
         group_name = dist.group.WORLD.group_name
         rank = dist.get_rank()
         dst = 1
@@ -652,7 +651,7 @@ class TestFunctionalDifferentials(MultiThreadedTestCase):
         input_tensor = torch.full(
             (2, 3), float(rank), requires_grad=True, device=device
         )
-        output = fcols.gather(input_tensor, dst, group=group_name)
+        output = fcols.gather_single(input_tensor, dst, group=group_name)
         expected = torch.arange(self.world_size, device=device).repeat_interleave(2)
         expected = expected[:, None].expand(-1, 3).float()
         self.assertEqual(
@@ -668,15 +667,15 @@ class TestFunctionalDifferentials(MultiThreadedTestCase):
         )
 
     @parametrize("device", devices)
-    def test_scatter(self, device):
-        """Test scatter forward and that backward gathers the grads onto src."""
+    def test_scatter_single(self, device):
+        """Test scatter_single forward and that backward gathers the grads onto src."""
         group_name = dist.group.WORLD.group_name
         rank = dist.get_rank()
         src = 1
 
         base = torch.arange(2 * self.world_size * 3, device=device).view(-1, 3).float()
         input_tensor = (base + 100 * rank).requires_grad_()
-        output = fcols.scatter(input_tensor, src, group=group_name)
+        output = fcols.scatter_single(input_tensor, src, group=group_name)
         self.assertEqual(output, base.chunk(self.world_size)[rank] + 100 * src)
 
         output.backward(torch.full_like(output, float(rank)))
@@ -1437,7 +1436,10 @@ class TestFunctionalDifferentialsWithCompile(DistributedTestBase):
 
 
 instantiate_device_type_tests(
-    TestFunctionalDifferentialsWithCompile, globals(), only_for=DEVICE
+    TestFunctionalDifferentialsWithCompile,
+    globals(),
+    only_for=("cuda", "xpu"),
+    allow_xpu=True,
 )
 
 if __name__ == "__main__":
