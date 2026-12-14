@@ -691,6 +691,14 @@ void _fused_adam_cuda_impl_common(
     const bool maximize,
     const std::optional<at::Tensor>& grad_scale,
     const std::optional<at::Tensor>& found_inf) {
+  for (const auto* scalar : {&lr, &beta1, &beta2}) {
+    TORCH_CHECK(
+        scalar->numel() == 1,
+        "lr, beta1 and beta2 must each contain one element");
+    TORCH_CHECK_TYPE(
+        scalar->is_cpu() || scalar->scalar_type() == at::kFloat,
+        "lr, beta1 and beta2 must be float32 on CUDA");
+  }
   _fused_adam_cuda_impl_common<mode, amsgrad>(
       params,
       grads,

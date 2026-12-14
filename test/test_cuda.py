@@ -13356,6 +13356,43 @@ class TestCudaOptims(TestCase):
                     self.assertEqual(p_control, p_graphed)
 
     @onlyCUDA
+    @parametrize("adamw", [False, True])
+    def test_fused_tensor_betas_bindings(self, device, adamw):
+        raw = torch._fused_adamw_ if adamw else torch._fused_adam_
+        op = torch.ops.aten._fused_adamw_ if adamw else torch.ops.aten._fused_adam_
+        p = torch.ones(4, device=device)
+        args = (
+            [p],
+            [torch.ones_like(p)],
+            [torch.zeros_like(p)],
+            [torch.zeros_like(p)],
+            [],
+            [torch.ones((), device=device)],
+        )
+        kwargs = dict(
+            lr=torch.tensor(0.125, device="cpu"),
+            beta2=torch.tensor(0.875, device=device),
+            weight_decay=0.0,
+            eps=1e-8,
+            amsgrad=False,
+            maximize=False,
+        )
+        # The explicit overload must reject malformed scalars before launching.
+        for size in (0, 2):
+            with self.assertRaisesRegex(RuntimeError, "one element"):
+                op.tensor_lr_betas(
+                    *args, beta1=torch.empty(size, device=device), **kwargs
+                )
+        self.assertEqual(p, torch.ones_like(p))
+        # The original Python binding accepts other dtypes by extracting floats.
+        raw(
+            *args,
+            beta1=torch.tensor(0.75, device=device, dtype=torch.float64),
+            **kwargs,
+        )
+        self.assertEqual(p, torch.full_like(p, 0.875))
+
+    @onlyCUDA
     @optims(
         [o for o in optim_db if o.optim_cls in (torch.optim.Adam, torch.optim.AdamW)],
         dtypes=[torch.float32],
@@ -13363,9 +13400,13 @@ class TestCudaOptims(TestCase):
     def test_fused_tensor_betas_does_not_sync(self, device, dtype, optim_info):
         for optim_input in optim_info.optim_inputs_func(device=device):
             kwargs = {**optim_input.kwargs, "fused": True}
-            if torch.is_tensor(kwargs.get("lr")):
+            # Exercise both a CPU lr and a device lr with the supplied beta shapes.
+            if torch.is_tensor(kwargs.get("lr")) and "betas" in kwargs:
                 kwargs["lr"] = kwargs["lr"].to(device)
-            kwargs["betas"] = tuple(torch.tensor(b, device=device) for b in (0.9, 0.99))
+            kwargs["betas"] = tuple(
+                torch.as_tensor(b, dtype=torch.float32, device=device)
+                for b in kwargs.get("betas", (0.9, 0.99))
+            )
             param = torch.randn(10, device=device, dtype=dtype)
             optimizer = optim_info.optim_cls([param], **kwargs)
             param.grad = torch.randn_like(param)
@@ -13384,14 +13425,20 @@ class TestCudaOptims(TestCase):
     )
     def test_fused_tensor_betas_graph_replay(self, device, dtype, optim_info):
         optim_cls = optim_info.optim_cls
-        for optim_input in optim_info.optim_inputs_func(device=device):
-            kwargs = {**optim_input.kwargs, "fused": True}
-            if not kwargs.get("capturable", False):
-                continue
-            if torch.is_tensor(kwargs.get("lr")):
+        inputs = [
+            opt_input.kwargs
+            for opt_input in optim_info.optim_inputs_func(device=device)
+            if opt_input.kwargs.get("capturable")
+        ]
+        self.assertTrue(inputs)
+        for config in inputs:
+            kwargs = {**config, "fused": True}
+            if torch.is_tensor(kwargs.get("lr")) and "betas" in kwargs:
                 kwargs["lr"] = kwargs["lr"].to(device)
-            betas = tuple(torch.tensor(b, device=device) for b in (0.9, 0.99))
-            kwargs.pop("betas", None)
+            betas = tuple(
+                torch.as_tensor(b, dtype=torch.float32, device=device)
+                for b in kwargs.pop("betas", (0.9, 0.99))
+            )
             grads = [torch.randn(10, device=device, dtype=dtype) for _ in range(6)]
             param = torch.randn(10, device=device, dtype=dtype)
             param_ref = param.clone()
@@ -13417,7 +13464,7 @@ class TestCudaOptims(TestCase):
                 graph.replay()
                 param_ref.grad = grad.clone()
                 optimizer_ref.step()
-                self.assertEqual(param, param_ref)
+                self.assertEqual(param, param_ref, rtol=0, atol=0)
 
     # This test cases compares autocast scaling on a fused optim vs autocast scaling
     # on a forloop optim.

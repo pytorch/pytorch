@@ -2969,6 +2969,39 @@ class TestOptimRenewed(TestCase):
                 for p, p_t in zip(params, params_t):
                     self.assertEqual(optimizer_t.state[p_t], optimizer.state[p])
 
+    @parametrize("adamw", [False, True])
+    @parametrize("amsgrad", [False, True])
+    @parametrize("cpu_betas", [False, True])
+    @dtypes(torch.float16, torch.bfloat16, torch.float32)
+    def test_fused_tensor_betas_cpu_scalars(
+        self, device, dtype, adamw, amsgrad, cpu_betas
+    ):
+        op = torch.ops.aten._fused_adamw_ if adamw else torch.ops.aten._fused_adam_
+        if _get_device_type(device) not in ("cpu", "cuda", "mps"):
+            self.skipTest("No fused Adam tensor_lr_betas kernel on this device")
+        # Call the overload directly because the optimizer extracts CPU betas in Python.
+        lr = torch.tensor([0.125], dtype=dtype, device="cpu")
+        betas = [
+            torch.tensor([b], dtype=dtype, device="cpu")
+            if cpu_betas
+            else torch.tensor(b, dtype=torch.float32, device=device)
+            for b in (0.75, 0.875)
+        ]
+        p = torch.ones(4, dtype=torch.float32, device=device)
+        args = (
+            [p],
+            [torch.full_like(p, 0.5)],
+            [torch.zeros_like(p)],
+            [torch.zeros_like(p)],
+            [torch.zeros_like(p)] if amsgrad else [],
+            [torch.ones((), dtype=torch.float32, device=device)],
+        )
+        ref = deepcopy(args)
+        kwargs = dict(weight_decay=0.01, eps=1e-8, amsgrad=amsgrad, maximize=False)
+        op.default(*ref, lr=0.125, beta1=0.75, beta2=0.875, **kwargs)
+        op.tensor_lr_betas(*args, lr=lr, beta1=betas[0], beta2=betas[1], **kwargs)
+        self.assertEqual(args, ref)
+
     @parametrize("index", [0, 1])
     @optims(
         [o for o in optim_db if o.optim_cls in (torch.optim.Adam, torch.optim.AdamW)],

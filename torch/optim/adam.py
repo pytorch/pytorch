@@ -319,7 +319,10 @@ Adam.__doc__ = (
             LR if you are not also specifying fused=True or capturable=True.
         betas (tuple[float | Tensor, float | Tensor], optional):
             coefficients used for computing running averages of gradient and
-            its square. If a tensor is provided, must be 1-element. (default: (0.9, 0.999))
+            its square. Each tensor must contain one element. With
+            ``fused=True`` on CUDA or MPS, use two float32 tensors on the
+            parameter device to avoid copying betas to the host during
+            ``step()``. (default: (0.9, 0.999))
         eps (float, optional): term added to the denominator to improve
             numerical stability (default: 1e-8)
         weight_decay (float, optional): weight decay (L2 penalty) (default: 0)
@@ -884,16 +887,17 @@ def _fused_adam(
         func = torch._fused_adam_ if not decoupled_weight_decay else torch._fused_adamw_
         device_lr, device_beta1, device_beta2 = lr, beta1, beta2
         if isinstance(beta1, Tensor) and isinstance(beta2, Tensor):
-            # The CUDA and MPS kernels of the tensor_lr_betas overload read float32
-            # betas that are on the param device, which avoids syncing to turn them
-            # into floats. Any other betas are converted here: left as Tensors they
-            # would select that overload whenever lr is a Tensor too, and not every
-            # backend has a kernel for it.
+            # Only the CUDA and MPS kernels read device betas without a host sync.
             param_device = device_params[0].device
             if param_device.type in ("cuda", "mps") and all(
                 b.device == param_device and b.dtype == torch.float32
                 for b in (beta1, beta2)
             ):
+                func = (
+                    torch.ops.aten._fused_adamw_.tensor_lr_betas
+                    if decoupled_weight_decay
+                    else torch.ops.aten._fused_adam_.tensor_lr_betas
+                )
                 if not isinstance(lr, Tensor):
                     device_lr = torch.tensor(lr, dtype=torch.float64, device="cpu")
             else:

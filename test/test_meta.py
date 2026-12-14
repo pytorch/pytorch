@@ -2345,10 +2345,18 @@ class TestMetaKernelConv(TestCase):
 class TestMetaKernelRegistrations(TestCase):
     hw_classification = HardwareClassification.GENERIC
 
-    @parametrize("overload", ["default", "tensor_lr", "tensor_lr_betas"])
+    @parametrize(
+        "op,overload",
+        [
+            ("_fused_adamw_", "default"),
+            ("_fused_adamw_", "tensor_lr"),
+            ("_fused_adamw_", "tensor_lr_betas"),
+            ("_fused_adam_", "tensor_lr_betas"),
+        ],
+    )
     @parametrize("amsgrad", [False, True])
     @parametrize("fake", [False, True])
-    def test_fused_adamw(self, overload, amsgrad, fake):
+    def test_fused_adam(self, op, overload, amsgrad, fake):
         from contextlib import nullcontext
         from torch._subclasses.fake_tensor import FakeTensorMode
 
@@ -2365,7 +2373,7 @@ class TestMetaKernelRegistrations(TestCase):
             betas = (0.9, 0.999)
             if overload == "tensor_lr_betas":
                 betas = (torch.empty((), device=device), torch.empty((), device=device))
-            operation = getattr(torch.ops.aten._fused_adamw_, overload)
+            operation = getattr(getattr(torch.ops.aten, op), overload)
             result = operation(
                 [parameter],
                 [gradient],

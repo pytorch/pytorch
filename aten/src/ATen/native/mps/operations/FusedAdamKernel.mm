@@ -161,8 +161,8 @@ void _fused_adam_kernel_mps_(TensorList params,
   for (const Tensor& scalar : {lr, beta1, beta2}) {
     TORCH_CHECK(scalar.is_cpu() || scalar.device() == param_device,
                 "lr, beta1 and beta2 must be on CPU or on the same GPU device as the params");
-    TORCH_CHECK(scalar.scalar_type() == kFloat || (scalar.is_cpu() && scalar.scalar_type() == kDouble),
-                "lr, beta1 and beta2 must be float32, or float64 on CPU");
+    TORCH_CHECK(scalar.numel() == 1, "lr, beta1 and beta2 must each contain one element");
+    TORCH_CHECK_TYPE(scalar.is_cpu() || scalar.scalar_type() == kFloat, "lr, beta1 and beta2 must be float32 on MPS");
   }
 
   if (amsgrad) {

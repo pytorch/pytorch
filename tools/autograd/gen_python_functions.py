@@ -188,6 +188,10 @@ SKIP_PYTHON_BINDINGS = [
 # These function signatures are not exposed to Python. Note that this signature
 # list does not support regex.
 SKIP_PYTHON_BINDINGS_SIGNATURES = [
+    # Keep the existing torch._fused_adam[w]_ conversion of Tensor betas
+    # to floats. Optimizers select the device-scalar overload explicitly.
+    "_fused_adam_.tensor_lr_betas(Tensor(a!)[] self, Tensor(b!)[] grads, Tensor(c!)[] exp_avgs, Tensor(d!)[] exp_avg_sqs, Tensor(e!)[] max_exp_avg_sqs, Tensor[] state_steps, *, Tensor lr, Tensor beta1, Tensor beta2, float weight_decay, float eps, bool amsgrad, bool maximize, Tensor? grad_scale=None, Tensor? found_inf=None) -> ()",
+    "_fused_adamw_.tensor_lr_betas(Tensor(a!)[] self, Tensor(b!)[] grads, Tensor(c!)[] exp_avgs, Tensor(d!)[] exp_avg_sqs, Tensor(e!)[] max_exp_avg_sqs, Tensor[] state_steps, *, Tensor lr, Tensor beta1, Tensor beta2, float weight_decay, float eps, bool amsgrad, bool maximize, Tensor? grad_scale=None, Tensor? found_inf=None) -> ()",
     "add.Scalar(Tensor self, Scalar other, Scalar alpha=1) -> Tensor",
     "add_.Scalar(Tensor(a!) self, Scalar other, Scalar alpha=1) -> Tensor(a!)",
     "sub.Scalar(Tensor self, Scalar other, Scalar alpha=1) -> Tensor",

@@ -77,17 +77,19 @@ struct FusedAdamEncodingFunctor {
                   const bool maximize,
                   const std::optional<at::Tensor>& grad_scale,
                   const std::optional<at::Tensor>& found_inf) const {
-    mtl_setArgs(computeEncoder,
-                tensorArgumentBuffer,
-                metadata_arguments,
-                lr,
-                beta1,
-                beta2,
-                weight_decay,
-                eps,
-                maximize,
-                grad_scale,
-                found_inf);
+    mtl_setArgs(computeEncoder, tensorArgumentBuffer, metadata_arguments);
+    // The shader expects float32. CPU inputs may be any one-element shape or dtype.
+    const auto bind_scalar = [&](const at::Tensor& scalar, unsigned idx) {
+      if (scalar.is_cpu()) {
+        mtl_setBytes(computeEncoder, static_cast<float>(scalar.item<double>()), idx);
+      } else {
+        mtl_setBuffer(computeEncoder, scalar, idx);
+      }
+    };
+    bind_scalar(lr, 2);
+    bind_scalar(beta1, 3);
+    bind_scalar(beta2, 4);
+    mtl_setArgs<5>(computeEncoder, weight_decay, eps, maximize, grad_scale, found_inf);
   }
 };
 
