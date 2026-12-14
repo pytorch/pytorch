@@ -8,7 +8,7 @@ import inspect
 import threading
 import warnings
 import weakref
-from typing import Any, overload, Self, TYPE_CHECKING, TypeGuard
+from typing import Any, overload, TYPE_CHECKING, TypeGuard
 
 import torch
 
@@ -267,8 +267,11 @@ def no_graph(
     The function must return ``None`` and write CUDA results into tensors
     allocated before the call. Replay passes each CUDA tensor argument while it
     is alive, else a plain-``Tensor`` alias of its memory that does not own it.
-    So the storage of tensors created before the capture must stay allocated
-    and unchanged (no ``resize_`` or ``set_``) while the graph may be replayed.
+    So tensors created before the capture must keep their storage allocated
+    and their metadata unchanged (no ``resize_``, ``set_``, ``t_`` or
+    ``requires_grad_``) while the graph may be replayed, and the function must
+    not keep its arguments past the call or rely on ``record_stream`` for them.
+    ``check_input_liveness`` does not cover these arguments.
     Pytree containers are flattened at capture and rebuilt on each replay, so
     the function's changes to them are lost; other objects are passed as is,
     unchecked.
@@ -282,7 +285,8 @@ def no_graph(
         enabled: If ``False``, return ``fn`` unchanged.
         on_capture: Called with ``fn``'s original arguments at the break during
             capture only, e.g. to set host state that captured code after the
-            break reads. Must return ``None``.
+            break reads. Runs eagerly, as do ``no_graph`` functions it calls.
+            Must return ``None``.
 
     .. warning::
         This API is in prototype and may change in future releases.
@@ -294,6 +298,13 @@ def no_graph(
     def decorator(fn: Callable[..., Any]) -> Callable[..., Any]:
         if not enabled:
             return fn
+
+        @functools.cache
+        def signature() -> inspect.Signature | None:
+            try:
+                return inspect.signature(fn, follow_wrapped=False)
+            except Exception:  # No usable signature, e.g. some builtins.
+                return None
 
         @functools.wraps(fn)
         def wrapper(*args: Any, **kwargs: Any) -> None:
@@ -352,13 +363,10 @@ def no_graph(
                         "annotation scopes must not span graph breaks."
                     )
             # Wrong arguments would otherwise fail only at replay.
-            try:
-                signature = inspect.signature(fn, follow_wrapped=False)
-            except Exception:  # No usable signature, e.g. some builtins.
-                signature = None
-            if signature is not None:
+            sig = signature()
+            if sig is not None:
                 try:
-                    signature.bind(*args, **kwargs)
+                    sig.bind(*args, **kwargs)
                 except TypeError as e:
                     raise TypeError(f"`{_name(fn)}` got invalid arguments: {e}") from e
             leaves, spec = torch.utils._pytree.tree_flatten((args, kwargs))
@@ -672,6 +680,8 @@ class breakable_graph:
         exc_val: BaseException | None,
         exc_tb: TracebackType | None,
     ) -> None:
+        # Swaps process-wide filters, which is not thread-safe; accepted until
+        # CUDAGraph can skip this warning.
         with warnings.catch_warnings():
             if self._had_break:
                 # Segments next to a break may be empty. Without breaks, warn
@@ -693,7 +703,7 @@ class breakable_graph:
             torch.cuda.graph.default_capture_stream = torch.cuda.Stream()
         return torch.cuda.graph.default_capture_stream
 
-    def __enter__(self) -> Self:
+    def __enter__(self) -> None:
         if _active_ctx() is not None:
             raise RuntimeError("nested breakable_graph captures are not supported")
         if self._cuda_graph._captured or self._cuda_graph._segments:
@@ -747,7 +757,6 @@ class breakable_graph:
             raise
         self._stream_ctx = stream_ctx
         self._token = _current_breakable_graph_ctx.set(self)
-        return self
 
     def _unregister(self) -> None:
         self._cuda_graph._capturing = False

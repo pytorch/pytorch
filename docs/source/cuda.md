@@ -184,16 +184,19 @@ capture.
 
 Eager functions must return `None` and write CUDA results into tensors allocated
 before the call, like `static_output` above. Replay passes their CUDA tensor
-arguments while alive, else non-owning plain-tensor aliases, so the storage of
-tensors created before the capture must stay allocated and unchanged (no
-`resize_` or `set_`) while the graph may be replayed. Pytree containers are
-flattened at capture and rebuilt on each replay, so changes to them are lost;
-other objects are passed as is, unchecked. CUDA tensor arguments must be plain strided tensors or
+arguments while alive, else non-owning plain-tensor aliases. So tensors created
+before the capture must keep their storage allocated and their metadata
+unchanged (no `resize_`, `set_`, `t_` or `requires_grad_`) while the graph may be
+replayed, and eager functions must not keep their arguments or rely on
+`record_stream` for them. Pytree containers are flattened at capture and rebuilt
+on each replay, so changes to them are lost; other objects are passed as is,
+unchecked. CUDA tensor arguments must be plain strided tensors or
 `nn.Parameter`, and in grad mode no argument may require grad. Replay runs eager
 functions under the grad, autocast and inference mode active at replay.
 
 With `enable_annotations` or `check_input_liveness`, annotation scopes and
-dispatch modes must not span eager functions.
+dispatch modes must not span eager functions. `check_input_liveness` does not
+cover eager function arguments.
 
 Join side streams back into the capture stream before each eager function and
 before the capture ends, e.g. `torch.cuda.current_stream().wait_stream(side)`.
@@ -210,8 +213,8 @@ All segments share one memory pool; pass `pool=other.pool()` to
 {class}`torch.cuda.CUDAGraph`, `replay()` and `pool()` need a successful
 capture, and capturing again needs `reset()` first.
 
-`no_graph(on_capture=...)` runs a hook at the break during capture only. Use it
-to set host state that captured code after the break reads:
+`no_graph(on_capture=...)` runs a hook eagerly at the break during capture only.
+Use it to set host state that captured code after the break reads:
 
 ```python
 def select_layer(layer_id, out):

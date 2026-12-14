@@ -198,6 +198,13 @@ class TestBreakableGraphAPI(TestCase):
 class TestBreakableCUDAGraph(TestCase):
     hw_classification = HardwareClassification.CUDA
 
+    def setUp(self):
+        super().setUp()
+        # Keeps a capture leaked by one failing test from failing later ones.
+        self.addCleanup(breakable_graphs._active_captures.clear)
+        token = breakable_graphs._current_breakable_graph_ctx.set(None)
+        self.addCleanup(breakable_graphs._current_breakable_graph_ctx.reset, token)
+
     def assertNotCapturing(self):
         # A failed capture would leave the capture stream, not the ambient one,
         # capturing.
