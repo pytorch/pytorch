@@ -8299,7 +8299,7 @@ class FunctionTestsXpuOnly(torch._dynamo.test_case.TestCase):
         def fn(a):
             x = a.to(device)
             prop = torch.xpu.get_device_properties(x.device)
-            return x + prop.gpu_subslice_count
+            return x + prop.xe_core_count
 
         torch._dynamo.testing.standard_test(
             self, fn=fn, nargs=1, expected_frame_count=1
@@ -9198,6 +9198,53 @@ class DefaultsTests(torch._dynamo.test_case.TestCase):
 
         with self.assertRaisesRegex(ValueError, "zip()"):
             opt_fn(x, ys, zs[:1])
+
+    @parametrize("builtin", ["zip", "map"])
+    @parametrize(
+        "lengths",
+        [(2, 1), (1, 2), (2, 2, 1), (2, 1, 2), (2, 2, 2, 3), (0, 1)],
+        name_fn=lambda lengths: "_".join(map(str, lengths)),
+    )
+    def test_strict_length_mismatch_message(self, builtin, lengths):
+        if builtin == "map" and sys.version_info < (3, 14):
+            self.skipTest("map(strict=True) requires Python 3.14+")
+
+        def fn(x):
+            iterables = [range(n) for n in lengths]
+            try:
+                if builtin == "zip":
+                    list(zip(*iterables, strict=True))
+                else:
+                    list(map(lambda *args: args, *iterables, strict=True))
+            except ValueError as e:
+                return x + 1, str(e), e.__context__ is None
+            return x
+
+        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
+        self.assertEqual(fn(torch.zeros(1)), opt_fn(torch.zeros(1)))
+
+    def test_zip_map_propagate_stop_iteration_value(self):
+        # Without strict, zip and map let the exhausted iterator's StopIteration
+        # through unchanged, so a generator's return value survives.
+        def gen():
+            return 5
+            yield
+
+        def fn(x):
+            values = []
+            for make in (
+                lambda: zip(gen()),
+                lambda: zip([1], gen()),
+                lambda: map(lambda a: a, gen()),
+            ):
+                try:
+                    next(make())
+                except StopIteration as e:
+                    values.append(e.value)
+            return x + 1, values
+
+        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
+        self.assertEqual(fn(torch.zeros(1)), opt_fn(torch.zeros(1)))
 
     def test_map_strict(self):
         def fn(x, ys, zs):
@@ -10098,6 +10145,39 @@ class DefaultsTests(torch._dynamo.test_case.TestCase):
 
         with self.assertRaisesRegex(Unsupported, "obj = BadClass()"):
             fn()
+
+    @parametrize(
+        "args,kwargs",
+        [
+            ((1,), {}),  # missing positional
+            ((), {}),  # missing several positional
+            ((1, 2, 3, 4, 5), {}),  # too many positional
+            ((1, 2, 3, 4), {"k": 1}),  # too many, with keyword-only given
+            ((1, 2), {"a": 3, "k": 0}),  # multiple values, also with **kwargs
+            ((1, 2), {"kk": 1}),  # unexpected keyword (with suggestion)
+            ((), {"p": 1, "a": 2, "k": 0}),  # positional-only passed as keyword
+            ((1, 2), {}),  # missing keyword-only
+        ],
+    )
+    def test_bind_args_error_messages(self, args, kwargs):
+        class A:
+            def f(self, p, /, a, b=0, *, k):
+                return p
+
+            def g(self, p, /, a, b=0, *, k, **rest):
+                return p
+
+        def fn(x):
+            out = []
+            for meth in (A().f, A().g):
+                try:
+                    meth(*args, **kwargs)
+                except TypeError as e:
+                    out.append(str(e))
+            return x + 1, out
+
+        x = torch.ones(1)
+        self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(x), fn(x))
 
     def test_inspect_method_source(self):
         class Mod(torch.nn.Module):

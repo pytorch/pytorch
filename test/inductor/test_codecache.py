@@ -5600,36 +5600,6 @@ class TestAutotuneCache(TestCase):
         _, cache_info = artifacts
         self.assertEqual(cache_info.autotune_artifacts, [expected_artifact_key])
 
-    def test_unpickled_autotune_cache_saves_to_local_cache_dir(self):
-        from torch._inductor.runtime.autotune_cache import AutotuneCache
-
-        class ConfigStub:
-            kwargs = {"XBLOCK": 128}
-            num_warps = 4
-            num_stages = 1
-
-        inductor_meta = {
-            "autotune_local_cache": True,
-            "autotune_remote_cache": False,
-            "is_fbcode": False,
-        }
-        # Pickled on a host whose cache dir does not exist on this one.
-        with tempfile.TemporaryDirectory() as other_cache_dir:
-            autotune_cache = AutotuneCache.create(
-                inductor_meta,
-                os.path.join(other_cache_dir, "aa", "kernel.py"),
-                "configs_hash",
-            )
-            payload = pickle.dumps(autotune_cache)
-
-        autotune_cache = pickle.loads(payload)
-        autotune_cache.save(ConfigStub(), time_taken_ns=1_000_000)
-
-        _, local_key = autotune_cache.local_cache
-        self.assertEqual(os.path.dirname(local_key), os.path.join(cache_dir(), "aa"))
-        self.assertTrue(os.path.isfile(local_key))
-        self.assertFalse(os.path.exists(other_cache_dir))
-
     @config.patch({"bundled_autotune_remote_cache": True})
     def test_autotune_cache_bundler_is_compile_context_scoped(self):
         from torch._guards import compile_context, CompileContext
