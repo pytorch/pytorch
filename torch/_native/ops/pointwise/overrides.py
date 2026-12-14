@@ -2,7 +2,8 @@ from __future__ import annotations
 
 import math
 import threading
-from typing import Any, TYPE_CHECKING
+import warnings
+from typing import Any, get_args, TYPE_CHECKING
 
 import torch
 from torch._prims_common import (
@@ -26,6 +27,7 @@ from ...utils.operator import variant_aten_name
 from ...utils.scalar import check_scalar, f32, round_float
 from ...utils.tensor import can_use_32bit_indexing, const_data_ptr
 from .layout import output_strides, row_gap_view
+from .signature import Functor, inspect_functor, specialize
 from .table import (
     _INT_DTYPES,
     POINTWISE_DEF_TABLE,
@@ -40,15 +42,8 @@ if TYPE_CHECKING:
 
     from ...cutedsl import dtypes as dt
     from . import kernel as K, ops, transpose_copy as TC
-    from ._types import (
-        CacheKey,
-        Number,
-        OperatorResult,
-        PromotionOperands,
-        Shape,
-        TransposeSpec,
-    )
-    from .signature import Functor, Signature
+    from ._types import CacheKey, Number, OperatorResult, Shape, TransposeSpec
+    from .signature import Signature
 else:
     # Keep cutlass and kernel imports lazy during `import torch`.
     dt = LazyModule("torch._native.cutedsl.dtypes")
@@ -58,6 +53,7 @@ else:
 
 
 _SUPPORTED = (torch.float16, torch.bfloat16, torch.float32, torch.float64)
+_COMPLEX_CAST_WARNED = False
 
 
 # Complex and float8 conversions use ATen.
@@ -164,32 +160,61 @@ def _mode_of(row: PointwiseDef, args: tuple[Any, ...], kwargs: dict[str, Any]) -
     return tail[0] if tail else None
 
 
-def _mode_fn_and_promotion(
+def _functor_and_promotion(
     row: PointwiseDef,
     args: tuple[Any, ...],
     kwargs: dict[str, Any],
 ) -> tuple[Functor | None, PromotionKind | None]:
-    mode = _mode_of(row, args, kwargs)
-    fns = row.mode_fns or {}
-    if mode not in fns:
-        return None, None
-    promo = (row.mode_promotion or {}).get(mode, row.promotion)
-    return fns[mode], promo
-
-
-def _promo_key(ins: Sequence[torch.Tensor]) -> PromotionOperands:
-    r"""Operand dtypes and scalar/tensor promotion tiers."""
-    return tuple((t.dtype, t.dim() == 0) for t in ins)
+    fn: Functor | None = row.fn
+    promotion = row.promotion
+    if row.mode_kwarg is not None:
+        mode = _mode_of(row, args, kwargs)
+        fn = (row.mode_fns or {}).get(mode)
+        promotion = (row.mode_promotion or {}).get(mode, row.promotion)
+    if fn is not None and fn.name in ("_floor_divide_int", "_div_trunc_int"):
+        if any(t.dtype.is_floating_point for t in args[: row.nin]):
+            name = "_floor_divide" if fn.name == "_floor_divide_int" else "_div_trunc"
+            fn = Functor(name + "_cpu" if _is_wrapped_scalar(args[1]) else name)
+    if fn is not None and fn.name == "_div" and _is_wrapped_scalar(args[1]):
+        fn = Functor("_mul")
+    return fn, promotion
 
 
 def _signature(
     row: PointwiseDef,
-    in_dtypes: PromotionOperands,
+    inputs: Sequence[torch.Tensor],
     promotion: PromotionKind | None = None,
     fn: Functor | None = None,
+    scalars: Sequence[Number | None] = (),
+    out: torch.Tensor | None = None,
 ) -> Signature:
     promotion = row.promotion if promotion is None else promotion
-    return (fn or row.fn).signature(in_dtypes, promotion, row.nout)
+    function = ops.get_fn(fn or row.fn)
+    annotations, _ = inspect_functor(function)
+    scalar_inputs = [
+        torch._C._wrapped_scalar_tensor(value)
+        for value, annotation in zip(scalars, annotations[row.nin :])
+        if value is not None and get_args(annotation)[1:] == ("storage",)
+    ]
+    iterator = TensorIterator(
+        outputs=[None],
+        const_inputs=[*inputs, *scalar_inputs],
+        check_all_same_device=False,
+        promote_inputs_to_common_dtype=True,
+        promote_integer_inputs_to_float=promotion is PromotionKind.INT_TO_FLOAT,
+        cast_common_dtype_to_outputs=promotion is not PromotionKind.ALWAYS_BOOL,
+        static_dtype=torch.bool if promotion is PromotionKind.ALWAYS_BOOL else None,
+        static_device=torch.device("meta"),
+    )
+    common = iterator.common_dtype
+    if common is None:
+        raise RuntimeError("pointwise inputs have no common dtype")
+    result = (
+        out.dtype
+        if out is not None and any(get_args(a)[1:] == ("output",) for a in annotations)
+        else iterator.output().dtype
+    )
+    return specialize(function, common, result, row.nout)
 
 
 def _out_tensor(
@@ -246,7 +271,10 @@ def _make_cond(row: PointwiseDef, variant: PointwiseVariant) -> Callable[..., bo
         ref = _device_ref(ins)
         if ref is None or cap.is_traced(ref):
             return False
-        if not (cap.device_ok(ref, _ARCH_MAJORS) and cap.on_current_device(ref)):
+        if not (
+            cap.device_ok(ref, _ARCH_MAJORS, capabilities=_CAPABILITIES)
+            and cap.on_current_device(ref)
+        ):
             return False
         cpu_inputs = [i for i, t in enumerate(ins) if _is_wrapped_scalar(t)]
         if len(cpu_inputs) > 1 or (
@@ -296,21 +324,19 @@ def _make_cond(row: PointwiseDef, variant: PointwiseVariant) -> Callable[..., bo
                 isinstance(s, float) for s in scalars
             ):
                 return False
-        promotion = None
-        functor = None
+        functor, promotion = _functor_and_promotion(row, args, kwargs)
         if row.mode_kwarg is not None:
-            functor, promotion = _mode_fn_and_promotion(row, args, kwargs)
             if functor is None:
                 return False
             # Float div floor/trunc via fmod is inexact; defer to ATen's exact kernels.
             if row.mode_int_only and _mode_of(row, args, kwargs) in row.mode_int_only:
                 if any(t.dtype.is_floating_point for t in ins):
                     return False
-        signature = _signature(row, _promo_key(ins), promotion, functor)
+        signature = _signature(row, ins, promotion, functor, scalars, tgt)
         result = signature.results[0]
         try:
             for scalar, dtype in zip(
-                scalars, signature.arguments[row.nin :], strict=True
+                scalars, signature.arguments[len(ins) :], strict=True
             ):
                 if scalar is not None:
                     check_scalar(scalar, dtype)
@@ -379,14 +405,14 @@ def _make_impl(
         )
         consts = tuple(
             dt.scalar_arg(s, dtype)
-            for s, dtype in zip(scalars, signature.arguments[row.nin :], strict=True)
+            for s, dtype in zip(scalars, signature.arguments[len(ins) :], strict=True)
         )
         out_dtypes = tuple(t.dtype for t in targets)
         fn = fn_override or row.fn
         K.run(
             ops.get_fn(fn),
             (row.aten,),
-            row.nin,
+            len(ins),
             row.nout,
             consts,
             ct,
@@ -422,15 +448,30 @@ def _make_impl(
 
     def impl(*args: Any, **kwargs: Any) -> OperatorResult:
         ins = args[: row.nin]
-        in_dtypes = _promo_key(ins)
-        fn_override, promotion = (
-            _mode_fn_and_promotion(row, args, kwargs)
-            if row.mode_kwarg is not None
-            else (None, None)
+        fn_override, promotion = _functor_and_promotion(row, args, kwargs)
+        cpu_divisor = (
+            row.fn.name == "_div"
+            and fn_override is not None
+            and fn_override.name == "_mul"
         )
-        signature = _signature(row, in_dtypes, promotion, fn_override)
+        signature = _signature(
+            row,
+            ins,
+            promotion,
+            fn_override,
+            _scalars(row, args, kwargs),
+            _out_tensor(variant, args, kwargs),
+        )
         scalars = _scalars(row, args, kwargs, signature.results[0])
         targets = _targets(args, kwargs, ins, signature)
+        if cpu_divisor:
+            # ATen takes the reciprocal in FP64 before rounding to opmath.
+            divisor = float(ins[1].item())
+            inverse = (
+                math.copysign(math.inf, divisor) if divisor == 0 else 1.0 / divisor
+            )
+            scalars = (f32(inverse) if signature.compute is torch.float32 else inverse,)
+            ins = ins[:1]
         _run_into(targets, ins, scalars, signature, fn_override)
         return targets[0] if row.nout == 1 else tuple(targets)
 
@@ -480,6 +521,8 @@ def _storage_view(tensor: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
 def _run_conversion(
     aten_name: str, src: torch.Tensor, target: torch.Tensor
 ) -> torch.Tensor:
+    global _COMPLEX_CAST_WARNED
+
     original = target
     if src.shape != target.shape:
         src = src.expand(target.shape)
@@ -488,6 +531,15 @@ def _run_conversion(
     conjugate = int((src.is_conj() and not zero) != target.is_conj())
     source_bool = src.dtype is torch.bool
     target.data_ptr()
+    if (
+        src.dtype.is_complex
+        and not (target.dtype.is_complex or target.dtype is torch.bool)
+        and (not _COMPLEX_CAST_WARNED or torch.is_warn_always_enabled())
+    ):
+        _COMPLEX_CAST_WARNED = True
+        warnings.warn(
+            "Casting complex values to real discards the imaginary part", stacklevel=2
+        )
     same_bool = source_bool and target.dtype is torch.bool
     linear_bool = (
         same_bool
@@ -628,7 +680,7 @@ def _transpose_source_serveable(
         and not src.is_conj()
         and not src._is_zerotensor()
         and not cap.is_traced(src)
-        and cap.device_ok(src, _ARCH_MAJORS)
+        and cap.device_ok(src, _ARCH_MAJORS, capabilities=_CAPABILITIES)
         and cap.on_current_device(src)
     ):
         return False
@@ -896,7 +948,7 @@ def _fill_cond(self: torch.Tensor, value: Number) -> bool:
         and not self.is_neg()
         and not self.is_conj()
         and not cap.is_traced(self)
-        and cap.device_ok(self, _ARCH_MAJORS)
+        and cap.device_ok(self, _ARCH_MAJORS, capabilities=_CAPABILITIES)
         and cap.on_current_device(self)
     )
     if not valid:
@@ -949,7 +1001,7 @@ def _range_out_serveable(out: torch.Tensor | None) -> bool:
         and not out.is_neg()
         and not out.is_conj()
         and not cap.is_traced(out)
-        and cap.device_ok(out, _ARCH_MAJORS)
+        and cap.device_ok(out, _ARCH_MAJORS, capabilities=_CAPABILITIES)
         and cap.on_current_device(out)
     ):
         return False
