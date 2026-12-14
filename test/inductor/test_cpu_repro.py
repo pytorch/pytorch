@@ -709,6 +709,19 @@ class CPUReproTests(TestCase):
         result = compiled(x)
         torch.testing.assert_close(result, expected)
 
+    def test_compile_dynamic_nested_roll(self):
+        # Regression test for https://github.com/pytorch/pytorch/issues/209573
+        def fn(x, w):
+            y = F.conv2d(x, w, padding=1)
+            y = F.interpolate(y, scale_factor=0.5, mode="nearest")
+            y = torch.roll(y, shifts=(1, -1), dims=(2, 3))
+            return torch.roll(y, shifts=(1, -1), dims=(2, 3))
+
+        x = torch.randn(1, 128, 2, 4, dtype=torch.bfloat16)
+        w = torch.randn(1, 128, 2, 2, dtype=torch.bfloat16)
+        compiled = torch.compile(fn, backend="inductor", fullgraph=True, dynamic=True)
+        torch.testing.assert_close(compiled(x, w), fn(x, w))
+
     @config.patch(freezing=True)
     @requires_mkl
     @patch("torch.cuda.is_available", lambda: False)
