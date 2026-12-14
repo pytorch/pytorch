@@ -1,0 +1,70 @@
+Backport upstream Dao-AILab/quack blockscaled + varlen_m EpiMod support: the
+frontend gate from eb265ff plus the varlen_m SFA fake and b_kn SFB shape check
+from 68f3bb2. Drop on the next re-vendor past both commits.
+
+diff --git a/quack/epilogue/frontend.py b/quack/epilogue/frontend.py
+index 475d200..5f5d1c8 100644
+--- a/quack/epilogue/frontend.py
++++ b/quack/epilogue/frontend.py
+@@ -938,8 +938,8 @@ class EpiMod:
+                 )
+             return plan
+         if blockscaled:
+-            if varlen_m or gather_A:
+-                raise ValueError("blockscaled GEMM does not support varlen/gather yet")
++            if gather_A:
++                raise ValueError("blockscaled GEMM does not support gather_A yet")
+             if concat_key:
+                 raise ValueError("blockscaled GEMM does not support concat_layout")
+             if tile_K is not None:
+@@ -1233,8 +1233,17 @@ class EpiMod:
+             fmt_a, fmt_b = resolve_blockscaled_formats(bs_format_a, bs_format_b)
+             a_mma_dtype = fmt_a.to_cutlass_dtype()
+             b_mma_dtype = fmt_b.to_cutlass_dtype()
++            num_batches = cu_seqlens_m.shape[0] - 1 if varlen_m else None
+             sf_dtype, sf_vec_size = validate_blockscaled_sf(
+-                A, B, SFA, SFB, device_capacity, b_kn=b_kn, fmt_a=fmt_a, fmt_b=fmt_b
++                A,
++                B,
++                SFA,
++                SFB,
++                device_capacity,
++                num_batches=num_batches,
++                b_kn=b_kn,
++                fmt_a=fmt_a,
++                fmt_b=fmt_b,
+             )
+         # Re-map pinned ops' kind for the device loop: explicit pins still
+         # need a fragment kind; VecLoads present as their dim.
+diff --git a/quack/gemm_runtime/host.py b/quack/gemm_runtime/host.py
+index 591aea4..37b5b85 100644
+--- a/quack/gemm_runtime/host.py
++++ b/quack/gemm_runtime/host.py
+@@ -222,7 +222,12 @@ def _compile_gemm_epi(
+         m if varlen_m else None,
+         has_cu_tiles_m=varlen_m and _has_m_fold_sink(ops, epi_keys),
+     )
+-    mSFA = make_fake_sf_tensor(sf_dtype, l if sf_batched else None) if sf_dtype else None
++    # varlen_m SFA is one M-padded buffer with a static batch dim of 1.
++    mSFA = (
++        make_fake_sf_tensor(sf_dtype, 1 if varlen_m else (l if sf_batched else None))
++        if sf_dtype
++        else None
++    )
+     mSFB = make_fake_sf_tensor(sf_dtype, l if sf_batched else None) if sf_dtype else None
+     post_init = None
+     if post_init_attrs:
+diff --git a/quack/gemm_tvm_ffi_utils.py b/quack/gemm_tvm_ffi_utils.py
+index 594c3d8..b6dbdab 100644
+--- a/quack/gemm_tvm_ffi_utils.py
++++ b/quack/gemm_tvm_ffi_utils.py
+@@ -197,7 +197,8 @@ def validate_blockscaled_sf(
+         assert SFA.shape[1] >= min_rm, (
+             f"SFA padded rm {SFA.shape[1]} < ceil(total_m/128) + (L-1) = {min_rm}"
+         )
+-        shapes = [("SFB", SFB, (num_batches, (B.shape[-2] + 127) // 128, rk, 32, 4, 4))]
++        b_n = B.shape[-1] if b_kn else B.shape[-2]
++        shapes = [("SFB", SFB, (num_batches, (b_n + 127) // 128, rk, 32, 4, 4))]
+     else:
+         # Dense: 2D operands may carry unbatched 5-D SFs (the kernel prepends
+         # the trivial batch mode at trace time) or single-batch 6-D ones.

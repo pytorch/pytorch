@@ -40,6 +40,9 @@ FLEX_GEMM_OP_SPECS = {
     torch.ops.aten.baddbmm.default: FlexGemmOpSpec("baddbmm", 1, 2, bias_index=0),
     torch.ops.aten._scaled_mm_v2.default: FlexGemmOpSpec("scaled_mm", 0, 1),
     torch.ops.aten._grouped_mm.default: FlexGemmOpSpec("grouped_mm", 0, 1),
+    torch.ops.aten._scaled_grouped_mm_v2.default: FlexGemmOpSpec(
+        "scaled_grouped_mm", 0, 1
+    ),
 }
 FLEX_GEMM_OP_ALIASES = {
     torch.mm: torch.ops.aten.mm.default,
@@ -65,7 +68,7 @@ def resolve_flex_gemm_backend(
     backend = kernel_options.get("backend", "TRITON")
     if backend != "AUTO":
         return backend
-    if body_gemm_op is torch.ops.aten._scaled_mm_v2.default:
+    if body_gemm_op in FLEX_GEMM_QUACK_ONLY_OPS:
         return "QUACK"
     spec = FLEX_GEMM_OP_SPECS.get(body_gemm_op)
     mat1 = (
@@ -289,18 +292,31 @@ def check_flex_gemm_alias_and_mutation(
 
 # NOTE [FlexGEMM scaled-mm surrogate]
 # ProxyTensor cannot carry an OpOverload whose schema requires exact strides as
-# a HOP input. The HOP therefore carries stride-neutral aten.mm while its body
-# contains aten._scaled_mm_v2; static kwargs identify the body op for analysis.
-# TODO: Remove this surrogate and its decoder once _scaled_mm_v2's
-# needs_exact_strides tag is replaced with lowering-time layout constraints;
-# pass aten._scaled_mm_v2 directly to the HOP instead.
+# a HOP input. The HOP therefore carries a stride-neutral op (aten.mm for
+# aten._scaled_mm_v2, aten._grouped_mm for aten._scaled_grouped_mm_v2) while its
+# body contains the scaled op; static kwargs identify the body op for analysis.
+# TODO: Remove this surrogate and its decoder once the scaled ops'
+# needs_exact_strides tags are replaced with lowering-time layout constraints;
+# pass the scaled ops directly to the HOP instead.
+FLEX_GEMM_SURROGATE_BODY_OPS = {
+    "scaled_mm": (torch.ops.aten.mm.default, torch.ops.aten._scaled_mm_v2.default),
+    "scaled_grouped_mm": (
+        torch.ops.aten._grouped_mm.default,
+        torch.ops.aten._scaled_grouped_mm_v2.default,
+    ),
+}
+# Scaled bodies have no unfused Inductor fallback; they always lower via QUACK.
+FLEX_GEMM_QUACK_ONLY_OPS = frozenset(
+    body_op for _, body_op in FLEX_GEMM_SURROGATE_BODY_OPS.values()
+)
+
+
 def flex_gemm_body_gemm_op(
     gemm_op: torch._ops.OpOverload, gemm_kwargs: dict[str, Any]
 ) -> torch._ops.OpOverload:
     """Return the GEMM op captured inside the FlexGEMM body graph."""
-    if gemm_kwargs.get("flex_gemm_op") == "scaled_mm":
-        return torch.ops.aten._scaled_mm_v2.default
-    return gemm_op
+    surrogate = FLEX_GEMM_SURROGATE_BODY_OPS.get(gemm_kwargs.get("flex_gemm_op", ""))
+    return gemm_op if surrogate is None else surrogate[1]
 
 
 def apply_flex_gemm_body_graph_passes(
@@ -399,6 +415,11 @@ def scaled_mm_enum_values(
 _BLOCKWISE_1X16 = torch.nn.functional.ScalingType.BlockWise1x16.value
 _BLOCKWISE_1X32 = torch.nn.functional.ScalingType.BlockWise1x32.value
 _TENSORWISE = torch.nn.functional.ScalingType.TensorWise.value
+_MXFP8_GROUPED_SCALE_SHAPE_ERROR = (
+    "FlexGEMM MXFP8 scaled grouped GEMMs require a 2-D scale_a with at least "
+    "total_M rows and scale_b of shape "
+    "(num_groups, round_up(N, 128) * round_up(K // 32, 4))"
+)
 _SWIZZLE_32_4_4 = torch.nn.functional.SwizzleType.SWIZZLE_32_4_4.value
 _NO_SWIZZLE = torch.nn.functional.SwizzleType.NO_SWIZZLE.value
 # Per-operand scale recipe -> (QuACK format, required swizzles, data dtype,
@@ -436,13 +457,14 @@ def validate_scaled_mm(
     recipe_b: Sequence[int],
     swizzle_a: Sequence[int],
     swizzle_b: Sequence[int],
+    op_name: str = "scaled-mm",
 ) -> str:
     """Validate the fused scaled-mm operands and return their shared QuACK format."""
     recipe = tuple(recipe_a)
     contract = QUACK_BLOCKSCALED_RECIPES.get(recipe)
     if contract is None or tuple(recipe_b) != recipe:
         raise NotImplementedError(
-            "FlexGEMM scaled-mm requires matching BlockWise1x32 MXFP8 or "
+            f"FlexGEMM {op_name} requires matching BlockWise1x32 MXFP8 or "
             "BlockWise1x16 NVFP4 recipes, with optional NVFP4 TensorWise global scales"
         )
     format_name, swizzles, data_dtype, scale_dtype = contract
@@ -453,7 +475,7 @@ def validate_scaled_mm(
         or len(scale_b) != len(recipe)
     ):
         raise NotImplementedError(
-            "FlexGEMM scaled-mm requires one SWIZZLE_32_4_4 block scale per operand "
+            f"FlexGEMM {op_name} requires one SWIZZLE_32_4_4 block scale per operand "
             "and optional unswizzled NVFP4 TensorWise scales"
         )
     if (mat_a.dtype, mat_b.dtype, scale_a[0].dtype, scale_b[0].dtype) != (
@@ -463,7 +485,7 @@ def validate_scaled_mm(
         scale_dtype,
     ):
         raise NotImplementedError(
-            f"FlexGEMM {format_name} scaled-mm requires "
+            f"FlexGEMM {format_name} {op_name} requires "
             f"{data_dtype} data and {scale_dtype} scales"
         )
     for scale in (*scale_a[1:], *scale_b[1:]):
@@ -478,6 +500,151 @@ def validate_scaled_mm(
     return format_name
 
 
+def validate_scaled_grouped_mm(
+    mat_a: torch.Tensor,
+    mat_b: torch.Tensor,
+    scale_a: Sequence[torch.Tensor],
+    scale_b: Sequence[torch.Tensor],
+    recipe_a: Sequence[int],
+    recipe_b: Sequence[int],
+    swizzle_a: Sequence[int],
+    swizzle_b: Sequence[int],
+    offs: torch.Tensor | None,
+    output_dtype: torch.dtype | None,
+) -> str:
+    """Validate the fused variable-length-M MXFP8 grouped operands.
+
+    Scales use the public per-group SWIZZLE_32_4_4 layout of
+    ``F.scaled_grouped_mm``: 2-D A scales concatenate each group's blocked
+    scales (rows padded to 128) in offset order; 3-D B scales are
+    ``(groups, blocked_N * blocked_K)``.
+    """
+    if tuple(recipe_a) != (_BLOCKWISE_1X32,) or tuple(recipe_b) != (_BLOCKWISE_1X32,):
+        raise NotImplementedError(
+            "FlexGEMM scaled grouped GEMMs support only matching BlockWise1x32 "
+            "MXFP8 recipes"
+        )
+    format_name = validate_scaled_mm(
+        mat_a,
+        mat_b,
+        scale_a,
+        scale_b,
+        recipe_a,
+        recipe_b,
+        swizzle_a,
+        swizzle_b,
+        op_name="scaled grouped GEMM",
+    )
+    if mat_a.ndim != 2 or mat_b.ndim != 3:
+        raise NotImplementedError(
+            "FlexGEMM scaled grouped GEMMs support only variable-length M "
+            "(2-D mat_a, 3-D mat_b)"
+        )
+    # The _scaled_grouped_mm_v2 meta checks shapes, alignment, and offs dtype.
+    groups, k, n = mat_b.shape
+    if k == 0:
+        # QuACK zero-fills the accumulator only for varlen-K.
+        raise NotImplementedError("FlexGEMM scaled grouped GEMMs require K > 0")
+    if not isinstance(offs, torch.Tensor) or offs.shape != (groups,):
+        raise NotImplementedError(
+            "FlexGEMM scaled grouped GEMMs require an offs tensor with one end "
+            "offset per mat_b group"
+        )
+    if k % 32:
+        # The documented round_up(K // 32, 4) scale columns cover only whole blocks.
+        raise ValueError(
+            f"FlexGEMM MXFP8 scaled grouped GEMMs require K divisible by 32, got K={k}"
+        )
+    # Eager MSLK's scale shape checks, which the meta leaves to the kernel.
+    # Each size comparison is its own torch._check_value, so comparisons on
+    # unbacked sizes become runtime asserts; Dynamo needs a constant message.
+    (a_scale,), (b_scale,) = scale_a, scale_b
+    torch._check_value(
+        a_scale.ndim == 2 and b_scale.ndim == 2,
+        lambda: _MXFP8_GROUPED_SCALE_SHAPE_ERROR,
+    )
+    blocked_size = (n + 127) // 128 * 128 * ((k // 32 + 3) // 4 * 4)
+    for passed in (
+        a_scale.size(0) >= mat_a.size(0),
+        b_scale.size(0) == groups,
+        b_scale.size(1) == blocked_size,
+    ):
+        torch._check_value(passed, lambda: _MXFP8_GROUPED_SCALE_SHAPE_ERROR)
+    if output_dtype not in (None, torch.bfloat16):
+        raise NotImplementedError(
+            "FlexGEMM MXFP8 scaled grouped GEMMs require output_dtype=torch.bfloat16"
+        )
+    return format_name
+
+
+@dataclasses.dataclass(frozen=True)
+class ScaledGemmCall:
+    """A public scaled GEMM call normalized to aten v2 list arguments."""
+
+    mat_a: torch.Tensor
+    mat_b: torch.Tensor
+    scale_a: tuple[torch.Tensor, ...]
+    scale_b: tuple[torch.Tensor, ...]
+    recipe_a: tuple[int, ...]
+    recipe_b: tuple[int, ...]
+    swizzle_a: tuple[int, ...]
+    swizzle_b: tuple[int, ...]
+    output_dtype: torch.dtype | None
+
+
+def normalize_scaled_gemm_call(
+    api_name: str,
+    gemm_args: tuple[Any, ...],
+    gemm_kwargs: dict[str, Any],
+    kernel_options: dict[str, Any],
+) -> tuple[ScaledGemmCall, dict[str, Any]]:
+    """Normalize arguments shared by F.scaled_mm and F.scaled_grouped_mm.
+
+    Returns the normalized call and the options left for the caller to consume.
+    Scaled bodies have no unfused fallback, so only QUACK-resolving backends pass.
+    """
+    if kernel_options.get("backend", "TRITON") not in ("AUTO", "QUACK"):
+        raise NotImplementedError(f"FlexGEMM {api_name} requires backend='QUACK'")
+    if len(gemm_args) != 4:
+        raise RuntimeError(
+            f"FlexGEMM {api_name} expects gemm_args=(mat_a, mat_b, scale_a, scale_b)"
+        )
+    mat_a, mat_b, scale_a_arg, scale_b_arg = gemm_args
+    options = dict(gemm_kwargs)
+    for name in ("scale_recipe_a", "scale_recipe_b"):
+        if name not in options:
+            raise RuntimeError(f"missing required {api_name} option {name!r}")
+
+    def enum_values(name: str, enum_type: type[Enum]) -> tuple[int, ...]:
+        value = options.pop(name, None)
+        if value is None and enum_type is torch.nn.functional.SwizzleType:
+            return ()
+        return scaled_mm_enum_values(value, name, enum_type)
+
+    scaling, swizzle = torch.nn.functional.ScalingType, torch.nn.functional.SwizzleType
+    call = ScaledGemmCall(
+        mat_a,
+        mat_b,
+        scaled_mm_arg_list(scale_a_arg, "scale_a"),
+        scaled_mm_arg_list(scale_b_arg, "scale_b"),
+        enum_values("scale_recipe_a", scaling),
+        enum_values("scale_recipe_b", scaling),
+        enum_values("swizzle_a", swizzle),
+        enum_values("swizzle_b", swizzle),
+        options.pop("output_dtype", torch.bfloat16),
+    )
+    if options.pop("bias", None) is not None:
+        raise NotImplementedError(
+            f"FlexGEMM {api_name} tensor bias is not supported yet"
+        )
+    contraction_dim = tuple(options.pop("contraction_dim", ()))
+    if contraction_dim or options.pop("use_fast_accum", False):
+        raise NotImplementedError(
+            f"FlexGEMM {api_name} does not support custom contraction or fast accumulation"
+        )
+    return call, options
+
+
 def flex_gemm_scaled_mm(
     gemm_args: tuple[Any, ...],
     epilogue_fn: Callable[[Any], Any],
@@ -485,63 +652,24 @@ def flex_gemm_scaled_mm(
     kernel_options: dict[str, Any],
 ) -> Any:
     """Normalize the public scaled-mm call without allowing an unfused fallback."""
-    if kernel_options.get("backend", "TRITON") not in ("AUTO", "QUACK"):
-        raise NotImplementedError("FlexGEMM F.scaled_mm requires backend='QUACK'")
-    if len(gemm_args) != 4:
-        raise RuntimeError(
-            "FlexGEMM F.scaled_mm expects gemm_args=(mat_a, mat_b, scale_a, scale_b)"
-        )
-    mat_a, mat_b, scale_a_arg, scale_b_arg = gemm_args
-    scale_a = scaled_mm_arg_list(scale_a_arg, "scale_a")
-    scale_b = scaled_mm_arg_list(scale_b_arg, "scale_b")
-    options = dict(gemm_kwargs)
-    for name in ("scale_recipe_a", "scale_recipe_b"):
-        if name not in options:
-            raise RuntimeError(f"missing required scaled-mm option {name!r}")
-    recipe_a = scaled_mm_enum_values(
-        options.pop("scale_recipe_a"), "scale_recipe_a", torch.nn.functional.ScalingType
+    call, options = normalize_scaled_gemm_call(
+        "F.scaled_mm", gemm_args, gemm_kwargs, kernel_options
     )
-    recipe_b = scaled_mm_enum_values(
-        options.pop("scale_recipe_b"), "scale_recipe_b", torch.nn.functional.ScalingType
-    )
-    swizzle_a_arg = options.pop("swizzle_a", None)
-    swizzle_b_arg = options.pop("swizzle_b", None)
-    swizzle_a = (
-        ()
-        if swizzle_a_arg is None
-        else scaled_mm_enum_values(
-            swizzle_a_arg, "swizzle_a", torch.nn.functional.SwizzleType
-        )
-    )
-    swizzle_b = (
-        ()
-        if swizzle_b_arg is None
-        else scaled_mm_enum_values(
-            swizzle_b_arg, "swizzle_b", torch.nn.functional.SwizzleType
-        )
-    )
-    bias = options.pop("bias", None)
-    if bias is not None:
-        raise NotImplementedError(
-            "FlexGEMM F.scaled_mm tensor bias is not supported yet"
-        )
-    output_dtype = options.pop("output_dtype", torch.bfloat16)
-    contraction_dim = tuple(options.pop("contraction_dim", ()))
-    use_fast_accum = options.pop("use_fast_accum", False)
-    if contraction_dim or use_fast_accum:
-        raise NotImplementedError(
-            "FlexGEMM scaled-mm does not support custom contraction or fast accumulation"
-        )
     if options:
         raise RuntimeError(
             f"unsupported FlexGEMM F.scaled_mm options: {sorted(options)}"
         )
     validate_scaled_mm(
-        mat_a, mat_b, scale_a, scale_b, recipe_a, recipe_b, swizzle_a, swizzle_b
+        call.mat_a,
+        call.mat_b,
+        call.scale_a,
+        call.scale_b,
+        call.recipe_a,
+        call.recipe_b,
+        call.swizzle_a,
+        call.swizzle_b,
     )
-    scale_a_end = 2 + len(scale_a)
-    flat_gemm_args = (mat_a, mat_b, *scale_a, *scale_b)
-    gemm_kwargs = {"flex_gemm_op": "scaled_mm"}
+    scale_a_end = 2 + len(call.scale_a)
 
     def body_fn(*args: Any) -> Any:
         return epilogue_fn(
@@ -549,23 +677,81 @@ def flex_gemm_scaled_mm(
                 args[0],
                 args[1],
                 list(args[2:scale_a_end]),
-                list(recipe_a),
-                list(swizzle_a),
+                list(call.recipe_a),
+                list(call.swizzle_a),
                 list(args[scale_a_end:]),
-                list(recipe_b),
-                list(swizzle_b),
-                bias,
-                output_dtype,
-                list(contraction_dim),
-                use_fast_accum,
+                list(call.recipe_b),
+                list(call.swizzle_b),
+                None,
+                call.output_dtype,
+                [],
+                False,
             )
         )
 
     return flex_gemm_hop(
         torch.ops.aten.mm.default,
         body_fn,
-        flat_gemm_args,
-        gemm_kwargs,
+        (call.mat_a, call.mat_b, *call.scale_a, *call.scale_b),
+        {"flex_gemm_op": "scaled_mm"},
+        kernel_options,
+    )
+
+
+def flex_gemm_scaled_grouped_mm(
+    gemm_args: tuple[Any, ...],
+    epilogue_fn: Callable[[Any], Any],
+    gemm_kwargs: dict[str, Any],
+    kernel_options: dict[str, Any],
+) -> Any:
+    """Normalize the public scaled grouped call; ``offs`` becomes a tensor operand."""
+    call, options = normalize_scaled_gemm_call(
+        "F.scaled_grouped_mm", gemm_args, gemm_kwargs, kernel_options
+    )
+    offs = options.pop("offs", None)
+    if options:
+        raise RuntimeError(
+            f"unsupported FlexGEMM F.scaled_grouped_mm options: {sorted(options)}"
+        )
+    validate_scaled_grouped_mm(
+        call.mat_a,
+        call.mat_b,
+        call.scale_a,
+        call.scale_b,
+        call.recipe_a,
+        call.recipe_b,
+        call.swizzle_a,
+        call.swizzle_b,
+        offs,
+        call.output_dtype,
+    )
+    scale_a_end = 2 + len(call.scale_a)
+    scale_b_end = scale_a_end + len(call.scale_b)
+
+    def body_fn(*args: Any) -> Any:
+        return epilogue_fn(
+            torch.ops.aten._scaled_grouped_mm_v2.default(
+                args[0],
+                args[1],
+                list(args[2:scale_a_end]),
+                list(call.recipe_a),
+                list(call.swizzle_a),
+                list(args[scale_a_end:scale_b_end]),
+                list(call.recipe_b),
+                list(call.swizzle_b),
+                args[scale_b_end],
+                None,
+                call.output_dtype,
+                [],
+                False,
+            )
+        )
+
+    return flex_gemm_hop(
+        torch.ops.aten._grouped_mm.default,
+        body_fn,
+        (call.mat_a, call.mat_b, *call.scale_a, *call.scale_b, offs),
+        {"flex_gemm_op": "scaled_grouped_mm"},
         kernel_options,
     )
 
@@ -641,13 +827,19 @@ def flex_gemm(
         torch._scaled_grouped_mm,
         torch.ops.aten._scaled_grouped_mm,
         torch.ops.aten._scaled_grouped_mm.default,
+        torch.ops.aten._scaled_grouped_mm_v2,
+        torch.ops.aten._scaled_grouped_mm_v2.default,
     ):
-        raise NotImplementedError(
-            "FlexGEMM scaled grouped GEMMs are not supported yet; "
-            "only bf16 torch.nn.functional.grouped_mm with offs is supported"
+        raise RuntimeError(
+            "FlexGEMM direct scaled grouped GEMM op calls are unsupported; "
+            "use torch.nn.functional.scaled_grouped_mm"
         )
     if gemm_op is torch.nn.functional.scaled_mm:
         return flex_gemm_scaled_mm(gemm_args, epilogue_fn, gemm_kwargs, kernel_options)
+    if gemm_op is torch.nn.functional.scaled_grouped_mm:
+        return flex_gemm_scaled_grouped_mm(
+            gemm_args, epilogue_fn, gemm_kwargs, kernel_options
+        )
 
     gemm_op = cast(torch._ops.OpOverload, FLEX_GEMM_OP_ALIASES.get(gemm_op, gemm_op))
     if gemm_op is torch.ops.aten._grouped_mm.default:
