@@ -510,12 +510,15 @@ def get_proxy_slot(
                 # pyrefly: ignore [bad-argument-type, no-matching-overload]
                 value = tracker.get(obj)
 
-    if value is None and isinstance(obj, FakeScriptObject):
+    if value is None and tracker is tracer.opaque_tracker:
         # A new FakeScriptObject wrapping the same real_obj may have been
         # created (e.g. output flattening in unwrap_tensor_subclasses calls
-        # maybe_to_fake_obj which always mints a fresh wrapper).  Fall back
-        # to the real-object dedup map that set_proxy_slot maintains.
-        value = tracer._opaque_real_obj_proxy.get(id(obj.real_obj))
+        # maybe_to_fake_obj which always mints a fresh wrapper), or an op may
+        # have been handed the real object itself (pybind's toIValue unwraps a
+        # FakeScriptObject of a ProcessGroup).  Fall back to the real-object
+        # dedup map that set_proxy_slot maintains.
+        real_obj = obj.real_obj if isinstance(obj, FakeScriptObject) else obj
+        value = tracer._opaque_real_obj_proxy.get(id(real_obj))
 
     if value is None:
         # We don't know this value - return the default.
