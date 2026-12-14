@@ -1684,14 +1684,9 @@ class UserDefinedClassVariable(UserDefinedVariable):
                             "specialization to apply."
                         ),
                     )
-            const_args = [x.as_python_constant() for x in args]
-            const_kwargs = {k: v.as_python_constant() for k, v in kwargs.items()}
-            try:
-                result = self.value(*const_args, **const_kwargs)  # type: ignore[operator]
-            except Exception as e:
-                # e.g. E(3) for an Enum without that value, or torch.device("bogus")
-                raise_observed_exception(type(e), tx, args=list(e.args))
-            return VariableTracker.build(tx, result)
+            from .builtin import constant_fold
+
+            return constant_fold(self.value, tx, args, kwargs)
         elif self.value is torch.nn.CrossEntropyLoss:
             return self._call_cross_entropy_loss(tx, args, kwargs)
         elif self.value is contextlib.nullcontext:
