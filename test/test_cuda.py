@@ -2454,6 +2454,118 @@ print(mem_after_first, mem_after_set, torch.cuda.memory_allocated())
         self.assertEqual(src_prev_stream, torch.cuda.current_stream())
         self.assertEqual(dst_prev_stream, torch.cuda.current_stream(dst_device))
 
+        try:
+            # Cross-device lazy attributes, exception unwinding, and mutation inside block
+            ctx_xdev = torch.cuda.stream(dst_stream)
+            with self.assertRaisesRegex(RuntimeError, "cross-device boom"):
+                with ctx_xdev:
+                    self.assertEqual(ctx_xdev.src_prev_stream, src_prev_stream)
+                    self.assertEqual(ctx_xdev.dst_prev_stream, dst_prev_stream)
+                    raise RuntimeError("cross-device boom")
+            self.assertEqual(torch.cuda.current_device(), src_device)
+            self.assertEqual(torch.cuda.current_stream(), src_prev_stream)
+            self.assertEqual(torch.cuda.current_stream(dst_device), dst_prev_stream)
+            self.assertEqual(ctx_xdev.src_prev_stream, src_prev_stream)
+            self.assertEqual(ctx_xdev.dst_prev_stream, dst_prev_stream)
+
+            # Mutating device inside same-stream context restores device and stream
+            with torch.cuda.stream(src_prev_stream):
+                torch.cuda.set_device(dst_device)
+            self.assertEqual(torch.cuda.current_device(), src_device)
+            self.assertEqual(torch.cuda.current_stream(), src_prev_stream)
+
+            # Mutating device, src stream, or ctx.stream inside cross-device context restores both
+            src_other = torch.cuda.Stream(src_device)
+            ctx_mutate = torch.cuda.stream(dst_stream)
+            with ctx_mutate:
+                torch.cuda.set_stream(src_other)
+                ctx_mutate.stream = src_other
+            self.assertEqual(torch.cuda.current_device(), src_device)
+            self.assertEqual(torch.cuda.current_stream(), src_prev_stream)
+            self.assertEqual(torch.cuda.current_stream(dst_device), dst_prev_stream)
+        finally:
+            torch.cuda.set_device(src_device)
+
+    def test_stream_context_manager(self):
+        orig_stream = torch.cuda.current_stream()
+        s1 = torch.cuda.Stream()
+
+        # None is a no-op
+        ctx_none = torch.cuda.stream(None)
+        self.assertIsInstance(ctx_none, torch.cuda.StreamContext)
+        self.assertIsNone(ctx_none.stream)
+        with ctx_none as val:
+            self.assertIsNone(val)
+            self.assertEqual(torch.cuda.current_stream(), orig_stream)
+        self.assertEqual(torch.cuda.current_stream(), orig_stream)
+
+        # Same-stream fast path still restores if stream is mutated inside
+        ctx_same = torch.cuda.stream(orig_stream)
+        self.assertIs(ctx_same.stream, orig_stream)
+        with ctx_same:
+            torch.cuda.set_stream(s1)
+        self.assertEqual(torch.cuda.current_stream(), orig_stream)
+
+        # Exception inside context restores previous stream
+        with self.assertRaisesRegex(RuntimeError, "boom"):
+            with torch.cuda.stream(s1):
+                self.assertEqual(torch.cuda.current_stream(), s1)
+                raise RuntimeError("boom")
+        self.assertEqual(torch.cuda.current_stream(), orig_stream)
+
+        # Sequential reuse of a StreamContext instance (including clearing stream to None)
+        ctx_reuse = torch.cuda.stream(s1)
+        for _ in range(2):
+            with ctx_reuse:
+                self.assertEqual(torch.cuda.current_stream(), s1)
+            self.assertEqual(torch.cuda.current_stream(), orig_stream)
+        ctx_reuse.stream = None
+        with torch.cuda.stream(s1):
+            with ctx_reuse:
+                self.assertEqual(torch.cuda.current_stream(), s1)
+            self.assertEqual(torch.cuda.current_stream(), s1)
+        self.assertEqual(torch.cuda.current_stream(), orig_stream)
+
+        # Bare generic torch.Stream on CUDA works
+        generic_cuda = torch.Stream("cuda")
+        with torch.cuda.stream(generic_cuda):
+            cur = torch.cuda.current_stream()
+            self.assertEqual(cur.stream_id, generic_cuda.stream_id)
+            self.assertEqual(cur.device, generic_cuda.device)
+        self.assertEqual(torch.cuda.current_stream(), orig_stream)
+
+        # Backwards-compatible lazy attributes (idx, src_prev_stream, dst_prev_stream)
+        ctx_attr = torch.cuda.stream(s1)
+        self.assertEqual(ctx_attr.idx, torch.cuda.current_device())
+        self.assertIsNone(ctx_attr.src_prev_stream)
+        self.assertIsNone(ctx_attr.dst_prev_stream)
+        with ctx_attr:
+            self.assertEqual(ctx_attr.src_prev_stream, orig_stream)
+            self.assertIsNone(ctx_attr.dst_prev_stream)
+        self.assertEqual(ctx_attr.src_prev_stream, orig_stream)
+        with self.assertRaisesRegex(AttributeError, "nonexistent_attr"):
+            _ = ctx_attr.nonexistent_attr
+
+        # Non-CUDA stream raises ValueError and leaves state unchanged
+        cpu_stream = torch.Stream("cpu")
+        with self.assertRaisesRegex(ValueError, "Expected a cuda device"):
+            with torch.cuda.stream(cpu_stream):
+                pass
+        self.assertEqual(torch.cuda.current_stream(), orig_stream)
+
+        # Perf-regression guard: current_stream() bypasses Stream.__new__ unless patched
+        dev = torch.device("cuda", torch.cuda.current_device())
+        with patch.object(
+            torch.cuda.Stream, "__new__", side_effect=AssertionError("should bypass")
+        ):
+            self.assertEqual(torch.cuda.current_stream(None), orig_stream)
+            self.assertEqual(torch.cuda.current_stream(dev.index), orig_stream)
+            self.assertEqual(torch.cuda.current_stream(dev), orig_stream)
+        with patch("torch.cuda.Stream", wraps=torch.cuda.Stream) as mock_stream:
+            cur = torch.cuda.current_stream(dev)
+            self.assertEqual(cur, orig_stream)
+            mock_stream.assert_called_once()
+
     @unittest.skipIf(not TEST_MULTIGPU, "only one GPU detected")
     def test_event_elapsed_time_restores_device_on_error(self):
         # The device-generic event path (torch.Event -> CUDAGuardImpl::elapsedTime)
