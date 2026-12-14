@@ -2423,7 +2423,7 @@ fake_tensor_failures = set()
 
 symbolic_tensor_failures = {
     xfail('geqrf', ''),  # aten.geqrf.default - couldn't find symbolic meta function/decomposition
-    xfail('nn.functional.ctc_loss'),  # aten._ctc_loss.default - list lengths hit DynamicOutputShapeException
+    xfail('nn.functional.ctc_loss'),  # aten._ctc_loss.Tensor - couldn't find symbolic meta function/decomposition
 }
 symbolic_tensor_segfaults = {
     skip('nn.functional.batch_norm')  # Segfault??

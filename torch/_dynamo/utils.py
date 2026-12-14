@@ -1457,7 +1457,8 @@ def lazily_unpack(
     tx: InstructionTranslatorBase,
     iterable: VariableTracker,
 ):
-    from .variables.object_protocol import generic_getiter, pyiter_next_or_none
+    from .exc import handle_observed_exception, ObservedUserStopIteration
+    from .variables.object_protocol import generic_getiter, pyiter_next
 
     iterable = iterable.realize()
     if istype(iterable, _unpack_fast_types()):
@@ -1467,13 +1468,15 @@ def lazily_unpack(
     iterator = generic_getiter(tx, iterable)  # type: ignore[bad-argument-type]
     disable_ngb = config.patch(nested_graph_breaks=False)
     while True:
-        # This host-side iteration has no resumable frame. Compute the item
-        # before yielding so the config patch does not leak to the caller.
-        with disable_ngb:
-            item = pyiter_next_or_none(tx, iterator)  # type: ignore[bad-argument-type]
-        if item is None:
+        try:
+            # This host-side iteration has no resumable frame. Compute the item
+            # before yielding so the config patch does not leak to the caller.
+            with disable_ngb:
+                item = pyiter_next(tx, iterator)  # type: ignore[bad-argument-type]
+            yield item
+        except ObservedUserStopIteration:
+            handle_observed_exception(tx)
             break
-        yield item
 
 
 @overload

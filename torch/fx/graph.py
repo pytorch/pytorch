@@ -1072,10 +1072,10 @@ class CodeGen:
         if record_func:
             body.append("_rf.__exit__(None, None, None)\n")
 
-        if all(_counter_regexp.match(line) for line in body):
+        if len(body) == 0:
             # If the Graph has no non-placeholder nodes, no lines for the body
-            # have been emitted (placeholders only leave a counter comment). To
-            # continue to have valid Python code, emit a single pass statement
+            # have been emitted. To continue to have valid Python code, emit a
+            # single pass statement
             body.append("pass\n")
 
         if len(wrapped_fns) > 0:

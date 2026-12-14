@@ -18,20 +18,20 @@ StringCordView::StringCordView(
     std::vector<std::string_view> inputs,
     std::vector<std::shared_ptr<std::string>> ownerships)
     : pieces_(std::move(inputs)), owned_strings_(std::move(ownerships)) {
-  // Drop empty pieces so that pieces_ and accumulated_sizes_ stay aligned.
-  std::erase_if(pieces_, [](std::string_view s) { return s.empty(); });
   accumulated_sizes_.reserve(pieces_.size() + 1);
   accumulated_sizes_.push_back(0);
   size_t running_sum = 0;
-  for (const auto& s : pieces_) {
-    running_sum += s.size();
-    accumulated_sizes_.push_back(running_sum);
+  for (auto& s : pieces_) {
+    if (!s.empty()) {
+      running_sum += s.size();
+      accumulated_sizes_.push_back(running_sum);
+    }
   }
 }
 
 size_t StringCordView::find(const std::string& tok, size_t start) const {
   if (tok.empty()) {
-    return start;
+    return 0;
   }
 
   if ((size() - start) < tok.size()) {
@@ -57,26 +57,18 @@ size_t StringCordView::find(const std::string& tok, size_t start) const {
   return std::string::npos;
 }
 
-size_t StringCordView::find_regex(
-    const std::string& tok,
-    size_t start,
-    size_t* match_length) const {
-  if (start > size()) {
-    return std::string::npos;
+size_t StringCordView::find_regex(const std::string& tok, size_t start) const {
+  if (tok.empty()) {
+    return 0;
   }
-  // Search the whole text so that anchors and \b see the char before `start`.
-  const std::string text = str();
-  const std::regex re(tok);
+
+  const std::string& target = this->substr(start, this->size()).str();
   std::smatch sm;
-  const auto flags = start > 0 ? std::regex_constants::match_prev_avail
-                               : std::regex_constants::match_default;
-  if (!std::regex_search(text.begin() + start, text.end(), sm, re, flags)) {
-    return std::string::npos;
-  }
-  if (match_length) {
-    *match_length = sm.length(0);
-  }
-  return start + sm.position(0);
+  const std::regex re(tok);
+
+  auto regex_found = std::regex_search(target, sm, re);
+
+  return regex_found ? sm.position(0) : std::string::npos;
 }
 
 StringCordView StringCordView::substr(size_t start, size_t size) const {
@@ -159,13 +151,15 @@ StringCordView::IteratorImpl& StringCordView::IteratorImpl::operator+=(
     return *this;
   }
   size_t target_pos = pos_ + num;
-  if (target_pos < str_->pieces_[line_].size()) {
+  if (target_pos >= str_->accumulated_sizes_[line_] &&
+      (line_ + 1) < str_->accumulated_sizes_.size() &&
+      target_pos < str_->accumulated_sizes_[line_ + 1]) {
     pos_ = target_pos;
     return *this;
   }
 
   size_t target_abs_pos = pos() + num;
-  if (target_abs_pos >= str_->size()) {
+  if (target_abs_pos >= size_) {
     *this = str_->end_impl();
     return *this;
   }
@@ -173,6 +167,10 @@ StringCordView::IteratorImpl& StringCordView::IteratorImpl::operator+=(
       str_->accumulated_sizes_.begin(),
       str_->accumulated_sizes_.end(),
       target_abs_pos);
+  if (upper == str_->accumulated_sizes_.end()) {
+    *this = str_->end_impl();
+    return *this;
+  }
   size_t line = upper - str_->accumulated_sizes_.begin() - 1;
   TORCH_INTERNAL_ASSERT_DEBUG_ONLY(
       str_->accumulated_sizes_[line] <= target_abs_pos);
