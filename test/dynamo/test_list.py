@@ -351,6 +351,28 @@ class ListTests(TupleTests):
         self.assertRaises(TypeError, p.insert, 1, 2, 3)
 
     @make_dynamo_test
+    def test_insert_index_conversion(self):
+        p = self.thetype("ab")
+        self.assertIsNone(p.insert(IndexForListPop(), "x"))
+        p.insert(IntEnumForListPop.SECOND, "y")
+        p.insert(True, "z")
+        self.assertEqual(p, ["a", "z", "y", "x", "b"])
+        self.assertRaises(TypeError, p.insert, 1.0, "w")
+        self.assertRaisesRegex(
+            OverflowError, "too large to convert to C ssize_t", p.insert, 2**80, "w"
+        )
+
+    @make_dynamo_test
+    def test_deque_insert_index_conversion(self):
+        d = collections.deque("ab")
+        d.insert(IndexForListPop(), "x")
+        self.assertEqual(list(d), ["a", "x", "b"])
+        # The index converts before the maxlen check.
+        full = collections.deque("a", maxlen=1)
+        self.assertRaises(TypeError, full.insert, 1.0, "w")
+        self.assertRaises(IndexError, full.insert, 0, "w")
+
+    @make_dynamo_test
     def test_pop(self):
         p = self.thetype("abcd")
         self.assertEqual(p.pop(), "d")
@@ -934,6 +956,17 @@ class SymIntIndexTests(torch._dynamo.test_case.TestCase):
         def fn(x):
             values = [x + 1, x + 2, x + 3]
             return values.pop(x.shape[0] - 3) * 10 + values[0]
+
+        cnts = self._check(fn, [3, 4])
+        self.assertEqual(cnts.frame_count, 2)
+
+    def test_insert_sym_index_recompiles(self):
+        def fn(x):
+            values = [x + 1, x + 2]
+            values.insert(x.shape[0] - 3, x)
+            q = collections.deque([x + 1, x + 2])
+            q.insert(x.shape[0] - 3, x * 2)
+            return values[0] * 10 + q[0]
 
         cnts = self._check(fn, [3, 4])
         self.assertEqual(cnts.frame_count, 2)
