@@ -247,6 +247,17 @@ Returns:
 
 PyObject* ibverbs_init(PyObject* /*_unused*/, PyObject* /*noargs*/) {
   HANDLE_TH_ERRORS
+#ifdef Py_GIL_DISABLED
+  static PyMutex initMutex = {0};
+  struct InitLock {
+    InitLock() {
+      PyMutex_Lock(&initMutex);
+    }
+    ~InitLock() {
+      PyMutex_Unlock(&initMutex);
+    }
+  } lock;
+#endif
   static bool initialized = false;
   if (initialized) {
     Py_RETURN_TRUE;
