@@ -29,8 +29,6 @@ from torch.testing._internal.common_distributed import requires_nccl, skip_if_lt
 from torch.testing._internal.common_utils import (
     HardwareClassification,
     run_tests,
-    skip_but_pass_in_sandcastle_if,
-    TEST_MULTIACCELERATOR,
     TestCase,
 )
 from torch.testing._internal.distributed._shard.sharded_tensor import (
@@ -504,11 +502,10 @@ class TestShardingSpec(TestCase):
 class TestShardingSpecDevice(TestCase):
     hw_classification = HardwareClassification.ACCELERATOR
 
-    @skip_but_pass_in_sandcastle_if(
-        not TEST_MULTIACCELERATOR, "2 accelerators are needed"
-    )
     def test_device_placement(self, device):
         device_type = torch.device(device).type
+        if torch.get_device_module(device_type).device_count() < 2:
+            self.skipTest(f"2 {device_type} devices are needed")
 
         # valid devices
         DevicePlacementSpec(f"{device_type}:0")
@@ -528,11 +525,10 @@ class TestShardingSpecDevice(TestCase):
         with self.assertRaisesRegex(RuntimeError, "Invalid device string"):
             DevicePlacementSpec("rank:0/cpu2")
 
-    @skip_but_pass_in_sandcastle_if(
-        not TEST_MULTIACCELERATOR, "2 accelerators are needed"
-    )
     def test_chunked_sharding_spec(self, device):
         device_type = torch.device(device).type
+        if torch.get_device_module(device_type).device_count() < 2:
+            self.skipTest(f"2 {device_type} devices are needed")
 
         # Test valid specs
         ChunkShardingSpec(0, [torch.device(0), torch.device(1)])
@@ -701,7 +697,10 @@ class TestCustomShardingSpec(ShardedTensorTestBase):
 
 
 instantiate_device_type_tests(
-    TestShardingSpecDevice, globals(), except_for="cpu", allow_xpu=True
+    TestShardingSpecDevice,
+    globals(),
+    except_for=["cpu"],
+    allow_xpu=True,
 )
 
 
