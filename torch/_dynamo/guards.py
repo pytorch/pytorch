@@ -6372,7 +6372,9 @@ def make_dupe_guard(
     return None
 
 
-def install_not_in_instance_dict_guard(source: Source, name: str) -> None:
+def install_not_in_instance_dict_guard(
+    source: Source, name: str, *, recompile_hint: str | None = None
+) -> None:
     """
     Guard that `name` stays absent from the instance __dict__ of the object at
     `source`. Python reads the instance __dict__ before nn.Module.__getattr__
@@ -6382,7 +6384,8 @@ def install_not_in_instance_dict_guard(source: Source, name: str) -> None:
     install_guard(
         source.make_guard(
             functools.partial(GuardBuilder.NOT_PRESENT_IN_GENERIC_DICT, attr=name)
-        )
+        ),
+        recompile_hint=recompile_hint,
     )
 
 

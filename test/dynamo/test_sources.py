@@ -6,9 +6,11 @@ import torch._dynamo.test_case
 import torch.nn as nn
 from torch._dynamo.source import (
     AttrSource,
+    GetItemSource,
     GlobalSource,
     is_from_local_source,
     LocalSource,
+    TypeSource,
 )
 from torch.testing._internal.common_utils import HardwareClassification
 
@@ -29,6 +31,26 @@ class SourceTests(torch._dynamo.test_case.TestCase):
 
         self.assertTrue(is_from_local_source(attr_x_a))
         self.assertEqual(is_from_local_source(attr_y_b), False)
+
+    def test_getitem_reconstruct_pycode(self):
+        for items, index in (
+            ([3, 5, 7], -1),
+            ({"entry": 11}, "entry"),
+            ([3, 5, 7, 9], slice(1, None, 2)),
+            ([3, 5, 7, 9], slice(None, None, -1)),
+        ):
+            with self.subTest(index=index):
+                source = GetItemSource(LocalSource("items"), index)
+                expression = source.reconstruct_pycode(None)
+                self.assertEqual(
+                    eval(expression, {}, {"items": items, "slice": None}),
+                    items[index],
+                )
+
+    def test_type_reconstruct_pycode_shadowed_builtin(self):
+        source = TypeSource(LocalSource("obj"))
+        expression = source.reconstruct_pycode(None)
+        self.assertIs(eval(expression, {}, {"obj": 7, "type": None}), int)
 
     def test_property_closure(self):
         def external_property():

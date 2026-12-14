@@ -25,6 +25,7 @@ import collections
 import contextlib
 import dataclasses
 import enum
+import functools
 import inspect
 import logging
 import sys
@@ -37,6 +38,7 @@ from typing import Any, TYPE_CHECKING
 
 import torch
 import torch.nn
+from torch._C._dynamo import get_type_tp_name
 from torch._dynamo.variables.misc import AutogradFunctionContextVariable
 from torch._library.utils import RegistrationHandle
 from torch._logging._internal import trace_log
@@ -53,7 +55,15 @@ from .bytecode_transformation import (
 )
 from .codegen import PyCodegen
 from .exc import collapse_resume_frames, get_stack_above_dynamo, unimplemented
-from .source import AttrSource, GlobalSource, LocalCellSource, Source, TempLocalSource
+from .guards import GuardBuilder, install_guard
+from .source import (
+    AttrSource,
+    GlobalSource,
+    LocalCellSource,
+    Source,
+    TempLocalSource,
+    TypeDictSource,
+)
 from .utils import (
     is_frozen_dataclass,
     is_namedtuple_cls,
@@ -71,6 +81,7 @@ from .variables.base import (
     ValueMutationNew,
     VariableTracker,
 )
+from .variables.object_protocol import _check_metaclass_metadata_access
 from .variables.user_defined import FrozenDataClassVariable
 
 
@@ -2110,16 +2121,45 @@ def _codegen_attribute_mutation(ctx: SideEffectReplayContext) -> None:
             # GENERIC_SETATTR deletions on UDOV fall through to the normal
             # DELETE_ATTR path below so descriptor semantics are preserved
             # during replay.
-            elif isinstance(var.mutation_type, AttributeMutationExisting) and hasattr(
-                var.value
-                if hasattr(var, "value")
-                else var.get_real_python_backed_value(),
-                name,
-            ):
-                cg.tx.output.update_co_names(name)
-                cg(var.source)
-                ctx.suffixes.append([create_instruction("DELETE_ATTR", argval=name)])
-                side_effect_occurred = True
+            elif isinstance(var.mutation_type, AttributeMutationExisting):
+                if isinstance(var, variables.UserDefinedClassVariable):
+                    _check_metaclass_metadata_access(var.value, "__dict__", name)
+                    present = name in utils.get_type_dict_no_user_code(var.value)
+                    if var.source is None:
+                        raise AssertionError(
+                            "existing class mutation requires a source"
+                        )
+                    install_guard(
+                        TypeDictSource(var.source).make_guard(
+                            functools.partial(
+                                GuardBuilder.DICT_CONTAINS
+                                if present
+                                else GuardBuilder.DICT_NOT_CONTAINS,
+                                key=name,
+                            )
+                        ),
+                        recompile_hint=(
+                            f"Dynamo traced deletion of attribute {str.__repr__(name)} "
+                            f"on class {get_type_tp_name(var.value)!r} and specialized "
+                            "on whether it was defined directly on that class. "
+                            "Changing this can alter whether a class "
+                            "attribute must be deleted."
+                        ),
+                    )
+                else:
+                    present = hasattr(
+                        var.value
+                        if hasattr(var, "value")
+                        else var.get_real_python_backed_value(),
+                        name,
+                    )
+                if present:
+                    cg.tx.output.update_co_names(name)
+                    cg(var.source)
+                    ctx.suffixes.append(
+                        [create_instruction("DELETE_ATTR", argval=name)]
+                    )
+                    side_effect_occurred = True
         elif (
             isinstance(var, variables.UserDefinedObjectVariable)
             and mutation_kind is AttrMutationKind.INSTANCE_DICT
