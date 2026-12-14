@@ -57,15 +57,6 @@ from torch.utils._pytree import tree_leaves, tree_map_only
 
 
 FP16_REDUCED_PRECISION = {"atol": 1e-5, "rtol": 1e-4}
-# Sparse Rosenbrock gradients split x into x / 4 and x - x / 4 before summing.
-SPARSE_ROSENBROCK_TOLERANCES = {"atol": 5e-6, "rtol": 5e-6}
-
-
-def _optimizer_step_tolerances(dtype: torch.dtype) -> dict[str, float]:
-    # An optimizer step combines several operations, so allow more rounding
-    # error than the default tolerance for a single operation.
-    rtol, atol = torch.testing._comparison.get_tolerances(dtype, rtol=None, atol=None)
-    return {"rtol": 5 * rtol, "atol": 5 * atol}
 
 
 def rosenbrock(tensor):
@@ -593,7 +584,10 @@ class TestOptimRenewed(TestCase):
                             scheduler.step(rosenbrock(params_c[0]))
                         else:
                             scheduler.step()
-                    self.assertEqual(params, params_c, **SPARSE_ROSENBROCK_TOLERANCES)
+                    # The sparse run splits each gradient component g into two
+                    # entries at the same index. Summing g / 4 and g - g / 4
+                    # can round differently from using g directly in the dense run.
+                    self.assertEqual(params, params_c, atol=5e-6, rtol=5e-6)
 
             if not kwargs.get("maximize", False):
                 self.assertLessEqual(
@@ -1076,7 +1070,10 @@ class TestOptimRenewed(TestCase):
 
             og_state, new_state = state
             for og_p, new_p in zip(updated_params[0], updated_params[1]):
-                tolerances = _optimizer_step_tolerances(new_p.dtype)
+                # An optimizer step combines multiple operations. Scale the
+                # single-op defaults for both the parameter and its state.
+                rtol, atol = torch.testing._comparison.default_tolerances(new_p.dtype)
+                tolerances = {"rtol": 5 * rtol, "atol": 5 * atol}
                 self.assertEqual(og_p, new_p, **tolerances)
 
                 # check that optimizer states are the same
