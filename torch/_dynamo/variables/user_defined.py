@@ -1647,6 +1647,7 @@ class UserDefinedClassVariable(UserDefinedVariable):
             get_device_context_manager,
         )
         from .tensor import CurrentDeviceVariable
+        from .torch_function import can_dispatch_torch_function, dispatch_torch_function
 
         constant_args = check_constant_args(args, kwargs)
 
@@ -1673,6 +1674,9 @@ class UserDefinedClassVariable(UserDefinedVariable):
             return var
 
         if self.value is torch.device:
+            # The torch.device constructor consults torch function modes.
+            if can_dispatch_torch_function(tx, args, kwargs):
+                return dispatch_torch_function(tx, self, args, kwargs)
             device_arg = None
             if len(args) == 1 and not kwargs:
                 device_arg = args[0]
@@ -1700,14 +1704,9 @@ class UserDefinedClassVariable(UserDefinedVariable):
                             "specialization to apply."
                         ),
                     )
-            # constant fold
-            return VariableTracker.build(
-                tx,
-                self.as_python_constant()(  # type: ignore[operator]
-                    *[x.as_python_constant() for x in args],
-                    **{k: v.as_python_constant() for k, v in kwargs.items()},
-                ),
-            )
+            from .builtin import constant_fold
+
+            return constant_fold(self.value, tx, args, kwargs)
         elif self.value is torch.nn.CrossEntropyLoss:
             return self._call_cross_entropy_loss(tx, args, kwargs)
         elif self.value is contextlib.nullcontext:
