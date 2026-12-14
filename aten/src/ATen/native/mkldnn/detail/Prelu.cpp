@@ -14,7 +14,9 @@ void prelu_forward(
   auto weight_in = weight;
   if (src.ndims() != weight.ndims()) {
     dnnl::memory::dims dim_w(src.ndims(), 1);
-    dim_w[1] = weight.get_dim(0);
+    if (dim_w.size() > 1) {
+      dim_w[1] = weight.get_dim(0);
+    }
     weight_in.reshape(dim_w);
   }
 
@@ -60,7 +62,9 @@ void prelu_backward(
   auto weight_in = weight;
   if (src.ndims() != weight.ndims()) {
     dnnl::memory::dims dim_w(src.ndims(), 1);
-    dim_w[1] = weight.get_dim(0);
+    if (dim_w.size() > 1) {
+      dim_w[1] = weight.get_dim(0);
+    }
     weight_in.reshape(dim_w);
   }
 

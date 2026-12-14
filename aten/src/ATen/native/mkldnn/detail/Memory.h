@@ -239,7 +239,7 @@ class MkldnnMemory : public dnnl::memory {
       dnnl_memory_desc_query(get(), dnnl_query_padded_dims, &c_padded_dims);
       auto dims = with_padding ? c_padded_dims : c_dims;
       return std::accumulate(
-          dims, dims + get_internal_ndims(), 1, std::multiplies<dim_t>());
+          dims, dims + get_internal_ndims(), dim_t{1}, std::multiplies<dim_t>());
     }
 
     inline bool is_plain() const {
@@ -1195,9 +1195,9 @@ class MkldnnMemory : public dnnl::memory {
   bool has_same_volume(const dims& new_dims) const {
     auto old_dims = get_dims();
     auto volume_old = std::accumulate(
-        old_dims.begin(), old_dims.end(), 1, std::multiplies<dim_t>());
+        old_dims.begin(), old_dims.end(), dim_t{1}, std::multiplies<dim_t>());
     auto volume_new = std::accumulate(
-        new_dims.begin(), new_dims.end(), 1, std::multiplies<dim_t>());
+        new_dims.begin(), new_dims.end(), dim_t{1}, std::multiplies<dim_t>());
     return volume_old == volume_new;
   }
 
