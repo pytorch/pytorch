@@ -42,6 +42,7 @@ from ..utils import (
 )
 from .base import Member, Method, readonly_setter, ValueMutationNew, VariableTracker
 from .constant import ConstantVariable
+from .dicts import DictViewSetSlots
 from .hashable import HashableTracker, is_hashable
 from .object_protocol import pyanyset_check, pyset_check, repr_guard
 
@@ -1309,7 +1310,7 @@ class FrozensetVariable(BaseSetVariable):  # noqa: RVT001
         return hash(frozenset(raw_hashes)), is_fake
 
 
-class DictKeySetVariable(BaseSetVariable):
+class DictKeySetVariable(DictViewSetSlots, BaseSetVariable):
     """A ``dict_keys`` view passed into the compiled region.
 
     ``dict_keys`` is a ``collections.abc.Set``, not a ``set``: it has no named
@@ -1355,87 +1356,3 @@ class DictKeySetVariable(BaseSetVariable):
                 return VariableTracker.build(tx, "...")
             items = ", ".join(tracked_repr(tx, k.vt) for k in self.items)
         return VariableTracker.build(tx, f"dict_keys([{items}])")
-
-    def is_hashable(self) -> bool:
-        return False
-
-    def tp_hash_impl(self, tx: "InstructionTranslatorBase") -> tuple[int, bool]:
-        raise_type_error(tx, f"unhashable type: '{self.python_type_name()}'")
-
-    def _dictview_binop(
-        self,
-        tx: "InstructionTranslatorBase",
-        other: VariableTracker,
-        name: str,
-        reverse: bool,
-    ) -> VariableTracker:
-        # dictviews_or/_and/_sub/_xor build a set from the left operand and
-        # update it with the right, so either side may be any iterable and the
-        # result is always a plain set.
-        left, right = (other, self) if reverse else (self, other)
-        return self._as_set_variable(tx, left).call_method(tx, name, [right], {})
-
-    @staticmethod
-    def _as_set_variable(
-        tx: "InstructionTranslatorBase", vt: VariableTracker
-    ) -> "SetVariable":
-        from .dicts import ConstDictVariable
-
-        if isinstance(vt, ConstDictVariable):
-            vt.install_dict_order_guard(tx)
-        if isinstance(vt, (BaseSetVariable, ConstDictVariable)):
-            items: list[Any] = list(vt.items.keys())
-        else:
-            items = unpack_iterable(tx, vt)
-        return SetVariable(items, mutation_type=ValueMutationNew())
-
-    def nb_or_impl(
-        self,
-        tx: "InstructionTranslatorBase",
-        other: VariableTracker,
-        reverse: bool = False,
-    ) -> VariableTracker:
-        return self._dictview_binop(tx, other, "union", reverse)
-
-    def nb_and_impl(
-        self,
-        tx: "InstructionTranslatorBase",
-        other: VariableTracker,
-        reverse: bool = False,
-    ) -> VariableTracker:
-        return self._dictview_binop(tx, other, "intersection", reverse)
-
-    def nb_subtract_impl(
-        self,
-        tx: "InstructionTranslatorBase",
-        other: VariableTracker,
-        reverse: bool = False,
-    ) -> VariableTracker:
-        return self._dictview_binop(tx, other, "difference", reverse)
-
-    def nb_xor_impl(
-        self,
-        tx: "InstructionTranslatorBase",
-        other: VariableTracker,
-        reverse: bool = False,
-    ) -> VariableTracker:
-        return self._dictview_binop(tx, other, "symmetric_difference", reverse)
-
-    def tp_richcompare_impl(
-        self,
-        tx: "InstructionTranslatorBase",
-        other: VariableTracker,
-        op: str,
-    ) -> VariableTracker:
-        """dictview_richcompare, for the operands this VT can read directly.
-
-        Anything else returns NotImplemented so the reflected operation runs,
-        which is what already handles a `DictKeysVariable` on the right.
-        https://github.com/python/cpython/blob/v3.13.0/Objects/dictobject.c#L4623
-        """
-        if not isinstance(other, BaseSetVariable):
-            return ConstantVariable.create(NotImplemented)
-
-        return self._richcompare_items(
-            tx, set(self.items.keys()), set(other.items.keys()), op
-        )
