@@ -5298,7 +5298,7 @@ class XPUPersistentMMTemplateConfigHeuristic(
 class XPUNonPersistentMMTemplateConfigHeuristic(
     XPUDescriptorMMTemplateConfigMixin, XPUConfigHeuristic
 ):
-    """Non-persistent MM template heuristic for XPU (small M); configs are tuned on Xe2 (BMG)."""
+    """Non-persistent MM template heuristic for XPU; configs are tuned on Xe2 (BMG)."""
 
     descriptor_store = True
 

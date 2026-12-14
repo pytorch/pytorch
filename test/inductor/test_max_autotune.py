@@ -987,7 +987,8 @@ class TestMaxAutotune(TestCase):
                     "max_autotune_gemm_backends": "TRITON",
                     "triton.native_matmul": False,
                     "test_configs.autotune_choice_name_regex": "mm_xpu_persistent",
-                    "test_configs.max_mm_configs": 2,
+                    # The first two persistent configs have BLOCK_M <= 32, pruned for M >= 256.
+                    "test_configs.max_mm_configs": 4,
                 }
             ),
         ):
@@ -1088,19 +1089,11 @@ class TestMaxAutotune(TestCase):
         ):
             c_actual, code = run_and_get_code(torch.compile(baddbmm), inp, a, b)
 
-        if template == "bmm_xpu_persistent":
-            FileCheck().check("triton_tem_fused_baddbmm").check(
-                "tl.load_tensor_descriptor"
-            ).check("tma_descriptor0.store([").run(code[0])
-            FileCheck().check_not("tl.store(out_ptr").run(code[0])
-            FileCheck().check_not("acc = acc.to(").run(code[0])
-        else:
-            # Non-persistent baddbmm uses pointer stores (no TMA_STORE pre-cast);
-            # the `cancel` case below checks numeric precision end-to-end.
-            FileCheck().check("triton_tem_fused_baddbmm").check(
-                "tl.load_tensor_descriptor"
-            ).check("tl.store(out_ptr").run(code[0])
-            FileCheck().check_not("tma_descriptor0.store([").run(code[0])
+        FileCheck().check("triton_tem_fused_baddbmm").check(
+            "tl.load_tensor_descriptor"
+        ).check("tma_descriptor0.store([").run(code[0])
+        FileCheck().check_not("tl.store(out_ptr").run(code[0])
+        FileCheck().check_not("acc = acc.to(").run(code[0])
         torch.testing.assert_close(c_actual, baddbmm(inp, a, b), atol=1e-2, rtol=1e-2)
 
     @unittest.skipIf(GPU_TYPE != "xpu", "XPU mm templates")
