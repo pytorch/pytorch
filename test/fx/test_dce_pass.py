@@ -6,7 +6,9 @@ import torch
 import torch.fx
 from torch.testing._internal.common_utils import (
     HardwareClassification,
+    instantiate_parametrized_tests,
     IS_MACOS,
+    parametrize,
     raise_on_run_directly,
     TestCase,
 )
@@ -334,6 +336,41 @@ class TestDCE(TestCase):
         # %add_out node should not be removed because it has side effects.
         self._run_dce_and_test(TestModule(), expect_dce_changes=False, custom=True)
 
+    @parametrize("depth", [1, 2])
+    @parametrize("custom", [False, True])
+    def test_impure_custom_subgraphs(self, depth, custom):
+        graph = torch.fx.Graph()
+        x = graph.placeholder("x")
+        dependency = graph.call_function(torch.neg, (x,))
+        protected = graph.call_function(torch.ops.aten.add, (dependency, dependency))
+        dead = graph.call_function(torch.mul, (x, 2))
+        graph.output(x)
+        child = torch.fx.GraphModule(torch.nn.Module(), graph)
+
+        gm = child
+        for _ in range(depth):
+            parent_graph = torch.fx.Graph()
+            child_attr = parent_graph.get_attr("child")
+            parent_graph.output(child_attr)
+            gm = torch.fx.GraphModule({"child": gm}, parent_graph)
+
+        is_impure_node = self._custom_is_impure_node if custom else None
+        self.assertTrue(gm.graph.eliminate_dead_code(is_impure_node=is_impure_node))
+        self.assertNotIn(dead, child.graph.nodes)
+        if custom:
+            self.assertIn(protected, child.graph.nodes)
+            self.assertIn(dependency, child.graph.nodes)
+        else:
+            self.assertNotIn(protected, child.graph.nodes)
+            self.assertNotIn(dependency, child.graph.nodes)
+        self.assertFalse(gm.graph.eliminate_dead_code(is_impure_node=is_impure_node))
+
+        result = gm
+        for _ in range(depth):
+            result = result()
+        self.assertIs(result, child)
+        self.assertEqual(result(torch.ones(2)), torch.ones(2))
+
     @unittest.skipIf(IS_MACOS, "Not working on macos")
     def test_keep_collectives(self):
         """
@@ -462,6 +499,9 @@ class TestDCE(TestCase):
         finally:
             _side_effectful_functions.discard(torch.ops.dce_test.packet_only_op)
             del lib
+
+
+instantiate_parametrized_tests(TestDCE)
 
 
 if __name__ == "__main__":

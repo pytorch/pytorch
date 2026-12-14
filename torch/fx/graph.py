@@ -2778,7 +2778,9 @@ class Graph:
                 if child_name in subgraph_names and isinstance(
                     child_module, torch.fx.GraphModule
                 ):
-                    changed |= child_module.graph.eliminate_dead_code()
+                    changed |= child_module.graph.eliminate_dead_code(
+                        is_impure_node=is_impure_node
+                    )
                     child_module.recompile()
 
         return changed
