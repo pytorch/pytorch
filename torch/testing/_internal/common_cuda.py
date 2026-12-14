@@ -10,7 +10,7 @@ from typing import Any
 import torch
 import torch.cuda
 from torch.testing._internal.common_utils import (
-    _get_legacy_float32_matmul_precision, _set_legacy_float32_matmul_precision, LazyVal, TEST_NUMBA, TEST_WITH_ROCM,
+    _restore_fp32_precision, _snapshot_fp32_precision, LazyVal, TEST_NUMBA, TEST_WITH_ROCM,
     TEST_CUDA, IS_WINDOWS, IS_MACOS, TEST_XPU, TEST_MTIA)
 from torch.testing._internal.common_xpu import PLATFORM_SUPPORTS_FLASH_ATTENTION_XPU
 from torch.utils._import_utils import _check_module_exists
@@ -127,15 +127,26 @@ def _cuda_graph_tools_id_available():
 
 TEST_CUDA_GRAPH_TOOLS_ID = LazyVal(_cuda_graph_tools_id_available)
 
-SM53OrLater = LazyVal(lambda: torch.cuda.is_available() and torch.cuda.get_device_capability() >= (5, 3))
-SM60OrLater = LazyVal(lambda: torch.cuda.is_available() and torch.cuda.get_device_capability() >= (6, 0))
-SM70OrLater = LazyVal(lambda: torch.cuda.is_available() and torch.cuda.get_device_capability() >= (7, 0))
-SM75OrLater = LazyVal(lambda: torch.cuda.is_available() and torch.cuda.get_device_capability() >= (7, 5))
-SM80OrLater = LazyVal(lambda: torch.cuda.is_available() and torch.cuda.get_device_capability() >= (8, 0))
-SM89OrLater = LazyVal(lambda: torch.cuda.is_available() and torch.cuda.get_device_capability() >= (8, 9))
-SM90OrLater = LazyVal(lambda: torch.cuda.is_available() and torch.cuda.get_device_capability() >= (9, 0))
-SM100OrLater = LazyVal(lambda: torch.cuda.is_available() and torch.cuda.get_device_capability() >= (10, 0))
-SM120OrLater = LazyVal(lambda: torch.cuda.is_available() and torch.cuda.get_device_capability() >= (12, 0))
+# NVIDIA SM only. On ROCm, get_device_capability() is a gfx version, not an SM
+# number (gfx90a -> (9, 0), gfx1100 -> (11, 0), gfx1201 -> (12, 0)).
+def _sm_or_later(major: int, minor: int) -> bool:
+    return (
+        torch.version.hip is None
+        and torch.cuda.is_available()
+        and torch.cuda.get_device_capability() >= (major, minor)
+    )
+
+SM53OrLater = LazyVal(lambda: _sm_or_later(5, 3))
+SM60OrLater = LazyVal(lambda: _sm_or_later(6, 0))
+SM70OrLater = LazyVal(lambda: _sm_or_later(7, 0))
+SM75OrLater = LazyVal(lambda: _sm_or_later(7, 5))
+SM80OrLater = LazyVal(lambda: _sm_or_later(8, 0))
+SM89OrLater = LazyVal(lambda: _sm_or_later(8, 9))
+SM90OrLater = LazyVal(lambda: _sm_or_later(9, 0))
+SM100OrLater = LazyVal(lambda: _sm_or_later(10, 0))
+SM120OrLater = LazyVal(lambda: _sm_or_later(12, 0))
+# On ROCm the device capability is the gfx version, e.g. (9, 4) for gfx942.
+GFX12OrLater = LazyVal(lambda: TEST_WITH_ROCM and torch.cuda.is_available() and torch.cuda.get_device_capability() >= (12, 0))
 BF16X9_API_SUPPORTED = LazyVal(
     lambda: TEST_CUDA
     and not TEST_WITH_ROCM
@@ -194,24 +205,48 @@ def blas_library_context(backend):
     finally:
         torch.backends.cuda.preferred_blas_library(prev_backend)
 
+# Same rule as CUDAHooks::isGPUArch: an unanchored substring match on
+# gcnArchName. The match stops when the next character is '-'. A ':'
+# feature suffix still belongs to the matched target, so "gfx1250"
+# matches "gfx1250:xnack-" and not "gfx1250-strict". Family prefixes
+# such as "gfx94" still match. evaluate_gfx_arch_within matches the
+# offload target exactly after splitting on ':', so "gfx94" does not
+# match "gfx942" there.
+def gcn_arch_matches(gcn_name, arch):
+    start = 0
+    while True:
+        found = gcn_name.find(arch, start)
+        if found < 0:
+            return False
+        end = found + len(arch)
+        if end >= len(gcn_name) or gcn_name[end] != "-":
+            return True
+        start = found + 1
+
+
 def evaluate_gfx_arch_within(arch_list):
     if not torch.cuda.is_available():
         return False
     gcn_arch_name = torch.cuda.get_device_properties('cuda').gcnArchName
     effective_arch = os.environ.get('PYTORCH_DEBUG_FLASH_ATTENTION_GCN_ARCH_OVERRIDE', gcn_arch_name)
-    # gcnArchName can be complicated strings like gfx90a:sramecc+:xnack-
-    # Hence the matching should be done reversely
-    return any(arch in effective_arch for arch in arch_list)
+    # gcnArchName is "<offload-target>:<features>", for example
+    # gfx90a:sramecc+:xnack-. Match the offload target exactly.
+    # "gfx1250" does not match gfx1250-strict, and a family prefix such
+    # as "gfx94" does not match gfx942.
+    target = effective_arch.split(":", 1)[0]
+    return target in arch_list
 
 # Per-generation gfx targets, ordered oldest -> newest. Each "OrLater" helper
 # below unions its own generation with every newer one, so the predicates are
 # nested by construction: CDNA5OrLater => CDNA3OrLater => CDNA2OrLater.
 _CDNA2_ARCHS = ["gfx90a"]
 _CDNA3_ARCHS = ["gfx942", "gfx950"]
-# GFX1250 (CDNA 5)
-_CDNA5_ARCHS = ["gfx1250"]
+# GFX1250 / gfx1250-strict (CDNA 5)
+_CDNA5_ARCHS = ["gfx1250", "gfx1250-strict"]
 # GFX11 (RDNA 3 and RDNA 3.5)
 _RDNA3_ARCHS = ["gfx1100", "gfx1101", "gfx1102", "gfx1103", "gfx1150", "gfx1151", "gfx1152", "gfx1153"]
+# GFX11.7 uses the GFX12-style 128-bit WMMA interface.
+_GFX117X_ARCHS = ["gfx1170", "gfx1171"]
 # GFX12 (RDNA 4)
 _RDNA4_ARCHS = ["gfx1200", "gfx1201"]
 
@@ -225,24 +260,23 @@ def CDNA2OrLater():
     return evaluate_gfx_arch_within(_CDNA2_ARCHS + _CDNA3_ARCHS + _CDNA5_ARCHS)
 
 def RDNA3OrLater():
-    return evaluate_gfx_arch_within(_RDNA3_ARCHS + _RDNA4_ARCHS)
+    return evaluate_gfx_arch_within(_RDNA3_ARCHS + _GFX117X_ARCHS + _RDNA4_ARCHS)
 
 # Archs that take the opportunistic_fastAtomicAdd path (packed 2x16 atomics + DPP
 # lane coalescing) in ScatterGatherKernel.cu. Keep in sync with that kernel's arch
-# gate; this is intentionally not CDNA3OrLater (gfx1250 uses plain fastAtomicAdd).
+# gate; this is intentionally not CDNA3OrLater (gfx1250/gfx1250-strict use
+# plain fastAtomicAdd).
 def gfx_arch_supports_opportunistic_fastatomics():
     return evaluate_gfx_arch_within(["gfx942", "gfx950"])
 
 def evaluate_platform_supports_flash_attention():
     if TEST_WITH_ROCM:
-        # NOTE: gfx1250 is omitted until flash-attention artifacts ship for it.
-        # The AOTriton path needs the gfx1250 GPU image from AOTriton 0.12.1b,
-        # which is wired up by PR #188242 (which also adds gfx1250 to this list);
-        # this gate-only PR leaves it out so the two changes do not conflict
-        # (see cmake/External/aotriton.cmake). The CK FAv3/AITER codegen is
-        # separately not yet wired for gfx1250
+        # gfx1250-strict uses the AOTriton gfx1250 image.
+        # The arch match is exact, so list strict itself; "gfx1250" does
+        # not cover it.
+        # The CK FAv3/AITER codegen is not wired for gfx1250
         # (see aten/src/ATen/native/transformers/hip/flash_attn/ck/fav_v3/CMakeLists.txt).
-        arch_list = ["gfx90a", "gfx942", "gfx1100", "gfx1201", "gfx950"]
+        arch_list = ["gfx90a", "gfx942", "gfx1100", "gfx1201", "gfx950", "gfx1250", "gfx1250-strict"]
         if os.environ.get("TORCH_ROCM_AOTRITON_ENABLE_EXPERIMENTAL", "0") != "0":
             arch_list += ["gfx1101", "gfx1102", "gfx1150", "gfx1151", "gfx1200"]
         return evaluate_gfx_arch_within(arch_list)
@@ -274,19 +308,22 @@ def evaluate_platform_sdpa_supports_hdim512():
 
 def evaluate_platform_supports_efficient_attention():
     if TEST_WITH_ROCM:
-        # NOTE: gfx1250 is omitted until mem-efficient-attention artifacts ship
-        # for it. The AOTriton gfx1250 image (from AOTriton 0.12.1b) is wired up
-        # by PR #188242, which also adds gfx1250 here; this gate-only PR leaves
-        # it out to avoid conflicting with that change. The CK FAv3/AITER codegen
-        # is separately not yet wired for gfx1250.
-        arch_list = ["gfx90a", "gfx942", "gfx1100", "gfx1201", "gfx950"]
+        # gfx1250-strict uses the AOTriton gfx1250 image.
+        # The arch match is exact, so list strict itself; "gfx1250" does
+        # not cover it.
+        # The CK FAv3/AITER codegen is not wired for gfx1250
+        # (see aten/src/ATen/native/transformers/hip/flash_attn/ck/fav_v3/CMakeLists.txt).
+        arch_list = ["gfx90a", "gfx942", "gfx1100", "gfx1201", "gfx950", "gfx1250", "gfx1250-strict"]
         if os.environ.get("TORCH_ROCM_AOTRITON_ENABLE_EXPERIMENTAL", "0") != "0":
             arch_list += ["gfx1101", "gfx1102", "gfx1150", "gfx1151", "gfx1200"]
         return evaluate_gfx_arch_within(arch_list)
     if TEST_CUDA:
         return True
     if TEST_XPU:
-        return True
+        # XPU's EFFICIENT_ATTENTION resolves to the math fallback in
+        # select_sdp_backend_xpu, not a fused kernel (intel/torch-xpu-ops#6282
+        # tracks a real implementation).
+        return False
     if TEST_MTIA:
         return True
     return False
@@ -295,9 +332,9 @@ def evaluate_platform_supports_cudnn_attention():
     return (not TEST_WITH_ROCM) and SM80OrLater and (TEST_CUDNN_VERSION >= 90000)
 
 def evaluate_platform_supports_green_context():
-    from torch.cuda.green_contexts import _ensure_supported
+    from torch.cuda._utils import _ensure_green_context_supported
     try:
-        _ensure_supported()
+        _ensure_green_context_supported()
         return True
     except RuntimeError:
         return False
@@ -340,17 +377,45 @@ def evaluate_platform_supports_half_atomics():
     return True
 
 
+def _cuda_sm_or_any_rocm(sm_gate):
+    if torch.version.cuda:
+        return bool(sm_gate)
+    return bool(torch.version.hip) and TEST_CUDA
+
+
+def evaluate_platform_supports_async_input_mm():
+    if torch.version.cuda:
+        return SM90OrLater
+    return evaluate_gfx_arch_within(["gfx942", "gfx950"])
+
+
 PLATFORM_SUPPORTS_BF16: bool = LazyVal(lambda: evaluate_platform_supports_bf16())
 PLATFORM_SUPPORTS_BF16_ATOMICS: bool = LazyVal(lambda: evaluate_platform_supports_bf16_atomics())
 PLATFORM_SUPPORTS_HALF_ATOMICS: bool = LazyVal(lambda: evaluate_platform_supports_half_atomics())
+# cuBLAS/cuSPARSE reduced-precision (fp16/bf16) GEMM and SDDMM
+PLATFORM_SUPPORTS_REDUCED_PRECISION_BLAS: bool = LazyVal(lambda: _cuda_sm_or_any_rocm(SM53OrLater))
+# A kernel spinning on a host-written flag with a system-scope relaxed load
+PLATFORM_SUPPORTS_SYSTEM_SCOPE_SPIN_WAIT: bool = LazyVal(lambda: _cuda_sm_or_any_rocm(SM70OrLater))
+# A GPU that Triton can target; says nothing about whether Triton is installed
+PLATFORM_SUPPORTS_TRITON: bool = LazyVal(lambda: _cuda_sm_or_any_rocm(SM70OrLater))
+PLATFORM_SUPPORTS_INT_MM: bool = LazyVal(lambda: _cuda_sm_or_any_rocm(SM80OrLater))
+# Inductor GPU codegen (torch.compile, aoti_eager) in tests with an SM80 floor on CUDA
+PLATFORM_SUPPORTS_INDUCTOR_GPU_CODEGEN: bool = LazyVal(lambda: _cuda_sm_or_any_rocm(SM80OrLater))
+# Inductor bf16 index_put(accumulate=True): tl.atomic_add on SM90, a fallback on ROCm
+PLATFORM_SUPPORTS_INDUCTOR_BF16_ATOMIC_ADD: bool = LazyVal(lambda: _cuda_sm_or_any_rocm(SM90OrLater))
+# grouped_mm and foreach.mm tests: the grouped GEMM kernels need SM90 on CUDA
+PLATFORM_SUPPORTS_GROUPED_GEMM: bool = LazyVal(lambda: _cuda_sm_or_any_rocm(SM90OrLater))
+# FSDP comm over symmetric memory; ROCm archs are narrowed by PLATFORM_SUPPORTS_SYMM_MEM
+PLATFORM_SUPPORTS_FSDP_SYMM_MEM: bool = LazyVal(lambda: _cuda_sm_or_any_rocm(SM90OrLater))
+PLATFORM_SUPPORTS_ASYNC_INPUT_MM: bool = LazyVal(lambda: evaluate_platform_supports_async_input_mm())
 
 PLATFORM_SUPPORTS_GREEN_CONTEXT: bool = LazyVal(lambda: evaluate_platform_supports_green_context())
 
 def evaluate_platform_supports_workqueue_config():
-    from torch.cuda.green_contexts import _ensure_supported, _ensure_workqueue_supported
+    from torch.cuda._utils import _ensure_green_context_supported, _ensure_resource_partitioning_supported
     try:
-        _ensure_supported()
-        _ensure_workqueue_supported()
+        _ensure_green_context_supported()
+        _ensure_resource_partitioning_supported()
         return True
     except RuntimeError:
         return False
@@ -367,13 +432,11 @@ def evaluate_platform_supports_fp8():
                 # gfx120 and gfx95 only support OCP, so gate them on 6.5.
                 archs.extend(['gfx95', 'gfx120'])
             if ROCM_VERSION >= (7, 14):
-                archs.append('gfx1250')
+                archs.extend(['gfx1250', 'gfx1250-strict'])
             if ROCM_VERSION >= (10, 3):
                 archs.extend(["gfx1170", "gfx1171"])
-            for arch in archs:
-                if arch in torch.cuda.get_device_properties(0).gcnArchName:
-                    return True
-            return False
+            gcn_name = torch.cuda.get_device_properties(0).gcnArchName
+            return any(gcn_arch_matches(gcn_name, arch) for arch in archs)
         else:
             return SM90OrLater or torch.cuda.get_device_capability() == (8, 9)
     if torch.xpu.is_available():
@@ -386,14 +449,17 @@ def evaluate_platform_supports_fp8_grouped_gemm():
         if torch.version.hip:
             if "USE_MSLK" not in torch.__config__.show():
                 return False
-            # gfx1250 omitted: MSLK only builds gfx942/gfx950 kernels (see the arch
-            # filter in aten/src/ATen/CMakeLists.txt). Add gfx1250 here once MSLK does.
+            # gfx1250/gfx1250-strict omitted: MSLK only builds gfx942/gfx950
+            # kernels (see aten/src/ATen/CMakeLists.txt). Add them once MSLK does.
             archs = ['gfx942', 'gfx950']
-            for arch in archs:
-                if arch in torch.cuda.get_device_properties(0).gcnArchName:
-                    return True
+            gcn_name = torch.cuda.get_device_properties(0).gcnArchName
+            return any(gcn_arch_matches(gcn_name, arch) for arch in archs)
         else:
             return SM90OrLater and not SM100OrLater
+    if torch.xpu.is_available():
+        return True
+    if torch.backends.mps.is_available():
+        return True
     return False
 
 def evaluate_platform_supports_mx_gemm():
@@ -401,17 +467,45 @@ def evaluate_platform_supports_mx_gemm():
         if torch.version.hip:
             if ROCM_VERSION >= (7, 0):
                 gcn_name = torch.cuda.get_device_properties(0).gcnArchName
-                return 'gfx950' in gcn_name or ('gfx1250' in gcn_name and ROCM_VERSION >= (7, 14))
+                if gcn_arch_matches(gcn_name, 'gfx950'):
+                    return True
+                # gcn_arch_matches("gfx1250") stops at '-', so name strict too.
+                return ROCM_VERSION >= (7, 14) and any(
+                    gcn_arch_matches(gcn_name, arch) for arch in _CDNA5_ARCHS
+                )
         else:
             return SM100OrLater
     if torch.xpu.is_available():
         return True
+    # MXFP8 and NVFP4 on MPS; MXFP4 is not implemented there
+    if torch.backends.mps.is_available():
+        return True
+    return False
+
+def evaluate_platform_supports_mxfp8_cast():
+    if torch.cuda.is_available():
+        if torch.version.hip:
+            # TODO(future PR): add ROCm support for hardware natively supporting
+            # mxfp8 gemm. While technically the casts can be added on any
+            # hardware with emulation, we have no plans to do so.
+            return False
+        else:
+            # On NVIDIA, we have implementations for CUDA capability 10.0+
+            return SM100OrLater
+    # TODO(future PR): XPU, only on hardware which natively supports mxfp8
+    # gemm. While technically the casts can be added on any hardware
+    # with emulation, we have no plans to do so.
     return False
 
 def evaluate_platform_supports_mxfp8_grouped_gemm():
     if torch.cuda.is_available() and not torch.version.hip:
         built_with_mslk = "USE_MSLK" in torch.__config__.show()
         return built_with_mslk and IS_SM100
+    if torch.xpu.is_available():
+        return True
+    # MXFP8 and NVFP4 for 2d x 3d and 2d x 2d inputs on MPS
+    if torch.backends.mps.is_available():
+        return True
     return False
 
 def hipsparselt_supported_archs():
@@ -419,13 +513,31 @@ def hipsparselt_supported_archs():
     # aten/src/ATen/native/sparse/cuda/cuSPARSELtOps.cpp. Gating on a wider set
     # than the runtime supports turns a skip into a hard TORCH_CHECK failure.
     if ROCM_VERSION >= (7, 14):
-        return ['gfx942', 'gfx950', 'gfx1250']
+        return ['gfx942', 'gfx950', 'gfx1250', 'gfx1250-strict']
     elif ROCM_VERSION >= (7, 12):
         return ['gfx942', 'gfx950']
     return []
 
 def evaluate_platform_supports_hipsparselt():
     return bool(torch.version.hip) and evaluate_gfx_arch_within(hipsparselt_supported_archs())
+
+def evaluate_platform_supports_cublaslt_grouped_gemm(min_cuda_version=(13, 3)):
+    return (
+        TEST_CUDA
+        and not TEST_WITH_ROCM
+        and SM90OrLater
+        and not SM120OrLater
+        and _get_torch_cuda_version() >= min_cuda_version
+    )
+
+def evaluate_platform_supports_cublaslt_mnk4():
+    return (
+        TEST_CUDA
+        and not TEST_WITH_ROCM
+        and torch.cuda.get_device_capability()[0] in (10, 11)
+        and _get_torch_cuda_version() >= (13, 4)
+        and int(dict(torch.cuda.tunable.get_validators())["CUBLASLT_VERSION"]) >= 130801
+    )
 
 def evaluate_platform_supports_fp8_sparse():
     if torch.cuda.is_available():
@@ -440,10 +552,17 @@ def evaluate_platform_supports_fp8_sparse():
     return False
 
 PLATFORM_SUPPORTS_MX_GEMM: bool = LazyVal(lambda: evaluate_platform_supports_mx_gemm())
+PLATFORM_SUPPORTS_MXFP8_CAST: bool = LazyVal(lambda: evaluate_platform_supports_mxfp8_cast())
 PLATFORM_SUPPORTS_FP8: bool = LazyVal(lambda: evaluate_platform_supports_fp8())
 PLATFORM_SUPPORTS_FP8_SPARSE: bool = LazyVal(lambda: evaluate_platform_supports_fp8_sparse())
 PLATFORM_SUPPORTS_FP8_GROUPED_GEMM: bool = LazyVal(lambda: evaluate_platform_supports_fp8_grouped_gemm())
 PLATFORM_SUPPORTS_MXFP8_GROUPED_GEMM: bool = LazyVal(lambda: evaluate_platform_supports_mxfp8_grouped_gemm())
+PLATFORM_SUPPORTS_CUBLASLT_GROUPED_GEMM: bool = LazyVal(lambda: evaluate_platform_supports_cublaslt_grouped_gemm())
+PLATFORM_SUPPORTS_CUBLASLT_FP8_GROUPED_GEMM: bool = LazyVal(lambda: evaluate_platform_supports_cublaslt_grouped_gemm((13, 4)))
+PLATFORM_SUPPORTS_CUBLASLT_FP32_BLOCK_GROUPED_GEMM: bool = LazyVal(
+    lambda: bool(PLATFORM_SUPPORTS_CUBLASLT_FP8_GROUPED_GEMM and IS_SM90)
+)
+PLATFORM_SUPPORTS_CUBLASLT_MNK4: bool = LazyVal(lambda: evaluate_platform_supports_cublaslt_mnk4())
 
 if TEST_NUMBA:
     try:
@@ -455,23 +574,6 @@ if TEST_NUMBA:
 else:
     TEST_NUMBA_CUDA = False
 
-# Used below in `initialize_cuda_context_rng` to ensure that CUDA context and
-# RNG have been initialized.
-__cuda_ctx_rng_initialized = False
-
-
-# after this call, CUDA context and RNG must have been initialized on each GPU
-def initialize_cuda_context_rng():
-    global __cuda_ctx_rng_initialized
-    if not TEST_CUDA:
-        raise AssertionError('CUDA must be available when calling initialize_cuda_context_rng')
-    if not __cuda_ctx_rng_initialized:
-        # initialize cuda context and rng for memory tests
-        for i in range(torch.cuda.device_count()):
-            torch.randn(1, device=f"cuda:{i}")
-        __cuda_ctx_rng_initialized = True
-
-
 _tf32_off_lock = threading.Lock()
 _tf32_off_depth = 0
 _tf32_off_saved_precision = None
@@ -479,24 +581,14 @@ _tf32_off_cudnn_ctx = None
 
 
 # The allow_tf32 setter writes both the legacy Float32MatmulPrecision enum and
-# the backend-specific fp32_precision values. Restoring only one of them leaves
-# the two disagreeing, and every later read of allow_tf32 in the process then
-# raises "mix of the legacy and new APIs".
+# the backend-specific fp32_precision values, so all three are saved and
+# restored together, as stored rather than resolved.
 def _save_matmul_precision():
-    return (_get_legacy_float32_matmul_precision(),
-            torch.backends.cuda.matmul.fp32_precision,
-            torch.backends.mkldnn.matmul.fp32_precision)
+    return _snapshot_fp32_precision("float32_matmul_precision", "cuda.matmul", "mkldnn.matmul")
 
 
 def _restore_matmul_precision(saved):
-    legacy, cuda_precision, mkldnn_precision = saved
-    # set_float32_matmul_precision overwrites both backend-specific values, so
-    # it goes first. Restoring those as fp32_precision strings rather than as
-    # allow_tf32 booleans also preserves the "none" default, which allow_tf32
-    # cannot express (it yields "ieee", which the leak detector flags on ROCm).
-    _set_legacy_float32_matmul_precision(legacy)
-    torch.backends.cuda.matmul.fp32_precision = cuda_precision
-    torch.backends.mkldnn.matmul.fp32_precision = mkldnn_precision
+    _restore_fp32_precision(saved)
 
 
 @contextlib.contextmanager
@@ -626,6 +718,7 @@ def with_tf32_off(f):
         with tf32_off():
             return f(*args, **kwargs)
 
+    wrapped._preserves_device_arguments = wrapped
     return wrapped
 
 def _get_magma_version():
@@ -649,11 +742,39 @@ def _get_torch_rocm_version():
     return tuple(int(x) for x in rocm_version.split("."))
 
 def rocm_mx_swizzle(mat_dtype):
-    """Whether this device takes MX block scales for `mat_dtype` in the swizzled layout."""
-    if not torch.version.hip or not evaluate_gfx_arch_within(["gfx950"]):
+    """Whether this device takes MX block scales for `mat_dtype` pre-swizzled.
+
+    gfx950 requests SWIZZLE_32_8, a 32x8 tile. gfx1250 requests SWIZZLE_128.
+    `mx_scale_swizzle` builds the matching bytes.
+    """
+    if not torch.version.hip:
         return False
-    min_version = (7, 13) if mat_dtype == torch.float4_e2m1fn_x2 else (7, 14)
-    return _get_torch_rocm_version() >= min_version
+    version = _get_torch_rocm_version()
+    if evaluate_gfx_arch_within(["gfx950"]):
+        min_version = (7, 13) if mat_dtype == torch.float4_e2m1fn_x2 else (7, 14)
+        return version >= min_version
+    if evaluate_gfx_arch_within(["gfx1250", "gfx1250-strict"]):
+        return version >= (7, 14)
+    return False
+
+
+def mx_scale_swizzle(scale, mat_dtype, block_size=32):
+    """Flatten block scales into the layout this device's scaled_mm expects.
+
+    gfx950 uses a 32x8 tile. gfx1250 uses its own order. block_size is 32 for
+    MX and 16 for NVFP4. Other ROCm archs and XPU are returned unchanged.
+    """
+    from torch.testing._internal.common_quantized import to_blocked, to_mx_swizzled_gfx1250
+
+    if torch.version.hip:
+        if not rocm_mx_swizzle(mat_dtype):
+            return scale
+        if evaluate_gfx_arch_within(["gfx1250", "gfx1250-strict"]):
+            return to_mx_swizzled_gfx1250(scale, block_size)
+        return to_blocked(scale, swizzle_32_8=True)
+    if scale.device.type == "xpu":
+        return scale
+    return to_blocked(scale)
 
 def _get_torch_hipblaslt_version():
     if not TEST_WITH_ROCM:
@@ -728,17 +849,9 @@ def xfailIfSM89PreCUDA13(func):
     return func
 
 def xfailIfSM100OrLater(func):
-    # SMxxx LazyVals are derived from torch.cuda.get_device_capability(), which
-    # on ROCm reports the gfx-arch major version (e.g. (11, 0) for gfx1100). That
-    # makes SM100OrLater spuriously true on AMD gfx10/11/12, so guard with
-    # TEST_WITH_ROCM to keep the xfail NVIDIA-only.
-    if TEST_WITH_ROCM:
-        return func
     return func if not SM100OrLater else unittest.expectedFailure(func)
 
 def xfailIfSM120OrLater(func):
-    if TEST_WITH_ROCM:
-        return func
     return func if not SM120OrLater else unittest.expectedFailure(func)
 
 def xfailIfSM12X(func):

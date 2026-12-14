@@ -27,6 +27,7 @@ import random
 import re
 import sys
 import types
+import typing
 import weakref
 from collections.abc import Callable, Sequence
 from random import Random
@@ -52,12 +53,13 @@ from ..exc import (
     raise_value_error,
     unimplemented,
 )
-from ..guards import GuardBuilder, install_guard
+from ..guards import _has_tangent, GuardBuilder, install_guard
 from ..mutation_guard import unpatched_nn_module_init
 from ..source import (
     AttrSource,
     GenericAttrSource,
     GetItemSource,
+    GlobalStateSource,
     TypeMROSource,
     TypeSource,
     WeakRefCallSource,
@@ -189,7 +191,7 @@ class SuperVariable(VariableTracker):
             # objvar itself is a type (e.g. `super(Base, cls)` or
             # `super(Base, list)`); as_python_constant() works uniformly here
             # since objvar must be a type-representing VariableTracker
-            # (UserDefinedClassVariable, BaseBuiltinVariable, ...), unlike
+            # (UserDefinedClassVariable, TypeVariable, ...), unlike
             # `.value` which only some of those define.
             type_to_use = self.objvar.as_python_constant()
             type_to_use_source = self.objvar.source
@@ -410,8 +412,10 @@ class SuperVariable(VariableTracker):
         elif is_standard_setattr(inner_fn) and isinstance(
             self.objvar, UserDefinedObjectVariable
         ):
-            # type: ignore[arg-type]
-            return self.objvar.method_setattr_standard(tx, *args, **kwargs)
+            from .object_protocol import object_generic_setattr
+
+            no_keywords(tx, "wrapper __setattr__", kwargs)
+            return object_generic_setattr(tx, self.objvar, *args)
         elif inner_fn is object.__delattr__:
             attr = args[0]
             try:
@@ -731,6 +735,39 @@ def produce_trampoline_autograd_apply(fn_cls: Any) -> Callable[..., Any]:
     return trampoline_autograd_apply
 
 
+def _forward_ad_active(tx: "InstructionTranslatorBase", value: Any) -> bool:
+    """Whether a forward-AD tangent can reach an `apply` on `value`.
+
+    A dual made inside the frame (`dual_level()`, `enter_dual_level()`,
+    `torch.func.jvp`) shows on the fake value. The global `_current_level` is no
+    use for that: Dynamo inlines `enter_dual_level()`, so the global stays -1
+    while tracing, and a live level says nothing about whether this input
+    carries a tangent. Level 0 is the only one there can be, since forward AD
+    does not support nesting.
+
+    A dual graph input breaks when it is wrapped only if no functorch transform
+    is active. Under one, as in jvp(vmap(compile(f))), its fake value drops the
+    tangent, so when a dual level was live at frame entry, check the real value
+    of every graph input, since any of them may flow into `apply`.
+    """
+    has_dual = False
+
+    def visit(vt: VariableTracker) -> None:
+        nonlocal has_dual
+        if vt.is_tensor() and not has_dual:
+            has_dual = _has_tangent(vt.as_proxy().node.meta.get("example_value"))
+
+    VariableTracker.visit(visit, value)
+    if has_dual or tx.output.dual_level < 0:
+        return has_dual
+    for var in tx.output.input_source_to_var.values():
+        if var.is_tensor():
+            grapharg = var.as_proxy().node.meta.get("grapharg")
+            if grapharg is not None and _has_tangent(grapharg.example):
+                return True
+    return False
+
+
 class AutogradFunctionVariable(VariableTracker):
     """represents a torch.autograd.Function subclass or constructed instance"""
 
@@ -833,6 +870,33 @@ class AutogradFunctionVariable(VariableTracker):
                 )
         return result
 
+    _inherited_setup_context_guard = staticmethod(
+        functools.partial(
+            GuardBuilder.ID_MATCH,
+            recompile_hint=(
+                "This torch.autograd.Function.apply call uses the inherited "
+                "setup_context, so forward receives ctx (a "
+                "torch.autograd.function.FunctionCtx). Dynamo guards the exact "
+                "setup_context method because a custom method would change how "
+                "forward is called. This check also runs under torch.no_grad()."
+            ),
+        ),
+    )
+    _overridden_setup_context_guard = staticmethod(
+        functools.partial(
+            GuardBuilder.ID_MATCH,
+            recompile_hint=(
+                "This torch.autograd.Function.apply call uses a custom "
+                "setup_context, so forward receives no ctx. When this call tracks "
+                "gradients, setup_context prepares ctx (a "
+                "torch.autograd.function.FunctionCtx) for backward. Dynamo guards "
+                "the exact setup_context function because replacing it could "
+                "change the forward or backward path. This check also runs under "
+                "torch.no_grad(), even if the replacement is another custom method."
+            ),
+        ),
+    )
+
     def call_apply(
         self,
         tx: "InstructionTranslatorBase",
@@ -848,13 +912,17 @@ class AutogradFunctionVariable(VariableTracker):
             if self.fn_cls_source is not None
             else None
         )
+        setup_context = self.fn_cls.setup_context
+        is_setup_ctx_defined = setup_context is not _SingleLevelFunction.setup_context
         if setup_ctx_src is not None:
             # Function.apply changes calling conventions based on whether
             # setup_context is the exact inherited implementation.
-            install_guard(setup_ctx_src.make_guard(GuardBuilder.ID_MATCH))
-
-        setup_context = self.fn_cls.setup_context
-        is_setup_ctx_defined = setup_context is not _SingleLevelFunction.setup_context
+            guard_fn = (
+                self._overridden_setup_context_guard
+                if is_setup_ctx_defined
+                else self._inherited_setup_context_guard
+            )
+            install_guard(setup_ctx_src.make_guard(guard_fn))
 
         if torch._C._are_functorch_transforms_active():
             from torch._C._functorch import TransformType
@@ -907,6 +975,36 @@ class AutogradFunctionVariable(VariableTracker):
 
         VariableTracker.visit(visit, (args, kwargs))
 
+        # Forward-mode duals carry requires_grad=False, so the branch below is
+        # not taken under forward AD. Check the custom jvp here instead, or
+        # tracing forward() inline would silently swap it for the default
+        # forward-AD rules of the primitives it decomposes into.
+        jvp_fn = self.fn_cls.jvp  # type: ignore[attr-defined]
+        if jvp_fn is not torch.autograd.Function.jvp:
+            reverse_ad = requires_grad and torch.is_grad_enabled()
+            if reverse_ad or _forward_ad_active(tx, (args, kwargs)):
+                unimplemented(
+                    gb_type="Unsupported custom jvp",
+                    context=f"call_apply {self} {args} {kwargs}",
+                    explanation="Dynamo does not support tracing "
+                    "`torch.autograd.Function` subclasses that define "
+                    "a custom `jvp` method.",
+                    hints=[
+                        "Remove the custom `jvp` method if possible.",
+                        *graph_break_hints.SUPPORTABLE,
+                    ],
+                )
+            # Not breaking relied on no graph input carrying a tangent, which
+            # nothing guards by default. Pin the dual level, and if one is
+            # already live, that every input is still not dual, so a later dual
+            # input recompiles instead of reusing a graph that inlined forward()
+            # and dropped the jvp.
+            install_guard(GlobalStateSource().make_guard(GuardBuilder.DUAL_LEVEL))
+            if tx.output.dual_level >= 0:
+                for source, var in tx.output.input_source_to_var.items():
+                    if var.is_tensor():
+                        install_guard(source.make_guard(GuardBuilder.NO_TANGENT_MATCH))
+
         if requires_grad and torch.is_grad_enabled():
             source = self.fn_cls_source
 
@@ -938,20 +1036,6 @@ class AutogradFunctionVariable(VariableTracker):
                     hints=[
                         "Remove the custom `vjp` method if possible.",
                         "Use standard `backward` instead if applicable.",
-                        *graph_break_hints.SUPPORTABLE,
-                    ],
-                )
-
-            jvp_fn = self.fn_cls.jvp  # type: ignore[attr-defined]
-            if jvp_fn is not torch.autograd.Function.jvp:
-                unimplemented(
-                    gb_type="Unsupported custom jvp",
-                    context=f"call_apply {self} {args} {kwargs}",
-                    explanation="Dynamo does not support tracing "
-                    "`torch.autograd.Function` subclasses that define "
-                    "a custom `jvp` method.",
-                    hints=[
-                        "Remove the custom `jvp` method if possible.",
                         *graph_break_hints.SUPPORTABLE,
                     ],
                 )
@@ -1329,7 +1413,7 @@ class AutogradFunctionContextVariable(UserDefinedObjectVariable):
         kwargs: dict[str, VariableTracker],
     ) -> VariableTracker:
         no_keywords(tx, "mark_dirty", kwargs)
-        if getattr(self, "proxy", None) is None:
+        if not self.inference:
             unimplemented(
                 gb_type="Unsupported autograd.Function context `mark_dirty`",
                 context=f"call_method {self} mark_dirty",
@@ -1722,6 +1806,11 @@ class PythonModuleVariable(VariableTracker):
         if tx.output.side_effects.has_pending_mutation_of_attr(self, name):
             return tx.output.side_effects.load_attr(self, name)
 
+        if tx.output.side_effects.deleted_globals_by_dict:
+            tx.output.check_deleted_global_access(
+                self.value.__dict__, None if name == "__dict__" else name
+            )
+
         attr_value = None
         if self.is_torch or name not in self.value.__dict__:
             try:
@@ -1813,7 +1902,10 @@ class TypingVariable(VariableTracker):
         if tx.output.side_effects.has_pending_mutation_of_attr(self, name):
             return tx.output.side_effects.load_attr(self, name)
 
-        value = getattr(self.value, name)
+        try:
+            value = getattr(self.value, name)
+        except AttributeError:
+            raise_observed_exception(AttributeError, tx)
         if self.source:
             attr_source = AttrSource(self.source, name)
             return VariableBuilder(tx, attr_source)(value)
@@ -1830,6 +1922,12 @@ class TypingVariable(VariableTracker):
         return self.value
 
     def reconstruct(self, codegen: "PyCodegen") -> None:
+        if isinstance(self.value, typing.TypeVar):
+            # A TypeVar built during tracing. Load the trace-time object so it
+            # stays identical to the one inside any typing constants built
+            # from it (e.g. list[T].__parameters__).
+            codegen.append_output(codegen.create_load_const_unchecked(self.value))
+            return
         if not isinstance(self.value, types.GenericAlias):
             return super().reconstruct(codegen)
         # We're just trying to load the type here. Reconstructing the type from
@@ -2421,6 +2519,19 @@ class ConstantLikeVariable(VariableTracker):
         args: list[VariableTracker],
         kwargs: dict[str, VariableTracker],
     ) -> VariableTracker:
+        if isinstance(self.value, re.Pattern) and name in ("sub", "subn"):
+            repl = args[0] if args else kwargs.get("repl")
+            if repl is not None and not (
+                repl.is_python_constant()
+                and isinstance(repl.as_python_constant(), (str, bytes))
+            ):
+                from .. import polyfills
+
+                fn = polyfills.pattern_sub if name == "sub" else polyfills.pattern_subn
+                return tx.inline_user_function_return(
+                    VariableTracker.build(tx, fn), [self, *args], kwargs
+                )
+
         # pyrefly: ignore [implicit-any]
         cargs, ckwargs = [], {}
         try:
@@ -2451,6 +2562,13 @@ class ConstantLikeVariable(VariableTracker):
             result, re.Match
         ):
             return VariableTracker.build(tx, result)
+        if isinstance(self.value, re.Pattern) and name == "finditer":
+            # Matching has no side effects, so the lazy iterator can be
+            # materialized at trace time.
+            items = [VariableTracker.build(tx, m) for m in result]
+            return variables.ListIteratorVariable(
+                items, mutation_type=variables.base.ValueMutationNew()
+            )
 
         unimplemented(
             gb_type="constant-like method call with unsupported return type",
@@ -2475,6 +2593,11 @@ class ConstantLikeVariable(VariableTracker):
             return VariableTracker.build(tx, result)
         return GetAttrVariable(self, name, py_type=type(result))
 
+    def call_obj_hasattr(
+        self, tx: "InstructionTranslatorBase", name: str
+    ) -> ConstantVariable:
+        return VariableTracker.build(tx, hasattr(self.value, name))  # type: ignore[return-value]
+
 
 class NumpyDTypeVariable(ConstantLikeVariable):
     def as_proxy(self) -> str:
@@ -2487,7 +2610,26 @@ class NumpyDTypeVariable(ConstantLikeVariable):
         # NumpyVariable.call_function, builder.py's
         # is_numpy_dtype branch, and ConstantLikeVariable.tp_getattro_impl's
         # isinstance(result, self.np_dtype) branch.
-        return cast("np.dtype[Any]", self.value).type.__name__
+        dtype = cast("np.dtype[Any]", self.value)
+        # .type.__name__ / .name drop endianness. Non-native byte order must
+        # not be lowered to a native scalar name (silent correctness bug).
+        if not dtype.isnative:
+            unimplemented(
+                gb_type="numpy.dtype with non-native byte order",
+                context=f"as_proxy {dtype!r}",
+                explanation=(
+                    "torch.compile cannot preserve numpy.dtype byte order when "
+                    f"lowering {dtype!r} into the FX graph. Using the scalar "
+                    "type name would silently change results for endian-sensitive "
+                    "ops such as astype/view."
+                ),
+                hints=[
+                    "Use a native-endian dtype inside the compiled region.",
+                    "Move the endian-sensitive cast/view outside torch.compile.",
+                    *graph_break_hints.SUPPORTABLE,
+                ],
+            )
+        return dtype.type.__name__
 
 
 np_constant_collection_functions = frozenset((tnp.finfo, tnp.iinfo, tnp.dtype))

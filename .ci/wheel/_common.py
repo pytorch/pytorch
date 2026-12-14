@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import importlib.metadata
 import importlib.util
+import os
 import re
 import subprocess
 import sys
@@ -48,7 +49,9 @@ _BASH_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 #
 # Keep in sync with the numpy case in .ci/wheel/linux/build_common.sh, which
 # serves the s390x build -- the one Linux arch that does not run this
-# pipeline.
+# pipeline. Also check .ci/pytorch/windows/arm64/requirements-build-constraints.txt
+# when bumping these pins; ARM64 uses newer NumPy for Python 3.11-3.13 because
+# the x64 pins have no Windows ARM64 wheels.
 NUMPY_PINS: dict[str, str] = {
     "3.11": "2.0.2",
     "3.12": "2.0.2",
@@ -56,6 +59,11 @@ NUMPY_PINS: dict[str, str] = {
     "3.14": "2.3.4",
     "3.15": "2.5.2",
 }
+
+
+def get_env_flag_or_set_default(name: str, default: str) -> bool:
+    value = os.environ.setdefault(name, default)
+    return value.upper() in ("ON", "1", "YES", "TRUE", "Y")
 
 
 def shell_quote(value: str) -> str:

@@ -1,10 +1,11 @@
 # mypy: allow-untyped-defs
 r"""
-This package introduces support for the XPU backend, specifically tailored for
-Intel GPU optimization.
+This package adds support for the XPU backend, enabling PyTorch to run on Intel GPUs.
 
-This package is lazily initialized, so you can always import it, and use
+It is lazily initialized, so you can always import it and use
 :func:`is_available()` to determine if your system supports XPU.
+
+:ref:`xpu-guide` has more details about working with XPU.
 """
 
 from __future__ import annotations
@@ -95,13 +96,22 @@ def _parse_visible_devices(strict=False) -> list[int]:
     Returns a list of non-negative device ordinals specified by the mask.
     When the mask is unset, returns ``[0, 1, ..., 127]`` (the maximum range
     for ``int8_t`` device indices).  Returns an empty list for unsupported
-    COMPOSITE-style masks (e.g. ``"0.0,0.1"``).
+    COMPOSITE-style masks (e.g. ``"0.0,0.1"``) or when
+    ``ONEAPI_DEVICE_SELECTOR`` is set.
 
     Args:
         strict (bool): If ``True``, raises ``ValueError`` on unsupported mask
-            formats (e.g. COMPOSITE-style ``"0.0,0.1"``).  If ``False``
-            (default), returns an empty list instead.
+            formats (e.g. COMPOSITE-style ``"0.0,0.1"``) and when
+            ``ONEAPI_DEVICE_SELECTOR`` is set.  If ``False`` (default),
+            returns an empty list instead.
     """
+    var = os.getenv("ONEAPI_DEVICE_SELECTOR")
+    if var is not None:
+        if strict:
+            raise ValueError(
+                f"Unsupported ONEAPI_DEVICE_SELECTOR format: '{var}'. Please unset this environment variable."
+            )
+        return []
     var = os.getenv("ZE_AFFINITY_MASK")
     if var is None:
         # DeviceIndex is stored as int8_t, so valid indices are 0–127
@@ -132,8 +142,8 @@ def _enum_zes_device_infos(visible_mask: list[int]) -> int:
     Enumerates devices from all Level Zero Sysman drivers and counts those
     whose logical index appears in *visible_mask*.  Only devices listed in
     the visible mask participate in counting.
-    The populated ``_cached_zes_device_infos`` list is indexed by PyTorch
-    device ordinal.
+    The populated ``_cached_zes_device_infos`` list is indexed by Level Zero
+    Sysman logical index (dGPU first); callers should match entries by UUID.
 
     Discrete GPUs (dGPUs) take priority: if any visible dGPU is found, only
     dGPUs are counted; integrated GPUs (iGPUs) are counted only when no
@@ -153,8 +163,6 @@ def _enum_zes_device_infos(visible_mask: list[int]) -> int:
         import pyzes  # type: ignore[import]
     except Exception:
         return -1
-
-    global _cached_zes_device_infos
 
     def _zes_check_warn(rc: int, msg: str) -> bool:
         """Return True if the call failed (rc != ZE_RESULT_SUCCESS) after issuing a warning."""
@@ -203,7 +211,7 @@ def _enum_zes_device_infos(visible_mask: list[int]) -> int:
     # --- Count visible dGPUs and iGPUs ---
     ZES_DEVICE_PROPERTY_FLAG_INTEGRATED = 1 << 0
     expose_subdevices = os.getenv("ZE_FLAT_DEVICE_HIERARCHY") != "COMPOSITE"
-    _cached_zes_device_infos.clear()
+    infos: list[_ZesDeviceInfo] = []
 
     for device in devices:
         props = pyzes.zes_device_properties_t()
@@ -224,7 +232,7 @@ def _enum_zes_device_infos(visible_mask: list[int]) -> int:
         tiled = not is_integrated and props.numSubdevices > 0 and expose_subdevices
 
         if not tiled:
-            _cached_zes_device_infos.append(
+            infos.append(
                 _ZesDeviceInfo(
                     device_handle=device,
                     subdevice_id=None,
@@ -247,7 +255,7 @@ def _enum_zes_device_infos(visible_mask: list[int]) -> int:
                 return -1
 
             for sub_ext_prop in sub_ext_props:
-                _cached_zes_device_infos.append(
+                infos.append(
                     _ZesDeviceInfo(
                         device_handle=device,
                         subdevice_id=sub_ext_prop.subdeviceId,
@@ -257,12 +265,14 @@ def _enum_zes_device_infos(visible_mask: list[int]) -> int:
                 )
 
     # Sort iGPUs to the end, then count only the visible ordinals.
-    _cached_zes_device_infos.sort(key=lambda info: info.is_integrated)
+    infos.sort(key=lambda info: info.is_integrated)
+    # Atomic in-place update; readers never see a partially built list.
+    _cached_zes_device_infos[:] = infos
     visible = set(visible_mask)
     num_igpu = 0
     num_dgpu = 0
 
-    for logical_index, info in enumerate(_cached_zes_device_infos):
+    for logical_index, info in enumerate(infos):
         if logical_index not in visible:
             continue
         if info.is_integrated:
@@ -297,7 +307,11 @@ def device_count() -> int:
     global _cached_device_count
     if _cached_device_count is not None:
         return _cached_device_count
-    if _initialized or hasattr(_tls, "is_initializing"):
+    # Read _initialized once: another thread may finish _lazy_init() while we
+    # are below, and the caching decision has to be made about the source the
+    # count actually came from.
+    initialized = _initialized
+    if initialized or hasattr(_tls, "is_initializing"):
         count = torch._C._xpu_getDeviceCount()
     else:
         zes_count = _device_count_zes()
@@ -305,7 +319,7 @@ def device_count() -> int:
     # Do not cache the device count prior to XPU initialization, because
     # the number of devices can change due to changes to ZE_AFFINITY_MASK
     # setting prior to XPU initialization.
-    if _initialized:
+    if initialized:
         _cached_device_count = count
     return count
 
@@ -536,7 +550,8 @@ def get_device_properties(
     - ``has_subgroup_2d_block_io`` (bool): whether 2D block I/O for efficient matrix multiplication is supported.
     - ``is_integrated_gpu`` (bool): whether the device is an integrated GPU (iGPU).
     - ``total_memory`` (int): device global memory in bytes.
-    - ``gpu_subslice_count`` (int): number of subslice.
+    - ``gpu_subslice_count`` (int): number of subslices. Deprecated, use ``xe_core_count`` instead.
+    - ``xe_core_count`` (int): number of Xe cores (formerly known as subslices).
     - ``architecture`` (int): device architecture identifier (experimental).
     - ``type`` (str): device type, e.g. 'cpu', 'gpu', accelerator', 'host', 'unknown'.
     - ``uuid`` (Any): device UUID (Universal Unique ID), 16 bytes.
@@ -857,18 +872,11 @@ def _get_zes_device_info(device: Device = None) -> _ZesDeviceInfo:
 
     device = _get_device_index(device, optional=True)
     uuid = bytes(torch.xpu.get_device_properties(device).uuid.bytes)
-    # Fast path: the device already occupies its ordinal slot.
-    target = _cached_zes_device_infos[device]
-    if target.uuid == uuid:
-        return target
-
-    # Slow path: search for the device by UUID and swap it into the correct slot.
-    for index, info in enumerate(_cached_zes_device_infos):
+    # Match by UUID since Level Zero Sysman and SYCL may enumerate devices in
+    # different orders. Concurrent re-enumeration only replaces entries with
+    # equivalent ones (same UUIDs, same order), so lock-free iteration is safe.
+    for info in _cached_zes_device_infos:
         if info.uuid == uuid:
-            _cached_zes_device_infos[device], _cached_zes_device_infos[index] = (
-                info,
-                target,
-            )
             return info
     raise RuntimeError(
         f"No Level Zero Sysman device matches XPU device {device} (UUID {uuid.hex()})."
@@ -959,7 +967,10 @@ def temperature(device: Device = None) -> float:
 
     temp = c_double(0.0)
     rc = pyzes.zesTemperatureGetState(temperature_handle, byref(temp))
-    if rc == pyzes.ZE_RESULT_ERROR_NOT_AVAILABLE:
+    if (
+        rc == pyzes.ZE_RESULT_ERROR_NOT_AVAILABLE
+        or rc == pyzes.ZE_RESULT_ERROR_INSUFFICIENT_PERMISSIONS
+    ):
         raise RuntimeError(
             "GPU temperature querying is not available. Try running with elevated privileges (e.g. sudo)."
         )
@@ -1154,7 +1165,10 @@ def power_draw(device: Device = None) -> float:
 
     counter_start = pyzes.zes_power_energy_counter_t()
     rc = pyzes.zesPowerGetEnergyCounter(power_handle, byref(counter_start))
-    if rc == pyzes.ZE_RESULT_ERROR_NOT_AVAILABLE:
+    if (
+        rc == pyzes.ZE_RESULT_ERROR_NOT_AVAILABLE
+        or rc == pyzes.ZE_RESULT_ERROR_INSUFFICIENT_PERMISSIONS
+    ):
         raise RuntimeError(
             "GPU power draw querying is not available. Try running with elevated privileges (e.g. sudo)."
         )
@@ -1440,6 +1454,8 @@ def device_memory_used(device: Device = None) -> int:
 
 # import here to avoid circular import
 from .memory import (
+    caching_allocator_alloc,
+    caching_allocator_delete,
     change_current_allocator,
     empty_cache,
     get_per_process_memory_fraction,
@@ -1479,6 +1495,8 @@ __all__ = [
     "StreamContext",
     "XPUPluggableAllocator",
     "XPUGraph",
+    "caching_allocator_alloc",
+    "caching_allocator_delete",
     "can_device_access_peer",
     "change_current_allocator",
     "clock_rate",
