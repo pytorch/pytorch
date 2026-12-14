@@ -615,6 +615,33 @@ class DistElementwiseOpsTest(DTensorOpTestBase):
         )
 
     @with_comms
+    @parametrize("placement", [Replicate(), Shard(0)])
+    def test_mul_scalar_complex(self, placement):
+        # aten.mul.Scalar puts its Scalar argument in the sharding cache key,
+        # whose hash used to reject complex values. torch.polar's backward calls
+        # aten.mul.Scalar(result, 1j).
+        mesh = self.build_device_mesh()
+        # Take references from the DTensors: ranks may draw different data.
+        dt = distribute_tensor(
+            torch.randn(8, device=self.device_type), mesh, [placement]
+        )
+        x = dt.full_tensor()
+        for scalar in (1j, 2 - 1j):
+            result = torch.ops.aten.mul.Scalar(dt, scalar)
+            self.assertEqual(result.full_tensor(), x * scalar)
+
+        abs_ = torch.rand(8, device=self.device_type) + 0.5
+        d_abs = distribute_tensor(abs_, mesh, [placement]).requires_grad_()
+        angle = torch.randn(8, device=self.device_type)
+        d_angle = distribute_tensor(angle, mesh, [placement]).requires_grad_()
+        torch.polar(d_abs, d_angle).real.sum().backward()
+        abs_ = d_abs.full_tensor().detach().requires_grad_()
+        angle = d_angle.full_tensor().detach().requires_grad_()
+        torch.polar(abs_, angle).real.sum().backward()
+        self.assertEqual(d_abs.grad.full_tensor(), abs_.grad)
+        self.assertEqual(d_angle.grad.full_tensor(), angle.grad)
+
+    @with_comms
     def test_mul_div_scalar_partial(self):
         aten = torch.ops.aten
         mesh = self.build_device_mesh()
@@ -1363,6 +1390,34 @@ class DistElementwiseOpsTest(DTensorOpTestBase):
         self.assertEqual(comm_mode.get_total_counts(), 0)
         self.assertEqual(result[0].placements, (Partial("sum"),))
         self.assertEqual(result[1].placements, (Shard(0),))
+
+    @with_comms
+    @parametrize("placement", [Shard(0), Partial("max"), Partial("min")])
+    def test_foreach_clamp_placements(self, placement):
+        device_mesh = self.build_device_mesh()
+        comm_mode = CommDebugMode()
+        inputs = [
+            torch.linspace(-2.0, 2.0, 32, device=self.device_type).reshape(8, 4),
+            torch.linspace(-1.0, 3.0, 32, device=self.device_type).reshape(4, 8),
+        ]
+        if placement.is_shard():
+            dts = [distribute_tensor(t, device_mesh, [placement]) for t in inputs]
+        else:
+            dts = [
+                DTensor.from_local(t.clone(), device_mesh, [placement]) for t in inputs
+            ]
+
+        expected = [t.clamp(-0.5, 1.0) for t in inputs]
+        with comm_mode:
+            out = torch._foreach_clamp(dts, -0.5, 1.0)
+            torch._foreach_clamp_(dts, -0.5, 1.0)
+
+        self.assertEqual(comm_mode.get_total_counts(), 0)
+        for res, inp_mut, exp in zip(out, dts, expected):
+            self.assertEqual(res.placements, (placement,))
+            self.assertEqual(inp_mut.placements, (placement,))
+            self.assertEqual(res.full_tensor(), exp)
+            self.assertEqual(inp_mut.full_tensor(), exp)
 
     @with_comms
     def test_auto_registered_foreach_unary(self):
