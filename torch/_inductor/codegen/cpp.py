@@ -62,6 +62,7 @@ from .common import (
     DataTypePropagation,
     DeferredLine,
     DTYPE_TO_COMPUTATION_DTYPE,
+    FxKernelBackend,
     IndentedBuffer,
     Kernel,
     KernelArgs,
@@ -5159,6 +5160,18 @@ class ReasonFusedNodes(Enum):
     COMPATIBLE_RANGES_NO_REDUCTION = "compatible_ranges_no_reduction"
 
 
+class CppFxKernelBackend(FxKernelBackend):
+    """Backend for cpp kernels: cpp_argdefs() emits writable buffers as ``T*``
+    and read-only inputs as ``const T*``."""
+
+    def mutated_arg_indices(self, line: "KernelCallLine") -> tuple[int, ...]:
+        return tuple(
+            i
+            for i, arg_type in enumerate(line.arg_types)
+            if arg_type.endswith("*") and not arg_type.startswith("const ")
+        )
+
+
 class CppScheduling(BaseScheduling):
     # Subclass CppKernelProxy to customize codegen without copying codegen_node().
     # Use kernel_proxy_cls to inject custom proxies in CppScheduling subclasses.
@@ -5179,16 +5192,6 @@ class CppScheduling(BaseScheduling):
     @classmethod
     def get_backend_features(cls, device: torch.device) -> OrderedSet[BackendFeature]:
         return cls.backend_features
-
-    def get_fx_kernel_mutated_arg_indices(
-        self, line: "KernelCallLine"
-    ) -> tuple[int, ...]:
-        # cpp_argdefs() emits writable buffers as T* and inputs as const T*.
-        return tuple(
-            i
-            for i, arg_type in enumerate(line.arg_types)
-            if arg_type.endswith("*") and not arg_type.startswith("const ")
-        )
 
     def __init__(self, scheduler):
         super().__init__(scheduler)
@@ -6136,6 +6139,7 @@ class CppScheduling(BaseScheduling):
                 compile_wrapper.getvalue(),
                 gpu=False,
                 cpp_definition=kernel_definition,
+                fx_kernel=CppFxKernelBackend(),
             )
         return kernel_name
 
@@ -6251,6 +6255,7 @@ class KernelGroup:
             call_args,
             triton=False,
             arg_types=arg_types,
+            fx_kernel=CppFxKernelBackend(),
         )
 
 

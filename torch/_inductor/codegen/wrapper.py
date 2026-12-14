@@ -91,6 +91,7 @@ from .common import (
     ArgName,
     CodeGen,
     DeferredLine,
+    FxKernelBackend,
     PythonPrinter,
     WorkspaceArg,
     WorkspaceZeroMode,
@@ -1662,6 +1663,7 @@ class KernelCallLine(WrapperLine):
     graph_name: str
     original_fxnode_name: str
     current_stream_idx: int | None = None
+    fx_kernel: FxKernelBackend | None = None
 
     def codegen(self, code: IndentedBuffer) -> None:
         self.wrapper._generate_kernel_call_helper(
@@ -1786,6 +1788,8 @@ class KernelDefinitionLine(WrapperLine):
     cpp_definition: str | None = None
     standalone: bool = False
     autotune_body: str | None = None
+    # How FXIR launches the kernel; None when its backend does not support FXIR.
+    fx_kernel: FxKernelBackend | None = None
 
     def codegen(self, code: IndentedBuffer) -> None:
         self.wrapper._define_kernel_helper(
@@ -5018,6 +5022,7 @@ class PythonWrapperCodegen(CodeGen):
         cpp_definition: str | None = None,
         standalone: bool = False,
         autotune_body: str | None = None,
+        fx_kernel: FxKernelBackend | None = None,
     ):
         self.writeline(
             KernelDefinitionLine(
@@ -5029,6 +5034,7 @@ class PythonWrapperCodegen(CodeGen):
                 cpp_definition=cpp_definition,
                 standalone=standalone,
                 autotune_body=autotune_body,
+                fx_kernel=fx_kernel,
             )
         )
 
@@ -6111,6 +6117,7 @@ class PythonWrapperCodegen(CodeGen):
         triton_meta: TritonMeta | None = None,
         inductor_meta=None,
         original_fxnode_name=None,
+        fx_kernel: FxKernelBackend | None = None,
     ):
         """
         Generates kernel call code.
@@ -6150,6 +6157,7 @@ class PythonWrapperCodegen(CodeGen):
             # pyrefly: ignore [bad-argument-type]
             original_fxnode_name=original_fxnode_name,
             current_stream_idx=current_stream_idx,
+            fx_kernel=fx_kernel,
         )
         module_fqn = V.graph._current_kernel_module_fqn
         if (
