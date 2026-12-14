@@ -3711,6 +3711,37 @@ class TestSDPAAccelerator(NNTestCase):
             if prev_fa_library is not None:
                 torch.backends.cuda.preferred_rocm_fa_library(prev_fa_library)
 
+    @onlyCUDA
+    @skipIfRocm  # the ROCm flash kernels are separate code
+    @parametrize("backend", ["flash", "cudnn"])
+    @parametrize("batch,heads,seqlen_q,seqlen_kv", [(0, 4, 8, 8), (2, 0, 8, 8), (2, 4, 0, 8), (2, 4, 8, 0)])
+    def test_fused_attention_empty_dim(self, device, backend, batch, heads, seqlen_q, seqlen_kv):
+        # scaled_dot_product_attention returns early for empty inputs, but callers
+        # that reach the fused ops directly do not, e.g. DTensor on a rank whose
+        # shard of head-sharded q/k/v is empty. With no heads, flash used to die
+        # with SIGFPE (num_heads % num_heads_k) or launch an empty grid, and cuDNN
+        # returned undefined outputs for any empty input.
+        if backend == "flash" and not PLATFORM_SUPPORTS_FLASH_ATTENTION:
+            self.skipTest("Flash Attention is not supported on this system")
+        if backend == "cudnn" and not PLATFORM_SUPPORTS_CUDNN_ATTENTION:
+            self.skipTest("cuDNN Attention is not supported on this system")
+        make = partial(torch.randn, device=device, dtype=torch.bfloat16, requires_grad=True)
+        q = make(batch, heads, seqlen_q, 64)
+        k = make(batch, heads, seqlen_kv, 64)
+        v = make(batch, heads, seqlen_kv, 64)
+
+        if backend == "flash":
+            out, lse = torch.ops.aten._scaled_dot_product_flash_attention(q, k, v)[:2]
+        else:
+            out, lse = torch.ops.aten._scaled_dot_product_cudnn_attention(q, k, v, None, True)[:2]
+        # Attending to no keys gives zeros.
+        self.assertEqual(out, torch.zeros_like(q))
+        self.assertEqual(lse.shape[:3], (batch, heads, seqlen_q))
+
+        grads = torch.autograd.grad(out, (q, k, v), torch.randn_like(out))
+        for grad, t in zip(grads, (q, k, v)):
+            self.assertEqual(grad, torch.zeros_like(t))
+
     @unittest.skipIf(not TEST_WITH_ROCM or not PLATFORM_SUPPORTS_CK_SDPA, "CK SDPA is ROCm-only")
     @unittest.skipIf(not PLATFORM_SUPPORTS_MEM_EFF_ATTENTION, "Efficient Attention is not supported on this system")
     @setSdpaBackendsToDefaultFinally

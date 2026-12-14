@@ -440,13 +440,16 @@ mha_fwd(const at::Tensor &q,         // batch_size x seqlen_q x num_heads x head
     const int seqlen_k = k.size(1);
     const int num_heads_k = k.size(2);
 
-    if (batch_size == 0) {
+    // If q is empty, so is the output: return it before the kernels, which
+    // cannot launch an empty grid, and before num_heads % num_heads_k, which
+    // traps when there are no heads.
+    if (batch_size == 0 || seqlen_q == 0 || num_heads == 0) {
         auto opts = q.options();
-        at::Tensor out = at::empty({0, seqlen_q, num_heads, head_size_og}, opts);
-        at::Tensor q_padded = at::empty({0, seqlen_q, num_heads, head_size_og}, opts);
-        at::Tensor k_padded = at::empty({0, seqlen_k, num_heads_k, head_size_og}, opts);
-        at::Tensor v_padded = at::empty({0, seqlen_k, num_heads_k, head_size_og}, opts);
-        at::Tensor softmax_lse = at::empty({0, num_heads, seqlen_q}, opts.dtype(at::kFloat));
+        at::Tensor out = at::empty({batch_size, seqlen_q, num_heads, head_size_og}, opts);
+        at::Tensor q_padded = at::empty({batch_size, seqlen_q, num_heads, head_size_og}, opts);
+        at::Tensor k_padded = at::empty({batch_size, seqlen_k, num_heads_k, head_size_og}, opts);
+        at::Tensor v_padded = at::empty({batch_size, seqlen_k, num_heads_k, head_size_og}, opts);
+        at::Tensor softmax_lse = at::empty({batch_size, num_heads, seqlen_q}, opts.dtype(at::kFloat));
         at::Tensor rng_state = at::empty({2}, at::dtype(c10::kUInt64).device(at::kCUDA));
         at::Tensor _unused = at::empty({}, at::dtype(c10::kUInt64).device(at::kCUDA));
         at::Tensor p = at::empty({0}, opts);
@@ -454,7 +457,7 @@ mha_fwd(const at::Tensor &q,         // batch_size x seqlen_q x num_heads x head
             auto round_multiple = [](int x, int m) { return (x + m - 1) / m * m; };
             const int seqlen_q_rounded = round_multiple(seqlen_q, 128);
             const int seqlen_k_rounded = round_multiple(seqlen_k, 128);
-            p = at::empty({0, num_heads, seqlen_q_rounded, seqlen_k_rounded}, opts);
+            p = at::empty({batch_size, num_heads, seqlen_q_rounded, seqlen_k_rounded}, opts);
         }
         return {std::move(out), std::move(q_padded), std::move(k_padded), std::move(v_padded), std::move(softmax_lse), std::move(rng_state), _unused, std::move(p)};
     }
@@ -462,7 +465,7 @@ mha_fwd(const at::Tensor &q,         // batch_size x seqlen_q x num_heads x head
     TORCH_CHECK(batch_size > 0, "batch size must be positive");
     TORCH_CHECK(head_size_og % 8 == 0, "head_size must be a multiple of 8, this is ensured by padding!");
     TORCH_CHECK(head_size_og <= 256, "FlashAttention forward only supports head dimension at most 256");
-    TORCH_CHECK(num_heads % num_heads_k == 0, "Number of heads in key/value must divide number of heads in query");
+    TORCH_CHECK(num_heads_k > 0 && num_heads % num_heads_k == 0, "Number of heads in key/value must divide number of heads in query");
 
     if (softcap > 0.f) { TORCH_CHECK(p_dropout == 0.f, "Softcapping does not support dropout for now"); }
 
@@ -938,14 +941,17 @@ mha_bwd(const at::Tensor &dout,  // batch_size x seqlen_q x num_heads, x head_si
     const int seqlen_k = k.size(1);
     const int num_heads_k = k.size(2);
 
-    if (batch_size == 0) {
+    // If q or k is empty, the gradients are zero: return them before the
+    // kernels, which cannot launch an empty grid, and before
+    // num_heads % num_heads_k, which traps when there are no heads.
+    if (batch_size == 0 || seqlen_q == 0 || num_heads == 0 || seqlen_k == 0) {
         auto opts = q.options();
-        at::Tensor dq = at::empty_like(q);
-        at::Tensor dk = at::empty_like(k);
-        at::Tensor dv = at::empty_like(v);
+        at::Tensor dq = at::zeros_like(q);
+        at::Tensor dk = at::zeros_like(k);
+        at::Tensor dv = at::zeros_like(v);
         auto round_multiple = [](int x, int m) { return (x + m - 1) / m * m; };
         const int seqlen_q_rounded = round_multiple(seqlen_q, 128);
-        at::Tensor softmax_d = at::empty({0, num_heads, seqlen_q_rounded}, opts.dtype(at::kFloat));
+        at::Tensor softmax_d = at::zeros({batch_size, num_heads, seqlen_q_rounded}, opts.dtype(at::kFloat));
         return {
             std::move(dq),
             std::move(dk),
@@ -963,7 +969,7 @@ mha_bwd(const at::Tensor &dout,  // batch_size x seqlen_q x num_heads, x head_si
     if (head_size > 192 && (head_size <= 224 || is_dropout)) {
         TORCH_CHECK(is_sm80_or_newer, "FlashAttention backward for head dim 256 with dropout, or head dim 224 with/without dropout requires A100/A800 or H100/H800");
     }
-    TORCH_CHECK(num_heads % num_heads_k == 0, "Number of heads in key/value must divide number of heads in query");
+    TORCH_CHECK(num_heads_k > 0 && num_heads % num_heads_k == 0, "Number of heads in key/value must divide number of heads in query");
 
     auto round_multiple = [](int x, int m) { return (x + m - 1) / m * m; };
     const int head_size_rounded = round_multiple(head_size, head_size <= 128 ? 32 : 64);
