@@ -131,7 +131,6 @@ class TORCH_API Context : public c10::intrusive_ptr_target {
   c10::intrusive_ptr<ProtectionDomain> allocPd();
   c10::intrusive_ptr<CompletionQueue> createCq(int cqe);
 
-  abi::ibv_context* handle();
   abi::ibv_context* acquireChild();
   void removeChild();
 
@@ -176,7 +175,6 @@ class TORCH_API ProtectionDomain : public c10::intrusive_ptr_target {
       uint32_t maxRecvSge,
       uint32_t maxInlineData);
 
-  abi::ibv_pd* handle();
   abi::ibv_pd* acquireChild();
   void removeChild();
 
@@ -233,7 +231,6 @@ class TORCH_API CompletionQueue : public c10::intrusive_ptr_target {
   int cqe();
   std::vector<WorkCompletion> poll(int maxEntries);
 
-  abi::ibv_cq* handle();
   abi::ibv_cq* acquireChild();
   void removeChild();
 
