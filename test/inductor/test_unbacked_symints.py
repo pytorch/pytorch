@@ -1662,10 +1662,8 @@ class TestUnbackedSymints(InductorTestCase):
 
             target_shape = (int(target_lengths.sum()),) if concat_targets else (N, S)
             targets = torch.randint(1, C, target_shape, device=device)
-            # TODO: drop once _use_cudnn_ctc_loss.Tensor and
-            # _use_miopen_ctc_loss.Tensor have fake impls; without them, any
-            # dynamic input size makes ctc_loss unsupported under fake tensors
-            if self.device_type == "cuda":
+            # TODO: drop once _use_miopen_ctc_loss.Tensor has a fake impl
+            if self.device_type == "cuda" and torch.version.hip is not None:
                 torch._dynamo.mark_static(targets)
 
             args = (targets, input_lengths, target_lengths)

@@ -1525,9 +1525,8 @@ def _use_cudnn_ctc_loss_tensor(
     target_lengths: FakeTensor,
     blank: int,
 ) -> bool:
-    # Eager also reads the lengths' values, which only exist under
-    # propagate_real_tensors; without them fall back to the native
-    # _ctc_loss.Tensor, which supports every input.
+    # eager reads the lengths' values, only available under propagate_real_tensors;
+    # otherwise fall back to the native _ctc_loss.Tensor
     il = maybe_get_real_tensor(input_lengths)
     tl = maybe_get_real_tensor(target_lengths)
     if il is None or tl is None:
@@ -1561,20 +1560,34 @@ def _cudnn_ctc_loss(
     deterministic: bool,
     zero_infinity: bool,
 ) -> tuple[FakeTensor, FakeTensor]:
-    torch._check(log_probs.dim() == 3, lambda: "log_probs must be 3-D")
-    torch._check(log_probs.dtype == torch.float, lambda: "log_probs must be float")
-    torch._check(log_probs.device.type == "cuda", lambda: "log_probs must be on cuda")
-    torch._check(targets.dim() == 1, lambda: "targets must be 1-D")
-    torch._check(targets.dtype == torch.int, lambda: "targets must be int32")
-    torch._check(blank == 0, lambda: "blank must be label 0 for cudnn_ctc_loss")
+    torch._check(log_probs.dim() == 3, lambda: "cudnn_ctc_loss: log_probs must be 3-D")
+    torch._check(
+        log_probs.dtype == torch.float,
+        lambda: "cudnn_ctc_loss: log_probs must be float",
+    )
+    torch._check(
+        log_probs.device.type == "cuda",
+        lambda: "cudnn_ctc_loss: log_probs must be on cuda",
+    )
+    torch._check(targets.dim() == 1, lambda: "cudnn_ctc_loss: targets must be 1-D")
+    torch._check(
+        targets.dtype == torch.int, lambda: "cudnn_ctc_loss: targets must be int32"
+    )
+    torch._check(blank == 0, lambda: "cudnn_ctc_loss: blank must be label 0")
     if func is aten._cudnn_ctc_loss.default:
-        torch._check(targets.device.type == "cpu", lambda: "targets must be on cpu")
-        torch._check(targets.is_contiguous(), lambda: "targets must be contiguous")
+        torch._check(
+            targets.device.type == "cpu",
+            lambda: "cudnn_ctc_loss: targets must be on cpu",
+        )
+        torch._check(
+            targets.is_contiguous(),
+            lambda: "cudnn_ctc_loss: targets must be contiguous",
+        )
     else:
         # eager copies CPU targets to cuda, which also makes them contiguous
         torch._check(
             targets.device.type == "cpu" or targets.is_contiguous(),
-            lambda: "targets must be contiguous",
+            lambda: "cudnn_ctc_loss: targets must be contiguous",
         )
     batch_size = log_probs.size(1)
 
@@ -1583,12 +1596,13 @@ def _cudnn_ctc_loss(
             size = len(lengths)
         else:
             torch._check(
-                lengths.dtype == torch.int, lambda: f"{name}_lengths must be int32"
+                lengths.dtype == torch.int,
+                lambda: f"cudnn_ctc_loss: {name}_lengths must be int32",
             )
             size = lengths.size(0) if lengths.dim() > 0 else 1
         torch._check(
             size == batch_size,
-            lambda: f"{name}_lengths needs to have size to match batch_size",
+            lambda: f"cudnn_ctc_loss: {name}_lengths needs to have size to match batch_size",
         )
 
     costs = log_probs.new_empty(batch_size)
