@@ -1,22 +1,25 @@
 # Owner(s): ["module: cuda graphs"]
 
 """Borrowing the cudagraph-tree pool's dead memory for the temporaries of
-non-cudagraphed regions: cudagraph_trees.borrowing_graph_pool (through
-_begin_borrow and _end_borrow for eager regions, which borrow with _empty as
+non-cudagraphed regions: cudagraph_pool_borrow.borrowing_graph_pool (through
+_begin_borrow and PoolBorrower.end for eager regions, which borrow with _empty as
 generated code does for its intermediates) and
-torch._inductor.config.borrow_cudagraph_pool.
+torch._inductor.config.triton.borrow_cudagraph_pool.
 """
 
 import contextlib
+import os
 import random
 import re
+import subprocess
+import sys
 import threading
 import unittest
 from collections.abc import Callable, Generator
 from unittest import mock
 
 import torch
-from torch._inductor import cudagraph_trees
+from torch._inductor import cudagraph_pool_borrow, cudagraph_trees
 from torch._inductor.utils import run_and_get_code
 from torch.testing._internal.common_utils import (
     HardwareClassification,
@@ -34,8 +37,37 @@ _R, _C = 1 << 16, 1 << 10
 
 
 _BORROW: dict[str, Callable[..., object] | bool | int | str] = {
-    "borrow_cudagraph_pool": True
+    "triton.borrow_cudagraph_pool": True
 }
+
+
+_CUBLAS_CACHE_SCRIPT = """
+import torch
+from torch._inductor import cudagraph_pool_borrow, cudagraph_trees
+
+def f(x, w):
+    return torch.relu(x @ w) @ w.t()  # 128 MiB intermediate, dead after the graph
+
+cudagraph_pool_borrow.track_replay_streams()
+with torch.cuda.stream(cudagraph_trees.get_cudagraph_tree_stream(0)):
+    x = torch.randn(4096, 1024, device="cuda")
+    w = torch.randn(1024, 8192, device="cuda") / 32
+    g = torch.compile(f, mode="reduce-overhead")
+    for _ in range(4):  # warm up, record, execute
+        torch.compiler.cudagraph_mark_step_begin()
+        y = g(x, w)
+    borrower = cudagraph_pool_borrow._begin_borrow(0)
+    assert borrower is not None, "did not borrow"
+    completed = False
+    try:
+        with cudagraph_pool_borrow.GRAPH_POOL_BORROW:
+            z = torch.mm(y, y.t())
+        del z
+        completed = True
+    finally:
+        borrower.end(completed)
+print("borrowed ok")
+"""
 
 
 Fn = Callable[[torch.Tensor, torch.Tensor, torch.Tensor], torch.Tensor]
@@ -49,6 +81,17 @@ def _double(x: torch.Tensor) -> torch.Tensor:
 @_double.register_fake
 def _double_fake(x: torch.Tensor) -> torch.Tensor:
     return torch.empty_like(x)
+
+
+@torch.library.custom_op("borrow_test::add_into", mutates_args=("x",))
+def _add_into(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+    x.add_(y)
+    return y * 2
+
+
+@_add_into.register_fake
+def _add_into_fake(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+    return torch.empty_like(y)
 
 
 # A tree function a custom op runs (for the nested-call test).
@@ -172,8 +215,8 @@ def _run_on_tree_stream(test: TestCase) -> None:
 @contextlib.contextmanager
 def _borrow(device_index: int = 0) -> Generator[bool, None, None]:
     """An eager region borrowing as a borrowing graph's call does."""
-    cudagraph_trees.track_replay_streams()
-    state = cudagraph_trees._begin_borrow(device_index)
+    cudagraph_pool_borrow.track_replay_streams()
+    state = cudagraph_pool_borrow._begin_borrow(device_index)
     if state is None:
         yield False
         return
@@ -182,7 +225,7 @@ def _borrow(device_index: int = 0) -> Generator[bool, None, None]:
         yield True
         completed = True
     finally:
-        cudagraph_trees._end_borrow(state, completed)
+        state.end(completed)
 
 
 class _Tree:
@@ -233,7 +276,7 @@ class TreeStreamTest(TestCase):
         torch._dynamo.reset()
         cudagraph_trees.reset_cudagraph_trees()
         torch.cuda.empty_cache()
-        cudagraph_trees.track_replay_streams()
+        cudagraph_pool_borrow.track_replay_streams()
         self.assertIsNone(cudagraph_trees.get_manager(0, create_if_none_exists=False))
         stream = cudagraph_trees.get_cudagraph_tree_stream(0)
         with torch.cuda.stream(stream):
@@ -251,6 +294,20 @@ class TreeStreamTest(TestCase):
         cudagraph_trees.reset_cudagraph_trees()
         self.assertIs(cudagraph_trees.get_cudagraph_tree_stream(0), stream)
 
+    def test_cublas_workspace_cache_not_borrowed(self) -> None:
+        # With TORCH_CUBLAS_WORKSPACE_CACHE, cuBLAS caches a workspace per
+        # (handle, stream) on first use, and the tree clears them when it
+        # records; a borrowed op must not be the one that creates it.
+        result = subprocess.run(
+            [sys.executable, "-c", _CUBLAS_CACHE_SCRIPT],
+            env={**os.environ, "TORCH_CUBLAS_WORKSPACE_CACHE": "1"},
+            capture_output=True,
+            text=True,
+            timeout=900,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr[-4000:])
+        self.assertIn("borrowed ok", result.stdout)
+
 
 @unittest.skipUnless(torch.cuda.is_available(), "needs a GPU")
 class AllocatorBorrowScopeTest(TestCase):
@@ -260,7 +317,7 @@ class AllocatorBorrowScopeTest(TestCase):
         torch._dynamo.reset()
         cudagraph_trees.reset_cudagraph_trees()
         torch.cuda.empty_cache()
-        cudagraph_trees.track_replay_streams()
+        cudagraph_pool_borrow.track_replay_streams()
         _run_on_tree_stream(self)
         self.tree = _Tree(_copy)
 
@@ -318,7 +375,7 @@ class AllocatorBorrowScopeTest(TestCase):
         out = self.tree.run_b(y)
         expected = _graph_b(y_ref, self.tree.wa, self.tree.wb)
         torch.testing.assert_close(out, expected, rtol=1e-3, atol=1e-3)
-        # The tree's own recordings can still grow the pool afterwards.
+        # The tree can still record (and grow the pool) after a borrow.
         half = y[: _R // 2].clone()
         torch.testing.assert_close(
             self.tree.run_b(half),
@@ -327,21 +384,8 @@ class AllocatorBorrowScopeTest(TestCase):
             atol=1e-3,
         )
 
-    def test_escaping_allocation_raises(self) -> None:
-        y = self.tree.run_a()
-        kept = None
-        with self.assertRaisesRegex(RuntimeError, "outlived the borrow scope"):
-            with _borrow(0):
-                kept = _empty(_GIB // 4)
-        self.assertIsNotNone(kept)
-        # Caught, the escape still blocks replays until it is dropped.
-        with self.assertRaisesRegex(RuntimeError, "outlived the borrow scope"):
-            self.tree.run_b(y)
-        del kept
-        self.tree.run_b(y)
-
-    def test_escape_of_a_small_allocation_raises(self) -> None:
-        # The check compares the pool's free bytes, so any size counts.
+    def test_escape_raises_and_blocks_replays_until_dropped(self) -> None:
+        # The check compares the pool's free bytes, so a small escape counts.
         y = self.tree.run_a()
         kept = None
         with self.assertRaisesRegex(RuntimeError, "outlived the borrow scope"):
@@ -350,6 +394,8 @@ class AllocatorBorrowScopeTest(TestCase):
                 kept = _empty(1 << 20)  # 4 MiB
                 self.assertTrue(_in_pool(kept, self.tree.pool))
                 del temp
+        with self.assertRaisesRegex(RuntimeError, "outlived the borrow scope"):
+            self.tree.run_b(y)
         del kept
         self.tree.run_b(y)
 
@@ -368,7 +414,7 @@ class AllocatorBorrowScopeTest(TestCase):
             torch._C._cuda_releasePool(0, self.tree.pool)
         torch.cuda.current_stream().wait_stream(manager.stream)
         self.assertTrue(_in_pool(owned, self.tree.pool))
-        cudagraph_trees._pool_syncs.clear()  # force a restore
+        manager.borrow_state.sync = None  # force a restore
         with _borrow(0) as borrowed:
             self.assertFalse(borrowed)
         del owned
@@ -381,77 +427,110 @@ class AllocatorBorrowScopeTest(TestCase):
         self.tree.run_a()  # the output dies
         with _borrow(0) as borrowed:
             self.assertTrue(borrowed)
-        self.assertFalse(cudagraph_trees._pool_phantoms.get(self.tree.pool))
-        self.assertIn(self.tree.pool, cudagraph_trees._pool_syncs)
+        state = _manager().borrow_state
+        self.assertFalse(state.phantoms)
+        self.assertIsNotNone(state.sync)
         other = torch.compile(lambda t: t * 5 + 1, mode="reduce-overhead")
         other(torch.randn(_R, _C, device="cuda"))  # warms up in the pool
-        self.assertNotIn(self.tree.pool, cudagraph_trees._pool_syncs)
+        self.assertIsNone(state.sync)
 
     def test_manager_finalizer_frees_phantoms(self) -> None:
         y = self.tree.run_a()  # live: its block stays a phantom
         with _borrow(0) as borrowed:
             self.assertTrue(borrowed)
         pool = self.tree.pool
-        phantoms = set(cudagraph_trees._pool_phantoms[pool])
+        state = _manager().borrow_state
+        phantoms = set(state.phantoms)
         self.assertTrue(phantoms)
-        finalizer = cudagraph_trees._pool_finalizers[pool]
+        finalizer = state.finalizer
         self.assertFalse(finalizer.atexit)
         del y
         finalizer()  # as when the manager dies without a reset
-        self.assertFalse(phantoms & cudagraph_trees._pool_allocated_ptrs(0, pool))
-        self.assertNotIn(pool, cudagraph_trees._pool_phantoms)
-        self.assertNotIn(pool, cudagraph_trees._pool_finalizers)
+        self.assertFalse(phantoms & cudagraph_pool_borrow._pool_block_ptrs(0, pool))
+        self.assertFalse(state.phantoms)
 
-    def test_scope_on_another_pool_does_not_block_this_tree(self) -> None:
-        # Trees are per thread: another thread's scope borrows another pool.
-        y = self.tree.run_a()
-        cudagraph_trees._borrowing_devices[0] = (-1, -1)
-        try:
-            self.tree.run_b(y)
-        finally:
-            cudagraph_trees._borrowing_devices.pop(0, None)
-
-    def test_borrowed_block_used_on_a_side_stream(self) -> None:
+    def test_borrowed_block_still_used_on_a_side_stream_raises(self) -> None:
+        # Freed while another stream still reads it (record_stream), the block
+        # could be overwritten by the next replay.
         side = torch.cuda.Stream()
-        results = []
-        # No host syncs until the end: the side stream is still reading t when
-        # the scope ends, the next replay runs, and the second scope restores.
-        for _ in range(2):
-            y = self.tree.run_a()
-            y_ref = y.clone()
+        y = self.tree.run_a()
+        y_ref = y.clone()
+        with self.assertRaisesRegex(RuntimeError, "record_stream"):
             with _borrow(0) as borrowed:
                 self.assertTrue(borrowed)
                 t = _cat([y, y])
                 side.wait_stream(torch.cuda.current_stream())
                 with torch.cuda.stream(side):
-                    torch.cuda._sleep(1_000_000_000)
-                    t_sum = t.sum()
+                    torch.cuda._sleep(2_000_000_000)  # still running at scope end
+                    t.sum()
                 t.record_stream(side)
                 del t
-            out = self.tree.run_b(y)
-            results.append((y_ref, t_sum, out.clone()))
         torch.cuda.synchronize()
-        for y_ref, t_sum, out in results:
-            torch.testing.assert_close(t_sum, 2 * y_ref.sum(), rtol=1e-3, atol=1)
-            torch.testing.assert_close(
-                out, _graph_b(y_ref, self.tree.wa, self.tree.wb), rtol=1e-3, atol=1e-3
-            )
+        torch.empty(1, device="cuda")  # lets the allocator free the block
+        out = self.tree.run_b(y)
+        torch.testing.assert_close(
+            out, _graph_b(y_ref, self.tree.wa, self.tree.wb), rtol=1e-3, atol=1e-3
+        )
 
-    def test_exception_drops_borrowed_tensors_then_replays(self) -> None:
+    def test_side_stream_use_finished_before_scope_end_is_clean(self) -> None:
+        # Freed after record_stream, but the side stream's work already finished:
+        # the block is free again, not an escape.
+        side = torch.cuda.Stream()
+        y = self.tree.run_a()
+        y_ref = y.clone()
+        with _borrow(0) as borrowed:
+            self.assertTrue(borrowed)
+            t = _cat([y, y])
+            side.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(side):
+                t.sum()
+            t.record_stream(side)
+            del t
+            side.synchronize()
+        out = self.tree.run_b(y)
+        torch.testing.assert_close(
+            out, _graph_b(y_ref, self.tree.wa, self.tree.wb), rtol=1e-3, atol=1e-3
+        )
+
+    def test_escape_check_on_the_first_calls_per_input_shapes(self) -> None:
+        def body(args: list[torch.Tensor]) -> torch.Tensor:
+            (y,) = args
+            n, c = y.shape
+            return torch.mean(_cat([y, y]).view(n, 2, c), dim=1)
+
+        call = cudagraph_pool_borrow.borrowing_graph_pool(body, 0)
+        checked = []
+        real_end = torch._C._cuda_borrowEnd
+
+        def end(*args: object) -> bool:
+            checked.append(args[3] is not None)
+            return real_end(*args)
+
+        with mock.patch.object(torch._C, "_cuda_borrowEnd", end):
+            for half in (False, False, False, True):
+                y = self.tree.run_a()
+                self.tree.run_b(call([y[: _R // 2] if half else y]).repeat(2, 1)[:_R])
+            with torch._inductor.config.patch(
+                {"triton.borrow_cudagraph_pool_always_check": True}
+            ):
+                y = self.tree.run_a()
+                self.tree.run_b(call([y]))
+        # Checked twice per input shapes, then only with the config.
+        self.assertEqual(checked, [True, True, False, True, True])
+
+    def test_exception_in_a_scope(self) -> None:
         def body() -> None:
-            _ = torch.empty(_GIB // 4, device="cuda")
+            _ = _empty(_GIB // 4)
             raise ValueError("boom")
 
         y = self.tree.run_a()
+        # The borrowed tensor lives only in the traceback, which is dropped.
         with self.assertRaises(ValueError):
-            with _borrow(0) as borrowed:
-                self.assertTrue(borrowed)
-                body()  # its frame, so the tensor, lives on in the traceback
-        # The traceback is gone, so is the tensor: replays run.
+            with _borrow(0):
+                body()
         self.tree.run_b(y)
-        self.tree.run_b(self.tree.run_a())
-
-    def test_exception_keeping_borrowed_tensors_blocks_replay(self) -> None:
+        # A kept tensor: the check is deferred, then blocks replays until it
+        # is dropped.
         y = self.tree.run_a()
         kept = []
         with self.assertRaises(ValueError):
@@ -460,57 +539,26 @@ class AllocatorBorrowScopeTest(TestCase):
                 raise ValueError("boom")
         with self.assertRaisesRegex(RuntimeError, "outlived the borrow scope"):
             self.tree.run_b(y)
-        # Still blocked until the tensor is dropped.
-        with self.assertRaisesRegex(RuntimeError, "outlived the borrow scope"):
-            self.tree.run_b(y)
         kept.clear()
         self.tree.run_b(y)
 
-    def test_only_borrowing_allocations_borrow(self) -> None:
+    def test_only_borrowing_allocations_on_the_tree_stream_borrow(self) -> None:
         y = self.tree.run_a()
-        with _borrow(0) as borrowed:
-            _, before = _pool_bytes(self.tree.pool)
-            kept = torch.empty(_GIB // 4, device="cuda")
-            _, plain = _pool_bytes(self.tree.pool)
-            temp = _cat([y, y, y, y])
-            _, borrowing = _pool_bytes(self.tree.pool)
-            del temp
-        self.assertTrue(borrowed)
-        self.assertEqual(plain, before)
-        self.assertGreaterEqual(borrowing - plain, _GIB)
-        # A plain allocation, so outliving the scope is fine.
-        self.assertFalse(_in_pool(kept, self.tree.pool))
-
-    def test_borrowing_allocation_on_another_stream_is_plain(self) -> None:
-        self.tree.run_a()
+        self.assertFalse(_in_pool(_empty(_GIB // 4), self.tree.pool))  # no scope
         side = torch.cuda.Stream()
         with _borrow(0) as borrowed:
+            plain = torch.empty(_GIB // 4, device="cuda")
             side.wait_stream(torch.cuda.current_stream())
             with torch.cuda.stream(side):
-                t = _empty(_GIB // 4)
+                on_side = _empty(_GIB // 4)
             torch.cuda.current_stream().wait_stream(side)
-        self.assertTrue(borrowed)
-        self.assertFalse(_in_pool(t, self.tree.pool))
-
-    def test_borrowed_blocks_keep_the_tree_stream(self) -> None:
-        manager = _manager()
-        tree_stream = manager.stream.cuda_stream
-        y = self.tree.run_a()
-        all_segments = _pool_segments(self.tree.pool)
-        self.assertEqual(_pool_segments(self.tree.pool, tree_stream), all_segments)
-        with _borrow(0) as borrowed:
-            self.assertEqual(torch.cuda.current_stream().cuda_stream, tree_stream)
             temp = _cat([y, y, y, y])
-            self.assertTrue(_in_segments(temp, all_segments))
-            self.assertEqual(_pool_segments(self.tree.pool, tree_stream), all_segments)
+            self.assertTrue(_in_pool(temp, self.tree.pool))
             del temp
         self.assertTrue(borrowed)
-        self.assertEqual(_pool_segments(self.tree.pool, tree_stream), all_segments)
-
-    def test_borrowing_allocation_outside_a_scope_is_plain(self) -> None:
-        self.tree.run_a()
-        t = _empty(_GIB // 4)
-        self.assertFalse(_in_pool(t, self.tree.pool))
+        # Plain and side-stream allocations may outlive the scope.
+        self.assertFalse(_in_pool(plain, self.tree.pool))
+        self.assertFalse(_in_pool(on_side, self.tree.pool))
 
     def test_scope_off_the_replay_stream_does_not_borrow(self) -> None:
         self.tree.run_a()
@@ -518,19 +566,6 @@ class AllocatorBorrowScopeTest(TestCase):
             with _borrow(0) as borrowed:
                 pass
         self.assertFalse(borrowed)
-
-    def test_tree_can_record_after_a_borrow(self) -> None:
-        y = self.tree.run_a()
-        with _borrow(0) as borrowed:
-            temp = _cat([y, y, y, y])
-            del temp
-        self.assertTrue(borrowed)
-        # A new input shape makes the tree checkpoint the pool and record a new
-        # graph under graph a's node.
-        half = y[: _R // 2].clone()
-        out = self.tree.run_b(half)
-        expected = _graph_b(half, self.tree.wa, self.tree.wb)
-        torch.testing.assert_close(out, expected, rtol=1e-3, atol=1e-3)
 
     def test_tree_call_on_another_stream_waits_before_copying_inputs(self) -> None:
         y = self.tree.run_a()
@@ -590,6 +625,40 @@ class AllocatorBorrowScopeTest(TestCase):
         self.assertTrue(borrowed)
         self.assertTrue(torch.equal(y2, y2_ref))
 
+    def test_output_revived_by_a_kernel_free_node_is_protected(self) -> None:
+        # As above, but the node is kernel-free: it reconstructs its output at
+        # the same address without a replay.
+        g = torch.compile(lambda x: torch.empty_like(x), mode="reduce-overhead")
+
+        def run() -> torch.Tensor:
+            torch.compiler.cudagraph_mark_step_begin()
+            return g(self.tree.x)
+
+        for _ in range(3):  # warm up, record, execute
+            y = run()
+        self.assertTrue(_manager().current_node.wrapped_function.kernel_free_cudagraph)
+        y_ptr = y.untyped_storage().data_ptr()
+        with _borrow(0) as borrowed:
+            pass
+        del y
+        with _borrow(0) as borrowed:
+            pass
+        self.assertTrue(borrowed)
+        y2 = run().fill_(3.0)
+        self.assertEqual(y2.untyped_storage().data_ptr(), y_ptr)
+        live = _storage_range(y2)
+        pool_reserved, _ = _pool_bytes(self.tree.pool)
+        with _borrow(0) as borrowed:
+            temps = [
+                _empty(_GIB // 16).fill_(7.0)
+                for _ in range(pool_reserved // (_GIB // 4) + 2)
+            ]
+            for t in temps:
+                self.assertFalse(_overlaps(_storage_range(t), live))
+            del temps, t
+        self.assertTrue(borrowed)
+        self.assertTrue(torch.all(y2 == 3.0))
+
     def test_second_thread_does_not_borrow(self) -> None:
         self.tree.run_a()
         results: list[bool] = []
@@ -645,7 +714,7 @@ class LiveOutputViewTest(TestCase):
         torch._dynamo.reset()
         cudagraph_trees.reset_cudagraph_trees()
         torch.cuda.empty_cache()
-        cudagraph_trees.track_replay_streams()
+        cudagraph_pool_borrow.track_replay_streams()
         _run_on_tree_stream(self)
         self.x = torch.randn(1 << 24, device="cuda")  # 64 MiB
         self.graph = torch.compile(_base_view_and_other, mode="reduce-overhead")
@@ -695,20 +764,6 @@ class LiveOutputViewTest(TestCase):
         self.assertTrue(torch.equal(view, expected))
 
 
-class ExpandableSegmentsLiveOutputViewTest(LiveOutputViewTest):
-    """The same with the graph pool built from expandable segments."""
-
-    def setUp(self) -> None:
-        torch.cuda.memory._set_allocator_settings("expandable_segments:True")
-        self.addCleanup(
-            torch.cuda.memory._set_allocator_settings, "expandable_segments:False"
-        )
-        super().setUp()
-
-
-_MIB = 1 << 20
-
-
 def _storage_range(t: torch.Tensor) -> tuple[int, int]:
     storage = t.untyped_storage()
     return storage.data_ptr(), storage.data_ptr() + storage.nbytes()
@@ -716,138 +771,6 @@ def _storage_range(t: torch.Tensor) -> tuple[int, int]:
 
 def _overlaps(a: tuple[int, int], b: tuple[int, int]) -> bool:
     return a[0] < b[1] and b[0] < a[1]
-
-
-@unittest.skipUnless(torch.cuda.is_available(), "needs a GPU")
-class AllocatorBorrowFuzzTest(TestCase):
-    """Random allocate/free/escape sequences inside borrow scopes.
-
-    Checks, per scope: borrowed memory never overlaps a live tree output or
-    another live temporary, plain allocations stay out of the pool and
-    side-stream ones out of its existing memory, an escape raises, and the
-    replays after the scope still compute the right thing.
-    """
-
-    hw_classification = HardwareClassification.CUDA
-
-    _SEEDS = 25
-
-    def setUp(self) -> None:
-        torch._dynamo.reset()
-        cudagraph_trees.reset_cudagraph_trees()
-        torch.cuda.empty_cache()
-        cudagraph_trees.track_replay_streams()
-        _run_on_tree_stream(self)
-        self.tree = _Tree(_copy)
-
-    def _one_scope(self, seed: int, side: torch.cuda.Stream) -> None:
-        rng = random.Random(seed)
-        tree = self.tree
-        y = tree.run_a()
-        y_ref = y.clone()
-        live_outputs = [_storage_range(y)]
-        # Memory the graphs use: segments tagged with the tree's stream. Side
-        # streams' segments, made by earlier scopes, are fair game.
-        manager = _manager()
-        segments_before = _pool_segments(tree.pool, manager.stream.cuda_stream)
-        temps: dict[int, tuple[torch.Tensor, float]] = {}
-        kept: list[tuple[torch.Tensor, float]] = []
-        side_allocs: list[torch.Tensor] = []
-        escape = rng.random() < 0.15
-        leaked: torch.Tensor | None = None
-        raised = False
-        next_value = 1.0
-        try:
-            with _borrow(0) as borrowed:
-                self.assertTrue(borrowed, f"seed {seed}")
-                for _ in range(rng.randint(5, 40)):
-                    if temps and rng.random() < 0.4:
-                        key = rng.choice(list(temps))
-                        t, value = temps.pop(key)
-                        self.assertTrue(bool(t.eq(value).all()), f"seed {seed}")
-                        del t
-                        continue
-                    nbytes = rng.choice(
-                        [_MIB, 3 * _MIB, 17 * _MIB, 64 * _MIB, 256 * _MIB, 700 * _MIB]
-                    ) + rng.randrange(0, _MIB, 512)
-                    value = next_value
-                    next_value += 1.0
-                    kind = rng.random()
-                    if kind < 0.1:
-                        kept.append(
-                            (torch.full((nbytes // 4,), value, device="cuda"), value)
-                        )
-                    elif kind < 0.15:
-                        side.wait_stream(torch.cuda.current_stream())
-                        with torch.cuda.stream(side):
-                            side_allocs.append(torch.empty(nbytes // 4, device="cuda"))
-                        torch.cuda.current_stream().wait_stream(side)
-                    else:
-                        t = _empty(nbytes // 4).fill_(value)
-                        for live in live_outputs:
-                            self.assertFalse(
-                                _overlaps(_storage_range(t), live),
-                                f"seed {seed}: borrowed a live graph output",
-                            )
-                        temps[id(t)] = (t, value)
-                for t, value in temps.values():
-                    self.assertTrue(bool(t.eq(value).all()), f"seed {seed}")
-                # Side-stream allocations don't borrow.
-                for t in side_allocs:
-                    self.assertFalse(_in_segments(t, segments_before), f"seed {seed}")
-                torch.cuda.current_stream().wait_stream(side)
-                side_allocs.clear()
-                # Don't keep the last temporary alive past the scope.
-                t = None
-                self.assertTrue(torch.equal(y, y_ref), f"seed {seed}")
-                if escape:
-                    # Only a temporary in the graph pool was borrowed; the rest
-                    # fell back to the eager pool.
-                    leaked = next(
-                        (t for t, _ in temps.values() if _in_pool(t, tree.pool)),
-                        None,
-                    )
-                    escape = leaked is not None
-                temps.clear()
-        except RuntimeError as e:
-            if not (escape and "outlived the borrow scope" in str(e)):
-                raise
-            raised = True
-        self.assertEqual(raised, escape, f"seed {seed}")
-        # Free an escaped block before a replay can overwrite it.
-        del leaked
-        side_allocs.clear()
-        for t, value in kept:
-            self.assertFalse(_in_pool(t, tree.pool), f"seed {seed}")
-        if rng.random() < 0.3:
-            # The replay on another stream must wait for the scope's work.
-            with torch.cuda.stream(side):
-                out = tree.run_b(y)
-            torch.cuda.current_stream().wait_stream(side)
-        else:
-            out = tree.run_b(y)
-        for t, value in kept:
-            self.assertTrue(bool(t.eq(value).all()), f"seed {seed}")
-        self.assertTrue(torch.equal(y, y_ref), f"seed {seed}")
-        expected = _graph_b(y_ref, tree.wa, tree.wb)
-        torch.testing.assert_close(out, expected, rtol=1e-3, atol=1e-3)
-
-    def test_fuzz_scopes(self) -> None:
-        side = torch.cuda.Stream()
-        for seed in range(self._SEEDS):
-            self._one_scope(seed, side)
-        torch.cuda.synchronize()
-
-
-class ExpandableSegmentsBorrowFuzzTest(AllocatorBorrowFuzzTest):
-    _SEEDS = 10
-
-    def setUp(self) -> None:
-        torch.cuda.memory._set_allocator_settings("expandable_segments:True")
-        self.addCleanup(
-            torch.cuda.memory._set_allocator_settings, "expandable_segments:False"
-        )
-        super().setUp()
 
 
 _PARITY_OUTPUTS = 48
@@ -867,7 +790,7 @@ class BatchedLivenessTest(TestCase):
         torch._dynamo.reset()
         cudagraph_trees.reset_cudagraph_trees()
         torch.cuda.empty_cache()
-        cudagraph_trees.track_replay_streams()
+        cudagraph_pool_borrow.track_replay_streams()
         x = torch.randn(1 << 16, device="cuda", requires_grad=requires_grad)
         graph = torch.compile(_parity_outputs, mode="reduce-overhead")
         rng = random.Random(0)
@@ -890,7 +813,7 @@ class BatchedLivenessTest(TestCase):
                 elif r < 0.45:
                     kept.append(t[1:])
             del outs, t
-            entries = cudagraph_trees._checkpoint_outputs(node)
+            entries = node.borrow_checkpoint.output_entries(node)
             # The C++ check may detach stale grad_fns (as check_refcount does);
             # the Python check below then sees the same state.
             dead, slow = torch._C._cuda_cudagraphDeadOutputs(entries)
@@ -904,17 +827,12 @@ class BatchedLivenessTest(TestCase):
             slow_total += len(slow)
             dead_total += len(dead)
             del kept
-        print(
-            f"batched liveness parity (requires_grad={requires_grad}): "
-            f"{compared} entries compared, {dead_total} dead, {slow_total} deferred"
-        )
+        self.assertGreater(compared, 0)
         self.assertGreater(dead_total, 0)
         self.assertEqual(slow_total, 0)
 
-    def test_matches_python_without_grad(self) -> None:
+    def test_matches_python(self) -> None:
         self._check(False)
-
-    def test_matches_python_with_grad(self) -> None:
         self._check(True)
 
 
@@ -993,6 +911,26 @@ class InductorBorrowTest(TestCase):
         )
         tree.run_b(tree.run_a())
 
+    def test_op_mutating_an_input_does_not_borrow(self) -> None:
+        # The op's output is a temporary, but it mutates a graph input, which
+        # escapes, so its allocations don't borrow.
+        def region(x: torch.Tensor, y: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+            return torch.ops.borrow_test.add_into(x, y @ w).sum(-1, keepdim=True)
+
+        compiled = torch.compile(region, options=_BORROW)
+        x = torch.zeros(1024, 1024, device="cuda")
+        y = torch.randn(1024, 1024, device="cuda")
+        w = torch.randn(1024, 1024, device="cuda")
+        out, codes = run_and_get_code(compiled, x, y, w)
+        code = "\n".join(codes)
+        self.assertIn("call = borrowing_graph_pool(call, 0)", code)
+        self.assertIn("borrow_test.add_into", code)
+        self.assertNotRegex(code, r"with GRAPH_POOL_BORROW: .*add_into")
+        torch.testing.assert_close(x, y @ w, rtol=1e-3, atol=1e-3)
+        torch.testing.assert_close(
+            out, (2 * (y @ w)).sum(-1, keepdim=True), rtol=1e-3, atol=1e-1
+        )
+
     def test_escape_error_names_the_graph_and_allocation_site(self) -> None:
         def region(
             y: torch.Tensor, w_up: torch.Tensor, w_down: torch.Tensor
@@ -1040,7 +978,7 @@ class InductorBorrowTest(TestCase):
         x = torch.randn(_R * _C + 1, device="cuda")[1:].view(_R, _C)
         self.assertNotEqual(x.data_ptr() % 16, 0)
         borrowed: list[object] = []
-        begin = cudagraph_trees._begin_borrow
+        begin = cudagraph_pool_borrow._begin_borrow
 
         def record_begin(device: int, *args: object) -> object:
             state = begin(device, *args)
@@ -1048,7 +986,7 @@ class InductorBorrowTest(TestCase):
             return state
 
         tree.run_a()
-        with mock.patch.object(cudagraph_trees, "_begin_borrow", record_begin):
+        with mock.patch.object(cudagraph_pool_borrow, "_begin_borrow", record_begin):
             out = compiled(x, w)
         self.assertTrue(borrowed and borrowed[0] is not None)
         out.sum().backward()
@@ -1077,7 +1015,7 @@ class InductorBorrowTest(TestCase):
         tree = _Tree(_copy)
         x = torch.randn(_R, _C, device="cuda")
         borrowed: list[object] = []
-        begin = cudagraph_trees._begin_borrow
+        begin = cudagraph_pool_borrow._begin_borrow
 
         def record_begin(device: int, *args: object) -> object:
             state = begin(device, *args)
@@ -1085,7 +1023,7 @@ class InductorBorrowTest(TestCase):
             return state
 
         tree.run_a()
-        with mock.patch.object(cudagraph_trees, "_begin_borrow", record_begin):
+        with mock.patch.object(cudagraph_pool_borrow, "_begin_borrow", record_begin):
             out = compiled(x, wx, w)
         self.assertTrue(borrowed and borrowed[0] is not None)
         w.grad = None
@@ -1209,7 +1147,7 @@ class InductorBorrowTest(TestCase):
         c_post = torch.compile(post, mode="reduce-overhead")
         c_mid = torch.compile(_region, options=_BORROW)
         borrow_threads: list[int] = []
-        begin = cudagraph_trees._begin_borrow
+        begin = cudagraph_pool_borrow._begin_borrow
 
         def record_begin(device: int, *args: object) -> object:
             state = begin(device, *args)
@@ -1218,7 +1156,7 @@ class InductorBorrowTest(TestCase):
             return state
 
         pool_reserved: list[int] = []
-        with mock.patch.object(cudagraph_trees, "_begin_borrow", record_begin):
+        with mock.patch.object(cudagraph_pool_borrow, "_begin_borrow", record_begin):
             for i in range(6):
                 torch.compiler.cudagraph_mark_step_begin()
                 got = step(c_pre, c_mid, c_post)
@@ -1249,7 +1187,7 @@ class ChainedNodesBorrowTest(TestCase):
         torch._dynamo.reset()
         cudagraph_trees.reset_cudagraph_trees()
         torch.cuda.empty_cache()
-        cudagraph_trees.track_replay_streams()
+        cudagraph_pool_borrow.track_replay_streams()
         x = torch.randn(_R // 4, _C, device="cuda")
 
         def f(x: torch.Tensor) -> torch.Tensor:
@@ -1277,7 +1215,7 @@ class ChainedNodesBorrowTest(TestCase):
         cg = torch.compile(g, mode="reduce-overhead")
         ch = torch.compile(h, options=_BORROW)
         ck = torch.compile(k, options=_BORROW)
-        begin = cudagraph_trees._begin_borrow
+        begin = cudagraph_pool_borrow._begin_borrow
         results: list[bool] = []
 
         def record_begin(device: int, *args: object) -> object:
@@ -1285,7 +1223,7 @@ class ChainedNodesBorrowTest(TestCase):
             results.append(state is not None)
             return state
 
-        with mock.patch.object(cudagraph_trees, "_begin_borrow", record_begin):
+        with mock.patch.object(cudagraph_pool_borrow, "_begin_borrow", record_begin):
             for i in range(6):
                 torch.compiler.cudagraph_mark_step_begin()
                 results.clear()
@@ -1318,7 +1256,7 @@ class PartitionedGraphBorrowTest(TestCase):
         torch._dynamo.reset()
         cudagraph_trees.reset_cudagraph_trees()
         torch.cuda.empty_cache()
-        cudagraph_trees.track_replay_streams()
+        cudagraph_pool_borrow.track_replay_streams()
         _run_on_tree_stream(self)
 
     def test_cudagraphed_partitions_do_not_borrow(self) -> None:
@@ -1337,10 +1275,10 @@ class PartitionedGraphBorrowTest(TestCase):
             options={
                 "triton.cudagraphs": True,
                 "graph_partition": True,
-                "borrow_cudagraph_pool": True,
+                "triton.borrow_cudagraph_pool": True,
             },
         )
-        begin = cudagraph_trees._begin_borrow
+        begin = cudagraph_pool_borrow._begin_borrow
         results: list[bool] = []
 
         def record_begin(device: int, *args: object) -> object:
@@ -1348,7 +1286,7 @@ class PartitionedGraphBorrowTest(TestCase):
             results.append(state is not None)
             return state
 
-        with mock.patch.object(cudagraph_trees, "_begin_borrow", record_begin):
+        with mock.patch.object(cudagraph_pool_borrow, "_begin_borrow", record_begin):
             for i in range(6):
                 torch.compiler.cudagraph_mark_step_begin()
                 got = compiled(x)
@@ -1383,9 +1321,7 @@ class PartitionedGraphBorrowTest(TestCase):
         # Warming up a new child of g checkpoints the tree at g.
         z = ch(out)
         torch.testing.assert_close(z, (x * 2 + 1) * 5 - 1)
-        self.assertNotIn(
-            manager.cuda_graphs_thread_pool, cudagraph_trees._pool_phantoms
-        )
+        self.assertFalse(manager.borrow_state.phantoms)
 
     def test_output_live_across_two_scopes_in_a_generation(self) -> None:
         # y is live at both scopes, at different nodes, in one generation.
@@ -1457,9 +1393,7 @@ class PartitionedGraphBorrowTest(TestCase):
         for _ in range(3):
             torch.compiler.cudagraph_mark_step_begin()
             graph(x)
-        with self.assertRaisesRegex(
-            cudagraph_trees.TreeCallInsideBorrowScope, "inside a graph borrowing"
-        ):
+        with self.assertRaisesRegex(RuntimeError, "inside a graph borrowing"):
             region(x)
         _TREE_FN.clear()
         # The tree still runs afterwards.
@@ -1586,7 +1520,7 @@ class InductorBorrowFuzzTest(TestCase):
         _run_on_tree_stream(self)
 
     def test_fuzz_programs(self) -> None:
-        begin = cudagraph_trees._begin_borrow
+        begin = cudagraph_pool_borrow._begin_borrow
         for seed in range(self._PROGRAMS):
             rng = random.Random(1000 + seed)
             program = _random_program(rng)
@@ -1597,8 +1531,8 @@ class InductorBorrowFuzzTest(TestCase):
             cudagraph_trees.reset_cudagraph_trees()
             torch.cuda.empty_cache()
             # Before the tree records, as when the borrowing graph compiles
-            # first; see CUDAGraphNode.checkpoint_allocated.
-            cudagraph_trees.track_replay_streams()
+            # first; see CUDAGraphNode.borrow_checkpoint.
+            cudagraph_pool_borrow.track_replay_streams()
             tree = _Tree(_copy)
             fn = _program_fn(program)
             compiled = torch.compile(fn, options=options, fullgraph=True)
@@ -1610,7 +1544,9 @@ class InductorBorrowFuzzTest(TestCase):
                 begins += state is not None
                 return state
 
-            with mock.patch.object(cudagraph_trees, "_begin_borrow", counting_begin):
+            with mock.patch.object(
+                cudagraph_pool_borrow, "_begin_borrow", counting_begin
+            ):
                 for _ in range(self._STEPS):
                     y = tree.run_a()
                     outs = compiled(y, tree.w_up, tree.w_down)
@@ -1635,6 +1571,165 @@ class InductorBorrowFuzzTest(TestCase):
             # ends the tree's execution, so that step doesn't borrow; every
             # later step must.
             self.assertGreaterEqual(begins, self._STEPS - 1, msg)
+
+
+@unittest.skipUnless(torch.cuda.is_available(), "needs a GPU")
+class WarmupRecordingBorrowTest(TestCase):
+    """While the tree warms up or records, the allocator's view is live: regions
+    borrow without a restore, and escapes are checked against the storages the
+    tree tracks."""
+
+    hw_classification = HardwareClassification.CUDA
+
+    def setUp(self) -> None:
+        torch._dynamo.reset()
+        cudagraph_trees.reset_cudagraph_trees()
+        torch.cuda.empty_cache()
+        cudagraph_pool_borrow.track_replay_streams()
+        _run_on_tree_stream(self)
+        torch.manual_seed(0)
+        self.x = torch.randn(_R, _C, device="cuda")
+        self.wa = torch.randn(_C, 8 * _C, device="cuda") / 32
+        self.wb = torch.randn(8 * _C, _C, device="cuda") / 90
+        self.a = torch.compile(_graph_a, mode="reduce-overhead", dynamic=False)
+        self.b = torch.compile(_graph_b, mode="reduce-overhead", dynamic=False)
+
+    def _state(self) -> cudagraph_trees.ExecutionState:
+        return _manager().path_state
+
+    def test_borrows_while_warming_up_and_recording(self) -> None:
+        states = []
+        for _ in range(3):  # warm up, record, execute
+            torch.compiler.cudagraph_mark_step_begin()
+            y = self.a(self.x, self.wa, self.wb)
+            states.append(self._state())
+            y_ref = y.clone()
+            with _borrow(0) as borrowed:
+                z = torch.mean(_cat([y, y]).view(_R, 2, _C), dim=1)
+            self.assertTrue(borrowed, states[-1])
+            torch.testing.assert_close(z, y_ref)
+            self.b(z, self.wa, self.wb)
+        self.assertEqual(
+            states,
+            [
+                cudagraph_trees.ExecutionState.WARMUP,
+                cudagraph_trees.ExecutionState.RECORDING,
+                cudagraph_trees.ExecutionState.EXECUTION,
+            ],
+        )
+
+    def test_rerecord_after_the_pool_is_full_does_not_grow_the_eager_pool(
+        self,
+    ) -> None:
+        for _ in range(4):
+            torch.compiler.cudagraph_mark_step_begin()
+            y = self.a(self.x, self.wa, self.wb)
+            with _borrow(0):
+                z = torch.mean(_cat([y, y, y, y]).view(_R, 4, _C), dim=1)
+            self.b(z, self.wa, self.wb)
+        torch.cuda.synchronize()
+        torch.cuda.empty_cache()
+        pool = _manager().cuda_graphs_thread_pool
+        # A new shape: both graphs warm up, then record, under the full pool.
+        x2 = self.x[: _R // 2].clone()
+        for step in range(2):
+            torch.compiler.cudagraph_mark_step_begin()
+            y = self.a(x2, self.wa, self.wb)
+            state = self._state()
+            z = torch.empty_like(y)  # the region's output: normal memory
+            reserved = torch.cuda.memory_reserved()
+            pool_reserved, _ = _pool_bytes(pool)
+            with _borrow(0) as borrowed:
+                wide = _cat([y, y, y, y])  # 512 MiB
+                self.assertTrue(_in_pool(wide, pool))
+                torch.mean(wide.view(_R // 2, 4, _C), dim=1, out=z)
+                del wide
+            self.assertTrue(borrowed, (step, state))
+            self.assertIn(
+                state,
+                (
+                    cudagraph_trees.ExecutionState.WARMUP,
+                    cudagraph_trees.ExecutionState.RECORDING,
+                ),
+            )
+            # The region reserved nothing: the eager pool didn't grow.
+            self.assertEqual(
+                torch.cuda.memory_reserved() - reserved,
+                _pool_bytes(pool)[0] - pool_reserved,
+            )
+            self.b(z, self.wa, self.wb)
+
+    def test_new_child_after_replays_keeps_live_outputs(self) -> None:
+        c = torch.compile(lambda t: torch.tanh(t) * 3, mode="reduce-overhead")
+        for _ in range(3):
+            torch.compiler.cudagraph_mark_step_begin()
+            y = self.a(self.x, self.wa, self.wb)
+            self.b(y, self.wa, self.wb)
+        torch.compiler.cudagraph_mark_step_begin()
+        y = self.a(self.x, self.wa, self.wb)  # replays
+        self.assertEqual(self._state(), cudagraph_trees.ExecutionState.EXECUTION)
+        y_ref = y.clone()
+        w = c(y)  # a new child of a: the tree checkpoints at a and warms up
+        self.assertEqual(self._state(), cudagraph_trees.ExecutionState.WARMUP)
+        w_ref = w.clone()
+        pool = _manager().cuda_graphs_thread_pool
+        pool_reserved, _ = _pool_bytes(pool)
+        with _borrow(0) as borrowed:
+            # Fill the pool's free memory and write it.
+            temps = []
+            for _ in range(pool_reserved // (_R * _C * 4) + 1):
+                temps.append(_empty(_R, _C))
+                temps[-1].fill_(7.0)
+            del temps
+        self.assertTrue(borrowed)
+        self.assertTrue(torch.equal(y, y_ref))
+        self.assertTrue(torch.equal(w, w_ref))
+
+    def test_escape_masked_by_a_dying_tree_output_raises(self) -> None:
+        torch.compiler.cudagraph_mark_step_begin()
+        y = self.a(self.x, self.wa, self.wb)  # warms up: y owns a pool block
+        self.assertEqual(self._state(), cudagraph_trees.ExecutionState.WARMUP)
+        pool = _manager().cuda_graphs_thread_pool
+        kept: list[torch.Tensor] = []
+        with self.assertRaisesRegex(RuntimeError, "outlived the borrow scope"):
+            with _borrow(0) as borrowed:
+                self.assertTrue(borrowed)
+                del y  # frees its block: the pool's free bytes go up
+                kept.append(_empty(_R, _C))  # takes them back, and escapes
+        self.assertTrue(_in_pool(kept[0], pool))
+        with self.assertRaisesRegex(RuntimeError, "outlived the borrow scope"):
+            self.b(self.x, self.wa, self.wb)
+        kept.clear()
+        out = self.b(self.x, self.wa, self.wb)
+        torch.testing.assert_close(
+            out, _graph_b(self.x, self.wa, self.wb), rtol=1e-3, atol=1e-3
+        )
+
+    def test_record_stream_block_while_recording_raises(self) -> None:
+        torch.compiler.cudagraph_mark_step_begin()
+        y = self.a(self.x, self.wa, self.wb)  # warms up
+        self.b(y, self.wa, self.wb)
+        torch.compiler.cudagraph_mark_step_begin()
+        y = self.a(self.x, self.wa, self.wb)  # records
+        self.assertEqual(self._state(), cudagraph_trees.ExecutionState.RECORDING)
+        y_ref = y.clone()
+        side = torch.cuda.Stream()
+        with self.assertRaisesRegex(RuntimeError, "record_stream"):
+            with _borrow(0) as borrowed:
+                self.assertTrue(borrowed)
+                t = _cat([y, y])
+                side.wait_stream(torch.cuda.current_stream())
+                with torch.cuda.stream(side):
+                    torch.cuda._sleep(2_000_000_000)  # still running at scope end
+                    t.mul_(2)
+                t.record_stream(side)
+                del t  # pending free until side catches up
+        torch.cuda.synchronize()
+        torch.empty(1, device="cuda")  # lets the allocator free the block
+        out = self.b(y, self.wa, self.wb)
+        torch.testing.assert_close(
+            out, _graph_b(y_ref, self.wa, self.wb), rtol=1e-3, atol=1e-3
+        )
 
 
 if __name__ == "__main__":

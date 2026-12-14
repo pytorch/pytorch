@@ -3369,11 +3369,11 @@ class BaseSchedulerNode:
                     input_buf
                     and V.graph.wrapper_code.can_reuse(input_buf, self)
                     and not isinstance(input_buf.defining_op, NopKernelSchedulerNode)
-                    # An intermediate may be borrowed memory; an output must not
-                    # alias it.
+                    # A buffer that doesn't borrow (e.g. an output) must not take
+                    # over borrowed memory.
                     and not (
-                        V.graph.wrapper_code.borrow_escapes(buf.get_name())
-                        and read.name not in self.scheduler.name_to_donated_buffer
+                        not V.graph.wrapper_code.borrows(buf_node)
+                        and V.graph.wrapper_code.borrows(input_buf.node)
                     )
                 ):
                     if input_buf.users is None:
