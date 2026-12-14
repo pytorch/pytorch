@@ -79,6 +79,7 @@ from torch.testing._internal.common_device_type import (
 from torch.testing._internal.common_utils import (
     instantiate_parametrized_tests,
     parametrize,
+    recover_orig_fp32_precision,
     run_tests,
     subtest,
     TestCase,
@@ -442,9 +443,19 @@ class TestCutlassTemplateEligibility(TestCase):
     def test_cuda_arch(self, arch, supported):
         self._check_eligibility("cuda", arch, supported)
 
-    @parametrize("device_type", ("xpu", "cpu"))
-    def test_other_device(self, device_type):
-        self._check_eligibility(device_type, None, device_type == "xpu")
+    @parametrize(
+        "arch,supported",
+        (
+            ("Xe12", True),
+            ("Xe20", True),
+            (None, False),
+        ),
+    )
+    def test_xpu_arch(self, arch, supported):
+        self._check_eligibility("xpu", arch, supported)
+
+    def test_other_device(self):
+        self._check_eligibility("cpu", None, False)
 
     def _check_eligibility(self, device_type, arch, supported):
         from torch._inductor.ir import FixedLayout
@@ -459,7 +470,11 @@ class TestCutlassTemplateEligibility(TestCase):
             mock.patch.object(torch.version, "hip", None),
             mock.patch(
                 "torch._inductor.codegen.cutlass.utils.get_cuda_arch", return_value=arch
-            ) as get_arch,
+            ) as get_cuda_arch,
+            mock.patch(
+                "torch._inductor.codegen.cutlass.utils.get_xpu_arch_for_sycl_tla",
+                return_value=arch,
+            ) as get_xpu_arch,
             mock.patch(
                 "torch._inductor.codegen.cutlass.utils.try_import_cutlass",
                 return_value=True,
@@ -472,7 +487,8 @@ class TestCutlassTemplateEligibility(TestCase):
             self.assertEqual(result, supported)
         self.assertEqual(import_cutlass.call_count, int(supported))
         self.assertEqual(use_template.call_count, int(supported))
-        self.assertEqual(get_arch.call_count, int(device_type == "cuda"))
+        self.assertEqual(get_cuda_arch.call_count, int(device_type == "cuda"))
+        self.assertEqual(get_xpu_arch.call_count, int(device_type == "xpu"))
 
 
 class TestUtils(TestCase):
@@ -828,6 +844,25 @@ class TestDeviceTflopsTritonFallback(TestCase):
         with mock.patch.object(inductor_utils, "datasheet_tops", return_value=None):
             ret = get_device_tflops(torch.float16)
         self.assertGreater(ret, 10.0)
+
+    @unittest.skipIf(not torch.cuda.is_available(), "skip if no device")
+    @recover_orig_fp32_precision
+    def test_get_device_tflops_tracks_tf32_toggle(self):
+        def fake_datasheet_tops(dtype, is_tf32, device_name):
+            return 100.0 if is_tf32 else 10.0
+
+        with (
+            mock.patch.object(
+                inductor_utils, "_get_device_info_key", return_value="fake_gpu"
+            ),
+            mock.patch.object(
+                inductor_utils, "datasheet_tops", side_effect=fake_datasheet_tops
+            ),
+        ):
+            torch.backends.cuda.matmul.fp32_precision = "ieee"
+            self.assertEqual(get_device_tflops(torch.float32), 10.0)
+            torch.backends.cuda.matmul.fp32_precision = "tf32"
+            self.assertEqual(get_device_tflops(torch.float32), 100.0)
 
 
 instantiate_device_type_tests(TestUtils, globals(), allow_xpu=True)
