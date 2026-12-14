@@ -779,6 +779,38 @@ class TestDTensorOptimizer(DTensorContinuousTestBase):
             "after warmup)",
         )
 
+    @with_comms
+    def test_fused_adam_updates_redistributed_state(self):
+        # _fused_adam_ updates exp_avgs and exp_avg_sqs in place, besides the
+        # params. A state placed unlike its param is redistributed like it,
+        # and the update must still reach the state, not just its copy.
+        mesh = self.build_device_mesh()
+        tensors = [
+            torch.rand(2 * self.world_size, 3, device=self.device_type)
+            for _ in range(4)  # param, grad, exp_avg, exp_avg_sq
+        ]
+        placements = [Shard(0), Shard(0), Replicate(), Shard(0)]
+        dist_tensors = [
+            distribute_tensor(t.clone(), mesh, [p]) for t, p in zip(tensors, placements)
+        ]
+        step = torch.tensor(1.0, device=self.device_type)
+        dist_step = distribute_tensor(step.clone(), mesh, [Replicate()])
+        hparams = {
+            "lr": 0.1,
+            "beta1": 0.9,
+            "beta2": 0.99,
+            "weight_decay": 0.0,
+            "eps": 1e-8,
+            "amsgrad": False,
+            "maximize": False,
+        }
+        fused_adam = torch.ops.aten._fused_adam_.default
+        fused_adam(*([t] for t in tensors), [], [step], **hparams)
+        fused_adam(*([t] for t in dist_tensors), [], [dist_step], **hparams)
+        for t, dist_t, placement in zip(tensors, dist_tensors, placements):
+            self.assertEqual(dist_t.placements, (placement,))
+            self.assertEqual(dist_t.full_tensor(), t)
+
 
 instantiate_parametrized_tests(TestDTensorOptimizer)
 
