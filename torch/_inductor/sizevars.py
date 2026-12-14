@@ -161,7 +161,11 @@ def stride_at(index: sympy.Expr, var: sympy.Symbol):
         return sympy.S.Zero
     replacement = {var: var + 1}
     new_index = sympy_subs(index, replacement)  # type: ignore[arg-type]
-    return sympy.simplify(new_index - index)
+    delta = new_index - index
+    # sympy.simplify can call .diff() on a nested relational, which raises
+    if delta.has(sympy.Rel):
+        return delta
+    return sympy.simplify(delta)
 
 
 @functools.lru_cache
