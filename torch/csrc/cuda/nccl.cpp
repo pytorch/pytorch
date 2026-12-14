@@ -12,6 +12,7 @@
 #include <nccl.h>
 
 #include <sched.h>
+#include <exception>
 #include <limits>
 #include <sstream>
 #include <type_traits>
@@ -405,6 +406,12 @@ AutoNcclGroup::AutoNcclGroup(ncclComm_t comm, bool comm_nonblocking)
 // NOLINTNEXTLINE(bugprone-exception-escape)
 AutoNcclGroup::~AutoNcclGroup() noexcept(false) {
 #if defined(NCCL_MAJOR)
+  // If a collective inside the group already threw, still close the group but
+  // don't throw again: a second exception during unwinding calls std::terminate.
+  if (std::uncaught_exceptions() > 0) {
+    (void)ncclGroupEnd();
+    return;
+  }
   if (comm_nonblocking_ && comm_ != nullptr) {
     detail::NCCL_CHECK_TIMEOUT(ncclGroupEnd(), comm_);
   } else {

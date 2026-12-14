@@ -235,6 +235,17 @@ class TestNCCL(TestCase):
             nccl.reduce_scatter(t, t)
 
     @skip_but_pass_in_sandcastle_if(IS_WINDOWS, "NCCL doesn't support Windows")
+    def test_invalid_op_raises(self, device):
+        # https://github.com/pytorch/pytorch/issues/150836
+        t = torch.tensor([1.0, 2.0, 3.0], device="cuda:0")
+        out = torch.zeros_like(t)
+        for op in (0xFF, 0xAA):
+            with self.assertRaisesRegex(RuntimeError, "NCCL Error"):
+                nccl.reduce([t], output=out, root=0, op=op)
+            with self.assertRaisesRegex(RuntimeError, "NCCL Error"):
+                nccl.all_reduce([t], op=op)
+
+    @skip_but_pass_in_sandcastle_if(IS_WINDOWS, "NCCL doesn't support Windows")
     @skip_but_pass_in_sandcastle_if(not TEST_MULTIGPU, "only one GPU detected")
     @dtypes(*datatypes)
     def test_all_gather(self, device, dtype):
