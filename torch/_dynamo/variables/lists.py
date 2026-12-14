@@ -2841,6 +2841,11 @@ class ByteArrayVariable(VariableTracker):
         # Unbound subclass call: see bytearray_remove.
         if not isinstance(self, ByteArrayVariable):
             return None
+        # A graph op can write an existing bytearray through a shared buffer
+        # (torch.frombuffer), so copying its trace-time bytes may return stale
+        # data. Leave an existing bytearray to eager, as reverse does.
+        if self.source is not None:
+            return None
         return self._bytearray_case_method(tx, "copy", args, kwargs)
 
     def bytearray_join(

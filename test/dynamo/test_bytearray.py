@@ -1989,7 +1989,9 @@ class ByteArrayTest(torch._dynamo.test_case.TestCase):
             b.copy(x=1)
 
     def test_input_bytearray_copy(self):
-        @torch.compile(backend="eager", fullgraph=True)
+        # copy() of an input bytearray graph breaks, see
+        # test_copy_existing_bytearray_with_export.
+        @torch.compile(backend="eager")
         def f(a, x):
             c = a.copy()
             c.reverse()
@@ -1998,7 +2000,6 @@ class ByteArrayTest(torch._dynamo.test_case.TestCase):
             return c, c, x + 1
 
         x = torch.ones(1)
-        # The second input checks that the copied bytes are guarded.
         for data in (b"abc", b"xyz"):
             a = bytearray(data)
             c, c2, y = f(a, x)
@@ -2023,6 +2024,24 @@ class ByteArrayTest(torch._dynamo.test_case.TestCase):
         ):
             run(torch.compile(f, backend="eager", fullgraph=True))
         # The tensor shares the buffer, so the graph must read the new bytes.
+        self.assertEqual(run(torch.compile(f, backend="eager")), run(f))
+
+    def test_copy_existing_bytearray_with_export(self):
+        def f(value, tensor):
+            tensor.add_(1)
+            return value.copy()
+
+        def run(fn):
+            value = bytearray(b"\x01\x02\x03")
+            tensor = torch.frombuffer(value, dtype=torch.uint8)
+            return fn(value, tensor), value
+
+        with self.assertRaisesRegex(
+            torch._dynamo.exc.Unsupported,
+            "Dynamo does not know how to trace method `copy` of class `bytearray`",
+        ):
+            run(torch.compile(f, backend="eager", fullgraph=True))
+        # The graph writes the shared buffer, so copy() must see the new bytes.
         self.assertEqual(run(torch.compile(f, backend="eager")), run(f))
 
     def test_reverse_copy_subclass(self):
