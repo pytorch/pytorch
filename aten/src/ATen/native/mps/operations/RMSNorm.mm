@@ -37,6 +37,20 @@ std::tuple<Tensor, Tensor> _fused_rms_norm_mps(const Tensor& input,
   const auto dtype = input.scalar_type();
   TORCH_CHECK_NOT_IMPLEMENTED(
       supportedFloatingType(dtype), "\"_fused_rms_norm_mps\" not implemented for '", dtype, "'");
+  if (weight.defined()) {
+    TORCH_CHECK_TYPE(
+        weight.scalar_type() == dtype,
+        "Expected weight to have same dtype as input (",
+        dtype,
+        "), but got ",
+        weight.scalar_type());
+    TORCH_CHECK(
+        weight.device() == input.device(),
+        "Expected weight to be on the same device as input (",
+        input.device(),
+        "), but got ",
+        weight.device());
+  }
 
   auto X = input.expect_contiguous();
   const std::optional<Tensor> gamma =

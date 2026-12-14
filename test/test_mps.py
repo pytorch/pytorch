@@ -10183,6 +10183,15 @@ for dtype, tol in {tols}.items():
         self.assertEqual(rstd_n0.dtype, torch.float32)
         self.assertTrue(torch.isnan(rstd_n0).all())
 
+        # Mismatched weight dtype or device raises cleanly
+        x_chk = torch.randn(2, 16, dtype=torch.float32, device="mps")
+        w_f16 = torch.ones(16, dtype=torch.float16, device="mps")
+        with self.assertRaises(TypeError):
+            torch.ops.aten._fused_rms_norm(x_chk, [16], w_f16, eps)
+        w_cpu = torch.ones(16, dtype=torch.float32, device="cpu")
+        with self.assertRaises(RuntimeError):
+            torch.ops.aten._fused_rms_norm(x_chk, [16], w_cpu, eps)
+
     # https://github.com/pytorch/pytorch/issues/111374
     def test_lerp_inf(self):
         inf = float("inf")
