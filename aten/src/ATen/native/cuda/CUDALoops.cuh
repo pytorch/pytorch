@@ -728,8 +728,10 @@ __device__ __forceinline__ void inner_contiguous_load_arg(
     const array_t& data,
     const offsets_t& offsets) {
   using arg_t = std::tuple_element_t<arg_index, args_t>;
-  const auto v = memory::load_vector<vec_size>(
-      reinterpret_cast<const arg_t*>(data[arg_index + 1] + offsets[arg_index + 1]), 0);
+  using vec_t = memory::aligned_vector<arg_t, vec_size>;
+  // Plain vector load avoids memory::load_vector's gfx942 nontemporal path, which hurts unary ops.
+  const vec_t v = *reinterpret_cast<const vec_t*>(
+      data[arg_index + 1] + offsets[arg_index + 1]);
 #pragma unroll
   for (int j = 0; j < vec_size; j++) {
     std::get<arg_index>(args[j]) = v.val[j];
