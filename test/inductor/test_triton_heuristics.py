@@ -945,7 +945,7 @@ class TestTritonHeuristics(TestCase):
         self.assertFalse(should_use(2048, 16384, 1, num_sm=148))
 
         # The plan's X128/R8/one-warp first stage is offered without
-        # max-autotune too.
+        # max-autotune too, but only where it can win.
         sm100 = DeviceProperties(
             type="cuda",
             index=0,
@@ -958,14 +958,15 @@ class TestTritonHeuristics(TestCase):
             warp_size=32,
         )
 
-        def outer_configs(max_autotune):
+        def outer_configs(max_autotune, x=262144, r=512, num_load=2):
             return {
                 (c.kwargs["XBLOCK"], c.kwargs["R0_BLOCK"], c.num_warps)
                 for c in _reduction_configs(
-                    size_hints={"x": 16384, "r0_": 256},
+                    size_hints={"x": x, "r0_": r},
                     inductor_meta={
                         "max_autotune": max_autotune,
                         "reduction_hint": ReductionHint.OUTER,
+                        "num_load": num_load,
                     },
                     triton_meta={"device": sm100},
                 )
@@ -973,6 +974,9 @@ class TestTritonHeuristics(TestCase):
 
         self.assertIn((128, 8, 1), outer_configs(max_autotune=False))
         self.assertIn((128, 8, 1), outer_configs(max_autotune=True))
+        self.assertNotIn((128, 8, 1), outer_configs(False, x=16384))
+        self.assertNotIn((128, 8, 1), outer_configs(False, r=128, num_load=1))
+        self.assertIn((128, 8, 1), outer_configs(True, x=16384))
 
     def test_reduction_min_block_preserves_tile_product(self):
         cfg = _enforce_reduction_config_block_minimums(

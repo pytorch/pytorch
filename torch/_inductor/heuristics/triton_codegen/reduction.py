@@ -506,6 +506,11 @@ class ReductionHeuristic(CodegenConfigHeuristics):
                 inner_configs.append(sm103_config)
             return configs + inner_configs
         elif reduction_hint == ReductionHint.OUTER:
+            # Without max-autotune, benchmark X128/R8 only where it can win: at
+            # least 512 one-warp CTAs, and not a single-load reduction of <=128 rows.
+            short_single_load = inductor_meta.get("num_load", 0) == 1 and rnumel <= 128
+            if size_hints["x"] < 65536 or short_single_load:
+                return configs + [outer_config]
             return configs + [outer_config] + large_output_outer_configs
         elif reduction_hint == ReductionHint.OUTER_TINY:
             return configs + [tiny_config]
