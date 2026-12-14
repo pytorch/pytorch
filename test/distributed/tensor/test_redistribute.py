@@ -685,6 +685,30 @@ class RedistributeTest(DTensorContinuousTestBase):
                 comm_mode.get_comm_counts()[funcol.reduce_scatter_tensor], 1
             )
 
+    @parametrize("dtype", [torch.float32, torch.bfloat16, torch.float64])
+    def test_partial_max_min_propagates_nan(self, dtype):
+        # Reducing Partial("max"/"min") must propagate NaN like torch.amax/amin.
+        # The backends' all-reduce MAX/MIN do not: NCCL ignores NaN, and Gloo
+        # keeps it from rank 0 but drops it from the last rank, used here.
+        device_mesh = self.build_device_mesh()
+        nan, inf = float("nan"), float("inf")
+        rows = torch.tensor(
+            [[1.0, -2.0, -inf, -0.0, 3.0]] * self.world_size,
+            dtype=dtype,
+            device=self.device_type,
+        )
+        rows[-1] = torch.tensor([nan, 4.0, 5.0, 0.0, inf])
+        # Local value on rank r is rows[r]
+        local = map_local_tensor_for_rank(rows, self.rank, lambda t, r: t[r])
+        for reduce_op, reduce in (("max", torch.amax), ("min", torch.amin)):
+            partial = DTensor.from_local(local, device_mesh, [Partial(reduce_op)])
+            # Shard(0) splits the 5 elements unevenly
+            for placements in ([Replicate()], [Shard(0)]):
+                self.assertEqual(
+                    partial.redistribute(device_mesh, placements).full_tensor(),
+                    reduce(rows, 0),
+                )
+
     def _test_all_gather_optimization(
         self,
         global_shape: tuple[int, ...],
