@@ -1025,7 +1025,9 @@ class TestSympySolve(TestCase):
         cases = [
             (op(a * b, 1), 1 / b),
             (op(a * 5, b - 5), (b - 5) / 5),
-            (op(a * b, c), c / b),
+            # b and c may both be 0, so dividing by b is unsound.
+            (op(a * b, c), None),
+            (op(a * b + b, 0), None),
         ]
 
         self._test_cases(cases, a, op)
@@ -1360,6 +1362,13 @@ class TestSympyFunctions(TestCase):
 
         self.assertIs(TruncToInt(sympy.Float(0.0)), sympy.S.Zero)
         self.assertEqual(TruncToInt(sympy.Integer(2**60 + 1)), 2**60 + 1)
+
+    def test_nested_floordiv(self):
+        x = sympy.Symbol("x", integer=True, nonnegative=True)
+        self.assertEqual(FloorDiv(FloorDiv(x, 3), 2), FloorDiv(x, 6))
+        expr = FloorDiv(FloorDiv(x, 3), -2)
+        for xv in range(12):
+            self.assertEqual(int(expr.subs(x, xv)), (xv // 3) // -2)
 
 
 class TestSingletonInt(TestCase):
