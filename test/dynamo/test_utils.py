@@ -727,7 +727,6 @@ class TestDynamoTimed(TestCase):
  'pass.joint_graph_passes.constant_fold_uniform_value': [0.0],
  'pass.joint_graph_passes.pass_pattern_0': [0.0],
  'pass.joint_graph_passes.pass_pattern_1': [0.0],
- 'pass.joint_graph_passes.pass_pattern_2': [0.0],
  'pass.joint_graph_passes.remove_noop_ops': [0.0],
  'pass.post_grad_passes.decompose_auto_functionalized': [0.0, 0.0],
  'pass.post_grad_passes.decompose_map_to_while_loop': [0.0, 0.0],
@@ -744,6 +743,7 @@ class TestDynamoTimed(TestCase):
  'pass.post_grad_passes.remove_noop_ops': [0.0, 0.0],
  'pass.post_grad_passes.remove_profiler_ops': [0.0, 0.0],
  'pass.post_grad_passes.stable_sort': [0.0, 0.0],
+ 'pass.post_grad_passes.strided_mm_to_bmm': [0.0, 0.0],
  'pass.pre_grad_passes.apply_gumbel_max_trick_pass': [0.0],
  'pass.pre_grad_passes.efficient_conv_bn_eval_pass': [0.0],
  'pass.pre_grad_passes.group_batch_fusion_passes': [0.0]}"""
@@ -784,7 +784,6 @@ class TestDynamoTimed(TestCase):
  'pass.joint_graph_passes.constant_fold_uniform_value': [0.0],
  'pass.joint_graph_passes.pass_pattern_0': [0.0],
  'pass.joint_graph_passes.pass_pattern_1': [0.0],
- 'pass.joint_graph_passes.pass_pattern_2': [0.0],
  'pass.joint_graph_passes.remove_noop_ops': [0.0],
  'pass.post_grad_passes.decompose_auto_functionalized': [0.0, 0.0],
  'pass.post_grad_passes.decompose_map_to_while_loop': [0.0, 0.0],
@@ -801,6 +800,7 @@ class TestDynamoTimed(TestCase):
  'pass.post_grad_passes.remove_noop_ops': [0.0, 0.0],
  'pass.post_grad_passes.remove_profiler_ops': [0.0, 0.0],
  'pass.post_grad_passes.stable_sort': [0.0, 0.0],
+ 'pass.post_grad_passes.strided_mm_to_bmm': [0.0, 0.0],
  'pass.pre_grad_passes.apply_gumbel_max_trick_pass': [0.0],
  'pass.pre_grad_passes.efficient_conv_bn_eval_pass': [0.0],
  'pass.pre_grad_passes.group_batch_fusion_passes': [0.0]}"""
