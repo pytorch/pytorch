@@ -80,6 +80,7 @@ from ..source import (
 )
 from ..utils import (
     check_constant_args,
+    check_unspec_or_constant_args,
     FrameState,
     identity,
     is_function,
@@ -164,11 +165,8 @@ _TIME_FUNCTION_NAMES = (
 
 PT2_ISSUE_TRACKER_URL = "https://github.com/pytorch/pytorch/issues/new?&labels=oncall%3A+pt2&projects=&template=pt2-bug-report.yml"
 
-# Stub code objects for argument binding, keyed by the real code object
-_stub_code_cache: WeakKeyDictionary[types.CodeType, types.CodeType] = (
-    WeakKeyDictionary()
-)
-_BIND_STUB_GLOBALS = {"locals": locals}
+# Module-level cache keyed by the code object
+_spec_cache: WeakKeyDictionary[Any, Any] = WeakKeyDictionary()
 
 
 # Raised when get_function() cannot convert a nested function to a Python function.
@@ -186,55 +184,51 @@ def get_pytree_SUPPORTED_NODES_source() -> AttrSource:
     )
 
 
-class _BindDefault:
-    """Placeholder for a default in a stub call; `key` is an index into
-    __defaults__ or a name in __kwdefaults__."""
+class FunctionSpec:
+    def __init__(self, code: types.CodeType) -> None:
+        vn = code.co_varnames
 
-    __slots__ = ("key",)
+        self.posonly_count = code.co_posonlyargcount
+        self.arg_count = code.co_argcount
+        self.kwonly_count = code.co_kwonlyargcount
 
-    def __init__(self, key: int | str) -> None:
-        self.key = key
+        self.posonly_names = vn[: self.posonly_count]
+        self.pos_or_kw_names = vn[self.posonly_count : self.arg_count]
+        self.all_pos_names = self.posonly_names + self.pos_or_kw_names
+        self.kwonly_names = vn[self.arg_count : self.arg_count + self.kwonly_count]
 
+        off = self.arg_count + self.kwonly_count
+        self.varargs_name = vn[off] if code.co_flags & CO_VARARGS else None
+        off += 1 if self.varargs_name else 0
+        self.varkw_name = vn[off] if code.co_flags & CO_VARKEYWORDS else None
 
-def _bind_template() -> dict[str, Any]:
-    return locals()
+    def update_defaults(
+        self, defaults: tuple[object, ...], kwdefaults: dict[str, object]
+    ) -> None:
+        # Defaults can change from function call to function call. So re-update
+        # them on every call.
+        self.defaults = defaults
+        self.kwdefaults = kwdefaults
 
-
-_CO_GENERATOR_FLAGS = (
-    inspect.CO_GENERATOR
-    | inspect.CO_COROUTINE
-    | inspect.CO_ITERABLE_COROUTINE
-    | inspect.CO_ASYNC_GENERATOR
-)
-
-
-def _get_bind_stub_code(code: types.CodeType) -> types.CodeType:
-    # The stub keeps the signature of `code` but its body is _bind_template's
-    # `return locals()`. Calling it makes CPython bind the arguments (and raise
-    # its exact TypeError) without running any user code.
-    stub = _stub_code_cache.get(code)
-    if stub is None:
-        t = _bind_template.__code__
-        body = {
-            attr: getattr(t, attr)
-            for attr in (
-                "co_code",
-                "co_consts",
-                "co_names",
-                "co_linetable",
-                "co_exceptiontable",
-            )
-            if hasattr(t, attr)
+        # Map positional-default names to their index in self.defaults. As in
+        # CPython, parameter i takes defaults[i - first]; leading extra defaults
+        # (more defaults than parameters) are never used.
+        first = len(self.all_pos_names) - len(self.defaults)
+        self.pos_default_map = {
+            name: i - first for i, name in enumerate(self.all_pos_names) if i >= first
         }
-        stub = code.replace(
-            **body,
-            co_cellvars=(),
-            co_freevars=(),
-            co_flags=code.co_flags & ~_CO_GENERATOR_FLAGS,
-            co_stacksize=max(code.co_stacksize, t.co_stacksize),
-        )
-        _stub_code_cache[code] = stub
-    return stub
+
+
+def _get_spec(code: types.CodeType) -> FunctionSpec:
+    spec = _spec_cache.get(code)
+    if spec is None:
+        spec = FunctionSpec(code)
+        _spec_cache[code] = spec
+    return spec
+
+
+class BindArgsTypeError(TypeError):
+    pass
 
 
 def bind_args_cached(
@@ -245,6 +239,8 @@ def bind_args_cached(
     args: list[VariableTracker],
     kwargs: dict[str, VariableTracker],
 ) -> dict[str, VariableTracker]:
+    spec = _get_spec(func.__code__)
+
     se = tx.output.side_effects
     has_pending_defaults = se.has_pending_mutation_of_attr(vt, "__defaults__")
     has_pending_kwdefaults = se.has_pending_mutation_of_attr(vt, "__kwdefaults__")
@@ -264,9 +260,8 @@ def bind_args_cached(
             else {}
         )
 
-    return _bind_args(
-        vt,
-        func.__code__,
+    return _bind_args_with_spec(
+        spec,
         tx,
         fn_source,
         has_pending_defaults,
@@ -279,7 +274,6 @@ def bind_args_cached(
 
 
 def bind_args_nested(
-    vt: VariableTracker,
     tx: "InstructionTranslatorBase",
     code: types.CodeType,
     defaults: tuple[object, ...],
@@ -289,14 +283,14 @@ def bind_args_nested(
 ) -> dict[str, VariableTracker]:
     # Nested functions have no source and their defaults are already VTs, so
     # no guards or default sources are needed.
-    return _bind_args(
-        vt, code, tx, None, False, False, defaults, kwdefaults, args, kwargs
+    spec = _get_spec(code)
+    return _bind_args_with_spec(
+        spec, tx, None, False, False, defaults, kwdefaults, args, kwargs
     )
 
 
-def _bind_args(
-    fn_vt: VariableTracker,
-    code: types.CodeType,
+def _bind_args_with_spec(
+    spec: FunctionSpec,
     tx: "InstructionTranslatorBase",
     fn_source: Source | None,
     has_pending_defaults: bool,
@@ -306,87 +300,104 @@ def _bind_args(
     args: list[VariableTracker],
     kwargs: dict[str, VariableTracker],
 ) -> dict[str, VariableTracker]:
-    # `tx` is the caller: binding errors are raised there. Bound values are
-    # built on the root tx.
-    root_tx = tx.output.root_tx
     # Fast path: simple positional-only, no defaults, no varargs/varkw
     # This is the common case for small utility functions called repeatedly.
     if (
-        not defaults
+        not has_pending_defaults
+        and not has_pending_kwdefaults
+        and len(args) == spec.arg_count
+        and not defaults
         and not kwargs
-        and not kwdefaults
-        and len(args) == code.co_argcount
-        and not code.co_kwonlyargcount
-        and not code.co_flags & (CO_VARARGS | CO_VARKEYWORDS)
+        and not spec.varargs_name
+        and not spec.varkw_name
+        and not spec.kwonly_names
     ):
         return {
-            name: wrap_bound_arg(root_tx, arg)
-            for name, arg in zip(code.co_varnames, args)
+            name: wrap_bound_arg(tx, args[i])
+            for i, name in enumerate(spec.all_pos_names)
         }
 
-    stub = FunctionType(
-        _get_bind_stub_code(code),
-        _BIND_STUB_GLOBALS,
-        code.co_name,
-        tuple(_BindDefault(i) for i in range(len(defaults))),
-    )
-    stub.__kwdefaults__ = {name: _BindDefault(name) for name in kwdefaults}
-    try:
-        bound = stub(*args, **kwargs)
-    except TypeError:
-        # CPython's message uses the function's current __qualname__.
-        from .object_protocol import generic_getattr
-
-        qualname_vt = generic_getattr(tx, fn_vt, "__qualname__")
-        if qualname_vt.is_python_constant():
-            stub.__qualname__ = qualname_vt.as_python_constant()
-        try:
-            stub(*args, **kwargs)
-        except TypeError as e:
-            raise_type_error(tx, str(e))
-        raise AssertionError("binding failed only once") from None
-
+    # Full path with all features
+    spec.update_defaults(defaults, kwdefaults)
     ba = {}
+    rem_kw = dict(kwargs)
     guarded_pos_defaults_len = False
-    for name, val in bound.items():
-        if type(val) is not _BindDefault:
-            ba[name] = wrap_bound_arg(root_tx, val)
-            continue
-        key = val.key
-        source = None
-        if isinstance(key, str):
-            if fn_source and not has_pending_kwdefaults:
-                source = DefaultsSource(fn_source, key, is_kw=True)
-            ba[name] = wrap_bound_arg(root_tx, kwdefaults[key], source)
-            continue
-        if fn_source and not has_pending_defaults and not guarded_pos_defaults_len:
-            # The parameter-to-default mapping depends on __defaults__
-            # length; guard it without wrapping every default value.
-            install_guard(
-                AttrSource(fn_source, "__defaults__").make_guard(
-                    GuardBuilder.SEQUENCE_LENGTH
-                ),
-                recompile_hint=(
-                    "Dynamo used a positional default while tracing this "
-                    "function call. It guards the number of defaults because "
-                    "that count determines which parameter receives each value; "
-                    "a different count could change how the compiled call assigns "
-                    "arguments. Adding a default for an argument this call already "
-                    "supplies can trigger recompilation even if its result stays the "
-                    "same. Pass omitted arguments explicitly to avoid this guard."
-                ),
-            )
-            guarded_pos_defaults_len = True
-        if (
-            fn_source
-            and not has_pending_defaults
-            and not (
-                ConstantVariable.is_literal(defaults[key])
-                and config.skip_guards_on_constant_func_defaults
-            )
+
+    # 1) Bind all positional (pos-only + pos-or-kw)
+    for i, name in enumerate(spec.all_pos_names):
+        if i < len(args):
+            ba[name] = wrap_bound_arg(tx, args[i])
+        elif name in rem_kw and (
+            # `kwargs` can have the same key as a pos-only arg `name`.
+            # If this case happens, we should not consume the `name` here and
+            # keep it in `kwargs`:
+            #   >>> def fn(a, /, **kwargs): return (a, kwargs)
+            #   >>> fn(1, a=2)
+            #   (1, {'a': 2})
+            name not in spec.posonly_names
         ):
-            source = DefaultsSource(fn_source, key)
-        ba[name] = wrap_bound_arg(root_tx, defaults[key], source)
+            ba[name] = wrap_bound_arg(tx, rem_kw.pop(name))
+        elif name in spec.pos_default_map:
+            idx = spec.pos_default_map[name]
+            if fn_source and not has_pending_defaults and not guarded_pos_defaults_len:
+                # The parameter-to-default mapping depends on __defaults__
+                # length; guard it without wrapping every default value.
+                install_guard(
+                    AttrSource(fn_source, "__defaults__").make_guard(
+                        GuardBuilder.SEQUENCE_LENGTH
+                    ),
+                    recompile_hint=(
+                        "Dynamo used a positional default while tracing this "
+                        "function call. It guards the number of defaults because "
+                        "that count determines which parameter receives each value; "
+                        "a different count could change how the compiled call assigns "
+                        "arguments. Adding a default for an argument this call already "
+                        "supplies can trigger recompilation even if its result stays the "
+                        "same. Pass omitted arguments explicitly to avoid this guard."
+                    ),
+                )
+                guarded_pos_defaults_len = True
+            default_source = None
+            if (
+                fn_source
+                and not has_pending_defaults
+                and not (
+                    ConstantVariable.is_literal(spec.defaults[idx])
+                    and config.skip_guards_on_constant_func_defaults
+                )
+            ):
+                default_source = DefaultsSource(fn_source, idx)
+            ba[name] = wrap_bound_arg(tx, spec.defaults[idx], default_source)
+        else:
+            raise BindArgsTypeError(f"missing required positional argument: {name}")
+
+    # 2) *args
+    extra = args[len(spec.all_pos_names) :]
+    if spec.varargs_name:
+        ba[spec.varargs_name] = wrap_bound_arg(tx, tuple(extra))
+    elif extra:
+        raise BindArgsTypeError(
+            f"Too many positional arguments: got {len(args)}, expected {len(spec.all_pos_names)}"
+        )
+
+    # 3) Keyword-only
+    for name in spec.kwonly_names:
+        if name in rem_kw:
+            ba[name] = wrap_bound_arg(tx, rem_kw.pop(name))
+        elif name in spec.kwdefaults:
+            kwdefault_source = None
+            if fn_source and not has_pending_kwdefaults:
+                kwdefault_source = DefaultsSource(fn_source, name, is_kw=True)
+            ba[name] = wrap_bound_arg(tx, spec.kwdefaults[name], kwdefault_source)
+        else:
+            raise BindArgsTypeError(f"Missing required keyword-only argument: {name}")
+
+    # 4) **kwargs
+    if spec.varkw_name:
+        ba[spec.varkw_name] = wrap_bound_arg(tx, rem_kw)
+    elif rem_kw:
+        raise BindArgsTypeError(f"Unexpected keyword arguments: {list(rem_kw)}")
+
     return ba
 
 
@@ -528,12 +539,6 @@ class BaseUserFunctionVariable(VariableTracker):
         raise NotImplementedError
 
     def get_function(self) -> types.FunctionType:
-        raise NotImplementedError
-
-    def is_compiler_disabled(self) -> bool:
-        raise NotImplementedError
-
-    def is_forbidden(self) -> bool:
         raise NotImplementedError
 
     def bind_args(
@@ -708,12 +713,6 @@ class UserFunctionVariable(BaseUserFunctionVariable):
     def get_function(self) -> types.FunctionType:
         return self.fn
 
-    def is_compiler_disabled(self) -> bool:
-        return inspect.getattr_static(self.fn, "_torchdynamo_disable", False)
-
-    def is_forbidden(self) -> bool:
-        return torch._dynamo.trace_rules.is_forbidden(self.fn)
-
     def get_name(self) -> str:
         # A function's __name__ is a writable attribute (e.g. set by
         # functools.wraps) and can differ from its code object's co_name.
@@ -774,8 +773,10 @@ class UserFunctionVariable(BaseUserFunctionVariable):
 
         if not isinstance(fn, FunctionType):
             raise TypeError("Only supports regular Python functions.")
+        root_tx = parent.output.root_tx
+
         source = self.get_source()
-        result = bind_args_cached(self, fn, parent, source, args, kwargs)
+        result = bind_args_cached(self, fn, root_tx, source, args, kwargs)
 
         init_cellvars(parent, result, fn.__code__)
         closure = self.fn.__closure__ or ()
@@ -1335,10 +1336,6 @@ class TreeMapOnlyFunctionVariable(BaseUserFunctionVariable):
     def python_type(self) -> type:
         return FunctionType
 
-    def is_forbidden(self) -> bool:
-        # Forwards every call to map_fn; it has no function of its own.
-        return False
-
     def _matches_allowed_type(self, node: VariableTracker) -> bool:
         try:
             node_type = node.python_type()
@@ -1812,12 +1809,6 @@ class LocalGeneratorFunctionVariable(BaseUserFunctionVariable):
     def has_self(self) -> bool:
         return self.vt.has_self()
 
-    def is_compiler_disabled(self) -> bool:
-        return self.vt.is_compiler_disabled()
-
-    def is_forbidden(self) -> bool:
-        return self.vt.is_forbidden()
-
     def _build_inline_tracer(
         self,
         tx: "InstructionTranslatorBase",
@@ -1921,12 +1912,6 @@ class UserMethodVariable(BaseUserFunctionVariable):  # noqa: RVT001
     def get_function(self) -> types.FunctionType:
         return self.im_func.get_function()
 
-    def is_compiler_disabled(self) -> bool:
-        return self.im_func.is_compiler_disabled()
-
-    def is_forbidden(self) -> bool:
-        return self.im_func.is_forbidden()
-
     def get_code(self) -> types.CodeType:
         return self.im_func.get_code()
 
@@ -1949,6 +1934,13 @@ class UserMethodVariable(BaseUserFunctionVariable):  # noqa: RVT001
 
     def should_allow_nested_graph_breaks(self) -> bool:
         return self.im_func.should_allow_nested_graph_breaks()
+
+    @property
+    def fn(self) -> types.FunctionType:
+        # Call sites probe `vt.fn` to reach the underlying function (e.g. the
+        # skipped-function message in symbolic_convert); keep that working
+        # without duplicating im_func's state.
+        return self.get_function()
 
     @property
     def is_constant(self) -> bool:
@@ -2049,10 +2041,6 @@ class UserMethodVariable(BaseUserFunctionVariable):  # noqa: RVT001
         # function/method wrapping code paths.
         from ..trace_rules import is_leaf_function, is_nonstrict_trace_callable
         from .builder import SourcelessBuilder
-
-        # A nested function matches none of the special cases below.
-        if isinstance(self.im_func, NestedUserFunctionVariable):
-            return super().call_function(tx, args, kwargs)
 
         func = self.get_function()
 
@@ -2558,25 +2546,6 @@ class NestedUserFunctionVariable(BaseUserFunctionVariable):
     def python_type(self) -> type[types.FunctionType]:
         return types.FunctionType
 
-    def tp_descr_get_impl(
-        self,
-        tx: "InstructionTranslatorBase",
-        obj: VariableTracker | None,
-        owner: VariableTracker,
-    ) -> VariableTracker:
-        # func_descr_get, as in UserFunctionVariable.tp_descr_get_impl.
-        if obj is None:
-            return self
-        return UserMethodVariable(self, obj)
-
-    def is_compiler_disabled(self) -> bool:
-        # Created during tracing, so torch.compiler.disable never marked it.
-        return False
-
-    def is_forbidden(self) -> bool:
-        # Created during tracing, so forbid_in_graph never marked it.
-        return False
-
     def get_function(
         self,
         _converting: set[int] | None = None,
@@ -2754,8 +2723,7 @@ class NestedUserFunctionVariable(BaseUserFunctionVariable):
             self.kwdefaults.keys_as_python_constant() if self.kwdefaults else {}  # type: ignore[missing-attribute]
         )
         result = bind_args_nested(
-            self,
-            parent,
+            parent.output.root_tx,
             code,
             defaults,
             kwdefaults,
@@ -3519,14 +3487,6 @@ class WrapperUserFunctionVariable(BaseUserFunctionVariable):
     def get_function(self):
         return getattr(self.wrapper_obj, self.attr_to_trace)
 
-    def is_compiler_disabled(self) -> bool:
-        return inspect.getattr_static(
-            self.get_function(), "_torchdynamo_disable", False
-        )
-
-    def is_forbidden(self) -> bool:
-        return torch._dynamo.trace_rules.is_forbidden(self.get_function())
-
     def call_obj_hasattr(
         self, tx: "InstructionTranslatorBase", name: str
     ) -> ConstantVariable:
@@ -3719,12 +3679,6 @@ class WrapperUserMethodVariable(BaseUserFunctionVariable):
     def get_function(self):
         return self.fn.get_function()
 
-    def is_compiler_disabled(self) -> bool:
-        return self.fn.is_compiler_disabled()
-
-    def is_forbidden(self) -> bool:
-        return self.fn.is_forbidden()
-
     def lookup_instance_dict(
         self, tx: "InstructionTranslatorBase", name: str
     ) -> "VariableTracker | None":
@@ -3740,55 +3694,6 @@ class WrapperUserMethodVariable(BaseUserFunctionVariable):
 
     def get_real_python_backed_value(self) -> object:
         return self.fn.get_real_python_backed_value()
-
-
-class MethodTypeVariable(VariableTracker):  # noqa: RVT001
-    """A method created by an explicit types.MethodType(fn, obj) call, where
-    fn can be any callable VT."""
-
-    _cpython_type = types.MethodType
-
-    def __init__(
-        self, fn: VariableTracker, obj: VariableTracker, **kwargs: Any
-    ) -> None:
-        super().__init__(**kwargs)
-        self.fn = fn
-        self.obj = obj
-
-    def __repr__(self) -> str:
-        return f"{self.__class__.__name__}({self.fn}, {self.obj})"
-
-    def python_type(self) -> type:
-        return types.MethodType
-
-    def call_function(
-        self,
-        tx: "InstructionTranslatorBase",
-        args: list[VariableTracker],
-        kwargs: dict[str, VariableTracker],
-    ) -> VariableTracker:
-        return self.fn.call_function(tx, [self.obj, *args], kwargs)
-
-    def tp_getattro_impl(
-        self, tx: "InstructionTranslatorBase", name: str
-    ) -> VariableTracker:
-        # Same as UserMethodVariable: method_getattro forwards to __func__.
-        from .object_protocol import generic_getattr
-
-        if any(name in t.__dict__ for t in types.MethodType.__mro__):
-            return super().tp_getattro_impl(tx, name)
-        return generic_getattr(tx, self.fn, name)
-
-    tp_members = {
-        "__self__": Member(lambda s, _: s.obj, readonly_setter),
-        "__func__": Member(lambda s, _: s.fn, readonly_setter),
-    }
-
-    def reconstruct(self, codegen: "PyCodegen") -> None:
-        codegen.add_push_null(lambda: codegen.load_import_from("types", "MethodType"))
-        codegen(self.fn)
-        codegen(self.obj)
-        codegen.extend_output(create_call_function(2, False))
 
 
 def _traceable_collective_remaps() -> dict[Any, Any]:
@@ -4114,19 +4019,6 @@ class FunctoolsPartialVariable(VariableTracker):
         merged_kwargs = {**self.keywords, **kwargs}
         return self.func.call_function(tx, merged_args, merged_kwargs)
 
-    def tp_descr_get_impl(
-        self,
-        tx: "InstructionTranslatorBase",
-        obj: VariableTracker | None,
-        owner: VariableTracker,
-    ) -> VariableTracker:
-        # partial_descr_get (3.14+): binds like a function, but a None instance
-        # also returns the partial itself.
-        # https://github.com/python/cpython/blob/v3.14.0/Modules/_functoolsmodule.c
-        if obj is None or obj.is_constant_none():
-            return self
-        return variables.MethodTypeVariable(self, obj)
-
     def call_obj_hasattr(
         self, tx: "InstructionTranslatorBase", name: str
     ) -> ConstantVariable:
@@ -4269,7 +4161,9 @@ class PolyfilledFunctionVariable(VariableTracker):
         args: list[VariableTracker],
         kwargs: dict[str, VariableTracker],
     ) -> VariableTracker:
-        if self.can_constant_fold_through() and check_constant_args(args, kwargs):
+        if self.can_constant_fold_through() and check_unspec_or_constant_args(
+            args, kwargs
+        ):
             const_args = [x.as_python_constant() for x in args]
             const_kwargs = {k: v.as_python_constant() for k, v in kwargs.items()}
             try:

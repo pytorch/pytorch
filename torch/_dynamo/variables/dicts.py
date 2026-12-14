@@ -76,15 +76,6 @@ from .base import (
 )
 from .constant import ConstantVariable
 from .hashable import HashableTracker, is_hashable
-from .iter import (
-    DictItemsIterator,
-    DictKeysIterator,
-    DictValuesIterator,
-    DictViewIterator,
-    OrderedDictItemsIterator,
-    OrderedDictKeysIterator,
-    OrderedDictValuesIterator,
-)
 from .object_protocol import (
     _is_method_type,
     binary_op,
@@ -190,11 +181,6 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
 
     CONTAINS_GUARD = GuardBuilder.DICT_CONTAINS
     NOT_CONTAINS_GUARD = GuardBuilder.DICT_NOT_CONTAINS
-
-    # What iter(d) or iter(d.keys()), iter(d.values()) and iter(d.items()) return.
-    keys_iterator_cls: type[DictViewIterator] = DictKeysIterator
-    values_iterator_cls: type[DictViewIterator] = DictValuesIterator
-    items_iterator_cls: type[DictViewIterator] = DictItemsIterator
 
     _nonvar_fields = {
         "_checking_python_constant",
@@ -768,6 +754,8 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
         return VariableTracker.build(tx, contains)
 
     def tp_iter_impl(self, tx: "InstructionTranslatorBase") -> VariableTracker:
+        from .iter import DictIterator
+
         name = strip_local_scope(self.source.name) if self.source else "dict"
         self.install_dict_order_guard(
             tx,
@@ -779,7 +767,7 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
                 '`fn(d["a"])` instead of iterating the dictionary.'
             ),
         )
-        return self.keys_iterator_cls.create(self.items)
+        return DictIterator.create(self.items)
 
     def tp_init_impl(
         self,
@@ -1398,10 +1386,6 @@ class OrderedDictVariable(ConstDictVariable):  # noqa: RVT001
     # gives move_to_end/popitem(last=) below their real backing storage.
     items: "collections.OrderedDict[HashableTracker, VariableTracker]"  # pyrefly: ignore[bad-override]
 
-    keys_iterator_cls = OrderedDictKeysIterator
-    values_iterator_cls = OrderedDictValuesIterator
-    items_iterator_cls = OrderedDictItemsIterator
-
     def install_dict_order_guard(
         self, tx: "InstructionTranslatorBase", *, recompile_hint: str | None = None
     ) -> None:
@@ -1433,6 +1417,8 @@ class OrderedDictVariable(ConstDictVariable):  # noqa: RVT001
         args: list[VariableTracker],
         kwargs: dict[str, VariableTracker],
     ) -> VariableTracker | None:
+        from .iter import OrderedDictItemsIterator
+
         if type(self) is not OrderedDictVariable or not self.is_python_constant():
             return None
 
@@ -1891,14 +1877,6 @@ class BaseDictViewVariable(VariableTracker):
                 )
         return VariableTracker.build(tx, f"{self.python_type_name()}([{items}])")
 
-    def view_iterator_cls(self) -> type[DictViewIterator]:
-        raise NotImplementedError
-
-    def tp_iter_impl(self, tx: "InstructionTranslatorBase") -> VariableTracker:
-        if self.dv_dict.source and not is_constant_source(self.dv_dict.source):
-            tx.output.guard_on_key_order.add(self.dv_dict.source)
-        return self.view_iterator_cls().create(self.dv_dict.items)
-
     def dict_view_reversed(
         self,
         tx: "InstructionTranslatorBase",
@@ -1936,67 +1914,119 @@ class BaseDictViewVariable(VariableTracker):
         return VariableTracker.build(tx, len(self.view_items))
 
 
-class DictViewSetSlots(VariableTracker):
-    """Slots of the set-like dict views, dict_keys and dict_items.
+def _dictview_set_is_hashable(self: BaseDictViewVariable) -> bool:
+    return False
 
-    Shared by DictKeysVariable and DictItemsVariable, including the sourced
-    views that wrap an input dict_keys or dict_items. DictKeySetVariable
-    inherits them too so it cannot drift again. The number slots accept any
-    iterable on either side and always return a plain set.
-    https://github.com/python/cpython/blob/v3.13.0/Objects/dictobject.c#L6333-L6350
-    """
 
-    def is_hashable(self) -> bool:
-        return False
+def _dictview_set_hash_impl(
+    self: BaseDictViewVariable, tx: "InstructionTranslatorBase"
+) -> tuple[int, bool]:
+    raise_type_error(tx, f"unhashable type: '{self.python_type_name()}'")
 
-    def tp_hash_impl(self, tx: "InstructionTranslatorBase") -> tuple[int, bool]:
-        raise_type_error(tx, f"unhashable type: '{self.python_type_name()}'")
 
-    def _call_number_polyfill(
-        self,
-        tx: "InstructionTranslatorBase",
-        polyfill: Callable[[Any, Any], set[Any]],
-        other: VariableTracker,
-        reverse: bool,
+def _dictviews_or(
+    self: BaseDictViewVariable,
+    tx: "InstructionTranslatorBase",
+    other: VariableTracker,
+    reverse: bool = False,
+) -> VariableTracker:
+    # ref: https://github.com/python/cpython/blob/v3.13.0/Objects/dictobject.c#L6142-L6155 (dictviews_or)
+    s = VariableTracker.build(tx, set).call_function(tx, [self], {})
+    s.call_method(tx, "update", [other], {})
+    return s
+
+
+def _dictviews_sub(
+    self: BaseDictViewVariable,
+    tx: "InstructionTranslatorBase",
+    other: VariableTracker,
+    reverse: bool = False,
+) -> VariableTracker:
+    # ref: https://github.com/python/cpython/blob/v3.13.0/Objects/dictobject.c#L6036 (dictviews_sub)
+    self_, other_ = (other, self) if reverse else (self, other)
+    s = VariableTracker.build(tx, set).call_function(tx, [self_], {})
+    s.call_method(tx, "difference_update", [other_], {})
+    return s
+
+
+def _dictview_intersect(
+    self: BaseDictViewVariable,
+    tx: "InstructionTranslatorBase",
+    other: VariableTracker,
+    reverse: bool = False,
+) -> VariableTracker:
+    # ref: https://github.com/python/cpython/blob/3.13/Objects/dictobject.c#L6105-L6188 (_PyDictView_Intersect)
+    s = VariableTracker.build(tx, set).call_function(tx, [self], {})
+    s.call_method(tx, "intersection_update", [other], {})
+    return s
+
+
+def _dictviews_xor(
+    self: BaseDictViewVariable,
+    tx: "InstructionTranslatorBase",
+    other: VariableTracker,
+    reverse: bool = False,
+) -> VariableTracker:
+    # ref: https://github.com/python/cpython/blob/3.13/Objects/dictobject.c#L6305-L6325 (dictviews_xor)
+    s = VariableTracker.build(tx, set).call_function(tx, [self], {})
+    s.call_method(tx, "symmetric_difference_update", [other], {})
+    return s
+
+
+class DictKeysVariable(BaseDictViewVariable):
+    # PyDictKeys_Type: https://github.com/python/cpython/blob/v3.13.0/Objects/dictobject.c#L6365
+    _cpython_type = dict_keys
+
+    kv = "keys"
+
+    is_hashable = _dictview_set_is_hashable
+    tp_hash_impl = _dictview_set_hash_impl
+    nb_or_impl = _dictviews_or
+    nb_subtract_impl = _dictviews_sub
+    nb_and_impl = _dictview_intersect
+    nb_xor_impl = _dictviews_xor
+
+    @property
+    def set_items(self) -> set[VariableTracker]:
+        return set(self.view_items)
+
+    @property
+    def view_items_vt(self) -> list[VariableTracker]:
+        # Returns an iterable of the unpacked items
+        return [x.vt for x in self.view_items]
+
+    def python_type(self) -> type:
+        return dict_keys
+
+    def tp_iter_impl(self, tx: "InstructionTranslatorBase") -> VariableTracker:
+        from .iter import DictKeysIterator
+
+        if self.dv_dict.source and not is_constant_source(self.dv_dict.source):
+            tx.output.guard_on_key_order.add(self.dv_dict.source)
+        return DictKeysIterator.create(self.dv_dict.items)
+
+    def debug_repr(self) -> str:
+        if not self.view_items:
+            return "dict_keys([])"
+        else:
+            items: list[str] = []
+            for k in self.view_items:
+                key_str = _item_debug_repr(k.vt)
+                items.append(key_str)
+            return "dict_keys([" + ", ".join(items) + "])"
+
+    def sq_contains_impl(
+        self, tx: "InstructionTranslatorBase", item: VariableTracker
     ) -> VariableTracker:
-        from .builder import SourcelessBuilder
+        # dictkeys_contains hands dv_dict to PyDict_Contains, a struct lookup,
+        # so a dict subclass's __contains__ never runs -- call the base slot
+        # rather than dispatching on dv_dict's type.
+        # ref: https://github.com/python/cpython/blob/v3.13.0/Objects/dictobject.c#L5998-L6005
+        return ConstDictVariable.sq_contains_impl(self.dv_dict, tx, item)
 
-        left, right = (other, self) if reverse else (self, other)
-        return SourcelessBuilder.create(tx, polyfill).call_function(
-            tx, [left, right], {}
-        )
-
-    def nb_or_impl(
-        self,
-        tx: "InstructionTranslatorBase",
-        other: VariableTracker,
-        reverse: bool = False,
-    ) -> VariableTracker:
-        return self._call_number_polyfill(tx, polyfills.dictview_or, other, reverse)
-
-    def nb_subtract_impl(
-        self,
-        tx: "InstructionTranslatorBase",
-        other: VariableTracker,
-        reverse: bool = False,
-    ) -> VariableTracker:
-        return self._call_number_polyfill(tx, polyfills.dictview_sub, other, reverse)
-
-    def nb_and_impl(
-        self,
-        tx: "InstructionTranslatorBase",
-        other: VariableTracker,
-        reverse: bool = False,
-    ) -> VariableTracker:
-        return self._call_number_polyfill(tx, polyfills.dictview_and, other, reverse)
-
-    def nb_xor_impl(
-        self,
-        tx: "InstructionTranslatorBase",
-        other: VariableTracker,
-        reverse: bool = False,
-    ) -> VariableTracker:
-        return self._call_number_polyfill(tx, polyfills.dictview_xor, other, reverse)
+    tp_methods = {
+        "isdisjoint": Method(BaseDictViewVariable.isdisjoint),
+    }
 
     def tp_richcompare_impl(
         self, tx: "InstructionTranslatorBase", other: VariableTracker, op: str
@@ -2023,51 +2053,6 @@ class DictViewSetSlots(VariableTracker):
         )
 
 
-class DictKeysVariable(DictViewSetSlots, BaseDictViewVariable):
-    # PyDictKeys_Type: https://github.com/python/cpython/blob/v3.13.0/Objects/dictobject.c#L6365
-    _cpython_type = dict_keys
-
-    kv = "keys"
-
-    @property
-    def set_items(self) -> set[VariableTracker]:
-        return set(self.view_items)
-
-    @property
-    def view_items_vt(self) -> list[VariableTracker]:
-        # Returns an iterable of the unpacked items
-        return [x.vt for x in self.view_items]
-
-    def python_type(self) -> type:
-        return dict_keys
-
-    def view_iterator_cls(self) -> type[DictViewIterator]:
-        return self.dv_dict.keys_iterator_cls
-
-    def debug_repr(self) -> str:
-        if not self.view_items:
-            return "dict_keys([])"
-        else:
-            items: list[str] = []
-            for k in self.view_items:
-                key_str = _item_debug_repr(k.vt)
-                items.append(key_str)
-            return "dict_keys([" + ", ".join(items) + "])"
-
-    def sq_contains_impl(
-        self, tx: "InstructionTranslatorBase", item: VariableTracker
-    ) -> VariableTracker:
-        # dictkeys_contains hands dv_dict to PyDict_Contains, a struct lookup,
-        # so a dict subclass's __contains__ never runs -- call the base slot
-        # rather than dispatching on dv_dict's type.
-        # ref: https://github.com/python/cpython/blob/v3.13.0/Objects/dictobject.c#L5998-L6005
-        return ConstDictVariable.sq_contains_impl(self.dv_dict, tx, item)
-
-    tp_methods = {
-        "isdisjoint": Method(BaseDictViewVariable.isdisjoint),
-    }
-
-
 class DictValuesVariable(BaseDictViewVariable):
     # PyDictValues_Type: https://github.com/python/cpython/blob/e76aa128fe/Objects/dictobject.c#L6615
     _cpython_type = dict_values
@@ -2081,8 +2066,12 @@ class DictValuesVariable(BaseDictViewVariable):
     def python_type(self) -> type:
         return dict_values
 
-    def view_iterator_cls(self) -> type[DictViewIterator]:
-        return self.dv_dict.values_iterator_cls
+    def tp_iter_impl(self, tx: "InstructionTranslatorBase") -> VariableTracker:
+        from .iter import DictValuesIterator
+
+        if self.dv_dict.source and not is_constant_source(self.dv_dict.source):
+            tx.output.guard_on_key_order.add(self.dv_dict.source)
+        return DictValuesIterator.create(self.dv_dict.items)
 
     def debug_repr(self) -> str:
         if not self.view_items:
@@ -2095,11 +2084,18 @@ class DictValuesVariable(BaseDictViewVariable):
             return "dict_values([" + ", ".join(items) + "])"
 
 
-class DictItemsVariable(DictViewSetSlots, BaseDictViewVariable):
+class DictItemsVariable(BaseDictViewVariable):
     # PyDictItems_Type: https://github.com/python/cpython/blob/v3.13.0/Objects/dictobject.c#L6477
     _cpython_type = dict_items
 
     kv = "items"
+
+    is_hashable = _dictview_set_is_hashable
+    tp_hash_impl = _dictview_set_hash_impl
+    nb_or_impl = _dictviews_or
+    nb_subtract_impl = _dictviews_sub
+    nb_and_impl = _dictview_intersect
+    nb_xor_impl = _dictviews_xor
 
     @property
     def set_items(self) -> set["HashableTracker"]:
@@ -2149,8 +2145,36 @@ class DictItemsVariable(DictViewSetSlots, BaseDictViewVariable):
             return ConstantVariable.create(False)
         return generic_richcompare_bool(tx, stored, val, "__eq__")
 
-    def view_iterator_cls(self) -> type[DictViewIterator]:
-        return self.dv_dict.items_iterator_cls
+    def tp_richcompare_impl(
+        self, tx: "InstructionTranslatorBase", other: VariableTracker, op: str
+    ) -> VariableTracker:
+        # dictview_richcompare: accepts set/frozenset and dict_keys/dict_items.
+        # https://github.com/python/cpython/blob/e76aa128fe/Objects/dictobject.c#L5952-L6010
+        # Uses a polyfill with len() and ``in`` so that Dynamo traces through
+        # sq_length/sq_contains, matching CPython's use of PyObject_Size and
+        # PySequence_Contains.
+        from .builder import SourcelessBuilder
+
+        if not _is_set_or_dictview(other):
+            return ConstantVariable.create(NotImplemented)
+        return SourcelessBuilder.create(
+            tx, polyfills.dictview_richcompare
+        ).call_function(
+            tx,
+            [
+                SourcelessBuilder.create(tx, cmp_name_to_op_mapping[op]),
+                self,
+                other,
+            ],
+            {},
+        )
+
+    def tp_iter_impl(self, tx: "InstructionTranslatorBase") -> VariableTracker:
+        from .iter import DictItemsIterator
+
+        if self.dv_dict.source and not is_constant_source(self.dv_dict.source):
+            tx.output.guard_on_key_order.add(self.dv_dict.source)
+        return DictItemsIterator.create(self.dv_dict.items)
 
     tp_methods = {
         "isdisjoint": Method(BaseDictViewVariable.isdisjoint),
