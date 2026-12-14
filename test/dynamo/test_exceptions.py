@@ -80,6 +80,40 @@ def comparable(value):
 class ExceptionTests(torch._dynamo.test_case.TestCase):
     hw_classification = HardwareClassification.GENERIC
 
+    def test_for_iter_propagates_index_error(self):
+        class BadIter:
+            def __iter__(self):
+                return self
+
+            def __next__(self):
+                raise IndexError("bad iterator")
+
+        def fn(x):
+            try:
+                for value in BadIter():
+                    x = x + value
+            except IndexError:
+                return x + 1
+            return x - 1
+
+        x = torch.ones(1)
+        self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(x), fn(x))
+
+    def test_for_iter_getitem_index_error_ends_iteration(self):
+        class SequenceOnly:
+            def __getitem__(self, index):
+                if index == 2:
+                    raise IndexError
+                return index + 1
+
+        def fn(x):
+            for value in SequenceOnly():
+                x = x + value
+            return x
+
+        x = torch.ones(1)
+        self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(x), x + 3)
+
     @parametrize(
         "exc_type",
         [BaseException, Exception, ValueError, RuntimeError, StopIteration, OSError],
