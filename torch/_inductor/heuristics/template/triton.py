@@ -3615,7 +3615,8 @@ class BlackwellTMATemplateConfigMixin(TMATemplateConfigMixin):
         autows: bool,
     ) -> bool:
         """Whether to schedule this autoWS config's tiles with CLC
-        (config.triton.blackwell_persistent_clc). The CLC loop needs the
+        (config.triton.blackwell_persistent_clc; 2-CTA configs also need
+        config.triton.blackwell_persistent_clc_two_ctas). The CLC loop needs the
         autoWS while loop and a Triton whose autoWS loops take a tile-id
         prefetch depth; only mm/addmm are
         validated; a single K tile has no K loop to pipeline under it; and with
@@ -3626,6 +3627,7 @@ class BlackwellTMATemplateConfigMixin(TMATemplateConfigMixin):
         two_ctas = template_kwargs.get("TWO_CTAS", False)
         if not (
             config.triton.blackwell_persistent_clc
+            and (config.triton.blackwell_persistent_clc_two_ctas or not two_ctas)
             and autows
             and op_name in ("mm", "addmm")
             and isinstance(kernel_inputs, MMKernelInputs)
