@@ -4161,6 +4161,11 @@ class PolyfilledFunctionVariable(VariableTracker):
         args: list[VariableTracker],
         kwargs: dict[str, VariableTracker],
     ) -> VariableTracker:
+        # polyfill written with DSA (torch/_dynamo/dsa): run it in host Python
+        dsa_call = getattr(self.traceable_fn, "__dsa_call__", None)
+        if dsa_call is not None:
+            return dsa_call(tx, args, kwargs)
+
         if self.can_constant_fold_through() and check_unspec_or_constant_args(
             args, kwargs
         ):
@@ -4226,7 +4231,12 @@ class PolyfilledFunctionVariable(VariableTracker):
         if not (method or is_function(method)):
             raise_type_error(tx, f"Cannot find callable {name} in {self.fn}")
         source = AttrSource(self.source, name) if self.source else None
-        method_variable = VariableTracker.build(tx, method, source=source)
+        # A polyfilled classmethod of a builtin type (e.g. itertools.chain.from_iterable)
+        # is a new bound object on each access: match the registered one by ==, not id.
+        if is_function(method) and method in self._get_polyfill_handlers():
+            method_variable = PolyfilledFunctionVariable(method, source=source)  # noqa: RVT001
+        else:
+            method_variable = VariableTracker.build(tx, method, source=source)
         return method_variable.call_function(tx, args, kwargs)
 
     def tp_richcompare_impl(

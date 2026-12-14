@@ -150,11 +150,6 @@ def index(
     raise ValueError(not_found_msg.format(item))
 
 
-def repeat(item: T, count: int) -> Iterator[T]:
-    for _ in range(count):
-        yield item
-
-
 def radians(x: float) -> float:
     import math
 

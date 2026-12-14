@@ -25,6 +25,7 @@ import collections
 import contextlib
 import enum
 import inspect
+import itertools
 import logging
 import sys
 import textwrap
@@ -1980,17 +1981,24 @@ def _codegen_list_iterator_mutation(ctx: SideEffectReplayContext) -> None:
     ctx.log(var)
 
 
+def _is_count_iter(var: VariableTracker) -> bool:
+    from .dsa import DSAGeneratorVariable
+
+    return isinstance(var, DSAGeneratorVariable) and var.cpython_type is itertools.count
+
+
 @register_side_effect_replay_handler(
     name="count_iterator_mutation",
-    matcher=lambda ctx: isinstance(ctx.var, variables.CountIteratorVariable),
+    matcher=lambda ctx: _is_count_iter(ctx.var),
     priority=20,
 )
 def _codegen_count_iterator_mutation(ctx: SideEffectReplayContext) -> None:
     cg = ctx.codegen
     var = ctx.var
-    if not isinstance(var, variables.CountIteratorVariable):
+    if not _is_count_iter(var):
         raise AssertionError(type(var))
-    for _ in range(var.advance_count):
+    # count.__next__ always advances, so steps is the number of next() calls.
+    for _ in range(var.steps):  # type: ignore[attr-defined]
         cg.add_push_null(lambda: cg.load_import_from(utils.__name__, "iter_next"))
         cg(var.source)  # type: ignore[attr-defined]
         cg.call_function(1, False)
