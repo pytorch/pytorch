@@ -4317,6 +4317,7 @@ module_db: list[ModuleInfo] = [
                ),
                decorators=(
                    DecorateInfo(precisionOverride({torch.float32: 1e-04}), 'TestModule', 'test_memory_format'),
+                   # oneDNN conv weight-grad is nondeterministic on XPU, see intel/torch-xpu-ops#5879
                    DecorateInfo(
                        toleranceOverride({torch.float32: tol(atol=2e-5, rtol=1e-5)}),
                        "TestModule", "test_non_contiguous_tensors", device_type="xpu"
