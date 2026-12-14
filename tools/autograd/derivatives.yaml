@@ -1847,7 +1847,7 @@
   cloned_coefficient: A_t.expand_as(cloned_coefficient)
 
 - name: linalg_solve_triangular(Tensor self, Tensor B, *, bool upper, bool left=True, bool unitriangular=False) -> Tensor
-  self, B: linalg_solve_triangular_backward(grad, self, result, upper, left, unitriangular, grad_input_mask)
+  self, B: linalg_solve_triangular_backward(grad, self, wrap_opt_if(result, grad_input_mask[0]), upper, left, unitriangular, grad_input_mask)
   result: linalg_solve_triangular_forward_AD(self_t, B_t, self_p, result, upper, left, unitriangular)
 
 - name: tril(Tensor self, SymInt diagonal=0) -> Tensor

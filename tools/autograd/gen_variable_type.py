@@ -1248,7 +1248,7 @@ def emit_body(
         and (not returns_void)
     )
 
-    def emit_save_inputs() -> list[str]:
+    def emit_save_variables(*, is_output: bool) -> list[str]:
         setup: list[str] = []
         if info is None or not info.has_derivatives:
             return setup
@@ -1289,7 +1289,11 @@ def emit_body(
 
             # We want to emit simple guards, so we only allow that if checking one
             # input is enough to determine whether we need that value
-            used_in = [d for d in info.derivatives if arg in d.saved_inputs]
+            used_in = [
+                d
+                for d in info.derivatives
+                if arg in (d.saved_outputs if is_output else d.saved_inputs)
+            ]
             if len(used_in) == 0:
                 raise AssertionError(f"used_in is empty for arg {arg.nctype.name}")
             if len(used_in) != 1:
@@ -1300,7 +1304,7 @@ def emit_body(
             # TODO: process all derivative formulas!!!
             if len(derivative.var_names) != 1:
                 wrap_opt_if_start = derivative.formula.find(
-                    f"wrap_opt_if({arg.nctype.name}"
+                    f"wrap_opt_if({arg.nctype.name},"
                 )
                 if wrap_opt_if_start == -1:
                     return None
@@ -1327,6 +1331,10 @@ def emit_body(
                 )
                 return f"{wrap_opt_if_condition}"
 
+            # Only guard saved outputs explicitly annotated with wrap_opt_if.
+            if is_output:
+                return None
+
             # Figure out the offset of the edge that uses this variable
             derivative_var_name = derivative.var_names[0]
             for edge_off, a in enumerate(args_with_derivatives):
@@ -1335,6 +1343,9 @@ def emit_body(
             else:
                 raise AssertionError
             return f"grad_fn->should_compute_output({edge_off})"
+
+        if is_output:
+            return save_variables(info.all_saved_outputs, True, guard_for)
 
         if is_inplace_foreach:
             save_input_stmts = save_variables(info.all_saved_inputs, False, guard_for)
@@ -1406,7 +1417,7 @@ def emit_body(
                     irange=f"{list_like_arg}.size()",
                 ).split("\n")
             )
-        setup.extend(emit_save_inputs())
+        setup.extend(emit_save_variables(is_output=False))
 
         body.extend(
             emit_check_no_requires_grad(differentiable_inputs, args_with_derivatives)
@@ -1871,7 +1882,7 @@ def emit_body(
             # out functions don't currently support differentiation
             return ""
         if info is not None and info.has_derivatives:
-            stmts = save_variables(info.all_saved_outputs, True)
+            stmts = emit_save_variables(is_output=True)
             if len(stmts) == 0:
                 return ""
             if not is_inplace_foreach:
