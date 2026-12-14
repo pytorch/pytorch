@@ -2047,6 +2047,32 @@ class DistPartialWriteTest(DTensorContinuousTestBase):
         self.assertEqual(comm_mode.get_total_counts(), int(expect_reduce))
         self.assertEqual(src.to_local(), original)
 
+    @with_comms
+    @parametrize("reduce_op", ["sum", "avg"])
+    def test_copy_partial_sum_truncating_cast(self, reduce_op):
+        # copy_ of a float src into an int32 dst truncates each rank's piece,
+        # which does not commute with a pending sum or average: 1.5 and 2.5 on
+        # alternating ranks sum to 8, but their truncations sum to 6. An
+        # in-place copy_ cannot change a Partial dst's placement, so it raises;
+        # a Replicate dst takes the reduced src.
+        src = self._partial_input([1.5, 2.5], torch.float32, reduce_op, 1)
+        expected = src.full_tensor().to(torch.int32)
+        dst = DTensor.from_local(
+            torch.zeros_like(src.to_local(), dtype=torch.int32),
+            src.device_mesh,
+            src.placements,
+        )
+        with self.assertRaisesRegex(RuntimeError, "require placement changes"):
+            dst.copy_(src)
+        dst = distribute_tensor(
+            torch.zeros(5, dtype=torch.int32, device=self.device_type),
+            src.device_mesh,
+            [Replicate()],
+        )
+        result = dst.copy_(src)
+        self.assertEqual(result.placements, (Replicate(),))
+        self.assertEqual(result.full_tensor(), expected)
+
 
 instantiate_parametrized_tests(DistPartialWriteTest)
 DistPartialWriteTestWithLocalTensor = create_local_tensor_test_class(
