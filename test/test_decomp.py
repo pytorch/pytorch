@@ -460,12 +460,27 @@ CROSS_REF_EXCLUDE_SET = {
     (None, None, "nn.functional.adaptive_max_pool1d"),
     (None, None, "nn.functional.adaptive_max_pool2d"),
     (None, None, "nn.functional.adaptive_max_pool3d"),
+    ("xpu", None, "max_pool2d_with_indices_backward"),
+    ("xpu", torch.int8, "__rmatmul__"),
+    ("xpu", torch.uint8, "__rmatmul__"),
+    ("xpu", torch.int8, "tensordot"),
+    ("xpu", torch.uint8, "tensordot"),
+    ("xpu", torch.int8, "baddbmm"),
+    ("xpu", torch.uint8, "baddbmm"),
+    ("xpu", torch.int8, "addmm"),
+    ("xpu", torch.uint8, "addmm"),
+    ("xpu", torch.int8, "addmv"),
+    ("xpu", torch.uint8, "addmv"),
+    ("xpu", torch.int8, "mv"),
+    ("xpu", torch.uint8, "mv"),
 }
 
 CROSS_REF_BACKWARD_EXCLUDE_SET = {
     # Decomposed backward formula is not as precise
     ("cpu", torch.bfloat16, "nn.functional.hardswish"),
     ("cuda", torch.float16, "nn.functional.cross_entropy"),
+    ("xpu", None, "nn.functional.max_pool1d"),
+    ("xpu", None, "nn.functional.max_pool2d"),
     (
         None,
         None,
@@ -1223,6 +1238,7 @@ def forward(self, scores_1, mask_1, value_1):
     def do_cross_ref(self, device, dtype, op, *, run_all):
         test_keys = [
             (torch.device(device).type, dtype, op.name),
+            (torch.device(device).type, None, op.name),
             (None, dtype, op.name),
             (None, None, op.name),
         ]

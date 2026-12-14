@@ -81,6 +81,11 @@ from .aot_autograd_result import (
     GenericAOTAutogradResult,
     SerializedGraphModule,
 )
+from .input_output_analysis import (
+    _use_storage_overlap_partition_guard,
+    add_input_mutation_storage_overlap_partition_guard,
+    storage_overlap_partition_for_cache_key,
+)
 from .runtime_wrappers import (
     CompilerWrapper,
     SerializableCompiledFunction,
@@ -680,6 +685,11 @@ class AOTAutogradCacheDetails(FxGraphHashDetails):
         self.aliased_input_storage_offsets = _collect_aliased_input_storage_offsets(
             example_inputs
         )
+        # Input aliasing decides whether AOTAutograd builds synthetic bases, so
+        # graphs traced with different input storage overlap must not share an entry.
+        self.input_storage_overlap = storage_overlap_partition_for_cache_key(
+            aot_config, example_inputs
+        )
         self._init_fx_graph_hash_details(gm, example_inputs, fx_config)
 
     def _record_runtime_state(self, gm: torch.fx.GraphModule) -> None:
@@ -1218,6 +1228,8 @@ class AOTAutogradCache(GuardedCache[GenericAOTAutogradResult[Any, Any]]):
     FXGraphCache uses those symints and its saved guards to repopulate the ShapeEnv with guards.
     **No new guards are generated into the shape env after inductor finishes compiling**, so the guards
     saved by inductor are sufficient for correctness for both AOTAutograd and Inductor's caches.
+    The exception is the StorageOverlapPartition guard AOTAutograd emits for graphs that mutate their inputs: it is
+    not a ShapeEnv guard, so try_load re-emits it on a hit.
     """
 
     @staticmethod
@@ -1342,6 +1354,12 @@ class AOTAutogradCache(GuardedCache[GenericAOTAutogradResult[Any, Any]]):
             # which is true either way.
             if compiled_fn is not None:
                 log.info("AOTAutograd cache hit for key %s", cache_key)
+                # The trace path emits this guard from merge_view_inputs, which a
+                # cache hit skips.
+                if _use_storage_overlap_partition_guard() and any(
+                    i.mutates_data for i in entry.runtime_metadata.input_info
+                ):
+                    add_input_mutation_storage_overlap_partition_guard(aot_config, args)
 
                 counters["aot_autograd"]["autograd_cache_hit"] += 1
                 cache_state = "hit"

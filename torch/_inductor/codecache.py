@@ -373,7 +373,14 @@ class CacheBase:
                 torch.cuda.current_device()
             )
             if torch.version.cuda is not None:
-                device_info["name"] = device_properties.name
+                # Not the product name: SKUs of one chip report different names
+                # and would otherwise never share a cache entry. Generated code
+                # depends on the compute capability and the SM count (see
+                # DeviceProperties).
+                device_info["name"] = (
+                    f"sm_{device_properties.major}{device_properties.minor}"
+                    f"-{device_properties.multi_processor_count}"
+                )
                 version_info["cuda"] = torch.version.cuda
             else:
                 device_info["name"] = device_properties.gcnArchName
@@ -2825,6 +2832,7 @@ class CpuTritonKernelCache:
         launcher_bytes: bytes,
         kernel_symbol: str,
         signature: dict[str, Any],
+        num_cpu_threads: int = 1,
     ) -> None:
         out_dir = split_aot_inductor_output_path(config.aot_inductor.output_path)[0]
         _, kernel_so_path = write(
@@ -2838,6 +2846,7 @@ class CpuTritonKernelCache:
             "launcher_so_path": launcher_so_path,
             "kernel_symbol": kernel_symbol,
             "signature": signature,
+            "num_cpu_threads": num_cpu_threads,
         }
 
     @classmethod
