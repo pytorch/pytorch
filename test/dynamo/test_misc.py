@@ -11,6 +11,8 @@ import enum
 import functools
 import gc
 import importlib
+import importlib.metadata
+import importlib.util
 import inspect
 import itertools
 import json
@@ -21604,6 +21606,56 @@ def forward(self, L_x_ : torch.Tensor):
         self.assertEqual(fn_split(t), torch.tensor(13))
         self.assertEqual(fn_compile_and_search(t), torch.tensor(15))
         self.assertEqual(fn_escape(t), torch.tensor(11))
+
+    @parametrize("op", ["spec", "relative_spec", "escape", "version", "compile"])
+    def test_constant_folded_stdlib_call_exception_is_catchable(self, op):
+        # PackageNotFoundError and re.error are built by __init__s Dynamo skips,
+        # so those graph break and run eagerly rather than raise in the graph.
+        call, fullgraph = {
+            "spec": (lambda: importlib.util.find_spec("os.path.nope"), True),
+            "relative_spec": (lambda: importlib.util.find_spec(".x"), True),
+            "escape": (lambda: re.escape(1), True),
+            "version": (lambda: importlib.metadata.version("no_such_dist"), False),
+            "compile": (lambda: re.compile("("), False),
+        }[op]
+
+        def fn(x):
+            try:
+                call()
+            except Exception as e:
+                return x + 1, type(e).__name__, str(e)
+            return x, None, None
+
+        x = torch.zeros(1)
+        opt_fn = torch.compile(fn, backend="eager", fullgraph=fullgraph)
+        self.assertEqual(opt_fn(x), fn(x))
+
+    @parametrize("ctor", ["enum", "flag", "device", "finfo", "iinfo", "size"])
+    def test_constant_folded_constructor_exception_is_catchable(self, ctor):
+        class Color(enum.Enum):
+            RED = 1
+
+        class Perm(enum.Flag):
+            R = 1
+
+        call = {
+            "enum": lambda: Color(3),
+            "flag": lambda: Perm(8),
+            "device": lambda: torch.device("bogus"),
+            "finfo": lambda: torch.finfo(torch.int32),
+            "iinfo": lambda: torch.iinfo(torch.float32),
+            "size": lambda: torch.Size(["a"]),
+        }[ctor]
+
+        def fn(x):
+            try:
+                call()
+            except (TypeError, ValueError, RuntimeError) as e:
+                return x + 1, type(e).__name__, str(e)
+            return x, None, None
+
+        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
+        self.assertEqual(fn(torch.zeros(1)), opt_fn(torch.zeros(1)))
 
     @parametrize("op", ["cast", "add", "neg", "truth", "sqrt"])
     def test_constant_fold_skips_unspecialized_float(self, op):
