@@ -46,7 +46,11 @@ from torch.distributed._symmetric_memory._nccl import (
     register_external_nccl_comm,
 )
 from torch.nn.functional import ScalingType, SwizzleType
-from torch.testing._internal.common_cuda import SM100OrLater, SM89OrLater, SM90OrLater
+from torch.testing._internal.common_cuda import (
+    PLATFORM_SUPPORTS_ASYNC_INPUT_MM,
+    PLATFORM_SUPPORTS_FP8,
+    SM100OrLater,
+)
 from torch.testing._internal.common_device_type import (
     dtypes,
     e4m3_type,
@@ -184,23 +188,6 @@ graph_cls = (
 _DEVICE_TYPE_ENUM = getattr(DeviceType, device_type.upper(), None)
 
 
-def _skip_if_backend_cannot_span_nodes(test_case: TestCase) -> None:
-    # `requires_accelerator_p2p_access` only probes device pairs on the local node,
-    # and it runs at import time. So a multi-host world passes it with no cross-host
-    # peer actually reachable. Crossing hosts needs a shared NVLink fabric or the
-    # NVSHMEM/rocSHMEM backend. NOTE: NVLink clique id is not exposed to Python so
-    # NVL72 CUDA-backend run is skipped. The condition reads only the launch topology
-    # and the backend, so every rank decides alike and the group skips together instead
-    # of deadlocking.
-    if test_case.world_size == test_case.local_world_size:
-        return
-    backend = symm_mem.get_backend(test_case.device)
-    if backend != "NVSHMEM":
-        test_case.skipTest(
-            f"symmetric memory across hosts needs the NVSHMEM backend, got {backend}. Set TORCH_SYMMMEM=NVSHMEM"
-        )
-
-
 @instantiate_parametrized_tests
 @requires_accelerator_p2p_access()
 class SymmetricMemoryTest(MultiProcContinuousTest):
@@ -209,7 +196,6 @@ class SymmetricMemoryTest(MultiProcContinuousTest):
         return torch.device(device_type, self.local_rank)
 
     def _init_process(self):
-        _skip_if_backend_cannot_span_nodes(self)
         device_module.set_device(self.device)
         torch.manual_seed(42 + self.rank)
 
@@ -1861,7 +1847,6 @@ class AsyncTPTest(MultiProcContinuousTest):
         return torch.device(device_type, self.local_rank)
 
     def _init_process(self):
-        _skip_if_backend_cannot_span_nodes(self)
         device_module.set_device(self.device)
         torch.manual_seed(42 + self.rank)
         torch.use_deterministic_algorithms(True)
@@ -1925,7 +1910,7 @@ class AsyncTPTest(MultiProcContinuousTest):
                 )
 
     @skipIf(
-        not SM90OrLater,
+        not PLATFORM_SUPPORTS_ASYNC_INPUT_MM,
         "_fused_all_gather_matmul_native currently only supports sm>=90",
     )
     @skip_if_lt_x_gpu(2)
@@ -2076,7 +2061,9 @@ class AsyncTPTest(MultiProcContinuousTest):
         not PLATFORM_SUPPORTS_SYMM_MEM, "SymmMem is not supported on this ROCm arch"
     )
     @skip_if_lt_x_gpu(2)
-    @skipUnless(SM89OrLater, "Requires compute capability >= 8.9")
+    @skipUnless(
+        PLATFORM_SUPPORTS_FP8 and not TEST_XPU, "Requires compute capability >= 8.9"
+    )
     @parametrize("gather_dim", [0, 1])
     @parametrize(
         "scale_mode", ["tensor-wise", "row-wise-replicated", "row-wise-sharded"]
@@ -2250,7 +2237,9 @@ class AsyncTPTest(MultiProcContinuousTest):
         self.assertEqual(output_0.stride(), output_2.stride())
 
     @skip_if_lt_x_gpu(2)
-    @skipUnless(SM89OrLater, "Requires compute capability >= 8.9")
+    @skipUnless(
+        PLATFORM_SUPPORTS_FP8 and not TEST_XPU, "Requires compute capability >= 8.9"
+    )
     @parametrize("scatter_dim", [0, 1])
     @parametrize("rowwise", [True, False])
     @skipIf(
@@ -2558,7 +2547,6 @@ class SymmMemEmptySetDeviceTest(MultiProcessTestCase):
         return torch.device(device_type, self.local_rank)
 
     def _init_process(self, set_device: bool):
-        _skip_if_backend_cannot_span_nodes(self)
         if set_device:
             device_module.set_device(self.device)
         store = dist.FileStore(self.file_name, self.world_size)
@@ -2873,7 +2861,6 @@ class SymmMemNegativeTest(MultiProcessTestCase):
         return torch.device(device_type, self.local_rank)
 
     def _init_process(self):
-        _skip_if_backend_cannot_span_nodes(self)
         device_module.set_device(self.device)
         store = dist.FileStore(self.file_name, self.world_size)
         dist.init_process_group(
@@ -3089,7 +3076,6 @@ class SymmMemCollectiveTest(MultiProcContinuousTest):
         return torch.device(device_type, self.local_rank)
 
     def _init_process(self):
-        _skip_if_backend_cannot_span_nodes(self)
         device_module.set_device(self.device)
         torch.manual_seed(42 + self.rank)
 
@@ -3386,7 +3372,6 @@ class SymmMemAllReduceOrderingTest(MultiProcContinuousTest):
         return torch.device(device_type, self.local_rank)
 
     def _init_process(self):
-        _skip_if_backend_cannot_span_nodes(self)
         device_module.set_device(self.device)
 
     @skip_if_lt_x_gpu(2)
@@ -3463,7 +3448,6 @@ class SymmetricMemoryTestCudaGraph(MultiProcContinuousTest):
         return torch.device(device_type, self.local_rank)
 
     def _init_process(self):
-        _skip_if_backend_cannot_span_nodes(self)
         device_module.set_device(self.device)
         torch.manual_seed(42 + self.rank)
 
@@ -3617,7 +3601,6 @@ class SymmetricMemoryTestCudaGraph(MultiProcContinuousTest):
 @requires_accelerator_p2p_access()
 class LoweringTest(MultiProcContinuousTest):
     def _init_process(self) -> None:
-        _skip_if_backend_cannot_span_nodes(self)
         device_module.set_device(self.device)
         torch.manual_seed(42 + self.rank)
         torch._inductor.config._collective.auto_select = True
@@ -4287,6 +4270,14 @@ tensor = _SymmetricMemory.empty_strided_p2p((1024,), (1,), torch.float32, device
             "CUDA_LAUNCH_BLOCKING": "0",
             **(env_overrides or {}),
         }
+        if backend == "NVSHMEM":
+            # These tests are single-node. When the container has no accessible
+            # IMEX channel, NVSHMEM's default fabric-handle VMM allocation fails
+            # with CUDA_ERROR_NOT_PERMITTED and aborts init, so use POSIX file
+            # descriptor handles unless the caller chose a handle type. Machines
+            # with an accessible IMEX channel (fabric handles work) keep the default.
+            if not os.access("/dev/nvidia-caps-imex-channels/channel0", os.R_OK):
+                env.setdefault("NVSHMEM_CUMEM_HANDLE_TYPE", "FILE_DESCRIPTOR")
         result = subprocess.run(
             [sys.executable, "-c", script + textwrap.dedent(body)],
             env=env,
@@ -4475,7 +4466,6 @@ class SymmMemPoolTest(MultiProcContinuousTest):
         return torch.device(device_type, self.local_rank)
 
     def _init_process(self):
-        _skip_if_backend_cannot_span_nodes(self)
         device_module.set_device(self.device)
         torch.manual_seed(42 + self.rank)
 
