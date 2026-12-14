@@ -1158,6 +1158,29 @@ class DistElementwiseOpsTest(DTensorOpTestBase):
             torch.complex(d_max, d_imag[0], out=out)
 
     @with_comms
+    def test_add_strided_shard_and_shard_inputs(self):
+        # (_StridedShard(0, sf=2), Shard(0)) shards dim 0 over mesh dim 1 first,
+        # (Shard(0), Shard(0)) over mesh dim 0 first. Moving either input to the
+        # other's layout takes two all-gathers and keeps the output sharded;
+        # replicating both inputs takes four.
+        if self.world_size != 4:
+            self.skipTest("needs a 2x2 mesh")
+        mesh = init_device_mesh(self.device_type, (2, 2))
+        strided = (_StridedShard(0, split_factor=2), Shard(0))
+        shard = (Shard(0), Shard(0))
+        for rows in (8, 7):
+            a = torch.arange(rows * 3.0, device=self.device_type).view(rows, 3)
+            b = a.flip(0)
+            for a_placements, b_placements in ((strided, shard), (shard, strided)):
+                d_a = distribute_tensor(a, mesh, a_placements, src_data_rank=None)
+                d_b = distribute_tensor(b, mesh, b_placements, src_data_rank=None)
+                with CommDebugMode() as comm_mode:
+                    result = d_a + d_b
+                self.assertEqual(comm_mode.get_total_counts(), 2)
+                self.assertEqual(result.placements, shard)
+                self.assertEqual(result.full_tensor(), a + b)
+
+    @with_comms
     def test_mul_div_replicate_partial_asymmetry(self):
         # mul is bilinear: r * (p1 + p2) = r*p1 + r*p2, so R * P(sum) -> P(sum).
         # div is only linear in the numerator: r / (p1 + p2) != r/p1 + r/p2.

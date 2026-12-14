@@ -1379,13 +1379,13 @@ class Test_StridedShard_Propagation(LocalDTensorTestBase):
             )
 
             with CommDebugMode() as comm_mode:
-                # `A @ B2` will trigger redistribution on both inputs as below:
-                # A: S(1)[0]S(1)[1]->S(1)R->RR
-                # B2: S(0)[1]S(0)[0]->RS(0)->RR
+                # `A @ B2` only redistributes B2 to B1's placements:
+                # B2: S(0)[1]S(0)[0]->RS(0)->RR->S(0)[0]S(0)[1]
                 res2 = A @ B2
             self.assertEqual(
-                comm_mode.get_comm_counts()[c10d_functional.all_gather_into_tensor], 4
+                comm_mode.get_comm_counts()[c10d_functional.all_gather_into_tensor], 2
             )
+            self.assertEqual(res2.placements, res1.placements)
             if not isinstance(res1, DTensor):
                 raise AssertionError(f"Expected res1 to be DTensor, got {type(res1)}")
             if not isinstance(res2, DTensor):
