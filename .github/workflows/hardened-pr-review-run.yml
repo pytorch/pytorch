@@ -1209,7 +1209,11 @@ jobs:
             each `&`, `<` and `>` as five, since posting escapes them. A longer
             one is cut short when posted, so condense the point: say what is
             wrong and what change it asks for, and drop restatement before
-            evidence.
+            evidence. Keep the review's paragraph breaks (`\n\n`) and short
+            bullet lists instead of flattening a finding into one paragraph,
+            and put a blank line before its `Fix:` or `Ask:`. Start each
+            message with a plain sentence, with no bold or heading. This is
+            layout only: still one finding per problem.
 
             Every finding must name a file this PR changed (listed in
             /tmp/pr-files.txt) and a line its diff (/tmp/pr-diff.txt) touches;
