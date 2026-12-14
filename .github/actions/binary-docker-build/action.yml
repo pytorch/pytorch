@@ -118,9 +118,9 @@ runs:
         DOCKER_IMAGE_PREFIX: ${{ inputs.custom-tag-prefix }}
         CI_FOLDER_SHA: ${{ steps.meta.outputs.ci-folder-sha }}
       shell: bash
-      # Composite steps have no timeout-minutes, so bound it here
+      # Composite steps have no timeout-minutes, so bound it here (KILL 2 min after TERM)
       run: |
-        timeout 60m bash .github/scripts/push_to_hf_registry.sh \
+        timeout -k 2m 60m bash .github/scripts/push_to_hf_registry.sh \
           "docker.io/pytorch/${DOCKER_IMAGE_NAME}:${DOCKER_IMAGE_PREFIX}-${CI_FOLDER_SHA}" \
           "cr.hf.co/pytorch/${DOCKER_IMAGE_NAME}:${DOCKER_IMAGE_PREFIX}-${CI_FOLDER_SHA}" \
           "${DOCKER_IMAGE_PREFIX}"

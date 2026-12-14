@@ -30,6 +30,17 @@ shift 2
 repo=${dst%:*}             # cr.hf.co/<namespace>/<repo>
 repo_path=${repo#*/}       # <namespace>/<repo>
 
+# Callers run this with continue-on-error, so make a failure visible in the run summary.
+ctx=
+cleanup() {
+  local rc=$?
+  [[ -n "${ctx}" ]] && rm -rf "${ctx}"
+  if [[ "${rc}" -ne 0 ]]; then
+    echo "::warning::Hugging Face push of ${dst} failed (exit ${rc})"
+  fi
+}
+trap cleanup EXIT
+
 # Pushes don't create the repo. 409 means it already exists; anything else is reported.
 status=$(curl -s -o /dev/null -w '%{http_code}' --max-time 60 -X POST \
   "https://huggingface.co/api/containers/${repo_path}" \
@@ -67,7 +78,6 @@ if [[ "${push}" == "1" ]]; then
     platform=(--platform "${PLATFORMS}")
   fi
   ctx=$(mktemp -d)
-  trap 'rm -rf "${ctx}"' EXIT
   echo "FROM ${src}" > "${ctx}/Dockerfile"
   bash "$(dirname "$0")/build_with_remote_buildkit.sh" \
     docker buildx build "${ctx}" \
