@@ -205,7 +205,7 @@ If the issue belongs in another repo (vision/text/audio/RL/ExecuTorch/etc.), use
 
 **Every `oncall: pt2` issue MUST have at least one `module:` label.** The PT2 oncall queue is too broad without a module label — the team needs to know which component is affected (e.g., `module: dynamo`, `module: inductor`, `module: helion`, `module: dynamic shapes`). If you cannot determine the specific module, use `module: compile ux` as a fallback, but always try to be specific first. See [pt2-triage-rubric.md](pt2-triage-rubric.md) for detailed guidance.
 
-For `module: inductor` issues, also consider an Inductor topic label (section 12 of [pt2-triage-rubric.md](pt2-triage-rubric.md)); add one only with concrete evidence.
+For `module: inductor` issues, also consider an Inductor topic label (section 12 of [pt2-triage-rubric.md](pt2-triage-rubric.md)); add one (two at most) only with concrete evidence.
 
 ### 3) Redirect to Secondary Oncall
 
