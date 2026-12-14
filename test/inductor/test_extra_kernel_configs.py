@@ -6,6 +6,7 @@ from torch._inductor.kernel_configs import (
     KERNEL_CONFIG_API_VERSION,
     kernel_config_rules,
     KernelConfig,
+    KernelDescriptor,
     KernelKind,
 )
 from torch._inductor.runtime import triton_heuristics
@@ -23,6 +24,25 @@ REDUCTION_INNER_RULE = {
     "hint": "INNER",
     "configs": [{"block": {"x": 1, "r0_": 4096}, "num_warps": 16}],
 }
+
+H100 = DeviceProperties(
+    type="cuda", index=0, multi_processor_count=132, cc=90, major=9, warp_size=32
+)
+MI350 = DeviceProperties(
+    type="hip", index=0, multi_processor_count=256, cc="gfx950", major=9, warp_size=64
+)
+
+
+def inner_reduction(device, size_hints=None):
+    return KernelDescriptor(
+        kind=KernelKind.REDUCTION,
+        hint=ReductionHint.INNER,
+        size_hints=size_hints or {"x": 1024, "r0_": 2048},
+        device=device,
+        num_loads=1,
+        num_stores=1,
+        num_reductions=1,
+    )
 
 
 class RecordingChoices(InductorChoices):
@@ -76,6 +96,17 @@ class TestKernelConfigRules(TestCase):
             KernelConfig({"z": 1}, num_warps=4)
         with self.assertRaisesRegex(TypeError, "version"):
             kernel_config_rules([REDUCTION_INNER_RULE])
+        with self.assertRaisesRegex(TypeError, "device_cc must be a list"):
+            kernel_config_rules(rules({**REDUCTION_INNER_RULE, "device_cc": "gfx950"}))
+
+    def test_rocm_device_cc(self):
+        (rule,) = kernel_config_rules(
+            rules({**REDUCTION_INNER_RULE, "device_cc": ["gfx942", "gfx950"]})
+        )
+        self.assertEqual(rule.device_cc, ("gfx942", "gfx950"))
+        self.assertTrue(rule.matches(inner_reduction(MI350)))
+        self.assertFalse(rule.matches(inner_reduction(MI350._replace(cc="gfx90a"))))
+        self.assertFalse(rule.matches(inner_reduction(H100)))
 
     def test_version_mismatch_ignores_rules(self):
         self.assertEqual(kernel_config_rules({}), ())

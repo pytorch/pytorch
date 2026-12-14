@@ -114,7 +114,9 @@ class KernelConfigRule:
     configs: tuple[KernelConfig, ...]
     hint: ReductionHint | TileHint | None = None
     ndim: int | None = None
-    device_cc: tuple[int, ...] | None = None
+    # DeviceProperties.cc values: the compute capability on CUDA (e.g. 103), the
+    # architecture name on ROCm (e.g. "gfx950").
+    device_cc: tuple[int | str, ...] | None = None
 
     def matches(self, kernel: KernelDescriptor) -> bool:
         return (
@@ -147,6 +149,8 @@ def kernel_config_rules(spec: Mapping[str, Any]) -> tuple[KernelConfigRule, ...]
                  "configs": [{"block": {"x": 1, "r0_": 4096}, "num_warps": 16}]},
                 {"kind": "POINTWISE", "hint": "SQUARE", "ndim": 2,
                  "configs": [{"block": {"x": 32, "y": 16}, "num_warps": 16}]},
+                {"kind": "REDUCTION", "device_cc": ["gfx942", "gfx950"],
+                 "configs": [{"block": {"x": 1, "r0_": 2048}, "num_warps": 8}]},
             ],
         }
 
@@ -173,6 +177,10 @@ def kernel_config_rules(spec: Mapping[str, Any]) -> tuple[KernelConfigRule, ...]
             hint_enum = TileHint if kind == KernelKind.POINTWISE else ReductionHint
             hint = hint_enum[hint_name]
         device_cc = entry.get("device_cc")
+        if isinstance(device_cc, (int, str)):
+            raise TypeError(
+                f"device_cc must be a list of compute capabilities, got {device_cc!r}"
+            )
         rules.append(
             KernelConfigRule(
                 kind=kind,
