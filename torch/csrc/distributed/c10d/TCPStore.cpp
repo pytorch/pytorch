@@ -306,18 +306,20 @@ TCPStore::TCPStore(std::string host, const TCPStoreOptions& opts)
         ::c10d::detail::is_libuv_tcpstore_backend_available(),
         "TCPStore server requires libuv but PyTorch was built without libuv support.");
   }
+  auto optional = [](const std::string& value) -> std::optional<std::string> {
+    return value.empty() ? std::nullopt : std::make_optional(value);
+  };
+  tls_ = {
+      optional(tls.cert),
+      optional(tls.key),
+      optional(tls.ca),
+      optional(tls.psk),
+      optional(tls.peerCert.oid),
+      optional(tls.peerCert.value),
+      optional(tls.peerCert.prefix)};
   if (!tls.enabled()) {
-    // Preserve disabled TLS during server setup and cloning, even if env
-    // changes.
-    tlsCert_ = "";
-  }
-  if (!tls.cert.empty()) {
-    tlsCert_ = tls.cert;
-    tlsKey_ = tls.key;
-    tlsCa_ = tls.ca;
-  }
-  if (!tls.psk.empty()) {
-    tlsPsk_ = tls.psk;
+    // Preserve disabled TLS even if the environment changes.
+    tls_.cert = "";
   }
 
   Socket::initialize();
@@ -327,11 +329,7 @@ TCPStore::TCPStore(std::string host, const TCPStoreOptions& opts)
   if (opts.isServer) {
     try {
       TCPStoreOptions serverOpts = opts;
-      serverOpts.tlsCert = tlsCert_;
-      serverOpts.tlsKey = tlsKey_;
-      serverOpts.tlsCa = tlsCa_;
-      serverOpts.tlsPsk = tlsPsk_;
-      serverOpts.tlsPskFile.reset();
+      tls_.applyTo(serverOpts);
       server_ = detail::TCPServer::start(serverOpts);
       // server successfully started
       C10D_DEBUG("The server has started on port = {}.", server_->port());
@@ -424,16 +422,24 @@ TCPStore::TCPStore(std::string host, const TCPStoreOptions& opts)
 
 TCPStore::~TCPStore() = default;
 
+void TCPStore::ResolvedTLSOptions::applyTo(TCPStoreOptions& opts) const {
+  opts.tlsCert = cert;
+  opts.tlsKey = key;
+  opts.tlsCa = ca;
+  opts.tlsPsk = psk;
+  opts.tlsPskFile.reset();
+  opts.tlsPeerCertOid = peerCertOid;
+  opts.tlsPeerCertValue = peerCertValue;
+  opts.tlsPeerCertPrefix = peerCertPrefix;
+}
+
 c10::intrusive_ptr<Store> TCPStore::clone() {
   TCPStoreOptions opts;
   opts.port = addr_.port;
   opts.isServer = false;
   opts.waitWorkers = false;
   opts.timeout = timeout_;
-  opts.tlsCert = tlsCert_;
-  opts.tlsKey = tlsKey_;
-  opts.tlsCa = tlsCa_;
-  opts.tlsPsk = tlsPsk_;
+  tls_.applyTo(opts);
 
   return c10::make_intrusive<TCPStore>(addr_.host, opts);
 }
