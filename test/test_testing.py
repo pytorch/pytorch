@@ -30,7 +30,7 @@ from torch.testing import make_tensor
 from torch.testing._internal.common_utils import (
     IS_CI, IS_FBCODE, IS_JETSON, IS_MACOS, IS_SANDCASTLE, IS_WINDOWS, TestCase, run_tests, slowTest,
     parametrize, reparametrize, subtest, instantiate_parametrized_tests, dtype_name,
-    TEST_CUDA, TEST_WITH_CROSSREF, TEST_WITH_PERIODIC, TEST_WITH_ROCM, decorateIf, periodic, skipIfTorchDynamo, skipIfXpu,
+    TEST_CUDA, TEST_WITH_CROSSREF, TEST_WITH_PERIODIC, TEST_WITH_ROCM, decorateIf, periodic, skipIfTorchDynamo,
     getRocmVersion, TemporaryFileName, sanitize_pytest_xml, set_cwd, add_skip_condition, check_if_enable, lazy_skip_if, skip_reason_at_collection,
     HardwareClassification, skipIfRocm, skipIfRocmArch, skipIfRocmVersionAtLeast, skipIfRocmVersionInRange, skipIfXpu,
 )
@@ -897,9 +897,15 @@ class TestJunitXml(TestCase):
 @contextlib.contextmanager
 def _rerun_code_skips_on_rocm(enabled):
     with contextlib.ExitStack() as stack:
-        stack.enter_context(unittest.mock.patch("torch.testing._internal.common_utils.RUN_CODE_SKIPS", enabled))
+        # Each helper module binds RUN_CODE_SKIPS at import, so patch every reader
+        # this test decorates. common_device_type is skipCUDAIfRocm.
         for module in ("common_utils", "common_device_type"):
-            stack.enter_context(unittest.mock.patch(f"torch.testing._internal.{module}.TEST_WITH_ROCM", True))
+            stack.enter_context(unittest.mock.patch(
+                f"torch.testing._internal.{module}.RUN_CODE_SKIPS", enabled
+            ))
+            stack.enter_context(unittest.mock.patch(
+                f"torch.testing._internal.{module}.TEST_WITH_ROCM", True
+            ))
         yield
 
 
@@ -1008,7 +1014,7 @@ class TestRerunCodeSkipCollection(TestCase):
                 sys.executable, "junit_xml_testdata/rerun_code_skip_suite.py", "--use-pytest",
                 f"--junit-xml-reruns={xml_path}", "-p", "no:cacheprovider", *extra_args,
             ]
-            env = dict(_JUNIT_CHILD_ENV)
+            env = dict(_FIXTURE_CHILD_ENV)
             if rerun:
                 issue = "https://github.com/pytorch/pytorch/issues/1"
                 disabled = Path(tmp) / "disabled.json"
