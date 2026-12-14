@@ -3594,7 +3594,18 @@ class OutputGraph(OutputGraphCommon):
             _step_logger()(logging.INFO, f"calling compiler function {name}")
             if config.verify_correctness:
                 compiler_fn = WrapperBackend(compiler_fn)
-            compiled_fn = compiler_fn(gm, example_inputs)
+            # Backend tensor operations must not inherit the caller's transforms.
+            # Keep the layers available for fake conversion of wrapped inputs.
+            if torch._C._functorch.peek_interpreter_stack() is not None:
+                from torch._functorch import pyfunctorch
+
+                with (
+                    pyfunctorch.temporarily_clear_interpreter_stack() as layers,
+                    TracingContext.patch(backend_functorch_layers=layers),
+                ):
+                    compiled_fn = compiler_fn(gm, example_inputs)
+            else:
+                compiled_fn = compiler_fn(gm, example_inputs)
             _step_logger()(logging.INFO, f"done compiler function {name}")
             if not callable(compiled_fn):
                 raise AssertionError("compiler_fn did not return callable")

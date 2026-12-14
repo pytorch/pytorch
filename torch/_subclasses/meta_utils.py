@@ -317,6 +317,19 @@ class MetaTensorDescriber:
         is_nested = t.is_nested
         is_traceable_wrapper_subclass_v = is_traceable_wrapper_subclass(t)
         is_functorch_wrapped = is_functorch_wrapped_tensor(t)
+        # A Dynamo backend can receive wrapped examples while the caller's
+        # transforms are suspended. Describe the wrapper at its original
+        # level, unless the backend has entered a transform of its own.
+        if (
+            is_functorch_wrapped
+            and peek_interpreter_stack() is None
+            and (tracing_context := torch._guards.TracingContext.try_get()) is not None
+            and tracing_context.backend_functorch_layers
+        ):
+            with torch._functorch.pyfunctorch.temporarily_restore_interpreter_stack(
+                tracing_context.backend_functorch_layers
+            ):
+                return self.describe_tensor(t, recurse=recurse, trace=trace)
         is_mkldnn = t.is_mkldnn
         is_batchedtensor_v = is_batchedtensor(t)
         is_legacy_batchedtensor_v = is_legacy_batchedtensor(t)
