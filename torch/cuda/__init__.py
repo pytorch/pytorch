@@ -57,6 +57,7 @@ _queued_calls: list[
 ] = []  # don't invoke these until initialization occurs
 _is_in_bad_fork = getattr(torch._C, "_cuda_isInBadFork", lambda: False)
 _CUDA_STREAM_CLS = Stream
+_CUDA_STREAM_BASE_NEW = torch._C._CudaStreamBase.__new__
 _cuda_get_device: Any = getattr(torch._C, "_cuda_getDevice", None)
 _cuda_get_current_stream: Any = getattr(torch._C, "_cuda_getCurrentStream", None)
 _cuda_set_stream: Any = getattr(torch._C, "_cuda_setStream", None)
@@ -1477,6 +1478,16 @@ def ipc_collect():
     return torch._C._cuda_ipc_collect()
 
 
+def _stream_from_data(streamdata: tuple[int, int, int]) -> Stream:
+    if Stream is _CUDA_STREAM_CLS:
+        return _CUDA_STREAM_BASE_NEW(
+            Stream, 0, streamdata[0], streamdata[1], streamdata[2]
+        )
+    return Stream(
+        stream_id=streamdata[0], device_index=streamdata[1], device_type=streamdata[2]
+    )
+
+
 def current_stream(device: Device = None) -> Stream:
     r"""Return the currently selected :class:`Stream` for a given device.
 
@@ -1487,15 +1498,8 @@ def current_stream(device: Device = None) -> Stream:
             (default).
     """
     _lazy_init()
-    streamdata = torch._C._cuda_getCurrentStream(
-        _get_device_index(device, optional=True)
-    )
-    if Stream is _CUDA_STREAM_CLS:
-        return torch._C._CudaStreamBase.__new__(
-            Stream, 0, streamdata[0], streamdata[1], streamdata[2]
-        )
-    return Stream(
-        stream_id=streamdata[0], device_index=streamdata[1], device_type=streamdata[2]
+    return _stream_from_data(
+        torch._C._cuda_getCurrentStream(_get_device_index(device, optional=True))
     )
 
 
@@ -1509,15 +1513,8 @@ def default_stream(device: Device = None) -> Stream:
             (default).
     """
     _lazy_init()
-    streamdata = torch._C._cuda_getDefaultStream(
-        _get_device_index(device, optional=True)
-    )
-    if Stream is _CUDA_STREAM_CLS:
-        return torch._C._CudaStreamBase.__new__(
-            Stream, 0, streamdata[0], streamdata[1], streamdata[2]
-        )
-    return Stream(
-        stream_id=streamdata[0], device_index=streamdata[1], device_type=streamdata[2]
+    return _stream_from_data(
+        torch._C._cuda_getDefaultStream(_get_device_index(device, optional=True))
     )
 
 
@@ -1539,15 +1536,10 @@ def get_stream_from_external(data_ptr: int, device: Device = None) -> Stream:
             subsequent launches using this stream may fail.
     """
     _lazy_init()
-    streamdata = torch._C._cuda_getStreamFromExternal(
-        data_ptr, _get_device_index(device, optional=True)
-    )
-    if Stream is _CUDA_STREAM_CLS:
-        return torch._C._CudaStreamBase.__new__(
-            Stream, 0, streamdata[0], streamdata[1], streamdata[2]
+    return _stream_from_data(
+        torch._C._cuda_getStreamFromExternal(
+            data_ptr, _get_device_index(device, optional=True)
         )
-    return Stream(
-        stream_id=streamdata[0], device_index=streamdata[1], device_type=streamdata[2]
     )
 
 
