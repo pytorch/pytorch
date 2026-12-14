@@ -1,5 +1,8 @@
 # Shared with declarations loaded before torch is built.
+# Kernel support is broader than override admission.
 POINTWISE_ARCH_MAJORS: tuple[int, ...] = (10,)
+POINTWISE_OVERRIDE_CAPABILITIES: tuple[tuple[int, int], ...] = ((10, 7),)
+POINTWISE_AOT_DTYPES = {"float32": ("at::kFloat", 4), "bfloat16": ("at::kBFloat16", 2)}
 POINTWISE_HOST_CACHE_LIMIT = 256
 POINTWISE_REFERENCE_LANES = 148 * 2048
 POINTWISE_DENSE_MIN = 8 * 1024 * 1024
@@ -19,6 +22,14 @@ def pointwise_aot_archs() -> tuple[str, ...]:
         f"sm_{major * 10}{'f' if major >= 10 else ''}"
         for major in POINTWISE_ARCH_MAJORS
     )
+
+
+def pointwise_aot_arch_check() -> str:
+    allowed = " || ".join(
+        f"_naot_props->major == {major} && _naot_props->minor == {minor}"
+        for major, minor in POINTWISE_OVERRIDE_CAPABILITIES
+    )
+    return f"if (!({allowed})) return false;\n"
 
 
 # B200 graph measurements retain the smallest set within 1% of existing presets.
@@ -95,6 +106,8 @@ def pointwise_presets(
             (8 * 1024**2, 4, 256),
         )
     if compute_bits == 32:
+        if name == "pow" and dtype == "bfloat16" and storage_bits == 16 and nin == 2:
+            return ((0, 1, 32), (POINTWISE_DENSE_MIN, 1, 128))
         if name == "sin" and storage_bits >= 32:
             return ((0, 1, 128),)
         if name == "sin" and dtype == "float16":

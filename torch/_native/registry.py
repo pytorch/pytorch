@@ -2,7 +2,7 @@ import logging
 import sys
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
-from functools import cache, partial, update_wrapper
+from functools import partial, update_wrapper
 from typing import Any, ParamSpec, TypeVar
 
 import torch.library
@@ -503,44 +503,6 @@ def _cast_to_weak_dtype(
     return out
 
 
-# Cache dtype compatibility to avoid repeated tensor allocations.
-@cache
-def _promotes_with(a: torch.dtype, b: torch.dtype) -> bool:
-    try:
-        torch.result_type(torch.empty((), dtype=a), torch.empty((), dtype=b))
-    except RuntimeError:
-        return False
-    return True
-
-
-_NATURAL_SCALAR_DTYPE: dict[type, torch.dtype] = {
-    bool: torch.bool,
-    int: torch.int64,
-    float: torch.float64,
-    complex: torch.complex128,
-}
-
-
-def _weak_wrap(
-    num: bool | int | float | complex,
-    tensor_dtypes: list[torch.dtype],
-    cast_dtype: torch.dtype,
-    compute_dtype: torch.dtype | None = None,
-) -> torch.Tensor:
-    r"""Preserve scalar values, using an explicit floating computation dtype when needed."""
-    dtype = _NATURAL_SCALAR_DTYPE[type(num)]
-    if isinstance(num, int) and num > 2**63 - 1:
-        dtype = torch.uint64
-    if compute_dtype is not None and isinstance(num, (float, complex)):
-        if _same_dtype_kind(dtype, compute_dtype):
-            dtype = compute_dtype
-    nat = torch.as_tensor(num, dtype=dtype, device="cpu")
-    if all(_promotes_with(nat.dtype, dt) for dt in tensor_dtypes):
-        return nat
-    narrowed = nat.to(cast_dtype)
-    return narrowed if narrowed.to(nat.dtype).equal(nat) else nat
-
-
 _WEAK_SCALAR_OPS: frozenset[str] = frozenset(
     f"aten::{name}"
     for name in [
@@ -596,12 +558,7 @@ def _scalar_arg_coercer(
     if not tensor_slots:
         return None
     weak_scalars = overload._schema.name.removesuffix("_") in _WEAK_SCALAR_OPS
-    is_division = overload._schema.name in ("aten::div", "aten::div_")
-    from torch._prims_common import (
-        elementwise_dtypes,
-        ELEMENTWISE_TYPE_PROMOTION_KIND,
-        get_computation_dtype,
-    )
+    from torch._prims_common import elementwise_dtypes, ELEMENTWISE_TYPE_PROMOTION_KIND
 
     def coerce(args: tuple[Any, ...]) -> _CoercedScalars:
         scalar_slots = [
@@ -611,9 +568,7 @@ def _scalar_arg_coercer(
         ]
         if not scalar_slots:
             return args, None
-        if not weak_scalars or all(
-            not isinstance(arg, torch.Tensor) or arg.dim() == 0 for arg in args
-        ):
+        if not weak_scalars:
             return None
         operands = [
             a for a in args if isinstance(a, (torch.Tensor, bool, int, float, complex))
@@ -621,25 +576,9 @@ def _scalar_arg_coercer(
         _, cast_dtype = elementwise_dtypes(
             *operands, type_promotion_kind=ELEMENTWISE_TYPE_PROMOTION_KIND.DEFAULT
         )
-        tensor_dtypes = [a.dtype for a in operands if isinstance(a, torch.Tensor)]
-        compute_dtype = None if is_division else get_computation_dtype(cast_dtype)
-        if compute_dtype is not None and compute_dtype != cast_dtype:
-            if cast_dtype not in tensor_dtypes:
-                return None
         out = list(args)
         for i in scalar_slots:
-            out[i] = _weak_wrap(args[i], tensor_dtypes, cast_dtype, compute_dtype)
-        if compute_dtype is None:
-            _, wrapped_dtype = elementwise_dtypes(
-                *(
-                    a
-                    for a in out
-                    if isinstance(a, (torch.Tensor, bool, int, float, complex))
-                ),
-                type_promotion_kind=ELEMENTWISE_TYPE_PROMOTION_KIND.DEFAULT,
-            )
-            if wrapped_dtype != cast_dtype:
-                return None
+            out[i] = torch._C._wrapped_scalar_tensor(args[i])
         return tuple(out), cast_dtype
 
     return coerce
@@ -658,6 +597,15 @@ def _define_native_op_once(name: str, lib_symbol: str, op_symbol: str) -> None:
     # through the opaque _native op. Reusing the overridden op's meta is safe
     # because the schema (and therefore shape rules) is cloned from it.
     orig_overload = _resolve_overload(lib_symbol, op_symbol)
+    # Preserve the original operator's handling of lazy tensor metadata.
+    for key in ("Negative", "Conjugate", "ZeroTensor"):
+        original = f"{lib_symbol}::{op_symbol}"
+        if torch._C._dispatch_has_kernel_for_dispatch_key(
+            original, key
+        ) and torch._C._dispatch_kernel_for_dispatch_key_is_fallthrough(original, key):
+            _get_def_library("_native").impl(
+                name, torch.library.fallthrough_kernel, key
+            )
     torch.library.register_fake(f"_native::{name}")(
         lambda *args, _orig_overload=orig_overload, **kwargs: _orig_overload(
             *args, **kwargs
@@ -690,9 +638,16 @@ def _register_node_impl(
             f"(dsl_name={node.dsl_name!r}, op_symbol={node.op_symbol!r})"
         )
     _define_native_op_once(node.node_id, node.lib_symbol, node.op_symbol)
+    coerce = _scalar_arg_coercer(_resolve_overload(node.lib_symbol, node.op_symbol))
+
+    def tensor_impl(*args: Any, **kwargs: Any) -> Any:
+        # Dispatcher callbacks unwrap CPU wrapped numbers; restore Tensor-slot operands.
+        coerced = coerce(args) if coerce is not None else None
+        return node.impl_fn(*(coerced[0] if coerced is not None else args), **kwargs)
+
     lib.impl(
         node.node_id,
-        node.impl_fn,
+        update_wrapper(tensor_impl, node.impl_fn),
         dispatch_key,
         with_keyset=False,
         allow_override=True,

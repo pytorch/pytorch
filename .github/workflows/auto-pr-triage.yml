@@ -1,22 +1,25 @@
 name: Auto PR Triage
 
-# Intentional one-pass execution: analyze reads each PR, triage signal, and
-# reviewer state once and plans the exact effects. Live apply executes
-# that plan. Separate calls can observe different moments, later changes are
-# ignored for this run, and stale effects are bounded and recoverable.
-
-# Every PR is triaged once it is open and ready for review. A PR that already
-# has an outcome label or `no automated triage` is a no-op that skips the LLM.
-# To triage again, remove the outcome labels, then add or re-add `bot-retriage`.
+# Runs for every non-draft PR when it is opened, reopened, marked ready for
+# review, or pushed to, so codepath owners are requested as GitHub's CODEOWNERS
+# did and ownership is reevaluated as the diff changes. Adding `bot-retriage`
+# also starts a run, e.g. after the description gains an issue link without a
+# push; only `no automated triage` makes a run a no-op. Each run reads the PR,
+# its triage signals, and reviewer state once and plans the exact effects
+# against what earlier runs and people already did; live apply executes that
+# plan. Separate calls can observe different moments, later changes are ignored
+# for this run, and stale effects are bounded and recoverable.
 # `open source` still starts a run until torchci re-runs triage through
 # `bot-retriage`; drop it from the conditions below after that.
 on:
   pull_request_target:
-    types: [opened, reopened, ready_for_review, labeled]
+    types: [opened, reopened, ready_for_review, synchronize, labeled]
 
-# GitHub keeps one pending run per group, so a burst of label events would let
-# an unrelated label's run replace the pending entry run and then skip.
-# Only entry events share the per-PR group.
+# Runs on one PR never overlap: each plans against the labels and reviewers the
+# previous one left. GitHub keeps one pending run per group, and a newer entry
+# event replacing a pending run loses nothing, since every run reads the current
+# PR. Other label events get their own group (their job is skipped), so they
+# can't replace a pending entry run.
 concurrency:
   group: auto-pr-triage-${{ github.event.pull_request.number }}-${{ (github.event.action != 'labeled' || github.event.label.name == 'bot-retriage' || github.event.label.name == 'open source') && 'entry' || github.run_id }}
   cancel-in-progress: false
@@ -67,10 +70,37 @@ jobs:
           persist-credentials: false
           ref: ${{ github.sha }}
 
+      # trusted_config.py reads OWNERSHIP.yaml with PyYAML.
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: '3.12'
+
+      - name: Install PyYAML
+        run: python3 -m pip install pyyaml==6.0.2
+
+      # A dedicated app keeps analysis reads off the shared GITHUB_TOKEN rate limit.
+      # GITHUB_TOKEN reads if minting fails.
+      - name: Mint read-only triage app token
+        id: app-token
+        continue-on-error: true
+        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2.2.2
+        with:
+          app-id: ${{ secrets.TRIAGE_APP_ID }}
+          private-key: ${{ secrets.TRIAGE_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ github.event.repository.name }}
+          permission-issues: read
+          permission-pull-requests: read
+
+      - name: Fall back to GITHUB_TOKEN
+        if: steps.app-token.outcome != 'success'
+        run: echo "::warning::Could not mint the triage app token; this run uses GITHUB_TOKEN."
+
       - name: Analyze PR ownership
         id: auto-pr-triage
         uses: ./.github/actions/auto-pr-triage
         with:
+          github-token: ${{ steps.app-token.outputs.token || secrets.GITHUB_TOKEN }}
           output-dir: ${{ steps.paths.outputs.output-dir }}
           pr-number: ${{ github.event.pull_request.number }}
           repository: ${{ github.repository }}

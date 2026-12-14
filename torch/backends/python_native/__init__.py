@@ -6,7 +6,7 @@ operation overrides defined in torch._native. This allows users to selectively e
 high-performance implementations from various DSLs like Triton and CuteDSL.
 
 CuTeDSL pointwise, copy/factory and RNG JIT overrides register at import with
-supported dependencies and versions. Eligible SM10.x calls use them by default;
+supported dependencies and versions. Eligible Rubin (SM107) calls use them by default;
 floating-point results may differ from ATen within operator tolerances.
 
 DSL, operation and dispatch-key controls filter conditional registered overrides,

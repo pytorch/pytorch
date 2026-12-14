@@ -1,4 +1,5 @@
-# Source of truth for CODEOWNERS. After editing, regenerate CODEOWNERS with
+# Source of truth for scripts/codeowners/CODEOWNERS. After editing, regenerate
+# it with
 #   python scripts/codeowners/generate_codeowners.py
 # or `spin fixlint`; the CODEOWNERS_GENERATED lint fails until they match.
 #
@@ -7,10 +8,11 @@
 # doesn't change when a label is renamed; it is the group's most specific label
 # followed by its other labels, or the CODEOWNERS section name for paths without
 # labels. Ownership status is `owners` alone; `[]` means no owner recorded yet.
-# Handles are written without the leading @. A path with handles is an active
-# CODEOWNERS rule (those handles get review requests); a bare path is a
-# commented rule. `section` is the CODEOWNERS section the group's paths are
-# written under; it is kept temporarily for scripts/codeowners/owners.py.
+# Handles are written without the leading @ and must be user logins, not teams
+# or emails. A path with handles is an active CODEOWNERS rule (Auto PR Triage
+# requests reviews from those handles); a bare path is a commented rule.
+# `section` is the CODEOWNERS section the group's paths are written under; it is
+# kept temporarily for scripts/codeowners/owners.py.
 #
 # `label_parents` maps a label to its parent label, so labels form a tree (e.g.
 # "module: inductor": "oncall: pt2"); labels not listed are roots. Labels must
@@ -696,7 +698,6 @@ ownership:
       - /.ci/docker/manywheel/: [atalman, huydhn, malfet, zklaus]
       - /.ci/flash-attention/: [atalman, huydhn, malfet, zklaus]
       - /.ci/libtorch/: [atalman, huydhn, malfet, zklaus]
-      - /.ci/magma/: [atalman, huydhn, malfet, zklaus]
       - /.ci/pytorch/binary_*: [atalman, huydhn, malfet, zklaus]
       - /.ci/pytorch/check_binary.sh: [atalman, huydhn, malfet, zklaus]
       - /.ci/pytorch/check_wheel_soabi.py: [atalman, huydhn, malfet, zklaus]
@@ -716,7 +717,6 @@ ownership:
       - /.github/workflows/_build-triton-wheel-linux.yml: [atalman, huydhn, malfet, zklaus]
       - /.github/workflows/_upload-triton-wheel.yml: [atalman, huydhn, malfet, zklaus]
       - /.github/workflows/build-almalinux-images.yml: [atalman, huydhn, malfet, zklaus]
-      - /.github/workflows/build-magma-*: [atalman, huydhn, malfet, zklaus]
       - /.github/workflows/build-manywheel-images*: [atalman, huydhn, malfet, zklaus]
       - /.github/workflows/build-triton-wheel.yml: [atalman, huydhn, malfet, zklaus]
       - /.github/workflows/create_release.yml: [atalman, huydhn, malfet, zklaus]
@@ -1858,6 +1858,6 @@ ownership:
     owners: []
     section: protected_codeownership
     paths:
-      - /CODEOWNERS: [albanD, malfet]
+      - /scripts/codeowners/CODEOWNERS: [albanD, malfet]
       - /OWNERSHIP.yaml: [albanD, malfet]
       - /.github/merge_rules.yaml: [izaitsevfb, jeanschmidt, huydhn, albanD, malfet]
