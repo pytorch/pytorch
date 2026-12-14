@@ -1700,14 +1700,9 @@ class UserDefinedClassVariable(UserDefinedVariable):
                             "specialization to apply."
                         ),
                     )
-            # constant fold
-            return VariableTracker.build(
-                tx,
-                self.as_python_constant()(  # type: ignore[operator]
-                    *[x.as_python_constant() for x in args],
-                    **{k: v.as_python_constant() for k, v in kwargs.items()},
-                ),
-            )
+            from .builtin import constant_fold
+
+            return constant_fold(self.value, tx, args, kwargs)
         elif self.value is torch.nn.CrossEntropyLoss:
             return self._call_cross_entropy_loss(tx, args, kwargs)
         elif self.value is contextlib.nullcontext:
