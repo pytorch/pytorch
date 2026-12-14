@@ -125,6 +125,35 @@
   - Lint
   - pull
 
+- name: Build system
+  patterns:
+  - CMakeLists.txt
+  - '**/CMakeLists.txt'
+  - CMakePresets.json
+  - cmake/**
+  - pyproject.toml
+  - requirements-build.txt
+  - tools/build_libtorch.py
+  - tools/metadata/**
+  - tools/native_aot/**
+  - tools/setup_helpers/**
+  - tools/test/test_build_config_settings.py
+  - tools/test/test_build_libtorch.py
+  - tools/test/test_env_var_forwarding.py
+  - tools/test/test_native_aot*.py
+  - tools/test/test_rocm_preview_docker.py
+  - tools/test/test_runtime_dependencies.py
+  - tools/test/test_variant_backends.py
+  approved_by:
+  - atalman
+  - huydhn
+  - malfet
+  - zklaus
+  mandatory_checks_name:
+  - EasyCLA
+  - Lint
+  - pull
+
 - name: OSS CI / Actions
   patterns:
   - .github/actions/**
