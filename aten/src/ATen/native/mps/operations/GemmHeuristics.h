@@ -9,6 +9,7 @@ namespace at::native::mps {
 enum class GemvKernel {
   Standard,
   T2D, // 2D lane layout, 16-byte loads; vec is implied, kq = k-sublanes
+  NtSk, // interleaved K-split NT with 16-byte loads, 1 row per threadgroup
 };
 
 struct GemvConfig {
@@ -29,11 +30,21 @@ struct GemvTuning {
   int waves; // target simdgroups per core, sets the occupancy knees
   int small_outlen; // at or below this, use t2d
   int t2d_kq; // t2d k-sublane count
+  int t2d_wide_kq; // same for wider outputs under one gemv_t block per core
+  int t2d_wide_max_k; // those take t2d only below this K, 0 to disable
   int scalar_cols_k; // K at or above this uses scalar columns, 0 to disable
+  int scalar_cols_cores; // from this many cores up, outputs filling every core
+                         // keep vec-wide loads
   int nt_nsimd_lo; // gemv_nt nsimd below nt_wide_outlen
   int nt_nsimd_hi; // gemv_nt nsimd at or above it
   int nt_vec;
   int nt_wide_outlen;
+  int nt_sk_rows_per_core; // fewer output rows per core than this split K
+                           // (gemv_nt_sk)
+  int nt_sk_bytes_per_core; // so do matrices of at least this many bytes per
+                            // core, 0 to disable
+  int nt_sk_min_k; // below this K neither splits
+  int rows_sk_min_k; // gemv_rows splits K across simdgroups from this K up
 };
 
 // The built-in mps_tuning.json with PYTORCH_MPS_TUNING_FILE merged over it,
