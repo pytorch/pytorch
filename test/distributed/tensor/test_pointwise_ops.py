@@ -530,6 +530,40 @@ class DistElementwiseOpsTest(DTensorOpTestBase):
             partial_dt.clamp_(max=10)
 
     @with_comms
+    def test_written_arg_partially_overlapping_redistributed_input_raises(self):
+        # x.t() of a Shard(0) x is Shard(1), so these ops redistribute it to
+        # Shard(0) and would read a copy. Dense raises on the partial overlap
+        # with x, so DTensor must raise too instead of writing op(x.t()) into x.
+        mesh = self.build_device_mesh()
+        n = 2 * self.world_size
+        base = torch.arange(n * n, dtype=torch.float32, device=self.device_type)
+        base = base.view(n, n)
+        msg = "the written-to tensor refer to a single memory location"
+        for op in (
+            lambda x: torch.neg(x.t(), out=x),
+            lambda x: torch.exp(x.t(), out=x),
+            lambda x: torch.add(x.t(), x.t(), out=x),
+            lambda x: x.add_(x.t()),
+        ):
+            with self.assertRaisesRegex(RuntimeError, msg):
+                op(base.clone())
+            x = distribute_tensor(base, mesh, [Shard(0)])
+            with self.assertRaisesRegex(RuntimeError, msg):
+                op(x)
+            self.assertEqual(x.full_tensor(), base)
+
+        # An exact alias and a disjoint view of the same storage are allowed.
+        x = distribute_tensor(base, mesh, [Shard(0)])
+        torch.neg(x, out=x)
+        self.assertEqual(x.full_tensor(), -base)
+        stacked = torch.stack([base, base + 1])
+        expected = stacked.clone()
+        torch.neg(expected[1].t(), out=expected[0])
+        x = distribute_tensor(stacked, mesh, [Shard(1)])
+        torch.neg(x[1].t(), out=x[0])
+        self.assertEqual(x.full_tensor(), expected)
+
+    @with_comms
     def test_threshold_partial(self):
         # threshold(x, threshold, value) is non-decreasing only when value <= threshold.
         # When value > threshold, Partial(max)/Partial(min) must not be preserved,

@@ -13,7 +13,9 @@ import torch.distributed.tensor._random as random
 from torch._library.utils import fill_defaults
 from torch._logging import LazyString
 from torch._prims.rng_prims import run_dtensor_rng_op
+from torch._prims_common import is_non_overlapping_and_dense_or_false
 from torch.distributed._functional_collectives import _are_we_tracing
+from torch.distributed._local_tensor import maybe_run_for_local_tensor
 from torch.distributed.device_mesh import DeviceMesh
 from torch.distributed.tensor._dtensor_spec import DTensorSpec, TensorMeta
 from torch.distributed.tensor._nonlinear_redux import (
@@ -194,6 +196,48 @@ def found_inf_reduce_handler(
     )
     found_inf = found_inf_dtensor.full_tensor()
     target_tensor.copy_(found_inf)
+
+
+def _partially_overlaps(a: torch.Tensor, b: torch.Tensor) -> bool:
+    """Python version of ``at::get_overlap_status(a, b) == MemOverlapStatus::Partial``.
+
+    True when ``a`` and ``b`` are non-overlapping and dense views of the same
+    storage whose memory overlaps without being the same view. Like ATen, it
+    returns False when it cannot tell (a view with gaps or repeats).
+    """
+    if a is b or a.numel() == 0 or b.numel() == 0:
+        return False
+    if a.untyped_storage()._cdata != b.untyped_storage()._cdata:
+        return False
+    if not (
+        is_non_overlapping_and_dense_or_false(a)
+        and is_non_overlapping_and_dense_or_false(b)
+    ):
+        return False
+    a_begin = a.storage_offset() * a.element_size()
+    a_end = a_begin + a.numel() * a.element_size()
+    b_begin = b.storage_offset() * b.element_size()
+    b_end = b_begin + b.numel() * b.element_size()
+    if a_begin == b_begin and a_end == b_end:
+        return a.stride() != b.stride()
+    return a_begin < b_end and b_begin < a_end
+
+
+@maybe_run_for_local_tensor
+def _assert_no_partial_overlap(
+    written: torch.Tensor, inputs: Sequence[torch.Tensor]
+) -> None:
+    # Skip tensor subclasses, e.g. fake tensors while tracing.
+    if type(written) is not torch.Tensor:
+        return
+    for t in inputs:
+        if type(t) is torch.Tensor and _partially_overlaps(written, t):
+            # Same message as at::assert_no_partial_overlap.
+            raise RuntimeError(
+                "unsupported operation: some elements of the input tensor and "
+                "the written-to tensor refer to a single memory location. "
+                "Please clone() the tensor before performing the operation."
+            )
 
 
 class OpDispatcher:
@@ -710,6 +754,28 @@ class OpDispatcher:
                 len(op_info.flat_args_schema), len(flatten_args_schema_to_reshard)
             ):
                 new_local_args.append(flatten_args_schema_to_reshard[i])
+
+        # A pointwise kernel raises if an input partially overlaps the tensor
+        # it writes, but a redistributed input is a new tensor, so check the
+        # original one. Checking after all the redistributions lets every rank
+        # finish the same collectives before any rank raises.
+        schema = op_info.schema or suggested_input_schema
+        if torch.Tag.pointwise in schema.op.tags:
+            if schema.is_inplace_op():
+                written = [op_info.local_args[0]]
+            else:
+                written = [
+                    op_info.local_kwargs[argument.name]
+                    for argument in schema.op._schema.arguments
+                    if argument.is_out
+                ]
+            redistributed = [
+                old
+                for old, new in zip(op_info.local_args, new_local_args)
+                if new is not old and isinstance(old, torch.Tensor)
+            ]
+            for tensor in written:
+                _assert_no_partial_overlap(cast(torch.Tensor, tensor), redistributed)
 
         op_info.local_args = tuple(new_local_args)
 
