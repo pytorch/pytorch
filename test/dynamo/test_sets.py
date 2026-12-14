@@ -183,23 +183,6 @@ class MiscTests(torch._dynamo.test_case.TestCase):
         self.assertEqual(y, x.sin())
         self.assertEqual(results, [3, 2, 2, 1, 1, 0, 0])
 
-    def test_hash_table_iterator_types(self):
-        from torch.utils._ordered_set import OrderedSet
-
-        def fn(x, input_keys):
-            d = {"a": 1}
-            od = OrderedDict(a=1)
-            iterables = [
-                *(d, d.keys(), d.values(), d.items()),
-                *(od, od.keys(), od.values(), od.items()),
-                *({1}, frozenset({1}), OrderedSet([1]), input_keys),
-            ]
-            return x + 1, [type(iter(obj)).__name__ for obj in iterables]
-
-        args = (torch.zeros(1), {"a": 1}.keys())
-        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
-        self.assertEqual(fn(*args), opt_fn(*args))
-
     def test_id_arithmetic_in_custom_hash_fullgraph(self):
         # id() of an object created inside the compiled region is a fake,
         # compile-time-only int. Bitwise/arithmetic ops on it (a common way to

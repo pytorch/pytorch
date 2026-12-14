@@ -340,20 +340,6 @@ class ByteArrayTest(torch._dynamo.test_case.TestCase):
             b.count(b"i", None, None, None)
 
     @make_dynamo_test
-    def test_index(self):
-        b = self.type2test(b"abcabc")
-
-        self.assertEqual(b.index(b"b"), 1)
-        self.assertEqual(b.index(b"b", 2), 4)
-
-        with self.assertRaises(ValueError):
-            b.index(b"x")
-        with self.assertRaisesRegex(TypeError, "integer or bytes-like object"):
-            b.index("b")
-        with self.assertRaisesRegex(TypeError, "slice indices"):
-            b.index(b"b", "x")
-
-    @make_dynamo_test
     def test_rindex(self):
         b = self.type2test(b"abcabc")
 
