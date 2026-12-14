@@ -485,6 +485,9 @@ class BaseListVariable(VariableTracker):
                 raise_observed_exception(
                     ValueError, tx, args=[not_found_msg.format(const_args[0])]
                 )
+            except TypeError as e:
+                # A non-integer start or stop; list, tuple and deque share the message.
+                raise_observed_exception(TypeError, tx, args=list(e.args))
         except AsPythonConstantNotImplementedError:
             return tx.inline_user_function_return(
                 VariableTracker.build(tx, polyfills.index),
@@ -2419,12 +2422,8 @@ class ByteArrayVariable(VariableTracker):
                 return VariableTracker.build(
                     tx, self.data.index(*const_args, **const_kwargs)
                 )
-            except ValueError as e:
-                raise_observed_exception(
-                    ValueError,
-                    tx,
-                    args=list(e.args),
-                )
+            except (TypeError, ValueError) as e:
+                raise_observed_exception(type(e), tx, args=list(e.args))
         except AsPythonConstantNotImplementedError:
             # Unlike list.index, bytearray.index treats None bounds as omitted.
             bounds = list(args[1:])
