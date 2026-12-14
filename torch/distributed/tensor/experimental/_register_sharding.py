@@ -42,6 +42,13 @@ def register_sharding(op: OpOverload | list[OpOverload]):
         return a sequence of 2-tuples, each specifying acceptable output placements and its
         corresponding input placements.
 
+        A registered sharding function takes precedence over DTensor's built-in sharding
+        strategies for ``op``, and also over any built-in special-case handling of ``op`` (e.g.
+        ``aten.argmax`` or ``aten.convolution``): the op is then dispatched normally, i.e. its
+        inputs are redistributed to the selected input placements and ``op`` runs on the local
+        shards. Previously cached sharding decisions are invalidated, so the new function
+        applies to subsequent calls on all threads.
+
     Example:
         >>> # xdoctest: +SKIP("distributed")
         >>> @register_sharding(aten._softmax.default)
@@ -107,7 +114,7 @@ def register_sharding(op: OpOverload | list[OpOverload]):
         for overload in overloads:
             # The rule may depend on any non-tensor arg, so all of them are hashed.
             info = replace(_infer_schema_info_from_op(overload), needs_pytree=True)
-            DTensor._op_dispatcher.sharding_propagator.register_op_strategy(
+            DTensor._op_dispatcher.sharding_propagator.register_custom_op_strategy(
                 overload, partial(custom_strategy, custom_sharding_fn), info
             )
 
