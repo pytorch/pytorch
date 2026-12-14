@@ -34,7 +34,7 @@ from torch._inductor.lowering import (
     inplaceable_foreach_ops as inplaceable_foreach_ops_lowerings,
 )
 from torch._inductor.virtualized import V
-from torch._subclasses.fake_tensor import FakeTensorMode
+from torch._subclasses.fake_tensor import is_python_fake_tensor_mode
 from torch.fx.experimental.symbolic_shapes import (
     compute_unbacked_bindings,
     GuardOnDataDependentSymNode,
@@ -813,7 +813,7 @@ def reinplace_inplaceable_ops_core(
 
     fake_mode = (
         V.fake_mode
-        if isinstance(V.fake_mode, FakeTensorMode)
+        if is_python_fake_tensor_mode(V.fake_mode)
         else detect_fake_mode([n.meta.get("val") for n in graph.nodes])
     )
     if fake_mode is None:
@@ -1199,7 +1199,7 @@ def reinplace_inplaceable_ops_core(
                 return any(
                     get_node_storage(a) in storage_of_reinplaced_args for a in arg
                 )
-            return get_node_storage(mutated_arg) in storage_of_reinplaced_args
+            return get_node_storage(arg) in storage_of_reinplaced_args
 
         for arg in old_tensors_to_clone:
             if arg not in kwargs:

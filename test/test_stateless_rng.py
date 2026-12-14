@@ -675,22 +675,18 @@ class TestStatelessRNGDistribution(TestCase):
     @onlyCPU
     @parametrize("gen_fn_name", ["normal", "uniform"])
     @dtypes(torch.float32, torch.float64)
-    def test_parallel_matches_serial(self, device, dtype, gen_fn_name):
+    def test_shard_parallel_matches_serial(self, device, dtype, gen_fn_name):
         # Large enough to split across threads, with odd sizes so thread ranges
         # start mid-run and mid-Philox-call.
         key = random.key(42, device=device)
-        keys = random.split(key, 3).unsqueeze(1)
         shard_ = getattr(random, f"shard_{gen_fn_name}_")
 
         def draw(num_threads):
             prev = torch.get_num_threads()
             torch.set_num_threads(num_threads)
             try:
-                full = self._gen(gen_fn_name, key, (301, 1001), dtype=dtype)
-                batched = self._gen(gen_fn_name, keys, (3, 50001), dtype=dtype)
                 out = torch.empty(150, 999, dtype=dtype)
-                shard = shard_(key, out, (301, 1001), (75, 1))
-                return full, batched, shard
+                return shard_(key, out, (301, 1001), (75, 1))
             finally:
                 torch.set_num_threads(prev)
 
@@ -721,6 +717,27 @@ class TestStatelessRNGDistribution(TestCase):
         op = getattr(torch.ops.aten, f"_philox_{gen_fn_name}_shard_").default
         out, key = torch.empty(4, 7, device=device), random.key(42, device=device)
         torch.library.opcheck(op, (out, key, [13, 7], [2, 0]))
+
+    @onlyCPU
+    @parametrize("gen_fn_name", ["normal", "uniform"])
+    @dtypes(torch.float32, torch.float64)
+    def test_parallel_matches_serial(self, device, dtype, gen_fn_name):
+        # Large enough to split across threads, with odd sizes so thread ranges
+        # start mid-key and mid-Philox-call.
+        key = random.key(42, device=device)
+        keys = random.split(key, 3).unsqueeze(1)
+
+        def draw(num_threads):
+            prev = torch.get_num_threads()
+            torch.set_num_threads(num_threads)
+            try:
+                full = self._gen(gen_fn_name, key, (301, 1001), dtype=dtype)
+                batched = self._gen(gen_fn_name, keys, (3, 50001), dtype=dtype)
+                return full, batched
+            finally:
+                torch.set_num_threads(prev)
+
+        self.assertEqual(draw(4), draw(1), atol=0, rtol=0)
 
     # Distribution-specific tests
 
