@@ -2513,7 +2513,13 @@ class VariableTracker(metaclass=VariableTrackerMeta):
                     "object.__new__() takes exactly one argument (the type to instantiate)",
                 )
             if cls.__init__ is object.__init__:
-                raise_type_error(tx, f"{cls.__name__}() takes no arguments")
+                # A class decorator may have installed __init__ during tracing.
+                init = args[0].tp_getattro_impl(tx, "__init__")
+                if (
+                    init.is_python_constant()
+                    and init.as_python_constant() is object.__init__
+                ):
+                    raise_type_error(tx, f"{cls.__name__}() takes no arguments")
         if cls is object:
             return self.call_function(tx, [], {})
         # object_new ignores the excess args, so don't record them.

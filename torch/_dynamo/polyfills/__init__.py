@@ -14,7 +14,7 @@ import types
 from collections.abc import Callable, Hashable, Iterable, Iterator, Mapping, Sequence
 from itertools import repeat as _repeat
 from operator import eq, ge, gt, index as _operator_index, le, lt, ne
-from typing import Any, TYPE_CHECKING, TypeVar
+from typing import Any, Concatenate, ParamSpec, TYPE_CHECKING, TypeVar
 
 import torch
 
@@ -22,6 +22,7 @@ import torch
 T = TypeVar("T")
 U = TypeVar("U")
 C = TypeVar("C")
+P = ParamSpec("P")
 
 
 if TYPE_CHECKING:
@@ -467,7 +468,11 @@ def unpack_mapping_keys_and_values(
 
 
 def instantiate_user_defined_class_object(
-    cls: type[T], /, *args: Any, **kwargs: Any
+    cls: type[T],
+    init: Callable[Concatenate[T, P], None] | None,
+    /,
+    *args: P.args,
+    **kwargs: P.kwargs,
 ) -> T:
     obj = cls.__new__(cls, *args, **kwargs)
 
@@ -477,7 +482,10 @@ def instantiate_user_defined_class_object(
     # for classes with custom __instancecheck__ (e.g. torch.ByteStorage).
     # Reference: https://github.com/python/cpython/blob/3.12/Objects/typeobject.c#L1670-L1673
     if issubclass(type(obj), cls):
-        init_result = obj.__init__(*args, **kwargs)
+        if init is not None and type(obj) is cls:
+            init_result = init(obj, *args, **kwargs)
+        else:
+            init_result = obj.__init__(*args, **kwargs)
         if init_result is not None:
             raise TypeError(
                 f"__init__() should return None, not {type(init_result).__name__!r}"
