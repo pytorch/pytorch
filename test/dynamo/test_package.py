@@ -1674,6 +1674,35 @@ print(eval(f"bbmod.{name}.{path}") is code)
             with self.assertRaisesRegex(RuntimeError, "fail_on_recompile"):
                 compiled_fn(PkgChainScaler(), torch.randn(4))
 
+    @torch._dynamo.config.patch(enable_aot_compile=True)
+    def test_aot_compile_backend_runs_in_compile_session(self):
+        # gh-209410: aot_compile must hold the compile-session flag for the
+        # backend call, like compile_inner does for torch.compile, so code
+        # that branches on torch.compiler.is_compiling() traces the same
+        # way under both paths.
+        seen = []
+
+        @torch._dynamo.allow_in_graph
+        def leaf(x):
+            seen.append(torch.compiler.is_compiling())
+            return x + 1
+
+        def fn(x):
+            return leaf(x) * 2
+
+        x = torch.randn(4)
+        torch.compile(fn, backend="aot_eager", fullgraph=True)(x)
+        self.assertTrue(seen)
+        self.assertTrue(all(seen))
+
+        seen.clear()
+        torch._dynamo.reset()
+        torch.compile(
+            fn, backend="aot_eager", fullgraph=True
+        ).aot_compile(((x,), {}))
+        self.assertTrue(seen)
+        self.assertTrue(all(seen))
+
     def test_uninstall_keeps_a_global_it_did_not_bind(self):
         # An aot_compile load seeds the __import_* aliases its kept guards are
         # rooted at into the live module scope those guards then hold BY
