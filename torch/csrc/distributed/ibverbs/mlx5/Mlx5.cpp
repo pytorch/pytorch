@@ -1,6 +1,6 @@
 #include <torch/csrc/distributed/ibverbs/mlx5/Mlx5.h>
 
-#ifdef __linux__
+#if defined(__linux__) && defined(__GLIBC__)
 #include <dlfcn.h>
 #endif
 
@@ -22,8 +22,8 @@ struct Mlx5Lib {
 
 Mlx5Lib loadMlx5() {
   Mlx5Lib lib;
-#ifndef __linux__
-  lib.error = "mlx5 direct verbs are available only on Linux";
+#if !defined(__linux__) || !defined(__GLIBC__)
+  lib.error = "mlx5 direct verbs are available only on Linux with glibc";
 #else
   // MLX5_1.2 is the base version of mlx5dv_init_obj, so we do not get the
   // MLX5_1.0 compat entry point that has another struct layout.
