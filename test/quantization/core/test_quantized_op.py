@@ -7775,6 +7775,22 @@ class TestQuantizedConv(TestCase):
             # The following should pass when input shape is changed
             torch.ops.quantized.conv_transpose2d(qx, w_packed, output_scale=1.0, output_zero_point=0)
 
+    @skipIfNoONEDNN
+    def test_qconv_transpose_onednn(self):
+        with override_quantized_engine('onednn'):
+            for dim, (ic_per_g, oc_per_g), groups in itertools.product(
+                    (2, 3), ((4, 4), (4, 8), (8, 4)), (1, 2)):
+                kernels, strides, pads, o_pads, dilations = (3,) * dim, (2,) * dim, (1,) * dim, (0,) * dim, (1,) * dim
+                conv_op = getattr(torch.nn, f"ConvTranspose{dim}d")(
+                    ic_per_g * groups, oc_per_g * groups, kernels, strides, pads, o_pads, groups)
+                self._test_qconv_impl(
+                    getattr(torch.ops.quantized, f"conv_transpose{dim}d"),
+                    getattr(torch.ops.quantized, f"conv_transpose{dim}d_prepack"),
+                    conv_op, 2, ic_per_g, (6,) * dim, oc_per_g, groups, kernels,
+                    strides, pads, o_pads, dilations, X_scale=1.2, X_zero_point=1,
+                    W_scale=[1.0], W_zero_point=[0], Y_scale=4.2, Y_zero_point=128,
+                    use_bias=True, post_op="none", use_channelwise=False, use_transpose=True)
+
     def _test_qconv_impl_cpu_tensor(
         self,
         qconv,
