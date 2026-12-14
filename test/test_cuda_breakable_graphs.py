@@ -3,7 +3,6 @@
 import contextvars
 import functools
 import gc
-import logging
 import os
 import subprocess
 import sys
@@ -32,6 +31,7 @@ from torch.testing._internal.common_utils import (
     TEST_CUDA_GRAPH,
     TestCase,
 )
+from torch.testing._internal.logging_utils import log_settings
 from torch.testing._internal.two_tensor import TwoTensor
 from torch.utils._python_dispatch import TorchDispatchMode
 
@@ -158,10 +158,19 @@ class TestBreakableGraphAPI(TestCase):
     def test_debug_fork_tracking(self):
         ctx = breakable_graph(BreakableCUDAGraph())
         ctx._capture_stream_id = 1
+        ctx._owner_thread = threading.get_ident()
         token = breakable_graphs._current_breakable_graph_ctx.set(ctx)
         ctx._token = token  # Mark active, as __enter__ does.
         try:
             with patch.object(ctx, "_debug_log", Mock()):
+                # Events from threads that inherited the context are ignored.
+                thread = threading.Thread(
+                    target=contextvars.copy_context().run,
+                    args=(breakable_graphs._on_event_record, 9, 1),
+                )
+                thread.start()
+                thread.join()
+                self.assertEqual(ctx._event_to_stream_id, {})
                 breakable_graphs._on_event_record(10, 1)
                 breakable_graphs._on_event_wait(10, 2)
                 breakable_graphs._on_event_wait(10, 3)
@@ -608,9 +617,45 @@ class TestBreakableCUDAGraph(TestCase):
 
     def test_capture_without_cuda_work(self, device):
         graph = BreakableCUDAGraph()
-        with breakable_graph(graph):
-            pass
+        # Without breaks, warns like torch.cuda.graph.
+        with self.assertWarnsRegex(UserWarning, "The CUDA Graph is empty"):
+            with breakable_graph(graph):
+                pass
         graph.replay()
+
+    def test_empty_segments_do_not_warn(self, device):
+        x = torch.ones(8, device=device)
+        self.warmup(lambda: x.add_(1))
+        graph = BreakableCUDAGraph()
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            with breakable_graph(graph):
+                force_no_graph()
+                x.add_(1)
+                force_no_graph()
+                force_no_graph()
+        x.fill_(1)
+        graph.replay()
+        self.assertEqual(x, torch.full_like(x, 2))
+
+    def test_annotation_scope_spanning_break_rejected(self, device):
+        x = torch.ones(8, device=device)
+        self.warmup(lambda: x.add_(1))
+        graph = BreakableCUDAGraph()
+        with breakable_graph(graph, enable_annotations=True):
+            x.add_(1)
+            # Stands in for an open mark_kernels scope.
+            with patch(
+                "torch.cuda._graph_annotations._current_region",
+                return_value={"name": "scope"},
+            ):
+                with self.assertRaisesRegex(RuntimeError, "annotation scope"):
+                    force_no_graph()
+            force_no_graph()
+            x.mul_(2)
+        x.fill_(1)
+        graph.replay()
+        self.assertEqual(x, torch.full_like(x, 4))
 
     def test_mem_pool(self, device):
         pool = torch.cuda.MemPool()
@@ -724,15 +769,28 @@ class TestBreakableCUDAGraph(TestCase):
     def test_cleanup_error_does_not_mask_body_exception(self, device):
         x = torch.ones(8, device=device)
         graph = BreakableCUDAGraph()
-        with warnings.catch_warnings():
-            # Turns the empty trailing segment's warning into a cleanup error.
+        graph_exit = torch.cuda.graph.__exit__
+
+        def failing_exit(self, exc_type, *args):
+            graph_exit(self, exc_type, *args)
+            if exc_type is not None:
+                raise RuntimeError("cleanup")
+
+        with (
+            warnings.catch_warnings(),
+            patch.object(torch.cuda.graph, "__exit__", failing_exit),
+        ):
+            # A cleanup warning would become an error and mask the body's.
             warnings.simplefilter("error")
             with self.assertRaisesRegex(ValueError, "body") as cm:
                 with breakable_graph(graph):
                     x.add_(1)
                     force_no_graph()
                     raise ValueError("body")
-        self.assertIn("cleanup also failed", cm.exception.__notes__[0])
+        self.assertEqual(
+            cm.exception.__notes__,
+            ["breakable_graph cleanup also failed: RuntimeError('cleanup')"],
+        )
         self.assertFalse(is_in_breakable_graph())
         self.assertNotCapturing()
         self.assertEqual(breakable_graphs._active_captures, set())
@@ -842,7 +900,6 @@ class TestBreakableCUDAGraph(TestCase):
         graph.replay()
         self.assertEqual(x, torch.full_like(x, 3))
 
-    @unittest.skipIf("TORCH_LOGS" in os.environ, "TORCH_LOGS overrides set_logs")
     def test_debug_logging(self, device):
         x = torch.ones(8, device=device)
 
@@ -852,19 +909,18 @@ class TestBreakableCUDAGraph(TestCase):
             x.mul_(2)
 
         self.warmup(fn)
-        self.addCleanup(torch._logging.set_logs)
         name = "torch.cuda.breakable_graphs.__breakable_cuda_graphs"
         # Patched so the test process does not keep GPU tracing on.
         with patch.object(breakable_graphs, "_ensure_gpu_trace") as trace:
             # Not enabled by log levels, only explicitly.
-            torch._logging.set_logs(all=logging.DEBUG)
-            with breakable_graph(BreakableCUDAGraph()):
-                fn()
-            trace.assert_not_called()
-            torch._logging.set_logs(breakable_cuda_graphs=True)
-            with self.assertLogs(name, level="DEBUG") as logs:
+            with log_settings("+all"):
                 with breakable_graph(BreakableCUDAGraph()):
                     fn()
+            trace.assert_not_called()
+            with log_settings("breakable_cuda_graphs"):
+                with self.assertLogs(name, level="DEBUG") as logs:
+                    with breakable_graph(BreakableCUDAGraph()):
+                        fn()
             trace.assert_called_once()
         self.assertEqual(
             [r.getMessage() for r in logs.records],
@@ -909,13 +965,19 @@ class TestBreakableCUDAGraph(TestCase):
             alias = breakable_graphs._make_replay_tensor_alias(x)
         self.assertFalse(alias.is_inference())
 
-    def test_replay_with_dead_original(self, device):
+    @parametrize("bits", ["conj", "neg", "conj_neg"])
+    def test_replay_with_dead_original(self, device, bits):
         base = torch.arange(48, device=device, dtype=torch.complex64).reshape(6, 8)
         out = torch.empty(4, 3, device=device, dtype=torch.complex64)
         seen = []
 
         def view():
-            return base[1::2, 1::2].t().conj()._neg_view()
+            v = base[1::2, 1::2].t()
+            if "conj" in bits:
+                v = v.conj()
+            if "neg" in bits:
+                v = v._neg_view()
+            return v
 
         def metadata(t):
             return (
@@ -1153,7 +1215,7 @@ class TestBreakableCUDAGraph(TestCase):
         self.assertFalse(is_in_breakable_graph())
         self.assertNotCapturing()
 
-    @parametrize("reason", ["type", "grad"])
+    @parametrize("reason", ["type", "grad", "signature"])
     def test_rejected_break_keeps_capture_valid(self, device, reason):
         x = torch.ones(8, device=device)
         self.warmup(lambda: x.add_(1))
@@ -1163,16 +1225,18 @@ class TestBreakableCUDAGraph(TestCase):
             buf.mul_(3)
 
         if reason == "type":
-            bad, error, msg = x.to_sparse(), TypeError, "unsupported CUDA tensor"
-        else:
-            bad = torch.ones(8, device=device, requires_grad=True)
+            bad, error, msg = (x.to_sparse(),), TypeError, "unsupported CUDA tensor"
+        elif reason == "grad":
+            bad = (torch.ones(8, device=device, requires_grad=True),)
             error, msg = RuntimeError, "requires grad"
+        else:
+            bad, error, msg = (x, x), TypeError, "invalid arguments"
         graph = BreakableCUDAGraph()
         with breakable_graph(graph):
             x.add_(1)
             # Rejected before the segment ends, so the capture continues.
             with self.assertRaisesRegex(error, msg):
-                eager(bad)
+                eager(*bad)
             eager(x)
         x.fill_(1)
         graph.replay()

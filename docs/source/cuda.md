@@ -185,10 +185,15 @@ capture.
 Eager functions must return `None` and write CUDA results into tensors allocated
 before the call, like `static_output` above. Replay passes their CUDA tensor
 arguments while alive, else non-owning plain-tensor aliases, so the storage of
-tensors created before the capture must stay allocated while the graph may be
-replayed. Lists, tuples
-and dicts are copied at capture. CUDA tensor arguments must be plain strided
-tensors or `nn.Parameter`, and in grad mode no argument may require grad.
+tensors created before the capture must stay allocated and unchanged (no
+`resize_` or `set_`) while the graph may be replayed. Lists, tuples and dicts
+are copied at capture; other objects are passed as is, unchecked. CUDA tensor
+arguments must be plain strided tensors or `nn.Parameter`, and in grad mode no
+argument may require grad. Replay runs eager functions under the grad, autocast
+and inference mode active at replay.
+
+With `enable_annotations` or `check_input_liveness`, annotation scopes and
+dispatch modes must not span eager functions.
 
 Join side streams back into the capture stream before each eager function and
 before the capture ends, e.g. `torch.cuda.current_stream().wait_stream(side)`.
