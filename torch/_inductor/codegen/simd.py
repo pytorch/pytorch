@@ -5244,6 +5244,11 @@ class SIMDScheduling(BaseScheduling):
             # registers it for the device (register_backend_for_device).
             else "the FX wrapper"
             if isinstance(V.graph.wrapper_code, WrapperFxCodegen)
+            # TODO: support compile-time autotuning (needed for AOTInductor, where it
+            # is on by default): its block launches every captured kernel without
+            # checking the branch conditions.
+            else "triton.autotune_at_compile_time"
+            if config.triton.autotune_at_compile_time
             # The user asked for int32 indexing (with a guard).
             else "config.assume_32bit_indexing"
             if config.assume_32bit_indexing
