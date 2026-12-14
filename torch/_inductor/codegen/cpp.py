@@ -243,6 +243,8 @@ def reduction_combine(
             mean, m2, weight = reduction_project(reduction_type, next_value)
         return f"welford_combine({var}, {{{mean}, {m2}, {weight}}})"
     if reduction_type in ("argmin", "argmax"):
+        if isinstance(index, sympy.Expr):
+            index = cexpr_index(index)
         if (
             hasattr(next_value, "dtype")
             and next_value.dtype == torch.bool
@@ -3756,7 +3758,7 @@ class CppVecKernel(CppKernel):
                             "expected horizontal_reduction is not None"
                         )
                     t_extra = f", {str(horizontal_reduction).lower()}"
-                    arg_extra = f", {self._adjust_argreduce_index(index)}"
+                    arg_extra = f", {cexpr_index(self._adjust_argreduce_index(index))}"
             if self.tail_size:
                 return (
                     f"{reduction_type}_combine_vec<{cdtype}, {n_src}, {n_idx}{t_extra}>"
