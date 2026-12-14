@@ -1000,47 +1000,29 @@ def _is_runtime_triton_assert_target() -> bool:
     )
 
 
-# Ops whose result dtype is set by their arguments or by the op itself, not promoted
-# from their inputs, so that the result is never index-dtype-derived.
-_EXPLICIT_DTYPE_OPS = OrderedSet(
+# The ops that may take an index-dtype-derived input (CSEVariable.index_dtype_derived)
+# in a body that the int64 version of a dual kernel reuses: their code is the same
+# whatever the width of an integer input, so it is right for both versions. Given such
+# an input, any other op makes the int64 version build its own body
+# (CSEProxy._index_dtype_derived_inputs). See Note [Shared body for the int64 version]
+# in codegen/simd.py.
+_INDEX_DTYPE_AGNOSTIC_OPS = OrderedSet(
     [
-        "bucketize",
-        "check_bounds",
-        "constant",
-        "frexp",
-        "index_expr",
-        "inline_asm_elementwise",
-        "load",
-        "load_seed",
-        "rand",
-        "randint64",
-        "randn",
-        "to_dtype",
-        "to_dtype_bitcast",
-        "value_expr",
+        "add",
+        "sub",
+        "mul",
+        "neg",
+        "minimum",
+        "maximum",
+        "where",
+        "eq",
+        "ne",
+        "lt",
+        "le",
+        "gt",
+        "ge",
     ]
 )
-
-
-def _is_index_dtype_derived(
-    name: str,
-    args: Any,
-    kwargs: Any,
-    value: Any,
-    var_dtype: torch.dtype | None,
-) -> bool:
-    """Whether the result of op name is index-dtype-derived
-    (CSEVariable.index_dtype_derived): it has the kernel's index dtype by promotion
-    from an index-dtype-derived input."""
-    if (
-        not V.kernel.index_dtype_placeholder
-        or V.kernel.explicit_index_dtype
-        or name in _EXPLICIT_DTYPE_OPS
-        or var_dtype != V.kernel.get_index_dtype_as_torch_dtype()
-    ):
-        return False
-    inputs = [*pytree.tree_leaves((args, kwargs)), value]
-    return any(isinstance(x, CSEVariable) and x.index_dtype_derived for x in inputs)
 
 
 def check_dtype(
@@ -2307,10 +2289,11 @@ class CSEVariable:
         self.use_count = 1  # track how many times this expression is used
         self.dtype = dtype
         self.shape = shape
-        # In a kernel whose body the int64 version of a dual kernel reuses
-        # (SIMDKernel.index_dtype_placeholder): whether this variable has the index
-        # dtype because it is computed from the index arithmetic, so that it is int64
-        # in the int64 version although dtype says int32.
+        # In a body that the int64 version of a dual kernel reuses
+        # (Kernel.index_dtype_placeholder): whether this variable is computed from the
+        # index arithmetic, so that it is int64 in the int64 version although dtype
+        # says int32. Set on index_expr results and passed on by the ops in
+        # _INDEX_DTYPE_AGNOSTIC_OPS.
         self.index_dtype_derived = False
 
     def __str__(self) -> str:
@@ -2556,8 +2539,13 @@ class Kernel(CodeGen, Generic[CSEVariableType]):
     # Only a SIMDKernel whose body the int64 version of a dual kernel reuses sets
     # these; see SIMDKernel.__init__.
     index_dtype_placeholder: bool = False
-    explicit_index_dtype: bool = False
-    index_dtype_body_unshareable: bool = False
+    index_dtype_separate_body_reason: str | None = None
+
+    def set_index_dtype_separate_body_reason(self, reason: str) -> None:
+        """Make the int64 version of this kernel build its own body rather than reuse
+        this one, for reason (the first one is kept, for the log)."""
+        if self.index_dtype_separate_body_reason is None:
+            self.index_dtype_separate_body_reason = reason
 
     def __init__(
         self, args: KernelArgs | None = None, increase_kernel_count: bool = True
@@ -3096,8 +3084,29 @@ class CSEProxy(DefaultHandler):
         self.kernel = kernel
         self.parent_handler = parent_handler
 
+    def _index_dtype_derived_inputs(
+        self, name: str, args: tuple[Any, ...], kwargs: dict[str, Any]
+    ) -> bool:
+        """Whether an input of op name is index-dtype-derived
+        (CSEVariable.index_dtype_derived), in a body that the int64 version of a dual
+        kernel reuses. Such an input is int64 in the int64 version although its
+        recorded dtype is int32, so unless the op is in _INDEX_DTYPE_AGNOSTIC_OPS, the
+        int64 version builds its own body."""
+        if not self.kernel.index_dtype_placeholder:
+            return False
+        derived = any(
+            isinstance(x, CSEVariable) and x.index_dtype_derived
+            for x in pytree.tree_leaves((args, kwargs))
+        )
+        if derived and name not in _INDEX_DTYPE_AGNOSTIC_OPS:
+            self.kernel.set_index_dtype_separate_body_reason(
+                f"{name} reads a value computed from the index arithmetic"
+            )
+        return derived
+
     def _default(self, name: str, args: tuple[Any, ...], kwargs: dict[str, Any]) -> Any:
         bounds = self._bound_variable(name, *args, **kwargs)
+        derived_inputs = self._index_dtype_derived_inputs(name, args, kwargs)
 
         value = getattr(self.parent_handler, name)(*args, **kwargs)
         dtype_handler = DtypePropagationOpsHandler()
@@ -3164,9 +3173,9 @@ class CSEProxy(DefaultHandler):
                 bounds=bounds,
                 dtype=var_dtype,
                 shape=var_shape,
-                index_dtype_derived=_is_index_dtype_derived(
-                    name, args, kwargs, v, var_dtype
-                ),
+                # A shared body is generated as the int32 version, so an int32
+                # result computed from derived inputs is derived too.
+                index_dtype_derived=derived_inputs and var_dtype == torch.int32,
             )
 
             csevar.update_on_args(name, args, kwargs)
@@ -3342,6 +3351,7 @@ class CSEProxy(DefaultHandler):
     def store(
         self, name: str, index: sympy.Expr, value: CSEVariable, mode: StoreMode = None
     ) -> None:
+        self._index_dtype_derived_inputs("store", (value,), {})
         self.kernel.store_buffer_names.add(name)
         # Update store cache when mode is None or "tma"
         if mode != "atomic_add":
@@ -3360,9 +3370,11 @@ class CSEProxy(DefaultHandler):
 
     # pyrefly: ignore [bad-override]
     def partial_accumulate(self, *args: Any) -> None:
+        self._index_dtype_derived_inputs("partial_accumulate", args, {})
         self.kernel.partial_accumulate(*args)
 
     def store_reduction(self, name: str, index: sympy.Expr, value: CSEVariable) -> None:
+        self._index_dtype_derived_inputs("store_reduction", (value,), {})
         self.kernel.store_buffer_names.add(name)
         self._update_store_cache(name, value)
 
@@ -3381,13 +3393,7 @@ class CSEProxy(DefaultHandler):
         value: CSEVariable | tuple[CSEVariable, ...],
     ) -> CSEVariable | tuple[CSEVariable, ...]:
         self.kernel.num_reduction += 1
-        values = value if isinstance(value, tuple) else (value,)
-        if self.kernel.index_dtype_placeholder and any(
-            v.index_dtype_derived for v in values
-        ):
-            # A reduction of index-dtype-derived values computes in the index dtype;
-            # the int64 version builds its own body instead.
-            self.kernel.index_dtype_body_unshareable = True
+        self._index_dtype_derived_inputs("reduction", (value,), {})
         return self.kernel.reduction(dtype, src_dtype, reduction_type, value)
 
     def scan(
@@ -3399,6 +3405,7 @@ class CSEProxy(DefaultHandler):
         ],
         values: tuple[CSEVariable, ...],
     ) -> tuple[CSEVariable, ...]:
+        self._index_dtype_derived_inputs("scan", values, {})
         return self.kernel.scan(dtypes, combine_fn, values)
 
     def sort(
@@ -3408,6 +3415,7 @@ class CSEProxy(DefaultHandler):
         stable: bool,
         descending: bool,
     ) -> tuple[CSEVariable, ...]:
+        self._index_dtype_derived_inputs("sort", values, {})
         return self.kernel.sort(dtypes, values, stable, descending)
 
     def bucketize(
@@ -3480,6 +3488,9 @@ class CSEProxy(DefaultHandler):
         would re-index offsets in a non-decreasing order (e.g. the second output
         of torch.sort(offsets)).  Otherwise, the result is undefined.
         """
+        self._index_dtype_derived_inputs(
+            "bucketize", (values, boundary_indices, sorter_indices), {}
+        )
         return self.kernel.bucketize(
             values,
             boundaries,
