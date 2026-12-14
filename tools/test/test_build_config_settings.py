@@ -11,6 +11,8 @@ import importlib.util
 import json
 import os
 import re
+import shutil
+import subprocess
 import sys
 import unittest
 from pathlib import Path
@@ -35,9 +37,27 @@ except ImportError:  # the class below is skipped, so the name stays unused
 REPO = Path(__file__).resolve().parents[2]
 PYPROJECT = REPO / "pyproject.toml"
 PRESETS = REPO / "CMakePresets.json"
+PRESET_DIR = REPO / "cmake" / "presets"
+# Presets that are not variants: a different build path, not another backend.
+BUILD_PATH_PRESETS = ["cpu-tsan"]
+PROFILES = ("ci", "cd")
+PLATFORMS = (
+    "linux-x86_64",
+    "linux-aarch64",
+    "linux-s390x",
+    "windows-x86_64",
+    "windows-arm64",
+    "macos-arm64",
+)
+FAMILIES = ("cpu", "cuda", "rocm", "xpu")
 SETTING = "torch.variant"
 ENV_NAME = "PYTORCH_VARIANT"
 SCRUBBED = (ENV_NAME, "SKBUILD_BUILD_DIR", "SKBUILD_EDITABLE_REBUILD_DIR")
+
+
+def _presets(path: Path) -> list[dict]:
+    with open(path, "rb") as f:
+        return json.load(f)["configurePresets"]
 
 
 def _version_tuple(version: str) -> tuple[int, ...]:
@@ -205,14 +225,98 @@ class TestVariantVocabulary(unittest.TestCase):
         self.assertEqual(len(variants), len(set(variants)))
 
     def test_every_variant_has_a_configure_preset(self) -> None:
+        visible = [p["name"] for p in _presets(PRESETS) if not p.get("hidden")]
+        self.assertEqual(
+            sorted(visible), sorted(declared_variants() + BUILD_PATH_PRESETS)
+        )
+
+    def test_no_preset_fixes_generator_directories_or_build_type(self) -> None:
+        for path in [PRESETS, *sorted(PRESET_DIR.glob("*.json"))]:
+            for p in _presets(path):
+                where = f"{path.name}:{p['name']}"
+                for key in ("generator", "binaryDir", "installDir"):
+                    self.assertNotIn(key, p, where)
+                self.assertNotIn("CMAKE_BUILD_TYPE", p.get("cacheVariables", {}), where)
+
+
+class TestPresetRouting(unittest.TestCase):
+    """CMakePresets.json includes cmake/presets/cell-<profile>-<platform>.json.
+
+    The two names come from PYTORCH_BUILD_PROFILE and PYTORCH_TARGET_PLATFORM. Each
+    such file routes a backend family to its settings in common.json, or disables it.
+    """
+
+    def test_include_line_names_both_variables(self) -> None:
         with open(PRESETS, "rb") as f:
-            presets = json.load(f)["configurePresets"]
-        visible = [p["name"] for p in presets if not p.get("hidden")]
-        self.assertEqual(sorted(visible), sorted(declared_variants()))
-        for p in presets:
-            for key in ("generator", "binaryDir", "installDir"):
-                self.assertNotIn(key, p, p["name"])
-            self.assertNotIn("CMAKE_BUILD_TYPE", p.get("cacheVariables", {}), p["name"])
+            include = json.load(f)["include"]
+        want = "cmake/presets/cell-$penv{PYTORCH_BUILD_PROFILE}-$penv{PYTORCH_TARGET_PLATFORM}.json"
+        self.assertEqual(include, [want])
+
+    def test_one_routing_file_per_profile_and_platform(self) -> None:
+        want = {f"cell-{prof}-{plat}.json" for prof in PROFILES for plat in PLATFORMS}
+        want |= {"cell--.json", "common.json"}
+        self.assertEqual({p.name for p in PRESET_DIR.glob("*.json")}, want)
+
+    def test_routing_files_define_every_family(self) -> None:
+        content = {p["name"] for p in _presets(PRESET_DIR / "common.json")}
+        for path in sorted(PRESET_DIR.glob("cell-*.json")):
+            presets = _presets(path)
+            names = [p["name"] for p in presets]
+            self.assertEqual(names, [f"cell-{f}" for f in FAMILIES], path.name)
+            for p in presets:
+                where = f"{path.name}:{p['name']}"
+                self.assertTrue(p.get("hidden"), where)
+                self.assertNotIn("cacheVariables", p, where)
+                for parent in p.get("inherits", []):
+                    self.assertIn(parent, content, where)
+
+    def test_content_presets_are_hidden_and_used(self) -> None:
+        used = set()
+        for path in PRESET_DIR.glob("*.json"):
+            for p in _presets(path):
+                used.update(p.get("inherits", []))
+        for p in _presets(PRESET_DIR / "common.json"):
+            self.assertTrue(p.get("hidden"), p["name"])
+            self.assertIn(p["name"], used)
+
+    def test_variant_presets_inherit_their_family_cell(self) -> None:
+        for p in _presets(PRESETS):
+            if p.get("hidden") or p["name"] in BUILD_PATH_PRESETS:
+                continue
+            cells = [i for i in p["inherits"] if i.startswith("cell-")]
+            self.assertEqual(len(cells), 1, p["name"])
+            self.assertEqual(p["inherits"][-1], cells[0], p["name"])
+
+    @unittest.skipUnless(shutil.which("cmake"), "cmake not found")
+    def test_cmake_enables_exactly_the_routed_families(self) -> None:
+        family = {}
+        for p in _presets(PRESETS):
+            if not p.get("hidden") and p["name"] not in BUILD_PATH_PRESETS:
+                (cell,) = [i for i in p["inherits"] if i.startswith("cell-")]
+                family[p["name"]] = cell
+        base = {k: v for k, v in os.environ.items() if not k.startswith("PYTORCH_")}
+        for prof in PROFILES:
+            for plat in PLATFORMS:
+                routed = {
+                    p["name"]
+                    for p in _presets(PRESET_DIR / f"cell-{prof}-{plat}.json")
+                    if "condition" not in p
+                }
+                env = dict(
+                    base, PYTORCH_BUILD_PROFILE=prof, PYTORCH_TARGET_PLATFORM=plat
+                )
+                out = subprocess.run(
+                    ["cmake", "--list-presets"],
+                    cwd=REPO,
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                ).stdout
+                listed = set(re.findall(r'^\s+"([^"]+)"', out, flags=re.MULTILINE))
+                want = {v for v, cell in family.items() if cell in routed}
+                with self.subTest(profile=prof, platform=plat):
+                    self.assertEqual(listed - set(BUILD_PATH_PRESETS), want)
 
 
 if __name__ == "__main__":
