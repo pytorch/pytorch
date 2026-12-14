@@ -94,8 +94,6 @@ class TORCH_API Context : public c10::intrusive_ptr_target {
   Gid queryGid(uint8_t port, int index);
   DeviceAttr queryDevice();
 
-  abi::ibv_context* handle();
-
  private:
   Context(std::string name, abi::ibv_context* ctx);
 

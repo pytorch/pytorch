@@ -261,7 +261,7 @@ Raises:
           R"(Device name of this context (e.g. ``"mlx5_0"``).)")
       .def_property_readonly(
           "closed",
-          &Context::closed,
+          py::cpp_function(&Context::closed, NoGil()),
           R"(``True`` if :meth:`close` has been called.)")
       .def(
           "close",
