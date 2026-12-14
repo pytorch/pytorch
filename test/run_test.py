@@ -342,6 +342,7 @@ XPU_BLOCKLIST = [
     "test_cpp_extensions_mtia_backend",
     "test_cpp_extensions_stream_and_event",
     "test_cuda",
+    "test_cuda_breakable_graphs",
     "test_cuda_compatibility",
     "test_cuda_expandable_segments",
     "test_cuda_graph_debug",

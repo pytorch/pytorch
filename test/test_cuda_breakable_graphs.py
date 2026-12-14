@@ -15,6 +15,7 @@ from unittest.mock import MagicMock, Mock, patch
 
 import torch
 from torch.cuda import (
+    _graph_annotations,
     breakable_graph,
     breakable_graphs,
     BreakableCUDAGraph,
@@ -31,7 +32,7 @@ from torch.testing._internal.common_utils import (
     TEST_CUDA_GRAPH,
     TestCase,
 )
-from torch.testing._internal.logging_utils import log_settings
+from torch.testing._internal.logging_utils import log_api, log_settings
 from torch.testing._internal.two_tensor import TwoTensor
 from torch.utils._python_dispatch import TorchDispatchMode
 
@@ -141,7 +142,7 @@ class TestBreakableGraphAPI(TestCase):
 
     def test_cleanup_failure_policy(self):
         ctx = breakable_graph(BreakableCUDAGraph())
-        ctx._graph_ctx = Mock()
+        ctx._graph_ctx, ctx._current_graph = Mock(), Mock()
         ctx._graph_ctx.__exit__ = Mock(side_effect=RuntimeError("cleanup"))
         # An Exception from cleanup becomes a note on the original exception.
         original = ValueError("original")
@@ -150,7 +151,7 @@ class TestBreakableGraphAPI(TestCase):
             original.__notes__,
             ["breakable_graph cleanup also failed: RuntimeError('cleanup')"],
         )
-        ctx._graph_ctx = Mock()
+        ctx._graph_ctx, ctx._current_graph = Mock(), Mock()
         ctx._graph_ctx.__exit__ = Mock(side_effect=KeyboardInterrupt)
         with self.assertRaises(KeyboardInterrupt):
             ctx.__exit__(ValueError, ValueError("original"), None)
@@ -164,12 +165,20 @@ class TestBreakableGraphAPI(TestCase):
         try:
             with patch.object(ctx, "_debug_log", Mock()):
                 # Events from threads that inherited the context are ignored.
+                errors = []
+
+                def record():
+                    try:
+                        breakable_graphs._on_event_record(9, 1)
+                    except Exception as e:
+                        errors.append(e)
+
                 thread = threading.Thread(
-                    target=contextvars.copy_context().run,
-                    args=(breakable_graphs._on_event_record, 9, 1),
+                    target=contextvars.copy_context().run, args=(record,)
                 )
                 thread.start()
                 thread.join()
+                self.assertEqual(errors, [])
                 self.assertEqual(ctx._event_to_stream_id, {})
                 breakable_graphs._on_event_record(10, 1)
                 breakable_graphs._on_event_wait(10, 2)
@@ -644,11 +653,8 @@ class TestBreakableCUDAGraph(TestCase):
         graph = BreakableCUDAGraph()
         with breakable_graph(graph, enable_annotations=True):
             x.add_(1)
-            # Stands in for an open mark_kernels scope.
-            with patch(
-                "torch.cuda._graph_annotations._current_region",
-                return_value={"name": "scope"},
-            ):
+            # The region both mark_kernels backends open for their scope.
+            with _graph_annotations._annotation_region({"name": "s"}, False):
                 with self.assertRaisesRegex(RuntimeError, "annotation scope"):
                     force_no_graph()
             force_no_graph()
@@ -814,7 +820,9 @@ class TestBreakableCUDAGraph(TestCase):
 
         graph = BreakableCUDAGraph()
         ctx = breakable_graph(graph)
-        with self.assertRaisesRegex(RuntimeError, "caught inside the capture context"):
+        with self.assertRaisesRegex(
+            RuntimeError, "caught inside the capture context"
+        ) as cm:
             with ctx:
                 x.add_(1)
                 try:
@@ -823,6 +831,7 @@ class TestBreakableCUDAGraph(TestCase):
                     pass
                 with self.assertRaisesRegex(RuntimeError, "capture failed"):
                     force_no_graph()
+        self.assertIsInstance(cm.exception.__cause__, ValueError)
         self.assertFalse(is_in_breakable_graph())
         with self.assertRaisesRegex(RuntimeError, "replay"):
             graph.replay()
@@ -875,21 +884,31 @@ class TestBreakableCUDAGraph(TestCase):
         self.assertEqual(x, torch.full_like(x, 19))
 
     @parametrize("at_exit", [False, True])
-    def test_unjoined_side_stream(self, device, at_exit):
+    @parametrize("check_input_liveness", [False, True])
+    def test_unjoined_side_stream(self, device, at_exit, check_input_liveness):
         capture, side = torch.cuda.Stream(), torch.cuda.Stream()
         self.assertNotEqual(capture.cuda_stream, side.cuda_stream)
         x = torch.ones(8, device=device)
         self.warmup(lambda: x.add_(1))
         ambient = torch.cuda.current_stream()
         graph = BreakableCUDAGraph()
-        with self.assertRaisesRegex(RuntimeError, "side stream was not joined"):
-            with breakable_graph(graph, stream=capture):
+        try:
+            with breakable_graph(
+                graph, stream=capture, check_input_liveness=check_input_liveness
+            ):
                 x.add_(1)
                 side.wait_stream(torch.cuda.current_stream())
                 with torch.cuda.stream(side):
                     x.add_(2)
                 if not at_exit:
                     force_no_graph()
+        except RuntimeError as e:
+            self.assertIn("side stream was not joined", str(e))
+            # Even while the traceback keeps the failed segment alive, its
+            # liveness tracker is no longer pushed.
+            self.assertIsNone(torch.utils._python_dispatch._get_current_dispatch_mode())
+        else:
+            self.fail("expected the unjoined side stream to fail the capture")
         self.assertFalse(is_in_breakable_graph())
         self.assertEqual(breakable_graphs._active_captures, set())
         self.assertEqual(torch.cuda.current_stream(), ambient)
@@ -917,10 +936,13 @@ class TestBreakableCUDAGraph(TestCase):
                 with breakable_graph(BreakableCUDAGraph()):
                     fn()
             trace.assert_not_called()
-            with log_settings("breakable_cuda_graphs"):
-                with self.assertLogs(name, level="DEBUG") as logs:
-                    with breakable_graph(BreakableCUDAGraph()):
-                        fn()
+            with patch.dict(os.environ):
+                # TORCH_LOGS takes precedence over set_logs.
+                os.environ.pop("TORCH_LOGS", None)
+                with log_api(breakable_cuda_graphs=True):
+                    with self.assertLogs(name, level="DEBUG") as logs:
+                        with breakable_graph(BreakableCUDAGraph()):
+                            fn()
             trace.assert_called_once()
         self.assertEqual(
             [r.getMessage() for r in logs.records],
@@ -996,11 +1018,14 @@ class TestBreakableCUDAGraph(TestCase):
 
         graph = BreakableCUDAGraph()
         with breakable_graph(graph):
-            eager(view(), out)
+            original = view()
+            eager(original, out)
+        original = weakref.ref(original)
         gc.collect()
+        # Dead, so replay passes an alias.
+        self.assertIsNone(original())
         base.add_(1)
         graph.replay()
-        # The original view is dead, so replay passes an alias.
         self.assertEqual(seen, [metadata(view())])
         self.assertEqual(out, view().resolve_conj().resolve_neg())
 
@@ -1475,6 +1500,16 @@ class TestBreakableCUDAGraph(TestCase):
         x.fill_(1)
         graph.replay()
         self.assertEqual(x, torch.full_like(x, 3))
+
+        # functools.wraps exposes the inner signature; the call binds to the
+        # wrapper's.
+        @functools.wraps(scale)
+        def triple(buf):
+            scale(3, buf)
+
+        eager = no_graph(triple)
+        with breakable_graph(BreakableCUDAGraph()):
+            eager(x)
 
         bad = no_graph(functools.partial(scale, 2), on_capture=functools.partial(len))
         with self.assertRaisesRegex(TypeError, "partial.*must return None"):

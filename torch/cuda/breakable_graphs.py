@@ -269,8 +269,8 @@ def no_graph(
     is alive, else a plain-``Tensor`` alias of its memory that does not own it.
     So the storage of tensors created before the capture must stay allocated
     and unchanged (no ``resize_`` or ``set_``) while the graph may be replayed.
-    Lists, tuples and dicts are copied at capture; other objects are passed as
-    is, unchecked.
+    Pytree containers are flattened at capture and rebuilt on each replay;
+    other objects are passed as is, unchecked.
 
     CUDA tensor arguments must be plain strided tensors or ``nn.Parameter``. Under
     grad mode, tensor arguments must not require grad: breaks are not
@@ -312,7 +312,7 @@ def no_graph(
                     f"`{_name(fn)}` was called from a thread other than the "
                     "one that entered breakable_graph."
                 )
-            if ctx._failed:
+            if ctx._failure is not None:
                 raise RuntimeError(
                     f"`{_name(fn)}` was called after this breakable_graph "
                     "capture failed."
@@ -352,8 +352,8 @@ def no_graph(
                     )
             # Wrong arguments would otherwise fail only at replay.
             try:
-                signature = inspect.signature(fn)
-            except (TypeError, ValueError):  # No signature, e.g. some builtins.
+                signature = inspect.signature(fn, follow_wrapped=False)
+            except Exception:  # No usable signature, e.g. some builtins.
                 signature = None
             if signature is not None:
                 try:
@@ -395,8 +395,8 @@ def no_graph(
                 if ctx._debug_log is not None:
                     ctx._debug_log.debug("graph break at %s", _name(fn))
                 ctx._begin_segment()
-            except BaseException:
-                ctx._failed = True
+            except BaseException as e:
+                ctx._failure = e
                 raise
 
         return wrapper
@@ -518,9 +518,10 @@ class breakable_graph:
       through breaks, use ``torch.autograd.set_multithreading_enabled(False)``.
     * Captures cannot be nested or overlap across threads.
     * Capturing again, also after a failure past the first break, requires
-      :meth:`BreakableCUDAGraph.reset`. A break rejected for its arguments
-      leaves the capture valid. Any other failed break fails the capture: if
-      its exception is caught inside the context, the rest of the body runs
+      :meth:`BreakableCUDAGraph.reset`. A break rejected before its segment
+      ends, e.g. for its arguments, leaves the capture valid. A failure while
+      switching segments or in ``on_capture`` fails the capture: if its
+      exception is caught inside the context, the rest of the body runs
       eagerly and exit raises.
 
     ``TORCH_LOGS="breakable_cuda_graphs"`` logs capture steps and names unjoined
@@ -595,7 +596,7 @@ class breakable_graph:
         self._stream_ctx: torch.cuda.StreamContext | None = None
         self._graph_ctx: torch.cuda.graph | None = None
         self._current_graph: torch.cuda.CUDAGraph | None = None
-        self._failed = False
+        self._failure: BaseException | None = None
         self._token: contextvars.Token[breakable_graph | None] | None = None
         self._debug_log: logging.Logger | None = None
         self._forked_stream_ids: set[int] = set()
@@ -621,7 +622,11 @@ class breakable_graph:
             stream=self._capture_stream,
             **self._graph_kwargs,
         )
-        graph_ctx.__enter__()
+        try:
+            graph_ctx.__enter__()
+        except BaseException:
+            g._release_python_resources()
+            raise
         if g._tracker is not None:
             # With check_input_liveness, tensors from earlier segments are
             # internal to the capture, not inputs of this segment.
@@ -636,7 +641,7 @@ class breakable_graph:
         try:
             if graph_ctx is None or g is None:
                 raise AssertionError("expected an active CUDA graph segment")
-            self._exit_graph_ctx(graph_ctx, None, None, None)
+            self._exit_graph_ctx(graph_ctx, g, None, None, None)
             if g._tracker is not None:
                 self._liveness_outputs.update(g._tracker._internal_outputs)
             if self._capture_pool is None:
@@ -661,6 +666,7 @@ class breakable_graph:
     def _exit_graph_ctx(
         self,
         graph_ctx: torch.cuda.graph,
+        g: torch.cuda.CUDAGraph,
         exc_type: type[BaseException] | None,
         exc_val: BaseException | None,
         exc_tb: TracebackType | None,
@@ -672,7 +678,13 @@ class breakable_graph:
                 warnings.filterwarnings(
                     "ignore", "The CUDA Graph is empty", UserWarning
                 )
-            graph_ctx.__exit__(exc_type, exc_val, exc_tb)
+            try:
+                graph_ctx.__exit__(exc_type, exc_val, exc_tb)
+            except BaseException:
+                # A failed capture end leaves the liveness tracker pushed, and
+                # reset() cannot reach a segment that never joined the graph.
+                g._release_python_resources()
+                raise
 
     def _default_capture_stream(self) -> torch.cuda.Stream:
         # Same stream torch.cuda.graph uses when none is given.
@@ -747,7 +759,7 @@ class breakable_graph:
         self._owner_thread = None
         self._capture_pool = None
         self._capture_stream = None
-        self._failed = False
+        self._failure = None
         self._event_to_stream_id.clear()
         self._forked_stream_ids.clear()
         self._liveness_outputs = set()
@@ -761,14 +773,14 @@ class breakable_graph:
         exc_tb: TracebackType | None,
     ) -> bool:
         try:
-            graph_ctx = self._graph_ctx
-            if exc_type is not None or self._failed:
+            graph_ctx, g = self._graph_ctx, self._current_graph
+            if exc_type is not None or self._failure is not None:
                 # Close best-effort; never mask an unwinding exception with an
                 # Exception from cleanup. A note, unlike a warning, cannot be
                 # turned into an exception by the warnings filter.
-                if graph_ctx is not None:
+                if graph_ctx is not None and g is not None:
                     try:
-                        self._exit_graph_ctx(graph_ctx, exc_type, exc_val, exc_tb)
+                        self._exit_graph_ctx(graph_ctx, g, exc_type, exc_val, exc_tb)
                     except Exception as e:
                         if exc_val is None:
                             raise
@@ -777,7 +789,7 @@ class breakable_graph:
                     raise RuntimeError(
                         "breakable_graph capture failed; an exception was caught "
                         "inside the capture context."
-                    )
+                    ) from self._failure
             elif graph_ctx is not None:
                 self._end_segment()
                 self._cuda_graph._pool = self._capture_pool
