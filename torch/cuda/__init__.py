@@ -743,11 +743,7 @@ class device:
     """
 
     def __init__(self, device: Any):
-        self.idx = (
-            device
-            if isinstance(device, int)
-            else _get_device_index(device, optional=True)
-        )
+        self.idx = _get_device_index(device, optional=True)
         self.prev_idx = -1
 
     def __enter__(self):
@@ -1451,9 +1447,8 @@ def get_gencode_flags() -> str:
 
 def current_device() -> int:
     r"""Return the index of a currently selected device."""
-    if not _initialized or _is_in_bad_fork():
-        _lazy_init()
-    return _cuda_get_device()
+    _lazy_init()
+    return torch._C._cuda_getDevice()
 
 
 def synchronize(device: Device = None) -> None:

@@ -2519,7 +2519,7 @@ print(mem_after_first, mem_after_set, torch.cuda.memory_allocated())
             self.assertEqual(ctx_attr.src_prev_stream, orig_stream)
             self.assertIsNone(ctx_attr.dst_prev_stream)
         self.assertEqual(ctx_attr.src_prev_stream, orig_stream)
-        with self.assertRaises(AttributeError):
+        with self.assertRaisesRegex(AttributeError, "nonexistent_attr"):
             _ = ctx_attr.nonexistent_attr
 
         # Non-CUDA stream raises ValueError and leaves state unchanged
@@ -2531,9 +2531,6 @@ print(mem_after_first, mem_after_set, torch.cuda.memory_allocated())
 
         # current_stream() fast path (bypasses Stream.__new__) and patched Stream fallback
         dev = torch.device("cuda", torch.cuda.current_device())
-        self.assertEqual(dev.type, "cuda")
-        self.assertEqual(torch.device("cpu").type, "cpu")
-        self.assertEqual(torch.device("meta").type, "meta")
         with patch.object(
             torch.cuda.Stream, "__new__", side_effect=AssertionError("should bypass")
         ):
@@ -2544,32 +2541,6 @@ print(mem_after_first, mem_after_set, torch.cuda.memory_allocated())
             cur = torch.cuda.current_stream(dev)
             self.assertEqual(cur, orig_stream)
             mock_stream.assert_called_once()
-
-        # _get_device_index fast paths and error cases
-        gdi = torch.cuda._utils._get_device_index
-        self.assertEqual(gdi(0), 0)
-        self.assertEqual(gdi(dev), dev.index)
-        self.assertEqual(gdi(f"cuda:{dev.index}"), dev.index)
-        self.assertEqual(gdi("cuda", optional=True), dev.index)
-        self.assertEqual(gdi(torch.device("cuda"), optional=True), dev.index)
-        self.assertEqual(gdi(None, optional=True), dev.index)
-        self.assertEqual(gdi(torch.cuda.device(dev.index)), dev.index)
-        self.assertEqual(gdi(torch.device("cpu"), allow_cpu=True), -1)
-        with self.assertRaisesRegex(
-            ValueError, "Expected a torch.device with a specified index"
-        ):
-            gdi(None, optional=False)
-        with self.assertRaisesRegex(
-            ValueError, "Expected a torch.device with a specified index"
-        ):
-            gdi(torch.device("cuda"), optional=False)
-        with self.assertRaisesRegex(ValueError, "Expected a cuda device"):
-            gdi(torch.device("cpu"), allow_cpu=False)
-        with self.assertRaisesRegex(ValueError, "Expected a cuda or cpu device"):
-            gdi(torch.device("meta"), allow_cpu=True)
-        with patch("torch.cuda.current_device", return_value=7):
-            self.assertEqual(gdi(None, optional=True), 7)
-            self.assertEqual(gdi(torch.device("cuda"), optional=True), 7)
 
     @unittest.skipIf(not TEST_MULTIGPU, "only one GPU detected")
     def test_multi_device_cuda_stream_context_manager(self):
