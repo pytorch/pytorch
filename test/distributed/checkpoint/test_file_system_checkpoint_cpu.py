@@ -1,7 +1,11 @@
 # Owner(s): ["oncall: distributed"]
 
+import io
+import os
 import sys
 import tempfile
+from collections.abc import Generator
+from contextlib import contextmanager
 from typing import Any, IO
 
 import torch
@@ -23,17 +27,17 @@ from torch.distributed.checkpoint import (
     save_state_dict,
 )
 from torch.distributed.checkpoint._extension import ZStandard
+from torch.distributed.checkpoint.api import CheckpointException
+from torch.distributed.checkpoint.filesystem import FileSystem
 from torch.distributed.checkpoint.stateful import Stateful
+from torch.testing._internal.common_distributed import MultiProcContinuousTest
 from torch.testing._internal.common_utils import (
+    HardwareClassification,
     instantiate_parametrized_tests,
     parametrize,
     run_tests,
     TEST_WITH_DEV_DBG_ASAN,
     TestCase,
-)
-from torch.testing._internal.distributed._shard.sharded_tensor import (
-    ShardedTensorTestBase,
-    with_comms,
 )
 from torch.testing._internal.distributed._shard.sharded_tensor._test_st_common import (
     MyShardedModel1,
@@ -128,6 +132,8 @@ class BlobState:
 
 
 class TestDistributedStateDictSaveLoad(TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
     @parametrize("thread_count", _THREAD_COUNTS)
     def test_read_write_only_tensor(self, thread_count) -> None:
         with tempfile.TemporaryDirectory() as path:
@@ -157,6 +163,8 @@ class TestDistributedStateDictSaveLoad(TestCase):
 
 
 class TestDistributedStateDictSaveLoadRot13(TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
     @parametrize("thread_count", _THREAD_COUNTS)
     def test_read_write_tensor_and_blob(self, thread_count) -> None:
         with tempfile.TemporaryDirectory() as path:
@@ -193,6 +201,8 @@ class TestDistributedStateDictSaveLoadRot13(TestCase):
 
 
 class TestDistributedStateDictSaveLoadZStandard(TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
     @parametrize("thread_count", _THREAD_COUNTS)
     def test_read_write_only_tensor(self, thread_count) -> None:
         with tempfile.TemporaryDirectory() as path:
@@ -225,12 +235,15 @@ class TestDistributedStateDictSaveLoadZStandard(TestCase):
             assert_state_dict_equal(self, state_dict_to_load_to, state_dict_to_save)
 
 
-class TestDistributedStateDictSaveLoadWithSharedTensor(ShardedTensorTestBase):
-    @property
-    def world_size(self) -> int:
-        return 2
+class TestDistributedStateDictSaveLoadWithSharedTensor(MultiProcContinuousTest):
+    hw_classification = HardwareClassification.CPU
 
-    @with_comms(init_rpc=False, backend="gloo")
+    world_size = 2
+
+    @classmethod
+    def backend_str(cls, device) -> str:
+        return "gloo"
+
     @parametrize("thread_count", _THREAD_COUNTS)
     def test_read_write_shard_tensor(self, thread_count) -> None:
         paths = [tempfile.mkdtemp()]
@@ -278,10 +291,14 @@ class TestDistributedStateDictSaveLoadWithSharedTensor(ShardedTensorTestBase):
         dist.barrier()
 
 
-class TestDistributedReshardOnLoad(ShardedTensorTestBase):
-    @property
-    def world_size(self) -> int:
-        return 2
+class TestDistributedReshardOnLoad(MultiProcContinuousTest):
+    hw_classification = HardwareClassification.CPU
+
+    world_size = 2
+
+    @classmethod
+    def backend_str(cls, device) -> str:
+        return "gloo"
 
     def get_file_path(self) -> str:
         paths = [tempfile.mkdtemp()] if dist.get_rank() == 0 else [None]
@@ -293,7 +310,6 @@ class TestDistributedReshardOnLoad(ShardedTensorTestBase):
         tensor.gather(out=res)
         return res
 
-    @with_comms(init_rpc=False, backend="gloo")
     @parametrize("thread_count", _THREAD_COUNTS)
     def test_load_with_different_shard_plan(self, thread_count) -> None:
         path = self.get_file_path()
@@ -404,7 +420,6 @@ class TestDistributedReshardOnLoad(ShardedTensorTestBase):
                         msg=lambda msg: f"{msg}\n{s0} vs {s1}",
                     )
 
-    @with_comms(init_rpc=False, backend="gloo")
     @parametrize("thread_count", _THREAD_COUNTS)
     def test_load_rowwise_to_colwise(self, thread_count) -> None:
         path = self.get_file_path()
@@ -428,14 +443,15 @@ class TestDistributedReshardOnLoad(ShardedTensorTestBase):
             ],
         )
 
-        model_to_save = MyShardedModel3(src_spec).cuda(dist.get_rank())
+        device = f"cpu:{dist.get_rank()}"
+        model_to_save = MyShardedModel3(src_spec).to(device)
         model_to_save._register_state_dict_hook(state_dict_hook)
         state_dict_to_save = model_to_save.state_dict()
 
         fs_writer = FileSystemWriter(path=path, thread_count=thread_count)
         save_state_dict(state_dict=state_dict_to_save, storage_writer=fs_writer)
 
-        model_to_load = MyShardedModel3(dst_spec).cuda(dist.get_rank())
+        model_to_load = MyShardedModel3(dst_spec).to(device)
         model_to_load._register_state_dict_hook(state_dict_hook)
         state_dict_to_load_to = model_to_load.state_dict()
 
@@ -450,7 +466,6 @@ class TestDistributedReshardOnLoad(ShardedTensorTestBase):
         if dist.get_rank() == 0:
             self.assertTrue(torch.allclose(store_tensor, load_tensor))
 
-    @with_comms(init_rpc=False, backend="gloo")
     @parametrize("thread_count", _THREAD_COUNTS)
     def test_save_load_bytes(self, thread_count) -> None:
         path = self.get_file_path()
@@ -468,7 +483,6 @@ class TestDistributedReshardOnLoad(ShardedTensorTestBase):
         self.assertEqual([1], state_dict_to_load["bytes0"])
         self.assertEqual("string", state_dict_to_load["bytes1"])
 
-    @with_comms(init_rpc=False, backend="gloo")
     @parametrize("thread_count", _THREAD_COUNTS)
     def test_switch_between_sharded_tensor_to_tensor(self, thread_count) -> None:
         path = self.get_file_path()
@@ -556,6 +570,47 @@ class TestDistributedReshardOnLoad(ShardedTensorTestBase):
                     )
 
 
+class _FailingFileSystem(FileSystem):
+    """A FileSystem that raises OSError on write streams."""
+
+    @contextmanager
+    def create_stream(
+        self, path: str | os.PathLike, mode: str
+    ) -> Generator[io.IOBase, None, None]:
+        if "w" in mode:
+            raise OSError("Injected write failure")
+        with super().create_stream(path, mode) as stream:
+            yield stream
+
+
+class TestFileSystemWriterErrorPropagation(TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
+    @parametrize("thread_count", _THREAD_COUNTS)
+    def test_write_data_propagates_thread_errors(self, thread_count) -> None:
+        """Regression test for gh-191391: writer thread exceptions must propagate
+        through the returned future, not be silently swallowed. thread_count=1
+        exercises the calling-thread path; thread_count=2 also exercises a spawned
+        writer thread."""
+        with tempfile.TemporaryDirectory() as path:
+            state_dict = {"weight": torch.randn(10, 10)}
+            fs_writer = FileSystemWriter(path=path, thread_count=thread_count)
+            fs_writer.fs = _FailingFileSystem()
+            with self.assertRaises(CheckpointException) as cm:
+                save_state_dict(
+                    state_dict=state_dict,
+                    storage_writer=fs_writer,
+                    no_dist=True,
+                )
+            rank_0_exc = cm.exception.failures[0][0]
+            self.assertIsInstance(rank_0_exc, OSError)
+            self.assertIn("Injected write failure", str(rank_0_exc))
+            # finish() must not run on a failed write, so no metadata is published
+            # for the partial checkpoint.
+            self.assertFalse(os.path.exists(os.path.join(path, ".metadata")))
+
+
+instantiate_parametrized_tests(TestFileSystemWriterErrorPropagation)
 instantiate_parametrized_tests(TestDistributedStateDictSaveLoad)
 instantiate_parametrized_tests(TestDistributedStateDictSaveLoadRot13)
 instantiate_parametrized_tests(TestDistributedStateDictSaveLoadWithSharedTensor)

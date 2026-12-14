@@ -2,6 +2,8 @@
 #include <ATen/cuda/CUDAContext.h>
 #include <gtest/gtest.h>
 
+#include <numeric>
+
 TEST(NumBits, CubTest) {
   using at::cuda::cub::get_num_bits;
   ASSERT_EQ(get_num_bits(0b0000000000000000000000000000000000000000000000000000000000000000UL), 1);
@@ -134,7 +136,14 @@ TEST(NumBits, CubTest) {
   ASSERT_EQ(get_num_bits(0b1111111111111111111111111111111111111111111111111111111111111111UL), 64);
 }
 
-__managed__ int input[] = { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10 };
+// cudaMallocManaged rather than a __managed__ global: on ROCm GPUs without SVM
+// (e.g. SR-IOV VFs), kernels see the unmapped host address of a __managed__ global.
+static int* managed_input() {
+  int *input;
+  cudaMallocManaged(&input, sizeof(int) * 10);
+  std::iota(input, input + 10, 1);
+  return input;
+}
 
 TEST(InclusiveScanSplit, CubTest) {
   if (!at::cuda::is_available()) return;
@@ -142,6 +151,7 @@ TEST(InclusiveScanSplit, CubTest) {
       c10::DeviceType::CUDA); // This is required to use PyTorch's caching
                               // allocator.
 
+  int *input = managed_input();
   int *output1;
   cudaMallocManaged(&output1, sizeof(int) * 10);
 
@@ -162,12 +172,52 @@ TEST(InclusiveScanSplit, CubTest) {
   ASSERT_EQ(output1[9], 55);
 }
 
+struct RecordMaxIndexRead {
+  int *max_index;
+  __device__ int operator()(int index) const {
+    atomicMax(max_index, index);
+    return index + 1;
+  }
+};
+
+TEST(InclusiveScanSplitReadsInBounds, CubTest) {
+  if (!at::cuda::is_available()) return;
+  at::globalContext().lazyInitDevice(
+      c10::DeviceType::CUDA); // This is required to use PyTorch's caching
+                              // allocator.
+
+  using CountingIter = ATEN_CUB_COUNTING_ITERATOR(int);
+  using InputIter = ATEN_CUB_TRANSFORM_ITERATOR(int, RecordMaxIndexRead, CountingIter);
+  // With pieces of 3, the last piece holds 1 element for 7 items and 3 for 9.
+  for (int num_items : {7, 9}) {
+    int max_index = -1;
+    int *max_index_dev;
+    int *output;
+    C10_CUDA_CHECK(cudaMalloc(&max_index_dev, sizeof(int)));
+    C10_CUDA_CHECK(cudaMemcpy(max_index_dev, &max_index, sizeof(int), cudaMemcpyHostToDevice));
+    C10_CUDA_CHECK(cudaMallocManaged(&output, sizeof(int) * num_items));
+    InputIter input(CountingIter(0), RecordMaxIndexRead{max_index_dev});
+
+    at::cuda::cub::inclusive_scan<InputIter, int *, NO_ROCM(::cuda)::std::plus<>, /*max_cub_size=*/3>(
+      input, output, NO_ROCM(::cuda)::std::plus<>(), num_items);
+    C10_CUDA_CHECK(cudaMemcpy(&max_index, max_index_dev, sizeof(int), cudaMemcpyDeviceToHost));
+
+    ASSERT_EQ(max_index, num_items - 1);
+    for (int i = 0; i < num_items; i++) {
+      ASSERT_EQ(output[i], (i + 1) * (i + 2) / 2);
+    }
+    C10_CUDA_CHECK(cudaFree(max_index_dev));
+    C10_CUDA_CHECK(cudaFree(output));
+  }
+}
+
 TEST(ExclusiveScanSplit, CubTest) {
   if (!at::cuda::is_available()) return;
   at::globalContext().lazyInitDevice(
       c10::DeviceType::CUDA); // This is required to use PyTorch's caching
                               // allocator.
 
+  int *input = managed_input();
   int *output2;
   cudaMallocManaged(&output2, sizeof(int) * 10);
 

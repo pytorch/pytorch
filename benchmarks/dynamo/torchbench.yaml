@@ -87,6 +87,7 @@ tolerance:
     sam_fast: 5
 
 require_larger_multiplier_for_smaller_tensor:
+  - functorch_dp_cifar10
   - yolov3
 
 # These benchmarks took >600s on an i9-11900K CPU
@@ -223,6 +224,10 @@ skip:
     # Broken since mid-2025, eager_fail_to_run on all platforms.
     # Legacy 2017 model providing zero CI signal.
     - pytorch_CycleGAN_and_pix2pix
+    # batch.pt fixture is in the legacy (non-zip) format, which torch.load
+    # rejects with weights_only=True. Unskip once the TorchBench pin is bumped.
+    - maml_omniglot
+    - functorch_maml_omniglot
 
   device:
     cpu:

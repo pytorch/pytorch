@@ -1,7 +1,6 @@
 import warnings
 from collections.abc import Callable, Iterable
-from typing import Any, NamedTuple, TypeVar
-from typing_extensions import Self
+from typing import Any, NamedTuple, Self, TypeVar
 
 import torch
 from torch import _VF, Tensor
@@ -119,6 +118,8 @@ class PackedSequence(PackedSequence_):
         if data is self.data:
             return self
         else:
+            # round only applies to data; the indices are integers.
+            kwargs.pop("round", None)
             _device, _dtype, non_blocking, convert_to_format = torch._C._nn._parse_to(
                 *args, **kwargs
             )
