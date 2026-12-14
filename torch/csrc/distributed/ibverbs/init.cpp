@@ -60,7 +60,8 @@ QPInfo makeQpInfo(
 
 template <typename Field>
 auto queueField(Field field) {
-  return [field](mlx5::ExportedQueue& q) { return q.info().*field; };
+  return py::cpp_function(
+      [field](mlx5::ExportedQueue& q) { return q.info().*field; }, NoGil());
 }
 
 void initMlx5(py::module& torch_C) {
@@ -167,7 +168,7 @@ Returns:
   pyExportedQueue
       .def_property_readonly(
           "closed",
-          &mlx5::ExportedQueue::closed,
+          py::cpp_function(&mlx5::ExportedQueue::closed, NoGil()),
           R"(``True`` if :meth:`close` has been called.)")
       .def(
           "close",
@@ -650,7 +651,7 @@ Raises:
           R"(Device name of this context (e.g. ``"mlx5_0"``).)")
       .def_property_readonly(
           "closed",
-          &Context::closed,
+          py::cpp_function(&Context::closed, NoGil()),
           R"(``True`` if :meth:`close` has been called.)")
       .def(
           "close",
@@ -746,7 +747,7 @@ Returns:
           R"(Parent :class:`Context` of this protection domain.)")
       .def_property_readonly(
           "closed",
-          &ProtectionDomain::closed,
+          py::cpp_function(&ProtectionDomain::closed, NoGil()),
           R"(``True`` if :meth:`close` has been called.)")
       .def(
           "close",
@@ -872,7 +873,7 @@ Returns:
 
   pyMr.def_property_readonly(
           "closed",
-          &MemoryRegion::closed,
+          py::cpp_function(&MemoryRegion::closed, NoGil()),
           R"(``True`` if :meth:`close` has been called.)")
       .def(
           "close",
@@ -881,24 +882,26 @@ Returns:
           R"(Deregister the ``ibv_mr`` (``ibv_dereg_mr``). Idempotent.)")
       .def_property_readonly(
           "iova",
-          &MemoryRegion::iova,
+          py::cpp_function(&MemoryRegion::iova, NoGil()),
           R"(I/O virtual address to pass in work requests (local and remote).
 
 Prefer ``iova`` over ``addr``: for DMA-BUF registrations, ``libibverbs``
 stores the DMA-BUF offset in ``addr`` instead of the virtual address.)")
       .def_property_readonly(
           "addr",
-          &MemoryRegion::addr,
+          py::cpp_function(&MemoryRegion::addr, NoGil()),
           R"(Raw ``ibv_mr.addr`` value (host address for ``reg_mr``, DMA-BUF offset for ``reg_dmabuf_mr``).)")
       .def_property_readonly(
-          "length", &MemoryRegion::length, R"(Registered length in bytes.)")
+          "length",
+          py::cpp_function(&MemoryRegion::length, NoGil()),
+          R"(Registered length in bytes.)")
       .def_property_readonly(
           "lkey",
-          &MemoryRegion::lkey,
+          py::cpp_function(&MemoryRegion::lkey, NoGil()),
           R"(32-bit local memory key for local scatter/gather entries.)")
       .def_property_readonly(
           "rkey",
-          &MemoryRegion::rkey,
+          py::cpp_function(&MemoryRegion::rkey, NoGil()),
           R"(32-bit remote memory key to share with peers for RDMA read/write/atomic ops.)")
       .def("__enter__", [](py::object self) { return self; })
       .def("__exit__", [](MemoryRegion& mr, py::args) {
@@ -908,7 +911,7 @@ stores the DMA-BUF offset in ``addr`` instead of the virtual address.)")
 
   pyCq.def_property_readonly(
           "closed",
-          &CompletionQueue::closed,
+          py::cpp_function(&CompletionQueue::closed, NoGil()),
           R"(``True`` if :meth:`close` has been called.)")
       .def(
           "close",
@@ -921,7 +924,7 @@ Raises:
     IbVerbsError: If ``ibv_destroy_cq`` fails.)")
       .def_property_readonly(
           "cqe",
-          &CompletionQueue::cqe,
+          py::cpp_function(&CompletionQueue::cqe, NoGil()),
           R"(Actual completion queue capacity allocated by the provider.)")
       .def(
           "poll",
@@ -953,7 +956,7 @@ Raises:
 
   pyQp.def_property_readonly(
           "closed",
-          &QueuePair::closed,
+          py::cpp_function(&QueuePair::closed, NoGil()),
           R"(``True`` if :meth:`close` has been called.)")
       .def(
           "close",
@@ -966,7 +969,7 @@ Raises:
     IbVerbsError: If ``ibv_destroy_qp`` fails.)")
       .def_property_readonly(
           "qp_num",
-          &QueuePair::qpNum,
+          py::cpp_function(&QueuePair::qpNum, NoGil()),
           R"(24-bit local queue pair number assigned by the device.)")
       .def_property_readonly(
           "state",
