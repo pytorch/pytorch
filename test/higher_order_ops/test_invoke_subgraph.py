@@ -3619,6 +3619,20 @@ class TestInvokeSubgraphAliases(TestCase):
             y = torch.randn(rows, 4, device=device, requires_grad=True)
             self._check_against_eager(compiled, fn, x, y)
 
+    @torch._dynamo.config.patch(inline_single_use_invoke_subgraph=False)
+    def test_reused_region_unaligned_operand(self, device):
+        @nested_compile_region
+        def region(a, b):
+            return a * b
+
+        def fn(x, y):
+            # Both calls share one kernel. Only the second input view is unaligned.
+            return region(x[:-1], x[:-1] + 1) + region(y[1:], y[:-1] + 1)
+
+        x = torch.randn(65537, device=device, requires_grad=True)
+        y = torch.randn(65537, device=device, requires_grad=True)
+        self._check_against_eager(torch.compile(fn, fullgraph=True), fn, x, y)
+
     @parametrize("save_inputs", (False, True))
     @torch._dynamo.config.patch(inline_single_use_invoke_subgraph=False)
     @inductor_config.patch(allow_buffer_reuse=True)

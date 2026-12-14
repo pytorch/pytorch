@@ -351,13 +351,26 @@ class FxConverter:
     ) -> torch.fx.Node:
         if isinstance(offset, sympy.Expr):
             offset = replace_floor_div(offset)
+        # Inductor's offsets are relative to the data pointer. as_strided
+        # expects an absolute offset, even when reusing a subgraph's view.
+        absolute: int | torch.fx.Node | None = self._generate_sym_node(offset)
+        if input_node.target is not torch.empty_strided:
+            if offset == 0:
+                absolute = None  # Inherit the input's storage offset.
+            else:
+                base = self.gm.graph.call_function(
+                    aten.sym_storage_offset.default, args=(input_node,)
+                )
+                absolute = self.gm.graph.call_function(
+                    operator.add, args=(base, absolute)
+                )
         return self.gm.graph.call_function(
             torch.as_strided,
             args=(
                 input_node,
                 self._generate_sym_nodes(size),
                 self._generate_sym_nodes(stride),
-                self._generate_sym_node(offset),
+                absolute,
             ),
         )
 
@@ -961,10 +974,8 @@ class FxConverter:
             if not isinstance(view, ir.ReinterpretView):
                 raise AssertionError(f"unexpected type: {type(view)}")
             layout = view.layout
-        offset = input_buffer.get_offset() + layout.offset
-
         # Map ReinterpretView to as_strided.
-        result_node = self._create_as_strided(input_node, size, stride, offset)
+        result_node = self._create_as_strided(input_node, size, stride, layout.offset)
         if layout.dtype != input_buffer.get_dtype():
             result_node = self.gm.graph.call_function(
                 torch.ops.aten.view.dtype, args=(result_node, layout.dtype)

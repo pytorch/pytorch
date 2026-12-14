@@ -1816,6 +1816,22 @@ class WhileLoopTests(TestCase):
         )
 
     @requires_gpu
+    def test_while_loop_unaligned_carry(self):
+        def fn(x):
+            def cond_fn(i, a):
+                # From the second iteration the reduction reads an unaligned view.
+                return (i > 0) & (a.sum() > 0)
+
+            def body_fn(i, a):
+                return i - 1, torch.cat([a + 1, a * 0.5])[1 : a.size(0) + 1]
+
+            count = torch.tensor(2, device=x.device)
+            return torch.while_loop(cond_fn, body_fn, (count, x))[1] * 2
+
+        x = torch.rand(65536, device=GPU_TYPE)
+        self.assertEqual(torch.compile(fn, fullgraph=True)(x), fn(x))
+
+    @requires_gpu
     @parametrize("device", ["cpu", GPU_TYPE])
     @parametrize("dynamic", [False, True])
     @parametrize("aligned", [False, True])

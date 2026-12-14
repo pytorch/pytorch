@@ -773,6 +773,23 @@ class FxirTestCase(InductorTestCase):
             target = subgm_getattr.name
             self.assertTrue(isinstance(getattr(gm, target), torch.fx.GraphModule))
 
+    @parametrize("reuse", (False, True))
+    def test_cond_output_view_offset(self, reuse):
+        def fn(pred, x):
+            out = torch.cond(
+                pred,
+                lambda a: a.tanh()[2:],
+                lambda a: a.sigmoid()[2:],
+                (x,),
+            )
+            return out.flatten() + 3 if reuse else out[1:]
+
+        x = torch.randn(9, 5, device=self.device)
+        pred = torch.tensor(True, device=self.device)
+        self._compile_and_check(
+            fn, (pred, x), expected_num_triton_kernels=3 if reuse else 2
+        )
+
     @parametrize("pred", (False, True))
     def test_cond_no_operands(self, pred: bool):
         """
