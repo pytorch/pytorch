@@ -10,6 +10,7 @@ from torch import nn
 from torch._dynamo.testing import CompileCounterWithBackend
 from torch._dynamo.utils import counters
 from torch._inductor import config
+from torch._inductor.custom_graph_pass import CustomGraphPass
 from torch._inductor.decomposition import select_decomp_table
 from torch._inductor.fx_utils import get_storage
 from torch._inductor.test_case import run_tests, TestCase
@@ -150,6 +151,44 @@ class TestStridedMmToBmm(TestCase):
             actual = torch._inductor.aoti_load_package(path)(x)
             self.assertEqual(actual, mod(x), **TOL[x.dtype])
         self.assertEqual(counters["inductor"]["strided_mm_to_bmm"], 1)
+
+    def test_custom_post_grad_pass_sees_traced_gemm(self, device):
+        # post_grad_custom_post_pass matchers (e.g. an out-of-tree out_proj fold over
+        # out_proj(q[:, 32 * i : 32 * (i + 1)].contiguous())) see the GEMM as traced, and it is still
+        # rewritten: addmm(bias, view(clone(q slice), [B * R, K]), permute(W)).
+        dtype = torch.float16
+        lin = nn.Linear(256, 128, device=device, dtype=dtype).eval()
+        fn = lambda q: lin(q[:, 32:64].contiguous())  # noqa: E731
+        q = torch.randn(B, 150, 256, device=device, dtype=dtype)
+        seen = []
+        aten = torch.ops.aten
+        views = (aten.view.default, aten.reshape.default, aten._unsafe_view.default)
+
+        class Spy(CustomGraphPass):
+            def __call__(self, graph):
+                # a copy: later passes may erase these nodes, which clears their args
+                g = torch.fx.Graph()
+                g.graph_copy(graph, {})
+                seen.extend(
+                    n
+                    for n in g.nodes
+                    if n.target in (aten.addmm.default, aten.baddbmm.default)
+                )
+
+            def uuid(self):
+                return None
+
+        with config.patch(post_grad_custom_post_pass=Spy()):
+            self.check(fn, q, rewrites=1, dtype=dtype)
+        (gemm,) = seen
+        bias, x, w = gemm.args
+        self.assertEqual(bias.op, "placeholder")
+        self.assertEqual(gemm.target, aten.addmm.default)
+        self.assertIn(x.target, views)
+        self.assertEqual(x.args[0].target, aten.clone.default)
+        self.assertEqual(x.args[0].args[0].target, aten.slice.Tensor)
+        self.assertEqual(w.target, aten.permute.default)
+        self.assertEqual(w.args[0].op, "placeholder")
 
     def test_slice(self, device):
         # fc(h[:, :-1]): the batch and the rows don't merge into one stride
@@ -352,13 +391,14 @@ class TestStridedMmToBmm(TestCase):
         self.check(fn, x, w, w2, rewrites=2)
 
     @config.patch(force_shape_pad=True)
-    def test_pad_mm_pads_bmm(self, device):
-        # The pass runs before pad_mm, which pads K of the bmm. Padding the stride-0 weight materializes it
-        # per batch, as pad_mm already does for the bmm matmul emits with a weight that does not require grad.
+    def test_pad_mm_pads_mm(self, device):
+        # pad_mm runs first and pads K of the mm, which hides the copy: the GEMM stays a padded mm and
+        # the weight is never expanded per batch
         x, w, b = self.inputs(device, n=N + 1)
-        code = self.check(token_linear, x, w, b, rewrites=1)
-        self.assertIn("extern_kernels.bmm(", code)
-        self.assertIn(f"({B}, {D}, {N + 4})", code)
+        code = self.check(token_linear, x, w, b, rewrites=0)
+        self.assertIn("extern_kernels.mm(", code)
+        self.assertNotIn("extern_kernels.bmm(", code)
+        self.assertIn(f"({B * D}, {N + 4})", code)
 
     def test_copy_with_other_users(self, device):
         x, w, b = self.inputs(device)
