@@ -554,13 +554,13 @@ op_db: list[OpInfo] = [
                 device_type="cuda",
                 dtypes=(torch.bool, *integral_types(), *complex_types()),
             ),
-            # FIXME: scatter_gather_base_kernel_func not implemented for ComplexFloat/ComplexDouble on XPU (sparse_coo inputs)
+            # FIXME: scatter_reduce prod on XPU has no ComplexDouble support (no 16-byte atomic)
             DecorateInfo(
                 unittest.skip("Skipped!"),
                 "TestMasked",
                 "test_mask_layout",
                 device_type="xpu",
-                dtypes=(torch.complex64, torch.complex128),
+                dtypes=(torch.complex128,),
             ),
         ),
         decorators=[
