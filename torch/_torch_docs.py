@@ -7474,7 +7474,7 @@ equal to the size of :attr:`q`, the remaining dimensions are what remains from t
     By default :attr:`dim` is ``None`` resulting in the :attr:`input` tensor being flattened before computation.
 
 Args:
-    {input}
+    input (Tensor): a non-empty tensor of dtype ``torch.float32`` or ``torch.float64``.
     q (float or Tensor): a scalar or 1D tensor of values in the range [0, 1].
     {opt_dim}
     {opt_keepdim}

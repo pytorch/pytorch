@@ -370,7 +370,7 @@ input planes.
 See :class:`~torch.nn.AvgPool1d` for details and output shape.
 
 Args:
-    input: input tensor of shape :math:`(\text{minibatch} , \text{in\_channels} , iW)`
+    input (Tensor): input of shape :math:`(C, L)` or :math:`(N, C, L)`.
     kernel_size: the size of the window. Can be a single number or a
       tuple `(kW,)`
     stride: the stride of the window. Can be a single number or a tuple
@@ -436,7 +436,7 @@ size :math:`sT \times sH \times sW` steps. The number of output features is equa
 See :class:`~torch.nn.AvgPool3d` for details and output shape.
 
 Args:
-    input: input tensor :math:`(\text{minibatch} , \text{in\_channels} , iT \times iH , iW)`
+    input (Tensor): input of shape :math:`(C, D, H, W)` or :math:`(N, C, D, H, W)`.
     kernel_size: size of the pooling region. Can be a single number or a
       tuple `(kT, kH, kW)`
     stride: stride of the pooling operation. Can be a single number or a
@@ -2072,8 +2072,8 @@ def rrelu(
 
     Args:
         input (Tensor): the input tensor.
-        lower (float, optional): lower bound of the uniform distribution. Default: ``1/8``.
-        upper (float, optional): upper bound of the uniform distribution. Default: ``1/3``.
+        lower (float, optional): lower bound of the uniform distribution. Default: :math:`\frac{1}{8}`.
+        upper (float, optional): upper bound of the uniform distribution. Default: :math:`\frac{1}{3}`.
         training (bool, optional): If ``True``, sample a slope uniformly from
             ``lower`` to ``upper`` for each non-positive input element. If ``False``,
             use ``(lower + upper) / 2`` as the slope. Default: ``False``.
@@ -2215,6 +2215,8 @@ def softmin(
         input (Tensor): input
         dim (int): A dimension along which softmin will be computed (so every slice
             along dim will sum to 1).
+        _stacklevel (int, optional): Internal parameter that controls where the
+            warning points when :attr:`dim` is omitted. Default: 3.
         dtype (:class:`torch.dtype`, optional): the desired data type of returned tensor.
           If specified, the input tensor is casted to :attr:`dtype` before the operation
           is performed. This is useful for preventing data type overflows. Default: None.
@@ -2252,8 +2254,8 @@ def softmax(
     Args:
         input (Tensor): input
         dim (int): A dimension along which softmax will be computed.
-        _stacklevel (int, optional): stack level for the warning emitted when
-          :attr:`dim` is omitted. Default: 3.
+        _stacklevel (int, optional): Internal parameter that controls where the
+            warning points when :attr:`dim` is omitted. Default: 3.
         dtype (:class:`torch.dtype`, optional): the desired data type of returned tensor.
           If specified, the input tensor is casted to :attr:`dtype` before the operation
           is performed. This is useful for preventing data type overflows. Default: None.
@@ -2368,6 +2370,8 @@ def log_softmax(
     Args:
         input (Tensor): input
         dim (int): A dimension along which log_softmax will be computed.
+        _stacklevel (int, optional): Internal parameter that controls where the
+            warning points when :attr:`dim` is omitted. Default: 3.
         dtype (:class:`torch.dtype`, optional): the desired data type of returned tensor.
           If specified, the input tensor is cast to :attr:`dtype` before the operation
           is performed. This is useful for preventing data type overflows. Default: None.
