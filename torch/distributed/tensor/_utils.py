@@ -148,6 +148,12 @@ def compute_local_shape_and_global_offset(
         tensor. A ``_StridedShard`` can leave a rank holding several separate chunks.
         For such placements, use :func:`compute_local_shape_and_chunks`.
 
+    .. note::
+        ``_StridedShard`` placements that decode into a shard order, like FSDP2 +
+        TP's ``[_StridedShard(0, split_factor=tp), Shard(0)]``, are applied as
+        ``Shard`` placements in that order (here mesh dim 1 first), as
+        ``redistribute`` and FSDP2 lay them out. They leave each rank one chunk.
+
     """
     empty_offset = ()
     if not mesh._is_current_rank_part_of_mesh():
@@ -206,6 +212,42 @@ def _get_first_offset(offsets: torch.Tensor) -> int:
     return int(offsets[0])
 
 
+def _explicit_order_placements(
+    mesh_shape: ShapeType, placements: Sequence[Placement]
+) -> list[tuple[int, Placement]]:
+    """
+    The ``(mesh_dim, placement)`` pairs of ``placements``, in the order in which
+    they shard the tensor.
+
+    ``_StridedShard`` placements that decode into a shard order stand for ``Shard``
+    placements applied in that order, which is how ``redistribute`` and FSDP2 lay
+    them out. For example, FSDP2 + TP's ``[_StridedShard(0, split_factor=2),
+    Shard(0)]`` on a ``(3, 2)`` mesh gives ``[(1, Shard(0)), (0, Shard(0))]``: TP
+    splits the rows with ``torch.chunk``, then FSDP splits each TP piece. For
+    uneven sizes, this puts rows on other ranks than applying the
+    ``_StridedShard`` first: of 7 rows, rank ``(2, 1)`` holds row 6 and rank
+    ``(2, 0)`` holds none. Other placements shard left to right.
+    """
+    if not any(isinstance(p, _StridedShard) for p in placements):
+        return list(enumerate(placements))
+    shard_order = DTensorSpec._maybe_convert_StridedShard_to_shard_order(
+        tuple(placements), mesh_shape
+    )
+    if shard_order is None:
+        return list(enumerate(placements))
+    ordered: list[tuple[int, Placement]] = [
+        (mesh_dim, Shard(entry.tensor_dim))
+        for entry in shard_order
+        for mesh_dim in entry.mesh_dims
+    ]
+    ordered.extend(
+        (mesh_dim, placement)
+        for mesh_dim, placement in enumerate(placements)
+        if not _is_shard_like(placement)
+    )
+    return ordered
+
+
 # accept 'plain data types' to enable simpler unit testing without creating device mesh
 def _compute_local_shape_and_global_offset(
     global_shape: ShapeType,
@@ -257,7 +299,8 @@ def _compute_local_shape_and_global_offset(
         coordinate_lookup = my_coordinate
 
     local_shape = list(global_shape)
-    # Perform shard from left to right. For example,
+    # Perform shard from left to right, or in the shard order that the
+    # _StridedShard placements encode (see _explicit_order_placements). For example,
     #   global tensor: [0, 1, 2, 3, 4, 5, 6, 7]
     #   placements: S(0), SS(0, split_factor=2)
     #   mesh_shape: (2, 2)
@@ -270,7 +313,7 @@ def _compute_local_shape_and_global_offset(
     #   {0: [4, 6]} on my_coordinate [1, 0]
     #   {0: [5, 7]} on my_coordinate [1, 1]
     shard_dim_to_global_offsets = {}
-    for mesh_dim, placement in enumerate(placements):
+    for mesh_dim, placement in _explicit_order_placements(mesh_shape, placements):
         if not isinstance(placement, (Shard, _StridedShard)):
             continue
         shard_dim = placement.dim
@@ -328,9 +371,12 @@ def compute_local_shape_and_chunks(
         global_index = tuple(slice(o, o + n) for o, n in zip(global_offsets[i], size))
         assert torch.equal(local_tensor[local_index], global_tensor[global_index])
 
-    The number of chunks depends only on ``placements``: along each dim it is the
-    product of the ``split_factor`` of the ``_StridedShard`` placements on that dim,
-    and some chunks can be empty. Because it depends on neither the rank nor the
+    The number of chunks depends only on ``placements`` and the mesh shape: along
+    each dim it is the product of the ``split_factor`` of the ``_StridedShard``
+    placements on that dim, and some chunks can be empty. ``_StridedShard``
+    placements that decode into a shard order are applied as ``Shard`` placements
+    in that order (see :func:`compute_local_shape_and_global_offset`), so they
+    leave one chunk. Because it depends on neither the rank nor the
     sizes, every rank in the mesh returns the same structure, and this can be traced
     with a symbolic mesh coordinate, as under
     ``torch.compiler.config.compile_on_one_rank``. An empty chunk can have the same
@@ -370,13 +416,14 @@ def compute_local_shape_and_chunks(
         local_offsets = ((0, 0), (2, 0))
         local_sizes = ((2, 2), (2, 2))
 
-    With ``[_StridedShard(0, split_factor=2), Shard(0)]`` instead, rank 0 holds only
-    rows 0, 1, and its second chunk is empty::
+    With ``[_StridedShard(0, split_factor=2), Shard(0)]`` instead, the FSDP2 + TP
+    layout, mesh dim 1 splits the rows first and mesh dim 0 then splits each half,
+    so rank 0 holds only rows 0, 1::
 
         local_shape = (2, 2)
-        global_offsets = ((0, 0), (4, 0))
-        local_offsets = ((0, 0), (2, 0))
-        local_sizes = ((2, 2), (0, 2))
+        global_offsets = ((0, 0),)
+        local_offsets = ((0, 0),)
+        local_sizes = ((2, 2),)
 
     Args:
         global_shape (ShapeType): The global shape of the DTensor.
@@ -423,11 +470,13 @@ def _compute_local_shape_and_chunks(
     """
     # For each tensor dim, the global indices the local tensor holds, in local
     # order, run-length encoded as (global_start, length). Sharding is applied
-    # left to right.
+    # left to right, or in the shard order that the _StridedShard placements
+    # encode (see _explicit_order_placements).
     runs_per_dim: list[list[tuple[IntLikeType, IntLikeType]]] = [
         [(0, size)] for size in global_shape
     ]
-    for mesh_dim, placement in enumerate(placements):
+    ordered_placements = _explicit_order_placements(mesh_shape, placements)
+    for mesh_dim, placement in ordered_placements:
         if not _is_shard_like(placement):
             continue
         shard_dim = placement.dim
@@ -451,7 +500,9 @@ def _compute_local_shape_and_chunks(
         itertools.product(*(zip(r, s) for r, s in zip(runs_per_dim, local_starts)))
     )
     num_chunks = math.prod(
-        p._split_factor_int() for p in placements if isinstance(p, _StridedShard)
+        p._split_factor_int()
+        for _, p in ordered_placements
+        if isinstance(p, _StridedShard)
     )
     if len(chunks) != num_chunks:
         raise AssertionError(
