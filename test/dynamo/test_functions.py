@@ -7881,6 +7881,106 @@ class GraphModule(torch.nn.Module):
         self.assertEqual(fn(x), (x + 10, "RuntimeError"))
         self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(x), fn(x))
 
+    @parametrize("shape", ((), (1,)))
+    def test_list_contains_tensor_equality(self, shape):
+        def fn(x, y):
+            items = [y]
+            return x in items
+
+        rhs = torch.ones(shape)
+        for capture, fullgraph in ((False, False), (False, True), (True, False)):
+            with (
+                self.subTest(capture=capture, fullgraph=fullgraph),
+                torch._dynamo.config.patch(capture_scalar_outputs=capture),
+            ):
+                torch._dynamo.reset()
+                counter = torch._dynamo.testing.CompileCounter()
+                compiled = torch.compile(fn, backend=counter, fullgraph=fullgraph)
+                self.assertIs(compiled(rhs.clone(), rhs), True)
+                self.assertIs(compiled(torch.zeros(shape), rhs), False)
+                if capture or fullgraph:
+                    self.assertEqual(counter.frame_count, 1)
+
+    def test_tensor_container_comparisons(self):
+        def fn(x, y):
+            items = [y]
+            return (
+                [x] == items,
+                [x] != items,
+                x not in items,
+                ("k", x) in {"k": y}.items(),
+            )
+
+        compiled = torch.compile(fn, backend="eager", fullgraph=True)
+        for value in (0, 1):
+            args = (torch.tensor([value]), torch.ones(1))
+            for actual, expected in zip(compiled(*args), fn(*args), strict=True):
+                self.assertIs(actual, expected)
+
+    def test_list_contains_multi_element_tensor(self):
+        def fn(x, y):
+            items = [y]
+            return x in items
+
+        def caught(x, y):
+            try:
+                items = [y]
+                return x.sin(), x in items
+            except RuntimeError as error:
+                return x.cos(), str(error)
+
+        for size, dynamic in ((0, False), (3, False), (3, True)):
+            x = torch.zeros(size)
+            y = torch.ones(size)
+            torch._dynamo.reset()
+            compiled = torch.compile(fn, backend="eager", fullgraph=True)
+            self.assertIs(compiled(x, x), True)
+            with self.assertRaisesRegex(RuntimeError, "Boolean value of Tensor"):
+                compiled(x, y)
+            counter = torch._dynamo.testing.CompileCounter()
+            compiled_caught = torch.compile(
+                caught, backend=counter, fullgraph=True, dynamic=dynamic
+            )
+            self.assertEqual(compiled_caught(x, y), caught(x, y))
+            self.assertEqual(counter.frame_count, 1)
+
+    def test_tensor_comparison_short_circuit(self):
+        def contains(x, y, z):
+            return x in [y, z]
+
+        def equal(x, y, z):
+            return [x, z] == [y, z.clone()]
+
+        one, zero, many = torch.ones(1), torch.zeros(1), torch.ones(3)
+        for fn, match, miss in (
+            (contains, one.clone(), zero),
+            (equal, zero, one.clone()),
+        ):
+            with torch._dynamo.config.patch(capture_scalar_outputs=True):
+                torch._dynamo.reset()
+                compiled = torch.compile(fn, backend="eager")
+                self.assertIs(compiled(one, match, many), fn(one, match, many))
+                with self.assertRaisesRegex(RuntimeError, "Boolean value of Tensor"):
+                    compiled(one, miss, many)
+
+    def test_shape_comparison_short_circuits_tensor(self):
+        def fn(x, y, z):
+            n = y.size(0) + 1
+            return x.size(0) in [n, z], [x.size(0) + 1, z] == [n, z.clone()]
+
+        args = (torch.ones(3), torch.ones(2), torch.ones(3))
+        opt_fn = torch.compile(fn, backend="eager", fullgraph=True, dynamic=True)
+        self.assertEqual(opt_fn(*args), fn(*args))
+
+    def test_tensor_list_ordering_diagnostic(self):
+        def fn(a, b):
+            return [a] < [b]
+
+        with self.assertRaisesRegex(Unsupported, "list_richcompare_nonconst"):
+            torch.compile(fn, backend="eager", fullgraph=True)(
+                torch.ones(1), torch.zeros(1)
+            )
+
     def test_builtin_type_dict_mappingproxy_identity(self):
         def fn(x):
             first = list.__dict__

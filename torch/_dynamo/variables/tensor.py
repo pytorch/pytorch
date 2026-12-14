@@ -554,6 +554,25 @@ class TensorVariable(VariableTracker):
         # THPVariable_bool calls at::Tensor::is_nonzero(), i.e. .item() != 0.
         from .constant import ConstantVariable
 
+        if (fake := self.proxy.node.meta.get("example_value")) is not None:
+            count = fake.numel()
+            empty = statically_known_true(count == 0)
+            if empty or statically_known_true(count > 1):
+                size = "no values" if empty else "more than one value"
+                raise_observed_exception(
+                    RuntimeError,
+                    tx,
+                    args=[f"Boolean value of Tensor with {size} is ambiguous"],
+                )
+
+        if not tx.one_graph and not config.capture_scalar_outputs:
+            unimplemented(
+                gb_type="Implicit tensor truth test",
+                context="bool(tensor)",
+                explanation="Determining a tensor's truth value requires a scalar output.",
+                hints=["Enable torch._dynamo.config.capture_scalar_outputs."],
+            )
+
         item = self.call_method(tx, "item", [], {})
         if isinstance(item, SymNodeVariable) and isinstance(
             item.sym_num, torch.SymBool

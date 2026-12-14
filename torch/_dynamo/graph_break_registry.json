@@ -1252,6 +1252,26 @@
       ]
     }
   ],
+  "GB6849": [
+    {
+      "Gb_type": "Data-dependent membership test",
+      "Context": "short-circuiting a membership test",
+      "Explanation": "A data-dependent comparison determines whether to inspect the next item.",
+      "Hints": [
+        "Use fullgraph=False to let Python short-circuit the membership test."
+      ]
+    }
+  ],
+  "GB2202": [
+    {
+      "Gb_type": "Implicit tensor truth test",
+      "Context": "bool(tensor)",
+      "Explanation": "Determining a tensor's truth value requires a scalar output.",
+      "Hints": [
+        "Enable torch._dynamo.config.capture_scalar_outputs."
+      ]
+    }
+  ],
   "GB0071": [
     {
       "Gb_type": "Inline attempt with __self__",

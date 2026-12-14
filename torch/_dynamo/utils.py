@@ -3590,6 +3590,16 @@ def no_keywords(
         raise_type_error(tx, f"{funcname}() takes no keyword arguments")
 
 
+def is_symbolic_or_constant_comparison(a: VariableTracker, b: VariableTracker) -> bool:
+    # Shape comparisons can be combined symbolically. Other comparisons may
+    # run user code or require a tensor truth test, so must short-circuit.
+    from .variables import ConstantVariable
+
+    return all(
+        v.is_symnode_like() or ConstantVariable.is_constant_vt(v) for v in (a, b)
+    )
+
+
 def iter_contains(
     items: Iterable[VariableTracker],
     search: VariableTracker,
@@ -3597,6 +3607,7 @@ def iter_contains(
 ) -> VariableTracker:
     from .variables import ConstantVariable
     from .variables.object_protocol import generic_richcompare_bool
+    from .variables.tensor import SymNodeVariable
 
     items = list(items)
     # CPython's list_contains/set_contains use PyObject_RichCompareBool(item,
@@ -3612,12 +3623,35 @@ def iter_contains(
         )
         return ConstantVariable.create(found_const)
     found: VariableTracker | None = None
-    for x in items:
+    for index, x in enumerate(items):
+        if found is not None and not is_symbolic_or_constant_comparison(x, search):
+            if guard_if_dyn(found):
+                return ConstantVariable.create(True)
+            found = None
         check = generic_richcompare_bool(tx, x, search, "__eq__")
         if check.is_constant_match(True):
             return check
         if check.is_constant_match(False):
             continue
+        # A later comparison may raise or have side effects. Defer to Python
+        # when deciding whether to run it depends on a tensor value.
+        if (
+            index + 1 < len(items)
+            and isinstance(check, SymNodeVariable)
+            and torch.fx.experimental.symbolic_shapes.has_free_unbacked_symbols(
+                check.sym_num
+            )
+        ):
+            from .exc import unimplemented
+
+            unimplemented(
+                gb_type="Data-dependent membership test",
+                context="short-circuiting a membership test",
+                explanation="A data-dependent comparison determines whether to inspect the next item.",
+                hints=[
+                    "Use fullgraph=False to let Python short-circuit the membership test."
+                ],
+            )
         if found is None:
             found = check
         else:

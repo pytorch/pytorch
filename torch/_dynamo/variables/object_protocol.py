@@ -2267,18 +2267,16 @@ def generic_richcompare_bool(
 
     https://github.com/python/cpython/blob/e76aa128fe/Objects/object.c#L1046-L1080
 
-    Like generic_richcompare, but with an identity shortcut first: if v
-    and w are the same Python object, eq is True and ne is False. This
-    matters for NaN (nan is nan -> True, but nan == nan -> False). Used by
-    container comparisons (list_richcompare, tuplerichcompare) which call
-    PyObject_RichCompareBool per element in CPython.
+    Identity short-circuits the comparison (including for NaN). Otherwise
+    apply PyObject_IsTrue to the rich comparison result. Membership, sequence
+    comparisons, dict items and hashable keys need its truth value.
     """
     if op not in ("__eq__", "__ne__"):
         raise AssertionError(f"generic_richcompare_bool only supports eq/ne, got {op}")
-    identity = vt_identity_compare(v, w)
+    identity = vt_identity_compare(v.realize(), w.realize())
     if identity is not None and identity.as_python_constant():
         return ConstantVariable.create(op == "__eq__")
-    return generic_richcompare(tx, v, w, op)
+    return generic_is_true(tx, generic_richcompare(tx, v, w, op))
 
 
 def generic_hash_impl(
