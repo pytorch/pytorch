@@ -462,10 +462,10 @@ _NON_INCREASING_RULES: list[list[Placement]] = [
 for op in non_increasing_unary_ops:
     _register_single_dim_pointwise(op, _NON_INCREASING_RULES)
 
-# Bessel K functions are strictly decreasing for x > 0 but undefined at x <= 0.
-# Only P(min)->P(max) is safe: P(min) offsets add positive values to the
-# non-holding rank, keeping all inputs positive. P(max) offsets subtract,
-# which can push inputs to x <= 0 producing NaN.
+# Bessel K functions are decreasing on [0, inf] and NaN for x < 0. Only
+# P(min)->P(max) is safe: a rank holding x < 0 makes the min negative too, and
+# its NaN propagates through the Partial("max") reduction. For P(max)->P(min),
+# a rank holding x < 0 need not hold the max, but its NaN would still win.
 _POSITIVE_DOMAIN_NON_INCREASING_RULES: list[list[Placement]] = [
     [Partial("max"), Partial("min")],
 ]
