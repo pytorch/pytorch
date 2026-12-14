@@ -23,6 +23,7 @@ from torch._inductor.utils import clone_preserve_strides
 from torch.testing._internal.common_utils import (
     instantiate_parametrized_tests,
     IS_LINUX,
+    IS_WINDOWS,
     parametrize,
     runOnRocm,
     skipIfRocm,
@@ -44,6 +45,7 @@ except ImportError:
 
 from torch._inductor import config
 from torch._inductor.heuristics.triton_codegen.reduction import (
+    _match_target_block_product,
     ROCmReductionHeuristic,
     XPUReductionHeuristic,
 )
@@ -880,6 +882,44 @@ class TestTritonHeuristics(TestCase):
             {"XBLOCK": 128, "YBLOCK": 8, "R0_BLOCK": 32},
         )
 
+    def test_tiled_outer_reduction_grows_r0_block_once_coalesced(self):
+        # Scores of (x * y * rsqrt(s)).sum(0) on bf16 [5247, 96, 128]: the
+        # outer reduction dim scores 0, which used to pin R0_BLOCK at 4.
+        self.assertEqual(
+            _match_target_block_product(
+                {"y": 128, "x": 128, "r0_": 8192},
+                {"y": 2014848, "x": 257998848, "r0_": 0},
+                4096,
+            ),
+            {"y": 1, "x": 32, "r0_": 128},
+        )
+        # A reduction already coalesced along r keeps its blocks.
+        self.assertEqual(
+            _match_target_block_product(
+                {"y": 64, "x": 64, "r0_": 4096}, {"y": 1, "x": 1, "r0_": 100}, 4096
+            ),
+            {"y": 2, "x": 2, "r0_": 1024},
+        )
+
+        # 2D (x, r) reductions don't use tiling scores, so they are unchanged.
+        def configs(ptr_dtype):
+            return [
+                c.kwargs
+                for c in _reduction_configs(
+                    size_hints={"x": 32768, "r0_": 8192},
+                    inductor_meta={
+                        "max_autotune": True,
+                        "reduction_hint": ReductionHint.OUTER,
+                    },
+                    triton_meta={
+                        "device": self._fake_cuda_device_properties(),
+                        "signature": {"in_ptr0": ptr_dtype},
+                    },
+                )
+            ]
+
+        self.assertEqual(configs("*bf16"), configs("*fp32"))
+
     def test_reduction_min_block_preserves_tile_product(self):
         cfg = _enforce_reduction_config_block_minimums(
             [triton.Config({"XBLOCK": 64, "R0_BLOCK": 1024})],
@@ -977,18 +1017,19 @@ class TestTritonHeuristics(TestCase):
             (
                 10,
                 100,
-                [(1, 1024, 8, 1)],
-                [(1, 4096, 16, 1), (1, 8192, 4, 1), (1, 16384, 8, 1)],
+                [(1, 1024, 8, 1), (8, 128, 8, 1)],
+                [(1, 4096, 16, 1), (1, 8192, 4, 1), (1, 16384, 8, 1), (8, 128, 8, 1)],
             ),
             (
                 10,
                 103,
-                [(1, 1024, 8, 1), (1, 4096, 8, 1)],
+                [(1, 1024, 8, 1), (1, 4096, 8, 1), (8, 128, 8, 1)],
                 [
                     (1, 4096, 16, 1),
                     (1, 8192, 4, 1),
                     (1, 16384, 8, 1),
                     (1, 4096, 8, 1),
+                    (8, 128, 8, 1),
                 ],
             ),
         ],
@@ -1099,6 +1140,112 @@ class TestTritonHeuristics(TestCase):
         self.assertEqual(first_r0_block(ReductionHeuristic(), 10, 100), 1024)
         self.assertEqual(first_r0_block(ROCmReductionHeuristic(), 12, 120), 2048)
         self.assertEqual(first_r0_block(ROCmReductionHeuristic(), 9, 95), 2048)
+
+    @skipIfRocm
+    def test_blackwell_inner_reduction_candidates(self):
+        device = self._fake_cuda_device_properties()._replace(major=10, cc=100)
+        triton_meta = {"device": device}
+
+        def config_values(
+            rnumel,
+            num_load,
+            num_reduction,
+            *,
+            xnumel=8192,
+            max_autotune=True,
+            autotune_hints=(),
+        ):
+            configs = _reduction_configs(
+                size_hints={"x": xnumel, "r0_": rnumel},
+                inductor_meta={
+                    "autotune_hints": set(autotune_hints),
+                    "max_autotune": max_autotune,
+                    "reduction_hint": ReductionHint.INNER,
+                    "num_load": num_load,
+                    "num_reduction": num_reduction,
+                },
+                triton_meta=triton_meta,
+            )
+            return {
+                (
+                    config.kwargs["XBLOCK"],
+                    config.kwargs["R0_BLOCK"],
+                    config.num_warps,
+                )
+                for config in configs
+            }
+
+        self.assertIn((1, 512, 4), config_values(2048, 13, 4))
+        self.assertIn((1, 2048, 8), config_values(32768, 7, 2))
+        self.assertIn((1, 2048, 8), config_values(32768, 3, 1))
+
+        # cc 100/103 always add (8, 128, 8) for INNER reductions.
+        self.assertEqual(
+            config_values(2048, 13, 4, max_autotune=False),
+            {(1, 512, 4), (8, 128, 8)},
+        )
+        self.assertEqual(
+            config_values(32768, 7, 2, max_autotune=False),
+            {(1, 2048, 8), (8, 128, 8)},
+        )
+        # The bounded addition does not apply to smaller output grids or to
+        # complex deeper reductions where the measured alternative regresses.
+        self.assertNotIn(
+            (1, 512, 4),
+            config_values(2048, 13, 4, xnumel=1024),
+        )
+        self.assertNotIn((1, 512, 4), config_values(4096, 13, 2))
+        self.assertNotIn((1, 512, 4), config_values(4096, 23, 6))
+        self.assertNotIn((1, 2048, 8), config_values(4096, 23, 6))
+        self.assertNotIn((1, 2048, 8), config_values(16384, 3, 1))
+        self.assertNotIn(
+            (1, 2048, 8),
+            config_values(
+                32768,
+                3,
+                1,
+                max_autotune=False,
+                autotune_hints={AutotuneHint.SCALAR_ACCUMULATORS},
+            ),
+        )
+
+    @skipIfRocm
+    def test_blackwell_huge_x_persistent_reduction_candidates(self):
+        device = self._fake_cuda_device_properties()._replace(major=10, cc=100)
+        triton_meta = {"device": device}
+
+        def config_values(
+            num_load,
+            num_store,
+            num_reduction,
+            *,
+            xnumel=1048576,
+            rnumel=128,
+            max_autotune=True,
+        ):
+            configs = _persistent_reduction_configs(
+                size_hints={"x": xnumel, "r0_": rnumel},
+                reduction_hint=ReductionHint.INNER,
+                inductor_meta={
+                    "max_autotune": max_autotune,
+                    "num_load": num_load,
+                    "num_store": num_store,
+                    "num_reduction": num_reduction,
+                },
+                triton_meta=triton_meta,
+            )
+            return {(config.kwargs["XBLOCK"], config.num_warps) for config in configs}
+
+        self.assertIn((1, 1), config_values(18, 22, 11))
+        self.assertIn((4, 8), config_values(13, 2, 1))
+        self.assertIn((8, 4), config_values(2, 2, 2))
+
+        # Preserve the ordinary family outside the measured huge-grid bodies.
+        # On cc 100/103 we always include (1, 1) as it benefits even smaller kernels
+        self.assertNotIn((4, 8), config_values(13, 2, 1, rnumel=256))
+        self.assertNotIn((4, 8), config_values(13, 2, 1, max_autotune=False))
+        self.assertNotIn((8, 4), config_values(2, 2, 2, max_autotune=False))
+        self.assertNotIn((4, 8), config_values(14, 3, 4))
 
     def test_cached_autotune_enforces_reduction_min_block(self):
         def triton_fn(XBLOCK: tl.constexpr, R0_BLOCK: tl.constexpr):
@@ -1703,6 +1850,49 @@ class TestTritonHeuristics(TestCase):
             configs = configs_for(int8_configs, 1)
             self.assertEqual(len(configs), len(int8_configs))
             self.assertEqual([c.kwargs["kpack"] for c in configs], [int8_kpack] * 2)
+
+    @unittest.skipIf(not torch.version.hip, "ROCm-specific autotune configs")
+    @skipUnless(HAS_GPU_AND_TRITON, "requires gpu and triton")
+    @parametrize(
+        "arch,nonkdims,kpacks",
+        [
+            ("gfx906", {0}, {1}),
+            ("gfx908", {0, 16}, {1, 2}),
+            ("gfx90a", {0, 16}, {1, 2}),
+            ("gfx942", {0, 16}, {1, 2}),
+            ("gfx950", {0, 16}, {1}),
+            ("gfx1100", {0}, {1}),
+            ("gfx1151", {0}, {1}),
+            ("gfx1201", {0}, {1}),
+            ("gfx1250", {0}, {1}),
+        ],
+    )
+    def test_rocm_autotune_nonkdim_only_on_mfma_archs(self, arch, nonkdims, kpacks):
+        if not torch.version.hip:
+            self.skipTest("ROCm-specific autotune configs")
+        from torch._inductor.heuristics.template.triton import (
+            BaseHeuristicSingleton,
+            ROCmConfigHeuristic,
+        )
+
+        with (
+            patch("torch._inductor.utils.rocm_gfx_arch", return_value=arch),
+            patch.object(BaseHeuristicSingleton, "_instances", {}),
+        ):
+            heuristic = ROCmConfigHeuristic()
+            for name in (
+                "exhaustive_configs",
+                "flex_attn_bwd_autotune_configs",
+                "exhaustive_flex_attn_fwd_configs",
+                "exhaustive_flex_attn_bwd_configs",
+                "exhaustive_flex_decode_configs",
+            ):
+                cfgs = getattr(heuristic, name)
+                with self.subTest(name=name):
+                    self.assertEqual({c.matrix_instr_nonkdim for c in cfgs}, nonkdims)
+                    # Uses a fixed default_kpack, not kpack_choices.
+                    if name != "flex_attn_bwd_autotune_configs":
+                        self.assertEqual({c.kpack for c in cfgs}, kpacks)
 
     @skipUnless(HAS_GPU_AND_TRITON, "requires gpu and triton")
     def test_compile_time_autotune_not_repeated_at_runtime(self):
@@ -3586,6 +3776,89 @@ class TestMakeLaunchersMemory(TestCase):
         self.assertEqual(len(fake_self.launchers), 1)
 
 
+class TestROCmReductionHeuristic(TestCase):
+    @staticmethod
+    def _hip_device():
+        return DeviceProperties(
+            type="hip",
+            index=0,
+            multi_processor_count=256,
+            cc="gfx950",
+            major=9,
+            regs_per_multiprocessor=65536,
+            max_threads_per_multi_processor=2048,
+            max_threads_per_block=1024,
+            warp_size=64,
+        )
+
+    def _outer(self, x, r, num_load=1):
+        from torch._inductor.heuristics.triton_codegen.reduction import (
+            ROCmReductionHeuristic,
+        )
+        from torch._inductor.runtime.hints import ReductionHint
+
+        cfgs = ROCmReductionHeuristic().get_configs(
+            size_hints={"x": x, "r0_": r},
+            inductor_meta={
+                "reduction_hint": ReductionHint.OUTER,
+                "num_load": num_load,
+            },
+            triton_meta={"device": self._hip_device()},
+        )
+        self.assertEqual(len(cfgs), 1)
+        c = cfgs[0]
+        return c.kwargs["XBLOCK"], c.kwargs["R0_BLOCK"], c.num_warps
+
+    def test_outer_config(self):
+        # single-load, large x: wide x / short r tile
+        self.assertEqual(self._outer(1048576, 2048), (512, 8, 2))
+        # single-load, mid-size x: too few programs at 512 wide, keep XBLOCK=64
+        self.assertEqual(self._outer(16384, 256), (64, 8, 4))
+        self.assertEqual(self._outer(524288, 2048), (64, 8, 4))
+        # small x: shrink XBLOCK to keep >= 256 programs, grow RBLOCK
+        self.assertEqual(self._outer(2048, 256), (8, 256, 8))
+        self.assertEqual(self._outer(256, 4096), (1, 2048, 8))
+        # multi-load: tile scales down with the number of loads
+        self.assertEqual(self._outer(1048576, 2048, num_load=2), (64, 32, 4))
+        self.assertEqual(self._outer(1048576, 2048, num_load=5), (64, 8, 4))
+
+    def test_persistent_inner_many_loads(self):
+        from torch._inductor.heuristics.triton_codegen.reduction import (
+            ROCmReductionHeuristic,
+        )
+        from torch._inductor.runtime.hints import ReductionHint
+
+        def cfg(num_load):
+            cfgs = ROCmReductionHeuristic().get_persistent_configs(
+                size_hints={"x": 8388608, "r0_": 256},
+                reduction_hint=ReductionHint.INNER,
+                inductor_meta={"num_load": num_load},
+                triton_meta={"device": self._hip_device()},
+            )
+            return [(c.kwargs["XBLOCK"], c.num_warps) for c in cfgs]
+
+        # many loads: default plus one row per program with two warps, autotuned
+        self.assertEqual(cfg(11), cfg(4) + [(1, 2)])
+        self.assertEqual(len(cfg(4)), 1)
+
+    @unittest.skipIf(not (torch.version.hip and HAS_GPU_AND_TRITON), "ROCm only")
+    def test_column_sum_dynamic_matches_eager(self):
+        for dtype in (torch.bfloat16, torch.float32):
+            for m in (1000, 65537, 1048573):
+                x = torch.randn(m, 256, device=GPU_TYPE, dtype=dtype)
+                y = torch.randn(m, 256, device=GPU_TYPE, dtype=dtype)
+                fn = torch.compile(
+                    lambda a, b: ((a.float() * b.float()).sum(0), a.float().sum(0)),
+                    dynamic=True,
+                )
+                ref = (
+                    (x.double() * y.double()).sum(0).float(),
+                    x.double().sum(0).float(),
+                )
+                # fp32 accumulation over up to 1M rows: reorder error ~1e-6 of sqrt(m)
+                torch.testing.assert_close(fn(x, y), ref, rtol=1e-3, atol=1e-2)
+
+
 if __name__ == "__main__":
-    if IS_LINUX:
+    if IS_LINUX or IS_WINDOWS:
         run_tests()
