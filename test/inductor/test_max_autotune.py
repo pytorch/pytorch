@@ -3010,10 +3010,10 @@ class TestMaxAutotune(TestCase):
             )
 
             out, code = run_and_get_code(compiled_func, a, b)
-            FileCheck().check("extern_kernels.bmm_dtype").check_regex(
+            FileCheck().check("decompose_k").check_regex(
+                r"s[0-9]+ = s[0-9]+"
+            ).check_regex(r"2\*s[0-9]+").check("extern_kernels.bmm_dtype").check_regex(
                 "triton_.*_fused_.*.run"
-            ).check("decompose_k").check_regex(r"s[0-9]+ = s[0-9]+").check_regex(
-                r"2\*s[0-9]+"
             ).check_regex("s[0-9]+ = 32").run(code[0])
             torch.testing.assert_close(
                 out,
@@ -3080,11 +3080,11 @@ class TestMaxAutotune(TestCase):
             with fresh_cache():
                 out, code = run_and_get_code(fwd_bwd)
 
-            FileCheck().check("extern_kernels.bmm_dtype").check_regex(
-                "triton_.*_fused_.*.run"
-            ).check("decompose_k").check_regex(r"s[0-9]+ = s[0-9]+").check_regex(
-                r"256\*s[0-9]+"
-            ).check_regex("s[0-9]+ = 8").run(
+            FileCheck().check("decompose_k").check_regex(
+                r"s[0-9]+ = s[0-9]+"
+            ).check_regex(r"256\*s[0-9]+").check(
+                "extern_kernels.bmm_dtype"
+            ).check_regex("triton_.*_fused_.*.run").check_regex("s[0-9]+ = 8").run(
                 # code[1] in this case given backwards
                 code[1]
             )
