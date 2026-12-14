@@ -173,6 +173,11 @@ class ContextWrappingVariable(VariableTracker):
             raise AssertionError("Unexpected arg type")
 
     def supports_graph_breaks(self) -> bool:
+        r"""Whether this context can be reconstructed and re-entered in resume bytecode.
+
+        True requires reconstruct_type() and ReenterWith to restore the context;
+        False disallows checkpoints while the context is active.
+        """
         return True
 
     def exit_on_graph_break(self) -> bool:
@@ -209,31 +214,25 @@ class GenericContextWrappingVariable(UserDefinedObjectVariable):
         return type(self.cm_obj).__name__
 
     def enter(self, tx: "InstructionTranslatorBase") -> VariableTracker:
-        from .builder import VariableBuilder
-
         source = None if self.source is None else AttrSource(self.source, "__enter__")
-        return variables.UserMethodVariable(
-            VariableBuilder.create_internal_user_function(
-                self.cm_obj.__enter__.__func__,
-                source=source and AttrSource(source, "__func__"),
-            ),
-            self,
-            source=source,
+        return self.bind_class_function(
+            tx,
+            "__enter__",
+            self.cm_obj.__enter__.__func__,
+            method_source=source,
+            fn_source=source and AttrSource(source, "__func__"),
         ).call_function(tx, [], {})
 
     def exit(
         self, tx: "InstructionTranslatorBase", *args: VariableTracker
     ) -> VariableTracker:
-        from .builder import VariableBuilder
-
         source = None if self.source is None else AttrSource(self.source, "__exit__")
-        x = variables.UserMethodVariable(
-            VariableBuilder.create_internal_user_function(
-                self.cm_obj.__exit__.__func__,
-                source=source and AttrSource(source, "__func__"),
-            ),
-            self,
-            source=source,
+        x = self.bind_class_function(
+            tx,
+            "__exit__",
+            self.cm_obj.__exit__.__func__,
+            method_source=source,
+            fn_source=source and AttrSource(source, "__func__"),
         ).call_function(tx, list(args), {})
         tx.active_generic_context_managers.pop()
         return x
@@ -1482,6 +1481,9 @@ class PreserveVersionContextVariable(ContextWrappingVariable):
             _unsafe_set_version_counter
         ).call_function(tx, [self.tensors, self.prev_versions], {})
 
+    def supports_graph_breaks(self) -> bool:
+        return False
+
     def reconstruct(self, codegen: "PyCodegen") -> None:
         unimplemented(
             gb_type="torch.autograd._unsafe_preserve_version_counter escaped from compiled region",
@@ -1736,13 +1738,17 @@ class FxTracebackAnnotateVariable(ContextWrappingVariable):
     def python_type(self) -> type:
         return contextlib._GeneratorContextManager
 
+    def supports_graph_breaks(self) -> bool:
+        return bool(self.target_values)
+
     def reconstruct_type(self, codegen: "PyCodegen") -> None:
         if self.target_values:
             return super().reconstruct_type(codegen)
         unimplemented(
             gb_type="torch.fx.traceback.annotate escaped from compiled region",
             context=str(self),
-            explanation="Dynamo can only resume torch.fx.traceback.annotate after a graph break when every annotation value is a constant it can embed in bytecode.",
+            explanation="Dynamo can only reconstruct an escaped torch.fx.traceback.annotate "
+            "context when every annotation value is a constant it can embed in bytecode.",
             hints=[
                 *graph_break_hints.SUPPORTABLE,
             ],
@@ -1759,10 +1765,13 @@ class DynamoConfigPatchVariable(ContextWrappingVariable):
         super().__init__(
             target_values=(target_values_tuple,), initial_values=None, **kwargs
         )
+        # Save the raw override rather than the resolved value so that exiting
+        # leaves a previously unset key unset.
+        entries = torch._dynamo.config._config  # type: ignore[attr-defined]
         # pyrefly: ignore [implicit-any]
         initial_values_dict = {}
         for key, _ in target_values_tuple:
-            initial_values_dict[key] = torch._dynamo.config.__getattr__(key)  # type: ignore[attr-defined]
+            initial_values_dict[key] = entries[key].user_override.get()
         self.initial_values = (tuple(initial_values_dict.items()),)
 
     def _call_func(self, tx: "InstructionTranslatorBase", values: Any) -> None:
