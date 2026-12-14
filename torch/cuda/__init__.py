@@ -1360,7 +1360,7 @@ def get_gencode_flags() -> str:
     arch_list_ = [arch.split("_") for arch in arch_list]
     return " ".join(
         [
-            f"-gencode compute=compute_{arch},code={kind}_{arch}"
+            f"-gencode arch=compute_{arch},code={kind}_{arch}"
             for (kind, arch) in arch_list_
         ]
     )
@@ -2282,6 +2282,7 @@ __all__ = [
     "MemPool",
     "LocalizedAllocator",
     "use_mem_pool",
+    "HostMemPool",
     "temperature",
     "power_draw",
     "clock_rate",

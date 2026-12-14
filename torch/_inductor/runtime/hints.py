@@ -341,6 +341,7 @@ class InductorMeta(typing.TypedDict, total=False):
     force_disable_caches: bool
     dynamic_scale_rblock: bool
     incremental_autotune: bool
+    incremental_autotune_reduction: bool
     incremental_autotune_max_dispatches: int
     max_autotune: bool
     max_autotune_pointwise: bool
@@ -373,10 +374,12 @@ class InductorMeta(typing.TypedDict, total=False):
     num_reduction: int
     autotune_hints: typing.Any
     RSPLIT_SIZE: int
+    mix_order_row_groups: int
     has_loadstore_with_contiguous_rdim: bool
     tma_min_block_sizes: dict[str, int]
     uses_tma: bool
     uses_device_tma: bool
+    tma_variant: bool
     asserts_need_real_inputs: bool
     host_tma_descriptor_args: dict[str, dict[str, typing.Any]]
     tiling_scores: typing.Any
@@ -397,6 +400,9 @@ class InductorMeta(typing.TypedDict, total=False):
     kernel_name: str
     mutated_arg_names: typing.Any
     optimize_mem: bool
+    # Triton kwargs from InductorChoices.extra_kernel_configs, read by the
+    # runtime heuristics.
+    extra_autotune_configs: list[dict[str, int]]
 
     # Injected at runtime (CachingAutotuner, reduction heuristics, combo kernels)
     warp_size: int | None

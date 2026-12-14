@@ -313,6 +313,7 @@ include_patterns = [
     'c10/util/BFloat16.h',
     'c10/util/BFloat16-inl.h',
     'c10/util/BFloat16-math.h',
+    'c10/util/FloatRounding.h',
     'c10/util/Half.h',
     'c10/util/Half-inl.h',
     'c10/util/TypeSafeSignMath.h',
@@ -329,6 +330,7 @@ include_patterns = [
     'torch/headeronly/macros/Macros.h',
     'torch/headeronly/util/BFloat16.h',
     'torch/headeronly/util/BFloat16-math.h',
+    'torch/headeronly/util/FloatRounding.h',
     'torch/headeronly/util/Half.h',
     'torch/headeronly/util/TypeSafeSignMath.h',
     'torch/headeronly/util/bit_cast.h',
@@ -745,11 +747,12 @@ command = [
     '--linter-name=ISINSTANCE_FAKE_TENSOR',
     '--error-name=isinstance(x, FakeTensor)',
     """--error-description=\
-        Do not use isinstance(x, FakeTensor) because it only matches \
-        Python FakeTensors and misses C++ FakeTensors. \
-        Use is_fake_tensor(x) for a leaf fake check. \
-        If you must match only a Python FakeTensor instance, keep isinstance \
-        and add a `# noqa: ISINSTANCE_FAKE_TENSOR` comment to the line.\
+        Do not use isinstance(x, FakeTensor). It matches C++ FakeTensors \
+        only through a slower compatibility shim that will be removed. \
+        Use is_fake_tensor(x) for a leaf fake check, or \
+        is_python_fake_tensor(x) to match only a Python FakeTensor. \
+        Where isinstance is required, as in code Dynamo traces, add a \
+        `# noqa: ISINSTANCE_FAKE_TENSOR` comment to the line.\
     """,
     '--',
     '@{{PATHSFILE}}'
@@ -1086,8 +1089,8 @@ command = [
 [[linter]]
 code = 'CODEOWNERS_GENERATED'
 include_patterns = [
-    'CODEOWNERS',
     'OWNERSHIP.yaml',
+    'scripts/codeowners/CODEOWNERS',
     '.github/label_to_label.yml',
     'tools/linter/adapters/pytorch_labels.json',
     'scripts/codeowners/generate_codeowners.py',
@@ -1279,6 +1282,23 @@ command = [
     '3.11',
     '--script',
     'tools/linter/adapters/workflow_consistency_linter.py',
+    '--',
+    '@{{PATHSFILE}}'
+]
+
+[[linter]]
+code = 'WORKFLOWDUP'
+include_patterns = [
+    '.github/workflows/*.yml',
+    '.github/workflows/*.yaml',
+]
+command = [
+    'uv',
+    'run',
+    '--python',
+    '3.11',
+    '--script',
+    'tools/linter/adapters/workflow_duplicate_jobs_linter.py',
     '--',
     '@{{PATHSFILE}}'
 ]
