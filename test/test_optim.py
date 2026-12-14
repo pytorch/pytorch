@@ -3001,6 +3001,33 @@ class TestOptimRenewed(TestCase):
             self.assertEqual(empty.shape, torch.Size([3, 0]))
             self.assertFalse(torch.equal(full, before))
 
+    @optims(optim_db, dtypes=[torch.float32])
+    def test_step_with_empty_param(self, device, dtype, optim_info):
+        # A single 0-numel parameter must not raise in step() for any
+        # optimizer. #205030 is the Adafactor instance of this class of
+        # bug: the update divided by numel() and by the grad's last two
+        # dims, which are 0 for an empty parameter.
+        optim_cls = optim_info.optim_cls
+        if optim_cls.__name__ == "LBFGS":
+            self.skipTest(
+                "LBFGS line search reduces over the flattened grad "
+                "and cannot run on a 0-numel parameter"
+            )
+        optim_inputs = optim_info.optim_inputs_func(device=device)
+        kwargs = optim_inputs[0].kwargs if optim_inputs else {}
+        param = Parameter(torch.empty((0, 3), device=device, dtype=dtype))
+        if optim_cls.__name__ == "SparseAdam":
+            # SparseAdam requires sparse gradients by design.
+            param.grad = torch.empty((0, 3), device=device, dtype=dtype).to_sparse()
+        else:
+            param.grad = torch.empty((0, 3), device=device, dtype=dtype)
+        optimizer = optim_cls([param], **kwargs)
+        if optim_info.step_requires_closure:
+            loss = torch.tensor(3.0, device=device, dtype=dtype)
+            self.assertEqual(optimizer.step(lambda: loss), loss)
+        else:
+            optimizer.step()
+
 
 class TestOptimizerLoadStateDictContext(TestCase):
     hw_classification = HardwareClassification.GENERIC
