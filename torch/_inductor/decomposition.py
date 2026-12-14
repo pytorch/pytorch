@@ -644,6 +644,9 @@ def addmm(
     # to the tuned_addmm lowering.
     if out_dtype is not None:
         return NotImplemented
+    # The pointwise rewrites form the matrix product before applying alpha.
+    if statically_known_true(alpha == 0):
+        return NotImplemented
 
     def add_input(out: torch.Tensor) -> torch.Tensor:
         # Unconditional: `if alpha != 1` would guard on an unbacked alpha.
@@ -820,7 +823,6 @@ def angle(x: torch.Tensor) -> torch.Tensor:
 def add(
     x: torch.Tensor,
     y: torch.Tensor,
-    *,
     alpha: torch.types.Number | None = None,
 ) -> torch.Tensor:
     # Require both x and y to be complex tensors.

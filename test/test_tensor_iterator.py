@@ -19,16 +19,53 @@ from torch.testing._internal.common_device_type import (
 )
 from torch.testing._internal.common_utils import (
     HardwareClassification,
+    instantiate_parametrized_tests,
     parametrize,
     run_tests,
     TestCase,
 )
 
 
+@instantiate_parametrized_tests
 class TestTensorIteratorBuild(TestCase):
     """Build-pipeline tests that don't depend on a particular device type."""
 
     hw_classification = HardwareClassification.GENERIC
+
+    @parametrize(
+        "shape,strides",
+        (((2**31 + 17,), (1,)), ((2**31 + 17,), (0,)), ((3, 7), (2**31 + 16, 2))),
+    )
+    def test_32bit_subiterators(
+        self, shape: tuple[int, ...], strides: tuple[int, ...]
+    ) -> None:
+        value = torch.empty_strided(shape, strides, dtype=torch.uint8, device="meta")
+        out = torch.empty(shape, dtype=value.dtype, device="meta")
+        iterator = TensorIterator(outputs=[out], const_inputs=[value])
+        original_shape = tuple(iterator.shape)
+        self.assertFalse(iterator.can_use_32bit_indexing)
+        chunks = iterator.with_32bit_indexing()
+        self.assertGreater(len(chunks), 1)
+        self.assertEqual(sum(chunk.numel for chunk in chunks), out.numel())
+        end = 0
+        for chunk in chunks:
+            self.assertTrue(chunk.can_use_32bit_indexing)
+            self.assertEqual(chunk.operand_view(0).numel(), chunk.numel)
+            self.assertEqual(
+                chunk.operand_view(0).storage_offset(), chunk.data_offset(0)
+            )
+            self.assertEqual(chunk.data_offset(0), end)
+            end += chunk.numel
+            if len(shape) == 1:
+                self.assertEqual(
+                    chunk.data_offset(1), chunk.data_offset(0) * strides[0]
+                )
+            else:
+                self.assertEqual(
+                    chunk.data_offset(1), chunk.data_offset(0) // shape[1] * strides[0]
+                )
+        self.assertEqual(tuple(iterator.shape), original_shape)
+        self.assertEqual(iterator.data_offset(0), 0)
 
     def test_lifetime_owns_operands(self):
         # Core claim: the iterator wraps operands with the *owning*

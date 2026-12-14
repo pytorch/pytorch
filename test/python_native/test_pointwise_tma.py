@@ -169,14 +169,30 @@ class TestPointwiseTma(TestCase):
 
     @onlyCUDA
     @skipIfNoCuteDSL
-    def test_registered_padded_input_values(self, device: str) -> None:
+    @dtypes(torch.float32, torch.bfloat16)
+    @parametrize(
+        "shape,eligible",
+        (
+            ((64, 96), True),
+            ((64, 128), False),
+            ((1024, 1024), True),
+            ((4096, 4096), True),
+        ),
+    )
+    def test_registered_padded_input_values(
+        self, device: str, dtype: torch.dtype, shape: tuple[int, int], eligible: bool
+    ) -> None:
         from torch._native import cutedsl_utils as cu
+        from torch._native.ops.pointwise import kernel
 
         if cu.check_native_jit_disabled() or not cu._version_is_ok():
             self.skipTest("registered TMA tests require supported CuTeDSL JIT")
-        rows, cols, x_pitch, y_pitch = 4096, 4096, 4128, 4160
-        x = torch.randn(rows, x_pitch, device=device)[:, :cols]
-        y = torch.randn(rows, y_pitch, device=device)[:, :cols]
+        rows, cols = shape
+        x = torch.randn(rows, cols + 32, device=device, dtype=dtype)[:, :cols]
+        y = torch.randn(rows, cols + 64, device=device, dtype=dtype)[:, :cols]
+        self.assertEqual(
+            kernel.tma_eligible([x, y], shape, dtype) is not None, eligible
+        )
         with torch.backends.python_native.cutedsl.disabled():
             expected = x + y
         actual = x + y

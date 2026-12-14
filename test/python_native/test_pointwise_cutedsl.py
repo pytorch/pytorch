@@ -14,7 +14,7 @@ import re
 import unittest
 
 import torch
-from torch._native.cutedsl.config import POINTWISE_ARCH_MAJORS
+from torch._native.cutedsl.config import POINTWISE_OVERRIDE_CAPABILITIES
 from torch.testing._internal.common_cuda import TEST_CUDA
 from torch.testing._internal.common_device_type import instantiate_device_type_tests
 from torch.testing._internal.common_utils import (
@@ -171,7 +171,7 @@ class TestCuTeDSLPointwise(TestCase):
             self.skipTest("registered pointwise tests require supported CuTeDSL JIT")
         if torch.version.hip is not None:
             self.skipTest("pointwise overrides require CUDA")
-        if torch.cuda.get_device_capability()[0] not in POINTWISE_ARCH_MAJORS:
+        if torch.cuda.get_device_capability() not in POINTWISE_OVERRIDE_CAPABILITIES:
             self.skipTest("pointwise overrides require a supported architecture")
 
     def _check_transpose_shell_error(self, device: str, dtype: torch.dtype) -> None:

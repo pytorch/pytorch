@@ -7,11 +7,13 @@ from typing import TYPE_CHECKING
 import torch
 
 from ... import cutedsl_utils as cu
-from ...cutedsl.config import POINTWISE_ARCH_MAJORS as _ARCH_MAJORS
+from ...cutedsl.config import (
+    POINTWISE_ARCH_MAJORS as _ARCH_MAJORS,
+    POINTWISE_OVERRIDE_CAPABILITIES as _CAPABILITIES,
+)
 from ...utils import capability as cap
 from ...utils.lazy import LazyModule
 from ...utils.scalar import f32
-from ...utils.tensor import can_use_32bit_indexing
 
 
 if TYPE_CHECKING:
@@ -24,20 +26,14 @@ _DTYPES = (torch.float32,)
 
 
 def _serveable(self: torch.Tensor, generator: torch.Generator | None) -> bool:
-    # Explicit generators use ATen.
     return (
-        generator is None
-        and isinstance(self, torch.Tensor)
+        isinstance(self, torch.Tensor)
+        and (generator is None or generator.device.type == "cuda")
         and self.dtype in _DTYPES
-        and self.is_contiguous()
-        and self.numel() > 0
-        and can_use_32bit_indexing(self)
-        and 1 + (self.numel() - 1) * self.element_size() <= 2**31 - 1
-        and not self.is_neg()
-        and not self.is_conj()
+        and self.layout is torch.strided
+        and not self._is_zerotensor()
         and not cap.is_traced(self)
-        and cap.device_ok(self, _ARCH_MAJORS)
-        and cap.on_current_device(self)
+        and cap.device_ok(self, _ARCH_MAJORS, capabilities=_CAPABILITIES)
     )
 
 
@@ -63,7 +59,7 @@ def _uniform_impl(
 ) -> torch.Tensor:
     # Map a rounded upper endpoint back to from_, matching ATen.
     from_, to = f32(from_), f32(to)
-    return CK.fill_random(self, "uniform", to - from_, from_, to)
+    return CK.fill_random(self, "uniform", to - from_, from_, to, generator=generator)
 
 
 def _normal_cond(
@@ -85,7 +81,7 @@ def _normal_impl(
     *,
     generator: torch.Generator | None = None,
 ) -> torch.Tensor:
-    return CK.fill_random(self, "normal", float(std), float(mean))
+    return CK.fill_random(self, "normal", f32(std), f32(mean), generator=generator)
 
 
 def register_rng_overrides() -> None:
