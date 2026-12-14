@@ -11,10 +11,11 @@ import io
 import json
 import re
 import sys
+import tempfile
 import time
 import unittest
 import urllib.parse
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
 
@@ -2371,6 +2372,25 @@ class TestWorkflowWiring(unittest.TestCase):
         ):
             self.assertIn(line, step)
 
+    def test_publish_keeps_and_fetches_a_held_back_review_by_one_name(self):
+        publish = WORKFLOW.read_text().split("\n  publish:\n", 1)[1]
+        steps = {
+            name: publish.split(f"- name: {name}", 1)[1].split("\n      - name:", 1)[0]
+            for name in (
+                "Fetch the review an earlier run held back",
+                "Post the automated review on the PR",
+                "Keep the review held back for a re-run",
+            )
+        }
+        fetch, post, keep = steps.values()
+        name, file = post_review.WITHHELD_ARTIFACT, post_review.WITHHELD_FILE
+        self.assertIn(f"--name {name} --dir withheld", fetch)
+        self.assertIn(f"WITHHELD_FILE: withheld/{file}", post)
+        self.assertIn(f"name: {name}\n", keep)
+        self.assertIn(f"path: {file}\n", keep)
+        self.assertLess(publish.index(fetch), publish.index(post))
+        self.assertLess(publish.index(post), publish.index(keep))
+
 
 # The review read the conversation at FETCHED; BEFORE and AFTER are either side.
 FETCHED = "2026-11-24T20:45:00.000"
@@ -2702,6 +2722,7 @@ class TestActivityDuringTheReviewAsksForAFreshOne(unittest.TestCase):
             "CONVERSATION_FETCHED_AT": FETCHED,
             "REVIEW_LABEL": "x",
             "DONE_LABEL": "y",
+            "WITHHELD_FILE": "w/withheld.json",
         }
         with (
             mock.patch.dict("os.environ", env, clear=True),
@@ -2712,8 +2733,120 @@ class TestActivityDuringTheReviewAsksForAFreshOne(unittest.TestCase):
             post_review.main()
         self.assertEqual(
             run_.call_args.kwargs,
-            {"fetched_at": FETCHED, "review_label": "x", "done_label": "y"},
+            {
+                "fetched_at": FETCHED,
+                "review_label": "x",
+                "done_label": "y",
+                "withheld_out": Path("withheld.json"),
+                "withheld_in": Path("w/withheld.json"),
+            },
         )
+
+
+def run_row(status="succeeded", summary="One bug."):
+    return {**row(status=status, summary=summary), "review_run_id": 99}
+
+
+def open_request(when="2026-11-24T20:30:00Z"):
+    link = "https://github.com/o/r/actions/runs/99"
+    body = post_review.rerun_body(SHA, ["the PR author commented"], link)
+    return {"user": {"login": AUTHOR}, "created_at": when, "body": body}
+
+
+class TestAReRunWithNoReviewPostsTheHeldBackOne(unittest.TestCase):
+    """A run that asks for a re-run keeps its review; the re-run posts that
+    review if it ends without one of its own (model_error, ...)."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.file = Path(tmp.name) / post_review.WITHHELD_FILE
+        self.earlier = {**old_review(5), "submitted_at": "2026-11-24T20:00:00Z"}
+
+    def rerun(self, row, gh=None):
+        gh = gh or LateFake(issue_comments=[open_request()], reviews=[self.earlier])
+        run(gh, row, 1, SHA, "no automated review", AUTHOR, withheld_in=self.file)
+        return gh
+
+    def test_the_request_names_the_run_and_the_review_is_kept(self):
+        gh = LateFake(issue_comments=[said(PR_AUTHOR, AFTER)])
+        run(
+            gh,
+            run_row(),
+            1,
+            SHA,
+            "x",
+            AUTHOR,
+            fetched_at=FETCHED,
+            withheld_out=self.file,
+        )
+        self.assertEqual(gh.posted(), [])
+        [body] = gh.asked()
+        self.assertIn("(https://github.com/o/r/actions/runs/99)", body)
+        _, review = post_review.held_back(self.file, 1, SHA)
+        self.assertEqual(review[1], "One bug.")
+
+    def test_a_rerun_that_failed_posts_the_held_back_review(self):
+        post_review.hold_back(self.file, 1, SHA, run_row())
+        [posted] = self.rerun(row(status="model_error")).posted()
+        self.assertIn(post_review.HELD_BACK, posted["body"])
+        self.assertIn("One bug.", posted["body"])
+        self.assertIn("runs%2F99", posted["body"])  # the report link names it
+
+    def test_a_rerun_with_its_own_review_posts_that(self):
+        post_review.hold_back(self.file, 1, SHA, run_row())
+        [posted] = self.rerun(row(summary="Fresh.")).posted()
+        self.assertIn("Fresh.", posted["body"])
+        self.assertNotIn(post_review.HELD_BACK, posted["body"])
+
+    def test_a_review_held_back_for_another_pr_or_commit_is_not_posted(self):
+        for pr, sha in ((2, SHA), (1, "b" * 40)):
+            with self.subTest(pr=pr, sha=sha):
+                post_review.hold_back(self.file, pr, sha, run_row())
+                self.assertEqual(self.rerun(row(status="model_error")).posted(), [])
+
+    def test_a_held_back_row_is_checked_like_any_other(self):
+        post_review.hold_back(self.file, 1, SHA, run_row(status="model_error"))
+        self.assertEqual(self.rerun(row(status="model_error")).posted(), [])
+        self.file.write_text("not json")
+        self.assertEqual(self.rerun(row(status="model_error")).posted(), [])
+
+    def test_withheld_run_names_the_run_only_for_a_rerun_with_no_review(self):
+        failed = row(status="model_error")
+        answered = {**old_review(6), "submitted_at": "2026-11-24T20:40:00Z"}
+        for case, review_row, reviews, head, expected in (
+            ("re-run failed", failed, [self.earlier], SHA, "99"),
+            ("re-run reviewed", row(), [self.earlier], SHA, ""),
+            ("request answered", failed, [self.earlier, answered], SHA, ""),
+            ("head moved", failed, [self.earlier], "b" * 40, ""),
+        ):
+            with self.subTest(case):
+                gh = LateFake(
+                    issue_comments=[open_request()], reviews=reviews, head=head
+                )
+                found = post_review.withheld_run(gh, review_row, 1, SHA, AUTHOR)
+                self.assertEqual(found, expected)
+
+    def test_main_prints_the_run_and_never_fails(self):
+        env = {"GH_TOKEN": "t", "REPO": "o/r", "PR_NUMBER": "1", "REVIEWED_SHA": SHA}
+        argv = ["p", "--withheld-run", __file__]
+        for found, side_effect in (("99", None), ("", GitHubError(500, "boom"))):
+            with (
+                self.subTest(found=found),
+                mock.patch.dict("os.environ", env, clear=True),
+                mock.patch.object(sys, "argv", argv),
+                mock.patch.object(post_review.Path, "read_text", return_value="{}"),
+                mock.patch.object(
+                    post_review,
+                    "withheld_run",
+                    return_value=found,
+                    side_effect=side_effect,
+                ),
+                redirect_stdout(io.StringIO()) as out,
+                redirect_stderr(io.StringIO()),
+            ):
+                self.assertEqual(post_review.main(), 0)
+            self.assertEqual(out.getvalue().strip(), found)
 
 
 APP = "pytorch-pr-review[bot]"

@@ -52,7 +52,9 @@ Invariants:
   fixed text with no model output, and pytorch-bot starts a fresh review. Only
   once in a row: a run that follows such a request posts. Only on a PR
   pytorch-bot will re-run (REVIEW_LABEL, not DONE_LABEL); elsewhere, and on any
-  error while checking, the review is posted as before.
+  error while checking, the review is posted as before. The held-back review
+  is kept as an artifact of its run, which the request links; a re-run that
+  ends without a review of its own posts it instead, saying so.
 - A too-large notice is a COMMENT. It hides earlier reviews like any other but
   dismisses no change request, and is not posted again while the newest
   visible review is that same notice, unmarked or marked in progress (a marked
@@ -1414,7 +1416,8 @@ RERUN_TAG = "<!-- hardened-pr-review-rerun -->"
 # time.
 _COMMAND_LINE = re.compile(
     r"[ \t]*@pytorch(?:merge)?bot[ \t]+"
-    r"(?:merge|revert|rebase|label|drci|review|cherry-pick|help)(?=[ \t]|$)",
+    r"(?:merge|revert|rebase|label|drci|review|triage|cherry-pick|help)"
+    r"(?=[ \t]|$)",
     re.IGNORECASE,
 )
 # Findings whose thumbs-downs are read back, newest first; one call each.
@@ -1494,7 +1497,7 @@ def late_activity(gh: GitHub, pr: int, author: str, fetched_at: str) -> list[str
 
     def note(obj: dict, what: str, says: bool = True) -> None:
         login = human_login(obj)
-        if not login or login == author or login in AUTHORS:
+        if not login or login == author:
             return
         who = role(login) if says else None
         if who and f"{who} {what}" not in seen:
@@ -1542,32 +1545,40 @@ def late_activity(gh: GitHub, pr: int, author: str, fetched_at: str) -> list[str
     return seen
 
 
-def rerun_requested(gh: GitHub, pr: int, author: str) -> bool:
-    """Whether this workflow asked for a re-run after its latest review, which
-    makes this run that re-run: it posts whatever it found."""
+def open_request(gh: GitHub, pr: int, author: str) -> dict | None:
+    """This workflow's newest re-run request, if it came after its latest
+    review: then this run is that re-run and posts whatever it found."""
     asked = [
-        _when(c.get("created_at"))
+        (when, c)
         for c in gh.paged(f"/repos/{gh.repo}/issues/{pr}/comments")
-        if _posted_by_us(c, author) and (c.get("body") or "").startswith(RERUN_TAG)
+        if _posted_by_us(c, author)
+        and (c.get("body") or "").startswith(RERUN_TAG)
+        and (when := _when(c.get("created_at"))) is not None
     ]
-    asked = [a for a in asked if a is not None]
     if not asked:
-        return False
+        return None
+    when, newest = max(asked, key=lambda a: a[0])
     posted = [
         _when(r.get("submitted_at"))
         for r in gh.paged(f"/repos/{gh.repo}/pulls/{pr}/reviews")
         if is_ours(r, author)
     ]
     posted = [p for p in posted if p is not None]
-    return not posted or max(asked) > max(posted)
+    return newest if not posted or when > max(posted) else None
 
 
-def rerun_body(sha: str, activity: list[str]) -> str:
+def rerun_requested(gh: GitHub, pr: int, author: str) -> bool:
+    return open_request(gh, pr, author) is not None
+
+
+def rerun_body(sha: str, activity: list[str], run_link: str = "") -> str:
     """The request: written here, never from model output, and the one place
-    this script writes a live pytorch-bot command."""
+    this script writes a live pytorch-bot command. `run_link` names the run
+    that held its review back, where the re-run finds it (`withheld_run`)."""
+    review = f"[automated review]({run_link})" if run_link else "automated review"
     return (
         f"{RERUN_TAG}\n@pytorchbot review\n\n"
-        f"The automated review of {sha[:12]} was not posted: "
+        f"The {review} of {sha[:12]} was not posted: "
         f"{'; '.join(activity)} after it read the conversation. "
         "A new review of the updated conversation has been requested."
     )
@@ -1581,13 +1592,16 @@ def ask_for_rerun(
     fetched_at: str,
     review_label: str,
     done_label: str,
+    run_link: str = "",
 ) -> bool:
     """Ask pytorch-bot to review again instead of posting, when the PR author
     or a maintainer spoke after the conversation was read. True if asked.
 
     pytorch-bot re-runs only a PR labeled `review_label` and not `done_label`
     (the opt-out was checked before this), so any other PR gets the review as
-    before rather than none. So does any failure here."""
+    before rather than none. So does any failure here. If pytorch-bot does not
+    start the re-run, the PR keeps its previous review until the next push or
+    request; a re-run that ends without a review posts this one instead."""
     if not fetched_at:
         return False
     try:
@@ -1600,13 +1614,68 @@ def ask_for_rerun(
         gh.request(
             "POST",
             f"/repos/{gh.repo}/issues/{pr}/comments",
-            {"body": rerun_body(sha, activity)},
+            {"body": rerun_body(sha, activity, run_link)},
         )
     except GitHubError as exc:
         warn(f"could not check for activity during the review; posting it: {exc}")
         return False
     print(f"asked for a re-review: {'; '.join(activity)}")
     return True
+
+
+# The artifact a run that asked for a re-run keeps its review in, and the file
+# in it. The re-run posts that review if it ends without one of its own.
+WITHHELD_ARTIFACT = "hardened-pr-review-withheld"
+WITHHELD_FILE = "withheld.json"
+# The row fields `load_review` and `run_url` read.
+_WITHHELD_KEYS = (
+    "status",
+    "verdict",
+    "summary",
+    "extra",
+    "review_run_id",
+    "review_run_attempt",
+)
+HELD_BACK = (
+    "This review was held back because the conversation changed while it ran. "
+    "The re-review requested then ended without a review, so this one is "
+    "posted and may not reflect the latest comments."
+)
+_RUN_ID = re.compile(r"/actions/runs/(\d+)")
+
+
+def hold_back(path: Path, pr: int, sha: str, row: dict) -> None:
+    keep = {k: row[k] for k in _WITHHELD_KEYS if k in row}
+    path.write_text(json.dumps({"pr": pr, "sha": sha, "row": keep}))
+
+
+def held_back(path: Path | None, pr: int, sha: str):
+    """The (row, review) an earlier run held back for this commit, or None.
+    The request comment naming that run can be edited by a maintainer, so the
+    file must be for this PR and commit, and is checked like any row."""
+    if path is None or not path.is_file():
+        return None
+    try:
+        saved = json.loads(path.read_text())
+    except ValueError:
+        return None
+    if not isinstance(saved, dict) or (saved.get("pr"), saved.get("sha")) != (pr, sha):
+        return None
+    row = saved.get("row")
+    review = load_review(row) if isinstance(row, dict) else None
+    return (row, review) if review else None
+
+
+def withheld_run(gh: GitHub, row: dict, pr: int, sha: str, author: str) -> str:
+    """The run whose review this run should post if it has none of its own:
+    the run named by the re-run request this run answers. "" otherwise."""
+    if load_review(row) is not None or row.get("status") == "skipped_too_large":
+        return ""
+    if head_sha(gh, pr) != sha:
+        return ""
+    request = open_request(gh, pr, author)
+    m = _RUN_ID.search((request or {}).get("body") or "")
+    return m.group(1) if m else ""
 
 
 def run(
@@ -1620,7 +1689,11 @@ def run(
     fetched_at: str = "",
     review_label: str = "in progress",
     done_label: str = "ready for review",
+    withheld_out: Path | None = None,
+    withheld_in: Path | None = None,
 ) -> int:
+    """Post the review in `row`. A review held back for a re-run is written
+    to `withheld_out`; with none in `row`, the one in `withheld_in` is posted."""
     if row.get("status") == "skipped_too_large":
         return decline(gh, pr, sha, author, opt_out, limits)
     review = load_review(row)
@@ -1633,16 +1706,22 @@ def run(
         print(f"PR carries '{opt_out}'; not posting")
         return 0
     if review is None:
-        print(f"status={row.get('status')}; no review to post")
-        return 0
-    if ask_for_rerun(gh, pr, sha, author, fetched_at, review_label, done_label):
+        held = held_back(withheld_in, pr, sha)
+        if held is None:
+            print(f"status={row.get('status')}; no review to post")
+            return 0
+        print(f"status={row.get('status')}; posting the review held back earlier")
+        row, (verdict, summary, findings) = held
+        review = verdict, f"{HELD_BACK}\n\n{summary}", findings
+    link = run_url(gh.repo, row)
+    if ask_for_rerun(gh, pr, sha, author, fetched_at, review_label, done_label, link):
+        if withheld_out is not None and link:
+            hold_back(withheld_out, pr, sha, row)
         return 0
     verdict, summary, findings = review
     clean = verdict == "ready_for_human_review"
     try:
-        new_id = publish(
-            gh, pr, sha, author, verdict, summary, findings, run_url(gh.repo, row)
-        )
+        new_id = publish(gh, pr, sha, author, verdict, summary, findings, link)
     except GitHubError as exc:
         if not clean:
             raise
@@ -1798,6 +1877,11 @@ def main() -> int:
     mode = ap.add_mutually_exclusive_group(required=True)
     mode.add_argument("--row-file", help="terminal.json from emit_row.py")
     mode.add_argument(
+        "--withheld-run",
+        metavar="ROW_FILE",
+        help="print the run whose held-back review to post if ROW_FILE has none",
+    )
+    mode.add_argument(
         "--mark-pending",
         action="store_true",
         help="mark the newest automated review in progress for RUN_ID",
@@ -1855,10 +1939,23 @@ def main() -> int:
             else:
                 restore_pending(gh, pr, author, run_id)
             return 0
-        row = json.loads(Path(args.row_file).read_text())
+        row = json.loads(Path(args.row_file or args.withheld_run).read_text())
+        row = row if isinstance(row, dict) else {}
+        if args.withheld_run:
+            print(
+                withheld_run(
+                    gh,
+                    row,
+                    int(os.environ["PR_NUMBER"]),
+                    os.environ["REVIEWED_SHA"],
+                    os.environ.get("REVIEW_AUTHOR", DEFAULT_AUTHOR),
+                )
+            )
+            return 0
+        withheld_in = os.environ.get("WITHHELD_FILE")
         return run(
             gh,
-            row if isinstance(row, dict) else {},
+            row,
             int(os.environ["PR_NUMBER"]),
             os.environ["REVIEWED_SHA"],
             os.environ.get("OPT_OUT_LABEL", "no automated review"),
@@ -1867,8 +1964,14 @@ def main() -> int:
             fetched_at=os.environ.get("CONVERSATION_FETCHED_AT", ""),
             review_label=os.environ.get("REVIEW_LABEL", "in progress"),
             done_label=os.environ.get("DONE_LABEL", "ready for review"),
+            withheld_out=Path(WITHHELD_FILE),
+            withheld_in=Path(withheld_in) if withheld_in else None,
         )
     except Exception as exc:  # noqa: BLE001 - an API failure never fails the job
+        if args.withheld_run:
+            # stderr: the workflow reads stdout as the run id.
+            print(f"::warning::no held-back review: {exc!r}", file=sys.stderr)
+            return 0
         if args.row_file or args.too_large:
             what = "posted"
         elif args.mark_pending:
