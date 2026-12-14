@@ -226,6 +226,10 @@ class TORCH_API PyTorchStreamReader final {
   size_t additional_reader_size_threshold_;
 };
 
+namespace detail {
+struct PythonArchiveWriter;
+}
+
 class TORCH_API PyTorchStreamWriter final {
  public:
   explicit PyTorchStreamWriter(
@@ -263,6 +267,12 @@ class TORCH_API PyTorchStreamWriter final {
   ~PyTorchStreamWriter();
 
  private:
+  friend struct detail::PythonArchiveWriter;
+  PyTorchStreamWriter(
+      const std::string& file_name,
+      const std::function<std::ofstream()>& open_stream,
+      bool compute_crc32,
+      uint64_t alignment);
   void setup(const std::string& file_name);
   void throwIfWriterFuncError();
   void valid(const char* what, const char* info = "");

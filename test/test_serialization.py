@@ -1172,33 +1172,86 @@ class TestSerialization(TestCase, SerializationMixin):
                 del reader
 
     @unittest.skipIf(not IS_FILESYSTEM_UTF8_ENCODING, "requires UTF-8 filesystem encoding")
-    @parametrize("nested", [False, True])
-    @parametrize("file_format", ["zip", "flatbuffer"])
-    def test_cpp_file_writer_non_ascii_path(self, nested, file_format):
-        with TemporaryDirectoryName() as dname:
-            if nested:
-                dname = os.path.join(dname, "\u76ee\u5f55", "\u30e2\u30c7\u30eb")
-                os.makedirs(dname)
+    def test_cpp_file_writer_non_ascii_path(self):
+        payload = b"non-ascii path"
+        with TemporaryDirectoryName(suffix="\u76ee\u5f55") as dname:
+            filename = os.path.join(dname, "\u6a21\u578b_\U0001f600.pt")
+            writer = torch._C.PyTorchFileWriter(filename)
+            self.assertEqual(writer.archive_name(), "\u6a21\u578b_\U0001f600")
+            writer.write_record("data.pkl", payload, len(payload))
+            writer.write_end_of_file()
+            with zipfile.ZipFile(filename) as archive:
+                record = next(name for name in archive.namelist() if name.endswith("/data.pkl"))
+                self.assertEqual(archive.read(record), payload)
+
+    @unittest.skipIf(not IS_FILESYSTEM_UTF8_ENCODING, "requires UTF-8 filesystem encoding")
+    @parametrize("file_format", ["zip", "flatbuffer", "mobile"])
+    def test_jit_non_ascii_path(self, file_format):
+        from torch.jit._script import script_method
+        from torch.jit._serialization import load
+
+        class Model(torch.jit.ScriptModule):
+            @script_method
+            def forward(self, x: int) -> int:
+                return x + 1
+
+        module = Model()
+        with TemporaryDirectoryName(suffix="\u76ee\u5f55") as dname:
             filename = os.path.join(dname, "\u6a21\u578b_\U0001f600.pt")
             if file_format == "zip":
-                payload = b"non-ascii path"
+                module.save(filename)
+            elif file_format == "mobile":
+                module._c._save_for_mobile(filename, _use_flatbuffer=True)
+            else:
+                torch.jit.save_jit_module_to_flatbuffer(module, filename)
+
+            self.assertTrue(os.path.isfile(filename))
+            expected = "zipfile" if file_format == "zip" else "flatbuffer"
+            self.assertEqual(torch._C._get_file_format(filename), expected)
+            with self.assertWarnsRegex(FutureWarning, "torch.jit.load"):
+                loaded = load(filename)
+            self.assertEqual(loaded(1), 2)
+            if file_format != "zip":
+                self.assertEqual(torch.jit.jit_module_from_flatbuffer(filename)(1), 2)
+            if file_format == "mobile":
+                mobile = torch._C._load_mobile_module_from_file(filename)
+                output = os.path.join(dname, "mobile.pt")
+                torch._C._save_mobile_module(mobile, output, {})
+                lite = torch._C._load_for_lite_interpreter(output, None)
+                self.assertEqual(lite.forward((1,)), 2)
+
+    @unittest.skipUnless(IS_WINDOWS, "Windows wide paths")
+    def test_non_ascii_path_errors(self):
+        with TemporaryDirectoryName(suffix="\u76ee\u5f55") as dname:
+            filename = os.path.join(dname, ".pt")
+            self.assertEqual(torch._C._get_file_format(filename), "invalid")
+            with open(filename, "wb") as f:
+                f.write(b"original")
+            with self.assertRaisesRegex(RuntimeError, "invalid file name"):
+                torch._C.PyTorchFileWriter(filename)
+            with open(filename, "rb") as f:
+                self.assertEqual(f.read(), b"original")
+
+    @unittest.skipUnless(IS_WINDOWS, "Windows ANSI code page")
+    def test_cpp_file_non_ascii_path_bytes(self):
+        # The same bytes can name two different files in UTF-8 and the ACP.
+        raw_name = b"model_\xc3\xa9.pt"
+        legacy = raw_name.decode("mbcs", errors="replace")
+        unicode_name = raw_name.decode("utf-8")
+        if legacy == unicode_name or legacy.encode("mbcs", errors="replace") != raw_name:
+            self.skipTest("requires distinct, round-trippable ACP and UTF-8 names")
+        with TemporaryDirectoryName() as dname:
+            if dname.encode("mbcs", errors="replace").decode("mbcs") != dname:
+                self.skipTest("temporary directory is not representable in the ACP")
+            raw_path = os.path.join(dname.encode("mbcs"), raw_name)
+            unicode_path = os.path.join(dname, unicode_name)
+            for filename, payload in ((unicode_path, b"unicode"), (raw_path, b"legacy")):
                 writer = torch._C.PyTorchFileWriter(filename)
                 writer.write_record("data.pkl", payload, len(payload))
                 writer.write_end_of_file()
-                with zipfile.ZipFile(filename) as archive:
-                    record = next(name for name in archive.namelist() if name.endswith("/data.pkl"))
-                    self.assertEqual(archive.read(record), payload)
-            else:
-                class Module(torch.jit.ScriptModule):
-                    def __init__(self):
-                        super().__init__()
-                        self.define("def forward(self, x: int) -> int:\n    return x + 1\n")
-
-                module = Module()
-                module._c._save_for_mobile(filename, _use_flatbuffer=True)
-                with open(filename, "rb") as f:
-                    loaded = torch.jit.jit_module_from_flatbuffer(f)
-                self.assertEqual(loaded(1), 2)
+            self.assertCountEqual(os.listdir(dname), [legacy, unicode_name])
+            self.assertEqual(torch._C.PyTorchFileReader(raw_path).get_record("data.pkl"), b"legacy")
+            self.assertEqual(torch._C.PyTorchFileReader(unicode_path).get_record("data.pkl"), b"unicode")
 
     @parametrize('weights_only', (True, False))
     def test_serialization_rejects_torchscript_archives(self, weights_only):

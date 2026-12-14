@@ -82,6 +82,7 @@
 #include <torch/csrc/jit/python/python_tracer.h>
 #include <torch/csrc/jit/python/python_tree_views.h>
 #include <torch/csrc/jit/python/script_init.h>
+#include <torch/csrc/jit/python/serialization.h>
 #include <torch/csrc/jit/python/utf8_decoding_ignore.h>
 #include <torch/csrc/jit/runtime/argument_spec.h>
 #include <torch/csrc/jit/runtime/autodiff.h>
@@ -1289,7 +1290,7 @@ void initJITBindings(PyObject* module) {
 
   py::class_<PyTorchStreamWriter>(m, "PyTorchFileWriter")
       .def(
-          py::init<std::string, bool, uint64_t>(),
+          py::init(&caffe2::serialize::detail::PythonArchiveWriter::create),
           py::arg("file_name"),
           py::arg("compute_crc32") = true,
           py::arg("storage_alignment") = 64)
@@ -1477,7 +1478,22 @@ void initJITBindings(PyObject* module) {
 
   py::class_<PyTorchStreamReader, std::shared_ptr<PyTorchStreamReader>>(
       m, "PyTorchFileReader")
-      .def(py::init<std::string>())
+      .def(py::init([](const python::Filename& name) {
+#ifdef _WIN32
+        if (python::needsWidePath(name)) {
+          // The stream adapter borrows its stream for the reader's lifetime.
+          struct Archive {
+            std::ifstream stream;
+            PyTorchStreamReader reader{&stream};
+          };
+          auto archive = std::make_shared<Archive>(python::openInput(name));
+          return std::shared_ptr<PyTorchStreamReader>(
+              archive, &archive->reader);
+        }
+#endif
+        return std::make_shared<PyTorchStreamReader>(
+            python::filenameBytes(name));
+      }))
       .def(py::init([](const py::object& buffer) {
         auto adapter = std::make_unique<BufferAdapter>(buffer);
         return std::make_shared<PyTorchStreamReader>(std::move(adapter));
