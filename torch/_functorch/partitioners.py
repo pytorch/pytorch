@@ -176,7 +176,7 @@ class MinCutOptions:
 
 
 def must_recompute(node: fx.Node) -> bool:
-    return node.meta.get("recompute", None) in [
+    return node.op != "placeholder" and node.meta.get("recompute", None) in [
         CheckpointPolicy.MUST_RECOMPUTE,
         CheckpointPolicy.PREFER_RECOMPUTE,
     ]
@@ -2164,23 +2164,28 @@ def functionalize_rng_ops(
         if not isinstance(candidates, tuple):
             candidates = (candidates,)
 
-        for candidate in candidates:
-            if isinstance(candidate, torch.Tensor):
-                if supports_graphsafe_rng(candidate.device):
-                    return candidate.device
+        tensor_devices = [c.device for c in candidates if isinstance(c, torch.Tensor)]
+        for device in tensor_devices:
+            if supports_graphsafe_rng(device):
+                return device
 
-        return torch.device("cpu")
+        return tensor_devices[0] if tensor_devices else torch.device("cpu")
 
     def get_sample_rng_state(device: torch.device | None) -> torch.Tensor:
-        from torch._guards import detect_fake_mode, require_python_fake_mode
+        from torch._guards import detect_fake_mode
 
-        fake_mode = require_python_fake_mode(detect_fake_mode())
+        fake_mode = detect_fake_mode()
         if fake_mode is None:
             raise AssertionError("fake_mode must not be None")
+        # Sample the RNG state of the op's own device, as run_and_save_rng_state
+        # returns it; its size differs per device. The size is fixed, so keep it
+        # static: a symbolic size could alias an input dim.
         with fake_mode:
-            if device is not None and supports_graphsafe_rng(device):
-                return fake_mode.from_tensor(get_device_rng_state(device))
-            return fake_mode.from_tensor(torch.get_rng_state())
+            if device is None:
+                rng_state = torch.get_rng_state()
+            else:
+                rng_state = get_device_rng_state(device)
+            return fake_mode.from_tensor(rng_state, static_shapes=True)
 
     # Step 1 - Construct a mapping of rng node between the fwd and its counterpart in bwd.
     joint_graph_rng_ops = get_rng_ops(joint_module)
@@ -2220,8 +2225,8 @@ def functionalize_rng_ops(
     devices = OrderedSet(
         get_device(node_pair["fwd"]) for node_pair in recomputable_rng_ops_map.values()
     )
-    # pyrefly: ignore [unbound-name]
-    devices.discard(torch.device("cpu"))
+    # Devices without graphsafe RNG, cpu included, don't count towards the check below.
+    devices = OrderedSet(d for d in devices if d is None or supports_graphsafe_rng(d))
     # multiple graphsafe devices won't work with cudagraphs anyway,
     # fallback to non graphsafe rng checkpointing
     multi_graphsafe_devices = len(devices) > 1
@@ -2440,9 +2445,27 @@ def cleanup_recompute_tags(
     If there are two consecutive checkpointed blocks with no operator in
     between, we would still want to stash the tensor at the boundary of
     checkpointed blocks. The following pass makes the last output node
-    non-recomputable to allow for that.
+    non-recomputable to allow for that. It also saves the results of DTensor
+    random ops, which can't be replayed.
     """
     for node in joint_module.graph.nodes:
+        if node.target is torch._prims.rng_prims.run_dtensor_rng_op:
+            # A DTensor random op draws from the generator's current state, so
+            # rerunning it in the backward would draw different values, and
+            # functionalize_rng_ops doesn't wrap it (it has no
+            # nondeterministic_seeded tag). Save its results instead.
+            if node.meta.get("recompute") == CheckpointPolicy.MUST_RECOMPUTE:
+                raise RuntimeError(
+                    "Activation checkpointing does not support MUST_RECOMPUTE for "
+                    "a random op on a DTensor: recomputing it would draw a "
+                    "different result. Use PREFER_RECOMPUTE or MUST_SAVE for it."
+                )
+            # Both the op and its getitems: the default partitioner saves through
+            # the getitems (it skips tuple-valued nodes), and min-cut bans
+            # recomputing through the op (it ignores tags on getitems).
+            for n in (node, *node.users):
+                if must_recompute(n) and (n is node or n.target is operator.getitem):
+                    n.meta["recompute"] = CheckpointPolicy.MUST_SAVE
         if must_recompute(node):
             for user in node.users:
                 if (
