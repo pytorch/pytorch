@@ -194,8 +194,8 @@ unchecked. CUDA tensor arguments must be plain strided tensors or
 `nn.Parameter`, and in grad mode no argument may require grad. Replay runs eager
 functions under the grad, autocast and inference mode active at replay.
 
-With `enable_annotations` or `check_input_liveness`, annotation scopes and
-dispatch modes must not span eager functions. `check_input_liveness` does not
+Annotation scopes must not span eager functions under `enable_annotations`,
+dispatch modes not under `check_input_liveness`. `check_input_liveness` does not
 cover eager function arguments.
 
 Join side streams back into the capture stream before each eager function and
@@ -231,7 +231,7 @@ def eager_attention(layer_id, out):
 narrow down which part of a capture fails.
 
 `TORCH_LOGS="breakable_cuda_graphs"` logs capture steps and names unjoined
-streams in errors. It enables GPU tracing, which slows CUDA event and allocator
+streams forked from the capture stream in errors. It enables GPU tracing, which slows CUDA event and allocator
 calls for the rest of the process.
 
 ```{eval-rst}

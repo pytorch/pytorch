@@ -38,6 +38,7 @@ from torch.utils._python_dispatch import TorchDispatchMode
 
 
 class TestBreakableGraphAPI(TestCase):
+    # Tests a torch.cuda API, though without needing a GPU.
     hw_classification = HardwareClassification.CUDA
 
     def test_exports(self):
@@ -662,6 +663,21 @@ class TestBreakableCUDAGraph(TestCase):
         # Checked up front, like CUDAGraph.replay.
         self.assertEqual(calls, [])
 
+    def test_compile_graph_breaks(self, device):
+        x = torch.ones(8, device=device)
+
+        @no_graph
+        def eager(buf):
+            buf.add_(1)
+
+        @torch.compile(backend="eager", fullgraph=True)
+        def fn(buf):
+            eager(buf)
+
+        # Compiling the record-or-run decision into a graph would be wrong.
+        with self.assertRaises(torch._dynamo.exc.Unsupported):
+            fn(x)
+
     def test_capture_without_cuda_work(self, device):
         graph = BreakableCUDAGraph()
         # Without breaks, warns like torch.cuda.graph.
@@ -1270,6 +1286,7 @@ class TestBreakableCUDAGraph(TestCase):
             "quantized",
             "functional",
             "batched",
+            "legacy_batched",
         ],
     )
     def test_unsupported_tensor_arguments_rejected(self, device, kind):
@@ -1304,11 +1321,24 @@ class TestBreakableCUDAGraph(TestCase):
         def call():
             if kind == "batched":
                 torch.vmap(lambda t: (eager(t), t)[1])(x.view(2, 4))
+            elif kind == "legacy_batched":
+                torch._vmap_internals.vmap(lambda t: (eager(t), t)[1])(x.view(2, 4))
             else:
                 eager(arg)
 
+        description = {
+            "subclass": "Subclass",
+            "wrapper_subclass": "TwoTensor",
+            "wrapper_parameter": "TwoTensor",
+            "sparse": "sparse_coo",
+            "nested": "nested",
+            "zero": "zero tensor",
+            "quantized": "quantized",
+        }.get(kind, "wrapper tensor without storage")
         graph = BreakableCUDAGraph()
-        with self.assertRaisesRegex(TypeError, "plain strided CUDA tensors"):
+        with self.assertRaisesRegex(
+            TypeError, f"unsupported CUDA tensor \\([^)]*{description}.*plain strided"
+        ):
             with breakable_graph(graph):
                 x.add_(1)
                 call()

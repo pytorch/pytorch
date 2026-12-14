@@ -158,9 +158,11 @@ def _is_cuda_tensor(x: object) -> TypeGuard[torch.Tensor]:
 
 def _is_c_wrapper_tensor(x: torch.Tensor) -> bool:
     # Their type is torch.Tensor, but they have no storage to alias.
-    return torch._C._functorch.is_functorch_wrapped_tensor(
-        x
-    ) or torch._is_functional_tensor(x)
+    return (
+        torch._C._functorch.is_functorch_wrapped_tensor(x)
+        or torch._C._functorch.is_legacy_batchedtensor(x)
+        or torch._is_functional_tensor(x)
+    )
 
 
 def _is_plain_strided_tensor(x: torch.Tensor) -> bool:
@@ -176,7 +178,7 @@ def _is_plain_strided_tensor(x: torch.Tensor) -> bool:
 
 def _describe(x: torch.Tensor) -> str:
     if _is_c_wrapper_tensor(x):
-        return "functorch or functional wrapper"
+        return "wrapper tensor without storage"
     for kind in ("quantized", "nested"):
         if getattr(x, f"is_{kind}"):
             return kind
@@ -262,9 +264,7 @@ def no_graph(
     enabled: bool = True,
     on_capture: Callable[..., Any] | None = None,
 ) -> Callable[..., Any]:
-    r"""no_graph(fn=None, /, *, enabled=True, on_capture=None) -> Callable
-
-    Run a function eagerly between the CUDA graph segments of a
+    r"""Run a function eagerly between the CUDA graph segments of a
     :class:`~torch.cuda.breakable_graph`.
 
     During capture, a call ends the current segment and is recorded, not run;
@@ -327,7 +327,8 @@ def no_graph(
                     raise RuntimeError(
                         f"`{_name(fn)}` was called into a breakable_graph "
                         "capture from a thread that did not enter it, e.g. an "
-                        "autograd worker."
+                        "autograd worker; run backward under "
+                        "torch.autograd.set_multithreading_enabled(False)."
                     )
                 _call_returning_none(fn, args, kwargs)
                 return
@@ -508,8 +509,12 @@ class BreakableCUDAGraph:
                 "capture."
             )
         # Like CUDAGraph.replay, check liveness before launching anything.
+        # Each segment checks again, for inputs freed by earlier eager steps.
         for segment in self._segments:
-            if isinstance(segment, torch.cuda.CUDAGraph) and segment._tracker:
+            if (
+                isinstance(segment, torch.cuda.CUDAGraph)
+                and segment._tracker is not None
+            ):
                 segment._tracker.check_alive(segment.pools())
         for segment in self._segments:
             segment.replay()
@@ -550,7 +555,7 @@ class breakable_graph:
       eagerly, later breaks raise, and exit raises.
 
     ``TORCH_LOGS="breakable_cuda_graphs"`` logs capture steps and names unjoined
-    streams in errors. It enables GPU tracing, which slows CUDA event and
+    streams forked from the capture stream in errors. It enables GPU tracing, which slows CUDA event and
     allocator calls for the rest of the process.
 
     Args:
@@ -561,8 +566,8 @@ class breakable_graph:
         stream (optional): Capture stream, as in :class:`torch.cuda.graph`.
         capture_error_mode, enable_annotations, annotation_config, check_input_liveness (optional):
             As in :class:`torch.cuda.graph`, applied to each segment.
-            With these, annotation scopes and dispatch modes must not span
-            breaks.
+            Annotation scopes must not span breaks under ``enable_annotations``,
+            dispatch modes not under ``check_input_liveness``.
 
     Examples::
         >>> # xdoctest: +REQUIRES(env:TORCH_DOCTEST_CUDA)
