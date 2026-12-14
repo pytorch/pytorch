@@ -148,6 +148,7 @@ range of distributions.
     permute
     permute_copy
     put
+    repeat
     reshape
     row_indices_copy
     row_stack
@@ -842,7 +843,6 @@ False
     ravel
     relu_
     renorm
-    repeat
     repeat_interleave
     resize_as_
     resize_as_sparse_
