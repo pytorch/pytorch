@@ -142,9 +142,6 @@ class CuBlasSMCarveoutGuard {
 #ifndef USE_ROCM
       TORCH_CUDABLAS_CHECK(
           cublasSetSmCountTarget(handle_, smCount - carveout));
-#else
-      TORCH_CUDABLAS_CHECK(
-          hipblasLtSetSmCountTarget(handle_, smCount - carveout));
 #endif
       enabled_ = true;
     }
@@ -153,8 +150,6 @@ class CuBlasSMCarveoutGuard {
     if (enabled_) {
 #ifndef USE_ROCM
       cublasSetSmCountTarget(handle_, 0);
-#else
-      hipblasLtSetSmCountTarget(handle_, 0);
 #endif
     }
   }
