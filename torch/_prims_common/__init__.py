@@ -759,6 +759,21 @@ def canonicalize_dim(rank: int, idx: int, wrap_scalar: bool = True) -> int:
     return _idx
 
 
+# Mirrors zero_numel_check_dims in aten/src/ATen/native/ReduceOpsUtils.h.
+# `> 0` rather than `!= 0` so unbacked sizes get narrowed to >= 1.
+def zero_numel_check_dims(a: TensorLikeType, dim: int, fn_name: str) -> None:
+    if a.ndim == 0:
+        torch._check_index(
+            dim == 0 or dim == -1,
+            lambda: f"{fn_name}: Expected reduction dim -1 or 0 for scalar but got {dim}",
+        )
+    else:
+        torch._check_index(
+            a.shape[dim] > 0,
+            lambda: f"{fn_name}: Expected reduction dim {dim} to have non-zero size.",
+        )
+
+
 # Takes a dimension or sequence of dimensions and "wraps" them,
 # mapping negative offsets to positive ones
 @overload
@@ -1067,6 +1082,7 @@ _complex_dtypes = (torch.complex32, torch.bcomplex32, torch.complex64, torch.com
 _uncastable_shell_dtypes = frozenset(
     (
         torch.float4_e2m1fn_x2,
+        torch.float6_e2m3fn_x4,
         torch.bits1x8,
         torch.bits2x4,
         torch.bits4x2,
@@ -1091,6 +1107,16 @@ def check_shell_dtype_cast(src: torch.dtype, dst: torch.dtype) -> None:
             "the nibbles (low 4 bits are the first element, high 4 bits the "
             "second); to encode, pack fp4 codes into torch.uint8 and "
             ".view(torch.float4_e2m1fn_x2)."
+        )
+    if torch.float6_e2m3fn_x4 in (src, dst):
+        raise NotImplementedError(
+            f"Casting from {src} to {dst} is not supported. "
+            "torch.float6_e2m3fn_x4 packs four fp6 values into three bytes, so "
+            "there is no elementwise conversion. To decode, use "
+            ".unsqueeze(-1).view(torch.uint8) "
+            "and unpack each 3-byte group as a little-endian 24-bit word whose "
+            "bits [6i, 6i + 6) hold value i; to encode, pack fp6 codes the same way "
+            "into torch.uint8 and .view(torch.float6_e2m3fn_x4)."
         )
     shell = src if src in _uncastable_shell_dtypes else dst
     raise NotImplementedError(
