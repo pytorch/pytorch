@@ -28,7 +28,6 @@ from torch.testing._internal.common_cuda import (
     TEST_HIPSPARSE_GENERIC,
 )
 from torch.testing._internal.common_dtype import get_all_dtypes
-from torch.testing._internal.rerun_code_skip import RUN_CODE_SKIPS, mark_rerun_code_skip
 from torch.testing._internal.common_utils import (
     _omit_skipped_tests,
     _TestParametrizer,
@@ -62,6 +61,7 @@ from torch.testing._internal.common_utils import (
     TestCase,
     validate_test_name,
 )
+from torch.testing._internal.rerun_code_skip import mark_rerun_code_skip, RUN_CODE_SKIPS
 
 
 _T = TypeVar("_T")
@@ -2798,7 +2798,12 @@ def skipCUDAIfNoMagmaAndNoCusolver(fn):
 
 
 # Skips a test on CUDA when using ROCm.
-def skipCUDAIfRocm(func=None, *, msg="test doesn't currently work on the ROCm stack", rerun_when_disabled=True):
+def skipCUDAIfRocm(
+    func=None,
+    *,
+    msg="test doesn't currently work on the ROCm stack",
+    rerun_when_disabled=True,
+):
     def dec_fn(fn):
         reason = f"skipCUDAIfRocm: {msg}"
         return skipCUDAIf(

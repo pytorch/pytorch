@@ -35,7 +35,6 @@ from torch._C._autograd import DeviceType
 from torch._C._distributed_c10d import _SymmetricMemory
 from torch._logging._internal import trace_log
 from torch.testing._internal import common_utils
-from torch.testing._internal.rerun_code_skip import RUN_CODE_SKIPS, mark_rerun_code_skip
 from torch.testing._internal.common_utils import (
     FILE_SCHEMA,
     find_free_port,
@@ -57,6 +56,7 @@ from torch.testing._internal.distributed.multi_threaded_pg import (
     _uninstall_threaded_pg,
     ProcessLocalGroup,
 )
+from torch.testing._internal.rerun_code_skip import mark_rerun_code_skip, RUN_CODE_SKIPS
 
 
 logger = logging.getLogger(__name__)
@@ -555,7 +555,8 @@ def skip_if_rocm_arch_multiprocess(arch: tuple[str, ...], *, rerun_when_disabled
                 func,
                 reason,
                 lambda cls: TEST_WITH_ROCM
-                and torch.cuda.get_device_properties(0).gcnArchName.split(":")[0] in arch,
+                and torch.cuda.get_device_properties(0).gcnArchName.split(":")[0]
+                in arch,
             )
         reason = None
         if TEST_WITH_ROCM:
@@ -585,7 +586,9 @@ def skip_if_rocm_ver_lessthan_multiprocess(version=None, *, rerun_when_disabled=
 
     def decorator(func):
         if rerun_when_disabled and RUN_CODE_SKIPS:
-            reason = f"skip_if_rocm_ver_lessthan_multiprocess: ROCm >= {version} required"
+            reason = (
+                f"skip_if_rocm_ver_lessthan_multiprocess: ROCm >= {version} required"
+            )
             return mark_rerun_code_skip(
                 func,
                 reason,

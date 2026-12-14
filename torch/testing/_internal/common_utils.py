@@ -2722,6 +2722,7 @@ def runOnRocm(fn=None, *, rerun_when_disabled=False):
         return mark_rerun_code_skip(
             fn, "test currently only works on the ROCm stack", lambda cls: not TEST_WITH_ROCM
         )
+
     @wraps(fn)
     def wrapper(*args, **kwargs):
         if TEST_WITH_ROCM:
@@ -2738,6 +2739,7 @@ def runOnRocmArch(arch: tuple[str, ...], *, rerun_when_disabled=False):
             return mark_rerun_code_skip(
                 fn, reason, lambda cls: TEST_WITH_ROCM and not isRocmArchAnyOf(arch)
             )
+
         @wraps(fn)
         def wrap_fn(self, *args, **kwargs):
             if TEST_WITH_ROCM and not isRocmArchAnyOf(arch):

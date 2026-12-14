@@ -5,11 +5,7 @@ for every platform."""
 
 import unittest
 
-from torch.testing._internal.common_utils import (
-    lazy_skip_if,
-    run_tests,
-    TestCase,
-)
+from torch.testing._internal.common_utils import lazy_skip_if, run_tests, TestCase
 
 
 def _rerun_skip(condition, reason):
