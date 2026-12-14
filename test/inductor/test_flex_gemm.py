@@ -534,6 +534,23 @@ class TestFlexGemmRuntimeHelpers(TestCase):
             flex_gemm_default_config(unranked, dense_shape=(256, 256)), quack_default
         )
 
+    def test_flex_gemm_fp8_varlen_default(self):
+        key = self.searchSpaceKey
+        varlen_default, fp8_default = (
+            key(128, 128, 2, 1, True),
+            key(128, 256, 2, 1, True),
+        )
+        legal = (key(256, 256, 2, 1, True), varlen_default, fp8_default)
+        self.assertEqual(
+            flex_gemm_default_config(legal, varlen=True, fp8=True), fp8_default
+        )
+        self.assertEqual(flex_gemm_default_config(legal, varlen=True), varlen_default)
+        # Dense fp8 calls and illegal fp8 defaults keep their usual picks.
+        self.assertEqual(flex_gemm_default_config(legal, fp8=True), legal[0])
+        self.assertEqual(
+            flex_gemm_default_config(legal[:2], varlen=True, fp8=True), varlen_default
+        )
+
     def test_flex_gemm_varlen_search_space_and_default(self):
         key = self.searchSpaceKey
         quack_default = key(256, 256, 2, 1, True)
@@ -2206,6 +2223,52 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
                     "swizzle_a": F.SwizzleType.SWIZZLE_32_4_4,
                     "swizzle_b": F.SwizzleType.SWIZZLE_32_4_4,
                     "offs": torch.tensor([100, 256], dtype=torch.int32),
+                },
+                kernel_options={"backend": "QUACK"},
+            )
+
+    @parametrize(
+        "case",
+        (
+            ("mixed_recipes", "MXFP8, TensorWise, or RowWise recipes"),
+            ("e5m2", "require float8_e4m3fn inputs"),
+            ("swizzle", "one unswizzled float32 scale per operand"),
+            ("tensorwise_shape", "one value or one value per group"),
+            ("rowwise_shape", r"\[total_M\] A scales and \[groups, N\] B scales"),
+            ("rowwise_output_dtype", "RowWise .* require output_dtype=torch.bfloat16"),
+        ),
+        name_fn=lambda case: case[0],
+    )
+    def test_scaled_grouped_mm_rejects_unsupported_accumulator_scales(self, case):
+        case, error = case
+        a = torch.empty(256, 128, dtype=torch.float8_e4m3fn)
+        b = torch.empty(2, 64, 128, dtype=torch.float8_e4m3fn).mT
+        scale_a, scale_b = torch.empty(256), torch.empty(2, 64)
+        recipe_a = recipe_b = F.ScalingType.RowWise
+        gemm_kwargs = {"offs": torch.tensor([100, 256], dtype=torch.int32)}
+        match case:
+            case "mixed_recipes":
+                recipe_a = F.ScalingType.TensorWise
+            case "e5m2":
+                a = torch.empty(256, 128, dtype=torch.float8_e5m2)
+            case "swizzle":
+                gemm_kwargs["swizzle_b"] = F.SwizzleType.SWIZZLE_32_4_4
+            case "tensorwise_shape":
+                recipe_a = recipe_b = F.ScalingType.TensorWise
+                scale_a, scale_b = torch.empty(()), torch.empty(3)
+            case "rowwise_shape":
+                scale_b = torch.empty(64)
+            case "rowwise_output_dtype":
+                gemm_kwargs["output_dtype"] = torch.float32
+        with self.assertRaisesRegex(NotImplementedError, error):
+            flex_gemm(
+                F.scaled_grouped_mm,
+                (a, b, scale_a, scale_b),
+                lambda acc: acc,
+                gemm_kwargs={
+                    "scale_recipe_a": recipe_a,
+                    "scale_recipe_b": recipe_b,
+                    **gemm_kwargs,
                 },
                 kernel_options={"backend": "QUACK"},
             )
@@ -9869,6 +9932,268 @@ class TestFlexGemmScaledGroupedMmDevice(FlexGemmTestCase):
 
 instantiate_device_type_tests(
     TestFlexGemmScaledGroupedMmDevice, globals(), only_for="cuda"
+)
+
+
+@skipIfNoCuteDSL
+@unittest.skipIf(
+    not SM100OrLater or SM120OrLater,
+    "QuACK fp8 varlen-M GEMM is validated on SM100/SM110",
+)
+class TestFlexGemmFp8ScaledGroupedMmDevice(FlexGemmTestCase):
+    """TensorWise and RowWise ``F.scaled_grouped_mm`` through QuACK's plain fp8
+    varlen-M GEMM, with the scales applied to the accumulator in the epilogue."""
+
+    K, N = 256, 384
+    # Leading and middle empty groups check that each tile reads its own
+    # group's scales.
+    SEQLENS = (0, 200, 130, 0, 182)
+
+    def makeScaledGroupedMm(self, seqlens, device, recipe, scale_shapes=None):
+        """Return fp8 operands, float32 scales, offs, and the fp64 scaled GEMM.
+
+        RowWise scales are [total_M] and [groups, N]; ``scale_shapes`` gives
+        the TensorWise shapes: () or (1,) for one shared value, (groups,) for
+        one value per group.
+        """
+        groups, total_m = len(seqlens), sum(seqlens)
+        offs = torch.tensor(seqlens, device=device).cumsum(0).to(torch.int32)
+        a = (torch.randn(total_m, self.K, device=device) * 4).to(torch.float8_e4m3fn)
+        b = (torch.randn(groups, self.N, self.K, device=device) * 4).to(
+            torch.float8_e4m3fn
+        )
+        b = b.mT
+        if recipe is F.ScalingType.RowWise:
+            scale_shapes = ((total_m,), (groups, self.N))
+        scale_a, scale_b = (
+            torch.rand(shape, device=device) + 0.5 for shape in scale_shapes
+        )
+        acc = torch.zeros(total_m, self.N, device=device, dtype=torch.float64)
+        for group, (start, end) in enumerate(itertools.pairwise([0, *offs.tolist()])):
+            if recipe is F.ScalingType.RowWise:
+                group_scales = scale_a[start:end, None], scale_b[group]
+            else:
+                # A one-element scale is shared; a [groups] scale is per group.
+                group_scales = (
+                    scale_a.flatten()[group % scale_a.numel()],
+                    scale_b.flatten()[group % scale_b.numel()],
+                )
+            acc[start:end] = (a[start:end].double() @ b[group].double()) * math.prod(
+                scale.double() for scale in group_scales
+            )
+        return a, b, scale_a, scale_b, offs, acc
+
+    def scaledGroupedMm(self, recipe, epilogue_fn, **kwargs):
+        def fn(a, b, scale_a, scale_b, offs):
+            return F.flex_scaled_grouped_mm(
+                a,
+                b,
+                scale_a,
+                recipe,
+                scale_b,
+                recipe,
+                offs=offs,
+                epilogue_fn=epilogue_fn,
+                kernel_options={"backend": "QUACK"},
+                **kwargs,
+            )
+
+        return fn
+
+    @parametrize(
+        "case",
+        (
+            ("tensorwise_shared", F.ScalingType.TensorWise, ((), (1,))),
+            ("tensorwise_per_group", F.ScalingType.TensorWise, ((5,), (5,))),
+            ("tensorwise_mixed", F.ScalingType.TensorWise, ((), (5,))),
+            ("rowwise", F.ScalingType.RowWise, None),
+        ),
+        name_fn=lambda case: case[0],
+    )
+    def test_matches_reference(self, device, case):
+        _, recipe, scale_shapes = case
+        a, b, scale_a, scale_b, offs, acc = self.makeScaledGroupedMm(
+            self.SEQLENS, device, recipe, scale_shapes
+        )
+        bias = torch.randn(self.N, device=device, dtype=torch.bfloat16)
+        row_scale = torch.rand(a.shape[0], device=device, dtype=torch.bfloat16) + 0.5
+
+        def epilogue_fn(acc):
+            shifted = acc * row_scale[:, None].to(acc.dtype) + bias.to(acc.dtype)
+            return F.silu(shifted), shifted
+
+        (actual, aux), (code,) = run_and_get_code(
+            torch.compile(self.scaledGroupedMm(recipe, epilogue_fn), fullgraph=True),
+            a,
+            b,
+            scale_a,
+            scale_b,
+            offs,
+        )
+
+        # The plain fp8 varlen-M kernel ran, not the block-scaled one.
+        self.assertNotIn("blockscaled_format", code)
+        self.assertIn("cu_seqlens_m=", code)
+        for output, index in ((actual, 0), (aux, 1)):
+            self.assertEqual(output.dtype, torch.bfloat16)
+            self.assertTrue(output.isfinite().all())
+            self.assertMatchesLowPrecisionEager(
+                output,
+                epilogue_fn(acc.bfloat16())[index],
+                epilogue_fn(acc)[index],
+                self.K,
+            )
+
+    def test_rowwise_interleaved_swiglu(self, device):
+        # RowWise B scales index physical GEMM columns, so unlike [1, N] row
+        # captures they must not be widened to the contracted N // 2 lanes.
+        a, b, scale_a, scale_b, offs, acc = self.makeScaledGroupedMm(
+            self.SEQLENS, device, F.ScalingType.RowWise
+        )
+
+        def swiglu(acc):
+            lanes = acc.float().view(acc.shape[0], -1, 2)
+            return (F.silu(lanes[..., 0]) * lanes[..., 1]).to(acc.dtype)
+
+        actual, (code,) = run_and_get_code(
+            torch.compile(
+                self.scaledGroupedMm(F.ScalingType.RowWise, swiglu), fullgraph=True
+            ),
+            a,
+            b,
+            scale_a,
+            scale_b,
+            offs,
+        )
+        self.assertIn("OutputContraction(group=2", code)
+        self.assertEqual(actual.shape, (a.shape[0], self.N // 2))
+        self.assertMatchesLowPrecisionEager(
+            actual, swiglu(acc.bfloat16()), swiglu(acc), self.K
+        )
+
+    def test_rowwise_applies_scales_in_turn(self, device):
+        # Eager RowWise computes (acc * scale_a) * scale_b. Combining the scales
+        # first overflows float32 here although the result fits in bf16.
+        offs = torch.tensor([200, 384], device=device, dtype=torch.int32)
+        a = torch.zeros(384, self.K, device=device)
+        b = torch.zeros(2, self.N, self.K, device=device)
+        a[:, 0] = b[:, :, 0] = 0.25
+        scale_a = torch.full((384,), 2.0**64, device=device)
+        scale_b = torch.full((2, self.N), 2.0**64, device=device)
+        actual = torch.compile(
+            self.scaledGroupedMm(F.ScalingType.RowWise, lambda acc: acc),
+            fullgraph=True,
+        )(
+            a.to(torch.float8_e4m3fn),
+            b.to(torch.float8_e4m3fn).mT,
+            scale_a,
+            scale_b,
+            offs,
+        )
+        self.assertEqual(actual, torch.full_like(actual, 2.0**124), atol=0, rtol=0)
+
+    def test_rowwise_epilogue_reads_scale_copy(self, device):
+        # With total_M == N, an epilogue read of the [total_M] A scale
+        # broadcasts along N, unlike the GEMM's per-row use. Reusing the GEMM's
+        # scale tensor would bind both uses as one column operand. A zero A
+        # makes the output exactly the broadcast scale.
+        _, b, scale_a, scale_b, offs, _ = self.makeScaledGroupedMm(
+            (0, 200, 0, 184), device, F.ScalingType.RowWise
+        )
+        a = torch.zeros(self.N, self.K, device=device).to(torch.float8_e4m3fn)
+        scale_copy = scale_a.clone()
+
+        def fn(a, b, scale_a, scale_b, offs, epilogue_scale):
+            return self.scaledGroupedMm(
+                F.ScalingType.RowWise, lambda acc: acc + epilogue_scale
+            )(a, b, scale_a, scale_b, offs)
+
+        compiled = torch.compile(fn, fullgraph=True)
+        actual = compiled(a, b, scale_a, scale_b, offs, scale_copy)
+        self.assertEqual(actual, scale_copy.expand_as(actual), atol=0, rtol=0)
+        with self.assertRaisesRegex(
+            InductorError, "cannot read a RowWise or per-group TensorWise scale"
+        ):
+            compiled(a, b, scale_a, scale_b, offs, scale_a)
+
+    def test_chunked_swiglu(self, device):
+        # A chunked contraction interleaves B's columns. TensorWise scales are
+        # column-independent; RowWise B scales would need the same permutation.
+        def swiglu(acc):
+            gate, up = acc.float().chunk(2, dim=-1)
+            return (F.silu(gate) * up).to(acc.dtype)
+
+        a, b, scale_a, scale_b, offs, acc = self.makeScaledGroupedMm(
+            self.SEQLENS, device, F.ScalingType.TensorWise, ((), (5,))
+        )
+        actual = torch.compile(
+            self.scaledGroupedMm(F.ScalingType.TensorWise, swiglu), fullgraph=True
+        )(a, b, scale_a, scale_b, offs)
+        self.assertEqual(actual.shape, (a.shape[0], self.N // 2))
+        self.assertMatchesLowPrecisionEager(
+            actual, swiglu(acc.bfloat16()), swiglu(acc), self.K
+        )
+
+        a, b, scale_a, scale_b, offs, _ = self.makeScaledGroupedMm(
+            self.SEQLENS, device, F.ScalingType.RowWise
+        )
+        with self.assertRaisesRegex(
+            InductorError,
+            "RowWise GEMMs do not yet support chunked output contractions",
+        ):
+            torch.compile(
+                self.scaledGroupedMm(F.ScalingType.RowWise, swiglu), fullgraph=True
+            )(a, b, scale_a, scale_b, offs)
+
+    @parametrize("output_dtype", (torch.float16, torch.float32))
+    def test_tensorwise_output_dtype(self, device, output_dtype):
+        a, b, scale_a, scale_b, offs, acc = self.makeScaledGroupedMm(
+            self.SEQLENS, device, F.ScalingType.TensorWise, ((), (5,))
+        )
+        fn = self.scaledGroupedMm(
+            F.ScalingType.TensorWise, lambda acc: acc * 2, output_dtype=output_dtype
+        )
+        actual = torch.compile(fn, fullgraph=True)(a, b, scale_a, scale_b, offs)
+        self.assertEqual(actual.dtype, output_dtype)
+        self.assertMatchesLowPrecisionEager(
+            actual, (acc * 2).to(output_dtype), acc * 2, self.K
+        )
+
+    def test_rowwise_zero_tokens(self, device):
+        # An expert-parallel rank can receive no tokens: an empty [0] A scale.
+        a, b, scale_a, scale_b, offs, _ = self.makeScaledGroupedMm(
+            (0, 0, 0, 0), device, F.ScalingType.RowWise
+        )
+        fn = self.scaledGroupedMm(F.ScalingType.RowWise, F.relu)
+        actual = torch.compile(fn, fullgraph=True)(a, b, scale_a, scale_b, offs)
+        self.assertEqual(actual.shape, (0, self.N))
+
+    def test_rowwise_dynamic_total_m(self, device):
+        # MoE token counts vary per step; the [total_M] A scale is dynamic too.
+        from torch._dynamo.testing import CompileCounterWithBackend
+
+        counter = CompileCounterWithBackend("inductor")
+        compiled = torch.compile(
+            self.scaledGroupedMm(F.ScalingType.RowWise, F.relu),
+            backend=counter,
+            fullgraph=True,
+        )
+        for index, seqlens in enumerate(((200, 0, 130, 182), (77, 301, 5, 0))):
+            a, b, scale_a, scale_b, offs, acc = self.makeScaledGroupedMm(
+                seqlens, device, F.ScalingType.RowWise
+            )
+            if index == 0:
+                torch._dynamo.mark_dynamic(a, 0)
+                torch._dynamo.mark_dynamic(scale_a, 0)
+            actual = compiled(a, b, scale_a, scale_b, offs)
+            self.assertMatchesLowPrecisionEager(
+                actual, F.relu(acc.bfloat16()), F.relu(acc), self.K
+            )
+        self.assertEqual(counter.frame_count, 1)
+
+
+instantiate_device_type_tests(
+    TestFlexGemmFp8ScaledGroupedMmDevice, globals(), only_for="cuda"
 )
 
 
