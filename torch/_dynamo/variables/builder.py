@@ -3711,8 +3711,9 @@ class VariableBuilder:
         )
 
         if not is_dtensor and not is_polymorphic_act:
-            # We guard on the _local_tensor and the _spec, and therefore we don't
-            # have to guard on the outer DTensor.
+            # We guard on the _local_tensor and the _spec, whose guard also checks
+            # the static global sizes and strides, and therefore we don't have to
+            # guard on the outer DTensor.
             self.install_guards(
                 functools.partial(
                     guard_type,

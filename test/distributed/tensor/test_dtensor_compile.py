@@ -1607,6 +1607,34 @@ def forward(self, arg0_1, arg1_1, arg2_1):
         self.assertEqual(fn(x3), opt_fn(x3))
         self.assertEqual(cnt.frame_count, 2)
 
+    @parametrize("dynamic_dim1", [False, True])
+    def test_dynamo_dtensor_recompile_on_global_shape(self, dynamic_dim1):
+        # Shard(0) of 5 rows and of 6 rows both give rank 0 a (3, 3) local
+        # tensor, so a guard on the local shape alone reuses the graph traced
+        # for (5, 3): it returns the stale global shape, and view_copy runs the
+        # all-gather planned for 5 rows instead of keeping Shard(0). A dynamic
+        # dim 1 must not leave the static dim 0 unchecked.
+        mesh = DeviceMesh(self.device_type, torch.arange(self.world_size))
+
+        def fn(x):
+            return x * 2, torch.ops.aten.view_copy.default(x, [-1])
+
+        cnt = torch._dynamo.testing.CompileCounterWithBackend("aot_eager")
+        opt_fn = torch.compile(fn, backend=cnt, fullgraph=True)
+        for rows in (5, 6):
+            full = torch.randn(rows, 3, device=self.device_type)
+            x = distribute_tensor(full, mesh, [Shard(0)])
+            if dynamic_dim1:
+                torch._dynamo.mark_dynamic(x, 1)
+            self.assertEqual(x.to_local().shape, (3, 3))
+            (mul, view), (ref_mul, ref_view) = opt_fn(x), fn(x)
+            self.assertEqual(mul.shape, ref_mul.shape)
+            self.assertEqual(mul.to_local(), ref_mul.to_local())
+            self.assertEqual(view.shape, ref_view.shape)
+            self.assertEqual(view.placements, ref_view.placements)
+            self.assertEqual(view.to_local().shape, ref_view.to_local().shape)
+        self.assertEqual(cnt.frame_count, 2)
+
     @skipIfHpu
     def test_dtensor_partial_placement_redistribute_unbalanced_correct_strides(self):
         # Partial -> Shard on an unbalanced tensor results in:

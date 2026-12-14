@@ -2481,8 +2481,49 @@ class GuardBuilder(GuardBuilderBase):
         # TODO - Consider moving this to C++ if stable
         expected = extract_dtensor_spec(guard, self.get(guard))
 
-        def guard_fn(x: object) -> bool:
-            return check_dtensor_spec(x, expected)
+        # check_dtensor_spec skips the global shape, and the outer DTensor gets
+        # no TENSOR_MATCH. The _local_tensor guard does not pin the global shape
+        # under uneven sharding: Shard(0) of 5 rows and of 6 rows on 2 ranks
+        # both give rank 0 3 rows. So check the global sizes and strides that
+        # are static in the graph, as TENSOR_MATCH would. Dynamic ones are None
+        # here and left to the shape env guards. Comparing whole tuples when
+        # nothing is dynamic keeps the common case cheap.
+        output_graph = self.check_fn_manager.output_graph
+        dtensor_source = guard.originating_source
+        if output_graph is None or not isinstance(dtensor_source, AttrSource):
+            raise AssertionError(
+                "DTENSOR_SPEC_MATCH expects an output graph and a DTensor._spec source"
+            )
+        sizes_strides = output_graph.input_source_to_sizes_strides[dtensor_source.base]
+        size = tuple(convert_to_concrete_values(sizes_strides["size"]))
+        stride = tuple(convert_to_concrete_values(sizes_strides["stride"]))
+
+        if None not in size and None not in stride:
+
+            def guard_fn(x: object) -> bool:
+                return (
+                    check_dtensor_spec(x, expected)
+                    # pyrefly: ignore[missing-attribute]
+                    and x.tensor_meta.shape == size
+                    # pyrefly: ignore[missing-attribute]
+                    and x.tensor_meta.stride == stride
+                )
+
+        else:
+            size_dims = [i for i, s in enumerate(size) if s is not None]
+            stride_dims = [i for i, s in enumerate(stride) if s is not None]
+            static_size = [size[i] for i in size_dims]
+            static_stride = [stride[i] for i in stride_dims]
+
+            def guard_fn(x: object) -> bool:
+                if not check_dtensor_spec(x, expected):
+                    return False
+                # pyrefly: ignore[missing-attribute]
+                shape, strides = x.tensor_meta.shape, x.tensor_meta.stride
+                sizes_match = [shape[i] for i in size_dims] == static_size
+                return (
+                    sizes_match and [strides[i] for i in stride_dims] == static_stride
+                )
 
         code = f"__dtensor_spec_{id(guard_fn)}"
         self.get_guard_manager(guard).add_lambda_guard(  # noqa: LAMBDA_GUARD
