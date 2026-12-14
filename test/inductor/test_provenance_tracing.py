@@ -41,13 +41,19 @@ from torch._inductor.test_case import run_tests, TestCase
 from torch._inductor.utils import run_and_get_code, run_and_get_cpp_code
 from torch._inductor.virtualized import V
 from torch.autograd import _disable_profiler, _enable_profiler, _prepare_profiler
+from torch.testing._internal.common_device_type import instantiate_device_type_tests
 from torch.testing._internal.common_utils import (
+    HardwareClassification,
     instantiate_parametrized_tests,
     IS_MACOS,
     parametrize,
 )
 from torch.testing._internal.inductor_utils import GPU_TYPE
-from torch.testing._internal.triton_utils import requires_gpu_and_triton
+from torch.testing._internal.triton_utils import (
+    requires_cuda_and_triton,
+    requires_gpu_and_triton,
+)
+from torch.utils._triton import has_triton_for_device
 
 
 try:
@@ -582,36 +588,40 @@ class StructuredTracePayloadFormatter(logging.Formatter):
         return record.payload.strip()
 
 
-class TestProvenanceTracingStackTraces(TestCase):
-    @contextlib.contextmanager
-    def _setup_provenance_capture(self):
-        """Helper to turn on and capture the 'inductor_tlparse_runtime' structured trace."""
-        payload_buffer = io.StringIO()
-        payload_handler = logging.StreamHandler(payload_buffer)
-        payload_handler.setLevel(logging.DEBUG)
-        payload_handler.setFormatter(StructuredTracePayloadFormatter())
-        payload_handler.addFilter(ProvenanceArtifactFilter())
-        trace_log.addHandler(payload_handler)
-        try:
-            yield payload_buffer
-        finally:
-            trace_log.removeHandler(payload_handler)
+@contextlib.contextmanager
+def _setup_provenance_capture():
+    """Helper to turn on and capture the 'inductor_tlparse_runtime' structured trace."""
+    payload_buffer = io.StringIO()
+    payload_handler = logging.StreamHandler(payload_buffer)
+    payload_handler.setLevel(logging.DEBUG)
+    payload_handler.setFormatter(StructuredTracePayloadFormatter())
+    payload_handler.addFilter(ProvenanceArtifactFilter())
+    trace_log.addHandler(payload_handler)
+    try:
+        yield payload_buffer
+    finally:
+        trace_log.removeHandler(payload_handler)
 
-    def extract_code_line(self, s):
-        # Extract the source code line from a stack trace entry.
-        # Filter out empty lines, "File ..." lines, and caret annotation
-        # lines (e.g. "~~^~~~~~") added in Python 3.13+.
-        lines = s.split("\n")
-        for line in reversed(lines):
-            stripped = line.strip()
-            if not stripped:
-                continue
-            if stripped.startswith("File "):
-                continue
-            if all(c in " ~^" for c in stripped):
-                continue
-            return stripped
-        return lines[-2].strip()
+
+def extract_code_line(s):
+    # Extract the source code line from a stack trace entry.
+    # Filter out empty lines, "File ..." lines, and caret annotation
+    # lines (e.g. "~~^~~~~~") added in Python 3.13+.
+    lines = s.split("\n")
+    for line in reversed(lines):
+        stripped = line.strip()
+        if not stripped:
+            continue
+        if stripped.startswith("File "):
+            continue
+        if all(c in " ~^" for c in stripped):
+            continue
+        return stripped
+    return lines[-2].strip()
+
+
+class TestProvenanceTracingStackTraces(TestCase):
+    hw_classification = HardwareClassification.CPU
 
     @torch._inductor.config.patch({"trace.provenance_tracking_level": 2})
     def test_tlparse_kernel_stack_traces_cpu(self):
@@ -644,14 +654,14 @@ class TestProvenanceTracingStackTraces(TestCase):
         for _ in range(2):
             torch._dynamo.reset()
             reset_inductor_kernel_provenance_debug_handle()
-            with self._setup_provenance_capture() as payload_buffer:
+            with _setup_provenance_capture() as payload_buffer:
                 compiled = torch.compile(model)
                 compiled(*example_inputs)
                 payload_content = payload_buffer.getvalue().strip()
                 data = json.loads(payload_content)
                 self.assertEqual(set(data.keys()), set(expected.keys()))
                 for key, expected_lines in expected.items():
-                    actual_lines = [self.extract_code_line(s) for s in data[key]]
+                    actual_lines = [extract_code_line(s) for s in data[key]]
                     self.assertEqual(
                         sorted(actual_lines),
                         sorted(expected_lines),
@@ -674,7 +684,7 @@ class TestProvenanceTracingStackTraces(TestCase):
         )
         torch._dynamo.reset()
         reset_inductor_kernel_provenance_debug_handle()
-        with self._setup_provenance_capture() as payload_buffer:
+        with _setup_provenance_capture() as payload_buffer:
             compiled = torch.compile(model)
             _, (code,) = run_and_get_code(compiled, *example_inputs)
             handles = set(json.loads(payload_buffer.getvalue().strip()))
@@ -710,7 +720,7 @@ class TestProvenanceTracingStackTraces(TestCase):
         )
         torch._dynamo.reset()
         reset_inductor_kernel_provenance_debug_handle()
-        with self._setup_provenance_capture() as payload_buffer:
+        with _setup_provenance_capture() as payload_buffer:
             compiled = torch.compile(model)
             compiled(*example_inputs)
             handles = set(json.loads(payload_buffer.getvalue().strip()))
@@ -741,6 +751,71 @@ class TestProvenanceTracingStackTraces(TestCase):
         self.assertEqual(markers, handles)
         self.assertTrue(any(n.startswith("## Call CompiledFxGraph ") for n in names))
 
+    @torch._inductor.config.patch("trace.provenance_tracking_level", 0)
+    def test_no_kernel_information_without_provenance_tracking(self):
+        """Test that kernel_information.json is not generated without provenance tracking."""
+
+        class SimpleModel(torch.nn.Module):
+            def forward(self, x):
+                return x * 2.0
+
+        model = SimpleModel()
+        x = torch.randn(4, 8)
+
+        # Compile with AOTI but without provenance tracking
+        with tempfile.TemporaryDirectory() as temp_dir:
+            ep = torch.export.export(model, (x,), strict=False)
+            pt2_file = os.path.join(temp_dir, "model.pt2")
+            torch._inductor.aoti_compile_and_package(ep, package_path=pt2_file)
+
+            # Extract and check kernel_information.json was NOT created in the package
+            extract_dir = os.path.join(temp_dir, "extracted")
+            os.makedirs(extract_dir, exist_ok=True)
+            with zipfile.ZipFile(pt2_file, "r") as zip_ref:
+                zip_ref.extractall(extract_dir)
+
+            expected_json_path = os.path.join(extract_dir, "kernel_information.json")
+            self.assertFalse(
+                os.path.exists(expected_json_path),
+                "kernel_information.json should not exist in package when provenance tracking is disabled",
+            )
+
+    @unittest.skipIf(
+        IS_MACOS,
+        "MacOS generates different debug handles",
+    )
+    @torch._inductor.config.patch("trace.provenance_tracking_level", 1)
+    def test_cpu_extern_kernel(self):
+        class Foo(torch.nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.conv = torch.nn.Conv2d(16, 33, 3)
+
+            def forward(self, x):
+                return self.conv(x)
+
+        model = Foo()
+        x = torch.randn(20, 16, 50, 100)
+        with _setup_provenance_capture() as payload_buffer:
+            reset_inductor_kernel_provenance_debug_handle()
+            ep = torch.export.export(model, (x,))
+            torch._inductor.aoti_compile_and_package(ep)
+            payload_content = payload_buffer.getvalue().strip()
+            data = json.loads(payload_content)
+
+            keys = [k.split(":")[0] for k in data]
+            self.assertTrue("aoti_torch_cpu_convolution" in keys)
+
+
+class TestProvenanceTracingStackTracesDevice(TestCase):
+    hw_classification = HardwareClassification.ACCELERATOR
+
+    def setUp(self):
+        super().setUp()
+        device = self.get_primary_device()
+        if not has_triton_for_device(device):
+            self.skipTest(f"requires Triton on {device}")
+
     @requires_gpu_and_triton
     @unittest.skipIf(not torch.autograd.kineto_available(), "Kineto is required")
     @torch._inductor.config.patch(
@@ -751,11 +826,15 @@ class TestProvenanceTracingStackTraces(TestCase):
             "shape_padding": False,
         }
     )
-    def test_provenance_profiler_markers_repeated_extern_kernel(self):
+    def test_provenance_profiler_markers_repeated_extern_kernel(self, device):
+        device_type = torch.device(device).type
+        if device_type not in ("cuda", "xpu"):
+            self.skipTest(f"profiler activity is not configured for {device_type}")
+
         def f(a, b, c):
             return (a @ b) @ c
 
-        inputs = [torch.randn(64, 64, device=GPU_TYPE) for _ in range(3)]
+        inputs = [torch.randn(64, 64, device=device) for _ in range(3)]
         torch._dynamo.reset()
         reset_inductor_kernel_provenance_debug_handle()
         payload_buffer = io.StringIO()
@@ -778,10 +857,10 @@ class TestProvenanceTracingStackTraces(TestCase):
             trace_path = os.path.join(tmp, "trace.json")
             activity = {"cuda": ProfilerActivity.CUDA, "xpu": ProfilerActivity.XPU}
             with torch.profiler.profile(
-                activities=[ProfilerActivity.CPU, activity[GPU_TYPE]]
+                activities=[ProfilerActivity.CPU, activity[device_type]]
             ) as prof:
                 compiled(*inputs)
-                torch.accelerator.synchronize()
+                torch.get_device_module(device).synchronize(device)
             prof.export_chrome_trace(trace_path)
             with open(trace_path) as trace_file:
                 events = json.load(trace_file)["traceEvents"]
@@ -797,7 +876,7 @@ class TestProvenanceTracingStackTraces(TestCase):
         launches = {
             e["args"]["correlation"]: e
             for e in events
-            if e.get("cat") in (f"{GPU_TYPE}_runtime", f"{GPU_TYPE}_driver")
+            if e.get("cat") in (f"{device_type}_runtime", f"{device_type}_driver")
             and "correlation" in e.get("args", {})
         }
         kernel_launches = sorted(
@@ -825,8 +904,7 @@ class TestProvenanceTracingStackTraces(TestCase):
     @torch._inductor.config.patch({"trace.provenance_tracking_level": 2})
     @requires_gpu_and_triton
     @config.patch("shape_padding", False)
-    def test_tlparse_kernel_stack_traces(self):
-        device = GPU_TYPE
+    def test_tlparse_kernel_stack_traces(self, device):
         model = Model4().to(device)
         x = torch.randn(8, 10).to(device)
         a = torch.randn(10, 20).to(device)
@@ -861,14 +939,14 @@ class TestProvenanceTracingStackTraces(TestCase):
             # reset cache
             torch._dynamo.reset()
             reset_inductor_kernel_provenance_debug_handle()
-            with self._setup_provenance_capture() as payload_buffer:
+            with _setup_provenance_capture() as payload_buffer:
                 compiled = torch.compile(model)
                 compiled(*example_inputs)
                 payload_content = payload_buffer.getvalue().strip()
                 data = json.loads(payload_content)
                 self.assertEqual(set(data.keys()), set(expected.keys()))
                 for key, expected_lines in expected.items():
-                    actual_lines = [self.extract_code_line(s) for s in data[key]]
+                    actual_lines = [extract_code_line(s) for s in data[key]]
                     self.assertEqual(
                         sorted(actual_lines),
                         sorted(expected_lines),
@@ -879,17 +957,17 @@ class TestProvenanceTracingStackTraces(TestCase):
         {"trace.provenance_tracking_level": 2, "max_autotune_gemm_backends": "ATEN"}
     )
     @requires_gpu_and_triton
-    def test_deferred_triton_kernels(self):
+    def test_deferred_triton_kernels(self, device):
         def foo(m, inp):
             a = m(inp)
             return a
 
         foo_c = torch.compile(mode="max-autotune-no-cudagraphs")(foo)
 
-        m = torch.nn.Linear(512, 512, bias=True).half().to(GPU_TYPE)
-        inp = torch.rand([1, 512]).half().to(GPU_TYPE)
+        m = torch.nn.Linear(512, 512, bias=True).half().to(device)
+        inp = torch.rand([1, 512]).half().to(device)
 
-        with self._setup_provenance_capture() as payload_buffer:
+        with _setup_provenance_capture() as payload_buffer:
             with torch.no_grad():
                 _, out_code = run_and_get_code(foo_c, m, inp)
             payload_content = payload_buffer.getvalue().strip()
@@ -924,14 +1002,15 @@ class TestProvenanceTracingStackTraces(TestCase):
     @requires_gpu_and_triton
     @torch._inductor.config.patch("trace.provenance_tracking_level", 1)
     @config.patch("shape_padding", False)
-    def test_kernel_information_generation(self):
+    def test_kernel_information_generation(self, device):
         """Test basic kernel information generation in AOTI packages."""
 
-        model = Model4().to(GPU_TYPE)
-        x = torch.randn(8, 10, device=GPU_TYPE)
-        a = torch.randn(10, 20, device=GPU_TYPE)
-        b = torch.randn(20, 30, device=GPU_TYPE)
-        c = _bias_like_addmm_input(GPU_TYPE)
+        device_type = torch.device(device).type
+        model = Model4().to(device)
+        x = torch.randn(8, 10, device=device)
+        a = torch.randn(10, 20, device=device)
+        b = torch.randn(20, 30, device=device)
+        c = _bias_like_addmm_input(device)
         inputs = (x, a, b, c)
 
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -996,14 +1075,14 @@ class TestProvenanceTracingStackTraces(TestCase):
                     ],
                     "pre_grad_nodes": ["gelu_default", "addmm_default"],
                 },
-                f"aoti_torch_{GPU_TYPE}_mm_out:1": {
+                f"aoti_torch_{device_type}_mm_out:1": {
                     "stack_traces": [
                         "x = self.fc1(x)",
                     ],
                     "post_grad_nodes": ["mm_default_1"],
                     "pre_grad_nodes": ["linear_default"],
                 },
-                f"aoti_torch_{GPU_TYPE}_mm_out:4": {
+                f"aoti_torch_{device_type}_mm_out:4": {
                     "stack_traces": [
                         "y = torch.addmm(c, d, b)",
                     ],
@@ -1036,7 +1115,7 @@ class TestProvenanceTracingStackTraces(TestCase):
             triton_poi_0 = kernel_info["triton_poi_fused_addmm_relu_sigmoid_0:2"]
             self.assertIsNone(triton_poi_0["extern_semantic_key"])
 
-            mm_out_1 = kernel_info[f"aoti_torch_{GPU_TYPE}_mm_out:1"]
+            mm_out_1 = kernel_info[f"aoti_torch_{device_type}_mm_out:1"]
             # Single pre_grad_node "linear_default" -> extern_semantic_key fallback
             self.assertEqual(mm_out_1["extern_semantic_key"], "linear_default")
             self.assertEqual(mm_out_1["input_shapes"], [[8, 10], [10, 16]])
@@ -1046,7 +1125,7 @@ class TestProvenanceTracingStackTraces(TestCase):
             self.assertEqual(mm_out_1["output_shape"], [8, 16])
             self.assertEqual(mm_out_1["output_dtype"], "torch.float32")
 
-            mm_out_4 = kernel_info[f"aoti_torch_{GPU_TYPE}_mm_out:4"]
+            mm_out_4 = kernel_info[f"aoti_torch_{device_type}_mm_out:4"]
             self.assertEqual(mm_out_4["extern_semantic_key"], "addmm_default")
             self.assertEqual(mm_out_4["input_shapes"], [[10, 20], [20, 30]])
             self.assertEqual(
@@ -1055,6 +1134,8 @@ class TestProvenanceTracingStackTraces(TestCase):
             self.assertEqual(mm_out_4["output_shape"], [10, 30])
             self.assertEqual(mm_out_4["output_dtype"], "torch.float32")
 
+
+class _ProvenanceTracingAOTIBase(TestCase):
     def _aoti_compile_and_load(self, model, inputs, temp_dir):
         ep = torch.export.export(model, inputs, strict=False)
         pt2_file = os.path.join(temp_dir, "model.pt2")
@@ -1080,6 +1161,10 @@ class TestProvenanceTracingStackTraces(TestCase):
         for e, bound in zip(records, next_starts + [wrapper.time_range.end]):
             self.assertLessEqual(e.time_range.end, bound, e.name)
         return records
+
+
+class TestProvenanceTracingAOTICUDA(_ProvenanceTracingAOTIBase):
+    hw_classification = HardwareClassification.CUDA
 
     @requires_cuda_and_triton
     @unittest.skipIf(not torch.autograd.kineto_available(), "Kineto is required")
@@ -1143,6 +1228,10 @@ class TestProvenanceTracingStackTraces(TestCase):
         triton_kernels = [k.rpartition(":")[0] for k in kernel_info if "triton_" in k]
         self.assertEqual(len(triton_kernels), 2)
         self.assertEqual(len(set(triton_kernels)), 1)
+
+
+class TestProvenanceTracingStackTracesGeneric(_ProvenanceTracingAOTIBase):
+    hw_classification = HardwareClassification.GENERIC
 
     @config.patch(
         {
@@ -1248,35 +1337,6 @@ class TestProvenanceTracingStackTraces(TestCase):
         ]
         self.assertEqual(enclosing.name, f"inductor_provenance:{keys[2]}")
 
-    @torch._inductor.config.patch("trace.provenance_tracking_level", 0)
-    def test_no_kernel_information_without_provenance_tracking(self):
-        """Test that kernel_information.json is not generated without provenance tracking."""
-
-        class SimpleModel(torch.nn.Module):
-            def forward(self, x):
-                return x * 2.0
-
-        model = SimpleModel()
-        x = torch.randn(4, 8)
-
-        # Compile with AOTI but without provenance tracking
-        with tempfile.TemporaryDirectory() as temp_dir:
-            ep = torch.export.export(model, (x,), strict=False)
-            pt2_file = os.path.join(temp_dir, "model.pt2")
-            torch._inductor.aoti_compile_and_package(ep, package_path=pt2_file)
-
-            # Extract and check kernel_information.json was NOT created in the package
-            extract_dir = os.path.join(temp_dir, "extracted")
-            os.makedirs(extract_dir, exist_ok=True)
-            with zipfile.ZipFile(pt2_file, "r") as zip_ref:
-                zip_ref.extractall(extract_dir)
-
-            expected_json_path = os.path.join(extract_dir, "kernel_information.json")
-            self.assertFalse(
-                os.path.exists(expected_json_path),
-                "kernel_information.json should not exist in package when provenance tracking is disabled",
-            )
-
     def test_create_kernel_information_json_function(self):
         """Test the create_kernel_information_json function directly."""
         # Test with empty state
@@ -1297,32 +1357,6 @@ class TestProvenanceTracingStackTraces(TestCase):
         finally:
             get_kernel_information_jsons().clear()
             get_kernel_information_jsons().update(previous)
-
-    @unittest.skipIf(
-        IS_MACOS,
-        "MacOS generates different debug handles",
-    )
-    @torch._inductor.config.patch("trace.provenance_tracking_level", 1)
-    def test_cpu_extern_kernel(self):
-        class Foo(torch.nn.Module):
-            def __init__(self) -> None:
-                super().__init__()
-                self.conv = torch.nn.Conv2d(16, 33, 3)
-
-            def forward(self, x):
-                return self.conv(x)
-
-        model = Foo()
-        x = torch.randn(20, 16, 50, 100)
-        with self._setup_provenance_capture() as payload_buffer:
-            reset_inductor_kernel_provenance_debug_handle()
-            ep = torch.export.export(model, (x,))
-            torch._inductor.aoti_compile_and_package(ep)
-            payload_content = payload_buffer.getvalue().strip()
-            data = json.loads(payload_content)
-
-            keys = [k.split(":")[0] for k in data]
-            self.assertTrue("aoti_torch_cpu_convolution" in keys)
 
     def test_create_kernel_information_json_with_synthetic_data(self):
         """Test create_kernel_information_json with synthetic globals."""
@@ -1563,7 +1597,7 @@ class TestProvenanceTracingStackTraces(TestCase):
             self.assertNotIn("output_dtype", non_tensor_output_metadata)
 
 
-instantiate_parametrized_tests(TestProvenanceTracingStackTraces)
+instantiate_parametrized_tests(TestProvenanceTracingStackTracesGeneric)
 
 
 class ProvenanceTracingKernelContextTemplate:
@@ -2018,6 +2052,9 @@ class TestProvenanceTracingModuleFqn(TestCase):
         self.assertEqual([r["weight_fqns"] for r in records if r["weight_fqns"]], [])
 
 
+instantiate_device_type_tests(
+    TestProvenanceTracingStackTracesDevice, globals(), except_for="cpu", allow_xpu=True
+)
 instantiate_parametrized_tests(TestProvenanceTracingModuleFqn)
 
 

@@ -10,6 +10,7 @@ from torch._inductor.virtualized import V
 from torch.testing._internal.common_device_type import (
     expectedFailureXPU,
     instantiate_device_type_tests,
+    skipXPUIf,
 )
 from torch.testing._internal.common_utils import (
     HardwareClassification,
@@ -100,7 +101,7 @@ class TestPersistentReductionLanes(TestCase):
         with config.patch(patches):
             self.check(fn, device)
 
-    @expectedFailureXPU  # https://github.com/intel/torch-xpu-ops/issues/6638
+    @skipXPUIf(True, "inline asm is PTX/AMDGCN only")
     def test_three_output_asm_stack(self, device):
         op, suffix, reg = (
             ("v_add_f32", "", "v") if torch.version.hip else ("add.f32", ";", "f")
