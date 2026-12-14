@@ -5075,8 +5075,8 @@ print("tunableop_keys_ok")
                     gemms.append(max(kernels, key=lambda evt: float(evt.get("dur", 0.0))))
                 # The ROCm carveout sets SM_COUNT_TARGET which may change the number
                 # of workgroups launched. The assertions check that the kernels are
-                # launched on the same stream and the grid sizes for no target and
-                # target of 0 are the same.
+                # launched on the same stream and the initial grid matches the grid
+                # after clearing the carveout.
                 durations = [float(evt.get("dur", 0.0)) for evt in gemms]
                 info = f"cu_count={cu_count} durations(us) no_carveout={durations[0]} carveout_0={durations[1]} carveout={durations[2]} no_carveout_again={durations[3]}"
                 tids = [int(evt.get("tid", 0)) for evt in gemms]
