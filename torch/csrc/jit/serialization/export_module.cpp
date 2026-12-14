@@ -39,11 +39,6 @@
 #include <utility>
 #include <vector>
 
-#ifdef _WIN32
-#include <c10/util/Unicode.h>
-#include <filesystem>
-#endif
-
 namespace torch::jit {
 
 CompilationOptions getOptionsFromGlobal() {
@@ -869,13 +864,7 @@ void ExportModule(
     return;
   }
   std::ofstream ofile;
-  ofile.open(
-#ifdef _WIN32
-      std::filesystem::path(c10::u8u16(filename)),
-#else
-      filename,
-#endif
-      std::ios::binary | std::ios::out);
+  ofile.open(filename, std::ios::binary | std::ios::out);
   if (ofile.fail()) {
     std::stringstream message;
     if (errno == ENOENT) {

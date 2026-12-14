@@ -28,8 +28,6 @@
 
 #ifdef _WIN32
 #include <Windows.h>
-#include <c10/util/Unicode.h>
-#include <filesystem>
 #endif // _WIN32
 
 namespace caffe2 {
@@ -702,9 +700,22 @@ PyTorchStreamWriter::PyTorchStreamWriter(
     const std::string& file_name,
     bool compute_crc32,
     uint64_t alignment)
+    : PyTorchStreamWriter(file_name, nullptr, compute_crc32, alignment) {}
+
+PyTorchStreamWriter::PyTorchStreamWriter(
+    const std::string& file_name,
+    const std::function<std::ofstream()>& open_stream,
+    bool compute_crc32,
+    uint64_t alignment)
     : archive_name_(basename(file_name)),
       compute_crc32_(compute_crc32),
       alignment_(alignment) {
+  if (archive_name_.empty()) {
+    CAFFE_THROW("invalid file name: ", file_name);
+  }
+  if (open_stream) {
+    file_stream_ = open_stream();
+  }
   setup(file_name);
 }
 
@@ -724,21 +735,11 @@ void PyTorchStreamWriter::setup(const string& file_name) {
   memset(ar_.get(), 0, sizeof(mz_zip_archive));
   archive_name_plus_slash_ = archive_name_ + "/"; // for writeRecord().
 
-  if (archive_name_.size() == 0) {
-    CAFFE_THROW("invalid file name: ", file_name);
-  }
-
   const std::string dir_name = parentdir(file_name);
-  if (!dir_name.empty()) {
-#ifdef _WIN32
-    std::error_code ec;
-    bool dir_exists = std::filesystem::is_directory(
-        std::filesystem::path(c10::u8u16(dir_name)), ec);
-#else
+  if (!file_stream_.is_open() && !dir_name.empty()) {
     struct stat st;
     bool dir_exists =
         (stat(dir_name.c_str(), &st) == 0 && (st.st_mode & S_IFDIR));
-#endif
     TORCH_CHECK(
         dir_exists, "Parent directory ", dir_name, " does not exist.");
   }
@@ -748,13 +749,11 @@ void PyTorchStreamWriter::setup(const string& file_name) {
     valid("opening archive ", file_name.c_str());
     try {
       file_stream_.exceptions(std::ios_base::failbit | std::ios_base::badbit);
-      file_stream_.open(
-#ifdef _WIN32
-          std::filesystem::path(c10::u8u16(file_name)),
-#else
-          file_name,
-#endif
-          std::ofstream::out | std::ofstream::trunc | std::ofstream::binary);
+      if (!file_stream_.is_open()) {
+        file_stream_.open(
+            file_name,
+            std::ofstream::out | std::ofstream::trunc | std::ofstream::binary);
+      }
     } catch (const std::ios_base::failure&) {
 #ifdef _WIN32
       // Windows have verbose error code, we prefer to use it than std errno.
