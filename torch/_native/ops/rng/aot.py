@@ -15,6 +15,7 @@ class Distribution(NativeCoverage):
     DISPATCH_KEY = "CUDA"
     KERNEL_MODULE = "cutedsl_kernels.py"
     STRUCTURED = False
+    SPLITS_INPUTS = True
     ARCHS = _CFG.pointwise_aot_archs()
 
     def __init__(self, kind: str) -> None:
@@ -22,12 +23,21 @@ class Distribution(NativeCoverage):
         self.ATEN_OP: str = kind + "_"
 
     def kernel_precompile_grid(self) -> list[dict[str, Any]]:
-        return [dict(kind=self.kind, capture=[False, True], eligible=True)]
+        return [
+            dict(
+                kind=self.kind,
+                capture=[False, True],
+                strided=[False, True],
+                eligible=True,
+            )
+        ]
 
     def cpp_includes(self) -> str:
         return "\n".join(
             (
                 "#include <ATen/cuda/CUDAGeneratorImpl.h>",
+                "#include <ATen/MemoryOverlap.h>",
+                "#include <ATen/TensorIterator.h>",
                 "#include <ATen/ops/from_blob.h>",
                 "#include <c10/cuda/CUDAGraphsC10Utils.h>",
                 "#include <c10/core/impl/COW.h>",
@@ -36,13 +46,16 @@ class Distribution(NativeCoverage):
         )
 
     def _checks(self) -> str:
-        common = """
-if (!self.is_cuda() || self.scalar_type() != at::kFloat || !self.is_contiguous() ||
-    self.is_neg() || self.is_conj() || self._is_zerotensor() || generator.has_value() ||
-    self.numel() == 0 || self.numel() > (INT32_MAX - 1) / 4 + 1 ||
-    reinterpret_cast<uintptr_t>(self.const_data_ptr()) % 4 ||
-    c10::impl::cow::is_cow_data_ptr(self.storage().data_ptr())) return false;
+        common = (
+            _CFG.pointwise_aot_arch_check()
+            + """
+if (!self.is_cuda() || self.scalar_type() != at::kFloat || self.layout() != at::kStrided ||
+    self._is_zerotensor() ||
+    (generator.has_value() && !generator->device().is_cuda()) ||
+    reinterpret_cast<uintptr_t>(self.const_data_ptr()) % 4) return false;
+at::assert_no_internal_overlap(self);
 """
+        )
         if self.kind == "uniform":
             return (
                 common
@@ -59,38 +72,58 @@ if (!(from >= -limit && from <= to && to <= limit && to - from <= limit)) return
     def cpp_dispatch_prelude(self) -> str:
         return (
             self._checks()
+            + "if (!self.numel()) { aot_result = self; return true; }\n"
+            + "auto iterator = at::TensorIterator::borrowing_nullary_op(self);\n"
+            + "const bool strided = !iterator.is_contiguous();\n"
             + "const bool capture = c10::cuda::currentStreamCaptureStatusMayInitCtx() == c10::cuda::CaptureStatus::Active;"
         )
 
     def cpp_dispatch(self, spec: dict[str, Any]) -> str:
-        return "capture" if spec["capture"] else "!capture"
+        return ("capture" if spec["capture"] else "!capture") + (
+            " && strided" if spec.get("strided", False) else " && !strided"
+        )
 
     def cpp_launch(self, spec: dict[str, Any], launch_fn: str) -> str:
         if self.kind == "uniform":
             params = "const float b = float(from), c = float(to), a = c - b;"
         else:
             params = "const float a = float(std), b = float(mean), c = 0;"
+        if spec.get("strided", False):
+            view = "at::DimVector shape(32, 1), strides(32, 0);\nfor (int d = 0; d < sub.ndim(); ++d) { shape[d] = sub.shape()[d]; strides[d] = sub.strides(0)[d] / self.element_size(); }"
+        else:
+            view = "at::DimVector shape{sub.numel()}, strides{1};"
         return f"""
-const int64_t n = self.numel();
+auto* gen = at::get_generator_or_default<at::CUDAGeneratorImpl>(generator,
+    at::cuda::detail::getDefaultCUDAGenerator(self.get_device()));
+if (!iterator.can_use_32bit_indexing()) {{
+  const int64_t grid = std::min<int64_t>((iterator.numel() + {_CFG.RNG_BLOCK - 1}) / {_CFG.RNG_BLOCK},
+      _naot_props->multiProcessorCount * (_naot_props->maxThreadsPerMultiProcessor / {_CFG.RNG_BLOCK}));
+  const uint64_t increment = uint64_t((iterator.numel() - 1) / (grid * {_CFG.RNG_BLOCK * 4}) + 1) * 4;
+  std::lock_guard<std::mutex> lock(gen->mutex_);
+  gen->philox_cuda_state(increment);
+}}
+for (auto& sub : iterator.with_32bit_indexing()) {{
+const int64_t n = sub.numel();
+{view}
+const auto offset_bytes = reinterpret_cast<intptr_t>(sub.data_ptr(0)) - reinterpret_cast<intptr_t>(self.const_data_ptr());
+auto target = at::empty({{0}}, self.options()).set_(self.storage(), self.storage_offset() + offset_bytes / self.element_size(), shape, strides);
 const int32_t grid = std::min<int64_t>((n + {_CFG.RNG_BLOCK - 1}) / {_CFG.RNG_BLOCK},
     _naot_props->multiProcessorCount * (_naot_props->maxThreadsPerMultiProcessor / {_CFG.RNG_BLOCK}));
 const int32_t iterations = (n - 1) / (int64_t(grid) * {_CFG.RNG_BLOCK * 4}) + 1;
-auto* gen = at::get_generator_or_default<at::CUDAGeneratorImpl>(generator,
-    at::cuda::detail::getDefaultCUDAGenerator(self.get_device()));
 at::PhiloxCudaState state;
 {{
   std::lock_guard<std::mutex> lock(gen->mutex_);
   state = gen->philox_cuda_state(uint64_t(iterations) * 4);
 }}
 TORCH_INTERNAL_ASSERT(state.captured_ == capture);
-// Capture views borrow graph state; eager views are unused.
 auto options = at::TensorOptions().dtype(at::kLong).device(capture ? self.device() : at::Device(at::kCPU));
 auto seed = at::from_blob(capture ? static_cast<void*>(state.seed_.ptr) : &state.seed_.val, {{1}}, options);
-auto offset = at::from_blob(capture ? static_cast<void*>(state.offset_.ptr) : &state.offset_.val, {{1}}, options);
+auto rng_offset = at::from_blob(capture ? static_cast<void*>(state.offset_.ptr) : &state.offset_.val, {{1}}, options);
 {params}
-{launch_fn}(self.view({{-1}}), seed, offset,
+{launch_fn}(target, seed, rng_offset,
     capture ? 0 : int64_t(state.seed_.val), capture ? 0 : int64_t(state.offset_.val),
-    int64_t(state.offset_intragraph_), a, b, c, iterations, grid, at::cuda::getCurrentCUDAStream());
+    int64_t(state.offset_intragraph_), a, b, c, iterations, grid, int32_t(sub.ndim()), int32_t(self.is_neg()), at::cuda::getCurrentCUDAStream());
+}}
 aot_result = self;
 """
 

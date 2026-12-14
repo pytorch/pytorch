@@ -221,8 +221,9 @@ as eager, register overrides for the **functional** variant too.
 ### Scalar arguments and type promotion
 
 Functor annotations select operand/result precision; TensorIterator supplies promotion. JIT and AOT share the functor contract.
+`StorageScalar` uses TI's common dtype, `ComputeScalar` uses opmath, and `OutputScalar` follows native output-type specialization.
 
-The [`_scalar_arg_coercer`](registry.py) wraps supported boxed numbers on CPU, declining unsupported promotion before predicates. Native fallback receives the original arguments; the implementation defines the precision checks.
+The [`_scalar_arg_coercer`](registry.py) uses ATen's wrapped-scalar factory for supported boxed numbers, including calls with only 0D tensors. TensorIterator retains their weak promotion priority. Native fallback receives the original arguments.
 
 Functional results restore weak dtype within the same numeric kind; mutations preserve aliases, and device wrapped numbers remain tensors to avoid host reads.
 

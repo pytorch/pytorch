@@ -9,10 +9,11 @@ from ...cutedsl import launch
 from ...cutedsl.aot import export_args
 from ...cutedsl.config import POINTWISE_TMA_SHAPES
 from ...cutedsl.dtypes import torch2cute
-from ...cutedsl.types import NumericType
+from ...cutedsl.types import Index, MathResult, NumericType, Scalar
 from . import ops
 from ._packing import flat_copy, FLAT_ELEMENTS_PER_THREAD, FLAT_THREADS
-from .kernel import _ElementwiseVec, _fake_vec
+from .export_metadata import COPY_LAYOUTS
+from .kernel import _ElementwiseStrided, _ElementwiseVec, _fake_iteration, _fake_vec
 from .layout import TmaLayout
 from .table import POINTWISE_DEF_TABLE
 from .tma import ElementwiseTma
@@ -40,6 +41,122 @@ class _Arithmetic:
         op([x0, x1, x2][: op.nin], [y], (self.scalar_type(c0),)[: op.nconsts], stream)
 
 
+class _HostScalarArithmetic(_Arithmetic):
+    @cute.jit
+    def __call__(
+        self,
+        x0: cute.Tensor,
+        x1: cute.Tensor,
+        x2: cute.Tensor,
+        y: cute.Tensor,
+        c0: cutlass.Float32,
+        c1: cutlass.Float32,
+        stream: cuda.CUstream,
+    ) -> None:
+        op = self.op
+        op(
+            [x0, self.scalar_type(c1)],
+            [y],
+            (self.scalar_type(c0),)[: op.nconsts],
+            stream,
+        )
+
+
+class _RuntimeStrided(_ElementwiseStrided):
+    @cute.jit
+    def _load_input(self, k: int, operand: Any, offset: Index, consts: Any) -> Scalar:
+        value = cutlass.Float32(0)
+        if consts[k + 1] == 2:
+            value = consts[5]
+        elif consts[k + 1] == 0:
+            view = cute.make_tensor(
+                cute.recast_ptr(operand.iterator, dtype=cutlass.Float32) + offset,
+                cute.make_layout(1),
+            )
+            value = cutlass.Float32(view[0])
+            if cutlass.const_expr(
+                self.input_types[k] is cutlass.BFloat16 and not self.output_arguments[k]
+            ):
+                value = cutlass.Float32(cutlass.BFloat16(value))
+        else:
+            view = cute.make_tensor(
+                cute.recast_ptr(operand.iterator, dtype=cutlass.BFloat16) + offset,
+                cute.make_layout(1),
+            )
+            value = cutlass.Float32(cutlass.BFloat16(view[0]))
+        if cutlass.const_expr(self.output_arguments[k]):
+            if consts[4] & 1:
+                value = cutlass.Float32(cutlass.BFloat16(value))
+        return value
+
+    @cute.jit
+    def _convert(self, k: int, value: Scalar) -> Scalar:
+        if cutlass.const_expr(self.output_arguments[k]):
+            return cutlass.Float32(value)
+        return self.argument_types[k](value)
+
+    @cute.jit
+    def _evaluate(self, vals: tuple[Scalar, ...], consts: Any) -> MathResult:
+        if cutlass.const_expr(self.fn.__name__ == "_div"):
+            result = cutlass.Float32(0)
+            if consts[2] == 2:
+                result = cutlass.Float32(vals[0]) * consts[5]
+            else:
+                result = self.fn(*vals, *consts[: self.nconsts])
+        else:
+            result = self.fn(*vals, *consts[: self.nconsts])
+        return result
+
+    @cute.jit
+    def _store_output(
+        self, operand: cute.Tensor, offset: Index, value: Scalar, consts: Any
+    ) -> None:
+        value = -value if consts[4] & 2 else value
+        if consts[4] & 1 == 0:
+            float_target = cute.make_tensor(
+                cute.recast_ptr(operand.iterator, dtype=cutlass.Float32) + offset,
+                cute.make_layout(1),
+            )
+            float_target[0] = cutlass.Float32(value)
+        else:
+            bf_target = cute.make_tensor(
+                cute.recast_ptr(operand.iterator, dtype=cutlass.BFloat16) + offset,
+                cute.make_layout(1),
+            )
+            bf_target[0] = value.to(cutlass.BFloat16)
+
+
+class _GenericArithmetic:
+    def __init__(self, op: _ElementwiseStrided, scalar_type: NumericType) -> None:
+        self.op: _ElementwiseStrided = op
+        self.scalar_type: NumericType = scalar_type
+
+    @cute.jit
+    def __call__(
+        self,
+        x0: cute.Tensor,
+        x1: cute.Tensor,
+        x2: cute.Tensor,
+        y: cute.Tensor,
+        c0: cutlass.Float32,
+        c1: cutlass.Float32,
+        d0: cutlass.Int32,
+        d1: cutlass.Int32,
+        d2: cutlass.Int32,
+        dy: cutlass.Int32,
+        rank: cutlass.Int32,
+        stream: cuda.CUstream,
+    ) -> None:
+        op = self.op
+        op(
+            [x0, x1, x2][: op.nin],
+            [y],
+            (self.scalar_type(c0), d0, d1, d2, dy, c1),
+            rank,
+            stream,
+        )
+
+
 def build(spec: dict[str, Any]) -> dict[str, Any]:
     import torch
 
@@ -58,9 +175,9 @@ def build(spec: dict[str, Any]) -> dict[str, Any]:
     compute = torch2cute[signature.compute]
     casts = (torch2cute[signature.storage],) * row.nin
     results = tuple(torch2cute[d] for d in signature.results)
-    if spec["layout"] == "dense":
-        vector = spec["vec_bits"] // storage.width
-        op = _ElementwiseVec(
+    scalar_type = torch2cute[signature.arguments[row.nin]] if row.scalars else compute
+    if spec["layout"] == "generic":
+        generic_op = _RuntimeStrided(
             ops.get_fn(row.fn),
             row.nin,
             1,
@@ -68,12 +185,59 @@ def build(spec: dict[str, Any]) -> dict[str, Any]:
             compute,
             [storage],
             casts,
+            result_types=results,
+        )
+        if any(generic_op.output_arguments):
+            generic_op.out_types = (cutlass.Float32,)
+            generic_op.result_types = (cutlass.Float32,)
+        # FP32/BF16 alignment permits single BF16 stores instead of byte stores.
+        return export_args(
+            _GenericArithmetic(generic_op, scalar_type),
+            *[_fake_iteration(cutlass.Uint8, align=2) for _ in range(4)],
+            prefix=f"pointwise_{spec['op'].replace('.', '_')}_{spec['dtype']}_generic",
+            read_only=("x0", "x1", "x2"),
+        )
+    host_index = spec["scalar"] if spec["layout"] == "scalar" and spec["host"] else None
+    cpu_divisor = row.aten == "div.Tensor" and host_index == 1
+    if spec["layout"] in ("dense", "scalar"):
+        vector = spec["vec_bits"] // storage.width
+        nin = 1 if cpu_divisor else row.nin
+        scalar_inputs = tuple(
+            spec["layout"] == "scalar" and k == spec["scalar"] and not cpu_divisor
+            for k in range(nin)
+        )
+        host_scalars = tuple(k == host_index and not cpu_divisor for k in range(nin))
+        casts = tuple(
+            torch2cute[signature.arguments[k]] if host_scalars[k] else casts[k]
+            for k in range(nin)
+        )
+        op = _ElementwiseVec(
+            ops.get_fn("_mul" if cpu_divisor else row.fn),
+            nin,
+            1,
+            1 if cpu_divisor else len(row.scalars),
+            compute,
+            [storage],
+            casts,
             vectors_per_thread=spec["work_per_thread"],
             vector=vector,
+            scalar_inputs=scalar_inputs,
+            host_scalars=host_scalars,
             result_types=results,
         )
         tensors = [_fake_vec(storage, vector) for _ in range(4)]
         tag = f"v{spec['vec_bits']}_e{spec['work_per_thread']}"
+        if spec["layout"] == "scalar":
+            tag += f"_{'cpu' if spec['host'] else 'cuda'}_scalar{spec['scalar']}"
+            if not spec["host"]:
+                tensors[spec["scalar"]] = cute.runtime.make_fake_tensor(
+                    storage, (1,), stride=(1,), assumed_align=storage.width // 8
+                )
+        fn = (
+            _HostScalarArithmetic(op, scalar_type)
+            if host_index is not None and not cpu_divisor
+            else _Arithmetic(op, scalar_type)
+        )
     else:
         orientations = tuple(bool(spec["transpose"] & (1 << k)) for k in range(row.nin))
         shape = spec.get("shape", 0)
@@ -106,12 +270,15 @@ def build(spec: dict[str, Any]) -> dict[str, Any]:
             casts,
             results,
         )
-        inputs, outputs = op.fake_args(layout, (storage,) * row.nin)
+        inputs, outputs = op.fake_args(
+            layout,
+            (storage,) * row.nin,
+            dynamic=row.aten == "pow.Tensor_Tensor" and storage is cutlass.BFloat16,
+        )
         tensors = inputs + [inputs[0]] * (3 - row.nin) + outputs
         tag = f"t{spec['transpose']}" + (f"_s{shape}" if shape else "")
+        fn = _Arithmetic(op, scalar_type)
     prefix = spec["op"].replace(".", "_")
-    scalar_type = torch2cute[signature.arguments[row.nin]] if row.scalars else compute
-    fn = _Arithmetic(op, scalar_type)
     return export_args(
         fn,
         *tensors,
@@ -146,12 +313,33 @@ class _RuntimeCopy:
 
 
 def _build_copy(spec: dict[str, Any]) -> dict[str, Any]:
-    from .aot_copy import Copy
-
-    if spec["layout"] not in Copy.LAYOUTS:
+    if spec["layout"] not in COPY_LAYOUTS:
         raise ValueError(f"unknown transpose AOT layout: {spec['layout']}")
     width = spec["word"]
+    if spec["layout"] == "generic":
+        storage = _CUTE_WORD[width] if width else cutlass.Float32
+        operator = _ElementwiseStrided if width else _RuntimeStrided
+        op = operator(
+            ops.get_fn("_copy_bits" if width else "_copy_negative"),
+            1,
+            1,
+            1,
+            cutlass.Float32 if not width else storage,
+            [storage],
+            (storage,),
+            result_types=(storage,),
+        )
+        return export_args(
+            _GenericArithmetic(op, storage if width else cutlass.Int32),
+            *[
+                _fake_iteration(storage if width else cutlass.Uint8, align=width or 2)
+                for _ in range(4)
+            ],
+            prefix=f"copy_generic_w{width}",
+            read_only=("x0", "x1", "x2"),
+        )
     dtype = _CUTE_WORD[width]
+    two_d = spec.get("two_d", False)
     if spec["layout"] == "payload":
         tensors = [
             launch.fake_compact(dtype, (launch.sym(),), align=width) for _ in range(2)
@@ -165,6 +353,9 @@ def _build_copy(spec: dict[str, Any]) -> dict[str, Any]:
             spec["full"],
             spec["layout"] == "vector",
             tma=spec["layout"] == "tma",
+            two_d=two_d,
         )
     prefix = f"transpose_{spec['layout']}_w{width}_f{int(spec['full'])}"
+    if two_d:
+        prefix += "_2d"
     return export_args(op, *tensors, prefix=prefix, read_only=("src",))

@@ -10,12 +10,13 @@ from cutlass import Float32, Int32, Int64, Uint32, Uint64
 
 import torch
 from torch._native.instrumentation import instrumented_cutedsl_cache
+from torch._tensor_iterator import iteration_view, nullary_op
 
 from ...cutedsl import hw_caps as _hw, launch as _L
 from ...cutedsl.aot import export_args
 from ...cutedsl.dtypes import torch2cute
+from ...cutedsl.iteration import ITERATION_DIMS, iteration_offsets
 from ...cutedsl.types import Index, NumericType
-from ...utils.device import check_current
 from ._common import _BLOCK
 
 
@@ -68,9 +69,10 @@ def _uniform(x: Uint32) -> Float32:
 class _Distribution:
     # Each curand4 draw produces four FP32 elements.
 
-    def __init__(self, kind: str, is_capture: bool) -> None:
+    def __init__(self, kind: str, is_capture: bool, strided: bool = False) -> None:
         self.kind: str = kind
         self.is_capture: bool = is_capture
+        self.strided: bool = strided
 
     @cute.jit
     def __call__(
@@ -86,10 +88,30 @@ class _Distribution:
         argC: Float32,
         num_iters: Int32,
         grid_x: Int32,
+        rank: Int32,
+        negative: Int32,
         stream: cuda.CUstream,
     ) -> None:
+        divisors = []
+        if cutlass.const_expr(self.strided):
+            divisors = [
+                cute.fast_divmod_create_divisor_v2(mOut.shape[d])
+                for d in range(ITERATION_DIMS - 1)
+            ]
         self.kernel(
-            mOut, mSeed, mOff, seed_val, off_val, intra, argA, argB, argC, num_iters
+            mOut,
+            mSeed,
+            mOff,
+            seed_val,
+            off_val,
+            intra,
+            argA,
+            argB,
+            argC,
+            num_iters,
+            rank,
+            divisors,
+            negative,
         ).launch(grid=[grid_x, 1, 1], block=[_BLOCK, 1, 1], stream=stream)
 
     @cute.kernel
@@ -105,12 +127,15 @@ class _Distribution:
         argB: Float32,
         argC: Float32,
         num_iters: Int32,
+        rank: Int32,
+        divisors: Any,
+        negative: Int32,
     ) -> None:
         tidx, _, _ = cute.arch.thread_idx()
         bidx, _, _ = cute.arch.block_idx()
         gdim, _, _ = cute.arch.grid_dim()
 
-        n = mOut.shape[0]
+        n = cute.size(mOut)
         idx = Int64(bidx) * _BLOCK + Int64(tidx)
         if cutlass.const_expr(self.is_capture):
             seed = Uint64(mSeed[0])
@@ -135,10 +160,34 @@ class _Distribution:
             base_it = blk * Int32(_UNROLL)
             for u in cutlass.range_constexpr(_UNROLL):
                 self._one_iter(
-                    mOut, n, idx, tpg, stride, off4, base_it + u, state, params
+                    mOut,
+                    n,
+                    idx,
+                    tpg,
+                    stride,
+                    off4,
+                    base_it + u,
+                    state,
+                    params,
+                    rank,
+                    divisors,
+                    negative,
                 )
         for it in cutlass.range(full * Int32(_UNROLL), num_iters):
-            self._one_iter(mOut, n, idx, tpg, stride, off4, it, state, params)
+            self._one_iter(
+                mOut,
+                n,
+                idx,
+                tpg,
+                stride,
+                off4,
+                it,
+                state,
+                params,
+                rank,
+                divisors,
+                negative,
+            )
 
     @cute.jit
     def _one_iter(
@@ -152,6 +201,9 @@ class _Distribution:
         it: Index,
         state: tuple[Uint32, Uint32, Uint32, Uint32],
         params: tuple[Float32, Float32, Float32],
+        rank: Int32,
+        divisors: Any,
+        negative: Int32,
     ) -> None:
         c2, c3, k0, k1 = state
         argA, argB, argC = params
@@ -173,10 +225,32 @@ class _Distribution:
                 )
                 values.append(cute.math.sin(angle, fastmath=True) * scale * argA + argB)
                 values.append(cute.math.cos(angle, fastmath=True) * scale * argA + argB)
+        value = Float32(0)
         for slot in cutlass.range_constexpr(4):
             index = base + slot * tpg
             if index < n:
-                mOut[index] = mOut.element_type(values[slot])
+                value = -values[slot] if negative else values[slot]
+                if cutlass.const_expr(self.strided):
+                    offsets = iteration_offsets(
+                        [mOut], divisors, rank, Int32(index), [Int32(0)]
+                    )
+                    target = cute.make_tensor(
+                        mOut.iterator + offsets[0], cute.make_layout(1)
+                    )
+                    target[0] = mOut.element_type(value)
+                else:
+                    mOut[index] = mOut.element_type(value)
+
+
+def _fake_output(dtype: NumericType, strided: bool, alignment: int) -> cute.Tensor:
+    if strided:
+        return cute.runtime.make_fake_tensor(
+            dtype,
+            tuple(cute.sym_int32() for _ in range(ITERATION_DIMS)),
+            stride=tuple(cute.sym_int64() for _ in range(ITERATION_DIMS)),
+            assumed_align=alignment,
+        )
+    return _L.fake_compact(dtype, (_L.sym(),), align=alignment)
 
 
 def _log_key(
@@ -186,8 +260,9 @@ def _log_key(
     device: int,
     alignment: int,
     arch: tuple[int, int],
+    strided: bool = False,
 ) -> str:
-    return f"{kind} dtype={dtype} capture={is_capture} device={device} alignment={alignment} arch={arch}"
+    return f"{kind} dtype={dtype} capture={is_capture} device={device} alignment={alignment} arch={arch} strided={strided}"
 
 
 @instrumented_cutedsl_cache(
@@ -200,12 +275,13 @@ def _compile_philox(
     device: int,
     alignment: int,
     arch: tuple[int, int],
+    strided: bool = False,
 ) -> "Function":
-    out_fake = _L.fake_compact(dtype, (_L.sym(),), align=alignment)
+    out_fake = _fake_output(dtype, strided, alignment)
     st = _L.fake_compact(Int64, (1,), align=8)
     st2 = _L.fake_compact(Int64, (1,), align=8)
     return _L.compile_kernel(
-        _Distribution(kind, is_capture),
+        _Distribution(kind, is_capture, strided),
         out_fake,
         st,
         st2,
@@ -217,6 +293,8 @@ def _compile_philox(
         Float32(1.0),
         Int32(1),
         Int32(1),
+        Int32(1),
+        Int32(0),
         cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
         options=f"--gpu-arch=sm_{arch[0]}{arch[1]}",
     )
@@ -228,39 +306,81 @@ def fill_random(
     a: float,
     b: float,
     c: float = 0.0,
+    *,
+    generator: torch.Generator | None = None,
 ) -> torch.Tensor:
-    r"""Fill a contiguous output using the default generator's Philox state."""
+    """Match native TI split order and Philox reservations for arbitrary strides."""
     from ._common import launch_plan, philox_args, state_dummy
 
-    n = out.numel()
-    dev = (
-        out.device.index
-        if out.device.index is not None
-        else torch.cuda.current_device()
-    )
-    check_current(dev)
-    alignment = _L.supported_alignment(out, 16)
-    arch = _hw.caps(out.device).cc
-    grid, counter_offset, num_iters = launch_plan(n, dev)
-    is_capture = torch.cuda.is_current_stream_capturing()
-    target = out.view(-1)
-    compiled = _compile_philox(
-        kind, torch2cute[out.dtype], is_capture, dev, alignment, arch
-    )
-    dummy = None if is_capture else state_dummy(dev)
-    seed_t, offset_t, intra = philox_args(dev, counter_offset)
-    if is_capture:
-        st, st2, seed_val, off_val = seed_t, offset_t, 0, 0
-    else:
-        st = st2 = dummy
-        seed_val, off_val = seed_t.item(), offset_t.item()
-    compiled(target, st, st2, seed_val, off_val, intra, a, b, c, num_iters, grid)
+    if out.numel() == 0:
+        return out
+    with torch.cuda.device(out.device):
+        dev = torch.cuda.current_device()
+        iterator = nullary_op(out)
+        arch = _hw.caps(out.device).cc
+        capture = torch.cuda.is_current_stream_capturing()
+        plans = []
+        for sub in iterator.with_32bit_indexing():
+            target = sub.operand_view(0)
+            strided = not target.is_contiguous()
+            if strided:
+                target = iteration_view(
+                    target, sub.shape, sub.element_strides(0), ITERATION_DIMS
+                )
+            else:
+                target = target.as_strided((sub.numel,), (1,))
+            target = torch.empty(0, dtype=out.dtype, device=out.device).set_(
+                out.untyped_storage(),
+                target.storage_offset(),
+                target.shape,
+                target.stride(),
+            )
+            compiled = _compile_philox(
+                kind,
+                torch2cute[out.dtype],
+                capture,
+                dev,
+                _L.supported_alignment(target, 16),
+                arch,
+                strided,
+            )
+            plans.append((target, sub.numel, sub.ndim, compiled))
+        dummy = None if capture else state_dummy(dev)
+        # Native reserves the parent iterator's state before splitting it.
+        if not iterator.can_use_32bit_indexing:
+            philox_args(dev, launch_plan(iterator.numel, dev)[1], generator)
+        for target, count, rank, compiled in plans:
+            grid, counter_offset, num_iters = launch_plan(count, dev)
+            seed, offset, intra = philox_args(dev, counter_offset, generator)
+            if capture:
+                st, st2, seed_val, off_val = seed, offset, 0, 0
+            else:
+                st = st2 = dummy
+                seed_val, off_val = seed.item(), offset.item()
+            compiled(
+                target,
+                st,
+                st2,
+                seed_val,
+                off_val,
+                intra,
+                a,
+                b,
+                c,
+                num_iters,
+                grid,
+                rank,
+                int(out.is_neg()),
+            )
     return out
 
 
 def build(spec: dict[str, Any]) -> dict[str, Any]:
-    output = _L.fake_compact(Float32, (_L.sym(),), align=4)
+    strided = spec.get("strided", False)
+    output = _fake_output(Float32, strided, 4)
     states = [_L.fake_compact(Int64, (1,), align=8) for _ in range(2)]
-    fn = _Distribution(spec["kind"], spec["capture"])
-    prefix = f"rng_{spec['kind']}_{'capture' if spec['capture'] else 'eager'}"
+    fn = _Distribution(spec["kind"], spec["capture"], strided)
+    prefix = f"rng_{spec['kind']}_{'capture' if spec['capture'] else 'eager'}" + (
+        "_strided" if strided else ""
+    )
     return export_args(fn, output, *states, prefix=prefix, read_only=("mSeed", "mOff"))

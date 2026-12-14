@@ -6,11 +6,11 @@ operation overrides defined in torch._native. This allows users to selectively e
 high-performance implementations from various DSLs like Triton and CuteDSL.
 
 CuTeDSL pointwise, copy/factory and RNG JIT overrides register at import with
-supported dependencies and versions. Eligible SM10.x calls use them by default;
+supported dependencies and versions. Eligible Rubin (SM107) calls use them by default;
 floating-point results may differ from ATen within operator tolerances.
 
 When embedded, pointwise AOT serves eligible FP32/BF16 arithmetic and transpose
-copies, and FP32 RNG, on SM10.x without the CuTeDSL runtime. Scalar math matches JIT.
+copies, and FP32 RNG, on Rubin without the CuTeDSL runtime. Scalar math matches JIT.
 
 DSL, operation and dispatch-key controls filter conditional registered overrides,
 including native implementations; embedded AOT and unconditional implementations

@@ -6,19 +6,28 @@ import os
 import sys
 import unittest
 
+from python_native.test_pointwise_kernel import SCALAR_CAPTURE_CASES
+
 import torch
+from torch._native.cutedsl.config import POINTWISE_OVERRIDE_CAPABILITIES
 from torch.testing._internal.common_cuda import TEST_CUDA
-from torch.testing._internal.common_device_type import instantiate_device_type_tests
+from torch.testing._internal.common_device_type import (
+    instantiate_device_type_tests,
+    largeTensorTest,
+)
 from torch.testing._internal.common_utils import (
     HardwareClassification,
     parametrize,
     run_tests,
     shell,
+    skipIfNoCuteDSL,
     TestCase,
 )
 
 
-def _probe(case: str, device: str, *, without_dsl: bool = False) -> None:
+def _probe(
+    case: str, device: str, op: str = "add.Tensor", *, without_dsl: bool = False
+) -> None:
     from python_native.test_pointwise_cutedsl import _storage_bytes
 
     from torch._native import aot_manifest
@@ -29,7 +38,7 @@ def _probe(case: str, device: str, *, without_dsl: bool = False) -> None:
         if case.startswith(("dense", "tma_arithmetic")):
             dtype = (
                 torch.bfloat16
-                if case == "tma_arithmetic_specialized"
+                if case in ("tma_arithmetic_specialized", "tma_arithmetic_row_padded")
                 else torch.float32
             )
             if case.startswith("dense"):
@@ -43,13 +52,19 @@ def _probe(case: str, device: str, *, without_dsl: bool = False) -> None:
                     if case in ("tma_arithmetic_square", "tma_arithmetic_specialized")
                     else 96
                 )
-                x = torch.randn(cols, rows, device=device, dtype=dtype).t()
+                x = (
+                    torch.randn(rows, cols + 32, device=device, dtype=dtype)[:, :cols]
+                    if case == "tma_arithmetic_row_padded"
+                    else torch.randn(cols, rows, device=device, dtype=dtype).t()
+                )
                 if case in ("tma_arithmetic_both", "tma_arithmetic_specialized"):
                     y = torch.randn(cols, rows + 16, device=device, dtype=dtype)[
                         :, :rows
                     ].t()
-                elif case == "tma_arithmetic_padded":
-                    y = torch.randn(64, cols + 32, device=device)[:, :cols]
+                elif case in ("tma_arithmetic_padded", "tma_arithmetic_row_padded"):
+                    y = torch.randn(rows, cols + 64, device=device, dtype=dtype)[
+                        :, :cols
+                    ]
                 else:
                     y = torch.randn(x.shape, device=device)
             else:
@@ -57,10 +72,20 @@ def _probe(case: str, device: str, *, without_dsl: bool = False) -> None:
                 x = torch.randn(size, device=device, dtype=dtype)
                 y = torch.randn_like(x)
             target = torch.full(x.shape, -127.0, device=device, dtype=dtype)
-            expected = torch.add(x, y, alpha=0.375)
+            if op == "pow.Tensor_Tensor":
+                x.abs_().add_(0.25)
+            expected = (
+                torch.pow(x, y)
+                if op == "pow.Tensor_Tensor"
+                else torch.add(x, y, alpha=0.375)
+            )
 
             def fn() -> torch.Tensor:
-                return torch.add(x, y, alpha=0.375, out=target)
+                return (
+                    torch.pow(x, y, out=target)
+                    if op == "pow.Tensor_Tensor"
+                    else torch.add(x, y, alpha=0.375, out=target)
+                )
 
         elif case.startswith("copy"):
             if case == "copy_tma":
@@ -68,13 +93,23 @@ def _probe(case: str, device: str, *, without_dsl: bool = False) -> None:
                 x = base.transpose(1, 2)
             elif case == "copy_payload":
                 x = torch.randn(2, 7, 11, 13, device=device).transpose(0, 1)
-            elif case in ("copy_float16", "copy_bfloat16", "copy_complex"):
-                dtype_name = "complex128" if case == "copy_complex" else case[5:]
-                x = torch.randn(
-                    35, 31, device=device, dtype=getattr(torch, dtype_name)
-                ).t()
             else:
-                raise ValueError(case)
+                shapes = {
+                    "copy_float16": (35, 31),
+                    "copy_bfloat16": (35, 31),
+                    "copy_complex": (35, 31),
+                    "copy_bfloat16_vector_tail": (264, 520),
+                    "copy_float32_vector_tail": (1032, 1032),
+                }
+                dtype_name = (
+                    "complex128"
+                    if case == "copy_complex"
+                    else case[5:].removesuffix("_vector_tail")
+                )
+                shape = shapes[case]
+                x = torch.randn(
+                    *shape, device=device, dtype=getattr(torch, dtype_name)
+                ).t()
             target = torch.full(x.shape, 7, device=device, dtype=x.dtype)
             expected = x.contiguous()
 
@@ -84,11 +119,14 @@ def _probe(case: str, device: str, *, without_dsl: bool = False) -> None:
         else:
             raise ValueError(case)
     copy = case.startswith("copy")
+    kwargs: dict[str, object] = {} if copy else {"out": target}
+    if not copy and op != "pow.Tensor_Tensor":
+        kwargs["alpha"] = 0.375
     covered = aot_manifest.covers(
-        "copy_" if copy else "add.Tensor",
+        "copy_" if copy else op,
         "CUDA",
         (target, x) if copy else (x, y),
-        {} if copy else {"alpha": 0.375, "out": target},
+        kwargs,
     )
     check.assertEqual(covered, x.dtype in (torch.float32, torch.bfloat16))
     if without_dsl:
@@ -115,6 +153,69 @@ def _probe(case: str, device: str, *, without_dsl: bool = False) -> None:
             check.assertEqual(_storage_bytes(actual), _storage_bytes(expected))
 
 
+def _scalar(device: str, op: str, dtype: str, kind: str, case: str = "dense") -> None:
+    from python_native.test_pointwise_kernel import _check_scalar_capture
+
+    _check_scalar_capture(device, getattr(torch, dtype), op, kind, case)
+
+
+def _chunk_probe(case: str, device: str, dtype_name: str, variant: str) -> None:
+    from torch._native import aot_manifest
+    from torch.profiler import profile, ProfilerActivity
+
+    check = TestCase()
+    disabled = torch.backends.python_native.cutedsl.disabled
+    dtype = getattr(torch, dtype_name)
+    with disabled():
+        if case in ("dense", "generic_count"):
+            source = torch.full((2**31 + 16,), 1.25, dtype=dtype, device=device)
+            indices = torch.tensor(
+                [0, 2**31 - 1, 2**31, source.numel() - 1], device=device
+            )
+            source[indices] = torch.tensor(
+                [2.0, 3.0, 4.0, 5.0], dtype=dtype, device=device
+            )
+            check.assertGreater(source.numel(), torch.iinfo(torch.int32).max)
+        else:
+            rows = 131071 * 32 if case == "preflight" else 2**20
+            pitch = 1024 // dtype.itemsize if case == "preflight" else 4096
+            cols, inner = (3, 2) if case == "generic" else (64, 1)
+            source = torch.empty_strided(
+                (rows, cols), (pitch, inner), dtype=dtype, device=device
+            )
+            source.fill_(1.25)
+            indices = torch.tensor([0, rows // 2, rows - 1], device=device)
+        other_dtype = torch.float32 if dtype is torch.bfloat16 else torch.bfloat16
+        rhs = (
+            torch.full_like(source, 1.25, dtype=other_dtype)
+            if case == "generic_count"
+            else source
+        )
+        expected = (source[indices] + rhs[indices]).to(dtype)
+        target = (
+            source
+            if variant == "inplace"
+            else torch.full_like(source, -127, memory_format=torch.contiguous_format)
+        )
+    covered = aot_manifest.covers("add.Tensor", "CUDA", (source, rhs), {"out": target})
+    check.assertTrue(covered)
+    with profile(activities=[ProfilerActivity.CUDA]) as prof:
+        actual = torch.add(source, rhs, out=target)
+        torch.cuda.synchronize()
+    kernels = [e.name for e in prof.events() if e.device_type.name == "CUDA"]
+    expected_kernel = (
+        "RuntimeStrided"
+        if case in ("generic", "generic_count", "preflight")
+        else "Elementwise"
+    )
+    check.assertTrue(any(expected_kernel in name for name in kernels))
+    if case == "preflight":
+        check.assertFalse(any("ElementwiseTma" in name for name in kernels))
+    check.assertIs(actual, target)
+    with disabled():
+        check.assertEqual(actual[indices], expected, atol=0, rtol=0)
+
+
 def _fallback(case: str, device: str) -> None:
     if case.startswith("dense") or case in ("copy_float16", "copy_complex"):
         _probe(case, device)
@@ -139,33 +240,14 @@ def _fallback(case: str, device: str) -> None:
     check = TestCase()
     disabled = torch.backends.python_native.cutedsl.disabled
     x = torch.ones((32, 32), device=device)
-    generator = torch.Generator(device=device).manual_seed(13)
-    state = generator.get_state()
-
-    def draw() -> torch.Tensor:
-        generator.set_state(state)
-        return x.uniform_(generator=generator)
-
-    calls = {
-        "broadcast": lambda: x + torch.ones((32,), device=device),
-        "mixed_dtype": lambda: x + torch.ones_like(x, dtype=torch.float64),
-        "copy_cast": lambda: x.copy_(torch.full_like(x, 2.0, dtype=torch.float64).t()),
-        "generator": draw,
-    }
-    operation = calls[case]
-
+    source = torch.full_like(x, 2.0, dtype=torch.float64).t()
     with disabled():
-        expected = operation().clone()
-        expected_state = generator.get_state() if case == "generator" else None
-        if case in ("copy_cast", "generator"):
-            x.fill_(-17.0)
-    actual = operation()
+        expected = x.copy_(source).clone()
+        x.fill_(-17.0)
+    actual = x.copy_(source)
     torch.cuda.synchronize()
+    check.assertIs(actual, x)
     check.assertEqual(actual, expected, atol=0, rtol=0)
-    if case in ("copy_cast", "generator"):
-        check.assertIs(actual, x)
-    if case == "generator":
-        check.assertEqual(generator.get_state(), expected_state)
 
 
 def _invalid_rng(case: str, device: str) -> None:
@@ -179,7 +261,53 @@ def _invalid_rng(case: str, device: str) -> None:
     )
 
 
-def _rng_state(distribution: str, capture: bool, device: str) -> None:
+def _generic(device: str, dtype_name: str, op: str) -> None:
+    from torch._native.ops.pointwise import kernel
+    from torch.profiler import profile, ProfilerActivity
+
+    check = TestCase()
+    dtype = getattr(torch, dtype_name)
+    other = torch.float32 if dtype is torch.bfloat16 else torch.bfloat16
+    disabled = torch.backends.python_native.cutedsl.disabled
+    before = len(kernel._KERNELS)
+    function = getattr(torch, op.partition(".")[0])
+    kwargs = {"alpha": 0.375} if op == "add.Tensor" else {}
+    for shape, step in (((17, 65), 2), ((3, 5, 7), 3), ((29,), 4), ((2, 3, 5, 7), 5)):
+        with disabled():
+            x = torch.randn(
+                *shape[:-1], step * shape[-1] + 1, device=device, dtype=dtype
+            )[..., 1::step]
+            y = torch.randn_like(x, dtype=other if dtype is torch.float32 else dtype)
+            storage = torch.full(
+                (*shape[:-1], 2 * shape[-1] + 1), -127.0, device=device, dtype=other
+            )
+            target = storage[..., 1::2]
+            operands = (x,) if op == "exp" else (x, y)
+            expected = torch.empty_strided(
+                target.shape, target.stride(), dtype=other, device=device
+            )
+            function(*operands, out=expected, **kwargs)
+        with profile(activities=[ProfilerActivity.CUDA]) as prof:
+            actual = function(*operands, out=target, **kwargs)
+            torch.cuda.synchronize()
+        check.assertTrue(
+            any(
+                "RuntimeStrided" in e.name
+                for e in prof.events()
+                if e.device_type.name == "CUDA"
+            )
+        )
+        with disabled():
+            check.assertIs(actual, target)
+            check.assertEqual(actual, expected)
+            untouched = storage[..., 0::2]
+            check.assertEqual(untouched, torch.full_like(untouched, -127.0))
+        check.assertEqual(len(kernel._KERNELS), before)
+
+
+def _rng_state(
+    distribution: str, capture: bool, device: str, explicit: bool = False
+) -> None:
     from python_native.test_rng_dsl import _DrawCase, TestCuTeDSLRngCUDA
 
     check = TestCuTeDSLRngCUDA()
@@ -192,6 +320,7 @@ def _rng_state(distribution: str, capture: bool, device: str) -> None:
         draws=2 if capture else 1,
         view_offset=None if capture else 1,
         warmup=1,
+        explicit_generator=explicit,
     )
     check._check_draws(device, 4096, case)
 
@@ -203,6 +332,11 @@ class TestPointwiseAot(TestCase):
     def _require_coverage(self, op: str, device: str) -> None:
         from torch._native import aot_manifest
 
+        if (
+            torch.cuda.get_device_capability(device)
+            not in POINTWISE_OVERRIDE_CAPABILITIES
+        ):
+            self.skipTest("pointwise AOT overrides require a supported architecture")
         coverage = aot_manifest.get_coverage(op, "CUDA")
         if coverage is None or not coverage.is_available(torch.device(device)):
             self.skipTest("AOT artifacts do not cover this CUDA device")
@@ -232,9 +366,9 @@ class TestPointwiseAot(TestCase):
         self.assertEqual(code, 0)
 
     @parametrize(
-        "case,without_dsl",
+        "case,without_dsl,op",
         [
-            (case, False)
+            (case, False, "copy_" if case.startswith("copy") else "add.Tensor")
             for case in (
                 "dense_bfloat16",
                 "dense_bfloat16_large",
@@ -243,28 +377,79 @@ class TestPointwiseAot(TestCase):
                 "tma_arithmetic_square",
                 "tma_arithmetic_both",
                 "tma_arithmetic_padded",
+                "tma_arithmetic_row_padded",
                 "tma_arithmetic_specialized",
                 "copy_tma",
                 "copy_payload",
                 "copy_bfloat16",
+                "copy_bfloat16_vector_tail",
+                "copy_float32_vector_tail",
             )
         ]
-        + [("copy_payload", True)],
+        + [("copy_payload", True, "copy_")]
+        + [
+            (case, False, "pow.Tensor_Tensor")
+            for case in (
+                "dense_bfloat16",
+                "dense_bfloat16_large",
+                "tma_arithmetic_specialized",
+            )
+        ],
     )
     def test_values_and_aliases(
-        self, device: str, case: str, without_dsl: bool
+        self, device: str, case: str, without_dsl: bool, op: str
     ) -> None:
-        op = "copy_" if case.startswith("copy") else "add.Tensor"
         self._require_coverage(op, device)
         self._run_probe(
-            "_probe", case, device, jit_enabled=without_dsl, without_dsl=without_dsl
+            "_probe", case, device, op, jit_enabled=without_dsl, without_dsl=without_dsl
         )
+
+    @parametrize("op", ("add.Tensor", "div.Tensor"))
+    @parametrize("dtype_name", ("float32", "bfloat16"))
+    @parametrize("kind,case", SCALAR_CAPTURE_CASES)
+    def test_scalar_values_and_capture(
+        self, device: str, op: str, dtype_name: str, kind: str, case: str
+    ) -> None:
+        self._require_coverage(op, device)
+        self._run_probe("_scalar", device, op, dtype_name, kind, case)
+
+    @skipIfNoCuteDSL
+    @parametrize("dtype_name", ("float32", "bfloat16"))
+    @parametrize("op", ("add.Tensor", "exp", "logaddexp"))
+    def test_generic_no_jit_on_new_geometry(
+        self, device: str, dtype_name: str, op: str
+    ) -> None:
+        self._require_coverage(op, device)
+        self._run_probe("_generic", device, dtype_name, op, jit_enabled=True)
+
+    @largeTensorTest("20GB")
+    @parametrize("dtype_name", ("float32", "bfloat16"))
+    @parametrize(
+        "case,variant",
+        (
+            ("dense", "out"),
+            ("dense", "inplace"),
+            ("strided", "out"),
+            ("generic", "out"),
+            ("generic", "inplace"),
+            ("generic_count", "out"),
+            ("preflight", "out"),
+        ),
+    )
+    def test_large_chunks(
+        self, device: str, dtype_name: str, case: str, variant: str
+    ) -> None:
+        self._require_coverage("add.Tensor", device)
+        self._run_probe("_chunk_probe", case, device, dtype_name, variant)
 
     @parametrize("distribution", ("uniform_", "normal_"))
     @parametrize("capture", (False, True))
-    def test_rng_state(self, device: str, distribution: str, capture: bool) -> None:
+    @parametrize("explicit", (False, True))
+    def test_rng_state(
+        self, device: str, distribution: str, capture: bool, explicit: bool
+    ) -> None:
         self._require_coverage(distribution, device)
-        self._run_probe("_rng_state", distribution, capture, device)
+        self._run_probe("_rng_state", distribution, capture, device, explicit)
 
     @parametrize(
         "probe,case,op",
@@ -277,10 +462,7 @@ class TestPointwiseAot(TestCase):
                 ("copy_float16", "copy_"),
                 ("packed2", "copy_"),
                 ("packed4", "copy_"),
-                ("broadcast", "add.Tensor"),
-                ("mixed_dtype", "add.Tensor"),
                 ("copy_cast", "copy_"),
-                ("generator", "uniform_"),
                 ("copy_uint1", "copy_"),
                 ("copy_int1", "copy_"),
             )

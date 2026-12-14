@@ -9,6 +9,9 @@ from torchgen.native_aot_decl import load_by_path, NativeCoverage
 _CFG = load_by_path(
     "copy_aot_config", str(Path(__file__).parents[2] / "cutedsl/config.py")
 )
+_META = load_by_path(
+    "pointwise_export_metadata", str(Path(__file__).with_name("export_metadata.py"))
+)
 
 
 class Copy(NativeCoverage):
@@ -16,26 +19,37 @@ class Copy(NativeCoverage):
     DISPATCH_KEY = "CUDA"
     KERNEL_MODULE = "aot_kernels.py"
     STRUCTURED = False
+    SPLITS_INPUTS = True
     ARCHS = _CFG.pointwise_aot_archs()
-    LAYOUTS = ("matrix", "vector", "tma", "payload")
+    LAYOUTS = _META.COPY_LAYOUTS
     LAYOUT_IDS: dict[str, int] = {name: i + 1 for i, name in enumerate(LAYOUTS)}
 
     def kernel_precompile_grid(self) -> list[dict[str, Any]]:
         return [
-            dict(op=self.ATEN_OP, word=word, layout=layout, full=full, eligible=True)
+            dict(
+                op=self.ATEN_OP,
+                word=word,
+                layout=layout,
+                full=full,
+                two_d=two_d,
+                eligible=True,
+            )
             for word in dict.fromkeys(
                 size for _, size in _CFG.POINTWISE_AOT_DTYPES.values()
             )
-            for layout, full in (
-                ("matrix", [False, True]),
-                ("payload", False),
-                ("vector", [False, True]),
-                ("tma", True),
+            for layout, full, two_d in (
+                ("matrix", [False, True], False),
+                ("payload", False, False),
+                ("vector", [False, True], [False, True]),
+                ("tma", True, False),
             )
+        ] + [
+            dict(op=self.ATEN_OP, word=word, layout="generic", eligible=True)
+            for word in (0, 2, 4)
         ]
 
     def cpp_includes(self) -> str:
-        return "#include <c10/core/impl/COW.h>"
+        return "#include <c10/core/impl/COW.h>\n#include <ATen/MemoryOverlap.h>\n#include <ATen/ExpandUtils.h>\n#include <ATen/TensorIterator.h>\n#include <vector>\n#include <array>\n#include <tuple>"
 
     def cpp_helpers(self) -> str:
         vector = _CFG.TRANSPOSE_VECTOR_MIN_BYTES
@@ -110,17 +124,88 @@ inline at::Tensor transpose_aot_words(const at::Tensor& t, int word) {{
 }}
 """
 
+    def _checks(self) -> str:
+        types = " || ".join(
+            f"self.scalar_type() == {ctype}"
+            for ctype, _ in _CFG.POINTWISE_AOT_DTYPES.values()
+        )
+        inputs = " || ".join(
+            f"src.scalar_type() == {ctype}"
+            for ctype, _ in _CFG.POINTWISE_AOT_DTYPES.values()
+        )
+        return (
+            _CFG.pointwise_aot_arch_check()
+            + f"""
+if (!self.is_cuda() || src.device() != self.device() || self.layout() != at::kStrided ||
+    src.layout() != at::kStrided || !({types}) || !({inputs}) || self._is_zerotensor()) return false;
+const bool same_data = self.is_alias_of(src) && self.storage_offset() == src.storage_offset() &&
+    self.sizes() == src.sizes() && self.strides() == src.strides() && self.scalar_type() == src.scalar_type() &&
+    self.is_neg() == src.is_neg() && self.is_conj() == src.is_conj();
+if (!same_data) {{ at::assert_no_internal_overlap(self); at::assert_no_partial_overlap(self, src); }}
+if (at::IntArrayRef(at::infer_size(self.sizes(), src.sizes())) != self.sizes()) return false;
+"""
+        )
+
     def cpp_covers(self) -> str:
-        return "const auto p = transpose_aot_match(self, src, _naot_props);\nreturn p.layout > 0;"
+        return self._checks() + "return true;"
 
     def cpp_dispatch_prelude(self) -> str:
-        return "const auto p = transpose_aot_match(self, src, _naot_props);\nif (!p.layout) return false;"
+        return (
+            self._checks()
+            + f"""
+if (same_data || !self.numel()) {{ aot_result = self; return true; }}
+auto p = transpose_aot_match(self, src, _naot_props);
+if (!p.layout) {{ p.layout = {self.LAYOUT_IDS["generic"]}; p.word = !src._is_zerotensor() && src.scalar_type() == self.scalar_type() ? self.element_size() : 0; }}
+auto iterator = at::TensorIteratorConfig().add_output(self).add_const_input(src._is_zerotensor() ? self : src)
+    .resize_outputs(false).check_all_same_dtype(false).build();
+"""
+        )
 
     def cpp_dispatch(self, spec: dict[str, Any]) -> str:
         mode = self.LAYOUT_IDS[spec["layout"]]
-        return f"p.layout == {mode} && p.word == {spec['word']} && p.full == {str(spec['full']).lower()}"
+        if spec["layout"] == "generic":
+            return f"p.layout == {mode} && p.word == {spec['word']}"
+        match = f"p.layout == {mode} && p.word == {spec['word']} && p.full == {str(spec['full']).lower()}"
+        if spec["layout"] == "vector":
+            match += f" && ((p.outer == 1 && p.middle == 1) == {str(spec.get('two_d', False)).lower()})"
+        return match
 
     def cpp_launch(self, spec: dict[str, Any], launch_fn: str) -> str:
+        if spec["layout"] == "generic":
+            word = spec["word"]
+            dtype = (
+                "tensor.scalar_type()"
+                if word == 0
+                else "at::kUInt16"
+                if word == 2
+                else "at::kUInt32"
+            )
+            mask = (
+                f"float(negate ? uint64_t(1) << {word * 8 - 1} : 0)"
+                if word
+                else "float(negate)"
+            )
+            return f"""
+std::vector<std::tuple<at::Tensor, at::Tensor, int32_t>> views;
+for (auto& sub : iterator.with_32bit_indexing()) {{
+  TORCH_INTERNAL_ASSERT(sub.ndim() <= 32);
+  auto view = [&](const at::Tensor& tensor, int operand) {{
+    at::DimVector shape(32, 1), strides(32, 0);
+    for (int d = 0; d < sub.ndim(); ++d) {{ shape[d] = sub.shape()[d]; strides[d] = sub.strides(operand)[d] / tensor.element_size(); }}
+    const auto delta = reinterpret_cast<intptr_t>(sub.data_ptr(operand)) - reinterpret_cast<intptr_t>(tensor.const_data_ptr());
+    auto raw = at::empty({{0}}, tensor.options().dtype({dtype}));
+    return raw.set_(tensor.storage(), tensor.storage_offset() + delta / tensor.element_size(), shape, strides);
+  }};
+  views.push_back({{view(src._is_zerotensor() ? self : src, 1), view(self, 0), int32_t(sub.ndim())}});
+}}
+const bool negate = (src.is_neg() && !src._is_zerotensor()) != self.is_neg();
+for (const auto& view : views) {{
+  {launch_fn}(std::get<0>(view), std::get<0>(view), std::get<0>(view), std::get<1>(view), {mask}, 0.0f,
+      int32_t(src._is_zerotensor() ? 2 : src.scalar_type() == at::kBFloat16), 0, 0,
+      int32_t(self.scalar_type() == at::kBFloat16), std::get<2>(view), at::cuda::getCurrentCUDAStream());
+}}
+aot_result = self;
+"""
         word = spec["word"]
         if spec["layout"] == "payload":
             return f"{launch_fn}(transpose_aot_words(src, {word}), transpose_aot_words(self, {word}), p.b, p.middle, p.a, p.inner, src.numel(), at::cuda::getCurrentCUDAStream());\naot_result = self;"
