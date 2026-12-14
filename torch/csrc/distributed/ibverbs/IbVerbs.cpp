@@ -1,7 +1,7 @@
 #include <torch/csrc/distributed/ibverbs/IbVerbs.h>
 
 #include <arpa/inet.h>
-#ifdef __linux__
+#if defined(__linux__) && defined(__GLIBC__)
 #include <dlfcn.h>
 #endif
 
@@ -17,7 +17,7 @@ namespace torch::distributed::ibverbs {
 
 namespace {
 
-#ifdef __linux__
+#if defined(__linux__) && defined(__GLIBC__)
 // Symbol versions pin the ABI of each call. IBVERBS_1.1 avoids the IBVERBS_1.0
 // compat entry points that have older struct layouts. Note that
 // ibv_query_port@IBVERBS_1.1 itself writes only the 48-byte
@@ -65,7 +65,7 @@ struct VerbsLib {
       nullptr;
 };
 
-#ifdef __linux__
+#if defined(__linux__) && defined(__GLIBC__)
 template <typename Fn>
 bool loadSymbol(void* handle, const char* name, const char* version, Fn& fn) {
   fn = reinterpret_cast<Fn>(dlvsym(handle, name, version));
@@ -80,8 +80,8 @@ std::string dlerrorString() {
 
 VerbsLib loadVerbs() {
   VerbsLib lib;
-#ifndef __linux__
-  lib.error = "ibverbs is available only on Linux";
+#if !defined(__linux__) || !defined(__GLIBC__)
+  lib.error = "ibverbs is available only on Linux with glibc";
   return lib;
 #else
   void* h = dlopen("libibverbs.so.1", RTLD_NOW | RTLD_LOCAL);
