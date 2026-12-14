@@ -51,7 +51,7 @@ from torch.testing._internal.common_nn import NNTestCase, NewModuleTest, Criteri
     module_tests, criterion_tests, loss_reference_fns, _create_basic_net, \
     ctcloss_reference, get_new_module_tests, single_batch_reference_fn, _test_bfloat16_ops, _test_module_empty_input
 from torch.testing._internal.common_device_type import dtypesIfMPS, instantiate_device_type_tests, dtypes, \
-    dtypesIfCUDA, precisionOverride, onlyCUDA, onlyCPU, onlyAccelerator, \
+    dtypesIfCUDA, precisionOverride, onlyCUDA, onlyCPU, onlyAccelerator, onlyOn, \
     skipCUDAIf, skipCUDAIfMiopen, skipCUDAIfNoCudnn, skipCUDAIfNotRocm, largeMPSBufferTest, skipMPS, \
     onlyNativeDeviceTypes, deviceCountAtLeast, largeTensorTest, expectedFailureMeta, \
     expectedFailureMPS, skipMeta, get_all_device_types, skipCUDAIfNoSparseGeneric, toleranceOverride, tol
@@ -11779,7 +11779,81 @@ class TestNNDeviceType(NNTestCase):
         helper((32, 64, 16, 16), (32, 8, 8, 2), False)
         helper((32, 64, 16, 16, 16), (32, 8, 8, 8, 3), False)
 
-    @onlyCUDA
+    @onlyOn(["cuda", "xpu"])
+    @dtypes(torch.float, torch.double, torch.half, torch.bfloat16)
+    def test_softmax_forward_vectorized_rows(self, device, dtype):
+        # Row widths around the gfx1250 vectorized register path: rows that take
+        # 8-byte vectors (row bytes a multiple of 8 but not 16) or none, and the
+        # largest rows it holds for softmax (2048 vectors) and log_softmax (4096
+        # vectors) with 8- and 16-byte vectors, and one vector past them, on
+        # 16-byte aligned, 8-byte aligned and misaligned base pointers (for
+        # float64 the last two are the same layout, and only 16-byte vectors
+        # apply). The reference is computed on the CPU in float64. log_softmax
+        # takes the path with more than 2 rows per CU.
+        props = torch.get_device_module(device).get_device_properties(device)
+        # XPU reports its compute units as xe_core_count
+        rows = 2 * getattr(props, "multi_processor_count", getattr(props, "xe_core_count", 0)) + 1
+        offset_8b = 8 // torch.empty(0, dtype=dtype).element_size()
+        for cols in (3000, 3002, 3004, 4096, 4098, 8188, 8192, 8194, 8196, 8200, 16380, 16384, 16388, 16392, 32768, 32776):
+            x = torch.randn(rows * cols + offset_8b, device=device, dtype=dtype)
+            for name, inp in (
+                ("aligned", x[: rows * cols].view(rows, cols)),
+                ("misaligned", x[1 : 1 + rows * cols].view(rows, cols)),
+                ("8-byte aligned", x[offset_8b : offset_8b + rows * cols].view(rows, cols)),
+            ):
+                for fn in (torch.softmax, torch.log_softmax):
+                    expected = fn(inp.cpu().double(), -1).to(dtype)
+                    self.assertEqual(fn(inp, -1).cpu(), expected, msg=f"{fn.__name__} {name} {cols}")
+
+    @onlyOn(["cuda", "xpu"])
+    @dtypes(torch.float, torch.double, torch.half, torch.bfloat16)
+    def test_softmax_forward_vectorized_rows_sum(self, device, dtype):
+        # Each row of softmax, and the exponentials of each row of log_softmax,
+        # sums to 1. A vector of k elements left out of a row's sum-exp scales
+        # the row by about 1 + k / cols, which the elementwise check cannot
+        # resolve in fp16 and bf16, so the row sums are compared with those of
+        # the float64 reference rounded to dtype (1 up to the rounding of each
+        # element), averaged over the rows: within half the mean element. In
+        # fp16 and bf16 the rounding of a whole row can tip one way, so a single
+        # row can be off by a few mean elements; the average over the rows is
+        # not. Inputs uniform in [0, 1) give every element at least 0.58 of the
+        # mean and every vector at least 2 (fp32, fp64) or 4 (fp16, bf16)
+        # elements. Widths: just past the persistent softmax limits
+        # (2048 elements, 8192 bytes), and the vector and size edges of the
+        # path, with more than 2 rows per CU (log_softmax). Rows 0-4: all -inf,
+        # one NaN, one +inf, first half -inf, all -inf but the last element.
+        props = torch.get_device_module(device).get_device_properties(device)
+        # XPU reports its compute units as xe_core_count
+        rows = 2 * getattr(props, "multi_processor_count", getattr(props, "xe_core_count", 0)) + 1
+        elem_size = torch.empty(0, dtype=dtype).element_size()
+        for cols in (1025, 1026, 1028, 2049, 2050, 2052, 2056, 3000, 3004, 4098, 8192, 8194, 16388, 32768):
+            x = torch.rand(rows, cols).to(dtype)
+            x[0] = -math.inf
+            x[1, -1] = math.nan
+            x[2, 0] = math.inf
+            x[3, : cols // 2] = -math.inf
+            x[4, :-1] = -math.inf
+            for offset in sorted({0, 1, 8 // elem_size}):
+                inp = torch.empty(rows * cols + offset, device=device, dtype=dtype)[offset:].view(rows, cols)
+                inp.copy_(x)
+                for fn in (torch.softmax, torch.log_softmax):
+                    msg = f"{fn.__name__} offset {offset} {cols}"
+                    out = fn(inp, -1).cpu()
+                    expected = fn(x.double(), -1).to(dtype)
+                    self.assertEqual(out, expected, msg=msg)
+                    out, expected = out.double(), expected.double()
+                    if fn is torch.log_softmax:
+                        out, expected = out.exp(), expected.exp()
+                    finite = expected.sum(-1).isfinite()
+                    err = (out.sum(-1) - expected.sum(-1))[finite].mean().item() * cols
+                    self.assertLessEqual(abs(err), 0.5, msg=msg)
+
+    @onlyOn(["cuda", "xpu"])
+    # https://github.com/intel/torch-xpu-ops/issues/6162
+    @decorateIf(
+        unittest.expectedFailure,
+        lambda p: torch.device(p['device']).type == 'xpu' and p['dtype'] in (torch.half, torch.bfloat16),
+    )
     @dtypes(torch.half, torch.bfloat16, torch.float, torch.double)
     @parametrize_test("mode", [0, 2])
     @parametrize_test("input_requires_grad", [False, True])
@@ -11805,7 +11879,12 @@ class TestNNDeviceType(NNTestCase):
         else:
             self.assertIsNone(grad_input)
 
-    @onlyCUDA
+    @onlyOn(["cuda", "xpu"])
+    # https://github.com/intel/torch-xpu-ops/issues/6162
+    @decorateIf(
+        unittest.expectedFailure,
+        lambda p: torch.device(p['device']).type == 'xpu' and p['dtype'] in (torch.half, torch.bfloat16),
+    )
     @dtypes(torch.half, torch.bfloat16, torch.float, torch.double)
     @parametrize_test("case,padding_mode", [
         ("cancel_overflow", 0), ("scale_before_round", 0), ("clipped", 1),
@@ -11884,7 +11963,22 @@ class TestNNDeviceType(NNTestCase):
         else:
             self.assertIsNone(grad_input)
 
-    @onlyCUDA
+    @onlyOn(["cuda", "xpu"])
+    # https://github.com/intel/torch-xpu-ops/issues/6162
+    @decorateIf(
+        unittest.expectedFailure,
+        lambda p: torch.device(p['device']).type == 'xpu' and p['dtype'] == torch.bfloat16 and p['mode'] == 2,
+    )
+    # https://github.com/intel/torch-xpu-ops/issues/6162
+    @decorateIf(
+        unittest.expectedFailure,
+        lambda p: 'xpu' in p['device'] and p['dtype'] == torch.bfloat16 and (p['mode'], p['padding_mode']) == (0, 0),
+    )
+    # https://github.com/intel/torch-xpu-ops/issues/6162
+    @decorateIf(
+        unittest.expectedFailure,
+        lambda p: 'xpu' in p['device'] and p['dtype'] == torch.half and (p['mode'], p['padding_mode']) == (2, 0),
+    )
     @dtypes(torch.half, torch.bfloat16, torch.float, torch.double)
     @parametrize_test("mode", [0, 1, 2])
     @parametrize_test("padding_mode", [0, 1, 2])
@@ -18879,69 +18973,6 @@ class TestNNCUDA(NNTestCase):
             opts._adjust(128, 4096, 50000, torch.float16, torch.device(device)).acc_dtype,
             torch.float32 if major >= 7 else torch.float16,
         )
-
-    @dtypes(torch.float, torch.double, torch.half, torch.bfloat16)
-    def test_softmax_forward_vectorized_rows(self, device, dtype):
-        # Row widths around the gfx1250 vectorized register path: rows that take
-        # 8-byte vectors (row bytes a multiple of 8 but not 16) or none, and the
-        # largest rows it holds for softmax (2048 vectors) and log_softmax (4096
-        # vectors) with 8- and 16-byte vectors, and one vector past them, on
-        # 16-byte aligned, 8-byte aligned and misaligned base pointers (for
-        # float64 the last two are the same layout, and only 16-byte vectors
-        # apply). The reference is computed on the CPU in float64. log_softmax
-        # takes the path with more than 2 rows per CU.
-        rows = 2 * torch.cuda.get_device_properties(device).multi_processor_count + 1
-        offset_8b = 8 // torch.empty(0, dtype=dtype).element_size()
-        for cols in (3000, 3002, 3004, 4096, 4098, 8188, 8192, 8194, 8196, 8200, 16380, 16384, 16388, 16392, 32768, 32776):
-            x = torch.randn(rows * cols + offset_8b, device=device, dtype=dtype)
-            for name, inp in (
-                ("aligned", x[: rows * cols].view(rows, cols)),
-                ("misaligned", x[1 : 1 + rows * cols].view(rows, cols)),
-                ("8-byte aligned", x[offset_8b : offset_8b + rows * cols].view(rows, cols)),
-            ):
-                for fn in (torch.softmax, torch.log_softmax):
-                    expected = fn(inp.cpu().double(), -1).to(dtype)
-                    self.assertEqual(fn(inp, -1).cpu(), expected, msg=f"{fn.__name__} {name} {cols}")
-
-    @dtypes(torch.float, torch.double, torch.half, torch.bfloat16)
-    def test_softmax_forward_vectorized_rows_sum(self, device, dtype):
-        # Each row of softmax, and the exponentials of each row of log_softmax,
-        # sums to 1. A vector of k elements left out of a row's sum-exp scales
-        # the row by about 1 + k / cols, which the elementwise check cannot
-        # resolve in fp16 and bf16, so the row sums are compared with those of
-        # the float64 reference rounded to dtype (1 up to the rounding of each
-        # element), averaged over the rows: within half the mean element. In
-        # fp16 and bf16 the rounding of a whole row can tip one way, so a single
-        # row can be off by a few mean elements; the average over the rows is
-        # not. Inputs uniform in [0, 1) give every element at least 0.58 of the
-        # mean and every vector at least 2 (fp32, fp64) or 4 (fp16, bf16)
-        # elements. Widths: just past the persistent softmax limits
-        # (2048 elements, 8192 bytes), and the vector and size edges of the
-        # path, with more than 2 rows per CU (log_softmax). Rows 0-4: all -inf,
-        # one NaN, one +inf, first half -inf, all -inf but the last element.
-        rows = 2 * torch.cuda.get_device_properties(device).multi_processor_count + 1
-        elem_size = torch.empty(0, dtype=dtype).element_size()
-        for cols in (1025, 1026, 1028, 2049, 2050, 2052, 2056, 3000, 3004, 4098, 8192, 8194, 16388, 32768):
-            x = torch.rand(rows, cols).to(dtype)
-            x[0] = -math.inf
-            x[1, -1] = math.nan
-            x[2, 0] = math.inf
-            x[3, : cols // 2] = -math.inf
-            x[4, :-1] = -math.inf
-            for offset in sorted({0, 1, 8 // elem_size}):
-                inp = torch.empty(rows * cols + offset, device=device, dtype=dtype)[offset:].view(rows, cols)
-                inp.copy_(x)
-                for fn in (torch.softmax, torch.log_softmax):
-                    msg = f"{fn.__name__} offset {offset} {cols}"
-                    out = fn(inp, -1).cpu()
-                    expected = fn(x.double(), -1).to(dtype)
-                    self.assertEqual(out, expected, msg=msg)
-                    out, expected = out.double(), expected.double()
-                    if fn is torch.log_softmax:
-                        out, expected = out.exp(), expected.exp()
-                    finite = expected.sum(-1).isfinite()
-                    err = (out.sum(-1) - expected.sum(-1))[finite].mean().item() * cols
-                    self.assertLessEqual(abs(err), 0.5, msg=msg)
 
     def test_batch_norm_gather_stats_invalid_shapes(self, device):
         # Regression test for https://github.com/pytorch/pytorch/issues/189828.
