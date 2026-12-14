@@ -354,8 +354,10 @@ Tensor _to_copy(
           r.copy_(self, non_blocking);
           set_quantizer_(r, quantizer);
         } else {
-          r = at::empty_strided(
-              self.sizes(), self.strides(), options.pinned_memory(pin_out));
+          r = at::empty_strided_symint(
+              self.sym_sizes(),
+              self.sym_strides(),
+              options.pinned_memory(pin_out));
           r.copy_(self, non_blocking);
         }
         return r;
@@ -922,6 +924,22 @@ Tensor view_dtype(const Tensor& self, ScalarType dtype) {
         " as ",
         dtype,
         " (different element sizes)");
+
+  } else if (
+      std::max(self_element_size, new_element_size) %
+          std::min(self_element_size, new_element_size) !=
+      0) {
+    TORCH_CHECK(
+        false,
+        "Cannot view ",
+        self.scalar_type(),
+        " (element size ",
+        self_element_size,
+        ") as ",
+        dtype,
+        " (element size ",
+        new_element_size,
+        "): one element size must divide the other");
 
   } else if (self_element_size > new_element_size) {
     // Downsizing element size

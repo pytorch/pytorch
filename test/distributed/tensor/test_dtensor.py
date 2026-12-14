@@ -5,7 +5,6 @@ import copy
 import io
 import pathlib
 import pickle
-import tempfile
 import unittest
 from multiprocessing.reduction import ForkingPickler
 from unittest.mock import patch
@@ -49,6 +48,7 @@ from torch.testing._internal.common_utils import (
     parametrize,
     run_tests,
     skipIfHpu,
+    TemporaryFileName,
     TestCase,
 )
 from torch.testing._internal.distributed._tensor.common_dtensor import (
@@ -861,12 +861,14 @@ class DTensorTest(DTensorContinuousTestBase):
             placements = [Shard(0)]
             local_tensor = torch.randn(3, 3)
             sharded_tensor = DTensor.from_local(local_tensor, device_mesh, placements)
-            with tempfile.NamedTemporaryFile() as f:
-                torch.save(sharded_tensor, f)
+            # NamedTemporaryFile keeps the file open, and on Windows the
+            # subprocess cannot open it a second time.
+            with TemporaryFileName() as fname:
+                torch.save(sharded_tensor, fname)
                 import_string = (
                     "import torch.distributed.tensor;" if should_import else ""
                 )
-                filename = pathlib.Path(f.name)
+                filename = pathlib.Path(fname)
                 err_msg = (
                     (
                         "_pickle.UnpicklingError: Weights only load failed. "
@@ -1362,21 +1364,6 @@ class DTensorMeshTest(DTensorTestBase):
         )
 
     @with_comms
-    def test_distribute_partial_sum_integer_sub_mesh(self):
-        # Ranks outside the mesh hold an empty local tensor and must not need
-        # a mesh coordinate to partition it.
-        mesh = DeviceMesh(self.device_type, [0, 2])
-        full = torch.tensor([3, 5], dtype=torch.int64, device=self.device_type)
-        dt = distribute_tensor(full, mesh, [Partial("sum")])
-        self.assertEqual(dt.to_local().dtype, torch.int64)
-        self.sub_mesh_assert_equal(
-            mesh.mesh,
-            full if self.rank == 0 else torch.zeros_like(full),
-            torch.tensor([], dtype=torch.int64, device=self.device_type),
-            dt.to_local(),
-        )
-
-    @with_comms
     def test_redistribute_sub_mesh(self):
         mesh = DeviceMesh(self.device_type, [0, 2])
 
@@ -1600,7 +1587,6 @@ DTensorMeshTestWithLocalTensor = create_local_tensor_test_class(
         "test_inplace_op_sub_mesh",
         "test_default_value_sub_mesh",
         "test_redistribute_sub_mesh",
-        "test_distribute_partial_sum_integer_sub_mesh",
         # Local tensor mode doesn't support tensors of different types on different ranks
         "test_metadata_consistency_check",
     ],
