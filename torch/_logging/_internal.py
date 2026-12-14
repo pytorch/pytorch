@@ -493,6 +493,13 @@ def set_logs(
         caching (:class:`bool`):
             Whether to emit detailed Inductor caching information. Default: ``False``
 
+        partitioned_scatter (:class:`bool`):
+            Logs nothing: partitioned scatter was replaced by the scatter
+            pre-aggregation template. Default: ``False``
+
+            .. deprecated:: 2.17
+                Use ``scatter_preagg`` instead.
+
         scatter_preagg (:class:`bool`):
             Whether to emit Inductor scatter pre-aggregation template decisions.
             Default: ``False``
