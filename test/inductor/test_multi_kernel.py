@@ -146,7 +146,7 @@ class MultiKernelTest(TestCase):
                 events,
             )
 
-        # Fused 0-d epilogue scalar shifts runtime slot 2 below key rank; must not IndexError.
+        # A key that disagrees with the runtime args (slot 2 is 0-d) must not IndexError.
         call, events = make_call(
             [
                 ((64, 128), (128, 128), (64, 128)),
@@ -171,14 +171,15 @@ class MultiKernelTest(TestCase):
         self.assertEqual(events, ["run_1", "run_0"])
 
         # Dropping an earlier rank-0 slot keeps hint_logs aligned with surviving dims.
-        call, events = make_call([((64,), (64,)), ((4096,), (4096,))], num_args=2)
+        call, events = make_call([((4096,), (64,)), ((64,), (4096,))], num_args=2)
         call.run(scale, torch.empty(4096, device="meta"))
         call.run(scale, torch.empty(64, device="meta"))
         self.assertEqual(events, ["run_1", "run_0"])
 
         # LRU cache stays bounded at 1024 entries across distinct runtime shapes.
+        call, _ = make_call([((64,),), ((4096,),)], num_args=1)
         for n in range(1, 1101):
-            call.run(scale, torch.empty(n, device="meta"))
+            call.run(torch.empty(n, device="meta"))
         self.assertEqual(call._pick.cache_info().currsize, 1024)
 
     @parametrize("baseline_us,picked", [(15, 0), (30, 1)])
@@ -447,7 +448,10 @@ class MultiKernelTest(TestCase):
         # hipblasLt at K=4096; measured and derived in issue #196494.
         rocm_tol = {"atol": 2e-3, "rtol": 1e-3} if TEST_WITH_ROCM else {}
         self.assertEqual(ref, act, **rocm_tol)
-        self.assertTrue(_contains_size_hint_multi_kernel_code(wrapper_code))
+        # Only the template's keys hold y; an unfused relu would key on (mm out, out).
+        FileCheck().check("size_hint_multi_kernel(").check(
+            "((64, 4096), (4096, 4096), (64, 4096)):"
+        ).run(wrapper_code)
 
     @requires_triton()
     @config.patch("triton.multi_kernel", 0)

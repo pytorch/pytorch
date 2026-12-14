@@ -8614,12 +8614,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
             if prefix_is_reduction(prefix) and not self.inside_reduction:
                 continue
 
-            if self.hint_override is None:
-                numel_hint = V.graph.sizevars.optimization_hint(numel)
-            else:
-                numel_hint = V.graph.sizevars.optimization_hint_at(
-                    numel, self.hint_override
-                )
+            numel_hint = V.graph.sizevars.optimization_hint(numel)
             size_hint = next_power_of_2(int(numel_hint))
             size_hints[prefix] = size_hint
 

@@ -609,7 +609,6 @@ class SIMDKernel(Kernel[CSEVariableType], Generic[CSEVariableType]):
     sexpr: Callable[[sympy.Expr], str] = pexpr
     kexpr: Callable[[sympy.Expr], str]
     allow_block_ptr: bool = False
-    hint_override: int | None = None
     # Dropped from its MultiKernel instead of failing the compile if it repeats a choice or its Triton compile fails.
     optional: bool = False
     # pyrefly: ignore [bad-override]
@@ -631,11 +630,11 @@ class SIMDKernel(Kernel[CSEVariableType], Generic[CSEVariableType]):
         # forcing it adds no guard, so the caller has to check the sizes before
         # launching the kernel (ConditionalMultiKernel does).
         override_index_dtype: torch.dtype | None = None,
-        # Optimization hints to generate the kernel with instead of the example
-        # inputs' (see SizeVarAllocator.optimization_hint_overrides). Set only for the
-        # int64 kernel that config.dual_index_dtype_kernels builds next to an int32
-        # one: it only runs on sizes past int32, so it is tuned for those
-        # (_int64_kernel_hint_overrides).
+        # Optimization hints to render the kernel with instead of the example inputs'
+        # (see SizeVarAllocator.optimization_hint_overrides): the int64 kernel of
+        # config.dual_index_dtype_kernels, also generated with them, which only runs on
+        # sizes past int32 (_int64_kernel_hint_overrides), and the sub-kernels of a
+        # SizeHintMultiKernel, generated with the example's (_create_size_hint_kernel).
         optimization_hint_overrides: dict[sympy.Symbol, int] | None = None,
     ) -> None:
         if pid_cache is None:
@@ -3145,6 +3144,8 @@ class SIMDScheduling(BaseScheduling):
 
     kernel_type: type[Any] = SIMDKernel  # override in subclass
     supports_sub_parent_epilogue = False
+    # Kernels render size_hints from optimization_hint_overrides and launch through the
+    # Python async_compile.size_hint_multi_kernel dispatcher (_create_size_hint_kernel).
     supports_multi_kernel_hints = False
 
     def group_fn(self, sizes):
@@ -5121,6 +5122,101 @@ class SIMDScheduling(BaseScheduling):
             log.debug("dual_index_dtype_kernels: single kernel for %s", skipped_for)
         return skipped_for is None
 
+    def _should_build_size_hint_kernels(self) -> bool:
+        """Whether config.multi_kernel_hints applies to this backend's pointwise and
+        reduction kernels in this graph: build one kernel per hint and pick one by the
+        input shapes at launch (SizeHintMultiKernel)."""
+        if not (self.supports_multi_kernel_hints and config.multi_kernel_hints):
+            return False
+        skipped_for = (
+            # The second pass launches the sub-kernel the first pass picked.
+            "the cpp wrapper"
+            if V.graph.cpp_wrapper
+            else "the FX wrapper"
+            if V.graph.fx_wrapper
+            # Its block launches the multi-kernel once, tuning only one sub-kernel.
+            else "triton.autotune_at_compile_time"
+            if config.triton.autotune_at_compile_time
+            # Sub-kernels with different configs would change results with the batch size.
+            else "config.batch_invariant"
+            if config.batch_invariant
+            else None
+        )
+        if skipped_for is not None:
+            log.debug("multi_kernel_hints: single kernel for %s", skipped_for)
+        return skipped_for is None
+
+    def _create_size_hint_kernel(
+        self, kernel_features: SIMDKernelFeatures, kernel: SIMDKernel
+    ) -> SIMDKernel | SizeHintMultiKernel:
+        """Build step for config.multi_kernel_hints: the kernel from
+        _create_node_schedule_kernel plus one copy per further hint. All are generated
+        with the example's hints; each is rendered with its dynamic symbol set to its
+        hint (optimization_hint_overrides, applied by _define_node_schedule_kernels)
+        and keyed by its tensor arguments' shapes at that hint. Returns the kernel
+        unchanged unless at least two hints give distinct keys and size_hints."""
+        sizevars = V.graph.sizevars
+        shapes = self._launch_tensor_sizes(kernel)
+        numels = (kernel_features.numel, kernel_features.reduction_numel)
+        symbols = free_symbols(numels)
+        if len(symbols) != 1 or free_symbols(shapes) != symbols:
+            log.debug("multi_kernel_hints: single kernel for sizes %s", numels)
+            return kernel
+        tiled_numels = [
+            numel
+            for prefix, numel in kernel.numels.items()
+            if not prefix_is_reduction(prefix) or kernel.inside_reduction
+        ]
+        # Skip hints that empty a numel (s0 - 1024) or overflow int32 (s0**4).
+        limits = [max(2**31 - 1, sizevars.optimization_hint(n)) for n in numels]
+        hint_by_key: dict[tuple[tuple[int, ...], ...], int] = {}
+        seen_size_hints: OrderedSet[tuple[int, ...]] = OrderedSet()
+        for hint in config.multi_kernel_hints:
+            with sizevars.optimization_hint_overrides(dict.fromkeys(symbols, hint)):
+                if not all(
+                    0 < sizevars.optimization_hint(n) <= limit
+                    for n, limit in zip(numels, limits)
+                ):
+                    continue
+                size_hints = tuple(
+                    next_power_of_2(sizevars.optimization_hint(n)) for n in tiled_numels
+                )
+                key = tuple(
+                    tuple(sizevars.optimization_hint(s) for s in shape)
+                    for shape in shapes
+                )
+            if key in hint_by_key or size_hints in seen_size_hints:
+                continue
+            hint_by_key[key] = hint
+            seen_size_hints.add(size_hints)
+        if len(hint_by_key) < 2:
+            log.debug("multi_kernel_hints: fewer than two kernels for %s", numels)
+            return kernel
+
+        # Kernels are built with the example's hints, so they share tiling and graph
+        # effects; only the hints read while rendering them differ.
+        node_schedule = kernel_features.node_schedule
+        kernels_by_shape: dict[tuple[tuple[int, ...], ...], SIMDKernel] = {}
+        for key, hint in hint_by_key.items():
+            overrides = dict.fromkeys(symbols, hint)
+            if not kernels_by_shape:
+                kernel.optimization_hint_overrides = overrides
+                kernels_by_shape[key] = kernel
+                continue
+            (hinted,) = self.create_kernel_choices(
+                kernel_features,
+                [kernel.tiling],
+                {
+                    "features": kernel_features,
+                    "tiling_scores": kernel.tiling_scores,
+                    "optimization_hint_overrides": overrides,
+                },
+            )
+            self.codegen_node_schedule_with_kernel(node_schedule, hinted)
+            kernels_by_shape[key] = hinted
+        self._check_same_graph_effects(list(kernels_by_shape.values()))
+        return SizeHintMultiKernel(kernels_by_shape)
+
     def codegen_node_schedule(self, kernel_features: SIMDKernelFeatures):
         """
         Generate code for one fused scheduler node. kernel_features holds its
@@ -5182,64 +5278,13 @@ class SIMDScheduling(BaseScheduling):
             )
         else:
             final_kernel = self._create_node_schedule_kernel(kernel_features)
-        if (
-            self.supports_multi_kernel_hints
-            and config.multi_kernel_hints
-            and not V.graph.cpp_wrapper
-            and not V.graph.fx_wrapper
-            and not config.triton.autotune_at_compile_time
-            and not config.batch_invariant
-            and isinstance(final_kernel, SIMDKernel)
-        ):
-            # Unwrapped 0-d CPU scalars pass .item(), so omit them to match runtime keys.
-            _, _, signature, _ = final_kernel.args.python_argdefs()
-            shapes = [
-                V.graph.get_buffer(arg.buffer).get_size()
-                for arg in signature
-                if isinstance(arg, TensorArg)
-                and not should_unwrap_unspec_arg(arg.buffer)
-            ]
-            numels = (kernel_features.numel, kernel_features.reduction_numel)
-            symbols = free_symbols(numels)
-            hint_keys: dict[tuple[tuple[int, ...], ...], int] = {}
-            if len(symbols) == 1 and free_symbols(shapes) == symbols:
-                # Skip hints that empty a numel (s0 - 1024) or overflow int32 (s0**4).
-                limits = [
-                    max(2**31 - 1, V.graph.sizevars.optimization_hint(n))
-                    for n in numels
-                ]
-                for hint in config.multi_kernel_hints:
-                    if all(
-                        0 < V.graph.sizevars.optimization_hint_at(n, hint) <= limit
-                        for n, limit in zip(numels, limits)
-                    ):
-                        key = tuple(
-                            tuple(
-                                V.graph.sizevars.optimization_hint_at(s, hint)
-                                for s in shape
-                            )
-                            for shape in shapes
-                        )
-                        hint_keys.setdefault(key, hint)
-            if len(hint_keys) >= 2:
-                kernel_kwargs: dict[str, Any] = {
-                    "features": kernel_features,
-                    "tiling_scores": final_kernel.tiling_scores,
-                }
-                kernels_by_shape: dict[tuple[tuple[int, ...], ...], SIMDKernel] = {}
-                for i, (key, hint) in enumerate(hint_keys.items()):
-                    if i == 0:
-                        kernel = final_kernel
-                        kernel.hint_override = hint
-                    else:
-                        (kernel,) = self.create_kernel_choices(
-                            kernel_features,
-                            [final_kernel.tiling],
-                            {**kernel_kwargs, "hint_override": hint},
-                        )
-                        self.codegen_node_schedule_with_kernel(node_schedule, kernel)
-                    kernels_by_shape[key] = kernel
-                final_kernel = SizeHintMultiKernel(kernels_by_shape)
+            if (
+                isinstance(final_kernel, SIMDKernel)
+                and self._should_build_size_hint_kernels()
+            ):
+                final_kernel = self._create_size_hint_kernel(
+                    kernel_features, final_kernel
+                )
         kernels = leaf_kernels(final_kernel)
         num_leaves = len(kernels)
         self._define_node_schedule_kernels(kernels, node_schedule)
@@ -5679,21 +5724,33 @@ class SIMDScheduling(BaseScheduling):
             for shape in shapes
         )
 
+    @staticmethod
+    def _launch_tensor_sizes(kernel: SIMDKernel) -> list[Sequence[sympy.Expr]]:
+        """Sizes of the tensors a launch of kernel passes, in argument order: the
+        shapes a SizeHintMultiKernelCall sees at runtime."""
+        _, _, signature, _ = kernel.args.python_argdefs()
+        # Unwrapped 0-d CPU scalars are passed as .item(), not as tensors.
+        return [
+            V.graph.get_buffer(arg.buffer).get_size()
+            for arg in signature
+            if isinstance(arg, TensorArg) and not should_unwrap_unspec_arg(arg.buffer)
+        ]
+
     def _make_shape_cache_key(
-        self, node: MultiTemplateBuffer, hint: int
+        self, kernel: SIMDKernel, hint: int
     ) -> tuple[tuple[int, ...], ...]:
         """
-        Returns cache key for hint-based multi-graph; key is tuple of shapes with hint filled in.
+        Returns the dispatch key of a template sub-kernel tuned at hint: its launch
+        tensor sizes with each dynamic dim set to hint, as hint_override tunes it.
         """
-        shapes = self._get_multikernel_shapes(node)
         return tuple(
             tuple(
                 hint
                 if isinstance(s, sympy.Expr) and not isinstance(s, sympy.Integer)
                 else s
-                for s in shape
+                for s in size
             )
-            for shape in shapes
+            for size in self._launch_tensor_sizes(kernel)
         )
 
     def codegen_template(
@@ -5765,7 +5822,7 @@ class SIMDScheduling(BaseScheduling):
                     shape_cache_key = (
                         None
                         if size_hint is None
-                        else self._make_shape_cache_key(template_node.node, size_hint)
+                        else self._make_shape_cache_key(kernel, size_hint)
                     )
                     # pyrefly: ignore [unsupported-operation]
                     kernels[shape_cache_key] = kernel

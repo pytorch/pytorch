@@ -737,9 +737,9 @@ class ConditionalMultiKernel(MultiKernelBase):
 class SizeHintMultiKernelCall(MultiKernelCall):
     """
     Runtime class for size-hint multi-kernels.
-    Instead of having a plain list of kernels to benchmark over, keys them by input & output shapes,
-    and optionally perform shape-based selection. The pre-generated kernel is chosen based on the shape keys,
-    with the heuristic being log2 l1 distance between the pre-generated / runtime input & output shapes.
+    Keys the sub-kernels by the shapes of their tensor arguments at each hint and, on each
+    launch, runs the one with the smallest log2 L1 distance over the dims that differ
+    between keys; picks are cached per runtime shape in a bounded LRU cache.
     """
 
     def __init__(self, multi_kernel_name, kernels, arg_index):
@@ -758,52 +758,34 @@ class SizeHintMultiKernelCall(MultiKernelCall):
     def run(self, *args, **kwargs):
         runs = self._runs
         if runs is None:
-            runs = self._runs = tuple(k.run for k in self.kernels)
+            runs = tuple(k.run for k in self.kernels)
             tensor_pos = [i for i, a in enumerate(args) if hasattr(a, "shape")]
-            non_none = [h for h in self._kernel_hints if h is not None]
-            # Template keys omit fused epilogue inputs, so runtime tensor slots can have
-            # lower rank than the key at index t; clip both so hint_logs stays aligned.
-            coords = (
-                tuple(
-                    (t, d)
-                    for t in range(min(len(tensor_pos), *(len(h) for h in non_none)))
-                    if all(h[t] is not None for h in non_none)
-                    for d in range(
-                        min(
-                            len(args[tensor_pos[t]].shape),
-                            *(len(h[t]) for h in non_none),
-                        )
-                    )
-                    if any(h[t][d] != non_none[0][t][d] for h in non_none[1:])
+            keys = self._kernel_hints
+            # Clip to runtime tensor ranks so a key that disagrees with the args misdispatches
+            # instead of raising; hint_logs is built from the same coords to stay aligned.
+            coords = tuple(
+                (t, d)
+                for t in range(min(len(tensor_pos), *(len(k) for k in keys)))
+                for d in range(
+                    min(len(args[tensor_pos[t]].shape), *(len(k[t]) for k in keys))
                 )
-                if len(non_none) >= 2
-                else ()
+                if any(k[t][d] != keys[0][t][d] for k in keys[1:])
             )
             self._varying_arg_dims = tuple((tensor_pos[t], d) for t, d in coords)
             hint_logs = tuple(
-                None
-                if key is None
-                else tuple(
-                    math.log2(key[t][d]) if key[t][d] > 0 else -1.0 for t, d in coords
-                )
-                for key in self._kernel_hints
-            )
-            default_kernel = next(
-                (i for i, k in enumerate(self._kernel_hints) if k is not None), 0
+                tuple(math.log2(k[t][d]) if k[t][d] > 0 else -1.0 for t, d in coords)
+                for k in keys
             )
 
             # Bounded cache keyed only on dims that vary across hints; closure avoids a self cycle.
             @functools.lru_cache(maxsize=1024)
             def pick(key: tuple[int, ...]) -> int:
                 rlogs = [math.log2(x) if x > 0 else -1.0 for x in key]
-                return min(
-                    (
-                        (sum(abs(lx - ly) for lx, ly in zip(rlogs, hlogs)), i)
-                        for i, hlogs in enumerate(hint_logs)
-                        if hlogs is not None
-                    ),
-                    default=(0.0, default_kernel),
-                )[1]
+                dists = [
+                    sum(abs(lx - ly) for lx, ly in zip(rlogs, hlogs))
+                    for hlogs in hint_logs
+                ]
+                return dists.index(min(dists))
 
             self._pick = pick
             n = len(args)
@@ -813,6 +795,8 @@ class SizeHintMultiKernelCall(MultiKernelCall):
                 len(slices) == 1 and slices[0] == slice(0, n)
                 for slices in self.arg_index.values()
             )
+            # Set last: a concurrent first call that sees _runs must also see the rest.
+            self._runs = runs
 
         picked = self._pick(
             tuple([args[p].shape[d] for p, d in self._varying_arg_dims])
