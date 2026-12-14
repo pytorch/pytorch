@@ -124,20 +124,23 @@ template <typename T>
 
   const bool has_w = w != nullptr;
   float acc = 0;
-  x += gid * size_t(axis_size) + lid * N_READS;
+  const size_t axis_sz = size_t(axis_size);
+  const size_t lid_offset = size_t(lid) * N_READS;
+  const size_t stride = size_t(lsize) * N_READS;
+  x += gid * axis_sz + lid_offset;
   if (has_w) {
-    w += w_stride * lid * N_READS;
+    w += size_t(w_stride) * lid_offset;
   }
-  for (uint r = 0; r < axis_size; r += lsize * N_READS) {
-    if (r + lid * N_READS + N_READS <= axis_size) {
+  for (size_t r = 0; r < axis_sz; r += stride) {
+    if (r + lid_offset + N_READS <= axis_sz) {
       for (int i = 0; i < N_READS; i++) {
-        float xi = x[i + r];
+        float xi = x[r + i];
         acc += xi * xi;
       }
     } else {
       for (int i = 0; i < N_READS; i++) {
-        if ((r + lid * N_READS + i) < axis_size) {
-          float xi = x[i + r];
+        if ((r + lid_offset + i) < axis_sz) {
+          float xi = x[r + i];
           acc += xi * xi;
         }
       }
@@ -168,21 +171,24 @@ template <typename T>
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
   // Write the outputs
-  out += gid * size_t(axis_size) + lid * N_READS;
-  for (uint r = 0; r < axis_size; r += lsize * N_READS) {
-    if (r + lid * N_READS + N_READS <= axis_size) {
+  out += gid * axis_sz + lid_offset;
+  for (size_t r = 0; r < axis_sz; r += stride) {
+    if (r + lid_offset + N_READS <= axis_sz) {
       for (int i = 0; i < N_READS; i++) {
-        out[r + i] = has_w
-            ? rms_norm_apply(x[r + i], local_inv_mean[0], w[w_stride * (i + r)])
-            : rms_norm_apply(x[r + i], local_inv_mean[0]);
+        out[r + i] = has_w ? rms_norm_apply(
+                                 x[r + i],
+                                 local_inv_mean[0],
+                                 w[size_t(w_stride) * (size_t(i) + r)])
+                           : rms_norm_apply(x[r + i], local_inv_mean[0]);
       }
     } else {
       for (int i = 0; i < N_READS; i++) {
-        if ((r + lid * N_READS + i) < axis_size) {
-          out[r + i] = has_w
-              ? rms_norm_apply(
-                    x[r + i], local_inv_mean[0], w[w_stride * (i + r)])
-              : rms_norm_apply(x[r + i], local_inv_mean[0]);
+        if ((r + lid_offset + i) < axis_sz) {
+          out[r + i] = has_w ? rms_norm_apply(
+                                   x[r + i],
+                                   local_inv_mean[0],
+                                   w[size_t(w_stride) * (size_t(i) + r)])
+                             : rms_norm_apply(x[r + i], local_inv_mean[0]);
         }
       }
     }
@@ -219,15 +225,16 @@ template <typename T>
       uint lid [[thread_position_in_threadgroup]],                  \
       uint lsize [[threads_per_threadgroup]],                       \
       uint simd_lane_id [[thread_index_in_simdgroup]],              \
-      uint simd_group_id [[simdgroup_index_in_threadgroup]]);
+      uint simd_group_id [[simdgroup_index_in_threadgroup]])
 
 #define instantiate_rms(itype)      \
   instantiate_rms_single_row(itype) \
   instantiate_rms_looped(itype)
 
-instantiate_rms(float)
-instantiate_rms(half)
-instantiate_rms(bfloat)
+instantiate_rms(float);
+instantiate_rms(half);
+instantiate_rms(bfloat);
+// clang-format on
 
 using namespace c10::metal;
 
@@ -246,12 +253,8 @@ struct RMSNormOp {
   opmath dir(opmath x) const {
     return x * rstd;
   }
-  NormBackwardCoeffs<T> finish(
-      opmath,
-      opmath sum_prod,
-      uint size,
-      uint,
-      bool) const {
+  NormBackwardCoeffs<T> finish(opmath, opmath sum_prod, uint size, uint, bool)
+      const {
     return {rstd, 0, sum_prod / size};
   }
   static float column_term(
@@ -277,10 +280,9 @@ kernel void rms_norm_backward_weight_combine(
   dgamma[col] = static_cast<T>(acc);
 }
 
-#define REGISTER_RMS_NORM_WEIGHT_TILED(T, A)                                    \
-  template [[host_name(                                                         \
-      "rms_norm_backward_weight_tiled_" #T                                      \
-      "_" #A)]] [[kernel]] decltype(norm_backward_column_tiled<T, RMSNormOp<T>, A, float>) \
+#define REGISTER_RMS_NORM_WEIGHT_TILED(T, A)                                 \
+  template [[host_name("rms_norm_backward_weight_tiled_" #T "_" #A)]]        \
+  [[kernel]] decltype(norm_backward_column_tiled<T, RMSNormOp<T>, A, float>) \
       norm_backward_column_tiled<T, RMSNormOp<T>, A, float>
 
 REGISTER_RMS_NORM_WEIGHT_TILED(float, float);
@@ -289,10 +291,10 @@ REGISTER_RMS_NORM_WEIGHT_TILED(half, float);
 REGISTER_RMS_NORM_WEIGHT_TILED(bfloat, bfloat);
 REGISTER_RMS_NORM_WEIGHT_TILED(bfloat, float);
 
-#define REGISTER_RMS_NORM_BACKWARD(T)                                            \
-  REGISTER_NORM_BACKWARD_ROWS_STAT("rms_norm_backward", T, RMSNormOp, float);    \
-  template [[host_name("rms_norm_backward_weight_combine_" #T)]] [[kernel]]      \
-  decltype(rms_norm_backward_weight_combine<T>)                                  \
+#define REGISTER_RMS_NORM_BACKWARD(T)                                         \
+  REGISTER_NORM_BACKWARD_ROWS_STAT("rms_norm_backward", T, RMSNormOp, float); \
+  template [[host_name("rms_norm_backward_weight_combine_" #T)]] [[kernel]]   \
+  decltype(rms_norm_backward_weight_combine<T>)                               \
       rms_norm_backward_weight_combine<T>
 
 REGISTER_RMS_NORM_BACKWARD(float);

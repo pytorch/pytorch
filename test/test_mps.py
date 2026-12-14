@@ -10274,16 +10274,39 @@ for dtype, tol in {tols}.items():
         self.assertEqual(dx_nc.cpu(), ref_dx_nc, atol=1e-4, rtol=1e-4)
         self.assertEqual(dw_nc.cpu(), ref_dw_nc, atol=1e-4, rtol=1e-4)
 
-        # Small eps=1e-12 on float16 near-zero input: no NaN/Inf in dX or dgamma
-        x_small = torch.full((4, 16), 1e-4, dtype=torch.float16, device="mps")
-        w_small = torch.ones(16, dtype=torch.float16, device="mps")
-        dy_small = torch.ones(4, 16, dtype=torch.float16, device="mps")
-        _, rstd_small = torch.ops.aten._fused_rms_norm(x_small, [16], w_small, 1e-12)
+        # Small eps=1e-12 on float16 near-zero input where rstd > fp16 max (65504)
+        # while true dX and dgamma remain finite; verify numerical parity vs fp32 CPU ref.
+        x_small = torch.full((4, 64), 1e-5, dtype=torch.float16, device="mps")
+        w_small = torch.ones(64, dtype=torch.float16, device="mps")
+        dy_small = torch.full((4, 64), 1e-3, dtype=torch.float16, device="mps")
+        _, rstd_small = torch.ops.aten._fused_rms_norm(x_small, [64], w_small, 1e-12)
+        self.assertTrue((rstd_small > torch.finfo(torch.float16).max).all())
         dx_small, dw_small = torch.ops.aten._fused_rms_norm_backward(
-            dy_small, x_small, [16], rstd_small, w_small, [True, True]
+            dy_small, x_small, [64], rstd_small, w_small, [True, True]
         )
+        ref_dx_small, ref_dw_small = cpu_ref(x_small, w_small, dy_small, [64], 1e-12)
         self.assertTrue(torch.isfinite(dx_small).all())
         self.assertTrue(torch.isfinite(dw_small).all())
+        self.assertEqual(dx_small.cpu(), ref_dx_small.to(torch.float16), atol=1e-2, rtol=1e-2)
+        self.assertEqual(dw_small.cpu(), ref_dw_small.to(torch.float16), atol=1e-2, rtol=1e-2)
+
+        # Mixed-dtype backward: float16/bfloat16 input with float32 weight
+        # exercises rms_norm_backward_weight_tiled_{half,bfloat}_float (both direct and combine).
+        for dtype in (torch.float16, torch.bfloat16):
+            atol, rtol = tols[dtype]
+            for M, N in ((4, 1024), (4096, 64)):
+                x_mix = torch.randn(M, N, dtype=dtype, device="mps")
+                w_mix = torch.randn(N, dtype=torch.float32, device="mps")
+                dy_mix = torch.randn(M, N, dtype=dtype, device="mps")
+                _, rstd_mix = torch.ops.aten._fused_rms_norm(x_mix, [N], w_mix.to(dtype), eps)
+                dx_mix, dw_mix = torch.ops.aten._fused_rms_norm_backward(
+                    dy_mix, x_mix, [N], rstd_mix, w_mix, [True, True]
+                )
+                ref_dx_mix, ref_dw_mix = cpu_ref(x_mix, w_mix.to(dtype), dy_mix, [N], eps)
+                self.assertEqual(dx_mix.dtype, dtype)
+                self.assertEqual(dw_mix.dtype, torch.float32)
+                self.assertEqual(dx_mix.cpu(), ref_dx_mix.to(dtype), atol=atol, rtol=rtol)
+                self.assertEqual(dw_mix.cpu(), ref_dw_mix, atol=atol, rtol=rtol)
 
         # Empty tensor: M == 0 with weight defined returns zeros_like(weight) for dgamma and empty dX
         x_m0 = torch.empty(0, 16, dtype=torch.float32, device="mps")

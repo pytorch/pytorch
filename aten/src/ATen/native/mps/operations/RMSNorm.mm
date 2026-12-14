@@ -14,8 +14,9 @@
 #include <ATen/native/layer_norm.h>
 #include <ATen/native/mps/OperationUtils.h>
 #include <ATen/native/mps/operations/NormBackwardHeuristics.h>
-#include <array>
+#include <c10/util/safe_conv.h>
 #include <fmt/format.h>
+#include <array>
 #include <limits>
 #include <vector>
 
@@ -42,23 +43,20 @@ std::tuple<Tensor, Tensor> _fused_rms_norm_mps(const Tensor& input,
   TORCH_CHECK_NOT_IMPLEMENTED(
       supportedFloatingType(dtype), "\"_fused_rms_norm_mps\" not implemented for '", dtype, "'");
   if (weight.defined()) {
-    TORCH_CHECK_TYPE(
-        weight.scalar_type() == dtype,
-        "Expected weight to have same dtype as input (",
-        dtype,
-        "), but got ",
-        weight.scalar_type());
-    TORCH_CHECK(
-        weight.device() == input.device(),
-        "Expected weight to be on the same device as input (",
-        input.device(),
-        "), but got ",
-        weight.device());
+    TORCH_CHECK_TYPE(weight.scalar_type() == dtype,
+                     "Expected weight to have same dtype as input (",
+                     dtype,
+                     "), but got ",
+                     weight.scalar_type());
+    TORCH_CHECK(weight.device() == input.device(),
+                "Expected weight to be on the same device as input (",
+                input.device(),
+                "), but got ",
+                weight.device());
   }
 
   auto X = input.expect_contiguous();
-  const std::optional<Tensor> gamma =
-      weight.defined() ? std::make_optional(*weight.expect_contiguous()) : std::nullopt;
+  const std::optional<Tensor> gamma = weight.defined() ? std::make_optional(*weight.expect_contiguous()) : std::nullopt;
   const float eps_val = static_cast<float>(eps.value_or(std::numeric_limits<float>::epsilon()));
 
   auto output = at::empty_like(*X, MemoryFormat::Contiguous);
@@ -84,13 +82,13 @@ std::tuple<Tensor, Tensor> _fused_rms_norm_mps(const Tensor& input,
     return std::make_tuple(std::move(output), rstd.view(stat_shape));
   }
 
-  TORCH_CHECK(N <= std::numeric_limits<uint32_t>::max(), "RMSNorm normalized size exceeds uint32_t max");
+  const auto rows = c10::safe_conv<uint32_t>(M, "rms_norm rows");
+  const auto axis_size = c10::safe_conv<uint32_t>(N, "rms_norm normalized size");
 
   static constexpr int SIMD_SIZE = 32;
   static constexpr int N_READS = 4;
   static constexpr int LOOPED_LIMIT = 4096;
   const std::string name = N > LOOPED_LIMIT ? "rms_norm_looped" : "rms_norm";
-  const auto axis_size = static_cast<uint32_t>(N);
   const uint32_t w_stride = 1;
 
   MPSStream* mpsStream = getCurrentMPSStream();
@@ -113,10 +111,10 @@ std::tuple<Tensor, Tensor> _fused_rms_norm_mps(const Tensor& input,
         size_t threadgroup_needed = (static_cast<size_t>(N) + N_READS - 1) / N_READS;
         size_t simds_needed = (threadgroup_needed + SIMD_SIZE - 1) / SIMD_SIZE;
         threadgroup_size = SIMD_SIZE * simds_needed;
-        assert(threadgroup_size <= maxThreadsPerGroup);
+        TORCH_INTERNAL_ASSERT(threadgroup_size <= maxThreadsPerGroup);
       }
 
-      [computeEncoder dispatchThreadgroups:MTLSizeMake(static_cast<size_t>(M), 1, 1)
+      [computeEncoder dispatchThreadgroups:MTLSizeMake(static_cast<size_t>(rows), 1, 1)
                      threadsPerThreadgroup:MTLSizeMake(threadgroup_size, 1, 1)];
 
       getMPSProfiler().endProfileKernel(rms_norm_pso, mpsStream);
@@ -206,9 +204,8 @@ std::tuple<Tensor, Tensor> _fused_rms_norm_backward_mps(const Tensor& grad_out,
       if (grad_input.defined()) {
         const std::array<uint32_t, 4> dims{dx_cfg.rows, dx_cfg.row_size, dx_cfg.lanes, dx_cfg.chunk_size};
         mtl_setArgs(enc, *dOut, *X, rstd_c, rstd_c, grad_input, dx_part, dims, gamma);
-        const std::vector<Tensor> profiled_tensors = gamma.has_value()
-            ? std::vector<Tensor>{*dOut, *X, rstd_c, *gamma}
-            : std::vector<Tensor>{*dOut, *X, rstd_c};
+        const std::vector<Tensor> profiled_tensors =
+            gamma.has_value() ? std::vector<Tensor>{*dOut, *X, rstd_c, *gamma} : std::vector<Tensor>{*dOut, *X, rstd_c};
         for (const auto pass : dx_cfg.passes()) {
           const std::string kernel = fmt::format("rms_norm_backward_{}_{}", pass, type_str);
           auto pso = lib.getPipelineStateForFunc(kernel);
