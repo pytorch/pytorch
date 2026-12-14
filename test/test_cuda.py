@@ -2454,32 +2454,37 @@ print(mem_after_first, mem_after_set, torch.cuda.memory_allocated())
         self.assertEqual(src_prev_stream, torch.cuda.current_stream())
         self.assertEqual(dst_prev_stream, torch.cuda.current_stream(dst_device))
 
-        # Cross-device lazy attributes, exception unwinding, and mutation inside block
-        ctx_xdev = torch.cuda.stream(dst_stream)
-        with self.assertRaisesRegex(RuntimeError, "cross-device boom"):
-            with ctx_xdev:
-                self.assertEqual(ctx_xdev.src_prev_stream, src_prev_stream)
-                self.assertEqual(ctx_xdev.dst_prev_stream, dst_prev_stream)
-                raise RuntimeError("cross-device boom")
-        self.assertEqual(torch.cuda.current_device(), src_device)
-        self.assertEqual(torch.cuda.current_stream(), src_prev_stream)
-        self.assertEqual(torch.cuda.current_stream(dst_device), dst_prev_stream)
-        self.assertEqual(ctx_xdev.src_prev_stream, src_prev_stream)
-        self.assertEqual(ctx_xdev.dst_prev_stream, dst_prev_stream)
+        try:
+            # Cross-device lazy attributes, exception unwinding, and mutation inside block
+            ctx_xdev = torch.cuda.stream(dst_stream)
+            with self.assertRaisesRegex(RuntimeError, "cross-device boom"):
+                with ctx_xdev:
+                    self.assertEqual(ctx_xdev.src_prev_stream, src_prev_stream)
+                    self.assertEqual(ctx_xdev.dst_prev_stream, dst_prev_stream)
+                    raise RuntimeError("cross-device boom")
+            self.assertEqual(torch.cuda.current_device(), src_device)
+            self.assertEqual(torch.cuda.current_stream(), src_prev_stream)
+            self.assertEqual(torch.cuda.current_stream(dst_device), dst_prev_stream)
+            self.assertEqual(ctx_xdev.src_prev_stream, src_prev_stream)
+            self.assertEqual(ctx_xdev.dst_prev_stream, dst_prev_stream)
 
-        # Mutating device inside same-stream context restores device and stream
-        with torch.cuda.stream(src_prev_stream):
-            torch.cuda.set_device(dst_device)
-        self.assertEqual(torch.cuda.current_device(), src_device)
-        self.assertEqual(torch.cuda.current_stream(), src_prev_stream)
+            # Mutating device inside same-stream context restores device and stream
+            with torch.cuda.stream(src_prev_stream):
+                torch.cuda.set_device(dst_device)
+            self.assertEqual(torch.cuda.current_device(), src_device)
+            self.assertEqual(torch.cuda.current_stream(), src_prev_stream)
 
-        # Mutating device & src stream inside cross-device context restores both
-        src_other = torch.cuda.Stream(src_device)
-        with torch.cuda.stream(dst_stream):
-            torch.cuda.set_stream(src_other)
-        self.assertEqual(torch.cuda.current_device(), src_device)
-        self.assertEqual(torch.cuda.current_stream(), src_prev_stream)
-        self.assertEqual(torch.cuda.current_stream(dst_device), dst_prev_stream)
+            # Mutating device, src stream, or ctx.stream inside cross-device context restores both
+            src_other = torch.cuda.Stream(src_device)
+            ctx_mutate = torch.cuda.stream(dst_stream)
+            with ctx_mutate:
+                torch.cuda.set_stream(src_other)
+                ctx_mutate.stream = src_other
+            self.assertEqual(torch.cuda.current_device(), src_device)
+            self.assertEqual(torch.cuda.current_stream(), src_prev_stream)
+            self.assertEqual(torch.cuda.current_stream(dst_device), dst_prev_stream)
+        finally:
+            torch.cuda.set_device(src_device)
 
     def test_stream_context_manager(self):
         orig_stream = torch.cuda.current_stream()
@@ -2542,7 +2547,7 @@ print(mem_after_first, mem_after_set, torch.cuda.memory_allocated())
                 pass
         self.assertEqual(torch.cuda.current_stream(), orig_stream)
 
-        # current_stream() fast path (bypasses Stream.__new__) and patched Stream fallback
+        # Perf-regression guard: current_stream() bypasses Stream.__new__ unless patched
         dev = torch.device("cuda", torch.cuda.current_device())
         with patch.object(
             torch.cuda.Stream, "__new__", side_effect=AssertionError("should bypass")
