@@ -2748,7 +2748,7 @@ def run_row(status="succeeded", summary="One bug."):
 
 
 def open_request(when="2026-11-24T20:30:00Z"):
-    link = "https://github.com/o/r/actions/runs/99"
+    link = "https://github.com/o/r/actions/runs/99"  # @lint-ignore
     body = post_review.rerun_body(SHA, ["the PR author commented"], link)
     return {"user": {"login": AUTHOR}, "created_at": when, "body": body}
 
@@ -2782,7 +2782,7 @@ class TestAReRunWithNoReviewPostsTheHeldBackOne(unittest.TestCase):
         )
         self.assertEqual(gh.posted(), [])
         [body] = gh.asked()
-        self.assertIn("(https://github.com/o/r/actions/runs/99)", body)
+        self.assertIn("(https://github.com/o/r/actions/runs/99)", body)  # @lint-ignore
         _, review = post_review.held_back(self.file, 1, SHA)
         self.assertEqual(review[1], "One bug.")
 
