@@ -1053,7 +1053,19 @@ class SizeVarAllocator:
         Whether a tensor of these sizes is empty; guards only when the hint
         says it is, so nonempty tensors do not pick up a guard.
         """
-        numel = sympy_product(sizes)
+        numel = sympy.sympify(sympy_product(sizes))
+        if not numel.free_symbols:
+            return bool(numel == 0)
+        # Symbols the shape env does not track (e.g. template-local bounds such
+        # as k_end - k_start in CPP GEMM templates) have no hint or range; their
+        # fallback hints can make a nonempty size look empty, and the shape env
+        # cannot reason about them, so treat such sizes as nonempty.
+        if any(s not in self.shape_env.var_to_range for s in numel.free_symbols):
+            return False
+        # Unbacked sizes: do not consult hints or add guards; only use what is
+        # provable from ranges and runtime asserts.
+        if free_unbacked_symbols(numel):
+            return self.statically_known_true(sympy.Eq(numel, 0))
         return self.optimization_hint(numel, fallback=1) == 0 and self.guard_or_false(
             sympy.Eq(numel, 0)
         )
