@@ -1836,6 +1836,27 @@ else:
             self.assertTrue(any("_i64_" in name for name in compiled_kernels))
 
     @onlyAccelerator
+    def test_dual_index_dtype_int64_compile_forbidden(self, device):
+        """Under torch.compiler.precompile.no_compilation(), a graph whose int64
+        version was never compiled keeps running its int32 version; only a launch of
+        the int64 version raises, since that would compile it."""
+        from torch._precompile import PrecompileError
+
+        def fn(x):
+            return (x.sin() + 1).sum(-1)
+
+        compiled = torch.compile(fn, dynamic=True)
+        with config.patch(dual_index_dtype_kernels=True), _lowered_int32_limit():
+            x = torch.randn(64, 512, device=device)
+            self.assertEqual(compiled(x), fn(x))
+            with torch.compiler.precompile.no_compilation():
+                self.assertEqual(compiled(x), fn(x))
+                with self.assertRaisesRegex(
+                    PrecompileError, "Triton kernel compilation"
+                ):
+                    compiled(torch.randn(256, 512, device=device))
+
+    @onlyAccelerator
     def test_dual_index_dtype_multi_kernel(self, device):
         """dual_index_dtype_kernels with triton.multi_kernel: each side of the
         int32/int64 dispatch is itself a multi-kernel (persistent and looped variants),
