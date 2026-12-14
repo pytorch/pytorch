@@ -416,6 +416,31 @@ class TestDifferentiableOptimizer(TestCase):
             ),
         )
 
+    def test_adam_differentiable_zero_lr(self):
+        for optim_cls in (Adam, AdamW):
+            for amsgrad in (False, True):
+                with self.subTest(optim=optim_cls, amsgrad=amsgrad):
+                    p = torch.ones(3, dtype=torch.float64)
+                    grad = torch.tensor([0.0, 0.5, -0.25], dtype=p.dtype)
+                    p.grad = grad
+                    lr = torch.tensor(0.0, dtype=p.dtype, requires_grad=True)
+                    opt = optim_cls(
+                        [p],
+                        lr=lr,
+                        betas=(0.5, 0.75),
+                        weight_decay=0.0,
+                        amsgrad=amsgrad,
+                        differentiable=True,
+                    )
+                    opt.step()
+
+                    self.assertEqual(p, torch.ones_like(p))
+                    self.assertEqual(opt.state[p]["exp_avg"], grad * 0.5)
+                    self.assertEqual(opt.state[p]["exp_avg_sq"], grad.square() * 0.25)
+                    # At step one the bias-corrected moments are g and g**2.
+                    (dlr,) = torch.autograd.grad(p[1] + p[0], lr)
+                    self.assertEqual(dlr, -grad[1] / (grad[1].abs() + 1e-8))
+
     def test_adam_differentiable_lr(self):
         params = torch.rand(10, requires_grad=True, dtype=torch.float64)
         grad = torch.rand_like(params, requires_grad=True, dtype=torch.float64)

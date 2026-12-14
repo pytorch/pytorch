@@ -759,6 +759,29 @@ class TestOptimRenewed(TestCase):
             self.assertTrue(a1_grad_imags.all_popped())
             self.assertTrue(losses.all_popped())
 
+    @onlyAccelerator
+    @skipMPS
+    @dtypes(torch.float16, torch.float32)
+    @parametrize("foreach", [False, True])
+    def test_adam_capturable_zero_lr(self, device, dtype, foreach):
+        for optim_cls, amsgrad, tensor_lr in product(
+            (torch.optim.Adam, torch.optim.AdamW), (False, True), (False, True)
+        ):
+            with self.subTest(optim=optim_cls, amsgrad=amsgrad, tensor_lr=tensor_lr):
+                p = torch.ones(2, device=device, dtype=dtype)
+                p.grad = torch.tensor([0.0, 0.5], device=device, dtype=dtype)
+                lr = torch.zeros((), device=device) if tensor_lr else 0.0
+                opt = optim_cls(
+                    [p], lr=lr, amsgrad=amsgrad, capturable=True, foreach=foreach
+                )
+                opt.step()
+                self.assertEqual(p, torch.ones_like(p))
+                state = opt.state[p]
+                self.assertEqual(state["step"].item(), 1)
+                self.assertGreater(state["exp_avg_sq"][1].item(), 0)
+                if amsgrad:
+                    self.assertEqual(state["max_exp_avg_sq"], state["exp_avg_sq"])
+
     def test_adamw_serialization(self, device):
         model = torch.nn.Linear(5, 5).to(device)
         optim = torch.optim.AdamW(model.parameters())

@@ -509,21 +509,26 @@ def _single_tensor_adam(
                     max_exp_avg_sq = max_exp_avg_sqs[i]
 
                 max_exp_avg_sqs[i].copy_(torch.maximum(max_exp_avg_sq, exp_avg_sq))
-
-                # Uses the max. for normalizing running avg. of gradient
-                # Folds in (admittedly ugly) 1-elem step_size math here to avoid extra param-set-sized read+write
-                # (can't fold it into addcdiv_ below because addcdiv_ requires value is a Number, not a Tensor)
-                denom = (
-                    max_exp_avg_sqs[i].sqrt() / (bias_correction2_sqrt * step_size_neg)
-                ).add_(eps / step_size_neg)
+                variance = max_exp_avg_sqs[i]
             else:
-                denom = (
-                    exp_avg_sq.sqrt() / (bias_correction2_sqrt * step_size_neg)
-                ).add_(eps / step_size_neg)
+                variance = exp_avg_sq
 
             if differentiable:
-                param.addcdiv_(exp_avg.clone(), denom)
-            else:
+                # Keep the learning rate out of the denominator so its derivative
+                # exists at zero. The default eps underflows in float16.
+                if variance.dtype == torch.float16:
+                    variance = variance.float()
+                denom = (variance.sqrt() / bias_correction2_sqrt).add_(eps)
+                update = exp_avg.clone() / denom
+                param.addcmul_(update, step_size_neg)
+            elif isinstance(lr, Tensor) or lr != 0:
+                # Fold the step into the denominator without an extra pass over
+                # the parameters. At zero lr, eps / -0 already gives -inf;
+                # keep the variance term finite even for untouched rows.
+                scale = bias_correction2_sqrt * step_size_neg
+                if isinstance(lr, Tensor):
+                    scale.masked_fill_(step_size_neg == 0, -1.0)
+                denom = (variance.sqrt() / scale).add_(eps / step_size_neg)
                 param.addcdiv_(exp_avg, denom)
         else:
             step = _get_value(step_t)
@@ -763,7 +768,13 @@ def _multi_tensor_adam(
                 exp_avg_sq_sqrt = torch._foreach_sqrt(device_exp_avg_sqs)
 
             torch._foreach_div_(exp_avg_sq_sqrt, bias_correction2_sqrt)
-            torch._foreach_add_(exp_avg_sq_sqrt, eps)
+            # A positive eps can round to zero in float16, giving 0 / 0 at
+            # zero lr. The smallest subnormal is below half an ulp of any
+            # nonzero sqrt of a float16 second moment.
+            denom_eps = eps
+            if device_params[0].dtype == torch.float16 and eps > 0:
+                denom_eps = max(eps, 2.0**-24)
+            torch._foreach_add_(exp_avg_sq_sqrt, denom_eps)
             torch._foreach_div_(exp_avg_sq_sqrt, step_size)
 
             # at this point, exp_avg_sq_sqrt = - (1 - beta^t) * [sqrt(exp_avg_sq / (1 - beta2^t)) + eps] / lr
