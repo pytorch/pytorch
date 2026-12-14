@@ -101,6 +101,10 @@ class TupleTests(torch._dynamo.test_case.TestCase):
         self.assertEqual(p.index("a"), 0)
         self.assertRaises(ValueError, p.index, "e")
 
+        # Bounds go through __index__
+        self.assertRaisesRegex(TypeError, "slice indices", p.index, "a", "x")
+        self.assertRaisesRegex(TypeError, "slice indices", p.index, "a", 0, 1.5)
+
         # Wrong number of arguments
         self.assertRaises(TypeError, p.index)
 
