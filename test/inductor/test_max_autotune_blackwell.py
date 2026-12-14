@@ -2696,9 +2696,7 @@ class TestBlackwellTMALoadFusion(TestCase):
             return future, mod
 
         def ms(nodes):
-            sums = {
-                int(n.node.get_size()[0]) for n in nodes if n.is_reduction()
-            }
+            sums = {int(n.node.get_size()[0]) for n in nodes if n.is_reduction()}
             if not any(n.is_template() for n in nodes):
                 return 0.01
             return {
