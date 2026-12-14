@@ -22,25 +22,33 @@ def is_traced(t: torch.Tensor) -> bool:
 
 
 @functools.cache
-def _arch_ok(idx: int, majors: tuple[int, ...]) -> bool:
+def _arch_ok(
+    idx: int,
+    majors: tuple[int, ...],
+    capabilities: tuple[tuple[int, int], ...] | None = None,
+) -> bool:
     # Device capability is immutable; memoize it with the caller's accepted set in the key.
     try:
-        major, _ = torch.cuda.get_device_capability(idx)
+        capability = torch.cuda.get_device_capability(idx)
     except RuntimeError:
         # Fake CUDA tensors can reach here on CPU-only systems, where the query raises.
         # Capability conditions must decline rather than propagate the error.
         return False
-    return major in majors
+    return capability[0] in majors and (
+        capabilities is None or capability in capabilities
+    )
 
 
-def device_ok(x: torch.Tensor, majors: tuple[int, ...]) -> bool:
-    """Whether x is CUDA, not HIP, on a caller-supported compute-capability major.
-    Majors are an explicit allowlist because families differ; this avoids admitting
-    untested hardware such as SM 11.0.
-    """
+def device_ok(
+    x: torch.Tensor,
+    majors: tuple[int, ...],
+    *,
+    capabilities: tuple[tuple[int, int], ...] | None = None,
+) -> bool:
+    r"""Check CUDA against the caller's tested majors and optional exact capabilities."""
     if x.device.type != "cuda" or torch.version.hip is not None:
         return False
-    return _arch_ok(x.device.index, tuple(majors))
+    return _arch_ok(x.device.index, tuple(majors), capabilities)
 
 
 def on_current_device(x: torch.Tensor) -> bool:

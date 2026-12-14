@@ -1,7 +1,10 @@
 #include <torch/csrc/TensorIterator.h>
 
+#include <ATen/MemoryOverlap.h>
+#include <ATen/ScalarOps.h>
 #include <ATen/TensorIterator.h>
 #include <torch/csrc/utils/pybind.h>
+#include <torch/csrc/utils/python_arg_parser.h>
 
 #include <fmt/format.h>
 #include <fmt/ranges.h>
@@ -169,6 +172,20 @@ TensorIterator build_from_spec(const PySpec& spec) {
 
 void initTensorIteratorBindings(PyObject* module) {
   auto m = py::handle(module).cast<py::module>();
+  m.def(
+      "_assert_tensor_overlap",
+      [](const Tensor& out, const std::vector<Tensor>& inputs) {
+        at::assert_no_internal_overlap(out);
+        for (const auto& input : inputs) {
+          at::assert_no_partial_overlap(out, input);
+        }
+      });
+  m.def("_wrapped_scalar_tensor", [](py::args args, py::kwargs kwargs) {
+    static PythonArgParser parser({"_wrapped_scalar_tensor(Scalar value)"});
+    ParsedArgs<1> parsed;
+    auto result = parser.parse(args.ptr(), kwargs.ptr(), parsed);
+    return at::native::wrapped_scalar_tensor(result.scalar(0));
+  });
 
   // Single dataclass-shaped entry point. The Python ``ConfigSpec`` builds
   // a ``PySpec`` and hands it here; we materialize the C++
@@ -221,6 +238,30 @@ void initTensorIteratorBindings(PyObject* module) {
       .def_property_readonly("noutputs", &TensorIterator::noutputs)
       .def_property_readonly("is_contiguous", &TensorIterator::is_contiguous)
       .def_property_readonly("is_trivial_1d", &TensorIterator::is_trivial_1d)
+      .def_property_readonly(
+          "can_use_32bit_indexing", &TensorIterator::can_use_32bit_indexing)
+      .def(
+          "with_32bit_indexing",
+          [](const TensorIterator& it) {
+            std::vector<TensorIterator> chunks;
+            for (auto& chunk : it.with_32bit_indexing()) {
+              chunks.emplace_back(chunk);
+            }
+            return chunks;
+          })
+      .def(
+          "data_offset",
+          [](const TensorIterator& it, int64_t i) {
+            check_operand_index(it, i);
+            const auto& tensor = it.tensor(i);
+            const auto base = tensor.is_meta()
+                ? uintptr_t{0}
+                : reinterpret_cast<uintptr_t>(tensor.const_data_ptr());
+            return static_cast<int64_t>(
+                       reinterpret_cast<uintptr_t>(it.data_ptr(i)) - base) /
+                it.element_size(i);
+          },
+          py::arg("index"))
       .def_property_readonly(
           "common_dtype",
           [](const TensorIterator& it) -> py::object {

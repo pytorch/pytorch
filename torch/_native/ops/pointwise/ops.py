@@ -1,6 +1,9 @@
 # Typed scalar functors; narrow floating arithmetic uses FP32 intermediates.
 
 
+from functools import cache
+
+import cutlass
 import cutlass.cute as cute
 from cutlass import (
     BFloat16,
@@ -15,7 +18,7 @@ from cutlass import (
 from cutlass._mlir.dialects import arith
 
 from ...cutedsl import fpbits as _fpbits, math as _math, minmax as _mm
-from ...cutedsl.types import ComputeScalar, MathFn, StorageScalar
+from ...cutedsl.types import ComputeScalar, MathFn, OutputScalar, StorageScalar
 from .signature import Functor
 
 
@@ -131,7 +134,7 @@ def _rad2deg(x: StorageScalar) -> ComputeScalar:
 
 
 @cute.jit
-def _logaddexp(x: StorageScalar, y: StorageScalar) -> ComputeScalar:
+def _logaddexp(x: OutputScalar, y: OutputScalar) -> ComputeScalar:
     x, y = _opmath(x), _opmath(y)
     d = x - y if x > y else y - x
     m = x if x > y else y  # noqa: FURB136 -- preserve NaNs and ties
@@ -156,8 +159,11 @@ def _hypot(x: StorageScalar, y: StorageScalar) -> ComputeScalar:
 
 @cute.jit
 def _pow(x: StorageScalar, y: StorageScalar) -> ComputeScalar:
-    x, y = _opmath(x), _opmath(y)
-    return cute.math.pow(x, y)
+    if const_expr(x.__class__ is BFloat16 and y.__class__ is BFloat16):
+        return _math.pow_bfloat16(x, y)
+    else:
+        x, y = _opmath(x), _opmath(y)
+        return cute.math.pow(x, y)
 
 
 @cute.jit
@@ -222,7 +228,7 @@ def _hardsigmoid(x: StorageScalar) -> ComputeScalar:
 
 @cute.jit
 def _threshold(
-    x: StorageScalar, threshold: StorageScalar, value: StorageScalar
+    x: OutputScalar, threshold: OutputScalar, value: OutputScalar
 ) -> ComputeScalar:
     x = _opmath(x)
     threshold, value = _opmath(threshold), _opmath(value)
@@ -419,6 +425,54 @@ def _remainder_int(x: StorageScalar, y: StorageScalar) -> StorageScalar:
 
 
 @cute.jit
+def _floor_floating(
+    a: ComputeScalar,
+    b: ComputeScalar,
+    storage: cutlass.Constexpr,
+    reciprocal: cutlass.Constexpr,
+) -> StorageScalar:
+    result = storage(_math.divide_rn(a, b))
+    if b != 0:
+        mod = _math.fmod(a, b)
+        div = (
+            (a - mod) * _math.divide_rn(b.__class__(1), b)
+            if const_expr(reciprocal)
+            else _math.divide_rn(a - mod, b)
+        )
+        if mod != 0 and (b < 0) != (mod < 0):
+            div -= div.__class__(1)
+        if div != 0:
+            result = storage(cute.math.floor(div))
+            if div - _opmath(result) > div.__class__(0.5):
+                result = storage(_opmath(result) + div.__class__(1))
+        else:
+            result = _fpbits.copysign(storage(0), storage(_math.divide_rn(a, b)))
+    return result
+
+
+@cute.jit
+def _floor_divide(x: StorageScalar, y: StorageScalar) -> StorageScalar:
+    return _floor_floating(_opmath(x), _opmath(y), x.__class__, False)
+
+
+@cute.jit
+def _floor_divide_cpu(x: StorageScalar, y: ComputeScalar) -> StorageScalar:
+    return _floor_floating(_opmath(x), y, x.__class__, True)
+
+
+@cute.jit
+def _div_trunc(x: StorageScalar, y: StorageScalar) -> StorageScalar:
+    value = x.__class__(_math.divide_rn(_opmath(x), _opmath(y)))
+    return x.__class__(cute.math.trunc(_opmath(value)))
+
+
+@cute.jit
+def _div_trunc_cpu(x: StorageScalar, y: ComputeScalar) -> StorageScalar:
+    value = _opmath(x) * _math.divide_rn(y.__class__(1), y)
+    return x.__class__(cute.math.trunc(value))
+
+
+@cute.jit
 def _floor_divide_int(x: StorageScalar, y: StorageScalar) -> StorageScalar:
     z = x.__class__(0)
     valid = y != z
@@ -503,7 +557,7 @@ def _bitwise_not(x: StorageScalar) -> StorageScalar:
 
 
 @cute.jit
-def _bitwise_left_shift(x: StorageScalar, y: StorageScalar) -> StorageScalar:
+def _bitwise_left_shift(x: OutputScalar, y: OutputScalar) -> OutputScalar:
     valid = y >= y.__class__(0) and y < y.__class__(x.__class__.width)
     value = x if valid else x.__class__(0)
     # Bound the shift count even when its result is masked out.
@@ -512,14 +566,14 @@ def _bitwise_left_shift(x: StorageScalar, y: StorageScalar) -> StorageScalar:
 
 
 @cute.jit
-def _bitwise_right_shift(x: StorageScalar, y: StorageScalar) -> StorageScalar:
+def _bitwise_right_shift(x: OutputScalar, y: OutputScalar) -> OutputScalar:
     result = (
-        x >> (x.__class__.width - 1)
+        x.__class__(x >> (x.__class__.width - 1))
         if const_expr(x.__class__.signed)
         else x.__class__(0)
     )
     if y >= 0 and y < x.__class__.width:
-        result = x >> y
+        result = x.__class__(x >> y)
     return result
 
 
@@ -537,6 +591,98 @@ def _identity(x: ComputeScalar) -> ComputeScalar:
 @cute.jit
 def _copy_float32(x: StorageScalar) -> ComputeScalar:
     return _math.round_float32(x, round_to_odd=const_expr(x.__class__ is Float64))
+
+
+@cute.jit
+def _copy_negative(x: StorageScalar, negate: Int32) -> StorageScalar:
+    return -x if negate else x
+
+
+@cute.jit
+def _copy_bits(x: StorageScalar, mask: StorageScalar) -> StorageScalar:
+    return x ^ mask
+
+
+class _CopyValue:
+    __name__ = "copy_value"
+    output: type[cutlass.Numeric]
+    intermediate: type[cutlass.Numeric]
+    boolean: bool
+
+    def __init__(
+        self,
+        output: type[cutlass.Numeric],
+        intermediate: type[cutlass.Numeric],
+        boolean: bool,
+    ) -> None:
+        self.output = output
+        self.intermediate = intermediate
+        self.boolean = boolean
+
+    @cute.jit
+    def __call__(
+        self, x: StorageScalar, input_flags: Int32, negative_out: Int32, zero: Int32
+    ) -> StorageScalar:
+        return self.convert(x, input_flags, negative_out, zero)
+
+    @cute.jit
+    def convert(
+        self, x: StorageScalar, input_flags: Int32, negative_out: Int32, zero: Int32
+    ) -> StorageScalar:
+        if zero:
+            x = x.__class__(0)
+        if const_expr(self.boolean):
+            x = x.__class__(1) if x != 0 else x.__class__(0)
+        flip = (input_flags & 1 != 0) != (negative_out != 0)
+        # Conjugation uses the source type; plain negation uses the output type.
+        if input_flags & 2 and flip:
+            x = x.__class__(-x)
+        if const_expr(self.output is cutlass.Boolean):
+            value = x != 0
+        else:
+            value = _math.storage_cast(
+                _math.storage_cast(x, self.intermediate), self.output
+            )
+            if input_flags & 2 == 0 and flip:
+                value = self.output(-value)
+        return value
+
+
+class _CopyComponent(_CopyValue):
+    __name__ = "copy_component"
+
+    @cute.jit
+    def __call__(
+        self,
+        index: Int64,
+        x: StorageScalar,
+        input_flags: Int32,
+        negative_out: Int32,
+        zero: Int32,
+        conjugate: Int32,
+        imaginary_zero: Int32,
+    ) -> StorageScalar:
+        return self.convert(
+            x,
+            input_flags,
+            Int32((negative_out != 0) != ((conjugate != 0) and (index % 2 != 0))),
+            Int32((zero != 0) or ((imaginary_zero != 0) and (index % 2 != 0))),
+        )
+
+
+@cache
+def copy_function(
+    output: type[cutlass.Numeric],
+    intermediate: type[cutlass.Numeric],
+    boolean: bool,
+    component: bool = False,
+) -> _CopyValue:
+    return (_CopyComponent if component else _CopyValue)(output, intermediate, boolean)
+
+
+@cute.jit
+def _complex_to_bool(x: StorageScalar, y: StorageScalar) -> Boolean:
+    return x != 0 or y != 0
 
 
 @cute.jit
@@ -614,7 +760,7 @@ def _heaviside(x: StorageScalar, y: StorageScalar) -> ComputeScalar:
 
 
 @cute.jit
-def _logaddexp2(x: StorageScalar, y: StorageScalar) -> ComputeScalar:
+def _logaddexp2(x: OutputScalar, y: OutputScalar) -> ComputeScalar:
     # Use the stable base-2 form, preserving equal infinities as in _logaddexp.
     x, y = _opmath(x), _opmath(y)
     d = x - y if x > y else y - x

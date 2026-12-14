@@ -2,16 +2,18 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from typing import Annotated, Any, TYPE_CHECKING
 
 import torch
 from torch._native.cutedsl.config import (
-    POINTWISE_ARCH_MAJORS,
     POINTWISE_HOST_CACHE_LIMIT,
+    POINTWISE_OVERRIDE_CAPABILITIES,
 )
 from torch.testing._internal.common_device_type import (
     dtypes,
     instantiate_device_type_tests,
+    largeTensorTest,
     onlyCUDA,
 )
 from torch.testing._internal.common_utils import (
@@ -20,6 +22,7 @@ from torch.testing._internal.common_utils import (
     parametrize,
     run_tests,
     skipIfNoCuteDSL,
+    subtest,
     TestCase,
 )
 
@@ -62,7 +65,8 @@ class TestPointwiseIndexing(TestCase):
     @parametrize(
         "shape,strides,expected",
         (
-            ((2**31 - 1,), (1,), False),
+            ((2**31,), (1,), False),
+            ((2**31 - 1,), (1,), True),
             ((2**31 - 2,), (1,), True),
             ((2,), (2**31 - 1,), False),
             ((2,), (2**31 - 2,), True),
@@ -162,7 +166,12 @@ class TestPointwiseKernel(TestCase):
                 "logical_not",
             )
         ]
-        + [("logical_not", torch.uint16), ("bitwise_and.Tensor", torch.int8)],
+        + [("logical_not", torch.uint16), ("bitwise_and.Tensor", torch.int8)]
+        + [
+            ("logical_not", torch.int8),
+            ("threshold", torch.float16),
+            ("threshold", torch.float32),
+        ],
     )
     def test_output_dtype_admission_matches_native(
         self, device: str, name: str, out_dtype: torch.dtype
@@ -177,45 +186,64 @@ class TestPointwiseKernel(TestCase):
         if op is None:
             self.fail(f"missing out overload for {name}")
         dtype = torch.int32 if name.startswith("bitwise") else torch.float32
-        inputs = [torch.ones(4, device=device, dtype=dtype)] * row.nin
+        inputs = [torch.full((4,), 1.0039063, device=device, dtype=dtype)] * row.nin
+        if name.startswith("bitwise_") and "shift" in name:
+            inputs[1] = torch.full_like(inputs[1], 33)
+        elif name == "logical_not":
+            inputs[0] = torch.tensor([0.0, 0.5, 1.0, -1.0], device=device)
+        kwargs = dict(zip(row.scalars, overrides._scalars(row, tuple(inputs), {})))
+        if name == "threshold":
+            inputs[0] = torch.tensor(
+                [0.5, 1.0001, 1.001, 2.0],
+                device=device,
+                dtype=torch.float16 if out_dtype is torch.float32 else torch.float32,
+            )
+            kwargs = {"threshold": 1.0001, "value": 0.5001}
         with torch.backends.python_native.cutedsl.disabled():
-            result = getattr(torch, name.partition(".")[0])(*inputs)
+            result = getattr(torch, name.partition(".")[0])(*inputs, **kwargs)
             storage = torch.int16 if out_dtype is torch.uint16 else out_dtype
             wide = torch.full(result.shape, 7, dtype=storage, device=device).view(
                 out_dtype
             )
             before = wide.clone()
             try:
-                reference = op(*inputs, out=torch.empty_like(wide))
+                reference = op(*inputs, out=torch.empty_like(wide), **kwargs)
                 allowed = True
             except RuntimeError:
                 allowed = False
         policy = overrides._make_dtype_cond(row, "out")
         self.assertEqual(policy(inputs, result.dtype, wide), allowed)
         self.assertTrue(policy(inputs, result.dtype, torch.empty_like(result)))
-        supported = torch.cuda.get_device_capability(device)[0] in POINTWISE_ARCH_MAJORS
+        supported = (
+            torch.cuda.get_device_capability(device) in POINTWISE_OVERRIDE_CAPABILITIES
+        )
         self.assertEqual(
-            overrides._make_cond(row, "out")(*inputs, out=wide), allowed and supported
+            overrides._make_cond(row, "out")(*inputs, out=wide, **kwargs),
+            allowed and supported,
         )
         self.assertEqual(wide.view(torch.uint8), before.view(torch.uint8))
         if allowed:
-            actual = overrides._make_impl(row, "out")(*inputs, out=wide)
+            actual = overrides._make_impl(row, "out")(*inputs, out=wide, **kwargs)
             self.assertEqual(actual, reference, atol=0, rtol=0)
 
     @onlyCUDA
     @skipIfNoCuteDSL
-    def test_transpose_decline_preserves_cow_output(self, device: str) -> None:
-        from torch._native.ops.pointwise.overrides import _copy_cond
+    def test_copy_cow_preserves_base(self, device: str) -> None:
+        from torch._native.ops.pointwise.overrides import _copy_cond, _copy_impl
 
-        # Complex dtype prevents conversion fallback for this permutation.
         src = torch.arange(120, device=device).to(torch.complex64)
         src = src.reshape(2, 3, 4, 5).permute(1, 0, 3, 2)
         base = torch.full(src.shape, 7, dtype=src.dtype, device=device)
         out = base._lazy_clone()
         self.assertTrue(torch._C._is_cow_tensor(out))
-        self.assertFalse(_copy_cond(out, src))
+        self.assertEqual(
+            _copy_cond(out, src),
+            torch.cuda.get_device_capability(device) in POINTWISE_OVERRIDE_CAPABILITIES,
+        )
         self.assertTrue(torch._C._is_cow_tensor(out))
-        self.assertEqual(out, base)
+        _copy_impl(out, src)
+        self.assertEqual(out, src)
+        self.assertEqual(base, torch.full_like(base, 7))
 
     @onlyCUDA
     @skipIfNoCuteDSL
@@ -235,7 +263,10 @@ class TestPointwiseKernel(TestCase):
     def test_mixed_dtype_adapter(self, device: str, operation: str) -> None:
         from torch._native.ops.pointwise import overrides, table
 
-        if torch.cuda.get_device_capability(device)[0] not in POINTWISE_ARCH_MAJORS:
+        if (
+            torch.cuda.get_device_capability(device)
+            not in POINTWISE_OVERRIDE_CAPABILITIES
+        ):
             self.skipTest("pointwise overrides require a supported architecture")
         row = next(r for r in table.POINTWISE_DEF_TABLE if r.aten == operation)
         integer = operation.startswith("bitwise_")
@@ -264,7 +295,10 @@ class TestPointwiseKernel(TestCase):
     def test_adapter_declines_double_rounding(self, device: str, case: str) -> None:
         from torch._native.ops.pointwise import overrides, table
 
-        if torch.cuda.get_device_capability(device)[0] not in POINTWISE_ARCH_MAJORS:
+        if (
+            torch.cuda.get_device_capability(device)
+            not in POINTWISE_OVERRIDE_CAPABILITIES
+        ):
             self.skipTest("pointwise overrides require a supported architecture")
         row = next(r for r in table.POINTWISE_DEF_TABLE if r.aten == "add.Tensor")
         with torch.backends.python_native.cutedsl.disabled():
@@ -322,6 +356,17 @@ class TestPointwiseKernel(TestCase):
         + [
             (dtype, torch.bfloat16, (2**24 + 2**16 + 1,))
             for dtype in (torch.int32, torch.int64, torch.uint32, torch.uint64)
+        ]
+        + [
+            (torch.complex64, dtype, (1 + 2j, -3 + 4j, 0j))
+            for dtype in (torch.float32, torch.float64, torch.bool)
+        ]
+        + [
+            subtest(
+                (torch.uint8, torch.uint8, None),
+                name="int32_limit",
+                decorators=[largeTensorTest("6GB")],
+            )
         ],
     )
     def test_conversion_matches_aten_rounding(
@@ -330,22 +375,42 @@ class TestPointwiseKernel(TestCase):
         api: str,
         source_dtype: torch.dtype,
         target_dtype: torch.dtype,
-        values: tuple[float | int, ...],
+        values: tuple[float | int | complex, ...] | None,
     ) -> None:
         from torch._native.ops.pointwise import overrides
 
         with torch.backends.python_native.cutedsl.disabled():
-            source = torch.tensor(values, device=device, dtype=source_dtype).repeat(32)
+            indices: slice | torch.Tensor = slice(None)
+            if values is None:
+                source = torch.ones(2**31 - 1, device=device, dtype=source_dtype)
+                indices = torch.tensor(
+                    [0, source.numel() // 2, source.numel() - 1], device=device
+                )
+                source[indices] = torch.tensor(
+                    [2, 3, 5], device=device, dtype=source_dtype
+                )
+            else:
+                source = torch.tensor(values, device=device, dtype=source_dtype).repeat(
+                    32
+                )
             expected = source.to(target_dtype)
-        actual = (
-            overrides._to_copy_impl(source, dtype=target_dtype)
-            if api == "_to_copy"
-            else overrides._copy_impl(
-                torch.empty_like(source, dtype=target_dtype), source
-            )
+        warning = (
+            self.assertWarnsOnceRegex(UserWarning, "Casting complex values to real")
+            if source_dtype.is_complex and target_dtype is not torch.bool
+            else nullcontext()
         )
+        with warning:
+            actual = (
+                overrides._to_copy_impl(source, dtype=target_dtype)
+                if api == "_to_copy"
+                else overrides._copy_impl(
+                    torch.empty_like(source, dtype=target_dtype), source
+                )
+            )
         with torch.backends.python_native.cutedsl.disabled():
-            self.assertEqual(actual.view(torch.int16), expected.view(torch.int16))
+            self.assertEqual(
+                actual[indices].view(torch.uint8), expected[indices].view(torch.uint8)
+            )
 
     @onlyCUDA
     @skipIfNoCuteDSL
@@ -704,6 +769,45 @@ class TestPointwiseKernel(TestCase):
 
     @onlyCUDA
     @skipIfNoCuteDSL
+    @parametrize("strided", (False, True))
+    def test_bfloat16_power_bounded_error(self, device: str, strided: bool) -> None:
+        import cutlass
+
+        from torch._native.ops.pointwise import ops
+
+        with torch.backends.python_native.cutedsl.disabled():
+            x = torch.tensor(
+                [4.5917748078995606e-40, 7.346839692639297e-40, 1.0101904577379033e-39],
+                device=device,
+                dtype=torch.bfloat16,
+            )
+            y = torch.tensor(
+                [-0.6015625, 2.1696090698242188e-05, 0.28515625],
+                device=device,
+                dtype=x.dtype,
+            )
+            x, y = [v.repeat(2) for v in (x, y)]
+            if strided:
+                x, y = [v.repeat_interleave(2)[::2] for v in (x, y)]
+            expected = torch.pow(x, y)
+        (actual,) = self._run_kernel(
+            ops.get_fn("_pow"),
+            cutlass.Float32,
+            [x, y],
+            (x.dtype,),
+            input_casts=(x.dtype, y.dtype),
+            load="direct",
+        )
+        with torch.backends.python_native.cutedsl.disabled():
+            delta = (
+                actual.view(torch.int16).to(torch.int32)
+                - expected.view(torch.int16).to(torch.int32)
+            ).abs()
+            # FP32 exp2/log2 and native powf may round to adjacent BF16 values.
+            self.assertLessEqual(delta.max().item(), 1)
+
+    @onlyCUDA
+    @skipIfNoCuteDSL
     def test_low_level_launcher_rejects_another_current_device(
         self, device: str
     ) -> None:
@@ -839,37 +943,35 @@ class TestPointwiseKernel(TestCase):
     @onlyCUDA
     @skipIfNoCuteDSL
     @parametrize("kind", ("device", "host"))
+    @parametrize("name", ("add.Tensor", "div.Tensor", "div.Tensor_mode"))
     def test_scalar_vector_rounding_and_provenance(
-        self, device: str, kind: str
+        self, device: str, kind: str, name: str
     ) -> None:
-        from torch._native.cutedsl.dtypes import torch2cute
-        from torch._native.ops.pointwise import ops
+        from torch._native.ops.pointwise import overrides, table
 
-        x = torch.full((32,), -10000.0, device=device, dtype=torch.float16)
-        y = torch.tensor(10000.25, device=device) if kind == "device" else 10000.25
+        add = name == "add.Tensor"
+        x = torch.full(
+            (32,),
+            -10000.0 if add else 5.0,
+            device=device,
+            dtype=torch.float16 if add else torch.float32,
+        )
+        value = 10000.25 if add else 3.0
+        y = torch.tensor(value, device=device) if kind == "device" else value
         with torch.backends.python_native.cutedsl.disabled():
-            expected = x + y
+            expected = x + y if add else x / y
         scalar = (
-            y
-            if isinstance(y, torch.Tensor)
-            else torch.tensor(y, dtype=torch.float64, device="cpu")
+            y if isinstance(y, torch.Tensor) else torch._C._wrapped_scalar_tensor(y)
         )
-        ct = torch2cute[torch.float32]
-        (actual,) = self._run_kernel(
-            ops.get_fn("_add"),
-            ct,
-            [x, scalar],
-            (x.dtype,),
-            consts=(ct(1),),
-            load="direct",
-        )
+        row = next(row for row in table.POINTWISE_DEF_TABLE if row.aten == name)
+        actual = overrides._make_impl(row, "functional")(x, scalar)
         with torch.backends.python_native.cutedsl.disabled():
             self.assertEqual(actual, expected, atol=0, rtol=0)
 
     @onlyCUDA
     @skipIfNoCuteDSL
     @dtypes(torch.float16, torch.float32, torch.float64)
-    @parametrize("name", ("sin", "add"))
+    @parametrize("name", ("sin", "add", "pow"))
     def test_dense_presets_reuse_changing_shapes(
         self, device: str, dtype: torch.dtype, name: str
     ) -> None:
@@ -881,7 +983,7 @@ class TestPointwiseKernel(TestCase):
             before = len(kernel._KERNELS)
             for size in (64, 256, 8 * 1024**2, 4 * 1024**2, 1024, 0, 64):
                 x = torch.randn(size, device=device, dtype=dtype)
-                inputs = [x, x] if name == "add" else [x]
+                inputs = [x, x] if name in ("add", "pow") else [x]
                 expected = getattr(torch, name)(*inputs)
                 (actual,) = kernel.run(
                     ops.get_fn("_" + name),
@@ -1229,21 +1331,6 @@ class TestPointwiseKernel(TestCase):
             result_dtypes=sig.results,
         )
         self.assertEqual(actual.view(torch.int16), expected.view(torch.int16))
-
-    @onlyCUDA
-    @skipIfNoCuteDSL
-    def test_logical_narrow_output_preserves_native_values(self, device: str) -> None:
-        from torch._native.ops.pointwise import overrides, table
-
-        x = torch.tensor([0.5, 0.0, -0.5, 1.0], device=device)
-        out = torch.empty(x.shape, dtype=torch.int8, device=device)
-        row = next(
-            row for row in table.POINTWISE_DEF_TABLE if row.aten == "logical_not"
-        )
-        with torch.backends.python_native.cutedsl.disabled():
-            expected = torch.logical_not(x, out=torch.empty_like(out))
-        self.assertFalse(overrides._make_cond(row, "out")(x, out=out))
-        self.assertEqual(torch.logical_not(x, out=out), expected)
 
 
 instantiate_device_type_tests(TestPointwiseKernel, globals(), only_for=("cuda",))

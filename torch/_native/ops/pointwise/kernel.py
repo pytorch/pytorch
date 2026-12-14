@@ -2,7 +2,7 @@ import math
 from collections.abc import Sequence
 from dataclasses import dataclass, field, InitVar
 from threading import RLock
-from typing import Any, NamedTuple, TYPE_CHECKING
+from typing import Any, get_args, NamedTuple, TYPE_CHECKING
 
 import cuda.bindings.driver as cuda
 
@@ -17,16 +17,19 @@ from torch._prims_common import (
     is_non_overlapping_and_dense_or_false,
     make_contiguous_strides_for,
 )
+from torch._tensor_iterator import iteration_view
 
-from ...cutedsl import hw_caps as _hw, launch as _L
+from ...cutedsl import hw_caps as _hw, launch as _L, math as _math
 from ...cutedsl.config import (
     POINTWISE_ARCH_MAJORS,
     POINTWISE_HOST_CACHE_LIMIT,
     POINTWISE_PADDED_TMA_MIN,
     pointwise_presets,
     POINTWISE_REFERENCE_LANES as _B200_DEVICE_LANES,
+    POINTWISE_TMA_SHAPES,
 )
-from ...cutedsl.dtypes import cute2torch, scalar_arg, torch2cute
+from ...cutedsl.dtypes import cpu_scalar_arg, cute2torch, torch2cute
+from ...cutedsl.iteration import ITERATION_DIMS as _ITERATION_DIMS, iteration_offsets
 from ...cutedsl.plan_cache import cached_plan
 from ...cutedsl.types import Index, MathFn, MathResult, NumericType, Scalar
 from ...utils.capability import is_traced
@@ -34,6 +37,7 @@ from ...utils.device import check_current
 from ...utils.tensor import can_use_32bit_indexing, const_data_ptr
 from ._types import CacheKey, DTypes, Load, Path, RowGap, Shape
 from .layout import (
+    iteration_chunks,
     iteration_layout,
     IterationLayout,
     tma_layout,
@@ -117,6 +121,7 @@ class _PointwiseOp:
     host_scalars: tuple[bool, ...] = ()
     result_types: Sequence[NumericType] = ()
     argument_types: Sequence[NumericType] = field(init=False)
+    output_arguments: tuple[bool, ...] = field(init=False)
 
     def __post_init__(self, compute: NumericType) -> None:
         self._init_types(compute, start=0)
@@ -126,9 +131,18 @@ class _PointwiseOp:
         annotations, _ = inspect_functor(self.fn)
         self.argument_types = tuple(
             torch2cute[
-                resolve_type(a, cute2torch[t], get_computation_dtype(cute2torch[t]))
+                resolve_type(
+                    a,
+                    cute2torch[t],
+                    get_computation_dtype(cute2torch[t]),
+                    cute2torch[self.out_types[0]],
+                )
             ]
             for a, t in zip(annotations[start : start + self.nin], self.input_types)
+        )
+        self.output_arguments = tuple(
+            get_args(a)[1:] == ("output",)
+            for a in annotations[start : start + self.nin]
         )
         self.host_scalars = self.host_scalars or (False,) * self.nin
         self.result_types = tuple(self.result_types or self.out_types)
@@ -137,23 +151,31 @@ class _PointwiseOp:
     def _evaluate(self, vals: tuple[Scalar, ...], consts: Any) -> MathResult:
         if const_expr(self.nconsts == 0):
             return self.fn(*vals)
-        return self.fn(*vals, *consts)
+        return self.fn(*vals, *consts[: self.nconsts])
 
     @cute.jit
     def _convert(self, k: int, value: Scalar) -> Scalar:
         expected = self.argument_types[k]
         storage = self.input_types[k]
         if const_expr(value.__class__ is not storage):
-            value = storage(value)
-        return value if const_expr(value.__class__ is expected) else expected(value)
+            value = _math.storage_cast(value, storage)
+        return (
+            value
+            if const_expr(value.__class__ is expected)
+            else _math.storage_cast(value, expected)
+        )
 
     @cute.jit
     def _cast_result(self, k: int, value: Scalar) -> Scalar:
         result = self.result_types[k]
         output = self.out_types[k]
         if const_expr(value.__class__ is not result):
-            value = result(value)
-        return value if const_expr(value.__class__ is output) else output(value)
+            value = _math.storage_cast(value, result)
+        return (
+            value
+            if const_expr(value.__class__ is output)
+            else _math.storage_cast(value, output)
+        )
 
     @cute.jit
     def _compute_store(
@@ -278,29 +300,19 @@ class _ElementwiseStrided(_PointwiseOp):
         )
 
     @cute.jit
-    def _offsets(
-        self,
-        operands: Any,
-        divisors: Any,
-        rank: cutlass.Int32,
-        rest: cutlass.Int32,
-        offsets: list[cutlass.Int32],
-        axis: cutlass.Constexpr = 0,
-    ) -> list[cutlass.Int32]:
-        # The planner bounds element offsets to 32 bits; nesting exits at runtime rank.
-        if axis < rank:
-            coord = rest
-            if const_expr(axis + 1 < _ITERATION_DIMS):
-                if axis + 1 < rank:
-                    rest, coord = divmod(rest, divisors[axis])
-            for k in cutlass.range_constexpr(self.nin + self.nout):
-                if const_expr(k >= self.nin or not self.host_scalars[k]):
-                    offsets[k] += coord * cutlass.Int32(operands[k].stride[axis])
-            if const_expr(axis + 1 < _ITERATION_DIMS):
-                offsets = self._offsets(
-                    operands, divisors, rank, rest, offsets, axis + 1
-                )
-        return offsets
+    def _load_input(self, k: int, operand: Any, offset: Index, consts: Any) -> Scalar:
+        if const_expr(self.host_scalars[k]):
+            return operand
+        view = cute.make_tensor(operand.iterator + offset, cute.make_layout(1))
+        # Retain storage signedness before promoting a scalar load.
+        return operand.element_type(view[0])
+
+    @cute.jit
+    def _store_output(
+        self, operand: cute.Tensor, offset: Index, value: Scalar, consts: Any
+    ) -> None:
+        target = cute.make_tensor(operand.iterator + offset, cute.make_layout(1))
+        target[0] = value
 
     @cute.kernel
     def kernel(
@@ -320,7 +332,7 @@ class _ElementwiseStrided(_PointwiseOp):
         for p in cutlass.range_constexpr(self.elements_per_thread):
             i = base + p * block
             if i < n:
-                offsets = self._offsets(
+                offsets = iteration_offsets(
                     operands,
                     divisors,
                     rank,
@@ -329,24 +341,33 @@ class _ElementwiseStrided(_PointwiseOp):
                 )
                 values = []
                 for k in cutlass.range_constexpr(self.nin):
-                    value = mIns[k]
-                    if const_expr(not self.host_scalars[k]):
-                        view = cute.make_tensor(
-                            value.iterator + offsets[k], cute.make_layout(1)
-                        )
-                        value = view[0]
+                    value = self._load_input(k, mIns[k], offsets[k], consts)
                     values.append(self._convert(k, value))
                 vals = tuple(values)
                 # Indexed formulas use the original linear order preserved by TI.
                 if const_expr(self.with_index):
-                    vals = (cutlass.Int64(i), *vals)
-                outs = self._evaluate(vals, consts)
+                    origin, strides, logical_strides = consts[-1]
+                    logical = cutlass.Int64(i)
+                    if origin >= 0:
+                        rest = origin + cutlass.Int64(offsets[self.nin])
+                        logical = cutlass.Int64(0)
+                        for d in cutlass.range_constexpr(_INDEX_DIMS):
+                            if strides[d] > 0:
+                                coord = rest // strides[d]
+                                rest = rest % strides[d]
+                                logical += coord * logical_strides[d]
+                    vals = (logical, *vals)
+                    outs = self._evaluate(vals, consts[:-1])
+                else:
+                    outs = self._evaluate(vals, consts)
                 for j in cutlass.range_constexpr(self.nout):
-                    target = cute.make_tensor(
-                        mOuts[j].iterator + offsets[self.nin + j], cute.make_layout(1)
-                    )
                     result = outs if const_expr(self.nout == 1) else outs[j]
-                    target[0] = self._cast_result(j, result)
+                    self._store_output(
+                        mOuts[j],
+                        offsets[self.nin + j],
+                        self._cast_result(j, result),
+                        consts,
+                    )
 
 
 _VEC_OUT_DTYPES = (
@@ -366,25 +387,22 @@ _VEC_OUT_DTYPES = (
 )
 
 # The count limit permits at most 30 non-singleton dimensions after TI coalescing.
-_ITERATION_DIMS = 32
+_INDEX_DIMS = 64
 
 
-def _fake_iteration(dtype: NumericType) -> cute.Tensor:
+def _fake_iteration(dtype: NumericType, *, align: int | None = None) -> cute.Tensor:
     return cute.runtime.make_fake_tensor(
         dtype,
         tuple(cute.sym_int32() for _ in range(_ITERATION_DIMS)),
         stride=tuple(cute.sym_int64() for _ in range(_ITERATION_DIMS)),
-        assumed_align=max(dtype.width // 8, 1),
+        assumed_align=align or max(dtype.width // 8, 1),
     )
 
 
 def _iteration_view(
     tensor: torch.Tensor, layout: IterationLayout, index: int
 ) -> torch.Tensor:
-    padding = _ITERATION_DIMS - len(layout.shape)
-    return tensor.as_strided(
-        layout.shape + (1,) * padding, layout.strides[index] + (0,) * padding
-    )
+    return iteration_view(tensor, layout.shape, layout.strides[index], _ITERATION_DIMS)
 
 
 def _vec_ok(
@@ -548,10 +566,11 @@ def tma_eligible(
     )
     if layout is None:
         return None
-    # Small padded-only calls measured slower than ATen; keep them on the fallback.
+    # Keep the threshold for padded shapes without an AOT specialization.
     if (
         not force
         and not any(layout.transposed)
+        and shape not in POINTWISE_TMA_SHAPES
         and math.prod(shape) < POINTWISE_PADDED_TMA_MIN
     ):
         return None
@@ -637,7 +656,7 @@ def _build_plan(
     ref, shape = _validate_operands(
         nin, nout, inputs, out_dtypes, out_refs, input_casts, result_dtypes
     )
-    if math.prod(shape) >= 2**31 - 1 or any(
+    if math.prod(shape) > 2**31 - 1 or any(
         not can_use_32bit_indexing(t) for t in (*inputs, *(out_refs or ()))
     ):
         raise ValueError("pointwise plan requires 32-bit counts and element offsets")
@@ -662,7 +681,7 @@ def _build_plan(
         compute.width,
         hw,
         memory_inputs,
-        storage_bits,
+        vector_storage_bits,
         any(d is torch.bool for d in out_dtypes),
         op=preset_name,
         dtype=str(preset_dtype).removeprefix("torch."),
@@ -737,7 +756,7 @@ def _build_plan(
             compute.width,
             hw,
             memory_inputs,
-            storage_bits,
+            vector_storage_bits,
             any(d is torch.bool for d in out_dtypes),
             op=preset_name,
             dtype=str(preset_dtype).removeprefix("torch."),
@@ -866,11 +885,19 @@ def _build_plan(
         annotations, _ = inspect_functor(fn)
         start = int(with_index)
         op.argument_types = tuple(
-            torch2cute[resolve_type(a, common_dtype, compute_dtype)]
+            torch2cute[resolve_type(a, common_dtype, compute_dtype, out_dtypes[0])]
             for a in annotations[start : start + nin]
         )
-    seed_consts = [c.__class__(1) for c in consts]
+    seed_consts: list[Any] = [c.__class__(1) for c in consts]
     compile_ins = cin if cin else None
+    if with_index:
+        seed_consts.append(
+            (
+                cutlass.Int64(0),
+                (cutlass.Int64(1),) * _INDEX_DIMS,
+                (cutlass.Int64(1),) * _INDEX_DIMS,
+            )
+        )
     compile_consts = seed_consts if seed_consts else None
     args = (compile_ins, cout, compile_consts)
     if iteration is not None:
@@ -882,6 +909,30 @@ def _build_plan(
         op=op_name,
     )
     return _Plan(path, shape, V, tuple(out_dtypes), compiled, rowgap, tma, iteration)
+
+
+def _logical_index_metadata(
+    tensor: torch.Tensor, origin: int
+) -> tuple[int, Shape, Shape]:
+    logical = make_contiguous_strides_for(tensor.shape)
+    axes = sorted(
+        (d for d, size in enumerate(tensor.shape) if size > 1),
+        key=lambda d: tensor.stride(d),
+        reverse=True,
+    )
+    span = 0
+    for d in reversed(axes):
+        if tensor.stride(d) <= span:
+            raise ValueError(
+                "split indexed pointwise outputs require separable strides"
+            )
+        span += (tensor.shape[d] - 1) * tensor.stride(d)
+    padding = (0,) * (_INDEX_DIMS - len(axes))
+    return (
+        origin,
+        tuple(tensor.stride(d) for d in axes) + padding,
+        tuple(logical[d] for d in axes) + padding,
+    )
 
 
 def run(
@@ -902,6 +953,7 @@ def run(
     result_dtypes: DTypes | None = None,
     *,
     load: Load | None = None,
+    _index_metadata: tuple[int, Shape, Shape] | None = None,
 ) -> tuple[torch.Tensor, ...]:
     r"""Run broadcast outputs; callers validate aliases.
     Default casts use common dtype; CPU scalars and promoted integers use compute dtype.
@@ -923,6 +975,38 @@ def run(
         if out is not None:
             return tuple(out)
         return tuple(torch.empty(shape, device=ref.device, dtype=d) for d in out_dtypes)
+    if math.prod(shape) > 2**31 - 1 or any(
+        not can_use_32bit_indexing(t) for t in (*inputs, *(out or ()))
+    ):
+        outs = (
+            list(out)
+            if out is not None
+            else [torch.empty(shape, device=ref.device, dtype=d) for d in out_dtypes]
+        )
+        chunks = iteration_chunks(list(inputs), outs, with_index=with_index)
+        for chunk in chunks:
+            run(
+                fn,
+                key,
+                nin,
+                nout,
+                consts,
+                compute,
+                chunk.inputs,
+                out_dtypes,
+                block,
+                work_per_thread,
+                vec_bits,
+                chunk.outputs,
+                with_index,
+                input_casts,
+                result_dtypes,
+                load="direct",
+                _index_metadata=_logical_index_metadata(outs[0], chunk.output_offset)
+                if with_index
+                else None,
+            )
+        return tuple(outs)
     layouts = tuple(
         (
             t.device,
@@ -992,7 +1076,7 @@ def run(
     storage_outs = [o.view(torch.int8) if o.dtype is torch.bool else o for o in outs]
     if plan.iteration is not None:
         cin = [
-            scalar_arg(t.item(), input_casts[k] if input_casts else cute2torch[compute])
+            cpu_scalar_arg(t, input_casts[k] if input_casts else cute2torch[compute])
             if t.device.type == "cpu" and t.dim() == 0
             else _L.read_only(_iteration_view(t, plan.iteration, nout + k))
             for k, t in enumerate(inputs)
@@ -1000,10 +1084,24 @@ def run(
         cout = [
             _iteration_view(t, plan.iteration, k) for k, t in enumerate(storage_outs)
         ]
+        launch_consts: list[Any] = list(consts)
+        if with_index:
+            origin, strides, logical_strides = _index_metadata or (
+                -1,
+                (0,) * _INDEX_DIMS,
+                (0,) * _INDEX_DIMS,
+            )
+            launch_consts.append(
+                (
+                    cutlass.Int64(origin),
+                    tuple(map(cutlass.Int64, strides)),
+                    tuple(map(cutlass.Int64, logical_strides)),
+                )
+            )
         plan.fn(
             cin or None,
             cout,
-            list(consts) or None,
+            launch_consts or None,
             cutlass.Int32(len(plan.iteration.shape)),
             _L.stream(device),
         )
@@ -1012,14 +1110,15 @@ def run(
         cin = [_L.read_only(t.as_strided(*v)) for t, v in zip(inputs, plan.tma.inputs)]
         cout = [storage_outs[0].as_strided(*plan.tma.output)]
     elif plan.rowgap is not None:
-        rows, run, row_step = plan.rowgap
+        rows, row_run, row_step = plan.rowgap
         cin = [
-            _L.read_only(_view_rowvec(t, rows, run, row_step, plan.V)) for t in inputs
+            _L.read_only(_view_rowvec(t, rows, row_run, row_step, plan.V))
+            for t in inputs
         ]
-        cout = [_view_rowvec(o, rows, run, run, plan.V) for o in storage_outs]
+        cout = [_view_rowvec(o, rows, row_run, row_run, plan.V) for o in storage_outs]
     else:
         cin = [
-            scalar_arg(t.item(), input_casts[k] if input_casts else cute2torch[compute])
+            cpu_scalar_arg(t, input_casts[k] if input_casts else cute2torch[compute])
             if t.device.type == "cpu" and t.dim() == 0
             else _L.read_only(
                 t.as_strided((1,), (1,)) if t.numel() == 1 else _view_vec(t, plan.V)
