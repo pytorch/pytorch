@@ -45,7 +45,8 @@ class MultiKernelState:
         dispatcher object in the generated module (BenchmarkedMultiKernel,
         SizeHintMultiKernel; see DispatchedMultiKernel), and return its name.
 
-        Multi-kernels of the same type with the same sub-kernels share one name.
+        Multi-kernels of the same type with the same sub-kernels (and shape keys for
+        SizeHintMultiKernel) share one name.
         Otherwise a new `multi_kernel_N` is assigned (numbered from the root state,
         since subgraph definitions land in the parent module) and two definitions
         are written to kernel_defs: the `arg_index` table (which call args each
@@ -744,43 +745,9 @@ class SizeHintMultiKernelCall(MultiKernelCall):
     def __init__(self, multi_kernel_name, kernels, arg_index):
         super().__init__(multi_kernel_name, list(kernels.values()), arg_index)
         self._kernel_hints = list(kernels.keys())
-        non_none = [h for h in self._kernel_hints if h is not None]
-        self._varying_coords = tuple(
-            (t, d)
-            for t in range(min((len(h) for h in non_none), default=0))
-            for d in range(min((len(h[t]) for h in non_none), default=0))
-            if len(non_none) >= 2
-            and any(h[t][d] != non_none[0][t][d] for h in non_none[1:])
-        )
-        hint_logs = tuple(
-            None
-            if key is None
-            else tuple(
-                math.log2(key[t][d]) if key[t][d] > 0 else -1.0
-                for t, d in self._varying_coords
-            )
-            for key in self._kernel_hints
-        )
-        default_kernel = next(
-            (i for i, k in enumerate(self._kernel_hints) if k is not None), 0
-        )
-
-        # Bounded cache keyed only on dims that vary across hints; closure avoids a self cycle.
-        @functools.lru_cache(maxsize=1024)
-        def pick(key: tuple[int, ...]) -> int:
-            rlogs = [math.log2(x) if x > 0 else -1.0 for x in key]
-            return min(
-                (
-                    (sum(abs(lx - ly) for lx, ly in zip(rlogs, hlogs)), i)
-                    for i, hlogs in enumerate(hint_logs)
-                    if hlogs is not None
-                ),
-                default=(0.0, default_kernel),
-            )[1]
-
-        self._pick = pick
         self._runs: tuple[Any, ...] | None = None
         self._varying_arg_dims: tuple[tuple[int, int], ...] = ()
+        self._pick: Any = None
         self._identity_args = False
 
     def load_cache(self):
@@ -793,11 +760,52 @@ class SizeHintMultiKernelCall(MultiKernelCall):
         if runs is None:
             runs = self._runs = tuple(k.run for k in self.kernels)
             tensor_pos = [i for i, a in enumerate(args) if hasattr(a, "shape")]
-            self._varying_arg_dims = tuple(
-                (tensor_pos[t], d)
-                for t, d in self._varying_coords
-                if t < len(tensor_pos)
+            non_none = [h for h in self._kernel_hints if h is not None]
+            # Template keys omit fused epilogue inputs, so runtime tensor slots can have
+            # lower rank than the key at index t; clip both so hint_logs stays aligned.
+            coords = (
+                tuple(
+                    (t, d)
+                    for t in range(min(len(tensor_pos), *(len(h) for h in non_none)))
+                    if all(h[t] is not None for h in non_none)
+                    for d in range(
+                        min(
+                            len(args[tensor_pos[t]].shape),
+                            *(len(h[t]) for h in non_none),
+                        )
+                    )
+                    if any(h[t][d] != non_none[0][t][d] for h in non_none[1:])
+                )
+                if len(non_none) >= 2
+                else ()
             )
+            self._varying_arg_dims = tuple((tensor_pos[t], d) for t, d in coords)
+            hint_logs = tuple(
+                None
+                if key is None
+                else tuple(
+                    math.log2(key[t][d]) if key[t][d] > 0 else -1.0 for t, d in coords
+                )
+                for key in self._kernel_hints
+            )
+            default_kernel = next(
+                (i for i, k in enumerate(self._kernel_hints) if k is not None), 0
+            )
+
+            # Bounded cache keyed only on dims that vary across hints; closure avoids a self cycle.
+            @functools.lru_cache(maxsize=1024)
+            def pick(key: tuple[int, ...]) -> int:
+                rlogs = [math.log2(x) if x > 0 else -1.0 for x in key]
+                return min(
+                    (
+                        (sum(abs(lx - ly) for lx, ly in zip(rlogs, hlogs)), i)
+                        for i, hlogs in enumerate(hint_logs)
+                        if hlogs is not None
+                    ),
+                    default=(0.0, default_kernel),
+                )[1]
+
+            self._pick = pick
             n = len(args)
             self._identity_args = (
                 hasattr(V.graph, "cpp_wrapper") and V.graph.cpp_wrapper
