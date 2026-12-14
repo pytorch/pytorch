@@ -63,73 +63,265 @@ PyObject* ibverbs_init(PyObject* /*_unused*/, PyObject* /*noargs*/) {
   m.attr("DEFAULT_QP_ACCESS") = kQpAccess;
   m.attr("DEFAULT_MR_ACCESS") = kMrAccess;
 
-  m.def("is_available", &isAvailable)
-      .def("unavailable_reason", &unavailableReason)
-      .def("has_dmabuf", &hasDmabuf)
-      .def("get_device_list", &getDeviceList, NoGil())
+  auto pyDevice = py::class_<DeviceInfo>(
+      m,
+      "Device",
+      R"(Descriptor for an RDMA device returned by :func:`get_device_list`.)");
+  auto pyPortAttr = py::class_<PortAttr>(
+      m,
+      "PortAttr",
+      R"(Port attributes returned by :meth:`Context.query_port` (``ibv_port_attr``).)");
+  auto pyDeviceAttr = py::class_<DeviceAttr>(
+      m,
+      "DeviceAttr",
+      R"(Device capabilities returned by :meth:`Context.query_device` (``ibv_device_attr``).)");
+  auto pyContext = py::class_<Context, IntrusivePtrNoGilDestructor<Context>>(
+      m,
+      "Context",
+      R"(Open ``ibv_context`` for an RDMA device.
+
+Supports the context-manager protocol (``with open_device(...) as ctx:``).
+Child resources hold a reference to their parent context; :meth:`close` raises
+``RuntimeError`` while any child resource remains open.)");
+  auto pyPd = py::class_<
+      ProtectionDomain,
+      IntrusivePtrNoGilDestructor<ProtectionDomain>>(
+      m,
+      "ProtectionDomain",
+      R"(RDMA protection domain (``ibv_pd``) scoping memory regions and queue pairs.
+
+Supports the context-manager protocol. :meth:`close` raises ``RuntimeError``
+while any child memory region or queue pair remains open.)");
+  auto pyMr =
+      py::class_<MemoryRegion, IntrusivePtrNoGilDestructor<MemoryRegion>>(
+          m,
+          "MemoryRegion",
+          R"(Registered RDMA memory region (``ibv_mr``).
+
+Supports the context-manager protocol. Keep the underlying buffer alive
+until :meth:`close` completes and peers have stopped accessing it.)");
+  auto pyWc = py::class_<WorkCompletion>(
+      m,
+      "WorkCompletion",
+      R"(Completion entry returned by :meth:`CompletionQueue.poll` (``ibv_wc``).)");
+  auto pyCq =
+      py::class_<CompletionQueue, IntrusivePtrNoGilDestructor<CompletionQueue>>(
+          m,
+          "CompletionQueue",
+          R"(RDMA completion queue (``ibv_cq``).
+
+Supports the context-manager protocol. :meth:`close` raises ``RuntimeError``
+while any queue pair referencing this CQ remains open.)");
+
+  m.def(
+       "is_available",
+       &isAvailable,
+       R"(Return ``True`` if ``libibverbs.so.1`` and its required symbols loaded.
+
+Checks library loading only, not whether any RDMA device is present.)")
+      .def(
+          "unavailable_reason",
+          &unavailableReason,
+          R"(Return the reason ibverbs is unavailable, or ``""`` when available.)")
+      .def(
+          "has_dmabuf",
+          &hasDmabuf,
+          R"(Return ``True`` if ``ibv_reg_dmabuf_mr@IBVERBS_1.12`` resolved.
+
+Checks symbol availability only; kernel and provider support are verified when
+registering a DMA-BUF memory region.)")
+      .def(
+          "get_device_list",
+          &getDeviceList,
+          NoGil(),
+          R"(Return a list of :class:`Device` objects for RDMA devices visible to ``libibverbs``.)")
       .def(
           "open_device",
           [](const std::string& name) {
             return IntrusivePtrNoGilDestructor<Context>(Context::open(name));
           },
           py::arg("name"),
-          NoGil());
+          NoGil(),
+          R"(
+Open an RDMA device by name and return its :class:`Context`.
 
-  py::class_<DeviceInfo>(m, "Device")
-      .def_readonly("name", &DeviceInfo::name)
-      .def_readonly("guid", &DeviceInfo::guid)
+Args:
+    name (str): Device name as reported by :func:`get_device_list` (e.g. ``"mlx5_0"``).
+
+Returns:
+    Context: Open device context.
+
+Raises:
+    ValueError: If no ibverbs device matches ``name``.
+    IbVerbsError: If ``ibv_open_device`` fails.
+)");
+
+  pyDevice
+      .def_readonly(
+          "name",
+          &DeviceInfo::name,
+          R"(Kernel ibverbs device name (e.g. ``"mlx5_0"``).)")
+      .def_readonly(
+          "guid",
+          &DeviceInfo::guid,
+          R"(64-bit device node GUID in host byte order.)")
       .def(
           "open",
           [](const DeviceInfo& d) {
             return IntrusivePtrNoGilDestructor<Context>(Context::open(d.name));
           },
-          NoGil())
+          NoGil(),
+          R"(Open this device and return a :class:`Context`.)")
       .def("__repr__", [](const DeviceInfo& d) {
         return "Device(name='" + d.name + "')";
       });
 
-  py::class_<PortAttr>(m, "PortAttr")
-      .def_readonly("state", &PortAttr::state)
-      .def_readonly("max_mtu", &PortAttr::maxMtu)
-      .def_readonly("active_mtu", &PortAttr::activeMtu)
-      .def_readonly("gid_tbl_len", &PortAttr::gidTblLen)
-      .def_readonly("port_cap_flags", &PortAttr::portCapFlags)
-      .def_readonly("max_msg_sz", &PortAttr::maxMsgSz)
-      .def_readonly("lid", &PortAttr::lid)
-      .def_readonly("active_width", &PortAttr::activeWidth)
-      .def_readonly("active_speed", &PortAttr::activeSpeed)
-      .def_readonly("phys_state", &PortAttr::physState)
-      .def_readonly("link_layer", &PortAttr::linkLayer);
+  pyPortAttr
+      .def_readonly(
+          "state",
+          &PortAttr::state,
+          R"(Logical port state as a :class:`PortState` integer value.)")
+      .def_readonly(
+          "max_mtu",
+          &PortAttr::maxMtu,
+          R"(Maximum supported MTU as an :class:`MTU` integer value.)")
+      .def_readonly(
+          "active_mtu",
+          &PortAttr::activeMtu,
+          R"(Active link MTU as an :class:`MTU` integer value.)")
+      .def_readonly(
+          "gid_tbl_len",
+          &PortAttr::gidTblLen,
+          R"(Number of entries in the port GID table.)")
+      .def_readonly(
+          "port_cap_flags",
+          &PortAttr::portCapFlags,
+          R"(Bitmask of ``ibv_port_cap_flags`` supported by the port.)")
+      .def_readonly(
+          "max_msg_sz",
+          &PortAttr::maxMsgSz,
+          R"(Maximum message size in bytes.)")
+      .def_readonly(
+          "lid",
+          &PortAttr::lid,
+          R"(16-bit InfiniBand Local Identifier (``0`` on RoCE/Ethernet).)")
+      .def_readonly(
+          "active_width",
+          &PortAttr::activeWidth,
+          R"(Active link width encoding from ``ibv_port_attr.active_width``.)")
+      .def_readonly(
+          "active_speed",
+          &PortAttr::activeSpeed,
+          R"(Active link speed encoding from ``ibv_port_attr.active_speed``.)")
+      .def_readonly(
+          "phys_state",
+          &PortAttr::physState,
+          R"(Physical port state code from ``ibv_port_attr.phys_state``.)")
+      .def_readonly(
+          "link_layer",
+          &PortAttr::linkLayer,
+          R"(Link layer type as a :class:`LinkLayer` integer value.)");
 
-  py::class_<DeviceAttr>(m, "DeviceAttr")
-      .def_readonly("fw_ver", &DeviceAttr::fwVer)
-      .def_readonly("node_guid", &DeviceAttr::nodeGuid)
-      .def_readonly("vendor_id", &DeviceAttr::vendorId)
-      .def_readonly("vendor_part_id", &DeviceAttr::vendorPartId)
-      .def_readonly("hw_ver", &DeviceAttr::hwVer)
-      .def_readonly("max_qp", &DeviceAttr::maxQp)
-      .def_readonly("max_qp_wr", &DeviceAttr::maxQpWr)
-      .def_readonly("max_sge", &DeviceAttr::maxSge)
-      .def_readonly("max_cq", &DeviceAttr::maxCq)
-      .def_readonly("max_cqe", &DeviceAttr::maxCqe)
-      .def_readonly("max_mr", &DeviceAttr::maxMr)
-      .def_readonly("max_mr_size", &DeviceAttr::maxMrSize)
-      .def_readonly("max_pd", &DeviceAttr::maxPd)
-      .def_readonly("max_qp_rd_atom", &DeviceAttr::maxQpRdAtom)
-      .def_readonly("max_qp_init_rd_atom", &DeviceAttr::maxQpInitRdAtom)
-      .def_readonly("atomic_cap", &DeviceAttr::atomicCap)
-      .def_readonly("phys_port_cnt", &DeviceAttr::physPortCnt);
+  pyDeviceAttr
+      .def_readonly(
+          "fw_ver", &DeviceAttr::fwVer, R"(Device firmware version string.)")
+      .def_readonly(
+          "node_guid",
+          &DeviceAttr::nodeGuid,
+          R"(64-bit node GUID from ``ibv_device_attr.node_guid``.)")
+      .def_readonly(
+          "vendor_id", &DeviceAttr::vendorId, R"(IEEE OUI vendor identifier.)")
+      .def_readonly(
+          "vendor_part_id",
+          &DeviceAttr::vendorPartId,
+          R"(Vendor-assigned PCI device/part ID.)")
+      .def_readonly(
+          "hw_ver", &DeviceAttr::hwVer, R"(Hardware revision number.)")
+      .def_readonly(
+          "max_qp",
+          &DeviceAttr::maxQp,
+          R"(Maximum number of supported queue pairs.)")
+      .def_readonly(
+          "max_qp_wr",
+          &DeviceAttr::maxQpWr,
+          R"(Maximum outstanding work requests per queue.)")
+      .def_readonly(
+          "max_sge",
+          &DeviceAttr::maxSge,
+          R"(Maximum scatter/gather entries per work request.)")
+      .def_readonly(
+          "max_cq",
+          &DeviceAttr::maxCq,
+          R"(Maximum number of supported completion queues.)")
+      .def_readonly(
+          "max_cqe",
+          &DeviceAttr::maxCqe,
+          R"(Maximum number of entries per completion queue.)")
+      .def_readonly(
+          "max_mr",
+          &DeviceAttr::maxMr,
+          R"(Maximum number of supported memory regions.)")
+      .def_readonly(
+          "max_mr_size",
+          &DeviceAttr::maxMrSize,
+          R"(Maximum contiguous memory region size in bytes.)")
+      .def_readonly(
+          "max_pd",
+          &DeviceAttr::maxPd,
+          R"(Maximum number of supported protection domains.)")
+      .def_readonly(
+          "max_qp_rd_atom",
+          &DeviceAttr::maxQpRdAtom,
+          R"(Maximum incoming RDMA reads/atomics a QP can serve as responder.)")
+      .def_readonly(
+          "max_qp_init_rd_atom",
+          &DeviceAttr::maxQpInitRdAtom,
+          R"(Maximum outgoing RDMA reads/atomics a QP can initiate.)")
+      .def_readonly(
+          "atomic_cap",
+          &DeviceAttr::atomicCap,
+          R"(Atomic operation support level (``ibv_atomic_cap``: 0=none, 1=HCA, 2=global).)")
+      .def_readonly(
+          "phys_port_cnt",
+          &DeviceAttr::physPortCnt,
+          R"(Number of physical ports on the device (ports are numbered starting at 1).)");
 
-  py::class_<WorkCompletion>(m, "WorkCompletion")
-      .def_readonly("wr_id", &WorkCompletion::wrId)
-      .def_readonly("status", &WorkCompletion::status)
-      .def_readonly("opcode", &WorkCompletion::opcode)
-      .def_readonly("vendor_err", &WorkCompletion::vendorErr)
-      .def_readonly("byte_len", &WorkCompletion::byteLen)
-      .def_readonly("imm_data", &WorkCompletion::immData)
-      .def_readonly("qp_num", &WorkCompletion::qpNum)
-      .def_readonly("wc_flags", &WorkCompletion::wcFlags)
-      .def_property_readonly("status_str", &WorkCompletion::statusStr)
+  pyWc.def_readonly(
+          "wr_id",
+          &WorkCompletion::wrId,
+          R"(64-bit caller-assigned work request identifier.)")
+      .def_readonly(
+          "status",
+          &WorkCompletion::status,
+          R"(Completion status as a :class:`WCStatus` integer value (``0`` = success).)")
+      .def_readonly(
+          "opcode",
+          &WorkCompletion::opcode,
+          R"(Operation type as a :class:`WCOpcode` integer value.)")
+      .def_readonly(
+          "vendor_err",
+          &WorkCompletion::vendorErr,
+          R"(Provider-specific error syndrome when ``status != WCStatus.SUCCESS``.)")
+      .def_readonly(
+          "byte_len",
+          &WorkCompletion::byteLen,
+          R"(Number of bytes transferred (valid for receives and RDMA reads).)")
+      .def_readonly(
+          "imm_data",
+          &WorkCompletion::immData,
+          R"(32-bit immediate value in host byte order when ``wc_flags & (1 << 1)`` (``IBV_WC_WITH_IMM``) is set, else ``0``.)")
+      .def_readonly(
+          "qp_num",
+          &WorkCompletion::qpNum,
+          R"(Local queue pair number that produced this completion.)")
+      .def_readonly(
+          "wc_flags",
+          &WorkCompletion::wcFlags,
+          R"(Bitmask of ``ibv_wc_flags`` (bit 1 = ``IBV_WC_WITH_IMM``).)")
+      .def_property_readonly(
+          "status_str",
+          &WorkCompletion::statusStr,
+          R"(Human-readable status string from ``ibv_wc_status_str``.)")
       .def("__repr__", [](const WorkCompletion& w) {
         return "WorkCompletion(wr_id=" + std::to_string(w.wrId) +
             ", status=" + std::to_string(w.status) +
@@ -137,11 +329,38 @@ PyObject* ibverbs_init(PyObject* /*_unused*/, PyObject* /*noargs*/) {
             ", byte_len=" + std::to_string(w.byteLen) + ")";
       });
 
-  py::class_<Context, IntrusivePtrNoGilDestructor<Context>>(m, "Context")
-      .def_property_readonly("name", &Context::name)
-      .def_property_readonly("closed", &Context::closed)
-      .def("close", &Context::close, NoGil())
-      .def("query_port", &Context::queryPort, py::arg("port"), NoGil())
+  pyContext
+      .def_property_readonly(
+          "name",
+          &Context::name,
+          R"(Device name of this context (e.g. ``"mlx5_0"``).)")
+      .def_property_readonly(
+          "closed",
+          &Context::closed,
+          R"(``True`` if :meth:`close` has been called.)")
+      .def(
+          "close",
+          &Context::close,
+          NoGil(),
+          R"(Close the underlying ``ibv_context``. Idempotent.
+
+Raises:
+    RuntimeError: If any child resource belonging to this context is still open.
+    IbVerbsError: If ``ibv_close_device`` fails.)")
+      .def(
+          "query_port",
+          &Context::queryPort,
+          py::arg("port"),
+          NoGil(),
+          R"(
+Query attributes of a physical port (``ibv_query_port``).
+
+Args:
+    port (int): 1-based physical port number.
+
+Returns:
+    PortAttr: Port state, MTU, GID table length, LID, and link attributes.
+)")
       .def(
           "query_gid",
           [](Context& c, uint8_t port, int index) {
@@ -153,14 +372,29 @@ PyObject* ibverbs_init(PyObject* /*_unused*/, PyObject* /*noargs*/) {
             return gidBytes(gid);
           },
           py::arg("port"),
-          py::arg("index"))
-      .def("query_device", &Context::queryDevice, NoGil())
+          py::arg("index"),
+          R"(
+Query a 16-byte Global Identifier (GID) table entry (``ibv_query_gid``).
+
+Args:
+    port (int): 1-based physical port number.
+    index (int): Non-negative GID table index.
+
+Returns:
+    bytes: 16-byte GID.
+)")
+      .def(
+          "query_device",
+          &Context::queryDevice,
+          NoGil(),
+          R"(Query device capabilities (``ibv_query_device``) and return a :class:`DeviceAttr`.)")
       .def(
           "alloc_pd",
           [](Context& c) {
             return IntrusivePtrNoGilDestructor<ProtectionDomain>(c.allocPd());
           },
-          NoGil())
+          NoGil(),
+          R"(Allocate a :class:`ProtectionDomain` (``ibv_alloc_pd``) on this context.)")
       .def(
           "create_cq",
           [](Context& c, int cqe) {
@@ -168,7 +402,17 @@ PyObject* ibverbs_init(PyObject* /*_unused*/, PyObject* /*noargs*/) {
                 c.createCq(cqe));
           },
           py::arg("cqe"),
-          NoGil())
+          NoGil(),
+          R"(
+Create a :class:`CompletionQueue` (``ibv_create_cq``).
+
+Args:
+    cqe (int): Minimum number of completion queue entries (must be positive).
+        The provider may allocate more; check :attr:`CompletionQueue.cqe`.
+
+Returns:
+    CompletionQueue: New completion queue.
+)")
       .def("__enter__", [](py::object self) { return self; })
       .def(
           "__exit__",
@@ -180,15 +424,25 @@ PyObject* ibverbs_init(PyObject* /*_unused*/, PyObject* /*noargs*/) {
         return "Context(name='" + c.name() + "')";
       });
 
-  py::class_<ProtectionDomain, IntrusivePtrNoGilDestructor<ProtectionDomain>>(
-      m, "ProtectionDomain")
-      .def_property_readonly(
+  pyPd.def_property_readonly(
           "context",
           [](const ProtectionDomain& pd) {
             return IntrusivePtrNoGilDestructor<Context>(pd.context());
-          })
-      .def_property_readonly("closed", &ProtectionDomain::closed)
-      .def("close", &ProtectionDomain::close, NoGil())
+          },
+          R"(Parent :class:`Context` of this protection domain.)")
+      .def_property_readonly(
+          "closed",
+          &ProtectionDomain::closed,
+          R"(``True`` if :meth:`close` has been called.)")
+      .def(
+          "close",
+          &ProtectionDomain::close,
+          NoGil(),
+          R"(Deallocate the ``ibv_pd``. Idempotent.
+
+Raises:
+    RuntimeError: If any child memory region or queue pair is still open.
+    IbVerbsError: If ``ibv_dealloc_pd`` fails.)")
       .def(
           "reg_mr",
           [](ProtectionDomain& pd,
@@ -201,7 +455,21 @@ PyObject* ibverbs_init(PyObject* /*_unused*/, PyObject* /*noargs*/) {
           py::arg("addr"),
           py::arg("length"),
           py::arg("access") = kMrAccess,
-          NoGil())
+          NoGil(),
+          R"(
+Register a host virtual address range with the NIC (``ibv_reg_mr``).
+
+The caller must keep the backing memory alive until the returned
+:class:`MemoryRegion` is closed.
+
+Args:
+    addr (int): Start host virtual address (e.g. ``tensor.data_ptr()``).
+    length (int): Positive length in bytes.
+    access (int): Bitmask of :class:`AccessFlags` (default: ``DEFAULT_MR_ACCESS``).
+
+Returns:
+    MemoryRegion: Registered memory region.
+)")
       .def(
           "reg_dmabuf_mr",
           [](ProtectionDomain& pd,
@@ -218,34 +486,106 @@ PyObject* ibverbs_init(PyObject* /*_unused*/, PyObject* /*noargs*/) {
           py::arg("iova"),
           py::arg("fd"),
           py::arg("access") = kMrAccess,
-          NoGil())
+          NoGil(),
+          R"(
+Register a DMA-BUF file descriptor range (``ibv_reg_dmabuf_mr``).
+
+Requires ``libibverbs`` with ``ibv_reg_dmabuf_mr@IBVERBS_1.12`` (check symbol
+availability with :func:`has_dmabuf`) as well as kernel and provider DMA-BUF
+support. Does not take ownership of ``fd``; close ``fd`` after registration
+returns. Pass ``mr.iova`` (not ``mr.addr``) in work requests.
+
+Args:
+    offset (int): Byte offset within the DMA-BUF.
+    length (int): Positive length in bytes.
+    iova (int): I/O virtual address used by the NIC in work requests.
+    fd (int): Non-negative DMA-BUF file descriptor.
+    access (int): Bitmask of :class:`AccessFlags` (default: ``DEFAULT_MR_ACCESS``).
+
+Returns:
+    MemoryRegion: Registered DMA-BUF memory region.
+)")
       .def("__enter__", [](py::object self) { return self; })
       .def("__exit__", [](ProtectionDomain& pd, py::args) {
         py::gil_scoped_release release;
         pd.close();
       });
 
-  py::class_<MemoryRegion, IntrusivePtrNoGilDestructor<MemoryRegion>>(
-      m, "MemoryRegion")
-      .def_property_readonly("closed", &MemoryRegion::closed)
-      .def("close", &MemoryRegion::close, NoGil())
-      .def_property_readonly("iova", &MemoryRegion::iova)
-      .def_property_readonly("addr", &MemoryRegion::addr)
-      .def_property_readonly("length", &MemoryRegion::length)
-      .def_property_readonly("lkey", &MemoryRegion::lkey)
-      .def_property_readonly("rkey", &MemoryRegion::rkey)
+  pyMr.def_property_readonly(
+          "closed",
+          &MemoryRegion::closed,
+          R"(``True`` if :meth:`close` has been called.)")
+      .def(
+          "close",
+          &MemoryRegion::close,
+          NoGil(),
+          R"(Deregister the ``ibv_mr`` (``ibv_dereg_mr``). Idempotent.)")
+      .def_property_readonly(
+          "iova",
+          &MemoryRegion::iova,
+          R"(I/O virtual address to pass in work requests (local and remote).
+
+Prefer ``iova`` over ``addr``: for DMA-BUF registrations, ``libibverbs``
+stores the DMA-BUF offset in ``addr`` instead of the virtual address.)")
+      .def_property_readonly(
+          "addr",
+          &MemoryRegion::addr,
+          R"(Raw ``ibv_mr.addr`` value (host address for ``reg_mr``, DMA-BUF offset for ``reg_dmabuf_mr``).)")
+      .def_property_readonly(
+          "length", &MemoryRegion::length, R"(Registered length in bytes.)")
+      .def_property_readonly(
+          "lkey",
+          &MemoryRegion::lkey,
+          R"(32-bit local memory key for local scatter/gather entries.)")
+      .def_property_readonly(
+          "rkey",
+          &MemoryRegion::rkey,
+          R"(32-bit remote memory key to share with peers for RDMA read/write/atomic ops.)")
       .def("__enter__", [](py::object self) { return self; })
       .def("__exit__", [](MemoryRegion& mr, py::args) {
         py::gil_scoped_release release;
         mr.close();
       });
 
-  py::class_<CompletionQueue, IntrusivePtrNoGilDestructor<CompletionQueue>>(
-      m, "CompletionQueue")
-      .def_property_readonly("closed", &CompletionQueue::closed)
-      .def("close", &CompletionQueue::close, NoGil())
-      .def_property_readonly("cqe", &CompletionQueue::cqe)
-      .def("poll", &CompletionQueue::poll, py::arg("max_entries") = 16, NoGil())
+  pyCq.def_property_readonly(
+          "closed",
+          &CompletionQueue::closed,
+          R"(``True`` if :meth:`close` has been called.)")
+      .def(
+          "close",
+          &CompletionQueue::close,
+          NoGil(),
+          R"(Destroy the ``ibv_cq`` (``ibv_destroy_cq``). Idempotent.
+
+Raises:
+    RuntimeError: If any queue pair using this CQ is still open.
+    IbVerbsError: If ``ibv_destroy_cq`` fails.)")
+      .def_property_readonly(
+          "cqe",
+          &CompletionQueue::cqe,
+          R"(Actual completion queue capacity allocated by the provider.)")
+      .def(
+          "poll",
+          &CompletionQueue::poll,
+          py::arg("max_entries") = 16,
+          NoGil(),
+          R"(
+Non-blocking poll for completed work requests (``ibv_poll_cq``).
+
+Returns immediately with an empty list if no completions are ready.
+``max_entries`` is capped at ``max(cq.cqe, 1)``.
+
+Args:
+    max_entries (int): Positive maximum number of entries to retrieve (default: ``16``).
+
+Returns:
+    list[WorkCompletion]: Polled completion entries (possibly empty).
+
+Raises:
+    ValueError: If ``max_entries <= 0``.
+    RuntimeError: If the CQ is closed or owned externally (e.g. exported via ``mlx5``).
+    IbVerbsError: If ``ibv_poll_cq`` reports a provider error.
+)")
       .def("__enter__", [](py::object self) { return self; })
       .def("__exit__", [](CompletionQueue& cq, py::args) {
         py::gil_scoped_release release;
