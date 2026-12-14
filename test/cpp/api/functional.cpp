@@ -2859,7 +2859,7 @@ TEST_F(FunctionalTest, FeatureAlphaDropout) {
 }
 
 TEST_F(FunctionalTest, Dropout) {
-  auto input = torch::randn(5000);
+  auto input = torch::randn(10000);
   auto input_mean = input.mean();
   auto input_std = input.std();
 
