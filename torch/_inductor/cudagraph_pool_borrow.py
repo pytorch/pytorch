@@ -26,7 +26,6 @@ from torch._inductor import config, cudagraph_trees
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable
-
     from typing import TypeAlias
 
     from torch._inductor.cudagraph_trees import (
@@ -323,13 +322,14 @@ class PoolBorrower:
                 self.sync = None
             # Else keep the sync, so a later call can free prev's outputs.
             return None
+        state = node.checkpointed_caching_state
+        if state is None:
+            raise AssertionError("expected a checkpointed node")
         # Recorded first: if the restore raises midway, undo_view frees them.
         phantoms.clear()
         phantoms.update(ckpt)
         self.sync = None
-        torch._C._cuda_setCheckpointPoolState(
-            device_index, node.checkpointed_caching_state, [], []
-        )
+        torch._C._cuda_setCheckpointPoolState(device_index, state, [], [])
         self.sync = _PoolSync(weakref.ref(node), self.replay_epoch, set(ckpt))  # noqa: set_linter
         return self.sync
 
