@@ -12,8 +12,12 @@ from torch.testing._internal.common_cuda import (
     TEST_MULTIGPU,
 )
 from torch.testing._internal.common_utils import (
+    instantiate_parametrized_tests,
     NoTest,
+    parametrize,
     run_tests,
+    skipIfTorchDynamo,
+    TEST_NUMPY,
     TEST_WITH_ROCM,
     TestCase,
 )
@@ -26,6 +30,7 @@ if not TEST_CUDA:
     TestCase = NoTest
 
 
+@instantiate_parametrized_tests
 @torch.testing._internal.common_utils.markDynamoStrictTest
 class TestCudaPrimaryCtx(TestCase):
     CTX_ALREADY_CREATED_ERR_MSG = (
@@ -179,13 +184,78 @@ if torch._C._cuda_hasPrimaryContext(0):
         self.assertTrue(torch._C._cuda_hasPrimaryContext(1))
 
     @unittest.skipIf(not TEST_MULTIGPU, "only one GPU detected")
+    @parametrize("stream_fn", [torch.cuda.current_stream, torch.cuda.default_stream])
+    def test_stream_lookup(self, stream_fn):
+        stream = stream_fn(1)
+        self.assertEqual(stream.device, torch.device("cuda:1"))
+        self.assertFalse(torch.accelerator.current_stream(1).is_capturing())
+        self.assertFalse(torch._C._cuda_hasPrimaryContext(0))
+        self.assertFalse(torch._C._cuda_hasPrimaryContext(1))
+
+    @unittest.skipIf(not TEST_MULTIGPU, "only one GPU detected")
+    def test_stream_priority_range(self):
+        torch.empty(1, device="cuda:1")
+        low, high = torch.cuda.Stream.priority_range()
+        self.assertLessEqual(high, low)
+        self.assertEqual(torch.cuda.current_device(), 0)
+        self.assertFalse(torch._C._cuda_hasPrimaryContext(0))
+
+    @unittest.skipIf(not TEST_MULTIGPU, "only one GPU detected")
+    @skipIfTorchDynamo("tests TorchScript device restoration")
+    def test_jit_synchronize(self):
+        torch.empty(1, device="cuda:1")
+        torch.ops.cuda.synchronize(1)
+        self.assertEqual(torch.cuda.current_device(), 0)
+        self.assertFalse(torch._C._cuda_hasPrimaryContext(0))
+
+    @unittest.skipIf(not TEST_MULTIGPU, "only one GPU detected")
+    @unittest.skipIf(TEST_WITH_ROCM or not TEST_NUMPY, "requires CUDA and NumPy")
+    def test_cuda_array_interface_on_new_thread(self):
+        x = torch.empty(1, device="cuda:1")
+
+        class Array:
+            __cuda_array_interface__ = x.__cuda_array_interface__
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            imported = pool.submit(torch.as_tensor, Array()).result()
+        self.assertEqual(imported.device, x.device)
+        self.assertEqual(imported.data_ptr(), x.data_ptr())
+        self.assertFalse(torch._C._cuda_hasPrimaryContext(0))
+
+    @unittest.skipIf(not TEST_MULTIGPU, "only one GPU detected")
+    @skipIfTorchDynamo("tests Dynamo device cleanup directly")
+    def test_compile_device_cleanup(self):
+        @torch.compile(backend="eager", fullgraph=True)
+        def f(x):
+            prev = torch.cuda._exchange_device(1)
+            result = x.view_as(x)
+            torch.cuda._maybe_exchange_device(prev)
+            return result
+
+        x = torch.empty(1, device="cuda:1")
+        result = f(x)
+        self.assertEqual(result.data_ptr(), x.data_ptr())
+        self.assertEqual(torch.cuda.current_device(), 0)
+        self.assertFalse(torch._C._cuda_hasPrimaryContext(0))
+
+    @unittest.skipIf(not TEST_MULTIGPU, "only one GPU detected")
+    @unittest.skipIf(TEST_WITH_ROCM, "deferred device switching is CUDA-only")
+    @parametrize("restore_device", [1, 2])
+    def test_maybe_exchange_clears_deferred_device(self, restore_device):
+        if restore_device >= torch.cuda.device_count():
+            self.skipTest("requires three GPUs")
+        torch.empty(1, device=f"cuda:{restore_device}")
+        torch.cuda.set_device(1)
+        torch.cuda._maybe_exchange_device(0)
+        self.assertEqual(torch.cuda.current_device(), 0)
+        torch.cuda._maybe_exchange_device(restore_device)
+        self.assertEqual(torch.cuda.current_device(), restore_device)
+        self.assertFalse(torch._C._cuda_hasPrimaryContext(0))
+
+    @unittest.skipIf(not TEST_MULTIGPU, "only one GPU detected")
     def test_event_destroy(self):
         event = torch.Event(device="cuda:1")
-        # Init CUDA streams with cuda:1 as the current device, otherwise the
-        # stream priority query initializes a context on cuda:0.
-        with torch.cuda.device(1):
-            stream = torch.cuda.current_stream()
-            event.record(stream)
+        event.record(torch.cuda.current_stream(1))
 
         # We should have only created context on 'cuda:1'
         self.assertFalse(torch._C._cuda_hasPrimaryContext(0))

@@ -514,6 +514,10 @@ struct ExpandableSegment {
         // 2MB for small pool, 20MB for large pool
         segment_size_(segment_size),
         peers_(std::move(peers)) {
+    // Initialize the context before reserving VA to keep allocation and restore
+    // address layouts consistent.
+    CUDAGuard guard(device_);
+
     mapped_size_ = 0;
     // Not in the initializer list: CUDA never reads host_access_, and clang's
     // -Wunused-private-field flags fields that are only initialized there.
