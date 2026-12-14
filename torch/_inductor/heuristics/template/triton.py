@@ -59,6 +59,7 @@ from ...utils import (
     rocm_gfx_arch,
     strict_constraint_symbols,
     tdm_descriptor_row_major,
+    TMA_ALIGNMENT,
     TMA_DESCRIPTOR_SIZE,
     tma_inner_dim,
     triton_type,
@@ -3716,16 +3717,17 @@ class BlackwellTMATemplateConfigMixin(TMATemplateConfigMixin):
     @staticmethod
     def _epilogue_tma_box_ok(template_kwargs: dict[str, Any]) -> bool:
         """TMA epilogue stores and loads use boxes BLOCK_N // EPILOGUE_SUBTILE
-        wide, and a TMA box needs at least 16 bytes in its last dimension. Fused
-        epilogue buffers can be narrower than the GEMM output (e.g. an fp8 cast),
-        so require 16 columns, which covers 1-byte dtypes."""
+        wide, and a TMA box needs at least TMA_ALIGNMENT bytes in its last
+        dimension. Fused epilogue buffers can be narrower than the GEMM output
+        (e.g. an fp8 cast), so check the width at a 1-byte element size."""
         if not (
             template_kwargs.get("tma_store")
             or template_kwargs.get("tma_load_for_template_epilogue")
         ):
             return True
         subtile = template_kwargs.get("EPILOGUE_SUBTILE", 1)
-        return template_kwargs["BLOCK_N"] // subtile >= 16
+        min_itemsize = 1
+        return template_kwargs["BLOCK_N"] // subtile * min_itemsize >= TMA_ALIGNMENT
 
     @staticmethod
     def _autows_constraints_ok(
