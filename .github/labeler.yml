@@ -225,7 +225,11 @@
 - test/distributed/**/*mem*/**
 
 "ciflow/distributed-rdma":
+- torch/csrc/distributed/ibverbs/**
+- torch/distributed/_ibverbs/**
 - torch/distributed/_transport/**
+- test/cpp/c10d/ibverbs/**
+- test/distributed/ibverbs/**
 - test/distributed/test_transport_*
 - test/distributed/transport_test_utils.py
 
