@@ -1,5 +1,8 @@
 # Owner(s): ["oncall: distributed"]
 
+import inspect
+import pickle
+import subprocess
 import sys
 import unittest
 from functools import partial, wraps
@@ -12,8 +15,10 @@ import torch.distributed.tensor as dt
 from functorch import make_fx
 from torch.distributed._local_tensor import LocalTensorMode
 from torch.testing import FileCheck
-from torch.testing._internal.common_device_type import instantiate_device_type_tests
-from torch.testing._internal.inductor_utils import HAS_GPU
+from torch.testing._internal.common_device_type import (
+    instantiate_device_type_tests,
+    skipIf,
+)
 
 
 if not dist.is_available():
@@ -23,54 +28,16 @@ if not dist.is_available():
 from torch.testing._internal.common_distributed import (
     DistributedTestBase,
     MultiThreadedTestCase,
-    requires_accelerator_dist_backend,
     TEST_SKIPS,
 )
 from torch.testing._internal.common_utils import (
-    instantiate_parametrized_tests,
+    HardwareClassification,
     IS_LINUX,
-    parametrize,
     run_tests,
-    skipIfHpu,
-    TEST_CUDA,
-    TEST_HPU,
     TEST_WITH_ROCM,
-    TEST_XPU,
     TestCase,
 )
-
-
-# NOTE: Instructions for adding new device types to this test file
-#
-# This test file contains two types of tests:
-# 1. Tests that run on both CPUs and accelerators
-# 2. Tests that run only on accelerators
-#
-# We use two variables to manage device types:
-# - `devices`: A list containing device types for both CPU and accelerator tests
-# - `DEVICE`: A string containing only the accelerator type for accelerator-only tests
-#
-# To add a new device type:
-# 1. Add a new `elif` statement in the if-else ladder below
-# 2. Check for the presence of your device (e.g., TEST_NEW_DEVICE)
-# 3. Append your device type to the `devices` list
-# 4. Assign your device type string to `DEVICE`
-#
-# Example:
-# elif TEST_NEW_DEVICE:
-#     devices.append("new_device")
-#     DEVICE = "new_device"
-
-DEVICE = "cuda"
-devices = ["cpu"]
-if TEST_HPU:
-    devices.append("hpu")
-    DEVICE = "hpu"
-elif TEST_XPU:
-    devices.append("xpu")
-    DEVICE = "xpu"
-elif TEST_CUDA:
-    devices.append("cuda")
+from torch.utils._triton import has_triton
 
 
 def new_subgroups(group_size: int, pg_tag=None):
@@ -95,8 +62,9 @@ def new_subgroups(group_size: int, pg_tag=None):
     return cur_subgroup, subgroups
 
 
-@skipIfHpu
 class TestExpand(MultiThreadedTestCase):
+    hw_classification = HardwareClassification.GENERIC
+
     @property
     def world_size(self):
         return 4
@@ -185,8 +153,9 @@ class TestExpand(MultiThreadedTestCase):
         self.assertEqual(2, group_size)
 
 
-@skipIfHpu
 class TestPgTag(MultiThreadedTestCase):
+    hw_classification = HardwareClassification.GENERIC
+
     @property
     def world_size(self):
         return 4
@@ -264,9 +233,9 @@ class TestPgTag(MultiThreadedTestCase):
         self.assertEqual(dist.group.WORLD, pg)
 
 
-@instantiate_parametrized_tests
-@skipIfHpu
 class TestTraceableCollectives(MultiThreadedTestCase):
+    hw_classification = HardwareClassification.ACCELERATOR
+
     @property
     def world_size(self):
         return 4
@@ -275,12 +244,17 @@ class TestTraceableCollectives(MultiThreadedTestCase):
         super().setUp()
         self._spawn_threads()
 
-    @parametrize("device", devices)
-    def test_broadcast(self, device):
-        if device != "cpu":
+    def _setup_device(self, device):
+        """Return the device type, and bind the thread of this rank to its device."""
+        device_type = torch.device(device).type
+        if device_type != "cpu":
             if torch.accelerator.device_count() < self.world_size:
                 self.skipTest("Not enough accelerator devices")
             torch.accelerator.set_device_index(dist.get_rank())
+        return device_type
+
+    def test_broadcast(self, device):
+        device = self._setup_device(device)
 
         if dist.get_rank() == 0:
             tensor = torch.ones([4], device=device)
@@ -291,12 +265,8 @@ class TestTraceableCollectives(MultiThreadedTestCase):
         res = ft_c.broadcast(tensor, 0, mesh)
         self.assertEqual(res, torch.ones([4], device=device))
 
-    @parametrize("device", devices)
     def test_all_reduce_eager(self, device):
-        if device != "cpu":
-            if torch.accelerator.device_count() < self.world_size:
-                self.skipTest("Not enough accelerator devices")
-            torch.accelerator.set_device_index(dist.get_rank())
+        device = self._setup_device(device)
 
         tensor = torch.ones([4], device=device)
         mesh = dt.DeviceMesh(device, torch.arange(4))
@@ -308,12 +278,8 @@ class TestTraceableCollectives(MultiThreadedTestCase):
         res2 = ft_c.all_reduce(tensor, "sum", (mesh, 1))
         self.assertEqual(res2, torch.tensor([2, 2, 2, 2], dtype=torch.float))
 
-    @parametrize("device", devices)
     def test_all_reduce_coalesced_eager(self, device):
-        if device != "cpu":
-            if torch.accelerator.device_count() < self.world_size:
-                self.skipTest("Not enough accelerator devices")
-            torch.accelerator.set_device_index(dist.get_rank())
+        device = self._setup_device(device)
 
         t0 = torch.ones([4], device=device)
         t1 = torch.ones([6], device=device) + 2
@@ -323,12 +289,8 @@ class TestTraceableCollectives(MultiThreadedTestCase):
         self.assertEqual(res[0], t0 * 4)
         self.assertEqual(res[1], t1 * 4)
 
-    @parametrize("device", devices)
     def test_all_gather_tensor(self, device):
-        if device != "cpu":
-            if torch.accelerator.device_count() < self.world_size:
-                self.skipTest("Not enough accelerator devices")
-            torch.accelerator.set_device_index(dist.get_rank())
+        device = self._setup_device(device)
 
         # testing 1d/2d mesh
         mesh_1d = dt.DeviceMesh(device, torch.arange(self.world_size))
@@ -345,12 +307,8 @@ class TestTraceableCollectives(MultiThreadedTestCase):
                 )
                 self.assertEqual(gathered_tensor, torch.ones(output_size))
 
-    @parametrize("device", devices)
     def test_all_gather_into_tensor_coalesced(self, device):
-        if device != "cpu":
-            if torch.accelerator.device_count() < self.world_size:
-                self.skipTest("Not enough accelerator devices")
-            torch.accelerator.set_device_index(dist.get_rank())
+        device = self._setup_device(device)
 
         tensors = [torch.ones([4], device=device), torch.ones([4], device=device) + 1]
         mesh = dt.DeviceMesh(device, torch.arange(4))
@@ -362,12 +320,8 @@ class TestTraceableCollectives(MultiThreadedTestCase):
             torch.ones([4 * dist.get_world_size()], device=device) + 1, res[1]
         )
 
-    @parametrize("device", devices)
     def test_reduce_scatter_tensor(self, device):
-        if device != "cpu":
-            if torch.accelerator.device_count() < self.world_size:
-                self.skipTest("Not enough accelerator devices")
-            torch.accelerator.set_device_index(dist.get_rank())
+        device = self._setup_device(device)
 
         # testing 1d/2d mesh
         mesh_1d = dt.DeviceMesh(device, torch.arange(self.world_size))
@@ -386,12 +340,8 @@ class TestTraceableCollectives(MultiThreadedTestCase):
                 )
                 self.assertEqual(rs_tensor, torch.ones(input_size) * res_num)
 
-    @parametrize("device", devices)
     def test_reduce_scatter_into_tensor_coalesced(self, device):
-        if device != "cpu":
-            if torch.accelerator.device_count() < self.world_size:
-                self.skipTest("Not enough accelerator devices")
-            torch.accelerator.set_device_index(dist.get_rank())
+        device = self._setup_device(device)
         tensors = [
             torch.ones([4], dtype=torch.int64, device=device),
             torch.ones([4], dtype=torch.int64, device=device) + 1,
@@ -404,15 +354,105 @@ class TestTraceableCollectives(MultiThreadedTestCase):
         self.assertEqual(torch.tensor([8], device=device), res[1])
 
 
+class TestPublicAPI(TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
+    def test_public_module(self):
+        import torch.distributed.functional_collectives as funcol
+
+        for name in funcol.__all__:
+            obj = getattr(funcol, name)
+            self.assertIs(obj, getattr(ft_c, name))
+            self.assertEqual(obj.__module__, funcol.__name__)
+            self.assertIs(pickle.loads(pickle.dumps(obj)), obj)
+
+    def test_no_unexported_public_collectives(self):
+        import torch.distributed.functional_collectives as funcol
+
+        # Deprecated *_tensor aliases, unexported legacy user-facing helpers
+        # (*_autograd, allow_inflight_collective_as_graph_input_ctx), and
+        # internal Dynamo *_inplace remap targets that stay on
+        # torch.distributed._functional_collectives.
+        known_unexported = {
+            "all_gather_inplace",
+            "all_gather_into_tensor_coalesced",
+            "all_gather_single_autograd",
+            "all_gather_tensor",
+            "all_gather_tensor_autograd",
+            "all_gather_tensor_inplace",
+            "all_reduce_inplace",
+            "all_to_all_inplace",
+            "all_to_all_single_autograd",
+            "allow_inflight_collective_as_graph_input_ctx",
+            "batch_p2p_ops_inplace",
+            "irecv_inplace",
+            "isend_inplace",
+            "reduce_scatter_inplace",
+            "reduce_scatter_single_autograd",
+            "reduce_scatter_tensor",
+            "reduce_scatter_tensor_autograd",
+            "reduce_scatter_tensor_coalesced",
+            "reduce_scatter_tensor_inplace",
+        }
+        # torch.library.register_autograd backward/setup_context callbacks.
+        internal_suffixes = ("_backward", "_setup_context")
+
+        def _defining_module(obj):
+            return getattr(getattr(obj, "_init_fn", obj), "__module__", None)
+
+        defined = {
+            name
+            for name, obj in inspect.getmembers(ft_c)
+            if not name.startswith("_")
+            and callable(obj)
+            and _defining_module(obj) in (ft_c.__name__, funcol.__name__)
+            and not name.endswith(internal_suffixes)
+        }
+        stale = sorted(known_unexported - defined)
+        self.assertEqual(
+            stale,
+            [],
+            "Remove stale entries from known_unexported; they no longer exist on "
+            "torch.distributed._functional_collectives.",
+        )
+        overlap = sorted(known_unexported & set(funcol.__all__))
+        self.assertEqual(
+            overlap,
+            [],
+            "Entries exported in torch.distributed.functional_collectives.__all__ "
+            "must not also appear in known_unexported.",
+        )
+        unexported = sorted(defined - set(funcol.__all__) - known_unexported)
+        self.assertEqual(
+            unexported,
+            [],
+            "New non-underscored APIs in torch.distributed._functional_collectives "
+            "must be exported in torch.distributed.functional_collectives.__all__ "
+            "(or prefixed with '_' if internal).",
+        )
+
+    def test_private_import_loads_public_module(self):
+        # FX codegen resolves functions by their __module__ path.
+        code = (
+            "import torch.distributed._functional_collectives as ft_c; "
+            "import torch; "
+            "assert torch.distributed.functional_collectives.wait_tensor is ft_c.wait_tensor"
+        )
+        subprocess.check_call([sys.executable, "-c", code])
+
+
 class TestMetaCollectives(TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
     def test_all_reduce(self):
         x = torch.rand((2, 3, 4), device="meta")
         out = ft_c.all_reduce(x, "sum", "0")
         self.assertEqual(x.size(), out.size())
 
 
-@skipIfHpu
 class TestGradCollectives(MultiThreadedTestCase):
+    hw_classification = HardwareClassification.GENERIC
+
     @property
     def world_size(self):
         return 2
@@ -430,6 +470,8 @@ class TestGradCollectives(MultiThreadedTestCase):
 
 
 class TestMakeFx(TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
     def setUp(self):
         super().setUp()
         # make_fx is not thread-safe due to patching nd mutating global states
@@ -474,6 +516,8 @@ class TestMakeFx(TestCase):
 
 
 class TestAllGatherViewOptimization(TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
     """Validate that all_gather_tensor delays wait() when the view optimization
     applies and calls wait() early when the fallback path is needed."""
 
@@ -510,18 +554,6 @@ class TestAllGatherViewOptimization(TestCase):
         self.assertNotIsInstance(res, ft_c.AsyncCollectiveTensor)
 
 
-BACKEND = dist.Backend.NCCL if torch.cuda.is_available() else dist.Backend.GLOO
-
-# Adding support for HCCL backend
-# To add a different backend
-# add an elif to the same chain with a conditional checking for the device type (along the lines of TEST_HPU or TEST_CUDA)
-# And then set the BACKEND variable appropriately.
-if TEST_HPU:
-    BACKEND = dist.Backend.HCCL
-elif TEST_XPU:
-    BACKEND = dist.Backend.XCCL
-
-
 # allows you to check for multiple accelerator irrespective of device type
 # to add new device types to this check simply follow the same format
 # and append an elif with the conditional and appropriate device count function for your new device
@@ -537,13 +569,16 @@ def with_comms(func=None):
 
     @wraps(func)
     def wrapper(self, *args, **kwargs):
+        # The injected device can carry an index, such as "cuda:0". Use the type.
+        device = torch.device(kwargs["device"]).type
         if (
-            BACKEND == dist.Backend.NCCL or BACKEND == dist.Backend.XCCL
-        ) and torch.accelerator.device_count() < self.world_size:
+            self.backend(device) != dist.Backend.GLOO
+            and torch.accelerator.device_count() < self.world_size
+        ):
             sys.exit(TEST_SKIPS[f"multi-device-{self.world_size}"].exit_code)
 
-        kwargs["device"] = DEVICE
-        self.pg = self.create_pg(device=DEVICE)
+        kwargs["device"] = device
+        self.pg = self.create_pg(device=device)
         try:
             return func(self, *args, **kwargs)
         finally:
@@ -553,6 +588,8 @@ def with_comms(func=None):
 
 
 class TestCollectivesWithDistributedBackend(DistributedTestBase):
+    hw_classification = HardwareClassification.ACCELERATOR
+
     @with_comms()
     def test_all_gather_into_tensor_coalesced(self, device):
         exit_if_lt_x_accelerators(self.world_size)
@@ -616,8 +653,11 @@ class TestCollectivesWithDistributedBackend(DistributedTestBase):
         expected = torch.cat(expected)
         self.assertEqual(y, expected)
 
-    @unittest.skipIf(not HAS_GPU, "Inductor+gpu needs triton and recent GPU arch")
-    @requires_accelerator_dist_backend(["nccl", "xccl"])
+    @skipIf(
+        not has_triton(),
+        "Inductor+gpu needs triton and recent GPU arch",
+        device_type=("cuda", "xpu"),
+    )
     @with_comms()
     def test_tracing(self, device):
         def allreduce(t, pg):
@@ -626,8 +666,12 @@ class TestCollectivesWithDistributedBackend(DistributedTestBase):
         compiled_allreduce = torch.compile(allreduce, fullgraph=True)
         compiled_allreduce(torch.randn(8, device=device), self.pg)
 
-    @unittest.skipIf(not HAS_GPU, "Inductor+gpu needs triton and recent GPU arch")
-    def test_tracing_with_fakepg(self, device=DEVICE):
+    @skipIf(
+        not has_triton(),
+        "Inductor+gpu needs triton and recent GPU arch",
+        device_type=("cuda", "xpu"),
+    )
+    def test_tracing_with_fakepg(self, device):
         exit_if_lt_x_accelerators(self.world_size)
 
         def allreduce(t, pg):
@@ -642,8 +686,11 @@ class TestCollectivesWithDistributedBackend(DistributedTestBase):
         allreduce(torch.randn(8, device=device), pg=dist.group.WORLD)
         dist.destroy_process_group()
 
-    @unittest.skipIf(not HAS_GPU, "Inductor+gpu needs triton and recent GPU arch")
-    @requires_accelerator_dist_backend(["nccl", "xccl"])
+    @skipIf(
+        not has_triton(),
+        "Inductor+gpu needs triton and recent GPU arch",
+        device_type=("cuda", "xpu"),
+    )
     @with_comms()
     def test_tracing_with_dce_code(self, device):
         if self.world_size > 2:
@@ -666,6 +713,8 @@ class TestCollectivesWithDistributedBackend(DistributedTestBase):
 class TestDistributedBackendCollectivesWithWorldSize4(
     TestCollectivesWithDistributedBackend
 ):
+    hw_classification = HardwareClassification.ACCELERATOR
+
     @property
     def world_size(self):
         return 4
@@ -700,6 +749,8 @@ class TestDistributedBackendCollectivesWithWorldSize4(
 
 
 class TestFunctionalAutograd(TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
     def setUp(self):
         super().setUp()
         self.world_size = 2
@@ -795,6 +846,8 @@ class TestFunctionalAutograd(TestCase):
 
 
 class TestFunctionalAutogradWithDistributedBackend(DistributedTestBase):
+    hw_classification = HardwareClassification.ACCELERATOR
+
     @with_comms()
     def test_all_to_all_single(self, device) -> None:
         group = self.pg
@@ -814,20 +867,23 @@ class TestFunctionalAutogradWithDistributedBackend(DistributedTestBase):
         self.assertEqual(t.grad, torch.full_like(t, 2.0))
 
 
-# Update the supported devices in DEVICE
+instantiate_device_type_tests(TestTraceableCollectives, globals(), allow_xpu=True)
 instantiate_device_type_tests(
-    TestCollectivesWithDistributedBackend, globals(), only_for=DEVICE, allow_xpu=True
+    TestCollectivesWithDistributedBackend,
+    globals(),
+    except_for=("cpu",),
+    allow_xpu=True,
 )
 instantiate_device_type_tests(
     TestDistributedBackendCollectivesWithWorldSize4,
     globals(),
-    only_for=DEVICE,
+    except_for=("cpu",),
     allow_xpu=True,
 )
 instantiate_device_type_tests(
     TestFunctionalAutogradWithDistributedBackend,
     globals(),
-    only_for=DEVICE,
+    except_for=("cpu",),
     allow_xpu=True,
 )
 

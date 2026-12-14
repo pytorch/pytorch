@@ -37,8 +37,11 @@ from torch.distributed.tensor.placement_types import _StridedShard
 from torch.testing._internal.common_utils import run_tests, TestCase
 from torch.testing._internal.distributed._tensor.common_dtensor import (
     create_local_tensor_test_class,
+    DTensorContinuousTestBase,
     DTensorOpTestBase,
     DTensorTestBase,
+    LocalDTensorContinuousTestBase,
+    NUM_DEVICES,
     op_strategy_context,
     with_comms,
 )
@@ -486,6 +489,60 @@ class TestReductionStrategy(TestCase):
         )
 
 
+class TestEmptyChannelShardStrategy(TestCase):
+    def setUp(self):
+        super().setUp()
+        torch.distributed.init_process_group(
+            backend="fake", rank=0, world_size=3, store=FakeStore()
+        )
+
+    def tearDown(self):
+        super().tearDown()
+        torch.distributed.destroy_process_group()
+
+    def test_pooling_and_upsampling_ops_share_one_filter(self):
+        # Every pooling, max_unpool and upsampling op with a single-dim strategy,
+        # forward and backward, checks its inputs for empty non-batch shards.
+        from torch.distributed.tensor._ops._math_ops import (
+            _pool_full_mesh_strategy_filter,
+        )
+
+        propagator = DTensor._op_dispatcher.sharding_propagator
+        ops = [
+            op
+            for op in propagator.op_single_dim_strategy_funcs
+            if op._overloadname == "default"
+            and ("pool" in op._opname or "upsample" in op._opname)
+        ]
+        self.assertIn(torch.ops.aten._adaptive_avg_pool2d.default, ops)
+        self.assertIn(torch.ops.aten.upsample_nearest2d_backward.default, ops)
+        for op in ops:
+            info = propagator.op_single_dim_strategy_funcs[op]
+            self.assertIs(
+                info.full_mesh_strategy_filter,
+                _pool_full_mesh_strategy_filter,
+                msg=str(op),
+            )
+
+    def test_adaptive_avg_pool2d_backward(self):
+        # The filter does not depend on the device: on CPU and CUDA meshes
+        # alike, the 4 channels of 3 ranks, which leave the last rank none, are
+        # gathered, even though the CUDA kernel accepts an empty grad_input.
+        op = torch.ops.aten._adaptive_avg_pool2d_backward.default
+        propagator = DTensor._op_dispatcher.sharding_propagator
+        for device_type in ("cpu", "cuda"):
+            mesh = DeviceMesh(device_type, torch.arange(3), _init_backend=False)
+            specs = []
+            for shape in [(2, 4, 2, 2), (2, 4, 8, 8)]:
+                t = torch.empty(shape, device="meta")
+                meta = TensorMeta(t.shape, t.stride(), t.dtype)
+                specs.append(DTensorSpec(mesh, (Shard(1),), tensor_meta=meta))
+            schema = OpSchema(op, tuple(specs), {})
+            out = propagator.propagate_op_sharding_non_cached(schema)
+            self.assertEqual(out.output_spec.placements, (Replicate(),))
+            self.assertTrue(out.needs_redistribute)
+
+
 # -------------Test op strategy registration-------------
 # custom op without List[Tensor] as input
 # reference: https://docs.pytorch.org/docs/stable/library.html#torch.library.register_autograd
@@ -597,7 +654,9 @@ def detect_exists_identical_opspec(*args, op, mesh, strategy_function) -> bool:
         return len(output_strategy_str_list) == len(set(output_strategy_str_list))
 
 
-class DistTensorReplicateStrategyRegistrationTest(DTensorTestBase):
+class DistTensorReplicateStrategyRegistrationTest(DTensorContinuousTestBase):
+    world_size = NUM_DEVICES
+
     @with_comms
     @patch("torch.distributed.tensor._sharding_prop._select_min_cost_strategy")
     def test_replicate_strategy_placement(self, mock_select_strategy):
@@ -735,6 +794,7 @@ class TestStrategyOperation(DTensorTestBase):
 DistTensorReplicateStrategyRegistrationTestWithLocalTensor = (
     create_local_tensor_test_class(
         DistTensorReplicateStrategyRegistrationTest,
+        base_class=LocalDTensorContinuousTestBase,
     )
 )
 
@@ -912,6 +972,30 @@ class TestOpSchemaMetaProperties(TestCase):
         self.assertEqual(indices_plc.dim, 0)
         self.assertEqual(input_plc.dim, 1)
 
+    def test_reduction_strategy_ops_are_unary_reductions(self):
+        # The reduction strategies read args_schema[1] as dims, so every op in these
+        # lists must take exactly one input tensor and must not also be registered
+        # as a pointwise op (registration order would pick the winner).
+        from torch.distributed.tensor._ops._math_ops import (
+            LINEAR_REDUCTION_OP_MAP,
+            MEAN_REDUCTION_OPS,
+        )
+
+        def num_input_tensors(op):
+            return sum(
+                not a.is_out and isinstance(a.type, torch.TensorType)
+                for a in op._schema.arguments
+            )
+
+        bad = [
+            str(op)
+            for op in [*LINEAR_REDUCTION_OP_MAP, *MEAN_REDUCTION_OPS]
+            if num_input_tensors(op) != 1 or torch.Tag.pointwise in op.tags
+        ]
+        self.assertFalse(
+            bad, f"reduction strategy on non-unary or pointwise ops: {bad}"
+        )
+
     def test_foreach_max_single_dim_strategy(self):
         from torch.distributed.tensor._ops._math_ops import (
             linear_reduction_single_dim_strategy,
@@ -925,12 +1009,77 @@ class TestOpSchemaMetaProperties(TestCase):
             torch.ops.aten._foreach_max.default, (input_meta,), {}
         )
 
-        self.assertEqual(len(strategies), 3)
+        # No P(max) -> P(max) pass-through: NCCL's all_reduce MAX ignores NaN,
+        # so a NaN in one rank's local values would hide its other values.
+        self.assertEqual(len(strategies), 2)
         self.assertEqual(strategies[0][0], Partial("max"))
         self.assertEqual(strategies[0][1].dim, 0)
         self.assertEqual(strategies[1][0], Partial("max"))
         self.assertEqual(strategies[1][1].dim, 1)
-        self.assertEqual(strategies[2], [Partial("max"), Partial("max")])
+
+    def test_empty_dim_single_dim_strategy(self):
+        from torch.distributed.tensor._ops._math_ops import (
+            bool_reduction_single_dim_strategy,
+            linear_reduction_single_dim_strategy,
+            std_var_single_dim_strategy,
+        )
+        from torch.distributed.tensor._ops.single_dim_strategy import (
+            _ShardingPlaceholder,
+        )
+
+        def normalize(strategies):
+            return [
+                [p.dim if isinstance(p, _ShardingPlaceholder) else p for p in s]
+                for s in strategies
+            ]
+
+        meta = TensorMeta(shape=torch.Size([8, 4]), stride=(4, 1), dtype=torch.float32)
+        bool_meta = TensorMeta(
+            shape=torch.Size([8, 4]), stride=(4, 1), dtype=torch.bool
+        )
+        # ATen and prims.sum/var read dim=[] as every dim; any/all keep every dim.
+        cases = [
+            (
+                linear_reduction_single_dim_strategy,
+                torch.ops.aten.sum.dim_IntList,
+                (meta, []),
+                [[Partial("sum"), 0], [Partial("sum"), 1], [Partial("sum")] * 2],
+            ),
+            (
+                linear_reduction_single_dim_strategy,
+                torch.ops.prims.sum.default,
+                (meta, []),
+                [[Partial("sum"), 0], [Partial("sum"), 1], [Partial("sum")] * 2],
+            ),
+            (
+                linear_reduction_single_dim_strategy,
+                torch.ops.prims.prod.default,
+                (meta, []),
+                [[0, 0], [1, 1], [Partial("product")] * 2],
+            ),
+            (
+                std_var_single_dim_strategy,
+                torch.ops.aten.var.correction,
+                (meta, []),
+                [],
+            ),
+            (
+                std_var_single_dim_strategy,
+                torch.ops.prims.var.default,
+                (meta, [], 1.0),
+                [],
+            ),
+            (
+                bool_reduction_single_dim_strategy,
+                torch.ops.aten.any.dims,
+                (bool_meta, []),
+                [[0, 0], [1, 1]],
+            ),
+        ]
+        for strategy_fn, op, args, expected in cases:
+            self.assertEqual(
+                normalize(strategy_fn(op, args, {})), expected, msg=str(op)
+            )
 
     def test_var_mean_single_dim_strategy(self):
         from torch.distributed.tensor._ops._math_ops import std_var_single_dim_strategy
@@ -1527,6 +1676,41 @@ class TestOpSchemaMetaProperties(TestCase):
         )
         shard_dims = {s[0].dim for s in strategies if hasattr(s[0], "dim")}
         self.assertNotIn(1, shard_dims, "Should not shard on padded dim")
+
+    def test_fft_single_dim_strategy_partials(self):
+        """The DFT is linear, so only Partial("sum"/"avg") pass through FFTs.
+
+        roll and flip, which share the same helpers, only move elements and
+        keep all four reductions.
+        """
+        from torch.distributed.tensor._ops._tensor_ops import (
+            fft_single_dim_strategy,
+            flip_single_dim_strategy,
+            roll_single_dim_strategy,
+        )
+
+        aten = torch.ops.aten
+        shape, stride = torch.Size([8, 4]), (4, 1)
+        real = TensorMeta(shape, stride, torch.float32)
+        cplx = TensorMeta(shape, stride, torch.complex64)
+
+        def partial_rows(strategies):
+            return {tuple(s) for s in strategies if isinstance(s[0], Partial)}
+
+        linear = {(Partial(r), Partial(r)) for r in ("sum", "avg")}
+        for op, args in [
+            (aten._fft_r2c.default, (real, [1], 0, True)),
+            (aten._fft_c2c.default, (cplx, [1], 0, True)),
+            (aten._fft_c2r.default, (cplx, [1], 0, 6)),
+        ]:
+            strategies = fft_single_dim_strategy(op, args, {})
+            self.assertEqual(partial_rows(strategies), linear)
+
+        every = {(Partial(r), Partial(r)) for r in ("sum", "avg", "max", "min")}
+        roll = roll_single_dim_strategy(aten.roll.default, (real, [1], [1]), {})
+        flip = flip_single_dim_strategy(aten.flip.default, (real, [1]), {})
+        self.assertEqual(partial_rows(roll), every)
+        self.assertEqual(partial_rows(flip), every)
 
 
 class TestOpSpecMesh(TestCase):

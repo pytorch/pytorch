@@ -1,22 +1,33 @@
 # Owner(s): ["oncall: cpu inductor"]
+import re
 import sys
 import unittest
 from typing import NamedTuple
+from unittest import mock
 
 import torch
 from torch._inductor import config
 from torch._inductor.test_case import TestCase as InductorTestCase
+from torch._inductor.utils import fresh_cache, run_and_get_cpp_code
+from torch.testing import FileCheck
 from torch.testing._internal.common_device_type import (
     get_desired_device_type_test_bases,
 )
 from torch.testing._internal.common_utils import (
+    HardwareClassification,
+    instantiate_parametrized_tests,
     IS_MACOS,
     IS_WINDOWS,
+    parametrize,
     slowTest,
     TEST_MKL,
     TEST_WITH_ROCM,
 )
-from torch.testing._internal.inductor_utils import has_cpp_wrapper_for_device, HAS_CPU
+from torch.testing._internal.inductor_utils import (
+    has_cpp_wrapper_for_device,
+    HAS_CPU,
+    TRITON_HAS_CPU,
+)
 
 
 try:
@@ -28,12 +39,16 @@ try:
             test_torchinductor,
             test_torchinductor_dynamic_shapes,
         )
+        from .test_aot_inductor_utils import AOTIRunnerUtil
     except ImportError:
         import test_cpu_repro  # @manual=fbcode//caffe2/test/inductor:test_cpu_repro-library
         import test_cpu_select_algorithm  # @manual=fbcode//caffe2/test/inductor:cpu_select_algorithm_cpu-library
         import test_mkldnn_pattern_matcher  # @manual
         import test_torchinductor  # @manual=fbcode//caffe2/test/inductor:test_inductor-library
         import test_torchinductor_dynamic_shapes  # @manual=fbcode//caffe2/test/inductor:test_inductor-library_dynamic_shapes
+        from test_aot_inductor_utils import (
+            AOTIRunnerUtil,  # @manual=fbcode//caffe2/test/inductor:aot_inductor_utils-library
+        )
 except unittest.SkipTest:
     if __name__ == "__main__":
         sys.exit(0)
@@ -41,6 +56,8 @@ except unittest.SkipTest:
 
 
 _desired_test_bases = get_desired_device_type_test_bases()
+# Unlike inductor_utils.RUN_CPU, this ignores PYTORCH_TEST_INDUCTOR_RUN_CPU to
+# keep this suite's cost out of the nogpu_NO_AVX2 CI job.
 RUN_CPU = (
     HAS_CPU
     and any(getattr(x, "device_type", "") == "cpu" for x in _desired_test_bases)
@@ -54,10 +71,191 @@ class CppWrapperTemplate:
 
 
 class TestCppWrapper(InductorTestCase):
+    hw_classification = HardwareClassification.CPU
     device = "cpu"
+
+    @unittest.skipIf(
+        not RUN_CPU or not TRITON_HAS_CPU,
+        "requires CPU cpp_wrapper and the Triton CPU backend",
+    )
+    @config.patch(
+        {
+            "cpu_backend": "cpp",
+            "compile_threads": 1,
+            "triton.autotune_at_compile_time": True,
+            "aot_inductor.compile_wrapper_opt_level": "O0",
+        }
+    )
+    @parametrize("num_cpu_threads", (None, 0, 2, 4))
+    def test_user_defined_triton_cpu_launcher_threads(self, num_cpu_threads):
+        import triton
+        import triton.language as tl
+        from triton.backends.cpu import driver as cpu_driver
+
+        @triton.jit
+        def add_with_thread_witness(
+            x_ptr, out_ptr, witness_ptr, N: tl.constexpr, BLOCK: tl.constexpr
+        ):
+            index = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+            x = tl.load(x_ptr + index, index < N, other=0)
+            tl.store(out_ptr + index, x + 1, index < N)
+            if tl.program_id(0) == 0:
+                tl.store(witness_ptr, 0)
+
+        launch_options = (
+            {} if num_cpu_threads is None else {"num_cpu_threads": num_cpu_threads}
+        )
+        expected_threads = 1 if num_cpu_threads in (None, 0) else num_cpu_threads
+
+        class Model(torch.nn.Module):
+            def forward(self, x):
+                output = torch.empty_like(x)
+                witness = torch.zeros(1, dtype=torch.int32, device=x.device)
+                torch.library.wrap_triton(add_with_thread_witness)[(4,)](
+                    x,
+                    output,
+                    witness,
+                    x.numel(),
+                    16,
+                    **launch_options,
+                )
+                return output, witness
+
+        make_launcher = cpu_driver.make_launcher
+        recorded_launchers = []
+
+        def recording_launcher(constants, signature, ids):
+            self.assertEqual(signature[2], "*i32")
+            source = make_launcher(constants, signature, ids)
+            start = source.index('extern "C" void run_from_nativert(')
+            end = source.rindex("}")
+            self.assertGreater(end, start)
+            self.assertEqual(source[end + 1 :].strip(), "")
+            recorded_launchers.append(source)
+            # Observe the generated caller after the real kernel has completed.
+            return (
+                source[:end]
+                + "  static_cast<int32_t*>(args[2])[0] = num_cpu_threads;\n"
+                + source[end:]
+            )
+
+        previous_driver = triton.runtime.driver.active
+        previous_threads = torch.get_num_threads()
+        triton.runtime.driver.set_active(cpu_driver.CPUDriver())
+        torch.set_num_threads(2)
+        try:
+            inputs = (torch.arange(64, dtype=torch.float32),)
+            with (
+                fresh_cache(),
+                mock.patch.object(cpu_driver, "make_launcher", recording_launcher),
+            ):
+                package = AOTIRunnerUtil.compile(Model(), inputs)
+                compiled = AOTIRunnerUtil.load_package(package)
+                output, witness = compiled(*inputs)
+                self.assertEqual(output, inputs[0] + 1)
+                self.assertEqual(witness.item(), expected_threads)
+                self.assertTrue(recorded_launchers)
+        finally:
+            torch.set_num_threads(previous_threads)
+            triton.runtime.driver.set_active(previous_driver)
+
+    def _check_freed_before_next_call(self, code, calls):
+        # calls: (a line of each call that names its unused outputs, those
+        # names), in code order. Each unused output must be reset before the
+        # next call, not at the end of the wrapper.
+        self.assertTrue(calls)
+        for i, (line, names) in enumerate(calls):
+            check = FileCheck().check(line)
+            for name in names:
+                check = check.check(f"{name}.reset();")
+            if i + 1 < len(calls):
+                check = check.check(calls[i + 1][0])
+            check.run(code)
+
+    @unittest.skipIf(not RUN_CPU, "requires the CPU cpp_wrapper backend")
+    @config.patch(cpp_wrapper=True)
+    def test_unused_fallback_outputs_freed(self):
+        # Each layer uses only the first output of two multi-output fallbacks:
+        # SDPA through the C shim and a custom op through the dispatcher.
+        n_layers = 3
+
+        class Model(torch.nn.Module):
+            def forward(self, x):
+                for _ in range(n_layers):
+                    sdpa = torch.ops.aten._scaled_dot_product_flash_attention_for_cpu
+                    x = x + sdpa(x, x, x)[0]
+                    x = torch.ops.cpp_wrapper_unused_outputs.two(x)[0]
+                return x
+
+        with torch.library._scoped_library(
+            "cpp_wrapper_unused_outputs", "FRAGMENT"
+        ) as lib:
+            lib.define("two(Tensor x) -> (Tensor, Tensor)")
+            lib.impl("two", lambda x: (x.sin(), x.cos()), "CompositeExplicitAutograd")
+            torch.library.register_fake(
+                "cpp_wrapper_unused_outputs::two",
+                lambda x: (torch.empty_like(x), torch.empty_like(x)),
+                lib=lib,
+            )
+
+            x = torch.randn(2, 4, 64, 16)
+            with torch.no_grad():
+                actual, code = run_and_get_cpp_code(torch.compile(Model()), x)
+                self.assertEqual(actual, Model()(x))
+
+        second_output = r"(\w+) = torch::stable::detail::to<AtenTensorHandle>\(dispatch_vars\[1\]\);"
+        calls = []
+        in_custom_op = False
+        for line in code.splitlines():
+            if "_scaled_dot_product_flash_attention_for_cpu(" in line:
+                # The unused logsumexp is the last output.
+                calls.append((line, re.findall(r"&(\w+)_handle", line)[-1:]))
+            elif 'aoti_torch_call_dispatcher("cpp_wrapper_unused_outputs::two"' in line:
+                in_custom_op = True
+            elif in_custom_op and (m := re.search(second_output, line)):
+                calls.append((line, [m.group(1)]))
+                in_custom_op = False
+        self.assertEqual(len(calls), 2 * n_layers)
+        self._check_freed_before_next_call(code, calls)
+
+    @unittest.skipIf(not RUN_CPU, "requires the CPU cpp_wrapper backend")
+    @unittest.skipIf(
+        not torch.backends.mkldnn.is_available() or IS_WINDOWS,
+        "requires mkldnn, not on Windows",
+    )
+    @torch._dynamo.config.patch(allow_rnn=True)
+    @config.patch(cpp_wrapper=True, freezing=True)
+    def test_unused_mkldnn_rnn_outputs_freed(self):
+        # Each mkldnn_rnn_layer call also returns hy, cy and a dummy workspace,
+        # which are unused when only the LSTM output is returned.
+        class Model(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.lstm = torch.nn.LSTM(16, 32, num_layers=2)
+
+            def forward(self, x):
+                return self.lstm(x)[0]
+
+        model = Model().eval()
+        x = torch.randn(5, 3, 16)
+        with torch.no_grad():
+            actual, code = run_and_get_cpp_code(torch.compile(model), x)
+            self.assertEqual(actual, model(x))
+
+        calls = [
+            (line, re.findall(r"&(\w+)_handle", line)[1:])
+            for line in code.splitlines()
+            if "mkldnn_rnn_layer(" in line
+        ]
+        self.assertEqual([len(names) for _, names in calls], [3, 3])
+        self._check_freed_before_next_call(code, calls)
+
+
+instantiate_parametrized_tests(TestCppWrapper)
 
 
 class DynamicShapesCppWrapperCpuTests(InductorTestCase):
+    hw_classification = HardwareClassification.CPU
     device = "cpu"
 
 

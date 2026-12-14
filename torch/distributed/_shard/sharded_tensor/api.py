@@ -684,10 +684,19 @@ class ShardedTensor(ShardedTensorBase):
         copy_tensor = kwargs.get("copy", False)
         non_blocking = kwargs.get("non_blocking", False)
         memory_format = kwargs.get("memory_format", torch.preserve_format)
+        rounding = kwargs.get("round")
         process_group = kwargs.get("process_group")
+
+        if rounding is not None:
+            # Validate the dtype and mode on every rank, including those without
+            # local shards (devices are not validated here).
+            torch.empty(0, dtype=current_dtype, device="meta").to(
+                dtype_to, round=rounding
+            )
 
         if (
             not copy_tensor
+            and rounding is None
             and dtype_to == current_dtype
             and device_to == current_device
         ):
@@ -704,6 +713,7 @@ class ShardedTensor(ShardedTensorBase):
                 non_blocking=non_blocking,
                 copy=copy_tensor,
                 memory_format=memory_format,
+                round=rounding,
             )
             metadata = copy.deepcopy(shard.metadata)
             if metadata.placement is not None:
@@ -865,7 +875,7 @@ class ShardedTensor(ShardedTensorBase):
         Examples:
             >>> # xdoctest: +SKIP
             >>> # All tensors below are of torch.int64 type.
-            >>> # We have 2 process groups, 2 ranks.
+            >>> # We have 2 ranks.
             >>> tensor = torch.arange(2, dtype=torch.int64) + 1 + 2 * rank
             >>> local_tensor = torch.unsqueeze(torch.cat([tensor, tensor + 2]))
             >>> local_tensor
@@ -1104,7 +1114,7 @@ class ShardedTensor(ShardedTensorBase):
 
         Examples:
             >>> # xdoctest: +SKIP
-            >>> # We have 2 process groups, 2 ranks.
+            >>> # We have 2 ranks.
             >>> tensor = torch.arange(4, dtype=torch.int64) + 1 + 2 * rank
             >>> tensor = torch.stack([tensor, tensor])
             >>> tensor

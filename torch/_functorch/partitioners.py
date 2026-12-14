@@ -30,6 +30,7 @@ from torch._functorch._activation_checkpointing.ac_logging_utils import (
 )
 from torch._functorch._aot_autograd.streams import _SYNC_OPS
 from torch._functorch._aot_autograd.utils import is_with_effects
+from torch._higher_order_ops.user_kernel_hop import is_user_kernel_functional_hop
 from torch._inductor import config as inductor_config
 from torch._inductor.custom_graph_pass import (
     CustomKnapsackSolver,
@@ -42,9 +43,9 @@ from torch._inductor.fx_passes.control_dependencies import (
 from torch._library.fake_class_registry import FakeScriptObject
 from torch._library.opaque_object import is_opaque_value
 from torch._library.utils import is_builtin
-from torch._logging import LazyString, trace_structured
+from torch._logging import LazyString, trace_structured, warning_once
 from torch._logging._internal import trace_log
-from torch._subclasses.fake_tensor import extract_tensor_metadata
+from torch._subclasses.fake_tensor import extract_tensor_metadata, is_fake_tensor
 from torch._subclasses.meta_utils import is_sparse_any
 from torch.fx.experimental._backward_state import BackwardState
 from torch.fx.experimental.proxy_tensor import is_sym_node, py_sym_types
@@ -73,10 +74,15 @@ from ._activation_checkpointing.knapsack import (
     ilp_knapsack,
 )
 from ._activation_checkpointing.knapsack_evaluator import KnapsackEvaluator
+from ._activation_checkpointing.min_cut import minimum_cut
 from ._aot_autograd.descriptors import (
+    AOTInput,
     AOTOutput,
+    InputMutationAOTOutput,
     SavedForBackwardsAOTOutput,
     SavedForBackwardsNoVcCheckAOTOutput,
+    SubclassGetAttrAOTInput,
+    SubclassGetAttrAOTOutput,
 )
 from ._aot_autograd.functional_utils import _is_functional_graph
 from ._aot_autograd.graph_compile import is_opaque_node
@@ -174,7 +180,7 @@ class MinCutOptions:
 
 
 def must_recompute(node: fx.Node) -> bool:
-    return node.meta.get("recompute", None) in [
+    return node.op != "placeholder" and node.meta.get("recompute", None) in [
         CheckpointPolicy.MUST_RECOMPUTE,
         CheckpointPolicy.PREFER_RECOMPUTE,
     ]
@@ -708,7 +714,7 @@ def _extract_graph_with_inputs_outputs(
 def is_non_builtin_to_include(node: fx.Node) -> bool:
     return config.is_non_builtin_to_include and (
         (isinstance(node.target, torch._ops.OpOverload) and not is_builtin(node.target))
-        or node.target == torch.ops.higher_order.triton_kernel_wrapper_functional
+        or is_user_kernel_functional_hop(node.target)
     )
 
 
@@ -1373,11 +1379,11 @@ def _extract_fwd_bwd_modules(
     # Stamp is_static_input on primal placeholders for the backward
     # compiler; see Note: [static_input_idxs semantics] in
     # torch/_inductor/compile_fx.py. This must happen here, while primals
-    # are still 1:1 with flat forward inputs, because staticness is tracked
-    # positionally (static_lifetime_input_nodes derives from
-    # fw_metadata.static_input_indices) and the backward graph's input
-    # ordering destroys that correspondence. The meta dict is shared by
-    # reference with the extracted fwd/bwd placeholder nodes
+    # are still in joint-graph input order, because staticness is tracked
+    # positionally: static_lifetime_input_indices are positions among the
+    # joint graph's primal placeholders, effect tokens included, and the
+    # backward graph's input ordering destroys that correspondence. The meta
+    # dict is shared by reference with the extracted fwd/bwd placeholder nodes
     # (_extract_graph_with_inputs_outputs), so the stamp is visible on
     # bw_module's placeholders regardless of how saving reorders them.
     #
@@ -1685,6 +1691,8 @@ def default_partition(
 
     force_save_effectful_ops(joint_module)
     force_save_bw_mutation_src(joint_module)
+    if not config.unsafe_allow_recompute_of_mutated_input_reads:
+        force_save_fw_mutated_input_readers(joint_module)
 
     if static_lifetime_input_indices is None:
         static_lifetime_input_indices = []
@@ -1699,15 +1707,7 @@ def default_partition(
     distributed_enabled = torch.distributed.is_available()
 
     def is_tensor(node: fx.Node) -> bool:
-        return "tensor_meta" in node.meta or isinstance(
-            node.meta.get("val"), torch._subclasses.FakeTensor
-        )
-
-    def is_multi_output(node: fx.Node) -> bool:
-        return (
-            all(user.target == operator.getitem for user in node.users)
-            and len(node.users) > 0
-        )
+        return "tensor_meta" in node.meta or is_fake_tensor(node.meta.get("val"))
 
     def is_impure(node: fx.Node) -> bool:
         # wait tensor is an "impure" op according to DCE's definition of impure
@@ -1756,7 +1756,7 @@ def default_partition(
             # save_for_backward on tensors and stashes symints in autograd .ctx
             saved_sym_nodes.append(node)
             continue
-        if is_multi_output(node):
+        if _is_tuple_producer(node):
             # Must be ordered before MUST_SAVE tags to avoid saving tuples marked MUST_SAVE.
             continue
         if node.meta.get("recompute") == CheckpointPolicy.MUST_SAVE:
@@ -2164,12 +2164,12 @@ def functionalize_rng_ops(
         if not isinstance(candidates, tuple):
             candidates = (candidates,)
 
-        for candidate in candidates:
-            if isinstance(candidate, torch.Tensor):
-                if supports_graphsafe_rng(candidate.device):
-                    return candidate.device
+        tensor_devices = [c.device for c in candidates if isinstance(c, torch.Tensor)]
+        for device in tensor_devices:
+            if supports_graphsafe_rng(device):
+                return device
 
-        return torch.device("cpu")
+        return tensor_devices[0] if tensor_devices else torch.device("cpu")
 
     def get_sample_rng_state(device: torch.device | None) -> torch.Tensor:
         from torch._guards import detect_fake_mode
@@ -2177,10 +2177,15 @@ def functionalize_rng_ops(
         fake_mode = detect_fake_mode()
         if fake_mode is None:
             raise AssertionError("fake_mode must not be None")
+        # Sample the RNG state of the op's own device, as run_and_save_rng_state
+        # returns it; its size differs per device. The size is fixed, so keep it
+        # static: a symbolic size could alias an input dim.
         with fake_mode:
-            if device is not None and supports_graphsafe_rng(device):
-                return fake_mode.from_tensor(get_device_rng_state(device))
-            return fake_mode.from_tensor(torch.get_rng_state())
+            if device is None:
+                rng_state = torch.get_rng_state()
+            else:
+                rng_state = get_device_rng_state(device)
+            return fake_mode.from_tensor(rng_state, static_shapes=True)
 
     # Step 1 - Construct a mapping of rng node between the fwd and its counterpart in bwd.
     joint_graph_rng_ops = get_rng_ops(joint_module)
@@ -2220,8 +2225,8 @@ def functionalize_rng_ops(
     devices = OrderedSet(
         get_device(node_pair["fwd"]) for node_pair in recomputable_rng_ops_map.values()
     )
-    # pyrefly: ignore [unbound-name]
-    devices.discard(torch.device("cpu"))
+    # Devices without graphsafe RNG, cpu included, don't count towards the check below.
+    devices = OrderedSet(d for d in devices if d is None or supports_graphsafe_rng(d))
     # multiple graphsafe devices won't work with cudagraphs anyway,
     # fallback to non graphsafe rng checkpointing
     multi_graphsafe_devices = len(devices) > 1
@@ -2339,6 +2344,26 @@ def functionalize_rng_ops(
     return fw_module, bw_module
 
 
+def _is_tuple_producer(node: fx.Node) -> bool:
+    return bool(node.users) and next(iter(node.users)).target is operator.getitem
+
+
+def _tensor_results(node: fx.Node) -> list[fx.Node]:
+    # A tuple-producing op cannot be saved itself, so return it with every getitem
+    # below it: min-cut never bans a getitem, and nested outputs such as Tensor[]
+    # add levels that checkpoint tags individually.
+    if not _is_tuple_producer(node):
+        return [node]
+    getitems = [user for user in node.users if user.target is operator.getitem]
+    return [node, *(r for getitem in getitems for r in _tensor_results(getitem))]
+
+
+def _leaf_results(node: fx.Node) -> list[fx.Node]:
+    # The results of node that can be saved: the getitem leaves that hold tensors.
+    leaves = [n for n in _tensor_results(node) if not _is_tuple_producer(n)]
+    return [n for n in leaves if not isinstance(n.meta.get("val"), (tuple, list))]
+
+
 def force_save_collectives(joint_module: fx.GraphModule) -> None:
     """
     By default, the partitioner is not allowed to recompute collectives
@@ -2346,22 +2371,14 @@ def force_save_collectives(joint_module: fx.GraphModule) -> None:
     See Note [Recomputing collectives in the partitioner]
     """
 
-    def mark_leaf_tensor_outputs(node: fx.Node) -> None:
-        getitem_users = [user for user in node.users if user.target is operator.getitem]
-        if getitem_users:
-            for user in getitem_users:
-                mark_leaf_tensor_outputs(user)
-            return
-        if not isinstance(node.meta.get("val"), (tuple, list)):
-            node.meta["recompute"] = CheckpointPolicy.MUST_SAVE
-
     for node in joint_module.graph.nodes:
         if (
             isinstance(node.target, torch._ops.OpOverload)
             and node.target.namespace == "_c10d_functional"
             and not must_recompute(node)
         ):
-            mark_leaf_tensor_outputs(node)
+            for leaf in _leaf_results(node):
+                leaf.meta["recompute"] = CheckpointPolicy.MUST_SAVE
 
 
 def force_save_effectful_ops(joint_module: fx.GraphModule) -> None:
@@ -2376,22 +2393,23 @@ def force_save_effectful_ops(joint_module: fx.GraphModule) -> None:
     The with_effects node returns a tuple (token, result). We recursively find all
     leaf outputs extracted via getitem and mark them as MUST_SAVE. Since these are
     saved, the with_effects op doesn't need to be recomputed in backward.
+
+    AOTAutograd cannot rematerialize a forward effect because the backward token
+    chain is established before partitioning. Reject an explicit MUST_RECOMPUTE
+    policy instead of emitting an invalid saved-token calling convention.
     """
 
-    def mark_getitem_outputs(node: fx.Node) -> None:
-        for user in node.users:
-            if user.target is operator.getitem:
-                mark_getitem_outputs(user)
-                if not isinstance(user.meta.get("val"), (tuple, list)):
-                    user.meta["recompute"] = CheckpointPolicy.MUST_SAVE
-
     for node in joint_module.graph.nodes:
-        if (
-            is_with_effects(node)
-            and not must_recompute(node)
-            and not _has_tag_is_backward(node)
-        ):
-            mark_getitem_outputs(node)
+        if not is_with_effects(node) or _has_tag_is_backward(node):
+            continue
+        if node.meta.get("recompute") == CheckpointPolicy.MUST_RECOMPUTE:
+            raise RuntimeError(
+                "AOTAutograd does not support MUST_RECOMPUTE for effectful "
+                "operations because forward effects cannot join the backward "
+                "effect-token chain."
+            )
+        for leaf in _leaf_results(node):
+            leaf.meta["recompute"] = CheckpointPolicy.MUST_SAVE
 
 
 def force_save_bw_mutation_src(joint_module: fx.GraphModule) -> None:
@@ -2417,6 +2435,179 @@ def force_save_bw_mutation_src(joint_module: fx.GraphModule) -> None:
             break
 
 
+# Ops whose only tensor argument is read for its metadata, not its values.
+_METADATA_ONLY_OPS = OrderedSet(
+    [
+        aten.empty_like.default,
+        aten.zeros_like.default,
+        aten.ones_like.default,
+        aten.full_like.default,
+        aten.new_empty.default,
+        aten.new_empty_strided.default,
+        aten.new_zeros.default,
+        aten.new_ones.default,
+        aten.new_full.default,
+        aten.sym_size.int,
+        aten.sym_stride.int,
+        aten.sym_numel.default,
+        aten.sym_storage_offset.default,
+    ]
+)
+
+
+def _mutated_input_desc(desc: AOTOutput | None) -> AOTInput | None:
+    match desc:
+        case InputMutationAOTOutput(mutated_input=inp):
+            return inp
+        case SubclassGetAttrAOTOutput(base=base, attr=attr):
+            inp = _mutated_input_desc(base)
+            return None if inp is None else SubclassGetAttrAOTInput(inp, attr)
+    return None
+
+
+def force_save_fw_mutated_input_readers(joint_module: fx.GraphModule) -> None:
+    # Recomputing a read of an input the forward mutates is not equivalent to
+    # saving that read. Example, where x requires grad and buf does not:
+    #
+    #   def f(x, buf):
+    #       y = (x * (buf.view(-1) * 2)).sum()
+    #       buf.add_(1)
+    #       return y
+    #
+    # Simplified joint graph after functionalization:
+    #
+    #   x, buf, tangent = placeholders
+    #   view = aten.view(buf, [-1])
+    #   scale = aten.mul(view, 2)
+    #   loss = aten.sum(aten.mul(x, scale))
+    #   updated_buf = aten.add(buf, 1)
+    #   grad_x = aten.mul(aten.expand(tangent, x.shape), scale)
+    #   aten.copy_(buf, updated_buf)  # forward mutation kept in the graph
+    #   return loss, grad_x
+    #
+    # An incorrect partition saves buf and recomputes scale:
+    #
+    #   forward(x, buf):
+    #       scale = aten.mul(aten.view(buf, [-1]), 2)
+    #       loss = aten.sum(aten.mul(x, scale))
+    #       aten.copy_(buf, aten.add(buf, 1))
+    #       return loss, buf
+    #
+    #   backward(saved_buf, tangent):
+    #       scale = aten.mul(aten.view(saved_buf, [-1]), 2)
+    #       return aten.mul(aten.expand(tangent, scale.shape), scale)
+    #
+    # saved_buf aliases the updated buffer, so recomputation reads buf_old + 1.
+    # With tangent = 1, this computes 2 * (buf_old + 1) instead of 2 * buf_old
+    # (or raises a saved-tensor version-counter error).
+    #
+    # Starting from buf, this pass follows view because it shares buf's storage.
+    # Saving view would have the same aliasing problem. scale has independent
+    # storage, so we mark it MUST_SAVE and stop walking that path.
+    #
+    # A correct partition saves scale:
+    #
+    #   forward(x, buf):
+    #       scale = aten.mul(aten.view(buf, [-1]), 2)
+    #       loss = aten.sum(aten.mul(x, scale))
+    #       aten.copy_(buf, aten.add(buf, 1))
+    #       return loss, scale
+    #
+    #   backward(saved_scale, tangent):
+    #       return aten.mul(aten.expand(tangent, saved_scale.shape), saved_scale)
+    #
+    # saved_scale still contains 2 * buf_old after the mutation. Backward no
+    # longer needs buf or any view of it. At budget zero, scale is explicitly
+    # included in the saved-value candidates to preserve this behavior.
+    #
+    # updated_buf is also a materializing read and gets marked MUST_SAVE, but
+    # backward does not need it, so it does not become a saved activation.
+    #
+    # If the mutation is replayed outside the graph, forward returns updated_buf
+    # for the runtime wrapper to copy into buf. The same protection is needed:
+    # the copy still happens before backward.
+    #
+    # Mutations applied by the runtime epilogue (including metadata-only ones)
+    # are forward outputs described by InputMutationAOTOutput; mutations kept in
+    # the graph are trailing write-backs (copy_, set_, resize_storage_bytes_) tagged
+    # must_be_in_forward, with the mutated input as args[0].
+    placeholders = joint_module.graph.find_nodes(op="placeholder")
+    by_desc = {p.meta["desc"]: p for p in placeholders if "desc" in p.meta}
+    output = joint_module.graph.output_node()
+    runtime = [
+        p
+        for d in output.meta.get("desc", [])
+        if (p := by_desc.get(_mutated_input_desc(d))) is not None
+    ]
+    in_graph = [
+        inp
+        for n in joint_module.graph.nodes
+        if _has_tag_must_be_in_forward(n) and isinstance(inp := n.args[0], fx.Node)
+    ]
+    mutated_inputs = OrderedSet((*runtime, *in_graph))
+    if not mutated_inputs:
+        return
+
+    # Saving a view of a mutated input does not snapshot it. Walk through aliasing
+    # ops and pin the first forward reads of its data. Aliasing is decided by
+    # storage, not op schema, since the getitems of split/chunk/unbind have none.
+    from torch._inductor.fx_utils import get_node_storage
+
+    tainted_storages = OrderedSet(
+        st for st in map(get_node_storage, mutated_inputs) if st is not None
+    )
+
+    def _aliases_mutated_input(node: fx.Node) -> bool:
+        # Via the tensor results, so a tuple-producing view op like split is seen
+        # as aliasing even though its own meta holds a list rather than a tensor.
+        return any(
+            st in tainted_storages
+            for st in map(get_node_storage, _tensor_results(node))
+        )
+
+    tainted = OrderedSet(mutated_inputs)
+    stack = list(mutated_inputs)
+    honored: list[fx.Node] = []
+    while stack:
+        for user in stack.pop().users:
+            if (
+                user.op != "call_function"
+                or user.target in _METADATA_ONLY_OPS
+                or _has_tag_is_backward(user)
+                or _has_tag_must_be_in_backward(user)
+                or _has_tag_must_be_in_forward(user)
+            ):
+                continue
+            if _aliases_mutated_input(user):
+                if user not in tainted:
+                    tainted.add(user)
+                    stack.append(user)
+            else:
+                results = _tensor_results(user)
+                if any(
+                    n.meta.get("recompute") == CheckpointPolicy.MUST_RECOMPUTE
+                    for n in results
+                ):
+                    honored.append(user)
+                    continue
+                for pinned in results:
+                    pinned.meta["recompute"] = CheckpointPolicy.MUST_SAVE
+                    pinned.meta["reads_fw_mutated_input"] = True
+    if honored:
+        warning_once(
+            log,
+            "Honoring MUST_RECOMPUTE on reads of inputs the forward mutates; the "
+            "recompute sees the post-mutation value, so gradients may be wrong. "
+            "To use the pre-mutation value, do not mark these ops MUST_RECOMPUTE, "
+            "or clone the input before mutating it. Set "
+            "TORCH_LOGS=+torch._functorch.partitioners to see the nodes.",
+        )
+        log.debug(
+            "MUST_RECOMPUTE reads of forward-mutated inputs: %s",
+            [n.name for n in honored],
+        )
+
+
 def is_getitem_of_multi_output(node: fx.Node) -> bool:
     if node.target != operator.getitem:
         return False
@@ -2433,9 +2624,27 @@ def cleanup_recompute_tags(
     If there are two consecutive checkpointed blocks with no operator in
     between, we would still want to stash the tensor at the boundary of
     checkpointed blocks. The following pass makes the last output node
-    non-recomputable to allow for that.
+    non-recomputable to allow for that. It also saves the results of DTensor
+    random ops, which can't be replayed.
     """
     for node in joint_module.graph.nodes:
+        if node.target is torch._prims.rng_prims.run_dtensor_rng_op:
+            # A DTensor random op draws from the generator's current state, so
+            # rerunning it in the backward would draw different values, and
+            # functionalize_rng_ops doesn't wrap it (it has no
+            # nondeterministic_seeded tag). Save its results instead.
+            if node.meta.get("recompute") == CheckpointPolicy.MUST_RECOMPUTE:
+                raise RuntimeError(
+                    "Activation checkpointing does not support MUST_RECOMPUTE for "
+                    "a random op on a DTensor: recomputing it would draw a "
+                    "different result. Use PREFER_RECOMPUTE or MUST_SAVE for it."
+                )
+            # Both the op and its getitems: the default partitioner saves through
+            # the getitems (it skips tuple-valued nodes), and min-cut bans
+            # recomputing through the op (it ignores tags on getitems).
+            for n in (node, *node.users):
+                if must_recompute(n) and (n is node or n.target is operator.getitem):
+                    n.meta["recompute"] = CheckpointPolicy.MUST_SAVE
         if must_recompute(node):
             for user in node.users:
                 if (
@@ -2523,8 +2732,8 @@ def solve_min_cut(
                     return True
         return False
 
-    def can_fuse_into_triton_kernel_wrapper_functional(a: fx.Node, b: fx.Node) -> bool:
-        if b.target != torch.ops.higher_order.triton_kernel_wrapper_functional:
+    def can_fuse_into_user_kernel_wrapper_functional(a: fx.Node, b: fx.Node) -> bool:
+        if not is_user_kernel_functional_hop(b.target):
             return False
         mutable_arg_names = b.kwargs["tensors_to_clone"]
         for name in mutable_arg_names:  # pyrefly: ignore [not-iterable]
@@ -2543,14 +2752,12 @@ def solve_min_cut(
             return True
         if can_fuse_into_auto_functionalized(a, b):
             return True
-        if can_fuse_into_triton_kernel_wrapper_functional(a, b):
+        if can_fuse_into_user_kernel_wrapper_functional(a, b):
             return True
-        if (
-            a.target is operator.getitem
-            and a.args[0].target  # pyrefly: ignore [missing-attribute]
-            is torch.ops.higher_order.triton_kernel_wrapper_functional
+        if a.target is operator.getitem and is_user_kernel_functional_hop(
+            a.args[0].target  # pyrefly: ignore [missing-attribute]
         ):
-            # if a is the output of a user triton kernel,
+            # if a is the output of a user kernel,
             # then (by default) we will not be able to fuse b into it
             return False
         return op_types.is_fusible(a) and op_types.is_fusible(b)
@@ -2582,12 +2789,6 @@ def solve_min_cut(
             return None
         if node.target is operator.getitem:
             return None
-        if node.meta.get("recompute", None) == CheckpointPolicy.MUST_SAVE:
-            return "marked MUST_SAVE"
-        if config.recompute_views and op_types.is_view(node):
-            return None
-        if node.target in [aten.lift_fresh_copy.default, aten.lift_fresh.default]:
-            return None
         if isinstance(node.meta.get("val"), torch.device):
             # A device-valued node (e.g. the coor::current_device() node
             # compile_on_one_rank substitutes for a baked device) has no tensor to
@@ -2596,7 +2797,15 @@ def solve_min_cut(
             # leaving min-cut unable to place it at all once a backward op needs it.
             # Recomputing is both free and correct: the op only reads the current
             # accelerator, and doing so on the backward side is what makes the graph
-            # follow each rank's own device.
+            # follow each rank's own device. This precedes the MUST_SAVE check because
+            # selective AC tags the node MUST_SAVE when it is created inside a
+            # checkpointed region, and saving it is just as impossible then.
+            return None
+        if node.meta.get("recompute", None) == CheckpointPolicy.MUST_SAVE:
+            return "marked MUST_SAVE"
+        if config.recompute_views and op_types.is_view(node):
+            return None
+        if node.target in [aten.lift_fresh_copy.default, aten.lift_fresh.default]:
             return None
 
         if min_cut_options.ban_if_not_in_allowlist:
@@ -2659,6 +2868,8 @@ def solve_min_cut(
         cannot_save_reason is None for finite weights, or a string explaining
         why the node cannot be saved for infinite weights.
         """
+        if node.meta.get("aot_runtime_epilogue_input_mutation", False):
+            return math.inf, "input mutation replayed after forward"
         if (
             config.treat_parameters_as_free_to_save
             and node in static_lifetime_input_nodes
@@ -2769,8 +2980,10 @@ def solve_min_cut(
         # If a node can't be recomputed (too expensive or involves randomness),
         # we prevent it from being recomputed by adding an inf edge to the source
         # We only need to ban nodes in the fw pass, as those are the only ones that would be recomputed.
+        # Reads of forward-mutated inputs count even if only the backward uses them.
         ban_reason = should_ban_recomputation(node)
-        if node_info.is_required_fw(node) and ban_reason:
+        fw = node_info.is_required_fw(node) or node.meta.get("reads_fw_mutated_input")
+        if fw and ban_reason:
             ban_recomputation_if_allowed(node, ban_reason)
 
         # Checks if a node is actually a tuple. Can be simplified to just an isinstance check if we always use faketensors.
@@ -2939,7 +3152,7 @@ def solve_min_cut(
                         heapq.heappush(fusible, (node_info.get_fw_order(user), user))
 
     try:
-        cut_value, partition = nx.minimum_cut(nx_graph, "source", "sink")
+        cut_value, partition = minimum_cut(nx_graph, "source", "sink")
     except nx.NetworkXUnbounded as unbounded_exc:
         # Check if structured tracing is enabled (for production job debugging via tlparse)
         structured_tracing_enabled = bool(trace_log.handlers)
@@ -3145,9 +3358,8 @@ def _find_infinite_capacity_path(
             if neighbor in visited:
                 continue
             edge_data = nx_graph[node][neighbor]
-            capacity = edge_data.get("capacity", 0)
-            # Check for infinite capacity (either math.inf or INT_INF)
-            if capacity == math.inf or capacity == INT_INF:
+            capacity = edge_data.get("capacity", math.inf)
+            if capacity == math.inf:
                 reason = edge_data.get("reason", "unknown")
                 new_edge = (node, neighbor, reason)
                 new_path = edge_path + [new_edge]
@@ -3461,6 +3673,8 @@ def estimate_runtime(node: fx.Node) -> float:
             return 1.0
         elif isinstance(x, fx.Node) and isinstance(x.meta["val"], torch.SymBool):
             return True
+        elif isinstance(x, fx.Node) and isinstance(x.meta["val"], torch.device):
+            return x.meta["val"]
         else:
             return x
 
@@ -3519,8 +3733,20 @@ def choose_saved_values_set(
             ban_if_materialized_backward=False,
             ban_if_not_in_allowlist=False,
         )
-    if memory_budget == 0:
-        return node_info.inputs
+    if memory_budget == 0 and not any(
+        node.meta.get("aot_runtime_epilogue_input_mutation", False)
+        for node in node_info.inputs
+    ):
+        # Recompute everything except reads of inputs the forward mutates, which a
+        # recompute would see post-mutation. A read counts even if only the backward
+        # uses it, like BatchNorm's save_mean.
+        return node_info.inputs + [
+            n
+            for n in joint_graph.nodes
+            if n.meta.get("reads_fw_mutated_input")
+            and n not in node_info.tangents_closure
+            and not _is_tuple_producer(n)
+        ]
 
     runtime_optimized_saved_values, _ = solve_min_cut(
         joint_graph,
@@ -4238,6 +4464,8 @@ def min_cut_rematerialization_partition(
 
     force_save_effectful_ops(joint_module)
     force_save_bw_mutation_src(joint_module)
+    if not config.unsafe_allow_recompute_of_mutated_input_reads:
+        force_save_fw_mutated_input_readers(joint_module)
 
     if static_lifetime_input_indices is None:
         static_lifetime_input_indices = []
