@@ -1109,11 +1109,14 @@ class CompiledOptimizerTests(TestCase):
 
     @requires_gpu_and_triton
     @parametrize("optim_cls", [Adam, AdamW])
-    def test_tensor_betas_on_other_device(self, optim_cls):
+    @parametrize("gpu_first", [False, True])
+    def test_tensor_betas_on_other_device(self, optim_cls, gpu_first):
         # A compiled foreach step keeps Tensor betas as tensors, so both have to
         # follow each group of params to its device.
         betas = tuple(torch.tensor(b, device=GPU_TYPE) for b in (0.9, 0.99))
         params = [torch.randn(4, 3), torch.randn(4, 3, device=GPU_TYPE)]
+        if gpu_first:
+            params.reverse()
         params_ref = [p.clone() for p in params]
         for p, p_ref in zip(params, params_ref):
             p.grad = torch.randn_like(p)
@@ -1121,10 +1124,22 @@ class CompiledOptimizerTests(TestCase):
         opt = optim_cls(params, betas=betas, foreach=True)
         opt_ref = optim_cls(params_ref, betas=(0.9, 0.99), foreach=True)
 
-        with torch.set_grad_enabled(False):
-            compile_opt(opt)()
-        opt_ref.step()
-        self.assertEqual(params, params_ref)
+        with torch.no_grad():
+            step = compile_opt(opt)
+            for values in ((0.9, 0.99), (0.5, 0.75)):
+                for beta, value in zip(betas, values):
+                    beta.fill_(value)
+                opt_ref.param_groups[0]["betas"] = values
+                step()
+                opt_ref.step()
+                self.assertEqual(params, params_ref)
+                for p, p_ref in zip(params, params_ref):
+                    self.assertEqual(
+                        opt.state[p]["exp_avg"], opt_ref.state[p_ref]["exp_avg"]
+                    )
+                    self.assertEqual(
+                        opt.state[p]["exp_avg_sq"], opt_ref.state[p_ref]["exp_avg_sq"]
+                    )
 
 
 @skipIfRocm(msg="ROCm may have different numerical behavior")

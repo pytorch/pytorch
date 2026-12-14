@@ -3,6 +3,7 @@ from typing import cast
 
 import torch
 from torch import Tensor
+from torch.utils._foreach_utils import _group_tensors_by_device_and_dtype
 
 from .optimizer import (
     _capturable_doc,
@@ -608,12 +609,6 @@ def _multi_tensor_adam(
         beta1 = _get_value(beta1)
         beta2 = _get_value(beta2)
 
-    grouped_tensors = Optimizer._group_tensors_by_device_and_dtype(
-        [params, grads, exp_avgs, exp_avg_sqs, max_exp_avg_sqs, state_steps]  # type: ignore[list-item]
-    )
-
-    # We only shuffle around the beta when it is a Tensor and on CUDA, otherwise, we prefer
-    # treating it as a scalar.
     beta1_dict: DeviceDict | None = (  # type: ignore[attr-defined]
         {beta1.device: beta1}
         if isinstance(beta1, Tensor) and str(beta1.device) != "cpu"
@@ -623,6 +618,17 @@ def _multi_tensor_adam(
         {beta2.device: beta2}
         if isinstance(beta2, Tensor) and str(beta2.device) != "cpu"
         else None
+    )
+
+    # Optimizer defers grouping to Inductor during compilation, but device
+    # Tensor betas must follow each parameter group before the foreach ops.
+    group_tensors = (
+        _group_tensors_by_device_and_dtype
+        if beta1_dict is not None or beta2_dict is not None
+        else Optimizer._group_tensors_by_device_and_dtype
+    )
+    grouped_tensors = group_tensors(
+        [params, grads, exp_avgs, exp_avg_sqs, max_exp_avg_sqs, state_steps]  # type: ignore[list-item]
     )
 
     for (
@@ -641,11 +647,15 @@ def _multi_tensor_adam(
 
         device = device_params[0].device
         if beta1_dict is not None and device not in beta1_dict:
-            beta1_dict[device] = beta1.to(device=device, non_blocking=True)  # type: ignore[union-attr, attr-defined]
+            beta1_dict[device] = beta1.to(  # type: ignore[union-attr, attr-defined]
+                device=device, non_blocking=device.type != "cpu"
+            )
 
         device_beta1 = beta1_dict[device] if beta1_dict else beta1
         if beta2_dict is not None and device not in beta2_dict:
-            beta2_dict[device] = beta2.to(device=device, non_blocking=True)  # type: ignore[union-attr, attr-defined]
+            beta2_dict[device] = beta2.to(  # type: ignore[union-attr, attr-defined]
+                device=device, non_blocking=device.type != "cpu"
+            )
         device_beta2 = beta2_dict[device] if beta2_dict else beta2
 
         # Handle complex parameters
