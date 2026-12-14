@@ -5,7 +5,6 @@ import pprint
 import re
 import unittest
 import warnings
-from copy import deepcopy
 
 import functorch.experimental.control_flow as control_flow
 import torch
@@ -32,7 +31,6 @@ from torch._higher_order_ops.wrap import wrap
 from torch.testing._internal.common_utils import (
     IS_LINUX,
     munge_exc,
-    parametrize,
     skipIfXpu,
     TEST_WITH_SLOW,
     TEST_WITH_TORCHDYNAMO,
@@ -7610,7 +7608,6 @@ class ActivationCheckpointingTests(torch._dynamo.test_case.TestCase):
                 "Mod.linear": {torch.ops.aten.addmm: 128},
             },
         )
-
 
 
 if __name__ == "__main__":
