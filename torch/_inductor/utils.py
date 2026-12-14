@@ -2320,7 +2320,7 @@ def _is_big_gpu(device: torch.device, min_sms_override: int | None) -> bool:
 @functools.lru_cache
 def get_max_num_sms() -> int:
     if torch.xpu.is_available():
-        return torch.xpu.get_device_properties().gpu_subslice_count
+        return torch.xpu.get_device_properties().xe_core_count
     return torch.cuda.get_device_properties("cuda").multi_processor_count
 
 
@@ -2384,6 +2384,18 @@ def kpack_supported() -> bool:
     (triton/backends/amd/compiler.py), so a kpack > 1 default is a no-op.
     """
     return rocm_gfx_arch() in ("gfx908", "gfx90a", "gfx942")
+
+
+def mfma_supported() -> bool:
+    """Whether the current ROCm arch has MFMA, so matrix_instr_nonkdim matters.
+
+    Enabled on gfx908 (CDNA1), gfx90a (CDNA2), gfx942 (CDNA3) and gfx950 (CDNA4).
+    On archs without MFMA (gfx906, and the WMMA archs gfx11/gfx12 incl. gfx1250)
+    Triton builds the same kernel for nonkdim 0 and 16, so sweeping it only
+    duplicates autotune candidates. A new MFMA arch must be added here to keep its
+    nonkdim=16 candidates.
+    """
+    return rocm_gfx_arch() in ("gfx908", "gfx90a", "gfx942", "gfx950")
 
 
 def get_default_kpack(block_k: int = 16) -> int:
@@ -3335,6 +3347,20 @@ def use_flydsl_gemm_template(layout: Layout) -> bool:
     return True
 
 
+def flydsl_device_properties(device: torch.device) -> DeviceProperties:
+    # An index-less device resolves to 0, as in use_flydsl_gemm_template.
+    index = device.index if device.index is not None else 0
+    return DeviceProperties.create(torch.device(device.type, index))
+
+
+def flydsl_xcc_count(device: torch.device) -> int:
+    """XCCs the FlyDSL gfx950 kernels swizzle tiles across. A compute partition
+    enumerates as its own device with its own XCC count. Without a reported
+    count (torch not built with ROCm 7.0+), assume gfx950's 32 CUs per XCC."""
+    props = flydsl_device_properties(device)
+    return props.xcc_count or max(1, props.multi_processor_count // 32)
+
+
 def use_blackwell_cutedsl_grouped_mm(
     mat_a: Any,
     mat_b: Any,
@@ -3778,6 +3804,7 @@ def use_cpp_gemm_template(
     from .codegen.cpp_micro_gemm import create_micro_gemm
     from .codegen.cpp_utils import get_gemm_template_output_and_compute_dtype
     from .kernel.mm_common import mm_args
+    from .virtualized import V
 
     if not _use_template_for_cpu(layout) or not _use_autotune_backend("CPP"):
         return False
@@ -3826,6 +3853,9 @@ def use_cpp_gemm_template(
         and is_last_dim_stride1(mat1)  # TODO(jgong5): support transposed input
         and isinstance(mat2, ir.StorageBox)
         and (mat2.is_module_buffer() or not require_constant_mat2)
+        # Runtime constant folding computes these at model load; packing one
+        # here would bake in its compile-time value.
+        and mat2.get_name() not in V.graph.folded_constants
     )
 
 
@@ -4743,6 +4773,23 @@ def is_gpu(device: str | None) -> bool:
     return device in GPU_TYPES
 
 
+def triton_fp_fusion_enabled() -> bool:
+    """Whether Triton may contract multiply-adds in Inductor's kernels into FMAs.
+
+    Which multiply-adds Triton contracts can depend on the block size and
+    num_warps, so by default deterministic mode turns it off: otherwise the
+    result depends on the config autotuning picks. Setting
+    ``config.triton.enable_fp_fusion`` explicitly overrides that default.
+    """
+    from torch._inductor import config
+
+    if config.emulate_precision_casts:
+        return False
+    if config.triton.enable_fp_fusion is not None:
+        return config.triton.enable_fp_fusion
+    return not (config.deterministic_mode_enabled() or config.batch_invariant)
+
+
 def is_rocm() -> bool:
     """Check if we're running on ROCm/HIP platform."""
     return torch.version.hip is not None
@@ -4974,6 +5021,42 @@ def run_and_get_cpp_code(
         output_code_log.setLevel(prev_level)
         output_code_log.removeHandler(ch)
     return result, s
+
+
+def strict_constraint_symbols(shape_env: ShapeEnv) -> OrderedSet[sympy.Symbol]:
+    """Symbols of input dims under a strict user min/max (``mark_dynamic(min=, max=)``).
+
+    The shape env doesn't record which ranges came from the user (a min-only
+    ``min=2`` range equals the default), so read the constraints Dynamo kept in
+    the tracing context; produce_guards raises if a guard narrows them.
+    warn_only constraints (``maybe_mark_dynamic``) only log, so they're skipped.
+    """
+    from torch._dynamo.source import TensorProperty, TensorPropertySource
+    from torch._guards import TracingContext
+    from torch.fx.experimental.symbolic_shapes import (
+        StatefulSymbolicContext,
+        StrictMinMaxConstraint,
+    )
+
+    syms: OrderedSet[sympy.Symbol] = OrderedSet()
+    tracing_context = TracingContext.try_get()
+    if tracing_context is None:
+        return syms
+    for ctx in tracing_context.tensor_to_context.values():
+        if not isinstance(ctx, StatefulSymbolicContext):
+            continue
+        for idx, constraint in enumerate(ctx.constraint_sizes or ()):
+            if (
+                not isinstance(constraint, StrictMinMaxConstraint)
+                or constraint.warn_only
+            ):
+                continue
+            name = TensorPropertySource(
+                ctx.tensor_source, TensorProperty.SIZE, idx
+            ).name
+            if (sym := shape_env.source_to_var.get(name)) is not None:
+                syms.update(shape_env.replace(sym).free_symbols)
+    return syms
 
 
 def shape_env_from_inputs(inputs: Sequence[InputType]) -> ShapeEnv | None:
@@ -5320,9 +5403,15 @@ def upcast_compute_type(dtype: torch.dtype) -> torch.dtype:
     if (
         dtype in (torch.float16, torch.bfloat16)
         and config.triton.codegen_upcast_to_fp32
-        and get_current_backend() == "triton"
     ):
-        return torch.float32
+        if get_current_backend() == "triton":
+            return torch.float32
+        from .codegen.common import BackendFeature
+        from .virtualized import V
+
+        device = V.graph.get_current_device_or_throw()
+        if V.graph.has_feature(device, BackendFeature.UPCAST_TO_FP32):
+            return torch.float32
     return dtype
 
 

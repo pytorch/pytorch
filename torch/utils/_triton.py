@@ -54,6 +54,14 @@ def has_triton_package() -> bool:
 
 
 @functools.cache
+def has_fbtriton() -> bool:
+    return (
+        has_triton_package()
+        and importlib.util.find_spec("triton.runtime.fbcode_gating") is not None
+    )
+
+
+@functools.cache
 def get_triton_constexpr_function_type() -> type | None:
     """Check if Triton is installed and has constexpr_function, introduced in v3.5."""
     if not has_triton_package():
