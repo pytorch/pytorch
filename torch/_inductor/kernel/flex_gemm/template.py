@@ -123,8 +123,9 @@ class FlexGemmEpilogueConfig:
         blockscaled_format: Shared QuACK A/B block-scaled format.
         quack_config: Exact QuACK GemmConfig fields pinned for this choice;
             None only before lowering has selected the candidates.
-        varlen_axis: grouped_mm dimension segmented by the ``[0, *offs]``
-            boundaries in template input 2, or None for dense GEMMs.
+        varlen_axis: Grouped GEMM dimension segmented by the ``[0, *offs]``
+            boundaries in template input ``cu_seqlens_index``, or None for
+            dense GEMMs.
         epilogue_arg_indices: Template input indices for read-only epilogue captures.
         epilogue_arg_kinds: Broadcast kind for each captured epilogue tensor.
         aux_out_indices: Template input indices for same-shape aux outputs.
@@ -146,6 +147,11 @@ class FlexGemmEpilogueConfig:
     aux_out_indices: tuple[int, ...]
     local_reduce: FlexGemmEpilogueLocalReduceConfig | None
     output_transform: FlexGemmOutputTransform | None
+
+    @property
+    def cu_seqlens_index(self) -> int:
+        """Template input holding ``[0, *offs]``; block-scaled SFA/SFB precede it."""
+        return 2 if self.blockscaled_format is None else 4
 
     def epimod(
         self,
@@ -337,7 +343,10 @@ class FlexGemmEpilogueKernel(CuteDSLTemplateKernel):
                 f"blockscaled_format={config.blockscaled_format!r}"
             )
         if config.varlen_axis is not None:
-            kwargs.append(f", cu_seqlens_{config.varlen_axis}={input_args[2]}")
+            kwargs.append(
+                f", cu_seqlens_{config.varlen_axis}="
+                f"{input_args[config.cu_seqlens_index]}"
+            )
         if epilogue_args:
             kwargs.append(
                 f", epilogue_args=({', '.join(epilogue_args)},), "

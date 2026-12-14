@@ -826,6 +826,24 @@ def grouped_mm(
 
 __all__ += ["grouped_mm"]
 
+def scaled_grouped_mm(
+    mat_a: Tensor,
+    mat_b: Tensor,
+    scale_a: Tensor | list[Tensor],
+    scale_recipe_a: ScalingType | list[ScalingType],
+    scale_b: Tensor | list[Tensor],
+    scale_recipe_b: ScalingType | list[ScalingType],
+    swizzle_a: SwizzleType | list[SwizzleType] | None = None,
+    swizzle_b: SwizzleType | list[SwizzleType] | None = None,
+    bias: Tensor | None = None,
+    offs: Tensor | None = None,
+    output_dtype: _dtype | None = ...,
+    contraction_dim: list[int] | tuple[int, ...] = (),
+    use_fast_accum: bool = False,
+) -> Tensor: ...
+
+__all__ += ["scaled_grouped_mm"]
+
 _T_flex_gemm = TypeVar("_T_flex_gemm", bound=Tensor | tuple[Tensor, ...])
 
 class FlexGemmKernelOptions(TypedDict, total=False):
@@ -883,6 +901,24 @@ def flex_grouped_mm(
 ) -> _T_flex_gemm: ...
 
 __all__ += ["flex_grouped_mm"]
+
+def flex_scaled_grouped_mm(
+    mat_a: Tensor,
+    mat_b: Tensor,
+    scale_a: Tensor | list[Tensor],
+    scale_recipe_a: ScalingType | list[ScalingType],
+    scale_b: Tensor | list[Tensor],
+    scale_recipe_b: ScalingType | list[ScalingType],
+    swizzle_a: SwizzleType | list[SwizzleType] | None = None,
+    swizzle_b: SwizzleType | list[SwizzleType] | None = None,
+    *,
+    offs: Tensor,
+    output_dtype: _dtype = ...,
+    epilogue_fn: Callable[[Tensor], _T_flex_gemm],
+    kernel_options: FlexGemmKernelOptions | None = None,
+) -> _T_flex_gemm: ...
+
+__all__ += ["flex_scaled_grouped_mm"]
 
 class SwizzleType(Enum):
     NO_SWIZZLE = 0

@@ -23,13 +23,16 @@ from torch._higher_order_ops.flex_gemm import (
     flex_gemm_body_gemm_op,
     flex_gemm_hop,
     FLEX_GEMM_OP_SPECS,
+    FLEX_GEMM_QUACK_ONLY_OPS,
     resolve_flex_gemm_backend,
+    validate_scaled_grouped_mm,
     validate_scaled_mm,
 )
 from torch._inductor import config
 from torch._logging import warning_once
 from torch.fx.operator_schemas import normalize_function
 from torch.utils._ordered_set import OrderedSet
+from torch.utils._sympy.functions import FloorDiv
 
 from ... import ir
 from ...heuristics.template.flex_gemm import (
@@ -42,11 +45,13 @@ from ...lowering import (
     constant_pad_nd,
     empty_strided,
     expand,
+    lowerings,
     process_subgraph_nodes,
     register_lowering,
+    to_dtype,
     view,
 )
-from ...utils import _IntLike, ceildiv, is_bf16x9_matmul, is_windows
+from ...utils import _IntLike, ceildiv, is_bf16x9_matmul, is_windows, sympy_product
 from ..gemm_epilogue_utils import statically_known_equal, statically_known_shape_equal
 from .constraints import (
     aux_output_shape_error,
@@ -135,28 +140,31 @@ def has_flex_gemm_quack() -> bool:
 
 
 # QuACK epilogue captures, aux outputs and local reductions are validated for
-# these 2-D, bias-free GEMMs only; grouped_mm additionally rejects the
+# these 2-D, bias-free GEMMs only; grouped GEMMs additionally reject the
 # features QuACK's varlen-M path lacks.
-QUACK_EPILOGUE_FEATURE_OPS = frozenset(
-    (
-        torch.ops.aten.mm.default,
-        torch.ops.aten._scaled_mm_v2.default,
-        torch.ops.aten._grouped_mm.default,
-    )
+_QUACK_EPILOGUE_FEATURE_OPS = (
+    torch.ops.aten.mm.default,
+    torch.ops.aten._scaled_mm_v2.default,
+    torch.ops.aten._grouped_mm.default,
+    torch.ops.aten._scaled_grouped_mm_v2.default,
+)
+QUACK_EPILOGUE_FEATURE_OPS = frozenset(_QUACK_EPILOGUE_FEATURE_OPS)
+QUACK_EPILOGUE_FEATURE_OPS_NAMES = ", ".join(
+    f"aten.{op._opname}" for op in _QUACK_EPILOGUE_FEATURE_OPS
 )
 
 
 @dataclasses.dataclass(frozen=True)
 class QuackBlockScaledContract:
-    """One traced aten._scaled_mm_v2 call resolved to QuACK's block-scaled main loop.
+    """One traced scaled GEMM call resolved to QuACK's block-scaled main loop.
 
-    ``gemm_inputs`` is (A, B, SFA, SFB) in template-input order;
-    ``tensorwise_scales`` are the optional NVFP4 global scales folded into the
-    epilogue as scalar operands.
+    ``gemm_inputs`` is (A, B, SFA, SFB) in template-input order, followed by
+    ``offs`` for grouped calls; ``tensorwise_scales`` are the optional NVFP4
+    global scales folded into the epilogue as scalar operands.
     """
 
     format: str
-    gemm_inputs: tuple[torch.fx.Node, torch.fx.Node, torch.fx.Node, torch.fx.Node]
+    gemm_inputs: tuple[torch.fx.Node, ...]
     tensorwise_scales: tuple[torch.fx.Node, ...]
 
 
@@ -191,6 +199,151 @@ def quack_blockscaled_contract(gemm_fx_node: torch.fx.Node) -> QuackBlockScaledC
         (call["input"], call["mat2"], scale_a[0], scale_b[0]),
         (*scale_a[1:], *scale_b[1:]),
     )
+
+
+def quack_scaled_grouped_mm_contract(
+    gemm_fx_node: torch.fx.Node,
+) -> QuackBlockScaledContract:
+    """Resolve a traced MXFP8 aten._scaled_grouped_mm_v2 call to QuACK varlen-M inputs."""
+    normalized = normalize_function(
+        torch.ops.aten._scaled_grouped_mm_v2.default,
+        gemm_fx_node.args,
+        gemm_fx_node.kwargs,
+        normalize_to_only_use_kwargs=True,
+    )
+    if normalized is None:
+        raise AssertionError(
+            "aten._scaled_grouped_mm_v2 arguments must bind to its schema"
+        )
+    call = normalized.kwargs
+    if (
+        call["offs"] is None
+        or call["bias"] is not None
+        or call["contraction_dim"]
+        or call["use_fast_accum"]
+    ):
+        raise NotImplementedError(
+            "FlexGEMM scaled grouped GEMMs require offs and do not support bias, "
+            "custom contraction, or fast accumulation"
+        )
+    scale_a, scale_b = tuple(call["scale_a"]), tuple(call["scale_b"])
+    mat_a = call["input"].meta["val"]
+    format_name = validate_scaled_grouped_mm(
+        mat_a,
+        call["mat2"].meta["val"],
+        [node.meta["val"] for node in scale_a],
+        [node.meta["val"] for node in scale_b],
+        call["recipe_a"],
+        call["recipe_b"],
+        call["swizzle_a"],
+        call["swizzle_b"],
+        call["offs"].meta["val"],
+        call["out_dtype"],
+    )
+    if mat_a.stride(-1) != 1:
+        raise NotImplementedError("FlexGEMM varlen-M requires k-major A")
+    return QuackBlockScaledContract(
+        format_name,
+        (call["input"], call["mat2"], scale_a[0], scale_b[0], call["offs"]),
+        (),
+    )
+
+
+def quack_varlen_m_scale_layout(
+    scale: TensorBox, offs: TensorBox, total_m: _IntLike, k: _IntLike
+) -> tuple[TensorBox, TensorBox]:
+    """Build QuACK's padded varlen-M A scales and ``[0, *offs]`` boundaries.
+
+    ``F.scaled_grouped_mm`` packs each group's SWIZZLE_32_4_4 row tiles (128
+    rows by ``ceil(K / 128)`` 512-byte atoms) back to back, so group ``g``
+    starts at tile ``sum(tiles_j for j < g)`` with ``tiles_j = ceil(m_j / 128)``.
+    QuACK reads group ``g`` at tile ``ds_g = cu_seqlens[g] // 128 + g``
+    (``VarlenManager.offset_batch_SFA``), a bound computable from offsets
+    alone that leaves gaps. Whole tiles move, including each group's zero row
+    padding; gap tiles are zero-filled.
+
+    ``ds`` strictly increases and the destination ranges
+    ``[ds_g, ds_g + tiles_g)`` are ordered, so each destination tile ``t``
+    needs only reductions over groups, no scan or search: its owner's start and
+    end are ``max(ds_g)`` and ``max(ds_g + tiles_g)`` over ``ds_g <= t``,
+    and the owner's public start is ``sum(tiles_g)`` over ``ds_{g+1} <= t``.
+    Inductor emits one [tiles, groups] reduction kernel and one gather kernel
+    that copies 8-byte words. Trailing scale bytes past the last whole tile
+    are ignored; a needed tile missing from an undersized ``scale`` becomes
+    E8M0 NaN (0xFF). Returns flat uint8 scale storage and int32 ``cu_seqlens``.
+    """
+    aten = torch.ops.aten
+    groups = offs.get_size()[0]
+    tile_words = ceildiv(k, 128) * 64
+    dst_tiles = ceildiv(total_m, 128) + groups
+    device = offs.get_device_or_error()
+
+    def arange(end: _IntLike) -> TensorBox:
+        return lowerings[torch.ops.prims.iota.default](
+            end,
+            start=0,
+            step=1,
+            dtype=torch.int64,
+            device=device,
+            requires_grad=False,
+        )
+
+    def floordiv(value: TensorBox, divisor: int) -> TensorBox:
+        return lowerings[aten.div.Tensor_mode](value, divisor, rounding_mode="floor")
+
+    def bitcast_flat(x: TensorBox, dtype: torch.dtype) -> TensorBox:
+        # Differing bit widths lower to an aten view of contiguous storage.
+        x = view(ir.ExternKernel.require_contiguous(x), [sympy_product(x.get_size())])
+        return lowerings[aten.view.dtype](x, dtype)
+
+    add, sub, where = (
+        lowerings[aten.add.Tensor],
+        lowerings[aten.sub.Tensor],
+        lowerings[aten.where.self],
+    )
+    le, lt = lowerings[aten.le.Tensor], lowerings[aten.lt.Tensor]
+    cu_seqlens = constant_pad_nd(offs, [1, 0])
+    ends = to_dtype(offs, torch.int64)
+    starts = to_dtype(
+        lowerings[aten.slice.Tensor](cu_seqlens, 0, 0, groups), torch.int64
+    )
+    group_tiles = floordiv(add(sub(ends, starts), 127), 128)
+    dst_starts = add(floordiv(starts, 128), arange(groups))
+    next_starts = constant_pad_nd(
+        lowerings[aten.slice.Tensor](dst_starts, 0, 1, groups), [0, 1], 1 << 62
+    )
+
+    def column(x: TensorBox) -> TensorBox:
+        return lowerings[aten.unsqueeze.default](x, 1)
+
+    tile = arange(dst_tiles)
+    owned = le(dst_starts, column(tile))
+    src_start = lowerings[aten.sum.dim_IntList](
+        where(le(next_starts, column(tile)), group_tiles, 0), [1]
+    )
+    owner_start = lowerings[aten.amax.default](where(owned, dst_starts, -1), [1])
+    owner_end = lowerings[aten.amax.default](
+        where(owned, add(dst_starts, group_tiles), -1), [1]
+    )
+    src_bytes = bitcast_flat(scale, torch.uint8)
+    src_tiles = FloorDiv(src_bytes.get_size()[0], tile_words * 8)
+    src = view(
+        bitcast_flat(
+            lowerings[aten.slice.Tensor](src_bytes, 0, 0, src_tiles * tile_words * 8),
+            torch.int64,
+        ),
+        [src_tiles, tile_words],
+    )
+    # A trailing all-0xFF (E8M0 NaN) tile backs needed tiles that an undersized
+    # scale lacks, including an empty scale; the pad fuses as a masked load.
+    src = constant_pad_nd(src, [0, 0, 0, 1], -1)
+    src_tile = lowerings[aten.clamp_max.default](
+        add(src_start, sub(tile, owner_start)), src_tiles
+    )
+    words = where(
+        column(lt(tile, owner_end)), lowerings[aten.index.Tensor](src, [src_tile]), 0
+    )
+    return bitcast_flat(words, torch.uint8), cu_seqlens
 
 
 def quack_grouped_mm_contract(
@@ -299,7 +452,7 @@ def infer_flex_gemm_epilogue_arg_kinds(
     if gemm_op not in QUACK_EPILOGUE_FEATURE_OPS:
         raise NotImplementedError(
             "FlexGEMM generated epilogues with captured tensor reads currently "
-            "support only aten.mm, aten._scaled_mm_v2 and aten._grouped_mm"
+            f"support only {QUACK_EPILOGUE_FEATURE_OPS_NAMES}"
         )
     m, n = output_size[-2], output_size[-1]
     epilogue_arg_kinds = []
@@ -551,7 +704,7 @@ def validate_flex_gemm_aux_outputs(
     if gemm_op not in QUACK_EPILOGUE_FEATURE_OPS:
         raise NotImplementedError(
             "FlexGEMM generic aux tuple epilogues currently support only "
-            "aten.mm, aten._scaled_mm_v2 and aten._grouped_mm"
+            f"{QUACK_EPILOGUE_FEATURE_OPS_NAMES}"
         )
     aux_metas = []
     for aux_output in aux_outputs:
@@ -737,8 +890,9 @@ def lower_quack_flex_gemm(gemm_op, subgraph, args, gemm_kwargs, kernel_options):
     op_spec = FLEX_GEMM_OP_SPECS[gemm_op]
     mat1_index = op_spec.mat1_index
     gemm_fx_node = flex_gemm_node(subgraph.graph_module, gemm_op)
-    scaled_mm = gemm_op is torch.ops.aten._scaled_mm_v2.default
-    grouped_mm = gemm_op is torch.ops.aten._grouped_mm.default
+    scaled_gemm = gemm_op in FLEX_GEMM_QUACK_ONLY_OPS
+    scaled_grouped_mm = gemm_op is torch.ops.aten._scaled_grouped_mm_v2.default
+    grouped_mm = scaled_grouped_mm or gemm_op is torch.ops.aten._grouped_mm.default
     placeholders = [
         node for node in subgraph.graph_module.graph.nodes if node.op == "placeholder"
     ]
@@ -746,8 +900,12 @@ def lower_quack_flex_gemm(gemm_op, subgraph, args, gemm_kwargs, kernel_options):
     blockscaled = None
     varlen_axis: Literal["m", "k"] | None = None
     mainloop_scale_nodes: tuple[torch.fx.Node, ...] = ()
-    if scaled_mm:
-        blockscaled = quack_blockscaled_contract(gemm_fx_node)
+    if scaled_gemm:
+        if scaled_grouped_mm:
+            blockscaled = quack_scaled_grouped_mm_contract(gemm_fx_node)
+            varlen_axis = "m"
+        else:
+            blockscaled = quack_blockscaled_contract(gemm_fx_node)
         gemm_operand_nodes = blockscaled.gemm_inputs
         mainloop_scale_nodes = blockscaled.tensorwise_scales
         alpha, beta = 1.0, 0.0
@@ -775,10 +933,15 @@ def lower_quack_flex_gemm(gemm_op, subgraph, args, gemm_kwargs, kernel_options):
         if not isinstance(gemm_arg, TensorBox):
             raise NotImplementedError("FlexGEMM lowering expects tensor GEMM operands")
         gemm_args.append(gemm_arg)
-    if grouped_mm:
-        # QuACK's varlen path reads [0, *offs]; pad in-graph so Inductor owns
-        # the buffer instead of the runtime allocating during CUDA graph capture.
-        gemm_args[2] = constant_pad_nd(gemm_args[2], [1, 0])
+    # QuACK's varlen path reads [0, *offs], the last GEMM operand; build it
+    # in-graph so Inductor owns the buffer instead of the runtime allocating
+    # during CUDA graph capture.
+    if scaled_grouped_mm:
+        gemm_args[2], gemm_args[-1] = quack_varlen_m_scale_layout(
+            gemm_args[2], gemm_args[-1], *gemm_args[0].get_size()
+        )
+    elif grouped_mm:
+        gemm_args[-1] = constant_pad_nd(gemm_args[-1], [1, 0])
     if varlen_axis == "k":
         # The contract checked FX metadata; pointwise producers would otherwise
         # realize contiguous, turning m-major A into K-major storage. The cast
@@ -931,7 +1094,7 @@ def lower_quack_flex_gemm(gemm_op, subgraph, args, gemm_kwargs, kernel_options):
                 )
     triton_hint = (
         ""
-        if scaled_mm
+        if scaled_gemm
         else ", or pass kernel_options={'backend': 'TRITON'} to use the Triton backend"
     )
     if is_windows():
@@ -1090,7 +1253,6 @@ def lower_quack_flex_gemm(gemm_op, subgraph, args, gemm_kwargs, kernel_options):
     mutated_input_nodes = aux_input_nodes + local_reduce_input_nodes
     aux_out_start = len(gemm_input_nodes) + len(epilogue_input_nodes)
     aux_out_indices = tuple(range(aux_out_start, aux_out_start + len(aux_input_nodes)))
-    gemm_input_indices = tuple(range(len(gemm_input_nodes)))
     local_reduce_out_index = (
         aux_out_start + len(aux_input_nodes) if local_reduce_input_nodes else None
     )
@@ -1189,17 +1351,19 @@ def lower_quack_flex_gemm(gemm_op, subgraph, args, gemm_kwargs, kernel_options):
     mat1, mat2 = (gemm_input_nodes[i] for i in (op_spec.mat1_index, op_spec.mat2_index))
     m_hint = sizevars.optimization_hint(mat1.get_size()[-2])
     n_hint = sizevars.optimization_hint(mat2.get_size()[-1])
-    # Block-scaled calls keep QuACK's shape-aware blockscaled default.
+    # Block-scaled calls keep QuACK's shape-aware blockscaled default; the
+    # measured varlen-M order covers bf16/fp16 grouped_mm only.
     dense_shape = None if blockscaled is not None else (m_hint, n_hint)
+    ranked_varlen = varlen_axis == "m" and blockscaled is None
     if autotune:
         quack_configs = flex_gemm_search_space(
             legal_configs,
-            varlen=varlen_axis == "m",
+            varlen=ranked_varlen,
             dense_shape=dense_shape if gemm_op is torch.ops.aten.mm.default else None,
         )
     else:
         default = flex_gemm_default_config(
-            legal_configs, varlen=varlen_axis == "m", dense_shape=dense_shape
+            legal_configs, varlen=ranked_varlen, dense_shape=dense_shape
         )
         quack_configs = (default,)
     log_flex_gemm_artifact(
@@ -1222,7 +1386,7 @@ def lower_quack_flex_gemm(gemm_op, subgraph, args, gemm_kwargs, kernel_options):
         if isinstance(input_node, ir.ReinterpretView)
     }
     if grouped_mm:
-        input_gen_fns[gemm_input_indices[2]] = functools.partial(
+        input_gen_fns[template_config.cu_seqlens_index] = functools.partial(
             flex_gemm_cu_seqlens_benchmark_input,
             total_length=mat1.get_size()[-1]
             if varlen_axis == "k"
@@ -1259,8 +1423,9 @@ def flex_gemm_lowering(gemm_op, subgraph, args, gemm_kwargs, kernel_options):
     """Dispatch FlexGEMM to ordinary Inductor lowering or the QUACK template."""
     body_gemm_op = flex_gemm_body_gemm_op(gemm_op, gemm_kwargs)
     backend = resolve_flex_gemm_backend(body_gemm_op, args, kernel_options)
-    if body_gemm_op is torch.ops.aten._scaled_mm_v2.default and backend != "QUACK":
-        raise NotImplementedError("FlexGEMM F.scaled_mm requires backend='QUACK'")
+    if body_gemm_op in FLEX_GEMM_QUACK_ONLY_OPS and backend != "QUACK":
+        api_name = FLEX_GEMM_OP_SPECS[body_gemm_op].name
+        raise NotImplementedError(f"FlexGEMM F.{api_name} requires backend='QUACK'")
     if backend == "NVGEMM" and gemm_op in FLEX_GEMM_OP_SPECS:
         mat1 = args[FLEX_GEMM_OP_SPECS[gemm_op].mat1_index]
         if isinstance(mat1, TensorBox) and is_bf16x9_matmul(

@@ -258,6 +258,7 @@ def get_ignored_functions() -> set[Callable]:
         torch.nn.functional.flex_bmm,
         torch.nn.functional.flex_grouped_mm,
         torch.nn.functional.flex_mm,
+        torch.nn.functional.flex_scaled_grouped_mm,
         torch.nn.functional.flex_scaled_mm,
         torch.nn.functional.grouped_mm,
         torch.nn.functional.quantize_tensor,

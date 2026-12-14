@@ -113,14 +113,23 @@ def selection_callback(acc, *operands):
 
 
 def quack_blockscaled_scale_view(
-    scale: torch.Tensor, mn: int, storage_k: int, format_name: str
+    scale: torch.Tensor,
+    mn: int | None,
+    storage_k: int,
+    format_name: str,
+    batch: int | None = None,
 ) -> torch.Tensor:
-    """View a public flat SWIZZLE_32_4_4 scale as QuACK's (rm, rk, 32, 4, 4) blocked tensor."""
+    """View flat SWIZZLE_32_4_4 storage as QuACK's ([batch,] rm, rk, 32, 4, 4) blocks.
+
+    ``mn=None`` infers ``rm`` from the storage size, as for varlen-M's padded SFA.
+    """
     from torch._vendor.quack.blockscaled import operand as blockscaled
 
     format = blockscaled.BlockScaledFormat.from_name(format_name)
     sf_k = ceildiv(format.logical_k(storage_k), format.sf_vec_size)
-    return scale.view(ceildiv(mn, 128), ceildiv(sf_k, 4), 32, 4, 4)
+    blocks = (-1 if mn is None else ceildiv(mn, 128), ceildiv(sf_k, 4), 32, 4, 4)
+    scale = scale.view(format.scale_dtype)
+    return scale.view(blocks if batch is None else (batch, *blocks))
 
 
 def normalize_c(
@@ -434,12 +443,22 @@ def gemm_epilogue(
     if blockscaled_format is not None:
         if SFA is None or SFB is None:
             raise RuntimeError("FlexGEMM block-scaled GEMMs require SFA and SFB")
-        SFA = quack_blockscaled_scale_view(
-            SFA, a.shape[0], a.shape[1], blockscaled_format
-        )
-        SFB = quack_blockscaled_scale_view(
-            SFB, b.shape[1], b.shape[0], blockscaled_format
-        )
+        if cu_seqlens_m is not None:
+            # Lowering gathered SFA into QuACK's offsets-padded single batch; SFB
+            # keeps the public per-group blocks of b's [E, K, N] experts.
+            SFA = quack_blockscaled_scale_view(
+                SFA, None, a.shape[1], blockscaled_format, batch=1
+            )
+            SFB = quack_blockscaled_scale_view(
+                SFB, b.shape[2], b.shape[1], blockscaled_format, batch=b.shape[0]
+            )
+        else:
+            SFA = quack_blockscaled_scale_view(
+                SFA, a.shape[0], a.shape[1], blockscaled_format
+            )
+            SFB = quack_blockscaled_scale_view(
+                SFB, b.shape[1], b.shape[0], blockscaled_format
+            )
     if (
         isinstance(output_transform, FlexGemmOutputContraction)
         and output_transform.chunked
