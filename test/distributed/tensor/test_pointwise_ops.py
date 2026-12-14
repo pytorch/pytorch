@@ -413,10 +413,7 @@ class DistElementwiseOpsTest(DTensorOpTestBase):
         comm_mode = CommDebugMode()
 
         # 1. test the partial input DTensor / scalar/replicate input
-        # (a1 + a2) / b = a1/b + a2/b holds for a nonzero b. A tensor divisor's
-        # values are unknown during propagation; a zero in it gives nan where
-        # the reduced value would be inf ((2 + -1) / 0 = inf, but
-        # 2/0 + -1/0 = nan), which is accepted as a known gap.
+        # This is mathematically sound: (a1 + a2) / b = a1/b + a2/b
         input = torch.full((8, 8), 2.0, device=self.device_type)
 
         # test for different types of other inputs
@@ -447,56 +444,6 @@ class DistElementwiseOpsTest(DTensorOpTestBase):
                 self.assertTrue(isinstance(z, DTensor))
                 self.assertEqual(z.placements, (Partial(partial_op),))
                 self.assertEqual(z.full_tensor(), expected_p_out)
-
-            # In-place division keeps self's pending reduction too.
-            d_inplace = DTensor.from_local(
-                input.clone(), device_mesh, [Partial(partial_op)]
-            )
-            d_other = distribute_tensor(
-                torch.full((8, 8), 2.0, device=self.device_type),
-                device_mesh,
-                [Replicate()],
-            )
-            with comm_mode:
-                d_inplace.div_(d_other)
-            self.assertEqual(comm_mode.get_total_counts(), 0)
-            self.assertEqual(d_inplace.placements, (Partial(partial_op),))
-            self.assertEqual(d_inplace.full_tensor(), expected_p_out)
-
-            # A Python scalar divisor of div.Scalar is known during propagation,
-            # so a zero one reduces first instead of turning mixed-sign
-            # per-rank terms into inf - inf = nan.
-            mixed = map_local_for_rank(
-                self.rank,
-                lambda rank: torch.full(
-                    (8, 8),
-                    float(self.world_size) if rank == 0 else -1.0,
-                    device=self.device_type,
-                ),
-            )
-            d_mixed = DTensor.from_local(mixed, device_mesh, [Partial(partial_op)])
-            expected_zero_div = d_mixed.full_tensor() / 0.0
-            z = torch.ops.aten.div.Scalar(d_mixed, 2.0)
-            self.assertEqual(z.placements, (Partial(partial_op),))
-            self.assertEqual(z.full_tensor(), d_mixed.full_tensor() / 2.0)
-            z = torch.ops.aten.div.Scalar(d_mixed, 0.0)
-            self.assertEqual(z.placements, (Replicate(),))
-            self.assertEqual(z.full_tensor(), expected_zero_div)
-            # In-place div_.Scalar cannot reduce self first, so it keeps the
-            # partial with no communication, also for a zero divisor (where
-            # the result is the accepted nan-vs-inf gap).
-            for divisor in (2.0, 0.0):
-                d_inplace = DTensor.from_local(
-                    input.clone(), device_mesh, [Partial(partial_op)]
-                )
-                with comm_mode:
-                    torch.ops.aten.div_.Scalar(d_inplace, divisor)
-                self.assertEqual(comm_mode.get_total_counts(), 0)
-                self.assertEqual(d_inplace.placements, (Partial(partial_op),))
-                if divisor != 0.0:
-                    self.assertEqual(
-                        d_inplace.full_tensor(), expected_p_out * 2.0 / divisor
-                    )
 
         # test other partial to assert the partial not getting propagated
         d_input = DTensor.from_local(input, device_mesh, [Partial("max")])

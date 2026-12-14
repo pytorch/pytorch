@@ -2100,6 +2100,9 @@ test_libtorch_profiler() {
   # Tests for MTIA profiler activity filtering.
   python test/run_test.py --cpp --verbose -i cpp/test_mtia_activity_filter
 
+  # Tests for XPU profiler activity filtering.
+  python test/run_test.py --cpp --verbose -i cpp/test_xpu_activity_filter
+
   # Tests for torch/csrc/profiler/util.h GlobalStateManager.
   python test/run_test.py --cpp --verbose -i cpp/test_global_state_manager
 
