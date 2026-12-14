@@ -1124,6 +1124,29 @@ class DistElementwiseOpsTest(DTensorOpTestBase):
             self.assertEqual(result.full_tensor(), want)
 
     @with_comms
+    @parametrize("reduce_op", ["max", "min"])
+    def test_logaddexp_partial_with_complex_operand(self, reduce_op):
+        # logaddexp is non-decreasing in each real argument, but a complex
+        # operand makes the result complex. Complex numbers are unordered, so
+        # c10d cannot reduce a complex Partial("max"/"min"), and the real
+        # Partial input is reduced first.
+        device_mesh = self.build_device_mesh()
+        rows = torch.arange(2 * self.world_size, device=self.device_type) % 3 - 1.0
+        sharded = distribute_tensor(rows.view(-1, 2), device_mesh, [Shard(0)])
+        d_input = sharded.amax(0) if reduce_op == "max" else sharded.amin(0)
+        self.assertEqual(d_input.placements, (Partial(reduce_op),))
+        full = d_input.full_tensor()
+        z = torch.tensor([0.5j, 1 - 2j], device=self.device_type)
+        d_z = distribute_tensor(z, device_mesh, [Replicate()])
+        for args, want in [
+            ((d_input, d_z), torch.logaddexp(full, z)),
+            ((d_z, d_input), torch.logaddexp(z, full)),
+        ]:
+            result = torch.logaddexp(*args)
+            self.assertEqual(result.placements, (Replicate(),))
+            self.assertEqual(result.full_tensor(), want)
+
+    @with_comms
     def test_complex_out_follows_out_placement(self):
         # torch.complex(..., out=) takes the destination's placement, also after
         # a call with the same inputs into another destination (the out placement
