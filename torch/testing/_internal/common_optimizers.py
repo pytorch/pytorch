@@ -1876,15 +1876,6 @@ optim_db: list[OptimizerInfo] = [
                 "TestOptimRenewed",
                 "test_fused_matches_forloop",
             ),
-            DecorateInfo(
-                # CUDA fused Adam updates exp_avg with fma and computes the bias
-                # corrections from a float beta, while the CPU kernel uses lerp and
-                # double precision coefficients, so the fp16 trajectories drift by an ulp
-                toleranceOverride({torch.float16: tol(atol=5e-5, rtol=1e-3)}),
-                "TestOptimRenewed",
-                "test_fused_cpu_matches_device",
-                device_type="cuda",
-            ),
         ),
         skips=(
             DecorateInfo(
@@ -2088,8 +2079,8 @@ optim_db: list[OptimizerInfo] = [
         Muon,
         optim_inputs_func=optim_inputs_func_muon,
         optim_error_inputs_func=optim_error_inputs_func_muon,
-        supported_impls=(),
-        not_og_supported_flags=(),
+        supported_impls=("foreach",),
+        not_og_supported_flags=("foreach",),
         supports_complex=False,
         decorators=(
             # XPU backend kernels accumulate float32 rounding differently from CPU,
