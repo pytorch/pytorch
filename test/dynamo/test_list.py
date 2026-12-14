@@ -101,6 +101,10 @@ class TupleTests(torch._dynamo.test_case.TestCase):
         self.assertEqual(p.index("a"), 0)
         self.assertRaises(ValueError, p.index, "e")
 
+        # Bounds go through __index__
+        self.assertRaisesRegex(TypeError, "slice indices", p.index, "a", "x")
+        self.assertRaisesRegex(TypeError, "slice indices", p.index, "a", 0, 1.5)
+
         # Wrong number of arguments
         self.assertRaises(TypeError, p.index)
 
@@ -771,6 +775,15 @@ class IndexNotFoundTests(torch._dynamo.test_case.TestCase):
             try:
                 collections.deque([1, 2, 3]).index("z")
             except ValueError as e:
+                return str(e)
+
+        self._check(fn)
+
+    def test_deque_bad_bound(self):
+        def fn(x):
+            try:
+                collections.deque([1, 2, 3]).index(1, "x")
+            except TypeError as e:
                 return str(e)
 
         self._check(fn)
