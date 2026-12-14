@@ -2320,7 +2320,7 @@ def _is_big_gpu(device: torch.device, min_sms_override: int | None) -> bool:
 @functools.lru_cache
 def get_max_num_sms() -> int:
     if torch.xpu.is_available():
-        return torch.xpu.get_device_properties().gpu_subslice_count
+        return torch.xpu.get_device_properties().xe_core_count
     return torch.cuda.get_device_properties("cuda").multi_processor_count
 
 
@@ -3804,6 +3804,7 @@ def use_cpp_gemm_template(
     from .codegen.cpp_micro_gemm import create_micro_gemm
     from .codegen.cpp_utils import get_gemm_template_output_and_compute_dtype
     from .kernel.mm_common import mm_args
+    from .virtualized import V
 
     if not _use_template_for_cpu(layout) or not _use_autotune_backend("CPP"):
         return False
@@ -3852,6 +3853,9 @@ def use_cpp_gemm_template(
         and is_last_dim_stride1(mat1)  # TODO(jgong5): support transposed input
         and isinstance(mat2, ir.StorageBox)
         and (mat2.is_module_buffer() or not require_constant_mat2)
+        # Runtime constant folding computes these at model load; packing one
+        # here would bake in its compile-time value.
+        and mat2.get_name() not in V.graph.folded_constants
     )
 
 
