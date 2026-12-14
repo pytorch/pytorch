@@ -39,7 +39,7 @@ from ..utils import raise_args_mismatch, tracked_repr, unpack_iterable
 from .base import Method, ValueMutationNew, VariableTracker
 from .constant import ConstantVariable
 from .hashable import HashableTracker
-from .object_protocol import generic_getiter, pyiter_next
+from .object_protocol import generic_getiter, pyiter_next, pyiter_next_or_none
 
 
 # chain.from_iterable is a method descriptor that creates a new object on each
@@ -68,15 +68,40 @@ if TYPE_CHECKING:
 MAX_ITERATOR_LIMIT = 100 * 1024  # 100k
 
 
-def is_iterator_exhausted(
-    tx: "InstructionTranslatorBase", iterator: VariableTracker
-) -> bool:
-    try:
-        pyiter_next(tx, iterator)
-        return False
-    except ObservedUserStopIteration:
+def _next_from_each(
+    tx: "InstructionTranslatorBase",
+    fn_name: str,
+    iterators: list[VariableTracker],
+    strict: bool,
+) -> list[VariableTracker]:
+    """One item from each iterator, as zip_next and map_next pull them.
+
+    Without strict, an exhausted iterator's StopIteration propagates as is,
+    value included. With strict=True, every iterator must run out on the same
+    step; otherwise this raises CPython's ValueError, whose argument numbers
+    are 1-based.
+    https://github.com/python/cpython/blob/v3.14.0/Python/bltinmodule.c#L3216-L3258
+    """
+    items = []
+    for i, it in enumerate(iterators):
+        try:
+            items.append(pyiter_next(tx, it))
+            continue
+        except ObservedUserStopIteration:
+            if not strict:
+                raise
         handle_observed_exception(tx)
-        return True
+        if i:
+            plural = " " if i == 1 else "s 1-"
+            msg = f"{fn_name}() argument {i + 1} is shorter than argument{plural}{i}"
+            raise_value_error(tx, msg)
+        for j in range(1, len(iterators)):
+            if pyiter_next_or_none(tx, iterators[j]) is not None:
+                plural = " " if j == 1 else "s 1-"
+                msg = f"{fn_name}() argument {j + 1} is longer than argument{plural}{j}"
+                raise_value_error(tx, msg)
+        raise_observed_exception(StopIteration, tx)
+    return items
 
 
 class ItertoolsVariable(VariableTracker):
@@ -370,21 +395,18 @@ class ChainVariable(IteratorVariable):
         while True:
             if self.current is None:
                 # Pull next sub-iterable from source (source is always an iterator)
-                try:
-                    next_raw = pyiter_next(tx, self.source_iterator)
-                except ObservedUserStopIteration:
-                    handle_observed_exception(tx)
+                next_raw = pyiter_next_or_none(tx, self.source_iterator)
+                if next_raw is None:
                     raise_observed_exception(StopIteration, tx)
                 # Convert sub-iterable to iterator lazily — may raise TypeError
                 it = generic_getiter(tx, next_raw)
                 tx.output.side_effects.mutation(self)
                 self.current = it
-            try:
-                return pyiter_next(tx, self.current)
-            except ObservedUserStopIteration:
-                handle_observed_exception(tx)
-                tx.output.side_effects.mutation(self)
-                self.current = None
+            item = pyiter_next_or_none(tx, self.current)
+            if item is not None:
+                return item
+            tx.output.side_effects.mutation(self)
+            self.current = None
 
     def reconstruct(self, codegen: "PyCodegen") -> None:
         # Reconstruct as itertools.chain(current, itertools.chain.from_iterable(source))
@@ -621,39 +643,9 @@ class ZipVariable(IteratorVariable):
         if not self.is_mutable():
             raise AssertionError("ZipVariable must be mutable for next()")
         tuplesize = len(self.iterable.items)
-
         if tuplesize == 0:
             raise_observed_exception(StopIteration, tx)
-
-        items = []
-        for i in range(tuplesize):
-            it = self.iterable.items[i]
-            try:
-                items.append(pyiter_next(tx, it))
-            except ObservedUserStopIteration:
-                if not self.strict:
-                    raise
-
-                if i > 0:
-                    raise_value_error(
-                        tx, f"zip() argument {i} shorter than previous arguments"
-                    )
-
-                # In strict mode, if any iterable is exhausted, all must be exhausted
-                for j in range(i + 1, tuplesize):
-                    it_j = self.iterable.items[j]
-                    if is_iterator_exhausted(tx, it_j):
-                        continue
-                    break
-                else:
-                    # all iterables exhausted, raise StopIteration
-                    raise
-
-                handle_observed_exception(tx)  # StopIteration
-                raise_value_error(
-                    tx, f"zip() argument {i} is longer than previous arguments"
-                )
-
+        items = _next_from_each(tx, "zip", self.iterable.items, self.strict)
         return variables.TupleVariable(items)
 
     def reconstruct(self, codegen: "PyCodegen") -> None:
@@ -723,11 +715,11 @@ class ZipLongestVariable(IteratorVariable):
             if self.exhausted[i]:
                 values.append(self.fillvalue)
             else:
-                try:
-                    values.append(pyiter_next(tx, it))
+                item = pyiter_next_or_none(tx, it)
+                if item is not None:
+                    values.append(item)
                     any_active = True
-                except ObservedUserStopIteration:
-                    handle_observed_exception(tx)
+                else:
                     tx.output.side_effects.mutation(self)
                     self.exhausted[i] = True
                     values.append(self.fillvalue)
@@ -826,35 +818,7 @@ class MapVariable(IteratorVariable):
         if not self.is_mutable():
             raise AssertionError("MapVariable must be mutable for next()")
 
-        tuplesize = len(self.iterable.items)
-
-        items = []
-        for i in range(tuplesize):
-            it = self.iterable.items[i]
-            try:
-                items.append(pyiter_next(tx, it))
-            except ObservedUserStopIteration:
-                if not self.strict:
-                    raise
-
-                handle_observed_exception(tx)  # StopIteration
-
-                if i:
-                    raise_value_error(
-                        tx,
-                        f"map() argument {i + 1} shorter than argument {i}",
-                    )
-
-                # In strict mode, if any iterable is exhausted, all must be exhausted.
-                for j in range(1, tuplesize):
-                    it_j = self.iterable.items[j]
-                    if not is_iterator_exhausted(tx, it_j):
-                        raise_value_error(
-                            tx, f"map() argument {j + 1} is longer than argument {j}"
-                        )
-
-                raise_observed_exception(StopIteration, tx)
-
+        items = _next_from_each(tx, "map", self.iterable.items, self.strict)
         # type: ignore[attr-defined]
         return self.fn.call_function(tx, items, {})
 
