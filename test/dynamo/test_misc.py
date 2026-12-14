@@ -4,6 +4,7 @@ import abc
 import builtins
 import collections
 import collections.abc
+import contextlib
 import copy
 import dataclasses
 import dis
@@ -4398,6 +4399,251 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
         self.assertEqual(result.b, x - 1)
         self.assertEqual(cnt.frame_count, 1)
         self.assertEqual(cnt.op_count, 2)
+
+    @unittest.skipIf(
+        sys.version_info < (3, 13),
+        "Dataclass tracing requires Python 3.13+",
+    )
+    @torch._dynamo.config.patch(enable_trace_load_build_class=True)
+    def test_dataclass_instance_pending_class_metadata(self):
+        def fn(x):
+            @dataclasses.dataclass
+            class C:
+                a: int
+
+            obj = C(3)
+            fields = dataclasses.fields(obj)
+            return (
+                x + dataclasses.asdict(obj)["a"] + dataclasses.replace(obj, a=4).a,
+                fields[0] is C.__dataclass_fields__["a"],
+                obj.__match_args__,
+            )
+
+        compiled = torch.compile(fn, backend="eager", fullgraph=True)
+        for x in (torch.ones(2), torch.zeros(2)):
+            self.assertEqual(compiled(x), fn(x))
+
+    def test_dataclass_initvar_allocation_and_guards(self):
+        def fn(x):
+            first = dataclasses.InitVar[int]
+            second = dataclasses.InitVar[int]
+            return x + 1, first, second
+
+        counter = CompileCounter()
+        compiled = torch.compile(fn, backend=counter, fullgraph=True)
+        first = compiled(torch.ones(2))
+        second = compiled(torch.ones(2))
+        self.assertIsNot(first[1], first[2])
+        self.assertIsNot(first[1], second[1])
+        self.assertIs(first[1].type, int)
+        self.assertEqual(counter.frame_count, 1)
+
+    @parametrize("delete_slots", [False, True])
+    def test_nested_function_attribute_reconstruction(self, delete_slots):
+        def fn(x):
+            def method():
+                return 2
+
+            method.tag = 4
+            method.removed = 3
+            del method.removed
+            method.__dict__["mapped"] = 7
+            method.__qualname__ = "renamed"
+            method.__doc__ = "modified"
+            method.__module__ = "elsewhere"
+            if delete_slots:
+                del method.__doc__
+                del method.__module__
+            return x + method.tag, method
+
+        counter = CompileCounter()
+        compiled = torch.compile(fn, backend=counter, fullgraph=True)
+        first = compiled(torch.ones(2))
+        second = compiled(torch.ones(2))
+        for result, method in (first, second):
+            self.assertEqual(result, torch.ones(2) + 4)
+            self.assertEqual(method.__dict__, {"tag": 4, "mapped": 7})
+            self.assertEqual(method.__qualname__, "renamed")
+            self.assertEqual(method.__doc__, None if delete_slots else "modified")
+            self.assertEqual(method.__module__, None if delete_slots else "elsewhere")
+        self.assertIsNot(first[1], second[1])
+        self.assertEqual(counter.frame_count, 1)
+
+    @parametrize("explicit_annotations", [False, True])
+    def test_nested_function_annotation_lifetime(self, explicit_annotations):
+        def fn(x):
+            ann = {"arg": int}
+
+            def method(arg: int = 0):
+                return arg
+
+            if explicit_annotations:
+                method.__annotations__ = ann
+            return x + 1, method, ann
+
+        counter = CompileCounter()
+        compiled = torch.compile(fn, backend=counter, fullgraph=True)
+        first_result, first_method, first_ann = compiled(torch.ones(2))
+        first_method.__annotations__["arg"] = str
+        second_result, second_method, second_ann = compiled(torch.ones(2))
+        self.assertEqual(first_result, torch.ones(2) + 1)
+        self.assertEqual(second_result, first_result)
+        self.assertIsNot(first_method, second_method)
+        self.assertIsNot(first_method.__annotations__, second_method.__annotations__)
+        self.assertIs(second_method.__annotations__["arg"], int)
+        self.assertEqual(counter.frame_count, 1)
+        if explicit_annotations:
+            self.assertIs(first_method.__annotations__, first_ann)
+            self.assertIs(second_method.__annotations__, second_ann)
+            second_ann["arg"] = float
+            self.assertIs(second_method.__annotations__["arg"], float)
+
+    @parametrize("inherited", [False, True])
+    def test_class_pending_attribute_deletion(self, inherited):
+        class Base:
+            attr = 7
+
+        class C(Base):
+            attr = 3
+
+        if not inherited:
+            del Base.attr
+
+        def fn(x):
+            del C.attr
+            return x + getattr(C, "attr", 11), hasattr(C, "attr")
+
+        counter = torch._dynamo.testing.CompileCounter()
+        compiled = torch.compile(fn, backend=counter, fullgraph=True)
+        x = torch.ones(2)
+        for _ in range(2):
+            C.attr = 3
+            self.assertEqual(compiled(x), (x + (7 if inherited else 11), inherited))
+            self.assertNotIn("attr", C.__dict__)
+        self.assertEqual(counter.frame_count, 1)
+
+    @parametrize("access_class", [False, True])
+    @parametrize("initially_inherited", [False, True])
+    def test_class_pending_deletion_hasattr_membership(
+        self, access_class, initially_inherited
+    ):
+        class Base:
+            pass
+
+        class C(Base):
+            attr = 3
+
+        if initially_inherited:
+            Base.attr = 7
+        obj = C()
+
+        def fn(x):
+            del C.attr
+            return x + hasattr(C if access_class else obj, "attr")
+
+        counter = torch._dynamo.testing.CompileCounter()
+        compiled = torch.compile(fn, backend=counter, fullgraph=True)
+        x = torch.ones(2)
+        self.assertEqual(compiled(x), x + initially_inherited)
+        self.assertEqual(counter.frame_count, 1)
+        if initially_inherited:
+            del Base.attr
+        else:
+            Base.attr = 7
+        for _ in range(2):
+            C.attr = 3
+            self.assertEqual(compiled(x), x + (not initially_inherited))
+            self.assertEqual(counter.frame_count, 2)
+            self.assertNotIn("attr", C.__dict__)
+
+    @parametrize("new_instance", [False, True])
+    def test_instance_pending_class_attribute(self, new_instance):
+        class C:
+            pass
+
+        obj = C()
+
+        def fn(x, value):
+            instance = C() if new_instance else obj
+            C.attr = value
+            first = instance.attr
+            C.attr = value + 1
+            return x + first + instance.attr, first is value, hasattr(instance, "attr")
+
+        self.assertNotIn("attr", C.__dict__)
+        compiled = torch.compile(fn, backend="eager", fullgraph=True)
+        x = torch.ones(2)
+        value = torch.full((2,), 3.0)
+        result, alias, present = compiled(x, value)
+        self.assertEqual(result, x + value + value + 1)
+        self.assertTrue(alias)
+        self.assertTrue(present)
+        self.assertEqual(C.attr, value + 1)
+        self.assertEqual(compiled(x, value)[0], result)
+
+    @parametrize("data_descriptor", [False, True])
+    @parametrize("dynamic_setattr", [False, True])
+    def test_instance_pending_class_descriptor(self, data_descriptor, dynamic_setattr):
+        class Meta(type):
+            def __getattr__(cls, name):
+                if dynamic_setattr and name == "__set__":
+                    return lambda *args: None
+                raise AttributeError(name)
+
+        class Descriptor(metaclass=Meta):
+            def __init__(self):
+                self.calls = 0
+
+            def __get__(self, obj, owner):
+                self.calls += 1
+                return 7
+
+        class DataDescriptor(Descriptor):
+            def __set__(self, obj, value):
+                pass
+
+        descriptor = DataDescriptor() if data_descriptor else Descriptor()
+
+        class C:
+            pass
+
+        obj = C()
+
+        def fn(x):
+            obj.__dict__["attr"] = 13
+            C.attr = descriptor
+            return x + obj.attr + obj.attr
+
+        self.assertNotIn("attr", C.__dict__)
+        compiled = torch.compile(fn, backend="eager", fullgraph=True)
+        expected = torch.full((2,), 15.0 if data_descriptor else 27.0)
+        self.assertEqual(compiled(torch.ones(2)), expected)
+        self.assertEqual(descriptor.calls, 2 if data_descriptor else 0)
+        self.assertIs(C.__dict__["attr"], descriptor)
+        self.assertEqual(compiled(torch.ones(2)), expected)
+        self.assertEqual(descriptor.calls, 4 if data_descriptor else 0)
+
+    def test_instance_pending_class_mro_shadowing(self):
+        class Root:
+            attr = 1
+
+        class Base(Root):
+            pass
+
+        class C(Base):
+            pass
+
+        def fn(x):
+            Root.attr = 7
+            return x + C().attr
+
+        counter = CompileCounter()
+        compiled = torch.compile(fn, backend=counter, fullgraph=True)
+        x = torch.ones(2)
+        self.assertEqual(compiled(x), x + 7)
+        Base.attr = 4
+        self.assertEqual(compiled(x), x + 4)
+        self.assertEqual(counter.frame_count, 2)
 
     def test_catch_watchings1(self):
         cnt = CompileCounter()

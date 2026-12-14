@@ -386,6 +386,9 @@ class TypeDictSource(ChainedSource):
         codegen(self.base)
         codegen.extend_output(codegen.create_load_attrs("__dict__"))
 
+    def reconstruct_pycode(self, codegen: "PyCodegen") -> str:
+        return f"{self.base.reconstruct_pycode(codegen)}.__dict__"
+
     @property
     def _name_template(self) -> str:
         # type(ob).__dict__ can return a proxy of the dict. But in the C++
@@ -437,6 +440,9 @@ class TypeMROSource(ChainedSource):
     def reconstruct(self, codegen: "PyCodegen") -> None:
         codegen(self.base)
         codegen.extend_output(codegen.create_load_attrs("__mro__"))
+
+    def reconstruct_pycode(self, codegen: "PyCodegen") -> str:
+        return f"{self.base.reconstruct_pycode(codegen)}.__mro__"
 
     @property
     def _name_template(self) -> str:
@@ -817,6 +823,13 @@ class GetItemSource(ChainedSource):
             codegen.append_output(codegen.create_load_const(self.index))
         codegen.append_output(create_binary_subscr())
 
+    def reconstruct_pycode(self, codegen: "PyCodegen") -> str:
+        base = self.base.reconstruct_pycode(codegen)
+        if self.index_is_slice:
+            index = self.unpack_slice()
+            return f"{base}[{index.start!r}:{index.stop!r}:{index.step!r}]"
+        return f"{base}[{self.index!r}]"
+
     def unpack_slice(self) -> slice:
         if not self.index_is_slice:
             raise AssertionError("unpack_slice called but index is not a slice")
@@ -1172,6 +1185,9 @@ class TypeSource(ChainedSource):
         codegen.add_push_null(lambda: codegen.load_import_from("builtins", "type"))
         codegen(self.base)
         codegen.extend_output(create_call_function(1, False))
+
+    def reconstruct_pycode(self, codegen: "PyCodegen") -> str:
+        return f"__import__('builtins').type({self.base.reconstruct_pycode(codegen)})"
 
     @property
     def _name_template(self) -> str:
