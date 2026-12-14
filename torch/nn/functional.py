@@ -8216,15 +8216,24 @@ def flex_scaled_grouped_mm(
 
     The first eight arguments match :func:`scaled_grouped_mm`; ``offs`` and
     ``output_dtype`` are keyword-only, and ``bias`` is omitted (express bias
-    addition inside ``epilogue_fn`` instead). Currently supported is MXFP8
-    (``ScalingType.BlockWise1x32`` with ``SwizzleType.SWIZZLE_32_4_4`` on both
-    operands) with variable-length M: 2-D k-major ``float8_e4m3fn`` ``mat_a``
-    of shape ``[total_M, K]`` and 3-D ``mat_b`` of shape ``[num_groups, K, N]``,
-    producing ``bfloat16`` output of shape ``[total_M, N]``. Scales use the
-    per-group blocked layout of :func:`scaled_grouped_mm`: ``scale_a``
-    concatenates each group's blocked scales (rows padded to 128) in offset
-    order, and ``scale_b`` has shape
-    ``[num_groups, round_up(N, 128) * round_up(K // 32, 4)]``. Epilogue
+    addition inside ``epilogue_fn`` instead). Groups split M: ``mat_a`` is a
+    2-D k-major ``float8_e4m3fn`` tensor of shape ``[total_M, K]``, ``mat_b`` a
+    3-D ``float8_e4m3fn`` tensor of shape ``[num_groups, K, N]``, and the
+    output has shape ``[total_M, N]``. Both operands use the same recipe:
+
+    - MXFP8: ``ScalingType.BlockWise1x32`` with ``SwizzleType.SWIZZLE_32_4_4``
+      and ``bfloat16`` output. Scales use the per-group blocked layout of
+      :func:`scaled_grouped_mm`: ``scale_a`` concatenates each group's blocked
+      scales (rows padded to 128) in offset order, and ``scale_b`` has shape
+      ``[num_groups, round_up(N, 128) * round_up(K // 32, 4)]``.
+    - ``ScalingType.TensorWise``: each float32 scale holds one value shared by
+      all groups or one value per group. Output may be ``bfloat16``,
+      ``float16``, or ``float32``.
+    - ``ScalingType.RowWise``: float32 ``scale_a`` of shape ``[total_M]`` and
+      ``scale_b`` of shape ``[num_groups, N]``, with ``bfloat16`` output.
+
+    TensorWise and RowWise scales are constant along K, so the fused kernel
+    multiplies them into the float32 accumulator before ``epilogue_fn``. Epilogue
     captures, auxiliary outputs, and fused reductions follow
     :func:`flex_grouped_mm`'s variable-length-M rules. Execution requires
     ``backend="QUACK"`` (which ``"AUTO"`` selects by default); compiled
@@ -8244,13 +8253,10 @@ def flex_scaled_grouped_mm(
         scale_recipe_b (ScalingType | list[ScalingType]): Scaling recipe for
             ``mat_b``.
         swizzle_a (SwizzleType | list[SwizzleType], optional): Scale swizzle
-            pattern for ``scale_a`` (required for all currently supported
-            recipes; default ``None`` preserves :func:`scaled_grouped_mm`
-            parity).
+            pattern for ``scale_a``: ``SWIZZLE_32_4_4`` for MXFP8; ``None`` (the
+            default) or ``NO_SWIZZLE`` for TensorWise and RowWise.
         swizzle_b (SwizzleType | list[SwizzleType], optional): Scale swizzle
-            pattern for ``scale_b`` (required for all currently supported
-            recipes; default ``None`` preserves :func:`scaled_grouped_mm`
-            parity).
+            pattern for ``scale_b``, as for ``swizzle_a``.
         offs (Tensor): 1-D ``int32`` cumulative group end-offset tensor along M.
         output_dtype (torch.dtype, optional): Output dtype of the scaled grouped
             GEMM passed to ``epilogue_fn``. Default: ``torch.bfloat16``.
@@ -8299,6 +8305,13 @@ def flex_scaled_grouped_mm(
         ...     y = torch.nn.functional.gelu(acc + bias)
         ...     return y, y.float().view(y.shape[0], -1, 32).abs().amax(-1)
         >>> y, block_amax = experts(x, w, x_scale, w_scale, offs, gelu_and_block_amax)
+        >>> # RowWise fp8: float32 per-token scales [total_M] and per-expert column
+        >>> # scales [num_groups, N]; no swizzle.
+        >>> RW = torch.nn.functional.ScalingType.RowWise
+        >>> y = torch.compile(torch.nn.functional.flex_scaled_grouped_mm)(
+        ...     x, w, x_rowwise_scale, RW, w_rowwise_scale, RW,
+        ...     offs=offs, epilogue_fn=torch.nn.functional.silu,
+        ... )
     """
     return _call_flex_gemm(
         scaled_grouped_mm,

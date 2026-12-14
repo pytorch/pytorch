@@ -415,6 +415,7 @@ def scaled_mm_enum_values(
 _BLOCKWISE_1X16 = torch.nn.functional.ScalingType.BlockWise1x16.value
 _BLOCKWISE_1X32 = torch.nn.functional.ScalingType.BlockWise1x32.value
 _TENSORWISE = torch.nn.functional.ScalingType.TensorWise.value
+_ROWWISE = torch.nn.functional.ScalingType.RowWise.value
 _SWIZZLE_32_4_4 = torch.nn.functional.SwizzleType.SWIZZLE_32_4_4.value
 _NO_SWIZZLE = torch.nn.functional.SwizzleType.NO_SWIZZLE.value
 # Per-operand scale recipe -> (QuACK format, required swizzles, data dtype,
@@ -506,30 +507,31 @@ def validate_scaled_grouped_mm(
     swizzle_b: Sequence[int],
     offs: torch.Tensor | None,
     output_dtype: torch.dtype | None,
-) -> str:
-    """Validate the fused variable-length-M MXFP8 grouped operands.
+) -> str | None:
+    """Validate the fused variable-length-M scaled grouped operands.
 
-    Scales use the public per-group SWIZZLE_32_4_4 layout of
+    Returns the QuACK block-scaled format for MXFP8, or None for TensorWise and
+    RowWise. Those scales are constant along K, so they factor out of each dot
+    product: lowering runs QuACK's plain fp8 GEMM and multiplies the fp32
+    accumulator by them before ``epilogue_fn``.
+
+    MXFP8 scales use the public per-group SWIZZLE_32_4_4 layout of
     ``F.scaled_grouped_mm``: 2-D A scales concatenate each group's blocked
     scales (rows padded to 128) in offset order; 3-D B scales are
-    ``(groups, blocked_N * blocked_K)``.
+    ``(groups, blocked_N * blocked_K)``. A TensorWise scale holds one value
+    shared by all groups or one value per group; RowWise scales are
+    ``[total_M]`` for A and ``[groups, N]`` for B.
     """
-    if tuple(recipe_a) != (_BLOCKWISE_1X32,) or tuple(recipe_b) != (_BLOCKWISE_1X32,):
+    recipe = tuple(recipe_a)
+    if recipe != tuple(recipe_b) or recipe not in (
+        (_BLOCKWISE_1X32,),
+        (_TENSORWISE,),
+        (_ROWWISE,),
+    ):
         raise NotImplementedError(
             "FlexGEMM scaled grouped GEMMs support only matching BlockWise1x32 "
-            "MXFP8 recipes"
+            "MXFP8, TensorWise, or RowWise recipes"
         )
-    format_name = validate_scaled_mm(
-        mat_a,
-        mat_b,
-        scale_a,
-        scale_b,
-        recipe_a,
-        recipe_b,
-        swizzle_a,
-        swizzle_b,
-        op_name="scaled grouped GEMM",
-    )
     if mat_a.ndim != 2 or mat_b.ndim != 3:
         raise NotImplementedError(
             "FlexGEMM scaled grouped GEMMs support only variable-length M "
@@ -556,11 +558,87 @@ def validate_scaled_grouped_mm(
             "FlexGEMM scaled grouped GEMMs require a 1-D int32 offs tensor with "
             "one end offset per mat_b group"
         )
+    if recipe != (_BLOCKWISE_1X32,):
+        validate_fp8_accumulator_scales(
+            mat_a, mat_b, scale_a, scale_b, recipe, swizzle_a, swizzle_b, output_dtype
+        )
+        return None
+    format_name = validate_scaled_mm(
+        mat_a,
+        mat_b,
+        scale_a,
+        scale_b,
+        recipe_a,
+        recipe_b,
+        swizzle_a,
+        swizzle_b,
+        op_name="scaled grouped GEMM",
+    )
     if output_dtype not in (None, torch.bfloat16):
         raise NotImplementedError(
             "FlexGEMM MXFP8 scaled grouped GEMMs require output_dtype=torch.bfloat16"
         )
     return format_name
+
+
+def validate_fp8_accumulator_scales(
+    mat_a: torch.Tensor,
+    mat_b: torch.Tensor,
+    scale_a: Sequence[torch.Tensor],
+    scale_b: Sequence[torch.Tensor],
+    recipe: tuple[int, ...],
+    swizzle_a: Sequence[int],
+    swizzle_b: Sequence[int],
+    output_dtype: torch.dtype | None,
+) -> None:
+    """Validate varlen-M TensorWise or RowWise scales, which apply to the accumulator.
+
+    Narrows the eager ``F.scaled_grouped_mm`` contract: both inputs must be
+    ``float8_e4m3fn`` (QuACK needs matching A/B dtypes), and swizzles must be
+    omitted or ``NO_SWIZZLE`` rather than ignored. Unlike eager, scale strides
+    are not checked; lowering copies scales QuACK cannot read in place.
+    """
+    name = "TensorWise" if recipe == (_TENSORWISE,) else "RowWise"
+    if mat_a.dtype != torch.float8_e4m3fn or mat_b.dtype != torch.float8_e4m3fn:
+        raise NotImplementedError(
+            f"FlexGEMM {name} scaled grouped GEMMs require float8_e4m3fn inputs"
+        )
+    if (
+        len(scale_a) != 1
+        or len(scale_b) != 1
+        or scale_a[0].dtype != torch.float32
+        or scale_b[0].dtype != torch.float32
+        or tuple(swizzle_a) not in ((), (_NO_SWIZZLE,))
+        or tuple(swizzle_b) not in ((), (_NO_SWIZZLE,))
+    ):
+        raise NotImplementedError(
+            f"FlexGEMM {name} scaled grouped GEMMs require one unswizzled float32 "
+            "scale per operand"
+        )
+    groups, n = mat_b.shape[0], mat_b.shape[2]
+    if recipe == (_TENSORWISE,):
+        if output_dtype not in (None, torch.bfloat16, torch.float16, torch.float32):
+            raise NotImplementedError(
+                "FlexGEMM TensorWise scaled grouped GEMMs support bfloat16, "
+                "float16, and float32 outputs"
+            )
+        if not all(
+            scale.numel() == 1 or scale.shape == (groups,)
+            for scale in (scale_a[0], scale_b[0])
+        ):
+            raise NotImplementedError(
+                "FlexGEMM TensorWise scales must hold one value or one value per group"
+            )
+        return
+    if output_dtype not in (None, torch.bfloat16):
+        raise NotImplementedError(
+            "FlexGEMM RowWise scaled grouped GEMMs require output_dtype=torch.bfloat16"
+        )
+    if scale_a[0].shape != (mat_a.shape[0],) or scale_b[0].shape != (groups, n):
+        raise NotImplementedError(
+            "FlexGEMM RowWise scaled grouped GEMMs require [total_M] A scales "
+            "and [groups, N] B scales"
+        )
 
 
 @dataclasses.dataclass(frozen=True)

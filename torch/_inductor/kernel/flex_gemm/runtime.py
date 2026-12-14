@@ -258,6 +258,7 @@ def flex_gemm_epimod(
         return epimod
 
     from torch._inductor.kernel.flex_gemm.quack_ops.col_load import ScalarColVecLoad
+    from torch._inductor.kernel.flex_gemm.quack_ops.group_scalar import GroupScalarLoad
     from torch._inductor.kernel.flex_gemm.quack_ops.interleaved import (
         InterleavedMainStore,
         InterleavedTileLoad,
@@ -271,6 +272,9 @@ def flex_gemm_epimod(
         "col": epi_ops.ColVecLoad,
         "tile": epi_ops.TileLoad,
         "interleaved": InterleavedTileLoad,
+        # Varlen-M per-group operands: [groups] scalars and [groups, N] rows.
+        "group_scalar": GroupScalarLoad,
+        "group_row": epi_ops.RowVecLoad,
     }
     ops: dict[str, Any] = {}
     for index, (arg_dtype, kind) in enumerate(
@@ -435,8 +439,10 @@ def gemm_epilogue(
     ``cu_seqlens_m`` (``[0, *offs]``, int32) selects grouped_mm's varlen-M path:
     ``a`` is ``[total_m, K]`` and ``b`` is per-group ``[E, K, N]``. Captured
     row/col vectors are always passed rank-1; QuACK shares a row across groups
-    and offsets a ``[total_m]`` column per group. ``cu_seqlens_k`` instead segments
-    the reduction of ``a[M, total_k] @ b[total_k, N]`` into ``out[E, M, N]``.
+    and offsets a ``[total_m]`` column per group. ``group_row`` (``[E, N]``)
+    and ``group_scalar`` (``[E]``) operands are indexed by each tile's group.
+    ``cu_seqlens_k`` instead segments the reduction of
+    ``a[M, total_k] @ b[total_k, N]`` into ``out[E, M, N]``.
     """
     if cu_seqlens_k is not None and out.numel() == 0:
         return out
