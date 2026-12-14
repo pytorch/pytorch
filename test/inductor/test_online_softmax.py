@@ -3,20 +3,24 @@
 import math
 import os
 import unittest
+from unittest import mock
 
 import torch
 import torch._inductor.config as inductor_config
 import torch.nn.functional as F
 from torch._dynamo.utils import rmse, same
+from torch._inductor.codegen.common import BackendFeature
+from torch._inductor.codegen.triton import TritonScheduling
 from torch._inductor.runtime.hints import DeviceProperties
 from torch._inductor.test_case import run_tests, TestCase
 from torch._inductor.utils import run_and_get_code
+from torch.testing._internal.common_device_type import instantiate_device_type_tests
 from torch.testing._internal.common_utils import (
     instantiate_parametrized_tests,
-    IS_LINUX,
     parametrize,
 )
 from torch.testing._internal.inductor_utils import GPU_TYPE, HAS_GPU, HAS_TRITON
+from torch.utils._ordered_set import OrderedSet
 
 
 DO_PERF_TEST = os.environ.get("DO_PERF_TEST") == "1"
@@ -118,6 +122,15 @@ class TestOnlineSoftmax(TestCase):
 
         self.assertEqual(wrapper_code.count("for r0_offset in"), 2)
         self.assertTrue("online_softmax_reduce" in wrapper_code)
+
+    @inductor_config.patch(force_disable_caches=True)
+    def test_no_online_softmax_without_backend_feature(self):
+        features = OrderedSet(TritonScheduling.backend_features)
+        features.discard(BackendFeature.ONLINE_SOFTMAX)
+        with mock.patch.object(TritonScheduling, "backend_features", features):
+            wrapper_code = self.get_softmax_wrapper(V=2048)
+
+        self.assertEqual(wrapper_code.count("for r0_offset in"), 3)
 
     def test_no_online_softmax_for_cpu(self):
         code = self.get_softmax_wrapper(V=2048, device="cpu")
@@ -804,8 +817,22 @@ class TestScalarAccumulators(TestCase):
         self.assertIn("YBLOCK", code)
 
 
+class TestOnlineSoftmaxDevice(TestCase):
+    def test_no_online_softmax_for_integer_input(self, device):
+        def f(x):
+            return (x - x.amax(dim=-1, keepdim=True)).exp().sum(dim=-1, keepdim=True)
+
+        x = torch.randint(-8, 8, (32, 2048), dtype=torch.int32, device=device)
+        act, (code,) = run_and_get_code(torch.compile(f), x)
+        self.assertNotIn("online_softmax_reduce", code)
+        self.assertEqual(act, f(x))
+
+
+instantiate_device_type_tests(
+    TestOnlineSoftmaxDevice, globals(), only_for=GPU_TYPE, allow_xpu=True
+)
 instantiate_parametrized_tests(TestOnlineSoftmax)
 
 if __name__ == "__main__":
-    if IS_LINUX and HAS_GPU and HAS_TRITON:
+    if HAS_GPU and HAS_TRITON:
         run_tests()
