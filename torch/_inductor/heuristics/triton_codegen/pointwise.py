@@ -21,6 +21,10 @@ from torch._inductor.utils import is_gfx1250_arch
 if TYPE_CHECKING:
     from collections.abc import Callable
 
+    from triton import Config
+else:
+    from torch._inductor.runtime.triton_compat import Config
+
 
 # ----------------------------------------------------------------------
 # Default (CUDA) pointwise heuristic
@@ -41,14 +45,40 @@ class PointwiseHeuristic(CodegenConfigHeuristics):
         inductor_meta: dict[str, Any] | None = None,
         triton_meta: dict[str, Any] | None = None,
     ) -> list[Any]:
+        from torch._inductor.runtime.triton_heuristics import is_deterministic_mode
+
         inductor_meta = inductor_meta or {}
         n = len(size_hints)
+        extra_configs: list[Config] = []
+        if (
+            triton_meta is not None
+            and triton_meta["device"].cc in (100, 103)  # B200/GB200, B300/GB300
+            and n <= 2
+            and inductor_meta.get("autotune_pointwise", True)
+            and not is_deterministic_mode(inductor_meta)
+        ):
+            # Autotuning config derived from comprehensively benchmarking inductor
+            # kernels in 13 top ads models on GB300
+            if n == 1:
+                extra_configs.append(triton_config_fn(size_hints, 2048, num_warps=4))
+            elif tile_hint == TileHint.SQUARE:
+                extra_configs.append(triton_config_fn(size_hints, 256, 32, num_warps=8))
+            else:
+                extra_configs.append(
+                    triton_config_fn(size_hints, 16, 128, num_warps=16)
+                )
         if n == 1:
-            return self._configs_1d(
+            if inductor_meta.get("tma_variant"):
+                # 1D bulk TMA copies prefer a wider block with 2 warps on sm90+ (#187175);
+                # triton_config raises blocks of 128+ elements to 4 warps (#97950).
+                xblock = min(2 * bs, size_hints["x"])
+                return [Config({"XBLOCK": xblock}, num_warps=2, num_stages=1)]
+            configs = self._configs_1d(
                 size_hints, bs, hinted_configs, triton_config_fn, inductor_meta
             )
+            return configs + extra_configs
         if n == 2:
-            return self._configs_2d(
+            configs = self._configs_2d(
                 size_hints,
                 bs,
                 hinted_configs,
@@ -56,10 +86,12 @@ class PointwiseHeuristic(CodegenConfigHeuristics):
                 tile_hint,
                 inductor_meta,
             )
+            return configs + extra_configs
         if n >= 3:
-            return self._configs_3d(
+            configs = self._configs_3d(
                 size_hints, bs, hinted_configs, triton_config_fn, inductor_meta
             )
+            return configs + extra_configs
         raise NotImplementedError(f"size_hints: {size_hints}")
 
     def _configs_1d(
@@ -139,18 +171,7 @@ class ROCmPointwiseHeuristic(PointwiseHeuristic):
         inductor_meta: dict[str, Any] | None = None,
         triton_meta: dict[str, Any] | None = None,
     ) -> list[Any]:
-        device = (triton_meta or {}).get("device")
-        if (
-            len(size_hints) == 1
-            and device is not None
-            and is_gfx1250_arch(str(device.cc))
-            # A combo kernel's size hint is not its sub-kernels' sizes.
-            and "combo_grid_meta" not in (inductor_meta or {})
-        ):
-            return self._gfx1250_configs_1d(
-                size_hints, bs, hinted_configs, triton_config_fn, inductor_meta or {}
-            )
-        return super().get_configs(
+        configs = super().get_configs(
             size_hints,
             bs,
             triton_config_fn,
@@ -158,27 +179,31 @@ class ROCmPointwiseHeuristic(PointwiseHeuristic):
             tile_hint=tile_hint,
             inductor_meta=inductor_meta,
         )
+        device = (triton_meta or {}).get("device")
+        if (
+            len(size_hints) == 1
+            and len(configs) > 1
+            and device is not None
+            and is_gfx1250_arch(str(device.cc))
+            # A combo kernel's size hint is not its sub-kernels' sizes.
+            and "combo_grid_meta" not in (inductor_meta or {})
+        ):
+            # On wave32 gfx1250, one-wave work-groups win in two cases the list
+            # above misses: a block that covers a whole row of the common
+            # `x0 = xindex % K` index pattern keeps the row index uniform per
+            # program (per-row loads and math once per wave, not per element),
+            # and a single wave with 16 elements per lane keeps more bytes in
+            # flight without barriers. Autotuning picks them only where they win.
+            from torch._inductor.runtime.triton_heuristics import unique_configs
 
-    def _gfx1250_configs_1d(
-        self, size_hints, bs, hinted_configs, triton_config_fn, inductor_meta
-    ):
-        # On wave32 gfx1250, one-wave work-groups win in two cases the list
-        # above misses: a block that covers a whole row of the common
-        # `x0 = xindex % K` index pattern keeps the row index uniform per
-        # program (per-row loads and math once per wave, not per element), and
-        # a single wave with 16 elements per lane keeps more bytes in flight
-        # without barriers. Autotuning picks them only where they win.
-        configs = self._configs_1d(
-            size_hints, bs, hinted_configs, triton_config_fn, inductor_meta
-        )
-        if len(configs) > 1:
-            configs.extend(
-                triton_config_fn(size_hints, block, num_warps=num_warps)
-                for block, num_warps in ((128, 1), (256, 1), (512, 1), (512, 2))
+            configs = unique_configs(
+                configs
+                + [
+                    triton_config_fn(size_hints, block, num_warps=num_warps)
+                    for block, num_warps in ((128, 1), (256, 1), (512, 1), (512, 2))
+                ]
             )
-        from torch._inductor.runtime.triton_heuristics import unique_configs
-
-        return unique_configs(configs)
+        return configs
 
     def _configs_1d(
         self, size_hints, bs, hinted_configs, triton_config_fn, inductor_meta
