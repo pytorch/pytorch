@@ -3046,6 +3046,8 @@ class TestNoWorkflowSetsAnUnmodelledEnvironmentName(unittest.TestCase):
     # its only reader, and uses it rather than a second copy that could drift.
     STAGE2_ENV_KEYS = frozenset(
         (
+            # GITHUB_TOKEN for publish's download of a held-back review.
+            "ACTIONS_TOKEN",
             # Whoever triggered Stage 1, read by prepare's bot allowlist.
             "ACTOR",
             "ACTOR_TYPE",
@@ -3102,6 +3104,7 @@ class TestNoWorkflowSetsAnUnmodelledEnvironmentName(unittest.TestCase):
             "TRIGGER_LABEL",
             "TRIGGER_RUN_ID",
             "TRUSTED_SHA",
+            "WITHHELD_FILE",
         )
     )
 
@@ -3125,6 +3128,7 @@ class TestNoWorkflowSetsAnUnmodelledEnvironmentName(unittest.TestCase):
     # session — every one of the 328 tests green. Measured.
     PINNED_ENV_VALUES = {
         "PR_DIR": "${{ github.workspace }}/pr",
+        "WITHHELD_FILE": "withheld/withheld.json",
     }
 
     def test_every_path_valued_variable_points_into_the_tree_it_names(self):
@@ -3457,6 +3461,7 @@ class TestEveryStageTwoJobChecksOutWhatItsRoleAllows(unittest.TestCase):
                 "announce": {"contents": "read", "pull-requests": "write"},
                 "review": {"contents": "read", "id-token": "write"},
                 "publish": {
+                    "actions": "read",
                     "contents": "read",
                     "id-token": "write",
                     "pull-requests": "write",

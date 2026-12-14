@@ -1369,6 +1369,8 @@ jobs:
     # reach of the job that runs untrusted code.
     environment: bedrock
     permissions:
+      # To download the review an earlier run held back for this re-run.
+      actions: read
       contents: read
       id-token: write
       pull-requests: write
@@ -1461,6 +1463,35 @@ jobs:
           aws s3 cp terminal.json \
             "s3://${S3_BUCKET}/${S3_PREFIX}/${{ github.repository }}/${{ github.run_id }}_${{ github.run_attempt }}_terminal.json"
 
+      - name: Fetch the review an earlier run held back
+        # Only for a re-run that run requested and that has no review of its
+        # own; the post step then posts the held-back one. GITHUB_TOKEN for
+        # the download: the App token has no `actions` scope.
+        # Not after a cancelled review: the per-PR concurrency above cancels
+        # it for a newer run, which is still reviewing.
+        if: needs.review.result != 'cancelled'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token || secrets.GITHUB_TOKEN }}
+          ACTIONS_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ needs.prepare.outputs.pr_number }}
+          REVIEWED_SHA: ${{ needs.prepare.outputs.head_sha }}
+        run: |
+          set -euo pipefail
+          HELD_RUN=$(python3 scripts/pr_review/post_review.py --withheld-run terminal.json)
+          [[ "$HELD_RUN" =~ ^[0-9]+$ ]] || exit 0
+          # Retried like the Stage-1 download in `prepare`, for the same reason.
+          for attempt in 1 2 3; do
+            rm -rf withheld
+            if GH_TOKEN="$ACTIONS_TOKEN" gh run download "$HELD_RUN" --repo "$REPO" \
+                 --name hardened-pr-review-withheld --dir withheld; then
+              exit 0
+            fi
+            sleep $(( attempt * 5 ))
+          done
+          echo "::warning::could not download the review run ${HELD_RUN} held back"
+
       - name: Post the automated review on the PR
         # Posts the verdict, or the too-large notice on a `skipped_too_large`
         # row, as a GitHub review and hides the previous one.
@@ -1477,7 +1508,19 @@ jobs:
           CONVERSATION_FETCHED_AT: ${{ needs.prepare.outputs.fetched_at }}
           REVIEW_LABEL: ${{ env.REVIEW_LABEL }}
           DONE_LABEL: ${{ env.DONE_LABEL }}
+          WITHHELD_FILE: withheld/withheld.json
         run: python3 scripts/pr_review/post_review.py --row-file terminal.json
+
+      - name: Keep the review held back for a re-run
+        # withheld.json exists only if the step above asked for a re-run
+        # instead of posting. Public like the verdict artifact, and the same
+        # sanitized text.
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: hardened-pr-review-withheld
+          path: withheld.json
+          retention-days: 7
+          if-no-files-found: ignore
 
       - name: Put back the previous review if this run did not replace it
         # `always()`: a failed step above must not leave the mark standing.
