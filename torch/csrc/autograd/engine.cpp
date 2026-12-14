@@ -750,8 +750,7 @@ void GraphTask::mark_as_completed_and_run_post_processing() {
     std::vector<std::function<void()>> callbacks_to_destroy;
     {
       std::lock_guard<std::mutex> cb_lock(final_callbacks_lock_);
-      callbacks_to_destroy = std::move(final_callbacks_);
-      final_callbacks_.clear();
+      callbacks_to_destroy.swap(final_callbacks_);
     }
   };
 
