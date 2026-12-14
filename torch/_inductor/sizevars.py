@@ -1498,10 +1498,12 @@ class SizeVarAllocator:
         ):
             return expr
         expr = self.remove_precomputed_replacements(expr)
-        # Unbacked sizes are bound by graph operations, not at wrapper entry.
-        # Keep their expressions explicit so pre-codegen template fusion checks
-        # cannot emit a psN definition before the defining uN op runs.
-        if free_unbacked_symbols(expr):
+        # Unbacked sizes not bound by graph inputs are defined by graph ops, not
+        # at wrapper entry. Keep their expressions explicit so pre-codegen
+        # template fusion checks cannot emit a psN definition before the
+        # defining uN op runs.
+        input_symbols = getattr(V.graph, "input_symbols", ())
+        if any(s not in input_symbols for s in free_unbacked_symbols(expr)):
             return expr
         if expr not in self.precomputed_replacements:
             sym = sympy_index_symbol_with_prefix(

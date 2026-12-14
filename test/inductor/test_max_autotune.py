@@ -4258,6 +4258,7 @@ class TestMaxAutotune(TestCase):
             num_consumer_groups=0,
             num_buffers_warp_spec=0,
             kwargs={},
+            index_dtype="tl.int32",
         )
         self.assertIsNone(
             GeneratedCodeCache().make_key(workspace_args=ws_args, **cache_key_kwargs)
