@@ -3688,7 +3688,7 @@ def constant_fold(
     args: list[VariableTracker],
     kwargs: dict[str, VariableTracker],
 ) -> VariableTracker:
-    if not check_unspec_or_constant_args(args, kwargs):
+    if not check_constant_args(args, kwargs):
         unimplemented(
             gb_type="constant_fold on non-constant arguments",
             context=f"{fn.__name__}(*{args}, **{kwargs})",

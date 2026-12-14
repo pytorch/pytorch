@@ -21511,6 +21511,18 @@ def forward(self, L_x_ : torch.Tensor):
         opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
         self.assertEqual(fn(torch.zeros(1)), opt_fn(torch.zeros(1)))
 
+    def test_constant_fold_builtin_on_unspecialized_float(self):
+        # random.random() traces to an UnspecializedPythonVariable, which has no
+        # constant value, so complex() must graph break rather than fold.
+        def fn(x):
+            return x * complex(random.random(), random.random()).real
+
+        x = torch.ones(3)
+        random.seed(0)
+        ref = fn(x)
+        random.seed(0)
+        self.assertEqual(torch.compile(fn, backend="eager")(x), ref)
+
     @torch._dynamo.config.patch(recompile_limit=2)
     def test_compile_exec_function_no_cache_thrash(self):
         # Issue #124269: exec'd functions must not go through wrap_inline,
