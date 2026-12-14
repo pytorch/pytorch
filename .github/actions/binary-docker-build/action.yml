@@ -35,11 +35,22 @@ runs:
       with:
         aws-role-to-assume: arn:aws:iam::308535385114:role/arc
 
+    # Shared by the build and the Hugging Face push below
+    - name: Compute the image tag
+      id: meta
+      shell: bash
+      run: |
+        # checkout-pytorch may leave the tree owned by a different uid than the
+        # step user on ARC; avoid git's "dubious ownership" error for rev-parse.
+        git config --global --add safe.directory "${GITHUB_WORKSPACE}"
+        echo "ci-folder-sha=$(git rev-parse HEAD:.ci/docker)" >> "${GITHUB_OUTPUT}"
+
     # OSDC/ARC has no host docker daemon; build_with_remote_buildkit.sh
     # registers the remote builder and runs build.sh (which honors
     # REMOTE_BUILDKIT, see .ci/docker/build.sh) with the cold-pool retry.
     - name: Build (and, on push, publish) via remote BuildKit
       env:
+        CI_FOLDER_SHA: ${{ steps.meta.outputs.ci-folder-sha }}
         REMOTE_BUILDKIT: "1"
         DOCKER_TOKEN: ${{ inputs.DOCKER_TOKEN }}
         DOCKER_ID: ${{ inputs.DOCKER_ID }}
@@ -50,14 +61,9 @@ runs:
       run: |
         set -euxo pipefail
 
-        # checkout-pytorch may leave the tree owned by a different uid than the
-        # step user on ARC; avoid git's "dubious ownership" error for rev-parse.
-        git config --global --add safe.directory "${GITHUB_WORKSPACE}"
-
         GITHUB_REF=${GITHUB_REF:-$(git symbolic-ref -q HEAD || git describe --tags --exact-match)}
         GIT_BRANCH_NAME=${GITHUB_REF##*/}
         GIT_COMMIT_SHA=${GITHUB_SHA:-$(git rev-parse HEAD)}
-        CI_FOLDER_SHA=$(git rev-parse HEAD:.ci/docker)
 
         # ciflow/docker -> ECR content-addressed tag (<variant>-<.ci/docker hash>); else Docker Hub branch/commit/hash tags (+ floating from main)
         if [[ "${GITHUB_REF:-}" == refs/tags/ciflow/docker/* ]]; then
@@ -93,6 +99,16 @@ runs:
 
     # Experimental: the Hugging Face registry is Xet-backed, and uncompressed
     # layers let it deduplicate what an image shares with its previous builds.
+    - name: Login to Hugging Face Container Registry
+      if: github.event_name == 'push' && github.ref == 'refs/heads/main' && inputs.HF_TOKEN != ''
+      continue-on-error: true
+      uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
+      with:
+        registry: cr.hf.co
+        # Ignored by cr.hf.co, the token identifies the user
+        username: pytorch
+        password: ${{ inputs.HF_TOKEN }}
+
     - name: Push image to Hugging Face (experimental)
       if: github.event_name == 'push' && github.ref == 'refs/heads/main' && inputs.HF_TOKEN != ''
       continue-on-error: true
@@ -100,29 +116,11 @@ runs:
         HF_TOKEN: ${{ inputs.HF_TOKEN }}
         DOCKER_IMAGE_NAME: ${{ inputs.docker-image-name }}
         DOCKER_IMAGE_PREFIX: ${{ inputs.custom-tag-prefix }}
+        CI_FOLDER_SHA: ${{ steps.meta.outputs.ci-folder-sha }}
       shell: bash
+      # Composite steps have no timeout-minutes, so bound it here
       run: |
-        set -eo pipefail
-
-        CI_FOLDER_SHA=$(git rev-parse HEAD:.ci/docker)
-        SRC="docker.io/pytorch/${DOCKER_IMAGE_NAME}:${DOCKER_IMAGE_PREFIX}-${CI_FOLDER_SHA}"
-        REPO="cr.hf.co/pytorch/${DOCKER_IMAGE_NAME}"
-        DST="${REPO}:${DOCKER_IMAGE_PREFIX}-${CI_FOLDER_SHA}"
-
-        echo "${HF_TOKEN}" | docker login cr.hf.co -u pytorch --password-stdin
-
-        # Pushes don't create the repo, so we create it manually (fails harmlessly).
-        curl -sf -X POST "https://huggingface.co/api/containers/pytorch/${DOCKER_IMAGE_NAME}" \
-          -H "Authorization: Bearer ${HF_TOKEN}" -H "Content-Type: application/json" \
-          -d '{"private": false}' >/dev/null || true
-
-        # Push the image built above (from Docker Hub) with uncompressed layers
-        mkdir -p hf-mirror
-        echo "FROM ${SRC}" > hf-mirror/Dockerfile
-        docker buildx build hf-mirror \
-          --builder remote-buildkit \
-          --provenance=false \
-          --output "type=image,name=${DST},push=true,compression=uncompressed,force-compression=true"
-
-        # Move the floating tag, as on Docker Hub
-        docker buildx imagetools create -t "${REPO}:${DOCKER_IMAGE_PREFIX}" "${DST}"
+        timeout 60m bash .github/scripts/push_to_hf_registry.sh \
+          "docker.io/pytorch/${DOCKER_IMAGE_NAME}:${DOCKER_IMAGE_PREFIX}-${CI_FOLDER_SHA}" \
+          "cr.hf.co/pytorch/${DOCKER_IMAGE_NAME}:${DOCKER_IMAGE_PREFIX}-${CI_FOLDER_SHA}" \
+          "${DOCKER_IMAGE_PREFIX}"
