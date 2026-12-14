@@ -2610,9 +2610,7 @@ def forward(self, x_1):
             y = torch.empty(other_size, 3)
         self._check_fast_comparison(mode, x, y, "slow backed size oblivious")
 
-    def _check_fast_comparison(
-        self, mode, x, y, label, *, name="ne", symbolic=True
-    ):
+    def _check_fast_comparison(self, mode, x, y, label, *, name="ne", symbolic=True):
         from torch._subclasses import fake_impls
 
         if isinstance(mode, CppFakeTensorMode):

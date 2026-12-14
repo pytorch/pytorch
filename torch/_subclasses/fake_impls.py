@@ -2772,7 +2772,8 @@ def get_fast_op_impls() -> dict[OpOverload, Callable[..., Any]]:
             type_promotion_kind=ELEMENTWISE_TYPE_PROMOTION_KIND.INT_TO_FLOAT,
         )
     )
-    # le.Tensor already has a SymInt-aware C++ meta kernel.
+    # Keep le.Tensor and eq.Tensor on the C++ meta path so device conflicts
+    # still go through _resolve_device_conflict instead of the Python refs.
     for op, ref in (
         (torch.ops.aten.ne.Tensor, torch._refs.ne),
         (torch.ops.aten.lt.Tensor, torch._refs.lt),
