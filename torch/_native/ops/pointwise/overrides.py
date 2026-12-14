@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import math
 import threading
+import warnings
 from typing import Any, get_args, TYPE_CHECKING
 
 import torch
@@ -52,6 +53,7 @@ else:
 
 
 _SUPPORTED = (torch.float16, torch.bfloat16, torch.float32, torch.float64)
+_COMPLEX_CAST_WARNED = False
 
 
 # Float8 conversions use ATen.
@@ -463,6 +465,8 @@ def _storage_view(tensor: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
 def _run_conversion(
     aten_name: str, src: torch.Tensor, target: torch.Tensor
 ) -> torch.Tensor:
+    global _COMPLEX_CAST_WARNED
+
     original = target
     if src.shape != target.shape:
         src = src.expand(target.shape)
@@ -471,6 +475,15 @@ def _run_conversion(
     conjugate = int((src.is_conj() and not zero) != target.is_conj())
     source_bool = src.dtype is torch.bool
     target.data_ptr()
+    if (
+        src.dtype.is_complex
+        and not (target.dtype.is_complex or target.dtype is torch.bool)
+        and (not _COMPLEX_CAST_WARNED or torch.is_warn_always_enabled())
+    ):
+        _COMPLEX_CAST_WARNED = True
+        warnings.warn(
+            "Casting complex values to real discards the imaginary part", stacklevel=2
+        )
     same_bool = source_bool and target.dtype is torch.bool
     linear_bool = (
         same_bool
