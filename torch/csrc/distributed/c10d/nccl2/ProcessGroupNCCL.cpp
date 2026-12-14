@@ -26,7 +26,6 @@
 #include <torch/csrc/distributed/c10d/nccl2/Logging.hpp>
 #include <torch/csrc/distributed/c10d/nccl2/NCCLBootstrap.hpp>
 #include <torch/csrc/distributed/c10d/nccl2/TracingGuard.hpp>
-#include <torch/csrc/distributed/c10d/reducer.hpp>
 
 namespace c10d::nccl2 {
 
@@ -53,112 +52,79 @@ void checkSameDtype(
   return desc.empty() ? name : c10::str(desc, ':', name);
 }
 
-// Size-aware packing for coalesced all-gather / reduce-scatter
-// (TORCH_NCCL_COALESCED_PACKING). NCCL splits a group's channels between its
+// TORCH_NCCL_COALESCED_PACKING: NCCL splits a group's channels between its
 // collectives roughly by size, so with very uneven sizes (per-parameter FSDP)
-// the small collectives share channels and each pays a full ring latency. We
-// copy the collectives smaller than half the largest into staging buffers of
-// about the largest size and issue each buffer as one collective.
-
-// A staging buffer holding several small collectives.
-struct PackedBucket {
+// small collectives share channels and each pays a full ring latency. Copy the
+// collectives smaller than half the largest into one staging collective.
+struct PackedCollective {
   std::vector<size_t> members; // indices into the caller's tensor lists
+  int64_t numel; // per-rank numel of the members, before padding
   at::Tensor output;
 };
 
-// Replaces the small collectives in (inputs, outputs) with packed buckets.
-// Run on the NCCL stream.
-std::vector<PackedBucket> packSmallCollectives(
+// Replaces the small collectives in (inputs, outputs) with one staging
+// collective appended at the end. Run on the NCCL stream.
+std::optional<PackedCollective> packSmallCollectives(
     bool reduce_scatter,
     int64_t world_size,
     std::vector<at::Tensor>& inputs,
     std::vector<at::Tensor>& outputs) {
-  const auto orig_inputs = std::move(inputs);
-  const auto orig_outputs = std::move(outputs);
-  inputs.clear();
-  outputs.clear();
-  // Per-rank shards: all-gather inputs / reduce-scatter outputs.
-  const auto& shards = reduce_scatter ? orig_outputs : orig_inputs;
-  size_t largest = 0;
-  for (const auto& shard : shards) {
-    largest = std::max(largest, shard.nbytes());
-  }
-  std::vector<at::Tensor> small;
-  std::vector<size_t> small_index;
+  const auto& shards = reduce_scatter ? outputs : inputs; // per-rank tensors
+  const auto& largest = *std::max_element(
+      shards.begin(), shards.end(), [](const auto& a, const auto& b) {
+        return a.nbytes() < b.nbytes();
+      });
+  PackedCollective packed{{}, 0, {}};
+  std::vector<at::Tensor> srcs, direct_inputs, direct_outputs;
   for (const auto i : c10::irange(shards.size())) {
-    if (2 * shards[i].nbytes() >= largest) {
-      inputs.push_back(orig_inputs[i]);
-      outputs.push_back(orig_outputs[i]);
+    if (2 * shards[i].nbytes() < largest.nbytes() &&
+        shards[i].scalar_type() == largest.scalar_type()) {
+      packed.members.push_back(i);
+      packed.numel += shards[i].numel();
+      srcs.push_back(inputs[i].view(-1));
     } else {
-      small.push_back(shards[i]);
-      small_index.push_back(i);
+      direct_inputs.push_back(inputs[i]);
+      direct_outputs.push_back(outputs[i]);
     }
   }
-  // Same-dtype buckets, each closed once it reaches the largest size (DDP's
-  // gradient bucketing).
-  const auto bucket_indices =
-      std::get<0>(compute_bucket_assignment_by_size(small, {largest}));
-
-  std::vector<PackedBucket> packed;
-  for (const auto& bucket : bucket_indices) {
-    PackedBucket b;
-    std::vector<at::Tensor> srcs;
-    int64_t total = 0;
-    for (const auto j : bucket) {
-      b.members.push_back(small_index[j]);
-      srcs.push_back(orig_inputs[small_index[j]].view(-1));
-      total += small[j].numel();
-    }
-    if (bucket.size() == 1) {
-      inputs.push_back(orig_inputs[b.members[0]]);
-      outputs.push_back(orig_outputs[b.members[0]]);
-      continue;
-    }
-    // Pad each rank's chunk to 16 bytes: misaligned chunks make NCCL
-    // all-gather markedly slower.
-    const auto opts = srcs[0].options();
-    const int64_t align = std::max<int64_t>(1, 16 / srcs[0].element_size());
-    const int64_t pad = (align - total % align) % align;
-    if (reduce_scatter) {
-      // Rank-major: rank r's chunk is every member's r-th shard.
-      if (pad > 0) {
-        srcs.push_back(at::zeros({world_size * pad}, opts));
-      }
-      inputs.push_back(at::_chunk_cat(srcs, 0, world_size).view(-1));
-      b.output = at::empty({total + pad}, opts);
-    } else {
-      if (pad > 0) {
-        srcs.push_back(at::empty({pad}, opts));
-      }
-      inputs.push_back(at::cat(srcs));
-      b.output = at::empty({world_size * (total + pad)}, opts);
-    }
-    outputs.push_back(b.output);
-    packed.push_back(std::move(b));
+  if (packed.members.size() < 2) {
+    return std::nullopt;
   }
+  // Pad each rank's chunk to 16 bytes: misaligned chunks make NCCL all-gather
+  // markedly slower. Reduce-scatter input is rank-major: rank r's chunk is
+  // every member's r-th shard.
+  const auto opts = largest.options();
+  const int64_t align = std::max<int64_t>(1, 16 / largest.element_size());
+  const int64_t per_rank = (packed.numel + align - 1) / align * align;
+  const int64_t chunks = reduce_scatter ? world_size : 1;
+  if (per_rank > packed.numel) {
+    srcs.push_back(at::zeros({chunks * (per_rank - packed.numel)}, opts));
+  }
+  direct_inputs.push_back(at::_chunk_cat(srcs, 0, chunks).view(-1));
+  packed.output =
+      at::empty({reduce_scatter ? per_rank : world_size * per_rank}, opts);
+  direct_outputs.push_back(packed.output);
+  inputs = std::move(direct_inputs);
+  outputs = std::move(direct_outputs);
   return packed;
 }
 
-// Copies packed results into the caller's outputs. Run on the NCCL stream.
+// Copies the staged results into the caller's outputs. Run on the NCCL stream.
 void unpackSmallCollectives(
     bool reduce_scatter,
     int64_t world_size,
-    const std::vector<PackedBucket>& packed,
+    const PackedCollective& packed,
     std::vector<at::Tensor>& outputs) {
   // As [rows, per-rank numel]: all-gather outputs have one row per rank.
   const int64_t rows = reduce_scatter ? 1 : world_size;
-  for (const auto& b : packed) {
-    std::vector<at::Tensor> dsts;
-    std::vector<int64_t> sizes;
-    int64_t total = 0;
-    for (const auto i : b.members) {
-      dsts.push_back(outputs[i].view({rows, -1}));
-      sizes.push_back(dsts.back().size(1));
-      total += sizes.back();
-    }
-    at::split_with_sizes_copy_out(
-        dsts, b.output.view({rows, -1}).narrow(1, 0, total), sizes, 1);
+  std::vector<at::Tensor> dsts;
+  std::vector<int64_t> sizes;
+  for (const auto i : packed.members) {
+    dsts.push_back(outputs[i].view({rows, -1}));
+    sizes.push_back(dsts.back().size(1));
   }
+  const auto src = packed.output.view({rows, -1}).narrow(1, 0, packed.numel);
+  at::split_with_sizes_copy_out(dsts, src, sizes, 1);
 }
 
 } // namespace
@@ -1637,7 +1603,7 @@ c10::intrusive_ptr<WorkNCCL> ProcessGroupNCCL::allGatherCoalescedImpl(
 
   auto nccl_inputs = inputs;
   auto nccl_outputs = outputs;
-  std::vector<PackedBucket> packed;
+  std::optional<PackedCollective> packed;
   // Staging copies run on the NCCL stream, ordered with the collectives.
   std::optional<at::cuda::CUDAStreamGuard> stream_guard;
   if (coalesced_packing_) {
@@ -1669,7 +1635,9 @@ c10::intrusive_ptr<WorkNCCL> ProcessGroupNCCL::allGatherCoalescedImpl(
   }
   waitForNcclOperation(nccl_api_->groupEnd(), timeout, "NCCL GroupEnd failed");
 
-  unpackSmallCollectives(false, comm_size_, packed, outputs);
+  if (packed) {
+    unpackSmallCollectives(false, comm_size_, *packed, outputs);
+  }
 
   work->recordEnd();
   enqueueWork(work, stream);
@@ -1717,7 +1685,7 @@ c10::intrusive_ptr<WorkNCCL> ProcessGroupNCCL::reduceScatterCoalescedImpl(
 
   auto nccl_inputs = inputs;
   auto nccl_outputs = outputs;
-  std::vector<PackedBucket> packed;
+  std::optional<PackedCollective> packed;
   // Staging copies run on the NCCL stream, ordered with the collectives.
   std::optional<at::cuda::CUDAStreamGuard> stream_guard;
   if (coalesced_packing_) {
@@ -1758,7 +1726,9 @@ c10::intrusive_ptr<WorkNCCL> ProcessGroupNCCL::reduceScatterCoalescedImpl(
   }
   waitForNcclOperation(nccl_api_->groupEnd(), timeout, "NCCL GroupEnd failed");
 
-  unpackSmallCollectives(true, comm_size_, packed, outputs);
+  if (packed) {
+    unpackSmallCollectives(true, comm_size_, *packed, outputs);
+  }
 
   work->recordEnd();
   enqueueWork(work, stream);
