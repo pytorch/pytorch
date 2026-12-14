@@ -4084,6 +4084,57 @@ class TestFullyShardGradRelease(FSDPTest):
         with self.assertRaisesRegex(RuntimeError, r"call zero_grad\(\) before capture"):
             model(inp).sum().backward()
 
+    @skip_if_lt_x_gpu(2)
+    @unittest.skipIf(device.type != "cuda", "Tests CUDA stream ordering")
+    def test_free_waits_for_every_consumer(self):
+        # Gradients accumulated in a second backward on another stream are
+        # handed over again, so their free must wait on both streams, not only
+        # on the stream they were first handed to.
+        torch.manual_seed(42)
+        model = nn.Sequential(*[nn.Linear(256, 256, bias=False) for _ in range(3)])
+        for layer in model:
+            fully_shard(layer)
+        fully_shard(model)
+        model.to(device)
+        inp = torch.randn(8, 256, device=device)
+        first_stream, second_stream = torch.cuda.Stream(), torch.cuda.Stream()
+        for stream in (first_stream, second_stream):
+            stream.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(stream):
+                model(inp).sum().backward()
+            torch.cuda.current_stream().wait_stream(stream)
+        torch.cuda.synchronize()
+        # The gradients are views of the reduce-scatter output
+        reduce_scatter_stream = model._get_fsdp_state()._comm_ctx.reduce_scatter_stream
+        with torch.cuda.stream(second_stream):
+            device_sleep(device.type, int(500 * get_cycles_per_ms(device.type)))
+        model.zero_grad()
+        self.assertFalse(
+            reduce_scatter_stream.query(),
+            "the free did not wait on the stream of the second backward",
+        )
+        torch.cuda.synchronize()
+
+    @skip_if_lt_x_gpu(2)
+    @unittest.skipIf(device.type != "cuda", "Tests CUDA stream ordering")
+    def test_failed_free_wait_raises(self):
+        # A finalizer cannot raise into the code that freed the gradients, so a
+        # wait it fails to issue is raised by FSDP's next reduction instead of
+        # being dropped.
+        torch.manual_seed(42)
+        model = nn.Sequential(*[nn.Linear(256, 256, bias=False) for _ in range(3)])
+        for layer in model:
+            fully_shard(layer)
+        fully_shard(model)
+        model.to(device)
+        inp = torch.randn(8, 256, device=device)
+        model(inp).sum().backward()
+        failure = RuntimeError("injected wait failure")
+        with patch.object(torch.cuda.Stream, "wait_stream", side_effect=failure):
+            model.zero_grad()
+        with self.assertRaisesRegex(RuntimeError, "injected wait failure"):
+            model(inp).sum().backward()
+
 
 class TestFullyShardPrefetchReshardToInt(_FullyShardPrefetchBase, FSDPTest):
     # reshard_after_forward=2 makes every fully_shard call build a new post-forward
