@@ -3884,11 +3884,17 @@ def check_if_enable(test: unittest.TestCase):
         if not should_skip and RERUN_DISABLED_TESTS:
             # Probably test has disable issue but not for this platform. Known-failure
             # code skips without any disable issue still run; see rerun_code_skip.py.
-            is_code_skip = rerun_code_skip_reason(getattr(test, test._testMethodName), type(test)) is not None
-            # A code skip that is also listed in the disabled-tests file stays skipped
-            # here when this platform is not one of its platforms. should_skip already
-            # handled the matching-platform case above.
-            listed_anywhere = any(
+            # test_fn is None when a helper builds a TestCase and calls setUp
+            # directly. Those callers are not code skips; do not crash looking
+            # up a method that was never installed.
+            is_code_skip = (
+                test_fn is not None
+                and rerun_code_skip_reason(test_fn, type(test)) is not None
+            )
+            # A code skip that is also listed stays skipped here when this
+            # platform is not one of its platforms. should_skip already handled
+            # the matching-platform case above.
+            listed_anywhere = is_code_skip and any(
                 _matches_test(disabled_test, classname, test_name, sanitized_testname)
                 for disabled_test in disabled_tests_dict
             )

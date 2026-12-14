@@ -1,6 +1,7 @@
 """Known-failure code skips under rerun-disabled-tests, run by TestRerunCodeSkipCollection
 in test/test_testing.py. Its disabled-tests JSON lists test_listed for all platforms and
-test_code_skip_disabled_elsewhere for Windows only."""
+test_code_skip_disabled_elsewhere for Windows only, and test_code_skip_also_listed
+for every platform."""
 
 import unittest
 
@@ -31,6 +32,10 @@ class TestCodeSkipSuite(TestCase):
 
     @_rerun_skip(lambda: True, "known failure")
     def test_code_skip_disabled_elsewhere(self):
+        pass
+
+    @_rerun_skip(lambda: True, "known failure")
+    def test_code_skip_also_listed(self):
         pass
 
     @_rerun_skip(lambda: False, "known failure elsewhere")

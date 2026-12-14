@@ -1,9 +1,10 @@
 # mypy: allow-untyped-defs
 """Skips that rerun-disabled-tests runs instead of skipping.
 
-A helper marks a test only when it passes ``rerun_when_disabled`` to
-``lazy_skip_if`` or ``_static_skip_if``. The default is false, so a skip
-stays skipped unless that helper opts in.
+A helper marks a test by passing ``rerun_when_disabled`` (default false)
+into ``lazy_skip_if`` or ``_static_skip_if``, or by calling
+``mark_rerun_code_skip`` itself. The default is false, so a skip stays
+skipped unless that helper opts in.
 
 In rerun-disabled-tests mode a marked test runs even though it is not in the
 disabled-tests JSON. test/conftest.py reports its skip reason as the

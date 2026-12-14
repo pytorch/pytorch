@@ -470,17 +470,20 @@ def pytest_collection_modifyitems(config: Config, items: list[Any]) -> None:
         test_name = item.name
         test_class = item.parent.name
 
+        listed = (
+            test_class in disabled_tests and test_name in disabled_tests[test_class]
+        )
+        # Tag a code skip even when the test is also in the disabled-tests file.
+        # Otherwise it runs as a plain disabled test and its result reaches the
+        # flaky-bot collection. -x still drops code skips that are not listed,
+        # so a known failure does not end the run before the disabled tests.
         code_skip = None
-        if (
-            test_class not in disabled_tests
-            or test_name not in disabled_tests[test_class]
-        ):
-            if keep_code_skips:
-                code_skip = rerun_code_skip_reason(
-                    getattr(item, "obj", None), getattr(item, "cls", None)
-                )
-            if code_skip is None:
-                continue
+        if listed or keep_code_skips:
+            code_skip = rerun_code_skip_reason(
+                getattr(item, "obj", None), getattr(item, "cls", None)
+            )
+        if not listed and (not keep_code_skips or code_skip is None):
+            continue
 
         cpy = copy.copy(item)
         cpy._initrequest()

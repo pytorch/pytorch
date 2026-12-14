@@ -1020,6 +1020,7 @@ class TestRerunCodeSkipCollection(TestCase):
                 disabled = Path(tmp) / "disabled.json"
                 disabled.write_text(json.dumps({
                     "test_listed (__main__.TestCodeSkipSuite)": [issue, []],
+                    "test_code_skip_also_listed (__main__.TestCodeSkipSuite)": [issue, []],
                     "test_code_skip_disabled_elsewhere (__main__.TestCodeSkipSuite)": [issue, ["win"]],
                 }))
                 args += ["--rerun-disabled-tests", f"--import-disabled-tests={disabled}", "--flake-finder", "--flake-runs=2"]
@@ -1039,14 +1040,16 @@ class TestRerunCodeSkipCollection(TestCase):
             "test_code_skip_passes": [("passed", "known failure")] * 2,
             "test_code_skip_fails": [("failed", "known failure")] * 2,
             "test_code_skip_capability_skip": [("skipped", "known failure")] * 2,
-            "test_code_skip_disabled_elsewhere": [("skipped", None)] * 2,
+            "test_code_skip_disabled_elsewhere": [("skipped", "known failure")] * 2,
+            "test_code_skip_also_listed": [("passed", "known failure")] * 2,
             "test_listed": [("passed", None)] * 2,
             "test_in_known_failure_class": [("passed", "class known failure")] * 2,
         })
 
     def test_exitfirst_drops_known_failures(self):
         self.assertEqual(self._run_suite(rerun=True, extra_args=("-x",)), {
-            "test_code_skip_disabled_elsewhere": [("skipped", None)] * 2,
+            "test_code_skip_disabled_elsewhere": [("skipped", "known failure")] * 2,
+            "test_code_skip_also_listed": [("passed", "known failure")] * 2,
             "test_listed": [("passed", None)] * 2,
         })
 
@@ -1056,6 +1059,7 @@ class TestRerunCodeSkipCollection(TestCase):
             "test_code_skip_fails": [("skipped", None)],
             "test_code_skip_capability_skip": [("skipped", None)],
             "test_code_skip_disabled_elsewhere": [("skipped", None)],
+            "test_code_skip_also_listed": [("skipped", None)],
             "test_known_failure_elsewhere": [("passed", None)],
             "test_listed": [("passed", None)],
             "test_not_listed": [("passed", None)],
