@@ -807,6 +807,32 @@ class TestBreakableCUDAGraph(TestCase):
         graph.replay()
         self.assertEqual(x, torch.ones_like(x))
 
+    def test_stream_restore_failure_still_unregisters(self, device):
+        x = torch.ones(8, device=device)
+        graph = BreakableCUDAGraph()
+
+        class FailingExit:
+            def __init__(self, inner):
+                self.inner = inner
+
+            def __exit__(self, *args):
+                self.inner.__exit__(*args)
+                raise KeyboardInterrupt
+
+        ctx = breakable_graph(graph)
+        with self.assertRaises(KeyboardInterrupt):
+            with ctx:
+                ctx._stream_ctx = FailingExit(ctx._stream_ctx)
+                x.add_(1)
+        self.assertFalse(is_in_breakable_graph())
+        self.assertEqual(breakable_graphs._active_captures, set())
+        graph.reset()
+        with breakable_graph(graph):
+            x.add_(1)
+        x.zero_()
+        graph.replay()
+        self.assertEqual(x, torch.ones_like(x))
+
     def test_caught_exception_fails_capture(self, device):
         x = torch.ones(8, device=device)
         self.warmup(lambda: x.add_(1))

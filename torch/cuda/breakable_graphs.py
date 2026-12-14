@@ -269,8 +269,9 @@ def no_graph(
     is alive, else a plain-``Tensor`` alias of its memory that does not own it.
     So the storage of tensors created before the capture must stay allocated
     and unchanged (no ``resize_`` or ``set_``) while the graph may be replayed.
-    Pytree containers are flattened at capture and rebuilt on each replay;
-    other objects are passed as is, unchecked.
+    Pytree containers are flattened at capture and rebuilt on each replay, so
+    the function's changes to them are lost; other objects are passed as is,
+    unchecked.
 
     CUDA tensor arguments must be plain strided tensors or ``nn.Parameter``. Under
     grad mode, tensor arguments must not require grad: breaks are not
@@ -279,9 +280,9 @@ def no_graph(
     Args:
         fn: Function to decorate, or ``None`` for ``@no_graph(...)``.
         enabled: If ``False``, return ``fn`` unchanged.
-        on_capture: Called with ``fn``'s arguments at the break during capture
-            only, e.g. to set host state that captured code after the break
-            reads. Must return ``None``.
+        on_capture: Called with ``fn``'s original arguments at the break during
+            capture only, e.g. to set host state that captured code after the
+            break reads. Must return ``None``.
 
     .. warning::
         This API is in prototype and may change in future releases.
@@ -799,13 +800,15 @@ class breakable_graph:
                         "captured %d segments", len(self._cuda_graph._segments)
                     )
         finally:
-            if self._stream_ctx is not None:
-                self._stream_ctx.__exit__(exc_type, exc_val, exc_tb)
-                self._stream_ctx = None
-            self._unregister()
-            self._capture_stream_id = None
-            self._release_capture_state()
-            if self._token is not None:
-                _current_breakable_graph_ctx.reset(self._token)
-                self._token = None
+            try:
+                stream_ctx, self._stream_ctx = self._stream_ctx, None
+                if stream_ctx is not None:
+                    stream_ctx.__exit__(exc_type, exc_val, exc_tb)
+            finally:
+                self._unregister()
+                self._capture_stream_id = None
+                self._release_capture_state()
+                if self._token is not None:
+                    _current_breakable_graph_ctx.reset(self._token)
+                    self._token = None
         return False
