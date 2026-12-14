@@ -3,6 +3,7 @@
 // Copyright © 2024 Apple Inc.
 
 #include <c10/metal/common.h>
+#include <c10/metal/reduction_utils.h>
 #include <c10/metal/utils.h>
 #include <metal_common>
 #include <metal_simdgroup>
@@ -227,3 +228,73 @@ template <typename T>
 instantiate_rms(float)
 instantiate_rms(half)
 instantiate_rms(bfloat)
+
+using namespace c10::metal;
+
+#include <ATen/native/mps/kernels/NormBackward.h>
+
+template <typename T>
+struct RMSNormOp {
+  using opmath = opmath_t<T>;
+  using extra_t = const T;
+  using acc_t = float;
+  opmath unused_stat, rstd;
+  device const T* gamma;
+  opmath grad(opmath dy, uint j) const {
+    return dy * (gamma != nullptr ? opmath(gamma[j]) : 1);
+  }
+  opmath dir(opmath x) const {
+    return x * rstd;
+  }
+  NormBackwardCoeffs<T> finish(
+      opmath,
+      opmath sum_prod,
+      uint size,
+      uint,
+      bool) const {
+    return {rstd, 0, sum_prod / size};
+  }
+  static float column_term(
+      opmath dy,
+      opmath x,
+      device const float*,
+      device const float* rstds,
+      uint row) {
+    return dy * x * rstds[row];
+  }
+};
+
+template <typename T>
+kernel void rms_norm_backward_weight_combine(
+    device const float* part [[buffer(0)]],
+    device T* dgamma [[buffer(1)]],
+    constant uint2& dims [[buffer(2)]],
+    uint col [[thread_position_in_grid]]) {
+  float acc = 0;
+  for (uint p = 0; p < dims.x; ++p) {
+    acc += part[ulong(p) * dims.y + col];
+  }
+  dgamma[col] = static_cast<T>(acc);
+}
+
+#define REGISTER_RMS_NORM_WEIGHT_TILED(T, A)                                    \
+  template [[host_name(                                                         \
+      "rms_norm_backward_weight_tiled_" #T                                      \
+      "_" #A)]] [[kernel]] decltype(norm_backward_column_tiled<T, RMSNormOp<T>, A, float>) \
+      norm_backward_column_tiled<T, RMSNormOp<T>, A, float>
+
+REGISTER_RMS_NORM_WEIGHT_TILED(float, float);
+REGISTER_RMS_NORM_WEIGHT_TILED(half, half);
+REGISTER_RMS_NORM_WEIGHT_TILED(half, float);
+REGISTER_RMS_NORM_WEIGHT_TILED(bfloat, bfloat);
+REGISTER_RMS_NORM_WEIGHT_TILED(bfloat, float);
+
+#define REGISTER_RMS_NORM_BACKWARD(T)                                            \
+  REGISTER_NORM_BACKWARD_ROWS_STAT("rms_norm_backward", T, RMSNormOp, float);    \
+  template [[host_name("rms_norm_backward_weight_combine_" #T)]] [[kernel]]      \
+  decltype(rms_norm_backward_weight_combine<T>)                                  \
+      rms_norm_backward_weight_combine<T>
+
+REGISTER_RMS_NORM_BACKWARD(float);
+REGISTER_RMS_NORM_BACKWARD(half);
+REGISTER_RMS_NORM_BACKWARD(bfloat);
