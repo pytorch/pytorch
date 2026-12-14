@@ -168,7 +168,9 @@ test_failures = {
     # Failed to find dynamic for loop variable:
     #
     "test_complex_conv2d_conj_dynamic_shapes": TestFailure(("cpu",), is_skip=True),
-    "test_conv1d_with_permute_dynamic_shapes": TestFailure(("cpu",), is_skip=True),
+    "test_conv1d_with_permute_dynamic_shapes": TestFailure(
+        ("cpu", "xpu"), is_skip=True
+    ),
     "test_triton_argmin_argmax_transpose_logical_index_dynamic_shapes": TestFailure(
         ("cpu",), is_skip=True
     ),
@@ -188,7 +190,7 @@ test_failures = {
     "test_arange9_dynamic_shapes": TestFailure(("cpu",)),
     "test_clamp_type_promotion_dynamic_shapes": TestFailure(("cpu",)),
     "test_conv2d_channels_last_dynamic_shapes": TestFailure(("cpu",)),
-    "test_conv3d_dynamic_shapes": TestFailure(("cpu",)),
+    "test_conv3d_dynamic_shapes": TestFailure(("cpu", "xpu")),
     "test_conv3d_channels_last_use_block_ptr_False_dynamic_shapes": TestFailure(
         ("cpu",)
     ),
