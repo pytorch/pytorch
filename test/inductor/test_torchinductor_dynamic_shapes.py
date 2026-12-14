@@ -1873,6 +1873,111 @@ else:
             self.assertEqual(len(bodies), len(defs))
 
     @onlyAccelerator
+    @parametrize(
+        "op",
+        [
+            "pointwise",
+            "transposed",
+            "cat",
+            "index_select",
+            "embedding",
+            "dropout",
+            "layer_norm",
+        ],
+    )
+    def test_dual_index_dtype_shared_body_ops(self, device, op):
+        """Common ops whose dual kernels reuse the int32 version's body: no int64
+        version builds its own body, the int32 sources are the flag-off kernels, and
+        both versions are right on their side of the lowered int32 limit."""
+        fn = {
+            "pointwise": lambda x: (x * 1.5 + 1).sin(),
+            "transposed": lambda x: x.t().contiguous() + 1,
+            "cat": lambda x: torch.cat([x, x * 2], 0) + 1,
+            "index_select": lambda x: x.index_select(
+                0, torch.arange(x.shape[0] - 1, -1, -1, device=x.device)
+            ),
+            "embedding": lambda x: torch.nn.functional.embedding(
+                torch.arange(x.shape[0], device=x.device) % 7, x
+            ),
+            "dropout": lambda x: torch.nn.functional.dropout(x, 0.1, training=True),
+            "layer_norm": lambda x: torch.nn.functional.layer_norm(x, (x.shape[-1],)),
+        }[op]
+
+        def int32_kernels(code):
+            defs = re.findall(r"@triton_heuristics\..*?(?=\n\n)", code, flags=re.DOTALL)
+            defs = [
+                re.sub(r"filename=[^\n]*\n", "", d) for d in defs if "_i64_" not in d
+            ]
+            return sorted(re.sub(r"triton_\w+", "KERNEL", d) for d in defs)
+
+        x = torch.randn(64, 64, device=device)
+        torch._dynamo.reset()
+        with config.patch(dual_index_dtype_kernels=False):
+            _, (flag_off, *_) = run_and_get_code(torch.compile(fn, dynamic=True), x)
+        torch._dynamo.reset()
+        counters.clear()
+        compiled = torch.compile(fn, dynamic=True)
+        with config.patch(dual_index_dtype_kernels=True), _lowered_int32_limit():
+            _, (code, *_) = run_and_get_code(compiled, x)
+            self.assertIn("_i64_", code)
+            self.assertEqual(counters["inductor"]["dual_index_dtype_separate_body"], 0)
+            self.assertEqual(int32_kernels(code), int32_kernels(flag_off))
+            if op != "dropout":
+                # dropout's random values differ from eager's; only its compile is
+                # checked here.
+                for rows in [512, 3]:
+                    y = torch.randn(rows, 512, device=device)
+                    largest = 2 * y.numel() if op == "cat" else y.numel()
+                    self._assert_dual_launch(compiled, fn, (y,), largest)
+
+    @onlyAccelerator
+    @parametrize("check", ["op_outside_allowlist", "index_dtype_read"])
+    def test_dual_index_dtype_shared_body_fails_closed(self, device, check):
+        """A body that depends on the index dtype beyond the placeholders is not
+        shared: an op outside _INDEX_DTYPE_AGNOSTIC_OPS on a value computed from the
+        index arithmetic (here a cat's >=, with >= taken off the list), or a read of
+        the index dtype outside the placeholders (here an argmax's index dtype, with
+        argmax let through to body generation). The int64 version then builds its own
+        body, and both versions are right on their side of the lowered int32 limit."""
+        import torch._inductor.codegen.common as common
+        from torch._inductor.codegen.simd import SIMDScheduling
+        from torch.utils._ordered_set import OrderedSet
+
+        if check == "op_outside_allowlist":
+
+            def fn(x):
+                return torch.cat([x, x * 2], 0) + 1
+
+            largest = 2  # the output, in input sizes
+            patch = unittest.mock.patch.object(
+                common,
+                "_INDEX_DTYPE_AGNOSTIC_OPS",
+                common._INDEX_DTYPE_AGNOSTIC_OPS - OrderedSet(["ge"]),
+            )
+        else:
+
+            def fn(x):
+                return x.argmax(-1)
+
+            largest = 1
+            patch = unittest.mock.patch.object(
+                SIMDScheduling,
+                "_can_share_index_dtype_body",
+                staticmethod(lambda kernel_features: True),
+            )
+        counters.clear()
+        compiled = torch.compile(fn, dynamic=True)
+        with config.patch(dual_index_dtype_kernels=True), _lowered_int32_limit(), patch:
+            x = torch.randn(64, 64, device=device)
+            self.assertEqual(compiled(x), fn(x))
+            self.assertGreater(
+                counters["inductor"]["dual_index_dtype_separate_body"], 0
+            )
+            for rows in [512, 3]:
+                y = torch.randn(rows, 512, device=device)
+                self._assert_dual_launch(compiled, fn, (y,), largest * y.numel())
+
+    @onlyAccelerator
     def test_dual_index_dtype_int64_compiled_on_first_launch(self, device):
         """The int64 version of a dual kernel is not compiled with the graph's other
         kernels but by its first launch, so a graph whose sizes stay within int32

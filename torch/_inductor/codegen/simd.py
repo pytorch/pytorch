@@ -116,6 +116,28 @@ _MAX_INLINE_PRECOMPUTABLE_SIZE_EXPR_OPS = 64
 _INDEX_DTYPE = "INDUCTOR_INDEX_DTYPE"
 _INDEX_DTYPE_CAST = "INDUCTOR_INDEX_DTYPE_CAST"
 
+# Note [Shared body for the int64 version]
+# With config.dual_index_dtype_shared_body, the int64 version of a dual kernel reuses
+# the body generated for the int32 version instead of generating its own from the
+# nodes. The body is generated with placeholders where it writes the index dtype
+# (SIMDKernel.index_dtype and index_dtype_cast, TritonKernelOverrides.index_expr), and
+# each version's source replaces them with its own (SIMDKernel.render_index_dtype).
+#
+# Generating the body also records a dtype for each value (CSEVariable.dtype), for the
+# int32 version only. A value computed from the index arithmetic
+# (CSEVariable.index_dtype_derived: an index_expr result, and what the ops in
+# _INDEX_DTYPE_AGNOSTIC_OPS compute from one) is int64 in the int64 version although
+# its recorded dtype is int32. The body is shared only if nothing it writes depends on
+# that, which is checked while it is generated; otherwise the int64 version builds its
+# own body (separate_int64_body_reason, logged):
+# - an op on such a value must be in _INDEX_DTYPE_AGNOSTIC_OPS, whose code is the same
+#   for an int32 or an int64 input (CSEProxy._index_dtype_derived_inputs);
+# - the index dtype may only be read to be written, through the placeholders; any other
+#   read is a decision made for the int32 version (get_index_dtype_as_torch_dtype).
+# Every other value's dtype comes from loads, constants, explicit casts and ops on such
+# values, so it is the same in both versions. A case these checks do not cover costs
+# the compile time of a second body, not a wrong kernel.
+
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Iterator, Sequence
@@ -652,13 +674,10 @@ class SIMDKernel(Kernel[CSEVariableType], Generic[CSEVariableType]):
             pid_cache = {}
         super().__init__()
         self.index_dtype_placeholder = index_dtype_placeholder
-        # True while code is generated with an explicitly requested index dtype
-        # (TritonKernelOverrides.value_expr), which is written out as is.
-        self.explicit_index_dtype = False
-        # Set when the body computes something in the index dtype that the
-        # placeholders do not cover (e.g. a reduction of index values), so that the
-        # int64 version cannot reuse it.
-        self.index_dtype_body_unshareable = False
+        # Why the int64 version cannot reuse this body, once something found makes the
+        # body depend on the index dtype beyond what the placeholders write; see Note
+        # [Shared body for the int64 version].
+        self.index_dtype_separate_body_reason: str | None = None
         self.features = features
         self.mutations = features.get_mutations()
         self.body = IndentedBuffer()
@@ -818,6 +837,21 @@ class SIMDKernel(Kernel[CSEVariableType], Generic[CSEVariableType]):
         raise NotImplementedError
 
     def get_index_dtype_as_torch_dtype(self) -> torch.dtype:
+        """The index dtype, for code that decides something from it. In a body that
+        the int64 version of a dual kernel reuses (index_dtype_placeholder), such a
+        decision is made for the int32 version only, so the int64 version builds its
+        own body. Code that writes the index dtype uses index_dtype, index_dtype_cast
+        or index_expr_dtype instead."""
+        if self.index_dtype_placeholder:
+            self.set_index_dtype_separate_body_reason(
+                "the index dtype is read outside the placeholders"
+            )
+        return self._index_dtype
+
+    def index_expr_dtype(self) -> torch.dtype:
+        """The dtype of an index_expr result: the index dtype. In a shared body, each
+        version's source writes its own index dtype for the result
+        (TritonKernelOverrides.index_expr), so this read keeps the body shareable."""
         return self._index_dtype
 
     @property
@@ -825,16 +859,16 @@ class SIMDKernel(Kernel[CSEVariableType], Generic[CSEVariableType]):
         """The index dtype as written in the kernel's code: a placeholder for the
         index dtype of each version when the body is shared (index_dtype_placeholder),
         else the dtype itself."""
-        if self.index_dtype_placeholder and not self.explicit_index_dtype:
+        if self.index_dtype_placeholder:
             return _INDEX_DTYPE
-        return self.dtype_to_str(self.get_index_dtype_as_torch_dtype())
+        return self.dtype_to_str(self._index_dtype)
 
     def index_dtype_cast(self) -> str:
         """The cast of an int32 value to the index dtype, which an int32 kernel
         leaves out."""
-        if self.index_dtype_placeholder and not self.explicit_index_dtype:
+        if self.index_dtype_placeholder:
             return _INDEX_DTYPE_CAST
-        if self.get_index_dtype_as_torch_dtype() == torch.int32:
+        if self._index_dtype == torch.int32:
             return ""
         return f".to({self.index_dtype})"
 
@@ -843,12 +877,8 @@ class SIMDKernel(Kernel[CSEVariableType], Generic[CSEVariableType]):
         dtype."""
         if not self.index_dtype_placeholder:
             return code
-        dtype = self.dtype_to_str(self.get_index_dtype_as_torch_dtype())
-        cast = (
-            ""
-            if self.get_index_dtype_as_torch_dtype() == torch.int32
-            else f".to({dtype})"
-        )
+        dtype = self.dtype_to_str(self._index_dtype)
+        cast = "" if self._index_dtype == torch.int32 else f".to({dtype})"
         return code.replace(_INDEX_DTYPE_CAST, cast).replace(_INDEX_DTYPE, dtype)
 
     def clone_with_index_dtype(
@@ -889,17 +919,21 @@ class SIMDKernel(Kernel[CSEVariableType], Generic[CSEVariableType]):
         clone.optimization_hint_overrides = optimization_hint_overrides
         return clone
 
-    def can_share_index_dtype_body(self) -> bool:
-        """Whether the int64 version of this int32 kernel can reuse its body: the only
-        parts of it that depend on the index dtype are those index_dtype and
-        index_dtype_cast write (config.dual_index_dtype_shared_body)."""
-        return (
-            self.index_dtype_placeholder
-            and not self.index_dtype_body_unshareable
-            and not self.cooperative_reduction
-            and not self.mix_order_reduction
-            and self.features.get_grid_split() is None
-        )
+    def separate_int64_body_reason(self) -> str | None:
+        """Why the int64 version of this int32 kernel builds its own body, or None if
+        it can reuse this one (config.dual_index_dtype_shared_body): the only parts of
+        it that depend on the index dtype are the placeholders."""
+        if not self.index_dtype_placeholder:
+            return "not generated for sharing"
+        if self.index_dtype_separate_body_reason is not None:
+            return self.index_dtype_separate_body_reason
+        if self.cooperative_reduction:
+            return "a cooperative reduction"
+        if self.mix_order_reduction:
+            return "a mix-order reduction"
+        if self.features.get_grid_split() is not None:
+            return "a split reduction"
+        return None
 
     def mix_order_splits(self) -> sympy.Expr:
         """Return the number of splits per row group, each of RSPLIT_SIZE rows."""
@@ -5325,10 +5359,17 @@ class SIMDScheduling(BaseScheduling):
             )
             share_body = self._can_share_index_dtype_body(kernel_features)
             int32_kernel = build(torch.int32, index_dtype_placeholder=share_body)
-            if (
-                isinstance(int32_kernel, SIMDKernel)
-                and int32_kernel.can_share_index_dtype_body()
-            ):
+            separate_reason = (
+                int32_kernel.separate_int64_body_reason()
+                if isinstance(int32_kernel, SIMDKernel)
+                else "a multi-kernel"
+            )
+            if share_body and separate_reason is not None:
+                counters["inductor"]["dual_index_dtype_separate_body"] += 1
+                log.debug(
+                    "dual_index_dtype_kernels: separate int64 body: %s", separate_reason
+                )
+            if isinstance(int32_kernel, SIMDKernel) and separate_reason is None:
                 int64_kernel = int32_kernel.clone_with_index_dtype(
                     torch.int64, int64_hints
                 )
