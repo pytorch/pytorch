@@ -179,14 +179,16 @@ class ROCmPointwiseHeuristic(PointwiseHeuristic):
             tile_hint=tile_hint,
             inductor_meta=inductor_meta,
         )
+        meta = inductor_meta or {}
         device = (triton_meta or {}).get("device")
         if (
             len(size_hints) == 1
             and len(configs) > 1
             and device is not None
             and is_gfx1250_arch(str(device.cc))
+            and (meta.get("max_autotune") or meta.get("max_autotune_pointwise"))
             # A combo kernel's size hint is not its sub-kernels' sizes.
-            and "combo_grid_meta" not in (inductor_meta or {})
+            and "combo_grid_meta" not in meta
         ):
             # On wave32 gfx1250, one-wave work-groups win in two cases the list
             # above misses: a block that covers a whole row of the common

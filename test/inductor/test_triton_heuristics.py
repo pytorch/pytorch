@@ -991,6 +991,9 @@ class TestTritonHeuristics(TestCase):
         extended = 0
         for case, base_case in zip(cases, base):
             self.assertLessEqual(set(base_case[3]), set(case[3]), case[:3])
+            if not case[2].get("max_autotune"):
+                # The gfx1250 configs are max-autotune candidates only.
+                self.assertEqual(case[3], base_case[3], case[:3])
             extended += len(set(case[3])) > len(set(base_case[3]))
             if case[0] == "reduction" and len(set(case[3])) > len(set(base_case[3])):
                 # The added short-row configs are not benchmarked twice.
@@ -999,9 +1002,8 @@ class TestTritonHeuristics(TestCase):
         one_wave = triton_config_to_hashable(
             triton.Config({"XBLOCK": 256}, num_warps=1, num_stages=1)
         )
-        pointwise_4m = next(
-            c[3] for c in cases if c[:3] == ("pointwise", {"x": 2**22}, {})
-        )
+        key = ("pointwise", {"x": 2**22}, {"max_autotune": True})
+        pointwise_4m = next(c[3] for c in cases if c[:3] == key)
         self.assertIn(one_wave, pointwise_4m)
 
     def test_native_matmul_min_xblock_is_power_of_two(self):

@@ -1048,7 +1048,7 @@ class ROCmReductionHeuristic(ReductionHeuristic):
             make_config(512, 8, num_warps=4, num_stages=1, waves_per_eu=1),
         ]
         short_row_configs = []
-        if _on_gfx1250(triton_meta):
+        if _on_gfx1250(triton_meta) and _max_autotune_reduction_enabled(inductor_meta):
             rnumel = math.prod(
                 size_hints[p] for p in size_hints if prefix_is_reduction(p)
             )
