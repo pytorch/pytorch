@@ -1215,10 +1215,11 @@ def _thread_patches() -> dict[
 ]:
     patches = getattr(_thread_patches_tls, "patches", None)
     if patches is None:
-        patches: dict[
-            tuple[int, str], list[tuple["_PatchedFn", Callable[..., Any]]]
+        new_patches: dict[
+            tuple[int, str], list[tuple[_PatchedFn, Callable[..., Any]]]
         ] = {}
-        _thread_patches_tls.patches = patches
+        _thread_patches_tls.patches = new_patches
+        return new_patches
     return patches
 
 
