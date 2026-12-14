@@ -109,35 +109,35 @@
     "@warrendeng",
     "@jdonald"
   ],
-  "cuda_graphs": [
+  "inductor_cuda_graphs": [
     "@BoyuanFeng",
     "@eellison"
   ],
-  "dynamic_shapes": [
+  "inductor_dynamic_shapes": [
     "@laithsakka",
     "@ezyang"
   ],
-  "compiled_streams": [
+  "inductor_compiled_streams": [
     "@mlazos"
   ],
-  "custom_operators": [
+  "inductor_custom_operators": [
     "@zou3519",
     "@angelayi"
   ],
-  "reinplacing": [
+  "inductor_reinplacing": [
     "@laithsakka"
   ],
-  "higher_order_operators": [
+  "inductor_higher_order_operators": [
     "@ydwu4"
   ],
   "aotinductor": [
     "@desertfire"
   ],
-  "user_triton": [
+  "inductor_user_triton": [
     "@jdonald",
     "@warrendeng"
   ],
-  "compile_cache": [
+  "inductor_compile_cache": [
     "@bobrenjc93"
   ],
   "inductor": [

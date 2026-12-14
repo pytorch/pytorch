@@ -382,6 +382,7 @@
   "module: numerical-stability",
   "module: numpy",
   "module: nvfuser",
+  "module: nvgemm",
   "module: onnx",
   "module: op-unification",
   "module: opcheck",

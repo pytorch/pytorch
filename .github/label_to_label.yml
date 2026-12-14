@@ -63,7 +63,7 @@
   - "inductor: group and batch fusion"
   - "inductor: pdl"
   - "inductor: cutlass"
-  - "inductor: nvgemm"
+  - "module: nvgemm"
   - "inductor: jagged lowerings"
   - "inductor: native matmul"
   - "inductor: combo kernels"

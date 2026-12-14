@@ -50,7 +50,6 @@ planned_labels:
   - "inductor: group and batch fusion"
   - "inductor: pdl"
   - "inductor: cutlass"
-  - "inductor: nvgemm"
   - "inductor: jagged lowerings"
   - "inductor: native matmul"
   - "inductor: combo kernels"
@@ -138,7 +137,7 @@ label_parents:
   "inductor: group and batch fusion": "module: inductor"
   "inductor: pdl": "module: inductor"
   "inductor: cutlass": "module: inductor"
-  "inductor: nvgemm": "module: inductor"
+  "module: nvgemm": "module: inductor"
   "inductor: jagged lowerings": "module: inductor"
   "inductor: native matmul": "module: inductor"
   "inductor: combo kernels": "module: inductor"
@@ -1987,6 +1986,7 @@ ownership:
       - /.claude/
       - /.github/actions/pi-agent/
       - /.github/copilot-instructions.md
+      - /.github/greenlight/: [jeanschmidt, ezyang, drisspg, albanD]
       - /.github/pi/
       - /.github/workflows/claude-autorevert-advisor.yml
       - /.github/workflows/claude-code.yml

@@ -104,35 +104,35 @@
   "inductor_triton_launcher": {
     "description": "Owns Inductor PRs for: Inductor Triton kernel launchers: static CUDA/Triton launcher (use_static_cuda_launcher), launcher generation and Triton version compatibility."
   },
-  "cuda_graphs": {
+  "inductor_cuda_graphs": {
     "description": "Owns Inductor PRs for: Ability to capture and then replay streams of CUDA kernels"
   },
-  "dynamic_shapes": {
+  "inductor_dynamic_shapes": {
     "description": "Owns Inductor PRs for: Related to symbolic/dynamic shapes in torch.compile"
   },
-  "compiled_streams": {
+  "inductor_compiled_streams": {
     "description": "Owns Inductor PRs for: torch.compile support for CUDA streams and events (stream context managers, record/wait_stream, event ops) traced into the graph; wrong synchronization or ordering across streams under compile."
   },
-  "custom_operators": {
+  "inductor_custom_operators": {
     "description": "Owns Inductor PRs for: custom operators, custom ops, custom-operators, custom-ops"
   },
-  "reinplacing": {
+  "inductor_reinplacing": {
     "description": "Owns Inductor PRs for: inductor reinplacing, re-inplacing, auto-functionalization, auto functionalization, custom op"
   },
-  "higher_order_operators": {
+  "inductor_higher_order_operators": {
     "description": "Owns Inductor PRs for: torch.cond and similar"
   },
   "aotinductor": {
     "description": "Owns Inductor PRs for: aot inductor"
   },
-  "user_triton": {
+  "inductor_user_triton": {
     "description": "Owns Inductor PRs for: related to ability to directly torch.compile triton kernels"
   },
-  "compile_cache": {
+  "inductor_compile_cache": {
     "description": "Owns Inductor PRs for: Compile caches: FX graph cache, AOTAutograd cache, autotune local/remote cache, standalone compile/precompile artifacts and Triton kernel bundling. Cache misses, stale or corrupted cache hits, cache-key problems, cold vs warm compile differences."
   },
   "inductor": {
-    "description": "Owns TorchInductor (torch/_inductor/) PRs that no more specific Inductor team covers."
+    "description": "Owns concerns in TorchInductor (torch/_inductor/) that no more specific Inductor team covers. Applies per concern: do not add it alongside a more specific Inductor team for the same concern."
   },
   "inductor_rocm": {
     "description": "Owns Inductor PRs for: ROCm/HIP-specific behavior in Inductor (HIP branches in Triton codegen and heuristics, warp size, Origami GEMM heuristics, ROCm Triton lowerings)."
