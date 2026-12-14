@@ -1,13 +1,20 @@
+"""Low-level Linux ``libibverbs`` RDMA bindings (experimental)."""
+
+import contextlib
 import errno
 import mmap
 import os
 import sys
+from collections.abc import Iterator
 from enum import IntEnum, IntFlag
+from typing import Any
 
 import torch
 
 
 class AccessFlags(IntFlag):
+    """Memory region and queue pair access flags (``ibv_access_flags``)."""
+
     LOCAL_WRITE = 1 << 0
     REMOTE_WRITE = 1 << 1
     REMOTE_READ = 1 << 2
@@ -45,7 +52,7 @@ else:
     DEFAULT_MR_ACCESS = DEFAULT_QP_ACCESS | int(AccessFlags.RELAXED_ORDERING)
 
     class IbVerbsError(OSError, torch._C._DistNetworkError):  # type: ignore[no-redef]
-        pass
+        """Raised when an ibverbs call fails; inherits OSError and carries errno."""
 
 
 __all__ = [
@@ -75,6 +82,8 @@ if _HAS_BINDINGS:
 
 
 class MTU(IntEnum):
+    """InfiniBand / RoCE path MTU encoding (``ibv_mtu``)."""
+
     MTU_256 = 1
     MTU_512 = 2
     MTU_1024 = 3
@@ -83,6 +92,8 @@ class MTU(IntEnum):
 
 
 class PortState(IntEnum):
+    """Logical port state (``ibv_port_state``)."""
+
     NOP = 0
     DOWN = 1
     INIT = 2
@@ -92,6 +103,8 @@ class PortState(IntEnum):
 
 
 class LinkLayer(IntEnum):
+    """Port link layer protocol (``IBV_LINK_LAYER_*``)."""
+
     UNSPECIFIED = 0
     INFINIBAND = 1
     ETHERNET = 2
@@ -123,6 +136,34 @@ def has_dmabuf() -> bool:
     return _HAS_BINDINGS and _has_dmabuf()
 
 
+def _cuda_driver(caller: str) -> Any:
+    from torch.cuda._utils import _cuda_bindings_driver, _HAS_CUDA_BINDINGS
+
+    if not _HAS_CUDA_BINDINGS or _cuda_bindings_driver is None:
+        raise RuntimeError(
+            f"{caller} requires NVIDIA CUDA with cuda.bindings installed"
+        )
+    return _cuda_bindings_driver
+
+
+@contextlib.contextmanager
+def _primary_cuda_context(driver: Any, device_idx: int) -> Iterator[None]:
+    """Bind the primary CUDA context for ``device_idx`` on the calling thread."""
+    from torch.cuda._utils import _check_cuda_bindings
+
+    torch.cuda.init()
+    cu_dev = _check_cuda_bindings(driver.cuDeviceGet(device_idx))
+    ctx = _check_cuda_bindings(driver.cuDevicePrimaryCtxRetain(cu_dev))
+    try:
+        _check_cuda_bindings(driver.cuCtxPushCurrent(ctx))
+        try:
+            yield
+        finally:
+            driver.cuCtxPopCurrent()
+    finally:
+        driver.cuDevicePrimaryCtxRelease(cu_dev)
+
+
 def _register_cuda_memory(
     pd: "ProtectionDomain",
     tensor: torch.Tensor,
@@ -148,21 +189,15 @@ def _register_cuda_memory(
             "ibv_reg_dmabuf_mr is not available (needs libibverbs with "
             "ibv_reg_dmabuf_mr@IBVERBS_1.12)",
         )
-    from torch.cuda._utils import (
-        _check_cuda_bindings,
-        _cuda_bindings_driver as driver,
-        _HAS_CUDA_BINDINGS,
-    )
+    from torch.cuda._utils import _check_cuda_bindings
 
-    if not _HAS_CUDA_BINDINGS or driver is None:
-        raise RuntimeError(
-            "_register_cuda_memory requires NVIDIA CUDA with cuda.bindings installed"
-        )
+    driver = _cuda_driver("_register_cuda_memory")
 
     # The DMA-BUF range must start and end on a host page boundary.
     base = ptr & ~(mmap.PAGESIZE - 1)
     end = -(-(ptr + length) // mmap.PAGESIZE) * mmap.PAGESIZE
-    with torch.cuda.device(tensor.device):
+    device_idx = torch.cuda._get_device_index(tensor.device)
+    with _primary_cuda_context(driver, device_idx):
         fd = _check_cuda_bindings(
             driver.cuMemGetHandleForAddressRange(
                 base,
