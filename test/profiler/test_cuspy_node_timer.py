@@ -1,12 +1,13 @@
 # Owner(s): ["oncall: profiler"]
 """Tests for ``NodeTimerObserver`` -- the minimal always-on per-graph-node timing
 consumer of Cuspy. Collection runs through Cuspy, so these need
-CUDA + libcupti >= 13.3 (gated the same way as the rest of the Cuspy suite)."""
+CUDA >= 13.5 + libcupti >= 13.5 (gated the same way as the rest of the Cuspy suite)."""
 
 import unittest
+from unittest import mock
 
 import torch
-from torch.testing._internal.common_cuda import TEST_CUDA, TEST_CUPTI, TEST_CUPTI_V13_3
+from torch.testing._internal.common_cuda import TEST_CUDA, TEST_CUPTI, TEST_CUPTI_V13_5
 from torch.testing._internal.common_utils import (
     HardwareClassification,
     run_tests,
@@ -40,7 +41,7 @@ class TestCuspyNodeTimerCUDA(TestCase):
 
     hw_classification = HardwareClassification.CUDA
 
-    @unittest.skipIf(not TEST_CUPTI_V13_3, "requires libcupti >= 13.3")
+    @unittest.skipIf(not TEST_CUPTI_V13_5, "requires CUDA >= 13.5 + libcupti >= 13.5")
     def test_node_timer_collects_kernel_spans(self):
         # NodeTimerObserver is the minimal timing consumer: it registers just the
         # kernel timing fields (START/END/GRAPH_NODE_ID) and drain() returns flat
@@ -78,7 +79,7 @@ class TestCuspyNodeTimerCUDA(TestCase):
         self.assertEqual(start.dtype, np.dtype("<i8"))
         self.assertEqual(stream.dtype, np.dtype("<u8"))
 
-    @unittest.skipIf(not TEST_CUPTI_V13_3, "requires libcupti >= 13.3")
+    @unittest.skipIf(not TEST_CUPTI_V13_5, "requires CUDA >= 13.5 + libcupti >= 13.5")
     def test_node_timer_drain_annotated_eager(self):
         # With eager naming on (default), eager kernels bracketed by annotate(name) resolve
         # to that region via the correlation_id -> external_id -> name join, and
@@ -109,7 +110,7 @@ class TestCuspyNodeTimerCUDA(TestCase):
         for start_ns, end_ns in spans["regionA"]:
             self.assertGreaterEqual(end_ns, start_ns)
 
-    @unittest.skipIf(not TEST_CUPTI_V13_3, "requires libcupti >= 13.3")
+    @unittest.skipIf(not TEST_CUPTI_V13_5, "requires CUDA >= 13.5 + libcupti >= 13.5")
     def test_node_timer_nested_resolves_to_enclosing_region(self):
         # A kernel launched under an inner (unnamed) external-correlation push -- as a
         # collective would push, leaf and innermost -- nested inside a named region
@@ -148,7 +149,7 @@ class TestCuspyNodeTimerCUDA(TestCase):
         for start_ns, end_ns in spans["outer"]:
             self.assertGreaterEqual(end_ns, start_ns)
 
-    @unittest.skipIf(not TEST_CUPTI_V13_3, "requires libcupti >= 13.3")
+    @unittest.skipIf(not TEST_CUPTI_V13_5, "requires CUDA >= 13.5 + libcupti >= 13.5")
     def test_node_timer_drain_annotated_unnamed_bucket(self):
         # With no annotations configured, drain_annotated() doesn't drop or raise --
         # every span lands in the "" bucket.
@@ -171,7 +172,7 @@ class TestCuspyNodeTimerCUDA(TestCase):
         self.assertEqual(set(spans), {""})
         self.assertGreater(len(spans[""]), 0)
 
-    @unittest.skipIf(not TEST_CUPTI_V13_3, "requires libcupti >= 13.3")
+    @unittest.skipIf(not TEST_CUPTI_V13_5, "requires CUDA >= 13.5 + libcupti >= 13.5")
     def test_node_timer_collects_graph_node_spans(self):
         # CUDA-graph-captured kernels carry real (non-zero) graph_node_ids -- unlike
         # eager kernels (node 0) -- and the same node recurs across replays, so
@@ -203,7 +204,7 @@ class TestCuspyNodeTimerCUDA(TestCase):
         _, counts = np.unique(gnode[gnode != 0], return_counts=True)
         self.assertTrue(bool((counts >= 2).any()))
 
-    @unittest.skipIf(not TEST_CUPTI_V13_3, "requires libcupti >= 13.3")
+    @unittest.skipIf(not TEST_CUPTI_V13_5, "requires CUDA >= 13.5 + libcupti >= 13.5")
     def test_node_timer_drain_annotated_graph(self):
         # Graph-first naming: a graph_annotation_resolver maps each captured node id to
         # a region name, and drain_annotated() buckets the replayed spans under it --
@@ -240,7 +241,7 @@ class TestCuspyNodeTimerCUDA(TestCase):
         for start_ns, end_ns in spans["graphregion"]:
             self.assertGreaterEqual(end_ns, start_ns)
 
-    @unittest.skipIf(not TEST_CUPTI_V13_3, "requires libcupti >= 13.3")
+    @unittest.skipIf(not TEST_CUPTI_V13_5, "requires CUDA >= 13.5 + libcupti >= 13.5")
     def test_node_timer_names_source_keyed_graph(self):
         # A graph captured with annotation_config={"key_by": "source"} keeps its
         # annotations on the capture graph, so the exec node id CUPTI reports for a
@@ -298,7 +299,7 @@ class TestCuspyNodeTimerCUDA(TestCase):
             self.skipTest("driver delivered no graph spans")
         self.assertGreater(len(spans.get("sourceregion", [])), 0)
 
-    @unittest.skipIf(not TEST_CUPTI_V13_3, "requires libcupti >= 13.3")
+    @unittest.skipIf(not TEST_CUPTI_V13_5, "requires CUDA >= 13.5 + libcupti >= 13.5")
     def test_source_key_space_names_spans_without_the_exec_field(self):
         # key_space="source" is the caller asserting every graph is source-keyed, so the
         # exec node id is not selected at all -- one field less per record -- and the
@@ -363,11 +364,20 @@ class TestCuspyNodeTimerCUDA(TestCase):
         from cupti.cupti import ActivityKind  # pyrefly: ignore[missing-import]
 
         from torch.profiler._cuspy.observers.node_timer import NodeTimerObserver
+        from torch.profiler._cuspy.records import SOURCE_GRAPH_NODE_FIELD
 
-        with self.assertRaisesRegex(ValueError, "key_space='source'"):
-            NodeTimerObserver(kinds=(ActivityKind.MEMCPY2,), key_space="source")
+        # CUPTI 13.5.76 (CUDA 13.5.1) gives MEMCPY2 a source graph node id, so drop it from
+        # the table to keep testing the rejection on every CUPTI ABI. node_timer reads the
+        # same dict. See https://github.com/pytorch/pytorch/issues/208933.
+        memcpy2 = int(ActivityKind.MEMCPY2)
+        without_memcpy2 = {
+            k: v for k, v in SOURCE_GRAPH_NODE_FIELD.items() if k != memcpy2
+        }
+        with mock.patch.dict(SOURCE_GRAPH_NODE_FIELD, without_memcpy2, clear=True):
+            with self.assertRaisesRegex(ValueError, "key_space='source'"):
+                NodeTimerObserver(kinds=(ActivityKind.MEMCPY2,), key_space="source")
 
-    @unittest.skipIf(not TEST_CUPTI_V13_3, "requires libcupti >= 13.3")
+    @unittest.skipIf(not TEST_CUPTI_V13_5, "requires CUDA >= 13.5 + libcupti >= 13.5")
     @unittest.skipIf(torch.cuda.device_count() < 2, "requires >= 2 GPUs")
     def test_node_timer_collects_memcpy2_spans(self):
         # Peer-to-peer / cross-device copies surface under MEMCPY2 (not MEMCPY). CUPTI
@@ -400,7 +410,7 @@ class TestCuspyNodeTimerCUDA(TestCase):
         self.assertEqual(len(stream), len(start))
         self.assertTrue(bool((end >= start).all()))
 
-    @unittest.skipIf(not TEST_CUPTI_V13_3, "requires libcupti >= 13.3")
+    @unittest.skipIf(not TEST_CUPTI_V13_5, "requires CUDA >= 13.5 + libcupti >= 13.5")
     @unittest.skipIf(torch.cuda.device_count() < 2, "requires >= 2 GPUs")
     def test_graphed_p2p_copy_named_through_the_exec_alias(self):
         # The case source keying cannot cover on its own: a graphed peer-to-peer copy is
@@ -472,9 +482,15 @@ class TestCuspyNodeTimerCUDA(TestCase):
             return obs.drain_annotated()
 
         try:
-            self.assertFalse(
-                obs._source_fields, "MEMCPY2 has no source field to select"
-            )
+            # CUPTI 13.5.76 (CUDA 13.5.1) gives MEMCPY2 a source graph node id, so the
+            # source field is selected there and the span may resolve by source id rather
+            # than the exec alias. See https://github.com/pytorch/pytorch/issues/208933.
+            from torch.profiler._cuspy.records import SOURCE_GRAPH_NODE_FIELD
+
+            if int(ActivityKind.MEMCPY2) not in SOURCE_GRAPH_NODE_FIELD:
+                self.assertFalse(
+                    obs._source_fields, "MEMCPY2 has no source field to select"
+                )
             first = replay_and_drain()
             g.instantiate()  # fresh exec id: the alias has to follow it
             second = replay_and_drain()

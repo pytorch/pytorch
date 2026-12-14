@@ -24,15 +24,16 @@ import torch._inductor.test_case
 import torch.onnx.operators
 import torch.utils.cpp_extension
 from torch._C._dynamo.eval_frame import _debug_get_precompile_entries
+from torch._dynamo._code_source import _lookup_code
 from torch._dynamo.exc import PackageError, SkipFrame, Unsupported, UserError
 from torch._dynamo.guards import CheckFunctionManager
 from torch._dynamo.package import (
     _collapse_device_types,
-    _lookup_code,
     CompilePackage,
     DiskDynamoStore,
     DynamoCache,
     load_guards_state,
+    SourceInfo,
 )
 from torch._dynamo.precompile_context import PrecompileContext
 from torch._dynamo.precompile_package import default_guard_filter_fn
@@ -46,6 +47,7 @@ from torch._subclasses.fake_tensor import DynamicOutputShapeException, FakeTenso
 from torch.fx.experimental.symbolic_shapes import ShapeEnv
 from torch.testing._internal.common_device_type import instantiate_device_type_tests
 from torch.testing._internal.common_utils import (
+    decorateIf,
     HardwareClassification,
     instantiate_parametrized_tests,
     IS_LINUX,
@@ -53,6 +55,18 @@ from torch.testing._internal.common_utils import (
     TEST_WITH_TORCHDYNAMO,
 )
 from torch.utils._triton import has_triton
+
+
+_requires_triton_for_inductor = decorateIf(
+    unittest.skip("Requires Triton"),
+    lambda params: params["device"] != "cpu"
+    and params["backend"] == "inductor"
+    and (not has_triton()),
+)
+_requires_triton_for_accelerator = decorateIf(
+    unittest.skip("Requires Triton"),
+    lambda params: params["device"] != "cpu" and (not has_triton()),
+)
 
 
 def import_from_path(module_name, file_path):
@@ -237,6 +251,23 @@ def _package_op(x):
     return x + 1
 
 
+def _inlined_add(x):
+    return x + 1
+
+
+def _inlined_mul(x):
+    return x * 2
+
+
+def _inlined_layer(x):
+    return _inlined_mul(_inlined_add(x)).sin()
+
+
+@torch._dynamo.allow_in_graph
+def _in_graph_leaf(x):
+    return x * 3
+
+
 @torch._dynamo.disable
 def _opaque(y):
     return y + 0
@@ -305,6 +336,29 @@ PKG_HANDLER_SCOPE = {"factor": 3}
 exec("def scale(x):\n    return x * factor\n", PKG_HANDLER_SCOPE)
 PKG_HANDLERS = [PKG_HANDLER_SCOPE["scale"]]
 PKG_HANDLER_SET = {PKG_HANDLER_SCOPE["scale"]}
+
+# Graph breaks whose bytecode loads names Dynamo binds in the module while
+# tracing. The module lives in a file so that re-importing it gives a scope
+# with none of them, as a process that only loads the package has.
+PKG_GRAPH_BREAK_MODULE = """
+from itertools import count
+
+import torch
+
+
+def range_iterator(x):
+    steps = iter(range(1, 4))
+    y = x.sin()
+    torch._dynamo.graph_break()
+    return y + next(steps)
+
+
+def itertools_count(x):
+    steps = count(1)
+    y = x.sin()
+    torch._dynamo.graph_break()
+    return y + next(steps)
+"""
 
 
 @functorch_config.patch("bundled_autograd_cache", True)
@@ -394,12 +448,12 @@ def f():
 import sys
 from unittest import mock
 
-import torch._dynamo.package as package
+import torch._dynamo._code_source as code_source
 import bbmod
 
 code = bbmod.f().g.__code__
-with mock.patch.object(package.sys, "version_info", (3, 10, 0)):
-    name, path = package._get_code_source(code)
+with mock.patch.object(code_source.sys, "version_info", (3, 10, 0)):
+    name, path = code_source._get_code_source(code)
 print(eval(f"bbmod.{name}.{path}") is code)
 """
         with tempfile.TemporaryDirectory() as d:
@@ -521,6 +575,36 @@ print(eval(f"bbmod.{name}.{path}") is code)
         ctx.save_package(package, self.path())
         torch._dynamo.reset()
         return ctx.load_package(fn, self.path())
+
+    def test_an_eager_graph_reloads_as_traced(self):
+        def writes_into_zeros(x):
+            padded = torch.zeros(2, 4)
+            padded[:, :3] = x
+            return padded.flip(1)
+
+        def calls_a_leaf(x):
+            return _in_graph_leaf(x) + 1
+
+        # GraphModule's own pickling retraces the graph's source at load. That
+        # runs torch.zeros there, so flip reads a constant instead of what x is
+        # written into, and it inlines the allow_in_graph leaf.
+        x = torch.randn(2, 3)
+        for fn in (writes_into_zeros, calls_a_leaf):
+            package = CompilePackage(fn)
+            expected = torch._dynamo.optimize("eager", package=package)(fn)(x)
+            eager = dict(package.cached_backends)
+            (traced,) = (backend.__self__.code for backend in eager.values())
+            package, backends = self._reload_eager_package(fn, package, eager)
+            (artifact,) = backends.values()
+            # dill pickles a slice through its own loader, which a process
+            # without dill cannot load.
+            self.assertNotIn(b"dill", artifact.content)
+            self.assertEqual(artifact.after_deserialization().__self__.code, traced)
+            compiled_fn = torch._dynamo.optimize(package=package)(fn)
+            package.install(backends)
+            with torch.compiler.set_stance("fail_on_recompile"):
+                self.assertEqual(compiled_fn(x), expected)
+            package.uninstall()
 
     def test_refuse_callback_runs_a_miss_of_an_eager_fallback_frame_eagerly(self):
         from torch._dynamo.eval_frame import (
@@ -677,7 +761,10 @@ print(eval(f"bbmod.{name}.{path}") is code)
             self.assertEqual(len(entry.guarded_codes), 1)
             self.assertFalse(entry.eager_fallback)
 
-    def test_module_function_guard_saves_unfiltered_and_reports_a_miss(self):
+    @parametrize("caching_precompile", (False, True))
+    def test_module_function_guard_saves_unfiltered_and_reports_a_miss(
+        self, caching_precompile
+    ):
         # No guard_filter_fn: the CLOSURE_MATCH on _package_op is still saved,
         # as a FUNCTION_CODE_MATCH, and a rebinding names it in the refusal.
         ctx = DiskDynamoStore()
@@ -686,9 +773,186 @@ print(eval(f"bbmod.{name}.{path}") is code)
             return _package_op(x) * 2
 
         x = torch.randn(3)
+        with torch._dynamo.config.patch(caching_precompile=caching_precompile):
+            package = CompilePackage(fn)
+            compiled_fn = torch._dynamo.optimize("eager", package=package)(fn)
+            expected = compiled_fn(x)
+            for backend_id, backend in package.cached_backends.items():
+                ctx.record_eager_backend(backend_id, backend)
+            ctx.save_package(package, self.path())
+
+            torch._dynamo.reset()
+            with torch.compiler.set_stance("fail_on_recompile"):
+                package, backends = ctx.load_package(fn, self.path())
+                compiled_fn = torch._dynamo.optimize(package=package)(fn)
+                package.install(backends)
+                self.assertEqual(expected, compiled_fn(x))
+                with patch.dict(globals(), {"_package_op": lambda x: x - 1}):
+                    with self.assertRaisesRegex(RuntimeError, "___check_function_code"):
+                        compiled_fn(x)
+                copy = types.FunctionType(_package_op.__code__.replace(), globals())
+                self.assertIsNot(copy.__code__, _package_op.__code__)
+                with patch.dict(globals(), {"_package_op": copy}):
+                    self.assertEqual(expected, compiled_fn(x))
+
+    @parametrize("caching_precompile", (False, True))
+    def test_caching_precompile_rebound_global_function(self, caching_precompile):
+        def fn(x):
+            return _package_op(x)
+
+        x = torch.ones(2)
+        with (
+            torch._dynamo.config.patch(caching_precompile=caching_precompile),
+            patch.dict(globals(), {"_package_op": lambda t: t * 2}),
+        ):
+            self.assertEqual(torch.compile(fn, backend="eager")(x), x * 2)
+            with patch.dict(globals(), {"_package_op": lambda t: t * 3}):
+                self.assertEqual(torch.compile(fn, backend="eager")(x), x * 3)
+
+    @parametrize("input_count", (1, 5))
+    @torch._dynamo.config.patch(caching_precompile=True)
+    def test_caching_precompile_function_guard_cache_reuse(self, input_count):
+        def fn(x):
+            return _package_op(x)
+
+        counter = torch._dynamo.testing.CompileCounter()
+        compiled = torch.compile(fn, backend=counter, fullgraph=True)
+        with patch.dict(globals(), {"_package_op": lambda t: t * 2}):
+            for value in range(input_count):
+                x = torch.full((2,), float(value + 1))
+                self.assertEqual(compiled(x), x * 2)
+            self.assertEqual(counter.frame_count, 1)
+            with patch.dict(globals(), {"_package_op": lambda t: t * 3}):
+                for value in range(input_count):
+                    x = torch.full((2,), float(value + 1))
+                    self.assertEqual(compiled(x), x * 3)
+                self.assertEqual(counter.frame_count, 2)
+            self.assertEqual(compiled(x), x * 2)
+            self.assertEqual(counter.frame_count, 2)
+
+    @parametrize("unportable", ("globals", "builtins"))
+    @torch._dynamo.config.patch(caching_precompile=True, strict_precompile=False)
+    def test_caching_precompile_unportable_function_guard_bypasses(self, unportable):
+        def fn(x):
+            return _package_op(x)
+
+        code = (lambda t: t * 2).__code__
+        if unportable == "globals":
+            callee = types.FunctionType(code, dict(globals()))
+        else:
+            with patch.dict(globals(), {"__builtins__": dict(vars(builtins))}):
+                callee = types.FunctionType(code, globals())
+
+        x = torch.ones(2)
+        counter = torch._dynamo.testing.CompileCounter()
+        package = CompilePackage(fn)
+        compiled = torch._dynamo.optimize(counter, package=package)(fn)
+        ctx = DiskDynamoStore()
+        with patch.dict(globals(), {"_package_op": callee}):
+            with self.assertLogs("torch._dynamo", level="WARNING") as logs:
+                self.assertEqual(compiled(x), x * 2)
+            reason = "CLOSURE_MATCH guard cannot be serialized"
+            self.assertTrue(any(reason in line for line in logs.output))
+            entry = package._codes[fn.__code__]
+            self.assertTrue(entry.bypassed)
+            self.assertEqual(entry.guarded_codes, [])
+            self.assertEqual(package.cached_backends, {})
+            ctx.save_package(package, self.path())
+            with patch.dict(globals(), {"_package_op": lambda t: t * 3}):
+                self.assertEqual(compiled(x), x * 3)
+            self.assertEqual(counter.frame_count, 2)
+
+        torch._dynamo.reset()
+        package, backends = ctx.load_package(fn, self.path())
+        package.install(backends)
+        self.assertEqual(len(_debug_get_precompile_entries(fn.__code__)), 0)
+
+    @torch._dynamo.config.patch(caching_precompile=True, strict_precompile=False)
+    def test_caching_precompile_native_forward_guard(self):
+        mod = torch.nn.Module()
+        mod.forward = torch.neg
+
+        def fn(x):
+            return mod(x)
+
+        x = torch.ones(2)
+        counter = torch._dynamo.testing.CompileCounter()
+        compiled = torch.compile(fn, backend=counter, fullgraph=True)
+        with self.assertLogs("torch._dynamo", level="WARNING") as logs:
+            self.assertEqual(compiled(x), -x)
+        reason = "CLOSURE_MATCH guard cannot be serialized"
+        self.assertTrue(any(reason in line for line in logs.output))
+        mod.forward = torch.abs
+        self.assertEqual(compiled(x), x)
+        self.assertEqual(counter.frame_count, 2)
+
+    @torch._dynamo.config.patch(caching_precompile=True)
+    def test_caching_precompile_keeps_aotautograd_guard_roots(self):
+        # The guard filter drops every Dynamo guard, but AOTAutograd's
+        # StorageOverlapPartition guard still reads x and y, so they must stay
+        # in the saved scope.
+        def fn(x, y):
+            y.add_(1)
+            return x + y
+
+        opts = {"guard_filter_fn": torch.compiler.skip_all_guards_unsafe}
+        torch.compile(fn, backend="inductor", options=opts)(
+            torch.randn(4), torch.randn(4)
+        )
+        self._save_and_reload(expected_backends=1, expected_dynamo=1)
+
+        compiled = torch.compile(fn, backend="inductor", options=opts)
+        x, y = torch.randn(4), torch.zeros(4)
+        with torch.compiler.set_stance("fail_on_recompile"):
+            out = compiled(x, y)
+            self.assertEqual(out, x + 1)
+            self.assertEqual(y, torch.ones(4))
+            # The reloaded partition guard rejects overlapping inputs.
+            base = torch.zeros(8)
+            with self.assertRaisesRegex(RuntimeError, "fail_on_recompile"):
+                compiled(base[:4], base[2:6])
+
+    @parametrize("saved_with", (False, True))
+    @torch._dynamo.config.patch(caching_precompile=True)
+    def test_caching_precompile_misses_on_other_compile_on_one_rank(self, saved_with):
+        # The cache keys on the function alone, so it has to miss a package
+        # saved under the other setting: with compile_on_one_rank off, the
+        # graphs bake in values of the rank that traced them.
+        def fn(x):
+            return x.sin() + x.cos()
+
+        x = torch.randn(3, 2)
+        with torch.compiler.config.patch(compile_on_one_rank=saved_with):
+            expected = torch.compile(fn, backend="inductor")(x)
+            self._save_and_reload(expected_backends=1, expected_dynamo=1)
+
+        compiles = torch._dynamo.utils.counters["frames"]["total"]
+        with torch.compiler.config.patch(compile_on_one_rank=not saved_with):
+            self.assertEqual(torch.compile(fn, backend="inductor")(x), expected)
+        self.assertEqual(torch._dynamo.utils.counters["frames"]["total"], compiles + 1)
+
+        torch._dynamo.reset()
+        PrecompileContext.clear()
+        with (
+            torch.compiler.config.patch(compile_on_one_rank=saved_with),
+            torch.compiler.set_stance("fail_on_recompile"),
+        ):
+            self.assertEqual(torch.compile(fn, backend="inductor")(x), expected)
+
+    def test_partial_guard_does_not_create_partial_dict(self):
+        # Pickling the guards must not create a guarded partial's __dict__:
+        # the guard on its dict state would be rebuilt from the changed value.
+        ctx = DiskDynamoStore()
+
+        def fn(inner, x):
+            return x + 1, functools.partial(inner).func is inner
+
+        x = torch.randn(3)
+        captured = functools.partial(torch.add, 1)
         package = CompilePackage(fn)
         compiled_fn = torch._dynamo.optimize("eager", package=package)(fn)
-        expected = compiled_fn(x)
+        self.assertEqual(compiled_fn(captured, x), fn(captured, x))
+        self.assertIsNone(functools.partial.__reduce__(captured)[2][3])
         for backend_id, backend in package.cached_backends.items():
             ctx.record_eager_backend(backend_id, backend)
         ctx.save_package(package, self.path())
@@ -698,10 +962,12 @@ print(eval(f"bbmod.{name}.{path}") is code)
             package, backends = ctx.load_package(fn, self.path())
             compiled_fn = torch._dynamo.optimize(package=package)(fn)
             package.install(backends)
-            self.assertEqual(expected, compiled_fn(x))
-            with patch.dict(globals(), {"_package_op": lambda x: x - 1}):
-                with self.assertRaisesRegex(RuntimeError, "___check_function_code"):
-                    compiled_fn(x)
+            fresh = functools.partial(torch.add, 1)
+            self.assertEqual(compiled_fn(fresh, x), fn(fresh, x))
+            with_dict = functools.partial(torch.add, 1)
+            with_dict.tag = 7
+            with self.assertRaisesRegex(RuntimeError, "partial.__reduce__"):
+                compiled_fn(with_dict, x)
 
     def test_package_records_the_devices_a_graph_names(self):
         # The recording side of the scan, which is what the artifact carries. A
@@ -850,6 +1116,63 @@ print(eval(f"bbmod.{name}.{path}") is code)
         self.assertFalse(entry.bypassed)
         self.assertEqual(entry.backend_ids, [backend_id])
         self.assertTrue(package.cache_entry().source_info.inlined_sources)
+
+    def _count_add_code(self):
+        calls = []
+        original = SourceInfo.add_code
+
+        def add_code(info, code):
+            calls.append(code)
+            return original(info, code)
+
+        self.enterContext(patch.object(SourceInfo, "add_code", add_code))
+        return calls
+
+    def test_add_inlined_source_records_each_code_once(self):
+        a, b = _inlined_add.__code__, _inlined_mul.__code__
+        expected = SourceInfo(inlined_sources=set())
+        for code in (a, b, a, a, b, b, a):
+            expected.add_code(code)
+
+        package = CompilePackage(_inlined_layer)
+        calls = self._count_add_code()
+        with package.code_context(_inlined_layer.__code__):
+            package.add_inlined_source([a, b, a, a, b])
+        with package.code_context(_inlined_layer.__code__):
+            package.add_inlined_source([b, a])
+        self.assertEqual(calls, [a, b])
+        self.assertEqual(
+            package.cache_entry().source_info.inlined_sources,
+            expected.inlined_sources,
+        )
+
+    def test_add_inlined_source_equal_code_from_two_modules(self):
+        # Code equality ignores co_filename, so equal functions from two files
+        # must each be recorded.
+        source = "def f(x):\n    return x + 1\n"
+        codes = []
+        with tempfile.TemporaryDirectory() as d:
+            for name in ("_inlined_dedup_mod_a", "_inlined_dedup_mod_b"):
+                path = os.path.join(d, f"{name}.py")
+                with open(path, "w") as f:
+                    f.write(source)
+                self.addCleanup(sys.modules.pop, name, None)
+                codes.append(import_from_path(name, path).f.__code__)
+            a, b = codes
+            self.assertEqual(a, b)
+            self.assertIsNot(a, b)
+
+            package = CompilePackage(_inlined_layer)
+            calls = self._count_add_code()
+            with package.code_context(_inlined_layer.__code__):
+                package.add_inlined_source([a, b, a, b])
+            self.assertEqual(len(calls), 2)
+            self.assertIs(calls[0], a)
+            self.assertIs(calls[1], b)
+            modules = {
+                s.module for s in package.cache_entry().source_info.inlined_sources
+            }
+            self.assertEqual(modules, {"_inlined_dedup_mod_a", "_inlined_dedup_mod_b"})
 
     @parametrize("config_cls", (ConfigThatCannotPickle, UnpicklableConfig))
     @torch._dynamo.config.patch(caching_precompile=True, strict_precompile=False)
@@ -1611,6 +1934,39 @@ def fn(x):
             self.assertEqual(torch.compile(fn)(x), expected)  # noqa: UNSPECIFIED_BACKEND
         self.assertEqual(torch._dynamo.utils.counters["frames"]["total"], compiles)
 
+    def _serve_from_a_fresh_import(self, fn_name):
+        ctx = DiskDynamoStore()
+        module_name = "torch.test_package_graph_break_helper"
+        self.addCleanup(sys.modules.pop, module_name, None)
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            helper_path = os.path.join(tmp_dir, "package_graph_break_helper.py")
+            with open(helper_path, "w") as f:
+                f.write(PKG_GRAPH_BREAK_MODULE)
+            fn = getattr(import_from_path(module_name, helper_path), fn_name)
+            x = torch.randn(3)
+            expected = fn(x)
+            package = CompilePackage(fn)
+            compiled_fn = torch._dynamo.optimize("eager", package=package)(fn)
+            self.assertEqual(compiled_fn(x), expected)
+            for backend_id, backend in package.cached_backends.items():
+                ctx.record_eager_backend(backend_id, backend)
+            ctx.save_package(package, self.path())
+
+            torch._dynamo.reset()
+            # A fresh import, as the loading process would see the module.
+            fn = getattr(import_from_path(module_name, helper_path), fn_name)
+            with torch.compiler.set_stance("fail_on_recompile"):
+                package, backends = ctx.load_package(fn, self.path())
+                compiled_fn = torch._dynamo.optimize(package=package)(fn)
+                package.install(backends)
+                self.assertEqual(compiled_fn(x), expected)
+
+    @parametrize("fn_name", ("range_iterator", "itertools_count"))
+    def test_an_iterator_rebuilt_at_a_graph_break_is_served(self, fn_name):
+        # Rebuilding the iterator calls a builtin or a module attribute, loaded
+        # through a global the loading process has to bind as well.
+        self._serve_from_a_fresh_import(fn_name)
+
     def test_file_change(self):
         ctx = DiskDynamoStore()
 
@@ -1934,6 +2290,7 @@ class TestPackageAccelerator(torch._inductor.test_case.TestCase):
         torch._dynamo.reset()
         PrecompileContext.clear()
 
+    @_requires_triton_for_inductor
     @parametrize("backend", ("eager", "inductor"))
     def test_basic_fn(self, device, backend):
         if device != "cpu" and backend == "inductor" and not has_triton():
@@ -1974,6 +2331,7 @@ class TestPackageAccelerator(torch._inductor.test_case.TestCase):
             package.install(backends)
             self.assertEqual(expected, compiled_fn(*args))
 
+    @_requires_triton_for_inductor
     @parametrize("backend", ("eager", "inductor"))
     def test_lazy_backward(self, device, backend):
         if device != "cpu" and backend == "inductor" and not has_triton():
@@ -2017,6 +2375,7 @@ class TestPackageAccelerator(torch._inductor.test_case.TestCase):
             package.install(backends)
             self.assertEqual(expected, compiled_fn(*args))
 
+    @_requires_triton_for_accelerator
     def test_install_survives_a_cold_bundled_autotune_cache(self, device):
         # AutotuneCacheBundler keeps one bundle per compile context, left open
         # on a remote-cache miss, and install() post-compiles both of the
@@ -2025,6 +2384,7 @@ class TestPackageAccelerator(torch._inductor.test_case.TestCase):
             raise unittest.SkipTest("Requires Triton")
         from torch._inductor.runtime.autotune_cache import (
             _AutotuneCacheBundlerImpl as Bundler,
+            create_cache,
         )
         from torch._inductor.utils import fresh_cache
 
@@ -2037,13 +2397,20 @@ class TestPackageAccelerator(torch._inductor.test_case.TestCase):
         ]
         cold = unittest.mock.Mock()
         cold.get.return_value = None
+
+        # Only the bundled cache is cold.
+        def create_cold_bundled_cache(key, *args, **kwargs):
+            if key == "bundled-autotune-v1":
+                return cold
+            return create_cache(key, *args, **kwargs)
+
         ctx = DiskDynamoStore()
         with (
             fresh_cache(),
             torch._inductor.config.patch(bundled_autotune_remote_cache=True),
             patch(
                 "torch._inductor.runtime.autotune_cache.create_cache",
-                return_value=cold,
+                side_effect=create_cold_bundled_cache,
             ),
             # Without Triton the bundler has no backend hash and fails before
             # it reaches the one-bundle check.
@@ -2063,6 +2430,7 @@ class TestPackageAccelerator(torch._inductor.test_case.TestCase):
                 for x in args:
                     self.assertEqual(compiled_fn(x), fn(x))
 
+    @_requires_triton_for_inductor
     @parametrize("backend", ("eager", "inductor"))
     def test_graph_break_bomb(self, device, backend):
         if device != "cpu" and backend == "inductor" and not has_triton():
@@ -2123,6 +2491,7 @@ class TestPackageAccelerator(torch._inductor.test_case.TestCase):
             ):
                 compiled_fn(torch.tensor(N), 0, N - 1)
 
+    @_requires_triton_for_inductor
     @parametrize("backend", ("eager", "inductor"))
     def test_dynamic_shape(self, device, backend):
         if device != "cpu" and backend == "inductor" and not has_triton():
@@ -2169,6 +2538,7 @@ class TestPackageAccelerator(torch._inductor.test_case.TestCase):
             ):
                 compiled_fn(*args2)
 
+    @_requires_triton_for_accelerator
     def test_dynamo_cache_manual_load(self, device):
         if device != "cpu" and not has_triton():
             raise unittest.SkipTest("Requires Triton")
@@ -2202,6 +2572,7 @@ class TestPackageAccelerator(torch._inductor.test_case.TestCase):
             self.assertEqual(expected, [result1, result2])
         self.assertEqual(torch._dynamo.convert_frame.FRAME_COUNTER, total_frames)
 
+    @_requires_triton_for_accelerator
     @torch._dynamo.config.patch(caching_precompile=True)
     def test_automatic_dynamo_serialize(self, device):
         if device != "cpu" and not has_triton():
@@ -2233,6 +2604,7 @@ class TestPackageAccelerator(torch._inductor.test_case.TestCase):
             self.assertEqual(expected, [result1, result2])
         self.assertEqual(torch._dynamo.convert_frame.FRAME_COUNTER, total_frames)
 
+    @_requires_triton_for_accelerator
     @torch._dynamo.config.patch(caching_precompile=True)
     def test_automatic_dynamo_import_source_guard(self, device):
         if device != "cpu" and not has_triton():
@@ -2261,6 +2633,7 @@ class TestPackageAccelerator(torch._inductor.test_case.TestCase):
             self.assertEqual(result, expected)
         self.assertEqual(torch._dynamo.convert_frame.FRAME_COUNTER, total_frames)
 
+    @_requires_triton_for_accelerator
     @torch._dynamo.config.patch(caching_precompile=True)
     def test_automatic_dynamo_recompiles(self, device):
         if device != "cpu" and not has_triton():
@@ -2291,6 +2664,7 @@ class TestPackageAccelerator(torch._inductor.test_case.TestCase):
         self.assertEqual(result2, expected2)
         self.assertEqual(torch._dynamo.convert_frame.FRAME_COUNTER, total_frames)
 
+    @_requires_triton_for_accelerator
     @unittest.skipIf(
         TEST_WITH_TORCHDYNAMO or IS_LINUX,
         "https://github.com/pytorch/pytorch/issues/183810",
@@ -2338,6 +2712,7 @@ class TestPackageAccelerator(torch._inductor.test_case.TestCase):
             # Should have same number of frames as on cold start
             self.assertEqual(torch._dynamo.convert_frame.FRAME_COUNTER, total_frames)
 
+    @_requires_triton_for_accelerator
     @unittest.skipIf(IS_LINUX, "https://github.com/pytorch/pytorch/issues/184832")
     @torch._dynamo.config.patch(caching_precompile=True)
     def test_automatic_dynamo_lazy_backward(self, device):
@@ -2365,6 +2740,7 @@ class TestPackageAccelerator(torch._inductor.test_case.TestCase):
 
         self.assertEqual(torch._dynamo.convert_frame.FRAME_COUNTER, total_frames)
 
+    @_requires_triton_for_accelerator
     @torch._dynamo.config.patch(caching_precompile=True)
     def test_graph_break_partial_backend(self, device):
         if device != "cpu" and not has_triton():
@@ -2409,6 +2785,7 @@ class TestPackageAccelerator(torch._inductor.test_case.TestCase):
         # One recompile on a new frame, so total_frames should increase by 1
         self.assertEqual(torch._dynamo.convert_frame.FRAME_COUNTER, total_frames + 1)
 
+    @_requires_triton_for_accelerator
     @torch._dynamo.config.patch(caching_precompile=True)
     def test_call_function_from_resume(self, device):
         if device != "cpu" and not has_triton():
@@ -2434,6 +2811,7 @@ class TestPackageAccelerator(torch._inductor.test_case.TestCase):
 
         self.assertEqual(torch._dynamo.convert_frame.FRAME_COUNTER, total_frames)
 
+    @_requires_triton_for_accelerator
     @torch._dynamo.config.patch(caching_precompile=True)
     def test_code_with_generator(self, device):
         if device != "cpu" and not has_triton():
@@ -2452,6 +2830,7 @@ class TestPackageAccelerator(torch._inductor.test_case.TestCase):
         compiled_fn(*args)
         self._save_and_reload(expected_backends=1, expected_dynamo=1)
 
+    @_requires_triton_for_accelerator
     @torch._dynamo.config.patch(caching_precompile=True)
     def test_automatic_dynamo_graph_breaks_from_print_model_as_fn(self, device):
         if device != "cpu" and not has_triton():
@@ -2498,6 +2877,7 @@ class TestPackageAccelerator(torch._inductor.test_case.TestCase):
             compiled_fn(x)
             self.assertEqual(torch._dynamo.convert_frame.FRAME_COUNTER, total_frames)
 
+    @_requires_triton_for_accelerator
     @unittest.expectedFailure  # FUNCTION_MATCH guard not serializable today
     def test_nn_module(self, device):
         if device != "cpu" and not has_triton():
@@ -2517,6 +2897,7 @@ class TestPackageAccelerator(torch._inductor.test_case.TestCase):
         x = torch.randn(10, 10, device=device)
         compiled_fn(x)
 
+    @_requires_triton_for_accelerator
     @torch._dynamo.config.patch(caching_precompile=True)
     def test_classmethod_qualname(self, device):
         if device != "cpu" and not has_triton():

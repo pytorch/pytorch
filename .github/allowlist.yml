@@ -39,8 +39,16 @@
 L1:
   - riseproject-dev/pytorch-ci
   - NVIDIA-dev/pytorch-oot-internal
+  - RBLN-SW/torch-rbln
+  - Cambricon/torch_mlu_ci
+  - versi379/pytorch-tccl-ci:
+      events:
+        - nightly
 
 L2:
+  - ROCm/pytorch-windows-ci:
+      events:
+        - pull_request
   - NVIDIA/pytorch-windows-ci:
       events:
         - nightly
@@ -69,7 +77,6 @@ L2:
 L3:
   npu:
     Ascend/pytorch: [huangjingwei, kerer-ai, zyw-hw]
-
-L4:
   # Canonical test repos for CRCR.
-  - pytorch/crcr-test: [atalman, can-gaa-hou, fffrog, jewelkm89, KarhouTam, subinz1]
+  crcr-test:
+    pytorch/crcr-test: [atalman, can-gaa-hou, fffrog, jewelkm89, KarhouTam, subinz1]
