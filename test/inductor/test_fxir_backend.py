@@ -837,6 +837,15 @@ class FxirTestCase(InductorTestCase):
         )
         self.assertIn("ks0", triton_node.kwargs["kwargs"])
 
+    @config.patch(dual_index_dtype_kernels=True)
+    def test_dual_index_dtype_kernels_single_kernel(self):
+        """The FX wrapper, registered for the device with register_backend_for_device
+        rather than through config.fx_wrapper, cannot emit the size check that picks
+        an int32 or an int64 kernel, so dual_index_dtype_kernels builds one kernel."""
+        func = torch.add
+        args = [torch.randn(shape, device=self.device) for shape in [(7, 12), (7, 1)]]
+        self._compile_and_check(func, args, compile_kwargs={"dynamic": True})
+
     def test_dynamic_launch_grid_calc(self):
         """
         Test the dynamic launch grid calculation.

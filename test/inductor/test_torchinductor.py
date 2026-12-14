@@ -15024,6 +15024,9 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
         result = fn(torch.randn([1, 2, 16, 4]).requires_grad_())
         result.sum().backward()
 
+    # Counts kernels in the output code; dual_index_dtype_kernels generates each
+    # dynamic-shape kernel twice.
+    @config.patch(dual_index_dtype_kernels=False)
     def test_dropout2(self):
         n = 100000
         weight = torch.ones(
@@ -15099,6 +15102,9 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
         "MPS Inductor does not lower aten.linear_backward",
     )
     @config.patch(search_autotune_cache=False)
+    # Counts kernels in the output code; dual_index_dtype_kernels generates each
+    # dynamic-shape kernel twice.
+    @config.patch(dual_index_dtype_kernels=False)
     def test_dropout3(self):
         if is_mps_backend(self.device):
             raise unittest.SkipTest("MPS Inductor does not lower aten.linear_backward")
@@ -15170,6 +15176,9 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
     )
     @xfail_if_mps  # Only works for Triton on CUDA
     @config.patch(use_rand4x=True)
+    # Counts kernels in the output code; dual_index_dtype_kernels generates each
+    # dynamic-shape kernel twice.
+    @config.patch(dual_index_dtype_kernels=False)
     def test_rand4x_falls_back_in_reduction(self):
         if self.device != "cuda":
             raise unittest.SkipTest("Only valid for CUDA!")
@@ -21485,6 +21494,9 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
     @skip_if_halide
     @skip_if_pallas
     @skip_if_mps
+    # Counts kernels in the output code; dual_index_dtype_kernels generates each
+    # dynamic-shape kernel twice.
+    @config.patch(dual_index_dtype_kernels=False)
     def test_argreduce_native_index_cse(self):
         def fn(x):
             return x.argmax(), x.reshape(-1).argmax()
@@ -21506,6 +21518,9 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
 
     @skip_if_halide
     @requires_gpu_and_triton
+    # Counts kernels in the output code; dual_index_dtype_kernels generates each
+    # dynamic-shape kernel twice.
+    @config.patch(dual_index_dtype_kernels=False)
     def test_triton_argmin_argmax_transpose_logical_index(self):
         def fn(x):
             x.tan_()
@@ -22139,6 +22154,9 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
         }
     )
     @xfailIf(not IS_BIG_GPU)  # templates require big gpu
+    # Counts kernels in the output code; dual_index_dtype_kernels generates each
+    # dynamic-shape kernel twice.
+    @config.patch(dual_index_dtype_kernels=False)
     def test_pdl_template_and_delay(self):
         def fn(a, b):
             a = (a / (a**2).sum(-1, keepdim=True)) ** 2  # first kernel

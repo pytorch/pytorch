@@ -741,6 +741,8 @@ class ForeachTests(TestCase):
     @torch._dynamo.config.patch("automatic_dynamic_shapes", False)
     @torch._dynamo.config.patch("assume_static_by_default", False)
     @torch._inductor.config.patch("combo_kernel_foreach_dynamic_shapes", False)
+    # Counts kernels: dual_index_dtype_kernels would add an int64 version of each.
+    @torch._inductor.config.patch("dual_index_dtype_kernels", False)
     def test_dynamic_shapes_fallback(self, op):
         def fn(a0, a1, b0, b1):
             return op([a0, a1], [b0, b1])
@@ -760,6 +762,8 @@ class ForeachTests(TestCase):
     @torch._dynamo.config.patch("automatic_dynamic_shapes", False)
     @torch._dynamo.config.patch("assume_static_by_default", False)
     @torch._inductor.config.patch("combo_kernel_foreach_dynamic_shapes", True)
+    # Counts kernels: dual_index_dtype_kernels would add an int64 version of each.
+    @torch._inductor.config.patch("dual_index_dtype_kernels", False)
     def test_enable_dynamic_shapes_python_wrapper(self, op=torch._foreach_add):
         def fn(a0, a1, b0, b1):
             return op([a0, a1], [b0, b1])
@@ -780,6 +784,8 @@ class ForeachTests(TestCase):
     @torch._dynamo.config.patch("assume_static_by_default", False)
     @torch._inductor.config.patch("combo_kernel_foreach_dynamic_shapes", True)
     @parametrize("cap,expected_kernels", [(4, 3), (16, 1)])
+    # Counts kernels: dual_index_dtype_kernels would add an int64 version of each.
+    @torch._inductor.config.patch("dual_index_dtype_kernels", False)
     def test_dynamic_cat_combo_kernel_cap(self, cap, expected_kernels):
         def fn(*xs):
             return torch.cat(xs, dim=1)
@@ -897,6 +903,8 @@ class ForeachTests(TestCase):
     @torch._dynamo.config.patch("automatic_dynamic_shapes", False)
     @torch._dynamo.config.patch("assume_static_by_default", False)
     @torch._inductor.config.patch("combo_kernel_foreach_dynamic_shapes", True)
+    # Counts kernels: dual_index_dtype_kernels would add an int64 version of each.
+    @torch._inductor.config.patch("dual_index_dtype_kernels", False)
     def test_fuse_concat_dynamic_shapes(self):
         # The number of inputs has to exceed config.max_pointwise_cat_inputs, or cat
         # is lowered as a single pointwise kernel with masked loads and never builds a
@@ -916,6 +924,8 @@ class ForeachTests(TestCase):
     @torch._dynamo.config.patch("automatic_dynamic_shapes", False)
     @torch._dynamo.config.patch("assume_static_by_default", False)
     @torch._inductor.config.patch("combo_kernel_foreach_dynamic_shapes", False)
+    # Counts kernels: dual_index_dtype_kernels would add an int64 version of each.
+    @torch._inductor.config.patch("dual_index_dtype_kernels", False)
     def test_fuse_concat_dynamic_shapes_fallback(self):
         n = config.max_pointwise_cat_inputs + 4
 
