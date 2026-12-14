@@ -2359,21 +2359,37 @@ struct Vectorized<T, std::enable_if_t<is_zarch_implemented_complex<T>()>> {
     return sqrt().reciprocal();
   }
 
-  Vectorized<T> operator<(const Vectorized<T>&) const = delete;
+  Vectorized<T> C10_ALWAYS_INLINE operator<(const Vectorized<T>& other) const {
+    TORCH_CHECK(false, "not supported for complex numbers");
+  }
 
-  Vectorized<T> operator<=(const Vectorized<T>&) const = delete;
+  Vectorized<T> C10_ALWAYS_INLINE operator<=(const Vectorized<T>& other) const {
+    TORCH_CHECK(false, "not supported for complex numbers");
+  }
 
-  Vectorized<T> operator>(const Vectorized<T>&) const = delete;
+  Vectorized<T> C10_ALWAYS_INLINE operator>(const Vectorized<T>& other) const {
+    TORCH_CHECK(false, "not supported for complex numbers");
+  }
 
-  Vectorized<T> operator>=(const Vectorized<T>&) const = delete;
+  Vectorized<T> C10_ALWAYS_INLINE operator>=(const Vectorized<T>& other) const {
+    TORCH_CHECK(false, "not supported for complex numbers");
+  }
 
-  Vectorized<T> lt(const Vectorized<T>&) const = delete;
+  Vectorized<T> lt(const Vectorized<T>& other) const {
+    TORCH_CHECK(false, "not supported for complex numbers");
+  }
 
-  Vectorized<T> le(const Vectorized<T>&) const = delete;
+  Vectorized<T> le(const Vectorized<T>& other) const {
+    TORCH_CHECK(false, "not supported for complex numbers");
+  }
 
-  Vectorized<T> gt(const Vectorized<T>&) const = delete;
+  Vectorized<T> gt(const Vectorized<T>& other) const {
+    TORCH_CHECK(false, "not supported for complex numbers");
+  }
 
-  Vectorized<T> ge(const Vectorized<T>&) const = delete;
+  Vectorized<T> ge(const Vectorized<T>& other) const {
+    TORCH_CHECK(false, "not supported for complex numbers");
+  }
 };
 
 #define ZVECTOR_OPERATORS(typex)                                            \

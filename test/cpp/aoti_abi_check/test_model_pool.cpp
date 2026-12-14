@@ -271,6 +271,39 @@ TEST(ModelPoolTest, DeviceFailureReturnsModelToPool) {
   EXPECT_EQ(model_of(checkout(t.pool)), t.models[0]);
 }
 
+TEST(ModelPoolTest, CheckoutByIndexWaitsForTheRequestedLease) {
+  TestPool t(2);
+  std::future<Pool::ModelLease> waiter;
+  {
+    auto held = t.pool.checkout_model(0);
+    EXPECT_EQ(model_of(held), t.models[0]);
+    std::promise<void> entering;
+    auto entered = entering.get_future();
+    waiter = std::async(
+        std::launch::async, [&t, entering = std::move(entering)]() mutable {
+          entering.set_value();
+          return t.pool.checkout_model(0);
+        });
+    wait_or_abort(entered);
+    EXPECT_EQ(waiter.wait_for(kBlocked), std::future_status::timeout);
+  }
+  EXPECT_EQ(model_of(wait_or_abort(waiter)), t.models[0]);
+}
+
+TEST(ModelPoolTest, CheckoutByIndexWaitsForDeviceWork) {
+  TestPool t(2);
+  {
+    auto lease = t.pool.checkout_model(0);
+    lease->start();
+    lease.mark_in_flight();
+  }
+  auto waiter =
+      std::async(std::launch::async, [&] { return t.pool.checkout_model(0); });
+  t.models[0]->wait_until_waited_on();
+  t.models[0]->finish();
+  EXPECT_EQ(model_of(wait_or_abort(waiter)), t.models[0]);
+}
+
 TEST(ModelPoolTest, LeaseMarksInFlightOnlyOnce) {
   TestPool t(1);
   auto lease = checkout(t.pool);

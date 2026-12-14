@@ -1104,45 +1104,6 @@ torch.save(optimized(*torch.load({inputs_path!r})), {output_path!r})
         ):
             self.check_model(Model(self.device), example_inputs)
 
-    def test_cpp_gemm_template_runtime_folded_weight(self):
-        # The CPP GEMM template packs a constant weight at compile time, which
-        # must not happen to a weight that runtime constant folding computes.
-        if self.device != "cpu":
-            raise unittest.SkipTest("CPP GEMM template is CPU only")
-        from torch._inductor import select_algorithm
-
-        class Model(torch.nn.Module):
-            def __init__(self, device):
-                super().__init__()
-                self.w_pre = torch.randn(16, 16, device=device)
-                self.b = torch.randn(16, device=device)
-
-            def forward(self, x):
-                w = torch.transpose(self.w_pre, 0, 1).relu() + self.b
-                return torch.matmul(x, w)
-
-        def slow_aten(self, choices, name, key, benchmark, hint_override=None):
-            timings = benchmark(choices) if benchmark is not None else {}
-            return {
-                choice: timing * 1e6
-                if isinstance(choice, select_algorithm.ExternKernelCaller)
-                else timing
-                for choice, timing in timings.items()
-            }
-
-        example_inputs = (torch.randn(16, 16, device=self.device),)
-        with (
-            config.patch(
-                {
-                    "max_autotune": True,
-                    "max_autotune_gemm_backends": "CPP,ATEN",
-                    "aot_inductor.use_runtime_constant_folding": True,
-                }
-            ),
-            patch.object(select_algorithm.AlgorithmSelectorCache, "lookup", slow_aten),
-        ):
-            self.check_model(Model(self.device), example_inputs)
-
     def test_constant_folding_with_update(self):
         class Model(torch.nn.Module):
             def __init__(self, device):

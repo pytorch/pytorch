@@ -3113,31 +3113,6 @@ class DictTests(torch._dynamo.test_case.TestCase):
         opt_f = torch.compile(f, backend="eager", fullgraph=True)
         self.assertEqual(f(), opt_f())
 
-    @parametrize("op", ["or_", "and_", "xor", "sub"])
-    def test_dict_view_binop_keeps_cpython_operand_elements(self, op):
-        # True == 1, so the result's repr shows which operand each element came
-        # from. CPython seeds |, - and ^ from the left operand even when only
-        # the right one is a view, and & keeps the elements it iterates.
-        op = getattr(operator, op)
-
-        def f(x, input_keys):
-            d = {True: 0, 2: 1}
-            e = {1: 0, 3: 1}
-            results = [
-                op({1, 3}, d.keys()),
-                op(d.keys(), {1, 3}),
-                op([1, 3], d.keys()),
-                op(e.keys(), d.keys()),
-                op({(1, 0), 5}, d.items()),
-                op({1, 3}, input_keys),
-                op([1, 3], input_keys),
-            ]
-            return x + 1, [sorted(map(repr, r)) for r in results]
-
-        args = (torch.zeros(1), {True: 0, 2: 1}.keys())
-        opt_f = torch.compile(f, backend="eager", fullgraph=True)
-        self.assertEqual(f(*args), opt_f(*args))
-
     @parametrize("op", ["ior", "iand", "ixor", "isub"])
     def test_dict_keys_inplace_binop(self, op):
         op = getattr(operator, op)

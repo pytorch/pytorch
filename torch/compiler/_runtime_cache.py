@@ -488,9 +488,8 @@ def _retain_cubin(result: StaticTritonCompileResult) -> None:
 
 def _freeze_triton_kernel(
     key: str, instances: list[CachingAutotuner], *, tunes_at_replay: bool = False
-) -> tuple[bytes, bool, bool]:
-    """Freeze a Triton source, and say whether it was mid incremental tuning and
-    whether it was left untuned.
+) -> tuple[bytes, bool]:
+    """Freeze a Triton source, and say whether it was mid incremental tuning.
 
     Only a capture that ``tunes_at_replay`` freezes a kernel left untuned (see
     _left_untuned); any other refuses it.
@@ -532,8 +531,12 @@ def _freeze_triton_kernel(
         saved.compile_results = saved_results
         saved._reload_kernel = None
         if untuned:
-            name = saved.inductor_meta.get("kernel_name", "unknown_kernel")
-            log.debug("precompile froze %s with its first candidate config", name)
+            log.warning(
+                "precompile froze %s with the first of its %d candidate configs: no "
+                "captured call launched it and no autotuner plugin tunes it in serving",
+                saved.inductor_meta.get("kernel_name", "unknown_kernel"),
+                len(kernel.launchers),
+            )
         if tuning or untuned:
             # Serving must not tune (and so compile) new configs.
             saved.inductor_meta = {
@@ -553,7 +556,7 @@ def _freeze_triton_kernel(
         record = StaticallyLaunchedAutotuner(
             key, saved.inductor_meta.get("kernel_name", "unknown_kernel"), saved
         )
-        return pickle.dumps(record), tuning, untuned
+        return pickle.dumps(record), tuning
     kernel_name = instances[0].inductor_meta.get("kernel_name")
     raise _UnresolvedTritonExport(
         [
@@ -713,14 +716,13 @@ def _freeze_triton_kernels(
 
     static_kernels: dict[str, bytes] = {}
     rejected_sources: list[dict[str, object]] = []
-    tuning = untuned = 0
+    tuning = 0
     for key, instances in kernels.items():
         try:
-            static_kernels[key], mid_tuning, left_untuned = _freeze_triton_kernel(
+            static_kernels[key], mid_tuning = _freeze_triton_kernel(
                 key, instances, tunes_at_replay=tunes_at_replay
             )
             tuning += mid_tuning
-            untuned += left_untuned
         except _UnresolvedTritonExport as exc:
             rejected_sources.extend(exc.sources)
     if rejected_sources:
@@ -742,14 +744,6 @@ def _freeze_triton_kernels(
             "config and with coordinate descent and combo tuning off; a plugin that "
             "tunes prebuilt launchers finishes the tuning in serving",
             tuning,
-            len(kernels),
-        )
-    if untuned:
-        log.warning(
-            "precompile froze %d of %d Triton sources with their first candidate "
-            "config: no captured call launched them and no autotuner plugin tunes "
-            "them in serving",
-            untuned,
             len(kernels),
         )
     return pickle.dumps(static_kernels)

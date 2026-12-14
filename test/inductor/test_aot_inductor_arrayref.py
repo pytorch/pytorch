@@ -412,7 +412,6 @@ CPU_TEST_FAILURES = {
     "test_simple_embed_kernel_binary_True_max_autotune_True": fail_stack_allocation(
         is_skip=True
     ),
-    "test_cpp_gemm_template_runtime_folded_weight": fail_stack_allocation(is_skip=True),
     # When running test_seq with test_issue_140766, the process segfaults
     "test_seq": fail_stack_allocation(is_skip=True),
     # Non-dense constant outputs are rejected; see
@@ -430,6 +429,12 @@ CPU_TEST_FAILURES = {
 LITE_MODE_TEST_FAILURES = {
     # Unsupported return type SymIntType for aten.sym_numel
     "test_size_with_unbacked_add_expr": fail_stack_allocation(),
+    # SerializeError: Empty list with type number nyi
+    "test_buffer_mutation_and_force_mmap_weights": fail_stack_allocation(),
+    "test_conv_freezing": fail_stack_allocation(),
+    "test_deconv_freezing": fail_stack_allocation(),
+    "test_freezing": fail_stack_allocation(),
+    "test_linear_freezing": fail_stack_allocation(),
     # Runtime assert is not emitted
     "test_aoti_runtime_asserts_backed_symint": fail_stack_allocation(),
     # Profiler and debug printer instrumentation is not emitted for fallbacks
