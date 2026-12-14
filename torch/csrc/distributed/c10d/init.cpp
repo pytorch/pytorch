@@ -4096,6 +4096,10 @@ Args:
               &::c10d::Backend::endCoalescing,
               py::call_guard<py::gil_scoped_release>())
           .def(
+              "_cancel_coalescing",
+              &::c10d::Backend::cancelCoalescing,
+              py::call_guard<py::gil_scoped_release>())
+          .def(
               "supports_tensor_alloc",
               [](::c10d::Backend& self, c10::Device device) {
                 return self.supportsTensorAlloc(device.index());
@@ -5116,7 +5120,7 @@ such as `dist.all_reduce(tensor, async_op=True)`.
             pending until the work is waited on.
 
             The nccl2 backend completes the future of a work issued inside a coalescing
-            window only when the window closes: a wait on it inside the window hangs.
+            window only when the window closes: a wait on it from the thread that has the window open raises instead of hanging.
 
             Python ``Work`` subclasses may override this to return a
             ``torch.futures.Future``. FlightRecorder calls it once per op as
@@ -5138,7 +5142,7 @@ such as `dist.all_reduce(tensor, async_op=True)`.
                 the ``Work``. As an example, a future object can be retrieved
                 by ``fut = process_group.allreduce(tensors).get_future()``.
                 The nccl2 backend completes the future of a work issued inside a coalescing
-                window only when the window closes: a wait on it inside the window hangs.
+                window only when the window closes: a wait on it from the thread that has the window open raises instead of hanging.
 
             Example::
                 Below is an example of a simple allreduce DDP communication hook that uses

@@ -581,7 +581,7 @@ class PyProcessGroup : public ProcessGroup {
         static_cast<const ProcessGroup*>(this), "start_coalescing");
     if (override) {
       override(c10::Device(deviceType));
-      window_open_ = true;
+      window_open_ = deviceType;
       return;
     }
     return ProcessGroup::startCoalescing(deviceType);
@@ -589,30 +589,43 @@ class PyProcessGroup : public ProcessGroup {
 
   c10::intrusive_ptr<Work> endCoalescing(c10::DeviceType deviceType) override {
     pybind11::gil_scoped_acquire gil;
-    window_open_ = false;
     pybind11::function override = pybind11::get_override(
         static_cast<const ProcessGroup*>(this), "end_coalescing");
     if (override) {
       auto o = override(c10::Device(deviceType));
+      if (window_open_ == deviceType) {
+        window_open_.reset();
+      }
       return c10::make_intrusive<PyWorkHolder>(o);
     }
     return ProcessGroup::endCoalescing(deviceType);
   }
 
-  // Python has no hook to discard a window, so a cancelled one is ended.
   void cancelCoalescing(c10::DeviceType deviceType) noexcept override {
-    if (!window_open_) {
+    if (window_open_ != deviceType) {
       return ProcessGroup::cancelCoalescing(deviceType);
     }
     try {
-      endCoalescing(deviceType);
+      pybind11::gil_scoped_acquire gil;
+      pybind11::function override = pybind11::get_override(
+          static_cast<const ProcessGroup*>(this), "cancel_coalescing");
+      if (!override) {
+        TORCH_WARN(
+            "This Python process group doesn't implement "
+            "cancel_coalescing(), so the coalescing window is still open "
+            "rather than launched in part. The process group shouldn't be "
+            "used again until it's destroyed.");
+        return;
+      }
+      override(c10::Device(deviceType));
+      window_open_.reset();
     } catch (const std::exception& e) {
-      TORCH_WARN("Failed to end a cancelled coalescing window: ", e.what());
+      TORCH_WARN("Failed to cancel a coalescing window: ", e.what());
     }
   }
 
  private:
-  bool window_open_ = false;
+  std::optional<c10::DeviceType> window_open_;
 };
 
 class TORCH_PYTHON_API PythonOnCompletionHook {

@@ -3527,11 +3527,14 @@ def _coalescing_manager(
         >>> cm.wait()
 
     Operations issued in a device window may only launch when it closes, so
-    wait on the work the window returns rather than on theirs, and on their
-    futures only after the window has closed. If the body raises or the
-    collectives cannot be coalesced, the window is cancelled: a backend that
-    implements cancellation launches none of the operations the window queued,
-    and a Python backend's window is ended.
+    they must not depend on each other or on stream work issued between them:
+    a later operation can't read what an earlier one in the window wrote.
+    Wait on the work the window returns rather than on theirs; waiting on a
+    future from the thread that has the window open raises. If the body
+    raises or the collectives cannot be coalesced, the window is cancelled,
+    and a backend that implements cancellation launches none of it. A backend
+    that doesn't warns and keeps the window open, because ending it would
+    launch whatever part this rank reached.
 
     .. warning::
        :func:`_coalescing_manager` currently do not support coalescing

@@ -252,10 +252,15 @@ c10::intrusive_ptr<::c10d::Backend::Options> ProcessGroupNCCL::
 void ProcessGroupNCCL::startTimeEstimate() {
 #ifdef NCCL_SIM_INFO_INITIALIZER
   checkInitialized();
+  // The other order works, because a window's group nests inside the
+  // estimate's. This one can't: the estimate's operations would be held by
+  // the window and then launched for real when it closes.
   TORCH_CHECK(!coalescing_active_, "Cannot estimate inside a coalescing group");
+  TORCH_CHECK(!estimatingGroup(), "Cannot nest time estimates on one thread");
   NCCL_CHECK(
       nccl_api_, nccl_comm_, nccl_api_->groupStart(), "NCCL GroupStart failed");
   time_estimate_active_ = true;
+  estimatingGroup() = this;
 #else
   TORCH_CHECK(false, "NCCL time estimation requires NCCL 2.22 or later");
 #endif
@@ -266,6 +271,9 @@ float ProcessGroupNCCL::endTimeEstimate() {
   ncclSimInfo_t simInfo = NCCL_SIM_INFO_INITIALIZER;
   const auto result = nccl_api_->groupSimulateEnd(&simInfo);
   time_estimate_active_ = false;
+  if (estimatingGroup() == this) {
+    estimatingGroup() = nullptr;
+  }
   time_estimate_configs_.clear();
   NCCL_CHECK(nccl_api_, nccl_comm_, result, "NCCL GroupSimulateEnd failed");
   return simInfo.estimatedTime;
@@ -649,7 +657,9 @@ c10::intrusive_ptr<::c10d::Work> ProcessGroupNCCL::allgather(
       allGatherSingleImpl(staging, input, opts.asyncOp, timeout, config);
   work->setOutputs(outputList);
   auto rows = staging.view({getSize(), input.numel()});
-  work->wait();
+  if (!coalescing_active_) {
+    work->wait();
+  }
   for (int r = 0; r < getSize(); ++r) {
     work->copyOutput(outputList.at(r), rows[r].view_as(outputList.at(r)));
   }
@@ -1016,55 +1026,18 @@ void ProcessGroupNCCL::startCoalescing() {
   TORCH_CHECK(
       !coalescing_active_,
       "startCoalescing called while a coalescing window is already active");
-  TORCH_CHECK(!time_estimate_active_, "Cannot coalesce during time estimation");
   coalescing_active_ = true;
+  coalescing_explicit_ = true;
 }
 
 c10::intrusive_ptr<::c10d::Work> ProcessGroupNCCL::endCoalescing() {
   TORCH_CHECK(
       coalescing_active_,
       "endCoalescing called without a matching startCoalescing");
-  auto works = endCoalescedGroup();
-  if (works.empty()) {
+  auto work = endCoalescedGroup();
+  if (!work) {
     return c10::make_intrusive<CompletedWork>();
   }
-  if (works.size() == 1) {
-    return works.front();
-  }
-
-  // A fresh work rather than one of the ops' own, whose duration and
-  // completion must stay per op. It runs on internal_stream_ if any op ran
-  // off the current stream (async or on a side stream), so the current stream
-  // is not made to wait, and waits for every op issued on another stream, so
-  // it completes after every op in the window. It is enqueued so the watchdog
-  // completes its result future.
-  c10::cuda::CUDAGuard device_guard(device_);
-  cudaStream_t current = at::cuda::getCurrentCUDAStream(device_.index());
-  bool off_current =
-      std::any_of(works.begin(), works.end(), [&](const auto& w) {
-        return internal_stream_ && w->state_->stream.stream() != current;
-      });
-  cudaStream_t stream = getOperationStream(off_current);
-  auto timeout = works.front()->getTimeout();
-  for (const auto& w : works) {
-    timeout = std::max(timeout, w->getTimeout());
-  }
-  auto work = c10::make_intrusive<WorkNCCL>(
-      this, stream, timeout, std::vector<at::Tensor>{});
-  work->setSequenceNumber(works.back()->getSequencenumber());
-  work->setDurationStart(*works.front());
-  // Under graph capture nothing else may hold the inputs once the caller drops
-  // the ops' works.
-  work->retainInputs(works);
-  // A synchronous barrier's wait host-blocks, and in a window only this wait
-  // has anything to block on.
-  work->setHostBlocking(std::any_of(works.begin(), works.end(), [](auto& w) {
-    return w->state_->hostBlocking;
-  }));
-  work->recordStart("coalesced");
-  work->waitFor(works);
-  work->recordEnd();
-  enqueueWork(work, stream);
   return work;
 }
 

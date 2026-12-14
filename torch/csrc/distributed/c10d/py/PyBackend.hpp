@@ -280,11 +280,11 @@ class PyBackend : public Backend {
 
   c10::intrusive_ptr<Work> endCoalescing() override {
     pybind11::gil_scoped_acquire gil;
-    window_open_ = false;
     pybind11::function override = pybind11::get_override(
         static_cast<const Backend*>(this), "end_coalescing");
     if (override) {
       auto o = override();
+      window_open_ = false;
       if (o.is_none()) {
         return c10::intrusive_ptr<Work>();
       }
@@ -293,14 +293,26 @@ class PyBackend : public Backend {
     return Backend::endCoalescing();
   }
 
-  // Python has no hook to discard a window, so a cancelled one is ended.
   void cancelCoalescing() noexcept override {
+    if (!window_open_) {
+      return;
+    }
     try {
-      if (window_open_) {
-        endCoalescing();
+      pybind11::gil_scoped_acquire gil;
+      pybind11::function override = pybind11::get_override(
+          static_cast<const Backend*>(this), "cancel_coalescing");
+      if (!override) {
+        TORCH_WARN(
+            "This Python backend doesn't implement cancel_coalescing(), so "
+            "the coalescing window is still open rather than launched in "
+            "part. The process group shouldn't be used again until it's "
+            "destroyed.");
+        return;
       }
+      override();
+      window_open_ = false;
     } catch (const std::exception& e) {
-      TORCH_WARN("Failed to end a cancelled coalescing window: ", e.what());
+      TORCH_WARN("Failed to cancel a coalescing window: ", e.what());
     }
   }
 

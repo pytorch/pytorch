@@ -395,7 +395,10 @@ class TORCH_API ProcessGroupNCCL : public ::c10d::Backend {
     return nccl_api_.get();
   }
   void setNcclApi(std::shared_ptr<NcclApi> api) {
-    nccl_api_ = std::move(api);
+    TORCH_CHECK(
+        !coalescing_active_,
+        "Cannot replace the NcclApi inside a coalescing window");
+    nccl_api_ = wrapNcclApi(std::move(api));
   }
   const at::Device& getDevice() const {
     return device_;
@@ -420,6 +423,65 @@ class TORCH_API ProcessGroupNCCL : public ::c10d::Backend {
       ncclResult_t status,
       std::chrono::milliseconds timeout,
       std::string_view operation);
+
+  // One ncclGroupStart()/ncclGroupEnd() around an operation's calls, so the
+  // kernels are enqueued before the work records its end event: a
+  // non-blocking communicator may otherwise defer a launch past the event,
+  // and wait() then returns with stale data. (TorchComms fix D109625550.)
+  // Inside a coalescing window the calls are held, so there is no group to
+  // open; the window opens the only one when it closes. The destructor
+  // closes a group a failed call left open.
+  struct GroupGuard {
+    GroupGuard(ProcessGroupNCCL* pg, std::chrono::milliseconds timeout)
+        : pg_(pg), timeout_(timeout), open_(!pg->coalescing_active_) {
+      if (open_) {
+        NCCL_CHECK(
+            pg_->nccl_api_,
+            pg_->nccl_comm_,
+            pg_->nccl_api_->groupStart(),
+            "NCCL GroupStart failed");
+      }
+    }
+    GroupGuard(const GroupGuard&) = delete;
+    GroupGuard& operator=(const GroupGuard&) = delete;
+    GroupGuard(GroupGuard&& other) noexcept
+        : pg_(other.pg_), timeout_(other.timeout_), open_(other.open_) {
+      other.open_ = false;
+    }
+    ~GroupGuard() {
+      if (open_) {
+        NCCL_CHECK_IGNORE(
+            pg_->nccl_api_, pg_->nccl_api_->groupEnd(), "NCCL GroupEnd failed");
+      }
+    }
+    void end() {
+      if (open_) {
+        open_ = false;
+        pg_->waitForNcclOperation(
+            pg_->nccl_api_->groupEnd(), timeout_, "NCCL GroupEnd failed");
+      }
+    }
+
+   private:
+    ProcessGroupNCCL* pg_;
+    std::chrono::milliseconds timeout_;
+    bool open_;
+  };
+  GroupGuard ncclGroup(std::chrono::milliseconds timeout) {
+    return GroupGuard(this, timeout);
+  }
+  // Communicator lifecycle calls reach NCCL at once, so they can't run
+  // while data calls on this communicator are still held.
+  // NCCL groups are thread-local, so a window closing inside another
+  // group's estimate would nest inside it and be simulated away.
+  static ProcessGroupNCCL*& estimatingGroup() {
+    static thread_local ProcessGroupNCCL* group = nullptr;
+    return group;
+  }
+  void checkNoCoalescingWindow(std::string_view what) const {
+    TORCH_CHECK(
+        !coalescing_active_, "Cannot ", what, " inside a coalescing window");
+  }
   // Tears the NCCL communicator down. This NEVER terminates the process --
   // a user-initiated abort()/shutdown() must be survivable, matching
   // ::c10d::ProcessGroupNCCL::abort(). Callers that are handling a
@@ -466,18 +528,22 @@ class TORCH_API ProcessGroupNCCL : public ::c10d::Backend {
       const at::Tensor& inputTensor);
 
  private:
-  // Coalescing, in CoalescingNCCL.cpp. An operation issued in a window gets
-  // a CoalescedOpWork and its NCCL calls are held, so nothing of the window
-  // is in NCCL while its body runs. endCoalescedGroup() makes the calls in
-  // one native group, launches the works and returns them. closeCoalescing()
-  // leaves the window and fails the works that were not launched.
+  // Coalescing, in CoalescingNCCL.cpp. One CoalescingBatchWork owns a
+  // window: its held NCCL calls, its inputs, its events and its one watchdog
+  // entry. An operation issued in the window gets a thin CoalescedOpWork
+  // handle that shares the batch's completion state, so nothing of the
+  // window is in NCCL while its body runs and every operation in it
+  // completes together. endCoalescedGroup() makes the calls in one native
+  // group and returns the work the window hands back, or null for an empty
+  // window. closeCoalescing() leaves the window and fails the batch.
+  static std::shared_ptr<NcclApi> wrapNcclApi(std::shared_ptr<NcclApi> api);
   std::shared_ptr<NcclApi> makeNcclApi();
   c10::intrusive_ptr<WorkNCCL> createCoalescedOpWork(
       cudaStream_t stream,
       std::chrono::milliseconds timeout,
       const std::vector<at::Tensor>& inputs);
   bool queueCoalescedOpWork(const c10::intrusive_ptr<WorkNCCL>& work);
-  std::vector<c10::intrusive_ptr<WorkNCCL>> endCoalescedGroup();
+  c10::intrusive_ptr<WorkNCCL> endCoalescedGroup();
   void closeCoalescing() noexcept;
   // Runs a *_coalesced operation, in a group of its own if it is standalone.
   c10::intrusive_ptr<::c10d::Work> runCoalesced(
@@ -790,11 +856,15 @@ class TORCH_API ProcessGroupNCCL : public ::c10d::Backend {
   // for one standalone *_coalesced operation. Callers serialize issuance, as
   // for the legacy backend.
   bool coalescing_active_ = false;
-  // The CoalescedOpWorks issued in this window, in order.
-  std::vector<c10::intrusive_ptr<WorkNCCL>> group_pending_works_;
+  // A window the caller opened, as opposed to one runCoalesced() opens and
+  // closes around a single *_coalesced call.
+  bool coalescing_explicit_ = false;
+  // The CoalescingBatchWork for this window, created by its first operation.
+  c10::intrusive_ptr<WorkNCCL> coalescing_batch_;
   // The NCCL calls of the operation being issued. Its work takes them when
   // the operation has issued them all.
   std::vector<NcclCall> held_nccl_calls_;
+  std::vector<NcclCall> held_cleanups_;
   // Its tensor PREMUL_SUM factors: NCCL reads one when the kernel runs.
   std::vector<at::Tensor> held_factors_;
   // Set during a *_coalesced call. In a window its tensors share the one work

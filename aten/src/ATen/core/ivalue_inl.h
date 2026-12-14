@@ -886,9 +886,40 @@ struct C10_EXPORT ivalue::Future final : c10::intrusive_ptr_target {
    * Wait on the future until it completes.
    */
   void wait() {
+    checkWaitGuard();
     std::unique_lock<std::mutex> lock(mutex_);
     finished_cv_.wait(lock, [&]() -> bool { return completed_; });
     synchronizeWithCurrentStreams();
+  }
+
+  /**
+   * Reject waits that could never return. The guard runs before wait()
+   * blocks on an incomplete future, and child futures inherit it, so a
+   * producer that only completes the future when the waiting thread does
+   * something else can fail loudly instead of deadlocking. The guard decides
+   * for itself whether this wait is the impossible one; a wait from another
+   * thread may be perfectly fine.
+   */
+  void setWaitGuard(std::function<void()> guard) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    waitGuard_ = std::move(guard);
+  }
+
+  // For futures built from other futures, which must reject the same waits
+  // their sources would. Install guards before publishing a future: wait()
+  // reads the guard once, before it blocks.
+  void checkWaitGuard() const {
+    if (completed_) {
+      return;
+    }
+    std::function<void()> guard;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      guard = waitGuard_;
+    }
+    if (guard) {
+      guard();
+    }
   }
 
   /**
@@ -1157,7 +1188,10 @@ struct C10_EXPORT ivalue::Future final : c10::intrusive_ptr_target {
   // This method should be used when one intends to manually create a child
   // future, for example when implementing a customized version of then().
   c10::intrusive_ptr<Future> createInstance(at::TypePtr type) {
-    return c10::make_intrusive<Future>(std::move(type), devices_);
+    auto child = c10::make_intrusive<Future>(std::move(type), devices_);
+    std::lock_guard<std::mutex> lock(mutex_);
+    child->waitGuard_ = waitGuard_;
+    return child;
   }
 
  private:
@@ -1372,6 +1406,7 @@ struct C10_EXPORT ivalue::Future final : c10::intrusive_ptr_target {
   IValue value_; // when finished the value
   TypePtr type_;
   std::vector<FutureCallback> callbacks_;
+  std::function<void()> waitGuard_;
   std::exception_ptr eptr_;
 
   // An upcast pointer to a virtual class which allows us to manipulate events,

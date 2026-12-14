@@ -443,8 +443,11 @@ void ProcessGroupNCCL::checkAndAbortIfTimedOutOrError() {
     return;
   }
 
-  // First, check work queue status
-  checkWorkQueue();
+  // First, check work queue status. A window checks once, before its first
+  // operation: nothing it holds can complete or time out in between.
+  if (!coalescing_batch_) {
+    checkWorkQueue();
+  }
 
   if (comm_state_ == CommState::TIMEOUT) {
     if (options_c10d_->enable_reconfigure) {
@@ -542,8 +545,8 @@ void ProcessGroupNCCL::enqueueWork(
     const c10::intrusive_ptr<WorkNCCL>& work,
     cudaStream_t stream) {
   if (queueCoalescedOpWork(work)) {
-    // Nothing launches before the window closes. endCoalescedGroup() then
-    // enqueues the work again.
+    // Nothing launches before the window closes, when endCoalescedGroup()
+    // enqueues the batch.
     return;
   }
 
@@ -607,6 +610,15 @@ void ProcessGroupNCCL::drainRetiredGraphWork() {
 }
 
 cudaStream_t ProcessGroupNCCL::getOperationStream(bool async_op) {
+  // Nothing in an open window has launched, so a synchronous operation
+  // can't align host side effects or make its result ready. A *_coalesced
+  // call is exempt here: the coalescing manager issues one and closes the
+  // window right after, and waiting on it inside the window still raises.
+  TORCH_CHECK(
+      async_op || !coalescing_explicit_ || coalesced_call_work_,
+      "Synchronous operations aren't supported inside a coalescing "
+      "window, because nothing in the window launches until it closes. "
+      "Issue the operation asynchronously, or move it outside the window.");
   c10::cuda::CUDAGuard gpuGuard(device_);
   auto device = device_.index();
   auto current_stream = at::cuda::getCurrentCUDAStream(device);
@@ -933,6 +945,7 @@ constexpr const char* kUninitializedCommError =
 } // namespace
 
 void ProcessGroupNCCL::registerMemPool(at::cuda::MemPool* pool, bool symm) {
+  checkNoCoalescingWindow("register a memory pool");
   if (nccl_comm_ == nullptr) {
     C10_THROW_ERROR(DistBackendError, kUninitializedCommError);
   }
@@ -1020,6 +1033,7 @@ void ProcessGroupNCCL::registerMemPool(at::cuda::MemPool* pool, bool symm) {
 }
 
 void ProcessGroupNCCL::deregisterMemPool(at::cuda::MemPool* pool) {
+  checkNoCoalescingWindow("deregister a memory pool");
   if (nccl_comm_ == nullptr) {
     C10_THROW_ERROR(DistBackendError, kUninitializedCommError);
   }

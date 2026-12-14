@@ -120,15 +120,9 @@ class WorkNCCL : public c10d::Work {
   void setChildren(std::vector<c10::intrusive_ptr<WorkNCCL>> children);
   // Makes getDuration() measure from where first's duration starts.
   void setDurationStart(const WorkNCCL& first);
-  // Keeps the works' input tensors alive until this work is waited on, without
-  // taking them from the works.
-  void retainInputs(const std::vector<c10::intrusive_ptr<WorkNCCL>>& works);
-  // Orders this work's stream after the end of each of works issued on
-  // another stream.
-  void waitFor(const std::vector<c10::intrusive_ptr<WorkNCCL>>& works);
   // Per-process-group collective counter of the op this work tracks; set by
   // the backend's createWork().
-  void setSequenceNumber(uint64_t seq);
+  virtual void setSequenceNumber(uint64_t seq);
   void setOwnedEphemeralTimeout(std::chrono::milliseconds timeout);
   void setHostBlocking(bool host_blocking);
 
@@ -148,13 +142,33 @@ class WorkNCCL : public c10d::Work {
   friend class WorkNCCLQueue;
   friend class WindowNCCL;
   friend class CoalescedOpWork;
+  friend class CoalescingBatchWork;
 
  private:
-  struct Events;
+  struct Events {
+    Events(const std::shared_ptr<NCCLEventPool>& eventPool, bool timing_enabled)
+        : eventPool(eventPool),
+          timingEnabled(timing_enabled),
+          start(eventPool->getEvent(timing_enabled)),
+          end(eventPool->getEvent(timing_enabled)) {}
+    Events(const Events&) = delete;
+    Events(Events&&) = delete;
+    Events& operator=(const Events&) = delete;
+    Events& operator=(Events&&) = delete;
+    ~Events() {
+      if (auto pool = eventPool.lock()) {
+        pool->returnEvent(std::move(start), timingEnabled);
+        pool->returnEvent(std::move(end), timingEnabled);
+      }
+    }
+    std::weak_ptr<NCCLEventPool> eventPool;
+    bool timingEnabled;
+    std::unique_ptr<at::cuda::CUDAEvent> start;
+    std::unique_ptr<at::cuda::CUDAEvent> end;
+  };
   struct InputTensorShelf {
     explicit InputTensorShelf(std::vector<at::Tensor> tensors);
     void append(InputTensorShelf& other);
-    void appendCopy(InputTensorShelf& other);
     void clear();
 
     std::mutex mutex;
@@ -180,6 +194,7 @@ class WorkNCCL : public c10d::Work {
     // publish after releasing it.
     void publishResult();
     float getDuration();
+    float getDuration(const Events& startEvents);
 
     ProcessGroupNCCL* comm;
     int64_t reconfigureUuid;
@@ -194,6 +209,10 @@ class WorkNCCL : public c10d::Work {
     std::shared_ptr<Events> events;
     std::mutex durationMutex;
     std::shared_ptr<Events> durationStartEvents;
+    // End events for the other streams a coalescing batch launched on,
+    // which this work's stream waits on. They live here, not on the batch,
+    // so graph capture retains them with the rest of the state.
+    std::vector<std::shared_ptr<Events>> joinEvents;
     mutable std::mutex terminalStatusMutex;
     std::atomic<WorkStatus> workStatus{WorkStatus::NOT_STARTED};
     std::exception_ptr workException;
@@ -217,11 +236,22 @@ class WorkNCCL : public c10d::Work {
   // semantics for CUDA work: order subsequent current-stream ops after this).
   void synchronizeInternal();
 
+ protected:
+  // Shares another work's completion state: a coalescing window's
+  // per-operation handles all complete with their batch.
+  explicit WorkNCCL(std::shared_ptr<State> state);
+
+ private:
   std::shared_ptr<State> state_;
   std::shared_ptr<InputTensorShelf> inputTensors_;
   std::vector<at::Tensor> outputs_;
   std::optional<at::RecordFunction> recordFunction_;
   c10::intrusive_ptr<c10::ivalue::Future> future_;
+  // Issuance is serialized but work access isn't, and a coalescing window
+  // can close on one thread while another asks for the future. Recursive,
+  // because a future callback may ask for it again.
+  std::recursive_mutex futureMutex_;
+  bool futureClaimed_ = false;
   std::optional<at::cuda::CUDAStream> outputsStream_;
 };
 

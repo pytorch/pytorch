@@ -122,6 +122,11 @@ void WindowNCCL::tensor_register(const at::Tensor& tensor, bool owning) {
 }
 
 void WindowNCCL::tensor_deregister() {
+  // The barriers would be held while the window and its buffer drop here, so
+  // an earlier put would still reference them at close.
+  TORCH_CHECK(
+      !pg_->coalescing_active_,
+      "WindowNCCL: cannot deregister inside a coalescing window");
   // Segment-level deregistration happens automatically when the mempool frees
   // the segment (via NCCLCachingAllocatorHook). Here we just forget the
   // tensor; the barriers keep ranks aligned around the collective contract.
@@ -200,32 +205,25 @@ c10::intrusive_ptr<::c10d::Work> WindowNCCL::put(
   cudaStream_t stream = pg_->getOperationStream(asyncOp);
   auto timeout = pg_->operationTimeout(opts.timeout);
   auto work = pg_->createWork(stream, timeout, tensor);
-  work->recordStart("put");
-  NCCL_CHECK(
-      nccl_api_, nccl_comm_, nccl_api_->groupStart(), "NCCL GroupStart failed");
-  try {
-    NCCL_CHECK_NONBLOCKING(
-        nccl_api_,
-        nccl_comm_,
-        nccl_api_->putSignal(
-            tensor.data_ptr(),
-            tensor.numel(),
-            pg_->getNcclDataType(tensor),
-            static_cast<int>(dstRank),
-            win_,
-            peer_offset,
-            kSigIdx,
-            kCtx,
-            kFlags,
-            nccl_comm_,
-            stream),
-        "WindowNCCL::put ncclPutSignal failed");
-  } catch (...) {
-    NCCL_CHECK_IGNORE(nccl_api_, nccl_api_->groupEnd(), "NCCL GroupEnd failed");
-    throw;
-  }
-  pg_->waitForNcclOperation(
-      nccl_api_->groupEnd(), timeout, "NCCL GroupEnd failed");
+  work->recordStart("put", tensor);
+  auto group = pg_->ncclGroup(timeout);
+  NCCL_CHECK_NONBLOCKING(
+      nccl_api_,
+      nccl_comm_,
+      nccl_api_->putSignal(
+          tensor.data_ptr(),
+          tensor.numel(),
+          pg_->getNcclDataType(tensor),
+          static_cast<int>(dstRank),
+          win_,
+          peer_offset,
+          kSigIdx,
+          kCtx,
+          kFlags,
+          nccl_comm_,
+          stream),
+      "WindowNCCL::put ncclPutSignal failed");
+  group.end();
   work->recordEnd();
   pg_->enqueueWork(work, stream);
   return work;
@@ -242,26 +240,19 @@ c10::intrusive_ptr<::c10d::Work> WindowNCCL::signal(
   auto timeout = pg_->operationTimeout(opts.timeout);
   auto work = pg_->createWork(stream, timeout);
   work->recordStart("signal");
-  NCCL_CHECK(
-      nccl_api_, nccl_comm_, nccl_api_->groupStart(), "NCCL GroupStart failed");
-  try {
-    NCCL_CHECK_NONBLOCKING(
-        nccl_api_,
-        nccl_comm_,
-        nccl_api_->signal(
-            static_cast<int>(peerRank),
-            kSigIdx,
-            kCtx,
-            kFlags,
-            nccl_comm_,
-            stream),
-        "WindowNCCL::signal ncclSignal failed");
-  } catch (...) {
-    NCCL_CHECK_IGNORE(nccl_api_, nccl_api_->groupEnd(), "NCCL GroupEnd failed");
-    throw;
-  }
-  pg_->waitForNcclOperation(
-      nccl_api_->groupEnd(), timeout, "NCCL GroupEnd failed");
+  auto group = pg_->ncclGroup(timeout);
+  NCCL_CHECK_NONBLOCKING(
+      nccl_api_,
+      nccl_comm_,
+      nccl_api_->signal(
+          static_cast<int>(peerRank),
+          kSigIdx,
+          kCtx,
+          kFlags,
+          nccl_comm_,
+          stream),
+      "WindowNCCL::signal ncclSignal failed");
+  group.end();
   work->recordEnd();
   pg_->enqueueWork(work, stream);
   return work;
@@ -278,26 +269,19 @@ c10::intrusive_ptr<::c10d::Work> WindowNCCL::wait_signal(
   auto timeout = pg_->operationTimeout(opts.timeout);
   auto work = pg_->createWork(stream, timeout);
   work->recordStart("wait_signal");
-  NCCL_CHECK(
-      nccl_api_, nccl_comm_, nccl_api_->groupStart(), "NCCL GroupStart failed");
-  try {
-    NCCL_CHECK_NONBLOCKING(
-        nccl_api_,
-        nccl_comm_,
-        nccl_api_->waitSignal(
-            static_cast<int>(peerRank),
-            kSigIdx,
-            kCtx,
-            /*opCnt=*/1,
-            nccl_comm_,
-            stream),
-        "WindowNCCL::wait_signal ncclWaitSignal failed");
-  } catch (...) {
-    NCCL_CHECK_IGNORE(nccl_api_, nccl_api_->groupEnd(), "NCCL GroupEnd failed");
-    throw;
-  }
-  pg_->waitForNcclOperation(
-      nccl_api_->groupEnd(), timeout, "NCCL GroupEnd failed");
+  auto group = pg_->ncclGroup(timeout);
+  NCCL_CHECK_NONBLOCKING(
+      nccl_api_,
+      nccl_comm_,
+      nccl_api_->waitSignal(
+          static_cast<int>(peerRank),
+          kSigIdx,
+          kCtx,
+          /*opCnt=*/1,
+          nccl_comm_,
+          stream),
+      "WindowNCCL::wait_signal ncclWaitSignal failed");
+  group.end();
   work->recordEnd();
   pg_->enqueueWork(work, stream);
   return work;
