@@ -358,6 +358,11 @@ def _nvfp4_scale_e4m3(
         (amax * (1.0 / 6.0)) * reciprocal_outer,
         cutlass.Float32(448.0),
     )
+    local = cutlass.Float32(
+        cutlass.select_(
+            amax == cutlass.Float32(float("inf")), cutlass.Float32(float("nan")), local
+        )
+    )
     scale = _cvt_rn_satfinite_e4m3x2_f32(local, local)
     reciprocal = cutlass.min(
         reciprocal_outer / _cvt_e4m3_byte_to_f32(scale),
