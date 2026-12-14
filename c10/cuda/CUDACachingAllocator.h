@@ -151,13 +151,10 @@ class CUDAAllocator : public DeviceAllocator {
       c10::DeviceIndex device,
       MempoolId_t mempool_id,
       std::function<bool(cudaStream_t)> filter) = 0;
-  // beginAllocateToPool with no_grow: the pool doesn't grow. An allocation
-  // routed to it that finds no free block in it goes where it would without
-  // this scope, to the pool of the next enclosing scope that routes it, else
-  // to the default pool. Not allowed for a pool with a custom allocator;
-  // allocating on a capturing stream in such a scope raises.
-  // A separate method, not a new argument of the one above, so that existing
-  // allocator subclasses keep compiling.
+  // beginAllocateToPool with no_grow: an allocation that finds no free block
+  // in the pool falls back to the enclosing scope's pool, or to the default
+  // pool. A separate method, not a new argument of the one above, so that
+  // existing allocator subclasses keep compiling.
   virtual void beginAllocateToPoolNoGrow(
       c10::DeviceIndex /*device*/,
       MempoolId_t /*mempool_id*/,
@@ -227,24 +224,15 @@ class CUDAAllocator : public DeviceAllocator {
         " does not yet support setNoSplit. "
         "If you need it, please file an issue describing your use case.");
   }
-  // Returns the bytes of the pool's free blocks, after waiting for the uses on
-  // other streams (recordStream) of its blocks freed while still in use.
-  virtual size_t getPoolFreeBytes(
-      c10::DeviceIndex device,
-      MempoolId_t mempool_id) {
-    TORCH_CHECK(
-        false,
-        name(),
-        " does not yet support getPoolFreeBytes. "
-        "If you need it, please file an issue describing your use case.");
-    return 0;
-  }
 
-  // returns true if the allocated blocks are equal to expected live allocations
+  // returns true if the allocated blocks are equal to expected live allocations;
+  // with include_in_flight, blocks freed while another stream still uses them
+  // count as allocated
   virtual bool checkPoolLiveAllocations(
       c10::DeviceIndex /*device*/,
       MempoolId_t /*mempool_id*/,
-      const std::unordered_set<void*>& /*expected_live_allocations*/) {
+      const std::unordered_set<void*>& /*expected_live_allocations*/,
+      bool /*include_in_flight*/) {
     TORCH_CHECK(
         false,
         name(),
@@ -571,9 +559,10 @@ inline std::shared_ptr<GatheredContext> getContextForPointer(const void* ptr) {
 inline bool checkPoolLiveAllocations(
     c10::DeviceIndex device,
     MempoolId_t mempool_id,
-    const std::unordered_set<void*>& expected_live_allocations) {
+    const std::unordered_set<void*>& expected_live_allocations,
+    bool include_in_flight = false) {
   return get()->checkPoolLiveAllocations(
-      device, mempool_id, expected_live_allocations);
+      device, mempool_id, expected_live_allocations, include_in_flight);
 }
 
 inline void attachOutOfMemoryObserver(OutOfMemoryObserver observer) {
@@ -605,11 +594,6 @@ inline void setUseOnOOM(
 }
 inline void setNoSplit(c10::DeviceIndex device, MempoolId_t mempool_id) {
   get()->setNoSplit(device, mempool_id);
-}
-inline size_t getPoolFreeBytes(
-    c10::DeviceIndex device,
-    MempoolId_t mempool_id) {
-  return get()->getPoolFreeBytes(device, mempool_id);
 }
 inline int getPoolUseCount(c10::DeviceIndex device, MempoolId_t mempool_id) {
   return get()->getPoolUseCount(device, mempool_id);
