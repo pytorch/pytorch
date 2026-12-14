@@ -3680,9 +3680,10 @@ class TritonTemplateKernel(TritonKernel):
             # nodes before it loaded over the template's own indices; reuse
             # those, restated as the tile, rather than hold both in registers.
             # Masked-out lanes may differ, but reductions and stores mask them.
-            if columns or per_batch or len(origin) != 3:
+            batch_rows = rows_per_batch
+            if columns or per_batch or batch_rows is None:
                 return None
-            element = row_tile_element(key, tile_syms, rows_per_batch)
+            element = row_tile_element(key, tile_syms, batch_rows)
             if element is None:
                 return None
             sizes = template_output_size(self.output_node)
