@@ -585,6 +585,22 @@ class TORCH_API ProcessGroupNCCL : public ::c10d::Backend {
       bool async_op,
       std::chrono::milliseconds timeout,
       const MaterializedCollectiveConfig& config = {});
+  // Issue one all-gather / reduce-scatter per tensor pair inside a single
+  // ncclGroupStart/End on one stream, tracked by one WorkNCCL. Backs the
+  // *_coalesced entry points (and so _coalescing_manager / funcol coalesced).
+  c10::intrusive_ptr<WorkNCCL> allGatherCoalescedImpl(
+      std::vector<at::Tensor>& outputs,
+      const std::vector<at::Tensor>& inputs,
+      bool async_op,
+      std::chrono::milliseconds timeout,
+      const MaterializedCollectiveConfig& config = {});
+  c10::intrusive_ptr<WorkNCCL> reduceScatterCoalescedImpl(
+      std::vector<at::Tensor>& outputs,
+      const std::vector<at::Tensor>& inputs,
+      const ::c10d::ReduceOp& op,
+      bool async_op,
+      std::chrono::milliseconds timeout,
+      const MaterializedCollectiveConfig& config = {});
   c10::intrusive_ptr<WorkNCCL> allToAllSingleImpl(
       at::Tensor& output,
       const at::Tensor& input,

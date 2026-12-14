@@ -732,21 +732,10 @@ c10::intrusive_ptr<::c10d::Work> ProcessGroupNCCL::
         std::vector<at::Tensor>& inputs,
         const ::c10d::AllgatherOptions& opts) {
   const auto config = materializeConfig(opts.config);
-  TORCH_CHECK(
-      !inputs.empty() && outputs.size() == inputs.size(),
-      "Input and output tensor lists must have the same nonzero size");
   ++sequence_number_;
-  std::vector<c10::intrusive_ptr<WorkNCCL>> works;
-  works.reserve(inputs.size());
-  for (const auto i : c10::irange(inputs.size())) {
-    works.push_back(allGatherSingleImpl(
-        outputs.at(i),
-        inputs.at(i),
-        opts.asyncOp,
-        operationTimeout(opts.timeout),
-        config));
-  }
-  return coalesceWorks(std::move(works), outputs);
+  auto work = allGatherCoalescedImpl(
+      outputs, inputs, opts.asyncOp, operationTimeout(opts.timeout), config);
+  return coalesceWorks({std::move(work)}, outputs);
 }
 
 c10::intrusive_ptr<::c10d::Work> ProcessGroupNCCL::_allgather_base(
@@ -914,22 +903,15 @@ c10::intrusive_ptr<::c10d::Work> ProcessGroupNCCL::
         std::vector<at::Tensor>& inputs,
         const ::c10d::ReduceScatterOptions& opts) {
   const auto config = materializeConfig(opts.config);
-  TORCH_CHECK(
-      !outputs.empty() && inputs.size() == outputs.size(),
-      "Input and output tensor lists must have the same nonzero size");
   ++sequence_number_;
-  std::vector<c10::intrusive_ptr<WorkNCCL>> works;
-  works.reserve(outputs.size());
-  for (const auto i : c10::irange(outputs.size())) {
-    works.push_back(reduceScatterSingleImpl(
-        outputs.at(i),
-        inputs.at(i),
-        opts.reduceOp,
-        opts.asyncOp,
-        operationTimeout(opts.timeout),
-        config));
-  }
-  return coalesceWorks(std::move(works), outputs);
+  auto work = reduceScatterCoalescedImpl(
+      outputs,
+      inputs,
+      opts.reduceOp,
+      opts.asyncOp,
+      operationTimeout(opts.timeout),
+      config);
+  return coalesceWorks({std::move(work)}, outputs);
 }
 
 c10::intrusive_ptr<::c10d::Work> ProcessGroupNCCL::_reduce_scatter_base(
