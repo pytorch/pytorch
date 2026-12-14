@@ -823,6 +823,8 @@ struct FastCudaLauncherObject {
   PyObject_HEAD
   vectorcallfunc vectorcall;
   CUfunction func;
+  CUcontext boundCtx; // only checked when fallback is set
+  PyObject* fallback; // owned, may be nullptr
   uint32_t numWarps;
   uint32_t sharedMemBytes;
   bool launchPdl;
@@ -830,8 +832,6 @@ struct FastCudaLauncherObject {
   int numTotalArgs; // numKernelArgs + nScratch
   // NOLINTNEXTLINE(cppcoreguidelines-avoid-c-arrays,modernize-avoid-c-arrays)
   char argTypes[MAX_ARGS + 1]; // null-terminated
-  CUcontext boundCtx; // only checked when fallback is set
-  PyObject* fallback; // owned, may be nullptr
 };
 
 bool getCurrentContext(CUcontext* ctx) {
@@ -853,10 +853,11 @@ static PyObject* FastCudaLauncher_new(
     PyObject* args,
     PyObject* kwds) {
   HANDLE_TH_ERRORS
-  auto* self =
-      reinterpret_cast<FastCudaLauncherObject*>(type->tp_alloc(type, 0));
-  if (!self)
+  // Owns the object until it is returned, also when a call below throws.
+  THPObjectPtr owner{type->tp_alloc(type, 0)};
+  if (!owner)
     return nullptr;
+  auto* self = reinterpret_cast<FastCudaLauncherObject*>(owner.get());
 
   uint64_t func_ptr = 0;
   int numWarps = 0, shared = 0, nScratch = 0, launchPdl = 0;
@@ -877,14 +878,12 @@ static PyObject* FastCudaLauncher_new(
           &nScratch,
           &launchPdl,
           &fallback)) {
-    Py_DECREF(self);
     return nullptr;
   }
 
   if (fallback != nullptr && !Py_IsNone(fallback)) {
     CUcontext ctx = nullptr;
     if (!PyCallable_Check(fallback) || !getCurrentContext(&ctx) || !ctx) {
-      Py_DECREF(self);
       PyErr_SetString(
           PyExc_ValueError,
           "_FastCudaLauncher: fallback needs a callable and a current context");
@@ -903,7 +902,6 @@ static PyObject* FastCudaLauncher_new(
   // A negative count would index argTypes and the per-launch arrays out of
   // bounds.
   if (nScratch < 0) {
-    Py_DECREF(self);
     PyErr_Format(
         PyExc_ValueError,
         "_FastCudaLauncher: the scratch argument count must be non-negative, "
@@ -912,7 +910,6 @@ static PyObject* FastCudaLauncher_new(
     return nullptr;
   }
   if (nKernel > MAX_ARGS || nScratch > MAX_ARGS - nKernel) {
-    Py_DECREF(self);
     PyErr_Format(
         PyExc_ValueError,
         "_FastCudaLauncher: too many arguments (%d kernel + %d scratch > %d)",
@@ -935,7 +932,7 @@ static PyObject* FastCudaLauncher_new(
   // Set vectorcall function pointer.
   self->vectorcall = fast_launcher_vectorcall;
 
-  return reinterpret_cast<PyObject*>(self);
+  return owner.release();
   END_HANDLE_TH_ERRORS
 }
 

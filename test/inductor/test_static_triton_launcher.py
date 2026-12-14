@@ -1987,6 +1987,7 @@ class TestFastLauncher(_FastLauncherMixin, TestCase):
         type(fast).__call__(fast, 1, 1, 1, self._stream(device), arg0, 5)
         self.assertEqual(arg0, torch.tensor([5], dtype=torch.int32, device=device))
 
+    @skipIfRocm(msg="hipCtxGetCurrent gives a new thread device 0's context")
     def test_fallback_under_another_context(self, device):
         # A launcher built with a fallback launches the kernel under the
         # context it was built in and forwards the call under any other one.
