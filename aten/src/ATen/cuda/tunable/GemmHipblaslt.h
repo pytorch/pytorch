@@ -596,7 +596,7 @@ class HipblasltGemmOp : public Callable<ParamsT> {
         }
       }
 
-# if ROCM_VERSION >= 100000
+#if ROCM_VERSION >= 100000
       const auto smCarveout = at::globalContext()._SMCarveout_EXPERIMENTAL();
       if (smCarveout.has_value()) {
         const int smCount =
