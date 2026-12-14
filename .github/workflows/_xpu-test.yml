@@ -241,7 +241,12 @@ jobs:
           # namespace; without it every device pair is treated as PCIe.
           NETWORK_FLAG=""
           if [[ "${TEST_CONFIG}" == distributed ]]; then
-            NETWORK_FLAG="--network host"
+            # Containers on the same host now share 127.0.0.1, so give each its
+            # own sccache server, or test.sh's sccache --stop-server kills the
+            # other container's server and its compiles go to a server that
+            # cannot see this container's files
+            sccache_port=$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
+            NETWORK_FLAG="--network host -e SCCACHE_SERVER_PORT=${sccache_port}"
           fi
 
           # detached container should get cleaned up by teardown_ec2_linux
