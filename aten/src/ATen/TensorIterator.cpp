@@ -1509,6 +1509,9 @@ void TensorIteratorBase::build(TensorIteratorConfig& config) {
     if (!is_meta_) coalesce_dimensions();
   }
 
+  // Splitting also needs offsets for metadata-only iterators.
+  view_offsets_.assign(ndim() ? ndim() : 1, 0);
+
   if (is_meta_) return;
 
   bool privateuse1_without_storage = false;
@@ -1540,12 +1543,6 @@ void TensorIteratorBase::build(TensorIteratorConfig& config) {
     }
   }
 
-  // zero out offsets
-  // If the tensor is a scalar, we leave room for it
-  // So index translations in reduction can access
-  // a valid value for the offset
-  int64_t ndim_offsets = (ndim() ? ndim() : 1);
-  view_offsets_.assign(ndim_offsets, 0);
 }
 
 // This is the structured kernels' implementation of set_output.  It is
