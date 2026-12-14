@@ -1,11 +1,16 @@
+import functools
 import logging
 import os
+import re
 import subprocess
 import sysconfig
+import threading
 from typing import Any
 
+import torch
 import torch.distributed as dist
-from torch.utils._triton import has_triton
+from torch.types import Device
+from torch.utils._triton import has_triton_package
 
 
 logger = logging.getLogger(__name__)
@@ -13,54 +18,152 @@ logger = logging.getLogger(__name__)
 
 class NvshmemLibFinder:
     """
-    A class to find path to the NVSHMEM device library.
+    Find the NVSHMEM device LLVM bitcode library for Triton extern linking.
 
-    Environment variable:
+    Prefers per-SM bitcode (`libnvshmem_device_sm_<SM>.bc`, selecting the
+    highest SM <= the target GPU's compute capability) over legacy
+    `libnvshmem_device.bc`.
 
-    `NVSHMEM_LIB_DIR` (Optional[str]): The directory where the NVSHMEM device
-    library is located. If not provided, it will use the default path where
-    NVSHMEM wheel is installed, or search for the library in common system
-    paths.
+    Search order:
+    1. `NVSHMEM_LIB_DIR` environment variable, if set (authoritative).
+    2. Directory of the uniquely mapped `libnvshmem_host.so*` in
+       `/proc/self/maps` (authoritative when it contains NVSHMEM bitcode;
+       raises if multiple distinct host library directories are mapped).
+    3. `libtorch_nvshmem.so` RPATH/RUNPATH directories, Python `platlib`/
+       `purelib` (`nvidia/nvshmem/lib`), and common system library paths.
     """
 
-    # Class variable to store the found library path for reuse
-    found_device_lib_path: str | None = None
+    _cache_lock: threading.Lock = threading.Lock()
+    _device_lib_cache: dict[str | None, dict[tuple[int, int] | None, str]] = {}
 
     @classmethod
-    def find_device_library(cls) -> str:
-        """
-        Find the path to the NVSHMEM device library.
+    def _cache_put(
+        cls,
+        user_lib_dir: str | None,
+        capability: tuple[int, int] | None,
+        lib_path: str,
+    ) -> None:
+        with cls._cache_lock:
+            cls._device_lib_cache.setdefault(user_lib_dir, {})[capability] = lib_path
 
-        Returns:
-            str: The path to libnvshmem_device.bc (included).
+    @classmethod
+    def _find_device_library_in_dir(
+        cls,
+        lib_dir: str,
+        device: Device = None,
+        capability: tuple[int, int] | None = None,
+    ) -> tuple[str, tuple[int, int] | None] | None:
         """
-        if cls.found_device_lib_path is not None:
-            # Return the cached path if it exists
-            return cls.found_device_lib_path
+        Find NVSHMEM per-SM bitcode (`libnvshmem_device_sm_<SM>.bc`) or legacy
+        `libnvshmem_device.bc` in `lib_dir`.
 
-        # First, check if the user has specified a custom library path
-        user_lib_dir = os.environ.get("NVSHMEM_LIB_DIR", None)
-        if user_lib_dir is not None:
-            lib_path = os.path.join(user_lib_dir, "libnvshmem_device.bc")
-            if not os.path.exists(lib_path):
+        Returns `(lib_path, capability)` when found, `None` when `lib_dir`
+        contains no NVSHMEM bitcode, or raises `RuntimeError` when per-SM
+        bitcode files exist in `lib_dir` but none is usable for the target GPU.
+        """
+        if not os.path.isdir(lib_dir):
+            return None
+
+        try:
+            entries = os.listdir(lib_dir)
+        except OSError:
+            return None
+
+        sm_files: dict[int, str] = {}
+        for entry in entries:
+            match = re.fullmatch(r"libnvshmem_device_sm_(\d+)\.bc", entry)
+            if match is None:
+                continue
+            candidate = os.path.join(lib_dir, entry)
+            if os.path.isfile(candidate):
+                sm_files[int(match.group(1))] = candidate
+
+        if sm_files:
+            if capability is None:
+                if not torch.cuda.is_available():
+                    raise RuntimeError(
+                        f"CUDA is not available; cannot select a per-SM NVSHMEM device "
+                        f"library from {lib_dir} "
+                        f"(available SMs: {sorted(sm_files)})."
+                    )
+                capability = torch.cuda.get_device_capability(device)
+
+            target_sm = capability[0] * 10 + capability[1]
+            compatible = [sm for sm in sm_files if sm <= target_sm]
+            if not compatible:
+                available = ", ".join(f"sm_{sm}" for sm in sorted(sm_files))
                 raise RuntimeError(
-                    f"NVSHMEM device library not found at specified path: {user_lib_dir}"
+                    f"No compatible NVSHMEM device bitcode in {lib_dir} for "
+                    f"sm_{target_sm} (available: {available}). "
+                    f"Set NVSHMEM_LIB_DIR to a directory with compatible bitcode."
                 )
-            cls.found_device_lib_path = lib_path
-            return lib_path
 
-        # Otherwise, search for the library in the default installation paths
-        paths = [
-            os.path.join(sysconfig.get_path("purelib"), "nvidia", "nvshmem", "lib")
-        ]
+            best_sm = max(compatible)
+            if best_sm != target_sm:
+                logger.info(
+                    "Exact NVSHMEM bitcode for sm_%d not found in %s; "
+                    "using libnvshmem_device_sm_%d.bc",
+                    target_sm,
+                    lib_dir,
+                    best_sm,
+                )
+            return sm_files[best_sm], capability
 
-        # Add common system installation paths
-        common_paths = [
-            "/usr/local/lib",
-            "/usr/lib",
-            "/opt/nvidia/nvshmem/lib",
-        ]
-        paths.extend(common_paths)
+        legacy_path = os.path.join(lib_dir, "libnvshmem_device.bc")
+        if os.path.isfile(legacy_path):
+            return legacy_path, None
+
+        return None
+
+    @classmethod
+    def _read_proc_self_maps(cls) -> str:
+        with open("/proc/self/maps") as f:
+            return f.read()
+
+    @classmethod
+    def _get_loaded_nvshmem_host_dir(cls) -> str | None:
+        """
+        Return the authoritative directory of the loaded `libnvshmem_host.so*`
+        from `/proc/self/maps`.
+
+        Returns `None` if none is mapped (or `/proc/self/maps` is unavailable),
+        the single directory if unambiguous, or raises `RuntimeError` if
+        multiple distinct `libnvshmem_host.so*` directories are mapped.
+        """
+        dirs: list[str] = []
+        try:
+            maps_text = cls._read_proc_self_maps()
+        except OSError:
+            return None
+
+        for line in maps_text.splitlines():
+            parts = line.split(None, 5)
+            if len(parts) < 6:
+                continue
+            mapped_path = parts[5].strip()
+            if not mapped_path.startswith("/") or mapped_path.endswith(" (deleted)"):
+                continue
+            if os.path.basename(mapped_path).startswith("libnvshmem_host.so"):
+                lib_dir = os.path.normpath(os.path.dirname(mapped_path))
+                if lib_dir not in dirs:
+                    dirs.append(lib_dir)
+
+        if len(dirs) > 1:
+            raise RuntimeError(
+                f"Multiple NVSHMEM host libraries are loaded in this process: {dirs}. "
+                "Set NVSHMEM_LIB_DIR to specify which NVSHMEM device bitcode "
+                "directory to use."
+            )
+        return dirs[0] if dirs else None
+
+    @classmethod
+    def _get_search_paths(cls) -> list[str]:
+        """
+        Return fallback candidate NVSHMEM library directories from
+        `libtorch_nvshmem.so`'s RPATH/RUNPATH, Python site-packages, and common
+        system paths.
+        """
+        paths: list[str] = []
 
         try:
             from torch._utils_internal import get_file_path
@@ -80,23 +183,121 @@ class NvshmemLibFinder:
                     for line in result.stdout.splitlines():
                         if ("RPATH" in line or "RUNPATH" in line) and "[" in line:
                             rpath = line.split("[", 1)[1].split("]", 1)[0]
-                            for p in rpath.split(":"):
-                                p = p.strip().replace("$ORIGIN", torch_lib)
-                                if p and p not in paths:
+                            for raw_p in rpath.split(":"):
+                                raw_p = raw_p.strip()
+                                if not raw_p:
+                                    continue
+                                p = os.path.normpath(
+                                    raw_p.replace("${ORIGIN}", torch_lib).replace(
+                                        "$ORIGIN", torch_lib
+                                    )
+                                )
+                                if p not in paths:
                                     paths.append(p)
-                except subprocess.CalledProcessError:
+                except (subprocess.CalledProcessError, OSError):
                     pass
 
         except ImportError:
             pass
 
-        for path in paths:
-            device_lib = os.path.join(path, "libnvshmem_device.bc")
-            if os.path.exists(device_lib):
-                cls.found_device_lib_path = device_lib
-                return device_lib
+        default_paths: list[str] = []
+        for scheme in ("platlib", "purelib"):
+            scheme_path = sysconfig.get_path(scheme)
+            if scheme_path:
+                default_paths.append(
+                    os.path.normpath(
+                        os.path.join(scheme_path, "nvidia", "nvshmem", "lib")
+                    )
+                )
+        default_paths.extend(
+            [
+                "/usr/local/lib",
+                "/usr/lib",
+                "/opt/nvidia/nvshmem/lib",
+            ]
+        )
+        for p in default_paths:
+            if p not in paths:
+                paths.append(p)
 
-        raise RuntimeError(f"NVSHMEM device library not found. Searched: {paths}")
+        return paths
+
+    @classmethod
+    def find_device_library(cls, device: Device = None) -> str:
+        """
+        Find the path to the NVSHMEM device library.
+
+        Args:
+            device: Optional CUDA device whose compute capability selects
+                per-SM bitcode. Defaults to the current CUDA device.
+
+        Returns:
+            str: The path to the NVSHMEM device bitcode library.
+        """
+        user_lib_dir = os.environ.get("NVSHMEM_LIB_DIR", None)
+
+        with cls._cache_lock:
+            dir_cache = cls._device_lib_cache.get(user_lib_dir)
+            if dir_cache is not None:
+                legacy_cached = dir_cache.get(None)
+                if legacy_cached is not None:
+                    return legacy_cached
+            has_per_sm_cache = bool(dir_cache)
+
+        capability: tuple[int, int] | None = None
+        if has_per_sm_cache and torch.cuda.is_initialized():
+            capability = torch.cuda.get_device_capability(device)
+            with cls._cache_lock:
+                dir_cache = cls._device_lib_cache.get(user_lib_dir)
+                if dir_cache is not None:
+                    per_sm_cached = dir_cache.get(capability)
+                    if per_sm_cached is not None:
+                        return per_sm_cached
+
+        if user_lib_dir is not None:
+            found = cls._find_device_library_in_dir(
+                user_lib_dir, device=device, capability=capability
+            )
+            if found is None:
+                raise RuntimeError(
+                    f"NVSHMEM device library not found at specified path: {user_lib_dir}"
+                )
+            lib_path, resolved_cap = found
+            cls._cache_put(user_lib_dir, resolved_cap, lib_path)
+            return lib_path
+
+        loaded_dir = cls._get_loaded_nvshmem_host_dir()
+        if loaded_dir is not None:
+            found = cls._find_device_library_in_dir(
+                loaded_dir, device=device, capability=capability
+            )
+            if found is not None:
+                lib_path, resolved_cap = found
+                cls._cache_put(user_lib_dir, resolved_cap, lib_path)
+                return lib_path
+
+        fallback_paths = [p for p in cls._get_search_paths() if p != loaded_dir]
+        first_error: RuntimeError | None = None
+        for path in fallback_paths:
+            try:
+                found = cls._find_device_library_in_dir(
+                    path, device=device, capability=capability
+                )
+            except RuntimeError as e:
+                if first_error is None:
+                    first_error = e
+                continue
+            if found is not None:
+                lib_path, resolved_cap = found
+                if not (resolved_cap is None and first_error is not None):
+                    cls._cache_put(user_lib_dir, resolved_cap, lib_path)
+                return lib_path
+
+        if first_error is not None:
+            raise first_error
+
+        searched = ([loaded_dir] if loaded_dir is not None else []) + fallback_paths
+        raise RuntimeError(f"NVSHMEM device library not found. Searched: {searched}")
 
 
 def enable_triton(lib_dir: str | None = None) -> dict[str, str]:
@@ -154,31 +355,56 @@ def _nvshmem_init_hook(*args, **kwargs) -> None:  # type: ignore[no-untyped-def]
     A hook function to initialize the CUModule created by `triton.jit` with
     NVSHMEM device context
     """
-    from torch._C._distributed_c10d import _nvshmemx_cumodule_init
-
     jit_function = kwargs["fn"].jit_function
     fn_name = jit_function.fn.__name__
 
     # Only initialize NVSHMEM module for kernels registered via @requires_nvshmem
-    if NvshmemKernelRegistry.has(fn_name):
-        key = kwargs["key"]
-        device = kwargs["compile"]["device"]
-        jit_function = kwargs["fn"].jit_function
-        kernel_cache = jit_function.device_caches[device][0]
-        kernel = kernel_cache.get(key, None)
-        if kernel is not None:
-            _ = kernel.run
-            # Initialize NVSHMEM for the CU module
-            _nvshmemx_cumodule_init(kernel.module)
-        else:
-            logger.warning(
-                f"It seems Triton hasn't created a kernel for function {fn_name}. "  # noqa: G004
-                "Please report this issue to Triton."
-            )
+    if not NvshmemKernelRegistry.has(fn_name):
+        return
+
+    from torch._C._distributed_c10d import _nvshmemx_cumodule_init
+
+    key = kwargs["key"]
+    device = kwargs["compile"]["device"]
+    kernel_cache = jit_function.device_caches[device][0]
+    kernel = kernel_cache.get(key, None)
+    if kernel is not None:
+        _ = kernel.run
+        # Initialize NVSHMEM for the CU module
+        _nvshmemx_cumodule_init(kernel.module)
+    else:
+        logger.warning(
+            "It seems Triton hasn't created a kernel for function %s. "
+            "Please report this issue to Triton.",
+            fn_name,
+        )
 
 
-if has_triton():
+if has_triton_package():
+    import triton
     from triton.runtime.jit import JITFunction, KernelInterface
+
+    def _ensure_nvshmem_init_hook() -> None:
+        current_hook = triton.knobs.runtime.jit_post_compile_hook
+        if current_hook is _nvshmem_init_hook or getattr(
+            current_hook, "_includes_nvshmem_init_hook", False
+        ):
+            return
+        from torch._C._distributed_c10d import _nvshmemx_cumodule_init  # noqa: F401
+
+        if current_hook is None:
+            triton.knobs.runtime.jit_post_compile_hook = _nvshmem_init_hook
+            return
+
+        prev_hook = current_hook
+
+        @functools.wraps(prev_hook)
+        def _chained_nvshmem_init_hook(*args: Any, **kwargs: Any) -> None:
+            prev_hook(*args, **kwargs)
+            _nvshmem_init_hook(*args, **kwargs)
+
+        _chained_nvshmem_init_hook._includes_nvshmem_init_hook = True  # type: ignore[attr-defined]
+        triton.knobs.runtime.jit_post_compile_hook = _chained_nvshmem_init_hook
 
     # Create a new Callable class that follows the KernelInterface protocol so
     # that the Callable works with the subscript operator, e.g. `foo[(1, 1)]`
@@ -189,13 +415,17 @@ if has_triton():
         with added extern_libs kwarg, so that users don't have to pass it
         """
 
-        def __init__(self, jit_func: JITFunction, extern_libs: dict[str, str]) -> None:
+        def __init__(self, jit_func: JITFunction) -> None:
             self.jit_func = jit_func
-            self.extern_libs = extern_libs
 
         def run(self, *args, **kwargs):  # type: ignore[no-untyped-def]
-            # Call the JITFunction.run with added extern_libs kwarg
-            return self.jit_func.run(*args, **kwargs, extern_libs=self.extern_libs)
+            lib_path = NvshmemLibFinder.find_device_library()
+            _ensure_nvshmem_init_hook()
+            return self.jit_func.run(
+                *args,
+                **kwargs,
+                extern_libs={"libnvshmem_device": lib_path},
+            )
 
 
 def requires_nvshmem(  # type: ignore[no-untyped-def]
@@ -203,6 +433,10 @@ def requires_nvshmem(  # type: ignore[no-untyped-def]
 ):
     """
     A decorator to register a Triton kernel function that requires NVSHMEM initialization.
+
+    Device bitcode resolution and Triton post-compile hook installation happen
+    lazily when the kernel is launched, so decorating at import time does not
+    initialize CUDA or affect unrelated Triton kernels.
 
     Example usage:
     ```
@@ -220,31 +454,18 @@ def requires_nvshmem(  # type: ignore[no-untyped-def]
     ```
     """
 
-    import triton
     from triton.runtime.jit import JITFunction
 
     if not isinstance(jit_func, JITFunction):
         raise TypeError(f"Expected a JITFunction, but got {type(jit_func)}")
 
-    # Find the NVSHMEM device library
-    lib_path = NvshmemLibFinder.find_device_library()
-    extern_libs = {"libnvshmem_device": lib_path}
-
     # Register the JITFunction with the kernel registry as "to be initialized"
     NvshmemKernelRegistry.register(jit_func.fn.__name__)
 
-    # Register the NVSHMEM init function as a post-compile hook.
-    # [Note] This is a global setting (due to lack of Triton API exposure). To
-    # avoid initializing Triton kernels that do not require NVSHMEM, filtering
-    # is performed in the hook function itself by checking against
-    # NvshmemKernelRegistry.
-    triton.knobs.runtime.jit_post_compile_hook = _nvshmem_init_hook
-
-    return GridCallableWithExtern(jit_func, extern_libs)
+    return GridCallableWithExtern(jit_func)
 
 
-if has_triton():
-    import triton
+if has_triton_package():
     import triton.language as tl
     from triton.language import core
 
