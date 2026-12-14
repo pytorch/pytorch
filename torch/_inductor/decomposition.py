@@ -494,12 +494,31 @@ def index_add(
     alpha: torch.types.Number = 1,
 ) -> torch.Tensor:
     if not is_fbcode() and x.dtype == torch.bfloat16:
-        # Triton supports BF16 atomic add on ROCm and NVIDIA SM90 and newer.
+        from .kernel.scatter_preagg import (
+            declines_numel,
+            leaves_deterministic,
+            record_skip,
+        )
+
+        # Triton supports BF16 atomic add on ROCm and NVIDIA SM90 and newer;
+        # the scatter pre-aggregation template lowers index_put without it.
+        # Scatters it declines for their size keep index_add, whose eager
+        # fallback is faster, as do deterministic-mode scatters it leaves to
+        # eager (see leaves_deterministic).
         if x.device.type != "cuda" or (
             torch.version.hip is None
             and torch.cuda.get_device_capability(x.device) < (9, 0)
         ):
-            return NotImplemented
+            if (
+                not V.choices.should_use_scatter_preagg_template(x.device)
+                or leaves_deterministic()
+            ):
+                return NotImplemented
+            if reason := declines_numel(
+                x.dtype, optimization_hint(x.numel()), optimization_hint(tensor.numel())
+            ):
+                record_skip(reason)
+                return NotImplemented
     # The index_put lowering expects tensor indices to have at least one
     # dimension. Normalizing a scalar index preserves index_add semantics.
     if index.ndim == 0:

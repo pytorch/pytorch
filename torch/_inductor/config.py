@@ -1614,22 +1614,34 @@ partitioned_scatter_force: bool = (
     os.environ.get("TORCHINDUCTOR_PARTITIONED_SCATTER_FORCE", "0") == "1"
 )
 
-# Lower accumulating scatters into fp32, fp64 and int32 outputs with the
-# adaptive scatter pre-aggregation template. Off by default; enabling it skips
+# Adaptive scatter pre-aggregation, which also takes bf16 and int64 scatters
+# from the eager fallback, and 8/16-bit integer ones, which Triton has no
+# atomics for, through its sorted lowering. Off by default; enabling it skips
 # the partitioned scatter pass, which it replaces.
 scatter_preagg_template: bool = (
     os.environ.get("TORCHINDUCTOR_SCATTER_PREAGG_TEMPLATE", "0") == "1"
 )
 
+# With deterministic algorithms enabled, let the template take scatters through
+# its sorted lowering rather than leave them to eager's deterministic kernels
+# (embedding_dense_backward keeps its eager kernel, as Inductor does not
+# decompose it in deterministic mode). It is usually faster, and much faster
+# for scatters into few rows; its results reproduce from run to run, but match
+# eager's only up to summation order (integer results are exact). Has no effect
+# unless scatter_preagg_template is set.
+scatter_preagg_template_deterministic: bool = False
+
 # Leave scatters of fewer elements (tokens times inner elements) than this to
-# the regular lowering.
+# the regular lowering or eager fallback, including the sorted lowering for
+# 8/16-bit integers and, with scatter_preagg_template_deterministic,
+# deterministic mode.
 scatter_preagg_template_min_numel: int = 4096
 
 # Base fraction of a block's atomics pre-aggregation must save for the block to
-# take it, which the template halves for single columns. Blocks with a hot
-# destination pre-aggregate regardless. -1 always pre-aggregates; small negative
-# values still leave plain atomics to blocks of rows wider than 8 whose
-# destinations look distinct.
+# take it, which the template halves for single columns and the fp16 matrix
+# product. Blocks with a hot destination pre-aggregate regardless. -1 always
+# pre-aggregates; small negative values still leave plain atomics to blocks of
+# rows wider than 8 whose destinations look distinct.
 scatter_preagg_template_min_saved: float = 0.125
 
 

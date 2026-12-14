@@ -7323,25 +7323,43 @@ torch.save(optimized(*torch.load({inputs_path!r})), {output_path!r})
 
     @skipIfWindows(msg="TODO: (xuhancn) confirm, Crash: access violation")
     def test_index_put_with_none_index(self):
-        # index_put falls back in the deterministic mode
-        with DeterministicGuard(True):
+        # In deterministic mode, index_put falls back to eager unless the
+        # scatter template is enabled with scatter_preagg_template_deterministic,
+        # which takes it through its sorted lowering.
+        class Model(torch.nn.Module):
+            def forward(self, x, i1, i2, y):
+                return torch.ops.aten.index_put(
+                    x,
+                    (None, None, i1, i2.transpose(0, 1)),
+                    y,
+                    accumulate=True,
+                )
 
-            class Model(torch.nn.Module):
-                def forward(self, x, i1, i2, y):
-                    return torch.ops.aten.index_put(
-                        x,
-                        (None, None, i1, i2.transpose(0, 1)),
-                        y,
-                        accumulate=True,
-                    )
-
-            example_inputs = (
-                torch.rand(8, 192, 30, 30, device=self.device),
-                torch.zeros(3, 14, 1, 1, dtype=torch.int64, device=self.device),
-                torch.ones(14, 3, dtype=torch.int64, device=self.device),
-                torch.randn(8, 192, 3, 14, 3, 14, device=self.device),
-            )
-            self.check_model(Model(), example_inputs)
+        example_inputs = (
+            torch.rand(8, 192, 30, 30, device=self.device),
+            torch.zeros(3, 14, 1, 1, dtype=torch.int64, device=self.device),
+            torch.ones(14, 3, dtype=torch.int64, device=self.device),
+            torch.randn(8, 192, 3, 14, 3, 14, device=self.device),
+        )
+        for template in (False, True):
+            counters.clear()
+            with (
+                self.subTest(scatter_preagg_template=template),
+                config.patch(
+                    scatter_preagg_template=template,
+                    scatter_preagg_template_deterministic=template,
+                ),
+                DeterministicGuard(True),
+            ):
+                # Each output sums 1764 values, which the template orders
+                # differently from eager.
+                tol = {"atol": 1e-4, "rtol": 1e-4} if template else {}
+                self.check_model(Model(), example_inputs, **tol)
+                # The template does not lower for the CPU.
+                self.assertEqual(
+                    counters["inductor"]["scatter_preagg_sorted"] > 0,
+                    template and self.device == GPU_TYPE,
+                )
 
     @patch.dict(os.environ, {"AOTI_RUNTIME_CHECK_INPUTS": "1"})
     def test_runtime_checks(self):
