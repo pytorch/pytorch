@@ -25,6 +25,7 @@ from torch.utils._triton import has_triton_stable_tma_api
 
 from ... import config
 from ...autows_utils import (
+    has_cluster_barriers_init_at_entry,
     has_smem_operand_ring_first,
     has_tile_prefetch_depth,
     has_two_ctas,
@@ -3634,6 +3635,28 @@ class TMATemplateConfigMixin(TMAWorkspaceMixin, MMTemplateConfigMixin):
 
 
 # TMA mixins for Blackwell templates
+def _two_cta_clc_enabled() -> bool:
+    """config.triton.blackwell_persistent_clc_two_ctas, where None (the default)
+    means on only when Triton has facebookexperimental/triton#5876."""
+    flag = config.triton.blackwell_persistent_clc_two_ctas
+    if flag is not None:
+        return flag
+    if has_cluster_barriers_init_at_entry():
+        return True
+    _log_two_cta_clc_off()
+    return False
+
+
+@cache
+def _log_two_cta_clc_off() -> None:
+    log.info(
+        "2-CTA autoWS configs keep the static tile schedule: this Triton lacks "
+        "facebookexperimental/triton#5876 "
+        "(triton.language.clc.CLUSTER_BARRIERS_INIT_AT_ENTRY), without which a "
+        "2-CTA CLC kernel can deadlock"
+    )
+
+
 class BlackwellTMATemplateConfigMixin(TMATemplateConfigMixin):
     """Config mixin for the Blackwell persistent-TMA GEMM template.
 
@@ -3738,8 +3761,9 @@ class BlackwellTMATemplateConfigMixin(TMATemplateConfigMixin):
         autows: bool,
     ) -> bool:
         """Whether to schedule this autoWS config's tiles with CLC
-        (config.triton.blackwell_persistent_clc; 2-CTA configs also need
-        config.triton.blackwell_persistent_clc_two_ctas). The CLC loop needs the
+        (config.triton.blackwell_persistent_clc; 2-CTA configs also follow
+        config.triton.blackwell_persistent_clc_two_ctas, see
+        _two_cta_clc_enabled). The CLC loop needs the
         autoWS while loop and a Triton whose autoWS loops take a tile-id
         prefetch depth; only mm/addmm are
         validated; a single K tile has no K loop to pipeline under it; and with
@@ -3750,7 +3774,7 @@ class BlackwellTMATemplateConfigMixin(TMATemplateConfigMixin):
         two_ctas = template_kwargs.get("TWO_CTAS", False)
         if not (
             config.triton.blackwell_persistent_clc
-            and (config.triton.blackwell_persistent_clc_two_ctas or not two_ctas)
+            and (not two_ctas or _two_cta_clc_enabled())
             and autows
             and op_name in ("mm", "addmm")
             and isinstance(kernel_inputs, MMKernelInputs)

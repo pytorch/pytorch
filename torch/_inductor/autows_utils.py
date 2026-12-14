@@ -72,3 +72,16 @@ def has_tile_prefetch_depth() -> bool:
     """Whether Meta Triton autoWS loops accept ``tile_prefetch_depth`` (how many
     tile ids a dynamic persistent loop's owner partition publishes ahead)."""
     return _has_autows_loop_option("tile_prefetch_depth")
+
+
+@functools.cache
+def has_cluster_barriers_init_at_entry() -> bool:
+    """Whether Triton initializes the cross-CTA barriers of 2-CTA and clustered
+    CLC loops in the kernel entry block (facebookexperimental/triton#5876).
+    Without it, a 2-CTA CLC kernel whose loop follows an early return (e.g. a
+    dynamic M) initializes them after the cluster rendezvous and can deadlock."""
+    try:
+        from triton.language import clc
+    except ImportError:
+        return False
+    return getattr(clc, "CLUSTER_BARRIERS_INIT_AT_ENTRY", False) is True
