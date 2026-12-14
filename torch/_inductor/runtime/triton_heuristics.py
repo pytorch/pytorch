@@ -5314,10 +5314,12 @@ def is_deterministic_mode(inductor_meta: Mapping[str, Any]) -> bool:
 def _add_extra_autotune_configs(
     configs: list[Config], size_hints: dict[str, int], inductor_meta: InductorMeta
 ) -> list[Config]:
-    """Append the configs from InductorChoices.extra_kernel_configs, except in
+    """Append the configs from InductorChoices.extra_kernel_configs, or use them
+    instead with inductor_meta["replace_autotune_configs"], except in
     deterministic mode. Block sizes are clamped to the size hints; configs that
-    can't launch are dropped. As for generated configs, waves_per_eu is only
-    passed to Triton on ROCm."""
+    can't launch are dropped, and if none is left the generated configs are
+    kept. As for generated configs, waves_per_eu is only passed to Triton on
+    ROCm."""
     if is_deterministic_mode(inductor_meta):
         return configs
     extra = []
@@ -5342,7 +5344,11 @@ def _add_extra_autotune_configs(
             triton_kwargs["waves_per_eu"] = kwargs["waves_per_eu"]
         num_warps, num_stages = kwargs["num_warps"], kwargs["num_stages"]
         extra.append(Config(triton_kwargs, num_warps=num_warps, num_stages=num_stages))
-    return unique_configs(configs + extra) if extra else configs
+    if not extra:
+        return configs
+    if inductor_meta.get("replace_autotune_configs"):
+        return unique_configs(extra)
+    return unique_configs(configs + extra)
 
 
 def pointwise(

@@ -8421,7 +8421,9 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         kernel_meta: dict[str, Any],
     ) -> None:
         """Ask V.choices for extra configs and pass them to the runtime heuristic
-        as plain Triton kwargs in inductor_meta["extra_autotune_configs"]."""
+        as plain Triton kwargs in inductor_meta["extra_autotune_configs"], with
+        inductor_meta["replace_autotune_configs"] if they replace the generated
+        ones."""
         kind = {
             "pointwise": KernelKind.POINTWISE,
             "reduction": KernelKind.REDUCTION,
@@ -8432,15 +8434,19 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
             return
         from ..choices import InductorChoices
 
-        hook = V.choices.extra_kernel_configs
-        owner = getattr(hook, "__self__", V.choices)
-        overridden = getattr(type(owner), "extra_kernel_configs", None) is not (
-            InductorChoices.extra_kernel_configs
-        )
-        version = owner.kernel_config_api_version
-        if overridden and version != KERNEL_CONFIG_API_VERSION:
-            version_mismatch(f"{type(owner).__name__} targets version {version}")
-            return
+        hooks = []
+        for name in ("extra_kernel_configs", "should_replace_kernel_configs"):
+            hook = getattr(V.choices, name)
+            owner = getattr(hook, "__self__", V.choices)
+            overridden = getattr(type(owner), name, None) is not getattr(
+                InductorChoices, name
+            )
+            version = owner.kernel_config_api_version
+            if overridden and version != KERNEL_CONFIG_API_VERSION:
+                version_mismatch(f"{type(owner).__name__} targets version {version}")
+                return
+            hooks.append(hook)
+        extra_kernel_configs, should_replace = hooks
         kernel = KernelDescriptor(
             kind=kind,
             hint=hint,
@@ -8451,7 +8457,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
             num_reductions=kernel_meta["num_reduction"],
         )
         configs = []
-        for c in hook(kernel):
+        for c in extra_kernel_configs(kernel):
             if frozenset(c.block) != kernel.block_prefixes:
                 raise ValueError(
                     f"extra kernel config {c} must set block sizes for exactly "
@@ -8466,6 +8472,8 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
             configs.append(kwargs)
         if configs:
             self.inductor_meta["extra_autotune_configs"] = configs
+            if should_replace(kernel):
+                self.inductor_meta["replace_autotune_configs"] = True
 
     @classmethod
     def gen_driver_setup(cls, device_type: str) -> str:

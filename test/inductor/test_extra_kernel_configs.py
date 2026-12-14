@@ -8,6 +8,7 @@ from torch._inductor.kernel_configs import (
     KernelConfig,
     KernelDescriptor,
     KernelKind,
+    lookup_replace,
 )
 from torch._inductor.runtime import triton_heuristics
 from torch._inductor.runtime.hints import DeviceProperties, ReductionHint, TileHint
@@ -75,6 +76,10 @@ class TestKernelConfigRules(TestCase):
         self.assertEqual(
             rule.configs, (KernelConfig({"x": 1, "r0_": 4096}, num_warps=16),)
         )
+        self.assertFalse(rule.replace)
+
+        (rule,) = kernel_config_rules(rules({**REDUCTION_INNER_RULE, "replace": True}))
+        self.assertTrue(rule.replace)
 
         (rule,) = kernel_config_rules(
             rules({"kind": "POINTWISE", "hint": "SQUARE", "ndim": 2, "configs": []})
@@ -111,6 +116,8 @@ class TestKernelConfigRules(TestCase):
             kernel_config_rules([REDUCTION_INNER_RULE])
         with self.assertRaisesRegex(TypeError, "device_cc must be a list"):
             kernel_config_rules(rules({**REDUCTION_INNER_RULE, "device_cc": "gfx950"}))
+        with self.assertRaisesRegex(TypeError, "replace must be a bool"):
+            kernel_config_rules(rules({**REDUCTION_INNER_RULE, "replace": "true"}))
 
     def test_rocm_device_cc(self):
         (rule,) = kernel_config_rules(
@@ -120,6 +127,20 @@ class TestKernelConfigRules(TestCase):
         self.assertTrue(rule.matches(inner_reduction(MI350)))
         self.assertFalse(rule.matches(inner_reduction(MI350._replace(cc="gfx90a"))))
         self.assertFalse(rule.matches(inner_reduction(H100)))
+
+    def test_lookup_replace(self):
+        replacing = {**REDUCTION_INNER_RULE, "replace": True}
+        persistent_configs = [{"block": {"x": 8}, "num_warps": 1}]
+        kernel = inner_reduction(MI350)
+
+        def replaces(*entries):
+            return lookup_replace(kernel_config_rules(rules(*entries)), kernel)
+
+        self.assertFalse(replaces(REDUCTION_INNER_RULE))
+        self.assertTrue(replaces(REDUCTION_INNER_RULE, replacing))
+        self.assertFalse(replaces({**replacing, "device_cc": ["gfx942"]}))
+        # A replace rule only applies to kernels it adds configs to.
+        self.assertFalse(replaces({**replacing, "configs": persistent_configs}))
 
     def test_version_mismatch_ignores_rules(self):
         self.assertEqual(kernel_config_rules({}), ())
@@ -213,6 +234,34 @@ class TestKernelConfigHook(TestCase):
             added.kwargs.get("waves_per_eu"), 2 if torch.version.hip else None
         )
 
+    def test_runtime_replace(self, device):
+        device = DeviceProperties.create(torch.device(device))
+
+        def configs(*extra, replace=True, deterministic=False):
+            result = triton_heuristics.reduction(
+                {"x": 1024, "r0_": 2048},
+                reduction_hint=ReductionHint.INNER,
+                triton_meta={"device": device, "signature": {}},
+                inductor_meta={
+                    "extra_autotune_configs": list(extra),
+                    "replace_autotune_configs": replace,
+                    "deterministic": deterministic,
+                },
+                return_configs=True,
+            )
+            return [(c.kwargs, c.num_warps) for c in result]
+
+        small = {"XBLOCK": 2, "R0_BLOCK": 512, "num_warps": 2, "num_stages": 1}
+        too_big = {"XBLOCK": 1024, "R0_BLOCK": 4096, "num_warps": 8, "num_stages": 1}
+        generated = configs()
+        self.assertEqual(len(configs(small, replace=False)), len(generated) + 1)
+        self.assertEqual(configs(small, too_big), [({"XBLOCK": 2, "R0_BLOCK": 512}, 2)])
+        # Nothing to replace the generated configs with.
+        self.assertEqual(configs(too_big), generated)
+        self.assertEqual(
+            configs(small, deterministic=True), configs(deterministic=True)
+        )
+
     @config.patch(force_disable_caches=True)
     def test_config_rules_reach_kernel(self, device):
         x = torch.randn(512, 8192, device=device)
@@ -229,6 +278,43 @@ class TestKernelConfigHook(TestCase):
         out, (code,) = run_and_get_code(torch.compile(lambda x: x + 1), x)
         self.assertEqual(out, x + 1)
         self.assertIn("'num_stages': 1, 'waves_per_eu': 2}]", code)
+
+    @config.patch(force_disable_caches=True)
+    def test_config_rules_replace(self, device):
+        x = torch.randn(512, 8192, device=device)
+        replacing = {**REDUCTION_INNER_RULE, "replace": True}
+        with config.patch({"triton.extra_kernel_configs": rules(replacing)}):
+            out, (code,) = run_and_get_code(torch.compile(lambda x: x.sum(-1)), x)
+        self.assertEqual(out, x.sum(-1), atol=1e-3, rtol=1e-3)
+        self.assertIn("'replace_autotune_configs': True", code)
+
+    @config.patch(force_disable_caches=True)
+    def test_custom_choices_replace(self, device):
+        class ReplacingChoices(RecordingChoices):
+            def should_replace_kernel_configs(self, kernel):
+                return True
+
+        V.set_choices_handler(ReplacingChoices([KernelConfig({"x": 256}, 4)]))
+        x = torch.randn(1024, device=device)
+        out, (code,) = run_and_get_code(torch.compile(lambda x: x + 1), x)
+        self.assertEqual(out, x + 1)
+        self.assertIn("'replace_autotune_configs': True", code)
+
+        class UndeclaredChoices(InductorChoices):
+            def should_replace_kernel_configs(self, kernel):
+                return True
+
+        V.set_choices_handler(UndeclaredChoices())
+        pointwise = {
+            "kind": "POINTWISE",
+            "configs": [{"block": {"x": 256}, "num_warps": 4}],
+        }
+        torch._dynamo.reset()
+        with config.patch({"triton.extra_kernel_configs": rules(pointwise)}):
+            with self.assertWarnsRegex(UserWarning, "kernel config API version is"):
+                out, (code,) = run_and_get_code(torch.compile(lambda x: x + 2), x)
+        self.assertEqual(out, x + 2)
+        self.assertNotIn("extra_autotune_configs", code)
 
     @config.patch(force_disable_caches=True)
     def test_custom_choices(self, device):

@@ -15,10 +15,16 @@ It is not called for cooperative reductions, combo kernels, fixed-config
 kernels or native matmul. Configs that cannot launch on the kernel's size hints
 are dropped.
 
+The configs are added to the ones Inductor generates. To use them instead, set
+"replace" on the rule or override InductorChoices.should_replace_kernel_configs;
+if none of them can launch, the generated configs are kept. Deterministic mode
+ignores them either way.
+
 The fields of KernelDescriptor and KernelConfig are BC surface. Adding a field
 is not a break; changing or removing one bumps KERNEL_CONFIG_API_VERSION.
-Subclasses overriding extra_kernel_configs must set kernel_config_api_version
-to the version they target, and are ignored with a warning otherwise.
+Subclasses overriding extra_kernel_configs or should_replace_kernel_configs
+must set kernel_config_api_version to the version they target, and are ignored
+with a warning otherwise.
 """
 
 from __future__ import annotations
@@ -113,7 +119,7 @@ class KernelConfig:
 @dataclasses.dataclass(frozen=True)
 class KernelConfigRule:
     """Configs to add for every kernel matching kind, and hint/ndim/device_cc
-    where set."""
+    where set. With replace, such kernels use only the added configs."""
 
     kind: KernelKind
     configs: tuple[KernelConfig, ...]
@@ -122,6 +128,7 @@ class KernelConfigRule:
     # DeviceProperties.cc values: the compute capability on CUDA (e.g. 103), the
     # architecture name on ROCm (e.g. "gfx950").
     device_cc: tuple[int | str, ...] | None = None
+    replace: bool = False
 
     def matches(self, kernel: KernelDescriptor) -> bool:
         return (
@@ -155,12 +162,15 @@ def kernel_config_rules(spec: Mapping[str, Any]) -> tuple[KernelConfigRule, ...]
                 {"kind": "POINTWISE", "hint": "SQUARE", "ndim": 2,
                  "configs": [{"block": {"x": 32, "y": 16}, "num_warps": 16}]},
                 {"kind": "REDUCTION", "device_cc": ["gfx942", "gfx950"],
+                 "replace": True,
                  "configs": [{"block": {"x": 1, "r0_": 2048}, "num_warps": 8,
                               "waves_per_eu": 2}]},
             ],
         }
 
-    Rules written for another KERNEL_CONFIG_API_VERSION are ignored with a warning.
+    A kernel that gets configs from a rule with "replace" uses only the added
+    configs. Rules written for another KERNEL_CONFIG_API_VERSION are ignored with
+    a warning.
     """
     if not spec:
         return ()
@@ -171,7 +181,9 @@ def kernel_config_rules(spec: Mapping[str, Any]) -> tuple[KernelConfigRule, ...]
     if (version := spec.get("version")) != KERNEL_CONFIG_API_VERSION:
         version_mismatch(f"config.triton.extra_kernel_configs has version {version}")
         return ()
-    rule_fields = OrderedSet(["kind", "hint", "ndim", "device_cc", "configs"])
+    rule_fields = OrderedSet(
+        ["kind", "hint", "ndim", "device_cc", "replace", "configs"]
+    )
     config_fields = OrderedSet(["block", "num_warps", "num_stages", "waves_per_eu"])
     rules = []
     for entry in spec["rules"]:
@@ -201,12 +213,16 @@ def kernel_config_rules(spec: Mapping[str, Any]) -> tuple[KernelConfigRule, ...]
             raise TypeError(
                 f"device_cc must be a list of compute capabilities, got {device_cc!r}"
             )
+        replace = entry.get("replace", False)
+        if not isinstance(replace, bool):
+            raise TypeError(f"replace must be a bool, got {replace!r}")
         rules.append(
             KernelConfigRule(
                 kind=kind,
                 hint=hint,
                 ndim=entry.get("ndim"),
                 device_cc=tuple(device_cc) if device_cc is not None else None,
+                replace=replace,
                 configs=tuple(configs),
             )
         )
@@ -224,3 +240,13 @@ def lookup_kernel_configs(
                 if frozenset(c.block) == kernel.block_prefixes:
                     result.append(c)
     return result
+
+
+def lookup_replace(rules: Sequence[KernelConfigRule], kernel: KernelDescriptor) -> bool:
+    """Whether a matching rule that sets replace has configs that fit the kernel."""
+    return any(
+        rule.replace
+        and rule.matches(kernel)
+        and any(frozenset(c.block) == kernel.block_prefixes for c in rule.configs)
+        for rule in rules
+    )
