@@ -1618,6 +1618,52 @@ class DTensorRedistributePlanner:
         return transform_infos
 
 
+def _has_uneven_strided_shard_order(spec: DTensorSpec) -> bool:
+    """
+    Whether ``spec`` has ``_StridedShard`` placements that encode a shard order
+    on a tensor dim that may not split evenly over its mesh dims. The greedy
+    planner applies placements left to right, which lays such a dim out
+    differently: of 7 rows placed ``[_StridedShard(0, split_factor=2),
+    Shard(0)]`` on a 3 x 2 mesh, the shard order puts row 6 on rank (2, 1),
+    and left to right puts it on rank (2, 0).
+    """
+    from torch.fx.experimental.symbolic_shapes import statically_known_true
+
+    if not spec.use_strided_shard_as_shard_order:
+        return False
+    shard_order = DTensorSpec._maybe_convert_StridedShard_to_shard_order(
+        spec.placements, spec.mesh
+    )
+    for entry in shard_order or ():
+        if not any(
+            isinstance(spec.placements[m], _StridedShard) for m in entry.mesh_dims
+        ):
+            continue
+        num_shards = math.prod(spec.mesh.size(m) for m in entry.mesh_dims)
+        if not statically_known_true(spec.shape[entry.tensor_dim] % num_shards == 0):
+            return True
+    return False
+
+
+def _with_left_to_right_strided_shard(spec: DTensorSpec) -> DTensorSpec:
+    """``spec``, reading its ``_StridedShard`` placements left to right if
+    they encode no shard order."""
+    if (
+        spec.use_strided_shard_as_shard_order
+        and DTensorSpec._maybe_convert_StridedShard_to_shard_order(
+            spec.placements, spec.mesh
+        )
+        is None
+    ):
+        return DTensorSpec(
+            spec.mesh,
+            spec.placements,
+            tensor_meta=spec.tensor_meta,
+            use_strided_shard_as_shard_order=False,
+        )
+    return spec
+
+
 def _gen_transform_infos_non_cached(
     src_spec: DTensorSpec,
     dst_spec: DTensorSpec,
@@ -1671,7 +1717,21 @@ def _gen_transform_infos_non_cached(
                 src_spec.shape,
             )
         except _StridedShardNotDecodableError:
-            transform_infos = drp.generate_greedy_transform_infos(src_spec, dst_spec)
+            if _has_uneven_strided_shard_order(
+                src_spec
+            ) or _has_uneven_strided_shard_order(dst_spec):
+                # The greedy planner would misread the spec whose _StridedShard
+                # placements encode a shard order. Plan on the graph, which
+                # reads the other spec's _StridedShard placements left to right.
+                transform_infos = drp.generate_graph_based_transform_infos(
+                    _with_left_to_right_strided_shard(src_spec),
+                    _with_left_to_right_strided_shard(dst_spec),
+                    src_spec.shape,
+                )
+            else:
+                transform_infos = drp.generate_greedy_transform_infos(
+                    src_spec, dst_spec
+                )
     else:
         transform_infos = drp.generate_greedy_transform_infos(src_spec, dst_spec)
     return transform_infos
