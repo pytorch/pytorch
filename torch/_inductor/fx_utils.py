@@ -785,19 +785,9 @@ class FakeTensorUpdater:
             else node.kwargs[input_name]
         )
 
-        def has_missing_fake_metadata(input_node: torch.fx.Node) -> bool:
-            return not (
-                "val" in input_node.meta
-                or "example_value" in input_node.meta
-                or (
-                    input_node.op == "get_attr"
-                    and isinstance(input_node.target, str)
-                    and hasattr(self.gm, input_node.target)
-                )
-            )
-
         if any(
-            isinstance(leaf, torch.fx.Node) and has_missing_fake_metadata(leaf)
+            isinstance(leaf, torch.fx.Node)
+            and _has_missing_fake_metadata(leaf, self.gm)
             for leaf in pytree.tree_leaves(raw_input)
         ):
             raise RuntimeError(
@@ -1354,6 +1344,16 @@ def same_tensor_meta(
     )
 
 
+def _has_missing_fake_metadata(
+    x: torch.fx.Node, gm: torch.fx.GraphModule | None
+) -> bool:
+    return not (
+        "val" in x.meta
+        or "example_value" in x.meta
+        or (x.op == "get_attr" and isinstance(x.target, str) and hasattr(gm, x.target))
+    )
+
+
 def get_fake(x: Any, gm: torch.fx.GraphModule | None) -> Any:
     """Return a fake tensor from the meta values of an input FX node.  If the input node
     is a get_attr node, we attempt to resolve it as a member of gm."""
@@ -1379,12 +1379,16 @@ def get_fake_args_kwargs(
     First value returns a boolean if any of the input nodes don't have a faketensor and
     weren't resolved from gm.
     """
-    args, kwargs = tree_map(partial(get_fake, gm=gm), (x.args, x.kwargs))
-    if any(
-        isinstance(a, torch.fx.Node) for a in pytree.arg_tree_leaves(*args, **kwargs)
-    ):
-        return False, args, kwargs
-    return True, args, kwargs
+    is_valid = True
+
+    def resolve(arg: Any) -> Any:
+        nonlocal is_valid
+        if isinstance(arg, torch.fx.Node) and _has_missing_fake_metadata(arg, gm):
+            is_valid = False
+        return get_fake(arg, gm=gm)
+
+    args, kwargs = tree_map(resolve, (x.args, x.kwargs))
+    return is_valid, args, kwargs
 
 
 def is_node_realized(node: torch.fx.Node) -> bool:

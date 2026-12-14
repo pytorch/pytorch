@@ -2909,6 +2909,32 @@ class TestFakeTensorUpdater(TestCase):
         self.assertEqual(tuple(neg_replacement.meta["val"].shape), (4, 5))
         self.assertEqual(tuple(lowered.meta["val"].shape), (2, 3))
 
+    def test_incremental_update_with_uninitialized_aliasing_user_operand(self):
+        graph = torch.fx.Graph()
+        x = graph.placeholder("x")
+        base = graph.call_function(aten.empty.memory_format, ([4],))
+        output = graph.output(base)
+        gm = torch.fx.GraphModule({}, graph)
+
+        with torch._subclasses.FakeTensorMode() as mode, torch.no_grad():
+            x.meta["val"] = mode.from_tensor(torch.randn(2))
+            base.meta["val"] = aten.empty.memory_format([4])
+
+            updater = FakeTensorUpdater(gm)
+            with graph.inserting_before(output):
+                new_src = graph.call_function(aten.neg.default, (x,))
+                new_src.meta["val"] = aten.neg.default(x.meta["val"])
+                dst = graph.call_function(aten.slice.Tensor, (base, 0, 0, 2, 1))
+                copy = graph.call_function(aten.copy_.default, (dst, new_src, False))
+
+            with V.set_fake_mode(mode):
+                updater.incremental_update()
+
+            self.assertEqual(tuple(dst.meta["val"].shape), (2,))
+            self.assertEqual(tuple(copy.meta["val"].shape), (2,))
+            self.assertEqual(get_node_storage(dst), get_node_storage(base))
+            self.assertEqual(get_node_storage(copy), get_node_storage(base))
+
 
 # Stand-in for any exception that is not TritonUnavailableError and must not
 # escape has_triton() for a sub-capable device. (The real GPUTooOldForTriton
