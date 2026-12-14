@@ -1,5 +1,6 @@
 # Owner(s): ["module: inductor"]
 
+import itertools
 import struct
 import time
 import unittest
@@ -9,7 +10,7 @@ from torch._inductor import config
 from torch._inductor.test_case import run_tests, TestCase as InductorTestCase
 from torch._inductor.utils import run_and_get_code
 from torch.testing import FileCheck
-from torch.testing._internal.common_utils import IS_LINUX, skipIfXpu
+from torch.testing._internal.common_utils import skipIfXpu
 from torch.testing._internal.inductor_utils import (
     GPU_TYPE,
     HAS_GPU_AND_TRITON,
@@ -86,12 +87,12 @@ def _sync(x: torch.Tensor):
 
 def _timed_run(model, x, backward: bool = False):
     _sync(x)
-    t0 = time.time()
+    t0 = time.perf_counter()
     y = model(x)
     if backward:
         (y.square().mean()).backward()
     _sync(x)
-    return (time.time() - t0) * 1e3, y
+    return (time.perf_counter() - t0) * 1e3, y
 
 
 def _cuda_rng_u64_seed_off():
@@ -133,8 +134,8 @@ def dropout_parity(shape, p=0.3, dtype=torch.float32, seed=1234):
 # Test class (Inductor idioms)
 # ───────────────────────────────────────────────────────────────
 @unittest.skipIf(
-    not (IS_LINUX and HAS_GPU_AND_TRITON),
-    "Inductor CUDA dropout alignment tests require Linux and CUDA",
+    not HAS_GPU_AND_TRITON,
+    "Inductor dropout alignment tests require a GPU with Triton",
 )
 @config.patch(align_random_eager=True)
 class TestDropoutAlignRandomEager(InductorTestCase):
@@ -224,16 +225,19 @@ class TestDropoutAlignRandomEager(InductorTestCase):
     @skipIfXpu(msg="intel/torch-xpu-ops/issue/4851")
     def test_dropout_mask_parity_and_rng_offset_cuda(self):
         device = torch.device(GPU_TYPE)
-        H, W = BATCH * SEQ_LEN, FFN_DIM
+        props = torch.cuda.get_device_properties(device)
+        threads = props.multi_processor_count * props.max_threads_per_multi_processor
+        # 4 * threads elements is where fp16/bf16 (VEC=8) need more offset than fp32 (VEC=4).
+        shapes = [(BATCH * SEQ_LEN, FFN_DIM), (4 * threads,)]
 
         dtypes = [torch.float32, torch.float16, torch.bfloat16]
-        for dtype in dtypes:
+        for shape, dtype in itertools.product(shapes, dtypes):
             if dtype is torch.bfloat16 and (
                 torch.cuda.is_available() and not torch.cuda.is_bf16_supported()
             ):
                 continue
 
-            x = torch.ones((H, W), device=device, dtype=dtype)
+            x = torch.ones(shape, device=device, dtype=dtype)
 
             # Eager
             _set_seed(BASE_SEED)
@@ -501,5 +505,5 @@ class TestDropoutAlignRandomEager(InductorTestCase):
 
 
 if __name__ == "__main__":
-    if IS_LINUX and HAS_GPU_AND_TRITON:
+    if HAS_GPU_AND_TRITON:
         run_tests(needs="filelock")

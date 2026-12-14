@@ -1,8 +1,9 @@
 # Copyright (c) Meta Platforms, Inc. and affiliates
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 
 import torch
 from torch._ops import OpOverload
+from torch._prims_common import is_integer_dtype
 from torch.distributed.tensor._dtensor_spec import TensorMeta
 from torch.distributed.tensor._op_schema import ArgsType, KwargsType, RuntimeSchemaInfo
 from torch.distributed.tensor._ops.single_dim_strategy import (
@@ -16,12 +17,10 @@ from torch.distributed.tensor.placement_types import Partial, Placement, Replica
 aten = torch.ops.aten
 prims = torch.ops.prims
 
-# Linear pointwise ops, split by linearity type.
-unary_linear_ops = [aten.to.dtype]
-
 
 def _common_pointwise_single_dim_strategy(
-    partial_extra_rules: list[list[Placement | _ShardingPlaceholder]] | None = None,
+    partial_extra_rules: Sequence[Sequence[Placement | _ShardingPlaceholder]]
+    | None = None,
 ) -> Callable[
     [OpOverload, ArgsType, KwargsType], list[list[Placement | _ShardingPlaceholder]]
 ]:
@@ -74,7 +73,7 @@ def _common_pointwise_single_dim_strategy(
                 # see _MUL_RULES to see how _UNARY_LINEAR_RULES handles the
                 # scalar promotion case
                 if len(rule) == expected_len:
-                    placements.append(rule)
+                    placements.append(list(rule))
         return placements
 
     return strategy
@@ -96,6 +95,35 @@ _FUSED_OP_SCALAR_IDX = 5
 # when partial_extra_rules is not None, to avoid double-registration from tag discovery.
 _specially_registered_ops: set[OpOverload] = set()
 
+# Linear ops whose Partial("avg") rules hold only when the operands placed at
+# Partial("avg") are floating (or complex); populated below. An integer
+# Partial("avg") reduces as a wrapped sum followed by a truncating division,
+# which commutes with neither wraparound nor truncation. E.g. uint8 P(avg)
+# with locals [0], [1] is 0, but negating first gives locals [0], [255], which
+# average to 127; int32 P(avg) [0], [1] times 2 gives avg([0, 2]) = 1 instead
+# of 0 * 2 = 0. A floating P(avg) combined with an integer Replicate operand
+# is unaffected (the op computes in floating point). The per-element overloads
+# of the foreach ops must be in the set too: strategy_fn receives those.
+_avg_needs_floating_ops: set[OpOverload] = set()
+
+
+def _is_exact_avg_dtype(dtype: torch.dtype) -> bool:
+    return dtype.is_floating_point or dtype.is_complex
+
+
+def _is_max_min_commutes_with_cast(
+    src_dtype: torch.dtype, dst_dtype: torch.dtype
+) -> bool:
+    """Check whether casting commutes with max/min reduction.
+    cast(max(a, b)) == max(cast(a), cast(b))
+    """
+    if src_dtype == dst_dtype:
+        return True
+    if not (is_integer_dtype(src_dtype) and is_integer_dtype(dst_dtype)):
+        return False
+    src, dst = torch.iinfo(src_dtype), torch.iinfo(dst_dtype)
+    return dst.min <= src.min and src.max <= dst.max
+
 
 def _register_single_dim_pointwise(
     op: OpOverload,
@@ -105,7 +133,7 @@ def _register_single_dim_pointwise(
     if partial_extra_rules is not None:
         _specially_registered_ops.add(op)
     inner_fn = _common_pointwise_single_dim_strategy(
-        partial_extra_rules=partial_extra_rules  # pyrefly: ignore[bad-argument-type]
+        partial_extra_rules=partial_extra_rules
     )
 
     # Wrap to append tensor kwarg placements in schema declaration order.
@@ -118,6 +146,40 @@ def _register_single_dim_pointwise(
         _fn: Callable = inner_fn,
     ) -> list[list[Placement | _ShardingPlaceholder]]:
         strategies = _fn(op, args, kwargs)
+        if op in _avg_needs_floating_ops:
+            # Strategies are [*outputs, *tensor args]; drop those that place a
+            # non-floating tensor arg at Partial("avg").
+            tensor_args = [a for a in args if isinstance(a, TensorMeta)]
+            num_outputs = len(strategies[0]) - len(tensor_args) if strategies else 0
+            strategies = [
+                s
+                for s in strategies
+                if not any(
+                    p == Partial("avg") and not _is_exact_avg_dtype(m.dtype)
+                    for p, m in zip(s[num_outputs:], tensor_args)
+                )
+            ]
+        dst = (
+            args[0]
+            if op in (aten.copy_.default, prims.copy_to.default)
+            else kwargs.get("out")
+        )
+        if isinstance(dst, TensorMeta):
+            metas = [arg for arg in args if isinstance(arg, TensorMeta)]
+            for i, row in enumerate(strategies):
+                out = row[0]
+                if not isinstance(out, Partial) or out.reduce_op not in ("max", "min"):
+                    continue
+
+                # Reduce before cast that does not commute with max / min.
+                row = row.copy()
+                for j, meta in enumerate(metas, start=1):
+                    p = row[j]
+                    if isinstance(p, Partial) and not _is_max_min_commutes_with_cast(
+                        meta.dtype, dst.dtype
+                    ):
+                        row[j] = Replicate()
+                strategies[i] = row
         kw_names = [k for k, v in kwargs.items() if isinstance(v, TensorMeta)]
         if not kw_names:
             return strategies
@@ -166,12 +228,12 @@ binary_additive_ops = [
 _BINARY_ADDITIVE_RULES: list[list[Placement]] = [
     [Partial("sum"), Partial("sum"), Partial("sum")],
     [Partial("avg"), Partial("avg"), Partial("avg")],
-    # P(x), R -> P(x): adding/subtracting a replicated value preserves partial types
-    # avg, max, min. sum would result in R being added n times, n = num_ranks
-    # (the replicated value is constant across ranks, so reduce order is unaffected)
+    # P(avg), R -> P(avg): adding/subtracting a replicated value preserves avg.
+    # sum would result in R being added n times, n = num_ranks.
+    # P(max/min), R is excluded: inf - inf creates a NaN on one rank only, and
+    # NCCL's all_reduce MAX/MIN ignores NaN. E.g. P(max) with local values
+    # [inf, 1] plus R(-inf) gives max(nan, -inf) = -inf instead of inf - inf = nan.
     [Partial("avg"), Partial("avg"), Replicate()],
-    [Partial("max"), Partial("max"), Replicate()],
-    [Partial("min"), Partial("min"), Replicate()],
     # R, P(avg) -> P(avg): avg is linear so this holds for any alpha
     # (R, P(max/min) excluded: negative alpha would flip the ordering)
     [Partial("avg"), Replicate(), Partial("avg")],
@@ -179,6 +241,11 @@ _BINARY_ADDITIVE_RULES: list[list[Placement]] = [
 
 for op in binary_additive_ops:
     _register_single_dim_pointwise(op, _BINARY_ADDITIVE_RULES)
+
+# complex(re, im) = re + i * im is linear in both args, so it takes add's sum/avg
+# rules. Those have no max/min rows, which complex must not get either: complex
+# numbers are unordered, so c10d cannot reduce a complex Partial("max"/"min").
+_register_single_dim_pointwise(aten.complex.default, _BINARY_ADDITIVE_RULES)
 
 # mul: partials propagate through either arg. div: only through numerator.
 binary_mul_ops = [
@@ -247,6 +314,15 @@ for op in scalar_linear_ops:
 # Only ops that are non-decreasing on their ENTIRE domain belong here.
 # Ops with restricted domains (e.g. log on (0,∞), asin on [-1,1]) do NOT qualify
 # because P(max) offsets can push inputs outside the valid domain.
+# Ops must also map NaN to NaN. A NaN held by one rank either propagates through
+# the reduction or is ignored (NCCL's all_reduce MAX/MIN), and an op that maps NaN
+# to a number can give a different result when applied before the reduction.
+# This excludes sign, sgn and nan_to_num (NaN -> 0): for P(max) of [nan, 5],
+# sign(max(nan, 5)) = 0 but max(sign(nan), sign(5)) = 1.
+# Conversely, ops must not map a number to NaN, including +-inf. This excludes
+# special_modified_bessel_i1 (NaN at +-inf): for P(max) of [-inf, 5] the result
+# is i1(5), but max(i1(-inf), i1(5)) is NaN where the reduction propagates NaN;
+# for [inf, 5] it is NaN, but NCCL ignores the NaN and returns i1(5).
 non_decreasing_unary_ops = [
     aten.asinh.default,
     aten.asinh_.default,
@@ -286,15 +362,9 @@ non_decreasing_unary_ops = [
     aten.round_.default,
     aten.round.decimals_out,
     aten.round.out,
-    aten.sgn.default,
-    aten.sgn_.default,
-    aten.sgn.out,
     aten.sigmoid.default,
     aten.sigmoid_.default,
     aten.sigmoid.out,
-    aten.sign.default,
-    aten.sign_.default,
-    aten.sign.out,
     aten.sinh.default,
     aten.sinh_.default,
     aten.sinh.out,
@@ -304,21 +374,13 @@ non_decreasing_unary_ops = [
     aten.trunc.default,
     aten.trunc_.default,
     aten.trunc.out,
-    # nan_to_num is non-decreasing on its entire domain (including nan/inf):
-    # it maps -inf→min, nan→0, inf→max, and is identity elsewhere.
-    aten.nan_to_num.default,
-    aten.nan_to_num_.default,
-    aten.nan_to_num.out,
     # hardshrink: x if |x|>lambd else 0. Non-decreasing on entire domain.
     aten.hardshrink.default,
-    # I1(x) is monotonically non-decreasing for all real x.
-    aten.special_modified_bessel_i1.default,
-    # threshold(x, t, v): x if x > t else v. Non-decreasing for v <= t (the
-    # common case, including the default v=0, t=0).
-    aten.threshold.default,
     # foreach variants
     aten._foreach_exp.default,
     aten._foreach_exp_.default,
+    aten._foreach_clamp.default,
+    aten._foreach_clamp_.default,
     aten._foreach_clamp_max_.Scalar,
     aten._foreach_clamp_min_.Scalar,
 ]
@@ -330,6 +392,57 @@ _NON_DECREASING_RULES: list[list[Placement]] = [
 
 for op in non_decreasing_unary_ops:
     _register_single_dim_pointwise(op, _NON_DECREASING_RULES)
+
+
+def _register_threshold() -> None:
+    # threshold(x, t, v): x if x > t else v. Non-decreasing only when v <= t.
+    # When v > t, the operation is not monotone, so Partial(max) and Partial(min)
+    # must not be propagated.
+    _specially_registered_ops.add(aten.threshold.default)
+    inner_default = _common_pointwise_single_dim_strategy(partial_extra_rules=None)
+    inner_non_dec = _common_pointwise_single_dim_strategy(
+        partial_extra_rules=_NON_DECREASING_RULES
+    )
+
+    def threshold_strategy_fn(
+        op: OpOverload,
+        args: ArgsType,
+        kwargs: KwargsType,
+    ) -> list[list[Placement | _ShardingPlaceholder]]:
+        from torch.fx.experimental.symbolic_shapes import guard_or_false
+
+        input_meta = args[0]
+        if not isinstance(input_meta, TensorMeta):
+            raise AssertionError(f"Expected TensorMeta, got {type(input_meta)}")
+        threshold = args[1]
+        value = args[2]
+        if not isinstance(
+            threshold, (int, float, torch.SymInt, torch.SymFloat)
+        ) or not isinstance(value, (int, float, torch.SymInt, torch.SymFloat)):
+            return inner_default(op, args, kwargs)
+
+        dtype = input_meta.dtype
+        # Unsigned dtypes wrap negative scalars in C++ kernels (e.g. -1 -> 255 for uint8),
+        # which can invert value <= threshold; fall back to non-monotone when negative.
+        if (
+            not dtype.is_floating_point
+            and not dtype.is_signed
+            and (guard_or_false(value < 0) or guard_or_false(threshold < 0))
+        ):
+            return inner_default(op, args, kwargs)
+
+        fn = inner_non_dec if guard_or_false(value <= threshold) else inner_default
+        return fn(op, args, kwargs)
+
+    register_single_dim_strategy(
+        aten.threshold.default,
+        schema_info=RuntimeSchemaInfo(static_argnum=1),
+        allow_uneven_sharding=True,
+        allow_unbacked_sharding=True,
+    )(threshold_strategy_fn)
+
+
+_register_threshold()
 
 # Non-increasing unary ops: f(max(a,b)) = min(f(a),f(b)).
 # Note: acos excluded due to domain constraints [-1,1] causing validation failures
@@ -390,11 +503,20 @@ _XLOG1PY_RULES: list[list[Placement]] = [
 for op in [aten.special_xlog1py.default, aten.special_xlog1py.other_scalar]:
     _register_single_dim_pointwise(op, _XLOG1PY_RULES)
 
+# The linear rules above forward Partial("avg"); see _avg_needs_floating_ops.
+_avg_needs_floating_ops.update(
+    binary_additive_ops
+    + binary_mul_ops
+    + binary_div_ops
+    + scalar_linear_ops
+    + neg_ops
+    + [aten.special_xlog1py.default, aten.special_xlog1py.other_scalar]
+)
+
 
 # All-partial-preserving unary ops: P(x)->P(x) for all x.
 # TODO: positive should be removed once CIA (Copy Is All) optimizes it away.
 all_partial_preserving_unary_ops = [
-    aten.to.dtype,
     aten.positive.default,
 ]
 
@@ -418,11 +540,27 @@ for op in all_partial_preserving_binary_ops:
     _register_single_dim_pointwise(op, _ALL_PARTIAL_BINARY_PRESERVING_RULES)
 
 # Monotonic increasing in both args but don't preserve any specific partial type.
+# maximum/minimum (and clamp_min/clamp_max.Tensor) would also allow
+# P(max), P(max) -> P(max) (resp. min), but NCCL's all_reduce MAX/MIN ignores NaN,
+# so a NaN in one input hides that rank's value of the other input. E.g. P(max)
+# a = [nan, 1] and b = [9, 2] on two ranks: on NCCL max(a) = 1 and max(b) = 9, so
+# maximum(a, b) = 9, but max(maximum(nan, 9), maximum(1, 2)) = max(nan, 2) = 2.
+# fmax/fmin are not listed: they map a NaN to the other argument, so applying them
+# before the reduction gives a different result. E.g. P(max) of [nan, 5] with
+# R(2): fmax(max(nan, 5), 2) = 2 but max(fmax(nan, 2), fmax(5, 2)) = 5.
 monotonic_binary_ops = [
+    aten.clamp_max.Tensor,
+    aten.clamp_min.Tensor,
     aten.logaddexp.default,
     aten.logaddexp.out,
     aten.logaddexp2.default,
     aten.logaddexp2.out,
+    aten.maximum.default,
+    aten.maximum.out,
+    aten.minimum.default,
+    aten.minimum.out,
+    # foreach variants
+    aten._foreach_maximum_.List,
 ]
 
 _MONOTONE_BINARY_BASE_RULES: list[list[Placement]] = [
@@ -434,45 +572,6 @@ _MONOTONE_BINARY_BASE_RULES: list[list[Placement]] = [
 
 for op in monotonic_binary_ops:
     _register_single_dim_pointwise(op, _MONOTONE_BINARY_BASE_RULES)
-
-# Binary ops monotonically increasing in both arguments.
-# max-preserving: P(max)+P(max)->P(max) because max(max(a),max(b)) = max(a,b)
-monotonic_max_preserving_binary_ops = [
-    aten.clamp_min.Tensor,
-    aten.fmax.default,
-    aten.fmax.out,
-    aten.maximum.default,
-    aten.maximum.out,
-    prims.fmax.default,
-    # foreach variants
-    aten._foreach_maximum_.List,
-]
-
-_MONOTONE_MAX_PRESERVING_BINARY_BASE_RULES: list[list[Placement]] = [
-    *_MONOTONE_BINARY_BASE_RULES,
-    [Partial("max"), Partial("max"), Partial("max")],
-]
-
-for op in monotonic_max_preserving_binary_ops:
-    _register_single_dim_pointwise(op, _MONOTONE_MAX_PRESERVING_BINARY_BASE_RULES)
-
-# min-preserving: P(min)+P(min)->P(min) because min(min(a),min(b)) = min(a,b)
-monotonic_min_preserving_binary_ops = [
-    aten.clamp_max.Tensor,
-    aten.fmin.default,
-    aten.fmin.out,
-    aten.minimum.default,
-    aten.minimum.out,
-    prims.fmin.default,
-]
-
-_MONOTONE_MIN_PRESERVING_BINARY_BASE_RULES: list[list[Placement]] = [
-    *_MONOTONE_BINARY_BASE_RULES,
-    [Partial("min"), Partial("min"), Partial("min")],
-]
-
-for op in monotonic_min_preserving_binary_ops:
-    _register_single_dim_pointwise(op, _MONOTONE_MIN_PRESERVING_BINARY_BASE_RULES)
 
 
 # Ops that are pointwise for DTensor purposes but lack torch.Tag.pointwise.

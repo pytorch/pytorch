@@ -3,10 +3,12 @@
 #include <c10/util/BFloat16.h>
 #include <c10/util/Exception.h>
 #include <c10/util/Float4_e2m1fn_x2.h>
+#include <c10/util/Float6_e2m3fn_x4.h>
 #include <c10/util/Float8_e4m3fn.h>
 #include <c10/util/Float8_e4m3fnuz.h>
 #include <c10/util/Float8_e5m2.h>
 #include <c10/util/Float8_e5m2fnuz.h>
+#include <c10/util/Float8_e5m3fnu.h>
 #include <c10/util/Float8_e8m0fnu.h>
 #include <c10/util/Half.h>
 #include <c10/util/bits.h>
@@ -93,12 +95,13 @@ inline bool isIntegralType(ScalarType t, bool includeBool) {
 inline bool isFloat8Type(ScalarType t) {
   return t == ScalarType::Float8_e5m2 || t == ScalarType::Float8_e5m2fnuz ||
       t == ScalarType::Float8_e4m3fn || t == ScalarType::Float8_e4m3fnuz ||
-      t == ScalarType::Float8_e8m0fnu;
+      t == ScalarType::Float8_e8m0fnu || t == ScalarType::Float8_e5m3fnu;
 }
 
 inline bool isReducedFloatingType(ScalarType t) {
   return t == ScalarType::Half || t == ScalarType::BFloat16 ||
-      isFloat8Type(t) || t == ScalarType::Float4_e2m1fn_x2;
+      isFloat8Type(t) || t == ScalarType::Float4_e2m1fn_x2 ||
+      t == ScalarType::Float6_e2m3fn_x4;
 }
 
 inline bool isFloatingType(ScalarType t) {
@@ -116,6 +119,34 @@ inline bool isBitsType(ScalarType t) {
   return t == ScalarType::Bits1x8 || t == ScalarType::Bits2x4 ||
       t == ScalarType::Bits4x2 || t == ScalarType::Bits8 ||
       t == ScalarType::Bits16;
+}
+
+// Sub-byte integer shell dtypes (UInt1-7, Int1-7). They have no kernels or
+// casts and exist for tensor subclasses to use as a dtype tag.
+constexpr bool isSubByteIntType(ScalarType t) {
+  return t == ScalarType::UInt1 || t == ScalarType::UInt2 ||
+      t == ScalarType::UInt3 || t == ScalarType::UInt4 ||
+      t == ScalarType::UInt5 || t == ScalarType::UInt6 ||
+      t == ScalarType::UInt7 || t == ScalarType::Int1 ||
+      t == ScalarType::Int2 || t == ScalarType::Int3 || t == ScalarType::Int4 ||
+      t == ScalarType::Int5 || t == ScalarType::Int6 || t == ScalarType::Int7;
+}
+
+// Shell dtypes: Float4_e2m1fn_x2, Float6_e2m3fn_x4, Bits*, and the sub-byte
+// ints. They have no defined value conversion to or from any other dtype.
+inline bool isShellType(ScalarType t) {
+  return t == ScalarType::Float4_e2m1fn_x2 ||
+      t == ScalarType::Float6_e2m3fn_x4 || isBitsType(t) || isSubByteIntType(t);
+}
+
+// Dtypes whose element size is not a power of two (Float6_e2m3fn_x4 is 3
+// bytes). Typed kernels cannot be instantiated for them (vectorized loads need
+// power-of-two alignment), so byte-level ops such as copy_, zero_ and cat run
+// on a uint8 view with a trailing dim of the element size instead. The list is
+// maintained by hand: add any new dtype whose element size is not 1, 2, 4 or 8.
+static_assert(sizeof(c10::Float6_e2m3fn_x4) == 3);
+inline bool hasNonPowerOfTwoElementSize(ScalarType t) {
+  return t == ScalarType::Float6_e2m3fn_x4;
 }
 
 constexpr bool isBarebonesUnsignedType(ScalarType t) {
@@ -171,6 +202,7 @@ inline bool isSignedType(ScalarType t) {
       CASE_ISSIGNED(Float8_e4m3fn);
       CASE_ISSIGNED(Float8_e4m3fnuz);
       CASE_ISSIGNED(Float8_e8m0fnu);
+      CASE_ISSIGNED(Float8_e5m3fnu);
       CASE_ISSIGNED(Byte);
       CASE_ISSIGNED(Char);
       CASE_ISSIGNED(Short);
@@ -192,6 +224,7 @@ inline bool isSignedType(ScalarType t) {
     case ScalarType::Int6:
     case ScalarType::Int7:
     case ScalarType::Float4_e2m1fn_x2:
+    case ScalarType::Float6_e2m3fn_x4:
       return true;
     case ScalarType::UInt1:
     case ScalarType::UInt2:
