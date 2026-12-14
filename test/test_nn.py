@@ -1534,6 +1534,8 @@ tensor(..., device='meta', size=(1,), requires_grad=True)""")
         net.set_submodule(target, l2)
         self.assertEqual(net.get_submodule(target), l2)
         self.assertRaises(ValueError, net.set_submodule, "", l)
+        for invalid_target in (".a", "a.", "a..b", "."):
+            self.assertRaises(ValueError, net.set_submodule, invalid_target, l)
         self.assertRaises(AttributeError, net.set_submodule, "a.l", l)
         self.assertRaises(AttributeError, net.set_submodule, "0", l, True)
         net.set_submodule("0", l, False)
