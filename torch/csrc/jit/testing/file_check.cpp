@@ -125,13 +125,12 @@ size_t assertFind(
   return assertFind(SourceRange(source, start, source->size()), sub, check);
 }
 
-SourceRange assertFindRegex(
-    const std::shared_ptr<Source>& source,
+size_t assertFindRegex(
+    const SourceRange& search_range,
     const std::string& sub,
-    size_t start,
-    const Check& check) {
-  size_t length = 0;
-  auto pos = source->text_str().find_regex(sub, start, &length);
+    const std::function<void(std::ostream& out)>& extra_msg = nullptr) {
+  auto pos =
+      search_range.source()->text_str().find_regex(sub, search_range.start());
 
   if (pos == std::string::npos) {
     std::stringstream ss;
@@ -139,11 +138,30 @@ SourceRange assertFindRegex(
     c10::printQuotedString(ss, sub);
     ss << " but did not find it" << '\n';
     ss << "Searched string:" << '\n';
-    SourceRange(source, start, source->size()).highlight(ss);
-    ss << "From " << check << '\n';
+    if (extra_msg) {
+      extra_msg(ss);
+    }
     TORCH_CHECK(false, std::move(ss).str());
   }
-  return SourceRange(source, pos, pos + length);
+  return pos;
+}
+
+size_t assertFindRegex(
+    const SourceRange& search_range,
+    const std::string& sub,
+    const Check& check) {
+  return assertFindRegex(search_range, sub, [&](std::ostream& out) {
+    out << "From " << check << '\n';
+  });
+}
+
+size_t assertFindRegex(
+    const std::shared_ptr<Source>& source,
+    const std::string& sub,
+    size_t start,
+    const Check& check) {
+  return assertFindRegex(
+      SourceRange(source, start, source->size()), sub, check);
 }
 
 void assertNotFind(
@@ -337,7 +355,7 @@ struct FileCheckImpl {
       size_t start_offset) {
     auto construct_error_and_throw = [&](size_t error_start_pos) {
       SourceRange error_range(
-          source, error_start_pos, error_start_pos + check.search_str_.size());
+          source, error_start_pos, check.search_str_.size());
       std::stringstream ss;
       ss << "Expected to find ";
       c10::printQuotedString(ss, check.search_str_);
@@ -476,10 +494,9 @@ struct FileCheckImpl {
         break;
       }
       case CHECK_REGEX: {
-        auto match =
+        start_range =
             assertFindRegex(source, check.search_str_, start_range, check);
-        start_range = match.start();
-        end_range = match.end();
+        end_range = start_range + check.search_str_.size();
         break;
       }
       default:
