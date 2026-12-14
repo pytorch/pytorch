@@ -17,7 +17,7 @@ variable tracking system.
 import collections
 import operator
 import sys
-from typing import Any, Optional, TYPE_CHECKING
+from typing import Any, NoReturn, Optional, TYPE_CHECKING
 
 import torch
 import torch.fx
@@ -2648,7 +2648,8 @@ class ByteArrayVariable(VariableTracker):
         name: str,
         *args: Any,
     ) -> VariableTracker:
-        # Shared by the mutating methods that return None.
+        # Shared by append, remove, clear and reverse. Takes unwrapped Python
+        # values, not VariableTrackers.
         new_data = bytearray(self.data)
         try:
             getattr(new_data, name)(*args)
@@ -2658,6 +2659,16 @@ class ByteArrayVariable(VariableTracker):
         # New buffer: do not mutate a sourced live object during tracing.
         self.data = new_data
         return ConstantVariable.create(None)
+
+    def _existing_bytearray_method(self, name: str, source_name: str) -> NoReturn:
+        unimplemented(
+            gb_type="bytearray method on an existing bytearray",
+            context=f"bytearray.{name}(): {source_name}",
+            explanation="Dynamo leaves reverse() and copy() on bytearrays with a "
+            "source to eager: the buffer may be shared with a tensor "
+            "(torch.frombuffer), so the bytes seen during tracing can be stale.",
+            hints=[*graph_break_hints.SUPPORTABLE],
+        )
 
     def _bytearray_byte_method(
         self,
@@ -2828,7 +2839,7 @@ class ByteArrayVariable(VariableTracker):
         # (torch.frombuffer, memoryview). Like item stores, leave an existing
         # bytearray to eager so that the graph does not read stale bytes.
         if self.source is not None:
-            return None
+            self._existing_bytearray_method("reverse", self.source.name)
         return self._bytearray_inplace_method(tx, "reverse")
 
     def bytearray_copy(
@@ -2845,8 +2856,9 @@ class ByteArrayVariable(VariableTracker):
         # (torch.frombuffer), so copying its trace-time bytes may return stale
         # data. Leave an existing bytearray to eager, as reverse does.
         if self.source is not None:
-            return None
-        return self._bytearray_case_method(tx, "copy", args, kwargs)
+            self._existing_bytearray_method("copy", self.source.name)
+        # METH_NOARGS: Method.__call__ enforces arity, as for list_copy.
+        return VariableTracker.build(tx, bytearray(self.data))
 
     def bytearray_join(
         self,

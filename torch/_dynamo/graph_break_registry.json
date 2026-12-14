@@ -5510,6 +5510,16 @@
       ]
     }
   ],
+  "GB7051": [
+    {
+      "Gb_type": "bytearray method on an existing bytearray",
+      "Context": "bytearray.{name}(): {source_name}",
+      "Explanation": "Dynamo leaves reverse() and copy() on bytearrays with a source to eager: the buffer may be shared with a tensor (torch.frombuffer), so the bytes seen during tracing can be stale.",
+      "Hints": [
+        "It may be possible to write Dynamo tracing rules for this code. Please report an issue to PyTorch if you encounter this graph break often and it is causing performance issues."
+      ]
+    }
+  ],
   "GB9567": [
     {
       "Gb_type": "Unsupported descriptor on opaque class",

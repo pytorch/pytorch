@@ -2020,7 +2020,7 @@ class ByteArrayTest(torch._dynamo.test_case.TestCase):
 
         with self.assertRaisesRegex(
             torch._dynamo.exc.Unsupported,
-            "Dynamo does not know how to trace method `reverse` of class `bytearray`",
+            r"bytearray method on an existing bytearray(.|\n)*bytearray.reverse\(\)",
         ):
             run(torch.compile(f, backend="eager", fullgraph=True))
         # The tensor shares the buffer, so the graph must read the new bytes.
@@ -2038,7 +2038,7 @@ class ByteArrayTest(torch._dynamo.test_case.TestCase):
 
         with self.assertRaisesRegex(
             torch._dynamo.exc.Unsupported,
-            "Dynamo does not know how to trace method `copy` of class `bytearray`",
+            r"bytearray method on an existing bytearray(.|\n)*bytearray.copy\(\)",
         ):
             run(torch.compile(f, backend="eager", fullgraph=True))
         # The graph writes the shared buffer, so copy() must see the new bytes.
