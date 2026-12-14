@@ -226,12 +226,7 @@ def _mark_sharding(
 
                 # get DTensor specs for inputs and outputs
                 sharding_propagator = DTensor._op_dispatcher.sharding_propagator
-                if (
-                    op_schema.op not in sharding_propagator.op_strategy_funcs
-                    and op_schema.op not in sharding_propagator.op_to_rules
-                    and op_schema.op
-                    not in sharding_propagator.op_single_dim_strategy_funcs
-                ):
+                if not sharding_propagator.has_strategy(op_schema.op):
                     # Mark all as replicated
                     output_sharding = _generate_default_output_sharding(
                         node,

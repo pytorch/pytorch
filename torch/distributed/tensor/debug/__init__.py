@@ -42,7 +42,8 @@ def _clear_python_sharding_prop_cache():
 
 def _clear_fast_path_sharding_prop_cache():
     """
-    Clears the cache for the fast path sharding propagation cache, used for debugging purpose only.
+    Invalidates the fast path sharding propagation cache on all threads, used for debugging
+    purpose only. Each thread starts a fresh cache on its next lookup.
     """
     torch._C._clear_DTensor_sharding_propagator_cache()
 

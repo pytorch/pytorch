@@ -1,10 +1,13 @@
 # Copyright (c) Meta Platforms, Inc. and affiliates
 # Owner(s): ["oncall: distributed"]
 import itertools
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 
 import torch
 from torch.distributed.tensor import distribute_tensor, DTensor, Replicate, Shard
 from torch.distributed.tensor._dtensor_spec import DTensorSpec
+from torch.distributed.tensor._sharding_prop import invalidate_sharding_prop_caches
 from torch.distributed.tensor.experimental import register_sharding
 from torch.testing._internal.common_utils import run_tests
 from torch.testing._internal.distributed._tensor.common_dtensor import (
@@ -14,6 +17,23 @@ from torch.testing._internal.distributed._tensor.common_dtensor import (
 
 
 aten = torch.ops.aten
+
+
+@contextmanager
+def _restore_sharding_rules(*ops):
+    """Undo register_sharding() for ``ops`` on exit."""
+    propagator = DTensor._op_dispatcher.sharding_propagator
+    saved_schema_info = {op: propagator.op_to_schema_info.get(op) for op in ops}
+    try:
+        yield propagator
+    finally:
+        for op, schema_info in saved_schema_info.items():
+            propagator.op_custom_strategy_funcs.pop(op, None)
+            if schema_info is None:
+                propagator.op_to_schema_info.pop(op, None)
+            else:
+                propagator.op_to_schema_info[op] = schema_info
+        invalidate_sharding_prop_caches()
 
 
 class TestRegisterSharding(DTensorTestBase):
@@ -32,13 +52,6 @@ class TestRegisterSharding(DTensorTestBase):
 
     @with_comms
     def test_softmax_fwd(self):
-        # After registering the custom softmax sharding strategy,
-        # the original entry would have been replaced.
-        # The following line is for showcasing purpose only.
-        DTensor._op_dispatcher.sharding_propagator.op_strategy_funcs.pop(
-            aten._softmax.default, None
-        )
-
         @register_sharding(aten._softmax.default)
         def custom_softmax_sharding(
             x: DTensorSpec,
@@ -62,10 +75,10 @@ class TestRegisterSharding(DTensorTestBase):
 
             return acceptable_shardings
 
+        propagator = DTensor._op_dispatcher.sharding_propagator
+        self.assertIn(aten._softmax.default, propagator.op_custom_strategy_funcs)
         # check if the RuntimeSchemaInfo is derived correctly
-        schema_info = DTensor._op_dispatcher.sharding_propagator.op_to_schema_info[
-            aten._softmax.default
-        ]
+        schema_info = propagator.op_to_schema_info[aten._softmax.default]
         self.assertEqual(schema_info.static_argnum, 1)
 
         device_mesh = self.build_device_mesh()
@@ -128,6 +141,173 @@ class TestRegisterSharding(DTensorTestBase):
 
         self.assertTrue(dist_y.placements[0].is_shard(dim=0))
         self.assertEqual(dist_y.full_tensor(), local_y)
+
+    def _assert_local_matches(self, dist_y, expected):
+        """Check this rank's local shard against the matching slice of ``expected``."""
+        mesh = dist_y.device_mesh
+        self.assertEqual(mesh.ndim, 1)
+        (placement,) = dist_y.placements
+        if placement.is_replicate():
+            local_expected = expected
+        else:
+            self.assertTrue(placement.is_shard())
+            local_expected = expected.chunk(mesh.size(), dim=placement.dim)[
+                mesh.get_local_rank()
+            ]
+        self.assertEqual(dist_y.to_local(), local_expected)
+
+    @with_comms
+    def test_override_single_dim_strategy(self):
+        # neg has a built-in single-dim strategy that keeps Shard(0); the
+        # user rule only allows Replicate, so it must win.
+        op = aten.neg.default
+        device_mesh = self.build_device_mesh()
+        x = torch.arange(32, device=self.device_type).view(8, 4).float()
+        dist_x = distribute_tensor(x, device_mesh, [Shard(0)])
+
+        with _restore_sharding_rules(op) as propagator:
+            self.assertIn(op, propagator.op_single_dim_strategy_funcs)
+            self.assertEqual(torch.neg(dist_x).placements, (Shard(0),))
+
+            @register_sharding(op)
+            def replicate_only(x):
+                return [([Replicate()], [Replicate()])]
+
+            self.assertIn(op, propagator.op_custom_strategy_funcs)
+            self.assertNotIn(op, propagator.op_strategy_funcs)
+            self.assertTrue(propagator.has_strategy(op))
+            dist_y = torch.neg(dist_x)
+            self.assertEqual(dist_y.placements, (Replicate(),))
+            self.assertEqual(dist_y.to_local(), -x)
+
+            # Re-registering keeps the same cache key, so the cached
+            # Replicate result must be dropped. Shard(1) is never picked by
+            # the built-in strategy for a Shard(0) input.
+            @register_sharding(op)
+            def shard1_only(x):
+                return [([Shard(1)], [Shard(1)])]
+
+            dist_y = torch.neg(dist_x)
+            self.assertEqual(dist_y.placements, (Shard(1),))
+            self._assert_local_matches(dist_y, -x)
+
+    @with_comms
+    def test_override_argmax_handler(self):
+        # argmax has a custom op handler that computes on the raw local
+        # tensor. A user rule that requires Replicate input must make the
+        # input get redistributed instead of each rank returning local
+        # indices marked Replicate.
+        op = aten.argmax.default
+        device_mesh = self.build_device_mesh()
+        x = torch.randn(4 * self.world_size, 3, device=self.device_type)
+        dist_x = distribute_tensor(x, device_mesh, [Shard(0)])
+
+        with _restore_sharding_rules(op):
+
+            @register_sharding(op)
+            def replicate_only(x, *args):
+                # keepdim=False is dropped from the schema args.
+                return [([Replicate()], [Replicate()] + [None] * len(args))]
+
+            for dim, keepdim in itertools.product([0, 1], [False, True]):
+                dist_y = torch.argmax(dist_x, dim=dim, keepdim=keepdim)
+                self.assertEqual(dist_y.placements, (Replicate(),))
+                self._assert_local_matches(
+                    dist_y, torch.argmax(x, dim=dim, keepdim=keepdim)
+                )
+
+    @with_comms
+    def test_override_convolution_handler(self):
+        # convolution also has a custom op handler (tensor-parallel conv
+        # with halo exchange); a Replicate-only user rule must win.
+        op = aten.convolution.default
+        device_mesh = self.build_device_mesh()
+        x = torch.randn(2 * self.world_size, 2, 6, 6, device=self.device_type)
+        weight = torch.randn(3, 2, 3, 3, device=self.device_type)
+        bias = torch.randn(3, device=self.device_type)
+        dist_x = distribute_tensor(x, device_mesh, [Shard(0)])
+        dist_weight = distribute_tensor(weight, device_mesh, [Replicate()])
+        dist_bias = distribute_tensor(bias, device_mesh, [Replicate()])
+
+        with _restore_sharding_rules(op):
+
+            @register_sharding(op)
+            def replicate_only(input, weight, bias, *args):
+                return [
+                    (
+                        [Replicate()],
+                        [Replicate(), Replicate(), Replicate()] + [None] * len(args),
+                    )
+                ]
+
+            dist_y = torch.nn.functional.conv2d(
+                dist_x, dist_weight, dist_bias, padding=1
+            )
+            self.assertEqual(dist_y.placements, (Replicate(),))
+            self._assert_local_matches(
+                dist_y, torch.nn.functional.conv2d(x, weight, bias, padding=1)
+            )
+
+    @with_comms
+    def test_register_sharding_during_propagation(self):
+        # Registering a rule from inside a sharding rule invalidates the
+        # caches while the dispatcher is computing a result for them; the
+        # in-flight result must not be cached.
+        op = aten.neg.default
+        device_mesh = self.build_device_mesh()
+        x = torch.arange(32, device=self.device_type).view(8, 4).float()
+        dist_x = distribute_tensor(x, device_mesh, [Shard(0)])
+        num_calls = 0
+
+        with _restore_sharding_rules(op, aten.abs.default) as propagator:
+
+            @register_sharding(op)
+            def shard0_only(x):
+                nonlocal num_calls
+                num_calls += 1
+                if num_calls == 1:
+
+                    @register_sharding(aten.abs.default)
+                    def abs_replicate_only(x):
+                        return [([Replicate()], [Replicate()])]
+
+                return [([Shard(0)], [Shard(0)])]
+
+            for expected_calls in (1, 2, 2):
+                dist_y = torch.neg(dist_x)
+                self.assertEqual(num_calls, expected_calls)
+                self.assertEqual(dist_y.placements, (Shard(0),))
+                self._assert_local_matches(dist_y, -x)
+
+            self.assertIn(aten.abs.default, propagator.op_custom_strategy_funcs)
+            dist_y = torch.abs(dist_x)
+            self.assertEqual(dist_y.placements, (Replicate(),))
+            self.assertEqual(dist_y.to_local(), x.abs())
+
+    @with_comms
+    def test_register_sharding_invalidates_other_threads(self):
+        # Sharding propagation caches are thread-local; registering on one
+        # thread must invalidate the caches of the others.
+        op = aten.neg.default
+        device_mesh = self.build_device_mesh()
+        x = torch.arange(32, device=self.device_type).view(8, 4).float()
+        dist_x = distribute_tensor(x, device_mesh, [Shard(0)])
+
+        with _restore_sharding_rules(op), ThreadPoolExecutor(1) as worker:
+
+            def run_neg():
+                return torch.neg(dist_x)
+
+            dist_y = worker.submit(run_neg).result()
+            self.assertEqual(dist_y.placements, (Shard(0),))
+
+            @register_sharding(op)
+            def shard1_only(x):
+                return [([Shard(1)], [Shard(1)])]
+
+            dist_y = worker.submit(run_neg).result()
+            self.assertEqual(dist_y.placements, (Shard(1),))
+            self._assert_local_matches(dist_y, -x)
 
     @with_comms
     def test_register_sharding_for_tensor_kwargs(self):
