@@ -28,6 +28,7 @@ from .heuristics.template.triton import (
     ROCmConfigHeuristic,
     XPUConfigHeuristic,
 )
+from .kernel_configs import kernel_config_rules, lookup_kernel_configs
 from .kernel_inputs import KernelInputs, MMKernelInputs
 from .kernel_template_choice import make_ktc_generator
 from .metrics import get_metric_table, is_metric_table_enabled
@@ -54,6 +55,7 @@ if TYPE_CHECKING:
     from .codegen.simd_kernel_features import SIMDKernelFeatures
     from .codegen.triton import TritonKernel
     from .ir import ChoiceCaller
+    from .kernel_configs import KernelConfig, KernelDescriptor
     from .kernel_template_choice import KernelTemplateChoice
 
     from torch.utils._ordered_set import OrderedSet  # isort: skip
@@ -184,6 +186,10 @@ class InductorChoices:
     must implement uuid() for cache key computation. When multiple handlers
     are configured, the first handler that overrides each method is used.
     """
+
+    # Version of the torch._inductor.kernel_configs API that an override of
+    # extra_kernel_configs targets. Overrides must set it; a mismatch disables them.
+    kernel_config_api_version: int | None = None
 
     def get_config_heuristics(
         self, device_type: str | None = "cuda"
@@ -576,6 +582,12 @@ class InductorChoices:
     ) -> dict[str, Any]:
         """Hook to change the kwargs passed to TritonKernel, used to apply fixed configurations"""
         return kernel_kwargs
+
+    def extra_kernel_configs(self, kernel: KernelDescriptor) -> Sequence[KernelConfig]:
+        """Hook to add autotuning configs to a generated Triton kernel. Called once
+        per kernel at codegen; see torch._inductor.kernel_configs."""
+        rules = kernel_config_rules(config.triton.extra_kernel_configs)
+        return lookup_kernel_configs(rules, kernel)
 
     def override_best_choice(
         self,
