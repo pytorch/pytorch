@@ -9908,9 +9908,9 @@ class TritonScheduling(SIMDScheduling):
             and kernel.optional
         )
         if (
-            (optional or not wrapper.defines_triton_kernels_as_code())
+            not kernel.compile_on_first_launch
+            and (optional or not wrapper.defines_triton_kernels_as_code())
             and async_compile.use_process_pool()
-            and not kernel.compile_on_first_launch
         ):
             # The process pool is warm, we can shell out to workers right away. This
             # allows us to save the result in async_compile.CompiledTritonKernels,
