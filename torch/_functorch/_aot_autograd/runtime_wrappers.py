@@ -3187,6 +3187,12 @@ def _codegen_compiled_forward(
             buf.writeline("fw_outs = _compiled_fw_(list(args))")
             _codegen_normalize_as_list(buf, "fw_outs", indent_level=1)
 
+        # Under cudagraphs the compiled forward returns a static copy of an input
+        # it reads, so save the caller's tensor for inputs the backward writes to.
+        start = fw_metadata.num_forward
+        for k, i in fw_metadata.saved_tensor_inputs_mutated_in_bw.items():
+            buf.writeline(f"fw_outs[{start + k}] = args[{i}]")
+
         _codegen_save_from_forward(buf, fw_metadata)
         _codegen_forward_finalize(buf, fw_metadata)
 
