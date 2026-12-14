@@ -2073,6 +2073,19 @@ class BuiltinVariable(TypeVariable):
         args: list[VariableTracker],
         kwargs: dict[str, VariableTracker],
     ) -> VariableTracker:
+        if (
+            self.fn is operator.getitem
+            and len(args) == 2
+            and not kwargs
+            and isinstance(args[0], variables.UserDefinedClassVariable)
+            and args[0].value is dataclasses.InitVar
+            and type(args[0].value) is type
+        ):
+            return (
+                args[0]
+                .tp_getattro_impl(tx, "__class_getitem__")
+                .call_function(tx, args[1:], {})
+            )
         if self.fn is type and len(args) == 3:
             unimplemented(
                 gb_type="Dynamic class creation with type",
