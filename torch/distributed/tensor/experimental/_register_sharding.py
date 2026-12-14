@@ -1,16 +1,16 @@
 # mypy: allow-untyped-defs
 # Copyright (c) Meta Platforms, Inc. and affiliates
 from collections.abc import Callable, Sequence
+from dataclasses import replace
 from functools import partial
 
-import torch
 from torch._ops import OpOverload
 from torch.distributed.tensor import DTensor
+from torch.distributed.tensor._decompositions import _infer_schema_info_from_op
 from torch.distributed.tensor._op_schema import (
     OpSchema,
     OpStrategy,
     PlacementList,
-    RuntimeSchemaInfo,
     StrategyType,
     TupleStrategy,
 )
@@ -41,6 +41,13 @@ def register_sharding(op: OpOverload | list[OpOverload]):
         replaced by a tensor-like object that DTensor uses internally). The function should
         return a sequence of 2-tuples, each specifying acceptable output placements and its
         corresponding input placements.
+
+        A registered sharding function takes precedence over DTensor's built-in sharding
+        strategies for ``op``, and also over any built-in special-case handling of ``op`` (e.g.
+        ``aten.argmax`` or ``aten.convolution``): the op is then dispatched normally, i.e. its
+        inputs are redistributed to the selected input placements and ``op`` runs on the local
+        shards. Previously cached sharding decisions are invalidated, so the new function
+        applies to subsequent calls on all threads.
 
     Example:
         >>> # xdoctest: +SKIP("distributed")
@@ -103,32 +110,12 @@ def register_sharding(op: OpOverload | list[OpOverload]):
         )
 
     def wrapper(custom_sharding_fn):
-        def derive_schema_info(op):
-            # NOTE: without user directly providing RuntimeSchemaInfo, for now
-            #       we create it in a conservative fashion as follows:
-            #       1. let static_argnum be the first int argument
-            #       2. let static_kwargkey include all the int type kwargs
-            #       3. always set needs_pytree=True
-            static_argnum = 100
-            static_kwargkey: list[str] = []
-            for i, arg in enumerate(op._schema.arguments):
-                if isinstance(arg.type, torch.IntType) or (
-                    isinstance(arg.type, torch.OptionalType)
-                    and isinstance(arg.type.getElementType(), torch.IntType)
-                ):
-                    static_argnum = min(i, static_argnum)
-                    if arg.kwarg_only:
-                        static_kwargkey.append(arg.name)
-            return RuntimeSchemaInfo(
-                static_argnum, static_kwargkey or None, needs_pytree=True
-            )
-
         overloads = op if isinstance(op, list) else [op]
         for overload in overloads:
+            # The rule may depend on any non-tensor arg, so all of them are hashed.
+            info = replace(_infer_schema_info_from_op(overload), needs_pytree=True)
             DTensor._op_dispatcher.sharding_propagator.register_custom_op_strategy(
-                overload,
-                partial(custom_strategy, custom_sharding_fn),
-                derive_schema_info(overload),
+                overload, partial(custom_strategy, custom_sharding_fn), info
             )
 
         return custom_sharding_fn

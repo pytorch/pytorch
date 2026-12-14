@@ -169,17 +169,53 @@ def _validate_tensor_meta_count(
         )
 
 
+# Process-wide generation of the sharding propagation caches. Bumped by
+# invalidate_sharding_prop_caches(); each thread's LocalLRUCache compares its
+# generation on lookup and starts a fresh cache if it is stale. Mirrors the
+# generation counter of the C++ fast-path cache.
+_sharding_prop_cache_generation = 0
+_sharding_prop_cache_generation_lock = threading.Lock()
+
+
+def invalidate_sharding_prop_caches() -> None:
+    """
+    Invalidate the Python and C++ sharding propagation caches on all threads.
+
+    Caches are not destroyed in place: each thread drops its stale cache on
+    its next lookup, and a result computed while the generation changed (e.g.
+    a sharding rule that itself registers a rule) is not reused. Safe to call
+    from inside sharding propagation.
+    """
+    global _sharding_prop_cache_generation
+    with _sharding_prop_cache_generation_lock:
+        _sharding_prop_cache_generation += 1
+    torch._C._clear_DTensor_sharding_propagator_cache()
+
+
 class LocalLRUCache(threading.local):
     def __init__(self, user_function: Callable) -> None:
-        self.cache = lru_cache(None)(user_function)
+        self.user_function = user_function
+        self._reset()
+
+    def _reset(self) -> None:
+        # Swap in a new cache instead of clearing the old one in place, so a
+        # call still running on the old cache cannot repopulate this one.
+        self.generation = _sharding_prop_cache_generation
+        self.cache = lru_cache(None)(self.user_function)
+
+    def _current(self):
+        if self.generation != _sharding_prop_cache_generation:
+            self._reset()
+        return self.cache
 
     def __call__(self, *args, **kwargs) -> object:
+        cache = self._current()
         # Fast path: log.handlers check is very cheap (just checking if list is non-empty)
         # Only do the more expensive isEnabledFor check if handlers exist
         if log.handlers and log.isEnabledFor(logging.DEBUG):
-            info_before = self.cache.cache_info()
-            result = self.cache(*args, **kwargs)
-            info_after = self.cache.cache_info()
+            info_before = cache.cache_info()
+            result = cache(*args, **kwargs)
+            info_after = cache.cache_info()
             cache_hit = info_after.hits > info_before.hits
             op_schema = args[0] if args else None
             output_spec = getattr(result, "output_spec", None)
@@ -190,13 +226,14 @@ class LocalLRUCache(threading.local):
                 output_spec,
             )
             return result
-        return self.cache(*args, **kwargs)
+        return cache(*args, **kwargs)
 
     def cache_info(self):
-        return self.cache.cache_info()
+        return self._current().cache_info()
 
     def cache_clear(self):
-        return self.cache.cache_clear()
+        """Clear this thread's cache. See invalidate_sharding_prop_caches()."""
+        self._reset()
 
 
 def _format_unbacked_hinting_log(
@@ -377,7 +414,8 @@ class ShardingPropagator:
             _SingleDimStrategyInfo,
         ] = {}
         # User rules from register_sharding(); these take precedence over
-        # every built-in strategy for the op.
+        # every built-in strategy for the op. The C++ dispatcher also skips
+        # OpDispatcher._custom_op_handlers for ops in this table.
         self.op_custom_strategy_funcs: dict[
             OpOverload,
             Callable[[OpSchema], StrategyType],
@@ -533,15 +571,30 @@ class ShardingPropagator:
         Register a user-provided :class:`OpStrategy` generator for an operator,
         overriding any built-in strategy. Used by ``register_sharding``.
 
+        The rule is checked before the built-in single-dim / op strategies,
+        and the C++ dispatcher routes the op through normal sharding
+        propagation instead of a built-in ``OpDispatcher._custom_op_handlers``
+        entry (e.g. argmax, convolution), so the rule's input placements are
+        honored.
+
         The schema info goes in ``op_to_schema_info``, which both the Python
         and C++ dispatch paths consult before the single-dim schema info, so
-        the cache key matches the custom rule. Cached propagation results are
-        cleared so an op that already ran picks up the new rule.
+        the cache key matches the custom rule. Sharding propagation caches are
+        invalidated on all threads so an op that already ran picks up the new
+        rule.
         """
         self.op_custom_strategy_funcs[op_overload] = strategy_func
         self.op_to_schema_info[op_overload] = schema_info
-        self.propagate_op_sharding.cache_clear()
-        torch._C._clear_DTensor_sharding_propagator_cache()
+        invalidate_sharding_prop_caches()
+
+    def has_strategy(self, op_overload: OpOverload) -> bool:
+        """Whether any sharding rule or strategy is registered for the op."""
+        return (
+            op_overload in self.op_custom_strategy_funcs
+            or op_overload in self.op_single_dim_strategy_funcs
+            or op_overload in self.op_strategy_funcs
+            or op_overload in self.op_to_rules
+        )
 
     def _propagate_tensor_meta_non_cached(
         self, op_schema: OpSchema

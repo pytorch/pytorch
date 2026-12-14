@@ -42,6 +42,7 @@
 
 #include <structmember.h>
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <sstream>
@@ -978,6 +979,7 @@ static bool arg_type_tensor_or_tensor_list_like(py::handle arg) {
   _(needs_pytree)                                             \
   _(needs_redistribute)                                       \
   _(op)                                                       \
+  _(op_custom_strategy_funcs)                                 \
   _(op_to_schema_info)                                        \
   _(op_to_schema_info_for_single_dim_strategy)                \
   _(output_sharding)                                          \
@@ -1238,9 +1240,24 @@ void log_sharding_prop_cache_hit(
 }
 } // namespace
 
+// Bumped to invalidate every thread's NativeShardingPropagatorCache (e.g.
+// when register_sharding adds a rule). Each thread compares its cache's
+// generation on lookup and swaps in a fresh cache if it is stale, so
+// invalidation never destroys a cache another frame may still be using.
+static std::atomic<uint64_t> native_sharding_propagator_cache_generation{0};
+
 // Map from OpSchema to pyobject sharding propagation config.
 class NativeShardingPropagatorCache {
  public:
+  explicit NativeShardingPropagatorCache(uint64_t generation)
+      : generation_(generation) {}
+
+  bool is_stale() const {
+    return generation_ !=
+        native_sharding_propagator_cache_generation.load(
+            std::memory_order_acquire);
+  }
+
   // Returns an invalid (falsey) py::object if the lookup fails.
   py::object find(const NativeOpSchema& op_schema) const {
     if (auto it = repr_.find(op_schema); it != repr_.end()) {
@@ -1269,6 +1286,7 @@ class NativeShardingPropagatorCache {
 
  private:
   c10::FastMap<NativeOpSchema, py::object> repr_;
+  const uint64_t generation_;
   // Cache is thread-local, so we don't take any further action for
   // thread-safety of these.
   mutable std::size_t hits_ = 0;
@@ -1282,21 +1300,32 @@ create_native_op_schema(
     torch::jit::Stack* stack);
 
 static std::mutex native_sharding_propagator_cache_cleanup_mutex;
-static c10::
-    FastMap<std::thread::id, std::optional<NativeShardingPropagatorCache>*>
-        all_thread_caches;
-thread_local std::optional<NativeShardingPropagatorCache>
+using NativeShardingPropagatorCachePtr =
+    std::shared_ptr<NativeShardingPropagatorCache>;
+static c10::FastMap<std::thread::id, NativeShardingPropagatorCachePtr*>
+    all_thread_caches;
+// Held through a shared_ptr so that dispatch frames still using a cache
+// (e.g. across the Python sharding propagation callback) keep it alive when
+// this thread swaps in a fresh cache after invalidation.
+thread_local NativeShardingPropagatorCachePtr
     native_sharding_propagator_cache_DO_NOT_USE;
 
-NativeShardingPropagatorCache&
+const NativeShardingPropagatorCachePtr&
 get_thread_local_native_sharding_propagator_cache() {
-  if (!native_sharding_propagator_cache_DO_NOT_USE.has_value()) {
-    native_sharding_propagator_cache_DO_NOT_USE.emplace();
+  auto& tls_cache = native_sharding_propagator_cache_DO_NOT_USE;
+  if (tls_cache && !tls_cache->is_stale()) {
+    return tls_cache;
+  }
+  const bool first_use = !tls_cache;
+  // Dropping the stale cache may run Python deallocators; we hold the GIL.
+  tls_cache = std::make_shared<NativeShardingPropagatorCache>(
+      native_sharding_propagator_cache_generation.load(
+          std::memory_order_acquire));
+  if (first_use) {
     std::lock_guard<std::mutex> lock(
         native_sharding_propagator_cache_cleanup_mutex);
     const auto this_thread_id = std::this_thread::get_id();
-    all_thread_caches[this_thread_id] =
-        &native_sharding_propagator_cache_DO_NOT_USE;
+    all_thread_caches[this_thread_id] = &tls_cache;
     py::dict thread_dict =
         py::reinterpret_borrow<py::dict>(PyThreadState_GetDict());
     // We need to clean up before Python detaches from the thread if
@@ -1305,27 +1334,25 @@ get_thread_local_native_sharding_propagator_cache() {
       thread_dict["__DTensor_fastpath_thread_cache_cleanup"] =
           py::capsule(new std::thread::id(this_thread_id), [](void* p) {
             auto* ptid = reinterpret_cast<std::thread::id*>(p);
-            std::optional<NativeShardingPropagatorCache>* popt_cache = nullptr;
+            NativeShardingPropagatorCachePtr cache;
             {
               std::lock_guard<std::mutex> inner_lock(
                   native_sharding_propagator_cache_cleanup_mutex);
               auto it = all_thread_caches.find(*ptid);
               if (it != all_thread_caches.end()) {
-                popt_cache = it->second;
+                cache = std::move(*it->second);
                 all_thread_caches.erase(it);
               }
             }
-            if (popt_cache != nullptr) {
-              // Destroy cached py::object values outside the cleanup mutex
-              // since pybind/Python deallocators can re-enter Python and
-              // temporarily drop the GIL.
-              popt_cache->reset();
-            }
+            // Destroy cached py::object values outside the cleanup mutex
+            // since pybind/Python deallocators can re-enter Python and
+            // temporarily drop the GIL.
+            cache.reset();
             delete ptid;
           });
     }
   }
-  return native_sharding_propagator_cache_DO_NOT_USE.value();
+  return tls_cache;
 }
 
 // We need to clean up all thread_locals if our module is getting
@@ -1333,8 +1360,8 @@ get_thread_local_native_sharding_propagator_cache() {
 void cleanup_thread_local_native_sharding_propagator_caches() {
   std::lock_guard<std::mutex> lock(
       native_sharding_propagator_cache_cleanup_mutex);
-  for (auto& [_, popt_cache] : all_thread_caches) {
-    popt_cache->reset();
+  for (auto& [_, pcache] : all_thread_caches) {
+    pcache->reset();
   }
   all_thread_caches.clear();
 }
@@ -1505,6 +1532,23 @@ static bool sets_intersect(
   return false;
 }
 
+static bool has_custom_sharding_rule(
+    py::handle op_dispatcher,
+    py::handle py_op) {
+  const auto custom_strategy_funcs =
+      op_dispatcher.attr(dtensor_interned_strings.sharding_propagator)
+          .attr(dtensor_interned_strings.op_custom_strategy_funcs);
+  TORCH_CHECK(
+      PyDict_Check(custom_strategy_funcs.ptr()),
+      "op_custom_strategy_funcs must be a dict!");
+  PyObject* rule =
+      PyDict_GetItemWithError(custom_strategy_funcs.ptr(), py_op.ptr());
+  if (!rule && PyErr_Occurred()) {
+    throw py::error_already_set();
+  }
+  return rule != nullptr;
+}
+
 py::object dispatchDTensorOp(
     const c10::OperatorHandle& op,
     py::handle py_op,
@@ -1521,18 +1565,30 @@ py::object dispatchDTensorOp(
         "_custom_op_handlers must be a dict!");
     PyObject* custom_op_handler =
         PyDict_GetItemWithError(custom_op_handlers.ptr(), py_op.ptr());
+    // A register_sharding rule for the op takes precedence over the built-in
+    // handler, which may not honor the rule's input placements; route the op
+    // through normal sharding propagation instead.
+    if (custom_op_handler && has_custom_sharding_rule(op_dispatcher, py_op)) {
+      custom_op_handler = nullptr;
+    }
     if (custom_op_handler) {
       auto result = checked_vectorcall(
           custom_op_handler, py_op.ptr(), args.ptr(), kwargs.ptr());
-      stack->clear();
-      return result;
+      if (result.ptr() != Py_NotImplemented) {
+        stack->clear();
+        return result;
+      }
+      // The handler declined this call: dispatch it as if it had no handler.
     } else if (PyErr_Occurred()) {
       throw py::error_already_set();
     }
   }
 
   torch::jit::Stack saved_args = *stack;
-  NativeShardingPropagatorCache* native_sharding_propagator_cache = nullptr;
+  // Owning reference: the Python callback below may invalidate the cache
+  // (e.g. register_sharding called from a sharding rule), which swaps the
+  // thread-local cache; this keeps the one we looked up in alive.
+  NativeShardingPropagatorCachePtr native_sharding_propagator_cache;
   // In the original Python implementation of DTensor dispatch, the creation
   // of OpInfo (which includes the OpSchema computed here) never fails. However,
   // C++ support for all the features of OpSchema are not supported; in this
@@ -1547,7 +1603,7 @@ py::object dispatchDTensorOp(
   auto opt_native_op_schema = create_native_op_schema(op, py_op, stack);
   if (opt_native_op_schema.has_value()) {
     native_sharding_propagator_cache =
-        &get_thread_local_native_sharding_propagator_cache();
+        get_thread_local_native_sharding_propagator_cache();
     cached_sharding =
         native_sharding_propagator_cache->find(opt_native_op_schema->first);
   }
@@ -1580,7 +1636,10 @@ py::object dispatchDTensorOp(
       return sharding;
     }
     cached_sharding = sharding;
-    if (opt_native_op_schema.has_value()) {
+    // Skip the insert if the cache was invalidated during the callback: the
+    // result may have been computed under the old rules.
+    if (opt_native_op_schema.has_value() &&
+        !native_sharding_propagator_cache->is_stale()) {
       native_sharding_propagator_cache->insert(
           std::move(opt_native_op_schema->first), std::move(sharding));
     }
@@ -1867,40 +1926,71 @@ static bool DTensor_OpSchema_recompute_comparison_key_impl(
   for (const auto idx : c10::irange(args_to_hash.size())) {
     args_to_hash_tup[idx] = std::move(args_to_hash[idx]);
   }
-  PyObject* comparison_key = nullptr;
-  if (native_info.static_kwargkey && !native_info.static_kwargkey.is_none()) {
-    py::list static_kwargkey =
-        py::reinterpret_borrow<py::list>(native_info.static_kwargkey);
-    auto raw_kwargs_schema =
-        self_handle.attr(dtensor_interned_strings.kwargs_schema);
-    if (!PyDict_Check(raw_kwargs_schema.ptr())) {
-      PyErr_SetString(PyExc_TypeError, "self.kwargs_schema must be a dict!");
+  // Tensor kwargs (e.g. an out= buffer) always belong in the key: their specs
+  // affect sharding propagation just like tensor args do. Other kwargs belong
+  // only if named in static_kwargkey. Keep in sync with
+  // create_native_op_schema. Preserve kwargs_schema order in the key.
+  const bool has_static_kwargkey =
+      native_info.static_kwargkey && !native_info.static_kwargkey.is_none();
+  const py::object raw_kwargs_schema =
+      self_handle.attr(dtensor_interned_strings.kwargs_schema);
+  const bool kwargs_schema_is_dict = PyDict_Check(raw_kwargs_schema.ptr());
+  if (has_static_kwargkey && !kwargs_schema_is_dict) {
+    PyErr_SetString(PyExc_TypeError, "self.kwargs_schema must be a dict!");
+    return false;
+  }
+  const bool has_static_entries = has_static_kwargkey &&
+      PyList_GET_SIZE(native_info.static_kwargkey.ptr()) != 0;
+  py::tuple kwargs_to_hash_tup;
+  if (kwargs_schema_is_dict &&
+      (has_static_entries || PyDict_GET_SIZE(raw_kwargs_schema.ptr()) != 0)) {
+    py::list kwargs_entries;
+    // Snapshot the dict: membership and isinstance checks can invoke Python.
+    const auto kwargs_schema =
+        py::reinterpret_steal<py::dict>(PyDict_Copy(raw_kwargs_schema.ptr()));
+    if (!kwargs_schema) {
       return false;
     }
-    py::tuple kwargs_to_hash(static_kwargkey.size());
-    int idx = 0;
-    auto kwargs_schema = py::reinterpret_borrow<py::dict>(raw_kwargs_schema);
-    for (const auto& k : static_kwargkey) {
-      PyObject* item = PyDict_GetItemWithError(kwargs_schema.ptr(), k.ptr());
-      if (item) {
-        kwargs_to_hash[idx++] = py::reinterpret_borrow<py::object>(item);
-      } else if (PyErr_Occurred()) {
-        return false;
-      } else {
-        kwargs_to_hash[idx++] = py::none();
+    for (const auto& item : kwargs_schema) {
+      const auto name = py::reinterpret_borrow<py::object>(item.first);
+      const auto value = py::reinterpret_borrow<py::object>(item.second);
+      int is_static = 0;
+      if (has_static_kwargkey) {
+        is_static =
+            PySequence_Contains(native_info.static_kwargkey.ptr(), name.ptr());
+        if (is_static < 0) {
+          return false;
+        }
+      }
+      // Lists are not tensor kwargs: DTensor dispatch does not support Tensor[]
+      // kwargs, and create_native_op_schema does not hash them either.
+      const bool is_list = PyList_Check(value.ptr());
+      if (is_static ||
+          (!is_list && arg_type_tensor_or_tensor_list_like(value))) {
+        kwargs_entries.append(py::make_tuple(
+            name, is_list ? py::object(py::tuple(value)) : value));
       }
     }
-    comparison_key = PyTuple_Pack(
-        3,
-        self_handle.attr(dtensor_interned_strings.op).ptr(),
-        args_to_hash_tup.ptr(),
-        kwargs_to_hash.ptr());
-  } else {
-    comparison_key = PyTuple_Pack(
-        2,
-        self_handle.attr(dtensor_interned_strings.op).ptr(),
-        args_to_hash_tup.ptr());
+    // A static kwarg that was not passed hashes as None.
+    if (has_static_kwargkey) {
+      for (const auto& name :
+           py::reinterpret_borrow<py::list>(native_info.static_kwargkey)) {
+        const int is_passed = PyDict_Contains(kwargs_schema.ptr(), name.ptr());
+        if (is_passed < 0) {
+          return false;
+        }
+        if (!is_passed) {
+          kwargs_entries.append(py::make_tuple(name, py::none()));
+        }
+      }
+    }
+    kwargs_to_hash_tup = py::tuple(kwargs_entries);
   }
+  PyObject* comparison_key = PyTuple_Pack(
+      3,
+      self_handle.attr(dtensor_interned_strings.op).ptr(),
+      args_to_hash_tup.ptr(),
+      kwargs_to_hash_tup.ptr());
   if (!comparison_key) {
     return false;
   }
@@ -2487,7 +2577,7 @@ create_native_op_schema(
     idx++;
   }
 
-  // Check kwargs for device_mesh even if not used for cache key
+  // Check kwargs for device_mesh: DTensor kwargs may be the only DTensors
   if (compute_mesh.is_none()) {
     for (auto argument_it = args_kwargs.kwargs_begin();
          argument_it != args_kwargs.kwargs_end();
@@ -2503,25 +2593,36 @@ create_native_op_schema(
     }
   }
 
-  if (native_info.static_kwargkey && !native_info.static_kwargkey.is_none()) {
-    // Only kwargs named in static_kwargkey affect sharding propagation and
-    // belong in the cache key. The Python comparison key
-    // (DTensor_OpSchema_recompute_comparison_key_impl) already filters this
-    // way; the C++ fast path must match. Without this filter, step-varying
-    // scalar kwargs (e.g. the `value` arg of addcdiv_ used by AdamW bias
-    // corrections) cause unbounded cache growth.
-    py::list static_kwargkey =
-        py::reinterpret_borrow<py::list>(native_info.static_kwargkey);
+  // Tensor kwargs (e.g. an out= buffer) always belong in the cache key: their
+  // specs affect sharding propagation just like tensor args do. Other kwargs
+  // belong only if named in static_kwargkey. The Python comparison key
+  // (DTensor_OpSchema_recompute_comparison_key_impl) filters this way; the C++
+  // fast path must match. Without this filter, step-varying scalar kwargs
+  // (e.g. the `value` arg of addcdiv_ used by AdamW bias corrections) cause
+  // unbounded cache growth.
+  const bool has_static_kwargkey =
+      native_info.static_kwargkey && !native_info.static_kwargkey.is_none();
+  if (has_static_kwargkey ||
+      args_kwargs.kwargs_begin() != args_kwargs.kwargs_end()) {
     c10::SmallVector<std::string, 2> static_kwarg_names;
-    static_kwarg_names.reserve(static_kwargkey.size());
-    for (const auto& key : static_kwargkey) {
-      static_kwarg_names.push_back(py::cast<std::string>(key));
+    if (has_static_kwargkey) {
+      py::list static_kwargkey =
+          py::reinterpret_borrow<py::list>(native_info.static_kwargkey);
+      static_kwarg_names.reserve(static_kwargkey.size());
+      for (const auto& key : static_kwargkey) {
+        static_kwarg_names.push_back(py::cast<std::string>(key));
+      }
     }
 
     // Separator to disambiguate kwargs from args in comparison and hashing.
+    // Ops with a static_kwargkey always have it, the others get it before
+    // their first hashed kwarg.
     static constexpr int64_t kwargs_separator = 0x0011223344556677LL;
-    comparison_key.emplace_back(static_cast<int64_t>(kwargs_separator));
-    comparison_key_hash = hash_combine(comparison_key_hash, kwargs_separator);
+    const size_t positional_key_size = comparison_key.size();
+    if (has_static_kwargkey) {
+      comparison_key.emplace_back(static_cast<int64_t>(kwargs_separator));
+      comparison_key_hash = hash_combine(comparison_key_hash, kwargs_separator);
+    }
 
     for (auto argument_it = args_kwargs.kwargs_begin();
          argument_it != args_kwargs.kwargs_end();
@@ -2539,6 +2640,12 @@ create_native_op_schema(
                 kwarg_name) == static_kwarg_names.end()) {
           continue;
         }
+      }
+
+      if (comparison_key.size() == positional_key_size) {
+        comparison_key.emplace_back(static_cast<int64_t>(kwargs_separator));
+        comparison_key_hash =
+            hash_combine(comparison_key_hash, kwargs_separator);
       }
 
       // Rather than hash/compare the string key, we can just use the
@@ -2617,10 +2724,10 @@ static PyObject* get_DTensor_sharding_propagator_cache_stats(
     PyObject* self,
     PyObject* noargs) {
   HANDLE_TH_ERRORS
-  auto& cache = get_thread_local_native_sharding_propagator_cache();
+  const auto& cache = get_thread_local_native_sharding_propagator_cache();
   py::tuple result(2);
-  result[0] = cache.hits();
-  result[1] = cache.misses();
+  result[0] = cache->hits();
+  result[1] = cache->misses();
   return result.release().ptr();
   END_HANDLE_TH_ERRORS
 }
@@ -2628,7 +2735,11 @@ static PyObject* get_DTensor_sharding_propagator_cache_stats(
 static PyObject* clear_DTensor_sharding_propagator_cache(
     PyObject* self,
     PyObject* noargs) {
-  native_sharding_propagator_cache_DO_NOT_USE.reset();
+  // Bump the generation instead of destroying this thread's cache: a dispatch
+  // frame may still be using it, and other threads' caches must be
+  // invalidated too. Each thread swaps in a fresh cache on its next lookup.
+  native_sharding_propagator_cache_generation.fetch_add(
+      1, std::memory_order_acq_rel);
   Py_RETURN_NONE;
 }
 

@@ -1222,6 +1222,7 @@ class TestMeta(_TestMetaBase):
         xfail('_foreach_lgamma', dtypes=complex_types()),
         xfail('_foreach_add'),
         xfail('_foreach_sub'),
+        xfail('_foreach_clamp', dtypes=complex_types()),
         xfail('_foreach_clamp_min', dtypes=complex_types_and(b8)),
         xfail('_foreach_clamp_max', dtypes=complex_types_and(b8)),
         xfail('_foreach_minimum', dtypes=complex_types_and(b8)),
@@ -1324,6 +1325,7 @@ class TestMeta(_TestMetaBase):
         xfail('_foreach_sub'),
         xfail('_foreach_mul', dtypes=(b8,)),
         xfail('_foreach_div', dtypes=integral_types_and(b8)),
+        xfail('_foreach_clamp', dtypes=complex_types_and(b8)),
         xfail('_foreach_clamp_min', dtypes=complex_types_and(b8)),
         xfail('_foreach_clamp_max', dtypes=complex_types_and(b8)),
         xfail('_foreach_minimum', dtypes=complex_types_and(b8)),
@@ -1372,6 +1374,7 @@ class TestMeta(_TestMetaBase):
         xfail('_foreach_sign', dtypes=complex_types()),
         xfail('_foreach_lgamma', dtypes=complex_types()),
         xfail('_foreach_sub'),
+        xfail('_foreach_clamp', dtypes=complex_types()),
         xfail('_foreach_clamp_min', dtypes=complex_types_and(b8)),
         xfail('_foreach_clamp_max', dtypes=complex_types_and(b8)),
         xfail('_foreach_minimum', dtypes=complex_types_and(b8)),
@@ -1427,6 +1430,7 @@ class TestMeta(_TestMetaBase):
         xfail('_foreach_sub'),
         xfail('_foreach_mul', dtypes=(b8,)),
         xfail('_foreach_div', dtypes=integral_types_and(b8)),
+        xfail('_foreach_clamp', dtypes=complex_types_and(b8)),
         xfail('_foreach_clamp_min', dtypes=complex_types_and(b8)),
         xfail('_foreach_clamp_max', dtypes=complex_types_and(b8)),
         xfail('_foreach_minimum', dtypes=complex_types_and(b8)),
@@ -1460,6 +1464,7 @@ class TestMeta(_TestMetaBase):
         xfail('_foreach_sign', dtypes=complex_types()),
         xfail('_foreach_lgamma', dtypes=complex_types()),
         xfail('_foreach_sub'),
+        xfail('_foreach_clamp', dtypes=complex_types()),
         xfail('_foreach_clamp_min', dtypes=complex_types_and(b8)),
         xfail('_foreach_clamp_max', dtypes=complex_types_and(b8)),
         xfail('_foreach_minimum', dtypes=complex_types_and(b8)),
@@ -1517,6 +1522,7 @@ class TestMeta(_TestMetaBase):
         xfail('_foreach_sub'),
         xfail('_foreach_mul', dtypes=(b8,)),
         xfail('_foreach_div', dtypes=integral_types_and(b8)),
+        xfail('_foreach_clamp', dtypes=complex_types_and(b8)),
         xfail('_foreach_clamp_min', dtypes=complex_types_and(b8)),
         xfail('_foreach_clamp_max', dtypes=complex_types_and(b8)),
         xfail('_foreach_minimum', dtypes=complex_types_and(b8)),
@@ -1607,7 +1613,7 @@ class TestMetaCudaRef(_TestMetaBase):
         xfail('view_as_complex'),
         skip('sparse.sampled_addmm'),
         xfail('nn.functional.binary_cross_entropy'),
-        xfail('narrow_copy'),
+        xfail('narrow_copy', device_type='cuda'),
         xfail('view_copy'),
         xfail('view'),
         xfail('view_as'),
@@ -1617,6 +1623,7 @@ class TestMetaCudaRef(_TestMetaBase):
         xfail('kron'),
         xfail('nn.functional.channel_shuffle'),
         xfail('_foreach_sub'),
+        xfail('_foreach_clamp', dtypes=complex_types()),
         xfail('_foreach_clamp_min', dtypes=complex_types_and(b8)),
         xfail('_foreach_clamp_max', dtypes=complex_types_and(b8)),
         xfail('_foreach_minimum', dtypes=complex_types_and(b8)),
@@ -1640,6 +1647,7 @@ class TestMetaCudaRef(_TestMetaBase):
         xfail('_foreach_sub'),
         xfail('_foreach_mul', dtypes=(b8,)),
         xfail('_foreach_div', dtypes=integral_types_and(b8)),
+        xfail('_foreach_clamp', dtypes=complex_types_and(b8)),
         xfail('_foreach_clamp_min', dtypes=complex_types_and(b8)),
         xfail('_foreach_clamp_max', dtypes=complex_types_and(b8)),
         xfail('_foreach_minimum', dtypes=complex_types_and(b8)),
@@ -3037,6 +3045,51 @@ class TestMetaKernelRegistrations(TestCase):
         expected_bias_shape = torch.Size([4 * hidden_size])
         self.assertEqual(diff_b1.shape, expected_bias_shape)
         self.assertEqual(diff_b2.shape, expected_bias_shape)
+
+    @skipIfTorchDynamo("tests raw meta kernel, not dynamo")
+    def test_bucketize_scalar_out(self):
+        # aten.bucketize.Scalar_out used to fail under FakeTensorMode: the
+        # meta kernel did not accept the ``out`` kwarg (see #206167).
+        from torch._subclasses.fake_tensor import FakeTensorMode
+
+        with FakeTensorMode():
+            boundaries = torch.tensor([0.0, 1.0])
+            out = torch.empty((), dtype=torch.int64)
+            result = torch.ops.aten.bucketize.Scalar_out(0.5, boundaries, out=out)
+            self.assertIs(result, out)
+            self.assertEqual(result.shape, torch.Size([]))
+            self.assertEqual(result.dtype, torch.int64)
+
+            # out_int32=True produces an int32 result, so an int32 out is the
+            # only dtype eager accepts for it.
+            out32 = torch.empty((), dtype=torch.int32)
+            result32 = torch.ops.aten.bucketize.Scalar_out(
+                0.5, boundaries, out=out32, out_int32=True
+            )
+            self.assertIs(result32, out32)
+            self.assertEqual(result32.dtype, torch.int32)
+
+            # Eager validates the out dtype exactly, so the meta kernel must
+            # reject a mismatched buffer instead of casting into it.
+            for dtype, out_int32 in ((torch.int32, False), (torch.int64, True)):
+                bad_out = torch.empty((), dtype=dtype)
+                with self.assertRaisesRegex(
+                    RuntimeError, "Expected out tensor to have dtype"
+                ):
+                    torch.ops.aten.bucketize.Scalar_out(
+                        0.5, boundaries, out=bad_out, out_int32=out_int32
+                    )
+
+            # Reusing a zero-element buffer: out_wrapper resizes it to the
+            # result shape before validating the dtype (see _maybe_resize_out
+            # in torch/_prims_common/wrappers.py), copies into it, and returns
+            # that same buffer.
+            reused = torch.empty(0, dtype=torch.int64)
+            result_reused = torch.ops.aten.bucketize.Scalar_out(
+                0.5, boundaries, out=reused
+            )
+            self.assertIs(result_reused, reused)
+            self.assertEqual(result_reused.shape, torch.Size([]))
 
 
 instantiate_device_type_tests(TestMeta, globals(), allow_xpu=True)
