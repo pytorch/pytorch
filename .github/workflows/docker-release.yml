@@ -211,7 +211,8 @@ jobs:
           username: ${{ env.DOCKER_ORG }}
           password: ${{ secrets.HF_TOKEN }}
       - name: Mirror nightly image to Hugging Face (experimental)
-        # Registry-side copy, no docker daemon needed.
+        # Pushes the nightly image to cr.hf.co with uncompressed layers (Xet dedup).
+        # No docker daemon needed.
         if: ${{ env.WITH_PUSH == 'true' && env.DOCKER_CHANNEL == 'nightly' }}
         continue-on-error: true
         env:
@@ -219,13 +220,20 @@ jobs:
         run: |
           set -eo pipefail
           image_path="${IMAGE_REF#*/}"
+
           # Pushes don't create the repo. This fails harmlessly if it already exists.
           curl -sf -X POST "https://huggingface.co/api/containers/${image_path%:*}" \
             -H "Authorization: Bearer ${HF_TOKEN}" -H "Content-Type: application/json" \
             -d '{"private": false}' >/dev/null || true
-          docker buildx imagetools create \
-            -t "${HF_REGISTRY}/${image_path}" \
-            "${IMAGE_REF}"
+
+          # Push the image built above (from ghcr) to cr.hf.co with uncompressed layers, so Xet can deduplicate them
+          mkdir -p hf-mirror
+          echo "FROM ${IMAGE_REF}" > hf-mirror/Dockerfile
+          docker buildx build hf-mirror \
+            --builder remote-buildkit \
+            --platform "${BUILD_PLATFORMS}" \
+            --provenance=false \
+            --output "type=image,name=${HF_REGISTRY}/${image_path},push=true,compression=uncompressed,force-compression=true"
 
   validate:
     needs: [generate-matrix, build]

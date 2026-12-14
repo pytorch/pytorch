@@ -1,9 +1,9 @@
 # Copyright (c) Meta Platforms, Inc. and affiliates
-import math
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 
 import torch
 from torch._ops import OpOverload
+from torch._prims_common import is_integer_dtype
 from torch.distributed.tensor._dtensor_spec import TensorMeta
 from torch.distributed.tensor._op_schema import ArgsType, KwargsType, RuntimeSchemaInfo
 from torch.distributed.tensor._ops.single_dim_strategy import (
@@ -18,26 +18,13 @@ aten = torch.ops.aten
 prims = torch.ops.prims
 
 
-# Partial rules for a pointwise op: a fixed list, or a callable that picks them
-# from the op's args_schema (e.g. by the value of a Python scalar arg). Contract
-# for a callable: every value it reads from args_schema must be part of the
-# sharding cache key (see static_argnum in _register_single_dim_pointwise),
-# otherwise a cached strategy computed for one value is reused for another.
-# List ops (foreach / fused) do not key on their scalars, so they cannot use a
-# callable.
-_PartialExtraRules = list[list[Placement]] | Callable[[ArgsType], list[list[Placement]]]
-
-
 def _common_pointwise_single_dim_strategy(
-    partial_extra_rules: _PartialExtraRules | None = None,
+    partial_extra_rules: Sequence[Sequence[Placement | _ShardingPlaceholder]]
+    | None = None,
 ) -> Callable[
     [OpOverload, ArgsType, KwargsType], list[list[Placement | _ShardingPlaceholder]]
 ]:
     """Factory for single-dim strategies that add partial placement rules.
-
-    ``partial_extra_rules`` may be a callable of ``args_schema`` (see
-    ``_PartialExtraRules``); every value it reads must be in the sharding cache
-    key.
 
     Returns strategies shaped [output, *args] only.  Tensor kwarg placements
     (e.g. ``out``, ``lr``) are appended by the wrapper in
@@ -76,22 +63,17 @@ def _common_pointwise_single_dim_strategy(
                 else:
                     shard_placements.append(Replicate())
             placements.append(shard_placements)
-        rules = (
-            partial_extra_rules(args_schema)
-            if callable(partial_extra_rules)
-            else partial_extra_rules
-        )
-        if rules:
+        if partial_extra_rules:
             n_tensors = len(tensor_arg_metas)
             expected_len = num_outputs + n_tensors
-            for rule in rules:
+            for rule in partial_extra_rules:
                 # Filter rather than assert: some ops (e.g. mul.Tensor) mix
                 # unary rules (len 2, for scalar promotion) and binary rules
                 # (len 3, for tensor-tensor), so mismatched lengths are expected.
                 # see _MUL_RULES to see how _UNARY_LINEAR_RULES handles the
                 # scalar promotion case
                 if len(rule) == expected_len:
-                    placements.append([*rule])
+                    placements.append(list(rule))
         return placements
 
     return strategy
@@ -113,26 +95,43 @@ _FUSED_OP_SCALAR_IDX = 5
 # when partial_extra_rules is not None, to avoid double-registration from tag discovery.
 _specially_registered_ops: set[OpOverload] = set()
 
+# Linear ops whose Partial("avg") rules hold only when the operands placed at
+# Partial("avg") are floating (or complex); populated below. An integer
+# Partial("avg") reduces as a wrapped sum followed by a truncating division,
+# which commutes with neither wraparound nor truncation. E.g. uint8 P(avg)
+# with locals [0], [1] is 0, but negating first gives locals [0], [255], which
+# average to 127; int32 P(avg) [0], [1] times 2 gives avg([0, 2]) = 1 instead
+# of 0 * 2 = 0. A floating P(avg) combined with an integer Replicate operand
+# is unaffected (the op computes in floating point). The per-element overloads
+# of the foreach ops must be in the set too: strategy_fn receives those.
+_avg_needs_floating_ops: set[OpOverload] = set()
+
+
+def _is_exact_avg_dtype(dtype: torch.dtype) -> bool:
+    return dtype.is_floating_point or dtype.is_complex
+
+
+def _is_max_min_commutes_with_cast(
+    src_dtype: torch.dtype, dst_dtype: torch.dtype
+) -> bool:
+    """Check whether casting commutes with max/min reduction.
+    cast(max(a, b)) == max(cast(a), cast(b))
+    """
+    if src_dtype == dst_dtype:
+        return True
+    if not (is_integer_dtype(src_dtype) and is_integer_dtype(dst_dtype)):
+        return False
+    src, dst = torch.iinfo(src_dtype), torch.iinfo(dst_dtype)
+    return dst.min <= src.min and src.max <= dst.max
+
 
 def _register_single_dim_pointwise(
     op: OpOverload,
-    partial_extra_rules: _PartialExtraRules | None = None,
+    partial_extra_rules: list[list[Placement]] | None = None,
     static_argnum: int = 0,
 ) -> None:
-    """Register a pointwise single-dim strategy for op.
-
-    static_argnum: non-tensor args from this index on are part of the sharding
-    cache key (ignored for list ops, which key on none of their scalars). A
-    callable partial_extra_rules may only read args in the key, so it is
-    rejected for list ops.
-    """
     if partial_extra_rules is not None:
         _specially_registered_ops.add(op)
-    if callable(partial_extra_rules) and _is_list_op(op):
-        raise AssertionError(
-            f"{op}: callable partial_extra_rules read the op's scalar args, but "
-            "list ops do not key the sharding cache on them"
-        )
     inner_fn = _common_pointwise_single_dim_strategy(
         partial_extra_rules=partial_extra_rules
     )
@@ -147,6 +146,40 @@ def _register_single_dim_pointwise(
         _fn: Callable = inner_fn,
     ) -> list[list[Placement | _ShardingPlaceholder]]:
         strategies = _fn(op, args, kwargs)
+        if op in _avg_needs_floating_ops:
+            # Strategies are [*outputs, *tensor args]; drop those that place a
+            # non-floating tensor arg at Partial("avg").
+            tensor_args = [a for a in args if isinstance(a, TensorMeta)]
+            num_outputs = len(strategies[0]) - len(tensor_args) if strategies else 0
+            strategies = [
+                s
+                for s in strategies
+                if not any(
+                    p == Partial("avg") and not _is_exact_avg_dtype(m.dtype)
+                    for p, m in zip(s[num_outputs:], tensor_args)
+                )
+            ]
+        dst = (
+            args[0]
+            if op in (aten.copy_.default, prims.copy_to.default)
+            else kwargs.get("out")
+        )
+        if isinstance(dst, TensorMeta):
+            metas = [arg for arg in args if isinstance(arg, TensorMeta)]
+            for i, row in enumerate(strategies):
+                out = row[0]
+                if not isinstance(out, Partial) or out.reduce_op not in ("max", "min"):
+                    continue
+
+                # Reduce before cast that does not commute with max / min.
+                row = row.copy()
+                for j, meta in enumerate(metas, start=1):
+                    p = row[j]
+                    if isinstance(p, Partial) and not _is_max_min_commutes_with_cast(
+                        meta.dtype, dst.dtype
+                    ):
+                        row[j] = Replicate()
+                strategies[i] = row
         kw_names = [k for k, v in kwargs.items() if isinstance(v, TensorMeta)]
         if not kw_names:
             return strategies
@@ -168,7 +201,6 @@ def _register_single_dim_pointwise(
         op,
         schema_info=schema_info,
         allow_uneven_sharding=True,
-        allow_uneven_peer_layouts=True,
         allow_unbacked_sharding=True,
         different_mesh_args=different_mesh_args,
     )(strategy_fn)
@@ -247,27 +279,10 @@ _MUL_RULES: list[list[Placement]] = [
     [Partial("avg"), Replicate(), Partial("avg")],
 ]
 
-
-# (a + b) / d = a/d + b/d. With IEEE special values this fails for d = 0
-# ((2 + -1) / 0 = inf, but 2/0 + -1/0 = inf - inf = nan); a Replicate tensor
-# divisor's values are not known during propagation, and this is accepted as a
-# known gap (inf vs nan for a zero divisor), so the partial passes through.
 _DIV_RULES: list[list[Placement]] = [
     [Partial("sum"), Partial("sum"), Replicate()],
     [Partial("avg"), Partial("avg"), Replicate()],
 ]
-
-
-def _div_scalar_partial_rules(args_schema: ArgsType) -> list[list[Placement]]:
-    # The scalar divisor is known (and in the cache key) for div.Scalar, so a
-    # zero divisor reduces the partial first instead of giving nan. Only for
-    # the out-of-place op: in-place div_.Scalar cannot change self's placement,
-    # so it keeps the static rules (the same accepted gap as div_.Tensor).
-    divisor = args_schema[1]
-    if isinstance(divisor, (bool, int, float, complex)) and divisor != 0:
-        return _UNARY_LINEAR_RULES
-    return []
-
 
 for op in binary_mul_ops:
     _register_single_dim_pointwise(op, _UNARY_LINEAR_RULES + _MUL_RULES)
@@ -291,15 +306,8 @@ scalar_linear_ops = [
     aten._foreach_mul_.ScalarList,
 ]
 
-# div.Scalar keys the sharding cache on its scalar, so it can drop the partial
-# rules for a zero divisor. div_.Scalar is in-place, so reducing first is not
-# possible and it keeps them, as do the foreach ops, which do not key on their
-# scalars (optimizers pass new ones every step, which would grow the cache).
 for op in scalar_linear_ops:
-    rules: _PartialExtraRules = (
-        _div_scalar_partial_rules if op == aten.div.Scalar else _UNARY_LINEAR_RULES
-    )
-    _register_single_dim_pointwise(op, rules, static_argnum=1)
+    _register_single_dim_pointwise(op, _UNARY_LINEAR_RULES, static_argnum=1)
 
 
 # Non-decreasing unary ops: f(max(a,b)) = max(f(a),f(b)).
@@ -368,12 +376,11 @@ non_decreasing_unary_ops = [
     aten.trunc.out,
     # hardshrink: x if |x|>lambd else 0. Non-decreasing on entire domain.
     aten.hardshrink.default,
-    # threshold(x, t, v): x if x > t else v. Non-decreasing for v <= t (the
-    # common case, including the default v=0, t=0).
-    aten.threshold.default,
     # foreach variants
     aten._foreach_exp.default,
     aten._foreach_exp_.default,
+    aten._foreach_clamp.default,
+    aten._foreach_clamp_.default,
     aten._foreach_clamp_max_.Scalar,
     aten._foreach_clamp_min_.Scalar,
 ]
@@ -385,6 +392,57 @@ _NON_DECREASING_RULES: list[list[Placement]] = [
 
 for op in non_decreasing_unary_ops:
     _register_single_dim_pointwise(op, _NON_DECREASING_RULES)
+
+
+def _register_threshold() -> None:
+    # threshold(x, t, v): x if x > t else v. Non-decreasing only when v <= t.
+    # When v > t, the operation is not monotone, so Partial(max) and Partial(min)
+    # must not be propagated.
+    _specially_registered_ops.add(aten.threshold.default)
+    inner_default = _common_pointwise_single_dim_strategy(partial_extra_rules=None)
+    inner_non_dec = _common_pointwise_single_dim_strategy(
+        partial_extra_rules=_NON_DECREASING_RULES
+    )
+
+    def threshold_strategy_fn(
+        op: OpOverload,
+        args: ArgsType,
+        kwargs: KwargsType,
+    ) -> list[list[Placement | _ShardingPlaceholder]]:
+        from torch.fx.experimental.symbolic_shapes import guard_or_false
+
+        input_meta = args[0]
+        if not isinstance(input_meta, TensorMeta):
+            raise AssertionError(f"Expected TensorMeta, got {type(input_meta)}")
+        threshold = args[1]
+        value = args[2]
+        if not isinstance(
+            threshold, (int, float, torch.SymInt, torch.SymFloat)
+        ) or not isinstance(value, (int, float, torch.SymInt, torch.SymFloat)):
+            return inner_default(op, args, kwargs)
+
+        dtype = input_meta.dtype
+        # Unsigned dtypes wrap negative scalars in C++ kernels (e.g. -1 -> 255 for uint8),
+        # which can invert value <= threshold; fall back to non-monotone when negative.
+        if (
+            not dtype.is_floating_point
+            and not dtype.is_signed
+            and (guard_or_false(value < 0) or guard_or_false(threshold < 0))
+        ):
+            return inner_default(op, args, kwargs)
+
+        fn = inner_non_dec if guard_or_false(value <= threshold) else inner_default
+        return fn(op, args, kwargs)
+
+    register_single_dim_strategy(
+        aten.threshold.default,
+        schema_info=RuntimeSchemaInfo(static_argnum=1),
+        allow_uneven_sharding=True,
+        allow_unbacked_sharding=True,
+    )(threshold_strategy_fn)
+
+
+_register_threshold()
 
 # Non-increasing unary ops: f(max(a,b)) = min(f(a),f(b)).
 # Note: acos excluded due to domain constraints [-1,1] causing validation failures
@@ -435,40 +493,24 @@ _NEG_RULES: list[list[Placement]] = _UNARY_LINEAR_RULES + _NON_INCREASING_RULES
 for op in neg_ops:
     _register_single_dim_pointwise(op, _NEG_RULES)
 
-
-# xlog1py(x, y) = x * log1p(y) (and 0 where x == 0) is linear in x for a fixed
-# y with a finite log1p(y): (a+b)*log1p(y) = a*log1p(y) + b*log1p(y). Like div,
-# a Replicate tensor y passes the partial through; y = -1 (log1p = -inf),
-# y < -1 or y = +inf (log1p = nan / inf) can turn mixed-sign terms into nan, a
-# known gap.
+# xlog1py(x, y) = x * log1p(y). Linear in x with y replicated:
+# (a+b)*log1p(y) = a*log1p(y) + b*log1p(y).
 _XLOG1PY_RULES: list[list[Placement]] = [
     [Partial("sum"), Partial("sum"), Replicate()],
     [Partial("avg"), Partial("avg"), Replicate()],
 ]
 
+for op in [aten.special_xlog1py.default, aten.special_xlog1py.other_scalar]:
+    _register_single_dim_pointwise(op, _XLOG1PY_RULES)
 
-def _xlog1py_scalar_partial_rules(args_schema: ArgsType) -> list[list[Placement]]:
-    # A scalar y is known (and in the cache key), so the partial passes through
-    # only when log1p(y) is finite, i.e. -1 < y < inf. Otherwise, e.g. for
-    # y = -2 and locals [1, -1], the pass-through gives nan + nan instead of
-    # xlog1py(0, -2) = 0.
-    # The kernel rounds y to the compute dtype before log1p, so check the
-    # rounded value: e.g. float32 -0.99999999 and bf16 -0.999 round to -1.
-    x, y = args_schema[0], args_schema[1]
-    if not isinstance(y, (int, float)) or not isinstance(x, TensorMeta):
-        return []
-    compute_dtype = torch.result_type(torch.empty((), dtype=x.dtype), y)
-    if not compute_dtype.is_floating_point:
-        return []
-    y_rounded = torch.tensor(y, dtype=compute_dtype).item()
-    if -1 < y_rounded < math.inf:
-        return _UNARY_LINEAR_RULES
-    return []
-
-
-_register_single_dim_pointwise(aten.special_xlog1py.default, _XLOG1PY_RULES)
-_register_single_dim_pointwise(
-    aten.special_xlog1py.other_scalar, _xlog1py_scalar_partial_rules
+# The linear rules above forward Partial("avg"); see _avg_needs_floating_ops.
+_avg_needs_floating_ops.update(
+    binary_additive_ops
+    + binary_mul_ops
+    + binary_div_ops
+    + scalar_linear_ops
+    + neg_ops
+    + [aten.special_xlog1py.default, aten.special_xlog1py.other_scalar]
 )
 
 
