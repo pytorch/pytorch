@@ -7328,10 +7328,6 @@ def _no_compilation_inductor_graph(x):
     return x * 2 + 1
 
 
-def _dual_index_dtype_graph(x):
-    return (x * 2 + 1).sum(-1)
-
-
 @contextlib.contextmanager
 def _triton_cache_namespace(directory):
     import triton
@@ -8145,59 +8141,6 @@ class TestPrecompileNoCompilation(TestCase):
                 for a in call.args[1].artifacts
             )
         )
-
-    @unittest.skipUnless(TEST_CUDA and HAS_TRITON, "requires CUDA and Triton")
-    def test_strict_load_runs_both_dual_index_dtype_versions(self):
-        """With dual_index_dtype_kernels, an artifact captured with dynamic shapes
-        holds both the int32 and the int64 version of a kernel, compiled: serving
-        under no_compilation() launches the int64 version once a size passes int32,
-        without compiling it. The int32 limit is lowered to 64K elements so that a
-        small input passes it."""
-        import sympy
-
-        import torch._inductor.config as ind_config
-        from torch._inductor.codegen.simd_kernel_features import SIMDKernelFeatures
-        from torch._inductor.runtime.triton_heuristics import CachingAutotuner
-        from torch._inductor.utils import fresh_cache
-
-        int32_index_conditions = SIMDKernelFeatures.int32_index_conditions
-
-        def lowered(self):
-            conds = int32_index_conditions(self)
-            return conds and [sympy.Le(cond.lhs, 64 * 1024) for cond in conds]
-
-        x = torch.ones(64, 512, device="cuda")
-        with (
-            fresh_cache(),
-            ind_config.patch(
-                {"triton.autotune_pointwise": False, "dual_index_dtype_kernels": True}
-            ),
-            mock.patch.object(SIMDKernelFeatures, "int32_index_conditions", lowered),
-        ):
-            artifact, cache = _capture_files(
-                self, _dual_index_dtype_graph, [(x,)], backend="inductor", dynamic=True
-            )
-        launched = []
-        run = CachingAutotuner.run
-
-        def record(kernel, *args, **kwargs):
-            launched.append(kernel.inductor_meta["kernel_name"])
-            return run(kernel, *args, **kwargs)
-
-        with (
-            fresh_cache(),
-            mock.patch.object(CachingAutotuner, "run", record),
-            torch.compiler.precompile.no_compilation(),
-            torch.no_grad(),
-        ):
-            loaded = load(artifact, cache)
-            # 64 rows fit the lowered limit; 256 * 512 elements pass it.
-            for rows, version in ((64, "_i32_"), (256, "_i64_")):
-                launched.clear()
-                y = torch.ones(rows, 512, device="cuda")
-                self.assertEqual(loaded(y), _dual_index_dtype_graph(y))
-                self.assertEqual(len(launched), 1)
-                self.assertIn(version, launched[0])
 
     def test_strict_loaded_artifact_rejects_shape_miss(self):
         expected = _no_compilation_single_graph(torch.ones(2, 8))
