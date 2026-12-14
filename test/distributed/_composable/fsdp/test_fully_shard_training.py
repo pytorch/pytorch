@@ -486,6 +486,7 @@ class _FullyShard1DTrainingCoreBase:
         delay_before_reduce_scatter: bool,
         delay_before_optim: bool,
         unshard_async_op: bool,
+        reduce_buffers_in_current_stream: bool = False,
     ):
         # Only test individual delays or all four delays in eager mode; under
         # compile, test no-delay and all-four delays to avoid recompiling the
@@ -541,6 +542,7 @@ class _FullyShard1DTrainingCoreBase:
         fully_shard_fn(model)
         if unshard_async_op:
             model.set_unshard_in_current_stream(unshard_async_op)
+        model.set_reduce_buffers_in_current_stream(reduce_buffers_in_current_stream)
         optim = torch.optim.Adam(model.parameters(), lr=1e-2)
 
         delay_in_ms = 20
@@ -776,6 +778,32 @@ class TestFullyShard1DTrainingCore(_FullyShard1DTrainingCoreBase, FSDPTestContin
                 "delay_before_reduce_scatter": [False, True],
                 "delay_before_optim": [False, True],
                 "unshard_async_op": [True],
+            },
+            self._test_train_parity_multi_group,
+        )
+
+    @skip_if_lt_x_gpu(2)
+    @unittest.skipIf(
+        not hasattr(torch.get_device_module(device_type), "_sleep"),
+        "Sleep is not supported on this device",
+    )
+    @compiled_fsdp_test(compile_compute_on_module=Transformer)
+    def test_train_parity_multi_group_reduce_buffers_in_current_stream(self):
+        """
+        Tests train parity against DDP when using multiple parameter groups for
+        communication and allocating the reduce buffers on the current stream.
+        """
+        self.run_subtests(
+            {
+                "reshard_after_forward": [True],
+                "test_device_type": [device_type.type],
+                "offload_policy": [OffloadPolicy()],
+                "delay_after_forward": [False, True],
+                "delay_before_all_gather": [False, True],
+                "delay_before_reduce_scatter": [False, True],
+                "delay_before_optim": [False, True],
+                "unshard_async_op": [False],
+                "reduce_buffers_in_current_stream": [True],
             },
             self._test_train_parity_multi_group,
         )
@@ -1846,6 +1874,8 @@ class TestFullyShard1DTrainingCompose(FSDPTestContinuous):
             *,
             prepare_reduce_scatter_inputs: Callable = _default_reduce_scatter_input_fn,
             all_reduce_comm: AllReduce = DefaultAllReduce(),
+            reduce_buffers_in_current_stream: bool = False,
+            grads_maybe_on_current_stream: bool = False,
         ):
             nonlocal reduce_scatter_streams
             reduce_scatter_streams.add(reduce_scatter_stream)
@@ -1866,6 +1896,8 @@ class TestFullyShard1DTrainingCompose(FSDPTestContinuous):
                 force_sum_reduction_for_comms,
                 prepare_reduce_scatter_inputs=prepare_reduce_scatter_inputs,
                 all_reduce_comm=all_reduce_comm,
+                reduce_buffers_in_current_stream=reduce_buffers_in_current_stream,
+                grads_maybe_on_current_stream=grads_maybe_on_current_stream,
             )
 
         with (
@@ -2265,6 +2297,17 @@ class TestFullyShardGradientAccumulation(FSDPTestContinuous):
                 },
                 functools.partial(self._test_train_parity_hsdp, global_mesh),
             )
+            self.run_subtests(
+                {
+                    "reshard_after_forward": [True],
+                    "use_activation_checkpointing": [False],
+                    "mlp_dim": [16, 17],
+                    "sync_gradients_at_last_batch": [True, False],
+                    "offload_policy": [OffloadPolicy()],
+                    "reduce_buffers_in_current_stream": [True],
+                },
+                functools.partial(self._test_train_parity_hsdp, global_mesh),
+            )
 
     def _test_train_parity_hsdp(
         self,
@@ -2273,10 +2316,15 @@ class TestFullyShardGradientAccumulation(FSDPTestContinuous):
         use_activation_checkpointing: bool,
         mlp_dim: int,
         sync_gradients_at_last_batch: bool,
-        offload_policy: CPUOffloadPolicy,
+        offload_policy: OffloadPolicy,
+        reduce_buffers_in_current_stream: bool = False,
     ):
         # pin_memory requires an accelerator, skip on CPU
-        if device_type.type == "cpu" and offload_policy.pin_memory:
+        if (
+            device_type.type == "cpu"
+            and isinstance(offload_policy, CPUOffloadPolicy)
+            and offload_policy.pin_memory
+        ):
             return
         torch.manual_seed(42)
         model = nn.Sequential(
@@ -2306,6 +2354,7 @@ class TestFullyShardGradientAccumulation(FSDPTestContinuous):
             reshard_after_forward=reshard_after_forward,
             offload_policy=offload_policy,
         )
+        model.set_reduce_buffers_in_current_stream(reduce_buffers_in_current_stream)
         optim = torch.optim.Adam(model.parameters(), lr=1e-2)
         check_sharded_parity(self, ref_model, model)
         torch.manual_seed(42 + self.rank + 1)
