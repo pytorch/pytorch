@@ -986,7 +986,7 @@ void ChromeTraceLogger::handleActivity(const libkineto::ITraceActivity& op) {
 
   const bool inlineInstructionFlow = op.flowId() > 0 &&
       op.type() == ActivityType::MTIA_INSIGHT &&
-      op.getMetadataValue("event_type") == "instruction_trace";
+      !op.getMetadataValue("instruction_phase").empty();
   const std::string flowFields = inlineInstructionFlow
       ? fmt::format(
             ",\n    \"bind_id\": {},\n    \"{}\": true",
