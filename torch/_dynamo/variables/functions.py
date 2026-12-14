@@ -2841,6 +2841,8 @@ class NestedUserFunctionVariable(BaseUserFunctionVariable):
             for name, value in tx.output.side_effects.store_attr_mutations[
                 self
             ].items():
+                if isinstance(value, variables.DeletedVariable):
+                    continue
                 codegen.dup_top()
                 codegen(value)
                 codegen.extend_output(create_rot_n(2))
