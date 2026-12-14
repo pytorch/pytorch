@@ -198,9 +198,10 @@ class TestRoundedConversionInductor(_RoundedConversionTestMixin, TestCase):
             # Not a single instruction before sm_89, and not checked here.
             self.skipTest("float8_e5m2 is not checked before sm_89")
         x = torch.cat([_midpoint_neighbors(dst), _inputs(torch.float64)]).to(device)
-        if dst == torch.float8_e5m2 and torch.device(device).type == "cuda":
-            # Triton's conversion to float8_e5m2 saturates, unlike eager's.
-            x = x.clamp(-57344, 57344)
+        saturating = (torch.float8_e5m2, torch.float8_e4m3fnuz, torch.float8_e5m2fnuz)
+        if dst in saturating and torch.device(device).type == "cuda":
+            # Triton's conversions to them saturate, unlike eager's.
+            x = x.clamp(-torch.finfo(dst).max, torch.finfo(dst).max)
 
         def fn(x):
             return x.to(dst)
@@ -369,7 +370,8 @@ class TestRoundedConversionInductor(_RoundedConversionTestMixin, TestCase):
             offsets = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
             mask = offsets < n
             x = tl.load(in_ptr + offsets, mask=mask)
-            y = triton_helpers.round_toward(x, tl.float32, "to_odd", 0.0)
+            rounded = x.to(tl.float32, fp_downcast_rounding="rtne")
+            y = triton_helpers.round_toward(x, rounded, "to_odd", 0.0)
             tl.store(out_ptr + offsets, y, mask=mask)
 
         x = torch.cat(
@@ -445,13 +447,19 @@ class TestRoundedConversionInductorCUDAOnly(_RoundedConversionTestMixin, TestCas
 
         @triton.jit
         def kernel(
-            in_ptr, out_ptr, n, DTYPE: tl.constexpr, MODE: tl.constexpr,
+            in_ptr, out_ptr, n, DTYPE: tl.constexpr, ASM: tl.constexpr,
+            CONSTRAINTS: tl.constexpr, PACK: tl.constexpr, MODE: tl.constexpr,
             SATURATION: tl.constexpr, OVERFLOW: tl.constexpr, BLOCK: tl.constexpr,
         ):  # fmt: skip
             offsets = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
             mask = offsets < n
             x = tl.load(in_ptr + offsets, mask=mask)
-            y = triton_helpers.round_toward(x, DTYPE, MODE, SATURATION)
+            # The instruction to nearest that Inductor emits (inline_asm_elementwise
+            # doesn't unwrap a constexpr dtype).
+            rounded = tl.inline_asm_elementwise(
+                ASM, CONSTRAINTS, [x], dtype=DTYPE.value, is_pure=True, pack=PACK
+            )
+            y = triton_helpers.round_toward(x, rounded, MODE, SATURATION)
             if len(OVERFLOW) > 0:
                 y = triton_helpers.round_overflow(
                     x, y, MODE, OVERFLOW[0], OVERFLOW[1], OVERFLOW[2]
@@ -469,8 +477,11 @@ class TestRoundedConversionInductorCUDAOnly(_RoundedConversionTestMixin, TestCas
             (torch.float32, torch.float8_e4m3fn, tl.float8e4nv),
         ]
         for src, dst, tl_dtype in pairs:
-            if ptx_cvt.find_cvt(src, dst, "to_nearest_even", ccs) is None:
+            cvt = ptx_cvt.find_cvt(src, dst, "to_nearest_even", ccs)
+            if cvt is None:
                 continue
+            step = ptx_cvt.Step(src, dst, "to_nearest_even", cvt, adjusted=False)
+            asm, constraints = ptx_cvt.cvt_inline_asm(step)
             x = _inputs(src, 1 << 20)
             if src == torch.float32:
                 # Every float32 value below 2^-125, subnormals included.
@@ -484,8 +495,8 @@ class TestRoundedConversionInductorCUDAOnly(_RoundedConversionTestMixin, TestCas
                     overflow = ptx_cvt.overflow(ptx_cvt.plan(src, dst, mode, ccs)[-1])
                     actual = torch.empty_like(x, dtype=dst)
                     kernel[(triton.cdiv(x.numel(), 1024),)](
-                        x, actual, x.numel(), tl_dtype, mode, saturation,
-                        overflow or (), BLOCK=1024,
+                        x, actual, x.numel(), tl_dtype, asm, constraints, cvt.pack,
+                        mode, saturation, overflow or (), BLOCK=1024,
                     )  # fmt: skip
                     self.assertSameValues(actual, x.cpu().to(dst, round=mode))
 
