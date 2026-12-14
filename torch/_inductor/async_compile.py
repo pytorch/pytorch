@@ -553,7 +553,7 @@ class AsyncCompile:
         An optional kernel that fails to compile comes back as its exception, which MultiKernelCall drops.
 
         A compile_on_first_launch kernel comes back built but not compiled: its first
-        launch compiles it (CachingAutotuner.run), unless compilation is forbidden here.
+        launch compiles it (CachingAutotuner.run).
         """
         load_kernel = functools.partial(
             _load_triton_kernel_from_source, kernel_name, source_code
@@ -639,7 +639,7 @@ class AsyncCompile:
             else:
                 return future.result()
 
-        if compile_on_first_launch and not is_compilation_forbidden():
+        if compile_on_first_launch:
             _set_triton_ptxas_path()
             _set_triton_libdevice_path()
             kernel = load_kernel()
@@ -1225,6 +1225,8 @@ class AsyncCompile:
             if isinstance(value, CachingAutotuner)
             and not value.compile_results
             and not value.launchers
+            # Except the int64 version of a dual kernel: it is compiled by its first
+            # launch, once a size passes int32 (Kernel.compile_on_first_launch).
             and not value.inductor_meta.get("compile_on_first_launch", False)
         }
         if not pending:
