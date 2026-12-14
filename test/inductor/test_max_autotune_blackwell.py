@@ -735,6 +735,7 @@ class TestMaxAutotuneBlackwell(TestCase):
 
         s0 = sympy.Symbol("s0", integer=True)
         kernel = SimpleNamespace(
+            host_side_tma_enabled=True,
             _host_tma_non_materializable=OrderedSet(),
             _is_host_tma_materializable=TritonKernel._is_host_tma_materializable,
             # _can_materialize_host_tma reads the per-kernel property, not config.
