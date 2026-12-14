@@ -206,6 +206,9 @@ class TestBreakableCUDAGraph(TestCase):
 
     def setUp(self):
         super().setUp()
+        # A graph freed by GC during a capture invalidates it, e.g. one kept
+        # alive by an earlier test's exception cycle.
+        gc.collect()
         # Keeps a capture leaked by one failing test from failing later ones.
         self.addCleanup(breakable_graphs._active_captures.clear)
         token = breakable_graphs._current_breakable_graph_ctx.set(None)
@@ -636,6 +639,28 @@ class TestBreakableCUDAGraph(TestCase):
     def test_plain_cuda_graph_rejected(self, device):
         with self.assertRaisesRegex(TypeError, "needs a BreakableCUDAGraph"):
             breakable_graph(torch.cuda.CUDAGraph())
+
+    def test_dead_input_detected_before_replay(self, device):
+        x = torch.ones(8, device=device)
+        y = torch.ones(8, device=device)
+        out = torch.empty_like(x)
+        calls = []
+
+        @no_graph
+        def eager():
+            calls.append(None)
+
+        graph = BreakableCUDAGraph()
+        with breakable_graph(graph, check_input_liveness=True):
+            x.add_(1)
+            eager()
+            out.copy_(y)
+        del y
+        gc.collect()
+        with self.assertRaisesRegex(RuntimeError, "dead tensor"):
+            graph.replay()
+        # Checked up front, like CUDAGraph.replay.
+        self.assertEqual(calls, [])
 
     def test_capture_without_cuda_work(self, device):
         graph = BreakableCUDAGraph()
@@ -1243,13 +1268,20 @@ class TestBreakableCUDAGraph(TestCase):
             "nested",
             "zero",
             "quantized",
+            "functional",
+            "batched",
         ],
     )
     def test_unsupported_tensor_arguments_rejected(self, device, kind):
         class Subclass(torch.Tensor):
             pass
 
+        @no_graph
+        def eager(buf):
+            pass
+
         x = torch.ones(8, device=device)
+        arg = None
         if kind == "subclass":
             arg = x.as_subclass(Subclass)
         elif kind == "wrapper_subclass":
@@ -1264,18 +1296,22 @@ class TestBreakableCUDAGraph(TestCase):
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore")  # Quantized tensors are deprecated.
                 arg = torch.quantize_per_tensor(x, 0.1, 0, torch.quint8)
-        else:
+        elif kind == "functional":
+            arg = torch._to_functional_tensor(x)
+        elif kind == "sparse":
             arg = x.to_sparse()
 
-        @no_graph
-        def eager(buf):
-            pass
+        def call():
+            if kind == "batched":
+                torch.vmap(lambda t: (eager(t), t)[1])(x.view(2, 4))
+            else:
+                eager(arg)
 
         graph = BreakableCUDAGraph()
         with self.assertRaisesRegex(TypeError, "plain strided CUDA tensors"):
             with breakable_graph(graph):
                 x.add_(1)
-                eager(arg)
+                call()
         self.assertFalse(is_in_breakable_graph())
         self.assertNotCapturing()
 

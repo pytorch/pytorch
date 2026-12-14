@@ -2,6 +2,7 @@ r"""Breakable CUDA graphs for PyTorch."""
 
 from __future__ import annotations
 
+import contextlib
 import contextvars
 import functools
 import inspect
@@ -155,17 +156,27 @@ def _is_cuda_tensor(x: object) -> TypeGuard[torch.Tensor]:
     return isinstance(x, torch.Tensor) and x.is_cuda
 
 
+def _is_c_wrapper_tensor(x: torch.Tensor) -> bool:
+    # Their type is torch.Tensor, but they have no storage to alias.
+    return torch._C._functorch.is_functorch_wrapped_tensor(
+        x
+    ) or torch._is_functional_tensor(x)
+
+
 def _is_plain_strided_tensor(x: torch.Tensor) -> bool:
     # issubclass, not isinstance: isinstance(x, Parameter) is also true for
     # tensor subclasses such as DTensor wrapped as parameters.
     return (
         (type(x) is torch.Tensor or issubclass(type(x), torch.nn.Parameter))
+        and not _is_c_wrapper_tensor(x)
         and x.layout == torch.strided
         and not (x.is_quantized or x.is_nested or x._is_zerotensor())
     )
 
 
 def _describe(x: torch.Tensor) -> str:
+    if _is_c_wrapper_tensor(x):
+        return "functorch or functional wrapper"
     for kind in ("quantized", "nested"):
         if getattr(x, f"is_{kind}"):
             return kind
@@ -260,7 +271,8 @@ def no_graph(
     replay runs it between the surrounding segments with the same arguments,
     under the grad, autocast and inference mode active at replay.
     Outside a breakable capture, the function is called directly (under
-    :class:`torch.cuda.graph`, captured inline). Only the function reruns on
+    :class:`torch.cuda.graph`, captured inline). ``torch.compile`` graph-breaks
+    on calls. Only the function reruns on
     replay; surrounding Python code runs once, at capture. Warm up eagerly
     before capturing.
 
@@ -495,6 +507,10 @@ class BreakableCUDAGraph:
                 "Called BreakableCUDAGraph.replay() without a preceding successful "
                 "capture."
             )
+        # Like CUDAGraph.replay, check liveness before launching anything.
+        for segment in self._segments:
+            if isinstance(segment, torch.cuda.CUDAGraph) and segment._tracker:
+                segment._tracker.check_alive(segment.pools())
         for segment in self._segments:
             segment.replay()
 
@@ -531,7 +547,7 @@ class breakable_graph:
       ends, e.g. for its arguments, leaves the capture valid. A failure while
       switching segments or in ``on_capture`` fails the capture: if its
       exception is caught inside the context, the rest of the body runs
-      eagerly and exit raises.
+      eagerly, later breaks raise, and exit raises.
 
     ``TORCH_LOGS="breakable_cuda_graphs"`` logs capture steps and names unjoined
     streams in errors. It enables GPU tracing, which slows CUDA event and
@@ -682,12 +698,11 @@ class breakable_graph:
         exc_val: BaseException | None,
         exc_tb: TracebackType | None,
     ) -> None:
-        # Swaps process-wide filters, which is not thread-safe; accepted until
-        # CUDAGraph can skip this warning.
-        with warnings.catch_warnings():
+        # Segments next to a break may be empty. Without breaks, warn like
+        # torch.cuda.graph. Swapping the process-wide filters is not
+        # thread-safe; accepted until CUDAGraph can skip this warning.
+        with warnings.catch_warnings() if self._had_break else contextlib.nullcontext():
             if self._had_break:
-                # Segments next to a break may be empty. Without breaks, warn
-                # like torch.cuda.graph.
                 warnings.filterwarnings(
                     "ignore", "The CUDA Graph is empty", UserWarning
                 )
