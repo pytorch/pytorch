@@ -5016,16 +5016,11 @@ class TestTorchDeviceType(TestCase):
     # FIXME: port to test_scatter_gather_ops.py
     def scatter_allow_reduce(self, device, dtype, reduceop):
         device_type = torch.device(device).type
-        if device_type == "cpu":
-            return True
-        if device_type == "cuda":
-            return reduceop == "multiply" and dtype.is_floating_point
-        if device_type == "xpu":
-            # XPU supports complex64 tensor scatter_ reduce="multiply", but not complex128.
-            return not (reduceop == "multiply" and dtype == torch.complex128)
-        # Other accelerators have no complex scatter_ reduce="multiply" kernel.
-        return not (reduceop == "multiply" and dtype.is_complex)
+        return device_type != 'cuda' or (reduceop == 'multiply' and dtype.is_floating_point)
 
+    # https://github.com/intel/torch-xpu-ops/issues/5376
+    @decorateIf(unittest.expectedFailure,
+                lambda params: torch.device(params["device"]).type == "xpu" and params["dtype"].is_complex)
     @dtypes(*floating_and_complex_types())
     @dtypesIfCPU(*all_types_and_complex_and(torch.half, torch.bool, torch.bfloat16))
     @dtypesIfCUDA(*all_types_and_complex_and(torch.half, torch.bool, torch.bfloat16))
@@ -5053,6 +5048,9 @@ class TestTorchDeviceType(TestCase):
             input.scatter_(0, index, src, reduce=operation)
             self.assertEqual(input, result)
 
+    # https://github.com/intel/torch-xpu-ops/issues/5376
+    @decorateIf(unittest.expectedFailure,
+                lambda params: torch.device(params["device"]).type == "xpu" and params["dtype"].is_complex)
     @dtypes(*floating_and_complex_types())
     @dtypesIfCPU(*all_types_and_complex_and(torch.half, torch.bool, torch.bfloat16))
     @dtypesIfCUDA(*all_types_and_complex_and(torch.half, torch.bool, torch.bfloat16))
@@ -5075,13 +5073,6 @@ class TestTorchDeviceType(TestCase):
         for input, src, result, operation in test_data:
             if not self.scatter_allow_reduce(device, dtype, operation):
                 continue
-            if (
-                torch.device(device).type == "xpu"
-                and operation == "multiply"
-                and dtype.is_complex
-            ):
-                # Scalar scatter_ reduce="multiply" has no complex XPU kernel.
-                continue
             input.scatter_(0, index, src, reduce=operation)
             self.assertEqual(input, result)
 
@@ -5099,6 +5090,9 @@ class TestTorchDeviceType(TestCase):
                          torch.tensor([[3], [1]], device=device,
                                       dtype=torch.float32).repeat(1, width))
 
+    # https://github.com/intel/torch-xpu-ops/issues/5376
+    @decorateIf(unittest.expectedFailure,
+                lambda params: torch.device(params["device"]).type == "xpu" and params["dtype"].is_complex)
     @dtypes(*floating_and_complex_types())
     @dtypesIfCPU(*all_types_and_complex_and(torch.half, torch.bool, torch.bfloat16))
     @dtypesIfCUDA(*all_types_and_complex_and(torch.half, torch.bool, torch.bfloat16))
