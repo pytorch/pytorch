@@ -32,6 +32,7 @@ from torch.distributed.tensor._redistribute import (
     redistribute_local_tensor,
 )
 from torch.distributed.tensor._utils import (
+    _explicit_order_placements,
     assert_no_mixed_partial_types,
     compute_global_tensor_info,
     compute_local_shape_and_global_offset,
@@ -1057,8 +1058,6 @@ def distribute_tensor(
 
     local_tensor = tensor.detach()
 
-    # TODO(xilun): address sharding order
-    # distribute the tensor according to the placements.
     placements = list(placements)
     for idx, placement in enumerate(placements):
         if isinstance(placement, Shard | _StridedShard):
@@ -1066,22 +1065,30 @@ def distribute_tensor(
                 placement.dim + tensor.ndim if placement.dim < 0 else placement.dim
             )
             if isinstance(placement, Shard):
-                local_tensor = Shard._make_shard_tensor(
-                    placement_dim, local_tensor, device_mesh, idx, src_data_rank
-                )
                 placements[idx] = Shard(placement_dim)
             else:
-                local_tensor = _StridedShard._make_shard_tensor(
-                    placement_dim,
-                    local_tensor,
-                    device_mesh,
-                    idx,
-                    src_data_rank,
-                    split_factor=placement.split_factor,
-                )
                 placements[idx] = _StridedShard(
                     placement_dim, split_factor=placement.split_factor
                 )
+    placements = tuple(placements)
+
+    # distribute the tensor according to the placements. _StridedShard
+    # placements that decode into a shard order shard as Shard placements in
+    # that order, the layout that redistribute and FSDP2 use for them.
+    for idx, placement in _explicit_order_placements(device_mesh.shape, placements):
+        if isinstance(placement, Shard):
+            local_tensor = Shard._make_shard_tensor(
+                placement.dim, local_tensor, device_mesh, idx, src_data_rank
+            )
+        elif isinstance(placement, _StridedShard):
+            local_tensor = _StridedShard._make_shard_tensor(
+                placement.dim,
+                local_tensor,
+                device_mesh,
+                idx,
+                src_data_rank,
+                split_factor=placement.split_factor,
+            )
         elif isinstance(placement, Replicate):
             local_tensor = Replicate._make_replicate_tensor(
                 local_tensor, device_mesh, idx, src_data_rank
@@ -1095,7 +1102,6 @@ def distribute_tensor(
             raise RuntimeError(
                 f"Trying to distribute tensor with unsupported placements {placement} on device mesh dimension {idx}!"
             )
-    placements = tuple(placements)
 
     if local_tensor is None:
         raise AssertionError("distributing a tensor should not be None")

@@ -355,15 +355,23 @@ def has_empty_shard(spec: DTensorSpec, /, dims: Iterable[int] | None = None) -> 
     empty even when the dim has at least as many elements as there are shards:
     4 rows on 3 ranks are split 2, 2, 0. Only sharded dims are checked, so an
     unsharded dim of size 0 does not count. Mesh dims that shard the same tensor
-    dim are applied in the spec's ``shard_order``. Dims that a ``_StridedShard``
-    shards are never reported: for uneven sizes their layout depends on how the
-    DTensor was built, and redistributing them is not reliable. ``dims`` defaults
-    to every dim and may be negative. A size that is not a constant counts as
-    non-empty, so no guard is installed.
+    dim are applied in the spec's ``shard_order``, or in the one its
+    ``_StridedShard`` placements encode. Dims that other ``_StridedShard``
+    placements shard are never reported: redistributing them is not reliable for
+    uneven sizes. ``dims`` defaults to every dim and may be negative. A size that
+    is not a constant counts as non-empty, so no guard is installed.
     """
-    shard_order = spec.shard_order
+    placements, shard_order = spec.placements, spec.shard_order
     if spec.use_strided_shard_as_shard_order:
-        shard_order = DTensorSpec.compute_default_shard_order(spec.placements)
+        shard_order = DTensorSpec._maybe_convert_StridedShard_to_shard_order(
+            placements, spec.mesh
+        )
+        if shard_order is None:
+            shard_order = DTensorSpec.compute_default_shard_order(placements)
+        else:
+            placements = tuple(
+                Shard(p.dim) if isinstance(p, _StridedShard) else p for p in placements
+            )
     dim_set = None if dims is None else set(normalize_dims(list(dims), spec.ndim))
     for entry in shard_order:
         size = spec.shape[entry.tensor_dim]
@@ -373,9 +381,7 @@ def has_empty_shard(spec: DTensorSpec, /, dims: Iterable[int] | None = None) -> 
         if (
             static_size is None
             or (dim_set is not None and entry.tensor_dim not in dim_set)
-            or any(
-                isinstance(spec.placements[m], _StridedShard) for m in entry.mesh_dims
-            )
+            or any(isinstance(placements[m], _StridedShard) for m in entry.mesh_dims)
         ):
             continue
         # The sizes the ranks' shards of the dim can have, one mesh dim at a time.

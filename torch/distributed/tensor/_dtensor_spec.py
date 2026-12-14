@@ -2,6 +2,7 @@ import hashlib
 import itertools
 import math
 from collections import defaultdict
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any, cast, NamedTuple
 
@@ -263,7 +264,7 @@ class DTensorSpec:
 
     @staticmethod
     def _maybe_convert_StridedShard_to_shard_order(
-        placements: tuple[Placement, ...], mesh: DeviceMesh
+        placements: tuple[Placement, ...], mesh: DeviceMesh | Sequence[int]
     ) -> ShardOrder | None:
         """
         Try to convert _StridedShard placements to ShardOrder.
@@ -276,7 +277,8 @@ class DTensorSpec:
 
         Args:
             placements: Tuple of Placement objects that may contain _StridedShard.
-            mesh: DeviceMesh containing the size information for each mesh dimension.
+            mesh: DeviceMesh, or its shape, containing the size information for each
+                mesh dimension.
 
         Returns:
             ShardOrder if conversion is possible, None otherwise. For placements without
@@ -321,6 +323,7 @@ class DTensorSpec:
         """
         if not any(isinstance(p, _StridedShard) for p in placements):
             return DTensorSpec.compute_default_shard_order(placements)
+        mesh_shape = mesh if isinstance(mesh, Sequence) else mesh.shape
         max_tensor_dim = max([i.dim for i in placements if _is_shard_like(i)]) + 1
         shard_order = []
 
@@ -343,7 +346,7 @@ class DTensorSpec:
                         find_order = True
                         break
                     if i < len(mesh_dims_order):
-                        accumulated_sf *= mesh.size(mesh_dims_order[i])
+                        accumulated_sf *= mesh_shape[mesh_dims_order[i]]
                 if not find_order:
                     # _StridedShard is not convertible to ShardOrder
                     return None
