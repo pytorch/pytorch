@@ -452,10 +452,13 @@ def _write_files_from_queue(
                             serialization_format,
                         )
                     )
-                    tensor_dict[write_item.index.fqn] = tensor  # type: ignore[attr-defined]
-                    metadata_dict[write_item.index.fqn] = {  # type: ignore[attr-defined]
-                        "saved_offsets": write_item.tensor_data.chunk.offsets  # type: ignore[attr-defined]
-                    }
+                    if serialization_format == SerializationFormat.SAFETENSORS:
+                        tensor_dict[write_item.index.fqn] = tensor  # type: ignore[attr-defined]
+                        metadata_dict[write_item.index.fqn] = {  # type: ignore[attr-defined]
+                            "saved_offsets": write_item.tensor_data.chunk.offsets  # type: ignore[attr-defined]
+                        }
+                    # Release the previous staged copy before the loader allocates the next one.
+                    del tensor
 
                 if serialization_format == SerializationFormat.SAFETENSORS:
                     from safetensors.torch import save  # type: ignore[import-not-found]
