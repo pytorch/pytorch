@@ -430,22 +430,23 @@ class LocalTest(TestCase):
             _compute_local_shape_and_chunks((8, 2), (2, 2), [0, 0], [SS(0, 2), R]),
             ((4, 2), ((0, 0), (4, 0)), ((0, 0), (2, 0)), ((2, 2), (2, 2))),
         )
-        # With Shard(0) in place of Replicate(), rank 0 holds rows 0, 1, and its
-        # second chunk is empty.
+        # With Shard(0) in place of Replicate(), the placements encode a shard
+        # order: mesh dim 1 splits the rows first, then mesh dim 0 splits each
+        # half. Rank 0 holds rows 0, 1, in one chunk.
         self.assertEqual(
             _compute_local_shape_and_chunks((8, 2), (2, 2), [0, 0], [SS(0, 2), S(0)]),
-            ((2, 2), ((0, 0), (4, 0)), ((0, 0), (2, 0)), ((2, 2), (0, 2))),
+            ((2, 2), ((0, 0),), ((0, 0),), ((2, 2),)),
         )
-        # Rank 1 holds rows 4, 5, and its first chunk is empty.
+        # Rank 1 holds rows 4, 5.
         self.assertEqual(
             _compute_local_shape_and_chunks((8, 2), (2, 2), [0, 1], [SS(0, 2), S(0)]),
-            ((2, 2), ((2, 0), (4, 0)), ((0, 0), (0, 0)), ((0, 2), (2, 2))),
+            ((2, 2), ((4, 0),), ((0, 0),), ((2, 2),)),
         )
-        # With 13 rows, the same placements on a 3 x 2 mesh leave the rank at
-        # (2, 0) holding rows 6 and 11.
+        # With 13 rows, the same placements on a 3 x 2 mesh split rows 0-6 over
+        # the ranks at (*, 0), leaving the rank at (2, 0) holding row 6.
         self.assertEqual(
             _compute_local_shape_and_chunks((13, 2), (3, 2), [2, 0], [SS(0, 2), S(0)]),
-            ((2, 2), ((6, 0), (11, 0)), ((0, 0), (1, 0)), ((1, 2), (1, 2))),
+            ((1, 2), ((6, 0),), ((0, 0),), ((1, 2),)),
         )
         # 3 rows on 4 ranks leaves rank 3 with no rows, in one empty chunk.
         self.assertEqual(
@@ -458,9 +459,10 @@ class LocalTest(TestCase):
             ((), ((),), ((),), ((),)),
         )
         # Along each dim, the number of chunks is the product of the split factors
-        # of the _StridedShard placements on it.
+        # of the _StridedShard placements on it, or 1 if they encode a shard order.
         for global_shape, mesh_shape, placements, num_chunks in [
-            ((32, 4), (2, 2, 2), [SS(0, 4), SS(0, 2), S(0)], 8),
+            ((32, 4), (2, 2, 2), [SS(0, 4), SS(0, 2), S(0)], 1),
+            ((32, 4), (2, 2, 2), [SS(0, 4), SS(0, 4), S(0)], 16),
             ((12, 12), (2, 2), [SS(0, 3), SS(1, 2)], 6),
             ((24, 6), (2, 3), [S(0), SS(0, 2)], 2),
         ]:
@@ -513,11 +515,25 @@ class LocalTest(TestCase):
                 global_shape=global_shape, mesh_shape=mesh_shape, placements=placements
             ):
                 full = torch.arange(math.prod(global_shape)).view(global_shape)
+                # _StridedShard placements that encode a shard order are laid out
+                # as Shard placements in that order, as redistribute does. Others
+                # apply left to right.
+                shard_order = DTensorSpec._maybe_convert_StridedShard_to_shard_order(
+                    tuple(placements), mesh_shape
+                )
+                if shard_order is None:
+                    ordered = list(enumerate(placements))
+                else:
+                    ordered = [
+                        (mesh_dim, S(entry.tensor_dim))
+                        for entry in shard_order
+                        for mesh_dim in entry.mesh_dims
+                    ]
                 num_chunks = set()
                 for coordinate in itertools.product(*(range(n) for n in mesh_shape)):
                     with self.subTest(coordinate=coordinate):
                         expected = full
-                        for mesh_dim, placement in enumerate(placements):
+                        for mesh_dim, placement in ordered:
                             if placement.is_replicate():
                                 continue
                             shards, _ = placement._split_tensor(
@@ -933,6 +949,63 @@ class UtilTest(DTensorContinuousTestBase):
                 expected = distribute_tensor(
                     full, mesh, placements, src_data_rank=src_data_rank
                 ).to_local()
+                local_shape, global_offsets, local_offsets, local_sizes = (
+                    compute_local_shape_and_chunks(global_shape, mesh, placements)
+                )
+                self.assertEqual(local_shape, expected.shape)
+                self.assertEqual(
+                    _gather_chunks(
+                        full, expected, global_offsets, local_offsets, local_sizes
+                    ),
+                    expected,
+                )
+
+    @with_comms
+    def test_uneven_strided_shard_order_layout(self):
+        # [_StridedShard(0, split_factor=2), Shard(0)] is the FSDP2 + TP layout:
+        # TP splits the rows, then FSDP splits each TP piece, which is also how
+        # redistribute reads and builds it. For these sizes, applying the
+        # _StridedShard first puts rows on other ranks: of 9 rows on a 4 x 2
+        # mesh, row 8 would go to rank (3, 0) instead of rank (3, 1).
+        # distribute_tensor and the local-shape functions must use the same layout.
+        cases = [
+            ((9, 2), (4, 2), [SS(0, 2), S(0)]),
+            ((17, 3), (4, 2), [SS(0, 2), S(0)]),
+            ((5,), (2, 2, 2), [SS(0, 4), S(0), S(0)]),
+        ]
+        for global_shape, mesh_shape, placements in cases:
+            with self.subTest(
+                global_shape=global_shape, mesh_shape=mesh_shape, placements=placements
+            ):
+                mesh = init_device_mesh(self.device_type, mesh_shape)
+                full = torch.arange(
+                    math.prod(global_shape), device=self.device_type
+                ).view(global_shape)
+                expected = (
+                    distribute_tensor(full, mesh, [R] * mesh.ndim)
+                    .redistribute(mesh, placements)
+                    .to_local()
+                )
+                for src_data_rank in (0, None):
+                    dt = distribute_tensor(
+                        full, mesh, placements, src_data_rank=src_data_rank
+                    )
+                    self.assertEqual(dt.to_local(), expected)
+                    self.assertEqual(dt.full_tensor(), full)
+                local_shape, global_offset = compute_local_shape_and_global_offset(
+                    global_shape, mesh, placements
+                )
+                self.assertEqual(local_shape, expected.shape)
+                self.assertEqual(
+                    _gather_chunks(
+                        full,
+                        expected,
+                        (global_offset,),
+                        ((0,) * len(global_shape),),
+                        (local_shape,),
+                    ),
+                    expected,
+                )
                 local_shape, global_offsets, local_offsets, local_sizes = (
                     compute_local_shape_and_chunks(global_shape, mesh, placements)
                 )
@@ -2297,8 +2370,8 @@ class TestIsTensorShardable(LocalTensorTestBase):
 
         # Compare with the local shards DTensor creates, by distribute_tensor, by
         # redistributing a replicated tensor, and in an explicit shard order.
-        # Dims sharded by a _StridedShard are never reported, since their local
-        # layout depends on how the DTensor was built.
+        # The _StridedShard placements here encode a shard order, which both ways
+        # of building the DTensor follow.
         order = (ShardOrderEntry(tensor_dim=0, mesh_dims=(1, 0)),)
         with LocalTensorMode(frozenset(range(self.world_size))):
             for mesh_shape, placements in [
@@ -2308,7 +2381,6 @@ class TestIsTensorShardable(LocalTensorTestBase):
                 ((2, 4), [_StridedShard(0, split_factor=4), Shard(0)]),
             ]:
                 mesh = init_device_mesh("cpu", mesh_shape)
-                strided = isinstance(placements[0], _StridedShard)
                 for rows in range(20):
                     msg = f"{rows} rows, {placements} on {mesh_shape}"
                     x = torch.arange(rows * 3.0).reshape(rows, 3)
@@ -2317,37 +2389,41 @@ class TestIsTensorShardable(LocalTensorTestBase):
                         distribute_tensor(x, mesh, placements, src_data_rank=None),
                         replicated.redistribute(placements=placements),
                     ):
-                        expected = [False, False] if strided else empty_dims(dt)
-                        self.assertEqual(helper(dt), expected, msg=msg)
+                        self.assertEqual(helper(dt), empty_dims(dt), msg=msg)
                     if placements == [Shard(0), Shard(0)]:
                         dt = _distribute_tensor(x, mesh, placements, shard_order=order)
                         msg = f"{msg} in {order}"
                         self.assertEqual(helper(dt), empty_dims(dt), msg=msg)
 
-    def test_max_min_on_ambiguous_strided_shard(self):
-        # Built directly, 17 rows on a (4, 2) mesh with these placements leave no
-        # rank empty, although the shard order redistribution decodes would. The
-        # reductions without identity keep reducing each shard locally there.
-        with LocalTensorMode(frozenset(range(self.world_size))):
-            mesh = init_device_mesh("cpu", (4, 2))
-            x = torch.arange(17 * 3.0).reshape(17, 3)
-            placements = [_StridedShard(0, split_factor=2), Shard(0)]
-            dt = distribute_tensor(x, mesh, placements, src_data_rank=None)
-            fns = [torch.max, torch.min, torch.amax]
-            for fn in fns:
-                with CommDebugMode() as comm_mode:
-                    out = fn(dt)
-                self.assertEqual(comm_mode.get_total_counts(), 0)
-                self.assertEqual(out.full_tensor(), fn(x))
+    def test_max_min_on_strided_shard_order_with_empty_rank(self):
+        # These placements encode a shard order, which leaves a rank empty: 17
+        # rows on a (4, 2) mesh, and 25 on (4, 3). The reductions without identity
+        # must not reduce the empty shard, however the DTensor was built.
+        for mesh_shape, size in [((4, 2), 17), ((4, 3), 25)]:
+            world_size = mesh_shape[0] * mesh_shape[1]
+            dist.destroy_process_group()
+            dist.init_process_group("fake", rank=0, world_size=world_size)
+            with LocalTensorMode(frozenset(range(world_size))):
+                mesh = init_device_mesh("cpu", mesh_shape)
+                x = torch.arange(size * 3.0).reshape(size, 3)
+                placements = [
+                    _StridedShard(0, split_factor=mesh_shape[1]),
+                    Shard(0),
+                ]
+                direct = distribute_tensor(x, mesh, placements, src_data_rank=None)
+                replicated = distribute_tensor(x, mesh, [Replicate(), Replicate()])
+                for dt in (direct, replicated.redistribute(placements=placements)):
+                    for fn in (torch.max, torch.min, torch.amax):
+                        self.assertEqual(fn(dt).full_tensor(), fn(x))
 
     @unittest.expectedFailure
     def test_max_with_empty_rank_on_strided_shard(self):
-        # Known gap: these layouts leave a rank empty, but where depends on how
-        # they were built, and gathering them can lose elements: 25 elements on
-        # (4, 3) and 4 on (2, 3), whose split factor encodes no shard order. Dims
-        # sharded by a _StridedShard are not checked, so the empty rank raises
-        # (on a real backend the other ranks then hang) instead of returning max.
-        for mesh_shape, size, split_factor in [((4, 3), 25, 3), ((2, 3), 4, 2)]:
+        # Known gap: 4 elements on (2, 3) leave a rank empty, but the split factor
+        # encodes no shard order, and gathering such layouts can lose elements.
+        # Dims sharded by such a _StridedShard are not checked, so the empty rank
+        # raises (on a real backend the other ranks then hang) instead of
+        # returning max.
+        for mesh_shape, size, split_factor in [((2, 3), 4, 2)]:
             world_size = mesh_shape[0] * mesh_shape[1]
             dist.destroy_process_group()
             dist.init_process_group("fake", rank=0, world_size=world_size)
