@@ -875,11 +875,23 @@ class UserDefinedClassVariable(UserDefinedVariable):
     ) -> VariableTracker:
         """Handle data descriptors from the metaclass MRO (type.__dict__ slots)."""
         if name == "__dict__":
-            return VariableTracker.build(
-                tx,
-                self.value.__dict__,
-                source=self.source and AttrSource(self.source, "__dict__"),
-            )
+            # _Py_type_getattro_impl gives metaclass descriptors the class as
+            # instance and the metaclass as owner.
+            # https://github.com/python/cpython/blob/73b4b1ef43d7496f51fe6d99351d5dbce719e05c/Objects/typeobject.c#L5458-L5472
+            if meta_attr is not type.__dict__["__dict__"]:
+                metaclass_source = self.source and TypeSource(self.source)
+                metaclass_vt = VariableTracker.build(
+                    tx, type(self.value), metaclass_source
+                )
+                result = _resolve_descriptor_get(
+                    tx, meta_attr, self, metaclass_vt, source, name
+                )
+                if result is not None:
+                    return result
+            else:
+                from .builder import VariableBuilder
+
+                return VariableBuilder.create_internal_class_namespace(tx, self)
         if name == "__mro__":
             if meta_attr is type.__dict__["__mro__"]:
                 attr_source = self.source and TypeMROSource(self.source)
