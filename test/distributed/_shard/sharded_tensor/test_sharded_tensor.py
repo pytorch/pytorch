@@ -1871,14 +1871,15 @@ class TestShardedTensorEnumerable(ShardedTensorTestBase):
             ],
         )
         h, w = 10, 20
-        # Accelerator sharded tensor should return a new ShardedTensor, but same
-        # local shards(no movements)
+        # Already on the current accelerator. .to() returns the same ShardedTensor
+        # when dtype and device are unchanged, for both CUDA and XPU.
         st_accelerator = sharded_tensor.zeros(spec, h, w)
-        new_st_accelerator = st_accelerator.to(DEVICE_TYPE)
-        self.assertTrue(st_accelerator is not new_st_accelerator)
-        self.assertTrue(
-            st_accelerator.local_tensor() is new_st_accelerator.local_tensor()
+        current_device = torch.device(
+            DEVICE_TYPE, torch.accelerator.current_device_index()
         )
+        new_st_accelerator = st_accelerator.to(current_device)
+        self.assertTrue(st_accelerator is new_st_accelerator)
+        self.assertEqual(new_st_accelerator.local_tensor().device, current_device)
 
         gloo_pg = dist.new_group(backend="gloo")
 
