@@ -9199,6 +9199,53 @@ class DefaultsTests(torch._dynamo.test_case.TestCase):
         with self.assertRaisesRegex(ValueError, "zip()"):
             opt_fn(x, ys, zs[:1])
 
+    @parametrize("builtin", ["zip", "map"])
+    @parametrize(
+        "lengths",
+        [(2, 1), (1, 2), (2, 2, 1), (2, 1, 2), (2, 2, 2, 3), (0, 1)],
+        name_fn=lambda lengths: "_".join(map(str, lengths)),
+    )
+    def test_strict_length_mismatch_message(self, builtin, lengths):
+        if builtin == "map" and sys.version_info < (3, 14):
+            self.skipTest("map(strict=True) requires Python 3.14+")
+
+        def fn(x):
+            iterables = [range(n) for n in lengths]
+            try:
+                if builtin == "zip":
+                    list(zip(*iterables, strict=True))
+                else:
+                    list(map(lambda *args: args, *iterables, strict=True))
+            except ValueError as e:
+                return x + 1, str(e), e.__context__ is None
+            return x
+
+        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
+        self.assertEqual(fn(torch.zeros(1)), opt_fn(torch.zeros(1)))
+
+    def test_zip_map_propagate_stop_iteration_value(self):
+        # Without strict, zip and map let the exhausted iterator's StopIteration
+        # through unchanged, so a generator's return value survives.
+        def gen():
+            return 5
+            yield
+
+        def fn(x):
+            values = []
+            for make in (
+                lambda: zip(gen()),
+                lambda: zip([1], gen()),
+                lambda: map(lambda a: a, gen()),
+            ):
+                try:
+                    next(make())
+                except StopIteration as e:
+                    values.append(e.value)
+            return x + 1, values
+
+        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
+        self.assertEqual(fn(torch.zeros(1)), opt_fn(torch.zeros(1)))
+
     def test_map_strict(self):
         def fn(x, ys, zs):
             x = x.clone()
