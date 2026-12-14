@@ -21488,6 +21488,33 @@ def forward(self, L_x_ : torch.Tensor):
         self.assertEqual(fn_compile_and_search(t), torch.tensor(15))
         self.assertEqual(fn_escape(t), torch.tensor(11))
 
+    @parametrize("ctor", ["enum", "flag", "device", "finfo", "iinfo", "size"])
+    def test_constant_folded_constructor_exception_is_catchable(self, ctor):
+        class Color(enum.Enum):
+            RED = 1
+
+        class Perm(enum.Flag):
+            R = 1
+
+        call = {
+            "enum": lambda: Color(3),
+            "flag": lambda: Perm(8),
+            "device": lambda: torch.device("bogus"),
+            "finfo": lambda: torch.finfo(torch.int32),
+            "iinfo": lambda: torch.iinfo(torch.float32),
+            "size": lambda: torch.Size(["a"]),
+        }[ctor]
+
+        def fn(x):
+            try:
+                call()
+            except (TypeError, ValueError, RuntimeError) as e:
+                return x + 1, type(e).__name__, str(e)
+            return x, None, None
+
+        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
+        self.assertEqual(fn(torch.zeros(1)), opt_fn(torch.zeros(1)))
+
     @parametrize("op", ["cast", "add", "neg", "truth", "sqrt"])
     def test_constant_fold_skips_unspecialized_float(self, op):
         # random.random() traces to an UnspecializedPythonVariable, which has no
