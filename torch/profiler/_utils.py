@@ -120,8 +120,10 @@ def map_recorded_events_to_aten_ops_with_stack_trace(traced_data):
                 try:
                     node_index = int(content)
                 except ValueError:
-                    pass
-                append_fx_marker_event("node", node_index, event)  # type: ignore[possibly-undefined]
+                    # Not a node index (e.g. a free-form label); skip it instead of
+                    # reusing a stale index or raising UnboundLocalError.
+                    continue
+                append_fx_marker_event("node", node_index, event)
 
         else:
             # Regular event that needs augmentation
