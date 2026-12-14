@@ -5737,6 +5737,47 @@ class GraphModule(torch.nn.Module):
         self.assertEqual(cnts_2.frame_count, 2)
         self.assertEqual(eager_result_info, compile_result_info)
 
+    @parametrize("op", ["lt", "le", "gt", "ge", "eq", "ne"])
+    def test_symint_rich_compare_follows_cpython_protocol(self, op):
+        # A SymInt compares like an int: anything that isn't a number gets
+        # NotImplemented, so the reflected method runs, == and != fall back to
+        # identity, and ordering raises a TypeError the traced code can catch.
+        op = getattr(operator, op)
+
+        class Reflects:
+            def __lt__(self, other):
+                return "lt"
+
+            def __le__(self, other):
+                return "le"
+
+            def __gt__(self, other):
+                return "gt"
+
+            def __ge__(self, other):
+                return "ge"
+
+            def __eq__(self, other):
+                return "eq"
+
+            def __ne__(self, other):
+                return "ne"
+
+        reflects = Reflects()
+
+        def fn(x):
+            n = x.shape[0]
+            results = []
+            for left, right in ((n, reflects), (reflects, n), (n, [1]), ("s", n)):
+                try:
+                    results.append(op(left, right))
+                except TypeError as e:
+                    results.append(str(e))
+            return x + 1, results
+
+        opt_fn = torch.compile(fn, backend="eager", fullgraph=True, dynamic=True)
+        self.assertEqual(fn(torch.ones(3)), opt_fn(torch.ones(3)))
+
     def test_compare_constant_and_tensor(self):
         for op in [
             operator.lt,
