@@ -5301,12 +5301,17 @@ class ProtobufDescriptorMapVariable(UserDefinedObjectVariable):
         try:
             entry = slot(self.value, name)
         except KeyError as exc:
+            map_name = strip_local_scope(self.source.name)
             install_guard(
                 self.source.make_guard(
                     functools.partial(
                         GuardBuilder.NATIVE_SUBSCRIPT_MATCH, slot=slot, absent_key=name
                     )
-                )
+                ),
+                recompile_hint=(
+                    f"`{map_name}[{name!r}]` raised KeyError during tracing. "
+                    "Adding the key triggers recompilation."
+                ),
             )
             raise_observed_exception(KeyError, tx, args=exc.args)
         install_guard(
