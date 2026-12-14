@@ -82,6 +82,7 @@ from torch.testing._internal.common_utils import (
     get_cycles_per_ms,
     getRocmVersion,
     instantiate_parametrized_tests,
+    IS_WINDOWS,
     isRocmArchAnyOf,
     lazy_skip_if,
     MI300_ARCH,
@@ -4762,6 +4763,321 @@ class ExternalNcclCommRegistrationTest(TestCase):
             self.skipTest("PyTorch built without NCCL symmetric-memory device support")
         with self.assertRaises(RuntimeError):
             register_external_nccl_comm("ext_nccl_reg_null", 0, "cuda:0")
+
+
+@skipIf(IS_WINDOWS, "NVSHMEM is Linux-only")
+class NvshmemLibFinderTest(TestCase):
+    @staticmethod
+    def _touch(directory: str, name: str) -> str:
+        os.makedirs(directory, exist_ok=True)
+        path = os.path.join(directory, name)
+        open(path, "wb").close()
+        return path
+
+    @staticmethod
+    def _env_without_lib_dir() -> dict[str, str]:
+        return {k: v for k, v in os.environ.items() if k != "NVSHMEM_LIB_DIR"}
+
+    def test_bitcode_selection_cache_and_errors(self) -> None:
+        from torch.distributed._symmetric_memory._nvshmem_triton import NvshmemLibFinder
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            legacy_dir = os.path.join(tmpdir, "legacy")
+            legacy = self._touch(legacy_dir, "libnvshmem_device.bc")
+            with (
+                mock.patch.object(NvshmemLibFinder, "_device_lib_cache", {}),
+                mock.patch.dict(os.environ, {"NVSHMEM_LIB_DIR": legacy_dir}),
+                mock.patch("torch.cuda.is_initialized", return_value=False),
+                mock.patch("torch.cuda.is_available", return_value=False),
+                mock.patch("torch.cuda.get_device_capability") as mock_cap,
+            ):
+                self.assertEqual(NvshmemLibFinder.find_device_library(), legacy)
+                self.assertEqual(NvshmemLibFinder.find_device_library(), legacy)
+                mock_cap.assert_not_called()
+
+            per_sm_dir = os.path.join(tmpdir, "per_sm")
+            for sm in (80, 90, 100):
+                self._touch(per_sm_dir, f"libnvshmem_device_sm_{sm}.bc")
+            legacy_alias = os.path.join(per_sm_dir, "libnvshmem_device.bc")
+            try:
+                os.symlink("libnvshmem_device_sm_90.bc", legacy_alias)
+            except OSError:
+                self._touch(per_sm_dir, "libnvshmem_device.bc")
+
+            with (
+                mock.patch.object(NvshmemLibFinder, "_device_lib_cache", {}),
+                mock.patch.dict(os.environ, {"NVSHMEM_LIB_DIR": per_sm_dir}),
+                mock.patch("torch.cuda.is_initialized", return_value=True),
+                mock.patch("torch.cuda.is_available", return_value=True),
+            ):
+                for cap, expected_sm in [((10, 0), 100), ((10, 3), 100), ((8, 6), 80)]:
+                    with mock.patch(
+                        "torch.cuda.get_device_capability", return_value=cap
+                    ) as mock_cap:
+                        self.assertEqual(
+                            NvshmemLibFinder.find_device_library(device=1),
+                            os.path.join(
+                                per_sm_dir, f"libnvshmem_device_sm_{expected_sm}.bc"
+                            ),
+                        )
+                        mock_cap.assert_called_once_with(1)
+
+                with (
+                    mock.patch(
+                        "torch.cuda.get_device_capability", return_value=(10, 0)
+                    ),
+                    mock.patch.object(
+                        NvshmemLibFinder,
+                        "_find_device_library_in_dir",
+                        side_effect=AssertionError("expected cache hit"),
+                    ),
+                ):
+                    self.assertEqual(
+                        NvshmemLibFinder.find_device_library(device="cuda:0"),
+                        os.path.join(per_sm_dir, "libnvshmem_device_sm_100.bc"),
+                    )
+
+            sm90_only = os.path.join(tmpdir, "sm90_only")
+            self._touch(sm90_only, "libnvshmem_device_sm_90.bc")
+            with (
+                mock.patch.object(NvshmemLibFinder, "_device_lib_cache", {}),
+                mock.patch.dict(os.environ, self._env_without_lib_dir(), clear=True),
+                mock.patch.object(
+                    NvshmemLibFinder,
+                    "_get_loaded_nvshmem_host_dir",
+                    return_value=sm90_only,
+                ),
+                mock.patch.object(
+                    NvshmemLibFinder, "_get_search_paths", return_value=[legacy_dir]
+                ),
+            ):
+                with (
+                    mock.patch("torch.cuda.is_initialized", return_value=False),
+                    mock.patch("torch.cuda.is_available", return_value=False),
+                    self.assertRaisesRegex(RuntimeError, "CUDA is not available"),
+                ):
+                    NvshmemLibFinder.find_device_library()
+
+                with (
+                    mock.patch("torch.cuda.is_initialized", return_value=True),
+                    mock.patch("torch.cuda.is_available", return_value=True),
+                    mock.patch("torch.cuda.get_device_capability", return_value=(8, 0)),
+                    self.assertRaisesRegex(
+                        RuntimeError, r"No compatible NVSHMEM device bitcode.*sm_80"
+                    ),
+                ):
+                    NvshmemLibFinder.find_device_library()
+
+            with (
+                mock.patch.object(NvshmemLibFinder, "_device_lib_cache", {}),
+                mock.patch.dict(os.environ, self._env_without_lib_dir(), clear=True),
+                mock.patch.object(
+                    NvshmemLibFinder, "_get_loaded_nvshmem_host_dir", return_value=None
+                ),
+                mock.patch.object(
+                    NvshmemLibFinder,
+                    "_get_search_paths",
+                    return_value=[sm90_only, legacy_dir],
+                ),
+                mock.patch("torch.cuda.is_initialized", return_value=True),
+                mock.patch("torch.cuda.is_available", return_value=True),
+                mock.patch("torch.cuda.get_device_capability", return_value=(8, 0)),
+            ):
+                self.assertEqual(NvshmemLibFinder.find_device_library(), legacy)
+
+    def test_discovery_precedence_and_fallbacks(self) -> None:
+        from torch.distributed._symmetric_memory._nvshmem_triton import NvshmemLibFinder
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            deleted_dir = os.path.join(tmpdir, "deleted_nvshmem")
+            loaded_dir = os.path.join(tmpdir, "loaded_nvshmem")
+            other_dir = os.path.join(tmpdir, "other_nvshmem")
+            torch_dir = os.path.join(tmpdir, "torch")
+            torch_lib = os.path.join(torch_dir, "lib")
+            origin_nv = os.path.normpath(
+                os.path.join(torch_lib, "..", "..", "nvidia", "nvshmem", "lib")
+            )
+            platlib_root = os.path.join(tmpdir, "plat-packages")
+            platlib_nv = os.path.join(platlib_root, "nvidia", "nvshmem", "lib")
+
+            self._touch(deleted_dir, "libnvshmem_device.bc")
+            loaded_bc = self._touch(loaded_dir, "libnvshmem_device.bc")
+            other_bc = self._touch(other_dir, "libnvshmem_device.bc")
+            rpath_bc = self._touch(origin_nv, "libnvshmem_device.bc")
+            platlib_bc = self._touch(platlib_nv, "libnvshmem_device.bc")
+            self._touch(torch_lib, "libtorch_nvshmem.so")
+
+            fake_maps = (
+                f"7e00-7e10 r-xp 0000 08:01 1  {deleted_dir}/libnvshmem_host.so.3 (deleted)\n"
+                f"7f00-7f10 r-xp 0000 08:01 2  {loaded_dir}/libnvshmem_host.so.3\n"
+            )
+            ambiguous_maps = (
+                f"7f00-7f10 r-xp 0000 08:01 1  {loaded_dir}/libnvshmem_host.so.3\n"
+                f"7f20-7f30 r-xp 0000 08:01 2  {other_dir}/libnvshmem_host.so.3\n"
+            )
+            fake_readelf = subprocess.CompletedProcess(
+                args=["readelf", "-d"],
+                returncode=0,
+                stdout=(
+                    " 0x000000000000001d (RUNPATH) Library runpath: "
+                    "[${ORIGIN}/../../nvidia/nvshmem/lib:$ORIGIN/alt_nvshmem]\n"
+                ),
+            )
+
+            with (
+                mock.patch.object(NvshmemLibFinder, "_device_lib_cache", {}),
+                mock.patch.dict(os.environ, self._env_without_lib_dir(), clear=True),
+                mock.patch(
+                    "torch._utils_internal.get_file_path", return_value=torch_dir
+                ),
+                mock.patch("sysconfig.get_path", return_value=platlib_root),
+            ):
+                with (
+                    mock.patch.object(
+                        NvshmemLibFinder, "_read_proc_self_maps", return_value=fake_maps
+                    ),
+                    mock.patch("subprocess.run", return_value=fake_readelf),
+                ):
+                    self.assertEqual(NvshmemLibFinder.find_device_library(), loaded_bc)
+
+                NvshmemLibFinder._device_lib_cache.clear()
+                with mock.patch.object(
+                    NvshmemLibFinder,
+                    "_read_proc_self_maps",
+                    return_value=ambiguous_maps,
+                ):
+                    with self.assertRaisesRegex(
+                        RuntimeError,
+                        r"Multiple NVSHMEM host libraries are loaded.*NVSHMEM_LIB_DIR",
+                    ):
+                        NvshmemLibFinder.find_device_library()
+                    with mock.patch.dict(os.environ, {"NVSHMEM_LIB_DIR": other_dir}):
+                        self.assertEqual(
+                            NvshmemLibFinder.find_device_library(), other_bc
+                        )
+
+                NvshmemLibFinder._device_lib_cache.clear()
+                with mock.patch.object(
+                    NvshmemLibFinder, "_get_loaded_nvshmem_host_dir", return_value=None
+                ):
+                    with mock.patch("subprocess.run", return_value=fake_readelf):
+                        self.assertEqual(
+                            NvshmemLibFinder.find_device_library(), rpath_bc
+                        )
+                    NvshmemLibFinder._device_lib_cache.clear()
+                    with mock.patch(
+                        "subprocess.run", side_effect=FileNotFoundError("readelf")
+                    ):
+                        self.assertEqual(
+                            NvshmemLibFinder.find_device_library(), platlib_bc
+                        )
+
+    def test_requires_nvshmem_lazy_resolution_and_hook_chaining(self) -> None:
+        from torch.utils._triton import has_triton_package
+
+        if not has_triton_package():
+            self.skipTest("Triton package is not installed")
+
+        import triton
+        from triton.runtime.jit import JITFunction
+
+        from torch.distributed._symmetric_memory._nvshmem_triton import (
+            NvshmemKernelRegistry,
+            NvshmemLibFinder,
+            requires_nvshmem,
+        )
+
+        dummy_jit = mock.MagicMock(spec=JITFunction)
+        dummy_jit.fn = mock.MagicMock()
+        dummy_jit.fn.__name__ = "_test_lazy_nvshmem_kernel"
+        dummy_jit.run.return_value = "ok"
+
+        unrelated_fn = mock.MagicMock()
+        unrelated_fn.jit_function.fn.__name__ = "_test_unrelated_triton_kernel"
+
+        pre_calls: list[object] = []
+
+        def pre_hook(*args: object, **kwargs: object) -> None:
+            pre_calls.append(kwargs["fn"])
+
+        mock_cumodule_init = mock.MagicMock()
+
+        with (
+            triton.knobs.runtime.scope(),
+            mock.patch.object(
+                NvshmemLibFinder,
+                "find_device_library",
+                return_value="/tmp/fake_sm_100.bc",
+            ) as mock_find,
+            mock.patch.object(
+                torch._C._distributed_c10d,
+                "_nvshmemx_cumodule_init",
+                mock_cumodule_init,
+                create=True,
+            ),
+        ):
+            triton.knobs.runtime.jit_post_compile_hook = pre_hook
+            try:
+                wrapped = requires_nvshmem(dummy_jit)
+                mock_find.assert_not_called()
+                self.assertIs(triton.knobs.runtime.jit_post_compile_hook, pre_hook)
+
+                self.assertEqual(wrapped[(1,)](1), "ok")
+                mock_find.assert_called_once_with()
+                self.assertEqual(
+                    dummy_jit.run.call_args.kwargs["extern_libs"],
+                    {"libnvshmem_device": "/tmp/fake_sm_100.bc"},
+                )
+                chained = triton.knobs.runtime.jit_post_compile_hook
+                self.assertIsNotNone(chained)
+                self.assertIs(getattr(chained, "__wrapped__", None), pre_hook)
+                self.assertEqual(wrapped[(1,)](1), "ok")
+                self.assertIs(triton.knobs.runtime.jit_post_compile_hook, chained)
+
+                chained(fn=unrelated_fn)
+                self.assertEqual(pre_calls, [unrelated_fn])
+                mock_cumodule_init.assert_not_called()
+            finally:
+                NvshmemKernelRegistry.deregister("_test_lazy_nvshmem_kernel")
+
+    def test_import_and_decoration_do_not_initialize_cuda(self) -> None:
+        from torch.utils._triton import has_triton_package
+
+        if not has_triton_package():
+            self.skipTest("Triton package is not installed")
+
+        script = textwrap.dedent(
+            """
+            import torch
+            import triton
+            from torch.distributed._symmetric_memory._nvshmem_triton import (
+                requires_nvshmem,
+            )
+
+            @requires_nvshmem
+            @triton.jit
+            def _cold_import_dummy_kernel(x):
+                pass
+
+            assert not torch.cuda.is_initialized()
+            assert triton.knobs.runtime.jit_post_compile_hook is None
+            """
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            script_path = os.path.join(tmpdir, "check_cold_import.py")
+            with open(script_path, "w") as f:
+                f.write(script)
+            result = subprocess.run(
+                [sys.executable, script_path],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+        self.assertEqual(
+            result.returncode,
+            0,
+            f"Subprocess failed:\nSTDOUT:\n{result.stdout}\nSTDERR:\n{result.stderr}",
+        )
 
 
 if __name__ == "__main__":
