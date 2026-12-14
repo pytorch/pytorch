@@ -5183,6 +5183,15 @@ transfers and reusing CPU buffers.
     set ``requires_grad=False``. This is because only tensors with
     floating-point or complex dtypes can require gradients.
 
+.. note::
+
+    The ATen overload ``aten::to.dtype_layout`` is not an additional Python
+    ``Tensor.to`` signature. It accepts ``layout`` and ``pin_memory`` options at
+    the operator level, but it does not convert between different tensor layouts.
+    The Python method does not accept these options. For explicit layout or pinned
+    memory operations, see :meth:`~torch.Tensor.to_sparse`,
+    :meth:`~torch.Tensor.to_dense`, and :meth:`~torch.Tensor.pin_memory`.
+
 Here are the ways to call ``to``:
 
 .. method:: to(dtype, non_blocking=False, copy=False, memory_format=torch.preserve_format) -> Tensor
