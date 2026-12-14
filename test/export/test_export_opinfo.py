@@ -36,7 +36,6 @@ export_failures = {
     xfail("equal"),
     xfail("linalg.lstsq"),
     xfail("linalg.lstsq", "grad_oriented"),
-    xfail("nn.functional.ctc_loss"),
     xfail("nn.functional.gaussian_nll_loss"),
     xfail("tensor_split"),
 }
@@ -71,6 +70,9 @@ fake_export_no_gpu_failures = {
 
 # CUDA-specific skip set generation
 fake_export_failures_cuda = fake_export_failures.copy()
+if not torch.cuda.is_available():
+    # _use_cudnn_ctc_loss.Tensor has no fake impl
+    fake_export_failures_cuda.add(xfail("nn.functional.ctc_loss"))
 if not torch.backends.cuda.is_built():
     fake_export_failures_cuda |= fake_export_no_gpu_failures
 
