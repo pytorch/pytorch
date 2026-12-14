@@ -9100,9 +9100,7 @@ class Scheduler:
                 the pair alone makes the fusion depend on which pair is
                 benchmarked first and on timing noise between them. template_ms
                 and node2_ms are their unfused times."""
-                from torch._inductor.codegen.simd import (
-                    tile_fits_reduction_epilogue,
-                )
+                from torch._inductor.codegen.simd import tile_fits_reduction_epilogue
                 from torch._inductor.codegen.triton import (
                     template_reduction_epilogue_supported,
                 )
@@ -9111,9 +9109,7 @@ class Scheduler:
                     """Whether choice's output tile holds the epilogue of
                     fused_nodes; node2's fusion only checked it for node2."""
                     *_, epilogue_nodes = (
-                        BaseSchedulerNode.get_prologue_template_epilogue(
-                            fused_nodes
-                        )
+                        BaseSchedulerNode.get_prologue_template_epilogue(fused_nodes)
                     )
                     return template_reduction_epilogue_supported(
                         # pyrefly: ignore [bad-argument-type]
@@ -9124,7 +9120,6 @@ class Scheduler:
                         # pyrefly: ignore [bad-argument-type]
                         multi_node,
                         epilogue_nodes,
-                        choice.output_two_ctas,
                     )
 
                 def fused_ms(fused_nodes: list[BaseSchedulerNode]) -> float:
