@@ -91,10 +91,12 @@ from torch.testing._internal.common_device_type import (
 from torch.testing._internal.common_utils import (
     find_library_location,
     HardwareClassification,
+    instantiate_parametrized_tests,
     IS_FBCODE,
     IS_MACOS,
     IS_SANDCASTLE,
     IS_WINDOWS,
+    parametrize,
     run_tests,
     skipIfCrossRef,
     skipIfRocm,
@@ -592,7 +594,6 @@ class InputModuleWithNestedSubclass(torch.nn.Module):
         return x + a
 
 
-@unittest.skipIf(IS_WINDOWS, "Windows isn't supported for this case")
 @unittest.skipIf(not torchdynamo.is_dynamo_supported(), "dynamo isn't support")
 class TestExport(TestCase):
     def _test_export_same_as_eager(self, f, args, kwargs=None):
@@ -1702,7 +1703,7 @@ def forward(self, x):
     detach_default_3 = torch.ops.aten.detach.default(view_default_3);  view_default_3 = None
     sdpa_mask0 = self.sdpa_mask0
     sdpa_score0 = self.sdpa_score0
-    flex_attention = torch.ops.higher_order.flex_attention(detach_default_1, detach_default_2, detach_default_3, sdpa_score0, (128, 128, to_dtype_3, to_dtype_4, to_dtype_6, to_dtype_7, to_dtype_9, to_dtype_10, to_dtype_12, to_dtype_13, None, None, None, None, 128, 128, sdpa_mask0), 0.125, {'BACKEND': 'AUTO', 'PRESCALE_QK': False, 'ROWS_GUARANTEED_SAFE': False, 'BLOCKS_ARE_CONTIGUOUS': False, 'WRITE_DQ': True, 'OUTPUT_LOGSUMEXP': False, 'OUTPUT_MAX': False}, (), (detach_default,));  detach_default_1 = detach_default_2 = detach_default_3 = sdpa_score0 = to_dtype_3 = to_dtype_4 = to_dtype_6 = to_dtype_7 = to_dtype_9 = to_dtype_10 = to_dtype_12 = to_dtype_13 = sdpa_mask0 = detach_default = None
+    flex_attention = torch.ops.higher_order.flex_attention(detach_default_1, detach_default_2, detach_default_3, sdpa_score0, (128, 128, to_dtype_3, to_dtype_4, to_dtype_6, to_dtype_7, to_dtype_9, to_dtype_10, to_dtype_12, to_dtype_13, None, None, None, None, 128, 128, sdpa_mask0), 0.125, {'BACKEND': 'AUTO', 'PRESCALE_QK': False, 'ROWS_GUARANTEED_SAFE': False, 'BLOCKS_ARE_CONTIGUOUS': False, 'WRITE_DQ': True, 'OUTPUT_LOGSUMEXP': False, 'OUTPUT_MAX': False}, (), (detach_default,), out_dtype = None);  detach_default_1 = detach_default_2 = detach_default_3 = sdpa_score0 = to_dtype_3 = to_dtype_4 = to_dtype_6 = to_dtype_7 = to_dtype_9 = to_dtype_10 = to_dtype_12 = to_dtype_13 = sdpa_mask0 = detach_default = None
     getitem = flex_attention[0]
     getitem_1 = flex_attention[1];  getitem_1 = None
     getitem_2 = flex_attention[2];  flex_attention = getitem_2 = None
@@ -4172,6 +4173,11 @@ def forward(self, add_tensor):
         self.assertEqual(ep.module()(x, x), model(x, x))
         self.assertEqual(ep.module()(x, y), model(x, y))
 
+    # Disabled on every other platform by https://github.com/pytorch/pytorch/issues/198148
+    # (flaky); Windows is not on that issue's platform list.
+    @unittest.skipIf(
+        IS_WINDOWS, "flaky, see https://github.com/pytorch/pytorch/issues/198148"
+    )
     def test_non_strict_export_distribution_validation(self):
         prev_validate_args = torch.distributions.Distribution._validate_args
         torch.distributions.Distribution.set_default_validate_args(True)
@@ -17425,6 +17431,45 @@ graph():
         self.assertEqual(filtered_nn_module_stack[0], "sub_net.0")
         self.assertEqual(filtered_nn_module_stack[1], "sub_net.2")
 
+    def test_cond_branch_tracers_share_module_maps(self):
+        from torch.fx.experimental.proxy_tensor import _ModuleStackTracer
+
+        class M(torch.nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                linears = [torch.nn.Linear(4, 4) for _ in range(4)]
+                self.experts = torch.nn.ModuleList(linears)
+                self.shared = self.experts[0]
+
+            def forward(self, x):
+                for e in self.experts:
+                    x = torch.cond(x.sum() > 0, e, torch.clone, (x,))
+                return self.shared(x)
+
+        # submodule_paths is reset to None after each trace, so record it at init.
+        paths = {}
+        children = []
+        orig_init = _ModuleStackTracer.__init__
+
+        def init(self, *args, parent=None, **kwargs):
+            orig_init(self, *args, parent=parent, **kwargs)
+            paths[self] = self.submodule_paths
+            if parent is not None:
+                children.append((self, parent))
+
+        m = M()
+        with patch.object(_ModuleStackTracer, "__init__", init):
+            ep = export(m, (torch.randn(4),), strict=False)
+
+        self.assertGreater(len(children), 0)
+        for child, parent in children:
+            self.assertIsNotNone(paths[child])
+            self.assertIs(paths[child], paths[parent])
+            self.assertEqual(child.enable_attr_proxy, parent.enable_attr_proxy)
+        self.assertTrue(any(child.enable_attr_proxy for child, _ in children))
+        x = torch.randn(4)
+        self.assertEqual(ep.module()(x), m(x))
+
     def test_slice_nn_module_stack(self):
         class N(torch.nn.Module):
             def forward(self, x, y):
@@ -19026,10 +19071,7 @@ def forward(self, q, k, v):
     view_default_6 = torch.ops.aten.view.default(expand_default_5, [32, 256, 256]);  expand_default_5 = None
     bmm_default_1 = torch.ops.aten.bmm.default(view_default_6, view_default_4);  view_default_6 = view_default_4 = None
     view_default_7 = torch.ops.aten.view.default(bmm_default_1, [1, 32, 256, 128]);  bmm_default_1 = None
-    permute_default_1 = torch.ops.aten.permute.default(view_default_7, [2, 0, 1, 3]);  view_default_7 = None
-    clone_default_2 = torch.ops.aten.clone.default(permute_default_1, memory_format = torch.contiguous_format);  permute_default_1 = None
-    permute_default_2 = torch.ops.aten.permute.default(clone_default_2, [1, 2, 0, 3]);  clone_default_2 = None
-    return (permute_default_2,)""",
+    return (view_default_7,)""",
             )
         # test backend check for invalid inputs
         error_type = (
@@ -19151,9 +19193,89 @@ def forward(self, q, k, v):
         self.assertEqual(ep.module()(x), model(x))
 
 
+@instantiate_parametrized_tests
 @unittest.skipIf(not torchdynamo.is_dynamo_supported(), "dynamo isn't support")
 class TestOneOffModelExportResult(TestCase):
     hw_classification = HardwareClassification.GENERIC
+
+    @parametrize("sequence_first", [True, False])
+    @parametrize("dynamic", [False, True])
+    def test_cpu_flash_attention_projection_layout(self, sequence_first, dynamic):
+        from torch.nn.attention import sdpa_kernel, SDPBackend
+
+        class AttentionProjection(torch.nn.Module):
+            def __init__(self, sequence_first):
+                super().__init__()
+                self.sequence_first = sequence_first
+
+            def forward(self, q, k, v):
+                output = F.scaled_dot_product_attention(q, k, v)
+                if self.sequence_first:
+                    # MHA projects from (L, N, H, E).
+                    output = output.permute(2, 0, 1, 3)
+                else:
+                    # BERT-style attention projects from (N, L, H, E).
+                    output = output.transpose(1, 2)
+                return output.contiguous().view(
+                    q.shape[0] * q.shape[2], q.shape[1] * q.shape[3]
+                )
+
+        def inputs(batch, sequence, sequence_first):
+            if sequence_first:
+                query = torch.randn(sequence, batch, 4, 8).permute(1, 2, 0, 3)
+            else:
+                query = torch.randn(batch, sequence, 4, 8).transpose(1, 2)
+            return query, torch.randn_like(query), torch.randn_like(query)
+
+        with sdpa_kernel(SDPBackend.FLASH_ATTENTION):
+            model = AttentionProjection(sequence_first)
+            example_inputs = inputs(3, 5, sequence_first)
+            dynamic_shapes = None
+            if dynamic:
+                shape = {
+                    0: Dim("batch", min=2),
+                    2: Dim("sequence", min=2),
+                }
+                dynamic_shapes = (shape, shape, shape)
+            ep = export(model, example_inputs, dynamic_shapes=dynamic_shapes)
+            decomposed = ep.run_decompositions()
+            targets = {
+                node.target
+                for node in decomposed.graph.nodes
+                if node.op == "call_function"
+            }
+            self.assertNotIn(
+                torch.ops.aten.scaled_dot_product_attention.default, targets
+            )
+            self.assertNotIn(
+                torch.ops.aten._scaled_dot_product_flash_attention_for_cpu.default,
+                targets,
+            )
+            self.assertNotIn(torch.ops.aten.as_strided.default, targets)
+            self.assertNotIn(torch.ops.aten.as_strided_copy.default, targets)
+            self.assertEqual(
+                decomposed.module()(*example_inputs), model(*example_inputs)
+            )
+            if dynamic:
+                other_inputs = inputs(4, 7, sequence_first)
+                self.assertEqual(
+                    decomposed.module()(*other_inputs), model(*other_inputs)
+                )
+
+    def test_cpu_flash_attention_sym_batch_size(self):
+        from torch.nn.attention import sdpa_kernel, SDPBackend
+
+        class M(torch.nn.Module):
+            def forward(self, x, mask):
+                x = x[mask]
+                q = x.view(x.shape[0], x.shape[1], 4, 8).transpose(1, 2)
+                out = F.scaled_dot_product_attention(q, q, q).transpose(1, 2)
+                return out.contiguous().view(-1, 32)
+
+        inputs = (torch.randn(3, 5, 32), torch.tensor([True, False, True]))
+        with sdpa_kernel(SDPBackend.FLASH_ATTENTION):
+            ep = export(M(), inputs).run_decompositions()
+            self.assertEqual(ep.module()(*inputs), M()(*inputs))
 
     def test_scaled_dot_product_attention_cpu(self):
         """
