@@ -7251,7 +7251,12 @@ class Scheduler:
         node.node == None, so derive their context from the underlying nodes.
         """
         if node.node is not None:
-            return node.node.get_mempool()
+            pool = node.node.get_mempool()
+            # Stride-fix copies can be created after FX lowering, while the
+            # enclosing HOP's pool is still active.
+            if pool is not None and V.graph._inherited_mempools.get(pool[1]) == pool[0]:
+                return None
+            return pool
 
         mempools = OrderedSet(
             self._get_node_mempool(subnode)
@@ -13771,6 +13776,22 @@ class Scheduler:
                 parent_wrapper_code=parent_wrapper_code,
                 partition_signatures=signature,
             )
+            if not isinstance(V.graph.wrapper_code, SubgraphPythonWrapperCodegen):
+                raise AssertionError(
+                    "expected wrapper_code to be a SubgraphPythonWrapperCodegen"
+                )
+            if (
+                self.default_device_context is not None
+                and self._has_multi_stream_nodes()
+            ):
+                V.graph.wrapper_code.codegen_partition_stream_bindings(
+                    (
+                        self.get_node_stream(node)
+                        for node in partition
+                        if not isinstance(node, NopKernelSchedulerNode)
+                    ),
+                    self.stream_idx_to_user_obj_idx,
+                )
             # V.graph.removed_buffers is global to the wrapper. Only buffers added
             # while codegening this partition should be removed from this signature.
             removed_buffers_before_codegen = V.graph.removed_buffers.copy()
@@ -13784,10 +13805,6 @@ class Scheduler:
             # and recorded in V.graph.removed_buffers. So we cleanup signature and write
             # prefix (i.e., generating call function and return outputs) after we have
             # codegen the partition.
-            if not isinstance(V.graph.wrapper_code, SubgraphPythonWrapperCodegen):
-                raise AssertionError(
-                    "expected wrapper_code to be a SubgraphPythonWrapperCodegen"
-                )
             removed_buffers_during_codegen = (
                 V.graph.removed_buffers - removed_buffers_before_codegen
             )
@@ -13806,6 +13823,16 @@ class Scheduler:
             [node.get_name() for node in signature.output_nodes]
         )
 
+    def _get_num_streams(self) -> int:
+        if not self._has_multi_stream_nodes():
+            return 1
+        return max((self.get_node_stream(node) for node in self.nodes), default=0) + 1
+
+    def _flush_and_exit_stream_ctx(self) -> None:
+        self.flush()
+        if self.current_stream_idx is not None:
+            self.generate_stream_ctx_exit()
+
     def use_default_device_context(
         self, partitions: list[PartitionType], signatures: list[GraphPartitionSignature]
     ) -> contextlib.AbstractContextManager[None]:
@@ -13818,7 +13845,9 @@ class Scheduler:
                 if self.default_device_context.index is None:
                     raise AssertionError("device should have an index")
                 V.graph.wrapper_code.codegen_device_guard_enter(
-                    self.default_device_context.index
+                    self.default_device_context.index,
+                    self._get_num_streams(),
+                    self.stream_idx_to_user_obj_idx,
                 )
 
             try:
@@ -13839,7 +13868,8 @@ class Scheduler:
         # Entering a device context takes 60 microseconds and exiting a device
         # context takes 20 microseconds. If all graph partitions and
         # cudagraph-unsafe ops happen on the same device, we can share the
-        # device context.
+        # device context. Each generated partition binds the streams it uses
+        # locally so its default stream is the current stream during capture.
 
         if len(partitions) == 1 and not signatures[0].skip_cudagraph:
             # If there is only 1 cudagraph partition, the device context
@@ -14050,39 +14080,23 @@ class Scheduler:
                 )
 
             if device := node.get_device():
-                if (
-                    device != self.current_device
-                    or node.is_extern()
-                    or node.is_template()
-                ):
-                    self.flush()
                 if device != self.current_device:
+                    self._flush_and_exit_stream_ctx()
                     if self.current_device and device_need_guard(
                         self.current_device.type
                     ):
-                        # Exit stream context before exiting device guard
-                        if self.current_stream_idx is not None:
-                            self.generate_stream_ctx_exit()
                         V.graph.wrapper_code.codegen_device_guard_exit()
                     self.current_device = device
                     if device_need_guard(device.type):
                         if device.index is None:
                             raise AssertionError("device should have an index")
-                        # Compute num_streams if we have multi-stream nodes
-                        num_streams = 1
-                        if self._has_multi_stream_nodes():
-                            # Count unique streams (excluding default stream 0)
-                            unique_streams = OrderedSet(
-                                self.get_node_stream(n) for n in self.nodes
-                            )
-                            num_streams = (
-                                max(unique_streams) + 1 if unique_streams else 1
-                            )
                         V.graph.wrapper_code.codegen_device_guard_enter(
                             device.index,
-                            num_streams,
+                            self._get_num_streams(),
                             self.stream_idx_to_user_obj_idx,
                         )
+                elif node.is_extern() or node.is_template():
+                    self.flush()
 
             node_mempool = None
             mempool_ctx_entered = False
@@ -14095,9 +14109,7 @@ class Scheduler:
                 # that only applies to the current scheduler node. If a stream
                 # context from the previous node is still open, close it first so
                 # the generated order is use_mem_pool outer, stream inner.
-                self.flush()
-                if self.current_stream_idx is not None:
-                    self.generate_stream_ctx_exit()
+                self._flush_and_exit_stream_ctx()
                 V.graph.wrapper_code.codegen_cuda_mempool_enter(node_mempool)
                 mempool_ctx_entered = True
 
@@ -14115,7 +14127,7 @@ class Scheduler:
             # pool and on the same stream as the consuming kernel; inputs read
             # on multiple streams get one copy per stream.
             V.graph.wrapper_code.codegen_deferred_alignment_copies(
-                (dep.name for dep in node.read_writes.reads),
+                _real_dep_names(node.read_writes.reads),
                 stream_key[1],
             )
 
@@ -14197,9 +14209,7 @@ class Scheduler:
             if mempool_ctx_entered:
                 # Ensure backends that emit wrapper code at flush time still
                 # allocate and launch inside the active pool and stream.
-                self.flush()
-                if self.current_stream_idx is not None:
-                    self.generate_stream_ctx_exit()
+                self._flush_and_exit_stream_ctx()
                 V.graph.wrapper_code.codegen_cuda_mempool_exit()
 
             if all(isinstance(n, SchedulerNode) for n in node.get_nodes()):
@@ -14231,7 +14241,7 @@ class Scheduler:
         if self.current_stream_idx is not None:
             # Close the stream context inside the device guard, so the guard's
             # finally: stays outermost.
-            self.generate_stream_ctx_exit()
+            self._flush_and_exit_stream_ctx()
 
         if self.current_device != self.default_device_context:
             # when default_device_context is not None, we are codegen

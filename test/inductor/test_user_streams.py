@@ -7,6 +7,7 @@ assignments on nodes, including stream utilities, event management, and codegen.
 
 from __future__ import annotations
 
+import ast
 import re
 import unittest
 import unittest.mock
@@ -33,12 +34,13 @@ from torch._inductor.stream_constants import (
 )
 from torch._inductor.stream_utils import get_raw_stream_name, get_stream_name
 from torch._inductor.test_case import TestCase as InductorTestCase
-from torch._inductor.utils import IndentedBuffer
+from torch._inductor.utils import IndentedBuffer, run_and_get_code
 from torch._inductor.virtualized import V
 from torch.testing import FileCheck
 from torch.testing._internal.common_cuda import SM90OrLater, TEST_CUDA
 from torch.testing._internal.common_utils import (
     instantiate_parametrized_tests,
+    parametrize,
     skipIfXpu,
     TEST_WITH_ROCM,
     TEST_XPU,
@@ -384,6 +386,40 @@ finally:
 @xfailIfNoAcceleratorTriton
 class TestUserStreamCompile(InductorTestCase):
     """End-to-end tests for torch.compile with user stream contexts."""
+
+    @unittest.skipUnless(TEST_CUDA, "requires CUDA")
+    def test_reused_subgraph_stream(self):
+        seen = []
+
+        @torch.library.custom_op("stream_test::observe_stream", mutates_args=())
+        def observe(x: torch.Tensor) -> torch.Tensor:
+            seen.append(torch.cuda.current_stream().cuda_stream)
+            return x.sin()
+
+        @observe.register_fake
+        def _(x):
+            return torch.empty_like(x)
+
+        @torch.compiler.nested_compile_region
+        def region(x):
+            return observe(x)
+
+        s1, s2 = torch.cuda.Stream(), torch.cuda.Stream()
+
+        def fn(x):
+            s1.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(s1):
+                y = region(x)
+            s2.wait_stream(s1)
+            with torch.cuda.stream(s2):
+                z = region(y)
+            torch.cuda.current_stream().wait_stream(s2)
+            return y, z
+
+        x = torch.randn(128, device="cuda")
+        y, z = torch.compile(fn, fullgraph=True)(x)
+        self.assertEqual(seen, [s1.cuda_stream, s2.cuda_stream])
+        self.assertEqual((y, z), (x.sin(), x.sin().sin()))
 
     def test_backward_streams_weak_only_input(self):
         # The backward stream syncs read saved activations only as control_deps
@@ -3060,6 +3096,116 @@ class TestAOTIUserStreams(InductorTestCase):
             result = loaded(*inputs)
         return result, code
 
+    def assert_stream_guards(self, code):
+        # The parent alone already declares a guard. Check both child scopes.
+        blocks = code.split("// subgraph: ")
+        self.assertGreaterEqual(len(blocks), 3)
+        for block in blocks[:3]:
+            self.assertIn("_aoti_current_stream_guard;", block)
+
+    @unittest.skipUnless(TEST_CUDA, "requires CUDA")
+    @inductor_config.patch({"triton.force_cooperative_reductions": True})
+    def test_while_loop_workspace_scope(self):
+        class Model(torch.nn.Module):
+            def forward(self, x):
+                return torch.while_loop(
+                    lambda t: t.sum() < 1,
+                    lambda t: (t + t.sum() + 1,),
+                    (x,),
+                )
+
+        x = torch.zeros(2**20, device="cuda")
+        (y,), code = self._compile_and_run(Model(), (x,))
+        self.assertIn("semaphores_", code)
+        self.assertEqual(y, torch.ones_like(x))
+
+    @unittest.skipUnless(TEST_CUDA, "requires CUDA")
+    def test_cond_preserves_parent_stream(self):
+        caller = torch.cuda.current_stream().cuda_stream
+
+        @torch.library.custom_op("aoti_stream_test::on_side_stream", mutates_args=())
+        def on_side_stream(x: torch.Tensor) -> torch.Tensor:
+            return torch.full_like(x, torch.cuda.current_stream().cuda_stream != caller)
+
+        @on_side_stream.register_fake
+        def _(x):
+            return torch.empty_like(x)
+
+        class Model(torch.nn.Module):
+            def forward(self, x, pred):
+                side = torch.cuda.Stream()
+                ready = torch.cuda.current_stream().record_event()
+                with torch.cuda.stream(side):
+                    side.wait_event(ready)
+                    y = torch.cond(pred, torch.sin, torch.cos, (x,))
+                    result = on_side_stream(y)
+                    done = side.record_event()
+                done.wait()
+                return result
+
+        inputs = (torch.randn(32, device="cuda"), torch.tensor(True, device="cuda"))
+        result, code = self._compile_and_run(Model(), inputs)
+        self.assert_stream_guards(code)
+        self.assertEqual(result, torch.ones_like(inputs[0]))
+
+    @unittest.skipUnless(TEST_CUDA, "requires CUDA")
+    def test_while_loop_preserves_parent_stream(self):
+        caller = torch.cuda.current_stream().cuda_stream
+
+        @torch.library.custom_op(
+            "aoti_stream_test::on_side_stream_while", mutates_args=()
+        )
+        def on_side_stream_while(x: torch.Tensor) -> torch.Tensor:
+            return torch.full_like(x, torch.cuda.current_stream().cuda_stream != caller)
+
+        @on_side_stream_while.register_fake
+        def _(x):
+            return torch.empty_like(x)
+
+        class Model(torch.nn.Module):
+            def forward(self, x):
+                side = torch.cuda.Stream()
+                ready = torch.cuda.current_stream().record_event()
+                with torch.cuda.stream(side):
+                    side.wait_event(ready)
+                    (y,) = torch.while_loop(
+                        lambda t: (t.sum() < 10.0),
+                        lambda t: (t + 1.0,),
+                        (x,),
+                    )
+                    result = on_side_stream_while(y)
+                    done = side.record_event()
+                done.wait()
+                return y, result
+
+        inputs = (torch.zeros(4, device="cuda"),)
+        (y, result), code = self._compile_and_run(Model(), inputs)
+        self.assert_stream_guards(code)
+        self.assertEqual(y, torch.full_like(inputs[0], 3.0))
+        self.assertEqual(result, torch.ones_like(inputs[0]))
+
+    @unittest.skipUnless(TEST_CUDA, "requires CUDA")
+    @inductor_config.patch({"triton.autotune_at_compile_time": False})
+    def test_while_loop_mixed_device_guard_scope(self):
+        class Model(torch.nn.Module):
+            def forward(self, count, x):
+                # The CPU operand comes first so each subgraph enters CUDA itself.
+                return torch.while_loop(
+                    lambda count, x: x.sum() < 10.0,
+                    lambda count, x: (count + 1, x + 1.0),
+                    (count, x),
+                )
+
+        inputs = (torch.tensor(0, device="cpu"), torch.zeros(4, device="cuda"))
+        (count, y), code = self._compile_and_run(Model(), inputs)
+        # The JIT pass enters the device separately in the two loop scopes.
+        blocks = code.split("// subgraph: ")
+        self.assertGreaterEqual(len(blocks), 3)
+        for block in blocks[1:3]:
+            self.assertIn("device_guard(", block)
+        self.assertEqual(count, torch.full_like(inputs[0], 3))
+        self.assertEqual(y, torch.full_like(inputs[1], 3.0))
+
     @skipIfXpu(msg="intel/torch-xpu-ops/issues/5177")
     def test_record_wait_event_basic(self):
         class Model(torch.nn.Module):
@@ -3134,11 +3280,230 @@ class TestAOTIUserStreams(InductorTestCase):
             self._compile_and_run(model, inputs)
 
 
+@unittest.skipUnless(TEST_CUDA, "requires CUDA MemPool")
+@xfailIfNoAcceleratorTriton
+@instantiate_parametrized_tests
+class TestStreamMemPool(InductorTestCase):
+    def assert_allocated_in_pool(self, pool, *tensors):
+        addresses = {
+            block["address"]
+            for segment in pool.snapshot()
+            for block in segment["blocks"]
+        }
+        for tensor in tensors:
+            self.assertIn(tensor.data_ptr(), addresses)
+
+    @parametrize(
+        "hop_kind", ["cond", "while_loop", "invoke_subgraph", "inline_invoke_subgraph"]
+    )
+    def test_hop_side_stream_with_mem_pool(self, hop_kind):
+        """The HOP and its caller must allocate in the active user pool."""
+
+        @torch.compiler.nested_compile_region
+        def region_fn(a, p):
+            return torch.nn.functional.silu(a @ p)
+
+        stream = torch.cuda.Stream()
+        pool = torch.cuda.MemPool()
+
+        def fn(x, w):
+            with torch.cuda.use_mem_pool(pool):
+                event = torch.cuda.Event()
+                event.record()
+                with torch.cuda.stream(stream):
+                    stream.wait_event(event)
+                    if hop_kind == "cond":
+                        b = torch.cond(
+                            x.detach().sum() > 0,
+                            lambda a, p: torch.nn.functional.silu(a @ p),
+                            lambda a, p: torch.nn.functional.gelu(a @ p),
+                            (x, w),
+                        )
+                    elif hop_kind == "while_loop":
+                        _, b = torch.while_loop(
+                            lambda i, acc: i < 2,
+                            lambda i, acc: (i + 1, torch.nn.functional.silu(acc @ w)),
+                            (torch.zeros((), device="cuda", dtype=torch.int64), x),
+                        )
+                    else:
+                        b = region_fn(x, w)
+                    done = torch.cuda.Event()
+                    done.record()
+                a = torch.sin(x @ w) + 0.1
+                torch.cuda.current_stream().wait_event(done)
+                b.record_stream(torch.cuda.current_stream())
+                return a + b, b.detach()
+
+        x0 = torch.randn(16, 32, device="cuda") * 0.1
+        w0 = torch.randn(32, 32, device="cuda") * 0.1
+        # Exercise the retained call in inference and the inlined region in training.
+        requires_grad = hop_kind in ("cond", "inline_invoke_subgraph")
+        xe = x0.clone().requires_grad_(requires_grad)
+        we = w0.clone().requires_grad_(requires_grad)
+        expected = fn(xe, we)
+        if requires_grad:
+            expected[0].sum().backward()
+
+        xc = x0.clone().requires_grad_(requires_grad)
+        wc = w0.clone().requires_grad_(requires_grad)
+        with (
+            inductor_config.patch(graph_partition=True),
+            torch._dynamo.config.patch(
+                inline_single_use_invoke_subgraph=hop_kind != "invoke_subgraph"
+            ),
+        ):
+            compiled = torch.compile(fn, fullgraph=True)
+            actual = compiled(xc, wc)
+        self.assertEqual(actual, expected)
+        # Both the HOP result and the final addition must allocate in the user pool.
+        self.assert_allocated_in_pool(pool, *actual)
+        if requires_grad:
+            actual[0].sum().backward()
+            self.assertEqual((xc.grad, wc.grad), (xe.grad, we.grad))
+
+    def test_reused_subgraph_mem_pool(self):
+        @torch.compiler.nested_compile_region
+        def region(x):
+            return x.sin() + 2
+
+        def fn(x, trace_pool, pool_a, pool_b):
+            # Trace the shared body under a pool whose invocation will be eliminated.
+            with torch.cuda.use_mem_pool(trace_pool):
+                region(x)
+            with torch.cuda.use_mem_pool(pool_a):
+                first = region(x)
+            bridge = torch.cond(first.sum() > 0, torch.cos, torch.sin, (first,))
+            with torch.cuda.use_mem_pool(pool_b):
+                second = region(bridge)
+            return first, second
+
+        x = torch.randn(32, device="cuda")
+        trace_pool, a, b = (torch.cuda.MemPool() for _ in range(3))
+        with inductor_config.patch(graph_partition=True):
+            compiled = torch.compile(fn, fullgraph=True)
+            first, second = compiled(x, trace_pool, a, b)
+        self.assertEqual((first, second), fn(x, trace_pool, a, b))
+        self.assert_allocated_in_pool(a, first)
+        self.assert_allocated_in_pool(b, second)
+
+    @parametrize("use_loop", [False, True])
+    @inductor_config.patch(force_layout_optimization=True)
+    def test_stride_copy_in_pool(self, use_loop):
+        pool = torch.cuda.MemPool()
+
+        def fn(x, w, pred):
+            with torch.cuda.use_mem_pool(pool):
+                if use_loop:
+                    return torch.while_loop(
+                        lambda i, y: i < 1,
+                        lambda i, y: (i + 1, torch.conv2d(y, w, padding=1)),
+                        (torch.zeros((), device="cuda", dtype=torch.int64), x),
+                    )[1]
+                return torch.cond(
+                    pred,
+                    lambda x, w: torch.conv2d(x, w),
+                    lambda x, w: torch.conv2d(x, w) + 1,
+                    (x, w),
+                )
+
+        x = torch.randn(4, 8, 32, 32, device="cuda")
+        w = torch.randn(8, 8, 3, 3, device="cuda")
+        args = (x, w, torch.tensor(True, device="cuda"))
+        expected = fn(*args)
+        actual = torch.compile(fn, fullgraph=True)(*args)
+        self.assertEqual(actual, expected, exact_stride=True)
+        self.assert_allocated_in_pool(pool, actual)
+
+    def test_reused_subgraph_explicit_pool(self):
+        inner = torch.cuda.MemPool()
+        outer = torch.cuda.MemPool()
+
+        @torch.compiler.nested_compile_region
+        def region(x):
+            with torch.cuda.use_mem_pool(inner):
+                return x.sin()
+
+        def fn(x, first_pool):
+            with torch.cuda.use_mem_pool(first_pool):
+                y = region(x)
+            with torch.cuda.use_mem_pool(outer):
+                return y, region(y)
+
+        x = torch.randn(32, device="cuda")
+        compiled = torch.compile(fn, fullgraph=True)
+        # A first caller using the explicit inner pool must not suppress it.
+        for call in (fn, compiled):
+            with self.assertRaisesRegex(
+                RuntimeError, "already recording to mempool_id"
+            ):
+                call(x, inner)
+        actual = compiled(x, torch.cuda.MemPool())
+        self.assertEqual(actual, fn(x, outer))
+        self.assert_allocated_in_pool(inner, *actual)
+
+
 @unittest.skipIf(not TEST_GPU, "requires GPU")
 @torch._inductor.config.patch({"triton.cudagraphs": True})
 @xfailIfNoAcceleratorTriton
 class TestStreamCudagraphInteraction(InductorTestCase):
     """Tests for user streams under cudagraph capture (reduce-overhead mode)."""
+
+    def test_partition_stream_scope(self):
+        """Graph partitions share Runner.call's device guard while binding and
+        closing stream contexts per generated function (gh-205797, gh-206053).
+        """
+        stream = device_module.Stream()
+
+        def fn(x, w):
+            stream.wait_stream(device_module.current_stream())
+            with device_module.stream(stream):
+                pred = x.detach().sum() > 0
+                b = torch.cond(
+                    pred,
+                    lambda a, p: torch.nn.functional.silu(a @ p),
+                    lambda a, p: torch.nn.functional.gelu(a @ p),
+                    (x, w),
+                )
+            a = torch.sin(x @ w) + 0.1
+            device_module.current_stream().wait_stream(stream)
+            return a + b
+
+        x = torch.randn(16, 32, device=GPU_TYPE)
+        w = torch.randn(32, 32, device=GPU_TYPE)
+        expected = fn(x, w)
+
+        with inductor_config.patch(graph_partition=True):
+            compiled = torch.compile(fn, mode="reduce-overhead", fullgraph=True)
+            actual, codes = run_and_get_code(compiled, x, w)
+            self.assertEqual(actual, expected)
+            del actual
+            # Warmup, capture, and replay across multiple steps.
+            for _ in range(3):
+                torch.compiler.cudagraph_mark_step_begin()
+                self.assertEqual(compiled(x, w), expected)
+
+        (source,) = codes
+        module = ast.parse(source)
+        partitions = [
+            f
+            for f in module.body
+            if isinstance(f, ast.FunctionDef) and f.name.startswith("partition_")
+        ]
+        self.assertTrue(partitions)
+        used_streams = set()
+        for partition in partitions:
+            body = ast.unparse(partition)
+            self.assertNotIn("_DeviceGuard", body)
+            self.assertNotIn("_exchange_device(", body)
+            for name in re.findall(r"with (default_stream|stream[0-9]+):", body):
+                used_streams.add(name)
+                FileCheck().check(f"{name} = ").check(f"with {name}:").run(body)
+        self.assertIn("default_stream", used_streams)
+        FileCheck().check("def call(self, args):").check("= _exchange_device(").check(
+            "try:"
+        ).check("default_stream =").check("stream1 = _get_stream_by_index(").check(
+            "finally:"
+        ).check("_maybe_exchange_device(").run(source)
 
     def test_implicit_current_stream_with_cudagraphs(self):
         """Event record/wait with implicit current stream must work under cudagraph capture.
@@ -3260,7 +3625,6 @@ instantiate_parametrized_tests(TestGenericStreamCompile)
 instantiate_parametrized_tests(TestStreamIdentity)
 instantiate_parametrized_tests(TestPDLWithMultiStream)
 instantiate_parametrized_tests(TestAOTIUserStreams)
-instantiate_parametrized_tests(TestStreamCudagraphInteraction)
 
 
 @unittest.skipIf(not TEST_GPU, "requires GPU")

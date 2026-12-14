@@ -3181,6 +3181,10 @@ class CppWrapperCpu(PythonWrapperCodegen):
             if inductor_config_patches
             else contextlib.nullcontext()
         )
+        # Declarations in this C++ block are invisible to sibling subgraphs.
+        # Keep outer allocations visible, including their shared size updates.
+        outer_workspaces = self.allocated_workspaces
+        self.allocated_workspaces = outer_workspaces.copy()
         try:
             self.push_codegened_graph(subgraph.graph)
             with ctx:
@@ -3193,6 +3197,7 @@ class CppWrapperCpu(PythonWrapperCodegen):
                     )
                 self.codegen_subgraph_suffix(subgraph, outer_inputs, outer_outputs)
         finally:
+            self.allocated_workspaces = outer_workspaces
             self.pop_codegened_graph()
 
     def codegen_while_loop(self, while_loop, stack_output=False):
@@ -3247,6 +3252,8 @@ class CppWrapperCpu(PythonWrapperCodegen):
 
         def codegen_original_while_loop() -> None:
             self.writeline("while (1) {")
+            # Each subgraph owns its stream and device guards.
+            self.writeline("{")
             with self._preserve_device_guard_state():
                 self.writeline(EnterSubgraphLine(self, while_loop.cond_subgraph.graph))
                 self.codegen_subgraph(
@@ -3261,12 +3268,16 @@ class CppWrapperCpu(PythonWrapperCodegen):
                 self.writeline(f"if (!{cond_result}) break;")
 
                 self.writeline(ExitSubgraphLine(self))
+            self.writeline("}")
+            self.writeline("{")
+            with self._preserve_device_guard_state():
                 self.writeline(EnterSubgraphLine(self, while_loop.body_subgraph.graph))
                 self.codegen_subgraph(
                     while_loop.body_subgraph, body_outer_inputs, body_outer_outputs
                 )
                 self.writeline(ExitSubgraphLine(self))
-                self.writeline("}")
+            self.writeline("}")
+            self.writeline("}")
 
         if not V.graph.is_dual_wrapper_mode:
             return codegen_original_while_loop()
@@ -3282,17 +3293,22 @@ class CppWrapperCpu(PythonWrapperCodegen):
             self.set_writeline(jit_code, jit_code.writeline_jit),
         ):
             self.writeline("{")
+            self.writeline("{")
             with self._preserve_device_guard_state():
                 self.writeline(EnterSubgraphLine(self, while_loop.cond_subgraph.graph))
                 self.codegen_subgraph(
                     while_loop.cond_subgraph, cond_outer_inputs, cond_outer_outputs
                 )
                 self.writeline(ExitSubgraphLine(self))
+            self.writeline("}")
+            self.writeline("{")
+            with self._preserve_device_guard_state():
                 self.writeline(EnterSubgraphLine(self, while_loop.body_subgraph.graph))
                 self.codegen_subgraph(
                     while_loop.body_subgraph, body_outer_inputs, body_outer_outputs
                 )
                 self.writeline(ExitSubgraphLine(self))
+            self.writeline("}")
             self.writeline("}")
 
         aot_code = AotOnlyBuffer(initial_indent=self.wrapper_call._indent)
