@@ -24,6 +24,7 @@ from torch._inductor.utils import run_and_get_code
 from torch.testing._internal.common_utils import (
     HardwareClassification,
     run_tests,
+    serialTest,
     TestCase,
 )
 
@@ -449,6 +450,8 @@ class AllocatorBorrowScopeTest(TestCase):
         self.assertFalse(phantoms & cudagraph_pool_borrow._pool_block_ptrs(0, pool))
         self.assertFalse(state.phantoms)
 
+    # Graph b's 2 GiB intermediate needs more than CI's per-process memory cap.
+    @serialTest()
     def test_borrowed_block_still_used_on_a_side_stream_raises(self) -> None:
         # Freed while another stream still reads it (record_stream), the block
         # could be overwritten by the next replay.
