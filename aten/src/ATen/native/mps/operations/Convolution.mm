@@ -1415,7 +1415,7 @@ static Tensor mps_convolution_backward_weights(IntArrayRef weight_size,
       newCachedGraph->gradWeightTensor_ = gradWeightTensor;
     });
 
-    const bool contig_feeds = grad_weight_c.has_value() && desc_layout == kContiguous;
+    const bool contig_feeds = desc_layout == kContiguous;
     const auto grad_out_for_graph =
         contig_feeds ? grad_output_t.contiguous() : materialize_for_conv(grad_output_t, desc_layout);
     const auto input_for_graph = contig_feeds ? input_t.contiguous() : materialize_for_conv(input_t, desc_layout);
