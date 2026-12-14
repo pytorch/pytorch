@@ -70,7 +70,7 @@ from torch.testing import FileCheck
 from torch.testing._internal import common_utils
 from torch.testing._internal.common_cuda import SM90OrLater
 from torch.testing._internal.common_device_type import largeTensorTest
-from torch.testing._internal.common_utils import parametrize, skipIfWindows
+from torch.testing._internal.common_utils import parametrize
 from torch.testing._internal.inductor_utils import (
     get_func_call,
     GPU_TYPE,
@@ -1638,7 +1638,7 @@ def forward(self, x_1, output_1):
     @mock.patch.dict(_user_kernel_hops)
     def test_user_kernel_hop_dict_expanded_before_sync(self):
         # A sync between any DSL's functional HOP and its getitem gets a control_deps
-        # passing through a getitem inserted before the sync instead of the dict.
+        # passing through the getitem, moved before the sync, instead of the dict.
         from torch._functorch._aot_autograd.streams import (
             wrap_all_sync_nodes_with_control_deps,
         )
@@ -1656,12 +1656,14 @@ def forward(self, x_1, output_1):
         gm = make_fx(f, tracing_mode="fake")(torch.randn(4), torch.empty(4))
         graph = gm.graph
         (hop,) = graph.find_nodes(op="call_function", target=scale_functional)
+        (orig_getitem,) = hop.users
         with graph.inserting_after(hop):
             graph.call_function(torch.ops.streams.record_event.default, (0, 0))
         wrap_all_sync_nodes_with_control_deps(gm)
 
         (ctrl,) = graph.find_nodes(op="call_function", target=control_deps)
         (getitem,) = ctrl.args[2:]
+        self.assertIs(getitem, orig_getitem)
         self.assertEqual(getitem.args, (hop, "out"))
         self.assertLess(getitem, ctrl)
 
@@ -4746,11 +4748,10 @@ def forward(self, x_1, output_1):
                     backend.fw_graphs[0].code.strip(),
                     """\
 def forward(self, arg0_1, arg1_1, arg2_1):
-    zeros_like = torch.ops.aten.zeros_like.default(arg1_1, pin_memory = False)
-    add_2 = arg0_1 + 256;  arg0_1 = None
-    sub_1 = add_2 - 1;  add_2 = None
-    floordiv = sub_1 // 256;  sub_1 = None
-    triton_kernel_wrapper_functional_proxy = torch.ops.higher_order.triton_kernel_wrapper_functional(kernel_idx = 0, constant_args_idx = 0, grid = [(floordiv, 1, 1)], tma_descriptor_metadata = {'in_desc_ptr0': ('stable', ([256], 'triton.tools.tensor_descriptor', 'TensorDescriptor')), 'in_desc_ptr1': ('stable', ([256], 'triton.tools.tensor_descriptor', 'TensorDescriptor')), 'out_desc_ptr': ('stable', ([256], 'triton.tools.tensor_descriptor', 'TensorDescriptor'))}, kwargs = {'in_desc_ptr0': arg1_1, 'in_desc_ptr1': arg2_1, 'out_desc_ptr': zeros_like}, tensors_to_clone = ['out_desc_ptr'], launch_kwargs = ('BLOCK_SIZE',));  floordiv = arg1_1 = arg2_1 = zeros_like = None
+    add = arg1_1 + 255;  arg1_1 = None
+    floordiv = add // 256;  add = None
+    zeros_like = torch.ops.aten.zeros_like.default(arg0_1, pin_memory = False)
+    triton_kernel_wrapper_functional_proxy = torch.ops.higher_order.triton_kernel_wrapper_functional(kernel_idx = 0, constant_args_idx = 0, grid = [(floordiv, 1, 1)], tma_descriptor_metadata = {'in_desc_ptr0': ('stable', ([256], 'triton.tools.tensor_descriptor', 'TensorDescriptor')), 'in_desc_ptr1': ('stable', ([256], 'triton.tools.tensor_descriptor', 'TensorDescriptor')), 'out_desc_ptr': ('stable', ([256], 'triton.tools.tensor_descriptor', 'TensorDescriptor'))}, kwargs = {'in_desc_ptr0': arg0_1, 'in_desc_ptr1': arg2_1, 'out_desc_ptr': zeros_like}, tensors_to_clone = ['out_desc_ptr'], launch_kwargs = ('BLOCK_SIZE',));  floordiv = arg0_1 = arg2_1 = zeros_like = None
     getitem = triton_kernel_wrapper_functional_proxy['out_desc_ptr'];  triton_kernel_wrapper_functional_proxy = None
     return (getitem,)""",
                 )
@@ -8601,7 +8602,6 @@ else:
         gm = make_fx(f, tracing_mode=tracing_mode)(x, x)
         self.assertEqual(gm(x, x), x + x)
 
-    @skipIfWindows(msg="AOTI/Cpp_Wrapper have not enabled on Windows")
     @requires_gpu
     @inductor_config.patch("cpp_wrapper", True)
     @inductor_config.patch("triton.autotune_at_compile_time", True)
