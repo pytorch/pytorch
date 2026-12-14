@@ -640,8 +640,6 @@ class AsyncCompile:
                 return future.result()
 
         if compile_on_first_launch:
-            _set_triton_ptxas_path()
-            _set_triton_libdevice_path()
             kernel = load_kernel()
             kernel.set_compile_info(compile_id, is_backward)
             return kernel

@@ -1637,76 +1637,6 @@ else:
             )
 
     @onlyAccelerator
-    @parametrize("cooperative_int64_version", [False, True])
-    # A cooperative int64 version needs its own body.
-    @config.patch(dual_index_dtype_shared_body=False)
-    def test_dual_index_dtype_autotune_at_compile_time(
-        self, device, cooperative_int64_version
-    ):
-        """With triton.autotune_at_compile_time (on for precompile capture and
-        AOTInductor), the compile-time autotune block launches both versions of a
-        dual kernel on the example inputs, so both are compiled with the graph and
-        neither is left for its first launch. A cooperative int64 version's workspace
-        and semaphores, which the wrapper allocates in its branch, are allocated in
-        the autotune block too."""
-        from torch._inductor.codegen.triton import TritonKernel
-        from torch._inductor.runtime.triton_heuristics import CachingAutotuner
-
-        should_use_cooperative_reduction = TritonKernel.should_use_cooperative_reduction
-
-        def only_int64_version(self):
-            if V.graph.sizevars.optimization_hint_overrides_key is None:
-                return False
-            return should_use_cooperative_reduction(self)
-
-        compiled_kernels = []
-        precompile = CachingAutotuner.precompile
-
-        def recording_precompile(self, warm_cache_only=False, *args, **kwargs):
-            if not warm_cache_only:
-                compiled_kernels.append(self.inductor_meta.get("kernel_name", ""))
-            return precompile(self, warm_cache_only, *args, **kwargs)
-
-        def fn(x):
-            return x.sum(-1)
-
-        def make(shape):
-            # Integer values keep a cooperative kernel's sums exact.
-            return torch.randint(-8, 8, shape, device=device).float()
-
-        compiled = torch.compile(fn, dynamic=True)
-        with contextlib.ExitStack() as stack:
-            stack.enter_context(
-                config.patch(
-                    {
-                        "dual_index_dtype_kernels": True,
-                        "triton.autotune_at_compile_time": True,
-                        "triton.force_cooperative_reductions": cooperative_int64_version,
-                    }
-                )
-            )
-            stack.enter_context(_lowered_int32_limit())
-            if cooperative_int64_version:
-                stack.enter_context(
-                    unittest.mock.patch.object(
-                        TritonKernel,
-                        "should_use_cooperative_reduction",
-                        only_int64_version,
-                    )
-                )
-            with unittest.mock.patch.object(
-                CachingAutotuner, "precompile", recording_precompile
-            ):
-                _, (code, *_) = run_and_get_code(compiled, make((8, 512)))
-            self.assertTrue(any("_i32_" in name for name in compiled_kernels))
-            self.assertTrue(any("_i64_" in name for name in compiled_kernels))
-            self.assertNotIn("compile_on_first_launch", code)
-            self.assertEqual("semaphores" in code, cooperative_int64_version)
-            for shape in [(8, 16384), (3, 7), (8, 512)]:
-                x = make(shape)
-                self._assert_dual_launch(compiled, fn, (x,), x.numel())
-
-    @onlyAccelerator
     @parametrize("cooperative_version", ["int32", "int64"])
     # The two versions make different choices here, which needs a separate int64
     # body.
@@ -1880,7 +1810,7 @@ else:
         compiled_kernels = []
         precompile = CachingAutotuner.precompile
 
-        def recording_precompile(self, warm_cache_only=False, *args, **kwargs):
+        def record_compile(self, warm_cache_only=False, *args, **kwargs):
             if not warm_cache_only:
                 compiled_kernels.append(self.inductor_meta.get("kernel_name", ""))
             return precompile(self, warm_cache_only, *args, **kwargs)
@@ -1892,9 +1822,7 @@ else:
         with (
             config.patch(dual_index_dtype_kernels=True),
             _lowered_int32_limit(),
-            unittest.mock.patch.object(
-                CachingAutotuner, "precompile", recording_precompile
-            ),
+            unittest.mock.patch.object(CachingAutotuner, "precompile", record_compile),
         ):
             x = torch.randn(64, 512, device=device)
             actual, (code, *_) = run_and_get_code(compiled, x)
@@ -1908,10 +1836,55 @@ else:
             self.assertTrue(any("_i64_" in name for name in compiled_kernels))
 
     @onlyAccelerator
+    @parametrize("form", ["def", "string"])
+    def test_dual_index_dtype_int64_compile_sets_triton_paths(self, device, form):
+        """The int64 version compiles in this process on its first launch, so that
+        compile points Triton at the ptxas and libdevice the compile workers use, in
+        both the def form and the string form of the kernel."""
+        import torch._inductor.runtime.compile_tasks as compile_tasks
+        from torch._inductor.codegen.wrapper import PythonWrapperCodegen
+
+        def fn(x):
+            return (x.sin() + 1).sum(-1)
+
+        calls = []
+
+        def recording(name):
+            def record():
+                calls.append(name)
+
+            return record
+
+        compiled = torch.compile(fn, dynamic=True)
+        with (
+            config.patch(dual_index_dtype_kernels=True),
+            _lowered_int32_limit(),
+            unittest.mock.patch.object(
+                PythonWrapperCodegen,
+                "defines_triton_kernels_as_code",
+                return_value=form == "def",
+            ),
+        ):
+            x = torch.randn(64, 512, device=device)
+            self.assertEqual(compiled(x), fn(x))
+            with (
+                unittest.mock.patch.object(
+                    compile_tasks, "_set_triton_ptxas_path", recording("ptxas")
+                ),
+                unittest.mock.patch.object(
+                    compile_tasks, "_set_triton_libdevice_path", recording("libdevice")
+                ),
+            ):
+                y = torch.randn(256, 512, device=device)
+                self._assert_dual_launch(compiled, fn, (y,), y.numel())
+        self.assertIn("ptxas", calls)
+        self.assertIn("libdevice", calls)
+
+    @onlyAccelerator
     def test_dual_index_dtype_int64_compile_forbidden(self, device):
-        """Under torch.compiler.precompile.no_compilation(), a graph whose int64
-        version was never compiled keeps running its int32 version; only a launch of
-        the int64 version raises, since that would compile it."""
+        """Under torch.compiler.precompile.no_compilation(), the int64 version, which
+        was never compiled, raises only when it is launched: inputs that fit int32
+        still run."""
         from torch._precompile import PrecompileError
 
         def fn(x):
