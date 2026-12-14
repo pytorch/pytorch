@@ -46,6 +46,7 @@ from .utils import (
     has_free_symbols,
     sympy_index_symbol,
     sympy_index_symbol_with_prefix,
+    sympy_product,
     sympy_subs,
     VarRanges,
 )
@@ -176,7 +177,11 @@ def stride_at(index: sympy.Expr, var: sympy.Symbol):
         return sympy.S.Zero
     replacement = {var: var + 1}
     new_index = sympy_subs(index, replacement)  # type: ignore[arg-type]
-    return sympy.simplify(new_index - index)
+    stride = new_index - index
+    # sympy.simplify differentiates relationals nested in Where and crashes.
+    if stride.has(sympy.Rel):
+        return stride
+    return sympy.simplify(stride)
 
 
 @functools.lru_cache
@@ -517,24 +522,25 @@ class SizeVarAllocator:
 
             return ModularIndexing(base, divisor, modulus)
 
-        if expr.has(ModularIndexing):
-            expr = expr.replace(
-                ModularIndexing(
-                    sympy.Wild("base", integer=True),
-                    sympy.Wild("divisor", integer=True),
-                    sympy.Wild("modulus", integer=True),
-                ),
-                visit_modular_indexing,
-            )
+        def rewrite(e, cls, visit):
+            """Bottom-up ``e.replace(cls(Wild, ...), visit)``, except that a
+            FloorDiv/ModularIndexing whose divisor or modulus simplified to 0
+            keeps its original subtree. That only happens for sizes of empty
+            loops (e.g. an empty slice with a symbolic start, ``(s1 - 1) // s1``),
+            and rebuilding it would divide by zero."""
+            if not e.has(cls):
+                return e
+            args = tuple(rewrite(a, cls, visit) for a in e.args)
+            if isinstance(e, (FloorDiv, ModularIndexing)) and any(
+                a == 0 for a in args[1:]
+            ):
+                return e
+            if isinstance(e, cls):
+                return visit(*args)
+            return e.func(*args) if args != e.args else e
 
-        if expr.has(FloorDiv):
-            expr = expr.replace(
-                FloorDiv(
-                    sympy.Wild("base", integer=True),
-                    sympy.Wild("divisor", integer=True),
-                ),
-                visit_indexing_div,
-            )
+        expr = rewrite(expr, ModularIndexing, visit_modular_indexing)
+        expr = rewrite(expr, FloorDiv, visit_indexing_div)
 
         if expr != original_expr:
             return self._simplify_with_ranges(expr, var_ranges, extra_axioms)
@@ -1037,6 +1043,28 @@ class SizeVarAllocator:
                 return static_val
             return False
         return self.evaluate_expr(left, fallback_value=False)
+
+    def guard_is_empty(self, sizes: Sequence[Expr]) -> bool:
+        """
+        Whether a tensor of these sizes is empty; guards only when the hint
+        says it is, so nonempty tensors do not pick up a guard.
+        """
+        numel = sympy.sympify(sympy_product(sizes))
+        if not numel.free_symbols:
+            return bool(numel == 0)
+        # Symbols the shape env does not track (e.g. template-local bounds such
+        # as k_end - k_start in CPP GEMM templates) have no hint or range; their
+        # fallback hints can make a nonempty size look empty, and the shape env
+        # cannot reason about them, so treat such sizes as nonempty.
+        if any(s not in self.shape_env.var_to_range for s in numel.free_symbols):
+            return False
+        # Unbacked sizes: do not consult hints or add guards; only use what is
+        # provable from ranges and runtime asserts.
+        if free_unbacked_symbols(numel):
+            return self.statically_known_true(sympy.Eq(numel, 0))
+        return self.optimization_hint(numel, fallback=1) == 0 and self.guard_or_false(
+            sympy.Eq(numel, 0)
+        )
 
     def guard_or_true(self, left):
         import torch.fx.experimental._config as exp_config
