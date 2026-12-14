@@ -201,6 +201,34 @@ if torch._C._cuda_hasPrimaryContext(0):
         self.assertFalse(torch._C._cuda_hasPrimaryContext(0))
 
     @unittest.skipIf(not TEST_MULTIGPU, "only one GPU detected")
+    @unittest.skipIf(TEST_WITH_ROCM, "deferred device switching is CUDA-only")
+    @parametrize("raise_error", [False, True])
+    def test_stream_context_on_new_thread(self, raise_error):
+        stream = torch.Stream(device=torch.device("cuda:1"))
+
+        def worker():
+            self.assertEqual(torch.cuda.current_device(), 0)
+            previous_stream = torch.accelerator.current_stream(1)
+            try:
+                with stream:
+                    self.assertEqual(torch.cuda.current_device(), 1)
+                    self.assertEqual(torch.accelerator.current_stream(), stream)
+                    if raise_error:
+                        raise RuntimeError("staging failed")
+            finally:
+                self.assertEqual(torch.cuda.current_device(), 0)
+                self.assertEqual(torch.accelerator.current_stream(1), previous_stream)
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            future = pool.submit(worker)
+            if raise_error:
+                with self.assertRaisesRegex(RuntimeError, "staging failed"):
+                    future.result()
+            else:
+                future.result()
+        self.assertFalse(torch._C._cuda_hasPrimaryContext(0))
+
+    @unittest.skipIf(not TEST_MULTIGPU, "only one GPU detected")
     @skipIfTorchDynamo("tests TorchScript device restoration")
     def test_jit_synchronize(self):
         torch.empty(1, device="cuda:1")
