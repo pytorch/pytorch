@@ -1568,6 +1568,7 @@ except RuntimeError as e:
             finally:
                 p.terminate()
 
+    @unittest.skipIf(IS_WINDOWS, "terminate() cannot be caught on Windows")
     def test_timeout_with_stuck_worker_ignoring_sigterm(self):
         p = ErrorTrackingProcess(
             target=_test_timeout_with_stuck_worker_ignoring_sigterm,
