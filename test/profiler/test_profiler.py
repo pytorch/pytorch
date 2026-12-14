@@ -504,6 +504,8 @@ if not any(e.device_type == DeviceType.CUDA for e in prof.events()):
         has_overhead = any("Lazy Function Loading" in e.name for e in events)
         self.assertFalse(has_overhead)
 
+    @skipIfTorchDynamo("profiler gets ignored if dynamo activated")
+    @unittest.skipIf(not kineto_available(), "Kineto is required")
     def test_functorch_record_shapes_no_memory_leak(self, device):
         # Regression test for https://github.com/pytorch/pytorch/issues/174273:
         # record_shapes=True retains weak_intrusive_ptr<TensorImpl> until
@@ -512,9 +514,9 @@ if not any(e.device_type == DeviceType.CUDA for e in prof.events()):
         x = torch.randn(1024, 1024, device=device)
         t = torch.randn_like(x)
         bx = torch.randn(4, 512, 512, device=device)
-        torch.cuda.synchronize()
+        torch.cuda.synchronize(device)
         gc.collect()
-        base_mem = torch.cuda.memory_allocated()
+        base_mem = torch.cuda.memory_allocated(device)
 
         with profile(
             activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA],
@@ -525,9 +527,9 @@ if not any(e.device_type == DeviceType.CUDA for e in prof.events()):
                 del out, out_t
                 vout = torch.func.vmap(lambda a: a @ a)(bx)
                 del vout
-            torch.cuda.synchronize()
+            torch.cuda.synchronize(device)
             gc.collect()
-            in_prof_mem = torch.cuda.memory_allocated()
+            in_prof_mem = torch.cuda.memory_allocated(device)
 
         # Without release_resources() overrides, 10 steps pin ~80+ MB until prof exits.
         self.assertLess(in_prof_mem - base_mem, 16 * 1024 * 1024)
@@ -597,6 +599,40 @@ class TestProfilerITT(TestCase):
 @instantiate_parametrized_tests
 class TestProfiler(TestCase):
     hw_classification = HardwareClassification.GENERIC
+
+    @skipIfTorchDynamo("profiler gets ignored if dynamo activated")
+    @parametrize("transform", ["jvp", "grad", "vmap", "functionalize"])
+    def test_record_shapes_releases_wrapped_tensors(self, transform):
+        # Regression test for https://github.com/pytorch/pytorch/issues/174273.
+        # record_shapes=True keeps a weak ref to every op input until the
+        # profiler exits. When a wrapper's strong refcount hits zero, only
+        # release_resources() runs, so the wrapper must drop its inner tensor
+        # there or the inner storage stays alive for the whole session.
+        # Runs on CPU; checks the storage refcount, not allocator stats.
+        x = torch.randn(8, 8)
+        t = torch.randn_like(x)
+        if transform == "functionalize":
+            unwrap = torch._from_functional_tensor
+        else:
+            unwrap = torch._C._functorch.get_unwrapped
+        inner_storages = []
+
+        def f(a):
+            mid = a * 2  # wrapper that feeds the next op, so it is recorded
+            inner_storages.append(unwrap(mid).untyped_storage())
+            return mid * 3
+
+        runners = {
+            "jvp": lambda: torch.func.jvp(f, (x,), (t,)),
+            "grad": lambda: torch.func.grad(lambda a: f(a).sum())(x),
+            "vmap": lambda: torch.func.vmap(f)(x),
+            "functionalize": lambda: torch.func.functionalize(f)(x),
+        }
+        with profile(activities=[ProfilerActivity.CPU], record_shapes=True):
+            out = runners[transform]()
+            del out
+            # Only our Python handle should still own the inner storage.
+            self.assertEqual(torch._C._storage_Use_Count(inner_storages[0]._cdata), 1)
 
     @unittest.skipIf(
         TEST_WITH_CROSSREF, "crossref intercepts calls and changes the callsite."
