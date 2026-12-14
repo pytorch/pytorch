@@ -827,6 +827,12 @@ def _fused_adam(
     if differentiable:
         raise RuntimeError("Adam with fused=True does not support differentiable=True")
 
+    # Per-group overrides bypass the constructor's scalar checks.
+    if isinstance(beta1, Tensor) and beta1.numel() != 1:
+        raise ValueError("Tensor beta1 must be 1-element")
+    if isinstance(beta2, Tensor) and beta2.numel() != 1:
+        raise ValueError("Tensor beta2 must be 1-element")
+
     beta1 = _to_scalar(beta1)
     beta2 = _to_scalar(beta2)
 
@@ -889,7 +895,7 @@ def _fused_adam(
                 for b in (beta1, beta2)
             ):
                 if not isinstance(lr, Tensor):
-                    device_lr = torch.tensor(lr, dtype=torch.float64)
+                    device_lr = torch.tensor(lr, dtype=torch.float64, device="cpu")
             else:
                 device_beta1, device_beta2 = beta1.item(), beta2.item()
         # pyrefly: ignore [no-matching-overload]

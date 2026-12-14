@@ -2962,10 +2962,31 @@ class TestOptimRenewed(TestCase):
                     p.grad = torch.randn_like(p)
                     p_t.grad = p.grad.clone()
                 optimizer.step()
-                optimizer_t.step()
+                # A float lr must stay on CPU even with a default accelerator.
+                with torch.device(device):
+                    optimizer_t.step()
                 self.assertEqual(params_t, params)
                 for p, p_t in zip(params, params_t):
                     self.assertEqual(optimizer_t.state[p_t], optimizer.state[p])
+
+    @parametrize("index", [0, 1])
+    @optims(
+        [o for o in optim_db if o.optim_cls in (torch.optim.Adam, torch.optim.AdamW)],
+        dtypes=[torch.float32],
+    )
+    def test_fused_tensor_betas_invalid_group(self, device, dtype, optim_info, index):
+        if _get_device_type(device) not in optim_info.supports_fused_on:
+            self.skipTest(f"{device} is not supported for fused")
+        param = torch.ones(2, device=device, dtype=dtype)
+        param.grad = torch.ones_like(param)
+        betas = [torch.tensor(b, device=device) for b in (0.9, 0.99)]
+        betas[index] = torch.tensor([0.5, 0.75], device=device)
+        group = {"params": [param], "betas": tuple(betas)}
+        opt = optim_info.optim_cls([group], fused=True)
+        with self.assertRaisesRegex(
+            ValueError, f"Tensor beta{index + 1} must be 1-element"
+        ):
+            opt.step()
 
     @parametrize("dtype", [torch.float32])
     def test_step_iteration(self, device, dtype):
