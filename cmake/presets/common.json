@@ -1,0 +1,67 @@
+{
+  "version": 10,
+  "$comment": "The presets that the platform-<platform>.json files inherit.",
+  "configurePresets": [
+    {
+      "name": "ci",
+      "hidden": true,
+      "$comment": "Every CI build. BUILD_TEST is the CMake default, said out loud because CD turns it off.",
+      "cacheVariables": {
+        "WERROR": "ON",
+        "BUILD_TEST": "ON"
+      }
+    },
+    {
+      "name": "cd",
+      "hidden": true,
+      "$comment": "Every CD build.",
+      "cacheVariables": {
+        "BUILD_TEST": "OFF"
+      }
+    },
+    {
+      "name": "macos-arm64",
+      "hidden": true,
+      "$comment": "Every macOS build, CI and CD.",
+      "cacheVariables": {
+        "USE_OPENMP": "ON"
+      }
+    },
+    {
+      "name": "linux-aarch64",
+      "hidden": true,
+      "$comment": "Every Linux aarch64 build, CI and CD.",
+      "cacheVariables": {
+        "USE_MKLDNN": "ON",
+        "USE_MKLDNN_ACL": "ON"
+      }
+    },
+    {
+      "name": "windows-arm64",
+      "hidden": true,
+      "$comment": "Every Windows arm64 build, CI and CD.",
+      "cacheVariables": {
+        "USE_MKLDNN": "OFF"
+      }
+    },
+    {
+      "name": "cd-cuda-linux",
+      "hidden": true,
+      "$comment": "The CUDA wheels for Linux. The x86_64 and aarch64 files share it. The CD script exports TORCH_CUDA_ARCH_LIST itself and adds +PTX on nightlies; the lists here are those of a release.",
+      "inherits": [
+        "cd"
+      ],
+      "cacheVariables": {
+        "USE_STATIC_CUDNN": "OFF",
+        "USE_STATIC_NCCL": "OFF",
+        "CAFFE2_STATIC_LINK_CUDA": "OFF",
+        "USE_CUPTI_SO": "ON",
+        "USE_SYSTEM_NCCL": "ON",
+        "USE_CUSPARSELT": "ON",
+        "USE_CUFILE": "ON",
+        "USE_MAGMA": "OFF",
+        "TORCH_CUDA_ARCH_LIST": "7.5;8.0;8.6;9.0;10.0;12.0"
+      }
+    }
+  ]
+}

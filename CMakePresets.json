@@ -2,7 +2,11 @@
   "version": 10,
   "$comment": [
     "One configure preset per build variant, named like the value of PYTORCH_VARIANT.",
-    "Schema 10 is the first with $comment fields and needs CMake 3.31. CMake reads this file only when a build names a preset."
+    "Schema 10 is the first with $comment fields and needs CMake 3.31. CMake reads this file only when a build names a preset.",
+    "The include takes the settings of a pipeline from cmake/presets/profile-<profile>.json, named by PYTORCH_BUILD_PROFILE, which reads cmake/presets/platform-<platform>.json, named by PYTORCH_TARGET_PLATFORM. With the profile unset it is profile-.json, which adds nothing. See cmake/presets/README.md."
+  ],
+  "include": [
+    "cmake/presets/profile-$penv{PYTORCH_BUILD_PROFILE}.json"
   ],
   "configurePresets": [
     {
@@ -31,6 +35,9 @@
       "name": "cpu",
       "displayName": "CPU only",
       "description": "No accelerator backend, also on a machine that has a GPU toolkit installed.",
+      "inherits": [
+        "profile-cpu"
+      ],
       "cacheVariables": {
         "USE_CUDA": "OFF",
         "USE_ROCM": "OFF",
@@ -42,42 +49,63 @@
       "name": "cu132",
       "displayName": "CUDA 13.2",
       "description": "CUDA backend. The preset does not locate the toolkit: CUDA 13.2 must be the one CMake finds.",
-      "inherits": "cuda"
+      "inherits": [
+        "cuda",
+        "profile-cuda"
+      ]
     },
     {
       "name": "cu134",
       "displayName": "CUDA 13.4",
       "description": "CUDA backend. The preset does not locate the toolkit: CUDA 13.4 must be the one CMake finds.",
-      "inherits": "cuda"
+      "inherits": [
+        "cuda",
+        "profile-cuda"
+      ]
     },
     {
       "name": "cu135",
       "displayName": "CUDA 13.5",
       "description": "CUDA backend. The preset does not locate the toolkit: CUDA 13.5 must be the one CMake finds.",
-      "inherits": "cuda"
+      "inherits": [
+        "cuda",
+        "profile-cuda"
+      ]
     },
     {
       "name": "rocm10.1",
       "displayName": "ROCm 10.1",
       "description": "ROCm backend. Run tools/amd_build/build_amd.py first and set PYTORCH_ROCM_ARCH; ROCm 10.1 must be the one CMake finds.",
-      "inherits": "rocm"
+      "inherits": [
+        "rocm",
+        "profile-rocm"
+      ]
     },
     {
       "name": "rocm10.2",
       "displayName": "ROCm 10.2",
       "description": "ROCm backend. Run tools/amd_build/build_amd.py first and set PYTORCH_ROCM_ARCH; ROCm 10.2 must be the one CMake finds.",
-      "inherits": "rocm"
+      "inherits": [
+        "rocm",
+        "profile-rocm"
+      ]
     },
     {
       "name": "rocmpreview",
       "displayName": "ROCm preview",
       "description": "ROCm backend. Run tools/amd_build/build_amd.py first and set PYTORCH_ROCM_ARCH; the ROCm preview release pinned in .ci/docker/ci_commit_pins/rocm-preview.txt must be the one CMake finds.",
-      "inherits": "rocm"
+      "inherits": [
+        "rocm",
+        "profile-rocm"
+      ]
     },
     {
       "name": "xpu",
       "displayName": "Intel XPU",
       "description": "XPU backend with XCCL and static MKL, without MPI. Needs the oneAPI environment (vars.sh) in the shell.",
+      "inherits": [
+        "profile-xpu"
+      ],
       "cacheVariables": {
         "USE_CUDA": "OFF",
         "USE_ROCM": "OFF",
@@ -86,6 +114,22 @@
         "USE_MPI": "OFF",
         "USE_STATIC_MKL": "ON",
         "PYTORCH_VARIANT_PRESET": "${presetName}"
+      }
+    },
+    {
+      "name": "cpu-tsan",
+      "displayName": "CPU only, thread sanitizer",
+      "description": "The cpu variant with the settings of the thread sanitizer CI build.",
+      "inherits": [
+        "cpu"
+      ],
+      "cacheVariables": {
+        "USE_TSAN": "ON",
+        "USE_XNNPACK": "OFF",
+        "USE_FBGEMM": "OFF",
+        "USE_DISTRIBUTED": "OFF",
+        "BUILD_TEST": "OFF",
+        "PYTORCH_VARIANT_PRESET": "cpu"
       }
     }
   ]
