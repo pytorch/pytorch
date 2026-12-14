@@ -1,8 +1,9 @@
 # mypy: allow-untyped-defs
-"""Known-failure skips that rerun-disabled-tests runs instead of skipping.
+"""Skips that rerun-disabled-tests runs instead of skipping.
 
-Only tests that opt in with ``common_utils.known_failure_skip_if`` are marked;
-other skips, including ``skipIfRocm``, stay skipped.
+A helper marks a test only when it passes ``rerun_when_disabled`` to
+``lazy_skip_if`` or ``_static_skip_if``. The default is false, so a skip
+stays skipped unless that helper opts in.
 
 In rerun-disabled-tests mode a marked test runs even though it is not in the
 disabled-tests JSON. test/conftest.py reports its skip reason as the
@@ -42,10 +43,17 @@ def mark_rerun_code_skip(fn, reason, condition):
     return marked
 
 
+def _condition_holds(condition, cls) -> bool:
+    code = getattr(condition, "__code__", None)
+    if code is not None and code.co_argcount >= 1:
+        return bool(condition(cls))
+    return bool(condition())
+
+
 def rerun_code_skip_reason(fn, cls):
     """The reason rerun-disabled-tests runs this test, or None if it does not."""
     for obj in (fn, cls):
         for reason, condition in getattr(obj, _MARK_ATTR, ()):
-            if condition():
+            if _condition_holds(condition, cls):
                 return reason
     return None

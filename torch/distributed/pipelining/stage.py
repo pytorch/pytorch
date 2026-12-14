@@ -190,15 +190,11 @@ class _PipelineStageBase(ABC):
         # RemovableHandle weak-references its registry, matching module hooks.
         self._forward_contexts: OrderedDict[int, _ForwardContextFactory] = OrderedDict()
 
-        # Directed physical rank-edge communicators. Auto-enabled when
-        # TorchComms is in use; the config flag
+        # Directed physical rank-edge communicators, enabled by
         # torch.distributed.config.pipeline_per_edge_p2p (env
-        # TORCH_DISTRIBUTED_PIPELINE_PER_EDGE_P2P) force-enables it on other
-        # backends. When disabled every P2P op uses ``self.group``.
-        self.p2p_per_edge = (
-            dist_config.pipeline_per_edge_p2p
-            or dist.distributed_c10d._use_torchcomms_enabled()
-        )
+        # TORCH_DISTRIBUTED_PIPELINE_PER_EDGE_P2P). When disabled every P2P op
+        # uses ``self.group``.
+        self.p2p_per_edge = dist_config.pipeline_per_edge_p2p
         if not self.p2p_per_edge:
             _warn_if_eager_nccl(group)
         # Keys are (source group rank, destination group rank). Opposite
@@ -1322,7 +1318,7 @@ class _PipelineStageBase(ABC):
                         bwd_kwargs["stage_output"] = (bwd_kwargs["stage_output"],)
 
                     # perform the partial backwards for the inputs with a custom backward function
-                    # when the "stage_ouput" is a loss, then it is a tensor, otherwise it is a tuple of tensors
+                    # when the "stage_output" is a loss, then it is a tensor, otherwise it is a tuple of tensors
                     grads_input, param_groups = self.backward_maybe_with_nosync(
                         "input", bwd_kwargs, last_backward=last_backward
                     )

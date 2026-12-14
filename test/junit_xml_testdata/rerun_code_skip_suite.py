@@ -5,31 +5,35 @@ test_code_skip_disabled_elsewhere for Windows only."""
 import unittest
 
 from torch.testing._internal.common_utils import (
-    known_failure_skip_if,
+    lazy_skip_if,
     run_tests,
     TestCase,
 )
 
 
+def _rerun_skip(condition, reason):
+    return lazy_skip_if(condition, reason, rerun_when_disabled=True)
+
+
 class TestCodeSkipSuite(TestCase):
-    @known_failure_skip_if(lambda: True, "known failure")
+    @_rerun_skip(lambda: True, "known failure")
     def test_code_skip_passes(self):
         pass
 
-    @known_failure_skip_if(lambda: True, "known failure")
+    @_rerun_skip(lambda: True, "known failure")
     def test_code_skip_fails(self):
         self.fail("still failing")
 
-    @known_failure_skip_if(lambda: True, "known failure")
+    @_rerun_skip(lambda: True, "known failure")
     @unittest.skip("capability skip")
     def test_code_skip_capability_skip(self):
         pass
 
-    @known_failure_skip_if(lambda: True, "known failure")
+    @_rerun_skip(lambda: True, "known failure")
     def test_code_skip_disabled_elsewhere(self):
         pass
 
-    @known_failure_skip_if(lambda: False, "known failure elsewhere")
+    @_rerun_skip(lambda: False, "known failure elsewhere")
     def test_known_failure_elsewhere(self):
         pass
 
@@ -40,7 +44,7 @@ class TestCodeSkipSuite(TestCase):
         pass
 
 
-@known_failure_skip_if(lambda: True, "class known failure")
+@_rerun_skip(lambda: True, "class known failure")
 class TestCodeSkipSuiteClass(TestCase):
     def test_in_known_failure_class(self):
         pass

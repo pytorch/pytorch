@@ -10,16 +10,20 @@
 #include <nlohmann/json.hpp>
 
 #include <cstdint>
+#include <filesystem>
 #include <fstream>
 #include <iterator>
 #include <map>
+#include <memory>
 #include <string>
 #include <string_view>
-#include <vector>
+#include <system_error>
 
+#include "include/Config.h"
 #include "include/GenericTraceActivity.h"
 #include "include/ThreadUtil.h"
 #include "include/TraceSpan.h"
+#include "src/ActivityTrace.h"
 #include "src/output_json.h"
 #include "test/TestUtils.h"
 
@@ -151,54 +155,6 @@ TEST(OutputJsonTest, EventNameWithQuotesProducesValidJson) {
 
 TEST(OutputJsonTest, PlainEventNameIsUnchanged) {
   expectEventNameRoundTrips("aten::addmm");
-}
-
-TEST(OutputJsonTest, InstructionFlowIsAttachedToDurationSlices) {
-  const auto traceFile =
-      libkineto::test::createTempTraceFile("OutputJsonTest.", ".json");
-  TraceSpan span(0, 0, "test_span");
-
-  GenericTraceActivity receive(span, ActivityType::MTIA_INSIGHT, "sdin r1, r2");
-  receive.startTime = 100;
-  receive.endTime = 200;
-  receive.device = 10;
-  receive.resource = 20;
-  receive.flow.id = 123;
-  receive.flow.type = kLinkAsyncCpuGpu;
-  receive.flow.start = true;
-  receive.addMetadataQuoted("event_type", "instruction_trace");
-
-  GenericTraceActivity dispatch = receive;
-  dispatch.startTime = 300;
-  dispatch.endTime = 400;
-  dispatch.resource = 21;
-  dispatch.flow.start = false;
-
-  TestableChromeTraceLogger logger(traceFile.path());
-  logger.handleTraceStart({}, "");
-  logger.handleGenericActivity(receive);
-  logger.handleGenericActivity(dispatch);
-  logger.finalizeTrace(/*endTime=*/500);
-
-  const auto trace = nlohmann::json::parse(readFile(traceFile.path()));
-  std::vector<nlohmann::json> slices;
-  size_t standaloneFlows = 0;
-  for (const auto& event : trace["traceEvents"]) {
-    if (event.value("ph", "") == "s" || event.value("ph", "") == "f") {
-      ++standaloneFlows;
-    }
-    if (event.value("name", "") == "sdin r1, r2") {
-      slices.push_back(event);
-    }
-  }
-  ASSERT_EQ(slices.size(), 2);
-  EXPECT_EQ(slices[0]["bind_id"], 123);
-  EXPECT_TRUE(slices[0]["flow_out"]);
-  EXPECT_FALSE(slices[0].contains("flow_in"));
-  EXPECT_EQ(slices[1]["bind_id"], 123);
-  EXPECT_TRUE(slices[1]["flow_in"]);
-  EXPECT_FALSE(slices[1].contains("flow_out"));
-  EXPECT_EQ(standaloneFlows, 0);
 }
 
 TEST(OutputJsonTest, DisplayContainsThreadNameAndTID) {
@@ -344,4 +300,80 @@ TEST(OutputJsonTest, HardwareCountersUseDedicatedGpuCounterTrack) {
   ASSERT_EQ(counters.size(), 2);
   EXPECT_DOUBLE_EQ(counters.at("sm__cycles_active.avg"), 1.25);
   EXPECT_DOUBLE_EQ(counters.at("dram__bytes_read.sum"), 2048.0);
+}
+
+TEST(OutputJsonTest, MissingDirectoryReportsWriteError) {
+  const std::string bogusPath = "/kineto-test-nonexistent-dir/trace.json";
+
+  TestableChromeTraceLogger logger(bogusPath);
+  logger.handleTraceStart({}, "");
+  logger.finalizeTrace(/*endTime=*/300);
+
+  const auto error = logger.writeError();
+  EXPECT_EQ(error, std::errc::no_such_file_or_directory) << error.message();
+}
+
+// A non-empty directory at the destination can be neither removed nor
+// replaced, so the trace is written but the final rename fails.
+TEST(OutputJsonTest, RenameFailureReportsWriteError) {
+  namespace fs = std::filesystem;
+  const fs::path destination = fs::temp_directory_path() /
+      ("OutputJsonTest.rename." + std::to_string(processId()));
+  fs::create_directories(destination / "blocker");
+
+  TestableChromeTraceLogger logger(destination.string());
+  logger.handleTraceStart({}, "");
+  logger.finalizeTrace(/*endTime=*/300);
+  const auto error = logger.writeError();
+
+  std::error_code ignored;
+  fs::remove_all(destination, ignored);
+  fs::remove(destination.string() + ".tmp", ignored);
+  EXPECT_TRUE(error) << "rename onto a non-empty directory was not reported";
+}
+
+// A failed save must raise and leave the trace intact for a retry.
+TEST(OutputJsonTest, FailedSaveRaisesAndCanBeRetried) {
+  const auto traceFile =
+      libkineto::test::createTempTraceFile("OutputJsonTest.", ".json");
+  const std::string bogusPath = "/kineto-test-nonexistent-dir/trace.json";
+
+  Config cfg;
+  auto memLogger = std::make_unique<MemoryTraceLogger>(cfg);
+  TraceSpan span(0, 0, "test_span");
+  GenericTraceActivity act(span, ActivityType::CPU_OP, "retried_op");
+  act.startTime = 100;
+  act.endTime = 200;
+  act.device = 0;
+  act.resource = 0;
+  memLogger->handleTraceStart({}, "");
+  memLogger->handleGenericActivity(act);
+  memLogger->finalizeTrace(cfg, std::make_unique<ActivityBuffers>(), 300);
+
+  ActivityLoggerFactory factory;
+  factory.addProtocol("file", [](const std::string& url) {
+    return std::unique_ptr<ActivityLogger>(new ChromeTraceLogger(url));
+  });
+  ActivityTrace trace(std::move(memLogger), factory);
+
+  try {
+    trace.save(bogusPath);
+    FAIL() << "save to a missing directory did not throw";
+  } catch (const std::system_error& e) {
+    EXPECT_EQ(e.code(), std::errc::no_such_file_or_directory) << e.what();
+    EXPECT_NE(std::string(e.what()).find(bogusPath), std::string::npos)
+        << e.what();
+  }
+
+  trace.save(traceFile.path());
+  const auto data = nlohmann::json::parse(readFile(traceFile.path()));
+  bool found = false;
+  for (const auto& event : data["traceEvents"]) {
+    if (event.value("ph", "") == "X" &&
+        event.value("name", "") == "retried_op") {
+      found = true;
+      break;
+    }
+  }
+  EXPECT_TRUE(found) << "retried save is missing the buffered event";
 }

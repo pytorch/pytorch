@@ -6,6 +6,13 @@
 using namespace metal;
 using namespace c10::metal;
 
+#include <ATen/native/mps/kernels/NormBackward.h>
+
+template <typename T>
+inline float4 load_float4(device T* p) {
+  return float4(p[0], p[1], p[2], p[3]);
+}
+
 template <typename T, typename idx_t>
 kernel void layer_norm_single_row(
     device T* input [[buffer(0)]],
@@ -31,10 +38,14 @@ kernel void layer_norm_single_row(
 
   uint base_lane = tid * N_READS;
   int count = min((int)N_READS, max(0, (int)axis_size - (int)base_lane));
-  float vals[N_READS];
+  float4 vals;
+  if (count == N_READS) {
+    vals = load_float4(x);
+  } else {
 #pragma unroll
-  for (int i = 0; i < N_READS; i++) {
-    vals[i] = (i < count) ? float(x[i]) : 0.0f;
+    for (int i = 0; i < N_READS; i++) {
+      vals[i] = (i < count) ? float(x[i]) : 0.0f;
+    }
   }
 
   threadgroup float local_sum[simdgroup_size];
@@ -60,16 +71,30 @@ kernel void layer_norm_single_row(
       float(axis_size);
   float inv_std = metal::precise::rsqrt(var + epsilon);
 
+  if (count == N_READS) {
+    // Checking weight and bias once per slice rather than per element keeps
+    // the loads and stores unpredicated
+    float4 norm = (vals - mean) * inv_std;
+    if (weight != nullptr)
+      norm *= load_float4(weight + base_lane);
+    if (bias != nullptr)
+      norm += load_float4(bias + base_lane);
 #pragma unroll
-  for (int i = 0; i < N_READS; i++) {
-    if (i < count) {
-      float norm = (vals[i] - mean) * inv_std;
-      uint lane_idx = base_lane + i;
-      if (weight != nullptr)
-        norm *= float(weight[lane_idx]);
-      if (bias != nullptr)
-        norm += float(bias[lane_idx]);
-      out[i] = static_cast<T>(norm);
+    for (int i = 0; i < N_READS; i++) {
+      out[i] = static_cast<T>(norm[i]);
+    }
+  } else {
+#pragma unroll
+    for (int i = 0; i < N_READS; i++) {
+      if (i < count) {
+        float norm = (vals[i] - mean) * inv_std;
+        uint lane_idx = base_lane + i;
+        if (weight != nullptr)
+          norm *= float(weight[lane_idx]);
+        if (bias != nullptr)
+          norm += float(bias[lane_idx]);
+        out[i] = static_cast<T>(norm);
+      }
     }
   }
 
@@ -146,15 +171,14 @@ kernel void layer_norm_looped(
   for (idx_t r = 0; r < axis_size; r += lsize * N_READS) {
     idx_t base = r + tid * N_READS;
     if (base + N_READS <= axis_size) {
+      float4 norm = (load_float4(x + base) - mean) * inv_std;
+      if (weight != nullptr)
+        norm *= load_float4(weight + base);
+      if (bias != nullptr)
+        norm += load_float4(bias + base);
 #pragma unroll
       for (int i = 0; i < N_READS; i++) {
-        float xi = float(x[base + i]);
-        float norm = (xi - mean) * inv_std;
-        if (weight != nullptr)
-          norm *= float(weight[base + i]);
-        if (bias != nullptr)
-          norm += float(bias[base + i]);
-        out[base + i] = T(norm);
+        out[base + i] = T(norm[i]);
       }
     } else {
 #pragma unroll
@@ -221,6 +245,78 @@ kernel void layer_norm_looped(
 instantiate_layer_norm(float);
 instantiate_layer_norm(half);
 instantiate_layer_norm(bfloat);
+
+template <typename T>
+struct LayerNormOp {
+  using opmath = opmath_t<T>;
+  using extra_t = const T;
+  using acc_t = vec<opmath, 2>;
+  opmath mean, rstd;
+  device const T* gamma;
+  opmath grad(opmath dy, uint j) const {
+    return dy * (gamma != nullptr ? opmath(gamma[j]) : 1);
+  }
+  opmath dir(opmath x) const {
+    return (x - mean) * rstd;
+  }
+  NormBackwardCoeffs<T> finish(
+      opmath sum_grad,
+      opmath sum_prod,
+      uint size,
+      uint,
+      bool) const {
+    return {rstd, sum_grad / size, sum_prod / size};
+  }
+  static acc_t column_term(
+      opmath dy,
+      opmath x,
+      device const T* means,
+      device const T* rstds,
+      uint row) {
+    return acc_t(dy * (x - opmath(means[row])) * opmath(rstds[row]), dy);
+  }
+};
+
+template <typename T>
+kernel void layer_norm_backward_affine_combine(
+    device const float2* part [[buffer(0)]],
+    device T* dgamma [[buffer(1)]],
+    device T* dbeta [[buffer(2)]],
+    constant uint2& dims [[buffer(3)]],
+    uint col [[thread_position_in_grid]]) {
+  float2 acc = 0;
+  for (uint p = 0; p < dims.x; ++p) {
+    acc += part[p * dims.y + col];
+  }
+  if (dgamma != nullptr) {
+    dgamma[col] = static_cast<T>(acc.x);
+  }
+  if (dbeta != nullptr) {
+    dbeta[col] = static_cast<T>(acc.y);
+  }
+}
+
+#define REGISTER_LAYER_NORM_AFFINE_TILED(T, A)                                        \
+  template [[host_name(                                                               \
+      "layer_norm_backward_affine_tiled_" #T                                          \
+      "_" #A)]] [[kernel]] decltype(norm_backward_column_tiled<T, LayerNormOp<T>, A>) \
+      norm_backward_column_tiled<T, LayerNormOp<T>, A>
+
+REGISTER_LAYER_NORM_AFFINE_TILED(float, float);
+REGISTER_LAYER_NORM_AFFINE_TILED(half, half);
+REGISTER_LAYER_NORM_AFFINE_TILED(half, float);
+REGISTER_LAYER_NORM_AFFINE_TILED(bfloat, bfloat);
+REGISTER_LAYER_NORM_AFFINE_TILED(bfloat, float);
+
+#define REGISTER_LAYER_NORM_BACKWARD(T)                                       \
+  REGISTER_NORM_BACKWARD_ROWS("layer_norm_backward", T, LayerNormOp);         \
+  template [[host_name("layer_norm_backward_affine_combine_" #T)]] [[kernel]] \
+  decltype(layer_norm_backward_affine_combine<T>)                             \
+      layer_norm_backward_affine_combine<T>
+
+REGISTER_LAYER_NORM_BACKWARD(float);
+REGISTER_LAYER_NORM_BACKWARD(half);
+REGISTER_LAYER_NORM_BACKWARD(bfloat);
 
 template <typename I>
 inline vec<I, 2> batch_norm_offset(constant BatchNormLayout<>& layout, I o) {
