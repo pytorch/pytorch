@@ -34,6 +34,10 @@ size_t StringCordView::find(const std::string& tok, size_t start) const {
     return start;
   }
 
+  if (pieces_.size() == 1) {
+    return pieces_[0].find(tok, start);
+  }
+
   if ((size() - start) < tok.size()) {
     return std::string::npos;
   }
@@ -65,18 +69,26 @@ size_t StringCordView::find_regex(
     return std::string::npos;
   }
   // Search the whole text so that anchors and \b see the char before `start`.
-  const std::string text = str();
+  std::string joined;
+  std::string_view text;
+  if (pieces_.size() == 1) {
+    text = pieces_[0];
+  } else {
+    joined = str();
+    text = joined;
+  }
   const std::regex re(tok);
-  std::smatch sm;
+  std::cmatch cm;
   const auto flags = start > 0 ? std::regex_constants::match_prev_avail
                                : std::regex_constants::match_default;
-  if (!std::regex_search(text.begin() + start, text.end(), sm, re, flags)) {
+  if (!std::regex_search(
+          text.data() + start, text.data() + text.size(), cm, re, flags)) {
     return std::string::npos;
   }
   if (match_length) {
-    *match_length = sm.length(0);
+    *match_length = cm.length(0);
   }
-  return start + sm.position(0);
+  return start + cm.position(0);
 }
 
 StringCordView StringCordView::substr(size_t start, size_t size) const {
