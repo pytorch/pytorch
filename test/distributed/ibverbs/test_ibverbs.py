@@ -217,6 +217,15 @@ class TestIbVerbsLoader(TestCase):
             ibverbs.QPInfo(qp_num=1, psn=0, lid=0, gid=bytes(16), port=1, mtu=6)
         with self.assertRaisesRegex(ValueError, "16 bytes"):
             ibverbs.QPInfo(qp_num=1, psn=0, lid=0, gid=bytes(4), port=1, mtu=5)
+        with self.assertRaises(TypeError):
+            ibverbs.QPInfo(
+                qp_num=1,
+                psn=0,
+                lid=0,
+                gid="0123456789abcdef",  # type: ignore[arg-type]
+                port=1,
+                mtu=5,
+            )
 
 
 @unittest.skipIf(not DEVICES, "needs an active RDMA device")
