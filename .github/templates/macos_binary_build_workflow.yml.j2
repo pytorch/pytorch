@@ -66,9 +66,6 @@ jobs:
       GPU_ARCH_TYPE: !{{ first["gpu_arch_type"] }}
       SKIP_ALL_TESTS: 1
       DESIRED_PYTHONS: "!{{ build_configs | map(attribute='python_version') | join(' ') }}"
-      {%- if first.pytorch_extra_install_requirements is defined and first.pytorch_extra_install_requirements|d('')|length > 0 %}
-      PYTORCH_EXTRA_INSTALL_REQUIREMENTS: !{{ first.pytorch_extra_install_requirements }}
-      {%- endif %}
     steps:
       # BINARY_ENV_FILE needs ${RUNNER_TEMP} so it has to be populated in-step
       # rather than at the workflow env level.
