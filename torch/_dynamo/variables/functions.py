@@ -80,7 +80,6 @@ from ..source import (
 )
 from ..utils import (
     check_constant_args,
-    check_unspec_or_constant_args,
     FrameState,
     identity,
     is_function,
@@ -4270,9 +4269,7 @@ class PolyfilledFunctionVariable(VariableTracker):
         args: list[VariableTracker],
         kwargs: dict[str, VariableTracker],
     ) -> VariableTracker:
-        if self.can_constant_fold_through() and check_unspec_or_constant_args(
-            args, kwargs
-        ):
+        if self.can_constant_fold_through() and check_constant_args(args, kwargs):
             const_args = [x.as_python_constant() for x in args]
             const_kwargs = {k: v.as_python_constant() for k, v in kwargs.items()}
             try:
