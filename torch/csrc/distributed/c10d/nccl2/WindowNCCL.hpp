@@ -21,9 +21,9 @@ class ProcessGroupNCCL;
 // ncclWaitSignal). Port of torchcomms' TorchCommWindowNCCL rebased onto
 // c10d::Window. Zero-copy: relies on the NCCL mempool hook
 // (NCCLCachingAllocatorHook + ProcessGroupNCCL::register_address) to register
-// every allocated segment. tensor_register / new_window collectively upgrades
-// the destination segment to a symmetric window. Source tensors passed to put
-// must already reside in a collectively registered symmetric segment.
+// every segment of a private MemPool. tensor_register / new_window collectively
+// upgrades the destination segment to a symmetric window. Source tensors passed
+// to put must already reside in a collectively registered symmetric segment.
 //
 // signal() / wait_signal() use sigIdx=0, ctx=0 (the only values currently
 // accepted by NCCL). put() also emits a signal (ncclPutSignal cannot suppress
