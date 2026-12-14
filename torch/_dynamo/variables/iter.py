@@ -280,6 +280,7 @@ class ItertoolsVariable(VariableTracker):
             if times is None:
                 return RepeatIteratorVariable.create(item)
             if not times.is_python_constant():
+                tx.output.track_polyfill(polyfills.repeat.__code__, itertools.repeat)
                 return tx.inline_user_function_return(
                     VariableTracker.build(tx, polyfills.repeat),
                     [item, times],

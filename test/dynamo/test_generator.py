@@ -1165,7 +1165,7 @@ class GraphModule(torch.nn.Module):
             gen.__qualname__ = "Renamed.gen"
             name = types.GeneratorType.__dict__["__name__"].__get__(gen)
             qualname = types.GeneratorType.__dict__["__qualname__"].__get__(gen)
-            return x + len(name + qualname)
+            return x + 1, name, qualname
 
         x = torch.zeros(1)
         self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(x), fn(x))
@@ -1181,7 +1181,7 @@ class GraphModule(torch.nn.Module):
 
         def fn(x):
             gen = stream()
-            return x + len(gen.__name__ + gen.__qualname__)
+            return x + 1, gen.__name__, gen.__qualname__
 
         x = torch.zeros(1)
         self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(x), fn(x))
@@ -1198,9 +1198,7 @@ class GraphModule(torch.nn.Module):
             return x + 1, gen
 
         x = torch.zeros(1)
-        cnt = torch._dynamo.testing.CompileCounter()
-        out, gen = torch.compile(fn, backend=cnt)(x)
-        self.assertEqual(cnt.frame_count, 0)
+        out, gen = torch.compile(fn, backend="eager")(x)
         self.assertEqual(out, x + 1)
         self.assertEqual(gen.__name__, "renamed")
         self.assertEqual(next(gen), 1)
@@ -1230,24 +1228,33 @@ class GraphModule(torch.nn.Module):
         x = torch.zeros(1)
         gen = make()
         cnt = torch._dynamo.testing.CompileCounter()
+        counters.clear()
         self.assertEqual(torch.compile(fn, backend=cnt)(x, gen), fn(x, make()))
         self.assertEqual(cnt.frame_count, 0)
+        self.assertIn("Unmodeled generator name", next(iter(counters["unimplemented"])))
         self.assertEqual(gen.__name__, "renamed" if rename else "outside")
 
-    def test_polyfilled_iterator_has_no_generator_name(self):
-        # enumerate and itertools objects are traced as generators built from
-        # polyfill code, but the real objects have no __name__.
+    @parametrize("kind", ["accumulate", "enumerate", "repeat"])
+    @parametrize("rename", [False, True])
+    def test_polyfilled_iterator_has_no_generator_name(self, kind, rename):
         def fn(x):
+            if kind == "accumulate":
+                it = itertools.accumulate([1, 2])
+            elif kind == "enumerate":
+                it = enumerate([1])
+            else:
+                # A symbolic count inlines polyfills.repeat directly.
+                it = itertools.repeat(x, x.shape[0])
             try:
-                name = itertools.accumulate([1, 2]).__name__
+                if rename:
+                    it.__name__ = "renamed"
+                return x + 1, it.__name__
             except AttributeError:
-                return x + 1, getattr(enumerate([1]), "__name__", None)
-            return x + 2, name
+                return x + 2, getattr(it, "__name__", None), hasattr(it, "__qualname__")
 
-        x = torch.zeros(1)
-        cnt = torch._dynamo.testing.CompileCounter()
-        self.assertEqual(torch.compile(fn, backend=cnt)(x), fn(x))
-        self.assertEqual(cnt.frame_count, 0)
+        x = torch.zeros(3)
+        opt_fn = torch.compile(fn, backend="eager", dynamic=True, fullgraph=True)
+        self.assertEqual(opt_fn(x), fn(x))
 
     @parametrize("attr", ["__name__", "__qualname__"])
     @parametrize("nested", [False, True])
@@ -1279,8 +1286,10 @@ class GraphModule(torch.nn.Module):
 
         x = torch.zeros(1)
         cnt = torch._dynamo.testing.CompileCounter()
+        counters.clear()
         self.assertEqual(torch.compile(fn, backend=cnt)(x), fn(x))
         self.assertEqual(cnt.frame_count, 0)
+        self.assertIn("Unmodeled generator name", next(iter(counters["unimplemented"])))
 
     def test_generator_callback_in_polyfill_keeps_names(self):
         # What a callback builds while a polyfill runs is the caller's generator,
@@ -1304,7 +1313,7 @@ class GraphModule(torch.nn.Module):
         def fn(x):
             gen, name = original(generate)
             names = [g.__name__ for g in itertools.starmap(generate, [(1,), (2,)])]
-            return x + len(name + gen.__qualname__), names
+            return x + 1, name, gen.__qualname__, names
 
         x = torch.zeros(1)
         self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(x), fn(x))

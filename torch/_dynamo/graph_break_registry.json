@@ -2977,6 +2977,7 @@
       "Context": "str(self)",
       "Explanation": "Dynamo does not know this generator's __name__ and __qualname__: it implements a polyfill or was created outside the compiled region.",
       "Hints": [
+        "Read or set the generator name outside the compiled region.",
         "It may be possible to write Dynamo tracing rules for this code. Please report an issue to PyTorch if you encounter this graph break often and it is causing performance issues."
       ]
     }

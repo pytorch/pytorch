@@ -889,8 +889,8 @@ class OutputGraph(OutputGraphCommon):
         # speculation and graph-break restore; the OutputGraph is the single
         # instance that lives for the whole frame. Closed in compile_subgraph.
         self.local_generators: list[LocalGeneratorObjectVariable] = []
-        # Code of the polyfills traced so far, nested functions included.
-        self.polyfill_code_objects: set[types.CodeType] = set()
+        # Key by identity: distinct code objects can compare equal.
+        self.polyfill_code_objects: dict[int, tuple[CodeType, type | None]] = {}
         # Cached variable trackers. This makes symbolic analysis of LOAD_GLOBAL
         # and LOAD_ATTR for same python objects free.
         self.variable_tracker_cache: dict[Source, VariableTracker] = {}
@@ -1096,6 +1096,15 @@ class OutputGraph(OutputGraphCommon):
         entry = self.deleted_globals_by_dict.get(id(globals_dict))
         if entry is not None and (name is None or name in entry[1]):
             self.deleted_global_access_unsupported(f"name: {name}")
+
+    def track_polyfill(self, code: CodeType, iterator_type: type | None = None) -> None:
+        """Record a polyfill and its nested code once per trace, excluding callbacks."""
+        if id(code) in self.polyfill_code_objects:
+            return
+        self.polyfill_code_objects[id(code)] = (code, iterator_type)
+        for const in code.co_consts:
+            if isinstance(const, CodeType):
+                self.track_polyfill(const, iterator_type)
 
     def track_generator(self, gen: "LocalGeneratorObjectVariable") -> None:
         self.local_generators.append(gen)
