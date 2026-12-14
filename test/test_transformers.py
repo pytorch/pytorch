@@ -6044,6 +6044,16 @@ with sdpa_kernel([SDPBackend.CUDNN_ATTENTION]):
         rtol = 7e-4 if dtype == torch.float16 else 7e-3
         if TEST_WITH_ROCM:
             atol = 9e-4 if dtype == torch.float16 else 9e-3
+            if _is_rocm_ck_fa():
+                # CK's generated FMHA backward rounds fp32 -> bf16 to nearest even (CK
+                # rocm-libraries#15648; it used to truncate). That lowers the backward's
+                # average error, but at this tiny shape the CK backward's dq/dk error still
+                # spreads wider than AOTriton's: over 1000 seeds, 9-34% of runs exceed the
+                # bound above (with either rounding mode, fp16 included) and 0-0.2% at 3x.
+                # The fixed seed happens to land one dK element just past it. Going back to
+                # truncation (CK_TILE_FLOAT_TO_BFLOAT16_DEFAULT=2) passes this seed but
+                # raises the average backward error by 25-70%, so widen the bound instead.
+                atol, rtol = 3 * atol, 3 * rtol
         self.assertEqual(qkv.grad, qkv_lp.grad.to(torch.float64), atol=atol, rtol=rtol)
 
     @decorateIf(
