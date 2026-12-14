@@ -431,7 +431,8 @@ def _compute_placement_transition_cost(
     num_devices_on_mesh_dim = mesh_topo.mesh_dim_devices[mesh_dim]
 
     # NOTE: is_shard() does not match _StridedShard; see _is_shard_like().
-    # Safe today: redistribute_cost bails with inf when shard_order is None.
+    # Safe today: redistribute_cost bails with inf when shard_order is None,
+    # unless the planner decodes the _StridedShard placements into Shard.
     if current_placement.is_shard() and target_placement.is_replicate():
         # allgather gives larger comm bytes
         comm_bytes_gb *= num_devices_on_mesh_dim
@@ -523,6 +524,36 @@ def one_step_redistribute_cost(
     return cost
 
 
+def _has_plannable_shard_order(spec: "dtensor_spec.DTensorSpec") -> bool:
+    """
+    Whether the graph-based redistribute planner sees ``spec`` as Shard
+    placements in a shard order, so that its steps can be costed.
+
+    A spec whose _StridedShard placements encode a shard order keeps
+    shard_order None, and the planner decodes it into Shard placements. Other
+    _StridedShard layouts fall back to the greedy planner, whose _StridedShard
+    steps the cost model does not handle. Symbolic split factors are not
+    decoded, to avoid guarding on them.
+    """
+    from torch.distributed.tensor.placement_types import _StridedShard
+
+    if spec.shard_order is not None:
+        return True
+    if not spec.use_strided_shard_as_shard_order:
+        return False
+    if any(
+        isinstance(p, _StridedShard) and not isinstance(p.split_factor, int)
+        for p in spec.placements
+    ):
+        return False
+    return (
+        dtensor_spec.DTensorSpec._maybe_convert_StridedShard_to_shard_order(
+            spec.placements, spec.mesh
+        )
+        is not None
+    )
+
+
 def redistribute_cost(
     current_spec: "dtensor_spec.DTensorSpec",
     target_spec: "dtensor_spec.DTensorSpec",
@@ -573,7 +604,10 @@ def redistribute_cost(
 
     # TODO(zpcore): Support _StridedShard redistribution. Remove the temporary
     # fix, which is to prevent StridedShard erroring out.
-    if current_spec.shard_order is None or target_spec.shard_order is None:
+    if not (
+        _has_plannable_shard_order(current_spec)
+        and _has_plannable_shard_order(target_spec)
+    ):
         return float("inf")
 
     # No redistribution needed when placements are already identical.
