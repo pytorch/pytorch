@@ -103,7 +103,8 @@
     "@jananisriram"
   ],
   "inductor_triton_autotuner": [
-    "@jananisriram"
+    "@eellison",
+    "@jansel"
   ],
   "inductor_triton_launcher": [
     "@warrendeng",
