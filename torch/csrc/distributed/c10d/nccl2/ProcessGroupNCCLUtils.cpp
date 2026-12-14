@@ -191,6 +191,9 @@ ProcessGroupNCCL::RedOpRAII::RedOpRAII(
       "Constructing premul_sum RedOpRAII with non-premul_sum RedOpType");
 
   const auto factor = getPreMulSumFactor(op);
+  if (std::holds_alternative<at::Tensor>(factor)) {
+    factor_ = std::get<at::Tensor>(factor);
+  }
   switch (dataType) {
     case ncclFloat16:
       createPreMulSum<at::Half, ncclFloat16>(
@@ -535,10 +538,6 @@ void ProcessGroupNCCL::addEphemeralTimeout(
 void ProcessGroupNCCL::enqueueWork(
     const c10::intrusive_ptr<WorkNCCL>& work,
     cudaStream_t stream) {
-  if (coalescing_batch_) {
-    coalescing_works_.push_back(work);
-  }
-
   // In graph capture mode, keep the completion state and events alive until
   // the graph gets destroyed, organized per graph.
   if (getGraphCaptureMode()) {

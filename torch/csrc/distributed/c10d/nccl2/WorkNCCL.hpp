@@ -117,15 +117,6 @@ class WorkNCCL : public c10d::Work {
     TORCH_INTERNAL_ASSERT(!future_, "setOutputsStream() after getFuture()");
     outputsStream_ = stream;
   }
-  void setChildren(std::vector<c10::intrusive_ptr<WorkNCCL>> children);
-  // Makes getDuration() measure from where first's duration starts.
-  void setDurationStart(const WorkNCCL& first);
-  // Keeps the works' input tensors alive until this work is waited on, without
-  // taking them from the works.
-  void retainInputs(const std::vector<c10::intrusive_ptr<WorkNCCL>>& works);
-  // Orders this work's stream after the end of each of works issued on
-  // another stream.
-  void waitFor(const std::vector<c10::intrusive_ptr<WorkNCCL>>& works);
   // Per-process-group collective counter of the op this work tracks; set by
   // the backend's createWork().
   void setSequenceNumber(uint64_t seq);
@@ -143,13 +134,13 @@ class WorkNCCL : public c10d::Work {
   friend class ProcessGroupNCCL;
   friend class WorkNCCLQueue;
   friend class WindowNCCL;
+  friend class CoalescedBatch;
+  friend class CoalescedOpWork;
 
  private:
   struct Events;
   struct InputTensorShelf {
     explicit InputTensorShelf(std::vector<at::Tensor> tensors);
-    void append(InputTensorShelf& other);
-    void appendCopy(InputTensorShelf& other);
     void clear();
 
     std::mutex mutex;
@@ -187,8 +178,6 @@ class WorkNCCL : public c10d::Work {
     bool timingEnabled;
     uint64_t seq{0};
     std::shared_ptr<Events> events;
-    std::mutex durationMutex;
-    std::shared_ptr<Events> durationStartEvents;
     mutable std::mutex terminalStatusMutex;
     std::atomic<WorkStatus> workStatus{WorkStatus::NOT_STARTED};
     std::exception_ptr workException;

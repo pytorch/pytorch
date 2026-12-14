@@ -1,4 +1,5 @@
 #include <c10/core/DispatchKey.h>
+#include <c10/util/ScopeExit.h>
 #include <torch/csrc/autograd/custom_function.h>
 #include <torch/csrc/distributed/c10d/Functional.hpp>
 #include <torch/csrc/distributed/c10d/GroupRegistry.hpp>
@@ -545,6 +546,11 @@ std::vector<at::Tensor> batch_p2p_ops(
   if (should_coalesce) {
     group->startCoalescing(device);
   }
+  auto cancel = c10::make_scope_exit([&] {
+    if (should_coalesce) {
+      group->cancelCoalescing(device);
+    }
+  });
   std::vector<at::Tensor> result_tensors;
   result_tensors.reserve(N);
   for (uint32_t i = 0; i < N; ++i) {
@@ -575,6 +581,7 @@ std::vector<at::Tensor> batch_p2p_ops(
     }
   }
   if (should_coalesce) {
+    cancel.release();
     auto work = group->endCoalescing(device);
     if (!work)
       TORCH_CHECK(

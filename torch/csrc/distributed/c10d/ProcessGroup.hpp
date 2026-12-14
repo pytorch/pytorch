@@ -210,14 +210,40 @@ class TORCH_API ProcessGroup : public torch::CustomClassHolder {
     // backends
     auto backend = getBackend(deviceType);
     backend->startCoalescing();
+    coalescingOpenDevices_.fetch_or(
+        deviceMask(deviceType), std::memory_order_release);
   }
 
   virtual c10::intrusive_ptr<Work> endCoalescing(c10::DeviceType deviceType) {
     // only nccl has implemented endCoalescing so only execute for nccl
     // backends
+    coalescingOpenDevices_.fetch_and(
+        ~deviceMask(deviceType), std::memory_order_acq_rel);
     auto backend = getBackend(deviceType);
     auto work = backend->endCoalescing();
     return work;
+  }
+
+  // Discard a coalescing window whose body failed. A process group without a
+  // backend for the device has nothing to discard. For backends that implement
+  // startCoalescing/endCoalescing without overriding cancelCoalescing(), falls
+  // back to endCoalescing() when a window was opened through this group.
+  virtual void cancelCoalescing(c10::DeviceType deviceType) noexcept {
+    const uint64_t mask = deviceMask(deviceType);
+    const bool was_open =
+        (coalescingOpenDevices_.fetch_and(~mask, std::memory_order_acq_rel) &
+         mask) != 0;
+    auto it = deviceTypeToBackend_.find(deviceType);
+    if (it == deviceTypeToBackend_.end()) {
+      return;
+    }
+    if (!it->second->cancelCoalescing() && was_open) {
+      try {
+        it->second->endCoalescing();
+      } catch (const std::exception& e) {
+        TORCH_WARN("Failed to end a cancelled coalescing window: ", e.what());
+      }
+    }
   }
 
   virtual c10::intrusive_ptr<Work> broadcast(
@@ -1274,6 +1300,12 @@ class TORCH_API ProcessGroup : public torch::CustomClassHolder {
   std::map<int64_t, PostHook> postHooks_;
   // Monotonic id correlating a pre-hook call with its matching post-hook call.
   std::atomic<int64_t> hookOpIdCounter_{0};
+  std::atomic<uint64_t> coalescingOpenDevices_{0};
+
+  static constexpr uint64_t deviceMask(c10::DeviceType deviceType) noexcept {
+    const auto idx = static_cast<unsigned int>(deviceType);
+    return idx < 64 ? (uint64_t{1} << idx) : 0;
+  }
 
   static std::vector<at::Tensor> flattenTensorLists(
       const std::vector<std::vector<at::Tensor>>& tensorLists) {

@@ -4,6 +4,7 @@ import copy
 import gc
 import inspect
 import os
+import threading
 import types
 import weakref
 from datetime import timedelta
@@ -551,11 +552,47 @@ class TestPyBackend(TestCase):
         self.assertEqual(backend.calls[0][-1].config, config)
 
     def test_collective_config_coalescing_mismatch(self) -> None:
-        group = create_process_group(RecordingBackend(0, 1, "custom-config-backend"))
+        backend = RecordingBackend(0, 1, "custom-config-backend")
+        group = create_process_group(backend)
         with self.assertRaisesRegex(RuntimeError, "same config"):
-            with _coalescing_manager(group):
+            with _coalescing_manager(group, torch.device("cpu")):
                 dist.all_reduce(torch.ones(2), group=group)
                 dist.all_reduce(torch.ones(2), group=group, config={"value": 1})
+        self.assertEqual(backend.start_coalescing_count, 1)
+        self.assertEqual(backend.end_coalescing_count, 1)
+
+    def test_cancel_coalescing_open_and_closed(self) -> None:
+        backend = RecordingBackend(0, 1)
+        group = create_process_group(backend)
+        device = torch.device("cpu")
+        # No-op when closed.
+        group._cancel_coalescing(device)
+        self.assertEqual(backend.start_coalescing_count, 0)
+        self.assertEqual(backend.end_coalescing_count, 0)
+        # Ends an open window once, even under concurrent cancellation.
+        group._start_coalescing(device)
+        barrier = threading.Barrier(4)
+
+        def cancel_worker() -> None:
+            barrier.wait()
+            group._cancel_coalescing(device)
+
+        threads = [threading.Thread(target=cancel_worker) for _ in range(4)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual(backend.start_coalescing_count, 1)
+        self.assertEqual(backend.end_coalescing_count, 1)
+
+    def test_time_estimator_ends_on_exception(self) -> None:
+        backend = RecordingBackend(0, 1)
+        group = create_process_group(backend)
+        with self.assertRaisesRegex(RuntimeError, "body error"):
+            with dist.distributed_c10d._time_estimator(group, torch.device("cpu")):
+                self.assertTrue(backend.time_estimate_started)
+                raise RuntimeError("body error")
+        self.assertFalse(backend.time_estimate_started)
 
     def test_uncaptured_config_in_coalescing_scope(self) -> None:
         backend = RecordingBackend(0, 1, "custom-config-backend")
