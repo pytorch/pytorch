@@ -10119,6 +10119,70 @@ for dtype, tol in {tols}.items():
             ref = torch.ops.aten._fused_rms_norm(x.float(), [N], w.float(), 1e-5)[0].to(dtype)
         self.assertEqual(y, ref, atol=0, rtol=0)
 
+    def test_fused_rms_norm_forward(self):
+        eps = 1e-5
+        for dtype in (torch.float32, torch.float16, torch.bfloat16):
+            for N in (7, 64, 4096, 4097):
+                x = torch.randn(3, N, dtype=dtype, device="mps")
+                w = torch.randn(N, dtype=dtype, device="mps")
+                y, rstd = torch.ops.aten._fused_rms_norm(x, [N], w, eps)
+                ref_y = F.rms_norm(x.cpu(), [N], w.cpu(), eps)
+                ref_rstd = torch.rsqrt(x.cpu().float().pow(2).mean(dim=-1, keepdim=True) + eps)
+
+                self.assertEqual(rstd.dtype, torch.float32)
+                self.assertEqual(rstd.shape, (3, 1))
+                self.assertEqual(y.cpu(), ref_y)
+                self.assertEqual(rstd.cpu(), ref_rstd)
+
+                y_nw, rstd_nw = torch.ops.aten._fused_rms_norm(x, [N], None, eps)
+                ref_y_nw = F.rms_norm(x.cpu(), [N], None, eps)
+                self.assertEqual(rstd_nw.dtype, torch.float32)
+                self.assertEqual(rstd_nw.shape, (3, 1))
+                self.assertEqual(y_nw.cpu(), ref_y_nw)
+                self.assertEqual(rstd_nw.cpu(), ref_rstd)
+
+        # Non-contiguous input and multi-dim normalized_shape
+        x_nc = torch.randn(3, 2, 4, 8, dtype=torch.float32, device="mps").transpose(0, 1)
+        self.assertFalse(x_nc.is_contiguous())
+        w_md = torch.randn(4, 8, dtype=torch.float32, device="mps")
+        y_nc, rstd_nc = torch.ops.aten._fused_rms_norm(x_nc, [4, 8], w_md, eps)
+        ref_y_nc = F.rms_norm(x_nc.cpu(), [4, 8], w_md.cpu(), eps)
+        ref_rstd_nc = torch.rsqrt(x_nc.cpu().float().pow(2).mean(dim=(-2, -1), keepdim=True) + eps)
+        self.assertEqual(rstd_nc.dtype, torch.float32)
+        self.assertEqual(rstd_nc.shape, (2, 3, 1, 1))
+        self.assertEqual(y_nc.cpu(), ref_y_nc)
+        self.assertEqual(rstd_nc.cpu(), ref_rstd_nc)
+
+        # eps=None defaults to float32 machine epsilon
+        x_zero = torch.zeros(2, 16, dtype=torch.float32, device="mps")
+        _, rstd_def = torch.ops.aten._fused_rms_norm(x_zero, [16], None, None)
+        expected_rstd_def = torch.full((2, 1), torch.finfo(torch.float32).eps ** -0.5, dtype=torch.float32)
+        self.assertEqual(rstd_def.dtype, torch.float32)
+        self.assertEqual(rstd_def.cpu(), expected_rstd_def)
+
+        # Small eps on float16 all-zero input keeps rstd finite in fp32
+        x_zero_f16 = torch.zeros(2, 16, dtype=torch.float16, device="mps")
+        _, rstd_f16 = torch.ops.aten._fused_rms_norm(x_zero_f16, [16], None, 1e-12)
+        self.assertEqual(rstd_f16.dtype, torch.float32)
+        self.assertTrue(torch.isfinite(rstd_f16).all())
+        self.assertEqual(rstd_f16.cpu(), torch.full((2, 1), 1e6, dtype=torch.float32))
+
+        # Empty tensors: M == 0
+        x_m0 = torch.empty(0, 16, dtype=torch.float32, device="mps")
+        w_m0 = torch.ones(16, dtype=torch.float32, device="mps")
+        y_m0, rstd_m0 = torch.ops.aten._fused_rms_norm(x_m0, [16], w_m0, eps)
+        self.assertEqual(y_m0.shape, (0, 16))
+        self.assertEqual(rstd_m0.shape, (0, 1))
+        self.assertEqual(rstd_m0.dtype, torch.float32)
+
+        # Empty tensors: M > 0, N == 0
+        x_n0 = torch.empty(4, 0, dtype=torch.float32, device="mps")
+        y_n0, rstd_n0 = torch.ops.aten._fused_rms_norm(x_n0, [0], None, eps)
+        self.assertEqual(y_n0.shape, (4, 0))
+        self.assertEqual(rstd_n0.shape, (4, 1))
+        self.assertEqual(rstd_n0.dtype, torch.float32)
+        self.assertTrue(torch.isnan(rstd_n0).all())
+
     # https://github.com/pytorch/pytorch/issues/111374
     def test_lerp_inf(self):
         inf = float("inf")
