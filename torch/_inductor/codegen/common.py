@@ -73,7 +73,8 @@ if TYPE_CHECKING:
     from ..loop_body import LoopBody
     from ..scheduler import BaseScheduling, Scheduler, SchedulerNode
     from ..shape_propagation import BlockShapeType
-    from .wrapper import PythonWrapperCodegen
+    from .wrapper import KernelCallLine, PythonWrapperCodegen
+    from .wrapper_fxir import FxConverter
 
     _T = TypeVar("_T")
     SchedulingConstructor = Callable[[Scheduler | None], BaseScheduling]
@@ -314,6 +315,54 @@ class TMADescriptorArg:
     api_type: str  # "experimental" or "stable"
     block_shape: list[sympy.Expr] | None  # only needed for "stable"
     dtype: torch.dtype | None  # only needed for "stable"
+
+
+class FxKernelBackend:
+    """How FXIR launches one compiled kernel.
+
+    A kernel's codegen attaches one to the lines it emits for that kernel, which
+    is how the FX wrapper learns to launch a kernel without knowing its backend.
+    The backend emits the call node (make_fx_kernel) and is, by default, the
+    callable that node launches: the side table stores it and it calls what the
+    definition line loaded.
+
+    ``kernel`` is what the kernel's definition line loaded.
+    """
+
+    def __init__(self, kernel: Any = None) -> None:
+        self.kernel = kernel
+
+    def mutated_arg_indices(self, line: KernelCallLine) -> tuple[int, ...]:
+        """Positions in the call args the kernel writes."""
+        raise NotImplementedError
+
+    def _get_callable(self, kernel: Any) -> Callable[..., Any]:
+        """The callable the side table stores for a definition that loaded ``kernel``."""
+        self.kernel = kernel
+        return self
+
+    def __call__(self, *args: Any) -> None:
+        self.kernel(*args)
+
+    def make_fx_kernel(self, converter: FxConverter, line: KernelCallLine) -> None:
+        from torch._higher_order_ops.compiled_kernel_wrap import (
+            compiled_kernel_wrapper_mutation,
+        )
+
+        # _lookup_args returns a bare sympy.Expr for a SymbolicCallArg; lift those
+        # to real graph edges, as the Triton call path does for its call kwargs.
+        args = tuple(
+            converter._generate_sym_node(arg) if isinstance(arg, sympy.Expr) else arg
+            for arg in converter._lookup_args(line.call_args, line.raw_args)
+        )
+        converter.gm.graph.call_function(
+            compiled_kernel_wrapper_mutation,
+            kwargs={
+                "kernel_idx": converter.compiled_kernels[line.kernel_name],
+                "mutated_arg_indices": self.mutated_arg_indices(line),
+                "args": args,
+            },
+        )
 
 
 @dataclasses.dataclass

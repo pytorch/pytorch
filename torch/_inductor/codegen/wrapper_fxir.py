@@ -16,10 +16,7 @@ from torch._export.passes._node_metadata_hook import (
     _node_metadata_hook,
     _set_node_metadata_hook,
 )
-from torch._higher_order_ops.compiled_kernel_wrap import (
-    compiled_kernel_side_table,
-    compiled_kernel_wrapper_mutation,
-)
+from torch._higher_order_ops.compiled_kernel_wrap import compiled_kernel_side_table
 from torch._higher_order_ops.triton_kernel_wrap import (
     TraceableTritonKernelWrapper,
     tracing_triton_hopifier_singleton,
@@ -28,7 +25,6 @@ from torch._higher_order_ops.triton_kernel_wrap import (
 from torch._inductor.codecache import LambdaFuture, PyCodeCache
 from torch._inductor.runtime.runtime_utils import assert_tensor_metadata
 from torch._inductor.runtime.triton_heuristics import CachingAutotuner
-from torch._inductor.scheduler import BaseScheduling
 from torch._inductor.select_algorithm import extern_kernels  # noqa: F401
 from torch._inductor.utils import convert_to_symint
 from torch._inductor.virtualized import V
@@ -133,23 +129,6 @@ class TritonKernel:
 
     tuner: CachingAutotuner
     wrapped: TraceableTritonKernelWrapper
-
-
-def _supports_compiled_kernel_fxir(scheduling: BaseScheduling) -> bool:
-    r"""_supports_compiled_kernel_fxir(scheduling) -> bool
-
-    Check that the scheduling implements every required compiled-kernel FXIR hook.
-    Inherited implementations count, but BaseScheduling placeholders do not.
-    Kernel loading and callable validation remain the FX converter's responsibility.
-
-    Args:
-        scheduling (BaseScheduling): The active scheduling backend.
-    """
-    for method in (BaseScheduling.get_fx_kernel_mutated_arg_indices,):
-        implementation = getattr(type(scheduling), method.__name__, None)
-        if not callable(implementation) or implementation is method:
-            return False
-    return True
 
 
 def replace_floor_div(expr: sympy.Expr) -> sympy.Expr:
@@ -693,12 +672,10 @@ class FxConverter:
         """
         for line in self.lines:
             if isinstance(line, KernelCallLine) and not line.triton:
-                backend = V.graph.scheduler.get_backend(line.device)
-                if not _supports_compiled_kernel_fxir(backend):
+                if line.fx_kernel is None:
                     raise NotImplementedError(
-                        f"{type(backend).__name__} does not implement the scheduling "
-                        f"interfaces required for compiled-kernel FXIR "
-                        f"({line.kernel_name} on {line.device})"
+                        f"FX conversion requires an FxKernelBackend on the call line of "
+                        f"non-Triton kernel {line.kernel_name} on {line.device}"
                     )
 
         self._generate_graph_inputs()
@@ -1474,27 +1451,11 @@ class FxConverter:
             raise AssertionError(f"expected KernelCallLine, got {type(line)}")
         if line.triton:
             self._generate_triton_call(line)
+        elif line.fx_kernel is not None:
+            line.fx_kernel.make_fx_kernel(self, line)
         else:
-            self._generate_compiled_kernel_call(line)
-
-    def _generate_compiled_kernel_call(self, line: KernelCallLine) -> None:
-        kernel_idx = self.compiled_kernels[line.kernel_name]
-        backend = V.graph.scheduler.get_backend(line.device)
-        mutated_arg_indices = backend.get_fx_kernel_mutated_arg_indices(line)
-        # _lookup_args returns a bare sympy.Expr for a SymbolicCallArg; lift those
-        # to real graph edges, as the Triton call path does for its call kwargs.
-        args = tuple(
-            self._generate_sym_node(arg) if isinstance(arg, sympy.Expr) else arg
-            for arg in self._lookup_args(line.call_args, line.raw_args)
-        )
-        self.gm.graph.call_function(
-            compiled_kernel_wrapper_mutation,
-            kwargs={
-                "kernel_idx": kernel_idx,
-                "mutated_arg_indices": mutated_arg_indices,
-                "args": args,
-            },
-        )
+            # generate() rejects non-Triton call lines without one up front.
+            raise AssertionError(f"expected an FxKernelBackend for {line.kernel_name}")
 
     def _generate_kernel_definition(self, line: WrapperLine) -> None:
         if not isinstance(line, KernelDefinitionLine):
@@ -1517,14 +1478,15 @@ class FxConverter:
             self.kernels[line.kernel_name] = TritonKernel(
                 kernel, wrap_triton(kernel.fn)
             )
-        elif callable(kernel):
+        elif line.fx_kernel is not None:
+            kernel = line.fx_kernel._get_callable(kernel)
+            if not callable(kernel):
+                raise NotImplementedError(
+                    f"FX conversion requires a Triton kernel or callable for {line.kernel_name}, "
+                    f"got {type(kernel)}"
+                )
             self.compiled_kernels[line.kernel_name] = (
                 compiled_kernel_side_table.add_kernel(kernel)
-            )
-        else:
-            raise NotImplementedError(
-                f"FX conversion requires a Triton kernel or callable for {line.kernel_name}, "
-                f"got {type(kernel)}"
             )
 
     def _generate_symbolic_call_arg(self, line: WrapperLine) -> None:

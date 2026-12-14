@@ -13,6 +13,7 @@ import sympy
 
 import torch
 import torch._inductor.codegen.common as common
+import torch._inductor.codegen.cpp as cpp_module
 import torch.utils._pytree as pytree
 from torch._C._dynamo.guards import assert_alignment, assert_size_stride
 from torch._dynamo.utils import same
@@ -26,14 +27,13 @@ from torch._higher_order_ops.triton_kernel_wrap import (
 )
 from torch._inductor import config
 from torch._inductor.async_compile import AsyncCompile, shutdown_compile_workers
-from torch._inductor.codegen.cpp import CppScheduling
-from torch._inductor.codegen.halide import HalideScheduling
-from torch._inductor.codegen.mps import MetalScheduling
-from torch._inductor.codegen.rocm.rocm_cpp_scheduling import ROCmCPPScheduling
 from torch._inductor.codegen.triton import TritonScheduling
-from torch._inductor.codegen.wrapper import PythonWrapperCodegen, UnbackedSymbolDefsLine
+from torch._inductor.codegen.wrapper import (
+    KernelCallLine,
+    PythonWrapperCodegen,
+    UnbackedSymbolDefsLine,
+)
 from torch._inductor.codegen.wrapper_fxir import (
-    _supports_compiled_kernel_fxir,
     FxConverter,
     replace_floor_div,
     WrapperFxCodegen,
@@ -2084,21 +2084,56 @@ class TestReplaceFloorDiv(InductorTestCase):
         self._check(expr)
 
 
-@instantiate_parametrized_tests
-class TestCompiledKernelFxirSupport(InductorTestCase):
-    @parametrize(
-        "scheduling_cls,supported",
-        (
-            (CppScheduling, True),
-            (TritonScheduling, False),
-            (HalideScheduling, False),
-            (MetalScheduling, False),
-            (ROCmCPPScheduling, False),
-        ),
-    )
-    def test_required_interfaces(self, scheduling_cls, supported):
-        scheduling = scheduling_cls(None)
-        self.assertEqual(_supports_compiled_kernel_fxir(scheduling), supported)
+class TestFxKernelBackend(InductorTestCase):
+    def _line(self):
+        line = unittest.mock.MagicMock(spec=KernelCallLine)
+        line.kernel_name = "cpp_fused_0"
+        line.arg_types = ["float*", "const float*", "const long"]
+        line.call_args = ("buf0", "arg0_1", 8)
+        line.raw_args = None
+        return line
+
+    def test_default_backend_is_the_launcher(self):
+        kernel = unittest.mock.MagicMock()
+        backend = common.FxKernelBackend()
+        self.assertIs(backend._get_callable(kernel), backend)
+        backend("buf0", "arg0_1", 8)
+        kernel.assert_called_once_with("buf0", "arg0_1", 8)
+
+    def test_default_make_fx_kernel_emits_the_call_node(self):
+        backend = cpp_module.CppFxKernelBackend()
+        converter = unittest.mock.MagicMock(spec=FxConverter)
+        converter.gm = unittest.mock.MagicMock()
+        converter.compiled_kernels = {"cpp_fused_0": 3}
+        converter._lookup_args.return_value = ("node0", "node1", 8)
+        converter._generate_sym_node.side_effect = lambda arg: arg
+        backend.make_fx_kernel(converter, self._line())
+        converter.gm.graph.call_function.assert_called_once_with(
+            compiled_kernel_wrapper_mutation,
+            kwargs={
+                "kernel_idx": 3,
+                "mutated_arg_indices": (0,),
+                "args": ("node0", "node1", 8),
+            },
+        )
+
+    def test_wrapper_carries_backend_on_lines(self):
+        from torch._inductor.virtualized import V
+
+        backend = cpp_module.CppFxKernelBackend()
+        with V.set_graph_handler(unittest.mock.MagicMock()):
+            wrapper = WrapperFxCodegen()
+            wrapper.define_kernel("cpp_fused_0", "pass", fx_kernel=backend)
+            wrapper.generate_kernel_call(
+                "cpp_fused_0", ["buf0"], triton=False, fx_kernel=backend
+            )
+        definition, call = wrapper.lines
+        self.assertIs(definition.fx_kernel, backend)
+        self.assertIs(call.fx_kernel, backend)
+
+    def test_const_pointer_rule(self):
+        backend = cpp_module.CppFxKernelBackend()
+        self.assertEqual(backend.mutated_arg_indices(self._line()), (0,))
 
 
 class TestUnbackedSymbolDefs(InductorTestCase):
@@ -2191,27 +2226,19 @@ class FxirCpuCompiledKernelTestCase(FxirTestCaseBase):
             )
         )
 
-    def test_compiled_kernel_uses_registered_backend(self):
+    def test_compiled_kernel_uses_line_backend(self):
         writes = []
 
-        class CustomScheduling(CppScheduling):
-            def get_fx_kernel_mutated_arg_indices(self, line):
-                indices = super().get_fx_kernel_mutated_arg_indices(line)
+        class RecordingFxKernelBackend(cpp_module.CppFxKernelBackend):
+            def mutated_arg_indices(self, line):
+                indices = super().mutated_arg_indices(line)
                 writes.append(indices)
                 return indices
 
-        common.init_backend_registration()
-        with (
-            unittest.mock.patch.dict(common.device_codegens),
-            unittest.mock.patch.dict(common.custom_backend_passes),
-            unittest.mock.patch.dict(common.custom_backend_codegen_configs),
+        # The cpp codegen attaches this backend to every kernel line it emits.
+        with unittest.mock.patch.object(
+            cpp_module, "CppFxKernelBackend", RecordingFxKernelBackend
         ):
-            common.register_backend_for_device(
-                "cpu",
-                CustomScheduling,
-                PythonWrapperCodegen,
-                device_fx_wrapper_codegen=WrapperFxCodegen,
-            )
             args = [torch.randn(8, device="cpu") for _ in range(2)]
             (gm,) = self._compile_and_check(
                 torch.add, args, expected_num_triton_kernels=0
