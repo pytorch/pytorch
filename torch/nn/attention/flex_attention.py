@@ -29,7 +29,10 @@ from typing_extensions import deprecated, TypedDict
 
 import torch
 from torch import Tensor
-from torch._higher_order_ops.flex_attention import flex_attention as flex_attention_hop
+from torch._higher_order_ops.flex_attention import (
+    _resolve_out_dtype,
+    flex_attention as flex_attention_hop,
+)
 from torch._higher_order_ops.utils import setup_compilation_env
 from torch.fx.experimental.symbolic_shapes import has_free_unbacked_symbols
 from torch.nn.attention._utils import _validate_sdpa_input
@@ -2376,6 +2379,7 @@ def flex_attention(
     kernel_options: FlexKernelOptions | None = ...,
     *,
     return_aux: None = ...,
+    out_dtype: torch.dtype | None = ...,
 ) -> Tensor: ...
 
 
@@ -2397,6 +2401,7 @@ def flex_attention(
     kernel_options: FlexKernelOptions | None = ...,
     *,
     return_aux: None = ...,
+    out_dtype: torch.dtype | None = ...,
 ) -> tuple[Tensor, Tensor]: ...
 
 
@@ -2413,6 +2418,7 @@ def flex_attention(
     kernel_options: FlexKernelOptions | None = ...,
     *,
     return_aux: AuxRequest,
+    out_dtype: torch.dtype | None = ...,
 ) -> tuple[Tensor, AuxOutput]: ...
 
 
@@ -2429,6 +2435,7 @@ def flex_attention(
     kernel_options: FlexKernelOptions | None = ...,
     *,
     return_aux: AuxRequest,
+    out_dtype: torch.dtype | None = ...,
 ) -> Never: ...
 
 
@@ -2444,6 +2451,7 @@ def flex_attention(
     kernel_options: FlexKernelOptions | None = None,
     *,
     return_aux: AuxRequest | None = None,
+    out_dtype: torch.dtype | None = None,
 ) -> Tensor | tuple[Tensor, Tensor] | tuple[Tensor, AuxOutput]:
     r"""This function implements scaled dot product attention with an arbitrary attention score modification function
     described in the `Flex Attention <https://arxiv.org/abs/2412.05496>`_ paper. See also the
@@ -2487,6 +2495,15 @@ def flex_attention(
         return_aux (Optional[AuxRequest]): Specifies which auxiliary outputs to compute and return.
             If None, only the attention output is returned. Use ``AuxRequest(lse=True, max_scores=True)``
             to request both auxiliary outputs.
+        out_dtype (Optional[torch.dtype]): The dtype of the attention output. Defaults to the
+            query dtype. May be a wider ``torch.float16``, ``torch.bfloat16``, or
+            ``torch.float32`` dtype: as with :func:`torch.mm`, fp16/bf16 queries support
+            ``torch.float32``, and fp8 queries support any of the three. The output is
+            accumulated in fp32 and stored in ``out_dtype``; the attention weights and
+            ``value`` are still rounded to the query dtype before they are multiplied. The
+            backward casts the gradient of the output to the input dtype, and gradients of
+            ``query``, ``key``, and ``value`` keep their input dtypes. Not supported when
+            compiling for CPU/MPS or with ``BACKEND='FLASH'``/``'FLYDSL'``.
 
     Returns:
         output (Tensor): Attention output; shape :math:`(B, Hq, L, Ev)`.
@@ -2605,6 +2622,13 @@ def flex_attention(
         kernel_options,
         return_aux,
     )
+    # The HOP validates against the query dtype after autocast; check early otherwise.
+    device_type = query.device.type
+    if out_dtype is not None and not (
+        torch.amp.is_autocast_available(device_type)
+        and torch.is_autocast_enabled(device_type)
+    ):
+        _resolve_out_dtype(query.dtype, out_dtype)
 
     def _finalize_outputs(
         out,
@@ -2652,6 +2676,7 @@ def flex_attention(
             block_mask.as_tuple(),
             scale,
             kernel_options,  # type: ignore[union-attr]
+            out_dtype=out_dtype,
         )
         return _finalize_outputs(
             out,
@@ -2698,6 +2723,7 @@ def flex_attention(
             block_mask.as_tuple(),
             scale,
             kernel_options,
+            out_dtype=out_dtype,
         )
     return _finalize_outputs(
         out,

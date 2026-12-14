@@ -1965,12 +1965,13 @@ class use_mem_pool(contextlib.ContextDecorator):
     ) -> None:
         if isinstance(pool, HostMemPool) and device is not None:
             raise ValueError("device does not apply to a HostMemPool")
-        if isinstance(pool, HostMemPool) and no_grow:
-            raise ValueError("no_grow does not apply to a HostMemPool")
-        if no_grow and pool.allocator_device is not None:
-            raise ValueError(
-                "no_grow does not apply to a MemPool with a custom allocator"
-            )
+        if no_grow:
+            if isinstance(pool, HostMemPool):
+                raise ValueError("no_grow does not apply to a HostMemPool")
+            if pool.allocator_device is not None:
+                raise ValueError(
+                    "no_grow does not apply to a MemPool with a custom allocator"
+                )
         self._args = (pool, device)
         self._no_grow = no_grow
         self._pool = pool
