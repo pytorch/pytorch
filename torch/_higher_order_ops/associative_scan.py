@@ -180,8 +180,10 @@ def associative_scan(
             require gradients. Without gradients, under ``torch.compile`` with
             ``backend="inductor"`` tensor freevars are rejected; only ``int``/``SymInt``
             lifted arguments are supported there.
-        xs (torch.Tensor): The input tensor, or nested pytree of tensors.
-        dim (int): the dimension to scan over
+        xs (torch.Tensor): The input tensor, or nested pytree of tensors. All leaves
+            must have the same size along ``dim``.
+        dim (int): the dimension to scan over. When ``dim`` is negative, all leaves
+            must have the same number of dimensions.
         reverse (bool): A boolean stating if the scan should be reversed with respect to ``dim``, default ``False``.
         combine_mode (str): A string indicating whether the ``combine_fn`` is ``pointwise`` or ``generic``, default ``pointwise``.
             If ``combine_mode=pointwise``, ``combine_fn`` must be pure and may only contain pointwise
@@ -236,13 +238,24 @@ def associative_scan(
             raise ValueError(
                 "xs leaves must dense Tensors, consider using `to_dense()`"
             )
+        # A negative d resolves against the first leaf's rank only, so mixed ranks
+        # would scan some leaves along an axis the caller did not ask for.
+        if d < 0 and any(x.ndim != lxs[0].ndim for x in lxs[1:]):
+            raise ValueError(
+                "All xs leaves must have the same number of dimensions when "
+                "dim is negative"
+            )
+        d = utils.canonicalize_dim(lxs[0].ndim, d)
         if any(x.ndim <= d for x in lxs):
             raise ValueError("All xs leaves must have at least 'dim + 1' dimensions")
+        for x in lxs[1:]:
+            torch._check_value(
+                x.shape[d] == lxs[0].shape[d],
+                lambda: "All xs leaves must have the same scan dimension size",
+            )
+        return d
 
-    ndim = leaves_xs_orig[0].ndim
-    dim = utils.canonicalize_dim(ndim, dim)
-
-    _validate_input(combine_fn, leaves_xs_orig, dim, reverse, combine_mode)
+    dim = _validate_input(combine_fn, leaves_xs_orig, dim, reverse, combine_mode)
 
     # Move scan dim to 0 and always perform scan on dim 0
     leaves_xs = [torch.movedim(elem, dim, 0) for elem in leaves_xs_orig]
@@ -487,7 +500,7 @@ class AssociativeScanAutogradOp(torch.autograd.Function):
             def combine_fn(a: torch.Tensor, b: torch.Tensor):
                 return a * b
 
-            ys = associative_scan(comine_fn, xs),
+            ys = associative_scan(combine_fn, xs),
             which can be unpacked as:
             ys0 = xs0                                         = 1
             ys1 = combine_fn(ys0, xs1) = combine_fn(1, 2)     = 2
