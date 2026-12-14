@@ -4,7 +4,10 @@ import torch
 import torch._dynamo.config
 import torch._dynamo.test_case
 from torch._dynamo.testing import EagerAndRecordGraphs, normalize_gm
-from torch.testing._internal.common_device_type import instantiate_device_type_tests
+from torch.testing._internal.common_device_type import (
+    instantiate_device_type_tests,
+    onlyAccelerator,
+)
 from torch.testing._internal.common_utils import (
     HardwareClassification,
     parametrize,
@@ -877,6 +880,32 @@ class TestDynamoDecompositionsNumerics(TestCase):
         actual = torch.compile(fn, fullgraph=True)(x.clone(), other)  # noqa: UNSPECIFIED_BACKEND
         self.assertEqual(expected, actual)
 
+    @onlyAccelerator
+    @skipIfCrossRef
+    @parametrize("cpu_weight", [True, False])
+    @parametrize("backend", ["eager", "aot_eager"])
+    @torch._dynamo.config.patch(enable_dynamo_decompositions=True)
+    def test_foreach_lerp_inplace_cpu_scalar(self, device, cpu_weight, backend):
+        """Mix a CPU scalar weight with accelerator tensors and vice versa."""
+
+        def fn(tensors, end, weight):
+            torch._foreach_lerp_(tensors, end, weight)
+            return tensors
+
+        last = (
+            torch.randn(3, 5, device=device)
+            if cpu_weight
+            else torch.randn((), device="cpu")
+        )
+        tensors = [torch.randn(17, device=device), last]
+        end = [torch.randn_like(t) for t in tensors]
+        compiled = torch.compile(fn, backend=backend, fullgraph=True)
+        for w in (0.1, 0.7):
+            weight = torch.tensor(w, device="cpu" if cpu_weight else device)
+            expected = fn([t.clone() for t in tensors], end, weight)
+            actual = compiled([t.clone() for t in tensors], end, weight)
+            self.assertEqual(expected, actual)
+
 
 @xfailIfNoAcceleratorTriton
 class TestDynamoDecompositionsCUDAOnly(TestCase):
@@ -922,29 +951,6 @@ class TestDynamoDecompositionsCUDAOnly(TestCase):
         expected = fn(x.clone(), t1, t2, value)
         actual = torch.compile(fn, fullgraph=True)(x.clone(), t1, t2, value)  # noqa: UNSPECIFIED_BACKEND
         self.assertEqual(expected, actual)
-
-    @parametrize("cpu_weight", [True, False])
-    @parametrize("backend", ["eager", "aot_eager"])
-    @torch._dynamo.config.patch(enable_dynamo_decompositions=True)
-    def test_foreach_lerp_inplace_cpu_scalar(self, device, cpu_weight, backend):
-        """Compiled _foreach_lerp_ takes the CPU scalars that eager takes: a CPU
-        0-dim weight with CUDA tensors (Adam with CPU Tensor betas), and a CPU
-        0-dim tensor in the lists with a CUDA weight.
-        """
-
-        def fn(tensors, end, weight):
-            torch._foreach_lerp_(tensors, end, weight)
-            return tensors
-
-        last = torch.randn(3, 5, device=device) if cpu_weight else torch.randn(())
-        tensors = [torch.randn(17, device=device), last]
-        end = [torch.randn_like(t) for t in tensors]
-        compiled = torch.compile(fn, backend=backend, fullgraph=True)
-        for w in (0.1, 0.7):
-            weight = torch.tensor(w, device="cpu" if cpu_weight else device)
-            expected = fn([t.clone() for t in tensors], end, weight)
-            actual = compiled([t.clone() for t in tensors], end, weight)
-            self.assertEqual(expected, actual)
 
 
 instantiate_device_type_tests(TestDynamoDecompositionsNumerics, globals())
