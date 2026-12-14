@@ -422,46 +422,10 @@ if not any(e.device_type == DeviceType.CUDA for e in prof.events()):
     @unittest.skipIf(not kineto_available(), "Kineto is required")
     @skipIfRocm
     def test_cupti_teardown_keeps_gpu_events_in_next_trace(self):
-        # No CUDA call separates consecutive traces, so the previous trace's
-        # CUPTI teardown is still pending when the next one starts. Runs in a
-        # subprocess so that no pending teardown outlives the test.
-        script = """
-import json
-import torch
-from torch.autograd import DeviceType
-from torch.profiler import profile, schedule, ProfilerActivity
-
-activities = [ProfilerActivity.CPU, ProfilerActivity.CUDA]
-
-def payload():
-    x = torch.randn(10, 10).to("cuda")
-    y = torch.randn(10, 10).to("cuda")
-    z = torch.mm(x, y) + y
-
-def num_gpu_events(prof):
-    return sum(e.device_type == DeviceType.CUDA for e in prof.events())
-
-payload()
-single = []
-for _ in range(4):
-    with profile(activities=activities) as prof:
-        payload()
-    single.append(num_gpu_events(prof))
-
-scheduled = []
-with profile(
-    activities=activities,
-    schedule=schedule(wait=0, warmup=1, active=2, repeat=3),
-    on_trace_ready=lambda p: scheduled.append(num_gpu_events(p)),
-) as prof:
-    for _ in range(9):
-        payload()
-        prof.step()
-
-print(json.dumps({"single": single, "scheduled": scheduled}))
-"""
+        # Runs in a subprocess so that no pending teardown outlives the test.
+        loc = os.path.dirname(os.path.abspath(__file__))
         proc = subprocess.run(
-            [sys.executable, "-c", script],
+            [sys.executable, f"{loc}/cupti_teardown_consecutive_traces.py"],
             capture_output=True,
             text=True,
             env={**os.environ, "TEARDOWN_CUPTI": "1"},

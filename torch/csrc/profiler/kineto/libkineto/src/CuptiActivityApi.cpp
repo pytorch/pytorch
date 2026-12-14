@@ -66,6 +66,8 @@ static inline void disableFinalizeCallbackDomain_(
 }
 
 CuptiActivityApi::~CuptiActivityApi() {
+  // The singleton is never destroyed, so this runs only for the objects that
+  // tests create.
   if (!resubscribeThread_.joinable()) {
     return;
   }
@@ -703,6 +705,8 @@ bool CuptiActivityApi::waitWhileState(
     LifecycleState state,
     std::optional<steady_clock::time_point> deadline) {
   std::unique_lock<std::mutex> lock(waitMutex_);
+  ++stateWaitCount_;
+  stateWaitCountCond_.notify_all();
 
   const auto changed = [&] { return state_.load() != state; };
 
@@ -712,6 +716,15 @@ bool CuptiActivityApi::waitWhileState(
   }
 
   return waitCond_.wait_until(lock, *deadline, changed);
+}
+
+bool CuptiActivityApi::waitForStateWaitCountForTesting(
+    uint64_t target,
+    std::chrono::milliseconds timeout) {
+  std::unique_lock<std::mutex> lock(waitMutex_);
+
+  return stateWaitCountCond_.wait_for(
+      lock, timeout, [&] { return stateWaitCount_ >= target; });
 }
 
 bool CuptiActivityApi::inForkedChild() const {

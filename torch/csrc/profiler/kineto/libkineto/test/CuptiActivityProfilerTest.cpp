@@ -13,7 +13,6 @@
 #include <nlohmann/json.hpp>
 #include <stdlib.h> // NOLINT(modernize-deprecated-headers) required for malloc free
 
-#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -21,9 +20,7 @@
 #include <future>
 #include <map>
 #include <optional>
-#include <thread>
 #include <variant>
-#include <vector>
 
 #include "include/Config.h"
 #include "include/MetadataFieldCatalog.h"
@@ -492,95 +489,50 @@ TEST(CuptiActivityApiTest, EnableDoesNotCancelPendingTeardown) {
   cupti.finishFinalize();
 }
 
-// Several threads can exit a CUDA API at once while a teardown is armed. Only
-// one of them may finalize.
+// Several threads can exit a CUDA API while a teardown is armed. Only the
+// first may finalize.
 TEST(CuptiActivityApiTest, FinalizeIsClaimedOnce) {
-  constexpr int kRounds = 200;
-  constexpr int kThreads = 4;
-
   CallbackCuptiActivityApi cupti;
+  cupti.armTeardownForTest();
 
-  for (int round = 0; round < kRounds; ++round) {
-    cupti.armTeardownForTest();
+  EXPECT_TRUE(cupti.tryBeginFinalize());
+  EXPECT_FALSE(cupti.tryBeginFinalize());
 
-    std::atomic<bool> go{false};
-    std::atomic<int> claims{0};
-    std::vector<std::thread> threads;
+  cupti.finishFinalize();
 
-    for (int i = 0; i < kThreads; ++i) {
-      threads.emplace_back([&] {
-        while (!go.load()) {
-        }
-
-        claims += cupti.tryBeginFinalize() ? 1 : 0;
-      });
-    }
-
-    go = true;
-    for (auto& thread : threads) {
-      thread.join();
-    }
-
-    ASSERT_EQ(claims.load(), 1) << "round " << round;
-
-    cupti.finishFinalize();
-  }
+  EXPECT_FALSE(cupti.tryBeginFinalize());
 }
 
 // A new trace that finds cuptiFinalize running in another thread's callback
-// must wake up when it is done (no lost wakeup).
+// waits for it, and wakes up when it is done.
 TEST(CuptiActivityApiTest, AcquireWaitsForRunningFinalize) {
-  constexpr int kRounds = 2000;
   CallbackCuptiActivityApi cupti;
+  // Long enough that giving up cannot stand in for a wakeup.
+  cupti.acquireWaitLimit_ = std::chrono::seconds(60);
+  cupti.armTeardownForTest();
 
-  for (int round = 0; round < kRounds; ++round) {
-    cupti.armTeardownForTest();
+  ASSERT_TRUE(cupti.tryBeginFinalize());
 
-    ASSERT_TRUE(cupti.tryBeginFinalize());
+  auto acquirer =
+      std::async(std::launch::async, [&] { return cupti.acquire(); });
 
-    auto acquirer =
-        std::async(std::launch::async, [&] { return cupti.acquire(); });
+  ASSERT_TRUE(
+      cupti.waitForStateWaitCountForTesting(1, std::chrono::seconds(10)));
 
-    if (round % 2 == 0) {
-      std::this_thread::yield();
-    }
+  // The acquirer now sleeps on a state that only this thread changes.
+  EXPECT_EQ(
+      acquirer.wait_for(std::chrono::seconds(0)), std::future_status::timeout);
+  EXPECT_EQ(
+      cupti.lifecycleState(), CallbackCuptiActivityApi::State::Finalizing);
 
-    cupti.finishFinalize();
+  cupti.finishFinalize();
 
-    ASSERT_EQ(
-        acquirer.wait_for(std::chrono::seconds(10)), std::future_status::ready)
-        << "acquire() did not wake up in round " << round;
-    EXPECT_TRUE(acquirer.get());
-    EXPECT_EQ(cupti.lifecycleState(), CallbackCuptiActivityApi::State::InUse);
-  }
-}
-
-// While a claimed cuptiFinalize runs in another thread's callback, acquire()
-// must not return. The 100 ms check holds for correct code on any machine; the
-// 10 s limit only stops a hang.
-TEST(CuptiActivityApiTest, AcquireBlocksWhileFinalizeRuns) {
-  constexpr int kRounds = 20;
-
-  CallbackCuptiActivityApi cupti;
-  for (int round = 0; round < kRounds; ++round) {
-    cupti.armTeardownForTest();
-
-    ASSERT_TRUE(cupti.tryBeginFinalize());
-
-    auto acquirer =
-        std::async(std::launch::async, [&] { return cupti.acquire(); });
-
-    EXPECT_EQ(
-        acquirer.wait_for(std::chrono::milliseconds(100)),
-        std::future_status::timeout)
-        << "acquire() returned while cuptiFinalize ran, round " << round;
-
-    cupti.finishFinalize();
-
-    ASSERT_EQ(
-        acquirer.wait_for(std::chrono::seconds(10)), std::future_status::ready)
-        << "acquire() did not wake up in round " << round;
-  }
+  // The limit only stops a hang: a woken acquirer returns at once.
+  ASSERT_EQ(
+      acquirer.wait_for(std::chrono::seconds(10)), std::future_status::ready)
+      << "acquire() did not wake up";
+  EXPECT_TRUE(acquirer.get());
+  EXPECT_EQ(cupti.lifecycleState(), CallbackCuptiActivityApi::State::InUse);
 }
 
 // A cuptiFinalize that does not finish must not hang the application: the

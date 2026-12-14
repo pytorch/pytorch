@@ -143,6 +143,14 @@ class CuptiActivityApi {
   // subscriber fields are cleared.
   void finishFinalize();
 
+  // Test-only. Blocks until `target` waits for a state change have begun, or
+  // the timeout elapses; returns true if the count was reached. A wait that
+  // has begun stays blocked until the state changes, so a test can then
+  // change the state knowing that the waiter is asleep.
+  bool waitForStateWaitCountForTesting(
+      uint64_t target,
+      std::chrono::milliseconds timeout);
+
   // Current state, for tests and logging. It can change at any time.
   LifecycleState lifecycleState() const {
     return state_.load();
@@ -182,6 +190,12 @@ class CuptiActivityApi {
   // For waiting on state_. A leaf: never held across a CUPTI call.
   std::mutex waitMutex_;
   std::condition_variable waitCond_;
+  // Test-only. How many waits on state_ have begun, so that a test can know
+  // that a thread is asleep. Guarded by waitMutex_.
+  uint64_t stateWaitCount_{0};
+  // Test-only. Notified each time stateWaitCount_ changes. Wait on it with
+  // waitMutex_.
+  std::condition_variable stateWaitCountCond_;
   // Resubscribes right after finalize when lazy reinit is disabled.
   std::thread resubscribeThread_;
   // The process that first acquired CUPTI. CUPTI state belongs to one

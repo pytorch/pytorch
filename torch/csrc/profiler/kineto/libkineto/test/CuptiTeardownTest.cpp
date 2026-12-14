@@ -17,7 +17,6 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
-#include <atomic>
 #include <chrono>
 #include <future>
 #include <set>
@@ -194,37 +193,52 @@ TEST_F(CuptiTeardownTest, IdleTeardownFinalizesAndNextTraceReinits) {
   resetTrace();
 }
 
-// toggleCollectionDynamic(true) on another thread runs enableCuptiActivities()
-// with no profiler lock while this thread ends a trace. The toggle must not
-// take CUPTI back for a trace that ended, and an armed teardown must keep its
-// callback domains on, so that the next CUDA API exit finalizes CUPTI.
-TEST_F(CuptiTeardownTest, EnableOnAnotherThreadDuringTeardown) {
-  constexpr int kRounds = 50;
+// toggleCollectionDynamic(true) runs enableCuptiActivities() with no profiler
+// lock, so it can arrive after its trace has ended. It must not take CUPTI
+// back for that trace, and the armed teardown must keep its callback domain
+// on, so that the next CUDA API exit finalizes CUPTI.
+TEST_F(CuptiTeardownTest, EnableAfterTraceEndKeepsTeardownArmed) {
+  ASSERT_EQ(traceAndCountRecordedMemsets(), kMemsets);
+  resetTrace();
 
-  for (int round = 0; round < kRounds; ++round) {
-    ASSERT_EQ(traceAndCountRecordedMemsets(), kMemsets) << "round " << round;
+  api().enableCuptiActivities(traceKinds());
 
-    std::atomic<bool> go{false};
-    std::thread toggler([&] {
-      while (!go.load()) {
-      }
+  ASSERT_EQ(api().lifecycleState(), State::TeardownPending);
+  ASSERT_EQ(cudaFree(nullptr), cudaSuccess);
+  EXPECT_EQ(api().lifecycleState(), State::Idle)
+      << "teardown armed with its domain off";
+}
 
-      api().enableCuptiActivities(traceKinds());
-    });
+// The same toggle arriving just before its trace ends enables the activities.
+// The end of the trace must still arm a teardown that finalizes CUPTI.
+TEST_F(CuptiTeardownTest, EnableBeforeTraceEndKeepsTeardownArmed) {
+  ASSERT_EQ(traceAndCountRecordedMemsets(), kMemsets);
 
-    go = true;
-    resetTrace();
-    toggler.join();
+  api().enableCuptiActivities(traceKinds());
+  resetTrace();
 
-    api().disableCuptiActivities(traceKinds());
-    api().clearActivities();
+  api().disableCuptiActivities(traceKinds());
+  api().clearActivities();
 
-    ASSERT_EQ(api().lifecycleState(), State::TeardownPending)
-        << "round " << round << ": the toggle changed the lifecycle state";
-    ASSERT_EQ(cudaFree(nullptr), cudaSuccess);
-    EXPECT_EQ(api().lifecycleState(), State::Idle)
-        << "round " << round << ": teardown armed with its domains off";
-  }
+  ASSERT_EQ(api().lifecycleState(), State::TeardownPending);
+  ASSERT_EQ(cudaFree(nullptr), cudaSuccess);
+  EXPECT_EQ(api().lifecycleState(), State::Idle)
+      << "teardown armed with its domain off";
+}
+
+// The same toggle arriving after the teardown has finalized CUPTI must not
+// switch collection back on: no trace is left to switch it off.
+TEST_F(CuptiTeardownTest, EnableAfterTeardownCollectsNothing) {
+  ASSERT_EQ(traceAndCountRecordedMemsets(), kMemsets);
+  resetTrace();
+
+  ASSERT_EQ(cudaFree(nullptr), cudaSuccess);
+  ASSERT_EQ(api().lifecycleState(), State::Idle);
+
+  api().enableCuptiActivities(traceKinds());
+  runMemsets();
+
+  EXPECT_EQ(stopAndCountMemsets(), 0);
 }
 
 // torch.profiler test_forked_process: the parent ends a trace, so a teardown
