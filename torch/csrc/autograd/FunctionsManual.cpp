@@ -1198,9 +1198,11 @@ Tensor logcumsumexp_jvp(
   // Real path uses a pos/neg log-domain split (same idea as
   // logcumsumexp_backward) so early prefixes stay well scaled vs a later max.
   //
-  // Note: where(t>0, log|t|, ...) means this JVP is not differentiable w.r.t.
-  // the tangent at t==0 (0/0 into log|t| under reverse-over-forward);
-  // logcumsumexp_backward has the same trap.
+  // Note: the log|t| (real) and log(t) (complex) terms mean this JVP is not
+  // linear in the tangent at t==0. Reverse mode w.r.t. the tangent gives NaN
+  // there (0/0 in log's backward), and forward mode w.r.t. the tangent drops
+  // the exp(x_j - y_i) term because the filler is selected. Derivatives w.r.t.
+  // the primal are unaffected. logcumsumexp_backward has the same trap.
 
   TORCH_INTERNAL_ASSERT(!self_t._is_zerotensor())
 
@@ -1209,34 +1211,30 @@ Tensor logcumsumexp_jvp(
   // complex results can be -inf+i*y.
   auto center = at::where(at::real(result).isneginf(), 0, result);
 
+  // Filler for masked-out terms. It replaces the whole `self_p + log|t|` term
+  // (not just log|t|) so adding it to a very negative self_p cannot overflow to
+  // -inf in half precision, which would give NaN in logcumsumexp_backward.
+  auto scalar_min = AT_DISPATCH_FLOATING_TYPES_AND2(
+      at::ScalarType::Half,
+      at::ScalarType::BFloat16,
+      c10::toRealValueType(self_t.scalar_type()),
+      "logcumsumexp_jvp",
+      []() { return c10::Scalar(std::numeric_limits<scalar_t>::lowest()); });
+  auto t_min = at::scalar_tensor(scalar_min, self_t.options());
+
   if (!at::is_complex(self_p)) {
-    auto scalar_min = AT_DISPATCH_FLOATING_TYPES_AND2(
-        at::ScalarType::Half,
-        at::ScalarType::BFloat16,
-        at::typeMetaToScalarType(self_t.dtype()),
-        "logcumsumexp_jvp",
-        []() { return c10::Scalar(std::numeric_limits<scalar_t>::lowest()); });
-    auto t_min = at::scalar_tensor(scalar_min, self_t.options());
     auto log_abs_t = self_t.abs().log();
-    auto log_t_pos = at::where(self_t > 0, log_abs_t, t_min);
+    auto term_pos = at::where(self_t > 0, self_p + log_abs_t, t_min);
     // Use >= so NaN tangents take the log_abs_t branch and propagate (t>0 and
     // t<0 are both false for NaN, which would otherwise drop them into t_min).
-    auto log_t_neg = at::where(self_t >= 0, t_min, log_abs_t);
-    auto pos = (at::logcumsumexp(self_p + log_t_pos, dim) - center).exp();
-    auto neg = (at::logcumsumexp(self_p + log_t_neg, dim) - center).exp();
+    auto term_neg = at::where(self_t >= 0, t_min, self_p + log_abs_t);
+    auto pos = (at::logcumsumexp(term_pos, dim) - center).exp();
+    auto neg = (at::logcumsumexp(term_neg, dim) - center).exp();
     return pos - neg;
   } else {
     // Centered on the forward result so prefixes do not depend on a global max.
-    // Zero tangents use a finite filler (like the real path) because log(0) =
-    // -inf would give NaN in logcumsumexp_backward under reverse-over-forward.
-    auto scalar_min = AT_DISPATCH_COMPLEX_TYPES(
-        at::typeMetaToScalarType(self_t.dtype()), "logcumsumexp_jvp", []() {
-          return c10::Scalar(
-              std::numeric_limits<typename scalar_t::value_type>::lowest());
-        });
-    auto t_min = at::scalar_tensor(scalar_min, self_t.options());
-    auto log_t = at::where(self_t == 0, t_min, self_t.log());
-    return (at::logcumsumexp(self_p + log_t, dim) - center).exp();
+    auto term = at::where(self_t == 0, t_min, self_p + self_t.log());
+    return (at::logcumsumexp(term, dim) - center).exp();
   }
 }
 

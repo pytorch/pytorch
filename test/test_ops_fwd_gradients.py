@@ -220,7 +220,19 @@ class TestFwdGradients(TestGradients):
             return x.grad
 
         expected = grad_wrt_primal(torch.float64).to(torch.complex128)
+        self.assertTrue(expected.isfinite().all())
         self.assertEqual(grad_wrt_primal(torch.complex128), expected)
+
+    @dtypes(torch.float16, torch.float64)
+    def test_logcumsumexp_jvp_very_negative_primal_backward(self, device, dtype):
+        # x <= -16 plus a -65504 filler used to overflow to -inf in half,
+        # giving NaN primal gradients under reverse-over-forward.
+        x = torch.tensor([-20.0, -10.0], dtype=dtype, device=device)
+        x.requires_grad_()
+        v = torch.ones_like(x)
+        _, j = torch.func.jvp(lambda y: y.logcumsumexp(0), (x,), (v,))
+        j.sum().backward()
+        self.assertTrue(x.grad.isfinite().all())
 
 
 instantiate_device_type_tests(TestFwdGradients, globals(), allow_xpu=True)
