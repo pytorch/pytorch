@@ -1661,6 +1661,43 @@ class DistMathOpsTest(DTensorContinuousTestBase):
             )
 
     @with_comms
+    def test_batch_norm_updates_redistributed_running_stats(self):
+        # Training batch_norm updates running_mean and running_var in place. Its
+        # strategy shards them like the input's channels, so replicated or
+        # partial stats are redistributed, and the update must still reach the
+        # stats, not just the redistributed copies. Eval does not write them.
+        device_mesh = self.build_device_mesh()
+        num_channels = 2 * self.world_size
+        x = torch.randn(4, num_channels, 3, device=self.device_type)
+        mean = torch.randn(num_channels, device=self.device_type)
+        var = torch.rand(num_channels, device=self.device_type) + 0.5
+        dt_x = distribute_tensor(x, device_mesh, [Shard(1)])
+        for training, placement in itertools.product(
+            [True, False], [Replicate(), Partial()]
+        ):
+            msg = f"{training=}, {placement=}"
+            ref_mean, ref_var = mean.clone(), var.clone()
+            out = F.batch_norm(x, ref_mean, ref_var, training=training, momentum=0.5)
+            dt_mean, dt_var = (
+                distribute_tensor(t.clone(), device_mesh, [placement])
+                for t in (mean, var)
+            )
+            with CommDebugMode() as comm_mode:
+                dt_out = F.batch_norm(
+                    dt_x, dt_mean, dt_var, training=training, momentum=0.5
+                )
+            self.assertEqual(dt_out.full_tensor(), out, msg=msg)
+            self.assertEqual(dt_out.placements, (Shard(1),), msg=msg)
+            for dt_stat, ref_stat in ((dt_mean, ref_mean), (dt_var, ref_var)):
+                self.assertEqual(dt_stat.placements, (placement,), msg=msg)
+                self.assertEqual(dt_stat.full_tensor(), ref_stat, msg=msg)
+            if placement == Replicate():
+                # Replicated stats are chunked for free and, in training only,
+                # their updated shards are gathered back.
+                gathers = {funcol.all_gather_into_tensor: 2} if training else {}
+                self.assertEqual(comm_mode.get_comm_counts(), gathers, msg=msg)
+
+    @with_comms
     def test_topk(self):
         device_mesh = self.build_device_mesh()
         placement_combs = [Shard(0), Shard(1), Shard(2), Replicate()]

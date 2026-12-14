@@ -1,6 +1,7 @@
 # Copyright (c) Meta Platforms, Inc. and affiliates
 import contextlib
 import copy
+import functools
 import logging
 import warnings
 from collections.abc import Sequence
@@ -79,6 +80,33 @@ def _ignore_fresh_unbacked_symbols_for_dtensor_tracing(
     # per-rank tensor are implementation details and may not appear in the
     # returned DTensor object.
     return _ignore_fresh_unbacked_symbols_tls_context()
+
+
+# These update running_mean and running_var in place in training, although
+# their schemas do not mark them as written.
+_UNMARKED_RUNNING_STATS_OPS = {
+    aten.native_batch_norm,
+    aten.cudnn_batch_norm,
+    aten.miopen_batch_norm,
+}
+
+
+@functools.cache
+def _written_arg_positions(op: torch._ops.OpOverload) -> tuple[int, ...]:
+    """Positions of the args that ``op`` writes in place, other than out= args
+    and the self of an in-place op, whose placements strategies keep."""
+    unmarked_stats = op.overloadpacket in _UNMARKED_RUNNING_STATS_OPS
+    inplace = op._schema.name.endswith("_")
+    return tuple(
+        i
+        for i, arg in enumerate(op._schema.arguments)
+        if not arg.is_out
+        and not (inplace and i == 0)
+        and (
+            (arg.alias_info is not None and arg.alias_info.is_write)
+            or (unmarked_stats and arg.name in ("running_mean", "running_var"))
+        )
+    )
 
 
 def _as_strided_permutation(
@@ -370,6 +398,7 @@ class OpDispatcher:
         local_results = None
         if participating:
             # computation that happens in the current rank of the mesh, normal case
+            unresharded_local_args = op_info.local_args
             self.redistribute_local_args_if_needed(op_info, output_sharding)
 
             local_tensor_args = (
@@ -495,6 +524,11 @@ class OpDispatcher:
                             *local_tensor_args, **op_info.local_kwargs
                         )
 
+            if output_sharding.needs_redistribute and _written_arg_positions(op_call):
+                self._write_back_redistributed_args(
+                    op_call, args, op_info, output_sharding, unresharded_local_args
+                )
+
         else:
             # For a non-participating device (happens on rank that does not belong to
             # the device mesh), we do:
@@ -539,6 +573,54 @@ class OpDispatcher:
                             f"return type {ret_type} in DTensor op is not supported"
                         )
         return local_results
+
+    @staticmethod
+    def _write_back_redistributed_args(
+        op_call: torch._ops.OpOverload,
+        args: tuple[object, ...],
+        op_info: OpInfo,
+        output_sharding: OutputSharding,
+        unresharded_local_args: Sequence[object],
+    ) -> None:
+        """Copy what the local op wrote into redistributed args back into them.
+
+        redistribute_local_args gives the local op a new local tensor for each
+        arg it redistributes, so the op's in-place updates of such an arg, e.g.
+        batch_norm's running stats in training, land in that temporary. Each
+        is redistributed back to the arg's placements and copied into the arg's
+        own local tensor, from ``unresharded_local_args``.
+        """
+        names = [arg.name for arg in op_call._schema.arguments]
+        if "training" in names:
+            i = names.index("training")
+            # batch_norm and rrelu_with_noise write only in training, which
+            # rrelu_with_noise leaves out of args when False, its default.
+            if i >= len(args) or not args[i]:
+                return
+        positions = [i for i in _written_arg_positions(op_call) if i < len(args)]
+        reshard_schema = cast(OpSchema, output_sharding.redistribute_schema)
+        reshard_specs = reshard_schema.args_schema
+        if op_info.args_tree_spec is not None:
+            # Each arg contributes its pytree leaves to the flat args.
+            offsets = [0]
+            for value in args:
+                offsets.append(offsets[-1] + len(pytree.tree_leaves(value)))
+            positions = [
+                j for i in positions for j in range(offsets[i], offsets[i + 1])
+            ]
+            reshard_specs = tuple(pytree.tree_leaves(reshard_specs))
+        for i in positions:
+            local_tensor = cast(torch.Tensor, unresharded_local_args[i])
+            new_local_tensor = cast(torch.Tensor, op_info.local_args[i])
+            if new_local_tensor is local_tensor:
+                continue
+            local_tensor.copy_(
+                redistribute_local_tensor(
+                    new_local_tensor,
+                    cast(DTensorSpec, reshard_specs[i]),
+                    cast(DTensorSpec, op_info.flat_args_schema[i]),
+                )
+            )
 
     def _dispatch_fast_path_python_tail(
         self,
