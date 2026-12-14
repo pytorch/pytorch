@@ -5,6 +5,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 
@@ -315,6 +316,15 @@ class TestIbVerbsLoader(TestCase):
             ibverbs.QPInfo(qp_num=1, psn=0, lid=0, gid=bytes(16), port=1, mtu=6)
         with self.assertRaisesRegex(ValueError, "16 bytes"):
             ibverbs.QPInfo(qp_num=1, psn=0, lid=0, gid=bytes(4), port=1, mtu=5)
+        with self.assertRaises(TypeError):
+            ibverbs.QPInfo(
+                qp_num=1,
+                psn=0,
+                lid=0,
+                gid="0123456789abcdef",  # type: ignore[arg-type]
+                port=1,
+                mtu=5,
+            )
 
     def test_helpers(self):
         from torch.distributed._ibverbs.mlx5 import _PAGE, _pages
@@ -601,6 +611,16 @@ class TestIbVerbs(TestCase):
             qp.post_fetch_add(0, 0, 0, 4, 0, 1)
         qp.to_init(PORT)
         remote = qp.local_info(PORT, _gid_index(ctx))
+        with self.assertRaisesRegex(ValueError, "min_rnr_timer"):
+            qp.to_rtr(remote, sgid_index=_gid_index(ctx), min_rnr_timer=32)
+        with self.assertRaisesRegex(ValueError, "sl must be"):
+            qp.to_rtr(remote, sgid_index=_gid_index(ctx), sl=16)
+        with self.assertRaisesRegex(ValueError, "timeout must be"):
+            qp.to_rts(timeout=32)
+        with self.assertRaisesRegex(ValueError, "retry_cnt must be"):
+            qp.to_rts(retry_cnt=8)
+        with self.assertRaisesRegex(ValueError, "rnr_retry must be"):
+            qp.to_rts(rnr_retry=8)
         with self.assertRaises(ibverbs.IbVerbsError) as e:
             qp.to_rtr(remote, sgid_index=250)
         self.assertIn(e.exception.errno, (errno.EINVAL, errno.ENODATA))
@@ -675,9 +695,13 @@ class TestIbVerbsCudaMemory(TestCase):
             self.skipTest("needs mlx5 devices and libmlx5")
         with self.assertRaisesRegex(ValueError, "duplicate queue pair"):
             mlx5.map_queues([a.qp, a.qp])
-        with self.assertRaises(ValueError):
+        with self.assertRaisesRegex(ValueError, "Expected a cuda device"):
             mlx5.map_queues([a.qp], device=torch.device("cpu"))
-        with self.assertRaises(TypeError):
+        with self.assertRaisesRegex(ValueError, "invalid CUDA device index"):
+            mlx5.map_queues([a.qp], device=torch.cuda.device_count())
+        with self.assertRaisesRegex(ValueError, "invalid CUDA device index"):
+            mlx5.map_queues([a.qp], device=-1)
+        with self.assertRaisesRegex(TypeError, "cannot be constructed directly"):
             mlx5.GpuQueues(0)
         gpu = mlx5.map_queues([a.qp, b.qp])
         self.addCleanup(gpu.close)
@@ -768,6 +792,91 @@ class TestIbVerbsCudaMemory(TestCase):
         self.assertFalse(empty.closed)
         empty.close()
         self.assertTrue(empty.closed)
+
+    def test_gpu_queues_without_sends(self):
+        ctx = ibverbs.open_device(DEVICES[0])
+        self.addCleanup(ctx.close)
+        if not mlx5.is_supported(ctx):
+            self.skipTest("needs an mlx5 device and libmlx5")
+        pd = ctx.alloc_pd()
+        self.addCleanup(pd.close)
+        cq = ctx.create_cq(16)
+        self.addCleanup(cq.close)
+        # 4096 * 16 B == 64 KiB lands rq_buf end on a page boundary on both 4K and 64K hosts.
+        qp = pd.create_qp(cq, cq, max_send_wr=0, max_recv_wr=4096)
+        self.addCleanup(qp.close)
+        with mlx5.map_queues([qp], device=0) as gpu:
+            (queue,) = gpu.queues
+            self.assertEqual((queue.sq_wqe_cnt, queue.sq_buf), (0, 0))
+            self.assertGreater(queue.rq_wqe_cnt, 0)
+            self.assertGreater(queue.rq_buf, 0)
+
+    def test_gpu_queues_from_worker_thread(self):
+        ctx = ibverbs.open_device(DEVICES[0])
+        self.addCleanup(ctx.close)
+        if not mlx5.is_supported(ctx):
+            self.skipTest("needs an mlx5 device and libmlx5")
+        pd = ctx.alloc_pd()
+        self.addCleanup(pd.close)
+        cq = ctx.create_cq(16)
+        self.addCleanup(cq.close)
+        qp = pd.create_qp(cq, cq)
+        self.addCleanup(qp.close)
+        # Prime the CUDA runtime and stream pool on the main thread so a fresh
+        # worker thread starts with no current driver context.
+        _ = torch.empty(1, device="cuda:0")
+        _ = torch.cuda.Stream(device=0)
+        driver = ibverbs._cuda_driver("test")
+        err: list[BaseException] = []
+
+        def worker() -> None:
+            try:
+                rc, ctx_before = driver.cuCtxGetCurrent()
+                self.assertEqual(int(rc), 0)
+                self.assertEqual(int(ctx_before), 0)
+                with mlx5.map_queues([qp], device=0) as gpu:
+                    self.assertEqual(len(gpu.queues), 1)
+                self.assertTrue(gpu.closed)
+                rc, ctx_after = driver.cuCtxGetCurrent()
+                self.assertEqual(int(rc), 0)
+                self.assertEqual(int(ctx_after), 0)
+            except BaseException as exc:
+                err.append(exc)
+
+        t = threading.Thread(target=worker)
+        t.start()
+        t.join()
+        if err:
+            raise err[0]
+
+    def test_gpu_queues_fresh_process_no_prior_cuda(self):
+        # Verify map_queues keeps its primary context and registrations alive
+        # when the CUDA runtime has never initialized device 0 in this process.
+        dev = DEVICES[0]
+        with ibverbs.open_device(dev) as ctx:
+            if not mlx5.is_supported(ctx):
+                self.skipTest("needs an mlx5 device and libmlx5")
+        code = (
+            "from torch.cuda._utils import _check_cuda_bindings, _cuda_bindings_driver as drv\n"
+            "from torch.distributed import _ibverbs as ibverbs\n"
+            "from torch.distributed._ibverbs import mlx5\n"
+            f"with ibverbs.open_device({dev!r}) as ctx:\n"
+            "    with ctx.alloc_pd() as pd, ctx.create_cq(16) as cq, pd.create_qp(cq, cq) as qp:\n"
+            "        with mlx5.map_queues([qp], device=0) as gpu:\n"
+            "            q = gpu.queues[0]\n"
+            "            _check_cuda_bindings(drv.cuCtxPushCurrent(gpu._cu_ctx))\n"
+            "            try:\n"
+            "                _check_cuda_bindings(drv.cuPointerGetAttribute(\n"
+            "                    drv.CUpointer_attribute.CU_POINTER_ATTRIBUTE_MEMORY_TYPE, q.sq_buf))\n"
+            "            finally:\n"
+            "                drv.cuCtxPopCurrent()\n"
+            "        assert gpu.closed\n"
+            "print('OK')\n"
+        )
+        out = subprocess.check_output(
+            [sys.executable, "-c", code], text=True, timeout=60
+        )
+        self.assertEqual(out.strip(), "OK")
 
 
 instantiate_parametrized_tests(TestIbVerbs)
