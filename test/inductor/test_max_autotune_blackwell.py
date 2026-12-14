@@ -2216,6 +2216,46 @@ class TestBlackwellAutoWSConfigs(TestCase):
         self.assertTrue(configs[0]["WARP_SPECIALIZE"])
         self.assertEqual(configs[0]["FLATTEN"], not global_meta_ws)
 
+    @parametrize("tma_store", (False, True))
+    def test_narrow_epilogue_tma_box_pruned(self, tma_store):
+        # An epilogue box of BLOCK_N // EPILOGUE_SUBTILE = 32 // 4 columns is
+        # 16 bytes for the bf16 output but 8 bytes for a fused fp8 store, below
+        # TMA's 16-byte minimum.
+        mat1, mat2 = mock.Mock(), mock.Mock()
+        mat1.get_dtype.return_value = torch.bfloat16
+        mat2.get_dtype.return_value = torch.bfloat16
+        kernel_inputs = MMKernelInputs([mat1, mat2], mat1_idx=0, mat2_idx=1)
+        base = {
+            "A_ROW_MAJOR": True,
+            "BLOCK_M": 256,
+            "BLOCK_N": 32,
+            "BLOCK_K": 64,
+            "num_stages": 4,
+            "num_warps": 8,
+            "WARP_SPECIALIZE": True,
+            "FLATTEN": False,
+            "USE_META_WS": False,
+            "tma_store": tma_store,
+        }
+        with (
+            mock.patch.dict(BaseHeuristicSingleton._instances, clear=True),
+            mock.patch.object(
+                TMATemplateConfigMixin,
+                "_get_template_configs_impl",
+                return_value=iter([{**base, "EPILOGUE_SUBTILE": s} for s in (1, 2, 4)]),
+            ),
+            mock.patch.object(
+                CUDABlackwellPersistentTMATemplateConfigHeuristic,
+                "_allow_tf32",
+                return_value=False,
+            ),
+        ):
+            heuristic = CUDABlackwellPersistentTMATemplateConfigHeuristic()
+            configs = list(heuristic._get_template_configs_impl(kernel_inputs, "mm"))
+        self.assertEqual(
+            [c["EPILOGUE_SUBTILE"] for c in configs], [1, 2] if tma_store else [1, 2, 4]
+        )
+
 
 @instantiate_parametrized_tests
 class TestBlackwellBMMTemplate(TestCase):
