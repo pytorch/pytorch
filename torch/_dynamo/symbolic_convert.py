@@ -183,7 +183,7 @@ from .variables.ctx_manager import (
     WithEnterFunctionVariable,
     WithExitFunctionVariable,
 )
-from .variables.dicts import ConstDictVariable
+from .variables.dicts import ConstDictVariable, HashableTracker
 from .variables.exception import TracebackVariable
 from .variables.functions import (
     BaseUserFunctionVariable,
@@ -1800,7 +1800,26 @@ class InstructionTranslatorBase(
         inner_fn = None
         if hasattr(fn, "value"):
             inner_fn = fn.value
-        if hasattr(fn, "fn"):
+        if isinstance(fn, variables.UserMethodVariable) and isinstance(
+            fn.im_func, variables.NestedUserFunctionVariable
+        ):
+            # A synthesized method can retain symbolic closure contents. Its
+            # only forbidden marker can come from a traced function mutation.
+            side_effects = self.output.side_effects
+            if side_effects.has_pending_mutation_of_attr(
+                fn.im_func, "_dynamo_forbidden"
+            ):
+                marker = side_effects.load_attr(
+                    fn.im_func, "_dynamo_forbidden", deleted_ok=True
+                )
+                if (
+                    not isinstance(marker, variables.DeletedVariable)
+                    and marker.as_python_constant()
+                ):
+                    raise AssertionError(
+                        f"Attempt to trace forbidden callable {fn.im_func.get_name()}"
+                    )
+        elif hasattr(fn, "fn"):
             inner_fn = fn.fn
         if inner_fn is not None and callable(inner_fn) and is_forbidden(inner_fn):
             raise AssertionError(f"Attempt to trace forbidden callable {inner_fn}")
@@ -6719,6 +6738,61 @@ class InliningInstructionTranslator(InstructionTranslatorBase):
         self.output.side_effects.store_attr(
             fglobals_vt, name, variables.DeletedVariable()
         )
+
+
+class InliningClassBodyInstructionTranslator(InliningInstructionTranslator):
+    """Inline a class body's separate local namespace."""
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self.namespace = ConstDictVariable({}, mutation_type=ValueMutationNew())
+
+    def LOAD_NAME(self, inst: Instruction) -> None:
+        key = HashableTracker(ConstantVariable.create(inst.argval))
+        if key in self.namespace.items:
+            self.push(self.namespace.items[key])
+        else:
+            self._load_global(inst)
+
+    def STORE_NAME(self, inst: Instruction) -> None:
+        self.namespace.items[HashableTracker(ConstantVariable.create(inst.argval))] = (
+            self.pop()
+        )
+
+    def DELETE_NAME(self, inst: Instruction) -> None:
+        key = HashableTracker(ConstantVariable.create(inst.argval))
+        if key not in self.namespace.items:
+            raise_observed_exception(
+                NameError, self, args=[f"name '{inst.argval}' is not defined"]
+            )
+        del self.namespace.items[key]
+
+    def SETUP_ANNOTATIONS(self, inst: Instruction) -> None:
+        key = HashableTracker(ConstantVariable.create("__annotations__"))
+        if key not in self.namespace.items:
+            self.namespace.items[key] = ConstDictVariable(
+                {}, mutation_type=ValueMutationNew()
+            )
+
+    def LOAD_CLASSDEREF(self, inst: Instruction) -> None:
+        key = HashableTracker(ConstantVariable.create(inst.argval))
+        if key in self.namespace.items:
+            self.push(self.namespace.items[key])
+        else:
+            self.LOAD_DEREF(inst)
+
+    def LOAD_LOCALS(self, inst: Instruction) -> None:
+        self.push(self.namespace)
+
+    def LOAD_FROM_DICT_OR_DEREF(self, inst: Instruction) -> None:
+        namespace = self.pop()
+        if not isinstance(namespace, ConstDictVariable):
+            raise AssertionError("Expected class namespace dictionary")
+        key = HashableTracker(ConstantVariable.create(inst.argval))
+        if key in namespace.items:
+            self.push(namespace.items[key])
+        else:
+            self.LOAD_DEREF(inst)
 
 
 class InliningGeneratorInstructionTranslator(InliningInstructionTranslator):

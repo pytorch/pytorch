@@ -51,7 +51,12 @@ from torch._utils import normalize_path_separator
 from torch.utils._pytree import is_namedtuple_class
 
 from .. import config, graph_break_hints, polyfills, variables
-from ..bytecode_transformation import create_call_function, create_rot_n, is_generator
+from ..bytecode_transformation import (
+    create_call_function,
+    create_instruction,
+    create_rot_n,
+    is_generator,
+)
 from ..exc import (
     CompileOnOneRankUnsupported,
     format_frame_info,
@@ -2074,6 +2079,8 @@ class UserMethodVariable(BaseUserFunctionVariable):  # noqa: RVT001
         args: list[VariableTracker],
         kwargs: dict[str, VariableTracker],
     ) -> VariableTracker:
+        if isinstance(self.im_func, NestedUserFunctionVariable):
+            return self.im_func.call_function(tx, [self.im_self, *args], kwargs)
         # NOTE this is to handle methods annotated by `nonstrict_trace`.
         # a `nonstrict_trace`-ed function will be wrapped by
         # `VariableTracker.build` and route to `TorchInGraphFunctionVariable`,
@@ -2846,6 +2853,13 @@ class NestedUserFunctionVariable(BaseUserFunctionVariable):
                 self
             ].items():
                 if isinstance(value, variables.DeletedVariable):
+                    # A new function's dictionary starts empty, so a removed
+                    # user attribute needs no replay. These slots start present.
+                    if name in ("__doc__", "__module__"):
+                        codegen.dup_top()
+                        codegen.append_output(
+                            create_instruction("DELETE_ATTR", argval=name)
+                        )
                     continue
                 codegen.dup_top()
                 codegen(value)
