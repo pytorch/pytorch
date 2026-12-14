@@ -1,3 +1,5 @@
+"""Low-level Linux ``libibverbs`` RDMA bindings (experimental)."""
+
 import sys
 
 import torch
@@ -16,7 +18,7 @@ if _HAS_BINDINGS:
 else:
 
     class IbVerbsError(OSError, torch._C._DistNetworkError):  # type: ignore[no-redef]
-        pass
+        """Raised when an ibverbs call fails; inherits OSError and carries errno."""
 
 
 __all__ = [
