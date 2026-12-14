@@ -151,6 +151,7 @@ from .utils import (
     _record_graph_break_op,
     _records_graph_break_ops,
     _tensor_device_types,
+    bytecode_tracing_timed,
     counters,
     FrameState,
     get_fake_value,
@@ -1535,13 +1536,14 @@ class InstructionTranslatorBase(
             raise AssertionError(
                 "expected all( isinstance(x, VariableTracker) for x in itertools.chain(args, kwargs.values()) ) to be true"
             )
-        inner_fn = None
-        if hasattr(fn, "value"):
-            inner_fn = fn.value
-        if hasattr(fn, "fn"):
-            inner_fn = fn.fn
-        if inner_fn is not None and callable(inner_fn) and is_forbidden(inner_fn):
-            raise AssertionError(f"Attempt to trace forbidden callable {inner_fn}")
+        fn_vt = fn.realize()
+        if isinstance(fn_vt, BaseUserFunctionVariable):
+            forbidden = fn_vt.is_forbidden()
+        else:
+            inner_fn = getattr(fn_vt, "fn", getattr(fn_vt, "value", None))
+            forbidden = callable(inner_fn) and is_forbidden(inner_fn)
+        if forbidden:
+            raise AssertionError(f"Attempt to trace forbidden callable {fn_vt}")
         self.push(fn.call_function(self, args, kwargs))  # type: ignore[arg-type]
 
     def inline_generator_function(
@@ -3077,6 +3079,7 @@ class InstructionTranslatorBase(
                 expected_exc_types,
             ]
 
+        # _PyEval_CheckExceptTypeValid checks every entry before matching.
         for expected_type in expected_types:
             if not isinstance(
                 expected_type,
@@ -3090,6 +3093,8 @@ class InstructionTranslatorBase(
                     self,
                     "catching classes that do not inherit from BaseException is not allowed",
                 )
+
+        for expected_type in expected_types:
             if pyexception_instance_check(exc_instance) and issubclass(
                 exc_instance.python_type(),
                 expected_type.fn,  # type: ignore[attr-defined]
@@ -3097,7 +3102,7 @@ class InstructionTranslatorBase(
                 return True
             elif isinstance(exc_instance, variables.BuiltinVariable) and issubclass(
                 exc_instance.fn,
-                # pyrefly: ignore [invalid-argument]
+                # pyrefly: ignore [invalid-argument, missing-attribute]
                 expected_type.fn,
             ):
                 return True
@@ -5875,11 +5880,7 @@ class InliningInstructionTranslator(InstructionTranslatorBase):
                 hints=[],
             )
 
-        if isinstance(
-            func, (UserFunctionVariable, UserMethodVariable)
-        ) and inspect.getattr_static(
-            func.get_function(), "_torchdynamo_disable", False
-        ):
+        if func.is_compiler_disabled():
             msg = inspect.getattr_static(
                 func.get_function(), "_torchdynamo_disable_msg", None
             )
@@ -5900,7 +5901,7 @@ class InliningInstructionTranslator(InstructionTranslatorBase):
             # _origin marks this as coming from an internal dynamo known function that is safe to
             # trace through.
             if (
-                hasattr(func, "fn")
+                isinstance(func, UserFunctionVariable)
                 and hasattr(func.fn, "_origin")
                 and func.fn._origin is produce_trampoline_autograd_apply
             ):
@@ -5908,7 +5909,7 @@ class InliningInstructionTranslator(InstructionTranslatorBase):
                 return trace_rules.SkipResult(
                     False, "allowlist in dynamo known function"
                 )
-            fn_qualname = func.fn.__qualname__ if hasattr(func, "fn") else ""
+            fn_qualname = func.get_qualname()
             hints = [
                 f"Avoid calling the function `{fn_qualname}`.",
             ]
@@ -5931,7 +5932,9 @@ class InliningInstructionTranslator(InstructionTranslatorBase):
 
         return result
 
+    # Building the tracer, not running it; minus the timers that run inside.
     @staticmethod
+    @bytecode_tracing_timed("inline_tracer_setup", exclusive=True)
     def build_inline_tracer(
         parent: Any,
         func: BaseUserFunctionVariable,
@@ -5972,14 +5975,7 @@ class InliningInstructionTranslator(InstructionTranslatorBase):
             if not config.dont_skip_tracing and tracing_ctx:
                 tracing_ctx.previously_inlined_functions[code] = result
 
-        sub_locals = None
-        try:
-            sub_locals = func.bind_args(parent, args, kwargs)
-        except variables.functions.BindArgsTypeError as e:
-            exc.raise_type_error(parent, msg=e.args[0])
-
-        if sub_locals is None:
-            raise AssertionError("expected sub_locals is not None to be true")
+        sub_locals = func.bind_args(parent, args, kwargs)
 
         for v in itertools.chain(sub_locals.values()):
             if not isinstance(v, VariableTracker):
