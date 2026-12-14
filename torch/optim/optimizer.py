@@ -6,8 +6,8 @@ from collections import defaultdict, OrderedDict
 from collections.abc import Callable, Iterable, Sequence
 from copy import deepcopy
 from itertools import chain
-from typing import Any, cast, overload, TypeAlias, TypeVar
-from typing_extensions import deprecated, ParamSpec, Self
+from typing import Any, cast, overload, Self, TypeAlias, TypeVar
+from typing_extensions import deprecated, ParamSpec
 
 import torch
 import torch.utils.hooks as hooks
@@ -501,7 +501,15 @@ class Optimizer:
         accelerator = torch.accelerator.current_accelerator(check_available=True)
 
         if accelerator is not None:
-            capturing = torch.accelerator.current_stream().is_capturing()
+            # Avoid lazily initializing the accelerator just to check for capture.
+            is_initialized = getattr(
+                torch.get_device_module(accelerator), "is_initialized", None
+            )
+            # If the accelerator doesn't have an is_initialized method (like MPS),
+            # assume True and check is_capturing().
+            capturing = (
+                is_initialized is None or is_initialized()
+            ) and torch.accelerator.current_stream().is_capturing()
 
             if capturing and not all(
                 group["capturable"] for group in self.param_groups

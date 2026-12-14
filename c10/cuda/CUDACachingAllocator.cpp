@@ -59,6 +59,7 @@
 
 TORCH_SDT_DEFINE_SEMAPHORE(malloc)
 TORCH_SDT_DEFINE_SEMAPHORE(free)
+TORCH_SDT_DEFINE_SEMAPHORE(gpu_reserved_memory_increase)
 
 // add these definitions so that we can compile with CUDA < 12.3
 // borrowed from
@@ -71,6 +72,10 @@ typedef struct CUmemFabricHandle_st {
   unsigned char data[CU_IPC_HANDLE_SIZE];
 } CUmemFabricHandle_v1;
 typedef CUmemFabricHandle_v1 CUmemFabricHandle;
+#endif
+
+#if defined(USE_ROCM) && ROCM_VERSION >= 100000
+static_assert(sizeof(CUmemFabricHandle) == sizeof(hipMemFabricHandle_t));
 #endif
 
 namespace c10 {
@@ -217,6 +222,7 @@ struct BlockPool {
   const bool is_small;
   PrivatePool* owner_PrivatePool;
   int64_t get_free_blocks_call_count{0};
+  int64_t* free_clock{nullptr};
 
   // Add a Block into blocks set with updating gc counter.
   std::pair<decltype(blocks)::iterator, bool> insert_into_blocks(Block* block);
@@ -247,6 +253,7 @@ struct Block {
   Block* next{nullptr}; // next block if split from a larger allocation
   int event_count{0}; // number of outstanding CUDA events
   int64_t gc_count_base{0}; // get_free_blocks_call_count when Block is inserted
+  int64_t free_tick{0};
   std::shared_ptr<GatheredContext> context_when_allocated;
   // only set for the first block in the segment (when prev == null)
   // this records the frame information when cudaMalloc was called
@@ -301,6 +308,9 @@ struct Block {
 std::pair<decltype(BlockPool::blocks)::iterator, bool> BlockPool::
     insert_into_blocks(Block* block) {
   block->gc_count_base = get_free_blocks_call_count;
+  if (free_clock) {
+    block->free_tick = ++*free_clock;
+  }
   auto inserted = blocks.insert(block);
   auto inserted_by_addr = blocks_by_addr.insert(block);
   TORCH_INTERNAL_ASSERT(inserted.second == inserted_by_addr.second);
@@ -494,13 +504,20 @@ struct ExpandableSegment {
       // When set, reserve at this exact address rather than letting the driver
       // choose, and fail rather than fall back. See
       // Note [Expandable Segment Reserved Address].
-      std::optional<size_t> requested_addr = std::nullopt)
+      std::optional<size_t> requested_addr = std::nullopt,
+      // False for segments imported from fabric handles: HIP rejects host
+      // access on them.
+      // TODO: remove this workaround once ROCM-34167 is fixed.
+      bool host_access = true)
       : device_(device),
         stream_(stream),
         // 2MB for small pool, 20MB for large pool
         segment_size_(segment_size),
         peers_(std::move(peers)) {
     mapped_size_ = 0;
+    // Not in the initializer list: CUDA never reads host_access_, and clang's
+    // -Wunused-private-field flags fields that are only initialized there.
+    host_access_ = host_access;
     max_handles_ = max_handles.has_value()
         ? *max_handles
         : numSegments(growableReserveBytes(device_, stream));
@@ -529,7 +546,7 @@ struct ExpandableSegment {
         "reserving an expandable segment at a requested address is not supported on ROCm");
     hipError_t reserve_err =
         hipMemAddressReserve(&ptr_, reserve_bytes, 0ULL, 0, 0ULL);
-    if (C10_UNLIKELY(reserve_err != hipSuccess)) {
+    if (reserve_err != hipSuccess) [[unlikely]] {
       const char* err_str = hipGetErrorString(reserve_err);
       logVaExhaustion(err_str ? err_str : "unknown error");
     }
@@ -537,7 +554,7 @@ struct ExpandableSegment {
 #else
     CUresult reserve_err = DriverAPI::get()->cuMemAddressReserve_(
         &ptr_, reserve_bytes, 0ULL, requested_addr.value_or(0), 0ULL);
-    if (C10_UNLIKELY(reserve_err != CUDA_SUCCESS)) {
+    if (reserve_err != CUDA_SUCCESS) [[unlikely]] {
       const char* err_str = nullptr;
       DriverAPI::get()->cuGetErrorString_(reserve_err, &err_str);
       logVaExhaustion(err_str ? err_str : "unknown error");
@@ -592,7 +609,9 @@ struct ExpandableSegment {
       prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
       if (ipcEnabled()) {
         if (cuda::get_fabric_access(device_)) {
-#ifndef USE_ROCM
+#if defined(USE_ROCM) && ROCM_VERSION >= 100000
+          prop.requestedHandleType = hipMemHandleTypeFabric;
+#elif !defined(USE_ROCM)
           prop.requestedHandleTypes = CU_MEM_HANDLE_TYPE_FABRIC;
 #endif
         } else {
@@ -679,6 +698,12 @@ struct ExpandableSegment {
     return rangeFromHandles(begin, end);
   }
 
+  size_t unmappableBytes(SegmentRange range) const {
+    auto begin = segmentRight(range.ptr);
+    auto end = segmentLeft(range.ptr + range.size);
+    return begin >= end ? 0 : (end - begin) * segment_size_;
+  }
+
   // Setup IPC sharing for range.
   // Returns the (larger) range that was actually shared.
   // Serializes data to std::ostream that can be passed to the
@@ -723,14 +748,19 @@ struct ExpandableSegment {
         const int fd = std::get<int>(*handle.shareable_handle);
         buf.write(reinterpret_cast<const char*>(&fd), sizeof(fd));
       } else {
-#ifdef USE_ROCM
+#if defined(USE_ROCM) && ROCM_VERSION < 100000
         TORCH_INTERNAL_ASSERT(
             false, "expandable segment with fabric handle not supported");
 #else
         if (!handle.shareable_handle) {
-          CUmemFabricHandle fabric_handle;
+          CUmemFabricHandle fabric_handle{};
+#ifdef USE_ROCM
+          C10_CUDA_CHECK(hipMemExportToShareableHandle(
+              &fabric_handle, handle.handle, hipMemHandleTypeFabric, 0));
+#else
           C10_CUDA_DRIVER_CHECK(DriverAPI::get()->cuMemExportToShareableHandle_(
               &fabric_handle, handle.handle, CU_MEM_HANDLE_TYPE_FABRIC, 0));
+#endif
           handle.shareable_handle = fabric_handle;
           LOG(INFO) << "use fabric handle to share expandable segments.";
         }
@@ -757,7 +787,9 @@ struct ExpandableSegment {
         "Unsupported expandable_segments IPC handle type ",
         static_cast<int>(header.handle_type),
         " on device ",
-        static_cast<int>(device));
+        static_cast<int>(device),
+        ". Set expandable_segments:False in the exporting process to share "
+        "without expandable segment handles.");
     TORCH_CHECK(
         header.num_handles > 0,
         "IPC share header describes an empty expandable segment");
@@ -766,7 +798,15 @@ struct ExpandableSegment {
         std::nullopt,
         header.segment_size,
         std::move(peers),
-        header.num_handles);
+        header.num_handles,
+        /*requested_addr=*/std::nullopt,
+        // Device-only access is safe for imported segments: the only host read
+        // of device memory is the direct scalar read in
+        // _local_scalar_dense_cuda_impl, which requires this allocator's
+        // raw_deleter, and IPC-rebuilt storages install their own deleter
+        // (_new_shared_cuda).
+        /*host_access=*/header.handle_type !=
+            Expandable_Segments_Handle_Type::FABRIC_HANDLE);
 // older build setups (e.g. multiwheels) do not have this syscall, added 2020
 // but the kernel on the system might still support it.
 #ifndef _WIN32
@@ -808,12 +848,9 @@ struct ExpandableSegment {
             c10::make_scope_exit([&myfd]() { close(static_cast<int>(myfd)); });
         CUmemGenericAllocationHandle handle = 0;
 #ifdef USE_ROCM
-#if ROCM_VERSION >= 70100
-        void* myfd_handle =
-            reinterpret_cast<void*>(static_cast<uintptr_t>(myfd));
-#else
-        void* myfd_handle = (void*)(uintptr_t)&myfd;
-#endif
+        void* myfd_handle = c10::cuda::hipMemImportTakesFdByValue()
+            ? reinterpret_cast<void*>(static_cast<uintptr_t>(myfd))
+            : static_cast<void*>(&myfd);
         C10_CUDA_CHECK(hipMemImportFromShareableHandle(
             &handle, myfd_handle, hipMemHandleTypePosixFileDescriptor));
 #else
@@ -832,7 +869,7 @@ struct ExpandableSegment {
       }
 #endif // !_WIN32
     } else {
-#ifdef USE_ROCM
+#if defined(USE_ROCM) && ROCM_VERSION < 100000
       TORCH_INTERNAL_ASSERT(
           false, "expandable segment with fabric handle not supported");
 #elif defined(_WIN32)
@@ -845,6 +882,24 @@ struct ExpandableSegment {
         buf.read(
             reinterpret_cast<char*>(&fabric_handle), sizeof(CUmemFabricHandle));
         CUmemGenericAllocationHandle handle = 0;
+#ifdef USE_ROCM
+        auto err = hipMemImportFromShareableHandle(
+            &handle, &fabric_handle, hipMemHandleTypeFabric);
+        if (err != hipSuccess) {
+          C10_CUDA_CLEAR_ERROR();
+          TORCH_CHECK(
+              false,
+              "Importing an expandable segment fabric handle from pid ",
+              header.pid,
+              " on device ",
+              static_cast<int>(device),
+              " failed: ",
+              hipGetErrorString(err),
+              ". The exporting process may be in a different UALink domain; "
+              "set expandable_segments:False in the exporting process to "
+              "share without fabric handles.");
+        }
+#else
         C10_CUDA_DRIVER_CHECK_MSG(
             DriverAPI::get()->cuMemImportFromShareableHandle_(
                 &handle,
@@ -854,6 +909,7 @@ struct ExpandableSegment {
             " fabric_info: {",
             get_nvml_fabric_info(device),
             "}");
+#endif
         LOG(INFO) << "use fabric handle to import expandable segments.";
         segment->handles_.emplace_back(handle);
       }
@@ -942,8 +998,12 @@ struct ExpandableSegment {
  private:
   void setAccess(c10::DeviceIndex device, size_t begin, size_t end) {
 #if defined(USE_ROCM) && (ROCM_VERSION >= 70200)
-    constexpr int num_desc = 2;
-    std::array<CUmemAccessDesc, num_desc> desc{};
+    std::array<CUmemAccessDesc, 2> desc{};
+    // HIP rejects host access on memory imported from fabric handles (seen on
+    // ROCm 10.1 through 10.3). Only fabric imports go without it: POSIX fd
+    // imports accept host access from ROCm 10.2 on.
+    // TODO: remove this workaround once ROCM-34167 is fixed.
+    const int num_desc = host_access_ ? 2 : 1;
     desc[1].location.type = CU_MEM_LOCATION_TYPE_HOST;
     desc[1].location.id = 0; // ignored
     desc[1].flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
@@ -1059,14 +1119,14 @@ struct ExpandableSegment {
       }
     }
   }
-  size_t numSegments(size_t size) {
+  size_t numSegments(size_t size) const {
     return (size + segment_size_ - 1) / segment_size_;
   }
-  size_t segmentLeft(char* p) {
+  size_t segmentLeft(char* p) const {
     auto size = p - ptr();
     return size / segment_size_;
   }
-  size_t segmentRight(char* p) {
+  size_t segmentRight(char* p) const {
     auto size = p - ptr();
     return numSegments(size);
   }
@@ -1080,6 +1140,7 @@ struct ExpandableSegment {
   size_t segment_size_;
   size_t mapped_size_;
   size_t max_handles_;
+  bool host_access_ = true;
   struct Handle {
     CUmemGenericAllocationHandle handle;
     std::optional<std::variant<int, CUmemFabricHandle>> shareable_handle;
@@ -1122,6 +1183,9 @@ struct ExpandableSegment {
   }
   SegmentRange unmap(SegmentRange range) {
     return SegmentRange(nullptr, 0);
+  }
+  size_t unmappableBytes(SegmentRange /*range*/) const {
+    return 0;
   }
   SegmentRange share(SegmentRange range, std::ostream& ss) {
     return SegmentRange(nullptr, 0);
@@ -1638,6 +1702,9 @@ class DeviceCachingAllocator {
   std::vector<OutOfMemoryObserver> oom_observers_;
   std::vector<OomRejectionObserver> oom_rejection_observers_;
 
+  AllocFailReclaimHook alloc_fail_reclaim_hook_;
+  int64_t free_clock_{0};
+
   std::vector<AllocatorTraceTracker> trace_trackers_;
 
   // mapping from block to a stream_set, containing streams on which the block
@@ -1664,6 +1731,8 @@ class DeviceCachingAllocator {
       : device_id(id),
         large_blocks(/*small=*/false),
         small_blocks(/*small=*/true) {
+    large_blocks.free_clock = &free_clock_;
+    small_blocks.free_clock = &free_clock_;
     C10_CUDA_CHECK(cudaGetDeviceProperties(&device_prop, id));
 
     setMemoryFraction(CUDAAllocatorConfig::per_process_memory_fraction());
@@ -1770,6 +1839,11 @@ class DeviceCachingAllocator {
     oom_rejection_observers_.emplace_back(std::move(observer));
   }
 
+  AllocFailReclaimHook exchangeAllocFailReclaimHook(AllocFailReclaimHook hook) {
+    std::lock_guard<std::recursive_mutex> lock(mutex);
+    return std::exchange(alloc_fail_reclaim_hook_, std::move(hook));
+  }
+
   void attachAllocatorTraceTracker(AllocatorTraceTracker tracker) {
     std::unique_lock<std::recursive_mutex> lock(mutex);
     trace_trackers_.emplace_back(std::move(tracker));
@@ -1817,8 +1891,10 @@ class DeviceCachingAllocator {
 
   void prepare_for_malloc(
       const std::shared_ptr<GatheredContext>& context,
-      cudaStream_t stream) {
-    if (C10_LIKELY(!is_capture_context())) {
+      cudaStream_t stream,
+      bool has_active_captures) {
+    // Deferred frees span streams; a noncapturing request must not drain them.
+    if (!has_active_captures) [[likely]] {
       // Processes end-of-life events for outstanding allocations used on
       // multiple streams (checks if their GPU-side uses are complete and
       // recycles their memory if so)
@@ -1860,7 +1936,14 @@ class DeviceCachingAllocator {
       drain_deferred_custom_frees_noexcept(std::move(frees));
     });
 
-    prepare_for_malloc(context, stream);
+    const bool has_active_captures =
+        C10_UNLIKELY(capture_tracker_.hasActiveCaptures());
+    const auto allocation_context = has_active_captures
+        ? capture_tracker_.allocationContext(stream)
+        : CUDAGraphMemory::AllocationContext{};
+    const cudaStream_t block_reuse_stream =
+        has_active_captures ? capture_tracker_.reuseStream(stream) : stream;
+    prepare_for_malloc(context, stream, has_active_captures);
 
     size_t size = round_size(orig_size);
     auto& pool = get_pool(size, stream);
@@ -1873,11 +1956,19 @@ class DeviceCachingAllocator {
     AllocParams params(
         device_id,
         size,
-        stream,
+        block_reuse_stream,
         &pool,
         alloc_size,
         is_expandable_segments_active);
     params.stat_types = get_stat_types_for_pool(pool);
+
+#if TORCH_HAVE_SDT
+    // `allocated` is cumulative, so its delta is the memory newly reserved by
+    // this call even if the retry path below releases cached blocks.
+    const auto& reserved_stat =
+        stats.reserved_bytes[static_cast<size_t>(StatType::AGGREGATE)];
+    const int64_t reserved_before = reserved_stat.allocated;
+#endif
 
     // First, try to get a block from the existing pool.
     bool block_found =
@@ -1888,11 +1979,11 @@ class DeviceCachingAllocator {
 
     // Can't reuse an existing block; try to get a new one.
     if (!block_found) {
-      // Do garbage collection if the flag is set.
-      if (C10_UNLIKELY(
-              allowed_memory_maximum.has_value() &&
-              AcceleratorAllocatorConfig::garbage_collection_threshold() >
-                  0.0)) {
+      // Do garbage collection if the flag is set. Not during graph capture:
+      // cudaFree invalidates it.
+      if (allowed_memory_maximum.has_value() &&
+          AcceleratorAllocatorConfig::garbage_collection_threshold() > 0.0 &&
+          !is_capture_context()) [[unlikely]] {
         garbage_collect_cached_blocks(context);
         drain_deferred_custom_frees_outside_lock(lock);
       }
@@ -1921,13 +2012,21 @@ class DeviceCachingAllocator {
           block_found = alloc_block(params, false, context, lock);
         }
 
+        bool hook_retried = false;
+        if (!block_found && alloc_fail_reclaim_hook_ &&
+            C10_LIKELY(!is_capture_context()) &&
+            run_alloc_fail_reclaim_hook(params, context, lock)) {
+          hook_retried = true;
+          block_found = alloc_block(params, true, context, lock);
+        }
+
         // Free all non-split cached blocks and retry alloc. Only skip this
         // during actual graph capture; user mempools should be able to reclaim
         // cached memory.
         if (!block_found && C10_LIKELY(!is_capture_context())) {
           release_cached_blocks(context, {0, 0});
           drain_deferred_custom_frees_outside_lock(lock);
-          block_found = alloc_block(params, true, context, lock);
+          block_found = alloc_block(params, !hook_retried, context, lock);
         }
       }
     }
@@ -2145,8 +2244,28 @@ class DeviceCachingAllocator {
 
     bool split_remainder = should_split(
         params.block, params.size(), params.is_expandable_segments_active);
-    return alloc_found_block(
+    Block* block = alloc_found_block(
         params, orig_size, std::move(context), split_remainder);
+#if TORCH_HAVE_SDT
+    if (TORCH_SDT_IS_ENABLED(gpu_reserved_memory_increase)) {
+      const int64_t reserved_increase =
+          reserved_stat.allocated - reserved_before;
+      if (reserved_increase > 0) {
+        TORCH_SDT_WITH_SEMAPHORE(
+            gpu_reserved_memory_increase,
+            block->ptr,
+            device_id,
+            orig_size,
+            size,
+            reserved_increase,
+            reinterpret_cast<uintptr_t>(stream));
+      }
+    }
+#endif
+    if (has_active_captures) {
+      capture_tracker_.recordAllocation(block, allocation_context);
+    }
+    return block;
   }
 
   Block* mallocWithAddress(size_t orig_size, cudaStream_t stream, void* addr) {
@@ -2162,16 +2281,23 @@ class DeviceCachingAllocator {
     // to have.
     auto context = maybeGatherContext(RecordContext::STATE);
     std::unique_lock<std::recursive_mutex> lock(mutex);
-    prepare_for_malloc(context, stream);
+    const bool has_active_captures =
+        C10_UNLIKELY(capture_tracker_.hasActiveCaptures());
+    const auto allocation_context = has_active_captures
+        ? capture_tracker_.allocationContext(stream)
+        : CUDAGraphMemory::AllocationContext{};
+    prepare_for_malloc(context, stream, has_active_captures);
 
     const size_t size = round_size(orig_size);
+    const cudaStream_t block_reuse_stream =
+        has_active_captures ? capture_tracker_.reuseStream(stream) : stream;
 
     // The same block pool is used for both prefix block and requested block.
     // Prefix block may have a significantly larger size than requested block
     // when multiple small blocks coalesced into a large prefix block.
     auto& pool = get_pool(size, stream);
     Block* containing_block =
-        get_free_block_containing_address(pool, size, stream, addr);
+        get_free_block_containing_address(pool, size, block_reuse_stream, addr);
     if (!containing_block) {
       return nullptr;
     }
@@ -2198,7 +2324,7 @@ class DeviceCachingAllocator {
       AllocParams prefix_params(
           device_id,
           prefix_size,
-          stream,
+          block_reuse_stream,
           &pool,
           get_allocation_size(prefix_size),
           is_expandable_segments_active);
@@ -2218,7 +2344,7 @@ class DeviceCachingAllocator {
     AllocParams requested_params(
         device_id,
         size,
-        stream,
+        block_reuse_stream,
         &pool,
         get_allocation_size(size),
         is_expandable_segments_active);
@@ -2230,6 +2356,9 @@ class DeviceCachingAllocator {
         requested_params, orig_size, std::move(context), split_remainder);
     if (prefix_block) {
       free_locked(prefix_block, nullptr);
+    }
+    if (has_active_captures) {
+      capture_tracker_.recordAllocation(requested_block, allocation_context);
     }
     return requested_block;
   }
@@ -2398,10 +2527,6 @@ class DeviceCachingAllocator {
         &info.terminals,
         &info.num_terminals));
 #endif
-    TORCH_INTERNAL_ASSERT(
-        info.status != cudaStreamCaptureStatusInvalidated,
-        "Invalid stream capture status");
-
     return info;
   }
 
@@ -2599,6 +2724,10 @@ class DeviceCachingAllocator {
   void free_locked(
       Block* block,
       const std::shared_ptr<GatheredContext>& context) {
+    if (C10_UNLIKELY(capture_tracker_.hasActiveCaptures())) {
+      capture_tracker_.recordFree(
+          block, cuda::getCurrentCUDAStream(device_id).stream());
+    }
     block->allocated = false;
 
     // following logic might modifying underlying Block, causing the size
@@ -2631,7 +2760,7 @@ class DeviceCachingAllocator {
 
     // If the block has been used on more than one stream, handle accordingly.
     if (!block->stream_uses.empty()) {
-      if (C10_UNLIKELY(is_capture_context())) {
+      if (is_capture_context()) [[unlikely]] {
         if (CUDAAllocatorConfig::graph_capture_record_stream_reuse()) {
           // record_free_markers returns a vector of free markers,
           // or an empty vector if any associated stream is not currently
@@ -2699,7 +2828,7 @@ class DeviceCachingAllocator {
       }
       offset = static_cast<const char*>(block->ptr) -
           static_cast<const char*>(base_block->ptr);
-      cudaIpcMemHandle_t handle;
+      cudaIpcMemHandle_t handle{};
       C10_CUDA_CHECK(cudaIpcGetMemHandle(&handle, base_block->ptr));
       ss.write(reinterpret_cast<const char*>(&handle), CUDA_IPC_HANDLE_SIZE);
     } else {
@@ -2718,8 +2847,15 @@ class DeviceCachingAllocator {
       // special synchronization
       return;
     }
+    if (C10_UNLIKELY(capture_tracker_.hasActiveCaptures())) {
+      if (capture_tracker_.reuseStream(stream.stream()) == block->stream) {
+        // Ignore uses in the allocation's reuse domain, since they don't
+        // require separate stream-lifetime tracking.
+        return;
+      }
+    }
     block->stream_uses.insert(stream);
-    if (C10_UNLIKELY(is_capture_context())) {
+    if (is_capture_context()) [[unlikely]] {
       block_to_cudagraph_stream_uses[block].insert(stream);
     }
   }
@@ -3261,7 +3397,7 @@ class DeviceCachingAllocator {
     // If division is zero, return the power-of-2 ceiling.
     size_t power2_floor = std::bit_floor(size);
     size_t power2_division = power2_floor >> (std::bit_width(divisions) - 1);
-    if (C10_UNLIKELY(power2_division == 0)) {
+    if (power2_division == 0) [[unlikely]] {
       return (power2_floor << 1);
     }
     size_t round_size_floor = size & (~(power2_division - 1));
@@ -3415,10 +3551,21 @@ class DeviceCachingAllocator {
     capture_tracker_.captureBegin();
   }
 
+  void markCaptureBegin(
+      const CUDAGraphMemory::CaptureRegistration& registration) {
+    std::lock_guard<std::recursive_mutex> lock(mutex);
+    capture_tracker_.captureBegin(registration);
+  }
+
   // Called by CUDAGraph after cudaStreamEndCapture.
   void markCaptureEnd() {
     std::lock_guard<std::recursive_mutex> lock(mutex);
     capture_tracker_.captureEnd();
+  }
+
+  size_t markCaptureEnd(CaptureId_t capture_id) {
+    std::lock_guard<std::recursive_mutex> lock(mutex);
+    return capture_tracker_.captureEnd(capture_id);
   }
 
   // Public entry to is_capture_context() for callers outside the allocator
@@ -3426,7 +3573,7 @@ class DeviceCachingAllocator {
   // memory allocation). Cheap when no capture is active on this device.
   bool isCaptureContext() {
     std::lock_guard<std::recursive_mutex> lock(mutex);
-    if (C10_LIKELY(!capture_tracker_.hasActiveCaptures())) {
+    if (!capture_tracker_.hasActiveCaptures()) [[likely]] {
       return false;
     }
     // The default stream's handle is nullptr, which the driver resolves
@@ -3435,11 +3582,12 @@ class DeviceCachingAllocator {
     return is_capture_context();
   }
 
-  // Called by CUDAGraph::reset and MemPool::~MemPool()
+  // Called by CUDAGraph::reset, MemPool::~MemPool(), and by CUDAGraph during
+  // capture to drop the extra reference a conditional node's re-routing takes.
   void releasePool(MempoolId_t mempool_id) {
     std::lock_guard<std::recursive_mutex> lock(mutex);
-    // The instantiated cudaGraphExec_t has been destroyed. We can't blindly
-    // delete and cudaFree the mempool its capture used, because
+    // When a graph releases its pool, we can't blindly delete and cudaFree
+    // the mempool its capture used, because
     //  1. other graph(s) might share the same pool
     //  2. the user might still hold references to output tensors allocated
     //  during capture.
@@ -4088,7 +4236,7 @@ class DeviceCachingAllocator {
   // The device-wide state read is safe because all callers hold `mutex`
   // (see CUDAGraphMemory::CaptureTracker::hasActiveCaptures()).
   bool is_capture_context() {
-    if (C10_LIKELY(!capture_tracker_.hasActiveCaptures())) {
+    if (!capture_tracker_.hasActiveCaptures()) [[likely]] {
       return false;
     }
     cudaStream_t stream = cuda::getCurrentCUDAStream(device_id).stream();
@@ -4101,7 +4249,7 @@ class DeviceCachingAllocator {
     // user-managed pools via use_mem_pool / NCCL registration / inductor
     // warmup). When non-empty we route allocations into the matching private
     // pool. It is usually empty, so we can short-circuit on the common path.
-    if (C10_UNLIKELY(!allocation_scopes_.empty())) {
+    if (!allocation_scopes_.empty()) [[unlikely]] {
       // Search allocation_scopes_ in LIFO order.
       for (auto& [pool_id, scope] : std::views::reverse(allocation_scopes_)) {
         if (scope(stream)) {
@@ -4163,9 +4311,9 @@ class DeviceCachingAllocator {
   bool get_free_block(AllocParams& p) {
     BlockPool& pool = *p.pool;
 
-    if (C10_UNLIKELY(
-            allowed_memory_maximum.has_value() &&
-            AcceleratorAllocatorConfig::garbage_collection_threshold() > 0.0)) {
+    if (allowed_memory_maximum.has_value() &&
+        AcceleratorAllocatorConfig::garbage_collection_threshold() > 0.0)
+        [[unlikely]] {
       // Track block reuse interval only when garbage collection is enabled.
       ++pool.get_free_blocks_call_count;
     }
@@ -4475,6 +4623,11 @@ class DeviceCachingAllocator {
     if (AcceleratorAllocatorConfig::max_split_size() ==
         std::numeric_limits<size_t>::max())
       return false;
+    // Like release_cached_blocks, not during graph capture. The pool is then
+    // the capture's private pool, whose memory captured work can use, and
+    // cudaFree is not permitted during capture.
+    if (C10_UNLIKELY(is_capture_context()))
+      return false;
     BlockPool& pool = *p.pool;
 
     // because of std::unique_ptr, block cannot be trivially copied
@@ -4515,6 +4668,108 @@ class DeviceCachingAllocator {
       release_block(*it, context);
     }
     return true;
+  }
+
+  void collect_reclaim_candidates(
+      BlockPool& pool,
+      bool is_small_pool,
+      std::vector<Block*>& blocks,
+      std::vector<ReclaimCandidate>& candidates) {
+    for (Block* block : pool.blocks) {
+      const bool is_expandable = block->expandable_segment_ != nullptr;
+      size_t reclaimable = 0;
+      if (is_expandable) {
+        reclaimable = block->expandable_segment_->unmappableBytes(
+            SegmentRange{block->ptr, block->size});
+      } else if (!block->is_split()) {
+        reclaimable = block->size;
+      }
+      if (reclaimable == 0) {
+        continue;
+      }
+      candidates.push_back(ReclaimCandidate{
+          blocks.size(),
+          block->stream,
+          block->size,
+          reclaimable,
+          static_cast<size_t>(free_clock_ - block->free_tick),
+          is_expandable,
+          is_small_pool,
+          !is_expandable ||
+              block->expandable_segment_->getMappedSize() == reclaimable});
+      blocks.push_back(block);
+    }
+  }
+
+  size_t release_reclaim_candidate(
+      Block* block,
+      const std::shared_ptr<GatheredContext>& context) {
+    const size_t before = total_allocated_memory;
+    if (!block->expandable_segment_) {
+      release_block(block, context);
+      return before - total_allocated_memory;
+    }
+    unmap_block(block, context);
+    if (!block->prev && !block->next) {
+      release_expandable_segment(block);
+    }
+    return before - total_allocated_memory;
+  }
+
+  std::vector<size_t> call_alloc_fail_reclaim_hook(
+      const ReclaimContext& reclaim_context,
+      c10::ArrayRef<ReclaimCandidate> candidates) {
+    try {
+      return alloc_fail_reclaim_hook_(reclaim_context, candidates);
+    } catch (const std::exception& e) {
+      TORCH_WARN_ONCE(
+          "Alloc-fail reclaim hook threw; falling back to the full cache "
+          "release: ",
+          e.what());
+    } catch (...) {
+      TORCH_WARN_ONCE(
+          "Alloc-fail reclaim hook threw; falling back to the full cache "
+          "release.");
+    }
+    return {};
+  }
+
+  bool run_alloc_fail_reclaim_hook(
+      const AllocParams& p,
+      const std::shared_ptr<GatheredContext>& context,
+      std::unique_lock<std::recursive_mutex>& lock) {
+    auto drain_deferred_frees = c10::make_scope_exit(
+        [&]() { drain_deferred_custom_frees_outside_lock(lock); });
+    std::vector<Block*> blocks;
+    std::vector<ReclaimCandidate> candidates;
+    collect_reclaim_candidates(large_blocks, false, blocks, candidates);
+    collect_reclaim_candidates(small_blocks, true, blocks, candidates);
+    if (candidates.empty()) {
+      return false;
+    }
+    const ReclaimContext reclaim_context{
+        device_id,
+        p.stream(),
+        p.size(),
+        p.alloc_size,
+        total_allocated_memory,
+        allowed_memory_maximum,
+        &stats,
+        device_prop.totalGlobalMem,
+        p.pool->is_small,
+        p.is_expandable_segments_active};
+    const std::vector<size_t> chosen =
+        call_alloc_fail_reclaim_hook(reclaim_context, candidates);
+    std::vector<bool> released(blocks.size(), false);
+    size_t freed = 0;
+    for (const size_t id : chosen) {
+      if (id >= blocks.size() || released[id]) {
+        continue;
+      }
+      released[id] = true;
+      freed += release_reclaim_candidate(blocks[id], context);
+    }
+    return freed > 0;
   }
 
   /**
@@ -4799,7 +5054,7 @@ class DeviceCachingAllocator {
   void remove_cudagraph_stream_uses(Block* block) {
     // remove stream uses added during cudagraph capture
     // (i.e., block->stream_uses - block->cudagraph_stream_uses)
-    if (C10_UNLIKELY(block_to_cudagraph_stream_uses.contains(block))) {
+    if (block_to_cudagraph_stream_uses.contains(block)) [[unlikely]] {
       stream_set streams(std::move(block->stream_uses));
       AT_ASSERT(block->stream_uses.empty());
       for (auto& stream : streams) {
@@ -4833,7 +5088,7 @@ class DeviceCachingAllocator {
 
   void insert_events_deferred_until_no_capture(
       const std::shared_ptr<GatheredContext>& context) {
-    if (C10_UNLIKELY(!deferred_blocks.empty())) {
+    if (!deferred_blocks.empty()) [[unlikely]] {
       for (auto& [block, inserted_empty_nodes] : deferred_blocks) {
         TORCH_INTERNAL_ASSERT(!block->stream_uses.empty());
         // only streams recorded before cudagraph will be used to insert events
@@ -4972,7 +5227,7 @@ static void* uncached_allocate(size_t size) {
   // if someone tries to use forceUncachedAllocator while capturing.
   C10_CUDA_CHECK(cudaMalloc(&devPtr, size));
   const c10::impl::PyInterpreter* interp = c10::impl::GPUTrace::get_trace();
-  if (C10_UNLIKELY(interp)) {
+  if (interp) [[unlikely]] {
     (*interp)->trace_gpu_memory_allocation(
         c10::kCUDA, reinterpret_cast<uintptr_t>(devPtr));
   }
@@ -4985,7 +5240,7 @@ static void uncached_delete(void* ptr) {
   }
 
   const c10::impl::PyInterpreter* interp = c10::impl::GPUTrace::get_trace();
-  if (C10_UNLIKELY(interp)) {
+  if (interp) [[unlikely]] {
     (*interp)->trace_gpu_memory_deallocation(
         c10::kCUDA, reinterpret_cast<uintptr_t>(ptr));
   }
@@ -5002,6 +5257,9 @@ class NativeCachingAllocator : public CUDAAllocator {
  private:
   // allows this allocator to be turned on and off programmatically
   bool enable_ = true;
+
+  AllocFailReclaimHook alloc_fail_reclaim_hook_;
+  std::mutex alloc_fail_reclaim_hook_mutex_;
 
   // Shard allocation region to have independent mutexes to reduce contention.
   static constexpr size_t kNumMutexShard = 67;
@@ -5050,12 +5308,17 @@ class NativeCachingAllocator : public CUDAAllocator {
   }
 
   void init(int device_count) override {
+    std::lock_guard<std::mutex> lock(alloc_fail_reclaim_hook_mutex_);
     const auto size = static_cast<int64_t>(device_allocator.size());
     if (size < device_count) {
       device_allocator.resize(device_count);
       for (const auto i : c10::irange(size, device_count)) {
         device_allocator[i] = std::make_unique<DeviceCachingAllocator>(
             static_cast<c10::DeviceIndex>(i));
+        if (alloc_fail_reclaim_hook_) {
+          device_allocator[i]->exchangeAllocFailReclaimHook(
+              alloc_fail_reclaim_hook_);
+        }
       }
     }
   }
@@ -5080,7 +5343,7 @@ class NativeCachingAllocator : public CUDAAllocator {
     // throw_on_cudamalloc_oom
     // + per_process_memory_fraction policy. Throw OutOfMemoryError so callers
     // with OOM error handlers can catch it gracefully.
-    if (C10_UNLIKELY(!block)) {
+    if (!block) [[unlikely]] {
       TORCH_CHECK_WITH(
           OutOfMemoryError,
           false,
@@ -5091,7 +5354,7 @@ class NativeCachingAllocator : public CUDAAllocator {
     add_allocated_block(block);
     *devPtr = block->ptr;
     const c10::impl::PyInterpreter* interp = c10::impl::GPUTrace::get_trace();
-    if (C10_UNLIKELY(interp)) {
+    if (interp) [[unlikely]] {
       (*interp)->trace_gpu_memory_allocation(
           c10::kCUDA, reinterpret_cast<uintptr_t>(*devPtr));
     }
@@ -5143,7 +5406,7 @@ class NativeCachingAllocator : public CUDAAllocator {
     add_allocated_block(block);
     *devPtr = block->ptr;
     const c10::impl::PyInterpreter* interp = c10::impl::GPUTrace::get_trace();
-    if (C10_UNLIKELY(interp)) {
+    if (interp) [[unlikely]] {
       (*interp)->trace_gpu_memory_allocation(
           c10::kCUDA, reinterpret_cast<uintptr_t>(*devPtr));
     }
@@ -5158,7 +5421,7 @@ class NativeCachingAllocator : public CUDAAllocator {
       TORCH_CHECK(false, "invalid device pointer: ", ptr);
     }
     const c10::impl::PyInterpreter* interp = c10::impl::GPUTrace::get_trace();
-    if (C10_UNLIKELY(interp)) {
+    if (interp) [[unlikely]] {
       (*interp)->trace_gpu_memory_deallocation(
           c10::kCUDA, reinterpret_cast<uintptr_t>(block->ptr));
     }
@@ -5308,6 +5571,18 @@ class NativeCachingAllocator : public CUDAAllocator {
     }
   }
 
+  void setAllocFailReclaimHook(AllocFailReclaimHook hook) override {
+    std::vector<AllocFailReclaimHook> previous;
+    {
+      std::lock_guard<std::mutex> lock(alloc_fail_reclaim_hook_mutex_);
+      previous.reserve(device_allocator.size() + 1);
+      previous.push_back(std::exchange(alloc_fail_reclaim_hook_, hook));
+      for (auto& allocator : device_allocator) {
+        previous.push_back(allocator->exchangeAllocFailReclaimHook(hook));
+      }
+    }
+  }
+
   void attachAllocatorTraceTracker(AllocatorTraceTracker tracker) override {
     for (auto& allocator : device_allocator) {
       allocator->attachAllocatorTraceTracker(tracker);
@@ -5336,6 +5611,13 @@ class NativeCachingAllocator : public CUDAAllocator {
       TORCH_CHECK(false, "invalid device pointer: ", ptr);
     }
     return device_allocator[block->device]->getBaseAllocation(block, outSize);
+  }
+
+  bool mappedBySelf(const void* ptr) {
+    Block* block = get_allocated_block(ptr);
+    return block != nullptr &&
+        !(block->pool->owner_PrivatePool &&
+          block->pool->owner_PrivatePool->allocator());
   }
 
   ShareableHandle shareIpcHandle(void* ptr) override {
@@ -5589,9 +5871,21 @@ class NativeCachingAllocator : public CUDAAllocator {
     device_allocator[device]->markCaptureBegin();
   }
 
+  void markCaptureBegin(
+      c10::DeviceIndex device,
+      const CUDAGraphMemory::CaptureRegistration& registration) {
+    assertValidDevice(device);
+    device_allocator[device]->markCaptureBegin(registration);
+  }
+
   void markCaptureEnd(c10::DeviceIndex device) override {
     assertValidDevice(device);
     device_allocator[device]->markCaptureEnd();
+  }
+
+  size_t markCaptureEnd(c10::DeviceIndex device, CaptureId_t capture_id) {
+    assertValidDevice(device);
+    return device_allocator[device]->markCaptureEnd(capture_id);
   }
 
   bool isCaptureContext(c10::DeviceIndex device) override {
@@ -5848,6 +6142,42 @@ void local_raw_delete(void* ptr) {
 }
 
 } // namespace Native
+
+bool isMappedByNativeAllocator(const void* ptr) {
+  return Native::allocator.mappedBySelf(ptr);
+}
+
+} // namespace cuda::CUDACachingAllocator
+
+namespace cuda::CUDAGraphMemory {
+
+// TODO: Migrate out-of-tree allocators before replacing the legacy
+// CUDAAllocator capture hooks with registration-aware hooks.
+void markCaptureBegin(
+    c10::DeviceIndex device,
+    const CaptureRegistration& registration) {
+  auto* current_allocator = CUDACachingAllocator::get();
+  if (current_allocator == &CUDACachingAllocator::Native::allocator) {
+    CUDACachingAllocator::Native::allocator.markCaptureBegin(
+        device, registration);
+  } else {
+    current_allocator->markCaptureBegin(device);
+  }
+}
+
+size_t markCaptureEnd(c10::DeviceIndex device, CaptureId_t capture_id) {
+  auto* current_allocator = CUDACachingAllocator::get();
+  if (current_allocator == &CUDACachingAllocator::Native::allocator) {
+    return CUDACachingAllocator::Native::allocator.markCaptureEnd(
+        device, capture_id);
+  }
+  current_allocator->markCaptureEnd(device);
+  return 0;
+}
+
+} // namespace cuda::CUDAGraphMemory
+
+namespace cuda::CUDACachingAllocator {
 
 namespace CudaMallocAsync {
 // If this is put in its own header file, it gets incorrectly renamed in HIPify.

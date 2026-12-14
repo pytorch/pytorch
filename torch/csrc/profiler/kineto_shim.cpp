@@ -8,6 +8,10 @@
 #include <libkineto.h>
 #endif
 
+#include <ATen/Context.h>
+#include <ATen/detail/HPUHooksInterface.h>
+#include <ATen/detail/MTIAHooksInterface.h>
+#include <c10/core/DeviceType.h>
 #include <c10/util/Exception.h>
 #include <c10/util/env.h>
 
@@ -29,13 +33,18 @@ const ActivityTypeMap kCpuTypes{
     {libkineto::ActivityType::CPU_INSTANT_EVENT,     "CPU_INSTANT_EVENT"},
     {libkineto::ActivityType::USER_ANNOTATION,       "USER_ANNOTATION"},
     {libkineto::ActivityType::EXTERNAL_CORRELATION,  "EXTERNAL_CORRELATION"},
-    {libkineto::ActivityType::XPU_RUNTIME,           "XPU_RUNTIME"},
-    {libkineto::ActivityType::XPU_DRIVER,            "XPU_DRIVER"},
     {libkineto::ActivityType::CUDA_RUNTIME,          "CUDA_RUNTIME"},
     {libkineto::ActivityType::CUDA_DRIVER,           "CUDA_DRIVER"},
     {libkineto::ActivityType::PYTHON_FUNCTION,       "PYTHON_FUNCTION"},
     {libkineto::ActivityType::PRIVATEUSE1_RUNTIME,   "PRIVATEUSE1_RUNTIME"},
     {libkineto::ActivityType::PRIVATEUSE1_DRIVER,    "PRIVATEUSE1_DRIVER"},
+};
+
+// Host-side XPU types that kCpuTypes listed until 2.16. A CPU filter still
+// accepts them, with a deprecation warning.
+const ActivityTypeMap kDeprecatedCpuTypes{
+    {libkineto::ActivityType::XPU_RUNTIME,           "XPU_RUNTIME"},
+    {libkineto::ActivityType::XPU_DRIVER,            "XPU_DRIVER"},
 };
 
 const ActivityTypeMap kCudaTypes{
@@ -54,9 +63,14 @@ const ActivityTypeMap kXpuTypes{
     {libkineto::ActivityType::GPU_MEMSET,            "GPU_MEMSET"},
     {libkineto::ActivityType::GPU_USER_ANNOTATION,   "GPU_USER_ANNOTATION"},
     {libkineto::ActivityType::CONCURRENT_KERNEL,     "CONCURRENT_KERNEL"},
-    // XPU_RUNTIME and XPU_DRIVER appear in both kCpuTypes and kXpuTypes.
+    // Unlike CUDA's, the host-side XPU types are in this group only. XPUPTI
+    // records the Level Zero calls behind each SYCL runtime call as
+    // XPU_DRIVER, where CUPTI reports only driver calls that bypass the
+    // runtime, so leaving XPU_DRIVER out of an XPU dict is how a trace is
+    // shrunk, and a bare ProfilerActivity.CPU must not add it back.
     {libkineto::ActivityType::XPU_RUNTIME,           "XPU_RUNTIME"},
     {libkineto::ActivityType::XPU_DRIVER,            "XPU_DRIVER"},
+    {libkineto::ActivityType::XPU_SYNC,              "XPU_SYNC"},
     {libkineto::ActivityType::OVERHEAD,              "OVERHEAD"},
 };
 
@@ -101,6 +115,27 @@ std::unordered_set<libkineto::ActivityType> filterActivities(
     TORCH_CHECK(
         found, "Unknown or non-member activity type name: '", name, "'");
   }
+  return result;
+}
+
+// filterActivities over kCpuTypes that also accepts the deprecated names.
+std::unordered_set<libkineto::ActivityType> filterCpuActivities(
+    std::unordered_set<std::string> requested) {
+  std::unordered_set<libkineto::ActivityType> result;
+  for (const auto& [type, name] : kDeprecatedCpuTypes) {
+    if (requested.erase(name) > 0) {
+      result.insert(type);
+    }
+  }
+  if (!result.empty()) {
+    TORCH_WARN_ONCE(
+        "Requesting XPU_RUNTIME or XPU_DRIVER through ProfilerActivity.CPU "
+        "is deprecated since PyTorch 2.17 and will raise an error from 2.19. "
+        "Request them through ProfilerActivity.XPU instead, e.g. "
+        "{ProfilerActivity.XPU: [\"CONCURRENT_KERNEL\", \"XPU_RUNTIME\"]}. "
+        "See https://github.com/pytorch/pytorch/issues/208769.");
+  }
+  result.merge(filterActivities(kCpuTypes, requested));
   return result;
 }
 
@@ -261,6 +296,34 @@ void ActivityTraceWrapper::save(const std::string& path) {
 #endif // USE_KINETO
 }
 
+ActivitySet supportedDeviceActivities() {
+  using torch::autograd::profiler::ActivityType;
+  ActivitySet activities;
+#ifdef USE_KINETO
+#if defined(HAS_CUPTI) || defined(HAS_ROCTRACER)
+  if (at::getNumGPUs() > 0) {
+    activities.insert(ActivityType::CUDA);
+  }
+#endif // defined(HAS_CUPTI) || defined(HAS_ROCTRACER)
+  if (at::hasXPU()) {
+    activities.insert(ActivityType::XPU);
+  }
+  // Asking for hooks that are not registered yet caches stub hooks for the
+  // whole process, so an out-of-tree backend that loads later would never be
+  // seen. Check the registry first.
+  if (at::detail::isMTIAHooksBuilt() && at::hasMTIA()) {
+    activities.insert(ActivityType::MTIA);
+  }
+  if (at::detail::isHPUHooksBuilt() && at::hasHPU()) {
+    activities.insert(ActivityType::HPU);
+  }
+  if (c10::is_privateuse1_backend_registered()) {
+    activities.insert(ActivityType::PrivateUse1);
+  }
+#endif // USE_KINETO
+  return activities;
+}
+
 bool collectivesProfilerExists() {
 #if defined(KINETO_HAS_HCCL_PROFILER)
   return true;
@@ -295,7 +358,6 @@ static const std::string appendCustomConfig(
 #endif
 
 void prepareTrace(
-    const bool cpuOnly,
     const ActivitySet& activities,
     const torch::profiler::impl::ExperimentalConfig& config,
     const std::string& trace_id,
@@ -304,7 +366,8 @@ void prepareTrace(
 #ifdef USE_KINETO
   libkineto::api().resetKinetoTLS();
   if (!libkineto::api().isProfilerRegistered()) {
-    libkineto_init(/*cpuOnly=*/cpuOnly, /*logOnError=*/true);
+    libkineto_init(
+        /*cpuOnly=*/supportedDeviceActivities().empty(), /*logOnError=*/true);
     libkineto::api().suppressLogMessages();
   }
 
@@ -336,9 +399,20 @@ void prepareTrace(
   const bool has_mtia_activity_filter =
       activity_filter.contains(torch::autograd::profiler::ActivityType::MTIA);
   const bool has_collectives_profiler = collectivesProfilerExists();
+  const bool has_device_activity =
+      std::any_of(activities.begin(), activities.end(), [](auto activity) {
+        return activity != torch::autograd::profiler::ActivityType::CPU;
+      });
 
   if (has_cpu_activity) {
-    insertActivities(torch::autograd::profiler::ActivityType::CPU, kCpuTypes);
+    const auto filter_it =
+        activity_filter.find(torch::autograd::profiler::ActivityType::CPU);
+    if (filter_it == activity_filter.end()) {
+      insertActivities(torch::autograd::profiler::ActivityType::CPU, kCpuTypes);
+    } else {
+      const auto filtered = filterCpuActivities(filter_it->second);
+      k_activities.insert(filtered.begin(), filtered.end());
+    }
   }
   if (activities.contains(torch::autograd::profiler::ActivityType::XPU)) {
     const auto filter_it =
@@ -439,7 +513,18 @@ void prepareTrace(
     extraConfig += value;
     extraConfig += '\n';
   }
-  const std::string configStr =
+  // Registration fixes only whether libkineto can trace a GPU; this key says
+  // whether this trace may trace any device. A trace that requested no device
+  // activity leaves device tracers alone, since another tool may own them.
+  // Any device activity allows it, not only CUDA or XPU: child profilers for
+  // the other devices are expected to honor the key too, and libkineto emits
+  // its default device rows only when it may trace a GPU. The key goes first
+  // because libkineto stops parsing at the first malformed line, and a custom
+  // config can contain one.
+  const std::string deviceTracingConfig = has_device_activity
+      ? "DEVICE_TRACING_ENABLED=true\n"
+      : "DEVICE_TRACING_ENABLED=false\n";
+  const std::string configStr = deviceTracingConfig +
       appendCustomConfig(traceIdStr, config.custom_profiler_config) +
       extraConfig;
 
@@ -454,6 +539,12 @@ void toggleCollectionDynamic(const bool enable) {
   // For now, we can keep it simple and have it turn off all tracing of "CUDA"
   // devices
   libkineto::api().activityProfiler().toggleCollectionDynamic(enable);
+#endif // USE_KINETO
+}
+
+void stopCollection() {
+#ifdef USE_KINETO
+  libkineto::api().activityProfiler().stopCollection();
 #endif // USE_KINETO
 }
 
@@ -548,6 +639,7 @@ c10::DeviceType deviceTypeFromActivity(libkineto::ActivityType activity_type) {
     case libkineto::ActivityType::MTIA_COUNTERS:
       return device_type_privateuse1_or(c10::DeviceType::MTIA);
     case libkineto::ActivityType::XPU_SCOPE_PROFILER:
+    case libkineto::ActivityType::XPU_SYNC:
       return c10::DeviceType::XPU;
     case libkineto::ActivityType::HPU_OP:
       return c10::DeviceType::HPU;
@@ -564,6 +656,7 @@ c10::DeviceType deviceTypeFromActivity(libkineto::ActivityType activity_type) {
     case libkineto::ActivityType::CUDA_DRIVER:
     case libkineto::ActivityType::PRIVATEUSE1_RUNTIME:
     case libkineto::ActivityType::PRIVATEUSE1_DRIVER:
+    case libkineto::ActivityType::COLLECTIVE_COMM:
     case libkineto::ActivityType::OVERHEAD:
       return c10::DeviceType::CPU;
     default: {
