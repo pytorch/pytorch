@@ -595,7 +595,7 @@ if not TEST_WITH_DEV_DBG_ASAN:
             self.assertEqual(pg_backend.wrapped_pg.bound_device_id, device)
 
     instantiate_device_type_tests(
-        ProcessGroupWrapperTestDevice, globals(), allow_xpu=True, except_for="cpu"
+        ProcessGroupWrapperTestDevice, globals(), allow_xpu=True, except_for=["cpu"]
     )
 
 
