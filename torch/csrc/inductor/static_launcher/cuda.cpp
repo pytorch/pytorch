@@ -1,11 +1,9 @@
 #if defined(USE_CUDA)
 
 #include <ATen/Context.h>
+#include <ATen/DynamicLibrary.h>
 #include <ATen/cuda/Exceptions.h>
 #include <ATen/cuda/nvrtc_stub/ATenNVRTC.h>
-#if !defined(USE_ROCM)
-#include <c10/cuda/driver_api.h>
-#endif
 #include <torch/csrc/autograd/python_variable.h>
 #include <torch/csrc/inductor/static_launcher/common.h>
 #include <torch/csrc/inductor/static_launcher/cuda.h>
@@ -23,7 +21,6 @@
 #include <hip/hip_runtime_api.h>
 #include <fstream>
 #include <iterator>
-#include <vector>
 #endif
 
 /**
@@ -759,7 +756,7 @@ int sameGeometry(
 }
 
 bool replaceTmaAddress(PyObject* expanded, uint64_t address) {
-#if defined(USE_ROCM)
+#if defined(USE_ROCM) || !defined(CUDA_VERSION) || CUDA_VERSION < 12000
   return false;
 #else
   if (!PyTuple_Check(expanded) || PyTuple_GET_SIZE(expanded) < 1) {
@@ -773,11 +770,27 @@ bool replaceTmaAddress(PyObject* expanded, uint64_t address) {
           "triton.backends.nvidia.PyCUtensorMap") != 0) {
     return false;
   }
-  auto* fn = c10::cuda::DriverAPI::get()->cuTensorMapReplaceAddress_;
-  return fn &&
-      fn(static_cast<CUtensorMap*>(getTmaDescPtr(tensormap)),
-         reinterpret_cast<void*>( // NOLINT(performance-no-int-to-ptr)
-             static_cast<uintptr_t>(address))) == CUDA_SUCCESS;
+  using ReplaceAddress = decltype(&cuTensorMapReplaceAddress);
+  static const auto replace_address = []() -> ReplaceAddress {
+    try {
+#if defined(_WIN32)
+      static at::DynamicLibrary driver("nvcuda.dll");
+#else
+      static at::DynamicLibrary driver("libcuda.so.1");
+#endif
+      return reinterpret_cast<ReplaceAddress>(
+          driver.sym("cuTensorMapReplaceAddress"));
+    } catch (const c10::DynamicLibraryError&) {
+      return nullptr;
+    }
+  }();
+  if (!replace_address) {
+    return false;
+  }
+  return replace_address(
+             static_cast<CUtensorMap*>(getTmaDescPtr(tensormap)),
+             reinterpret_cast<void*>( // NOLINT(performance-no-int-to-ptr)
+                 static_cast<uintptr_t>(address))) == CUDA_SUCCESS;
 #endif
 }
 
