@@ -134,7 +134,7 @@ case "$tag" in
     INSTALL_MINGW=yes
     ;;
   pytorch-linux-jammy-cuda13.5-cudnn9-py3-gcc11)
-    CUDA_VERSION=13.5.0
+    CUDA_VERSION=13.5.1
     ANACONDA_PYTHON_VERSION=3.11
     GCC_VERSION=11
     KATEX=yes
@@ -426,6 +426,11 @@ if [[ -n "${REMOTE_BUILDKIT:-}" ]]; then
     cache_flag="--cache-from type=registry,ref=${cache_ref}"
     cache_flag="${cache_flag} --cache-to type=registry,ref=${cache_ref},mode=max,image-manifest=true,oci-mediatypes=true"
   fi
+fi
+# Build from scratch, without reusing a cache that another build (e.g. a
+# ciflow/docker PR on the same BuildKit pods) could have written.
+if [[ "${DOCKER_BUILD_NO_CACHE:-}" == "1" ]]; then
+  cache_flag="--no-cache"
 fi
 
 # Build image
