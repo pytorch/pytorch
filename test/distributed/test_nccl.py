@@ -1746,6 +1746,8 @@ def _host_cft_unsupported_reason() -> str | None:
     attributes. One NCCL requirement stays invisible here: libnccl itself
     must be built with CUDA >= 13.3.
     """
+    if TEST_WITH_ROCM:
+        return "host-side CFT is not supported on ROCm"
     if torch.cuda.get_device_capability() < (10, 0):
         return "host-side CFT requires Blackwell (sm_100+)"
     if os.environ.get("NCCL_CFT_ENABLE", "1") == "0":
@@ -1795,9 +1797,6 @@ def requires_cft_support() -> Callable[[Callable[_P, _T]], Callable[_P, _T]]:
     return decorator
 
 
-@skip_but_pass_in_sandcastle_if(
-    TEST_WITH_ROCM, "Host-side CFT is not supported on ROCm"
-)
 class SymmMemCftHandleTest(MultiProcessTestCase):
     """Host-side NCCL CFT logical-endpoint handles exposed on _SymmetricMemory.
 
