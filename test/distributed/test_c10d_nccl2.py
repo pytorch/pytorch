@@ -3197,6 +3197,111 @@ backend.shutdown()
         self._run_child("dist.barrier()")
 
 
+@instantiate_parametrized_tests
+class ProcessGroupNCCL2CoalescedPackingTest(_ProcessGroupNCCL2OptionsTest):
+    """TORCH_NCCL_COALESCED_PACKING packs small coalesced AG/RS into staging
+    buffers; results must match the unpacked collectives exactly."""
+
+    # Per-rank shard numels. fp32: two large collectives issued directly plus
+    # four small ones packed into one bin (odd sizes exercise the 16-byte
+    # padding). bf16: a small collective alone in its bin, issued directly.
+    SPECS = [(n, torch.float32) for n in (4096, 4096, 1000, 37, 3, 128)] + [
+        (n, torch.bfloat16) for n in (2048, 5)
+    ]
+
+    @classmethod
+    def _init_pg(cls, rank, world_size, rdvz_file) -> None:
+        os.environ["TORCH_NCCL_COALESCED_PACKING"] = "1"
+        super()._init_pg(rank, world_size, rdvz_file)
+
+    def _shards(self, rank):
+        # Small integers keep every sum exact regardless of reduction order.
+        return [
+            (torch.arange(n, device=self.device) % 7 + rank).to(dtype)
+            for n, dtype in self.SPECS
+        ]
+
+    def _gathered(self):
+        per_rank = [self._shards(r) for r in range(self.world_size)]
+        return [torch.cat(ts) for ts in zip(*per_rank)]
+
+    @requires_nccl()
+    @skip_if_lt_x_gpu(2)
+    @parametrize("async_op", [False, True])
+    def test_all_gather_coalescing_manager(self, async_op) -> None:
+        inputs = self._shards(self.rank)
+        outputs = [x.new_empty(x.numel() * self.world_size) for x in inputs]
+        with dist._coalescing_manager(async_ops=async_op) as cm:
+            for o, i in zip(outputs, inputs):
+                dist.all_gather_into_tensor(o, i)
+        if async_op:
+            cm.wait()
+        for out, exp in zip(outputs, self._gathered()):
+            self.assertEqual(out, exp, atol=0, rtol=0)
+
+    @requires_nccl()
+    @skip_if_lt_x_gpu(2)
+    @parametrize("op", ["sum", "avg", "premul_sum"])
+    @parametrize("async_op", [False, True])
+    def test_reduce_scatter_coalescing_manager(self, op, async_op) -> None:
+        # Every rank reduces the gathered tensors scaled by (rank + 1), so rank
+        # r's output is chunk r of the gathered tensor times sum(1..W).
+        scale = self.rank + 1
+        inputs = [g * scale for g in self._gathered()]
+        outputs = [g.new_empty(g.numel() // self.world_size) for g in inputs]
+        redop = (
+            dist._make_nccl_premul_sum(2.0)
+            if op == "premul_sum"
+            else getattr(dist.ReduceOp, op.upper())
+        )
+        with dist._coalescing_manager(async_ops=async_op) as cm:
+            for o, i in zip(outputs, inputs):
+                dist.reduce_scatter_tensor(o, i, op=redop)
+        if async_op:
+            cm.wait()
+        factor = {"sum": 1.0, "avg": 1.0 / self.world_size, "premul_sum": 2.0}[op]
+        total = sum(range(1, self.world_size + 1)) * factor
+        for out, g in zip(outputs, self._gathered()):
+            chunk = g.view(self.world_size, -1)[self.rank]
+            self.assertEqual(out.float(), chunk.float() * total, atol=0, rtol=0)
+
+    @requires_nccl()
+    @skip_if_lt_x_gpu(2)
+    def test_functional_coalesced(self) -> None:
+        group_name = dist.group.WORLD.group_name
+        outs = torch.ops._c10d_functional.all_gather_into_tensor_coalesced(
+            self._shards(self.rank), self.world_size, group_name
+        )
+        outs = torch.ops._c10d_functional.wait_tensors(outs)
+        for out, exp in zip(outs, self._gathered()):
+            self.assertEqual(out, exp, atol=0, rtol=0)
+        reduced = torch.ops._c10d_functional.reduce_scatter_tensor_coalesced(
+            outs, "sum", self.world_size, group_name
+        )
+        reduced = torch.ops._c10d_functional.wait_tensors(reduced)
+        for out, g in zip(reduced, self._gathered()):
+            chunk = g.view(self.world_size, -1)[self.rank]
+            self.assertEqual(
+                out.float(), chunk.float() * self.world_size, atol=0, rtol=0
+            )
+
+    @requires_nccl()
+    @skip_if_lt_x_gpu(2)
+    def test_packing_is_one_kernel_plus_staging_copies(self) -> None:
+        inputs = self._shards(self.rank)
+        outputs = [x.new_empty(x.numel() * self.world_size) for x in inputs]
+        with torch.profiler.profile(
+            activities=[torch.profiler.ProfilerActivity.CUDA]
+        ) as prof:
+            with dist._coalescing_manager():
+                for o, i in zip(outputs, inputs):
+                    dist.all_gather_into_tensor(o, i)
+            torch.cuda.synchronize(self.device)
+        names = [e.name for e in prof.events() if e.device_type.name == "CUDA"]
+        self.assertEqual(sum("nccl" in n.lower() for n in names), 1, names)
+        self.assertTrue(any("cat" in n.lower() for n in names), names)
+
+
 if __name__ == "__main__":
     if TEST_CUDA:
         run_tests()
