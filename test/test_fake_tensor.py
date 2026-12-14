@@ -77,7 +77,6 @@ from torch.testing._internal.common_device_type import (
     dtypes,
     instantiate_device_type_tests,
     onlyAccelerator,
-    onlyOn,
     OpDTypes,
     ops,
     skipXPUIf,
@@ -2626,6 +2625,7 @@ from torch._subclasses.fake_tensor import (
 
 device = sys.argv[1]
 mod = torch.get_device_module(device)
+assert mod.device_count() == 0, "expected no visible devices"
 
 fake_mode = FakeTensorMode()
 with fake_mode:
@@ -3253,12 +3253,14 @@ class TestFakeTensorDevice(_TestFakeTensorHelpers, TestCase):
                 self.assertEqual(output.shape, (L, N, D * hidden_size))
                 self.assertEqual(h_n.shape, (D * num_layers, N, hidden_size))
 
-    # Not @onlyAccelerator: the subprocess only knows how to hide CUDA, HIP and
-    # XPU devices.
-    @onlyOn(["cuda", "xpu"])
+    @onlyAccelerator
     def test_fake_tensor_new_methods_no_device_init(self, device):
+        if self.device_type not in ("cuda", "xpu"):
+            self.skipTest("the subprocess can only hide CUDA, HIP and XPU devices")
         if torch._functorch.config.fake_tensor_propagate_real_tensors:
-            self.skipTest("the config patch does not reach the subprocess")
+            self.skipTest(
+                "fake_tensor_propagate_real_tensors is patched only in the parent process"
+            )
         # Device visibility must be set before torch is imported, so run the
         # repro in a subprocess.
         result = subprocess.run(
