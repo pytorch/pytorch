@@ -13723,16 +13723,16 @@ Expected a .* tangent but got a plain Tensor.""",
 
         ref_x = torch.randn(4, 8, requires_grad=True)
         x = ref_x.detach().clone().requires_grad_(True)
+        ref_grad = torch.randn(4, 8)
+        grad = ref_grad.detach().clone()
 
         ref_y = fn(ref_x)
         y = torch.compile(fn, backend="aot_eager", fullgraph=True)(x)
 
         self.assertEqual(ref_y, y)
         self.assertEqual(ref_y.stride(), y.stride())
-        self.assertIn(0, y.stride())
+        self.assertTrue(0 in y.stride())
 
-        ref_grad = torch.randn(ref_y.shape)
-        grad = ref_grad.detach().clone()
         ref_y.backward(ref_grad)
         y.backward(grad)
         self.assertEqual(ref_x.grad, x.grad)
