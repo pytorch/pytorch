@@ -12,6 +12,7 @@ from pathlib import Path
 from unittest import mock
 
 from torch.testing._internal.common_utils import (
+    HardwareClassification,
     instantiate_parametrized_tests,
     parametrize,
     run_tests,
@@ -19,9 +20,13 @@ from torch.testing._internal.common_utils import (
 )
 
 
-CACHE_ROOT = Path(__file__).resolve().parents[2] / "torch" / "_vendor" / "quack" / "cache"
+CACHE_ROOT = (
+    Path(__file__).resolve().parents[2] / "torch" / "_vendor" / "quack" / "cache"
+)
 if sys.platform == "win32":
-    spec = importlib.util.spec_from_file_location("quack_filelock", CACHE_ROOT / "_filelock.py")
+    spec = importlib.util.spec_from_file_location(
+        "quack_filelock", CACHE_ROOT / "_filelock.py"
+    )
     filelock = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(filelock)
 else:
@@ -109,6 +114,8 @@ else:
 
 @instantiate_parametrized_tests
 class TestQuackFileLock(TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
     def setUp(self):
         super().setUp()
         directory = tempfile.TemporaryDirectory()
@@ -146,7 +153,9 @@ class TestQuackFileLock(TestCase):
             mode = filelock.LOCK_EX if held_exclusive else filelock.LOCK_SH
             filelock.flock(holder, mode | filelock.LOCK_NB)
             result = self._try_in_subprocess(requested_exclusive)
-            self.assertEqual(result["acquired"], not (held_exclusive or requested_exclusive))
+            self.assertEqual(
+                result["acquired"], not (held_exclusive or requested_exclusive)
+            )
             self.assertEqual(result["writer"], held_exclusive)
             self.assertEqual(result["fd"], -1)
             self.assertLess(result["elapsed"], 5)
@@ -224,7 +233,9 @@ class TestQuackFileLock(TestCase):
         with (
             open(self.lock_path, "a+b") as holder,
             mock.patch.object(filelock._kernel32, target, return_value=0),
-            mock.patch.object(filelock.ctypes, "get_last_error", return_value=error_code),
+            mock.patch.object(
+                filelock.ctypes, "get_last_error", return_value=error_code
+            ),
         ):
             if operation == "acquire" and error_code == 33:
                 with self.assertRaises(BlockingIOError) as error:
@@ -254,7 +265,9 @@ class TestQuackFileLock(TestCase):
         else:
             self.assertEqual(result.returncode, 0, result.stderr)
             default = "spawn" if sys.platform == "win32" else "forkserver"
-            self.assertEqual(json.loads(result.stdout)["start_method"], start_method or default)
+            self.assertEqual(
+                json.loads(result.stdout)["start_method"], start_method or default
+            )
 
 
 if __name__ == "__main__":

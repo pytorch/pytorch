@@ -9,6 +9,7 @@ from pathlib import Path
 from unittest import mock
 
 from torch.testing._internal.common_utils import (
+    HardwareClassification,
     instantiate_parametrized_tests,
     parametrize,
     run_tests,
@@ -23,6 +24,8 @@ AUTOTUNER_PATH = (
 
 @instantiate_parametrized_tests
 class TestQuackAutotunerCache(TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
     def setUp(self):
         super().setUp()
         directory = tempfile.TemporaryDirectory()
@@ -43,7 +46,9 @@ class TestQuackAutotunerCache(TestCase):
         modules["torch"].Tensor = type("Tensor", (), {})
         modules["torch"].compiler = types.SimpleNamespace(disable=lambda fn: fn)
         modules["torch._vendor.quack"].__version__ = "test"
-        modules["torch._vendor.quack.cache"].get_cache_dir = lambda: str(self.cache_root)
+        modules["torch._vendor.quack.cache"].get_cache_dir = lambda: str(
+            self.cache_root
+        )
         bench = modules["torch._vendor.quack.bench.bench_utils"]
         bench._bench_cuda_graph_l2_rotate = None
         bench._clone_l2_rotate_inputs = None
