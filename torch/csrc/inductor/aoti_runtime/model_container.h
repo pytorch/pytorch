@@ -524,7 +524,6 @@ class AOTInductorModelContainer {
       lease.mark_in_flight();
     } else {
       std::shared_lock model_lk(model_exec_mutex_);
-      [[maybe_unused]] auto stream_lock = pool_.acquire_stream_lock(stream);
       auto lease = pool_.checkout(stream);
 
       // We swap the constant mapping to the inactive buffer in the model to run
@@ -1149,12 +1148,12 @@ class AOTInductorModelContainer {
   // constants load, an update of the active buffer, or a swap to an updated
   // buffer that wasn't folded), throws unless they are then FOLDED, and runs
   // fn on a model instance checked out of the pool, holding model_exec_mutex_
-  // shared and the stream lock. fn must record the instance's run_finished_
-  // event after the work it enqueues, as AOTInductorModel::run() does: the
-  // pool reclaims an in-flight instance only through that event. fn receives
-  // the instance's lease as const, so it can't end or move it; if fn throws,
-  // the instance goes back to the pool without waiting for that work. With
-  // `instance`, fn runs on that model instance, once it is free.
+  // shared. fn must record the instance's run_finished_ event after the work
+  // it enqueues, as AOTInductorModel::run() does: the pool reclaims an
+  // in-flight instance only through that event. fn receives the instance's
+  // lease as const, so it can't end or move it; if fn throws, the instance
+  // goes back to the pool without waiting for that work. With `instance`, fn
+  // runs on that model instance, once it is free.
   template <typename Fn>
   void run_on_available_model(
       DeviceStreamType stream,
@@ -1193,10 +1192,6 @@ class AOTInductorModelContainer {
           "Unknown constant state: " + toStringConstantState(const_folded));
     }
 
-    // A given instance serializes its own callers.
-    [[maybe_unused]] auto stream_lock = instance
-        ? decltype(pool_.acquire_stream_lock(stream)){}
-        : pool_.acquire_stream_lock(stream);
     auto lease =
         instance ? pool_.checkout_model(*instance) : pool_.checkout(stream);
     std::forward<Fn>(fn)(std::as_const(lease));
