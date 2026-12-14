@@ -169,6 +169,20 @@ if [[ "$PACKAGE_TYPE" =~ .*wheel.* && -n "$PYTORCH_BUILD_VERSION" && "$PYTORCH_B
     fi
 fi
 
+# The three build inputs. PYTORCH_VARIANT selects the CMake preset of that name
+# (pyproject.toml); with the profile and the platform, CMakePresets.json adds the CD
+# settings for it (cmake/presets/), and tools/metadata/dependencies.py declares the
+# runtime dependencies of the variant.
+case "$(uname -s)-$(uname -m)" in
+  Linux-x86_64) PYTORCH_TARGET_PLATFORM=linux-x86_64 ;;
+  Linux-aarch64) PYTORCH_TARGET_PLATFORM=linux-aarch64 ;;
+  Linux-s390x) PYTORCH_TARGET_PLATFORM=linux-s390x ;;
+  Darwin-arm64) PYTORCH_TARGET_PLATFORM=macos-arm64 ;;
+  MINGW*-x86_64 | MSYS*-x86_64) PYTORCH_TARGET_PLATFORM=windows-x86_64 ;;
+  MINGW*-aarch64 | MSYS*-aarch64 | MINGW*-arm64 | MSYS*-arm64) PYTORCH_TARGET_PLATFORM=windows-arm64 ;;
+  *) PYTORCH_TARGET_PLATFORM="" ;;
+esac
+
 USE_GLOO_WITH_OPENSSL="OFF"
 if [[ "$GPU_ARCH_TYPE" =~ .*aarch64.* ]]; then
   USE_GOLD_LINKER="OFF"
@@ -182,6 +196,13 @@ echo "Running on $(uname -a) at $(date)"
 export PACKAGE_TYPE="$PACKAGE_TYPE"
 export DESIRED_PYTHON="${DESIRED_PYTHON:-}"
 export DESIRED_CUDA="$DESIRED_CUDA"
+if [[ -n "${PYTORCH_TARGET_PLATFORM}" ]]; then
+  export PYTORCH_VARIANT="$DESIRED_CUDA"
+  export PYTORCH_BUILD_PROFILE=cd
+  export PYTORCH_TARGET_PLATFORM="${PYTORCH_TARGET_PLATFORM}"
+  # One variant per job; repair and upload expect the build tree in build/.
+  export SKBUILD_BUILD_DIR=build
+fi
 export LIBTORCH_VARIANT="${LIBTORCH_VARIANT:-}"
 export BUILD_PYTHONLESS="${BUILD_PYTHONLESS:-}"
 if [[ "${OSTYPE}" == "msys" ]]; then
