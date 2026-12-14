@@ -850,6 +850,13 @@ std::vector<WorkCompletion> CompletionQueue::poll(int maxEntries) {
     // not -errno, so report errno if set or EIO otherwise.
     fail(context_->name(), "ibv_poll_cq", lastErrno());
   }
+  TORCH_CHECK(
+      n <= count,
+      context_->name(),
+      ": ibv_poll_cq returned ",
+      n,
+      " completions, exceeding buffer capacity ",
+      count);
   std::vector<WorkCompletion> out;
   out.reserve(n);
   for (int i = 0; i < n; i++) {
@@ -1017,6 +1024,14 @@ void QueuePair::toRtr(
       pathMtu >= 1 && pathMtu <= 5,
       "mtu must be an ibv_mtu value from 1 to 5, but it is ",
       pathMtu);
+  TORCH_CHECK_VALUE(
+      minRnrTimer <= 31,
+      "min_rnr_timer must be a 5-bit value (0 to 31), but it is ",
+      static_cast<int>(minRnrTimer));
+  TORCH_CHECK_VALUE(
+      sl <= 15,
+      "sl must be a 4-bit value (0 to 15), but it is ",
+      static_cast<int>(sl));
   abi::ibv_qp_attr attr{};
   attr.qp_state = abi::IBV_QPS_RTR;
   attr.path_mtu = pathMtu;
@@ -1050,6 +1065,18 @@ void QueuePair::toRts(
     uint8_t rnrRetry,
     std::optional<uint8_t> maxRdAtomic) {
   TORCH_CHECK_VALUE(psn <= 0xFFFFFF, "psn must be a 24-bit value");
+  TORCH_CHECK_VALUE(
+      timeout <= 31,
+      "timeout must be a 5-bit value (0 to 31), but it is ",
+      static_cast<int>(timeout));
+  TORCH_CHECK_VALUE(
+      retryCnt <= 7,
+      "retry_cnt must be a 3-bit value (0 to 7), but it is ",
+      static_cast<int>(retryCnt));
+  TORCH_CHECK_VALUE(
+      rnrRetry <= 7,
+      "rnr_retry must be a 3-bit value (0 to 7), but it is ",
+      static_cast<int>(rnrRetry));
   abi::ibv_qp_attr attr{};
   attr.qp_state = abi::IBV_QPS_RTS;
   attr.sq_psn = psn;
