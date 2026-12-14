@@ -739,11 +739,7 @@ class device:
     """
 
     def __init__(self, device: Any):
-        self.idx = (
-            device
-            if isinstance(device, int)
-            else _get_device_index(device, optional=True)
-        )
+        self.idx = _get_device_index(device, optional=True)
         self.prev_idx = -1
 
     def __enter__(self):

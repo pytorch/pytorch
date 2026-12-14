@@ -712,15 +712,6 @@ def _get_device_index(
     """
     if isinstance(device, int):
         return device
-    if device is None:
-        if optional:
-            if not torch.jit.is_scripting():
-                if torch.cuda._initialized:
-                    return torch.cuda.current_device()
-            return _torch_get_device_index(device, optional, allow_cpu)
-        raise ValueError(
-            f"Expected a torch.device with a specified index or an integer, but got:{device}"
-        )
     if isinstance(device, str):
         device = torch.device(device)
     if isinstance(device, torch.device):
@@ -729,19 +720,21 @@ def _get_device_index(
             device_idx = device.index
             if device_idx is not None:
                 return device_idx
-            if optional:
-                if not torch.jit.is_scripting():
-                    if torch.cuda._initialized:
-                        return torch.cuda.current_device()
-                return _torch_get_device_index(device, optional, allow_cpu)
+        elif allow_cpu and device_type == "cpu":
+            return -1
+        elif allow_cpu:
+            raise ValueError(f"Expected a cuda or cpu device, but got: {device}")
+        else:
+            raise ValueError(f"Expected a cuda device, but got: {device}")
+    if device is None or isinstance(device, torch.device):
+        if not optional:
             raise ValueError(
                 f"Expected a torch.device with a specified index or an integer, but got:{device}"
             )
-        if allow_cpu and device_type == "cpu":
-            return -1
-        if allow_cpu:
-            raise ValueError(f"Expected a cuda or cpu device, but got: {device}")
-        raise ValueError(f"Expected a cuda device, but got: {device}")
+        if not torch.jit.is_scripting():
+            if torch.cuda._initialized:
+                return torch.cuda.current_device()
+        return _torch_get_device_index(device, optional, allow_cpu)
     if not torch.jit.is_scripting():
         if isinstance(device, torch.cuda.device):
             return device.idx
