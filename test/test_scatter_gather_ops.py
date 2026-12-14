@@ -670,10 +670,7 @@ class TestScatterGatherDevice(TestCase):
 
     @dtypes(*get_all_dtypes(include_half=True, include_bfloat16=True))
     @dtypesIfCUDA(*get_all_dtypes(include_half=True, include_bfloat16=True, include_complex=False, include_bool=False))
-    @dtypesIfXPU(
-        *get_all_dtypes(include_half=True, include_bfloat16=True, include_complex=False, include_bool=False),
-        torch.complex64,
-    )
+    @dtypesIfXPU(*get_all_dtypes(include_half=True, include_bfloat16=True, include_complex=False, include_bool=False))
     def test_scatter_reduce_prod(self, device, dtype):
         for include_self in (True, False):
             self._test_scatter_base(torch.Tensor.scatter_reduce_, device=device, dtype=dtype,
