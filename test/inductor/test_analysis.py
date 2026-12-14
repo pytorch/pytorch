@@ -326,6 +326,24 @@ class TestUtils(TestCase):
         self.assertIsNone(lookup_device_info("AMD Instinct MI350X XT"))
         self.assertIsNone(lookup_device_info("VF"))
 
+    def test_lookup_device_info_reported_intel_igpu_names(self):
+        # Names as reported by the XPU driver; integrated GPUs append the shared
+        # memory size, which varies per machine.
+        cases = {
+            "Intel(R) Arc(TM) 140V GPU": "INTEL 140V",
+            "Intel(R) Arc(TM) 140V GPU (8GB)": "INTEL 140V",
+            "Intel(R) Arc(TM) 140V GPU (16GB)": "INTEL 140V",
+            "Intel(R) Arc(TM) 140V GPU (32GB)": "INTEL 140V",
+            "Intel(R) Arc(TM) 130V GPU": "INTEL 130V",
+            "Intel(R) Arc(TM) 130V GPU (8GB)": "INTEL 130V",
+        }
+        for reported, entry in cases.items():
+            expected = _device_mapping[entry.upper()]
+            with self.subTest(reported=reported):
+                self.assertIs(lookup_device_info(reported), expected)
+        self.assertIsNot(_device_mapping["INTEL 140V"], _device_mapping["INTEL 130V"])
+        self.assertIsNone(lookup_device_info("Unknown GPU (16GB)"))
+
     def test_rocm_entry_datasheet_values(self):
         # Guards the numbers themselves, not just that the name resolves.
         expected = {

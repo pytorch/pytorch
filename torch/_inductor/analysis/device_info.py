@@ -416,14 +416,16 @@ _device_mapping: dict[str, DeviceInfo] = {
     # Source:
     # @lint-ignore https://www.intel.com/content/www/us/en/products/sku/240957/
     # intel-arc-graphics-140v/specifications.html
-    # Lunar Lake iGPU: LPDDR5X-8533 on a 128-bit bus; 8 Xe cores, 64 INT8 TOPS XMX.
+    # Lunar Lake iGPU: LPDDR5X-8533 on a 128-bit bus; 8 Xe cores, 64 INT8 TOPS XMX at
+    # 1.95 GHz (the lowest 140V SKU; the faster SKUs reach 2.05 GHz).
     # The memory is shared with the CPU and comes in several sizes, so dram_gb is
     # a representative value; the driver appends the size to the device name
     # (see _DEVICE_NAME_MEMORY_SUFFIX_RE).
-    "INTEL ARC 140V": DeviceInfo(
+    "INTEL 140V": DeviceInfo(
         tops={
             torch.float32: 4.0,
-            "torch.tf32": 16.0,
+            # not specified, fall back to float32 numbers
+            "torch.tf32": 4.0,
             torch.bfloat16: 32.0,
             torch.float16: 32.0,
             torch.int8: 64,
@@ -431,14 +433,19 @@ _device_mapping: dict[str, DeviceInfo] = {
         dram_bw_gbs=136.5,
         dram_gb=16.0,
     ),
-    # Lunar Lake iGPU, 7 Xe cores
-    "INTEL ARC 130V": DeviceInfo(
+    # Source:
+    # @lint-ignore https://cdrdv2-public.intel.com/851467/
+    # Intel-Core-Ultra-Series1-Series2-Series3-Comparison.pdf
+    # Lunar Lake iGPU, 7 Xe cores at the 1.85 GHz max graphics frequency listed for
+    # every 130V SKU; per-clock rates are the 140V ones (4096 INT8 ops/clk per Xe core).
+    "INTEL 130V": DeviceInfo(
         tops={
-            torch.float32: 3.5,
-            "torch.tf32": 14.0,
-            torch.bfloat16: 28.0,
-            torch.float16: 28.0,
-            torch.int8: 56,
+            torch.float32: 3.3,
+            # not specified, fall back to float32 numbers
+            "torch.tf32": 3.3,
+            torch.bfloat16: 26.5,
+            torch.float16: 26.5,
+            torch.int8: 53,
         },
         dram_bw_gbs=136.5,
         dram_gb=16.0,
@@ -506,8 +513,8 @@ _device_mapping["Intel(R) Arc(TM) Pro B70 Graphics"] = _device_mapping["INTEL B7
 _device_mapping["Intel(R) Arc(TM) Pro B65 Graphics"] = _device_mapping["INTEL B65"]
 _device_mapping["Intel(R) Arc(TM) Pro B60 Graphics"] = _device_mapping["INTEL B60"]
 _device_mapping["Intel(R) Arc(TM) Pro B50 Graphics"] = _device_mapping["INTEL B50"]
-_device_mapping["Intel(R) Arc(TM) 140V GPU"] = _device_mapping["INTEL ARC 140V"]
-_device_mapping["Intel(R) Arc(TM) 130V GPU"] = _device_mapping["INTEL ARC 130V"]
+_device_mapping["Intel(R) Arc(TM) 140V GPU"] = _device_mapping["INTEL 140V"]
+_device_mapping["Intel(R) Arc(TM) 130V GPU"] = _device_mapping["INTEL 130V"]
 _device_mapping["NVIDIA GB300 Max-Q"] = _device_mapping["NVIDIA GB300"]
 
 # Enforce the upper-case-key invariant so entries cannot silently miss

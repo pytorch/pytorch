@@ -231,23 +231,30 @@ class TestDeviceDramBandwidth(_TestDeviceInfoTestCase):
                     )
                     fallback.assert_called_once_with(expected_index)
 
-    def test_lookup_device_info_ignores_shared_memory_suffix(self):
-        from torch._inductor.analysis.device_info import lookup_device_info
-
-        expected = lookup_device_info("Intel(R) Arc(TM) 140V GPU")
-        self.assertIsNotNone(expected)
-        for size in (8, 16, 32):
-            with self.subTest(size=size):
-                self.assertIs(
-                    lookup_device_info(f"Intel(R) Arc(TM) 140V GPU ({size}GB)"),
-                    expected,
+    @unittest.skipIf(
+        not triton_utils.has_triton_package(),
+        "requires Triton",
+    )
+    def test_get_device_dram_gbps_shared_memory_igpu_uses_datasheet(self):
+        device = torch.device("xpu:0")
+        di.register_interface_for_device("xpu", _TestDeviceInterface)
+        for name, entry in (
+            ("Intel(R) Arc(TM) 140V GPU (16GB)", "INTEL 140V"),
+            ("Intel(R) Arc(TM) 130V GPU (8GB)", "INTEL 130V"),
+        ):
+            with (
+                self.subTest(name=name),
+                mock.patch("triton.testing.get_dram_gbps") as triton_bw,
+            ):
+                _get_device_dram_gbps.cache_clear()
+                _TestDeviceInterface.Worker.properties = {
+                    device: types.SimpleNamespace(name=name)
+                }
+                self.assertEqual(
+                    get_device_dram_gbps(device),
+                    _device_mapping[entry].dram_bw_gbs,
                 )
-        self.assertIs(
-            lookup_device_info("Intel(R) Arc(TM) 130V GPU (8GB)"),
-            lookup_device_info("Intel(R) Arc(TM) 130V GPU"),
-        )
-        self.assertIsNotNone(lookup_device_info("Intel(R) Arc(TM) 130V GPU"))
-        self.assertIsNone(lookup_device_info("Unknown GPU (16GB)"))
+                triton_bw.assert_not_called()
 
     def test_get_gpu_dram_gbps_is_cached(self):
         with mock.patch(
