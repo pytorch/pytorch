@@ -338,7 +338,8 @@ class TORCH_API Backend : public torch::CustomClassHolder {
             "Backend ", getBackendName(), " does not implement endCoalescing"));
   }
 
-  // Discard a coalescing window whose body failed.
+  // Discard a coalescing window whose body failed. A backend that implements
+  // startCoalescing() should override this; it may be called with none open.
   virtual void cancelCoalescing() noexcept {}
 
   // Subclasses must override this method to return the backend name

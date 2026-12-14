@@ -5115,8 +5115,8 @@ such as `dist.all_reduce(tensor, async_op=True)`.
             Gloo send/recv works complete the future only in ``wait()``; it stays
             pending until the work is waited on.
 
-            The future of a work issued inside a coalescing window may complete
-            only when the window closes: a wait on it inside the window hangs.
+            The nccl2 backend completes the future of a work issued inside a coalescing
+            window only when the window closes: a wait on it inside the window hangs.
 
             Python ``Work`` subclasses may override this to return a
             ``torch.futures.Future``. FlightRecorder calls it once per op as
@@ -5137,8 +5137,8 @@ such as `dist.all_reduce(tensor, async_op=True)`.
                 A ``torch.futures.Future`` object which is associated with the completion of
                 the ``Work``. As an example, a future object can be retrieved
                 by ``fut = process_group.allreduce(tensors).get_future()``.
-                The future of a work issued inside a coalescing window may complete
-                only when the window closes: a wait on it inside the window hangs.
+                The nccl2 backend completes the future of a work issued inside a coalescing
+                window only when the window closes: a wait on it inside the window hangs.
 
             Example::
                 Below is an example of a simple allreduce DDP communication hook that uses

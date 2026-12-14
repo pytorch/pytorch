@@ -325,7 +325,7 @@ class AbstractWindowTest:
         with self.assertRaisesRegex(RuntimeError, "mempool|MemPool"):
             win.tensor_register(unrelated)
         # Registration waits for a collective, which a coalescing window defers.
-        with self.assertRaisesRegex(RuntimeError, "coalescing window"):
+        with self.assertRaisesRegex(RuntimeError, "cannot register inside"):
             with dist._coalescing_manager(device=self.device):
                 win.tensor_register(plain)
         # Ops before registration must fail.
