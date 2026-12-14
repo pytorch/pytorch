@@ -40,7 +40,14 @@ from ..utils import (
     tracked_repr,
     unpack_iterable,
 )
-from .base import Member, Method, readonly_setter, ValueMutationNew, VariableTracker
+from .base import (
+    call_with_constant_args,
+    Member,
+    Method,
+    readonly_setter,
+    ValueMutationNew,
+    VariableTracker,
+)
 from .constant import ConstantVariable
 from .dicts import DictViewSetSlots
 from .hashable import HashableTracker, is_hashable
@@ -237,13 +244,7 @@ class BaseSetVariable(VariableTracker):
         args: list[VariableTracker],
         kwargs: dict[str, VariableTracker],
     ) -> VariableTracker:
-        try:
-            res = fn(
-                *[x.as_python_constant() for x in [self, *args]],
-                **{k: v.as_python_constant() for k, v in kwargs.items()},
-            )
-        except Exception as exc:
-            raise_observed_exception(type(exc), tx, args=list(exc.args))
+        res = call_with_constant_args(tx, fn, [self, *args], kwargs)
         return VariableTracker.build(tx, res)
 
     def _iter_operand_keys(
@@ -341,7 +342,7 @@ class BaseSetVariable(VariableTracker):
         # is no C fast path to mirror.
         if (
             not any(isinstance(a, (BaseSetVariable, ConstDictVariable)) for a in args)
-            and check_constant_args(args, kwargs)
+            and check_constant_args([self, *args], kwargs)
             and self.python_type() in (set, frozenset)
         ):
             py_type = self.python_type()

@@ -22,6 +22,7 @@ from .. import graph_break_hints, variables
 from ..exc import raise_observed_exception, unimplemented
 from ..utils import common_constant_types, np, unpack_iterable
 from .base import (
+    call_with_constant_args,
     GetSet,
     Member,
     Method,
@@ -49,14 +50,7 @@ def _constant_method(
     ) -> VariableTracker | None:
         if not all(a.is_python_constant() for a in (*args, *kwargs.values())):
             return None
-        try:
-            res = descriptor(
-                self.value,
-                *[a.as_python_constant() for a in args],
-                **{k: v.as_python_constant() for k, v in kwargs.items()},
-            )
-        except Exception as e:
-            raise_observed_exception(type(e), tx, args=list(e.args))
+        res = call_with_constant_args(tx, descriptor, [self, *args], kwargs)
         # str.split and friends return a fresh list the caller may mutate.
         mutation_type = ValueMutationNew() if isinstance(res, list) else None
         return ConstantVariable.create(res, mutation_type=mutation_type)
@@ -122,11 +116,7 @@ class ConstantVariable(VariableTracker):
     def _fold(
         tx: InstructionTranslatorBase, slot: Any, *args: VariableTracker
     ) -> VariableTracker:
-        try:
-            res = slot(*(a.as_python_constant() for a in args))
-        except Exception as e:
-            raise_observed_exception(type(e), tx, args=list(e.args))
-        return ConstantVariable.create(res)
+        return ConstantVariable.create(call_with_constant_args(tx, slot, args))
 
     @staticmethod
     def _unary_slot(slot: Any) -> SlotImpl:

@@ -93,6 +93,7 @@ from ..utils import (
 from .base import (
     AsPythonConstantNotImplementedError,
     AttributeMutationNew,
+    call_with_constant_args,
     GetSet,
     getset_load_or_build,
     getset_set,
@@ -4153,13 +4154,8 @@ class PolyfilledFunctionVariable(VariableTracker):
         if self.can_constant_fold_through() and check_unspec_or_constant_args(
             args, kwargs
         ):
-            const_args = [x.as_python_constant() for x in args]
-            const_kwargs = {k: v.as_python_constant() for k, v in kwargs.items()}
-            try:
-                # use the original function which is faster than the polyfill
-                result = self.fn(*const_args, **const_kwargs)
-            except Exception as e:
-                raise_observed_exception(type(e), tx, args=list(e.args))
+            # use the original function which is faster than the polyfill
+            result = call_with_constant_args(tx, self.fn, args, kwargs)
             return VariableTracker.build(tx, result)
 
         # Special case for sum on tuple/list of ints

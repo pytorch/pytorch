@@ -76,6 +76,7 @@ from ..utils import (
 from .base import (
     AsPythonConstantNotImplementedError,
     AttributeMutationExisting,
+    call_with_constant_args,
     GetSet,
     getset_build,
     load_pending_mutation,
@@ -2216,13 +2217,8 @@ class StringFormatVariable(VariableTracker):
             x.is_python_constant()
             for x in itertools.chain(sym_args, sym_kwargs.values())
         ):
-            try:
-                result = format_string.format(
-                    *[v.as_python_constant() for v in sym_args],
-                    **{k: v.as_python_constant() for k, v in sym_kwargs.items()},
-                )
-            except (ValueError, TypeError, IndexError, KeyError, AttributeError) as e:
-                raise_observed_exception(type(e), tx, args=list(e.args))
+            fmt = format_string.format
+            result = call_with_constant_args(tx, fmt, sym_args, sym_kwargs)
             return variables.ConstantVariable.create(result)
         return cls(format_string, list(sym_args), dict(sym_kwargs))
 
@@ -2532,12 +2528,10 @@ class ConstantLikeVariable(VariableTracker):
                     VariableTracker.build(tx, fn), [self, *args], kwargs
                 )
 
-        # pyrefly: ignore [implicit-any]
-        cargs, ckwargs = [], {}
+        method = getattr(self.value, name)
         try:
             # we only support constant propagation for methods
-            cargs = [x.as_python_constant() for x in args]
-            ckwargs = {k: v.as_python_constant() for k, v in kwargs.items()}
+            result = call_with_constant_args(tx, method, args, kwargs)
         except NotImplementedError:
             unimplemented(
                 gb_type="constant-like method call with non-constant args",
@@ -2546,16 +2540,6 @@ class ConstantLikeVariable(VariableTracker):
                 hints=[
                     "Ensure that the args to the method call are constant (int, str, etc.).",
                 ],
-            )
-
-        fn = getattr(self.value, name)
-        try:
-            result = fn(*cargs, **ckwargs)
-        except (TypeError, ValueError) as e:
-            raise_observed_exception(
-                type(e),
-                tx,
-                args=list(e.args),
             )
 
         if variables.ConstantVariable.is_literal(result) or isinstance(
