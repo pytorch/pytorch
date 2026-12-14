@@ -126,8 +126,10 @@ torch._inductor.config.{"cpp" if device == "cpu" else "triton"}.inject_relu_bug_
         if not isolate:
             if len(args) < 2:
                 raise AssertionError(f"expected at least 2 args, got {args}")
-            if args[0] != "python3":
-                raise AssertionError(f"expected args[0] to be 'python3', got {args}")
+            if args[0] != sys.executable:
+                raise AssertionError(
+                    f"expected args[0] to be sys.executable, got {args}"
+                )
             if args[1] == "-c":
                 if len(args) != 3:
                     raise AssertionError(
@@ -205,7 +207,7 @@ torch._inductor.config.{"cpp" if device == "cpu" else "triton"}.inject_relu_bug_
         self, code: str, *, isolate: bool
     ) -> tuple[subprocess.CompletedProcess[bytes], str | Any]:
         proc = self._maybe_subprocess_run(
-            ["python3", "-c", code], isolate=isolate, cwd=self.DEBUG_DIR
+            [sys.executable, "-c", code], isolate=isolate, cwd=self.DEBUG_DIR
         )
 
         print("test stdout:", _decode_subprocess_output(proc.stdout))
@@ -232,7 +234,7 @@ torch._inductor.config.{"cpp" if device == "cpu" else "triton"}.inject_relu_bug_
 
         self.assertTrue(os.path.exists(launch_file))
 
-        args = ["python3", launch_file, "minify", *minifier_args]
+        args = [sys.executable, launch_file, "minify", *minifier_args]
         if not isolate and repro_after != "aot_inductor":
             # AOTI minifier doesn't have --no-isolate flag.
             # Everything in AOTI minifier is in no-isolate mode.
@@ -258,7 +260,7 @@ torch._inductor.config.{"cpp" if device == "cpu" else "triton"}.inject_relu_bug_
         self.assertTrue(os.path.exists(repro_file))
 
         repro_proc = self._maybe_subprocess_run(
-            ["python3", repro_file], isolate=isolate, cwd=repro_dir
+            [sys.executable, repro_file], isolate=isolate, cwd=repro_dir
         )
         print("repro stdout:", _decode_subprocess_output(repro_proc.stdout))
         print("repro stderr:", _decode_subprocess_output(repro_proc.stderr))
