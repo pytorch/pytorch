@@ -183,92 +183,6 @@ static PyObject* MPSModule_profilerStopTrace(
   END_HANDLE_TH_ERRORS
 }
 
-static PyObject* MPSModule_acquireEvent(PyObject* /*_unused*/, PyObject* args) {
-  HANDLE_TH_ERRORS
-  const bool enable_timing = THPUtils_unpackBool(args);
-  return THPUtils_packUInt32(
-      at::detail::getMPSHooks().acquireEvent(enable_timing));
-  END_HANDLE_TH_ERRORS
-}
-
-static PyObject* MPSModule_releaseEvent(PyObject* /*_unused*/, PyObject* args) {
-  HANDLE_TH_ERRORS
-  const uint32_t event_id = THPUtils_unpackUInt32(args);
-  at::detail::getMPSHooks().releaseEvent(event_id);
-  Py_RETURN_NONE;
-  END_HANDLE_TH_ERRORS
-}
-
-static PyObject* MPSModule_recordEvent(PyObject* /*_unused*/, PyObject* args) {
-  HANDLE_TH_ERRORS
-  PyObject* event_id_o = nullptr;
-  PyObject* stream_id_o = nullptr;
-  if (!PyArg_ParseTuple(args, "OO", &event_id_o, &stream_id_o)) {
-    return nullptr;
-  }
-  const uint32_t event_id = THPUtils_unpackUInt32(event_id_o);
-  const int64_t stream_id = THPUtils_unpackLong(stream_id_o);
-  at::detail::getMPSHooks().recordEvent(event_id, stream_id);
-  Py_RETURN_NONE;
-  END_HANDLE_TH_ERRORS
-}
-
-static PyObject* MPSModule_waitForEvent(PyObject* /*_unused*/, PyObject* args) {
-  HANDLE_TH_ERRORS
-  PyObject* event_id_o = nullptr;
-  PyObject* stream_id_o = nullptr;
-  if (!PyArg_ParseTuple(args, "OO", &event_id_o, &stream_id_o)) {
-    return nullptr;
-  }
-  const uint32_t event_id = THPUtils_unpackUInt32(event_id_o);
-  const int64_t stream_id = THPUtils_unpackLong(stream_id_o);
-  at::detail::getMPSHooks().waitForEvent(event_id, stream_id);
-  Py_RETURN_NONE;
-  END_HANDLE_TH_ERRORS
-}
-
-static PyObject* MPSModule_synchronizeEvent(
-    PyObject* /*_unused*/,
-    PyObject* args) {
-  HANDLE_TH_ERRORS
-  const uint32_t event_id = THPUtils_unpackUInt32(args);
-  {
-    // See MPSModule_deviceSynchronize.
-    pybind11::gil_scoped_release no_gil;
-    at::detail::getMPSHooks().synchronizeEvent(event_id);
-  }
-  Py_RETURN_NONE;
-  END_HANDLE_TH_ERRORS
-}
-
-static PyObject* MPSModule_queryEvent(PyObject* /*_unused*/, PyObject* args) {
-  HANDLE_TH_ERRORS
-  const uint32_t event_id = THPUtils_unpackUInt32(args);
-
-  if (at::detail::getMPSHooks().queryEvent(event_id)) {
-    Py_RETURN_TRUE;
-  } else {
-    Py_RETURN_FALSE;
-  }
-  END_HANDLE_TH_ERRORS
-}
-
-static PyObject* MPSModule_elapsedTimeOfEvents(
-    PyObject* /*_unused*/,
-    PyObject* args) {
-  HANDLE_TH_ERRORS
-  PyObject* start_event_o = nullptr;
-  PyObject* end_event_o = nullptr;
-  if (!PyArg_ParseTuple(args, "OO", &start_event_o, &end_event_o)) {
-    return nullptr;
-  }
-  const uint32_t start_event_id = THPUtils_unpackUInt32(start_event_o);
-  const uint32_t end_event_id = THPUtils_unpackUInt32(end_event_o);
-  return PyFloat_FromDouble(at::detail::getMPSHooks().elapsedTimeOfEvents(
-      start_event_id, end_event_id));
-  END_HANDLE_TH_ERRORS
-}
-
 #ifdef USE_MPS
 static PyObject* MPSModule_setStream_wrap(
     PyObject* self,
@@ -364,16 +278,6 @@ static struct PyMethodDef _MPSModule_methods[] = {
     {"_mps_profilerStopTrace",
      MPSModule_profilerStopTrace,
      METH_NOARGS,
-     nullptr},
-    {"_mps_acquireEvent", MPSModule_acquireEvent, METH_O, nullptr},
-    {"_mps_releaseEvent", MPSModule_releaseEvent, METH_O, nullptr},
-    {"_mps_recordEvent", MPSModule_recordEvent, METH_VARARGS, nullptr},
-    {"_mps_waitForEvent", MPSModule_waitForEvent, METH_VARARGS, nullptr},
-    {"_mps_synchronizeEvent", MPSModule_synchronizeEvent, METH_O, nullptr},
-    {"_mps_queryEvent", MPSModule_queryEvent, METH_O, nullptr},
-    {"_mps_elapsedTimeOfEvents",
-     MPSModule_elapsedTimeOfEvents,
-     METH_VARARGS,
      nullptr},
 #ifdef USE_MPS
     {"_mps_setStream",
