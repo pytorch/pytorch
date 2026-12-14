@@ -371,38 +371,6 @@ class TestCuspyNodeTimerCUDA(TestCase):
         # The reported node ids are the capture graph's, not an exec graph's.
         self.assertTrue(set(nodes.tolist()) <= capture_ids | {0})
 
-    # Constructor validation only, so libcupti's version does not matter -- but importing
-    # the observer still needs the bindings and the generated _cupti_stubs.
-    @unittest.skipIf(not TEST_CUPTI, "requires cupti bindings + generated _cupti_stubs")
-    def test_source_key_space_rejects_kinds_without_a_source_id(self):
-        from cupti.cupti import ActivityKind  # pyrefly: ignore[missing-import]
-
-        from torch.profiler._cuspy.observers.node_timer import NodeTimerObserver
-
-        with (
-            _without_source_node_id(int(ActivityKind.MEMCPY2)),
-            self.assertRaisesRegex(ValueError, "key_space='source'"),
-        ):
-            NodeTimerObserver(kinds=(ActivityKind.MEMCPY2,), key_space="source")
-
-    @unittest.skipIf(not TEST_CUPTI, "requires cupti bindings + generated _cupti_stubs")
-    def test_source_key_space_accepts_memcpy2_with_source_node_ids(self):
-        from cupti.cupti import ActivityKind  # pyrefly: ignore[missing-import]
-
-        from torch.profiler._cuspy.observers.base import CuspyObserver
-        from torch.profiler._cuspy.observers.node_timer import NodeTimerObserver
-        from torch.profiler._cuspy.records import SOURCE_GRAPH_NODE_FIELD
-
-        # Model a catalog with source IDs for MEMCPY2 and its implicit MEMCPY.
-        source_fields = {int(ActivityKind.MEMCPY): 100, int(ActivityKind.MEMCPY2): 101}
-        with (
-            patch.dict(SOURCE_GRAPH_NODE_FIELD, source_fields, clear=True),
-            patch.object(CuspyObserver, "__init__", return_value=None),
-        ):
-            obs = NodeTimerObserver(kinds=(ActivityKind.MEMCPY2,), key_space="source")
-
-        self.assertEqual(obs._node_fields, source_fields)
-
     @unittest.skipIf(not TEST_CUPTI_V13_5, "requires CUDA >= 13.5 + libcupti >= 13.5")
     @unittest.skipIf(torch.cuda.device_count() < 2, "requires >= 2 GPUs")
     def test_node_timer_collects_memcpy2_spans(self):
@@ -530,6 +498,49 @@ class TestCuspyNodeTimerCUDA(TestCase):
             self.assertIsNone(g._remapped_exec_id)
         self.assertGreater(len(first.get("p2pregion", [])), 0)
         self.assertGreater(len(second.get("p2pregion", [])), 0)
+
+
+@unittest.skipIf(not TEST_CUPTI, "requires cupti bindings + generated _cupti_stubs")
+class TestNodeTimerConstructionCUDA(TestCase):
+    hw_classification = HardwareClassification.CUDA
+
+    def test_source_key_space_rejects_kinds_without_a_source_id(self):
+        from cupti.cupti import ActivityKind  # pyrefly: ignore[missing-import]
+
+        from torch.profiler._cuspy.observers.node_timer import NodeTimerObserver
+
+        with (
+            _without_source_node_id(int(ActivityKind.MEMCPY2)),
+            self.assertRaisesRegex(ValueError, "key_space='source'"),
+        ):
+            NodeTimerObserver(kinds=(ActivityKind.MEMCPY2,), key_space="source")
+
+    def test_source_key_space_accepts_memcpy2_with_source_node_ids(self):
+        from cupti.cupti import ActivityKind  # pyrefly: ignore[missing-import]
+
+        from torch.profiler._cuspy.observers.base import CuspyObserver
+        from torch.profiler._cuspy.observers.node_timer import NodeTimerObserver
+        from torch.profiler._cuspy.records import (
+            GRAPH_NODE_FIELD,
+            SOURCE_GRAPH_NODE_FIELD,
+        )
+
+        # Model a catalog with source IDs for MEMCPY2 and its implicit MEMCPY.
+        source_fields = {int(ActivityKind.MEMCPY): 100, int(ActivityKind.MEMCPY2): 101}
+        with (
+            patch.dict(SOURCE_GRAPH_NODE_FIELD, source_fields, clear=True),
+            patch.object(
+                CuspyObserver, "__init__", autospec=True, return_value=None
+            ) as init,
+        ):
+            obs = NodeTimerObserver(kinds=(ActivityKind.MEMCPY2,), key_space="source")
+
+        self.assertEqual(obs._node_fields, source_fields)
+        init.assert_called_once()
+        fields = init.call_args.args[1]
+        for kind, source_field in source_fields.items():
+            self.assertIn(source_field, fields[kind])
+            self.assertNotIn(GRAPH_NODE_FIELD[kind], fields[kind])
 
 
 @unittest.skipIf(not TEST_CUPTI, "requires cupti bindings + generated _cupti_stubs")

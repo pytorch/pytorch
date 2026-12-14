@@ -30,9 +30,10 @@ from torch.fx.experimental.proxy_tensor import make_fx
 from torch.nn.attention import sdpa_kernel, SDPBackend
 from torch.testing import FileCheck
 from torch.testing._internal.common_cuda import (
+    PLATFORM_SUPPORTS_BF16,
     PLATFORM_SUPPORTS_FLASH_ATTENTION,
+    PLATFORM_SUPPORTS_INDUCTOR_BF16_ATOMIC_ADD,
     PLATFORM_SUPPORTS_MEM_EFF_ATTENTION,
-    SM80OrLater,
     SM90OrLater,
     TEST_MULTIGPU,
     tf32_on_and_off,
@@ -2147,8 +2148,7 @@ class CudaReproTests(TestCase):
         emulate_precision_casts_on_saved_tensors=True,
     )
     # With TF32 convs on CUDA, the compiled and eager input grads differ
-    # by ~1e-3 on some GPUs (an A100 MIG slice), far outside the 1e-5
-    # tolerances used for CUDA in this fp32 numerics check.
+    # by ~1e-3 on some GPUs, outside the tolerances for this fp32 check.
     @with_tf32_off
     def test_conv_bias_no_extra_cast_for_fp32(self):
         # fp32 conv output is not low precision: no cast, unchanged numerics.
@@ -2184,6 +2184,10 @@ class CudaReproTests(TestCase):
             # the measured maxima to allow for variation across XPU devices.
             out_tol = {"atol": 4e-4, "rtol": 1e-5}
             grad_tol = {"atol": 2e-4, "rtol": 1e-5}
+        elif device_type == "cuda" and not TEST_WITH_ROCM:
+            # FP32 cuDNN Winograd backward-data can amplify small differences
+            # in the gradients from eager and compiled log_softmax.
+            grad_tol = {"atol": 5e-5, "rtol": 1e-5}
         self.assertEqual(f1_out, eager_out, **out_tol)
         self.assertEqual(f1_grad, eager_grad, **grad_tol)
 
@@ -3217,8 +3221,12 @@ def triton_poi_fused_add_reflection_pad2d_0(in_ptr0, in_ptr1, out_ptr0, xnumel, 
     tl.store(out_ptr0 + (x3), tmp2, xmask)""",
         )
 
-    @skipCUDAIf(not SM80OrLater, "uses bfloat16 which requires SM >= 80")
-    @skipCUDAIf(not SM90OrLater, "needs at least 6 GiB of GPU memory headroom")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_BF16, "uses bfloat16 which requires SM >= 80")
+    # ROCm ran this test before SM90OrLater became NVIDIA-only; keep it running.
+    @skipCUDAIf(
+        not SM90OrLater and not TEST_WITH_ROCM,
+        "needs at least 6 GiB of GPU memory headroom",
+    )
     def test_chunked_unrolled_slice_gather_int32_overflow(self):
         # Regression for an int32-indexing miscompile when an unrolled chunked
         # loop containing a per-chunk F.linear and a gather gets fused into one
@@ -3301,7 +3309,8 @@ def triton_poi_fused_add_reflection_pad2d_0(in_ptr0, in_ptr1, out_ptr0, xnumel, 
             torch.testing.assert_allclose(foo(inp), foo_c(inp))
 
     @skipCUDAIf(
-        not SM90OrLater, "uses bfloat16 atomic add instrs which requires SM >= 90"
+        not PLATFORM_SUPPORTS_INDUCTOR_BF16_ATOMIC_ADD,
+        "uses bfloat16 atomic add instrs which requires SM >= 90",
     )
     def test_float8_e8m0fnu(self):
         device = device_type

@@ -614,6 +614,7 @@ def _get_annotatable_types() -> set[Any]:
 # absent, so reading the enum at import time would break `import torch`.
 _NESTED_GRAPH_TYPES: set[Any] | None = None
 
+
 def node_type_has_source_id(node_type: Any) -> bool:
     """Whether all activity kinds a node can emit carry a capture-graph node ID."""
     node_types = _cuda_driver.CUgraphNodeType  # pyrefly: ignore[missing-attribute]

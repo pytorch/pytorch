@@ -194,7 +194,8 @@ class NodeTimerObserver(CuspyObserver):
             raise ValueError(
                 f"NodeTimerObserver: key_space='source' needs a source node id on every "
                 f"selected kind, but the CUPTI field catalog has none for "
-                f"{sorted(sourceless)}. Use key_space='auto'."
+                f"{sorted(sourceless)}. CUPTI introduced source node ids in the 13.4 ABI "
+                "and added them to MEMCPY2 in 13.5.1. Use key_space='auto'."
             )
         self._source_fields: dict[int, int] = (
             {} if sourceless else {k: SOURCE_GRAPH_NODE_FIELD[k] for k in fields}
@@ -210,6 +211,8 @@ class NodeTimerObserver(CuspyObserver):
         }
         for kind, field in self._source_fields.items():
             fields[kind].add(field)
+            if self._source_key_space:
+                fields[kind].remove(_TIMED_FIELDS[kind][2])
         super().__init__(fields, annotations=annotations)
 
     def _on_activities(self, columns: dict[Any, dict[int, Any]]) -> None:
