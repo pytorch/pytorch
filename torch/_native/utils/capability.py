@@ -45,7 +45,7 @@ def device_ok(
     *,
     capabilities: tuple[tuple[int, int], ...] | None = None,
 ) -> bool:
-    """Check CUDA/HIP and allowed majors, optionally restricted to exact capabilities."""
+    r"""Check CUDA against the caller's tested majors and optional exact capabilities."""
     if x.device.type != "cuda" or torch.version.hip is not None:
         return False
     return _arch_ok(x.device.index, tuple(majors), capabilities)

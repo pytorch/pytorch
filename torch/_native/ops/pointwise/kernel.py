@@ -656,7 +656,7 @@ def _build_plan(
     ref, shape = _validate_operands(
         nin, nout, inputs, out_dtypes, out_refs, input_casts, result_dtypes
     )
-    if math.prod(shape) >= 2**31 - 1 or any(
+    if math.prod(shape) > 2**31 - 1 or any(
         not can_use_32bit_indexing(t) for t in (*inputs, *(out_refs or ()))
     ):
         raise ValueError("pointwise plan requires 32-bit counts and element offsets")
@@ -975,7 +975,7 @@ def run(
         if out is not None:
             return tuple(out)
         return tuple(torch.empty(shape, device=ref.device, dtype=d) for d in out_dtypes)
-    if math.prod(shape) >= 2**31 - 1 or any(
+    if math.prod(shape) > 2**31 - 1 or any(
         not can_use_32bit_indexing(t) for t in (*inputs, *(out or ()))
     ):
         outs = (
