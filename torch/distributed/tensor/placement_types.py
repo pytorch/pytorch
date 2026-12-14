@@ -1759,6 +1759,47 @@ class Replicate(torch._C._distributed.Replicate):
         return Replicate._make_replicate_tensor(tensor, mesh, mesh_dim, src_data_rank)
 
 
+# Same-width integer dtype for each float dtype that _to_ordered_int handles.
+_ORDERED_INT_DTYPES = {
+    torch.float16: torch.int16,
+    torch.bfloat16: torch.int16,
+    torch.float32: torch.int32,
+    torch.float64: torch.int64,
+}
+
+
+def _to_ordered_int(tensor: torch.Tensor, reduce_op: str) -> torch.Tensor:
+    """
+    Map floats to integers in the same order, so that an integer all-reduce
+    MAX/MIN computes the float max/min exactly, with NaN mapped above +inf for
+    "max" and below -inf for "min" so that it propagates like in torch.max/min.
+    The backends' float MAX/MIN do not: NCCL ignores NaN, and whether Gloo
+    keeps it depends on which rank holds it.
+    """
+    int_dtype = _ORDERED_INT_DTYPES[tensor.dtype]
+    bits = tensor.view(int_dtype)
+    # Floats are sign-magnitude: flipping the magnitude bits of negative
+    # values makes the integers increase with the floats.
+    mask = torch.iinfo(int_dtype).max
+    ordered = torch.where(bits < 0, bits ^ mask, bits)
+    ordered = torch.where(
+        tensor.isnan(), mask if reduce_op == "max" else ~mask, ordered
+    )
+    # NCCL has no 16-bit integer type
+    return ordered.int() if int_dtype == torch.int16 else ordered
+
+
+def _from_ordered_int(ordered: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
+    """Inverse of _to_ordered_int. NaN comes back as a NaN bit pattern."""
+    if isinstance(ordered, funcol.AsyncCollectiveTensor):
+        # Wait once instead of in each op below
+        ordered = ordered.wait()
+    int_dtype = _ORDERED_INT_DTYPES[dtype]
+    bits = ordered.to(int_dtype)
+    mask = torch.iinfo(int_dtype).max
+    return torch.where(bits < 0, bits ^ mask, bits).view(dtype)
+
+
 class Partial(torch._C._distributed.Partial):
     # reduce_ops that distribute over addition, enabling per-input linearity
     # for bilinear ops like mm: reduce_op(A_i @ B) = reduce_op(A_i) @ B
@@ -1800,6 +1841,13 @@ class Partial(torch._C._distributed.Partial):
     ) -> torch.Tensor:
         # Partial placement contract #1:
         # _reduce_value: reduce the value of the tensor on the mesh dimension
+        if self._reduces_ordered_int(tensor):
+            reduced = funcol.all_reduce(
+                _to_ordered_int(tensor, self.reduce_op),
+                reduceOp=self.reduce_op,
+                group=(mesh, mesh_dim),
+            )
+            return _from_ordered_int(reduced, tensor.dtype)
         return funcol.all_reduce(
             tensor, reduceOp=self.reduce_op, group=(mesh, mesh_dim)
         )
@@ -1814,7 +1862,16 @@ class Partial(torch._C._distributed.Partial):
         # Partial placement contract #2:
         # _reduce_shard_value: reduce_scatter the value of the tensor over the mesh dimension
         shard_spec = cast(Shard, shard_spec)
+        if self._reduces_ordered_int(tensor):
+            reduced = shard_spec._reduce_shard_tensor(
+                _to_ordered_int(tensor, self.reduce_op), mesh, self.reduce_op, mesh_dim
+            )
+            return _from_ordered_int(reduced, tensor.dtype)
         return shard_spec._reduce_shard_tensor(tensor, mesh, self.reduce_op, mesh_dim)
+
+    def _reduces_ordered_int(self, tensor: torch.Tensor) -> bool:
+        # Float max/min reduce as integers to propagate NaN, see _to_ordered_int.
+        return self.reduce_op in ("max", "min") and tensor.dtype in _ORDERED_INT_DTYPES
 
     def _partition_value(
         self, tensor: torch.Tensor, mesh: DeviceMesh, mesh_dim: int
