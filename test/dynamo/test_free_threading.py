@@ -10,9 +10,11 @@ where guard evaluation still drops the GIL in the middle of a cache lookup.
 import contextvars
 import gc
 import sys
+import sysconfig
 import threading
 import time
 import traceback
+import unittest
 from collections.abc import Callable
 from typing import Any
 
@@ -22,6 +24,7 @@ import torch._dynamo.testing
 import torch._inductor.config
 from torch._C._dynamo.eval_frame import (
     _debug_get_cache_entry_list,
+    _eval_frame_shim_installed,
     get_eval_frame_isolate_recompiles_id,
     set_eval_frame,
     set_eval_frame_isolate_recompiles_id,
@@ -277,6 +280,26 @@ class FreeThreadingTests(torch._dynamo.test_case.TestCase):
                     set_eval_frame(set_eval_frame(False))
 
         run_threads(body)
+
+    @unittest.skipIf(
+        not sysconfig.get_config_var("Py_GIL_DISABLED"), "free-threaded builds only"
+    )
+    def test_disable_keeps_eval_frame_shim(self) -> None:
+        # Swapping the interpreter's eval frame function stops the world, so a
+        # disabled region inside a compiled call must leave the shim in place.
+        @torch._dynamo.disable
+        def helper(x: torch.Tensor) -> torch.Tensor:
+            return x + 1
+
+        def fn(x: torch.Tensor) -> torch.Tensor:
+            return helper(x * 2) - 1
+
+        cf = torch.compile(fn, backend="eager")
+        x = torch.randn(4)
+        self.assertEqual(cf(x), fn(x))
+        self.assertTrue(_eval_frame_shim_installed())
+        self.assertEqual(cf(x), fn(x))
+        self.assertTrue(_eval_frame_shim_installed())
 
 
 if __name__ == "__main__":
