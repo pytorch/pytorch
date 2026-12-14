@@ -125,20 +125,16 @@ def make_nvfp4_semantic_cases(
             "all_inf",
             "all_negative_inf",
         ):
-            # Either infinity sign saturates the block scale to 448 and the FP4 value to +/-6.
+            # Either infinity sign invalidates the block, giving a NaN scale and all FP4 +6.
             negative = name in ("mixed_negative_inf", "all_negative_inf")
             value = -float("inf") if negative else float("inf")
-            expected_scales[idx, 0, 0] = 0x7E
             if name in ("all_inf", "all_negative_inf"):
-                # A block filled with the same infinity sign becomes all +6 or all -6.
                 block.fill_(value)
-                codes.fill_(15 if negative else 7)
             else:
-                # The finite ones sharing the infinity's scale round to zero.
                 block.fill_(1.0)
                 block[0] = value
-                codes.fill_(0)
-                codes[0] = 15 if negative else 7
+            expected_scales[idx, 0, 0] = 0x7F
+            codes.fill_(7)
 
         elif name in ("positive_fp4_max", "negative_fp4_max"):
             # FP4's largest magnitudes, +/-6, remain exact with block scale 1.
@@ -331,7 +327,6 @@ def make_nvfp4_outer_scale_cases(
             # One infinity makes the shared outer scale infinite, affecting the finite block too.
             # Block scales become NaN and zero respectively; both blocks quantize to FP4 +6.
             inputs[idx, 0, 0] = float("inf")
-            # The CUDA reference produces a positive NaN from Inf * reciprocal(Inf).
             expected_scales[idx, 0] = torch.tensor([0x7F, 0x00], dtype=torch.uint8)
         elif name == "nan":
             # One NaN makes the outer scale and both block scales NaN; every FP4 value becomes +6.

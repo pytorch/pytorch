@@ -43,7 +43,7 @@ from torch._prims_common.wrappers import (
     _safe_copy_out,
     out_wrapper,
 )
-from torch._refs import _broadcast_shapes, _maybe_broadcast
+from torch._refs import _broadcast_shapes, _check_to_dtype_rounded, _maybe_broadcast
 from torch.fx.experimental import _config as exp_config
 from torch.utils import _pytree as pytree
 from torch.utils._quantize_tensor_validation import (
@@ -201,6 +201,30 @@ def meta_take(self, index):
 @out_wrapper()
 def meta__standard_gamma(self, generator=None):
     return torch.empty_like(self)
+
+
+# The C++ meta kernel uses TensorIterator, which does not support symbolic
+# shapes.
+@register_meta(aten._to_dtype_rounded.default)
+def meta__to_dtype_rounded(self, dtype, round, *, memory_format=None):
+    _check_to_dtype_rounded(self, dtype, round)
+    return torch.empty_like(
+        self, dtype=dtype, memory_format=memory_format or torch.preserve_format
+    )
+
+
+@register_meta(aten._to_dtype_rounded.out)
+def meta__to_dtype_rounded_out(self, dtype, round, *, memory_format=None, out):
+    _check_to_dtype_rounded(self, dtype, round)
+    torch._check(
+        out.dtype == dtype,
+        lambda: f"_to_dtype_rounded: expected out to have dtype {dtype}, but got {out.dtype}",
+    )
+    # Like TensorIterator, give a resized out the stride order of self.
+    if _resize_output_check(out, self.shape):
+        out.resize_(self.shape)
+        out.as_strided_(self.shape, utils.compute_elementwise_output_strides(self))
+    return out
 
 
 @register_meta(
@@ -4077,10 +4101,33 @@ def meta_index_Tensor(self, indices):
     # aten::index is the internal advanced indexing implementation
     # checkIndexTensorTypes and expandTensors
     _check_index_tensor_types(indices)
+    # Check the raw list length, like the C++ META function does before
+    # expandTensors (a dropped 0-dim mask must not shorten the list here).
+    torch._check_index(
+        len(indices) <= self.ndim,
+        lambda: f"too many indices for tensor of dimension {self.ndim}"
+        f" (got {len(indices)})",
+    )
+    # Mirror the C++ META check: expandTensors drops 0-dim bool/byte
+    # masks, so a list whose only defined entries are such masks yields
+    # no index tensors, which the index kernels cannot handle.
+    if any(index is not None for index in indices):
+        torch._check_index(
+            any(
+                index is not None
+                and not (index.ndim == 0 and index.dtype in [torch.uint8, torch.bool])
+                for index in indices
+            ),
+            lambda: "0-dim bool/byte indices are not supported by aten::index",
+        )
     result: list[Tensor | None] = []
     for i, index in enumerate(indices):
         if index is not None:
             if index.dtype in [torch.uint8, torch.bool]:
+                if index.ndim == 0:
+                    # expandTensors drops 0-dim masks; mixed lists keep
+                    # the remaining index tensors.
+                    continue
                 nonzero = index.nonzero()
                 k = len(result)
                 torch._check_index(
@@ -8528,7 +8575,7 @@ def mkldnn_rnn_layer_backward(
 
 
 @register_meta([aten.bucketize.Tensor, aten.bucketize.Tensor_out])
-@out_wrapper()
+@out_wrapper(exact_dtype=True)
 def meta_bucketize(self, boundaries, *, out_int32=False, right=False):
     return torch.empty_like(
         self,
@@ -8538,6 +8585,7 @@ def meta_bucketize(self, boundaries, *, out_int32=False, right=False):
 
 
 @register_meta([aten.bucketize.Scalar, aten.bucketize.Scalar_out])
+@out_wrapper(exact_dtype=True)
 def meta_bucketize_scalar(
     self: NumberType,
     boundaries: Tensor,
@@ -8927,6 +8975,21 @@ def meta_embedding_bag_dense_backward(
         torch._check(maximum_indices is not None)
     index_grad_weight = grad.new_empty((num_weights, grad.size(1)))
     return index_grad_weight
+
+
+@register_meta([aten._ctc_loss_backward.default, aten._ctc_loss_backward.Tensor])
+def meta_ctc_loss_backward(
+    grad,
+    log_probs,
+    targets,
+    input_lengths,
+    target_lengths,
+    neg_log_likelihood,
+    log_alpha,
+    blank,
+    zero_infinity=False,
+):
+    return torch.empty_like(log_probs, memory_format=torch.contiguous_format)
 
 
 @register_meta(aten._embedding_bag_per_sample_weights_backward)
