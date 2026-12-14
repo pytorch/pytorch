@@ -1012,7 +1012,10 @@ class TestRerunCodeSkipCollection(TestCase):
             # Run the file directly, as run_test.py does, so its decorators apply before pytest loads conftest.
             args = [
                 sys.executable, "junit_xml_testdata/rerun_code_skip_suite.py", "--use-pytest",
-                f"--junit-xml-reruns={xml_path}", "-p", "no:cacheprovider", *extra_args,
+                f"--junit-xml-reruns={xml_path}", "-p", "no:cacheprovider",
+                # The report has to include skips. Collection pruning would drop a
+                # static unittest.skip and a class-level skip before they are recorded.
+                "-p", "no:prune_skips_plugin", *extra_args,
             ]
             env = dict(_FIXTURE_CHILD_ENV)
             if rerun:
