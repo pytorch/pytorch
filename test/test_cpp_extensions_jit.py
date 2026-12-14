@@ -1426,7 +1426,7 @@ class TestRocmDlinkArgs(common.TestCase):
             ):
                 torch.utils.cpp_extension.CUDAExtension("x", ["x.cpp"], dlink=True)
 
-    def _rocm_cuda_extension(self, **kwargs):
+    def _rocm_cuda_extension(self, sources=("x.cpp",), **kwargs):
         # CUDAExtension as on Linux ROCm, without needing a ROCm install.
         with (
             mock.patch.object(torch.utils.cpp_extension, "IS_HIP_EXTENSION", True),
@@ -1440,7 +1440,26 @@ class TestRocmDlinkArgs(common.TestCase):
             mock.patch("torch.utils.hipify.hipify_python.hipify", return_value={}),
             mock.patch.dict(os.environ, {"PYTORCH_ROCM_ARCH": "gfx942"}),
         ):
-            return torch.utils.cpp_extension.CUDAExtension("x", ["x.cpp"], **kwargs)
+            return torch.utils.cpp_extension.CUDAExtension("x", list(sources), **kwargs)
+
+    def test_rocm_cuda_extension_keeps_source_order(self):
+        # The link order must not depend on the hash seed (#207065).
+        ext = self._rocm_cuda_extension(sources=["b.cpp", "a.cpp", "b.cpp"])
+        self.assertEqual(ext.sources, ["b.cpp", "a.cpp"])
+
+    def test_rocm_arch_flags_sorted(self):
+        # The arch order goes into build.ninja (#207065).
+        archs = ["gfx1201:xnack-", "gfx1036", "gfx1201"]
+        props = [mock.Mock(gcnArchName=a) for a in archs]
+        with (
+            mock.patch.dict(os.environ, {"PYTORCH_ROCM_ARCH": ""}),
+            mock.patch("torch.cuda.device_count", return_value=len(props)),
+            mock.patch("torch.cuda.get_device_properties", side_effect=props),
+        ):
+            flags = torch.utils.cpp_extension._get_rocm_arch_flags()
+        self.assertEqual(
+            flags, ["--offload-arch=gfx1036", "--offload-arch=gfx1201", "-fno-gpu-rdc"]
+        )
 
     def test_dlink_cuda_extension_args(self):
         nvcc = [
