@@ -846,6 +846,13 @@ std::vector<WorkCompletion> CompletionQueue::poll(int maxEntries) {
     // not -errno, so report errno if set or EIO otherwise.
     fail(context_->name(), "ibv_poll_cq", lastErrno());
   }
+  TORCH_CHECK(
+      n <= count,
+      context_->name(),
+      ": ibv_poll_cq returned ",
+      n,
+      " completions, exceeding buffer capacity ",
+      count);
   std::vector<WorkCompletion> out;
   out.reserve(n);
   for (int i = 0; i < n; i++) {
