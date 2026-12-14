@@ -29,6 +29,7 @@ from torch.testing._internal.common_device_type import (
     instantiate_device_type_tests,
     largeTensorTest,
     onlyAccelerator,
+    skipCUDAIfRocm,
     skipMPS,
     TEST_WITH_ROCM,
 )
@@ -865,6 +866,7 @@ class TestOptimRenewed(TestCase):
 
         optim_inputs = optim_info.optim_inputs_func(device=device, dtype=dtype)
         optim_cls = optim_info.optim_cls
+        is_muon = optim_cls.__name__ == "Muon"
         for optim_input in optim_inputs:
             models, optimizers = [], []
             kwargs = deepcopy(optim_input.kwargs)
@@ -879,21 +881,25 @@ class TestOptimRenewed(TestCase):
 
                 torch.manual_seed(1)
                 model = torch.nn.Sequential(
-                    torch.nn.Linear(2, 3),
+                    torch.nn.Linear(2, 3, bias=not is_muon),
                     torch.nn.Sigmoid(),
-                    torch.nn.Linear(3, 1),
+                    torch.nn.Linear(3, 1, bias=not is_muon),
                     torch.nn.Sigmoid(),
                 )
                 model.to(dtype=dtype, device=device)
 
-                # foreach/fused optimizers should be tested with a
-                # zero_size tensor as its last param.
-                # ref: https://github.com/pytorch/pytorch/issues/100701
-                empty_param = torch.empty(
-                    (), device=device, dtype=dtype, requires_grad=True
-                )
-                empty_param.grad = torch.rand_like(empty_param)
-                params = list(model.parameters()) + [empty_param]
+                if is_muon:
+                    # Muon only accepts 2D parameters
+                    params = list(model.parameters())
+                else:
+                    # foreach/fused optimizers should be tested with a
+                    # zero_size tensor as its last param.
+                    # ref: https://github.com/pytorch/pytorch/issues/100701
+                    empty_param = torch.empty(
+                        (), device=device, dtype=dtype, requires_grad=True
+                    )
+                    empty_param.grad = torch.rand_like(empty_param)
+                    params = list(model.parameters()) + [empty_param]
 
                 optimizer = optim_cls(params, **kwargs)
                 if grad_scale is not None and flag_value:
@@ -1115,7 +1121,11 @@ class TestOptimRenewed(TestCase):
     @largeTensorTest("72GB")
     @serialTest()
     @optims(
-        [optim for optim in optim_db if "foreach" in optim.supported_impls],
+        [
+            optim
+            for optim in optim_db
+            if "foreach" in optim.supported_impls and optim.optim_cls.__name__ != "Muon"
+        ],
         dtypes=[torch.float16],
     )
     def test_foreach_large_tensor(self, device, dtype, optim_info):
@@ -1147,6 +1157,32 @@ class TestOptimRenewed(TestCase):
             ref.grad = torch.ones_like(ref)
             optim_cls([ref], foreach=True, **optim_input.kwargs).step()
             self.assertEqual(params[0][0], ref[0])
+
+    @onlyAccelerator
+    @skipMPS
+    @skipCUDAIfRocm(msg="times out on MI350")
+    @largeTensorTest("72GB")
+    @serialTest()
+    @optims(
+        [optim for optim in optim_db if optim.optim_cls is torch.optim.Muon],
+        dtypes=[torch.bfloat16],
+    )
+    def test_foreach_large_tensor_muon(self, device, dtype, optim_info):
+        # Exercise 2**32 elements without crossing INT32_MAX in either dimension.
+        for optim_input in optim_info.optim_inputs_func(device=device):
+            param = torch.zeros((4, 2**30), device=device, dtype=dtype)
+            param.grad = torch.ones_like(param)
+            optimizer = optim_info.optim_cls(
+                [param], foreach=True, **optim_input.kwargs
+            )
+            optimizer.step()
+
+            # Zero weights make a missing update visible even with weight decay.
+            lo, hi = (x.item() for x in torch.aminmax(param))
+            self.assertTrue(math.isfinite(lo), msg=optim_input.desc)
+            self.assertEqual(lo, hi, msg=optim_input.desc)
+            self.assertLess(hi, 0.0, msg=optim_input.desc)
+            del optimizer, param
 
     @onlyAccelerator
     @skipMPS
@@ -1999,7 +2035,7 @@ class TestOptimRenewed(TestCase):
 
         def _get_model_and_input_tensor(device, dtype, optim_cls):
             if optim_cls.__name__ == "Muon":
-                # Muon only accepts 2D parameter.
+                # Muon only accepts 2D parameters.
                 model = torch.nn.Linear(10, 4, bias=False)
                 input = torch.rand(10, device=device, dtype=dtype)
             else:
@@ -2750,13 +2786,17 @@ class TestOptimRenewed(TestCase):
         [
             o
             for o in optim_db
-            if ("foreach" in o.supported_impls and o.optim_cls.__name__ != "Adafactor")
+            if (
+                "foreach" in o.supported_impls
+                and o.optim_cls.__name__ not in ("Adafactor", "Muon")
+            )
         ],
         dtypes=[torch.float32],
     )
     def test_defaults_changed_to_foreach(self, device, dtype, optim_info):
         # Test that the default implementations for optimizers are changed to foreach
-        # except Adafactor, which defaults to the single tensor impl for memory efficiency.
+        # except Adafactor, which defaults to the single tensor impl for memory efficiency,
+        # and Muon, which defaults to the single tensor impl to give foreach time to bake.
         from torch.optim import Adam, AdamW
 
         optim_cls = optim_info.optim_cls
@@ -3023,8 +3063,9 @@ class TestOptimRenewed(TestCase):
 
     @dtypes(torch.float32, torch.bfloat16)
     @parametrize("nesterov", [False, True])
+    @parametrize("foreach", [False, True])
     def test_muon_orthogonalization_does_not_alias_momentum_buffer(
-        self, device, dtype, nesterov
+        self, device, dtype, nesterov, foreach
     ):
         momentum = 0.9
         param = Parameter(torch.zeros(8, 5, device=device, dtype=dtype))
@@ -3035,6 +3076,7 @@ class TestOptimRenewed(TestCase):
             weight_decay=0,
             momentum=momentum,
             nesterov=nesterov,
+            foreach=foreach,
         )
         expected = torch.zeros_like(param)
         expected.lerp_(param.grad, 1 - momentum)
