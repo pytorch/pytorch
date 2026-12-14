@@ -2829,6 +2829,67 @@ class GraphModule(torch.nn.Module):
         self.assertEqual(outs[2].target, torch.ops.aten.clone.default)  # transitive
         self.assertEqual(outs[2].args, (view,))
 
+    def test_scan_clone_forward_output_saved_for_backward(self):
+        # Focused test for ScanAutogradImpl._optimize_forward_intermediates.
+        # tanh saves its output for backward, so the same node can be both a
+        # forward output and a saved intermediate.  A view of the output can
+        # be saved instead.  The pass must clone both so they do not alias,
+        # and must leave a computed intermediate alone.
+        from torch._higher_order_ops.scan import (
+            ScanAutogradImpl,
+            ScanForwardIntermediatesHandlingPolicy,
+        )
+
+        graph = torch.fx.Graph()
+        ph_init = graph.placeholder("init")
+        ph_init.meta["val"] = torch.empty(4)
+        ph_xs = graph.placeholder("xs")
+        ph_xs.meta["val"] = torch.empty(4)
+        tanh = graph.call_function(torch.ops.aten.tanh.default, args=(ph_xs,))
+        tanh.meta["val"] = torch.empty(4)
+        view = graph.call_function(torch.ops.aten.view.default, args=(tanh, [2, 2]))
+        view.meta["val"] = tanh.meta["val"].view(2, 2)
+        # Non-aliasing computed intermediate.
+        other = graph.call_function(torch.ops.aten.mul.Tensor, args=(ph_xs, 2.0))
+        other.meta["val"] = ph_xs.meta["val"] * 2.0
+        # (carry; saved intermediates): the exact output node, a view of it and
+        # an unrelated intermediate.
+        graph.output((tanh, tanh, view, other))
+        fw_gm = torch.fx.GraphModule(torch.nn.Module(), graph)
+
+        init, xs, additional_inputs = (torch.empty(4),), (torch.empty(4),), ()
+        # Stub instance: only fw_gm, n_fw_outputs, fw_spec and the output
+        # policy lists are read by the pass.
+        impl = ScanAutogradImpl.__new__(ScanAutogradImpl)
+        impl.hop_partitioned_graph = type(
+            "_S", (), {"fw_gm": fw_gm, "n_fw_outputs": 1}
+        )()
+        impl.init = init
+        impl.xs = xs
+        impl.additional_inputs = additional_inputs
+        impl.fw_spec = pytree.tree_flatten((init, xs, additional_inputs))[1]
+        impl.forward_intermediates_handling_policies = []
+        impl.saved_fw_xs = []
+        impl.saved_fw_additional_inputs = []
+
+        impl._optimize_forward_intermediates()
+
+        self.assertEqual(
+            impl.forward_intermediates_handling_policies,
+            [
+                ScanForwardIntermediatesHandlingPolicy.CLONE,
+                ScanForwardIntermediatesHandlingPolicy.CLONE,
+                ScanForwardIntermediatesHandlingPolicy.KEEP,
+            ],
+        )
+        outs = next(iter(fw_gm.graph.find_nodes(op="output"))).args[0]
+        self.assertIs(outs[0], tanh)
+        self.assertEqual(outs[1].target, torch.ops.aten.clone.default)
+        self.assertEqual(outs[1].args, (tanh,))
+        self.assertEqual(outs[2].target, torch.ops.aten.clone.default)
+        self.assertEqual(outs[2].args, (view,))
+        self.assertIs(outs[3], other)
+
     @skipIfTorchDynamo("not a dynamo test")
     @parametrize("layers", [1, 2, 3])
     @torch._dynamo.config.patch(capture_scalar_outputs=True)
@@ -5361,6 +5422,71 @@ class GraphModule(torch.nn.Module):
             "Combine_fn received wrong number of arguments.*",
         ):
             associative_scan(fct_wrong_pytree, inp, 0, combine_mode="generic")
+
+    @parametrize("combine_mode", ["pointwise", "generic"])
+    def test_associative_scan_mismatched_scan_dim(self, combine_mode):
+        def combine_fn(a, b):
+            return (a[0] + b[0], a[1] + b[1])
+
+        x = torch.randn(4, 2)
+        y = torch.randn(3, 2)
+        for xs in ((x, y), (y, x)):
+            with self.assertRaisesRegex(
+                ValueError, "All xs leaves must have the same scan dimension size"
+            ):
+                associative_scan(combine_fn, xs, dim=0, combine_mode=combine_mode)
+
+    @parametrize("combine_mode", ["pointwise", "generic"])
+    def test_associative_scan_negative_dim_mixed_rank(self, combine_mode):
+        def combine_fn(a, b):
+            return (a[0] + b[0], a[1] + b[1])
+
+        x = torch.randn(4)
+        y = torch.randn(4, 2)
+        with self.assertRaisesRegex(
+            ValueError, "All xs leaves must have the same number of dimensions"
+        ):
+            associative_scan(combine_fn, (x, y), dim=-1, combine_mode=combine_mode)
+
+        # Both leaves have size 4 along their own last axis, so the rank rule is
+        # what rejects this, not the scan dimension size.
+        y = torch.randn(3, 4)
+        with self.assertRaisesRegex(
+            ValueError, "All xs leaves must have the same number of dimensions"
+        ):
+            associative_scan(combine_fn, (x, y), dim=-1, combine_mode=combine_mode)
+
+        z = torch.arange(8.0).reshape(2, 4)
+        w = torch.arange(12.0).reshape(3, 4)
+        out = associative_scan(combine_fn, (z, w), dim=-1, combine_mode=combine_mode)
+        self.assertEqual(out, (torch.cumsum(z, -1), torch.cumsum(w, -1)))
+
+    @parametrize("combine_mode", ["pointwise", "generic"])
+    def test_associative_scan_mixed_rank_non_negative_dim(self, combine_mode):
+        def combine_fn(a, b):
+            return (a[0] + b[0], a[1] + b[1])
+
+        x = torch.arange(4.0)
+        y = torch.arange(8.0).reshape(4, 2)
+        out = associative_scan(combine_fn, (x, y), dim=0, combine_mode=combine_mode)
+        self.assertEqual(out[0], torch.cumsum(x, 0))
+        self.assertEqual(out[1], torch.cumsum(y, 0))
+
+    @parametrize("combine_mode", ["pointwise", "generic"])
+    def test_associative_scan_differing_non_scan_dims(self, combine_mode):
+        def combine_fn(a, b):
+            return (a[0] + b[0], a[1] + b[1])
+
+        x = torch.arange(8.0).reshape(4, 2)
+        y = torch.arange(12.0).reshape(4, 3)
+        out = associative_scan(combine_fn, (x, y), dim=0, combine_mode=combine_mode)
+        self.assertEqual(out[0], torch.cumsum(x, 0))
+        self.assertEqual(out[1], torch.cumsum(y, 0))
+
+    @parametrize("xs", [(), [], {}])
+    def test_associative_scan_empty_xs(self, xs):
+        with self.assertRaisesRegex(ValueError, "Expected at least 1 xs leaf"):
+            associative_scan(lambda a, b: a + b, xs, dim=0)
 
     @skipIfTorchDynamo("not a dynamo test")
     def test_associative_scan_in_vmap_unbatched_xs_error(self):
