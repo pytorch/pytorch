@@ -3055,18 +3055,14 @@ class SkipFunctionVariable(VariableTracker):
         # constant-fold them when all args are constants.
         # constant_fold raises the function's own errors (an unknown package,
         # a bad pattern) as observed exceptions.
-        from .builtin import constant_fold
-
-        if self.value in (importlib.util.find_spec, importlib.metadata.version) and all(
-            a.is_python_constant() for a in args
-        ):
-            return constant_fold(cast(Callable[..., Any], self.value), tx, args, {})
-
+        importlib_fns = (importlib.util.find_spec, importlib.metadata.version)
         if (
-            self.value in RE_CONSTANT_FOLD_FNS
+            (self.value in importlib_fns or self.value in RE_CONSTANT_FOLD_FNS)
             and all(a.is_python_constant() for a in args)
             and all(v.is_python_constant() for v in kwargs.values())
         ):
+            from .builtin import constant_fold
+
             return constant_fold(cast(Callable[..., Any], self.value), tx, args, kwargs)
 
         def unimplemented_direct_disable_call(api_name: str) -> Never:
