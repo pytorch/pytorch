@@ -960,6 +960,17 @@ class SymIntIndexTests(torch._dynamo.test_case.TestCase):
         cnts = self._check(fn, [3, 4])
         self.assertEqual(cnts.frame_count, 2)
 
+    def test_insert_sym_index_recompiles(self):
+        def fn(x):
+            values = [x + 1, x + 2]
+            values.insert(x.shape[0] - 3, x)
+            q = collections.deque([x + 1, x + 2])
+            q.insert(x.shape[0] - 3, x * 2)
+            return values[0] * 10 + q[0]
+
+        cnts = self._check(fn, [3, 4])
+        self.assertEqual(cnts.frame_count, 2)
+
     def test_pop_sym_index_out_of_range(self):
         # Caught inside the compiled region: fullgraph rejects an escaping one.
         def fn(x):
