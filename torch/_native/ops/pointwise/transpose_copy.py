@@ -382,6 +382,10 @@ def tiled_kernel(
 ) -> tuple["_LayoutTranspose | _TmaTranspose", tuple[cute.Tensor, cute.Tensor]]:
     pack = 4 // word_size if packed else lanes
     dtype = cutlass.Uint32 if packed else _CUTE_WORD[word_size]
+    if two_d and shape is None:
+        divisor = 4 if packed else 1
+        extent = cute.sym_int64(divisibility=divisor)
+        shape = (1, extent, 1, cute.sym_int64(divisibility=divisor), pack)
     if tma:
         from .transpose_tma import _TmaTranspose
 

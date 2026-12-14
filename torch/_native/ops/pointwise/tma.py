@@ -124,13 +124,21 @@ class ElementwiseTma(_PointwiseOp):
                 operands.append((atom, cute.zipped_divide(tma_tensor, (_BOX, _BOX))))
                 layouts.append(layout)
         batch, rows, cols = outputs[0].shape
-        row_tiles, groups = rows // _BOX, cute.ceil_div(cols, _BOX * _STAGES)
+        batch, rows, cols = cute.size(batch), cute.size(rows), cute.size(cols)
+        group_width = _STAGES
+        if const_expr(
+            getattr(self.fn, "__name__", "") == "_pow"
+            and self.storage is cutlass.BFloat16
+        ):
+            if cute.size(outputs[0]) < 8 * 1024**2:
+                group_width = 1
+        row_tiles, groups = rows // _BOX, cute.ceil_div(cols, _BOX * group_width)
         grid = (
             [row_tiles, groups, batch]
             if self.rows_first
             else [groups, row_tiles, batch]
         )
-        self.kernel(operands, outputs[0], consts, layouts).launch(
+        self.kernel(operands, outputs[0], consts, layouts, group_width).launch(
             grid=grid,
             block=[_THREADS, 1, 1],
             stream=stream,
@@ -138,17 +146,22 @@ class ElementwiseTma(_PointwiseOp):
 
     @cute.kernel
     def kernel(
-        self, inputs: Any, output: cute.Tensor, consts: Any, layouts: Any
+        self,
+        inputs: Any,
+        output: cute.Tensor,
+        consts: Any,
+        layouts: Any,
+        group_width: Any,
     ) -> None:
         tid, _, _ = cute.arch.thread_idx()
         first, second, batch = cute.arch.block_idx()
         group, row = (second, first) if const_expr(self.rows_first) else (first, second)
-        col = group * _STAGES
+        col = group * group_width
         flat_output = cute.make_tensor(
             output.iterator, cute.make_layout(cute.size(output))
         )
         ncols, nrows = output.shape[2] // _BOX, output.shape[1] // _BOX
-        stages = cutlass.min(ncols - col, _STAGES)
+        stages = cutlass.min(ncols - col, group_width)
         smem = SmemAllocator()
         buffers: Any = [
             None
