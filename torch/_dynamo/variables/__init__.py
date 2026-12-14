@@ -76,6 +76,7 @@ from .descriptors import (
     MethodWrapperVariable,
     PropertyVariable,
     StaticMethodVariable,
+    TracedPropertyVariable,
     TupleGetterVariable,
     WrapperDescriptorVariable,
 )

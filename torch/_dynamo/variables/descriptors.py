@@ -33,6 +33,7 @@ from ..utils import is_tensor_base_attr_getter, is_torch_class
 from .base import (
     _compute_slotdefs,
     AsPythonConstantNotImplementedError,
+    AttributeMutationNew,
     GetSet,
     getset_build,
     getset_load_or_build,
@@ -1539,6 +1540,150 @@ class PropertyVariable(VariableTracker):
             tx, self.descriptor.fget, source=fget_source, realize=True
         )
         return fget_vt.call_function(tx, [obj], {})
+
+
+def _create_traced_property(fget, fset, fdel, doc, getter_doc):
+    result = property(fget, fset, fdel, None if getter_doc else "")
+    result.__doc__ = doc
+    return result
+
+
+class TracedPropertyVariable(PropertyVariable):
+    """A new exact property whose accessors retain their traced provenance."""
+
+    def __init__(self, fget, fset, fdel, doc, getter_doc):
+        VariableTracker.__init__(self, mutation_type=AttributeMutationNew())
+        self.fget = fget
+        self.fset = fset
+        self.fdel = fdel
+        self.doc = doc
+        self.getter_doc = getter_doc
+        self.name = None
+
+    @classmethod
+    def from_accessors(cls, tx, fget, fset, fdel, doc):
+        from .object_protocol import generic_getattr
+
+        getter_doc = False
+        if doc.is_constant_none() and not fget.is_constant_none():
+            if fget.python_type() is not types.FunctionType:
+                unimplemented(
+                    gb_type="Property documentation inference from a custom accessor",
+                    context=str(fget),
+                    explanation="Dynamo cannot reconstruct inferred property documentation without repeating this accessor's attribute callbacks.",
+                    hints=[*graph_break_hints.SUPPORTABLE],
+                )
+            doc = generic_getattr(tx, fget, "__doc__", ConstantVariable.create(None))
+            getter_doc = not doc.is_constant_none()
+        return cls(fget, fset, fdel, doc, getter_doc)
+
+    def __repr__(self):
+        return f"TracedPropertyVariable({self.fget})"
+
+    def as_python_constant(self):
+        raise AsPythonConstantNotImplementedError(self)
+
+    def _set_doc(self, tx, value):
+        tx.output.side_effects.check_allowed_side_effect(self)
+        self.doc = value if value is not None else ConstantVariable.create(None)
+
+    def _set_name(self, tx, value):
+        tx.output.side_effects.check_allowed_side_effect(self)
+        self.name = value
+
+    def _get_name(self, tx):
+        from .object_protocol import generic_getattr
+
+        if self.name is not None:
+            return self.name
+        if not self.fget.is_constant_none():
+            return generic_getattr(tx, self.fget, "__name__")
+        raise_attribute_error(tx, "'property' object has no attribute '__name__'")
+
+    tp_members = {
+        "fget": Member(lambda s, _: s.fget, readonly_setter),
+        "fset": Member(lambda s, _: s.fset, readonly_setter),
+        "fdel": Member(lambda s, _: s.fdel, readonly_setter),
+        "__doc__": Member(lambda s, _: s.doc, _set_doc),
+    }
+    tp_getset = {
+        "__isabstractmethod__": PropertyVariable.tp_getset["__isabstractmethod__"],
+    }
+    if sys.version_info >= (3, 13):
+        tp_getset["__name__"] = GetSet(_get_name, _set_name)
+
+    def call_method(self, tx, name, args, kwargs):
+        if name in ("getter", "setter", "deleter") and len(args) == 1 and not kwargs:
+            accessors = [self.fget, self.fset, self.fdel]
+            idx = ("getter", "setter", "deleter").index(name)
+            if not args[0].is_constant_none():
+                accessors[idx] = args[0]
+            doc = ConstantVariable.create(None) if self.getter_doc else self.doc
+            result = self.from_accessors(
+                tx, accessors[0], accessors[1], accessors[2], doc
+            )
+            result.name = self.name
+            return result
+        if name == "__set_name__" and len(args) == 2 and not kwargs:
+            self._set_name(tx, args[1])
+            return ConstantVariable.create(None)
+        return super().call_method(tx, name, args, kwargs)
+
+    def tp_descr_get_impl(self, tx, obj, owner):
+        if obj is None:
+            return self
+        if self.fget.is_constant_none():
+            self._missing_accessor(tx, obj, "getter")
+        return self.fget.call_function(tx, [obj], {})
+
+    def _missing_accessor(self, tx, obj, kind):
+        display_name = self.name
+        if sys.version_info < (3, 13) or display_name is None:
+            display_name = None if self.fget.is_constant_none() else self._get_name(tx)
+        prefix = "property"
+        if display_name is not None:
+            prefix += f" {display_name.as_python_constant()!r}"
+        raise_attribute_error(
+            tx, f"{prefix} of {obj.python_type().__qualname__!r} object has no {kind}"
+        )
+
+    def tp_descr_set_impl(self, tx, obj, value):
+        accessor = self.fset if value is not None else self.fdel
+        if accessor.is_constant_none():
+            kind = "setter" if value is not None else "deleter"
+            self._missing_accessor(tx, obj, kind)
+        accessor.call_function(tx, [obj] if value is None else [obj, value], {})
+        return ConstantVariable.create(None)
+
+    def reconstruct(self, codegen):
+        from .object_protocol import generic_getattr
+
+        if (
+            self.getter_doc
+            and generic_getattr(
+                codegen.tx, self.fget, "__doc__", ConstantVariable.create(None)
+            ).is_constant_none()
+        ):
+            unimplemented(
+                gb_type="Reconstruct property after clearing getter documentation",
+                context=str(self.fget),
+                explanation="Dynamo cannot reconstruct this property's inferred-documentation state after its getter documentation was cleared.",
+                hints=[*graph_break_hints.SUPPORTABLE],
+            )
+        codegen.add_push_null(
+            lambda: codegen.load_import_from(__name__, "_create_traced_property")
+        )
+        for value in (self.fget, self.fset, self.fdel, self.doc):
+            codegen(value)
+        codegen(ConstantVariable.create(self.getter_doc))
+        codegen.extend_output(create_call_function(5, False))
+        if self.name is not None and sys.version_info >= (3, 13):
+            codegen.dup_top()
+            codegen(self.name)
+            from ..bytecode_transformation import create_rot_n
+
+            codegen.extend_output(create_rot_n(2))
+            codegen.store_attr("__name__")
 
 
 class TupleGetterVariable(VariableTracker):
