@@ -186,8 +186,8 @@ Eager functions must return `None` and write CUDA results into tensors allocated
 before the call, like `static_output` above. Replay passes their CUDA tensor
 arguments while alive, else non-owning plain-tensor aliases. So tensors created
 before the capture must keep their storage allocated and their metadata
-unchanged (no `resize_`, `set_`, `t_` or `requires_grad_`) while the graph may be
-replayed, and eager functions must not keep their arguments or rely on
+unchanged (no `resize_`, `set_`, `.data =`, `t_` or `requires_grad_`) while the
+graph may be replayed, and eager functions must not keep their arguments or rely on
 `record_stream` for them. Pytree containers are flattened at capture and rebuilt
 on each replay, so changes to them are lost; other objects are passed as is,
 unchecked. CUDA tensor arguments must be plain strided tensors or

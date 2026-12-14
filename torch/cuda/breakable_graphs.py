@@ -268,8 +268,8 @@ def no_graph(
     allocated before the call. Replay passes each CUDA tensor argument while it
     is alive, else a plain-``Tensor`` alias of its memory that does not own it.
     So tensors created before the capture must keep their storage allocated
-    and their metadata unchanged (no ``resize_``, ``set_``, ``t_`` or
-    ``requires_grad_``) while the graph may be replayed, and the function must
+    and their metadata unchanged (no ``resize_``, ``set_``, ``.data =``, ``t_``
+    or ``requires_grad_``) while the graph may be replayed, and the function must
     not keep its arguments past the call or rely on ``record_stream`` for them.
     ``check_input_liveness`` does not cover these arguments.
     Pytree containers are flattened at capture and rebuilt on each replay, so
@@ -658,15 +658,17 @@ class breakable_graph:
         except torch.AcceleratorError as e:
             if getattr(e, "error_code", None) != _STREAM_CAPTURE_UNJOINED_ERROR:
                 raise
+            # A note keeps the error's type and code, as with torch.cuda.graph.
             msg = (
-                "CUDA graph capture failed: a side stream was not joined back to "
-                "the capture stream before a break or the end of breakable_graph."
+                "A side stream was not joined back to the capture stream before "
+                "a break or the end of breakable_graph."
             )
             if self._debug_log is not None and self._forked_stream_ids:
                 msg += (
                     f" Unjoined side-stream id(s): {sorted(self._forked_stream_ids)}."
                 )
-            raise RuntimeError(msg) from e
+            e.add_note(msg)
+            raise
         finally:
             self._event_to_stream_id.clear()
         # Only successfully captured segments join the sequence.
@@ -781,7 +783,7 @@ class breakable_graph:
         exc_type: type[BaseException] | None,
         exc_val: BaseException | None,
         exc_tb: TracebackType | None,
-    ) -> bool:
+    ) -> None:
         try:
             graph_ctx, g = self._graph_ctx, self._current_graph
             if exc_type is not None or self._failure is not None:
@@ -820,4 +822,3 @@ class breakable_graph:
                 if self._token is not None:
                     _current_breakable_graph_ctx.reset(self._token)
                     self._token = None
-        return False

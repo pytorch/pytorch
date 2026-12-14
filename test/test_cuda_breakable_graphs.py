@@ -110,9 +110,15 @@ class TestBreakableGraphAPI(TestCase):
         ctx._graph_ctx = Mock()
         ctx._graph_ctx.__exit__ = Mock(side_effect=error)
         ctx._current_graph = Mock()
-        expected = "side stream was not joined" if unjoined else "^unrelated failure$"
-        with self.assertRaisesRegex(RuntimeError, expected):
+        with self.assertRaises(torch.AcceleratorError) as cm:
             ctx._end_segment()
+        # Re-raised as is, with an explanation only for unjoined streams.
+        self.assertIs(cm.exception, error)
+        notes = getattr(error, "__notes__", [])
+        if unjoined:
+            self.assertIn("side stream was not joined", notes[0])
+        else:
+            self.assertEqual(notes, [])
         self.assertIsNone(ctx._graph_ctx)
         # A segment whose capture failed is not added to the sequence.
         self.assertEqual(graph._segments, [])
@@ -935,8 +941,8 @@ class TestBreakableCUDAGraph(TestCase):
                     x.add_(2)
                 if not at_exit:
                     force_no_graph()
-        except RuntimeError as e:
-            self.assertIn("side stream was not joined", str(e))
+        except torch.AcceleratorError as e:
+            self.assertIn("side stream was not joined", e.__notes__[0])
             # Even while the traceback keeps the failed segment alive, its
             # liveness tracker is no longer pushed.
             self.assertIsNone(torch.utils._python_dispatch._get_current_dispatch_mode())
@@ -997,8 +1003,8 @@ class TestBreakableCUDAGraph(TestCase):
                     side.wait_stream(torch.cuda.current_stream())
                     with torch.cuda.stream(side):
                         x.add_(2)
-            except RuntimeError as e:
-                print(side.cuda_stream, e)
+            except torch.AcceleratorError as e:
+                print(side.cuda_stream, e.__notes__[0])
             """
         )
         env = {**os.environ, "TORCH_LOGS": "breakable_cuda_graphs"}
