@@ -314,27 +314,10 @@ _MUL_RULES: list[list[Placement]] = [
     [Partial("avg"), Replicate(), Partial("avg")],
 ]
 
-
-# (a + b) / d = a/d + b/d. With IEEE special values this fails for d = 0
-# ((2 + -1) / 0 = inf, but 2/0 + -1/0 = inf - inf = nan); a Replicate tensor
-# divisor's values are not known during propagation, and this is accepted as a
-# known gap (inf vs nan for a zero divisor), so the partial passes through.
 _DIV_RULES: list[list[Placement]] = [
     [Partial("sum"), Partial("sum"), Replicate()],
     [Partial("avg"), Partial("avg"), Replicate()],
 ]
-
-
-def _div_scalar_partial_rules(args_schema: ArgsType) -> list[list[Placement]]:
-    # The scalar divisor is known (and in the cache key) for div.Scalar, so a
-    # zero divisor reduces the partial first instead of giving nan. Only for
-    # the out-of-place op: in-place div_.Scalar cannot change self's placement,
-    # so it keeps the static rules (the same accepted gap as div_.Tensor).
-    divisor = args_schema[1]
-    if isinstance(divisor, (bool, int, float, complex)) and divisor != 0:
-        return _UNARY_LINEAR_RULES
-    return []
-
 
 for op in binary_mul_ops:
     _register_single_dim_pointwise(op, _UNARY_LINEAR_RULES + _MUL_RULES)
@@ -358,15 +341,8 @@ scalar_linear_ops = [
     aten._foreach_mul_.ScalarList,
 ]
 
-# div.Scalar keys the sharding cache on its scalar, so it can drop the partial
-# rules for a zero divisor. div_.Scalar is in-place, so reducing first is not
-# possible and it keeps them, as do the foreach ops, which do not key on their
-# scalars (optimizers pass new ones every step, which would grow the cache).
 for op in scalar_linear_ops:
-    rules: _PartialExtraRules = (
-        _div_scalar_partial_rules if op == aten.div.Scalar else _UNARY_LINEAR_RULES
-    )
-    _register_single_dim_pointwise(op, rules, static_argnum=1)
+    _register_single_dim_pointwise(op, _UNARY_LINEAR_RULES, static_argnum=1)
 
 
 # Non-decreasing unary ops: f(max(a,b)) = max(f(a),f(b)).
@@ -554,10 +530,10 @@ for op in neg_ops:
 
 
 # xlog1py(x, y) = x * log1p(y) (and 0 where x == 0) is linear in x for a fixed
-# y with a finite log1p(y): (a+b)*log1p(y) = a*log1p(y) + b*log1p(y). Like div,
-# a Replicate tensor y passes the partial through; y = -1 (log1p = -inf),
-# y < -1 or y = +inf (log1p = nan / inf) can turn mixed-sign terms into nan, a
-# known gap.
+# y with a finite log1p(y): (a+b)*log1p(y) = a*log1p(y) + b*log1p(y). A
+# Replicate tensor y passes the partial through, since its values are not known
+# during propagation; y = -1 (log1p = -inf), y < -1 or y = +inf (log1p = nan /
+# inf) can then turn mixed-sign terms into nan, a known gap.
 _XLOG1PY_RULES: list[list[Placement]] = [
     [Partial("sum"), Partial("sum"), Replicate()],
     [Partial("avg"), Partial("avg"), Replicate()],
