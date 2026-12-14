@@ -1227,7 +1227,15 @@ Tensor logcumsumexp_jvp(
     return pos - neg;
   } else {
     // Centered on the forward result so prefixes do not depend on a global max.
-    auto log_t = self_t.log();
+    // Zero tangents use a finite filler (like the real path) because log(0) =
+    // -inf would give NaN in logcumsumexp_backward under reverse-over-forward.
+    auto scalar_min = AT_DISPATCH_COMPLEX_TYPES(
+        at::typeMetaToScalarType(self_t.dtype()), "logcumsumexp_jvp", []() {
+          return c10::Scalar(
+              std::numeric_limits<typename scalar_t::value_type>::lowest());
+        });
+    auto t_min = at::scalar_tensor(scalar_min, self_t.options());
+    auto log_t = at::where(self_t == 0, t_min, self_t.log());
     return (at::logcumsumexp(self_p + log_t, dim) - center).exp();
   }
 }

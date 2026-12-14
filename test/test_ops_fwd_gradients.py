@@ -208,6 +208,20 @@ class TestFwdGradients(TestGradients):
         expected = torch.tensor([0.0, 0.0, 1.0, 1.0], dtype=dtype, device=device)
         self.assertEqual(j, expected)
 
+    def test_logcumsumexp_jvp_zero_tangent_prefix_backward(self, device):
+        # Reverse-over-forward with a leading zero tangent must not give NaN
+        # primal gradients; complex must match the real path.
+        def grad_wrt_primal(dtype):
+            x = torch.tensor([0.3, -0.2, 0.5], dtype=dtype, device=device)
+            x.requires_grad_()
+            v = torch.tensor([0.0, 1.0, 0.0], dtype=dtype, device=device)
+            _, j = torch.func.jvp(lambda y: y.logcumsumexp(0), (x,), (v,))
+            j.real.sum().backward()
+            return x.grad
+
+        expected = grad_wrt_primal(torch.float64).to(torch.complex128)
+        self.assertEqual(grad_wrt_primal(torch.complex128), expected)
+
 
 instantiate_device_type_tests(TestFwdGradients, globals(), allow_xpu=True)
 
