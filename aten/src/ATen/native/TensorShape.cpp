@@ -1896,7 +1896,7 @@ Tensor repeat(const Tensor& self, IntArrayRef repeats) {
     }
 
     int64_t dim_size;
-    TORCH_CHECK_VALUE(
+    TORCH_CHECK(
         !c10::mul_overflows(padded_size[idx], repeats[idx], &dim_size),
         "repeat: repeats[",
         idx,
@@ -1911,7 +1911,7 @@ Tensor repeat(const Tensor& self, IntArrayRef repeats) {
   if (!has_negative_repeat) {
     uint64_t numel;
     bool overflowed = c10::safe_multiplies_u64(target_size, &numel);
-    TORCH_CHECK_VALUE(
+    TORCH_CHECK(
         !overflowed &&
             numel <= static_cast<uint64_t>(std::numeric_limits<int64_t>::max()),
         "repeat: the resulting output tensor (",

@@ -872,12 +872,12 @@ class TestShapeOps(TestCase):
         ):
             x.repeat(2**62, -1)
 
-    @expectedFailureMPS
+    @expectedFailureMPS  # overflow check has not been implemented for MPS
     def test_repeat_overflow_dims(self, device):
         x = torch.ones(4, device=device)
-        with self.assertRaisesRegex(ValueError, "overflows for input size"):
+        with self.assertRaisesRegex(RuntimeError, "overflows for input size"):
             x.repeat(2**62)
-        with self.assertRaisesRegex(ValueError, "has too many elements"):
+        with self.assertRaisesRegex(RuntimeError, "has too many elements"):
             torch.ones(1, device=device).repeat(2**32, 2**32)
 
         # original issue #106124 reported code snippet
@@ -902,7 +902,7 @@ class TestShapeOps(TestCase):
             56,
             67,
         ]
-        with self.assertRaisesRegex(ValueError, "has too many elements"):
+        with self.assertRaisesRegex(RuntimeError, "has too many elements"):
             torch.tensor(erb_indices, device=device).reciprocal().repeat(erb_indices)
 
 
