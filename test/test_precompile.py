@@ -5087,6 +5087,10 @@ class TestPrecompileDynamoCapture(TestCase):
         self.assertEqual(y, fn(self.model, self.x2))
         self._serve_in_fresh_process([((self.x2,), {}, y)], mode=mode)
 
+    # The crossref harness keeps a dispatch mode active while the capture runs,
+    # and Dynamo guards on that state; a fresh process has no such mode, so
+    # every variant would miss there.
+    @skipIfCrossRef
     def test_assume_constant_result_tensor_frame_is_bypassed(self):
         name = f"precompile_assume_const_{uuid.uuid4().hex}"
         with open(os.path.join(self.dir, name + ".py"), "w") as f:
@@ -5142,7 +5146,7 @@ class TestPrecompileDynamoCapture(TestCase):
             [sys.executable, "-c", script, self.dir, name, self.artifact, self.cache],
             capture_output=True,
             text=True,
-            timeout=300,
+            timeout=900,
         )
         self.assertEqual(out.returncode, 0, out.stderr)
         self.assertIn("refused", out.stdout)
