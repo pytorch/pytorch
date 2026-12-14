@@ -763,9 +763,14 @@ else:
             """
             import hashlib
 
-            return hashlib.blake2b(
-                repr(self._hash_key()).encode(), digest_size=16
-            ).hexdigest()
+            key = self._hash_key()
+            if not torch.compiler.config.compile_on_one_rank and hasattr(
+                self, "_coordinate_on_dim"
+            ):
+                # Without compile_on_one_rank, AOTAutograd bakes this rank's
+                # coordinate into the graph (DeviceMesh._sym_get_coordinate).
+                key = (*key, self._coordinate_on_dim)
+            return hashlib.blake2b(repr(key).encode(), digest_size=16).hexdigest()
 
         def __getitem__(self, mesh_dim_names: str | tuple[str, ...]) -> "DeviceMesh":
             """
