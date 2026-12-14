@@ -166,8 +166,9 @@ public:
   bool checkPoolLiveAllocations(
       c10::DeviceIndex device,
       MempoolId_t mempool_id,
-      const std::unordered_set<void*>& expected_live_allocations) override {
-    return allocator_->checkPoolLiveAllocations(device, mempool_id, expected_live_allocations);
+      const std::unordered_set<void*>& expected_live_allocations,
+      bool include_in_flight) override {
+    return allocator_->checkPoolLiveAllocations(device, mempool_id, expected_live_allocations, include_in_flight);
   }
 
   HIPCachingAllocator::ShareableHandle shareIpcHandle(void* ptr) override {

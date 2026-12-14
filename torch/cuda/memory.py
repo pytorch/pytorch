@@ -1931,13 +1931,11 @@ class use_mem_pool(contextlib.ContextDecorator):
             the current device, given by :func:`~torch.cuda.current_device`,
             if :attr:`device` is ``None`` (default). Must be ``None`` for a
             HostMemPool.
-        no_grow (bool, optional): if ``True``, the pool doesn't grow: an
-            allocation that finds no free block in the pool goes where it would
-            without this context, to the pool of the enclosing ``use_mem_pool``
-            context if there is one, else to the default pool. Not supported
-            inside a :class:`~torch.cuda.CUDAGraph` capture, where allocating
-            on the capturing stream raises an error, nor for a HostMemPool or a
-            pool with a custom allocator. Default: ``False``.
+        no_grow (bool, optional): if ``True``, an allocation that finds no
+            free block in the pool falls back to the enclosing allocation
+            scope. Not supported during :class:`~torch.cuda.CUDAGraph` capture,
+            for a HostMemPool, or for a pool with a custom allocator.
+            Default: ``False``.
 
     .. note::
         This context manager makes only current thread's allocations route to
