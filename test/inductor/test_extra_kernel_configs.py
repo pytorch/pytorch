@@ -81,6 +81,14 @@ class TestKernelConfigRules(TestCase):
         )
         self.assertEqual(rule.hint, TileHint.SQUARE)
 
+        rocm_config = {"block": {"x": 1024}, "num_warps": 4, "waves_per_eu": 2}
+        (rule,) = kernel_config_rules(
+            rules({"kind": "POINTWISE", "configs": [rocm_config]})
+        )
+        self.assertEqual(
+            rule.configs, (KernelConfig({"x": 1024}, num_warps=4, waves_per_eu=2),)
+        )
+
     def test_parse_errors(self):
         with self.assertRaises(KeyError):
             kernel_config_rules(rules({**REDUCTION_INNER_RULE, "kind": "reduction"}))
@@ -94,6 +102,11 @@ class TestKernelConfigRules(TestCase):
             KernelConfig({"x": 1}, num_warps=64)
         with self.assertRaisesRegex(ValueError, "unknown block prefix"):
             KernelConfig({"z": 1}, num_warps=4)
+        with self.assertRaisesRegex(ValueError, "waves_per_eu"):
+            KernelConfig({"x": 1}, num_warps=4, waves_per_eu=-1)
+        with self.assertRaisesRegex(ValueError, "unknown kernel config fields"):
+            config = {"block": {"x": 1, "r0_": 4096}, "num_warp": 16}
+            kernel_config_rules(rules({**REDUCTION_INNER_RULE, "configs": [config]}))
         with self.assertRaisesRegex(TypeError, "version"):
             kernel_config_rules([REDUCTION_INNER_RULE])
         with self.assertRaisesRegex(TypeError, "device_cc must be a list"):
@@ -174,6 +187,32 @@ class TestKernelConfigHook(TestCase):
             {"XBLOCK": 1, "YBLOCK": 1, "Z0_BLOCK": 1}, [c.kwargs for c in configs]
         )
 
+    def test_runtime_waves_per_eu(self, device):
+        device = DeviceProperties.create(torch.device(device))
+        extra = {
+            "XBLOCK": 2,
+            "R0_BLOCK": 512,
+            "num_warps": 2,
+            "num_stages": 1,
+            "waves_per_eu": 2,
+        }
+        configs = triton_heuristics.reduction(
+            {"x": 1024, "r0_": 2048},
+            reduction_hint=ReductionHint.INNER,
+            triton_meta={"device": device, "signature": {}},
+            inductor_meta={"extra_autotune_configs": [extra]},
+            return_configs=True,
+        )
+        (added,) = [
+            c
+            for c in configs
+            if c.kwargs.get("XBLOCK") == 2 and c.kwargs.get("R0_BLOCK") == 512
+        ]
+        # Like the generated configs, waves_per_eu only reaches Triton on ROCm.
+        self.assertEqual(
+            added.kwargs.get("waves_per_eu"), 2 if torch.version.hip else None
+        )
+
     @config.patch(force_disable_caches=True)
     def test_config_rules_reach_kernel(self, device):
         x = torch.randn(512, 8192, device=device)
@@ -181,6 +220,15 @@ class TestKernelConfigHook(TestCase):
             out, (code,) = run_and_get_code(torch.compile(lambda x: x.sum(-1)), x)
         self.assertEqual(out, x.sum(-1), atol=1e-3, rtol=1e-3)
         self.assertIn("'extra_autotune_configs': [{'XBLOCK': 1, 'R0_BLOCK': 4096", code)
+
+    @config.patch(force_disable_caches=True)
+    def test_waves_per_eu_reaches_kernel(self, device):
+        choices = RecordingChoices([KernelConfig({"x": 256}, 4, waves_per_eu=2)])
+        V.set_choices_handler(choices)
+        x = torch.randn(1024, device=device)
+        out, (code,) = run_and_get_code(torch.compile(lambda x: x + 1), x)
+        self.assertEqual(out, x + 1)
+        self.assertIn("'num_stages': 1, 'waves_per_eu': 2}]", code)
 
     @config.patch(force_disable_caches=True)
     def test_custom_choices(self, device):

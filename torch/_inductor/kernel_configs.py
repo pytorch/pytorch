@@ -86,6 +86,9 @@ class KernelConfig:
     block: Mapping[str, int]
     num_warps: int
     num_stages: int = 1
+    # ROCm only: Triton's waves_per_eu occupancy hint, as set by Inductor's own
+    # ROCm heuristics (0 leaves it to the compiler). Ignored on other devices.
+    waves_per_eu: int | None = None
 
     def __post_init__(self) -> None:
         for prefix, size in self.block.items():
@@ -103,6 +106,8 @@ class KernelConfig:
             )
         if self.num_stages < 1:
             raise ValueError(f"num_stages must be >= 1, got {self.num_stages}")
+        if self.waves_per_eu is not None and self.waves_per_eu < 0:
+            raise ValueError(f"waves_per_eu must be >= 0, got {self.waves_per_eu}")
 
 
 @dataclasses.dataclass(frozen=True)
@@ -150,7 +155,8 @@ def kernel_config_rules(spec: Mapping[str, Any]) -> tuple[KernelConfigRule, ...]
                 {"kind": "POINTWISE", "hint": "SQUARE", "ndim": 2,
                  "configs": [{"block": {"x": 32, "y": 16}, "num_warps": 16}]},
                 {"kind": "REDUCTION", "device_cc": ["gfx942", "gfx950"],
-                 "configs": [{"block": {"x": 1, "r0_": 2048}, "num_warps": 8}]},
+                 "configs": [{"block": {"x": 1, "r0_": 2048}, "num_warps": 8,
+                              "waves_per_eu": 2}]},
             ],
         }
 
@@ -166,11 +172,25 @@ def kernel_config_rules(spec: Mapping[str, Any]) -> tuple[KernelConfigRule, ...]
         version_mismatch(f"config.triton.extra_kernel_configs has version {version}")
         return ()
     rule_fields = OrderedSet(["kind", "hint", "ndim", "device_cc", "configs"])
+    config_fields = OrderedSet(["block", "num_warps", "num_stages", "waves_per_eu"])
     rules = []
     for entry in spec["rules"]:
         unknown = OrderedSet(entry) - rule_fields
         if unknown:
             raise ValueError(f"unknown kernel config rule fields {sorted(unknown)}")
+        configs = []
+        for c in entry["configs"]:
+            unknown = OrderedSet(c) - config_fields
+            if unknown:
+                raise ValueError(f"unknown kernel config fields {sorted(unknown)}")
+            configs.append(
+                KernelConfig(
+                    dict(c["block"]),
+                    c["num_warps"],
+                    c.get("num_stages", 1),
+                    c.get("waves_per_eu"),
+                )
+            )
         kind = KernelKind[entry["kind"]]
         hint: ReductionHint | TileHint | None = None
         if (hint_name := entry.get("hint")) is not None:
@@ -187,12 +207,7 @@ def kernel_config_rules(spec: Mapping[str, Any]) -> tuple[KernelConfigRule, ...]
                 hint=hint,
                 ndim=entry.get("ndim"),
                 device_cc=tuple(device_cc) if device_cc is not None else None,
-                configs=tuple(
-                    KernelConfig(
-                        dict(c["block"]), c["num_warps"], c.get("num_stages", 1)
-                    )
-                    for c in entry["configs"]
-                ),
+                configs=tuple(configs),
             )
         )
     return tuple(rules)

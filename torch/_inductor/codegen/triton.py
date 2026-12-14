@@ -8460,9 +8460,10 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
             blocks = {
                 f"{prefix.upper()}BLOCK": size for prefix, size in c.block.items()
             }
-            configs.append(
-                {**blocks, "num_warps": c.num_warps, "num_stages": c.num_stages}
-            )
+            kwargs = {**blocks, "num_warps": c.num_warps, "num_stages": c.num_stages}
+            if c.waves_per_eu is not None:
+                kwargs["waves_per_eu"] = c.waves_per_eu
+            configs.append(kwargs)
         if configs:
             self.inductor_meta["extra_autotune_configs"] = configs
 

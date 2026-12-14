@@ -5316,7 +5316,8 @@ def _add_extra_autotune_configs(
 ) -> list[Config]:
     """Append the configs from InductorChoices.extra_kernel_configs, except in
     deterministic mode. Block sizes are clamped to the size hints; configs that
-    can't launch are dropped."""
+    can't launch are dropped. As for generated configs, waves_per_eu is only
+    passed to Triton on ROCm."""
     if is_deterministic_mode(inductor_meta):
         return configs
     extra = []
@@ -5337,6 +5338,8 @@ def _add_extra_autotune_configs(
         ):
             continue
         triton_kwargs = {f"{p.upper()}BLOCK": n for p, n in blocks.items()}
+        if torch.version.hip and "waves_per_eu" in kwargs:
+            triton_kwargs["waves_per_eu"] = kwargs["waves_per_eu"]
         num_warps, num_stages = kwargs["num_warps"], kwargs["num_stages"]
         extra.append(Config(triton_kwargs, num_warps=num_warps, num_stages=num_stages))
     return unique_configs(configs + extra) if extra else configs
