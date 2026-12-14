@@ -16,9 +16,10 @@ kernels or native matmul. Configs that cannot launch on the kernel's size hints
 are dropped.
 
 The configs are added to the ones Inductor generates. To use them instead, set
-"replace" on the rule or override InductorChoices.should_replace_kernel_configs;
-if none of them can launch, the generated configs are kept. Deterministic mode
-ignores them either way.
+"replace" on the rule or override InductorChoices.should_replace_kernel_configs.
+If none of them fits the kernel's size hints, the generated configs are kept;
+if none of them compiles (e.g. for lack of registers or shared memory), the
+kernel fails to compile. Deterministic mode ignores them either way.
 
 The fields of KernelDescriptor and KernelConfig are BC surface. Adding a field
 is not a break; changing or removing one bumps KERNEL_CONFIG_API_VERSION.
