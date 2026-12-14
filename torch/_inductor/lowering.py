@@ -8484,11 +8484,29 @@ def _feeds_rounding(node: torch.fx.Node) -> bool:
     return False
 
 
+def _div_mode(node: torch.fx.Node) -> str | None:
+    """Return "true" for a true division (including div.Tensor_mode with
+    rounding_mode=None), "floor" or "trunc" for a rounding division, and None
+    for anything else."""
+    if node.target in _TRUE_DIV_TARGETS:
+        return "true"
+    if node.target is aten.div.Tensor_mode:
+        mode = node.kwargs.get(
+            "rounding_mode", node.args[2] if len(node.args) > 2 else None
+        )
+        return "true" if mode is None else mode
+    return None
+
+
 def _div_operands(node: torch.fx.Node) -> tuple[object, object] | None:
+    """The division's (dividend, divisor), with FX nodes replaced by their
+    names so that a cached pair does not keep its graph alive."""
     if len(node.args) < 2:
         return None
     key = []
     for arg in node.args[:2]:
+        if isinstance(arg, torch.fx.Node):
+            arg = arg.name
         try:
             hash(arg)
         except TypeError:
@@ -8497,7 +8515,8 @@ def _div_operands(node: torch.fx.Node) -> tuple[object, object] | None:
     return (key[0], key[1])
 
 
-# fx.Graph -> operand pairs whose true divisions lower to div_rn.
+# fx.Graph -> operand pairs whose true divisions lower to div_rn. The values hold
+# node names, not nodes, so an entry is dropped with its graph.
 _div_rn_pairs_cache: weakref.WeakKeyDictionary[
     torch.fx.Graph, OrderedSet[tuple[object, object]]
 ] = weakref.WeakKeyDictionary()
@@ -8506,23 +8525,16 @@ _div_rn_pairs_cache: weakref.WeakKeyDictionary[
 def _div_rn_operand_pairs(graph: torch.fx.Graph) -> OrderedSet[tuple[object, object]]:
     """Operand pairs (dividend, divisor) with at least one division whose
     quotient is rounded: a true division that feeds a rounding op, or a floor or
-    trunc division (lowered with div_rn). Every true division of such a pair
+    trunc division (all lowered with div_rn). Every true division of such a pair
     uses div_rn, so a graph never holds two values of one quotient; no-grad
     graphs are not CSE'd."""
     if (pairs := _div_rn_pairs_cache.get(graph)) is not None:
         return pairs
     pairs = OrderedSet()
     for node in graph.nodes:
-        if node.op != "call_function":
+        if node.op != "call_function" or (mode := _div_mode(node)) is None:
             continue
-        rounds = False
-        if node.target in _TRUE_DIV_TARGETS:
-            rounds = _feeds_rounding(node)
-        elif node.target is aten.div.Tensor_mode:
-            mode = node.kwargs.get(
-                "rounding_mode", node.args[2] if len(node.args) > 2 else None
-            )
-            rounds = mode in ("floor", "trunc")
+        rounds = _feeds_rounding(node) if mode == "true" else True
         if rounds and (key := _div_operands(node)) is not None:
             pairs.add(key)
     _div_rn_pairs_cache[graph] = pairs
@@ -8542,8 +8554,11 @@ def _use_div_rn(a, b) -> bool:
     if not isinstance(b, TensorBox) or not is_triton(b):
         return False
     node = getattr(V.graph, "current_node", None)
-    if node is None or node.target not in _TRUE_DIV_TARGETS:
+    # div.Tensor_mode lowers its float "trunc" and None modes through here too.
+    if node is None or (mode := _div_mode(node)) not in ("true", "trunc"):
         return False
+    if mode == "trunc":
+        return True
     key = _div_operands(node)
     if key is None:
         return _feeds_rounding(node)

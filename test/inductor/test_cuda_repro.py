@@ -4180,14 +4180,36 @@ def triton_poi_fused_add_reflection_pad2d_0(in_ptr0, in_ptr1, out_ptr0, xnumel, 
         def frac_floordiv(x, y):
             return x / y - x // y
 
+        def frac_trunc_mode(x, y):
+            return x / y - torch.div(x, y, rounding_mode="trunc")
+
+        def frac_none_mode(x, y):
+            return torch.div(x, y, rounding_mode=None) - torch.floor(x / y)
+
         xs = torch.arange(0, 2001, device=self.device, dtype=torch.float32)
         xs = xs.repeat_interleave(400)
         ys = torch.arange(1, 401, device=self.device, dtype=torch.float32).repeat(2001)
-        for fn in (frac, frac_floordiv):
+        for fn in (frac, frac_floordiv, frac_trunc_mode, frac_none_mode):
             torch._dynamo.reset()
-            out = torch.compile(fn)(xs, ys)
+            out, (code,) = run_and_get_code(torch.compile(fn), xs, ys)
             self.assertEqual(out, fn(xs, ys), atol=0, rtol=0)
-            self.assertFalse((out < 0).any())
+            # Every division of the pair is div_rn; none is an approximate `/`.
+            self.assertIn("div_rn", code)
+            self.assertFalse(
+                any(" / tmp" in line for line in code.splitlines()), msg=fn.__name__
+            )
+
+    def test_div_rn_pairs_cache_does_not_keep_graphs(self):
+        import weakref
+
+        from torch._inductor import lowering
+
+        gm = make_fx(lambda x, y: torch.floor(x / y))(torch.randn(4), torch.rand(4) + 1)
+        self.assertTrue(lowering._div_rn_operand_pairs(gm.graph))
+        graph = weakref.ref(gm.graph)
+        del gm
+        gc.collect()
+        self.assertIsNone(graph())
 
     @config.patch(
         {
