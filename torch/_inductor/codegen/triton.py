@@ -8609,14 +8609,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
 
         code = IndentedBuffer()
 
-        size_hints = {}
-        for prefix, numel in self.numels.items():
-            if prefix_is_reduction(prefix) and not self.inside_reduction:
-                continue
-
-            numel_hint = V.graph.sizevars.optimization_hint(numel)
-            size_hint = next_power_of_2(int(numel_hint))
-            size_hints[prefix] = size_hint
+        size_hints = self.get_size_hints()
 
         if name is None:
             code.splice(self.gen_common_triton_imports())

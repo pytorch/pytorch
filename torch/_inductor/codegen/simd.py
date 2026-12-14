@@ -810,6 +810,14 @@ class SIMDKernel(Kernel[CSEVariableType], Generic[CSEVariableType]):
         rows = self.rsplit_size * self.mix_order_row_groups
         return (self.numels["x"] + rows - 1) // rows
 
+    def get_size_hints(self) -> dict[str, int]:
+        """The next power of 2 of each active range's numel hint: Triton's size_hints."""
+        return {
+            prefix: next_power_of_2(int(V.graph.sizevars.optimization_hint(numel)))
+            for prefix, numel in self.numels.items()
+            if not prefix_is_reduction(prefix) or self.inside_reduction
+        }
+
     def want_no_x_dim(self) -> bool:
         return False
 
@@ -5162,11 +5170,6 @@ class SIMDScheduling(BaseScheduling):
         if len(symbols) != 1 or free_symbols(shapes) != symbols:
             log.debug("multi_kernel_hints: single kernel for sizes %s", numels)
             return kernel
-        tiled_numels = [
-            numel
-            for prefix, numel in kernel.numels.items()
-            if not prefix_is_reduction(prefix) or kernel.inside_reduction
-        ]
         # Skip hints that empty a numel (s0 - 1024) or overflow int32 (s0**4).
         limits = [max(2**31 - 1, sizevars.optimization_hint(n)) for n in numels]
         hint_by_key: dict[tuple[tuple[int, ...], ...], int] = {}
@@ -5178,9 +5181,7 @@ class SIMDScheduling(BaseScheduling):
                     for n, limit in zip(numels, limits)
                 ):
                     continue
-                size_hints = tuple(
-                    next_power_of_2(sizevars.optimization_hint(n)) for n in tiled_numels
-                )
+                size_hints = tuple(kernel.get_size_hints().values())
                 key = tuple(
                     tuple(sizevars.optimization_hint(s) for s in shape)
                     for shape in shapes

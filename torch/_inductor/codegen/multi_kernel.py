@@ -751,8 +751,7 @@ class SizeHintMultiKernelCall(MultiKernelCall):
         self._identity_args = False
 
     def load_cache(self):
-        # The pick is made per shape in run(). Hashing the sub-kernels here also fails
-        # for kernels loaded from the FX graph cache, whose JITFunction has no hash lock.
+        # The pick is made per shape in run(), so a pick cached on disk would go unused.
         pass
 
     def run(self, *args, **kwargs):
