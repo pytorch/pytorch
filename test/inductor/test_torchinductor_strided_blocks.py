@@ -6,6 +6,7 @@ import functools
 import importlib
 import math
 import re
+import threading
 import unittest
 from collections.abc import Callable
 from typing import Any
@@ -3712,6 +3713,132 @@ class TritonHostSideTMATestCUDA(BlockDescriptorTestBase):
         self.assertEqual(
             len(encoded), 2 + static_triton_launcher._HOST_TMA_CACHE_ENTRIES
         )
+
+    def test_host_tma_descriptor_cache_replaces_address(self):
+        # Past the per-position cache size, a new address with a cached shape and
+        # strides re-points the least recently used descriptor instead of
+        # encoding a new one, and the result matches a fresh encoding.
+        import ctypes
+
+        from torch._inductor.runtime import static_triton_launcher
+
+        if static_triton_launcher._tensormap_replace_address_fn() is None:
+            self.skipTest("requires cuTensorMapReplaceAddress")
+        make_arg, tensor_descriptor = static_triton_launcher._tma_arg_helpers()
+        meta = {
+            "swizzle": 3,
+            "elem_size": 2,
+            "elem_type": 6,
+            "block_size": [64, 64],
+            "fp4_padded": False,
+        }
+        encoded = []
+
+        def counting_make_arg(desc, metadata):
+            encoded.append(desc)
+            return make_arg(desc, metadata)
+
+        def tensormap_bytes(tensormap):
+            offset = static_triton_launcher._tensormap_offset(type(tensormap))
+            return ctypes.string_at(id(tensormap) + offset, 128)
+
+        entries = static_triton_launcher._HOST_TMA_CACHE_ENTRIES
+        tensors = [
+            torch.empty(512, 256, device=self.device, dtype=torch.float16)
+            for _ in range(2 * entries)
+        ]
+        returned = []
+        with mock.patch.object(
+            static_triton_launcher,
+            "_tma_arg_helpers",
+            lambda: (counting_make_arg, tensor_descriptor),
+        ):
+            expand = static_triton_launcher.make_host_tma_expander()
+            cache = {}
+            for _ in range(2):
+                for tensor in tensors:
+                    expanded = expand(
+                        cache, 0, tensor, True, [512, 256], [256, 1], [64, 64], meta
+                    )
+                    fresh = make_arg(
+                        tensor_descriptor(tensor, [512, 256], [256, 1], [64, 64]),
+                        meta,
+                    )
+                    self.assertEqual(
+                        tensormap_bytes(expanded[0]), tensormap_bytes(fresh[0])
+                    )
+                    self.assertEqual(list(expanded[1:]), list(fresh[1:]))
+                    returned.append((expanded, tensormap_bytes(fresh[0])))
+        # Only the first `entries` addresses were encoded.
+        self.assertEqual(len(encoded), entries)
+        # Another thread's misses recycle only its own entries: a descriptor
+        # this thread expanded (and might not have launched yet) keeps its
+        # address.
+        expanded, expected = returned[-1]
+        device_index = torch.cuda.current_device()
+        errors = []
+
+        def other_thread():
+            try:
+                torch.cuda.set_device(device_index)
+                for tensor in tensors:
+                    expand(cache, 0, tensor, True, [512, 256], [256, 1], [64, 64], meta)
+            except Exception as e:
+                errors.append(e)
+
+        thread = threading.Thread(target=other_thread)
+        thread.start()
+        thread.join()
+        self.assertEqual(errors, [])
+        self.assertEqual(tensormap_bytes(expanded[0]), expected)
+        self.assertEqual(len(cache), 2)
+        self.assertEqual(len(encoded), 2 * entries)
+
+    @config.patch("use_static_triton_launcher", True)
+    def test_host_tma_rotating_buffers(self):
+        # Inputs and outputs that rotate through more addresses than the
+        # descriptor cache holds (one compiled region applied to many layers'
+        # tensors) re-point cached descriptors; every call must still use its
+        # own buffers.
+        from torch._inductor.runtime import static_triton_launcher
+
+        if static_triton_launcher._tensormap_replace_address_fn() is None:
+            self.skipTest("requires cuTensorMapReplaceAddress")
+        make_arg, tensor_descriptor = static_triton_launcher._tma_arg_helpers()
+        encoded = []
+
+        def counting_make_arg(desc, metadata):
+            encoded.append(desc)
+            return make_arg(desc, metadata)
+
+        def fn(a, b):
+            return a * 2 + b
+
+        n = 2 * static_triton_launcher._HOST_TMA_CACHE_ENTRIES
+        inputs = [
+            tuple(
+                torch.randn(1024, 512, device=self.device, dtype=torch.bfloat16)
+                for _ in range(2)
+            )
+            for _ in range(n)
+        ]
+        with mock.patch.object(
+            static_triton_launcher,
+            "_tma_arg_helpers",
+            lambda: (counting_make_arg, tensor_descriptor),
+        ):
+            compiled = torch.compile(fn)
+            outputs = []
+            for i in range(3 * n):
+                a, b = inputs[i % n]
+                outputs.append(compiled(a, b))
+                self.assertEqual(outputs[-1], fn(a, b))
+                # Keep the last n outputs alive so output addresses rotate too.
+                outputs = outputs[-n:]
+        # Every launch misses the cache; without recycling each would encode all
+        # of its descriptors.
+        self.assertTrue(encoded)
+        self.assertLess(len(encoded), 3 * n)
 
     @parametrize("launcher", ("static", "python", "cpp_wrapper"))
     def test_host_tma_template_dynamic_dim(self, launcher):
