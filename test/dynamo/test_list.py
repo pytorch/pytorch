@@ -101,6 +101,10 @@ class TupleTests(torch._dynamo.test_case.TestCase):
         self.assertEqual(p.index("a"), 0)
         self.assertRaises(ValueError, p.index, "e")
 
+        # Bounds go through __index__
+        self.assertRaisesRegex(TypeError, "slice indices", p.index, "a", "x")
+        self.assertRaisesRegex(TypeError, "slice indices", p.index, "a", 0, 1.5)
+
         # Wrong number of arguments
         self.assertRaises(TypeError, p.index)
 
@@ -349,6 +353,28 @@ class ListTests(TupleTests):
         self.assertRaises(TypeError, p.insert)
         self.assertRaises(TypeError, p.insert, 1)
         self.assertRaises(TypeError, p.insert, 1, 2, 3)
+
+    @make_dynamo_test
+    def test_insert_index_conversion(self):
+        p = self.thetype("ab")
+        self.assertIsNone(p.insert(IndexForListPop(), "x"))
+        p.insert(IntEnumForListPop.SECOND, "y")
+        p.insert(True, "z")
+        self.assertEqual(p, ["a", "z", "y", "x", "b"])
+        self.assertRaises(TypeError, p.insert, 1.0, "w")
+        self.assertRaisesRegex(
+            OverflowError, "too large to convert to C ssize_t", p.insert, 2**80, "w"
+        )
+
+    @make_dynamo_test
+    def test_deque_insert_index_conversion(self):
+        d = collections.deque("ab")
+        d.insert(IndexForListPop(), "x")
+        self.assertEqual(list(d), ["a", "x", "b"])
+        # The index converts before the maxlen check.
+        full = collections.deque("a", maxlen=1)
+        self.assertRaises(TypeError, full.insert, 1.0, "w")
+        self.assertRaises(IndexError, full.insert, 0, "w")
 
     @make_dynamo_test
     def test_pop(self):
