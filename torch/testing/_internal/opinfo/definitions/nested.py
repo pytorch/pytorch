@@ -1537,6 +1537,9 @@ njt_sample_inputs = {
     "max.reduction_with_dim": sample_inputs_njt_reduction,
     "min.reduction_with_dim": sample_inputs_njt_reduction,
     "select": sample_inputs_select,
+    "slice": partial(
+        sample_inputs_unary_dimwise, op_kwargs={"start": 1, "end": None, "step": 2}
+    ),
     "split": sample_inputs_split,
     "split_with_sizes": sample_inputs_split_with_sizes,
     "squeeze": sample_inputs_squeeze,
@@ -1560,6 +1563,7 @@ njt_references = {
     "select": partial(
         unary_dimwise_reference, batchwise_reference=batchwise_reference_select
     ),
+    "slice": unbind_reference,
     "split": partial(
         unary_dimwise_reference, batchwise_reference=batchwise_reference_split
     ),
