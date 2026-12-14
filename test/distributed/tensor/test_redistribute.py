@@ -1944,6 +1944,29 @@ class DistributeWithDeviceOrderTest(DTensorContinuousTestBase):
         # Verify correctness
         self.assertEqual(result.to_local(), input_data)
 
+    def test_uneven_strided_shard_order_to_left_to_right(self):
+        # [_StridedShard(0, split_factor=2), Shard(0)] encodes a shard order:
+        # mesh dim 1 splits the rows first, as FSDP2 + TP lays them out.
+        # [_StridedShard(0, split_factor=2), Replicate()] encodes none and is
+        # applied left to right. With 9 or 17 rows on a 4 x 2 mesh the shard
+        # order does not split evenly, so applying it left to right, as a plan
+        # for the second layout alone would, misplaces rows.
+        mesh = init_device_mesh(self.device_type, (4, 2))
+        strided = _StridedShard(0, split_factor=2)
+        shard_order = [strided, Shard(0)]
+        left_to_right = [strided, Replicate()]
+        for rows in (9, 17):
+            x = torch.arange(rows * 3, device=self.device_type).reshape(rows, 3)
+            replicated = distribute_tensor(x, mesh, [Replicate(), Replicate()])
+            for src, dst in (
+                (shard_order, left_to_right),
+                (left_to_right, shard_order),
+            ):
+                result = replicated.redistribute(mesh, src).redistribute(mesh, dst)
+                expected = replicated.redistribute(mesh, dst)
+                self.assertEqual(result.to_local(), expected.to_local())
+                self.assertEqual(result.full_tensor(), x)
+
 
 class DistributeWithStridedShardTest(DTensorContinuousTestBase):
     world_size = 8
