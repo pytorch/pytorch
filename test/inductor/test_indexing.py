@@ -894,6 +894,9 @@ class TestIndexingSimplification(InductorTestCase):
             print(f"{ms=:.03f}")
 
     @unittest.skipUnless(HAS_GPU, "Need GPU for this test")
+    # Counts loads in the output code; dual_index_dtype_kernels generates the kernel
+    # twice.
+    @config.patch(dual_index_dtype_kernels=False)
     def test_int8_unpack_dynamic_shape(self):
         @torch.compile(dynamic=True)
         def f(x):
