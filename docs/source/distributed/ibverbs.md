@@ -1,4 +1,4 @@
-# InfiniBand verbs bindings (experimental)
+# torch.distributed._ibverbs
 
 `torch.distributed._ibverbs` provides low-level Python and C++ bindings to Linux
 `libibverbs` (`libibverbs.so.1`) and `libmlx5` (`libmlx5.so.1`) for RDMA
@@ -86,7 +86,7 @@ with ibverbs.open_device(dev_name) as ctx:
             assert torch.equal(dst, src)
 ```
 
-## API reference (`torch.distributed._ibverbs`)
+## API reference
 
 ```{eval-rst}
 .. currentmodule:: torch.distributed._ibverbs
@@ -153,7 +153,7 @@ with ibverbs.open_device(dev_name) as ctx:
    :members:
 ```
 
-## mlx5 direct verbs (GPU-initiated RDMA)
+## torch.distributed._ibverbs.mlx5
 
 `torch.distributed._ibverbs.mlx5` exposes Mellanox/NVIDIA `libmlx5` queue
 internals so device code (such as a CUDA kernel) can write WQEs, ring the
