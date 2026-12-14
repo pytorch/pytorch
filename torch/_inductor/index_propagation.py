@@ -32,6 +32,7 @@ from torch._prims_common import dtype_to_type, is_integer_dtype
 from torch.utils._sympy.functions import FloorDiv, Max, Min, ModularIndexing, Where
 from torch.utils._sympy.value_ranges import bound_sympy, ValueRanges
 
+from .bounds import ValueRangeAnalysis
 from .ops_handler import DefaultHandler
 from .sizevars import statically_known_true
 from .utils import generate_assert, is_affine_indexing, sympy_product
@@ -150,12 +151,7 @@ class SymPyOps:
 
     @staticmethod
     def mod(x: TypedExpr, y: TypedExpr) -> TypedExpr | None:
-        result_type = torch.promote_types(x.dtype, y.dtype)
-        if not is_integer_dtype(result_type):
-            return NotImplemented
-
-        result_expr = ModularIndexing(x.expr, sympy.S.One, y.expr)
-        return TypedExpr(result_expr, result_type)
+        return SymPyOps.remainder(x, y)
 
     @staticmethod
     def remainder(x: TypedExpr, y: TypedExpr) -> TypedExpr | None:
@@ -166,10 +162,12 @@ class SymPyOps:
         x_expr = sympy.sympify(x.expr)
         y_expr = sympy.sympify(y.expr)
         # In these cases, remainder in Python == remainder in C++, so this transformation
-        # is sound
+        # is sound. Unless it constant-folds, ModularIndexing also needs a non-negative
+        # dividend: backends print it as a bare % (Euclidean in Halide).
         if (
             x_expr.is_nonnegative is not None
             and x_expr.is_nonnegative == y_expr.is_positive
+            and (x_expr.is_nonnegative or (x.is_constant() and y.is_constant()))
         ):
             result_expr = ModularIndexing(x.expr, sympy.S.One, y.expr)
             return TypedExpr(result_expr, result_type)
@@ -317,6 +315,17 @@ class IndexPropagation(DefaultHandler):
         )
         if not is_valid_expr:
             return self.fallback(name, args, kwargs)
+        if (
+            name in ("index_expr", "to_dtype")
+            and is_integer_dtype(new_expr.dtype)
+            and new_expr.dtype != torch.int64
+            and not new_expr.is_constant()
+        ):
+            # SymPy expressions do not model narrowing to a smaller integer dtype
+            expr_range = bound_sympy(new_expr.expr, dict(self.var_to_range))
+            narrowed = ValueRangeAnalysis.to_dtype(expr_range, new_expr.dtype)
+            if expr_range != narrowed:
+                return self.fallback(name, args, kwargs)
         return IndexPropVar.new_symbolic(new_expr)
 
     def _default(self, name: str, args: tuple[Any, ...], kwargs: dict[str, Any]) -> Any:

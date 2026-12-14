@@ -8,6 +8,7 @@ import sympy
 from sympy import Expr
 
 import torch
+from torch._prims_common import is_integer_dtype
 from torch.utils._sympy.value_ranges import (
     AllIn,
     bound_sympy,
@@ -226,6 +227,17 @@ class ValueRangeAnalysis(SymPyValueRangeAnalysis, DefaultHandler):
                 return ValueRanges.wrap(sympy.true)
             else:
                 return ValueRanges(sympy.false, sympy.true)
+
+        if not x.is_bool and is_integer_dtype(dtype) and dtype != torch.int64:
+            # Narrowing wraps values outside the destination dtype. Unbounded
+            # (dynamic) ranges are still assumed to fit in 32 or more bits.
+            info = torch.iinfo(dtype)
+            lower, upper = x.lower, x.upper
+            if info.bits >= 32:
+                lower = info.min if lower == -int_oo else lower
+                upper = info.max if upper == int_oo else upper
+            if lower < info.min or upper > info.max:
+                return ValueRanges(info.min, info.max)
 
         def cast(x: Any, dtype: torch.dtype) -> sympy.Expr:
             # dtype is int or float

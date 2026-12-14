@@ -526,6 +526,13 @@ class HalideOverrides(OpOverrides):
         return f"{a} - hl.trunc({a}/{b})*{b}"
 
     @staticmethod
+    def mod(a, b):
+        # Halide's integer % is Euclidean, but ops.mod has C (truncated) semantics
+        r = f"({a} % {b})"
+        trunc_r = f"hl.select(({a} < 0) & ({r} != 0), hl.select({b} < 0, {r} + {b}, {r} - {b}), {r})"
+        return f"({r} if {a.name}.type().is_float() else {trunc_r})"
+
+    @staticmethod
     def pow(a, b):
         return f"hl.pow({a}, {b})"  # hl.fast_pow fails accuracy
 
