@@ -19,6 +19,7 @@ from torch.testing._internal.common_device_type import (
     largeTensorTest,
     onlyAccelerator,
     dtypes,
+    dtypesIfCPU,
     dtypesIfCUDA,
     dtypesIfXPU,
     skipCUDAIf,
@@ -485,6 +486,14 @@ class TestScatterGatherDevice(TestCase):
             # the test use fp32 for internal accumulation for improved accuracy. When using 16 bit
             # precision types can be small differences
             self.assertEqual(actual, expected, atol=0.04, rtol=0.05)
+        elif (
+            device != "cpu"
+            and not unique_indices
+            and dtype.is_complex
+            and reduction in ("multiply", "prod")
+        ):
+            # Atomic complex multiplication across work-groups has non-deterministic order.
+            self.assertEqual(actual, expected)
         else:
             # When we are running opportunistic_fastatomics, we will expect some floating point rounding
             # errors as the order of operation is not guaranteed.
@@ -670,12 +679,42 @@ class TestScatterGatherDevice(TestCase):
 
     @dtypes(*get_all_dtypes(include_half=True, include_bfloat16=True))
     @dtypesIfCUDA(*get_all_dtypes(include_half=True, include_bfloat16=True, include_complex=False, include_bool=False))
-    @dtypesIfXPU(*get_all_dtypes(include_half=True, include_bfloat16=True, include_complex=False, include_bool=False))
+    @dtypesIfXPU(
+        *get_all_dtypes(
+            include_half=True,
+            include_bfloat16=True,
+            include_complex=False,
+            include_bool=False,
+        ),
+        torch.complex64,
+    )
     def test_scatter_reduce_prod(self, device, dtype):
         for include_self in (True, False):
             self._test_scatter_base(torch.Tensor.scatter_reduce_, device=device, dtype=dtype,
                                     is_scalar=False, reduction='prod', unique_indices=False,
                                     include_self=include_self)
+
+    @dtypes()
+    @dtypesIfCPU(torch.complex64)
+    @dtypesIfXPU(torch.complex64)
+    @parametrize("shape", [(1, 4096), (1, 1 << 20), (7, 10000)])
+    @parametrize("include_self", [True, False])
+    def test_scatter_reduce_prod_complex_contention(
+        self, device, dtype, shape, include_self
+    ):
+        n_out, n_src = shape
+        # Fourth roots of unity have exact products in IEEE-754 float32 in any order.
+        units = torch.tensor([1, 1j, -1, -1j], device=device, dtype=dtype)
+        base = units[torch.randint(0, 4, (n_out,), device=device)]
+        src = units[torch.randint(0, 4, (n_src,), device=device)]
+        idx = torch.randint(0, n_out, (n_src,), device=device, dtype=torch.int64)
+        actual = torch.scatter_reduce(
+            base, 0, idx, src, reduce="prod", include_self=include_self
+        )
+        expected = torch.scatter_reduce(
+            base.cpu(), 0, idx.cpu(), src.cpu(), reduce="prod", include_self=include_self
+        )
+        self.assertEqual(actual.cpu(), expected, atol=0, rtol=0)
 
     @dtypes(*get_all_dtypes(include_half=True, include_bfloat16=True, include_bool=False))
     @dtypesIfCUDA(*get_all_dtypes(include_half=True, include_bfloat16=True, include_complex=False, include_bool=False))
