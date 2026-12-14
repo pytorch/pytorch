@@ -1719,13 +1719,17 @@ def masked_select(
     from torch.utils._sympy.numbers import IntInfinity
     from torch.utils._sympy.value_ranges import bound_sympy
 
+    # masked_select broadcasts self against mask, so the output can
+    # hold up to the number of elements in the broadcasted shape,
+    # not just self.numel().
+    broadcasted_numel = math.prod(torch.broadcast_shapes(self.shape, mask.shape))
     # If num elements is expressed symbolically, calculate
     # the concrete value based on upper bounds. Otherwise,
     # we can set max val directly.
-    if not has_free_symbols(self.numel()):
-        num_elements = int(self.numel())
+    if not has_free_symbols(broadcasted_numel):
+        num_elements = int(broadcasted_numel)
     else:
-        prod_node = math.prod(self.shape).node  # type: ignore[union-attr]
+        prod_node = broadcasted_numel.node  # type: ignore[union-attr]
         prod_range = bound_sympy(prod_node.expr, prod_node.shape_env.var_to_range)
         if isinstance(prod_range.upper, IntInfinity):
             num_elements = sys.maxsize - 1

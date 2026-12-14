@@ -5268,6 +5268,36 @@ with sdpa_kernel([SDPBackend.CUDNN_ATTENTION]):
         for name, result in zip(("output", "grad_q", "grad_k", "grad_v"), (out, *grads)):
             self.assertTrue(result.isfinite().all(), f"{name} contains non-finite values")
 
+    @onlyCUDA
+    @unittest.skipIf(not PLATFORM_SUPPORTS_CUDNN_ATTENTION, "cuDNN attention is not supported on this system")
+    @parametrize("mask_type", ["bool", "additive"])
+    @parametrize("seq_len", [128, 770])
+    def test_cudnn_attention_fully_masked_query_grad_206817(self, device, mask_type, seq_len):
+        if torch.cuda.get_device_capability(device) not in ((10, 0), (10, 3)) or not _cudnn_supports_d256_attention():
+            self.skipTest("requires SM100/SM103 and cuDNN head_dim=256 support")
+
+        dtype = torch.bfloat16
+        pad = 64
+        q = torch.randn(2, 16, seq_len, 256, device=device, dtype=dtype, requires_grad=True)
+        k = torch.randn(2, 4, seq_len, 256, device=device, dtype=dtype, requires_grad=True)
+        v = torch.randn_like(k, requires_grad=True)
+        valid_keys = torch.ones(2, seq_len, dtype=torch.bool, device=device)
+        valid_keys[0, :pad] = False
+        mask = torch.ones(seq_len, seq_len, dtype=torch.bool, device=device).tril()[None, None]
+        mask = mask & valid_keys[:, None, None, :]
+        if mask_type == "additive":
+            mask = torch.zeros_like(mask, dtype=dtype).masked_fill(~mask, -torch.inf)
+
+        with sdpa_kernel(SDPBackend.CUDNN_ATTENTION):
+            out = F.scaled_dot_product_attention(q, k, v, mask, enable_gqa=True)
+            dq, dk, dv = torch.autograd.grad(out, (q, k, v), torch.randn_like(out))
+
+        for tensor in (out, dq, dk, dv):
+            self.assertTrue(tensor.isfinite().all())
+            masked = tensor[0, :, :pad]
+            self.assertEqual(masked, torch.zeros_like(masked))
+        self.assertTrue(dq[0, :, pad:].count_nonzero().item() > 0)
+
     @unittest.skipIf(not PLATFORM_SUPPORTS_CUDNN_ATTENTION, "cudnn Attention is not supported on this system")
     def test_cudnn_attention_mask_broken_177842(self):
         # https://github.com/pytorch/pytorch/issues/177842
