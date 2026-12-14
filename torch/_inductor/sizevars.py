@@ -522,29 +522,25 @@ class SizeVarAllocator:
 
             return ModularIndexing(base, divisor, modulus)
 
-        try:
-            if expr.has(ModularIndexing):
-                expr = expr.replace(
-                    ModularIndexing(
-                        sympy.Wild("base", integer=True),
-                        sympy.Wild("divisor", integer=True),
-                        sympy.Wild("modulus", integer=True),
-                    ),
-                    visit_modular_indexing,
-                )
+        def rewrite(e, cls, visit):
+            """Bottom-up ``e.replace(cls(Wild, ...), visit)``, except that a
+            FloorDiv/ModularIndexing whose divisor or modulus simplified to 0
+            keeps its original subtree. That only happens for sizes of empty
+            loops (e.g. an empty slice with a symbolic start, ``(s1 - 1) // s1``),
+            and rebuilding it would divide by zero."""
+            if not e.has(cls):
+                return e
+            args = tuple(rewrite(a, cls, visit) for a in e.args)
+            if isinstance(e, (FloorDiv, ModularIndexing)) and any(
+                a == 0 for a in args[1:]
+            ):
+                return e
+            if isinstance(e, cls):
+                return visit(*args)
+            return e.func(*args) if args != e.args else e
 
-            if expr.has(FloorDiv):
-                expr = expr.replace(
-                    FloorDiv(
-                        sympy.Wild("base", integer=True),
-                        sympy.Wild("divisor", integer=True),
-                    ),
-                    visit_indexing_div,
-                )
-        except ZeroDivisionError:
-            # A divisor simplified to 0, e.g. the size of an empty slice with a
-            # symbolic start. The index is then only used by an empty loop.
-            return original_expr
+        expr = rewrite(expr, ModularIndexing, visit_modular_indexing)
+        expr = rewrite(expr, FloorDiv, visit_indexing_div)
 
         if expr != original_expr:
             return self._simplify_with_ranges(expr, var_ranges, extra_axioms)
