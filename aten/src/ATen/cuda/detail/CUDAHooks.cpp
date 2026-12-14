@@ -550,6 +550,13 @@ bool CUDAHooks::isGPUArch(const std::vector<std::string>& archs, DeviceIndex dev
   return false;
 }
 
+bool CUDAHooks::isGfx1250A0AsB0Device(DeviceIndex device_index) const {
+  const hipDeviceProp_t* prop = device_index == -1
+      ? at::cuda::getCurrentDeviceProperties()
+      : at::cuda::getDeviceProperties(device_index);
+  return isGfx1250A0ExposedAsB0(prop->gcnArchName, prop->asicRevision);
+}
+
 const std::vector<std::string>& CUDAHooks::getHipblasltPreferredArchs() const {
   static const std::vector<std::string> archs = {
     "gfx90a", "gfx942",

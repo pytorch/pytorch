@@ -69,6 +69,7 @@ struct CUDAHooks : public at::CUDAHooksInterface {
   // A ':' feature suffix still belongs to the matched target, so
   // {"gfx1250"} matches gfx1250:xnack- and not gfx1250-strict.
   bool isGPUArch(const std::vector<std::string>& archs, DeviceIndex device_index = -1) const override;
+  bool isGfx1250A0AsB0Device(DeviceIndex device_index = -1) const override;
   const std::vector<std::string>& getHipblasltPreferredArchs() const override;
   const std::vector<std::string>& getHipblasltSupportedArchs() const override;
 #endif
