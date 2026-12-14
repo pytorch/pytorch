@@ -6859,8 +6859,8 @@ Tensor cumprod_jvp(
   // zeros), taken by a log2(n)-step scan of multiplies and adds. So first-order
   // values are those of the formula below, nothing is masked, and no product
   // can overflow where the result is 0. For a symbolic n the scan runs 63
-  // steps, enough for any size, so that n isn't specialized. It runs in opmath
-  // so that t / x doesn't overflow in half.
+  // steps, enough for any size, so that n isn't specialized. With zeros it
+  // runs in opmath, since in half t / x can overflow and be multiplied by 0.
   if ((at::GradMode::is_enabled() &&
        (self_p.requires_grad() || self_t.requires_grad())) ||
       areAnyTensorSubclassLike({self_p, self_t})) {
@@ -6911,6 +6911,7 @@ Tensor cumprod_jvp(
     const auto wrapped_dim = at::maybe_wrap_dim(dim, self_p.dim());
     // x[k - d] along dim, and fill for k < d. Padding by min(d, n) needs no
     // guard on n, unlike narrowing to n - d, and makes the steps past n no-ops.
+    // Known sizes narrow and cat instead, which is faster for large n.
     const auto shift = [&](const Tensor& t, int64_t d, double fill) {
       std::vector<c10::SymInt> pad(2 * (self_p.dim() - wrapped_dim), 0);
       pad[pad.size() - 2] = n.min(d);

@@ -2914,7 +2914,8 @@ class TestTorchDeviceType(TestCase):
     @parametrize("dim", [0, 1, -1])
     def test_cumprod_second_order_forward_ad(self, device, dtype, dim):
         f, x, _ = self._cumprod_second_order_inputs(device, dtype, dim)
-        self.assertEqual(torch.func.jacfwd(torch.func.jacfwd(f))(x), torch.autograd.functional.hessian(f, x))
+        hessian = torch.autograd.functional.hessian(f, x)
+        self.assertEqual(torch.func.jacfwd(torch.func.jacfwd(f))(x), hessian, atol=1e-10, rtol=1e-10)
 
     @skipIfTorchInductor("the reference uses double backward, which aot_autograd does not support")
     @runWithoutCompiledAutograd("compiled autograd has no compiled_args for the Identity node of _fw_primal")
@@ -2929,13 +2930,13 @@ class TestTorchDeviceType(TestCase):
         fwAD = torch.autograd.forward_ad
         with fwAD.dual_level():
             tangent = fwAD.unpack_dual(f(fwAD.make_dual(xg, v))).tangent
-        self.assertEqual(torch.autograd.grad(tangent, xg)[0], hvp)
+        self.assertEqual(torch.autograd.grad(tangent, xg)[0], hvp, atol=1e-10, rtol=1e-10)
 
         # Only the tangent requires grad: the tangent is linear in it.
         vg = v.clone().requires_grad_()
         with fwAD.dual_level():
             tangent = fwAD.unpack_dual(f(fwAD.make_dual(x, vg))).tangent
-        self.assertEqual(torch.autograd.grad(tangent, vg)[0], grad.detach())
+        self.assertEqual(torch.autograd.grad(tangent, vg)[0], grad.detach(), atol=1e-10, rtol=1e-10)
 
     @dtypes(torch.half, torch.bfloat16)
     def test_cumprod_jvp_reduced_precision(self, device, dtype):
