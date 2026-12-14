@@ -944,8 +944,10 @@ class TestTritonHeuristics(TestCase):
         self.assertFalse(should_use(2048, 37888, 16, num_sm=148))
         self.assertFalse(should_use(2048, 16384, 1, num_sm=148))
 
-        # The plan's X128/R8/one-warp first stage is offered without
-        # max-autotune too, but only where it can win.
+        # The plan's X128/R8/one-warp first stage (CUDA only) is offered
+        # without max-autotune too, but only where it can win.
+        if torch.version.hip is not None:
+            return
         sm100 = DeviceProperties(
             type="cuda",
             index=0,
