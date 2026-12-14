@@ -56,6 +56,23 @@ _queued_calls: list[
     tuple[Callable[[], None], list[str]]
 ] = []  # don't invoke these until initialization occurs
 _is_in_bad_fork = getattr(torch._C, "_cuda_isInBadFork", lambda: False)
+_CUDA_STREAM_CLS = Stream
+_CUDA_STREAM_BASE_NEW = torch._C._CudaStreamBase.__new__
+if hasattr(torch._C, "_cuda_getDevice"):
+    _cuda_get_device = torch._C._cuda_getDevice
+    _cuda_get_current_stream = torch._C._cuda_getCurrentStream
+    _cuda_set_stream = torch._C._cuda_setStream
+else:
+
+    def _cuda_get_device() -> int:
+        raise AssertionError("Torch not compiled with CUDA enabled")
+
+    def _cuda_get_current_stream(device: int) -> tuple[int, int, int]:
+        raise AssertionError("Torch not compiled with CUDA enabled")
+
+    def _cuda_set_stream(stream_id: int, device_index: int, device_type: int) -> None:
+        raise AssertionError("Torch not compiled with CUDA enabled")
+
 
 _HAS_PYNVML = False
 _HAS_AMDSMI = False
@@ -925,46 +942,113 @@ class StreamContext:
 
     def __init__(self, stream: Optional["torch.cuda.Stream"]):
         self.stream = stream
-        self.idx = _get_device_index(None, True)
-        if not torch.jit.is_scripting():
-            if self.idx is None:
-                # pyrefly: ignore [bad-assignment]
-                self.idx = -1
+        if torch.jit.is_scripting():
+            self.idx = _get_device_index(None, True)
+            self.src_prev_stream = torch.cuda.default_stream(None)
+            self.dst_prev_stream = torch.cuda.default_stream(None)
+            return
 
-        self.src_prev_stream = (
-            None if not torch.jit.is_scripting() else torch.cuda.default_stream(None)
-        )
-        self.dst_prev_stream = (
-            None if not torch.jit.is_scripting() else torch.cuda.default_stream(None)
+        self._prev_stream_id: int | None = None
+        self._prev_device_idx = -1
+        self._dst_device_idx = -1
+        self._dst_prev_stream_id: int | None = None
+        self._device_type = 0
+
+    def __getattr__(self, name: str) -> Any:
+        if torch.jit.is_scripting():
+            raise AttributeError(name)
+        if name == "idx":
+            if self._prev_device_idx >= 0:
+                return self._prev_device_idx
+            idx = _get_device_index(None, True)
+            return -1 if idx is None else idx
+        if name == "src_prev_stream":
+            if self._prev_stream_id is None:
+                return None
+            return Stream(
+                stream_id=self._prev_stream_id,
+                device_index=self._prev_device_idx,
+                device_type=self._device_type,
+            )
+        if name == "dst_prev_stream":
+            if self._dst_prev_stream_id is None:
+                return None
+            return Stream(
+                stream_id=self._dst_prev_stream_id,
+                device_index=self._dst_device_idx,
+                device_type=self._device_type,
+            )
+        raise AttributeError(
+            f"'{type(self).__name__}' object has no attribute '{name}'"
         )
 
     def __enter__(self):
         # Local cur_stream variable for type refinement
         cur_stream = self.stream
-        # Return if stream is None or CUDA device not available
-        if cur_stream is None or self.idx == -1:
+        if torch.jit.is_scripting():
+            if cur_stream is None or self.idx == -1:
+                return
+            self.src_prev_stream = torch.cuda.current_stream(None)
+            if self.src_prev_stream.device != cur_stream.device:
+                with device(cur_stream.device):
+                    self.dst_prev_stream = torch.cuda.current_stream(cur_stream.device)
+            torch.cuda.set_stream(cur_stream)
             return
-        self.src_prev_stream = torch.cuda.current_stream(None)
 
-        # If the stream is not on the current device, then
-        # set the current stream on the device
-        if self.src_prev_stream.device != cur_stream.device:
-            with device(cur_stream.device):
-                self.dst_prev_stream = torch.cuda.current_stream(cur_stream.device)
-        torch.cuda.set_stream(cur_stream)
+        if cur_stream is None:
+            self._prev_stream_id = None
+            self._dst_prev_stream_id = None
+            return
+
+        if not _initialized or _is_in_bad_fork():
+            if not _initialized and not is_available():
+                self._prev_stream_id = None
+                self._dst_prev_stream_id = None
+                return
+            _lazy_init()
+
+        src_dev = _cuda_get_device()
+        prev_id, _, prev_device_type = _cuda_get_current_stream(src_dev)
+        device_type = cur_stream.device_type
+        if device_type != prev_device_type:
+            self._prev_stream_id = None
+            self._dst_prev_stream_id = None
+            raise ValueError(f"Expected a cuda device, but got: {cur_stream.device}")
+
+        dst_dev = cur_stream.device_index
+        target_id = cur_stream.stream_id
+        dst_prev_id: int | None = None
+        if src_dev != dst_dev:
+            dst_prev_id = _cuda_get_current_stream(dst_dev)[0]
+            _cuda_set_stream(target_id, dst_dev, device_type)
+        elif prev_id != target_id:
+            _cuda_set_stream(target_id, dst_dev, device_type)
+
+        self._prev_stream_id = prev_id
+        self._prev_device_idx = src_dev
+        self._dst_device_idx = dst_dev
+        self._dst_prev_stream_id = dst_prev_id
+        self._device_type = device_type
 
     def __exit__(self, type: Any, value: Any, traceback: Any):
-        # Local cur_stream variable for type refinement
-        cur_stream = self.stream
-        # If stream is None or no CUDA device available, return
-        if cur_stream is None or self.idx == -1:
+        if torch.jit.is_scripting():
+            cur_stream = self.stream
+            if cur_stream is None or self.idx == -1:
+                return
+            if self.src_prev_stream.device != cur_stream.device:  # type: ignore[union-attr]
+                torch.cuda.set_stream(self.dst_prev_stream)  # type: ignore[arg-type]
+            torch.cuda.set_stream(self.src_prev_stream)  # type: ignore[arg-type]
             return
 
-        # Reset the stream on the original device
-        # and destination device
-        if self.src_prev_stream.device != cur_stream.device:  # type: ignore[union-attr]
-            torch.cuda.set_stream(self.dst_prev_stream)  # type: ignore[arg-type]
-        torch.cuda.set_stream(self.src_prev_stream)  # type: ignore[arg-type]
+        prev_id = self._prev_stream_id
+        if prev_id is None:
+            return
+
+        dst_prev = self._dst_prev_stream_id
+        device_type = self._device_type
+        if dst_prev is not None:
+            _cuda_set_stream(dst_prev, self._dst_device_idx, device_type)
+        _cuda_set_stream(prev_id, self._prev_device_idx, device_type)
 
 
 def stream(stream: Optional["torch.cuda.Stream"]) -> StreamContext:
@@ -988,11 +1072,7 @@ def _set_stream_by_id(stream_id, device_index, device_type):
           device_index (int): device index in topo
           device_type (int): enum device type
     """
-    torch._C._cuda_setStream(
-        stream_id=stream_id,
-        device_index=device_index,
-        device_type=device_type,
-    )
+    torch._C._cuda_setStream(stream_id, device_index, device_type)
 
 
 def set_stream(stream: Stream):
@@ -1006,11 +1086,7 @@ def set_stream(stream: Stream):
     """
     if stream is None:
         return
-    _set_stream_by_id(
-        stream_id=stream.stream_id,
-        device_index=stream.device_index,
-        device_type=stream.device_type,
-    )
+    _set_stream_by_id(stream.stream_id, stream.device_index, stream.device_type)
 
 
 def _parse_visible_devices() -> list[int] | list[str]:
@@ -1398,6 +1474,19 @@ def ipc_collect():
     return torch._C._cuda_ipc_collect()
 
 
+def _stream_from_data(streamdata: tuple[int, int, int]) -> Stream:
+    # Call _CudaStreamBase.__new__ positionally to avoid Stream.__new__
+    # (**kwargs packing, is_built(), super()) and C++ kwargs parsing.
+    # Callers must have already called _lazy_init().
+    if Stream is _CUDA_STREAM_CLS:
+        return _CUDA_STREAM_BASE_NEW(
+            Stream, 0, streamdata[0], streamdata[1], streamdata[2]
+        )
+    return Stream(
+        stream_id=streamdata[0], device_index=streamdata[1], device_type=streamdata[2]
+    )
+
+
 def current_stream(device: Device = None) -> Stream:
     r"""Return the currently selected :class:`Stream` for a given device.
 
@@ -1408,11 +1497,8 @@ def current_stream(device: Device = None) -> Stream:
             (default).
     """
     _lazy_init()
-    streamdata = torch._C._cuda_getCurrentStream(
-        _get_device_index(device, optional=True)
-    )
-    return Stream(
-        stream_id=streamdata[0], device_index=streamdata[1], device_type=streamdata[2]
+    return _stream_from_data(
+        torch._C._cuda_getCurrentStream(_get_device_index(device, optional=True))
     )
 
 
@@ -1426,11 +1512,8 @@ def default_stream(device: Device = None) -> Stream:
             (default).
     """
     _lazy_init()
-    streamdata = torch._C._cuda_getDefaultStream(
-        _get_device_index(device, optional=True)
-    )
-    return Stream(
-        stream_id=streamdata[0], device_index=streamdata[1], device_type=streamdata[2]
+    return _stream_from_data(
+        torch._C._cuda_getDefaultStream(_get_device_index(device, optional=True))
     )
 
 
@@ -1452,11 +1535,10 @@ def get_stream_from_external(data_ptr: int, device: Device = None) -> Stream:
             subsequent launches using this stream may fail.
     """
     _lazy_init()
-    streamdata = torch._C._cuda_getStreamFromExternal(
-        data_ptr, _get_device_index(device, optional=True)
-    )
-    return Stream(
-        stream_id=streamdata[0], device_index=streamdata[1], device_type=streamdata[2]
+    return _stream_from_data(
+        torch._C._cuda_getStreamFromExternal(
+            data_ptr, _get_device_index(device, optional=True)
+        )
     )
 
 
