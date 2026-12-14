@@ -233,11 +233,13 @@ from .ctx_manager import (
 from .descriptors import (
     BoundBuiltinMethodVariable,
     ClassMethodDescriptorVariable,
+    ClassMethodVariable,
     GetSetDescriptorVariable,
     MemberDescriptorVariable,
     MethodDescriptorVariable,
     MethodWrapperVariable,
     PropertyVariable,
+    StaticMethodVariable,
     WrapperDescriptorVariable,
 )
 from .dicts import (
@@ -2045,6 +2047,30 @@ class VariableBuilder:
         elif value is collections.namedtuple:
             self.install_guards(GuardBuilder.ID_MATCH)
             return CollectionsNamedTupleFunction(value, source=self.source)
+        elif istype(value, staticmethod):
+            self.install_guards(GuardBuilder.TYPE_MATCH)
+            result = StaticMethodVariable.from_descriptor(
+                self.tx, value, source=self.source
+            )
+            if SideEffects.cls_supports_mutation_side_effects(type(value)):
+                result = self.tx.output.side_effects.track_object_existing(
+                    value, result
+                )
+            return result
+        elif istype(value, classmethod):
+            self.install_guards(GuardBuilder.TYPE_MATCH)
+            func_source = AttrSource(self.source, "__func__")
+            result = ClassMethodVariable(
+                VariableTracker.build(
+                    self.tx, value.__func__, func_source, realize=True
+                ),
+                source=self.source,
+            )
+            if SideEffects.cls_supports_mutation_side_effects(type(value)):
+                result = self.tx.output.side_effects.track_object_existing(
+                    value, result
+                )
+            return result
         elif (descriptor := bound_builtin_method_descriptor(value)) is not None:
             method_self = value.__self__
             if isinstance(descriptor, types.ClassMethodDescriptorType) and issubclass(
