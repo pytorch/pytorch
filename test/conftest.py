@@ -146,7 +146,7 @@ def pytest_addoption(parser: Parser) -> None:
         default=None,
         dest="nodeid_file",
         metavar="path",
-        help="run only the tests whose node ids are listed, one per line, in this file",
+        help="run only the tests whose node ids are listed (one per line or as a JSON array) in this file",
     )
     parser.addoption(
         "--serial-report-file",
@@ -160,15 +160,34 @@ def pytest_addoption(parser: Parser) -> None:
     shard_addoptions(parser)
 
 
+def read_nodeid_file(path: str) -> set[str]:
+    """Read node ids from a newline-separated file or a JSON array of strings."""
+    with open(path) as f:
+        text = f.read()
+    if text.lstrip().startswith("["):
+        raw = json.loads(text)
+        if not isinstance(raw, list) or not all(isinstance(nid, str) for nid in raw):
+            raise ValueError("expected a JSON array of strings")
+        return set(raw)
+    return {line.strip() for line in text.split("\n") if line.strip()}
+
+
 class NodeidFilePlugin:
     """Selects a fixed set of tests by node id (see --nodeid-file). run_test.py
     uses it to rerun the failures of an xdist pass through its retries."""
 
     def __init__(self, path: str) -> None:
-        with open(path) as f:
-            self.nodeids = {line.strip() for line in f if line.strip()}
+        try:
+            self.nodeids = read_nodeid_file(path)
+        except (OSError, ValueError) as exc:
+            raise pytest.UsageError(f"invalid --nodeid-file {path}: {exc}") from exc
 
+    @pytest.hookimpl(tryfirst=True)
     def pytest_collection_modifyitems(self, config: Config, items: list[Any]) -> None:
+        # Run first so later hooks cannot mask an unmatched --nodeid-file;
+        # still allow genuinely empty collections (e.g. backend-guarded suites).
+        if not items:
+            return
         selected = [item for item in items if item.nodeid in self.nodeids]
         if not selected:
             # An empty selection would exit 5, which run_test.py treats as success.

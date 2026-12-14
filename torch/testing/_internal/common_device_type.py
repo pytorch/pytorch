@@ -356,6 +356,7 @@ class Capability:
 
 
 class DeviceTypeTestBase(TestCase):
+    _selected_test: ClassVar[str | None] = None
     _device_type_at_collection: ClassVar[str | None] = None
     _default_test_setup_at_collection: ClassVar[tuple[type, type, Any, Any] | None] = (
         None
@@ -720,6 +721,10 @@ class DeviceTypeTestBase(TestCase):
     # Creates device-specific tests.
     @classmethod
     def instantiate_test(cls, name, test, *, generic_cls=None):
+        selected = cls._selected_test
+        if selected is not None and not selected.startswith(name + "_"):
+            return
+
         def instantiate_test_helper(
             cls, name, *, test, param_kwargs=None, decorator_fn=lambda _: []
         ):
@@ -847,6 +852,9 @@ class DeviceTypeTestBase(TestCase):
             test_name = (
                 f"{name}{test_suffix}{device_suffix}{_dtype_test_suffix(dtype_kwarg)}"
             )
+            # Several template names can be prefixes of the same requested test.
+            if selected is not None and test_name != selected:
+                continue
             validate_test_name(test_name)
 
             instantiate_test_helper(
@@ -1372,6 +1380,38 @@ def preserves_device_selection(setup):
     return setup
 
 
+def _device_test_target() -> tuple[str, str] | None:
+    # Test modules instantiate their classes before run_tests parses pytest's
+    # arguments. Only honor the hint in the child running this exact selector.
+    key = "_PYTORCH_TEST_DEVICE_TARGET"
+    target = os.environ.get(key)
+    if not target or not sys.argv:
+        return None
+    parts = target.split("::")
+    if len(parts) != 3 or parts[0] != sys.argv[0]:
+        return None
+    del os.environ[key]
+    _, suite, method = parts
+    args = sys.argv[1:]
+    if (
+        not suite.isidentifier()
+        or not method.isidentifier()
+        or "--use-pytest" not in args
+        or "--subprocess" in args
+        or "--collect-only" in args
+        or "-n" in args
+        or args.count("--pytest-single-test") != 1
+    ):
+        return None
+    index = args.index("--pytest-single-test") + 1
+    if index == len(args) or args[index] != target:
+        return None
+    return suite, method
+
+
+_DEVICE_TEST_TARGET = _device_test_target()
+
+
 # Adds 'instantiated' device-specific test cases to the given scope.
 # The tests in these test cases are derived from the generic tests in
 # generic_test_class. This function should be used instead of
@@ -1391,6 +1431,14 @@ def instantiate_device_type_tests(
     allow_mps=False,
     allow_xpu=False,
 ):
+    target = None
+    if (
+        _DEVICE_TEST_TARGET
+        and scope is vars(sys.modules["__main__"])
+        and generic_test_class.__module__ == "__main__"
+        and generic_test_class.__qualname__ == generic_test_class.__name__
+    ):
+        target = _DEVICE_TEST_TARGET
     # Removes the generic test class from its enclosing scope so its tests
     # are not discoverable.
     del scope[generic_test_class.__name__]
@@ -1432,6 +1480,11 @@ def instantiate_device_type_tests(
         if base in (*native, LazyTestBase) and static_device:
             device_type_test_class._device_type_at_collection = base.device_type
         device_type_test_class._device_base = base
+        if target and base in native:
+            # Keep all the class shells and their setup/teardown bindings.
+            device_type_test_class._selected_test = (
+                target[1] if class_name == target[0] else ""
+            )
 
         # Arrange for setUpClass and tearDownClass methods defined both in the test template
         # class and in the generic base to be called. This allows device-parameterized test

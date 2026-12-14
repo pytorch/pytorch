@@ -2414,6 +2414,65 @@ def _get_test_funcs_for_test_class(test_cls):
 
 
 class TestTestParametrization(TestCase):
+    @parametrize("mode", ["exact", "runner", "other", "collect", "subprocess", "multiple"])
+    def test_single_device_target_requires_exact_child(self, mode):
+        from torch.testing._internal.common_device_type import _device_test_target
+
+        key = "_PYTORCH_TEST_DEVICE_TARGET"
+        target = "test_sample.py::ExampleCPU::test_value_cpu"
+        args = ["test_sample.py", "--use-pytest", "--pytest-single-test", target]
+        if mode == "runner":
+            args[0] = "run_test.py"
+        elif mode == "other":
+            args[-1] += "_other"
+        elif mode == "collect":
+            args.append("--collect-only")
+        elif mode == "subprocess":
+            args.append("--subprocess")
+        elif mode == "multiple":
+            args.extend(["--pytest-single-test", target])
+        with unittest.mock.patch.dict(os.environ, {key: target}), unittest.mock.patch.object(sys, "argv", args):
+            expected = ("ExampleCPU", "test_value_cpu") if mode == "exact" else None
+            self.assertEqual(_device_test_target(), expected)
+            if mode == "exact":
+                self.assertNotIn(key, os.environ)
+
+    @parametrize("scope_kind", ["main", "imported", "nested"])
+    @unittest.mock.patch("torch.testing._internal.common_utils.OMIT_SKIPPED_TESTS", False)
+    def test_single_device_test_generation(self, scope_kind):
+        import types
+
+        from torch.testing._internal import common_device_type as cdt
+
+        class Example(TestCase):
+            def test_value(self, device):
+                pass
+
+            @dtypes(torch.float32, torch.float64)
+            @unittest.skip("preserve decorators")
+            def test_value_ref(self, device, dtype):
+                pass
+
+        target = ("ExampleCPU", "test_value_ref_cpu_float64")
+        main = types.ModuleType("__main__")
+        Example.__module__ = "other" if scope_kind == "imported" else "__main__"
+        if scope_kind != "nested":
+            Example.__qualname__ = "Example"
+        scope = vars(main) if scope_kind == "main" else {}
+        scope["Example"] = Example
+        with (
+            unittest.mock.patch.dict(sys.modules, {"__main__": main}),
+            unittest.mock.patch.object(cdt, "_DEVICE_TEST_TARGET", target),
+            unittest.mock.patch.object(cdt, "get_desired_device_type_test_bases", return_value=[CPUTestBase]),
+        ):
+            instantiate_device_type_tests(Example, scope)
+        cls = scope["ExampleCPU"]
+        expected = ["ExampleCPU.test_value_ref_cpu_float64"]
+        if scope_kind != "main":
+            expected.extend(["ExampleCPU.test_value_cpu", "ExampleCPU.test_value_ref_cpu_float32"])
+        self.assertEqual(_get_test_names_for_test_class(cls), sorted(expected))
+        self.assertEqual(cls.test_value_ref_cpu_float64.__unittest_skip_why__, "preserve decorators")
+
     def test_default_names(self):
 
         class TestParametrized(TestCase):
