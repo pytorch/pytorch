@@ -538,6 +538,36 @@ class TestTritonHeuristics(TestCase):
         self.assertEqual(configs[0].kwargs["XBLOCK"], 2048)
         self.assertEqual(configs[0].num_warps, 2)
 
+    def test_pointwise_hinted_config_comes_first(self):
+        # A kernel that keeps its first config instead of being autotuned (e.g.
+        # one compile-time autotuning does not launch) should keep the
+        # one-element-per-thread config that bucketize/searchsorted codegen hints.
+        warp_size = 32
+        device = DeviceProperties(
+            type="cuda",
+            index=0,
+            multi_processor_count=80,
+            cc=80,
+            major=8,
+            max_threads_per_block=1024,
+            warp_size=warp_size,
+        )
+
+        def configs(inductor_meta):
+            return pointwise(
+                {"x": 2048},
+                triton_meta={"device": device},
+                inductor_meta={"max_autotune": True, **inductor_meta},
+                return_configs=True,
+            )
+
+        hint = {AutotuneHint.ONE_ELEMENT_PER_THREAD}
+        hinted = configs({"autotune_hints": hint})
+        plain = configs({})
+        first = hinted[0]
+        self.assertEqual(first.kwargs["XBLOCK"], first.num_warps * warp_size)
+        self.assertEqual(list(map(str, hinted[1:])), list(map(str, plain)))
+
     def test_native_matmul_config_block_numel_limit(self):
         device = DeviceProperties(
             type="cuda",
