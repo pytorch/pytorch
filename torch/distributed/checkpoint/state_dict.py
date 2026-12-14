@@ -829,6 +829,20 @@ def _unflatten_optim_state_dict(
         # Return the reconstructed nested dictionary (empty dict if no keys matched at all)
         return nested_dict
 
+    def _restore_key_types(value: Any, local_value: Any) -> Any:
+        """
+        Flattening converts nested keys to strings. Recover the original key
+        types, e.g., int, from the matching local optimizer state.
+        """
+        if not isinstance(value, dict) or not isinstance(local_value, dict):
+            return value
+        local_key_by_str_key = {str(k): k for k in local_value}
+        restored = {}
+        for k, v in value.items():
+            local_key = local_key_by_str_key.get(k, k)
+            restored[local_key] = _restore_key_types(v, local_value.get(local_key))
+        return restored
+
     state: DictValueType = {}
     pg_state: ListDictValueType = []
     return_osd: OptimizerStateType = {_STATE: state, _PG: pg_state}
@@ -882,7 +896,9 @@ def _unflatten_optim_state_dict(
                         flattened_state_key, state_dict
                     )
                     if reconstructed_value:
-                        param_state[state_name] = reconstructed_value
+                        param_state[state_name] = _restore_key_types(
+                            reconstructed_value, param_state_names[state_name]
+                        )
 
                 if param_state:
                     state[fqn] = param_state
