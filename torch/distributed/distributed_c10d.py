@@ -3526,24 +3526,48 @@ def _coalescing_manager(
         >>>         dist.all_reduce(tensors[i])
         >>> cm.wait()
 
+    Operations issued in a device window may only launch when it closes, so
+    wait on the work the window returns rather than on theirs, and on their
+    futures only after the window has closed. If the body raises or the
+    collectives cannot be coalesced, the window is cancelled: a backend that
+    implements cancellation launches none of the operations the window queued,
+    and a Python backend's window is ended.
+
     .. warning::
        :func:`_coalescing_manager` currently do not support coalescing
        all-reduces with different reduce operators, e.g.  `ReduceOp.SUM` mixed
        with `ReduceOp.PRODUCT`.
     """
     group = group or _get_default_group()
-    op_list = _world.pg_coalesce_state.setdefault(group, [])
-    if op_list:
+    if _world.pg_coalesce_state.get(group):
         raise ValueError(
             "ProcessGroup has non-empty op list at the start of coalescing"
         )
     if device:
         group._start_coalescing(device)
+    # After the start, which may raise: collectives are collected from here on.
+    _world.pg_coalesce_state.setdefault(group, [])
     cm = _CoalescingManager()
-    yield cm
+    try:
+        try:
+            yield cm
+        finally:
+            op_list = _world.pg_coalesce_state.pop(group, [])
+        _finish_coalescing(group, device, async_ops, cm, op_list)
+    except BaseException:
+        if device:
+            group._cancel_coalescing(device)
+        raise
 
+
+def _finish_coalescing(
+    group: ProcessGroup,
+    device: torch.device | None,
+    async_ops: bool,
+    cm: _CoalescingManager,
+    op_list: list[_CollOp],
+) -> None:
     work = None
-    op_list = _world.pg_coalesce_state.pop(group)
     if op_list:
         # Collectives supporting "Fast Path" coalescing are captured.
         # See implementation in corresponding collective APIs.
@@ -3559,8 +3583,6 @@ def _coalescing_manager(
             )
         config = op_list[0].config
         if any(op.config != config for op in op_list):
-            if device:
-                group._end_coalescing(device)
             raise RuntimeError(
                 "Coalescing manager requires all collectives to use the same config"
             )
@@ -3663,8 +3685,10 @@ def _time_estimator(
         )
     backend._start_time_estimate()
     cm = _TimeEstimator()
-    yield cm
-    cm.estimated_time = backend._end_time_estimate()
+    try:
+        yield cm
+    finally:
+        cm.estimated_time = backend._end_time_estimate()
 
 
 def batch_isend_irecv(p2p_op_list: list[P2POp]) -> list[Work]:

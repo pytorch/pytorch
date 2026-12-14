@@ -135,14 +135,19 @@ class WorkNCCL : public c10d::Work {
  protected:
   // Records the start event and opens a "nccl:<coll_name>" profiler event.
   // `inputs` supply its shapes; empty falls back to the retained inputs.
-  void recordStart(
+  virtual void recordStart(
       std::string_view coll_name,
       at::ArrayRef<at::Tensor> inputs = {});
-  void recordEnd();
+  virtual void recordEnd();
+  // Copies a result into the caller's tensor after the collective.
+  virtual void copyOutput(const at::Tensor& dst, const at::Tensor& src);
+  // Completes the future that getFuture() has created.
+  virtual void completeFuture();
 
   friend class ProcessGroupNCCL;
   friend class WorkNCCLQueue;
   friend class WindowNCCL;
+  friend class CoalescedOpWork;
 
  private:
   struct Events;

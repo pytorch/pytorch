@@ -86,6 +86,10 @@ void WindowNCCL::tensor_register(const at::Tensor& tensor, bool owning) {
   checkDeviceAndThrow(tensor);
   TORCH_CHECK(win_ == nullptr, "WindowNCCL: double registration");
   TORCH_CHECK(tensor.is_contiguous(), "WindowNCCL: contiguous tensor required");
+  // Registration waits for a collective, which a window would not launch.
+  TORCH_CHECK(
+      !pg_->coalescing_active_,
+      "WindowNCCL: cannot register inside a coalescing window");
   c10::cuda::CUDAGuard device_guard(pg_->getDevice());
 
   // Each segment from the NCCL mempool is tracked by the allocator hook.
