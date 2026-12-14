@@ -3527,6 +3527,52 @@ class AOTAutogradCacheTests(CacheKeyEquivalenceMixin, InductorTestCase):
             self.assertEqual(counters["aot_autograd"]["autograd_cache_miss"], 1)
             self.assertEqual(counters["aot_autograd"]["autograd_cache_hit"], 1)
 
+    @unittest.skipIf(not torch.distributed.is_available(), "requires distributed")
+    @parametrize("compile_on_one_rank", (False, True))
+    @inductor_config.patch("fx_graph_remote_cache", False)
+    @inductor_config.patch("fx_graph_cache", True)
+    @functorch_config.patch({"enable_autograd_cache": True})
+    def test_dtensor_cache_coordinate(self, compile_on_one_rank):
+        # Without compile_on_one_rank, AOTAutograd bakes the rank's mesh
+        # coordinate into the graph, so another rank on the same local device
+        # string (e.g. CPU or 1 GPU per host) must miss instead of returning
+        # rank 0's shard (#206141). With compile_on_one_rank, the graph is
+        # rank-independent and rank 1 should hit rank 0's entry.
+        from torch.distributed.device_mesh import init_device_mesh
+        from torch.distributed.tensor import DTensor, Replicate, Shard
+
+        def fn(d):
+            return d.redistribute(placements=[Shard(0)]).to_local()
+
+        x = torch.arange(4.0)
+        with torch.compiler.config.patch(compile_on_one_rank=compile_on_one_rank):
+            with _fake_process_group(rank=0, world_size=2):
+                mesh0 = init_device_mesh("cpu", (2,))
+                d0 = DTensor.from_local(x, mesh0, [Replicate()], run_check=False)
+                out = torch.compile(fn, backend="inductor")(d0)
+                self.assertEqual(out, x[:2])
+                self.assertEqual(counters["aot_autograd"]["autograd_cache_miss"], 1)
+                self.assertEqual(counters["aot_autograd"]["autograd_cache_hit"], 0)
+
+                self._clear_dynamo_and_codecache()
+                out = torch.compile(fn, backend="inductor")(d0)
+                self.assertEqual(out, x[:2])
+                self.assertEqual(counters["aot_autograd"]["autograd_cache_miss"], 1)
+                self.assertEqual(counters["aot_autograd"]["autograd_cache_hit"], 1)
+
+            self._clear_dynamo_and_codecache()
+            with _fake_process_group(rank=1, world_size=2):
+                mesh1 = init_device_mesh("cpu", (2,))
+                d1 = DTensor.from_local(x, mesh1, [Replicate()], run_check=False)
+                out = torch.compile(fn, backend="inductor")(d1)
+                self.assertEqual(out, x[2:])
+                if compile_on_one_rank:
+                    self.assertEqual(counters["aot_autograd"]["autograd_cache_miss"], 1)
+                    self.assertEqual(counters["aot_autograd"]["autograd_cache_hit"], 2)
+                else:
+                    self.assertEqual(counters["aot_autograd"]["autograd_cache_miss"], 2)
+                    self.assertEqual(counters["aot_autograd"]["autograd_cache_hit"], 1)
+
     @inductor_config.patch("fx_graph_remote_cache", False)
     @inductor_config.patch("fx_graph_cache", True)
     @functorch_config.patch({"enable_autograd_cache": True})
@@ -5155,6 +5201,38 @@ class AOTAutogradCachePicklerTests(torch._dynamo.test_case.TestCase):
                 cache_key_shard,
                 "DTensor with Replicate() should have different cache key than Shard(0)",
             )
+
+    @unittest.skipIf(not torch.distributed.is_available(), "requires distributed")
+    @parametrize("compile_on_one_rank", (False, True))
+    def test_dtensor_coordinate_cache_key(self, compile_on_one_rank):
+        from torch.distributed.device_mesh import DeviceMesh
+        from torch.distributed.tensor import DTensor, Replicate
+
+        with (
+            _fake_process_group(),
+            torch.compiler.config.patch(compile_on_one_rank=compile_on_one_rank),
+        ):
+            mesh0 = DeviceMesh("cpu", [0, 1])
+            mesh1 = DeviceMesh("cpu", [0, 1], _rank=1)
+            local_tensor = torch.zeros(4, 4)
+            dt0 = DTensor.from_local(
+                local_tensor, mesh0, [Replicate()], run_check=False
+            )
+            dt1 = DTensor.from_local(
+                local_tensor, mesh1, [Replicate()], run_check=False
+            )
+
+            pickler = AOTAutogradCachePickler(
+                torch.fx.GraphModule({}, torch.fx.Graph())
+            )
+            if compile_on_one_rank:
+                self.assertEqual(pickler.get_hash(dt0), pickler.get_hash(dt1))
+            else:
+                self.assertNotEqual(pickler.get_hash(dt0), pickler.get_hash(dt1))
+
+            # XLA meshes omit _coordinate_on_dim and must still hash cleanly.
+            xla_mesh = DeviceMesh("xla", [0, 1], _init_backend=False)
+            self.assertIsInstance(xla_mesh._stable_hash(), str)
 
     def test_reducer_override_fallthrough_for_unpicklable_types(self):
         """
