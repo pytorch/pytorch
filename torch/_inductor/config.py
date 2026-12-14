@@ -1335,8 +1335,10 @@ conv_1x1_as_mm = False
 split_reductions = os.getenv("TORCHINDUCTOR_SPLIT_REDUCTIONS", "1") == "1"
 
 # A deterministic mode that skips any on device benchmarking in Inductor
-# if we know they affect numerics. False does not opt out when deterministic
-# algorithms are enabled for this thread. WARNING: Expect perf hit in this mode.
+# if we know they affect numerics, and by default turns off Triton's FMA
+# contraction (see triton.enable_fp_fusion). False does not opt out when
+# deterministic algorithms are enabled for this thread. WARNING: Expect perf hit
+# in this mode.
 deterministic = os.getenv("TORCHINDUCTOR_DETERMINISTIC") == "1"
 
 
@@ -2086,8 +2088,10 @@ avoid_32bit_indexing_guards: bool = False
 # made while generating it. Choices made before that keep the example's hints, e.g.
 # Reduction.num_splits at lowering and the memory-coalescing analysis that ranks
 # tilings. If the example inputs already exceed int32, only the 64-bit kernel is built,
-# as without this flag.
-# So far covers Triton reduction kernels from the main SIMD codegen path.
+# as without this flag. Unbacked sizes, which have no hint to guard on, already get one
+# 64-bit kernel with no guard; for them, this adds the second compile to get 32-bit
+# speed when the sizes fit.
+# So far covers Triton pointwise and reduction kernels from the main SIMD codegen path.
 # Takes precedence over avoid_32bit_indexing_guards for the kernels it covers;
 # assume_32bit_indexing takes precedence over it. Not applied with the cpp or FX
 # wrapper or triton.autotune_at_compile_time.
@@ -2439,6 +2443,12 @@ class triton:
     # heuristics/template/tlx.py fails cleanly otherwise).
     tlx_mode: Literal["allow", "force"] | None = tlx_mode_default()
 
+    # Use integer comparison facts from load masks to simplify load indices.
+    # Tracks lt/le/gt/ge and and_/logical_and. Constant bounds folded by index
+    # propagation carry no index expression; generic to_dtype drops it; and a
+    # potentially narrowing int64-to-int32 cast clears it.
+    mask_aware_index_simplification = False
+
     # Use cudagraphs on output code
     cudagraphs = os.environ.get("TORCHINDUCTOR_CUDAGRAPHS") == "1"
 
@@ -2580,10 +2590,19 @@ class triton:
     autotune_pointwise = True
 
     # Let Triton contract multiply-adds in Inductor's generated kernels into FMAs.
-    # Which multiply-adds become FMAs can depend on the block size, so disable this
-    # for results that do not depend on the configs autotuning picks.
-    # emulate_precision_casts also disables it.
-    enable_fp_fusion = os.environ.get("TORCHINDUCTOR_ENABLE_FP_FUSION", "1") == "1"
+    # Which multiply-adds become FMAs can depend on the block size, so results can
+    # depend on the configs autotuning picks.
+    #   None (default): contract, except in deterministic and batch-invariant mode.
+    #   True: contract, even in deterministic and batch-invariant mode. For
+    #     workloads whose numerics baselines predate deterministic mode turning
+    #     contraction off.
+    #   False: never contract.
+    # emulate_precision_casts turns contraction off regardless. Explicit FMAs
+    # (tl.fma, e.g. in triton_helpers) are kept either way.
+    # fbcode defaults to True until internal deterministic-mode baselines move.
+    enable_fp_fusion: bool | None = get_tristate_env(
+        "TORCHINDUCTOR_ENABLE_FP_FUSION", True if is_fbcode() else None
+    )
 
     # max autotune gemm with cublasLt
     autotune_cublasLt = True
@@ -2964,6 +2983,54 @@ class triton:
         os.environ.get("TORCHINDUCTOR_SM100_OUTER_REDUCTION_R0_BLOCK_8", "0") == "1"
     )
 
+    # Extra autotuning configs for generated Triton kernels, as plain data rules
+    # parsed by torch._inductor.kernel_configs.kernel_config_rules and read by the
+    # default InductorChoices.extra_kernel_configs.
+    #
+    # Recommended setting for B300/GB300 (compute capability 10.3), derived from
+    # comprehensively benchmarking the inductor kernels of 13 top internal Ads
+    # ranking models on GB300. Every kernel was timed over a grid of block sizes
+    # and warp counts. For each kernel type, the 3 configs below and the one that
+    # heuristics/triton_codegen adds by default on compute capability 10.0 and
+    # 10.3 are the 4 configs that saved the most kernel time in total; the 3 are
+    # listed in order of added saving. They are not on by default because every
+    # added config is compiled before autotuning, which lengthens cold compiles.
+    # Enable them per model by setting this option to:
+    #   {"version": 1, "rules": [
+    #       {"kind": "REDUCTION", "hint": "INNER", "configs": [
+    #           {"block": {"x": 1, "r0_": 4096}, "num_warps": 16},
+    #           {"block": {"x": 1, "r0_": 2048}, "num_warps": 4},
+    #           {"block": {"x": 1, "r0_": 2048}, "num_warps": 16}]},
+    #       {"kind": "REDUCTION", "hint": "OUTER", "configs": [
+    #           {"block": {"x": 64, "r0_": 8}, "num_warps": 2},
+    #           {"block": {"x": 8, "r0_": 128}, "num_warps": 4},
+    #           {"block": {"x": 128, "r0_": 8}, "num_warps": 2}]},
+    #       {"kind": "REDUCTION", "hint": "DEFAULT", "configs": [
+    #           {"block": {"x": 32, "r0_": 16}, "num_warps": 4},
+    #           {"block": {"x": 2, "r0_": 1024}, "num_warps": 2},
+    #           {"block": {"x": 128, "r0_": 8}, "num_warps": 2}]},
+    #       {"kind": "PERSISTENT_REDUCTION", "hint": "INNER", "configs": [
+    #           {"block": {"x": 4}, "num_warps": 1},
+    #           {"block": {"x": 8}, "num_warps": 1},
+    #           {"block": {"x": 1}, "num_warps": 2}]},
+    #       {"kind": "POINTWISE", "ndim": 1, "configs": [
+    #           {"block": {"x": 4096}, "num_warps": 4},
+    #           {"block": {"x": 128}, "num_warps": 4},
+    #           {"block": {"x": 512}, "num_warps": 4}]},
+    #       {"kind": "POINTWISE", "hint": "SQUARE", "ndim": 2, "configs": [
+    #           {"block": {"x": 32, "y": 16}, "num_warps": 16},
+    #           {"block": {"x": 64, "y": 64}, "num_warps": 8},
+    #           {"block": {"x": 64, "y": 32}, "num_warps": 16}]},
+    #       {"kind": "POINTWISE", "hint": "DEFAULT", "ndim": 2, "configs": [
+    #           {"block": {"x": 64, "y": 64}, "num_warps": 4},
+    #           {"block": {"x": 32, "y": 64}, "num_warps": 4},
+    #           {"block": {"x": 64, "y": 16}, "num_warps": 4}]},
+    #   ]}
+    extra_kernel_configs: dict[str, Any] = {}
+    # Raise instead of warning when extra_kernel_configs or an
+    # InductorChoices.extra_kernel_configs override targets another API version.
+    strict_kernel_config_version: bool = False
+
 
 class aot_inductor:
     """
@@ -3041,6 +3108,14 @@ class aot_inductor:
 
     # flag to decide whether to create a submodule for constant graph.
     use_runtime_constant_folding: bool = False
+
+    # Whether to run the slow max-autotune passes and combo-kernel
+    # benchmarking for the constant-folding graph. That graph runs once at
+    # model load to pre-transform weights, so benchmarking many kernel
+    # configs for it spends compile time on kernels whose runtime does not
+    # recur. When False (the default), the constant graph is compiled with
+    # only default autotuning; set to True to tune it like the main graph.
+    autotune_const_graph: bool = False
 
     # Fail the compile unless AOTI's CUDA graph runtime can capture and correctly
     # replay the whole model, so it can run through
@@ -3494,19 +3569,22 @@ class rocm:
     # Read once at config import from TORCHINDUCTOR_ORIGAMI; on unless that is
     # set to something other than "1".
     #
-    # config.patch behaviour:
-    #   patching to False  -- disables origami at call time (_origami_enabled()).
-    #   patching to True   -- no effect; the rocm-origami import is cached at
-    #                         heuristics/template/triton.py load time and cannot
-    #                         be re-triggered by a runtime patch.
+    # config.patch behaviour: every origami call site in
+    # heuristics/template/triton.py checks _origami_enabled(), which reads this
+    # knob at call time. Patching to True or False therefore takes effect for
+    # the compiles inside the patch only; TORCHINDUCTOR_ORIGAMI merely sets
+    # this default at config import.
     #
-    # The package is loaded only when all of these hold:
+    # The package is imported on first use, once per process, when all hold:
     #   - IS_ROCM (torch.version.hip is not None)
-    #   - config.max_autotune
-    #   - config.rocm.origami (this knob)
-    #   - rocm-origami is installed (else the import gate sets it inert)
+    #   - this knob is on when a consumer reaches the origami path
+    #   - a consumer runs: GEMM templates are only generated under
+    #     max_autotune or max_autotune_gemm; FlexAttention needs max_autotune.
+    #     Enabling either via config.patch or torch.compile(mode=...) works.
+    #   - rocm-origami is installed and compatible (else Origami stays inert)
     # Each consumer has additional gates. GEMM requires its DEFAULT search space
-    # and warns when EXHAUSTIVE bypasses it. FlexAttention currently requires its
+    # and logs at info level (once per process) when EXHAUSTIVE bypasses it.
+    # FlexAttention currently requires its
     # DEFAULT search space, the stock config lookup, and a static, dense,
     # contiguous forward problem on a target listed in _ORIGAMI_FLEX_TARGETS
     # (currently gfx950) within that target's measured shape domain: equal QK/V

@@ -71,6 +71,7 @@ from fx.test_gradual_type import (  # noqa: F401  # noqa: F401
     AnnotationsTest,
     TypeCheckerTest,
 )
+from fx.test_hop_schema_pickle import TestHopSchemaPickle  # noqa: F401
 from fx.test_matcher_utils import TestMatcher  # noqa: F401
 from fx.test_opaque_infrastructure import TestOpaqueInfrastructure  # noqa: F401
 from fx.test_pass_infra import TestPassManager  # noqa: F401
@@ -6927,6 +6928,16 @@ class TestFunctionalTracing(JitTestCase):
         "embedding_bag": CONTROL_FLOW,
         "feature_alpha_dropout": CONTROL_FLOW,
         "gaussian_nll_loss": CONTROL_FLOW,
+        "flex_bmm": (RuntimeError, r"kernel_options must be a dict, got Proxy"),
+        "flex_grouped_mm": (
+            RuntimeError,
+            r"kernel_options must be a dict, got Proxy",
+        ),
+        "flex_mm": (RuntimeError, r"kernel_options must be a dict, got Proxy"),
+        "flex_scaled_mm": (
+            RuntimeError,
+            r"kernel_options must be a dict, got Proxy",
+        ),
         "glu": CONTROL_FLOW,
         "grid_sample": CONTROL_FLOW,
         "group_norm": CONTROL_FLOW,
