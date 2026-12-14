@@ -44,6 +44,7 @@ from .base import Member, Method, readonly_setter, ValueMutationNew, VariableTra
 from .constant import ConstantVariable
 from .dicts import DictViewSetSlots
 from .hashable import HashableTracker, is_hashable
+from .iter import DictKeysIterator, DictViewIterator, SetIterator
 from .object_protocol import pyanyset_check, pyset_check, repr_guard
 
 
@@ -88,6 +89,7 @@ class BaseSetVariable(VariableTracker):
 
     CONTAINS_GUARD = GuardBuilder.SET_CONTAINS
     NOT_CONTAINS_GUARD = GuardBuilder.SET_NOT_CONTAINS
+    iterator_cls: type[DictViewIterator] = SetIterator
 
     _nonvar_fields = {
         # Same reason as ConstDictVariable.original_items: a construction-time
@@ -459,11 +461,9 @@ class BaseSetVariable(VariableTracker):
         raise RuntimeError("Illegal to getitem on a set")
 
     def tp_iter_impl(self, tx: "InstructionTranslatorBase") -> VariableTracker:
-        from .iter import SetIterator
-
         if self.source and not is_constant_source(self.source):
             tx.output.guard_on_key_order.add(self.source)
-        return SetIterator.create(self.items)
+        return self.iterator_cls.create(self.items)
 
     def nb_or_impl(
         self,
@@ -923,6 +923,8 @@ class OrderedSetVariable(BaseSetVariable):  # noqa: RVT001
     """
 
     _cpython_type = OrderedSet
+    # OrderedSet.__iter__ returns iter(self._dict).
+    iterator_cls = DictKeysIterator
 
     def method_flags_type(self) -> type:
         # OrderedSet is pure-Python (no C ml_flags); its named methods mirror
@@ -952,9 +954,7 @@ class OrderedSetVariable(BaseSetVariable):  # noqa: RVT001
         pass
 
     def tp_iter_impl(self, tx: "InstructionTranslatorBase") -> VariableTracker:
-        from .iter import SetIterator
-
-        return SetIterator.create(self.items)
+        return self.iterator_cls.create(self.items)
 
     def debug_repr(self) -> str:
         if not self.items:
@@ -1318,6 +1318,8 @@ class DictKeySetVariable(DictViewSetSlots, BaseSetVariable):
     and friends) accept any iterable rather than requiring another set.
     ref: https://github.com/python/cpython/blob/v3.13.0/Objects/dictobject.c#L4667-L4790
     """
+
+    iterator_cls = DictKeysIterator
 
     def debug_repr(self) -> str:
         if not self.items:
