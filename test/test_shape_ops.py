@@ -866,10 +866,16 @@ class TestShapeOps(TestCase):
         ):
             x.repeat(-1)
 
+        with self.assertRaisesRegex(
+            RuntimeError,
+            "Trying to create tensor with negative dimension",
+        ):
+            x.repeat(2**62, -1)
+
     @expectedFailureMPS
     def test_repeat_overflow_dims(self, device):
         x = torch.ones(4, device=device)
-        with self.assertRaisesRegex(ValueError, "overflow"):
+        with self.assertRaisesRegex(ValueError, "overflows for input size"):
             x.repeat(2**62)
         with self.assertRaisesRegex(ValueError, "has too many elements"):
             torch.ones(1, device=device).repeat(2**32, 2**32)

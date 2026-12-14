@@ -1898,13 +1898,13 @@ Tensor repeat(const Tensor& self, IntArrayRef repeats) {
     int64_t dim_size;
     TORCH_CHECK_VALUE(
         !c10::mul_overflows(padded_size[idx], repeats[idx], &dim_size),
-        "repeat: size of dimension ",
+        "repeat: repeats[",
         idx,
-        " (",
-        padded_size[idx],
-        ") times repeat count (",
+        "] (",
         repeats[idx],
-        ") is too large.");
+        ") overflows for input size (",
+        padded_size[idx],
+        ") at that index.");
     target_size[idx] = dim_size;
   }
 
