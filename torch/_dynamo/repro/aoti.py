@@ -34,6 +34,7 @@ from torch._dynamo.debug_utils import (
     device_system_info_comment,
     extra_imports,
     generate_config_string,
+    generate_custom_op_libraries_string,
     generate_env_vars_string,
     helper_for_dump_minify,
     InputReader,
@@ -250,7 +251,7 @@ def generate_compiler_repro_exported_program(
 import torch
 import torch._inductor.inductor_prims
 
-{generate_config_string(stable_output=stable_output)}
+{generate_custom_op_libraries_string(stable_output=stable_output)}{generate_config_string(stable_output=stable_output)}
 
 isolate_fails_code_str = None
 

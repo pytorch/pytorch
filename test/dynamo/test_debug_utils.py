@@ -149,6 +149,68 @@ class TestDebugUtils(TestCase):
                 exec(compile(imports, f"<{name}>", "exec"), namespace)
                 self.assertEqual(eval("math.floor(3 / 2)", namespace), 1)
 
+    def test_repro_custom_op_libraries(self):
+        from torch._dynamo.repro.after_aot import generate_compiler_repro_string
+        from torch._dynamo.repro.after_dynamo import generate_dynamo_fx_repro_string
+        from torch._dynamo.repro.aoti import generate_compiler_repro_exported_program
+
+        gm = torch.fx.symbolic_trace(lambda x: x + 1)
+        args = [torch.ones(1)]
+        ep = torch.export.export(gm, tuple(args))
+        with TemporaryDirectoryName() as root:
+            missing = os.path.join(root, "missing.so")
+            generators = (
+                lambda stable: generate_compiler_repro_string(
+                    gm, args, stable_output=stable
+                ),
+                lambda stable: generate_dynamo_fx_repro_string(
+                    gm, args, "eager", stable_output=stable
+                ),
+                lambda stable: generate_compiler_repro_exported_program(
+                    ep, save_dir=root, stable_output=stable
+                ),
+            )
+            for generate in generators:
+                with patch.object(torch.ops, "loaded_libraries", set()):
+                    for stable in (False, True):
+                        source = generate(stable)
+                        self.assertNotIn("_pending_libs", source)
+                        self.assertNotIn("custom op libraries omitted", source)
+                with patch.object(torch.ops, "loaded_libraries", {missing}):
+                    source = generate(False)
+                    stable_source = generate(True)
+                    block = debug_utils.generate_custom_op_libraries_string()
+                self.assertIn(block, source)
+                self.assertNotIn(missing, stable_source)
+                self.assertIn("custom op libraries omitted", stable_source)
+                self.assertNotIn("_pending_libs", stable_source)
+                ast.parse(source)
+                ast.parse(stable_source)
+                if "torch.export.load(" in source:
+                    self.assertLess(
+                        source.index(block), source.index("torch.export.load(")
+                    )
+                with self.assertWarnsRegex(
+                    UserWarning, "Could not load custom op library"
+                ):
+                    exec(block, {"torch": torch})
+
+    def test_repro_library_dependencies(self):
+        def load(path):
+            if path == "missing" or (path == "a" and "b" not in loaded):
+                raise OSError("wrapper") from OSError("undefined symbol")
+            loaded.append(path)
+
+        loaded = []
+        with (
+            patch.object(torch.ops, "loaded_libraries", {"a", "b", "missing"}),
+            patch.object(torch.ops, "load_library", side_effect=load),
+            self.assertWarnsRegex(UserWarning, "missing.*undefined symbol") as caught,
+        ):
+            exec(debug_utils.generate_custom_op_libraries_string(), {"torch": torch})
+        self.assertEqual(loaded, ["b", "a"])
+        self.assertEqual(len(caught.warnings), 1)
+
     def test_cast_model_to_fp64_dtype_args(self):
         # Test that dtype arguments are converted to fp64
 
@@ -908,18 +970,10 @@ instantiate_device_type_tests(
 )
 
 
-class TestInductorConfigOverrideIntegration(TestCase):
-    hw_classification = HardwareClassification.ACCELERATOR
+class TestConfigRouters(TestCase):
+    hw_classification = HardwareClassification.GENERIC
 
-    def setUp(self):
-        super().setUp()
-        torch._dynamo.reset()
-
-    def tearDown(self):
-        torch._dynamo.reset()
-        super().tearDown()
-
-    def test_config_router_single_graph(self, device):
+    def test_config_router_single_graph(self):
         from torch._dynamo.graph_id_filter import GraphConfigRouter
 
         router = GraphConfigRouter("0:triton.cudagraph_skip_dynamic_graphs=False")
@@ -929,7 +983,7 @@ class TestInductorConfigOverrideIntegration(TestCase):
         )
         self.assertIsNone(router.get_value_for_graph(1))
 
-    def test_config_router_multiple_options(self, device):
+    def test_config_router_multiple_options(self):
         from torch._dynamo.graph_id_filter import GraphConfigRouter
 
         router = GraphConfigRouter(
@@ -940,7 +994,7 @@ class TestInductorConfigOverrideIntegration(TestCase):
             {"triton.cudagraphs": False, "triton.cudagraph_trees": False},
         )
 
-    def test_config_router_comparison(self, device):
+    def test_config_router_comparison(self):
         from torch._dynamo.graph_id_filter import GraphConfigRouter
 
         router = GraphConfigRouter(">1:triton.cudagraphs=True")
@@ -948,7 +1002,7 @@ class TestInductorConfigOverrideIntegration(TestCase):
         self.assertIsNone(router.get_value_for_graph(1))
         self.assertEqual(router.get_value_for_graph(2), {"triton.cudagraphs": True})
 
-    def test_config_router_range(self, device):
+    def test_config_router_range(self):
         from torch._dynamo.graph_id_filter import GraphConfigRouter
 
         router = GraphConfigRouter("1-3:triton.cudagraphs=False")
@@ -958,7 +1012,7 @@ class TestInductorConfigOverrideIntegration(TestCase):
         self.assertEqual(router.get_value_for_graph(3), {"triton.cudagraphs": False})
         self.assertIsNone(router.get_value_for_graph(4))
 
-    def test_config_router_value_types(self, device):
+    def test_config_router_value_types(self):
         from torch._dynamo.graph_id_filter import GraphConfigRouter
 
         router = GraphConfigRouter(
@@ -971,7 +1025,7 @@ class TestInductorConfigOverrideIntegration(TestCase):
         self.assertEqual(config["str_opt"], "hello")
         self.assertIsNone(config["none_opt"])
 
-    def test_config_router_aggregation(self, device):
+    def test_config_router_aggregation(self):
         from torch._dynamo.graph_id_filter import GraphConfigRouter
 
         router = GraphConfigRouter("0:a=1;>=0:b=2")
@@ -980,20 +1034,20 @@ class TestInductorConfigOverrideIntegration(TestCase):
         # Graph 1 matches only the second rule
         self.assertEqual(router.get_value_for_graph(1), {"b": 2})
 
-    def test_config_router_conflict_raises(self, device):
+    def test_config_router_conflict_raises(self):
         from torch._dynamo.graph_id_filter import GraphConfigRouter
 
         with self.assertRaisesRegex(ValueError, "Conflicting config override"):
             GraphConfigRouter("0:a=1;>=0:a=2")
 
-    def test_config_router_same_value_no_conflict(self, device):
+    def test_config_router_same_value_no_conflict(self):
         from torch._dynamo.graph_id_filter import GraphConfigRouter
 
         router = GraphConfigRouter("0:a=1;>=0:a=1")
         self.assertEqual(router.get_value_for_graph(0), {"a": 1})
         self.assertEqual(router.get_value_for_graph(1), {"a": 1})
 
-    def test_config_router_aggregation_multiple_rules(self, device):
+    def test_config_router_aggregation_multiple_rules(self):
         from torch._dynamo.graph_id_filter import GraphConfigRouter
 
         router = GraphConfigRouter("0:a=1;1:b=2;>=0:c=3")
@@ -1001,25 +1055,37 @@ class TestInductorConfigOverrideIntegration(TestCase):
         self.assertEqual(router.get_value_for_graph(1), {"b": 2, "c": 3})
         self.assertEqual(router.get_value_for_graph(2), {"c": 3})
 
-    def test_backend_router_conflict_raises(self, device):
+    def test_backend_router_conflict_raises(self):
         from torch._dynamo.graph_id_filter import GraphBackendRouter
 
         with self.assertRaisesRegex(ValueError, "Conflicting backend override"):
             GraphBackendRouter("0-5:eager;3-10:inductor")
 
-    def test_backend_router_same_backend_no_conflict(self, device):
+    def test_backend_router_same_backend_no_conflict(self):
         from torch._dynamo.graph_id_filter import GraphBackendRouter
 
         router = GraphBackendRouter("0:eager;>=0:eager")
         self.assertIsNotNone(router.get_value_for_graph(0))
 
-    def test_get_inductor_config_override_empty(self, device):
+    def test_get_inductor_config_override_empty(self):
         from torch._dynamo.graph_id_filter import (
             get_inductor_config_override_for_compile_id,
         )
 
         result = get_inductor_config_override_for_compile_id(None, "")
         self.assertIsNone(result)
+
+
+class TestInductorConfigOverrideIntegration(TestCase):
+    hw_classification = HardwareClassification.ACCELERATOR
+
+    def setUp(self):
+        super().setUp()
+        torch._dynamo.reset()
+
+    def tearDown(self):
+        torch._dynamo.reset()
+        super().tearDown()
 
     def test_combined_backend_and_config_override(self, device):
         """
@@ -1884,10 +1950,10 @@ instantiate_device_type_tests(
 
 
 class TestStorageManifestDevice(TestCase):
-    hw_classification = HardwareClassification.CUDA
+    hw_classification = HardwareClassification.ACCELERATOR
 
     @parametrize("compression", [None, "zstd"])
-    def test_cpu_storage_replays_on_cuda(self, device, compression):
+    def test_cpu_storage_replays_on_device(self, device, compression):
         if compression == "zstd" and not zstd_available():
             self.skipTest("zstandard is not available")
         expected = torch.ones(4096)
@@ -1934,7 +2000,7 @@ class TestStorageManifestDevice(TestCase):
         self.assertEqual(loaded_view.cpu(), view + 3)
 
 
-instantiate_device_type_tests(TestStorageManifestDevice, globals(), only_for=("cuda",))
+instantiate_device_type_tests(TestStorageManifestDevice, globals(), allow_xpu=True)
 
 
 if __name__ == "__main__":

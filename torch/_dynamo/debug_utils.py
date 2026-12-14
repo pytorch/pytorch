@@ -592,6 +592,37 @@ def device_system_info_comment(args: Sequence[Any] = ()) -> str:
     return _device_system_info_comment(accelerator.type)
 
 
+def generate_custom_op_libraries_string(*, stable_output: bool = False) -> str:
+    """Reload libraries in repros, retrying dependents after a successful load."""
+    libraries = torch.ops.loaded_libraries
+    if not libraries:
+        return ""
+    if stable_output:
+        return "# custom op libraries omitted due to stable_output=True\n\n"
+
+    # loaded_libraries is a set, so the original dependency order is lost.
+    return f"""import warnings
+
+_pending_libs = {sorted(libraries)!r}
+while _pending_libs:
+    _errors = {{}}
+    for _lib in _pending_libs:
+        try:
+            torch.ops.load_library(_lib)
+        except OSError as _exc:
+            _errors[_lib] = _exc.__cause__ or _exc
+    if len(_errors) == len(_pending_libs):
+        for _lib, _error in _errors.items():
+            warnings.warn(
+                f"Could not load custom op library {{_lib!r}}: {{_error}}. "
+                "Its operators may be unavailable."
+            )
+        break
+    _pending_libs = list(_errors)
+
+"""
+
+
 def generate_env_vars_string(*, stable_output: bool = False) -> str:
     """
     Generate a string configuration for environment variables related to Dynamo, Inductor, and Triton.

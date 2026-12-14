@@ -37,6 +37,7 @@ from torch._dynamo.debug_utils import (
     BuckTargetWriter,
     extra_imports,
     generate_config_string,
+    generate_custom_op_libraries_string,
     generate_env_vars_string,
     helper_for_dump_minify,
     InputReader,
@@ -224,7 +225,7 @@ import torch._dynamo
 from torch._dynamo.testing import rand_strided
 from torch._dynamo.debug_utils import run_fwd_maybe_bwd
 
-{generate_config_string(stable_output=stable_output)}
+{generate_custom_op_libraries_string(stable_output=stable_output)}{generate_config_string(stable_output=stable_output)}
 
 {extra_imports}
 
