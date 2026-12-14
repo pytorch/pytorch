@@ -218,6 +218,8 @@ class TestCompileOnOneRank(DTensorTestBase):
     @compiler_config.patch(compile_on_one_rank=True)
     def test_collective_reads_its_group_from_the_graph_input(self):
         # https://github.com/pytorch/pytorch/issues/209344
+        if self.world_size < 4:
+            self.skipTest("needs four ranks")
         tp = [dist.new_group(r) for r in ([0, 1], [2, 3])][self.rank // 2]
         dp = [dist.new_group(r) for r in ([0, 2], [1, 3])][self.rank % 2]
 
@@ -249,15 +251,21 @@ class TestCompileOnOneRank(DTensorTestBase):
     @with_comms
     @compiler_config.patch(compile_on_one_rank=True)
     def test_group_of_another_size_recompiles(self):
+        from torch._dynamo.testing import CompileCounterWithBackend
+
+        if self.world_size < 4:
+            self.skipTest("needs four ranks")
         pair = [dist.new_group(r) for r in ([0, 1], [2, 3])][self.rank // 2]
 
         def f(x, group):
-            return funcol.all_gather_tensor(x, 0, group) + 0
+            return funcol.all_gather_tensor(x, 0, group)
 
-        opt = torch.compile(f, backend="aot_eager")
+        cnt = CompileCounterWithBackend("aot_eager")
+        opt = torch.compile(f, backend=cnt)
         x = torch.full((1,), float(self.rank), device=self.device_type)
         for group in (pair, dist.distributed_c10d._get_default_group()):
             self.assertEqual(opt(x, group), f(x, group))
+        self.assertEqual(cnt.frame_count, 2)
 
     @with_comms
     @compiler_config.patch(compile_on_one_rank=True)

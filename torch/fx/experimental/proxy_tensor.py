@@ -515,8 +515,8 @@ def get_proxy_slot(
         # created (e.g. output flattening in unwrap_tensor_subclasses calls
         # maybe_to_fake_obj which always mints a fresh wrapper), or an op may
         # have been handed the real object itself (pybind's toIValue unwraps a
-        # FakeScriptObject argument).  Fall back to the real-object dedup map
-        # that set_proxy_slot maintains.
+        # FakeScriptObject of a ProcessGroup).  Fall back to the real-object
+        # dedup map that set_proxy_slot maintains.
         real_obj = obj.real_obj if isinstance(obj, FakeScriptObject) else obj
         value = tracer._opaque_real_obj_proxy.get(id(real_obj))
 
