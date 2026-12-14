@@ -15,8 +15,9 @@
 
 namespace torch::distributed::ibverbs {
 
-// A failed verbs call, with its errno. Python gets an IbVerbsError, which is an
-// OSError and a torch.distributed.DistNetworkError.
+// A failed verbs call, with its errno. Python bindings in _distributed_ibverbs
+// translate it to IbVerbsError, which inherits OSError and
+// torch.distributed.DistNetworkError.
 class TORCH_API IbVerbsError : public c10::DistNetworkError {
  public:
   IbVerbsError(int errnum, std::string message)
