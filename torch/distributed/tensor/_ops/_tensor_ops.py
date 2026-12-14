@@ -1,5 +1,6 @@
 # mypy: allow-untyped-defs
 # Copyright (c) Meta Platforms, Inc. and affiliates
+import functools
 from collections.abc import Callable, Sequence, Sized
 from typing import cast
 
@@ -984,6 +985,20 @@ def stack_strategy(op_schema: OpSchema) -> StrategyType:
     follow_placements = _derive_follow_placements_from_tuple_strategy(
         op_schema.op, input_tuple_strategy
     )
+    # Type promotion casts every input to the result dtype, which must keep
+    # the Partial (e.g. a real Partial("max") cannot become a complex one).
+    dtypes = [strategy.tensor_meta.dtype for strategy in input_strategies]
+    out_dtype = functools.reduce(torch.promote_types, dtypes)
+    follow_placements = [
+        Replicate()
+        if isinstance(p, Partial)
+        and any(
+            partial_needs_reduce_for_dtype_cast(p.reduce_op, dtype, out_dtype)
+            for dtype in dtypes
+        )
+        else p
+        for p in follow_placements
+    ]
 
     # create op strategy base on the follow placements
     op_strategy = OpStrategy([])
@@ -1064,7 +1079,16 @@ def cat_single_dim_strategy(
                     for legacy_empty in legacy_empty_inputs
                 ]
             )
+    # Type promotion casts every input to the result dtype, which must keep
+    # the Partial (e.g. a real Partial("max") cannot become a complex one).
+    out_dtype = functools.reduce(torch.promote_types, (m.dtype for m in input_list))
     for reduce_op in _PARTIAL_PASS_THROUGH_REDUCE_OPS:
+        if any(
+            partial_needs_reduce_for_dtype_cast(reduce_op, meta.dtype, out_dtype)
+            for meta, legacy_empty in zip(input_list, legacy_empty_inputs)
+            if not legacy_empty
+        ):
+            continue
         single_dim_strategies.append(
             [Partial(reduce_op)]  # pyrefly: ignore [bad-argument-type]
             + [

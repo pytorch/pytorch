@@ -167,6 +167,17 @@ def _register_single_dim_pointwise(
             if op in (aten.copy_.default, prims.copy_to.default)
             else kwargs.get("out")
         )
+        # Complex numbers are unordered, so c10d cannot reduce a complex
+        # Partial("max"/"min"). Without an out/dst, a complex operand makes
+        # the result complex (e.g. logaddexp of a real Partial("max") and a
+        # complex Replicate).
+        result_metas = [dst] if isinstance(dst, TensorMeta) else args
+        if any(isinstance(m, TensorMeta) and m.dtype.is_complex for m in result_metas):
+            strategies = [
+                s
+                for s in strategies
+                if not (isinstance(s[0], Partial) and s[0].reduce_op in ("max", "min"))
+            ]
         if isinstance(dst, TensorMeta):
             metas = [arg for arg in args if isinstance(arg, TensorMeta)]
             for i, row in enumerate(strategies):
