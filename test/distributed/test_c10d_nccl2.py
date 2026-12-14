@@ -43,6 +43,7 @@ from torch.testing._internal.common_distributed import (
 )
 from torch.testing._internal.common_utils import (
     get_cycles_per_ms,
+    HardwareClassification,
     instantiate_parametrized_tests,
     IS_FBCODE,
     IS_SANDCASTLE,
@@ -770,6 +771,65 @@ class ProcessGroupNCCL2Test(MultiProcContinuousTest):
                 store.set(f"barrier_block_go_{i}", "1")
             torch.cuda.synchronize(self.device)
             self.assertTrue(work.is_completed())
+
+
+@unittest.skipUnless(TEST_CUDA and not TEST_WITH_ROCM, "requires CUDA")
+class ProcessGroupNCCL2SingleRankWorkLifetimeTest(TestCase):
+    hw_classification = HardwareClassification.CUDA
+
+    @contextlib.contextmanager
+    def _native_group(self) -> Iterator[torch.device]:
+        if torch.cuda.get_allocator_backend() != "native":
+            self.skipTest("requires the native CUDA caching allocator")
+        if os.getenv("PYTORCH_NO_CUDA_MEMORY_CACHING") == "1":
+            self.skipTest("requires enabled CUDA memory caching")
+
+        device = torch.device("cuda", 0)
+        with torch.cuda.device(device):
+            dist.init_process_group(
+                "nccl2",
+                rank=0,
+                world_size=1,
+                store=dist.HashStore(),
+                device_id=device,
+                timeout=timedelta(seconds=30),
+            )
+            try:
+                yield device
+            finally:
+                try:
+                    torch.cuda.synchronize(device)
+                finally:
+                    dist.destroy_process_group()
+
+    @requires_nccl()
+    def test_all_reduce_future_releases_in_place_input(self) -> None:
+        from torch.multiprocessing.reductions import StorageWeakRef
+
+        with self._native_group() as device:
+            tensor = torch.ones(16, device=device)
+            storage = StorageWeakRef(tensor.untyped_storage())
+            work = dist.all_reduce(tensor, async_op=True)
+            future = work.get_future()
+            del tensor, work, future
+            self.assertTrue(
+                storage.expired(), "in-place all-reduce retained its input storage"
+            )
+
+    @requires_nccl()
+    def test_all_gather_future_keeps_input_only_storage(self) -> None:
+        from torch.multiprocessing.reductions import StorageWeakRef
+
+        with self._native_group() as device:
+            tensor = torch.ones(16, device=device)
+            outputs = [torch.empty_like(tensor)]
+            storage = StorageWeakRef(tensor.untyped_storage())
+            work = dist.all_gather(outputs, tensor, async_op=True)
+            future = work.get_future()
+            del tensor, work, future
+            self.assertFalse(
+                storage.expired(), "all-gather released its input-only storage"
+            )
 
 
 @instantiate_parametrized_tests
