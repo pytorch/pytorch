@@ -90,6 +90,7 @@ from ..source import (
 )
 from ..utils import (
     _is_tensorify_enabled,
+    check_constant_args,
     check_positional,
     check_unspec_or_constant_args,
     fqn,
@@ -3929,9 +3930,7 @@ class TorchInGraphFunctionVariable(BaseTorchVariable):
                     ],
                 )
 
-        if self.can_constant_fold_through() and check_unspec_or_constant_args(
-            args, kwargs
-        ):
+        if self.can_constant_fold_through() and check_constant_args(args, kwargs):
             # constant fold functions need to be guarded.
             if self.value in constant_fold_functions_need_guards:
                 if self.source is None:
