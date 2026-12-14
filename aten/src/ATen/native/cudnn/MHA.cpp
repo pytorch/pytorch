@@ -1692,8 +1692,19 @@ void run_cudnn_SDP_fprop(
     Tensor& o,
     Tensor& dropoutseed,
     Tensor& dropoutoffset) {
-  // do nothing if we got 0-element tensors
+  // Return well-formed outputs for 0-element inputs instead of undefined
+  // tensors; empty KV attends to nothing, so o is zero and the LSE is -inf.
   if (!q.numel() || !k.numel() || !v.numel()) {
+    if (!o.defined()) {
+      alloc_with_matching_layout(q, o, {b, h, s_q, d_v});
+    }
+    o.zero_();
+    if (return_softmaxstats && !softmaxstats.defined()) {
+      softmaxstats = at::full(
+          {b, h, s_q, 1},
+          -std::numeric_limits<float>::infinity(),
+          q.options().dtype(kFloat));
+    }
     return;
   }
   check_cudnn_sdpa_decode(s_q);
@@ -2075,9 +2086,13 @@ void run_cudnn_SDP_bprop(
     Tensor& dV,
     const Tensor& dropoutseed,
     const Tensor& dropoutoffset) {
-  // do nothing if we got 0-element tensors
+  // The gradients of 0-element inputs are zero; with nonempty Q and empty KV,
+  // dQ must still be initialized.
   if (!q.numel() || !k.numel() || !v.numel() || !o.numel() || !dO.numel() ||
       !softmaxstats.numel()) {
+    dQ.zero_();
+    dK.zero_();
+    dV.zero_();
     return;
   }
   check_cudnn_sdpa_decode(s_q);
