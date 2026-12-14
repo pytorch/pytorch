@@ -1634,6 +1634,8 @@ torch_c_binding_in_graph_functions = dict.fromkeys(
         "torch._foreach_atan",
         "torch._foreach_ceil_",
         "torch._foreach_ceil",
+        "torch._foreach_clamp_",
+        "torch._foreach_clamp",
         "torch._foreach_clamp_max_",
         "torch._foreach_clamp_max",
         "torch._foreach_clamp_min_",
@@ -1831,6 +1833,7 @@ torch_c_binding_in_graph_functions = dict.fromkeys(
         "torch._test_functorch_fallback",
         "torch._test_serialization_subcmul",
         "torch._to_cpu",
+        "torch._to_dtype_rounded",
         "torch._to_functional_tensor",
         "torch._to_sparse_semi_structured",
         "torch._transform_bias_rescale_qkv",
@@ -4172,6 +4175,11 @@ def is_torch_inline_allowed(filename: str) -> bool:
 
 
 @functools.cache
+def _is_builtin_inline_when_called(filename: str, prefixes: tuple[str, ...]) -> bool:
+    return normalize_path_separator(filename).startswith(prefixes)
+
+
+@functools.cache
 def get_ngb_suppress_module_paths() -> set[str]:
     torch_dir = _module_dir(torch)
     if torch_dir is None:
@@ -4390,6 +4398,7 @@ def clear_lru_cache() -> None:
     torch._dynamo.trace_rules.get_tensor_method.cache_clear()
     torch._dynamo.trace_rules.get_legacy_mod_inlinelist.cache_clear()
     torch._dynamo.trace_rules.get_mod_inlinelist.cache_clear()
+    torch._dynamo.trace_rules._is_builtin_inline_when_called.cache_clear()
     torch._dynamo.trace_rules.get_ngb_suppress_module_paths.cache_clear()
     torch._dynamo.trace_rules.is_ngb_suppressed_module.cache_clear()
     torch._dynamo.trace_rules.dynamo_dir.cache_clear()

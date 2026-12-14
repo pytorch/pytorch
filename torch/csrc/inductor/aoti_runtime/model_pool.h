@@ -337,9 +337,11 @@ class ModelPool {
       }
 
       // Held by an earlier call on this stream, by a checkout without a stream,
-      // or by a checkout waiting for its device work.
-      model_state_changed_.wait(
-          lk, [entry]() { return entry->state != ModelState::kHeld; });
+      // or by a checkout waiting for its device work. Pick again if the model
+      // is unbound or taken over by another stream meanwhile.
+      model_state_changed_.wait(lk, [entry, stream]() {
+        return entry->state != ModelState::kHeld || entry->stream != stream;
+      });
     }
   }
 

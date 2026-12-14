@@ -382,6 +382,28 @@ TEST(ModelPoolTest, OversubscribedStreamRebindsModel) {
   lease.mark_in_flight();
 }
 
+// A queued call on a stream waits for its bound model. If that run fails and
+// another stream takes the model before the queued call wakes, the queued call
+// picks another model instead of waiting behind the other stream. The other
+// stream wins that race only some of the time, so the test repeats it.
+TEST(ModelPoolTest, QueuedCallLeavesModelTakenByAnotherStream) {
+  for (int round = 0; round < 10; ++round) {
+    TestPool t(2);
+    t.pool.set_use_stream_affinity(true);
+    auto first = checkout(t.pool, stream_handle(1));
+    auto queued = blocked_checkout(t.pool, stream_handle(1));
+    {
+      auto failed_run = std::move(first);
+    }
+    auto takeover = t.pool.checkout(stream_handle(2));
+    EXPECT_EQ(
+        queued.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+    FakeModel* taken = model_of(takeover);
+    takeover.mark_in_flight();
+    EXPECT_NE(model_of(wait_or_abort(queued)), taken);
+  }
+}
+
 #endif
 
 } // namespace
