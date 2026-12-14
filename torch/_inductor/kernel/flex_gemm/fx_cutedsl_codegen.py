@@ -952,10 +952,21 @@ class FlexGemmEpilogueEmitter:
         if self.alpha != 1:
             params.append("alpha")
             gemm_value = "(acc * alpha)"
-        scales = self.operand_names[: self.mainloop_scale_count]
-        if scales:
-            # Match native: combine global scales before scaling the accumulator.
-            gemm_value = f"({gemm_value} * ({' * '.join(scales)}))"
+        # Match native: cuBLASLt combines tensor-wide scales before scaling the
+        # accumulator, while RowWise CUTLASS applies row and column scales in turn.
+        scales = tuple(
+            zip(
+                self.operand_names[: self.mainloop_scale_count],
+                self.epilogue_arg_kinds,
+            )
+        )
+        if tensor_scales := [
+            name for name, kind in scales if kind in ("scalar", "group_scalar")
+        ]:
+            gemm_value = f"({gemm_value} * ({' * '.join(tensor_scales)}))"
+        for name, kind in scales:
+            if kind not in ("scalar", "group_scalar"):
+                gemm_value = f"({gemm_value} * {name})"
         if (
             self.gemm.target
             in (

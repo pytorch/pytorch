@@ -20,6 +20,7 @@ import torch
 import torch.nn.functional as F
 import torch.utils._pytree as pytree
 from torch._higher_order_ops.flex_gemm import (
+    _ROWWISE,
     _SUPPORTED_FLEX_GEMM_OP_NAMES,
     flex_gemm_body_gemm_op,
     flex_gemm_hop,
@@ -134,17 +135,22 @@ def check_quack_fp32_operand(gemm_arg: TensorBox) -> None:
     )
 
 
+def is_quack_sm90(gemm_arg: TensorBox) -> bool:
+    """Whether QuACK runs this GEMM with its SM90 (WGMMA) mainloop."""
+    device = gemm_arg.get_device_or_error()
+    if device.type != "cuda" or not has_flex_gemm_quack():
+        return False
+    # get_device_capacity imports CuTeDSL.
+    from torch._vendor.quack.cute_dsl_utils import get_device_capacity
+
+    return get_device_capacity(device)[0] == 9
+
+
 def check_quack_sm90_operands(gemm_arg: TensorBox, blockscaled: bool) -> None:
     """Reject operands QuACK's SM90 (WGMMA) mainloop cannot compute."""
     if not blockscaled and gemm_arg.get_dtype() is not torch.float32:
         return
-    device = gemm_arg.get_device_or_error()
-    if device.type != "cuda" or not has_flex_gemm_quack():
-        return
-    # get_device_capacity imports CuTeDSL.
-    from torch._vendor.quack.cute_dsl_utils import get_device_capacity
-
-    if get_device_capacity(device)[0] != 9:
+    if not is_quack_sm90(gemm_arg):
         return
     if blockscaled:
         raise NotImplementedError(
@@ -181,20 +187,24 @@ QUACK_EPILOGUE_FEATURE_OPS_NAMES = ", ".join(
 
 
 @dataclasses.dataclass(frozen=True)
-class QuackBlockScaledContract:
-    """One traced scaled GEMM call resolved to QuACK's block-scaled main loop.
+class QuackScaledContract:
+    """One traced scaled GEMM call resolved to QuACK main-loop inputs.
 
-    ``gemm_inputs`` is (A, B, SFA, SFB) in template-input order, followed by
-    ``offs`` for grouped calls; ``tensorwise_scales`` are the optional NVFP4
-    global scales folded into the epilogue as scalar operands.
+    ``format`` is the shared block-scaled format, or None when the main loop is
+    a plain fp8 GEMM. ``gemm_inputs`` is (A, B), then (SFA, SFB) for a
+    block-scaled format, then ``offs`` for grouped calls, in template-input
+    order. ``mainloop_scales`` pairs each scale the epilogue multiplies into
+    the fp32 accumulator with its operand kind: NVFP4 global scales and shared
+    TensorWise scales are ``scalar``, per-group TensorWise scales are
+    ``group_scalar``, and RowWise scales are ``col`` (A) and ``group_row`` (B).
     """
 
-    format: str
+    format: str | None
     gemm_inputs: tuple[torch.fx.Node, ...]
-    tensorwise_scales: tuple[torch.fx.Node, ...]
+    mainloop_scales: tuple[tuple[torch.fx.Node, str], ...] = ()
 
 
-def quack_blockscaled_contract(gemm_fx_node: torch.fx.Node) -> QuackBlockScaledContract:
+def quack_blockscaled_contract(gemm_fx_node: torch.fx.Node) -> QuackScaledContract:
     """Resolve the traced native call to the fused block-scaled input contract."""
     normalized = normalize_function(
         torch.ops.aten._scaled_mm_v2.default,
@@ -220,17 +230,17 @@ def quack_blockscaled_contract(gemm_fx_node: torch.fx.Node) -> QuackBlockScaledC
         call["swizzle_a"],
         call["swizzle_b"],
     )
-    return QuackBlockScaledContract(
+    return QuackScaledContract(
         format_name,
         (call["input"], call["mat2"], scale_a[0], scale_b[0]),
-        (*scale_a[1:], *scale_b[1:]),
+        tuple((scale, "scalar") for scale in (*scale_a[1:], *scale_b[1:])),
     )
 
 
 def quack_scaled_grouped_mm_contract(
     gemm_fx_node: torch.fx.Node,
-) -> QuackBlockScaledContract:
-    """Resolve a traced MXFP8 aten._scaled_grouped_mm_v2 call to QuACK varlen-M inputs."""
+) -> QuackScaledContract:
+    """Resolve a traced aten._scaled_grouped_mm_v2 call to QuACK varlen-M inputs."""
     normalized = normalize_function(
         torch.ops.aten._scaled_grouped_mm_v2.default,
         gemm_fx_node.args,
@@ -268,10 +278,31 @@ def quack_scaled_grouped_mm_contract(
     )
     if mat_a.stride(-1) != 1:
         raise NotImplementedError("FlexGEMM varlen-M requires k-major A")
-    return QuackBlockScaledContract(
-        format_name,
-        (call["input"], call["mat2"], scale_a[0], scale_b[0], call["offs"]),
-        (),
+    if format_name is not None:
+        return QuackScaledContract(
+            format_name,
+            (call["input"], call["mat2"], scale_a[0], scale_b[0], call["offs"]),
+        )
+    if tuple(call["recipe_a"]) == (_ROWWISE,):
+        kinds = ("col", "group_row")
+    else:
+        kinds = tuple(
+            "scalar" if scale.meta["val"].numel() == 1 else "group_scalar"
+            for scale in (scale_a[0], scale_b[0])
+        )
+    scales = tuple(zip((scale_a[0], scale_b[0]), kinds, strict=True))
+    # The epilogue binds each placeholder once, with its main-loop kind, so an
+    # epilogue read of a vector scale would broadcast along the wrong axis.
+    if any(
+        kind != "scalar" and any(user is not gemm_fx_node for user in node.users)
+        for node, kind in scales
+    ):
+        raise NotImplementedError(
+            "FlexGEMM epilogue_fn cannot read a RowWise or per-group TensorWise "
+            "scale that the GEMM also consumes; capture a copy instead"
+        )
+    return QuackScaledContract(
+        None, (call["input"], call["mat2"], call["offs"]), scales
     )
 
 
@@ -699,7 +730,7 @@ def require_tma_loadable_tile_captures(
     unit_dims = {"tile": (-1, -2), "interleaved": (-1,)}
     out = []
     for arg, kind in zip(epilogue_args, epilogue_arg_kinds, strict=True):
-        if kind in ("row", "col"):
+        if kind in ("row", "col", "group_row", "group_scalar"):
             if ir.is_unaligned(arg):
                 arg = ir.ExternKernel.copy_input(arg)
             if len(arg.get_size()) == 3:
@@ -1133,17 +1164,18 @@ def lower_quack_flex_gemm(gemm_op, subgraph, args, gemm_kwargs, kernel_options):
         node for node in subgraph.graph_module.graph.nodes if node.op == "placeholder"
     ]
     placeholder_args = dict(zip(placeholders, args, strict=True))
-    blockscaled = None
+    blockscaled_format: str | None = None
     varlen_axis: Literal["m", "k"] | None = None
-    mainloop_scale_nodes: tuple[torch.fx.Node, ...] = ()
+    mainloop_scales: tuple[tuple[torch.fx.Node, str], ...] = ()
     if scaled_gemm:
         if scaled_grouped_mm:
-            blockscaled = quack_scaled_grouped_mm_contract(gemm_fx_node)
+            scaled = quack_scaled_grouped_mm_contract(gemm_fx_node)
             varlen_axis = "m"
         else:
-            blockscaled = quack_blockscaled_contract(gemm_fx_node)
-        gemm_operand_nodes = blockscaled.gemm_inputs
-        mainloop_scale_nodes = blockscaled.tensorwise_scales
+            scaled = quack_blockscaled_contract(gemm_fx_node)
+        gemm_operand_nodes = scaled.gemm_inputs
+        blockscaled_format = scaled.format
+        mainloop_scales = scaled.mainloop_scales
         alpha, beta = 1.0, 0.0
     elif grouped_mm:
         gemm_operand_nodes, varlen_axis = quack_grouped_mm_contract(gemm_fx_node)
@@ -1172,7 +1204,7 @@ def lower_quack_flex_gemm(gemm_op, subgraph, args, gemm_kwargs, kernel_options):
     # QuACK's varlen path reads [0, *offs], the last GEMM operand; build it
     # in-graph so Inductor owns the buffer instead of the runtime allocating
     # during CUDA graph capture.
-    if scaled_grouped_mm:
+    if scaled_grouped_mm and blockscaled_format is not None:
         gemm_args[2], gemm_args[-1] = lower_quack_varlen_m_scale_layout(
             gemm_args[2], gemm_args[-1], gemm_args[0]
         )
@@ -1190,6 +1222,12 @@ def lower_quack_flex_gemm(gemm_op, subgraph, args, gemm_kwargs, kernel_options):
         # A pointwise producer followed by a transpose would otherwise realize A
         # M-major.
         gemm_args[0] = require_k_major(gemm_args[0], -1, [1, 0])
+        if blockscaled_format is None and is_quack_sm90(gemm_args[1]):
+            # Hopper's fp8 MMA reads only K-major B; an in-graph cast would
+            # otherwise realize it N-major.
+            gemm_args[1] = require_k_major(gemm_args[1], -2, [2, 0, 1])
+    mainloop_scale_nodes = tuple(node for node, _ in mainloop_scales)
+    mainloop_scale_kinds = tuple(kind for _, kind in mainloop_scales)
     epilogue_arg_placeholders = (
         *mainloop_scale_nodes,
         *flex_gemm_epilogue_arg_placeholders(subgraph.graph_module, gemm_fx_node),
@@ -1202,6 +1240,12 @@ def lower_quack_flex_gemm(gemm_op, subgraph, args, gemm_kwargs, kernel_options):
                 "FlexGEMM lowering expects tensor epilogue operands"
             )
         epilogue_args.append(epilogue_arg)
+    for index, kind in enumerate(mainloop_scale_kinds):
+        if kind == "col":
+            # Column operands bind as [M, 1], like hoisted column captures.
+            epilogue_args[index] = view(
+                epilogue_args[index], [*epilogue_args[index].get_size(), 1]
+            )
     capture_start = len(mainloop_scale_nodes)
     epilogue_args[capture_start:] = normalize_flex_gemm_1d_captures(
         subgraph.graph_module,
@@ -1286,15 +1330,21 @@ def lower_quack_flex_gemm(gemm_op, subgraph, args, gemm_kwargs, kernel_options):
         raise NotImplementedError(
             "FlexGEMM varlen-K does not support output contractions or expansions"
         )
-    if (
-        blockscaled is not None
-        and isinstance(output_transform, FlexGemmOutputContraction)
-        and output_transform.chunked
+    if isinstance(output_transform, FlexGemmOutputContraction) and (
+        output_transform.chunked
     ):
         # TODO: Upstream block-scaled concat_layout support to QuACK if needed.
-        raise NotImplementedError(
-            "FlexGEMM block-scaled GEMMs do not yet support chunked output contractions"
-        )
+        if blockscaled_format is not None:
+            raise NotImplementedError(
+                "FlexGEMM block-scaled GEMMs do not yet support chunked output "
+                "contractions"
+            )
+        # Plain fp8 GEMMs can interleave B's columns, but RowWise B scales
+        # would need the same permutation.
+        if "group_row" in mainloop_scale_kinds:
+            raise NotImplementedError(
+                "FlexGEMM RowWise GEMMs do not yet support chunked output contractions"
+            )
     local_reduce_store = (
         None if outputs.local_reduce is None else outputs.local_reduce.store
     )
@@ -1347,7 +1397,7 @@ def lower_quack_flex_gemm(gemm_op, subgraph, args, gemm_kwargs, kernel_options):
             "FlexGEMM QUACK backend requires CuTeDSL "
             f"(install `nvidia-cutlass-dsl` and `apache-tvm-ffi`){triton_hint}."
         )
-    check_quack_sm90_operands(gemm_args[mat1_index], blockscaled is not None)
+    check_quack_sm90_operands(gemm_args[mat1_index], blockscaled_format is not None)
     check_quack_fp32_operand(gemm_args[mat1_index])
     if config_constraints:
         from torch._vendor.quack.gemm_config import GemmConfig
@@ -1420,7 +1470,7 @@ def lower_quack_flex_gemm(gemm_op, subgraph, args, gemm_kwargs, kernel_options):
         subgraph.graph_module, epilogue_analysis, bmm_captures=bmm_captures
     )
     epilogue_arg_kinds = (
-        *("scalar" for _ in range(mainloop_scale_count)),
+        *mainloop_scale_kinds,
         *infer_flex_gemm_epilogue_arg_kinds(
             gemm_op, epilogue_args[mainloop_scale_count:], epilogue_lane_size
         ),
@@ -1439,7 +1489,7 @@ def lower_quack_flex_gemm(gemm_op, subgraph, args, gemm_kwargs, kernel_options):
     gemm_input_nodes = [
         ir.TemplateBuffer.realize_template_input(arg) for arg in gemm_args
     ]
-    if blockscaled is None:
+    if blockscaled_format is None:
         for name, index in (("mat1", op_spec.mat1_index), ("mat2", op_spec.mat2_index)):
             operand = gemm_input_nodes[index]
             if ir.is_unaligned(operand):
@@ -1573,7 +1623,7 @@ def lower_quack_flex_gemm(gemm_op, subgraph, args, gemm_kwargs, kernel_options):
         gemm_op=op_spec,
         alpha=float(alpha),
         beta=float(beta),
-        blockscaled_format=None if blockscaled is None else blockscaled.format,
+        blockscaled_format=blockscaled_format,
         quack_config=None,
         varlen_axis=varlen_axis,
         epilogue_arg_indices=epilogue_arg_indices,
@@ -1612,9 +1662,10 @@ def lower_quack_flex_gemm(gemm_op, subgraph, args, gemm_kwargs, kernel_options):
     m_hint = sizevars.optimization_hint(mat1.get_size()[-2])
     n_hint = sizevars.optimization_hint(mat2.get_size()[-1])
     # Block-scaled calls keep QuACK's shape-aware blockscaled default; the
-    # measured varlen-M order covers bf16/fp16 grouped_mm only.
-    dense_shape = None if blockscaled is not None else (m_hint, n_hint)
-    ranked_varlen = varlen_axis == "m" and blockscaled is None
+    # varlen-M order was measured on bf16/fp16 grouped_mm, and plain fp8
+    # varlen-M autotunes over it from its own measured default.
+    dense_shape = None if blockscaled_format is not None else (m_hint, n_hint)
+    ranked_varlen = varlen_axis == "m" and blockscaled_format is None
     if autotune:
         quack_configs = flex_gemm_search_space(
             legal_configs,
@@ -1623,7 +1674,10 @@ def lower_quack_flex_gemm(gemm_op, subgraph, args, gemm_kwargs, kernel_options):
         )
     else:
         default = flex_gemm_default_config(
-            legal_configs, varlen=ranked_varlen, dense_shape=dense_shape
+            legal_configs,
+            varlen=ranked_varlen,
+            fp8=scaled_gemm and blockscaled_format is None,
+            dense_shape=dense_shape,
         )
         quack_configs = (default,)
     log_flex_gemm_artifact(
