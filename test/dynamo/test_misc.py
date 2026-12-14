@@ -4139,8 +4139,6 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
         opt_fn = torch.compile(fn, backend=cnts)
         self.assertTrue(same(opt_fn(obj, x), fn(obj, x)))
 
-
-
     def test_nn_module_getattr(self):
         class MyMod(torch.nn.Module):
             def __init__(self) -> None:

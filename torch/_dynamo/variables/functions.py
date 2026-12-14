@@ -2819,13 +2819,7 @@ class NestedUserFunctionVariable(BaseUserFunctionVariable):
             codegen.extend_output([codegen.create_load_const(None)])
 
         if self.annotations is not None:
-            try:
-                annotations = self.annotations.as_python_constant()
-                codegen.extend_output(
-                    [codegen.create_load_const_unchecked(annotations)]
-                )
-            except NotImplementedError:
-                codegen(self.annotations)
+            codegen(self.annotations)
         else:
             codegen.extend_output([codegen.create_load_const(None)])
 
