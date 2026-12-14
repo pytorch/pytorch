@@ -511,8 +511,12 @@ def _fused_sgd(
     if is_first_step:
         # If found_inf skips this step, the next one must still act as the first.
         # Zero buffers do that when dampening is 0 (momentum * 0 + grad == grad).
-        # Otherwise keep the buffers unset, which needs a sync on the first step,
-        # so it is not done during graph capture.
+        # Otherwise keep the buffers unset, which needs a sync on the first step.
+        # The sync cannot run during graph capture, so a captured first step
+        # still creates zero buffers: if a replay skips it, the next step with
+        # dampening != 0 scales grad by (1 - dampening). A captured first step
+        # is not supported anyway: is_first_step is fixed at capture, so every
+        # replay sets buf = grad. Capture after a warm-up step.
         if (
             dampening != 0
             and found_inf is not None

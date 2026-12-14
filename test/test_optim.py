@@ -1469,6 +1469,14 @@ class TestOptimRenewed(TestCase):
                 p.grad = torch.full_like(p, float("inf"))
             optimizer.found_inf = torch.ones((), device=device)
             optimizer.step()
+            if optim_cls is torch.optim.SGD and optim_input.kwargs.get("momentum", 0):
+                # dampening != 0 leaves the buffers unset; otherwise they are zeros.
+                for p in params:
+                    buf = optimizer.state[p].get("momentum_buffer")
+                    if optim_input.kwargs.get("dampening", 0):
+                        self.assertIsNone(buf)
+                    else:
+                        self.assertEqual(buf, torch.zeros_like(p), atol=0, rtol=0)
 
             optimizer.found_inf = torch.zeros((), device=device)
             optimizer_ref.found_inf = torch.zeros((), device=device)
