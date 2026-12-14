@@ -41,9 +41,23 @@ PyObject* ibverbs_init(PyObject* /*_unused*/, PyObject* /*noargs*/) {
     }
   });
 
-  m.def("is_available", &isAvailable)
-      .def("unavailable_reason", &unavailableReason)
-      .def("has_dmabuf", &hasDmabuf);
+  m.def(
+       "is_available",
+       &isAvailable,
+       R"(Return ``True`` if ``libibverbs.so.1`` and its required symbols loaded.
+
+Checks library loading only, not whether any RDMA device is present.)")
+      .def(
+          "unavailable_reason",
+          &unavailableReason,
+          R"(Return the reason ibverbs is unavailable, or ``""`` when available.)")
+      .def(
+          "has_dmabuf",
+          &hasDmabuf,
+          R"(Return ``True`` if ``ibv_reg_dmabuf_mr@IBVERBS_1.12`` resolved.
+
+Checks symbol availability only; kernel and provider support are verified when
+registering a DMA-BUF memory region.)");
 
   initialized = true;
   Py_RETURN_TRUE;
