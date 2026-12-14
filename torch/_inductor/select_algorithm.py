@@ -6158,10 +6158,20 @@ class AlgorithmSelectorCache(PersistentCache):
                 )
             except Exception as e:
                 try:
+                    from triton.compiler.errors import CompilationError
                     from triton.runtime.autotuner import OutOfResources
 
                     if isinstance(e, OutOfResources):
                         log.warning(e)
+                        timing = float("inf")
+                    elif isinstance(e, CompilationError):
+                        # Precompile drops choices that fail to compile, but a
+                        # choice it skipped is compiled here, at benchmark time.
+                        log.exception(
+                            "Triton compilation error during autotuning for %s. "
+                            "Ignoring this choice.",
+                            choice,
+                        )
                         timing = float("inf")
                     else:
                         raise pool_exc or e
