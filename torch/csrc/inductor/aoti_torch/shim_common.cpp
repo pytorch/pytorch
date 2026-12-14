@@ -19,6 +19,7 @@
 #include <torch/csrc/jit/serialization/pickle.h>
 #include <torch/csrc/stable/library.h>
 #include <torch/library.h>
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -39,6 +40,7 @@
 #include <ATen/ops/_addmm_activation.h>
 #include <ATen/ops/_embedding_bag.h>
 #include <ATen/ops/_fft_c2c.h>
+#include <ATen/ops/_foreach_copy.h>
 #include <ATen/ops/_scaled_dot_product_efficient_attention.h>
 #include <ATen/ops/_scaled_dot_product_flash_attention.h>
 #include <ATen/ops/_scaled_mm.h>
@@ -101,6 +103,7 @@ AOTI_TORCH_DEVICE_TYPE_IMPL(cuda, CUDA)
 AOTI_TORCH_DEVICE_TYPE_IMPL(meta, Meta)
 AOTI_TORCH_DEVICE_TYPE_IMPL(xpu, XPU)
 AOTI_TORCH_DEVICE_TYPE_IMPL(mps, MPS)
+AOTI_TORCH_DEVICE_TYPE_IMPL(mtia, MTIA)
 AOTI_TORCH_DEVICE_TYPE_IMPL(privateuse1, PrivateUse1)
 #undef AOTI_TORCH_DEVICE_TYPE_IMPL
 
@@ -976,6 +979,30 @@ AOTITorchError aoti_torch_copy_(
   });
 }
 
+AOTITorchError aoti_torch__foreach_copy_(
+    const AtenTensorHandle* dst,
+    int64_t dst_len,
+    const AtenTensorHandle* src,
+    int64_t src_len,
+    int32_t non_blocking) {
+  AOTI_TORCH_CONVERT_EXCEPTION_TO_ERROR_CODE({
+    TORCH_CHECK(
+        dst_len == src_len && dst_len > 0,
+        "aoti_torch__foreach_copy_: expected non-empty lists of equal length, got ",
+        dst_len,
+        " dst and ",
+        src_len,
+        " src tensors");
+    TORCH_CHECK(
+        dst != nullptr && src != nullptr,
+        "aoti_torch__foreach_copy_: null tensor handle array");
+    at::_foreach_copy_(
+        pointer_to_list<at::Tensor>(dst, dst_len),
+        pointer_to_list<at::Tensor>(src, src_len),
+        non_blocking != 0);
+  });
+}
+
 // TODO: implement a more efficient version instead of calling into aten
 AOTITorchError aoti_torch_mm_out(
     AtenTensorHandle out,
@@ -1268,12 +1295,17 @@ void aoti_torch_save_tensor_handle(
       return;
     }
   }
+  std::string device_str = t->device().str();
+#ifdef _WIN32
+  // ':' is not allowed in a Windows file name.
+  std::replace(device_str.begin(), device_str.end(), ':', '_');
+#endif
   // Join as a path component: plain concatenation had no separator, so files
   // landed beside the created directory rather than inside it.
   std::string tensor_filepath_to_save =
       (tmp_folder /
        (std::string(launch_prefix) + "_" + kernel_name + "_" + tensor_name +
-        "_" + t->device().str() + ".pt"))
+        "_" + device_str + ".pt"))
           .string();
 
   auto bytes = torch::jit::pickle_save(c10::IValue(*t));
@@ -1549,4 +1581,11 @@ AOTITorchError aoti_torch_get_current_stream(
 AOTITorchError aoti_torch_get_current_device_index(int32_t* ret_device_index) {
   AOTI_TORCH_CONVERT_EXCEPTION_TO_ERROR_CODE(
       { *ret_device_index = at::accelerator::getDeviceIndex(); });
+}
+
+AOTITorchError aoti_torch_synchronize_device(int32_t device_index) {
+  AOTI_TORCH_CONVERT_EXCEPTION_TO_ERROR_CODE({
+    at::accelerator::synchronizeDevice(
+        static_cast<c10::DeviceIndex>(device_index));
+  });
 }
