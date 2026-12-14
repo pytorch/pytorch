@@ -1315,19 +1315,12 @@ def fast_random_decomps() -> dict[Any, Callable[..., Any]]:
 def select_decomp_table() -> dict[Any, Callable[..., Any]]:
     """decomps can change based on config"""
     if config.fallback_random:
-        result = decompositions
-    elif config.fallback_embedding_bag_byte_unpack:
+        return decompositions
+    if config.fallback_embedding_bag_byte_unpack:
         # remove q_embedding_bag_byte_unpack_decomp from decompositions
         decompositions.pop(torch.ops.quantized.embedding_bag_byte_unpack.default, None)
-        result = decompositions
-    else:
-        result = fast_random_decomps()
-    if config.native_group_norm_backward:
-        result = {
-            op: fn
-            for op, fn in result.items()
-            if op != aten.native_group_norm_backward.default
-        }
+        return decompositions
+    result = fast_random_decomps()
     return result
 
 
