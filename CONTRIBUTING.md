@@ -1054,6 +1054,10 @@ to take effect:
   `[tool.scikit-build.env]` in `pyproject.toml`
 - `FLASH_ATTENTION_MAX_JOBS` -- max concurrent FlashAttention CUDA compilations; unset by
   default, set by CUDA CI based on runner memory
+- `TORCH_HIP_OFFLOAD_JOBS` -- device offloading threads per HIP compilation (default 1); each
+  compile may use up to that many threads and more memory, so `MAX_JOBS` may need lowering.
+  `jobserver` uses a make-style jobserver from the environment; plain Ninja provides none and
+  falls back to one job
 - `CC` / `CXX` / `CFLAGS` -- compiler and flags; read by CMake / scikit-build-core directly
   (`CFLAGS` also applies to C++ unless `CXXFLAGS` is set)
 - `TORCH_CUDA_ARCH_LIST` -- CUDA arches to build for, e.g. `"8.0;9.0"`
@@ -1088,7 +1092,8 @@ Forwarded by prefix (`USE_*` / `BUILD_*`):
   be explicitly enabled)
 - `USE_STATIC_MKL` -- prefer to link MKL statically (Unix only)
 - `USE_FLASH_ATTENTION=0` -- disables flash attention for scaled dot product attention
-- `USE_MEM_EFF_ATTENTION=0` -- disables memory efficient attention for SDPA
+- `USE_MEM_EFF_ATTENTION=0` -- disables memory efficient attention for scaled dot product
+  attention
 - `USE_CPU_VECTORIZATION=0` -- disables vectorized CPU kernel variants (AVX2, AVX512, VSX,
   ZVECTOR, SVE); only the scalar DEFAULT kernels are built. Fine for correctness/dispatch work,
   not for CPU benchmarking
