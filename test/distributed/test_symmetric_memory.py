@@ -5063,12 +5063,16 @@ class NvshmemLibFinderTest(TestCase):
             assert triton.knobs.runtime.jit_post_compile_hook is None
             """
         )
-        result = subprocess.run(
-            [sys.executable, "-c", script],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            script_path = os.path.join(tmpdir, "check_cold_import.py")
+            with open(script_path, "w") as f:
+                f.write(script)
+            result = subprocess.run(
+                [sys.executable, script_path],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
         self.assertEqual(
             result.returncode,
             0,
