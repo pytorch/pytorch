@@ -172,6 +172,8 @@ def generate_range(vals):
 
 
 class TestNumbers(TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
     def test_int_infinity(self):
         self.assertIsInstance(int_oo, IntInfinity)
         self.assertIsInstance(-int_oo, NegativeIntInfinity)
@@ -256,6 +258,8 @@ class TestNumbers(TestCase):
 
 
 class TestCppPrinter(TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
     def test_min_max_preserve_float_expressions(self):
         s0 = sympy.Symbol("s0")
         expr = TorchSymMin(
@@ -288,6 +292,8 @@ class TestCppPrinter(TestCase):
 
 
 class TestValueRanges(TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
     @parametrize("fn", UNARY_OPS)
     @parametrize("dtype", ("int", "float"))
     def test_unary_ref(self, fn, dtype):
@@ -599,6 +605,38 @@ class TestValueRanges(TestCase):
                 r = ValueRangeAnalysis.python_mod(ValueRanges(x, x), y_range)
                 self.assertIn(result, r, lambda msg: f"{msg}\nx={x}, y={y}, result={result}, range={r}")
 
+        # Test with float divisors
+        # result is in range [0, y] for y > 0 and [y, 0] for y < 0
+        r = ValueRangeAnalysis.python_mod(ValueRanges(0.0, 100.0), ValueRanges(0.5, 0.5))
+        self.assertEqual(r, ValueRanges(0.0, 0.5))
+        r = ValueRangeAnalysis.python_mod(ValueRanges(-100.0, 100.0), ValueRanges(-0.5, -0.5))
+        self.assertEqual(r, ValueRanges(-0.5, 0.0))
+        r = ValueRangeAnalysis.python_mod(ValueRanges(-100.0, 100.0), ValueRanges(-2.5, 0.25))
+        self.assertEqual(r, ValueRanges(-2.5, 0.25))
+        for x in [*range(-20, 21), -1e-20, 1e-20]:
+            for y in [0.25, 0.5, 1.5, -0.25, -0.5, -1.5]:
+                result = float(x) % y
+                r = ValueRangeAnalysis.python_mod(ValueRanges(float(x), float(x)), ValueRanges(y, y))
+                self.assertIn(result, r)
+
+        # unknown integer check
+        r = ValueRangeAnalysis.python_mod(ValueRanges.unknown(), ValueRanges(3, 3))
+        self.assertEqual(r, ValueRanges(0, 2))
+        self.assertTrue(r.is_int)
+
+        r = ValueRangeAnalysis.python_mod(ValueRanges(0, 10), ValueRanges.unknown())
+        self.assertEqual(r, ValueRanges.unknown())
+
+    def test_truncdiv(self):
+        V = ValueRanges
+        self.assertEqual(ValueRangeAnalysis.truncdiv(V(2, int_oo), V(1, int_oo)), V(0, int_oo))
+        self.assertEqual(ValueRangeAnalysis.truncdiv(V(-int_oo, -2), V(1, int_oo)), V(-int_oo, 0))
+        self.assertEqual(ValueRangeAnalysis.truncdiv(V(2, int_oo), V(-int_oo, -1)), V(-int_oo, 0))
+        self.assertEqual(ValueRangeAnalysis.truncdiv(V(-int_oo, int_oo), V(1, int_oo)), V(-int_oo, int_oo))
+        self.assertEqual(ValueRangeAnalysis.truncdiv(V(5, 9), V(0, int_oo)), V(0, int_oo))
+        self.assertEqual(ValueRangeAnalysis.truncdiv(V(-7, -7), V(2, 2)), V(-3, -3))
+        self.assertEqual(ValueRangeAnalysis.truncdiv(V(-5, -2), V(3, 3)), V(-1, 0))
+
     def test_bound_sympy_mod_subtraction(self):
         s0 = sympy.Symbol("s0", integer=True)
         s1 = sympy.Symbol("s1", integer=True)
@@ -885,6 +923,8 @@ def parametrize_relational_types(*types):
 
 
 class TestSympySolve(TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
     def _create_integer_symbols(self) -> list[sympy.Symbol]:
         return sympy.symbols("a b c", integer=True)
 
@@ -1147,6 +1187,8 @@ class TestSympySolve(TestCase):
 
 
 class TestSympyFunctions(TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
     def test_rounding_to_int_safely_canonicalizes_pytorch_integer_functions(self):
         x, y = sympy.symbols("x y")
         integer_exprs = (
@@ -1286,6 +1328,8 @@ class TestSympyFunctions(TestCase):
 
 
 class TestSingletonInt(TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
     def test_basic(self):
         j1 = SingletonInt(1, coeff=1)
         j1_copy = SingletonInt(1, coeff=1)
@@ -1369,6 +1413,8 @@ class TestSingletonInt(TestCase):
         self.assertEqual(j1.free_symbols, set())
 
 class TestIdentity(TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
     def test_expand_identity(self):
         """
         Test removing an identity via expansion.
@@ -1382,12 +1428,12 @@ class TestIdentity(TestCase):
 
     def test_cast_identity_int(self):
         num = 1
-        expr = Identity(num)
+        expr = Identity(num, evaluate=False)
         self.assertEqual(num, int(expr))
 
     def test_cast_identity_float(self):
         num = 1.1
-        expr = Identity(num)
+        expr = Identity(num, evaluate=False)
         self.assertEqual(num, float(expr))
 
     def test_cast_identity_illegal(self):
@@ -1401,14 +1447,18 @@ class TestIdentity(TestCase):
         self.assertRaises(TypeError, float, tup_I)
 
 class TestTypedExpr(TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
     def test_typed_expr(self):
-        I = Identity(1)
+        I = Identity(1, evaluate=False)
         typed_I = TypedExpr(I, torch.int32)
         self.assertEqual(typed_I.expr, 1)
 
 
 class TestCCodePrinting(TestCase):
     """Test _ccode methods on sympy function classes."""
+
+    hw_classification = HardwareClassification.GENERIC
 
     def test_floor_to_int_ccode(self):
         from torch.utils._sympy.functions import FloorToInt

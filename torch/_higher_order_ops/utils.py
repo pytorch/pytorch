@@ -187,6 +187,9 @@ class _VmapCombineFnWrapper:
         unbatched xs), the stale markers would silently reinterpret a batch axis as
         data. Passing ``expected_out_dims`` makes the wrapper raise a clear error on
         the first call instead, before the divergence corrupts a later level.
+      - ``__call__`` runs a GraphModule ``combine_fn`` through an interpreter, so
+        re-traced nodes keep their meta (annotate regions, recompute tags).
+        ``create_hop_joint_graph`` relies on this when scan runs under vmap.
     """
 
     def __init__(
@@ -208,7 +211,10 @@ class _VmapCombineFnWrapper:
 
     def __call__(self, *args: Any) -> Any:
         outputs, per_slice_out_dims = restore_vmap(
-            self.combine_fn, self.in_dims, self.batch_size, self.randomness
+            _maybe_run_with_interpreter(self.combine_fn),
+            self.in_dims,
+            self.batch_size,
+            self.randomness,
         )(*args)
         outputs = pytree.tree_map(
             lambda out, bdim: out.movedim(bdim, -1) if bdim is not None else out,
@@ -504,14 +510,9 @@ def _maybe_fake_tracing(fn, inputs: list[Any], pre_dispatch):
 def potential_input_alias_or_mutation(
     gm, inputs, pre_dispatch=False, *, return_graph=False
 ):
-    try:
-        gm = _maybe_fake_tracing(gm, inputs, pre_dispatch)
-    except UnsupportedAliasMutationException:
-        # this can happen when nested cond_op is
-        # functionalized
-        return (True, None) if return_graph else True
-    except Exception as e:
-        raise e
+    # Propagate a nested HOP's UnsupportedAliasMutationException. All callers
+    # unpack the result, and a boolean would hide the original reason.
+    gm = _maybe_fake_tracing(gm, inputs, pre_dispatch)
 
     example_inputs = [
         ph.meta.get("val", None) for ph in gm.graph.find_nodes(op="placeholder")
@@ -565,10 +566,6 @@ def has_potential_input_alias_or_mutation(
     result, graph = potential_input_alias_or_mutation(
         gm, inputs, pre_dispatch, return_graph=True
     )
-
-    if result is True:
-        alias_or_mutation = (True, True)
-        return (*alias_or_mutation, graph) if return_graph else alias_or_mutation
 
     (
         (
@@ -1098,8 +1095,13 @@ def create_bw_fn(
     )
     n_primals = len(args)
 
+    # Interpret graph modules so re-traced nodes keep their meta (e.g. annotate
+    # tags, stack_trace, recompute). A plain function sets its meta again when
+    # re-run. Wrappers that hold a GraphModule must interpret that graph
+    # themselves; this only wraps a GraphModule, it does not look inside them.
     bw_fn = create_joint(
-        prepare_fw_with_masks_all_requires_grad(fn), aot_config=dummy_aot_config
+        prepare_fw_with_masks_all_requires_grad(_maybe_run_with_interpreter(fn)),
+        aot_config=dummy_aot_config,
     )
 
     def flat_fn(*args_and_grad_outs):
@@ -1327,8 +1329,10 @@ def check_input_alias_and_mutation_return_outputs(
         if node.op == "call_function" and isinstance(
             node.target, torch._ops.OpOverload
         ):
-            for arg_node, arg_schema in zip(node.args, node.target._schema.arguments):
-                if arg_schema.is_write:
+            for arg, arg_schema in zip(node.args, node.target._schema.arguments):
+                if not arg_schema.is_write:
+                    continue
+                for arg_node in pytree.tree_leaves(arg):
                     arg_val = _get_example_value(arg_node)
                     if not isinstance(arg_val, torch.Tensor):
                         raise AssertionError(

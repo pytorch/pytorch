@@ -27,7 +27,7 @@ from torch._higher_order_ops.torchbind import enable_torchbind_tracing
 from torch.fx.experimental.proxy_tensor import make_fx
 from torch.fx.node import has_side_effect
 from torch.testing import FileCheck
-from torch.testing._internal.common_cuda import SM80OrLater
+from torch.testing._internal.common_cuda import PLATFORM_SUPPORTS_INDUCTOR_GPU_CODEGEN
 from torch.testing._internal.common_device_type import (
     instantiate_device_type_tests,
     onlyAccelerator,
@@ -44,6 +44,10 @@ from torch.testing._internal.common_utils import (
     xfailIfNoAcceleratorTriton,
 )
 from torch.testing._internal.torchbind_impls import init_torchbind_implementations
+from torch.utils._triton import has_triton
+
+
+_WINDOWS_WITHOUT_TRITON = IS_WINDOWS and not has_triton()
 
 
 if TYPE_CHECKING:
@@ -305,11 +309,28 @@ def forward(self, arg0_1, arg1_1, arg2_1):
         self.assertEqual(compiled(*inputs), expected)
         self.assertEqual(torch.func.functionalize(f)(*inputs), expected)
 
+    def test_nested_alias_check_preserves_failure(self):
+        from torch._higher_order_ops.utils import (
+            _check_alias_and_mutation,
+            _has_potential_branch_input_mutation,
+            UnsupportedAliasMutationException,
+        )
+
+        def branch(x):
+            raise UnsupportedAliasMutationException("nested input mutation")
+
+        with self.assertRaisesRegex(
+            UnsupportedAliasMutationException, "nested input mutation"
+        ):
+            _check_alias_and_mutation(branch, [torch.ones(1)], "body_fn", False)
+        with self.assertRaisesRegex(
+            UnsupportedAliasMutationException, "nested input mutation"
+        ):
+            _has_potential_branch_input_mutation(branch, [torch.ones(1)])
+
     def test_effectful_while_loop_in_hop_subgraph(self):
-        # A loop traced inside another HOP's subgraph keeps the untokenized
-        # path. The token it would thread is the enclosing graph's, which the
-        # subgraph holds only as a constant, whether or not an effect in the
-        # subgraph used it first.
+        # A nested loop needs a local token. Its parent's token belongs to a
+        # different graph, even if an effect in the branch already used it.
         from torch._higher_order_ops.map import map as map_hop
         from torch._higher_order_ops.scan import scan
 
@@ -347,6 +368,13 @@ def forward(self, arg0_1, arg1_1, arg2_1):
                     torch._dynamo.reset()
                     compiled = torch.compile(f, backend="aot_eager", fullgraph=True)
                     self.assertEqual(compiled(*inputs), f(*inputs))
+                    if branch is loop and hop == "cond":
+                        singular = torch.zeros_like(inputs[0])
+                        with self.assertRaisesRegex(
+                            torch.linalg.LinAlgError, "singular"
+                        ):
+                            compiled(singular, inputs[1])
+                        self.assertEqual(compiled(singular, torch.tensor(0)), singular)
 
     @skipIfTorchDynamo("test inspects inner torch.compile/AOT backend graph")
     def test_effectful_while_loop_force_saved(self):
@@ -1140,8 +1168,8 @@ class TestWithEffectsDevice(TestCase):
     hw_classification = HardwareClassification.ACCELERATOR
 
     @onlyAccelerator
-    @unittest.skipIf(IS_WINDOWS, "triton")
-    @skipCUDAIf(not SM80OrLater, "triton")
+    @unittest.skipIf(_WINDOWS_WITHOUT_TRITON, "requires Triton on Windows")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_INDUCTOR_GPU_CODEGEN, "triton")
     @skipIfNoDynamoSupport
     def test_register_effectful_custom_op(self, device):
         with torch.library._scoped_library("mylib", "FRAGMENT") as lib:
@@ -1397,8 +1425,8 @@ def forward(self, arg1_1, arg2_1, arg3_1, arg4_1, arg5_1):
         self.assertTrue(torch.allclose(model(x)[0], out2[0], atol=1e-7, rtol=1e-4))
 
     @onlyAccelerator
-    @unittest.skipIf(IS_WINDOWS, "triton")
-    @skipCUDAIf(not SM80OrLater, "triton")
+    @unittest.skipIf(_WINDOWS_WITHOUT_TRITON, "requires Triton on Windows")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_INDUCTOR_GPU_CODEGEN, "triton")
     def test_effectful_op_with_flex_attention(self, device):
         """Test that effectful custom ops work with flex_attention."""
         from torch._library.effects import EffectType
