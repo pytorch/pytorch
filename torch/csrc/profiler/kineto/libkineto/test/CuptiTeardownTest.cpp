@@ -6,14 +6,15 @@
  * LICENSE file in the root directory of this source tree.
  */
 
-// Real CUPTI and CUDA: needs one GPU. TEARDOWN_CUPTI=1 for the whole process.
+// Real CUPTI and CUDA: needs one GPU. TEARDOWN_CUPTI is left unset for the
+// whole process, so the tests run with the default, which is teardown on.
 // The tests use the CuptiActivityApi singleton, because the CUPTI callbacks
 // reach Kineto only through it.
 
 #include <cuda_runtime_api.h>
 #include <gtest/gtest.h>
 #include <signal.h> // NOLINT(modernize-deprecated-headers) kill
-#include <stdlib.h> // NOLINT(modernize-deprecated-headers) setenv
+#include <stdlib.h> // NOLINT(modernize-deprecated-headers) unsetenv
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -45,7 +46,7 @@ const std::set<ActivityType>& traceKinds() {
 class CuptiTeardownTest : public ::testing::Test {
  protected:
   static void SetUpTestSuite() {
-    ASSERT_EQ(setenv("TEARDOWN_CUPTI", "1", 1), 0);
+    ASSERT_EQ(unsetenv("TEARDOWN_CUPTI"), 0);
 
     int devices = 0;
     hasGpu_ = cudaGetDeviceCount(&devices) == cudaSuccess && devices > 0;

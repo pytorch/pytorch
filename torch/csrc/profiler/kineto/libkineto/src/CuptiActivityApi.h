@@ -49,6 +49,11 @@ inline bool isEnvVarSetToOne(const char* name) {
   return value != nullptr && std::string_view{value} == "1";
 }
 
+inline bool isEnvVarSetToZero(const char* name) {
+  const auto* value = std::getenv(name);
+  return value != nullptr && std::string_view{value} == "0";
+}
+
 class CuptiActivityApi {
  public:
   enum CorrelationFlowType { Default, User };
