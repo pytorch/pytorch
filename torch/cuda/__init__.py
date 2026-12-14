@@ -1479,6 +1479,9 @@ def ipc_collect():
 
 
 def _stream_from_data(streamdata: tuple[int, int, int]) -> Stream:
+    # Call _CudaStreamBase.__new__ positionally to avoid Stream.__new__
+    # (**kwargs packing, is_built(), super()) and C++ kwargs parsing.
+    # Callers must have already called _lazy_init().
     if Stream is _CUDA_STREAM_CLS:
         return _CUDA_STREAM_BASE_NEW(
             Stream, 0, streamdata[0], streamdata[1], streamdata[2]
