@@ -369,6 +369,9 @@ void woq_matmul_int8(
     pattr.set_fpmath_mode(dnnl::fpmath_mode::f16, true);
   } else if (src_dt == dnnl::memory::data_type::bf16) {
     pattr.set_fpmath_mode(dnnl::fpmath_mode::bf16, true);
+  } else if (at::globalContext().allowTF32OneDNN()) {
+    // fp32 follows the TF32 setting of the regular XPU matmul (Matmul.cpp).
+    pattr.set_fpmath_mode(dnnl::fpmath_mode::tf32, true);
   } else {
     pattr.set_fpmath_mode(dnnl::fpmath_mode::strict, true);
   }

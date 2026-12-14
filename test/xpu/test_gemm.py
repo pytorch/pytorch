@@ -21,6 +21,8 @@ from torch.testing._internal.common_device_type import (
     instantiate_device_type_tests,
     onlyNativeDeviceTypes,
     precisionOverride,
+    tol,
+    toleranceOverride,
 )
 from torch.testing._internal.common_quantization import (
     _dynamically_quantize_per_channel,
@@ -1595,6 +1597,58 @@ def forward(self, x_1, w_1):
 
         mean_err = ((res - ref).abs() / ref).mean()
         self.assertTrue(mean_err < 0.05)
+
+    @onlyNativeDeviceTypes
+    @dtypes(torch.bfloat16, torch.float16, torch.float32)
+    def test__int8_mm_empty(self, device, dtype):
+        def int8_mm(m, k, n):
+            a = torch.randn(m, k, device=device, dtype=dtype)
+            b = torch.randint(-128, 128, (n, k), device=device, dtype=torch.int8)
+            scales = torch.rand(n, device=device, dtype=dtype)
+            return torch._weight_int8pack_mm(a, b, scales)
+
+        self.assertEqual(int8_mm(0, 64, 64).shape, (0, 64))
+        self.assertEqual(int8_mm(4, 64, 0).shape, (4, 0))
+        self.assertEqual(
+            int8_mm(4, 0, 64), torch.zeros(4, 64, device=device, dtype=dtype)
+        )
+
+    @onlyNativeDeviceTypes
+    @dtypes(torch.bfloat16, torch.float16, torch.float32)
+    @toleranceOverride(
+        {
+            torch.bfloat16: tol(atol=5e-2, rtol=1.6e-2),
+            torch.float16: tol(atol=1e-2, rtol=2e-3),
+            torch.float32: tol(atol=1e-4, rtol=1e-4),
+        }
+    )
+    @parametrize("m", [1, 17, 64])
+    @parametrize("k,n", [(64, 48), (72, 40), (123, 77)])
+    def test__int8_mm_vs_dequantized(self, device, dtype, m, k, n):
+        torch.manual_seed(1)
+        a = torch.randn(m, k, device=device, dtype=dtype)
+        b = torch.randn(n, k, device=device, dtype=dtype)
+        b_int8pack, b_scales, _ = _dynamically_quantize_per_channel(
+            b, -128, 127, torch.int8
+        )
+        # Dequantized reference, computed in fp32 and rounded once to dtype.
+        with tf32_off():
+            ref = torch.mm(a.float(), b_int8pack.float().t()) * b_scales.float()
+        ref = ref.to(dtype)
+
+        def check():
+            res = torch._weight_int8pack_mm(a, b_int8pack, b_scales)
+            self.assertEqual(res.dtype, dtype)
+            self.assertEqual(res, ref)
+
+        if dtype == torch.float32:
+            # Both fp32 paths: strict, and TF32 when allowed.
+            with tf32_off():
+                check()
+            with tf32_on(self, tf32_precision=5e-2):
+                check()
+        else:
+            check()
 
     @parametrize("input_dtype", [torch.float32, torch.float16, torch.bfloat16])
     @parametrize("M", [1, 32, 64])
