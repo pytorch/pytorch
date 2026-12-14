@@ -541,10 +541,19 @@ static inline bool bgemm_internal_cublaslt(CUDABLAS_BGEMM_ARGTYPES_AND_C_DTYPE(D
   auto stream = at::cuda::getCurrentCUDAStream();
 #if !defined(USE_ROCM) || (defined(USE_ROCM) && ROCM_VERSION >= 100000)
   if (at::globalContext()._SMCarveout_EXPERIMENTAL().has_value()) {
+    const int smCount =
+        at::cuda::getCurrentDeviceProperties()->multiProcessorCount;
+    const int carveout =
+        at::globalContext()._SMCarveout_EXPERIMENTAL().value();
+    TORCH_CHECK(
+        carveout >= 0 && carveout < smCount,
+        "SM carveout must be between 0 and ",
+        smCount - 1,
+        " (num_sms-1), got ",
+        carveout);
     computeDesc.setAttribute<int32_t>(
         CUBLASLT_MATMUL_DESC_SM_COUNT_TARGET,
-        at::cuda::getCurrentDeviceProperties()->multiProcessorCount -
-            at::globalContext()._SMCarveout_EXPERIMENTAL().value());
+        smCount - carveout);
   }
 #else
   if (at::globalContext()._SMCarveout_EXPERIMENTAL().has_value()) {
@@ -1917,10 +1926,19 @@ bool gemm_and_bias(
   auto stream = at::cuda::getCurrentCUDAStream();
 #if !defined(USE_ROCM) || (defined(USE_ROCM) && ROCM_VERSION >= 100000)
   if (at::globalContext()._SMCarveout_EXPERIMENTAL().has_value()) {
+    const int smCount =
+        at::cuda::getCurrentDeviceProperties()->multiProcessorCount;
+    const int carveout =
+        at::globalContext()._SMCarveout_EXPERIMENTAL().value();
+    TORCH_CHECK(
+        carveout >= 0 && carveout < smCount,
+        "SM carveout must be between 0 and ",
+        smCount - 1,
+        " (num_sms-1), got ",
+        carveout);
     computeDesc.setAttribute<int32_t>(
         CUBLASLT_MATMUL_DESC_SM_COUNT_TARGET,
-        at::cuda::getCurrentDeviceProperties()->multiProcessorCount -
-            at::globalContext()._SMCarveout_EXPERIMENTAL().value());
+        smCount - carveout);
   }
 #else
   if (at::globalContext()._SMCarveout_EXPERIMENTAL().has_value()) {
@@ -2268,10 +2286,19 @@ void scaled_gemm(
   auto stream = at::cuda::getCurrentCUDAStream();
 #if !defined(USE_ROCM) || (defined(USE_ROCM) && ROCM_VERSION >= 100000)
   if (at::globalContext()._SMCarveout_EXPERIMENTAL().has_value()) {
+    const int smCount =
+        at::cuda::getCurrentDeviceProperties()->multiProcessorCount;
+    const int carveout =
+        at::globalContext()._SMCarveout_EXPERIMENTAL().value();
+    TORCH_CHECK(
+        carveout >= 0 && carveout < smCount,
+        "SM carveout must be between 0 and ",
+        smCount - 1,
+        " (num_sms-1), got ",
+        carveout);
     computeDesc.setAttribute<int32_t>(
         CUBLASLT_MATMUL_DESC_SM_COUNT_TARGET,
-        at::cuda::getCurrentDeviceProperties()->multiProcessorCount -
-            at::globalContext()._SMCarveout_EXPERIMENTAL().value());
+        smCount - carveout);
   }
 #else
   if (at::globalContext()._SMCarveout_EXPERIMENTAL().has_value()) {
@@ -2502,10 +2529,19 @@ void int8_gemm(
   auto stream = at::cuda::getCurrentCUDAStream();
 #if !defined(USE_ROCM) || (defined(USE_ROCM) && ROCM_VERSION >= 100000)
   if (at::globalContext()._SMCarveout_EXPERIMENTAL().has_value()) {
+    const int smCount =
+        at::cuda::getCurrentDeviceProperties()->multiProcessorCount;
+    const int carveout =
+        at::globalContext()._SMCarveout_EXPERIMENTAL().value();
+    TORCH_CHECK(
+        carveout >= 0 && carveout < smCount,
+        "SM carveout must be between 0 and ",
+        smCount - 1,
+        " (num_sms-1), got ",
+        carveout);
     computeDesc.setAttribute<int32_t>(
         CUBLASLT_MATMUL_DESC_SM_COUNT_TARGET,
-        at::cuda::getCurrentDeviceProperties()->multiProcessorCount -
-            at::globalContext()._SMCarveout_EXPERIMENTAL().value());
+        smCount - carveout);
   }
 #else
   if (at::globalContext()._SMCarveout_EXPERIMENTAL().has_value()) {
