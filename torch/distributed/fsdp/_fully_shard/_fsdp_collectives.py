@@ -1,4 +1,5 @@
 import math
+import threading
 import weakref
 from collections.abc import Callable, Sequence
 from itertools import chain, groupby
@@ -744,7 +745,7 @@ def foreach_reduce(
     and no CPU offload skips the reduce-scatter buffers. It returns a list of
     reduce-dtype gradients in place of the reduce-scatter input.
     """
-
+    _raise_if_grad_freed_across_capture()
     (predivide_factor, postdivide_factor, reduce_scatter_op, all_reduce_op) = (
         _get_gradient_divide_factors(
             reduce_scatter_group,
@@ -1068,6 +1069,20 @@ def _reduce_single_rank(
 # Storages of handed-over sharded gradients that already have a free finalizer,
 # so a comm output buffer reused across steps gets only one
 _guarded_grad_storages: weakref.WeakSet[torch.UntypedStorage] = weakref.WeakSet()
+# Set by a finalizer that cannot order a free across a graph capture boundary,
+# since a finalizer cannot raise into the code that freed the gradient
+_grad_free_capture_error: str | None = None
+# Autograd runs post-backward on several threads and finalizers run on any
+# thread; reentrant since a finalizer can run while its thread holds the lock
+_guard_lock = threading.RLock()
+
+
+def _raise_if_grad_freed_across_capture() -> None:
+    global _grad_free_capture_error
+    with _guard_lock:
+        error, _grad_free_capture_error = _grad_free_capture_error, None
+    if error is not None:
+        raise RuntimeError(error)
 
 
 def _guard_grad_free(
@@ -1080,21 +1095,32 @@ def _guard_grad_free(
     stream. The allocator returns the freed block to the stream that allocated
     it, so without a wait the next allocation on that stream, or a release of
     the block, can run before the consumer's reads finish. A storage's
-    finalizer runs just before its free.
+    finalizer runs just before its free. A free across a graph capture boundary
+    cannot be ordered, so the next ``foreach_reduce`` raises, before FSDP
+    allocates on its streams again.
     """
     if grad.is_cpu or allocation_stream == consumer_stream:
         return
     storage = grad.untyped_storage()
-    if storage in _guarded_grad_storages:
-        return
-    _guarded_grad_storages.add(storage)
+    with _guard_lock:
+        if storage in _guarded_grad_storages:
+            return
+        _guarded_grad_storages.add(storage)
 
     # The finalizer keeps this alive until the storage dies, so it must not
     # capture the storage
     def wait_for_consumer_stream() -> None:
-        # A wait across a graph capture boundary would pull the allocation
-        # stream into the capture, or make the capture depend on eager work
+        global _grad_free_capture_error
         if consumer_stream.is_capturing() != allocation_stream.is_capturing():
+            with _guard_lock:
+                _grad_free_capture_error = (
+                    "FSDP sharded gradients were freed across a CUDA graph "
+                    "capture boundary: the stream they were handed to and the "
+                    "stream that allocated them differ in capture state, so the "
+                    "free could not be ordered after their reads. Free the "
+                    "gradients on the side of the capture where they were "
+                    "created, e.g. call zero_grad() before capture."
+                )
             return
         allocation_stream.wait_stream(consumer_stream)
 

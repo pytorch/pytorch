@@ -3943,10 +3943,11 @@ class TestFullyShardGradRelease(FSDPTest):
     @skip_if_lt_x_gpu(2)
     @unittest.skipIf(device.type != "cuda", "Tests CUDA graph capture")
     def test_free_grads_in_graph_capture(self):
-        # Freeing the sharded gradients inside a CUDA graph capture must leave
-        # the streams that allocated them out of the capture: work on such a
-        # stream inside the capture still runs eagerly, and the capture, its
-        # replays and later eager steps keep working.
+        # Gradients from an eager backward, freed inside a capture on another
+        # stream: the stream they were handed to and the stream that allocated
+        # them are both outside the capture, so the wait stays eager. Work on
+        # the allocation stream inside the capture still runs eagerly, and the
+        # capture, its replays and later eager steps keep working.
         self.run_subtests(
             {"use_hook_stream": [False, True]},
             self._test_free_grads_in_graph_capture,
@@ -3999,6 +4000,89 @@ class TestFullyShardGradRelease(FSDPTest):
         model(inp).sum().backward()
         for param, ref_grad in zip(model.parameters(), ref_grads):
             self.assertEqual(param.grad.to_local(), ref_grad)
+
+    @skip_if_lt_x_gpu(2)
+    @unittest.skipIf(device.type != "cuda", "Tests CUDA graph capture")
+    def test_free_grads_in_captured_step(self):
+        # A fully captured step frees the gradients it created inside the same
+        # capture, so the wait is recorded into the graph. Replays must match
+        # eager steps, with gradients cast on the reduce-scatter stream or on an
+        # all-reduce hook's stream.
+        self.run_subtests(
+            {"use_hook_stream": [False, True]},
+            self._test_free_grads_in_captured_step,
+        )
+
+    def _test_free_grads_in_captured_step(self, use_hook_stream: bool):
+        def build_model_and_optim() -> tuple[nn.Module, torch.optim.Optimizer]:
+            torch.manual_seed(42)
+            model = nn.Sequential(
+                *[nn.Linear(1024, 1024, bias=False) for _ in range(3)]
+            )
+            mp_policy = MixedPrecisionPolicy(reduce_dtype=torch.bfloat16)
+            for layer in model:
+                fully_shard(layer, mp_policy=mp_policy)
+            fully_shard(model, mp_policy=mp_policy)
+            model.to(device)
+            if use_hook_stream:
+                hook_stream = torch.cuda.Stream()
+                for layer in model:
+                    layer.set_all_reduce_hook(lambda output: None, stream=hook_stream)
+            lr = torch.tensor(1e-2, device=device)
+            return model, torch.optim.Adam(model.parameters(), lr=lr, capturable=True)
+
+        def train_step(model: nn.Module, optim: torch.optim.Optimizer) -> None:
+            model(inp).sum().backward()
+            optim.step()
+            optim.zero_grad()
+
+        ref_model, ref_optim = build_model_and_optim()
+        model, optim = build_model_and_optim()
+        torch.manual_seed(42 + self.rank)
+        inp = torch.randn(8, 1024, device=device)
+        stream = torch.cuda.Stream()
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):
+            for _ in range(5):
+                train_step(ref_model, ref_optim)
+            for _ in range(2):
+                train_step(model, optim)
+        torch.cuda.current_stream().wait_stream(stream)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream):
+            train_step(model, optim)
+        for _ in range(3):
+            graph.replay()
+        torch.cuda.synchronize()
+        for param, ref_param in zip(model.parameters(), ref_model.parameters()):
+            self.assertEqual(param.to_local(), ref_param.to_local())
+        # The next reduction raises if a free crossed the capture boundary
+        train_step(model, optim)
+
+    @skip_if_lt_x_gpu(2)
+    @unittest.skipIf(device.type != "cuda", "Tests CUDA graph capture")
+    def test_free_grads_across_capture_boundary_raises(self):
+        # Gradients handed over to a stream that then captures and frees them,
+        # while the reduce-scatter stream that allocated them is not capturing:
+        # the free cannot be ordered, so FSDP's next reduction raises before it
+        # allocates on that stream again.
+        torch.manual_seed(42)
+        model = nn.Sequential(*[nn.Linear(256, 256, bias=False) for _ in range(3)])
+        for layer in model:
+            fully_shard(layer)
+        fully_shard(model)
+        model.to(device)
+        inp = torch.randn(8, 256, device=device)
+        stream = torch.cuda.Stream()
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):
+            model(inp).sum().backward()
+        torch.cuda.current_stream().wait_stream(stream)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream):
+            model.zero_grad()
+        with self.assertRaisesRegex(RuntimeError, r"call zero_grad\(\) before capture"):
+            model(inp).sum().backward()
 
 
 class TestFullyShardPrefetchReshardToInt(_FullyShardPrefetchBase, FSDPTest):
