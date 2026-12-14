@@ -4674,7 +4674,7 @@ def is_rocm() -> bool:
 
 @functools.lru_cache(None)
 def _triton_supported_fp8_dtypes(
-    backend_name: str, arch: int | str, warp_size: int
+    backend_name: str, device_index: int, warp_size: int
 ) -> tuple[str, ...] | None:
     return _query_triton_supported_fp8_dtypes(backend_name, arch, warp_size)
 
