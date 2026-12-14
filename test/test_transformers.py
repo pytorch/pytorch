@@ -3451,6 +3451,32 @@ class TestSDPACPU(NNTestCase):
             self.assertEqual(grad_k_actual, grad_k_ref, atol=tol_grad.atol, rtol=tol_grad.rtol)
             self.assertEqual(grad_v_actual, grad_v_ref, atol=tol_grad.atol, rtol=tol_grad.rtol)
 
+    @parametrize("n_heads", [[2, 4], [6, 4], [4, 0]])
+    def test_flash_attention_for_cpu_invalid_num_heads(self, device, n_heads):
+        # The CPU flash attention kernel maps query heads onto key/value heads
+        # with num_head / kv_num_head, which used to SIGFPE (or index out of
+        # bounds) when called directly with incompatible head counts.
+        q_n_head, kv_n_head = n_heads
+        batch_size, seq_len, head_dim = 2, 8, 16
+        q = torch.randn(batch_size, q_n_head, seq_len, head_dim, device=device)
+        k = torch.randn(batch_size, kv_n_head, seq_len, head_dim, device=device)
+        v = torch.randn(batch_size, kv_n_head, seq_len, head_dim, device=device)
+        msg = "must be a multiple of the number of key/value heads"
+        with self.assertRaisesRegex(RuntimeError, msg):
+            torch.ops.aten._scaled_dot_product_flash_attention_for_cpu(q, k, v)
+
+        out = torch.randn_like(q)
+        lse = torch.randn(batch_size, q_n_head, seq_len, device=device)
+        with self.assertRaisesRegex(RuntimeError, msg):
+            torch.ops.aten._scaled_dot_product_flash_attention_for_cpu_backward(
+                torch.randn_like(out), q, k, v, out, lse, 0.0, False)
+
+        # key and value head counts must match
+        v = torch.randn(batch_size, q_n_head, seq_len, head_dim, device=device)
+        if kv_n_head != q_n_head:
+            with self.assertRaisesRegex(RuntimeError, "Key and value must have the same number of heads"):
+                torch.ops.aten._scaled_dot_product_flash_attention_for_cpu(q, k, v)
+
     def test_sdpa_with_inf(self, device):
         # https://github.com/pytorch/pytorch/issues/127055.
         full = torch.full((600, 600), float("-inf"), device=device)
