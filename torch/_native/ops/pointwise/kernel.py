@@ -17,6 +17,7 @@ from torch._prims_common import (
     is_non_overlapping_and_dense_or_false,
     make_contiguous_strides_for,
 )
+from torch._tensor_iterator import iteration_view
 
 from ...cutedsl import hw_caps as _hw, launch as _L
 from ...cutedsl.config import (
@@ -27,6 +28,7 @@ from ...cutedsl.config import (
     POINTWISE_REFERENCE_LANES as _B200_DEVICE_LANES,
 )
 from ...cutedsl.dtypes import cute2torch, scalar_arg, torch2cute
+from ...cutedsl.iteration import ITERATION_DIMS as _ITERATION_DIMS, iteration_offsets
 from ...cutedsl.plan_cache import cached_plan
 from ...cutedsl.types import Index, MathFn, MathResult, NumericType, Scalar
 from ...utils.capability import is_traced
@@ -277,31 +279,6 @@ class _ElementwiseStrided(_PointwiseOp):
             stream=stream,
         )
 
-    @cute.jit
-    def _offsets(
-        self,
-        operands: Any,
-        divisors: Any,
-        rank: cutlass.Int32,
-        rest: cutlass.Int32,
-        offsets: list[cutlass.Int32],
-        axis: cutlass.Constexpr = 0,
-    ) -> list[cutlass.Int32]:
-        # The planner bounds element offsets to 32 bits; nesting exits at runtime rank.
-        if axis < rank:
-            coord = rest
-            if const_expr(axis + 1 < _ITERATION_DIMS):
-                if axis + 1 < rank:
-                    rest, coord = divmod(rest, divisors[axis])
-            for k in cutlass.range_constexpr(self.nin + self.nout):
-                if const_expr(k >= self.nin or not self.host_scalars[k]):
-                    offsets[k] += coord * cutlass.Int32(operands[k].stride[axis])
-            if const_expr(axis + 1 < _ITERATION_DIMS):
-                offsets = self._offsets(
-                    operands, divisors, rank, rest, offsets, axis + 1
-                )
-        return offsets
-
     @cute.kernel
     def kernel(
         self,
@@ -320,7 +297,7 @@ class _ElementwiseStrided(_PointwiseOp):
         for p in cutlass.range_constexpr(self.elements_per_thread):
             i = base + p * block
             if i < n:
-                offsets = self._offsets(
+                offsets = iteration_offsets(
                     operands,
                     divisors,
                     rank,
@@ -366,7 +343,6 @@ _VEC_OUT_DTYPES = (
 )
 
 # The count limit permits at most 30 non-singleton dimensions after TI coalescing.
-_ITERATION_DIMS = 32
 
 
 def _fake_iteration(dtype: NumericType) -> cute.Tensor:
@@ -381,10 +357,7 @@ def _fake_iteration(dtype: NumericType) -> cute.Tensor:
 def _iteration_view(
     tensor: torch.Tensor, layout: IterationLayout, index: int
 ) -> torch.Tensor:
-    padding = _ITERATION_DIMS - len(layout.shape)
-    return tensor.as_strided(
-        layout.shape + (1,) * padding, layout.strides[index] + (0,) * padding
-    )
+    return iteration_view(tensor, layout.shape, layout.strides[index], _ITERATION_DIMS)
 
 
 def _vec_ok(

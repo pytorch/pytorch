@@ -24,15 +24,16 @@ class TestNativeScalarCoercion(TestCase):
             for inplace in (False, True)
         ],
     )
+    @parametrize("shape", ((), (3,)))
     def test_float_scalar_coercion_precision(
-        self, dtype: torch.dtype, value: float, inplace: bool
+        self, dtype: torch.dtype, value: float, inplace: bool, shape: tuple[int, ...]
     ) -> None:
         from torch._native.registry import _scalar_arg_coercer
 
-        expected_dtype = torch.float64 if dtype is torch.float64 else torch.float32
+        expected_dtype = torch.float64
         op = torch.ops.aten.add_.Tensor if inplace else torch.ops.aten.add.Tensor
         args, result_dtype = _scalar_arg_coercer(op)(
-            (torch.ones(3, dtype=dtype), value)
+            (torch.ones(shape, dtype=dtype), value)
         )
         self.assertEqual(
             args[1], torch.tensor(value, dtype=expected_dtype), atol=0, rtol=0
@@ -41,11 +42,13 @@ class TestNativeScalarCoercion(TestCase):
 
     @parametrize("value", (7, 70000))
     def test_unsigned_scalar_wrap_preserves_the_value(self, value: int) -> None:
-        from torch._native.registry import _weak_wrap
+        from torch._native.registry import _scalar_arg_coercer
 
-        out = _weak_wrap(value, [torch.uint16], torch.uint16)
-        self.assertEqual(out.item(), value)
-        self.assertEqual(out.dtype, torch.uint16 if value == 7 else torch.int64)
+        args, _ = _scalar_arg_coercer(torch.ops.aten.add.Tensor)(
+            (torch.empty(3, dtype=torch.uint16), value)
+        )
+        self.assertEqual(args[1].item(), value)
+        self.assertEqual(torch.result_type(*args), torch.uint16)
 
     @parametrize(
         "value",
