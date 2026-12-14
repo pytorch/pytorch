@@ -40,7 +40,6 @@ from ..exc import (
     handle_observed_exception,
     ObservedAttributeError,
     ObservedTypeError,
-    ObservedUserStopIteration,
     raise_attribute_error,
     raise_observed_exception,
     raise_type_error,
@@ -1276,22 +1275,6 @@ def pyiter_next(
         raise_type_error(tx, f"expected an iterator, got '{obj.python_type_name()}'")
 
     return obj.tp_iternext_impl(tx)
-
-
-def pyiter_next_or_none(
-    tx: "InstructionTranslatorBase", obj: VariableTracker
-) -> VariableTracker | None:
-    """pyiter_next that returns None once the iterator is exhausted.
-
-    Clears the observed StopIteration like CPython's PyIter_Next, so callers
-    that treat exhaustion as a normal outcome don't leave it on the stack.
-    https://github.com/python/cpython/blob/v3.13.0/Objects/abstract.c#L2865-L2878
-    """
-    try:
-        return pyiter_next(tx, obj)
-    except ObservedUserStopIteration:
-        handle_observed_exception(tx)
-        return None
 
 
 def pynumber_negative(

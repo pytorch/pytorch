@@ -1,5 +1,4 @@
 # Owner(s): ["module: inductor"]
-import contextlib
 import os
 
 import torch
@@ -7,12 +6,12 @@ from torch import nn
 from torch._dynamo.utils import same
 from torch._inductor import config, metrics
 from torch._inductor.test_case import TestCase
-from torch.testing._internal.common_device_type import (
-    instantiate_device_type_tests,
-    largeTensorTest,
+from torch.testing._internal.common_device_type import largeTensorTest
+from torch.testing._internal.common_utils import (
+    instantiate_parametrized_tests,
+    parametrize,
 )
-from torch.testing._internal.common_utils import HardwareClassification, parametrize
-from torch.testing._internal.inductor_utils import HAS_TRITON
+from torch.testing._internal.inductor_utils import GPU_TYPE, HAS_GPU_AND_TRITON
 
 
 USE_LARGE_INPUT = os.environ.get("USE_LARGE_INPUT", "1") == "1"
@@ -31,29 +30,15 @@ class LinearAndCEL(nn.Module):
         return self.ce(self.linear(x).view(-1, self.V), y.view(-1))
 
 
+@config.patch("auto_chunker.enable", True)
+@instantiate_parametrized_tests
 class AutoChunkerTest(TestCase):
-    hw_classification = HardwareClassification.ACCELERATOR
-
     def setUp(self):
         super().setUp()
-        self._stack = contextlib.ExitStack()
-        self._stack.enter_context(
-            config.patch(
-                {
-                    "auto_chunker.enable": True,
-                }
-            )
-        )
         metrics.reset()
 
-    def tearDown(self):
-        self._stack.close()
-        super().tearDown()
-
-    @largeTensorTest("8GB", inductor=True)
-    def common_matmul_test(
-        self, device, has_softmax, use_bias=False, dynamic_shape=None
-    ):
+    @largeTensorTest("8GB", device=GPU_TYPE, inductor=True)
+    def common_matmul_test(self, has_softmax, use_bias=False, dynamic_shape=None):
         M, K, N = 1024, 16, 1024
 
         if USE_LARGE_INPUT:
@@ -62,9 +47,9 @@ class AutoChunkerTest(TestCase):
             N = 1024 * 32
 
         dtype = torch.float32
-        _input = torch.randn(M, K, dtype=dtype, requires_grad=True, device=device)
-        weight = torch.randn(K, N, dtype=dtype, requires_grad=True, device=device)
-        bias = torch.randn(N, dtype=dtype, requires_grad=True, device=device)
+        _input = torch.randn(M, K, dtype=dtype, requires_grad=True, device=GPU_TYPE)
+        weight = torch.randn(K, N, dtype=dtype, requires_grad=True, device=GPU_TYPE)
+        bias = torch.randn(N, dtype=dtype, requires_grad=True, device=GPU_TYPE)
 
         def f(_input, weight, bias):
             out = (_input * 2) @ weight
@@ -118,29 +103,29 @@ class AutoChunkerTest(TestCase):
                 lambda msg: f"{msg}\nActual peak_memory {peak_memory}, expected bound {expected_bound}",
             )
 
-    def test_matmul_trivial(self, device):
-        self.common_matmul_test(device, has_softmax=False)
+    def test_matmul_trivial(self):
+        self.common_matmul_test(has_softmax=False)
 
-    def test_linear_trivial(self, device):
-        self.common_matmul_test(device, has_softmax=False, use_bias=True)
+    def test_linear_trivial(self):
+        self.common_matmul_test(has_softmax=False, use_bias=True)
 
     # Due to not able to generate an inplace version of a softmax like
     # kernel, having 2 chunks does not have large enough savings.
     # Use at least 4 chunks here.
     @config.patch("auto_chunker.num_chunk", config.auto_chunker.num_chunk or 4)
-    def test_matmul_softmax(self, device):
-        self.common_matmul_test(device, has_softmax=True)
+    def test_matmul_softmax(self):
+        self.common_matmul_test(has_softmax=True)
 
-    def test_matmul_softmax_dynamic_shape(self, device):
-        self.common_matmul_test(device, has_softmax=True, dynamic_shape=True)
+    def test_matmul_softmax_dynamic_shape(self):
+        self.common_matmul_test(has_softmax=True, dynamic_shape=True)
 
     @config.patch("auto_chunker.num_chunk", 4)
-    def test_linear_softmax(self, device):
-        self.common_matmul_test(device, has_softmax=True, use_bias=True)
+    def test_linear_softmax(self):
+        self.common_matmul_test(has_softmax=True, use_bias=True)
 
     @config.patch("auto_chunker.num_chunk", config.auto_chunker.num_chunk or 16)
-    @largeTensorTest("10GB", inductor=True)
-    def test_fused_linear_cel(self, device):
+    @largeTensorTest("10GB", device=GPU_TYPE, inductor=True)
+    def test_fused_linear_cel(self):
         B = 32
         T = 1024
         C = 768
@@ -148,7 +133,7 @@ class AutoChunkerTest(TestCase):
 
         dtype = torch.bfloat16
 
-        mod = LinearAndCEL(C, V).to(device=device, dtype=dtype)
+        mod = LinearAndCEL(C, V).to(GPU_TYPE).to(dtype)
 
         def f(x, y):
             x.grad = None
@@ -162,8 +147,8 @@ class AutoChunkerTest(TestCase):
 
         opt_f = torch.compile(f)
 
-        x = torch.randn(B, T, C, dtype=dtype, requires_grad=True, device=device)
-        y = torch.randint(0, V, (B, T)).to(device)
+        x = torch.randn(B, T, C, dtype=dtype, requires_grad=True, device=GPU_TYPE)
+        y = torch.randint(0, V, (B, T)).to(GPU_TYPE)
 
         expect = (f(x, y), x.grad, mod.linear.weight.grad, mod.linear.bias.grad)
         torch.accelerator.reset_peak_memory_stats()
@@ -200,9 +185,9 @@ class AutoChunkerTest(TestCase):
         )
 
     @config.patch("auto_chunker.num_chunk", config.auto_chunker.num_chunk or 16)
-    @largeTensorTest("12GB", inductor=True)
+    @largeTensorTest("12GB", device=GPU_TYPE, inductor=True)
     @parametrize("gradient_accumulation_steps", [1, 2])
-    def test_gradient_accumulation(self, device, gradient_accumulation_steps):
+    def test_gradient_accumulation(self, gradient_accumulation_steps):
         B = 32
         T = 1024
         C = 768
@@ -210,7 +195,7 @@ class AutoChunkerTest(TestCase):
 
         dtype = torch.bfloat16
 
-        mod = LinearAndCEL(C, V).to(device=device, dtype=dtype)
+        mod = LinearAndCEL(C, V).to(GPU_TYPE).to(dtype)
 
         def f(x, y):
             x.grad = None
@@ -233,11 +218,11 @@ class AutoChunkerTest(TestCase):
         opt_f = torch.compile(f)
 
         xs = [
-            torch.randn(B, T, C, dtype=dtype, requires_grad=True, device=device)
+            torch.randn(B, T, C, dtype=dtype, requires_grad=True, device=GPU_TYPE)
             for _ in range(gradient_accumulation_steps)
         ]
         ys = [
-            torch.randint(0, V, (B, T)).to(device)
+            torch.randint(0, V, (B, T)).to(GPU_TYPE)
             for _ in range(gradient_accumulation_steps)
         ]
 
@@ -270,10 +255,10 @@ class AutoChunkerTest(TestCase):
 
     @config.patch("auto_chunker.output_size_threshold", 1024)
     @config.patch("auto_chunker.num_chunk", 2)
-    def test_propagate_tanh_neg(self, device):
+    def test_propagate_tanh_neg(self):
         M, K, N = 256, 4, 256
-        x = torch.randn(M, K, device=device, requires_grad=True)
-        w = torch.randn(K, N, device=device, requires_grad=True)
+        x = torch.randn(M, K, device=GPU_TYPE, requires_grad=True)
+        w = torch.randn(K, N, device=GPU_TYPE, requires_grad=True)
 
         def f(x, w):
             out = (x * 2) @ w
@@ -294,10 +279,10 @@ class AutoChunkerTest(TestCase):
 
     @config.patch("auto_chunker.output_size_threshold", 1024)
     @config.patch("auto_chunker.num_chunk", 2)
-    def test_propagate_amax_unsqueeze(self, device):
+    def test_propagate_amax_unsqueeze(self):
         M, K, N = 256, 4, 256
-        x = torch.randn(M, K, device=device, requires_grad=True)
-        w = torch.randn(K, N, device=device, requires_grad=True)
+        x = torch.randn(M, K, device=GPU_TYPE, requires_grad=True)
+        w = torch.randn(K, N, device=GPU_TYPE, requires_grad=True)
 
         def f(x, w):
             out = (x * 2) @ w
@@ -319,11 +304,11 @@ class AutoChunkerTest(TestCase):
 
     @config.patch("auto_chunker.output_size_threshold", 1024)
     @config.patch("auto_chunker.num_chunk", 2)
-    def test_propagate_gather(self, device):
+    def test_propagate_gather(self):
         M, K, N = 256, 4, 256
-        x = torch.randn(M, K, device=device, requires_grad=True)
-        w = torch.randn(K, N, device=device, requires_grad=True)
-        targets = torch.randint(0, N, (M,), device=device)
+        x = torch.randn(M, K, device=GPU_TYPE, requires_grad=True)
+        w = torch.randn(K, N, device=GPU_TYPE, requires_grad=True)
+        targets = torch.randint(0, N, (M,), device=GPU_TYPE)
 
         def f(x, w, targets):
             out = (x * 2) @ w
@@ -344,11 +329,11 @@ class AutoChunkerTest(TestCase):
 
     @config.patch("auto_chunker.output_size_threshold", 1024)
     @config.patch("auto_chunker.num_chunk", 2)
-    def test_propagate_scatter(self, device):
+    def test_propagate_scatter(self):
         M, K, N = 256, 4, 256
-        x = torch.randn(M, K, device=device, requires_grad=True)
-        w = torch.randn(K, N, device=device, requires_grad=True)
-        targets = torch.randint(0, N, (M,), device=device)
+        x = torch.randn(M, K, device=GPU_TYPE, requires_grad=True)
+        w = torch.randn(K, N, device=GPU_TYPE, requires_grad=True)
+        targets = torch.randint(0, N, (M,), device=GPU_TYPE)
 
         def f(x, w, targets):
             out = (x * 2) @ w
@@ -369,11 +354,11 @@ class AutoChunkerTest(TestCase):
 
     @config.patch("auto_chunker.output_size_threshold", 1024)
     @config.patch("auto_chunker.num_chunk", 2)
-    def test_propagate_manual_cross_entropy(self, device):
+    def test_propagate_manual_cross_entropy(self):
         M, K, N = 256, 4, 256
-        x = torch.randn(M, K, device=device, requires_grad=True)
-        w = torch.randn(K, N, device=device, requires_grad=True)
-        targets = torch.randint(0, N, (M,), device=device)
+        x = torch.randn(M, K, device=GPU_TYPE, requires_grad=True)
+        w = torch.randn(K, N, device=GPU_TYPE, requires_grad=True)
+        targets = torch.randint(0, N, (M,), device=GPU_TYPE)
 
         def f(x, w, targets):
             logits = (x * 2) @ w
@@ -396,7 +381,7 @@ class AutoChunkerTest(TestCase):
         self.assertTrue(same(expect, actual, tol=1e-3))
         self.assertEqual(metrics.num_auto_chunking, 1)
 
-    def test_set_num_chunk_with_compile_options(self, device):
+    def test_set_num_chunk_with_compile_options(self):
         B = 32
         T = 1024
         C = 768
@@ -409,21 +394,15 @@ class AutoChunkerTest(TestCase):
             "auto_chunker.num_chunk": 16,
             "auto_chunker.amplify_ratio_threshold": 10,
         }
-        mod = torch.compile(
-            LinearAndCEL(C, V).to(device=device, dtype=dtype), options=options
-        )
-        x = torch.randn(B, T, C, dtype=dtype, requires_grad=True, device=device)
-        y = torch.randint(0, V, (B, T)).to(device)
+        mod = torch.compile(LinearAndCEL(C, V).to(GPU_TYPE).to(dtype), options=options)
+        x = torch.randn(B, T, C, dtype=dtype, requires_grad=True, device=GPU_TYPE)
+        y = torch.randint(0, V, (B, T)).to(GPU_TYPE)
         mod(x, y).backward()
         self.assertEqual(metrics.num_auto_chunking, 1)
 
 
-instantiate_device_type_tests(
-    AutoChunkerTest, globals(), allow_xpu=True, except_for="cpu"
-)
-
 if __name__ == "__main__":
     from torch._inductor.test_case import run_tests
 
-    if HAS_TRITON:
+    if HAS_GPU_AND_TRITON:
         run_tests()

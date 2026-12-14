@@ -430,11 +430,9 @@ class DTensor(torch.Tensor):
         protocol to inform how to flatten a DTensor to local tensor
         for PT2 tracing
         """
-        # The shape and stride stay out: __tensor_unflatten__ is handed them,
-        # and a traced DTensor's are symbolic, which AOTAutograd cannot save.
         return ["_local_tensor", "device_mesh"], (
             self._spec.placements,
-            self.dtype,
+            self._spec.tensor_meta,
             self._spec.shard_order,
             self.requires_grad,
         )
@@ -447,11 +445,11 @@ class DTensor(torch.Tensor):
             )
         local_tensor = inner_tensors["_local_tensor"]
         mesh = inner_tensors["device_mesh"]
-        placements, dtype, shard_order, requires_grad = flatten_spec
+        placements, old_tensor_meta, shard_order, requires_grad = flatten_spec
         unflatten_tensor_meta = TensorMeta(
             shape=outer_size,
             stride=outer_stride,
-            dtype=dtype,
+            dtype=old_tensor_meta.dtype,
         )
         # DTensorSpec leaves shard_order as None exactly when
         # use_strided_shard_as_shard_order is True, so the saved shard_order
