@@ -3050,11 +3050,10 @@ class SkipFunctionVariable(VariableTracker):
                     preserve_skip_frame_after_inline=True,
                 )
 
-        # importlib functions are frozen builtins that Dynamo cannot trace
-        # into.  They are deterministic for a given package name, so
-        # constant-fold them when all args are constants.
-        # constant_fold raises the function's own errors (an unknown package,
-        # a bad pattern) as observed exceptions.
+        # The importlib and re functions Dynamo cannot trace into are
+        # deterministic on constant args, so constant-fold them. constant_fold
+        # raises their errors (an unknown package, a bad pattern) as observed
+        # exceptions.
         importlib_fns = (importlib.util.find_spec, importlib.metadata.version)
         if (
             (self.value in importlib_fns or self.value in RE_CONSTANT_FOLD_FNS)
@@ -4626,6 +4625,10 @@ class TritonKernelVariable(VariableTracker):
         dynamo_triton_hopifier_singleton.init_variable(self, kernel, kernel_idx, grid)
 
     def python_type(self) -> type:
+        # kernel[grid] is a lambda in eager, even when the kernel (an Autotuner)
+        # is not callable itself.
+        if self.grid is not None:
+            return types.FunctionType
         return type(self.kernel)
 
     def call_function(
