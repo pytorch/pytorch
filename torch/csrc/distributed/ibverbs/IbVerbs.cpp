@@ -273,8 +273,9 @@ Context::~Context() {
     errno = 0;
     int rc = verbsLib().close_device(ctx_);
     if (rc != 0) {
+      int err = errnoOf(rc);
       LOG(WARNING) << name_ << ": ibv_close_device failed: "
-                   << c10::utils::str_error(errnoOf(rc));
+                   << c10::utils::str_error(err);
     }
   }
 }
@@ -296,18 +297,13 @@ void Context::close() {
       ": cannot close the context because ",
       open,
       " protection domains that use it are open. Close them first.");
+  auto* ctx = std::exchange(ctx_, nullptr);
   errno = 0;
-  int rc = verbs().close_device(ctx_);
+  int rc = verbs().close_device(ctx);
   if (rc != 0) {
-    fail(name_, "ibv_close_device", errnoOf(rc));
+    int err = errnoOf(rc);
+    fail(name_, "ibv_close_device", err);
   }
-  ctx_ = nullptr;
-}
-
-abi::ibv_context* Context::handle() {
-  std::lock_guard<std::mutex> lock(mutex_);
-  TORCH_CHECK(ctx_ != nullptr, name_, ": the context is closed");
-  return ctx_;
 }
 
 abi::ibv_context* Context::acquireChild() {
@@ -329,10 +325,8 @@ PortAttr Context::queryPort(uint8_t port) {
   errno = 0;
   int rc = verbs().query_port(ctx_, port, &a);
   if (rc != 0) {
-    fail(
-        name_,
-        "ibv_query_port (port " + std::to_string(port) + ")",
-        errnoOf(rc));
+    int err = errnoOf(rc);
+    fail(name_, "ibv_query_port (port " + std::to_string(port) + ")", err);
   }
   return PortAttr{
       a.state,
@@ -357,11 +351,12 @@ Gid Context::queryGid(uint8_t port, int index) {
   errno = 0;
   int rc = verbs().query_gid(ctx_, port, index, &gid);
   if (rc != 0) {
+    int err = errnoOf(rc);
     fail(
         name_,
         "ibv_query_gid (port " + std::to_string(port) + ", index " +
             std::to_string(index) + ")",
-        errnoOf(rc));
+        err);
   }
   Gid out;
   std::memcpy(out.data(), gid.raw, out.size());
@@ -427,8 +422,9 @@ ProtectionDomain::~ProtectionDomain() {
     errno = 0;
     int rc = verbsLib().dealloc_pd(pd_);
     if (rc != 0) {
-      LOG(WARNING) << context_->name() << ": ibv_dealloc_pd failed: "
-                   << c10::utils::str_error(errnoOf(rc));
+      int err = errnoOf(rc);
+      LOG(WARNING) << context_->name()
+                   << ": ibv_dealloc_pd failed: " << c10::utils::str_error(err);
     }
     context_->removeChild();
   }
@@ -458,13 +454,6 @@ void ProtectionDomain::close() {
   }
   pd_ = nullptr;
   context_->removeChild();
-}
-
-abi::ibv_pd* ProtectionDomain::handle() {
-  std::lock_guard<std::mutex> lock(mutex_);
-  TORCH_CHECK(
-      pd_ != nullptr, context_->name(), ": the protection domain is closed");
-  return pd_;
 }
 
 abi::ibv_pd* ProtectionDomain::acquireChild() {
@@ -559,8 +548,9 @@ MemoryRegion::~MemoryRegion() {
     errno = 0;
     int rc = verbsLib().dereg_mr(mr_);
     if (rc != 0) {
-      LOG(WARNING) << pd_->context()->name() << ": ibv_dereg_mr failed: "
-                   << c10::utils::str_error(errnoOf(rc));
+      int err = errnoOf(rc);
+      LOG(WARNING) << pd_->context()->name()
+                   << ": ibv_dereg_mr failed: " << c10::utils::str_error(err);
     }
     pd_->removeChild();
   }

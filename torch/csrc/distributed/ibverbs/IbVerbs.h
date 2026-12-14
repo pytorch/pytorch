@@ -101,7 +101,6 @@ class TORCH_API Context : public c10::intrusive_ptr_target {
   DeviceAttr queryDevice();
   c10::intrusive_ptr<ProtectionDomain> allocPd();
 
-  abi::ibv_context* handle();
   abi::ibv_context* acquireChild();
   void removeChild();
 
@@ -138,7 +137,6 @@ class TORCH_API ProtectionDomain : public c10::intrusive_ptr_target {
       int fd,
       unsigned int access);
 
-  abi::ibv_pd* handle();
   abi::ibv_pd* acquireChild();
   void removeChild();
 
