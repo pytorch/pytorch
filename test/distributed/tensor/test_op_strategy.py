@@ -212,7 +212,7 @@ class TestCostModel(DTensorOpTestBase):
         self.assertEqual(cost, float("inf"))
 
     def test_redistribute_cost_strided_shard(self):
-        """_StridedShard specs get inf cost (shard_order is None bail-out)."""
+        """_StridedShard specs that do not encode a shard order get inf cost."""
         mesh_1d = self.build_device_mesh()
 
         global_tensor_meta = extract_tensor_meta(torch.randn(10, 10))
@@ -222,7 +222,7 @@ class TestCostModel(DTensorOpTestBase):
         )
         replica_spec = DTensorSpec(mesh_1d, (Replicate(),), global_tensor_meta)
 
-        # _StridedShard as source: shard_order is None → inf
+        # sf=2 on a 1-D mesh does not encode a shard order → inf
         self.assertEqual(
             redistribute_cost(strided_shard_spec, replica_spec), float("inf")
         )
