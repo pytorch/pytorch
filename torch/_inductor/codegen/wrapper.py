@@ -4952,15 +4952,17 @@ class PythonWrapperCodegen(CodeGen):
         # from this source rather than compiling itself in process, so the worker pool
         # can start on it now, as it does for a string kernel. It gets the source the
         # string form would have compiled, so both forms share every compile cache.
-        # A compile_on_first_launch kernel is left to its def, which builds it without
-        # compiling it; its first launch compiles it.
+        # The int64 version of a dual kernel (compile_on_first_launch) is not sent to
+        # the compile pool and gets no kernel_sources entry, which would make its def use
+        # the pool's compiled kernel when the module loads. Its def builds the kernel
+        # uncompiled, and its first launch compiles it.
         if not compile_on_first_launch:
             self.kernel_sources[kernel_name] = (subs_name, src_code)
         kernel_key = get_hash(src_code.strip())
         kernel_file = f"{kernel_key}.py"
         if (
-            async_compile.AsyncCompile.use_process_pool()
-            and not compile_on_first_launch
+            not compile_on_first_launch
+            and async_compile.AsyncCompile.use_process_pool()
         ):
             async_compile.AsyncCompile().triton(subs_name, src_code)
         autotune_body = (
@@ -5034,6 +5036,16 @@ class PythonWrapperCodegen(CodeGen):
         optional: bool = False,
         compile_on_first_launch: bool = False,
     ) -> str:
+        """The string-form definition of a Triton kernel, as text for the output
+        module:
+
+            async_compile.triton('<subs_name>', '''
+            <src_code>
+            ''', device_str='<device_type>')
+
+        with `, optional=True` and `, compile_on_first_launch=True` added to the call
+        when those are set. Running that line in the module returns the kernel's
+        CachingAutotuner (AsyncCompile.triton)."""
         compile_wrapper = IndentedBuffer()
         compile_wrapper.writeline(f"async_compile.triton({subs_name!r}, '''")
         compile_wrapper.splice(src_code, strip=True)
