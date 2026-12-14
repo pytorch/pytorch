@@ -112,6 +112,10 @@ class LazyBackend : public Backend {
     coalescing_active_ = false;
     return primary_->endCoalescing();
   }
+  void cancelCoalescing() noexcept override {
+    coalescing_active_ = false;
+    primary_->cancelCoalescing();
+  }
 
   bool collectivesTimingEnabled() const override {
     return primary_->collectivesTimingEnabled();
