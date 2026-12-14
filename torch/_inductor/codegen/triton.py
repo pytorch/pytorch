@@ -939,7 +939,7 @@ class BlockDescriptorOptions:
 class TensorDescriptorOptions(BlockDescriptorOptions):
     def format_offsets(self) -> str:
         offsets = [V.kernel.index_to_str(offset) for offset in self.offsets]
-        if V.kernel.index_dtype != "tl.int32":
+        if V.kernel.get_index_dtype_as_torch_dtype() != torch.int32:
             offsets = [f"({offset}).to(tl.int32)" for offset in offsets]
         return f"[{', '.join(offsets)}]"
 
@@ -2731,17 +2731,16 @@ class TritonKernelOverrides(TritonOverrides):
         # We only respect non-int32/int64 dtypes and otherwise use the current
         # kernel indexing dtype. Value-producing uses that need to preserve an
         # explicit int dtype are rewritten to value_expr.
-        index_dtype = V.kernel.get_index_dtype_as_torch_dtype()
+        index_dtype = V.kernel.index_expr_dtype()
         if dtype in (torch.int32, torch.int64):
             cast_dtype = index_dtype
         else:
             cast_dtype = dtype
         cast = cls.to_dtype(f"({indexing.index_str})", cast_dtype)
-        if (
-            dtype in (torch.int32, torch.int64)
-            and V.kernel.index_dtype_placeholder
-            and not V.kernel.explicit_index_dtype
-        ):
+        derived = (
+            dtype in (torch.int32, torch.int64) and V.kernel.index_dtype_placeholder
+        )
+        if derived:
             # Each version's source writes its own index dtype here.
             written = f".to({triton_type(cast_dtype)})"
             if not cast.endswith(written):
@@ -2758,9 +2757,7 @@ class TritonKernelOverrides(TritonOverrides):
             dtype=output_dtype,
             bounds=get_bounds_index_expr(expr),
             shape=shape,
-            index_dtype_derived=dtype in (torch.int32, torch.int64)
-            and V.kernel.index_dtype_placeholder
-            and not V.kernel.explicit_index_dtype,
+            index_dtype_derived=derived,
         )
 
         var.mask_vars = indexing.mask_vars
@@ -2782,13 +2779,18 @@ class TritonKernelOverrides(TritonOverrides):
         V.kernel._index_dtype = (
             dtype if dtype in (torch.int32, torch.int64) else torch.int64
         )
-        explicit = V.kernel.explicit_index_dtype
-        V.kernel.explicit_index_dtype = True
+        # The requested dtype is written as is, so it is the same in both versions of
+        # a shared body.
+        placeholder = V.kernel.index_dtype_placeholder
+        V.kernel.index_dtype_placeholder = False
         try:
             var = cls.index_expr(expr, dtype)
         finally:
             V.kernel._index_dtype = real_index_dtype
-            V.kernel.explicit_index_dtype = explicit
+            V.kernel.index_dtype_placeholder = placeholder
+        # In a shared body, real_index_dtype is the int32 version's, so this may write
+        # a cast the int64 version would leave out, or leave one out that it would
+        # write; either cast is to the dtype the value already has.
         source_dtype = var.dtype
         if real_index_dtype != dtype or var.dtype != dtype:
             converted = V.kernel.cse.generate(
@@ -2813,14 +2815,16 @@ class TritonKernelOverrides(TritonOverrides):
             # when the cast is statically lossless.
             var.index_expr = None
         if (
-            V.kernel.index_dtype_placeholder
+            placeholder
             and config.triton.mask_aware_index_simplification
             and dtype == torch.int32
             and not _index_expr_fits_in_int32(expr)
         ):
             # In the int64 version this narrowing is from int64 and keeps no symbolic
             # index (above), so it builds its own body.
-            V.kernel.index_dtype_body_unshareable = True
+            V.kernel.set_index_dtype_separate_body_reason(
+                "an index narrowed to int32 under mask_aware_index_simplification"
+            )
         return var
 
     @staticmethod
@@ -3354,7 +3358,7 @@ class TMACompatibilityChecker:
         and proving its descriptor-local coordinate range needs more information
         than the buffer layout currently exposes here.
         """
-        if self.kernel.index_dtype == "tl.int32":
+        if self.kernel.get_index_dtype_as_torch_dtype() == torch.int32:
             return True
         # Forced template TMA accesses index per dim, bounded by the template's
         # sizes, which use_triton_tma_template already range-checks.
@@ -4582,7 +4586,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
             and self.allow_block_ptr
             and use_block_ptr_enabled()
             # workaround https://github.com/triton-lang/triton/issues/2821
-            and self.index_dtype == "tl.int32"
+            and self.get_index_dtype_as_torch_dtype() == torch.int32
         )
         can_use_tma = (
             contiguous_x
@@ -8942,7 +8946,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
 
         triton_meta_signature = signature_to_meta(
             signature,
-            size_dtype=self.dtype_to_str(self.get_index_dtype_as_torch_dtype()),
+            size_dtype=self.dtype_to_str(self._index_dtype),
             argdefs=argdefs,
         )
         triton_meta: TritonMeta = cast(
