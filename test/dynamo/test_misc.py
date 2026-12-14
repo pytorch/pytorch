@@ -21607,17 +21607,19 @@ def forward(self, L_x_ : torch.Tensor):
         self.assertEqual(fn_compile_and_search(t), torch.tensor(15))
         self.assertEqual(fn_escape(t), torch.tensor(11))
 
-    @parametrize("op", ["spec", "relative_spec", "escape", "version", "compile"])
+    @parametrize("op", ["spec", "relative", "package", "escape", "version", "compile"])
     def test_constant_folded_stdlib_call_exception_is_catchable(self, op):
-        # PackageNotFoundError and re.error are built by __init__s Dynamo skips,
-        # so those graph break and run eagerly rather than raise in the graph.
-        call, fullgraph = {
-            "spec": (lambda: importlib.util.find_spec("os.path.nope"), True),
-            "relative_spec": (lambda: importlib.util.find_spec(".x"), True),
-            "escape": (lambda: re.escape(1), True),
-            "version": (lambda: importlib.metadata.version("no_such_dist"), False),
-            "compile": (lambda: re.compile("("), False),
+        call = {
+            "spec": lambda: importlib.util.find_spec("os.path.nope"),
+            "relative": lambda: importlib.util.find_spec(".x"),
+            "package": lambda: importlib.util.find_spec(".nope", package="json"),
+            "escape": lambda: re.escape(1),
+            "version": lambda: importlib.metadata.version("no_such_dist"),
+            "compile": lambda: re.compile("("),
         }[op]
+        # PackageNotFoundError and re.error are defined in modules Dynamo skips,
+        # so those graph break and run eagerly rather than raise in the graph.
+        fullgraph = op not in ("version", "compile")
 
         def fn(x):
             try:
