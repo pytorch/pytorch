@@ -589,7 +589,7 @@ class TORCH_API ProcessGroupNCCL : public ::c10d::Backend {
   // ncclGroupStart/End on one stream, tracked by one WorkNCCL. Backs the
   // *_coalesced entry points (and so _coalescing_manager / funcol coalesced).
   // With TORCH_NCCL_COALESCED_PACKING=1, small collectives are packed into
-  // staging buffers first (see c10d/CoalescedPacking.hpp).
+  // staging buffers first (packSmallCollectives).
   c10::intrusive_ptr<WorkNCCL> allGatherCoalescedImpl(
       std::vector<at::Tensor>& outputs,
       const std::vector<at::Tensor>& inputs,

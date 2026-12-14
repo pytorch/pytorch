@@ -35,6 +35,11 @@ static std::vector<std::string>
 static std::vector<std::string> TORCH_NCCL_HIGH_PRIORITY = {
     "TORCH_NCCL_HIGH_PRIORITY"};
 
+// Pack small collectives of a coalesced all-gather / reduce-scatter into
+// staging buffers (nccl2 backend).
+static std::vector<std::string> TORCH_NCCL_COALESCED_PACKING = {
+    "TORCH_NCCL_COALESCED_PACKING"};
+
 // Control whether or not wait() is blocking or non-blocking.
 static std::vector<std::string> TORCH_NCCL_BLOCKING_WAIT = {
     "TORCH_NCCL_BLOCKING_WAIT",
