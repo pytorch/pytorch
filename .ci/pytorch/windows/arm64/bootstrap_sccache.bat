@@ -7,11 +7,10 @@ if not exist "%DOWNLOADS_DIR%" mkdir %DOWNLOADS_DIR%
 if not exist "%DEPENDENCIES_DIR%" mkdir %DEPENDENCIES_DIR%
 
 :: Native ARM64 build. The x86_64 one runs under emulation, and sccache wraps
-:: every compiler call.
-set SCCACHE_VERSION=0.21.0
-set SCCACHE_NAME=sccache-v%SCCACHE_VERSION%-aarch64-pc-windows-msvc
+:: every compiler call. The URL is spelled out so the URL linter can check it.
+set SCCACHE_NAME=sccache-v0.21.0-aarch64-pc-windows-msvc
 set SCCACHE_SHA256=988c9033f0f3eef86bc999729eed1f24ab5ccac0e6f749605549e609f8f70c72
-set DOWNLOAD_URL="https://github.com/mozilla/sccache/releases/download/v%SCCACHE_VERSION%/%SCCACHE_NAME%.zip"
+set DOWNLOAD_URL="https://github.com/mozilla/sccache/releases/download/v0.21.0/sccache-v0.21.0-aarch64-pc-windows-msvc.zip"
 set INSTALLER_FILE=%DOWNLOADS_DIR%\sccache.zip
 
 :: Download installer
