@@ -259,6 +259,8 @@ Evidence that counts:
 
 A symptom alone (wrong result, slow kernel, recompiles) is not evidence of a topic. Don't guess the root cause.
 
+Some topics have an eager counterpart (`module: reductions`, `module: complex`, `module: random`, `module: sorting and selection`, `module: nestedtensor`, `module: sdpa`, `module: padding`). Those labels page eager owners, so add them only when the bug also reproduces in eager; otherwise use the `inductor:` label alone.
+
 Keep `module: inductor` alongside any `inductor:` label. CPU-only Inductor issues still go to `oncall: cpu inductor` without a topic label. labels.json describes what each label covers; common signals:
 
 | Signal | Label |
@@ -268,7 +270,7 @@ Keep `module: inductor` alongside any `inductor:` label. CPU-only Inductor issue
 | `triton.mix_order_reduction`, fused layernorm/rmsnorm backward reductions | `inductor: mix order reductions` |
 | `max_autotune` Triton GEMM templates, template epilogue/prologue fusion | `inductor: templates` |
 | CUTLASS GEMM backend | `inductor: cutlass` |
-| NVGEMM backend | `inductor: nvgemm` |
+| NVGEMM backend | `module: nvgemm` |
 | `codegen/cutedsl/`, CuTeDSL kernels | `inductor: cutedsl backend` |
 | `torch._scaled_mm`, `_grouped_mm`, fp8 GEMM lowering | `inductor: scaled mm and grouped mm` |
 | `fx_passes/split_cat.py` | `inductor: split cat passes` |
@@ -282,9 +284,9 @@ Keep `module: inductor` alongside any `inductor:` label. CPU-only Inductor issue
 | Compile worker subprocesses, `compile_threads` | `inductor: compile worker pools` |
 | Missing or wrong lowering for a specific aten op (`lowering.py`) | `inductor: lowerings` |
 | `assert_size_stride` failures, `as_strided`/storage offset bugs | `inductor: views and strides` |
-| `rand`/`dropout` differences vs eager, Philox seeds | `inductor: rng` |
+| `rand`/`randn`/`dropout` lowerings, Philox seed and offset handling | `inductor: rng` |
 | `sort`, `cumsum`, `searchsorted` and other scans | `inductor: sort and scan` |
 
-Existing labels also cover Inductor topics: `module: cuda graphs`, `module: flex attention`, `module: user triton`, `module: reinplacing`, `module: compiled streams`, `module: higher order operators` (`torch.cond`, `while_loop`, ...), `module: custom-operators`, `module: dynamic shapes`, `module: rocm` (AMD-specific Inductor issues), `module: decompositions`, `module: determinism`, `module: xpu`, `module: mps`, `module: mtia`, `module: pallas`, `topic: inductor halide backend`, and `module: aotinductor` (routes to `oncall: export`).
+Existing labels also cover Inductor topics: `module: cuda graphs`, `module: flex attention`, `module: user triton`, `module: nvgemm`, `module: reinplacing`, `module: compiled streams`, `module: higher order operators` (`torch.cond`, `while_loop`, ...), `module: custom-operators`, `module: dynamic shapes`, `module: rocm` (AMD-specific Inductor issues), `module: decompositions`, `module: determinism`, `module: xpu`, `module: mps`, `module: mtia`, `module: pallas`, `topic: inductor halide backend`, and `module: aotinductor` (routes to `oncall: export`).
 
 Some topic labels have no owner yet; apply them by the same evidence rule. Issues with them are handled by the general Inductor queue until an owner subscribes.

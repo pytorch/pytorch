@@ -460,7 +460,7 @@
     },
     {
       "name": "inductor: compile worker pools",
-      "description": "Inductor parallel compile workers: subprocess pools, compile_threads / TORCHINDUCTOR_COMPILE_THREADS, worker startup failures, hangs, crashes or leaked processes in async compile."
+      "description": "Inductor parallel compile workers: subprocess pools, compile_threads / TORCHINDUCTOR_COMPILE_THREADS, worker startup failures, hangs, crashes or leaked worker processes."
     },
     {
       "name": "inductor: cutedsl backend",
@@ -543,10 +543,6 @@
       "description": "Inductor CUTLASS GEMM backend (max_autotune_gemm_backends containing CUTLASS): kernel generation, build/compile and cache, EVT epilogue fusion."
     },
     {
-      "name": "inductor: nvgemm",
-      "description": "Inductor NVGEMM backend: choice generation, kernel codegen and compile, epilogue fusion, vendored NVGEMM kernels."
-    },
-    {
       "name": "inductor: jagged lowerings",
       "description": "Inductor lowerings for jagged / nested tensors (NJT, jagged layout ops)."
     },
@@ -568,7 +564,7 @@
     },
     {
       "name": "inductor: subgraph compilation",
-      "description": "Inductor nested region / subgraph compilation, pointwise subgraph lowering and subgraph autotune choices (e.g. decompose-K)."
+      "description": "Inductor nested region / subgraph compilation, pointwise subgraph lowering and subgraph autotune choices."
     },
     {
       "name": "inductor: triton autotuner",
@@ -584,11 +580,11 @@
     },
     {
       "name": "inductor: compile-time benchmarking",
-      "description": "Timing done while compiling to choose between options: max_autotune template/extern choice benchmarking (select_algorithm, autotune_process), benchmark-based fusion decisions (benchmark_fusion, benchmark_epilogue_fusion), and the Benchmarker utility they use (runtime/benchmarking.py). Autotune picking a slower kernel, noisy or failing autotune timings."
+      "description": "Timing done while compiling to choose between options: benchmark timings of max_autotune choices, benchmark-based fusion decisions (benchmark_fusion, benchmark_epilogue_fusion), and the Benchmarker utility they use (runtime/benchmarking.py). Autotune picking a slower kernel because of noisy or wrong timings."
     },
     {
       "name": "inductor: runtime benchmarking",
-      "description": "Timing of compiled code when it runs: first-call Triton config benchmarking and coordinate_descent_tuning, and the benchmark harness in generated output code (benchmark_compiled_module, per-kernel benchmarks, running output_code.py directly)."
+      "description": "The benchmark harness in generated output code: benchmark_compiled_module, per-kernel benchmarks, running output_code.py directly."
     },
     {
       "name": "inductor: autotune selection",
@@ -977,6 +973,10 @@
     {
       "name": "module: nvfuser",
       "description": ""
+    },
+    {
+      "name": "module: nvgemm",
+      "description": "Inductor NVGEMM backend: choice generation, kernel codegen and compile, epilogue fusion, vendored NVGEMM kernels."
     },
     {
       "name": "module: onnx",
