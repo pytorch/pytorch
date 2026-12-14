@@ -330,6 +330,99 @@ def forward(self, cos, cpu_offload_cos_1, cos_2, tangents_1):
                 atol=1e-5,
             )
 
+    # With a warm cache, a hit skips the partitioner, which is what imports
+    # offload_ops, and the cached code fails with "'ao' object has no
+    # attribute 'offload'" (a known issue, not covered here).
+    @torch._inductor.config.patch(force_disable_caches=True)
+    def test_inductor_offload_ao_ops_source_buffer_reuse_accuracy(self):
+        """Inductor can reuse the offload source buffer after its wait."""
+
+        def fn(x, y):
+            s = (x + y).sin()
+            # Each mm output has the size of the offloaded cos, so Inductor can
+            # give it the source buffer once the offload wait is its last use.
+            return ((s @ s) * 0.5).relu() @ s
+
+        marked = []
+
+        def mark_cos_for_offloading(gm, joint_inputs):
+            for node in gm.graph.nodes:
+                if node.target == torch.ops.aten.cos.default:
+                    node.meta["should_offload"] = True
+                    marked.append(node.name)
+            return gm
+
+        inputs = [torch.randn(256, 256, device=GPU_TYPE) for _ in range(2)]
+        x_ref = [x.clone().requires_grad_(True) for x in inputs]
+        out_ref = fn(*x_ref)
+        out_ref.sum().backward()
+
+        for sink_wait in (False, True):
+            with self.subTest(sink_wait=sink_wait):
+                marked.clear()
+                reset_user_object_tracking()
+                torch._dynamo.reset()
+                x_compile = [x.clone().requires_grad_(True) for x in inputs]
+                with torch._functorch.config.patch(
+                    enable_activation_offloading=True,
+                    activation_offload_separate_stream=True,
+                    activation_offload_sink_wait=sink_wait,
+                    joint_custom_pass=mark_cos_for_offloading,
+                ):
+                    out = torch.compile(fn)(*x_compile)  # noqa: UNSPECIFIED_BACKEND
+                    out.sum().backward()
+
+                self.assertTrue(marked)
+                torch.testing.assert_close(out, out_ref, rtol=1e-4, atol=1e-4)
+                for grad, grad_ref in zip(
+                    [x.grad for x in x_compile], [x.grad for x in x_ref]
+                ):
+                    torch.testing.assert_close(grad, grad_ref, rtol=1e-4, atol=1e-4)
+
+    @torch._inductor.config.patch(force_disable_caches=True)
+    def test_partitioner_offload_ao_ops_retain_graph_accuracy(self):
+        """A retained graph reloads the same CPU copy in every backward."""
+        from torch._functorch._activation_offloading.offload_ops import (
+            _pinned_pool,
+            pinned_memory_pool,
+        )
+
+        x_ref = [x.detach().clone().requires_grad_(True) for x in self.x]
+        self.fn(x_ref).sum().backward()
+        grads_ref = [inp.grad for inp in x_ref]
+
+        for backend in ("aot_eager", "inductor"):
+            for use_pool in (False, True):
+                with self.subTest(backend=backend, use_pool=use_pool):
+                    reset_user_object_tracking()
+                    torch._dynamo.reset()
+                    x_compile = [
+                        x.detach().clone().requires_grad_(True) for x in self.x
+                    ]
+                    with (
+                        torch._functorch.config.patch(
+                            enable_activation_offloading=True,
+                            activation_offload_separate_stream=True,
+                            joint_custom_pass=self.joint_custom_pass,
+                        ),
+                        pinned_memory_pool(enabled=use_pool),
+                    ):
+                        out = torch.compile(self.fn, backend=backend)(x_compile)
+                        for retain_graph in (True, False):
+                            for x in x_compile:
+                                x.grad = None
+                            out.sum().backward(retain_graph=retain_graph)
+                            if retain_graph:
+                                # The CPU copy is still saved for the next backward.
+                                self.assertEqual(len(_pinned_pool), 0)
+                            elif use_pool:
+                                # A normal backward releases it to the pool.
+                                self.assertEqual(len(_pinned_pool), 1)
+                            for grad, grad_ref in zip(
+                                [x.grad for x in x_compile], grads_ref
+                            ):
+                                torch.testing.assert_close(grad, grad_ref)
+
     def test_wait_tensor_error_no_pending_transfer(self):
         """Test _pop_wait raises RuntimeError for unregistered tensor."""
         from torch._functorch._activation_offloading.offload_ops import (
@@ -596,6 +689,8 @@ def forward(self, cos, cpu_offload_cos_1, cos_2, tangents_1):
             # Step 1: cold — allocates new pinned buffer
             cpu = torch.ops.ao.offload.default(x)
             cpu = torch.ops.ao.wait_tensor.default(cpu, x)
+            # The graph, not the offload wait, frees the GPU source.
+            self.assertEqual(x.untyped_storage().nbytes(), x.nbytes)
             gpu = torch.ops.ao.reload.default(
                 cpu, torch.device(GPU_TYPE), [64, 64], [64, 1]
             )
