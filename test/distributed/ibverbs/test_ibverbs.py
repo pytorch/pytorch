@@ -259,6 +259,15 @@ class TestIbVerbsLoader(TestCase):
             ibverbs.QPInfo(qp_num=1, psn=0, lid=0, gid=bytes(16), port=1, mtu=6)
         with self.assertRaisesRegex(ValueError, "16 bytes"):
             ibverbs.QPInfo(qp_num=1, psn=0, lid=0, gid=bytes(4), port=1, mtu=5)
+        with self.assertRaises(TypeError):
+            ibverbs.QPInfo(
+                qp_num=1,
+                psn=0,
+                lid=0,
+                gid="0123456789abcdef",  # type: ignore[arg-type]
+                port=1,
+                mtu=5,
+            )
 
 
 @unittest.skipIf(not DEVICES, "needs an active RDMA device")
@@ -519,6 +528,16 @@ class TestIbVerbs(TestCase):
             qp.post_fetch_add(0, 0, 0, 4, 0, 1)
         qp.to_init(PORT)
         remote = qp.local_info(PORT, _gid_index(ctx))
+        with self.assertRaisesRegex(ValueError, "min_rnr_timer"):
+            qp.to_rtr(remote, sgid_index=_gid_index(ctx), min_rnr_timer=32)
+        with self.assertRaisesRegex(ValueError, "sl must be"):
+            qp.to_rtr(remote, sgid_index=_gid_index(ctx), sl=16)
+        with self.assertRaisesRegex(ValueError, "timeout must be"):
+            qp.to_rts(timeout=32)
+        with self.assertRaisesRegex(ValueError, "retry_cnt must be"):
+            qp.to_rts(retry_cnt=8)
+        with self.assertRaisesRegex(ValueError, "rnr_retry must be"):
+            qp.to_rts(rnr_retry=8)
         with self.assertRaises(ibverbs.IbVerbsError) as e:
             qp.to_rtr(remote, sgid_index=250)
         self.assertIn(e.exception.errno, (errno.EINVAL, errno.ENODATA))
