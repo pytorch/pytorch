@@ -270,6 +270,57 @@ class TestExportAPIDynamo(common_utils.TestCase):
         self.assertIs(onnx_program.model.graph.inputs[1].shape[1].value, "customb_b_1")
         self.assertIs(onnx_program.model.graph.inputs[1].shape[2].value, "customb_b_2")
 
+    def test_dynamic_axes_preserves_skipped_optional_argument(self):
+        from onnx.reference import ReferenceEvaluator
+
+        class Model(torch.nn.Module):
+            def forward(self, a, b=None, c=None):
+                return a + c if b is None else a - b
+
+        model = Model()
+        a = torch.full((2, 3), 2.0)
+        c = torch.full((2, 3), 4.0)
+        program = torch.onnx.export(
+            model,
+            (a,),
+            kwargs={"c": c},
+            input_names=["a", "c"],
+            dynamic_axes={"a": {0: "batch"}, "c": {0: "batch"}},
+            dynamo=True,
+            verbose=False,
+        )
+        a = a[:1].expand(4, -1)
+        c = c[:1].expand(4, -1)
+        (actual,) = ReferenceEvaluator(program.model_proto).run(
+            None, {"a": a.numpy(), "c": c.numpy()}
+        )
+        self.assertEqual(torch.from_numpy(actual), model(a, c=c))
+
+    def test_dynamic_axes_preserves_input_order_for_reversed_kwargs(self):
+        from onnx.reference import ReferenceEvaluator
+
+        class Model(torch.nn.Module):
+            def forward(self, a, b=None, c=None):
+                return a - 2 * b + 3 * c
+
+        model = Model()
+        a = torch.full((2, 3), 2.0)
+        b = torch.full((2, 3), 3.0)
+        c = torch.full((2, 3), 4.0)
+        program = torch.onnx.export(
+            model,
+            (a,),
+            kwargs={"c": c, "b": b},
+            input_names=["a", "b", "c"],
+            dynamic_axes={name: [0] for name in ("a", "b", "c")},
+            dynamo=True,
+            verbose=False,
+        )
+        (actual,) = ReferenceEvaluator(program.model_proto).run(
+            None, {"a": a.numpy(), "b": b.numpy(), "c": c.numpy()}
+        )
+        self.assertEqual(torch.from_numpy(actual), model(a, c=c, b=b))
+
     def test_saved_f_exists_after_export(self):
         with common_utils.TemporaryFileName(suffix=".onnx") as path:
             _ = torch.onnx.export(

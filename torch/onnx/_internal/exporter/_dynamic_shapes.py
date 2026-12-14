@@ -102,9 +102,20 @@ def from_dynamic_axes_to_dynamic_shapes(
     # We need tree structure to represent dynamic_shapes
     dynamic_shapes = _unflatten_dynamic_shapes_with_inputs_tree(inputs, dynamic_shapes)
 
-    # Since the dynamic_shapes are now in the order of the model parameters,
-    # we need to convert args and kwargs to the order of the model parameters.
-    return dynamic_shapes, tuple(inputs), {}
+    # Preserve the existing input order without shifting keyword arguments
+    # into omitted positional slots. Any extra kwargs retain their order.
+    ordered_kwargs = {
+        name: kwargs[name]
+        for name, param in sig.parameters.items()
+        if name in kwargs
+        and param.kind
+        in (
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.KEYWORD_ONLY,
+        )
+    }
+    ordered_kwargs.update(kwargs)
+    return dynamic_shapes, args, ordered_kwargs
 
 
 def from_dynamic_shapes_to_dynamic_axes(
