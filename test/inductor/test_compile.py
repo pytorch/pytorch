@@ -363,6 +363,9 @@ class TestStandaloneInductor(TestCase):
         ]
 
     @unittest.skipIf(config.is_fbcode(), "fbcode does not emit CPU architecture flags")
+    @unittest.skipIf(
+        _IS_WINDOWS, "cpp.march maps to -march/-mcpu, which MSVC-style compilers lack"
+    )
     def test_aot_cpp_march_config(self):
         with (
             config.patch({"cpp.march": "x86-64"}),
@@ -375,6 +378,9 @@ class TestStandaloneInductor(TestCase):
         self.assertEqual(arch_flags, ["march=x86-64"])
 
     @unittest.skipIf(config.is_fbcode(), "fbcode does not emit CPU architecture flags")
+    @unittest.skipIf(
+        _IS_WINDOWS, "cpp.march maps to -march/-mcpu, which MSVC-style compilers lack"
+    )
     def test_aot_cpp_march_config_ppc64le(self):
         with (
             config.patch({"cpp.march": "power9"}),
@@ -496,6 +502,27 @@ class TestStandaloneInductor(TestCase):
         self.assertIn("arch=compute_86,code=sm_86", cmd)
         self.assertNotIn("arch=compute_100a,code=sm_100a", cmd)
 
+    def test_rocm_multiarch_code_object_uses_O3(self):
+        from torch._inductor import rocm_multiarch_utils
+
+        with (
+            tempfile.TemporaryDirectory() as tmp_dir,
+            mock.patch.object(
+                rocm_multiarch_utils, "get_rocm_compiler", return_value="clang"
+            ),
+            mock.patch.object(rocm_multiarch_utils.subprocess, "run") as run,
+        ):
+            llvm_ir_path = os.path.join(tmp_dir, "kernel.ll")
+            with open(llvm_ir_path, "w"):
+                pass
+            rocm_multiarch_utils.compile_llvm_ir_to_code_object(
+                llvm_ir_path, os.path.join(tmp_dir, "kernel.hsaco"), "gfx90a"
+            )
+
+        run.assert_called_once()
+        # clang defaults to -O0; match the level Triton uses for single-arch kernels.
+        self.assertIn("-O3", run.call_args.args[0])
+
     @mock.patch.dict(os.environ, {"PYTORCH_ROCM_ARCH": "gfx900,gfx90a,gfx942"})
     # Keeps get_rocm_target_archs() from appending the live GPU arch.
     @mock.patch("torch.cuda.is_available", return_value=False)
@@ -536,6 +563,17 @@ class TestStandaloneInductor(TestCase):
             self.assertIn("-gencode arch=compute_80,code=sm_80", cmake_contents)
             self.assertIn("-gencode arch=compute_86,code=sm_86", cmake_contents)
             self.assertIn("-gencode arch=compute_90,code=sm_90", cmake_contents)
+
+    @mock.patch.dict(os.environ, {"PYTORCH_ROCM_ARCH": "gfx90a"})
+    @mock.patch("torch.cuda.get_arch_list", return_value=["gfx_default"])
+    def test_rocm_target_archs_from_config(self, _get_arch_list):
+        from torch._inductor.rocm_multiarch_utils import get_rocm_target_archs
+
+        archs = ["gfx942", "gfx950"]
+        with config.patch({"aot_inductor.multi_arch_kernel_targets": archs}):
+            self.assertEqual(get_rocm_target_archs(), archs)
+        with mock.patch.dict(os.environ, {"PYTORCH_ROCM_ARCH": ""}):
+            self.assertEqual(get_rocm_target_archs(), ["gfx_default"])
 
     def test_aoti_cuda_save_kernel_recompiles_for_target_arch(self):
         from torch._inductor.runtime.triton_heuristics import (
