@@ -287,6 +287,18 @@ def no_graph(
                     f"`{_name(fn)}` must be called on the breakable_graph capture "
                     "stream."
                 )
+            # A segment's end pops the top dispatch mode, which must be its
+            # liveness tracker.
+            g = ctx._current_graph
+            if g is not None and g._tracker is not None:
+                from torch.utils._python_dispatch import _get_current_dispatch_mode
+
+                if _get_current_dispatch_mode() is not g._tracker._dispatch_mode:
+                    raise RuntimeError(
+                        f"`{_name(fn)}` was called inside a dispatch mode entered "
+                        "during the segment; with check_input_liveness, dispatch "
+                        "modes must not span graph breaks."
+                    )
             leaves, spec = torch.utils._pytree.tree_flatten((args, kwargs))
             # Replay aliases only preserve plain strided tensors.
             for leaf in leaves:
@@ -337,7 +349,7 @@ def force_no_graph() -> None:
     r"""force_no_graph() -> None
 
     Insert a break without eager work, e.g. to isolate a failing part of a
-    capture. No-op outside a :class:`~torch.cuda.breakable_graph` capture.
+    capture. Outside a capture, it is called like any :func:`no_graph` function.
     """
 
 
@@ -440,7 +452,7 @@ class breakable_graph:
     * Call breaks from the thread that entered the capture; for backward
       through breaks, use ``torch.autograd.set_multithreading_enabled(False)``.
     * Captures cannot be nested or overlap across threads.
-    * Capturing again, also after a failure, requires
+    * Capturing again, also after a failure past the first break, requires
       :meth:`BreakableCUDAGraph.reset`. A break rejected for its arguments
       leaves the capture valid. Any other failed break fails the capture: if
       its exception is caught inside the context, the rest of the body runs
@@ -458,6 +470,8 @@ class breakable_graph:
         stream (optional): Capture stream, as in :class:`torch.cuda.graph`.
         capture_error_mode, enable_annotations, annotation_config, check_input_liveness (optional):
             As in :class:`torch.cuda.graph`, applied to each segment.
+            With these, annotation scopes and dispatch modes must not span
+            breaks.
 
     Examples::
         >>> # xdoctest: +REQUIRES(env:TORCH_DOCTEST_CUDA)
@@ -491,6 +505,11 @@ class breakable_graph:
         annotation_config: dict[str, Any] | None = None,
         check_input_liveness: bool = False,
     ) -> None:
+        if not isinstance(cuda_graph, BreakableCUDAGraph):
+            raise TypeError(
+                "breakable_graph needs a BreakableCUDAGraph, got "
+                f"{type(cuda_graph).__name__}."
+            )
         self._cuda_graph = cuda_graph
         self._graph_kwargs: dict[str, Any] = {
             "capture_error_mode": capture_error_mode,

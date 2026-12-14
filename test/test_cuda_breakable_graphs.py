@@ -33,6 +33,7 @@ from torch.testing._internal.common_utils import (
     TestCase,
 )
 from torch.testing._internal.two_tensor import TwoTensor
+from torch.utils._python_dispatch import TorchDispatchMode
 
 
 class TestBreakableGraphAPI(TestCase):
@@ -182,6 +183,7 @@ class TestBreakableCUDAGraph(TestCase):
     def assertNotCapturing(self):
         # A failed capture would leave the capture stream, not the ambient one,
         # capturing.
+        self.assertIsNotNone(torch.cuda.graph.default_capture_stream)
         with torch.cuda.stream(torch.cuda.graph.default_capture_stream):
             self.assertFalse(torch.cuda.is_current_stream_capturing())
 
@@ -572,6 +574,37 @@ class TestBreakableCUDAGraph(TestCase):
         out.zero_()
         graph.replay()
         self.assertEqual(out, torch.full_like(out, 3))
+
+    @parametrize("check_input_liveness", [False, True])
+    def test_dispatch_mode_spanning_break(self, device, check_input_liveness):
+        x = torch.ones(8, device=device)
+        self.warmup(lambda: x.add_(1))
+
+        class Mode(TorchDispatchMode):
+            def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+                return func(*args, **(kwargs or {}))
+
+        graph = BreakableCUDAGraph()
+        with breakable_graph(graph, check_input_liveness=check_input_liveness):
+            with Mode():
+                x.add_(1)
+                if check_input_liveness:
+                    # Ending the segment would pop Mode instead of the tracker.
+                    with self.assertRaisesRegex(RuntimeError, "must not span"):
+                        force_no_graph()
+                else:
+                    force_no_graph()
+                x.mul_(2)
+            force_no_graph()
+            x.add_(1)
+        self.assertIsNone(torch.utils._python_dispatch._get_current_dispatch_mode())
+        x.fill_(1)
+        graph.replay()
+        self.assertEqual(x, torch.full_like(x, 5))
+
+    def test_plain_cuda_graph_rejected(self, device):
+        with self.assertRaisesRegex(TypeError, "needs a BreakableCUDAGraph"):
+            breakable_graph(torch.cuda.CUDAGraph())
 
     def test_capture_without_cuda_work(self, device):
         graph = BreakableCUDAGraph()
@@ -1363,15 +1396,18 @@ class TestBreakableCUDAGraph(TestCase):
         def scale(factor, buf):
             buf.mul_(factor)
 
-        eager = no_graph(functools.partial(scale, 3))
+        fn = functools.partial(scale, 3)
+        eager = no_graph(fn)
         self.warmup(lambda: eager(x))
         graph = BreakableCUDAGraph()
+        logger = Mock()
         with (
-            patch.object(breakable_graphs, "_debug_logger", Mock()),
+            patch.object(breakable_graphs, "_debug_logger", return_value=logger),
             patch.object(breakable_graphs, "_ensure_gpu_trace"),
         ):
             with breakable_graph(graph):
                 eager(x)
+        logger.debug.assert_any_call("graph break at %s", repr(fn))
         x.fill_(1)
         graph.replay()
         self.assertEqual(x, torch.full_like(x, 3))
