@@ -18,14 +18,13 @@ import collections
 import operator
 import sys
 from typing import Any, Optional, TYPE_CHECKING
-from typing_extensions import TypeIs
 
 import torch
 import torch.fx
 from torch._subclasses.fake_tensor import maybe_get_fake_constant
 from torch.utils._pytree import SequenceKey
 
-from .. import graph_break_hints, polyfills, variables
+from .. import config, graph_break_hints, polyfills, variables
 from ..bytecode_transformation import (
     create_build_tuple,
     create_call_function,
@@ -44,6 +43,7 @@ from ..exc import (
     Unsupported,
 )
 from ..utils import (
+    _unpack_fast_types,
     check_positional,
     cmp_name_to_op_mapping,
     get_fake_value,
@@ -80,10 +80,15 @@ from .object_protocol import (
     maybe_get_python_type,
     pyindex_check,
     pyiter_next,
+    pylist_check,
     pylong_as_ssize_t,
     pynumber_as_ssize_t,
     pynumber_index,
+    pyobject_length_hint,
+    pyslice_check,
     python_constant_repr_impl,
+    pytuple_check,
+    pytuple_checkexact,
     repr_guard,
     type_implements_nb_index,
     vt_is_iterable,
@@ -95,22 +100,6 @@ if TYPE_CHECKING:
     from torch._dynamo.symbolic_convert import InstructionTranslatorBase
 
     from .functions import UserFunctionVariable
-
-
-def pytuple_checkexact(obj: VariableTracker) -> bool:
-    return obj.python_type() is tuple
-
-
-def pytuple_check(obj: VariableTracker) -> bool:
-    return issubclass(obj.python_type(), tuple)
-
-
-def pylist_check(obj: VariableTracker) -> bool:
-    return issubclass(obj.python_type(), list)
-
-
-def pylist_checkexact(obj: VariableTracker) -> bool:
-    return obj.python_type() is list
 
 
 def _cpython_has_simple_slice_bug() -> bool:
@@ -559,11 +548,11 @@ class BaseListVariable(VariableTracker):
         from .user_defined import UserDefinedObjectVariable
 
         sz = len(self.items)
-        if istype(args[0], (ListVariable, TupleVariable)):
-            self.items.extend(args[0].items)
-        elif isinstance(args[0], UserDefinedObjectVariable):
-            self.items.extend(unpack_iterable(tx, args[0]))
-        elif isinstance(
+        iterable = args[0].realize()
+        # CPython extends from a snapshot when the list extends itself.
+        if istype(iterable, (ListVariable, TupleVariable)) or iterable is self:
+            self.items.extend(iterable.items)
+        elif not isinstance(args[0], UserDefinedObjectVariable) and isinstance(
             args[0],
             (
                 ConstDictVariable,
@@ -573,17 +562,32 @@ class BaseListVariable(VariableTracker):
                 OrderedSetVariable,
             ),
         ):
+            # Like CPython, only exact dicts and sets skip __iter__; user
+            # subclasses (UserDefinedDict/SetVariable) take the generic path.
             items = [item.vt for item in args[0].items]
             self.items.extend(items)
         elif isinstance(args[0], ConstantVariable):
             items = unpack_iterable(tx, args[0])
             self.items.extend(items)
+        elif istype(iterable, _unpack_fast_types()):
+            # Builtin iterables that Dynamo unpacks directly, without the
+            # iterator and the length hint, as lazily_unpack does.
+            self.items.extend(iterable.unpack_var_sequence(tx))
         else:
-            # Use the native append, matching CPython's internal list_extend
+            # list_extend_iter_lock_held: get the iterator, ask the iterable for
+            # a length hint, then run the iterator using the native append,
             # which bypasses a subclass's overridden append (e.g. immutable_list).
-            unpack_and_apply_fn(
-                tx, args[0], lambda item: self.list_append(tx, [item], {})
-            )
+            # This host-side iteration has no resumable frame.
+            with config.patch(nested_graph_breaks=False):
+                iterator = generic_getiter(tx, iterable)
+                pyobject_length_hint(tx, iterable, 8)
+                while True:
+                    try:
+                        item = pyiter_next(tx, iterator)
+                    except ObservedUserStopIteration:
+                        handle_observed_exception(tx)
+                        break
+                    self.list_append(tx, [item], {})
 
         if len(self.items) > sz:
             tx.output.side_effects.mutation(self)
@@ -1787,16 +1791,17 @@ class DequeVariable(BaseListVariable):  # noqa: RVT001
         args: list[VariableTracker],
         kwargs: dict[str, VariableTracker],
     ) -> VariableTracker | None:
-        pre_len = len(self.items)
-        result = BaseListVariable.list_extend(self, tx, args, kwargs)
-        if result is None:
+        # deque_extend_impl: get the iterator and append each item with the
+        # native append, which trims to maxlen and bumps state per item. Unlike
+        # list_extend it never asks for a length hint. Extending a deque with
+        # itself iterates a snapshot, like CPython's PySequence_List copy.
+        # https://github.com/python/cpython/blob/v3.13.3/Modules/_collectionsmodule.c#L472-L514
+        if not self.is_mutable():
             return None
-        # Capture growth before the clamp: extend of an empty iterable appends
-        # nothing and must not bump state (no mutation for live iterators).
-        if len(self.items) > pre_len:
-            self.state += 1
-        self._clamp_maxlen("right")
-        return result
+        unpack_and_apply_fn(
+            tx, args[0], lambda item: DequeVariable.append(self, tx, [item], {})
+        )
+        return ConstantVariable.create(None)
 
     def appendleft(
         self,
@@ -2637,13 +2642,15 @@ class ByteArrayVariable(VariableTracker):
             raise_observed_exception(type(e), tx, args=list(e.args))
         return ConstantVariable.create(result)
 
-    def bytearray_append(
+    def _bytearray_byte_method(
         self,
         tx: "InstructionTranslatorBase",
+        name: str,
         args: list[VariableTracker],
         kwargs: dict[str, VariableTracker],
     ) -> VariableTracker | None:
-        # bytearray_append_impl: https://github.com/python/cpython/blob/v3.13.0/Objects/bytearrayobject.c
+        # Shared by bytearray.append/remove: both take one byte through
+        # PyNumber_Index and raise ValueError for a bad or missing byte.
         if not self.is_mutable():
             return None
         item = pynumber_index(tx, args[0])
@@ -2651,7 +2658,7 @@ class ByteArrayVariable(VariableTracker):
             return None
         new_data = bytearray(self.data)
         try:
-            new_data.append(item.as_python_constant())
+            getattr(new_data, name)(item.as_python_constant())
         except ValueError as e:
             raise_observed_exception(ValueError, tx, args=list(e.args))
         tx.output.side_effects.mutation(self)
@@ -2659,14 +2666,21 @@ class ByteArrayVariable(VariableTracker):
         self.data = new_data
         return ConstantVariable.create(None)
 
+    def bytearray_append(
+        self,
+        tx: "InstructionTranslatorBase",
+        args: list[VariableTracker],
+        kwargs: dict[str, VariableTracker],
+    ) -> VariableTracker | None:
+        # bytearray_append_impl: https://github.com/python/cpython/blob/v3.13.0/Objects/bytearrayobject.c
+        return self._bytearray_byte_method(tx, "append", args, kwargs)
+
     def bytearray_extend(
         self,
         tx: "InstructionTranslatorBase",
         args: list[VariableTracker],
         kwargs: dict[str, VariableTracker],
     ) -> VariableTracker | None:
-        from .builder import SourcelessBuilder
-
         # bytearray_extend: https://github.com/python/cpython/blob/v3.13.0/Objects/bytearrayobject.c
         if not self.is_mutable():
             return None
@@ -2688,8 +2702,7 @@ class ByteArrayVariable(VariableTracker):
             iterator = generic_getiter(tx, iterable)
             # CPython asks the argument for a length hint (default 32) once it
             # has the iterator and before it reads any item.
-            hint_fn = SourcelessBuilder.create_internal_builtin(operator.length_hint)
-            hint_fn.call_function(tx, [iterable, ConstantVariable.create(32)], {})
+            pyobject_length_hint(tx, iterable, 32)
             # One item at a time, like CPython: a bad byte must leave the rest
             # of the iterator unread, and __index__ may grow the iterable.
             while True:
@@ -2765,6 +2778,35 @@ class ByteArrayVariable(VariableTracker):
         tx.output.side_effects.mutation(self)
         self.data = new_data
         return ConstantVariable.create(result)
+
+    def bytearray_remove(
+        self,
+        tx: "InstructionTranslatorBase",
+        args: list[VariableTracker],
+        kwargs: dict[str, VariableTracker],
+    ) -> VariableTracker | None:
+        # bytearray_remove_impl: https://github.com/python/cpython/blob/v3.13.0/Objects/bytearrayobject.c
+        # An unbound call on a bytearray subclass, bytearray.remove(sub, x),
+        # reaches here with a UserDefinedObjectVariable, which has no data:
+        # decline so it runs in eager.
+        if not isinstance(self, ByteArrayVariable):
+            return None
+        return self._bytearray_byte_method(tx, "remove", args, kwargs)
+
+    def bytearray_clear(
+        self,
+        tx: "InstructionTranslatorBase",
+        args: list[VariableTracker],
+        kwargs: dict[str, VariableTracker],
+    ) -> VariableTracker | None:
+        # bytearray_clear_impl: https://github.com/python/cpython/blob/v3.13.0/Objects/bytearrayobject.c
+        # Unbound subclass call: see bytearray_remove.
+        if not isinstance(self, ByteArrayVariable) or not self.is_mutable():
+            return None
+        tx.output.side_effects.mutation(self)
+        # New buffer: do not mutate a sourced live object during tracing.
+        self.data = bytearray()
+        return ConstantVariable.create(None)
 
     def bytearray_join(
         self,
@@ -3051,6 +3093,8 @@ class ByteArrayVariable(VariableTracker):
         "extend": Method(bytearray_extend),
         "insert": Method(bytearray_insert),
         "pop": Method(bytearray_pop),
+        "remove": Method(bytearray_remove),
+        "clear": Method(bytearray_clear),
         "join": Method(bytearray_join),
         "upper": Method(bytearray_upper),
         "lower": Method(bytearray_lower),
@@ -3498,10 +3542,6 @@ class SliceVariable(VariableTracker):  # noqa: RVT001
 
     # ref: https://github.com/python/cpython/blob/c3aefdb9eff0734058376b96fc86d89b1a345d75/Objects/sliceobject.c#L564-L570
     tp_methods = {"indices": Method(indices)}
-
-
-def pyslice_check(obj: VariableTracker) -> TypeIs[SliceVariable]:
-    return isinstance(obj, SliceVariable)
 
 
 class BaseListIteratorVariable(IteratorVariable):
