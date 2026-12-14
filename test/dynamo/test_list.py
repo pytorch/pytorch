@@ -779,6 +779,15 @@ class IndexNotFoundTests(torch._dynamo.test_case.TestCase):
 
         self._check(fn)
 
+    def test_deque_bad_bound(self):
+        def fn(x):
+            try:
+                collections.deque([1, 2, 3]).index(1, "x")
+            except TypeError as e:
+                return str(e)
+
+        self._check(fn)
+
     def test_list_nonconst(self):
         def fn(x):
             try:
@@ -960,6 +969,17 @@ class SymIntIndexTests(torch._dynamo.test_case.TestCase):
         def fn(x):
             values = [x + 1, x + 2, x + 3]
             return values.pop(x.shape[0] - 3) * 10 + values[0]
+
+        cnts = self._check(fn, [3, 4])
+        self.assertEqual(cnts.frame_count, 2)
+
+    def test_insert_sym_index_recompiles(self):
+        def fn(x):
+            values = [x + 1, x + 2]
+            values.insert(x.shape[0] - 3, x)
+            q = collections.deque([x + 1, x + 2])
+            q.insert(x.shape[0] - 3, x * 2)
+            return values[0] * 10 + q[0]
 
         cnts = self._check(fn, [3, 4])
         self.assertEqual(cnts.frame_count, 2)
