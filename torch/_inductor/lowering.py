@@ -848,8 +848,8 @@ def make_pointwise(
     preserve_scalar_precision avoids rounding original bf16/fp16 arithmetic
     scalars before computation on backends declaring OPMATH_SCALAR_CASTING.
     Emulation uses FP32 scalars; otherwise they use the backend compute dtype.
-    Tensor constants retain input casts. Generic alpha scaling is not routed
-    through the FP32 scalar bypass.
+    Tensor constants retain input casts. Generic alpha scaling goes through mul,
+    which keeps alpha in FP32 the same way.
     """
 
     def inner(*inputs: Any, alpha=None) -> TensorBox | _T:  # noqa: docstring_linter
@@ -907,7 +907,8 @@ def make_pointwise(
                 inputs = list(inputs)
                 # pyrefly: ignore [unsupported-operation]
                 inputs[-1] = mul(inputs[-1], alpha)
-                # Preserve the existing rounding path for generic alpha scaling.
+                # inputs[-1] is now a product: the FP32 scalar bypass would load
+                # the original scalar and drop alpha.
                 scalar_inputs.clear()
         else:
             if alpha is not None:
