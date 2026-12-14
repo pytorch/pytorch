@@ -272,6 +272,7 @@ class SideEffects:
         | None = None,
         attr_mutation_kinds: dict[VariableTracker, dict[str, AttrMutationKind]]
         | None = None,
+        class_dict_reinsertions: dict[VariableTracker, set[str]] | None = None,
         mutation_user_stacks: dict[VariableTracker, list[traceback.StackSummary]]
         | None = None,
         deleted_globals_by_dict: dict[int, tuple[Any, set[str]]] | None = None,
@@ -296,6 +297,7 @@ class SideEffects:
         self.id_to_variable = id_to_variable or {}
         self.store_attr_mutations = store_attr_mutations or {}
         self.attr_mutation_kinds = attr_mutation_kinds or {}
+        self.class_dict_reinsertions = class_dict_reinsertions or {}
         self.mutation_user_stacks = mutation_user_stacks or {}
         self.deleted_globals_by_dict = deleted_globals_by_dict or {}
         # Snapshot per compile (policy must not change mid-compilation): stacks
@@ -427,6 +429,7 @@ class SideEffects:
             self.id_to_variable == other.id_to_variable
             and self.store_attr_mutations == other.store_attr_mutations
             and self.attr_mutation_kinds == other.attr_mutation_kinds
+            and self.class_dict_reinsertions == other.class_dict_reinsertions
             and self.save_for_backward == other.save_for_backward
             and self.tensor_hooks == other.tensor_hooks
         )
@@ -448,6 +451,8 @@ class SideEffects:
             return "store_attr_mutations: unknown diff"
         elif self.attr_mutation_kinds != other.attr_mutation_kinds:
             return "attr_mutation_kinds: unknown diff"
+        elif self.class_dict_reinsertions != other.class_dict_reinsertions:
+            return "class_dict_reinsertions"
         elif self.save_for_backward != other.save_for_backward:
             return "save_for_backward"
         elif self.tensor_hooks != other.tensor_hooks:
@@ -468,6 +473,9 @@ class SideEffects:
             },
             attr_mutation_kinds={
                 k: dict(v) for k, v in self.attr_mutation_kinds.items()
+            },
+            class_dict_reinsertions={
+                key: set(names) for key, names in self.class_dict_reinsertions.items()
             },
             mutation_user_stacks=self.mutation_user_stacks,
             deleted_globals_by_dict={
@@ -609,6 +617,16 @@ class SideEffects:
             self.store_attr_mutations[item] = {}
         if item not in self.attr_mutation_kinds:
             self.attr_mutation_kinds[item] = {}
+        if isinstance(item, variables.UserDefinedClassVariable):
+            from .variables.dicts import ClassNamespaceProxyDict
+
+            if name not in ClassNamespaceProxyDict._type_slots:
+                previous = self.store_attr_mutations[item].get(name)
+                if isinstance(previous, variables.DeletedVariable) and not isinstance(
+                    value, variables.DeletedVariable
+                ):
+                    self.class_dict_reinsertions.setdefault(item, set()).add(name)
+                    del self.store_attr_mutations[item][name]
         self.store_attr_mutations[item][name] = value
         self.attr_mutation_kinds[item][name] = mutation_kind
         # Capture user stack for this mutation
@@ -1174,6 +1192,11 @@ class SideEffects:
             k: v
             for k, v in self.attr_mutation_kinds.items()
             if is_live(k) or k in gen_reachable_new
+        }
+        self.class_dict_reinsertions = {
+            key: names
+            for key, names in self.class_dict_reinsertions.items()
+            if key in self.store_attr_mutations
         }
 
     def mutation(self, var: VariableTracker) -> None:
@@ -2197,6 +2220,33 @@ def _codegen_attribute_mutation(ctx: SideEffectReplayContext) -> None:
             cg(value)
             cg(var)
             ctx.suffixes.append([create_instruction("STORE_ATTR", argval=name)])
+            if name in side_effects.class_dict_reinsertions.get(var, ()):
+                present = name in utils.get_type_dict_no_user_code(var.value)
+                if isinstance(var.mutation_type, AttributeMutationExisting):
+                    if var.source is None:
+                        raise AssertionError(
+                            "existing class mutation requires a source"
+                        )
+                    install_guard(
+                        TypeDictSource(var.source).make_guard(
+                            functools.partial(
+                                GuardBuilder.DICT_CONTAINS
+                                if present
+                                else GuardBuilder.DICT_NOT_CONTAINS,
+                                key=name,
+                            )
+                        ),
+                        recompile_hint=(
+                            f"Dynamo traced reinsertion of class attribute {name!r} "
+                            "and specialized on whether it was initially present. "
+                            "Changing this can alter namespace iteration order."
+                        ),
+                    )
+                if present:
+                    cg(var)
+                    ctx.suffixes.append(
+                        [create_instruction("DELETE_ATTR", argval=name)]
+                    )
             side_effect_occurred = True
 
     if side_effect_occurred:

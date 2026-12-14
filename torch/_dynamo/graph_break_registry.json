@@ -2282,6 +2282,16 @@
       "Hints": []
     }
   ],
+  "GB3129": [
+    {
+      "Gb_type": "Sourceless class namespace reconstruction",
+      "Context": "owner.source is None",
+      "Explanation": "Dynamo cannot reconstruct a live namespace for a class created inside the compiled region.",
+      "Hints": [
+        "Move the class definition outside the compiled region or inspect its namespace inside it."
+      ]
+    }
+  ],
   "GB0131": [
     {
       "Gb_type": "Unsupported __setitem__/__setattr__/__delitem__/__delattr__ inline attempt",
@@ -7182,6 +7192,16 @@
       "Explanation": "Cannot subscript typing construct {self.value} with a non-constant key.",
       "Hints": [
         "It may be possible to write Dynamo tracing rules for this code. Please report an issue to PyTorch if you encounter this graph break often and it is causing performance issues."
+      ]
+    }
+  ],
+  "GB1535": [
+    {
+      "Gb_type": "Class namespace crossing a graph break",
+      "Context": "class namespace reconstruction for graph-break resume",
+      "Explanation": "Dynamo cannot preserve the class owner of a live namespace when resuming after a graph break.",
+      "Hints": [
+        "Keep the namespace inspection and class attribute writes in the same compiled region."
       ]
     }
   ],
