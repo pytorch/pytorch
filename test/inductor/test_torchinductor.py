@@ -15695,6 +15695,16 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
         end = torch.randn(64, dtype=torch.complex64)
         self.common(fn, (start, end, torch.randn(64), torch.randn(64)))
 
+    def test_lerp_integer_inputs_raise(self):
+        def fn(start, end):
+            return torch.lerp(start, end, 0.9)
+
+        x = torch.arange(4, device=self.device)
+        with self.assertRaises(RuntimeError):
+            fn(x, x)
+        with self.assertRaises(RuntimeError):
+            torch.compile(fn)(x, x)
+
     def test_lerp_bf16_weight_cast(self):
         def fn(x, y, w):
             return x.lerp_(y, w.to(x.dtype))

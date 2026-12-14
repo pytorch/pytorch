@@ -380,6 +380,10 @@ def _lerp_scalar(
     # matching eager TensorIterator behavior.
     if start.is_complex():
         return NotImplemented
+    torch._check(
+        start.is_floating_point(),
+        lambda: f"lerp is not implemented for {start.dtype}",
+    )
     fmt = suggest_memory_format(start)
     if fmt != torch.contiguous_format:
         end = end.contiguous(memory_format=fmt)
