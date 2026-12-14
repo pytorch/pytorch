@@ -192,21 +192,6 @@ class TestMultiGPUDevice(TestCase):
         self._test_copy_sync_current_stream(device_type, x0, x2)
 
     @deviceCountAtLeast(2)
-    def test_empty_on_current_device(self, devices):
-        # Inductor allocates every buffer through these bindings.
-        from torch._C._dynamo import guards
-
-        device_type = torch.device(devices[0]).type
-        device_module = torch.get_device_module(device_type)
-        empty_strided = getattr(guards, f"_empty_strided_{device_type}")
-        prev = device_module.current_device()
-        target = (prev + 1) % device_module.device_count()
-        with device_module.device(target):
-            t = empty_strided((2, 3), (3, 1), torch.float32)
-        self.assertEqual(t.device, torch.device(device_type, target))
-        self.assertEqual(device_module.current_device(), prev)
-
-    @deviceCountAtLeast(2)
     def test_cat_autogpu(self, devices):
         x = torch.randn(4, 4).to(devices[1])
         y = torch.randn(4, 4).to(devices[1])
@@ -537,7 +522,6 @@ class TestMultiGPUDevice(TestCase):
             p2c.get()
             c2p.put(sync_func(device_module, FIFTY_MIL_CYCLES))
 
-    @skipXPUIf(True, "https://github.com/intel/torch-xpu-ops/issues/5402")
     @deviceCountAtLeast(2)
     def test_stream_event_nogil(self, devices):
         device_module = torch.get_device_module(devices[0])

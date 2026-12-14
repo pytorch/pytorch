@@ -376,17 +376,6 @@ class DeviceOpOverrides:
     def device_guard(self, device_idx: DeviceIdx) -> str:
         raise NotImplementedError
 
-    def device_exchange_functions(self) -> tuple[str, str] | None:
-        """Return the qualified names of an (exchange, restore) function pair, or
-        None.
-
-        exchange(idx) makes idx the current device and returns the previous one;
-        restore(prev_idx) switches back. The wrapper calls them in a try/finally
-        instead of entering device_guard(), which avoids a Python context
-        manager on every call. None keeps device_guard().
-        """
-        return None
-
     def current_device_idx_expr(self) -> str:
         # Runtime expression evaluating to the current device index. Used under
         # compile-on-one-rank so the wrapper resolves its device at run time
@@ -2545,6 +2534,11 @@ class Kernel(CodeGen, Generic[CSEVariableType]):
         # Set minimum number of elements processed per thread.
         self.min_elem_per_thread = 1
         self.kernel_name: str | None = None
+        # "i32" or "i64" when this kernel is the int32 or the int64 version of a kernel
+        # built with both (config.dual_index_dtype_kernels), else None. The Triton
+        # backend adds it to the kernel's name, so that the wrapper code, profiles and
+        # tlparse show which version ran.
+        self.dual_index_dtype_version: str | None = None
 
     @contextlib.contextmanager
     def set_current_node(self, node: SchedulerNode) -> Iterator[None]:
