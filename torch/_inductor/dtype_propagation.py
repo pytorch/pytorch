@@ -269,7 +269,7 @@ class DtypePropagationOpsHandler:
         ):
             return upcast_compute_type(dtype)
 
-        return V.kernel.get_index_dtype_as_torch_dtype()
+        return V.kernel.index_expr_dtype()
 
     @staticmethod
     def value_expr(expr: sympy.Expr, dtype: torch.dtype) -> torch.dtype:
