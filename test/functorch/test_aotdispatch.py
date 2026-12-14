@@ -1579,8 +1579,7 @@ def forward(self, primals_1):
         inp = torch.randn(4)
         self.assertEqual(f(inp), f_compiled(inp))
 
-    def test_sparse_csr_creation_requires_grad_errors(self):
-        # AOTAutograd without dynamo gives bogus 0-sized grad, see #196450
+    def test_sparse_csr_creation_requires_grad(self):
         def f(v):
             crow = torch.tensor([0, 2, 4])
             col = torch.tensor([0, 1, 0, 1])
@@ -1588,11 +1587,9 @@ def forward(self, primals_1):
             return a.to_dense().sum()
 
         f_compiled = aot_function(f, nop)
-        with self.assertRaisesRegex(
-            RuntimeError,
-            r"invalid gradient at index 0 - got \[0\] but expected shape compatible with \[4\]",
-        ):
-            f_compiled(torch.randn(4, requires_grad=True))
+        inp = torch.randn(4, requires_grad=True)
+        f_compiled(inp).backward()
+        self.assertEqual(inp.grad, torch.ones(4))
 
     # https://github.com/pytorch/pytorch/issues/93363
     def test_mutates_input_noncontiguous(self):
@@ -13922,6 +13919,25 @@ class TestAOTModuleSimplifiedDevice(AOTTestCase):
             y.backward(tg)
 
             self.assertEqual(ref_x.grad, x.grad)
+
+    @patch("torch._functorch.config.guess_tangent_strides_as_outputs", True)
+    def test_overlapping_output_unfold_tangent(self, device):
+        # https://github.com/pytorch/pytorch/issues/207881
+        # An unfold output has overlapping strides, so the incoming
+        # gradient cannot be coerced into the output's strides.
+        def fn(x):
+            return (2 * x).unfold(0, 2, 1)
+
+        x = torch.zeros(3, device=device, requires_grad=True)
+        weights = torch.tensor([[1.0, 2.0], [3.0, 4.0]], device=device)
+
+        ref_grad = torch.autograd.grad(fn(x), x, weights)[0]
+
+        x2 = torch.zeros(3, device=device, requires_grad=True)
+        comp_fn = torch.compile(fn, backend="aot_eager")
+        grad = torch.autograd.grad(comp_fn(x2), x2, weights)[0]
+
+        self.assertEqual(ref_grad, grad)
 
     @onlyAccelerator
     @patch("torch._functorch.config.guess_tangent_strides_as_outputs", True)
