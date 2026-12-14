@@ -324,12 +324,43 @@ def equal_single_dim_strategy(
     ]
 
 
-register_single_dim_strategy(
+def _uninitialized_output_partial(
+    reduce_op: str, src_dtype: torch.dtype, dtype: torch.dtype | None
+) -> Placement:
+    """Output placement of an uninitialized factory for a Partial(reduce_op) input.
+
+    The values are uninitialized, so any placement is valid. Following the
+    input lets a later copy_ of the input fill the result without
+    communication, but only when that copy_ (a cast to ``dtype``) can keep the
+    Partial; otherwise copy_ could not write into a Partial result (e.g. a
+    float Partial("sum") into an int32 one, or a real Partial("max") into a
+    complex one), so the result is Replicate, which also costs nothing here.
+    """
+    if partial_needs_reduce_for_dtype_cast(reduce_op, src_dtype, dtype):
+        return Replicate()
+    return Partial(reduce_op)
+
+
+@register_single_dim_strategy(
     aten.empty_like.default,
     schema_info=RuntimeSchemaInfo(1, ["dtype"]),
     allow_unbacked_sharding=True,
     allow_uneven_sharding=True,
-)(propagate_single_input_single_dim_strategy)
+)
+def empty_like_single_dim_strategy(
+    op: OpOverload, args_schema: ArgsType, kwargs_schema: KwargsType
+) -> list[list[Placement | _ShardingPlaceholder]]:
+    """Follow the input placements; see _uninitialized_output_partial."""
+    input_meta = cast(TensorMeta, args_schema[0])
+    dtype = cast(torch.dtype | None, kwargs_schema.get("dtype"))
+    strategies: list[list[Placement | _ShardingPlaceholder]] = [
+        [_ShardingPlaceholder(dim), _ShardingPlaceholder(dim)]
+        for dim in range(len(input_meta.shape))
+    ]
+    for reduce_op in _PARTIAL_PASS_THROUGH_REDUCE_OPS:
+        out = _uninitialized_output_partial(reduce_op, input_meta.dtype, dtype)
+        strategies.append([out, Partial(reduce_op)])
+    return strategies
 
 
 @register_single_dim_strategy(
@@ -414,12 +445,15 @@ def new_factory_single_dim_strategy(
 
     # Uninitialized factories (new_empty*) can propagate Partial when the shape
     # matches because the storage is expected to be overwritten later, e.g.
-    # autograd's new_empty_strided + copy_ path. Initialized factories keep a
-    # Replicate output for Partial inputs to avoid reducing generated constants.
+    # autograd's new_empty_strided + copy_ path (see
+    # _uninitialized_output_partial). Initialized factories keep a Replicate
+    # output for Partial inputs to avoid reducing generated constants.
     if op in (aten.new_empty.default, aten.new_empty_strided.default):
+        dtype = cast(torch.dtype | None, kwargs_schema.get("dtype"))
         for reduce_op in _PARTIAL_PASS_THROUGH_REDUCE_OPS:
             if same_shape:
-                strategies.append([Partial(reduce_op), Partial(reduce_op)])
+                out = _uninitialized_output_partial(reduce_op, input_meta.dtype, dtype)
+                strategies.append([out, Partial(reduce_op)])
             else:
                 strategies.append([Replicate(), Partial(reduce_op)])
     else:

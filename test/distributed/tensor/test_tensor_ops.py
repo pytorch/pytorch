@@ -2015,7 +2015,7 @@ class DistToCopyTest(LocalDTensorTestBase):
             ("sum", torch.int32, False),  # truncation breaks additivity
             ("sum", torch.bool, False),  # thresholding
             ("sum", torch.float64, True),  # float→float is safe
-            ("sum", torch.complex64, False),  # conservative: the cast is linear
+            ("sum", torch.complex64, True),  # float→complex is linear
             ("max", torch.int32, True),  # monotonic
             ("max", torch.bool, False),  # thresholding
             ("max", torch.complex64, False),  # complex numbers are unordered
@@ -2061,6 +2061,64 @@ class DistToCopyTest(LocalDTensorTestBase):
                 msg = f"inference_mode={inference}"
                 self.assertEqual(result.placements, (Partial("max"),), msg=msg)
                 self.assertEqual(spy.called, inference, msg=msg)
+
+    @with_comms
+    @parametrize("inference", [False, True])
+    def test_to_copy_complex_partial_sum_to_int_reduces(self, inference):
+        # Truncating each rank's piece to an integer does not commute with a
+        # pending sum or average: 0.6 on each rank sums to 0.6 * world_size,
+        # but the truncated pieces sum to 0. Dropping the imaginary part is
+        # linear, so complex -> float keeps the Partial.
+        with LocalTensorMode(ranks=self.world_size):
+            mesh = self.build_device_mesh()
+            local = torch.full((4,), 0.6 + 0.3j, device=self.device_type)
+            for reduce_op in ("sum", "avg"):
+                dt = DTensor.from_local(local, mesh, [Partial(reduce_op)])
+                expected = dt.full_tensor()
+                with torch.inference_mode(inference):
+                    to_int = dt.to(torch.int32)
+                    to_float = dt.to(torch.float32)
+                self.assertEqual(to_int.placements, (Replicate(),), msg=reduce_op)
+                self.assertEqual(to_int.full_tensor(), expected.to(torch.int32))
+                self.assertEqual(to_float.placements, (Partial(reduce_op),))
+                self.assertEqual(to_float.full_tensor(), expected.real)
+
+    @with_comms
+    def test_uninitialized_factory_partial_follows_cast(self):
+        # new_empty(_strided) and empty_like keep a Partial input placement
+        # only when copy_ of the input into the result can keep it, else
+        # copy_ could not write into the Partial result. Their values are
+        # uninitialized, so a Replicate result costs no communication.
+        factories = {
+            "new_empty": lambda t, dtype: t.new_empty(t.shape, dtype=dtype),
+            "new_empty_strided": lambda t, dtype: t.new_empty_strided(
+                t.shape, t.stride(), dtype=dtype
+            ),
+            "empty_like": lambda t, dtype: torch.empty_like(t, dtype=dtype),
+        }
+        # (reduce_op, dtype, expect_partial)
+        cases = [
+            ("sum", torch.complex64, True),
+            ("sum", torch.int32, False),  # truncation breaks additivity
+            ("max", torch.float64, True),
+            ("max", torch.complex64, False),  # complex numbers are unordered
+        ]
+        with LocalTensorMode(ranks=self.world_size):
+            mesh = self.build_device_mesh()
+            local = torch.arange(4, dtype=torch.float32, device=self.device_type)
+            for reduce_op, dtype, expect_partial in cases:
+                dt = DTensor.from_local(local - 1.5, mesh, [Partial(reduce_op)])
+                placements = (Partial(reduce_op),) if expect_partial else (Replicate(),)
+                expected = dt.full_tensor().to(dtype)
+                for name, factory in factories.items():
+                    msg = f"{name} {reduce_op} {dtype}"
+                    with CommDebugMode() as comm_mode:
+                        out = factory(dt, dtype)
+                    self.assertEqual(comm_mode.get_total_counts(), 0, msg=msg)
+                    self.assertEqual(out.placements, placements, msg=msg)
+                    out.copy_(dt)
+                    self.assertEqual(out.placements, placements, msg=msg)
+                    self.assertEqual(out.full_tensor(), expected, msg=msg)
 
 
 class DistArgMaxArgMinTest(DTensorContinuousTestBase):

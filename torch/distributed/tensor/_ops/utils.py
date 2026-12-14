@@ -317,9 +317,10 @@ def partial_needs_reduce_for_dtype_cast(
 
     That is for any cast to bool, for max/min when a real dtype becomes
     complex (complex numbers are unordered, so c10d cannot reduce them), for
-    sum/avg when a floating-point dtype becomes a non-floating-point one, and
-    for an integer sum when the target is floating-point, complex or a wider
-    integer (the pieces wrap in the source dtype).
+    sum/avg when a floating-point or complex dtype becomes an integer one
+    (truncation is not linear), and for an integer sum when the target is
+    floating-point, complex or a wider integer (the pieces wrap in the source
+    dtype).
     """
     if target_dtype is None or src_dtype == target_dtype:
         return False
@@ -327,9 +328,11 @@ def partial_needs_reduce_for_dtype_cast(
         return True
     if reduce_op in ("max", "min"):
         return target_dtype.is_complex and not src_dtype.is_complex
-    if src_dtype.is_floating_point:
-        return not target_dtype.is_floating_point
-    if reduce_op != "sum" or src_dtype.is_complex:
+    if src_dtype.is_floating_point or src_dtype.is_complex:
+        # Rounding, embedding a real dtype in a complex one and dropping the
+        # imaginary part are all linear.
+        return not (target_dtype.is_floating_point or target_dtype.is_complex)
+    if reduce_op != "sum":
         return False
     # Integer pieces wrap in src_dtype; only a not-wider integer target wraps alike.
     return (

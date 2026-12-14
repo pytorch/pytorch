@@ -10,7 +10,10 @@ from torch.distributed.tensor._ops.single_dim_strategy import (
     _ShardingPlaceholder,
     register_single_dim_strategy,
 )
-from torch.distributed.tensor._ops.utils import infer_broadcast_dims_map
+from torch.distributed.tensor._ops.utils import (
+    infer_broadcast_dims_map,
+    partial_needs_reduce_for_dtype_cast,
+)
 from torch.distributed.tensor.placement_types import Partial, Placement, Replicate
 
 
@@ -180,6 +183,24 @@ def _register_single_dim_pointwise(
                     ):
                         row[j] = Replicate()
                 strategies[i] = row
+            if op in (aten.copy_.default, prims.copy_to.default):
+                # copy_ casts src to dst's dtype. A pending sum or average
+                # that does not commute with that cast (e.g. float -> int
+                # truncates each rank's piece) cannot reach a Partial output.
+                # Unlike max/min, src cannot be reduced first either: a sum
+                # would count the value written on every rank, and an integer
+                # average sums those values first, which can overflow.
+                src = metas[1]
+                strategies = [
+                    row
+                    for row in strategies
+                    if not (
+                        isinstance(row[2], Partial)
+                        and partial_needs_reduce_for_dtype_cast(
+                            row[2].reduce_op, src.dtype, dst.dtype
+                        )
+                    )
+                ]
         kw_names = [k for k, v in kwargs.items() if isinstance(v, TensorMeta)]
         if not kw_names:
             return strategies
