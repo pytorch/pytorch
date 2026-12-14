@@ -5356,6 +5356,8 @@ def _unsafe_index_put_(self, indices, values, accumulate=False):
 
 
 def index_put_impl_(self, indices, values, accumulate, check, may_realize=False):
+    """Accumulating scatters may lower to the scatter pre-aggregation template
+    (see InductorChoices.should_use_scatter_preagg_template)."""
     if may_realize:
 
         def indice_slice_from_randperm(indice):
@@ -5461,6 +5463,16 @@ def index_put_impl_(self, indices, values, accumulate, check, may_realize=False)
     device = self.get_device()
     if device is None:
         raise AssertionError("expected: device is not None")
+    from .kernel.scatter_preagg import maybe_preaggregated_scatter
+
+    if (
+        accumulate
+        and V.choices.should_use_scatter_preagg_template(device)
+        and maybe_preaggregated_scatter(
+            self, values.make_loader(), expected_vals_size, inner_fn, [values, *indices]
+        )
+    ):
+        return view(self, []) if x_ndim == 0 else self
     scatter = ir.Scatter(
         device=device,
         dtype=self.get_dtype(),
@@ -5618,6 +5630,8 @@ def scatter_reduce(x, dim: int, index, src, reduction_type, **kwargs):
 
 @register_lowering(aten.scatter_reduce_, type_promotion_kind=None)
 def scatter_reduce_(self, dim: int, index, src, reduce, *, include_self: bool = True):
+    """Sum reductions may lower to the scatter pre-aggregation template (see
+    InductorChoices.should_use_scatter_preagg_template)."""
     if reduce not in (None, "sum", "prod", "mean", "amax", "amin"):
         raise AssertionError(
             'expected: reduce in (None, "sum", "prod", "mean", "amax", "amin")'
@@ -5723,6 +5737,16 @@ def scatter_reduce_(self, dim: int, index, src, reduce, *, include_self: bool = 
     # self[index[i][j][k]][j][k] += src[i][j][k]  # if dim == 0
     # self[i][index[i][j][k]][k] += src[i][j][k]  # if dim == 1
     # self[i][j][index[i][j][k]] += src[i][j][k]  # if dim == 2
+    from .kernel.scatter_preagg import maybe_preaggregated_scatter
+
+    if (
+        reduce == "sum"
+        and V.choices.should_use_scatter_preagg_template(device)
+        and maybe_preaggregated_scatter(
+            self, fn, index.get_size(), output_indexer, [src, index]
+        )
+    ):
+        return view(self, []) if ndim == 0 else self
     scatter = ir.Scatter(
         device=device,
         dtype=self.get_dtype(),

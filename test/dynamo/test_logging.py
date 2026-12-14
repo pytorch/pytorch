@@ -1663,6 +1663,21 @@ class PartitionedScatterLoggingTests(LoggingTestCase):
         self.assertGreater(len(records), 0)
 
 
+class ScatterPreaggLoggingTests(LoggingTestCase):
+    @requires_gpu
+    @torch._inductor.config.patch(scatter_preagg_template=True)
+    @make_logging_test(scatter_preagg=True)
+    def test_scatter_preagg(self, records):
+        def fn(x, i, v):
+            return x.index_put((i,), v, accumulate=True)
+
+        x = torch.zeros(24, 32, device=device_type)
+        idx = torch.randint(0, 24, (20_000,), device=device_type)
+        v = torch.randn(20_000, 32, device=device_type)
+        torch.compile(fn, backend="inductor")(x, idx, v)
+        self.assertTrue(any("applied" in r.getMessage() for r in records))
+
+
 # non single record tests
 exclusions = {
     "bytecode",
@@ -1721,6 +1736,9 @@ exclusions = {
     "partitioned_scatter",
     # Only emits for torch._native DSL ops, not for a plain torch.compile.
     "native_dsl_compile",
+    # Only emits for accumulating scatters where the template is enabled (see
+    # ScatterPreaggLoggingTests).
+    "scatter_preagg",
 }
 for name in torch._logging._internal.log_registry.artifact_names:
     if name not in exclusions:

@@ -26,6 +26,8 @@ from .heuristics.template.triton import (
     IS_ROCM,
     MTIAConfigHeuristic,
     ROCmConfigHeuristic,
+    ScatterPreaggConfig,
+    ScatterPreaggTarget,
     XPUConfigHeuristic,
 )
 from .kernel_inputs import KernelInputs, MMKernelInputs
@@ -266,6 +268,55 @@ class InductorChoices:
     ) -> list[Any]:
         flex_heuristics = self.get_config_heuristics(device_type)
         return flex_heuristics.get_flex_decode_configs(head_dim, dtype)
+
+    def get_scatter_preagg_target(self, device: torch.device) -> ScatterPreaggTarget:
+        """
+        Device properties and backend choices the scatter pre-aggregation
+        template and its configs use. Raises NotImplementedError for a device
+        that does not report them, which the template declines.
+        """
+        return self.get_config_heuristics(device.type).get_scatter_preagg_target(device)
+
+    def get_scatter_preagg_configs(
+        self,
+        num_tokens: int,
+        num_inner: int,
+        dtype: torch.dtype,
+        *,
+        device: torch.device,
+        inner_contiguous: bool = True,
+        num_keys: int | None = None,
+        max_autotune: bool = False,
+    ) -> list[ScatterPreaggConfig]:
+        """
+        The default config first, which alone guards symbolic sizes, then
+        autotuning candidates. The template declines a
+        scatter given no configs, or blocks that are not powers of two.
+        """
+        heuristics = self.get_config_heuristics(device.type)
+        return heuristics.get_scatter_preagg_configs(
+            num_tokens,
+            num_inner,
+            dtype,
+            target=self.get_scatter_preagg_target(device),
+            inner_contiguous=inner_contiguous,
+            num_keys=num_keys,
+            max_autotune=max_autotune,
+        )
+
+    def should_use_scatter_preagg_template(self, device: torch.device | None) -> bool:
+        """Whether accumulating scatters on ``device`` are offered to the scatter
+        pre-aggregation template (see config.scatter_preagg_template)."""
+        from .codegen.common import BackendFeature, has_backend_feature
+
+        return (
+            config.scatter_preagg_template
+            and device is not None
+            and has_backend_feature(device, BackendFeature.TRITON_TEMPLATES)
+            and self.get_config_heuristics(
+                device.type
+            ).should_use_scatter_preagg_template(device)
+        )
 
     def append_flex_attention_choices(
         self,

@@ -464,7 +464,8 @@ def post_grad_passes(gm: torch.fx.GraphModule, is_inference: bool):
             GraphTransformObserver(gm, f"pass_pattern_{i}").apply_graph_pass(
                 patterns.apply
             )
-        if config.partitioned_scatter_enabled:
+        # The scatter pre-aggregation template replaces this pass.
+        if config.partitioned_scatter_enabled and not config.scatter_preagg_template:
             GraphTransformObserver(
                 gm, "partitioned_scatter_optimization"
             ).apply_graph_pass(partitioned_scatter_optimization_pass)
