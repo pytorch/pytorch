@@ -295,7 +295,6 @@
   "test/inductor/test_aot_inductor_arrayref.py",
   "test/inductor/test_aot_inductor_custom_ops.py",
   "test/inductor/test_aot_inductor_memory.py",
-  "test/inductor/test_aot_inductor_package.py",
   "test/inductor/test_aoti_cache_dir.py",
   "test/inductor/test_aoti_cross_compile_windows.py",
   "test/inductor/test_aoti_pdl.py",
