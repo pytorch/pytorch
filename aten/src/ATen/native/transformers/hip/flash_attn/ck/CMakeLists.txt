@@ -75,6 +75,20 @@ if(ret AND NOT ret EQUAL 0)
   message( FATAL_ERROR "CK Tile FMHA FAILED to generate a list of BWD kernels via Python.")
 endif()
 
+# A filter that matches no kernel still succeeds and lists only the API file
+# (fmha_<api>_api.cpp), which would build a dispatcher with nothing to dispatch
+# to, e.g. after a composable_kernel update renames its kernels. Fail here
+# instead of building an empty kernel set.
+foreach(_ck_fmha_api fwd fwd_splitkv fwd_appendkv bwd)
+  file(STRINGS ${CMAKE_CURRENT_LIST_DIR}/${_ck_fmha_api}_blob_list.txt _ck_fmha_blobs)
+  list(FILTER _ck_fmha_blobs EXCLUDE REGEX "_api\\.cpp$")
+  if(NOT _ck_fmha_blobs)
+    message(FATAL_ERROR "CK Tile FMHA: the ${_ck_fmha_api} codegen filter selects no kernels "
+      "for targets ${_ck_fmha_targets_arg}. Check the filter against the kernel names of the "
+      "composable_kernel submodule.")
+  endif()
+endforeach()
+
 # Generate the files for both fwd, fwd_splitkv, fwd_appendkv, and bwd
 execute_process(COMMAND ${CK_FMHA_GENERATE} ${CK_FMHA_TARGETS} --api fwd  --optdim=32,64,128,256 --receipt 4 --filter "*_lse*ntrload*nsink*" --output_dir ${CMAKE_CURRENT_LIST_DIR}
   RESULT_VARIABLE ret
