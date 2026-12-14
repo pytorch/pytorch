@@ -704,6 +704,46 @@ class TestPointwiseKernel(TestCase):
 
     @onlyCUDA
     @skipIfNoCuteDSL
+    @parametrize("strided", (False, True))
+    def test_bfloat16_power_rounding_boundaries(
+        self, device: str, strided: bool
+    ) -> None:
+        import cutlass
+
+        from torch._native.ops.pointwise import ops
+
+        with torch.backends.python_native.cutedsl.disabled():
+            x = torch.tensor(
+                [4.5917748078995606e-40, 7.346839692639297e-40, 1.0101904577379033e-39],
+                device=device,
+                dtype=torch.bfloat16,
+            )
+            y = torch.tensor(
+                [-0.6015625, 2.1696090698242188e-05, 0.28515625],
+                device=device,
+                dtype=x.dtype,
+            )
+            x, y = [v.repeat(2) for v in (x, y)]
+            if strided:
+                x, y = [v.repeat_interleave(2)[::2] for v in (x, y)]
+            expected = torch.pow(x, y)
+        (actual,) = self._run_kernel(
+            ops.get_fn("_pow"),
+            cutlass.Float32,
+            [x, y],
+            (x.dtype,),
+            input_casts=(x.dtype, y.dtype),
+            load="direct",
+        )
+        with torch.backends.python_native.cutedsl.disabled():
+            delta = (
+                actual.view(torch.int16).to(torch.int32)
+                - expected.view(torch.int16).to(torch.int32)
+            ).abs()
+            self.assertLessEqual(delta.max().item(), 1)
+
+    @onlyCUDA
+    @skipIfNoCuteDSL
     def test_low_level_launcher_rejects_another_current_device(
         self, device: str
     ) -> None:
@@ -869,7 +909,7 @@ class TestPointwiseKernel(TestCase):
     @onlyCUDA
     @skipIfNoCuteDSL
     @dtypes(torch.float16, torch.float32, torch.float64)
-    @parametrize("name", ("sin", "add"))
+    @parametrize("name", ("sin", "add", "pow"))
     def test_dense_presets_reuse_changing_shapes(
         self, device: str, dtype: torch.dtype, name: str
     ) -> None:
@@ -881,7 +921,7 @@ class TestPointwiseKernel(TestCase):
             before = len(kernel._KERNELS)
             for size in (64, 256, 8 * 1024**2, 4 * 1024**2, 1024, 0, 64):
                 x = torch.randn(size, device=device, dtype=dtype)
-                inputs = [x, x] if name == "add" else [x]
+                inputs = [x, x] if name in ("add", "pow") else [x]
                 expected = getattr(torch, name)(*inputs)
                 (actual,) = kernel.run(
                     ops.get_fn("_" + name),

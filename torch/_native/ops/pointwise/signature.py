@@ -38,7 +38,10 @@ def inspect_functor(fn: MathFn) -> tuple[tuple[object, ...], tuple[object, ...]]
 
 
 def resolve_type(
-    annotation: object, storage: torch.dtype, compute: torch.dtype
+    annotation: object,
+    storage: torch.dtype,
+    compute: torch.dtype,
+    output: torch.dtype | None = None,
 ) -> torch.dtype:
     if get_origin(annotation) is Annotated:
         role = get_args(annotation)[1]
@@ -46,6 +49,8 @@ def resolve_type(
             return storage
         if role == "compute":
             return compute
+        if role == "output":
+            return storage if output is None else output
         if isinstance(role, torch.dtype):
             return role
     from ...cutedsl.dtypes import cute2torch
@@ -99,8 +104,8 @@ def specialize(
         if not args or resolve_type(args[0], common, opmath) is not torch.int64:
             raise TypeError("indexed functors require a leading Int64 argument")
         args = args[1:]
-    arguments = tuple(resolve_type(a, common, opmath) for a in args)
-    raw_results = tuple(resolve_type(r, common, opmath) for r in returns)
+    arguments = tuple(resolve_type(a, common, opmath, result) for a in args)
+    raw_results = tuple(resolve_type(r, common, opmath, result) for r in returns)
     results = tuple(
         result if get_origin(r) is Annotated and isinstance(get_args(r)[1], str) else d
         for r, d in zip(returns, raw_results)
