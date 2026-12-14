@@ -710,6 +710,35 @@ class DistTensorOpsTest(DTensorContinuousTestBase):
             torch.stack([global_input, global_input], dim=-1),
         )
 
+    @parametrize("op_name", ["cat", "stack"])
+    def test_cat_stack_partial_promoted_to_complex(self, op_name):
+        # cat and stack cast every input to the promoted dtype. Complex numbers
+        # are unordered, so c10d cannot reduce a complex Partial("max"/"min"):
+        # a real one is reduced before a complex operand promotes it. Casting
+        # to complex is linear, so a Partial("sum") is kept.
+        op = getattr(torch, op_name)
+        mesh = self.build_device_mesh()
+        rows = torch.arange(4 * self.world_size, device=self.device_type) % 7 - 3.0
+        rows = rows.view(self.world_size, 4)
+        sharded = distribute_tensor(rows, mesh, [Shard(0)])
+        z = torch.tensor([1j, 2j, -3j, 4j], device=self.device_type)
+        for reduce_op, reduce in (("max", torch.amax), ("min", torch.amin)):
+            d_z = distribute_tensor(z, mesh, [Replicate()])
+            for inputs, want in [
+                ((reduce(sharded, 0), d_z), (reduce(rows, 0), z)),
+                ((d_z, reduce(sharded, 0)), (z, reduce(rows, 0))),
+            ]:
+                result = op(inputs)
+                self.assertEqual(result.placements, (Replicate(),), msg=reduce_op)
+                self.assertEqual(result.full_tensor(), op(want))
+
+        d_z = DTensor.from_local(z, mesh, [Partial("sum")])
+        with CommDebugMode() as comm_mode:
+            result = op([sharded.sum(0), d_z])
+        self.assertEqual(comm_mode.get_total_counts(), 0)
+        self.assertEqual(result.placements, (Partial("sum"),))
+        self.assertEqual(result.full_tensor(), op([rows.sum(0), z * self.world_size]))
+
     def test_stack_cache(self):
         device_mesh = self.build_device_mesh()
 
