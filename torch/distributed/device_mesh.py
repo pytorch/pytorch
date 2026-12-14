@@ -1854,6 +1854,8 @@ def _register_distributed_opaque_types():
             "_pg_registry": MemberType.INLINED,
             "_hash": MemberType.USE_REAL,
             "_create_flatten_mesh": MemberType.USE_REAL,
+            # Dynamo guards on _coordinate_on_dim directly (builder.py); keep
+            # USE_REAL so AttrSource resolves it on FakeScriptObject too.
             "_coordinate_on_dim": MemberType.USE_REAL,
             "_dim_group_names": MemberType.USE_REAL,
             "_flatten_mapping": MemberType.USE_REAL,
