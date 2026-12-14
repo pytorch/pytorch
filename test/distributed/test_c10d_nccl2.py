@@ -795,20 +795,24 @@ class ProcessGroupNCCL2WorkLifetimeTest(MultiProcessTestCase):
 
     @requires_nccl()
     @skip_if_lt_x_gpu(2)
-    def test_fp16_ddp_hook_releases_compressed_storage(self) -> None:
-        self._check_ddp_hook_releases_compressed_storage(torch.float16)
+    @parametrize("dtype", [torch.float16, torch.bfloat16])
+    @parametrize("wrapped", [False, True])
+    def test_ddp_hook_releases_compressed_storage(self, dtype, wrapped) -> None:
+        if dtype == torch.bfloat16:
+            if TEST_WITH_ROCM:
+                self.skipTest("BF16 DDP compression is covered on CUDA")
+            # Check both devices before either rank enters a collective.
+            for rank in range(self.world_size):
+                with torch.cuda.device(rank):
+                    if not torch.cuda.is_bf16_supported(including_emulation=False):
+                        self.skipTest("requires BF16 support on both CUDA devices")
+        if torch.cuda.get_allocator_backend() != "native":
+            self.skipTest("early release uses the native CUDA caching allocator")
+        if os.getenv("PYTORCH_NO_CUDA_MEMORY_CACHING") == "1":
+            self.skipTest("requires enabled CUDA memory caching")
+        if wrapped and not dist.is_gloo_available():
+            self.skipTest("the DETAIL wrapper requires Gloo")
 
-    @requires_nccl()
-    @skip_if_lt_x_gpu(2)
-    def test_bf16_ddp_hook_releases_compressed_storage(self) -> None:
-        # Check both devices before either rank enters the collective.
-        for rank in range(self.world_size):
-            with torch.cuda.device(rank):
-                if not torch.cuda.is_bf16_supported():
-                    self.skipTest("requires BF16 support on both CUDA devices")
-        self._check_ddp_hook_releases_compressed_storage(torch.bfloat16)
-
-    def _check_ddp_hook_releases_compressed_storage(self, dtype: torch.dtype) -> None:
         from torch.distributed.algorithms.ddp_comm_hooks import default_hooks
         from torch.multiprocessing.reductions import StorageWeakRef
 
@@ -819,19 +823,26 @@ class ProcessGroupNCCL2WorkLifetimeTest(MultiProcessTestCase):
         )
         device = torch.device("cuda", self.rank)
         torch.cuda.set_device(device)
-        with mock.patch.dict(
-            os.environ,
-            {"TORCH_NCCL_BLOCKING_WAIT": "0"},
-        ):
-            dist.init_process_group(
-                "nccl2",
-                world_size=self.world_size,
-                rank=self.rank,
-                store=dist.FileStore(self.file_name, self.world_size),
-                device_id=device,
-            )
+        debug_level = dist.get_debug_level()
+        dist.set_debug_level(dist.DebugLevel.DETAIL if wrapped else dist.DebugLevel.OFF)
         try:
+            with mock.patch.dict(os.environ, {"TORCH_NCCL_BLOCKING_WAIT": "0"}):
+                dist.init_process_group(
+                    "nccl2",
+                    world_size=self.world_size,
+                    rank=self.rank,
+                    store=dist.FileStore(self.file_name, self.world_size),
+                    device_id=device,
+                )
             group = dist.group.WORLD
+            self.assertEqual(
+                dist.is_gloo_available()
+                and isinstance(
+                    group._get_backend(device),
+                    dist.distributed_c10d._ProcessGroupWrapper,
+                ),
+                wrapped,
+            )
             all_reduce = dist.all_reduce
             observations = []
 
@@ -862,20 +873,19 @@ class ProcessGroupNCCL2WorkLifetimeTest(MultiProcessTestCase):
             model.register_comm_hook(group, hook)
             x = torch.full((1, 256), self.rank + 1.0, device=device)
             model(x).sum().backward()
-            # A local wait lets the copy finish without draining the NCCL
-            # input shelf through the next collective or a Work wait.
-            torch.cuda.synchronize(device)
             self.assertEqual(len(observations), 1)
             storage, seq = observations[0]
             self.assertEqual(group._get_sequence_number_for_group(), seq)
-            grad = model.module.weight.grad
-            minimum, maximum = torch.aminmax(grad)
-            self.assertEqual((minimum.item(), maximum.item()), (1.5, 1.5))
             self.assertTrue(
                 storage.expired(), f"{dtype} hook retained compressed storage"
             )
+            grad = model.module.weight.grad
+            minimum, maximum = torch.aminmax(grad)
+            self.assertEqual((minimum.item(), maximum.item()), (1.5, 1.5))
         finally:
-            dist.destroy_process_group()
+            if dist.is_initialized():
+                dist.destroy_process_group()
+            dist.set_debug_level(debug_level)
 
     @requires_nccl()
     @skip_if_lt_x_gpu(2)
