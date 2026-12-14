@@ -8159,9 +8159,28 @@ class GraphModule(torch.nn.Module):
             return x + raw.__get__([1, 1], list)(1)
 
         x = torch.ones(1)
-        with self.assertRaisesRegex(Unsupported, "custom metaclass __dict__"):
-            torch.compile(fn, backend="eager", fullgraph=True)(x)
-        self.assertEqual(calls, [D])
+        compiled = torch.compile(fn, backend="eager", fullgraph=True)
+        if metaclass_hook == "dict_property":
+            expected = (
+                (x + 1, "fromkeys") if descriptor_kind == "classmethod" else x + 2
+            )
+            self.assertEqual(compiled(x), expected)
+            self.assertEqual(calls, [D])
+            self.assertEqual(compiled(x), expected)
+            self.assertEqual(calls, [D, D])
+
+            descriptor = (
+                int.__dict__["from_bytes"]
+                if descriptor_kind == "classmethod"
+                else list.index
+            )
+            expected = (x + 1, "from_bytes") if descriptor_kind == "classmethod" else x
+            self.assertEqual(compiled(x), expected)
+            self.assertEqual(calls, [D, D, D])
+        else:
+            with self.assertRaisesRegex(Unsupported, "custom metaclass __dict__"):
+                compiled(x)
+            self.assertEqual(calls, [D])
 
     def test_prebound_classmethod_descriptor_avoids_metaclass_hooks(self):
         calls = []

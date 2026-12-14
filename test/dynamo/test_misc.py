@@ -4139,8 +4139,6 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
         opt_fn = torch.compile(fn, backend=cnts)
         self.assertTrue(same(opt_fn(obj, x), fn(obj, x)))
 
-
-
     def test_nn_module_getattr(self):
         class MyMod(torch.nn.Module):
             def __init__(self) -> None:
@@ -4402,6 +4400,10 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
         self.assertEqual(cnt.frame_count, 1)
         self.assertEqual(cnt.op_count, 2)
 
+    @unittest.skipIf(
+        sys.version_info < (3, 13),
+        "Dataclass tracing requires Python 3.13+",
+    )
     @torch._dynamo.config.patch(enable_trace_load_build_class=True)
     def test_dataclass_instance_pending_class_metadata(self):
         def fn(x):

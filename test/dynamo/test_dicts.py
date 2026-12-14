@@ -5960,6 +5960,10 @@ class DunderDictVariableTests(torch._dynamo.test_case.TestCase):
 class ClassNamespaceTests(torch._dynamo.test_case.TestCase):
     hw_classification = HardwareClassification.GENERIC
 
+    @unittest.skipIf(
+        sys.version_info < (3, 13),
+        "Dataclass tracing requires Python 3.13+",
+    )
     @torch._dynamo.config.patch(enable_trace_load_build_class=True)
     def test_dataclass_generated_namespace(self):
         def fn(x):
@@ -5980,6 +5984,10 @@ class ClassNamespaceTests(torch._dynamo.test_case.TestCase):
         self.assertEqual(compiled(torch.ones(1)), fn(torch.ones(1)))
         self.assertEqual(counter.frame_count, 1)
 
+    @unittest.skipIf(
+        sys.version_info < (3, 13),
+        "Dataclass tracing requires Python 3.13+",
+    )
     @torch._dynamo.config.patch(enable_trace_load_build_class=True)
     def test_dataclass_empty_signature(self):
         def fn(x):
