@@ -955,6 +955,21 @@ the environment variable wins when both are given. Leaving it unset keeps the
 plain `build/` layout. The token does not yet choose the toolkit itself: set
 `USE_CUDA`, `USE_ROCM`, and friends as before.
 
+`CMakePresets.json` has a configure preset of the same name for every variant.
+A preset pins which accelerator backend is built (`USE_CUDA`, `USE_ROCM`,
+`USE_XPU`, and for `xpu` its companion options), so a `cpu` build stays a CPU
+build on a machine with a GPU toolkit installed:
+
+```bash
+PYTORCH_VARIANT=cpu python -m pip install --no-build-isolation -v -e . -C cmake.args=--preset=cpu
+```
+
+The presets set neither generator, build directory, nor build type, and they do
+not locate a toolkit: the CUDA or ROCm version named by the preset must be the
+one CMake finds. An exported build variable such as `USE_CUDA=1` or a
+`-C cmake.define.NAME=VALUE` still overrides a preset's value. Put personal
+presets in `CMakeUserPresets.json`, which git ignores.
+
 ## C++ development tips
 
 If you are working on the C++ code, there are a few important things that you
