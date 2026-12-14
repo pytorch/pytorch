@@ -1216,27 +1216,22 @@ def inline_asm_unpack(x, orig, pack: tl.constexpr):
 
 
 @triton.jit
-def round_toward(x, DTYPE: tl.constexpr, MODE: tl.constexpr, SATURATION: tl.constexpr):
+def round_toward(x, rounded, MODE: tl.constexpr, SATURATION: tl.constexpr):
     """
-    Converts x to the narrower floating-point DTYPE, rounding in MODE: Triton's
-    conversion rounds to nearest, and the result is then stepped one value
-    toward the rounding direction where it lies on the other side of x (to odd:
-    toward x where it is even and inexact). The encodings of the magnitudes are
+    Rounds x in MODE to the narrower floating-point dtype of rounded, which is
+    x rounded to nearest (even) in it: rounded is stepped one value toward the
+    rounding direction where it lies on the other side of x (to odd: toward x
+    where it is even and inexact). The encodings of the magnitudes are
     consecutive, so this adds one to or subtracts one from the bits, across
     zero, subnormals and up to infinity, but not past SATURATION, the largest
     finite value of formats that saturate (0 for others). Comparisons with NaN
-    are false, so NaN is left alone. The steps need Triton's conversion to give
-    one of the two values around x, which it does where ptx_cvt.plan steps it
-    (even through float16, as Triton 3.8 converts to float8 on sm_89), and
-    to_nearest_even (which returns it) a correctly rounded one, which it is
-    where it is a single instruction to nearest.
+    are false, so NaN is left alone.
     """
-    rounded = x.to(DTYPE, fp_downcast_rounding="rtne")
     if MODE == "to_nearest_even":
         return rounded
     else:
         back = tl.abs(rounded.to(x.dtype))
-        width: tl.constexpr = DTYPE.primitive_bitwidth
+        width: tl.constexpr = rounded.dtype.primitive_bitwidth
         idtype: tl.constexpr = tl.core.get_int_dtype(width, signed=True)
         bits = rounded.to(idtype, bitcast=True)
         if SATURATION > 0:
@@ -1255,7 +1250,7 @@ def round_toward(x, DTYPE: tl.constexpr, MODE: tl.constexpr, SATURATION: tl.cons
         else:
             tl.static_assert(False, "unknown rounding MODE")
             step = down  # Unreachable: defines step for type checkers.
-        return (bits + step.to(bits.dtype)).to(DTYPE, bitcast=True)
+        return (bits + step.to(bits.dtype)).to(rounded.dtype, bitcast=True)
 
 
 @triton.jit
