@@ -48,11 +48,14 @@ if _ibverbs._HAS_BINDINGS:
 else:
 
     def is_supported(ctx: object) -> bool:
+        """Return ``True`` if ``ctx`` uses the ``mlx5`` provider."""
         return False
 
     def unavailable_reason() -> str:
+        """Return the reason mlx5 direct verbs is unavailable, or ``""``."""
         return _ibverbs.unavailable_reason()
 
 
 def is_available() -> bool:
+    """Return ``True`` if ``libibverbs`` and ``libmlx5.so.1`` loaded with required symbols."""
     return _ibverbs._HAS_BINDINGS and torch._C._distributed_ibverbs_mlx5.is_available()
