@@ -240,12 +240,13 @@ void do_prepare(
   param.op_attr = std::move(op_attr);
   param.bias_attr = std::move(bias_attr);
   param.groups = groups;
+  // insert() below doesn't overwrite entries left by a previous prepare.
+  param.all_scales.reset();
+  param.all_zero_points.reset();
 
   // Prepare tensors for scales and zero points
   if (param.op_attr.has_scales()) {
-    if (!param.all_scales) {
-      param.all_scales.reset(new std::unordered_map<int, MkldnnMemory>);
-    }
+    param.all_scales.reset(new std::unordered_map<int, MkldnnMemory>);
     for (auto& arg_scale_pair : param.op_attr.get_all_scales()) {
       int dnnl_arg = arg_scale_pair.first;
       const std::vector<float>& scale = arg_scale_pair.second.first;
@@ -254,9 +255,7 @@ void do_prepare(
     }
   }
   if (param.op_attr.has_zero_points()) {
-    if (!param.all_zero_points) {
-      param.all_zero_points.reset(new std::unordered_map<int, MkldnnMemory>);
-    }
+    param.all_zero_points.reset(new std::unordered_map<int, MkldnnMemory>);
     for (auto& arg_zp_pair : param.op_attr.get_all_zero_points()) {
       int dnnl_arg = arg_zp_pair.first;
       const std::vector<int32_t>& zp = arg_zp_pair.second.first;
