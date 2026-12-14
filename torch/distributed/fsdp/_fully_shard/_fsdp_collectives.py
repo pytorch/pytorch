@@ -343,8 +343,8 @@ def _record_grad_output_stream_default(
 ) -> None:
     # No-op default. A backend whose free is a device op that needs a
     # read-before-free edge registers its own impl. Separately, foreach_reduce
-    # orders the free of each handed-over gradient behind the stream that frees
-    # it (_guard_grad_free).
+    # orders the free of each handed-over gradient behind its consumer stream
+    # (_guard_grad_free).
     return
 
 
@@ -969,7 +969,10 @@ def foreach_reduce(
                     # Record an event on which to block the CPU thread to
                     # ensure that the D2H copy finishes before the optimizer
                     fsdp_param.grad_offload_event = post_reduce_stream.record_event()
-            elif not to_accumulate_grad:
+            _accumulate_sharded_grad(fsdp_param, new_sharded_grad)
+            # A post-accumulate-grad hook that consumed and freed the gradient
+            # (optimizer in backward) did so on the post-reduce stream
+            if not to_accumulate_grad and fsdp_param.sharded_param.grad is not None:
                 grad_ptr = new_sharded_grad.untyped_storage().data_ptr()
                 allocation_stream = (
                     reduce_output_stream
@@ -977,7 +980,6 @@ def foreach_reduce(
                     else post_reduce_stream
                 )
                 _guard_grad_free(new_sharded_grad, allocation_stream, current_stream)
-            _accumulate_sharded_grad(fsdp_param, new_sharded_grad)
         post_reduce_event = post_reduce_stream.record_event()
     # The RS output is allocated in the RS stream and used in the default
     # stream (for optimizer); the sharded parameters hold refs through the end
@@ -1036,16 +1038,19 @@ def _reduce_single_rank(
             new_sharded_grad = _to_dtype_if_needed(
                 reduce_grad, fsdp_param.sharded_grad_dtype
             )
-            if (
+            # A cast copy, allocated in the reduce-scatter stream and used in the
+            # current one
+            hands_over_copy = (
                 fsdp_param.sharded_param.grad is None
                 and new_sharded_grad is not reduce_grad
-            ):
-                # Allocated in the reduce-scatter stream and used in the current one
+            )
+            if hands_over_copy:
                 record_grad_output_stream(new_sharded_grad, current_stream)
+            _accumulate_sharded_grad(fsdp_param, new_sharded_grad)
+            if hands_over_copy and fsdp_param.sharded_param.grad is not None:
                 _guard_grad_free(
                     new_sharded_grad, reduce_scatter_stream, current_stream
                 )
-            _accumulate_sharded_grad(fsdp_param, new_sharded_grad)
         # The copies can be the sharded gradients, which the hooks may read on
         # this stream, so keep them alive until the hooks finish
         post_reduce_event = reduce_scatter_stream.record_event()
@@ -1070,11 +1075,11 @@ def _guard_grad_free(
 ) -> None:
     """
     Orders the free of a sharded gradient, allocated on ``allocation_stream``
-    and handed over to ``consumer_stream``, behind the stream that frees it.
-    User code reads the gradient and frees it where FSDP has no hook (e.g.
-    zero_grad). The allocator returns the freed block to the stream that
-    allocated it, so without a wait the next allocation on that stream, or a
-    release of the block, can run before those reads finish. A storage's
+    and handed over to ``consumer_stream``, behind the consumer's reads. User
+    code frees the gradient where FSDP has no hook (e.g. zero_grad), on any
+    stream. The allocator returns the freed block to the stream that allocated
+    it, so without a wait the next allocation on that stream, or a release of
+    the block, can run before the consumer's reads finish. A storage's
     finalizer runs just before its free.
     """
     if grad.is_cpu or allocation_stream == consumer_stream:
@@ -1083,25 +1088,17 @@ def _guard_grad_free(
     if storage in _guarded_grad_storages:
         return
     _guarded_grad_storages.add(storage)
-    device = grad.device
 
     # The finalizer keeps this alive until the storage dies, so it must not
     # capture the storage
-    def wait_for_freeing_stream() -> None:
-        freeing_stream = torch.accelerator.current_stream(device)
-        if freeing_stream.stream_id == allocation_stream.stream_id:
+    def wait_for_consumer_stream() -> None:
+        # A wait across a graph capture boundary would pull the allocation
+        # stream into the capture, or make the capture depend on eager work
+        if consumer_stream.is_capturing() != allocation_stream.is_capturing():
             return
-        # Never wait across a graph capture boundary: that would pull the
-        # allocation stream into the capture, or make the capture depend on
-        # eager work. Nor is a wait needed there: a block freed across the
-        # boundary goes back to the pool it came from (eager, or the capture's
-        # private pool), so only the other side reuses it, and FSDP makes the
-        # allocation stream wait on the current stream before allocating again.
-        if freeing_stream.is_capturing() != allocation_stream.is_capturing():
-            return
-        allocation_stream.wait_stream(freeing_stream)
+        allocation_stream.wait_stream(consumer_stream)
 
-    weakref.finalize(storage, wait_for_freeing_stream).atexit = False
+    weakref.finalize(storage, wait_for_consumer_stream).atexit = False
 
 
 def _accumulate_sharded_grad(fsdp_param: FSDPParam, grad: torch.Tensor) -> None:

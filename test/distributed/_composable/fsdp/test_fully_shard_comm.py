@@ -42,6 +42,7 @@ from torch.distributed.fsdp._fully_shard._fsdp_collectives import (
     _default_reduce_scatter_input_fn,
     _div_if_needed,
     _get_gradient_divide_factors,
+    _guard_grad_free,
     DefaultAllGather,
     DefaultAllReduce,
     DefaultReduceScatter,
@@ -3831,17 +3832,21 @@ class TestFullyShardGradRelease(FSDPTest):
         # with regular and with expandable segments. An allocation on the
         # reduce-scatter stream right after zero_grad gets the gradients' block,
         # so its write must still wait for the optimizer's pending read on the
-        # current stream.
+        # current stream, also when zero_grad runs on the reduce-scatter stream.
         self.run_subtests(
             {
                 "reduce_dtype": [None, torch.bfloat16],
                 "expandable_segments": [False, True],
+                "free_on_reduce_scatter_stream": [False, True],
             },
             self._test_reuse_waits_for_grad_reader,
         )
 
     def _test_reuse_waits_for_grad_reader(
-        self, reduce_dtype: torch.dtype | None, expandable_segments: bool
+        self,
+        reduce_dtype: torch.dtype | None,
+        expandable_segments: bool,
+        free_on_reduce_scatter_stream: bool,
     ):
         torch.cuda.memory._set_allocator_settings(
             f"expandable_segments:{expandable_segments}"
@@ -3879,7 +3884,13 @@ class TestFullyShardGradRelease(FSDPTest):
             device_sleep(device.type, int(500 * get_cycles_per_ms(device.type)))
             grad_sums = torch.stack([grad.sum() for grad in grads])
             del grads
-            model.zero_grad()
+            free_stream = (
+                reduce_scatter_stream
+                if free_on_reduce_scatter_stream
+                else torch.cuda.current_stream()
+            )
+            with torch.cuda.stream(free_stream):
+                model.zero_grad()
             with torch.cuda.stream(reduce_scatter_stream):
                 new_tensors = [
                     torch.full((nbytes,), 255, dtype=torch.uint8, device=device)
@@ -3899,6 +3910,36 @@ class TestFullyShardGradRelease(FSDPTest):
             self.assertEqual(grad_sums, ref_sums)
         finally:
             torch.cuda.memory._set_allocator_settings("expandable_segments:False")
+
+    @skip_if_lt_x_gpu(2)
+    def test_hook_freed_grads_are_not_guarded(self):
+        # A post-accumulate-grad hook that consumes and frees the gradient
+        # (optimizer in backward) does so on the post-reduce stream, so FSDP
+        # guards only the gradients that the hooks leave to user code.
+        torch.manual_seed(42)
+        model = nn.Sequential(*[nn.Linear(256, 256, bias=False) for _ in range(3)])
+        for layer in model:
+            fully_shard(layer)
+        fully_shard(model)
+        model.to(device)
+
+        def free_grad(param: nn.Parameter) -> None:
+            param.grad = None
+
+        handles = [
+            param.register_post_accumulate_grad_hook(free_grad)
+            for param in model.parameters()
+        ]
+        target = (
+            "torch.distributed.fsdp._fully_shard._fsdp_collectives._guard_grad_free"
+        )
+        with patch(target, wraps=_guard_grad_free) as guard_grad_free:
+            model(torch.randn(8, 256, device=device)).sum().backward()
+            self.assertEqual(guard_grad_free.call_count, 0)
+            for handle in handles:
+                handle.remove()
+            model(torch.randn(8, 256, device=device)).sum().backward()
+            self.assertEqual(guard_grad_free.call_count, len(list(model.parameters())))
 
     @skip_if_lt_x_gpu(2)
     @unittest.skipIf(device.type != "cuda", "Tests CUDA graph capture")
