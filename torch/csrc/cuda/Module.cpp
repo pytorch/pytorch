@@ -1808,7 +1808,8 @@ static void registerCudaPluggableAllocator(PyObject* module) {
       "_cuda_checkPoolLiveAllocations",
       [](c10::DeviceIndex device,
          at::cuda::MempoolId_t mempool_id,
-         const py::set& expected_live_allocations) {
+         const py::set& expected_live_allocations,
+         bool include_in_flight) {
         std::unordered_set<void*> allocations;
         allocations.reserve(expected_live_allocations.size());
         for (auto& elem : expected_live_allocations) {
@@ -1816,8 +1817,12 @@ static void registerCudaPluggableAllocator(PyObject* module) {
           allocations.insert(reinterpret_cast<void*>(py::cast<size_t>(elem)));
         }
         return c10::cuda::CUDACachingAllocator::checkPoolLiveAllocations(
-            device, mempool_id, allocations);
-      });
+            device, mempool_id, allocations, include_in_flight);
+      },
+      py::arg("device"),
+      py::arg("mempool_id"),
+      py::arg("expected_live_allocations"),
+      py::arg("include_in_flight") = false);
 
   m.def(
       "_cuda_setCheckpointPoolState",
@@ -2019,14 +2024,37 @@ static void registerCudaPluggableAllocator(PyObject* module) {
         return true;
       });
 
-  // Ends the borrow scope _cuda_borrowBegin started.
+  // Ends the borrow scope _cuda_borrowBegin started. Given the data ptrs of
+  // the blocks the pool should hold, also returns whether its allocated blocks
+  // are exactly those, i.e. nothing allocated inside outlived the scope.
   m.def(
       "_cuda_borrowEnd",
-      [](c10::DeviceIndex device, at::cuda::MempoolId_t pool) {
+      [](c10::DeviceIndex device,
+         at::cuda::MempoolId_t pool,
+         uintptr_t tree_stream_ptr,
+         const py::object& expected_live) {
         auto release = c10::make_scope_exit([&]() {
           c10::cuda::CUDACachingAllocator::releasePool(device, pool);
         });
         c10::cuda::CUDACachingAllocator::endAllocateToPool(device, pool);
+        if (expected_live.is_none()) {
+          return true;
+        }
+        std::unordered_set<void*> expected;
+        for (auto& ptr : expected_live.cast<py::set>()) {
+          // NOLINTNEXTLINE(performance-no-int-to-ptr)
+          expected.insert(reinterpret_cast<void*>(py::cast<size_t>(ptr)));
+        }
+        if (c10::cuda::CUDACachingAllocator::checkPoolLiveAllocations(
+                device, pool, expected, /*include_in_flight=*/true)) {
+          return true;
+        }
+        // A cuBLAS workspace an op first cached inside the scope is borrowed.
+        at::cuda::clearCublasWorkspacesForStream(
+            // NOLINTNEXTLINE(performance-no-int-to-ptr)
+            reinterpret_cast<cudaStream_t>(tree_stream_ptr));
+        return c10::cuda::CUDACachingAllocator::checkPoolLiveAllocations(
+            device, pool, expected, /*include_in_flight=*/true);
       });
 }
 

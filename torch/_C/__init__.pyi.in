@@ -2241,7 +2241,12 @@ def _cuda_cudagraphDeadOutputs(
 def _cuda_borrowBegin(
     device: _int, mempool_id: tuple[_int, _int], tree_stream: _int
 ) -> _bool: ...
-def _cuda_borrowEnd(device: _int, mempool_id: tuple[_int, _int]) -> None: ...
+def _cuda_borrowEnd(
+    device: _int,
+    mempool_id: tuple[_int, _int],
+    tree_stream: _int,
+    expected_live: set[_int] | None,
+) -> _bool: ...
 def _cuda_borrowEnter(*args: Any) -> None: ...
 def _cuda_borrowExit(*args: Any) -> None: ...
 def _cuda_borrowEmptyStrided(
@@ -2251,6 +2256,7 @@ def _cuda_checkPoolLiveAllocations(
     device: _int,
     mempool_id: tuple[_int, _int],
     expected_live_allocations: set,
+    include_in_flight: _bool = False,
 ) -> _bool: ...
 def _cuda_setCheckpointPoolState(
     device: _int,

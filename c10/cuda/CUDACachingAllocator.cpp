@@ -1791,8 +1791,16 @@ class DeviceCachingAllocator {
 
   bool checkPoolLiveAllocations(
       MempoolId_t mempool_id,
-      const std::unordered_set<void*>& expected_live_allocations) const {
+      const std::unordered_set<void*>& expected_live_allocations,
+      bool include_in_flight) {
+    auto context = include_in_flight ? maybeGatherContext(RecordContext::STATE)
+                                     : nullptr;
     std::unique_lock<std::recursive_mutex> lock(mutex);
+    // Frees blocks whose other-stream uses finished, so only uses still in
+    // flight count as live. Not during a capture: it queries events.
+    if (include_in_flight && !capture_tracker_.hasActiveCaptures()) {
+      process_events(context);
+    }
 
     PrivatePool* pool = nullptr;
     auto pool_it = graph_pools.find(mempool_id);
@@ -1806,7 +1814,12 @@ class DeviceCachingAllocator {
     for (Block* b : active_blocks) {
       TORCH_INTERNAL_ASSERT(b != nullptr);
       TORCH_INTERNAL_ASSERT(b->pool != nullptr);
-      if (b->allocated && b->pool->owner_PrivatePool == pool) {
+      // With include_in_flight, a block freed while another stream still uses
+      // it (recordStream) counts as live.
+      bool live = b->allocated ||
+          (include_in_flight &&
+           (b->event_count > 0 || !b->stream_uses.empty()));
+      if (live && b->pool->owner_PrivatePool == pool) {
         if (!expected_live_allocations.contains(b->ptr)) {
           return false;
         }
@@ -5452,9 +5465,10 @@ class NativeCachingAllocator : public CUDAAllocator {
   bool checkPoolLiveAllocations(
       c10::DeviceIndex device,
       MempoolId_t mempool_id,
-      const std::unordered_set<void*>& expected_live_allocations) override {
+      const std::unordered_set<void*>& expected_live_allocations,
+      bool include_in_flight) override {
     return device_allocator[device]->checkPoolLiveAllocations(
-        mempool_id, expected_live_allocations);
+        mempool_id, expected_live_allocations, include_in_flight);
   }
 
   void attachOutOfMemoryObserver(OutOfMemoryObserver observer) override {
