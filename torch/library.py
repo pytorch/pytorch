@@ -20,6 +20,7 @@ from torch._library.custom_ops import (
 )
 from torch._library.effects import EffectType
 from torch._library.infer_schema import infer_schema
+from torch._library.opaque_object import _resolve_opaque_type_names_in_schema
 from torch._library.triton import triton_op, wrap_triton
 from torch._ops import OpOverload
 from torch.types import _dtype
@@ -255,7 +256,7 @@ class Library:
         # Python __del__ can lead to weird things (globals and locals may already
         # be gone when __del__ actually gets called!). finalizers help the
         # situation because it lets us capture references and keeps them alive
-        weakref.finalize(
+        self._finalizer = weakref.finalize(
             self,
             _del_library,
             _impls,
@@ -306,6 +307,7 @@ class Library:
             getattr(torch.ops, self.ns), packet_name
         )
 
+        schema = _resolve_opaque_type_names_in_schema(schema)
         if torch.Tag.out in tags:
             _validate_out_schema(schema)
         if torch.Tag.inplace in tags:
@@ -603,15 +605,10 @@ class Library:
         self._registration_handles.append(handle)
 
     def _destroy(self):
-        if self.m is not None:
-            self.m.reset()
+        # Runs _del_library now and only once, so a later GC of this object
+        # can't evict the torch.ops entry or _defs name of an op since redefined.
+        self._finalizer()
         self.m = None
-        for handle in self._registration_handles:
-            handle.destroy()
-        self._registration_handles.clear()
-        global _impls
-        _impls -= self._op_impls
-        _clear_torch_ops_cache(self._op_defs)
 
 
 def _clear_torch_ops_cache(op_defs):
@@ -716,6 +713,8 @@ def define(qualname, schema, *, lib=None, tags=()):
         schema (str): The schema of the operator. E.g. "(Tensor x) -> Tensor"
             for an op that accepts one Tensor and returns one Tensor. It does
             not contain the operator name (that is passed in ``qualname``).
+            A type may name an imported subclass of a registered opaque type,
+            e.g. an ``enum.Enum`` subclass; it is parsed as the registered type.
         lib (Optional[Library]): If provided, the lifetime of this operator
             will be tied to the lifetime of the Library object.
         tags (Tag | Sequence[Tag]): one or more torch.Tag to apply to this
@@ -1845,6 +1844,10 @@ def opcheck(
       running the operator on real tensors and the result of running
       the operator on FakeTensors and checks that they have the same
       Tensor metadata (sizes/strides/dtype/device/etc).
+    - test_symbolic_faketensor: Experimental. If an explicit Meta/Fake kernel
+      can run with symbolic Tensor input sizes without adding shape guards.
+      Size constraints must use torch._check or TORCH_SYM_CHECK. This opt-in
+      check does not validate output metadata.
     - test_aot_dispatch_dynamic: If the operator has correct behavior
       with PyTorch compilation APIs (torch.compile/export/FX).
       This checks that the outputs (and gradients, if applicable) are the
@@ -1866,7 +1869,12 @@ def opcheck(
             found in torch.ops.* (e.g. torch.ops.aten.sin, torch.ops.mylib.foo)
         args: The args to the operator
         kwargs: The kwargs to the operator
-        test_utils: Tests that we should run. Default: all of them.
+        test_utils: Tests that we should run. By default, this runs
+            ``"test_schema"``, ``"test_autograd_registration"``,
+            ``"test_faketensor"``, and ``"test_aot_dispatch_dynamic"``.
+            ``"ALL"`` also runs ``"test_aot_dispatch_static"``. Experimental
+            checks, such as ``"test_symbolic_faketensor"``, must be specified
+            explicitly.
             Example: ("test_schema", "test_faketensor")
         raise_exception: If we should raise an exception on the first
             error. If False, we will return a dict with information
