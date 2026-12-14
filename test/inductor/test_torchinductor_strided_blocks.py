@@ -3722,8 +3722,8 @@ class TritonHostSideTMATestCUDA(BlockDescriptorTestBase):
 
         from torch._inductor.runtime import static_triton_launcher
 
-        if static_triton_launcher._tensormap_replace_address_fn() is None:
-            self.skipTest("requires cuTensorMapReplaceAddress")
+        if static_triton_launcher._native_tma_cache() is None:
+            self.skipTest("requires the static launcher's TMA descriptor cache")
         make_arg, tensor_descriptor = static_triton_launcher._tma_arg_helpers()
         meta = {
             "swizzle": 3,
@@ -3739,7 +3739,8 @@ class TritonHostSideTMATestCUDA(BlockDescriptorTestBase):
             return make_arg(desc, metadata)
 
         def tensormap_bytes(tensormap):
-            offset = static_triton_launcher._tensormap_offset(type(tensormap))
+            # triton's PyCUtensorMap stores the 128-byte map as its last field.
+            offset = type(tensormap).__basicsize__ - 128
             return ctypes.string_at(id(tensormap) + offset, 128)
 
         entries = static_triton_launcher._HOST_TMA_CACHE_ENTRIES
@@ -3802,8 +3803,8 @@ class TritonHostSideTMATestCUDA(BlockDescriptorTestBase):
         # own buffers.
         from torch._inductor.runtime import static_triton_launcher
 
-        if static_triton_launcher._tensormap_replace_address_fn() is None:
-            self.skipTest("requires cuTensorMapReplaceAddress")
+        if static_triton_launcher._native_tma_cache() is None:
+            self.skipTest("requires the static launcher's TMA descriptor cache")
         make_arg, tensor_descriptor = static_triton_launcher._tma_arg_helpers()
         encoded = []
 
