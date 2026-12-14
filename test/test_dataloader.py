@@ -3003,6 +3003,14 @@ class TestSamplerDevice(TestCase):
         self.assertNotIn(1, draws)
         self.assertEqual(draws, draw())
 
+    def test_weighted_random_sampler_default_device(self, device):
+        from torch.utils.data import WeightedRandomSampler
+
+        with torch.device(device):
+            draws = list(WeightedRandomSampler([1, 0, 3, 4], 16))
+        self.assertEqual(len(draws), 16)
+        self.assertNotIn(1, draws)
+
 
 class TestDataLoaderDevice(TestCase):
     hw_classification = HardwareClassification.ACCELERATOR
