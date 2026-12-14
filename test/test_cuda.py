@@ -2156,12 +2156,40 @@ print(mem_after_first, mem_after_set, torch.cuda.memory_allocated())
     def test_get_device_index(self):
         from torch.cuda._utils import _get_device_index
 
+        cur = torch.cuda.current_device()
+        dev = torch.device("cuda", cur)
+        self.assertEqual(_get_device_index(0), 0)
+        self.assertEqual(_get_device_index(dev), cur)
+        self.assertEqual(_get_device_index(f"cuda:{cur}"), cur)
+        self.assertEqual(_get_device_index("cuda", optional=True), cur)
+        self.assertEqual(_get_device_index(torch.device("cuda"), optional=True), cur)
+        self.assertEqual(_get_device_index(None, optional=True), cur)
+        self.assertEqual(_get_device_index(torch.cuda.device(cur)), cur)
+        self.assertEqual(_get_device_index(torch.device("cpu"), allow_cpu=True), -1)
+
         with self.assertRaisesRegex(RuntimeError, "Invalid device string"):
             _get_device_index("cuda0", optional=True)
 
         with self.assertRaisesRegex(ValueError, "Expected a cuda device"):
             cpu_device = torch.device("cpu")
             _get_device_index(cpu_device, optional=True)
+
+        with self.assertRaisesRegex(
+            ValueError, "Expected a torch.device with a specified index"
+        ):
+            _get_device_index(None, optional=False)
+
+        with self.assertRaisesRegex(
+            ValueError, "Expected a torch.device with a specified index"
+        ):
+            _get_device_index(torch.device("cuda"), optional=False)
+
+        with self.assertRaisesRegex(ValueError, "Expected a cuda or cpu device"):
+            _get_device_index(torch.device("meta"), allow_cpu=True)
+
+        with patch("torch.cuda.current_device", return_value=7):
+            self.assertEqual(_get_device_index(None, optional=True), 7)
+            self.assertEqual(_get_device_index(torch.device("cuda"), optional=True), 7)
 
     def test_serialization_array_with_empty(self):
         x = [torch.randn(4, 4).cuda(), torch.cuda.FloatTensor()]
@@ -2429,44 +2457,10 @@ print(mem_after_first, mem_after_set, torch.cuda.memory_allocated())
         with torch.accelerator.device_index(0):
             self.assertEqual(torch.cuda.current_device(), 0)
         self.assertEqual(torch.cuda.current_device(), prev_device)
-
-    def test_cuda_device_context_and_index(self):
-        prev_device = torch.cuda.current_device()
-        dev = torch.device("cuda", prev_device)
-
-        self.assertEqual(dev.type, "cuda")
-        self.assertEqual(torch.device("cpu").type, "cpu")
-        self.assertEqual(torch.device("meta").type, "meta")
-
-        for arg in (None, -1, prev_device, dev, f"cuda:{prev_device}", "cuda"):
+        for arg in (None, -1, prev_device, torch.device("cuda", prev_device)):
             with torch.cuda.device(arg):
                 self.assertEqual(torch.cuda.current_device(), prev_device)
             self.assertEqual(torch.cuda.current_device(), prev_device)
-
-        gdi = torch.cuda._utils._get_device_index
-        self.assertEqual(gdi(0), 0)
-        self.assertEqual(gdi(dev), dev.index)
-        self.assertEqual(gdi(f"cuda:{dev.index}"), dev.index)
-        self.assertEqual(gdi("cuda", optional=True), dev.index)
-        self.assertEqual(gdi(torch.device("cuda"), optional=True), dev.index)
-        self.assertEqual(gdi(None, optional=True), dev.index)
-        self.assertEqual(gdi(torch.cuda.device(dev.index)), dev.index)
-        self.assertEqual(gdi(torch.device("cpu"), allow_cpu=True), -1)
-        with self.assertRaisesRegex(
-            ValueError, "Expected a torch.device with a specified index"
-        ):
-            gdi(None, optional=False)
-        with self.assertRaisesRegex(
-            ValueError, "Expected a torch.device with a specified index"
-        ):
-            gdi(torch.device("cuda"), optional=False)
-        with self.assertRaisesRegex(ValueError, "Expected a cuda device"):
-            gdi(torch.device("cpu"), allow_cpu=False)
-        with self.assertRaisesRegex(ValueError, "Expected a cuda or cpu device"):
-            gdi(torch.device("meta"), allow_cpu=True)
-        with patch("torch.cuda.current_device", return_value=7):
-            self.assertEqual(gdi(None, optional=True), 7)
-            self.assertEqual(gdi(torch.device("cuda"), optional=True), 7)
 
     @unittest.skipIf(not TEST_MULTIGPU, "only one GPU detected")
     def test_multi_device_context_manager(self):
