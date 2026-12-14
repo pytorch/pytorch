@@ -110,48 +110,63 @@ jobs:
         run: |
           "${PYTORCH_ROOT}/.ci/pytorch/binary_populate_env.sh"
       - name: Build PyTorch binary
+        timeout-minutes: 360
         shell: bash
         run: |
           "${PYTORCH_ROOT}/.ci/pytorch/binary_windows_build.sh"
       # One artifact per built Python; names must match what the test and
       # upload matrices below download.
       - uses: actions/upload-artifact@50769540e7f4bd5e21e526ee35c689e35e0d6874 # v4.4.0
+        # Also after a failed build, to keep the wheels it finished.
+        if: ${{ !cancelled() }}
         with:
           name: wheel-py3_11-cpu
           retention-days: 14
           if-no-files-found: error
           path: "${{ env.PYTORCH_FINAL_PACKAGE_DIR }}/wheel-py3_11-cpu"
       - uses: actions/upload-artifact@50769540e7f4bd5e21e526ee35c689e35e0d6874 # v4.4.0
+        # Also after a failed build, to keep the wheels it finished.
+        if: ${{ !cancelled() }}
         with:
           name: wheel-py3_12-cpu
           retention-days: 14
           if-no-files-found: error
           path: "${{ env.PYTORCH_FINAL_PACKAGE_DIR }}/wheel-py3_12-cpu"
       - uses: actions/upload-artifact@50769540e7f4bd5e21e526ee35c689e35e0d6874 # v4.4.0
+        # Also after a failed build, to keep the wheels it finished.
+        if: ${{ !cancelled() }}
         with:
           name: wheel-py3_13-cpu
           retention-days: 14
           if-no-files-found: error
           path: "${{ env.PYTORCH_FINAL_PACKAGE_DIR }}/wheel-py3_13-cpu"
       - uses: actions/upload-artifact@50769540e7f4bd5e21e526ee35c689e35e0d6874 # v4.4.0
+        # Also after a failed build, to keep the wheels it finished.
+        if: ${{ !cancelled() }}
         with:
           name: wheel-py3_14-cpu
           retention-days: 14
           if-no-files-found: error
           path: "${{ env.PYTORCH_FINAL_PACKAGE_DIR }}/wheel-py3_14-cpu"
       - uses: actions/upload-artifact@50769540e7f4bd5e21e526ee35c689e35e0d6874 # v4.4.0
+        # Also after a failed build, to keep the wheels it finished.
+        if: ${{ !cancelled() }}
         with:
           name: wheel-py3_14t-cpu
           retention-days: 14
           if-no-files-found: error
           path: "${{ env.PYTORCH_FINAL_PACKAGE_DIR }}/wheel-py3_14t-cpu"
       - uses: actions/upload-artifact@50769540e7f4bd5e21e526ee35c689e35e0d6874 # v4.4.0
+        # Also after a failed build, to keep the wheels it finished.
+        if: ${{ !cancelled() }}
         with:
           name: wheel-py3_15-cpu
           retention-days: 14
           if-no-files-found: error
           path: "${{ env.PYTORCH_FINAL_PACKAGE_DIR }}/wheel-py3_15-cpu"
       - uses: actions/upload-artifact@50769540e7f4bd5e21e526ee35c689e35e0d6874 # v4.4.0
+        # Also after a failed build, to keep the wheels it finished.
+        if: ${{ !cancelled() }}
         with:
           name: wheel-py3_15t-cpu
           retention-days: 14
