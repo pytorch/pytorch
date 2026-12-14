@@ -6332,6 +6332,27 @@ class TestNestedTensorSubclass(NestedTensorTestCase):
                         t.transpose(0, ragged_idx - 1), tensor_list[i]
                     )  # transpose back each element of result
 
+    @parametrize("with_holes", [False, True])
+    def test_slice_transposed_jagged_qkv(self, device, with_holes):
+        values = torch.randn(7, 2, 6, device=device, requires_grad=True)
+        offsets = torch.tensor([0, 3, 7], device=device)
+        lengths = torch.tensor([2, 3], device=device) if with_holes else None
+        nt = torch.nested.nested_tensor_from_jagged(
+            values, offsets, lengths=lengths
+        ).transpose(1, 2)
+        packed = values.transpose(0, 1)
+        self.assertEqual(nt[..., 1::2].values(), packed[..., 1::2])
+        qkv = (nt[..., :2], nt[..., 2:4], nt[..., -2:])
+        for part, expected in zip(qkv, packed.split(2, dim=-1)):
+            self.assertEqual(part.offsets(), offsets)
+            self.assertEqual(part.lengths(), lengths)
+            self.assertEqual(part.values(), expected)
+            grad = torch.randn_like(expected)
+            self.assertEqual(
+                torch.autograd.grad(part.values(), values, grad, retain_graph=True)[0],
+                torch.autograd.grad(expected, values, grad, retain_graph=True)[0],
+            )
+
     def test_slice_transposed_jagged_gradcheck(self, device):
         values = torch.randn(
             5, 2, 4, device=device, dtype=torch.float64, requires_grad=True

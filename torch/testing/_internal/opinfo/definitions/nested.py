@@ -1119,6 +1119,19 @@ def sample_inputs_narrow(op_info, device, dtype, requires_grad, **kwargs):
                 yield _update_sample(sample_input, {"start": start, "length": length})
 
 
+def sample_inputs_slice(op_info, device, dtype, requires_grad, **kwargs):
+    for sample in sample_inputs_unary_dimwise(
+        op_info, device, dtype, requires_grad, **kwargs
+    ):
+        yield _update_sample(sample, {"start": 1, "end": None, "step": 2})
+        dim = sample.kwargs["dim"]
+        if dim in (0, sample.input._ragged_idx):
+            continue
+        size = sample.input.size(dim)
+        for start, end in [(0, size // 2), (1, size - 1), (-2, None), (0, -1)]:
+            yield _update_sample(sample, {"start": start, "end": end, "step": 1})
+
+
 def sample_inputs_nn_functional_embedding(
     op_info, device, dtype, requires_grad, **kwargs
 ):
@@ -1537,9 +1550,7 @@ njt_sample_inputs = {
     "max.reduction_with_dim": sample_inputs_njt_reduction,
     "min.reduction_with_dim": sample_inputs_njt_reduction,
     "select": sample_inputs_select,
-    "slice": partial(
-        sample_inputs_unary_dimwise, op_kwargs={"start": 1, "end": None, "step": 2}
-    ),
+    "slice": sample_inputs_slice,
     "split": sample_inputs_split,
     "split_with_sizes": sample_inputs_split_with_sizes,
     "squeeze": sample_inputs_squeeze,
