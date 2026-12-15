@@ -2829,6 +2829,67 @@ class GraphModule(torch.nn.Module):
         self.assertEqual(outs[2].target, torch.ops.aten.clone.default)  # transitive
         self.assertEqual(outs[2].args, (view,))
 
+    def test_scan_clone_forward_output_saved_for_backward(self):
+        # Focused test for ScanAutogradImpl._optimize_forward_intermediates.
+        # tanh saves its output for backward, so the same node can be both a
+        # forward output and a saved intermediate.  A view of the output can
+        # be saved instead.  The pass must clone both so they do not alias,
+        # and must leave a computed intermediate alone.
+        from torch._higher_order_ops.scan import (
+            ScanAutogradImpl,
+            ScanForwardIntermediatesHandlingPolicy,
+        )
+
+        graph = torch.fx.Graph()
+        ph_init = graph.placeholder("init")
+        ph_init.meta["val"] = torch.empty(4)
+        ph_xs = graph.placeholder("xs")
+        ph_xs.meta["val"] = torch.empty(4)
+        tanh = graph.call_function(torch.ops.aten.tanh.default, args=(ph_xs,))
+        tanh.meta["val"] = torch.empty(4)
+        view = graph.call_function(torch.ops.aten.view.default, args=(tanh, [2, 2]))
+        view.meta["val"] = tanh.meta["val"].view(2, 2)
+        # Non-aliasing computed intermediate.
+        other = graph.call_function(torch.ops.aten.mul.Tensor, args=(ph_xs, 2.0))
+        other.meta["val"] = ph_xs.meta["val"] * 2.0
+        # (carry; saved intermediates): the exact output node, a view of it and
+        # an unrelated intermediate.
+        graph.output((tanh, tanh, view, other))
+        fw_gm = torch.fx.GraphModule(torch.nn.Module(), graph)
+
+        init, xs, additional_inputs = (torch.empty(4),), (torch.empty(4),), ()
+        # Stub instance: only fw_gm, n_fw_outputs, fw_spec and the output
+        # policy lists are read by the pass.
+        impl = ScanAutogradImpl.__new__(ScanAutogradImpl)
+        impl.hop_partitioned_graph = type(
+            "_S", (), {"fw_gm": fw_gm, "n_fw_outputs": 1}
+        )()
+        impl.init = init
+        impl.xs = xs
+        impl.additional_inputs = additional_inputs
+        impl.fw_spec = pytree.tree_flatten((init, xs, additional_inputs))[1]
+        impl.forward_intermediates_handling_policies = []
+        impl.saved_fw_xs = []
+        impl.saved_fw_additional_inputs = []
+
+        impl._optimize_forward_intermediates()
+
+        self.assertEqual(
+            impl.forward_intermediates_handling_policies,
+            [
+                ScanForwardIntermediatesHandlingPolicy.CLONE,
+                ScanForwardIntermediatesHandlingPolicy.CLONE,
+                ScanForwardIntermediatesHandlingPolicy.KEEP,
+            ],
+        )
+        outs = next(iter(fw_gm.graph.find_nodes(op="output"))).args[0]
+        self.assertIs(outs[0], tanh)
+        self.assertEqual(outs[1].target, torch.ops.aten.clone.default)
+        self.assertEqual(outs[1].args, (tanh,))
+        self.assertEqual(outs[2].target, torch.ops.aten.clone.default)
+        self.assertEqual(outs[2].args, (view,))
+        self.assertIs(outs[3], other)
+
     @skipIfTorchDynamo("not a dynamo test")
     @parametrize("layers", [1, 2, 3])
     @torch._dynamo.config.patch(capture_scalar_outputs=True)
@@ -5361,6 +5422,71 @@ class GraphModule(torch.nn.Module):
             "Combine_fn received wrong number of arguments.*",
         ):
             associative_scan(fct_wrong_pytree, inp, 0, combine_mode="generic")
+
+    @parametrize("combine_mode", ["pointwise", "generic"])
+    def test_associative_scan_mismatched_scan_dim(self, combine_mode):
+        def combine_fn(a, b):
+            return (a[0] + b[0], a[1] + b[1])
+
+        x = torch.randn(4, 2)
+        y = torch.randn(3, 2)
+        for xs in ((x, y), (y, x)):
+            with self.assertRaisesRegex(
+                ValueError, "All xs leaves must have the same scan dimension size"
+            ):
+                associative_scan(combine_fn, xs, dim=0, combine_mode=combine_mode)
+
+    @parametrize("combine_mode", ["pointwise", "generic"])
+    def test_associative_scan_negative_dim_mixed_rank(self, combine_mode):
+        def combine_fn(a, b):
+            return (a[0] + b[0], a[1] + b[1])
+
+        x = torch.randn(4)
+        y = torch.randn(4, 2)
+        with self.assertRaisesRegex(
+            ValueError, "All xs leaves must have the same number of dimensions"
+        ):
+            associative_scan(combine_fn, (x, y), dim=-1, combine_mode=combine_mode)
+
+        # Both leaves have size 4 along their own last axis, so the rank rule is
+        # what rejects this, not the scan dimension size.
+        y = torch.randn(3, 4)
+        with self.assertRaisesRegex(
+            ValueError, "All xs leaves must have the same number of dimensions"
+        ):
+            associative_scan(combine_fn, (x, y), dim=-1, combine_mode=combine_mode)
+
+        z = torch.arange(8.0).reshape(2, 4)
+        w = torch.arange(12.0).reshape(3, 4)
+        out = associative_scan(combine_fn, (z, w), dim=-1, combine_mode=combine_mode)
+        self.assertEqual(out, (torch.cumsum(z, -1), torch.cumsum(w, -1)))
+
+    @parametrize("combine_mode", ["pointwise", "generic"])
+    def test_associative_scan_mixed_rank_non_negative_dim(self, combine_mode):
+        def combine_fn(a, b):
+            return (a[0] + b[0], a[1] + b[1])
+
+        x = torch.arange(4.0)
+        y = torch.arange(8.0).reshape(4, 2)
+        out = associative_scan(combine_fn, (x, y), dim=0, combine_mode=combine_mode)
+        self.assertEqual(out[0], torch.cumsum(x, 0))
+        self.assertEqual(out[1], torch.cumsum(y, 0))
+
+    @parametrize("combine_mode", ["pointwise", "generic"])
+    def test_associative_scan_differing_non_scan_dims(self, combine_mode):
+        def combine_fn(a, b):
+            return (a[0] + b[0], a[1] + b[1])
+
+        x = torch.arange(8.0).reshape(4, 2)
+        y = torch.arange(12.0).reshape(4, 3)
+        out = associative_scan(combine_fn, (x, y), dim=0, combine_mode=combine_mode)
+        self.assertEqual(out[0], torch.cumsum(x, 0))
+        self.assertEqual(out[1], torch.cumsum(y, 0))
+
+    @parametrize("xs", [(), [], {}])
+    def test_associative_scan_empty_xs(self, xs):
+        with self.assertRaisesRegex(ValueError, "Expected at least 1 xs leaf"):
+            associative_scan(lambda a, b: a + b, xs, dim=0)
 
     @skipIfTorchDynamo("not a dynamo test")
     def test_associative_scan_in_vmap_unbatched_xs_error(self):
@@ -12254,31 +12380,36 @@ class GraphModule(torch.nn.Module):
                 """\
 class GraphModule(torch.nn.Module):
     def forward(self, primals_1: "f32[3, 3]", primals_2: "f32[3, 3]", primals_3: "f32[3]"):
+        zeros: "b8[]" = torch.ops.aten.zeros.default([], dtype = torch.bool, device = device(type='cpu'), pin_memory = False)
         while_loop_cond_graph_0 = self.while_loop_cond_graph_0
         while_loop_body_graph_0 = self.while_loop_body_graph_0
-        while_loop_stack_output = torch.ops.higher_order.while_loop_stack_output(while_loop_cond_graph_0, while_loop_body_graph_0, (primals_1,), (primals_3, primals_2));  while_loop_cond_graph_0 = while_loop_body_graph_0 = None
-        getitem: "f32[u2, 3, 3]" = while_loop_stack_output[0];  while_loop_stack_output = None
-        select: "f32[3, 3]" = torch.ops.aten.select.int(getitem, 0, -1)
+        while_loop_stack_output = torch.ops.higher_order.while_loop_stack_output(while_loop_cond_graph_0, while_loop_body_graph_0, (zeros, primals_1), (primals_3, primals_2));  while_loop_cond_graph_0 = while_loop_body_graph_0 = zeros = None
+        getitem: "b8[u2]" = while_loop_stack_output[0]
+        getitem_1: "f32[u2, 3, 3]" = while_loop_stack_output[1];  while_loop_stack_output = None
+        select: "b8[]" = torch.ops.aten.select.int(getitem, 0, -1);  getitem = None
+        select_1: "f32[3, 3]" = torch.ops.aten.select.int(getitem_1, 0, -1)
 
         unsqueeze: "f32[1, 3, 3]" = torch.ops.aten.unsqueeze.default(primals_1, 0);  primals_1 = None
-        slice_1: "f32[u2 - 1, 3, 3]" = torch.ops.aten.slice.Tensor(getitem, 0, 0, -1);  getitem = None
+        slice_1: "f32[u2 - 1, 3, 3]" = torch.ops.aten.slice.Tensor(getitem_1, 0, 0, -1);  getitem_1 = None
         cat: "f32[u2, 3, 3]" = torch.ops.aten.cat.default([unsqueeze, slice_1]);  unsqueeze = slice_1 = None
-        return (select, primals_2, primals_3, cat)
+        return (select_1, primals_2, primals_3, select, cat)
 
     class while_loop_cond_graph_0(torch.nn.Module):
-        def forward(self, arg0_1: "f32[3, 3]", arg1_1: "f32[3]", arg2_1: "f32[3, 3]"):
-            sum_1: "f32[]" = torch.ops.aten.sum.default(arg0_1);  arg0_1 = None
+        def forward(self, arg0_1: "b8[]", arg1_1: "f32[3, 3]", arg2_1: "f32[3]", arg3_1: "f32[3, 3]"):
+            sum_1: "f32[]" = torch.ops.aten.sum.default(arg1_1);  arg1_1 = None
             lt: "b8[]" = torch.ops.aten.lt.Scalar(sum_1, 2);  sum_1 = None
             return lt
 
     class while_loop_body_graph_0(torch.nn.Module):
-        def forward(self, arg0_1: "f32[3, 3]", arg1_1: "f32[3]", arg2_1: "f32[3, 3]"):
-            mul: "f32[3, 3]" = torch.ops.aten.mul.Tensor(arg0_1, arg0_1)
+        def forward(self, arg0_1: "b8[]", arg1_1: "f32[3, 3]", arg2_1: "f32[3]", arg3_1: "f32[3, 3]"):
+            ones_like: "b8[]" = torch.ops.aten.ones_like.default(arg0_1, pin_memory = False);  arg0_1 = None
+
+            mul: "f32[3, 3]" = torch.ops.aten.mul.Tensor(arg1_1, arg1_1)
             add: "f32[3, 3]" = torch.ops.aten.add.Tensor(mul, 1);  mul = None
-            t: "f32[3, 3]" = torch.ops.aten.t.default(arg2_1);  arg2_1 = None
-            addmm: "f32[3, 3]" = torch.ops.aten.addmm.default(arg1_1, arg0_1, t);  arg1_1 = arg0_1 = t = None
+            t: "f32[3, 3]" = torch.ops.aten.t.default(arg3_1);  arg3_1 = None
+            addmm: "f32[3, 3]" = torch.ops.aten.addmm.default(arg2_1, arg1_1, t);  arg2_1 = arg1_1 = t = None
             add_1: "f32[3, 3]" = torch.ops.aten.add.Tensor(add, addmm);  add = addmm = None
-            return (add_1,)
+            return (ones_like, add_1)
 """,
             )
 
@@ -12286,28 +12417,29 @@ class GraphModule(torch.nn.Module):
                 normalize_gm(backend.bw_graphs[0].print_readable(print_output=False)),
                 """\
 class GraphModule(torch.nn.Module):
-    def forward(self, primals_2: "f32[3, 3]", primals_3: "f32[3]", cat: "f32[u2, 3, 3]", tangents_1: "f32[3, 3]"):
+    def forward(self, primals_2: "f32[3, 3]", primals_3: "f32[3]", select: "b8[]", cat: "f32[u2, 3, 3]", tangents_1: "f32[3, 3]"):
         clone: "f32[3, 3]" = torch.ops.aten.clone.default(tangents_1, memory_format = torch.contiguous_format);  tangents_1 = None
         zeros_like: "f32[3]" = torch.ops.aten.zeros_like.default(primals_3, pin_memory = False)
         zeros_like_1: "f32[3, 3]" = torch.ops.aten.zeros_like.default(primals_2, pin_memory = False)
         while_loop_cond_graph_1 = self.while_loop_cond_graph_1
         while_loop_body_graph_1 = self.while_loop_body_graph_1
-        zeros: "i64[]" = torch.ops.aten.zeros.default([], dtype = torch.int64, device = device(type='cpu'), pin_memory = False)
-        while_loop = torch.ops.higher_order.while_loop(while_loop_cond_graph_1, while_loop_body_graph_1, (zeros, clone, zeros_like, zeros_like_1), (cat, primals_3, primals_2));  while_loop_cond_graph_1 = while_loop_body_graph_1 = zeros = clone = zeros_like = zeros_like_1 = cat = primals_3 = primals_2 = None
-        getitem_2: "f32[3, 3]" = while_loop[1]
-        getitem_3: "f32[3]" = while_loop[2]
-        getitem_4: "f32[3, 3]" = while_loop[3];  while_loop = None
-        return (getitem_2, getitem_4, getitem_3)
+        zeros_1: "i64[]" = torch.ops.aten.zeros.default([], dtype = torch.int64, device = device(type='cpu'), pin_memory = False)
+        while_loop = torch.ops.higher_order.while_loop(while_loop_cond_graph_1, while_loop_body_graph_1, (zeros_1, clone, zeros_like, zeros_like_1), (cat, primals_3, primals_2, select));  while_loop_cond_graph_1 = while_loop_body_graph_1 = zeros_1 = clone = zeros_like = zeros_like_1 = cat = primals_3 = primals_2 = select = None
+        getitem_3: "f32[3, 3]" = while_loop[1]
+        getitem_4: "f32[3]" = while_loop[2]
+        getitem_5: "f32[3, 3]" = while_loop[3];  while_loop = None
+        return (getitem_3, getitem_5, getitem_4)
 
     class while_loop_cond_graph_1(torch.nn.Module):
-        def forward(self, arg0_1: "i64[]", arg1_1: "f32[3, 3]", arg2_1: "f32[3]", arg3_1: "f32[3, 3]", arg4_1: "f32[u2, 3, 3]", arg5_1: "f32[3]", arg6_1: "f32[3, 3]"):
+        def forward(self, arg0_1: "i64[]", arg1_1: "f32[3, 3]", arg2_1: "f32[3]", arg3_1: "f32[3, 3]", arg4_1: "f32[u2, 3, 3]", arg5_1: "f32[3]", arg6_1: "f32[3, 3]", arg7_1: "b8[]"):
             sym_size_int_1: "Sym(u2)" = torch.ops.aten.sym_size.int(arg4_1, 0);  arg4_1 = None
 
             lt: "b8[]" = torch.ops.aten.lt.Scalar(arg0_1, sym_size_int_1);  arg0_1 = sym_size_int_1 = None
-            return lt
+            bitwise_and: "b8[]" = torch.ops.aten.bitwise_and.Tensor(lt, arg7_1);  lt = arg7_1 = None
+            return bitwise_and
 
     class while_loop_body_graph_1(torch.nn.Module):
-        def forward(self, arg0_1: "i64[]", arg1_1: "f32[3, 3]", arg2_1: "f32[3]", arg3_1: "f32[3, 3]", arg4_1: "f32[u2, 3, 3]", arg5_1: "f32[3]", arg6_1: "f32[3, 3]"):
+        def forward(self, arg0_1: "i64[]", arg1_1: "f32[3, 3]", arg2_1: "f32[3]", arg3_1: "f32[3, 3]", arg4_1: "f32[u2, 3, 3]", arg5_1: "f32[3]", arg6_1: "f32[3, 3]", arg7_1: "b8[]"):
             sym_size_int_1: "Sym(u2)" = torch.ops.aten.sym_size.int(arg4_1, 0)
 
             rsub: "i64[]" = torch.ops.aten.rsub.Scalar(arg0_1, sym_size_int_1);  sym_size_int_1 = None
@@ -12843,6 +12975,34 @@ class TestControlFlowTracedDevice(TestCase):
     def setUp(self):
         torch._dynamo.reset()
         super().setUp()
+
+    @parametrize("backend", [None, "aot_eager", "inductor"])
+    def test_while_loop_autograd_iteration_count(self, device, backend):
+        def fn(x, weight, steps):
+            def cond_fn(i, value):
+                return i < steps
+
+            def body_fn(i, value):
+                return i + 1, value * weight
+
+            return torch.while_loop(cond_fn, body_fn, (torch.zeros_like(steps), x))[1]
+
+        run = (
+            fn
+            if backend is None
+            else torch.compile(fn, backend=backend, fullgraph=True)
+        )
+        for steps in range(3):
+            with self.subTest(steps=steps):
+                x = torch.ones(3, device=device, requires_grad=True)
+                weight = torch.tensor(2.0, device=device, requires_grad=True)
+                actual = run(x, weight, torch.tensor(steps, device=device))
+                expected = x * weight.pow(steps)
+                self.assertEqual(actual, expected)
+                self.assertEqual(
+                    torch.autograd.grad(actual.sum(), (x, weight)),
+                    torch.autograd.grad(expected.sum(), (x, weight)),
+                )
 
     @skipIfTorchDynamo("Graph is not captured by backend if test with dynamo")
     def test_cond_input_mutation(self, device):
