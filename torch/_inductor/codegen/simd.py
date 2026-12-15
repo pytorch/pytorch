@@ -113,30 +113,39 @@ _MAX_INLINE_PRECOMPUTABLE_SIZE_EXPR_OPS = 64
 # replaces them with its own index dtype (SIMDKernel.render_index_dtype):
 # _INDEX_DTYPE with tl.int32 or tl.int64, and _INDEX_DTYPE_CAST with nothing or
 # .to(tl.int64), the cast an int32 kernel leaves out.
-_INDEX_DTYPE = "INDUCTOR_INDEX_DTYPE"
+_INDEX_DTYPE = "INDUCTOR_INDEX_DTYPE_NAME"
 _INDEX_DTYPE_CAST = "INDUCTOR_INDEX_DTYPE_CAST"
 
 # Note [Shared body for the int64 version]
 # With config.dual_index_dtype_shared_body, the int64 version of a dual kernel reuses
 # the body generated for the int32 version instead of generating its own from the
-# nodes. The body is generated with placeholders where it writes the index dtype
-# (SIMDKernel.index_dtype and index_dtype_cast, TritonKernelOverrides.index_expr), and
-# each version's source replaces them with its own (SIMDKernel.render_index_dtype).
+# nodes. Code that writes the index dtype into the body (SIMDKernel.index_dtype and
+# index_dtype_cast, TritonKernelOverrides.index_expr) writes a placeholder, and each
+# version's source replaces it with its own dtype (SIMDKernel.render_index_dtype).
 #
-# Generating the body also records a dtype for each value (CSEVariable.dtype), for the
-# int32 version only. A value computed from the index arithmetic
-# (CSEVariable.index_dtype_derived: an index_expr result, and what the ops in
-# _INDEX_DTYPE_AGNOSTIC_OPS compute from one) is int64 in the int64 version although
-# its recorded dtype is int32. The body is shared only if nothing it writes depends on
-# that, which is checked while it is generated; otherwise the int64 version builds its
-# own body (separate_int64_body_reason, logged):
-# - an op on such a value must be in _INDEX_DTYPE_AGNOSTIC_OPS, whose code is the same
-#   for an int32 or an int64 input (CSEProxy._index_dtype_derived_inputs);
-# - the index dtype may only be read to be written, through the placeholders; any other
-#   read is a decision made for the int32 version (get_index_dtype_as_torch_dtype).
+# The body is generated once, as the int32 version, so a value computed from the index
+# arithmetic is recorded as int32 (CSEVariable.dtype) although it is int64 in the int64
+# version. Such a value is flagged (CSEVariable.index_dtype_derived): an index_expr
+# result, e.g. `tmp0 = (x1)`. An op never receives the raw index variables (x0, x1,
+# ...): when the graph uses an index as a number, Inductor first copies it into such a
+# temporary, and the op gets that. The flag carries over to the int32 result of an op
+# in _INDEX_DTYPE_AGNOSTIC_OPS on a flagged value; a comparison's result is a bool,
+# the same in both versions, so it is not flagged.
+#
+# The body is shared only if nothing it writes depends on a flagged value's recorded
+# dtype or on the index dtype itself. While it is generated, each of these makes the
+# int64 version build its own body (separate_int64_body_reason, logged and counted):
+# - a flagged value goes into an op outside _INDEX_DTYPE_AGNOSTIC_OPS, whose code may
+#   depend on its width (CSEProxy._index_dtype_derived_inputs);
+# - code asks for the actual index dtype (get_index_dtype_as_torch_dtype), e.g. to
+#   choose block pointers: it gets int32 and decides for the int32 version only;
+# - an index is used both as an index and as an explicit int32 value
+#   (TritonKernelOverrides.index_expr): the flag-off kernel writes them as one
+#   variable, a shared body as two. The int32 version is then generated again,
+#   without placeholders, so that it stays the flag-off kernel.
 # Every other value's dtype comes from loads, constants, explicit casts and ops on such
-# values, so it is the same in both versions. A case these checks do not cover costs
-# the compile time of a second body, not a wrong kernel.
+# values, so it is the same in both versions. A case these checks miss costs the
+# compile time of a second body, never a wrong kernel.
 
 
 if TYPE_CHECKING:
@@ -678,6 +687,11 @@ class SIMDKernel(Kernel[CSEVariableType], Generic[CSEVariableType]):
         # body depend on the index dtype beyond what the placeholders write; see Note
         # [Shared body for the int64 version].
         self.index_dtype_separate_body_reason: str | None = None
+        # The index expressions index_expr wrote with the placeholder, and those it
+        # wrote with an explicit int32 cast (for value_expr), in a shared body; see
+        # TritonKernelOverrides.index_expr.
+        self.placeholder_index_strs = OrderedSet[str]()
+        self.int32_index_strs = OrderedSet[str]()
         self.features = features
         self.mutations = features.get_mutations()
         self.body = IndentedBuffer()
@@ -886,10 +900,13 @@ class SIMDKernel(Kernel[CSEVariableType], Generic[CSEVariableType]):
         index_dtype: torch.dtype,
         optimization_hint_overrides: dict[sympy.Symbol, int] | None,
     ) -> Self:
-        """A copy of this kernel, whose body is generated, as the version with another
-        index dtype and other hints (config.dual_index_dtype_shared_body). The copy
-        shares the body's lines, and has its own buffers, CSE state and buffer sets,
-        so that generating either kernel's source leaves the other's unchanged."""
+        """Return the int64 version of this int32 kernel, whose body has been
+        generated (config.dual_index_dtype_shared_body): a copy that uses
+        index_dtype and optimization_hint_overrides, and has its own buffers, CSE
+        caches, args and buffer sets, so that generating either kernel's source
+        leaves the other's unchanged. It shares this kernel's range trees: the int32
+        kernel's codegen_body clears their caches (cache_clear), and nothing reads
+        them again after the body is generated."""
         if not self.index_dtype_placeholder:
             raise AssertionError(
                 "the body must be generated with index_dtype_placeholder"
@@ -910,7 +927,12 @@ class SIMDKernel(Kernel[CSEVariableType], Generic[CSEVariableType]):
         clone.cse.store_cache = dict(self.cse.store_cache)
         clone.cse.reduction_cache = dict(self.cse.reduction_cache)
         clone.cse.varname_map = dict(self.cse.varname_map)
-        clone.cse.iter_buffer_ids = copy.copy(self.cse.iter_buffer_ids)
+        # Each kernel numbers the CSE variables its source adds from where the body
+        # stopped, with its own counter, so that the int32 kernel's names do not
+        # depend on whether the int64 version's source is generated first.
+        next_id = next(self.cse.iter_buffer_ids)
+        self.cse.iter_buffer_ids = itertools.count(next_id)
+        clone.cse.iter_buffer_ids = itertools.count(next_id)
         clone.args = copy.copy(self.args)
         for name, value in vars(self.args).items():
             if isinstance(value, (dict, list)):
@@ -5340,6 +5362,13 @@ class SIMDScheduling(BaseScheduling):
                 log.debug(
                     "dual_index_dtype_kernels: separate int64 body: %s", separate_reason
                 )
+                # The int32 body, generated with placeholders, need not be the
+                # flag-off kernel's (e.g. two CSE variables where it has one), so it is
+                # generated again without them. A discarded build is not a generated
+                # kernel.
+                # pyrefly: ignore [bad-assignment]
+                metrics.generated_kernel_count -= len(leaf_kernels(int32_kernel))
+                int32_kernel = build(torch.int32)
             if isinstance(int32_kernel, SIMDKernel) and separate_reason is None:
                 int64_kernel = int32_kernel.clone_with_index_dtype(
                     torch.int64, int64_hints
