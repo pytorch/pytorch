@@ -21,6 +21,7 @@ import weakref
 from typing import Any, cast, TYPE_CHECKING
 
 import torch
+import torch._inductor.graph_tree_backend as tree_backend
 from torch._inductor import config, cudagraph_trees
 
 
@@ -329,7 +330,9 @@ class PoolBorrower:
         phantoms.clear()
         phantoms.update(ckpt)
         self.sync = None
-        torch._C._cuda_setCheckpointPoolState(device_index, state, [], [])
+        tree_backend.get_allocator_interface().set_checkpoint_pool_state(
+            device_index, state, [], []
+        )
         self.sync = _PoolSync(weakref.ref(node), self.replay_epoch, set(ckpt))  # noqa: set_linter
         return self.sync
 
