@@ -101,6 +101,11 @@ class CoordescTuner:
 
     def get_config_max(self, prefix: str) -> int:
         max_block = get_max_block(prefix, TRITON_MAX_BLOCK)
+        if (
+            prefix == "x"
+            and (max_xblock := self.inductor_meta.get("max_xblock")) is not None
+        ):
+            max_block = min(max_block, max_xblock)
         size_hint = self.size_hints.get(prefix) if self.size_hints is not None else None
         return min(max_block, size_hint) if size_hint is not None else max_block
 
