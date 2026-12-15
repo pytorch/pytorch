@@ -2413,6 +2413,7 @@ class TestSDPAFailureModes(NNTestCase):
 
     @onlyAccelerator
     @unittest.skipIf(not PLATFORM_SUPPORTS_MEM_EFF_ATTENTION, "Does not support Efficient Attention")
+    # XPU: no fused EFFICIENT_ATTENTION kernel (math fallback): https://github.com/intel/torch-xpu-ops/issues/6282
     def test_mem_eff_attention_fail_with_batch_size_geq_65536(self, device):
         batch_size = 2**16
         query = torch.rand([batch_size, 2, 2, 8], device=device, dtype=torch.float16, requires_grad=True)
@@ -5525,6 +5526,7 @@ with sdpa_kernel([SDPBackend.CUDNN_ATTENTION]):
 
     @unittest.skipIf(not PLATFORM_SUPPORTS_MEM_EFF_ATTENTION, "Fused SDPA was not built for this system")
     @parametrize("mask_factory", ["ones", "new_ones"])
+    # XPU: no fused EFFICIENT_ATTENTION kernel (math fallback): https://github.com/intel/torch-xpu-ops/issues/6282
     def test_mem_efficient_attention_vmap_attn_mask(self, device, mask_factory: str):
         """Exercise vmap masking through the fused memory-efficient SDPA batch rule."""
         batch, vmap_batch, num_heads, seq_len, embed_dim = 2, 8, 2, 4, 64
@@ -5621,6 +5623,7 @@ with sdpa_kernel([SDPBackend.CUDNN_ATTENTION]):
 
     @unittest.skipIf(not PLATFORM_SUPPORTS_MEM_EFF_ATTENTION, "Fused SDPA was not built for this system")
     @parametrize("dtype", [torch.float, torch.float16])
+    # XPU: no fused EFFICIENT_ATTENTION kernel (math fallback): https://github.com/intel/torch-xpu-ops/issues/6282
     def test_mem_eff_attention_non_contiguous_mask(self, device, dtype):
         make_tensor = partial(torch.rand, device=device, dtype=dtype, requires_grad=True)
         batch, num_heads, head_dim = 8, 8, 64
@@ -5708,6 +5711,7 @@ with sdpa_kernel([SDPBackend.CUDNN_ATTENTION]):
     @unittest.skipIf(not PLATFORM_SUPPORTS_MEM_EFF_ATTENTION, "Fused SDPA was not built for this system")
     @unittest.skipIf(not PLATFORM_SUPPORTS_BF16 or TEST_XPU, "bfloat16 requires SM80 or later")
     @parametrize("kv_len,num_heads,is_causal", [(289, 40, False), (400, 16, True)])
+    # XPU: no fused EFFICIENT_ATTENTION kernel (math fallback): https://github.com/intel/torch-xpu-ops/issues/6282
     def test_mem_eff_attention_single_query_tail(self, device, kv_len, num_heads, is_causal):
         # head_dim > 128 gives 32 queries per block, so 289 queries leave a single-query
         # tail block, which iterates over heads instead of queries: 40 heads reach a
