@@ -516,7 +516,9 @@ def _tensor_args_for_dispatch(tensors):
 def _meshgrid(*tensors, indexing: str | None):
     relevant_args = _tensor_args_for_dispatch(tensors)
     if relevant_args is not None:
-        return handle_torch_function(meshgrid, relevant_args, *tensors, indexing=indexing)
+        return handle_torch_function(
+            meshgrid, relevant_args, *tensors, indexing=indexing
+        )
     if len(tensors) == 1 and isinstance(tensors[0], (list, tuple)):
         # the old interface of passing the operands as one list argument
         tensors = tensors[0]  # type: ignore[assignment]

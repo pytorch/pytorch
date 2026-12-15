@@ -2075,6 +2075,7 @@ class TestTorchFunctionRedispatch(TestCase):
         name_fn=lambda op: op.__name__,
     )
     @parametrize("form", ["single", "variadic", "list", "tuple"])
+    @torch.compiler.disable(reason="Dynamo tracing changes the override call log")
     def test_redispatch_with_tensor_sequence(self, op, form):
         def args(x):
             if form == "single":
