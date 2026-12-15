@@ -1,6 +1,7 @@
 #define TORCH_ASSERT_NO_OPERATORS
 #include <ATen/core/TensorBase.h>
 #include <ATen/Dispatch.h>
+#include <ATen/OpMathType.h>
 
 #include <ATen/native/cuda/ScanKernels.h>
 #include <ATen/native/cuda/ScanUtils.cuh>
@@ -12,13 +13,13 @@ void launch_cumsum_cuda_kernel(const TensorBase& result, const TensorBase& self,
       ScalarType::Half, ScalarType::BFloat16,
       self.scalar_type(), "cumsum_cuda",
       [&]() {
-        scalar_t init = 0;
+        using acc_t = at::opmath_type<scalar_t>;
         scan_dim<scalar_t>(
             self,
             result,
             dim,
-            init,
-            std::plus<scalar_t>());
+            acc_t{0},
+            std::plus<acc_t>());
       });
 }
 

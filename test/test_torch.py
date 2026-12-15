@@ -3316,6 +3316,33 @@ class TestTorchDeviceType(TestCase):
         self.assertEqual(out, y, atol=0., rtol=0.)
 
     @onlyCUDA
+    @skipIfTorchInductor("inductor lowers cumsum itself; this tests the ATen kernels")
+    @dtypes(torch.half, torch.bfloat16)
+    @parametrize("shape,dim,deterministic", [
+        ((16,), 0, False),
+        ((200_001,), 0, True),
+        ((8, 16), 1, False),
+        ((3, 200_001), 1, False),
+        ((16, 4), 0, False),
+        ((65_536, 4), 0, False),
+    ])
+    def test_cumsum_reduced_precision_accumulation(self, device, dtype, shape, dim, deterministic):
+        # In the input dtype, adding 1 to either sign of large rounds back to that value.
+        # The final prefix exposes whether the scan kept that 1 across cancellation.
+        large = 4 / torch.finfo(dtype).eps
+        x = torch.zeros(shape, dtype=dtype)
+        rows = x.movedim(dim, -1)
+        rows[..., 0] = large
+        rows[..., 1] = 1
+        rows[..., -1] = -large
+        expected = x.cumsum(dim, dtype=torch.double).to(dtype)
+
+        x = x.to(device)
+        with DeterministicGuard(deterministic):
+            self.assertEqual(x.cumsum(dim), expected, atol=0, rtol=0)
+            self.assertEqual(x.cumsum_(dim), expected, atol=0, rtol=0)
+
+    @onlyCUDA
     @dtypes(*all_types_and_complex_and(torch.half, torch.bfloat16))
     def test_cumsum_cumprod_last_dim(self, device, dtype):
         # On MI350 and MI450 these rows and 1-D lines cover each ROCm row-scan strategy: a group of

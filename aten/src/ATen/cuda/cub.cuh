@@ -319,8 +319,19 @@ struct BlockPrefixCallbackOp
     }
 };
 
-template<int BLOCK_THREADS, int ITEMS_PER_THREAD, typename T>
-__global__ void final_scan_kernel(const T* d_in, T* d_out, T* agg, int64_t nelem, int iters_per_cta) {
+template <typename T, typename aggT, bool nonzero>
+struct TransformFunctor {
+  __device__ aggT operator()(T value) const {
+    if constexpr (!nonzero) {
+      return value;
+    } else {
+      return (value != T(0)) ? 1 : 0;
+    }
+  }
+};
+
+template<int BLOCK_THREADS, int ITEMS_PER_THREAD, typename scalar_t, typename T>
+__global__ void final_scan_kernel(const scalar_t* d_in, scalar_t* d_out, T* agg, int64_t nelem, int iters_per_cta) {
   int64_t offset = BLOCK_THREADS * ITEMS_PER_THREAD * iters_per_cta * (int64_t)blockIdx.x;
   int64_t remaining =  nelem - offset;
   if (remaining <= 0) {
@@ -334,7 +345,7 @@ __global__ void final_scan_kernel(const T* d_in, T* d_out, T* agg, int64_t nelem
 
   // Specialize BlockStore type for our thread block (uses warp-striped loads for coalescing, then transposes in shared
   // memory to a blocked arrangement)
-  using BlockStoreT = ROCM_HIPCUB(at_cuda_detail::cub)::BlockStore<T, BLOCK_THREADS, ITEMS_PER_THREAD, ROCM_HIPCUB(at_cuda_detail::cub)::BLOCK_STORE_WARP_TRANSPOSE>;
+  using BlockStoreT = ROCM_HIPCUB(at_cuda_detail::cub)::BlockStore<scalar_t, BLOCK_THREADS, ITEMS_PER_THREAD, ROCM_HIPCUB(at_cuda_detail::cub)::BLOCK_STORE_WARP_TRANSPOSE>;
 
   // Specialize BlockScan type for our thread block
   using BlockScanT = ROCM_HIPCUB(at_cuda_detail::cub)::BlockScan<T, BLOCK_THREADS, ROCM_HIPCUB(at_cuda_detail::cub)::BLOCK_SCAN_WARP_SCANS>;
@@ -368,14 +379,22 @@ __global__ void final_scan_kernel(const T* d_in, T* d_out, T* agg, int64_t nelem
 
   for (int i=0; i<iters_per_cta; i++){
   // Load items into a blocked arrangement
+    auto input = [&] {
+      if constexpr (std::is_same_v<scalar_t, T>) {
+        return d_in;
+      } else {
+        using Cast = TransformFunctor<scalar_t, T, false>;
+        return ATEN_CUB_TRANSFORM_ITERATOR(T, Cast, const scalar_t*)(d_in, Cast{});
+      }
+    }();
     if (remaining >= BLOCK_THREADS * ITEMS_PER_THREAD) {
-      BlockLoadT(temp_storage.load).Load(d_in, data);
+      BlockLoadT(temp_storage.load).Load(input, data);
     } else {
        #pragma unroll
        for (int j=0; j<ITEMS_PER_THREAD; j++) {
          data[j] = 0;
        }
-       BlockLoadT(temp_storage.load).Load(d_in, data, remaining);
+       BlockLoadT(temp_storage.load).Load(input, data, remaining);
     }
 
     // Barrier for smem reuse
@@ -388,10 +407,15 @@ __global__ void final_scan_kernel(const T* d_in, T* d_out, T* agg, int64_t nelem
     __syncthreads();
 
     // Store items from a blocked arrangement
+    scalar_t output[ITEMS_PER_THREAD];
+    #pragma unroll
+    for (int j = 0; j < ITEMS_PER_THREAD; j++) {
+      output[j] = data[j];
+    }
     if (remaining >= BLOCK_THREADS * ITEMS_PER_THREAD) {
-      BlockStoreT(temp_storage.store).Store(d_out, data);
+      BlockStoreT(temp_storage.store).Store(d_out, output);
     } else {
-      BlockStoreT(temp_storage.store).Store(d_out, data, remaining);
+      BlockStoreT(temp_storage.store).Store(d_out, output, remaining);
     }
     d_in += BLOCK_THREADS * ITEMS_PER_THREAD;
     d_out += BLOCK_THREADS * ITEMS_PER_THREAD;
@@ -401,17 +425,6 @@ __global__ void final_scan_kernel(const T* d_in, T* d_out, T* agg, int64_t nelem
   }
 
 }
-
-template <typename T, typename aggT, bool nonzero>
-struct TransformFunctor {
-  __device__ aggT operator()(T value) const {
-    if constexpr (!nonzero) {
-      return value;
-    } else {
-      return (value != T(0)) ? 1 : 0;
-    }
-  }
-};
 
 template<int BLOCK_THREADS, int ITEMS_PER_THREAD, bool nonzero, typename T, typename aggT>
 __global__ void calc_block_sums(const T * d_in, aggT * agg, int64_t nelem, int iters_per_cta){
@@ -483,10 +496,9 @@ constexpr int block_threads(){
   }
 }
 
-template<typename scalar_t, typename ScanOpT>
-inline void inclusive_deterministic_scan(const scalar_t *  input, scalar_t * output, ScanOpT scan_op, int64_t num_items) {
-  static_assert(std::is_same_v<ScanOpT, std::plus<scalar_t>>, "");
-  constexpr int BLOCK_THREADS = block_threads<sizeof(scalar_t)>();
+template<typename acc_t, typename scalar_t>
+inline void inclusive_deterministic_sum(const scalar_t* input, scalar_t* output, int64_t num_items) {
+  constexpr int BLOCK_THREADS = block_threads<sizeof(acc_t)>();
   constexpr int ITEMS_PER_THREAD = 16;
   auto grid_size = (num_items + BLOCK_THREADS * ITEMS_PER_THREAD - 1) / (BLOCK_THREADS * ITEMS_PER_THREAD);
   const int64_t num_sms = at::cuda::getCurrentDeviceProperties()->multiProcessorCount;
@@ -494,17 +506,42 @@ inline void inclusive_deterministic_scan(const scalar_t *  input, scalar_t * out
   const int iters_per_cta = (grid_size + num_sms - 1)/num_sms;
   grid_size = std::min(num_sms, grid_size);
   auto& allocator = *c10::cuda::CUDACachingAllocator::get();
-  auto agg = allocator.allocate(grid_size * sizeof(scalar_t));
+  auto agg = allocator.allocate(grid_size * sizeof(acc_t));
   calc_block_sums<BLOCK_THREADS, ITEMS_PER_THREAD, false>
   <<<grid_size, BLOCK_THREADS, 0, at::cuda::getCurrentCUDAStream()>>>(
-    input, (scalar_t*)agg.get(), num_items, iters_per_cta);
+    input, static_cast<acc_t*>(agg.get()), num_items, iters_per_cta);
   C10_CUDA_KERNEL_LAUNCH_CHECK();
   final_scan_kernel<BLOCK_THREADS, ITEMS_PER_THREAD>
   <<<grid_size, BLOCK_THREADS, 0, at::cuda::getCurrentCUDAStream()>>>(
-  input, output, (scalar_t*)agg.get(), num_items, iters_per_cta);
+  input, output, static_cast<acc_t*>(agg.get()), num_items, iters_per_cta);
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
+
+template<typename scalar_t, typename ScanOpT>
+inline void inclusive_deterministic_scan(const scalar_t* input, scalar_t* output, ScanOpT, int64_t num_items) {
+  static_assert(std::is_same_v<ScanOpT, std::plus<scalar_t>>, "");
+  inclusive_deterministic_sum<scalar_t>(input, output, num_items);
+}
+
+template<typename acc_t, typename scalar_t>
+inline void inclusive_sum_with_accumulator(
+    const scalar_t* input, scalar_t* output, int64_t num_items, bool deterministic) {
+  // Use the two-pass scan when the casted input iterator aliases the output.
+  bool use_two_pass = deterministic || input == output;
+#ifndef USE_ROCM
+  // The split CUB scan seeds each chunk from the preceding output, which has already
+  // been rounded to scalar_t. The two-pass scan keeps those partials in acc_t.
+  use_two_pass |= num_items > impl::max_cub_size;
+#endif
+  if (use_two_pass) {
+    inclusive_deterministic_sum<acc_t>(input, output, num_items);
+    return;
+  }
+  using Cast = TransformFunctor<scalar_t, acc_t, false>;
+  auto promoted = ATEN_CUB_TRANSFORM_ITERATOR(acc_t, Cast, const scalar_t*)(input, Cast{});
+  inclusive_scan(promoted, output, std::plus<acc_t>{}, num_items);
+}
 
 template<typename InputIteratorT, typename OutputIteratorT, typename ScanOpT, typename InitValueT, int max_cub_size=impl::max_cub_size>
 inline void exclusive_scan(InputIteratorT input, OutputIteratorT output, ScanOpT scan_op, InitValueT init_value, int64_t num_items) {

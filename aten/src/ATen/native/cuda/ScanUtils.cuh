@@ -276,16 +276,16 @@ void scan_dim_with_indices(const TensorBase& self, const TensorBase& values, con
  * outer dimensions, which contains several "inner rows").
  * Each thread processes a single inner row at a time.
  */
-template<typename scalar_t, typename index_t, class BinaryOp>
+template<typename scalar_t, typename index_t, typename acc_t, class BinaryOp>
 __global__ void tensor_kernel_scan_outer_dim(scalar_t *tgt_, const scalar_t *src_,
                                               const uint32_t num_orows, const uint32_t num_irows, const uint32_t row_size,
-                                              const scalar_t init, BinaryOp binary_op)
+                                              const acc_t init, BinaryOp binary_op)
 {
   for (uint32_t orow = blockIdx.x; orow < num_orows; orow += gridDim.x) {
     for (uint32_t irow = blockIdx.y * blockDim.x + threadIdx.x; irow < num_irows; irow += gridDim.y * blockDim.x) {
       const scalar_t *src = src_ + static_cast<index_t>(orow) * row_size * num_irows + irow;
       scalar_t *tgt = tgt_ + (index_t) orow * row_size * num_irows + irow;
-      scalar_t acc = init;
+      acc_t acc = init;
 
       for (uint32_t col = 0; col < row_size; ++col) {
         acc = binary_op(acc, c10::load(src));
@@ -308,17 +308,17 @@ __global__ void tensor_kernel_scan_outer_dim(scalar_t *tgt_, const scalar_t *src
  * Each thread block processes one or more sets of contiguous rows (processing multiple rows
  * per thread block is quicker than processing a single row, especially for short rows).
  */
-template<typename T, typename index_t, class BinaryFunction>
-__device__ void tensor_kernel_scan_innermost_dim_impl(T* row_buf, T *tgt_, const T *src_,
+template<typename T, typename index_t, typename Acc, class BinaryFunction>
+__device__ void tensor_kernel_scan_innermost_dim_impl(Acc* row_buf, T *tgt_, const T *src_,
                                       const uint32_t num_rows, const uint32_t row_size,
                                       const uint32_t log_num_threads_x,
-                                      T init, BinaryFunction binary_op){
+                                      Acc init, BinaryFunction binary_op){
   const index_t num_threads_x = 1 << log_num_threads_x;
   for (index_t block_row = blockIdx.x * (index_t) blockDim.y;
        block_row < num_rows;
        block_row += blockDim.y * gridDim.x) {
     index_t row = block_row + (index_t) threadIdx.y;
-    T block_total = init;
+    Acc block_total = init;
 
     const T *row_src = src_ + row * row_size;
     T *row_tgt = tgt_ + row * row_size;
@@ -376,6 +376,7 @@ __device__ void tensor_kernel_scan_innermost_dim_impl(T* row_buf, T *tgt_, const
 
 template <
     typename T,
+    typename Acc,
     class BinaryFunction>
 __global__ void tensor_kernel_scan_innermost_dim(
     T* tgt_,
@@ -383,12 +384,12 @@ __global__ void tensor_kernel_scan_innermost_dim(
     const uint32_t num_rows,
     const uint32_t row_size,
     const uint32_t log_num_threads_x,
-    T init,
+    Acc init,
     BinaryFunction binary_op) {
   alignas(sizeof(double)) extern __shared__ char sbuf[];
-  T* sbuf2 = reinterpret_cast<T*>(sbuf);
+  Acc* sbuf2 = reinterpret_cast<Acc*>(sbuf);
   const uint32_t num_threads_x = 1 << log_num_threads_x;
-  T* row_buf = reinterpret_cast<T*>(sbuf2 + num_threads_x * 2 * threadIdx.y);
+  Acc* row_buf = sbuf2 + num_threads_x * 2 * threadIdx.y;
   if (num_rows * (size_t) row_size <= UINT_MAX) {
       tensor_kernel_scan_innermost_dim_impl<T, uint32_t>(
           row_buf, tgt_, src_, num_rows, row_size, log_num_threads_x, init, binary_op);
@@ -420,18 +421,17 @@ constexpr int kLogicalWarp = 32;
 // Bytes each thread keeps in flight in reduce_row_chunks.
 constexpr int kReduceBytesInFlight = 128;
 
-template <typename T, typename BinaryFunction>
+template <typename T, typename Acc, typename BinaryFunction>
 struct Traits {
   // These kernels scan cumsum and cumprod (std::plus / std::multiplies); other ops (logcumsumexp)
   // keep the stock kernels.
   static constexpr bool kCheapOp =
-      std::is_same_v<BinaryFunction, std::plus<T>> || std::is_same_v<BinaryFunction, std::multiplies<T>>;
+      std::is_same_v<BinaryFunction, std::plus<Acc>> || std::is_same_v<BinaryFunction, std::multiplies<Acc>>;
   // Both are memory-bound, so a thread takes 32 bytes; 16-byte types take 16 items (on 32-lane
   // waves; see launch).
   static constexpr int kItems = sizeof(T) >= 16 ? 16 : static_cast<int>(32 / sizeof(T));
   static constexpr int kVec = std::min<int>(kItems, sizeof(T) >= 16 ? 1 : 16 / sizeof(T));
-  // Half / bfloat16 sums and products round after every combine, so their error grows with the
-  // serial chain inside a thread; scanning the items as runs of 8 halves that chain.
+  // Half and bfloat16 load 16 items per thread. Use runs of 8 to shorten the serial chain.
   static constexpr bool kHalf = std::is_same_v<T, c10::Half> || std::is_same_v<T, c10::BFloat16>;
   static constexpr int kRun = kHalf ? 8 : kItems;
   static_assert(kItems % kVec == 0 && kItems % kRun == 0);
@@ -859,11 +859,11 @@ __device__ __forceinline__ void thread_scan(T (&x)[ITEMS], BinaryFunction binary
 }
 
 // One row per group of blockDim.x (<= kLogicalWarp) lanes; no shared memory or barriers.
-template <typename T, int ITEMS, int VEC, int RUN, class BinaryFunction>
+template <typename T, int ITEMS, int VEC, int RUN, typename Acc, class BinaryFunction>
 C10_LAUNCH_BOUNDS_1(kBlock)
 __global__ void scan_rows_warp(T* tgt, const T* src,
                                const uint32_t num_rows, const uint32_t row_size,
-                               T init, BinaryFunction binary_op, const bool vec_ok) {
+                               Acc init, BinaryFunction binary_op, const bool vec_ok) {
   const int group = blockDim.x;
   const int lane = threadIdx.x;
   const uint64_t tile = static_cast<uint64_t>(group) * ITEMS;
@@ -875,26 +875,31 @@ __global__ void scan_rows_warp(T* tgt, const T* src,
     // Rows past the end load the last row instead, so that no load needs a branch around it.
     const T* row_src = src + (valid ? row : num_rows - 1) * row_size;
     T* row_tgt = tgt + row * row_size;
-    T carry = init;
+    Acc carry = init;
     for (uint64_t base = 0; base < row_size; base += tile) {
       const uint64_t col = base + static_cast<uint64_t>(lane) * ITEMS;
       // The same for every lane of the block.
       const bool full = base + tile <= row_size;
       T x[ITEMS];
       if (full) {
-        load_items<true, ITEMS, VEC>(x, row_src, col, row_size, vec_ok, init);
+        load_items<true, ITEMS, VEC>(x, row_src, col, row_size, vec_ok, static_cast<T>(init));
       } else if (row_end_vec) {
-        load_items_row_end<ITEMS, VEC>(x, row_src, col, row_size, init);
+        load_items_row_end<ITEMS, VEC>(x, row_src, col, row_size, static_cast<T>(init));
       } else {
-        load_items<false, ITEMS, VEC>(x, row_src, col, row_size, vec_ok, init);
+        load_items<false, ITEMS, VEC>(x, row_src, col, row_size, vec_ok, static_cast<T>(init));
       }
-      thread_scan<RUN>(x, binary_op);
-      const T incl = warp_inclusive_scan(x[ITEMS - 1], lane, group, binary_op);
-      const T excl = shfl_up(incl, 1, group);
-      const T prefix = lane == 0 ? carry : binary_op(carry, excl);
+      Acc values[ITEMS];
 #pragma unroll
       for (int j = 0; j < ITEMS; ++j) {
-        x[j] = binary_op(prefix, x[j]);
+        values[j] = x[j];
+      }
+      thread_scan<RUN>(values, binary_op);
+      const Acc incl = warp_inclusive_scan(values[ITEMS - 1], lane, group, binary_op);
+      const Acc excl = shfl_up(incl, 1, group);
+      const Acc prefix = lane == 0 ? carry : binary_op(carry, excl);
+#pragma unroll
+      for (int j = 0; j < ITEMS; ++j) {
+        x[j] = binary_op(prefix, values[j]);
       }
       if (full) {
         store_items<true, ITEMS, VEC>(x, row_tgt, col, row_size, valid, vec_ok);
@@ -910,16 +915,16 @@ __global__ void scan_rows_warp(T* tgt, const T* src,
 
 // One (row, chunk) per block. With partials != nullptr, chunk c starts from the
 // fold of partials[row][0 .. c-1] written by reduce_row_chunks.
-template <typename T, int ITEMS, int VEC, int RUN, class BinaryFunction>
+template <typename T, int ITEMS, int VEC, int RUN, typename Acc, class BinaryFunction>
 C10_LAUNCH_BOUNDS_1(kBlock)
 __global__ void scan_rows_block(T* tgt, const T* src,
                                 const uint32_t num_rows, const uint32_t row_size,
                                 const uint32_t chunk_size, const uint32_t num_chunks,
-                                const T* __restrict__ partials,
-                                T init, BinaryFunction binary_op, const bool vec_ok) {
+                                const Acc* __restrict__ partials,
+                                Acc init, BinaryFunction binary_op, const bool vec_ok) {
   constexpr int kWarps = kBlock / kLogicalWarp;
-  alignas(T) __shared__ char smem[2 * kWarps * sizeof(T)];
-  T* warp_totals = reinterpret_cast<T*>(smem);
+  alignas(Acc) __shared__ char smem[2 * kWarps * sizeof(Acc)];
+  Acc* warp_totals = reinterpret_cast<Acc*>(smem);
   const int lane = threadIdx.x % kLogicalWarp;
   const int warp = threadIdx.x / kLogicalWarp;
   const uint64_t tile = static_cast<uint64_t>(kBlock) * ITEMS;
@@ -932,15 +937,15 @@ __global__ void scan_rows_block(T* tgt, const T* src,
     const uint64_t end = begin + chunk_size < row_size ? begin + chunk_size : row_size;
     const T* row_src = src + row * row_size;
     T* row_tgt = tgt + row * row_size;
-    T carry = init;
+    Acc carry = init;
     if (partials != nullptr && chunk > 0) {
       // Fold the earlier chunks' totals across the whole block, each thread taking a contiguous
       // run of them and neighbours combined first; takes a turn of the warp_totals double buffer.
-      const T* row_partials = partials + row * (num_chunks - 1);
+      const Acc* row_partials = partials + row * (num_chunks - 1);
       const uint32_t per_thread = ceil_div<uint32_t>(chunk, kBlock);
       const uint32_t c0 = threadIdx.x * per_thread;
       const uint32_t c1 = c0 + per_thread < chunk ? c0 + per_thread : chunk;
-      T acc = init;
+      Acc acc = init;
       for (uint32_t c = c0; c < c1; ++c) {
         acc = binary_op(acc, row_partials[c]);
       }
@@ -948,7 +953,7 @@ __global__ void scan_rows_block(T* tgt, const T* src,
       for (int offset = 1; offset < kLogicalWarp; offset <<= 1) {
         acc = binary_op(acc, shfl_down(acc, offset, kLogicalWarp));
       }
-      T* totals = warp_totals + buf * kWarps;
+      Acc* totals = warp_totals + buf * kWarps;
       if (lane == 0) {
         totals[warp] = acc;
       }
@@ -965,20 +970,25 @@ __global__ void scan_rows_block(T* tgt, const T* src,
       const bool full = base + tile <= end;
       T x[ITEMS];
       if (full) {
-        load_items<true, ITEMS, VEC>(x, row_src, col, end, vec_ok, init);
+        load_items<true, ITEMS, VEC>(x, row_src, col, end, vec_ok, static_cast<T>(init));
       } else {
-        load_items<false, ITEMS, VEC>(x, row_src, col, end, vec_ok, init);
+        load_items<false, ITEMS, VEC>(x, row_src, col, end, vec_ok, static_cast<T>(init));
       }
-      thread_scan<RUN>(x, binary_op);
-      const T incl = warp_inclusive_scan(x[ITEMS - 1], lane, kLogicalWarp, binary_op);
+      Acc values[ITEMS];
+#pragma unroll
+      for (int j = 0; j < ITEMS; ++j) {
+        values[j] = x[j];
+      }
+      thread_scan<RUN>(values, binary_op);
+      const Acc incl = warp_inclusive_scan(values[ITEMS - 1], lane, kLogicalWarp, binary_op);
       // Double-buffered so that one barrier per tile is enough.
-      T* totals = warp_totals + buf * kWarps;
+      Acc* totals = warp_totals + buf * kWarps;
       if (lane == kLogicalWarp - 1) {
         totals[warp] = incl;
       }
       __syncthreads();
-      T running = carry;
-      T warp_prefix = carry;
+      Acc running = carry;
+      Acc warp_prefix = carry;
 #pragma unroll
       for (int i = 0; i < kWarps; ++i) {
         if (i == warp) {
@@ -986,11 +996,11 @@ __global__ void scan_rows_block(T* tgt, const T* src,
         }
         running = binary_op(running, totals[i]);
       }
-      const T excl = shfl_up(incl, 1, kLogicalWarp);
-      const T prefix = lane == 0 ? warp_prefix : binary_op(warp_prefix, excl);
+      const Acc excl = shfl_up(incl, 1, kLogicalWarp);
+      const Acc prefix = lane == 0 ? warp_prefix : binary_op(warp_prefix, excl);
 #pragma unroll
       for (int j = 0; j < ITEMS; ++j) {
-        x[j] = binary_op(prefix, x[j]);
+        x[j] = binary_op(prefix, values[j]);
       }
       if (full) {
         store_items<true, ITEMS, VEC>(x, row_tgt, col, end, true, vec_ok);
@@ -1010,13 +1020,13 @@ __global__ void scan_rows_block(T* tgt, const T* src,
 // neighbours first, and warp tiles are folded in order. kReduceUnroll warp tiles are loaded
 // before any is consumed; tiles past `end` re-load the first one (always in bounds) and are
 // discarded, so there is no data-dependent branch.
-template <bool kVectorized, typename T, int ITEMS, int VEC, class BinaryFunction>
-__device__ __forceinline__ T reduce_span(const T* __restrict__ p, uint64_t begin, uint64_t end, int lane,
-                                         T init, BinaryFunction binary_op) {
+template <bool kVectorized, typename T, int ITEMS, int VEC, typename Acc, class BinaryFunction>
+__device__ __forceinline__ Acc reduce_span(const T* __restrict__ p, uint64_t begin, uint64_t end, int lane,
+                                         Acc init, BinaryFunction binary_op) {
   constexpr int kTileBytes = static_cast<int>(ITEMS * sizeof(T));
   constexpr int kReduceUnroll = kTileBytes >= kReduceBytesInFlight ? 1 : kReduceBytesInFlight / kTileBytes;
   constexpr uint64_t tile = static_cast<uint64_t>(kLogicalWarp) * ITEMS;
-  T total = init;
+  Acc total = init;
   for (uint64_t base = begin; base < end; base += kReduceUnroll * tile) {
     T x[kReduceUnroll][ITEMS];
 #pragma unroll
@@ -1034,7 +1044,7 @@ __device__ __forceinline__ T reduce_span(const T* __restrict__ p, uint64_t begin
           }
         }
       } else if constexpr (kDwordAccess<T, ITEMS>) {
-        load_dwords<true>(x[u], q, ITEMS, init);
+        load_dwords<true>(x[u], q, ITEMS, static_cast<T>(init));
       } else {
 #pragma unroll
         for (int k = 0; k < ITEMS; ++k) {
@@ -1044,7 +1054,7 @@ __device__ __forceinline__ T reduce_span(const T* __restrict__ p, uint64_t begin
     }
 #pragma unroll
     for (int u = 0; u < kReduceUnroll; ++u) {
-      T s = x[u][0];
+      Acc s = x[u][0];
 #pragma unroll
       for (int k = 1; k < ITEMS; ++k) {
         s = binary_op(s, x[u][k]);
@@ -1063,15 +1073,15 @@ __device__ __forceinline__ T reduce_span(const T* __restrict__ p, uint64_t begin
 
 // Totals of every chunk except the last one of each row. Requires chunk_size to be a
 // multiple of kBlock * ITEMS; warp w folds the w-th of kWarps equal spans of a chunk.
-template <typename T, int ITEMS, int VEC, class BinaryFunction>
+template <typename T, int ITEMS, int VEC, typename Acc, class BinaryFunction>
 C10_LAUNCH_BOUNDS_1(kBlock)
-__global__ void reduce_row_chunks(T* __restrict__ partials, const T* __restrict__ src,
+__global__ void reduce_row_chunks(Acc* __restrict__ partials, const T* __restrict__ src,
                                   const uint32_t num_rows, const uint32_t row_size,
                                   const uint32_t chunk_size, const uint32_t num_chunks,
-                                  T init, BinaryFunction binary_op, const bool vec_ok) {
+                                  Acc init, BinaryFunction binary_op, const bool vec_ok) {
   constexpr int kWarps = kBlock / kLogicalWarp;
-  alignas(T) __shared__ char smem[kWarps * sizeof(T)];
-  T* warp_sums = reinterpret_cast<T*>(smem);
+  alignas(Acc) __shared__ char smem[kWarps * sizeof(Acc)];
+  Acc* warp_sums = reinterpret_cast<Acc*>(smem);
   const int lane = threadIdx.x % kLogicalWarp;
   const int warp = threadIdx.x / kLogicalWarp;
   const uint32_t chunks_to_reduce = num_chunks - 1;
@@ -1086,7 +1096,7 @@ __global__ void reduce_row_chunks(T* __restrict__ partials, const T* __restrict_
     const uint64_t begin = static_cast<uint64_t>(chunk) * chunk_size + warp * span;
     const uint64_t end = begin + span;
     const T* row_src = src + row * row_size;
-    const T acc = vec_ok
+    const Acc acc = vec_ok
         ? reduce_span<true, T, ITEMS, VEC>(row_src, begin, end, lane, init, binary_op)
         : reduce_span<false, T, ITEMS, VEC>(row_src, begin, end, lane, init, binary_op);
     if (lane == 0) {
@@ -1094,7 +1104,7 @@ __global__ void reduce_row_chunks(T* __restrict__ partials, const T* __restrict_
     }
     __syncthreads();
     if (threadIdx.x == 0) {
-      T total = warp_sums[0];
+      Acc total = warp_sums[0];
 #pragma unroll
       for (int i = 1; i < kWarps; ++i) {
         total = binary_op(total, warp_sums[i]);
@@ -1168,8 +1178,8 @@ inline Plan make_plan(int64_t num_rows, int64_t row_size, int64_t num_sms, int64
   return {Strategy::Block, 0, 1, row_size};
 }
 
-template <int kItems, int kVec, int kRun, typename T, class BinaryFunction>
-void launch_with(T* tgt, const T* src, int64_t num_rows, int64_t row_size, T init, BinaryFunction binary_op) {
+template <int kItems, int kVec, int kRun, typename T, typename Acc, class BinaryFunction>
+void launch_with(T* tgt, const T* src, int64_t num_rows, int64_t row_size, Acc init, BinaryFunction binary_op) {
   constexpr uintptr_t kAlign = kGlobalAlign<T>;
   // Vector accesses start at a row start plus a multiple of kItems, or end at the row end
   // (load_items_row_end and store_items_row_end, for 4- and 8-byte elements, whose kAlign is their
@@ -1197,7 +1207,7 @@ void launch_with(T* tgt, const T* src, int64_t num_rows, int64_t row_size, T ini
       break;
     }
     case Strategy::Block: {
-      scan_rows_block<T, kItems, kVec, kRun><<<grid_for(num_rows), kBlock, 0, stream>>>(
+      scan_rows_block<T, kItems, kVec, kRun, Acc><<<grid_for(num_rows), kBlock, 0, stream>>>(
           tgt, src, rows, cols, cols, 1, nullptr, init, binary_op, vec_ok);
       C10_CUDA_KERNEL_LAUNCH_CHECK();
       break;
@@ -1206,12 +1216,12 @@ void launch_with(T* tgt, const T* src, int64_t num_rows, int64_t row_size, T ini
       const auto num_chunks = static_cast<uint32_t>(plan.num_chunks);
       const auto chunk_size = static_cast<uint32_t>(plan.chunk_size);
       auto& allocator = *c10::cuda::CUDACachingAllocator::get();
-      auto partials = allocator.allocate(num_rows * (plan.num_chunks - 1) * sizeof(T));
-      T* partials_ptr = static_cast<T*>(partials.get());
+      auto partials = allocator.allocate(num_rows * (plan.num_chunks - 1) * sizeof(Acc));
+      Acc* partials_ptr = static_cast<Acc*>(partials.get());
       reduce_row_chunks<T, kItems, kVec><<<grid_for(num_rows * (plan.num_chunks - 1)), kBlock, 0, stream>>>(
           partials_ptr, src, rows, cols, chunk_size, num_chunks, init, binary_op, vec_ok);
       C10_CUDA_KERNEL_LAUNCH_CHECK();
-      scan_rows_block<T, kItems, kVec, kRun><<<grid_for(num_rows * plan.num_chunks), kBlock, 0, stream>>>(
+      scan_rows_block<T, kItems, kVec, kRun, Acc><<<grid_for(num_rows * plan.num_chunks), kBlock, 0, stream>>>(
           tgt, src, rows, cols, chunk_size, num_chunks, partials_ptr, init, binary_op, vec_ok);
       C10_CUDA_KERNEL_LAUNCH_CHECK();
       break;
@@ -1219,9 +1229,9 @@ void launch_with(T* tgt, const T* src, int64_t num_rows, int64_t row_size, T ini
   }
 }
 
-template <typename T, class BinaryFunction>
-void launch(T* tgt, const T* src, int64_t num_rows, int64_t row_size, T init, BinaryFunction binary_op) {
-  using Tr = Traits<T, BinaryFunction>;
+template <typename T, typename Acc, class BinaryFunction>
+void launch(T* tgt, const T* src, int64_t num_rows, int64_t row_size, Acc init, BinaryFunction binary_op) {
+  using Tr = Traits<T, Acc, BinaryFunction>;
   static_assert(Tr::kCheapOp);
   if constexpr (sizeof(T) >= 16) {
     // On 64-lane waves, 16 contiguous 16-byte items per lane spread every load instruction over
@@ -1324,8 +1334,8 @@ struct Traits {
   static constexpr int kRows = 64 / sizeof(T) - 1;
   static constexpr int kTileElems = kBlock * kRows;
   static constexpr int kVec = 16 / sizeof(T);
-  // kStages tiles, then one T per thread for combining column segments.
-  static constexpr size_t kSmemBytes = (static_cast<size_t>(kStages) * kTileElems + kBlock) * sizeof(T);
+  // The data mover's LDS tiles retain the storage dtype.
+  static constexpr size_t kTileBytes = static_cast<size_t>(kStages) * kTileElems * sizeof(T);
 };
 
 struct Problem {
@@ -1640,8 +1650,8 @@ __device__ __forceinline__ Tile tile_at(const Work& w, uint32_t t, const Problem
 // Column-wise inclusive scan of one LDS tile, continuing from `carry`: x receives this thread's
 // kRows results and the column total through the end of the tile is returned. Contains a barrier;
 // callers place another barrier between calls so that `tot` is free again.
-template <typename T, class BinaryFunction>
-__device__ __forceinline__ T scan_tile(T (&x)[Traits<T>::kRows], const T* tile, T* tot, const Layout& l, T carry,
+template <typename T, typename Acc, class BinaryFunction>
+__device__ __forceinline__ Acc scan_tile(Acc (&x)[Traits<T>::kRows], const T* tile, Acc* tot, const Layout& l, Acc carry,
                                        BinaryFunction binary_op) {
   constexpr int R = Traits<T>::kRows;
 #pragma unroll
@@ -1653,21 +1663,21 @@ __device__ __forceinline__ T scan_tile(T (&x)[Traits<T>::kRows], const T* tile, 
     x[r] = binary_op(x[r - 1], x[r]);
   }
   // Combine the segments of each column: first across the lanes of a warp...
-  T incl = x[R - 1];
+  Acc incl = x[R - 1];
   for (uint32_t d = l.lane_stride; d < static_cast<uint32_t>(kWarp); d <<= 1) {
-    const T other = inner_scan::shfl_up(incl, d, kWarp);
+    const Acc other = inner_scan::shfl_up(incl, d, kWarp);
     if (l.lane >= d) {
       incl = binary_op(other, incl);
     }
   }
-  const T warp_excl = inner_scan::shfl_up(incl, l.lane_stride, kWarp);
+  const Acc warp_excl = inner_scan::shfl_up(incl, l.lane_stride, kWarp);
   // ...then across warps through LDS.
   if (l.lane + l.lane_stride >= static_cast<uint32_t>(kWarp)) {
     tot[l.q * l.tile_w + l.col] = incl;
   }
   __syncthreads();
-  T running = carry;
-  T prefix = carry;
+  Acc running = carry;
+  Acc prefix = carry;
 #pragma unroll
   for (uint32_t i = 0; i < static_cast<uint32_t>(kWarps); ++i) {
     if (i < l.nq) {
@@ -1690,10 +1700,10 @@ __device__ __forceinline__ T scan_tile(T (&x)[Traits<T>::kRows], const T* tile, 
 // Column totals of one LDS tile, grouped as in scan_tile: each thread folds its kRows rows, then
 // the segments of a column are combined in order, neighbours first. Contains a barrier; callers
 // place another barrier between calls so that `tot` is free again.
-template <typename T, class BinaryFunction>
-__device__ __forceinline__ T reduce_tile(const T* tile, T* tot, const Layout& l, BinaryFunction binary_op) {
+template <typename T, typename Acc, class BinaryFunction>
+__device__ __forceinline__ Acc reduce_tile(const T* tile, Acc* tot, const Layout& l, BinaryFunction binary_op) {
   constexpr int R = Traits<T>::kRows;
-  T s = tile[l.seg * R * l.tile_w + l.col];
+  Acc s = tile[l.seg * R * l.tile_w + l.col];
 #pragma unroll
   for (int r = 1; r < R; ++r) {
     s = binary_op(s, tile[(l.seg * R + r) * l.tile_w + l.col]);
@@ -1705,7 +1715,7 @@ __device__ __forceinline__ T reduce_tile(const T* tile, T* tot, const Layout& l,
     tot[l.q * l.tile_w + l.col] = s;
   }
   __syncthreads();
-  T total = tot[l.col];
+  Acc total = tot[l.col];
   for (uint32_t i = 1; i < l.nq; ++i) {
     total = binary_op(total, tot[i * l.tile_w + l.col]);
   }
@@ -1714,14 +1724,14 @@ __device__ __forceinline__ T reduce_tile(const T* tile, T* tot, const Layout& l,
 
 // Column totals of every chunk except the last one of each (orow, strip), stored chunk-fastest:
 // partials[orow][irow][chunk].
-template <typename T, class BinaryFunction>
+template <typename T, typename Acc, class BinaryFunction>
 C10_LAUNCH_BOUNDS_1(kBlock)
-__global__ void reduce_chunks(T* __restrict__ partials, const T* __restrict__ src, const Problem p, T init,
+__global__ void reduce_chunks(Acc* __restrict__ partials, const T* __restrict__ src, const Problem p, Acc init,
                               BinaryFunction binary_op) {
   constexpr int E = Traits<T>::kTileElems;
   extern __shared__ __align__(16) char outer_scan_smem[];
   T* bufs = reinterpret_cast<T*>(outer_scan_smem);
-  T* tot = bufs + kStages * E;
+  Acc* tot = reinterpret_cast<Acc*>(outer_scan_smem + Traits<T>::kTileBytes);
   const Layout l = make_layout(p);
   const bool issuer = is_issuer();
   const uint32_t chunks = p.num_chunks - 1;
@@ -1735,7 +1745,7 @@ __global__ void reduce_chunks(T* __restrict__ partials, const T* __restrict__ sr
         load_tile(bufs + t * E, src, tile_at(w, t, p), p);
       }
     }
-    T acc = init;
+    Acc acc = init;
     for (uint32_t t = 0; t < w.num_tiles; ++t) {
       if (issuer) {
         wait_tiles((t + 1 < w.num_tiles) + (t + 2 < w.num_tiles));
@@ -1755,18 +1765,18 @@ __global__ void reduce_chunks(T* __restrict__ partials, const T* __restrict__ sr
 
 // In place, partials[orow][irow][0 .. chunks-1] becomes its inclusive scan, so that chunk c of
 // scan_chunks starts from partials[orow][irow][c - 1]. One warp per (orow, irow).
-template <typename T, class BinaryFunction>
+template <typename Acc, class BinaryFunction>
 C10_LAUNCH_BOUNDS_1(kBlock)
-__global__ void scan_partials(T* __restrict__ partials, const uint64_t num_columns, const uint32_t chunks, T init,
+__global__ void scan_partials(Acc* __restrict__ partials, const uint64_t num_columns, const uint32_t chunks, Acc init,
                               BinaryFunction binary_op) {
   const uint32_t lane = threadIdx.x % kWarp;
   const uint32_t per_lane = ceil_div<uint32_t>(chunks, kWarp);
   const uint32_t begin = lane * per_lane;
   for (uint64_t column = static_cast<uint64_t>(blockIdx.x) * kWarps + threadIdx.x / kWarp; column < num_columns;
        column += static_cast<uint64_t>(gridDim.x) * kWarps) {
-    T* row = partials + column * chunks;
-    T x[kPartialsPerLane];
-    T sum = init;
+    Acc* row = partials + column * chunks;
+    Acc x[kPartialsPerLane];
+    Acc sum = init;
 #pragma unroll
     for (int k = 0; k < kPartialsPerLane; ++k) {
       if (static_cast<uint32_t>(k) < per_lane && begin + k < chunks) {
@@ -1774,9 +1784,9 @@ __global__ void scan_partials(T* __restrict__ partials, const uint64_t num_colum
         sum = binary_op(sum, x[k]);
       }
     }
-    const T incl = inner_scan::warp_inclusive_scan(sum, lane, kWarp, binary_op);
-    const T excl = inner_scan::shfl_up(incl, 1, kWarp);
-    T running = lane == 0 ? init : excl;
+    const Acc incl = inner_scan::warp_inclusive_scan(sum, lane, kWarp, binary_op);
+    const Acc excl = inner_scan::shfl_up(incl, 1, kWarp);
+    Acc running = lane == 0 ? init : excl;
 #pragma unroll
     for (int k = 0; k < kPartialsPerLane; ++k) {
       if (static_cast<uint32_t>(k) < per_lane && begin + k < chunks) {
@@ -1792,15 +1802,15 @@ __global__ void scan_partials(T* __restrict__ partials, const uint64_t num_colum
 //
 // Tiles are scanned in place in a kStages-deep LDS ring. At the top of iteration t tile t has
 // landed; the result of tile t-1 is then stored and tile t+2 loaded into the stage tile t-2 used.
-template <typename T, class BinaryFunction>
+template <typename T, typename Acc, class BinaryFunction>
 C10_LAUNCH_BOUNDS_1(kBlock)
-__global__ void scan_chunks(T* tgt, const T* src, const T* __restrict__ partials,
-                            const Problem p, T init, BinaryFunction binary_op) {
+__global__ void scan_chunks(T* tgt, const T* src, const Acc* __restrict__ partials,
+                            const Problem p, Acc init, BinaryFunction binary_op) {
   constexpr int R = Traits<T>::kRows;
   constexpr int E = Traits<T>::kTileElems;
   extern __shared__ __align__(16) char outer_scan_smem[];
   T* bufs = reinterpret_cast<T*>(outer_scan_smem);
-  T* tot = bufs + kStages * E;
+  Acc* tot = reinterpret_cast<Acc*>(outer_scan_smem + Traits<T>::kTileBytes);
   const Layout l = make_layout(p);
   const bool issuer = is_issuer();
   const uint64_t total_work = static_cast<uint64_t>(p.num_orows) * p.strips * p.num_chunks;
@@ -1812,7 +1822,7 @@ __global__ void scan_chunks(T* tgt, const T* src, const T* __restrict__ partials
         load_tile(bufs + E, src, tile_at(w, 1, p), p);
       }
     }
-    T carry = init;
+    Acc carry = init;
     if (w.chunk > 0 && l.col < w.cols) {
       carry = partials[(w.orow * p.num_irows + w.col0 + l.col) * (p.num_chunks - 1) + w.chunk - 1];
     }
@@ -1835,7 +1845,7 @@ __global__ void scan_chunks(T* tgt, const T* src, const T* __restrict__ partials
         }
       }
       T* tile = bufs + (t % kStages) * E;
-      T x[R];
+      Acc x[R];
       carry = scan_tile(x, tile, tot, l, carry, binary_op);
 #pragma unroll
       for (int r = 0; r < R; ++r) {
@@ -1945,10 +1955,11 @@ Problem make_problem(int64_t num_orows, int64_t row_size, int64_t num_irows, int
   return p;
 }
 
-template <typename T, class BinaryFunction>
-void launch(T* tgt, const T* src, int64_t num_orows, int64_t row_size, int64_t num_irows, T init,
+template <typename T, typename Acc, class BinaryFunction>
+void launch(T* tgt, const T* src, int64_t num_orows, int64_t row_size, int64_t num_irows, Acc init,
             BinaryFunction binary_op) {
-  constexpr size_t smem = Traits<T>::kSmemBytes;
+  static_assert(Traits<T>::kTileBytes % alignof(Acc) == 0);
+  constexpr size_t smem = Traits<T>::kTileBytes + kBlock * sizeof(Acc);
   const bool vec_ok = num_irows % Traits<T>::kVec == 0 && aligned(tgt, src);
   const int64_t num_sms = at::cuda::getCurrentDeviceProperties()->multiProcessorCount;
   const int64_t max_blocks = num_sms * 8;
@@ -1956,16 +1967,16 @@ void launch(T* tgt, const T* src, int64_t num_orows, int64_t row_size, int64_t n
   const int64_t groups = num_orows * p.strips;
   auto stream = at::cuda::getCurrentCUDAStream();
   c10::DataPtr partials;
-  T* partials_ptr = nullptr;
+  Acc* partials_ptr = nullptr;
   if (p.num_chunks > 1) {
     const int64_t chunks = p.num_chunks - 1;
-    partials = c10::cuda::CUDACachingAllocator::get()->allocate(num_orows * num_irows * chunks * sizeof(T));
-    partials_ptr = static_cast<T*>(partials.get());
+    partials = c10::cuda::CUDACachingAllocator::get()->allocate(num_orows * num_irows * chunks * sizeof(Acc));
+    partials_ptr = static_cast<Acc*>(partials.get());
     reduce_chunks<T><<<static_cast<uint32_t>(std::min(max_blocks, groups * chunks)), kBlock, smem, stream>>>(
         partials_ptr, src, p, init, binary_op);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     const int64_t columns = num_orows * num_irows;
-    scan_partials<T><<<static_cast<uint32_t>(std::min(max_blocks, ceil_div(columns, int64_t{kWarps}))), kBlock, 0,
+    scan_partials<Acc><<<static_cast<uint32_t>(std::min(max_blocks, ceil_div(columns, int64_t{kWarps}))), kBlock, 0,
                        stream>>>(partials_ptr, static_cast<uint64_t>(columns), static_cast<uint32_t>(chunks), init,
                                  binary_op);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
@@ -1982,9 +1993,9 @@ void launch(T* tgt, const T* src, int64_t num_orows, int64_t row_size, int64_t n
 #undef AT_OUTER_SCAN_TDM
 #endif // USE_ROCM
 
-template<typename scalar_t, class BinaryFunction>
+template<typename scalar_t, typename acc_t, class BinaryFunction>
 __host__ void scan_outer_dim(const TensorBase& self, const TensorBase& result,
-                             int dim, scalar_t init, BinaryFunction binary_op) {
+                             int dim, acc_t init, BinaryFunction binary_op) {
   const int64_t row_size = self.size(dim);
   auto sizes = self.sizes();
 
@@ -2002,7 +2013,7 @@ __host__ void scan_outer_dim(const TensorBase& self, const TensorBase& result,
   check_fits_in_unsigned(num_orows, "num_orows");
   check_fits_in_unsigned(row_size, "row_size");
 #if defined(USE_ROCM)
-  if constexpr (sizeof(scalar_t) <= 8 && inner_scan::Traits<scalar_t, BinaryFunction>::kCheapOp) {
+  if constexpr (sizeof(scalar_t) <= 8 && inner_scan::Traits<scalar_t, acc_t, BinaryFunction>::kCheapOp) {
     if (inner_scan::supported_device() &&
         outer_scan::should_use<scalar_t>(
             result.const_data_ptr<scalar_t>(), self.const_data_ptr<scalar_t>(), num_orows, row_size, num_irows)) {
@@ -2025,16 +2036,16 @@ __host__ void scan_outer_dim(const TensorBase& self, const TensorBase& result,
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
-template <typename scalar_t, class BinaryFunction>
+template <typename scalar_t, typename acc_t, class BinaryFunction>
 void scan_innermost_dim(const TensorBase& self, const TensorBase& result,
-                        scalar_t init, BinaryFunction binary_op) {
+                        acc_t init, BinaryFunction binary_op) {
   int64_t ndim = self.dim();
   // Treat all outer dimensions as a single dimension.
   int64_t row_size = self.size(ndim - 1);
   int64_t num_rows = self.numel() / row_size;
 
 #if defined(USE_ROCM)
-  if constexpr (inner_scan::Traits<scalar_t, BinaryFunction>::kCheapOp) {
+  if constexpr (inner_scan::Traits<scalar_t, acc_t, BinaryFunction>::kCheapOp) {
     if (inner_scan::supported_device()) {
       check_fits_in_unsigned(num_rows, "Number of rows (self.numel()/self.size(self.dim()-1))");
       check_fits_in_unsigned(row_size, "row_size");
@@ -2057,23 +2068,23 @@ void scan_innermost_dim(const TensorBase& self, const TensorBase& result,
   check_fits_in_unsigned(num_rows, "Number of rows (self.numel()/self.size(self.dim()-1))");
   check_fits_in_unsigned(row_size, "row_size");
 
-  tensor_kernel_scan_innermost_dim<scalar_t><<<grid, threads, num_threads * 2 * sizeof(scalar_t),
+  tensor_kernel_scan_innermost_dim<scalar_t><<<grid, threads, num_threads * 2 * sizeof(acc_t),
                                                at::cuda::getCurrentCUDAStream()>>>(
     result.mutable_data_ptr<scalar_t>(), self.const_data_ptr<scalar_t>(),
     num_rows, row_size, log_num_threads_x, init, binary_op);
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
-template<typename scalar_t, typename BinaryFunction>
+template<typename scalar_t, typename acc_t, typename BinaryFunction>
 void scan_dim(const TensorBase& self, const TensorBase& result,
-     int64_t dim, scalar_t init, BinaryFunction binary_op) {
+     int64_t dim, acc_t init, BinaryFunction binary_op) {
   int ndim = self.dim();
   auto self_ = self.expect_contiguous();
   TORCH_INTERNAL_ASSERT(result.is_contiguous());
 
   if (self.numel() == self.size(dim)) {
 #if defined(USE_ROCM)
-    if constexpr (inner_scan::Traits<scalar_t, BinaryFunction>::kCheapOp) {
+    if constexpr (inner_scan::Traits<scalar_t, acc_t, BinaryFunction>::kCheapOp) {
       // 1-D inputs of up to 2^32 - 1 elements take the row scan: it is deterministic, and as fast as or
       // faster than hipCUB except for f64 of about 6,000 to 32,000 elements on gfx1250.
       const int64_t n = self.numel();
@@ -2084,7 +2095,14 @@ void scan_dim(const TensorBase& self, const TensorBase& result,
       }
     }
 #endif
-    if constexpr (std::is_same_v<BinaryFunction, std::plus<scalar_t>>) {
+    if constexpr (!std::is_same_v<scalar_t, acc_t>) {
+      static_assert(std::is_same_v<BinaryFunction, std::plus<acc_t>>);
+      cuda::cub::inclusive_sum_with_accumulator<acc_t>(
+          self_->const_data_ptr<scalar_t>(),
+          result.mutable_data_ptr<scalar_t>(),
+          self.numel(),
+          at::globalContext().deterministicAlgorithms());
+    } else if constexpr (std::is_same_v<BinaryFunction, std::plus<scalar_t>>) {
       if (C10_UNLIKELY(at::globalContext().deterministicAlgorithms()) && (self.is_floating_point() || self.is_complex())) {
         cuda::cub::inclusive_deterministic_scan(self_->const_data_ptr<scalar_t>(), result.mutable_data_ptr<scalar_t>(), binary_op, self.numel());
       } else {
