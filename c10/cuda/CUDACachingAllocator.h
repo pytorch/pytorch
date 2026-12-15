@@ -288,11 +288,14 @@ class CUDAAllocator : public DeviceAllocator {
         "If you need it, please file an issue describing your use case.");
   }
 
-  // returns true if the allocated blocks are equal to expected live allocations
+  // returns true if the allocated blocks are equal to expected live
+  // allocations; with include_in_flight, blocks freed while another stream
+  // still uses them count as allocated
   virtual bool checkPoolLiveAllocations(
       c10::DeviceIndex /*device*/,
       MempoolId_t /*mempool_id*/,
-      const std::unordered_set<void*>& /*expected_live_allocations*/) {
+      const std::unordered_set<void*>& /*expected_live_allocations*/,
+      bool /*include_in_flight*/) {
     TORCH_CHECK(
         false,
         name(),
@@ -628,9 +631,10 @@ inline std::shared_ptr<GatheredContext> getContextForPointer(const void* ptr) {
 inline bool checkPoolLiveAllocations(
     c10::DeviceIndex device,
     MempoolId_t mempool_id,
-    const std::unordered_set<void*>& expected_live_allocations) {
+    const std::unordered_set<void*>& expected_live_allocations,
+    bool include_in_flight = false) {
   return get()->checkPoolLiveAllocations(
-      device, mempool_id, expected_live_allocations);
+      device, mempool_id, expected_live_allocations, include_in_flight);
 }
 
 inline void attachOutOfMemoryObserver(OutOfMemoryObserver observer) {
