@@ -803,11 +803,14 @@ class TestDecomp(TestCase):
     def test_channel_shuffle_preserves_memory_format(
         self, device, op, shape, memory_format, groups
     ):
-        from torch._inductor.decomposition import select_decomp_table
+        import torch._decomp.decompositions
         from torch.fx.experimental.proxy_tensor import make_fx
 
-        inductor_decomps = select_decomp_table()
-        self.assertIn(aten.native_channel_shuffle.default, inductor_decomps)
+        inductor_decomps = torch._inductor.decomposition.select_decomp_table()
+        self.assertIs(
+            inductor_decomps[aten.native_channel_shuffle.default],
+            torch._decomp.decompositions.native_channel_shuffle,
+        )
 
         x = torch.randn(shape, device=device).contiguous(memory_format=memory_format)
         expected = op(x, groups)
@@ -815,19 +818,33 @@ class TestDecomp(TestCase):
         def shares_input(out):
             return out.untyped_storage().data_ptr() == x.untyped_storage().data_ptr()
 
-        # Eager returns a view only on CUDA for a contiguous input with
-        # groups == 1 or groups == C; a decomposition must alias exactly then.
+        # Eager returns a view only on non-CPU devices (e.g. CUDA/XPU) for a
+        # contiguous input with groups == 1 or groups == C; a decomposition
+        # must alias exactly then.
         def check(out):
             self.assertEqual(out, expected, exact_stride=True)
             self.assertEqual(shares_input(out), shares_input(expected))
 
         check(torch._refs.nn.functional.channel_shuffle(x, groups))
 
+        with FakeTensorMode() as mode:
+            self.assertEqual(
+                op(mode.from_tensor(x), groups).stride(), expected.stride()
+            )
+
         def fn(t):
             return op(t, groups)
 
+        def fn_with_stride(t):
+            out = op(t, groups)
+            return out, out.stride()
+
         torch._dynamo.reset()
-        check(torch.compile(fn, backend="aot_eager_decomp_partition")(x))
+        compiled_out, compiled_stride = torch.compile(
+            fn_with_stride, backend="aot_eager_decomp_partition", fullgraph=True
+        )(x)
+        check(compiled_out)
+        self.assertEqual(compiled_stride, expected.stride())
         check(make_fx(fn, decomposition_table=inductor_decomps)(x)(x))
 
         class M(torch.nn.Module):

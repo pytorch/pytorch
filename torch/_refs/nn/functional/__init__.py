@@ -302,7 +302,7 @@ def hardsigmoid(a: TensorLikeType, inplace: bool = False) -> TensorLikeType:
     return torch.clamp(a / 6 + 0.5, 0, 1)
 
 
-@register_decomposition([aten.channel_shuffle, aten.native_channel_shuffle])
+@register_decomposition(aten.channel_shuffle)
 @out_wrapper()
 def channel_shuffle(input: TensorLikeType, groups: int) -> TensorLikeType:
     """
@@ -333,7 +333,7 @@ def channel_shuffle(input: TensorLikeType, groups: int) -> TensorLikeType:
     out = input.reshape(n, groups, cg, *dhw).transpose(1, 2).reshape(input.shape)
     if device_hint(input) == "cpu":
         # channel_shuffle_cpu preserves suggest_memory_format and allocates fresh storage,
-        # whereas CUDA and XPU dispatch to math_channel_shuffle (contiguous).
+        # whereas non-CPU backends dispatch to math_channel_shuffle (contiguous).
         return out.clone(memory_format=utils.suggest_memory_format(input))
     return out.contiguous()
 
