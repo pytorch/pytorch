@@ -461,6 +461,19 @@ class FunctionTests(torch._dynamo.test_case.TestCase):
     def test_functools_partial(a, b):
         return clip01(a + b)
 
+    @parametrize("func", ["int", "none", "object", "tensor"])
+    def test_functools_partial_rejects_non_callable(self, func):
+        def fn(x):
+            f = {"int": 1, "none": None, "object": object(), "tensor": x}[func]
+            try:
+                functools.partial(f, 2)
+            except TypeError as e:
+                return x + 1, str(e)
+            return x, None
+
+        x = torch.zeros(1)
+        self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(x), fn(x))
+
     def test_functools_partial_from_unregistered_module(self):
         module_name = "test_dynamo_unregistered_module"
         self.assertNotIn(module_name, sys.modules)

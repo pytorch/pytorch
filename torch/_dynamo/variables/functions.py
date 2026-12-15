@@ -4625,6 +4625,10 @@ class TritonKernelVariable(VariableTracker):
         dynamo_triton_hopifier_singleton.init_variable(self, kernel, kernel_idx, grid)
 
     def python_type(self) -> type:
+        # kernel[grid] is a lambda in eager, even when the kernel (an Autotuner)
+        # is not callable itself.
+        if self.grid is not None:
+            return types.FunctionType
         return type(self.kernel)
 
     def call_function(
