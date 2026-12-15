@@ -6007,7 +6007,7 @@ class DistributedTest:
         )
         @require_world_size(4)
         @skip_if_lt_x_gpu(2)
-        def test_new_subgroups(self):
+        def test_new_subgroups(self, device):
             subgroup_size = 2
             cur_subgroup, subgroups = dist.new_subgroups(subgroup_size)
 
@@ -6024,7 +6024,7 @@ class DistributedTest:
             f"The {BACKEND} backend does not support creating subgroups on accelerator devices",
         )
         @require_exact_world_size(4)
-        def test_new_subgroups_with_group_param(self):
+        def test_new_subgroups_with_group_param(self, device):
             # Initialize global test environment
             self._init_global_test()
             # Set up GPU devices for each rank
@@ -6057,7 +6057,7 @@ class DistributedTest:
             f"The {BACKEND} backend does not support creating subgroups on CUDA devices",
         )
         @skip_if_no_gpu
-        def test_new_subgroups_group_size_exceeds_world_size(self):
+        def test_new_subgroups_group_size_exceeds_world_size(self, device):
             with self.assertRaisesRegex(ValueError, "must not exceed"):
                 dist.new_subgroups(100)
 
@@ -6067,7 +6067,7 @@ class DistributedTest:
         )
         @require_world_size(4)
         @skip_if_lt_x_gpu(4)
-        def test_new_subgroups_world_size_not_divisible_by_group_size(self):
+        def test_new_subgroups_world_size_not_divisible_by_group_size(self, device):
             expected_msg = f"The world size ({dist.get_world_size()}) must be divisible by 'group_size=3'"
             with self.assertRaisesRegex(
                 ValueError,
@@ -6082,7 +6082,7 @@ class DistributedTest:
         )
         @require_world_size(4)
         @skip_if_lt_x_gpu(4)
-        def test_new_subgroups_by_enumeration(self):
+        def test_new_subgroups_by_enumeration(self, device):
             _group, _group_id, rank = self._init_global_test()
             rank_to_GPU = init_multigpu_helper(dist.get_world_size(), BACKEND)
             device_id = rank_to_GPU[rank][0]
@@ -6108,7 +6108,9 @@ class DistributedTest:
         )
         @require_world_size(4)
         @skip_if_lt_x_gpu(4)
-        def test_new_subgroups_by_enumeration_input_rank_exceeds_world_size(self):
+        def test_new_subgroups_by_enumeration_input_rank_exceeds_world_size(
+            self, device
+        ):
             _group, group_id, _rank = self._init_global_test()
             init_multigpu_helper(dist.get_world_size(), BACKEND)
             world_size = get_world_size(group_id)
@@ -6126,7 +6128,7 @@ class DistributedTest:
             f"The {BACKEND} backend does not support creating subgroups on accelerator devices",
         )
         @skip_if_no_gpu
-        def test_new_subgroups_by_enumeration_negative_input_rank(self):
+        def test_new_subgroups_by_enumeration_negative_input_rank(self, device):
             self._init_global_test()
 
             with self.assertRaisesRegex(
@@ -6143,7 +6145,7 @@ class DistributedTest:
         )
         @require_world_size(4)
         @skip_if_lt_x_gpu(4)
-        def test_new_subgroups_overlap_not_allowed(self):
+        def test_new_subgroups_overlap_not_allowed(self, device):
             with self.assertRaisesRegex(
                 ValueError, "Rank 1 has appeared in both subgroup"
             ):
@@ -6156,7 +6158,7 @@ class DistributedTest:
             f"The {BACKEND} backend does not support creating subgroups on accelerator devices",
         )
         @skip_if_lt_x_gpu(2)
-        def test_periodic_model_averager(self):
+        def test_periodic_model_averager(self, device):
             rank = dist.get_rank()
             world_size = dist.get_world_size()
             rank_to_GPU = init_multigpu_helper(world_size, BACKEND)
@@ -6187,7 +6189,7 @@ class DistributedTest:
                         self.assertEqual(param.data, tensor)
 
         @skip_if_lt_x_gpu(2)
-        def test_periodic_model_averager_param_group(self):
+        def test_periodic_model_averager_param_group(self, device):
             rank = dist.get_rank()
             world_size = dist.get_world_size()
             rank_to_GPU = init_multigpu_helper(world_size, BACKEND)
@@ -6238,6 +6240,7 @@ class DistributedTest:
         @skip_if_lt_x_gpu(2)
         def test_1_level_hierarchical_model_averager_equivalent_to_periodic_model_averager(
             self,
+            device,
         ):
             rank = dist.get_rank()
             world_size = dist.get_world_size()
@@ -6281,7 +6284,7 @@ class DistributedTest:
         )
         @require_exact_world_size(4)
         @skip_if_lt_x_gpu(4)
-        def test_3_level_hierarchical_model_averager(self):
+        def test_3_level_hierarchical_model_averager(self, device):
             rank = dist.get_rank()
             world_size = dist.get_world_size()
             rank_to_GPU = init_multigpu_helper(world_size, BACKEND)
@@ -6368,7 +6371,7 @@ class DistributedTest:
             "Only Gloo, NCCL and XCCL backends support allReduce",
         )
         @skip_if_no_gpu
-        def test_broadcast_cuda(self):
+        def test_broadcast_cuda(self, device):
             group, group_id, rank = self._init_global_test()
             rank_to_GPU = init_multigpu_helper(dist.get_world_size(), BACKEND)
             device_id = rank_to_GPU[rank][0]
@@ -6380,9 +6383,8 @@ class DistributedTest:
             "Only Gloo, NCCL and XCCL backends will have allReduce tested",
         )
         @skip_if_no_gpu
-        def test_all_reduce_sum_cuda(self):
+        def test_all_reduce_sum_cuda(self, device):
             torch.accelerator.set_device_index(self.rank)
-
             group, group_id, rank = self._init_global_test()
             rank_to_GPU = init_multigpu_helper(dist.get_world_size(), BACKEND)
             self._test_all_reduce_helper(
@@ -6403,7 +6405,7 @@ class DistributedTest:
             "Only Gloo, NCCL and XCCL backends will have allReduce tested",
         )
         @skip_if_no_gpu
-        def test_all_reduce_sum_cuda_async(self):
+        def test_all_reduce_sum_cuda_async(self, device):
             torch.accelerator.set_device_index(self.rank)
             group, group_id, rank = self._init_global_test()
             rank_to_GPU = init_multigpu_helper(dist.get_world_size(), BACKEND)
@@ -6426,9 +6428,8 @@ class DistributedTest:
             "Only Gloo, NCCL and XCCL backends will have allReduce tested",
         )
         @skip_if_no_gpu
-        def test_all_reduce_sum_cuda_complex(self):
+        def test_all_reduce_sum_cuda_complex(self, device):
             torch.accelerator.set_device_index(self.rank)
-
             group, group_id, rank = self._init_global_test()
             rank_to_GPU = init_multigpu_helper(dist.get_world_size(), BACKEND)
             self._test_all_reduce_helper(
@@ -6449,8 +6450,8 @@ class DistributedTest:
             BACKEND != "gloo", "Only Gloo backend supports sparse all reduce"
         )
         @skip_if_no_gpu
-        def test_sparse_all_reduce_sum_cuda(self):
-            self._test_sparse_all_reduce_sum(lambda t: t.clone().to(device_type))
+        def test_sparse_all_reduce_sum_cuda(self, device):
+            self._test_sparse_all_reduce_sum(lambda t: t.clone().to())
 
 
         @skip_if_no_gpu
@@ -6460,7 +6461,7 @@ class DistributedTest:
         @skip_but_pass_in_sandcastle_if(
             BACKEND == "ucc" and IS_SANDCASTLE, "Skipped internally"
         )
-        def test_barrier_cuda(self):
+        def test_barrier_cuda(self, device):
             group, group_id, rank = self._init_global_test()
             rank_to_GPU = init_multigpu_helper(dist.get_world_size(), BACKEND)
             self._test_barrier_helper(group, group_id, rank, True, rank_to_GPU)
@@ -6470,7 +6471,7 @@ class DistributedTest:
         @skip_but_pass_in_sandcastle_if(
             BACKEND == "mpi", "MPI doesn't support GPU barrier"
         )
-        def test_barrier_group_cuda(self):
+        def test_barrier_group_cuda(self, device):
             group, group_id, rank = self._init_group_test()
             rank_to_GPU = init_multigpu_helper(dist.get_world_size(), BACKEND)
             self._test_barrier_helper(group, group_id, rank, True, rank_to_GPU)
@@ -6480,7 +6481,7 @@ class DistributedTest:
         @skip_but_pass_in_sandcastle_if(
             BACKEND == "mpi", "MPI doesn't support GPU barrier"
         )
-        def test_barrier_full_group_cuda(self):
+        def test_barrier_full_group_cuda(self, device):
             group, group_id, rank = self._init_full_group_test()
             rank_to_GPU = init_multigpu_helper(dist.get_world_size(), BACKEND)
             self._test_barrier_helper(group, group_id, rank, True, rank_to_GPU)
@@ -6490,7 +6491,7 @@ class DistributedTest:
             f"The {BACKEND} backend does not support DistributedDataParallel",
         )
         @skip_if_lt_x_gpu(int(os.environ["WORLD_SIZE"]))
-        def test_ddp_zero_output_features(self):
+        def test_ddp_zero_output_features(self, device):
             class ToyModel(nn.Module):
                 def __init__(self) -> None:
                     super().__init__()
@@ -6510,11 +6511,10 @@ class DistributedTest:
             f"The {BACKEND} backend does not support DistributedDataParallel",
         )
         @skip_if_lt_x_gpu(int(os.environ["WORLD_SIZE"]))
-        def test_DistributedDataParallel_non_default_stream(self):
-            stream = torch.Stream(device=f"{device_type}:{self.rank}")
-
+        def test_DistributedDataParallel_non_default_stream(self, device):
+            stream = self._acc_mod.Stream(self.rank)
             rank = self.rank
-            with stream:
+            with self._acc_mod.stream(stream):
                 net = torch.nn.parallel.DistributedDataParallel(
                     torch.nn.Linear(1, 1, bias=False).to(rank), device_ids=[rank]
                 )
@@ -6550,7 +6550,7 @@ class DistributedTest:
             f"The {BACKEND} backend does not support DDP communication hook on GPU/XPU devices",
         )
         @skip_if_lt_x_gpu(int(os.environ["WORLD_SIZE"]))
-        def test_ddp_comm_hook_logging(self):
+        def test_ddp_comm_hook_logging(self, device):
             hooks = [
                 default.allreduce_hook,
                 default.fp16_compress_hook,
@@ -6610,7 +6610,7 @@ class DistributedTest:
             self.assertEqual(ddp_logging_data.get("comm_hook", ""), "")
 
         @skip_if_lt_x_gpu(2)
-        def test_get_data_parallel_params(self):
+        def test_get_data_parallel_params(self, device):
             torch.accelerator.set_device_index(self.rank)
             model = TwoLinLayerNet().to(torch.accelerator.current_accelerator())
             # Parameters to ignore are in the format {module_name}.{param_name}
@@ -6642,7 +6642,7 @@ class DistributedTest:
 
 
         @skip_if_lt_x_gpu(2)
-        def test_ddp_apply_optim_in_backward(self):
+        def test_ddp_apply_optim_in_backward(self, device):
             for optim_cls, init_before in itertools.product(
                 [torch.optim.SGD, torch.optim.Adam], [True, False]
             ):
@@ -6654,7 +6654,7 @@ class DistributedTest:
                     )
 
         @skip_if_lt_x_gpu(2)
-        def test_ddp_apply_optim_in_backward_grad_as_bucket_view_false(self):
+        def test_ddp_apply_optim_in_backward_grad_as_bucket_view_false(self, device):
             for init_before in [True, False]:
                 self._test_ddp_apply_optim_in_backward(
                     optim_cls=torch.optim.SGD,
@@ -6664,11 +6664,12 @@ class DistributedTest:
                 )
 
         @skip_if_lt_x_gpu(2)
-        def test_ddp_apply_optim_in_backward_ignored_params(self):
+        def test_ddp_apply_optim_in_backward_ignored_params(self, device):
             torch.accelerator.set_device_index(self.rank)
             for init_before in [True, False]:
                 with self.subTest(init_before=init_before):
                     torch.manual_seed(self.rank)
+                    self._acc_mod.manual_seed(self.rank)
                     model = TwoLinLayerNet()
                     # Parameters to ignore are in the format {module_name}.{param_name}
                     params_to_ignore = ["a.weight"]
@@ -6709,10 +6710,10 @@ class DistributedTest:
 
 
         @skip_if_lt_x_gpu(2)
-        def test_ddp_native_mixed_precision_ignored_params(self):
+        def test_ddp_native_mixed_precision_ignored_params(self, device):
             rank = self.rank
             torch.manual_seed(rank)
-            torch.get_device_module(device_type).manual_seed(rank)
+            self._acc_mod.manual_seed(rank)
             torch.accelerator.set_device_index(rank)
             model = TwoLinLayerNet()
             model.register_buffer("buffer", torch.ones(5))
@@ -6748,6 +6749,7 @@ class DistributedTest:
         @skip_if_lt_x_gpu(2)
         def test_ddp_native_mixed_precision_no_grad_as_bucket_view_no_set_grad_none(
             self,
+            device,
         ):
             self._test_ddp_native_mixed_precision(
                 gradient_as_bucket_view=False,
@@ -6755,14 +6757,18 @@ class DistributedTest:
             )
 
         @skip_if_lt_x_gpu(2)
-        def test_ddp_native_mixed_precision_grad_as_bucket_view_no_set_grad_none(self):
+        def test_ddp_native_mixed_precision_grad_as_bucket_view_no_set_grad_none(
+            self, device
+        ):
             self._test_ddp_native_mixed_precision(
                 gradient_as_bucket_view=True,
                 set_grad_to_none=False,
             )
 
         @skip_if_lt_x_gpu(2)
-        def test_ddp_native_mixed_precision_grad_as_bucket_view_set_grad_to_none(self):
+        def test_ddp_native_mixed_precision_grad_as_bucket_view_set_grad_to_none(
+            self, device
+        ):
             self._test_ddp_native_mixed_precision(
                 gradient_as_bucket_view=True, set_grad_to_none=True
             )
@@ -6770,6 +6776,7 @@ class DistributedTest:
         @skip_if_lt_x_gpu(2)
         def test_ddp_native_mixed_precision_no_grad_as_bucket_view_set_grad_to_none(
             self,
+            device,
         ):
             self._test_ddp_native_mixed_precision(
                 gradient_as_bucket_view=True, set_grad_to_none=True
@@ -6780,7 +6787,7 @@ class DistributedTest:
             f"The {BACKEND} backend does not support DDP communication hook on GPU/XPU devices",
         )
         @skip_if_lt_x_gpu(int(os.environ["WORLD_SIZE"]))
-        def test_ddp_hook_parity_allreduce(self):
+        def test_ddp_hook_parity_allreduce(self, device):
             self._test_ddp_hook_parity(state=None, hook=default.allreduce_hook)
 
         @skip_but_pass_in_sandcastle_if(
@@ -6788,7 +6795,7 @@ class DistributedTest:
             f"The {BACKEND} backend does not support DDP communication hook on GPU/XPU devices",
         )
         @skip_if_lt_x_gpu(int(os.environ["WORLD_SIZE"]))
-        def test_ddp_hook_parity_allreduce_process_group(self):
+        def test_ddp_hook_parity_allreduce_process_group(self, device):
             # process_group is passed in to both DDP and comm. hook
             world_size = dist.get_world_size()
             rank_to_GPU = init_multigpu_helper(world_size, BACKEND)
@@ -6801,7 +6808,7 @@ class DistributedTest:
             f"The {BACKEND} backend does not support DDP communication hook on GPU/XPU devices",
         )
         @skip_if_lt_x_gpu(int(os.environ["WORLD_SIZE"]))
-        def test_ddp_hook_parity_powerSGD(self):
+        def test_ddp_hook_parity_powerSGD(self, device):
             for warm_start in [True, False]:
                 powersgd_state = powerSGD.PowerSGDState(
                     process_group=None,
@@ -6818,7 +6825,7 @@ class DistributedTest:
             f"The {BACKEND} backend does not support DDP communication hook on GPU/XPU devices",
         )
         @skip_if_lt_x_gpu(int(os.environ["WORLD_SIZE"]))
-        def test_ddp_hook_parity_post_localSGD(self):
+        def test_ddp_hook_parity_post_localSGD(self, device):
             # Although we start run local SGD at iteration 10, since we still use the global process group to run it,
             # the post-LocalSGD actually still allreduces gradients globally for the remaining iterations.
             state = post_localSGD.PostLocalSGDState(
@@ -6872,7 +6879,7 @@ class DistributedTest:
             "get_future is only supported on mpi, nccl, gloo and xccl",
         )
         @require_n_gpus_for_nccl_backend(2, BACKEND)
-        def test_accumulate_gradients_no_sync(self):
+        def test_accumulate_gradients_no_sync(self, device):
             """
             Runs _test_accumulate_gradients_no_sync using default inputs
             """
@@ -6886,7 +6893,7 @@ class DistributedTest:
             "get_future is only supported on mpi, nccl, gloo and xccl",
         )
         @require_n_gpus_for_nccl_backend(2, BACKEND)
-        def test_accumulate_gradients_no_sync_grad_is_view(self):
+        def test_accumulate_gradients_no_sync_grad_is_view(self, device):
             """
             Runs _test_accumulate_gradients_no_sync using default inputs
             """
@@ -6900,7 +6907,7 @@ class DistributedTest:
             "get_future is only supported on mpi, nccl, gloo and xccl",
         )
         @require_n_gpus_for_nccl_backend(2, BACKEND)
-        def test_accumulate_gradients_no_sync_allreduce_hook(self):
+        def test_accumulate_gradients_no_sync_allreduce_hook(self, device):
             """
             Runs multiple iterations on _test_accumulate_gradients_no_sync
             using allreduce hook and validates whether future result was properly
@@ -6931,7 +6938,7 @@ class DistributedTest:
             "get_future is only supported on mpi, nccl, gloo and xccl",
         )
         @require_n_gpus_for_nccl_backend(2, BACKEND)
-        def test_accumulate_gradients_no_sync_allreduce_with_then_hook(self):
+        def test_accumulate_gradients_no_sync_allreduce_with_then_hook(self, device):
             """
             Runs multiple iterations on _test_accumulate_gradients_no_sync using allreduce
             hook that also uses then callbacks. In first then callback result is multiplied
@@ -6968,7 +6975,7 @@ class DistributedTest:
             "get_future is only supported on mpi, nccl, gloo and xccl",
         )
         @require_n_gpus_for_nccl_backend(2, BACKEND)
-        def test_get_future(self):
+        def test_get_future(self, device):
             def mult(fut):
                 return [t * 3 for t in fut.wait()]
 
@@ -6993,7 +7000,7 @@ class DistributedTest:
             f"The {BACKEND} backend does not support DistributedDataParallel",
         )
         @skip_if_no_gpu
-        def test_DistributedDataParallel(self):
+        def test_DistributedDataParallel(self, device):
             _group, _group_id, rank = self._init_global_test()
             rank_to_GPU = init_multigpu_helper(dist.get_world_size(), BACKEND)
             gpus = list(rank_to_GPU[rank])
@@ -7021,17 +7028,17 @@ class DistributedTest:
                 self._test_DistributedDataParallel(
                     gpu_subset=gpus,
                     rank=rank,
-                    output_device=torch.device(device_type),
+                    output_device=torch.device(self._acc_type),
                     gradient_as_bucket_view=use_bucket_view,
                     static_graph=static_graph,
                 )
 
                 # test device_ids
-                gpus_list = [torch.device(device_type + ":" + str(i)) for i in gpus]
+                gpus_list = [torch.device(f"{self._acc_type}:{i}") for i in gpus]
                 self._test_DistributedDataParallel(
                     gpu_subset=gpus_list,
                     rank=rank,
-                    output_device=torch.device(device_type),
+                    output_device=torch.device(self._acc_type),
                     gradient_as_bucket_view=use_bucket_view,
                     static_graph=static_graph,
                 )
@@ -7042,9 +7049,8 @@ class DistributedTest:
             f"The {BACKEND} backend does not support DistributedDataParallel",
         )
         @skip_if_no_gpu
-        def test_DistributedDataParallel_with_amp_and_grad_is_view(self):
+        def test_DistributedDataParallel_with_amp_and_grad_is_view(self, device):
             torch.accelerator.set_device_index(self.rank)
-
             ddp_model_grad_not_view = self._test_DistributedDataParallel_with_amp(
                 grad_is_view=False
             )
@@ -7064,7 +7070,7 @@ class DistributedTest:
             BACKEND not in DistTestCases.backend_feature["ddp"],
             f"The {BACKEND} backend does not support DistributedDataParallel",
         )
-        def test_post_localSGD_optimizer_parity(self):
+        def test_post_localSGD_optimizer_parity(self, device):
             torch.accelerator.set_device_index(self.rank)
             self._test_post_localSGD_optimizer_parity(
                 self._create_periodic_model_averager,
