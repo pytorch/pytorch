@@ -435,7 +435,11 @@ DEFINE_DISPATCH(ldexp_stub);
 TORCH_IMPL_FUNC(sub_out) (
   const Tensor& self, const Tensor& other, const Scalar& alpha, const Tensor& result
 ) {
-  add_stub(device_type(), *this, -alpha);
+  // Negate in the arithmetic type, preserving -0 and avoiding integer overflow.
+  const auto neg_alpha = common_dtype() == kFloat && alpha.isIntegral(false)
+      ? Scalar(-alpha.to<float>())
+      : -alpha;
+  add_stub(device_type(), *this, neg_alpha);
   TORCH_INTERNAL_ASSERT(result.scalar_type() == output().dtype());
 }
 
@@ -1419,17 +1423,17 @@ static Tensor& comparison_op_(Tensor& self, const Tensor& other, OutImpl& out_im
 }
 
 template <typename OutImpl>
-static Tensor& comparison_op_out(Tensor& result, const Tensor& self, const Scalar& other, OutImpl& out_impl) {
+[[maybe_unused]] static Tensor& comparison_op_out(Tensor& result, const Tensor& self, const Scalar& other, OutImpl& out_impl) {
   return out_impl(result, self, wrapped_scalar_tensor(other));
 }
 
 template <typename OutImpl>
-static Tensor comparison_op(const Tensor& self, const Scalar& other, OutImpl& out_impl) {
+[[maybe_unused]] static Tensor comparison_op(const Tensor& self, const Scalar& other, OutImpl& out_impl) {
   return comparison_op(self, wrapped_scalar_tensor(other), out_impl);
 }
 
 template <typename OutImpl>
-static Tensor& comparison_op_(Tensor& self, const Scalar& other, OutImpl& out_impl) {
+[[maybe_unused]] static Tensor& comparison_op_(Tensor& self, const Scalar& other, OutImpl& out_impl) {
   return out_impl(self, self, wrapped_scalar_tensor(other));
 }
 

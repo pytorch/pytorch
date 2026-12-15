@@ -13,6 +13,7 @@ from torch.testing._internal.common_device_type import (
 from torch.testing._internal.common_methods_invocations import op_db
 from torch.testing._internal.common_utils import (
     decorateIf,
+    HardwareClassification,
     run_tests,
     TestCase,
     TestGradients,
@@ -49,6 +50,9 @@ _bwd_grad_all = {
     xfail("half"),
     xfail("cfloat"),
     xfail("chalf"),
+    # The gradient is the identity, like a plain dtype conversion's, which
+    # finite differences across the rounding do not reproduce.
+    xfail("_to_dtype_rounded"),
     skip("normal"),
     skip("normal", variant_name="number_mean"),
     skip("linalg.lstsq"),
@@ -57,6 +61,8 @@ _bwd_grad_all = {
 
 @unMarkDynamoStrictTest
 class TestBwdGradients(TestGradients):
+    hw_classification = HardwareClassification.ACCELERATOR
+
     # Tests that gradients are computed correctly
     @skipOps(
         _bwd_grad_all

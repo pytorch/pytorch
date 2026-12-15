@@ -450,23 +450,32 @@ PyObject* THPAutograd_initExtension(PyObject* _unused, PyObject* unused) {
       "_disable_profiler",
       disableProfiler,
       py::call_guard<py::gil_scoped_release>());
+  // Wrapped so that TORCH_WARN from preparing the trace reaches Python.
   m.def(
       "_prepare_profiler",
-      [](const ProfilerConfig& config,
-         const std::set<ActivityType>& activities,
-         const ActivityFilter& activity_filter,
-         const ProfilerExtensionMap& profiler_extensions) {
-        prepareProfiler(
-            config, activities, activity_filter, profiler_extensions);
-      },
+      torch::wrap_pybind_function_no_gil(
+          [](const ProfilerConfig& config,
+             const std::set<ActivityType>& activities,
+             const ActivityFilter& activity_filter,
+             const ProfilerExtensionMap& profiler_extensions) {
+            prepareProfiler(
+                config, activities, activity_filter, profiler_extensions);
+          }),
       py::arg("config"),
       py::arg("activities"),
       py::arg("activity_filter") = ActivityFilter{},
-      py::arg("profiler_extensions") = ProfilerExtensionMap{},
-      py::call_guard<py::gil_scoped_release>());
+      py::arg("profiler_extensions") = ProfilerExtensionMap{});
   m.def(
       "_toggle_collection_dynamic",
       toggleCollectionDynamic,
+      py::call_guard<py::gil_scoped_release>());
+  m.def(
+      "_toggle_python_collection_dynamic",
+      togglePythonCollectionDynamic,
+      py::call_guard<py::gil_scoped_release>());
+  m.def(
+      "_stop_profiler_collection",
+      stopProfilerCollection,
       py::call_guard<py::gil_scoped_release>());
   m.def("_is_kineto_stopped", isKinetoStopped);
   m.def("_add_metadata_json", addMetadataJson); // Only if `USE_KINETO` is set
@@ -836,18 +845,12 @@ static PyObject* set_autocast_dtype(
 
 static PyObject* is_any_autocast_enabled(PyObject* _unused, PyObject* arg) {
   HANDLE_TH_ERRORS
-  if (at::autocast::is_autocast_enabled(at::kCPU) ||
-      at::autocast::is_autocast_enabled(at::kCUDA) ||
-      at::autocast::is_autocast_enabled(at::kXPU) ||
-      at::autocast::is_autocast_enabled(at::kIPU) ||
-      at::autocast::is_autocast_enabled(at::kXLA) ||
-      at::autocast::is_autocast_enabled(at::kHPU) ||
-      at::autocast::is_autocast_enabled(at::kMTIA) ||
-      at::autocast::is_autocast_enabled(at::kPrivateUse1)) {
-    Py_RETURN_TRUE;
-  } else {
-    Py_RETURN_FALSE;
+  for (const auto& device_type : at::autocast::_AUTOCAST_SUPPORTED_DEVICES) {
+    if (at::autocast::is_autocast_enabled(device_type)) {
+      Py_RETURN_TRUE;
+    }
   }
+  Py_RETURN_FALSE;
   END_HANDLE_TH_ERRORS
 }
 

@@ -27,6 +27,7 @@ from torch._inductor.runtime.flydsl_cache import (
     run_cached_flydsl,
     run_flydsl_template,
 )
+from torch._inductor.runtime.hints import DeviceProperties
 from torch._inductor.select_algorithm import PartialRender
 from torch._inductor.test_case import TestCase
 from torch._inductor.utils import OrderedSet, run_and_get_code
@@ -402,6 +403,60 @@ class TestFlyDSLTemplate(TestCase):
             result = mm.get_flydsl_mm_template_kwargs(layout, mat1, mat2, True, True)
             self.assertEqual(result, [])
 
+    def test_grouped_mm_kwargs_pass_xcc_count(self):
+        from torch._inductor.heuristics.template import flydsl as flydsl_heuristics
+        from torch._inductor.kernel import mm_grouped
+        from torch._inductor.kernel.vendored_templates.flydsl import (
+            kernels as flydsl_kernels,
+        )
+
+        device = torch.device("cuda", 1)
+
+        def node(size):
+            return SimpleNamespace(
+                get_size=lambda: size,
+                get_dtype=lambda: torch.bfloat16,
+                get_device_or_error=lambda: device,
+            )
+
+        gemm_config = {"TILE_M": 128}
+        with (
+            mock.patch.object(
+                mm_grouped, "flydsl_xcc_count", return_value=4
+            ) as xcc_count,
+            mock.patch.dict(
+                flydsl_kernels.__dict__, {"GEMM_DTYPE_BF16": 2, "GEMM_DTYPE_FP16": 3}
+            ),
+            mock.patch.object(
+                flydsl_heuristics,
+                "get_grouped_gemm_configs",
+                return_value=[gemm_config],
+            ),
+            mock.patch.object(
+                flydsl_heuristics,
+                "is_grouped_gemm_config_valid_for_shape",
+                return_value=True,
+            ),
+        ):
+            mat_a, mat_b = node([512, 128]), node([4, 128, 256])
+            result = mm_grouped.get_flydsl_grouped_mm_template_kwargs(mat_a, mat_b)
+        self.assertEqual(len(result), 1)
+        self.assertEqual(result[0]["NUM_XCCS"], 4)
+        xcc_count.assert_called_once_with(device)
+
+    @parametrize("xcc_count,expected", ((None, 4), (0, 4), (1, 1), (2, 2)))
+    @parametrize("index,resolved_index", ((None, 0), (1, 1)))
+    def test_flydsl_xcc_count(self, xcc_count, expected, index, resolved_index):
+        from torch._inductor.utils import flydsl_xcc_count
+
+        # Without a reported XCC count, 128 CUs at 32 CUs per XCC gives 4.
+        props = SimpleNamespace(multi_processor_count=128, xcc_count=xcc_count)
+        with mock.patch.object(
+            DeviceProperties, "create", return_value=props
+        ) as create:
+            self.assertEqual(flydsl_xcc_count(torch.device("cuda", index)), expected)
+        create.assert_called_once_with(torch.device("cuda", resolved_index))
+
     @parametrize(
         "a_is_transposed,b_is_transposed",
         ((False, False), (False, True), (True, False), (True, True)),
@@ -438,6 +493,7 @@ class TestFlyDSLTemplate(TestCase):
             V.set_graph_handler(SimpleNamespace(sizevars=sizevars)),
             mock.patch.object(mm, "use_flydsl_gemm_template", return_value=True),
             mock.patch.object(mm, "is_unaligned", return_value=False),
+            mock.patch.object(mm, "flydsl_xcc_count", return_value=4) as xcc_count,
             mock.patch.object(
                 flydsl_heuristics, "get_gemm_configs", return_value=[gemm_config]
             ) as get_configs,
@@ -469,6 +525,8 @@ class TestFlyDSLTemplate(TestCase):
             self.assertEqual(len(result), 1)
             self.assertEqual(result[0]["A_IS_TRANSPOSED"], a_is_transposed)
             self.assertEqual(result[0]["B_IS_TRANSPOSED"], b_is_transposed)
+            self.assertEqual(result[0]["NUM_XCCS"], 4)
+            xcc_count.assert_called_once_with(layout.device)
             get_configs.assert_called_once_with(m, n, k, None)
             validate.assert_called_once_with(
                 m,
@@ -675,10 +733,10 @@ class TestFlyDSLTemplate(TestCase):
         self.assertEqual(len(converted), 4 if compile_only else 3)
 
     def test_precompile_flydsl_template(self):
-        from torch._subclasses.fake_tensor import FakeTensor
+        from torch._subclasses.fake_tensor import is_fake_tensor
 
         def kernel(mat1, bias, output, stream):
-            self.assertIsInstance(mat1, FakeTensor)
+            self.assertTrue(is_fake_tensor(mat1))
             self.assertEqual(mat1.shape, (2, 3))
             self.assertEqual(bias.dtype, torch.float32)
             self.assertEqual(output.stride(), (3, 1))
@@ -765,12 +823,12 @@ class TestFlyDSLTemplate(TestCase):
     @parametrize("raises", (False, True))
     def test_precompile_flydsl_restores_environment(self, raises):
         from torch._inductor.runtime.flydsl_cache import precompile_flydsl
-        from torch._subclasses.fake_tensor import FakeTensor
+        from torch._subclasses.fake_tensor import is_fake_tensor
 
         seen = []
 
         def kernel(*, mat1, output, stream, compile_only):
-            self.assertIsInstance(mat1, FakeTensor)
+            self.assertTrue(is_fake_tensor(mat1))
             self.assertEqual(mat1.shape, (2, 3))
             self.assertEqual(mat1.stride(), (4, 1))
             self.assertEqual(output.dtype, torch.bfloat16)
@@ -1527,6 +1585,73 @@ class TestFlyDSLTemplate(TestCase):
                 for field, value in zip(config_fields, expected_values):
                     self.assertIn(f"{field}: fx.Constexpr = {value}", code)
 
+    @_flydsl_mxfp8_wgrad_e2e
+    @parametrize("kernel", ("mm", "grouped_mm", "mxfp8_wgrad"))
+    @parametrize("num_xccs", (1, 4, 8))
+    def test_flydsl_forced_xcc_count_e2e(self, kernel, num_xccs):
+        from torch._inductor.heuristics.template import flydsl as flydsl_heuristics
+        from torch._inductor.kernel import mm_grouped
+        from torch._inductor.kernel.vendored_templates.flydsl import (
+            kernels as flydsl_kernels,
+        )
+        from torch._inductor.runtime import flydsl_cache
+
+        self._require_flydsl_gfx950()
+
+        # 128x128 tiles: 2048 x 2048 outputs are 256 workgroups, the fewest that
+        # BlockSwizzle spreads across XCCs, and only when GROUP_M > 0.
+        size, k = 2048, 128
+        mm_config = flydsl_heuristics.FlyDSLGemmConfig(GROUP_M=4)
+        grouped_config = flydsl_heuristics.FlyDSLGemmConfig(128, 128, 64, 2, 1, 4, 4)
+        run_cached_flydsl = flydsl_cache.run_cached_flydsl
+        launch_wgrad = flydsl_kernels.launch_mxfp8_wgrad_gfx950
+        params = []
+
+        def record_gemm(*args, **kwargs):
+            params.append(kwargs["constexpr_param"])
+            return run_cached_flydsl(*args, **kwargs)
+
+        def record_wgrad(*args, **kwargs):
+            params.append(args[6])
+            return launch_wgrad(*args, **kwargs)
+
+        with (
+            mock.patch.object(mm, "flydsl_xcc_count", return_value=num_xccs),
+            mock.patch.object(mm_grouped, "flydsl_xcc_count", return_value=num_xccs),
+            mock.patch.object(
+                flydsl_heuristics, "get_gemm_configs", return_value=[asdict(mm_config)]
+            ),
+            mock.patch.object(
+                flydsl_heuristics,
+                "get_grouped_gemm_configs",
+                return_value=[asdict(grouped_config)],
+            ),
+            mock.patch.object(flydsl_cache, "run_cached_flydsl", record_gemm),
+            mock.patch.object(
+                flydsl_kernels, "launch_mxfp8_wgrad_gfx950", record_wgrad
+            ),
+        ):
+            if kernel == "mm":
+                a = torch.randn(size, k, device="cuda", dtype=torch.bfloat16)
+                b = torch.randn(k, size, device="cuda", dtype=torch.bfloat16)
+                code = self._assert_compiled_mm(a, b, transpose_rhs=False)
+            elif kernel == "grouped_mm":
+                a = torch.randn(2 * size, k, device="cuda", dtype=torch.bfloat16)
+                b = torch.randn(2, k, size, device="cuda", dtype=torch.bfloat16)
+                offs = torch.tensor([size, 2 * size], device="cuda", dtype=torch.int32)
+                code = self._assert_compiled_grouped_mm(a, b, offs)
+            else:
+                inputs = self._make_mxfp8_wgrad_inputs([32, 96, 224, 160], 1408, 2048)
+                *args, reference = inputs
+                torch._dynamo.reset()
+                result, (code,) = run_and_get_code(
+                    torch.compile(self._scaled_grouped_mm_mxfp8), *args
+                )
+                self.assertEqual(result.float(), reference, atol=6e-2, rtol=6e-2)
+
+        self.assertIn(f"NUM_XCCS: fx.Constexpr = {num_xccs}", code)
+        self.assertEqual({param.num_xccs for param in params}, {num_xccs})
+
     @unittest.skipIf(not flydsl_utils.runtime_available(), "FlyDSL runtime unavailable")
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA/ROCm not available")
     @unittest.skipIf(torch.version.hip is None, "requires ROCm")
@@ -1879,7 +2004,7 @@ class TestFlyDSLTemplate(TestCase):
                 "is_mxfp8_grouped_gemm_config_valid_for_shape",
                 return_value=True,
             ),
-            mock.patch("torch.cuda.get_device_properties", props),
+            mock.patch.object(DeviceProperties, "create", props),
         ):
             result = mm_grouped.get_flydsl_mxfp8_grouped_mm_template_kwargs(
                 mat_a, mat_b, scale_a, scale_b, offs, layout, True
@@ -1892,7 +2017,7 @@ class TestFlyDSLTemplate(TestCase):
             [{"BLOCK_R": 256, "BLOCK_C": 256, "GEMM_G": g, "GEMM_N": n, "GEMM_K": k}],
         )
         configs.assert_called_once_with(512, n, k, g, 128)
-        props.assert_called_once_with(device.index)
+        props.assert_called_once_with(device)
 
     def _assert_compiled_mxfp8_grouped_mm(
         self, group_sizes, k, n, *, expect_flydsl: bool = True
@@ -2290,14 +2415,16 @@ class TestFlyDSLTemplate(TestCase):
                 _maybe_evaluate_static=lambda e: e if e.is_number else None
             ),
         )
-        props = mock.Mock(return_value=SimpleNamespace(multi_processor_count=128))
+        # The reported XCC count wins over the CU-based fallback (128 // 32 = 4).
+        device_props = SimpleNamespace(multi_processor_count=128, xcc_count=2)
+        props = mock.Mock(return_value=device_props)
         with (
             V.set_graph_handler(graph),
             mock.patch.object(
                 mm_grouped, "use_flydsl_gemm_template", return_value=True
             ),
             mock.patch.object(mm_grouped, "is_unaligned", return_value=False),
-            mock.patch("torch.cuda.get_device_properties", props),
+            mock.patch.object(DeviceProperties, "create", props),
         ):
             kwargs = mm_grouped.get_flydsl_mxfp8_wgrad_template_kwargs(
                 mat_a, mat_b, scale_a, scale_b, offs, layout, True
@@ -2312,9 +2439,9 @@ class TestFlyDSLTemplate(TestCase):
         )
         if case in accepted:
             self.assertEqual(
-                kwargs, [{"GEMM_N": n, "GEMM_K": k, "GEMM_G": g, "NUM_XCD": 4}]
+                kwargs, [{"GEMM_N": n, "GEMM_K": k, "GEMM_G": g, "NUM_XCCS": 2}]
             )
-            props.assert_called_once_with(device.index)
+            props.assert_called_once_with(device)
             for operand in operands:
                 operand.freeze_layout_with_exact_strides.assert_called_once_with(
                     operand.get_stride()
@@ -2407,14 +2534,14 @@ class TestFlyDSLTemplate(TestCase):
 
         small = make_mxfp8_wgrad_param(1408, 2048, 8, sc_pair=True)
         self.assertEqual(small.order, "lpt")
-        self.assertEqual((small.xcd_count, small.group_r, small.group_c), (8, 2, 2))
+        self.assertEqual((small.num_xccs, small.group_r, small.group_c), (8, 2, 2))
 
         large = make_mxfp8_wgrad_param(4096, 7168, 32, sc_pair=True)
         self.assertEqual(large.order, "idsel")
-        self.assertEqual((large.xcd_count, large.group_r, large.group_c), (8, 2, 2))
+        self.assertEqual((large.num_xccs, large.group_r, large.group_c), (8, 2, 2))
 
-        partitioned = make_mxfp8_wgrad_param(1408, 2048, 8, sc_pair=True, num_xcd=4)
-        self.assertEqual(partitioned.xcd_count, 4)
+        partitioned = make_mxfp8_wgrad_param(1408, 2048, 8, sc_pair=True, num_xccs=4)
+        self.assertEqual(partitioned.num_xccs, 4)
 
     @_flydsl_mxfp8_wgrad_e2e
     @parametrize(
@@ -2581,7 +2708,7 @@ print("completed")
             get_output=lambda: "output",
             kernel_name="kernel",
         )
-        namespace.update(GEMM_N=256, GEMM_K=384, GEMM_G=2, NUM_XCD=8)
+        namespace.update(GEMM_N=256, GEMM_K=384, GEMM_G=2, NUM_XCCS=8)
         exec(compile(source, "<flydsl wgrad template>", "exec"), namespace)
         return namespace
 
@@ -2731,6 +2858,58 @@ class TestFlyDSLHTIDevice(TestCase):
             bad_launches,
             0,
             msg=f"{bad_launches} of {launches} launches differ from the idle-GPU output",
+        )
+
+    @largeTensorTest("2GB", device="cuda")
+    @parametrize("dtype", (torch.bfloat16, torch.float16))
+    def test_hti_main_loop_with_several_workgroups_per_cu(self, device, dtype):
+        import flydsl.compiler as flyc
+        import flydsl.expr as fx
+
+        from torch._inductor.kernel.vendored_templates.flydsl.kernels.gemm_gfx950 import (
+            GEMM_DTYPE_BF16,
+            GEMM_DTYPE_FP16,
+            gemm_gfx950,
+            make_gemm_gfx950_param,
+        )
+
+        # The second wave group runs one barrier behind the first, so the first
+        # group refills B half 0 in the main loop while the second group may
+        # still have reads of it queued. With several of these small
+        # workgroups on each CU, a late read of K tile kt returns K tile kt + 2,
+        # the tile copied into that buffer.
+        # Inputs in {-1, 0, 1} keep every output exact.
+        m = n = 8192
+        k = 1024
+        param = make_gemm_gfx950_param(
+            dtype_id=GEMM_DTYPE_BF16 if dtype == torch.bfloat16 else GEMM_DTYPE_FP16,
+            tile_m=64,
+            tile_n=128,
+            tile_k=64,
+            m_waves=2,
+            n_waves=2,
+            use_half_tile_interleaved=True,
+            a_is_transposed=False,
+            b_is_transposed=True,
+        )
+        a = torch.randint(-1, 2, (m, k), device=device).to(dtype)
+        b = torch.randint(-1, 2, (n, k), device=device).to(dtype).t()
+        expected = (a.double() @ b.double()).to(dtype)
+        out = torch.empty(m, n, device=device, dtype=dtype)
+        args = [flyc.from_torch_tensor(t).mark_layout_dynamic() for t in (out, a, b)]
+        args.extend((param, fx.Stream(torch.cuda.current_stream(device).cuda_stream)))
+        launch = flyc.compile(gemm_gfx950, *args)
+        bad_launches = torch.zeros((), dtype=torch.int64, device=device)
+        launches = 500
+        for _ in range(launches):
+            out.fill_(float("nan"))
+            launch(*args)
+            bad_launches += (out != expected).any()
+        bad_launches = bad_launches.item()
+        self.assertEqual(
+            bad_launches,
+            0,
+            msg=f"{bad_launches} of {launches} launches are not exact",
         )
 
 
