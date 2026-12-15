@@ -40,7 +40,6 @@ if TYPE_CHECKING:
         functools as functools,
         heapq as heapq,
         io as io,
-        itertools as itertools,
         operator as operator,
         os as os,
         pytree as pytree,
@@ -148,11 +147,6 @@ def index(
     # Callers pass the message their sequence type raises in CPython, which is
     # not uniform: list/deque repr the value, tuple ignores it.
     raise ValueError(not_found_msg.format(item))
-
-
-def repeat(item: T, count: int) -> Iterator[T]:
-    for _ in range(count):
-        yield item
 
 
 def radians(x: float) -> float:

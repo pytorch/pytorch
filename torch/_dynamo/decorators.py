@@ -900,11 +900,6 @@ def substitute_in_graph(
                 f"substitute_in_graph expects a class but got {type(original_fn)!r}"
             )
 
-        from .variables.builder import ITERTOOLS_POLYFILLED_TYPE_IDS, ITERTOOLS_TYPE_IDS
-
-        if id(original_fn) in ITERTOOLS_TYPE_IDS:
-            ITERTOOLS_POLYFILLED_TYPE_IDS.add(id(original_fn))
-
     def wrapper(traceable_fn: Callable[_P, _R]) -> Callable[_P, _R]:
         if not is_function(traceable_fn):
             raise TypeError(
@@ -1022,10 +1017,7 @@ def _unregister_substitute_in_graph(original_fn: Callable[..., Any]) -> None:
         get_torch_obj_rule_map,
     )
     from torch._dynamo.variables import PolyfilledFunctionVariable
-    from torch._dynamo.variables.builder import (
-        ITERTOOLS_POLYFILLED_TYPE_IDS,
-        VariableBuilder,
-    )
+    from torch._dynamo.variables.builder import VariableBuilder
 
     handlers = PolyfilledFunctionVariable._get_polyfill_handlers()
     wrapped = handlers.get(original_fn)
@@ -1035,7 +1027,6 @@ def _unregister_substitute_in_graph(original_fn: Callable[..., Any]) -> None:
         _polyfilled_function_ids.remove(id(fn))
         get_torch_obj_rule_map().pop(fn, None)
         handlers.pop(fn, None)
-    ITERTOOLS_POLYFILLED_TYPE_IDS.discard(id(original_fn))
 
 
 # Helper function to flatten a tensor subclass and apply a function to

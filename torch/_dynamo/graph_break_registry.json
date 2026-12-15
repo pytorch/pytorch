@@ -3232,6 +3232,24 @@
       ]
     }
   ],
+  "GB4826": [
+    {
+      "Gb_type": "DSA: data-dependent truth value",
+      "Context": "str(x)",
+      "Explanation": "Truth value of a tensor inside a DSA builtin.",
+      "Hints": []
+    }
+  ],
+  "GB6907": [
+    {
+      "Gb_type": "DSA iterator limit exceeded",
+      "Context": "self.cpython_type.__name__",
+      "Explanation": "Dynamo stepped a DSA iterator too many times. This could mean that we have attempted to trace an infinite iterator.",
+      "Hints": [
+        "Your code may result in an error when running in eager. Please double check that your code doesn't contain a similar error when actually running eager/uncompiled. You can do this by removing the `torch.compile` call, or by using `torch.compiler.set_stance(\"force_eager\")`. "
+      ]
+    }
+  ],
   "GB2815": [
     {
       "Gb_type": "Call to a wrapped bound method",
@@ -4138,6 +4156,54 @@
       ]
     }
   ],
+  "GB8749": [
+    {
+      "Gb_type": "DSA iterator re-entered",
+      "Context": "self.cpython_type.__name__",
+      "Explanation": "next() was called on a DSA iterator from inside its own next().",
+      "Hints": [
+        "It may be possible to write Dynamo tracing rules for this code. Please report an issue to PyTorch if you encounter this graph break often and it is causing performance issues."
+      ]
+    }
+  ],
+  "GB7139": [
+    {
+      "Gb_type": "DSA iterator repr",
+      "Context": "self.cpython_type.__name__",
+      "Explanation": "Dynamo does not model the repr of this itertools object.",
+      "Hints": [
+        "It may be possible to write Dynamo tracing rules for this code. Please report an issue to PyTorch if you encounter this graph break often and it is causing performance issues."
+      ]
+    }
+  ],
+  "GB7310": [
+    {
+      "Gb_type": "DSA iterator resumed after an exception",
+      "Context": "self.cpython_type.__name__",
+      "Explanation": "An exception escaped this DSA iterator's next(). CPython can keep iterating, but the host generator is closed.",
+      "Hints": [
+        "It may be possible to write Dynamo tracing rules for this code. Please report an issue to PyTorch if you encounter this graph break often and it is causing performance issues."
+      ]
+    }
+  ],
+  "GB7795": [
+    {
+      "Gb_type": "DSA iterator escaped mid-iteration",
+      "Context": "self.cpython_type.__name__",
+      "Explanation": "Dynamo cannot rebuild this DSA iterator: {reason}.",
+      "Hints": [
+        "It may be possible to write Dynamo tracing rules for this code. Please report an issue to PyTorch if you encounter this graph break often and it is causing performance issues."
+      ]
+    },
+    {
+      "Gb_type": "DSA iterator escaped mid-iteration",
+      "Context": "self.cpython_type.__name__",
+      "Explanation": "Dynamo cannot rebuild a DSA iterator after it was advanced: its state lives in a host generator.",
+      "Hints": [
+        "It may be possible to write Dynamo tracing rules for this code. Please report an issue to PyTorch if you encounter this graph break often and it is causing performance issues."
+      ]
+    }
+  ],
   "GB0215": [
     {
       "Gb_type": "unsupported Tensor comparison op",
@@ -5017,6 +5083,26 @@
       "Hints": [
         "If you don't need to backward through the returned tensor, call .detach() before returning: `return loss.detach()`",
         "If you need to backward through the returned tensor, use retain_graph=True in autograd.grad()."
+      ]
+    }
+  ],
+  "GB4051": [
+    {
+      "Gb_type": "DSA: non-constant argument",
+      "Context": "str(x)",
+      "Explanation": "A DSA builtin needs a constant value here.",
+      "Hints": [
+        "It may be possible to write Dynamo tracing rules for this code. Please report an issue to PyTorch if you encounter this graph break often and it is causing performance issues."
+      ]
+    }
+  ],
+  "GB5363": [
+    {
+      "Gb_type": "DSA: unsupported call shape",
+      "Context": "{fn.__name__}(*{args}, **{kwargs})",
+      "Explanation": "Dynamo cannot reproduce CPython's error for this call.",
+      "Hints": [
+        "It may be possible to write Dynamo tracing rules for this code. Please report an issue to PyTorch if you encounter this graph break often and it is causing performance issues."
       ]
     }
   ],
