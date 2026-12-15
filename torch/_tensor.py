@@ -1597,15 +1597,16 @@ class Tensor(torch._C.TensorBase):
         of the current tensor to be exported to other libraries.
 
         This function will be called from the `from_dlpack` method
-        of the library that will consume the capsule. `from_dlpack` passes the current
-        stream to this method as part of the specification.
+        of the library that will consume the capsule. For CUDA tensors,
+        `from_dlpack` passes the current stream of the tensor's device.
+        The tensor's device does not have to be the current CUDA device.
 
         Args:
             stream (integer or None): An optional Python integer representing a
-                pointer to a CUDA stream. The current stream is synchronized with
-                this stream before the capsule is created, and since the capsule
-                shares its storage with the tensor this makes it safe to access from
-                both streams.  If -1 is passed then no synchronization is performed.
+                pointer to a CUDA stream on the tensor's device. The consumer
+                stream waits for work already queued on the current stream of the
+                tensor's device before accessing the shared storage. If -1 is
+                passed then no synchronization is performed.
                 If 1 (on CUDA) or 0 (on ROCM) then the default stream is used for
                 synchronization. This API intentionally slightly deviates from the DLPack
                 guidance: the default stream is -1 (stream-preserving; no cross-stream sync),

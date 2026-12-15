@@ -14,6 +14,7 @@ from torch.testing._internal.common_device_type import (
     onlyAccelerator,
     onlyCUDA,
     onlyNativeDeviceTypes,
+    onlyOn,
     skipCUDAIf,
     skipCUDAIfNotRocm,
     skipMeta,
@@ -511,10 +512,15 @@ class TestTorchDlPackDevice(TestCase):
         producer = torch.cuda.Stream(device=dev0)
         consumer = torch.cuda.Stream(device=dev0)
 
+        self.assertTrue(consumer.query())
         with torch.cuda.stream(producer):
-            x = torch.full((5,), 3, device=dev0)
+            x = torch.empty((5,), dtype=torch.int64, device=dev0)
+            # Keep the producer busy so the consumer's pending wait is observable.
+            torch.cuda._sleep(2**26)
+            x.fill_(3)
             with torch.cuda.device(dev1):
                 capsule = x.__dlpack__(stream=consumer.cuda_stream)
+                self.assertFalse(consumer.query())
                 self.assertEqual(torch.cuda.current_device(), dev1.index)
         with torch.cuda.stream(consumer):
             exported = from_dlpack(capsule)
