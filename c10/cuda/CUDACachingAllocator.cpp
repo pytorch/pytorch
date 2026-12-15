@@ -59,6 +59,7 @@
 
 TORCH_SDT_DEFINE_SEMAPHORE(malloc)
 TORCH_SDT_DEFINE_SEMAPHORE(free)
+TORCH_SDT_DEFINE_SEMAPHORE(gpu_reserved_memory_increase)
 
 // add these definitions so that we can compile with CUDA < 12.3
 // borrowed from
@@ -221,6 +222,7 @@ struct BlockPool {
   const bool is_small;
   PrivatePool* owner_PrivatePool;
   int64_t get_free_blocks_call_count{0};
+  int64_t* free_clock{nullptr};
 
   // Add a Block into blocks set with updating gc counter.
   std::pair<decltype(blocks)::iterator, bool> insert_into_blocks(Block* block);
@@ -251,6 +253,7 @@ struct Block {
   Block* next{nullptr}; // next block if split from a larger allocation
   int event_count{0}; // number of outstanding CUDA events
   int64_t gc_count_base{0}; // get_free_blocks_call_count when Block is inserted
+  int64_t free_tick{0};
   std::shared_ptr<GatheredContext> context_when_allocated;
   // only set for the first block in the segment (when prev == null)
   // this records the frame information when cudaMalloc was called
@@ -305,6 +308,9 @@ struct Block {
 std::pair<decltype(BlockPool::blocks)::iterator, bool> BlockPool::
     insert_into_blocks(Block* block) {
   block->gc_count_base = get_free_blocks_call_count;
+  if (free_clock) {
+    block->free_tick = ++*free_clock;
+  }
   auto inserted = blocks.insert(block);
   auto inserted_by_addr = blocks_by_addr.insert(block);
   TORCH_INTERNAL_ASSERT(inserted.second == inserted_by_addr.second);
@@ -690,6 +696,12 @@ struct ExpandableSegment {
     unmapHandles(begin, end);
     mapped_size_ -= (end - begin) * segment_size_;
     return rangeFromHandles(begin, end);
+  }
+
+  size_t unmappableBytes(SegmentRange range) const {
+    auto begin = segmentRight(range.ptr);
+    auto end = segmentLeft(range.ptr + range.size);
+    return begin >= end ? 0 : (end - begin) * segment_size_;
   }
 
   // Setup IPC sharing for range.
@@ -1107,14 +1119,14 @@ struct ExpandableSegment {
       }
     }
   }
-  size_t numSegments(size_t size) {
+  size_t numSegments(size_t size) const {
     return (size + segment_size_ - 1) / segment_size_;
   }
-  size_t segmentLeft(char* p) {
+  size_t segmentLeft(char* p) const {
     auto size = p - ptr();
     return size / segment_size_;
   }
-  size_t segmentRight(char* p) {
+  size_t segmentRight(char* p) const {
     auto size = p - ptr();
     return numSegments(size);
   }
@@ -1171,6 +1183,9 @@ struct ExpandableSegment {
   }
   SegmentRange unmap(SegmentRange range) {
     return SegmentRange(nullptr, 0);
+  }
+  size_t unmappableBytes(SegmentRange /*range*/) const {
+    return 0;
   }
   SegmentRange share(SegmentRange range, std::ostream& ss) {
     return SegmentRange(nullptr, 0);
@@ -1614,8 +1629,15 @@ class DeviceCachingAllocator {
   // try_mempool_fallback. Note: a non-empty list does NOT imply an active
   // CUDA stream capture; for that, see capture_tracker_ below.
   // Most of the time it's empty, so malloc can short-circuit on the hot path.
-  std::vector<std::pair<MempoolId_t, std::function<bool(cudaStream_t)>>>
-      allocation_scopes_;
+  struct AllocationScope {
+    std::function<bool(cudaStream_t)> filter;
+    // See beginAllocateToPool.
+    bool no_grow{false};
+    bool operator()(cudaStream_t stream) const {
+      return filter(stream);
+    }
+  };
+  std::vector<std::pair<MempoolId_t, AllocationScope>> allocation_scopes_;
 
   // Graph-specific capture state. CCA retains ownership of allocator Blocks.
   CUDAGraphMemory::CaptureTracker capture_tracker_;
@@ -1687,6 +1709,9 @@ class DeviceCachingAllocator {
   std::vector<OutOfMemoryObserver> oom_observers_;
   std::vector<OomRejectionObserver> oom_rejection_observers_;
 
+  AllocFailReclaimHook alloc_fail_reclaim_hook_;
+  int64_t free_clock_{0};
+
   std::vector<AllocatorTraceTracker> trace_trackers_;
 
   // mapping from block to a stream_set, containing streams on which the block
@@ -1713,6 +1738,8 @@ class DeviceCachingAllocator {
       : device_id(id),
         large_blocks(/*small=*/false),
         small_blocks(/*small=*/true) {
+    large_blocks.free_clock = &free_clock_;
+    small_blocks.free_clock = &free_clock_;
     C10_CUDA_CHECK(cudaGetDeviceProperties(&device_prop, id));
 
     setMemoryFraction(CUDAAllocatorConfig::per_process_memory_fraction());
@@ -1784,8 +1811,16 @@ class DeviceCachingAllocator {
 
   bool checkPoolLiveAllocations(
       MempoolId_t mempool_id,
-      const std::unordered_set<void*>& expected_live_allocations) const {
+      const std::unordered_set<void*>& expected_live_allocations,
+      bool include_in_flight) {
+    auto context =
+        include_in_flight ? maybeGatherContext(RecordContext::STATE) : nullptr;
     std::unique_lock<std::recursive_mutex> lock(mutex);
+    // Frees blocks whose other-stream uses finished, so only uses still in
+    // flight count as live. Not during a capture: it queries events.
+    if (include_in_flight && !capture_tracker_.hasActiveCaptures()) {
+      process_events(context);
+    }
 
     PrivatePool* pool = nullptr;
     auto pool_it = graph_pools.find(mempool_id);
@@ -1799,7 +1834,12 @@ class DeviceCachingAllocator {
     for (Block* b : active_blocks) {
       TORCH_INTERNAL_ASSERT(b != nullptr);
       TORCH_INTERNAL_ASSERT(b->pool != nullptr);
-      if (b->allocated && b->pool->owner_PrivatePool == pool) {
+      // With include_in_flight, a block freed while another stream still uses
+      // it (recordStream) counts as live.
+      bool live = b->allocated ||
+          (include_in_flight &&
+           (b->event_count > 0 || !b->stream_uses.empty()));
+      if (live && b->pool->owner_PrivatePool == pool) {
         if (!expected_live_allocations.contains(b->ptr)) {
           return false;
         }
@@ -1817,6 +1857,11 @@ class DeviceCachingAllocator {
 
   void attachOomRejectionObserver(OomRejectionObserver observer) {
     oom_rejection_observers_.emplace_back(std::move(observer));
+  }
+
+  AllocFailReclaimHook exchangeAllocFailReclaimHook(AllocFailReclaimHook hook) {
+    std::lock_guard<std::recursive_mutex> lock(mutex);
+    return std::exchange(alloc_fail_reclaim_hook_, std::move(hook));
   }
 
   void attachAllocatorTraceTracker(AllocatorTraceTracker tracker) {
@@ -1921,28 +1966,47 @@ class DeviceCachingAllocator {
     prepare_for_malloc(context, stream, has_active_captures);
 
     size_t size = round_size(orig_size);
-    auto& pool = get_pool(size, stream);
     const size_t alloc_size = get_allocation_size(size);
-    bool active_user_pool =
-        pool.owner_PrivatePool && pool.owner_PrivatePool->allocator();
-    // The expandable segments are only active on the default pool.
-    bool is_expandable_segments_active =
-        CUDAAllocatorConfig::expandable_segments() && !active_user_pool;
-    AllocParams params(
-        device_id,
-        size,
-        block_reuse_stream,
-        &pool,
-        alloc_size,
-        is_expandable_segments_active);
-    params.stat_types = get_stat_types_for_pool(pool);
+    auto params_for = [&](BlockPool& pool) {
+      bool active_user_pool =
+          pool.owner_PrivatePool && pool.owner_PrivatePool->allocator();
+      // The expandable segments are only active on the default pool.
+      bool is_expandable_segments_active =
+          CUDAAllocatorConfig::expandable_segments() && !active_user_pool;
+      AllocParams params(
+          device_id,
+          size,
+          block_reuse_stream,
+          &pool,
+          alloc_size,
+          is_expandable_segments_active);
+      params.stat_types = get_stat_types_for_pool(pool);
+      return params;
+    };
+    Route route = route_allocation(size, stream);
+    AllocParams params = params_for(*route.pool);
+
+#if TORCH_HAVE_SDT
+    // `allocated` is cumulative, so its delta is the memory newly reserved by
+    // this call even if the retry path below releases cached blocks.
+    const auto& reserved_stat =
+        stats.reserved_bytes[static_cast<size_t>(StatType::AGGREGATE)];
+    const int64_t reserved_before = reserved_stat.allocated;
+#endif
 
     // First, try to get a block from the existing pool.
-    bool block_found =
-        // Search pool
-        get_free_block(params)
-        // Trigger callbacks and retry search
-        || (trigger_free_memory_callbacks(params) && get_free_block(params));
+    bool block_found = get_free_block(params);
+    // If we did not find a block in the current pool and it is no_grow, search
+    // enclosing scopes.
+    while (!block_found && route.no_grow) [[unlikely]] {
+      route = route_allocation(size, stream, /*below=*/route.scope);
+      params = params_for(*route.pool);
+      block_found = get_free_block(params);
+    }
+
+    // Trigger callbacks and retry search
+    block_found = block_found ||
+        (trigger_free_memory_callbacks(params) && get_free_block(params));
 
     // Can't reuse an existing block; try to get a new one.
     if (!block_found) {
@@ -1979,13 +2043,21 @@ class DeviceCachingAllocator {
           block_found = alloc_block(params, false, context, lock);
         }
 
+        bool hook_retried = false;
+        if (!block_found && alloc_fail_reclaim_hook_ &&
+            C10_LIKELY(!is_capture_context()) &&
+            run_alloc_fail_reclaim_hook(params, context, lock)) {
+          hook_retried = true;
+          block_found = alloc_block(params, true, context, lock);
+        }
+
         // Free all non-split cached blocks and retry alloc. Only skip this
         // during actual graph capture; user mempools should be able to reclaim
         // cached memory.
         if (!block_found && C10_LIKELY(!is_capture_context())) {
           release_cached_blocks(context, {0, 0});
           drain_deferred_custom_frees_outside_lock(lock);
-          block_found = alloc_block(params, true, context, lock);
+          block_found = alloc_block(params, !hook_retried, context, lock);
         }
       }
     }
@@ -2205,6 +2277,22 @@ class DeviceCachingAllocator {
         params.block, params.size(), params.is_expandable_segments_active);
     Block* block = alloc_found_block(
         params, orig_size, std::move(context), split_remainder);
+#if TORCH_HAVE_SDT
+    if (TORCH_SDT_IS_ENABLED(gpu_reserved_memory_increase)) {
+      const int64_t reserved_increase =
+          reserved_stat.allocated - reserved_before;
+      if (reserved_increase > 0) {
+        TORCH_SDT_WITH_SEMAPHORE(
+            gpu_reserved_memory_increase,
+            block->ptr,
+            device_id,
+            orig_size,
+            size,
+            reserved_increase,
+            reinterpret_cast<uintptr_t>(stream));
+      }
+    }
+#endif
     if (has_active_captures) {
       capture_tracker_.recordAllocation(block, allocation_context);
     }
@@ -2318,6 +2406,16 @@ class DeviceCachingAllocator {
     bool active_pool = params.pool->owner_PrivatePool;
     if (!active_pool) {
       for (MempoolId_t mempool_id : use_on_oom_pools) {
+        // A no_grow pool's miss falls back here. Skip the pool: it was already
+        // searched, and beginAllocateToPool would reject it.
+        if (std::any_of(
+                allocation_scopes_.begin(),
+                allocation_scopes_.end(),
+                [&](const auto& scope) {
+                  return scope.first == mempool_id && scope.second.no_grow;
+                })) {
+          continue;
+        }
         auto tid = std::this_thread::get_id();
         auto filter = [tid](cudaStream_t) {
           return std::this_thread::get_id() == tid;
@@ -3397,7 +3495,8 @@ class DeviceCachingAllocator {
   // capture is in progress — see markCaptureBegin for that.
   void beginAllocateToPool(
       MempoolId_t mempool_id,
-      std::function<bool(cudaStream_t)> filter) {
+      std::function<bool(cudaStream_t)> filter,
+      bool no_grow = false) {
     std::lock_guard<std::recursive_mutex> lock(mutex);
     create_or_incref_pool(mempool_id);
     for (auto it = allocation_scopes_.begin(); it != allocation_scopes_.end();
@@ -3406,7 +3505,26 @@ class DeviceCachingAllocator {
           it->first != mempool_id,
           "beginAllocateToPool: already recording to mempool_id");
     }
-    allocation_scopes_.emplace_back(mempool_id, std::move(filter));
+    allocation_scopes_.emplace_back(
+        mempool_id, AllocationScope{std::move(filter), no_grow});
+  }
+
+  // Like beginAllocateToPool, but an allocation that finds no free block in
+  // the pool falls back to the enclosing scope's pool, or to the default pool.
+  void beginAllocateToPoolNoGrow(
+      MempoolId_t mempool_id,
+      std::function<bool(cudaStream_t)> filter) {
+    std::lock_guard<std::recursive_mutex> lock(mutex);
+    TORCH_CHECK(
+        !capture_tracker_.hasActiveCaptures(),
+        "beginAllocateToPoolNoGrow: not supported while a CUDA graph is being "
+        "captured on the device");
+    auto it = graph_pools.find(mempool_id);
+    TORCH_CHECK(
+        it == graph_pools.end() || !it->second->allocator(),
+        "beginAllocateToPoolNoGrow: not supported for a pool with a custom "
+        "allocator");
+    beginAllocateToPool(mempool_id, std::move(filter), /*no_grow=*/true);
   }
 
   // Ends the allocation-routing scope opened by beginAllocateToPool for
@@ -4188,28 +4306,45 @@ class DeviceCachingAllocator {
   }
 
   BlockPool& get_pool(size_t size, cudaStream_t stream) {
+    return *route_allocation(size, stream).pool;
+  }
+
+  // Where an allocation goes: the pool of the innermost scope below index
+  // `below` of allocation_scopes_ that routes the stream, else the default
+  // pool (scope -1).
+  struct Route {
+    BlockPool* pool;
+    int scope;
+    bool no_grow;
+  };
+  Route route_allocation(
+      size_t size,
+      cudaStream_t stream,
+      int below = std::numeric_limits<int>::max()) {
     // allocation_scopes_ tracks active mempool diversions (real captures or
     // user-managed pools via use_mem_pool / NCCL registration / inductor
     // warmup). When non-empty we route allocations into the matching private
     // pool. It is usually empty, so we can short-circuit on the common path.
     if (!allocation_scopes_.empty()) [[unlikely]] {
       // Search allocation_scopes_ in LIFO order.
-      for (auto& [pool_id, scope] : std::views::reverse(allocation_scopes_)) {
+      int i = std::min(below, static_cast<int>(allocation_scopes_.size()));
+      while (--i >= 0) {
+        auto& [pool_id, scope] = allocation_scopes_[i];
         if (scope(stream)) {
           auto it1 = graph_pools.find(pool_id);
           TORCH_INTERNAL_ASSERT(it1 != graph_pools.end());
           if (size <= kSmallSize) {
-            return it1->second->small_blocks;
+            return {&it1->second->small_blocks, i, scope.no_grow};
           } else {
-            return it1->second->large_blocks;
+            return {&it1->second->large_blocks, i, scope.no_grow};
           }
         }
       }
     }
     if (size <= kSmallSize) {
-      return small_blocks;
+      return {&small_blocks, -1, false};
     } else {
-      return large_blocks;
+      return {&large_blocks, -1, false};
     }
   }
 
@@ -4611,6 +4746,108 @@ class DeviceCachingAllocator {
       release_block(*it, context);
     }
     return true;
+  }
+
+  void collect_reclaim_candidates(
+      BlockPool& pool,
+      bool is_small_pool,
+      std::vector<Block*>& blocks,
+      std::vector<ReclaimCandidate>& candidates) {
+    for (Block* block : pool.blocks) {
+      const bool is_expandable = block->expandable_segment_ != nullptr;
+      size_t reclaimable = 0;
+      if (is_expandable) {
+        reclaimable = block->expandable_segment_->unmappableBytes(
+            SegmentRange{block->ptr, block->size});
+      } else if (!block->is_split()) {
+        reclaimable = block->size;
+      }
+      if (reclaimable == 0) {
+        continue;
+      }
+      candidates.push_back(ReclaimCandidate{
+          blocks.size(),
+          block->stream,
+          block->size,
+          reclaimable,
+          static_cast<size_t>(free_clock_ - block->free_tick),
+          is_expandable,
+          is_small_pool,
+          !is_expandable ||
+              block->expandable_segment_->getMappedSize() == reclaimable});
+      blocks.push_back(block);
+    }
+  }
+
+  size_t release_reclaim_candidate(
+      Block* block,
+      const std::shared_ptr<GatheredContext>& context) {
+    const size_t before = total_allocated_memory;
+    if (!block->expandable_segment_) {
+      release_block(block, context);
+      return before - total_allocated_memory;
+    }
+    unmap_block(block, context);
+    if (!block->prev && !block->next) {
+      release_expandable_segment(block);
+    }
+    return before - total_allocated_memory;
+  }
+
+  std::vector<size_t> call_alloc_fail_reclaim_hook(
+      const ReclaimContext& reclaim_context,
+      c10::ArrayRef<ReclaimCandidate> candidates) {
+    try {
+      return alloc_fail_reclaim_hook_(reclaim_context, candidates);
+    } catch (const std::exception& e) {
+      TORCH_WARN_ONCE(
+          "Alloc-fail reclaim hook threw; falling back to the full cache "
+          "release: ",
+          e.what());
+    } catch (...) {
+      TORCH_WARN_ONCE(
+          "Alloc-fail reclaim hook threw; falling back to the full cache "
+          "release.");
+    }
+    return {};
+  }
+
+  bool run_alloc_fail_reclaim_hook(
+      const AllocParams& p,
+      const std::shared_ptr<GatheredContext>& context,
+      std::unique_lock<std::recursive_mutex>& lock) {
+    auto drain_deferred_frees = c10::make_scope_exit(
+        [&]() { drain_deferred_custom_frees_outside_lock(lock); });
+    std::vector<Block*> blocks;
+    std::vector<ReclaimCandidate> candidates;
+    collect_reclaim_candidates(large_blocks, false, blocks, candidates);
+    collect_reclaim_candidates(small_blocks, true, blocks, candidates);
+    if (candidates.empty()) {
+      return false;
+    }
+    const ReclaimContext reclaim_context{
+        device_id,
+        p.stream(),
+        p.size(),
+        p.alloc_size,
+        total_allocated_memory,
+        allowed_memory_maximum,
+        &stats,
+        device_prop.totalGlobalMem,
+        p.pool->is_small,
+        p.is_expandable_segments_active};
+    const std::vector<size_t> chosen =
+        call_alloc_fail_reclaim_hook(reclaim_context, candidates);
+    std::vector<bool> released(blocks.size(), false);
+    size_t freed = 0;
+    for (const size_t id : chosen) {
+      if (id >= blocks.size() || released[id]) {
+        continue;
+      }
+      released[id] = true;
+      freed += release_reclaim_candidate(blocks[id], context);
+    }
+    return freed > 0;
   }
 
   /**
@@ -5099,6 +5336,9 @@ class NativeCachingAllocator : public CUDAAllocator {
   // allows this allocator to be turned on and off programmatically
   bool enable_ = true;
 
+  AllocFailReclaimHook alloc_fail_reclaim_hook_;
+  std::mutex alloc_fail_reclaim_hook_mutex_;
+
   // Shard allocation region to have independent mutexes to reduce contention.
   static constexpr size_t kNumMutexShard = 67;
 
@@ -5146,12 +5386,17 @@ class NativeCachingAllocator : public CUDAAllocator {
   }
 
   void init(int device_count) override {
+    std::lock_guard<std::mutex> lock(alloc_fail_reclaim_hook_mutex_);
     const auto size = static_cast<int64_t>(device_allocator.size());
     if (size < device_count) {
       device_allocator.resize(device_count);
       for (const auto i : c10::irange(size, device_count)) {
         device_allocator[i] = std::make_unique<DeviceCachingAllocator>(
             static_cast<c10::DeviceIndex>(i));
+        if (alloc_fail_reclaim_hook_) {
+          device_allocator[i]->exchangeAllocFailReclaimHook(
+              alloc_fail_reclaim_hook_);
+        }
       }
     }
   }
@@ -5387,9 +5632,10 @@ class NativeCachingAllocator : public CUDAAllocator {
   bool checkPoolLiveAllocations(
       c10::DeviceIndex device,
       MempoolId_t mempool_id,
-      const std::unordered_set<void*>& expected_live_allocations) override {
+      const std::unordered_set<void*>& expected_live_allocations,
+      bool include_in_flight) override {
     return device_allocator[device]->checkPoolLiveAllocations(
-        mempool_id, expected_live_allocations);
+        mempool_id, expected_live_allocations, include_in_flight);
   }
 
   void attachOutOfMemoryObserver(OutOfMemoryObserver observer) override {
@@ -5401,6 +5647,18 @@ class NativeCachingAllocator : public CUDAAllocator {
   void attachOomRejectionObserver(OomRejectionObserver observer) override {
     for (auto& allocator : device_allocator) {
       allocator->attachOomRejectionObserver(observer);
+    }
+  }
+
+  void setAllocFailReclaimHook(AllocFailReclaimHook hook) override {
+    std::vector<AllocFailReclaimHook> previous;
+    {
+      std::lock_guard<std::mutex> lock(alloc_fail_reclaim_hook_mutex_);
+      previous.reserve(device_allocator.size() + 1);
+      previous.push_back(std::exchange(alloc_fail_reclaim_hook_, hook));
+      for (auto& allocator : device_allocator) {
+        previous.push_back(allocator->exchangeAllocFailReclaimHook(hook));
+      }
     }
   }
 
@@ -5432,6 +5690,13 @@ class NativeCachingAllocator : public CUDAAllocator {
       TORCH_CHECK(false, "invalid device pointer: ", ptr);
     }
     return device_allocator[block->device]->getBaseAllocation(block, outSize);
+  }
+
+  bool mappedBySelf(const void* ptr) {
+    Block* block = get_allocated_block(ptr);
+    return block != nullptr &&
+        !(block->pool->owner_PrivatePool &&
+          block->pool->owner_PrivatePool->allocator());
   }
 
   ShareableHandle shareIpcHandle(void* ptr) override {
@@ -5671,6 +5936,15 @@ class NativeCachingAllocator : public CUDAAllocator {
       std::function<bool(cudaStream_t)> filter) override {
     assertValidDevice(device);
     device_allocator[device]->beginAllocateToPool(
+        std::move(mempool_id), std::move(filter));
+  }
+
+  void beginAllocateToPoolNoGrow(
+      c10::DeviceIndex device,
+      MempoolId_t mempool_id,
+      std::function<bool(cudaStream_t)> filter) override {
+    assertValidDevice(device);
+    device_allocator[device]->beginAllocateToPoolNoGrow(
         std::move(mempool_id), std::move(filter));
   }
 
@@ -5956,6 +6230,10 @@ void local_raw_delete(void* ptr) {
 }
 
 } // namespace Native
+
+bool isMappedByNativeAllocator(const void* ptr) {
+  return Native::allocator.mappedBySelf(ptr);
+}
 
 } // namespace cuda::CUDACachingAllocator
 
