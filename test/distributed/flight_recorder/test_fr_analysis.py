@@ -731,28 +731,33 @@ class FlightRecorderIncompleteRanksTest(TestCase):
             MatchState.SIZE_OR_SYNTAX_MISMATCH,
         )
 
-    def _p2p_batch(self, peer):
-        details = self._details(ranks=(0, 1), expected=(0, 1, 2))
-        for rank, dump in enumerate(details.values()):
-            if rank == 1 and peer == 2:
+    def _p2p_coalesced_details(self, version, ops_by_rank, expected=(0, 1)):
+        details = self._details(ranks=tuple(ops_by_rank), expected=expected)
+        for rank, ops in ops_by_rank.items():
+            dump = details[f"rank_{rank}"]
+            dump["version"] = version
+            if not ops:
                 dump["entries"] = []
                 continue
-            name = f"send 0->{peer}" if rank == 0 else "recv 1<-0"
-            entry = self._entry(0, 0, state="completed", name=name)
-            entry["is_p2p"] = True
-            dump["entries"] = [
-                entry,
-                self._entry(1, 0, state="completed", name="coalesced"),
-            ]
+            entries = []
+            for idx, spec in enumerate(ops):
+                name, overrides = (spec, {}) if isinstance(spec, str) else spec
+                entry = self._entry(idx, 0, state="completed", name=name)
+                entry["is_p2p"] = True
+                entry.update(overrides)
+                entries.append(entry)
+            marker = self._entry(len(entries), 0, state="completed", name="coalesced")
+            if version == "2.6":
+                marker["profiling_name"] = "nccl:coalesced"
+            entries.append(marker)
+            dump["entries"] = entries
         return details
 
     @parametrize("version", ["2.6", "2.8"])
     def test_p2p_batch_with_all_peers_present_is_still_matched(self, version):
-        details = self._p2p_batch(peer=1)
-        for dump in details.values():
-            dump["version"] = version
-            if version == "2.6":
-                dump["entries"][-1]["profiling_name"] = "nccl:coalesced"
+        details = self._p2p_coalesced_details(
+            version, {0: ["send 0->1"], 1: ["recv 1<-0"]}, expected=(0, 1, 2)
+        )
         db, logs = self._analyze(details, version)
         self.assertEqual(len(db.collectives), 1)
         self.assertTrue(db.collectives[0].pass_check)
@@ -761,7 +766,10 @@ class FlightRecorderIncompleteRanksTest(TestCase):
         self.assertNotIn("Too many mismatches", logs)
 
     def test_p2p_batch_with_missing_peer_is_not_a_match(self):
-        db, logs = self._analyze(self._p2p_batch(peer=2))
+        details = self._p2p_coalesced_details(
+            self.version, {0: ["send 0->2"], 1: []}, expected=(0, 1, 2)
+        )
+        db, logs = self._analyze(details)
         self.assertFalse(any(c.pass_check for c in db.collectives))
         self.assertIn("Incomplete dump matching: 1", logs)
         self.assertNotIn("Too many mismatches", logs)
@@ -769,16 +777,14 @@ class FlightRecorderIncompleteRanksTest(TestCase):
         self.assertTrue(all(call.collective_id is None for call in db.ncclcalls))
 
     def test_p2p_batch_still_reports_present_peer_mismatch(self):
-        details = self._p2p_batch(peer=1)
-        missing = self._entry(0, 0, state="completed", name="send 0->2")
-        present = self._entry(1, 0, state="completed", name="send 0->1")
-        missing["is_p2p"] = present["is_p2p"] = True
-        details["rank_0"]["entries"] = [
-            missing,
-            present,
-            self._entry(2, 0, state="completed", name="coalesced"),
-        ]
-        details["rank_1"]["entries"][0]["output_sizes"] = [[9]]
+        details = self._p2p_coalesced_details(
+            self.version,
+            {
+                0: ["send 0->2", "send 0->1"],
+                1: [("recv 1<-0", {"output_sizes": [[9]]})],
+            },
+            expected=(0, 1, 2),
+        )
         db, logs = self._analyze(details)
         self.assertIn("MISMATCH", logs)
         self.assertFalse(any(c.pass_check for c in db.collectives))
@@ -801,29 +807,13 @@ class FlightRecorderIncompleteRanksTest(TestCase):
             with self.assertRaises(AssertionError) as error:
                 analyze_trace([trace_dir, "-p", "rank_"])
         message = str(error.exception)
-        self.assertIn("ranks {2}", message)
-        self.assertIn("--allow-incomplete-ranks", message)
-        self.assertIn("skipped as unreadable", message)
-        self.assertIn("rank_2", message)
-
-    def _p2p_coalesced_details(self, version, ops_by_rank):
-        details = self._details(ranks=(0, 1), expected=(0, 1))
-        for rank, ops in ops_by_rank.items():
-            dump = details[f"rank_{rank}"]
-            dump["version"] = version
-            entries = []
-            for idx, spec in enumerate(ops):
-                name, overrides = (spec, {}) if isinstance(spec, str) else spec
-                entry = self._entry(idx, 0, state="completed", name=name)
-                entry["is_p2p"] = True
-                entry.update(overrides)
-                entries.append(entry)
-            marker = self._entry(len(entries), 0, state="completed", name="coalesced")
-            if version == "2.6":
-                marker["profiling_name"] = "nccl:coalesced"
-            entries.append(marker)
-            dump["entries"] = entries
-        return details
+        for expected in (
+            "ranks {2}",
+            "--allow-incomplete-ranks",
+            "skipped as unreadable",
+            "rank_2",
+        ):
+            self.assertIn(expected, message)
 
     @parametrize("version", ["2.6", "2.8"])
     def test_coalesced_recv_any_source_does_not_self_match(self, version):
@@ -874,21 +864,21 @@ class FlightRecorderIncompleteRanksTest(TestCase):
         self.assertFalse(any(c.pass_check for c in db_bad.collectives))
         self.assertIn("MISMATCH", logs_bad)
 
+    @parametrize("version", ["2.6", "2.8"])
+    def test_p2p_mismatch_against_exhausted_peer_does_not_keyerror(self, version):
+        details = self._p2p_coalesced_details(
+            version, {0: ["send 0->1"], 1: ["recv 1<-0", "send 1->0"]}
+        )
+        db, _ = self._analyze(details, version)
+        self.assertEqual(len(db.ncclcalls), 2)
+        self.assertTrue(all(call.collective_id is None for call in db.ncclcalls))
+
 
 instantiate_parametrized_tests(FlightRecorderIncompleteRanksTest)
 
 
 class FlightRecorderCulpritReportTest(TestCase):
-    """What fr_trace prints about a mismatched collective: who, what, and where."""
-
     version = "2.8"
-
-    @staticmethod
-    def _frames(line):
-        return [
-            {"name": "all_reduce", "filename": "distributed_c10d.py", "line": 1},
-            {"name": "_train_step", "filename": "recipe.py", "line": line},
-        ]
 
     def _entry(self, seq, name="all_reduce", state="completed", line=132):
         entry = create_one_entry(
@@ -903,54 +893,54 @@ class FlightRecorderCulpritReportTest(TestCase):
             input_dtypes=["Float"],
             output_dtypes=["Float"],
         )
-        entry["frames"] = self._frames(line)
+        entry["frames"] = [
+            {"name": "all_reduce", "filename": "distributed_c10d.py", "line": 1},
+            {"name": "_train_step", "filename": "recipe.py", "line": line},
+        ]
         entry["retired"] = state == "completed"
         return entry
 
-    def _details(self, last):
-        # Two completed all_reduces, then rank-specific entries at sequence 2.
-        details = {}
+    def _analyze(self, last, drop=()):
         ranks = str(sorted(last))
-        for rank in sorted(last):
-            entries = [self._entry(0), self._entry(1), last[rank]]
-            details[f"rank_{rank}"] = {
-                "rank": rank,
+        details = {
+            f"rank_{r}": {
+                "rank": r,
                 "version": self.version,
-                "entries": entries,
+                "entries": [self._entry(0), self._entry(1), last[r]],
                 "pg_config": {"0": {"name": "0", "desc": "default_pg", "ranks": ranks}},
             }
-        return details
-
-    def _analyze(self, details):
+            for r in sorted(last)
+            if r not in drop
+        }
+        args = JobConfig().parse_args(["--allow-incomplete-ranks"])
         with self.assertLogs("Flight Recorder", level="INFO") as logs:
-            build_db(
-                details,
-                JobConfig().parse_args(["--allow-incomplete-ranks"]),
-                self.version,
-            )
-        return "\n".join(logs.output)
+            build_db(details, args, self.version)
+        joined = "\n".join(logs.output)
+        error_lines = [line for line in joined.splitlines() if "error msg:" in line]
+        return joined, error_lines
 
     def test_culprit_entry_and_stack_are_printed(self):
         last = {r: self._entry(2, state="scheduled") for r in (0, 1, 3)}
         last[2] = self._entry(2, name="broadcast", state="scheduled", line=130)
-        logs = self._analyze(self._details(last))
-        self.assertIn("Culprit rank 2; Error type: COLLECTIVE_TYPE_MISMATCH", logs)
-        self.assertIn("reference rank: 0", logs)
-        self.assertIn("collective stack trace (reference rank 0)", logs)
-        self.assertIn("_train_step at recipe.py:132", logs)
-        self.assertIn("culprit rank 2 entry: gloo:broadcast, state scheduled", logs)
-        self.assertIn("culprit rank 2 stack trace", logs)
-        self.assertIn("_train_step at recipe.py:130", logs)
+        logs, _ = self._analyze(last)
+        for expected in (
+            "Culprit rank 2; Error type: COLLECTIVE_TYPE_MISMATCH",
+            "reference rank: 0",
+            "collective stack trace (reference rank 0)",
+            "_train_step at recipe.py:132",
+            "culprit rank 2 entry: gloo:broadcast, state scheduled",
+            "culprit rank 2 stack trace",
+            "_train_step at recipe.py:130",
+        ):
+            self.assertIn(expected, logs)
         self.assertNotIn("state differs only", logs)
 
-    def test_state_only_difference_is_not_a_culprit_next_to_a_type_mismatch(self):
-        # Rank 0 completed its all_reduce, rank 1 issued a broadcast instead, and
-        # rank 3's all_reduce is still 'scheduled' behind it.
+    def test_state_only_differences(self):
+        # Next to a type mismatch, state-only difference is reported separately.
         last = {r: self._entry(2) for r in (0, 2)}
         last[1] = self._entry(2, name="broadcast", line=130)
         last[3] = self._entry(2, state="scheduled")
-        logs = self._analyze(self._details(last))
-        error_lines = [line for line in logs.splitlines() if "error msg:" in line]
+        logs, error_lines = self._analyze(last)
         self.assertEqual(len(error_lines), 1)
         self.assertIn(
             "Culprit rank 1; Error type: COLLECTIVE_TYPE_MISMATCH", error_lines[0]
@@ -964,56 +954,46 @@ class FlightRecorderCulpritReportTest(TestCase):
         self.assertIn("culprit rank 1 stack trace", logs)
         self.assertNotIn("culprit rank 3", logs)
 
-    def test_state_only_differences_are_still_culprits_on_their_own(self):
-        last = {r: self._entry(2) for r in (0, 1, 2)}
-        last[3] = self._entry(2, state="scheduled", line=140)
-        logs = self._analyze(self._details(last))
-        self.assertIn("Culprit rank 3; Error type: COLLECTIVE_STATE_MISMATCH", logs)
-        self.assertNotIn("state differs only", logs)
-        self.assertIn("_train_step at recipe.py:140", logs)
+        # On its own, a state-only difference is still named as culprit.
+        solo = {r: self._entry(2) for r in (0, 1, 2)}
+        solo[3] = self._entry(2, state="scheduled", line=140)
+        solo_logs, _ = self._analyze(solo)
+        self.assertIn(
+            "Culprit rank 3; Error type: COLLECTIVE_STATE_MISMATCH", solo_logs
+        )
+        self.assertNotIn("state differs only", solo_logs)
+        self.assertIn("_train_step at recipe.py:140", solo_logs)
 
     def test_reference_rank_in_the_minority_is_the_culprit(self):
-        # Rank 0 (the reference: its dump loads first) is the one that issued a
-        # broadcast; ranks 1-3 agree on all_reduce. Blaming 1-3 would be wrong.
         last = {r: self._entry(2, state="scheduled") for r in (1, 2, 3)}
         last[0] = self._entry(2, name="broadcast", state="scheduled", line=130)
-        logs = self._analyze(self._details(last))
-        error_line = next(line for line in logs.splitlines() if "error msg:" in line)
+        logs, (error_line,) = self._analyze(last)
         self.assertIn(
             "Culprit rank 0; Error type: COLLECTIVE_TYPE_MISMATCH", error_line
         )
         self.assertIn("the majority of readable dumps (ranks [1, 2, 3])", error_line)
         self.assertNotIn("Culprit rank 1", error_line)
-        self.assertIn("_train_step at recipe.py:130", logs)  # reference = culprit stack
+        self.assertIn("_train_step at recipe.py:130", logs)
         self.assertIn("majority rank 1 stack trace", logs)
 
     def test_even_split_names_no_culprit(self):
-        # Two dumps (ranks 2 and 3 have none), and they disagree.
         last = {r: self._entry(2, state="scheduled") for r in (0, 2, 3)}
         last[1] = self._entry(2, name="broadcast", state="scheduled", line=130)
-        details = self._details(last)
-        for missing in ("rank_2", "rank_3"):
-            details.pop(missing)
-        logs = self._analyze(details)
-        error_line = next(line for line in logs.splitlines() if "error msg:" in line)
+        logs, (error_line,) = self._analyze(last, drop=(2, 3))
         self.assertNotIn("Culprit rank", error_line)
-        self.assertIn(
+        for expected in (
             "No culprit named: the readable dumps disagree without a majority",
-            error_line,
-        )
-        self.assertIn("Ranks [0] recorded 'gloo:all_reduce'", error_line)
-        self.assertIn("rank 1 recorded 'gloo:broadcast'", error_line)
+            "Ranks [0] recorded 'gloo:all_reduce'",
+            "rank 1 recorded 'gloo:broadcast'",
+        ):
+            self.assertIn(expected, error_line)
         self.assertIn("differing rank 1 stack trace", logs)
         self.assertIn("_train_step at recipe.py:130", logs)
 
-        # 2 vs 2 with distinct differing ops: still no culprit, listed in rank order.
         split_last = {r: self._entry(2, state="scheduled") for r in (0, 2)}
         split_last[1] = self._entry(2, name="broadcast", state="scheduled", line=130)
         split_last[3] = self._entry(2, name="all_gather", state="scheduled", line=131)
-        split_logs = self._analyze(self._details(split_last))
-        split_line = next(
-            line for line in split_logs.splitlines() if "error msg:" in line
-        )
+        _, (split_line,) = self._analyze(split_last)
         self.assertIn("No culprit named", split_line)
         self.assertLess(
             split_line.index("rank 1 recorded"), split_line.index("rank 3 recorded")
@@ -1046,13 +1026,12 @@ class FlightRecorderHookShapeTest(TestCase):
             backend="nccl2",
         )
 
-    def _build_db(self, entries_per_rank, version=None):
-        v = version or self.version
+    def _build_db(self, entries_per_rank):
         details = copy.deepcopy(LOADED_FR_DETAIL_TEMPLATE)
         for rank, entries in enumerate(entries_per_rank):
-            details[f"dump_file_rank_{rank}"]["version"] = v
+            details[f"dump_file_rank_{rank}"]["version"] = self.version
             details[f"dump_file_rank_{rank}"]["entries"] = entries
-        return build_db(details, JobConfig().parse_args([]), v)
+        return build_db(details, JobConfig().parse_args([]), self.version)
 
     def _build_db_symmetric(self, entries):
         # Both ranks recorded the same thing, so anything build_db reports is
@@ -1120,45 +1099,6 @@ class FlightRecorderHookShapeTest(TestCase):
                 [self._entry(0, name, input_sizes, output_sizes, 1)]
             )
             self.assertEqual([c.pass_check for c in db.collectives], [False], msg=name)
-
-    @parametrize("version", ["2.6", "2.8"])
-    def test_p2p_mismatch_against_exhausted_peer_does_not_keyerror(self, version):
-        # Rank 0 finishes and is popped from all_ops before rank 1 tries its
-        # extra send back to rank 0.
-        def p2p(record_id, name, p2p_seq_id, is_p2p=True):
-            entry = create_one_entry(
-                record_id,
-                name,
-                [[8]],
-                [[8]],
-                state="scheduled",
-                p2p_seq_id=p2p_seq_id,
-                collective_seq_id=1,
-                input_dtypes=["Float"],
-                output_dtypes=["Float"],
-                backend="nccl2",
-            )
-            entry["is_p2p"] = is_p2p
-            return entry
-
-        coalesced = p2p(1, "coalesced", 1, is_p2p=False)
-        coalesced2 = p2p(2, "coalesced", 1, is_p2p=False)
-        if version == "2.6":
-            coalesced["profiling_name"] = "nccl:coalesced"
-            coalesced2["profiling_name"] = "nccl:coalesced"
-
-        db = self._build_db(
-            [
-                [p2p(0, "send 0->1", 1), coalesced],
-                [p2p(0, "recv 1<-0", 1), p2p(1, "send 1->0", 1), coalesced2],
-            ],
-            version=version,
-        )
-        self.assertEqual(len(db.ncclcalls), 2)
-        self.assertTrue(all(call.collective_id is None for call in db.ncclcalls))
-
-
-instantiate_parametrized_tests(FlightRecorderHookShapeTest)
 
 
 if __name__ == "__main__":

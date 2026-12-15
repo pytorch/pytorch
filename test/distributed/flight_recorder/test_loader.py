@@ -130,6 +130,9 @@ class FlightRecorderLoaderTest(TestCase):
         ("restart2.rank_1", "2.9"),
     ]
 
+    def _ns(self, trace_dir, prefix="rank_", restart=None):
+        return argparse.Namespace(trace_dir=trace_dir, prefix=prefix, restart=restart)
+
     def _write_restarts(self, trace_dir, names=_RESTARTS):
         for name, version in names:
             with open(os.path.join(trace_dir, name), "wb") as output:
@@ -140,7 +143,6 @@ class FlightRecorderLoaderTest(TestCase):
     @parametrize(
         "restart,files,ranks,version",
         [
-            # Default: the attempt with the most dumps.
             (None, ["rank_0", "rank_1", "rank_2"], [0, 1, 2], "2.8"),
             (1, ["restart1.rank_0"], [0], "2.8"),
             (2, ["restart2.rank_0", "restart2.rank_1"], [0, 1], "2.9"),
@@ -150,11 +152,7 @@ class FlightRecorderLoaderTest(TestCase):
         with tempfile.TemporaryDirectory() as trace_dir:
             self._write_restarts(trace_dir)
             for prefix in ("rank_", None):
-                details, got_version = read_dir(
-                    argparse.Namespace(
-                        trace_dir=trace_dir, prefix=prefix, restart=restart
-                    )
-                )
+                details, got_version = read_dir(self._ns(trace_dir, prefix, restart))
                 self.assertEqual(sorted(details), files)
                 self.assertEqual(sorted(d["rank"] for d in details.values()), ranks)
                 self.assertEqual(got_version, version)
@@ -172,18 +170,12 @@ class FlightRecorderLoaderTest(TestCase):
                 ],
             )
             for arg_prefix in (prefix, None):
-                details, version = read_dir(
-                    argparse.Namespace(trace_dir=trace_dir, prefix=arg_prefix)
-                )
+                details, version = read_dir(self._ns(trace_dir, arg_prefix))
                 self.assertEqual(
                     sorted(details), [f"restart1.{prefix}0", f"restart1.{prefix}1"]
                 )
                 self.assertEqual(version, "2.9")
-                details0, _ = read_dir(
-                    argparse.Namespace(
-                        trace_dir=trace_dir, prefix=arg_prefix, restart=0
-                    )
-                )
+                details0, _ = read_dir(self._ns(trace_dir, arg_prefix, restart=0))
                 self.assertEqual(sorted(details0), [f"{prefix}0", f"{prefix}1"])
 
     def test_read_dir_skips_files_that_are_not_dumps(self):
@@ -193,18 +185,14 @@ class FlightRecorderLoaderTest(TestCase):
                 with open(os.path.join(trace_dir, name), "wb") as output:
                     output.write(b"partial")
             for prefix in ("rank_", None):
-                details, _ = read_dir(
-                    argparse.Namespace(trace_dir=trace_dir, prefix=prefix)
-                )
+                details, _ = read_dir(self._ns(trace_dir, prefix))
                 self.assertEqual(sorted(details), ["rank_0", "rank_1"])
 
     def test_read_dir_without_the_requested_restart(self):
         with tempfile.TemporaryDirectory() as trace_dir:
             self._write_restarts(trace_dir)
             with self.assertRaisesRegex(AssertionError, "no dumps of restart 3"):
-                read_dir(
-                    argparse.Namespace(trace_dir=trace_dir, prefix="rank_", restart=3)
-                )
+                read_dir(self._ns(trace_dir, "rank_", restart=3))
 
     def test_read_dump_preserves_pickle_errors_and_scopes_skipped_files(self):
         with tempfile.TemporaryDirectory() as trace_dir:
