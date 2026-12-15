@@ -44,6 +44,7 @@ from torch._refs import (
     roll as decomp_roll,
 )
 from torch.fx.experimental.symbolic_shapes import (
+    guard_int,
     guard_or_false,
     optimization_hint,
     statically_known_true,
@@ -52,6 +53,7 @@ from torch.fx.experimental.symbolic_shapes import (
 
 from . import config, inductor_prims
 from .utils import (
+    _use_conv_autotune_backend,
     is_bf16x9_matmul,
     is_gpu,
     needs_fallback_due_to_atomic_add_limitations,
@@ -526,6 +528,126 @@ def empty_permuted(
         for p, l in enumerate(physical_layout):
             perm[l] = p
         return torch.empty([size[l] for l in physical_layout], **kwargs).permute(perm)
+
+
+# Longest kernel lowered to shifted multiply-adds; wider kernels keep the extern kernel
+# because each tap adds a shifted load and padded taps split into multiple kernels past
+# realize_opcount_threshold. 4 covers short convs in linear attention and state space layers.
+_MAX_SHIFTED_CONV1D_WIDTH = 4
+
+
+@register_decomposition([aten.convolution])
+def convolution(
+    input: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor | None,
+    stride: list[int],
+    padding: list[int],
+    dilation: list[int],
+    transposed: bool,
+    output_padding: list[int],
+    groups: int,
+) -> torch.Tensor:
+    """Lower a short depthwise conv1d on CUDA to one fp32 multiply-add per kernel tap, so
+    Inductor fuses it with its neighbors (e.g. a causal pad and a SiLU). Its backward stays
+    ATen's convolution_backward.
+
+    Example, kernel width 2, padding 1, x[B, C, T] -> out[B, C, T + 1]:
+
+        out[:, c, t] = w[c, 0, 0] * x[:, c, t - 1] + w[c, 0, 1] * x[:, c, t]
+        taps outside x (x[:, c, -1] and x[:, c, T]) add 0, as in ATen
+    """
+    if (
+        not config.decompose_short_depthwise_conv1d
+        or input.device.type != "cuda"
+        # Not measured on ROCm yet.
+        or torch.version.hip is not None
+        or weight.device != input.device
+        or (bias is not None and bias.device != input.device)
+        or input.dtype not in (torch.float16, torch.bfloat16, torch.float32)
+        or weight.dtype != input.dtype
+        or (bias is not None and (bias.dtype != input.dtype or bias.dim() != 1))
+        or transposed
+        or input.dim() != 3
+        or weight.dim() != 3
+        or len(stride) != 1
+        or len(padding) != 1
+        or len(dilation) != 1
+        or len(output_padding) != 1
+        # Under max-autotune, the multiply-adds below count as a Triton conv backend.
+        or (
+            (config.max_autotune or config.max_autotune_gemm)
+            and not _use_conv_autotune_backend("TRITON")
+        )
+    ):
+        return NotImplemented
+
+    # The kernel width sets the number of taps. A symbolic width (a weight passed as a graph
+    # input under dynamic=True) is checked on its hint, then specialized once all checks pass.
+    kernel_width, pad = weight.size(2), padding[0]
+    width_hint = (
+        kernel_width.hint if isinstance(kernel_width, torch.SymInt) else kernel_width
+    )
+    if not (
+        width_hint is not None
+        and 1 <= width_hint <= _MAX_SHIFTED_CONV1D_WIDTH
+        and isinstance(pad, int)
+        and pad >= 0
+    ):
+        return NotImplemented
+
+    # ATen makes these checks too, but fake tensors skip some of them for unbacked sizes, and a
+    # direct make_fx call runs this function before any of them.
+    out_width = input.size(2) + 2 * pad - kernel_width + 1
+    if not (
+        statically_known_true(sym_eq([stride[0], dilation[0]], [1, 1]))
+        # Depthwise: each channel has its own filter. One channel (groups == 1) stays on cuDNN.
+        and statically_known_true(groups > 1)
+        and statically_known_true(
+            sym_eq([input.size(1), weight.size(0), weight.size(1)], [groups, groups, 1])
+        )
+        and (bias is None or statically_known_true(sym_eq(bias.size(0), groups)))
+        and statically_known_true(output_padding[0] >= 0)
+        and statically_known_true(out_width >= 1)
+        # An empty sequence is allowed only in an empty batch.
+        and (
+            statically_known_true(input.size(2) > 0)
+            or statically_known_true(input.size(0) == 0)
+        )
+    ):
+        return NotImplemented
+
+    # TODO: fuse conv(padding=3)[..., :T] + SiLU into one kernel. Each padded tap adds a
+    # two-sided mask, so Inductor writes an fp32 partial sum starting at 3 taps
+    # (realize_opcount_threshold): 110 us vs 47 us with pad outside ([1, 4096, 8192] bf16,
+    # GB300); needs a per-tap mask merge in pointwise lowering. Until then, fp16 keeps cuDNN
+    # here to avoid an H100 forward regression (172.7 vs 182.9 us; GB300 wins 159.2 -> 109.1 us).
+    if input.dtype == torch.float16 and pad > 0 and width_hint >= 3:
+        return NotImplemented
+
+    # TODO: save the conv output in training. The min-cut partitioner recomputes the taps for
+    # the next op's backward (e.g. SiLU): +40 us at the same shape. The fix would be in the
+    # partitioner, e.g. no recompute of nodes whose original_aten is a conv.
+
+    kernel_width = guard_int(kernel_width)
+
+    # Tap k reads x[t + k - pad]. Pad after the multiply, so an inf weight never multiplies a
+    # padded 0 (inf * 0 = nan).
+    x = input.float()
+    taps = []
+    for k in range(kernel_width):
+        tap = x * weight[:, :, k].float()
+        if pad > 0:
+            tap = aten.constant_pad_nd(tap, [pad, pad])
+        taps.append(tap[:, :, k : k + out_width])
+
+    out = functools.reduce(operator.add, taps)
+
+    if bias is not None:
+        out = out + bias.float()[:, None]
+
+    # Contiguous, as ATen's conv1d: without padding, the taps keep the input's strides.
+    return out.to(input.dtype).contiguous()
 
 
 @register_decomposition([aten.convolution_backward])
