@@ -8,6 +8,7 @@ import os
 import re
 import sys
 import traceback
+import typing
 import unittest
 import unittest.mock as mock
 from unittest.mock import patch
@@ -202,6 +203,37 @@ class DecoratorTests(PytreeRegisteringTestCase):
         # the template has two such lines, indented differently.
         source = linecache.getline(wrapper_frame.filename, wrapper_frame.lineno)
         self.assertEqual(source.rstrip("\n"), lines[call])
+
+    @parametrize("stance", typing.get_args(torch._dynamo.eval_frame.StanceStr))
+    def test_disable_installs_stance_callback(self, stance):
+        # A disabled function runs with no callback (None), except under
+        # eager_on_recompile, which runs cached compiled code (False).
+        from torch._C._dynamo.eval_frame import get_eval_frame_callback
+
+        @torch._dynamo.disable
+        def callback_inside():
+            return get_eval_frame_callback()
+
+        with torch.compiler.set_stance(stance):
+            expected = False if stance == "eager_on_recompile" else None
+            self.assertIs(callback_inside(), expected)
+        self.assertIsNone(callback_inside())
+
+    def test_set_stance_rejects_invalid_stance(self):
+        from torch._C._dynamo.eval_frame import get_eval_frame_callback
+
+        @torch._dynamo.disable
+        def callback_inside():
+            return get_eval_frame_callback()
+
+        stance: typing.Any = "forced_eager"
+        with torch.compiler.set_stance("eager_on_recompile"):
+            with self.assertRaisesRegex(RuntimeError, "invalid torch.compile stance"):
+                torch.compiler.set_stance(stance)
+            # The previous stance, and its callback, stay in place.
+            eval_frame = torch._dynamo.eval_frame
+            self.assertEqual(eval_frame._stance.stance, "eager_on_recompile")
+            self.assertIs(callback_inside(), False)
 
     def test_disable_ignores_outer_wraps(self):
         def orig_inner():
