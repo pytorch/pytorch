@@ -2078,7 +2078,8 @@ SeqNr|OrigAten|SrcFn|FwdSrcFn
         torch._dynamo.reset()
         counter = CompileCounterWithBackend("aot_eager")
         opt_f = torch.compile(f, backend=counter, dynamic=False)
-        opt_f(torch.zeros(3), torch.zeros(3))
+        # Keep storage offsets fixed so only the overlap changes.
+        opt_f(torch.zeros(4)[:3].detach(), torch.zeros(4)[1:].detach())
 
         base = torch.zeros(4)
         base_ref = base.clone()
