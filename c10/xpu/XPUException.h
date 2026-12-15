@@ -1,7 +1,7 @@
 #pragma once
 
+#include <c10/macros/Macros.h>
 #include <c10/util/Exception.h>
-#include <c10/xpu/XPUMacros.h>
 #include <sycl/sycl.hpp>
 
 #include <cstddef>
@@ -15,7 +15,7 @@ namespace c10::xpu {
 
 // Identifies an async handler's error summary by its exception type.
 // Remains catchable as sycl::exception.
-class C10_XPU_API AsyncSummaryError : public sycl::exception {
+class C10_EXPORT AsyncSummaryError : public sycl::exception {
  public:
   explicit AsyncSummaryError(const std::string& message)
       : sycl::exception(sycl::make_error_code(sycl::errc::runtime), message) {}
