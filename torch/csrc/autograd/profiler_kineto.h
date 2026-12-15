@@ -127,6 +127,7 @@ struct TORCH_API ProfilerResult {
   }
 
   void save(const std::string& path);
+  void savePerfetto(const std::string& path);
 #ifdef USE_KINETO
   const std::vector<const libkineto::ITraceActivity*>* traceActivities();
 #endif

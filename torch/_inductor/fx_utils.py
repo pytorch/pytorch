@@ -28,7 +28,11 @@ from torch._dispatch.python import enable_python_dispatcher
 from torch._higher_order_ops.user_kernel_hop import is_user_kernel_mutation_hop
 from torch._inductor.fx_passes.control_dependencies import control_deps
 from torch._library.utils import zip_schema
-from torch._subclasses.fake_tensor import disable_fake_tensor_cache, FakeTensorMode
+from torch._subclasses.fake_tensor import (
+    disable_fake_tensor_cache,
+    FakeTensorMode,
+    is_python_fake_tensor_mode,
+)
 from torch.fx.experimental.proxy_tensor import (
     _coor_device_index_is_current,
     _coor_enabled,
@@ -703,7 +707,7 @@ class FakeTensorUpdater:
         self, node: torch.fx.Node, args: tuple[Any, ...], kwargs: dict[str, Any]
     ) -> Any:
         with V.fake_mode, enable_python_dispatcher(), contextlib.ExitStack() as stack:
-            if isinstance(V.fake_mode, FakeTensorMode) and self._node_invokes_subgraph(
+            if is_python_fake_tensor_mode(V.fake_mode) and self._node_invokes_subgraph(
                 node, *args, **kwargs
             ):
                 # HOP cache reconstruction does not preserve view/output aliases.
