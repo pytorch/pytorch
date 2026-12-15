@@ -538,7 +538,6 @@
   "test/test_mps.py",
   "test/test_multiprocessing.py",
   "test/test_nestedtensor.py",
-  "test/test_nn.py",
   "test/test_numa_binding.py",
   "test/test_numba_integration.py",
   "test/test_numpy_interop.py",
