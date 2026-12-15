@@ -6,7 +6,7 @@ AlbertForMaskedLM,pass,4,397,0
 
 
 
-AllenaiLongformerBase,pass,9,2407,0
+AllenaiLongformerBase,pass,8,2407,0
 
 
 
@@ -14,7 +14,7 @@ BartForCausalLM,pass,7,67,4
 
 
 
-BertForMaskedLM,pass,5,940,0
+BertForMaskedLM,pass,4,940,0
 
 
 
@@ -26,11 +26,11 @@ DebertaV2ForMaskedLM,pass_due_to_skip,0,0,0
 
 
 
-DistilBertForMaskedLM,pass,5,494,0
+DistilBertForMaskedLM,pass,4,494,0
 
 
 
-DistillGPT2,pass,8,540,0
+DistillGPT2,pass,7,540,0
 
 
 
@@ -38,15 +38,15 @@ ElectraForCausalLM,pass,4,324,0
 
 
 
-GPT2ForSequenceClassification,pass,6,1544,0
+GPT2ForSequenceClassification,pass,5,1544,0
 
 
 
-GoogleFnet,pass,5,573,0
+GoogleFnet,pass,4,573,0
 
 
 
-LayoutLMForMaskedLM,pass,5,1057,0
+LayoutLMForMaskedLM,pass,4,1057,0
 
 
 
@@ -58,11 +58,11 @@ MBartForCausalLM,pass,7,67,4
 
 
 
-MT5ForConditionalGeneration,pass,5,1776,0
+MT5ForConditionalGeneration,pass,4,1776,0
 
 
 
-MegatronBertForCausalLM,pass,5,1940,0
+MegatronBertForCausalLM,pass,4,1940,0
 
 
 
@@ -90,15 +90,15 @@ Qwen/Qwen3.5-0.8B,eager_fail_to_run,0,0,0
 
 
 
-RobertaForCausalLM,pass,5,954,0
+RobertaForCausalLM,pass,4,954,0
 
 
 
-T5ForConditionalGeneration,pass,5,1239,0
+T5ForConditionalGeneration,pass,4,1239,0
 
 
 
-T5Small,pass,5,1239,0
+T5Small,pass,4,1239,0
 
 
 
@@ -110,11 +110,11 @@ XGLMForCausalLM,pass,6,,
 
 
 
-XLNetLMHeadModel,pass,5,1875,0
+XLNetLMHeadModel,pass,4,1875,0
 
 
 
-YituTechConvBert,pass,5,1527,0
+YituTechConvBert,pass,4,1527,0
 
 
 
