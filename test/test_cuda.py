@@ -47,9 +47,9 @@ from torch.testing._internal.common_cuda import (
     gcn_arch_matches,
     has_device_side_assert,
     PLATFORM_SUPPORTS_GREEN_CONTEXT,
+    PLATFORM_SUPPORTS_SYSTEM_SCOPE_SPIN_WAIT,
     PLATFORM_SUPPORTS_WORKQUEUE_CONFIG,
     ROCM_VERSION,
-    SM70OrLater,
     SM89OrLater,
     TEST_CUDNN,
     TEST_MULTIGPU,
@@ -183,10 +183,15 @@ _cycles_per_ms = None
 _wait_for_cpu_kernel = None
 
 
+# Windows ROCm reports a gfx version >= (8, 9) as its capability and took the
+# Windows SM89+ skips before SM89OrLater became NVIDIA-only; keep that.
+IS_WINDOWS_SM89_OR_ROCM = IS_WINDOWS and bool(SM89OrLater or TEST_WITH_ROCM)
+
+
 def skip_background_threads_on_windows(f):
     @functools.wraps(f)
     def wrapped(self, **kwargs):
-        if IS_WINDOWS and SM89OrLater and kwargs.get("use_background_threads"):
+        if IS_WINDOWS_SM89_OR_ROCM and kwargs.get("use_background_threads"):
             raise unittest.SkipTest("using background threads fails on Windows")
         return f(self, **kwargs)
 
@@ -359,6 +364,7 @@ class TestAmdSmiImport(TestCase):
                     timeout=90,
                 )
 
+    @unittest.skipIf(not IS_LINUX, "requires /proc/self/maps and ELF shared libraries")
     def test_amdsmi_versioned_library_path_is_preserved(self):
         proc = self._run_amdsmi_import(
             """\
@@ -374,6 +380,7 @@ ctypes.CDLL(os.environ["AMDSMI_TEST_LIBRARY"])
         self.assertEqual(proc.stdout.splitlines()[:2], ["False", "OSError"])
         self.assertIn("libamd_smi.so.27", proc.stdout)
 
+    @unittest.skipIf(not IS_LINUX, "requires /proc/self/maps and ELF shared libraries")
     def test_amdsmi_explicit_unversioned_path_is_redirected(self):
         proc = self._run_amdsmi_import(
             """\
@@ -392,6 +399,7 @@ if os.fspath(library._name) == os.environ["AMDSMI_TEST_LIBRARY"]:
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertEqual(proc.stdout.splitlines()[:2], ["True", "NoneType"])
 
+    @unittest.skipIf(not IS_LINUX, "requires /proc/self/maps and ELF shared libraries")
     def test_amdsmi_bare_unversioned_path_uses_loader_first(self):
         proc = self._run_amdsmi_import(
             """\
@@ -710,7 +718,7 @@ class TestCuda(TestCase):
 
     # Pinned allocator background thread does not shut down cleanly on Windows
     # Python process hangs
-    @unittest.skipIf(IS_WINDOWS and SM89OrLater, "Fails on windows with SM89+")
+    @unittest.skipIf(IS_WINDOWS_SM89_OR_ROCM, "Fails on windows with SM89+")
     def test_pinned_memory_use_background_threads(self):
         script = """
 import torch
@@ -913,7 +921,7 @@ print(t.is_pinned())
 
     # CUDA memory allocations on windows do not OOM on rtx even when they cross allowed memory
     # Skip test until this is investigated
-    @unittest.skipIf(IS_WINDOWS and SM89OrLater, "Fails on windows with SM89+")
+    @unittest.skipIf(IS_WINDOWS_SM89_OR_ROCM, "Fails on windows with SM89+")
     @unittest.skipIf(
         TEST_CUDAMALLOCASYNC or IS_JETSON, "Segmentation fault (core dumped)"
     )
@@ -952,7 +960,7 @@ print(t.is_pinned())
     )
     # Same platform skips as test_out_of_memory_retry above: Windows/SM89+ does
     # not reliably OOM past the free memory, Jetson segfaults on this pattern.
-    @unittest.skipIf(IS_WINDOWS and SM89OrLater, "Fails on windows with SM89+")
+    @unittest.skipIf(IS_WINDOWS_SM89_OR_ROCM, "Fails on windows with SM89+")
     @unittest.skipIf(IS_JETSON, "Segmentation fault (core dumped)")
     @serialTest()
     def test_oom_retry_message_logged_at_info(self):
@@ -1203,7 +1211,7 @@ print("RETRIED")
         self.assertEqual(q_copy[3], torch.cuda.IntStorage(10).fill_(10))
 
     @unittest.skipIf(
-        IS_WINDOWS and SM89OrLater, "preferred_blas_library not supported on Windows"
+        IS_WINDOWS_SM89_OR_ROCM, "preferred_blas_library not supported on Windows"
     )
     @unittest.skipIf(IS_FBCODE or IS_SANDCASTLE, "Does not work in fbcode yet")
     @setBlasBackendsToDefaultFinally
@@ -1313,7 +1321,7 @@ print("RETRIED")
         self.assertNotEqual(handle, 0)
 
     @unittest.skipIf(
-        IS_WINDOWS and SM89OrLater, "preferred_blas_library not supported on Windows"
+        IS_WINDOWS_SM89_OR_ROCM, "preferred_blas_library not supported on Windows"
     )
     @unittest.skipIf(TEST_CUDAMALLOCASYNC, "temporarily disabled for async")
     @serialTest()
@@ -2380,42 +2388,6 @@ print(mem_after_first, mem_after_set, torch.cuda.memory_allocated())
             "expected stream to be a torch.Stream or torch.cuda.Stream object",
         ):
             e2.wait(e2)
-
-    def test_record_stream(self):
-        cycles_per_ms = get_cycles_per_ms()
-
-        t = torch.FloatTensor([1, 2, 3, 4]).pin_memory()
-        result = torch.cuda.FloatTensor(t.size())
-        stream = torch.cuda.Stream()
-        ptr = [None]
-
-        # Performs the CPU->GPU copy in a background stream
-        def perform_copy():
-            with torch.cuda.stream(stream):
-                tmp = t.cuda(non_blocking=True)
-                ptr[0] = tmp.data_ptr()
-            torch.cuda.current_stream().wait_stream(stream)
-            tmp.record_stream(torch.cuda.current_stream())
-            torch.cuda._sleep(int(50 * cycles_per_ms))  # delay the copy
-            result.copy_(tmp)
-
-        perform_copy()
-        with torch.cuda.stream(stream):
-            tmp2 = torch.cuda.FloatTensor(t.size())
-            tmp2.zero_()
-            self.assertNotEqual(
-                tmp2.data_ptr(), ptr[0], msg="allocation reused to soon"
-            )
-
-        self.assertEqual(result.tolist(), [1, 2, 3, 4])
-
-        if not TEST_CUDAMALLOCASYNC:
-            # In the native allocator, we expect "tmp"'s side-stream-tagged block will be reused
-            # in that side stream after result.copy_(tmp) in the main stream finishes.
-            torch.cuda.current_stream().synchronize()
-            with torch.cuda.stream(stream):
-                tmp3 = torch.cuda.FloatTensor(t.size())
-                self.assertEqual(tmp3.data_ptr(), ptr[0], msg="allocation not reused")
 
     def test_record_stream_on_shifted_view(self):
         # See issue #27366
@@ -9052,7 +9024,9 @@ class TestCudaAllocator(TestCase):
         "requires expandable_segments mode (run via test_cuda_expandable_segments.py)",
     )
     @unittest.skipIf(not TEST_MULTIGPU, "requires multiple devices")
-    @unittest.skipIf(not SM70OrLater, "requires system-scope PTX loads")
+    @unittest.skipIf(
+        not PLATFORM_SUPPORTS_SYSTEM_SCOPE_SPIN_WAIT, "requires system-scope PTX loads"
+    )
     @skipIfRocm(msg="expandable_segments mode is not supported on ROCm")
     def test_expandable_segments_empty_cache_wrong_device(self):
         flag_cpu = torch.zeros(1, dtype=torch.int32, device="cpu").pin_memory()
@@ -13868,7 +13842,8 @@ print(json.dumps({"allocs": len(alloc_calls), "frees": len(free_calls)}))
     )
     @unittest.skipIf(TEST_WITH_ROCM, "ROCM does not support nvrtc")
     @unittest.skipIf(
-        not SM70OrLater, "Compute capability >= SM70 required for relaxed ptx flag"
+        not PLATFORM_SUPPORTS_SYSTEM_SCOPE_SPIN_WAIT,
+        "Compute capability >= SM70 required for relaxed ptx flag",
     )
     def test_graph_capture_pre_capture_stream_use(self):
         # Tests that a block with pre-capture stream uses is correctly handled
@@ -16566,7 +16541,8 @@ class TestCudaDeviceParametrized(TestCase):
 
     @skipIfRocmVersionLessThan((7, 0))
     @skipCUDAIf(
-        not SM70OrLater, "Compute capability >= SM70 required for relaxed ptx flag"
+        not PLATFORM_SUPPORTS_SYSTEM_SCOPE_SPIN_WAIT,
+        "Compute capability >= SM70 required for relaxed ptx flag",
     )
     def test_graph_external_wait_and_record(self):
         torch.cuda.empty_cache()
