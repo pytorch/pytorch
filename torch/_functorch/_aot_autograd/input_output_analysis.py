@@ -11,6 +11,7 @@ In particular, the following analyses are provided:
 
 import contextlib
 import itertools
+from collections.abc import Sequence
 from typing import Any
 
 import torch
@@ -34,6 +35,7 @@ from torch._subclasses.fake_tensor import unset_fake_temporarily
 from torch._subclasses.functional_tensor import FunctionalTensor
 from torch.fx.experimental.symbolic_shapes import (
     guarding_hint_or_throw,
+    GuardOnDataDependentSymNode,
     has_free_unbacked_symbols,
     is_concrete_int,
     is_nested_int,
@@ -563,11 +565,45 @@ def _guardable_source(s: Source) -> Source:
     return s.clone(_constant_to_global) if isinstance(base, ConstantSource) else s
 
 
+def _shared_storage_groups(tensors: list[Tensor]) -> tuple[tuple[int, ...], ...]:
+    by_storage: dict[StorageWeakRef, list[int]] = {}
+    for i, t in enumerate(tensors):
+        by_storage.setdefault(StorageWeakRef(t.untyped_storage()), []).append(i)
+    return tuple(tuple(g) for g in by_storage.values() if len(g) > 1)
+
+
+def storage_overlap_partition_for_cache_key(
+    aot_config: AOTConfig, inputs: Sequence[Any]
+) -> tuple[tuple[tuple[int, ...], ...], tuple[tuple[int, ...], ...] | None]:
+    """
+    The storage groups and overlap partition the guard checks, but over every
+    tensor input, so the indices differ from the guard's. The partition is None
+    when unbacked sizes make it undecidable.
+    """
+    tensors = [x for x in inputs if isinstance(x, Tensor)]
+    storage_groups = _shared_storage_groups(tensors)
+    if not storage_groups:
+        return (), ()
+    try:
+        return storage_groups, _storage_overlap_partition(aot_config, tensors)
+    except GuardOnDataDependentSymNode:
+        # The trace only depends on the overlap within a storage that a mutated
+        # input is in, which fails to compile with unbacked sizes, so no cached
+        # graph depends on it.
+        return storage_groups, None
+
+
 def add_input_mutation_storage_overlap_partition_guard(
     aot_config: AOTConfig,
     fwd_inputs: list[Any],
-    input_info: list[InputAliasInfo],
 ) -> None:
+    """
+    Guards that the storage groups and storage-overlap partition of the tensor
+    inputs match the ones seen at compile time. Only tensor inputs with a local
+    or global Dynamo source are covered, deduplicated by source. Callers must
+    only call this for graphs that mutate input data; the guard is emitted on
+    both the trace path and on AOTAutogradCache hits.
+    """
     tracing_context = torch._guards.TracingContext.try_get()
     if tracing_context is None:
         return
@@ -600,14 +636,8 @@ def add_input_mutation_storage_overlap_partition_guard(
         seen_sources.add(source)
     if len(tensor_indices) <= 1:
         return
-    if not any(input_info[i].mutates_data for i in tensor_indices):
-        return
-
     selected_inputs = [fwd_inputs[i] for i in tensor_indices]
-    by_storage: dict[StorageWeakRef, list[int]] = {}
-    for i, t in enumerate(selected_inputs):
-        by_storage.setdefault(StorageWeakRef(t.untyped_storage()), []).append(i)
-    storage_groups = tuple(tuple(g) for g in by_storage.values() if len(g) > 1)
+    storage_groups = _shared_storage_groups(selected_inputs)
     partition: tuple[tuple[int, ...], ...] = ()
     # Only views of one storage can overlap.
     if storage_groups:
