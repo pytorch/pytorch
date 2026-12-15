@@ -22,7 +22,7 @@ from torch.testing._internal.common_cuda import \
 from torch.testing._internal.common_device_type import \
     (instantiate_device_type_tests, ops, dtypes, dtypesIfCUDA, dtypesIfMPS, dtypesIfXPU, precisionOverride,
      deviceCountAtLeast, OpDTypes, skipCUDAIf, expectedFailureMPS,
-     onlyAccelerator, largeTensorTest, skipCUDAIfRocm)
+     onlyAccelerator, largeTensorTest, skipCUDAIfRocm, skipXPUIf)
 from torch.testing._internal.common_methods_invocations import \
     (op_db, reduction_ops, sparse_unary_ufuncs, sparse_masked_reduction_ops, binary_ufuncs)
 from torch.testing._internal.common_dtype import (
@@ -3814,6 +3814,10 @@ class TestSparse(TestSparseBase):
                                lambda: torch.tensor(1., device=device).to_sparse()
                                // torch.tensor(1., device=device).to_sparse())
 
+    @skipXPUIf(
+        True,
+        "https://github.com/intel/torch-xpu-ops/issues/6518",
+    )
     @coalescedonoff
     @dtypes(torch.double)
     @dtypesIfMPS(torch.float32)
