@@ -188,6 +188,19 @@ class TestFxFusion(TestCase):
 
         torch.testing.assert_close(module(input), traced(input))
 
+    def test_permute_bmm_fusion_kwargs(self):
+        def fn(a, b):
+            return torch.bmm(input=a.permute(0, 2, 1), mat2=b)
+
+        a = torch.ones(2, 3, 4)
+        b = torch.ones(2, 3, 5)
+        trace_func = chain_passes(torch.fx.symbolic_trace, permute_matmul_fusion)
+        traced = trace_func(fn, [a, b])
+
+        self.assertEqual(count_call_function(traced, torch.bmm), 0)
+        self.assertEqual(count_call_function(traced, transpose_matmul), 1)
+        self.assertEqual(fn(a, b), traced(a, b))
+
     def test_remove_identity_shared_instance(self):
         # One nn.Identity reachable under two attribute names, each with
         # its own call_module node.
