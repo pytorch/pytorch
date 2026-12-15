@@ -300,6 +300,7 @@ class TestKernelColTile(TestCase):
         ],
         name_fn=lambda dtype, key, *_: f"{key}_{str(dtype)[6:]}",
     )
+    @largeTensorTest("1GB", device="cuda")
     def test_b200_ragged_column_geometry(
         self, dtype, key, size, threads, unroll, partition, width
     ):
@@ -430,8 +431,8 @@ class TestKernelColTile(TestCase):
     def test_batched_argmax_reports_the_reduced_index(self):
         # Batched views must report positions along the reduced axis, first tie winning.
         x = torch.randn(2, 2048, 256, device="cuda")
-        x[:, 100, :] = 5.0
-        x[:, 900, :] = 5.0
+        x[:, 100, :] = 10.0
+        x[:, 900, :] = 10.0
         got = kg.reduce_dim(
             T.ArgMaxOps(acc=cutlass.Float32), "batched_argmax", x, 1, torch.int32
         )
