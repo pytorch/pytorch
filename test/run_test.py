@@ -392,6 +392,8 @@ XPU_DISTRIBUTED_BLOCKLIST = [
     "distributed/tensor/test_matrix_ops",
     # int8/uint8 Partial(max/min) casts added in #207901
     "distributed/tensor/test_pointwise_ops",
+    # aten::_to_dtype_rounded.out (#202753) is not implemented for XPU
+    "distributed/tensor/test_tensor_ops",
     # checkpoint background process dies
     "distributed/checkpoint/test_async_process_executor",
 ]
