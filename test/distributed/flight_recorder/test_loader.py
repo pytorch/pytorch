@@ -7,7 +7,7 @@ import pickle
 import tempfile
 from unittest.mock import patch
 
-from torch.distributed.flight_recorder.components.loader import read_dir
+from torch.distributed.flight_recorder.components.loader import read_dir, read_dump
 from torch.testing._internal.common_utils import (
     instantiate_parametrized_tests,
     parametrize,
@@ -159,22 +159,32 @@ class FlightRecorderLoaderTest(TestCase):
                 self.assertEqual(sorted(d["rank"] for d in details.values()), ranks)
                 self.assertEqual(got_version, version)
 
-    def test_read_dir_prefers_the_latest_of_equally_complete_restarts(self):
+    @parametrize("prefix", ["rank_", ""])
+    def test_read_dir_prefers_the_latest_of_equally_complete_restarts(self, prefix):
         with tempfile.TemporaryDirectory() as trace_dir:
             self._write_restarts(
                 trace_dir,
                 [
-                    ("rank_0", "2.8"),
-                    ("rank_1", "2.8"),
-                    ("restart1.rank_0", "2.9"),
-                    ("restart1.rank_1", "2.9"),
+                    (f"{prefix}0", "2.8"),
+                    (f"{prefix}1", "2.8"),
+                    (f"restart1.{prefix}0", "2.9"),
+                    (f"restart1.{prefix}1", "2.9"),
                 ],
             )
-            details, version = read_dir(
-                argparse.Namespace(trace_dir=trace_dir, prefix="rank_")
-            )
-            self.assertEqual(sorted(details), ["restart1.rank_0", "restart1.rank_1"])
-            self.assertEqual(version, "2.9")
+            for arg_prefix in (prefix, None):
+                details, version = read_dir(
+                    argparse.Namespace(trace_dir=trace_dir, prefix=arg_prefix)
+                )
+                self.assertEqual(
+                    sorted(details), [f"restart1.{prefix}0", f"restart1.{prefix}1"]
+                )
+                self.assertEqual(version, "2.9")
+                details0, _ = read_dir(
+                    argparse.Namespace(
+                        trace_dir=trace_dir, prefix=arg_prefix, restart=0
+                    )
+                )
+                self.assertEqual(sorted(details0), [f"{prefix}0", f"{prefix}1"])
 
     def test_read_dir_skips_files_that_are_not_dumps(self):
         with tempfile.TemporaryDirectory() as trace_dir:
@@ -195,6 +205,61 @@ class FlightRecorderLoaderTest(TestCase):
                 read_dir(
                     argparse.Namespace(trace_dir=trace_dir, prefix="rank_", restart=3)
                 )
+
+    def test_read_dump_preserves_pickle_errors_and_scopes_skipped_files(self):
+        with tempfile.TemporaryDirectory() as trace_dir:
+            self._write_restarts(trace_dir, [("restart1.rank_0", "2.9")])
+            bad_attempt0 = os.path.join(trace_dir, "rank_0")
+            unrelated = os.path.join(trace_dir, "old_rank_0")
+            with open(bad_attempt0, "wb") as output:
+                output.write(b"")
+            with open(unrelated, "wb") as output:
+                pickle.dump({"entries": [], "version": "2.8", "pg_config": {}}, output)
+
+            with self.assertRaises(EOFError):
+                read_dump("rank_", bad_attempt0)
+
+            skipped = []
+            details, version = read_dir(
+                argparse.Namespace(trace_dir=trace_dir, prefix="rank_", restart=1),
+                skipped,
+            )
+            self.assertEqual(sorted(details), ["restart1.rank_0"])
+            self.assertEqual(version, "2.9")
+            self.assertEqual(skipped, [])
+
+    def test_read_dir_accepts_restart_included_in_prefix(self):
+        with tempfile.TemporaryDirectory() as trace_dir:
+            self._write_restarts(
+                trace_dir, [("rank_0", "2.8"), ("restart1.rank_0", "2.9")]
+            )
+            details, version = read_dir(
+                argparse.Namespace(trace_dir=trace_dir, prefix="restart1.rank_")
+            )
+            self.assertEqual(sorted(details), ["restart1.rank_0"])
+            self.assertEqual(version, "2.9")
+
+    def test_read_dir_infers_prefix_with_empty_top_level_and_preserves_duplicate_basenames(
+        self,
+    ):
+        with tempfile.TemporaryDirectory() as trace_dir:
+            for sub in ("sub0", "sub1"):
+                os.makedirs(os.path.join(trace_dir, sub))
+                self._write_restarts(
+                    os.path.join(trace_dir, sub),
+                    [("rank_0", "2.8"), ("restart1.rank_0", "2.9")],
+                )
+            details, version = read_dir(
+                argparse.Namespace(trace_dir=trace_dir, prefix=None)
+            )
+            self.assertEqual(
+                sorted(details),
+                [
+                    os.path.join("sub0", "restart1.rank_0"),
+                    os.path.join("sub1", "restart1.rank_0"),
+                ],
+            )
+            self.assertEqual(version, "2.9")
 
 
 instantiate_parametrized_tests(FlightRecorderLoaderTest)

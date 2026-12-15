@@ -36,6 +36,7 @@ from torch.distributed.flight_recorder.components.utils import (
     just_print_entries,
     match_coalesced_groups as match_coalesced_groups_p2p_only,
     match_coalesced_groups_with_non_p2p,
+    tabulate as _tabulate,
 )
 
 
@@ -48,16 +49,6 @@ __all__ = [
 
 # Set up logging
 logger: FlightRecorderLogger = FlightRecorderLogger()
-
-
-try:
-    from tabulate import tabulate as _tabulate
-except ModuleNotFoundError:
-    logger.warning("tabulate is not installed. Proceeding without it.")
-
-    # Define a no-op tabulate function
-    def _tabulate(data: Any, headers: Any = None) -> Any:  # type: ignore[misc]
-        return data
 
 
 """
@@ -186,6 +177,7 @@ def build_collectives(
 
     # For best effort partial analysis.
     dumps_ranks = {int(key) for key in all_entries}
+    missing_by_pg = {pg: ranks - dumps_ranks for pg, ranks in _memberships.items()}
     """
     - it doesn't matter what order I put collectives/ncclops into their table. we can later on re-sort it by start time
     - there could be multiple options for the "first" collective to pair up (rank 0,1 might do a bcast while rank 2,3 do a bcast)
@@ -212,6 +204,7 @@ def build_collectives(
         original_pg_name = current_entry["process_group"][0]
         pg_name = _pg_guids[(original_pg_name, first_rank)]
         expected_ranks = set(_memberships[pg_name])
+        missing_ranks = missing_by_pg[pg_name]
         entry_state = EntryState(current_entry, expected_ranks)
         match_record = MatchStateRecord(
             expected_ranks=expected_ranks,
@@ -236,7 +229,6 @@ def build_collectives(
         if len(maybe_coalesced_group) > 1:
             missing_count_before = missing_dump_counts[pg_name]
             mismatch_count_before = mismatch[pg_name]
-            num_coalesced_entries = len(maybe_coalesced_group)
             # We need a copy of the original expected ranks to avoid modifying it.
             candidate_ranks = copy.deepcopy(expected_ranks)
             done_ranks = set()
@@ -305,8 +297,7 @@ def build_collectives(
                 )
                 collective_id = collectives[-1].id
             elif missing_dump_counts[pg_name] == missing_count_before and (
-                not (expected_ranks - dumps_ranks)
-                or mismatch[pg_name] == mismatch_count_before
+                not missing_ranks or mismatch[pg_name] == mismatch_count_before
             ):
                 mismatch[pg_name] += 1
             for r in all_coalesced_entries:
@@ -322,21 +313,10 @@ def build_collectives(
                     )
                 )
                 # This extra cleanup is needed because we need to pop all collectives within a coalesced collective.
-                for i, k in idx_map.items():
-                    if expected_ranks - dumps_ranks:
-                        # The readable ranks may have recorded different batch
-                        # lengths, or interleaved entries from another PG.
-                        # The first entry was already removed above.
-                        for entry_idx, _ in reversed(all_coalesced_entries[i][1:]):
-                            all_entries[i].pop(entry_idx - 1)
-                        continue
-                    for _ in range(1, num_coalesced_entries):
-                        try:
-                            all_entries[i].pop(k)
-                        except IndexError:
-                            # In the case of a missing rank symptom that a rank didn't schedule the coalesced collective,
-                            # we should not fail the analysis script here.
-                            pass
+                # The first entry was already removed above; pop the rest in reverse index order.
+                for i in idx_map:
+                    for entry_idx, _ in reversed(all_coalesced_entries[i][1:]):
+                        all_entries[i].pop(entry_idx - 1)
         else:
             # Iterate through all the ranks and check if there is a mismatch for the current entry.
             check_current_entry_match(
@@ -395,9 +375,9 @@ def build_collectives(
                     idx_map=idx_map,
                     all_entries=all_entries,
                 )
-                if expected_ranks - dumps_ranks:
+                if missing_ranks:
                     collective = collective._replace(
-                        pass_check=False, missing_ranks=expected_ranks - dumps_ranks
+                        pass_check=False, missing_ranks=missing_ranks
                     )
                 collectives.append(collective)
                 nccl_calls.extend(
@@ -419,7 +399,7 @@ def build_collectives(
                 "could not be decided because ranks %s have no readable dump.",
                 count,
                 _groups[pg_name].desc,
-                sorted(_memberships[pg_name] - dumps_ranks),
+                sorted(missing_by_pg[pg_name]),
             )
     return tracebacks, collectives, nccl_calls
 

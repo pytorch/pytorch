@@ -7,7 +7,7 @@
 import math
 import os
 from enum import auto, Enum
-from typing import Any, Generic, get_type_hints, NamedTuple, TypeVar
+from typing import Any, Generic, get_type_hints, Literal, NamedTuple, TypeVar
 
 from torch.distributed.flight_recorder.components.fr_logger import FlightRecorderLogger
 
@@ -26,8 +26,13 @@ __all__ = [
     "EntryState",
     "Op",
     "MatchStateRecord",
-    "split_errors",
 ]
+
+
+class _CulpritAttribution(NamedTuple):
+    verdict: Literal["reference_minority", "no_majority"]
+    agreeing: list[int]
+    differing: list[int]
 
 
 logger: FlightRecorderLogger = FlightRecorderLogger()
@@ -96,27 +101,19 @@ class MatchInfo:
         return self._state
 
 
-def split_errors(
+def _partition_errors(
     errors: set[tuple[int, MatchInfo]],
 ) -> tuple[list[tuple[int, MatchInfo]], list[tuple[int, MatchInfo]]]:
-    """Split a collective's errors into culprits and state-only differences, each sorted by rank.
-
-    A state-only difference (same type, sizes and dtypes, different state) is
-    reported as a culprit only when no rank disagrees on anything else: next
-    to a type, size or dtype mismatch it is usually a consequence of it, such
-    as a rank whose entry is still 'scheduled' because the mismatch left it
-    stuck, or because its watchdog had not yet marked it completed.
-    """
+    """Partition a collective's errors into non-state mismatches and state-only
+    differences, each sorted by rank."""
     ordered = sorted(errors, key=lambda e: (e[0], e[1].state.value))
+    non_state = [
+        e for e in ordered if e[1].state != MatchState.COLLECTIVE_STATE_MISMATCH
+    ]
     state_only = [
         e for e in ordered if e[1].state == MatchState.COLLECTIVE_STATE_MISMATCH
     ]
-    culprits = [
-        e for e in ordered if e[1].state != MatchState.COLLECTIVE_STATE_MISMATCH
-    ]
-    if not culprits:
-        return state_only, []
-    return culprits, state_only
+    return non_state, state_only
 
 
 """
@@ -176,7 +173,7 @@ class Collective(NamedTuple):
     output_numel: int | None = None
     missing_ranks: set[int] | None = None
     # Ranks whose entry differs from the reference rank's (the first dump
-    # loaded), which may itself be the culprit; see attribute_culprits.
+    # loaded), which may itself be the culprit; see _attribute_culprits.
     mismatch_collectives: dict[int, "Collective"] | None = None
     type_of_mismatch: MatchInfo | None = None
 
@@ -305,7 +302,7 @@ class EntryState:
         missing_ranks: set[int] | None = None,
         reference_rank: int | None = None,
         culprit_entries: dict[int, dict[str, Any]] | None = None,
-        attribution: dict[str, Any] | None = None,
+        attribution: _CulpritAttribution | None = None,
     ) -> None:
         logger.info(
             logger_msg,
@@ -330,13 +327,15 @@ class EntryState:
         logger.info("expected ranks: %s", self.expected_ranks)
         logger.info("collective state: %s", self.collective_state)
         state_only: list[tuple[int, MatchInfo]] = []
-        verdict = (attribution or {}).get("verdict", "minority")
+        verdict = attribution.verdict if attribution is not None else "minority"
         if errors:
             self.errors = errors
-            culprits, state_only = split_errors(errors)
-            if verdict == "reference_minority":
-                # The differing ranks agree and outnumber the reference side.
-                majority = attribution["majority"]  # type: ignore[index]
+            non_state, state_only = _partition_errors(errors)
+            culprits, state_only = (
+                (non_state, state_only) if non_state else (state_only, [])
+            )
+            if attribution is not None and attribution.verdict == "reference_minority":
+                majority = attribution.differing
                 major = (culprit_entries or {}).get(majority[0], {})
                 kind = culprits[0][1].state.name
                 error_msg = ", ".join(
@@ -344,19 +343,20 @@ class EntryState:
                     f"dumps (ranks {majority}) recorded "
                     f"'{major.get('profiling_name')}' {major.get('input_sizes')}, "
                     f"this rank recorded '{self.profiling_name}' {self.input_sizes}"
-                    for r in attribution["culprits"]  # type: ignore[index]
+                    for r in attribution.agreeing
                 )
-            elif verdict == "no_majority":
+            elif attribution is not None and attribution.verdict == "no_majority":
                 entries = culprit_entries or {}
+                differing_ranks = set(attribution.differing)
                 differing = "; ".join(
                     f"rank {r} recorded '{entries.get(r, {}).get('profiling_name')}' "
                     f"{entries.get(r, {}).get('input_sizes')} ({info.state.name})"
                     for r, info in culprits
-                    if r in attribution["differing"]  # type: ignore[index]
+                    if r in differing_ranks
                 )
                 error_msg = (
                     "No culprit named: the readable dumps disagree without a majority. "
-                    f"Ranks {attribution['agreeing']} recorded "  # type: ignore[index]
+                    f"Ranks {attribution.agreeing} recorded "
                     f"'{self.profiling_name}' {self.input_sizes}; {differing}. "
                     "Either side may have diverged; dumps from more ranks would decide it."
                 )
@@ -366,8 +366,6 @@ class EntryState:
                 )
             logger.info("error msg: %s", error_msg)
             if state_only and verdict != "reference_minority":
-                # A rank differing only in state is usually stuck behind the
-                # mismatch; not a culprit. (reference_minority named it above.)
                 logger.info(
                     "state differs only (likely a consequence of the mismatch above): %s",
                     ", ".join(f"rank {r}; {str(info)}" for r, info in state_only),
@@ -385,24 +383,52 @@ class EntryState:
                 "no_majority": "differing",
             }.get(verdict, "culprit")
             state_only_ranks = {r for r, _ in state_only}
+            groups: dict[tuple[Any, ...], tuple[dict[str, Any], list[int]]] = {}
             for rank in sorted(culprit_entries):
                 if rank in state_only_ranks:
                     continue
                 entry = culprit_entries[rank]
+                frames = entry.get("frames") or []
+                frames_key = tuple(
+                    (f.get("name"), f.get("filename"), f.get("line")) for f in frames
+                )
+                sig = (
+                    entry.get("profiling_name"),
+                    entry.get("state"),
+                    repr(entry.get("input_sizes")),
+                    repr(entry.get("output_sizes")),
+                    repr(entry.get("input_dtypes")),
+                    repr(entry.get("output_dtypes")),
+                    frames_key,
+                )
+                if sig not in groups:
+                    groups[sig] = (entry, [])
+                groups[sig][1].append(rank)
+            for entry, group_ranks in groups.values():
+                rank = group_ranks[0]
+                others = group_ranks[1:]
+                also = (
+                    f" (same on {len(others)} other rank(s): "
+                    f"{others[:8]}{'...' if len(others) > 8 else ''})"
+                    if others
+                    else ""
+                )
                 logger.info(
-                    "%s rank %s entry: %s, state %s, input sizes %s, output sizes %s",
+                    "%s rank %s entry: %s, state %s, input sizes %s, output sizes %s%s",
                     label,
                     rank,
                     entry.get("profiling_name"),
                     entry.get("state"),
                     entry.get("input_sizes"),
                     entry.get("output_sizes"),
+                    also,
                 )
                 logger.info(
                     "%s rank %s stack trace: \n %s",
                     label,
                     rank,
-                    frame_formatter(entry.get("frames", [])) or "<no frames recorded>",
+                    frame_formatter(entry.get("frames") or [])
+                    or "<no frames recorded>",
                 )
 
     def to_collective(
