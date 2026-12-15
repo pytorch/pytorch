@@ -372,29 +372,12 @@ def call_scheduler(scheduler):
 
 
 def compile_opt(opt_compiled, closure=None, fullgraph=True):
-    # run the patcher so that step has the expected structure
-    torch._dynamo.eval_frame.TorchPatcher.patch()
+    # Capture the optimizer step before a scheduler adds its own wrapper.
+    step = opt_compiled.step
+    opt_compiled._opt_called = True  # The compiled step bypasses scheduler tracking.
 
-    # unwrap step TWICE to avoid a deliberate graph break due to
-    # a limitation of functionalization/no_grad detection
-    # see the [Note on graph break] in optimizer.py
-    # This ignores the outer _use_grad_if_differentiable wrapper
-    # and instead manually disables grad before calling step, which is fine
-    # for now as dynamo does not support differentiable optimizers anyway
-    step_fn = opt_compiled.step.__wrapped__.__wrapped__
-
-    # This ensures we don't receive spam of warnings from LR Scheduler
-    opt_compiled._opt_called = True
-
-    if closure is not None:
-
-        def fn():
-            step_fn(opt_compiled, closure)
-
-    else:
-
-        def fn():
-            step_fn(opt_compiled)
+    def fn():
+        step(closure)
 
     return torch.compile(fn, backend="inductor", fullgraph=fullgraph)
 
@@ -891,7 +874,7 @@ class CompiledOptimizerTests(TestCase):
         self.assertEqual(compiled_fn(params_c), shampoo_functional_basic(params))
 
     @requires_gpu
-    def test_closure_graph_break(self):
+    def test_closure_parameter_mutation(self):
         param = torch.rand(
             2, 3, dtype=torch.float32, device=GPU_TYPE, requires_grad=True
         )
@@ -911,6 +894,7 @@ class CompiledOptimizerTests(TestCase):
         def loop(opt, c):
             opt.step(c)
 
+        # Dynamo still breaks when a closure mutates a parameter before the step.
         compiled_loop = torch.compile(loop, backend="eager")
 
         compiled_loop(optimizer, closure)

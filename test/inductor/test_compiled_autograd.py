@@ -5529,7 +5529,7 @@ class WrapTestClassTests(TestCase):
 
 known_graph_breaks_tests = {
     "test_hook_none",  # uses assert in hook
-    "test_post_accumulate_grad_hook_e2e",  # optim.Adam manually graph breaks
+    "test_post_accumulate_grad_hook_e2e",  # pending parameter mutation before Adam.step
     "test_tensor_hooks_inplace",  # uses assert in hook
     "test_tensor_hooks_inplace_over_view",  # uses assert in hook
     "test_grad_fn_prehooks",  # uses assert in hook

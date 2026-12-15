@@ -69,6 +69,19 @@ class End2EndTests(torch._dynamo.test_case.TestCase):
             opt_training_iter_fn(batch, net, optimizer)
         self.assertEqual(cnts.frame_count, 2)
 
+    def test_optimizer_step_with_grad_enabled_in_fullgraph(self):
+        param = Parameter(torch.ones(4))
+        param.grad = torch.ones_like(param)
+        optimizer = torch.optim.SGD([param], lr=0.1, foreach=True)
+
+        @torch.compile(backend="aot_eager", fullgraph=True)
+        def step():
+            optimizer.step()
+
+        with torch.enable_grad():
+            step()
+            self.assertTrue(torch.is_grad_enabled())
+
     def test_state_dict(self):
         @torch.compile(backend="eager")
         def _test_state_dict(weight, bias, input):
@@ -107,7 +120,7 @@ class End2EndTests(torch._dynamo.test_case.TestCase):
 
     def test_stock_optimizer_init_group_after_disable_patch(self):
         # TorchPatcher wraps stock Optimizer._init_group with compiler.disable.
-        # Compiling the inner step must still constant-fold _init_group via
+        # The public step must still constant-fold _init_group via
         # OptimizerVariable.tp_methods, not inline the disable wrapper.
         torch._dynamo.eval_frame.TorchPatcher.patch()
 
@@ -119,15 +132,12 @@ class End2EndTests(torch._dynamo.test_case.TestCase):
                 opt = opt_cls([p])
                 p.grad = torch.ones_like(p)
 
-                step_fn = opt.step.__wrapped__.__wrapped__
-
                 @torch.compile(backend="eager", fullgraph=True)
                 def compiled_step():
-                    step_fn(opt)
+                    opt.step()
 
                 before = p.detach().clone()
-                with torch.no_grad():
-                    compiled_step()
+                compiled_step()
                 self.assertFalse(torch.equal(p, before))
                 torch._dynamo.reset()
 
