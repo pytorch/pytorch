@@ -230,7 +230,9 @@ def forward(self, xs, arg2):
             return 7
 
         t0, t1 = torch.randn(2), torch.randn(2)
-        out_graph = torch._dynamo.export(func)([t0, t1]).graph_module
+        xs = [t0, t1]
+        out_graph = torch._dynamo.export(func)(xs).graph_module
+        self.assertEqual(len(xs), 1)
         self.assertEqual(out_graph([t0, t1]), 7)
         self.assertExpectedInline(
             out_graph.code.strip(),
@@ -248,7 +250,9 @@ def forward(self, xs):
             return 7
 
         t0, t1 = torch.randn(2), torch.randn(2)
-        out_graph = torch._dynamo.export(func)([t0], t1).graph_module
+        xs = [t0]
+        out_graph = torch._dynamo.export(func)(xs, t1).graph_module
+        self.assertEqual(len(xs), 2)
         self.assertEqual(out_graph([t0], t1), 7)
         self.assertExpectedInline(
             out_graph.code.strip(),
@@ -275,6 +279,23 @@ def forward(self, xs, xs_0):
     xs_0_1 = arg0
     xs_1 = arg1
     xs_0 = arg2
+    return pytree.tree_unflatten([7], self._out_spec)""",
+        )
+
+    def test_no_tensor_computation_container_name_does_not_shadow_parameter(self):
+        def func(xs, xs_0):
+            return 7
+
+        t0, t1 = torch.randn(2), torch.randn(2)
+        out_graph = torch._dynamo.export(func)([t0], [t1]).graph_module
+        self.assertEqual(out_graph([t0], [t1]), 7)
+        self.assertExpectedInline(
+            out_graph.code.strip(),
+            """\
+def forward(self, xs, xs_0):
+    arg0, arg1, = fx_pytree.tree_flatten_spec(([xs, xs_0], {}), self._in_spec)
+    xs_0_1 = arg0
+    xs_0_0 = arg1
     return pytree.tree_unflatten([7], self._out_spec)""",
         )
 

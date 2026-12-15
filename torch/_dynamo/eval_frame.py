@@ -2416,17 +2416,13 @@ def export(
                 used_names.add(name)
                 return name
 
-            # Reserve the names of leaf arguments first so that generated names
-            # never force a real parameter to be renamed.
-            leaf_names = {
-                i: unique_name(name)
-                for i, (name, spec) in enumerate(zip(arg_names, arg_specs, strict=True))
-                if spec.is_leaf()
-            }
+            # Reserve all argument names first so generated names never shadow a parameter.
+            for name in arg_names:
+                used_names.add(name)
             flat_arg_names = []
-            for i, (name, spec) in enumerate(zip(arg_names, arg_specs, strict=True)):
+            for name, spec in zip(arg_names, arg_specs, strict=True):
                 if spec.is_leaf():
-                    flat_arg_names.append(leaf_names[i])
+                    flat_arg_names.append(name)
                 else:
                     flat_arg_names.extend(
                         unique_name(f"{name}_{j}") for j in range(spec.num_leaves)
