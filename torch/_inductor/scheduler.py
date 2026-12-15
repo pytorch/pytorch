@@ -3617,6 +3617,12 @@ class BaseSchedulerNode:
                     input_buf
                     and V.graph.wrapper_code.can_reuse(input_buf, self)
                     and not isinstance(input_buf.defining_op, NopKernelSchedulerNode)
+                    # A buffer that doesn't borrow (e.g. an output) must not take
+                    # over borrowed memory.
+                    and not (
+                        not V.graph.wrapper_code.borrows(buf_node)
+                        and V.graph.wrapper_code.borrows(input_buf.node)
+                    )
                 ):
                     if input_buf.users is None:
                         raise AssertionError("expected input_buf.users to be set")
