@@ -1,5 +1,4 @@
 import math
-import threading
 import weakref
 from collections.abc import Callable, Sequence
 from itertools import chain, groupby
@@ -747,11 +746,7 @@ def foreach_reduce(
     """
     device_handle = _get_device_handle(device.type)
     current_stream = device_handle.current_stream()
-    # CPU gradients have no device free to order
-    if device.type != "cpu":
-        _raise_if_grad_free_failed(
-            current_stream, reduce_scatter_stream, all_reduce_stream
-        )
+    _raise_if_grad_free_failed(current_stream, reduce_scatter_stream, all_reduce_stream)
     (predivide_factor, postdivide_factor, reduce_scatter_op, all_reduce_op) = (
         _get_gradient_divide_factors(
             reduce_scatter_group,
@@ -1073,26 +1068,29 @@ class _GradFreeGuard:
 
     def __init__(self, allocation_stream: torch.Stream) -> None:
         self.allocation_stream = allocation_stream
-        self.allocation_key = _stream_key(allocation_stream)
-        self.consumer_streams: dict[tuple[int, int, int], torch.Stream] = {}
+        self.consumer_streams: list[torch.Stream] = []
 
     def add_consumer(
         self, storage: torch.UntypedStorage, consumer_stream: torch.Stream
     ) -> None:
-        key = _stream_key(consumer_stream)
-        if key == self.allocation_key or key in self.consumer_streams:
+        # A generic torch.Stream and a device stream for the same stream compare
+        # unequal, which only adds a redundant wait
+        if (
+            consumer_stream == self.allocation_stream
+            or consumer_stream in self.consumer_streams
+        ):
             return
         if not self.consumer_streams:
             # Runs just before the storage's free and holds this guard until
             # then, so the guard must not reference the storage
             weakref.finalize(storage, self.wait_for_consumers).atexit = False
-        self.consumer_streams[key] = consumer_stream
+        self.consumer_streams.append(consumer_stream)
 
     def wait_for_consumers(self) -> None:
         # A finalizer cannot raise into the code that freed the gradient, so a
         # wait it cannot issue becomes an error that FSDP raises before it next
         # allocates on the allocation stream
-        for consumer_stream in self.consumer_streams.values():
+        for consumer_stream in self.consumer_streams:
             try:
                 if _is_capturing(consumer_stream) == _is_capturing(
                     self.allocation_stream
@@ -1115,12 +1113,6 @@ class _GradFreeGuard:
             _record_grad_free_error(self.allocation_stream, error)
 
 
-def _stream_key(stream: torch.Stream) -> tuple[int, int, int]:
-    # A device stream type does not compare equal to a generic torch.Stream
-    # for the same stream
-    return (stream.device_type, stream.device_index, stream.stream_id)
-
-
 def _is_capturing(stream: torch.Stream) -> bool:
     # A backend stream type without is_capturing() has no graph capture
     is_capturing = getattr(stream, "is_capturing", None)
@@ -1128,20 +1120,18 @@ def _is_capturing(stream: torch.Stream) -> bool:
 
 
 # One guard per storage, created when FSDP allocates the buffer; each stream
-# the storage is handed to (again) adds a consumer
+# the storage is handed to (again) adds a consumer. No lock: a thread notes or
+# hands over a storage only while it holds it, the finalizer runs once no thread
+# does, and each shared access is a single dict operation.
 _grad_free_guards: weakref.WeakKeyDictionary[torch.UntypedStorage, _GradFreeGuard] = (
     weakref.WeakKeyDictionary()
 )
 # Errors of finalizers that could not order a free, by allocation stream
-_grad_free_errors: dict[tuple[int, int, int], str] = {}
-# Autograd runs post-backward on several threads and finalizers run on any
-# thread; reentrant since a finalizer can run while its thread holds the lock
-_guard_lock = threading.RLock()
+_grad_free_errors: dict[torch.Stream, str] = {}
 
 
 def _record_grad_free_error(allocation_stream: torch.Stream, error: str) -> None:
-    with _guard_lock:
-        _grad_free_errors.setdefault(_stream_key(allocation_stream), error)
+    _grad_free_errors.setdefault(allocation_stream, error)
 
 
 def _raise_if_grad_free_failed(*streams: torch.Stream) -> None:
@@ -1150,12 +1140,9 @@ def _raise_if_grad_free_failed(*streams: torch.Stream) -> None:
     on."""
     if not _grad_free_errors:
         return
-    with _guard_lock:
-        errors = [
-            error
-            for stream in streams
-            if (error := _grad_free_errors.pop(_stream_key(stream), None))
-        ]
+    errors = [
+        error for stream in streams if (error := _grad_free_errors.pop(stream, None))
+    ]
     if errors:
         raise RuntimeError(errors[0])
 
@@ -1168,9 +1155,8 @@ def _note_grad_allocation(
     if buffer.is_cpu:
         return
     storage = buffer.untyped_storage()
-    with _guard_lock:
-        if storage not in _grad_free_guards:
-            _grad_free_guards[storage] = _GradFreeGuard(allocation_stream)
+    if storage not in _grad_free_guards:
+        _grad_free_guards[storage] = _GradFreeGuard(allocation_stream)
 
 
 def _hand_off_grad_output(
@@ -1198,13 +1184,12 @@ def _hand_over_grad(
     if grad.is_cpu:
         return
     storage = grad.untyped_storage()
-    with _guard_lock:
-        guard = _grad_free_guards.get(storage)
-        if guard is None:
-            if hook_stream is None:
-                return
-            guard = _grad_free_guards[storage] = _GradFreeGuard(hook_stream)
-        guard.add_consumer(storage, consumer_stream)
+    guard = _grad_free_guards.get(storage)
+    if guard is None:
+        if hook_stream is None:
+            return
+        guard = _grad_free_guards[storage] = _GradFreeGuard(hook_stream)
+    guard.add_consumer(storage, consumer_stream)
 
 
 def _accumulate_sharded_grad(
