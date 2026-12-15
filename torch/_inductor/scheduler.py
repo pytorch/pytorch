@@ -4715,9 +4715,8 @@ class SchedulerNode(BaseSchedulerNode):
             return self.node.simplify_and_reorder()[1]
 
     def unsplit_reduction(self) -> SchedulerNode:
-        """For the first stage of a split reduction, a copy that computes the
-        whole reduction; this node is left unchanged. Returns self when self
-        isn't a split first stage, or when its split can't be cancelled."""
+        """For a split first stage, a copy computing the whole reduction; else self
+        (also when the split can't be cancelled)."""
         if (
             not MixOrderReduction.is_split_reduction(self)
             or self._cancelled_split_layout() is None
@@ -12225,11 +12224,9 @@ class Scheduler:
     def _template_reduction_epilogue_matches(
         self, node1: BaseSchedulerNode, node2: BaseSchedulerNode
     ) -> tuple[MemoryDepMatch, ...]:
-        """Matches of template node1's writes to the reads of node2's
-        reductions. Reductions in a template epilogue read the output tile from
-        registers, so they may traverse it in any loop order. A split reduction
-        is generated whole, so its stage-1 reads match only if the unsplit
-        reduction reads the whole write."""
+        """Matches of template node1's writes to node2's reduction reads. Epilogue
+        reductions read the tile from registers in any loop order; a split
+        reduction's stage-1 reads match only if the unsplit one reads it all."""
         matches = []
         for snode in node2.get_nodes():
             if not snode.is_reduction():
