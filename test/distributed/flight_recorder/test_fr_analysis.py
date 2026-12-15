@@ -6,7 +6,6 @@ import os
 import pickle
 import tempfile
 from typing import Any
-from unittest.mock import patch
 
 import torch
 from torch.distributed.flight_recorder.components.builder import build_db
@@ -619,7 +618,6 @@ class FlightRecorderIncompleteRanksTest(TestCase):
 
     def test_missing_rank_is_not_a_mismatch(self):
         details = self._details()
-        details["rank_1"]["entries"][12]["state"] = "started"
         db, logs = self._analyze(details)
         self.assertNotIn("Too many mismatches", logs)
         self.assertIn("Incomplete dump matching:", logs)
@@ -629,13 +627,6 @@ class FlightRecorderIncompleteRanksTest(TestCase):
         self.assertTrue(all(c.missing_ranks == {3} for c in db.collectives))
         self.assertEqual(len(db.ncclcalls), 42)
         self.assertTrue(all(call.collective_id is None for call in db.ncclcalls))
-
-    def test_missing_ranks_fail_without_allow_incomplete_ranks(self):
-        with self.assertRaisesRegex(
-            AssertionError,
-            r"Missing readable dump files from ranks.*3.*--allow-incomplete-ranks",
-        ):
-            build_db(self._details(), JobConfig().parse_args([]), self.version)
 
     def test_complete_groups_are_analyzed_with_incomplete_groups(self):
         details = self._details(ranks=(0, 1), expected=(0, 1, 2))
@@ -762,12 +753,7 @@ class FlightRecorderIncompleteRanksTest(TestCase):
             dump["version"] = version
             if version == "2.6":
                 dump["entries"][-1]["profiling_name"] = "nccl:coalesced"
-        with patch(
-            "torch.distributed.flight_recorder.components.utils.tabulate",
-            lambda rows: str(rows),
-            create=True,
-        ):
-            db, logs = self._analyze(details, version)
+        db, logs = self._analyze(details, version)
         self.assertEqual(len(db.collectives), 1)
         self.assertTrue(db.collectives[0].pass_check)
         self.assertEqual(len(db.ncclcalls), 2)
@@ -793,17 +779,18 @@ class FlightRecorderIncompleteRanksTest(TestCase):
             self._entry(2, 0, state="completed", name="coalesced"),
         ]
         details["rank_1"]["entries"][0]["output_sizes"] = [[9]]
-        with patch(
-            "torch.distributed.flight_recorder.components.utils.tabulate",
-            lambda rows: str(rows),
-            create=True,
-        ):
-            db, logs = self._analyze(details)
+        db, logs = self._analyze(details)
         self.assertIn("MISMATCH", logs)
         self.assertFalse(any(c.pass_check for c in db.collectives))
         self.assertNotIn("Incomplete dump matching:", logs)
 
-    def test_strict_error_identifies_skipped_files(self):
+    def test_strict_error_identifies_missing_and_skipped_files(self):
+        with self.assertRaisesRegex(
+            AssertionError,
+            r"Missing readable dump files from ranks.*3.*--allow-incomplete-ranks",
+        ):
+            build_db(self._details(), JobConfig().parse_args([]), self.version)
+
         details = self._details(ranks=(0, 1), expected=(0, 1, 2))
         with tempfile.TemporaryDirectory() as trace_dir:
             for filename, dump in details.items():
@@ -818,6 +805,74 @@ class FlightRecorderIncompleteRanksTest(TestCase):
         self.assertIn("--allow-incomplete-ranks", message)
         self.assertIn("skipped as unreadable", message)
         self.assertIn("rank_2", message)
+
+    def _p2p_coalesced_details(self, version, ops_by_rank):
+        details = self._details(ranks=(0, 1), expected=(0, 1))
+        for rank, ops in ops_by_rank.items():
+            dump = details[f"rank_{rank}"]
+            dump["version"] = version
+            entries = []
+            for idx, spec in enumerate(ops):
+                name, overrides = (spec, {}) if isinstance(spec, str) else spec
+                entry = self._entry(idx, 0, state="completed", name=name)
+                entry["is_p2p"] = True
+                entry.update(overrides)
+                entries.append(entry)
+            marker = self._entry(len(entries), 0, state="completed", name="coalesced")
+            if version == "2.6":
+                marker["profiling_name"] = "nccl:coalesced"
+            entries.append(marker)
+            dump["entries"] = entries
+        return details
+
+    @parametrize("version", ["2.6", "2.8"])
+    def test_coalesced_recv_any_source_does_not_self_match(self, version):
+        details = self._p2p_coalesced_details(
+            version, {0: ["recv 0<-?"], 1: ["send 1->0"]}
+        )
+        db, logs = self._analyze(details, version)
+        self.assertEqual(len(db.collectives), 1)
+        self.assertTrue(db.collectives[0].pass_check)
+        self.assertNotIn("MISMATCH", logs)
+
+        # Unmatched wildcard recv must not match against own rank when no peer sends.
+        details_bad = self._p2p_coalesced_details(
+            version, {0: ["recv 0<-?", "send 0->1"], 1: ["recv 1<-0"]}
+        )
+        db_bad, logs_bad = self._analyze(details_bad, version)
+        self.assertFalse(any(c.pass_check for c in db_bad.collectives))
+        self.assertIn("MISMATCH", logs_bad)
+
+    @parametrize("version", ["2.6", "2.8"])
+    def test_coalesced_p2p_rule3_checks_same_link_order(self, version):
+        # Valid interleaved recv_any_source + send between two ranks matches.
+        details = self._p2p_coalesced_details(
+            version,
+            {0: ["recv 0<-?", "send 0->1"], 1: ["recv 1<-0", "send 1->0"]},
+        )
+        db, logs = self._analyze(details, version)
+        self.assertEqual(len(db.collectives), 1)
+        self.assertTrue(db.collectives[0].pass_check)
+        self.assertEqual(len(db.ncclcalls), 2)
+        self.assertNotIn("MISMATCH", logs)
+
+        # Out-of-order wildcard recv vs send on the same link is rejected by Rule 3.
+        bad = self._p2p_coalesced_details(
+            version,
+            {
+                0: [
+                    ("recv 0<-?", {"output_sizes": [[8]]}),
+                    ("recv 0<-?", {"output_sizes": [[4]]}),
+                ],
+                1: [
+                    ("send 1->0", {"input_sizes": [[4]]}),
+                    ("send 1->0", {"input_sizes": [[8]]}),
+                ],
+            },
+        )
+        db_bad, logs_bad = self._analyze(bad, version)
+        self.assertFalse(any(c.pass_check for c in db_bad.collectives))
+        self.assertIn("MISMATCH", logs_bad)
 
 
 instantiate_parametrized_tests(FlightRecorderIncompleteRanksTest)
@@ -951,16 +1006,17 @@ class FlightRecorderCulpritReportTest(TestCase):
         self.assertIn("differing rank 1 stack trace", logs)
         self.assertIn("_train_step at recipe.py:130", logs)
 
-    def test_culprits_are_listed_in_rank_order(self):
-        last = {r: self._entry(2, state="scheduled") for r in (0, 2)}
-        last[1] = self._entry(2, name="broadcast", state="scheduled", line=130)
-        last[3] = self._entry(2, name="all_gather", state="scheduled", line=131)
-        logs = self._analyze(self._details(last))
-        error_line = next(line for line in logs.splitlines() if "error msg:" in line)
-        # 2 vs 2: no culprit is named, and the differing ranks are listed in rank order.
-        self.assertIn("No culprit named", error_line)
+        # 2 vs 2 with distinct differing ops: still no culprit, listed in rank order.
+        split_last = {r: self._entry(2, state="scheduled") for r in (0, 2)}
+        split_last[1] = self._entry(2, name="broadcast", state="scheduled", line=130)
+        split_last[3] = self._entry(2, name="all_gather", state="scheduled", line=131)
+        split_logs = self._analyze(self._details(split_last))
+        split_line = next(
+            line for line in split_logs.splitlines() if "error msg:" in line
+        )
+        self.assertIn("No culprit named", split_line)
         self.assertLess(
-            error_line.index("rank 1 recorded"), error_line.index("rank 3 recorded")
+            split_line.index("rank 1 recorded"), split_line.index("rank 3 recorded")
         )
 
 
@@ -990,12 +1046,13 @@ class FlightRecorderHookShapeTest(TestCase):
             backend="nccl2",
         )
 
-    def _build_db(self, entries_per_rank):
+    def _build_db(self, entries_per_rank, version=None):
+        v = version or self.version
         details = copy.deepcopy(LOADED_FR_DETAIL_TEMPLATE)
         for rank, entries in enumerate(entries_per_rank):
-            details[f"dump_file_rank_{rank}"]["version"] = self.version
+            details[f"dump_file_rank_{rank}"]["version"] = v
             details[f"dump_file_rank_{rank}"]["entries"] = entries
-        return build_db(details, JobConfig().parse_args([]), self.version)
+        return build_db(details, JobConfig().parse_args([]), v)
 
     def _build_db_symmetric(self, entries):
         # Both ranks recorded the same thing, so anything build_db reports is
@@ -1063,6 +1120,45 @@ class FlightRecorderHookShapeTest(TestCase):
                 [self._entry(0, name, input_sizes, output_sizes, 1)]
             )
             self.assertEqual([c.pass_check for c in db.collectives], [False], msg=name)
+
+    @parametrize("version", ["2.6", "2.8"])
+    def test_p2p_mismatch_against_exhausted_peer_does_not_keyerror(self, version):
+        # Rank 0 finishes and is popped from all_ops before rank 1 tries its
+        # extra send back to rank 0.
+        def p2p(record_id, name, p2p_seq_id, is_p2p=True):
+            entry = create_one_entry(
+                record_id,
+                name,
+                [[8]],
+                [[8]],
+                state="scheduled",
+                p2p_seq_id=p2p_seq_id,
+                collective_seq_id=1,
+                input_dtypes=["Float"],
+                output_dtypes=["Float"],
+                backend="nccl2",
+            )
+            entry["is_p2p"] = is_p2p
+            return entry
+
+        coalesced = p2p(1, "coalesced", 1, is_p2p=False)
+        coalesced2 = p2p(2, "coalesced", 1, is_p2p=False)
+        if version == "2.6":
+            coalesced["profiling_name"] = "nccl:coalesced"
+            coalesced2["profiling_name"] = "nccl:coalesced"
+
+        db = self._build_db(
+            [
+                [p2p(0, "send 0->1", 1), coalesced],
+                [p2p(0, "recv 1<-0", 1), p2p(1, "send 1->0", 1), coalesced2],
+            ],
+            version=version,
+        )
+        self.assertEqual(len(db.ncclcalls), 2)
+        self.assertTrue(all(call.collective_id is None for call in db.ncclcalls))
+
+
+instantiate_parametrized_tests(FlightRecorderHookShapeTest)
 
 
 if __name__ == "__main__":

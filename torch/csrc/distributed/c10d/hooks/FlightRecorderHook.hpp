@@ -62,7 +62,6 @@
 #pragma once
 
 #include <atomic>
-#include <chrono>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -106,7 +105,6 @@ class TORCH_API FlightRecorderHook
   // Re-enables dumping/signaling after recovery (e.g. nccl2 reconfigure).
   // Call without the GIL; may wait up to TORCH_FR_WAIT_TIMEOUT_DUMP_MILSEC.
   static void rearm(const Backend& backend);
-  static void rearm();
 
  private:
   // The backend serving one device type of the group. A group can mix
@@ -132,8 +130,6 @@ class TORCH_API FlightRecorderHook
   struct InflightOp {
     FlightRecorder<c10::Event>::TraceIdentifier trace_id;
     FlightRecorder<c10::Event>* recorder = nullptr;
-    // Points into targets_ or default_target_, which outlive the op.
-    const BackendTarget* target = nullptr;
     HookOpName name = HookOpName::UNKNOWN;
     bool timed = false;
     c10::intrusive_ptr<Work> work;
@@ -162,8 +158,6 @@ class TORCH_API FlightRecorderHook
   // Dumps the trace to disk, at most once per arming (see rearm()).
   // Deliberately takes no hook lock; see the definition.
   void onAbort();
-  // Null: every backend.
-  static void rearm(const Backend* backend);
 
   c10::intrusive_ptr<ProcessGroup> pg_;
   int64_t hook_id_;
@@ -173,7 +167,6 @@ class TORCH_API FlightRecorderHook
   // have none (gloo), whose unregister call would throw just as loudly.
   bool abort_hook_registered_{false};
   // Guarded by dump_mutex.
-  const Backend* abort_backend_{nullptr};
   std::optional<uint64_t> failed_generation_;
   size_t pg_id_;
   // Cap on inflight_, see onPre.
