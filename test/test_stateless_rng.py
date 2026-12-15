@@ -1646,14 +1646,12 @@ class TestStatelessRNGDropout(TestCase):
             with mode:
                 key = random.key(42, device=device)
                 x = torch.randn(4, 3, device=device)
-                for p in (-0.1, 1.1):
+                for p in (-0.1, 1.1, float("nan")):
                     for training in (True, False):
                         with self.assertRaisesRegex(ValueError, "between 0 and 1"):
                             random.dropout(key, x, p=p, training=training)
                     with self.assertRaisesRegex(RuntimeError, "p must be in"):
                         torch.ops.aten._philox_dropout(x, key, p)
-                with self.assertRaisesRegex(RuntimeError, "p must be in"):
-                    random.dropout(key, x, p=float("nan"))
                 with self.assertRaisesRegex(RuntimeError, "must be a floating"):
                     random.dropout(key, x.to(torch.int64))
                 with self.assertRaisesRegex(RuntimeError, "key must have dtype uint64"):
