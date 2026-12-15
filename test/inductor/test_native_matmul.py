@@ -754,6 +754,241 @@ instantiate_device_type_tests(
 )
 
 
+class TestXPUNativeMatmul(TestCase):
+    @staticmethod
+    def _is_xe2_or_newer(device) -> bool:
+        from torch.xpu._utils import get_xpu_arch, XPUArch
+
+        return get_xpu_arch(torch.device(device)) >= XPUArch.Xe2
+
+    @parametrize("dtype", (torch.bfloat16, torch.float16))
+    def test_xpu_descriptor_mm_codegen_and_numerics(self, device, dtype):
+        def f(a, b):
+            return a @ b
+
+        a = torch.randn(256, 256, device=device, dtype=dtype)
+        b = torch.randn(256, 256, device=device, dtype=dtype)
+        torch._dynamo.reset()
+        with (
+            fresh_inductor_cache(),
+            inductor_config.patch(
+                {
+                    "triton.native_matmul": True,
+                    "test_configs.force_filter_reduction_configs": True,
+                }
+            ),
+        ):
+            actual, code = run_and_get_code(torch.compile(f), a, b)
+        self.assertTrue(same(f(a, b), actual, tol=2e-2))
+        source = "\n".join(code)
+        FileCheck().check("_nm_group_size = 8 * _nm_num_pid_n").check("tl.dot").run(
+            source
+        )
+        if self._is_xe2_or_newer(device):
+            FileCheck().check("tl.make_tensor_descriptor(").check(
+                "r0_offset = (r0_iter * R0_BLOCK)"
+            ).run(source)
+
+    def test_xpu_large_mnk_keeps_32bit_descriptor(self, device):
+        if not self._is_xe2_or_newer(device):
+            self.skipTest("Xe2+ tensor descriptors required")
+
+        # M * N * K = 2048 * 2048 * 1024 = 2^32 > int32 max, while each buffer
+        # has <= 4M elements and fits comfortably in int32 coordinates.
+        def f(a, b):
+            return a @ b
+
+        a = torch.randn(2048, 1024, device=device, dtype=torch.bfloat16)
+        b = torch.randn(1024, 2048, device=device, dtype=torch.bfloat16)
+        torch._dynamo.reset()
+        with (
+            fresh_inductor_cache(),
+            inductor_config.patch(
+                {
+                    "triton.native_matmul": True,
+                    "test_configs.force_filter_reduction_configs": True,
+                }
+            ),
+        ):
+            actual, code = run_and_get_code(torch.compile(f), a, b)
+        self.assertTrue(same(f(a, b), actual, tol=5e-2))
+        FileCheck().check("tl.make_tensor_descriptor(").check("tl.dot").run(
+            "\n".join(code)
+        )
+
+    def test_xpu_bmm_grid3d_and_sliced_2d_descriptor(self, device):
+        # [M, B, K] transposed A and [M, B, N] transposed C: batch dim would
+        # sit in the middle of a rank-3 descriptor ([YBLOCK, Z0_BLOCK, R0_BLOCK]),
+        # so XPU slices Z0_BLOCK into the base pointer to emit native rank-2
+        # descriptors and uses Grid3D (batch on program_id(2)).
+        def f(x, w):
+            return torch.bmm(x.transpose(0, 1), w).transpose(0, 1).contiguous()
+
+        x = torch.randn(128, 8, 128, device=device, dtype=torch.float16)
+        w = torch.randn(8, 128, 128, device=device, dtype=torch.float16)
+        torch._dynamo.reset()
+        with (
+            fresh_inductor_cache(),
+            inductor_config.patch(
+                {
+                    "triton.native_matmul": True,
+                    "test_configs.force_filter_reduction_configs": True,
+                }
+            ),
+        ):
+            actual, code = run_and_get_code(torch.compile(f), x, w)
+        self.assertTrue(same(f(x, w), actual, tol=2e-2))
+        source = "\n".join(code)
+        FileCheck().check("'grid_type': 'Grid3D'").check(
+            "z0_offset = tl.program_id(2) * Z0_BLOCK"
+        ).run(source)
+        if self._is_xe2_or_newer(device):
+            FileCheck().check("tl.make_tensor_descriptor(").check(
+                "shape=[128, 128]"
+            ).check("block_shape=[YBLOCK, R0_BLOCK]").run(source)
+
+    def test_xpu_expensive_prologue_realized(self, device):
+        def f_heavy(x0, x1, bias, w):
+            a = (x0 * torch.tanh(x1 + bias)).transpose(0, 1)
+            return torch.bmm(a, w)
+
+        def f_light(x, w):
+            return (x + 1.0) @ w
+
+        x0 = torch.randn(64, 4, 64, device=device, dtype=torch.float16)
+        x1 = torch.randn(64, 4, 64, device=device, dtype=torch.float16)
+        bias = torch.randn(4, 64, device=device, dtype=torch.float16)
+        w = torch.randn(4, 64, 256, device=device, dtype=torch.float16)
+
+        torch._dynamo.reset()
+        with (
+            fresh_inductor_cache(),
+            inductor_config.patch(
+                {
+                    "triton.native_matmul": True,
+                    "test_configs.force_filter_reduction_configs": True,
+                }
+            ),
+        ):
+            actual_heavy, code_heavy = run_and_get_code(
+                torch.compile(f_heavy), x0, x1, bias, w
+            )
+        self.assertTrue(same(f_heavy(x0, x1, bias, w), actual_heavy, tol=5e-2))
+        # Expensive tanh prologue is realized into its own pointwise kernel
+        # rather than recomputed per N-tile inside the BMM K-loop.
+        FileCheck().check_count("@triton.jit", 2, exactly=True).run(
+            "\n".join(code_heavy)
+        )
+
+        a = torch.randn(64, 64, device=device, dtype=torch.float16)
+        b = torch.randn(64, 256, device=device, dtype=torch.float16)
+        torch._dynamo.reset()
+        with (
+            fresh_inductor_cache(),
+            inductor_config.patch(
+                {
+                    "triton.native_matmul": True,
+                    "test_configs.force_filter_reduction_configs": True,
+                }
+            ),
+        ):
+            actual_light, code_light = run_and_get_code(torch.compile(f_light), a, b)
+        self.assertTrue(same(f_light(a, b), actual_light, tol=5e-2))
+        # Lightweight prologue stays fused into a single kernel.
+        FileCheck().check_count("@triton.jit", 1, exactly=True).run(
+            "\n".join(code_light)
+        )
+
+    @parametrize("shape", ((64, 63, 64), (64, 64, 16)))
+    def test_xpu_unaligned_and_narrow_pitch_fallback(self, device, shape):
+        m, k, n = shape
+
+        def f(a, b):
+            return a @ b
+
+        a = torch.randn(m, k, device=device, dtype=torch.float16)
+        b = torch.randn(k, n, device=device, dtype=torch.float16)
+        torch._dynamo.reset()
+        with (
+            fresh_inductor_cache(),
+            inductor_config.patch(
+                {
+                    "triton.native_matmul": True,
+                    "test_configs.force_filter_reduction_configs": True,
+                }
+            ),
+        ):
+            actual = torch.compile(f)(a, b)
+        self.assertTrue(same(f(a, b), actual, tol=2e-2))
+
+    def test_xpu_reduction_heuristic_configs(self, device):
+        from torch._inductor.heuristics.triton_codegen.reduction import (
+            XPUReductionHeuristic,
+        )
+
+        heuristic = XPUReductionHeuristic()
+        mm_cfgs = heuristic._get_native_matmul_configs(
+            size_hints={"y": 512, "x": 1024, "r0_": 1024},
+            rnumel=1024,
+            inductor_meta={},
+            triton_meta={"native_matmul": True},
+            persistent=False,
+        )
+        self.assertGreater(len(mm_cfgs), 0)
+        self.assertTrue(any(c.num_warps >= 16 for c in mm_cfgs))
+        self.assertTrue(all(c.num_stages <= 3 for c in mm_cfgs))
+
+        bmm_cfgs = heuristic._get_native_matmul_configs(
+            size_hints={"z0_": 64, "y": 256, "x": 512, "r0_": 512},
+            rnumel=512,
+            inductor_meta={},
+            triton_meta={"native_matmul": True},
+            persistent=False,
+        )
+        self.assertGreater(len(bmm_cfgs), 0)
+        self.assertTrue(all(c.kwargs.get("Z0_BLOCK") == 1 for c in bmm_cfgs))
+
+        small_mm_cfgs = heuristic._get_native_matmul_configs(
+            size_hints={"y": 16, "x": 128, "r0_": 64},
+            rnumel=64,
+            inductor_meta={},
+            triton_meta={"native_matmul": True},
+            persistent=False,
+        )
+        self.assertGreater(len(small_mm_cfgs), 0)
+        self.assertTrue(all(c.kwargs["YBLOCK"] <= 32 for c in small_mm_cfgs))
+
+    def test_xpu_fused_transposed_reduction_axis_fallback(self, device):
+        # Fusing attn_output.transpose(1, 2).contiguous() with power-of-2
+        # head_dim into o_proj yields a ModularIndexing reduction load that
+        # match_mod_div_block splits into a rank-3 descriptor with more dims
+        # than the kernel's range trees; native_matmul must fall back to
+        # regular loads instead of broadcasting XBLOCK into the left operand.
+        def f(attn_out, weight):
+            x = attn_out.transpose(1, 2).contiguous().reshape(26, 1792)
+            return x @ weight.t()
+
+        attn_out = torch.randn(1, 14, 26, 128, device=device, dtype=torch.bfloat16)
+        weight = torch.randn(1792, 1792, device=device, dtype=torch.bfloat16)
+        torch._dynamo.reset()
+        with (
+            fresh_inductor_cache(),
+            inductor_config.patch(
+                {
+                    "triton.native_matmul": True,
+                    "test_configs.force_filter_reduction_configs": True,
+                }
+            ),
+        ):
+            actual = torch.compile(f)(attn_out, weight)
+        self.assertTrue(same(f(attn_out, weight), actual, tol=5e-2))
+
+
+instantiate_device_type_tests(
+    TestXPUNativeMatmul, globals(), only_for="xpu", allow_xpu=True
+)
+
+
 if HAS_GPU:
     torch.set_default_device(GPU_TYPE)
 
