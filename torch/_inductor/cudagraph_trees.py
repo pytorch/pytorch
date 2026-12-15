@@ -2022,15 +2022,22 @@ class CUDAGraphNode:
             "dtype": x.dtype,
             "device": x.device,
             "storage_offset": x.storage_offset() if not ignore_storage_offset else 0,
+            "is_conj": x.is_conj(),
+            "is_neg": x.is_neg(),
         }
 
     def _reconstruct_from_tensor_metadata(
         self, metadata: dict[str, Any], storage: UntypedStorage | None = None
     ) -> Tensor:
         s = self.create_storage(metadata) if storage is None else storage
-        return self._construct_tensor_from_storage_and_metadata(
+        out = self._construct_tensor_from_storage_and_metadata(
             metadata, cast(torch.types.Storage, s)
         )
+        if metadata.get("is_conj"):
+            torch._C._set_conj(out, True)
+        if metadata.get("is_neg"):
+            torch._C._set_neg(out, True)
+        return out
 
     def _allocate_and_copy_recording_inputs(
         self, inputs: list[InputType]

@@ -8303,6 +8303,114 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
             result2 = foo_cg([sf, inp])
             self.assertEqual(result2[0], inp * 3.0)
 
+        def test_replay_preserves_conj_and_neg_bits(self, device):
+            def fn_conj(args):
+                x = args[0]
+                args.clear()
+                y = x + 1.0
+                return (y, torch.ops.aten._conj.default(y))
+
+            def fn_neg(args):
+                x = args[0]
+                args.clear()
+                y = x * 2.0
+                return (torch.ops.aten._neg_view.default(y),)
+
+            conj_cg = self.cudagraphify_impl(
+                fn_conj, [torch.randn(8, 8, dtype=torch.complex64, device=device)], ()
+            )
+            for _ in range(4):
+                x = torch.randn(8, 8, dtype=torch.complex64, device=device)
+                torch.compiler.cudagraph_mark_step_begin()
+                y, y_conj = conj_cg([x])
+                self.assertFalse(y.is_conj())
+                self.assertTrue(y_conj.is_conj())
+                self.assertEqual(y, x + 1.0)
+                self.assertEqual(y_conj, (x + 1.0).conj())
+
+            neg_cg = self.cudagraphify_impl(
+                fn_neg, [torch.randn(8, 8, dtype=torch.float32, device=device)], ()
+            )
+            for _ in range(4):
+                x = torch.randn(8, 8, dtype=torch.float32, device=device)
+                torch.compiler.cudagraph_mark_step_begin()
+                (y_neg,) = neg_cg([x])
+                self.assertTrue(y_neg.is_neg())
+                self.assertEqual(y_neg, -(x * 2.0))
+
+        def test_complex_compiled_autograd_cudagraph_replay(self, device):
+            torch.manual_seed(0)
+            x0 = torch.randn(16, 16, dtype=torch.complex64, device=device) * 0.15
+            w0 = torch.randn(16, 16, dtype=torch.complex64, device=device) * 0.15
+
+            def fn(x, w):
+                return (x * x) + (x * w)
+
+            def run(compiled):
+                torch._dynamo.reset()
+                f = torch.compile(fn, mode="reduce-overhead") if compiled else fn
+                ctx = (
+                    torch._dynamo.compiled_autograd._enable(torch.compile)
+                    if compiled
+                    else torch.enable_grad()
+                )
+                grads = []
+                with ctx:
+                    for step in range(4):
+                        x = (x0 + step * 0.1).detach().clone().requires_grad_(True)
+                        w = w0.detach().clone().requires_grad_(True)
+                        if compiled:
+                            torch.compiler.cudagraph_mark_step_begin()
+                        y = f(x, w)
+                        y.real.sum().backward()
+                        grads.append(
+                            (
+                                x.grad.detach().cpu().clone(),
+                                w.grad.detach().cpu().clone(),
+                            )
+                        )
+                return grads
+
+            eager_grads = run(compiled=False)
+            compiled_grads = run(compiled=True)
+            for step in range(4):
+                self.assertEqual(compiled_grads[step][0], eager_grads[step][0])
+                self.assertEqual(compiled_grads[step][1], eager_grads[step][1])
+
+            xv0 = torch.randn(16, 16, 2, dtype=torch.float32, device=device) * 0.15
+
+            def fn_vac(x):
+                c = torch.view_as_complex(x)
+                return torch.view_as_real(c * c)
+
+            def run_vac(compiled):
+                torch._dynamo.reset()
+                f = (
+                    torch.compile(fn_vac, mode="reduce-overhead")
+                    if compiled
+                    else fn_vac
+                )
+                ctx = (
+                    torch._dynamo.compiled_autograd._enable(torch.compile)
+                    if compiled
+                    else torch.enable_grad()
+                )
+                grads = []
+                with ctx:
+                    for step in range(4):
+                        x = (xv0 + step * 0.1).detach().clone().requires_grad_(True)
+                        if compiled:
+                            torch.compiler.cudagraph_mark_step_begin()
+                        y = f(x)
+                        y.sum().backward()
+                        grads.append(x.grad.detach().cpu().clone())
+                return grads
+
+            eager_vac_grads = run_vac(compiled=False)
+            compiled_vac_grads = run_vac(compiled=True)
+            for step in range(4):
+                self.assertEqual(compiled_vac_grads[step], eager_vac_grads[step])
+
     class TestCUDAGraphPolicy(TestCase):
         def setUp(self):
             super().setUp()
