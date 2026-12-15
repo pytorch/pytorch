@@ -11,6 +11,7 @@ import sympy
 import torch
 from torch._inductor.runtime.runtime_utils import next_power_of_2
 from torch._inductor.scheduler import MixOrderReduction
+from torch.fx.experimental.symbolic_shapes import statically_known_true
 from torch.utils._sympy.value_ranges import bound_sympy
 
 from . import config
@@ -723,6 +724,53 @@ class InductorChoices:
             hint = _numel_hint(numel)
             return hint is None or hint < config.realize_modular_view_min_numel
         return True
+
+    def use_concat_kernel_for_cat(
+        self,
+        device: torch.device | None,
+        *,
+        dim: int,
+        ndim: int,
+        num_inputs: int,
+        num_gather_inputs: int,
+        numel: int | sympy.Expr | torch.SymInt,
+        has_pointwise_consumer: bool,
+    ) -> bool:
+        """
+        Lower a cat that would otherwise be one horizontally fused pointwise
+        kernel as a ConcatKernel instead, each input computed into its own slice
+        of the output. A pointwise cat evaluates every input's masked load and
+        index math for each output element, which is slow when many inputs read
+        through a gather (indirect_indexing, e.g. embedding or index_select).
+
+        Asked by the aten.cat lowering, and by the cat_convert_sink post-grad
+        pattern (with has_pointwise_consumer reflecting whether the cast output
+        only feeds pointwise ops). numel is the output size: an int or SymInt
+        from the FX graph, or a sympy expression while lowering.
+
+        The default takes innermost-dim CUDA cats with more than
+        config.max_pointwise_cat_inputs_innermost_dim inputs (None turns it
+        off), at least pointwise_cat_innermost_dim_min_gather_inputs gathers,
+        at least pointwise_cat_innermost_dim_min_numel elements and no pointwise
+        consumer. ROCm is excluded: a merged narrow-slice kernel returned wrong
+        values there.
+        """
+        max_inputs = config.max_pointwise_cat_inputs_innermost_dim
+        if (
+            max_inputs is None
+            or num_inputs <= max_inputs
+            or has_pointwise_consumer
+            or device is None
+            or device.type != "cuda"
+            or torch.version.hip is not None
+            or dim != ndim - 1
+            or num_gather_inputs < config.pointwise_cat_innermost_dim_min_gather_inputs
+        ):
+            return False
+        min_numel = config.pointwise_cat_innermost_dim_min_numel
+        if isinstance(numel, sympy.Expr):
+            return V.graph.sizevars.statically_known_geq(numel, min_numel)
+        return statically_known_true(numel >= min_numel)
 
     @staticmethod
     def should_use_cooperative_reduction(
