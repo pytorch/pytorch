@@ -2514,6 +2514,19 @@ class triton:
     # growing the pool a segment at a time, which reduces fragmentation.
     cudagraph_initial_mempool_allocation_gb: float | None = None
 
+    # Record Python allocation stacks, so an escape error from borrowing the
+    # cudagraph pool (cudagraph_pool_borrow.borrowing_graph_pool) shows
+    # where each escaped block was allocated. Costs host time on every allocation.
+    borrow_cudagraph_pool_debug = (
+        os.environ.get("TORCHINDUCTOR_BORROW_CUDAGRAPH_POOL_DEBUG") == "1"
+    )
+
+    # Check every call of a graph borrowing the cudagraph pool for borrowed
+    # memory outliving it, not only the first calls at each input shapes.
+    borrow_cudagraph_pool_always_check = (
+        os.environ.get("TORCHINDUCTOR_BORROW_CUDAGRAPH_POOL_ALWAYS_CHECK") == "1"
+    )
+
     # Warn loudly when the number of cudagraphs due to dynamic shape
     # exceeds this limit
     cudagraph_dynamic_shape_warn_limit: int | None = 8
