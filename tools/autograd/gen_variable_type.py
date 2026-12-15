@@ -1248,7 +1248,7 @@ def emit_body(
         and (not returns_void)
     )
 
-    def emit_save_variables(*, is_output: bool) -> list[str]:
+    def emit_save_variables(*, is_output: bool) -> Sequence[str]:
         setup: list[str] = []
         if info is None or not info.has_derivatives:
             return setup
@@ -1266,7 +1266,7 @@ def emit_body(
             # It's hard to determine the edge offset if we have TensorLists
             # NOTE(crcrpar): in-place foreach functions' arguments include tensorlist
             # but their derivatives don't use it, so let them bypass this check.
-            if has_tensorlist_arg and (not is_inplace_foreach):
+            if has_tensorlist_arg and (is_output or not is_inplace_foreach):
                 return None
 
             # Empirical evaluation of the cases where we insert those guards in
@@ -1312,7 +1312,7 @@ def emit_body(
                     rf"[(,]\s*grad_input_mask\[(\d+)\]\s*\?\s*{name}\s*:\s*Tensor\(\)\s*[,)]",
                     derivative.formula,
                 )
-                if match is None:
+                if match is None or int(match.group(1)) >= len(derivative.var_names):
                     return None
                 return f"grad_fn->should_compute_output({match.group(1)})"
 
