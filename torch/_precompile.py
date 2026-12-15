@@ -832,7 +832,8 @@ class _DynamoCapture(Capture[_P, _R]):
                 ) from e
 
         try:
-            freeze_runtime_cache(snapshot, write)
+            tunes_at_replay = self._session.tunes_at_replay
+            freeze_runtime_cache(snapshot, write, tunes_at_replay=tunes_at_replay)
         except PrecompileError:
             raise
         except Exception as e:
