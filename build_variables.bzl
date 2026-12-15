@@ -902,7 +902,6 @@ torch_cpp_srcs = [
 ]
 
 libtorch_python_cuda_core_sources = [
-    "torch/csrc/cuda/CudaIPCTypes.cpp",
     "torch/csrc/cuda/Event.cpp",
     "torch/csrc/cuda/Module.cpp",
     "torch/csrc/cuda/python_comm.cpp",
@@ -946,7 +945,6 @@ libtorch_python_core_sources = [
     "torch/csrc/FakeFallbackKernel.cpp",
     "torch/csrc/FakeTensorMode.cpp",
     "torch/csrc/Generator.cpp",
-    "torch/csrc/IPCTypes.cpp",
     "torch/csrc/Layout.cpp",
     "torch/csrc/MemoryFormat.cpp",
     "torch/csrc/QScheme.cpp",
@@ -1185,6 +1183,7 @@ aten_cpu_source_non_codegen_list = [
     "aten/src/ATen/FunctionalStorageImpl.cpp",
     "aten/src/ATen/FunctionalTensorWrapper.cpp",
     "aten/src/ATen/FunctionalizeFallbackKernel.cpp",
+    "aten/src/ATen/DeviceIPC.cpp",
     "aten/src/ATen/MemoryOverlap.cpp",
     "aten/src/ATen/MapAllocator.cpp",
     "aten/src/ATen/NestedTensorImpl.cpp",
