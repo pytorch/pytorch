@@ -12,10 +12,7 @@ from torch._functorch.eager_transforms import (
 )
 from torch._functorch.einops import rearrange
 from torch._functorch.functional_call import functional_call, stack_module_state
-
-
-# Experimental stateless (JAX-style, key-based) PRNG API: torch.func._random.
-# Intentionally not re-exported here or listed in __all__ while it is unstable.
+from torch.func import random as random
 
 
 __all__ = [
