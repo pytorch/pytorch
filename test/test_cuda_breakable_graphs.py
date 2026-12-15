@@ -29,6 +29,7 @@ from torch.testing._internal.common_utils import (
     instantiate_parametrized_tests,
     parametrize,
     run_tests,
+    skipIfRocm,
     TEST_CUDA_GRAPH,
     TestCase,
 )
@@ -1211,6 +1212,10 @@ class TestBreakableCUDAGraph(TestCase):
         graph.replay()
         self.assertEqual(x, torch.full_like(x, 9))
 
+    @skipIfRocm(
+        msg="The thread's capture creates a hipBLASLt handle, which touches the "
+        "legacy stream while the outer capture runs (HIP error 906)."
+    )
     def test_break_under_concurrent_plain_cuda_graph_runs_inline(self, device):
         x = torch.ones(8, device=device)
         y = torch.ones(8, device=device)
