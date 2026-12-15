@@ -29,7 +29,7 @@ if not TEST_WITH_DEV_DBG_ASAN:
             not _torch_dist_nn_available, "torch.distributed.nn is not available"
         )
         def test_broadcast(self):
-            self._test_broadcast("ucc")
+            self._test_broadcast(self._rank_device, "ucc")
 
         @requires_ucc()
         @skip_if_lt_x_gpu(2)
@@ -37,7 +37,7 @@ if not TEST_WITH_DEV_DBG_ASAN:
             not _torch_dist_nn_available, "torch.distributed.nn is not available"
         )
         def test_reduce(self):
-            self._test_reduce("ucc")
+            self._test_reduce(self._rank_device, "ucc")
 
         @requires_ucc()
         @skip_if_lt_x_gpu(2)
@@ -45,7 +45,7 @@ if not TEST_WITH_DEV_DBG_ASAN:
             not _torch_dist_nn_available, "torch.distributed.nn is not available"
         )
         def test_allreduce(self):
-            self._test_allreduce("ucc")
+            self._test_allreduce(self._rank_device, "ucc")
 
         @requires_ucc()
         @skip_if_lt_x_gpu(2)
@@ -56,7 +56,7 @@ if not TEST_WITH_DEV_DBG_ASAN:
             "runs into illegal memory access on first assertEqual check when run locally"
         )
         def test_all_gather(self):
-            self._test_all_gather("ucc")
+            self._test_all_gather(self._rank_device, "ucc")
 
         @requires_ucc()
         @skip_if_lt_x_gpu(2)
@@ -64,7 +64,7 @@ if not TEST_WITH_DEV_DBG_ASAN:
             not _torch_dist_nn_available, "torch.distributed.nn is not available"
         )
         def test_all_to_all(self):
-            self._test_all_to_all("ucc")
+            self._test_all_to_all(self._rank_device, "ucc")
 
         @requires_ucc()
         @skip_if_lt_x_gpu(2)
@@ -72,7 +72,7 @@ if not TEST_WITH_DEV_DBG_ASAN:
             not _torch_dist_nn_available, "torch.distributed.nn is not available"
         )
         def test_all_to_all_single(self):
-            self._test_all_to_all_single("ucc")
+            self._test_all_to_all_single(self._rank_device, "ucc")
 
 
 if __name__ == "__main__":

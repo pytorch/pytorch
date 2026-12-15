@@ -164,7 +164,7 @@ if not TEST_WITH_DEV_DBG_ASAN:
         )
         def test_broadcast(self, device):
             backend, device = _backend_and_device(device, self.rank)
-            self._test_broadcast(backend, device)
+            self._test_broadcast(device, backend)
 
         @skip_if_lt_x_gpu(2)
         @onlyAccelerator
@@ -173,7 +173,7 @@ if not TEST_WITH_DEV_DBG_ASAN:
         )
         def test_reduce(self, device):
             backend, device = _backend_and_device(device, self.rank)
-            self._test_reduce(backend, device)
+            self._test_reduce(device, backend)
 
         @skip_if_lt_x_gpu(2)
         @onlyAccelerator
@@ -182,7 +182,7 @@ if not TEST_WITH_DEV_DBG_ASAN:
         )
         def test_allreduce(self, device):
             backend, device = _backend_and_device(device, self.rank)
-            self._test_allreduce(backend, device)
+            self._test_allreduce(device, backend)
 
         @skip_if_lt_x_gpu(2)
         @onlyAccelerator
@@ -191,7 +191,7 @@ if not TEST_WITH_DEV_DBG_ASAN:
         )
         def test_all_gather(self, device):
             backend, device = _backend_and_device(device, self.rank)
-            self._test_all_gather(backend, device)
+            self._test_all_gather(device, backend)
 
         @skip_if_lt_x_gpu(2)
         @onlyAccelerator
@@ -200,7 +200,7 @@ if not TEST_WITH_DEV_DBG_ASAN:
         )
         def test_all_to_all(self, device):
             backend, device = _backend_and_device(device, self.rank)
-            self._test_all_to_all(backend, device)
+            self._test_all_to_all(device, backend)
 
         @skip_if_lt_x_gpu(2)
         @onlyAccelerator
@@ -209,7 +209,7 @@ if not TEST_WITH_DEV_DBG_ASAN:
         )
         def test_all_to_all_single(self, device):
             backend, device = _backend_and_device(device, self.rank)
-            self._test_all_to_all_single(backend, device)
+            self._test_all_to_all_single(device, backend)
 
         @skip_if_lt_x_gpu(2)
         @onlyAccelerator
@@ -287,7 +287,7 @@ if not TEST_WITH_DEV_DBG_ASAN:
             ):
                 self.skipTest("This test requires one accelerator per rank")
             backend, device = _backend_and_device(device, self.rank)
-            self._test_broadcast_subgroup_with_nonzero_global_src(backend, device)
+            self._test_broadcast_subgroup_with_nonzero_global_src(device, backend)
 
     instantiate_device_type_tests(TestDistributedNNFunctionsGloo, globals())
 
