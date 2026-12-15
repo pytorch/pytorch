@@ -814,6 +814,43 @@ def _ignore_sigterm_worker_init_fn(worker_id):
     signal.signal(signal.SIGTERM, lambda signum, frame: None)
 
 
+class _FakeClock:
+    def __init__(self):
+        self.now = 0.0
+
+    def monotonic(self):
+        return self.now
+
+
+class _FakeWorker:
+    # Stands in for a worker process. Joining a live one uses up the whole
+    # timeout on the fake clock.
+    def __init__(self, clock, ignores_sigterm=False, signal_error=None):
+        self.clock = clock
+        self.ignores_sigterm = ignores_sigterm
+        self.signal_error = signal_error
+        self.alive = True
+        self.calls = []
+
+    def is_alive(self):
+        return self.alive
+
+    def terminate(self):
+        self.calls.append("terminate")
+        if self.signal_error is not None:
+            raise self.signal_error
+        self.alive = self.ignores_sigterm
+
+    def kill(self):
+        self.calls.append("kill")
+        self.alive = False
+
+    def join(self, timeout=None):
+        self.calls.append("join")
+        if self.alive:
+            self.clock.now += timeout
+
+
 class SeedDataset(Dataset):
     def __init__(self, size):
         self.size = size
@@ -3710,6 +3747,41 @@ class TestDataLoaderMultiProcessing(TestCase):
             if worker.is_alive():
                 worker.kill()
                 worker.join(JOIN_TIMEOUT)
+
+    def test_join_all_shares_one_timeout(self):
+        clock = _FakeClock()
+        workers = [_FakeWorker(clock) for _ in range(3)]
+        with mock.patch.object(dataloader, "time", clock):
+            dataloader._join_all(workers, 5.0)
+        self.assertEqual(clock.now, 5.0)
+
+    def test_terminate_then_kill_shares_waits(self):
+        clock = _FakeClock()
+        stuck = [_FakeWorker(clock, ignores_sigterm=True) for _ in range(3)]
+        healthy = _FakeWorker(clock)
+        exited = _FakeWorker(clock)
+        exited.alive = False
+        with mock.patch.object(dataloader, "time", clock):
+            dataloader._terminate_then_kill([*stuck, healthy, exited], 5.0)
+        # One shared wait after SIGTERM; killed workers exit at once and are
+        # still joined.
+        self.assertEqual(clock.now, 5.0)
+        for w in stuck:
+            self.assertEqual(w.calls, ["terminate", "join", "kill", "join"])
+        self.assertEqual(healthy.calls, ["terminate", "join"])
+        self.assertEqual(exited.calls, [])
+
+    def test_terminate_then_kill_continues_after_a_signal_error(self):
+        clock = _FakeClock()
+        stuck = _FakeWorker(clock, ignores_sigterm=True)
+        failing = _FakeWorker(clock, signal_error=PermissionError("injected"))
+        with mock.patch.object(dataloader, "time", clock):
+            with self.assertRaisesRegex(PermissionError, "injected"):
+                dataloader._terminate_then_kill([stuck, failing], 5.0)
+        # The error does not stop the other worker from being killed.
+        self.assertEqual(stuck.calls, ["terminate", "join", "kill", "join"])
+        self.assertEqual(failing.calls, ["terminate", "kill", "join"])
+        self.assertFalse(stuck.is_alive() or failing.is_alive())
 
     @unittest.skipIf(IS_WINDOWS, "terminate() cannot be caught on Windows")
     def test_shutdown_stuck_workers_waits_once(self):

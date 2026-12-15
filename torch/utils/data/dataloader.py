@@ -798,6 +798,28 @@ def _join_all(processes: list[Any], timeout: float) -> None:
         p.join(timeout=max(0.0, deadline - time.monotonic()))
 
 
+def _terminate_then_kill(processes: list[Any], timeout: float) -> None:
+    # Terminate every live process and wait for all of them within one shared
+    # timeout, then do the same with kill() for the ones still alive. Checking
+    # each process right before signaling it keeps the window for PID reuse
+    # small. An error signaling one process does not stop the cleanup of the
+    # others; the first error is raised at the end.
+    first_error: Exception | None = None
+    for send in (lambda p: p.terminate(), lambda p: p.kill()):
+        signaled = []
+        for p in processes:
+            try:
+                if p.is_alive():
+                    send(p)
+                    signaled.append(p)
+            except Exception as e:
+                if first_error is None:
+                    first_error = e
+        _join_all(signaled, timeout)
+    if first_error is not None:
+        raise first_error
+
+
 class _MultiProcessingDataLoaderIter(_BaseDataLoaderIter):
     r"""Iterates once over the DataLoader's dataset, as specified by the sampler."""
 
@@ -1687,19 +1709,11 @@ class _MultiProcessingDataLoaderIter(_BaseDataLoaderIter):
                 # Existing mechanisms try to make the workers exit peacefully,
                 # but in case that we unfortunately reach here, which we
                 # shouldn't, (e.g., pytorch/pytorch#39570), we terminate the
-                # workers, and kill them if needed. Signal all of them before
-                # waiting, so the wait does not grow with the number of workers.
-                alive = [w for w in self._workers if w.is_alive()]
-                for w in alive:
-                    w.terminate()
-                _join_all(alive, _utils.MP_STATUS_CHECK_INTERVAL)
-                # SIGTERM can be caught or ignored, e.g., by a handler installed
-                # in `worker_init_fn`. A worker left alive here blocks interpreter
-                # exit, where multiprocessing joins it without a timeout.
-                alive = [w for w in alive if w.is_alive()]
-                for w in alive:
-                    w.kill()
-                _join_all(alive, _utils.MP_STATUS_CHECK_INTERVAL)
+                # workers, and kill them if needed. SIGTERM can be caught or
+                # ignored, e.g., by a handler installed in `worker_init_fn`. A
+                # worker left alive here blocks interpreter exit, where
+                # multiprocessing joins it without a timeout.
+                _terminate_then_kill(self._workers, _utils.MP_STATUS_CHECK_INTERVAL)
 
     @staticmethod
     def _clean_up_persistent_workers_atexit() -> None:
