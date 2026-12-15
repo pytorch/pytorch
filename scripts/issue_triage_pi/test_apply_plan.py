@@ -153,33 +153,87 @@ class PlanEffectsTest(unittest.TestCase):
             result.add_labels, ["module: nn", "triage review", "bot-triaged"]
         )
 
-    def test_existing_oncall_label_wins_over_plan(self):
-        result = effects("label", ["module: nn"], existing={"oncall: pt2"})
-        self.assertFalse(result.mutates)
+    def test_existing_non_pt2_oncall_label_wins_over_plan(self):
+        for existing in (
+            {"oncall: jit"},
+            {"oncall: export"},
+            {"oncall: pt2", "oncall: export"},
+        ):
+            with self.subTest(existing=existing):
+                result = effects("label", ["module: nn"], existing=existing)
+                self.assertFalse(result.mutates)
 
-    def test_skip_requires_an_existing_oncall(self):
-        self.assertFalse(
-            effects("skip_already_routed", existing={"oncall: pt2"}).mutates
-        )
-        skipped = effects("skip_already_routed")
-        self.assertEqual(skipped.add_labels, ["triage review", "bot-triaged"])
-        self.assertFalse(skipped.close)
-        self.assertEqual(skipped.comment, "")
+    def test_existing_pt2_label_is_triaged_not_skipped(self):
+        for decision, labels, expected in (
+            (
+                "label",
+                ["module: inductor"],
+                ["module: inductor", "triaged", "bot-triaged"],
+            ),
+            (
+                "label",
+                ["oncall: pt2", "module: inductor"],
+                ["module: inductor", "triaged", "bot-triaged"],
+            ),
+            (
+                "triage_review",
+                ["module: dynamo"],
+                ["module: dynamo", "triage review", "bot-triaged"],
+            ),
+            (
+                "redirect_oncall",
+                ["oncall: cpu inductor"],
+                ["oncall: cpu inductor", "bot-triaged"],
+            ),
+            (
+                "label",
+                ["oncall: distributed infra", "module: inductor"],
+                [
+                    "oncall: distributed infra",
+                    "module: inductor",
+                    "oncall: distributed",
+                    "triaged",
+                    "bot-triaged",
+                ],
+            ),
+        ):
+            with self.subTest(decision=decision, labels=labels):
+                result = effects(decision, labels, existing={"oncall: pt2"})
+                self.assertEqual(result.add_labels, expected)
+
+    def test_skip_requires_a_non_pt2_existing_oncall(self):
+        for existing in ({"oncall: jit"}, {"oncall: pt2", "oncall: export"}):
+            with self.subTest(existing=existing):
+                self.assertFalse(
+                    effects("skip_already_routed", existing=existing).mutates
+                )
+        for existing in (set(), {"oncall: pt2"}):
+            with self.subTest(existing=existing):
+                skipped = effects("skip_already_routed", existing=existing)
+                self.assertEqual(skipped.add_labels, ["triage review", "bot-triaged"])
+                self.assertFalse(skipped.close)
+                self.assertEqual(skipped.comment, "")
 
     def test_unjustified_skip_reports_review(self):
-        with tempfile.TemporaryDirectory() as temp:
-            plan = Path(temp) / "plan.json"
-            plan.write_text(json.dumps({"decision": "skip_already_routed"}))
+        for existing in ([], [{"name": "oncall: pt2"}]):
             with (
-                patch("sys.argv", ["apply_plan", "pytorch/ciforge", "123", str(plan)]),
-                patch(
-                    "apply_plan.fetch_issue",
-                    return_value=({"labels": [], "state": "open"}, []),
-                ),
-                patch("apply_plan.publish") as publish,
+                self.subTest(existing=existing),
+                tempfile.TemporaryDirectory() as temp,
             ):
-                self.assertEqual(main(), 0)
-            self.assertIn("→ review", publish.call_args.args[0])
+                plan = Path(temp) / "plan.json"
+                plan.write_text(json.dumps({"decision": "skip_already_routed"}))
+                with (
+                    patch(
+                        "sys.argv", ["apply_plan", "pytorch/ciforge", "123", str(plan)]
+                    ),
+                    patch(
+                        "apply_plan.fetch_issue",
+                        return_value=({"labels": existing, "state": "open"}, []),
+                    ),
+                    patch("apply_plan.publish") as publish,
+                ):
+                    self.assertEqual(main(), 0)
+                self.assertIn("→ review", publish.call_args.args[0])
 
     def test_distributed_route_adds_parent_queue_and_completes(self):
         for labels in (

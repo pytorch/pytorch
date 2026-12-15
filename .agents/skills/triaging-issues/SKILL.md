@@ -95,13 +95,15 @@ If a human has already applied labels (especially `ci: sev`, severity labels, or
 
 ### 0) Already Routed — SKIP
 
-**If an issue already has ANY `oncall:` label, SKIP IT entirely.** Do not:
+**If an issue already has any `oncall:` label other than `oncall: pt2`, SKIP IT entirely.** Do not:
 - Add any labels
 - Add `triaged`
 - Leave comments
 - Do any triage work
 
 That issue belongs to the sub-oncall team. They own their queue.
+
+**Exception — `oncall: pt2`:** Do **not** skip an issue solely because it already has `oncall: pt2` (for example, from `.github/ISSUE_TEMPLATE/pt2-bug-report.yml` or `@pytorchbot label "oncall: pt2"`). As in Step 2.5, PT2 issues still need full triage (`module:` labels, `triaged`, Step 5 escalation, or redirect to `oncall: cpu inductor`, `oncall: export`, or a distributed sub-queue if appropriate). Skip only if another `oncall:` label is also present.
 
 ### 0.5) Related Issues and Umbrella Context
 
@@ -201,7 +203,7 @@ If the issue belongs in another repo (vision/text/audio/RL/ExecuTorch/etc.), use
 
 ### 2.5) PT2 Issues — Special Handling
 
-**PT2 is NOT a redirect.** `oncall: pt2` is not like the other oncall labels in Step 3. PT2 issues continue through Steps 4–7 for full triage — add `oncall: pt2`, then proceed to label with `module:` labels, mark `triaged`, etc.
+**PT2 is NOT a redirect.** `oncall: pt2` is not like the other oncall labels in Step 3. PT2 issues continue through Steps 4–7 for full triage — add `oncall: pt2` (if not already present), then proceed to label with `module:` labels, mark `triaged`, etc.
 
 **Every `oncall: pt2` issue MUST have at least one `module:` label.** The PT2 oncall queue is too broad without a module label — the team needs to know which component is affected (e.g., `module: dynamo`, `module: inductor`, `module: helion`, `module: dynamic shapes`). If you cannot determine the specific module, use `module: compile ux` as a fallback, but always try to be specific first. See [pt2-triage-rubric.md](pt2-triage-rubric.md) for detailed guidance.
 

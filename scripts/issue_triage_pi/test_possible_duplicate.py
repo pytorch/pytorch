@@ -235,13 +235,24 @@ class PossibleDuplicateTest(unittest.TestCase):
             issue(SOURCE, state="closed"),
             issue(SOURCE, pull_request={}),
             issue(SOURCE, html_url=f"https://github.com/other/repo/issues/{SOURCE}"),
-            issue(SOURCE, labels=[{"name": "oncall: pt2"}]),
+            issue(SOURCE, labels=[{"name": "oncall: jit"}]),
+            issue(SOURCE, labels=[{"name": "oncall: pt2"}, {"name": "oncall: export"}]),
         ):
             with self.subTest(source=source):
                 api = IssueAPI()
                 api.source = source
                 self.run_plan(api)
                 self.assertEqual(api.writes, [])
+
+    def test_preexisting_pt2_source_still_gets_duplicate_suggestion(self):
+        api = IssueAPI()
+        api.source = issue(SOURCE, labels=[{"name": "oncall: pt2"}])
+        self.run_plan(api)
+        self.assertEqual(len(api.comments), 1)
+        self.assertEqual(
+            {label["name"] for label in api.source["labels"]},
+            {"oncall: pt2", "module: nn", "triaged", "bot-triaged"},
+        )
 
     def test_skip_fallback_does_not_mutate_a_source_closed_before_apply(self):
         api = IssueAPI()
