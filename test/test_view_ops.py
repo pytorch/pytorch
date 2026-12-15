@@ -11,7 +11,9 @@ from torch.testing import make_tensor
 from torch.testing._internal.common_device_type import (
     dtypes,
     dtypesIfMPS,
+    expectedFailureCUDA,
     expectedFailureMPS,
+    expectedFailureXPU,
     instantiate_device_type_tests,
     skipLazy,
     skipMeta,
@@ -31,8 +33,10 @@ from torch.testing._internal.common_utils import (
     HardwareClassification,
     IS_FBCODE,
     numpy_to_torch_dtype_dict,
+    parametrize,
     run_tests,
     skipIfTorchDynamo,
+    subtest,
     suppress_warnings,
     TestCase,
 )
@@ -515,6 +519,24 @@ class TestViewOps(TestCase):
             self.assertTrue(self.is_view_of(t, v_imag))
             self.assertEqual(v_imag, t_numpy_conj.imag)
             self.assertTrue(v_imag.is_neg())
+
+    # CUDA and XPU resolve the neg bit in the source dtype when copying to CPU
+    @skipLazy
+    @dtypes(torch.uint8, torch.bool)
+    @parametrize(
+        "to_cpu",
+        [False, subtest(True, decorators=[expectedFailureCUDA, expectedFailureXPU])],
+    )
+    def test_copy_neg_view_cast(self, device, dtype, to_cpu):
+        src = torch.arange(4, device=device).to(dtype)
+        expected = -src.float()
+        dst_device = "cpu" if to_cpu else device
+        dst = torch.zeros(4, device=dst_device)
+        dst.copy_(src._neg_view())
+        self.assertEqual(dst, expected)
+        dst = torch.zeros(4, device=dst_device)
+        dst._neg_view().copy_(src)
+        self.assertEqual(dst, expected)
 
     @skipLazy
     def test_conj_view_with_shared_memory(self, device) -> None:

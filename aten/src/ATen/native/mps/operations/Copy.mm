@@ -36,7 +36,8 @@ void copy_cast_kernel_mps(at::Tensor& dst, const at::Tensor& src) {
     return;
   }
   const bool needs_conj = src.is_conj() != dst.is_conj();
-  const bool needs_neg = src.is_neg() != dst.is_neg();
+  const bool needs_neg = src.is_neg() != dst.is_neg() && src.scalar_type() == dst.scalar_type();
+  const bool needs_neg_after_cast = src.is_neg() != dst.is_neg() && src.scalar_type() != dst.scalar_type();
 
   // Strip conj/neg bits via aliases so TensorIterator reads/writes raw storage; the functor materializes the requested
   // bit flips. alias() gives a fresh TensorImpl over the same storage so we don't mutate the caller's tensors.
@@ -47,13 +48,13 @@ void copy_cast_kernel_mps(at::Tensor& dst, const at::Tensor& src) {
   dst_view._set_conj(false);
   dst_view._set_neg(false);
 
-  auto build_iter = [&](at::Tensor& out) {
+  auto build_iter = [](at::Tensor& out, const at::Tensor& in) {
     return at::TensorIteratorConfig()
         .check_all_same_dtype(false)
         .set_check_mem_overlap(false)
         .resize_outputs(false)
         .add_output(out)
-        .add_const_input(src_view)
+        .add_const_input(in)
         .build();
   };
 
@@ -63,10 +64,14 @@ void copy_cast_kernel_mps(at::Tensor& dst, const at::Tensor& src) {
       : needs_neg                              ? "copy_neg"
       : needs_conj                             ? "copy_conj"
                                                : "copy_identity";
-  auto iter = build_iter(dst_view);
+  auto iter = build_iter(dst_view, src_view);
   // ILP castout only wins past ~128K elements; smaller copies underfill the GPU and
   // run faster through the plain (non-ILP) castout kernel.
   lib.exec_unary_kernel(iter, std::string(name), std::nullopt, std::nullopt, /*ilp_threshold=*/131072u);
+  if (needs_neg_after_cast) {
+    auto neg_iter = build_iter(dst_view, dst_view);
+    lib.exec_unary_kernel(neg_iter, "copy_neg");
+  }
 }
 
 // Byte-erased compute copy, not a blit: faster at small sizes and avoids the encoder switch.
@@ -242,7 +247,7 @@ static at::Tensor& copy_from_mps_(at::Tensor& dst_, const at::Tensor& src_, bool
   if (!direct_copy) {
     // Materialize the view into a flat run, resolving src_'s conj/neg bits into the data: `dst` carries
     // no bits of its own, and dst_'s are applied by the host-side copy at the end.
-    Tensor gathered = at::empty(src_.sizes(), src_.options());
+    Tensor gathered = at::empty(src_.sizes(), src_.options().dtype(src_.is_neg() ? dst_.dtype() : src_.dtype()));
     copy_cast_kernel_mps(gathered, src_);
     src = gathered;
     storage_byte_offset = 0;
