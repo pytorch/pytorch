@@ -1722,6 +1722,7 @@ class AOTInductorModelBase {
       DeviceStreamType stream,
       AOTIProxyExecutorHandle proxy_executor) {
 #ifdef USE_CUDA
+    bind_device_context();
     if (!run_finished_) {
       cudaEvent_t run_finished = nullptr;
       AOTI_RUNTIME_CUDA_CHECK(cudaEventCreate(&run_finished));
@@ -1774,6 +1775,9 @@ class AOTInductorModelBase {
       AOTIProxyExecutorHandle proxy_executor) {
     // don't bother with any of the run_finished stuff; this is unsafe to call
     // in a threaded context
+#ifdef USE_CUDA
+    bind_device_context();
+#endif // USE_CUDA
     auto* model = static_cast<Model*>(this);
     model->run_impl(input_handles, output_handles, stream, proxy_executor);
   }
@@ -1795,60 +1799,12 @@ class AOTInductorModelBase {
       DeviceStreamType stream,
       AOTIProxyExecutorHandle proxy_executor,
       std::optional<int64_t> max_graphs) {
-    AOTI_RUNTIME_CHECK(
-        cudagraphs_,
-        "Running as CUDA graphs requires compiling the model with "
-        "aot_inductor.cudagraphs=True");
-    if (!run_finished_) {
-      cudaEvent_t run_finished = nullptr;
-      AOTI_RUNTIME_CUDA_CHECK(cudaEventCreate(&run_finished));
-      run_finished_.emplace(run_finished);
-    }
-    if (!cudagraph_manager_) {
-      CudaGraphOptions options;
-      if (max_graphs) {
-        options.max_graphs = *max_graphs;
-      }
-      // Created, and destroyed, only here, so models compiled without
-      // aot_inductor.cudagraphs don't reference the CUDA graph shim
-      // functions through ~CudaGraphManager.
-      cudagraph_manager_ = CudaGraphManagerPtr(
-          new CudaGraphManager(device_idx_, options),
-          [](CudaGraphManager* manager) { delete manager; });
-    }
-
+    auto& manager = cuda_graph_manager(max_graphs);
     auto inputs =
         steal_from_raw_handles_to_raii_handles(input_handles, num_inputs());
-    std::vector<AtenTensorHandle> borrowed_inputs;
-    borrowed_inputs.reserve(inputs.size());
-    for (const auto& input : inputs) {
-      borrowed_inputs.push_back(input.get());
-    }
-    auto* model = static_cast<Model*>(this);
-    // run_impl steals the inputs the manager only lends, so it gets new
-    // handles; it nulls each one it steals, so the rest are freed on error.
-    auto region = [&](AtenTensorHandle* region_inputs,
-                      AtenTensorHandle* region_outputs,
-                      cudaStream_t region_stream) {
-      std::vector<AtenTensorHandle> raw_inputs(borrowed_inputs.size(), nullptr);
-      try {
-        for (size_t i = 0; i < raw_inputs.size(); ++i) {
-          AOTI_TORCH_ERROR_CODE_CHECK(
-              aoti_torch_new_tensor_handle(region_inputs[i], &raw_inputs[i]));
-        }
-        model->run_impl(
-            raw_inputs.data(), region_outputs, region_stream, proxy_executor);
-      } catch (...) {
-        for (auto handle : raw_inputs) {
-          if (handle != nullptr) {
-            aoti_torch_delete_tensor_object(handle);
-          }
-        }
-        throw;
-      }
-    };
-    cudagraph_manager_->run(
-        region,
+    auto borrowed_inputs = borrow_cuda_graph_inputs(inputs);
+    manager.run(
+        cuda_graph_region(proxy_executor),
         borrowed_inputs.data(),
         borrowed_inputs.size(),
         output_handles,
@@ -1868,6 +1824,7 @@ class AOTInductorModelBase {
       AOTIProxyExecutorHandle proxy_executor,
       bool initialization = false) {
 #ifdef USE_CUDA
+    bind_device_context();
     if (!run_finished_) {
       cudaEvent_t run_finished = nullptr;
       AOTI_RUNTIME_CUDA_CHECK(cudaEventCreate(&run_finished));
@@ -2426,6 +2383,30 @@ class AOTInductorModelBase {
   }
 
  protected:
+#ifdef USE_CUDA
+  // Makes device_idx_'s primary context current on a calling thread that has
+  // none, as before its first CUDA runtime call; cudaGetDevice() reports device
+  // 0 there and binds nothing. Runtime calls bind the context lazily, but the
+  // generated code's driver calls (cuModuleLoad when an instance first uses a
+  // kernel, cuLaunchKernel on the default stream) fail with "invalid device
+  // context". The stream guard in run_impl calls cudaSetDevice only when the
+  // device changes, so on device_idx_ nothing else binds it. A context that is
+  // already current, such as a green context, stays current, and the thread's
+  // device does not change. HIP has no per-thread context to bind.
+  void bind_device_context() const {
+#ifndef USE_ROCM
+    CUcontext context = nullptr;
+    if (cuCtxGetCurrent(&context) == CUDA_SUCCESS && context != nullptr) {
+      return;
+    }
+    int current_device = -1;
+    AOTI_RUNTIME_CUDA_CHECK(cudaGetDevice(&current_device));
+    if (current_device == device_idx_) {
+      AOTI_RUNTIME_CUDA_CHECK(cudaSetDevice(device_idx_));
+    }
+#endif // USE_ROCM
+  }
+#endif // USE_CUDA
   uint8_t* _get_constants_start() {
 #if defined(USE_MMAP_EXTERNAL)
     AOTI_RUNTIME_CHECK(
@@ -2564,6 +2545,67 @@ class AOTInductorModelBase {
   using CudaGraphManagerPtr =
       std::unique_ptr<CudaGraphManager, void (*)(CudaGraphManager*)>;
   CudaGraphManagerPtr cudagraph_manager_{nullptr, nullptr};
+
+  CudaGraphManager& cuda_graph_manager(std::optional<int64_t> max_graphs) {
+    AOTI_RUNTIME_CHECK(
+        cudagraphs_,
+        "Running as CUDA graphs requires compiling the model with "
+        "aot_inductor.cudagraphs=True");
+    bind_device_context();
+    if (!run_finished_) {
+      cudaEvent_t run_finished = nullptr;
+      AOTI_RUNTIME_CUDA_CHECK(cudaEventCreate(&run_finished));
+      run_finished_.emplace(run_finished);
+    }
+    if (!cudagraph_manager_) {
+      CudaGraphOptions options;
+      if (max_graphs) {
+        options.max_graphs = *max_graphs;
+      }
+      // Keep the CUDA graph shim references out of models compiled without
+      // aot_inductor.cudagraphs.
+      cudagraph_manager_ = CudaGraphManagerPtr(
+          new CudaGraphManager(device_idx_, options),
+          [](CudaGraphManager* manager) { delete manager; });
+    }
+    return *cudagraph_manager_;
+  }
+
+  static std::vector<AtenTensorHandle> borrow_cuda_graph_inputs(
+      const std::vector<RAIIAtenTensorHandle>& inputs) {
+    std::vector<AtenTensorHandle> borrowed;
+    borrowed.reserve(inputs.size());
+    for (const auto& input : inputs) {
+      borrowed.push_back(input.get());
+    }
+    return borrowed;
+  }
+
+  auto cuda_graph_region(AOTIProxyExecutorHandle proxy_executor) {
+    // run_impl steals the inputs the manager only lends, so it gets new
+    // handles; it nulls each one it steals, so the rest are freed on error.
+    return [this, proxy_executor](
+               AtenTensorHandle* region_inputs,
+               AtenTensorHandle* region_outputs,
+               cudaStream_t region_stream) {
+      std::vector<AtenTensorHandle> raw_inputs(num_inputs(), nullptr);
+      try {
+        for (size_t i = 0; i < raw_inputs.size(); ++i) {
+          AOTI_TORCH_ERROR_CODE_CHECK(
+              aoti_torch_new_tensor_handle(region_inputs[i], &raw_inputs[i]));
+        }
+        static_cast<Model*>(this)->run_impl(
+            raw_inputs.data(), region_outputs, region_stream, proxy_executor);
+      } catch (...) {
+        for (auto handle : raw_inputs) {
+          if (handle != nullptr) {
+            aoti_torch_delete_tensor_object(handle);
+          }
+        }
+        throw;
+      }
+    };
+  }
 #endif // USE_CUDA
 };
 

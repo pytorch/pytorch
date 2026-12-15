@@ -7,7 +7,7 @@ import sympy
 
 import torch
 from torch._dynamo import config as dynamo_config
-from torch._dynamo.exc import InternalTorchDynamoError
+from torch._dynamo.exc import InternalTorchDynamoError, Unsupported
 from torch._inductor import config as inductor_config, ir
 from torch._inductor.codegen.wrapper import PythonWrapperCodegen
 from torch._inductor.sizevars import SizeVarAllocator
@@ -15,7 +15,7 @@ from torch._inductor.test_case import TestCase as InductorTestCase
 from torch._inductor.utils import IndentedBuffer
 from torch._inductor.virtualized import V
 from torch.testing import make_tensor
-from torch.testing._internal.common_cuda import SM80OrLater
+from torch.testing._internal.common_cuda import PLATFORM_SUPPORTS_FLASH_ATTENTION
 from torch.testing._internal.common_device_type import (
     instantiate_device_type_tests,
     preserves_device_selection,
@@ -25,6 +25,7 @@ from torch.testing._internal.common_device_type import (
 from torch.testing._internal.common_utils import (
     decorateIf,
     HardwareClassification,
+    instantiate_parametrized_tests,
     parametrize,
     skipIfXpu,
 )
@@ -65,6 +66,28 @@ class TestUnbackedSymints(InductorTestCase):
         expected = fn(*example_inputs)
 
         torch.testing.assert_close(actual, expected)
+
+    @decorateIf(
+        unittest.skip("requires triton"),
+        lambda params: torch.device(params["device"]).type != "cpu" and not HAS_TRITON,
+    )
+    @dynamo_config.patch({"capture_dynamic_output_shape_ops": True})
+    def test_var_mean_empty_reduction(self, device):
+        # The mean of zero elements is nan, whichever Welford codegen path runs.
+        def fn(mask, y):
+            x = torch.nonzero(mask).float().flatten() * y[:, None]
+            return (
+                *torch.var_mean(x, 1),
+                *torch.std_mean(x, 1, correction=0, keepdim=True),
+                *torch.var_mean(x),
+            )
+
+        y = torch.randn(4, device=device)
+        compiled = torch.compile(fn, fullgraph=True)
+        for numel in (0, 3):
+            mask = torch.zeros(16, device=device, dtype=torch.bool)
+            mask[:numel] = True
+            torch.testing.assert_close(compiled(mask, y), fn(mask, y), equal_nan=True)
 
     @decorateIf(
         unittest.skip("requires triton"),
@@ -620,7 +643,7 @@ class TestUnbackedSymints(InductorTestCase):
         unittest.skip("requires triton"),
         lambda params: torch.device(params["device"]).type != "cpu" and not HAS_TRITON,
     )
-    @skipCUDAIf(not SM80OrLater, "Requires sm80 or later.")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_FLASH_ATTENTION, "Requires sm80 or later.")
     @dynamo_config.patch({"capture_dynamic_output_shape_ops": True})
     def test_sdpfa(self, device):
         if device == "cpu":
@@ -653,7 +676,7 @@ class TestUnbackedSymints(InductorTestCase):
         unittest.skip("requires triton"),
         lambda params: torch.device(params["device"]).type != "cpu" and not HAS_TRITON,
     )
-    @skipCUDAIf(not SM80OrLater, "Requires sm80 or later.")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_FLASH_ATTENTION, "Requires sm80 or later.")
     @dynamo_config.patch({"capture_dynamic_output_shape_ops": True})
     def test_sdfpa_unbacked_strides(self, device):
         if device == "cpu":
@@ -1291,7 +1314,89 @@ class TestUnbackedSymints(InductorTestCase):
         x = torch.randn(6, 5, device=device)
         self.assertEqual(torch.compile(fn, fullgraph=True)(x), fn(x))
 
+    @decorateIf(
+        unittest.skip("requires triton"),
+        lambda params: torch.device(params["device"]).type != "cpu" and not HAS_TRITON,
+    )
+    @parametrize("concat_targets", [False, True])
+    @parametrize("reduction", ["none", "sum", "mean"])
+    def test_ctc_loss_tensor_lengths(self, device, concat_targets, reduction):
+        def fn(log_probs, targets, input_lengths, target_lengths):
+            return torch.ctc_loss(
+                log_probs,
+                targets,
+                input_lengths,
+                target_lengths,
+                reduction={"none": 0, "mean": 1, "sum": 2}[reduction],
+                zero_infinity=True,
+            )
 
+        T, N, C, S = 50, 4, 20, 10
+        log_probs = torch.randn(T, N, C, device=device).log_softmax(-1)
+        input_lengths = torch.randint(T // 2, T + 1, (N,), device=device)
+        input_lengths[-1] = 0
+
+        cfn = torch.compile(fn, fullgraph=True)
+
+        for max_len in (1, S // 2, S):
+            target_lengths = torch.randint(1, max_len + 1, (N,), device=device)
+            target_lengths[0] = max_len
+
+            target_shape = (int(target_lengths.sum()),) if concat_targets else (N, S)
+            targets = torch.randint(1, C, target_shape, device=device)
+            # TODO: drop once _use_cudnn_ctc_loss.Tensor and
+            # _use_miopen_ctc_loss.Tensor have fake impls; without them, any
+            # dynamic input size makes ctc_loss unsupported under fake tensors
+            if self.device_type == "cuda":
+                torch._dynamo.mark_static(targets)
+
+            args = (targets, input_lengths, target_lengths)
+
+            lp = log_probs.clone().requires_grad_()
+            lp_ref = log_probs.clone().requires_grad_()
+
+            actual = cfn(lp, *args)
+            expected = fn(lp_ref, *args)
+
+            self.assertEqual(actual, expected)
+
+            actual.sum().backward()
+            expected.sum().backward()
+
+            self.assertEqual(lp.grad, lp_ref.grad)
+
+    @decorateIf(
+        unittest.skip("requires triton"),
+        lambda params: torch.device(params["device"]).type != "cpu" and not HAS_TRITON,
+    )
+    @dynamo_config.patch({"capture_dynamic_output_shape_ops": True})
+    @parametrize("reduction", ["sum", "mean"])
+    def test_ctc_loss_cpu_lengths(self, device, reduction):
+        if self.device_type == "cpu":
+            raise unittest.SkipTest("needs lengths on a different device")
+
+        def fn(log_probs, targets, input_lengths, target_lengths):
+            loss = torch.nn.functional.ctc_loss(
+                log_probs, targets, input_lengths, target_lengths, reduction=reduction
+            )
+            return loss + 1
+
+        T, N, C, S = 50, 4, 20, 10
+        args = (
+            torch.randn(T, N, C, device=device).log_softmax(-1),
+            torch.randint(1, C, (N, S), device=device),
+            torch.full((N,), T),
+            torch.randint(1, S + 1, (N,)),
+        )
+        actual = torch.compile(fn)(*args)
+        self.assertEqual(actual, fn(*args))
+
+        torch._dynamo.reset()
+        with self.assertRaisesRegex(Unsupported, "must be on log_probs.device"):
+            torch.compile(fn, fullgraph=True)(*args)
+
+
+@instantiate_parametrized_tests
 class TestUnbackedSymintsGeneric(InductorTestCase):
     hw_classification = HardwareClassification.GENERIC
 
@@ -1348,6 +1453,69 @@ class TestUnbackedSymintsGeneric(InductorTestCase):
                 side_effect=AssertionError("unexpected optimization hint"),
             ):
                 self.assertTrue(layout.is_stride_ordered([2, 1, 0]))
+        self.assertEqual(shape_env.guards, [])
+        self.assertEqual(shape_env.deferred_runtime_asserts, {})
+
+    @parametrize("dimension_multiplier", (False, True))
+    def test_stride_ordered_zero_capable_multiplier_needs_layout_context(
+        self, dimension_multiplier
+    ):
+        from torch.fx.experimental.symbolic_shapes import ShapeEnv
+
+        shape_env = ShapeEnv()
+        seq = shape_env.create_unbacked_symint().node.expr
+        sizevars = SizeVarAllocator(shape_env)
+        layout = ir.FixedLayout(
+            torch.device("cpu"),
+            torch.float32,
+            size=[seq if dimension_multiplier else 2, 8, 16],
+            stride=[256 * seq, 256, 1],
+        )
+        with (
+            V.set_graph_handler(mock.Mock(sizevars=sizevars)),
+            mock.patch.object(
+                sizevars,
+                "optimization_hint",
+                side_effect=AssertionError("unexpected optimization hint"),
+            ),
+        ):
+            self.assertEqual(layout.is_stride_ordered([2, 1, 0]), dimension_multiplier)
+            self.assertFalse(ir.Layout._stride_expr_ge_or_false(256 * seq, 256))
+        self.assertEqual(shape_env.guards, [])
+        self.assertEqual(shape_env.deferred_runtime_asserts, {})
+
+    @parametrize("dimension_multiplier", (False, True))
+    def test_stride_ordered_derived_multiple_uses_layout_context(
+        self, dimension_multiplier
+    ):
+        from torch.fx.experimental.symbolic_shapes import ShapeEnv
+
+        shape_env = ShapeEnv()
+        start = shape_env.create_unbacked_symint().node.expr
+        count = shape_env.create_unbacked_symint().node.expr
+        shape_env.constrain_symbol_range(start, 2, 2046)
+        shape_env.constrain_symbol_range(count, 0, 2046)
+        inner = 2048 - start
+        outer = sympy.expand(count * inner)
+        sizevars = SizeVarAllocator(shape_env)
+        layout = ir.FixedLayout(
+            torch.device("cpu"),
+            torch.float32,
+            size=[count if dimension_multiplier else 2, 2],
+            stride=[outer, inner],
+        )
+        with (
+            V.set_graph_handler(mock.Mock(sizevars=sizevars)),
+            mock.patch.object(
+                sizevars,
+                "optimization_hint",
+                side_effect=AssertionError("unexpected optimization hint"),
+            ),
+        ):
+            self.assertEqual(layout.is_stride_ordered([1, 0]), dimension_multiplier)
+            self.assertFalse(ir.Layout._stride_expr_ge_or_false(outer, inner))
+        self.assertEqual(shape_env.guards, [])
+        self.assertEqual(shape_env.deferred_runtime_asserts, {})
 
     def test_stride_ordered_rejects_unproved_unbacked_layout(self):
         from torch.fx.experimental.symbolic_shapes import ShapeEnv
@@ -1401,6 +1569,7 @@ class TestUnbackedSymintsGeneric(InductorTestCase):
         fallback_sizevars = mock.Mock()
         fallback_sizevars.guard_or_false.return_value = False
         fallback_sizevars.statically_known_multiple_of.return_value = False
+        fallback_sizevars.statically_known_gt.return_value = True
         graph = mock.Mock(sizevars=fallback_sizevars)
         with V.set_graph_handler(graph):
             self.assertFalse(ir.Layout._stride_expr_ge_or_false(left, right))
