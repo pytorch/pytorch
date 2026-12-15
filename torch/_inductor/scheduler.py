@@ -8212,9 +8212,9 @@ class Scheduler:
                     continue
 
                 # aten won, so widen its coverage across the dynamic dim.
-                # Unlike the select_algorithm sites this runs after finalize(),
-                # so it already sees decided layouts. Not on the conflict
-                # fallback: the rebuild reads the constraint.
+                # Queued like the select_algorithm sites, so it runs once the
+                # graph's layouts are final. Not on the conflict fallback: the
+                # rebuild reads the constraint.
                 with ir.IRNode.current_origins(multi_node.origins):
                     out_tensorbox = min_node_unfused.output_node()
                 if not has_layout_conflict:
@@ -14217,6 +14217,11 @@ class Scheduler:
                     previous_nodes_by_stream.pop(stream_key, None)
             else:
                 previous_nodes_by_stream.pop(stream_key, None)
+
+        if self.current_stream_idx is not None:
+            # Close the stream context inside the device guard, so the guard's
+            # finally: stays outermost.
+            self.generate_stream_ctx_exit()
 
         if self.current_device != self.default_device_context:
             # when default_device_context is not None, we are codegen
