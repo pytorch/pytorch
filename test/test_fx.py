@@ -6942,6 +6942,10 @@ class TestFunctionalTracing(JitTestCase):
             r"kernel_options must be a dict, got Proxy",
         ),
         "flex_mm": (RuntimeError, r"kernel_options must be a dict, got Proxy"),
+        "flex_scaled_grouped_mm": (
+            RuntimeError,
+            r"kernel_options must be a dict, got Proxy",
+        ),
         "flex_scaled_mm": (
             RuntimeError,
             r"kernel_options must be a dict, got Proxy",
