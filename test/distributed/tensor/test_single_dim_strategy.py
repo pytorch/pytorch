@@ -6,6 +6,7 @@ from unittest.mock import patch
 
 import torch
 import torch.distributed as dist
+from torch.distributed._local_tensor import LocalTensor, LocalTensorMode
 from torch.distributed.tensor import (
     DeviceMesh,
     distribute_tensor,
@@ -2290,6 +2291,7 @@ class TestSingleDimStrategyRegistration(TestCase):
         )
         for variant, base in (
             (aten.mean.dtype_out, aten.mean.default),
+            (aten.mean.out, aten.mean.dim),
             (aten.argmax.out, aten.argmax.default),
             (aten.argmin.out, aten.argmin.default),
             (aten.convolution.out, aten.convolution.default),
@@ -2310,6 +2312,49 @@ class TestSingleDimStrategyRegistration(TestCase):
             base_filter = registry[base].full_mesh_strategy_filter
             self.assertIsNotNone(base_filter)
             self.assertIs(registry[variant].full_mesh_strategy_filter, base_filter)
+
+    def test_hand_registered_reductions_have_no_out_args(self):
+        # Their strategies emit no placement for out=; autogen derives the out
+        # variants from the functional base ops instead.
+        from torch.distributed.tensor._ops._math_ops import (
+            LINEAR_REDUCTION_OP_MAP,
+            MEAN_REDUCTION_OPS,
+            NON_LINEAR_BOOL_REDUCTION_OPS,
+        )
+
+        for op in [
+            *LINEAR_REDUCTION_OP_MAP,
+            *MEAN_REDUCTION_OPS,
+            *NON_LINEAR_BOOL_REDUCTION_OPS,
+        ]:
+            self.assertFalse(
+                any(arg.is_out for arg in op._schema.arguments), msg=str(op)
+            )
+
+    def test_reduction_out_variants(self):
+        mesh = DeviceMesh("cpu", torch.arange(self.world_size))
+        x = torch.randn(5, 6)
+        cases = [
+            (lambda a, o: torch.amax(a, 0, out=o), torch.amax(x, 0)),
+            (lambda a, o: torch.amin(a, 0, out=o), torch.amin(x, 0)),
+            (lambda a, o: torch.prod(a, 0, out=o), torch.prod(x, 0)),
+            (lambda a, o: torch.mean(a, 0, out=o), torch.mean(x, 0)),
+            (lambda a, o: torch.any(a > 0, 0, out=o), torch.any(x > 0, 0)),
+        ]
+        with LocalTensorMode(self.world_size):
+            for fn, expected in cases:
+                for placement in (Replicate(), Shard(0), Shard(1)):
+                    for out_placement in (Replicate(), Shard(0)):
+                        a = distribute_tensor(x, mesh, [placement])
+                        out = distribute_tensor(
+                            torch.zeros_like(expected), mesh, [out_placement]
+                        )
+                        self.assertIs(fn(a, out), out)
+                        self.assertEqual(out.placements, (out_placement,))
+                        full = out.full_tensor()
+                        if isinstance(full, LocalTensor):
+                            full = full._local_tensors[0]
+                        self.assertEqual(full, expected)
 
 
 instantiate_parametrized_tests(TestSingleDimStrategyRegistration)
