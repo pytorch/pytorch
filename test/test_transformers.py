@@ -3451,6 +3451,32 @@ class TestSDPACPU(NNTestCase):
             self.assertEqual(grad_k_actual, grad_k_ref, atol=tol_grad.atol, rtol=tol_grad.rtol)
             self.assertEqual(grad_v_actual, grad_v_ref, atol=tol_grad.atol, rtol=tol_grad.rtol)
 
+    @parametrize("n_heads", [[2, 4], [6, 4], [4, 0]])
+    def test_flash_attention_for_cpu_invalid_num_heads(self, device, n_heads):
+        # The CPU flash attention kernel maps query heads onto key/value heads
+        # with num_head / kv_num_head, which used to SIGFPE (or index out of
+        # bounds) when called directly with incompatible head counts.
+        q_n_head, kv_n_head = n_heads
+        batch_size, seq_len, head_dim = 2, 8, 16
+        q = torch.randn(batch_size, q_n_head, seq_len, head_dim, device=device)
+        k = torch.randn(batch_size, kv_n_head, seq_len, head_dim, device=device)
+        v = torch.randn(batch_size, kv_n_head, seq_len, head_dim, device=device)
+        msg = "must be a multiple of the number of key/value heads"
+        with self.assertRaisesRegex(RuntimeError, msg):
+            torch.ops.aten._scaled_dot_product_flash_attention_for_cpu(q, k, v)
+
+        out = torch.randn_like(q)
+        lse = torch.randn(batch_size, q_n_head, seq_len, device=device)
+        with self.assertRaisesRegex(RuntimeError, msg):
+            torch.ops.aten._scaled_dot_product_flash_attention_for_cpu_backward(
+                torch.randn_like(out), q, k, v, out, lse, 0.0, False)
+
+        # key and value head counts must match
+        v = torch.randn(batch_size, q_n_head, seq_len, head_dim, device=device)
+        if kv_n_head != q_n_head:
+            with self.assertRaisesRegex(RuntimeError, "Key and value must have the same number of heads"):
+                torch.ops.aten._scaled_dot_product_flash_attention_for_cpu(q, k, v)
+
     def test_sdpa_with_inf(self, device):
         # https://github.com/pytorch/pytorch/issues/127055.
         full = torch.full((600, 600), float("-inf"), device=device)
@@ -5267,6 +5293,36 @@ with sdpa_kernel([SDPBackend.CUDNN_ATTENTION]):
 
         for name, result in zip(("output", "grad_q", "grad_k", "grad_v"), (out, *grads)):
             self.assertTrue(result.isfinite().all(), f"{name} contains non-finite values")
+
+    @onlyCUDA
+    @unittest.skipIf(not PLATFORM_SUPPORTS_CUDNN_ATTENTION, "cuDNN attention is not supported on this system")
+    @parametrize("mask_type", ["bool", "additive"])
+    @parametrize("seq_len", [128, 770])
+    def test_cudnn_attention_fully_masked_query_grad_206817(self, device, mask_type, seq_len):
+        if torch.cuda.get_device_capability(device) not in ((10, 0), (10, 3)) or not _cudnn_supports_d256_attention():
+            self.skipTest("requires SM100/SM103 and cuDNN head_dim=256 support")
+
+        dtype = torch.bfloat16
+        pad = 64
+        q = torch.randn(2, 16, seq_len, 256, device=device, dtype=dtype, requires_grad=True)
+        k = torch.randn(2, 4, seq_len, 256, device=device, dtype=dtype, requires_grad=True)
+        v = torch.randn_like(k, requires_grad=True)
+        valid_keys = torch.ones(2, seq_len, dtype=torch.bool, device=device)
+        valid_keys[0, :pad] = False
+        mask = torch.ones(seq_len, seq_len, dtype=torch.bool, device=device).tril()[None, None]
+        mask = mask & valid_keys[:, None, None, :]
+        if mask_type == "additive":
+            mask = torch.zeros_like(mask, dtype=dtype).masked_fill(~mask, -torch.inf)
+
+        with sdpa_kernel(SDPBackend.CUDNN_ATTENTION):
+            out = F.scaled_dot_product_attention(q, k, v, mask, enable_gqa=True)
+            dq, dk, dv = torch.autograd.grad(out, (q, k, v), torch.randn_like(out))
+
+        for tensor in (out, dq, dk, dv):
+            self.assertTrue(tensor.isfinite().all())
+            masked = tensor[0, :, :pad]
+            self.assertEqual(masked, torch.zeros_like(masked))
+        self.assertTrue(dq[0, :, pad:].count_nonzero().item() > 0)
 
     @unittest.skipIf(not PLATFORM_SUPPORTS_CUDNN_ATTENTION, "cudnn Attention is not supported on this system")
     def test_cudnn_attention_mask_broken_177842(self):
