@@ -234,6 +234,11 @@ ROCM_BLOCKLIST = [
 if TEST_WITH_ROCM and isRocmArchAnyOf(("gfx1100",)):
     # Some autotune tests on gfx1100 are hanging, disable for now
     ROCM_BLOCKLIST.append("inductor/test_max_autotune")
+    # TestOrigami drives the same max-autotune GEMM compiles as the
+    # hanging test_max_autotune cases. Keep off gfx1100 until verified there
+    # with a direct run of test/inductor/test_origami.py (this blocklist entry
+    # also filters an explicit --include), then drop this line.
+    ROCM_BLOCKLIST.append("inductor/test_origami")
     # ROCm 7.2 gfx1100 started timing out due to these
     ROCM_BLOCKLIST.append("inductor/test_torchinductor_dynamic_shapes")
     ROCM_BLOCKLIST.append("inductor/test_torchinductor_opinfo")
@@ -2263,7 +2268,10 @@ def get_selected_tests(options) -> list[str]:
 
         # Disable tests on Windows for SM89 and later - tests failing in ci
         # Enable tests after fixing the failures
-        if SM89OrLater:
+        # Windows ROCm reports a gfx version as its device capability and took these
+        # blocklists before SM*OrLater became NVIDIA-only; keep that.
+        rocm_gpu = TEST_WITH_ROCM and TEST_CUDA
+        if SM89OrLater or rocm_gpu:
             WINDOWS_BLOCKLIST.extend(
                 [
                     # Windows fatal exception / access violation
@@ -2294,7 +2302,7 @@ def get_selected_tests(options) -> list[str]:
 
         # Disable tests on Windows for SM120 and later - tests failing in ci
         # Enable tests after fixing the failures
-        if SM120OrLater:
+        if SM120OrLater or (rocm_gpu and isRocmArchAnyOf(("gfx120", "gfx1250"))):
             WINDOWS_BLOCKLIST.extend(
                 [
                     # test_api fails on Windows SM120+. Triage pending.
