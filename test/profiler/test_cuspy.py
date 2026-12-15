@@ -2289,9 +2289,11 @@ class TestCuspyRecordsCUDA(TestCase):
                     ).encode()
                 )
             out_path = os.path.join(d, "out.pftrace")
-            merge_trace_window_into_chrome_trace(
-                cpu_path, out_path, window, trace_name="my_trace"
-            )
+            with patch.dict(os.environ):
+                os.environ.pop("LOCAL_WORLD_SIZE", None)
+                merge_trace_window_into_chrome_trace(
+                    cpu_path, out_path, window, trace_name="my_trace"
+                )
             packets = _pftrace_packets(out_path)
 
         dur_by_event: dict[int, int] = {}
@@ -2310,14 +2312,259 @@ class TestCuspyRecordsCUDA(TestCase):
                             }
                             chrome_md[md[1]] = md[5]
 
-        # Row order is stable: row 0 (A) == event_id 1, row 1 (B) == event_id 2.
-        self.assertEqual(dur_by_event, {1: 2000, 2: 500})
+        # Row order is stable; with world_size=8, rank=3 (rankBits=3, localRank=3),
+        # event_ids are rank-namespaced as (raw_id << 3) | 3: row 0 -> 11, row 1 -> 19.
+        self.assertEqual(dur_by_event, {(1 << 3) | 3: 2000, (2 << 3) | 3: 500})
 
         self.assertEqual(json.loads(chrome_md["distributedInfo"]), distributed_info)
         self.assertEqual(json.loads(chrome_md["baseTimeNanoseconds"]), 0)
         self.assertNotIn("traceEvents", chrome_md)
         # The export's traceName (as chrome sets it), not the CPU input's own.
         self.assertEqual(json.loads(chrome_md["traceName"]), "my_trace")
+
+    def test_pftrace_clock_snapshot_and_defaults(self):
+        # Verify the .pftrace clock preamble matches Kineto's PerfettoTraceLogger:
+        # real POSIX ClockSnapshot (primary clock BOOTTIME) on service sequence 1
+        # and TracePacketDefaults (timestamp_clock_id=REALTIME) on producer
+        # sequence 2 even when interning tables are empty. Runs the real native
+        # encoder. Field numbers: TracePacket.clock_snapshot=6,
+        # trusted_packet_sequence_id=10, sequence_flags=13, timestamp_clock_id=58,
+        # trace_packet_defaults=59; ClockSnapshot.clocks=1, primary_trace_clock=2;
+        # Clock.clock_id=1, timestamp=2; TracePacketDefaults.timestamp_clock_id=58.
+        import sys
+        import tempfile
+
+        from torch.profiler._cuspy.trace import merge_trace_window_into_chrome_trace
+
+        window = {"columns": {}, "user_annotations": {}}
+        cpu = {"baseTimeNanoseconds": 0, "traceEvents": []}
+        with tempfile.TemporaryDirectory() as d:
+            cpu_path = os.path.join(d, "cpu.json")
+            with open(cpu_path, "wb") as f:
+                f.write(json.dumps(cpu).encode())
+            out_path = os.path.join(d, "out.pftrace")
+            merge_trace_window_into_chrome_trace(cpu_path, out_path, window)
+            packets = _pftrace_packets(out_path)
+
+        clock_snapshot = None
+        clock_pkt_seq = None
+        clock_pkt_clock_id = None
+        defaults_clock_id = None
+        defaults_seq = None
+        defaults_flags = None
+
+        for pkt in packets:
+            fields = _pb_fields(pkt)
+            seq = next((v for fn, wt, v in fields if fn == 10 and wt == 0), None)
+            flags = next((v for fn, wt, v in fields if fn == 13 and wt == 0), None)
+            pkt_clk = next((v for fn, wt, v in fields if fn == 58 and wt == 0), None)
+            for fn, wt, v in fields:
+                if fn == 6 and wt == 2:
+                    clock_snapshot = v
+                    clock_pkt_seq = seq
+                    clock_pkt_clock_id = pkt_clk
+                elif fn == 59 and wt == 2:
+                    defaults_seq = seq
+                    defaults_flags = flags
+                    for dfn, dwt, dv in _pb_fields(v):
+                        if dfn == 58 and dwt == 0:
+                            defaults_clock_id = dv
+
+        self.assertIsNotNone(clock_snapshot)
+        self.assertEqual(clock_pkt_seq, 1)
+        self.assertEqual(clock_pkt_clock_id, 6)
+        primary_clock = None
+        clocks: dict[int, int] = {}
+        for fn, wt, v in _pb_fields(clock_snapshot):
+            if fn == 2 and wt == 0:
+                primary_clock = v
+            elif fn == 1 and wt == 2:
+                clk = {cfn: cv for cfn, cwt, cv in _pb_fields(v) if cwt == 0}
+                clocks[clk[1]] = clk[2]
+        self.assertEqual(primary_clock, 6)  # BUILTIN_CLOCK_BOOTTIME
+        self.assertIn(6, clocks)  # BUILTIN_CLOCK_BOOTTIME
+        self.assertIn(1, clocks)  # BUILTIN_CLOCK_REALTIME
+        self.assertGreater(clocks[1], 0)
+        if sys.platform.startswith("linux"):
+            self.assertGreater(clocks[1], clocks[6])
+
+        self.assertEqual(defaults_seq, 2)
+        self.assertEqual(defaults_flags, 1)  # SEQ_INCREMENTAL_STATE_CLEARED
+        self.assertEqual(defaults_clock_id, 1)  # BUILTIN_CLOCK_REALTIME
+
+    def test_pftrace_multi_rank_machine_id_dimensions_and_event_ids(self):
+        # Verify multi-rank .pftrace identity matches Kineto's PerfettoTraceLogger
+        # so traces from multiple ranks load cleanly into one Perfetto UI:
+        # - Every TracePacket carries the same per-host machine_id (field 98).
+        # - Process TrackDescriptors carry a `rank` TrackDimension (field 21)
+        #   when world_size > 1 (absent on thread tracks and single-rank traces).
+        # - Track UUIDs are remapped to collision-free 64-bit ids (>= 1<<63) that
+        #   differ across co-located ranks even for identical pid/tid.
+        # - GpuRenderStageEvent.event_id, event_wait_ids, and GpuCorrelation
+        #   submission ids are consistently rank-namespaced via (id << rankBits)
+        #   | localRank (honoring LOCAL_WORLD_SIZE when set).
+        import sys
+        import tempfile
+
+        import numpy as np
+
+        from torch.profiler._cuspy.trace import merge_trace_window_into_chrome_trace
+
+        def i64(*vals):
+            return np.array(vals, dtype=np.int64)
+
+        gnid_a, gnid_b = 101, 202
+        columns = {
+            "kernel": {
+                "start_ns": i64(2000, 3500),
+                "end_ns": i64(3000, 4500),
+                "device_id": i64(0, 0),
+                "stream_id": i64(7, 7),
+                "context_id": i64(1, 1),
+                "correlation_id": i64(10, 10),
+                "name": np.array(["kA", "kB"], dtype=object),
+                "grid_x": i64(1, 1),
+                "grid_y": i64(1, 1),
+                "grid_z": i64(1, 1),
+                "block_x": i64(32, 32),
+                "block_y": i64(1, 1),
+                "block_z": i64(1, 1),
+                "graph_id": i64(1, 1),
+                "graph_node_id": i64(gnid_a, gnid_b),
+            },
+            "cuda_runtime": {
+                "start_ns": i64(1000),
+                "end_ns": i64(1500),
+                "cbid": i64(311),  # cudaGraphLaunch
+                "process_id": i64(100),
+                "thread_id": i64(100),
+                "correlation_id": i64(10),
+            },
+        }
+        window = {
+            "columns": columns,
+            "user_annotations": {},
+            "graph_deps": {gnid_b: [gnid_a]},
+        }
+
+        def encode_rank(dist_info, local_world_size=None):
+            cpu = {"baseTimeNanoseconds": 0, "traceEvents": []}
+            if dist_info is not None:
+                cpu["distributedInfo"] = dist_info
+            with tempfile.TemporaryDirectory() as d:
+                cpu_path = os.path.join(d, "cpu.json")
+                with open(cpu_path, "wb") as f:
+                    f.write(json.dumps(cpu).encode())
+                out_path = os.path.join(d, "out.pftrace")
+                with patch.dict(os.environ):
+                    if local_world_size is None:
+                        os.environ.pop("LOCAL_WORLD_SIZE", None)
+                    else:
+                        os.environ["LOCAL_WORLD_SIZE"] = str(local_world_size)
+                    merge_trace_window_into_chrome_trace(cpu_path, out_path, window)
+                return _pftrace_packets(out_path)
+
+        def inspect(packets):
+            machine_ids = set()
+            proc_tracks = []
+            thread_tracks = []
+            render_stages = []
+            corr_sets = []
+            for pkt in packets:
+                fields = _pb_fields(pkt)
+                mid = next((v for fn, wt, v in fields if fn == 98 and wt == 0), 0)
+                machine_ids.add(mid)
+                for fn, wt, v in fields:
+                    if fn == 60 and wt == 2:  # TrackDescriptor
+                        tfields = _pb_fields(v)
+                        uuid = next(
+                            (tv for tfn, twt, tv in tfields if tfn == 1 and twt == 0),
+                            0,
+                        )
+                        is_proc = any(tfn == 3 for tfn, _, _ in tfields)
+                        dims = {}
+                        for tfn, twt, tv in tfields:
+                            if tfn == 21 and twt == 2:
+                                df = _pb_fields(tv)
+                                dname = next(
+                                    (
+                                        bytes(dv).decode()
+                                        for dfn, dwt, dv in df
+                                        if dfn == 1 and dwt == 2
+                                    ),
+                                    "",
+                                )
+                                dval = next(
+                                    (
+                                        dv
+                                        for dfn, dwt, dv in df
+                                        if dfn == 2 and dwt == 0
+                                    ),
+                                    None,
+                                )
+                                dims[dname] = dval
+                        if is_proc:
+                            proc_tracks.append((uuid, dims))
+                        else:
+                            thread_tracks.append((uuid, dims))
+                    elif fn == 53 and wt == 2:  # GpuRenderStageEvent
+                        eid = 0
+                        waits = []
+                        for sfn, swt, sv in _pb_fields(v):
+                            if sfn == 1 and swt == 0:
+                                eid = sv
+                            elif sfn == 18 and swt == 0:
+                                waits.append(sv)
+                        render_stages.append((eid, waits))
+                    elif fn == 11 and wt == 2:  # TrackEvent
+                        for sfn, swt, sv in _pb_fields(v):
+                            if sfn == 3000 and swt == 2:
+                                corr_sets.append(
+                                    {
+                                        gv
+                                        for gfn, gwt, gv in _pb_fields(sv)
+                                        if gfn == 1 and gwt == 0
+                                    }
+                                )
+            return machine_ids, proc_tracks, thread_tracks, render_stages, corr_sets
+
+        m0, p0, th0, rs0, cs0 = inspect(encode_rank({"rank": 0, "world_size": 1}))
+        self.assertEqual(len(m0), 1)
+        if sys.platform.startswith("linux") or sys.platform == "darwin":
+            self.assertGreater(next(iter(m0)), 0)
+        self.assertTrue(p0)
+        for uuid, dims in p0:
+            self.assertGreaterEqual(uuid, 1 << 63)
+            self.assertNotIn("rank", dims)
+        self.assertEqual(rs0, [(1, []), (2, [1])])
+        self.assertEqual(cs0, [{1}])
+
+        m3, p3, th3, rs3, cs3 = inspect(encode_rank({"rank": 3, "world_size": 8}))
+        self.assertEqual(m3, m0)
+        self.assertTrue(p3)
+        for uuid, dims in p3:
+            self.assertGreaterEqual(uuid, 1 << 63)
+            self.assertEqual(dims.get("rank"), 3)
+        for _uuid, dims in th3:
+            self.assertNotIn("rank", dims)
+        self.assertEqual(rs3, [(11, []), (19, [11])])
+        self.assertEqual(cs3, [{11}])
+
+        _, p_r0, th_r0, rs_r0, cs_r0 = inspect(
+            encode_rank({"rank": 0, "world_size": 8})
+        )
+        self.assertTrue({u for u, _ in p_r0}.isdisjoint({u for u, _ in p3}))
+        self.assertTrue({u for u, _ in th_r0}.isdisjoint({u for u, _ in th3}))
+        self.assertEqual(rs_r0, [(8, []), (16, [8])])
+        self.assertEqual(cs_r0, [{8}])
+
+        _, p5, _, rs5, cs5 = inspect(
+            encode_rank({"rank": 5, "world_size": 8}, local_world_size=4)
+        )
+        for _uuid, dims in p5:
+            self.assertEqual(dims.get("rank"), 5)
+        self.assertEqual(rs5, [(5, []), (9, [5])])
+        self.assertEqual(cs5, [{5}])
 
     def test_pftrace_render_stage_spreads_graph_annotation(self):
         # A graph-node annotation (mark_kernels region -- e.g. a collective's process-group
