@@ -584,11 +584,6 @@ def glu_backward(grad_output: Tensor, self: Tensor, dim: int) -> Tensor:
     return torch.cat([gradInputFirstHalf, gradInputSecondHalf], dim=wrap_dim)
 
 
-@torch.jit.unused
-def _check_assertion(cond: bool, msg: str) -> None:
-    torch._check_with(AssertionError, cond, lambda: msg)
-
-
 @register_decomposition(aten.nll_loss_backward)
 @out_wrapper("grad_input")
 def nll_loss_backward(
@@ -608,16 +603,11 @@ def nll_loss_backward(
         )
 
     no_batch_dim = self.dim() == 1 and target.dim() == 0
-    if not no_batch_dim:
-        if not torch.jit.is_scripting():
-            _check_assertion(
-                self.shape[0] == target.shape[0],
-                f"size mismatch (got input: {self.shape}, target: {target.shape})",
-            )
-        elif self.shape[0] != target.shape[0]:
-            raise AssertionError(
-                f"size mismatch (got input: {self.shape}, target: {target.shape})"
-            )
+    torch._check_with(
+        AssertionError,
+        no_batch_dim or self.shape[0] == target.shape[0],
+        lambda: f"size mismatch (got input: {self.shape}, target: {target.shape})",
+    )
     if total_weight.numel() != 1:
         raise AssertionError(
             f"expected total_weight to be a single element tensor, got: "
@@ -630,36 +620,22 @@ def nll_loss_backward(
         )
 
     if reduction == Reduction.NONE.value and self.dim() == 2:
-        if grad_output.dim() != 1:
-            raise AssertionError(
+        torch._check_with(
+            AssertionError,
+            grad_output.dim() == 1 and grad_output.shape[0] == self.shape[0],
+            lambda: (
                 f"Expected a tensor of dimension 1 and tensor.size[0] == {self.shape[0]} but "
                 f"got: dimension {grad_output.dim()} and tensor.size[0] == {grad_output.shape[0]}"
-            )
-        if not torch.jit.is_scripting():
-            _check_assertion(
-                grad_output.shape[0] == self.shape[0],
-                f"Expected a tensor of dimension 1 and tensor.size[0] == {self.shape[0]} but "
-                f"got: dimension {grad_output.dim()} and tensor.size[0] == {grad_output.shape[0]}",
-            )
-        elif grad_output.shape[0] != self.shape[0]:
-            raise AssertionError(
-                f"Expected a tensor of dimension 1 and tensor.size[0] == {self.shape[0]} but "
-                f"got: dimension {grad_output.dim()} and tensor.size[0] == {grad_output.shape[0]}"
-            )
+            ),
+        )
     else:
-        if grad_output.dim() > 1:
-            raise AssertionError(
+        torch._check_with(
+            AssertionError,
+            grad_output.dim() <= 1 and grad_output.numel() == 1,
+            lambda: (
                 f"Expected a single element grad_output tensor, but got: {grad_output.shape}"
-            )
-        if not torch.jit.is_scripting():
-            _check_assertion(
-                grad_output.numel() == 1,
-                f"Expected a single element grad_output tensor, but got: {grad_output.shape}",
-            )
-        elif grad_output.numel() != 1:
-            raise AssertionError(
-                f"Expected a single element grad_output tensor, but got: {grad_output.shape}"
-            )
+            ),
+        )
 
     return _nll_loss_backward(
         grad_output, self, target, weight, reduction, ignore_index, total_weight
