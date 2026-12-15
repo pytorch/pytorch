@@ -211,12 +211,18 @@ def sumprod_generic(p: Iterable[Any], q: Iterable[Any], /) -> Any:
 
 
 def infer_size(a: Sequence[Any], b: Sequence[Any]) -> torch.Size:
-    from torch.fx.experimental.symbolic_shapes import guard_or_false
+    from torch.fx.experimental.symbolic_shapes import (
+        guard_or_false,
+        guarding_hint_or_throw,
+        has_guarding_hint,
+        is_nested_int,
+    )
 
     # Keep this in sync with torch._subclasses.fake_impls.infer_size and
     # aten/src/ATen/ExpandUtils.cpp::infer_size_impl.  In particular, check the
     # broadcasting cases before size equality: the former are often statically
     # known, while the latter may need to become a deferred runtime assertion.
+    backed_so = torch.fx.experimental._config.backed_size_oblivious
     dims_a = len(a)
     dims_b = len(b)
     ndim = max(dims_a, dims_b)
@@ -228,6 +234,20 @@ def infer_size(a: Sequence[Any], b: Sequence[Any]) -> torch.Size:
         dim_b = dims_b - 1 - offset
         size_a = a[dim_a] if dim_a >= 0 else 1
         size_b = b[dim_b] if dim_b >= 0 else 1
+
+        if (
+            backed_so
+            and not is_nested_int(size_a)
+            and not is_nested_int(size_b)
+            and has_guarding_hint(size_a)
+            and has_guarding_hint(size_b)
+        ):
+            hint_a = guarding_hint_or_throw(size_a)
+            hint_b = guarding_hint_or_throw(size_b)
+            if hint_a == 1 and hint_b != 1:
+                torch._check(size_a == 1)
+            if hint_b == 1 and hint_a != 1:
+                torch._check(size_b == 1)
 
         # Dynamo requires torch._check message closures to capture only Python
         # constants, so report the static dimension without capturing sizes.
