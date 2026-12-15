@@ -479,10 +479,12 @@ def _make_fake_inputs_with_spec(
         _coerce_to_shapes_spec,
         IntVar,
         ShapesSpec,
+        TensorSpec,
     )
     from torch.fx.experimental.symbolic_shapes import (
         _finalize_spec_wiring,
-        _symbolic_context_from_shapes_spec,
+        _has_spec_view_base,
+        _symbolic_context_from_shapes_spec_with_view_base,
         _wire_spec_assumptions,
         _wire_spec_slot,
         _wire_tensor_spec_dims,
@@ -497,8 +499,17 @@ def _make_fake_inputs_with_spec(
         """Fakify a single flat input leaf against its (already-bound) spec."""
         if isinstance(x, torch.Tensor):
             if leaf_spec is None:
-                return fake_mode.from_tensor(x, static_shapes=True, source=source)
-            ctx = _symbolic_context_from_shapes_spec(x, source, leaf_spec, None, {})
+                if not _has_spec_view_base(x, tensor_specs_by_id):
+                    return fake_mode.from_tensor(x, static_shapes=True, source=source)
+                ctx = _symbolic_context_from_shapes_spec_with_view_base(
+                    x, source, None, tensor_specs_by_id
+                )
+                return fake_mode.from_tensor(
+                    x, static_shapes=False, source=source, symbolic_context=ctx
+                )
+            ctx = _symbolic_context_from_shapes_spec_with_view_base(
+                x, source, leaf_spec, tensor_specs_by_id
+            )
             fake_x = fake_mode.from_tensor(
                 x, static_shapes=False, source=source, symbolic_context=ctx
             )
@@ -532,11 +543,19 @@ def _make_fake_inputs_with_spec(
         key_path_to_source(kp, sourced_prefixes=sourced_prefixes)
         for kp, _ in pytree.tree_flatten_with_path((args, kwargs))[0]
     ]
+    tensor_specs_by_id: dict[int, tuple[TensorSpec, Source]] = {}
+    for x, src, spec in zip(flat_args, leaf_sources, leaf_specs):
+        if (
+            isinstance(x, torch.Tensor)
+            and spec is not None
+            and id(x) not in tensor_specs_by_id
+        ):
+            tensor_specs_by_id[id(x)] = (cast(TensorSpec, spec), src)
 
     with shape_env.ignore_fresh_unbacked_symbols():
         fake_leaves = [
-            _fakify_one_leaf(x, leaf_sources[i], leaf_specs[i])
-            for i, x in enumerate(flat_args)
+            _fakify_one_leaf(x, src, spec)
+            for x, src, spec in zip(flat_args, leaf_sources, leaf_specs)
         ]
 
     # Verify every spec assumption / derived check that survived input
