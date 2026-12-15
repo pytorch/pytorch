@@ -1170,13 +1170,17 @@ def check_sharded_parity(
                 "FSDP's (Shard(0), Shard(0)) layout differs from distribute_tensor(), "
                 "so we cannot check for equality using it"
             )
-        sharded_ref_param = distribute_tensor(replicated_param, mesh, placements)
+        sharded_ref_param = distribute_tensor(
+            replicated_param, mesh, placements, src_data_rank=None
+        )
         cls.assertEqual(sharded_param.to_local(), sharded_ref_param.to_local())
         if replicated_param.grad is None:
             cls.assertIsNone(sharded_param.grad)
             continue
         cls.assertIsNotNone(sharded_param.grad)
-        sharded_ref_grad = distribute_tensor(replicated_param.grad, mesh, placements)
+        sharded_ref_grad = distribute_tensor(
+            replicated_param.grad, mesh, placements, src_data_rank=None
+        )
         cls.assertIsInstance(sharded_param.grad, DTensor)
         if not isinstance(sharded_param.grad, DTensor):
             raise AssertionError("Expected sharded_param.grad to be a DTensor")  # mypy
