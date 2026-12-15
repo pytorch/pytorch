@@ -623,7 +623,7 @@ class CompiledFxGraph(OutputCode):
     )  # Do not display graph
     cache_linemap: list[tuple[int, str]] | None
     # See PyCodeCache.load_by_key_path.
-    kernel_sources: dict[str, tuple[str, str]]
+    kernel_sources: dict[str, tuple[str, str, bool]]
     device_types: OrderedSet[str]
     device_idxs: OrderedSet[int]
     mutated_inputs: OrderedSet[str]
