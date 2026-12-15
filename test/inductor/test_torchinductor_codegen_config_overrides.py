@@ -7,8 +7,10 @@ from typing import Any
 import torch
 import torch.utils._pytree as pytree
 from torch._inductor import config
+from torch._inductor.choices import InductorChoices
 from torch._inductor.test_case import TestCase as InductorTestCase
 from torch._inductor.utils import run_and_get_code
+from torch._inductor.virtualized import V
 from torch.testing._internal.common_device_type import instantiate_device_type_tests
 from torch.testing._internal.common_utils import (
     HardwareClassification,
@@ -185,7 +187,7 @@ class CodegenInductorTest(CodegenTestBase):
             def uuid(self):
                 return ("test_welforc_reduction_choices", allow_welford)
 
-            @static_method
+            @staticmethod
             def can_use_welford_reduction(device: torch.device) -> bool:
                 return allow_welford
 
@@ -193,23 +195,20 @@ class CodegenInductorTest(CodegenTestBase):
             return torch.var_mean(x, dim=1)
 
         x = torch.randn((4, 65536), device=device)
-        config_patches = {
-            "mtia.disable_welford_reduction": False,
-        }
-        _, code = self.run_and_compare(
-            func,
-            x,
-            config_patches=config_patches,
-            atol=1e-2,
-            rtol=1e-4,
-        )
+        with V.set_choices_handler(VarianceChoices()):
+            _, code = self.run_and_compare(
+                func,
+                x,
+                config_patches={"mtia.disable_welford_reduction": False},
+                atol=1e-2,
+                rtol=1e-4,
+            )
 
         welford_count = sum(prog.count("triton_helpers.welford") for prog in code)
         if allow_welford:
             self.assertGreater(welford_count, 0)
         else:
             self.assertEqual(welford_count, 0)
-            
 
     @requires_triton()
     def test_kernel_fusion_thresholds(self, device):
