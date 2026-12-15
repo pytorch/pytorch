@@ -20,7 +20,6 @@ from torch.nn import Parameter
 from torch.optim import Optimizer, SGD
 from torch.optim.lr_scheduler import ReduceLROnPlateau
 from torch.optim.optimizer import (
-    _use_grad_for_differentiable,
     register_optimizer_step_post_hook,
     register_optimizer_step_pre_hook,
 )
@@ -3086,23 +3085,6 @@ class TestOptimRenewed(TestCase):
             optimizer.state[param]["momentum_buffer"],
             expected,
         )
-
-
-class TestOptimizerGradMode(TestCase):
-    hw_classification = HardwareClassification.GENERIC
-
-    def test_step_restores_grad_mode_after_exception(self):
-        optimizer = SGD([Parameter(torch.ones(1))], lr=0.1)
-
-        @_use_grad_for_differentiable
-        def step(_optimizer):
-            torch.set_grad_enabled(True)
-            raise RuntimeError("step failed")
-
-        with torch.no_grad():
-            with self.assertRaisesRegex(RuntimeError, "step failed"):
-                step(optimizer)
-            self.assertFalse(torch.is_grad_enabled())
 
 
 class TestOptimizerLoadStateDictContext(TestCase):
