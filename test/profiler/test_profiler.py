@@ -57,7 +57,6 @@ from torch.testing._internal.common_cuda import TEST_MULTIGPU
 from torch.testing._internal.common_device_type import (
     instantiate_device_type_tests,
     onlyAccelerator,
-    skipXPUIf,
 )
 from torch.testing._internal.common_utils import (
     HardwareClassification,
@@ -70,6 +69,7 @@ from torch.testing._internal.common_utils import (
     parametrize,
     run_tests,
     serialTest,
+    set_warn_always_context,
     skipIfCppFakeTensor,
     skipIfRocm,
     skipIfTorchDynamo,
@@ -96,12 +96,8 @@ def get_profiler_activities(device_type):
     return activities
 
 
-# if tqdm is not shutdown properly, it will leave the monitor thread alive.
-# This causes an issue in the multithreading test because we check all events
-# in that test with their tids. The events that correspond to these lingering
-# threads all have TID of (uint64_t)(-1) which is invalid.
-# The work around is turning off monitoring thread when tqdm is loaded.
-# Since these are unit tests, it is safe to turn off monitor thread.
+# The Python tracer records every live thread, and an idle tqdm monitor thread
+# shows up with tid -1. Turn it off; that is safe in unit tests.
 try:
     import tqdm
 
@@ -765,6 +761,18 @@ class TestProfiler(TestCase):
                 self.assertFalse(t.is_alive())
 
         roots = prof.profiler.kineto_results.experimental_event_tree()
+
+        # Idle threads the test didn't start keep tid -1, so keep only roots from
+        # this file; the no_tid check below still covers the test's own threads.
+        def from_this_file(root):
+            return any(
+                isinstance(node.extra_fields, _ExtraFields_PyCall)
+                and os.path.basename(node.extra_fields.callsite.file_name)
+                == os.path.basename(__file__)
+                for node in _utils.traverse_dfs([root])
+            )
+
+        roots = [root for root in roots if from_this_file(root)]
         nodes = [
             node
             for node in _utils.traverse_dfs(roots)
@@ -1136,6 +1144,32 @@ class TestProfiler(TestCase):
                     raise AssertionError(
                         f"Expected trace['test_key2'] == [1, 2, 3], got {trace['test_key2']}"
                     )
+
+    @unittest.skipIf(not kineto_available(), "Kineto is required")
+    @unittest.skipIf(
+        not (IS_LINUX or IS_WINDOWS),
+        "Process names are only supported on Linux and Windows",
+    )
+    def test_profiler_process_metadata(self):
+        with profile(activities=[ProfilerActivity.CPU]) as prof:
+            torch.ones(1)
+
+        with TemporaryFileName(mode="w+") as fname:
+            prof.export_chrome_trace(fname)
+            with open(fname) as f:
+                trace = json.load(f)
+
+        pid = os.getpid()
+        metadata = {
+            event["name"]: event["args"]
+            for event in trace["traceEvents"]
+            if event.get("ph") == "M" and event.get("pid") == pid
+        }
+        self.assertEqual(
+            metadata.get("process_name"), {"name": os.path.basename(sys.executable)}
+        )
+        self.assertEqual(metadata.get("process_labels"), {"labels": "CPU"})
+        self.assertEqual(metadata.get("process_sort_index"), {"sort_index": pid})
 
     @unittest.skipIf(not kineto_available(), "Kineto is required")
     def test_profiler_trace_sanitizes_python_function_names(self):
@@ -1595,6 +1629,15 @@ torch.ones(10) * 2
             [None, None, [6], None, None, None, None, [True, False, False]],
             concrete["aten::native_layer_norm_backward"],
         )
+
+    def test_record_shapes_without_profile_memory(self):
+        x = torch.ones(4)
+        with profile(record_shapes=True) as p:
+            x.mul(2)
+        self.assertTrue(any(e.name == "aten::mul" for e in p.events()))
+
+        # Tensors that were op inputs during profiling can still be swapped.
+        torch.utils.swap_tensors(x, torch.zeros(4))
 
     def test_concrete_inputs_profiling_toggling(self):
         try:
@@ -2423,6 +2466,17 @@ torch.ones(10) * 2
             ) as p:
                 x = torch.randn(10, 10)
                 y = torch.mm(x, x)
+
+    @unittest.skipIf(not kineto_available(), "Kineto is required")
+    @parametrize("name", ["XPU_RUNTIME", "XPU_DRIVER"])
+    def test_activity_filter_xpu_host_type_in_cpu_group_deprecated(self, name):
+        """A CPU dict still accepts the host-side XPU types, with a warning."""
+        with (
+            set_warn_always_context(True),
+            self.assertWarnsRegex(UserWarning, "ProfilerActivity.CPU is deprecated"),
+        ):
+            with profile(activities=[{ProfilerActivity.CPU: [name]}]):
+                torch.randn(2)
 
     @skipIfTorchDynamo("profiler gets ignored if dynamo activated")
     @unittest.skipIf(IS_WINDOWS, "can't use os.fork() on Windows")
@@ -3399,10 +3453,6 @@ if KinetoStepTracker.current_step() != initial_step + 2 * niters:
             y = torch.mm(x, x)
         self.assertEqual(len(p.events()), 0)
 
-    @skipXPUIf(
-        True,
-        "XPU kernel args lack stream/grid/block! Refer https://github.com/intel/torch-xpu-ops/issues/5284",
-    )
     @onlyAccelerator
     @unittest.skipIf(not kineto_available(), "Kineto is required")
     def test_kineto_kernel_metadata_in_trace(self, device):
@@ -3435,10 +3485,18 @@ if KinetoStepTracker.current_step() != initial_step + 2 * niters:
                     lambda msg: f"{msg}\nkernel '{name}' should provide grid and block together",
                 )
                 has_kernel_launch_metadata |= has_grid
-            self.assertTrue(
-                has_kernel_launch_metadata,
-                "Error: No kernel events in trace contained grid/block metadata",
-            )
+            if device_type == "xpu":
+                # PTI does not expose launch geometry yet: https://github.com/intel/torch-xpu-ops/issues/5284
+                # When this fails, PTI started reporting it and this branch should go.
+                self.assertFalse(
+                    has_kernel_launch_metadata,
+                    "XPU kernels now carry grid/block; drop this carve-out",
+                )
+            else:
+                self.assertTrue(
+                    has_kernel_launch_metadata,
+                    "Error: No kernel events in trace contained grid/block metadata",
+                )
 
     @onlyAccelerator
     @skipIfRocm(msg="ROCm does not emit OVERHEAD activity records")
@@ -4436,7 +4494,9 @@ class TestProfilerDeviceStopped(TestCase):
         self.assertGreater(event_counts[1], 0, "Cycle 2 trace should contain events")
 
 
-instantiate_device_type_tests(TestProfilerDeviceStopped, globals(), except_for=("cpu",))
+instantiate_device_type_tests(
+    TestProfilerDeviceStopped, globals(), except_for=("cpu",), allow_xpu=True
+)
 
 
 @unittest.skipIf(not kineto_available(), "Kineto is required")
@@ -4781,7 +4841,7 @@ class TestProfilerEventsParityDevice(TestCase):
 
 
 instantiate_device_type_tests(
-    TestProfilerEventsParityDevice, globals(), except_for=("cpu",)
+    TestProfilerEventsParityDevice, globals(), except_for=("cpu",), allow_xpu=True
 )
 
 
