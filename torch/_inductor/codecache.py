@@ -5277,11 +5277,12 @@ class PyCodeCache:
         attrs: dict[str, Any] | None = None,
         *,
         set_sys_modules: bool | None = None,
-        kernel_sources: dict[str, tuple[str, str]] | None = None,
+        kernel_sources: dict[str, tuple[str, str, bool]] | None = None,
     ) -> ModuleType:
-        """kernel_sources maps each module-level Triton kernel def to the (name, source)
-        AsyncCompile compiles it from, so the module binds the kernels the worker pool
-        built (see compiled_kernels_for_load)."""
+        """kernel_sources maps each module-level Triton kernel def to the (name, source,
+        compile_on_first_launch) AsyncCompile builds it from, so the module binds the
+        kernels AsyncCompile.triton returns, which the worker pool compiled (see
+        compiled_kernels_for_load)."""
         if linemap is None:
             linemap = []
 
@@ -5370,26 +5371,32 @@ def _load_with_compiled_kernels(
     key: str,
     path: str,
     set_sys_modules: bool,
-    kernel_sources: dict[str, tuple[str, str]],
+    kernel_sources: dict[str, tuple[str, str, bool]],
 ) -> ModuleType:
     from torch._inductor.async_compile import AsyncCompile
     from torch._inductor.runtime.triton_heuristics import compiled_kernels_for_load
 
     async_compile = AsyncCompile()
 
-    def compile_kernel(subs_name: str, source: str) -> Any:
+    def compile_kernel(
+        subs_name: str, source: str, compile_on_first_launch: bool
+    ) -> Any:
         # Compiling serially loads the kernel's own module in this process, and its
         # decorator must build the kernel rather than ask for it again.
         token = compiled_kernels_for_load.set(None)
         try:
+            if compile_on_first_launch:
+                return async_compile.triton(
+                    subs_name, source, compile_on_first_launch=True
+                )
             return async_compile.triton(subs_name, source)
         finally:
             compiled_kernels_for_load.reset(token)
 
     token = compiled_kernels_for_load.set(
         {
-            name: functools.partial(compile_kernel, subs_name, source)
-            for name, (subs_name, source) in kernel_sources.items()
+            name: functools.partial(compile_kernel, *entry)
+            for name, entry in kernel_sources.items()
         }
     )
     try:
