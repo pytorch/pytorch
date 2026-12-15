@@ -160,6 +160,9 @@ class CUDAAllocator : public DeviceAllocator {
   // allocations into a private mempool and can be invoked without an active
   // cudaStreamBeginCapture (e.g. from torch.cuda.use_mem_pool, NCCL
   // registration, or inductor cudagraph_trees warmup).
+  // TODO: Migrate out-of-tree allocators and remaining direct callers to the
+  // registration-aware markCaptureBegin/markCaptureEnd overloads below, then
+  // remove these legacy 1-arg hooks.
   virtual void markCaptureBegin(c10::DeviceIndex /*device*/) {}
   virtual void markCaptureEnd(c10::DeviceIndex /*device*/) {}
   // Registration-aware versions; by default they call the legacy hooks above.
