@@ -22,7 +22,7 @@ class _ReplicateState(_State):
         self.module: nn.Module = nn.ParameterList()
         self.has_initialized: bool = False
         self._param_list: nn.ParameterList = nn.ParameterList()
-        # TODO(@fegin): this variable is originally create for testing, we
+        # TODO(@fegin): this variable is originally created for testing, we
         # should remove this if possible.
         self._orig_module = self.module
         self._param_names: list[str] = []
@@ -66,7 +66,8 @@ class _ReplicateState(_State):
     def lazy_init(self) -> None:
         @torch._disable_dynamo(recursive=True)
         def _lazy_init():
-            assert self._init_args is not None
+            if self._init_args is None:
+                raise AssertionError
             self.init(*self._init_args, **self._init_kwargs)
             self.register_comm_hook()
             self._init_args = ()

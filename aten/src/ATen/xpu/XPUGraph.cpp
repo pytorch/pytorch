@@ -1,6 +1,7 @@
 #include <ATen/Functions.h>
 #include <ATen/core/CachingHostAllocator.h>
-#include <ATen/xpu/XPUGeneratorImpl.h>
+#include <ATen/xpu/MemPool.h>
+#include <ATen/xpu/XPUContext.h>
 #include <ATen/xpu/XPUGraph.h>
 #include <c10/xpu/XPUFunctions.h>
 
@@ -9,44 +10,68 @@
 namespace at::xpu {
 
 using namespace sycl::ext::oneapi::experimental;
+
+#define XPU_GRAPH_IS_PVC_ARCHITECTURE(device_architecture) \
+  ((device_architecture) == architecture::intel_gpu_pvc || \
+   (device_architecture) == architecture::intel_gpu_pvc_vg)
+
 static bool _xpu_graphs_debug = false;
+static std::mutex currently_capturing_graphs_mutex;
+static ska::flat_hash_map<size_t, XPUGraphImpl*> currently_capturing_graphs;
+
+XPUGraphImpl* get_graph_from_capture_id(size_t capture_id) {
+  std::lock_guard<std::mutex> lock(currently_capturing_graphs_mutex);
+  auto it = currently_capturing_graphs.find(capture_id);
+  return it == currently_capturing_graphs.end() ? nullptr : it->second;
+}
 
 MempoolId_t graph_pool_handle() {
   // set the second value by default
-  return c10::xpu::MemPool::graph_pool_handle();
+  return at::xpu::MemPool::graph_pool_handle();
 }
 
-XPUGraph::XPUGraph(bool keep_graph)
+XPUGraphImpl::XPUGraphImpl(const GraphImplArgs& args)
     : capture_stream_(at::xpu::getCurrentXPUStream()),
-      keep_graph_(keep_graph) {}
+      keep_graph_(args.keep_graph) {}
 
-void XPUGraph::register_generator_state(
+void XPUGraphImpl::register_generator_state(
     c10::intrusive_ptr<at::XPUGeneratorState> state) {
   captured_generator_states_[std::move(state)] = 0;
 }
 
-void XPUGraph::register_generator_state(const at::Generator& generator) {
+void XPUGraphImpl::register_generator_state(const at::Generator& generator) {
   c10::intrusive_ptr<XPUGeneratorImpl> xpu_gen =
       dynamic_intrusive_pointer_cast<XPUGeneratorImpl>(
           generator.getIntrusivePtr());
+  TORCH_CHECK(xpu_gen, "Expected an XPU Generator");
   xpu_gen->register_graph(this);
 }
 
-void XPUGraph::capture_begin(MempoolId_t pool) {
+void XPUGraphImpl::capture_begin(
+    MempoolId_t pool /*={0,0}*/,
+    GraphCaptureMode capture_mode) {
+  switch (capture_mode) {
+    case GraphCaptureMode::Default:
+      break;
+
+    case GraphCaptureMode::Global:
+    case GraphCaptureMode::ThreadLocal:
+    case GraphCaptureMode::Relaxed:
+      TORCH_WARN(
+          "XPUGraph currently only support default GraphCaptureMode. "
+          "Falling back to default capture behavior.");
+      break;
+
+    default:
+      TORCH_CHECK(
+          false,
+          "Invalid GraphCaptureMode value: ",
+          static_cast<int>(capture_mode));
+  }
   TORCH_CHECK(
       !has_graph_exec_,
       "This XPUGraph instance already owns a captured graph. "
       "To capture a new graph, create a new instance.");
-
-  // default generator is always registered
-  auto* gen = get_generator_or_default<XPUGeneratorImpl>(
-      std::nullopt, xpu::detail::getDefaultXPUGenerator());
-  gen->register_graph(this);
-
-  for (auto& [generator_state, wholegraph_increments] :
-       captured_generator_states_) {
-    generator_state->capture_prologue();
-  }
 
   capture_stream_ = at::xpu::getCurrentXPUStream();
   capture_dev_ = c10::xpu::current_device();
@@ -63,15 +88,13 @@ void XPUGraph::capture_begin(MempoolId_t pool) {
     // User did not ask us to share a mempool. Create graph pool handle using
     // is_user_created=false. Sets just the first value, to distinguish it from
     // MempoolId_ts created by graph_pool_handle().
-    mempool_id_ = c10::xpu::MemPool::graph_pool_handle(false);
+    mempool_id_ = at::xpu::MemPool::graph_pool_handle(false);
     TORCH_INTERNAL_ASSERT(mempool_id_.first > 0);
   }
 
   auto filter = [this](sycl::queue* queue) {
-    // Compare queue pointers rather than queue objects to avoid expensive queue
-    // comparison operations.
     return queue->ext_oneapi_get_state() == queue_state::recording &&
-        queue == &capture_stream_.queue();
+        capture_id_ == queue->ext_oneapi_get_graph().get_id();
   };
 
   c10::xpu::XPUCachingAllocator::beginAllocateToPool(
@@ -82,15 +105,32 @@ void XPUGraph::capture_begin(MempoolId_t pool) {
         return filter(XPUStream(XPUStream::UNCHECKED, stream));
       });
 
-  auto graph_impl = xpuGraph_t(capture_stream_.queue());
+  auto sycl_property = sycl::property_list{};
+  const auto device_architecture =
+      at::xpu::getCurrentDeviceProperties()->architecture;
+  if (!XPU_GRAPH_IS_PVC_ARCHITECTURE(device_architecture)) {
+    sycl_property =
+        sycl::property_list{property::graph::enable_native_recording{}};
+  }
+
+  auto graph_impl = xpuGraph_t(capture_stream_.queue(), sycl_property);
   graph_ = std::make_unique<xpuGraph_t>(std::move(graph_impl));
+  // acquire the capture_id_ once graph is instantiated
+  capture_id_ = graph_->get_id();
+
   graph_->begin_recording(capture_stream_.queue());
 
   TORCH_INTERNAL_ASSERT(
       capture_stream_.queue().ext_oneapi_get_state() == queue_state::recording);
+
+  c10::xpu::XPUCachingAllocator::markCaptureBegin(capture_dev_);
+  {
+    std::lock_guard<std::mutex> lock(currently_capturing_graphs_mutex);
+    currently_capturing_graphs.emplace(capture_id_, this);
+  }
 }
 
-void XPUGraph::capture_end() {
+void XPUGraphImpl::capture_end() {
   auto stream = at::xpu::getCurrentXPUStream();
 
   TORCH_CHECK(
@@ -99,16 +139,22 @@ void XPUGraph::capture_end() {
 
   graph_->end_recording();
 
+  {
+    std::lock_guard<std::mutex> lock(currently_capturing_graphs_mutex);
+    currently_capturing_graphs.erase(capture_id_);
+  }
+  c10::xpu::XPUCachingAllocator::markCaptureEnd(capture_dev_);
+
   c10::xpu::XPUCachingAllocator::endAllocateToPool(capture_dev_, mempool_id_);
   at::getHostAllocator(at::kXPU)->end_allocate_to_pool(mempool_id_);
 
   for (auto& [generator_state, wholegraph_increments] :
        captured_generator_states_) {
-    wholegraph_increments = generator_state->capture_epilogue();
+    wholegraph_increments = generator_state->capture_epilogue(capture_id_);
   }
 
-  size_t num_xpu_graph_nodes = graph_->get_nodes().size();
-  if (num_xpu_graph_nodes == 0) {
+  const bool graph_is_empty = graph_->empty();
+  if (graph_is_empty) {
     TORCH_WARN(
         "The XPU Graph is empty. This usually means that the graph was ",
         "attempted to be captured on wrong device or stream.");
@@ -125,7 +171,7 @@ void XPUGraph::capture_end() {
   }
 }
 
-void XPUGraph::instantiate() {
+void XPUGraphImpl::instantiate() {
   TORCH_CHECK(
       capture_ended_,
       "capture_end() must have been called before calling instantiate");
@@ -141,7 +187,7 @@ void XPUGraph::instantiate() {
   has_graph_exec_ = true;
 }
 
-void XPUGraph::replay() {
+void XPUGraphImpl::replay() {
   TORCH_CHECK(
       capture_ended_,
       "Called XPUGraph::replay without a preceding successful capture.");
@@ -157,14 +203,24 @@ void XPUGraph::replay() {
 
   for (auto& [generator_state, wholegraph_increments] :
        captured_generator_states_) {
-    generator_state->replay_prologue(wholegraph_increments);
+    generator_state->replay_prologue(capture_id_, wholegraph_increments);
   }
 
   auto& queue = at::xpu::getCurrentXPUStream().queue();
   queue.ext_oneapi_graph(*graph_exec_);
 }
 
-void XPUGraph::reset() {
+void XPUGraphImpl::reset() {
+  if (capture_id_ != 0) {
+    for (auto& [generator_state, wholegraph_increments] :
+         captured_generator_states_) {
+      generator_state->remove_capture_state(capture_id_);
+    }
+    std::lock_guard<std::mutex> lock(currently_capturing_graphs_mutex);
+    currently_capturing_graphs.erase(capture_id_);
+    capture_id_ = 0;
+  }
+  captured_generator_states_.clear();
   if (capture_ended_) {
     c10::xpu::XPUCachingAllocator::releasePool(capture_dev_, mempool_id_);
     at::getHostAllocator(at::kXPU)->release_pool(mempool_id_);
@@ -180,11 +236,11 @@ void XPUGraph::reset() {
   }
 }
 
-void XPUGraph::enable_debug_mode() {
+void XPUGraphImpl::enable_debug_mode() {
   _xpu_graphs_debug = true;
 }
 
-void XPUGraph::debug_dump(const std::string& debug_path) {
+void XPUGraphImpl::debug_dump(const std::string& debug_path) {
   TORCH_CHECK(
       debug_path.size() >= 4 &&
           debug_path.substr(debug_path.size() - 4) == ".dot",
@@ -207,7 +263,7 @@ void XPUGraph::debug_dump(const std::string& debug_path) {
   }
 }
 
-xpuGraph_t* XPUGraph::raw_xpu_graph() {
+xpuGraph_t* XPUGraphImpl::raw_xpu_graph() {
   TORCH_CHECK(
       keep_graph_,
       "You cannot access the raw xpuGraph_t instance unless XPUGraph was initialized with keep_graph=true");
@@ -217,7 +273,7 @@ xpuGraph_t* XPUGraph::raw_xpu_graph() {
   return graph_.get();
 }
 
-xpuGraphExec_t* XPUGraph::raw_xpu_graph_exec() {
+xpuGraphExec_t* XPUGraphImpl::raw_xpu_graph_exec() {
   TORCH_CHECK(
       has_graph_exec_,
       "You cannot access the raw xpuGraphExec_t instance until instantiate() has been called");
@@ -226,19 +282,17 @@ xpuGraphExec_t* XPUGraph::raw_xpu_graph_exec() {
 
 // Returns an id another graph's capture_begin can use to share the same memory
 // pool as this graph.
-MempoolId_t XPUGraph::pool() {
+MempoolId_t XPUGraphImpl::pool() const {
   TORCH_CHECK(
       capture_ended_,
       "Called XPUGraph::pool() without a preceding successful capture.");
   return mempool_id_;
 }
 
-XPUGraph::~XPUGraph() {
-  for (auto& [generator_state, wholegraph_increments] :
-       captured_generator_states_) {
-    generator_state->unregister_graph(this);
-  }
+XPUGraphImpl::~XPUGraphImpl() {
   reset();
 }
+
+REGISTER_GRAPH_IMPL(XPU, XPUGraphImpl)
 
 } // namespace at::xpu

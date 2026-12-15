@@ -189,7 +189,7 @@ def all_gather(
             raise RuntimeError(  # type: ignore[misc]
                 error_msg,
                 exception_list,
-            ) from exception_list[0]  # pyrefly: ignore [bad-raise, invalid-inheritance]
+            ) from exception_list[0]  # pyrefly: ignore [bad-raise]
         return ret_list
     else:
         if not sync_obj.success:
@@ -274,13 +274,10 @@ def _summarize_ranks(ranks: Iterable[int]) -> str:
     result = []
     for r in ranges:
         if len(r) == 1:
-            # pyrefly: ignore [bad-argument-type]
             result.append(f"{r.start}")
         elif r.step == 1:
-            # pyrefly: ignore [bad-argument-type]
             result.append(f"{r.start}:{r.stop}")
         else:
-            # pyrefly: ignore [bad-argument-type]
             result.append(f"{r.start}:{r.stop}:{r.step}")
     return ",".join(result)
 
@@ -311,7 +308,7 @@ def _check_cpu_rng_sync(
     state_ranks = defaultdict(set)
     for rank, state_tensor in enumerate(all_state_tensors):
         # Summarize the state vector of the CPU rng.
-        # The properties that matter most are (1) its different if there is a state difference, (2) its printable
+        # The properties that matter most are (1) it's different if there is a state difference, (2) it's printable
         # (see desync table- not viable to print whole state vector of size 5k)
         state_ranks[torch.hash_tensor(state_tensor).item()].add(rank)
     return state_ranks, "Generator state hash"
@@ -320,7 +317,7 @@ def _check_cpu_rng_sync(
 def _check_rng_sync_internal(
     generator: torch.Generator, group: dist.ProcessGroup
 ) -> tuple[dict[Any, set], str]:
-    if generator.device.type == "cuda":
+    if generator.device.type in {"cuda", "xpu"}:
         return _check_philox_rng_sync(generator, group)
     elif generator.device.type == "cpu":
         return _check_cpu_rng_sync(generator, group)

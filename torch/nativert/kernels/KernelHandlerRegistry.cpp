@@ -22,7 +22,7 @@ namespace {
 std::string maybeRevisedStaticDispatchTarget(const Node& node) {
   auto overloadName = selectScalarOverloadName(node);
 
-  if (!overloadName.empty() && !c10::ends_with(node.target(), overloadName)) {
+  if (!overloadName.empty() && !node.target().ends_with(overloadName)) {
     const std::string newTarget =
         std::string(node.target())
             .replace(
@@ -44,10 +44,10 @@ void updateNodeTargetIfNeeded(Node& node) {
 
 std::unique_ptr<torch::aot_inductor::ProxyExecutor> make_proxy_executor(
     const std::string& filename,
-    bool is_cpu,
+    const std::string& device_str,
     std::optional<std::unordered_map<std::string, c10::IValue>> custom_objs) {
   return std::make_unique<torch::aot_inductor::OSSProxyExecutor>(
-      filename, is_cpu, std::move(custom_objs));
+      filename, device_str, std::move(custom_objs));
 }
 } // namespace
 
@@ -71,9 +71,9 @@ void register_kernel_handlers() {
             },
             [](const Node& node,
                // NOLINTNEXTLINE(performance-unnecessary-value-param)
-               std::shared_ptr<Weights> weights,
-               const torch::nativert::ExecutorConfig& executorConfig,
-               caffe2::serialize::PyTorchStreamReader* packageReader)
+               std::shared_ptr<Weights> /*weights*/,
+               const torch::nativert::ExecutorConfig& /*executorConfig*/,
+               caffe2::serialize::PyTorchStreamReader* /*packageReader*/)
                 -> std::pair<OpKernelPtr, DelegateExecutorPtr> {
               updateNodeTargetIfNeeded(const_cast<Node&>(node));
 
@@ -87,8 +87,7 @@ void register_kernel_handlers() {
         KernelFactoryHandler(
             [](const Node& node,
                const torch::nativert::ExecutorConfig& /* executorConfig */) {
-              return c10::starts_with(
-                  node.target(),
+              return node.target().starts_with(
                   "torch.ops.higher_order.executorch_call_delegate");
             },
             [](const Node& node,

@@ -5,20 +5,36 @@ import unittest
 from torch.testing._internal.inductor_utils import (
     HAS_CUDA_AND_TRITON,
     HAS_GPU,
+    HAS_MTIA_AND_TRITON,
     HAS_XPU_AND_TRITON,
+    missing_triton_backend,
 )
 from torch.utils._triton import has_triton
 
 
+def _skip_hint(*device_types: str) -> str:
+    hints = []
+    for device_type in device_types:
+        reason = missing_triton_backend(device_type)
+        if reason is not None:
+            hints.append(f"; {device_type} device found but {reason}")
+    return "".join(hints)
+
+
 requires_cuda_and_triton = unittest.skipUnless(
-    HAS_CUDA_AND_TRITON, "requires cuda and triton"
+    HAS_CUDA_AND_TRITON, "requires cuda and triton" + _skip_hint("cuda")
+)
+requires_xpu_and_triton = unittest.skipUnless(
+    HAS_XPU_AND_TRITON, "requires xpu and triton" + _skip_hint("xpu")
 )
 requires_gpu_and_triton = unittest.skipUnless(
-    HAS_XPU_AND_TRITON or HAS_CUDA_AND_TRITON, "requires gpu and triton"
+    HAS_XPU_AND_TRITON or HAS_CUDA_AND_TRITON or HAS_MTIA_AND_TRITON,
+    "requires gpu and triton" + _skip_hint("cuda", "xpu", "mtia"),
 )
 requires_gpu = unittest.skipUnless(HAS_GPU, "requires gpu")
 
-if has_triton():
+# Test kernels are shared across accelerator and CPU Triton backends.
+if has_triton(include_cpu=True):
     import triton
     from triton import language as tl
 
@@ -950,6 +966,14 @@ if has_triton():
         tl.store(out_ptr + offsets, ones, mask=offsets < numel)
 
     @triton.jit
+    def kernel_with_backslash_in_docstring(out_ptr, numel, BLOCK_SIZE: tl.constexpr):
+        """Docstring with literal backslash escapes: \n \t \\"""
+        pid = tl.program_id(axis=0)
+        offsets = tl.arange(0, BLOCK_SIZE) + pid * BLOCK_SIZE
+        ones = tl.full([BLOCK_SIZE], 1.0, dtype=tl.float32)
+        tl.store(out_ptr + offsets, ones, mask=offsets < numel)
+
+    @triton.jit
     def kernel_inline_asm_double_quotes(
         in_ptr, out_ptr, numel, BLOCK_SIZE: tl.constexpr
     ):
@@ -1034,6 +1058,48 @@ if has_triton():
         )
         tl.store(out_ptr + offsets, cos_pow, mask=offsets < numel)
 
+    # Intel GPU vISA. The subgroup size (32) must match the Triton threads_per_warp.
+    @triton.jit
+    def kernel_inline_asm_xpu_double_quotes(
+        in_ptr, out_ptr, numel, BLOCK_SIZE: tl.constexpr
+    ):
+        pid = tl.program_id(axis=0)
+        offsets = tl.arange(0, BLOCK_SIZE) + pid * BLOCK_SIZE
+        data = tl.load(in_ptr + offsets, mask=offsets < numel)
+        cos_pow = tl.inline_asm_elementwise(
+            asm="""
+            cos (M1_NM, 32) $0(0,0)<1> $1(0,0)<1;1,0>
+            exp (M1_NM, 32) $0(0,0)<1> $0(0,0)<1;1,0>
+                """,
+            constraints=("=rw,rw"),
+            args=[data],
+            dtype=tl.float32,
+            is_pure=True,
+            pack=1,
+        )
+        tl.store(out_ptr + offsets, cos_pow, mask=offsets < numel)
+
+    @triton.jit
+    def kernel_inline_asm_xpu_single_quotes(
+        in_ptr, out_ptr, numel, BLOCK_SIZE: tl.constexpr
+    ):
+        pid = tl.program_id(axis=0)
+        offsets = tl.arange(0, BLOCK_SIZE) + pid * BLOCK_SIZE
+        data = tl.load(in_ptr + offsets, mask=offsets < numel)
+        cos_pow = tl.inline_asm_elementwise(
+            asm='''
+            // double quotes to pacify the linter """!!!"""
+            cos (M1_NM, 32) $0(0,0)<1> $1(0,0)<1;1,0>
+            exp (M1_NM, 32) $0(0,0)<1> $0(0,0)<1;1,0>
+                ''',
+            constraints=("=rw,rw"),
+            args=[data],
+            dtype=tl.float32,
+            is_pure=True,
+            pack=1,
+        )
+        tl.store(out_ptr + offsets, cos_pow, mask=offsets < numel)
+
     @triton.jit
     def add_kernel_with_boolean_param(
         in_ptr0,
@@ -1054,6 +1120,26 @@ if has_triton():
         else:
             output = x
         tl.store(out_ptr + offsets, output, mask=mask)
+
+    @triton.jit
+    def masked_add_kernel_with_bool_tensor(
+        in_ptr0,
+        in_ptr1,
+        mask_ptr,
+        out_ptr,
+        n_elements,
+        BLOCK_SIZE: "tl.constexpr",
+    ):
+        """Kernel that loads a bool tensor and uses it as a mask."""
+        pid = tl.program_id(axis=0)
+        block_start = pid * BLOCK_SIZE
+        offsets = block_start + tl.arange(0, BLOCK_SIZE)
+        valid = offsets < n_elements
+        x = tl.load(in_ptr0 + offsets, mask=valid)
+        y = tl.load(in_ptr1 + offsets, mask=valid)
+        keep = tl.load(mask_ptr + offsets, mask=valid, other=0) != 0
+        output = tl.where(keep, x + y, x)
+        tl.store(out_ptr + offsets, output, mask=valid)
 
     # support the old (experimental) and new (tensor_descriptor) APIs
     def create_tensor_descriptor_shim(

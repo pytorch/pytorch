@@ -6,27 +6,50 @@ import copy
 import dataclasses
 import logging
 import operator
+import sys
 import warnings
-from collections.abc import Callable, Sequence
-from contextlib import nullcontext
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager, nullcontext
+from contextvars import ContextVar
 from functools import partial, wraps
-from typing import Any, overload, TYPE_CHECKING
-from typing_extensions import ParamSpec, TypeVar, TypeVarTuple, Unpack
+from typing import Any, Literal, overload, Protocol, TYPE_CHECKING
+from typing_extensions import ParamSpec, TypeVar, TypeVarTuple
 
 import torch
 import torch.utils._pytree as pytree
 from torch._library.fake_class_registry import FakeScriptObject
-from torch._library.opaque_object import is_opaque_type
+from torch._library.opaque_object import is_custom_class_obj
 from torch._logging import getArtifactLogger
-from torch._subclasses.fake_tensor import FakeTensor
+from torch._subclasses.fake_tensor import is_fake_tensor
 from torch._subclasses.functional_tensor import FunctionalTensor
 from torch.fx.experimental._backward_state import BackwardState
 from torch.fx.experimental.proxy_tensor import py_sym_types
 
 
+_P = ParamSpec("_P")
+_R = TypeVar("_R")
 _T = TypeVar("_T")
+_MISSING = object()
+CompiledGraphRole = Literal["forward", "backward", "inference"]
+
+
+class CompiledGraphWrapper(Protocol):
+    def __call__(
+        self,
+        compiled: Callable[_P, _R],
+        graph_name: str,
+        *,
+        graph_role: CompiledGraphRole,
+    ) -> Callable[_P, _R]: ...
+
+
+_compiled_graph_wrapper_disabled: ContextVar[bool] = ContextVar(
+    "_compiled_graph_wrapper_disabled", default=False
+)
 if TYPE_CHECKING:
-    from .schemas import AOTConfig, ViewAndMutationMeta
+    from torch.distributed._functional_collectives import AsyncCollectiveTensor
+
+    from .schemas import AOTConfig, SubclassMeta, ViewAndMutationMeta
 
 
 KNOWN_TYPES = [
@@ -42,22 +65,34 @@ KNOWN_TYPES = [
     torch.ScriptObject,
 ]
 
+log: logging.Logger = logging.getLogger(__name__)
+
 aot_graphs_effects_log = getArtifactLogger(__name__, "aot_graphs_effects")
 annotation_log = getArtifactLogger(__name__, "annotation")
 
 strict_zip = partial(zip, strict=True)
 
 
-def _get_symint_hints(exprs: Any) -> Any:
-    """
-    Get the hints of a list/tuple of int/SymInt.
-    """
-    if isinstance(exprs, (list, tuple)):
-        return type(exprs)(_get_symint_hints(e) for e in exprs)
-    elif isinstance(exprs, torch.SymInt):
-        return exprs.node.shape_env.size_hint(exprs.node.expr)
-    else:
-        return exprs
+def get_loaded_async_collective_tensor_type() -> type["AsyncCollectiveTensor"] | None:
+    """Return the ACT type if distributed collectives are already loaded."""
+    if "torch.distributed._functional_collectives" not in sys.modules:
+        return None
+    from torch.distributed._functional_collectives import AsyncCollectiveTensor
+
+    return AsyncCollectiveTensor
+
+
+def import_async_collective_tensor_type() -> type["AsyncCollectiveTensor"]:
+    """Import and return the ACT type."""
+    from torch.distributed._functional_collectives import AsyncCollectiveTensor
+
+    return AsyncCollectiveTensor
+
+
+def is_async_collective_tensor_type(pytype: type) -> bool:
+    """Whether pytype is the AsyncCollectiveTensor type (False if not loaded)."""
+    act = get_loaded_async_collective_tensor_type()
+    return act is not None and pytype is act
 
 
 def partial_flatten_asdict(obj: object) -> Any:
@@ -89,14 +124,89 @@ def normalize_as_list(x: object) -> list[object]:
     return [x]
 
 
-def _get_autocast_states() -> list[Any]:
-    return [
-        torch.is_autocast_enabled("cuda"),
-        torch.is_autocast_enabled("cpu"),
-        torch.get_autocast_dtype("cuda"),
-        torch.get_autocast_dtype("cpu"),
-        torch.is_autocast_cache_enabled(),
-    ]
+def _invalid_wrapper_reason(
+    replacement: object, compiled: Callable[..., Any]
+) -> str | None:
+    if not callable(replacement):
+        return "replacement is not callable"
+
+    if bool(getattr(replacement, "_boxed_call", False)) != bool(
+        getattr(compiled, "_boxed_call", False)
+    ):
+        return "replacement changed _boxed_call"
+
+    current = replacement
+    visited: set[int] = set()
+    while current is not compiled:
+        current_id = id(current)
+        if current_id in visited:
+            return "replacement has a cyclic __wrapped__ chain"
+        visited.add(current_id)
+        current = getattr(current, "__wrapped__", _MISSING)
+        if current is _MISSING:
+            return "replacement __wrapped__ chain does not reach the original"
+
+    original_attrs: dict[str, object] = getattr(compiled, "__dict__", {})
+    replacement_attrs: dict[str, object] = getattr(replacement, "__dict__", {})
+    for name, original in original_attrs.items():
+        if name == "__wrapped__":
+            continue
+        if name not in replacement_attrs or replacement_attrs[name] is not original:
+            return f"replacement did not preserve instance attribute {name}"
+
+    return None
+
+
+@contextmanager
+def disable_compiled_graph_wrapper() -> Iterator[None]:
+    token = _compiled_graph_wrapper_disabled.set(True)
+    try:
+        yield
+    finally:
+        _compiled_graph_wrapper_disabled.reset(token)
+
+
+def resolve_compiled_graph_wrapper() -> CompiledGraphWrapper | None:
+    if _compiled_graph_wrapper_disabled.get():
+        return None
+    from torch._functorch import config
+
+    if config.compiled_graph_wrapper is not None:
+        return config.compiled_graph_wrapper
+    return torch._utils_internal.get_compiled_graph_wrapper()
+
+
+def maybe_wrap_compiled_graph(
+    compiled: Callable[_P, _R],
+    graph_role: CompiledGraphRole,
+    *,
+    graph_name: str,
+) -> Callable[_P, _R]:
+    """Apply the compiled graph hook to a freshly compiled AOT graph.
+
+    The hook is `config.compiled_graph_wrapper`, or when that is unset,
+    `torch._utils_internal.get_compiled_graph_wrapper()`. The caller provides
+    the graph name captured before invoking the compiler. No-op when neither
+    supplies a hook or inside `disable_compiled_graph_wrapper()`.
+    """
+    wrapper = resolve_compiled_graph_wrapper()
+    if wrapper is None:
+        return compiled
+    replacement = wrapper(compiled, graph_name, graph_role=graph_role)
+    if replacement is compiled:
+        return compiled
+
+    reason = _invalid_wrapper_reason(replacement, compiled)
+    if reason is None:
+        return replacement
+
+    log.warning(
+        "compiled graph wrapper rejected for %s (%s): %s; using the original callable",
+        graph_name,
+        graph_role,
+        reason,
+    )
+    return compiled
 
 
 def make_boxed_func(f: Callable[..., Any]) -> Callable[[list[Any]], Any]:
@@ -204,7 +314,7 @@ def create_tree_flattened_fn(
         tree_out = fn(*args, **kwargs)
         flat_out, spec = pytree.tree_flatten(tree_out)
         for i in flat_out:
-            is_known_type = isinstance(i, tuple(KNOWN_TYPES)) or is_opaque_type(i)
+            is_known_type = isinstance(i, tuple(KNOWN_TYPES)) or is_custom_class_obj(i)
             if not is_known_type:
                 raise RuntimeError(
                     f"Found {type(i)} in output, which is not a known type. "
@@ -284,11 +394,30 @@ def is_with_effects(node: torch.fx.Node) -> bool:
     return False
 
 
+def _get_inner_meta(
+    maybe_subclass_meta: "SubclassMeta | None",
+    fw_metadata: "ViewAndMutationMeta",
+) -> "ViewAndMutationMeta":
+    """
+    Metadata of the traced graph: the metadata of the unwrapped inputs when
+    there are tensor-subclass inputs, otherwise fw_metadata itself.
+    """
+    return (
+        fw_metadata if maybe_subclass_meta is None else maybe_subclass_meta.fw_metadata
+    )
+
+
+def shift_static_input_indices(meta: "ViewAndMutationMeta", offset: int) -> None:
+    meta.static_input_indices = [idx + offset for idx in meta.static_input_indices]
+
+
 def unlift_tokens(
     fw_module: torch.fx.GraphModule,
     fw_metadata: "ViewAndMutationMeta",
     aot_config: "AOTConfig",
     bw_module: torch.fx.GraphModule | None = None,
+    *,
+    inner_meta: "ViewAndMutationMeta",
 ) -> None:
     # Remove the tokens from the inputs/outputs of the graph since inductor does
     # not want these extra inputs/outputs, and replace them with
@@ -357,6 +486,10 @@ def unlift_tokens(
     #     expected_num_erased_outputs == fw_metadata.num_backward_tokens
     num_forward_tokens = len(fw_metadata.tokens)
     num_backward_tokens = fw_metadata.num_backward_tokens
+    if any(idx < num_forward_tokens for idx in inner_meta.static_input_indices):
+        raise AssertionError(
+            f"Static inputs {inner_meta.static_input_indices} overlap {num_forward_tokens} tokens"
+        )
 
     def replace_input_token_with_make_token(
         module: torch.fx.GraphModule, node: torch.fx.Node
@@ -563,6 +696,8 @@ def unlift_tokens(
     # the tokens.
     fw_metadata.tokens = {}
     fw_metadata.num_backward_tokens = 0
+    # Undo the offset handle_effect_tokens_fn applied for the token inputs.
+    shift_static_input_indices(inner_meta, -num_forward_tokens)
 
 
 def root_module_when_exporting_non_strict(
@@ -636,7 +771,12 @@ def _copy_metadata_to_bw_nodes_in_subgraph(
             # TODO: better to change to a specific field of custom?
             custom = fwd_node.meta.get("custom")
             if custom is not None:
-                node.meta["custom"] = copy.deepcopy(custom)
+                # Merge rather than overwrite so bw-only keys survive
+                # fw keys win on conflict.
+                node.meta["custom"] = {
+                    **node.meta.get("custom", {}),
+                    **copy.deepcopy(custom),
+                }
 
 
 def copy_fwd_metadata_to_bw_nodes(fx_g: torch.fx.GraphModule) -> None:
@@ -651,7 +791,13 @@ def copy_fwd_metadata_to_bw_nodes(fx_g: torch.fx.GraphModule) -> None:
 
     This function supports matching forward and backward nodes across different
     subgraphs (e.g., in recursive submodules from HOPs), enabling backward nodes
-    in any submodule to match forward nodes in any submodule.
+    in any submodule to match forward nodes in any submodule. seq_nr is not unique
+    across subgraphs: nodes of a HOP's forward subgraph (e.g. cond/while_loop/map/
+    switch forward branches) share the HOP node's seq_nr, and the first forward
+    node seen for a seq_nr wins, root graph first. What matters is that the
+    seq_nr of backward-subgraph nodes does not collide with that of unrelated
+    forward nodes, so HOP backward subgraphs must keep their seq_nr when
+    re-traced (see `fx_traceback._preserve_node_seq_nr`).
     """
 
     # Build a global mapping of seq_nr to forward nodes across all subgraphs
@@ -691,7 +837,7 @@ def register_buffer_assignment_hook(
             if isinstance(buffer, FunctionalTensor):
                 buffer = buffer.from_functional()
             # or buffer is a fake tensor
-            if not isinstance(buffer, FakeTensor):
+            if not is_fake_tensor(buffer):
                 raise AssertionError(f"expected FakeTensor, got {type(buffer)}")
             # The fake tensor in turn is associated with a proxy node.
             proxy_mode = torch.fx.experimental.proxy_tensor.get_proxy_mode()
@@ -723,15 +869,57 @@ def contain_metadata_mutation_ops(module: torch.fx.GraphModule) -> bool:
     return False
 
 
-def get_cuda_generator_meta_val(device_idx: int) -> Any:
-    """
-    Get a generator value to use as a meta val
+_GRAPHSAFE_RNG_DEVICE_TYPES: set[str] = {"cuda", "xpu"}
 
-    newly cloned generator will not contain tensors. it is only Generators that are
-    registered to a CUDAGraph that contain tensors. since this does not contain Tensor
-    it is fine to use in the meta.
+
+def register_graphsafe_rng_device_type(device_type: str) -> None:
+    """Register a device type as supporting graphsafe RNG operations.
+
+    The device backend module (``torch.<device_type>``) must provide:
+    - ``_get_generator(device: torch.device) -> Generator``: return the default
+      generator for the given device. The generator must implement
+      ``graphsafe_get_state()``, ``graphsafe_set_state(state)``, and
+      ``clone_state()``.
+    - ``get_rng_state(device_index: int) -> Tensor``: return the current RNG
+      state tensor.
+
+    Args:
+        device_type: The device type string (e.g. "cuda", "xpu").
     """
-    return torch.cuda.default_generators[device_idx].clone_state()
+    from torch._prims.rng_prims import register_graphsafe_rng_dispatch
+
+    key_name = torch._C._dispatch_key_for_device(device_type)
+    dispatch_key = getattr(torch._C.DispatchKey, key_name)
+    _GRAPHSAFE_RNG_DEVICE_TYPES.add(device_type)
+    register_graphsafe_rng_dispatch(dispatch_key)
+
+
+def supports_graphsafe_rng(device: torch.device) -> bool:
+    """Check whether a device supports graphsafe RNG operations."""
+    return device.type in _GRAPHSAFE_RNG_DEVICE_TYPES
+
+
+def get_default_generator(device: torch.device) -> Any:
+    """Get the default RNG generator for a device.
+
+    Calls ``torch.<device_type>._get_generator(device)``.
+    """
+    device_mod = getattr(torch, device.type, None)
+    if device_mod is None or not hasattr(device_mod, "_get_generator"):
+        raise AssertionError(
+            f"Device type '{device.type}' does not implement _get_generator. "
+            f"Registered graphsafe RNG types: {sorted(_GRAPHSAFE_RNG_DEVICE_TYPES)}."
+        )
+    return device_mod._get_generator(device)
+
+
+def get_device_rng_state(device: torch.device) -> torch.Tensor:
+    """Get the RNG state tensor for a device."""
+    device_mod = getattr(torch, device.type, None)
+    if device_mod is not None and hasattr(device_mod, "get_rng_state"):
+        idx = device.index if device.index is not None else 0
+        return device_mod.get_rng_state(idx)
+    return torch.get_rng_state()
 
 
 def top_saved_tensors_hooks() -> Any:
@@ -778,7 +966,7 @@ _Ts = TypeVarTuple("_Ts")
 
 
 def call_and_expect_output_descs(
-    fn: Callable[[*_Ts], tuple[Any, Any]], args: tuple[Unpack[_Ts]]
+    fn: Callable[[*_Ts], tuple[Any, Any]], args: tuple[*_Ts]
 ) -> tuple[Any, Any]:
     from .descriptors import AOTOutput
 

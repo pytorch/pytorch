@@ -47,6 +47,7 @@ from torch.distributed.checkpoint.planner_helpers import (
     _init_state_dict,
     _merge_delta_local_plans,
 )
+from torch.distributed.checkpoint.protocol import _is_checkpointable_tensor
 from torch.distributed.checkpoint.utils import find_state_dict_object
 from torch.distributed.tensor import DTensor
 
@@ -123,7 +124,12 @@ class DefaultSavePlanner(SavePlanner):
                 )
                 return SavePlan([], usable=False)
             else:
-                SavePlanner._cached_save_plan[self._cached_plans_key] = plan
+                # Store the plan as pending. It will be promoted to the
+                # class-level cache in finish_plan after the global plan
+                # has succeeded. This avoids a stale local cache when
+                # the global plan fails (e.g. validation error) but the
+                # local cache was already populated.
+                self._pending_local_plan = plan
 
         return self.plan
 
@@ -146,8 +152,12 @@ class DefaultSavePlanner(SavePlanner):
             merged_mappings = dict(ChainMap(*planner_data_dict))
             metadata = dataclasses.replace(metadata, planner_data=merged_mappings)
 
-        if not _validate_global_plan(global_plan, metadata):
-            raise ValueError("Failed to validate global plan")
+        validation_errors = _validate_global_plan(global_plan, metadata)
+        if validation_errors:
+            error_summary = "; ".join(validation_errors)
+            if len(error_summary) > 500:
+                error_summary = error_summary[:500] + "... (truncated)"
+            raise ValueError(f"Failed to validate global plan: {error_summary}")
 
         return global_plan, metadata
 
@@ -164,12 +174,13 @@ class DefaultSavePlanner(SavePlanner):
             # Case 1: If the plans are not cached, the cache will be hydrated with the
             # all_plans, global_plans (Deduped), and metadata.
 
-            # Cache the original all_plans
-            SavePlanner._cached_all_plans[self._cached_plans_key] = all_plans
+            # First create and validate the global plan. Only cache everything
+            # after success to avoid partial cache state
             global_plan, metadata = self._create_global_plan(all_plans)
-            # Cache the deduped and validated global_plan
+
+            # Cache all plans atomically after successful validation
+            SavePlanner._cached_all_plans[self._cached_plans_key] = all_plans
             SavePlanner._cached_global_plan[self._cached_plans_key] = global_plan
-            # Cache the metadata
             SavePlanner._cached_metadata[self._cached_plans_key] = metadata
             # If plans are not cached, global_plan delta will be the same as global plan.
             return global_plan, global_plan, metadata
@@ -248,6 +259,16 @@ class DefaultSavePlanner(SavePlanner):
         if self._enable_plan_caching:
             finished_plan = self._finish_plan_with_caching(new_plan)
 
+            # Promote the pending local plan to the class-level cache now
+            # that the global plan has succeeded and we are finalizing.
+            # This ensures the local cache is only populated after a
+            # successful end-to-end checkpoint plan creation.
+            if hasattr(self, "_pending_local_plan"):
+                SavePlanner._cached_save_plan[self._cached_plans_key] = (
+                    self._pending_local_plan
+                )
+                del self._pending_local_plan
+
         self.plan = finished_plan
         return self.plan
 
@@ -277,10 +298,26 @@ class DefaultLoadPlanner(LoadPlanner):
     flatten_state_dict: Handle state_dict with nested dicts
     flatten_sharded_tensors: For FSDP in 2D parallel mode
     allow_partial_load: If False, will raise a runtime error if a key is present in state_dict, but not in the checkpoint.
+
+    ``supports_batched_resolve`` (default ``True``) lets a reader resolve a
+    batch of tensors before copying and committing them. That breaks a
+    ``resolve_tensor`` that reuses one buffer across items, or a
+    ``commit_tensor`` that expects to run right after its ``resolve_tensor``,
+    so a subclass that overrides either method defaults to ``False``.
+    Overrides that do neither can set it back to ``True``.
     """
 
     original_state_dict: STATE_DICT_TYPE
     mappings: FLATTEN_MAPPING
+    supports_batched_resolve: bool = True
+
+    def __init_subclass__(cls, **kwargs: Any) -> None:
+        super().__init_subclass__(**kwargs)
+        if "supports_batched_resolve" not in cls.__dict__ and (
+            cls.resolve_tensor is not DefaultLoadPlanner.resolve_tensor
+            or cls.commit_tensor is not DefaultLoadPlanner.commit_tensor
+        ):
+            cls.supports_batched_resolve = False
 
     def __init__(
         self,
@@ -328,7 +365,7 @@ class DefaultLoadPlanner(LoadPlanner):
             # 2. If we found a missing key, we first convert the keys back to
             #    the key format of v2.3
             # 3. If the previous missing keys are in the v2.3 keys, we assume
-            #    this is a old checkpoint.
+            #    this is an old checkpoint.
             # 4. Pass the state_dict to `create_default_local_load_plan()`,
             #    which has the logic to check missing for allow_partial_load.
             # So for 1.2 and 1.4 cases, we delegate allow_partial_load check to
@@ -457,7 +494,6 @@ class _EmptyStateDictLoadPlanner(DefaultLoadPlanner):
 def create_default_local_load_plan(
     state_dict: dict[str, Any], metadata: Metadata, strict: bool = True
 ) -> LoadPlan:
-    requests = []
     """
     Create the ``LoadPlan`` used by DefaultLoadPlanner.
 
@@ -467,6 +503,7 @@ def create_default_local_load_plan(
     It handles resharding by issuing multiple read requests against storage in order to match
     load requirements.
     """
+    requests = []
 
     for fqn, obj in state_dict.items():
         # ignore state_dict keys which do not exist in `state_dict` if strict=False
@@ -480,11 +517,16 @@ def create_default_local_load_plan(
         if (
             isinstance(md, TensorStorageMetadata)
             and getattr(obj, "size", None) is not None
-            and md.size != obj.size()
         ):
-            raise ValueError(
-                f"Size mismatch between saved {md.size} and current: {obj.size()} for {fqn}",
+            obj_size = (
+                torch.Size(obj.global_shape)
+                if _is_checkpointable_tensor(obj)
+                else obj.size()
             )
+            if md.size != obj_size:
+                raise ValueError(
+                    f"Size mismatch between saved {md.size} and current: {obj_size} for {fqn}",
+                )
         # Since DTensor supports submesh, adding extra check to ensure _create_read_items()
         # gets called only when the current rank is part of the mesh for the corresponding DTensor.
         if isinstance(obj, DTensor):
@@ -528,7 +570,7 @@ def create_default_local_save_plan(
                 requests += _create_write_items(fqn, obj)
         else:
             # For the plain tensor and non-tensor values, add the request for all
-            # the ranks. Coordinator will decides whether to deduplicate the
+            # the ranks. Coordinator will decide whether to deduplicate the
             # values based on the keys.
             requests += _create_write_items(fqn, obj)
 
@@ -628,8 +670,9 @@ def _check_box_bounds(
     return True
 
 
-def _validate_global_plan(global_plan: list[SavePlan], metadata: Metadata) -> bool:
-    all_good = True
+def _validate_global_plan(global_plan: list[SavePlan], metadata: Metadata) -> list[str]:
+    """Validate the global plan and return a list of error messages (empty if valid)."""
+    errors: list[str] = []
     for key, value in metadata.state_dict_metadata.items():
         if isinstance(value, BytesStorageMetadata):
             continue
@@ -640,16 +683,12 @@ def _validate_global_plan(global_plan: list[SavePlan], metadata: Metadata) -> bo
         for chunk in chunks:
             # Compute the volume
             if not _check_box_bounds(value.size, chunk):
-                logger.warning(
-                    """
-                        key:%s has out of bounds chunk:
-                        tensor-size:%s chunk: %s
-                    """,
-                    key,
-                    value.size,
-                    chunk,
+                msg = (
+                    f"key:{key} has out of bounds chunk: "
+                    f"tensor-size:{value.size} chunk: {chunk}"
                 )
-                all_good = False
+                logger.warning(msg)
+                errors.append(msg)
             chunks_volume += math.prod(chunk.sizes)
 
         if len(chunks) > 1:
@@ -675,28 +714,20 @@ def _validate_global_plan(global_plan: list[SavePlan], metadata: Metadata) -> bo
                 for _, other_idx in active:
                     other = chunks[other_idx]
                     if _check_box_overlap(current, other):
-                        logger.warning(
-                            "key:%s has overlapping chunks: %s %s",
-                            key,
-                            current,
-                            other,
-                        )
-                        all_good = False
+                        msg = f"key:{key} has overlapping chunks: {current} {other}"
+                        logger.warning(msg)
+                        errors.append(msg)
 
                 insort(active, (end, idx))
 
         # Check whether combined chunk cover the whole tensor
         tensor_volume = math.prod(value.size)
         if len(global_plan) > 1 and chunks_volume != tensor_volume:
-            logger.warning(
-                """
-                    key:%s invalid fill tensor-volume:
-                    %s chunks-volume: %s
-                """,
-                key,
-                tensor_volume,
-                chunks_volume,
+            msg = (
+                f"key:{key} invalid fill tensor-volume: "
+                f"{tensor_volume} chunks-volume: {chunks_volume}"
             )
-            all_good = False
+            logger.warning(msg)
+            errors.append(msg)
 
-    return all_good
+    return errors

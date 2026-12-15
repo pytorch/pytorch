@@ -1,10 +1,14 @@
 # Owner(s): ["oncall: distributed"]
 
 import contextlib
+import json
+import math
 import os
+import tempfile
 import unittest
 
 import torch
+import torch._dynamo.config
 import torch.distributed as dist
 import torch.distributed._functional_collectives as _functional_collectives
 from torch._dynamo.testing import CompileCounterWithBackend
@@ -21,18 +25,23 @@ from torch.distributed.tensor._dtensor_spec import ShardOrderEntry
 from torch.fx.experimental.proxy_tensor import make_fx
 from torch.testing._internal.common_distributed import (
     MultiProcessTestCase,
-    requires_nccl,
+    requires_accelerator_dist_backend,
     skip_if_lt_x_gpu,
 )
 from torch.testing._internal.common_utils import (
+    expectedIfCppFakeTensor,
     instantiate_parametrized_tests,
     parametrize,
-    requires_cuda,
     run_tests,
+    TEST_CUDA,
+    TEST_XPU,
     TestCase,
 )
 from torch.testing._internal.distributed.fake_pg import FakeStore
-from torch.testing._internal.inductor_utils import GPU_TYPE, HAS_GPU
+from torch.testing._internal.inductor_utils import (
+    HAS_GPU,
+    requires_gpu_with_enough_memory,
+)
 from torch.utils._debug_mode import (
     _OpCall,
     _RedistributeCall,
@@ -45,8 +54,176 @@ from torch.utils._python_dispatch import TorchDispatchMode
 from torch.utils._triton import has_triton_package
 
 
-@requires_cuda
+device_type = (
+    acc.type if (acc := torch.accelerator.current_accelerator(True)) else "cpu"
+)
+
+
+class TestDebugModeLogSerialization(TestCase):
+    def _run_hashed_debug_mode(self, x):
+        with DebugMode() as debug_mode, DebugMode.log_tensor_hashes(hash_inputs=True):
+            x.sin().sum()
+        return debug_mode.logs
+
+    def test_save_load_empty_logs(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = os.path.join(tmpdir, "empty.json")
+            DebugMode.save_logs([], path)
+            self.assertEqual(DebugMode.load_logs(path), [])
+
+    def test_save_load_redistribute_outer_call(self):
+        call = _RedistributeCall(1, "S(0)", "R", None, 0)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = os.path.join(tmpdir, "redistribute.json")
+            DebugMode.save_logs([call], path)
+            loaded_call = DebugMode.load_logs(path)[0]
+
+        self.assertIsInstance(loaded_call, _RedistributeCall)
+        self.assertTrue(loaded_call.is_outer_call)
+        self.assertEqual(loaded_call.render([]), call.render([]))
+
+    def test_save_load_logs_for_hash_mismatch(self):
+        x = torch.arange(16, dtype=torch.float32).reshape(4, 4)
+        x_different = x + 1
+
+        logs1 = self._run_hashed_debug_mode(x)
+        logs2 = self._run_hashed_debug_mode(x_different)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path1 = os.path.join(tmpdir, "run1.json")
+            path2 = os.path.join(tmpdir, "run2.json")
+            DebugMode.save_logs(logs1, path1)
+            DebugMode.save_logs(logs2, path2)
+
+            loaded1 = DebugMode.load_logs(path1)
+            loaded2 = DebugMode.load_logs(path2)
+
+        self.assertEqual(
+            [log.render([]) for log in loaded1],
+            [log.render([]) for log in logs1],
+        )
+        self.assertEqual(
+            DebugMode.check_hash_mismatches(logs1, loaded1, compare_inputs=True),
+            [],
+        )
+        self.assertTrue(
+            any(
+                isinstance(log, _OpCall)
+                and log.log is not None
+                and isinstance(log.log.get("input_hash"), tuple)
+                for log in loaded1
+            )
+        )
+
+        mismatches = DebugMode.check_hash_mismatches(
+            loaded1, loaded2, compare_inputs=True
+        )
+        self.assertGreater(len(mismatches), 0)
+        self.assertIn("aten::sin", {mismatch["call"] for mismatch in mismatches})
+
+    def test_save_load_logs_with_record_outputs(self):
+        x = torch.arange(16, dtype=torch.float32).reshape(4, 4)
+
+        with (
+            DebugMode() as debug_mode,
+            DebugMode.record_outputs(),
+            DebugMode.log_tensor_hashes(),
+        ):
+            x.sin().sum()
+        logs = debug_mode.logs
+
+        self.assertTrue(
+            any(
+                isinstance(log, _OpCall)
+                and log.record is not None
+                and "output" in log.record
+                for log in logs
+            )
+        )
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = os.path.join(tmpdir, "logs.json")
+            DebugMode.save_logs(logs, path)
+            loaded_logs = DebugMode.load_logs(path)
+
+        self.assertTrue(all(log.record is None for log in loaded_logs))
+        self.assertEqual(DebugMode.check_hash_mismatches(logs, loaded_logs), [])
+
+    def test_save_load_logs_with_nonfinite_hashes(self):
+        def reject_nonstandard_json_constant(value):
+            raise AssertionError(f"nonstandard JSON constant: {value}")
+
+        def run_with_hash(hash_value):
+            x = torch.arange(16, dtype=torch.float32).reshape(4, 4)
+            with (
+                DebugMode() as debug_mode,
+                DebugMode.log_tensor_hashes(
+                    hash_fn=lambda t: hash_value, hash_inputs=True
+                ),
+            ):
+                x.sin().sum()
+            return debug_mode.logs
+
+        logs_nan = run_with_hash(float("nan"))
+        logs_inf = run_with_hash(float("inf"))
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path_nan = os.path.join(tmpdir, "nan.json")
+            path_inf = os.path.join(tmpdir, "inf.json")
+            DebugMode.save_logs(logs_nan, path_nan)
+            DebugMode.save_logs(logs_inf, path_inf)
+
+            with open(path_nan, encoding="utf-8") as f:
+                nan_json = f.read()
+            with open(path_inf, encoding="utf-8") as f:
+                inf_json = f.read()
+
+            json.loads(nan_json, parse_constant=reject_nonstandard_json_constant)
+            json.loads(inf_json, parse_constant=reject_nonstandard_json_constant)
+            self.assertNotIn("NaN", nan_json)
+            self.assertNotIn("Infinity", inf_json)
+
+            loaded_nan = DebugMode.load_logs(path_nan)
+            loaded_inf = DebugMode.load_logs(path_inf)
+
+        self.assertTrue(
+            any(
+                isinstance(log, _OpCall)
+                and log.log is not None
+                and math.isnan(log.log["hash"])
+                for log in loaded_nan
+            )
+        )
+        self.assertTrue(
+            any(
+                isinstance(log, _OpCall)
+                and log.log is not None
+                and math.isinf(log.log["hash"])
+                for log in loaded_inf
+            )
+        )
+
+        mismatches = DebugMode.check_hash_mismatches(
+            loaded_nan, loaded_inf, compare_inputs=True
+        )
+        self.assertGreater(len(mismatches), 0)
+        self.assertTrue(any(math.isnan(mismatch["hash1"]) for mismatch in mismatches))
+        self.assertTrue(any(math.isinf(mismatch["hash2"]) for mismatch in mismatches))
+
+
+@unittest.skipUnless(TEST_CUDA or TEST_XPU, "requires CUDA or XPU")
 class TestDTensorDebugMode(TestCase):
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        torch._dynamo.config.canonicalize_output_graph_node_order = True
+
+    @classmethod
+    def tearDownClass(cls):
+        torch._dynamo.config.canonicalize_output_graph_node_order = False
+        super().tearDownClass()
+
     def tearDown(self):
         super().tearDown()
         dist.destroy_process_group()
@@ -58,10 +235,9 @@ class TestDTensorDebugMode(TestCase):
         dist.init_process_group(
             backend="fake", rank=0, world_size=self.world_size, store=store
         )
-        self.device_type = "cuda"
 
     def test_debug_mode_mm(self):
-        mesh = DeviceMesh(self.device_type, list(range(self.world_size)))
+        mesh = DeviceMesh(device_type, list(range(self.world_size)))
 
         x = torch.randn(1, 8, requires_grad=False)
         y = torch.randn(1, 32, requires_grad=True)
@@ -73,7 +249,26 @@ class TestDTensorDebugMode(TestCase):
 
         self.assertExpectedInline(
             debug_mode.debug_string(),
-            """\
+            expectedIfCppFakeTensor(
+                f"""\
+  torch.mm(dt$0: f32[8, 8]| S(0), dt$1: f32[8, 32]| S(0))  ->  dt$10: f32[8, 32]| S(0)
+    aten::mm(dt$0: f32[8, 8]| S(0), dt$1: f32[8, 32]| S(0))
+      aten::empty_strided([8, 8], [8, 1], dtype=torch.float32, device={device_type}, pin_memory=False)  ->  ft$2: f32[8, 8]
+      aten::empty_strided([8, 32], [32, 1], dtype=torch.float32, device={device_type}, pin_memory=False)  ->  ft$3: f32[8, 32]
+      aten::mm(ft$2: f32[8, 8], ft$3: f32[8, 32])  ->  ft$4: f32[8, 32]
+      -> output: S(0)
+      redistribute_input [implicit] (1, S(0) -> R)
+        redistribute_input(t$5: f32[1, 32], trace: S(0)->R)
+          _c10d_functional::all_gather_into_tensor(t$5: f32[1, 32], 8, 0)  ->  t$6: f32[8, 32]
+          _c10d_functional::_wrap_tensor_autograd(t$6: f32[8, 32])  ->  t$7: f32[8, 32]
+          _c10d_functional::wait_tensor(t$6: f32[8, 32])  ->  t$6: f32[8, 32]
+      aten::mm(t$8: f32[1, 8], t$6: f32[8, 32])  ->  t$9: f32[1, 32]
+  <method 'sum' of 'torch._C.TensorBase' objects>(dt$10: f32[8, 32]| S(0))  ->  dt$14: f32[]| P(sum)
+    aten::sum(dt$10: f32[8, 32]| S(0))
+      aten::empty_strided([8, 32], [32, 1], dtype=torch.float32, device={device_type}, pin_memory=False)  ->  ft$11: f32[8, 32]
+      aten::sum(ft$11: f32[8, 32])  ->  ft$12: f32[]
+      aten::sum(t$9: f32[1, 32])  ->  t$13: f32[]""",
+                """\
   torch.mm(dt$0: f32[8, 8]| S(0), dt$1: f32[8, 32]| S(0))  ->  dt$7: f32[8, 32]| S(0)
     aten::mm(dt$0: f32[8, 8]| S(0), dt$1: f32[8, 32]| S(0))
       -> output: S(0)
@@ -86,10 +281,14 @@ class TestDTensorDebugMode(TestCase):
   <method 'sum' of 'torch._C.TensorBase' objects>(dt$7: f32[8, 32]| S(0))  ->  dt$9: f32[]| P(sum)
     aten::sum(dt$7: f32[8, 32]| S(0))
       aten::sum(t$6: f32[1, 32])  ->  t$8: f32[]""",
+            ),
         )
 
         self.assertTrue(isinstance(debug_mode.operators[0], _OpCall))
-        self.assertTrue(isinstance(debug_mode.operators[3], _RedistributeCall))
+        redistribute_idx = expectedIfCppFakeTensor(6, 3)
+        self.assertTrue(
+            isinstance(debug_mode.operators[redistribute_idx], _RedistributeCall)
+        )
         self.assertEqual(next(iter(debug_mode.operators[1])), torch.ops.aten.mm.default)
 
         # check stringification
@@ -148,7 +347,7 @@ class TestDTensorDebugMode(TestCase):
         self.assertEqual(hash_(torch.ones(5, dtype=torch.int8)), 1)
 
     def test_debug_string_inside_context(self):
-        mesh = DeviceMesh(self.device_type, list(range(self.world_size)))
+        mesh = DeviceMesh(device_type, list(range(self.world_size)))
 
         x = torch.randn(1, 8, requires_grad=False)
         y = torch.randn(1, 32, requires_grad=True)
@@ -162,7 +361,7 @@ class TestDTensorDebugMode(TestCase):
         self.assertEqual(s0, s1)
 
     def test_debug_mode_backward(self):
-        mesh = DeviceMesh(self.device_type, list(range(self.world_size)))
+        mesh = DeviceMesh(device_type, list(range(self.world_size)))
 
         x = torch.randn(1, 8, requires_grad=True)
         y = torch.randn(8, 1, requires_grad=True)
@@ -285,7 +484,7 @@ class TestDTensorDebugMode(TestCase):
         self.assertTrue("x = x.relu()" in op_calls[12].stack_trace)
 
     def test_debug_mode_densor_redistribution_trace(self):
-        mesh = DeviceMesh(self.device_type, torch.arange(self.world_size).view(4, 2))
+        mesh = DeviceMesh(device_type, torch.arange(self.world_size).view(4, 2))
 
         x = torch.randn(16, 8, requires_grad=True)
         y = torch.randn(8, 16, requires_grad=True)
@@ -298,7 +497,30 @@ class TestDTensorDebugMode(TestCase):
 
         self.assertExpectedInline(
             debug_mode.debug_string(),
-            """\
+            expectedIfCppFakeTensor(
+                f"""\
+  aten::mm(dt: f32[128, 8]| S(0)[0]S(0)[1], dt: f32[8, 128]| S(1)[0]S(1)[1])
+    aten::empty_strided([128, 8], [8, 1], dtype=torch.float32, device={device_type}, pin_memory=False)
+    aten::empty_strided([8, 128], [128, 1], dtype=torch.float32, device={device_type}, pin_memory=False)
+    aten::mm(ft: f32[128, 8], ft: f32[8, 128])
+    redistribute_input [implicit] (1, S(1)[0]S(1)[1] -> RR)
+      redistribute_input(t: f32[8, 16], trace: S(1)[0]S(1)[1]->S(1)R->RR)
+        _c10d_functional::all_gather_into_tensor(t: f32[8, 16], 2, 3)
+        _c10d_functional::_wrap_tensor_autograd(t: f32[16, 16])
+        _c10d_functional::wait_tensor(t: f32[16, 16])
+        aten::chunk(t: f32[16, 16], 2)
+        aten::cat(['t: f32[8, 16]', 't: f32[8, 16]'], 1)
+        _c10d_functional::all_gather_into_tensor(t: f32[8, 32], 4, 1)
+        _c10d_functional::_wrap_tensor_autograd(t: f32[32, 32])
+        _c10d_functional::wait_tensor(t: f32[32, 32])
+        aten::chunk(t: f32[32, 32], 4)
+        aten::cat(['t: f32[8, 32]', 't: f32[8, 32]', 't: f32[8, 32]', 't: f32[8, 32]'], 1)
+    aten::mm(t: f32[16, 8], t: f32[8, 128])
+  aten::sum(dt: f32[128, 128]| S(0)[0]S(0)[1])
+    aten::empty_strided([128, 128], [128, 1], dtype=torch.float32, device={device_type}, pin_memory=False)
+    aten::sum(ft: f32[128, 128])
+    aten::sum(t: f32[16, 128])""",
+                """\
   aten::mm(dt: f32[128, 8]| S(0)[0]S(0)[1], dt: f32[8, 128]| S(1)[0]S(1)[1])
     redistribute_input [implicit] (1, S(1)[0]S(1)[1] -> RR)
       redistribute_input(t: f32[8, 16], trace: S(1)[0]S(1)[1]->S(1)R->RR)
@@ -315,11 +537,12 @@ class TestDTensorDebugMode(TestCase):
     aten::mm(t: f32[16, 8], t: f32[8, 128])
   aten::sum(dt: f32[128, 128]| S(0)[0]S(0)[1])
     aten::sum(t: f32[16, 128])""",
+            ),
         )
 
     def test_debug_mode_explicit_redistribute(self):
         """Test that explicit user-called redistribute shows [explicit] annotation."""
-        mesh = DeviceMesh(self.device_type, list(range(self.world_size)))
+        mesh = DeviceMesh(device_type, list(range(self.world_size)))
 
         x = torch.randn(1, 8)
         x_dtensor = DTensor.from_local(x, mesh, [Shard(0)], run_check=False)
@@ -351,7 +574,7 @@ class TestDTensorDebugMode(TestCase):
 
     def test_output_placements(self):
         """Test that output placements are recorded for multi-output DTensor ops."""
-        mesh = DeviceMesh(self.device_type, list(range(self.world_size)))
+        mesh = DeviceMesh(device_type, list(range(self.world_size)))
 
         # Use topk which returns multiple outputs (values, indices)
         # Shard on dim=1 (the topk dimension) to trigger redistribution
@@ -364,7 +587,21 @@ class TestDTensorDebugMode(TestCase):
 
         self.assertExpectedInline(
             debug_mode.debug_string(),
-            """\
+            expectedIfCppFakeTensor(
+                f"""\
+  aten::topk(dt: f32[8, 16]| S(1), 4, 1)
+    aten::empty_strided([8, 16], [16, 1], dtype=torch.float32, device={device_type}, pin_memory=False)  ->  ft: f32[8, 16]
+    aten::topk(ft: f32[8, 16], 4, 1)  ->  ('ft: f32[8, 4]', 'ft: i64[8, 4]')
+    -> output: ('R', 'R')
+    redistribute_input [implicit] (0, S(1) -> R)
+      redistribute_input(t: f32[8, 2], trace: S(1)->R)
+        _c10d_functional::all_gather_into_tensor(t: f32[8, 2], 8, 0)  ->  t: f32[64, 2]
+        _c10d_functional::_wrap_tensor_autograd(t: f32[64, 2])  ->  t: f32[64, 2]
+        _c10d_functional::wait_tensor(t: f32[64, 2])  ->  t: f32[64, 2]
+        aten::chunk(t: f32[64, 2], 8)  ->  ['t: f32[8, 2]', 't: f32[8, 2]', 't: f32[8, 2]', 't: f32[8, 2]', 't: f32[8, 2]', 't: f32[8, 2]', 't: f32[8, 2]', 't: f32[8, 2]']
+        aten::cat(['t: f32[8, 2]', 't: f32[8, 2]', 't: f32[8, 2]', 't: f32[8, 2]', 't: f32[8, 2]', 't: f32[8, 2]', 't: f32[8, 2]', 't: f32[8, 2]'], 1)  ->  t: f32[8, 16]
+    aten::topk(t: f32[8, 16], 4, 1)  ->  ('t: f32[8, 4]', 't: i64[8, 4]')""",
+                """\
   aten::topk(dt: f32[8, 16]| S(1), 4, 1)
     -> output: ('R', 'R')
     redistribute_input [implicit] (0, S(1) -> R)
@@ -374,11 +611,12 @@ class TestDTensorDebugMode(TestCase):
         _c10d_functional::wait_tensor(t: f32[64, 2])  ->  t: f32[64, 2]
         aten::chunk(t: f32[64, 2], 8)  ->  ['t: f32[8, 2]', 't: f32[8, 2]', 't: f32[8, 2]', 't: f32[8, 2]', 't: f32[8, 2]', 't: f32[8, 2]', 't: f32[8, 2]', 't: f32[8, 2]']
         aten::cat(['t: f32[8, 2]', 't: f32[8, 2]', 't: f32[8, 2]', 't: f32[8, 2]', 't: f32[8, 2]', 't: f32[8, 2]', 't: f32[8, 2]', 't: f32[8, 2]'], 1)  ->  t: f32[8, 16]
-    aten::topk(t: f32[8, 16], 4, 1)  ->  ('t: f32[8, 4]', 't: i64[8, 4]')""",  # noqa: B950
+    aten::topk(t: f32[8, 16], 4, 1)  ->  ('t: f32[8, 4]', 't: i64[8, 4]')""",
+            ),
         )
 
     def test_debug_mode_einsum(self):
-        mesh = DeviceMesh(self.device_type, torch.arange(self.world_size).view(4, 2))
+        mesh = DeviceMesh(device_type, torch.arange(self.world_size).view(4, 2))
 
         # Create test tensors with mixed Partial placements: P(sum)R and RP(sum).
         # Per-input linearity allows bmm to operate directly on Partial inputs
@@ -394,38 +632,73 @@ class TestDTensorDebugMode(TestCase):
         with DebugMode(record_torchfunction=True, record_output=False) as debug_mode:
             torch.einsum("bld,dnh->blnh", a_dt, b_dt)
 
-        self.assertExpectedInline(
-            debug_mode.debug_string(),
-            """\
+        cpp_expected = f"""\
   torch.functional.einsum(bld,dnh->blnh, dt: f32[16, 6, 8]| P(sum)R, dt: f32[8, 4, 4]| RP(sum))
     aten::unsqueeze(dt: f32[16, 6, 8]| P(sum)R, 3)
+      aten::empty_strided([16, 6, 8], [48, 8, 1], dtype=torch.float32, device={device_type}, pin_memory=False)
+      aten::unsqueeze(ft: f32[16, 6, 8], 3)
       aten::unsqueeze(t: f32[16, 6, 8], 3)
     aten::unsqueeze(dt: f32[16, 6, 8, 1]| P(sum)R, 4)
+      aten::empty_strided([16, 6, 8, 1], [48, 8, 1, 1], dtype=torch.float32, device={device_type}, pin_memory=False)
+      aten::unsqueeze(ft: f32[16, 6, 8, 1], 4)
       aten::unsqueeze(t: f32[16, 6, 8, 1], 4)
     aten::permute(dt: f32[16, 6, 8, 1, 1]| P(sum)R, [0, 1, 3, 4, 2])
+      aten::empty_strided([16, 6, 8, 1, 1], [48, 8, 1, 1, 1], dtype=torch.float32, device={device_type}, pin_memory=False)
+      aten::permute(ft: f32[16, 6, 8, 1, 1], [0, 1, 3, 4, 2])
       aten::permute(t: f32[16, 6, 8, 1, 1], [0, 1, 3, 4, 2])
     aten::unsqueeze(dt: f32[8, 4, 4]| RP(sum), 3)
+      aten::empty_strided([8, 4, 4], [16, 4, 1], dtype=torch.float32, device={device_type}, pin_memory=False)
+      aten::unsqueeze(ft: f32[8, 4, 4], 3)
       aten::unsqueeze(t: f32[8, 4, 4], 3)
     aten::unsqueeze(dt: f32[8, 4, 4, 1]| RP(sum), 4)
+      aten::empty_strided([8, 4, 4, 1], [16, 4, 1, 1], dtype=torch.float32, device={device_type}, pin_memory=False)
+      aten::unsqueeze(ft: f32[8, 4, 4, 1], 4)
       aten::unsqueeze(t: f32[8, 4, 4, 1], 4)
     aten::permute(dt: f32[8, 4, 4, 1, 1]| RP(sum), [3, 4, 1, 2, 0])
+      aten::empty_strided([8, 4, 4, 1, 1], [16, 4, 1, 1, 1], dtype=torch.float32, device={device_type}, pin_memory=False)
+      aten::permute(ft: f32[8, 4, 4, 1, 1], [3, 4, 1, 2, 0])
       aten::permute(t: f32[8, 4, 4, 1, 1], [3, 4, 1, 2, 0])
     aten::permute(dt: f32[16, 6, 1, 1, 8]| P(sum)R, [0, 1, 4, 2, 3])
+      aten::empty_strided([16, 6, 1, 1, 8], [48, 8, 1, 1, 1], dtype=torch.float32, device={device_type}, pin_memory=False)
+      aten::permute(ft: f32[16, 6, 1, 1, 8], [0, 1, 4, 2, 3])
       aten::permute(t: f32[16, 6, 1, 1, 8], [0, 1, 4, 2, 3])
     aten::view(dt: f32[16, 6, 8, 1, 1]| P(sum)R, [1, 96, 8])
+      aten::empty_strided([16, 6, 8, 1, 1], [48, 8, 1, 1, 1], dtype=torch.float32, device={device_type}, pin_memory=False)
+      aten::view(ft: f32[16, 6, 8, 1, 1], [1, 96, 8])
       aten::view(t: f32[16, 6, 8, 1, 1], [1, 96, 8])
     aten::permute(dt: f32[1, 1, 4, 4, 8]| RP(sum), [4, 2, 3, 0, 1])
+      aten::empty_strided([1, 1, 4, 4, 8], [1, 1, 4, 1, 16], dtype=torch.float32, device={device_type}, pin_memory=False)
+      aten::permute(ft: f32[1, 1, 4, 4, 8], [4, 2, 3, 0, 1])
       aten::permute(t: f32[1, 1, 4, 4, 8], [4, 2, 3, 0, 1])
     aten::view(dt: f32[8, 4, 4, 1, 1]| RP(sum), [1, 8, 16])
+      aten::empty_strided([8, 4, 4, 1, 1], [16, 4, 1, 1, 1], dtype=torch.float32, device={device_type}, pin_memory=False)
+      aten::view(ft: f32[8, 4, 4, 1, 1], [1, 8, 16])
       aten::view(t: f32[8, 4, 4, 1, 1], [1, 8, 16])
     aten::bmm(dt: f32[1, 96, 8]| P(sum)R, dt: f32[1, 8, 16]| RP(sum))
+      aten::empty_strided([1, 96, 8], [768, 8, 1], dtype=torch.float32, device={device_type}, pin_memory=False)
+      aten::empty_strided([1, 8, 16], [128, 16, 1], dtype=torch.float32, device={device_type}, pin_memory=False)
+      aten::bmm(ft: f32[1, 96, 8], ft: f32[1, 8, 16])
       aten::bmm(t: f32[1, 96, 8], t: f32[1, 8, 16])
     aten::view(dt: f32[1, 96, 16]| P(sum)P(sum), [16, 6, 1, 4, 4])
+      aten::empty_strided([1, 96, 16], [1536, 16, 1], dtype=torch.float32, device={device_type}, pin_memory=False)
+      aten::view(ft: f32[1, 96, 16], [16, 6, 1, 4, 4])
       aten::view(t: f32[1, 96, 16], [16, 6, 1, 4, 4])
     aten::permute(dt: f32[16, 6, 1, 4, 4]| P(sum)P(sum), [0, 1, 3, 4, 2])
+      aten::empty_strided([16, 6, 1, 4, 4], [96, 16, 16, 4, 1], dtype=torch.float32, device={device_type}, pin_memory=False)
+      aten::permute(ft: f32[16, 6, 1, 4, 4], [0, 1, 3, 4, 2])
       aten::permute(t: f32[16, 6, 1, 4, 4], [0, 1, 3, 4, 2])
     aten::view(dt: f32[16, 6, 4, 4, 1]| P(sum)P(sum), [16, 6, 4, 4])
-      aten::view(t: f32[16, 6, 4, 4, 1], [16, 6, 4, 4])""",
+      aten::empty_strided([16, 6, 4, 4, 1], [96, 16, 4, 1, 16], dtype=torch.float32, device={device_type}, pin_memory=False)
+      aten::view(ft: f32[16, 6, 4, 4, 1], [16, 6, 4, 4])
+      aten::view(t: f32[16, 6, 4, 4, 1], [16, 6, 4, 4])"""
+        python_expected = "\n".join(
+            line
+            for line in cpp_expected.splitlines()
+            if "aten::empty_strided" not in line and "(ft:" not in line
+        )
+        self.assertExpectedInline(
+            debug_mode.debug_string(),
+            expectedIfCppFakeTensor(cpp_expected, python_expected),
         )
 
     def test_real_tensor(self):
@@ -442,7 +715,7 @@ class TestDTensorDebugMode(TestCase):
       aten::view(t: f32[8, 8, 8], [64, 8])
       aten::t(t: f32[8, 8])
       aten::addmm(t: f32[8], t: f32[64, 8], t: f32[8, 8])
-      aten::view(t: f32[64, 8], [8, 8, 8])
+      aten::_unsafe_view(t: f32[64, 8], [8, 8, 8])
   <method 'sum' of 'torch._C.TensorBase' objects>(t: f32[8, 8, 8])
       aten::sum(t: f32[8, 8, 8])""",
         )
@@ -505,7 +778,7 @@ class TestDTensorDebugMode(TestCase):
             def __torch_dispatch__(self, func, types, args=(), kwargs=None):
                 return func(*args, **kwargs)
 
-        mesh = DeviceMesh(self.device_type, list(range(self.world_size)))
+        mesh = DeviceMesh(device_type, list(range(self.world_size)))
 
         x = torch.randn(1, 8, requires_grad=True)
         y = torch.randn(1, 32, requires_grad=True)
@@ -666,6 +939,7 @@ class TestDTensorDebugMode(TestCase):
         with DebugMode(record_nn_module=True) as debug_mode:
             fn(inp)
 
+    @torch._functorch.config.patch(guess_tangent_strides_as_outputs=True)
     def test_nn_module_in_compiled_regions(self):
         class Foo(torch.nn.Module):
             def __init__(self):
@@ -753,7 +1027,8 @@ class TestDTensorDebugMode(TestCase):
     aten::sum(t: f32[4, 4])  ->  t: f32[]
     aten::ones_like(t: f32[], pin_memory=False, memory_format=torch.preserve_format)  ->  t: f32[]
     aten::expand(t: f32[], [4, 4])  ->  t: f32[4, 4]
-    aten::clone(t: f32[4, 4], memory_format=torch.contiguous_format)  ->  t: f32[4, 4]
+    aten::empty_strided([4, 4], [4, 1], dtype=torch.float32, layout=torch.strided, device=cpu, pin_memory=False)  ->  t: f32[4, 4]
+    aten::copy_(t: f32[4, 4], t: f32[4, 4])  ->  t: f32[4, 4]
   [aot_eager region (compile)] enter
     [nn.Mod (compile)] L['self'].bar
       [nn.Mod (compile)] L['self'].bar.l3
@@ -788,12 +1063,12 @@ class TestDTensorDebugMode(TestCase):
         aten::view(t: f32[1, 4], [4])  ->  t: f32[4]
         aten::t(t: f32[4, 4])  ->  t: f32[4, 4]
   [aot_eager region (compile)] exit
-    aten::detach(t: f32[4, 4])  ->  t: f32[4, 4]
-    aten::detach(t: f32[4, 4])  ->  t: f32[4, 4]
+    aten::detach(t: f32[4])  ->  t: f32[4]
     aten::detach(t: f32[4])  ->  t: f32[4]
     aten::detach(t: f32[4, 4])  ->  t: f32[4, 4]
     aten::detach(t: f32[4])  ->  t: f32[4]
-    aten::detach(t: f32[4])  ->  t: f32[4]""",
+    aten::detach(t: f32[4, 4])  ->  t: f32[4, 4]
+    aten::detach(t: f32[4, 4])  ->  t: f32[4, 4]""",
         )
 
     def test_record_function(self):
@@ -869,8 +1144,8 @@ class TestDTensorDebugMode(TestCase):
             add_kernel_autotuned[grid](x, y, output, n_elements)
             return output
 
-        x = torch.randn(128, device=GPU_TYPE)
-        y = torch.randn(128, device=GPU_TYPE)
+        x = torch.randn(128, device=device_type)
+        y = torch.randn(128, device=device_type)
 
         with DebugMode() as debug_mode:
             torch.compile(call_triton)(x, y)
@@ -882,8 +1157,8 @@ class TestDTensorDebugMode(TestCase):
         self.assertIn("[triton]", triton_calls[0].render([]))
 
     def test_check_hash_mismatches(self):
-        x = torch.randn(64, 64, device=GPU_TYPE)
-        x_different = torch.randn(64, 64, device=GPU_TYPE)
+        x = torch.randn(64, 64, device=device_type)
+        x_different = torch.randn(64, 64, device=device_type)
 
         # Identical runs should have no mismatches
         with DebugMode() as dm1, DebugMode.log_tensor_hashes():
@@ -904,16 +1179,13 @@ class TestDTensorDebugMode(TestCase):
             [call["call"] for call in mismatches], ["aten::sin", "aten::sum"]
         )
 
-    @unittest.skipIf(
-        not torch.cuda.is_available()
-        or torch.cuda.get_device_properties(0).total_memory < 2**26,
-        "Being conservative, test peak memory is 25MB?",
-    )
+    # Being conservative, test peak memory is 25MB?
+    @requires_gpu_with_enough_memory(2**26)
     def test_tensor_hash_redistribute(self):
         # test that hashing collectives gives correct results
-        mesh = DeviceMesh(self.device_type, list(range(self.world_size)))
+        mesh = DeviceMesh(device_type, list(range(self.world_size)))
 
-        local_tensor = torch.ones(2**18, device=self.device_type)
+        local_tensor = torch.ones(2**18, device=device_type)
         dt = DTensor.from_local(local_tensor, mesh, [Shard(0)], run_check=False)
 
         with DebugMode() as debug_mode, DebugMode.log_tensor_hashes():
@@ -944,9 +1216,9 @@ class TestDTensorDebugMode(TestCase):
             add_kernel_autotuned[grid](x, y, output, n_elements)
             return output
 
-        a = torch.randn(128, device=GPU_TYPE)
-        b = torch.randn(128, device=GPU_TYPE)
-        c = torch.randn(128, device=GPU_TYPE)
+        a = torch.randn(128, device=device_type)
+        b = torch.randn(128, device=device_type)
+        c = torch.randn(128, device=device_type)
 
         # Run with hash logging to verify triton kernels can be hashed
         with DebugMode() as dm_t1, DebugMode.log_tensor_hashes(hash_inputs=True):
@@ -970,7 +1242,7 @@ class TestDTensorDebugMode(TestCase):
         )
 
     def test_check_structure_mismatches(self):
-        x = torch.randn(32, 32, device=self.device_type)
+        x = torch.randn(32, 32, device=device_type)
 
         with DebugMode() as dm1, DebugMode.log_tensor_hashes():
             x.sin()
@@ -986,7 +1258,7 @@ class TestDTensorDebugMode(TestCase):
             DebugMode.check_hash_mismatches(dm1.logs, dm3.logs)
 
     def test_pretty_print_dtensor_make_fx(self):
-        mesh = DeviceMesh(self.device_type, list(range(self.world_size)))
+        mesh = DeviceMesh(device_type, list(range(self.world_size)))
 
         A = torch.randn(8, 32)
         B = torch.randn(32, 32)
@@ -1010,6 +1282,7 @@ class TestDTensorDebugMode(TestCase):
         gm_str = gm.print_readable(colored=False, print_output=False)
         self.assertTrue('"DTensor(f32[8, 32], S(0))" = torch.ops.aten.mm' in gm_str)
 
+    @torch._functorch.config.patch(guess_tangent_strides_as_outputs=True)
     def test_invoke_subgraph(self):
         # Test that DebugMode can trace the operations inside
         # invoke_subgraph HOP
@@ -1054,7 +1327,8 @@ class TestDTensorDebugMode(TestCase):
     aten::sum(t: f32[8, 8])  ->  t: f32[]
     aten::ones_like(t: f32[], pin_memory=False, memory_format=torch.preserve_format)  ->  t: f32[]
     aten::expand(t: f32[], [8, 8])  ->  t: f32[8, 8]
-    aten::clone(t: f32[8, 8], memory_format=torch.contiguous_format)  ->  t: f32[8, 8]
+    aten::empty_strided([8, 8], [8, 1], dtype=torch.float32, layout=torch.strided, device=cpu, pin_memory=False)  ->  t: f32[8, 8]
+    aten::copy_(t: f32[8, 8], t: f32[8, 8])  ->  t: f32[8, 8]
     torch.ops.higher_order.invoke_subgraph(partitioned_bw_subgraph_0_0, t: f32[8, 8], t: f32[8, 8])  ->  ('t: f32[8, 8]',)
     [annotate] [enter InvokeSubgraph HOP] partitioned_bw_subgraph_0_0
       aten::cos(t: f32[8, 8])  ->  t: f32[8, 8]
@@ -1066,13 +1340,14 @@ class TestDTensorDebugMode(TestCase):
       aten::cos(t: f32[8, 8])  ->  t: f32[8, 8]
       aten::mul.Tensor(t: f32[8, 8], t: f32[8, 8])  ->  t: f32[8, 8]
     [annotate] [exit InvokeSubgraph HOP] partitioned_bw_subgraph_0_0
-    aten::detach(t: f32[8, 8])  ->  t: f32[8, 8]""",  # noqa: B950
+    aten::detach(t: f32[8, 8])  ->  t: f32[8, 8]""",
             ignore_comments=True,
         )
 
         self.assertEqual(ref, res)
         self.assertEqual(x.grad, x_clone.grad)
 
+    @torch._dynamo.config.patch(inline_single_use_invoke_subgraph=False)
     def test_nested_invoke_subgraph(self):
         # Test that DebugMode can trace the operations inside
         # invoke_subgraph HOP
@@ -1115,7 +1390,7 @@ class TestDTensorDebugMode(TestCase):
       [annotate] [exit InvokeSubgraph HOP] subgraph_0
       aten::sin(t: f32[8, 8])  ->  t: f32[8, 8]
     [annotate] [exit InvokeSubgraph HOP] subgraph_1
-    aten::mul.Tensor(t: f32[8, 8], 2)  ->  t: f32[8, 8]""",  # noqa: B950
+    aten::mul.Tensor(t: f32[8, 8], 2)  ->  t: f32[8, 8]""",
             ignore_comments=True,
         )
 
@@ -1142,16 +1417,16 @@ class TestDTensorDebugModeNCCLBackend(MultiProcessTestCase):
         self._spawn_processes()
 
     def _init_process_group(self):
-        """Initialize NCCL process group for each spawned process."""
-        torch.cuda.set_device(self.rank)
+        """Initialize the accelerator process group for each spawned process."""
+        torch.accelerator.set_device_index(self.rank)
         store = dist.FileStore(self.file_name, self.world_size)
         dist.init_process_group(
-            "nccl",
+            dist.get_default_backend_for_device(device_type),
             world_size=self.world_size,
             rank=self.rank,
             store=store,
         )
-        self.device = f"cuda:{self.rank}"
+        self.device = f"{device_type}:{self.rank}"
 
     def _destroy_process_group(self):
         """Destroy the process group."""
@@ -1164,7 +1439,7 @@ class TestDTensorDebugModeNCCLBackend(MultiProcessTestCase):
         except OSError:
             pass
 
-    @requires_nccl()
+    @requires_accelerator_dist_backend(["nccl", "xccl"])
     @skip_if_lt_x_gpu(2)
     def test_allgather_base(self):
         self._init_process_group()
@@ -1175,7 +1450,7 @@ class TestDTensorDebugModeNCCLBackend(MultiProcessTestCase):
         )
 
         with DebugMode() as debug_mode, DebugMode.log_tensor_hashes(hash_inputs=True):
-            dist.all_gather_into_tensor(output_tensor, tensor)
+            dist.all_gather_single(output_tensor, tensor)
 
         self.assertTrue("c10d::_allgather_base_" in debug_mode.debug_string())
 
@@ -1190,7 +1465,7 @@ class TestDTensorDebugModeNCCLBackend(MultiProcessTestCase):
 
         self._destroy_process_group()
 
-    @requires_nccl()
+    @requires_accelerator_dist_backend(["nccl", "xccl"])
     @skip_if_lt_x_gpu(2)
     def test_allgather_base_async_op(self):
         """Test all_gather_into_tensor with async_op=True."""
@@ -1203,7 +1478,7 @@ class TestDTensorDebugModeNCCLBackend(MultiProcessTestCase):
 
         with DebugMode() as debug_mode, DebugMode.log_tensor_hashes(hash_inputs=True):
             # Call with async_op=True returns a work handle
-            work = dist.all_gather_into_tensor(output_tensor, tensor, async_op=True)
+            work = dist.all_gather_single(output_tensor, tensor, async_op=True)
             # Wait for the async operation to complete
             work.wait()
 
@@ -1225,7 +1500,7 @@ class TestDTensorDebugModeNCCLBackend(MultiProcessTestCase):
 
         self._destroy_process_group()
 
-    @requires_nccl()
+    @requires_accelerator_dist_backend(["nccl", "xccl"])
     @skip_if_lt_x_gpu(2)
     def test_allgather_functional_with_async_collective_tensor(self):
         self._init_process_group()
@@ -1233,7 +1508,7 @@ class TestDTensorDebugModeNCCLBackend(MultiProcessTestCase):
 
         # Use functional collectives which return AsyncCollectiveTensor
         with DebugMode() as debug_mode, DebugMode.log_tensor_hashes():
-            result = _functional_collectives.all_gather_tensor(
+            result = _functional_collectives.all_gather_single(
                 tensor, gather_dim=0, group=dist.group.WORLD
             )
 

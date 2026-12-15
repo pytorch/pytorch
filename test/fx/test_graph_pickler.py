@@ -129,7 +129,7 @@ class TestDebugDumps(TestCase):
         When a lambda is nested in a list, debug_dumps should find the path
         to it (e.g., "root[1]").
         """
-        bad_obj = [1, lambda x: x, 3]  # noqa: E731
+        bad_obj = [1, lambda x: x, 3]
         result = self.GraphPickler.debug_dumps(bad_obj, verbose=False)
         self.assertIn("root[1]", result)
 
@@ -138,7 +138,7 @@ class TestDebugDumps(TestCase):
         When a lambda is nested in a dict, debug_dumps should find the path
         to it (e.g., "root['bad_key']").
         """
-        bad_obj = {"good": 1, "bad": lambda x: x}  # noqa: E731
+        bad_obj = {"good": 1, "bad": lambda x: x}
         result = self.GraphPickler.debug_dumps(bad_obj, verbose=False)
         self.assertIn("root['bad']", result)
 
@@ -146,7 +146,7 @@ class TestDebugDumps(TestCase):
         """
         debug_dumps should find unpicklables even when deeply nested.
         """
-        bad_obj = {"level1": {"level2": {"level3": [1, 2, lambda x: x]}}}  # noqa: E731
+        bad_obj = {"level1": {"level2": {"level3": [1, 2, lambda x: x]}}}
         result = self.GraphPickler.debug_dumps(bad_obj, verbose=False)
         self.assertIn("level3", result)
         self.assertIn("[2]", result)
@@ -155,7 +155,7 @@ class TestDebugDumps(TestCase):
         """
         debug_dumps should handle tuples correctly.
         """
-        bad_obj = (1, 2, lambda x: x)  # noqa: E731
+        bad_obj = (1, 2, lambda x: x)
         result = self.GraphPickler.debug_dumps(bad_obj, verbose=False)
         self.assertIn("root[2]", result)
 
@@ -176,7 +176,7 @@ class TestDebugDumps(TestCase):
 
         def build_nested(depth):
             if depth == 0:
-                return lambda x: x  # noqa: E731
+                return lambda x: x
             return [build_nested(depth - 1)]
 
         deeply_nested = build_nested(100)
@@ -193,7 +193,7 @@ class TestDebugDumps(TestCase):
         class Container:
             def __init__(self):
                 self.good = 1
-                self.bad = lambda x: x  # noqa: E731
+                self.bad = lambda x: x
 
         obj = Container()
         result = self.GraphPickler.debug_dumps(obj, verbose=False)
@@ -210,7 +210,7 @@ class TestDebugDumps(TestCase):
             good: int
             bad: object
 
-        obj = MyData(good=1, bad=lambda x: x)  # noqa: E731
+        obj = MyData(good=1, bad=lambda x: x)
         result = self.GraphPickler.debug_dumps(obj, verbose=False)
         self.assertIn("bad", result)
 
@@ -226,7 +226,7 @@ class TestDebugDumps(TestCase):
         old_stdout = sys.stdout
         sys.stdout = captured
         try:
-            self.GraphPickler.debug_dumps([1, lambda x: x], verbose=True)  # noqa: E731
+            self.GraphPickler.debug_dumps([1, lambda x: x], verbose=True)
         finally:
             sys.stdout = old_stdout
 
@@ -311,66 +311,6 @@ class TestHigherOrderOperatorPickle(TestCase):
             pickle_data.unpickle(unpickle_state)
         self.assertIn("non_existent_op", str(cm.exception))
         self.assertIn("not found", str(cm.exception))
-
-
-@unittest.skipUnless(HAS_DILL, "dill not available")
-class TestHopSchemaPickle(TestCase):
-    """Tests for HopSchema pickling support."""
-
-    def test_hop_schema_pickle_roundtrip(self):
-        """
-        Test that a HopSchema can be pickled and unpickled correctly.
-        The schema should be reconstructed from its string representation.
-        """
-        import pickle
-
-        from torch._higher_order_ops.schema import HopSchema
-
-        schema = HopSchema(
-            name="test_op",
-            overload_name="",
-            arguments=[],
-            returns=[],
-            is_vararg=False,
-            is_varret=False,
-            schema_tree_spec=None,
-        )
-        pickled = pickle.dumps(schema)
-        unpickled = pickle.loads(pickled)
-        self.assertIsInstance(unpickled, HopSchema)
-        self.assertEqual(unpickled.name, "test_op")
-        self.assertEqual(unpickled.is_vararg, False)
-        self.assertEqual(unpickled.is_varret, False)
-        self.assertIsNone(unpickled.tree_spec)
-
-    def test_hop_schema_pickle_with_arguments(self):
-        """
-        Test that a HopSchema with arguments can be pickled and unpickled.
-        """
-        import pickle
-
-        from torch._higher_order_ops.schema import HopSchema
-
-        tensor_type = torch._C.TensorType.get()
-        arg = torch._C.Argument("x", tensor_type, None, None, False, None)
-        ret = torch._C.Argument("", tensor_type, None, None, False, None)
-        schema = HopSchema(
-            name="test_op_with_args",
-            overload_name="",
-            arguments=[arg],
-            returns=[ret],
-            is_vararg=True,
-            is_varret=True,
-            schema_tree_spec=None,
-        )
-        pickled = pickle.dumps(schema)
-        unpickled = pickle.loads(pickled)
-        self.assertIsInstance(unpickled, HopSchema)
-        self.assertEqual(unpickled.name, "test_op_with_args")
-        self.assertEqual(len(unpickled.arguments), 1)
-        self.assertEqual(len(unpickled.returns), 1)
-        self.assertEqual(unpickled.is_vararg, True)
-        self.assertEqual(unpickled.is_varret, True)
 
 
 @unittest.skipUnless(HAS_DILL, "dill not available")
@@ -554,7 +494,7 @@ class TestDillSerializationFeatures(TestCase):
         gm = torch.fx.symbolic_trace(SimpleModule())
 
         for node in gm.graph.nodes:
-            node.meta["lambda_fn"] = lambda x: x * 3  # noqa: E731
+            node.meta["lambda_fn"] = lambda x: x * 3
 
         options = self.Options(node_metadata_key_filter=None)
         serialized = self.GraphPickler.dumps(gm, options)
@@ -678,6 +618,33 @@ class TestDillSerializationFeatures(TestCase):
         for node in deserialized.graph.nodes:
             self.assertIn("nested_closure", node.meta)
             self.assertEqual(node.meta["nested_closure"](3), 3 + 5 + 20)
+
+    def test_node_with_slice(self):
+        from torch._subclasses.fake_tensor import FakeTensorMode
+        from torch.fx.experimental.symbolic_shapes import ShapeEnv
+
+        def foo(x):
+            return x[0 : x.shape[0]]
+
+        gm = torch.fx.symbolic_trace(foo)
+
+        self.assertExpectedInline(
+            gm.code.strip(),
+            """\
+def forward(self, x):
+    getattr_1 = x.shape
+    getitem = getattr_1[0];  getattr_1 = None
+    getitem_1 = x[slice(0, getitem, None)];  x = getitem = None
+    return getitem_1""",
+        )
+        options = self.Options(node_metadata_key_filter=None)
+        serialized = self.GraphPickler.dumps(gm, options)
+
+        fake_mode = FakeTensorMode(shape_env=ShapeEnv())
+        deserialized = self.GraphPickler.loads(serialized, fake_mode)
+        deserialized.recompile()
+
+        self.assertEqual(gm.code, deserialized.code)
 
     def test_lambda_with_default_arguments(self):
         """
@@ -829,6 +796,369 @@ class TestNodeMetadataKeyFilter(TestCase):
             self.assertIn("source_fn_stack", pickle_data.meta)
             self.assertIn("nn_module_stack", pickle_data.meta)
             self.assertIn("custom_key", pickle_data.meta)
+
+
+class TestNodeStateSerialization(TestCase):
+    def test_type_entry_preserved_in_getstate(self):
+        class M(torch.nn.Module):
+            def forward(self, x):
+                y = torch.neg(x)
+                return y + 1
+
+        gm = torch.fx.symbolic_trace(M())
+        node = next(n for n in gm.graph.nodes if n.op == "call_function")
+        node.type = torch.Tensor
+        state = node.__getstate__()
+        self.assertIs(state["type"], torch.Tensor)
+
+
+@unittest.skipUnless(HAS_DILL, "dill not available")
+class TestIgnoreRawNode(TestCase):
+    """Tests for the ignore_raw_node option in GraphPickler.Options."""
+
+    def setUp(self):
+        super().setUp()
+        from torch._subclasses.fake_tensor import FakeTensorMode
+        from torch.fx._graph_pickler import GraphPickler, Options
+        from torch.fx.experimental.symbolic_shapes import ShapeEnv
+
+        self.GraphPickler = GraphPickler
+        self.Options = Options
+        self.fake_mode = FakeTensorMode(shape_env=ShapeEnv())
+
+    def _make_graph_with_raw_node_in_meta(self):
+        """Return a graph module whose first call_function node has a raw
+        torch.fx.Node stored in its metadata under the key 'raw_ref'."""
+
+        class M(torch.nn.Module):
+            def forward(self, x):
+                return x + 1
+
+        gm = torch.fx.symbolic_trace(M())
+        call_node = next((n for n in gm.graph.nodes if n.op == "call_function"), None)
+        self.assertIsNotNone(call_node)
+        # Store a raw Node reference in meta – this is the problematic case.
+        call_node.meta["raw_ref"] = call_node
+        return gm
+
+    def test_raw_node_in_meta_raises_by_default(self):
+        """Pickling should raise AssertionError when a raw Node is in metadata
+        and ignore_raw_node is False (the default)."""
+        gm = self._make_graph_with_raw_node_in_meta()
+        with self.assertRaises(AssertionError) as cm:
+            self.GraphPickler.dumps(gm)
+        self.assertIn("raw Node", str(cm.exception))
+
+    def test_raw_node_in_meta_with_ignore_raw_node(self):
+        """With ignore_raw_node=True, pickling should succeed and the raw Node
+        should be replaced with None after round-trip deserialization."""
+        gm = self._make_graph_with_raw_node_in_meta()
+        options = self.Options(ignore_raw_node=True)
+        data = self.GraphPickler.dumps(gm, options)
+        restored = self.GraphPickler.loads(data, self.fake_mode)
+        self.assertIsInstance(restored, torch.fx.GraphModule)
+        call_node = next(
+            (n for n in restored.graph.nodes if n.op == "call_function"), None
+        )
+        self.assertIsNotNone(call_node)
+        self.assertIsNone(call_node.meta.get("raw_ref"))
+
+
+class _WeakrefTarget:
+    """A simple picklable class that supports weak references, for use in tests.
+
+    Plain dicts do not support weak references in Python, so tests must use
+    instances of a regular class instead.
+    """
+
+    def __init__(self, **kwargs):
+        self.__dict__.update(kwargs)
+
+
+@unittest.skipUnless(HAS_DILL, "dill not available")
+class TestWeakrefPickle(TestCase):
+    """Tests that weakref objects are properly serialized and reconstructed."""
+
+    def setUp(self):
+        super().setUp()
+        import weakref
+
+        from torch._subclasses.fake_tensor import FakeTensorMode
+        from torch.fx._graph_pickler import GraphPickler, Options
+        from torch.fx.experimental.symbolic_shapes import ShapeEnv
+
+        self.weakref = weakref
+        self.GraphPickler = GraphPickler
+        self.Options = Options
+        self.fake_mode = FakeTensorMode(shape_env=ShapeEnv())
+
+    def _make_graph_with_weakref_in_meta(self, ref_obj):
+        """Return a graph module with a weakref stored in node metadata."""
+
+        class M(torch.nn.Module):
+            def forward(self, x):
+                return x + 1
+
+        gm = torch.fx.symbolic_trace(M())
+        call_node = next((n for n in gm.graph.nodes if n.op == "call_function"), None)
+        self.assertIsNotNone(call_node)
+        call_node.meta["weak_ref"] = ref_obj
+        return gm
+
+    def test_alive_weakref_in_meta_is_reconstructed(self):
+        """An alive weakref.ref in node metadata should be reconstructed as a weakref."""
+        target = _WeakrefTarget(key="value")
+        weak = self.weakref.ref(target)
+        gm = self._make_graph_with_weakref_in_meta(weak)
+        # Also store a strong ref so the referent survives after unpickling
+        call_node = next((n for n in gm.graph.nodes if n.op == "call_function"), None)
+        call_node.meta["strong_ref"] = target
+
+        options = self.Options(node_metadata_key_filter=None)
+        data = self.GraphPickler.dumps(gm, options)
+        restored = self.GraphPickler.loads(data, self.fake_mode)
+
+        self.assertIsInstance(restored, torch.fx.GraphModule)
+        call_node = next(
+            (n for n in restored.graph.nodes if n.op == "call_function"), None
+        )
+        self.assertIsNotNone(call_node)
+        restored_ref = call_node.meta.get("weak_ref")
+        self.assertIsInstance(restored_ref, self.weakref.ref)
+        self.assertEqual(restored_ref().key, "value")
+
+    def test_dead_weakref_in_meta_unpickles_as_callable_none(self):
+        """A dead weakref should unpickle as a callable that returns None."""
+        target = _WeakrefTarget()
+        weak = self.weakref.ref(target)
+        gm = self._make_graph_with_weakref_in_meta(weak)
+        # Kill the referent so the weakref is dead at pickle time
+        del target
+
+        options = self.Options(node_metadata_key_filter=None)
+        data = self.GraphPickler.dumps(gm, options)
+        restored = self.GraphPickler.loads(data, self.fake_mode)
+
+        self.assertIsInstance(restored, torch.fx.GraphModule)
+        call_node = next(
+            (n for n in restored.graph.nodes if n.op == "call_function"), None
+        )
+        self.assertIsNotNone(call_node)
+        restored_ref = call_node.meta.get("weak_ref")
+        # Should be callable and return None, like a dead weakref
+        self.assertIsNotNone(restored_ref)
+        self.assertIsNone(restored_ref())
+
+    def test_keyed_ref_in_meta_is_reconstructed(self):
+        """A weakref.KeyedRef (from WeakValueDictionary) should be reconstructed."""
+        wvd = self.weakref.WeakValueDictionary()
+        target = _WeakrefTarget(val=42)
+        wvd["k"] = target
+        keyed_ref = wvd.data["k"]
+        self.assertIsInstance(keyed_ref, self.weakref.KeyedRef)
+
+        gm = self._make_graph_with_weakref_in_meta(keyed_ref)
+        # Also store a strong ref so the referent survives after unpickling
+        call_node = next((n for n in gm.graph.nodes if n.op == "call_function"), None)
+        call_node.meta["strong_ref"] = target
+
+        options = self.Options(node_metadata_key_filter=None)
+        data = self.GraphPickler.dumps(gm, options)
+        restored = self.GraphPickler.loads(data, self.fake_mode)
+
+        self.assertIsInstance(restored, torch.fx.GraphModule)
+        call_node = next(
+            (n for n in restored.graph.nodes if n.op == "call_function"), None
+        )
+        self.assertIsNotNone(call_node)
+        restored_ref = call_node.meta.get("weak_ref")
+        self.assertIsInstance(restored_ref, self.weakref.ref)
+        self.assertEqual(restored_ref().val, 42)
+
+    def test_weakref_in_module_dict_is_reconstructed(self):
+        """A weakref stored in the graph module's __dict__ should be reconstructed."""
+
+        class M(torch.nn.Module):
+            def forward(self, x):
+                return x + 1
+
+        gm = torch.fx.symbolic_trace(M())
+        target = _WeakrefTarget(key="value")
+        gm._weak_cache = self.weakref.ref(target)
+        # Also store a strong ref so the referent survives after unpickling
+        gm._strong_cache = target
+
+        options = self.Options(node_metadata_key_filter=None)
+        data = self.GraphPickler.dumps(gm, options)
+        restored = self.GraphPickler.loads(data, self.fake_mode)
+
+        self.assertIsInstance(restored, torch.fx.GraphModule)
+        restored_ref = restored._weak_cache
+        self.assertIsInstance(restored_ref, self.weakref.ref)
+        self.assertEqual(restored_ref().key, "value")
+
+    def test_weakref_and_strong_ref_share_same_object(self):
+        """When a weakref and a strong ref point to the same object, pickle's
+        memo should deduplicate them so they share identity after unpickling.
+        This also covers the case where the weakref is the first reference
+        pickle encounters — the memo must still work correctly."""
+
+        class M(torch.nn.Module):
+            def forward(self, x):
+                return x + 1
+
+        gm = torch.fx.symbolic_trace(M())
+        target = _WeakrefTarget(key="value")
+        weak = self.weakref.ref(target)
+
+        call_node = next((n for n in gm.graph.nodes if n.op == "call_function"), None)
+        self.assertIsNotNone(call_node)
+        # Put weakref first so it's the first reference pickle encounters
+        call_node.meta["weak_ref"] = weak
+        call_node.meta["strong_ref"] = target
+
+        options = self.Options(node_metadata_key_filter=None)
+        data = self.GraphPickler.dumps(gm, options)
+        restored = self.GraphPickler.loads(data, self.fake_mode)
+
+        self.assertIsInstance(restored, torch.fx.GraphModule)
+        restored_node = next(
+            (n for n in restored.graph.nodes if n.op == "call_function"), None
+        )
+        self.assertIsNotNone(restored_node)
+
+        restored_weak = restored_node.meta["weak_ref"]
+        restored_strong = restored_node.meta["strong_ref"]
+
+        self.assertIsInstance(restored_weak, self.weakref.ref)
+        # The weakref's referent and the strong ref should be the same object
+        self.assertIs(restored_weak(), restored_strong)
+
+
+@unittest.skipUnless(HAS_DILL, "dill not available")
+class TestViewTensorPickle(TestCase):
+    """Tests that a view FakeTensor in node metadata is serializable.
+
+    A view's MetaTensorDesc carries a `base` descriptor with its own
+    `fake_mode`. Left set, it drags the whole FakeTensorMode ->
+    FakeTensorConverter -> MetaConverter.storage_memo graph into the pickle,
+    which dies on a meta storage's data_ptr().
+    """
+
+    def setUp(self):
+        super().setUp()
+        from torch._subclasses.fake_tensor import FakeTensorMode
+        from torch.fx._graph_pickler import GraphPickler, Options
+        from torch.fx.experimental.symbolic_shapes import ShapeEnv
+
+        self.GraphPickler = GraphPickler
+        self.Options = Options
+        self.fake_mode = FakeTensorMode(shape_env=ShapeEnv())
+
+    def _make_graph_with_view_val(self):
+        """Graph whose call node holds a view FakeTensor in meta['val']."""
+
+        class M(torch.nn.Module):
+            def forward(self, x):
+                return torch.ops.aten.permute.default(x, [0, 2, 1])
+
+        gm = torch.fx.symbolic_trace(M())
+        # from_tensor populates the mode's MetaConverter.storage_memo; that memo
+        # is what a leaked base.fake_mode drags into the pickle.
+        view = self.fake_mode.from_tensor(torch.randn(2, 3, 4).permute(0, 2, 1))
+
+        self.assertIsNotNone(view._base, "expected a view tensor")
+        self.assertTrue(
+            len(self.fake_mode.fake_tensor_converter.meta_converter.storage_memo) > 0,
+            "storage_memo empty -- would not exercise the leak",
+        )
+        call_node = next(n for n in gm.graph.nodes if n.op == "call_function")
+        call_node.meta["val"] = view
+        return gm, call_node
+
+    def test_base_fake_mode_is_cleared(self):
+        """_TensorPickleData must clear fake_mode on a view's base."""
+        from torch._subclasses.meta_utils import MetaTensorDescriber
+        from torch.fx._graph_pickler import _TensorPickleData
+
+        _, call_node = self._make_graph_with_view_val()
+        data = _TensorPickleData(
+            MetaTensorDescriber(copy_data=False), call_node.meta["val"]
+        )
+
+        self.assertIsNone(data.metadata.fake_mode)
+        self.assertIsNotNone(data.metadata.base, "expected a base descriptor")
+        self.assertIsNone(data.metadata.base.fake_mode)
+
+    def test_view_val_roundtrips(self):
+        """A view FakeTensor in node meta survives dumps/loads intact."""
+        gm, _ = self._make_graph_with_view_val()
+        # node_metadata_key_filter=None keeps every meta key, matching callers
+        # that opt out of the default filter.
+        options = self.Options(node_metadata_key_filter=None)
+
+        restored = self.GraphPickler.loads(
+            self.GraphPickler.dumps(gm, options), self.fake_mode
+        )
+
+        self.assertIsInstance(restored, torch.fx.GraphModule)
+        new_node = next(n for n in restored.graph.nodes if n.op == "call_function")
+        old_node = next(n for n in gm.graph.nodes if n.op == "call_function")
+        restored_val = new_node.meta["val"]
+        original_val = old_node.meta["val"]
+
+        self.assertIsNotNone(restored_val._base, "view-ness was lost")
+        self.assertEqual(restored_val.shape, original_val.shape)
+        self.assertEqual(restored_val.stride(), original_val.stride())
+        self.assertEqual(restored_val.dtype, original_val.dtype)
+
+
+def _triple(x):
+    return x * 3
+
+
+class TestOptions(TestCase):
+    def _roundtrip(self, gm, options):
+        from torch._subclasses.fake_tensor import FakeTensorMode
+        from torch.fx._graph_pickler import GraphPickler
+        from torch.fx.experimental.symbolic_shapes import ShapeEnv
+
+        data = GraphPickler.dumps(gm, options)
+        restored = GraphPickler.loads(data, FakeTensorMode(shape_env=ShapeEnv()))
+        restored.recompile()
+        return data, restored
+
+    def test_pickle_unnamed_ops_pickles_an_op_as_itself(self):
+        from torch._dynamo.utils import numpy_to_tensor_wrapper
+        from torch.fx._graph_pickler import GraphPickler, Options
+
+        # Prints as torch._dynamo.utils.wrapped_sin, which does not exist.
+        wrapped_sin = numpy_to_tensor_wrapper(torch.sin)
+        graph = torch.fx.Graph()
+        tripled = graph.call_function(_triple, (graph.placeholder("x"),))
+        graph.output(graph.call_function(wrapped_sin, (tripled,)))
+        gm = torch.fx.GraphModule(torch.nn.Module(), graph)
+
+        with self.assertRaisesRegex(NotImplementedError, "_triple"):
+            GraphPickler.dumps(gm, Options(ops_filter=None))
+        _, restored = self._roundtrip(gm, Options(pickle_unnamed_ops=True))
+        x = torch.randn(3)
+        self.assertEqual(restored(x), (x * 3).sin())
+
+    def test_use_dill_false_pickles_without_dill(self):
+        import operator
+
+        from torch.fx._graph_pickler import Options
+
+        graph = torch.fx.Graph()
+        args = (graph.placeholder("x"), slice(None, 2))
+        graph.output(graph.call_function(operator.getitem, args))
+        gm = torch.fx.GraphModule(torch.nn.Module(), graph)
+
+        data, restored = self._roundtrip(gm, Options(use_dill=False))
+        # dill 0.3.7 pickles the slice through a loader of its own.
+        self.assertNotIn(b"dill", data)
+        self.assertEqual(restored(torch.arange(4)), torch.arange(2))
 
 
 if __name__ == "__main__":

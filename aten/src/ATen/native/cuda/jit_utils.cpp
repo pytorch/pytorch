@@ -3,7 +3,6 @@
 #include <c10/util/irange.h>
 #include <c10/util/hash.h>
 #include <optional>
-#include <ATen/jit_macros.h>
 #include <ATen/cuda/CUDAContext.h>
 #include <ATen/cuda/detail/OffsetCalculator.cuh>
 #include <ATen/cuda/nvrtc_stub/ATenNVRTC.h>
@@ -13,6 +12,7 @@
 #include <ATen/cuda/llvm_jit_strings.h>
 #include <ATen/native/cuda/reduction_template.cuh>
 #include <c10/util/Exception.h>
+#include <c10/util/ScopeExit.h>
 #include <sstream>
 #include <fstream>
 #include <cstdio>
@@ -444,12 +444,35 @@ const std::string dynamic_cast_support_literal = R"ESCAPE(
     }
   };
 
+  // The device branch of round_to_odd_float in
+  // torch/headeronly/util/floating_point_utils.h (NVRTC and hiprtc both have
+  // __double2float_rz).
+  inline float round_to_odd_float(double x) {
+    const float t = __double2float_rz(x);
+    return __uint_as_float(
+        __float_as_uint(t) | ((static_cast<double>(t) != x) & (x == x)));
+  }
+
+  // Like detail::rounds_through_float in TypeCast.h, for the jiterator's only
+  // narrower types (its Half and BFloat16 have no numeric_limits), plus
+  // complex<Half>, whose conversion from double is handled here rather than by
+  // a separate complex branch.
+  template <typename T>
+  constexpr bool rounds_through_float = std::is_same<T, at::Half>::value ||
+      std::is_same<T, at::BFloat16>::value ||
+      std::is_same<T, std::complex<at::Half>>::value;
+
   template <typename dest_t, typename src_t>
   struct static_cast_with_inter_type {
     static inline dest_t apply(
         src_t src) {
       constexpr bool real = needs_real<dest_t, src_t>::value;
-      return static_cast<dest_t>(maybe_real<real, src_t>::apply(src));
+      auto r = maybe_real<real, src_t>::apply(src);
+      if constexpr (std::is_same<decltype(r), double>::value && rounds_through_float<dest_t>) {
+        return static_cast<dest_t>(round_to_odd_float(r));
+      } else {
+        return static_cast<dest_t>(r);
+      }
     }
   };
 
@@ -482,7 +505,8 @@ const std::string dynamic_cast_support_literal = R"ESCAPE(
       std::complex<at::Half>,
       std::complex<double>> {
     static inline std::complex<at::Half> apply(std::complex<double> src) {
-      return static_cast<std::complex<at::Half>>(static_cast<std::complex<float>>(src));
+      return static_cast<std::complex<at::Half>>(std::complex<float>(
+          round_to_odd_float(src.real()), round_to_odd_float(src.imag())));
     }
   };
 
@@ -824,49 +848,6 @@ const std::string jit_vectorized_code_template = R"ESCAPE(
   }
 )ESCAPE";
 
-static void replace_all(std::string& s, const std::string& to_replace, const std::string& replace_with) {
-  std::ostringstream oss;
-  std::size_t pos = 0;
-  std::size_t prev_pos = pos;
-
-  while (true) {
-    prev_pos = pos;
-    pos = s.find(to_replace, pos);
-    if (pos == std::string::npos)
-      break;
-    oss << s.substr(prev_pos, pos - prev_pos);
-    oss << replace_with;
-    pos += to_replace.size();
-  }
-
-  oss << s.substr(prev_pos);
-  s = oss.str();
-}
-
-// hipify replaces certain device math functions, e.g., std::max -> ::max
-// See torch/utils/hipify/cuda_to_hip_mappings.py.
-// Replace them back. Search for " ::<name>" to avoid duplicate replacements.
-static std::string unhipify_math_functions(const std::string &original) {
-  static std::vector<std::pair<std::string,std::string>> mappings = {
-    {" std::max", " ::max"},
-    {" std::min", " ::min"},
-    {" std::ceil", " ::ceil"},
-    {" std::floor", " ::floor"},
-    {" std::exp", " ::exp"},
-    {" std::log", " ::log"},
-    {" std::pow", " ::pow"},
-    {" std::fabs", " ::fabs"},
-    {" std::fmod", " ::fmod"},
-    {" std::remainder", " ::remainder"},
-    {" std::frexp", " ::frexp"}
-  };
-  std::string ret = original;
-  for (const auto& mapping : mappings) {
-    replace_all(ret, mapping.second, mapping.first);
-  }
-  return ret;
-}
-
 // The following is copied from fused_kernel.cpp
 // TODO: refactor codegenOutputQuery into its own file
 //   that can be included by both files
@@ -981,7 +962,6 @@ int calc_thread_work_size(
     } else {
         return 4;
     }
-    return io_size;
 #else
     auto io_size = at::cuda::jit::calc_io_size(nInputs, nOutputs, inputs_type, result_type);
     TORCH_INTERNAL_ASSERT(io_size > 0);
@@ -990,7 +970,6 @@ int calc_thread_work_size(
     } else {
         return 8;
     }
-    return io_size;
 #endif
 }
 
@@ -1077,14 +1056,14 @@ std::string generate_code(
     declare_load_arrays << f_inputs_type << " arg" << std::to_string(i)
                         << '[' << std::to_string(thread_work_size) << "];\n";
   }
-  env.s("declare_load_arrays", declare_load_arrays.str());
+  env.s("declare_load_arrays", std::move(declare_load_arrays).str());
 
   std::stringstream declare_store_arrays;
   for (int i = 0; i < nOutputs; i++) {
     declare_store_arrays << result_type << " out" << std::to_string(i)
                         << '[' << std::to_string(thread_work_size) << "];\n";
   }
-  env.s("declare_store_arrays", declare_store_arrays.str());
+  env.s("declare_store_arrays", std::move(declare_store_arrays).str());
 
   std::stringstream functor_args;
   if (scalar_pos == BinaryFuncVariant::NoScalar) {
@@ -1099,7 +1078,7 @@ std::string generate_code(
     TORCH_INTERNAL_ASSERT_DEBUG_ONLY(nInputs == 1);
     functor_args << "arg0[j], scalar_val";
   }
-  env.s("args", functor_args.str());
+  env.s("args", std::move(functor_args).str());
 
   std::string call_functor_template;
   if (return_by_ref) {  // return one or more outputs by reference
@@ -1116,7 +1095,7 @@ std::string generate_code(
       }
       functor_outs << "out" << std::to_string(nOutputs - 1) << "[j]";
     }
-    env.s("functor_outs", functor_outs.str());
+    env.s("functor_outs", std::move(functor_outs).str());
 
     if (need_temp_out) {
       call_functor_template += "${compute_type} ${functor_outs};\n";
@@ -1158,11 +1137,6 @@ std::string generate_code(
     env.s("traits_string", get_traits_string_but_hiprtc_safe());
     env.s("complex_body_string", get_complex_body_string());
     env.s("complex_math_string", get_complex_math_string());
-#ifdef USE_ROCM
-    // unhipify math functions, but only if std::complex is used.
-    func = unhipify_math_functions(func);
-    env.s("functor", func);
-#endif
   } else if (dynamic_casting) {
     env.s("traits_string", get_traits_string_but_hiprtc_safe());
     env.s("complex_body_string", get_complex_body_string());
@@ -1209,7 +1183,7 @@ std::string generate_code(
                   << "], input_offsets[" << i_string << "], " << i_string
                   << ");\n";
     }
-    env.s("load_inputs", load_inputs.str());
+    env.s("load_inputs", std::move(load_inputs).str());
 
     std::stringstream store_outputs;
     for (int i = 0; i < nOutputs; i++) {
@@ -1219,7 +1193,7 @@ std::string generate_code(
                     << "], output_offsets[" << i_string << "], " << i_string
                     << ");\n";
     }
-    env.s("store_outputs", store_outputs.str());
+    env.s("store_outputs", std::move(store_outputs).str());
 
     static auto cuda_template = at::jit::CodeTemplate(
       jit_preamble + jit_common_types + offset_calc_template + jit_code_template + jit_epilogue);
@@ -1238,7 +1212,7 @@ std::string generate_code(
         " = reinterpret_cast<const scalar_t*>(data[" << i_string << '+' << nOutputs << "])" <<
         " + block_work_size * idx;\n";
   }
-  env.s("vector_inputs", vector_inputs.str());
+  env.s("vector_inputs", std::move(vector_inputs).str());
 
   std::stringstream vector_outputs;
   for (const auto i : c10::irange(nOutputs)){
@@ -1247,7 +1221,7 @@ std::string generate_code(
     " = reinterpret_cast<vec_t_output*>(data[" << i_string << "])" <<
     " + block_work_size / vec_size * idx;\n";
   }
-  env.s("vector_outputs", vector_outputs.str());
+  env.s("vector_outputs", std::move(vector_outputs).str());
 
   std::stringstream load_vectorized_inputs;
   for (const auto i : c10::irange(nInputs)) {
@@ -1259,7 +1233,7 @@ std::string generate_code(
     load_vectorized_inputs << "  arg" << i_string << "[vec_size * i + j] = vec" << i_string << ".val[j];\n";
     load_vectorized_inputs << "}\n";
   }
-  env.s("load_vectorized_inputs", load_vectorized_inputs.str());
+  env.s("load_vectorized_inputs", std::move(load_vectorized_inputs).str());
 
   std::stringstream store_vectorized_outputs;
   for (const auto i : c10::irange(nOutputs)) {
@@ -1270,7 +1244,7 @@ std::string generate_code(
     store_vectorized_outputs << "}\n";
     store_vectorized_outputs << "to_"<< i_string << "[thread_idx] = v;\n";
   }
-  env.s("store_vectorized_outputs", store_vectorized_outputs.str());
+  env.s("store_vectorized_outputs", std::move(store_vectorized_outputs).str());
 
   std::stringstream load_unrolled_inputs;
   for (const auto i: c10::irange(nInputs)){
@@ -1278,7 +1252,7 @@ std::string generate_code(
     load_unrolled_inputs << "arg" << i_string << "[j] = load<" << f_inputs_type
       << ">(data[" << std::to_string(i + nOutputs) << "], linear_idx);\n";
   }
-  env.s("load_unrolled_inputs", load_unrolled_inputs.str());
+  env.s("load_unrolled_inputs", std::move(load_unrolled_inputs).str());
 
   std::stringstream store_unrolled_outputs;
   for (const auto i : c10::irange(nOutputs)) {
@@ -1286,7 +1260,7 @@ std::string generate_code(
     store_unrolled_outputs << "store<" << result_type << ">(out" << i_string
       << "[j], data[" << i_string << "], linear_idx);\n";
   }
-  env.s("store_unrolled_outputs", store_unrolled_outputs.str());
+  env.s("store_unrolled_outputs", std::move(store_unrolled_outputs).str());
 
   static auto cuda_template = at::jit::CodeTemplate(
     jit_preamble + jit_common_types + jit_vectorized_code_template + jit_epilogue);
@@ -1431,10 +1405,6 @@ std::string generate_reduction_code(
         env.s("complex_body_string", get_complex_body_string());
         env.s("complex_math_string", get_complex_math_string());
         env.s("complex", std::to_string(1));
-#ifdef USE_ROCM
-        // unhipify math functions, but only if std::complex is used.
-        func = unhipify_math_functions(func);
-#endif
       } else {
         env.s("traits_string", "");
         env.s("complex_body_string", "");
@@ -1572,7 +1542,7 @@ NvrtcFunction jit_pwise_function(
     ss << (compile_to_sass ? "_sass" : "_ptx");
     ss << '_' << code.length();
     ss << '_' << hash_code;
-    file_path = ss.str();
+    file_path = std::move(ss).str();
 
     std::ifstream read_stream{file_path, std::ios::in | std::ifstream::binary};
     if (read_stream.fail()) {
@@ -1583,11 +1553,24 @@ NvrtcFunction jit_pwise_function(
     } else {
       // TODO: try passing the "mapped" file directly to cuModuleLoadCall instead of using an intermediate buffer
       std::vector<char> buffer(std::istreambuf_iterator<char>(read_stream), {});
-      AT_CUDA_DRIVER_CHECK(nvrtc.cuModuleLoadData(&(compiled_kernel_.module), buffer.data()));
-      AT_CUDA_DRIVER_CHECK(
-        nvrtc.cuModuleGetFunction(&(compiled_kernel_.function), compiled_kernel_.module, name.c_str()));
       read_stream.close();
-      return compiled_kernel_;
+      try {
+        AT_CUDA_DRIVER_CHECK(nvrtc.cuModuleLoadData(&(compiled_kernel_.module), buffer.data()));
+        AT_CUDA_DRIVER_CHECK(
+          nvrtc.cuModuleGetFunction(&(compiled_kernel_.function), compiled_kernel_.module, name.c_str()));
+        return compiled_kernel_;
+      } catch (const c10::Error& e) {
+        if (compiled_kernel_.module != nullptr) {
+          (void)nvrtc.cuModuleUnload(compiled_kernel_.module);
+        }
+        std::remove(file_path.c_str());
+        TORCH_WARN_ONCE(
+            "Ignoring invalid CUDA kernel cache file and recompiling.",
+            " File path was ", file_path, ".",
+            " Error was ", e.what_without_backtrace(), ".",
+            " This warning will only appear once per process.");
+        compiled_kernel_ = NvrtcFunction();
+      }
     }
   }
 
@@ -1597,9 +1580,11 @@ NvrtcFunction jit_pwise_function(
   nvrtcProgram program;
   AT_CUDA_NVRTC_CHECK(nvrtc.nvrtcCreateProgram(
       &program, code.c_str(), nullptr, 0, nullptr, nullptr));
+  auto program_guard =
+      c10::make_scope_exit([&] { nvrtc.nvrtcDestroyProgram(&program); });
 
 #ifdef USE_ROCM
-  std::vector<const char*> args = {"--std=c++17"};
+  std::vector<const char*> args = {"--std=c++20"};
 #else
   // Constructs nvrtc build arguments
   // CUDA 11.1 allows going directly to SASS (sm_) instead of PTX (compute_)
@@ -1613,7 +1598,7 @@ NvrtcFunction jit_pwise_function(
       (compile_to_sass ? "sm_" : "compute_") + std::to_string(cuda_major) +
       std::to_string(cuda_minor);
   std::vector<const char*> args = {
-      "--std=c++17", compute.c_str(), "-default-device"};
+      "--std=c++20", compute.c_str(), "-default-device"};
 #endif
 
   #ifndef NDEBUG
@@ -1660,7 +1645,7 @@ NvrtcFunction jit_pwise_function(
 
   AT_CUDA_DRIVER_CHECK(
       nvrtc.cuModuleGetFunction(&(compiled_kernel_.function), compiled_kernel_.module, name.c_str()));
-  // TODO: use guards to avoid leaking
+  program_guard.release();
   AT_CUDA_NVRTC_CHECK(nvrtc.nvrtcDestroyProgram(&program));
 
   if (cache_dir.has_value()) {
@@ -1676,7 +1661,7 @@ NvrtcFunction jit_pwise_function(
     const auto pid = getpid();
     std::stringstream tmp_file_path_ss;
     tmp_file_path_ss << file_path << "_tmp_" << pid;
-    const std::string tmp_file_path = tmp_file_path_ss.str();
+    const std::string tmp_file_path = std::move(tmp_file_path_ss).str();
     std::ofstream cubin(tmp_file_path, std::ios::out | std::ofstream::binary);
     if (cubin.fail()) {
       TORCH_WARN_ONCE("Failed to write temporarily kernel cache file!",
@@ -1684,12 +1669,17 @@ NvrtcFunction jit_pwise_function(
                       " This warning will only appear once per process.");
     } else {
       std::copy(ptx.begin(), ptx.end(), std::ostreambuf_iterator<char>(cubin));
-      if (std::rename(tmp_file_path.c_str(), file_path.c_str()) != 0) {
-        // Removes tmp file if the rename failed
+      cubin.close();
+      if (cubin.fail()) {
+        TORCH_WARN_ONCE("Failed to write kernel cache file!",
+                        " File path was ", tmp_file_path, ".",
+                        " This warning will only appear once per process.");
+        std::remove(tmp_file_path.c_str());
+      } else if (std::rename(tmp_file_path.c_str(), file_path.c_str()) != 0) {
+        // Remove the temporary file if it could not be renamed into place.
         std::remove(tmp_file_path.c_str());
       }
     }
-    cubin.close();
   }
 
   return compiled_kernel_;

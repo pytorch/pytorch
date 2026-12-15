@@ -1,6 +1,7 @@
 #pragma once
 
 #include <c10/metal/utils.h>
+#include <metal_array>
 #include <metal_compute>
 
 namespace c10 {
@@ -22,12 +23,20 @@ struct simd_type<bfloat> {
 } // namespace detail
 
 template <typename T>
-inline ::metal::enable_if_t<!::metal::is_same_v<T, long>, T> simd_sum(T val) {
+inline ::metal::
+    enable_if_t<!::metal::is_same_v<T, long> && !c10::metal::is_complex_v<T>, T>
+    simd_sum(T val) {
   return T(::metal::simd_sum(detail::simd_type_t<T>(val)));
 }
 
+inline float2 simd_sum(float2 val) {
+  return float2(::metal::simd_sum(val.x), ::metal::simd_sum(val.y));
+}
+
 template <typename T>
-inline ::metal::enable_if_t<!::metal::is_same_v<T, long>, T> simd_prod(T val) {
+inline ::metal::
+    enable_if_t<!::metal::is_same_v<T, long> && !c10::metal::is_complex_v<T>, T>
+    simd_prod(T val) {
   return T(::metal::simd_product(detail::simd_type_t<T>(val)));
 }
 
@@ -87,48 +96,68 @@ inline T simd_min(T val) {
 
 // Metal does not support SIMD reductions over 64-bit types, but it could be
 // implement using simd_shuffle_down, that yields result in log2(simdgroup_size)
-// iterations Use fill variant, as shuffle down returns garbage if inactive
-// thread is referenced (on M1/M2, works fine on M4) and broadcast result to all
-// threads in the end. Implementation heavily borrows from
+// iterations and broadcast result to all threads in the end.
+// Shuffling from an inactive lane returns garbage (0 on Apple Silicon), which
+// happens when a threadgroup ends in a partial simdgroup, so only values of
+// active lanes are combined. Active lanes are assumed to be contiguous from 0.
+// Implementation heavily borrows from
 // https://github.com/ml-explore/mlx/blob/86389bf9707f46101af45d90510e8e97c8a90b93/mlx/backend/metal/kernels/reduction/ops.h#L16
-template <typename T>
-inline ::metal::enable_if_t<::metal::is_same_v<T, long>, T> simd_sum(T val) {
+template <typename Op, typename T>
+inline T simd_shuffle_reduce(T val) {
+  const auto lane = ::metal::simd_prefix_exclusive_sum(1u);
+  const auto remaining = ::metal::simd_sum(1u) - lane;
   for (ushort i = simdgroup_size / 2; i > 0; i /= 2) {
-    val += as_type<T>(
-        ::metal::simd_shuffle_and_fill_down(as_type<int2>(val), int2(0), i));
+    const auto other =
+        as_type<T>(::metal::simd_shuffle_down(as_type<int2>(val), i));
+    if (i < remaining) {
+      val = Op::apply(val, other);
+    }
   }
   return simd_broadcast(val, 0);
+}
+
+namespace detail {
+struct shuffle_sum {
+  template <typename T>
+  static T apply(T a, T b) {
+    return a + b;
+  }
+};
+struct shuffle_prod {
+  template <typename T>
+  static T apply(T a, T b) {
+    return c10::metal::mul(a, b);
+  }
+};
+} // namespace detail
+
+template <typename T>
+inline ::metal::enable_if_t<::metal::is_same_v<T, long>, T> simd_sum(T val) {
+  return simd_shuffle_reduce<detail::shuffle_sum>(val);
 }
 
 template <typename T>
 inline ::metal::enable_if_t<::metal::is_same_v<T, long>, T> simd_prod(T val) {
-  for (ushort i = simdgroup_size / 2; i > 0; i /= 2) {
-    val *= as_type<T>(
-        ::metal::simd_shuffle_and_fill_down(as_type<int2>(val), int2(0), i));
-  }
-  return simd_broadcast(val, 0);
+  return simd_shuffle_reduce<detail::shuffle_prod>(val);
 }
 
+inline float2 simd_prod(float2 val) {
+  return simd_shuffle_reduce<detail::shuffle_prod>(val);
+}
+
+// Two 32-bit hardware reductions, which unlike shuffles skip inactive lanes
 template <typename T>
 inline ::metal::enable_if_t<::metal::is_same_v<T, long>, T> simd_max(T val) {
-  for (ushort i = simdgroup_size / 2; i > 0; i /= 2) {
-    val = ::metal::max(
-        val,
-        as_type<T>(::metal::simd_shuffle_and_fill_down(
-            as_type<int2>(val), int2(0), i)));
-  }
-  return simd_broadcast(val, 0);
+  const auto hi = ::metal::simd_max(int(val >> 32));
+  const auto lo = ::metal::simd_max(int(val >> 32) == hi ? uint(val) : 0u);
+  return long(hi) << 32 | lo;
 }
 
 template <typename T>
 inline ::metal::enable_if_t<::metal::is_same_v<T, long>, T> simd_min(T val) {
-  for (ushort i = simdgroup_size / 2; i > 0; i /= 2) {
-    val = ::metal::min(
-        val,
-        as_type<T>(::metal::simd_shuffle_and_fill_down(
-            as_type<int2>(val), int2(0), i)));
-  }
-  return simd_broadcast(val, 0);
+  const auto hi = ::metal::simd_min(int(val >> 32));
+  const auto lo = ::metal::simd_min(int(val >> 32) == hi ? uint(val) : ~0u);
+  return long(hi) << 32 | lo;
 }
 
 // argmin/argmax helpers using simd_ballot
@@ -206,6 +235,35 @@ opmath_t<T> threadgroup_sum(
 }
 
 template <typename T>
+::metal::array<opmath_t<T>, 2> threadgroup_sum2(
+    threadgroup opmath_t<T>* data_a,
+    threadgroup opmath_t<T>* data_b,
+    T val_a,
+    T val_b,
+    unsigned idx,
+    unsigned size) {
+  auto rc_a = simd_sum(static_cast<opmath_t<T>>(val_a));
+  auto rc_b = simd_sum(static_cast<opmath_t<T>>(val_b));
+  if (idx % simdgroup_size == 0) {
+    data_a[idx / simdgroup_size] = rc_a;
+    data_b[idx / simdgroup_size] = rc_b;
+  }
+  if (size > simdgroup_size) {
+    ::metal::threadgroup_barrier(::metal::mem_flags::mem_threadgroup);
+    if (idx < ((size + simdgroup_size - 1) / simdgroup_size)) {
+      auto rc1_a = simd_sum(data_a[idx]);
+      auto rc1_b = simd_sum(data_b[idx]);
+      if (idx == 0) {
+        data_a[0] = rc1_a;
+        data_b[0] = rc1_b;
+      }
+    }
+  }
+  ::metal::threadgroup_barrier(::metal::mem_flags::mem_threadgroup);
+  return ::metal::array<opmath_t<T>, 2>{data_a[0], data_b[0]};
+}
+
+template <typename T>
 opmath_t<T> threadgroup_prod(
     threadgroup opmath_t<T>* data,
     T val,
@@ -217,7 +275,7 @@ opmath_t<T> threadgroup_prod(
   }
   if (size > simdgroup_size) {
     ::metal::threadgroup_barrier(::metal::mem_flags::mem_threadgroup);
-    if (idx < ((size + simdgroup_size - 1) / simdgroup_size)) {
+    if (idx < ceil_div(size, simdgroup_size)) {
       auto rc1 = simd_prod(data[idx]);
       if (idx == 0) {
         data[0] = rc1;
@@ -236,7 +294,7 @@ T threadgroup_max(threadgroup T* data, T val, unsigned idx, unsigned size) {
   }
   if (size > simdgroup_size) {
     ::metal::threadgroup_barrier(::metal::mem_flags::mem_threadgroup);
-    if (idx < ((size + simdgroup_size - 1) / simdgroup_size)) {
+    if (idx < ceil_div(size, simdgroup_size)) {
       auto rc1 = simd_max(data[idx]);
       if (idx == 0) {
         data[0] = rc1;
@@ -255,7 +313,7 @@ T threadgroup_min(threadgroup T* data, T val, unsigned idx, unsigned size) {
   }
   if (size > simdgroup_size) {
     ::metal::threadgroup_barrier(::metal::mem_flags::mem_threadgroup);
-    if (idx < ((size + simdgroup_size - 1) / simdgroup_size)) {
+    if (idx < ceil_div(size, simdgroup_size)) {
       auto rc1 = simd_min(data[idx]);
       if (idx == 0) {
         data[0] = rc1;
@@ -264,19 +322,6 @@ T threadgroup_min(threadgroup T* data, T val, unsigned idx, unsigned size) {
   }
   ::metal::threadgroup_barrier(::metal::mem_flags::mem_threadgroup);
   return data[0];
-}
-
-template <typename T>
-float3 threadgroup_welford_reduce(threadgroup T* data, unsigned size) {
-  ::metal::threadgroup_barrier(::metal::mem_flags::mem_threadgroup);
-  float m = data[0];
-  float m2 = 0;
-  for (unsigned idx = 1; idx < size; ++idx) {
-    float delta = data[idx] - m;
-    m += delta / (idx + 1);
-    m2 += delta * (data[idx] - m);
-  }
-  return float3(m, m2, size);
 }
 
 // Each vec3type is tuple of mean, m2 and weight
@@ -292,13 +337,22 @@ float3 welford_combine(T a, T b) {
 }
 
 template <typename T>
-float3 threadgroup_welford_combine(threadgroup T* data, unsigned size) {
-  ::metal::threadgroup_barrier(::metal::mem_flags::mem_threadgroup);
-  float3 rc = data[0];
-  for (unsigned idx = 1; idx < size; ++idx) {
-    rc = welford_combine(rc, data[idx]);
+float3 threadgroup_welford_combine(
+    threadgroup T* data,
+    unsigned idx,
+    unsigned size) {
+  unsigned stride = 1;
+  while (stride < size) {
+    stride <<= 1;
   }
-  return rc;
+  for (stride >>= 1; stride > 0; stride >>= 1) {
+    ::metal::threadgroup_barrier(::metal::mem_flags::mem_threadgroup);
+    if (idx < stride && idx + stride < size) {
+      data[idx] = welford_combine(data[idx], data[idx + stride]);
+    }
+  }
+  ::metal::threadgroup_barrier(::metal::mem_flags::mem_threadgroup);
+  return data[0];
 }
 
 template <typename ARG_T, typename IDX_T>
@@ -353,6 +407,137 @@ IDX_T threadgroup_argmin(
   }
   ::metal::threadgroup_barrier(::metal::mem_flags::mem_threadgroup);
   return idx_data[0];
+}
+
+// Reduction op functors bundling identity, replace predicate, and the value
+// reduction helpers (combine / simd_reduce / threadgroup_reduce) used by both
+// value and arg reductions. NaN handling: for floats, isnan-propagating
+// max/min and a strict "replace" predicate that lets NaN beat any finite
+// value and lets any finite value beat -INF/+INF identity.
+//
+// Float identity is +/-INFINITY (not numeric_limits::lowest/max, i.e.
+// -/+FLT_MAX): max(-INF, x) = x for any finite x including -FLT_MAX, but
+// max(-FLT_MAX, -INFINITY) would incorrectly return -FLT_MAX.
+//
+// The isnan() calls below route through static_cast<float>() so the float
+// branch type-checks even when T is integral (Metal 3 lowers `if IF_CONSTEXPR`
+// to a runtime `if` and parses both arms). Both branches' bodies still get
+// dropped on Metal 4 where IF_CONSTEXPR is real `if constexpr`.
+template <typename T>
+struct MaxOp {
+  static inline constexpr T identity() {
+    if IF_CONSTEXPR (::metal::is_floating_point_v<T>) {
+      return T(-INFINITY);
+    } else {
+      return ::metal::numeric_limits<T>::lowest();
+    }
+  }
+
+  // Strict "should-replace" predicate: returns true iff cand strictly beats
+  // cur. NaN-propagating: NaN cand beats finite cur; finite cand never beats
+  // NaN cur.
+  static inline bool replace(T cand, T cur) {
+    if IF_CONSTEXPR (::metal::is_floating_point_v<T>) {
+      if (::metal::isnan(static_cast<float>(cur))) {
+        return false;
+      }
+      return ::metal::isnan(static_cast<float>(cand)) || cand > cur;
+    }
+    return cand > cur;
+  }
+
+  static inline T combine(T a, T b) {
+    return c10::metal::max(a, b);
+  }
+  static inline T simd_reduce(T val) {
+    return c10::metal::simd_max(val);
+  }
+  static inline T threadgroup_reduce(
+      threadgroup T* shared,
+      T val,
+      uint tid,
+      uint tptg) {
+    return c10::metal::threadgroup_max(shared, val, tid, tptg);
+  }
+};
+
+template <typename T>
+struct MinOp {
+  static inline constexpr T identity() {
+    if IF_CONSTEXPR (::metal::is_floating_point_v<T>) {
+      return T(INFINITY);
+    } else {
+      return ::metal::numeric_limits<T>::max();
+    }
+  }
+
+  static inline bool replace(T cand, T cur) {
+    if IF_CONSTEXPR (::metal::is_floating_point_v<T>) {
+      if (::metal::isnan(static_cast<float>(cur))) {
+        return false;
+      }
+      return ::metal::isnan(static_cast<float>(cand)) || cand < cur;
+    }
+    return cand < cur;
+  }
+
+  static inline T combine(T a, T b) {
+    return c10::metal::min(a, b);
+  }
+  static inline T simd_reduce(T val) {
+    return c10::metal::simd_min(val);
+  }
+  static inline T threadgroup_reduce(
+      threadgroup T* shared,
+      T val,
+      uint tid,
+      uint tptg) {
+    return c10::metal::threadgroup_min(shared, val, tid, tptg);
+  }
+};
+
+// Per-thread part of a flat reduction of n elements by tptg threads. Each step
+// consumes 4 adjacent elements and NCHAINS independent accumulators hide the
+// latency of combine. load(i) returns element i already in the accumulator
+// type, so callers can fuse elementwise math into the reduction.
+template <uint NCHAINS, typename T, typename Load, typename Combine>
+inline T thread_reduce_flat(
+    Load load,
+    Combine combine,
+    T init,
+    uint n,
+    uint tid,
+    uint tptg) {
+  ::metal::array<T, NCHAINS> acc;
+  for (uint j = 0; j < NCHAINS; j++) {
+    acc[j] = init;
+  }
+  const uint n_quads = n / 4;
+  const uint stride = tptg * NCHAINS;
+  uint i = tid;
+  for (; i + (NCHAINS - 1) * tptg < n_quads; i += stride) {
+    for (uint j = 0; j < NCHAINS; j++) {
+      const uint base = (i + j * tptg) * 4;
+#pragma unroll
+      for (uint k = 0; k < 4; k++) {
+        acc[j] = combine(acc[j], load(base + k));
+      }
+    }
+  }
+  for (; i < n_quads; i += tptg) {
+#pragma unroll
+    for (uint k = 0; k < 4; k++) {
+      acc[0] = combine(acc[0], load(i * 4 + k));
+    }
+  }
+  for (uint k = n_quads * 4 + tid; k < n; k += tptg) {
+    acc[0] = combine(acc[0], load(k));
+  }
+  T val = acc[0];
+  for (uint j = 1; j < NCHAINS; j++) {
+    val = combine(val, acc[j]);
+  }
+  return val;
 }
 
 } // namespace metal

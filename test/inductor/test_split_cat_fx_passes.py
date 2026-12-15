@@ -5,9 +5,16 @@ import torch
 from torch._dynamo.utils import counters
 from torch._inductor.fx_passes.misc_patterns import numpy_compat_normalization
 from torch._inductor.test_case import run_tests, TestCase
-from torch.testing._internal.common_utils import IS_LINUX
-from torch.testing._internal.inductor_utils import GPU_TYPE, HAS_GPU
-from torch.testing._internal.triton_utils import requires_gpu
+from torch.testing._internal.common_device_type import (
+    instantiate_device_type_tests,
+    skipIf,
+)
+from torch.testing._internal.common_utils import (
+    HardwareClassification,
+    IS_LINUX,
+    IS_WINDOWS,
+)
+from torch.testing._internal.inductor_utils import HAS_TRITON
 
 
 def patch(f):
@@ -27,6 +34,8 @@ def patch(f):
 
 
 class TestSplitCatFxPasses(TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
     @torch._inductor.config.patch(
         pre_grad_fusion_options={
             "normalization_pass": {},
@@ -111,7 +120,7 @@ class TestSplitCatFxPasses(TestCase):
             self.assertEqual(
                 counters["inductor"]["normalization_pass"],
                 expected_split_norm_count,
-                msg=f"for {fn}",
+                msg=lambda msg: f"{msg}\nfor {fn}",
             )
             counters.clear()
 
@@ -122,14 +131,26 @@ class TestSplitCatFxPasses(TestCase):
         post_grad_fusion_options={},
     )
     def test_cat_normalization(self):
-        def caoncat_only(x):
+        def concat_only(x):
             return torch.concat(list(torch.split(x, 2, 1)), dim=1)
+
+        def concatenate_only(x):
+            return torch.concatenate(list(torch.split(x, 2, 1)), dim=1)
+
+        def concatenate_neg_dim(x):
+            return torch.concatenate(list(torch.split(x, 2, 1)), dim=-1)
+
+        def concatenate_axis(x):
+            return torch.concatenate(list(torch.split(x, 2, 1)), axis=1)
 
         args = [
             torch.randn(2, 32),
         ]
         for fn, dynamic, expected_cat_norm_count in [
-            (caoncat_only, False, 2),
+            (concat_only, False, 2),
+            (concatenate_only, False, 2),
+            (concatenate_neg_dim, False, 2),
+            (concatenate_axis, False, 2),
         ]:
             expected = fn(*args)
             actual = torch.compile(fn, dynamic=dynamic)(*args)
@@ -138,7 +159,7 @@ class TestSplitCatFxPasses(TestCase):
             self.assertEqual(
                 counters["inductor"]["normalization_pass"],
                 expected_cat_norm_count,
-                msg=f"for {fn}",
+                msg=lambda msg: f"{msg}\nfor {fn}",
             )
             counters.clear()
 
@@ -179,15 +200,16 @@ class TestSplitCatFxPasses(TestCase):
             return [torch.relu(s) for s in final_items]
 
         def unequal_multi_split_neg_index(x):
-            fs = torch.split(x, [10, 10, 12], dim=1)
+            fs = torch.split(x, [8, 8, 16], dim=1)
             item0 = fs[-3]
             item1 = fs[-2]
             item2 = fs[-1]
 
+            # Use different splits from `unequal_multi_split` to avoid cache hit.
             final_items = []
-            final_items.extend(item0.split([4, 6], 1))
-            final_items.extend(item1.split([6, 4], 1))
-            final_items.extend(item2.split([4, 4, 4], 1))
+            final_items.extend(item0.split([3, 5], 1))
+            final_items.extend(item1.split([5, 3], 1))
+            final_items.extend(item2.split([8, 4, 4], 1))
 
             return [torch.relu(s) for s in final_items]
 
@@ -241,22 +263,33 @@ class TestSplitCatFxPasses(TestCase):
             item1_2 = fs[-2]  # negative index
             item2 = fs[2]
 
+            # Use different splits from `duplicate_getitems` to avoid cache hit.
             final_items = []
-            final_items.extend(item0.split([4, 6], 1))
-            final_items.extend(item1_1.split([6, 4], 1))
+            final_items.extend(item0.split([3, 7], 1))
+            final_items.extend(item1_1.split([7, 3], 1))
             final_items.extend(item1_2)
             final_items.append(torch.sin(item2))
 
             return [torch.relu(s) for s in final_items]
 
         def split_getitem_gap(x):
+            # Clashes with `split_partial_getitem_cat`
             fs = torch.split(x, [4, 4, 24], dim=1)
             item0 = fs[0]
             item2 = fs[2]
 
-            final_items = [
-                item0,
-            ]
+            final_items = [item0]
+            final_items.extend(item2.split((4, 4, 4, 4, 4, 4), 1))
+
+            return torch.cat(final_items, dim=1)
+
+        def split_partial_getitem_cat(x):
+            # Use different splits from `split_getitem_gap` to avoid cache hit.
+            fs = torch.split(x, [2, 6, 24], dim=1)
+            item0 = fs[0]
+            item2 = fs[2]
+
+            final_items = [item0]
             final_items.extend(item2.split((4, 4, 4, 4, 4, 4), 1))
 
             return torch.cat(final_items, dim=1)
@@ -270,18 +303,6 @@ class TestSplitCatFxPasses(TestCase):
 
             final_items = [item0, item2, item1]
             final_items.extend(item3.split((4, 4, 4, 4, 4), 1))
-
-            return torch.cat(final_items, dim=1)
-
-        def split_partial_getitem_cat(x):
-            fs = torch.split(x, [4, 4, 24], dim=1)
-            item0 = fs[0]
-            item2 = fs[2]
-
-            final_items = [
-                item0,
-            ]
-            final_items.extend(item2.split((4, 4, 4, 4, 4, 4), 1))
 
             return torch.cat(final_items, dim=1)
 
@@ -315,9 +336,9 @@ class TestSplitCatFxPasses(TestCase):
             (duplicate_getitems, 1),
             (duplicate_getitems_neg_index, 1),
             (split_getitem_gap, 1),
+            (split_partial_getitem_cat, 1),
             (split_getitem_out_of_order, 1),
             (next_split_getitem_partial_used, 1),
-            (split_partial_getitem_cat, 1),
         ]:
             expected = fn(*args)
             actual = torch.compile(fn)(*args)
@@ -806,7 +827,7 @@ class TestSplitCatFxPasses(TestCase):
         def unbind_stack(x):
             return torch.stack(torch.unbind(x, 1), 1)
 
-        def unbind_cat(x):  # noqa: F841
+        def unbind_cat(x):
             return torch.cat(torch.unbind(x, dim=-3), 1)
 
         def unbind_stack_argspec1(x):
@@ -934,32 +955,32 @@ class TestSplitCatFxPasses(TestCase):
             self.assertEqual(
                 counters["inductor"]["scmerge_split_added"],
                 expected_unbind_added,
-                msg=f"for {fn}",
+                msg=lambda msg: f"{msg}\nfor {fn}",
             )
             self.assertEqual(
                 counters["inductor"]["scmerge_split_removed"],
                 expected_unbind_removed,
-                msg=f"for {fn}",
+                msg=lambda msg: f"{msg}\nfor {fn}",
             )
             self.assertEqual(
                 counters["inductor"]["scmerge_cat_added"],
                 expected_cat_added,
-                msg=f"for {fn}",
+                msg=lambda msg: f"{msg}\nfor {fn}",
             )
             self.assertEqual(
                 counters["inductor"]["scmerge_cat_removed"],
                 expected_cat_removed,
-                msg=f"for {fn}",
+                msg=lambda msg: f"{msg}\nfor {fn}",
             )
             self.assertEqual(
                 counters["inductor"]["scmerge_split_sections_removed"],
                 expected_sections_removed,
-                msg=f"for {fn}",
+                msg=lambda msg: f"{msg}\nfor {fn}",
             )
             self.assertEqual(
                 counters["inductor"]["normalization_pass"],
                 expected_unbind_normalized,
-                msg=f"for {fn}",
+                msg=lambda msg: f"{msg}\nfor {fn}",
             )
             counters.clear()
 
@@ -1550,19 +1571,28 @@ class TestSplitCatFxPasses(TestCase):
             for k in n.kwargs:
                 self.assertTrue(k not in {"x", "x1", "x2", "a", "axis", "keepdims"})
 
+
+class TestSplitCatFxPassesDevice(TestCase):
+    hw_classification = HardwareClassification.ACCELERATOR
+
     @patch
-    @requires_gpu
-    def test_stack_normalization_axis_kwarg(self):
+    @skipIf(not HAS_TRITON, "requires triton", device_type=("cuda", "xpu"))
+    def test_stack_normalization_axis_kwarg(self, device):
         def fn(x, y):
             return torch.stack([x, y], axis=1)
 
-        x, y = (torch.rand((4, 4), device=GPU_TYPE) for _ in range(2))
+        x, y = (torch.rand((4, 4), device=device) for _ in range(2))
         expected = fn(x, y)
         actual = torch.compile(fn)(x, y)
 
         self.assertEqual(actual, expected)
 
 
+instantiate_device_type_tests(
+    TestSplitCatFxPassesDevice, globals(), except_for="cpu", allow_xpu=True
+)
+
+
 if __name__ == "__main__":
-    if IS_LINUX and HAS_GPU:
+    if IS_LINUX or IS_WINDOWS:
         run_tests()

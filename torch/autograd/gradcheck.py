@@ -4,7 +4,6 @@ import functools
 import warnings
 from collections.abc import Callable, Iterable
 from itertools import product
-from typing import Optional, Union
 from typing_extensions import deprecated
 
 import torch
@@ -83,7 +82,7 @@ def _allocate_jacobians_with_outputs(
 
 
 def _iter_tensors(
-    x: Union[torch.Tensor, Iterable[torch.Tensor]], only_requiring_grad: bool = False
+    x: torch.Tensor | Iterable[torch.Tensor], only_requiring_grad: bool = False
 ) -> Iterable[torch.Tensor]:
     if is_tensor_like(x):
         # mypy doesn't narrow type of `x` to torch.Tensor
@@ -438,7 +437,7 @@ def _combine_jacobian_cols(
 
 
 def _prepare_input(
-    input: torch.Tensor, maybe_perturbed_input: Optional[torch.Tensor], fast_mode=False
+    input: torch.Tensor, maybe_perturbed_input: torch.Tensor | None, fast_mode=False
 ) -> torch.Tensor:
     # Prepares the inputs to be passed into the function while including the new
     # modified input.
@@ -553,7 +552,7 @@ def _get_analytical_jacobian_forward_ad(
             if is_tensor_like(inp) and inp.requires_grad:
                 if inp.layout == torch._mkldnn:  # type: ignore[attr-defined]
                     raise ValueError(
-                        "MKLDNN inputs are not support for forward AD gradcheck."
+                        "MKLDNN inputs are not supported for forward AD gradcheck."
                     )
 
                 inp = fwAD.make_dual(inp.detach(), torch.zeros_like(inp))
@@ -696,7 +695,7 @@ def _get_numerical_vJu(
         all_Ju = _get_numerical_jvp_wrt_specific_input(
             fn, inp_idx, inputs, u, eps, is_forward_ad
         )
-        # Filter out the Ju for non floating point outputs
+        # Keep numerical JVPs aligned with outputs checked by the analytical path.
         filtered_Ju = []
         func_out = _as_tuple(func_out)
         if len(all_Ju) != len(func_out):
@@ -705,11 +704,11 @@ def _get_numerical_vJu(
                 f"but got {len(all_Ju)} and {len(func_out)}"
             )
         for Ju, output in zip(all_Ju, func_out):
-            if _is_float_or_complex_tensor(output):
-                filtered_Ju.append(Ju)
-            else:
+            if not _is_float_or_complex_tensor(output):
                 # TODO: handle the other Ju
-                pass
+                continue
+            if is_forward_ad or output.requires_grad:
+                filtered_Ju.append(Ju)
         if all_v is not None:
             jacobian_scalars: list[torch.Tensor] = []
             for v, Ju in zip(all_v, filtered_Ju):
@@ -899,7 +898,7 @@ def _get_analytical_jacobian(inputs, outputs, input_idx, output_idx):
 
 def _compute_analytical_jacobian_rows(
     vjp_fn, sample_output
-) -> list[list[Optional[torch.Tensor]]]:
+) -> list[list[torch.Tensor | None]]:
     # Computes Jacobian row-by-row by projecting `vjp_fn` = v^T J on standard basis
     # vectors: vjp_fn(e) = e^T J is a corresponding row of the Jacobian.
     # NB: this function does not assume vjp_fn(v) to return tensors with the same
@@ -910,7 +909,7 @@ def _compute_analytical_jacobian_rows(
     )
     flat_grad_out = grad_out_base.view(-1)
     # jacobians_rows[i][j] is the Jacobian jth row for the ith input
-    jacobians_rows: list[list[Optional[torch.Tensor]]] = []
+    jacobians_rows: list[list[torch.Tensor | None]] = []
     for j in range(flat_grad_out.numel()):
         flat_grad_out.zero_()
         flat_grad_out[j] = 1.0  # projection for jth row of Jacobian
@@ -926,9 +925,9 @@ def _compute_analytical_jacobian_rows(
 
 def _get_analytical_vjps_wrt_specific_output(
     vjp_fn, sample_output, v
-) -> list[list[Optional[torch.Tensor]]]:
+) -> list[list[torch.Tensor | None]]:
     grad_inputs = vjp_fn(v.reshape(sample_output.shape))
-    vjps: list[list[Optional[torch.Tensor]]] = [
+    vjps: list[list[torch.Tensor | None]] = [
         [vjp.clone() if isinstance(vjp, torch.Tensor) else None] for vjp in grad_inputs
     ]
     return vjps
@@ -971,7 +970,7 @@ def _check_inputs(tupled_inputs) -> bool:
     if not any_input_requiring_grad:
         raise ValueError(
             "gradcheck expects at least one input tensor to require gradient, "
-            "but none of the them have requires_grad=True."
+            "but none of them have requires_grad=True."
         )
     return True
 
@@ -1016,7 +1015,7 @@ def _check_no_differentiable_outputs_fast(
         for jvp in jvps:
             if jvp.numel() == 0:
                 continue
-            if (jvp - torch.zeros_like(jvp)).abs().max() > nondet_tol:
+            if jvp.abs().max() > nondet_tol:
                 raise GradcheckError(
                     "Numerical gradient for function expected to be zero"
                 )
@@ -1051,7 +1050,7 @@ FAILED_BATCHED_GRAD_MSG_FWD_AD = """
 gradcheck failed while testing batched gradient computation with forward-mode AD.
 This test is enabled automatically when both `check_batched_grad=True`
 and `check_forward_ad=True`, but can be disabled in the following ways
-dependong on how the test was invoked (via a test that calls gradcheck
+depending on how the test was invoked (via a test that calls gradcheck
 directly or via an autogenerated test).
 
 If you are adding a new operator, please file an issue and then use one of the
@@ -1265,7 +1264,7 @@ def _test_undefined_forward_mode(func, outputs, inputs):
             if is_tensor_like(inp) and inp.requires_grad:
                 if inp.layout == torch._mkldnn:  # type: ignore[attr-defined]
                     raise ValueError(
-                        "MKLDNN inputs are not support for forward AD gradcheck."
+                        "MKLDNN inputs are not supported for forward AD gradcheck."
                     )
 
                 inp = fwAD.make_dual(inp.detach(), torch.zeros_like(inp))
@@ -1797,20 +1796,36 @@ def _run_slow_mode_and_get_error(
     func, tupled_inputs, outputs, input_idx, output_idx, rtol, atol, eps, is_forward_ad
 ):
     # Compute jacobians in slow mode for better error message
-    slow_numerical = _get_numerical_jacobian(
-        func, tupled_inputs, outputs, eps=eps, is_forward_ad=is_forward_ad
-    )[input_idx][output_idx]
     if is_forward_ad:
+        inp_tensors_idx, _ = _get_inp_tensors(tupled_inputs)
+        input_idx_in_tuple = inp_tensors_idx[input_idx]
 
         def new_fn(inp):
             new_inputs = list(tupled_inputs)
-            new_inputs[input_idx] = inp
-            return _as_tuple(func(*new_inputs))[output_idx]
+            new_inputs[input_idx_in_tuple] = inp
+            forward_outputs = tuple(
+                output
+                for output in _as_tuple(func(*new_inputs))
+                if _is_float_or_complex_tensor(output)
+            )
+            return forward_outputs[output_idx]
 
+        input_to_check = tupled_inputs[input_idx_in_tuple]
+        output_to_check = new_fn(input_to_check)
+        slow_numerical = _get_numerical_jacobian(
+            new_fn,
+            (input_to_check,),
+            (output_to_check,),
+            eps=eps,
+            is_forward_ad=True,
+        )[0][0]
         slow_analytical = _get_analytical_jacobian_forward_ad(
-            new_fn, (tupled_inputs[input_idx],), (outputs[output_idx],)
+            new_fn, (input_to_check,), (output_to_check,)
         )[0][0]
     else:
+        slow_numerical = _get_numerical_jacobian(
+            func, tupled_inputs, outputs, eps=eps, is_forward_ad=False
+        )[input_idx][output_idx]
         slow_analytical = _get_analytical_jacobian(
             tupled_inputs, outputs, input_idx, output_idx
         )
@@ -1951,7 +1966,6 @@ def _fast_gradcheck(
         eps,
         is_forward_ad=use_forward_ad,
     )
-    # TODO: replicate https://github.com/pytorch/pytorch/pull/77743 for fast gradcheck as well
     if use_forward_ad:
         if all_v is not None:
             raise AssertionError("Expected all_v to be None.")
@@ -1998,7 +2012,7 @@ def _fast_gradcheck(
 # the '...' first argument of Callable can be replaced with VarArg(Tensor).
 # For now, we permit any input.
 def gradcheck(
-    func: Callable[..., Union[_TensorOrTensors]],  # See Note [VarArg of Tensors]
+    func: Callable[..., _TensorOrTensors],  # See Note [VarArg of Tensors]
     inputs: _TensorOrTensors,
     *,
     eps: float = 1e-6,
@@ -2013,8 +2027,8 @@ def gradcheck(
     check_forward_ad: bool = False,
     check_backward_ad: bool = True,
     fast_mode: bool = False,
-    masked: Optional[bool] = None,
-) -> bool:  # noqa: D400,D205
+    masked: bool | None = None,
+) -> bool:
     r"""Check gradients computed via small finite differences against analytical
     gradients wrt tensors in :attr:`inputs` that are of floating point or complex type
     and with ``requires_grad=True``.
@@ -2168,7 +2182,7 @@ def _gradcheck_helper(
 def gradgradcheck(
     func: Callable[..., _TensorOrTensors],  # See Note [VarArg of Tensors]
     inputs: _TensorOrTensors,
-    grad_outputs: Optional[_TensorOrOptionalTensors] = None,
+    grad_outputs: _TensorOrOptionalTensors | None = None,
     *,
     eps: float = 1e-6,
     atol: float = 1e-5,
@@ -2183,7 +2197,7 @@ def gradgradcheck(
     check_rev_over_rev: bool = True,
     fast_mode: bool = False,
     masked: bool = False,
-) -> bool:  # noqa: D400,D205
+) -> bool:
     r"""Check gradients of gradients computed via small finite differences
     against analytical gradients wrt tensors in :attr:`inputs` and
     :attr:`grad_outputs` that are of floating point or complex type and with

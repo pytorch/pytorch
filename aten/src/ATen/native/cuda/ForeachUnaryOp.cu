@@ -1,9 +1,13 @@
 #define TORCH_ASSERT_ONLY_METHOD_OPERATORS
 #include <ATen/Dispatch.h>
+#include <ATen/NumericUtils.h>
 #include <ATen/native/ForeachUtils.h>
 #include <c10/cuda/CUDAMathCompat.h>
 #include <c10/util/TypeSafeSignMath.h>
 #include <ATen/native/cuda/ForeachFunctors.cuh>
+
+#include <cmath>
+#include <limits>
 
 #ifndef AT_PER_OPERATOR_HEADERS
 #include <ATen/NativeFunctions.h>
@@ -13,6 +17,8 @@
 #include <ATen/ops/_foreach_asin_native.h>
 #include <ATen/ops/_foreach_atan_native.h>
 #include <ATen/ops/_foreach_ceil_native.h>
+#include <ATen/ops/_foreach_clamp_native.h>
+#include <ATen/ops/_foreach_clone_native.h>
 #include <ATen/ops/_foreach_cos_native.h>
 #include <ATen/ops/_foreach_cosh_native.h>
 #include <ATen/ops/_foreach_erf_native.h>
@@ -40,24 +46,26 @@
 #include <ATen/ops/_foreach_trunc_native.h>
 #include <ATen/ops/_foreach_zero_native.h>
 
+#include <ATen/ops/_foreach_copy_native.h>
 #include <ATen/ops/empty_like_native.h>
+#include <ATen/ops/empty_strided_native.h>
 #endif
 
 namespace at::native {
 
 template <typename scalar_t, template <class> class Op>
-std::vector<Tensor> foreach_unary_op(TensorList tensors) {
-  std::vector<std::vector<at::Tensor>> tensor_lists;
+std::vector<Tensor> foreach_unary_op(
+    TensorList tensors,
+    Op<at::opmath_type<scalar_t>> op = {}) {
   std::vector<at::Tensor> vec_res;
   vec_res.reserve(tensors.size());
   for (const auto& t : tensors) {
     vec_res.emplace_back(at::native::empty_like(t));
   }
 
-  tensor_lists.emplace_back(tensors.vec());
-  tensor_lists.emplace_back(std::move(vec_res));
+  auto tensor_lists =
+      c10::make_nested<Tensor>(tensors.vec(), std::move(vec_res));
 
-  using opmath_t = typename at::opmath_type<scalar_t>;
   multi_tensor_apply<2>(
       tensor_lists,
       UnaryOpFunctor<
@@ -65,16 +73,16 @@ std::vector<Tensor> foreach_unary_op(TensorList tensors) {
           /* depth */ 2,
           /* r_args_depth */ 1,
           /* res_arg_index */ 1>(),
-      Op<opmath_t>());
+      op);
 
   return std::move(tensor_lists[1]);
 }
 
 template <typename scalar_t, template <class> class Op>
-void foreach_unary_op_(TensorList tensors) {
-  std::vector<std::vector<at::Tensor>> tensor_lists;
-  tensor_lists.emplace_back(tensors.vec());
-  using opmath_t = typename at::opmath_type<scalar_t>;
+void foreach_unary_op_(
+    TensorList tensors,
+    Op<at::opmath_type<scalar_t>> op = {}) {
+  auto tensor_lists = c10::make_nested<Tensor>(tensors.vec());
   multi_tensor_apply<1>(
       tensor_lists,
       UnaryOpFunctor<
@@ -82,8 +90,89 @@ void foreach_unary_op_(TensorList tensors) {
           /* depth */ 1,
           /* r_args_depth */ 1,
           /* res_arg_index */ 0>(),
-      Op<opmath_t>());
+      op);
   increment_version(tensors);
+}
+
+namespace {
+
+template <typename T>
+struct ClampFunctor {
+  T min;
+  T max;
+
+  __device__ T operator()(T v) const {
+    if (at::_isnan(v)) {
+      return v;
+    }
+    const auto clamped_min = v < min ? min : v;
+    return max < clamped_min ? max : clamped_min;
+  }
+};
+
+bool can_use_clamp_fast_route(
+    TensorList tensors,
+    const std::optional<Scalar>& min,
+    const std::optional<Scalar>& max) {
+  if ((min && (min->isComplex() || std::isnan(min->toDouble()))) ||
+      (max && (max->isComplex() || std::isnan(max->toDouble())))) {
+    return false;
+  }
+  // Use the per-tensor kernel for integer bound and promotion semantics.
+  const auto dtype = tensors[0].scalar_type();
+  if (dtype != kFloat && dtype != kDouble && dtype != kHalf &&
+      dtype != kBFloat16) {
+    return false;
+  }
+  return can_use_fast_route({tensors});
+}
+
+template <typename opmath_t>
+ClampFunctor<opmath_t> make_clamp_functor(
+    const std::optional<Scalar>& min,
+    const std::optional<Scalar>& max) {
+  return {
+      min ? min->to<opmath_t>() : -std::numeric_limits<opmath_t>::infinity(),
+      max ? max->to<opmath_t>() : std::numeric_limits<opmath_t>::infinity(),
+  };
+}
+
+} // namespace
+
+std::vector<Tensor> foreach_tensor_clamp_kernel_cuda(
+    TensorList tensors,
+    const std::optional<Scalar>& min,
+    const std::optional<Scalar>& max) {
+  check_foreach_api_restrictions(tensors);
+  TORCH_CHECK(
+      min.has_value() || max.has_value(),
+      "torch.clamp: At least one of 'min' or 'max' must not be None");
+  if (!can_use_clamp_fast_route(tensors, min, max)) {
+    return foreach_tensor_clamp_kernel_slow(tensors, min, max);
+  }
+  return AT_DISPATCH_FLOATING_TYPES_AND2(
+      kHalf, kBFloat16, tensors[0].scalar_type(), "foreach_clamp_cuda", [&] {
+        return foreach_unary_op<scalar_t, ClampFunctor>(
+            tensors, make_clamp_functor<at::opmath_type<scalar_t>>(min, max));
+      });
+}
+
+void foreach_tensor_clamp_kernel_cuda_(
+    TensorList tensors,
+    const std::optional<Scalar>& min,
+    const std::optional<Scalar>& max) {
+  check_foreach_api_restrictions(tensors);
+  TORCH_CHECK(
+      min.has_value() || max.has_value(),
+      "torch.clamp: At least one of 'min' or 'max' must not be None");
+  if (!can_use_clamp_fast_route(tensors, min, max)) {
+    return foreach_tensor_clamp_kernel_slow_(tensors, min, max);
+  }
+  AT_DISPATCH_FLOATING_TYPES_AND2(
+      kHalf, kBFloat16, tensors[0].scalar_type(), "foreach_clamp_cuda_", [&] {
+        foreach_unary_op_<scalar_t, ClampFunctor>(
+            tensors, make_clamp_functor<at::opmath_type<scalar_t>>(min, max));
+      });
 }
 
 template <template <class> class Op>
@@ -347,7 +436,7 @@ std::vector<Tensor> foreach_tensor_neg_cuda(TensorList tensors) {
     return at::native::foreach_tensor_neg_slow(tensors);
   }
 
-  TORCH_CHECK(
+  TORCH_CHECK_NOT_IMPLEMENTED(
       tensors[0].scalar_type() != kBool,
       "Negation, the `-` operator, on a bool tensor is not supported. "
       "If you are trying to invert a mask, use the `~` or `logical_not()` operator instead.");
@@ -361,7 +450,7 @@ void foreach_tensor_neg_cuda_(TensorList tensors) {
     return at::native::foreach_tensor_neg_slow_(tensors);
   }
 
-  TORCH_CHECK(
+  TORCH_CHECK_NOT_IMPLEMENTED(
       tensors[0].scalar_type() != kBool,
       "Negation, the `-` operator, on a bool tensor is not supported. "
       "If you are trying to invert a mask, use the `~` or `logical_not()` operator instead.");
@@ -411,8 +500,7 @@ void foreach_tensor_zero_cuda_(TensorList tensors) {
     return at::native::foreach_tensor_zero_slow_(tensors);
   }
 
-  std::vector<std::vector<at::Tensor>> tensor_lists;
-  tensor_lists.emplace_back(tensors.vec());
+  auto tensor_lists = c10::make_nested<Tensor>(tensors.vec());
 
   AT_DISPATCH_ALL_TYPES_AND_COMPLEX_AND3(
       ScalarType::Half,
@@ -429,6 +517,50 @@ void foreach_tensor_zero_cuda_(TensorList tensors) {
                 /* r_args_depth */ 1,
                 /* res_arg_index */ 0>());
       });
+}
+
+std::vector<Tensor> foreach_tensor_clone_cuda(
+    TensorList self,
+    std::optional<MemoryFormat> memory_format) {
+  check_foreach_api_restrictions(self);
+  if (!_check_tensors_share_device_and_dtype({self})) {
+    return at::native::foreach_tensor_clone_slow(self, memory_format);
+  }
+
+  std::vector<Tensor> ret{};
+  ret.reserve(self.size());
+
+  auto realized_memory_format = memory_format.value_or(MemoryFormat::Preserve);
+  for (const auto& s : self) {
+    // This logic modified from at::native::clone.
+    if (realized_memory_format == MemoryFormat::Preserve) {
+      if (s.is_non_overlapping_and_dense()) {
+        // Copy all strides, this is marginally faster than calling empty_like
+        auto options = s.options();
+        ret.emplace_back(at::native::empty_strided_cuda(
+            s.sizes(),
+            s.strides(),
+            c10::optTypeMetaToScalarType(options.dtype_opt()),
+            options.layout_opt(),
+            options.device_opt(),
+            options.pinned_memory_opt()));
+      } else {
+        ret.emplace_back(at::native::empty_like(s));
+      }
+    } else {
+      auto options = s.options();
+      ret.emplace_back(at::native::empty_like(
+          s,
+          c10::optTypeMetaToScalarType(options.dtype_opt()),
+          options.layout_opt(),
+          options.device_opt(),
+          options.pinned_memory_opt(),
+          realized_memory_format));
+    }
+  }
+
+  at::native::foreach_tensor_copy_list_kernel_cuda_(ret, self);
+  return ret;
 }
 
 } // namespace at::native

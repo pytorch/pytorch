@@ -1,9 +1,11 @@
 #include <torch/csrc/distributed/c10d/symm_mem/CUDASymmetricMemoryTypes.hpp>
 #include <torch/csrc/distributed/c10d/symm_mem/SymmetricMemory.hpp>
 
+#include <ATen/EmptyTensor.h>
 #include <torch/custom_class.h>
 
 #include <atomic>
+#include <mutex>
 
 namespace {
 
@@ -37,16 +39,19 @@ class AllocatorMap {
   void register_allocator(
       c10::DeviceType device_type,
       c10::intrusive_ptr<SymmetricMemoryAllocator> allocator) {
+    std::lock_guard<std::mutex> lock(mutex_);
     map_[device_type] = std::move(allocator);
   }
 
   void register_availability(
       const std::string& name,
       c10::intrusive_ptr<SymmetricMemoryAllocator> allocator) {
+    std::lock_guard<std::mutex> lock(mutex_);
     avail_map_[name] = std::move(allocator);
   }
 
   void set_backend(const std::string& name) {
+    std::lock_guard<std::mutex> lock(mutex_);
     auto it = avail_map_.find(name);
     TORCH_CHECK(
         it != avail_map_.end(),
@@ -62,10 +67,11 @@ class AllocatorMap {
       }
       TORCH_CHECK(!in_use_, "Backend can not be changed after use.");
     }
-    register_allocator(device_type, it->second);
+    map_[device_type] = it->second;
   }
 
   std::optional<std::string> get_backend(c10::DeviceType device_type) {
+    std::lock_guard<std::mutex> lock(mutex_);
     auto it = map_.find(device_type);
     if (it == map_.end()) {
       return std::nullopt;
@@ -75,6 +81,7 @@ class AllocatorMap {
 
   c10::intrusive_ptr<SymmetricMemoryAllocator> get_allocator(
       c10::DeviceType device_type) {
+    std::lock_guard<std::mutex> lock(mutex_);
     auto it = map_.find(device_type);
     TORCH_CHECK(
         it != map_.end(),
@@ -85,6 +92,7 @@ class AllocatorMap {
   }
 
   bool has_allocator(c10::DeviceType device_type) {
+    std::lock_guard<std::mutex> lock(mutex_);
     auto it = map_.find(device_type);
     return it != map_.end();
   }
@@ -96,6 +104,7 @@ class AllocatorMap {
  private:
   AllocatorMap() = default;
 
+  std::mutex mutex_;
   std::unordered_map<
       c10::DeviceType,
       c10::intrusive_ptr<SymmetricMemoryAllocator>>
@@ -113,9 +122,11 @@ class AllocatorMap {
   bool in_use_ = false;
 };
 
+static std::mutex group_info_mutex;
 static std::unordered_map<std::string, GroupInfo> group_info_map{};
 
 // Data structures for tracking persistent allocations
+static std::mutex persistent_alloc_mutex;
 static std::unordered_map<uint64_t, void*> alloc_id_to_dev_ptr{};
 static std::unordered_map<uint64_t, c10::weak_intrusive_ptr<c10::StorageImpl>>
     alloc_id_to_storage{};
@@ -127,6 +138,7 @@ static at::Tensor empty_strided_p2p_persistent(
     c10::Device device,
     const std::optional<std::string>& group_name,
     uint64_t alloc_id) {
+  std::lock_guard<std::mutex> lock(persistent_alloc_mutex);
   // Make the allocation fails if a previous allocation with the same alloc_id
   // is still active.
   auto storage = alloc_id_to_storage.find(alloc_id);
@@ -140,19 +152,15 @@ static at::Tensor empty_strided_p2p_persistent(
         "is still active.");
   }
 
-  const size_t numel = std::accumulate(
-      size.begin(),
-      size.end(),
-      static_cast<size_t>(1),
-      // NOLINTNEXTLINE(modernize-use-transparent-functors)
-      std::multiplies<size_t>());
-  const size_t element_size = c10::elementSize(dtype);
-  const size_t alloc_size = numel * element_size;
+  at::detail::check_size_nonnegative(size);
+  const size_t alloc_size =
+      at::detail::computeStorageNbytes(size, stride, c10::elementSize(dtype));
 
   auto allocator = get_allocator(device.type());
   void* dev_ptr = nullptr;
-  if (alloc_id_to_dev_ptr.find(alloc_id) != alloc_id_to_dev_ptr.end()) {
-    dev_ptr = alloc_id_to_dev_ptr[alloc_id];
+  if (auto it = alloc_id_to_dev_ptr.find(alloc_id);
+      it != alloc_id_to_dev_ptr.end()) {
+    dev_ptr = it->second;
     TORCH_CHECK(
         alloc_size == allocator->get_alloc_size(dev_ptr),
         "SymmetricMemory::empty_strided_p2p_persistent: ",
@@ -186,18 +194,17 @@ bool is_finalizing() {
 void register_allocator(
     c10::DeviceType device_type,
     c10::intrusive_ptr<SymmetricMemoryAllocator> allocator) {
-  return AllocatorMap::get().register_allocator(
-      device_type, std::move(allocator));
+  AllocatorMap::get().register_allocator(device_type, std::move(allocator));
 }
 
 void register_availability(
     const std::string& name,
     c10::intrusive_ptr<SymmetricMemoryAllocator> allocator) {
-  return AllocatorMap::get().register_availability(name, std::move(allocator));
+  AllocatorMap::get().register_availability(name, std::move(allocator));
 }
 
 void set_backend(const std::string& name) {
-  return AllocatorMap::get().set_backend(name);
+  AllocatorMap::get().set_backend(name);
 }
 
 std::optional<std::string> get_backend(c10::Device device) {
@@ -227,6 +234,7 @@ void set_group_info(
     int rank,
     int world_size,
     c10::intrusive_ptr<Store> store) {
+  std::lock_guard<std::mutex> lock(group_info_mutex);
   TORCH_CHECK(group_info_map.find(group_name) == group_info_map.end());
   GroupInfo group_info;
   group_info.rank = rank;
@@ -236,6 +244,7 @@ void set_group_info(
 }
 
 GroupInfo& get_group_info(const std::string& group_name) {
+  std::lock_guard<std::mutex> lock(group_info_mutex);
   TORCH_CHECK(
       group_info_map.find(group_name) != group_info_map.end(),
       "get_group_info: no group info associated with the group name ",
@@ -254,14 +263,9 @@ at::Tensor empty_strided_p2p(
     return empty_strided_p2p_persistent(
         size, stride, dtype, device, group_name, *alloc_id);
   }
-  const size_t numel = std::accumulate(
-      size.begin(),
-      size.end(),
-      static_cast<size_t>(1),
-      // NOLINTNEXTLINE(modernize-use-transparent-functors)
-      std::multiplies<size_t>());
-  const size_t element_size = c10::elementSize(dtype);
-  const size_t alloc_size = numel * element_size;
+  at::detail::check_size_nonnegative(size);
+  const size_t alloc_size =
+      at::detail::computeStorageNbytes(size, stride, c10::elementSize(dtype));
 
   auto allocator = get_allocator(device.type());
   void* dev_ptr = allocator->alloc(alloc_size, device.index(), group_name);
@@ -280,6 +284,14 @@ TORCH_API c10::intrusive_ptr<SymmetricMemory> rendezvous(
     const std::optional<std::string>& group_name) {
   auto allocator = get_allocator(tensor.device().type());
   return allocator->rendezvous(tensor.storage().data_ptr().get(), group_name);
+}
+
+TORCH_API bool is_symm_mem_tensor(const at::Tensor& tensor) {
+  if (!has_allocator(tensor.device().type())) {
+    return false;
+  }
+  auto allocator = get_allocator(tensor.device().type());
+  return allocator->has_allocation(tensor.storage().data_ptr().get());
 }
 
 TORCH_API bool has_multicast_support(
@@ -337,7 +349,7 @@ class MemPoolAllocatorMap {
 C10_EXPORT void register_mempool_allocator(
     c10::DeviceType device_type,
     std::shared_ptr<c10::Allocator> allocator) {
-  return MemPoolAllocatorMap::get().register_mempool_allocator(
+  MemPoolAllocatorMap::get().register_mempool_allocator(
       device_type, std::move(allocator));
 }
 
@@ -363,10 +375,7 @@ static at::Tensor get_buffer_at_byte_offset(
     c10::IntArrayRef sizes,
     c10::ScalarType dtype,
     size_t offset_bytes) {
-  TORCH_CHECK(
-      peer >= 0 && peer < handle->get_world_size(),
-      "Invalid peer rank: ",
-      peer);
+  check_rank(peer, handle->get_world_size());
   auto peer_ptr = handle->get_buffer_ptrs()[peer];
   TORCH_CHECK(
       peer_ptr != nullptr,
@@ -421,6 +430,8 @@ at::Tensor SymmetricMemory::get_signal_pad(
     c10::IntArrayRef sizes,
     std::optional<c10::ScalarType> dtype,
     int64_t storage_offset) {
+  check_rank(rank, get_world_size());
+
   // If the dtype is unspecified, default it to UInt32, as it
   // is the most common type for signaling purposes.
   if (!dtype.has_value()) {
@@ -464,19 +475,19 @@ namespace {
 at::Tensor one_shot_all_reduce_meta(
     const at::Tensor& input,
     // NOLINTNEXTLINE(performance-unnecessary-value-param)
-    std::string reduce_op,
+    std::string /*reduce_op*/,
     // NOLINTNEXTLINE(performance-unnecessary-value-param)
-    std::string group_name) {
+    std::string /*group_name*/) {
   return at::empty_like(input);
 }
 
 at::Tensor one_shot_all_reduce_copy_meta(
-    const at::Tensor& symm_buffer,
+    const at::Tensor& /*symm_buffer*/,
     const at::Tensor& local_input,
     // NOLINTNEXTLINE(performance-unnecessary-value-param)
-    std::string reduce_op,
+    std::string /*reduce_op*/,
     // NOLINTNEXTLINE(performance-unnecessary-value-param)
-    std::string group_name) {
+    std::string /*group_name*/) {
   return at::empty_like(local_input);
 }
 
@@ -526,18 +537,30 @@ TORCH_LIBRARY_FRAGMENT(symm_mem, m) {
       "stream_write_value32_(Tensor(a!) input, int offset, int val) -> Tensor(a!)");
   m.def(
       "memset32_(Tensor(a!) input, int offset, int val, int count) -> Tensor(a!)");
+  m.def(
+      "memcpy_to_multicast_(Tensor(a!) symm_mem_out, Tensor src, int byte_offset, str group_name) -> Tensor(a!)");
 
   m.def("nvshmem_put(Tensor(a!) tensor, int peer) -> ()");
   m.def("nvshmem_get(Tensor(a!) tensor, int peer) -> ()");
+  m.def(
+      "nvshmem_get_out(Tensor(a!) dst, __torch__.torch.classes.c10d.SymmetricMemory hdl, int offset, int size, int peer) -> ()");
   m.def(
       "nvshmem_broadcast(Tensor(a!) input, int root, str group_name) -> Tensor(a!)");
   m.def("nvshmem_wait_for_signal(Tensor sigpad, int signal, int peer) -> ()");
   m.def(
       "nvshmem_put_with_signal(Tensor(a) tensor, Tensor(a) sigpad, int signal, int peer) -> ()");
-  m.def("nccl_put(Tensor(a!) tensor, int peer) -> ()");
-  m.def("nccl_get(Tensor(a!) tensor, int peer) -> ()");
-  m.def("nccl_wait_for_signal(Tensor sigpad, int signal) -> ()");
-  m.def("nccl_put_with_signal(Tensor(a) tensor, int signal, int peer) -> ()");
+  m.def("nccl_put(Tensor(a!) tensor, int peer, str? group_name=None) -> ()");
+  m.def("nccl_get(Tensor(a!) tensor, int peer, str? group_name=None) -> ()");
+  m.def(
+      "nccl_get_out(Tensor(a!) dst, __torch__.torch.classes.c10d.SymmetricMemory hdl, int offset, int size, int peer) -> ()");
+  m.def(
+      "nccl_wait_for_signal(Tensor sigpad, int signal, str? group_name=None) -> ()");
+  m.def(
+      "nccl_put_with_signal(Tensor(a) tensor, int signal, int peer, str? group_name=None) -> ()");
+  m.def(
+      "nccl_reduce_scatter_offset(Tensor input, Tensor(a!)[] out, str group_name, int dim, int[]? offsets=None, int[]? dst_ranks=None, str red_op='sum') -> ()");
+  m.def(
+      "nccl_all_to_all_nd(Tensor input, Tensor(a!) out, int scatter_dim, int gather_dim, str group_name) -> ()");
   m.def(
       "nvshmem_all_to_all(Tensor input, Tensor(a!) out, str group_name) -> Tensor(a!)");
   m.def(
@@ -570,7 +593,7 @@ TORCH_LIBRARY_FRAGMENT(symm_mem, m) {
 
 c10::intrusive_ptr<SymmetricMemory> rendezvous_op(
     const at::Tensor& tensor,
-    std::optional<std::string> group_name) {
+    const std::optional<std::string>& group_name) {
   return c10d::symmetric_memory::rendezvous(tensor, group_name);
 }
 

@@ -1,12 +1,12 @@
 # mypy: allow-untyped-defs
-from typing import Optional, Union
 
 import sympy
 
 import torch
 
+from .codegen.common import BackendFeature
 from .ir import Pointwise, TensorBox
-from .virtualized import ops
+from .virtualized import ops, V
 
 
 # pyre-ignore[2,3]
@@ -24,7 +24,7 @@ def dense_idx_to_jagged_idx(batch_idx, seq_idx, offsets_loader, jagged_len):
 
 def get_inverse_offsets(
     offsets: TensorBox,
-    jagged_len: Union[int, sympy.Expr],
+    jagged_len: int | sympy.Expr,
     realize: bool = True,
 ) -> TensorBox:
     """
@@ -92,8 +92,8 @@ def jagged_idx_to_dense_idx(
     jagged_idx,  # pyre-ignore[2]
     inverse_offsets_loader,  # pyre-ignore[2]
     offsets_loader,  # pyre-ignore[2]
-    batch_size: Union[int, sympy.Expr],
-    max_seq_len: Union[int, sympy.Expr],
+    batch_size: int | sympy.Expr,
+    max_seq_len: int | sympy.Expr,
     offsets_dtype: torch.dtype,
 ) -> tuple[sympy.Expr, sympy.Expr]:
     batch_idx = ops.indirect_indexing(
@@ -125,9 +125,11 @@ def register_jagged_ops():
         jagged_values_size = jagged_values.get_size()
 
         # only handle the common case of a single jagged dimension
+        # The fused kernel needs indirect_indexing + masked; backends that
+        # can't codegen those (e.g. Pallas) must fall back.
         if (
             len(jagged_offsets) != 1
-            or device.type != "cuda"
+            or not V.graph.has_feature(jagged_values, BackendFeature.INDIRECT_INDEXING)
             or device != jagged_offsets[0].get_device()
             or len(jagged_values_size) != 2
             or len(jagged_offsets[0].get_size()) != 1
@@ -187,7 +189,7 @@ def register_jagged_ops():
         fallback_op,  # pyre-ignore[2]
         dense: TensorBox,
         jagged_offsets: list[TensorBox],
-        jagged_len: Optional[int] = None,
+        jagged_len: int | None = None,
     ) -> TensorBox:
         device = dense.get_device_or_error()
         dtype = dense.get_dtype()
@@ -195,9 +197,12 @@ def register_jagged_ops():
         dense_size = dense.get_size()
 
         # only handle the common case of a single jagged dimension
+        # The fused kernel needs bucketize (via get_inverse_offsets) plus
+        # indirect_indexing and masked loads, so it requires both features.
         if (
             len(jagged_offsets) != 1
-            or device.type != "cuda"
+            or not V.graph.has_feature(dense, BackendFeature.BUCKETIZE)
+            or not V.graph.has_feature(dense, BackendFeature.INDIRECT_INDEXING)
             or device != jagged_offsets[0].get_device()
             or len(jagged_offsets[0].get_size()) != 1
             or len(dense_size) != 3
@@ -260,7 +265,7 @@ def register_jagged_ops():
     def _dense_to_jagged_forward(
         dense: TensorBox,
         jagged_offsets: list[TensorBox],
-        jagged_len: Optional[int] = None,
+        jagged_len: int | None = None,
     ) -> TensorBox:
         return _dense_to_jagged_forward_impl(
             fallback_op=torch.ops.aten._padded_dense_to_jagged_forward.default,

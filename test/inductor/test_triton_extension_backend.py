@@ -2,9 +2,10 @@
 import functools
 import random
 import string
+import sys
 import unittest
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any
 
 import torch
 import torch._dynamo
@@ -13,15 +14,15 @@ from torch._inductor import config
 
 
 try:
-    from extension_backends.triton.device_interface import (  # @manual=fbcode//caffe2/test/inductor/extension_backends:device_interface  # noqa: B950
+    from extension_backends.triton.device_interface import (  # @manual=fbcode//caffe2/test/inductor/extension_backends:device_interface
         DeviceInterface,
     )
-    from extension_backends.triton.extension_codegen_backend import (  # @manual=fbcode//caffe2/test/inductor/extension_backends:extension_codegen_backend  # noqa: B950
+    from extension_backends.triton.extension_codegen_backend import (  # @manual=fbcode//caffe2/test/inductor/extension_backends:extension_codegen_backend
         CPUDeviceOpOverrides,
         ExtensionScheduling,
         ExtensionWrapperCodegen,
     )
-    from extension_backends.triton.extension_triton_heuristics import (  # @manual=fbcode//caffe2/test/inductor/extension_backends:extension_triton_heuristics  # noqa: B950
+    from extension_backends.triton.extension_triton_heuristics import (  # @manual=fbcode//caffe2/test/inductor/extension_backends:extension_triton_heuristics
         EXTENSION_TRITON_META_FIELD,
     )
 except ImportError:
@@ -49,6 +50,7 @@ from torch._inductor.codegen.common import (
 )
 from torch._inductor.codegen.wrapper import PythonWrapperCodegen
 from torch._inductor.utils import get_triton_code, run_and_get_triton_code
+from torch.nn.attention.flex_attention import create_block_mask, flex_attention
 from torch.testing._internal.common_utils import IS_FBCODE, IS_MACOS
 from torch.testing._internal.inductor_utils import (
     GPU_TYPE,
@@ -56,6 +58,7 @@ from torch.testing._internal.inductor_utils import (
     HAS_GPU_AND_TRITON,
     TRITON_HAS_CPU,
 )
+from torch.utils._triton import has_triton_package
 
 
 try:
@@ -146,11 +149,53 @@ class TritonExtensionBackendTests(BaseExtensionBackendTests):
         ):
             code = get_triton_code(opt_fn, x)
 
-        FileCheck().check("import triton").check("@triton.jit").check(
-            "tl_math.sin"
-        ).check("device_str='privateuseone'").run(code)
+        # The kernel's triton_meta names the device in both the string and module-level forms.
+        FileCheck().check("import triton").check("type='privateuseone'").check(
+            "@triton.jit"
+        ).check("tl_math.sin").run(code)
+
+    @unittest.skipUnless(has_triton_package(), "Requires the triton package")
+    def test_flex_attention_open_device_registration(self):
+        torch._register_device_module("privateuseone", self.module)
+        # ExtensionScheduling.codegen_template is a no-op, so the flex template
+        # kernel needs the real TritonScheduling.
+        register_backend_for_device(
+            "privateuseone", codegen.triton.TritonScheduling, PythonWrapperCodegen
+        )
+        register_device_op_overrides("privateuseone", CPUDeviceOpOverrides())
+        device_interface.register_interface_for_device("privateuseone", DeviceInterface)
+
+        device = torch.device("privateuseone")
+        q, k, v = (torch.ones(1, 2, 128, 16).to(device) for _ in range(3))
+        # The extension device lacks the kernels create_block_mask needs.
+        block_mask = create_block_mask(
+            lambda b, h, q_idx, kv_idx: q_idx >= kv_idx, 1, 1, 128, 128, device="cpu"
+        ).to(device)
+
+        with unittest.mock.patch(
+            "torch.utils._triton.triton_hash_with_backend",
+            new=mock_triton_hash_with_backend,
+        ):
+            code = get_triton_code(
+                torch.compile(flex_attention), q, k, v, block_mask=block_mask
+            )
+
+        FileCheck().check("type='privateuseone'").check("@triton.jit").check(
+            "def triton_tem_fused_flex_attention"
+        ).run(code)
 
     def _register_custom_backend_with_heuristics(self, device):
+        path_to_ext_heuristics = str(
+            Path(__file__).parent / "extension_backends" / "triton"
+        )
+        # Add the path to sys.path in the parent process so that the
+        # ExtensionCachingAutotuner class (defined in extension_triton_heuristics)
+        # can be resolved when the compiled kernel is unpickled from the
+        # compile subprocess back into the parent process.
+        if path_to_ext_heuristics not in sys.path:
+            sys.path.append(path_to_ext_heuristics)
+            self.addCleanup(sys.path.remove, path_to_ext_heuristics)
+
         class ExtensionTritonKernel(codegen.triton.TritonKernel):
             @classmethod
             @functools.lru_cache(None)
@@ -158,13 +203,8 @@ class TritonExtensionBackendTests(BaseExtensionBackendTests):
                 default_imports = super().gen_common_triton_imports()
                 custom_imports = IndentedBuffer()
                 custom_imports.splice(default_imports)
-                path_to_ext_heuristics = (
-                    Path(__file__).parent / "extension_backends" / "triton"
-                )
 
-                custom_imports.splice(f"""
-                    import sys
-                    sys.path.append("{path_to_ext_heuristics}")
+                custom_imports.splice("""
                     import extension_triton_heuristics as triton_heuristics
                 """)
                 return custom_imports
@@ -186,13 +226,15 @@ class TritonExtensionBackendTests(BaseExtensionBackendTests):
             @staticmethod
             def create(
                 is_subgraph: bool,
-                subgraph_name: Optional[str],
-                parent_wrapper: Optional[PythonWrapperCodegen],
-                partition_signatures: Optional[ir.GraphPartitionSignature] = None,
+                subgraph_name: str | None,
+                parent_wrapper: PythonWrapperCodegen | None,
+                partition_signatures: ir.GraphPartitionSignature | None = None,
             ):
                 if is_subgraph:
-                    assert subgraph_name is not None
-                    assert parent_wrapper is not None
+                    if subgraph_name is None:
+                        raise AssertionError
+                    if parent_wrapper is None:
+                        raise AssertionError
                     return PythonWrapperCodegen.create(
                         subgraph_name, parent_wrapper, partition_signatures
                     )

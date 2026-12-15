@@ -1,9 +1,7 @@
 # Owner(s): ["oncall: r2p"]
 
-import sys
 import tempfile
 import time
-import unittest
 
 from datetime import datetime, timedelta
 
@@ -17,10 +15,17 @@ from torch.monitor import (
     TensorboardEventHandler,
     unregister_event_handler,
 )
-from torch.testing._internal.common_utils import run_tests, skipIfTorchDynamo, TestCase
+from torch.testing._internal.common_utils import (
+    HardwareClassification,
+    run_tests,
+    skipIfTorchDynamo,
+    TestCase,
+)
 
 
 class TestMonitor(TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
     def test_interval_stat(self) -> None:
         events = []
 
@@ -110,6 +115,8 @@ class TestMonitor(TestCase):
 
 @skipIfTorchDynamo("Really weird error")
 class TestMonitorTensorboard(TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
     def setUp(self):
         super().setUp()
         global SummaryWriter, event_multiplexer
@@ -132,10 +139,6 @@ class TestMonitorTensorboard(TestCase):
         for temp_dir in self.temp_dirs:
             temp_dir.cleanup()
 
-    @unittest.skipIf(
-        sys.version_info >= (3, 13),
-        "numpy failure, likely caused by old tensorboard version",
-    )
     def test_event_handler(self):
         with self.create_summary_writer() as w:
             handle = register_event_handler(TensorboardEventHandler(w))

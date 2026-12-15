@@ -509,55 +509,6 @@ In-place version of :meth:`~Tensor.addr`
 )
 
 add_docstr_all(
-    "align_as",
-    r"""
-align_as(other) -> Tensor
-
-Permutes the dimensions of the :attr:`self` tensor to match the dimension order
-in the :attr:`other` tensor, adding size-one dims for any new names.
-
-This operation is useful for explicit broadcasting by names (see examples).
-
-All of the dims of :attr:`self` must be named in order to use this method.
-The resulting tensor is a view on the original tensor.
-
-All dimension names of :attr:`self` must be present in ``other.names``.
-:attr:`other` may contain named dimensions that are not in ``self.names``;
-the output tensor has a size-one dimension for each of those new names.
-
-To align a tensor to a specific order, use :meth:`~Tensor.align_to`.
-
-Examples::
-
-    # Example 1: Applying a mask
-    >>> mask = torch.randint(2, [127, 128], dtype=torch.bool).refine_names('W', 'H')
-    >>> imgs = torch.randn(32, 128, 127, 3, names=('N', 'H', 'W', 'C'))
-    >>> imgs.masked_fill_(mask.align_as(imgs), 0)
-
-
-    # Example 2: Applying a per-channel-scale
-    >>> def scale_channels(input, scale):
-    >>>    scale = scale.refine_names('C')
-    >>>    return input * scale.align_as(input)
-
-    >>> num_channels = 3
-    >>> scale = torch.randn(num_channels, names=('C',))
-    >>> imgs = torch.rand(32, 128, 128, num_channels, names=('N', 'H', 'W', 'C'))
-    >>> more_imgs = torch.rand(32, num_channels, 128, 128, names=('N', 'C', 'H', 'W'))
-    >>> videos = torch.randn(3, num_channels, 128, 128, 128, names=('N', 'C', 'H', 'W', 'D'))
-
-    # scale_channels is agnostic to the dimension order of the input
-    >>> scale_channels(imgs, scale)
-    >>> scale_channels(more_imgs, scale)
-    >>> scale_channels(videos, scale)
-
-.. warning::
-    The named tensor API is experimental and subject to change.
-
-""",
-)
-
-add_docstr_all(
     "all",
     r"""
 all(dim=None, keepdim=False) -> Tensor
@@ -1100,15 +1051,6 @@ In-place version of :meth:`~Tensor.ceil`
 )
 
 add_docstr_all(
-    "cholesky",
-    r"""
-cholesky(upper=False) -> Tensor
-
-See :func:`torch.cholesky`
-""",
-)
-
-add_docstr_all(
     "cholesky_solve",
     r"""
 cholesky_solve(input2, upper=False) -> Tensor
@@ -1141,6 +1083,44 @@ add_docstr_all(
 clamp_(min=None, max=None) -> Tensor
 
 In-place version of :meth:`~Tensor.clamp`
+""",
+)
+
+add_docstr_all(
+    "clamp_max",
+    r"""
+clamp_max(max) -> Tensor
+
+See :func:`torch.clamp_max`.
+""",
+)
+
+add_docstr_all(
+    "clamp_max_",
+    r"""
+clamp_max_(max) -> Tensor
+
+In-place version of :meth:`~Tensor.clamp_max`.
+Broadcasting must not change the shape of the tensor being modified.
+""",
+)
+
+add_docstr_all(
+    "clamp_min",
+    r"""
+clamp_min(min) -> Tensor
+
+See :func:`torch.clamp_min`.
+""",
+)
+
+add_docstr_all(
+    "clamp_min_",
+    r"""
+clamp_min_(min) -> Tensor
+
+In-place version of :meth:`~Tensor.clamp_min`.
+Broadcasting must not change the shape of the tensor being modified.
 """,
 )
 
@@ -1213,11 +1193,21 @@ The :attr:`src` tensor must be :ref:`broadcastable <broadcasting-semantics>`
 with the :attr:`self` tensor. It may be of a different data type or reside on a
 different device.
 
+See :ref:`cuda-device-to-host-copies` for guidance on repeated CUDA-to-CPU
+transfers and reusing CPU buffers.
+
 Args:
     src (Tensor): the source tensor to copy from
     non_blocking (bool, optional): if ``True`` and this copy is between CPU and GPU,
         the copy may occur asynchronously with respect to the host. For other
         cases, this argument has no effect. Default: ``False``
+
+.. note::
+
+    When :attr:`non_blocking` is ``True`` and the copy is issued on a
+    non-default CUDA stream, the caller is responsible for proper
+    cross-stream synchronization. See :ref:`cuda-stream-semantics` for
+    the required pattern.
 """,
 )
 
@@ -1329,6 +1319,9 @@ Returns a copy of this object in CPU memory.
 
 If this object is already in CPU memory,
 then no copy is performed and the original object is returned.
+
+See :ref:`cuda-device-to-host-copies` for guidance on repeated CUDA-to-CPU
+transfers and reusing CPU buffers.
 
 Args:
     {memory_format}
@@ -1516,11 +1509,36 @@ In-place version of :meth:`~Tensor.cumsum`
 )
 
 add_docstr_all(
+    "const_data_ptr",
+    r"""
+const_data_ptr() -> int
+
+Returns the address of the first element of :attr:`self` tensor.
+
+Unlike :meth:`data_ptr`, this is guaranteed to be a read-only access
+that will not trigger copy-on-write materialization. For regular
+(non-COW) tensors, the return value is identical to :meth:`data_ptr`.
+
+.. warning::
+
+    The returned pointer must not be used to mutate the tensor data.
+    Use :meth:`data_ptr` when write access is needed.
+""",
+)
+
+add_docstr_all(
     "data_ptr",
     r"""
 data_ptr() -> int
 
 Returns the address of the first element of :attr:`self` tensor.
+
+.. note::
+
+    If the tensor is a copy-on-write tensor (e.g. created via
+    :meth:`_lazy_clone`), calling this method will materialize the
+    copy. Use :meth:`const_data_ptr` if you only need read-only access
+    to the data pointer.
 """,
 )
 
@@ -2319,13 +2337,6 @@ In-place version of :meth:`~Tensor.greater`.
 )
 
 add_docstr_all(
-    "has_names",
-    r"""
-Is ``True`` if any of this tensor's dimensions are named. Otherwise, is ``False``.
-""",
-)
-
-add_docstr_all(
     "hardshrink",
     r"""
 hardshrink(lambd=0.5) -> Tensor
@@ -2395,7 +2406,7 @@ Note:
 
 Args:
     dim (int): dimension along which to index
-    index (Tensor): indices of ``source`` to select from,
+    index (Tensor): indices of :attr:`self` to add to,
             should have dtype either `torch.int64` or `torch.int32`
     source (Tensor): the tensor containing values to add
 
@@ -2510,7 +2521,7 @@ add_docstr_all(
     r"""
 index_put(indices, values, accumulate=False) -> Tensor
 
-Out-place version of :meth:`~Tensor.index_put_`.
+Out-of-place version of :meth:`~Tensor.index_put_`.
 """,
 )
 
@@ -2552,7 +2563,7 @@ Note:
 
 Args:
     dim (int): dimension along which to index
-    index (Tensor): indices of ``source`` to select from,
+    index (Tensor): indices of :attr:`self` to accumulate into,
         should have dtype either `torch.int64` or `torch.int32`
     source (FloatTensor): the tensor containing values to accumulate
     reduce (str): the reduction operation to apply
@@ -3058,7 +3069,7 @@ add_docstr_all(
     r"""
 log_normal_(mean=1, std=2, *, generator=None)
 
-Fills :attr:`self` tensor with numbers samples from the log-normal distribution
+Fills :attr:`self` tensor with numbers sampled from the log-normal distribution
 parameterized by the given mean :math:`\mu` and standard deviation
 :math:`\sigma`. Note that :attr:`mean` and :attr:`std` are the mean and
 standard deviation of the underlying normal distribution, and not of the
@@ -3627,52 +3638,9 @@ See :func:`torch.nonzero`
 add_docstr_all(
     "nonzero_static",
     r"""
-nonzero_static(input, *, size, fill_value=-1) -> Tensor
+nonzero_static(*, size, fill_value=-1) -> LongTensor
 
-Returns a 2-D tensor where each row is the index for a non-zero value.
-The returned Tensor has the same `torch.dtype` as `torch.nonzero()`.
-
-Args:
-    input (Tensor): the input tensor to count non-zero elements.
-
-Keyword args:
-    size (int): the size of non-zero elements expected to be included in the out
-        tensor. Pad the out tensor with `fill_value` if the `size` is larger
-        than total number of non-zero elements, truncate out tensor if `size`
-        is smaller. The size must be a non-negative integer.
-    fill_value (int, optional): the value to fill the output tensor with when `size` is larger
-        than the total number of non-zero elements. Default is `-1` to represent
-        invalid index.
-
-Example:
-
-    # Example 1: Padding
-    >>> input_tensor = torch.tensor([[1, 0], [3, 2]])
-    >>> static_size = 4
-    >>> t = torch.nonzero_static(input_tensor, size=static_size)
-    tensor([[  0,   0],
-            [  1,   0],
-            [  1,   1],
-            [  -1, -1]], dtype=torch.int64)
-
-    # Example 2: Truncating
-    >>> input_tensor = torch.tensor([[1, 0], [3, 2]])
-    >>> static_size = 2
-    >>> t = torch.nonzero_static(input_tensor, size=static_size)
-    tensor([[  0,   0],
-            [  1,   0]], dtype=torch.int64)
-
-    # Example 3: 0 size
-    >>> input_tensor = torch.tensor([10])
-    >>> static_size = 0
-    >>> t = torch.nonzero_static(input_tensor, size=static_size)
-    tensor([], size=(0, 1), dtype=torch.int64)
-
-    # Example 4: 0 rank input
-    >>> input_tensor = torch.tensor(10)
-    >>> static_size = 2
-    >>> t = torch.nonzero_static(input_tensor, size=static_size)
-    tensor([], size=(2, 0), dtype=torch.int64)
+See :func:`torch.nonzero_static`
 """,
 )
 
@@ -3690,7 +3658,7 @@ add_docstr_all(
     r"""
 normal_(mean=0, std=1, *, generator=None) -> Tensor
 
-Fills :attr:`self` tensor with elements samples from the normal distribution
+Fills :attr:`self` tensor with elements sampled from the normal distribution
 parameterized by :attr:`mean` and :attr:`std`.
 """,
 )
@@ -3877,15 +3845,6 @@ put(input, index, source, accumulate=False) -> Tensor
 
 Out-of-place version of :meth:`torch.Tensor.put_`.
 `input` corresponds to `self` in :meth:`torch.Tensor.put_`.
-""",
-)
-
-add_docstr_all(
-    "qr",
-    r"""
-qr(some=True) -> (Tensor, Tensor)
-
-See :func:`torch.qr`
 """,
 )
 
@@ -5207,6 +5166,9 @@ to(*args, **kwargs) -> Tensor
 Performs Tensor dtype and/or device conversion. A :class:`torch.dtype` and :class:`torch.device` are
 inferred from the arguments of ``self.to(*args, **kwargs)``.
 
+See :ref:`cuda-device-to-host-copies` for guidance on repeated CUDA-to-CPU
+transfers and reusing CPU buffers.
+
 .. note::
 
     If the ``self`` Tensor already
@@ -5223,13 +5185,17 @@ inferred from the arguments of ``self.to(*args, **kwargs)``.
 
 Here are the ways to call ``to``:
 
-.. method:: to(dtype, non_blocking=False, copy=False, memory_format=torch.preserve_format) -> Tensor
+.. method:: to(dtype, non_blocking=False, copy=False, *, memory_format=torch.preserve_format, round=None) -> Tensor
    :noindex:
 
     Returns a Tensor with the specified :attr:`dtype`
 
     Args:
         {memory_format}
+
+        round (str, optional): if given, the direction in which to round
+        values that :attr:`dtype` cannot represent; see the note on
+        :attr:`round` below.
 
 .. note::
 
@@ -5238,7 +5204,7 @@ Here are the ways to call ``to``:
     If the truncated value cannot fit into the target type (e.g., casting ``torch.inf`` to ``torch.long``),
     the behavior is undefined and the result may vary across platforms.
 
-.. method:: to(device=None, dtype=None, non_blocking=False, copy=False, memory_format=torch.preserve_format) -> Tensor
+.. method:: to(device=None, dtype=None, non_blocking=False, copy=False, *, memory_format=torch.preserve_format, round=None) -> Tensor
    :noindex:
 
     Returns a Tensor with the specified :attr:`device` and (optional)
@@ -5254,7 +5220,11 @@ Here are the ways to call ``to``:
     Args:
         {memory_format}
 
-.. method:: to(other, non_blocking=False, copy=False) -> Tensor
+        round (str, optional): if given, the direction in which to round
+        values that :attr:`dtype` cannot represent; see the note on
+        :attr:`round` below.
+
+.. method:: to(other, non_blocking=False, copy=False, *, memory_format=torch.preserve_format, round=None) -> Tensor
    :noindex:
 
     Returns a Tensor with same :class:`torch.dtype` and :class:`torch.device` as
@@ -5266,6 +5236,47 @@ Here are the ways to call ``to``:
     `tutorial on good usage of non_blocking and pin_memory <https://pytorch.org/tutorials/intermediate/pinmem_nonblock.html>`__.
     When :attr:`copy` is set, a new Tensor is created even when the Tensor
     already matches the desired conversion.
+
+    Args:
+        {memory_format}
+
+        round (str, optional): if given, the direction in which to round
+        values that the dtype of :attr:`other` cannot represent; see the
+        note on :attr:`round` below.
+
+.. note::
+
+    When :attr:`non_blocking` is ``True`` and the conversion is issued on
+    a non-default CUDA stream, the caller is responsible for proper
+    cross-stream synchronization. See :ref:`cuda-stream-semantics` for
+    the required pattern.
+
+.. note::
+
+    :attr:`round` rounds the values that the dtype cannot represent, in an
+    IEEE 754 direction: ``"to_nearest_even"`` (as without :attr:`round`),
+    ``"toward_zero"``, ``"toward_positive"`` or ``"toward_negative"``. The exact
+    value is rounded once, also from ``float64``. It needs a strided, non-nested
+    floating-point tensor and a dtype that cannot represent every value of the
+    tensor's dtype, runs on the CPU or a CUDA device (tensors on other devices
+    only while moving to or from one), and is only available in Python.
+
+    Values whose magnitude is rounded down saturate at the largest finite
+    value; other overflows give infinity or, for dtypes without infinity, what a
+    conversion without :attr:`round` gives (the largest finite value for
+    ``torch.float8_e4m3fn`` and ``torch.float8_e5m3fnu``, NaN otherwise). The
+    unsigned ``torch.float8_e8m0fnu`` and ``torch.float8_e5m3fnu`` round the
+    magnitude, so ``"toward_negative"`` behaves like ``"toward_zero"``;
+    ``torch.float8_e8m0fnu`` clamps below :math:`2^{{-127}}` and rounds ties up.
+    Infinities and NaN convert as without :attr:`round`, in every mode (NaN's
+    sign and payload may differ).
+
+    A device change is a separate transfer, blocking (even with
+    :attr:`non_blocking`) when the conversion then runs on the CPU, and the
+    result is never ``self``. The gradient is the identity, as for a plain
+    conversion. On a DTensor with a ``Partial`` sum or average placement (or
+    max or min, when converting to a float8 dtype), the input is reduced before
+    it is rounded (a conversion without :attr:`round` keeps the placement).
 
 Example::
 
@@ -5287,6 +5298,12 @@ Example::
     >>> tensor.to(other, non_blocking=True)
     tensor([[-0.5044,  0.0005],
             [ 0.3310, -0.0584]], dtype=torch.float64, device='cuda:0')
+
+    >>> x = torch.tensor([0.1, -0.1])
+    >>> x.to(torch.bfloat16)
+    tensor([ 0.1001, -0.1001], dtype=torch.bfloat16)
+    >>> x.to(torch.bfloat16, round="toward_zero")
+    tensor([ 0.0996, -0.0996], dtype=torch.bfloat16)
 """.format(**common_args),
 )
 
@@ -6188,6 +6205,9 @@ must be true:
 
     * ``self.dim()`` must be greater than 0.
     * ``self.stride(-1)`` must be 1.
+    * One of the two element sizes must divide the other (for example, the
+      3-byte ``torch.float6_e2m3fn_x4`` can be viewed as ``torch.uint8`` but
+      not as ``torch.int16``).
 
 Additionally, if the element size of :attr:`dtype` is greater than that of
 ``self.dtype``, the following conditions must be true as well:
@@ -6205,6 +6225,17 @@ If any of the above conditions are not met, an error is thrown.
 
     This overload is not supported by TorchScript, and using it in a Torchscript
     program will cause undefined behavior.
+
+.. warning::
+
+    Viewing a tensor as ``torch.bool`` reinterprets its bytes without
+    converting them. A ``torch.bool`` tensor must only contain the byte values
+    ``0`` (``False``) and ``1`` (``True``). If any byte of the viewed data has
+    another value, the behavior of operations on the returned tensor is
+    undefined: depending on the operation, device and memory layout, such bytes
+    may be preserved as-is or normalized to ``1``, and eager mode and
+    :func:`torch.compile` may give different results. To convert values to
+    booleans, use :meth:`~Tensor.bool` (or ``self != 0``) instead.
 
 
 Args:
@@ -6276,7 +6307,7 @@ Args:
 add_docstr_all(
     "expand",
     r"""
-expand(*sizes) -> Tensor
+expand(*size) -> Tensor
 
 Returns a new view of the :attr:`self` tensor with singleton dimensions expanded
 to a larger size.
@@ -6294,8 +6325,14 @@ expanded to a larger size by setting the ``stride`` to 0. Any dimension
 of size 1 can be expanded to an arbitrary value without allocating new
 memory.
 
+.. note::
+
+    Operations on an expanded view may still allocate memory if they need to
+    materialize the expanded values. For example, changing dtype after
+    :meth:`expand` can allocate memory for the full expanded shape.
+
 Args:
-    *sizes (torch.Size or int...): the desired expanded size
+    *size (torch.Size or int...): the desired expanded size
 
 .. warning::
 
@@ -6641,8 +6678,9 @@ The allowed dtype of :attr:``grad`` for this tensor.
 
 :attr:``grad_dtype`` can be set to a specific dtype or ``None``. By default,
 ``t.grad_dtype == t.dtype``. When not None, the autograd engine casts
-incoming gradients to this dtype. This attribute is only accessible and
-settable for leaf tensors.
+incoming gradients to this dtype. This attribute is readable for both leaf and
+non-leaf tensors, but can only be set for leaf tensors. For a non-leaf tensor,
+it reports the gradient dtype declared by the Function that produced the tensor.
 
 .. warning::
     Use with caution. Diverging the dtypes of a tensor and its gradient may
@@ -6733,26 +6771,6 @@ Example::
     True
     # f requires grad, has no operation creating it
 
-
-""",
-)
-
-add_docstr_all(
-    "names",
-    r"""
-Stores names for each of this tensor's dimensions.
-
-``names[idx]`` corresponds to the name of tensor dimension ``idx``.
-Names are either a string if the dimension is named or ``None`` if the
-dimension is unnamed.
-
-Dimension names may contain characters or underscore. Furthermore, a dimension
-name must be a valid Python variable name (i.e., does not start with underscore).
-
-Tensors may not have two named dimensions with the same name.
-
-.. warning::
-    The named tensor API is experimental and subject to change.
 
 """,
 )
@@ -6867,7 +6885,7 @@ If ``n`` is the number of dimensions in ``x``,
 ``x.T`` is equivalent to ``x.permute(n-1, n-2, ..., 0)``.
 
 .. warning::
-    The use of :func:`Tensor.T` on tensors of dimension other than 2 to reverse their shape
+    The use of :attr:`Tensor.T` on tensors of dimension other than 2 to reverse their shape
     is deprecated and it will throw an error in a future release. Consider :attr:`~.Tensor.mT`
     to transpose batches of matrices or `x.permute(*torch.arange(x.ndim - 1, -1, -1))` to reverse
     the dimensions of a tensor.
@@ -6919,7 +6937,7 @@ add_docstr_all(
 Returns a new tensor containing real values of the :attr:`self` tensor for a complex-valued input tensor.
 The returned tensor and :attr:`self` share the same underlying storage.
 
-Returns :attr:`self` if :attr:`self` is a real-valued tensor tensor.
+Returns :attr:`self` if :attr:`self` is a real-valued tensor.
 
 Example::
 

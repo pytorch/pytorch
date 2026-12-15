@@ -16,31 +16,39 @@ import tempfile
 import time
 import unittest
 import warnings
+from unittest import mock
 
 import torch
 import torch.utils.data.datapipes as dp
 from torch import multiprocessing as mp
 from torch._utils import ExceptionWrapper
-from torch.testing._internal.common_device_type import instantiate_device_type_tests
+from torch.testing._internal.common_device_type import (
+    instantiate_device_type_tests,
+    onlyAccelerator,
+    skipCUDAIf,
+    skipXPUIf,
+)
 from torch.testing._internal.common_utils import (
+    HardwareClassification,
+    instantiate_parametrized_tests,
     IS_CI,
     IS_JETSON,
+    IS_LINUX,
     IS_MACOS,
-    IS_S390X,
     IS_SANDCASTLE,
     IS_WINDOWS,
     load_tests,
     parametrize,
     run_tests,
+    skipIfCppFakeTensor,
     skipIfNoDill,
+    skipIfRocm,
     skipIfXpu,
     slowTest,
-    TEST_CUDA,
     TEST_NUMPY,
     TEST_WITH_ASAN,
     TEST_WITH_TSAN,
     TestCase,
-    xfailIfLinux,
 )
 from torch.utils.data import (
     _utils,
@@ -98,23 +106,41 @@ TEST_CUDA_IPC = (
     #    and not TEST_WITH_ROCM
 )  # https://github.com/pytorch/pytorch/issues/90940
 
-TEST_MULTIGPU = TEST_CUDA_IPC and torch.cuda.device_count() > 1
+# pin_memory requires an accelerator with a pinned memory allocator.
+# MPS reports as available but does not support pin_memory (see
+# https://github.com/pytorch/pytorch/issues/86060), so exclude it.
+TEST_PIN_MEMORY = torch.accelerator.is_available() and not (
+    (acc := torch.accelerator.current_accelerator()) is not None and acc.type == "mps"
+)
 
 # We want to use `spawn` if able because some of our tests check that the
 # data loader terminates gracefully. To prevent hanging in the testing
 # process, such data loaders are run in a separate subprocess.
 #
 # We also want to test the `pin_memory=True` configuration, thus `spawn` is
-# required to launch such processes and they initialize the CUDA context.
+# required to launch such processes and they initialize the accelerator context.
 #
 # Mixing different start method is a recipe for disaster (e.g., using a fork
 # `mp.Event` with a spawn `mp.Process` segfaults). So we set this globally
 # to avoid bugs.
-#
+
 # Get a multiprocessing context because some test / third party library will
 # set start_method when imported, and setting again triggers `RuntimeError`.
 mp = mp.get_context(method="spawn")
 
+# test_multiprocessing_contexts and test_nested_tensor_multiprocessing ask for
+# forkserver explicitly. On Python 3.14 that server imports __main__ before
+# os.fork(). Importing this module runs is_available() here and in
+# common_utils, which registers the accelerator at-fork handler, so every
+# worker forked from that server fails to initialize the accelerator.
+# Preload torch instead of __main__. Importing torch does not initialize the
+# accelerator (see test_lazy_init) and workers still share that import.
+# This is a test workaround. A user script that touches the accelerator at
+# import and then uses forkserver, explicitly or as the 3.14 default on
+# non-macOS POSIX, still fails. torch.utils.data and torch.multiprocessing
+# do not handle that case.
+if "forkserver" in torch.multiprocessing.get_all_start_methods():
+    torch.multiprocessing.set_forkserver_preload(["torch"])
 
 # 60s of timeout?
 # Yes, in environments where physical CPU resources are shared, e.g., CI, the
@@ -127,9 +153,12 @@ mp = mp.get_context(method="spawn")
 JOIN_TIMEOUT = 60.0  # seconds
 
 
-supported_multiprocessing_contexts = [None] + list(
-    torch.multiprocessing.get_all_start_methods()
-)
+# fork is unsafe on macOS: the objc runtime aborts forked children of multithreaded parents
+supported_multiprocessing_contexts = [None] + [
+    method
+    for method in torch.multiprocessing.get_all_start_methods()
+    if not (IS_MACOS and method in ("fork", "forkserver"))
+]
 
 
 # The following collate functions are defined globally here for pickle purposes.
@@ -160,6 +189,8 @@ def _sparse_coo_collate(b):
     "fork is not supported. Dying (set die_after_fork=0 to override)",
 )
 class TestDatasetRandomSplit(TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
     def test_lengths_must_equal_dataset_size(self):
         with self.assertRaises(ValueError):
             random_split([1, 2, 3, 4], [1, 2])
@@ -347,13 +378,14 @@ class TestDatasetRandomSplit(TestCase):
         self.assertEqual(subset_of_subset1[0:-1:2], dataset[idx[0:-1:2]])
 
 
-class CUDACountingDataset(Dataset):
-    def __init__(self, n):
+class DeviceCountingDataset(Dataset):
+    def __init__(self, n, device):
         super().__init__()
         self.n = n
+        self.device = device
 
     def __getitem__(self, i):
-        return torch.as_tensor(i, device="cuda")
+        return torch.as_tensor(i, device=self.device)
 
     def __len__(self):
         return self.n
@@ -389,6 +421,8 @@ class CountingIterableDataset(IterableDataset):
     "fork is not supported. Dying (set die_after_fork=0 to override)",
 )
 class TestTensorDataset(TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
     def test_len(self):
         source = TensorDataset(torch.randn(15, 10, 2, 3, 4, 5), torch.randperm(15))
         self.assertEqual(len(source), 15)
@@ -443,6 +477,8 @@ class TestTensorDataset(TestCase):
     "fork is not supported. Dying (set die_after_fork=0 to override)",
 )
 class TestStackDataset(TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
     def test_empty(self):
         with self.assertRaisesRegex(
             ValueError, "At least one dataset should be passed"
@@ -583,6 +619,8 @@ class TestStackDataset(TestCase):
     "fork is not supported. Dying (set die_after_fork=0 to override)",
 )
 class TestConcatDataset(TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
     def test_concat_two_singletons(self):
         result = ConcatDataset([[0], [1]])
         self.assertEqual(2, len(result))
@@ -1084,22 +1122,7 @@ def _test_worker_info_init_fn(worker_id):
         raise AssertionError("worker_info should have correct dataset copy")
     if hasattr(dataset, "value"):
         raise AssertionError("worker_info should have correct dataset copy")
-    # test that WorkerInfo attributes are read-only
-    try:
-        worker_info.id = 3999
-    except RuntimeError as e:
-        if str(e) != "Cannot assign attributes to WorkerInfo objects":
-            raise AssertionError(
-                "Expected RuntimeError for WorkerInfo attribute assignment"
-            ) from None
-    try:
-        worker_info.a = 3
-    except RuntimeError as e:
-        if str(e) != "Cannot assign attributes to WorkerInfo objects":
-            raise AssertionError(
-                "Expected RuntimeError for WorkerInfo attribute assignment"
-            ) from None
-    for k in ["id", "num_workers", "seed", "dataset"]:
+    for k in ["id", "num_workers", "seed", "dataset", "rng"]:
         if f"{k}=" not in repr(worker_info):
             raise AssertionError(f"Expected {k} in worker_info repr")
     dataset.value = [worker_id, os.getpid()]
@@ -1119,10 +1142,10 @@ def _test_get_worker_info():
         worker_init_fn=_test_worker_info_init_fn,
     )
     it = iter(dataloader)
+    worker_pids = [w.pid for w in it._workers]
     data = []
     for d in it:
         data.append(d)  # noqa: PERF402
-    worker_pids = [w.pid for w in it._workers]
     data = torch.cat(data, 0)
     for d in data:
         # each `d` is a [worker_id, worker_pid] pair, which is set in
@@ -1230,6 +1253,11 @@ def filter_len(row):
     "DataLoader tests hang in ASAN, see: https://github.com/pytorch/pytorch/issues/66223",
 )
 class TestDataLoader(TestCase):
+    # No hw_classification: several tests also pin memory when an accelerator is
+    # present, so the class can't be GENERIC until those are split out. Its tests
+    # take no device parameter and the class doesn't use
+    # instantiate_device_type_tests, so it isn't ACCELERATOR either.
+
     def setUp(self):
         super().setUp()
         self.data = torch.randn(100, 2, 3, 5)
@@ -1398,11 +1426,11 @@ except RuntimeError as e:
                 num_workers=num_workers,
                 batch_size=None,
                 sampler=sampler,
-                pin_memory=TEST_CUDA,
+                pin_memory=TEST_PIN_MEMORY,
             )
             self.assertFalse(dl._auto_collation)
             samples = list(dl)
-            self.assertEqual(samples[0].is_pinned(), TEST_CUDA)
+            self.assertEqual(samples[0].is_pinned(), TEST_PIN_MEMORY)
             self.assertEqual(set(torch.cat(samples, 0).tolist()), set(range(n)))
 
     def test_growing_dataset(self):
@@ -1413,41 +1441,22 @@ except RuntimeError as e:
         self.assertEqual(len(dataloader_seq), 5)
         self.assertEqual(len(dataloader_shuffle), 5)
 
-    @unittest.skipIf(not TEST_CUDA, "CUDA unavailable")
+    @unittest.skipIf(not TEST_PIN_MEMORY, "pin_memory requires accelerator")
     def test_sequential_pin_memory(self):
         loader = self._get_data_loader(self.dataset, batch_size=2, pin_memory=True)
         for input, target in loader:
             self.assertTrue(input.is_pinned())
             self.assertTrue(target.is_pinned())
 
-    @unittest.skipIf(not TEST_CUDA_IPC, "CUDA IPC not available")
-    def test_multiple_dataloaders(self):
-        for multiprocessing_context in supported_multiprocessing_contexts:
-            loader1_it = iter(self._get_data_loader(self.dataset, num_workers=1))
-            loader2_it = iter(
-                self._get_data_loader(
-                    self.dataset,
-                    num_workers=2,
-                    multiprocessing_context=multiprocessing_context,
-                )
-            )
-            next(loader1_it)
-            next(loader1_it)
-            next(loader2_it)
-            next(loader2_it)
-            next(loader1_it)
-            next(loader2_it)
-            del loader1_it
-            del loader2_it
-
-    # This case pass on Intel GPU, but currently expected failure on other device,
-    # please don't forget to remove this skip when remove the xfailIfLinux.
     @skipIfXpu
-    # This case passes on s390x too.
-    # please don't forget to remove this skip when remove the xfailIfLinux.
-    @unittest.skipIf(IS_S390X, "Unexpectedly succeeds on s390x")
-    # https://github.com/pytorch/pytorch/issues/128551
-    @xfailIfLinux
+    # Test that DataLoader properly handles worker segfaults
+    # Note: This test has inconsistent behavior across Linux distributions:
+    # - Passes on RHEL 9.6 (segfault triggers correctly)
+    # - Fails on Ubuntu (process may not terminate as expected)
+    # Skipping on Linux due to kernel/distribution-dependent segfault behavior.
+    @unittest.skipIf(
+        IS_LINUX, "Segfault behavior is inconsistent across Linux distributions"
+    )
     def test_segfault(self):
         p = ErrorTrackingProcess(target=_test_segfault)
         p.start()
@@ -1490,10 +1499,10 @@ except RuntimeError as e:
             p.terminate()
 
     def test_timeout(self):
-        if TEST_CUDA:
-            # This test runs in a subprocess, which can only initialize CUDA with spawn.
-            # _test_timeout_pin_memory with pin_memory=True initializes CUDA when the iterator is
-            # constructed.
+        if TEST_PIN_MEMORY:
+            # This test runs in a subprocess, which can only initialize the
+            # accelerator with spawn. _test_timeout_pin_memory with pin_memory=True
+            # initializes the accelerator when the iterator is constructed.
             targets = (_test_timeout, _test_timeout_pin_memory)
         else:
             targets = (_test_timeout,)
@@ -1909,105 +1918,6 @@ except RuntimeError as e:
         ):
             list(iter(ChainDataset([dataset1, self.dataset])))
 
-    @unittest.skipIf(not TEST_CUDA_IPC, "CUDA IPC not available")
-    def test_multiprocessing_contexts(self):
-        reference = [
-            torch.arange(3),
-            torch.arange(3, 6),
-            torch.arange(6, 9),
-            torch.arange(9, 11),
-        ]
-        counting_ds_n = 11
-        dl_common_args = dict(num_workers=3, batch_size=3, pin_memory=(not TEST_CUDA))
-        for ctx in supported_multiprocessing_contexts:
-            # windows and jetson devices don't support sharing cuda tensor; ROCm does not yet fully support IPC
-            if (
-                ctx in ["spawn", "forkserver"]
-                and TEST_CUDA
-                and not IS_WINDOWS
-                and not IS_JETSON
-            ):
-                ds_cls = CUDACountingDataset
-            else:
-                ds_cls = CountingDataset
-            self.assertEqual(
-                reference,
-                list(
-                    self._get_data_loader(
-                        ds_cls(counting_ds_n),
-                        multiprocessing_context=ctx,
-                        **dl_common_args,
-                    )
-                ),
-            )
-            if ctx is not None:
-                # test ctx object
-                ctx = mp.get_context(ctx)
-                self.assertEqual(
-                    reference,
-                    list(
-                        self._get_data_loader(
-                            ds_cls(counting_ds_n),
-                            multiprocessing_context=ctx,
-                            **dl_common_args,
-                        )
-                    ),
-                )
-
-    def _test_multiprocessing_iterdatapipe(self, with_dill):
-        # Testing to make sure that function from global scope (e.g. imported from library) can be serialized
-        # and used with multiprocess DataLoader
-
-        reference = [
-            torch.as_tensor([[2, 3, 4, 5]], dtype=torch.int64),
-            torch.as_tensor([[2, 3, 4, 5]], dtype=torch.int64),
-        ]
-        datapipe: IterDataPipe = IterableWrapper([[1, 2, 3, 4], [1, 2, 3, 4, 5, 6]])
-        datapipe = datapipe.map(row_processor)
-        datapipe = (
-            datapipe.filter(lambda row: len(row) == 4)
-            if with_dill
-            else datapipe.filter(filter_len)
-        )
-
-        dl_common_args = dict(
-            num_workers=2, batch_size=2, shuffle=True, pin_memory=(not TEST_CUDA)
-        )
-        for ctx in supported_multiprocessing_contexts:
-            self.assertEqual(
-                reference,
-                [
-                    t.type(torch.int64)
-                    for t in self._get_data_loader(
-                        datapipe, multiprocessing_context=ctx, **dl_common_args
-                    )
-                ],
-            )
-            if ctx is not None:
-                # test ctx object
-                ctx = mp.get_context(ctx)
-                self.assertEqual(
-                    reference,
-                    [
-                        t.type(torch.int64)
-                        for t in self._get_data_loader(
-                            datapipe, multiprocessing_context=ctx, **dl_common_args
-                        )
-                    ],
-                )
-
-    @skipIfNoNumpy
-    @unittest.skipIf(not TEST_CUDA_IPC, "CUDA IPC not available")
-    def test_multiprocessing_iterdatapipe(self):
-        self._test_multiprocessing_iterdatapipe(with_dill=False)
-
-    @unittest.expectedFailure
-    @skipIfNoNumpy
-    @unittest.skipIf(not TEST_CUDA_IPC, "CUDA IPC not available")
-    @skipIfNoDill
-    def test_multiprocessing_iterdatapipe_with_dill(self):
-        self._test_multiprocessing_iterdatapipe(with_dill=True)
-
     def test_worker_seed(self):
         num_workers = 6
         batch_size = 1
@@ -2422,7 +2332,7 @@ except RuntimeError as e:
         self._test_batch_sampler(num_workers=4)
         self._test_batch_sampler(num_workers=4, multiprocessing_context="spawn")
 
-    @unittest.skipIf(not TEST_CUDA, "CUDA unavailable")
+    @unittest.skipIf(not TEST_PIN_MEMORY, "pin_memory requires accelerator")
     def test_shuffle_pin_memory(self):
         loader = self._get_data_loader(
             self.dataset, batch_size=2, shuffle=True, num_workers=4, pin_memory=True
@@ -2634,7 +2544,7 @@ except RuntimeError as e:
     @unittest.skipIf(IS_WINDOWS, "FIXME: stuck test")
     def test_partial_workers(self):
         r"""Check that workers exit even if the iterator is not exhausted."""
-        if TEST_CUDA:
+        if TEST_PIN_MEMORY:
             pin_memory_configs = (True, False)
         else:
             pin_memory_configs = (False,)
@@ -2684,10 +2594,11 @@ except RuntimeError as e:
             # not be called before process end. It is important to see that the
             # processes still exit in both cases.
 
-            if pin_memory and (not TEST_CUDA or IS_WINDOWS):
-                # This test runs in a subprocess, which can only initialize CUDA with spawn.
-                # DataLoader with pin_memory=True initializes CUDA when its iterator is constructed.
-                # For windows, pin_memory sometimes causes CUDA oom.
+            if pin_memory and (not TEST_PIN_MEMORY or IS_WINDOWS):
+                # This test runs in a subprocess, which can only initialize the
+                # accelerator with spawn. DataLoader with pin_memory=True initializes
+                # the accelerator when its iterator is constructed.
+                # For windows, pin_memory sometimes causes OOM.
                 continue
 
             # `exit_method` controls the way the loader process ends.
@@ -3072,15 +2983,19 @@ except RuntimeError as e:
             dataloader = DataLoader(self.dataset, batch_size=2, num_workers=1000)
 
 
-class TestDataLoaderDeviceType(TestCase):
+class TestDataLoaderDevice(TestCase):
+    hw_classification = HardwareClassification.ACCELERATOR
+
+    @skipIfCppFakeTensor("no nested tensor support")
     @parametrize(
         "context",
         [ctx for ctx in supported_multiprocessing_contexts if ctx is not None],
     )
-    @unittest.skipIf(not TEST_CUDA_IPC, "CUDA IPC not available")
+    @skipCUDAIf(not TEST_CUDA_IPC, "CUDA IPC not available")
+    @skipXPUIf(True, "https://github.com/intel/torch-xpu-ops/issues/3000")
     def test_nested_tensor_multiprocessing(self, device, context):
-        # The 'fork' multiprocessing context doesn't work for CUDA so skip it
-        if "cuda" in device and context == "fork":
+        # The 'fork' multiprocessing context doesn't work for accelerators so skip it
+        if device != "cpu" and context == "fork":
             self.skipTest(
                 f"{context} multiprocessing context not supported for {device}"
             )
@@ -3091,7 +3006,7 @@ class TestDataLoaderDeviceType(TestCase):
         ]
 
         pin_memory_settings = [False]
-        if device == "cpu" and torch.cuda.is_available():
+        if device == "cpu" and TEST_PIN_MEMORY:
             pin_memory_settings.append(True)
 
         for pin_memory in pin_memory_settings:
@@ -3121,14 +3036,16 @@ class TestDataLoaderDeviceType(TestCase):
 
             next(iter(loader))
 
+    @skipIfRocm(msg="https://github.com/pytorch/pytorch/issues/179979")
     @parametrize(
         "context",
         [ctx for ctx in supported_multiprocessing_contexts if ctx is not None],
     )
-    @unittest.skipIf(not TEST_CUDA_IPC, "CUDA IPC not available")
+    @skipCUDAIf(not TEST_CUDA_IPC, "CUDA IPC not available")
+    @skipXPUIf(True, "https://github.com/intel/torch-xpu-ops/issues/3000")
     def test_sparse_tensor_multiprocessing(self, device, context):
-        # The 'fork' multiprocessing context doesn't work for CUDA so skip it
-        if "cuda" in device and context == "fork":
+        # The 'fork' multiprocessing context doesn't work for accelerators so skip it
+        if device != "cpu" and context == "fork":
             self.skipTest(
                 f"{context} multiprocessing context not supported for {device}"
             )
@@ -3136,7 +3053,7 @@ class TestDataLoaderDeviceType(TestCase):
         dataset = [torch.randn(5, 5).to_sparse().to(device) for _ in range(10)]
 
         pin_memory_settings = [False]
-        if device == "cpu" and torch.cuda.is_available():
+        if device == "cpu" and TEST_PIN_MEMORY:
             pin_memory_settings.append(True)
 
         for pin_memory in pin_memory_settings:
@@ -3152,11 +3069,76 @@ class TestDataLoaderDeviceType(TestCase):
             for i, batch in enumerate(loader):
                 self.assertEqual(batch[0], dataset[i])
 
+    @onlyAccelerator
+    def test_pin_memory_for_device(self, device):
+        # pin_memory pins to the current accelerator automatically;
+        # @onlyAccelerator ensures this runs only when one is present.
+        dataset = [torch.randn(3, 5) for _ in range(10)]
+        loader = DataLoader(dataset, batch_size=2, pin_memory=True)
+        for batch in loader:
+            self.assertTrue(batch[0].is_pinned())
+
+    @onlyAccelerator
+    @unittest.skipIf(
+        TEST_WITH_TSAN,
+        "Fails with TSAN with the following error: starting new threads after multi-threaded "
+        "fork is not supported. Dying (set die_after_fork=0 to override)",
+    )
+    def test_string_shuffle_pin_memory(self, device):
+        loader = DataLoader(
+            StringDataset(), batch_size=2, shuffle=True, num_workers=4, pin_memory=True
+        )
+        for s, n in loader:
+            self.assertIsInstance(s[0], str)
+            self.assertTrue(n.is_pinned())
+
+    @onlyAccelerator
+    @unittest.skipIf(
+        TEST_WITH_TSAN,
+        "Fails with TSAN with the following error: starting new threads after multi-threaded "
+        "fork is not supported. Dying (set die_after_fork=0 to override)",
+    )
+    def test_dataloader_with_namedtuple_pin_memory(self, device):
+        _check_namedtuple_loader(self, pin_memory=True)
+
+    @onlyAccelerator
+    @unittest.skipIf(
+        TEST_WITH_TSAN,
+        "Fails with TSAN with the following error: starting new threads after multi-threaded "
+        "fork is not supported. Dying (set die_after_fork=0 to override)",
+    )
+    @parametrize("num_workers", [0, 1])
+    def test_custom_batch_pin(self, device, num_workers):
+        inps = torch.arange(10 * 5, dtype=torch.float32).view(10, 5)
+        tgts = torch.arange(10 * 5, dtype=torch.float32).view(10, 5)
+        dataset = TensorDataset(inps, tgts)
+        test_cases = [
+            (collate_wrapper, self_module.SimpleCustomBatch),
+            (collate_into_packed_sequence, torch.nn.utils.rnn.PackedSequence),
+            (
+                collate_into_packed_sequence_batch_first,
+                torch.nn.utils.rnn.PackedSequence,
+            ),
+        ]
+        for collate_fn, elem_cls in test_cases:
+            loader = DataLoader(
+                dataset,
+                batch_size=2,
+                collate_fn=collate_fn,
+                pin_memory=True,
+                num_workers=num_workers,
+            )
+            for sample in loader:
+                self.assertIsInstance(sample, elem_cls)
+                self.assertTrue(sample.is_pinned())
+
 
 class IntegrationTestDataLoaderDataPipe(TestCase):
     r"""
     Verify the behavior of a certain ``DataPipes`` with ``DataLoader``
     """
+
+    hw_classification = HardwareClassification.GENERIC
 
     def test_shuffler_iterdatapipe(self):
         r"""
@@ -3223,26 +3205,6 @@ class StringDataset(Dataset):
         return (self.s[ndx], ndx)
 
 
-@unittest.skipIf(
-    TEST_WITH_TSAN,
-    "Fails with TSAN with the following error: starting new threads after multi-threaded "
-    "fork is not supported. Dying (set die_after_fork=0 to override)",
-)
-class TestStringDataLoader(TestCase):
-    def setUp(self):
-        super().setUp()
-        self.dataset = StringDataset()
-
-    @unittest.skipIf(not TEST_CUDA, "CUDA unavailable")
-    def test_shuffle_pin_memory(self):
-        loader = DataLoader(
-            self.dataset, batch_size=2, shuffle=True, num_workers=4, pin_memory=True
-        )
-        for s, n in loader:
-            self.assertIsInstance(s[0], str)
-            self.assertTrue(n.is_pinned())
-
-
 class DictDataset(Dataset):
     def __len__(self):
         return 4
@@ -3260,6 +3222,8 @@ class DictDataset(Dataset):
     "fork is not supported. Dying (set die_after_fork=0 to override)",
 )
 class TestDictDataLoader(TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
     def setUp(self):
         super().setUp()
         self.dataset = DictDataset()
@@ -3297,33 +3261,54 @@ class TestDictDataLoader(TestCase):
                 self.assertEqual(n[0], idx)
                 self.assertEqual(n[1], idx + 1)
 
-    @unittest.skipIf(not TEST_CUDA, "CUDA unavailable")
+    @unittest.skipIf(TEST_PIN_MEMORY, "test requires no accelerator")
+    def test_pin_memory_no_accelerator(self):
+        loader = DataLoader(self.dataset, batch_size=2, pin_memory=True)
+        for sample in loader:
+            self.assertFalse(sample["a_tensor"].is_pinned())
+            self.assertFalse(sample["another_dict"]["a_number"].is_pinned())
+
+
+@unittest.skipIf(
+    TEST_WITH_TSAN,
+    "Fails with TSAN with the following error: starting new threads after multi-threaded "
+    "fork is not supported. Dying (set die_after_fork=0 to override)",
+)
+class TestDictDataLoaderDevice(TestCase):
+    hw_classification = HardwareClassification.ACCELERATOR
+
+    def setUp(self):
+        super().setUp()
+        self.dataset = DictDataset()
+
+    @unittest.skipIf(not TEST_PIN_MEMORY, "pin_memory requires accelerator")
     def test_pin_memory(self):
         loader = DataLoader(self.dataset, batch_size=2, pin_memory=True)
         for sample in loader:
             self.assertTrue(sample["a_tensor"].is_pinned())
             self.assertTrue(sample["another_dict"]["a_number"].is_pinned())
 
-    @skipIfXpu
-    @unittest.skipIf(TEST_CUDA, "Test for when CUDA is not available")
-    def test_pin_memory_no_cuda(self):
-        loader = DataLoader(self.dataset, batch_size=2, pin_memory=True)
-        for sample in loader:
-            self.assertFalse(sample["a_tensor"].is_pinned())
-            self.assertFalse(sample["another_dict"]["a_number"].is_pinned())
-
-    @unittest.skipIf(not TEST_CUDA, "CUDA unavailable")
+    @unittest.skipIf(not TEST_PIN_MEMORY, "pin_memory requires accelerator")
     def test_pin_memory_device(self):
-        loader = DataLoader(
-            self.dataset, batch_size=2, pin_memory=True, pin_memory_device="cuda"
-        )
-        for sample in loader:
-            self.assertTrue(sample["a_tensor"].is_pinned())
-            self.assertTrue(sample["another_dict"]["a_number"].is_pinned())
+        # pin_memory_device is deprecated; verify the deprecation warning fires
+        # and that pin_memory still works via the current accelerator.
+        acc_type = torch.accelerator.current_accelerator().type
+        with self.assertWarnsRegex(UserWarning, "pin_memory_device is deprecated"):
+            loader = DataLoader(
+                self.dataset,
+                batch_size=2,
+                pin_memory=True,
+                pin_memory_device=acc_type,
+            )
+            for sample in loader:
+                self.assertTrue(sample["a_tensor"].is_pinned())
+                self.assertTrue(sample["another_dict"]["a_number"].is_pinned())
 
-    @unittest.skipIf(not TEST_CUDA, "CUDA unavailable")
+    @unittest.skipIf(not TEST_PIN_MEMORY, "pin_memory requires accelerator")
     def test_pin_memory_with_only_device(self):
-        loader = DataLoader(self.dataset, batch_size=2, pin_memory_device="cuda")
+        # pin_memory_device alone (without pin_memory=True) should not pin tensors.
+        acc_type = torch.accelerator.current_accelerator().type
+        loader = DataLoader(self.dataset, batch_size=2, pin_memory_device=acc_type)
         for sample in loader:
             self.assertFalse(sample["a_tensor"].is_pinned())
             self.assertFalse(sample["another_dict"]["a_number"].is_pinned())
@@ -3354,6 +3339,9 @@ class DummyDataset(torch.utils.data.Dataset):
     "fork is not supported. Dying (set die_after_fork=0 to override)",
 )
 class TestDataLoaderPersistentWorkers(TestDataLoader):
+    # No hw_classification, like TestDataLoader: besides the inherited tests, it
+    # has its own tests that pin memory when an accelerator is present.
+
     def setUp(self):
         super().setUp()
         self.persistent_workers = True
@@ -3402,10 +3390,114 @@ except RuntimeError as e:
             ]
         )
 
+    @unittest.skipIf(not TEST_PIN_MEMORY, "pin_memory requires accelerator")
+    def test_persistent_workers_pin_memory_atexit_registered_once(self):
+        import atexit
+        import weakref
+
+        cleanup_callback = dataloader._MultiProcessingDataLoaderIter._clean_up_persistent_workers_atexit
+        register_spy = mock.Mock(wraps=atexit.register)
+        persistent_workers_atexit = weakref.WeakSet()
+
+        with (
+            mock.patch("atexit.register", register_spy),
+            mock.patch.object(
+                dataloader, "_persistent_workers_atexit_registered", False
+            ),
+            mock.patch.object(
+                dataloader, "_persistent_workers_atexit", persistent_workers_atexit
+            ),
+        ):
+            for _ in range(8):
+                loader = self._get_data_loader(
+                    self.dataset, batch_size=2, num_workers=1, pin_memory=True
+                )
+                it = iter(loader)
+                next(it)
+                loader_ref = weakref.ref(loader)
+                it_ref = weakref.ref(it)
+                del it
+                del loader
+                gc.collect()
+                self.assertIsNone(it_ref())
+                self.assertIsNone(loader_ref())
+
+        self.assertEqual(len(persistent_workers_atexit), 0)
+        self.assertEqual(
+            sum(
+                1
+                for call in register_spy.call_args_list
+                if call.args and call.args[0] is cleanup_callback
+            ),
+            1,
+        )
+
+    @unittest.skipIf(not TEST_PIN_MEMORY, "pin_memory requires accelerator")
+    def test_persistent_workers_pin_memory_atexit_uses_iterator_shutdown(self):
+        import weakref
+
+        with (
+            mock.patch.object(
+                dataloader, "_persistent_workers_atexit_registered", True
+            ),
+            mock.patch.object(
+                dataloader, "_persistent_workers_atexit", weakref.WeakSet()
+            ),
+        ):
+            loader = self._get_data_loader(
+                self.dataset, batch_size=2, num_workers=1, pin_memory=True
+            )
+            it = iter(loader)
+            next(it)
+
+            shutdown_workers_spy = mock.Mock(wraps=it._shutdown_workers)
+
+            with mock.patch.object(
+                it,
+                "_shutdown_workers",
+                shutdown_workers_spy,
+            ):
+                dataloader._MultiProcessingDataLoaderIter._clean_up_persistent_workers_atexit()
+
+            self.assertEqual(shutdown_workers_spy.call_count, 1)
+
+    @unittest.skipIf(not HAS_PSUTIL, "psutil not found")
+    @unittest.skipIf(not IS_LINUX, "fd counting is only reliable on Linux")
+    @unittest.skipIf(not TEST_PIN_MEMORY, "pin_memory requires accelerator")
+    def test_persistent_workers_pin_memory_fd_does_not_grow_linearly(self):
+        proc = psutil.Process()
+
+        def run_loader_once() -> None:
+            import weakref
+
+            loader = self._get_data_loader(
+                self.dataset,
+                batch_size=2,
+                num_workers=1,
+                pin_memory=True,
+            )
+            it = iter(loader)
+            next(it)
+            loader_ref = weakref.ref(loader)
+            it_ref = weakref.ref(it)
+            del it
+            del loader
+            gc.collect()
+            self.assertIsNone(it_ref())
+            self.assertIsNone(loader_ref())
+            time.sleep(0.05)
+
+        run_loader_once()
+        baseline_fds = proc.num_fds()
+        for _ in range(15):
+            run_loader_once()
+        after_fds = proc.num_fds()
+        self.assertLessEqual(after_fds, baseline_fds + 8)
+
     def test_dataset_not_reset(self):
         dataset = DummyDataset()
         pin_memory_configs = [False]
-        if TEST_CUDA:
+        if TEST_PIN_MEMORY:
             pin_memory_configs.append(True)
         for pin_memory in pin_memory_configs:
             dataloader = self._get_data_loader(
@@ -3465,6 +3557,171 @@ if __name__ == '__main__':
         )
 
 
+@unittest.skipIf(
+    TEST_WITH_TSAN,
+    "Fails with TSAN with the following error: starting new threads after multi-threaded "
+    "fork is not supported. Dying (set die_after_fork=0 to override)",
+)
+@unittest.skipIf(
+    TEST_WITH_ASAN,
+    "DataLoader tests hang in ASAN, see: https://github.com/pytorch/pytorch/issues/66223",
+)
+class TestDataLoaderMultiProcessing(TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
+    def setUp(self):
+        super().setUp()
+        self.data = torch.randn(100, 2, 3, 5)
+        self.labels = torch.randperm(50).repeat(2)
+        self.dataset = TensorDataset(self.data, self.labels)
+
+    @parametrize("persistent_workers", [False, True])
+    @unittest.skipIf(IS_JETSON, "Not working on Jetson")
+    def test_multiple_dataloaders(self, persistent_workers):
+        for multiprocessing_context in supported_multiprocessing_contexts:
+            loader1_it = iter(
+                DataLoader(
+                    self.dataset,
+                    num_workers=1,
+                    persistent_workers=persistent_workers,
+                )
+            )
+            loader2_it = iter(
+                DataLoader(
+                    self.dataset,
+                    num_workers=2,
+                    multiprocessing_context=multiprocessing_context,
+                    persistent_workers=persistent_workers,
+                )
+            )
+            next(loader1_it)
+            next(loader1_it)
+            next(loader2_it)
+            next(loader2_it)
+            next(loader1_it)
+            next(loader2_it)
+            del loader1_it
+            del loader2_it
+
+    def _test_multiprocessing_iterdatapipe(self, with_dill, persistent_workers):
+        # Testing to make sure that function from global scope (e.g. imported from library) can be serialized
+        # and used with multiprocess DataLoader
+
+        reference = [
+            torch.as_tensor([[2, 3, 4, 5]], dtype=torch.int64),
+            torch.as_tensor([[2, 3, 4, 5]], dtype=torch.int64),
+        ]
+        datapipe: IterDataPipe = IterableWrapper([[1, 2, 3, 4], [1, 2, 3, 4, 5, 6]])
+        datapipe = datapipe.map(row_processor)
+        datapipe = (
+            datapipe.filter(lambda row: len(row) == 4)
+            if with_dill
+            else datapipe.filter(filter_len)
+        )
+
+        dl_common_args = dict(
+            num_workers=2,
+            batch_size=2,
+            shuffle=True,
+            pin_memory=False,
+            persistent_workers=persistent_workers,
+        )
+        for ctx in supported_multiprocessing_contexts:
+            self.assertEqual(
+                reference,
+                [
+                    t.type(torch.int64)
+                    for t in DataLoader(
+                        datapipe, multiprocessing_context=ctx, **dl_common_args
+                    )
+                ],
+            )
+            if ctx is not None:
+                # test ctx object
+                ctx = mp.get_context(ctx)
+                self.assertEqual(
+                    reference,
+                    [
+                        t.type(torch.int64)
+                        for t in DataLoader(
+                            datapipe, multiprocessing_context=ctx, **dl_common_args
+                        )
+                    ],
+                )
+
+    @parametrize("persistent_workers", [False, True])
+    @skipIfNoNumpy
+    @unittest.skipIf(IS_JETSON, "Not working on Jetson")
+    def test_multiprocessing_iterdatapipe(self, persistent_workers):
+        self._test_multiprocessing_iterdatapipe(
+            with_dill=False, persistent_workers=persistent_workers
+        )
+
+    @parametrize("persistent_workers", [False, True])
+    @unittest.expectedFailure
+    @skipIfNoNumpy
+    @unittest.skipIf(IS_JETSON, "Not working on Jetson")
+    @skipIfNoDill
+    def test_multiprocessing_iterdatapipe_with_dill(self, persistent_workers):
+        self._test_multiprocessing_iterdatapipe(
+            with_dill=True, persistent_workers=persistent_workers
+        )
+
+
+@unittest.skipIf(
+    TEST_WITH_TSAN,
+    "Fails with TSAN with the following error: starting new threads after multi-threaded "
+    "fork is not supported. Dying (set die_after_fork=0 to override)",
+)
+@unittest.skipIf(
+    TEST_WITH_ASAN,
+    "DataLoader tests hang in ASAN, see: https://github.com/pytorch/pytorch/issues/66223",
+)
+class TestDataLoaderMultiProcessingDevice(TestCase):
+    hw_classification = HardwareClassification.ACCELERATOR
+
+    @parametrize("persistent_workers", [False, True])
+    @skipCUDAIf(not TEST_CUDA_IPC, "CUDA IPC not available")
+    @skipXPUIf(True, "https://github.com/intel/torch-xpu-ops/issues/3000")
+    def test_multiprocessing_contexts(self, device, persistent_workers):
+        reference = [
+            torch.arange(3),
+            torch.arange(3, 6),
+            torch.arange(6, 9),
+            torch.arange(9, 11),
+        ]
+        counting_ds_n = 11
+        dl_common_args = dict(
+            num_workers=3,
+            batch_size=3,
+            pin_memory=False,
+            persistent_workers=persistent_workers,
+        )
+        for ctx in supported_multiprocessing_contexts:
+            # windows and jetson devices don't support sharing accelerator tensors;
+            # ROCm does not yet fully support IPC
+            if (
+                ctx in ["spawn", "forkserver"]
+                and device != "cpu"
+                and not IS_WINDOWS
+                and not IS_JETSON
+            ):
+                ds = DeviceCountingDataset(counting_ds_n, device)
+            else:
+                ds = CountingDataset(counting_ds_n)
+            self.assertEqual(
+                reference,
+                list(DataLoader(ds, multiprocessing_context=ctx, **dl_common_args)),
+            )
+            if ctx is not None:
+                # test ctx object
+                ctx = mp.get_context(ctx)
+                self.assertEqual(
+                    reference,
+                    list(DataLoader(ds, multiprocessing_context=ctx, **dl_common_args)),
+                )
+
+
 class NamedTupleDataset(Dataset):
     from collections import namedtuple
 
@@ -3482,32 +3739,35 @@ class NamedTupleDataset(Dataset):
         )
 
 
+def _check_namedtuple_loader(test_case, pin_memory):
+    dataset = NamedTupleDataset()
+    # auto-collation
+    loader = DataLoader(dataset, batch_size=2, pin_memory=pin_memory)
+    for batch in loader:
+        test_case.assertIsInstance(batch, NamedTupleDataset.Batch)
+        test_case.assertEqual(batch.random_tensor.is_pinned(), pin_memory)
+        test_case.assertIsInstance(batch.data, NamedTupleDataset.Data)
+        test_case.assertIsInstance(batch.data.positive, torch.Tensor)
+        test_case.assertEqual(batch.data.positive.is_pinned(), pin_memory)
+    # no auto-collation
+    loader = DataLoader(dataset, batch_size=None, pin_memory=pin_memory)
+    for batch in loader:
+        test_case.assertIsInstance(batch, NamedTupleDataset.Batch)
+        test_case.assertEqual(batch.random_tensor.is_pinned(), pin_memory)
+        test_case.assertIsInstance(batch.data, NamedTupleDataset.Data)
+        test_case.assertNotIsInstance(batch.data.positive, torch.Tensor)
+
+
 @unittest.skipIf(
     TEST_WITH_TSAN,
     "Fails with TSAN with the following error: starting new threads after multi-threaded "
     "fork is not supported. Dying (set die_after_fork=0 to override)",
 )
 class TestNamedTupleDataLoader(TestCase):
-    def setUp(self):
-        super().setUp()
-        self.dataset = NamedTupleDataset()
+    hw_classification = HardwareClassification.GENERIC
 
     def test_dataloader_with_namedtuple(self):
-        # auto-collation
-        loader = DataLoader(self.dataset, batch_size=2, pin_memory=TEST_CUDA)
-        for batch in loader:
-            self.assertIsInstance(batch, NamedTupleDataset.Batch)
-            self.assertEqual(batch.random_tensor.is_pinned(), TEST_CUDA)
-            self.assertIsInstance(batch.data, NamedTupleDataset.Data)
-            self.assertIsInstance(batch.data.positive, torch.Tensor)
-            self.assertEqual(batch.data.positive.is_pinned(), TEST_CUDA)
-        # no auto-collation
-        loader = DataLoader(self.dataset, batch_size=None, pin_memory=TEST_CUDA)
-        for batch in loader:
-            self.assertIsInstance(batch, NamedTupleDataset.Batch)
-            self.assertEqual(batch.random_tensor.is_pinned(), TEST_CUDA)
-            self.assertIsInstance(batch.data, NamedTupleDataset.Data)
-            self.assertNotIsInstance(batch.data.positive, torch.Tensor)
+        _check_namedtuple_loader(self, pin_memory=False)
 
 
 class SimpleCustomBatch:
@@ -3551,59 +3811,6 @@ def collate_into_packed_sequence_batch_first(batch):
     )
 
 
-@unittest.skipIf(
-    TEST_WITH_TSAN,
-    "Fails with TSAN with the following error: starting new threads after multi-threaded "
-    "fork is not supported. Dying (set die_after_fork=0 to override)",
-)
-class TestCustomPinFn(TestCase):
-    def setUp(self):
-        super().setUp()
-        inps = torch.arange(10 * 5, dtype=torch.float32).view(10, 5)
-        tgts = torch.arange(10 * 5, dtype=torch.float32).view(10, 5)
-        self.dataset = TensorDataset(inps, tgts)
-
-    @unittest.skipIf(not TEST_CUDA, "CUDA unavailable")
-    def test_custom_batch_pin(self):
-        test_cases = [
-            (collate_wrapper, self_module.SimpleCustomBatch),
-            (collate_into_packed_sequence, torch.nn.utils.rnn.PackedSequence),
-            (
-                collate_into_packed_sequence_batch_first,
-                torch.nn.utils.rnn.PackedSequence,
-            ),
-        ]
-        for collate_fn, elem_cls in test_cases:
-            loader = DataLoader(
-                self.dataset, batch_size=2, collate_fn=collate_fn, pin_memory=True
-            )
-            for sample in loader:
-                self.assertIsInstance(sample, elem_cls)
-                self.assertTrue(sample.is_pinned())
-
-    @unittest.skipIf(not TEST_CUDA, "CUDA unavailable")
-    def test_custom_batch_pin_worker(self):
-        test_cases = [
-            (collate_wrapper, self_module.SimpleCustomBatch),
-            (collate_into_packed_sequence, torch.nn.utils.rnn.PackedSequence),
-            (
-                collate_into_packed_sequence_batch_first,
-                torch.nn.utils.rnn.PackedSequence,
-            ),
-        ]
-        for collate_fn, elem_cls in test_cases:
-            loader = DataLoader(
-                self.dataset,
-                batch_size=2,
-                collate_fn=collate_fn,
-                pin_memory=True,
-                num_workers=1,
-            )
-            for sample in loader:
-                self.assertIsInstance(sample, elem_cls)
-                self.assertTrue(sample.is_pinned())
-
-
 class TestWorkerQueueDataset(Dataset):
     def __init__(self, data):
         self.data = data
@@ -3625,6 +3832,8 @@ class TestWorkerQueueDataset(Dataset):
     "fork is not supported. Dying (set die_after_fork=0 to override)",
 )
 class TestIndividualWorkerQueue(TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
     def setUp(self):
         super().setUp()
         self.dataset = TestWorkerQueueDataset(list(range(128)))
@@ -3684,6 +3893,8 @@ def _worker_set_affinity_init(worker_id):
     not hasattr(os, "sched_setaffinity"), "os.sched_setaffinity is not available"
 )
 class TestSetAffinity(TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
     def test_set_affinity_in_worker_init(self):
         # Query the current affinity mask to avoid setting a disallowed one
         old_affinity = os.sched_getaffinity(0)
@@ -3719,6 +3930,8 @@ class ConvDataset(Dataset):
 
 @unittest.skipIf(IS_WINDOWS, "Needs fork")
 class TestConvAfterFork(TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
     # Tests crash reported in https://github.com/pytorch/pytorch/issues/53565
     def test_conv_after_fork(self):
         loader = DataLoader(ConvDataset(), num_workers=1)
@@ -3768,6 +3981,8 @@ class TestSlowIterableDataset(IterableDataset):
 
 
 class TestOutOfOrderDataLoader(TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
     def test_in_order_index_ds(self):
         dataset = TestSlowIndexDataset(end=10, slow_index=0)
 
@@ -3846,7 +4061,11 @@ class TestOutOfOrderDataLoader(TestCase):
         self.assertEqual(expected_data, data)
 
 
-instantiate_device_type_tests(TestDataLoaderDeviceType, globals())
+instantiate_device_type_tests(TestDataLoaderDevice, globals(), allow_xpu=True)
+instantiate_parametrized_tests(TestDataLoaderMultiProcessing)
+instantiate_device_type_tests(
+    TestDataLoaderMultiProcessingDevice, globals(), allow_xpu=True
+)
 
 
 if __name__ == "__main__":

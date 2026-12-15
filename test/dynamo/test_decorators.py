@@ -1,22 +1,30 @@
 # Owner(s): ["module: dynamo"]
+import base64
+import binascii
 import functools
 import operator
 import os
 import re
+import sys
+import unittest
 import unittest.mock as mock
 from unittest.mock import patch
 
 import torch
-import torch._dynamo.config as config
 import torch._dynamo.testing
-from torch._dynamo.decorators import leaf_function
-from torch._dynamo.exc import IncorrectUsage, Unsupported
-from torch._dynamo.testing import normalize_gm
+from torch._dynamo import external_utils, polyfills, trace_rules
+from torch._dynamo.backends.debugging import invoke_subgraph_inner_compiler
+from torch._dynamo.exc import Unsupported
+from torch._dynamo.trace_rules import is_callable_allowed
 from torch._dynamo.utils import counters
 from torch.testing._internal.common_utils import (
+    HardwareClassification,
     instantiate_parametrized_tests,
+    IS_LINUX,
+    IS_MACOS,
     parametrize,
     skipIfWindows,
+    TEST_WITH_ASAN,
 )
 from torch.testing._internal.dynamo_pytree_test_utils import PytreeRegisteringTestCase
 
@@ -25,7 +33,40 @@ def my_custom_function(x):
     return x + 1
 
 
+@torch._dynamo.assume_constant_result
+def tensor_constant_result():
+    return torch.tensor([4.0])
+
+
+class CodelessCallPartial(functools.partial):
+    pass
+
+
 class DecoratorTests(PytreeRegisteringTestCase):
+    hw_classification = HardwareClassification.GENERIC
+
+    def _override_trace_rule(self, fn, *, disallow=False):
+        fn_id = id(fn)
+        registries = (
+            trace_rules._allowed_callable_ids,
+            trace_rules._disallowed_callable_ids,
+            trace_rules._nonstrict_trace_callable_ids,
+        )
+        prior_state = tuple(fn_id in registry for registry in registries)
+
+        def restore():
+            for registry, was_present in zip(registries, prior_state):
+                registry.remove(fn_id)
+                if was_present:
+                    registry.add(fn_id)
+            torch._dynamo.reset()
+
+        self.addCleanup(restore)
+        torch.compiler.allow_in_graph(fn)
+        if disallow:
+            torch._dynamo.disallow_in_graph(fn)
+        torch._dynamo.reset()
+
     def test_disallow_in_graph(self):
         cnts = torch._dynamo.testing.CompileCounter()
 
@@ -46,12 +87,31 @@ class DecoratorTests(PytreeRegisteringTestCase):
         self.assertEqual(cnts.frame_count, 2)
         self.assertEqual(cnts.op_count, 4)
 
+    def test_invoke_subgraph_wrapper_is_allow_in_graph(self):
+        # `invoke_subgraph_inner_compiler` returns a boxed wrapper that, when
+        # called, invokes an inner closure decorated with `@disable` and
+        # `@torch._dynamo.allow_in_graph`. The id of that inner closure must
+        # be in the allow_in_graph registry — otherwise dynamo's
+        # `lookup_callable` will fall through to the disable check and graph
+        # break, defeating the point of `allow_in_graph`.
+        def f(x):
+            return x + 1
+
+        gm = torch.fx.symbolic_trace(f)
+        boxed = invoke_subgraph_inner_compiler(gm, [torch.randn(4)])
+
+        # The boxed wrapper closes over `invoke_subgraph_wrapper_unboxed`.
+        self.assertEqual(
+            boxed.__code__.co_freevars, ("invoke_subgraph_wrapper_unboxed",)
+        )
+        unboxed = boxed.__closure__[0].cell_contents
+
+        self.assertTrue(is_callable_allowed(unboxed))
+
     def test_disable_for_custom_op(self):
         import torch.library
-        from torch.library import Library
 
-        foo = Library("foo", "DEF")  # noqa: TOR901
-        try:
+        with torch.library._scoped_library("foo", "DEF") as foo:
             foo.define("custom(Tensor self) -> Tensor")
 
             # Dynamic shape data dependent operator. For static shape compilation, Dynamo
@@ -81,8 +141,38 @@ class DecoratorTests(PytreeRegisteringTestCase):
                 self.assertEqual(ref, res)
             finally:
                 torch.ops.foo.custom = orig_custom
-        finally:
-            foo._destroy()
+
+    def test_disable_not_traced_and_correct(self):
+        # disable must keep Dynamo from tracing into the function while still
+        # returning correct results (exercises the non-export hot path).
+        @torch._dynamo.disable
+        def inner(x):
+            return x + 1
+
+        def fn(x):
+            return torch.cos(inner(torch.sin(x)))
+
+        x = torch.randn(4)
+        ref = fn(x)
+
+        cnts = torch._dynamo.testing.CompileCounter()
+        res = torch.compile(fn, backend=cnts)(x)
+        self.assertEqual(ref, res)
+        # inner is disabled -> graph break around it -> two compiled frames.
+        self.assertEqual(cnts.frame_count, 2)
+
+    def test_disable_under_eager_on_recompile_stance(self):
+        # A disabled function honors the stance for its body: under
+        # eager_on_recompile the stance callback is False (run-only), not fully
+        # off. Pin that it still returns correct results.
+        @torch._dynamo.disable
+        def inner(x):
+            return x + 1
+
+        x = torch.randn(4)
+        with torch.compiler.set_stance("eager_on_recompile"):
+            self.assertEqual(inner(x), x + 1)
+            self.assertEqual(inner(x), x + 1)
 
     def test_disable_ignores_outer_wraps(self):
         def orig_inner():
@@ -220,6 +310,77 @@ class DecoratorTests(PytreeRegisteringTestCase):
         self.assertEqual(cnts.frame_count, 1)
         self.assertEqual(cnts.op_count, 5)
 
+    def test_internal_comparisons_ignore_allow_in_graph(self):
+        class SortKey:
+            def __init__(self, value):
+                self.value = value
+
+            def __lt__(self, other):
+                return self.value % 3 < other.value % 3
+
+        def fn(x, y, z):
+            values = [3, 4, 5]
+            values.sort(key=SortKey)
+            return max([x, y, z], key=lambda t: t.ndim).sum() + values[0]
+
+        self._override_trace_rule(operator.lt)
+        x, y, z = torch.randn(2), torch.randn(2, 2), torch.randn(2, 2, 2)
+        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
+        self.assertEqual(opt_fn(x, y, z), fn(x, y, z))
+
+    def test_internal_pytree_helper_ignores_allow_in_graph(self):
+        from torch.utils import _pytree
+
+        def fn(x):
+            return x + (1 if _pytree.tree_is_leaf(x) else 2)
+
+        self._override_trace_rule(_pytree._get_node_type)
+        x = torch.ones(2)
+        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
+        self.assertEqual(opt_fn(x), fn(x))
+
+    @torch._dynamo.config.patch(specialize_int=False, assume_static_by_default=False)
+    def test_computed_lazy_operator_ignores_disallow_in_graph(self):
+        def fn(x, a, b):
+            return x * (a + b)
+
+        self._override_trace_rule(operator.add, disallow=True)
+        x = torch.ones(2)
+        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
+        self.assertEqual(opt_fn(x, 2, 3), fn(x, 2, 3))
+
+    def test_internal_iterator_helper_ignores_allow_in_graph(self):
+        class Sequence:
+            def __init__(self, values):
+                self.values = values
+
+            def __len__(self):
+                return len(self.values)
+
+            def __getitem__(self, index):
+                return self.values[index]
+
+        def fn(x):
+            return x + sum(reversed(Sequence([1, 2, 3])))
+
+        self._override_trace_rule(polyfills.builtins.reversed_sequence_iterator)
+        x = torch.ones(2)
+        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
+        self.assertEqual(opt_fn(x), fn(x))
+
+    @torch._dynamo.config.patch(nested_graph_breaks=True)
+    def test_context_wrapper_ignores_allow_in_graph(self):
+        def target(y):
+            return y.sin()
+
+        def fn(x):
+            return torch.no_grad()(target)(x)
+
+        self._override_trace_rule(polyfills._fn_with_ctx)
+        x = torch.randn(3)
+        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
+        self.assertEqual(opt_fn(x), fn(x))
+
     def test_allow_in_graph_no_id_reuse(self):
         cnts = torch._dynamo.testing.CompileCounter()
 
@@ -248,10 +409,10 @@ class DecoratorTests(PytreeRegisteringTestCase):
         fn(torch.randn(10))
 
         # Check for graph break
-        self.assertEqual(cnts.frame_count, 3)
+        self.assertEqual(cnts.frame_count, 2)
 
     def test_incorrect_usage_disallow_in_graph(self):
-        with self.assertRaises(IncorrectUsage):
+        with self.assertRaisesRegex(RuntimeError, "disallow_in_graph is expected"):
 
             @torch._dynamo.disallow_in_graph
             def fn1(x):
@@ -274,6 +435,65 @@ class DecoratorTests(PytreeRegisteringTestCase):
 
         ref = fn(x, y)
         res = opt_fn(x, y)
+        self.assertEqual(ref, res)
+
+    def test_nonstrict_trace_from_torch_compiler(self):
+        @torch.compiler.nonstrict_trace
+        def trace_me(x, y, z):
+            torch._dynamo.graph_break()
+            return x * y + z
+
+        def fn(x, y):
+            t0 = x + 1
+            t1 = trace_me(x, y, t0)
+            t2 = t1 + y
+            return t0 * t2
+
+        x, y = torch.randn(10), torch.randn(10)
+        opt_fn = torch.compile(fn, fullgraph=True, backend="aot_eager")
+
+        ref = fn(x, y)
+        res = opt_fn(x, y)
+        self.assertEqual(ref, res)
+
+    def test_nonstrict_trace_none_inputs(self):
+        @torch._dynamo.nonstrict_trace
+        def trace_me(x, maybe_y, payload):
+            torch._dynamo.graph_break()
+            if maybe_y is None and payload["bias"] is None:
+                return x + 1
+            if payload["bias"] is None:
+                return x + maybe_y
+            return x + maybe_y + payload["bias"]
+
+        def fn(x, maybe_y):
+            return trace_me(x, maybe_y, {"bias": None}) * 2
+
+        x = torch.randn(3)
+        cnts = torch._dynamo.testing.CompileCounterWithBackend("aot_eager")
+        opt_fn = torch.compile(fn, fullgraph=True, backend=cnts)
+
+        for maybe_y in (None, torch.randn(3)):
+            self.assertEqual(fn(x, maybe_y), opt_fn(x, maybe_y))
+        self.assertEqual(cnts.frame_count, 2)
+
+    def test_nonstrict_trace_none_outputs(self):
+        @torch._dynamo.nonstrict_trace
+        def trace_me(x):
+            torch._dynamo.graph_break()
+            return x + 1, None, {"bias": None}
+
+        def fn(x):
+            y, maybe_y, payload = trace_me(x)
+            if maybe_y is None and payload["bias"] is None:
+                return y * 2
+            return y
+
+        x = torch.randn(3)
+        opt_fn = torch.compile(fn, fullgraph=True, backend="aot_eager")
+
+        ref = fn(x)
+        res = opt_fn(x)
         self.assertEqual(ref, res)
 
     def test_nonstrict_trace_pre_existing_dict(self):
@@ -493,7 +713,7 @@ class DecoratorTests(PytreeRegisteringTestCase):
         self.assertEqual(ref, res)
 
     def test_nonstrict_trace_pre_existing_register_constant_type_guard(self):
-        class State(torch._opaque_base.OpaqueBase):
+        class State(torch._custom_class_base.CustomClassBase):
             def __init__(self, n):
                 self.n = n
 
@@ -516,7 +736,8 @@ class DecoratorTests(PytreeRegisteringTestCase):
         # Assume `State` is implemented in C, and the author didn't bother to
         # provide a pytree decomposition for it, and its instances are safe to
         # treat as a constant by `torch.compile`.
-        torch._library.opaque_object.register_opaque_type(State, typ="value")
+        torch._library.opaque_object.register_custom_class(State, typ="constant")
+        self.addCleanup(torch._library.opaque_object.unregister_custom_class, State)
 
         @torch._dynamo.nonstrict_trace
         def trace_me(x, s):
@@ -655,15 +876,16 @@ class DecoratorTests(PytreeRegisteringTestCase):
 
     def test_nonstrict_trace_no_action_at_a_distance(self):
         def trace_me(x):
+            x = x + 4
             torch._dynamo.graph_break()
-            return x + 42
+            return x + 8
 
         # No effect on traceability of `trace_me`
         torch._dynamo.nonstrict_trace(trace_me)
 
         def fn(x):
-            res = trace_me(x)
-            return res + 1
+            res = trace_me(x + 1)
+            return res + 2
 
         x = torch.randn(10)
         cnts = torch._dynamo.testing.CompileCounterWithBackend("aot_eager")
@@ -689,7 +911,7 @@ class DecoratorTests(PytreeRegisteringTestCase):
             fn(torch.ones(10), torch.ones(1))
             self.assertFalse(True)  # must raise error before this
         except torch._dynamo.exc.Unsupported as e:
-            msg = "Applying `nonstrict_trace` to function <trace_me>; however, `nonstrict_trace` currently requires the function to be defined outside `torch.compile` region."  # NOQA: B950
+            msg = "Applying `nonstrict_trace` to function <trace_me>; however, `nonstrict_trace` currently requires the function to be defined outside `torch.compile` region."
             self.assertIn(msg, str(e))
 
     def test_nonstrict_trace_custom_class_error(self):
@@ -794,7 +1016,7 @@ class DecoratorTests(PytreeRegisteringTestCase):
             )
 
     def test_nonstrict_newly_constructed_trace_register_constant_type_error(self):
-        class State(torch._opaque_base.OpaqueBase):
+        class State(torch._custom_class_base.CustomClassBase):
             def __init__(self, n):
                 self.n = n
 
@@ -811,7 +1033,8 @@ class DecoratorTests(PytreeRegisteringTestCase):
         # Assume `State` is implemented in C, and the author didn't bother to
         # provide a pytree decomposition for it, and its instances are safe to
         # treat as a constant by `torch.compile`.
-        torch._library.opaque_object.register_opaque_type(State, typ="reference")
+        torch._library.opaque_object.register_custom_class(State, typ="symbolic")
+        self.addCleanup(torch._library.opaque_object.unregister_custom_class, State)
 
         @torch._dynamo.nonstrict_trace
         def trace_me(x, s):
@@ -878,6 +1101,25 @@ class DecoratorTests(PytreeRegisteringTestCase):
             self.assertIn(
                 "Invalid use of pytree_flatten with nonstrict_trace-ed function", str(e)
             )
+
+    def test_nonstrict_trace_nn_module_dict_input(self):
+        @torch._dynamo.nonstrict_trace
+        def trace_me(x, modules):
+            torch._dynamo.graph_break()
+            return modules["a"](x) + modules["b"](x)
+
+        def fn(x, modules):
+            return trace_me(x, modules) + 1
+
+        linear_a = torch.nn.Linear(4, 4)
+        linear_b = torch.nn.Linear(4, 4)
+        modules = {"a": linear_a, "b": linear_b}
+        x = torch.randn(4, 4)
+        opt_fn = torch.compile(fn, fullgraph=True, backend="aot_eager")
+
+        ref = fn(x, modules)
+        res = opt_fn(x, modules)
+        self.assertEqual(ref, res)
 
     def test_graph_break(self):
         cnts = torch._dynamo.testing.CompileCounter()
@@ -1067,7 +1309,10 @@ class DecoratorTests(PytreeRegisteringTestCase):
 
         def codegen_return_with_pops(self, *args) -> list[Instruction]:
             insts = old_codegen_return(*args)
-            assert insts[-1].opname.startswith("RETURN")
+            if not insts[-1].opname.startswith("RETURN"):
+                raise AssertionError(
+                    f"Expected RETURN instruction, got {insts[-1].opname}"
+                )
             # to prevent infinite recursion
             if self.f_code.co_name != "inner":
                 insts[-1:-1] = [
@@ -1123,16 +1368,51 @@ class DecoratorTests(PytreeRegisteringTestCase):
             self.assertEqual(cnts.frame_count, 1)
             self.assertEqual(y, torch.ones(3) + 3)
 
+    @parametrize("attr", ["__torch_dynamo_polyfill__", "__wrapped__"])
+    @parametrize("registered", [False, True])
+    def test_substitute_in_graph_callable_attribute(self, attr, registered):
+        def original(x):
+            return x + 1
+
+        def polyfill(x):
+            return x + 2
+
+        if registered:
+
+            def replacement(x):
+                return x + 3
+
+            self.addCleanup(
+                torch._dynamo.decorators._unregister_substitute_in_graph, polyfill
+            )
+            polyfill = torch.compiler.substitute_in_graph(polyfill)(replacement)
+
+        wrapped = torch.compiler.substitute_in_graph(original)(polyfill)
+        self.addCleanup(
+            torch._dynamo.decorators._unregister_substitute_in_graph, original
+        )
+
+        def fn(x):
+            return getattr(wrapped, attr)(x)
+
+        x = torch.randn(3)
+        self.assertEqual(wrapped(x), x + 1)
+        self.assertEqual(fn(x), x + 2)
+        counter = torch._dynamo.testing.CompileCounter()
+        compiled = torch.compile(fn, backend=counter, fullgraph=True)
+        self.assertEqual(compiled(x), x + (3 if registered else 2))
+        self.assertEqual(counter.frame_count, 1)
+
     def test_substitute_in_graph(self):
         counters.clear()
 
-        # NB: Choose another C function for test when we support operator.indexOf
+        # NB: Choose another C function for test when we support base64.b64encode
         #     out of the box
         cnts = torch._dynamo.testing.CompileCounter()
-        fn = operator.indexOf
+        fn = base64.b64encode
         opt_fn = torch.compile(fn, backend=cnts)
-        out = fn([1, 2, 3, 4, 5], 3)
-        opt_out = opt_fn([1, 2, 3, 4, 5], 3)
+        out = fn(b"abc")
+        opt_out = opt_fn(b"abc")
         self.assertEqual(out, opt_out)
         self.assertEqual(cnts.frame_count, 0)
         self.assertEqual(len(counters["graph_break"]), 1)
@@ -1140,27 +1420,75 @@ class DecoratorTests(PytreeRegisteringTestCase):
         torch._dynamo.reset()
         counters.clear()
 
+        base46_map = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+
         with self.assertRaisesRegex(TypeError, "Signature mismatch"):
 
-            @torch._dynamo.substitute_in_graph(operator.indexOf)
-            def _(sequence, x):
-                for i, item in enumerate(sequence):
-                    if item is x or item == x:
-                        return i
-                raise ValueError("sequence.index(x): x not in sequence")
+            @torch._dynamo.substitute_in_graph(binascii.b2a_base64)
+            def _(x, /, *, newline=True):
+                return b""
 
-        @torch._dynamo.substitute_in_graph(operator.indexOf)
-        def polyfill(a, b):
-            for i, item in enumerate(a):
-                if item is b or item == b:
-                    return i
-            raise ValueError("sequence.index(x): x not in sequence")
+        def polyfill(data, /, *, newline=True):
+            buffer = []
+            cipher = []
+            for byte in data:
+                buffer.append(byte)
+                if len(buffer) == 3:
+                    cipher.append(base46_map[int(buffer[0]) >> 2])
+                    cipher.append(
+                        base46_map[
+                            ((int(buffer[0]) & 0x03) << 4) | (int(buffer[1]) >> 4)
+                        ]
+                    )
+                    cipher.append(
+                        base46_map[
+                            ((int(buffer[1]) & 0x0F) << 2) | (int(buffer[2]) >> 6)
+                        ]
+                    )
+                    cipher.append(base46_map[int(buffer[2]) & 0x3F])
+                    buffer = []
+            if len(buffer) != 0:
+                cipher.append(base46_map[int(buffer[0]) >> 2])
+                if len(buffer) == 1:
+                    cipher.append(base46_map[(int(buffer[0]) & 0x03) << 4])
+                    cipher.append(b"=")
+                else:
+                    cipher.append(
+                        base46_map[
+                            ((int(buffer[0]) & 0x03) << 4) | (int(buffer[1]) >> 4)
+                        ]
+                    )
+                    cipher.append(base46_map[((int(buffer[1]) & 0x0F) << 2)])
+                cipher.append("=")
+            if newline:
+                cipher.append("\n")
+            return "".join(cipher).encode()
+
+        if sys.version_info < (3, 15):
+            wrapper = polyfill
+        else:
+
+            def wrapper(
+                data,
+                /,
+                *,
+                padded=True,
+                alphabet=binascii.BASE64_ALPHABET,
+                wrapcol=0,
+                newline=True,
+            ):
+                return polyfill(data, newline=newline)
+
+        wrapped = torch._dynamo.substitute_in_graph(binascii.b2a_base64)(wrapper)
+
+        unregister = torch._dynamo.decorators._unregister_substitute_in_graph
+        self.addCleanup(unregister, binascii.b2a_base64)
 
         cnts = torch._dynamo.testing.CompileCounter()
-        fn = operator.indexOf
+        fn = binascii.b2a_base64
         opt_fn = torch.compile(fn, backend=cnts, fullgraph=True)
-        out = fn([1, 2, 3, 4, 5], 3)
-        opt_out = opt_fn([1, 2, 3, 4, 5], 3)
+        out = fn(b"abc")
+        opt_out = opt_fn(b"abc")
         self.assertEqual(out, opt_out)
         self.assertEqual(cnts.frame_count, 0)
         self.assertEqual(len(counters["graph_break"]), 0)
@@ -1169,10 +1497,10 @@ class DecoratorTests(PytreeRegisteringTestCase):
         counters.clear()
 
         cnts = torch._dynamo.testing.CompileCounter()
-        fn = polyfill
+        fn = wrapped
         opt_fn = torch.compile(fn, backend=cnts, fullgraph=True)
-        out = fn([1, 2, 3, 4, 5], 3)
-        opt_out = opt_fn([1, 2, 3, 4, 5], 3)
+        out = fn(b"abc")
+        opt_out = opt_fn(b"abc")
         self.assertEqual(out, opt_out)
         self.assertEqual(cnts.frame_count, 0)
         self.assertEqual(len(counters["graph_break"]), 0)
@@ -1300,8 +1628,7 @@ class DecoratorTests(PytreeRegisteringTestCase):
     def _test_mark_static_address(self, guarded):
         # This test verifies that dynamo properly marks inputs as static
         # when using the mark_static_address API.
-        # For both inline_inbuilt_nn_modules True and False, we expect the
-        # tensor to be present in the buffers attribute of the graph.
+        # We expect the tensor to be present in the buffers attribute of the graph.
 
         compiles_with_buffers = 0
         compiles = 0
@@ -1338,16 +1665,84 @@ class DecoratorTests(PytreeRegisteringTestCase):
         self.assertEqual(compiles, 2 if guarded else 1)
 
     def test_mark_static_address_guarded(self):
-        with torch._dynamo.config.patch("inline_inbuilt_nn_modules", True):
-            self._test_mark_static_address(guarded=True)
-
         self._test_mark_static_address(guarded=True)
 
     def test_mark_static_address_unguarded(self):
-        with torch._dynamo.config.patch("inline_inbuilt_nn_modules", True):
-            self._test_mark_static_address(guarded=False)
-
         self._test_mark_static_address(guarded=False)
+
+    @parametrize("compile_outer", [False, True])
+    @parametrize("fullgraph", [False, True])
+    def test_compile_staticmethod(self, compile_outer, fullgraph):
+        cnt = torch._dynamo.testing.CompileCounter()
+        compile_decorator = torch.compile(backend=cnt, fullgraph=fullgraph)
+
+        if compile_outer:
+
+            class Foo:
+                @staticmethod
+                @compile_decorator
+                def bar(x):
+                    return x.sin()
+
+        else:
+
+            class Foo:
+                @staticmethod
+                @compile_decorator
+                def bar(x):
+                    return x.sin()
+
+        x = torch.randn(4)
+        expected = x.sin()
+        self.assertEqual(Foo.bar(x), expected)
+        self.assertEqual(Foo().bar(x), expected)
+        self.assertEqual(cnt.frame_count, 1)
+        self.assertEqual(cnt.op_count, 1)
+
+    @torch._dynamo.config.patch(caching_precompile=True)
+    def test_compile_staticmethod_caching_precompile(self):
+        from torch._dynamo.package import DynamoCache
+
+        DynamoCache.clear()
+        cnt = torch._dynamo.testing.CompileCounter()
+
+        class Foo:
+            @staticmethod
+            @torch.compile(backend=cnt)
+            def bar(x):
+                return x.sin()
+
+        x = torch.randn(4)
+        expected = x.sin()
+        self.assertEqual(Foo.bar(x), expected)
+        self.assertEqual(Foo().bar(x), expected)
+        self.assertEqual(cnt.frame_count, 1)
+
+    @torch._dynamo.config.patch(caching_precompile=True)
+    def test_compile_class_caching_precompile(self):
+        # Regression: @torch.compile on a class under caching_precompile=True
+        # crashed in _TorchDynamoContext.__call__ before reaching the isclass
+        # branch — the caching_precompile block accessed fn.__code__ on the
+        # class and raised `AttributeError: type object 'Foo' has no attribute
+        # '__code__'` at decoration time. Third-party libs decorate autograd
+        # Function subclasses this way at import.
+        from torch._dynamo.package import DynamoCache
+
+        DynamoCache.clear()
+        cnt = torch._dynamo.testing.CompileCounter()
+
+        @torch.compile(backend=cnt)
+        class Foo:
+            def __call__(self, x):
+                return x.sin()
+
+        x = torch.randn(4)
+        expected = x.sin()
+        self.assertEqual(Foo()(x), expected)
+        self.assertEqual(cnt.frame_count, 1)
+
+        CompiledPartial = torch.compile(backend="eager")(CodelessCallPartial)
+        self.assertEqual(CompiledPartial(torch.sin)(x), expected)
 
     def test_class_methods(self):
         class A:
@@ -1446,7 +1841,118 @@ class DecoratorTests(PytreeRegisteringTestCase):
         y = torch.tensor([1])
         x = torch.tensor(1)
 
-        self.assertEqual(fn(x, y), torch.compile(fn)(x, y))
+        self.assertEqual(fn(x, y), torch.compile(fn, backend="eager")(x, y))
+
+    def test_assume_constant_result_tensor_output_with_attr_mutation(self):
+        class Mod(torch.nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.tensor = torch.tensor([1.0])
+
+            @torch._dynamo.assume_constant_result
+            def check(self):
+                return self.tensor.sum() == 1.0
+
+            def forward(self, x):
+                # Keep this mutation to exercise the reconstruction path from
+                # https://github.com/pytorch/pytorch/issues/159457.
+                self.device_prop = x.device
+                return x * 2 if self.check() else x * 3
+
+        mod = Mod()
+        x = torch.randn(2)
+        ref = mod(x)
+        cnt = torch._dynamo.testing.CompileCounter()
+        opt_mod = torch.compile(mod, backend=cnt)
+        self.assertEqual(ref, opt_mod(x))
+        self.assertEqual(cnt.frame_count, 1)
+
+    def test_assume_constant_result_tensor_output_module_level(self):
+        def fn(x):
+            y = x + 1
+            constant = tensor_constant_result()
+            torch._dynamo.graph_break()
+            return y.sin(), constant
+
+        x = torch.randn(2)
+        expected = ((x + 1).sin(), torch.tensor([4.0]))
+        # debug_force_nested_calls compiles external_utils.wrap_inline as the
+        # top frame, so installed globals belong to that wrapper's scope.
+        scope = (
+            external_utils.__dict__
+            if torch._dynamo.config.debug_force_nested_calls
+            else tensor_constant_result.__globals__
+        )
+        prefix = f"{tensor_constant_result.__name__}_"
+        globals_before = set(scope)
+
+        with self.assertRaisesRegex(Unsupported, "graph_break") as cm:
+            torch.compile(fn, backend="eager", fullgraph=True)(x)
+        self.assertFalse(
+            any(name.startswith(prefix) for name in set(scope) - globals_before)
+        )
+        torch._dynamo.reset()
+
+        def post_trace_fn(x):
+            return x + tensor_constant_result()
+
+        hook_called = False
+
+        def fail_hook(_code, _out_code):
+            nonlocal hook_called
+            hook_called = True
+            raise cm.exception
+
+        handle = torch._dynamo.convert_frame.register_bytecode_hook(fail_hook)
+        try:
+            torch.compile(post_trace_fn, backend="eager")(x)
+        finally:
+            handle.remove()
+        self.assertTrue(hook_called)
+        self.assertFalse(
+            any(name.startswith(prefix) for name in set(scope) - globals_before)
+        )
+        torch._dynamo.reset()
+
+        cnt = torch._dynamo.testing.CompileCounter()
+        opt_fn = torch.compile(fn, backend=cnt)
+
+        self.assertEqual(expected, opt_fn(x))
+        self.assertEqual(cnt.frame_count, 2)
+
+        installed_globals = {
+            name for name in set(scope) - globals_before if name.startswith(prefix)
+        }
+        # The explicit graph break discards the first trace attempt. Only the
+        # winning attempt's tensor global should remain installed.
+        self.assertEqual(len(installed_globals), 1)
+
+    def test_assume_constant_result_tensor_output_specialized_module(self):
+        class Mod(torch.nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.tensor = torch.tensor([1.0])
+
+            @torch._dynamo.assume_constant_result
+            def check(self):
+                return self.tensor.sum() == 1.0
+
+        mod = Mod()
+        # Exercise NNModuleVariable.call_method(constant=True).
+        mod.torchdynamo_force_dynamic = False
+
+        def fn(x):
+            y = x + 1
+            constant = mod.check()
+            torch._dynamo.graph_break()
+            return y.sin(), constant
+
+        x = torch.randn(2)
+        expected = ((x + 1).sin(), torch.tensor(True))
+        cnt = torch._dynamo.testing.CompileCounter()
+
+        self.assertEqual(expected, torch.compile(fn, backend=cnt)(x))
+        self.assertEqual(cnt.frame_count, 2)
 
     def test_justknobs_check(self):
         def fn(x, y):
@@ -1461,6 +1967,31 @@ class DecoratorTests(PytreeRegisteringTestCase):
         compiled_fn = torch.compile(fn, backend="aot_eager", fullgraph=True)
         compiled_out = compiled_fn(x, y)
         self.assertEqual(eager_out, compiled_out)
+
+    def test_assume_constant_result_on_cached_property(self):
+        class MyModule(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self._cached_id = None
+
+            @property
+            def cached_id(self) -> int:
+                if self._cached_id is None:
+                    self._cached_id = 42
+                return self._cached_id
+
+            def forward(self, x):
+                return x * self.cached_id
+
+        torch._dynamo.assume_constant_result(MyModule.cached_id.fget)
+
+        model = MyModule()
+        x = torch.tensor([1.0, 2.0, 3.0])
+        compiled_model = torch.compile(model, backend="eager", fullgraph=True)
+        result_eager = model(x)
+        result_compiled = compiled_model(x)
+
+        self.assertTrue(torch.allclose(result_eager, result_compiled))
 
     def test_set_stance_aot_eager_then_compile(self):
         cnts = torch._dynamo.testing.CompileCounter()
@@ -1477,7 +2008,6 @@ class DecoratorTests(PytreeRegisteringTestCase):
         # Would have been 4 without stance
         self.assertEqual(cnts.op_count, 2)
 
-    @torch._dynamo.config.patch("inline_inbuilt_nn_modules", True)
     def test_mark_static_nn_module(self):
         @torch._dynamo.mark_static
         class Mock(torch.nn.Module):
@@ -1504,6 +2034,9 @@ class DecoratorTests(PytreeRegisteringTestCase):
         # Must be 3 compilations. If not marked static there would be 2, because self.c would be converted to symints.
         self.assertEqual(cnts.frame_count, 3)
 
+    @unittest.skipIf(
+        IS_LINUX or IS_MACOS, "https://github.com/pytorch/pytorch/issues/148515"
+    )
     def test_set_stance_eager_then_compile(self):
         cnts = torch._dynamo.testing.CompileCounter()
 
@@ -1518,6 +2051,10 @@ class DecoratorTests(PytreeRegisteringTestCase):
 
         self.assertEqual(cnts.frame_count, 1)
 
+    @unittest.skipIf(
+        TEST_WITH_ASAN or IS_LINUX or IS_MACOS,
+        "https://github.com/pytorch/pytorch/issues/148463",
+    )
     def test_set_stance_eager_then_compile_with_graph_break(self):
         cnts = torch._dynamo.testing.CompileCounter()
 
@@ -1534,6 +2071,42 @@ class DecoratorTests(PytreeRegisteringTestCase):
             fn(3, torch.randn(3), {0: torch.randn(3)})
 
         # frame count 2 since we added a graph break
+        self.assertEqual(cnts.frame_count, 2)
+
+    def test_set_stance_eager_then_compile_rank_change(self):
+        cnts = torch._dynamo.testing.CompileCounter()
+
+        @torch.compile(backend=cnts, dynamic=True)
+        def fn(x):
+            return x + 1
+
+        with torch.compiler.set_stance("eager_then_compile"):
+            x1 = torch.randn(10)
+            self.assertEqual(fn(x1), x1 + 1)
+            x2 = torch.randn(10)
+            self.assertEqual(fn(x2), x2 + 1)
+            x3 = torch.randn(10, 10)
+            self.assertEqual(fn(x3), x3 + 1)
+
+        self.assertEqual(cnts.frame_count, 2)
+
+    def test_set_stance_eager_then_compile_delayed_rank_change(self):
+        cnts = torch._dynamo.testing.CompileCounter()
+
+        @torch.compile(backend=cnts, dynamic=True)
+        def fn(x):
+            return x + 1
+
+        x1 = torch.randn(4)
+        x2 = torch.randn(4)
+
+        with torch.compiler.set_stance("eager_then_compile"):
+            self.assertEqual(fn(x1), x1 + 1)
+            self.assertEqual(fn(x2), x2 + 1)
+            self.assertEqual(fn(x2), x2 + 1)
+            x3 = torch.randn(2, 3, 4, 5)
+            self.assertEqual(fn(x3), x3 + 1)
+
         self.assertEqual(cnts.frame_count, 2)
 
     def test_set_stance_force_eager(self):
@@ -1619,7 +2192,7 @@ class DecoratorTests(PytreeRegisteringTestCase):
 Detected recompile when torch.compile stance is 'fail_on_recompile'. filename: 'test_decorators.py', function name: 'f', line number: N
     triggered by the following guard failure(s):
     - 0/0: tensor 'x' size mismatch at index 0. expected 4, actual 7
-    - 0/1: tensor 'x' size mismatch at index 0. expected 5, actual 7""",  # noqa: B950
+    - 0/1: tensor 'x' size mismatch at index 0. expected 5, actual 7""",
                 post_munge=post_munge,
             )
 
@@ -1636,6 +2209,57 @@ Detected recompile when torch.compile stance is 'fail_on_recompile'. filename: '
         # should not raise error
         with torch.compiler.set_stance("fail_on_recompile"):
             f(torch.randn(3, 3))
+
+    def test_set_stance_fail_on_recompile_with_nonrecursive_disable(self):
+        scale = [1]
+
+        def inner(x):
+            return x * scale[0]
+
+        @torch._dynamo.disable(recursive=False)
+        def skipped(x):
+            return inner(x.cos())
+
+        @torch.compile(backend="eager")
+        def f(x):
+            return skipped(x.sin())
+
+        x = torch.randn(3)
+        f(x)
+        with torch.compiler.set_stance("fail_on_recompile"):
+            self.assertEqual(f(x), x.sin().cos())
+            scale[0] = 2
+            with self.assertRaisesRegex(RuntimeError, "function name: 'inner'"):
+                f(x)
+
+    def test_refuse_recompile_with_nonrecursive_disable(self):
+        # An installed precompile artifact binds this callback into its context.
+        from torch._dynamo.eval_frame import (
+            _RecompileRefusedError,
+            _RefuseRecompileCallback,
+        )
+
+        scale = [1]
+
+        def inner(x):
+            return x * scale[0]
+
+        @torch._dynamo.disable(recursive=False)
+        def skipped(x):
+            return inner(x.cos())
+
+        def f(x):
+            return skipped(x.sin())
+
+        x = torch.randn(3)
+        context = torch._dynamo.optimize(backend="eager")
+        context(f)(x)
+        context.callback = _RefuseRecompileCallback(context.callback)
+        refusing = context(f)
+        self.assertEqual(refusing(x), x.sin().cos())
+        scale[0] = 2
+        with self.assertRaisesRegex(_RecompileRefusedError, "function name: 'inner'"):
+            refusing(x)
 
     def test_set_stance_forbid_in_graph(self):
         @torch.compiler.set_stance("force_eager")
@@ -1707,7 +2331,7 @@ Detected recompile when torch.compile stance is 'fail_on_recompile'. filename: '
             g(torch.ones(3))
 
     def test_set_stance_force_backend(self):
-        @torch.compile
+        @torch.compile  # noqa: UNSPECIFIED_BACKEND
         def a(x):
             return x + 1
 
@@ -1857,6 +2481,26 @@ Detected recompile when torch.compile stance is 'fail_on_recompile'. filename: '
         res = g6(inp)
         self.assertEqual(res, inp + 1)
 
+    def test_dont_skip_tracing_respects_disallow_in_graph(self):
+        cnts = torch._dynamo.testing.CompileCounter()
+
+        @torch._dynamo.dont_skip_tracing
+        def inner(x):
+            return torch.sub(x, 1)
+
+        @torch.compile(backend=cnts)
+        def fn(x):
+            return inner(x) + 1
+
+        torch._dynamo.disallow_in_graph(torch.sub)
+        try:
+            fn(torch.randn(3))
+        finally:
+            torch._dynamo.allow_in_graph(torch.sub)
+
+        self.assertEqual(cnts.frame_count, 1)
+        self.assertEqual(cnts.op_count, 1)
+
     def test_patch_dynamo_config_errors(self):
         @torch.compile(backend="eager")
         def f1(x):
@@ -1950,6 +2594,45 @@ Detected recompile when torch.compile stance is 'fail_on_recompile'. filename: '
         self.assertEqual(f4(inp), inp + 7)
         self.assertEqual(cnts.frame_count, 2)
 
+    def test_error_on_graph_break_skips_redundant_set(self):
+        torch._dynamo.utils._set_error_on_graph_break(False)
+
+        with mock.patch(
+            "torch._dynamo.decorators._set_error_on_graph_break",
+            side_effect=AssertionError("redundant error_on_graph_break set"),
+        ):
+            with torch._dynamo.error_on_graph_break(False):
+                pass
+
+    def test_error_on_graph_break_reentrant_context_restores_outer_state(self):
+        torch._dynamo.utils._set_error_on_graph_break(True)
+        cm = torch._dynamo.error_on_graph_break(False)
+
+        try:
+            with cm:
+                self.assertFalse(torch._dynamo.utils._get_error_on_graph_break())
+                with cm:
+                    self.assertFalse(torch._dynamo.utils._get_error_on_graph_break())
+
+            self.assertTrue(torch._dynamo.utils._get_error_on_graph_break())
+        finally:
+            torch._dynamo.utils._set_error_on_graph_break(False)
+
+    def test_error_on_graph_break_compile_wrapper_skips_redundant_set(self):
+        torch._dynamo.utils._set_error_on_graph_break(False)
+
+        def fn(x):
+            return x + 1
+
+        opt_fn = torch._dynamo.optimize("eager", error_on_graph_break=False)(fn)
+        x = torch.ones(3)
+
+        with mock.patch(
+            "torch._dynamo.eval_frame._set_error_on_graph_break",
+            side_effect=AssertionError("redundant error_on_graph_break set"),
+        ):
+            self.assertEqual(opt_fn(x), fn(x))
+
     def test_error_on_graph_break_nested(self):
         # error_on_graph_break in a nested frame
         cnts = torch._dynamo.testing.CompileCounter()
@@ -1968,7 +2651,7 @@ Detected recompile when torch.compile stance is 'fail_on_recompile'. filename: '
 
         inp = torch.ones(3)
         self.assertEqual(f5(inp), inp + 7)
-        self.assertEqual(cnts.frame_count, 4)
+        self.assertEqual(cnts.frame_count, 2)
 
         def inner_f6(x):
             x = x + 2
@@ -1984,7 +2667,7 @@ Detected recompile when torch.compile stance is 'fail_on_recompile'. filename: '
 
         cnts.clear()
         self.assertEqual(f6(inp), inp + 7)
-        self.assertEqual(cnts.frame_count, 3)
+        self.assertEqual(cnts.frame_count, 2)
 
         def inner_f7(x):
             x = x + 2
@@ -2024,7 +2707,7 @@ Detected recompile when torch.compile stance is 'fail_on_recompile'. filename: '
 
         inp = torch.ones(3)
         self.assertEqual(f8(inp), inp + 7)
-        self.assertEqual(cnts.frame_count, 4)
+        self.assertEqual(cnts.frame_count, 3)
 
         def inner2_f9(x):
             x = x + 2
@@ -2087,7 +2770,7 @@ Detected recompile when torch.compile stance is 'fail_on_recompile'. filename: '
 
         inp = torch.ones(3)
         self.assertEqual(f1(inp), inp + 7)
-        self.assertEqual(cnts.frame_count, 4)
+        self.assertEqual(cnts.frame_count, 2)
 
         def inner1_f2(x):
             x = x + 1
@@ -2278,8 +2961,8 @@ Detected recompile when torch.compile stance is 'fail_on_recompile'. filename: '
             )
 
             # check the model is compilable
-            torch.compile(model)
-            torch.compile(other_model)
+            torch.compile(model, backend="eager")
+            torch.compile(other_model, backend="eager")
 
     def test_disable_class_and_instance_method(self):
         # Test that decorating a method at class definition time and then
@@ -2402,1292 +3085,189 @@ Detected recompile when torch.compile stance is 'fail_on_recompile'. filename: '
         with self.assertRaises(RuntimeError):
             exported_model = torch.export.export(model, (inp,))
 
-    def _assert_models_equal(
-        self,
-        model_expected,
-        model_test,
-        x_expected,
-        x_test,
-    ):
-        out_expected = model_expected(x_expected)
-        out_test = model_test(x_test)
-        self.assertEqual(out_expected, out_test)
-
-        loss_expected = out_expected.sum()
-        loss_test = out_test.sum()
-        loss_expected.backward()
-        loss_test.backward()
-        self.assertEqual(x_expected.grad, x_test.grad)
-
-        expected_grads = {
-            name: param.grad for name, param in model_expected.named_parameters()
-        }
-        test_grads = {name: param.grad for name, param in model_test.named_parameters()}
-
-        self.assertEqual(set(expected_grads.keys()), set(test_grads.keys()))
-        for name in expected_grads:
-            if expected_grads[name] is not None:
-                self.assertEqual(
-                    expected_grads[name],
-                    test_grads[name],
-                    msg=f"Gradient mismatch for parameter {name}",
-                )
-
-    def _test_leaf_function_helper(self, mod_class, args_fn, loss_fn):
-        import torch.utils._pytree as pytree
-        from torch._dynamo.testing import AotEagerAndRecordGraphs, EagerAndRecordGraphs
-
-        mod_eager = mod_class()
-        mod_compile_eager = mod_class()
-        mod_compile_eager.load_state_dict(dict(mod_eager.state_dict()))
-        mod_compile_aot = mod_class()
-        mod_compile_aot.load_state_dict(dict(mod_eager.state_dict()))
-
-        eager_backend = EagerAndRecordGraphs()
-        compiled_eager = torch.compile(
-            mod_compile_eager, backend=eager_backend, fullgraph=True
-        )
-
-        backend = AotEagerAndRecordGraphs()
-        compiled_aot = torch.compile(mod_compile_aot, backend=backend, fullgraph=True)
-
-        for _ in range(2):
-            mod_eager.zero_grad()
-            mod_compile_eager.zero_grad()
-            mod_compile_aot.zero_grad()
-
-            args = args_fn()
-            args_clone = pytree.tree_map(
-                lambda x: x.clone().detach().requires_grad_(x.requires_grad), args
-            )
-            args_clone2 = pytree.tree_map(
-                lambda x: x.clone().detach().requires_grad_(x.requires_grad), args
-            )
-
-            out_eager = mod_eager(*args)
-            loss_fn(out_eager).backward()
-
-            out_compile_eager = compiled_eager(*args_clone)
-            loss_fn(out_compile_eager).backward()
-
-            out_compile_aot = compiled_aot(*args_clone2)
-            loss_fn(out_compile_aot).backward()
-
-            self.assertEqual(out_eager, out_compile_eager)
-            self.assertEqual(out_eager, out_compile_aot)
-
-            for (name_eager, param_eager), (_, param_compile_eager), (
-                _,
-                param_compile_aot,
-            ) in zip(
-                mod_eager.named_parameters(),
-                mod_compile_eager.named_parameters(),
-                mod_compile_aot.named_parameters(),
-            ):
-                self.assertEqual(
-                    param_eager.grad,
-                    param_compile_eager.grad,
-                    msg=f"Gradient mismatch for {name_eager} between eager and compile_eager",
-                )
-                self.assertEqual(
-                    param_eager.grad,
-                    param_compile_aot.grad,
-                    msg=f"Gradient mismatch for {name_eager} between eager and compile_aot",
-                )
-
-            pytree.tree_map(
-                lambda x, compile_x: self.assertEqual(x.grad, compile_x.grad)
-                if isinstance(x, torch.Tensor) and x.requires_grad
-                else None,
-                args,
-                args_clone,
-            )
-            pytree.tree_map(
-                lambda x, compile_x: self.assertEqual(x.grad, compile_x.grad)
-                if isinstance(x, torch.Tensor) and x.requires_grad
-                else None,
-                args,
-                args_clone2,
-            )
-
-        return (
-            normalize_gm(eager_backend.graphs[0].print_readable(print_output=False)),
-            normalize_gm(backend.fw_graphs[0].print_readable(print_output=False)),
-            normalize_gm(backend.bw_graphs[0].print_readable(print_output=False)),
-        )
-
-    def test_leaf_function_simple(self):
-        @leaf_function
-        def non_tracable_forward(mod, x):
-            if x.sum() > 0:
-                return (mod.linear(x),)
-            else:
-                return (mod.linear(x) + x,)
-
-        @non_tracable_forward.register_fake
-        def non_tracable_forward_fake(mod, x):
-            return (mod.linear(x),)
-
-        class NonTracable(torch.nn.Module):
-            def __init__(self):
-                super().__init__()
-                self.linear = torch.nn.Linear(3, 3)
-
-            def forward(self, x):
-                return non_tracable_forward(self, x)
-
-        def args_fn():
-            return (torch.randn(3, 3, requires_grad=True),)
-
-        def loss_fn(out):
-            return out[0].sum()
-
-        dynamo_graph_str, fw_graph_str, bw_graph_str = self._test_leaf_function_helper(
-            NonTracable, args_fn, loss_fn
-        )
-        self.assertExpectedInline(
-            dynamo_graph_str,
-            """\
-class GraphModule(torch.nn.Module):
-    def forward(self, L_x_: "f32[3, 3]", L_self_modules_linear_parameters_weight_: "f32[3, 3]", L_self_modules_linear_parameters_bias_: "f32[3]"):
-        l_x_ = L_x_
-        l_self_modules_linear_parameters_weight_ = L_self_modules_linear_parameters_weight_
-        l_self_modules_linear_parameters_bias_ = L_self_modules_linear_parameters_bias_
-
-        real_fn : torch.utils._pytree.TreeSpec = self.real_fn
-        fake_fn : torch.utils._pytree.TreeSpec = self.fake_fn
-        invoke_leaf_function = torch.ops.higher_order.invoke_leaf_function(real_fn, fake_fn, 0, l_self_modules_linear_parameters_weight_, l_self_modules_linear_parameters_bias_, l_x_);  real_fn = fake_fn = l_self_modules_linear_parameters_weight_ = l_self_modules_linear_parameters_bias_ = l_x_ = None
-        getitem: "f32[3, 3]" = invoke_leaf_function[0];  invoke_leaf_function = None
-        return (getitem,)
-""",  # noqa: B950
-        )
-        self.assertExpectedInline(
-            fw_graph_str,
-            """\
-class GraphModule(torch.nn.Module):
-    def forward(self, primals_1: "f32[0]", primals_2: "f32[3, 3]", primals_3: "f32[3, 3]", primals_4: "f32[3]"):
-        _tree_spec_constant0 = self._tree_spec_constant0
-        _tree_spec_constant1 = self._tree_spec_constant1
-        with_effects = torch.ops.higher_order.with_effects(primals_1, torch.ops.higher_order.invoke_leaf_function, _tree_spec_constant0, _tree_spec_constant1, 0, primals_3, primals_4, primals_2);  primals_1 = _tree_spec_constant0 = _tree_spec_constant1 = primals_3 = primals_4 = primals_2 = None
-
-        getitem: "f32[0]" = with_effects[0]
-        getitem_1: "f32[3, 3]" = with_effects[1];  with_effects = None
-        return (getitem, getitem_1)
-""",  # noqa: B950
-        )
-        self.assertExpectedInline(
-            bw_graph_str,
-            """\
-class GraphModule(torch.nn.Module):
-    def forward(self, tangents_1: "f32[3, 3]", tangents_token: "f32[0]"):
-        _tree_spec_constant2 = self._tree_spec_constant2
-        _tree_spec_constant3 = self._tree_spec_constant3
-        with_effects_1 = torch.ops.higher_order.with_effects(tangents_token, torch.ops.higher_order.invoke_leaf_function, _tree_spec_constant2, _tree_spec_constant3, tangents_1);  tangents_token = _tree_spec_constant2 = _tree_spec_constant3 = tangents_1 = None
-        getitem_2: "f32[0]" = with_effects_1[0]
-        getitem_4: "f32[3, 3]" = with_effects_1[2]
-        getitem_5: "f32[3]" = with_effects_1[3]
-        getitem_6: "f32[3, 3]" = with_effects_1[4];  with_effects_1 = None
-        return (getitem_6, getitem_4, getitem_5, getitem_2)
-""",  # noqa: B950
-        )
-
-    def test_leaf_function_with_logging(self):
-        @leaf_function
-        def logging_forward(mod, x):
-            print("Processing input")
-            return (mod.linear(x),)
-
-        @logging_forward.register_fake
-        def logging_forward_fake(mod, x):
-            return (mod.linear(x),)
-
-        class LoggingModule(torch.nn.Module):
-            def __init__(self):
-                super().__init__()
-                self.linear = torch.nn.Linear(3, 3)
-
-            def forward(self, x):
-                return logging_forward(self, x)
-
-        def args_fn():
-            return (torch.randn(3, 3, requires_grad=True),)
-
-        def loss_fn(out):
-            return out[0].sum()
-
-        with patch("builtins.print") as mock_print:
-            self._test_leaf_function_helper(LoggingModule, args_fn, loss_fn)
-            mock_print.assert_any_call("Processing input")
-            # Called 6 times: eager, compile_eager, and compile_aot, 2 iterations each
-            self.assertEqual(mock_print.call_count, 6)
-
-    def test_leaf_function_dynamic_autograd_module_config(self):
-        from torch._dynamo.testing import CompileCounterWithBackend
-
-        @leaf_function
-        def configurable_scale(mod, x):
-            # Branch based on module config, not input
-            if mod.use_double_scale:
-                return (mod.linear(x) * 2,)
-            else:
-                return (mod.linear(x) * 3,)
-
-        @configurable_scale.register_fake
-        def configurable_scale_fake(mod, x):
-            return (mod.linear(x),)
-
-        class ConfigurableModule(torch.nn.Module):
-            def __init__(self):
-                super().__init__()
-                self.linear = torch.nn.Linear(3, 3)
-                self.use_double_scale = True  # Config attribute
-
-            def forward(self, x):
-                return configurable_scale(self, x)
-
-        mod_eager = ConfigurableModule()
-        mod_compiled = ConfigurableModule()
-        mod_compiled.load_state_dict(dict(mod_eager.state_dict()))
-
-        counter = CompileCounterWithBackend("aot_eager")
-        compiled_fn = torch.compile(mod_compiled, backend=counter, fullgraph=True)
-
-        x_value = torch.randn(3, 3)
-
-        mod_eager.use_double_scale = True
-        mod_compiled.use_double_scale = True
-
-        x1 = x_value.clone().requires_grad_(True)
-        x1_clone = x_value.clone().requires_grad_(True)
-
-        out_eager_1 = mod_eager(x1)
-        out_eager_1[0].sum().backward()
-
-        out_compiled_1 = compiled_fn(x1_clone)
-        out_compiled_1[0].sum().backward()
-
-        self.assertEqual(out_eager_1, out_compiled_1)
-        self.assertEqual(x1.grad, x1_clone.grad)
-
-        mod_eager.zero_grad()
-        mod_compiled.zero_grad()
-
-        mod_eager.use_double_scale = False
-        mod_compiled.use_double_scale = False
-
-        x2 = x_value.clone().requires_grad_(True)
-        x2_clone = x_value.clone().requires_grad_(True)
-
-        out_eager_2 = mod_eager(x2)
-        out_eager_2[0].sum().backward()
-
-        out_compiled_2 = compiled_fn(x2_clone)
-        out_compiled_2[0].sum().backward()
-
-        self.assertEqual(out_eager_2, out_compiled_2)
-        self.assertEqual(x2.grad, x2_clone.grad)
-
-        # Same inputs but different config -> different gradients
-        # This proves leaf_function builds autograd dynamically (not burned in at trace time)
-        self.assertNotEqual(x1.grad, x2.grad)
-
-        # Verify only ONE compilation happened (no recompilation when changing config)
-        self.assertEqual(counter.frame_count, 1)
-
-    def test_leaf_function_dynamic_autograd_closure(self):
-        from torch._dynamo.testing import CompileCounterWithBackend
-
-        config = {"use_double_scale": True}
-
-        @leaf_function
-        def configurable_scale(x, y):
-            # Branch based on closure variable, not input
-            if config["use_double_scale"]:
-                return (x @ y * 2,)
-            else:
-                return (x @ y * 3,)
-
-        @configurable_scale.register_fake
-        def configurable_scale_fake(x, y):
-            return (x @ y,)
-
-        def fn(x, y):
-            return configurable_scale(x, y)
-
-        counter = CompileCounterWithBackend("aot_eager")
-        compiled_fn = torch.compile(fn, backend=counter, fullgraph=True)
-
-        x_value = torch.randn(3, 3)
-        y_value = torch.randn(3, 3)
-
-        config["use_double_scale"] = True
-
-        x1 = x_value.clone().requires_grad_(True)
-        y1 = y_value.clone().requires_grad_(True)
-        x1_clone = x_value.clone().requires_grad_(True)
-        y1_clone = y_value.clone().requires_grad_(True)
-
-        out_eager_1 = fn(x1, y1)
-        out_eager_1[0].sum().backward()
-
-        out_compiled_1 = compiled_fn(x1_clone, y1_clone)
-        out_compiled_1[0].sum().backward()
-
-        self.assertEqual(out_eager_1, out_compiled_1)
-        self.assertEqual(x1.grad, x1_clone.grad)
-        self.assertEqual(y1.grad, y1_clone.grad)
-
-        config["use_double_scale"] = False
-
-        x2 = x_value.clone().requires_grad_(True)
-        y2 = y_value.clone().requires_grad_(True)
-        x2_clone = x_value.clone().requires_grad_(True)
-        y2_clone = y_value.clone().requires_grad_(True)
-
-        out_eager_2 = fn(x2, y2)
-        out_eager_2[0].sum().backward()
-
-        out_compiled_2 = compiled_fn(x2_clone, y2_clone)
-        out_compiled_2[0].sum().backward()
-
-        self.assertEqual(out_eager_2, out_compiled_2)
-        self.assertEqual(x2.grad, x2_clone.grad)
-        self.assertEqual(y2.grad, y2_clone.grad)
-
-        # Same inputs but different closure -> different gradients
-        # This proves leaf_function builds autograd dynamically (not burned in at trace time)
-        self.assertNotEqual(x1.grad, x2.grad)
-        self.assertNotEqual(y1.grad, y2.grad)
-
-        # Verify only ONE compilation happened (no recompilation when changing closure)
-        self.assertEqual(counter.frame_count, 1)
-
-    def test_leaf_function_closure_constants_without_grad(self):
-        closure_scale = 2.0
-        closure_tensor = torch.tensor([1.0, 2.0, 3.0])
-
-        @leaf_function
-        def closure_forward(mod, x):
-            out = mod.linear(x) * closure_scale * mod.scale
-            out = out + closure_tensor + mod.offset
-            return (out,)
-
-        @closure_forward.register_fake
-        def closure_forward_fake(mod, x):
-            return (mod.linear(x) + mod.offset,)
-
-        class ClosureModule(torch.nn.Module):
-            def __init__(self):
-                super().__init__()
-                self.linear = torch.nn.Linear(3, 3)
-                self.scale = 3.0
-                self.offset = torch.nn.Parameter(torch.ones(3))
-
-            def forward(self, x):
-                return closure_forward(self, x)
-
-        def args_fn():
-            return (torch.randn(3, 3, requires_grad=True),)
-
-        def loss_fn(out):
-            return out[0].sum()
-
-        dynamo_graph_str, fw_graph_str, bw_graph_str = self._test_leaf_function_helper(
-            ClosureModule, args_fn, loss_fn
-        )
-        self.assertExpectedInline(
-            dynamo_graph_str,
-            """\
-class GraphModule(torch.nn.Module):
-    def forward(self, L_x_: "f32[3, 3]", L_self_parameters_offset_: "f32[3]", L_self_modules_linear_parameters_weight_: "f32[3, 3]", L_self_modules_linear_parameters_bias_: "f32[3]"):
-        l_x_ = L_x_
-        l_self_parameters_offset_ = L_self_parameters_offset_
-        l_self_modules_linear_parameters_weight_ = L_self_modules_linear_parameters_weight_
-        l_self_modules_linear_parameters_bias_ = L_self_modules_linear_parameters_bias_
-
-        real_fn : torch.utils._pytree.TreeSpec = self.real_fn
-        fake_fn : torch.utils._pytree.TreeSpec = self.fake_fn
-        invoke_leaf_function = torch.ops.higher_order.invoke_leaf_function(real_fn, fake_fn, 0, l_self_parameters_offset_, l_self_modules_linear_parameters_weight_, l_self_modules_linear_parameters_bias_, l_x_);  real_fn = fake_fn = l_self_parameters_offset_ = l_self_modules_linear_parameters_weight_ = l_self_modules_linear_parameters_bias_ = l_x_ = None
-        getitem: "f32[3, 3]" = invoke_leaf_function[0];  invoke_leaf_function = None
-        return (getitem,)
-""",  # noqa: B950
-        )
-        self.assertExpectedInline(
-            fw_graph_str,
-            """\
-class GraphModule(torch.nn.Module):
-    def forward(self, primals_1: "f32[0]", primals_2: "f32[3, 3]", primals_3: "f32[3]", primals_4: "f32[3, 3]", primals_5: "f32[3]"):
-        _tree_spec_constant0 = self._tree_spec_constant0
-        _tree_spec_constant1 = self._tree_spec_constant1
-        with_effects = torch.ops.higher_order.with_effects(primals_1, torch.ops.higher_order.invoke_leaf_function, _tree_spec_constant0, _tree_spec_constant1, 0, primals_3, primals_4, primals_5, primals_2);  primals_1 = _tree_spec_constant0 = _tree_spec_constant1 = primals_3 = primals_4 = primals_5 = primals_2 = None
-
-        getitem: "f32[0]" = with_effects[0]
-        getitem_1: "f32[3, 3]" = with_effects[1];  with_effects = None
-        return (getitem, getitem_1)
-""",  # noqa: B950
-        )
-        self.assertExpectedInline(
-            bw_graph_str,
-            """\
-class GraphModule(torch.nn.Module):
-    def forward(self, tangents_1: "f32[3, 3]", tangents_token: "f32[0]"):
-        _tree_spec_constant2 = self._tree_spec_constant2
-        _tree_spec_constant3 = self._tree_spec_constant3
-        with_effects_1 = torch.ops.higher_order.with_effects(tangents_token, torch.ops.higher_order.invoke_leaf_function, _tree_spec_constant2, _tree_spec_constant3, tangents_1);  tangents_token = _tree_spec_constant2 = _tree_spec_constant3 = tangents_1 = None
-        getitem_2: "f32[0]" = with_effects_1[0]
-        getitem_4: "f32[3]" = with_effects_1[2]
-        getitem_5: "f32[3, 3]" = with_effects_1[3]
-        getitem_6: "f32[3]" = with_effects_1[4]
-        getitem_7: "f32[3, 3]" = with_effects_1[5];  with_effects_1 = None
-        return (getitem_7, getitem_4, getitem_5, getitem_6, getitem_2)
-""",  # noqa: B950
-        )
-
-    def test_leaf_function_pytree_inputs(self):
-        @leaf_function
-        def pytree_forward(mod, inputs):
-            if inputs["x"].sum() > 0:
-                return (mod.linear(inputs["x"]), inputs["y"] + 1)
-            return (mod.linear(inputs["x"]) + inputs["y"], inputs["y"] - 1)
-
-        @pytree_forward.register_fake
-        def pytree_forward_fake(mod, inputs):
-            return (mod.linear(inputs["x"]), inputs["y"])
-
-        class PytreeModule(torch.nn.Module):
-            def __init__(self):
-                super().__init__()
-                self.linear = torch.nn.Linear(3, 3)
-
-            def forward(self, inputs):
-                return pytree_forward(self, inputs)
-
-        def args_fn():
-            return (
-                {
-                    "x": torch.randn(3, 3, requires_grad=True),
-                    "y": torch.randn(3, 3, requires_grad=True),
-                },
-            )
-
-        def loss_fn(out):
-            return out[0].sum() + out[1].sum()
-
-        self._test_leaf_function_helper(PytreeModule, args_fn, loss_fn)
-
-    def test_leaf_function_nested_annotations(self):
-        @leaf_function
-        def inner_leaf_forward(mod, x):
-            y = mod.linear(x)
-            return (y + x,)
-
-        @inner_leaf_forward.register_fake
-        def inner_leaf_forward_fake(mod, x):
-            return (mod.linear(x),)
-
-        class InnerLeaf(torch.nn.Module):
-            def __init__(self):
-                super().__init__()
-                self.linear = torch.nn.Linear(3, 3)
-
-            def forward(self, x):
-                return inner_leaf_forward(self, x)
-
-        @leaf_function
-        def outer_leaf_forward(mod, x):
-            z = mod.linear(x)
-            return mod.inner(z + x)
-
-        @outer_leaf_forward.register_fake
-        def outer_leaf_forward_fake(mod, x):
-            return mod.inner(mod.linear(x))
-
-        class OuterLeaf(torch.nn.Module):
-            def __init__(self):
-                super().__init__()
-                self.inner = InnerLeaf()
-                self.linear = torch.nn.Linear(3, 3)
-
-            def forward(self, x):
-                return outer_leaf_forward(self, x)
-
-        def args_fn():
-            return (torch.randn(3, 3, requires_grad=True),)
-
-        def loss_fn(out):
-            return out[0].sum()
-
-        dynamo_graph_str, fw_graph_str, bw_graph_str = self._test_leaf_function_helper(
-            OuterLeaf, args_fn, loss_fn
-        )
-        self.assertExpectedInline(
-            dynamo_graph_str,
-            """\
-class GraphModule(torch.nn.Module):
-    def forward(self, L_x_: "f32[3, 3]", L_self_modules_inner_modules_linear_parameters_weight_: "f32[3, 3]", L_self_modules_inner_modules_linear_parameters_bias_: "f32[3]", L_self_modules_linear_parameters_weight_: "f32[3, 3]", L_self_modules_linear_parameters_bias_: "f32[3]"):
-        l_x_ = L_x_
-        l_self_modules_inner_modules_linear_parameters_weight_ = L_self_modules_inner_modules_linear_parameters_weight_
-        l_self_modules_inner_modules_linear_parameters_bias_ = L_self_modules_inner_modules_linear_parameters_bias_
-        l_self_modules_linear_parameters_weight_ = L_self_modules_linear_parameters_weight_
-        l_self_modules_linear_parameters_bias_ = L_self_modules_linear_parameters_bias_
-
-        real_fn : torch.utils._pytree.TreeSpec = self.real_fn
-        fake_fn : torch.utils._pytree.TreeSpec = self.fake_fn
-        invoke_leaf_function = torch.ops.higher_order.invoke_leaf_function(real_fn, fake_fn, 0, l_self_modules_inner_modules_linear_parameters_weight_, l_self_modules_inner_modules_linear_parameters_bias_, l_self_modules_linear_parameters_weight_, l_self_modules_linear_parameters_bias_, l_x_);  real_fn = fake_fn = l_self_modules_inner_modules_linear_parameters_weight_ = l_self_modules_inner_modules_linear_parameters_bias_ = l_self_modules_linear_parameters_weight_ = l_self_modules_linear_parameters_bias_ = l_x_ = None
-        getitem: "f32[3, 3]" = invoke_leaf_function[0];  invoke_leaf_function = None
-        return (getitem,)
-""",  # noqa: B950
-        )
-        self.assertExpectedInline(
-            fw_graph_str,
-            """\
-class GraphModule(torch.nn.Module):
-    def forward(self, primals_1: "f32[0]", primals_2: "f32[3, 3]", primals_3: "f32[3, 3]", primals_4: "f32[3]", primals_5: "f32[3, 3]", primals_6: "f32[3]"):
-        _tree_spec_constant0 = self._tree_spec_constant0
-        _tree_spec_constant1 = self._tree_spec_constant1
-        with_effects = torch.ops.higher_order.with_effects(primals_1, torch.ops.higher_order.invoke_leaf_function, _tree_spec_constant0, _tree_spec_constant1, 0, primals_3, primals_4, primals_5, primals_6, primals_2);  primals_1 = _tree_spec_constant0 = _tree_spec_constant1 = primals_3 = primals_4 = primals_5 = primals_6 = primals_2 = None
-
-        getitem: "f32[0]" = with_effects[0]
-        getitem_1: "f32[3, 3]" = with_effects[1];  with_effects = None
-        return (getitem, getitem_1)
-""",  # noqa: B950
-        )
-        self.assertExpectedInline(
-            bw_graph_str,
-            """\
-class GraphModule(torch.nn.Module):
-    def forward(self, tangents_1: "f32[3, 3]", tangents_token: "f32[0]"):
-        _tree_spec_constant2 = self._tree_spec_constant2
-        _tree_spec_constant3 = self._tree_spec_constant3
-        with_effects_1 = torch.ops.higher_order.with_effects(tangents_token, torch.ops.higher_order.invoke_leaf_function, _tree_spec_constant2, _tree_spec_constant3, tangents_1);  tangents_token = _tree_spec_constant2 = _tree_spec_constant3 = tangents_1 = None
-        getitem_2: "f32[0]" = with_effects_1[0]
-        getitem_4: "f32[3, 3]" = with_effects_1[2]
-        getitem_5: "f32[3]" = with_effects_1[3]
-        getitem_6: "f32[3, 3]" = with_effects_1[4]
-        getitem_7: "f32[3]" = with_effects_1[5]
-        getitem_8: "f32[3, 3]" = with_effects_1[6];  with_effects_1 = None
-        return (getitem_8, getitem_4, getitem_5, getitem_6, getitem_7, getitem_2)
-""",  # noqa: B950
-        )
-
-    def test_leaf_function_data_dependent_nonzero(self):
-        @leaf_function
-        def nonzero_forward(mod, x):
-            out = mod.linear(x)
-            nonzero_indices = (out > 0).nonzero()
-            return (out, nonzero_indices)
-
-        @nonzero_forward.register_fake
-        def nonzero_forward_fake(mod, x):
-            out = mod.linear(x)
-            return out, (out > 0).nonzero()
-
-        class NonzeroModule(torch.nn.Module):
-            def __init__(self):
-                super().__init__()
-                self.linear = torch.nn.Linear(3, 3)
-
-            def forward(self, x):
-                return nonzero_forward(self, x)
-
-        class OuterModule(torch.nn.Module):
-            def __init__(self):
-                super().__init__()
-                self.pre_linear = torch.nn.Linear(3, 3)
-                self.nonzero_module = NonzeroModule()
-                self.scale = torch.nn.Parameter(torch.tensor(2.0))
-
-            def forward(self, x):
-                x = self.pre_linear(x)
-                x = torch.relu(x)
-                out, nonzero_indices = self.nonzero_module(x)
-                num_nonzero = nonzero_indices.shape[0]
-                scaled_out = out * self.scale + num_nonzero
-                return scaled_out, nonzero_indices
-
-        def args_fn():
-            return (torch.randn(3, 3, requires_grad=True),)
-
-        def loss_fn(out):
-            return out[0].sum()
-
-        self._test_leaf_function_helper(OuterModule, args_fn, loss_fn)
-
-    def test_leaf_function_data_dependent_item(self):
-        @leaf_function
-        def item_forward(mod, x):
-            out = mod.linear(x)
-            scalar_value = out.sum().item()
-            return (out, scalar_value)
-
-        @item_forward.register_fake
-        def item_forward_fake(mod, x):
-            out = mod.linear(x)
-            return (out, out.sum().item())
-
-        class ItemModule(torch.nn.Module):
-            def __init__(self):
-                super().__init__()
-                self.linear = torch.nn.Linear(3, 3)
-
-            def forward(self, x):
-                return item_forward(self, x)
-
-        def args_fn():
-            return (torch.randn(3, 3, requires_grad=True),)
-
-        def loss_fn(out):
-            return out[0].sum()
-
-        self._test_leaf_function_helper(ItemModule, args_fn, loss_fn)
-
-    @parametrize("backend", ["eager", "aot_eager"])
-    def test_leaf_function_multiple_compiled_submodules(self, backend):
-        @leaf_function
-        def leaf_forward(mod, x):
-            if x.sum() > 0:
-                return (mod.linear(x),)
-            else:
-                return (mod.linear(x) + x,)
-
-        @leaf_forward.register_fake
-        def leaf_forward_fake(mod, x):
-            return (mod.linear(x),)
-
-        class LeafModule(torch.nn.Module):
-            def __init__(self, in_features, out_features):
-                super().__init__()
-                self.linear = torch.nn.Linear(in_features, out_features)
-
-            def forward(self, x):
-                return leaf_forward(self, x)
-
-        class CompiledSubmodule1(torch.nn.Module):
-            def __init__(self):
-                super().__init__()
-                self.pre_linear = torch.nn.Linear(4, 4)
-                self.leaf = LeafModule(4, 4)
-
-            def forward(self, x):
-                x = self.pre_linear(x)
-                x = torch.relu(x)
-                out = self.leaf(x)[0]
-                return out
-
-        class CompiledSubmodule2(torch.nn.Module):
-            def __init__(self):
-                super().__init__()
-                self.leaf = LeafModule(4, 4)
-                self.post_linear = torch.nn.Linear(4, 4)
-
-            def forward(self, x):
-                out = self.leaf(x)[0]
-                out = self.post_linear(out)
-                return torch.sigmoid(out)
-
-        class CompiledSubmodule3(torch.nn.Module):
-            def __init__(self):
-                super().__init__()
-                self.leaf1 = LeafModule(4, 4)
-                self.leaf2 = LeafModule(4, 4)
-
-            def forward(self, x):
-                out1 = self.leaf1(x)[0]
-                out2 = self.leaf2(x)[0]
-                return out1 + out2
-
-        class TopLevelModule(torch.nn.Module):
-            def __init__(self, compile_submodules=False):
-                super().__init__()
-                self.submodule1 = CompiledSubmodule1()
-                self.submodule2 = CompiledSubmodule2()
-                self.submodule3 = CompiledSubmodule3()
-                self.final_linear = torch.nn.Linear(4, 4)
-                self.compile_submodules = compile_submodules
-
-            def forward(self, x):
-                if self.compile_submodules:
-                    out1 = torch.compile(self.submodule1, backend=backend)(x)
-                    out2 = torch.compile(self.submodule2, backend=backend)(out1)
-                    out3 = torch.compile(self.submodule3, backend=backend)(out2)
-                else:
-                    out1 = self.submodule1(x)
-                    out2 = self.submodule2(out1)
-                    out3 = self.submodule3(out2)
-                final = self.final_linear(out3)
-                return final
-
-        model_eager = TopLevelModule(compile_submodules=False)
-        model_compiled = TopLevelModule(compile_submodules=True)
-        model_compiled.load_state_dict(model_eager.state_dict())
-
-        x = torch.randn(2, 4, requires_grad=True)
-        x_compiled = x.clone().detach().requires_grad_(True)
-
-        self._assert_models_equal(
-            model_eager,
-            model_compiled,
-            x,
-            x_compiled,
-        )
-
-    @parametrize("backend", ["eager", "aot_eager"])
-    @parametrize("do_compile", [False, True])
-    def test_leaf_function_with_graph_breaks(self, backend, do_compile):
-        @leaf_function
-        def leaf_forward(mod, x):
-            if x.sum() > 0:
-                return (mod.linear(x),)
-            else:
-                return (mod.linear(x) + 1,)
-
-        @leaf_forward.register_fake
-        def leaf_forward_fake(mod, x):
-            return (mod.linear(x),)
-
-        class LeafModule(torch.nn.Module):
-            def __init__(self, in_features, out_features):
-                super().__init__()
-                self.linear = torch.nn.Linear(in_features, out_features)
-
-            def forward(self, x):
-                return leaf_forward(self, x)
-
-        class TopLevelModule(torch.nn.Module):
-            def __init__(self, do_compile=False, backend="eager"):
-                super().__init__()
-                self.leaf1 = LeafModule(4, 4)
-                self.leaf2 = LeafModule(4, 4)
-                self.leaf3 = LeafModule(4, 4)
-                self.final_linear = torch.nn.Linear(4, 4)
-                self.do_compile = do_compile
-                self.backend = backend
-
-            def _forward(self, x):
-                out1 = self.leaf1(x)[0]
+    def test_allow_in_graph_inside_compile_gives_clear_error(self):
+        # Regression test for https://github.com/pytorch/pytorch/issues/178511
+        # Calling allow_in_graph inside a compiled region is not supported.
+        # Verify the error message guides users to annotate before compilation.
+        def forward(x):
+            wrapped_fn = torch.compiler.allow_in_graph(my_custom_function)
+            return wrapped_fn(x)
+
+        compiled = torch.compile(forward, fullgraph=True)  # noqa: UNSPECIFIED_BACKEND
+        with self.assertRaisesRegex(
+            torch._dynamo.exc.Unsupported,
+            "allow_in_graph",
+        ):
+            compiled(torch.randn(4))
+
+    @parametrize("use_decorator", [False, True])
+    @parametrize("fwd,bwd", [(True, False), (False, False)])
+    def test_override_cudagraphs_annotation_graph_break(self, use_decorator, fwd, bwd):
+        # override_cudagraphs must propagate its annotation onto every compiled
+        # subgraph even when the graph break happens inside a callee compiled as
+        # a separate frame (it cannot be inlined). The override is established
+        # either by a context manager in the caller or by decorating the callee;
+        # both must seed every segment, for enable (fwd=True) and disable
+        # (fwd=False) alike. Device-independent check on gm.meta (no CUDA).
+        annotations = []
+
+        def backend(gm, example_inputs):
+            annotations.append(gm.meta.get("cudagraph_annotation"))
+            return gm.forward
+
+        if use_decorator:
+
+            @torch._dynamo.override_cudagraphs(fwd=fwd, bwd=bwd)
+            def callee(x):
+                y = x + 1
                 torch._dynamo.graph_break()
-                out2 = self.leaf2(out1)[0]
+                return y * 2
+
+            def model(x):
+                return callee(x)
+
+        else:
+
+            def callee(x):
+                y = x + 1
                 torch._dynamo.graph_break()
-                out3 = self.leaf3(out2)[0]
-                result = self.final_linear(out3)
-                return result
+                return y * 2
 
-            def forward(self, x):
-                if self.do_compile:
-                    return torch.compile(
-                        self._forward, backend=self.backend, fullgraph=False
-                    )(x)
-                else:
-                    return self._forward(x)
+            def model(x):
+                with torch._dynamo.override_cudagraphs(fwd=fwd, bwd=bwd):
+                    return callee(x)
 
-        model_eager = TopLevelModule(do_compile=False)
-        model_test = TopLevelModule(do_compile=do_compile, backend=backend)
-        model_test.load_state_dict(model_eager.state_dict())
+        torch._dynamo.reset()
+        torch.compile(model, backend=backend)(torch.randn(4))
+        # Both segments of the callee (before and after the break) carry it.
+        self.assertEqual(len(annotations), 2)
+        for ann in annotations:
+            self.assertIsNotNone(ann)
+            self.assertEqual((ann.fwd, ann.bwd), (fwd, bwd))
 
-        x = torch.randn(2, 4, requires_grad=True)
-        x_test = x.clone().detach().requires_grad_(True)
+    def test_override_cudagraphs_annotation_nested_overrides_graph_break(self):
+        # Nested overrides: the innermost (most recently entered) override wins
+        # while active, and on exit the runtime stack restores the outer one so
+        # a later separately-compiled callee sees it. Each callee graph-breaks,
+        # so it is compiled as a separate frame seeded from the runtime
+        # top-of-stack override. inner_callee and outer_callee are distinct code
+        # objects (reusing one callee would be a sticky cache hit and would not
+        # recompile under the restored override). Device-independent.
+        annotations = []
 
-        self._assert_models_equal(model_eager, model_test, x, x_test)
+        def backend(gm, example_inputs):
+            annotations.append(gm.meta.get("cudagraph_annotation"))
+            return gm.forward
 
-    def test_leaf_function_with_module_in_pytree(self):
-        @leaf_function
-        def main_forward(modules_dict, x):
-            if x.sum() > 0:
-                return (modules_dict["first"](x) + modules_dict["second"](x),)
-            else:
-                return (modules_dict["first"](x) - modules_dict["second"](x),)
+        def inner_callee(x):
+            y = x + 1
+            torch._dynamo.graph_break()
+            return y * 2
 
-        @main_forward.register_fake
-        def main_forward_fake(modules_dict, x):
-            return (modules_dict["first"](x) + modules_dict["second"](x),)
+        def outer_callee(x):
+            y = x + 1
+            torch._dynamo.graph_break()
+            return y * 2
 
-        class HelperModule(torch.nn.Module):
-            def __init__(self, scale=1.0):
-                super().__init__()
-                self.linear = torch.nn.Linear(3, 3)
-                self.scale = scale
+        def model(x):
+            with torch._dynamo.override_cudagraphs(fwd=True, bwd=False):
+                with torch._dynamo.override_cudagraphs(fwd=False, bwd=True):
+                    z = inner_callee(x)
+                # Inner override popped here; outer (True, False) is restored.
+                return outer_callee(z)
 
-            def forward(self, x):
-                return self.linear(x) * self.scale
+        torch._dynamo.reset()
+        torch.compile(model, backend=backend)(torch.randn(4))
+        for ann in annotations:
+            self.assertIsNotNone(ann)
+        vals = [(ann.fwd, ann.bwd) for ann in annotations]
+        # Every segment carries one of the two overrides, never None or a
+        # partial/leaked value (segment counts depend on nested_graph_breaks).
+        self.assertTrue(all(v in {(False, True), (True, False)} for v in vals))
+        # Inner override wins while active (inner_callee's segments).
+        self.assertIn((False, True), vals)
+        # After the inner `with` exits, __exit__ restores the outer override so
+        # outer_callee sees it. Absent if __exit__ fails to pop/restore.
+        self.assertIn((True, False), vals)
 
-        class WrapperModule(torch.nn.Module):
-            def __init__(self):
-                super().__init__()
-                self.helper1 = HelperModule(scale=1.0)
-                self.helper2 = HelperModule(scale=0.5)
+    def test_override_cudagraphs_annotation_not_guarded_first_compile_wins(self):
+        # We intentionally do NOT guard on the dynamo global cudagraph override
+        # state. The annotation is therefore sticky per code object: the first
+        # compile wins, and toggling the override on a later call does NOT
+        # recompile. This pins that intentional behavior; if a guard is added
+        # later this test will flip (the second call would recompile).
+        annotations = []
 
-            def forward(self, x):
-                modules_dict = {"first": self.helper1, "second": self.helper2}
-                return main_forward(modules_dict, x)
+        def backend(gm, example_inputs):
+            annotations.append(gm.meta.get("cudagraph_annotation"))
+            return gm.forward
 
-        def args_fn():
-            return (torch.randn(3, 3, requires_grad=True),)
+        @torch.compile(backend=backend)
+        def callee(x):
+            y = x + 1
+            torch._dynamo.graph_break()
+            return y * 2
 
-        def loss_fn(out):
-            return out[0].sum()
+        torch._dynamo.reset()
+        # First reach callee from inside an override; its two segments compile
+        # with the override annotation baked in.
+        with torch._dynamo.override_cudagraphs(fwd=True, bwd=True):
+            callee(torch.randn(4))
+        self.assertEqual(len(annotations), 2)
+        for ann in annotations:
+            self.assertIsNotNone(ann)
+            self.assertEqual((ann.fwd, ann.bwd), (True, True))
 
-        self._test_leaf_function_helper(WrapperModule, args_fn, loss_fn)
+        annotations.clear()
+        # Reach the same callee with no active override. Because the override
+        # state is not guarded, callee is not recompiled: the backend is not
+        # invoked again and the first-compile annotation sticks.
+        callee(torch.randn(4))
+        self.assertEqual(annotations, [])
 
-    def test_leaf_function_with_module_as_kwarg(self):
-        @leaf_function
-        def main_forward(x, helper_mod=None):
-            if x.sum() > 0:
-                return (helper_mod(x),)
-            else:
-                return (helper_mod(x) + x,)
+    def test_nonstrict_trace_bound_method_in_region(self):
+        # `nonstrict_trace` applied to a bound method inside the compiled
+        # region must keep the receiver bound, matching what decorating the
+        # bound method outside the region already does.
+        class Counter:
+            def __init__(self, bias):
+                self.bias = bias
 
-        @main_forward.register_fake
-        def main_forward_fake(x, helper_mod=None):
-            return (helper_mod(x),)
+            def m(self, x):
+                torch._dynamo.graph_break()
+                return x + self.bias
 
-        class HelperModule(torch.nn.Module):
-            def __init__(self):
-                super().__init__()
-                self.linear = torch.nn.Linear(3, 3)
-
-            def forward(self, x):
-                return self.linear(x)
-
-        class WrapperModule(torch.nn.Module):
-            def __init__(self):
-                super().__init__()
-                self.helper = HelperModule()
-
-            def forward(self, x):
-                return main_forward(x, helper_mod=self.helper)
-
-        def args_fn():
-            return (torch.randn(3, 3, requires_grad=True),)
-
-        def loss_fn(out):
-            return out[0].sum()
-
-        self._test_leaf_function_helper(WrapperModule, args_fn, loss_fn)
-
-    def test_leaf_function_missing_fake_impl_error(self):
-        @leaf_function
-        def no_fake_impl_forward(mod, x):
-            return (mod.linear(x),)
-
-        class SimpleModule(torch.nn.Module):
-            def __init__(self):
-                super().__init__()
-                self.linear = torch.nn.Linear(3, 3)
-
-            def forward(self, x):
-                return no_fake_impl_forward(self, x)
-
-        mod = SimpleModule()
-        x = torch.randn(3, 3)
-
-        result = mod(x)
-        self.assertEqual(result[0].shape, (3, 3))
-
-        compiled_mod = torch.compile(mod, backend="eager", fullgraph=True)
-        with self.assertRaisesRegex(Exception, "requires a fake implementation"):
-            compiled_mod(x)
-
-    @parametrize("backend", ["eager", "aot_eager"])
-    def test_leaf_function_constant_tensor_closure_error(self, backend):
-        constant_weight = torch.randn(3, 3)
-
-        @leaf_function
-        def constant_closure_forward(x):
-            return (x @ constant_weight,)
-
-        @constant_closure_forward.register_fake
-        def constant_closure_forward_fake(x):
-            return (x @ constant_weight,)
-
-        class ConstantClosureModule(torch.nn.Module):
-            def __init__(self):
-                super().__init__()
-
-            def forward(self, x):
-                return constant_closure_forward(x)
-
-        mod = ConstantClosureModule()
-        x = torch.randn(3, 3, requires_grad=True)
-
-        result = mod(x)
-        expected = x @ constant_weight
-        self.assertEqual(result[0], expected)
-
-        compiled_mod = torch.compile(mod, backend=backend, fullgraph=True)
-        with self.assertRaisesRegex(
-            Exception, "Please convert all Tensors to FakeTensors"
-        ):
-            compiled_mod(x)
-
-    @parametrize("backend", ["eager", "aot_eager"])
-    def test_leaf_function_input_mutation_error(self, backend):
-        @leaf_function
-        def mutate_input(x):
-            x.add_(1)
-            return (x,)
-
-        @mutate_input.register_fake
-        def mutate_input_fake(x):
-            return (x + 1,)
+        obj = Counter(10)
 
         def fn(x):
-            return mutate_input(x)
+            return torch._dynamo.nonstrict_trace(obj.m)(x)
 
-        x = torch.randn(3, 3)
+        x = torch.randn(3)
+        opt_fn = torch.compile(fn, fullgraph=True, backend="aot_eager")
+        self.assertEqual(opt_fn(x), fn(x))
 
-        x_eager = x.clone()
-        result_eager = fn(x_eager)
-        self.assertEqual(result_eager[0], x + 1)
+    def test_nonstrict_trace_bound_method_matches_decorated(self):
+        class Counter:
+            def __init__(self, bias):
+                self.bias = bias
 
-        compiled_fn = torch.compile(fn, backend=backend, fullgraph=True)
-        with self.assertRaisesRegex(RuntimeError, "In-place mutation detected"):
-            compiled_fn(x.clone())
+            def m(self, x):
+                return x + self.bias
 
-    @parametrize("backend", ["eager", "aot_eager"])
-    def test_leaf_function_validation_dtype_mismatch(self, backend):
-        @leaf_function
-        def dtype_mismatch_forward(mod, x):
-            return (mod.linear(x),)
+        obj = Counter(10)
+        decorated = torch._dynamo.nonstrict_trace(obj.m)
 
-        @dtype_mismatch_forward.register_fake
-        def dtype_mismatch_forward_fake(mod, x):
-            return (mod.linear(x).double(),)
+        def inside(x):
+            return torch._dynamo.nonstrict_trace(obj.m)(x)
 
-        class DtypeMismatchModule(torch.nn.Module):
-            def __init__(self):
-                super().__init__()
-                self.linear = torch.nn.Linear(3, 3)
+        def outside(x):
+            return decorated(x)
 
-            def forward(self, x):
-                return dtype_mismatch_forward(self, x)
-
-        mod = DtypeMismatchModule()
-        x = torch.randn(3, 3)
-
-        with config.patch(leaf_function_validate_outputs=True):
-            compiled_mod = torch.compile(mod, backend=backend)
-            with self.assertRaisesRegex(RuntimeError, "Dtype mismatch"):
-                compiled_mod(x)
-
-    @parametrize("backend", ["eager", "aot_eager"])
-    @parametrize("validate_outputs", [True, False])
-    def test_leaf_function_validation_shape_mismatch(self, backend, validate_outputs):
-        @leaf_function
-        def mismatched_forward(mod, x):
-            return (mod.linear(x),)
-
-        @mismatched_forward.register_fake
-        def mismatched_forward_fake(mod, x):
-            return (torch.zeros(x.shape[0], 6),)
-
-        class MismatchedModule(torch.nn.Module):
-            def __init__(self):
-                super().__init__()
-                self.linear = torch.nn.Linear(3, 3)
-
-            def forward(self, x):
-                return mismatched_forward(self, x)
-
-        mod = MismatchedModule()
-        x = torch.randn(3, 3)
-
-        with config.patch(leaf_function_validate_outputs=validate_outputs):
-            compiled_mod = torch.compile(mod, backend=backend)
-            if validate_outputs:
-                with self.assertRaises((RuntimeError, AssertionError)):
-                    compiled_mod(x)
-            else:
-                result = compiled_mod(x)
-                self.assertEqual(result[0].shape, (3, 3))
-
-    def test_leaf_function_no_module_inputs(self):
-        @leaf_function
-        def my_custom_fn(inputs: dict[str, torch.Tensor], scale: float, offset: int):
-            x = inputs["x"]
-            y = inputs["y"]
-            if x.sum() > 0:
-                return (x * scale + y + offset, x.sum() + y.sum())
-            return (x * scale - y + offset, x.sum() - y.sum())
-
-        @my_custom_fn.register_fake
-        def my_custom_fn_fake(
-            inputs: dict[str, torch.Tensor], scale: float, offset: int
-        ):
-            x = inputs["x"]
-            y = inputs["y"]
-            return (x * scale + y + offset, x.sum() + y.sum())
-
-        class NoModuleInputsModule(torch.nn.Module):
-            def __init__(self):
-                super().__init__()
-                self.scale = 2.0
-                self.offset = 1
-
-            def forward(self, x, y):
-                inputs = {"x": x, "y": y}
-                return my_custom_fn(inputs, self.scale, self.offset)
-
-        def args_fn():
-            return (
-                torch.randn(3, 3, requires_grad=True),
-                torch.randn(3, 3, requires_grad=True),
-            )
-
-        def loss_fn(out):
-            return out[0].sum() + out[1].sum()
-
-        self._test_leaf_function_helper(NoModuleInputsModule, args_fn, loss_fn)
-
-    @parametrize("backend", ["eager", "aot_eager"])
-    @parametrize("check_escaped_gradients", [True, False])
-    def test_leaf_function_escaped_gradient_multiple_tensors(
-        self, backend, check_escaped_gradients
-    ):
-        weight1 = torch.randn(3, 3, requires_grad=True)
-        weight2 = torch.randn(3, 3, requires_grad=True)
-
-        @leaf_function
-        def uses_multiple_closures(x):
-            return (x @ weight1 + x @ weight2,)
-
-        @uses_multiple_closures.register_fake
-        def uses_multiple_closures_fake(x):
-            return (torch.empty(x.shape[0], 3),)
-
-        def fn(x):
-            return uses_multiple_closures(x)
-
-        x = torch.randn(2, 3, requires_grad=True)
-
-        compiled_fn = torch.compile(fn, backend=backend, fullgraph=True)
-        with config.patch(
-            leaf_function_check_escaped_gradients=check_escaped_gradients
-        ):
-            if check_escaped_gradients:
-                with self.assertRaisesRegex(RuntimeError, "2 tensor"):
-                    compiled_fn(x)
-            else:
-                result = compiled_fn(x)
-                self.assertEqual(result[0].shape, (2, 3))
-
-    @parametrize("backend", ["eager", "aot_eager"])
-    @parametrize("check_escaped_gradients", [True, False])
-    def test_leaf_function_escaped_gradient_input_no_grad(
-        self, backend, check_escaped_gradients
-    ):
-        closure_weight = torch.randn(3, 3, requires_grad=True)
-
-        @leaf_function
-        def uses_closure(x):
-            return (x @ closure_weight,)
-
-        @uses_closure.register_fake
-        def uses_closure_fake(x):
-            return (torch.empty(x.shape[0], 3),)
-
-        def fn(x):
-            return uses_closure(x)
-
-        x = torch.randn(2, 3, requires_grad=False)
-
-        compiled_fn = torch.compile(fn, backend=backend, fullgraph=True)
-        with config.patch(
-            leaf_function_check_escaped_gradients=check_escaped_gradients
-        ):
-            result = compiled_fn(x)
-            self.assertEqual(result[0].shape, (2, 3))
-
-    @parametrize("backend", ["eager", "aot_eager"])
-    @parametrize("check_escaped_gradients", [True, False])
-    def test_leaf_function_escaped_gradient_mixed_inputs(
-        self, backend, check_escaped_gradients
-    ):
-        base1 = torch.randn(3, 3, requires_grad=True)
-        base2 = torch.randn(3, 4, requires_grad=True)
-        closure_weight1 = base1 * 2
-        closure_weight2 = base2 * 3
-
-        @leaf_function
-        def mixed_inputs(x, y):
-            out1 = x @ closure_weight1 + y
-            out2 = x @ closure_weight2
-            return (out1, out2)
-
-        @mixed_inputs.register_fake
-        def mixed_inputs_fake(x, y):
-            return (torch.empty(x.shape[0], 3), torch.empty(x.shape[0], 4))
-
-        def fn(x, y):
-            return mixed_inputs(x, y)
-
-        x = torch.randn(2, 3, requires_grad=True)
-        y = torch.randn(2, 3, requires_grad=False)
-
-        compiled_fn = torch.compile(fn, backend=backend, fullgraph=True)
-        with config.patch(
-            leaf_function_check_escaped_gradients=check_escaped_gradients
-        ):
-            if check_escaped_gradients:
-                with self.assertRaisesRegex(RuntimeError, "2 tensor"):
-                    compiled_fn(x, y)
-            else:
-                result = compiled_fn(x, y)
-                self.assertEqual(result[0].shape, (2, 3))
-                self.assertEqual(result[1].shape, (2, 4))
-
-    @parametrize("backend", ["eager", "aot_eager"])
-    def test_leaf_function_escaped_gradient_error_message_contains_tensor_info(
-        self, backend
-    ):
-        closure_weight = torch.randn(4, 5, dtype=torch.float32, requires_grad=True)
-
-        @leaf_function
-        def uses_closure(x):
-            return (x @ closure_weight,)
-
-        @uses_closure.register_fake
-        def uses_closure_fake(x):
-            return (torch.empty(x.shape[0], 5),)
-
-        def fn(x):
-            return uses_closure(x)
-
-        x = torch.randn(2, 4, requires_grad=True)
-
-        compiled_fn = torch.compile(fn, backend=backend, fullgraph=True)
-        with config.patch(leaf_function_check_escaped_gradients=True):
-            with self.assertRaisesRegex(RuntimeError, r"shape=\[4, 5\].*dtype="):
-                compiled_fn(x)
-
-    @parametrize("backend", ["eager", "aot_eager"])
-    def test_leaf_function_escaped_gradient_actually_lost(self, backend):
-        closure_weight = torch.randn(3, 3, requires_grad=True)
-
-        @leaf_function
-        def uses_closure(x):
-            return (x @ closure_weight,)
-
-        @uses_closure.register_fake
-        def uses_closure_fake(x):
-            return (torch.empty(x.shape[0], 3),)
-
-        def fn(x):
-            return uses_closure(x)
-
-        x = torch.randn(2, 3, requires_grad=True)
-
-        compiled_fn = torch.compile(fn, backend=backend, fullgraph=True)
-        result = compiled_fn(x)
-        loss = result[0].sum()
-        loss.backward()
-
-        self.assertIsNotNone(x.grad)
-        self.assertIsNone(closure_weight.grad)
-
-    def test_leaf_function_and_nonstrict_trace_mutually_exclusive(self):
-        from torch._dynamo.decorators import leaf_function, nonstrict_trace
-
-        with self.assertRaisesRegex(
-            ValueError,
-            "cannot be both marked as @leaf_function and @nonstrict_trace",
-        ):
-
-            @leaf_function
-            @nonstrict_trace
-            def bad_fn1(x):
-                return (x,)
-
-        with self.assertRaisesRegex(
-            ValueError,
-            "cannot be both marked as @leaf_function and @nonstrict_trace",
-        ):
-
-            @nonstrict_trace
-            @leaf_function
-            def bad_fn2(x):
-                return (x,)
-
-    def test_leaf_function_no_return_value(self):
-        printed = []
-
-        @leaf_function
-        def fn_no_return(x):
-            print("processing")
-
-        @fn_no_return.register_fake
-        def fn_no_return_fake(x):
-            pass
-
-        class Mod(torch.nn.Module):
-            def __init__(self):
-                super().__init__()
-                self.linear = torch.nn.Linear(3, 3)
-
-            def forward(self, x):
-                fn_no_return(x)
-                return (self.linear(x),)
-
-        def args_fn():
-            return (torch.randn(3, 3, requires_grad=True),)
-
-        def loss_fn(out):
-            return out[0].sum()
-
-        with patch("builtins.print", lambda *args, **kwargs: printed.append(args)):
-            eager_graph, fw_graph, bw_graph = self._test_leaf_function_helper(
-                Mod, args_fn, loss_fn
-            )
-        self.assertTrue(any("processing" in p for p in printed))
-        self.assertExpectedInline(
-            eager_graph,
-            """\
-class GraphModule(torch.nn.Module):
-    def forward(self, L_x_: "f32[3, 3]", L_self_modules_linear_parameters_weight_: "f32[3, 3]", L_self_modules_linear_parameters_bias_: "f32[3]"):
-        l_x_ = L_x_
-        l_self_modules_linear_parameters_weight_ = L_self_modules_linear_parameters_weight_
-        l_self_modules_linear_parameters_bias_ = L_self_modules_linear_parameters_bias_
-
-        real_fn : torch.utils._pytree.TreeSpec = self.real_fn
-        fake_fn : torch.utils._pytree.TreeSpec = self.fake_fn
-        invoke_leaf_function = torch.ops.higher_order.invoke_leaf_function(real_fn, fake_fn, l_x_);  real_fn = fake_fn = invoke_leaf_function = None
-
-        linear: "f32[3, 3]" = torch._C._nn.linear(l_x_, l_self_modules_linear_parameters_weight_, l_self_modules_linear_parameters_bias_);  l_x_ = l_self_modules_linear_parameters_weight_ = l_self_modules_linear_parameters_bias_ = None
-        return (linear,)
-""",  # noqa: B950
-        )
-        self.assertExpectedInline(
-            fw_graph,
-            """\
-class GraphModule(torch.nn.Module):
-    def forward(self, primals_1: "f32[0]", primals_2: "f32[3, 3]", primals_3: "f32[3, 3]", primals_4: "f32[3]"):
-        _tree_spec_constant0 = self._tree_spec_constant0
-        _tree_spec_constant1 = self._tree_spec_constant1
-        with_effects = torch.ops.higher_order.with_effects(primals_1, torch.ops.higher_order.invoke_leaf_function, _tree_spec_constant0, _tree_spec_constant1, primals_2);  primals_1 = _tree_spec_constant0 = _tree_spec_constant1 = None
-
-        getitem: "f32[0]" = with_effects[0];  with_effects = None
-
-        t: "f32[3, 3]" = torch.ops.aten.t.default(primals_3)
-        addmm: "f32[3, 3]" = torch.ops.aten.addmm.default(primals_4, primals_2, t);  primals_4 = t = None
-        return (getitem, addmm, primals_2, primals_3)
-""",  # noqa: B950
-        )
-        self.assertExpectedInline(
-            bw_graph,
-            """\
-class GraphModule(torch.nn.Module):
-    def forward(self, primals_2: "f32[3, 3]", primals_3: "f32[3, 3]", tangents_1: "f32[3, 3]"):
-        t: "f32[3, 3]" = torch.ops.aten.t.default(primals_3);  primals_3 = None
-        t_1: "f32[3, 3]" = torch.ops.aten.t.default(t);  t = None
-        mm: "f32[3, 3]" = torch.ops.aten.mm.default(tangents_1, t_1);  t_1 = None
-        t_2: "f32[3, 3]" = torch.ops.aten.t.default(tangents_1)
-        mm_1: "f32[3, 3]" = torch.ops.aten.mm.default(t_2, primals_2);  t_2 = primals_2 = None
-        t_3: "f32[3, 3]" = torch.ops.aten.t.default(mm_1);  mm_1 = None
-        sum_1: "f32[1, 3]" = torch.ops.aten.sum.dim_IntList(tangents_1, [0], True);  tangents_1 = None
-        view: "f32[3]" = torch.ops.aten.view.default(sum_1, [3]);  sum_1 = None
-        t_4: "f32[3, 3]" = torch.ops.aten.t.default(t_3);  t_3 = None
-        return (mm, t_4, view)
-""",  # noqa: B950
-        )
+        x = torch.randn(3)
+        a = torch.compile(inside, fullgraph=True, backend="aot_eager")(x)
+        b = torch.compile(outside, fullgraph=True, backend="aot_eager")(x)
+        self.assertEqual(a, b)
+        self.assertEqual(a, obj.m(x))
 
 
 instantiate_parametrized_tests(DecoratorTests)

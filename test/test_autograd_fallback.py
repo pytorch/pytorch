@@ -8,6 +8,7 @@ import numpy as np
 import torch
 from torch.library import _scoped_library
 from torch.testing._internal.common_utils import (
+    HardwareClassification,
     instantiate_parametrized_tests,
     parametrize,
     run_tests,
@@ -26,6 +27,8 @@ def autograd_fallback_mode(mode):
 
 
 class TestAutogradFallback(TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
     test_ns = "_test_autograd_fallback"
 
     def setUp(self):
@@ -43,7 +46,7 @@ class TestAutogradFallback(TestCase):
         return getattr(getattr(torch.ops, self.test_ns), name).default
 
     def get_lib(self):
-        result = torch.library.Library(self.test_ns, "FRAGMENT")  # noqa: TOR901
+        result = torch.library.Library(self.test_ns, "FRAGMENT")  # noqa: SCOPED_LIBRARY
         self.libraries.append(result)
         return result
 

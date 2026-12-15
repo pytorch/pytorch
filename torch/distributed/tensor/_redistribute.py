@@ -9,14 +9,16 @@ import weakref
 from collections import defaultdict
 from collections.abc import Sequence
 from functools import cache
-from typing import cast
+from typing import Any, cast, TypedDict
 
 import torch
 import torch.distributed._functional_collectives as funcol
 import torch.distributed.tensor._api as dtensor
 from torch.distributed._functional_collectives import _are_we_tracing
+from torch.distributed._mesh_layout import _MeshLayout
 from torch.distributed.tensor._collective_utils import one_step_redistribute_cost
 from torch.distributed.tensor._dtensor_spec import (
+    _StridedShardNotDecodableError,
     DTensorSpec,
     ShardOrder,
     ShardOrderEntry,
@@ -25,13 +27,17 @@ from torch.distributed.tensor._dtensor_spec import (
 from torch.distributed.tensor._utils import assert_no_mixed_partial_types
 from torch.distributed.tensor.device_mesh import DeviceMesh
 from torch.distributed.tensor.placement_types import (
+    _is_shard_like,
+    _MaskPartial,
     _StridedShard,
     Partial,
     Placement,
     Replicate,
     Shard,
 )
+from torch.types import FloatLikeType, IntLikeType
 from torch.utils._debug_mode import get_active_debug_mode
+from torch.utils._typing_utils import not_none
 
 
 logger = logging.getLogger(__name__)
@@ -47,6 +53,26 @@ _FORCE_MIN_COST_REDISTRIBUTION_PLAN: bool | None = None
 # consecutive same-type collectives into flattened operations is skipped,
 # and the unmodified transform_infos list is returned as-is.
 _DISABLE_REDISTRIBUTE_TRANSFORM_OPTIMIZATION: bool = False
+
+
+def _redistribute_cost_sort_key(cost: FloatLikeType) -> float:
+    if isinstance(cost, float):
+        return cost
+    if isinstance(cost, torch.SymFloat):
+        expr = cost.node.expr
+    else:
+        return float(cost)
+
+    free_symbols = expr.free_symbols
+    if not free_symbols:
+        return float(expr)
+
+    shape_env = not_none(cost.node.shape_env)
+    hint_overrides = shape_env.var_to_hint_override
+    if free_symbols.issubset(hint_overrides):
+        return float(expr.xreplace(hint_overrides))
+
+    return float(shape_env.optimization_hint(expr, fallback=None))
 
 
 @contextlib.contextmanager
@@ -144,13 +170,15 @@ class _TransformInfo:
     mesh_dim: int
     src_dst_placements: tuple[Placement, Placement]
     # logical_shape on this mesh dimension
-    logical_shape: list[int]
+    logical_shape: Sequence[IntLikeType]
 
     def __post_init__(self):
-        assert self.mesh_dim >= 0
-        assert self.src_dst_placements[0] != self.src_dst_placements[1], (
-            "TransformInfo should only be created if it is an op with some effect, not a no-op"
-        )
+        if self.mesh_dim < 0:
+            raise AssertionError
+        if self.src_dst_placements[0] == self.src_dst_placements[1]:
+            raise AssertionError(
+                "TransformInfo should only be created if it is an op with some effect, not a no-op"
+            )
 
     def _comm_type_key(self) -> str | None:
         """
@@ -162,11 +190,11 @@ class _TransformInfo:
         src, dst = self.src_dst_placements
         if src.is_partial() and dst.is_replicate():
             return "all_reduce"
-        elif src.is_partial() and dst.is_shard():
+        elif src.is_partial() and _is_shard_like(dst):
             return "reduce_scatter"
-        elif src.is_shard() and dst.is_replicate():
+        elif _is_shard_like(src) and dst.is_replicate():
             return "all_gather"
-        elif src.is_shard() and dst.is_shard():
+        elif _is_shard_like(src) and _is_shard_like(dst):
             return "all_to_all"
         else:
             # Local ops (Replicate->Shard, Replicate->Partial, noop, etc.)
@@ -194,9 +222,10 @@ class _FlattenedTransformInfo(_TransformInfo):
     def __post_init__(self) -> None:
         _TransformInfo.__post_init__(self)
         if self.avg_scale is not None:
-            assert self.avg_scale > 1, (
-                f"avg_scale must be > 1 if set, got {self.avg_scale}"
-            )
+            if not self.avg_scale > 1:
+                raise AssertionError(
+                    f"avg_scale must be > 1 if set, got {self.avg_scale}"
+                )
 
 
 def _update_shard_order_and_placements(
@@ -248,18 +277,14 @@ def _update_shard_order_and_placements(
         current_placements[mesh_dim] = dst_placement
 
 
-def _get_flattened_mesh_by_layout(
+def _get_flattened_mesh_by_layout_impl(
     mesh: DeviceMesh, mesh_dims: tuple[int, ...]
 ) -> DeviceMesh | None:
     """
     Query for an explicitly created flattened mesh using layout comparison.
 
-    Args:
-        mesh: The DeviceMesh to query
-        mesh_dims: Tuple of mesh dimension indices to look for
-
-    Returns:
-        The flattened DeviceMesh if it was explicitly created, None otherwise.
+    Searches root_mesh._flatten_mapping for a mesh whose layout matches
+    the expected flattened layout for the given dims. Pure Python layout math.
     """
     root_mesh = mesh._get_root_mesh()
     mesh_dim_names = mesh.mesh_dim_names
@@ -273,9 +298,7 @@ def _get_flattened_mesh_by_layout(
     # Compute expected layout WITHOUT creating a submesh (avoids tracing issues)
     # _get_slice_mesh_layout does pure layout math, no tensor operations
     sliced_layout = mesh._get_slice_mesh_layout(dim_names)
-    expected_layout = sliced_layout.coalesce()
-    if len(expected_layout) > 1:
-        expected_layout = expected_layout.nest()
+    expected_layout = _MeshLayout([sliced_layout.collapse()])
 
     # Search existing flattened meshes by comparing layouts
     for flattened_mesh in root_mesh._flatten_mapping.values():
@@ -283,6 +306,29 @@ def _get_flattened_mesh_by_layout(
             return flattened_mesh
 
     return None
+
+
+def _get_flattened_mesh_by_layout(
+    mesh: DeviceMesh, mesh_dims: tuple[int, ...]
+) -> DeviceMesh | None:
+    """
+    Query for an explicitly created flattened mesh using layout comparison.
+
+    When tracing with compile_on_one_rank, delegates to a custom op so the
+    flattened mesh appears as a call_function node derived from mesh (a graph
+    input) rather than as a get_attr constant holding an unpicklable
+    ProcessGroup.
+    """
+    import torch.compiler.config
+
+    if _are_we_tracing() and torch.compiler.config.compile_on_one_rank:
+        # Pre-check: the custom op can't return None (torch.library doesn't
+        # support Optional opaque return types), so guard here first.
+        if _get_flattened_mesh_by_layout_impl(mesh, mesh_dims) is None:
+            return None
+        return torch.ops.device_mesh._get_flattened_submesh(mesh, list(mesh_dims))
+
+    return _get_flattened_mesh_by_layout_impl(mesh, mesh_dims)
 
 
 # Track (mesh_hash, mesh_dims, reason) we've already warned about to avoid repeated warnings
@@ -335,7 +381,7 @@ def _warn_flatten_optimization_not_possible(
     elif reason == "uneven_tensor_shape":
         reason_msg = (
             " Unfortunately, because the tensor dimension is not evenly divisible by the product of "
-            "the mesh dim sizes that would need to be flattened for the optimization to work, it can not be optimized.",
+            "the mesh dim sizes that would need to be flattened for the optimization to work, it can not be optimized."
         )
     elif reason == "non_ascending_mesh_dims":
         reason_msg = (
@@ -414,6 +460,9 @@ def _optimize_transform_infos(
         if not (src1.is_partial() and src2.is_partial()):
             return False
 
+        if isinstance(src1, _MaskPartial) or isinstance(src2, _MaskPartial):
+            return False
+
         # Only sum and avg can be merged (both use sum reduction, avg just scales)
         partial1 = cast(Partial, src1)
         partial2 = cast(Partial, src2)
@@ -434,7 +483,7 @@ def _optimize_transform_infos(
         - failure_reason is None if successful, or one of:
           - "too_few_transforms": Less than 2 transforms provided
           - "no_flattened_mesh": No flattened mesh exists for the required dimensions
-          - "uneven_tensor_shape": For reduce_scatter, tensor dim not evenly divisible
+          - "uneven_tensor_shape": For all_gather / reduce_scatter, tensor dim not evenly divisible
         """
         if len(infos) < 2:
             return None, "too_few_transforms"
@@ -443,10 +492,13 @@ def _optimize_transform_infos(
         # (e.g., can't merge Partial->Shard(0) with Partial->Shard(1))
         first_placements = infos[0].src_dst_placements
         comm_type = infos[0]._comm_type_key()
-        assert all(
+        if not all(
             are_placements_mergeable(info.src_dst_placements, first_placements)
             for info in infos
-        )
+        ):
+            raise AssertionError(
+                "All transforms must have mergeable src_dst_placements"
+            )
         mesh_dims = tuple(info.mesh_dim for info in infos)
         sorted_mesh_dims = tuple(sorted(mesh_dims))
 
@@ -474,22 +526,24 @@ def _optimize_transform_infos(
         # The outermost transform has the largest logical_shape on the affected
         # tensor dimension (least divided by prior shards).
         src, dst = first_placements
-        if comm_type == "all_gather":
-            # S->R (all_gather): affected dim is the source shard dim
-            affected_dim = cast(Shard, src).dim
-            outermost_info = max(infos, key=lambda x: x.logical_shape[affected_dim])
-        elif comm_type == "reduce_scatter":
-            affected_dim = cast(Shard, dst).dim
+        if comm_type in ("all_gather", "reduce_scatter"):
+            # all_gather (S->R): affected dim is the source shard dim.
+            # reduce_scatter (P->S): affected dim is the destination shard dim.
+            affected_dim = (
+                cast(Shard, src).dim
+                if comm_type == "all_gather"
+                else cast(Shard, dst).dim
+            )
             outermost_info = max(infos, key=lambda x: x.logical_shape[affected_dim])
             tensor_dim_size = outermost_info.logical_shape[affected_dim]
             effective_shard_mesh_size = math.prod(
                 device_mesh.size(info.mesh_dim) for info in infos
             )
-            # For reduce_scatter (Partial -> Shard), we cannot flatten if the tensor
-            # dimension is not evenly divisible by the flattened mesh size.
-            # The effective size is the product of mesh sizes for dims being transformed
-            # (not all dims with matching placement - intervening shards are already
-            # accounted for in logical_shape).
+            # Flattening uneven shards can shift padded rows and corrupt data,
+            # so fall back to sequential collectives when the split is uneven.
+            # The effective size is the product of mesh sizes for dims being
+            # transformed (not all dims with matching placement - intervening
+            # shards are already accounted for in logical_shape).
             if tensor_dim_size % effective_shard_mesh_size != 0:
                 return None, "uneven_tensor_shape"
         elif comm_type == "all_reduce":
@@ -721,6 +775,12 @@ class DTensorRedistributePlanner:
         Generate a string representation of the sequence of state transitions
         (placements and shard orders) as described by the given transform_info.
 
+        If use_strided_shard_as_shard_order is set and the source or the
+        target cannot be normalized into a shard order (the planner then falls
+        back to a greedy plan built from the raw placements), the plan is
+        stringified on the raw placements instead of raising. Other errors
+        (e.g. a plan that does not match its source) still raise.
+
         Args:
             mesh: The DeviceMesh used for the redistribution.
             transform_infos: A sequence of _TransformInfo objects describing each
@@ -736,13 +796,74 @@ class DTensorRedistributePlanner:
         Returns:
             A string showing the sequence of DistState transitions, separated by '->'.
         """
-        assert len(src_placement) == mesh.ndim
-        if use_strided_shard_as_shard_order:
-            src_placement, src_shard_order = (
-                DTensorSpec._normalize_placements_into_shard_order(
-                    src_placement, mesh, use_strided_shard_as_shard_order=True
-                )
+        if len(src_placement) != mesh.ndim:
+            raise AssertionError(
+                f"dimensions mismatch {len(src_placement)} vs {mesh.ndim}"
             )
+        placement, shard_order = src_placement, src_shard_order
+        literal = False
+        if use_strided_shard_as_shard_order:
+            try:
+                placement, shard_order = (
+                    DTensorSpec._normalize_placements_into_shard_order(
+                        src_placement, mesh, use_strided_shard_as_shard_order=True
+                    )
+                )
+                # A target that is not a shard order makes the planner fall
+                # back to a greedy plan on the raw placements, which need not
+                # undo mesh dims in shard order.
+                DTensorSpec._normalize_placements_into_shard_order(
+                    DTensorRedistributePlanner._final_placements(
+                        transform_infos, src_placement
+                    ),
+                    mesh,
+                    use_strided_shard_as_shard_order=True,
+                )
+            except _StridedShardNotDecodableError:
+                literal = True
+        if literal:
+            # The source or target is not a shard order. This is only a debug
+            # trace, so show the raw placements step by step instead of raising.
+            return DTensorRedistributePlanner._stringify_transform_infos_impl(
+                transform_infos, src_placement, None, literal=True
+            )
+        return DTensorRedistributePlanner._stringify_transform_infos_impl(
+            transform_infos, placement, shard_order
+        )
+
+    @staticmethod
+    def _final_placements(
+        transform_infos: Sequence[_TransformInfo],
+        src_placement: tuple[Placement, ...],
+    ) -> tuple[Placement, ...]:
+        """The placements after applying transform_infos to src_placement."""
+        placements = list(src_placement)
+        for transform_info in transform_infos:
+            for mesh_dim in DTensorRedistributePlanner._transform_mesh_dims(
+                transform_info
+            ):
+                placements[mesh_dim] = transform_info.src_dst_placements[1]
+        return tuple(placements)
+
+    @staticmethod
+    def _transform_mesh_dims(transform_info: _TransformInfo) -> tuple[int, ...]:
+        if isinstance(transform_info, _FlattenedTransformInfo):
+            return transform_info.original_mesh_dims
+        return (transform_info.mesh_dim,)
+
+    @staticmethod
+    def _stringify_transform_infos_impl(
+        transform_infos: Sequence[_TransformInfo],
+        src_placement: tuple[Placement, ...],
+        src_shard_order: ShardOrder | None,
+        literal: bool = False,
+    ) -> str:
+        """Replay transform_infos from src_placement and stringify each state.
+
+        With literal=True, only the placements are replayed and each state
+        shows its default shard order, so plans that do not follow a shard
+        order can still be stringified.
+        """
         if src_shard_order is None:
             src_shard_order = DTensorSpec.compute_default_shard_order(src_placement)
         cur_placement = list(src_placement)
@@ -761,13 +882,24 @@ class DTensorRedistributePlanner:
         for transform_info in transform_infos:
             is_flattened = isinstance(transform_info, _FlattenedTransformInfo)
 
-            _update_shard_order_and_placements(
-                transform_info, cur_placement, shard_order_dict
-            )
+            if literal:
+                for mesh_dim in DTensorRedistributePlanner._transform_mesh_dims(
+                    transform_info
+                ):
+                    cur_placement[mesh_dim] = transform_info.src_dst_placements[1]
+                new_shard_order = DTensorSpec.compute_default_shard_order(
+                    tuple(cur_placement)
+                )
+            else:
+                _update_shard_order_and_placements(
+                    transform_info, cur_placement, shard_order_dict
+                )
+                new_shard_order = DTensorRedistributePlanner._dict_to_ShardOrder(
+                    shard_order_dict
+                )
 
             new_state = DTensorRedistributePlanner.DistState(
-                tuple(cur_placement),
-                DTensorRedistributePlanner._dict_to_ShardOrder(shard_order_dict),
+                tuple(cur_placement), new_shard_order
             )
             state_list.append(new_state)
             is_flattened_list.append(is_flattened)
@@ -793,8 +925,10 @@ class DTensorRedistributePlanner:
             dtensor_meta: TensorMeta of the DTensor to redistribute
         """
         self.device_mesh = device_mesh
-        assert device_mesh._is_current_rank_part_of_mesh()
-        assert dtensor_meta is not None
+        if not device_mesh._is_current_rank_part_of_mesh():
+            raise AssertionError
+        if dtensor_meta is None:
+            raise AssertionError
         self.dtensor_meta = dtensor_meta
         self.tensor_dimension = len(dtensor_meta.shape)
         self.strided_shard_placements_in_target: set[_StridedShard] = set()
@@ -832,7 +966,16 @@ class DTensorRedistributePlanner:
         self,
         placements: tuple[Placement, ...],
         tensor_mesh_dim_tuple: ShardOrder,
+        strided_shard_placements_in_target: set[_StridedShard] | None = None,
+        partial_reduce_ops_in_target: set[str] | None = None,
     ) -> dict["DTensorRedistributePlanner.DistState", float]:
+        # The _StridedShard placements and Partial reduce ops that transitions
+        # may introduce; they come from the src/dst of the current search
+        # (see generate_graph_based_transform_infos).
+        if strided_shard_placements_in_target is None:
+            strided_shard_placements_in_target = self.strided_shard_placements_in_target
+        if partial_reduce_ops_in_target is None:
+            partial_reduce_ops_in_target = self.partial_reduce_ops_in_target
         # We map tensor dimensions to device mesh axes, similar to JAX-style
         # sharding representation. Notation:
         # S(<tensor_dim>)[<list_of_device_dims>] means tensor dimension
@@ -873,19 +1016,33 @@ class DTensorRedistributePlanner:
         # Case 6. Replicate() -> Partial(), local math op, applies to:
         #   R* -> P[..., x]
         #
-        # (TODO) Case 7. _StridedShard(a) -> Shard(b), use all-to-all (a2a), applies to:
+        # Case 7. Shard() -> Partial("sum"), local zero-fill, generated only as
+        # a destination-directed transition in find_min_cost_path(), applies to:
+        #   S(a)[..., x] -> P[..., x]
+        # This transition is available only for explicit redistribution.
+        #
+        # Strategy planning assigns it infinite cost. A zero communication cost
+        # would ignore the logical-shape allocation, zero-fill, and shard copy,
+        # causing the planner to over-prefer it.
+        #
+        # Transform planning assigns an explicit request zero search cost because
+        # it requires no communication. This difference is intentional: the
+        # transform planner supports strategy-selected transitions plus additional
+        # explicit-only transitions.
+
+        # (TODO) Case 8. _StridedShard(a) -> Shard(b), use all-to-all (a2a), applies to:
         #   SS(a)[..., x] -> S(b)[..., x]
         #
-        # Case 8. _StridedShard() -> Replicate(), use all-gather, applies to:
+        # Case 9. _StridedShard() -> Replicate(), use all-gather, applies to:
         #   SS(a)[..., x, y, z] -> SS(a)[..., x, y]
         #
-        # (TODO) Case 9. Shard(a) -> _StridedShard(b), use all-to-all (a2a), applies to:
+        # (TODO) Case 10. Shard(a) -> _StridedShard(b), use all-to-all (a2a), applies to:
         #   S(a)[..., x] -> SS(b)[..., x]
         #
-        # (TODO) Case 10. Partial() -> _StridedShard(), use reduce-scatter, applies to:
+        # (TODO) Case 11. Partial() -> _StridedShard(), use reduce-scatter, applies to:
         #   P[..., x, y] -> P[..., x]SS(a)[..., y] or P[..., x, y] -> P[..., y]SS(a)[..., x]
         #
-        # Case 11. Replicate() -> _StridedShard(), use chunk, applies to:
+        # Case 12. Replicate() -> _StridedShard(), use chunk, applies to:
         #   R* -> SS(a)[..., x]
         #
         # NB: Regarding `_StridedShard``, we only allow changing `Replicate` into
@@ -1029,7 +1186,7 @@ class DTensorRedistributePlanner:
         for mesh_dim, placement in enumerate(placements):
             if not isinstance(placement, Replicate):
                 continue
-            for reduce_op in self.partial_reduce_ops_in_target:
+            for reduce_op in partial_reduce_ops_in_target:
                 new_placements = list(placements)
                 new_placements[mesh_dim] = Partial(reduce_op)
 
@@ -1051,10 +1208,10 @@ class DTensorRedistributePlanner:
         # Additional cases handling for _StridedShard
 
         ######################################################################
-        # TODO(zpcore): handle case 7: _StridedShard() -> Shard() on the same dim
+        # TODO(zpcore): handle case 8: _StridedShard() -> Shard() on the same dim
 
         ######################################################################
-        # handle case 8: _StridedShard() -> Replicate()
+        # handle case 9: _StridedShard() -> Replicate()
         for entry in tensor_mesh_dim_tuple:
             src_tensor_dim = entry.tensor_dim
             src_mesh_dim = tensor_mesh_dim_dict[src_tensor_dim][-1]
@@ -1074,21 +1231,21 @@ class DTensorRedistributePlanner:
             )
 
         # Early exit if no StridedShard in target
-        if not self.strided_shard_placements_in_target:
+        if not strided_shard_placements_in_target:
             return all_next_state
 
         ######################################################################
-        # TODO(zpcore): handle case 9: Shard() -> _StridedShard()
+        # TODO(zpcore): handle case 10: Shard() -> _StridedShard()
 
         ######################################################################
-        # TODO(zpcore): handle case 10: Partial() -> _StridedShard()
+        # TODO(zpcore): handle case 11: Partial() -> _StridedShard()
 
         ######################################################################
-        # handle case 11: Replicate() -> _StridedShard()
+        # handle case 12: Replicate() -> _StridedShard()
         for mesh_dim, placement in enumerate(placements):
             if not isinstance(placement, Replicate):
                 continue
-            for strided_shard_obj in self.strided_shard_placements_in_target:
+            for strided_shard_obj in strided_shard_placements_in_target:
                 dst_tensor_dim = strided_shard_obj.dim
                 # try convert placement[mesh_dim] to strided_shard_obj
                 new_placements = list(placements)
@@ -1108,10 +1265,47 @@ class DTensorRedistributePlanner:
 
         return all_next_state
 
+    def _get_shard_to_partial_target_states(
+        self, current_state: DistState, dst_state: DistState
+    ) -> dict[DistState, float]:
+        """Generate explicit-only Shard -> Partial("sum") target steps.
+
+        Zero weight means no communication; allocation and copy costs are omitted.
+        This edge is generated only when Partial("sum") is the requested target,
+        so path search cannot use it as an intermediate step to another layout.
+        """
+        next_states: dict[DTensorRedistributePlanner.DistState, float] = {}
+        shard_order = self._ShardOrder_to_dict(current_state.tensor_dim_to_mesh_dim)
+        for entry in current_state.tensor_dim_to_mesh_dim:
+            tensor_dim = entry.tensor_dim
+            mesh_dim = shard_order[tensor_dim][-1]
+            current = current_state.placements[mesh_dim]
+            target = dst_state.placements[mesh_dim]
+            if not (
+                isinstance(current, Shard)
+                and type(target) is Partial
+                and target.reduce_op == "sum"
+            ):
+                continue
+
+            shard_order[tensor_dim].pop()
+            placements = list(current_state.placements)
+            placements[mesh_dim] = target
+            next_state = self.DistState(
+                tuple(placements), self._dict_to_ShardOrder(shard_order)
+            )
+            shard_order[tensor_dim].append(mesh_dim)
+            next_states[next_state] = 0.0
+        return next_states
+
     # TODO(zpcore): if the dst_state contains special placement like
     # `_MaskPartial`, we will never reach that state. Need to support this case.
     def find_min_cost_path(
-        self, src_state: DistState, dst_state: DistState
+        self,
+        src_state: DistState,
+        dst_state: DistState,
+        strided_shard_placements_in_target: set[_StridedShard] | None = None,
+        partial_reduce_ops_in_target: set[str] | None = None,
     ) -> list["DTensorRedistributePlanner.DistState"]:
         """
         Find the min cost path from src_state to dst_state using Dijkstra's
@@ -1127,20 +1321,23 @@ class DTensorRedistributePlanner:
         """
         import heapq
 
-        # priority queue (cost, counter, state, path) for Dijkstra's algorithm
-        # use counter to break ties and avoid comparing DistState objects
+        # priority queue (cost_key, counter, cost, state, path) for Dijkstra's
+        # algorithm. The sort key is a non-guarding optimization hint so that
+        # symbolic communication costs do not force heapq to evaluate guards.
+        # Counter breaks ties and avoids comparing DistState objects.
         counter = 0
         pq: list[
             tuple[
                 float,
                 int,
+                FloatLikeType,
                 DTensorRedistributePlanner.DistState,
                 list[DTensorRedistributePlanner.DistState],
             ]
-        ] = [(0, counter, src_state, [src_state])]
+        ] = [(0.0, counter, 0.0, src_state, [src_state])]
         visited = set()
         while pq:
-            cost, _, current_state, path = heapq.heappop(pq)
+            _, _, cost, current_state, path = heapq.heappop(pq)
             if current_state == dst_state:
                 return path
             if current_state in visited:
@@ -1148,14 +1345,29 @@ class DTensorRedistributePlanner:
             visited.add(current_state)
             # get all possible next states and their costs
             next_states = self.get_next_state(
-                current_state.placements, current_state.tensor_dim_to_mesh_dim
+                current_state.placements,
+                current_state.tensor_dim_to_mesh_dim,
+                strided_shard_placements_in_target,
+                partial_reduce_ops_in_target,
+            )
+            next_states.update(
+                self._get_shard_to_partial_target_states(current_state, dst_state)
             )
             for next_state, transition_cost in next_states.items():
                 if next_state not in visited:
-                    new_cost = cost + transition_cost
+                    new_cost = cast(Any, cost) + transition_cost
                     new_path = path + [next_state]
                     counter += 1
-                    heapq.heappush(pq, (new_cost, counter, next_state, new_path))
+                    heapq.heappush(
+                        pq,
+                        (
+                            _redistribute_cost_sort_key(new_cost),
+                            counter,
+                            new_cost,
+                            next_state,
+                            new_path,
+                        ),
+                    )
         raise AssertionError(
             f"No path found from src_state {src_state} to dst_state {dst_state}"
         )
@@ -1165,12 +1377,13 @@ class DTensorRedistributePlanner:
         src_state: "DTensorRedistributePlanner.DistState",
         mesh_dim: int,
         full_tensor_shape: tuple[int, ...],
-    ) -> list[int]:
-        new_logical_shape = list(full_tensor_shape)
+    ) -> list[IntLikeType]:
+        new_logical_shape: list[IntLikeType] = list(full_tensor_shape)
         for entry in src_state.tensor_dim_to_mesh_dim:
             tensor_dim = entry.tensor_dim
             mesh_dims = entry.mesh_dims
-            assert len(mesh_dims) > 0
+            if len(mesh_dims) <= 0:
+                raise AssertionError
             for mdim in mesh_dims:
                 if mdim == mesh_dim:
                     continue
@@ -1221,24 +1434,37 @@ class DTensorRedistributePlanner:
         src_placements, src_shard_order = _try_normalize_spec(src_spec)
         dst_placements, dst_shard_order = _try_normalize_spec(dst_spec)
 
+        # The planner is cached per (mesh, tensor meta) and shared by every
+        # search, so collect these per search: accumulating them on the planner
+        # made a plan depend on what was planned before.
         # In case _StridedShard still exists in placements, collect possible
         # split_factor values in the target placements. Need those values to
         # redistribute from Shard into _StridedShard.
-        for placement in dst_placements:
-            if isinstance(placement, _StridedShard):
-                self.strided_shard_placements_in_target.add(placement)
+        strided_shard_placements_in_target = {
+            p for p in dst_placements if isinstance(p, _StridedShard)
+        }
 
         # Collect Partial reduce ops from src and dst placements. These are used
         # to generate R->P transitions only for reduce ops that are actually
         # present in the redistribution, avoiding unnecessary graph expansion.
-        for placement in itertools.chain(src_placements, dst_placements):
-            if isinstance(placement, Partial):
-                self.partial_reduce_ops_in_target.add(placement.reduce_op)
+        partial_reduce_ops_in_target = {
+            p.reduce_op
+            for p in itertools.chain(src_placements, dst_placements)
+            if isinstance(p, Partial)
+        }
+        # Kept for introspection: the sets used by the latest search.
+        self.strided_shard_placements_in_target = strided_shard_placements_in_target
+        self.partial_reduce_ops_in_target = partial_reduce_ops_in_target
 
         src_state = self.DistState(src_placements, src_shard_order)
         dst_state = self.DistState(dst_placements, dst_shard_order)
         transform_infos: list[_TransformInfo] = []
-        state_path = self.find_min_cost_path(src_state, dst_state)
+        state_path = self.find_min_cost_path(
+            src_state,
+            dst_state,
+            strided_shard_placements_in_target,
+            partial_reduce_ops_in_target,
+        )
         for cur_state, nxt_state in itertools.pairwise(state_path):
             # find the mesh_dim that is different between cur_state and nxt_state
             if cur_state.placements != nxt_state.placements:
@@ -1278,7 +1504,7 @@ class DTensorRedistributePlanner:
         This would detect if there're mis-aligned/nested shardings between src/dst placements.
         E.g. Suppose the redistribution to perform is (Shard(0), Shard(0)) -> (Replicate(), Shard(0)),
         in this case Shard(0) -> Shard(0) for mesh dimension 1 actually needs resharding, because in
-        the former is a nested-sharding of a tensor already already sharded dimension 0, whereas
+        the former is a nested-sharding of a tensor already sharded dimension 0, whereas
         the latter is the first sharding on tensor dimension 0.
         """
         # logical shape records the logic tensor shape on the mesh dimension
@@ -1339,6 +1565,11 @@ class DTensorRedistributePlanner:
                 target = target_placements[mesh_dim]
                 # If target is not Shard, we can directly redistribute since we
                 # are traversing from inner to outer placements here
+                # TODO: extend nested sharding detection to _StridedShard
+                # (isinstance check and is_shard() below miss it).
+                # Safe today: strategies convert _StridedShard to Replicate
+                # on ALL mesh dims for a given reduction dim, so misaligned
+                # nested _StridedShard targets can't arise.
                 if isinstance(target, Shard):
                     # If target is Shard, check for nested sharding on the
                     # tensor dim BEFORE the current mesh_dim
@@ -1418,15 +1649,31 @@ def _gen_transform_infos_non_cached(
         use_graph_based_transform = _FORCE_MIN_COST_REDISTRIBUTION_PLAN
     elif use_graph_based_transform is None:
         use_graph_based_transform = False
-    assert src_spec.tensor_meta is not None
+    if src_spec.tensor_meta is None:
+        raise AssertionError
     drp = get_redistribute_planner(
         device_mesh,
         src_spec.tensor_meta,
     )
     if use_graph_based_transform:
-        transform_infos = drp.generate_graph_based_transform_infos(
-            src_spec, dst_spec, src_spec.shape
-        )
+        # TODO(zpcore): Temporary workaround for the case where _StridedShard
+        # cannot be decoded into shard order. This happens when
+        # use_strided_shard_as_shard_order defaults to True (e.g. in
+        # Redistribute.forward where the target DTensorSpec is constructed from
+        # raw placements without the flag), but the split_factor doesn't
+        # correspond to any valid product of mesh dimension sizes (e.g. sf=2
+        # on a 1D mesh). A proper fix is to either pass
+        # use_strided_shard_as_shard_order through the Redistribute API, or
+        # migrate to explicit shard_order so _StridedShard is no longer
+        # overloaded for two purposes.
+        try:
+            transform_infos = drp.generate_graph_based_transform_infos(
+                src_spec,
+                dst_spec,
+                src_spec.shape,
+            )
+        except _StridedShardNotDecodableError:
+            transform_infos = drp.generate_greedy_transform_infos(src_spec, dst_spec)
     else:
         transform_infos = drp.generate_greedy_transform_infos(src_spec, dst_spec)
     return transform_infos
@@ -1439,7 +1686,9 @@ def _gen_transform_infos(
     use_graph_based_transform: bool | None = None,
 ) -> list[_TransformInfo]:
     return _gen_transform_infos_non_cached(
-        src_spec, dst_spec, use_graph_based_transform
+        src_spec,
+        dst_spec,
+        use_graph_based_transform,
     )
 
 
@@ -1484,11 +1733,15 @@ def redistribute_local_tensor(
 
     if _are_we_tracing():
         transform_infos = _gen_transform_infos_non_cached(
-            current_spec, target_spec, use_graph_based_transform
+            current_spec,
+            target_spec,
+            use_graph_based_transform,
         )
     else:
         transform_infos = _gen_transform_infos(
-            current_spec, target_spec, use_graph_based_transform
+            current_spec,
+            target_spec,
+            use_graph_based_transform,
         )
 
     # Optimize by grouping same-type collectives into flattened operations
@@ -1528,6 +1781,16 @@ def redistribute_local_tensor(
                 mesh_to_use = device_mesh
             i = transform_info.mesh_dim
             current, target = transform_info.src_dst_placements
+
+            # _StridedShard methods use device_mesh directly, not mesh_to_use.
+            # This is safe because _StridedShard.is_shard() returns False, so
+            # _comm_type_key() returns None and flattening is never attempted.
+            if isinstance(current, _StridedShard) or isinstance(target, _StridedShard):
+                if mesh_to_use is not device_mesh:
+                    raise AssertionError(
+                        "_StridedShard redistribute assumes no flattened transforms"
+                    )
+
             num_chunks = mesh_to_use.size(mesh_dim=i)
 
             if current == target:
@@ -1598,8 +1861,15 @@ def redistribute_local_tensor(
                             target_placement.dim,
                         )
                 elif isinstance(current, _StridedShard):
-                    raise NotImplementedError(
-                        "Redistribute from _StridedShard to Shard is not implemented yet"
+                    # _StridedShard -> Shard: go via Replicate as intermediate
+                    replicated = current._to_replicate_tensor(
+                        local_tensor, device_mesh, i, transform_info.logical_shape
+                    )
+                    new_local_tensor = target_placement._replicate_to_shard(
+                        replicated,
+                        mesh_to_use,
+                        i,
+                        mesh_to_use._sym_get_coordinate(i),
                     )
                 else:
                     raise ValueError(
@@ -1611,9 +1881,20 @@ def redistribute_local_tensor(
                     new_local_tensor = partial_spec._partition_value(
                         local_tensor, mesh_to_use, i
                     )
-                elif current.is_shard() or isinstance(current, _StridedShard):
-                    raise RuntimeError(
-                        f"redistribute from {current} to {target} not supported yet"
+                elif _is_shard_like(current):
+                    if (
+                        not isinstance(current, Shard)
+                        or type(target) is not Partial
+                        or target.reduce_op != "sum"
+                    ):
+                        raise RuntimeError(
+                            f"redistribute from {current} to {target} not supported yet"
+                        )
+                    new_local_tensor = current._to_partial_tensor(
+                        local_tensor,
+                        mesh_to_use,
+                        i,
+                        transform_info.logical_shape,
                     )
                 else:
                     if current != target:
@@ -1625,8 +1906,13 @@ def redistribute_local_tensor(
             elif isinstance(target, _StridedShard):
                 # Case 4: target is _StridedShard
                 if current.is_partial():
-                    raise NotImplementedError(
-                        "Redistribute from Partial to _StridedShard is not implemented yet"
+                    # Partial -> _StridedShard: reduce to Replicate, then strided shard
+                    partial_spec = cast(Partial, current)
+                    replicated = partial_spec._reduce_value(
+                        local_tensor, mesh_to_use, i
+                    )
+                    new_local_tensor = target._replicate_to_strided_shard(
+                        replicated, device_mesh, i, device_mesh._sym_get_coordinate(i)
                     )
                 elif current.is_replicate():
                     # split the tensor and return the corresponding local strided shard
@@ -1634,9 +1920,13 @@ def redistribute_local_tensor(
                         local_tensor, device_mesh, i, device_mesh._sym_get_coordinate(i)
                     )
                 elif current.is_shard():
-                    # Shard -> _StridedShard on potentially different dimensions
-                    raise NotImplementedError(
-                        "Redistribute from Shard to _StridedShard is not implemented yet"
+                    # Shard -> _StridedShard: all-gather to Replicate, then strided shard
+                    current_placement = cast(Shard, current)
+                    replicated = current_placement._to_replicate_tensor(
+                        local_tensor, mesh_to_use, i, transform_info.logical_shape
+                    )
+                    new_local_tensor = target._replicate_to_strided_shard(
+                        replicated, device_mesh, i, device_mesh._sym_get_coordinate(i)
                     )
                 elif isinstance(current, _StridedShard):
                     # _StridedShard -> _StridedShard: go through Replicate
@@ -1660,6 +1950,111 @@ def redistribute_local_tensor(
     return new_local_tensor
 
 
+def _redistribute_backward(
+    grad_output: "dtensor.DTensor",
+    previous_spec: DTensorSpec,
+    *,
+    out_dtype: torch.dtype,
+    op_dtype: torch.dtype,
+    async_op: bool = False,
+):
+    """
+    Common function for redistributing a distributed tensor during backward
+    and twice-backward backpropagation steps.
+
+    Args:
+        grad_output: The output gradient tensor.
+        previous_spec: DTensorSpec prior to redistribution.
+        out_dtype: dtype to cast the returned gradient to. Pinned by autograd
+                to match the dtype of the input of the node above this one.
+        op_dtype: dtype to run the backward collective at.
+        async_op: whether to perform the DTensor redistribute operation
+                asynchronously or not. Default: False
+
+    Returns:
+        A :class:`torch.Tensor` object.
+        A :class:`DTensorSpec` object.
+    """
+    if op_dtype != grad_output._local_tensor.dtype:
+        local_tensor = grad_output._local_tensor.to(dtype=op_dtype)
+        current_spec = DTensorSpec(
+            mesh=grad_output._spec.device_mesh,
+            placements=grad_output._spec.placements,
+            tensor_meta=TensorMeta(
+                shape=grad_output.shape,
+                stride=grad_output.stride(),
+                dtype=op_dtype,
+            ),
+            use_strided_shard_as_shard_order=grad_output._spec.use_strided_shard_as_shard_order,
+        )
+        previous_spec = DTensorSpec(
+            mesh=previous_spec.device_mesh,
+            placements=previous_spec.placements,
+            tensor_meta=current_spec.tensor_meta,
+            use_strided_shard_as_shard_order=previous_spec.use_strided_shard_as_shard_order,
+        )
+    else:
+        local_tensor = grad_output._local_tensor
+        current_spec = grad_output._spec
+    # skip the replicate to partial transformation when we are in backward pass
+    # In this case we keep the grad as replicate, this is because we don't
+    # want to convert the replicated gradients back to partial, although
+    # that's logically conform with the same layout, converting the gradients
+    # back to partial is actually useless as you would have to do reduce later
+    # which would be more expensive than keeping it replicate!
+
+    # for backward shard -> partial, we just do shard -> replicate
+    # for backward replicate -> partial, we skip the transformation
+    # NOTE: _is_shard_like covers _StridedShard defensively; currently
+    # unreachable because Partial -> _StridedShard is not implemented.
+    normalized_placements: list[Placement] = []
+    for current, target in zip(current_spec.placements, previous_spec.placements):
+        if (_is_shard_like(current) or current.is_replicate()) and target.is_partial():
+            normalized_placements.append(Replicate())
+        else:
+            normalized_placements.append(target)
+
+    previous_spec = DTensorSpec(
+        previous_spec.device_mesh,
+        placements=tuple(normalized_placements),
+        tensor_meta=previous_spec.tensor_meta,
+        use_strided_shard_as_shard_order=previous_spec.use_strided_shard_as_shard_order,
+    )
+
+    output = redistribute_local_tensor(
+        local_tensor,
+        current_spec,
+        previous_spec,
+        async_op=async_op,
+    )
+
+    if output.dtype != out_dtype:
+        output = output.to(out_dtype)
+
+    spec = DTensorSpec(
+        previous_spec.device_mesh,
+        tuple(normalized_placements),
+        tensor_meta=TensorMeta(
+            shape=grad_output.shape,
+            stride=grad_output.stride(),
+            dtype=output.dtype,
+        ),
+        use_strided_shard_as_shard_order=previous_spec.use_strided_shard_as_shard_order,
+    )
+    return output, spec
+
+
+class _BackwardDtypeConfig(TypedDict):
+    op_dtype: torch.dtype  # dtype the backward collective runs at
+    out_dtype: torch.dtype  # dtype the returned gradient is cast to
+
+
+class _DtypeConfig(TypedDict):
+    op_dtype: torch.dtype  # forward: dtype the collective runs at
+    out_dtype: torch.dtype  # forward: dtype of the output tensor
+    backward_options: _BackwardDtypeConfig
+
+
 class Redistribute(torch.autograd.Function):
     @staticmethod
     def forward(  # type: ignore[override]
@@ -1668,24 +2063,28 @@ class Redistribute(torch.autograd.Function):
         input: "dtensor.DTensor",
         device_mesh: DeviceMesh,
         placements: tuple[Placement, ...],
-        async_op: bool = False,
-        forward_dtype: torch.dtype | None = None,
-        backward_dtype: torch.dtype | None = None,
+        async_op: bool,
+        dtype_config: _DtypeConfig,
     ):
         ctx.async_op = async_op
-        ctx.backward_dtype = backward_dtype
-        ctx.original_dtype = input._local_tensor.dtype
+        bwd = dtype_config["backward_options"]
+        ctx.bwd_op_dtype = bwd["op_dtype"]
+        ctx.bwd_out_dtype = bwd["out_dtype"]
 
-        if forward_dtype is not None and forward_dtype != input._local_tensor.dtype:
-            local_tensor = input._local_tensor.to(dtype=forward_dtype)
+        op_dtype = dtype_config["op_dtype"]
+        out_dtype = dtype_config["out_dtype"]
+
+        if op_dtype != input._local_tensor.dtype:
+            local_tensor = input._local_tensor.to(dtype=op_dtype)
             current_spec = DTensorSpec(
                 mesh=device_mesh,
                 placements=input._spec.placements,
                 tensor_meta=TensorMeta(
                     shape=input.shape,
                     stride=input.stride(),
-                    dtype=forward_dtype,
+                    dtype=op_dtype,
                 ),
+                use_strided_shard_as_shard_order=input._spec.use_strided_shard_as_shard_order,
             )
         else:
             local_tensor = input._local_tensor
@@ -1710,6 +2109,19 @@ class Redistribute(torch.autograd.Function):
             output = local_tensor
             target_spec = current_spec
 
+        if output.dtype != out_dtype:
+            output = output.to(out_dtype)
+            target_spec = DTensorSpec(
+                device_mesh,
+                target_spec.placements,
+                tensor_meta=TensorMeta(
+                    shape=input.shape,
+                    stride=input.stride(),
+                    dtype=out_dtype,
+                ),
+                use_strided_shard_as_shard_order=target_spec.use_strided_shard_as_shard_order,
+            )
+
         # pyrefly: ignore [bad-argument-type]
         return dtensor.DTensor(
             # pyrefly: ignore [bad-argument-count]
@@ -1721,78 +2133,80 @@ class Redistribute(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, grad_output: "dtensor.DTensor"):  # type: ignore[override]
-        previous_spec = ctx.current_spec
-        async_op = ctx.async_op
-        backward_dtype = ctx.backward_dtype or ctx.original_dtype
-
-        if backward_dtype != grad_output._local_tensor.dtype:
-            local_tensor = grad_output._local_tensor.to(dtype=backward_dtype)
-            current_spec = DTensorSpec(
-                mesh=grad_output._spec.device_mesh,
-                placements=grad_output._spec.placements,
-                tensor_meta=TensorMeta(
-                    shape=grad_output.shape,
-                    stride=grad_output.stride(),
-                    dtype=backward_dtype,
-                ),
-            )
-            previous_spec = DTensorSpec(
-                mesh=previous_spec.device_mesh,
-                placements=previous_spec.placements,
-                tensor_meta=current_spec.tensor_meta,
-            )
-        else:
-            local_tensor = grad_output._local_tensor
-            current_spec = grad_output._spec
-        # skip the replicate to partial transformation when we are in backward pass
-        # In this case we keep the grad as replicate, this is because we don't
-        # want to convert the replicated gradients back to partial, although
-        # that's logically conform with the same layout, converting the gradients
-        # back to partial is actually useless as you would have to do reduce later
-        # which would be more expensive than keeping it replicate!
-
-        # for backward shard -> partial, we just do shard -> replicate
-        # for backward replicate -> partial, we skip the transformation
-        normalized_placements: list[Placement] = []
-        for current, target in zip(current_spec.placements, previous_spec.placements):
-            if (current.is_shard() or current.is_replicate()) and target.is_partial():
-                normalized_placements.append(Replicate())
-            else:
-                normalized_placements.append(target)
-
-        previous_spec = DTensorSpec(
-            previous_spec.device_mesh,
-            placements=tuple(normalized_placements),
-            tensor_meta=previous_spec.tensor_meta,
+        output_dtensor = NestedRedistribute.apply(
+            grad_output,
+            ctx.current_spec,
+            ctx.async_op,
+            ctx.bwd_op_dtype,
+            ctx.bwd_out_dtype,
+        )
+        return (
+            output_dtensor,
+            None,
+            None,
+            None,
+            None,
         )
 
-        output = redistribute_local_tensor(
-            local_tensor,
-            current_spec,
+
+class NestedRedistribute(torch.autograd.Function):
+    """
+    This class is used to make the redistribution of a DTensor twice-differentiable.
+    This is called during the `Redistribute.forward`.
+    Therefore, `NestedRedistribute.forward` is called during the first backward pass,
+    and `NestedRedistribute.backward` is called during the second backward pass.
+
+    Note: `NestedRedistribute.backward` is not differentiable, and therefore triple
+    backward is not yet supported.
+    """
+
+    @staticmethod
+    def forward(  # type: ignore[override]
+        # pyre-fixme[2]: Parameter must be annotated.
+        ctx,
+        grad_output: "dtensor.DTensor",
+        previous_spec: DTensorSpec,
+        async_op: bool,
+        op_dtype: torch.dtype,
+        out_dtype: torch.dtype,
+    ):
+        # Persist op_dtype so the double-backward reuses the same collective
+        # dtype one level down.
+        ctx.async_op = async_op
+        ctx.original_dtype = grad_output._local_tensor.dtype
+        ctx.op_dtype = op_dtype
+
+        output, spec = _redistribute_backward(
+            grad_output,
             previous_spec,
+            out_dtype=out_dtype,
+            op_dtype=op_dtype,
             async_op=async_op,
-            is_explicit=True,
         )
 
-        if output.dtype != ctx.original_dtype:
-            output = output.to(ctx.original_dtype)
+        ctx.current_spec = spec
 
-        spec = DTensorSpec(
-            previous_spec.device_mesh,
-            tuple(normalized_placements),
-            tensor_meta=TensorMeta(
-                shape=grad_output.shape,
-                stride=grad_output.stride(),
-                dtype=output.dtype,
-            ),
-        )
         # pyrefly: ignore [bad-argument-type]
-        output_dtensor = dtensor.DTensor(
+        return dtensor.DTensor(
             # pyrefly: ignore [bad-argument-count]
             output,
             spec,
             # pyrefly: ignore [unexpected-keyword]
             requires_grad=grad_output.requires_grad,
+        )
+
+    @staticmethod
+    def backward(ctx, grad2_output: "dtensor.DTensor"):  # type: ignore[override]
+        previous_spec = ctx.current_spec
+        # Reuse the same op_dtype one level down; pin out_dtype to the dtype
+        # of the grad we received at this level, since that's what the node
+        # above us expects back.
+        output_dtensor = NestedRedistribute.apply(
+            grad2_output,
+            previous_spec,
+            ctx.async_op,
+            ctx.op_dtype,
+            ctx.original_dtype,
         )
 
         return (

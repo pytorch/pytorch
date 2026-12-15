@@ -24,8 +24,7 @@ from datetime import timedelta
 from enum import Enum
 from functools import partial, reduce, wraps
 from io import StringIO
-from typing import Any, NamedTuple, Optional, Union
-from unittest.mock import patch
+from typing import Any, NamedTuple
 
 import torch
 import torch._dynamo.test_case
@@ -41,6 +40,7 @@ from torch.testing._internal.common_utils import (
     find_free_port,
     IS_SANDCASTLE,
     LazyVal,
+    preserves_unittest_skip_marks,
     retry_on_connect_failures,
     skip_but_pass_in_sandcastle,
     skip_but_pass_in_sandcastle_if,
@@ -64,6 +64,17 @@ logger.setLevel(logging.INFO)
 ACCELERATOR_DIST_BACKENDS = ["nccl", "xccl", "hccl"]
 DDP_RANK_DEVICES = ["cuda", "xpu"]
 HAS_ACCELERATOR = TEST_CUDA or TEST_HPU or TEST_XPU
+# Rank and world size fields before anything assigns them.
+# This is distinct from MAIN_PROCESS_RANK (-1) which is an assigned value meaning
+# this process dispatches to workers instead of running the test body.
+UNSET = -2
+
+
+def _run_with_nested_graph_breaks(
+    fn: Callable[..., Any], *args: Any, **kwargs: Any
+) -> Any:
+    with torch._dynamo.config.patch(nested_graph_breaks=True):
+        return fn(*args, **kwargs)
 
 
 class TestSkip(NamedTuple):
@@ -78,14 +89,14 @@ TEST_SKIPS = {
     "small_worldsize": TestSkip(73, "Skipped due to small world size."),
     "odd_worldsize": TestSkip(87, "Skipped due to odd world size."),
     "no_cuda": TestSkip(74, "CUDA is not available."),
-    "multi-gpu-1": TestSkip(75, "Need at least 1 CUDA device"),
-    "multi-gpu-2": TestSkip(77, "Need at least 2 CUDA devices"),
-    "multi-gpu-3": TestSkip(80, "Need at least 3 CUDA devices"),
-    "multi-gpu-4": TestSkip(81, "Need at least 4 CUDA devices"),
-    "multi-gpu-5": TestSkip(82, "Need at least 5 CUDA devices"),
-    "multi-gpu-6": TestSkip(83, "Need at least 6 CUDA devices"),
-    "multi-gpu-7": TestSkip(84, "Need at least 7 CUDA devices"),
-    "multi-gpu-8": TestSkip(85, "Need at least 8 CUDA devices"),
+    "multi-device-1": TestSkip(75, "Need at least 1 accelerator device"),
+    "multi-device-2": TestSkip(77, "Need at least 2 accelerator devices"),
+    "multi-device-3": TestSkip(80, "Need at least 3 accelerator devices"),
+    "multi-device-4": TestSkip(81, "Need at least 4 accelerator devices"),
+    "multi-device-5": TestSkip(82, "Need at least 5 accelerator devices"),
+    "multi-device-6": TestSkip(83, "Need at least 6 accelerator devices"),
+    "multi-device-7": TestSkip(84, "Need at least 7 accelerator devices"),
+    "multi-device-8": TestSkip(85, "Need at least 8 accelerator devices"),
     "nccl": TestSkip(76, "c10d not compiled with NCCL support"),
     "skipIfRocm": TestSkip(78, "Test skipped for ROCm"),
     "no_peer_access": TestSkip(79, "Test skipped because no GPU peer access"),
@@ -108,10 +119,10 @@ class DistTestCases:
 
     # Sets showing that something is implemented
     backend_feature = {}
-    backend_feature["gpu"] = {"nccl", "gloo", "ucc"}
+    backend_feature["gpu"] = {"nccl", "gloo", "ucc", "xccl"}
     backend_feature["cuda"] = {"nccl", "gloo", "ucc"}
-    backend_feature["ddp"] = {"nccl", "gloo", "ucc"}
-    backend_feature["subgroup"] = {"nccl", "gloo", "ucc"}
+    backend_feature["ddp"] = {"nccl", "gloo", "ucc", "xccl"}
+    backend_feature["subgroup"] = {"nccl", "gloo", "ucc", "xccl"}
     backend_feature["plugin"] = set()
     if TEST_HPU:
         backend_feature["hpu"] = {"hccl"}
@@ -124,23 +135,23 @@ def requires_ddp_rank(device):
 
 
 def skip_if_no_gpu(func):
-    """Skips if the world size exceeds the number of GPUs, ensuring that if the
-    test is run, each rank has its own GPU via ``torch.cuda.device(rank)``."""
+    """Skips if the world size exceeds the number of devices, ensuring that if the
+    test is run, each rank has its own device via``torch.accelerator.set_device_index(rank)``."""
 
     @wraps(func)
     def wrapper(*args, **kwargs):
-        if not (TEST_CUDA or TEST_HPU or TEST_XPU):
-            sys.exit(TEST_SKIPS["no_cuda"].exit_code)
+        if not torch.accelerator.is_available():
+            sys.exit(TEST_SKIPS["no_accelerator"].exit_code)
         world_size = int(os.environ["WORLD_SIZE"])
-        if TEST_CUDA and torch.cuda.device_count() < world_size:
-            sys.exit(TEST_SKIPS[f"multi-gpu-{world_size}"].exit_code)
-        if TEST_HPU and torch.hpu.device_count() < world_size:
-            sys.exit(TEST_SKIPS[f"multi-gpu-{world_size}"].exit_code)
-        if TEST_XPU and torch.xpu.device_count() < world_size:
-            sys.exit(TEST_SKIPS[f"multi-gpu-{world_size}"].exit_code)
+        if torch.accelerator.device_count() < world_size:
+            sys.exit(TEST_SKIPS[f"multi-device-{world_size}"].exit_code)
 
         return func(*args, **kwargs)
 
+    # `_skipped_reason` marks skips every rank would hit, so launchers can skip
+    # before spawning ranks. Rank-side checks remain authoritative.
+    if torch.accelerator.current_accelerator(check_available=False) is None:
+        wrapper._skipped_reason = TEST_SKIPS["no_accelerator"].message
     return wrapper
 
 
@@ -158,6 +169,8 @@ def skip_if_small_worldsize(func):
 
         return func(*args, **kwargs)
 
+    if os.environ.get("BACKEND") != "mpi" and int(os.environ.get("WORLD_SIZE", 8)) < 8:
+        wrapper._skipped_reason = TEST_SKIPS["small_worldsize"].message
     return wrapper
 
 
@@ -172,16 +185,20 @@ def skip_if_odd_worldsize(func):
     return wrapper
 
 
-def require_n_gpus_for_nccl_backend(n, backend):
-    def decorator(func):
-        @wraps(func)
-        def wrapper(*args, **kwargs):
-            if backend == "nccl" and torch.cuda.device_count() < n:
-                sys.exit(TEST_SKIPS[f"multi-gpu-{n}"].exit_code)
-            else:
-                return func(*args, **kwargs)
+def require_n_gpus_for_nccl_backend(n: int, backend: str):
+    """Skip the test for the NCCL/XCCL backend if there are not enough accelerators"""
 
-        return wrapper
+    needs_accelerator = backend in ("nccl", "xccl")
+
+    def decorator(func):
+        decorated = unittest.skipIf(
+            needs_accelerator and torch.accelerator.device_count() < n,
+            TEST_SKIPS[f"multi-device-{n}"].message,
+        )(func)
+
+        if needs_accelerator:
+            decorated._min_gpus_required = n
+        return decorated
 
     return decorator
 
@@ -203,21 +220,7 @@ def import_transformers_or_skip():
 
 
 def at_least_x_gpu(x):
-    if TEST_CUDA and torch.cuda.device_count() >= x:
-        return True
-    if TEST_HPU and torch.hpu.device_count() >= x:
-        return True
-    if TEST_XPU and torch.xpu.device_count() >= x:
-        return True
-    return False
-
-
-def _maybe_handle_skip_if_lt_x_gpu(args, msg) -> bool:
-    _handle_test_skip = getattr(args[0], "_handle_test_skip", None)
-    if len(args) == 0 or _handle_test_skip is None:
-        return False
-    _handle_test_skip(msg)
-    return True
+    return torch.accelerator.is_available() and torch.accelerator.device_count() >= x
 
 
 def skip_if_lt_x_gpu(x, *, allow_cpu=False):
@@ -229,21 +232,15 @@ def skip_if_lt_x_gpu(x, *, allow_cpu=False):
     """
 
     def decorator(func):
-        @wraps(func)
-        def wrapper(*args, **kwargs):
-            if torch.cuda.is_available() and torch.cuda.device_count() >= x:
-                return func(*args, **kwargs)
-            if TEST_HPU and torch.hpu.device_count() >= x:
-                return func(*args, **kwargs)
-            if TEST_XPU and torch.xpu.device_count() >= x:
-                return func(*args, **kwargs)
-            if allow_cpu and not (torch.cuda.is_available() or TEST_HPU or TEST_XPU):
-                return func(*args, **kwargs)
-            test_skip = TEST_SKIPS[f"multi-gpu-{x}"]
-            if not _maybe_handle_skip_if_lt_x_gpu(args, test_skip.message):
-                sys.exit(test_skip.exit_code)
+        decorated = unittest.skipUnless(
+            at_least_x_gpu(x) or (allow_cpu and not torch.accelerator.is_available()),
+            TEST_SKIPS[f"multi-device-{x}"].message,
+        )(func)
 
-        return wrapper
+        # Record the accelerator requirement so the collection-time GPU-count
+        # resolver (test/conftest.py) can read it without running the test.
+        decorated._min_gpus_required = x
+        return decorated
 
     return decorator
 
@@ -252,7 +249,11 @@ def requires_world_size(n: int):
     """
     Decorator to request a specific world size for a test. The test harness can
     read this attribute to set the number of ranks to spawn. If there are fewer
-    than `n` CUDA devices available, the test should be skipped by the harness.
+    than ``n`` accelerators available, the test is skipped.
+
+    NOTE: The skip logic is hardware-agnostic and works for any accelerator
+    supported by ``torch.accelerator`` (e.g. CUDA, XPU, HPU, and
+    PrivateUse1-based backends).
 
     Usage:
         @require_world_size(3)
@@ -262,9 +263,9 @@ def requires_world_size(n: int):
 
     def decorator(func):
         func._required_world_size = n
-        available = torch.cuda.device_count()
+        available = torch.accelerator.device_count()
         return unittest.skipUnless(
-            available >= n, f"requires {n} GPUs, found {available}"
+            available >= n, f"requires {n} accelerators, found {available}"
         )(func)
 
     return decorator
@@ -289,24 +290,6 @@ def get_required_world_size(obj: Any, default: int) -> int:
         return default
 
 
-# This decorator helps avoiding initializing cuda while testing other backends
-def nccl_skip_if_lt_x_gpu(backend, x):
-    def decorator(func):
-        @wraps(func)
-        def wrapper(*args, **kwargs):
-            if backend != "nccl":
-                return func(*args, **kwargs)
-            if torch.cuda.is_available() and torch.cuda.device_count() >= x:
-                return func(*args, **kwargs)
-            test_skip = TEST_SKIPS[f"multi-gpu-{x}"]
-            if not _maybe_handle_skip_if_lt_x_gpu(args, test_skip.message):
-                sys.exit(test_skip.exit_code)
-
-        return wrapper
-
-    return decorator
-
-
 def verify_ddp_error_logged(model_DDP, err_substr):
     # Verify error was logged in ddp_logging_data.
     ddp_logging_data = model_DDP._get_ddp_logging_data()
@@ -329,6 +312,34 @@ def verify_ddp_error_logged(model_DDP, err_substr):
         )
 
 
+@contextmanager
+def core_dumps_disabled():
+    """Make a device-side assert raise instead of killing the caller.
+
+    The HIP runtime aborts the process on a GPU exception whenever core dumps
+    are enabled, so that it can write a GPU core file; with RLIMIT_CORE at 0 it
+    instead keeps a sticky error that surfaces as an exception at the next
+    sync, which is what CUDA does either way. The limit is read when the fault
+    happens, so this works after the GPU context already exists. CI runs with
+    core dumps off already; this lets the same tests pass on a dev box.
+
+    The fault is processed asynchronously, so keep the block open through the
+    sync that surfaces the error. The previous soft limit is restored on exit.
+    No-op on Windows, which has no RLIMIT_CORE.
+    """
+    if sys.platform == "win32":
+        yield
+        return
+    import resource
+
+    soft, hard = resource.getrlimit(resource.RLIMIT_CORE)
+    resource.setrlimit(resource.RLIMIT_CORE, (0, hard))
+    try:
+        yield
+    finally:
+        resource.setrlimit(resource.RLIMIT_CORE, (soft, hard))
+
+
 def with_nccl_blocking_wait(func):
     """
     Convenience decorator to set/unset TORCH_NCCL_BLOCKING_WAIT flag. Note that use of
@@ -341,7 +352,7 @@ def with_nccl_blocking_wait(func):
     def wrapper(*args, **kwargs):
         # Save and unset TORCH_NCCL_ASYNC_ERROR_HANDLING
         try:
-            cached_nccl_async_error_handling: Union[str, None] = os.environ[
+            cached_nccl_async_error_handling: str | None = os.environ[
                 "TORCH_NCCL_ASYNC_ERROR_HANDLING"
             ]
             del os.environ["TORCH_NCCL_ASYNC_ERROR_HANDLING"]
@@ -351,7 +362,7 @@ def with_nccl_blocking_wait(func):
 
         # Save val of TORCH_NCCL_BLOCKING_WAIT and set it.
         try:
-            cached_nccl_blocking_wait: Union[str, None] = os.environ[
+            cached_nccl_blocking_wait: str | None = os.environ[
                 "TORCH_NCCL_BLOCKING_WAIT"
             ]
         except KeyError:
@@ -436,6 +447,13 @@ def requires_nccl():
     )
 
 
+def requires_xccl():
+    return skip_but_pass_in_sandcastle_if(
+        not c10d.is_xccl_available(),
+        "c10d was not compiled with the XCCL backend",
+    )
+
+
 def requires_ucc():
     return skip_but_pass_in_sandcastle_if(
         not c10d.is_ucc_available(),
@@ -480,9 +498,11 @@ def requires_accelerator_dist_backend(backends=None):
 
 
 def requires_multicast_support():
+    acc = torch.accelerator.current_accelerator(True)
+    device_type_enum = getattr(DeviceType, acc.type.upper(), None) if acc else None
     has_multicast_support = (
-        torch.cuda.is_available()
-        and _SymmetricMemory.has_multicast_support(DeviceType.CUDA, 0)
+        device_type_enum is not None
+        and _SymmetricMemory.has_multicast_support(device_type_enum, 0)
     )
     return skip_but_pass_in_sandcastle_if(
         not has_multicast_support,
@@ -493,13 +513,18 @@ def requires_multicast_support():
 def evaluate_platform_supports_symm_mem():
     if TEST_CUDA:
         if TEST_WITH_ROCM:
-            arch_list = ["gfx942", "gfx950"]
-            for arch in arch_list:
-                if arch in torch.cuda.get_device_properties(0).gcnArchName:
-                    return True
-            return False
+            # gfx1250-strict is its own offload target. The rocSHMEM build
+            # includes it only for ROCm >= 10.3. See ROCSHMEM_SUPPORTED_ARCH
+            # in caffe2/CMakeLists.txt.
+            gcn_name = torch.cuda.get_device_properties(0).gcnArchName
+            archs = ("gfx942", "gfx950", "gfx1250")
+            if _rocm_version_tuple() >= (10, 3):
+                archs = archs + ("gfx1250-strict",)
+            return gcn_name.split(":", 1)[0] in archs
         else:
             return True
+    elif TEST_XPU:
+        return True
     else:
         return False
 
@@ -529,21 +554,46 @@ def skip_if_rocm_arch_multiprocess(arch: tuple[str, ...]):
     return decorator
 
 
+def _rocm_version_tuple():
+    """ROCm release version as an int tuple.
+
+    torch.version.hip is the HIP runtime version, which tracks the ROCm release
+    version on shipped ROCm but not on preview builds, so it is only a fallback
+    for builds whose torch/version.py never recorded torch.version.rocm.
+    """
+    rocm_version = str(getattr(torch.version, "rocm", None) or torch.version.hip)
+    rocm_version = rocm_version.split("-", maxsplit=1)[0]  # ignore git sha
+    return tuple(int(x) for x in rocm_version.split("."))
+
+
 def skip_if_rocm_ver_lessthan_multiprocess(version=None):
     """Skips a test for ROCm based on ROCm ver - multiprocess UTs"""
 
     def decorator(func):
         reason = None
         if TEST_WITH_ROCM:
-            rocm_version = str(torch.version.hip)
-            rocm_version = rocm_version.split("-", maxsplit=1)[0]  # ignore git sha
-            rocm_version_tuple = tuple(int(x) for x in rocm_version.split("."))
+            rocm_version_tuple = _rocm_version_tuple()
             if (
                 rocm_version_tuple is None
                 or version is None
                 or rocm_version_tuple < tuple(version)
             ):
                 reason = f"skip_if_rocm_ver_lessthan_multiprocess: ROCm {rocm_version_tuple} is available but {version} required"
+
+        return unittest.skipIf(reason is not None, reason)(func)
+
+    return decorator
+
+
+def skip_if_rocm_ver_atleast_multiprocess(version=None):
+    """Skips a test for ROCm if the version is at least the given tuple - multiprocess UTs"""
+
+    def decorator(func):
+        reason = None
+        if TEST_WITH_ROCM:
+            rocm_version_tuple = _rocm_version_tuple()
+            if version is not None and rocm_version_tuple >= tuple(version):
+                reason = f"skip_if_rocm_ver_atleast_multiprocess: known failure on ROCm {rocm_version_tuple} (>= {version})"
 
         return unittest.skipIf(reason is not None, reason)(func)
 
@@ -609,7 +659,10 @@ if TEST_WITH_TSAN:
     TIMEOUT_DEFAULT = 500
 else:
     TIMEOUT_DEFAULT = int(os.getenv("DISTRIBUTED_TESTS_DEFAULT_TIMEOUT", "300"))
-TIMEOUT_OVERRIDE = {"test_ddp_uneven_inputs": 400}
+TIMEOUT_OVERRIDE = {
+    "test_ddp_uneven_inputs": 400,
+    "test_DistributedDataParallel": 500,
+}
 
 
 # https://github.com/pytorch/pytorch/issues/75665
@@ -693,11 +746,7 @@ def init_multigpu_helper(world_size: int, backend: str):
     On a single node, all visible GPUs are evenly
     divided to subsets, each process only uses a subset.
     """
-    nGPUs = torch.cuda.device_count()
-    if TEST_HPU:
-        nGPUs = torch.hpu.device_count()
-    if TEST_XPU:
-        nGPUs = torch.xpu.device_count()
+    nGPUs = torch.accelerator.device_count()
     visible_devices = range(nGPUs)
 
     # If rank is less than or equal to number of available GPU's
@@ -712,10 +761,10 @@ def init_multigpu_helper(world_size: int, backend: str):
     return rank_to_GPU
 
 
-tmp_dir: Optional[tempfile.TemporaryDirectory] = None
+tmp_dir: tempfile.TemporaryDirectory | None = None
 
 
-def initialize_temp_directories(init_method: Optional[str] = None) -> None:
+def initialize_temp_directories(init_method: str | None = None) -> None:
     global tmp_dir
     tmp_dir = tempfile.TemporaryDirectory()
     os.environ["TEMP_DIR"] = tmp_dir.name
@@ -737,6 +786,56 @@ def cleanup_temp_dir() -> None:
         tmp_dir.cleanup()
 
 
+def _try_get_result(
+    process: torch.multiprocessing.Process,
+    completion_queue: torch.multiprocessing.Queue,
+) -> Any:
+    """Get the process's result without blocking. Returns None while the process
+    is still running, and an exception if it exited without putting a result."""
+    try:
+        return completion_queue.get_nowait()
+    except queue.Empty:
+        pass
+    if process.is_alive():
+        return None
+    # If the process is no longer alive we cannot get a result from the queue unless it is there right now.
+    # This can happen if the process put its result and exited right before is_alive() was checked.
+    # So do a final non-blocking get before considering it a crash.
+    try:
+        return completion_queue.get_nowait()
+    except queue.Empty:
+        return RuntimeError(f"Exited with {process.exitcode}")
+
+
+def retrieve_result_from_completion_queue(
+    process: torch.multiprocessing.Process,
+    completion_queue: torch.multiprocessing.Queue,
+    timeout: int | None = None,
+) -> Any:
+    """Get result from the completion_queue associated with process.
+
+    When the process finished without putting a result or the timeout expired an exception instance will be returned"""
+    poll_interval = 0.5
+    start_time = time.monotonic()
+    # Periodically check the process for liveness without blocking for tens of
+    # seconds on a queue owned by an already-dead worker.
+    while True:
+        rv = _try_get_result(process, completion_queue)
+        if rv is not None:
+            return rv
+        wait = poll_interval
+        if timeout is not None:
+            elapsed = time.monotonic() - start_time
+            remaining = timeout - elapsed
+            if remaining <= 0:
+                return RuntimeError(f"Process timed out after {elapsed:.1f}s")
+            wait = min(poll_interval, remaining)
+        try:
+            return completion_queue.get(timeout=wait)
+        except queue.Empty:
+            continue
+
+
 # Most tests operate with this worldsize
 if TEST_WITH_ROCM:
     DEFAULT_WORLD_SIZE = min(4, max(2, torch.cuda.device_count()))
@@ -755,6 +854,7 @@ else:
 # subprocesses to join.
 
 
+@preserves_unittest_skip_marks("join_or_run")
 class MultiProcessTestCase(TestCase):
     MAIN_PROCESS_RANK = -1
     # This exit code is used to indicate that the test code had an error and
@@ -779,6 +879,31 @@ class MultiProcessTestCase(TestCase):
     @property
     def world_size(self) -> int:
         return DEFAULT_WORLD_SIZE
+
+    # Overridden by a cross-node launcher.
+    # Otherwise the whole world is local and the local_rank is global rank.
+    _local_world_size: int = UNSET
+    _local_rank: int = UNSET
+
+    @property
+    def local_rank(self) -> int:
+        if self._local_rank == UNSET:
+            return self.rank
+        return self._local_rank
+
+    @local_rank.setter
+    def local_rank(self, value: int) -> None:
+        self._local_rank = value
+
+    @property
+    def local_world_size(self) -> int:
+        if self._local_world_size == UNSET:
+            return self.world_size
+        return self._local_world_size
+
+    @local_world_size.setter
+    def local_world_size(self, value: int) -> None:
+        self._local_world_size = value
 
     def join_or_run(self, fn):
         @wraps(fn)
@@ -838,7 +963,11 @@ class MultiProcessTestCase(TestCase):
         # Each Process instance holds a few open file descriptors. The unittest
         # runner creates a new TestCase instance for each test method and keeps
         # it alive until the end of the entire suite. We must thus reset the
-        # processes to prevent an effective file descriptor leak.
+        # processes to prevent an effective file descriptor leak. Skip and
+        # failure tracebacks can still reference them, so close exited ones.
+        for p in self.processes:
+            if p.exitcode is not None:
+                p.close()
         self.processes = []
 
     def _current_test_name(self) -> str:
@@ -847,10 +976,11 @@ class MultiProcessTestCase(TestCase):
 
     def _start_processes(self, proc) -> None:
         self.processes = []
+        worker_target = partial(_run_with_nested_graph_breaks, self.__class__._run)
         for rank in range(int(self.world_size)):
             parent_conn, child_conn = torch.multiprocessing.Pipe()
             process = proc(
-                target=self.__class__._run,
+                target=worker_target,
                 name="process " + str(rank),
                 args=(
                     rank,
@@ -941,11 +1071,11 @@ class MultiProcessTestCase(TestCase):
         try:
             getattr(self, test_name)()
         except unittest.SkipTest as se:
-            logger.info(  # noqa: G200
+            logger.info(
                 "Process %s skipping test %s for following reason: %s",
                 self.rank,
                 test_name,
-                str(se),
+                se,
             )
             sys.exit(TEST_SKIPS["generic"].exit_code)
         except Exception:
@@ -1050,8 +1180,9 @@ class MultiProcessTestCase(TestCase):
                     for p in self.processes:
                         p.terminate()
                     break
-                # Sleep to avoid excessive busy polling.
-                time.sleep(0.1)
+                pending = [p.sentinel for p in self.processes if p.exitcode is None]
+                if pending:
+                    multiprocessing.connection.wait(pending, timeout=0.1)
 
             elapsed_time = time.time() - start_time
             self._check_return_codes(fn, elapsed_time)
@@ -1145,7 +1276,6 @@ class MultiProcessTestCase(TestCase):
 # This abstracts the PG creation and deletion, the backends are selected based
 # on device type. The tests functions can be instantiated per device type using
 # common_device_type.instantiate_device_type_tests
-# other backends can add entry in backend() function
 class DistributedTestBase(MultiProcessTestCase):
     def setUp(self):
         super().setUp()
@@ -1163,28 +1293,25 @@ class DistributedTestBase(MultiProcessTestCase):
             pass
 
     def backend(self, device) -> str:
-        if "cuda" in device:
-            return "nccl"
-        elif "hpu" in device:  # intel gaudi
-            return "hccl"
-        elif "xpu" in device:
-            return "xccl"
-        else:
-            return "gloo"
+        return c10d.get_default_backend_for_device(device)
 
-    def create_pg(self, device, world_size=None):
+    def create_pg(self, device, world_size=None, backend=None):
         if world_size is None:
             world_size = self.world_size
+        backend = backend or self.backend(device)
         num_visible_devices = torch.get_device_module(device).device_count()
         store = torch.distributed.FileStore(self.file_name, num_visible_devices)
+        if torch.accelerator.is_available() and backend != c10d.Backend.GLOO:
+            accelerator = torch.accelerator.current_accelerator()
+            device = torch.device(f"{accelerator.type}:{self.rank}")
+            torch.set_default_device(device)
+            torch.accelerator.set_device_index(device)
         torch.distributed.init_process_group(
-            backend=self.backend(device),
+            backend=backend,
             world_size=world_size,
             rank=self.rank,
             store=store,
         )
-        if "nccl" in self.backend(device) or "xccl" in self.backend(device):
-            torch.accelerator.set_device_index(self.rank)
         return torch.distributed.distributed_c10d._get_default_group()
 
     def rank_to_device(self, device):
@@ -1280,7 +1407,7 @@ def spawn_threads_and_init_comms(
             )
             try:
                 callback()
-            except BaseException as ex:  # noqa: B036
+            except BaseException as ex:
                 # Exceptions are handled in MultiThreadedTestCase
                 MultiThreadedTestCase.exception_queue.put((rank, sys.exc_info()))
                 ProcessLocalGroup.exception_handle(
@@ -1291,8 +1418,12 @@ def spawn_threads_and_init_comms(
                     c10d.destroy_process_group()
 
         threads = []
+        worker_target = partial(_run_with_nested_graph_breaks, worker)
         for rank in range(world_size):
-            t = threading.Thread(target=worker, args=(rank, world, global_store))
+            t = threading.Thread(
+                target=worker_target,
+                args=(rank, world, global_store),
+            )
             t.start()
             threads.append(t)
 
@@ -1314,6 +1445,7 @@ def spawn_threads_and_init_comms(
     return wrapper
 
 
+@preserves_unittest_skip_marks("join_or_run")
 class MultiThreadedTestCase(TestCase):
     """
     Test runner that runs all tests with the in-proc process group using
@@ -1404,9 +1536,11 @@ class MultiThreadedTestCase(TestCase):
         if not world_is_valid():
             raise RuntimeError("Invalid world")
 
+        worker_target = partial(_run_with_nested_graph_breaks, self.__class__._run)
         for rank in range(self.world_size):
             t = threading.Thread(
-                target=self.__class__._run, args=(test_name, rank, self.world_size)
+                target=worker_target,
+                args=(test_name, rank, self.world_size),
             )
             t.start()
             self.threads.append(t)
@@ -1441,7 +1575,7 @@ class MultiThreadedTestCase(TestCase):
 
         try:
             getattr(self, test_name)()
-        except BaseException as ex:  # noqa: B036
+        except BaseException as ex:
             self.exception_queue.put((rank, sys.exc_info()))
             ProcessLocalGroup.exception_handle(
                 ex
@@ -1496,7 +1630,7 @@ class MultiThreadedTestCase(TestCase):
                     "Thread %s skipping test %s for following reason: %s",
                     rank,
                     fn,
-                    str(exc),
+                    exc,
                 )
                 if skip_code < 0:
                     skip_code = TEST_SKIPS["generic"].exit_code
@@ -1587,7 +1721,7 @@ class SaveForwardInputsModel(nn.Module):
 
 @contextmanager
 def _dynamo_dist_per_rank_init(
-    rank, world_size, backend=None, init_pg=True, fake_pg=False
+    rank, world_size, backend=None, init_pg=True, fake_pg=False, *, rdvz_file=None
 ):
     # To avoid multiple inheritance from _dynamo.test_case.TestCase and MultiProcessTestCase,
     # Just manually implement the most important part of the dynamo behavior to reset/clear.
@@ -1600,11 +1734,11 @@ def _dynamo_dist_per_rank_init(
     if backend is None:
         backend = c10d.get_default_backend_for_device(device_type)
 
-    os.environ["MASTER_ADDR"] = "localhost"
-    os.environ["MASTER_PORT"] = "6789"
     if init_pg:
         if fake_pg:
-            store = torch.testing._internal.distributed.fake_pg.FakeStore()
+            from torch.testing._internal.distributed.fake_pg import FakeStore
+
+            store = FakeStore()
             c10d.init_process_group(
                 backend="fake",
                 world_size=world_size,
@@ -1612,7 +1746,21 @@ def _dynamo_dist_per_rank_init(
                 store=store,
             )
         else:
-            c10d.init_process_group(backend=backend, rank=rank, world_size=world_size)
+            if rdvz_file is None:
+                # Legacy env:// rendezvous. Every rank must derive the same
+                # port here, so it cannot be allocated dynamically; pass
+                # rdvz_file instead to avoid colliding with concurrent runs.
+                os.environ["MASTER_ADDR"] = "localhost"
+                os.environ["MASTER_PORT"] = "6789"
+                store = None
+            else:
+                store = c10d.FileStore(rdvz_file, world_size)
+            c10d.init_process_group(
+                backend=backend,
+                store=store,
+                rank=rank,
+                world_size=world_size,
+            )
     torch._dynamo.reset()
     torch._dynamo.utils.counters.clear()
     try:
@@ -1635,27 +1783,26 @@ class DynamoDistributedSingleProcTestCase(torch._dynamo.test_case.TestCase):
     @classmethod
     def setUpClass(cls):
         super().setUpClass()
-        # _exit_stack is set up in TestCase
-        cls._exit_stack.enter_context(
-            patch.dict(
-                os.environ,
-                {
-                    "MASTER_ADDR": "localhost",
-                    "MASTER_PORT": "12355",
-                },
-            )
-        )
+        with tempfile.NamedTemporaryFile(delete=False) as f:
+            cls.rdvz_file = f.name
         cls.rank = 0
         device = torch.accelerator.current_accelerator().type
         cls.device = f"{device}:{cls.rank}"
         cls.device_ids = None if device in cls.device else [cls.rank]
         c10d.init_process_group(
-            c10d.get_default_backend_for_device(device), rank=cls.rank, world_size=1
+            c10d.get_default_backend_for_device(device),
+            store=c10d.FileStore(cls.rdvz_file, 1),
+            rank=cls.rank,
+            world_size=1,
         )
 
     @classmethod
     def tearDownClass(cls):
         c10d.destroy_process_group()
+        try:
+            os.remove(cls.rdvz_file)
+        except OSError:
+            pass
         super().tearDownClass()
 
 
@@ -1687,24 +1834,31 @@ class DynamoDistributedMultiProcTestCase(DistributedTestBase):
         self.run_test(test_name, parent_pipe)
 
 
+@preserves_unittest_skip_marks("_worker_run_main_wait")
 class MultiProcContinuousTest(TestCase):
     # Class variables:
     MAIN_PROCESS_RANK = -1
     # number of test processes
-    world_size: int = -2  # unset state
+    world_size: int = UNSET  # unset state
     # rank of the current process
-    rank: int = -2  # unset state
+    rank: int = UNSET  # unset state
+    # Node-local rank and world size, set by _worker_loop alongside rank.
+    # Left unset if paths bypass _worker_loop.
+    local_world_size: int = UNSET  # unset state
+    local_rank: int = UNSET  # unset state
     # Rendezvous file
-    rdvz_file: Optional[str] = None
+    rdvz_file: str | None = None
     # timeout configured per class
     timeout: timedelta = timedelta(seconds=120)
+    # How long the other ranks get to finish after a rank fails
+    failure_grace_seconds: float = 30.0
     # Poison pill for rest of tests if one of them fails
     poison_pill: bool = False
     # Flag for lazy process spawning (to support instantiate_device_type_tests)
     _processes_spawned: bool = False
 
     @classmethod
-    def backend_str(cls) -> Optional[str]:
+    def backend_str(cls, device) -> str | None:
         """
         ProcessGroup backend str.
         To be customized by sub test classes, e.g. "nccl".
@@ -1713,8 +1867,8 @@ class MultiProcContinuousTest(TestCase):
         return None
 
     # Please override if you intend to test on specific device type
-    @classmethod
-    def device_type(cls) -> str:
+    @property
+    def device_type(self) -> str:
         curr_device = torch.accelerator.current_accelerator()
         if curr_device is None:
             return "cpu"
@@ -1733,14 +1887,16 @@ class MultiProcContinuousTest(TestCase):
     def _init_pg(cls, rank, world_size, rdvz_file):
         if rdvz_file is None:
             raise AssertionError("Expected rdvz_file to not be None")
-        # rank should be local_rank for tests running on <= 8 gpus which is how all these tests are designed
-        # and we expect LOCAL_RANK set by torchrun. Setting it lets init_device_mesh set the device without
-        # issuing a warning
-        os.environ["LOCAL_RANK"] = str(rank)
+        # cls.local_rank set by _worker_loop before this runs.
+        # `init_device_mesh` reads LOCAL_RANK to select the device without warning.
+        os.environ["LOCAL_RANK"] = str(cls.local_rank)
         store = c10d.FileStore(rdvz_file, world_size)
         # create nccl processgroup with opts
+        device = cls.device_type
+        if isinstance(device, property):
+            device = device.fget(cls)
         c10d.init_process_group(
-            backend=cls.backend_str(),
+            backend=cls.backend_str(device),
             world_size=world_size,
             rank=rank,
             store=store,
@@ -1756,14 +1912,19 @@ class MultiProcContinuousTest(TestCase):
         # Get the test function from the test class
         self = cls(test_name)
         self.rank = cls.rank
+        self.local_rank = cls.local_rank
         self.world_size = cls.world_size
+        self.local_world_size = cls.local_world_size
         test_fn = getattr(self, test_name)
 
         # Ensure all the ranks use the same seed.
         common_utils.set_rng_seed()
 
-        # Run the test function
-        test_fn(**kwargs)
+        # Workers call the test directly, so unittest won't run cleanups.
+        try:
+            test_fn(**kwargs)
+        finally:
+            self.doCleanups()
 
     @classmethod
     def _worker_loop(cls, rank, world_size, rdvz_file, task_queue, completion_queue):
@@ -1775,9 +1936,19 @@ class MultiProcContinuousTest(TestCase):
             )
         # set class variables for the test class
         cls.rank = rank
+        cls.local_rank = rank
         cls.world_size = world_size
+        cls.local_world_size = world_size
 
         # Initialize the process group
+        # Some tests override _init_pg and oversubscribe before per-test skips run.
+        device = cls.device_type
+        if isinstance(device, property):
+            device = device.fget(cls)
+        backend = cls.backend_str(device)
+        is_nccl = backend in ("nccl", "nccl2", "nccl-lazy")
+        if is_nccl and world_size > torch.accelerator.device_count():
+            os.environ["NCCL_MULTI_RANK_GPU_ENABLE"] = "1"
         init_skip_reason = None
         try:
             cls._init_pg(rank, world_size, rdvz_file)
@@ -1812,7 +1983,10 @@ class MultiProcContinuousTest(TestCase):
             try:
                 cls._run_test_given_id(test_id)
                 completion_queue.put(test_id)
-            except BaseException as ex:  # noqa: B036
+            except BaseException as ex:
+                if isinstance(ex, unittest.SkipTest):
+                    completion_queue.put(ex)
+                    continue
                 if isinstance(ex, SystemExit):
                     # Get exit code from the process
                     exit_code = getattr(ex, "code", None)
@@ -1845,7 +2019,12 @@ class MultiProcContinuousTest(TestCase):
         # it waits for enqueued collectives to finish.
         # Only call this on a clean exit path
         if not raised_exception:
+            cls._cleanup_worker()
             c10d.destroy_process_group()
+
+    @classmethod
+    def _cleanup_worker(cls) -> None:
+        """Hook run in each worker before the process group is destroyed."""
 
     @classmethod
     def _spawn_processes(cls, world_size) -> None:
@@ -1864,11 +2043,12 @@ class MultiProcContinuousTest(TestCase):
             # The start method has already been set
             pass
 
+        worker_target = partial(_run_with_nested_graph_breaks, cls._worker_loop)
         for rank in range(int(world_size)):
             task_queue = torch.multiprocessing.Queue()
             completion_queue = torch.multiprocessing.Queue()
             process = torch.multiprocessing.Process(
-                target=cls._worker_loop,
+                target=worker_target,
                 name="process " + str(rank),
                 daemon=True,  # so that child processes will exit if parent decides to terminate
                 args=(rank, world_size, cls.rdvz_file, task_queue, completion_queue),
@@ -1877,7 +2057,7 @@ class MultiProcContinuousTest(TestCase):
             cls.processes.append(process)
             cls.task_queues.append(task_queue)
             cls.completion_queues.append(completion_queue)
-            logger.debug("Started process %s with pid %s", rank, process.pid)  # noqa: UP031
+            logger.debug("Started process %s with pid %s", rank, process.pid)
 
     @classmethod
     def _get_world_size(cls, device_type: str) -> int:
@@ -1896,7 +2076,7 @@ class MultiProcContinuousTest(TestCase):
             world_size = cls.world_size
 
         # If world_size is not set (== -2), use device count
-        if world_size == -2:
+        if world_size == UNSET:
             world_size = torch.get_device_module(device_type).device_count()
             if world_size == 0:
                 raise unittest.SkipTest(f"No {device_type} devices available")
@@ -1919,33 +2099,31 @@ class MultiProcContinuousTest(TestCase):
         This supports instantiate_device_type_tests which calls setUpClass during
         class creation (before any tests run), when spawning would be premature.
         """
-        if cls._processes_spawned:
+        # Check the class's own dict: a subclass must not inherit the flag from
+        # a base test class that already ran and tore down its workers, else it
+        # would dispatch tests to the base class's dead worker processes.
+        if cls.__dict__.get("_processes_spawned", False):
             return
 
-        # Handle both method and string attribute for device_type
-        # (instantiate_device_type_tests sets device_type as a string attribute,
-        # making this compatible as a drop-in replacement for MultiProcessTestCase)
-        device_type_attr = cls.device_type
-        if callable(device_type_attr):
-            device_type = device_type_attr()
-        else:
-            device_type = device_type_attr
+        # device_type is a string attribute on instantiated classes and a
+        # property on legacy test bases (instantiate_device_type_tests sets
+        # it as a class attribute, making this a drop-in replacement for
+        # MultiProcessTestCase).
+        device_type = cls.device_type
+        if isinstance(device_type, property):
+            # Note: fget expects an instance but we pass cls since no instance
+            # exists yet. This works because device_type properties only
+            # access class-level attributes.
+            device_type = device_type.fget(cls)
 
         # Get world_size (handles both class variable and property)
         cls.world_size = cls._get_world_size(device_type)
 
-        # Check if the specified backend is available before spawning processes
-        backend = cls.backend_str() if callable(cls.backend_str) else cls.backend_str
-        if backend is not None:
-            backend_checks = {
-                "nccl": c10d.is_nccl_available,
-                "gloo": c10d.is_gloo_available,
-                "mpi": c10d.is_mpi_available,
-                "xccl": c10d.is_xccl_available,
-            }
-            check_fn = backend_checks.get(backend)
-            if check_fn is not None and not check_fn():
-                raise unittest.SkipTest(f"Backend '{backend}' is not available")
+        # Check if the specified backend is available before spawning processes.
+        # is_backend_available covers OOT/third-party backends too.
+        backend = cls.backend_str(device_type)
+        if backend is not None and not c10d.is_backend_available(backend):
+            raise unittest.SkipTest(f"Backend '{backend}' is not available")
 
         logger.info(
             f"Testing class {cls.__name__} on {cls.world_size} {device_type}"  # noqa: G004
@@ -1960,8 +2138,10 @@ class MultiProcContinuousTest(TestCase):
         Class-scope test fixture. Run once for entire test class, after all tests finish.
         Tear down the process group if spawned.
         """
-        # If processes were never spawned (e.g., all tests were skipped), nothing to tear down
-        if not cls._processes_spawned:
+        # If processes were never spawned (e.g., all tests were skipped), nothing to tear down.
+        # Check the class's own dict to avoid tearing down an already-finished
+        # base class's workers (see _ensure_processes_spawned).
+        if not cls.__dict__.get("_processes_spawned", False):
             super().tearDownClass()
             return
 
@@ -1970,8 +2150,16 @@ class MultiProcContinuousTest(TestCase):
         for task_queue in cls.task_queues:
             task_queue.put(None)
 
-        # Wait for all workers to exit
-        for process in cls.processes:
+        # Wait for all workers to exit; kill any that hang on shutdown so the
+        # class reports an error instead of blocking the job.
+        hung = []
+        deadline = time.monotonic() + TIMEOUT_DEFAULT
+        for rank, process in enumerate(cls.processes):
+            process.join(max(0, deadline - time.monotonic()))
+            if not process.is_alive():
+                continue
+            hung.append(rank)
+            process.kill()
             process.join()
 
         # Clear up the rendezvous file
@@ -1982,6 +2170,10 @@ class MultiProcContinuousTest(TestCase):
 
         logger.info(f"Class {cls.__name__} finished")  # noqa: G004
         super().tearDownClass()
+        if hung:
+            raise RuntimeError(
+                f"{cls.__name__}: ranks {hung} did not exit within {TIMEOUT_DEFAULT}s"
+            )
 
     def setUp(self) -> None:
         """
@@ -1995,8 +2187,11 @@ class MultiProcContinuousTest(TestCase):
         # I am the dispatcher
         self.rank = self.MAIN_PROCESS_RANK
 
-        # If this test class hits an exception in one test, skip the rest of tests
-        if self.__class__.poison_pill:
+        # If this test class hits an exception in one test, skip the rest of tests.
+        # Check the class's own dict: a subclass must not inherit the pill from a
+        # base test class that already ran, else one failure in the base class
+        # skips every test in the subclass (see _ensure_processes_spawned).
+        if self.__class__.__dict__.get("poison_pill", False):
             raise unittest.SkipTest(f"Previous test failed, skipping {self.id()}")
 
         # Enqueue "current test" to all workers
@@ -2004,35 +2199,88 @@ class MultiProcContinuousTest(TestCase):
             logger.debug(f"Sending Rank {i}: {self.id()}")  # noqa: G004
             task_queue.put(self.id())
 
+    def _wait_for_workers(self) -> dict[int, Any]:
+        # Poll every rank instead of one at a time: a rank that fails leaves the
+        # others blocked in any collective they share with it (e.g. the barrier
+        # after each run_subtests subtest), so waiting on a blocked rank first
+        # hides the failure until the timeout. Ranks still running
+        # failure_grace_seconds after a rank fails are killed and reported as
+        # timed out. Results are in the order the ranks stopped.
+        timeout = get_timeout(self.id())
+        start = time.monotonic()
+        deadline = start + timeout
+        pending = dict(enumerate(zip(self.processes, self.completion_queues)))
+        results: dict[int, Any] = {}
+        failed_rank = None
+        while pending and time.monotonic() < deadline:
+            for rank, (p, q) in list(pending.items()):
+                rv = _try_get_result(p, q)
+                if rv is None:
+                    continue
+                del pending[rank]
+                results[rank] = rv
+                is_failure = not isinstance(rv, (str, unittest.SkipTest))
+                if is_failure and failed_rank is None:
+                    failed_rank = rank
+                    grace_deadline = time.monotonic() + self.failure_grace_seconds
+                    deadline = min(deadline, grace_deadline)
+            time.sleep(0.01)
+        for rank, (p, _) in pending.items():
+            elapsed = time.monotonic() - start
+            msg = f"Process timed out after {elapsed:.1f}s"
+            if failed_rank is not None:
+                p.kill()
+                p.join()
+                msg += f", killed while still running after rank {failed_rank} failed"
+            results[rank] = RuntimeError(msg)
+        return results
+
     def _worker_run_main_wait(self, fn):
         @wraps(fn)
         def wrapper(self):
             if self.rank == self.MAIN_PROCESS_RANK:
                 logger.debug(f"Waiting for workers to finish {self.id()}")  # noqa: G004
-                # Wait for the workers to finish the test
-                for i, completion_queue in enumerate(self.completion_queues):
-                    rv = completion_queue.get()
+                # Drain all completion queues before raising any exception,
+                # so stale results don't desync subsequent tests. A failure on
+                # any rank takes precedence over a skip on another.
+                failure = None
+                skip = None
+                for i, rv in self._wait_for_workers().items():
                     if isinstance(rv, unittest.SkipTest):
-                        raise rv
-                    if isinstance(rv, BaseException):
-                        # Hit an exception, re-raise it in the main process.
-                        logger.warning(
-                            f"Detected failure from Rank {i} in: {self.id()}, "  # noqa: G004
-                            f"skipping rest of tests in Test class: {self.__class__.__name__}"  # noqa: G004
-                        )
-                        # Poison rest of tests (because ProcessGroup may be not
-                        # reusable now)
-                        self.__class__.poison_pill = True
-                        raise rv
-
-                    # Success
-                    if rv != self.id():
-                        raise AssertionError(
+                        skip = skip or rv
+                        continue
+                    if not isinstance(rv, BaseException) and rv != self.id():
+                        rv = AssertionError(
                             f"Expected rv == self.id(), got {rv} != {self.id()}"
                         )
+                    if isinstance(rv, BaseException):
+                        logger.warning(
+                            f"Detected failure from Rank {i} in: {self.id()}: {rv!r}"  # noqa: G004
+                        )
+                        self.__class__.poison_pill = True
+                        # Prefer a worker's actual Python exception over a generic
+                        # process crash/timeout from a peer that hung waiting on it.
+                        is_generic_crash = isinstance(rv, RuntimeError) and str(
+                            rv
+                        ).startswith(("Exited with ", "Process timed out after "))
+                        if failure is None or (
+                            isinstance(failure, RuntimeError)
+                            and str(failure).startswith(
+                                ("Exited with ", "Process timed out after ")
+                            )
+                            and not is_generic_crash
+                        ):
+                            failure = rv
+                        continue
+
                     logger.debug(
                         f"Main proc detected rank {i} finished {self.id()}"  # noqa: G004
                     )
+
+                if failure is not None:
+                    raise failure
+                if skip is not None:
+                    raise skip
             else:
                 # Worker just runs the test
                 fn()

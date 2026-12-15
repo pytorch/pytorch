@@ -1,6 +1,7 @@
 # Owner(s): ["module: __torch_dispatch__"]
 # ruff: noqa: F841
 
+import contextlib
 import gc
 import pickle
 import sys
@@ -8,12 +9,17 @@ import tempfile
 import unittest
 import weakref
 from copy import deepcopy
+from unittest.mock import patch
 
 import torch
 import torch._dynamo
 from torch import SymInt
 from torch._C import DispatchKey, DispatchKeySet
-from torch._subclasses.fake_tensor import FakeTensorMode
+from torch._subclasses.fake_tensor import (
+    FakeTensorMode,
+    maybe_get_fake_mode,
+    unset_fake_temporarily,
+)
 from torch.cuda.jiterator import _create_jit_fn
 from torch.fx.experimental.proxy_tensor import make_fx
 from torch.fx.experimental.symbolic_shapes import ShapeEnv
@@ -26,9 +32,14 @@ from torch.testing._internal.common_device_type import (
 from torch.testing._internal.common_methods_invocations import op_db
 from torch.testing._internal.common_utils import (
     first_sample,
-    IS_WINDOWS,
+    HardwareClassification,
+    instantiate_parametrized_tests,
+    parametrize,
     run_tests,
+    skipIfTorchDynamo,
+    TEST_CUDA,
     TEST_WITH_ROCM,
+    TEST_WITH_TORCHDYNAMO,
     TestCase,
 )
 from torch.testing._internal.custom_op_db import custom_op_db
@@ -44,9 +55,12 @@ from torch.testing._internal.two_tensor import TwoTensor
 from torch.utils import _pytree as pytree
 from torch.utils._mode_utils import all_same_mode, no_dispatch
 from torch.utils._python_dispatch import (
+    _disable_current_modes,
     _get_current_dispatch_mode,
     _get_current_dispatch_mode_stack,
     is_in_torch_dispatch_mode,
+    is_traceable_wrapper_subclass,
+    is_traceable_wrapper_subclass_type,
     TorchDispatchMode,
 )
 from torch.utils._pytree import tree_map, tree_map_only
@@ -57,7 +71,52 @@ def _identity(x):
     return x
 
 
+class _TraceableWrapperSubclassTestBase(torch.Tensor):
+    elem: torch.Tensor
+
+    __slots__ = ["elem"]
+
+    @staticmethod
+    def __new__(cls, elem):
+        r = torch.Tensor._make_wrapper_subclass(  # type: ignore[attr-defined]
+            cls,
+            elem.size(),
+            dtype=elem.dtype,
+            layout=elem.layout,
+            device=elem.device,
+            requires_grad=elem.requires_grad,
+            strides=elem.stride(),
+            storage_offset=elem.storage_offset(),
+        )
+        r.elem = elem
+        return r
+
+    @classmethod
+    def __torch_dispatch__(cls, func, types, args=(), kwargs=None):
+        raise RuntimeError("NYI")
+
+
+class _StaticUnflattenWrapper(_TraceableWrapperSubclassTestBase):
+    def __tensor_flatten__(self):
+        return ["elem"], {"kind": "static"}
+
+    @staticmethod
+    def __tensor_unflatten__(inner_tensors, metadata, outer_size, outer_stride):
+        return _StaticUnflattenWrapper(inner_tensors["elem"])
+
+
+class _ClassmethodUnflattenWrapper(_TraceableWrapperSubclassTestBase):
+    def __tensor_flatten__(self):
+        return ["elem"], {"kind": "classmethod"}
+
+    @classmethod
+    def __tensor_unflatten__(cls, inner_tensors, metadata, outer_size, outer_stride):
+        return cls(inner_tensors["elem"])
+
+
 class TestDispatcherPythonBindings(TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
     def test_call_boxed(self) -> None:
         sin = torch._C._dispatch_find_schema_or_throw("aten::sin", "")
         x = torch.randn(3)
@@ -66,6 +125,7 @@ class TestDispatcherPythonBindings(TestCase):
 
 
 class TestPythonRegistration(TestCase):
+    hw_classification = HardwareClassification.GENERIC
     test_ns = "_test_python_registration"
 
     def tearDown(self):
@@ -219,9 +279,6 @@ class TestPythonRegistration(TestCase):
             self.assertEqual(c, a + b)
             self.assertTrue(is_called)
 
-    @unittest.skip(
-        "Causing flakiness, see https://github.com/pytorch/pytorch/issues/145108"
-    )
     def test_fallthrough_for_dense_key_with_meta_in_tls(self) -> None:
         # This tests that if meta is included in TlS dispatch key set,
         # then a meta kernel should be called regardless if a dense
@@ -243,6 +300,29 @@ class TestPythonRegistration(TestCase):
             with torch._C._IncludeDispatchKeyGuard(torch.DispatchKey.Meta):
                 torch.ops.custom.sum.default(a)
                 self.assertTrue(meta_is_called)
+
+    def test_include_dispatch_key_guard_restores_tls_exactly(self) -> None:
+        before = torch._C._dispatch_tls_local_include_set().raw_repr()
+        with torch._C._IncludeDispatchKeyGuard(torch.DispatchKey.Meta):
+            pass
+        after = torch._C._dispatch_tls_local_include_set().raw_repr()
+        self.assertEqual(before, after)
+
+    @parametrize(
+        "key",
+        [
+            torch.DispatchKey.Meta,
+            torch.DispatchKey.CUDA,
+            torch.DispatchKey.CPU,
+        ],
+    )
+    def test_exclude_dispatch_key_guard_restores_tls_exactly(self, key) -> None:
+        keyset = torch._C.DispatchKeySet(key)
+        before = torch._C._dispatch_tls_local_exclude_set().raw_repr()
+        with torch._C._ExcludeDispatchKeyGuard(keyset):
+            pass
+        after = torch._C._dispatch_tls_local_exclude_set().raw_repr()
+        self.assertEqual(before, after)
 
     def test_dispatchkeyset_pickle(self) -> None:
         keyset = torch._C.DispatchKeySet(torch._C.DispatchKey.AutogradCPU)
@@ -296,7 +376,12 @@ class TestPythonRegistration(TestCase):
                 with self.assertRaisesRegex(
                     RuntimeError, "already a kernel registered from python"
                 ):
-                    my_lib2.impl(torch.ops.aten.mul.Tensor, my_mul, "ZeroTensor")
+                    my_lib2.impl(
+                        torch.ops.aten.mul.Tensor,
+                        my_mul,
+                        "ZeroTensor",
+                        allow_override=False,
+                    )
 
             # Validate that lib2 is not affected by removing lib1
             self.assertFalse(torch.mul(x, y)._is_zerotensor())
@@ -314,7 +399,7 @@ class TestPythonRegistration(TestCase):
 
     def test_finalizer(self):
         impls_refcnt = sys.getrefcount(torch.library._impls)
-        lib = Library(self.test_ns, "FRAGMENT")  # noqa: TOR901
+        lib = Library(self.test_ns, "FRAGMENT")  # noqa: SCOPED_LIBRARY
         lib.define("foo123(Tensor x) -> Tensor")
 
         # 1 for `lib`, 1 for sys.getrefcount' for previous python version (<=3.12)
@@ -355,6 +440,118 @@ class TestPythonRegistration(TestCase):
         # lib's finalizer should not have a reference anymore
         self.assertEqual(sys.getrefcount(torch.library._impls), impls_refcnt)
 
+    @skipIfTorchDynamo(
+        "dynamo's tracing keeps a reference to `lib`, so `del lib` doesn't "
+        "trigger the finalizer; this test is exclusively about gc-driven "
+        "Library teardown."
+    )
+    def test_finalizer_clears_torch_ops_cache(self):
+        # Regression test for https://github.com/pytorch/pytorch/issues/181765:
+        # `del lib` (running the finalizer) must clear the cached
+        # OpOverloadPacket on torch.ops.<ns>, otherwise iterating ops in that
+        # namespace later raises AttributeError.
+        lib = Library(self.test_ns, "DEF")  # noqa: SCOPED_LIBRARY
+        lib.define("my_func() -> None")
+
+        @impl(lib, "my_func", "")
+        def my_func():
+            pass
+
+        torch.ops._test_python_registration.my_func()
+        del lib
+        gc.collect()
+
+        namespace = torch.ops._test_python_registration
+        self.assertNotIn("my_func", namespace._dir)
+        from torch._export.utils import _collect_all_valid_cia_ops_for_namespace
+
+        _collect_all_valid_cia_ops_for_namespace(namespace)
+
+    def test_finalizer_no_getattr_into_cpp(self):
+        # Regression test: _clear_torch_ops_cache must not call __getattr__ on
+        # _OpNamespace (which invokes _jit_get_operation in C++). During
+        # interpreter shutdown the C++ runtime may be torn down, causing
+        # UnicodeDecodeError or segfaults when the finalizer fires.
+        lib = Library(self.test_ns, "DEF")  # noqa: SCOPED_LIBRARY
+        lib.define("uncached_op() -> None")
+
+        @impl(lib, "uncached_op", "")
+        def uncached_op():
+            pass
+
+        # Do NOT call torch.ops._test_python_registration.uncached_op() here,
+        # so the OpOverloadPacket is never cached on the namespace object.
+        # This simulates what happens when a library (e.g. vLLM) registers ops
+        # but some are never looked up before shutdown.
+        namespace = torch.ops._test_python_registration
+
+        # Patch __getattr__ to detect if it gets called during cache clearing.
+        original_getattr = type(namespace).__getattr__
+        getattr_called_with = []
+
+        def tracking_getattr(self, name):
+            getattr_called_with.append(name)
+            return original_getattr(self, name)
+
+        type(namespace).__getattr__ = tracking_getattr
+        try:
+            del lib
+            gc.collect()
+        finally:
+            type(namespace).__getattr__ = original_getattr
+
+        self.assertNotIn(
+            "uncached_op",
+            getattr_called_with,
+            "_clear_torch_ops_cache must not trigger __getattr__ (which calls "
+            "into C++) for ops that were never cached on the namespace",
+        )
+
+    def test_define_normalizes_namespaced_schema_name(self):
+        # Library.define() takes a bare op name in the schema, but C++ also
+        # accepts a name prefixed with the matching namespace ("ns::foo"). In
+        # that case the qualname recorded in _op_defs must not double-prepend the
+        # namespace. Regression: it used to produce "ns::ns::foo", which later
+        # broke teardown's _clear_torch_ops_cache with "too many values to
+        # unpack (expected 2)".
+        lib = Library(self.test_ns, "DEF")  # noqa: SCOPED_LIBRARY
+        lib.define(f"{self.test_ns}::my_op(Tensor x) -> Tensor")
+        self.assertIn(f"{self.test_ns}::my_op", lib._op_defs)
+        self.assertNotIn(f"{self.test_ns}::{self.test_ns}::my_op", lib._op_defs)
+        # Teardown must not raise.
+        lib._destroy()
+
+    def test_clear_torch_ops_cache_tolerates_malformed_qualname(self):
+        # Defense-in-depth: _clear_torch_ops_cache runs in a shutdown-time
+        # finalizer and must never raise, even on a qualname that does not split
+        # into exactly "namespace::name".
+        from torch.library import _clear_torch_ops_cache
+
+        # Must not raise.
+        _clear_torch_ops_cache({"a::b::c", "no_separator"})
+
+    def test_register_check_mem_op_survives_gc(self):
+        # Regression guard for the autorevert of #181785: inductor's
+        # `register_check_mem_op` is an lru_cache-decorated registration whose
+        # `lib` is a local variable. Once the finalizer started clearing the
+        # torch.ops cache (this PR), the op vanished from torch.ops as soon as
+        # the registration function returned, so later access to
+        # `torch.ops._inductor_debug.check_memory_step.default` raised
+        # AttributeError. The fix is in debug_utils.py (keep `lib` alive); this
+        # test guards that the contract holds end-to-end.
+        from torch._inductor.runtime import debug_utils
+
+        debug_utils.register_check_mem_op.cache_clear()
+        debug_utils.register_check_mem_op()
+        gc.collect()
+
+        self.assertTrue(hasattr(torch.ops, "_inductor_debug"))
+        self.assertTrue(
+            hasattr(torch.ops._inductor_debug, "check_memory_step"),
+            "register_check_mem_op must keep its Library alive so the op "
+            "remains in torch.ops after the finalizer would otherwise fire.",
+        )
+
     def test_override_cpu_sum(self) -> None:
         # Example 1
         run = [False]
@@ -370,6 +567,194 @@ class TestPythonRegistration(TestCase):
             self.assertTrue(run[0])
         # Validate that the old behavior is restored for sum
         self.assertEqual(torch.sum(x), torch.tensor(3))
+
+    def test_extend_library_with_dispatch_key_arg(self):
+        def my_sum(*args, **kwargs):
+            return args[0].clone()
+
+        with _scoped_library("aten", "IMPL", dispatch_key="CPU") as my_lib1:
+            # RuntimeError: Explicitly provided dispatch key (Conjugate) is
+            # inconsistent with the dispatch key of the enclosing TORCH_LIBRARY_IMPL block
+            with self.assertRaisesRegex(
+                RuntimeError, "inconsistent with the dispatch key"
+            ):
+                my_lib1.impl("sum", my_sum, "Conjugate")
+            my_lib1.impl("aten::sum", my_sum)
+            x = torch.tensor([1, 2])
+            self.assertEqual(torch.sum(x), x)
+
+    def test_create_new_library(self) -> None:
+        with _scoped_library(self.test_ns, "DEF") as my_lib1:
+            my_lib1.define("sum(Tensor self) -> Tensor")
+
+            # Example 1
+            @torch.library.impl(my_lib1, "sum", "CPU")
+            def my_sum(*args, **kwargs):
+                return args[0].clone()
+
+            x = torch.tensor([1, 2])
+            op = getattr(torch.ops, self.test_ns).sum
+            self.assertEqual(op(x), x)
+
+            with _scoped_library(self.test_ns, "IMPL") as my_lib2:
+                # Example 2
+                @torch.library.impl(my_lib2, op.default, "ZeroTensor")
+                def my_sum_zt(*args, **kwargs):
+                    if args[0]._is_zerotensor():
+                        return torch._efficientzerotensor(args[0].shape)
+                    else:
+                        return args[0].clone()
+
+                y = torch._efficientzerotensor(3)
+                self.assertTrue(op(y)._is_zerotensor())
+                self.assertEqual(op(x), x)
+
+    def test_create_new_library_fragment_no_existing(self):
+        with _scoped_library(self.test_ns, "FRAGMENT") as my_lib:
+            my_lib.define("sum2(Tensor self) -> Tensor")
+
+            @torch.library.impl(my_lib, "sum2", "CPU")
+            def my_sum(*args, **kwargs):
+                return args[0]
+
+            x = torch.tensor([1, 2])
+            self.assertEqual(getattr(torch.ops, self.test_ns).sum2(x), x)
+
+    def test_create_new_library_fragment_with_existing(self):
+        with _scoped_library(self.test_ns, "DEF") as my_lib1:
+            # Create a fragment
+            with _scoped_library(self.test_ns, "FRAGMENT") as my_lib2:
+                my_lib2.define("sum4(Tensor self) -> Tensor")
+
+                @torch.library.impl(my_lib2, "sum4", "CPU")
+                def my_sum4(*args, **kwargs):
+                    return args[0]
+
+                x = torch.tensor([1, 2])
+                self.assertEqual(getattr(torch.ops, self.test_ns).sum4(x), x)
+
+                # Create another fragment
+                with _scoped_library(self.test_ns, "FRAGMENT") as my_lib3:
+                    my_lib3.define("sum3(Tensor self) -> Tensor")
+
+                    @torch.library.impl(my_lib3, "sum3", "CPU")
+                    def my_sum3(*args, **kwargs):
+                        return args[0]
+
+                    x = torch.tensor([1, 2])
+                    self.assertEqual(getattr(torch.ops, self.test_ns).sum3(x), x)
+
+    @parametrize("alias_analysis", ("", "FROM_SCHEMA", "CONSERVATIVE"))
+    def test_alias_analysis_compilation_unit(self, alias_analysis):
+        with _scoped_library(self.test_ns, "DEF") as library:
+
+            @torch.library.define(
+                library, "_op() -> None", alias_analysis=alias_analysis
+            )
+            def operation():
+                return None
+
+            unit = torch.jit.CompilationUnit(
+                f"def check_alias() -> None:\n    torch.ops.{self.test_ns}._op()\n"
+            )
+            self.assertEqual(
+                f"{self.test_ns}::_op" in str(unit.check_alias.graph),
+                alias_analysis == "CONSERVATIVE",
+            )
+
+    def test_error_for_unsupported_ns_or_kind(self) -> None:
+        with self.assertRaisesRegex(ValueError, "Unsupported kind"):
+            my_lib1 = Library("myns", "BLA")  # noqa: SCOPED_LIBRARY
+
+        for kind in ("DEF", "FRAGMENT"):
+            with self.assertRaisesRegex(ValueError, "reserved namespace"):
+                my_lib1 = Library("prim", kind)  # noqa: SCOPED_LIBRARY
+
+    def test_dispatcher_error_filenames(self) -> None:
+        # Test that dispatcher errors report correct Python filenames and line numbers
+        # when defining duplicate libraries (which triggers the filename tracking)
+        import linecache
+        import re
+
+        # Create first library
+        # NOTE: Using Library directly instead of _scoped_library because this test
+        # specifically verifies filename tracking in error messages, and _scoped_library
+        # would report library.py locations instead of the actual test file locations
+        lib1 = Library(self.test_ns, "DEF")  # FIRST_LIB_MARKER  # noqa: SCOPED_LIBRARY
+        try:
+            lib1.define("duplicate_op(Tensor x) -> Tensor")
+
+            # Try to create another library with same namespace - this should trigger error
+            with self.assertRaises(RuntimeError) as cm:
+                lib2 = Library(  # SECOND_LIB_MARKER  # noqa: SCOPED_LIBRARY
+                    self.test_ns, "DEF"
+                )
+        finally:
+            lib1._destroy()
+
+        error_msg = str(cm.exception)
+
+        # The error should NOT contain /dev/null (the old placeholder)
+        self.assertNotIn("/dev/null", error_msg)
+        # The error should contain the test file name for both registrations
+        self.assertIn("test_python_dispatch.py", error_msg)
+        # Extract line numbers from the error message and verify they point to the right lines
+        line_matches = re.findall(r"test_python_dispatch\.py:(\d+)", error_msg)
+        self.assertEqual(
+            len(line_matches), 2, "Should have exactly 2 line number references"
+        )
+
+        # Get the actual source lines and verify they contain our markers
+        first_line_num, second_line_num = sorted([int(x) for x in line_matches])
+        first_line = linecache.getline(__file__, first_line_num).strip()
+        second_line = linecache.getline(__file__, second_line_num).strip()
+
+        # Verify the lines contain our expected markers
+        self.assertIn("FIRST_LIB_MARKER", first_line)
+        self.assertIn("SECOND_LIB_MARKER", second_line)
+
+    def test_returning_symint(self) -> None:
+        shape_env = ShapeEnv()
+        fake_tensor_mode = FakeTensorMode(shape_env=shape_env)
+
+        ft = fake_tensor_mode.from_tensor(torch.rand(2, 3))
+
+        s0, s1 = ft.shape
+
+        with _scoped_library(self.test_ns, "DEF") as tlib:
+            tlib.define("sqsum(SymInt a, SymInt b) -> SymInt")
+
+            @impl(tlib, "sqsum", "CompositeExplicitAutograd")
+            def sqsum(a: SymInt, b: SymInt):
+                return a * a + b * b
+
+            out = getattr(torch.ops, self.test_ns).sqsum.default(s0, s1)
+            out_val = shape_env.evaluate_expr(out.node.expr)
+        self.assertEqual(out_val, 13)
+
+    def test_register_fallthrough(self):
+        with _scoped_library("aten", "IMPL") as my_lib:
+            my_lib.impl("mm", fallthrough_kernel, "AutocastCPU")
+
+            a = torch.randn(2, 3, device="cpu", dtype=torch.float32)
+            b = torch.randn(3, 2, device="cpu", dtype=torch.float32)
+            with torch.autocast(device_type="cpu", dtype=torch.bfloat16):
+                # dtype for mm should be float32 since we registered a fallthrough
+                self.assertEqual(torch.mm(a, b).dtype, torch.float32)
+                # ops that don't have a fallthrough registered should not be affected
+                self.assertEqual(torch.matmul(a, b).dtype, torch.bfloat16)
+
+        with torch.autocast(device_type="cpu", dtype=torch.bfloat16):
+            # default behavior should have been restored
+            self.assertEqual(torch.mm(a, b).dtype, torch.bfloat16)
+
+
+instantiate_parametrized_tests(TestPythonRegistration)
+
+
+@unittest.skipUnless(TEST_CUDA and not TEST_WITH_ROCM, "CUDA-only tests")
+class TestPythonRegistrationCUDA(TestCase):
+    hw_classification = HardwareClassification.CUDA
 
     def test_override_cuda_with_jiterator(self) -> None:
         def override_where_cuda() -> None:
@@ -495,201 +880,15 @@ class TestPythonRegistration(TestCase):
             # behavior restored after deregistration
             self.assertEqual(x_cuda + y_cuda, x_cpu + y_cpu)
 
-        if torch.cuda.is_available() and not TEST_WITH_ROCM:
-            override_where_cuda()
-            override_gelu_cuda()
-            override_exp_cuda()
-            override_add_cuda()
-
-    def test_extend_library_with_dispatch_key_arg(self):
-        def my_sum(*args, **kwargs):
-            return args[0].clone()
-
-        with _scoped_library("aten", "IMPL", dispatch_key="CPU") as my_lib1:
-            # RuntimeError: Explicitly provided dispatch key (Conjugate) is
-            # inconsistent with the dispatch key of the enclosing TORCH_LIBRARY_IMPL block
-            with self.assertRaisesRegex(
-                RuntimeError, "inconsistent with the dispatch key"
-            ):
-                my_lib1.impl("sum", my_sum, "Conjugate")
-            my_lib1.impl("aten::sum", my_sum)
-            x = torch.tensor([1, 2])
-            self.assertEqual(torch.sum(x), x)
-
-    def test_create_new_library(self) -> None:
-        with _scoped_library(self.test_ns, "DEF") as my_lib1:
-            my_lib1.define("sum(Tensor self) -> Tensor")
-
-            # Example 1
-            @torch.library.impl(my_lib1, "sum", "CPU")
-            def my_sum(*args, **kwargs):
-                return args[0].clone()
-
-            x = torch.tensor([1, 2])
-            op = getattr(torch.ops, self.test_ns).sum
-            self.assertEqual(op(x), x)
-
-            with _scoped_library(self.test_ns, "IMPL") as my_lib2:
-                # Example 2
-                @torch.library.impl(my_lib2, op.default, "ZeroTensor")
-                def my_sum_zt(*args, **kwargs):
-                    if args[0]._is_zerotensor():
-                        return torch._efficientzerotensor(args[0].shape)
-                    else:
-                        return args[0].clone()
-
-                y = torch._efficientzerotensor(3)
-                self.assertTrue(op(y)._is_zerotensor())
-                self.assertEqual(op(x), x)
-
-    def test_create_new_library_fragment_no_existing(self):
-        with _scoped_library(self.test_ns, "FRAGMENT") as my_lib:
-            my_lib.define("sum2(Tensor self) -> Tensor")
-
-            @torch.library.impl(my_lib, "sum2", "CPU")
-            def my_sum(*args, **kwargs):
-                return args[0]
-
-            x = torch.tensor([1, 2])
-            self.assertEqual(getattr(torch.ops, self.test_ns).sum2(x), x)
-
-    def test_create_new_library_fragment_with_existing(self):
-        with _scoped_library(self.test_ns, "DEF") as my_lib1:
-            # Create a fragment
-            with _scoped_library(self.test_ns, "FRAGMENT") as my_lib2:
-                my_lib2.define("sum4(Tensor self) -> Tensor")
-
-                @torch.library.impl(my_lib2, "sum4", "CPU")
-                def my_sum4(*args, **kwargs):
-                    return args[0]
-
-                x = torch.tensor([1, 2])
-                self.assertEqual(getattr(torch.ops, self.test_ns).sum4(x), x)
-
-                # Create another fragment
-                with _scoped_library(self.test_ns, "FRAGMENT") as my_lib3:
-                    my_lib3.define("sum3(Tensor self) -> Tensor")
-
-                    @torch.library.impl(my_lib3, "sum3", "CPU")
-                    def my_sum3(*args, **kwargs):
-                        return args[0]
-
-                    x = torch.tensor([1, 2])
-                    self.assertEqual(getattr(torch.ops, self.test_ns).sum3(x), x)
-
-    @unittest.skipIf(IS_WINDOWS, "Skipped under Windows")
-    def test_alias_analysis(self):
-        def test_helper(alias_analysis=""):
-            my_lib1 = Library(self.test_ns, "DEF")  # noqa: TOR901
-
-            called = [0]
-
-            @torch.library.define(
-                my_lib1, "_op() -> None", alias_analysis=alias_analysis
-            )
-            def _op(*args, **kwargs):
-                called[0] += 1
-
-            @torch.jit.script
-            def _test():
-                torch.ops._test_python_registration._op()
-
-            if "_test_python_registration::_op" not in str(_test.graph):
-                raise AssertionError("expected _test_python_registration::_op in graph")
-
-        with self.assertRaises(AssertionError):
-            test_helper("")  # alias_analysis="FROM_SCHEMA"
-
-        # Run gc to make sure the previous Library is removed.  This is needed in dynamo-wrapped 3.14t
-        gc.collect()
-        test_helper("CONSERVATIVE")
-
-    def test_error_for_unsupported_ns_or_kind(self) -> None:
-        with self.assertRaisesRegex(ValueError, "Unsupported kind"):
-            my_lib1 = Library("myns", "BLA")  # noqa: TOR901
-
-        for kind in ("DEF", "FRAGMENT"):
-            with self.assertRaisesRegex(ValueError, "reserved namespace"):
-                my_lib1 = Library("prim", kind)  # noqa: TOR901
-
-    def test_dispatcher_error_filenames(self) -> None:
-        # Test that dispatcher errors report correct Python filenames and line numbers
-        # when defining duplicate libraries (which triggers the filename tracking)
-        import linecache
-        import re
-
-        # Create first library
-        # NOTE: Using Library directly instead of _scoped_library because this test
-        # specifically verifies filename tracking in error messages, and _scoped_library
-        # would report library.py locations instead of the actual test file locations
-        lib1 = Library(self.test_ns, "DEF")  # FIRST_LIB_MARKER  # noqa: TOR901
-        try:
-            lib1.define("duplicate_op(Tensor x) -> Tensor")
-
-            # Try to create another library with same namespace - this should trigger error
-            with self.assertRaises(RuntimeError) as cm:
-                lib2 = Library(self.test_ns, "DEF")  # SECOND_LIB_MARKER  # noqa: TOR901
-        finally:
-            lib1._destroy()
-
-        error_msg = str(cm.exception)
-
-        # The error should NOT contain /dev/null (the old placeholder)
-        self.assertNotIn("/dev/null", error_msg)
-        # The error should contain the test file name for both registrations
-        self.assertIn("test_python_dispatch.py", error_msg)
-        # Extract line numbers from the error message and verify they point to the right lines
-        line_matches = re.findall(r"test_python_dispatch\.py:(\d+)", error_msg)
-        self.assertEqual(
-            len(line_matches), 2, "Should have exactly 2 line number references"
-        )
-
-        # Get the actual source lines and verify they contain our markers
-        first_line_num, second_line_num = sorted([int(x) for x in line_matches])
-        first_line = linecache.getline(__file__, first_line_num).strip()
-        second_line = linecache.getline(__file__, second_line_num).strip()
-
-        # Verify the lines contain our expected markers
-        self.assertIn("FIRST_LIB_MARKER", first_line)
-        self.assertIn("SECOND_LIB_MARKER", second_line)
-
-    def test_returning_symint(self) -> None:
-        shape_env = ShapeEnv()
-        fake_tensor_mode = FakeTensorMode(shape_env=shape_env)
-
-        ft = fake_tensor_mode.from_tensor(torch.rand(2, 3))
-
-        s0, s1 = ft.shape
-
-        with _scoped_library(self.test_ns, "DEF") as tlib:
-            tlib.define("sqsum(SymInt a, SymInt b) -> SymInt")
-
-            @impl(tlib, "sqsum", "CompositeExplicitAutograd")
-            def sqsum(a: SymInt, b: SymInt):
-                return a * a + b * b
-
-            out = getattr(torch.ops, self.test_ns).sqsum.default(s0, s1)
-            out_val = shape_env.evaluate_expr(out.node.expr)
-        self.assertEqual(out_val, 13)
-
-    def test_register_fallthrough(self):
-        with _scoped_library("aten", "IMPL") as my_lib:
-            my_lib.impl("mm", fallthrough_kernel, "AutocastCPU")
-
-            a = torch.randn(2, 3, device="cpu", dtype=torch.float32)
-            b = torch.randn(3, 2, device="cpu", dtype=torch.float32)
-            with torch.autocast(device_type="cpu", dtype=torch.bfloat16):
-                # dtype for mm should be float32 since we registered a fallthrough
-                self.assertEqual(torch.mm(a, b).dtype, torch.float32)
-                # ops that don't have a fallthrough registered should not be affected
-                self.assertEqual(torch.matmul(a, b).dtype, torch.bfloat16)
-
-        with torch.autocast(device_type="cpu", dtype=torch.bfloat16):
-            # default behavior should have been restored
-            self.assertEqual(torch.mm(a, b).dtype, torch.bfloat16)
+        override_where_cuda()
+        override_gelu_cuda()
+        override_exp_cuda()
+        override_add_cuda()
 
 
 class TestPythonDispatch(TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
     def test_basic(self) -> None:
         with capture_logs() as logs:
             x = LoggingTensor(torch.tensor([3.0]), requires_grad=True)
@@ -1054,6 +1253,49 @@ $6: f32[1] = torch._ops.aten.add_.Tensor($1, $5)""",
 
         self.assertEqual(type(torch.full_like(MyTensor(2), 1.0)), MyTensor)
         self.assertEqual(type(torch.randint_like(MyTensor(2), high=3)), MyTensor)
+
+    def test_traceable_wrapper_subclass_protocol_runtime_check(self) -> None:
+        @torch._dynamo.disable
+        def run_checks() -> None:
+            base = torch.randn(2, 2)
+            static = _StaticUnflattenWrapper(base)
+            classmethod_wrapper = _ClassmethodUnflattenWrapper(base)
+
+            self.assertFalse(is_traceable_wrapper_subclass(base))
+            self.assertTrue(is_traceable_wrapper_subclass(static))
+            self.assertTrue(is_traceable_wrapper_subclass(classmethod_wrapper))
+            self.assertTrue(is_traceable_wrapper_subclass_type(type(static)))
+            self.assertTrue(
+                is_traceable_wrapper_subclass_type(type(classmethod_wrapper))
+            )
+            self.assertFalse(is_traceable_wrapper_subclass_type(torch.Tensor))
+
+            static_attrs, static_meta = static.__tensor_flatten__()
+            static_rebuilt = type(static).__tensor_unflatten__(
+                {attr: getattr(static, attr) for attr in static_attrs},
+                static_meta,
+                static.size(),
+                static.stride(),
+            )
+            self.assertIs(type(static_rebuilt), _StaticUnflattenWrapper)
+            self.assertEqual(static_rebuilt.elem, static.elem)
+
+            classmethod_attrs, classmethod_meta = (
+                classmethod_wrapper.__tensor_flatten__()
+            )
+            classmethod_rebuilt = type(classmethod_wrapper).__tensor_unflatten__(
+                {
+                    attr: getattr(classmethod_wrapper, attr)
+                    for attr in classmethod_attrs
+                },
+                classmethod_meta,
+                classmethod_wrapper.size(),
+                classmethod_wrapper.stride(),
+            )
+            self.assertIs(type(classmethod_rebuilt), _ClassmethodUnflattenWrapper)
+            self.assertEqual(classmethod_rebuilt.elem, classmethod_wrapper.elem)
+
+        run_checks()
 
     def test_make_fx_with_subclass(self) -> None:
         def f(x, y):
@@ -1683,7 +1925,23 @@ $0: f32[] = torch._ops.aten.empty.memory_format([], device=device(type='cpu'), p
         self.assertFalse(all_same_mode([x, None]))
         self.assertFalse(all_same_mode([x, y]))
 
-    def test_mode_detection(self):
+    @parametrize(
+        "mode_type,dispatch",
+        [
+            ("infra", "direct"),
+            ("fake", "direct"),
+            ("fake", "python_cia"),
+            ("fake", "native_cia"),
+        ],
+    )
+    @parametrize("active", [False, True])
+    @parametrize("raises", [False, True])
+    def test_mode_detection(self, mode_type, dispatch, active, raises):
+        from torch.utils._python_dispatch import _cpp_fake_mode_tls
+
+        if dispatch != "direct" and TEST_WITH_TORCHDYNAMO:
+            self.skipTest("tests dispatch callbacks without Dynamo")
+
         class InfraMode(TorchDispatchMode):
             @classmethod
             def is_infra_mode(cls):
@@ -1692,13 +1950,37 @@ $0: f32[] = torch._ops.aten.empty.memory_format([], device=device(type='cpu'), p
         class NonInfraMode(TorchDispatchMode):
             pass
 
-        with InfraMode():
+        mode_cls = {
+            "infra": InfraMode,
+            "fake": FakeTensorMode,
+        }[mode_type]
+        mode = mode_cls()
+        seen = []
+
+        def state():
+            return (
+                torch._C._get_dispatch_mode(torch._C._TorchDispatchModeKey.FAKE),
+                torch._C._dispatch_tls_is_dispatch_key_included(DispatchKey.Fake),
+                list(_cpp_fake_mode_tls.stack),
+                torch._C._only_lift_cpu_tensors(),
+                is_in_torch_dispatch_mode(),
+            )
+
+        def check_mode(t=None):
+            seen.append(True)
+            if t is not None:
+                self.assertIs(torch._guards.active_fake_mode(), mode)
+                self.assertFalse(t.is_meta)
+                self.assertTrue(torch._C._only_lift_cpu_tensors())
             self.assertTrue(is_in_torch_dispatch_mode())
             self.assertFalse(is_in_torch_dispatch_mode(include_infra_modes=False))
+            with mode:
+                self.assertTrue(is_in_torch_dispatch_mode())
+            self.assertTrue(is_in_torch_dispatch_mode())
             with NonInfraMode():
                 self.assertTrue(is_in_torch_dispatch_mode())
                 self.assertTrue(is_in_torch_dispatch_mode(include_infra_modes=False))
-                with InfraMode():
+                with mode_cls():
                     self.assertTrue(is_in_torch_dispatch_mode())
                     self.assertTrue(
                         is_in_torch_dispatch_mode(include_infra_modes=False)
@@ -1708,9 +1990,88 @@ $0: f32[] = torch._ops.aten.empty.memory_format([], device=device(type='cpu'), p
                 self.assertTrue(is_in_torch_dispatch_mode(include_infra_modes=False))
             self.assertTrue(is_in_torch_dispatch_mode())
             self.assertFalse(is_in_torch_dispatch_mode(include_infra_modes=False))
+            with _disable_current_modes():
+                self.assertTrue(is_in_torch_dispatch_mode())
+                self.assertFalse(is_in_torch_dispatch_mode(include_infra_modes=False))
+            with self.assertRaisesRegex(ValueError, "nested mode"):
+                with mode_cls() as inner:
+                    if t is not None:
+                        self.assertIs(torch._guards.active_fake_mode(), inner)
+                    raise ValueError("nested mode")
+            self.assertTrue(is_in_torch_dispatch_mode())
+            if t is not None:
+                self.assertIs(torch._guards.active_fake_mode(), mode)
+            if raises:
+                raise ValueError("outer mode")
+            if t is not None:
+                return t.sin()
 
+        before = state()
+        with (
+            patch.object(type(mode), "avoid_device_init", True)
+            if mode_type != "infra"
+            else contextlib.nullcontext(),
+            _scoped_library("_test_mode_detection", "DEF") as lib,
+            torch.inference_mode(),
+        ):
+            call, args = check_mode, ()
+            if dispatch != "direct":
+                args = (mode.from_tensor(torch.randn(2, 3)),)
+                lib.define("probe(Tensor x) -> Tensor")
+                call = torch.ops._test_mode_detection.probe.default
+                if dispatch == "python_cia":
+                    call.py_impl(DispatchKey.CompositeImplicitAutograd)(check_mode)
+                else:
+                    lib.impl("probe", check_mode, "CompositeImplicitAutograd")
+            with mode if active or dispatch == "direct" else contextlib.nullcontext():
+                installed = state()
+                if raises:
+                    with self.assertRaisesRegex(ValueError, "outer mode"):
+                        call(*args)
+                else:
+                    result = call(*args)
+                    if dispatch != "direct":
+                        self.assertIs(maybe_get_fake_mode(result), mode)
+                self.assertEqual(state(), installed)
+
+        self.assertEqual(seen, [True])
+        self.assertEqual(state(), before)
         self.assertFalse(is_in_torch_dispatch_mode())
         self.assertFalse(is_in_torch_dispatch_mode(include_infra_modes=False))
+
+    def test_mode_detection_without_enter(self):
+        mode = FakeTensorMode()
+        fake_key = torch._C._TorchDispatchModeKey.FAKE
+        self.assertFalse(is_in_torch_dispatch_mode())
+        torch._C._set_dispatch_mode(mode)
+        try:
+            self.assertIs(torch._C._get_dispatch_mode(fake_key), mode)
+            self.assertFalse(is_in_torch_dispatch_mode())
+            # Reentering an installed fake mode does not install it again.
+            with mode:
+                self.assertFalse(is_in_torch_dispatch_mode())
+            with unset_fake_temporarily():
+                self.assertFalse(is_in_torch_dispatch_mode())
+            with _disable_current_modes():
+                self.assertFalse(is_in_torch_dispatch_mode())
+            self.assertIs(torch._C._get_dispatch_mode(fake_key), mode)
+        finally:
+            torch._C._unset_dispatch_mode(fake_key)
+        self.assertFalse(is_in_torch_dispatch_mode())
+
+    @skipIfTorchDynamo("uses torch.compile")
+    def test_mode_detection_compiles(self):
+        @torch.compile(backend="eager", fullgraph=True)
+        def f():
+            return is_in_torch_dispatch_mode()
+
+        self.assertFalse(f())
+        with FakeTensorMode():
+            self.assertTrue(f())
+            with torch._dynamo.config.patch(error_on_recompile=True):
+                self.assertTrue(f())
+        with torch._dynamo.config.patch(error_on_recompile=True):
+            self.assertFalse(f())
 
     def test_tolist_numpy_with_torch_dispatch_mode(self) -> None:
         x = LoggingTensor(torch.tensor([2.0, 3.0]))
@@ -1786,6 +2147,24 @@ $0: f32[] = torch._ops.aten.empty.memory_format([], device=device(type='cpu'), p
                 self.assertEqual(s.stream_id, 1)
                 self.assertEqual(s.device_index, 2)
                 self.assertEqual(s.device_type, 3)
+
+    def test_mode_returning_wrong_number_of_values(self) -> None:
+        def returning(n):
+            class Mode(TorchDispatchMode):
+                def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+                    return tuple(torch.ones(2) for _ in range(n))
+
+            return Mode()
+
+        # Built outside the mode: otherwise the mode also intercepts this
+        # single-return op and fails before max.dim is ever reached.
+        t = torch.ones(2)
+        for n in (3, 1):
+            with self.assertRaisesRegex(
+                RuntimeError, f"to return 2 values but it returned {n} instead"
+            ):
+                with returning(n):
+                    torch.ops.aten.max.dim(t, 0)
 
     def test_none_wrapping(self):
         # A Tensor subclass that returns None when doing add
@@ -2558,7 +2937,12 @@ def forward(self, x_1):
         self.assertTrue((a == uarg).all().item())
 
 
+instantiate_parametrized_tests(TestPythonDispatch)
+
+
 class TestPythonDispatcher(TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
     def test_basic(self):
         x = torch.randn(2, requires_grad=True)
         r = torch._C._EnablePythonDispatcher()
@@ -2573,7 +2957,9 @@ class TestPythonDispatcher(TestCase):
         self.assertEqual(expected_shape, python_disp_shape)
 
 
-class TestWrapperSubclassAliasing(TestCase):
+class TestWrapperSubclassAliasingDevice(TestCase):
+    hw_classification = HardwareClassification.ACCELERATOR
+
     def _test_wrapper_subclass_aliasing(self, op, args, kwargs):
         def to_subclass(t: torch.Tensor):
             return TwoTensor(t, t.clone())
@@ -2663,7 +3049,10 @@ class TestWrapperSubclassAliasing(TestCase):
         self._test_wrapper_subclass_aliasing(op, args, kwargs)
 
     def test_wrapper_subclass_aliasing_conv2d(self, device):
-        args = (torch.randn(4, 4, 4, 4), torch.randn(4, 4, 4, 4))
+        args = (
+            torch.randn(4, 4, 4, 4, device=device),
+            torch.randn(4, 4, 4, 4, device=device),
+        )
         kwargs = {}
         # conv2d has a default arg 'int[2] strides=0',
         # which torchscript expands into 'int[2] strides=[0, 0]'
@@ -2676,12 +3065,12 @@ class TestWrapperSubclassAliasing(TestCase):
 
     def test_wrapper_subclass_aliasing_out_op(self, device):
         # Make sure that _return_and_correct_aliasing can handle kwargs w mutable tensors
-        args = (torch.ones(4), torch.ones(4))
-        kwargs = {"out": torch.empty(4)}
+        args = (torch.ones(4, device=device), torch.ones(4, device=device))
+        kwargs = {"out": torch.empty(4, device=device)}
         self._test_wrapper_subclass_aliasing(torch.ops.aten.add.out, args, kwargs)
 
     def test_wrapper_subclass_aliasing_fft_fft2(self, device):
-        args = (torch.randn(4, 4),)
+        args = (torch.randn(4, 4, device=device),)
         kwargs = {}
         # fft_fft2 has a default arg 'int[1] dim=[-2,-1]',
         # Make sure that _return_and_correct_aliasing can handle this case
@@ -2690,7 +3079,10 @@ class TestWrapperSubclassAliasing(TestCase):
             self._test_wrapper_subclass_aliasing(torch.ops.aten.fft_fft2, args, kwargs)
 
 
-instantiate_device_type_tests(TestWrapperSubclassAliasing, globals())
+instantiate_device_type_tests(
+    TestWrapperSubclassAliasingDevice, globals(), allow_xpu=True
+)
+
 
 if __name__ == "__main__":
     run_tests()

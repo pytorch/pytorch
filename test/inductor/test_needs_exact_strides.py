@@ -8,20 +8,46 @@ from torch._inductor.pattern_matcher import (
     register_graph_pattern,
 )
 from torch._inductor.test_case import run_tests, TestCase as InductorTestCase
-from torch.testing._internal.common_utils import (
-    instantiate_parametrized_tests,
-    IS_LINUX,
-    parametrize,
+from torch.testing._internal.common_device_type import (
+    instantiate_device_type_tests,
+    skipIf,
 )
-from torch.testing._internal.inductor_utils import HAS_CUDA_AND_TRITON
+from torch.testing._internal.common_utils import HardwareClassification, parametrize
+from torch.utils._triton import has_triton
+
+
+if has_triton():
+    import triton
+    import triton.language as tl
+
+    @triton.jit
+    def _fill_kernel(
+        buf_ptr,
+        num_tokens,
+        stride_t,
+        stride_i,
+        INNER: tl.constexpr,
+    ):
+        pid = tl.program_id(0)
+        if pid >= num_tokens:
+            return
+        for i in range(INNER):
+            tl.store(buf_ptr + pid * stride_t + i * stride_i, 1.0)
 
 
 class TestNeedsExactStrides(InductorTestCase):
+    hw_classification = HardwareClassification.ACCELERATOR
+
+    @skipIf(
+        not has_triton(),
+        "requires triton for cuda and xpu",
+        device_type=("cuda", "xpu"),
+    )
     @parametrize("dtype", [torch.float, torch.float8_e8m0fnu])
-    def test_custom_op(self, dtype):
-        device = "cuda"  # float8_e8m0fnu errors on "cpu"
-        x = torch.ones(4, 4, 2, 2, device=device, dtype=torch.float8_e8m0fnu)
-        other = torch.ones(4, 4, 2, 2, device=device, dtype=torch.float8_e8m0fnu)
+    def test_custom_op(self, device, dtype):
+        # float8_e8m0fnu errors on "cpu"
+        x = torch.ones(4, 4, 2, 2, device=device, dtype=dtype)
+        other = torch.ones(4, 4, 2, 2, device=device, dtype=dtype)
 
         class _CustomPass(PatternMatcherPass):
             def __init__(self) -> None:
@@ -71,8 +97,10 @@ class TestNeedsExactStrides(InductorTestCase):
             )
 
             def impl(x, y):
-                assert x.transpose(2, 3).is_contiguous()
-                assert y.is_contiguous()
+                if not x.transpose(2, 3).is_contiguous():
+                    raise AssertionError
+                if not y.is_contiguous():
+                    raise AssertionError
                 return x.float() + y.float()
 
             def meta(x, y):
@@ -92,11 +120,52 @@ class TestNeedsExactStrides(InductorTestCase):
                     f_compile(x, other)
                 except TestPassed:
                     pass
-                assert called
+                if not called:
+                    raise AssertionError
+
+    @skipIf(
+        not has_triton(),
+        "requires triton for cuda and xpu",
+        device_type=("cuda", "xpu"),
+    )
+    @parametrize("n", [64, 128, 256])
+    def test_dynamic_size_one_leading_dim_view_triton_kernel_wrapper_functional(
+        self, device, n
+    ):
+        inner = 8
+
+        def fn(x):
+            num_tokens = x.shape[0]
+            aligned_num_tokens = ((num_tokens + 3) // 4) * 4
+            buf = torch.empty(
+                inner * aligned_num_tokens,
+                dtype=torch.float32,
+                device=x.device,
+            ).as_strided(
+                (1, num_tokens, inner),
+                (inner * aligned_num_tokens, 1, aligned_num_tokens),
+            )
+
+            _fill_kernel[(num_tokens,)](
+                buf,
+                num_tokens,
+                stride_t=buf.stride(1),
+                stride_i=buf.stride(2),
+                INNER=inner,
+            )
+
+            return buf
+
+        compiled = torch.compile(fn, backend="inductor", fullgraph=True, dynamic=True)
+        x = torch.randn(n, inner, device=device)
+        self.assertEqual(compiled(x.clone()), fn(x.clone()))
 
 
-instantiate_parametrized_tests(TestNeedsExactStrides)
+instantiate_device_type_tests(
+    TestNeedsExactStrides, globals(), except_for="cpu", allow_xpu=True
+)
+
 
 if __name__ == "__main__":
-    if IS_LINUX and HAS_CUDA_AND_TRITON:
+    if has_triton():
         run_tests(needs="filelock")

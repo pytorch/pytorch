@@ -33,6 +33,11 @@ struct GraphTask : std::enable_shared_from_this<GraphTask> {
   // Records the nodes that are in the graph
   std::unordered_set<Node*> nodes_in_graph_;
   c10::SmallVector<Node*, 4> graph_roots_;
+
+  // Set by backward(..., disallow_implicit_grad_accumulation=True), and
+  // inherited by backward calls made while this one runs. A gradient arriving
+  // at a node input that already holds one raises instead of being summed.
+  bool disallow_implicit_grad_accumulation_ = false;
   // Note [Exec info]
   // Exec info is created for each GraphTask, which allows filtering paths on
   // the graph that are not needed. It has a bit complicated semantics. If it's
@@ -115,7 +120,7 @@ struct GraphTask : std::enable_shared_from_this<GraphTask> {
   };
   // exec_info_ is safe to read without synchronization
   std::unordered_map<Node*, ExecInfo> exec_info_;
-  // Captures variables are grads captured that we return to the user. After
+  // Captured variables are grads captured that we return to the user. After
   // execution of the GraphTask is completed, the captured_vars_ are moved
   // out of the GraphTask and are no longer valid.
   std::vector<Variable> captured_vars_;
@@ -158,13 +163,15 @@ struct GraphTask : std::enable_shared_from_this<GraphTask> {
 
   // Set an appropriate exception on this graph_task which was encountered while
   // running the provided function.
-  void set_exception(std::exception_ptr eptr, const std::shared_ptr<Node>& fn);
+  void set_exception(
+      std::exception_ptr eptr,
+      const c10::intrusive_ptr<Node>& fn);
 
   // Set an appropriate exception on this graph_task which was encountered while
   // running the provided function. But doesn't signal completion on
   // 'future_result_' right away. The user needs to explicitly mark
   // 'future_result_' completed with an appropriate exception.
-  void set_exception_without_signal(const std::shared_ptr<Node>& fn);
+  void set_exception_without_signal(const c10::intrusive_ptr<Node>& fn);
 
   // Whether or not to stop execution for this GraphTask when an error is
   // encountered. When set to true, this would cause Engine::execute() to throw
@@ -175,7 +182,7 @@ struct GraphTask : std::enable_shared_from_this<GraphTask> {
   // invoked. So any given graph task maintains its own cpu_ready_queue_ where
   // you should send work for it to be done. We memoize the cpu_ready_queue_ per
   // GraphTask so that we know which ready queue we should push to if we are on
-  // device thread (i.e. GPU) and but next NodeTask should be run on CPU.
+  // device thread (i.e. GPU) but next NodeTask should be run on CPU.
   std::shared_ptr<ReadyQueue> cpu_ready_queue_;
 
   // Future representing the completion of the graph task. Notified when all
@@ -184,7 +191,7 @@ struct GraphTask : std::enable_shared_from_this<GraphTask> {
 
   // Final callbacks installed during execution of this GraphTask
   std::vector<std::function<void()>> final_callbacks_;
-  // To protect reads and writes to final_callbacks_. Intentionally no reusing
+  // To protect reads and writes to final_callbacks_. Intentionally not reusing
   // mutex_ as the two are protecting different data structures.
   std::mutex final_callbacks_lock_;
 
@@ -224,6 +231,7 @@ get_current_graph_task_nodes_in_graph();
 TORCH_API bool get_current_graph_task_keep_graph();
 TORCH_API std::vector<Node*> get_current_graph_task_execution_order();
 TORCH_API int get_current_graph_task_id();
+TORCH_API variable_list get_current_input_grad_buffers(Node* node);
 void add_node_to_current_graph_task_exec_info(Node* fn);
 
 } // namespace torch::autograd

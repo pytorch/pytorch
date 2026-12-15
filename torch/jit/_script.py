@@ -16,8 +16,8 @@ import pickle
 import sys
 import warnings
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from typing import Any, TypeVar, Union
-from typing_extensions import deprecated, Self
+from typing import Any, Self, TypeVar
+from typing_extensions import deprecated
 
 import torch
 import torch._jit_internal as _jit_internal
@@ -254,7 +254,7 @@ class OrderedModuleDict(OrderedDictWrapper):
 
     def __setitem__(self, k, v):
         # Cases where sub-module can be re-assigned after ScriptModule construction
-        # 1. If the attr is an module interface type, it's guaranteed that the module is
+        # 1. If the attr is a module interface type, it's guaranteed that the module is
         #    not inlined in the graph, so it's safe to swap a new ScriptModule in.
         # 2. if the new value if a ScriptModule with the same JIT type, IR won't change
         #    and it's legit to swap a new module in.
@@ -284,7 +284,7 @@ class OrderedModuleDict(OrderedDictWrapper):
 #     parameters are initialized _before_ the script compiler resolve references to
 #     `self.param` or `self.module`.
 class ScriptMeta(type):
-    def __init__(cls, name, bases, attrs):  # noqa: B902
+    def __init__(cls, name, bases, attrs):
         # Aggregate all the ScriptMethods and constants from superclasses
         cls._methods: dict[str, Any] = {}
         cls._constants_set = set(getattr(cls, "__constants__", ()))
@@ -359,12 +359,14 @@ def script_method(fn):
         warnings.warn(
             "`torch.jit.script_method` is not supported in Python 3.14+ and may break. "
             "Please switch to `torch.compile` or `torch.export`.",
-            DeprecationWarning,
+            FutureWarning,
+            stacklevel=2,
         )
     else:
         warnings.warn(
             "`torch.jit.script_method` is deprecated. Please switch to `torch.compile` or `torch.export`.",
-            DeprecationWarning,
+            FutureWarning,
+            stacklevel=2,
         )
     if not _enabled:
         return fn
@@ -460,7 +462,7 @@ if _enabled:
             _c [torch._C.ScriptObject]: The C++ object to which attribute lookups and method
                 calls are forwarded.
             _props [Dict[str, property]]: A dictionary of properties fetched from self._c and
-                exposed on this wrppaer.
+                exposed on this wrapper.
         """
 
         def __init__(self, cpp_class):
@@ -568,9 +570,9 @@ if _enabled:
                     # class in question, and not on a superclass (which would
                     # be wrong wrong wrong!).
                     # See also https://github.com/pytorch/pytorch/issues/39463
-                    if "__annotations__" not in self.__class__.__dict__:
-                        self.__class__.__annotations__ = {}
-                    self.__annotations__[attr] = value.type
+                    # Off the class: one without its own annotations gets a
+                    # fresh dict, not the superclass's, and writes persist.
+                    self.__class__.__annotations__[attr] = value.type
                     value = value.value
                 return super().__setattr__(attr, value)
 
@@ -791,7 +793,7 @@ if _enabled:
             warnings.warn(
                 "Lite Interpreter is deprecated. Please consider switching to ExecuTorch. \
                 https://docs.pytorch.org/executorch/stable/getting-started.html",
-                DeprecationWarning,
+                FutureWarning,
                 stacklevel=2,
             )
             return self._c._save_for_mobile(*args, **kwargs)
@@ -804,7 +806,7 @@ if _enabled:
             warnings.warn(
                 "Lite Interpreter is deprecated. Please consider switching to ExecuTorch. \
                 https://docs.pytorch.org/executorch/stable/getting-started.html",
-                DeprecationWarning,
+                FutureWarning,
                 stacklevel=2,
             )
             return self._c._save_to_buffer_for_mobile(*args, **kwargs)
@@ -1077,7 +1079,10 @@ def call_prepare_scriptable_func_impl(obj, memo):
     for name, sub_module in obj.__dict__.items():
         if name == "_modules":
             for k, v in sub_module.items():
-                sub_module[k] = call_prepare_scriptable_func_impl(v, memo)
+                # Mirror the elif below: skip already-scripted children (re-assigning
+                # a jit-ignored grandchild back into a ScriptModule would raise).
+                if isinstance(v, torch.nn.Module) and not isinstance(v, ScriptModule):
+                    sub_module[k] = call_prepare_scriptable_func_impl(v, memo)
             new_obj_dict[name] = sub_module
         elif isinstance(sub_module, torch.nn.Module) and not isinstance(
             sub_module, ScriptModule
@@ -1136,7 +1141,7 @@ def _script_impl(
     optimize=None,
     _frames_up=0,
     _rcb=None,
-    example_inputs: Union[list[tuple], dict[Callable, list[tuple]], None] = None,
+    example_inputs: list[tuple] | dict[Callable, list[tuple]] | None = None,
 ):
     global type_trace_db
 
@@ -1275,7 +1280,7 @@ def script(
     optimize: None = None,
     _frames_up: int = 0,
     _rcb: Callable[[str], Any] | None = None,
-    example_inputs: Union[list[tuple], dict[Callable, list[tuple]], None] = None,
+    example_inputs: list[tuple] | dict[Callable, list[tuple]] | None = None,
 ) -> Any:
     r"""Script the function.
 
@@ -1311,61 +1316,7 @@ def script(
         The ``@torch.jit.script`` decorator will construct a :class:`ScriptFunction`
         by compiling the body of the function.
 
-        Example (scripting a function):
-
-        .. testcode::
-
-            import torch
-
-            @torch.jit.script
-            def foo(x, y):
-                if x.max() > y.max():
-                    r = x
-                else:
-                    r = y
-                return r
-
-            print(type(foo))  # torch.jit.ScriptFunction
-
-            # See the compiled graph as Python code
-            print(foo.code)
-
-            # Call the function using the TorchScript interpreter
-            foo(torch.ones(2, 2), torch.ones(2, 2))
-
-        .. testoutput::
-            :hide:
-
-            ...
-
     ****Scripting a function using example_inputs**
-        Example inputs can be used to annotate a function arguments.
-
-        Example (annotating a function before scripting):
-
-        .. testcode::
-
-            import torch
-
-            def test_sum(a, b):
-                return a + b
-
-            # Annotate the arguments to be int
-            scripted_fn = torch.jit.script(test_sum, example_inputs=[(3, 4)])
-
-            print(type(scripted_fn))  # torch.jit.ScriptFunction
-
-            # See the compiled graph as Python code
-            print(scripted_fn.code)
-
-            # Call the function using the TorchScript interpreter
-            scripted_fn(20, 100)
-
-        .. testoutput::
-            :hide:
-
-            ...
-
     **Scripting an nn.Module**
         Scripting an ``nn.Module`` by default will compile the ``forward`` method and recursively
         compile any methods, submodules, and functions called by ``forward``. If a ``nn.Module`` only uses
@@ -1373,121 +1324,19 @@ def script(
         will construct :class:`ScriptModule` that has copies of the attributes, parameters, and methods of
         the original module.
 
-        Example (scripting a simple module with a Parameter):
-
-        .. testcode::
-
-            import torch
-
-            class MyModule(torch.nn.Module):
-                def __init__(self, N, M):
-                    super().__init__()
-                    # This parameter will be copied to the new ScriptModule
-                    self.weight = torch.nn.Parameter(torch.rand(N, M))
-
-                    # When this submodule is used, it will be compiled
-                    self.linear = torch.nn.Linear(N, M)
-
-                def forward(self, input):
-                    output = self.weight.mv(input)
-
-                    # This calls the `forward` method of the `nn.Linear` module, which will
-                    # cause the `self.linear` submodule to be compiled to a `ScriptModule` here
-                    output = self.linear(output)
-                    return output
-
-            scripted_module = torch.jit.script(MyModule(2, 3))
-
-        Example (scripting a module with traced submodules):
-
-        .. testcode::
-
-            import torch
-            import torch.nn as nn
-            import torch.nn.functional as F
-
-            class MyModule(nn.Module):
-                def __init__(self) -> None:
-                    super().__init__()
-                    # torch.jit.trace produces a ScriptModule's conv1 and conv2
-                    self.conv1 = torch.jit.trace(nn.Conv2d(1, 20, 5), torch.rand(1, 1, 16, 16))
-                    self.conv2 = torch.jit.trace(nn.Conv2d(20, 20, 5), torch.rand(1, 20, 16, 16))
-
-                def forward(self, input):
-                    input = F.relu(self.conv1(input))
-                    input = F.relu(self.conv2(input))
-                    return input
-
-            scripted_module = torch.jit.script(MyModule())
-
-        To compile a method other than ``forward`` (and recursively compile anything it calls), add
-        the :func:`@torch.jit.export <torch.jit.export>` decorator to the method. To opt out of compilation
-        use :func:`@torch.jit.ignore <torch.jit.ignore>` or :func:`@torch.jit.unused <torch.jit.unused>`.
-
-        Example (an exported and ignored method in a module)::
-
-            import torch
-            import torch.nn as nn
-
-
-            class MyModule(nn.Module):
-                def __init__(self) -> None:
-                    super().__init__()
-
-                @torch.jit.export
-                def some_entry_point(self, input):
-                    return input + 10
-
-                @torch.jit.ignore
-                def python_only_fn(self, input):
-                    # This function won't be compiled, so any
-                    # Python APIs can be used
-                    import pdb
-
-                    pdb.set_trace()
-
-                def forward(self, input):
-                    if self.training:
-                        self.python_only_fn(input)
-                    return input * 99
-
-
-            scripted_module = torch.jit.script(MyModule())
-            print(scripted_module.some_entry_point(torch.randn(2, 2)))
-            print(scripted_module(torch.randn(2, 2)))
-
-        Example ( Annotating forward of nn.Module using example_inputs)::
-
-            import torch
-            import torch.nn as nn
-            from typing import NamedTuple
-
-            class MyModule(NamedTuple):
-            result: List[int]
-
-            class TestNNModule(torch.nn.Module):
-                def forward(self, a) -> MyModule:
-                    result = MyModule(result=a)
-                    return result
-
-            pdt_model = TestNNModule()
-
-            # Runs the pdt_model in eager model with the inputs provided and annotates the arguments of forward
-            scripted_model = torch.jit.script(pdt_model, example_inputs={pdt_model: [([10, 20, ], ), ], })
-
-            # Run the scripted_model with actual inputs
-            print(scripted_model([20]))
     """
     if sys.version_info >= (3, 14):
         warnings.warn(
             "`torch.jit.script` is not supported in Python 3.14+ and may break. "
             "Please switch to `torch.compile` or `torch.export`.",
-            DeprecationWarning,
+            FutureWarning,
+            stacklevel=2,
         )
     else:
         warnings.warn(
             "`torch.jit.script` is deprecated. Please switch to `torch.compile` or `torch.export`.",
-            DeprecationWarning,
+            FutureWarning,
+            stacklevel=2,
         )
     if not _enabled:
         return obj
@@ -1601,45 +1450,11 @@ def interface(obj: _T) -> _T:
     It is sometimes used to implement "Callables" - functions or modules that implement
     an interface but whose implementations differ and which can be swapped out.
 
-    Example:
-    .. testcode::
-
-        import torch
-        from typing import List
-
-        @torch.jit.interface
-        class InterfaceType:
-            def run(self, x: torch.Tensor) -> torch.Tensor:
-                pass
-
-        # implements InterfaceType
-        @torch.jit.script
-        class Impl1:
-            def run(self, x: torch.Tensor) -> torch.Tensor:
-                return x.relu()
-
-        class Impl2(torch.nn.Module):
-            def __init__(self) -> None:
-                super().__init__()
-                self.val = torch.rand(())
-
-            @torch.jit.export
-            def run(self, x: torch.Tensor) -> torch.Tensor:
-                return x + self.val
-
-        def user_fn(impls: List[InterfaceType], idx: int, val: torch.Tensor) -> torch.Tensor:
-            return impls[idx].run(val)
-
-        user_fn_jit = torch.jit.script(user_fn)
-
-        impls = [Impl1(), torch.jit.script(Impl2())]
-        val = torch.rand(4, 4)
-        user_fn_jit(impls, 0, val)
-        user_fn_jit(impls, 1, val)
     """
     warnings.warn(
         "`torch.jit.interface` is deprecated. Please use `torch.compile` instead.",
-        DeprecationWarning,
+        FutureWarning,
+        stacklevel=2,
     )
     if not inspect.isclass(obj):
         raise RuntimeError("interface must be applied to a class")

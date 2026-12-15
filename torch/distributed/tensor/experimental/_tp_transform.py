@@ -5,7 +5,7 @@ from collections.abc import Sequence
 from typing import Any, cast
 
 import torch
-from torch._subclasses.fake_tensor import FakeTensor
+from torch._subclasses.fake_tensor import is_fake_tensor
 from torch.distributed.tensor import DeviceMesh, distribute_tensor, DTensor
 from torch.distributed.tensor._dtensor_spec import DTensorSpec, TensorMeta
 from torch.distributed.tensor._op_schema import (
@@ -60,7 +60,8 @@ def tensor_parallel_transformation(
             exported_program.graph_signature,
             parallel_strategies,
         )(gm)
-        assert res is not None
+        if res is None:
+            raise AssertionError
         gm = res.graph_module
 
     return exported_program._update(gm, sig, state_dict=state_dict)
@@ -116,7 +117,8 @@ def _generate_parameter_and_buffer_placements(
     for linear_fqn, parallel_style in parallel_strategies.items():
         weight_fqn = f"{linear_fqn}.weight"
         bias_fqn = f"{linear_fqn}.bias"
-        assert weight_fqn in params_and_buffers
+        if weight_fqn not in params_and_buffers:
+            raise AssertionError
         parameter_placements[weight_fqn] = (
             Shard(0) if parallel_style == ColwiseParallel else Shard(1)
         )
@@ -205,9 +207,11 @@ def _mark_sharding(
         elif node.op == "call_function":
             if node.target is operator.getitem:
                 input_nodes = node.all_input_nodes
-                assert len(input_nodes) == 1, (
-                    f"non-compute op only support one input now, found node: {node} with length of inputs: {len(node.args)}"
-                )
+                if len(input_nodes) != 1:
+                    raise AssertionError(
+                        f"non-compute op only support one input now, found node: {node} "
+                        f"with length of inputs: {len(node.args)}"
+                    )
                 arg_strategy = placement_strategies[input_nodes[0]]
                 placement_strategies[node] = _create_placement_strategy(
                     node,
@@ -216,6 +220,7 @@ def _mark_sharding(
                     input_specs=_get_input_node_specs(node, placement_strategies),
                 )
                 node.meta["sharding"] = placement_strategies[node]
+                node.meta["sharding_input_nodes"] = list(node.all_input_nodes)
             else:
                 op_schema = _get_op_schema(node, placement_strategies)
 
@@ -237,16 +242,35 @@ def _mark_sharding(
                     output_sharding = DTensor._op_dispatcher.sharding_propagator.propagate_op_sharding(  # type: ignore[assignment]
                         op_schema,
                     )
+                redistribute_schema = cast(
+                    OutputSharding, output_sharding
+                ).redistribute_schema
+                if redistribute_schema is not None:
+                    input_specs = redistribute_schema.args_spec
+                    # args_spec has one spec per tensor arg occurrence, in
+                    # order (flattening list args when the op needs pytree),
+                    # so a node passed twice (e.g. cat([a, a])) has two
+                    # entries.
+                    input_nodes = [
+                        a for a in pytree.tree_leaves(node.args) if isinstance(a, Node)
+                    ]
+                    if len(input_nodes) != len(input_specs):
+                        input_nodes = [a for a in node.args if isinstance(a, Node)]
+                    if len(input_nodes) != len(input_specs):
+                        raise AssertionError(
+                            f"{node}: {len(input_specs)} input specs for "
+                            f"{len(input_nodes)} tensor args"
+                        )
+                else:
+                    input_specs = _get_input_node_specs(node, placement_strategies)
+                    input_nodes = list(node.all_input_nodes)
                 placement_strategies[node] = OpSpec(
                     # pyrefly: ignore [bad-argument-type]
                     output_specs=_get_output_spec_from_output_sharding(output_sharding),
-                    # pyrefly: ignore [missing-attribute]
-                    input_specs=output_sharding.redistribute_schema.args_spec
-                    # pyrefly: ignore [missing-attribute]
-                    if output_sharding.redistribute_schema is not None
-                    else _get_input_node_specs(node, placement_strategies),
+                    input_specs=input_specs,
                 )
                 node.meta["sharding"] = placement_strategies[node]
+                node.meta["sharding_input_nodes"] = input_nodes
         elif node.op == "output":
             node.meta["sharding"] = None
         else:
@@ -264,8 +288,10 @@ def _get_output_spec_from_output_sharding(
         return output_sharding.output_spec
     else:
         # For ops that return multiple outputs, the outputs should have the same output spec
-        assert isinstance(output_sharding.output_spec, Sequence)
-        assert output_sharding.output_spec[0] is not None
+        if not isinstance(output_sharding.output_spec, Sequence):
+            raise AssertionError
+        if output_sharding.output_spec[0] is None:
+            raise AssertionError
         output_sharding.output_spec[0].tensor_meta = None
         return output_sharding.output_spec[0]
 
@@ -295,16 +321,19 @@ def _populate_tensor_meta(node: Node, output_spec: OutputSpecType) -> None:
     Util function to populate tensor meta of output_spec based on node metadata.
     """
     if isinstance(node.meta["val"], Sequence):
-        assert isinstance(output_spec, Sequence)
+        if not isinstance(output_spec, Sequence):
+            raise AssertionError
         for spec, fake_tensor in zip(output_spec, node.meta["val"]):
-            assert spec is not None
+            if spec is None:
+                raise AssertionError
             spec.tensor_meta = TensorMeta(
                 shape=fake_tensor.shape,
                 stride=fake_tensor.stride(),
                 dtype=fake_tensor.dtype,
             )
     else:
-        assert isinstance(output_spec, DTensorSpec)
+        if not isinstance(output_spec, DTensorSpec):
+            raise AssertionError
         output_spec.tensor_meta = TensorMeta(
             shape=node.meta["val"].shape,
             stride=node.meta["val"].stride(),
@@ -336,7 +365,7 @@ def _generate_default_output_sharding(
         kwargs_schema=op_schema.kwargs_schema,
     )
 
-    def create_output_spec(tensor: FakeTensor) -> DTensorSpec:
+    def create_output_spec(tensor: torch.Tensor) -> DTensorSpec:
         return DTensorSpec(
             mesh=mesh,
             placements=(Replicate(),),
@@ -349,7 +378,7 @@ def _generate_default_output_sharding(
 
     return OutputSharding(
         output_spec=pytree.tree_map_only(
-            FakeTensor, create_output_spec, node.meta["val"]
+            is_fake_tensor, create_output_spec, node.meta["val"]
         ),
         redistribute_schema=new_op_schema,
         needs_redistribute=True,
@@ -372,14 +401,27 @@ def _partitioner(gm: torch.fx.GraphModule) -> torch.fx.GraphModule:
             out_spec = node_sharding.output_spec
             # check if there's misaligned sharding, insert reshard if there is
             expected_input_specs = node_sharding.input_specs
-            for idx, input_arg in enumerate(node.all_input_nodes):
-                input_arg_sharding = input_arg.meta["sharding"]
-                input_arg_spec = input_arg_sharding.output_spec
-                desired_spec = (
-                    out_spec
-                    if expected_input_specs is None
-                    else expected_input_specs[idx]
+            # Map each input node to the spec its uses expect; input_specs is
+            # aligned with node.meta["sharding_input_nodes"], which can list a
+            # node more than once.
+            desired_specs: dict[Node, DTensorSpec] = {}
+            if expected_input_specs is None:
+                desired_specs = dict.fromkeys(
+                    node.all_input_nodes, cast(DTensorSpec, out_spec)
                 )
+            else:
+                for input_arg, spec in zip(
+                    node.meta["sharding_input_nodes"],
+                    expected_input_specs,
+                    strict=True,
+                ):
+                    if desired_specs.setdefault(input_arg, spec) != spec:
+                        raise NotImplementedError(
+                            f"{node}: input {input_arg} is used with different "
+                            f"shardings ({desired_specs[input_arg]} and {spec})"
+                        )
+            for input_arg, desired_spec in desired_specs.items():
+                input_arg_spec = input_arg.meta["sharding"].output_spec
                 if input_arg_spec != desired_spec:
                     _insert_reshard_gm(
                         gm, node, input_arg, input_arg_spec, desired_spec
@@ -421,11 +463,13 @@ def _partition_val(val: Any, spec: DTensorSpec) -> Any:
             return local_shard
 
         for idx, placement in enumerate(spec.placements):
+            # NOTE: is_shard() does not match _StridedShard; see _is_shard_like().
             if placement.is_shard():
                 placement = cast(Shard, placement)
                 num_chunks = spec.mesh.size(mesh_dim=idx)
                 my_coord = spec.mesh.get_coordinate()
-                assert my_coord is not None, "current rank not in mesh!"
+                if my_coord is None:
+                    raise AssertionError("current rank not in mesh!")
                 my_coord_on_mesh_dim = my_coord[idx]
                 local_shard = placement._select_split_tensor(
                     local_shard,
@@ -492,6 +536,7 @@ def _clean_up_graph_metadata(gm: torch.fx.GraphModule) -> None:
     for node in gm.graph.nodes:
         if "sharding" in node.meta:
             del node.meta["sharding"]
+        node.meta.pop("sharding_input_nodes", None)
         if "val" in node.meta and isinstance(node.meta["val"], torch.Tensor):
             local_tensor_meta = _extract_tensor_metadata(node.meta["val"])
             node.meta["tensor_meta"] = local_tensor_meta
@@ -507,7 +552,8 @@ def _get_input_node_specs(
     for input_arg in node.all_input_nodes:
         if input_arg in placement_strategies:
             output_spec = placement_strategies[input_arg].output_specs
-            assert isinstance(output_spec, DTensorSpec)
+            if not isinstance(output_spec, DTensorSpec):
+                raise AssertionError
             input_specs_list.append(output_spec)
         else:
             raise ValueError(f"{input_arg} does not have output_spec populated.")
@@ -518,13 +564,26 @@ def _get_op_schema(node: Node, placement_strategies: dict[Node, OpSpec]) -> OpSc
     """
     Util function to construct the operator schema of a node.
     """
+    op = cast(torch._ops.OpOverload, node.target)
     args_schema_list = pytree.tree_map_only(
         Node, lambda arg: placement_strategies[arg].output_specs, node.args
     )
+    # Use the op's registered RuntimeSchemaInfo, as DTensor dispatch does:
+    # needs_pytree lets propagation see the specs of tensors inside list args
+    # (e.g. cat, index.Tensor), and static_argnum / static_kwargkey put the
+    # non-tensor args into the sharding cache key (otherwise permute(w, [1, 0])
+    # and permute(w, [0, 1]) share one cached output sharding).
+    sharding_propagator = DTensor._op_dispatcher.sharding_propagator
+    schema_info = sharding_propagator.op_to_schema_info.get(op)
+    if schema_info is None:
+        schema_info = sharding_propagator.op_to_schema_info_for_single_dim_strategy.get(
+            op
+        )
     op_schema = OpSchema(
-        op=cast(torch._ops.OpOverload, node.target),
+        op=op,
         args_schema=tuple(args_schema_list),
         kwargs_schema=cast(dict[str, object], node.kwargs),
+        schema_info=schema_info,
     )
     return op_schema
 
@@ -547,7 +606,8 @@ def _shard_state_dict(
             fqn = graph_signature.inputs_to_buffers[node.name]
         else:
             continue
-        assert fqn in state_dict, f"{fqn} not found in state dict: {state_dict.keys()}"
+        if fqn not in state_dict:
+            raise AssertionError(f"{fqn} not found in state dict: {state_dict.keys()}")
 
         original_param = state_dict[fqn]
         dtensor_param = distribute_tensor(

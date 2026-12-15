@@ -7,18 +7,23 @@ import itertools
 import logging
 import math
 from pathlib import Path
-from typing import Any, Optional, TYPE_CHECKING
+from typing import Any, TYPE_CHECKING
 
 import sympy
 from sympy.printing.precedence import PRECEDENCE
 
 import torch
+from torch._utils_internal import get_file_path
 from torch.utils._cpp_embed_headers import _embed_headers
 from torch.utils._ordered_set import OrderedSet
+from torch.utils._sympy.functions import Min
 from torch.utils._sympy.printers import CppPrinter, ExprPrinter as ExprPrinter_
 from torch.utils._sympy.value_ranges import ValueRanges
 
-from ..utils import ceildiv, get_bounds_index_expr, get_kernel_metadata
+from .. import config
+from ..codecache import code_hash, get_path
+from ..scheduler import WhyNoFuse
+from ..utils import ceildiv, get_bounds_index_expr, get_kernel_metadata, Placeholder
 from ..virtualized import ops, OpsWrapper, V
 from .common import (
     CSEVariable,
@@ -28,14 +33,15 @@ from .common import (
     OpOverrides,
     PythonPrinter,
 )
+from .cpp_wrapper_gpu import cpp_string_literal
 from .simd import IterationRangesEntry, SIMDKernel, SIMDScheduling
 
 
 if TYPE_CHECKING:
-    from typing import Union
+    from collections.abc import Sequence
 
     from ..ops_handler import ReductionType, StoreMode
-    from ..scheduler import Scheduler, SchedulerNode
+    from ..scheduler import BaseSchedulerNode, Scheduler, SchedulerNode
     from .common import OpVarT
 
 log = logging.getLogger(__name__)
@@ -47,13 +53,26 @@ DTYPE_TO_METAL = {
     torch.int32: "int",
     torch.int64: "long",
     torch.uint8: "uchar",
+    torch.uint16: "ushort",
+    torch.uint32: "uint",
+    torch.uint64: "ulong",
     torch.float: "float",
     torch.half: "half",
     torch.bfloat16: "bfloat",
+    torch.float8_e4m3fn: "c10::metal::float8_e4m3fn",
+    torch.float8_e8m0fnu: "c10::metal::float8_e8m0fnu",
+    # Two packed e2m1 values that kernels only copy or bitcast, as Triton does
+    torch.float4_e2m1fn_x2: "uchar",
 }
+FP8_METAL_NAMES = {
+    torch.float8_e4m3fn: "fp8e4m3fn",
+    torch.float8_e8m0fnu: "fp8e8m0fnu",
+}
+# Reduced-precision types that are computed in float32
+LOW_PRECISION_TYPES = (torch.float16, torch.bfloat16, *FP8_METAL_NAMES)
 
 
-def value_to_metal(val: Union[float, int, bool, str, CSEVariable]) -> str:
+def value_to_metal(val: float | int | bool | str | CSEVariable) -> str:
     if isinstance(val, float):
         if val == torch.inf:
             return "HUGE_VALF"
@@ -78,8 +97,17 @@ class MetalExprPrinter(ExprPrinter_):
             return f"c10::metal::floor_divide({x}, {div})"
         return f"metal::floor({x}) / ({div})"
 
+    def _print_PythonMod(self, expr: sympy.Expr) -> str:
+        x, div = expr.args
+        if x.is_nonnegative and div.is_nonnegative:
+            return f"({self.doprint(x)}) % ({self.doprint(div)})"
+        return f"c10::metal::remainder({self.doprint(x)}, {self.doprint(div)})"
+
     def _print_ModularIndexing(self, expr: sympy.Expr) -> str:
         x, div, mod = expr.args
+        # Workaround for Metal compiler bug with fused (x / A) % B, see PR 175481
+        use_safe_mod = div == 65536 and (mod & (mod - 1)) != 0
+
         x = self.doprint(x)
         if div != 1:
             div = self.doprint(div)
@@ -88,42 +116,50 @@ class MetalExprPrinter(ExprPrinter_):
             else:
                 x = f"metal::floor({x}) / ({div})"
         mod = self.doprint(mod)
+        if use_safe_mod:
+            return f"c10::metal::safe_mod({x}, {mod})"
         return f"({x}) % ({mod})"
 
-    def _print_Min(self, expr: sympy.Expr) -> str:
-        if len(expr.args) != 2:
-            raise RuntimeError("metal::min only supported for 2 args")
+    def _print_min_max(self, expr: sympy.Expr, fn: str) -> str:
         # pyrefly: ignore [missing-attribute]
-        a, b = map(self._print, expr.args)
+        args = list(map(self._print, expr.args))
+        result = args[0]
+        for arg in args[1:]:
+            result = self._print_binary_min_max(result, arg, fn)
+        return result
+
+    @staticmethod
+    def _print_binary_min_max(a: str, b: str, fn: str) -> str:
         typecast_a = f"static_cast<decltype({a}+{b})>({a})"
         typecast_b = f"static_cast<decltype({a}+{b})>({b})"
-        return f"metal::min({typecast_a}, {typecast_b})"
+        return f"metal::{fn}({typecast_a}, {typecast_b})"
+
+    def _print_Min(self, expr: sympy.Expr) -> str:
+        return self._print_min_max(expr, "min")
 
     def _print_Max(self, expr: sympy.Expr) -> str:
-        if len(expr.args) != 2:
-            raise RuntimeError("metal::max only supported for 2 args")
-        # pyrefly: ignore [missing-attribute]
-        a, b = map(self._print, expr.args)
-        typecast_a = f"static_cast<decltype({a}+{b})>({a})"
-        typecast_b = f"static_cast<decltype({a}+{b})>({b})"
-        return f"metal::max({typecast_a}, {typecast_b})"
+        return self._print_min_max(expr, "max")
 
     def _print_Abs(self, expr: sympy.Expr) -> str:
-        assert len(expr.args) == 1
+        if len(expr.args) != 1:
+            raise AssertionError(f"expected 1 arg, got {len(expr.args)}")
         # pyrefly: ignore [missing-attribute]
         return f"metal::abs({self._print(expr.args[0])})"
 
     def _print_RoundToInt(self, expr: sympy.Expr) -> str:
-        assert len(expr.args) == 1
+        if len(expr.args) != 1:
+            raise AssertionError(f"expected 1 arg, got {len(expr.args)}")
         # pyrefly: ignore [missing-attribute]
         return f"static_cast<long>(metal::rint({self._print(expr.args[0])}))"
 
     def _print_RoundDecimal(self, expr: sympy.Expr) -> str:
-        assert len(expr.args) == 2
+        if len(expr.args) != 2:
+            raise AssertionError(f"expected 2 args, got {len(expr.args)}")
         number, ndigits = expr.args
         if number.is_integer:
             # ndigits < 0 should have been filtered by the sympy function
-            assert ndigits < 0
+            if ndigits >= 0:
+                raise AssertionError(f"expected ndigits < 0, got {ndigits}")
             raise ValueError(
                 f"For integer inputs, only non-negative ndigits are currently supported, but got {ndigits}."
             )
@@ -137,12 +173,16 @@ class MetalExprPrinter(ExprPrinter_):
         return f"static_cast<float>({self._print(lhs)}) / static_cast<float>({self._print(rhs)})"
 
     def _print_PowByNatural(self, expr: sympy.Expr) -> str:
-        assert len(expr.args) == 2
+        if len(expr.args) != 2:
+            raise AssertionError(f"expected 2 args, got {len(expr.args)}")
         x, y = map(self.doprint, expr.args)
         return f"metal::precise::pow(static_cast<float>({x}), static_cast<float>({y}))"
 
+    _print_FloatPow = _print_PowByNatural
+
     def _print_ToFloat(self, expr: sympy.Expr) -> str:
-        assert len(expr.args) == 1
+        if len(expr.args) != 1:
+            raise AssertionError(f"expected 1 arg, got {len(expr.args)}")
         x = self.doprint(expr.args[0])
         return f"static_cast<float>({x})"
 
@@ -156,19 +196,22 @@ class MetalExprPrinter(ExprPrinter_):
             return str(expr)
 
     def _print_FloorToInt(self, expr: sympy.Expr) -> str:
-        assert len(expr.args) == 1
+        if len(expr.args) != 1:
+            raise AssertionError(f"expected 1 arg, got {len(expr.args)}")
         x = self.doprint(expr.args[0])
         return f"static_cast<int>(metal::floor(static_cast<float>({x})))"
 
     _print_floor = _print_FloorToInt
 
     def _print_TruncToInt(self, expr: sympy.Expr) -> str:
-        assert len(expr.args) == 1
+        if len(expr.args) != 1:
+            raise AssertionError(f"expected 1 arg, got {len(expr.args)}")
         x = self.doprint(expr.args[0])
         return f"static_cast<int>(metal::trunc({x}))"
 
     def _print_OpaqueUnaryFn_log2(self, expr: sympy.Expr) -> str:
-        assert len(expr.args) == 1
+        if len(expr.args) != 1:
+            raise AssertionError(f"expected 1 arg, got {len(expr.args)}")
         x = self.doprint(expr.args[0])
         return f"metal::precise::log2({x})"
 
@@ -186,7 +229,7 @@ class MetalOverrides(OpOverrides):
     def to_dtype(
         x: CSEVariable,
         dtype: torch.dtype,
-        src_dtype: Optional[torch.dtype] = None,
+        src_dtype: torch.dtype | None = None,
         use_compute_types: bool = True,
     ) -> str:
         if dtype == torch.double:
@@ -194,16 +237,25 @@ class MetalOverrides(OpOverrides):
                 "float64 cast requested, probably from tensorify_python_scalars"
             )
             return f"static_cast<float>({x})"
+        if use_compute_types and dtype in LOW_PRECISION_TYPES:
+            return f"static_cast<float>(static_cast<{DTYPE_TO_METAL[dtype]}>({x}))"
         return f"static_cast<{DTYPE_TO_METAL[dtype]}>({x})"
 
     @staticmethod
     def to_dtype_bitcast(
         x: CSEVariable, dtype: torch.dtype, src_dtype: torch.dtype
     ) -> str:
-        return f"as_type<{DTYPE_TO_METAL[dtype]}>(static_cast<{DTYPE_TO_METAL[src_dtype]}>({x}))"
+        # as_type rejects fp8 structs; fp8 values are held as float, so go through the encoders
+        if src_dtype in FP8_METAL_NAMES:
+            src = f"c10::metal::detail::{FP8_METAL_NAMES[src_dtype]}_from_fp32({x})"
+        else:
+            src = f"static_cast<{DTYPE_TO_METAL[src_dtype]}>({x})"
+        if dtype in FP8_METAL_NAMES:
+            return f"c10::metal::detail::{FP8_METAL_NAMES[dtype]}_to_fp32(as_type<uchar>({src}))"
+        return f"as_type<{DTYPE_TO_METAL[dtype]}>({src})"
 
     @staticmethod
-    def constant(val: Union[bool, float, int], dtype: torch.dtype) -> str:
+    def constant(val: bool | float | int, dtype: torch.dtype) -> str:
         return value_to_metal(val)
 
     @staticmethod
@@ -213,6 +265,12 @@ class MetalOverrides(OpOverrides):
             V.kernel.compute, idx_str, bounds=get_bounds_index_expr(expr)
         )
         return ops.to_dtype(var, dtype)
+
+    @staticmethod
+    def value_expr(expr: sympy.Expr, dtype: torch.dtype) -> str:
+        # Metal index_expr already emits the requested dtype, so value_expr has
+        # the same lowering here.
+        return MetalOverrides.index_expr(expr, dtype)
 
     @staticmethod
     def masked(mask: CSEVariable, body: sympy.Expr, other: CSEVariable) -> str:
@@ -226,11 +284,12 @@ class MetalOverrides(OpOverrides):
             # generates identical variable names. Without this reset, repeated calls to
             # body() would keep incrementing the counter, resulting in different cache key.
             V.kernel.cse.iter_buffer_ids = itertools.count()
-            V.kernel.cse.name_prefix = "tmp_scoped_"
+            # Append "_scoped" to the current prefix so each nesting level gets unique vars
+            V.kernel.cse.name_prefix += "_scoped"
             rc = body()
 
         # Compute cache key manually as variable name is needed to actually generate the code
-        cache_key = f"{mask}:{scoped_body.getvalue()}:{other_str}"
+        cache_key = f"{mask}:{scoped_body.getvalue()}:{rc}:{other_str}"
         var = V.kernel.cse.try_get(cache_key)
         if not var:
             var = V.kernel.cse.newvar(dtype=rc.dtype)
@@ -240,63 +299,101 @@ class MetalOverrides(OpOverrides):
             )
             with V.kernel.compute.indent():
                 V.kernel.compute.splice(scoped_body)
-                V.kernel.compute.writeline(f"{var} = {rc};")
-            V.kernel.compute.writeline(f"}} else {var} = {other_str};")
+                V.kernel.compute.writeline(
+                    f"{var} = static_cast<decltype({var})>({rc});"
+                )
+            V.kernel.compute.writeline(
+                f"}} else {var} = static_cast<decltype({var})>({other_str});"
+            )
         return var
 
     @staticmethod
+    # pyrefly: ignore [bad-override]
     def where(a: OpVarT, b: OpVarT, c: OpVarT) -> str:
-        return f"{a} ? {b} : {value_to_metal(c)}"
+        typecast_b = f"static_cast<decltype({b}+{c})>({b})"
+        typecast_c = f"static_cast<decltype({b}+{c})>({c})"
+        return f"{a} ? {typecast_b} : {typecast_c}"
 
     @staticmethod
     def remainder(a: OpVarT, b: OpVarT) -> str:
         return f"c10::metal::remainder({a}, {b})"
 
     @staticmethod
+    # pyrefly: ignore [bad-override]
     def maximum(a: CSEVariable, b: CSEVariable) -> str:
         typecast_a = f"static_cast<decltype({a}+{b})>({a})"
         typecast_b = f"static_cast<decltype({a}+{b})>({b})"
         return f"c10::metal::max({typecast_a}, {typecast_b})"
 
     @staticmethod
+    # pyrefly: ignore [bad-override]
     def minimum(a: CSEVariable, b: CSEVariable) -> str:
         typecast_a = f"static_cast<decltype({a}+{b})>({a})"
         typecast_b = f"static_cast<decltype({a}+{b})>({b})"
         return f"c10::metal::min({typecast_a}, {typecast_b})"
 
     @staticmethod
+    # pyrefly: ignore [bad-override]
     def logical_or(a: CSEVariable, b: CSEVariable) -> str:
         return f"{a} || {b}"
 
     @staticmethod
+    # pyrefly: ignore [bad-override]
     def logical_and(a: CSEVariable, b: CSEVariable) -> str:
         return f"{a} && {b}"
 
     @staticmethod
+    # pyrefly: ignore [bad-override]
+    def logical_xor(a: CSEVariable, b: CSEVariable) -> str:
+        return f"{a} != {b}"
+
+    @staticmethod
+    # pyrefly: ignore [bad-override]
     def isnan(x: CSEVariable) -> str:
         return f"metal::isnan({x})"
 
     @staticmethod
+    # pyrefly: ignore [bad-override]
     def isinf(x: CSEVariable) -> str:
         return f"metal::isinf({x})"
 
     @staticmethod
+    # pyrefly: ignore [bad-override]
     def log(x: CSEVariable) -> str:
         return f"metal::precise::log({x})"
 
     @staticmethod
+    # pyrefly: ignore [bad-override]
+    def log1p(x: CSEVariable) -> str:
+        return f"c10::metal::log1p({x})"
+
+    @staticmethod
+    # pyrefly: ignore [bad-override]
     def exp(x: CSEVariable) -> str:
         return f"metal::precise::exp({x})"
 
     @staticmethod
+    # pyrefly: ignore [bad-override]
+    def expm1(x: CSEVariable) -> str:
+        # same form as expm1_functor in UnaryKernel.metal
+        V.kernel.headers.add("special_math")
+        return (
+            f"(metal::fabs({x}) < 0.1f ? c10::metal::expm1f({x})"
+            f" : metal::precise::exp({x}) - 1.0f)"
+        )
+
+    @staticmethod
+    # pyrefly: ignore [bad-override]
     def abs(x: CSEVariable) -> str:
         return f"metal::abs({x})"
 
     @staticmethod
+    # pyrefly: ignore [bad-override]
     def signbit(x: CSEVariable) -> str:
         return f"metal::signbit({x})"
 
     @staticmethod
+    # pyrefly: ignore [bad-override]
     def sin(x: CSEVariable) -> str:
         return f"metal::precise::sin({x})"
 
@@ -305,30 +402,37 @@ class MetalOverrides(OpOverrides):
         return f"c10::metal::sinc({x})"
 
     @staticmethod
+    # pyrefly: ignore [bad-override]
     def cos(x: CSEVariable) -> str:
         return f"metal::precise::cos({x})"
 
     @staticmethod
+    # pyrefly: ignore [bad-override]
     def tan(x: CSEVariable) -> str:
         return f"metal::precise::tan({x})"
 
     @staticmethod
+    # pyrefly: ignore [bad-override]
     def asin(x: CSEVariable) -> str:
         return f"metal::precise::asin({x})"
 
     @staticmethod
+    # pyrefly: ignore [bad-override]
     def acos(x: CSEVariable) -> str:
         return f"metal::precise::acos({x})"
 
     @staticmethod
+    # pyrefly: ignore [bad-override]
     def atan(x: CSEVariable) -> str:
         return f"metal::precise::atan({x})"
 
     @staticmethod
+    # pyrefly: ignore [bad-override]
     def atan2(x: CSEVariable, y: CSEVariable) -> str:
         return f"::metal::precise::atan2({x}, {y})"
 
     @staticmethod
+    # pyrefly: ignore [bad-override]
     def sqrt(x: CSEVariable) -> str:
         return f"metal::precise::sqrt({x})"
 
@@ -339,16 +443,39 @@ class MetalOverrides(OpOverrides):
         return f"static_cast<decltype({x})>(-{x})"
 
     @staticmethod
+    # pyrefly: ignore [bad-override]
     def rsqrt(x: CSEVariable) -> str:
         return f"metal::precise::rsqrt({x})"
 
     @staticmethod
+    # pyrefly: ignore [bad-override]
     def tanh(x: CSEVariable) -> str:
         return f"metal::precise::tanh({x})"
 
     @staticmethod
+    # pyrefly: ignore [bad-override]
+    def sinh(x: CSEVariable) -> str:
+        return f"metal::precise::sinh({x})"
+
+    @staticmethod
+    # pyrefly: ignore [bad-override]
+    def cosh(x: CSEVariable) -> str:
+        return f"metal::precise::cosh({x})"
+
+    @staticmethod
+    # pyrefly: ignore [bad-override]
     def atanh(x: CSEVariable) -> str:
         return f"metal::precise::atanh({x})"
+
+    @staticmethod
+    # pyrefly: ignore [bad-override]
+    def asinh(x: CSEVariable) -> str:
+        return f"metal::precise::asinh({x})"
+
+    @staticmethod
+    # pyrefly: ignore [bad-override]
+    def acosh(x: CSEVariable) -> str:
+        return f"metal::precise::acosh({x})"
 
     @staticmethod
     def floordiv(a: CSEVariable, b: CSEVariable) -> str:
@@ -356,24 +483,64 @@ class MetalOverrides(OpOverrides):
         return f"c10::metal::floor_divide({a}, {b})"
 
     @staticmethod
+    # pyrefly: ignore [bad-override]
     def floor(x: CSEVariable) -> str:
         return f"metal::floor({x})"
 
     @staticmethod
+    # pyrefly: ignore [bad-override]
     def sign(x: CSEVariable) -> str:
+        # metal::sign has no integer overloads
+        if x.dtype is not None and not x.dtype.is_floating_point:
+            return f"static_cast<decltype({x})>(({x} > 0) - ({x} < 0))"
         return f"metal::sign({x})"
 
     @staticmethod
+    # pyrefly: ignore [bad-override]
     def fmod(a: CSEVariable, b: CSEVariable) -> str:
         typecast_a = f"static_cast<decltype({a}+{b})>({a})"
         typecast_b = f"static_cast<decltype({a}+{b})>({b})"
         return f"metal::fmod({typecast_a}, {typecast_b})"
 
     @staticmethod
+    # pyrefly: ignore [bad-override]
+    def copysign(a: CSEVariable, b: CSEVariable) -> str:
+        typecast_a = f"static_cast<decltype({a}+{b})>({a})"
+        typecast_b = f"static_cast<decltype({a}+{b})>({b})"
+        return f"metal::copysign({typecast_a}, {typecast_b})"
+
+    @staticmethod
+    # pyrefly: ignore [bad-override]
+    def hypot(a: CSEVariable, b: CSEVariable) -> str:
+        return f"c10::metal::hypot(metal::fabs({a}), metal::fabs({b}))"
+
+    @staticmethod
+    # pyrefly: ignore [bad-override]
+    def ldexp(x: CSEVariable, n: CSEVariable) -> str:
+        return f"metal::ldexp({x}, static_cast<int>({n}))"
+
+    @staticmethod
+    # pyrefly: ignore [bad-override]
+    def frexp(x: CSEVariable) -> tuple[CSEVariable, CSEVariable]:
+        cache_keys = f"frexp({x})[0]", f"frexp({x})[1]"
+        cached = [V.kernel.cse.try_get(key) for key in cache_keys]
+        if cached[0] is not None and cached[1] is not None:
+            return cached[0], cached[1]
+        mantissa = V.kernel.cse.newvar(dtype=x.dtype)
+        exponent = V.kernel.cse.newvar(dtype=torch.int32)
+        V.kernel.compute.writeline(f"int {exponent};")
+        V.kernel.compute.writeline(f"auto {mantissa} = metal::frexp({x}, {exponent});")
+        for key, var in zip(cache_keys, (mantissa, exponent)):
+            V.kernel.cse.put(key, var)
+        return mantissa, exponent
+
+    @staticmethod
+    # pyrefly: ignore [bad-override]
     def trunc(x: CSEVariable) -> str:
         return f"metal::trunc({x})"
 
     @staticmethod
+    # pyrefly: ignore [bad-override]
     def truncdiv(a: CSEVariable, b: CSEVariable) -> str:
         quot = f"{a} / {b}"
         if (a.dtype is not None and a.dtype.is_floating_point) or (
@@ -383,6 +550,7 @@ class MetalOverrides(OpOverrides):
         return quot
 
     @staticmethod
+    # pyrefly: ignore [bad-override]
     def ceil(x: CSEVariable) -> str:
         return f"metal::ceil({x})"
 
@@ -404,6 +572,7 @@ class MetalOverrides(OpOverrides):
         return f"c10::metal::randint64({seed}, {offset}, {low}, {high})"
 
     @staticmethod
+    # pyrefly: ignore [bad-override]
     def round(x: CSEVariable) -> str:
         return f"metal::rint({x})"
 
@@ -426,6 +595,7 @@ class MetalOverrides(OpOverrides):
         # Unary special ops
         for name in [
             "erf",
+            "erfc",
             "erfinv",
             "i0",
             "i0e",
@@ -440,6 +610,7 @@ class MetalOverrides(OpOverrides):
 
         # Unary special ops with forward in method name
         for name in [
+            "airy_ai",
             "bessel_j0",
             "bessel_j1",
             "bessel_y0",
@@ -474,6 +645,8 @@ class MetalOverrides(OpOverrides):
             "chebyshev_polynomial_w",
             "hermite_polynomial_h",
             "hermite_polynomial_he",
+            "laguerre_polynomial_l",
+            "legendre_polynomial_p",
             "shifted_chebyshev_polynomial_t",
             "shifted_chebyshev_polynomial_u",
             "shifted_chebyshev_polynomial_v",
@@ -498,11 +671,23 @@ class MetalKernel(SIMDKernel):
     newvar_prefix = "auto "
     max_threadgroup_size = 1024
     simd_group_size = 32
+    max_buffer_args = 31
+    # thread_position_in_grid is 32-bit per axis; Metal silently truncates larger grids
+    max_grid_size = torch.iinfo(torch.uint32).max
+    # Power-of-two stride of the in-kernel loop over ranges that may not fit the grid
+    grid_stride = 2**31
+    # Device that generated kernels are launched on. Subclasses reusing the
+    # Metal-style call plumbing for another device can override this instead of
+    # copying call_kernel(). A retarget is not usable on its own yet: the
+    # non-triton branch of PythonWrapperCodegen._generate_kernel_call_helper()
+    # raises "device ... nyi" for device types other than cpu/cuda/xpu/mps, so
+    # subclasses need the wrapper-side follow-up noted in the PR description.
+    device_type = "mps"
     pexpr = PythonPrinter().doprint
     cexpr = CppPrinter().doprint
     sexpr = MetalExprPrinter().doprint
     kexpr = sexpr
-    headers: OrderedSet[str] = OrderedSet(["utils"])
+    headers: OrderedSet[str]
     multistage_reduction_entry: list[IterationRangesEntry] = []
 
     def __init__(
@@ -511,7 +696,12 @@ class MetalKernel(SIMDKernel):
         **kwargs: Any,
     ) -> None:
         super().__init__(tiling, **kwargs)
+        self.headers = OrderedSet(["utils"])
         self.acc_var_ids = itertools.count()
+        # Reductions shorter than a simdgroup run serially, in one thread per output
+        rnumel = self.features.reduction_numel
+        if isinstance(rnumel, sympy.Integer) and rnumel < self.simd_group_size:
+            self.max_threadgroup_size = 1
 
     def dtype_to_str(self, dtype: torch.dtype) -> str:
         return DTYPE_TO_METAL[dtype]
@@ -522,11 +712,13 @@ class MetalKernel(SIMDKernel):
         index = self.prepare_indexing(index)
         dtype = V.graph.get_dtype(name)
         line = f"{var}[{self.index_to_str(index)}]"
-        if dtype in [torch.float16, torch.bfloat16]:
+        if dtype in LOW_PRECISION_TYPES:
             # TODO(NS): Figure out the right balance between optype casts
             # op_math_t for half-precision floats should be float32
             # Otherwise it can lead to a correctness issues with eager
-            line = f"static_cast<float>({line})"
+            # fp8 structs can't be static_cast from the constant address space
+            cast = "c10::metal::cast_to" if dtype in FP8_METAL_NAMES else "static_cast"
+            line = f"{cast}<float>({line})"
             dtype = torch.float32
         return self.cse.generate(self.loads, line, dtype=dtype)
 
@@ -549,6 +741,15 @@ class MetalKernel(SIMDKernel):
         if self.inside_reduction:
             self.compute.writeline(DeferredLine(name, line))
         else:
+            if self.features.is_reduction() and self.max_threadgroup_size > 1:
+                # Past the reduction all lanes hold the same value, so only lane 0 stores.
+                # In-place stores wait until every lane has loaded the old value.
+                if self.mutations and not self.stores:
+                    self.stores.writeline(
+                        "threadgroup_barrier(metal::mem_flags::mem_device);"
+                    )
+                reduction_dim = next(t for t in self.range_trees if t.is_reduction)
+                line = f"if ({reduction_dim.name} == 0) {line}"
             self.stores.writeline(DeferredLine(name, line))
 
     def store_reduction(self, name: str, index: sympy.Expr, value: CSEVariable) -> None:
@@ -564,22 +765,23 @@ class MetalKernel(SIMDKernel):
 
     def _new_idxvar(
         self,
-        dtype: Union[str | torch.dtype],
-        elem_count: Optional[int] = None,
-        default_value: Optional[Any] = None,
+        dtype: torch.dtype,
+        elem_count: int | None = None,
+        default_value: Any | None = None,
         is_threadgroup: bool = True,
         bounds: ValueRanges[Any] = ValueRanges.unknown(),
+        metal_type: str | None = None,
     ) -> CSEVariable:
-        if isinstance(dtype, torch.dtype):
-            dtype = self.dtype_to_str(dtype)
+        is_threadgroup &= self.max_threadgroup_size > 1
         var_name = f"tmp_acc_{next(self.acc_var_ids)}"
         var = V.kernel.create_cse_var(var_name, bounds, dtype)
         var_def = "threadgroup " if is_threadgroup else ""
-        var_def += f"{dtype} {var_name}"
+        var_def += f"{metal_type or self.dtype_to_str(dtype)} {var_name}"
         if elem_count:
             var_def += f"[{self.sexpr(elem_count)}]"
         if default_value is not None:
-            assert not is_threadgroup, "Thread group var can not have default value"
+            if is_threadgroup:
+                raise AssertionError("Thread group var can not have default value")
             var_def += f" = {default_value}"
         self.indexing_code.writeline(var_def + self.suffix)
         return var
@@ -589,8 +791,8 @@ class MetalKernel(SIMDKernel):
         dtype: torch.dtype,
         src_dtype: torch.dtype,
         reduction_type: ReductionType,
-        value: Union[CSEVariable, tuple[CSEVariable, ...]],
-    ) -> Union[CSEVariable, tuple[CSEVariable, ...]]:
+        value: CSEVariable | tuple[CSEVariable, ...],
+    ) -> CSEVariable | tuple[CSEVariable, ...]:
         "Caching wrapper around _reduction_nocache"
         cache_key = (src_dtype, reduction_type, value)
         # Return cached reduction
@@ -605,15 +807,23 @@ class MetalKernel(SIMDKernel):
         dtype: torch.dtype,
         src_dtype: torch.dtype,
         reduction_type: ReductionType,
-        value: Union[CSEVariable, tuple[CSEVariable, ...]],
-    ) -> Union[CSEVariable, tuple[CSEVariable, ...]]:
+        value: CSEVariable | tuple[CSEVariable, ...],
+    ) -> CSEVariable | tuple[CSEVariable, ...]:
         """Codegen a reduction operation.
         Only sum and prod operations are somewhat reasonable optimized"""
-        assert self.inside_reduction
-        assert not self._load_mask
+        if not self.inside_reduction:
+            raise AssertionError("expected to be inside reduction")
+        if self._load_mask:
+            raise AssertionError("expected no load mask during reduction")
+        # Loop over every reduction dim, including those the value does not index,
+        # otherwise a reduction of a constant over more than max_threadgroup_size
+        # elements would only accumulate one value per thread
+        for tree in self.range_trees:
+            if tree.is_reduction:
+                tree.full_range().codegen()
 
         def _unwrap_helper(res3: CSEVariable) -> tuple[CSEVariable, ...]:
-            # Uwraps vec3 dtype into individual components
+            # Unwraps vec3 dtype into individual components
             return OpsWrapper._unwrap(
                 [CSEVariable(f"{res3}.{t}", res3.bounds, res3.dtype) for t in "xyz"]
             )
@@ -635,8 +845,16 @@ class MetalKernel(SIMDKernel):
                     f"{rd.prefix}numel", integer=True, positive=True
                 )
 
-        acc_buf_size = sympy.Min(acc_buf_size, self.max_threadgroup_size)
+        acc_buf_size = Min(acc_buf_size, self.max_threadgroup_size)
         acc_buf_size_str = self.sexpr(acc_buf_size)
+        # metal threadgroup arrays need a compile time constant size, so
+        # fall back to the static upper bound when acc buf size is symbolic
+        # happens when dynamic=True
+        acc_buf_alloc_size = (
+            acc_buf_size
+            if isinstance(acc_buf_size, sympy.Integer)
+            else self.max_threadgroup_size
+        )
         shmem_buf_size = (
             ceildiv(acc_buf_size, self.simd_group_size)
             if isinstance(acc_buf_size, sympy.Integer)
@@ -646,9 +864,14 @@ class MetalKernel(SIMDKernel):
         if reduction_type == "any":
             acc = self._new_idxvar(dtype)
             self.indexing_code.writeline(f"{acc} = false;")
-            self.indexing_code.writeline(
-                "threadgroup_barrier(metal::mem_flags::mem_threadgroup);"
-            )
+            # Serial reductions keep acc thread-local, so barriers protect nothing here.
+            # They would also be unsafe: a serial threadgroup spans many rows, and under a
+            # grid-stride loop its threads can handle different numbers of rows, while
+            # Metal requires every thread of a threadgroup to reach each barrier.
+            if self.max_threadgroup_size > 1:
+                self.indexing_code.writeline(
+                    "threadgroup_barrier(metal::mem_flags::mem_threadgroup);"
+                )
             self.compute.splice(
                 f"""
                 if ({value}) {{
@@ -656,9 +879,10 @@ class MetalKernel(SIMDKernel):
                 }}
             """
             )
-            self.stores.writeline(
-                "threadgroup_barrier(metal::mem_flags::mem_threadgroup);"
-            )
+            if self.max_threadgroup_size > 1:
+                self.stores.writeline(
+                    "threadgroup_barrier(metal::mem_flags::mem_threadgroup);"
+                )
             return acc
 
         self.headers.add("reduction_utils")
@@ -667,7 +891,7 @@ class MetalKernel(SIMDKernel):
             acc_dtype = DTYPE_TO_COMPUTATION_DTYPE[src_dtype]
             acc_buf = self._new_idxvar(acc_dtype, shmem_buf_size)
             if not self.multistage_reduction_entry:
-                val = value
+                val = f"static_cast<{DTYPE_TO_METAL[acc_dtype]}>({value})"  # type: ignore[assignment]
             else:
                 default_val, reduction_op = (
                     (0, "+") if reduction_type == "sum" else (1, "*")
@@ -679,7 +903,9 @@ class MetalKernel(SIMDKernel):
 
             return self.cse.generate(
                 self.stores,
-                f"c10::metal::threadgroup_{reduction_type}({acc_buf}, {val}, {reduction_idx}, {acc_buf_size_str})",
+                f"c10::metal::threadgroup_{reduction_type}({acc_buf}, {val}, {reduction_idx}, {acc_buf_size_str})"
+                if self.max_threadgroup_size > 1
+                else str(val),
                 dtype=DTYPE_TO_COMPUTATION_DTYPE[dtype],
             )
         if reduction_type in ["max", "min"]:
@@ -689,8 +915,8 @@ class MetalKernel(SIMDKernel):
             if not self.multistage_reduction_entry:
                 val = cast_value  # type: ignore[assignment]
             else:
-                lim_fn = "lowest" if reduction_type.endswith("max") else "max"
-                limit_val = f"::metal::numeric_limits<{src_metal_type}>::{lim_fn}()"
+                op_struct = "MaxOp" if reduction_type == "max" else "MinOp"
+                limit_val = f"::c10::metal::{op_struct}<{src_metal_type}>::identity()"
                 val = self._new_idxvar(
                     src_dtype, default_value=limit_val, is_threadgroup=False
                 )
@@ -699,56 +925,64 @@ class MetalKernel(SIMDKernel):
                 )
             return self.cse.generate(
                 self.stores,
-                f"c10::metal::threadgroup_{reduction_type}({acc_buf}, {val}, {reduction_idx}, {acc_buf_size_str})",
+                f"c10::metal::threadgroup_{reduction_type}({acc_buf}, {val}, {reduction_idx}, {acc_buf_size_str})"
+                if self.max_threadgroup_size > 1
+                else str(val),
                 dtype=DTYPE_TO_COMPUTATION_DTYPE[dtype],
             )
         if reduction_type in ["argmin", "argmax"]:
-            data_acc_buf = self._new_idxvar(src_dtype, shmem_buf_size)
+            value, logical_idx = value if isinstance(value, tuple) else (value, None)
+            # Metal compiler miscompiles the bf16 simd argmax/argmin for some reduction
+            # sizes (wrong indices), so combine bf16 partials in fp32. Not done for fp16,
+            # where it is correct and fp32 partials make the kernel up to 4x slower.
+            # See https://github.com/pytorch/pytorch/pull/199132
+            acc_dtype = torch.float32 if src_dtype == torch.bfloat16 else src_dtype
+            data_acc_buf = self._new_idxvar(acc_dtype, shmem_buf_size)
             idx_acc_buf = self._new_idxvar(dtype, shmem_buf_size)
             src_metal_type = DTYPE_TO_METAL[src_dtype]
             cast_value = f"static_cast<{src_metal_type}>({value})"
             if not self.multistage_reduction_entry:
                 val = cast_value  # type: ignore[assignment]
-                idx_val = f"static_cast<{DTYPE_TO_METAL[dtype]}>({reduction_idx})"
+                idx_val = f"static_cast<{DTYPE_TO_METAL[dtype]}>({logical_idx or reduction_idx})"
             else:
-                lim_fn = "lowest" if reduction_type.endswith("max") else "max"
-                limit_val = f"::metal::numeric_limits<{src_metal_type}>::{lim_fn}()"
+                op_struct = "MaxOp" if reduction_type == "argmax" else "MinOp"
+                limit_val = f"::c10::metal::{op_struct}<{src_metal_type}>::identity()"
                 val = self._new_idxvar(
                     src_dtype, default_value=limit_val, is_threadgroup=False
                 )
                 idx_val = self._new_idxvar(dtype, default_value=0, is_threadgroup=False)  # type: ignore[assignment]
-                idx_var = next(
-                    t for t in self.range_tree_nodes.values() if t.is_reduction
-                )
-                cmp_op = ">" if reduction_type == "argmax" else "<"
-                nan_suffix = (
-                    f" || ::metal::isnan({value}) "
-                    if src_dtype.is_floating_point
-                    else ""
-                )
+                idx_var = f"{self.multistage_reduction_entry[0].root.prefix}_linear_idx"
                 self.compute.splice(f"""
-                if ({value} {cmp_op} {val}{nan_suffix}) {{
-                    {val} = {value};
-                    {idx_val} = {idx_var.name};
+                if (::c10::metal::{op_struct}<{src_metal_type}>::replace({cast_value}, {val})) {{
+                    {val} = {cast_value};
+                    {idx_val} = {logical_idx or idx_var};
                 }}
                 """)
             return self.cse.generate(
                 self.stores,
                 f"c10::metal::threadgroup_{reduction_type}({data_acc_buf}, {idx_acc_buf}, "
-                f"{val}, {idx_val}, {reduction_idx}, {acc_buf_size_str})",
+                f"static_cast<{DTYPE_TO_METAL[acc_dtype]}>({val}), {idx_val}, {reduction_idx}, {acc_buf_size_str})"
+                if self.max_threadgroup_size > 1
+                else str(idx_val),
                 dtype=dtype,
             )
         if reduction_type == "welford_reduce":
             if not self.multistage_reduction_entry:
-                acc_buf = self._new_idxvar(src_dtype, acc_buf_size)
-                self.compute.splice(f"{acc_buf}[{reduction_idx}] = {value};")
+                acc_buf = self._new_idxvar(
+                    torch.float32, acc_buf_alloc_size, metal_type="float3"
+                )
+                self.compute.splice(
+                    f"{acc_buf}[{reduction_idx}] = float3({value}, 0.0, 1.0);"
+                )
                 wf_res = self.cse.generate(
                     self.compute,
-                    f"c10::metal::threadgroup_{reduction_type}({acc_buf}, {acc_buf_size_str})",
+                    f"c10::metal::threadgroup_welford_combine({acc_buf}, {reduction_idx}, {acc_buf_size_str})",
                     dtype=torch.float32,
                 )
                 return _unwrap_helper(wf_res)
-            acc_buf = self._new_idxvar("float3", acc_buf_size)
+            acc_buf = self._new_idxvar(
+                torch.float32, acc_buf_alloc_size, metal_type="float3"
+            )
             acc_thread_var = f"{acc_buf}[{reduction_idx}]"
             self.indexing_code.splice(f"{acc_thread_var} = 0.0;")
             self.compute.writeline(
@@ -756,13 +990,18 @@ class MetalKernel(SIMDKernel):
             )
             wf_res = self.cse.generate(
                 self.stores,
-                f"c10::metal::threadgroup_welford_combine({acc_buf}, {acc_buf_size})",
+                f"c10::metal::threadgroup_welford_combine({acc_buf}, {reduction_idx}, {acc_buf_size_str})"
+                if self.max_threadgroup_size > 1
+                else acc_thread_var,
                 dtype=torch.float32,
             )
             return _unwrap_helper(wf_res)
         if reduction_type == "welford_combine":
-            assert isinstance(value, tuple), "Input to welford combine must be tuple"
-            acc_buf = self._new_idxvar("float3", acc_buf_size)
+            if not isinstance(value, tuple):
+                raise AssertionError("Input to welford combine must be tuple")
+            acc_buf = self._new_idxvar(
+                torch.float32, acc_buf_alloc_size, metal_type="float3"
+            )
             acc_thread_var = f"{acc_buf}[{reduction_idx}]"
             inp_value = f"float3({value[0]}, {value[1]}, {value[2]})"
             self.indexing_code.splice(f"{acc_thread_var} = 0.0;")
@@ -775,7 +1014,9 @@ class MetalKernel(SIMDKernel):
                 self.compute.writeline(f"{acc_thread_var} = {inp_value};")
             wf_res = self.cse.generate(
                 self.stores if self.multistage_reduction_entry else self.compute,
-                f"c10::metal::threadgroup_{reduction_type}({acc_buf}, {acc_buf_size_str})",
+                f"c10::metal::threadgroup_welford_combine({acc_buf}, {reduction_idx}, {acc_buf_size_str})"
+                if self.max_threadgroup_size > 1
+                else acc_thread_var,
                 dtype=torch.float32,
             )
             return _unwrap_helper(wf_res)
@@ -882,8 +1123,11 @@ class MetalKernel(SIMDKernel):
                 )
             )
             # And loop codegen
-            while self.multistage_reduction_entry:
-                self.multistage_reduction_entry.pop().cache_clear()
+            roots = [e.root for e in self.multistage_reduction_entry]
+            self.multistage_reduction_entry.clear()
+            for node in self.range_tree_nodes.values():
+                if any(node.root is r for r in roots):
+                    node.cache_clear()
         else:
             self.body.splice(self.loads)
             self.body.splice(self.compute)
@@ -892,10 +1136,24 @@ class MetalKernel(SIMDKernel):
         self.compute.clear()
         self.stores.clear()
 
-    def codegen_kernel(self, name: Optional[str] = None) -> str:
+    def grid_stride_prefixes(self) -> OrderedSet[str]:
+        """Prefixes of non-reduction ranges that may exceed the grid. These launch
+        min(numel, grid_stride) threads that each loop over the range in grid_stride steps."""
+        # 32-bit indexing already guards the whole iteration space to fit in int32
+        if self.get_index_dtype_as_torch_dtype() != torch.int64:
+            return OrderedSet()
+        return OrderedSet(
+            t.prefix
+            for t in self.active_range_trees()
+            if not t.is_reduction
+            and not V.graph.sizevars.statically_known_leq(t.numel, self.max_grid_size)
+        )
+
+    def codegen_kernel(self, name: str = "generated_kernel") -> str:
         """Called at the end to generate a final kernel string"""
         self.codegen_body()
         code = IndentedBuffer()
+        fn_name = name
 
         if V.graph.cpp_wrapper:
             code.writeline('(R"MTL(')
@@ -903,6 +1161,7 @@ class MetalKernel(SIMDKernel):
             code.writeline("compile_mps_shader('''")
 
         idx_vars = self.active_range_trees()
+        strided = self.grid_stride_prefixes()
         with code.indent():
             if not V.graph.cpp_wrapper:
                 for header in self.headers:
@@ -913,12 +1172,13 @@ class MetalKernel(SIMDKernel):
                 ]
                 header_contents = _embed_headers(
                     headers,
-                    [Path(__file__).parent.parent.parent / "include"],
+                    [Path(get_file_path("torch")) / "include"],
                     OrderedSet(),  # type: ignore[arg-type]
                 )
                 code.writeline(header_contents)
 
-            if self.inside_reduction:
+            head = []
+            if self.inside_reduction and self.max_threadgroup_size > 1:
                 total_reduction_size = math.prod(
                     t.numel for t in self.range_trees if t.is_reduction
                 )
@@ -929,16 +1189,17 @@ class MetalKernel(SIMDKernel):
                     if isinstance(total_reduction_size, sympy.Integer)
                     else self.max_threadgroup_size
                 )
-                code.writeline(
+                head.append(
                     f"[[max_total_threads_per_threadgroup({threadgroup_size})]]"
                 )
-            code.writeline("kernel void generated_kernel(")
+            head.append(f"kernel void {fn_name}(")
             with code.indent():
+                tensors = []
                 for outer, inner in self.args.output_buffers.items():
                     if outer in self.removed_buffers:
                         continue
                     dtype_str = self.dtype_to_str(V.graph.get_dtype(outer))
-                    code.writeline(f"device {dtype_str}* {inner},")
+                    tensors.append((f"device {dtype_str}*", inner, False))
                 for outer, inner in self.args.input_buffers.items():
                     dtype = V.graph.get_dtype(outer)
                     # MPS does not support float64, but scalar inputs are fine
@@ -949,27 +1210,44 @@ class MetalKernel(SIMDKernel):
                         dtype_str = "float"
                     else:
                         dtype_str = self.dtype_to_str(dtype)
-                    code.writeline(f"constant {dtype_str}* {inner},")
-                for inner in self.args.sizevars.values():
-                    code.writeline(f"constant long& {inner},")
+                    on_cpu = V.graph.is_zero_dim_cpu_buffer(outer)
+                    tensors.append((f"constant {dtype_str}*", inner, on_cpu))
+                ints = list(self.args.sizevars.values())
 
                 # Write dynamic values as inputs
                 for idx_var in idx_vars:
                     if isinstance(idx_var.numel, sympy.Integer):
                         pass
                     else:
-                        code.writeline(f"constant long& {idx_var.prefix}numel,")
+                        ints.append(f"{idx_var.prefix}numel")
+                n_args = len(tensors) + len(ints) + ("error" in self.headers)
+                pack_ints = n_args > self.max_buffer_args
+                pack_tensors = pack_ints and not V.graph.cpp_wrapper
+                params = [f"{t} {n}," for t, n, _ in tensors]
+                if pack_tensors:
+                    fields = [f"{'ulong' if c else t} {n};" for t, n, c in tensors]
+                    head = [f"struct {fn_name}_buffers {{", *fields, "};", *head]
+                    params = [f"constant {fn_name}_buffers& buffers,"]
+                int_params = [f"constant long& {n}," for n in ints]
+                if pack_ints and ints:
+                    int_params = ["constant long* int_args,"]
+                with code.indent(-1):
+                    code.writelines(head)
+                code.writelines(params + int_params)
 
                 # Add error buffer parameter if error header is used
                 if "error" in self.headers:
                     code.writeline("device c10::metal::ErrorMessages* error_buf,")
 
-                assert len(idx_vars) < 4, "Up to 3 index variables are supported"
+                if len(idx_vars) >= 4:
+                    raise AssertionError("Up to 3 index variables are supported")
                 thread_pos_dtype = (
                     f"uint{len(idx_vars)}" if len(idx_vars) > 1 else "uint"
                 )
                 thread_pos_var_name = (
-                    idx_vars[0].name if len(idx_vars) == 1 else "thread_pos"
+                    idx_vars[0].name
+                    if len(idx_vars) == 1 and not strided
+                    else "thread_pos"
                 )
                 thread_pos_suffix = "," if self.inside_reduction else ""
                 code.writeline(
@@ -981,13 +1259,47 @@ class MetalKernel(SIMDKernel):
                     )
             code.writeline(") {")
             with code.indent():
-                if len(idx_vars) > 1:
+                if pack_tensors:
+                    for metal_type, inner, on_cpu in tensors:
+                        cast = f"({metal_type})&" if on_cpu else ""
+                        code.writeline(f"{metal_type} {inner} = {cast}buffers.{inner};")
+                if pack_ints:
+                    for idx, inner in enumerate(ints):
+                        code.writeline(f"const long {inner} = int_args[{idx}];")
+                if len(idx_vars) > 1 or strided:
                     for idx, var in enumerate(idx_vars):
-                        code.writeline(
-                            f"auto {var.name} = thread_pos.{chr(120 + idx)};"
+                        pos = (
+                            f"thread_pos.{chr(120 + idx)}"
+                            if len(idx_vars) > 1
+                            else "thread_pos"
                         )
-                code.splice(self.indexing_code)
-                code.splice(self.body)
+                        if var.prefix not in strided:
+                            code.writeline(f"auto {var.name} = {pos};")
+                            continue
+                        numel = (
+                            self.sexpr(var.numel)
+                            if isinstance(var.numel, sympy.Integer)
+                            else f"{var.prefix}numel"
+                        )
+                        code.writeline(
+                            f"for ({self.index_dtype} {var.name} = {pos}; {var.name} < {numel}; {var.name} += {self.grid_stride}) {{"
+                        )
+                with code.indent(len(strided)):
+                    code.splice(self.indexing_code)
+                    code.splice(self.body)
+                    # Threads of a threadgroup share their non-reduction indices and so
+                    # iterate in lockstep; the next iteration must not overwrite threadgroup
+                    # memory that other threads are still reading.
+                    if (
+                        strided
+                        and self.inside_reduction
+                        and self.max_threadgroup_size > 1
+                    ):
+                        code.writeline(
+                            "threadgroup_barrier(metal::mem_flags::mem_threadgroup);"
+                        )
+                if strided:
+                    code.writeline("}" * len(strided))
             code.writeline("}")
 
         if V.graph.cpp_wrapper:
@@ -1015,6 +1327,7 @@ class MetalKernel(SIMDKernel):
 
         args = [*self.args.output_buffers.keys(), *self.args.input_buffers.keys()]
         args = [arg for arg in args if arg not in self.removed_buffers]
+        num_tensors = len(args)
         args += [str(v) for v in self.args.sizevars]
         arg_types = [arg_name_to_type[arg] for arg in args]
 
@@ -1032,6 +1345,13 @@ class MetalKernel(SIMDKernel):
                 args.append(str(expr))
                 arg_types.append(int)
 
+        if len(args) + ("error" in self.headers) > self.max_buffer_args:
+            tensors, ints = args[:num_tensors], args[num_tensors:]
+            if not V.graph.cpp_wrapper:
+                args = [f"[{', '.join(a)}]" for a in (tensors, ints) if a]
+            elif ints:
+                args[num_tensors:] = [f"{{{', '.join(ints)}}}"]
+                arg_types[num_tensors:] = [list]
         expr_printer = self.cexpr if V.graph.cpp_wrapper else self.pexpr
 
         def format_threads(threads: list[str], kwarg: str) -> str:
@@ -1044,10 +1364,13 @@ class MetalKernel(SIMDKernel):
         # For reduction kernels, limit the maximum size over reduction dimensions to
         # a maximum threadgroup size
         if len(self.active_range_trees()) > 0:
+            strided = self.grid_stride_prefixes()
             threads = [
                 expr_printer(
-                    sympy.Min(v.numel, self.max_threadgroup_size)  # type: ignore[misc]
+                    Min(v.numel, self.max_threadgroup_size)  # type: ignore[misc]
                     if v.is_reduction
+                    else Min(v.numel, self.grid_stride)  # type: ignore[misc]
+                    if v.prefix in strided
                     else v.numel
                 )
                 for v in self.active_range_trees()
@@ -1059,9 +1382,9 @@ class MetalKernel(SIMDKernel):
             if V.graph.cpp_wrapper:
                 raise RuntimeError("We should always have threads?")
 
-        if self.inside_reduction:
+        if self.inside_reduction and self.max_threadgroup_size > 1:
             threads = [
-                expr_printer(sympy.Min(v.numel, self.max_threadgroup_size))  # type: ignore[misc]
+                expr_printer(Min(v.numel, self.max_threadgroup_size))  # type: ignore[misc]
                 if v.is_reduction
                 else "1"
                 for v in self.active_range_trees()
@@ -1085,10 +1408,24 @@ class MetalKernel(SIMDKernel):
         wrapper.generate_kernel_call(
             name,
             args,
-            device=torch.device("mps"),
+            device=torch.device(self.device_type),
             triton=False,
             arg_types=arg_types,
         )
+
+    def device_assert_async(self, cond: CSEVariable, msg: str) -> None:
+        if V.graph.cpp_wrapper:
+            self.cse.generate(self.compute, f"if (!{cond}) return", assignment=False)
+        else:
+            self.headers.add("error")
+            self.compute.writelines(
+                [
+                    f"if (!{cond}) {{",
+                    f"    TORCH_REPORT_ERROR(error_buf, {cpp_string_literal(msg)});",
+                    "    return;",
+                    "}",
+                ]
+            )
 
     def check_bounds(
         self, expr: sympy.Expr, size: sympy.Expr, lower: bool, upper: bool
@@ -1128,37 +1465,127 @@ class MetalKernel(SIMDKernel):
 
 
 class MetalScheduling(SIMDScheduling):
+    """Scheduling for MPS: emits Metal kernels, plus external template kernels
+    (e.g. Helion) that render and emit their own Python source."""
+
     kernel_type = MetalKernel  # type: ignore[assignment]
 
-    def __init__(self, scheduler: Optional[Scheduler]) -> None:
+    def __init__(self, scheduler: Scheduler | None) -> None:
+        max_tiles = config.triton.max_tiles
+        if max_tiles is not None and max_tiles > 3:
+            raise RuntimeError(
+                "MPS requires torch._inductor.config.triton.max_tiles <= 3, "
+                f"got {max_tiles}"
+            )
         super().__init__(scheduler)
-        wrapper = V.graph.wrapper_code
-        if wrapper is not None:
-            if not V.graph.cpp_wrapper:
-                wrapper.header.splice(
-                    "from torch._inductor.runtime.runtime_utils import compile_mps_shader"
-                )
+
+    def can_fuse(self, node1: BaseSchedulerNode, node2: BaseSchedulerNode) -> bool:
+        # MPS has no Metal templates, so every template here is an external one
+        # (e.g. Helion), whose fusion hooks generate Triton code; fusing other
+        # nodes into it gives wrong results or breaks MPS wrapper codegen. Helion
+        # turns template fusion off on Metal; this covers templates that leave it
+        # on. A multi-output template still absorbs its MultiOutput children: the
+        # scheduler fuses those before asking the backend.
+        if node1.is_template() or node2.is_template():
+            WhyNoFuse(node1, node2)("MPS does not fuse into external templates")
+            return False
+        cap = MetalKernel.max_buffer_args - 1
+        too_many = node1.scheduler.fusion_prevent_too_many_reads_and_writes
+        if V.graph.cpp_wrapper and too_many(node1, node2, cap):
+            return False
+        return super().can_fuse(node1, node2)
+
+    can_fuse_vertical = can_fuse
+    can_fuse_horizontal = can_fuse
+
+    def codegen_template(
+        self,
+        template_node: BaseSchedulerNode,
+        epilogue_nodes: Sequence[BaseSchedulerNode],
+        prologue_nodes: Sequence[BaseSchedulerNode],
+        *,
+        only_gen_src_code: bool = False,
+        hint_override: int | None = None,
+    ) -> str | None:
+        # Checked before rendering, since rendering is where Helion autotunes.
+        if V.graph.cpp_wrapper:
+            raise NotImplementedError(
+                "External template kernels (e.g. Helion) are not supported on MPS "
+                "with cpp_wrapper or AOTInductor; use torch.compile with the default "
+                "Python wrapper"
+            )
+        return super().codegen_template(
+            template_node,
+            epilogue_nodes,
+            prologue_nodes,
+            only_gen_src_code=only_gen_src_code,
+            hint_override=hint_override,
+        )
 
     def define_kernel(
-        self, src_code: str, node_schedule: list[SchedulerNode], kernel: MetalKernel
+        self, src_code: str, node_schedule: list[SchedulerNode], kernel: SIMDKernel
     ) -> str:
         wrapper = V.graph.wrapper_code
         if src_code in wrapper.src_to_kernel:
-            kernel_name = wrapper.src_to_kernel[src_code]
-        else:
-            # TODO: Merge multiple kernels into a single library
-            # Either using MultiKernel concept or overriding SIMDScheduling.codegen_node_scheduling
+            return wrapper.src_to_kernel[src_code]
+
+        if not isinstance(kernel, MetalKernel):
+            # External template kernels (e.g. Helion) render their own Python source
+            # and emit it themselves, as with TritonScheduling.
+            fn_name = f"generated_kernel_{wrapper.next_kernel_suffix()}"
+            named_src = src_code.replace(
+                str(Placeholder.DESCRIPTIVE_NAME), fn_name
+            ).replace(str(Placeholder.KERNEL_NAME), fn_name)
+            _, _, kernel_path = get_path(code_hash(named_src.strip()), "py")
+            if not kernel.emit_kernel_override(
+                wrapper,
+                named_src,
+                fn_name,
+                node_schedule,
+                kernel_path,
+                get_kernel_metadata,
+            ):
+                raise NotImplementedError(
+                    f"MPS cannot emit {type(kernel).__name__}: only Metal kernels and "
+                    "kernels whose emit_kernel_override emits their source are supported"
+                )
+            wrapper.src_to_kernel[src_code] = fn_name
+            return fn_name
+
+        if V.graph.cpp_wrapper:
+            # C++ path: one library per kernel (each has a single "generated_kernel" function)
             mps_lib_name = f"mps_lib_{wrapper.next_kernel_suffix()}"
-
-            kernel_name = f"{mps_lib_name}"
+            kernel_name = mps_lib_name
             wrapper.src_to_kernel[src_code] = kernel_name
-
-            if V.graph.cpp_wrapper:
-                # For shimified version, generate source constant instead of direct instantiation
-                src_code = f"const char* {mps_lib_name}_source = " + src_code
-
+            src_code = f"const char* {mps_lib_name}_source = " + src_code
             origins, detailed_origins = get_kernel_metadata(node_schedule, wrapper)
-            metadata_comment = f"{origins}\n{detailed_origins}"
-            wrapper.define_kernel(mps_lib_name, src_code, metadata_comment, gpu=False)
+            wrapper.define_kernel(
+                mps_lib_name, src_code, f"{origins}\n{detailed_origins}", gpu=False
+            )
+            return kernel_name
 
-        return kernel_name
+        # Python path: register kernel with async_compile; wait() will compile all
+        # accumulated Metal kernels into a single library and replace each placeholder.
+        fn_name = f"generated_kernel_{wrapper.next_kernel_suffix()}"
+        wrapper.src_to_kernel[src_code] = fn_name
+
+        # Extract Metal source from compile_mps_shader('''...''') call
+        metal_src_start = "compile_mps_shader('''"
+        start = src_code.index(metal_src_start) + len(metal_src_start)
+        end = src_code.rindex("''')")
+        metal_src = src_code[start:end]
+
+        # Strip #include lines and rename the kernel function
+        body_lines = []
+        for line in metal_src.split("\n"):
+            if line.strip().startswith("#include"):
+                continue
+            body_lines.append(line.replace("generated_kernel", fn_name))
+
+        headers_repr = repr(sorted(kernel.headers))
+        wrapper.header.writeline(f"{fn_name} = async_compile.metal({fn_name!r}, '''")
+        for line in body_lines:
+            wrapper.header.writeline(line.replace("\\", "\\\\").replace("'", "\\'"))
+        wrapper.header.writeline(f"''', {headers_repr})")
+
+        return fn_name

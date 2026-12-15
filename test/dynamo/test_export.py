@@ -9,6 +9,9 @@ import functools
 import inspect
 import io
 import operator
+import os
+import subprocess
+import sys
 import unittest
 from collections.abc import Sequence
 from enum import Enum
@@ -33,6 +36,11 @@ from torch.fx.experimental.symbolic_shapes import (
 )
 from torch.testing._internal import common_utils
 from torch.testing._internal.common_device_type import instantiate_device_type_tests
+from torch.testing._internal.common_utils import (
+    HardwareClassification,
+    IS_LINUX,
+    TEST_WITH_SLOW,
+)
 
 
 @torch._dynamo.assume_constant_result
@@ -41,6 +49,8 @@ def dynamo_assume_constant_result_global_function():
 
 
 class ExportTests(torch._dynamo.test_case.TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
     # TODO(voz): Refactor to a shared test function.
     # The tests in this file are a little redundant,
     # They all take a func, run it with eager, then export it, then compare
@@ -127,6 +137,15 @@ def forward(self, x, y):
     return pytree.tree_unflatten([x], self._out_spec)""",
         )
 
+    def test_export_empty_graph_no_error(self):
+        def func(x):
+            return len(x)
+
+        exported = torch._dynamo.export(func)(torch.randn(5))
+        out_graph = exported[0]
+        result = out_graph(torch.randn(5))
+        self.assertEqual(result, 5)
+
     def test_no_tensor_computation_2(self):
         inp = torch.randn(3)
         inp2 = 2
@@ -197,7 +216,7 @@ def forward(self, x, y):
                 hit = True
                 self.assertExpectedInline(
                     guard.code_list,
-                    """["L['x'].stride()[0] == L['x'].size()[1]", "L['x'].stride()[1] == 1", "L['x'].storage_offset() == 0", "2 <= L['x'].size()[0] and L['x'].size()[0] <= 10", "2 <= L['x'].size()[1]"]""",  # noqa: B950
+                    """["L['x'].stride()[0] == L['x'].size()[1]", "L['x'].stride()[1] == 1", "L['x'].storage_offset() == 0", "2 <= L['x'].size()[0] and L['x'].size()[0] <= 10", "2 <= L['x'].size()[1]"]""",
                 )
                 break
 
@@ -384,7 +403,9 @@ def forward(self, x, y):
             _error_on_data_dependent_ops=True,
         )(*[x1, x2])
         ep = torch.export.export(fx_model, (x1, x2))
-        res = torch.compile(ep.module(), dynamic=True, fullgraph=True)(x1, x2)
+        res = torch.compile(ep.module(), backend="eager", dynamic=True, fullgraph=True)(
+            x1, x2
+        )
         self.assertTrue(torch._dynamo.utils.same(res, M()(x1, x2)))
 
     def test_dupes(self):
@@ -1133,6 +1154,109 @@ def forward(self, x, y):
                 self.assertTrue(node.meta["val"] is not None)
                 self.assertTrue(node.meta["original_aten"] is not None)
 
+    def test_fx_stack_trace_cache_locations(self):
+        def inner(x):
+            return x.sin() + x.cos()
+
+        def outer(x):
+            a = inner(x)
+            b = inner(a)
+            for _ in range(3):
+                b = b.sin()
+            return b
+
+        graphs = []
+
+        def backend(gm, _inputs):
+            graphs.append(gm)
+            return gm.forward
+
+        compiled = torch.compile(outer, backend=backend, fullgraph=True, dynamic=False)
+        for size in (3, 5, 3):
+            x = torch.arange(size, dtype=torch.float32)
+            self.assertEqual(compiled(x), outer(x))
+
+        self.assertEqual(len(graphs), 2)
+        for gm in graphs:
+            sin_nodes = [
+                node
+                for node in gm.graph.nodes
+                if node.op == "call_method" and node.target == "sin"
+            ]
+            cos_nodes = [
+                node
+                for node in gm.graph.nodes
+                if node.op == "call_method" and node.target == "cos"
+            ]
+            self.assertEqual(len(sin_nodes), 5)
+            self.assertEqual(len(cos_nodes), 2)
+            self.assertNotEqual(sin_nodes[0].stack_trace, cos_nodes[0].stack_trace)
+            self.assertNotEqual(sin_nodes[0].stack_trace, sin_nodes[1].stack_trace)
+            self.assertIs(sin_nodes[2].stack_trace, sin_nodes[3].stack_trace)
+            self.assertIs(sin_nodes[3].stack_trace, sin_nodes[4].stack_trace)
+
+    def test_fx_stack_trace_cache_distinct_callers(self):
+        def inner(x):
+            return x.sin()
+
+        def first(x):
+            return inner(x)
+
+        def second(x):
+            return inner(x)
+
+        def outer(x):
+            return first(x) + second(x)
+
+        graphs = []
+
+        def backend(gm, _inputs):
+            graphs.append(gm)
+            return gm.forward
+
+        x = torch.arange(3, dtype=torch.float32)
+        self.assertEqual(
+            torch.compile(outer, backend=backend, fullgraph=True)(x), outer(x)
+        )
+        self.assertEqual(len(graphs), 1)
+        sin_nodes = [
+            node
+            for node in graphs[0].graph.nodes
+            if node.op == "call_method" and node.target == "sin"
+        ]
+        self.assertEqual(len(sin_nodes), 2)
+        self.assertIn("in first", sin_nodes[0].stack_trace)
+        self.assertIn("in second", sin_nodes[1].stack_trace)
+        self.assertNotEqual(sin_nodes[0].stack_trace, sin_nodes[1].stack_trace)
+
+    def test_fx_stack_trace_cache_multiline_source(self):
+        def fn(x):
+            for _ in range(2):
+                x = x.sin().add(
+                    x.cos(),
+                )
+            return x
+
+        graphs = []
+
+        def backend(gm, _inputs):
+            graphs.append(gm)
+            return gm.forward
+
+        x = torch.arange(3, dtype=torch.float32)
+        self.assertEqual(torch.compile(fn, backend=backend, fullgraph=True)(x), fn(x))
+        self.assertEqual(len(graphs), 1)
+        add_nodes = [
+            node
+            for node in graphs[0].graph.nodes
+            if node.op == "call_method" and node.target == "add"
+        ]
+        self.assertEqual(len(add_nodes), 2)
+        self.assertIs(add_nodes[0].stack_trace, add_nodes[1].stack_trace)
+        self.assertIn("x.sin().add(", add_nodes[0].stack_trace)
+        if sys.version_info >= (3, 13):
+            self.assertIn("x.cos()", add_nodes[0].stack_trace)
+
     def test_export_preserves_nn_module_stack_for_get_attr(self):
         inp = torch.randn(4, 4)
 
@@ -1177,6 +1301,280 @@ def forward(self, x, y):
                 attr_access_count += 1
                 self.assertTrue(node.meta["nn_module_stack"] is not None)
         self.assertEqual(attr_access_count, 2)
+
+    def test_export_nn_module_stack_contains_module_path_prefix(self):
+        """nn_module_stack paths from Dynamo use the L['self']. prefix format.
+
+        Any downstream pass that reconstructs module hierarchy from
+        nn_module_stack (e.g. ONNX export, custom hardware backends,
+        quantisation) must know how to strip the L['self']. prefix to
+        get clean dotted module paths.  This test ensures Dynamo
+        continues to produce that format so such consumers can rely on
+        it.
+        """
+        inp = torch.randn(4, 4)
+
+        class Inner(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.linear = torch.nn.Linear(4, 4)
+
+            def forward(self, x):
+                return self.linear(x)
+
+        class Outer(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.inner = Inner()
+
+            def forward(self, x):
+                return self.inner(x)
+
+        m = Outer()
+        exported = torch._dynamo.export(m, aten_graph=False)(inp)
+        out_graph = exported[0]
+
+        found_prefixed = False
+        for node in out_graph.graph.nodes:
+            stack = node.meta.get("nn_module_stack") or {}
+            for path, _cls in stack.values():
+                if not isinstance(path, str):
+                    continue
+                if path == "L['self']":
+                    continue
+                self.assertTrue(
+                    path.startswith("L['self']."),
+                    f"Unexpected nn_module_stack path format: {path}",
+                )
+                found_prefixed = True
+                # After prefix, should have valid dotted module path
+                clean = path[len("L['self'].") :]
+                self.assertTrue(
+                    len(clean) > 0,
+                    "Module path after L['self']. prefix should not be empty",
+                )
+        self.assertTrue(
+            found_prefixed,
+            "Expected at least one nn_module_stack entry using L['self']. prefix",
+        )
+
+    def test_export_nn_module_stack_class_is_type(self):
+        """nn_module_stack class entries are actual types with __name__.
+
+        Passes that render module names (ONNX, debugging tools, custom
+        backends) access cls.__name__ on nn_module_stack entries.
+        This test ensures the class values remain real type objects,
+        not serialised strings.
+        """
+        inp = torch.randn(4, 4)
+
+        class MyBlock(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.linear = torch.nn.Linear(4, 4)
+
+            def forward(self, x):
+                return self.linear(x)
+
+        class MyModel(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.block = MyBlock()
+
+            def forward(self, x):
+                return self.block(x)
+
+        m = MyModel()
+        exported = torch._dynamo.export(m, aten_graph=False)(inp)
+        out_graph = exported[0]
+
+        found_class = False
+        for node in out_graph.graph.nodes:
+            stack = node.meta.get("nn_module_stack") or {}
+            for _path, cls in stack.values():
+                found_class = True
+                self.assertTrue(
+                    isinstance(cls, type),
+                    f"Expected a type in nn_module_stack, got {type(cls)}: {cls}",
+                )
+        self.assertTrue(found_class)
+
+    def test_export_nn_module_stack_nested_module_list(self):
+        """nn_module_stack reflects ModuleList child indices in paths.
+
+        Models with nn.ModuleList (e.g. transformer layers) produce
+        numeric path components like 'layers.0', 'layers.1'.  Passes
+        that detect repeated identical blocks rely on these numeric
+        components being present and structurally consistent across
+        repeated children.
+        """
+        n_blocks = 3
+        inp = torch.randn(4, 4)
+
+        class Block(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.linear = torch.nn.Linear(4, 4)
+
+            def forward(self, x):
+                return self.linear(x)
+
+        class Model(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.layers = torch.nn.ModuleList([Block() for _ in range(n_blocks)])
+
+            def forward(self, x):
+                for layer in self.layers:
+                    x = layer(x)
+                return x
+
+        m = Model()
+        exported = torch._dynamo.export(m, aten_graph=False)(inp)
+        out_graph = exported[0]
+
+        # Collect all module paths that reference layers.N
+        layer_indices = set()
+        for node in out_graph.graph.nodes:
+            stack = node.meta.get("nn_module_stack") or {}
+            for path, _cls in stack.values():
+                if not isinstance(path, str):
+                    continue
+                # Strip L['self']. if present
+                clean = path
+                clean = clean.removeprefix("L['self'].")
+                # Match "layers.N" components
+                if clean.startswith("layers."):
+                    parts = clean.split(".")
+                    if len(parts) >= 2 and parts[1].isdigit():
+                        layer_indices.add(int(parts[1]))
+
+        self.assertEqual(
+            layer_indices,
+            set(range(n_blocks)),
+            f"Expected all {n_blocks} ModuleList children to appear in nn_module_stack paths",
+        )
+
+    def test_export_nn_module_stack_ordering_outermost_to_innermost(self):
+        """nn_module_stack entries are ordered outermost to innermost.
+
+        Consumers that reconstruct module trees iterate nn_module_stack
+        in insertion order (dict ordering) to walk from the root toward
+        the leaf.  This test validates that deeper modules always appear
+        later in the ordered dict.
+        """
+        inp = torch.randn(4, 4)
+
+        def model_creator(depth: int) -> torch.nn.Module:
+            class Chain(torch.nn.Module):
+                def __init__(self, level: int):
+                    super().__init__()
+                    # For depth N, chain of modules is Root.level_0..level_{N-2}; final leaf is .linear
+                    if level == depth - 2:
+                        self.linear = torch.nn.Linear(4, 4)
+                    else:
+                        self._next_name = f"level_{level + 1}"
+                        setattr(self, self._next_name, Chain(level + 1))
+
+                def forward(self, x):
+                    if hasattr(self, "linear"):
+                        return self.linear(x)
+                    return getattr(self, self._next_name)(x)
+
+            class Root(torch.nn.Module):
+                def __init__(self):
+                    super().__init__()
+                    self.level_0 = Chain(level=0)
+
+                def forward(self, x):
+                    return self.level_0(x)
+
+            return Root()
+
+        for depth in (3, 6, 9):
+            with self.subTest(depth=depth):
+                m = model_creator(depth)
+                exported = torch._dynamo.export(m, aten_graph=False)(inp)
+                out_graph = exported[0]
+
+                max_stack_len = 0
+                for node in out_graph.graph.nodes:
+                    stack = node.meta.get("nn_module_stack") or {}
+                    if len(stack) < 2:
+                        continue
+                    max_stack_len = max(max_stack_len, len(stack))
+                    paths = []
+                    for path, _cls in stack.values():
+                        if isinstance(path, str):
+                            clean = path
+                            if clean.startswith("L['self']."):
+                                clean = clean[len("L['self'].") :]
+                            elif clean == "L['self']":
+                                clean = ""
+                            paths.append(clean)
+                    # Prefix-chain invariant: each path extends its predecessor
+                    for k in range(1, len(paths)):
+                        if not paths[k - 1]:
+                            # Root (empty string) is prefix of everything
+                            continue
+                        self.assertTrue(
+                            paths[k].startswith(paths[k - 1] + "."),
+                            f"Path {paths[k]!r} is not a child of {paths[k - 1]!r}",
+                        )
+                # The deepest node should reflect the full nesting chain
+                self.assertGreaterEqual(
+                    max_stack_len,
+                    depth,
+                    f"Expected max nn_module_stack depth >= {depth} for model with depth={depth}",
+                )
+
+    def test_export_source_fn_stack_entries_have_valid_targets(self):
+        """source_fn_stack entries are indexable sequences starting with (str, target, ...).
+
+        The target is either a string method name or an object with a
+        __name__ attribute, depending on the operation kind.
+        """
+        inp = torch.randn(4, 4)
+
+        class MyModule(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.linear = torch.nn.Linear(4, 4)
+
+            def forward(self, x):
+                return self.linear(x).relu()
+
+        m = MyModule()
+        exported = torch._dynamo.export(m, aten_graph=False)(inp)
+        out_graph = exported[0]
+
+        found_stack = False
+        for node in out_graph.graph.nodes:
+            if node.op in {"placeholder", "output"}:
+                continue
+            sfn_stack = node.meta.get("source_fn_stack", [])
+            if not sfn_stack:
+                continue
+            found_stack = True
+
+            # Must be a list/tuple of list/tuple entries
+            self.assertIsInstance(sfn_stack, (list, tuple))
+            for entry in sfn_stack:
+                self.assertIsInstance(entry, (list, tuple))
+                self.assertGreaterEqual(
+                    len(entry),
+                    2,
+                    f"source_fn_stack entry should have >= 2 elements: {entry}",
+                )
+                # First element is a string name
+                self.assertIsInstance(entry[0], str)
+                # Method targets are strings; function and class targets have __name__.
+                fn_or_cls = entry[1]
+                self.assertTrue(
+                    isinstance(fn_or_cls, str) or hasattr(fn_or_cls, "__name__"),
+                    f"source_fn_stack entry[1] ({fn_or_cls}) is neither a str nor named",
+                )
+        self.assertTrue(found_stack, "Expected at least one source_fn_stack entry")
 
     def test_export_compare_optimize_with_make_fx(self):
         inp = torch.tensor([0.1, 0.1])
@@ -1926,7 +2324,7 @@ def forward(self, x):
     ge = sym_size_int_1 >= 2;  sym_size_int_1 = None
     _assert_scalar_default = torch.ops.aten._assert_scalar.default(ge, "Runtime assertion failed for expression u0 >= 2 on node 'ge'");  ge = _assert_scalar_default = None
     getitem_2 = cond[0];  cond = None
-    return pytree.tree_unflatten([getitem_2], self._out_spec)""",  # noqa: B950
+    return pytree.tree_unflatten([getitem_2], self._out_spec)""",
             )
             self.assertExpectedInline(
                 out_graph.cond_true_0.code.strip(),
@@ -2873,7 +3271,7 @@ def forward(self, x):
 
     def test_list_contains(self):
         def func(x):
-            assert x.size(-1) in [4, 5, 6], "bad"
+            assert x.size(-1) in [4, 5, 6], "bad"  # noqa: S101
             return x + x
 
         inps = (torch.randn(1, 5),)
@@ -2891,8 +3289,8 @@ def forward(self, x):
 
     def test_list_not_contains(self):
         def func(x):
-            assert x.size(0) not in [4, 5, 6], "bad1"
-            assert "monkey" not in ["cow", "pig"], "bad2"
+            assert x.size(0) not in [4, 5, 6], "bad1"  # noqa: S101
+            assert "monkey" not in ["cow", "pig"], "bad2"  # noqa: S101
             return x + x
 
         inps = (torch.randn(1, 5),)
@@ -3027,7 +3425,7 @@ def forward(self, x):
     @config.patch(assume_static_by_default=False)
     def test_export_persist_assert(self):
         def f(x):
-            assert x[0].sum() > 4, "Shape must be more than 4"
+            assert x[0].sum() > 4, "Shape must be more than 4"  # noqa: S101
             return x.cos() + x.sin()
 
         gm, _ = torch._dynamo.export(f, aten_graph=True, tracing_mode="symbolic")(
@@ -3834,7 +4232,7 @@ def forward(self, pred, x):
     cond_false_0 = self.cond_false_0
     cond = torch.ops.higher_order.cond(l_pred_, cond_true_0, cond_false_0, (a, b, l_x_, d, c));  l_pred_ = cond_true_0 = cond_false_0 = a = b = l_x_ = d = c = None
     getitem = cond[0];  cond = None
-    return pytree.tree_unflatten([getitem], self._out_spec)""",  # noqa: B950,E122
+    return pytree.tree_unflatten([getitem], self._out_spec)""",
         )
 
         self.assertExpectedInline(
@@ -4363,8 +4761,8 @@ def forward(self, x):
         gm_edit.recompile()
 
         expected = [
-            """x = torch.sin(l_x_)""",
-            """cos = torch.cos(l_stack0_)""",
+            """sin = torch.sin(l_x_)""",
+            """cos = torch.cos(l_nested_frame_values_0_1_)""",
         ]
 
         def test_backend(gm: torch.fx.GraphModule, example_inputs):
@@ -4399,7 +4797,7 @@ def forward(self, x):
     _enter_inference_mode = torch.autograd.grad_mode._enter_inference_mode(True)
     add = l_args_0_ + 1;  l_args_0_ = None
     _exit_inference_mode = torch.autograd.grad_mode._exit_inference_mode(_enter_inference_mode);  _enter_inference_mode = _exit_inference_mode = None
-    return pytree.tree_unflatten([add], self._out_spec)""",  # NOQA: B950
+    return pytree.tree_unflatten([add], self._out_spec)""",
         )
         self.assertEqual(out.requires_grad, False)
         with self.assertRaisesRegex(
@@ -4422,7 +4820,7 @@ def forward(self, x):
     _enter_inference_mode = torch.autograd.grad_mode._enter_inference_mode(False)
     add = l_args_0_ + 1;  l_args_0_ = None
     _exit_inference_mode = torch.autograd.grad_mode._exit_inference_mode(_enter_inference_mode);  _enter_inference_mode = _exit_inference_mode = None
-    return pytree.tree_unflatten([add], self._out_spec)""",  # NOQA: B950
+    return pytree.tree_unflatten([add], self._out_spec)""",
         )
 
         inp = torch.randn(2, 2)
@@ -4444,7 +4842,7 @@ def forward(self, x):
     _enter_inference_mode = torch.autograd.grad_mode._enter_inference_mode(True)
     add = l_x_ + 1;  l_x_ = None
     _exit_inference_mode = torch.autograd.grad_mode._exit_inference_mode(_enter_inference_mode);  _enter_inference_mode = _exit_inference_mode = None
-    return pytree.tree_unflatten([add], self._out_spec)""",  # NOQA: B950
+    return pytree.tree_unflatten([add], self._out_spec)""",
         )
         inp = torch.randn(2, 2, requires_grad=True)
         out = gm(inp)
@@ -4497,7 +4895,7 @@ def forward(self, x, b, y):
     x = l_x_.clone();  l_x_ = None
     x[l_b_] = l_y_;  setitem = x;  l_b_ = l_y_ = setitem = None
     _exit_inference_mode = torch.autograd.grad_mode._exit_inference_mode(_enter_inference_mode);  _enter_inference_mode = _exit_inference_mode = None
-    return pytree.tree_unflatten([x], self._out_spec)""",  # NOQA: B950
+    return pytree.tree_unflatten([x], self._out_spec)""",
         )
 
         gm, _ = torch._dynamo.export(fn)(x, b, y)
@@ -4570,7 +4968,42 @@ def forward(self, x, b, y):
         self.assertEqual(ref, res)
 
 
+class ExportTestsSubprocess(torch._dynamo.test_case.TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
+    def test_strict_export_under_pythonoptimize(self):
+        env = dict(os.environ)
+        env["PYTHONOPTIMIZE"] = "1"
+        code = """\
+import torch
+model = torch.nn.Linear(2, 3)
+example_input = torch.randn(1, 2)
+ep = torch.export.export(model, args=(example_input,), strict=True)
+out_export = ep.module()(example_input)
+out_orig = model(example_input)
+torch.testing.assert_close(out_export, out_orig)
+"""
+        result = subprocess.run(
+            [sys.executable, "-c", code],
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(
+            result.returncode,
+            0,
+            msg=lambda msg: (
+                f"{msg}\nstrict export under PYTHONOPTIMIZE=1 failed: stdout={result.stdout!r} stderr={result.stderr!r}"
+            ),
+        )
+
+
 class ExportTestsDevice(torch._dynamo.test_case.TestCase):
+    hw_classification = HardwareClassification.ACCELERATOR
+
+    @unittest.skipIf(
+        IS_LINUX or TEST_WITH_SLOW, "https://github.com/pytorch/pytorch/issues/181344"
+    )
     def test_export_with_parameters(self, device):
         class MyModule(torch.nn.Module):
             def __init__(self) -> None:
@@ -4637,8 +5070,9 @@ class ExportTestsDevice(torch._dynamo.test_case.TestCase):
 
 
 common_utils.instantiate_parametrized_tests(ExportTests)
-devices = ["cuda", "hpu"]
-instantiate_device_type_tests(ExportTestsDevice, globals(), only_for=devices)
+instantiate_device_type_tests(
+    ExportTestsDevice, globals(), except_for="cpu", allow_xpu=True
+)
 
 if __name__ == "__main__":
     from torch._dynamo.test_case import run_tests

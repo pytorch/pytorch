@@ -28,15 +28,11 @@ from torch.ao.quantization import (
     float_qparams_weight_only_qconfig,
     get_default_qat_qconfig,
     get_default_qat_qconfig_mapping,
-    get_default_qconfig,
     get_default_qconfig_mapping,
     PerChannelMinMaxObserver,
     propagate_qconfig_,
     QConfig,
     QConfigMapping,
-    quantize,
-    quantize_dynamic_jit,
-    quantize_jit,
     QuantStub,
     QuantType,
     QuantWrapper,
@@ -47,9 +43,8 @@ from torch.ao.quantization.quantization_mappings import (
     get_default_qconfig_propagation_list,
 )
 
-from torch.jit.mobile import _load_for_lite_interpreter
 from torch.testing._internal.common_quantized import override_quantized_engine
-from torch.testing._internal.common_utils import TEST_WITH_ROCM, TestCase
+from torch.testing._internal.common_utils import add_skip_condition, TEST_WITH_ROCM, TestCase
 
 try:
     from torch.ao.ns.fx.ns_types import NSSingleResultValuesType, NSSubgraph
@@ -74,12 +69,11 @@ import io
 import os
 
 import unittest
-from typing import Any, Optional, Union
+from typing import Any
 from collections.abc import Callable
 
 import numpy as np
 import torch._dynamo as torchdynamo
-from torch.testing import FileCheck
 
 
 class NodeSpec:
@@ -362,6 +356,9 @@ def skipIfNoFBGEMM(fn):
         else:
             fn(*args, **kwargs)
 
+    add_skip_condition(
+        wrapper, lambda cls: "fbgemm" not in torch.backends.quantized.supported_engines, reason
+    )
     return wrapper
 
 
@@ -502,10 +499,6 @@ except ImportError:
 skip_if_no_torchvision = unittest.skipIf(not HAS_TORCHVISION, "no torchvision")
 
 
-def get_script_module(model, tracing, data):
-    return torch.jit.trace(model, data) if tracing else torch.jit.script(model)
-
-
 def lengths_to_offsets(t, offset_type=np.int64, use_begin_offset=True):
     """
     Convert lengths to offsets for embedding_bag
@@ -518,7 +511,9 @@ def lengths_to_offsets(t, offset_type=np.int64, use_begin_offset=True):
     return tt[1:]
 
 
-def _group_quantize_tensor(w, n_bit=4, q_group_size=16):
+def _group_quantize_tensor(
+    w, n_bit=4, q_group_size=16, reverse_nibble_order=False
+):
     if w.dim() != 2:
         raise AssertionError(f"expected w.dim() == 2, got {w.dim()}")
     w = w.transpose(0, 1).contiguous()
@@ -551,7 +546,10 @@ def _group_quantize_tensor(w, n_bit=4, q_group_size=16):
 
     out = out.to(dtype=torch.int32).reshape(w.shape)
     if out.device != torch.device("cpu"):
-        out = (out[::, ::2] << 4 | out[::, 1::2]).to(torch.uint8)
+        if reverse_nibble_order:
+            out = (out[::, 1::2] << 4 | out[::, ::2]).to(torch.uint8)
+        else:
+            out = (out[::, ::2] << 4 | out[::, 1::2]).to(torch.uint8)
 
     # Scales and zeros for the same q-group should be contiguous, so we can
     # load as a 32-bit word
@@ -866,93 +864,6 @@ class QuantizationTestCase(TestCase):
                     packed_params.param.__getstate__()[0][0], wt_dtype_map[dtype]
                 )
 
-    def checkScriptable(self, orig_mod, calib_data, check_save_load=False):
-        scripted = torch.jit.script(orig_mod)
-        self._checkScriptable(orig_mod, scripted, calib_data, check_save_load)
-
-        # Use first calib_data entry as trace input
-        traced = torch.jit.trace(orig_mod, calib_data[0])
-        self._checkScriptable(orig_mod, traced, calib_data, check_save_load)
-
-    # Call this twice: once for a scripted module and once for a traced module
-    def _checkScriptable(self, orig_mod, script_mod, calib_data, check_save_load):
-        self._checkModuleCorrectnessAgainstOrig(orig_mod, script_mod, calib_data)
-
-        # Test save/load
-        buffer = io.BytesIO()
-        torch.jit.save(script_mod, buffer)
-
-        buffer.seek(0)
-        loaded_mod = torch.jit.load(buffer)
-        # Pending __get_state_ and __set_state__ support
-        # See tracking task https://github.com/pytorch/pytorch/issues/23984
-        if check_save_load:
-            self._checkModuleCorrectnessAgainstOrig(orig_mod, loaded_mod, calib_data)
-
-    def _checkModuleCorrectnessAgainstOrig(self, orig_mod, test_mod, calib_data):
-        for inp in calib_data:
-            ref_output = orig_mod(*inp)
-            scripted_output = test_mod(*inp)
-            self.assertEqual(scripted_output, ref_output)
-
-    def checkGraphModeOp(
-        self,
-        module,
-        inputs,
-        quantized_op,
-        tracing=False,
-        debug=False,
-        check=True,
-        eval_mode=True,
-        dynamic=False,
-        qconfig=None,
-    ):
-        if debug:
-            print("Testing:", str(module))
-        qconfig_dict = {"": get_default_qconfig(torch.backends.quantized.engine)}
-
-        if eval_mode:
-            module = module.eval()
-        if dynamic:
-            qconfig_dict = {"": default_dynamic_qconfig if qconfig is None else qconfig}
-        model = get_script_module(module, tracing, inputs[0]).eval()
-        if debug:
-            print("input graph:", model.graph)
-        models = {}
-        outputs = {}
-        for debug in [True, False]:
-            if dynamic:
-                models[debug] = quantize_dynamic_jit(model, qconfig_dict, debug=debug)
-                # make sure it runs
-                outputs[debug] = models[debug](inputs)
-            else:
-                # module under test can contain in-place ops, and we depend on
-                # input data staying constant for comparisons
-                inputs_copy = copy.deepcopy(inputs)
-                models[debug] = quantize_jit(
-                    model,
-                    qconfig_dict,
-                    test_only_eval_fn,
-                    [inputs_copy],
-                    inplace=False,
-                    debug=debug,
-                )
-                # make sure it runs
-                outputs[debug] = models[debug](*inputs[0])
-
-        if debug:
-            print("debug graph:", models[True].graph)
-            print("non debug graph:", models[False].graph)
-
-        if check:
-            # debug and non-debug option should have the same numerics
-            self.assertEqual(outputs[True], outputs[False])
-
-            # non debug graph should produce quantized op
-            FileCheck().check(quantized_op).run(models[False].graph)
-
-        return models[False]
-
     def checkGraphModuleNodes(
         self,
         graph_module,
@@ -1067,7 +978,7 @@ class QuantizationTestCase(TestCase):
 
             def _get_underlying_op_type(
                 node: Node, gm: GraphModule
-            ) -> Union[Callable, str]:
+            ) -> Callable | str:
                 if node.op == "call_module":
                     mod = getattr(gm, node.target)
                     return type(mod)
@@ -1391,9 +1302,6 @@ class QuantizationTestCase(TestCase):
             embedding_unpack(loaded_qemb._packed_params._packed_weight),
         )
 
-        # Test JIT serialization
-        self.checkScriptable(qemb, [inputs], check_save_load=True)
-
         # Test from_float call
         if is_emb_bag:
             float_embedding = torch.nn.EmbeddingBag(
@@ -1429,59 +1337,6 @@ class QuantizationTestCase(TestCase):
         q_embeddingbag(*inputs)
 
         self.assertTrue(expected_name in str(q_embeddingbag))
-
-
-class QuantizationLiteTestCase(QuantizationTestCase):
-    def _create_quantized_model(self, model_class: type[torch.nn.Module], **kwargs):
-        # Creates quantized model for testing mobile script modules
-        qengine = "qnnpack"
-        with override_quantized_engine(qengine):
-            # FIXME(rec): shouldn't qconfig be passed to quantize?
-            qconfig = torch.ao.quantization.get_default_qconfig(qengine)  # noqa: F841
-            model = model_class(**kwargs)
-            model = quantize(model, test_only_eval_fn, [self.calib_data])
-
-        return model
-
-    def _compare_script_and_mobile(self, model: torch.nn.Module, input: torch.Tensor):
-        # Compares the numerical outputs for script and lite modules
-        qengine = "qnnpack"
-        with override_quantized_engine(qengine):
-            script_module = torch.jit.script(model)
-            script_module_result = script_module(input)
-
-            max_retry = 5
-            for retry in range(1, max_retry + 1):
-                # retries `max_retry` times; breaks iff succeeds else throws exception
-                try:
-                    buffer = io.BytesIO(
-                        script_module._save_to_buffer_for_lite_interpreter()
-                    )
-                    buffer.seek(0)
-                    mobile_module = _load_for_lite_interpreter(buffer)
-
-                    mobile_module_result = mobile_module(input)
-
-                    torch.testing.assert_close(
-                        script_module_result, mobile_module_result
-                    )
-                    mobile_module_forward_result = mobile_module.forward(input)
-                    torch.testing.assert_close(
-                        script_module_result, mobile_module_forward_result
-                    )
-
-                    mobile_module_run_method_result = mobile_module.run_method(
-                        "forward", input
-                    )
-                    torch.testing.assert_close(
-                        script_module_result, mobile_module_run_method_result
-                    )
-                except AssertionError as e:
-                    if retry == max_retry:
-                        raise e
-                    else:
-                        continue
-                break
 
 
 # Below are a series of toy models to use in testing quantization
@@ -2478,8 +2333,8 @@ class ManualEmbeddingBagLinear(nn.Module):
     def forward(
         self,
         input: torch.Tensor,
-        offsets: Optional[torch.Tensor] = None,
-        per_sample_weights: Optional[torch.Tensor] = None,
+        offsets: torch.Tensor | None = None,
+        per_sample_weights: torch.Tensor | None = None,
     ):
         x = self.emb(input, offsets, per_sample_weights)
         x = self.quant(x)
@@ -3249,11 +3104,17 @@ class TestHelperModules:
             x = self.relu(self.fc(x))
             return x
 
-def _static_reference_quantized_linear_module(N, K, bias, example_input):
+def _static_quantized_linear_module(
+    N,
+    K,
+    bias,
+    example_input,
+    epilogue="none",
+    output_dtype=torch.float32,
+):
     """
-    Generate a linear module with quantize-dequantize (reference quantized)
+    Generate a linear module using onednn.qlinear_pointwise directly
     with static quantization parameters (no choose_qparams at runtime).
-    A simulation to PT2E quantization in Torchao.
     It is used to test fusion and lowering passes in Inductor for X86 CPU.
     Input quantization limit is 0-127 to avoid overflow on old platforms.
     Params:
@@ -3261,11 +3122,24 @@ def _static_reference_quantized_linear_module(N, K, bias, example_input):
         K: input feature dimension
         bias: boolean flag to indicate whether linear module has bias
         example_input: example input tensor to get scale/zero point
+        epilogue: oneDNN qlinear pointwise post op, e.g. none/relu/gelu
+        output_dtype: output dtype used by onednn.qlinear_pointwise
     Return:
-        An instance of the reference quantized linear module
+        An instance of the quantized linear module
     """
+    if epilogue not in ("none", "relu", "gelu"):
+        raise AssertionError(f"Unsupported epilogue: {epilogue}")
+
     class Model(torch.nn.Module):
-        def __init__(self, N, K, bias, example_input):
+        def __init__(
+            self,
+            N,
+            K,
+            bias,
+            example_input,
+            epilogue,
+            output_dtype,
+        ):
             super().__init__()
             self.x_scale, self.x_zp = torch.ops.quantized_decomposed.choose_qparams.tensor(
                 example_input,
@@ -3291,9 +3165,97 @@ def _static_reference_quantized_linear_module(N, K, bias, example_input):
                 dtype=torch.int8,
             )
 
+            if bias:
+                self.b = self.linear.bias
+            else:
+                self.b = None
+
+            self.y_scale = 1.0
+            self.y_zp = 0
+            self.output_dtype = output_dtype
+            self.post_op = epilogue
+            self.unary_post_op_args = ()
+            self.post_op_algo = "none"
+
         def forward(self, x):
-            dqw = torch.ops.quantized_decomposed.dequantize_per_channel.default(
-                self.qw,
+            qw_packed = torch.ops.onednn.qlinear_prepack(self.qw, None)
+            if x.is_floating_point():
+                qx = torch.ops.quantized_decomposed.quantize_per_tensor.default(
+                    x,
+                    self.x_scale,
+                    self.x_zp,
+                    quant_min=0,
+                    quant_max=255,
+                    dtype=torch.uint8,
+                )
+            else:
+                qx = x
+            return torch.ops.onednn.qlinear_pointwise.default(
+                qx,
+                self.x_scale,
+                self.x_zp,
+                qw_packed,
+                self.w_scales,
+                self.w_zps,
+                self.b,
+                self.y_scale,
+                self.y_zp,
+                self.output_dtype,
+                self.post_op,
+                self.unary_post_op_args,
+                self.post_op_algo,
+            )
+
+    return Model(N, K, bias, example_input, epilogue, output_dtype).eval()
+
+
+def _static_quantized_linear_binary_module(
+    N,
+    K,
+    bias,
+    example_input,
+    example_binary_input,
+    binary_post_op="add",
+    epilogue="none",
+    output_dtype=torch.float32,
+):
+    if epilogue not in ("none", "relu"):
+        raise AssertionError(f"Unsupported epilogue: {epilogue}")
+    if binary_post_op not in ("add", "sum"):
+        raise AssertionError(f"Unsupported binary post op: {binary_post_op}")
+
+    class Model(torch.nn.Module):
+        def __init__(
+            self,
+            N,
+            K,
+            bias,
+            example_input,
+            example_binary_input,
+            binary_post_op,
+            epilogue,
+            output_dtype,
+        ):
+            super().__init__()
+            self.x_scale, self.x_zp = torch.ops.quantized_decomposed.choose_qparams.tensor(
+                example_input,
+                quant_min=0,
+                quant_max=127,
+                eps=torch.finfo(torch.float32).eps,
+                dtype=torch.uint8,
+            )
+            self.x_scale, self.x_zp = (
+                self.x_scale.detach().item(),
+                self.x_zp.detach().item(),
+            )
+            self.linear = torch.nn.Linear(K, N, bias)
+            self.w_scales, self.w_zps = torch.ops.quantized_decomposed.choose_qparams_per_token(
+                self.linear.weight, dtype=torch.int8
+            )
+            self.w_scales = self.w_scales.detach().to(torch.float32).squeeze()
+            self.w_zps = self.w_zps.detach().to(torch.int64).squeeze()
+            self.qw = torch.ops.quantized_decomposed.quantize_per_channel.default(
+                self.linear.weight,
                 self.w_scales,
                 self.w_zps,
                 axis=0,
@@ -3301,23 +3263,79 @@ def _static_reference_quantized_linear_module(N, K, bias, example_input):
                 quant_max=127,
                 dtype=torch.int8,
             )
-            quantize_per_tensor_default = torch.ops.quantized_decomposed.quantize_per_tensor.default(
-                x,
-                self.x_scale,
-                self.x_zp,
-                quant_min=0,
-                quant_max=127,
-                dtype=torch.uint8,
-            )
-            dequantize_per_tensor_default = torch.ops.quantized_decomposed.dequantize_per_tensor.default(
-                quantize_per_tensor_default,
-                self.x_scale,
-                self.x_zp,
-                quant_min=0,
-                quant_max=127,
-                dtype=torch.uint8,
-            )
-            linear = torch.ops.aten.linear.default(dequantize_per_tensor_default, dqw, self.linear.bias)
-            return linear
 
-    return Model(N, K, bias, example_input).eval()
+            if bias:
+                self.b = self.linear.bias
+            else:
+                self.b = None
+
+            if output_dtype in (torch.uint8, torch.int8):
+                # Calibrate output quantization params from an eager reference of this binary op.
+                # This mirrors the pre-pass graphs where uint8 outputs have non-trivial y_scale/y_zp.
+                example_out = self.linear(example_input) + example_binary_input
+                qmin, qmax, qdtype = (0, 127, torch.uint8)
+                if output_dtype == torch.int8:
+                    qmin, qmax, qdtype = (-128, 127, torch.int8)
+                y_scale, y_zp = torch.ops.quantized_decomposed.choose_qparams.tensor(
+                    example_out,
+                    quant_min=qmin,
+                    quant_max=qmax,
+                    eps=torch.finfo(torch.float32).eps,
+                    dtype=qdtype,
+                )
+                self.y_scale, self.y_zp = y_scale.detach().item(), y_zp.detach().item()
+            else:
+                self.y_scale, self.y_zp = 1.0, 0
+
+            self.output_dtype = output_dtype
+            self.binary_post_op = binary_post_op
+            self.binary_alpha = 1.0
+            self.unary_post_op = epilogue
+            self.unary_post_op_args = ()
+            self.unary_post_op_algo = ""
+
+        def forward(self, x, other):
+            qw_packed = torch.ops.onednn.qlinear_prepack(self.qw, None)
+            other_scale, other_zp = 1.0, 0
+            if x.is_floating_point():
+                qx = torch.ops.quantized_decomposed.quantize_per_tensor.default(
+                    x,
+                    self.x_scale,
+                    self.x_zp,
+                    quant_min=0,
+                    quant_max=127,
+                    dtype=torch.uint8,
+                )
+            else:
+                qx = x
+            return torch.ops.onednn.qlinear_pointwise.binary(
+                qx,
+                self.x_scale,
+                self.x_zp,
+                qw_packed,
+                self.w_scales,
+                self.w_zps,
+                other,
+                self.b,
+                self.y_scale,
+                self.y_zp,
+                self.output_dtype,
+                other_scale,
+                other_zp,
+                self.binary_post_op,
+                self.binary_alpha,
+                self.unary_post_op,
+                self.unary_post_op_args,
+                self.unary_post_op_algo,
+            )
+
+    return Model(
+        N,
+        K,
+        bias,
+        example_input,
+        example_binary_input,
+        binary_post_op,
+        epilogue,
+        output_dtype,
+    ).eval()

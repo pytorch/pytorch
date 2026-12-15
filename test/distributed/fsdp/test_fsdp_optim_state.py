@@ -5,7 +5,7 @@ import sys
 from collections.abc import Callable
 from copy import deepcopy
 from enum import auto, Enum
-from typing import Any, Optional
+from typing import Any
 
 import torch
 import torch.nn as nn
@@ -28,11 +28,13 @@ from torch.distributed.fsdp.fully_sharded_data_parallel import (
     StateDictType,
 )
 from torch.distributed.optim import _NamedOptimizer
+from torch.nn.parallel import DistributedDataParallel as DDP
 from torch.testing._internal.common_distributed import skip_if_lt_x_gpu
 from torch.testing._internal.common_fsdp import (
+    DEVICE_TYPE,
     DEVICEInitMode,
     FSDPInitMode,
-    FSDPTest,
+    FSDPTestContinuous,
     TransformerWithSharedParams,
 )
 from torch.testing._internal.common_utils import (
@@ -43,6 +45,7 @@ from torch.testing._internal.common_utils import (
 )
 
 
+device_type = DEVICE_TYPE
 STATE_DICT_TYPES = [StateDictType.FULL_STATE_DICT, StateDictType.SHARDED_STATE_DICT]
 
 if not dist.is_available():
@@ -78,7 +81,8 @@ class Bias(torch.nn.Module):
 
     def __init__(self, dim: int) -> None:
         super().__init__()
-        assert dim > 0
+        if not (dim > 0):
+            raise AssertionError(f"Expected dim > 0, but got {dim}")
         torch.manual_seed(0)
         self.bias = torch.nn.Parameter(torch.randn((dim,)))
 
@@ -99,7 +103,10 @@ class BlockA(torch.nn.Module):
 
     def __init__(self, in_dim: int, out_dim: int) -> None:
         super().__init__()
-        assert all(v > 0 for v in (in_dim, out_dim))
+        if not all(v > 0 for v in (in_dim, out_dim)):
+            raise AssertionError(
+                f"Expected in_dim > 0 and out_dim > 0, but got in_dim={in_dim}, out_dim={out_dim}"
+            )
         torch.manual_seed(0)
         self.bias_module0 = Bias(out_dim)
         self.weight = torch.nn.Parameter(torch.randn((in_dim, out_dim)))
@@ -127,7 +134,10 @@ class BlockB(torch.nn.Module):
 
     def __init__(self, in_dim: int, out_dim: int) -> None:
         super().__init__()
-        assert all(v > 0 for v in (in_dim, out_dim))
+        if not all(v > 0 for v in (in_dim, out_dim)):
+            raise AssertionError(
+                f"Expected in_dim > 0 and out_dim > 0, but got in_dim={in_dim}, out_dim={out_dim}"
+            )
         torch.manual_seed(0)
         self.weight = torch.nn.Parameter(torch.randn((in_dim, out_dim)))
         self.bias_module0 = Bias(out_dim)
@@ -175,9 +185,9 @@ class NestedModel(torch.nn.Module):
     @staticmethod
     def wrap(
         model: torch.nn.Module,
-        group: Optional[dist.ProcessGroup] = None,
+        group: dist.ProcessGroup | None = None,
         ignore_modules: bool = False,
-        fsdp_kwargs: Optional[dict[str, Any]] = None,
+        fsdp_kwargs: dict[str, Any] | None = None,
     ) -> torch.nn.Module:
         if fsdp_kwargs is None:
             fsdp_kwargs = {}
@@ -213,8 +223,8 @@ class NestedModel(torch.nn.Module):
     @staticmethod
     def wrap_alt(
         model: torch.nn.Module,
-        group: Optional[dist.ProcessGroup] = None,
-        fsdp_kwargs: Optional[dict[str, Any]] = None,
+        group: dist.ProcessGroup | None = None,
+        fsdp_kwargs: dict[str, Any] | None = None,
     ) -> torch.nn.Module:
         if fsdp_kwargs is None:
             fsdp_kwargs = {}
@@ -259,12 +269,16 @@ class NestedModel(torch.nn.Module):
         for i in range(1, len(param_ids)):
             diff = param_ids[i] - param_ids[i - 1]
             if diff != 1:
-                assert diff > 1, f"Invalid IDs: {param_ids[i - 1]} {param_ids[i]}"
+                if not (diff > 1):
+                    raise AssertionError(
+                        f"Invalid IDs: {param_ids[i - 1]} {param_ids[i]}"
+                    )
                 unmanaged_param_id = param_ids[i - 1] + 1
                 break
         if unmanaged_param_id == -1:
             unmanaged_param_id = len(param_ids)  # last ID skipped
-        assert unmanaged_param_id >= 0, "One parameter ID should be skipped"
+        if not (unmanaged_param_id >= 0):
+            raise AssertionError("One parameter ID should be skipped")
         # Add a state entry for the unmanaged parameter
         state_device = next(iter(next(iter(osd["state"].values())).values())).device
         osd["state"][unmanaged_param_id] = {
@@ -305,10 +319,10 @@ class TestDummyModel(torch.nn.Module):
         return self.net4(self.net3(self.net2(self.net1(x))))
 
     def get_input(self):
-        return torch.rand(8, 8, device="cuda")
+        return torch.rand(8, 8, device=device_type)
 
 
-class TestFSDPOptimState(FSDPTest):
+class TestFSDPOptimState(FSDPTestContinuous):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self._model_class = {
@@ -320,12 +334,12 @@ class TestFSDPOptimState(FSDPTest):
         self,
         wrap: bool,
         wrap_alt: bool = False,  # ignored if `wrap=False`
-        device: torch.device = torch.device("cuda"),
+        device: torch.device = torch.device(device_type),
         group=None,
         optim_class: type[torch.optim.Optimizer] = torch.optim.Adam,
         use_multiple_param_groups: bool = False,
         use_diff_optim_inputs: bool = False,
-        fsdp_kwargs: Optional[dict[str, Any]] = None,
+        fsdp_kwargs: dict[str, Any] | None = None,
     ):
         model = NestedModel().to(device)
         if wrap:
@@ -354,7 +368,7 @@ class TestFSDPOptimState(FSDPTest):
     def _init_transformer_model(
         self,
         wrap: bool,
-        device: torch.device = torch.device("cuda"),
+        device: torch.device = torch.device(device_type),
         group=None,
         optim_class: type[torch.optim.Optimizer] = torch.optim.Adam,
         use_multiple_param_groups: bool = False,
@@ -381,7 +395,7 @@ class TestFSDPOptimState(FSDPTest):
         self,
         model: torch.nn.Module,
         optim: torch.optim.Optimizer,
-        device: torch.device = torch.device("cuda"),
+        device: torch.device = torch.device(device_type),
         num_iters: int = 1,
     ) -> list[float]:
         """Performs a forward pass, backward pass, and optimizer step
@@ -424,7 +438,8 @@ class TestFSDPOptimState(FSDPTest):
             if type(value1) is not type(value2):
                 return False
             if torch.is_tensor(value1):  # tensor state
-                assert torch.is_tensor(value2)
+                if not torch.is_tensor(value2):
+                    raise AssertionError("Expected value2 to be a tensor")
                 # Check the values on CPU to be device-agnostic
                 value1 = value1.cpu()
                 value2 = value2.cpu()
@@ -447,7 +462,8 @@ class TestFSDPOptimState(FSDPTest):
         If ``check_same_param_keys=True``, then checks that the parameter keys
         match (e.g. when both should be parameter names), and does not check
         the parameter keys otherwise."""
-        assert "state" in ref_osd
+        if "state" not in ref_osd:
+            raise AssertionError("Expected 'state' in ref_osd")
         self.assertTrue("state" in fsdp_osd)
         ref_osd_state = ref_osd["state"]
         fsdp_osd_state = {
@@ -460,7 +476,7 @@ class TestFSDPOptimState(FSDPTest):
             fsdp_osd_param_ids = set(fsdp_osd_state.keys())
             self.assertTrue(
                 ref_osd_param_ids == fsdp_osd_param_ids,
-                f"Rank {self.rank}: {(ref_osd_param_ids, fsdp_osd_param_ids)}",
+                lambda msg: f"{msg}\nRank {self.rank}: {(ref_osd_param_ids, fsdp_osd_param_ids)}",
             )
             # Check state values are the same
             for param_id, param_state in fsdp_osd_state.items():
@@ -496,7 +512,8 @@ class TestFSDPOptimState(FSDPTest):
         "param_groups" part. If ``check_same_param_keys=True`, then checks that
         the parameter keys match (e.g. when both should be parameter names),
         and does not check the parameter keys otherwise."""
-        assert "param_groups" in ref_osd
+        if "param_groups" not in ref_osd:
+            raise AssertionError("Expected 'param_groups' in ref_osd")
         self.assertTrue("param_groups" in full_osd)
         ref_osd_param_groups = ref_osd["param_groups"]
         full_osd_param_groups = full_osd["param_groups"]
@@ -592,7 +609,8 @@ class TestFSDPOptimState(FSDPTest):
         ref_osd = optim2.state_dict()
         # Check the losses to eliminate model drift as a source of error
         for i, (l1, l2) in enumerate(zip(losses1, losses2)):
-            assert l1 == l2, f"Losses differ on iter {i}: {l1:.5f} {l2:.5f}"
+            if l1 != l2:
+                raise AssertionError(f"Losses differ on iter {i}: {l1:.5f} {l2:.5f}")
         # Do not check the parameter keys since the full/sharded optimizer state
         # dict uses parameter names, while the non-wrapped equivalent uses
         # parameter IDs
@@ -614,7 +632,7 @@ class TestFSDPOptimState(FSDPTest):
         :meth:`full_optim_state_dict` match those of :meth:`state_dict` with
         full ``state_dict_type`` for a non-FSDP-root model with nested FSDP
         instances and ignored modules."""
-        device = torch.device("cuda")
+        device = torch.device(device_type)
         model = NestedModel().to(device)
         wrapped_model = NestedModel.wrap(model, ignore_modules=True)
         # Add checkpointing to ensure optim_state_dict and state_dict strip out
@@ -639,7 +657,7 @@ class TestFSDPOptimState(FSDPTest):
         """Tests that :meth:`full_optim_state_dict` raises an error when
         nonzero ranks are missing the optimizer state for parameters on rank
         0."""
-        device = torch.device("cuda")
+        device = torch.device(device_type)
         model = NestedModel.wrap(NestedModel().to(device), None)
         optim_input = list(model.parameters())
         if self.rank != 0:
@@ -1134,6 +1152,8 @@ class TestFSDPOptimState(FSDPTest):
         # As a sanity check, check that we can load and run a few iterations
         optim2.load_state_dict(sharded_osd2)
         self._step_model(model2, optim2, num_iters=num_iters)
+        if halve_world_size:
+            dist.destroy_process_group(new_group)
 
     @skip_if_lt_x_gpu(2)
     @parametrize("state_dict_type", STATE_DICT_TYPES)
@@ -1192,7 +1212,7 @@ class TestFSDPOptimState(FSDPTest):
             fsdp_osd = FSDP.sharded_optim_state_dict(model, optim)
         # Create a new model with the same structure but additional unmanaged
         # parameters, representing the model for which we want to load
-        device = torch.device("cuda")
+        device = torch.device(device_type)
         model = NestedModel().to(device)
         model, unmanaged_params = NestedModel.wrap_with_unmanaged_params(
             model,
@@ -1449,7 +1469,7 @@ class TestFSDPOptimState(FSDPTest):
         self,
         should_check_method_fn: Callable[[str], bool],
         context_fn: Callable,
-        fsdp_kwargs: Optional[dict[str, Any]],
+        fsdp_kwargs: dict[str, Any] | None,
     ):
         """
         Runs through all optimizer state checkpointing APIs with a context
@@ -1550,7 +1570,7 @@ class TestFSDPOptimState(FSDPTest):
                 # is tensor or float
                 return self.relu(self.lin2(x))
 
-        model = Model().cuda()
+        model = Model().to(device_type)
         model.lin1 = FSDP(model.lin1)
         model.lin2 = FSDP(model.lin2)
         fsdp_model = FSDP(model)
@@ -1559,7 +1579,7 @@ class TestFSDPOptimState(FSDPTest):
         )  # or any optimizer with "step"
 
         # Run an iteration to construct optimizer state
-        device = torch.device("cuda")
+        device = torch.device(device_type)
         inp = torch.randn((2, 5), device=device)
         loss = fsdp_model(inp).sum()
         loss.backward()
@@ -1602,7 +1622,7 @@ class TestFSDPOptimState(FSDPTest):
             def __init__(self) -> None:
                 super().__init__()
                 torch.manual_seed(0)
-                self.dense = FSDP(DenseModel().cuda(), use_orig_params=True)
+                self.dense = FSDP(DenseModel().to(device_type), use_orig_params=True)
                 if dist.get_rank() == 0:
                     self.sparse0 = nn.Sequential(nn.Linear(8, 8), nn.ReLU())
                 else:
@@ -1616,7 +1636,7 @@ class TestFSDPOptimState(FSDPTest):
                 dist.all_reduce(sparse)
                 return self.dense(sparse)
 
-        models = [FakeMPModel().cuda(), FakeMPModel().cuda()]
+        models = [FakeMPModel().to(device_type), FakeMPModel().to(device_type)]
         optims = [
             torch.optim.Adam(models[0].parameters(), lr=1e-2),
             _NamedOptimizer(
@@ -1630,7 +1650,7 @@ class TestFSDPOptimState(FSDPTest):
         state_dicts = []
 
         # Train one batch and see if optim_state_dict are the same.
-        batch = torch.rand(5, 8, device=torch.device("cuda"))
+        batch = torch.rand(5, 8, device=torch.device(device_type))
         for model, optim in zip(models, optims):
             # Eagerly initialize the states
             for param in model.parameters():
@@ -1652,7 +1672,7 @@ class TestFSDPOptimState(FSDPTest):
 
         # Make optim1 has a different state.
         for _ in range(5):
-            batch = torch.rand(5, 8).cuda()
+            batch = torch.rand(5, 8).to(device_type)
             loss = models[1](batch).sum()
             loss.backward()
             optims[1].step()
@@ -1682,11 +1702,11 @@ class TestFSDPOptimState(FSDPTest):
             def forward(self, x):
                 return self.net1(x)
 
-        model = FSDP(SimpleModel().cuda())
+        model = FSDP(SimpleModel().to(device_type))
         optim = torch.optim.Adam(model.parameters(), lr=1e-2)
 
         # Train one step to save original optimizer state dict and original optimizer param groups.
-        batch = torch.rand(3, 2, device=torch.device("cuda"))
+        batch = torch.rand(3, 2, device=torch.device(device_type))
         for param in model.parameters():
             if param.requires_grad:
                 t = torch.zeros_like(param)
@@ -1735,7 +1755,7 @@ class TestFSDPOptimState(FSDPTest):
 
     @skip_if_lt_x_gpu(2)
     def test_with_empty_optimizer_state(self):
-        model = FSDP(TestDummyModel().cuda())
+        model = FSDP(TestDummyModel().to(device_type))
         optim = torch.optim.Adam(model.parameters(), lr=1e-2)
         state_dict = optim.state_dict()
         gathered_state_dict = FSDP.optim_state_dict(model, optim)
@@ -1844,10 +1864,12 @@ class TestFSDPOptimState(FSDPTest):
         # As a sanity check, check that we can load and run a few iterations
         optim2.load_state_dict(sharded_osd2)
         self._step_model(model2, optim2, num_iters=num_iters)
+        if halve_world_size:
+            dist.destroy_process_group(new_group)
 
     @skip_if_lt_x_gpu(2)
     def test_interface_arguments(self):
-        model = FSDP(TestDummyModel().cuda())
+        model = FSDP(TestDummyModel().to(device_type))
         optim = torch.optim.Adam(model.parameters(), lr=1e-2)
 
         def step():
@@ -1873,7 +1895,7 @@ class TestFSDPOptimState(FSDPTest):
         for state in osd["state"].values():
             for s in state.values():
                 self.assertFalse(isinstance(s, ShardedTensor))
-                self.assertFalse(s.is_cuda)
+                self.assertFalse(s.device.type in ("cuda", "xpu"))
 
         # Test sharded state_dict without offload_to_cpu
         with FSDP.state_dict_type(
@@ -1889,7 +1911,9 @@ class TestFSDPOptimState(FSDPTest):
                         continue
                     self.assertTrue(isinstance(s, ShardedTensor))
                     if s._local_shards[0]:
-                        self.assertTrue(s._local_shards[0].tensor.is_cuda)
+                        self.assertEqual(
+                            s._local_shards[0].tensor.device.type, device_type
+                        )
 
         # Test full state_dict with rank0_only
         with FSDP.state_dict_type(
@@ -1909,13 +1933,15 @@ class TestFSDPOptimState(FSDPTest):
                     for s in state.values():
                         if s.dim() == 0:
                             continue
-                        self.assertFalse(s.is_cuda)
+                        self.assertFalse(s.is_cuda or s.is_xpu)
                         self.assertFalse(isinstance(s, ShardedTensor))
 
     @skip_if_lt_x_gpu(2)
     def test_state_dict_with_none_tensor_state(self):
         def _run_test(use_orig_params, optimizer_has_tensor_state):
-            model = FSDP(TestDummyModel().cuda(), use_orig_params=use_orig_params)
+            model = FSDP(
+                TestDummyModel().to(device_type), use_orig_params=use_orig_params
+            )
             optimizer_cls = (
                 torch.optim.Adam if optimizer_has_tensor_state else torch.optim.SGD
             )
@@ -1951,7 +1977,7 @@ class TestFSDPOptimState(FSDPTest):
     def test_with_no_shard(self):
         def _run_test(use_orig_params: bool) -> None:
             model = FSDP(
-                TestDummyModel().cuda(),
+                TestDummyModel().to(device_type),
                 sharding_strategy=ShardingStrategy.NO_SHARD,
                 use_orig_params=use_orig_params,
             )
@@ -1978,7 +2004,7 @@ class TestFSDPOptimState(FSDPTest):
 
     @skip_if_lt_x_gpu(2)
     def test_no_grad(self):
-        model = TestDummyModel(no_grad=True).cuda()
+        model = TestDummyModel(no_grad=True).to(device_type)
         fsdp_model = FSDP(deepcopy(model), use_orig_params=True)
         fsdp_optim = torch.optim.Adam(fsdp_model.parameters(), lr=1e-2)
 
@@ -2007,6 +2033,101 @@ class TestFSDPOptimState(FSDPTest):
                 orig_state_dict,
                 check_same_param_keys=True,
             )
+
+    @skip_if_lt_x_gpu(2)
+    def test_full_optim_state_dict_cpu_offload_on_cpu_model(self):
+        """
+        Tests full optimizer state dict on CPU FSDP so ``exp_avg``, ``exp_avg_sq``,
+        and ``max_exp_avg_sq`` keep distinct storage and exact values.
+        """
+        gloo_pg = dist.new_group(backend="gloo")
+        try:
+            self.run_subtests(
+                {
+                    "offload_to_cpu": [True, False],
+                    "rank0_only": [True, False],
+                },
+                self._test_full_optim_state_dict_cpu_offload_on_cpu_model,
+                gloo_pg,
+            )
+        finally:
+            dist.destroy_process_group(gloo_pg)
+
+    def _test_full_optim_state_dict_cpu_offload_on_cpu_model(
+        self,
+        gloo_pg: dist.ProcessGroup,
+        offload_to_cpu: bool,
+        rank0_only: bool,
+    ):
+        torch.manual_seed(0)
+        base_model = nn.Sequential(nn.Linear(8, 4), nn.Linear(4, 2))
+        ref_model = DDP(deepcopy(base_model), process_group=gloo_pg)
+        fsdp_model = FSDP(
+            deepcopy(base_model),
+            process_group=gloo_pg,
+            device_id=torch.device("cpu"),
+            use_orig_params=True,
+        )
+        ref_optim = torch.optim.AdamW(ref_model.parameters(), amsgrad=True)
+        fsdp_optim = torch.optim.AdamW(fsdp_model.parameters(), amsgrad=True)
+
+        for step in range(2):
+            torch.manual_seed(42 + self.rank * 10 + step)
+            inp = torch.randn(2, 8)
+            for model, optim in ((ref_model, ref_optim), (fsdp_model, fsdp_optim)):
+                optim.zero_grad()
+                model(inp).sum().backward()
+                optim.step()
+
+        ref_osd = ref_optim.state_dict()
+        ref_state_by_fqn = {
+            fqn: ref_osd["state"][idx]
+            for idx, (fqn, _) in enumerate(ref_model.module.named_parameters())
+        }
+        orig_fsdp_osd = deepcopy(fsdp_optim.state_dict())
+
+        loaded_optim = torch.optim.AdamW(fsdp_model.parameters(), amsgrad=True)
+        with FSDP.state_dict_type(
+            fsdp_model,
+            StateDictType.FULL_STATE_DICT,
+            optim_state_dict_config=FullOptimStateDictConfig(
+                offload_to_cpu=offload_to_cpu,
+                rank0_only=rank0_only,
+            ),
+        ):
+            osd = FSDP.optim_state_dict(fsdp_model, fsdp_optim, group=gloo_pg)
+            FSDP.optim_state_dict_to_load(
+                fsdp_model,
+                loaded_optim,
+                deepcopy(osd),
+                load_directly=True,
+                group=gloo_pg,
+            )
+
+        if self.rank == 0 or not rank0_only:
+            self.assertEqual(set(osd["state"].keys()), set(ref_state_by_fqn.keys()))
+            seen_storages: set[int] = set()
+            for fqn, ref_state in ref_state_by_fqn.items():
+                state = osd["state"][fqn]
+                self.assertEqual(set(state.keys()), set(ref_state.keys()))
+                for state_name, ref_val in ref_state.items():
+                    val = state[state_name]
+                    self.assertEqual(val.device, torch.device("cpu"))
+                    self.assertEqual(val, ref_val)
+                    if val.dim() > 0:
+                        storage_ptr = val.untyped_storage().data_ptr()
+                        self.assertNotIn(storage_ptr, seen_storages)
+                        seen_storages.add(storage_ptr)
+                self.assertFalse(torch.equal(state["exp_avg"], state["exp_avg_sq"]))
+                self.assertFalse(torch.equal(state["exp_avg"], state["max_exp_avg_sq"]))
+        else:
+            self.assertEqual(osd, {})
+
+        self._check_same_state(
+            loaded_optim.state_dict(),
+            orig_fsdp_osd,
+            check_same_param_keys=True,
+        )
 
 
 instantiate_parametrized_tests(TestFSDPOptimState)

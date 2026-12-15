@@ -19,7 +19,9 @@ def get_offset_for_next_block(
 
 @triton.jit
 def get_bounded_indices(indices, max_len=None):
-    return indices % max_len if max_len is not None else indices
+    # Keeps score_mod / mask_mod loads from captured buffers in bounds when a block extends past max_len.
+    # Out-of-range positions are masked or never stored, so any in-bounds index works.
+    return tl.minimum(indices, max_len - 1) if max_len is not None else indices
 
 @triton.jit
 def load_checked_block(block_ptr, IS_DIVISIBLE: tl.constexpr, SAFE_HEAD_DIM: tl.constexpr):
@@ -43,10 +45,11 @@ def load_checked_2d(
     IS_DIVISIBLE_N: tl.constexpr,
     M_LEN: tl.constexpr,
     N_LEN: tl.constexpr,
+    INDEX_DTYPE: tl.constexpr,
 ):
     # Calculate final pointer if strides are provided
     if stride_m is not None and stride_n is not None:
-        ptr = ptr + offs_m[:, None] * stride_m + offs_n[None, :] * stride_n
+        ptr = ptr + offs_m[:, None].to(INDEX_DTYPE) * stride_m + offs_n[None, :].to(INDEX_DTYPE) * stride_n
 
     # Handle all masking cases
     if not IS_DIVISIBLE_M and not IS_DIVISIBLE_N:

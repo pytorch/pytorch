@@ -12,20 +12,13 @@ import operator
 import os
 import re
 import tempfile
+import threading
 from abc import ABC, abstractmethod
 from enum import auto, Enum
 from itertools import chain
-from typing import (
-    Any,
-    cast,
-    ClassVar,
-    Generic,
-    NamedTuple,
-    Optional,
-    TYPE_CHECKING,
-    Union,
-)
-from typing_extensions import Self, TypeVar
+from textwrap import dedent
+from typing import Any, cast, ClassVar, Generic, NamedTuple, Self, TYPE_CHECKING
+from typing_extensions import TypeVar
 
 import sympy
 
@@ -35,6 +28,7 @@ from torch._prims_common import ELEMENTWISE_TYPE_PROMOTION_KIND
 from torch.utils import _pytree as pytree
 from torch.utils._config_module import ConfigModule
 from torch.utils._ordered_set import OrderedSet
+from torch.utils._sympy.functions import Max
 from torch.utils._sympy.numbers import int_oo
 from torch.utils._sympy.printers import PythonPrinter as _PythonPrinter
 from torch.utils._sympy.symbol import free_symbol_is_type, symbol_is_type, SymT
@@ -70,7 +64,7 @@ from ..virtualized import (
 
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterator, MutableMapping, Sequence
+    from collections.abc import Callable, Iterator, Mapping, MutableMapping, Sequence
 
     from torch.fx import GraphModule
 
@@ -82,9 +76,9 @@ if TYPE_CHECKING:
     from .wrapper import PythonWrapperCodegen
 
     _T = TypeVar("_T")
-    SchedulingConstructor = Callable[[Optional[Scheduler]], BaseScheduling]
+    SchedulingConstructor = Callable[[Scheduler | None], BaseScheduling]
     WrapperConstructor = type[PythonWrapperCodegen]
-    SymbolLike = Union[str, sympy.Symbol]
+    SymbolLike = str | sympy.Symbol
 
     # OpVarT should really be Union[CSEVariable, str], however this
     # causes typing errors in subclasses (defined in other files).
@@ -161,7 +155,7 @@ class CodegenSymbol(ABC):
         pass
 
     @abstractmethod
-    def get_example(self) -> Union[torch.Tensor, sympy.Symbol]:
+    def get_example(self) -> torch.Tensor | sympy.Symbol:
         pass
 
 
@@ -208,11 +202,14 @@ class WorkspaceArg(CodegenSymbol):
 
     @staticmethod
     def maximum(a: WorkspaceArg, b: WorkspaceArg) -> WorkspaceArg:
-        assert (
+        if not (
             a.dtype == b.dtype and a.device == b.device and a.inner_name == b.inner_name
-        )
+        ):
+            raise AssertionError(
+                "WorkspaceArg.maximum requires matching dtype, device, and inner_name"
+            )
         return WorkspaceArg(
-            count=sympy.Max(a.count, b.count),
+            count=Max(a.count, b.count),
             zero_mode=WorkspaceZeroMode.combine(a.zero_mode, b.zero_mode),
             dtype=a.dtype,
             device=a.device,
@@ -229,7 +226,7 @@ class WorkspaceArg(CodegenSymbol):
     def get_dtype(self) -> torch.dtype:
         return self.dtype
 
-    def get_example(self) -> Union[torch.Tensor, sympy.Symbol]:
+    def get_example(self) -> torch.Tensor | sympy.Symbol:
         return self.get_layout().get_example()
 
     def get_layout(self) -> FixedLayout:
@@ -270,12 +267,21 @@ class WorkspaceArg(CodegenSymbol):
 
 
 class TritonScratchWorkspace:
-    def __init__(self, size: int, generate_dtype_str: Callable[..., str]):
+    def __init__(
+        self,
+        size: int,
+        generate_dtype_str: Callable[..., str],
+        generate_device_type_str: Callable[..., str],
+    ):
         self.size = size
         self._generate_dtype_str = generate_dtype_str
+        self._generate_device_type_str = generate_device_type_str
 
     def generate_dtype_str(self) -> str:
         return self._generate_dtype_str()
+
+    def generate_device_type_str(self) -> str:
+        return self._generate_device_type_str()
 
 
 @dataclasses.dataclass
@@ -284,7 +290,7 @@ class TensorArg:
     buffer: str
     dtype: torch.dtype
     offset: sympy.Expr = sympy.S.Zero  # c++ only
-    alias_of: Optional[str] = None  # halide only
+    alias_of: str | None = None  # halide only
 
 
 @dataclasses.dataclass
@@ -293,7 +299,7 @@ class SizeArg:
     expr: sympy.Expr
 
     @property
-    def alias_of(self) -> Optional[str]:
+    def alias_of(self) -> str | None:
         return None
 
 
@@ -306,35 +312,88 @@ class ConstexprArg:
 class TMADescriptorArg:
     name: str
     api_type: str  # "experimental" or "stable"
-    block_shape: Optional[list[sympy.Expr]]  # only needed for "stable"
-    dtype: Optional[torch.dtype]  # only needed for "stable"
+    block_shape: list[sympy.Expr] | None  # only needed for "stable"
+    dtype: torch.dtype | None  # only needed for "stable"
 
 
 @dataclasses.dataclass
 class DeviceCodegen:
     scheduling: SchedulingConstructor
     wrapper_codegen: WrapperConstructor
-    cpp_wrapper_codegen: Optional[WrapperConstructor] = None
-    fx_wrapper_codegen: Optional[WrapperConstructor] = None
+    cpp_wrapper_codegen: WrapperConstructor | None = None
+    fx_wrapper_codegen: WrapperConstructor | None = None
 
 
-KernelArgType = Union[WorkspaceArg, TensorArg, SizeArg, TMADescriptorArg, ConstexprArg]
+KernelArgType = WorkspaceArg | TensorArg | SizeArg | TMADescriptorArg | ConstexprArg
+
+# Device index to emit into generated code: either a literal compile-time index, or a
+# code expression evaluated at run time (e.g. current_device_idx_expr() under
+# compile-on-one-rank).
+DeviceIdx = int | str
+AtenCShimOpInfo = dict[str, str | dict[str, list[str] | str]]
 
 device_codegens: dict[str, DeviceCodegen] = {}
 
 
 class DeviceOpOverrides:
+    r"""Backend-specific hooks used by Inductor's wrapper code generation."""
+
+    def get_aten_c_shim_ops(self) -> Mapping[str, AtenCShimOpInfo] | None:
+        r"""Return this backend's compile-time ATen C shim table.
+
+        None uses the shared torchgen table. A mapping replaces it for
+        FallbackKernel dispatch, scalar preparation and ABI version selection:
+        overloads absent from it use runtime lookup, so an empty mapping sends
+        every ATen FallbackKernel there. Keys are overloads such as
+        ``aten.mul.Tensor``; values use torchgen's ABI version metadata format.
+        The backend must provide the shim symbols it declares. Other generated
+        shim calls, such as ``get_c_shim_func_name``, are not governed by this
+        table. This does not generate shims or modify the shared table. Treat
+        the returned mapping as read-only and keep it stable throughout a
+        compilation.
+        """
+        return None
+
+    def uses_gpu_cpp_wrapper(self) -> bool:
+        """Explicitly opt into the CUDA/XPU-style C++ wrapper two-pass path.
+
+        Using, registering, or inheriting from a CppWrapperGpu-style class does
+        not imply this capability. MPS and MTIA use GPU-style wrapper classes
+        but do not require the CUDA/XPU lazy-autotune JIT+AOT path solely for
+        that reason.
+        """
+        return False
+
     def import_get_raw_stream_as(self, name: str) -> str:
         raise NotImplementedError
 
-    def set_device(self, device_idx: int) -> str:
+    def set_device(self, device_idx: DeviceIdx) -> str:
         raise NotImplementedError
 
     def synchronize(self) -> str:
         raise NotImplementedError
 
-    def device_guard(self, device_idx: int) -> str:
+    def device_guard(self, device_idx: DeviceIdx) -> str:
         raise NotImplementedError
+
+    def current_device_idx_expr(self) -> str:
+        # Runtime expression evaluating to the current device index. Used under
+        # compile-on-one-rank so the wrapper resolves its device at run time
+        # (rank-agnostic) instead of baking the compile-time index. Only CUDA/ROCm
+        # implements this today; raise something actionable rather than a bare
+        # NotImplementedError from deep inside device-context codegen.
+        raise RuntimeError(
+            f"compile-on-one-rank (device-as-parameter) is not supported on "
+            f"{type(self).__name__}: it has no current_device_idx_expr(), so the "
+            f"generated wrapper would bake the compile-time device index and not be "
+            f"rank-portable."
+        )
+
+    def current_stream(self) -> str:
+        raise NotImplementedError
+
+    def stream_handle(self, stream_name: str) -> str:
+        return f"{stream_name}.native_handle"
 
     def cpp_device_guard(self) -> str:
         raise NotImplementedError
@@ -357,6 +416,9 @@ class DeviceOpOverrides:
     def kernel_driver(self) -> str:
         raise NotImplementedError
 
+    def cpp_kernel_launch_supports_pdl(self) -> bool:
+        return False
+
     def cpp_stream_type(self) -> str:
         raise NotImplementedError
 
@@ -369,19 +431,52 @@ class DeviceOpOverrides:
     def cpp_device_ptr(self) -> str:
         raise NotImplementedError
 
+    def aten_device_type(self) -> str:
+        """Return the C++ ATen DeviceType expression for this device.
+
+        The returned value must use the ``at::k...`` form, for example
+        ``at::kPrivateUse1``.
+        """
+        raise NotImplementedError
+
     def tma_descriptor_helpers(self) -> str:
         raise NotImplementedError
 
     def cpp_scratch(
-        self, idx: int, workspace: TritonScratchWorkspace, prefix: Optional[str] = None
-    ) -> Optional[tuple[list[str], str]]:
+        self, idx: int, workspace: TritonScratchWorkspace, prefix: str | None = None
+    ) -> tuple[list[str], str] | None:
         # optionally return (scratch definition, arg name)
         raise NotImplementedError
 
 
+class NoOpDeviceOpOverrides(DeviceOpOverrides):
+    def import_get_raw_stream_as(self, name: str) -> str:
+        return dedent(
+            """
+            def get_raw_stream(_):
+                return 0
+            """
+        )
+
+    def cpp_kernel_type(self) -> str:
+        return "void*"
+
+    def set_device(self, device_idx: DeviceIdx) -> str:
+        return "pass"
+
+    def synchronize(self) -> str:
+        return "pass"
+
+    def device_guard(self, device_idx: DeviceIdx) -> str:
+        return "torch._ops.contextlib.nullcontext()"
+
+
+# Thread-safe lazy initialization for device op overrides
+device_op_overrides_lock = threading.RLock()
 device_op_overrides_dict: dict[str, DeviceOpOverrides] = {}
-custom_backend_passes: dict[str, Optional[CustomGraphModulePass]] = {}
-custom_backend_codegen_configs: dict[str, Optional[ConfigModule]] = {}
+_device_op_overrides_initialized = False
+custom_backend_passes: dict[str, CustomGraphModulePass | None] = {}
+custom_backend_codegen_configs: dict[str, ConfigModule | None] = {}
 
 
 # The code generated by Inductor consists of two main parts: kernel code and wrapper code.
@@ -409,10 +504,10 @@ def register_backend_for_device(
     device: str,
     device_scheduling: SchedulingConstructor,
     device_wrapper_codegen: WrapperConstructor,
-    device_cpp_wrapper_codegen: Optional[WrapperConstructor] = None,
-    device_fx_wrapper_codegen: Optional[WrapperConstructor] = None,
-    device_custom_pass: Optional[CustomGraphModulePass] = None,
-    device_custom_config: Optional[ConfigModule] = None,
+    device_cpp_wrapper_codegen: WrapperConstructor | None = None,
+    device_fx_wrapper_codegen: WrapperConstructor | None = None,
+    device_custom_pass: CustomGraphModulePass | None = None,
+    device_custom_config: ConfigModule | None = None,
 ) -> None:
     device_codegens[device] = DeviceCodegen(
         device_scheduling,
@@ -422,16 +517,21 @@ def register_backend_for_device(
     )
     custom_backend_passes[device] = device_custom_pass
     if device_custom_config:
-        assert (
+        if not (
             isinstance(device_custom_config, ConfigModule)
             and device_custom_config is not config
-        ), (
-            f"{device_custom_config=} cannot be the same as the default inductor config {config=}"
-        )
+        ):
+            raise AssertionError(
+                f"{device_custom_config=} cannot be the same as the default inductor config {config=}"
+            )
     custom_backend_codegen_configs[device] = device_custom_config
 
 
+DEFAULT_MAX_INLINE_CONSTANT_NUMEL = 8
+
+
 class BackendFeature(Enum):
+    # The backend generates ForeachKernelSchedulerNodes: foreach and combo kernels
     FOREACH = auto()
     BUCKETIZE = auto()
     INPLACE_BUFFERS = auto()
@@ -442,10 +542,40 @@ class BackendFeature(Enum):
     PREFER_STORE_LOOP_ORDER = auto()
     TRITON_TEMPLATES = auto()
     REDUCE_TO_SINGLE_ELEMENT = auto()
+    INDIRECT_INDEXING = auto()
+    # Opted-in ops cast Python scalars directly to the arithmetic compute dtype.
+    OPMATH_SCALAR_CASTING = auto()
+    # The backend wants load/store indices affine in the loop variables, so
+    # Inductor avoids ModularIndexing/FloorDiv (InductorChoices.use_modular_indexing).
+    PREFER_AFFINE_INDEXING = auto()
+    # The backend's scheduling implements codegen_mix_order_reduction and may
+    # decline a pair in can_fuse_mix_order. Read on CUDA and XPU only.
+    MIX_ORDER_REDUCTION = auto()
+    # The backend emits online_softmax_reduce, which prepare_softmax_online
+    # lowers to, scalar and split into (max, sum) partials. Read on CUDA and XPU.
+    ONLINE_SOFTMAX = auto()
+    # Opt-in for a backend that get_current_backend() does not call "triton",
+    # "cpp" or "mps": CSEProxy._default records op result dtypes and shapes from
+    # the operands' and fills in a missing dtype on a returned CSE variable. The
+    # backend must give masked and dot results, which are left out, a dtype and
+    # shape, as it does for its loads and reductions: an untyped operand would
+    # promote as the default dtype.
+    DTYPE_SHAPE_PROPAGATION = auto()
+    # Opt-in for a backend not called "triton": upcast_compute_type computes
+    # fp16/bf16 in fp32 under config.triton.codegen_upcast_to_fp32.
+    UPCAST_TO_FP32 = auto()
+    # Opt-in for a backend that is_triton(), "mps" and cpu's "cpp" do not cover:
+    # argmax and argmin over several dims and max_pool/fractional_max_pool offsets
+    # over 2-D/3-D windows give reduction() (value, int64 row-major index) pairs,
+    # and it must return that index (ties to the smaller one, NaN wins), not its
+    # loop's index. Where the index is the row-major index over the body's
+    # reduction ranges, Scheduler.codegen (remove_redundant_argreduce_indices)
+    # passes the bare value, and reduction() must return that row-major index.
+    LOGICAL_INDEX_ARGREDUCE = auto()
 
 
 def get_backend_features(
-    device: Union[torch.device, str, None],
+    device: torch.device | str | None,
 ) -> OrderedSet[BackendFeature]:
     if device is None:
         return OrderedSet()
@@ -453,58 +583,135 @@ def get_backend_features(
     if isinstance(device, torch.device):
         device_type = device.type
     else:
-        assert isinstance(device, str), type(device)
+        if not isinstance(device, str):
+            raise AssertionError(type(device))
         device_type = device
         device = torch.device(device_type)
     scheduling_ctor = get_scheduling_for_device(device_type)
-    assert scheduling_ctor
+    if not scheduling_ctor:
+        # A device without a scheduling, such as meta, generates no kernels:
+        # its lowerings, which ask for features (every reduction asks for
+        # LOGICAL_INDEX_ARGREDUCE), get none, as from is_triton(). A kernel on
+        # it still fails in Scheduler.create_backend.
+        return OrderedSet()
     scheduling = scheduling_ctor(None)
-    return scheduling.get_backend_features(device)
+    features = OrderedSet(scheduling.get_backend_features(device))
+    if device_type == "cuda":
+        features.add(BackendFeature.OPMATH_SCALAR_CASTING)
+    return features
 
 
 def has_backend_feature(
-    device: Union[torch.device, str, None], feature: BackendFeature
+    device: torch.device | str | None, feature: BackendFeature
 ) -> bool:
     """See also V.graph.has_feature"""
-    assert isinstance(feature, BackendFeature)
+    if not isinstance(feature, BackendFeature):
+        raise AssertionError(f"expected BackendFeature, got {type(feature)}")
     return feature in get_backend_features(device)
 
 
-def get_scheduling_for_device(device: str) -> Optional[SchedulingConstructor]:
+def get_max_inline_constant_numel(device: torch.device) -> int:
+    """Size limit for lowering a 1-D constant on ``device`` to literals."""
+    init_backend_registration()
+    scheduling_ctor = get_scheduling_for_device(device.type)
+    if scheduling_ctor is None:
+        return DEFAULT_MAX_INLINE_CONSTANT_NUMEL
+    return scheduling_ctor(None).max_inline_constant_numel(device)
+
+
+def get_scheduling_for_device(device: str) -> SchedulingConstructor | None:
     return device_codegens[device].scheduling if device in device_codegens else None
 
 
 def get_wrapper_codegen_for_device(
     device: str, cpp_wrapper: bool = False, fx_wrapper: bool = False
-) -> Optional[WrapperConstructor]:
+) -> WrapperConstructor | None:
     if device in device_codegens:
         wrapper_codegen_obj: DeviceCodegen = device_codegens[device]
         if fx_wrapper:
             return wrapper_codegen_obj.fx_wrapper_codegen
         elif cpp_wrapper:
-            return wrapper_codegen_obj.cpp_wrapper_codegen
+            cpp_wrapper_codegen = wrapper_codegen_obj.cpp_wrapper_codegen
+            # allow_stack_allocation is a per-compile config, so the arrayref CPU
+            # wrapper must follow the current config value rather than whatever it
+            # happened to be at first registration (see init_backend_registration).
+            if device == "cpu" and config.aot_inductor.allow_stack_allocation:
+                from .cpp_wrapper_cpu import CppWrapperCpu
+                from .cpp_wrapper_cpu_array_ref import CppWrapperCpuArrayRef
+
+                if cpp_wrapper_codegen is CppWrapperCpu:
+                    return CppWrapperCpuArrayRef
+            return cpp_wrapper_codegen
         else:
             return wrapper_codegen_obj.wrapper_codegen
     return None
 
 
-def get_custom_backend_pass_for_device(device: str) -> Optional[CustomGraphModulePass]:
+def get_custom_backend_pass_for_device(device: str) -> CustomGraphModulePass | None:
     return custom_backend_passes.get(device)
 
 
-def get_custom_backend_config_for_device(device: str) -> Optional[ConfigModule]:
+def get_custom_backend_config_for_device(device: str) -> ConfigModule | None:
     return custom_backend_codegen_configs.get(device)
 
 
+# Prevents a hook that re-enters init_backend_registration from firing itself again.
+_privateuse1_backend_init_in_progress = False
+
+
+# Compile options addressed as "<device>.<key>" are applied to that device's
+# registered device_custom_config. The owner module's existing registration
+# folds the patched values into the FX graph cache key (#158254).
+def get_compile_option_owner(name: str) -> tuple[ConfigModule, str] | None:
+    """(owning ConfigModule, config key) for a device-namespaced option name.
+
+    Returns None for names that are not a registered device's config key;
+    callers fall back to torch._inductor.config.
+    """
+    device, _, key = name.replace("-", "_").partition(".")
+    owner = custom_backend_codegen_configs.get(device)
+    if owner is not None and key in owner._config:
+        return owner, key
+    return None
+
+
+def patch_compile_options(config_patches: dict[str, Any] | None):
+    """Patch core and backend options; decorators replay patches on each call."""
+    # the checker cannot see that install_config_module made config a ConfigModule
+    core_config = cast(ConfigModule, config)
+    # Resolve owners now so delayed backward compilation keeps its bindings.
+    grouped: dict[ConfigModule, dict[str, Any]] = {}
+    for name, value in (config_patches or {}).items():
+        normalized = name.replace("-", "_")
+        if normalized in config._config:  # type: ignore[attr-defined]
+            # core inductor keys take precedence over device namespaces
+            owner, key = core_config, normalized
+        else:
+            # a deferred privateuse1 backend may not have registered yet
+            init_backend_registration()
+            owner, key = get_compile_option_owner(normalized) or (
+                core_config,
+                normalized,
+            )
+        grouped.setdefault(owner, {})[key] = value
+
+    @contextlib.contextmanager
+    def patch() -> Iterator[None]:
+        with contextlib.ExitStack() as stack:
+            for owner, values in grouped.items():
+                stack.enter_context(owner.patch(values))
+            yield
+
+    return patch()
+
+
 @functools.cache
-def init_backend_registration() -> None:
-    """
-    Register the backend for different devices, including the scheduling
-    for kernel code generation and the host side wrapper code generation.
-    """
+def _init_builtin_backend_registration() -> None:
+    # The built-in devices are never unregistered, so this only needs to run
+    # once per process; the privateuse1 probe in init_backend_registration
+    # below re-runs on every call.
     from .cpp import CppScheduling
     from .cpp_wrapper_cpu import CppWrapperCpu
-    from .cpp_wrapper_cpu_array_ref import CppWrapperCpuArrayRef
     from .cpp_wrapper_gpu import CppWrapperGpu
     from .cpp_wrapper_mps import CppWrapperMps
     from .cuda_combined_scheduling import CUDACombinedScheduling
@@ -512,9 +719,10 @@ def init_backend_registration() -> None:
     from .mps import MetalScheduling
     from .pallas import PallasScheduling
     from .python_wrapper_mtia import PythonWrapperMtia
-    from .triton import TritonScheduling
+    from .triton import MTIATritonScheduling, TritonScheduling
     from .wrapper import PythonWrapperCodegen
     from .wrapper_fxir import WrapperFxCodegen
+    from .xpu.xpu_combined_scheduling import XPUCombinedScheduling
 
     if get_scheduling_for_device("cpu") is None:
         cpu_backends = {
@@ -527,9 +735,11 @@ def init_backend_registration() -> None:
             "cpu",
             lambda scheduling: cpu_backends[config.cpu_backend](scheduling),
             PythonWrapperCodegen,
-            CppWrapperCpuArrayRef
-            if config.aot_inductor.allow_stack_allocation
-            else CppWrapperCpu,
+            # allow_stack_allocation selects CppWrapperCpuArrayRef, but that is a
+            # per-compile config; the choice is made dynamically in
+            # get_wrapper_codegen_for_device rather than frozen here at the
+            # process's first registration.
+            CppWrapperCpu,
             WrapperFxCodegen,
         )
 
@@ -548,10 +758,19 @@ def init_backend_registration() -> None:
             WrapperFxCodegen,
         )
 
+    if get_scheduling_for_device("tpu") is None:
+        register_backend_for_device(
+            "tpu",
+            PallasScheduling,
+            PythonWrapperCodegen,
+            # CppWrapperGpu,
+            # WrapperFxCodegen,
+        )
+
     if get_scheduling_for_device("xpu") is None:
         register_backend_for_device(
             "xpu",
-            TritonScheduling,
+            XPUCombinedScheduling,
             PythonWrapperCodegen,
             CppWrapperGpu,
             WrapperFxCodegen,
@@ -576,27 +795,59 @@ def init_backend_registration() -> None:
             WrapperFxCodegen,
         )
 
+    # a stack that registers its own MTIA scheduling first declares
+    # PREFER_AFFINE_INDEXING itself
     if get_scheduling_for_device("mtia") is None:
         register_backend_for_device(
             "mtia",
-            TritonScheduling,
+            MTIATritonScheduling,
             PythonWrapperMtia,
             CppWrapperGpu,
             WrapperFxCodegen,
         )
+
+
+def init_backend_registration() -> None:
+    """
+    Register the backend for different devices, including the scheduling
+    for kernel code generation and the host side wrapper code generation.
+    """
+    global _privateuse1_backend_init_in_progress
+    _init_builtin_backend_registration()
 
     private_backend = torch._C._get_privateuse1_backend_name()
     if (
         private_backend != "privateuseone"
         and get_scheduling_for_device(private_backend) is None
     ):
-        from torch.utils.backend_registration import _get_custom_mod_func
+        device_mod = getattr(torch, private_backend, None)
+        backend_init = getattr(device_mod, "_inductor_backend_init", None)
+        if backend_init is not None:
+            # Vendor hook: runs the full inductor integration and must call
+            # register_backend_for_device itself. Serialized on the compile
+            # lock so a concurrent first compile waits for the in-flight hook
+            # instead of observing a half-registered device.
+            from torch._dynamo.convert_frame import compile_lock
 
-        try:
-            device_scheduling = _get_custom_mod_func("Scheduling")
-            wrapper_codegen = _get_custom_mod_func("PythonWrapperCodegen")
-            cpp_wrapper_codegen = _get_custom_mod_func("CppWrapperCodegen")
-            fx_wrapper_codegen = _get_custom_mod_func("WrapperFxCodegen")
+            with compile_lock:
+                # Re-check under the lock: another thread may have finished
+                # registration while we waited, and a hook that re-enters
+                # this function (the lock is re-entrant) must not fire
+                # itself again.
+                if get_scheduling_for_device(private_backend) is not None:
+                    return
+                if _privateuse1_backend_init_in_progress:
+                    return
+                _privateuse1_backend_init_in_progress = True
+                try:
+                    backend_init()
+                finally:
+                    _privateuse1_backend_init_in_progress = False
+        else:
+            device_scheduling = getattr(device_mod, "Scheduling", None)
+            wrapper_codegen = getattr(device_mod, "PythonWrapperCodegen", None)
+            cpp_wrapper_codegen = getattr(device_mod, "CppWrapperCodegen", None)
+            fx_wrapper_codegen = getattr(device_mod, "WrapperFxCodegen", None)
             if device_scheduling and wrapper_codegen and cpp_wrapper_codegen:
                 register_backend_for_device(
                     private_backend,
@@ -605,8 +856,6 @@ def init_backend_registration() -> None:
                     cpp_wrapper_codegen,
                     fx_wrapper_codegen,
                 )
-        except RuntimeError:
-            pass
 
 
 def index_prevent_reordering(
@@ -623,25 +872,59 @@ def index_prevent_reordering(
 def register_device_op_overrides(
     device: str, device_op_overrides: DeviceOpOverrides
 ) -> None:
-    device_op_overrides_dict[device] = device_op_overrides
+    with device_op_overrides_lock:
+        device_op_overrides_dict[device] = device_op_overrides
 
 
-def get_device_op_overrides(device: str) -> DeviceOpOverrides:
-    assert isinstance(device, str), type(device)
+def _initialize_device_op_overrides():
+    # Use a flag rather than checking device_op_overrides_dict, since external/test
+    # code may partially populate it before we are called.
+    global _device_op_overrides_initialized
+    if _device_op_overrides_initialized:
+        return
 
-    if not device_op_overrides_dict:
-        from . import cpu_device_op_overrides, mps_device_op_overrides  # noqa: F401
+    with device_op_overrides_lock:
+        if _device_op_overrides_initialized:
+            return
+
+        from . import (
+            cpu_device_op_overrides,  # noqa: F401
+            mps_device_op_overrides,  # noqa: F401
+        )
         from .cuda import device_op_overrides  # noqa: F401
         from .mtia import device_op_overrides as mtia_op_overrides  # noqa: F401
         from .xpu import device_op_overrides as xpu_op_overrides  # noqa: F401
 
-    if device not in device_op_overrides_dict:
-        # For backends like TPU that only need no-op overrides (Pallas handles codegen)
-        from .cpu_device_op_overrides import CpuDeviceOpOverrides
+        # TPU uses Pallas for codegen and only needs no-op overrides
+        register_device_op_overrides("tpu", NoOpDeviceOpOverrides())
 
-        register_device_op_overrides(device, CpuDeviceOpOverrides())
+        _device_op_overrides_initialized = True
 
+
+def get_device_op_overrides(device: str) -> DeviceOpOverrides:
+    if not isinstance(device, str):
+        raise AssertionError(type(device))
+    _initialize_device_op_overrides()
     return device_op_overrides_dict[device]
+
+
+def get_aten_c_shim_ops(device: torch.device | None) -> Mapping[str, AtenCShimOpInfo]:
+    r"""Get the backend's effective shim table without changing torchgen defaults."""
+    from torchgen.aoti.fallback_ops import inductor_fallback_ops
+
+    if device is not None:
+        _initialize_device_op_overrides()
+        overrides = device_op_overrides_dict.get(device.type)
+        ops = overrides.get_aten_c_shim_ops() if overrides is not None else None
+        if ops is not None:
+            return ops
+    return inductor_fallback_ops
+
+
+def _uses_gpu_cpp_wrapper(device: str) -> bool:
+    _initialize_device_op_overrides()
+    overrides = device_op_overrides_dict.get(device)
+    return overrides is not None and overrides.uses_gpu_cpp_wrapper()
 
 
 DTYPE_TO_COMPUTATION_DTYPE: dict[torch.dtype, torch.dtype] = {
@@ -670,7 +953,7 @@ def deduce_output_dtype_by_name(
     op_name: str,
     *args: Any,
     **kwargs: Any,
-) -> Optional[torch.dtype]:
+) -> torch.dtype | None:
     """
     Given op name and a list of input dtypes, deduce the output dtype
     """
@@ -679,6 +962,7 @@ def deduce_output_dtype_by_name(
     elif op_name in (
         "to_dtype",
         "index_expr",
+        "value_expr",
     ):
         return kwargs["dtype"] if "dtype" in kwargs else args[-1]
     elif op_name in (
@@ -708,16 +992,28 @@ def deduce_output_dtype_by_name(
     return None
 
 
+def _is_runtime_triton_assert_target() -> bool:
+    return (
+        get_current_backend() == "triton"
+        and V.graph.get_current_device_or_throw().type != "cpu"
+        and hasattr(V.kernel, "triton_tensor_ndim")
+    )
+
+
 def check_dtype(
     buffer: IndentedBuffer, var: CSEVariableType, dtype: torch.dtype
 ) -> None:
     backend = get_current_backend()
-    if config.test_configs.runtime_triton_dtype_assert and backend == "triton":
+    if (
+        config.test_configs.runtime_triton_dtype_assert
+        and _is_runtime_triton_assert_target()
+    ):
         buffer.writeline(f"tl.static_assert({var}.dtype == {triton_type(dtype)})")
     elif config.test_configs.static_cpp_dtype_assert and backend == "cpp":
         from .cpp_utils import CppCSEVariable, DTYPE_TO_CPP
 
-        assert isinstance(var, CppCSEVariable), type(var)
+        if not isinstance(var, CppCSEVariable):
+            raise AssertionError(type(var))
         if dtype == torch.bool:
             if var.is_vec:
                 is_same_dt = f"IsVecMaskType<decltype({var})>::value"
@@ -736,34 +1032,38 @@ def check_dtype(
 def check_shape(
     buffer: IndentedBuffer, var: CSEVariableType, shape: BlockShapeType
 ) -> None:
-    backend = get_current_backend()
-    assert shape is not None
-    if config.test_configs.runtime_triton_shape_assert and backend == "triton":
+    if shape is None:
+        raise AssertionError("expected shape to be not None")
+    if (
+        config.test_configs.runtime_triton_shape_assert
+        and _is_runtime_triton_assert_target()
+    ):
         shape_str = (
             ", ".join(str(d) for d in shape) if len(shape) != 1 else f"{shape[0]},"
         )
         buffer.writeline(f"tl.static_assert({var}.shape == ({shape_str}))")
 
 
-def check_nan(buffer: IndentedBuffer, var: CSEVariableType) -> None:
+def check_nan(var: CSEVariableType) -> None:
     backend = get_current_backend()
     if backend == "triton":
         msg = "NaN or Inf found"
-        buffer.writeline(
-            f"tl.device_assert(({var} == {var}) & ({var} != float('inf')) & ({var} != float('-inf')), '{msg}')"
+        V.kernel.device_assert_async(
+            f"({var} == {var}) & ({var} != float('inf')) & ({var} != float('-inf'))",
+            msg,
         )
 
 
 class DataTypePropagation:
     def __init__(self, body: LoopBody) -> None:
         self.body = body
-        self.graphs: dict[Union[Callable[..., Any], str], Any] = {
+        self.graphs: dict[Callable[..., Any] | str, Any] = {
             "root": body.root_block.graph
         }
         for k, v in body.subblocks.items():
             self.graphs[k] = v.graph
 
-    def deduce_node_dtype_by_inputs(self, node: torch.fx.Node) -> Optional[torch.dtype]:
+    def deduce_node_dtype_by_inputs(self, node: torch.fx.Node) -> torch.dtype | None:
         inputs = node.all_input_nodes
         input_nodes = [
             n for n in inputs if isinstance(n, torch.fx.Node) and n.op != "placeholder"
@@ -787,10 +1087,11 @@ class DataTypePropagation:
     def deduce_node_dtype_by_subgraph(self, node: torch.fx.Node) -> torch.dtype:
         sub_graph = self.graphs[node.target]
         dtype = self.propagate_graph(sub_graph)
-        assert dtype
+        if not dtype:
+            raise AssertionError("expected subgraph to propagate a dtype")
         return dtype
 
-    def deduce_node_dtype(self, node: torch.fx.Node) -> Optional[torch.dtype]:
+    def deduce_node_dtype(self, node: torch.fx.Node) -> torch.dtype | None:
         if node.op == "placeholder":
             return None
 
@@ -800,10 +1101,12 @@ class DataTypePropagation:
 
         if node.target is operator.getitem:
             node_arg = node.args[0]
-            assert isinstance(node_arg, torch.fx.Node), type(node_arg)
+            if not isinstance(node_arg, torch.fx.Node):
+                raise AssertionError(type(node_arg))
             return self.deduce_node_dtype(node_arg)
 
-        assert isinstance(node.target, str), type(node.target)
+        if not isinstance(node.target, str):
+            raise AssertionError(type(node.target))
 
         if node.target.startswith("masked_subblock"):
             return self.deduce_node_dtype_by_subgraph(node)
@@ -819,9 +1122,10 @@ class DataTypePropagation:
 
         return self.deduce_node_dtype_by_inputs(node)
 
-    def propagate_graph(self, graph: torch.fx.Graph) -> Optional[torch.dtype]:
-        assert graph.nodes
-        graph_dtype: Optional[torch.dtype] = None
+    def propagate_graph(self, graph: torch.fx.Graph) -> torch.dtype | None:
+        if not graph.nodes:
+            raise AssertionError("expected graph to have nodes")
+        graph_dtype: torch.dtype | None = None
         # For masked_subblock, we use output's dtype to represent
         # the dtype of this subgraph. For other cases, graph_dtype
         # might be None
@@ -837,20 +1141,22 @@ class DataTypePropagation:
                 graph_dtype = opt_ctx.dtype
         return graph_dtype
 
-    def propagate(self) -> Optional[torch.dtype]:
+    def propagate(self) -> torch.dtype | None:
         return self.propagate_graph(self.graphs["root"])
 
     @classmethod
-    def propagate_loopbody(cls, body: LoopBody) -> Optional[torch.dtype]:
+    def propagate_loopbody(cls, body: LoopBody) -> torch.dtype | None:
         return cls(body).propagate()
 
     @classmethod
-    def propagate_scheduler_node(cls, node: SchedulerNode) -> Optional[torch.dtype]:
+    def propagate_scheduler_node(cls, node: SchedulerNode) -> torch.dtype | None:
         from ..loop_body import LoopBody
         from ..scheduler import SchedulerNode
 
-        assert isinstance(node, SchedulerNode), type(node)
-        assert isinstance(node._body, LoopBody), type(node._body)
+        if not isinstance(node, SchedulerNode):
+            raise AssertionError(type(node))
+        if not isinstance(node._body, LoopBody):
+            raise AssertionError(type(node._body))
         return DataTypePropagation.propagate_loopbody(node._body)
 
 
@@ -885,7 +1191,9 @@ class OpDecompositions:
 
     @staticmethod
     def reciprocal(x: OpVarT) -> OpVarT:
-        return ops.truediv(ops.constant(1, torch.int32), x)
+        # Use float32 constant so that div_rn can be applied when
+        # eager_numerics.division_rounding is enabled
+        return ops.truediv(ops.constant(1.0, torch.float32), x)
 
     @staticmethod
     def square(x: OpVarT) -> OpVarT:
@@ -939,6 +1247,11 @@ class OpDecompositions:
         return ops.mul(x, y)
 
     @staticmethod
+    def div_rn(x: OpVarT, y: OpVarT) -> OpVarT:
+        # for backends that don't override this, just use regular div
+        return ops.truediv(x, y)
+
+    @staticmethod
     def floor_to_int(a: OpVarT, dtype: torch.dtype) -> OpVarT:
         return ops.to_dtype(ops.floor(a), dtype)
 
@@ -978,7 +1291,8 @@ def _all_in_parens(string: str) -> bool:
             count -= 1
         if count == 0 and i != len(string) - 2:
             return False
-    assert count == 0
+    if count != 0:
+        raise AssertionError(f"expected balanced count == 0, got {count}")
     return True
 
 
@@ -997,38 +1311,46 @@ class OpOverrides(BasicMathOpsMixin, OpDecompositions, OpsHandler[Any]):
         return f"({string})"
 
     @staticmethod
-    def constant(value: Union[bool, float, int], dtype: torch.dtype) -> OpVarT:
+    def constant(value: bool | float | int, dtype: torch.dtype) -> OpVarT:
         return repr(value)
 
     @staticmethod
+    # pyrefly: ignore [bad-override]
     def bitwise_not(x: OpVarT) -> OpVarT:
         return f"~{OpOverrides.paren(x)}"
 
     @staticmethod
+    # pyrefly: ignore [bad-override]
     def logical_not(a: OpVarT) -> OpVarT:
         return f"{OpOverrides.paren(a)} == 0"
 
     @staticmethod
+    # pyrefly: ignore [bad-override]
     def bitwise_and(x: OpVarT, y: OpVarT) -> OpVarT:
         return f"{OpOverrides.paren(x)} & {OpOverrides.paren(y)}"
 
     @staticmethod
+    # pyrefly: ignore [bad-override]
     def bitwise_or(x: OpVarT, y: OpVarT) -> OpVarT:
         return f"{OpOverrides.paren(x)} | {OpOverrides.paren(y)}"
 
     @staticmethod
+    # pyrefly: ignore [bad-override]
     def bitwise_xor(x: OpVarT, y: OpVarT) -> OpVarT:
         return f"{OpOverrides.paren(x)} ^ {OpOverrides.paren(y)}"
 
     @staticmethod
+    # pyrefly: ignore [bad-override]
     def bitwise_left_shift(x: OpVarT, y: OpVarT) -> OpVarT:
         return f"{OpOverrides.paren(x)} << {OpOverrides.paren(y)}"
 
     @staticmethod
+    # pyrefly: ignore [bad-override]
     def bitwise_right_shift(x: OpVarT, y: OpVarT) -> OpVarT:
         return f"{OpOverrides.paren(x)} >> {OpOverrides.paren(y)}"
 
     @staticmethod
+    # pyrefly: ignore [bad-override]
     def int_truediv(a: OpVarT, b: OpVarT) -> OpVarT:
         # TODO: this is wrong
         # TODO: an easy bandaid is to generate runtime asserts that it's
@@ -1042,7 +1364,7 @@ class OpOverrides(BasicMathOpsMixin, OpDecompositions, OpsHandler[Any]):
     def indirect_indexing(
         self,
         var: OpVarT,
-        size: Union[sympy.Expr, int],
+        size: sympy.Expr | int,
         check: bool = True,
         wrap_neg: bool = True,
     ) -> sympy.Symbol:
@@ -1082,8 +1404,8 @@ class OpOverrides(BasicMathOpsMixin, OpDecompositions, OpsHandler[Any]):
         dtype: torch.dtype,
         src_dtype: torch.dtype,
         reduction_type: ReductionType,
-        value: Union[OpVarT, tuple[OpVarT, ...]],
-    ) -> Union[OpVarT, tuple[OpVarT, ...]]:
+        value: OpVarT | tuple[OpVarT, ...],
+    ) -> OpVarT | tuple[OpVarT, ...]:
         raise NotImplementedError(
             f"{type(self).__name__}: reduction should be handled by CSEProxy"
         )
@@ -1119,8 +1441,8 @@ class OpOverrides(BasicMathOpsMixin, OpDecompositions, OpsHandler[Any]):
         boundary_indices: OpVarT,
         indexing_dtype: torch.dtype,
         right: bool,
-        sorter: Optional[tuple[str, sympy.Expr]] = None,
-        sorter_indices: Optional[OpVarT] = None,
+        sorter: tuple[str, sympy.Expr] | None = None,
+        sorter_indices: OpVarT | None = None,
     ) -> OpVarT:
         raise NotImplementedError(
             f"{type(self).__name__}: bucketize should be handled by CSEProxy"
@@ -1140,10 +1462,13 @@ class OpOverrides(BasicMathOpsMixin, OpDecompositions, OpsHandler[Any]):
         self,
         *inputs: OpVarT,
         asm: str,
-        constraints: Optional[str] = None,
+        constraints: str | None = None,
         dtype: torch.dtype = torch.float32,
         is_pure: bool = True,
         pack: int = 1,
+        input_dtypes: tuple[torch.dtype, ...] | None = None,
+        output_dtypes: tuple[torch.dtype, ...] | None = None,
+        output_index: int = 0,
     ) -> OpVarT:
         raise NotImplementedError(
             f"{type(self).__name__}: inline_asm_elementwise only implemented for Triton backend"
@@ -1178,7 +1503,8 @@ class OpOverrides(BasicMathOpsMixin, OpDecompositions, OpsHandler[Any]):
 
     @classmethod
     def _initialize_pointwise_overrides(cls, target: str) -> None:
-        assert target in ("triton", "cpp", "cppvec", "halide", "mps"), target
+        if target not in ("triton", "cpp", "cppvec", "halide", "mps"):
+            raise AssertionError(target)
 
         for funcname, data in pointwise_overrides_data.items():
             impl = getattr(data, target)
@@ -1186,9 +1512,10 @@ class OpOverrides(BasicMathOpsMixin, OpDecompositions, OpsHandler[Any]):
                 if cls._is_unimplemented(funcname):
                     setattr(cls, funcname, cls._unimplemented(funcname))
             else:
-                assert funcname not in cls.__dict__, (
-                    f"multiple definitions of {funcname} on {cls.__name__}"
-                )
+                if funcname in cls.__dict__:
+                    raise AssertionError(
+                        f"multiple definitions of {funcname} on {cls.__name__}"
+                    )
                 impl.__name__ = funcname
                 setattr(cls, funcname, staticmethod(impl))
 
@@ -1198,14 +1525,35 @@ class OverridesData:
     name: str
     cpp: Callable[..., str]
     # None when not impl in libdevice/triton
-    triton: Optional[Callable[..., str]] = None
+    triton: Callable[..., str] | None = None
     # None when not impl in aten/.../vec
-    cppvec: Optional[Callable[..., str]] = None
+    cppvec: Callable[..., str] | None = None
     type_promotion_kind: ELEMENTWISE_TYPE_PROMOTION_KIND = (
         ELEMENTWISE_TYPE_PROMOTION_KIND.DEFAULT
     )
-    halide: Optional[Callable[..., str]] = None
-    mps: Optional[Callable[..., str]] = None
+    halide: Callable[..., str] | None = None
+    mps: Callable[..., str] | None = None
+
+
+def _triton_bessel(order: int, kind: str, x: str) -> str:
+    # PyTorch eager returns NaN for +/-inf, while libdevice returns
+    # the mathematical limit. x - x yields NaN in x's dtype
+    # (avoids fp32 literal promotion under tl.where for float64 inputs)
+    return (
+        f"tl.where(tl_math.abs({x}) == float('inf'), "
+        f"{x} - {x}, "
+        f"libdevice.{kind}{order}({x}))"
+    )
+
+
+def _triton_cyl_bessel_i(order: int, x: str) -> str:
+    # PyTorch's Cephes-derived kernels return NaN for infinities; libdevice
+    # returns signed infinities, so synthesize a same-dtype NaN with x - x.
+    return (
+        f"tl.where(tl.abs({x}) == float('inf'), "
+        f"{x} - {x}, "
+        f"libdevice.cyl_bessel_i{order}({x}))"
+    )
 
 
 # NB: if you add a new special function, don't forget to update
@@ -1219,25 +1567,25 @@ pointwise_overrides_data: dict[str, OverridesData] = dict(
     bessel_j0=OverridesData(
         type_promotion_kind=ELEMENTWISE_TYPE_PROMOTION_KIND.INT_TO_FLOAT,
         cpp=lambda x: f"bessel_j0_forward({x})",
-        triton=lambda x: f"libdevice.j0({x})",
+        triton=lambda x: _triton_bessel(0, "j", x),
         name="special_bessel_j0",
     ),
     bessel_j1=OverridesData(
         type_promotion_kind=ELEMENTWISE_TYPE_PROMOTION_KIND.INT_TO_FLOAT,
         cpp=lambda x: f"bessel_j1_forward({x})",
-        triton=lambda x: f"libdevice.j1({x})",
+        triton=lambda x: _triton_bessel(1, "j", x),
         name="special_bessel_j1",
     ),
     bessel_y0=OverridesData(
         type_promotion_kind=ELEMENTWISE_TYPE_PROMOTION_KIND.INT_TO_FLOAT,
         cpp=lambda x: f"bessel_y0_forward({x})",
-        triton=lambda x: f"libdevice.y0({x})",
+        triton=lambda x: _triton_bessel(0, "y", x),
         name="special_bessel_y0",
     ),
     bessel_y1=OverridesData(
         type_promotion_kind=ELEMENTWISE_TYPE_PROMOTION_KIND.INT_TO_FLOAT,
         cpp=lambda x: f"bessel_y1_forward({x})",
-        triton=lambda x: f"libdevice.y1({x})",
+        triton=lambda x: _triton_bessel(1, "y", x),
         name="special_bessel_y1",
     ),
     digamma=OverridesData(
@@ -1303,7 +1651,7 @@ pointwise_overrides_data: dict[str, OverridesData] = dict(
     i0=OverridesData(
         type_promotion_kind=ELEMENTWISE_TYPE_PROMOTION_KIND.INT_TO_FLOAT,
         cpp=lambda x: f"calc_i0({x})",
-        triton=lambda x: f"libdevice.cyl_bessel_i0({x})",
+        triton=lambda x: _triton_cyl_bessel_i(0, x),
         cppvec=lambda x: f"{x}.i0()",
         name="i0",
     ),
@@ -1316,7 +1664,7 @@ pointwise_overrides_data: dict[str, OverridesData] = dict(
     i1=OverridesData(
         type_promotion_kind=ELEMENTWISE_TYPE_PROMOTION_KIND.INT_TO_FLOAT,
         cpp=lambda x: f"calc_i1({x})",
-        triton=lambda x: f"libdevice.cyl_bessel_i1({x})",
+        triton=lambda x: _triton_cyl_bessel_i(1, x),
         name="special_i1",
     ),
     i1e=OverridesData(
@@ -1333,13 +1681,13 @@ pointwise_overrides_data: dict[str, OverridesData] = dict(
     modified_bessel_i0=OverridesData(
         type_promotion_kind=ELEMENTWISE_TYPE_PROMOTION_KIND.INT_TO_FLOAT,
         cpp=lambda x: f"modified_bessel_i0_forward({x})",
-        triton=lambda x: f"libdevice.cyl_bessel_i0({x})",
+        triton=lambda x: _triton_cyl_bessel_i(0, x),
         name="special_modified_bessel_i0",
     ),
     modified_bessel_i1=OverridesData(
         type_promotion_kind=ELEMENTWISE_TYPE_PROMOTION_KIND.INT_TO_FLOAT,
         cpp=lambda x: f"modified_bessel_i1_forward({x})",
-        triton=lambda x: f"libdevice.cyl_bessel_i1({x})",
+        triton=lambda x: _triton_cyl_bessel_i(1, x),
         name="special_modified_bessel_i1",
     ),
     modified_bessel_k0=OverridesData(
@@ -1473,9 +1821,10 @@ class DeferredLine(DeferredLineBase):
     def __init__(self, name: str, line: str):
         super().__init__(line)
         self.name = name
-        assert not isinstance(line, DeferredLineBase)
+        if isinstance(line, DeferredLineBase):
+            raise AssertionError("line must not be a DeferredLineBase")
 
-    def __call__(self) -> Optional[str]:
+    def __call__(self) -> str | None:
         if not is_buffer_removed(self.name):
             return self.line
         return None
@@ -1532,10 +1881,10 @@ class KernelArgs:
     @staticmethod
     def _lookup(
         prefix: str,
-        odict: Union[dict[_T, Union[str, RemovedArg]], dict[_T, str]],
+        odict: dict[_T, str | RemovedArg] | dict[_T, str],
         name: _T,
     ) -> str:
-        result: Union[str, RemovedArg] = odict.get(name, REMOVED)
+        result: str | RemovedArg = odict.get(name, REMOVED)
         if isinstance(result, RemovedArg):
             odict[name] = new_result = f"{prefix}{len(odict)}"
             return new_result
@@ -1543,8 +1892,8 @@ class KernelArgs:
 
     def __init__(self) -> None:
         self.input_buffers: dict[str, str] = {}
-        self.output_buffers: dict[str, Union[str, RemovedArg]] = {}
-        self.inplace_buffers: dict[str, Union[InplacedBuffer, RemovedArg]] = {}
+        self.output_buffers: dict[str, str | RemovedArg] = {}
+        self.inplace_buffers: dict[str, InplacedBuffer | RemovedArg] = {}
         self.sizevars: dict[sympy.Expr, str] = {}
         self.workspace_args: list[WorkspaceArg] = []
 
@@ -1564,14 +1913,15 @@ class KernelArgs:
         )
 
     @staticmethod
-    def _buffer_is_marked_removed(name: Any) -> bool:
+    def _buffer_is_marked_removed(name: object) -> bool:
         # this function is needed by MTIA
         return isinstance(name, RemovedArg)
 
     def input(self, name: str) -> str:
         if V.graph.scheduler:
             name = V.graph.scheduler.mutation_real_name.get(name, name)
-        assert name not in V.graph.removed_buffers, name
+        if name in V.graph.removed_buffers:
+            raise AssertionError(name)
         if name in self.output_buffers:
             return cast(str, self.output_buffers[name])
         if name in self.inplace_buffers:
@@ -1583,7 +1933,8 @@ class KernelArgs:
     def output(self, name: str) -> str:
         if V.graph.scheduler:
             name = V.graph.scheduler.mutation_real_name.get(name, name)
-        assert name not in V.graph.removed_buffers, name
+        if name in V.graph.removed_buffers:
+            raise AssertionError(name)
         if name in self.inplace_buffers:
             return cast(InplacedBuffer, self.inplace_buffers[name]).inner_name
         return self._lookup("out_ptr", self.output_buffers, name)
@@ -1591,10 +1942,12 @@ class KernelArgs:
     def make_inplace(self, input_name: str, output_name: str) -> None:
         if input_name in V.graph.unaligned_buffers:
             V.graph.unaligned_buffers.add(output_name)
-        assert output_name not in self.inplace_buffers, output_name
+        if output_name in self.inplace_buffers:
+            raise AssertionError(output_name)
         if input_name in self.inplace_buffers:
             buf = self.inplace_buffers[input_name]
-            assert not isinstance(buf, RemovedArg)
+            if isinstance(buf, RemovedArg):
+                raise AssertionError("buf must not be a RemovedArg")
             buf.other_names.append(output_name)
             self.inplace_buffers[output_name] = buf
         else:
@@ -1640,7 +1993,7 @@ class KernelArgs:
         Returns:
             Tuple[str, str, int]: A tuple containing:
                 - "ws_ptr": A string identifier for the workspace pointer.
-                - "workspace_{i}": agraph level unique identifier for
+                - "workspace_{i}": a graph level unique identifier for
                     the workspace tensor.
                 - offset: An integer representing the item offset in the workspace.
         """
@@ -1656,10 +2009,11 @@ class KernelArgs:
                 offset = existing_arg.count
                 self.workspace_args[i] = WorkspaceArg.join(existing_arg, arg)
                 return existing_arg.inner_name, existing_arg.outer_name, offset
-            assert (
+            if not (
                 existing_arg.inner_name != arg.inner_name
                 and existing_arg.outer_name != arg.outer_name
-            ), existing_arg
+            ):
+                raise AssertionError(existing_arg)
         self.workspace_args.append(arg)
         return arg.inner_name, arg.outer_name, 0
 
@@ -1676,23 +2030,31 @@ class KernelArgs:
         Returns:
             name of the semaphores buffer
         """
+        from torch.fx.experimental.proxy_tensor import _coor_enabled
+
         current_device = V.graph.get_current_device_or_throw()
+        # This name is emitted into the wrapper, so under compile-on-one-rank it cannot
+        # carry the rank's device index (the graph is single-device there, so the type
+        # alone still distinguishes buffers).
+        suffix = "" if _coor_enabled() else f"_{current_device.index}"
         arg = WorkspaceArg(
             count=min_size,
             zero_mode=WorkspaceZeroMode.ZERO_PER_GRAPH,
             dtype=torch.uint32,
             inner_name="sem_ptr",
-            outer_name=f"semaphores_{current_device.type}_{current_device.index}",
+            outer_name=f"semaphores_{current_device.type}{suffix}",
             device=current_device,
         )
         for existing_arg in self.workspace_args:
             if existing_arg.inner_name == arg.inner_name:
-                assert arg == existing_arg, (arg, existing_arg)
+                if arg != existing_arg:
+                    raise AssertionError((arg, existing_arg))
         self.workspace_args.append(arg)
         return arg.inner_name
 
     def seed_offset(self, name: str, value: int) -> str:
-        assert isinstance(value, int), (type(value), value)
+        if not isinstance(value, int):
+            raise AssertionError((type(value), value))
         # here we are lifting a constant integer into an arg to the kernel to try to get additional cache hits
         value = sympy.Integer(value)
         if value in self.sizevars:
@@ -1705,7 +2067,8 @@ class KernelArgs:
         return name
 
     def size(self, name: sympy.Symbol) -> str:
-        assert isinstance(name, sympy.Symbol), (type(name), name)
+        if not isinstance(name, sympy.Symbol):
+            raise AssertionError((type(name), name))
         if name.name == "seed":
             self.sizevars[name] = "seed"  # don't manage the name of seeds
             return "seed"
@@ -1716,7 +2079,7 @@ class KernelArgs:
             self.input_buffers.keys(), self.output_buffers.keys(), self.sizevars.keys()
         )
 
-    def arg_name(self, name: str) -> Optional[str]:
+    def arg_name(self, name: str) -> str | None:
         """
         Returns inner name of a given outer name.
         """
@@ -1735,7 +2098,7 @@ class KernelArgs:
         return str(size)
 
     def cpp_argdefs(
-        self, dtype_to_cpp_type: Optional[dict[torch.dtype, str]] = None
+        self, dtype_to_cpp_type: dict[torch.dtype, str] | None = None
     ) -> tuple[list[str], list[str], list[str]]:
         from .cpp_utils import INDEX_TYPE
 
@@ -1785,7 +2148,8 @@ class KernelArgs:
             call_args.append(self.wrap_size_arg(outer))
             if V.graph.wrapper_code:
                 V.graph.wrapper_code.ensure_size_computed(outer)
-        assert not self.workspace_args, "Workspace not supported on CPU "
+        if self.workspace_args:
+            raise AssertionError("Workspace not supported on CPU ")
         return arg_defs, call_args, arg_types
 
     def python_argdefs(
@@ -1886,11 +2250,12 @@ class CSEVariable:
         self,
         name: str,
         bounds: ValueRanges[Any],
-        dtype: Optional[torch.dtype] = None,
+        dtype: torch.dtype | None = None,
         shape: BlockShapeType = None,
     ):
         super().__init__()
-        assert isinstance(bounds, ValueRanges), type(bounds)
+        if not isinstance(bounds, ValueRanges):
+            raise AssertionError(type(bounds))
         self.name = name
         self.bounds = bounds
         self.use_count = 1  # track how many times this expression is used
@@ -1920,7 +2285,7 @@ if TYPE_CHECKING:
     ReductionCacheKey = tuple[
         torch.dtype,
         ReductionType,
-        Union[CSEVariable, tuple[CSEVariable, ...]],
+        CSEVariable | tuple[CSEVariable, ...],
     ]
 
 
@@ -1932,12 +2297,11 @@ class CSE(Generic[CSEVariableType, AugmentedKeyT]):
         prefix: str = "",
         suffix: str = "",
         name_prefix: str = "tmp",
-        iter_buffers: Optional[itertools.count[int]] = None,
-        store_cache: Optional[MutableMapping[str, CSEVariableType]] = None,
-        reduction_cache: Optional[
-            MutableMapping[ReductionCacheKey, CSEVariableType]
-        ] = None,
-        varname_map: Optional[dict[str, CSEVariableType]] = None,
+        iter_buffers: itertools.count[int] | None = None,
+        store_cache: MutableMapping[str, CSEVariableType] | None = None,
+        reduction_cache: MutableMapping[ReductionCacheKey, CSEVariableType]
+        | None = None,
+        varname_map: dict[str, CSEVariableType] | None = None,
     ):
         self.prefix = prefix
         self.suffix = suffix
@@ -1990,27 +2354,35 @@ class CSE(Generic[CSEVariableType, AugmentedKeyT]):
     def contains(self, cache_key: str) -> bool:
         return self.augment_key(cache_key) in self._cache
 
-    def try_get(self, cache_key: str) -> Optional[CSEVariableType]:
+    def try_get(self, cache_key: str) -> CSEVariableType | None:
         return self._cache.get(self.augment_key(cache_key), None)
 
     def get(self, cache_key: str) -> CSEVariableType:
         return self._cache[self.augment_key(cache_key)]
 
+    def contains_value(self, value: CSEVariableType) -> bool:
+        return (
+            value in self._cache.values()
+            or value in self.store_cache.values()
+            or value in self.reduction_cache.values()
+        )
+
     def generate(
         self,
         buffer: IndentedBuffer,
-        expr: Union[str, CSEVariable, OpsValue, IndentedBuffer, DeferredLineBase],
+        expr: str | CSEVariable | OpsValue | IndentedBuffer | DeferredLineBase,
         *,
         bounds: ValueRanges[Any] = ValueRanges.unknown(),
         write: bool = True,
         assignment: bool = True,
-        dtype: Optional[torch.dtype] = None,
+        dtype: torch.dtype | None = None,
         shape: BlockShapeType = None,
     ) -> CSEVariableType:
         if isinstance(expr, OpsValue):
             expr = expr.value
 
-        assert write or assignment
+        if not (write or assignment):
+            raise AssertionError("expected write or assignment to be set")
         if isinstance(expr, CSEVariable):
             # If the expressions were always created with all the information, we could
             # assert expr.bounds == bounds, but sometimes the expression is created
@@ -2023,7 +2395,8 @@ class CSE(Generic[CSEVariableType, AugmentedKeyT]):
         elif isinstance(expr, DeferredLineBase):
             cache_key = expr.line
         else:
-            assert isinstance(expr, str)
+            if not isinstance(expr, str):
+                raise AssertionError(f"expected str, got {type(expr)}")
             cache_key = expr
         var = self.try_get(cache_key)
         if shape is None and not assignment:
@@ -2044,7 +2417,8 @@ class CSE(Generic[CSEVariableType, AugmentedKeyT]):
                     buffer.splice(expr)
                     buffer.writeline(self.suffix)
                 elif isinstance(expr, DeferredLineBase):
-                    assert assignment
+                    if not assignment:
+                        raise AssertionError("expected assignment to be set")
                     buffer.writeline(
                         expr._new_line(f"{self.prefix}{var} = {expr.line}{self.suffix}")
                     )
@@ -2076,11 +2450,13 @@ class CSE(Generic[CSEVariableType, AugmentedKeyT]):
     def newvar(
         self,
         bounds: ValueRanges[Any] = ValueRanges.unknown(),
-        dtype: Optional[torch.dtype] = None,
+        dtype: torch.dtype | None = None,
         shape: BlockShapeType = None,
     ) -> CSEVariableType:
         var_name = f"{self.name_prefix}{next(self.iter_buffer_ids)}"
-        var = V.kernel.create_cse_var(var_name, bounds, dtype, shape)
+        var = cast(
+            "CSEVariableType", V.kernel.create_cse_var(var_name, bounds, dtype, shape)
+        )
         self.varname_map[var_name] = var
         return var
 
@@ -2088,13 +2464,15 @@ class CSE(Generic[CSEVariableType, AugmentedKeyT]):
         self,
         name: str,
         bounds: ValueRanges[Any] = ValueRanges.unknown(),
-        dtype: Optional[torch.dtype] = None,
+        dtype: torch.dtype | None = None,
         shape: BlockShapeType = None,
     ) -> CSEVariableType:
         torch._check_value(
             name not in self.varname_map, lambda: f"duplicate name: {name}"
         )
-        var = V.kernel.create_cse_var(name, bounds, dtype, shape)
+        var = cast(
+            "CSEVariableType", V.kernel.create_cse_var(name, bounds, dtype, shape)
+        )
         self.varname_map[name] = var
         return var
 
@@ -2113,12 +2491,14 @@ class CodeGen:
 
 
 class Kernel(CodeGen, Generic[CSEVariableType]):
+    """Base class for generated kernels and their code buffers."""
+
     newvar_prefix: str = ""
     suffix: str = ""
-    overrides: Optional[Callable[[], OpsHandler[Any]]] = None
+    overrides: Callable[[], OpsHandler[Any]] | None = None
 
     def __init__(
-        self, args: Optional[KernelArgs] = None, increase_kernel_count: bool = True
+        self, args: KernelArgs | None = None, increase_kernel_count: bool = True
     ) -> None:
         super().__init__()
         if increase_kernel_count:
@@ -2137,11 +2517,12 @@ class Kernel(CodeGen, Generic[CSEVariableType]):
         self.cse: CSE[CSEVariableType, Any] = CSE(self.newvar_prefix, self.suffix)
         self.must_keep_buffers: OrderedSet[str] = OrderedSet()
         self.store_buffer_names: OrderedSet[str] = OrderedSet()
-        self._load_mask: Optional[str] = None
-        self._load_other: Union[None, int, float] = None
+        self.store_buffer_counts: dict[str, int] = {}
+        self._load_mask: str | None = None
+        self._load_other: None | int | float = None
         # OrderedSet in set_current_node
-        self.current_node: Optional[SchedulerNode] = None
-        self.node_to_bounds: Optional[dict[torch.fx.Node, ValueRanges[Any]]] = None
+        self.current_node: SchedulerNode | None = None
+        self.node_to_bounds: dict[torch.fx.Node, ValueRanges[Any]] | None = None
 
         self.removed_buffers: OrderedSet[str] = OrderedSet()
         self.inplaced_to_remove: OrderedSet[str] = OrderedSet()
@@ -2152,7 +2533,12 @@ class Kernel(CodeGen, Generic[CSEVariableType]):
         self.inplace_update_buffers: dict[str, str] = {}
         # Set minimum number of elements processed per thread.
         self.min_elem_per_thread = 1
-        self.kernel_name: Optional[str] = None
+        self.kernel_name: str | None = None
+        # "i32" or "i64" when this kernel is the int32 or the int64 version of a kernel
+        # built with both (config.dual_index_dtype_kernels), else None. The Triton
+        # backend adds it to the kernel's name, so that the wrapper code, profiles and
+        # tlparse show which version ran.
+        self.dual_index_dtype_version: str | None = None
 
     @contextlib.contextmanager
     def set_current_node(self, node: SchedulerNode) -> Iterator[None]:
@@ -2168,8 +2554,8 @@ class Kernel(CodeGen, Generic[CSEVariableType]):
     def swap_buffers(
         self,
         lb: IndentedBuffer,
-        cb: Optional[IndentedBuffer] = None,
-        sb: Optional[IndentedBuffer] = None,
+        cb: IndentedBuffer | None = None,
+        sb: IndentedBuffer | None = None,
     ) -> Iterator[None]:
         if cb is None:
             cb = lb
@@ -2192,7 +2578,8 @@ class Kernel(CodeGen, Generic[CSEVariableType]):
             self.cse = cse
             # pyrefly: ignore [unbound-name]
             if disallow_stores:
-                assert not sb, "unexpected store inside swap_buffers"
+                if sb:
+                    raise AssertionError("unexpected store inside swap_buffers")
 
     def emit_kernel_override(
         self,
@@ -2214,7 +2601,7 @@ class Kernel(CodeGen, Generic[CSEVariableType]):
         raise NotImplementedError
 
     def indirect_load(self, name: str, index: sympy.Expr) -> CSEVariable:
-        """A load the depends on an index we have read"""
+        """A load that depends on an index we have read"""
         prior = self.loads
         try:
             # put the load in the compute section as it might have deps
@@ -2241,8 +2628,8 @@ class Kernel(CodeGen, Generic[CSEVariableType]):
         dtype: torch.dtype,
         src_dtype: torch.dtype,
         reduction_type: ReductionType,
-        value: Union[CSEVariable, tuple[CSEVariable, ...]],
-    ) -> Union[CSEVariable, tuple[CSEVariable, ...]]:
+        value: CSEVariable | tuple[CSEVariable, ...],
+    ) -> CSEVariable | tuple[CSEVariable, ...]:
         raise NotImplementedError
 
     def partial_accumulate(
@@ -2283,8 +2670,8 @@ class Kernel(CodeGen, Generic[CSEVariableType]):
         boundary_indices: CSEVariable,
         indexing_dtype: torch.dtype,
         right: bool,
-        sorter: Optional[tuple[str, sympy.Expr]] = None,
-        sorter_indices: Optional[CSEVariable] = None,
+        sorter: tuple[str, sympy.Expr] | None = None,
+        sorter_indices: CSEVariable | None = None,
     ) -> CSEVariable:
         """
         See [Note: Inductor bucketize op]
@@ -2297,16 +2684,19 @@ class Kernel(CodeGen, Generic[CSEVariableType]):
 
     def indirect_assert(
         self,
-        var: Union[CSEVariable, str],
-        lower: Optional[str],
-        upper: Optional[str],
-        mask: Optional[Union[CSEVariable, str]] = None,
+        var: CSEVariable | str,
+        lower: str | None,
+        upper: str | None,
+        mask: CSEVariable | str | None = None,
     ) -> str:
         if isinstance(var, CSEVariable):
             var = str(var)
-        assert isinstance(var, str), type(var)
-        assert lower is None or isinstance(lower, str)
-        assert upper is None or isinstance(upper, str)
+        if not isinstance(var, str):
+            raise AssertionError(type(var))
+        if not (lower is None or isinstance(lower, str)):
+            raise AssertionError(f"expected lower to be None or str, got {type(lower)}")
+        if not (upper is None or isinstance(upper, str)):
+            raise AssertionError(f"expected upper to be None or str, got {type(upper)}")
         if lower and upper:
             # The conditions need to be in parens because of Python's operator precedence.
             # It'd be less error-prone to use and/or/not, which is supported by triton
@@ -2316,7 +2706,8 @@ class Kernel(CodeGen, Generic[CSEVariableType]):
             cond = f"{lower} <= {var}"
             cond_print = cond
         else:
-            assert upper
+            if not upper:
+                raise AssertionError("expected upper to be set")
             cond = f"{var} < {upper}"
             cond_print = cond
 
@@ -2335,7 +2726,8 @@ class Kernel(CodeGen, Generic[CSEVariableType]):
 
     def __enter__(self) -> Self:
         super().__enter__()
-        assert self.overrides
+        if not self.overrides:
+            raise AssertionError("expected overrides to be set")
         self.exit_stack.enter_context(
             V.set_ops_handler(CSEProxy(self, self.overrides()))
         )
@@ -2371,7 +2763,7 @@ class Kernel(CodeGen, Generic[CSEVariableType]):
                     name, fused_node_names
                 )
             ):
-                self.num_store -= 1
+                self.num_store -= self.store_buffer_counts.get(name, 1)
                 names_to_remove.add(name)
 
         for name in names_to_remove:
@@ -2400,7 +2792,7 @@ class Kernel(CodeGen, Generic[CSEVariableType]):
         self.removed_buffers.add(name)
 
     def rename_indexing(
-        self, index: Union[list[sympy.Expr], tuple[sympy.Expr, ...], sympy.Expr]
+        self, index: list[sympy.Expr] | tuple[sympy.Expr, ...] | sympy.Expr
     ) -> sympy.Expr:
         # adds the necessary kernel args for index expressions
         # and renames variables in index expressions to kernel arg names
@@ -2426,7 +2818,7 @@ class Kernel(CodeGen, Generic[CSEVariableType]):
     def create_cse_var(self, *args: Any, **kwargs: Any) -> CSEVariable:
         return CSEVariable(*args, **kwargs)
 
-    def arg_name(self, node: IRNode) -> Optional[str]:
+    def arg_name(self, node: IRNode) -> str | None:
         """
         Returns arg name of a given input or output node.
         """
@@ -2434,12 +2826,21 @@ class Kernel(CodeGen, Generic[CSEVariableType]):
             return None
         return self.args.arg_name(node.get_name())
 
+    def record_op_trace(
+        self,
+        name: str,
+        args: tuple[Any, ...],
+        kwargs: dict[str, Any],
+        result: Any = None,
+    ) -> None:
+        pass
+
 
 @dataclasses.dataclass
 class OptimizationContext:
     key: ClassVar[str] = "opt_ctx"
 
-    dtype: Optional[torch.dtype] = None
+    dtype: torch.dtype | None = None
     ops_name: str = ""
 
 
@@ -2520,7 +2921,7 @@ class KernelTemplate:
 
     @staticmethod
     def _fake_get_dtype(
-        fake_outs: Union[list[Buffer], Buffer],
+        fake_outs: list[Buffer] | Buffer,
     ) -> Callable[[str], torch.dtype]:
         _get_dtype_real = V.graph.get_dtype
         if isinstance(fake_outs, (list, tuple)):
@@ -2536,7 +2937,7 @@ class KernelTemplate:
 
         return get_dtype
 
-    def __init__(self, name: str, hash: Optional[str] = None) -> None:
+    def __init__(self, name: str, hash: str | None = None) -> None:
         self.name = name
         self._hash = hash
 
@@ -2552,7 +2953,7 @@ class KernelTemplate:
         return self.name
 
     @property
-    def src_hash(self) -> Union[str, None]:
+    def src_hash(self) -> str | None:
         """
         source hash for a Template.
 
@@ -2562,7 +2963,7 @@ class KernelTemplate:
         """
         return self._hash
 
-    def choice_or_none(self, **kwargs: Any) -> Optional[ChoiceCaller]:
+    def choice_or_none(self, **kwargs: Any) -> ChoiceCaller | None:
         """
         Maybe generates a new ChoiceCaller and returns it, or None if generation fails.
 
@@ -2576,7 +2977,7 @@ class KernelTemplate:
 
     def maybe_append_choice(
         self, choices: list[Any], **kwargs: Any
-    ) -> Optional[NotImplementedError]:
+    ) -> NotImplementedError | None:
         """
         Maybe generates a new ChoiceCaller and appends it into existing choices.
         Returns None if success, otherwise returns the error.
@@ -2589,7 +2990,7 @@ class KernelTemplate:
             choices.append(self.generate(**kwargs))
             return None
         except NotImplementedError as e:
-            log.info(  # noqa: G200
+            log.info(
                 "Cannot Append Choice: %s. KernelTemplate type is %s",
                 e,
                 type(self),
@@ -2628,6 +3029,10 @@ class CSEProxy(DefaultHandler):
         shape_handler = ShapePropagationOpsHandler()
 
         backend = get_current_backend()
+        named = backend in ("triton", "cpp", "mps")
+        device = V.graph.get_current_device_or_throw()
+        feature = BackendFeature.DTYPE_SHAPE_PROPAGATION
+        opted_in = not named and V.graph.has_feature(device, feature)
 
         shape_op = getattr(shape_handler, name)
         output_dtype = None
@@ -2642,21 +3047,22 @@ class CSEProxy(DefaultHandler):
             ).dtype
             # TODO: fix me
             output_shape = None
-        elif backend in ("triton", "cpp", "mps"):
+        elif named or (opted_in and name not in ("masked", "dot")):
             dtype_op = getattr(dtype_handler, name)
             output_dtype = dtype_op(*args, **kwargs)
             output_shape = shape_op(*args, **kwargs)
 
         if backend in ("triton", "cpp"):
             # maybe there are some exceptions on mps?
-            assert output_dtype is not None
+            if output_dtype is None:
+                raise AssertionError("expected output_dtype to be not None")
 
         output_idx = 0
 
-        def do_cse(v: Union[str, CSEVariable]) -> CSEVariable:
+        def do_cse(v: str | CSEVariable) -> CSEVariable:
             # we tree_map over the output, so we need to fetch corresponding dtype
             nonlocal output_idx
-            var_dtype: Optional[torch.dtype] = (
+            var_dtype: torch.dtype | None = (
                 output_dtype[output_idx]
                 if isinstance(output_dtype, (list, tuple))
                 else output_dtype
@@ -2670,9 +3076,9 @@ class CSEProxy(DefaultHandler):
             )
             output_idx += 1
 
-            # some cpp op implementations don't set the dtype
+            # some cpp and opted-in op implementations don't set the dtype
             if isinstance(v, CSEVariable):
-                if backend == "cpp" and v.dtype is None:
+                if (backend == "cpp" or opted_in) and v.dtype is None:
                     v.dtype = var_dtype
                 if v.shape is None:
                     v.shape = var_shape
@@ -2681,8 +3087,8 @@ class CSEProxy(DefaultHandler):
                 V.kernel.compute,
                 v,
                 bounds=bounds,
-                dtype=output_dtype,
-                shape=output_shape,
+                dtype=var_dtype,
+                shape=var_shape,
             )
 
             csevar.update_on_args(name, args, kwargs)
@@ -2690,20 +3096,25 @@ class CSEProxy(DefaultHandler):
             if (
                 config.test_configs.runtime_triton_dtype_assert
                 or config.test_configs.static_cpp_dtype_assert
-            ):
-                assert var_dtype is not None
+            ) and var_dtype is not None:
                 check_dtype(V.kernel.compute, csevar, var_dtype)
 
-            if config.test_configs.runtime_triton_shape_assert:
-                assert output_shape is not None
-                check_shape(V.kernel.compute, csevar, output_shape)
+            if (
+                config.test_configs.runtime_triton_shape_assert
+                and _is_runtime_triton_assert_target()
+            ):
+                shape_to_check = csevar.shape if csevar.shape is not None else var_shape
+                if shape_to_check is not None:
+                    check_shape(V.kernel.compute, csevar, shape_to_check)
 
             if config.runtime_triton_nan_asserts:
-                check_nan(V.kernel.compute, csevar)
+                check_nan(csevar)
 
             return csevar
 
-        return pytree.tree_map(do_cse, value)
+        result = pytree.tree_map(do_cse, value)
+        self.kernel.record_op_trace(name, args, kwargs, result)
+        return result
 
     def _bound_variable(self, name: str, *args: Any, **kwargs: Any) -> ValueRanges[Any]:
         """
@@ -2725,9 +3136,8 @@ class CSEProxy(DefaultHandler):
 
         fx_node = V.interpreter.current_node
         if fx_node.target == name and self.kernel.node_to_bounds is not None:
-            assert isinstance(self.kernel.node_to_bounds, dict), type(
-                self.kernel.node_to_bounds
-            )
+            if not isinstance(self.kernel.node_to_bounds, dict):
+                raise AssertionError(type(self.kernel.node_to_bounds))
             return self.kernel.node_to_bounds.get(fx_node, ValueRanges.unknown())
         elif config.compute_all_bounds and hasattr(ValueRangeAnalysis, name):
             # These create lots of inner strings. We would need to compute the bounds at the ops
@@ -2739,7 +3149,8 @@ class CSEProxy(DefaultHandler):
             # intermediary strings, wrap them in CSE variables with properly initialised bounds.
 
             # If there is no FX bound but we know how to compute one we do so
-            assert not kwargs
+            if kwargs:
+                raise AssertionError("expected no kwargs")
 
             def arg_to_bound(x: Any) -> Any:
                 if isinstance(x, CSEVariable):
@@ -2756,13 +3167,14 @@ class CSEProxy(DefaultHandler):
     def indirect_indexing(
         self,
         var: CSEVariable,
-        size: Union[sympy.Expr, int],
+        size: sympy.Expr | int,
         check: bool = True,
         wrap_neg: bool = True,
     ) -> sympy.Symbol:
         if isinstance(size, int):
             size = sympy.Integer(size)
-        assert isinstance(size, sympy.Expr), (type(size), size)
+        if not isinstance(size, sympy.Expr):
+            raise AssertionError((type(size), size))
         # Skip CSE since this doesn't return an expression
 
         if var.bounds.lower < 0:
@@ -2775,9 +3187,15 @@ class CSEProxy(DefaultHandler):
             else:
                 stm = var
 
-            # Propagate bounds as we know how to compute them properly
-            new_bounds = ValueRanges.unknown()
-            if var.bounds != ValueRanges.unknown() and isinstance(size, sympy.Number):
+            # Propagate bounds as we know how to compute them properly.
+            # When wrap_neg=False, negative indices stay negative and must keep
+            # their original bounds so lower-bound checks are not elided.
+            new_bounds = var.bounds if not wrap_neg else ValueRanges.unknown()
+            if (
+                wrap_neg
+                and var.bounds != ValueRanges.unknown()
+                and isinstance(size, sympy.Number)
+            ):
                 # Take the negative part of the bound and add size to it
                 # Then take union of that and the positive part
                 # This is a tighter bound than that of a generic ops.where, as we have info on the cond
@@ -2790,13 +3208,18 @@ class CSEProxy(DefaultHandler):
                     pos = var.bounds & ValueRanges(0, int_oo)
                     new_bounds = new_bounds | pos
 
-            var = self.kernel.cse.generate(
+            wrapped = self.kernel.cse.generate(
                 self.kernel.compute,
                 stm,
                 bounds=new_bounds,
                 dtype=var.dtype,
                 shape=var.shape,
             )
+            if wrap_neg and var.bounds.upper >= 0:
+                # wrapped equals var where var is non-negative, so a backend can
+                # carry what it knows about such values, like being zero.
+                wrapped.update_on_args("indirect_indexing", (var,), {})
+            var = wrapped
 
         sympy_var = self.parent_handler.indirect_indexing(var, size, check)
         if generate_assert(check):
@@ -2828,6 +3251,7 @@ class CSEProxy(DefaultHandler):
         # cse cache.
         if out.use_count == 1:
             self.kernel.num_load += 1
+        self.kernel.record_op_trace("load", (name, index), {}, out)
         return out
 
     def _update_store_cache(self, name: str, value: CSEVariable) -> None:
@@ -2841,14 +3265,20 @@ class CSEProxy(DefaultHandler):
         self, name: str, index: sympy.Expr, value: CSEVariable, mode: StoreMode = None
     ) -> None:
         self.kernel.store_buffer_names.add(name)
-        if mode is None:
+        # Update store cache when mode is None or "tma"
+        if mode != "atomic_add":
             self._update_store_cache(name, value)
         if name not in V.graph.removed_buffers:
             self.kernel.store(name, index, value, mode=mode)
             self.kernel.num_store += 1
+            self.kernel.store_buffer_counts[name] = (
+                self.kernel.store_buffer_counts.get(name, 0) + 1
+            )
+        self.kernel.record_op_trace("store", (name, index, value, mode), {})
 
     def device_assert_async(self, cond: CSEVariable, msg: str) -> None:
         self.kernel.device_assert_async(cond, msg)
+        self.kernel.record_op_trace("device_assert_async", (cond, msg), {})
 
     # pyrefly: ignore [bad-override]
     def partial_accumulate(self, *args: Any) -> None:
@@ -2860,6 +3290,9 @@ class CSEProxy(DefaultHandler):
 
         if name not in V.graph.removed_buffers:
             self.kernel.num_store += 1
+            self.kernel.store_buffer_counts[name] = (
+                self.kernel.store_buffer_counts.get(name, 0) + 1
+            )
             return self.kernel.store_reduction(name, index, value)
 
     def reduction(
@@ -2867,8 +3300,8 @@ class CSEProxy(DefaultHandler):
         dtype: torch.dtype,
         src_dtype: torch.dtype,
         reduction_type: ReductionType,
-        value: Union[CSEVariable, tuple[CSEVariable, ...]],
-    ) -> Union[CSEVariable, tuple[CSEVariable, ...]]:
+        value: CSEVariable | tuple[CSEVariable, ...],
+    ) -> CSEVariable | tuple[CSEVariable, ...]:
         self.kernel.num_reduction += 1
         return self.kernel.reduction(dtype, src_dtype, reduction_type, value)
 
@@ -2899,8 +3332,8 @@ class CSEProxy(DefaultHandler):
         boundary_indices: CSEVariable,
         indexing_dtype: torch.dtype,
         right: bool,
-        sorter: Optional[tuple[str, sympy.Expr]] = None,
-        sorter_indices: Optional[CSEVariable] = None,
+        sorter: tuple[str, sympy.Expr] | None = None,
+        sorter_indices: CSEVariable | None = None,
     ) -> CSEVariable:
         """
         [Note: Inductor bucketize op]

@@ -13,6 +13,7 @@
     :toctree: generated
     :nosignatures:
 
+    is_available
     device_count
     synchronize
     get_rng_state
@@ -25,6 +26,7 @@
     driver_allocated_memory
     recommended_max_memory
     compile_shader
+    load_metallib
 ```
 
 ## MPS Profiler
@@ -54,6 +56,28 @@
 
 ```
 
+## MPS Stream
+
+```{eval-rst}
+.. autosummary::
+    :toctree: generated
+    :nosignatures:
+    :template: autosummary/classnoinheritance.rst
+
+    Stream
+```
+
+```{eval-rst}
+.. autosummary::
+    :toctree: generated
+    :nosignatures:
+
+    stream
+    current_stream
+    default_stream
+    set_stream
+```
+
 % This module needs to be documented. Adding here in the meantime
 
 % for tracking purposes
@@ -64,4 +88,8 @@
 
 ```{eval-rst}
 .. py:module:: torch.mps.profiler
+```
+
+```{eval-rst}
+.. py:module:: torch.mps.streams
 ```

@@ -1,10 +1,9 @@
 # mypy: allow-untyped-defs
 import operator
 import traceback
-import typing
 from collections.abc import Callable
 from contextlib import nullcontext
-from typing import Any, Optional, Union
+from typing import Any
 
 import torch
 from torch import fx
@@ -12,8 +11,15 @@ from torch._dispatch.python import enable_python_dispatcher
 from torch._export.pass_infra.node_metadata import NodeMetadata
 from torch._export.pass_infra.proxy_value import ProxyValue
 from torch._higher_order_ops.map import _unstack_pytree
-from torch._subclasses import FakeTensor, UnsupportedFakeTensorException
-from torch._subclasses.fake_tensor import FakeTensorMode
+from torch._subclasses import UnsupportedFakeTensorException
+from torch._subclasses.fake_tensor import (
+    CppFakeTensorMode,
+    FakeTensorMode,
+    is_fake_tensor,
+    maybe_get_fake_constant,
+    maybe_get_fake_mode,
+    unset_fake_temporarily,
+)
 from torch.fx import traceback as fx_traceback
 from torch.fx.experimental.proxy_tensor import PythonKeyTracer
 from torch.fx.experimental.symbolic_shapes import (
@@ -32,7 +38,7 @@ __all__ = ["_ExportPassBaseDeprecatedDoNotUse"]
 Argument = Any
 Value = Any
 Fn = Callable[..., Any]
-PassType = Callable[[torch.fx.GraphModule], Optional[PassResult]]
+PassType = Callable[[torch.fx.GraphModule], PassResult | None]
 
 
 _TORCH_SYM_OPS: set[Callable] = {
@@ -70,7 +76,7 @@ class _ExportPassBaseDeprecatedDoNotUse(PassBase):
             self.graph = torch.fx.Graph()
             self.graph.set_codegen(codegen)
             self.tensor_attrs: dict[str, torch.Tensor] = {}  # type: ignore[assignment]
-            self.fake_tensor_mode: Optional[FakeTensorMode] = None
+            self.fake_tensor_mode: FakeTensorMode | CppFakeTensorMode | None = None
             self.submodules: dict[torch.nn.Module, str] = {}
 
         def trace(self) -> None:  # type: ignore[override]
@@ -82,10 +88,10 @@ class _ExportPassBaseDeprecatedDoNotUse(PassBase):
                     name_submodule = f"submodule_{len(self.submodules)}"
                     self.root.add_module(name_submodule, a)
                     self.submodules[a] = name_submodule
-            elif isinstance(a, FakeTensor):
-                if not hasattr(a, "constant") or a.constant is None:
+            elif is_fake_tensor(a):
+                if maybe_get_fake_constant(a) is None:
                     raise ExportPassBaseError(f"Cannot add {a} to graph.")
-                a = a.constant
+                a = maybe_get_fake_constant(a)
             node = super().create_arg(a)
             if (
                 isinstance(a, torch.Tensor)
@@ -104,18 +110,18 @@ class _ExportPassBaseDeprecatedDoNotUse(PassBase):
             # propagate the fake tensor or sym nodes
             def make_val(
                 x: Argument,
-            ) -> Union[
-                FakeTensor,
-                torch.SymInt,
-                torch.SymFloat,
-                torch.SymBool,
-                int,
-                float,
-                bool,
-                str,
-                None,
-            ]:
-                if isinstance(x, FakeTensor):
+            ) -> (
+                torch.Tensor
+                | torch.SymInt
+                | torch.SymFloat
+                | torch.SymBool
+                | int
+                | float
+                | bool
+                | str
+                | None
+            ):
+                if is_fake_tensor(x):
                     return x
                 elif isinstance(x, torch.Tensor):
                     if x.is_quantized:
@@ -161,8 +167,8 @@ class _ExportPassBaseDeprecatedDoNotUse(PassBase):
             node.meta["val"] = pytree.tree_map(make_val, value)
 
             # Set the tensor_metadata for values that do not have a corresponding FakeTensor
-            def make_tensor_meta(x: Argument) -> Optional[TensorMetadata]:
-                if not isinstance(x, FakeTensor) and isinstance(x, torch.Tensor):
+            def make_tensor_meta(x: Argument) -> TensorMetadata | None:
+                if not is_fake_tensor(x) and isinstance(x, torch.Tensor):
                     if x.is_quantized:
                         # TODO (tmanlaibaatar) properly support Quantized FakeTensor
                         x = torch.dequantize(x)
@@ -292,9 +298,9 @@ class _ExportPassBaseDeprecatedDoNotUse(PassBase):
             torch.fx.GraphModule(torch.nn.Module(), torch.fx.Graph())
         )
         self.tracer = self.ExportTracer(self, CodeGen())
-        self.fake_tensor_mode: Optional[FakeTensorMode] = None
+        self.fake_tensor_mode: FakeTensorMode | CppFakeTensorMode | None = None
         self._initialized = True
-        self.node_debug_str: typing.Optional[str] = None
+        self.node_debug_str: str | None = None
 
     def _fx(
         self,
@@ -332,25 +338,31 @@ class _ExportPassBaseDeprecatedDoNotUse(PassBase):
         if (args := graph_module.meta.get("args", None)) is not None:
             return list(args)
 
-        def extract_input(node: torch.fx.Node) -> Optional[FakeTensor]:
+        def extract_input(node: torch.fx.Node) -> torch.Tensor | None:
             if "val" in node.meta:
                 fake = node.meta["val"]
-                if hasattr(fake, "constant") and fake.constant is not None:
-                    return fake.constant
+                # SymInt, SymFloat and SymBool have a constant property too
+                if is_fake_tensor(fake):
+                    constant = maybe_get_fake_constant(fake)
+                else:
+                    constant = getattr(fake, "constant", None)
+                if constant is not None:
+                    return constant
                 return fake
             elif tensor_meta := node.meta.get("tensor_meta"):
-                if self.fake_tensor_mode is None:
+                fake_mode = self.fake_tensor_mode
+                if fake_mode is None:
                     raise AssertionError("fake_tensor_mode must not be None")
-                return FakeTensor(
-                    self.fake_tensor_mode,
-                    torch.empty(
+                with unset_fake_temporarily():
+                    meta_tensor = torch.empty(
                         tensor_meta.shape,
                         dtype=tensor_meta.dtype,
                         device="meta",
                         requires_grad=tensor_meta.requires_grad,
                         memory_format=tensor_meta.memory_format,
-                    ),
-                    torch.device("cpu"),
+                    )
+                return fake_mode.fake_tensor_converter.from_meta_and_device(
+                    fake_mode, meta_tensor, torch.device("cpu")
                 )
             elif len(node.users) == 0:
                 return None
@@ -478,10 +490,13 @@ class _ExportPassBaseDeprecatedDoNotUse(PassBase):
 
         fake_tensor_mode = None
         for i in inputs:
-            if isinstance(i, FakeTensor):
-                if fake_tensor_mode is not None and fake_tensor_mode is not i.fake_mode:
+            if is_fake_tensor(i):
+                if (
+                    fake_tensor_mode is not None
+                    and fake_tensor_mode is not maybe_get_fake_mode(i)
+                ):
                     raise AssertionError("Multiple fake tensor mode detected.")
-                fake_tensor_mode = i.fake_mode
+                fake_tensor_mode = maybe_get_fake_mode(i)
         if fake_tensor_mode is None:
             self.tracer.fake_tensor_mode = FakeTensorMode(allow_non_fake_inputs=True)
             fake_tensor_mode = nullcontext()  # type: ignore[assignment]

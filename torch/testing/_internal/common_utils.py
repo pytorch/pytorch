@@ -27,9 +27,11 @@ import pathlib
 import platform
 import random
 import re
+import shlex
 import shutil
 import signal
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
@@ -49,9 +51,7 @@ from pathlib import Path
 from statistics import mean
 from typing import (
     Any,
-    Optional,
     TypeVar,
-    Union,
 )
 from collections.abc import Callable
 from collections.abc import Iterable, Iterator
@@ -84,17 +84,19 @@ from torch.onnx import (
 )
 from torch.testing import make_tensor
 from torch.testing._comparison import (
+    _unwrap_dtensor_for_comparison,
     BooleanPair,
     NonePair,
+    not_close_error_metas,
     NumberPair,
     Pair,
     TensorLikePair,
 )
-from torch.testing._comparison import not_close_error_metas
 from torch.testing._internal.common_dtype import get_all_dtypes
 from torch.utils._import_utils import _check_module_exists
 import torch.utils._pytree as pytree
 from torch.utils import cpp_extension
+from torch._utils import _is_privateuse1_backend_available
 try:
     import pytest  # type: ignore[import-not-found]
     has_pytest = True
@@ -102,11 +104,21 @@ except ImportError:
     has_pytest = False
 
 SEED = 1234
+MI450_ARCH = ("gfx1250", "gfx1250-strict")
 MI350_ARCH = ("gfx950",)
 MI300_ARCH = ("gfx942",)
 MI200_ARCH = ("gfx90a",)
-NAVI_ARCH = ("gfx1030", "gfx1100", "gfx1101", "gfx1200", "gfx1201")
+NAVI_ARCH = (
+    "gfx1030",
+    "gfx1100",
+    "gfx1101",
+    "gfx1150",
+    "gfx1151",
+    "gfx1200",
+    "gfx1201",
+)
 NAVI3_ARCH = ("gfx1100", "gfx1101")
+NAVI3_5_ARCH = ("gfx1150", "gfx1151")
 NAVI4_ARCH = ("gfx1200", "gfx1201")
 
 class ProfilingMode(Enum):
@@ -114,9 +126,61 @@ class ProfilingMode(Enum):
     SIMPLE = 2
     PROFILING = 3
 
+class HardwareClassification(Enum):
+    """Hardware classification metadata for test classes.
+
+    Test classes declare a ``hw_classification`` class attribute to indicate
+    the kind of hardware their tests require.  When ``--hw-classification``
+    is passed, only tests whose classification matches one of the requested
+    values are executed.  ``PYTORCH_TEST_EXCLUDE_HW_CLASSIFICATION``, a
+    comma-separated list, instead drops the listed classifications (they are
+    not reported as skipped) and keeps unclassified tests; with both set, both
+    apply.  With neither set, all test discovery and execution paths remain
+    unchanged.
+
+    Currently there are three hardware classification categories:
+
+    * ``GENERIC`` – tests that exercise shared, device-agnostic logic
+      (e.g. Dynamo dispatcher, FX passes, and other framework internals
+      that do not depend on a particular accelerator).  These test classes
+      must **not** use
+      :func:`~torch.testing._internal.common_utils.instantiate_device_type_tests`.
+      Most CUDA and ROCm CI jobs skip them, so they must not use an
+      accelerator (see Rule 3 in test/REVIEW.md).
+
+    * ``ACCELERATOR`` – tests that verify behavior which must hold
+      across every accelerator (e.g. operator semantics, memory profiling).
+      These test classes **are** instantiated via
+      :func:`~torch.testing._internal.common_utils.instantiate_device_type_tests`.
+
+    * ``CPU``, ``CUDA``, ``MPS``, ``XPU`` – tests tied to a specific device.
+      Use sparingly, and only for device-specific behavior.  These replace
+      ``@onlyCPU``, ``@onlyCUDA``, and similar decorators
+
+    Usage::
+
+        class TestFoo(TestCase):
+            hw_classification = HardwareClassification.GENERIC
+
+            def test_bar(self):
+                ...
+
+    Run only GENERIC and ACCELERATOR tests:
+
+        python test/test_torch.py --hw-classification GENERIC ACCELERATOR
+
+    """
+    GENERIC = "generic"
+    ACCELERATOR = "accelerator"
+    CPU = "cpu"
+    CUDA = "cuda"
+    MPS = "mps"
+    XPU = "xpu"
+
+
 # Set by parse_cmd_line_args() if called
 DISABLED_TESTS_FILE = ""
-GRAPH_EXECUTOR : Optional[ProfilingMode] = None
+GRAPH_EXECUTOR : ProfilingMode | None = None
 LOG_SUFFIX = ""
 PYTEST_SINGLE_TEST = ""
 REPEAT_COUNT = 0
@@ -127,9 +191,81 @@ SLOW_TESTS_FILE = ""
 TEST_BAILOUTS = False
 TEST_DISCOVER = False
 TEST_IN_SUBPROCESS = False
+TEST_SAVE_TORCHCI_REPORTS = ""
 TEST_SAVE_XML = ""
 UNITTEST_ARGS : list[str] = []
 USE_PYTEST = False
+HW_CLASSIFICATION : set[HardwareClassification] | None = None
+
+
+def get_hw_classification(
+    test_case_cls: type[unittest.TestCase],
+) -> HardwareClassification | None:
+    requirement = getattr(test_case_cls, "hw_classification", None)
+    if requirement is None:
+        return None
+
+    if not isinstance(requirement, HardwareClassification):
+        raise TypeError(
+            f"{test_case_cls.__module__}.{test_case_cls.__name__}."
+            "hw_classification must be a HardwareClassification"
+        )
+
+    return requirement
+
+
+def filter_by_hw_classification(
+    items: Iterable[Any],
+    requirement: set[HardwareClassification] | None,
+    get_class: Callable[[Any], type | None],
+    *,
+    on_match: Callable[[Any], None],
+    exclude: frozenset[HardwareClassification] = frozenset(),
+) -> int:
+    """Filter items by hardware classification, print a summary, and return the
+    number of items dropped.
+
+    For each item, `get_class` extracts the associated test class. Items whose
+    hardware classification is in `requirement` and not in `exclude` are passed
+    to `on_match`. A `requirement` of None accepts every classification,
+    including unclassified and classless items. The summary counts each dropped
+    item once, by the reason it was dropped, and is printed when a requirement
+    is set or something was dropped.
+    """
+    total = passed = excluded = mismatched = unclassified = no_class = 0
+    for item in items:
+        total += 1
+        cls = get_class(item)
+        classification = None if cls is None else get_hw_classification(cls)
+        if classification in exclude:
+            excluded += 1
+        elif requirement is None or classification in requirement:
+            passed += 1
+            on_match(item)
+        elif cls is None:
+            no_class += 1
+        elif classification is None:
+            unclassified += 1
+        else:
+            mismatched += 1
+
+    dropped = total - passed
+    if requirement is not None or dropped:
+        header = "HW classification mode active"
+        if requirement is not None:
+            header += f" ({[e.name for e in requirement]})"
+        if exclude:
+            header += f" (exclude={sorted(e.name for e in exclude)})"
+        parts = [f"{header}:", f"total={total}, passed={passed},", f"unclassified={unclassified},"]
+        if no_class > 0:
+            parts.append(f"no_class={no_class},")
+        parts.append(f"mismatched={mismatched}")
+        if exclude:
+            parts[-1] += ","
+            parts.append(f"excluded={excluded}")
+        print(" ".join(parts))
+    return dropped
+
 
 def is_navi3_arch():
     if torch.cuda.is_available():
@@ -150,8 +286,12 @@ def freeze_rng_state(*args, **kwargs):
 class TestEnvironment:
     # Set of env vars to set for the repro command that is output on test failure.
     # Specifically, this includes env vars that are set to non-default values and
-    # are not implied. Maps from env var name -> value (int)
+    # are not implied. Maps from env var name -> the env var's string value.
     repro_env_vars: dict = {}
+    # The value as set, unparsed ("" if unset), of every include_in_repro flag and
+    # every include_in_report setting; an unset flag that's on anyway (by default
+    # or implication) is "1". Read by torchci/environment.py.
+    env_var_values: dict = {}
 
     # Defines a flag usable throughout the test suite, determining its value by querying
     # the specified environment variable.
@@ -167,14 +307,17 @@ class TestEnvironment:
     #         variable and unimplied. Default: False
     #     include_in_repro (bool): Indicates whether this flag should be included in the
     #         repro command that is output on test failure (i.e. whether it is possibly
-    #         relevant to reproducing the test failure). Default: True
+    #         relevant to reproducing the test failure), and in env_var_values, which test
+    #         run reports record as their flags. Default: True
     #     enabled_fn (Callable): Callable returning whether the flag should be enabled
     #         given the environment variable value and the default value. Default: Lambda
     #         requiring "0" to disable if on by default OR "1" to enable if off by default.
     #     implied_by_fn (Callable): Thunk returning a bool to imply this flag as enabled
     #         by something outside of its primary environment variable setting. For example,
     #         this can be useful if the value of another environment variable implies the flag
-    #         as enabled. Default: Lambda returning False to indicate no implications.
+    #         as enabled. If the primary env var is set explicitly (to any value, including
+    #         "0"), the env var wins and implied_by_fn is not consulted. Default: Lambda
+    #         returning False to indicate no implications.
     @staticmethod
     def def_flag(
         name,
@@ -190,10 +333,14 @@ class TestEnvironment:
         if env_var is not None:
             env_var_val = os.getenv(env_var)
             enabled = enabled_fn(env_var_val, default)
-        implied = implied_by_fn()
-        enabled = enabled or implied
-        if include_in_repro and (env_var is not None) and (enabled != default) and not implied:
-            TestEnvironment.repro_env_vars[env_var] = env_var_val
+        implied = False
+        if env_var_val is None:
+            implied = implied_by_fn()
+            enabled = enabled or implied
+        if include_in_repro and (env_var is not None):
+            TestEnvironment.env_var_values[env_var] = env_var_val or ("1" if enabled else "")
+            if (enabled != default) and not implied:
+                TestEnvironment.repro_env_vars[env_var] = env_var_val
 
         # export flag globally for convenience
         if name in globals():
@@ -215,7 +362,11 @@ class TestEnvironment:
     #         variable. Default: None
     #     include_in_repro (bool): Indicates whether this setting should be included in the
     #         repro command that is output on test failure (i.e. whether it is possibly
-    #         relevant to reproducing the test failure). Default: True
+    #         relevant to reproducing the test failure). The repro gets the env var's
+    #         string, not the parsed value. Default: True
+    #     include_in_report (bool | None): Indicates whether this setting should be
+    #         included in env_var_values, which test run reports record as their flags.
+    #         Default: None, meaning the same as include_in_repro
     #     parse_fn (Callable): Callable parsing the env var string. Default value just uses
     #         the string itself.
     @staticmethod
@@ -225,11 +376,16 @@ class TestEnvironment:
         default=None,
         include_in_repro=True,
         parse_fn=lambda maybe_val_str: maybe_val_str,
+        *,
+        include_in_report=None,
     ):
-        value = default if env_var is None else os.getenv(env_var)
-        value = parse_fn(value)
-        if include_in_repro and (value != default):
-            TestEnvironment.repro_env_vars[env_var] = value
+        raw = None if env_var is None else os.getenv(env_var)
+        value = parse_fn(default if env_var is None else raw)
+        if include_in_repro if include_in_report is None else include_in_report:
+            if env_var is not None:
+                TestEnvironment.env_var_values[env_var] = raw or ""
+        if include_in_repro and (raw is not None) and (value != default):
+            TestEnvironment.repro_env_vars[env_var] = raw
 
         # export setting globally for convenience
         if name in globals():
@@ -243,7 +399,7 @@ class TestEnvironment:
     # Example: "PYTORCH_TEST_WITH_ASAN=1 PYTORCH_TEST_WITH_ROCM=1"
     @staticmethod
     def repro_env_var_prefix() -> str:
-        return " ".join([f"{env_var}={value}"
+        return " ".join([f"{env_var}={shlex.quote(str(value))}"
                          for env_var, value in TestEnvironment.repro_env_vars.items()])
 
 
@@ -289,6 +445,14 @@ IS_REMOTE_GPU: bool = TestEnvironment.def_flag(
     env_var="PYTORCH_TEST_REMOTE_GPU",
     include_in_repro=False,
 )
+# Drop tests that are already marked skipped when their class is defined, so
+# they are never collected. Only correct when tests are listed on the same kind
+# of machine that runs them, since skip conditions are often hardware checks.
+OMIT_SKIPPED_TESTS: bool = TestEnvironment.def_flag(
+    "OMIT_SKIPPED_TESTS",
+    env_var="PYTORCH_TEST_OMIT_SKIPPED",
+    include_in_repro=False,
+)
 
 DISABLE_RUNNING_SCRIPT_CHK: bool = TestEnvironment.def_flag(
     "DISABLE_RUNNING_SCRIPT_CHK",
@@ -304,7 +468,7 @@ PRINT_REPRO_ON_FAILURE: bool = TestEnvironment.def_flag(
 )
 
 # possibly restrict OpInfo tests to a single sample input
-OPINFO_SAMPLE_INPUT_INDEX: Optional[int] = TestEnvironment.def_setting(
+OPINFO_SAMPLE_INPUT_INDEX: int | None = TestEnvironment.def_setting(
     "OPINFO_SAMPLE_INPUT_INDEX",
     env_var="PYTORCH_OPINFO_SAMPLE_INPUT_INDEX",
     default=None,
@@ -314,11 +478,65 @@ OPINFO_SAMPLE_INPUT_INDEX: Optional[int] = TestEnvironment.def_setting(
     parse_fn=lambda val: None if val is None else int(val),
 )
 
+# Possibly restrict OpInfo tests to a single DSL runtime.
+# Example inputs: "triton", "cutedsl", all possible values
+# given by: torch.backends.python_native.all_dsls
+OPINFO_RESTRICT_TO_DSL: str | None = TestEnvironment.def_setting(
+    "OPINFO_RESTRICT_TO_DSL",
+    env_var="OPINFO_RESTRICT_TO_DSL",
+    default=None,
+    # Don't include the env var value in the repro command because the info will
+    # be queried from the tracked sample input instead
+    include_in_repro=True,
+    parse_fn=lambda val: None if val is None else str(val),
+)
+
+
+_HW_CLASSIFICATION_EXCLUDE_ENV_VAR = "PYTORCH_TEST_EXCLUDE_HW_CLASSIFICATION"
+
+
+def _parse_hw_classification_exclude(val: str | None) -> frozenset[HardwareClassification]:
+    names = [name.strip().upper() for name in (val or "").split(",") if name.strip()]
+    if unknown := [name for name in names if name not in HardwareClassification.__members__]:
+        raise ValueError(
+            f"{_HW_CLASSIFICATION_EXCLUDE_ENV_VAR}: unknown hardware classification(s) {unknown}; "
+            f"expected a comma-separated list of {', '.join(HardwareClassification.__members__)}"
+        )
+    return frozenset(HardwareClassification[name] for name in names)
+
+
+# Comma-separated hw_classification names (e.g. GENERIC) whose test classes are
+# dropped: not loaded under unittest, deselected under pytest. Unclassified
+# classes still run (see filter_by_hw_classification). There is no flag form:
+# test.sh runs some test files directly rather than through run_test.py, and a
+# job-level environment variable reaches those too. It is left out of repro
+# commands, since a test that ran wasn't excluded, but reports record it.
+# Most CUDA and ROCm CI jobs set GENERIC (see .ci/pytorch/test.sh), since CPU
+# jobs run those classes.
+HW_CLASSIFICATION_EXCLUDE: frozenset[HardwareClassification] = TestEnvironment.def_setting(
+    "HW_CLASSIFICATION_EXCLUDE",
+    env_var=_HW_CLASSIFICATION_EXCLUDE_ENV_VAR,
+    default=frozenset(),
+    include_in_repro=False,
+    include_in_report=True,
+    parse_fn=_parse_hw_classification_exclude,
+)
+
+
 DEFAULT_DISABLED_TESTS_FILE = '.pytorch-disabled-tests.json'
 DEFAULT_SLOW_TESTS_FILE = 'slow_tests.json'
 
 disabled_tests_dict = {}
 slow_tests_dict = {}
+
+
+def resolve_sandcastle_slow_tests_file() -> str:
+    if not IS_SANDCASTLE:
+        return ""
+
+    filename = torch._utils_internal.get_file_path("test", DEFAULT_SLOW_TESTS_FILE)
+    return filename if os.path.isfile(filename) else ""
+
 
 def maybe_load_json(filename):
     if os.path.isfile(filename):
@@ -328,8 +546,10 @@ def maybe_load_json(filename):
     return {}
 
 # set them here in case the tests are running in a subprocess that doesn't call run_tests
-if os.getenv("SLOW_TESTS_FILE", ""):
-    slow_tests_dict = maybe_load_json(os.getenv("SLOW_TESTS_FILE", ""))
+slow_tests_file = os.getenv("SLOW_TESTS_FILE", "") or resolve_sandcastle_slow_tests_file()
+if slow_tests_file:
+    slow_tests_dict = maybe_load_json(slow_tests_file)
+    os.environ["SLOW_TESTS_FILE"] = slow_tests_file
 if os.getenv("DISABLED_TESTS_FILE", ""):
     disabled_tests_dict = maybe_load_json(os.getenv("DISABLED_TESTS_FILE", ""))
 
@@ -355,7 +575,7 @@ def gcIfJetson(fn):
 
 # Tries to extract the current test function by crawling the stack.
 # If unsuccessful, return None.
-def extract_test_fn() -> Optional[Callable]:
+def extract_test_fn() -> Callable | None:
     try:
         stack = inspect.stack()
         for frame_info in stack:
@@ -382,7 +602,7 @@ class TrackedInput:
 
 # Attempt to pull out tracked input information from the test function.
 # A TrackedInputIter is used to insert this information.
-def get_tracked_input() -> Optional[TrackedInput]:
+def get_tracked_input() -> TrackedInput | None:
     test_fn = extract_test_fn()
     if test_fn is None:
         return None
@@ -556,6 +776,24 @@ def compose_parametrize_fns(old_parametrize_fn, new_parametrize_fn):
     return composite_fn
 
 
+def validate_test_name(name):
+    """
+    Validates a generated test name at instantiation time. In particular, test names must
+    not contain '.': unittest.TestLoader.loadTestsFromName resolves dotted names by
+    splitting on '.' and walking with getattr, so a dotted test name is discoverable in a
+    full-suite run but breaks any attempt to load the test by name (e.g.
+    `python test_foo.py TestClass.test_name`).
+    """
+    if '.' in name:
+        raise RuntimeError(
+            f'Test name "{name}" is invalid: it contains a "." character, which breaks '
+            'loading the test by name (unittest.TestLoader.loadTestsFromName splits on '
+            '"."). This name likely comes from a custom name_fn or an explicit subtest '
+            'name that interpolates a value whose string form contains a dot (e.g. '
+            'str(torch.bfloat16) == "torch.bfloat16" or a float). Use dtype_name() for '
+            'dtypes, or sanitize the generated name (e.g. .replace(".", "_")).')
+
+
 def instantiate_parametrized_tests(generic_cls):
     """
     Instantiates tests that have been decorated with a parametrize_fn. This is generally performed by a
@@ -595,13 +833,23 @@ def instantiate_parametrized_tests(generic_cls):
         for (test, test_suffix, param_kwargs, decorator_fn) in class_attr.parametrize_fn(
                 class_attr, generic_cls=generic_cls, device_cls=None):
             full_name = f'{test.__name__}_{test_suffix}'
+            validate_test_name(full_name)
 
             # Apply decorators based on full param kwargs.
             for decorator in decorator_fn(param_kwargs):
                 test = decorator(test)
 
             instantiate_test_helper(cls=generic_cls, name=full_name, test=test, param_kwargs=param_kwargs)
+    _omit_skipped_tests(generic_cls)
     return generic_cls
+
+
+def _omit_skipped_tests(cls) -> None:
+    if not OMIT_SKIPPED_TESTS:
+        return
+    for name, attr in list(vars(cls).items()):
+        if name.startswith("test") and getattr(attr, "__unittest_skip__", False):
+            delattr(cls, name)
 
 
 class subtest:
@@ -974,9 +1222,11 @@ def parse_cmd_line_args():
     global TEST_BAILOUTS
     global TEST_DISCOVER
     global TEST_IN_SUBPROCESS
+    global TEST_SAVE_TORCHCI_REPORTS
     global TEST_SAVE_XML
     global UNITTEST_ARGS
     global USE_PYTEST
+    global HW_CLASSIFICATION
 
     is_running_via_run_test = "run_test.py" in getattr(__main__, "__file__", "")
     parser = argparse.ArgumentParser(add_help=not is_running_via_run_test, allow_abbrev=False)
@@ -990,6 +1240,7 @@ def parse_cmd_line_args():
     parser.add_argument('--save-xml', nargs='?', type=str,
                         const=_get_test_report_path(),
                         default=_get_test_report_path() if IS_CI else None)
+    parser.add_argument('--save-torchci-reports', type=str)
     parser.add_argument('--discover-tests', action='store_true')
     parser.add_argument('--log-suffix', type=str, default="")
     parser.add_argument('--run-parallel', type=int, default=1)
@@ -998,6 +1249,7 @@ def parse_cmd_line_args():
     parser.add_argument('--rerun-disabled-tests', action='store_true')
     parser.add_argument('--pytest-single-test', type=str, nargs=1)
     parser.add_argument('--showlocals', action=argparse.BooleanOptionalAction, default=False)
+    parser.add_argument('--hw-classification', nargs='+', choices=[e.name for e in HardwareClassification], type=str.upper, default=None)
 
 # Only run when -h or --help flag is active to display both unittest and parser help messages.
     def run_unittest_help(argv):
@@ -1030,9 +1282,15 @@ def parse_cmd_line_args():
     PYTEST_SINGLE_TEST = args.pytest_single_test
     TEST_DISCOVER = args.discover_tests
     TEST_IN_SUBPROCESS = args.subprocess
+    TEST_SAVE_TORCHCI_REPORTS = args.save_torchci_reports
     TEST_SAVE_XML = args.save_xml
     REPEAT_COUNT = args.repeat
     SHOWLOCALS = args.showlocals
+    HW_CLASSIFICATION = (
+        {HardwareClassification[name] for name in args.hw_classification}
+        if args.hw_classification is not None
+        else None
+    )
     if not getattr(expecttest, "ACCEPT", False):
         expecttest.ACCEPT = args.accept
     UNITTEST_ARGS = [sys.argv[0]] + remaining
@@ -1055,19 +1313,15 @@ def wait_for_process(p, timeout=None):
     except subprocess.TimeoutExpired:
         # send SIGINT to give pytest a chance to make xml
         p.send_signal(signal.SIGINT)
-        exit_status = None
         try:
-            exit_status = p.wait(timeout=5)
-        # try to handle the case where p.wait(timeout=5) times out as well as
-        # otherwise the wait() call in the finally block can potentially hang
+            p.wait(timeout=5)
         except subprocess.TimeoutExpired:
-            pass
-        if exit_status is not None:
-            return exit_status
-        else:
+            # Still alive after the grace period; the finally's wait() would hang.
             p.kill()
+        # Re-raised even when pytest exits in the grace period, so the caller sees
+        # a timeout (retry_shell's 124), not the interrupted run's exit code.
         raise
-    except:  # noqa: B001,E722, copied from python core library
+    except:
         p.kill()
         raise
     finally:
@@ -1099,6 +1353,7 @@ def retry_shell(
     timeout=None,
     retries=1,
     was_rerun=False,
+    label="",
 ) -> tuple[int, bool]:
     # Returns exicode + whether it was rerun
     if not (retries >= 0):
@@ -1118,8 +1373,14 @@ def retry_shell(
         )
     except subprocess.TimeoutExpired:
         if retries == 0:
+            # NB: the "Command took >Nmin, returning 124" prefix is load
+            # bearing -- the CI log classifier matches on it, so only ever
+            # append here. The label names what timed out, so that timeouts
+            # group per test file on HUD instead of collapsing into a single
+            # fleet-wide bucket (which makes an uptick in one file invisible).
             print(
-                f"Command took >{timeout // 60}min, returning 124",
+                f"Command took >{timeout // 60}min, returning 124"
+                + (f" ({label})" if label else ""),
                 file=stdout,
                 flush=True,
             )
@@ -1138,6 +1399,7 @@ def retry_shell(
         timeout=timeout,
         retries=retries - 1,
         was_rerun=True,
+        label=label,
     )
 
 
@@ -1146,7 +1408,6 @@ def discover_test_cases_recursively(suite_or_case):
         return [suite_or_case]
     rc = []
     for element in suite_or_case:
-        print(element)
         rc.extend(discover_test_cases_recursively(element))
     return rc
 
@@ -1239,7 +1500,81 @@ def get_pytest_test_cases(argv: list[str]) -> list[str]:
     return test_collector_plugin.tests
 
 
-def run_tests(argv=None):
+class HardwareClassificationTestLoader(unittest.TestLoader):
+    """Unittest TestLoader that filters loaded tests by hw_classification."""
+    def __init__(self, hw_classification, *, exclude=frozenset()):
+        super().__init__()
+        self.hw_classification = hw_classification
+        self.exclude = exclude
+        # Tests dropped from whole-module loads. Tests requested by name aren't
+        # counted, so a run of only filtered-out named tests still looks like
+        # "nothing ran" to exit_code.
+        self.dropped_from_modules = 0
+
+    @staticmethod
+    def iter_test_cases_recursively(
+        suite_or_case: unittest.TestSuite | unittest.TestCase,
+    ) -> Iterator[unittest.TestCase]:
+        if isinstance(suite_or_case, unittest.TestCase):
+            yield suite_or_case
+            return
+
+        _iter = HardwareClassificationTestLoader.iter_test_cases_recursively
+        for element in suite_or_case:
+            yield from _iter(element)
+
+    def _filter(self, tests: unittest.TestSuite) -> tuple[unittest.TestSuite, int]:
+        if self.hw_classification is None and not self.exclude:
+            return tests, 0
+
+        filtered_suite = unittest.TestSuite()
+        _iter = HardwareClassificationTestLoader.iter_test_cases_recursively
+        dropped = filter_by_hw_classification(
+            _iter(tests),
+            self.hw_classification,
+            get_class=lambda tc: tc.__class__,
+            on_match=filtered_suite.addTest,
+            exclude=self.exclude,
+        )
+        return filtered_suite, dropped
+
+    def get_filtered_suite(self, tests: unittest.TestSuite) -> unittest.TestSuite:
+        return self._filter(tests)[0]
+
+    def loadTestsFromModule(self, module, *args, pattern=None, **kwargs):
+        suite, dropped = self._filter(
+            super().loadTestsFromModule(module, *args, pattern=pattern, **kwargs)
+        )
+        self.dropped_from_modules += dropped
+        return suite
+
+    def loadTestsFromName(self, name, module=None, *args, **kwargs):
+        suite = super().loadTestsFromName(name, module, *args, **kwargs)
+        # _FailedTest has no hw_classification attribute, so
+        # get_filtered_suite would count it as unclassified and drop it
+        # silently. But the original unittest behavior is to surface the
+        # error when the test runs (e.g. "test not found" for a typo).
+        # Pass it through unfiltered to preserve that error.
+        tests = list(suite)
+        if tests and isinstance(tests[0], unittest.loader._FailedTest):
+            return suite
+        return self.get_filtered_suite(suite)
+
+    def exit_code(self, result: unittest.TestResult) -> int:
+        """The process exit code for result: 1 on any failure (including a
+        setUpClass error before any test ran), else 5 if nothing ran and the
+        filter dropped nothing (a -k typo, or only named tests the filter
+        dropped) on Python 3.12+, like unittest.main(), else 0. So a run the
+        filter emptied succeeds, as on the pytest path; test.sh runs some files
+        directly, where Python 3.12+'s unittest.main() would exit 5."""
+        if not result.wasSuccessful():
+            return 1
+        if result.testsRun == 0 and not result.skipped and not self.dropped_from_modules and sys.version_info >= (3, 12):
+            return 5
+        return 0
+
+
+def _run_tests(argv=None):
     parse_cmd_line_args()
     if argv is None:
         argv = UNITTEST_ARGS
@@ -1272,6 +1607,17 @@ def run_tests(argv=None):
     if not lint_test_case_extension(suite):
         sys.exit(1)
 
+    hw_loader = None
+    if HW_CLASSIFICATION is not None or HW_CLASSIFICATION_EXCLUDE:
+        hw_loader = HardwareClassificationTestLoader(HW_CLASSIFICATION, exclude=HW_CLASSIFICATION_EXCLUDE)
+    testLoader = unittest.loader.defaultTestLoader if hw_loader is None else hw_loader
+
+    def unittest_main(**kwargs):
+        if hw_loader is None:
+            unittest.main(testLoader=testLoader, **kwargs)
+        else:
+            sys.exit(hw_loader.exit_code(unittest.main(testLoader=hw_loader, exit=False, **kwargs).result))
+
     if SHOWLOCALS:
         argv = [
             argv[0],
@@ -1280,6 +1626,7 @@ def run_tests(argv=None):
         ]
 
     if TEST_IN_SUBPROCESS:
+        suite = testLoader.loadTestsFromModule(__main__)
         other_args = []
         if DISABLED_TESTS_FILE:
             other_args.append("--import-disabled-tests")
@@ -1291,6 +1638,10 @@ def run_tests(argv=None):
             other_args.append("--rerun-disabled-tests")
         if TEST_SAVE_XML:
             other_args += ['--save-xml', TEST_SAVE_XML]
+        if TEST_SAVE_TORCHCI_REPORTS:
+            other_args.append(f'--save-torchci-reports={TEST_SAVE_TORCHCI_REPORTS}')
+        if HW_CLASSIFICATION is not None:
+            other_args += ['--hw-classification'] + [req.name for req in HW_CLASSIFICATION]
 
         test_cases = (
             get_pytest_test_cases(argv) if USE_PYTEST else
@@ -1331,6 +1682,7 @@ def run_tests(argv=None):
             )
 
     elif RUN_PARALLEL > 1:
+        suite = testLoader.loadTestsFromModule(__main__)
         test_cases = discover_test_cases_recursively(suite)
         test_batches = chunk_list(get_test_names(test_cases), RUN_PARALLEL)
         processes = []
@@ -1343,12 +1695,19 @@ def run_tests(argv=None):
         if failed:
             raise AssertionError("Some test shards have failed")
     elif USE_PYTEST:
-        pytest_args = argv + ["--use-main-module"]
+        # xdist workers import the test file as a module, so they cannot collect
+        # tests from the coordinator's __main__ module.
+        pytest_args = argv if "-n" in argv else argv + ["--use-main-module"]
+        if HW_CLASSIFICATION is not None:
+            pytest_args += ['--hw-classification'] + [req.name for req in HW_CLASSIFICATION]
         test_report_path = ""
         if TEST_SAVE_XML:
             test_report_path = get_report_path(pytest=True)
             print(f'Test results will be stored in {test_report_path}')
             pytest_args.append(f'--junit-xml-reruns={test_report_path}')
+        if TEST_SAVE_TORCHCI_REPORTS:
+            prefix = os.path.join(TEST_SAVE_TORCHCI_REPORTS, sanitize_test_filename(argv[0]))
+            pytest_args += ['-p', 'torch.testing._internal.torchci.plugin', f'--torchci-report-prefix={prefix}']
         if PYTEST_SINGLE_TEST:
             pytest_args = PYTEST_SINGLE_TEST + pytest_args[1:]
 
@@ -1392,33 +1751,36 @@ def run_tests(argv=None):
         verbose = '--verbose' in argv or '-v' in argv
         if verbose:
             print(f'Test results will be stored in {test_report_path}')
-        unittest.main(argv=argv, testRunner=xmlrunner.XMLTestRunner(
+        unittest_main(argv=argv, testRunner=xmlrunner.XMLTestRunner(
             output=test_report_path,
             verbosity=2 if verbose else 1,
             resultclass=XMLTestResultVerbose))
     elif REPEAT_COUNT > 1:
         for _ in range(REPEAT_COUNT):
-            if not unittest.main(exit=False, argv=argv).result.wasSuccessful():
+            if not unittest.main(exit=False, argv=argv, testLoader=testLoader).result.wasSuccessful():
                 sys.exit(-1)
     else:
-        unittest.main(argv=argv)
+        unittest_main(argv=argv)
+
+
+
+def run_tests(argv=None):
+    with torch._dynamo.config.patch(nested_graph_breaks=True):
+        return _run_tests(argv)
+
 
 IS_LINUX = sys.platform == "linux"
-IS_WINDOWS = sys.platform == "win32"
+from torch._utils import IS_WINDOWS
 IS_MACOS = sys.platform == "darwin"
 IS_PPC = platform.machine() == "ppc64le"
-IS_X86 = platform.machine() in ('x86_64', 'i386')
-IS_ARM64 = platform.machine() in ('arm64', 'aarch64')
+IS_X86 = platform.machine() in ('x86_64', 'i386', 'AMD64')
+IS_ARM64 = platform.machine() in ('arm64', 'aarch64', 'ARM64')
 IS_S390X = platform.machine() == "s390x"
-
-def is_avx512_vnni_supported():
-    if sys.platform != 'linux':
-        return False
-    with open("/proc/cpuinfo", encoding="ascii") as f:
-        lines = f.read()
-    return "vnni" in lines
-
-IS_AVX512_VNNI_SUPPORTED = is_avx512_vnni_supported()
+IS_AVX512_VNNI_SUPPORTED = torch.cpu.get_capabilities().get("avx512_vnni", False)
+IS_CPU_EXT_SVE_SUPPORTED = torch.cpu.get_capabilities().get("sve", False)
+IS_CPU_CAPABILITY_SVE = torch._C._get_cpu_capability() in ("SVE128", "SVE256")
+IS_CPU_CAPABILITY_SVE256 = torch._C._get_cpu_capability() == "SVE256"
+IS_CPU_CAPABILITY_ZVECTOR = torch._C._get_cpu_capability() == "Z VECTOR"
 
 if IS_WINDOWS:
     @contextmanager
@@ -1458,12 +1820,6 @@ else:
     def TemporaryDirectoryName(suffix=None):
         with tempfile.TemporaryDirectory(suffix=suffix) as d:
             yield d
-
-
-def is_privateuse1_backend_available():
-    privateuse1_backend_name = torch._C._get_privateuse1_backend_name()
-    privateuse1_backend_module = getattr(torch, privateuse1_backend_name, None)
-    return (is_available := getattr(privateuse1_backend_module, "is_available", None)) and is_available()
 
 
 def make_lazy_class(cls):
@@ -1510,16 +1866,25 @@ TEST_NUMPY = _check_module_exists('numpy')
 TEST_FAIRSEQ = _check_module_exists('fairseq')
 TEST_SCIPY = _check_module_exists('scipy')
 TEST_MKL = torch.backends.mkl.is_available()
+TEST_ONEDNN = torch.backends.mkldnn.enabled and torch.backends.mkldnn.is_available()
 TEST_ACL = torch.backends.mkldnn.is_available() and torch.ops.mkldnn._is_mkldnn_acl_supported()
 TEST_MPS = torch.backends.mps.is_available()
 MACOS_VERSION = float('.'.join(platform.mac_ver()[0].split('.')[:2]) or -1)
+
+# The CI fleet runs M1 (Apple7, 16 GB) and M2 Pro (Apple8, 32 GB) on the same
+# macOS release, so MACOS_VERSION on its own no longer tells the two apart.
+# Tests that need the memory or the Metal feature set have to say so.
+# Covers M1 Pro/Max/Ultra too: all are Apple7 and share the feature set.
+IS_APPLE_M1 = TEST_MPS and torch.backends.mps.get_name().startswith("Apple M1")
 TEST_XPU = torch.xpu.is_available()
 TEST_HPU = bool(hasattr(torch, "hpu") and torch.hpu.is_available())
+TEST_MTIA = LazyVal(lambda: hasattr(torch, "mtia") and torch.mtia.is_available())  # type: ignore[call-arg]
 TEST_CUDA = torch.cuda.is_available()
 TEST_ACCELERATOR = LazyVal(lambda: torch.accelerator.is_available())  # type: ignore[call-arg]
 TEST_MULTIACCELERATOR = LazyVal(lambda: torch.accelerator.device_count() > 1)  # type: ignore[call-arg]
+ACCELERATOR_TYPE = LazyVal(lambda: acc.type if (acc := torch.accelerator.current_accelerator(check_available=True)) else None)
 custom_device_mod = getattr(torch, torch._C._get_privateuse1_backend_name(), None)
-TEST_PRIVATEUSE1 = is_privateuse1_backend_available()
+TEST_PRIVATEUSE1 = _is_privateuse1_backend_available()
 TEST_PRIVATEUSE1_DEVICE_TYPE = torch._C._get_privateuse1_backend_name()
 TEST_NUMBA = _check_module_exists('numba')
 TEST_TRANSFORMERS = _check_module_exists('transformers')
@@ -1531,12 +1896,82 @@ TEST_OPT_EINSUM = _check_module_exists('opt_einsum')
 
 TEST_Z3 = _check_module_exists('z3')
 
+# DSL availability (lazy evaluation to avoid import overhead)
+class LazyDSLCheck:
+    """Lazy DSL availability checker to avoid import-time overhead"""
+    def __init__(self):
+        self._registry = None
+        self._import_attempted = False
+
+    def _get_registry(self):
+        if not self._import_attempted:
+            self._import_attempted = True
+            try:
+                from torch._native.dsl_registry import dsl_registry
+                self._registry = dsl_registry
+            except ImportError:
+                self._registry = None
+        return self._registry
+
+    def is_available(self, dsl_name: str) -> bool:
+        """Check if specific DSL is available"""
+        registry = self._get_registry()
+        return registry.is_dsl_available(dsl_name) if registry is not None else False
+
+    def list_available(self) -> list[str]:
+        """Get list of available DSLs"""
+        registry = self._get_registry()
+        return list(registry.list_available_dsls()) if registry is not None else []
+
+    def list_all(self) -> list[str]:
+        """Get list of all registered DSLs"""
+        registry = self._get_registry()
+        return list(registry.list_all_dsls()) if registry is not None else []
+
+_dsl_checker = LazyDSLCheck()
+
+# Lazy constants to avoid import-time overhead
+TEST_TRITON_DSL = LazyVal(lambda: _dsl_checker.is_available('triton'))
+TEST_CUTEDSL = LazyVal(lambda: _dsl_checker.is_available('cutedsl'))
+TEST_HELION_DSL = LazyVal(lambda: _dsl_checker.is_available('helion'))
+TEST_FLYDSL = LazyVal(lambda: _dsl_checker.is_available('flydsl'))
+
 def split_if_not_empty(x: str):
     return x.split(",") if len(x) != 0 else []
 
 NOTEST_CPU = "cpu" in split_if_not_empty(os.getenv('PYTORCH_TESTING_DEVICE_EXCEPT_FOR', ''))
 
 skipIfNoDill = unittest.skipIf(not TEST_DILL, "no dill")
+
+# DSL skip decorators (following existing pattern)
+skipIfNoTritonDSL = unittest.skipIf(not TEST_TRITON_DSL, "Triton DSL not available")
+skipIfNoCuteDSL = unittest.skipIf(not TEST_CUTEDSL, "CuTeDSL not available")
+skipIfNoHelionDSL = unittest.skipIf(not TEST_HELION_DSL, "Helion DSL not available")
+skipIfNoFlyDSL = unittest.skipIf(not TEST_FLYDSL, "FlyDSL not available")
+
+def skipIfDSLUnavailable(dsl_name: str, reason: str | None = None):
+    """Skip test if specific DSL is not available"""
+    available = _dsl_checker.is_available(dsl_name)
+    msg = reason or f"{dsl_name} DSL not available"
+    return unittest.skipIf(not available, msg)
+
+def skipUnlessDSLAvailable(dsl_name: str, reason: str | None = None):
+    """Skip test unless specific DSL is available"""
+    available = _dsl_checker.is_available(dsl_name)
+    msg = reason or f"{dsl_name} DSL required"
+    return unittest.skipUnless(available, msg)
+
+def get_available_dsls() -> list[str]:
+    """Get list of available DSL names for test parameterization"""
+    return _dsl_checker.list_available()
+
+def is_dsl_available(dsl_name: str) -> bool:
+    """Check if specific DSL is available for conditional testing"""
+    return _dsl_checker.is_available(dsl_name)
+
+def get_all_dsls() -> list[str]:
+    """Get all registered DSL names (available or not) for comprehensive testing"""
+    return _dsl_checker.list_all()
 
 
 NO_MULTIPROCESSING_SPAWN: bool = False
@@ -1559,6 +1994,7 @@ TEST_WITH_UBSAN: bool = TestEnvironment.def_flag(
 TEST_WITH_ROCM: bool = TestEnvironment.def_flag(
     "TEST_WITH_ROCM",
     env_var="PYTORCH_TEST_WITH_ROCM",
+    implied_by_fn=lambda: torch.version.hip is not None,
 )
 TEST_WITH_MTIA: bool = TestEnvironment.def_flag(
     "TEST_WITH_MTIA",
@@ -1568,6 +2004,24 @@ TEST_WITH_MTIA: bool = TestEnvironment.def_flag(
 # TODO: Remove PYTORCH_MIOPEN_SUGGEST_NHWC once ROCm officially supports NHWC in MIOpen
 # See #64427
 TEST_WITH_MIOPEN_SUGGEST_NHWC = os.getenv('PYTORCH_MIOPEN_SUGGEST_NHWC', '0') == '1'
+# The CI job's test config, such as default, distributed or periodic
+TEST_CONFIG: str | None = TestEnvironment.def_setting(
+    "TEST_CONFIG",
+    env_var="TEST_CONFIG",
+)
+# Enables @periodic tests, which CI runs only in periodic-strict and in periodic
+# jobs that set this (disabled by default)
+TEST_WITH_PERIODIC: bool = TestEnvironment.def_flag(
+    "TEST_WITH_PERIODIC",
+    env_var="PYTORCH_TEST_WITH_PERIODIC",
+    implied_by_fn=lambda: TEST_CONFIG in ("periodic", "periodic_daily"),
+)
+# Runs inductor's RUN_CPU test classes even when ONLY_FOR leaves out cpu (unless
+# EXCEPT_FOR excludes it); see inductor_utils.RUN_CPU
+TEST_INDUCTOR_RUN_CPU: bool = TestEnvironment.def_flag(
+    "TEST_INDUCTOR_RUN_CPU",
+    env_var="PYTORCH_TEST_INDUCTOR_RUN_CPU",
+)
 # Enables tests that are slow to run (disabled by default)
 TEST_WITH_SLOW: bool = TestEnvironment.def_flag(
     "TEST_WITH_SLOW",
@@ -1600,15 +2054,31 @@ TEST_SKIP_CUDAGRAPH: bool = TestEnvironment.def_flag(
     env_var="PYTORCH_TEST_SKIP_CUDAGRAPH",
 )
 TEST_CUDA_GRAPH = TEST_CUDA and (not TEST_SKIP_CUDAGRAPH) and (
-    torch.version.cuda or
-    (torch.version.hip and float(".".join(torch.version.hip.split(".")[0:2])) >= 5.3)
+    torch.version.cuda or torch.version.hip
 )
 
-TEST_CUDA_CUDSS = TEST_CUDA and (torch.version.cuda and int(torch.version.cuda.split(".")[0]) >= 12)
+TEST_CUDA_CUDSS = TEST_CUDA and torch.version.cuda is not None
+TEST_CUDA_GRAPH_CONDITIONAL_NODES = TEST_CUDA_GRAPH and torch.version.cuda is not None
 
-TEST_CUDA_PYTHON_BINDINGS = _check_module_exists("cuda.bindings") and (
-    torch.version.cuda and int(torch.version.cuda.split(".")[0]) >= 12
-)
+def _cuda_python_bindings_usable() -> bool:
+    if not _check_module_exists("cuda.bindings"):
+        return False
+    if torch.version.cuda is not None:
+        return True
+    if torch.version.hip is not None:
+        # NVIDIA's cuda-bindings installs and imports fine on a ROCm box but
+        # fails at the first call. hip-python's interop package (PyPI:
+        # hip-python-interop) provides a HIP-backed cuda.bindings and marks
+        # itself with HIP_PYTHON = True; only that flavor is usable here.
+        import cuda.bindings.runtime  # type: ignore[import]
+
+        return bool(getattr(cuda.bindings.runtime, "HIP_PYTHON", False))
+    return False
+
+
+TEST_CUDA_PYTHON_BINDINGS = _cuda_python_bindings_usable()
+TEST_NVMATH = _check_module_exists("nvmath.bindings") and torch.version.cuda is not None
+skipIfNoNvmath = unittest.skipIf(not TEST_NVMATH, "nvmath-python not available")
 
 if TEST_CUDA_PYTHON_BINDINGS:
     def cuda_python_error_check(function_call_output):
@@ -1650,15 +2120,78 @@ if TEST_CUDA and 'NUM_PARALLEL_PROCS' in os.environ:
     torch.cuda.set_per_process_memory_fraction(round((gb_available - num_procs * .85) / gb_available / num_procs, 2))
 
 requires_cuda = unittest.skipUnless(torch.cuda.is_available(), "Requires CUDA")
+requires_xpu = unittest.skipUnless(TEST_XPU, "Requires XPU")
+
+
+def add_skip_condition(fn, predicate, reason):
+    r"""Record on ``fn`` that it skips when ``predicate(test_cls)`` is true.
+
+    Skip decorators can call this on the wrapper they return so the decision can
+    be made at collection time (skip_reason_at_collection) without running
+    the test; the wrapper still decides at run time. ``predicate`` receives
+    the test class and returns True, False, or None when it cannot tell
+    before the test runs. Predicates must have no side effects, and a true
+    result must remain valid through fixtures, setup, and outer decorators.
+    Stored as a tuple because functools.wraps copies
+    ``__dict__`` across wrapper layers, so a shared list would leak conditions
+    between tests.
+    """
+    fn._skip_conditions = (*getattr(fn, "_skip_conditions", ()), (predicate, reason))
+
+
+def lazy_skip_if(condition_fn, reason):
+    """Skip a test (function or class) when ``condition_fn()`` is true.
+
+    For function targets the condition is evaluated each time the test
+    runs, matching the historical PyTorch convention of checking skip
+    flags inside a wrapper. For class targets the condition is evaluated
+    once at class-decoration time and the standard ``__unittest_skip__``
+    attributes are set, since unittest's TestLoader makes class-level
+    skip decisions before instantiation.
+
+    Prefer this helper over hand-rolled ``@wraps + raise SkipTest``
+    wrappers, which silently drop classes from discovery when applied at
+    class scope.
+    """
+
+    def decorator(fn):
+        if isinstance(fn, type):
+            if condition_fn():
+                fn.__unittest_skip__ = True  # type: ignore[attr-defined]
+                fn.__unittest_skip_why__ = reason  # type: ignore[attr-defined]
+            return fn
+
+        @wraps(fn)
+        def wrapper(*args, **kwargs):
+            if condition_fn():
+                raise unittest.SkipTest(reason)
+            return fn(*args, **kwargs)
+        return wrapper
+    return decorator
+
+
+def _static_skip_if(condition_fn, reason):
+    r"""Like ``lazy_skip_if``, for conditions that cannot change before a test runs.
+
+    Use only for fixed environment or build properties. Arbitrary callbacks
+    belong in ``lazy_skip_if`` and are evaluated at run time.
+    """
+    def decorator(fn):
+        wrapped = lazy_skip_if(condition_fn, reason)(fn)
+        if not isinstance(fn, type):
+            add_skip_condition(wrapped, lambda cls: condition_fn(), reason)
+        return wrapped
+    return decorator
+
+
+requires_accelerator = lazy_skip_if(
+    lambda: not torch.accelerator.is_available(),
+    "requires accelerator",
+)
+
 
 def skipIfCrossRef(fn):
-    @wraps(fn)
-    def wrapper(*args, **kwargs):
-        if TEST_WITH_CROSSREF:
-            raise unittest.SkipTest("test doesn't currently with crossref")
-        else:
-            fn(*args, **kwargs)
-    return wrapper
+    return _static_skip_if(lambda: TEST_WITH_CROSSREF, "test doesn't currently with crossref")(fn)
 
 class CrossRefMode(torch.overrides.TorchFunctionMode):
     def __torch_function__(self, func, types, args=(), kwargs=None):
@@ -1710,6 +2243,9 @@ def xpassIfTorchDynamo_np(func):
     return func if TEST_WITH_TORCHDYNAMO else unittest.expectedFailure(func)
 
 
+requires_mkl = unittest.skipUnless(TEST_MKL, "Test requires MKL")
+requires_onednn = unittest.skipUnless(TEST_ONEDNN, "Test requires OneDNN/MKLDNN")
+
 def xfailIfACL(func):
     return unittest.expectedFailure(func) if TEST_ACL else func
 
@@ -1720,6 +2256,14 @@ def xfailIfTorchDynamo(func):
 
 def xfailIfPy312Plus(func):
     return unittest.expectedFailure(func) if sys.version_info >= (3, 12) else func
+
+
+def xfailIfPy314Plus(func):
+    return unittest.expectedFailure(func) if sys.version_info >= (3, 14) else func
+
+
+def xfailIfPy313AndEarlier(func):
+    return unittest.expectedFailure(func) if sys.version_info < (3, 14) else func
 
 
 def xfailIfLinux(func):
@@ -1734,10 +2278,89 @@ def xfailIfROCm(func):
     return unittest.expectedFailure(func) if torch.version.hip is not None else func
 
 
+def _is_cpu_device_type(dev) -> bool:
+    if isinstance(dev, torch.device):
+        return dev.type == "cpu"
+    if isinstance(dev, str):
+        return dev == "cpu" or dev.startswith("cpu:")
+    return False
+
+
+def _device_spec_from_test_call(args: tuple, kwargs: dict):
+    if "device" in kwargs:
+        return kwargs["device"]
+    if "devices" in kwargs:
+        return kwargs["devices"]
+    return None
+
+
+def xfailIfNoAcceleratorTriton(test_func):
+    """Run test normally if triton is present or if running on CPU (which falls back to openmp).
+    Otherwise mark as xfail — any accelerator (CUDA, XPU, ROCm, etc.) requires triton.
+    Can be applied to a test method or an entire test class."""
+    import inspect
+    import functools
+    from torch.utils._triton import has_triton
+
+    if inspect.isclass(test_func):
+        for attr_name in list(vars(test_func)):
+            if attr_name.startswith("test"):
+                method = getattr(test_func, attr_name)
+                if callable(method):
+                    setattr(test_func, attr_name, xfailIfNoAcceleratorTriton(method))
+        return test_func
+
+    @functools.wraps(test_func)
+    def wrapper(*args, **kwargs):
+        if has_triton():
+            return test_func(*args, **kwargs)
+
+        spec = _device_spec_from_test_call(args, kwargs)
+        if spec is None and args:
+            spec = getattr(args[0], "device_type", None)
+        if spec is not None and _is_cpu_device_type(spec):
+            try:
+                return test_func(*args, **kwargs)
+            except ImportError as e:
+                # This except block required only for TestUtilsCPU::test_get_device_tflops_cpu
+                # test_get_device_tflops imports triton directly in its body — even for CPU
+                if "triton" in str(e).lower():
+                    import pytest
+                    pytest.xfail(f"Triton not available (device={spec!r}): {e}")
+                raise
+
+        import pytest
+        device_info = f" (device={spec!r})" if spec is not None else ""
+        pytest.xfail(f"Triton not available{device_info}")
+
+    # The xfail can take precedence over a skip inside the wrapped test.
+    wrapper._skip_conditions = ()
+    return wrapper
+
+
 def skipIfFreeThreaded(msg="Test doesn't work with free-threaded python"):
     if not isinstance(msg, str):
         raise AssertionError("Are you using skipIfFreeThreaded correctly?")
     return unittest.skipIf(sysconfig.get_config_var("Py_GIL_DISABLED") == 1, msg)
+
+
+def skipIfCppFakeTensor(reason):
+    if not isinstance(reason, str):
+        raise AssertionError("please provide a reason")
+    from torch._dynamo import config
+
+    return unittest.skipIf(config.use_cpp_fake_tensor, reason)
+
+
+_CppFakeExpectedT = TypeVar("_CppFakeExpectedT")
+
+
+def expectedIfCppFakeTensor(
+    cpp_expected: _CppFakeExpectedT, python_expected: _CppFakeExpectedT
+) -> _CppFakeExpectedT:
+    from torch._dynamo import config
+
+    return cpp_expected if config.use_cpp_fake_tensor else python_expected
 
 
 def skipIfTorchDynamo(msg="test doesn't currently work with dynamo"):
@@ -1758,6 +2381,7 @@ def skipIfTorchDynamo(msg="test doesn't currently work with dynamo"):
                     raise unittest.SkipTest(msg)
                 else:
                     fn(*args, **kwargs)
+            add_skip_condition(wrapper, lambda cls: TEST_WITH_TORCHDYNAMO, msg)
             return wrapper
 
         if not isinstance(fn, type):
@@ -1780,6 +2404,7 @@ def skipIfTorchInductor(msg="test doesn't currently work with torchinductor",
                     raise unittest.SkipTest(msg)
                 else:
                     fn(*args, **kwargs)
+            add_skip_condition(wrapper, lambda cls: condition, msg)
             return wrapper
 
         if not isinstance(fn, type):
@@ -1881,6 +2506,7 @@ def skipIfLegacyJitExecutor(msg="test doesn't currently work with legacy JIT exe
                     raise unittest.SkipTest(msg)
                 else:
                     fn(*args, **kwargs)
+            add_skip_condition(wrapper, lambda cls: GRAPH_EXECUTOR == ProfilingMode.LEGACY if GRAPH_EXECUTOR else None, msg)
             return wrapper
 
         if not isinstance(fn, type):
@@ -1896,7 +2522,7 @@ def skipIfLegacyJitExecutor(msg="test doesn't currently work with legacy JIT exe
 
 
 def make_dynamo_test(
-    fn: Optional[Callable[..., Any]] = None
+    fn: Callable[..., Any] | None = None
 ) -> Callable[..., Any]:
     """
     Decorator function to create a dynamo test case. A function annotate with
@@ -2004,7 +2630,7 @@ torch_to_numpy_dtype_dict.update({
 
 def skipIfNNModuleInlined(
     msg="test doesn't currently work with nn module inlining",
-    condition=torch._dynamo.config.inline_inbuilt_nn_modules,
+    condition=True,
 ):
     def decorator(fn):
         if not isinstance(fn, type):
@@ -2016,6 +2642,7 @@ def skipIfNNModuleInlined(
                 else:
                     fn(*args, **kwargs)
 
+            add_skip_condition(wrapper, lambda cls: condition, msg)
             return wrapper
 
         if not isinstance(fn, type):
@@ -2029,6 +2656,11 @@ def skipIfNNModuleInlined(
     return decorator
 
 def skipIfRocm(func=None, *, msg="test doesn't currently work on the ROCm stack"):
+    decorator = _static_skip_if(lambda: TEST_WITH_ROCM, f"skipIfRocm: {msg}")
+    return decorator(func) if func is not None else decorator
+
+def skipIfRocm_BUGGY(func=None, *, msg="test doesn't currently work on the ROCm stack"):
+    """Old skipIfRocm that silently drops classes from discovery. Migrate to skipIfRocm."""
     def dec_fn(fn):
         reason = f"skipIfRocm: {msg}"
 
@@ -2053,15 +2685,10 @@ def isRocmArchAnyOf(arch: tuple[str, ...]):
     return any(x in rocmArch for x in arch)
 
 def skipIfRocmArch(arch: tuple[str, ...]):
-    def dec_fn(fn):
-        @wraps(fn)
-        def wrap_fn(self, *args, **kwargs):
-            if TEST_WITH_ROCM and isRocmArchAnyOf(arch):
-                reason = f"skipIfRocm: test skipped on {arch}"
-                raise unittest.SkipTest(reason)
-            return fn(self, *args, **kwargs)
-        return wrap_fn
-    return dec_fn
+    return lazy_skip_if(
+        lambda: TEST_WITH_ROCM and isRocmArchAnyOf(arch),
+        f"skipIfRocm: test skipped on {arch}",
+    )
 
 def runOnRocm(fn):
     @wraps(fn)
@@ -2070,6 +2697,7 @@ def runOnRocm(fn):
             fn(*args, **kwargs)
         else:
             raise unittest.SkipTest("test currently only works on the ROCm stack")
+    add_skip_condition(wrapper, lambda cls: not TEST_WITH_ROCM, "test currently only works on the ROCm stack")
     return wrapper
 
 def runOnRocmArch(arch: tuple[str, ...]):
@@ -2095,6 +2723,11 @@ def xfailIf(condition):
     return wrapper
 
 def skipIfXpu(func=None, *, msg="test doesn't currently work on the XPU stack"):
+    decorator = _static_skip_if(lambda: TEST_XPU, f"skipIfXpu: {msg}")
+    return decorator(func) if func is not None else decorator
+
+def skipIfXpu_BUGGY(func=None, *, msg="test doesn't currently work on the XPU stack"):
+    """Old skipIfXpu that silently drops classes from discovery. Migrate to skipIfXpu."""
     def dec_fn(fn):
         reason = f"skipIfXpu: {msg}"
 
@@ -2110,16 +2743,57 @@ def skipIfXpu(func=None, *, msg="test doesn't currently work on the XPU stack"):
     return dec_fn
 
 def skipIfMPS(fn):
+    reason = "test doesn't currently work with MPS"
+    # Class-level skip falls back to the global TEST_MPS check; the wrapper
+    # below inspects args[0].device_type, which is only available per-method.
+    if isinstance(fn, type):
+        if TEST_MPS:
+            fn.__unittest_skip__ = True  # type: ignore[attr-defined]
+            fn.__unittest_skip_why__ = reason  # type: ignore[attr-defined]
+        return fn
+
+    sig = inspect.signature(fn)
+    has_device_arg = "device" in sig.parameters
+
+    if not has_device_arg:
+        warnings.warn(
+            f"skipIfMPS applied to {fn.__qualname__} which has no 'device' parameter. "
+            "Consider using device-generic tests with instantiate_device_type_tests instead.",
+            stacklevel=2,
+        )
+
     @wraps(fn)
     def wrapper(*args, **kwargs):
-        if TEST_MPS:
-            raise unittest.SkipTest("test doesn't currently work with MPS")
-        else:
-            fn(*args, **kwargs)
+        if has_device_arg:
+            # For device-generic tests, only skip when actually running on MPS
+            slf = args[0] if args else None
+            if slf is not None:
+                device_type = getattr(slf, "device_type", None) or getattr(
+                    slf, "device", None
+                )
+                if isinstance(device_type, str) and device_type == "mps":
+                    raise unittest.SkipTest(reason)
+        elif TEST_MPS:
+            raise unittest.SkipTest(reason)
+        return fn(*args, **kwargs)
+
+    def would_skip(cls):
+        if not has_device_arg:
+            return TEST_MPS
+        from torch.testing._internal.common_device_type import _device_type_at_collection
+
+        device_type = _device_type_at_collection(cls)
+        return None if device_type is None else device_type == "mps"
+
+    add_skip_condition(wrapper, would_skip, reason)
     return wrapper
 
 
 def skipIfHpu(fn):
+    return _static_skip_if(lambda: TEST_HPU, "test doesn't currently work with HPU")(fn)
+
+def skipIfHpu_BUGGY(fn):
+    """Old skipIfHpu that silently drops classes from discovery. Migrate to skipIfHpu."""
     @wraps(fn)
     def wrapper(*args, **kwargs):
         if TEST_HPU:
@@ -2128,63 +2802,96 @@ def skipIfHpu(fn):
             fn(*args, **kwargs)
     return wrapper
 
-def getRocmVersion() -> tuple[int, int]:
+def getRocmVersion() -> tuple[int, ...]:
     from torch.testing._internal.common_cuda import _get_torch_rocm_version
-    rocm_version = _get_torch_rocm_version()
-    return (rocm_version[0], rocm_version[1])
+    return _get_torch_rocm_version()
 
 # Skips a test on CUDA if ROCm is available and its version is lower than requested.
 def skipIfRocmVersionLessThan(version=None):
-    def dec_fn(fn):
-        @wraps(fn)
-        def wrap_fn(self, *args, **kwargs):
-            if TEST_WITH_ROCM:
-                rocm_version_tuple = getRocmVersion()
-                if rocm_version_tuple is None or version is None or rocm_version_tuple < tuple(version):
-                    reason = f"ROCm {rocm_version_tuple} is available but {version} required"
-                    raise unittest.SkipTest(reason)
-            return fn(self, *args, **kwargs)
-        return wrap_fn
-    return dec_fn
+    def _should_skip():
+        if not TEST_WITH_ROCM:
+            return False
+        rocm_version_tuple = getRocmVersion()
+        return (
+            rocm_version_tuple is None
+            or version is None
+            or rocm_version_tuple < tuple(version)
+        )
+    return lazy_skip_if(_should_skip, f"ROCm version less than {version} required")
+
+# Skips a test on ROCm if the version is at least the given major.minor tuple.
+# Use for failures introduced in a ROCm release that pass on older versions,
+# e.g. skipIfRocmVersionAtLeast([7, 14]) skips on 7.14+ but runs on 7.2.x.
+# Built on lazy_skip_if so it works on both test methods and test classes.
+def skipIfRocmVersionAtLeast(version=None):
+    def _should_skip():
+        if not TEST_WITH_ROCM:
+            return False
+        rocm_version_tuple = getRocmVersion()
+        return (
+            rocm_version_tuple is not None
+            and version is not None
+            and rocm_version_tuple >= tuple(version)
+        )
+    return lazy_skip_if(_should_skip, f"ROCm version at least {version}: known failure")
+
+# Skips a test on ROCm when the version is in [first_bad, first_good), for a
+# regression introduced in one release and fixed in a later one. The window
+# lives only here, so the skip reason cannot drift from the version check.
+def skipIfRocmVersionInRange(first_bad, first_good, reason):
+    def _should_skip():
+        return TEST_WITH_ROCM and tuple(first_bad) <= getRocmVersion() < tuple(first_good)
+    window = f"ROCm >= {'.'.join(map(str, first_bad))}, < {'.'.join(map(str, first_good))}"
+    return lazy_skip_if(_should_skip, f"{reason} ({window})")
 
 def skipIfNotMiopenSuggestNHWC(fn):
-    @wraps(fn)
-    def wrapper(*args, **kwargs):
-        if not TEST_WITH_MIOPEN_SUGGEST_NHWC:
-            raise unittest.SkipTest("test doesn't currently work without MIOpen NHWC activation")
-        else:
-            fn(*args, **kwargs)
-    return wrapper
+    return _static_skip_if(
+        lambda: not TEST_WITH_MIOPEN_SUGGEST_NHWC,
+        "test doesn't currently work without MIOpen NHWC activation",
+    )(fn)
 
 def skipIfWindows(func=None, *, msg="test doesn't currently work on the Windows stack"):
-    def dec_fn(fn):
-        reason = f"skipIfWindows: {msg}"
-
-        @wraps(fn)
-        def wrapper(*args, **kwargs):
-            if IS_WINDOWS:  # noqa: F821
-                raise unittest.SkipTest(reason)
-            else:
-                return fn(*args, **kwargs)
-        return wrapper
-    if func:
-        return dec_fn(func)
-    return dec_fn
+    decorator = _static_skip_if(lambda: IS_WINDOWS, f"skipIfWindows: {msg}")
+    return decorator(func) if func is not None else decorator
 
 def skipIfWindowsXPU(func=None, *, msg="test doesn't currently work on the Windows stack"):
-    def dec_fn(fn):
-        reason = f"skipIfWindowsXPU: {msg}"
+    decorator = lazy_skip_if(
+        lambda: IS_WINDOWS and torch.xpu.is_available(), f"skipIfWindowsXPU: {msg}"
+    )
+    return decorator(func) if func is not None else decorator
 
-        @wraps(fn)
-        def wrapper(*args, **kwargs):
-            if IS_WINDOWS and torch.xpu.is_available():  # noqa: F821
-                raise unittest.SkipTest(reason)
-            else:
-                return fn(*args, **kwargs)
-        return wrapper
-    if func:
-        return dec_fn(func)
-    return dec_fn
+def skipIfRocmWindows(func=None, *, msg="test doesn't currently work on the Windows ROCm stack"):
+    decorator = lazy_skip_if(
+        lambda: IS_WINDOWS and torch.version.hip, f"skipIfRocmWindows: {msg}"
+    )
+    return decorator(func) if func is not None else decorator
+
+requires_cuda_python_bindings = unittest.skipUnless(TEST_CUDA_PYTHON_BINDINGS, "requires cuda-python (cuda.bindings)")
+
+def pidfd_getfd_errno(pid: int, fd: int) -> int:
+    """Return 0 if this process may duplicate `fd` from process `pid`, else errno.
+
+    Expandable-segments IPC imports POSIX fd handles with pidfd_getfd, which
+    sandboxed containers or hardened hosts may deny even between sibling processes.
+    A missing syscall or pidfd_open (e.g. non-Linux) is reported as ENOSYS. EBADF
+    means `fd` is not open in `pid` but the permission check itself passed.
+    """
+    try:
+        pidfd = os.pidfd_open(pid)
+    except AttributeError:
+        return errno.ENOSYS
+    except OSError as e:
+        return e.errno
+    try:
+        libc = ctypes.CDLL(None, use_errno=True)
+        # SYS_pidfd_getfd is 438 on every architecture (unified syscall table).
+        new_fd = libc.syscall(438, pidfd, fd, 0)
+        if new_fd == -1:
+            return ctypes.get_errno()
+        os.close(new_fd)
+        return 0
+    finally:
+        os.close(pidfd)
 
 def requires_cuda_p2p_access():
     cuda_p2p_access_available = (
@@ -2204,6 +2911,21 @@ def requires_cuda_p2p_access():
     return skip_but_pass_in_sandcastle_if(
         not cuda_p2p_access_available,
         "cuda p2p access is not available",
+    )
+
+def requires_accelerator_p2p_access():
+    acc = torch.accelerator.current_accelerator(True)
+    if acc is not None and acc.type == "cuda":
+        return requires_cuda_p2p_access()
+    device_module = torch.get_device_module(acc) if acc is not None else None
+    can_access_peer = getattr(device_module, "can_device_access_peer", None)
+    num_devices = torch.accelerator.device_count()
+    p2p_access_available = can_access_peer is not None and num_devices >= 2 and all(
+        can_access_peer(i, j) for i in range(num_devices) for j in range(i + 1, num_devices)
+    )
+    return skip_but_pass_in_sandcastle_if(
+        not p2p_access_available,
+        "accelerator p2p access is not available",
     )
 
 # Reverts the linalg backend back to default to make sure potential failures in one
@@ -2229,8 +2951,21 @@ def setBlasBackendsToDefaultFinally(fn):
             fn(*args, **kwargs)
         finally:
             torch.backends.cuda.preferred_blas_library(_preferred_backend)
+            if torch.backends.cuda.is_built():
+                torch._C._cuda_resetCublasWorkspaceSize()
+                torch._C._cuda_resetCublasLtWorkspaceSize()
+                torch._C._cuda_clearCublasWorkspaces()
     return _fn
 
+def setSdpaBackendsToDefaultFinally(fn):
+    @wraps(fn)
+    def _fn(*args, **kwargs):
+        _preferred_backend = torch.backends.cuda.preferred_rocm_fa_library()
+        try:
+            fn(*args, **kwargs)
+        finally:
+            torch.backends.cuda.preferred_rocm_fa_library(_preferred_backend)
+    return _fn
 
 # Context manager for setting deterministic flag and automatically
 # resetting it to its original value
@@ -2242,9 +2977,13 @@ class DeterministicGuard:
 
     @classmethod
     def _current_state(cls):
+        # Snapshot the process-wide default, which _update sets, rather than
+        # the resolved setting: restoring an active torch.deterministic_policy
+        # scope's setting would leak it into the process default.
+        deterministic, warn_only = torch._C._get_deterministic_algorithms_default()
         return cls(
-            torch.are_deterministic_algorithms_enabled(),
-            warn_only=torch.is_deterministic_algorithms_warn_only_enabled(),
+            deterministic,
+            warn_only=warn_only,
             fill_uninitialized_memory=torch.utils.deterministic.fill_uninitialized_memory,  # type: ignore[attr-defined]
         )
 
@@ -2384,19 +3123,10 @@ def skipIfCompiledWithoutNumpy(fn):
     numpy_support = TEST_NUMPY
     if numpy_support:
         try:
-            # The numpy module is present, verify that PyTorch is compiled with
-            # numpy support
             torch.from_numpy(np.array([2, 2]))
         except RuntimeError:
             numpy_support = False
-
-    @wraps(fn)
-    def wrapper(*args, **kwargs):
-        if not numpy_support:
-            raise unittest.SkipTest("PyTorch was compiled without numpy support")
-        else:
-            fn(*args, **kwargs)
-    return wrapper
+    return unittest.skipIf(not numpy_support, "PyTorch was compiled without numpy support")(fn)
 
 def _test_function(fn, device):
     def run_test_function(self):
@@ -2404,22 +3134,30 @@ def _test_function(fn, device):
     return run_test_function
 
 def skipIfNoXNNPACK(fn):
-    @wraps(fn)
-    def wrapper(*args, **kwargs):
-        if not torch.backends.xnnpack.enabled:  # type: ignore[attr-defined]
-            raise unittest.SkipTest('XNNPACK must be enabled for these tests. Please build with USE_XNNPACK=1.')
-        else:
-            fn(*args, **kwargs)
-    return wrapper
+    return _static_skip_if(
+        lambda: not torch.backends.xnnpack.enabled,  # type: ignore[attr-defined]
+        "XNNPACK must be enabled for these tests. Please build with USE_XNNPACK=1.",
+    )(fn)
 
 def skipIfNoLapack(fn):
-    @wraps(fn)
-    def wrapper(*args, **kwargs):
-        if not torch._C.has_lapack:
-            raise unittest.SkipTest('PyTorch compiled without Lapack')
-        else:
-            fn(*args, **kwargs)
-    return wrapper
+    return _static_skip_if(lambda: not torch._C.has_lapack, "PyTorch compiled without Lapack")(fn)
+
+def skipIfNoNativeAot(op, *, device="cuda"):
+    """Skip unless this op has native-AOT kernels embedded for the given device."""
+    def unavailable():
+        from torch._native.aot_manifest import get_coverage
+
+        coverage = get_coverage(op, "CUDA")
+        return (
+            coverage is None
+            or not torch.cuda.is_available()
+            or not coverage.is_available(torch.device(device))
+        )
+
+    return lazy_skip_if(
+        unavailable,
+        f"AOT kernels for {op} not embedded for {device}",
+    )
 
 def skipIfNotRegistered(op_name, message):
     """Wraps the decorator to hide the import of the `core`.
@@ -2435,31 +3173,116 @@ def skipIfNotRegistered(op_name, message):
     return unittest.skip("Pytorch is compiled without Caffe2")
 
 def skipIfNoSciPy(fn):
-    @wraps(fn)
-    def wrapper(*args, **kwargs):
-        if not TEST_SCIPY:
-            raise unittest.SkipTest("test require SciPy, but SciPy not found")
-        else:
-            fn(*args, **kwargs)
-    return wrapper
+    return _static_skip_if(lambda: not TEST_SCIPY, "test require SciPy, but SciPy not found")(fn)
 
 def skip_if_pytest(fn):
-    @wraps(fn)
-    def wrapped(*args, **kwargs):
-        if "PYTEST_CURRENT_TEST" in os.environ:
-            raise unittest.SkipTest("does not work under pytest")
-        return fn(*args, **kwargs)
-
-    return wrapped
+    return lazy_skip_if(
+        lambda: "PYTEST_CURRENT_TEST" in os.environ, "does not work under pytest"
+    )(fn)
 
 def skipIfNoXPU(fn):
+    return _static_skip_if(lambda: not TEST_XPU, "test required PyTorched compiled with XPU")(fn)
+
+def skipIfCachingAllocatorDisabled(fn):
+    """Skip if the CUDA/HIP caching allocator is not active. Covers both the
+    runtime toggle (``torch.cuda.caching_allocator_enable(False)``) and the
+    env-var bypass (``PYTORCH_NO_CUDA_MEMORY_CACHING`` /
+    ``PYTORCH_NO_HIP_MEMORY_CACHING``). The CPU-only case (no CUDA built)
+    is treated as "allocator irrelevant", so the test is allowed to run."""
+    return lazy_skip_if(
+        lambda: torch.cuda.is_available()
+        and not torch._C._cuda_cudaCachingAllocator_is_enabled(),
+        "requires the CUDA/HIP caching allocator (current allocator is uncached)",
+    )(fn)
+
+def requires_multigpu(fn):
+    """Marks a test that needs more than one GPU.
+
+    Attaches the pytest marker the distributed CI configs partition on, so the
+    test lands in the multi-GPU run rather than the single-GPU one where it
+    could only ever skip, and skips it wherever fewer than two GPUs are visible.
+
+    The marker is attached only when pytest is importable: files using this also
+    run under an internal test runner that has no pytest, where the skip alone
+    is the whole behaviour.
+    """
+    reason = "requires >= 2 accelerators"
+    skip = torch.accelerator.device_count() < 2
+
+    if isinstance(fn, type):
+        if has_pytest:
+            fn = pytest.mark.multigpu(fn)
+        return unittest.skipIf(skip, reason)(fn)
+
+    # Isolate decorator metadata when parameter variants share the original
+    # test function.
     @wraps(fn)
     def wrapper(*args, **kwargs):
-        if not TEST_XPU:
-            raise unittest.SkipTest("test required PyTorched compiled with XPU")
-        else:
-            fn(*args, **kwargs)
-    return wrapper
+        return fn(*args, **kwargs)
+
+    if has_pytest:
+        wrapper = pytest.mark.multigpu(wrapper)
+
+    return unittest.skipIf(skip, reason)(wrapper)
+
+
+def periodic(fn=None, *, hours=4):
+    """Marks a test that CI runs only in periodic test mode.
+
+    In periodic-strict, plain @periodic runs every four hours and
+    @periodic(hours=24) runs daily. They select the periodic and periodic_daily
+    pytest markers, respectively. Whenever effective markers combine,
+    including through class/method decoration, stacking or inheritance,
+    periodic_daily takes precedence over periodic. Both reuse
+    PYTORCH_TEST_WITH_PERIODIC to enable tests in periodic mode.
+
+    The periodic test config selects "periodic and not periodic_daily";
+    periodic_daily selects "periodic_daily". Both set PYTORCH_TEST_WITH_PERIODIC.
+    Other periodic jobs setting that flag without a marker filter run both
+    groups on their own cadence; hours does not enforce timing in those jobs.
+    Non-scheduled periodic-strict runs cover both groups by default; manual
+    dispatch can select either.
+    Tests in files outside the default Python test sweep (e.g. distributed or
+    quantization) never run in CI unless such a job runs those files.
+
+    Gated only in CI and on Sandcastle (which has no periodic config);
+    elsewhere the marker is attached and the test runs normally.
+
+    Composes with @slowTest: periodic-strict sets PYTORCH_TEST_WITH_SLOW, so
+    slow gating (static or dynamic) does not block @periodic tests there,
+    while the periodic gate keeps a test marked both out of the slow shards.
+    Such a test runs only in jobs that set both flags, like periodic-strict.
+    """
+    if fn is not None and not callable(fn):
+        raise TypeError(
+            f"periodic() expects a test function or class, got {type(fn).__name__}; "
+            "pass hours by keyword (hours=4 or hours=24)"
+        )
+    if hours not in (4, 24):
+        raise ValueError("periodic supports only hours=4 or hours=24")
+    if fn is None:
+        return partial(periodic, hours=hours)
+
+    marker = "periodic_daily" if hours == 24 else "periodic"
+    reason = "test is periodic; run with PYTORCH_TEST_WITH_PERIODIC to enable test"
+    skip = (IS_CI or IS_SANDCASTLE) and not TEST_WITH_PERIODIC
+
+    if isinstance(fn, type):
+        if has_pytest:
+            fn = getattr(pytest.mark, marker)(fn)
+        return unittest.skipIf(skip, reason)(fn)
+
+    # Isolate decorator metadata when parameter variants share the original
+    # test function.
+    @wraps(fn)
+    def wrapper(*args, **kwargs):
+        return fn(*args, **kwargs)
+
+    if has_pytest:
+        wrapper = getattr(pytest.mark, marker)(wrapper)
+
+    return unittest.skipIf(skip, reason)(wrapper)
+
 
 def slowTest(fn):
     @wraps(fn)
@@ -2469,6 +3292,7 @@ def slowTest(fn):
         else:
             fn(*args, **kwargs)
     wrapper.__dict__['slow_test'] = True
+    add_skip_condition(wrapper, lambda cls: not TEST_WITH_SLOW, "test is slow; run with PYTORCH_TEST_WITH_SLOW to enable test")
     return wrapper
 
 
@@ -2506,8 +3330,9 @@ def to_gpu(obj, type_map=None):
         if not obj.is_leaf:
             raise AssertionError("expected obj to be a leaf tensor")
         t = type_map.get(obj.dtype, obj.dtype)
+        device_type = torch.accelerator.current_accelerator(check_available=True).type
         with torch.no_grad():
-            res = obj.to(dtype=t, device="cuda", copy=True)
+            res = obj.to(dtype=t, device=device_type, copy=True)
             res.requires_grad = obj.requires_grad
         return res
     elif torch.is_storage(obj):
@@ -2541,6 +3366,44 @@ def set_default_dtype(dtype):
         yield
     finally:
         torch.set_default_dtype(saved_dtype)
+
+
+class set_default_dtype_if_supported:
+    """Decorator like set_default_dtype, but only sets the dtype if the device
+    supports it.
+
+    Calls the test object's `DeviceTypeTestBase.get_primary_device()` method at
+    call time, so this only works on test classes that have had
+    `instantiate_device_type_tests` applied to them.
+    """
+
+    def __init__(self, dtype):
+        self._dtype = dtype
+
+    def __call__(self, fn):
+        @functools.wraps(fn)
+        def wrapper(test_self, *args, **kwargs):
+            device = test_self.get_primary_device()
+            dtype_supported = True
+            try:
+                torch.empty(0, device=device, dtype=self._dtype)
+            except TypeError:
+                dtype_supported = False
+
+            saved_dtype = None
+
+            if dtype_supported:
+                saved_dtype = torch.get_default_dtype()
+                torch.set_default_dtype(self._dtype)
+
+            try:
+                return fn(test_self, *args, **kwargs)
+            finally:
+                if saved_dtype is not None:
+                    torch.set_default_dtype(saved_dtype)
+
+        return wrapper
+
 
 @contextlib.contextmanager
 def set_default_tensor_type(tensor_type):
@@ -2616,41 +3479,65 @@ class CudaNonDefaultStream:
                                      device_type=self.beforeStreams[d].device_type)
         torch._C._cuda_setDevice(beforeDevice)
 
+# Checks the current accelerator (CUDA, XPU, ...) for leaks. The "Cuda" in
+# this name, in `TestCase.assertLeaksNoCudaTensors` and in
+# `TestCase.wrap_with_cuda_memory_check` predates accelerator-agnostic testing
+# and is kept for the existing call sites.
+# The automatic leak check is still CUDA-only: `wrap_with_cuda_policy` gates
+# on `TEST_CUDA`, so on other accelerators the check runs only through
+# explicit `assertLeaksNoCudaTensors()`, `wrap_with_cuda_memory_check()` or
+# `CudaMemoryLeakCheck` calls.
 class CudaMemoryLeakCheck:
+    # Guards the one-time context & RNG initialization below.
+    _ctx_rng_initialized = False
+
     def __init__(self, testcase, name=None):
         self.name = testcase.id() if name is None else name
         self.testcase = testcase
+        acc = torch.accelerator.current_accelerator(check_available=True)
+        if acc is None:
+            raise AssertionError('an accelerator must be available when checking for memory leaks')
+        self.device_type = acc.type
+        self.device_label = self.device_type.upper()
 
         # initialize context & RNG to prevent false positive detections
         # when the test is the first to initialize those
-        from torch.testing._internal.common_cuda import initialize_cuda_context_rng
-        initialize_cuda_context_rng()
+        if not CudaMemoryLeakCheck._ctx_rng_initialized:
+            for i in range(torch.accelerator.device_count()):
+                torch.randn(1, device=torch.device(self.device_type, i))
+            CudaMemoryLeakCheck._ctx_rng_initialized = True
 
-    # Stores CUDA memory data provided by PyTorch's caching allocator and
-    #   the CUDA driver.
+    # cuBLAS workspaces are a CUDA-only allocation that must not be counted as
+    #   a leak; no other accelerator has an equivalent.
+    def _clear_workspaces(self):
+        if self.device_type == "cuda":
+            torch._C._cuda_clearCublasWorkspaces()
+
+    # Stores accelerator memory data provided by PyTorch's caching allocator
+    #   and the device driver.
     #
-    # NOTE: The undocumented torch.cuda.mem_get_info() returns
-    #   (#free bytes, #total bytes available) on the GPU
+    # NOTE: torch.accelerator.get_memory_info() returns
+    #   (free, total) bytes on the device
     def __enter__(self):
         self.caching_allocator_befores = []
         self.driver_befores = []
 
-        # Performs a gc if required (required if any CUDA memory is held)
-        num_devices = torch.cuda.device_count()
+        # Performs a gc if required (required if any accelerator memory is held)
+        num_devices = torch.accelerator.device_count()
         for i in range(num_devices):
-            caching_allocator_mem_allocated = torch.cuda.memory_allocated(i)
+            caching_allocator_mem_allocated = torch.accelerator.memory_allocated(i)
             # NOTE: gc is based exclusively on caching allocator memory
             #   because the driver will always have some bytes in use (context size?)
             if caching_allocator_mem_allocated > 0:
                 gc.collect()
-                torch._C._cuda_clearCublasWorkspaces()
-                torch.cuda.empty_cache()
+                self._clear_workspaces()
+                torch.accelerator.empty_cache()
                 break
 
         # Acquires caching allocator and driver statistics before the test is run
         for i in range(num_devices):
-            self.caching_allocator_befores.append(torch.cuda.memory_allocated(i))
-            bytes_free, bytes_total = torch.cuda.mem_get_info(i)
+            self.caching_allocator_befores.append(torch.accelerator.memory_allocated(i))
+            bytes_free, bytes_total = torch.accelerator.get_memory_info(i)
             driver_mem_allocated = bytes_total - bytes_free
             self.driver_befores.append(driver_mem_allocated)
 
@@ -2659,15 +3546,20 @@ class CudaMemoryLeakCheck:
         if exc_type is not None:
             return
 
+        self.testcase.before_cuda_memory_leak_check()
+        gc.collect()
+        self._clear_workspaces()
+        torch.accelerator.empty_cache()
+
         # Compares caching allocator before/after statistics
         # An increase in allocated memory is a discrepancy indicating a possible
         #   memory leak
         discrepancy_detected = False
-        num_devices = torch.cuda.device_count()
+        num_devices = torch.accelerator.device_count()
         for i in range(num_devices):
             # avoid counting cublasWorkspace allocations
-            torch._C._cuda_clearCublasWorkspaces()
-            caching_allocator_mem_allocated = torch.cuda.memory_allocated(i)
+            self._clear_workspaces()
+            caching_allocator_mem_allocated = torch.accelerator.memory_allocated(i)
 
             if caching_allocator_mem_allocated > self.caching_allocator_befores[i]:
                 discrepancy_detected = True
@@ -2680,13 +3572,13 @@ class CudaMemoryLeakCheck:
         # Validates the discrepancy persists after garbage collection and
         #   is confirmed by the driver API
 
-        # NOTE: driver API iscrepancies alone are ignored because with the jiterator
+        # NOTE: driver API discrepancies alone are ignored because with the jiterator
         #   some tests may permanently increase the CUDA context size and
         #   that will appear as a driver memory leak but is the expected behavior.
 
         # GCs and clears the cache
         gc.collect()
-        torch.cuda.empty_cache()
+        torch.accelerator.empty_cache()
 
         for i in range(num_devices):
 
@@ -2694,8 +3586,8 @@ class CudaMemoryLeakCheck:
 
             # Query memory multiple items to ensure leak was not transient
             for _ in range(3):
-                caching_allocator_mem_allocated = torch.cuda.memory_allocated(i)
-                bytes_free, bytes_total = torch.cuda.mem_get_info(i)
+                caching_allocator_mem_allocated = torch.accelerator.memory_allocated(i)
+                bytes_free, bytes_total = torch.accelerator.get_memory_info(i)
                 driver_mem_allocated = bytes_total - bytes_free
 
                 caching_allocator_discrepancy = False
@@ -2720,22 +3612,22 @@ class CudaMemoryLeakCheck:
                 #   driver API
                 # NOTE: this may be a problem with how the caching allocator collects its
                 #   statistics or a leak too small to trigger the allocation of an
-                #   additional block of memory by the CUDA driver
-                msg = ("CUDA caching allocator reports a memory leak not "  # type: ignore[possibly-undefined]
+                #   additional block of memory by the device driver
+                msg = (f"{self.device_label} caching allocator reports a memory leak not "  # type: ignore[possibly-undefined]
                        f"verified by the driver API in {self.name}! "
                        f"Caching allocator allocated memory was {self.caching_allocator_befores[i]} "
                        f"and is now reported as {caching_allocator_mem_allocated} "  # type: ignore[possibly-undefined]
                        f"on device {i}. "
-                       f"CUDA driver allocated memory was {self.driver_befores[i]} and is now {driver_mem_allocated}.")  # type: ignore[possibly-undefined]
+                       f"{self.device_label} driver allocated memory was {self.driver_befores[i]} and is now {driver_mem_allocated}.")  # type: ignore[possibly-undefined]
                 warnings.warn(msg, stacklevel=2)
             elif caching_allocator_discrepancy and driver_discrepancy:  # type: ignore[possibly-undefined]
                 # A caching allocator discrepancy validated by the driver API is a
                 #   failure (except on ROCm, see below)
-                msg = (f"CUDA driver API confirmed a leak in {self.name}! "  # type: ignore[possibly-undefined]
+                msg = (f"{self.device_label} driver API confirmed a leak in {self.name}! "  # type: ignore[possibly-undefined]
                        f"Caching allocator allocated memory was {self.caching_allocator_befores[i]} "
                        f"and is now reported as {caching_allocator_mem_allocated} "  # type: ignore[possibly-undefined]
                        f"on device {i}. "
-                       f"CUDA driver allocated memory was {self.driver_befores[i]} and is now {driver_mem_allocated}.")  # type: ignore[possibly-undefined]
+                       f"{self.device_label} driver allocated memory was {self.driver_befores[i]} and is now {driver_mem_allocated}.")  # type: ignore[possibly-undefined]
 
                 raise RuntimeError(msg)
 
@@ -2841,33 +3733,55 @@ def remove_device_and_dtype_suffixes(test_name: str) -> str:
     return test_name
 
 
+def _matches_test(target: str, classname: str, test_name: str, sanitized_name: str) -> bool:
+    # target is "test_name (module.ClassName)", the key format of slow_tests_dict
+    # and disabled_tests_dict.
+    target_test_parts = target.split()
+    if len(target_test_parts) < 2:
+        # poorly formed target test name
+        return False
+    target_testname = target_test_parts[0]
+    target_classname = target_test_parts[1][1:-1].split(".")[-1]
+    # if test method name or its sanitized version exactly matches the disabled
+    # test method name AND allow non-parametrized suite names to disable
+    # parametrized ones (TestSuite disables TestSuiteCPU)
+    return classname.startswith(target_classname) and (target_testname in (test_name, sanitized_name))
+
+
+def _slow_test_skip_reason(classname: str, test_name: str, sanitized_name: str, test_fn) -> str | None:
+    # Marks the function as slow as a side effect, which _fast_test_skip_reason reads.
+    if any(_matches_test(x, classname, test_name, sanitized_name) for x in slow_tests_dict):
+        if test_fn is not None:
+            vars(test_fn)['slow_test'] = True
+        if not TEST_WITH_SLOW:
+            return "test is slow; run with PYTORCH_TEST_WITH_SLOW to enable test"
+    return None
+
+
+def _fast_test_skip_reason(test_fn) -> str | None:
+    if TEST_SKIP_FAST and test_fn is not None and not vars(test_fn).get('slow_test', False):
+        return "test is fast; we disabled it with PYTORCH_TEST_SKIP_FAST"
+    return None
+
+
 def check_if_enable(test: unittest.TestCase):
     classname = str(test.__class__).split("'")[1].split(".")[-1]
-    sanitized_testname = remove_device_and_dtype_suffixes(test._testMethodName)
+    test_name = test._testMethodName
+    sanitized_testname = remove_device_and_dtype_suffixes(test_name)
+    # Absent when a TestCase is built with the default methodName and setUp()
+    # is called directly, as some test helpers do.
+    test_fn = getattr(test, test_name, None)
 
-    def matches_test(target: str):
-        target_test_parts = target.split()
-        if len(target_test_parts) < 2:
-            # poorly formed target test name
-            return False
-        target_testname = target_test_parts[0]
-        target_classname = target_test_parts[1][1:-1].split(".")[-1]
-        # if test method name or its sanitized version exactly matches the disabled
-        # test method name AND allow non-parametrized suite names to disable
-        # parametrized ones (TestSuite disables TestSuiteCPU)
-        return classname.startswith(target_classname) and (target_testname in (test._testMethodName, sanitized_testname))
-
-    if any(matches_test(x) for x in slow_tests_dict):
-        getattr(test, test._testMethodName).__dict__['slow_test'] = True
-        if not TEST_WITH_SLOW:
-            raise unittest.SkipTest("test is slow; run with PYTORCH_TEST_WITH_SLOW to enable test")
+    reason = _slow_test_skip_reason(classname, test_name, sanitized_testname, test_fn)
+    if reason is not None:
+        raise unittest.SkipTest(reason)
 
     if not IS_SANDCASTLE:
         should_skip = False
         skip_msg = ""
 
         for disabled_test, (issue_url, platforms) in disabled_tests_dict.items():
-            if matches_test(disabled_test):
+            if _matches_test(disabled_test, classname, test_name, sanitized_testname):
                 platform_to_conditional: dict = {
                     "mac": IS_MACOS,
                     "macos": IS_MACOS,
@@ -2914,9 +3828,158 @@ def check_if_enable(test: unittest.TestCase):
                 " disabled tests are run"
             raise unittest.SkipTest(skip_msg)
 
-    if TEST_SKIP_FAST:
-        if hasattr(test, test._testMethodName) and not getattr(test, test._testMethodName).__dict__.get('slow_test', False):
-            raise unittest.SkipTest("test is fast; we disabled it with PYTORCH_TEST_SKIP_FAST")
+    reason = _fast_test_skip_reason(test_fn)
+    if reason is not None:
+        raise unittest.SkipTest(reason)
+
+
+# Keep in sync with overridable hooks used before TestCase.setUp, including __init__.
+_PRE_TEST_HOOKS = (
+    "__new__", "__getattribute__", "__setattr__", "wrap_with_policy",
+    "wrap_with_cuda_policy", "wrap_method_with_policy", "_run_custom",
+    "_reset_dynamo_if_imported", "id", "addTypeEqualityFunc",
+)
+
+
+def _uses_default_test_setup(cls):
+    if not all(
+        inspect.getattr_static(cls, name, None) is inspect.getattr_static(TestCase, name)
+        for name in ("__init__", "setUp", "_callSetUp", "_callTestMethod") + _PRE_TEST_HOOKS
+    ):
+        return False
+    if (TEST_WITH_TORCHDYNAMO or TEST_WITH_AOT_EAGER or TEST_WITH_TORCHINDUCTOR) and not all(
+        inspect.getattr_static(cls, name, None) is inspect.getattr_static(TestCase, name)
+        for name in ("compile_fn", "_dynamo_test_key")
+    ):
+        return False
+    setup_class = inspect.getattr_static(cls, "setUpClass", None)
+    if setup_class is inspect.getattr_static(TestCase, "setUpClass"):
+        return True
+    setup = vars(cls).get("_default_test_setup_at_collection")
+    if setup is None:
+        return False
+    generic_cls, native_base, generated_setup, native_setup = setup
+    return (
+        setup_class is generated_setup
+        and inspect.getattr_static(native_base, "setUpClass", None) is native_setup
+        and _uses_default_test_setup(generic_cls)
+    )
+
+
+def preserves_unittest_skip_marks(*binders):
+    """Declare an audited constructor that preserves static unittest skip marks.
+
+    Name every overridable method that binds a test wrapper. The guarantee is
+    tied to the constructor and those methods, and excludes runtime conditions.
+    """
+    def decorate(cls):
+        constructor = inspect.getattr_static(cls, "__init__")
+        names = binders + _PRE_TEST_HOOKS + ("compile_fn", "_dynamo_test_key")
+        for parent in cls.__mro__[1:]:
+            contract = vars(parent).get("_unittest_skip_mark_contract")
+            if contract is not None and contract[1] is parent:
+                names += tuple(name for name, _ in contract[2])
+        bindings = tuple((name, inspect.getattr_static(cls, name, None)) for name in dict.fromkeys(names))
+        defaults = tuple(
+            (base, base.__init__, inspect.getattr_static(base, "run", None))
+            for base in cls.__mro__ if base in (TestCase, unittest.TestCase, object)
+        )
+        cls._unittest_skip_mark_contract = (constructor, cls, bindings, cls.__mro__, defaults)
+        return cls
+
+    return decorate
+
+
+def _preserves_unittest_skip_marks(cls):
+    constructor = inspect.getattr_static(cls, "__init__")
+    for owner in cls.__mro__:
+        contract = vars(owner).get("_unittest_skip_mark_contract")
+        if contract is not None:
+            break
+    else:
+        return False
+    original, declared_owner, bindings, mro, defaults = contract
+    if declared_owner is not owner or owner.__mro__ is not mro:
+        return False
+    constructors = {base: init for base, init, _ in defaults}
+    for parent in cls.__mro__:
+        parent_contract = vars(parent).get("_unittest_skip_mark_contract")
+        if parent_contract is not None:
+            parent_constructor, parent_owner, parent_bindings, parent_mro, parent_defaults = parent_contract
+            if parent_owner is not parent or parent.__mro__ is not parent_mro or not all(
+                inspect.getattr_static(parent, name, None) is method
+                for name, method in parent_bindings
+            ) or not all(
+                base.__init__ is init and inspect.getattr_static(base, "run", None) is run
+                for base, init, run in parent_defaults
+            ):
+                return False
+            if parent in mro:
+                constructors[parent] = parent_constructor
+    return constructor is original and all(
+        inspect.getattr_static(cls, name, None) is method for name, method in bindings
+    ) and all(
+        parent.__dict__["__init__"] is constructors.get(parent)
+        for parent in cls.__mro__ if "__init__" in parent.__dict__
+    )
+
+
+def skip_reason_at_collection(test_cls, test_fn, test_name: str) -> str | None:
+    r"""Why ``test_name`` would skip before its body runs, or None when that is
+    not knowable without running it.
+
+    Mirrors the run-time order: unittest's static marks on the method or the
+    class, then the slow-tests list and PYTORCH_TEST_SKIP_FAST (check_if_enable
+    in TestCase.setUp), then the conditions skip decorators recorded with
+    add_skip_condition. Disabled-by-issue skips are left to run time on purpose
+    so they keep being reported. A predicate that raises or returns None keeps
+    the test. Slow and fast list decisions require unmodified TestCase setup;
+    overrides may bypass check_if_enable or change its inputs before calling it.
+    """
+    custom_constructor = False
+    if isinstance(test_cls, type) and issubclass(test_cls, unittest.TestCase):
+        # Custom runners and constructors can reinterpret or wrap runtime skips.
+        custom_constructor = (
+            test_cls.__init__ not in (TestCase.__init__, unittest.TestCase.__init__)
+            or any(vars(base).get("_unittest_skip_mark_contract") is not None for base in test_cls.__mro__)
+        )
+        if custom_constructor and not _preserves_unittest_skip_marks(test_cls):
+            return None
+        runners = {base.__dict__["run"] for base in test_cls.__mro__ if "run" in base.__dict__}
+        runners.difference_update((TestCase.run, unittest.TestCase.run))
+        if runners:
+            from torch.testing._internal.common_device_type import DeviceTypeTestBase
+
+            if runners != {DeviceTypeTestBase.run}:
+                return None
+    for obj in (test_fn, test_cls):
+        if getattr(obj, "__unittest_skip__", False):
+            return getattr(obj, "__unittest_skip_why__", None) or "skipped"
+    if custom_constructor:
+        # Constructor-installed wrappers can reinterpret runtime exceptions.
+        return None
+    if test_cls is None or test_fn is None:
+        return None
+    if (isinstance(test_cls, type) and issubclass(test_cls, TestCase)
+            and (slow_tests_dict or TEST_SKIP_FAST)
+            and _uses_default_test_setup(test_cls) and hasattr(test_fn, "__dict__")):
+        sanitized_name = remove_device_and_dtype_suffixes(test_name)
+        reason = _slow_test_skip_reason(test_cls.__name__, test_name, sanitized_name, test_fn)
+        if reason is None:
+            reason = _fast_test_skip_reason(test_fn)
+        if reason is not None:
+            return reason
+    # Custom dispatch can bypass the wrapper that recorded the condition.
+    if (isinstance(test_cls, type) and issubclass(test_cls, unittest.TestCase)
+            and inspect.getattr_static(test_cls, "_callTestMethod") is not unittest.TestCase._callTestMethod):
+        return None
+    for predicate, reason in getattr(test_fn, "_skip_conditions", ()):
+        try:
+            if predicate(test_cls) is True:
+                return reason
+        except Exception:
+            return None
+    return None
 
 
 # `TestCase.assertEqual` is very permissive and coerced the inputs into a format that could be compared. This is very
@@ -3084,8 +4147,8 @@ class UnittestPair(Pair):
 
     Define the :attr:`UnittestPair.CLS` in a subclass to indicate which class(es) of the inputs the pair should support.
     """
-    CLS: Union[type, tuple[type, ...]]
-    TYPE_NAME: Optional[str] = None
+    CLS: type | tuple[type, ...]
+    TYPE_NAME: str | None = None
 
     def __init__(self, actual, expected, **other_parameters):
         self._check_inputs_isinstance(actual, expected, cls=self.CLS)
@@ -3163,10 +4226,19 @@ class TestCase(expecttest.TestCase):
     # `torch.float` when `setUp` and `tearDown` are called.
     _default_dtype_check_enabled: bool = False
 
+    _prev_torch_function_mode_stack_len: int = 0
+    _prev_torch_function_state = torch._C._TorchFunctionState.ENABLED
+
     # Always use difflib to print diffs on multi line equality.
     # Undocumented feature in unittest
     _diffThreshold = sys.maxsize
     maxDiff = None
+
+    def __init_subclass__(cls, **kwargs):
+        super().__init_subclass__(**kwargs)
+        # Runs before class decorators, so a skipped parametrized template is
+        # removed before instantiate_parametrized_tests expands it.
+        _omit_skipped_tests(cls)
 
     # checker to early terminate test suite if unrecoverable failure occurs.
     def _should_stop_test_suite(self):
@@ -3207,6 +4279,7 @@ class TestCase(expecttest.TestCase):
     _ignore_not_implemented_error = False
 
     def __init__(self, method_name='runTest', methodName='runTest'):
+        # Keep _PRE_TEST_HOOKS in sync when adding overridable test-binding hooks.
         # methodName is the correct naming in unittest and testslide uses keyword arguments.
         # So we need to use both to 1) not break BC and, 2) support testslide.
         if methodName != "runTest":
@@ -3262,6 +4335,17 @@ class TestCase(expecttest.TestCase):
     def assertLeaksNoCudaTensors(self, name=None):
         name = self.id() if name is None else name
         return CudaMemoryLeakCheck(self, name)
+
+    def before_cuda_memory_leak_check(self):
+        self._reset_dynamo_if_imported()
+
+    @staticmethod
+    def _reset_dynamo_if_imported():
+        dynamo = sys.modules.get("torch._dynamo")
+        if dynamo is not None:
+            reset = getattr(dynamo, "reset", None)
+            if reset is not None:
+                reset()
 
     def enforceNonDefaultStream(self):
         return CudaNonDefaultStream()
@@ -3430,6 +4514,13 @@ class TestCase(expecttest.TestCase):
 
         if strict_mode or should_reset_dynamo:
             torch._dynamo.reset()
+        else:
+            # For the non-compiled path there is no optimize() region, so this
+            # reset (and the matching one after super_run) is the only place we
+            # clear Dynamo state between tests. Resetting inside setUp/tearDown
+            # would land inside the compiled region and corrupt compiled
+            # autograd state, so do it here instead.
+            self._reset_dynamo_if_imported()
 
         torch.compiler.set_stance("default")
 
@@ -3465,7 +4556,7 @@ class TestCase(expecttest.TestCase):
                     def wrapper(*args, **kwargs):
                         try:
                             f(*args, **kwargs)
-                        except BaseException as e:  # noqa: B036
+                        except BaseException as e:
                             self.skipTest(e)
                         raise RuntimeError(f"Unexpected success, please remove `{file_name}`")
                     return wrapper
@@ -3487,7 +4578,7 @@ class TestCase(expecttest.TestCase):
                     def wrapper(*args, **kwargs):
                         try:
                             f(*args, **kwargs)
-                        except BaseException as e:  # noqa: B036
+                        except BaseException as e:
                             self.skipTest(e)
                         method = getattr(self, self._testMethodName)
                         if getattr(method, "__unittest_expecting_failure__", False):
@@ -3519,6 +4610,8 @@ class TestCase(expecttest.TestCase):
             torch._dynamo.reset()
         elif torch._dynamo.config.compiled_autograd:
             torch._dynamo.compiled_autograd.reset()
+        else:
+            self._reset_dynamo_if_imported()
 
         # Early terminate test if necessary.  If using pytest, use the -x flag instead
         if using_unittest and self._should_stop_test_suite():
@@ -3542,6 +4635,9 @@ class TestCase(expecttest.TestCase):
 
     def run(self, result=None):
         with contextlib.ExitStack() as stack:
+            stack.enter_context(
+                torch._dynamo.config.patch(nested_graph_breaks=True)
+            )
             if TEST_WITH_CROSSREF:
                 stack.enter_context(CrossRefMode())
             self._run_custom(
@@ -3572,6 +4668,9 @@ class TestCase(expecttest.TestCase):
 
         # attempt to reset some global state at the end of the test
         self._prev_grad_state = torch.is_grad_enabled()
+        self._prev_torch_function_mode_stack_len = torch._C._len_torch_function_stack()
+        self._prev_torch_function_state = torch._C._get_torch_function_state()
+        self._prev_fp32_precision = _snapshot_fp32_precision()
 
     def tearDown(self):
         # There exists test cases that override TestCase.setUp
@@ -3593,6 +4692,51 @@ class TestCase(expecttest.TestCase):
         # attribute may not be defined, per above
         if hasattr(self, '_prev_grad_state'):
             torch.set_grad_enabled(self._prev_grad_state)
+
+        # torch.set_default_device pushes a DeviceContext onto the torch
+        # function mode stack, so this check also catches leaked default devices.
+        after = torch._C._len_torch_function_stack()
+        if after != self._prev_torch_function_mode_stack_len:
+            for _ in range(after - self._prev_torch_function_mode_stack_len):
+                torch._C._pop_torch_function_stack()
+            raise AssertionError(
+                f"torch function mode stack was leaked: "
+                f"length changed from {self._prev_torch_function_mode_stack_len} to {after}"
+            )
+
+        tf_state = torch._C._get_torch_function_state()
+        if tf_state != self._prev_torch_function_state:
+            torch._C._set_torch_function_state(self._prev_torch_function_state)
+            raise AssertionError(
+                f"torch function state was leaked: "
+                f"changed from {self._prev_torch_function_state} to {tf_state}"
+            )
+
+        # Detect leaked mutations to the fp32 precision flags. Tests that
+        # legitimately mutate these globals must restore them themselves (e.g.
+        # via recover_orig_fp32_precision or setUpClass/tearDownClass).
+        # Escape hatch: PYTORCH_DISABLE_FP32_PRECISION_LEAK_CHECK=1 disables
+        # the check globally; goal is zero callers.
+        if (
+            hasattr(self, '_prev_fp32_precision')
+            and os.environ.get('PYTORCH_DISABLE_FP32_PRECISION_LEAK_CHECK') != '1'
+        ):
+            prev = self._prev_fp32_precision
+            current = _snapshot_fp32_precision()
+            if current != prev:
+                _restore_fp32_precision(prev)
+                labels = torch.backends._FP32_PRECISION_KEYS
+                mismatches = [
+                    f"  {labels.get(key, key)}: was {prev[key]!r}, became {current[key]!r}"
+                    for key in prev
+                    if prev[key] != current[key]
+                ]
+                raise AssertionError(
+                    "fp32 precision flag leak detected:\n" + "\n".join(mismatches) + "\n"
+                    "'none' and 'default' mean the setting inherits from its parent ('default' "
+                    "falls back to tf32). Assigning back a value read from a getter does not "
+                    "restore inheritance; use recover_orig_fp32_precision or a flags() context manager."
+                )
 
     @staticmethod
     def _make_crow_indices(n_rows, n_cols, nnz,
@@ -4276,10 +5420,10 @@ class TestCase(expecttest.TestCase):
             self,
             x,
             y,
-            msg: Optional[Union[str, Callable[[str], str]]] = None,
+            msg: str | Callable[[str], str] | None = None,
             *,
-            atol: Optional[float] = None,
-            rtol: Optional[float] = None,
+            atol: float | None = None,
+            rtol: float | None = None,
             equal_nan=True,
             exact_dtype=True,
             # TODO: default this to True
@@ -4316,6 +5460,8 @@ class TestCase(expecttest.TestCase):
             x = x.unbind()
         if isinstance(y, torch.Tensor) and y.is_nested and y.layout == torch.strided:
             y = y.unbind()
+
+        x, y = _unwrap_dtensor_for_comparison(x, y)
 
         error_metas = not_close_error_metas(
             x,
@@ -4363,10 +5509,16 @@ class TestCase(expecttest.TestCase):
                 (lambda generated_msg: f"{generated_msg}\n{msg}") if isinstance(msg, str) and self.longMessage else msg
             )
 
-    def assertNotEqual(self, x, y, msg: Optional[str] = None, *,                                       # type: ignore[override]
-                       atol: Optional[float] = None, rtol: Optional[float] = None, **kwargs) -> None:
+    def assertNotEqual(self, x, y, msg: str | None = None, *,                                       # type: ignore[override]
+                       atol: float | None = None, rtol: float | None = None, **kwargs) -> None:
         with self.assertRaises(AssertionError, msg=msg):
             self.assertEqual(x, y, msg, atol=atol, rtol=rtol, **kwargs)
+
+    def _formatMessage(self, msg, standardMsg) -> str:  # type: ignore[override]
+        # Allow a callable msg, invoked lazily on failure to build the message.
+        if callable(msg):
+            return msg(standardMsg)
+        return super()._formatMessage(msg, standardMsg)
 
     def assertEqualTypeString(self, x, y) -> None:
         # This API is used simulate deprecated x.type() is y.type()
@@ -4384,7 +5536,7 @@ class TestCase(expecttest.TestCase):
     # _ignore_not_implemented_error is True
     def assertRaises(self, expected_exception, *args, **kwargs):
         if self._ignore_not_implemented_error:
-            context: Optional[AssertRaisesContextIgnoreNotImplementedError] = \
+            context: AssertRaisesContextIgnoreNotImplementedError | None = \
                 AssertRaisesContextIgnoreNotImplementedError(expected_exception, self)  # type: ignore[call-arg]
             try:
                 return context.handle('assertRaises', args, kwargs)  # type: ignore[union-attr, arg-type]
@@ -4620,8 +5772,8 @@ class TestCase(expecttest.TestCase):
           fn (callable): Function to check for a nondeterministic alert
 
           caller_name (str): Name of the operation that produces the
-              nondeterministic alert. This name is expected to appear at the
-              beginning of the error/warning message.
+              nondeterministic alert. This name is expected to appear in
+              the error/warning message.
 
           should_alert (bool, optional): If True, then the check will only pass
               if calling `fn` produces a nondeterministic error/warning with the
@@ -4629,7 +5781,7 @@ class TestCase(expecttest.TestCase):
               calling `fn` does not produce an error. Default: `True`.
         '''
 
-        alert_message = '^' + caller_name + ' does not have a deterministic implementation, but you set'
+        alert_message = caller_name + ' does not have a deterministic implementation, but you set'
 
         # Check that errors are thrown correctly
         with DeterministicGuard(True):
@@ -4698,7 +5850,7 @@ class TestCase(expecttest.TestCase):
         self,
         file: pathlib.Path,
         import_string: str,
-        expected_failure_message: Optional[str] = None
+        expected_failure_message: str | None = None
     ) -> None:
         """
         Attempts weights_only `torch.load` in a subprocess. This is used to test that
@@ -4707,7 +5859,7 @@ class TestCase(expecttest.TestCase):
         Args:
             file (pathlib.Path): The path to the checkpoint to load.
             import_string (str): import string to add to the script
-            exected_failure_message (str, optional): The expected failure message if the
+            expected_failure_message (str, optional): The expected failure message if the
                 checkpoint fails to load. If None, the test will pass
         """
         script = f"import torch;{import_string}torch.load(r'{file}', weights_only=True)"
@@ -4772,7 +5924,7 @@ def find_free_port():
         return port
 
 # Errors that we can get in c10d initialization for which we should retry tests for.
-ADDRESS_IN_USE = "Address already in use"
+ADDRESS_IN_USE = "address already in use"
 CONNECT_TIMEOUT = "connect() timed out."
 
 def retry_on_connect_failures(func=None, connect_errors=(ADDRESS_IN_USE)):
@@ -4790,7 +5942,7 @@ def retry_on_connect_failures(func=None, connect_errors=(ADDRESS_IN_USE)):
             try:
                 return func(*args, **kwargs)
             except RuntimeError as error:
-                if any(connect_error in str(error) for connect_error in connect_errors):
+                if any(ce in str(error) or ce in str(error).lower() for ce in connect_errors):
                     tries_remaining -= 1
                     if tries_remaining == 0:
                         raise RuntimeError(f"Failing after {n_retries} retries with error: {str(error)}") from error
@@ -4984,7 +6136,7 @@ def make_fullrank_matrices_with_distinct_singular_values(*shape, device, dtype, 
         # This gives a condition number of 9/4, which should be good enough
         s.reciprocal_().add_(1.)
         # Note that the singular values need not be ordered in an SVD so
-        # we don't need need to sort S
+        # we don't need to sort S
         x = (u * s.to(u.dtype)) @ vh
     x.requires_grad_(requires_grad)
     return x
@@ -5377,14 +6529,17 @@ def disable_gc():
 
 
 def find_library_location(lib_name: str) -> Path:
-    # return the shared library file in the installed folder if exist,
-    # else the file in the build folder
-    torch_root = Path(torch.__file__).resolve().parent
-    path = torch_root / 'lib' / lib_name
+    # return the shared library file in the installed folder if it exists,
+    # otherwise the file in the build folder
+    path = Path(torch._utils_internal.get_file_path("torch", "lib", lib_name))
     if os.path.exists(path):
         return path
     torch_root = Path(__file__).resolve().parents[2]
-    return torch_root / 'build' / 'lib' / lib_name
+    # CMake puts DLLs in build/bin on Windows.
+    path = torch_root.parent / 'build' / ('bin' if IS_WINDOWS else 'lib') / lib_name
+    if os.path.exists(path):
+        return path
+    raise FileNotFoundError(f"Could not find library '{lib_name}' in installed or build paths")
 
 def skip_but_pass_in_sandcastle(reason):
     """
@@ -5402,6 +6557,7 @@ def skip_but_pass_in_sandcastle(reason):
         def wrapper(*args, **kwargs):
             print(f'Skipping {func.__name__} on sandcastle for following reason: {reason}', file=sys.stderr)
             return
+        wrapper._skip_conditions = ()
         return wrapper
 
     return decorator
@@ -5512,6 +6668,7 @@ def skip_but_pass_in_sandcastle_if(condition, reason):
                 @wraps(func)
                 def wrapper(*args, **kwargs):
                     print(f'Skipping {func.__name__} on sandcastle for following reason: {reason}', file=sys.stderr)
+                wrapper._skip_conditions = ()
                 return wrapper
             else:
                 func.__unittest_skip__ = True
@@ -5575,14 +6732,18 @@ def get_cycles_per_ms(device: str = "cuda") -> float:
             return cycles_per_ms
     else:
         def measure() -> float:
-            start = torch.cuda.Event(enable_timing=True)
-            end = torch.cuda.Event(enable_timing=True)
-            start.record()
-            torch.cuda._sleep(test_cycles)
-            end.record()
-            end.synchronize()
-            cycles_per_ms = test_cycles / start.elapsed_time(end)
-            return cycles_per_ms
+            if hasattr(torch.get_device_module(device), "_sleep"):
+                start = torch.Event(enable_timing=True)
+                end = torch.Event(enable_timing=True)
+                start.record()
+                torch.get_device_module(device)._sleep(test_cycles)
+                end.record()
+                end.synchronize()
+                cycles_per_ms = test_cycles / start.elapsed_time(end)
+                return cycles_per_ms
+            else:
+                cycles_per_ms = 1000000.0
+                return cycles_per_ms
 
     # Get 10 values and remove the 2 max and 2 min and return the avg.
     # This is to avoid system disturbance that skew the results, e.g.
@@ -5791,8 +6952,6 @@ class TestGradients(TestCase):
             self.skipTest("Skipped! autograd not supported.")
 
 
-
-
 # Base TestCase for NT tests; used to define common helpers, etc.
 class NestedTensorTestCase(TestCase):
     def assertEqualIgnoringNestedInts(self, a, b):
@@ -5835,7 +6994,7 @@ class NestedTensorTestCase(TestCase):
             nested_tensor_module._tensor_symint_registry = original_tensor_symint_registry
 
 
-def munge_exc(e, *, suppress_suffix=True, suppress_prefix=True, file=None, skip=0):
+def munge_exc(e, *, suppress_suffix=True, suppress_prefix=True, file=None, skip=0, strip_carets=True, strip_stack_attribution=True):
     from torch._dynamo.trace_rules import _as_posix_path
 
     if file is None:
@@ -5856,7 +7015,7 @@ def munge_exc(e, *, suppress_suffix=True, suppress_prefix=True, file=None, skip=
         return m.group(0)
 
     s = re.sub(
-        r'( *)File "([^"]+)", line \d+, in (.+)\n(\1  .+\n( +[~^]+ *\n)?)+',
+        r'( *)File "([^"]+)", line \d+, in (.+)\n(\1  .+\n( +[~^]* *\n)?)*',
         repl_frame,
         s,
     )
@@ -5879,6 +7038,19 @@ def munge_exc(e, *, suppress_suffix=True, suppress_prefix=True, file=None, skip=
     if suppress_prefix:
         s = re.sub(r"Cannot export model.+\n\n", "", s)
     s = re.sub(r" +$", "", s, flags=re.MULTILINE)
+    if strip_stack_attribution:
+        # Strip the contents of "Stack variable source attribution" blocks but
+        # keep the header, since the entries depend on whether specific bytecodes
+        # have position info which varies across Python point releases.
+        s = re.sub(
+            r"(\nStack variable source attribution:)\n(?:.*\n)*?\n",
+            r"\1\n\n",
+            s,
+        )
+    if strip_carets:
+        # Remove caret/tilde indicator lines (e.g. "    ~~~^^^^") since their
+        # presence and alignment vary across Python versions.
+        s = re.sub(r"\n[ ~^]*[~^][ ~^]*(?=\n|\Z)", "", s)
     return s
 
 
@@ -5925,6 +7097,16 @@ def check_leaked_tensors(limit=1, matched_type=torch.Tensor):
         gc.set_debug(0)
 
 
+def _win_rmtree_onerror(func, path, exc_info):
+    # Retry after clearing the read-only attribute (WinError 5); ignore
+    # anything else so cleanup stays best-effort.
+    try:
+        os.chmod(path, stat.S_IWRITE)
+        func(path)
+    except OSError:
+        pass
+
+
 def remove_cpp_extensions_build_root():
     """
     Removes the default root folder under which extensions are built.
@@ -5932,9 +7114,7 @@ def remove_cpp_extensions_build_root():
     default_build_root = cpp_extension.get_default_build_root()
     if os.path.exists(default_build_root):
         if IS_WINDOWS:
-            # rmtree returns permission error: [WinError 5] Access is denied
-            # on Windows, this is a workaround
-            subprocess.run(["rm", "-rf", default_build_root], stdout=subprocess.PIPE)
+            shutil.rmtree(default_build_root, onerror=_win_rmtree_onerror)
         else:
             shutil.rmtree(default_build_root, ignore_errors=True)
 
@@ -5988,39 +7168,34 @@ def scoped_load_inline(func):
         return func(*args, load_inline=load_inline, **kwargs)
     return wrapper
 
+
+# The snapshot is the stored state, not the values the getters resolve to:
+# writing a resolved value back through a setter pins a setting that was
+# inheriting from its parent, a leak that only shows once the parent changes.
+def _snapshot_fp32_precision(*keys):
+    return torch.backends._get_fp32_precision_state(*keys)
+
+
+def _restore_fp32_precision(snapshot):
+    torch.backends._set_fp32_precision_state(snapshot)
+
+
 def recover_orig_fp32_precision(fn):
     @contextlib.contextmanager
     def recover():
-        old_mkldnn_conv_p = torch.backends.mkldnn.conv.fp32_precision  # type: ignore[attr-defined]
-        old_mkldnn_rnn_p = torch.backends.mkldnn.rnn.fp32_precision  # type: ignore[attr-defined]
-        old_mkldnn_matmul_p = torch.backends.mkldnn.matmul.fp32_precision  # type: ignore[attr-defined]
-        old_cudnn_conv_p = torch.backends.cudnn.conv.fp32_precision  # type: ignore[attr-defined]
-        old_cudnn_rnn_p = torch.backends.cudnn.rnn.fp32_precision  # type: ignore[attr-defined]
-        old_cuda_matmul_p = torch.backends.cuda.matmul.fp32_precision
+        snap = _snapshot_fp32_precision()
         try:
             yield
         finally:
-            torch.backends.mkldnn.conv.fp32_precision = old_mkldnn_conv_p  # type: ignore[attr-defined]
-            torch.backends.mkldnn.rnn.fp32_precision = old_mkldnn_rnn_p  # type: ignore[attr-defined]
-            torch.backends.mkldnn.matmul.fp32_precision = old_mkldnn_matmul_p  # type: ignore[attr-defined]
-            torch.backends.cudnn.conv.fp32_precision = old_cudnn_conv_p  # type: ignore[attr-defined]
-            torch.backends.cudnn.rnn.fp32_precision = old_cudnn_rnn_p  # type: ignore[attr-defined]
-            torch.backends.cuda.matmul.fp32_precision = old_cuda_matmul_p
+            _restore_fp32_precision(snap)
 
     return recover()(fn)
 
 def skipIfPythonVersionMismatch(predicate):
     vi = sys.version_info
-
-    def dec_fn(fn):
-        @wraps(fn)
-        def wrap_fn(self, *args, **kwargs):
-            if predicate(vi.major, vi.minor, vi.micro):
-                return fn(self, *args, **kwargs)
-            else:
-                raise unittest.SkipTest("Python version mismatch")
-        return wrap_fn
-    return dec_fn
+    return lazy_skip_if(
+        lambda: not predicate(vi.major, vi.minor, vi.micro), "Python version mismatch"
+    )
 
 # Decorator to patch multiple test class members for the duration of the subtest
 def patch_test_members(updates: dict[str, Any]):
@@ -6042,5 +7217,66 @@ def patch_test_members(updates: dict[str, Any]):
                 for member, original_value in original_values.items():
                     setattr(self, member, original_value)
 
+        # Member updates can change the conditions of inner skip decorators.
+        wrapper._skip_conditions = ()
         return wrapper
     return decorator
+
+def get_gcc_major_version():
+    """
+    Return GCC major version as int, or None if GCC is not available.
+    """
+    try:
+        out = subprocess.check_output(
+            ["gcc", "-dumpfullversion", "-dumpversion"],
+            stderr=subprocess.STDOUT,
+            text=True,
+        ).strip()
+        return int(out.split(".")[0])
+    except Exception:
+        return None
+
+
+def run_concurrently(worker_func, num_threads=None, args=(), kwargs=None):
+    # Adapted from CPython test suite. Runs worker_func in multiple threads
+    # concurrently to help expose thread-safety issues. Works best in
+    # combination with ThreadSanitizer (TSan).
+    from collections.abc import Iterable
+
+    if kwargs is None:
+        kwargs = {}
+    if num_threads is None:
+        num_threads = len(worker_func)
+    if not isinstance(worker_func, Iterable):
+        worker_func = [worker_func] * num_threads
+
+    barrier = threading.Barrier(num_threads)
+
+    results = [None] * num_threads
+    exc_value = None
+
+    def wrapper_func(idx, func, *args, **kwargs):
+        # Wait for all threads to reach this point before proceeding.
+        try:
+            barrier.wait()
+            res = func(*args, **kwargs)
+            results[idx] = res
+        except Exception as e:
+            nonlocal exc_value
+            exc_value = e
+
+    workers = [
+        threading.Thread(target=wrapper_func, args=(i, func, *args),
+                         kwargs=kwargs, daemon=True)
+        for i, func in enumerate(worker_func)
+    ]
+    for w in workers:
+        w.start()
+    for w in workers:
+        w.join()
+
+    # If a worker thread raises an exception, re-raise it.
+    if exc_value is not None:
+        raise exc_value
+
+    return results

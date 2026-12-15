@@ -250,8 +250,8 @@ def TensorMeta(
             raise AssertionError(
                 f"tensorlike must be torch.Tensor, got {type(tensorlike)}"
             )  # mypy
-        inferred_shape = tuple(tensorlike.shape)
-        inferred_strides = tuple(tensorlike.stride())
+        inferred_shape = tensorlike.shape
+        inferred_strides = tensorlike.stride()
         inferred_dtype = tensorlike.dtype
         inferred_device = tensorlike.device
     else:
@@ -349,13 +349,11 @@ def _make_prim(
     if tags:
         _prim._tags = tags
     elif aten_packet := getattr(torch.ops.aten, name, None):
-        overload_tags = [
-            getattr(aten_packet, overload).tags for overload in aten_packet.overloads()
-        ]
+        overload_tags = [overload.tags for overload in aten_packet.op_overloads()]
         tags_intersection = set(overload_tags[0])
         tags_intersection.intersection_update(*overload_tags[1:])
 
-        # dont inadvertently add to prim ops
+        # don't inadvertently add to prim ops
         tags_intersection.discard(torch.Tag.core)
         # causes errors with python ref executor tests, none of the
         # data dependent pytorch ops actually decompose to prims
@@ -384,6 +382,10 @@ def _make_prim(
         p.prim_impl = _prim_impl
         p.prim_meta_impl = meta
         p.impl_aten = impl_aten
+
+    torch._C._fake_dispatch_register_prim_meta(
+        _prim._schema.name, _prim._schema.overload_name
+    )
 
     return _prim
 
@@ -659,7 +661,7 @@ def _cbrt_aten(a: torch.Tensor) -> Tensor:
         lambda: "cbrt: Complex inputs not supported. Consider calling torch.pow(a, 1.0/3.0)",
     )
     # Returns the real cubic root of the number.
-    # Note that if a < 0, pow(a, (1. / 3.)) returns th complex number
+    # Note that if a < 0, pow(a, (1. / 3.)) returns the complex number
     # exp(1/3 * log(a)) = exp(1/3 * (log(abs(a)) + pi*i)) = cbrt(abs(a)) * e^{pi/3*i}
     # which is a complex number.
     # For more info see the section Note in
@@ -1273,6 +1275,8 @@ as_strided = _make_prim(
     return_type=RETURN_TYPE.VIEW,
     doc=_as_strided_doc,
 )
+prim.impl("as_strided", torch.library.fallthrough_kernel, "Conjugate")
+prim.impl("as_strided", torch.library.fallthrough_kernel, "Negative")
 
 
 def _broadcast_in_dim_meta(
@@ -1352,7 +1356,6 @@ def _broadcast_in_dim_meta(
             original_idx = original_idx + 1
         else:
             if guard_or_true(shape[idx] != 1):
-                # consistent with previous use of guard_size_oblivious
                 new_strides.append(0)
             elif original_idx == a.ndim:
                 new_strides.append(1)
@@ -1470,7 +1473,7 @@ def _collapse_view_helper(
             if guard_or_false(valid_op is False):
                 break
 
-    # for unbacked this become a runtime assertion.
+    # for unbacked this becomes a runtime assertion.
     valid_op = sym_or(valid_op, a.numel() == 0)
 
     if must_be_valid:
@@ -1882,7 +1885,7 @@ def _cat_meta(tensors: Sequence[TensorLikeType], dim: int) -> TensorLikeType:
                 )
 
     new_shape = list(tensors[0].shape).copy()
-    new_shape[dim] = torch.sym_sum(sym_sum_args)
+    new_shape[dim] = torch.sym_sum(sym_sum_args)  # type: ignore[call-overload]
     return TensorMeta(
         tensors[0],
         shape=new_shape,
@@ -1999,6 +2002,7 @@ def _convert_element_type_meta(a: TensorLikeType, dtype: torch.dtype) -> TensorL
         raise AssertionError(f"a must be TensorLike, got {type(a)}")  # mypy
     if not isinstance(dtype, torch.dtype):
         raise AssertionError(f"dtype must be torch.dtype, got {type(dtype)}")
+    utils.check_shell_dtype_cast(a.dtype, dtype)
 
     # dtype conversion preserves dense strides
     if torch._prims_common.is_non_overlapping_and_dense_or_false(a):
@@ -2277,7 +2281,7 @@ resize = _make_prim(
 )
 
 
-def _reduction_meta(inp, dims, *, output_dtype=None):
+def _reduction_meta(inp, dims, *, output_dtype=None, reduce_all_if_empty=True):
     """
     Meta function for single output reduction operations
     Stride logic is incorrect
@@ -2286,6 +2290,8 @@ def _reduction_meta(inp, dims, *, output_dtype=None):
         raise AssertionError(f"inp must be TensorLike, got {type(inp)}")  # mypy
     if output_dtype is None:
         output_dtype = inp.dtype
+    if dims is None or (not dims and reduce_all_if_empty):
+        dims = list(range(inp.ndim))
     output_shape = utils.compute_reduction_output_shape(inp.shape, dims)
     return TensorMeta(
         shape=output_shape,
@@ -2295,7 +2301,7 @@ def _reduction_meta(inp, dims, *, output_dtype=None):
     )
 
 
-def _var_reduction_meta(inp, dims, correction):
+def _var_reduction_meta(inp, dims, correction=None):
     if utils.is_complex_dtype(inp.dtype):
         output_dtype = utils.corresponding_real_dtype(inp.dtype)
     else:
@@ -2328,11 +2334,11 @@ _var_doc = """
     """
 
 
-def _make_reduction_prim(name: str, impl_aten, doc):
+def _make_reduction_prim(name: str, impl_aten, doc, *, reduce_all_if_empty=True):
     """Creates a reduction prim."""
     return _make_prim(
         schema=f"{name}(Tensor inp, int[]? dims, *, ScalarType? output_dtype=None) -> Tensor",
-        meta=_reduction_meta,
+        meta=partial(_reduction_meta, reduce_all_if_empty=reduce_all_if_empty),
         impl_aten=impl_aten,
         return_type=RETURN_TYPE.NEW,
         doc=doc,
@@ -2370,6 +2376,7 @@ xor_sum = _make_reduction_prim(
     name="xor_sum",
     impl_aten=_xor_sum_aten,
     doc=_xor_sum_doc,
+    reduce_all_if_empty=False,
 )
 
 
@@ -2388,13 +2395,14 @@ def _prod_aten(
             inp = torch.prod(inp, d, dtype=dtype)
         return inp
     else:
-        return torch.prod(inp, dims, dtype=dtype)
+        return torch.prod(inp, dtype=dtype)
 
 
 prod = _make_reduction_prim(
     name="prod",
     impl_aten=_prod_aten,
     doc=_prod_doc,
+    reduce_all_if_empty=False,
 )
 
 
@@ -2467,7 +2475,7 @@ def _iota_aten(
 
 
 iota = _make_prim(
-    schema="iota(SymInt length, *, SymInt start, SymInt step, ScalarType dtype, Device device, bool requires_grad) -> Tensor",  # noqa: B950
+    schema="iota(SymInt length, *, SymInt start, SymInt step, ScalarType dtype, Device device, bool requires_grad) -> Tensor",
     return_type=RETURN_TYPE.NEW,
     meta=_iota_meta,
     impl_aten=_iota_aten,
@@ -2575,7 +2583,7 @@ _empty_permuted_doc = """
 
 # TODO: add layout, pin_memory
 empty_permuted = _make_prim(
-    schema="empty_permuted(SymInt[] shape, int[] physical_layout, *, ScalarType dtype, Device device, bool requires_grad) -> Tensor",  # noqa: B950
+    schema="empty_permuted(SymInt[] shape, int[] physical_layout, *, ScalarType dtype, Device device, bool requires_grad) -> Tensor",
     return_type=RETURN_TYPE.NEW,
     meta=_empty_permuted_meta,
     impl_aten=torch.empty_permuted,
@@ -2832,7 +2840,7 @@ _normal_doc = """
 
 normal = _make_prim(
     schema=(
-        "normal(SymInt[] shape, *, Scalar mean, Scalar std, ScalarType dtype, Device device, bool requires_grad, Generator? generator=None) -> Tensor"  # noqa: B950
+        "normal(SymInt[] shape, *, Scalar mean, Scalar std, ScalarType dtype, Device device, bool requires_grad, Generator? generator=None) -> Tensor"
     ),
     return_type=RETURN_TYPE.NEW,
     meta=_normal_meta,
@@ -2851,6 +2859,11 @@ def _uniform_meta(
     stride: ShapeType,
     generator: torch.Generator | None = None,
 ) -> TensorLikeType:
+    torch._check_not_implemented(
+        dtype in (torch.float16, torch.bfloat16, torch.float32, torch.float64)
+        or dtype.is_complex,
+        lambda: f'"check_uniform_bounds" not implemented for {dtype}',
+    )
     return TensorMeta(shape=shape, strides=stride, dtype=dtype, device=device)
 
 
@@ -2890,6 +2903,14 @@ _uniform_helper = _make_prim(
 #
 
 
+def _fft_aten_result(result: TensorLikeType) -> TensorLikeType:
+    # FFT prims promise contiguous strides, unlike backend-dependent ATen layouts.
+    result = result.contiguous()
+    return result.as_strided_(
+        result.shape, utils.make_contiguous_strides_for(result.shape)
+    )
+
+
 def _fft_r2c_meta(
     input: TensorLike,
     *,
@@ -2916,7 +2937,7 @@ def _fft_r2c_aten(
     onesided: bool,
 ) -> TensorLikeType:
     normalization = 0  # No normalization
-    return torch._fft_r2c(input, dim, normalization, onesided)
+    return _fft_aten_result(torch._fft_r2c(input, dim, normalization, onesided))
 
 
 _fft_r2c_doc = """
@@ -2956,7 +2977,7 @@ def _fft_c2c_aten(
     forward: bool,
 ) -> TensorLikeType:
     normalization = 0  # No normalization
-    return torch._fft_c2c(input, dim, normalization, forward)
+    return _fft_aten_result(torch._fft_c2c(input, dim, normalization, forward))
 
 
 _fft_c2c_doc = """
@@ -2996,7 +3017,7 @@ def _fft_c2r_aten(
     last_dim_size: int,
 ) -> TensorLikeType:
     normalization = 0  # No normalization
-    return torch._fft_c2r(input, dim, normalization, last_dim_size)
+    return _fft_aten_result(torch._fft_c2r(input, dim, normalization, last_dim_size))
 
 
 _fft_c2r_doc = """

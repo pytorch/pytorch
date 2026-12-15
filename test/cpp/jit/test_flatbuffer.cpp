@@ -10,6 +10,7 @@
 #include <torch/csrc/jit/mobile/compatibility/backport_manager.h>
 #include <torch/csrc/jit/mobile/compatibility/model_compatibility.h>
 #include <torch/csrc/jit/mobile/compatibility/runtime_compatibility.h>
+#include <torch/csrc/jit/mobile/file_format.h>
 #include <torch/csrc/jit/mobile/flatbuffer_loader.h>
 #include <torch/csrc/jit/mobile/import.h>
 #include <torch/csrc/jit/mobile/interpreter.h>
@@ -26,6 +27,7 @@
 
 #include <caffe2/serialize/versions.h>
 #include <torch/csrc/jit/serialization/import_export_functions.h>
+#include <fstream>
 #include <unordered_set>
 
 #if defined(FB_XPLAT_BUILD) || defined(FBCODE_CAFFE2)
@@ -594,7 +596,7 @@ class TorchBindFlatbufferTestStruct : public torch::jit::CustomClassHolder {
     ss << "Hello! Your tensor has ";
     ss << t.numel();
     ss << " elements!";
-    return ss.str();
+    return std::move(ss).str();
   }
 };
 
@@ -1409,9 +1411,8 @@ TEST(TestSourceFlatbuffer,
 #if !defined FB_XPLAT_BUILD
 // The following test run in fbcode only
 TEST(FlatbufferUpgraderTest, DivTensorV2) {
-  std::string filePath(__FILE__);
-  auto test_model_file = filePath.substr(0, filePath.find_last_of("/\\") + 1);
-  test_model_file.append("upgrader_models/test_versioned_div_tensor_v2.ptl.ff");
+  auto test_model_file = resolveTestDataFile(
+      __FILE__, "upgrader_models/test_versioned_div_tensor_v2.ptl.ff");
   /*
   (('__torch__.MyModule.forward',
     (('instructions',
@@ -1456,10 +1457,8 @@ TEST(FlatbufferUpgraderTest, DivTensorV2) {
 }
 
 TEST(FlatbufferUpgraderTest, DivTensorOutV2) {
-  std::string filePath(__FILE__);
-  auto test_model_file = filePath.substr(0, filePath.find_last_of("/\\") + 1);
-  test_model_file.append(
-      "upgrader_models/test_versioned_div_tensor_out_v2.ptl.ff");
+  auto test_model_file = resolveTestDataFile(
+      __FILE__, "upgrader_models/test_versioned_div_tensor_out_v2.ptl.ff");
   /*
   (('__torch__.MyModule.forward',
     (('instructions',
@@ -1498,10 +1497,8 @@ TEST(FlatbufferUpgraderTest, DivTensorOutV2) {
 }
 
 TEST(FlatbufferUpgraderTest, DivTensorInplaceV2) {
-  std::string filePath(__FILE__);
-  auto test_model_file = filePath.substr(0, filePath.find_last_of("/\\") + 1);
-  test_model_file.append(
-      "upgrader_models/test_versioned_div_tensor_inplace_v2.ptl.ff");
+  auto test_model_file = resolveTestDataFile(
+      __FILE__, "upgrader_models/test_versioned_div_tensor_inplace_v2.ptl.ff");
   /*
   (('__torch__.MyModule.forward',
     (('instructions',
@@ -1537,10 +1534,8 @@ TEST(FlatbufferUpgraderTest, DivTensorInplaceV2) {
 }
 
 TEST(FlatbufferUpgraderTest, DivScalarFloatV2) {
-  std::string filePath(__FILE__);
-  auto test_model_file = filePath.substr(0, filePath.find_last_of("/\\") + 1);
-  test_model_file.append(
-      "upgrader_models/test_versioned_div_scalar_float_v2.ptl.ff");
+  auto test_model_file = resolveTestDataFile(
+      __FILE__, "upgrader_models/test_versioned_div_scalar_float_v2.ptl.ff");
   /*
   (('__torch__.MyModuleFloat.forward',
     (('instructions',
@@ -1577,9 +1572,8 @@ TEST(FlatbufferUpgraderTest, DivScalarFloatV2) {
 }
 
 TEST(FlatbufferUpgraderTest, DivScalarReciprocalFloatV2) {
-  std::string filePath(__FILE__);
-  auto test_model_file = filePath.substr(0, filePath.find_last_of("/\\") + 1);
-  test_model_file.append(
+  auto test_model_file = resolveTestDataFile(
+      __FILE__,
       "upgrader_models/test_versioned_div_scalar_reciprocal_float_v2.ptl.ff");
   /*
   (('__torch__.MyModuleFloat.forward',
@@ -1616,9 +1610,8 @@ TEST(FlatbufferUpgraderTest, DivScalarReciprocalFloatV2) {
 }
 
 TEST(FlatbufferUpgraderTest, DivScalarReciprocalIntV2) {
-  std::string filePath(__FILE__);
-  auto test_model_file = filePath.substr(0, filePath.find_last_of("/\\") + 1);
-  test_model_file.append(
+  auto test_model_file = resolveTestDataFile(
+      __FILE__,
       "upgrader_models/test_versioned_div_scalar_reciprocal_int_v2.ptl.ff");
   /*
   (('__torch__.MyModuleInt.forward',
@@ -1656,10 +1649,8 @@ TEST(FlatbufferUpgraderTest, DivScalarReciprocalIntV2) {
 }
 
 TEST(FlatbufferUpgraderTest, DivScalarScalarV2) {
-  std::string filePath(__FILE__);
-  auto test_model_file = filePath.substr(0, filePath.find_last_of("/\\") + 1);
-  test_model_file.append(
-      "upgrader_models/test_versioned_div_scalar_scalar_v2.ptl.ff");
+  auto test_model_file = resolveTestDataFile(
+      __FILE__, "upgrader_models/test_versioned_div_scalar_scalar_v2.ptl.ff");
   /*
   (('__torch__.MyModule.forward',
     (('instructions',
@@ -1710,10 +1701,8 @@ TEST(FlatbufferUpgraderTest, DivScalarScalarV2) {
 }
 
 TEST(FlatbufferUpgraderTest, DivScalarIntV2) {
-  std::string filePath(__FILE__);
-  auto test_model_file = filePath.substr(0, filePath.find_last_of("/\\") + 1);
-  test_model_file.append(
-      "upgrader_models/test_versioned_div_scalar_int_v2.ptl.ff");
+  auto test_model_file = resolveTestDataFile(
+      __FILE__, "upgrader_models/test_versioned_div_scalar_int_v2.ptl.ff");
   /*
   (('__torch__.MyModuleInt.forward',
     (('instructions',
@@ -1749,9 +1738,8 @@ TEST(FlatbufferUpgraderTest, DivScalarIntV2) {
 }
 
 TEST(FlatbufferUpgraderTest, DivScalarInplaceFloatV2) {
-  std::string filePath(__FILE__);
-  auto test_model_file = filePath.substr(0, filePath.find_last_of("/\\") + 1);
-  test_model_file.append(
+  auto test_model_file = resolveTestDataFile(
+      __FILE__,
       "upgrader_models/test_versioned_div_scalar_inplace_float_v2.ptl.ff");
   /*
   (('__torch__.MyModuleFloat.forward',
@@ -1789,9 +1777,8 @@ TEST(FlatbufferUpgraderTest, DivScalarInplaceFloatV2) {
 }
 
 TEST(FlatbufferUpgraderTest, DivScalarInplaceIntV2) {
-  std::string filePath(__FILE__);
-  auto test_model_file = filePath.substr(0, filePath.find_last_of("/\\") + 1);
-  test_model_file.append(
+  auto test_model_file = resolveTestDataFile(
+      __FILE__,
       "upgrader_models/test_versioned_div_scalar_inplace_int_v2.ptl.ff");
   /*
   (('__torch__.MyModuleInt.forward',
@@ -1826,6 +1813,38 @@ TEST(FlatbufferUpgraderTest, DivScalarInplaceIntV2) {
 
   // The out argument will be overwritten with the output
   ASSERT_TRUE(actual_output.equal(expect_output));
+}
+
+TEST(FlatbufferUpgraderTest, DivTensorV2OperatorIndexOutOfRange) {
+  // Same model as DivTensorV2 (operator version 2, so upgraders run), with
+  // every OP instruction pointing past its 3-entry operator table. Read into a
+  // heap buffer: get_file_content may return a read-only mmap.
+  std::ifstream in(
+      resolveTestDataFile(
+          __FILE__, "upgrader_models/test_versioned_div_tensor_v2.ptl.ff"),
+      std::ios::binary);
+  auto [data, size] = get_stream_content(in);
+  auto* ivalues =
+      mobile::serialization::GetMutableModule(data.get())->mutable_ivalues();
+  for (const auto i : c10::irange(ivalues->size())) {
+    auto* ivalue = ivalues->GetMutableObject(i);
+    if (ivalue->val_type() != mobile::serialization::IValueUnion::Function) {
+      continue;
+    }
+    auto* instructions =
+        static_cast<mobile::serialization::Function*>(ivalue->mutable_val())
+            ->mutable_instructions();
+    for (const auto j : c10::irange(instructions->size())) {
+      auto* inst = instructions->GetMutableObject(j);
+      if (inst->op() == static_cast<int8_t>(OpCode::OP)) {
+        inst->mutate_x(1000);
+      }
+    }
+  }
+
+  ASSERT_THROWS_WITH_MESSAGE(
+      parse_and_initialize_mobile_module(data.get(), size),
+      "applyUpgrader: operator index 1000 out of range");
 }
 
 #endif // !defined(FB_XPLAT_BUILD)

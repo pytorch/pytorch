@@ -5,6 +5,7 @@
 #include <c10/core/DeviceGuard.h>
 #include <c10/core/DeviceType.h>
 #include <c10/core/StreamGuard.h>
+#include <c10/xpu/XPUCachingAllocator.h>
 #include <c10/xpu/XPUStream.h>
 
 using namespace torch::aot_inductor;
@@ -78,6 +79,35 @@ AOTITorchError aoti_torch_get_current_sycl_queue(void** ret) {
   });
 }
 
+AOTITorchError aoti_torch_xpu_caching_allocator_raw_alloc(
+    uint64_t nbytes,
+    void** ret_ptr) {
+  AOTI_TORCH_CONVERT_EXCEPTION_TO_ERROR_CODE({
+    if (nbytes == 0) {
+      *ret_ptr = nullptr;
+      return AOTI_TORCH_SUCCESS;
+    }
+
+    *ret_ptr = c10::xpu::XPUCachingAllocator::raw_alloc(nbytes);
+
+    if (*ret_ptr == nullptr) {
+      TORCH_CHECK(
+          false,
+          "Failed to allocate ",
+          nbytes,
+          " bytes from XPU caching allocator");
+    }
+  });
+}
+
+AOTITorchError aoti_torch_xpu_caching_allocator_raw_delete(void* ptr) {
+  AOTI_TORCH_CONVERT_EXCEPTION_TO_ERROR_CODE({
+    if (ptr != nullptr) {
+      c10::xpu::XPUCachingAllocator::raw_delete(ptr);
+    }
+  });
+}
+
 #if AT_MKLDNN_ENABLED()
 #include <ATen/native/mkldnn/xpu/Conv.h>
 #include <ATen/native/mkldnn/xpu/qconv.h>
@@ -105,7 +135,7 @@ AOTITorchError aoti_torch_xpu_mkldnn__convolution_pointwise_binary(
   AOTI_TORCH_CONVERT_EXCEPTION_TO_ERROR_CODE({
     c10::List<std::optional<c10::Scalar>> unary_scalars_list;
     unary_scalars_list.reserve(unary_scalars_len_);
-    for (int64_t i = 0; i < unary_scalars_len_; i++) {
+    for (const auto i : c10::irange(unary_scalars_len_)) {
       unary_scalars_list.emplace_back(pointer_to_optional(unary_scalars[i]));
     }
     auto tmp_result = at::native::xpu::convolution_pointwise_binary(
@@ -148,7 +178,7 @@ AOTITorchError aoti_torch_xpu_mkldnn__convolution_pointwise_binary_(
   AOTI_TORCH_CONVERT_EXCEPTION_TO_ERROR_CODE({
     c10::List<std::optional<c10::Scalar>> unary_scalars_list;
     unary_scalars_list.reserve(unary_scalars_len_);
-    for (int64_t i = 0; i < unary_scalars_len_; i++) {
+    for (const auto i : c10::irange(unary_scalars_len_)) {
       unary_scalars_list.emplace_back(pointer_to_optional(unary_scalars[i]));
     }
     auto tmp_result = at::native::xpu::convolution_pointwise_binary_(
@@ -188,7 +218,7 @@ AOTITorchError aoti_torch_xpu_mkldnn__convolution_pointwise(
   AOTI_TORCH_CONVERT_EXCEPTION_TO_ERROR_CODE({
     c10::List<std::optional<c10::Scalar>> scalars_list;
     scalars_list.reserve(scalars_len_);
-    for (int64_t i = 0; i < scalars_len_; i++) {
+    for (const auto i : c10::irange(scalars_len_)) {
       scalars_list.emplace_back(pointer_to_optional(scalars[i]));
     }
     auto tmp_result = at::native::xpu::convolution_pointwise(
@@ -225,7 +255,7 @@ AOTITorchError aoti_torch_xpu__qlinear_pointwise_tensor(
   AOTI_TORCH_CONVERT_EXCEPTION_TO_ERROR_CODE({
     c10::List<std::optional<c10::Scalar>> scalars_list;
     scalars_list.reserve(post_op_args_len_);
-    for (int64_t i = 0; i < post_op_args_len_; i++) {
+    for (const auto i : c10::irange(post_op_args_len_)) {
       scalars_list.emplace_back(pointer_to_optional(post_op_args[i]));
     }
 
@@ -272,7 +302,7 @@ AOTITorchError aoti_torch_xpu__qlinear_pointwise_binary_tensor(
   AOTI_TORCH_CONVERT_EXCEPTION_TO_ERROR_CODE({
     c10::List<std::optional<c10::Scalar>> scalars_list;
     scalars_list.reserve(unary_post_op_args_len_);
-    for (int64_t i = 0; i < unary_post_op_args_len_; i++) {
+    for (const auto i : c10::irange(unary_post_op_args_len_)) {
       scalars_list.emplace_back(pointer_to_optional(unary_post_op_args[i]));
     }
 
@@ -326,7 +356,7 @@ AOTITorchError aoti_torch_xpu__qconv_pointwise_tensor(
   AOTI_TORCH_CONVERT_EXCEPTION_TO_ERROR_CODE({
     c10::List<std::optional<c10::Scalar>> scalars_list;
     scalars_list.reserve(post_op_args_len_);
-    for (int64_t i = 0; i < post_op_args_len_; i++) {
+    for (const auto i : c10::irange(post_op_args_len_)) {
       scalars_list.emplace_back(pointer_to_optional(post_op_args[i]));
     }
 
@@ -390,7 +420,7 @@ AOTITorchError aoti_torch_xpu__qconv2d_pointwise_binary_tensor(
   AOTI_TORCH_CONVERT_EXCEPTION_TO_ERROR_CODE({
     c10::List<std::optional<c10::Scalar>> unary_scalars_list;
     unary_scalars_list.reserve(unary_scalars_len_);
-    for (int64_t i = 0; i < unary_scalars_len_; i++) {
+    for (const auto i : c10::irange(unary_scalars_len_)) {
       unary_scalars_list.emplace_back(pointer_to_optional(unary_scalars[i]));
     }
 

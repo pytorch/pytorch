@@ -1,11 +1,12 @@
 import copy
 import logging
 import operator
-from typing import Any, Optional
+from typing import Any
 
 import torch
 from torch import Tensor
 from torch._dynamo.utils import detect_fake_mode
+from torch._inductor.fx_utils import rank_agnostic_device
 from torch.fx import Graph, GraphModule, Node
 from torch.fx.passes.fake_tensor_prop import FakeTensorProp
 
@@ -18,9 +19,9 @@ aten = torch.ops.aten
 prims = torch.ops.prims
 
 
-def _factory_args(fake_tensor: Tensor) -> dict[str, Any]:
+def _factory_args(graph: Graph, fake_tensor: Tensor) -> dict[str, Any]:
     return {
-        "device": fake_tensor.device,
+        "device": rank_agnostic_device(graph, fake_tensor.device),
         "dtype": fake_tensor.dtype,
     }
 
@@ -39,6 +40,10 @@ def fake_tensor_prop(gm: GraphModule) -> None:
 
 
 def is_chunking_subgraph_input(node: Node) -> bool:
+    # TODO: under compile-on-one-rank a factory node's device is a current_device()
+    # node, which has no chunking meta, so e.g. a full() in the chunked region is
+    # built at full size here and then chunked, instead of at chunk size in the
+    # subgraph.
     meta = get_chunking_meta(node)
     if meta is None or is_tangent_node(node):
         return False
@@ -62,14 +67,14 @@ class ChunkingApplier:
         self.num_chunk = num_chunk
 
         # tangent node to the all-one tensor
-        self.overriden_tangent: dict[Node, Optional[Node]] = {}
+        self.overriden_tangent: dict[Node, Node | None] = {}
 
         self.subgraph_input: list[Node] = []
         self.subgraph_body: list[Node] = []
         self.subgraph_output: list[Node] = []
         self._categorize_subgraph_nodes()
 
-        self.chunk_sizes: Optional[list[int]] = None
+        self.chunk_sizes: list[int] | None = None
 
         # First index is node index,
         # Second index is chunk index.
@@ -78,11 +83,12 @@ class ChunkingApplier:
         # check self.chunk_subgraph_input for more details
         self.chunked_subgraph_input: list[list[Node]] = []
 
-        self.accumulators: dict[Node, Optional[Node]] = {}
+        self.accumulators: dict[Node, Node | None] = {}
         self.chunks_for_recovering: dict[Node, list[Node]] = {}
         for node in self.subgraph_output:
             meta = get_chunking_meta(node)
-            assert meta
+            if not meta:
+                raise AssertionError("expected chunking meta for subgraph output node")
             if meta.chunk_dim is not None:
                 self.chunks_for_recovering[node] = []
             else:
@@ -93,7 +99,7 @@ class ChunkingApplier:
 
     def _categorize_subgraph_nodes(self) -> None:
         """
-        For each chunked node, decide if it's a input/body/output node of the
+        For each chunked node, decide if it's an input/body/output node of the
         chunking subgraph.
         """
         for node in self.parent_graph.nodes:
@@ -135,15 +141,19 @@ class ChunkingApplier:
             else:
                 self.subgraph_body.append(node)
 
-        assert len(self.subgraph_body) > 0
+        if len(self.subgraph_body) <= 0:
+            raise AssertionError("expected non-empty subgraph body")
 
     def replace_tangent_to_one(self) -> None:
         for idx, node in enumerate(self.overriden_tangent):
-            assert is_tangent_node(node)
+            if not is_tangent_node(node):
+                raise AssertionError(f"expected tangent node, got {node}")
 
             fake_tensor = node.meta["val"]
             one = self.parent_graph.call_function(
-                aten.full.default, (fake_tensor.shape, 1), _factory_args(fake_tensor)
+                aten.full.default,
+                (fake_tensor.shape, 1),
+                _factory_args(self.parent_graph, fake_tensor),
             )
 
             name = "tangent_overriden_as_one_{idx}"
@@ -160,7 +170,8 @@ class ChunkingApplier:
         """
         for node_idx, subgraph_input in enumerate(self.subgraph_input):
             meta = get_chunking_meta(subgraph_input)
-            assert meta is not None
+            if meta is None:
+                raise AssertionError("expected chunking meta for subgraph input")
 
             # not chunked
             if meta.chunk_dim is None:
@@ -195,7 +206,7 @@ class ChunkingApplier:
             else:
                 override_dtype = fake_tensor.dtype
 
-            kwargs = _factory_args(fake_tensor)
+            kwargs = _factory_args(self.parent_graph, fake_tensor)
             kwargs["dtype"] = override_dtype
             accum = self.parent_graph.call_function(
                 aten.full.default, (fake_tensor.shape, 0), kwargs
@@ -232,17 +243,22 @@ class ChunkingApplier:
             env[input_node] = _create_placeholder_node(input_node)
 
         for overriden_tangent_node in self.overriden_tangent.values():
-            assert overriden_tangent_node is not None
+            if overriden_tangent_node is None:
+                raise AssertionError("expected tangent node to be set")
             env[overriden_tangent_node] = _create_placeholder_node(
                 overriden_tangent_node
             )
 
         for accum in self.accumulators.values():
-            assert accum is not None
+            if accum is None:
+                raise AssertionError("expected accumulator to be set")
             env[accum] = _create_placeholder_node(accum)
 
         for original_node in self.subgraph_body + self.subgraph_output:
-            assert original_node.op != "placeholder"
+            if original_node.op == "placeholder":
+                raise AssertionError(
+                    f"unexpected placeholder node in subgraph body/output: {original_node}"
+                )
 
             # Chunk aten.full
             if (
@@ -251,6 +267,7 @@ class ChunkingApplier:
                 and meta.chunk_dim is not None
             ):
                 shape = list(original_node.args[0])  # type: ignore[arg-type]
+                # pyrefly: ignore [unsupported-operation]
                 shape[meta.chunk_dim] = chunk_size
                 env[original_node] = new_graph.call_function(
                     aten.full.default,
@@ -258,19 +275,36 @@ class ChunkingApplier:
                     original_node.kwargs,
                 )
                 continue
-            # Chunk aten.expand a scalar
+            # Chunk aten.expand: adjust the target shape at the chunk dimension
             if (
                 original_node.target == aten.expand.default
                 and isinstance(original_node.args[0], torch.fx.Node)
-                and original_node.args[0].meta["val"].numel() == 1
                 and (meta := get_chunking_meta(original_node)) is not None
                 and meta.chunk_dim is not None
             ):
                 shape = list(original_node.args[1])  # type: ignore[arg-type]
+                # pyrefly: ignore [unsupported-operation]
                 shape[meta.chunk_dim] = chunk_size
                 env[original_node] = new_graph.call_function(
                     aten.expand.default,
                     (env.get(original_node.args[0], original_node.args[0]), shape),  # type: ignore[arg-type]
+                    original_node.kwargs,
+                )
+                continue
+
+            # Chunk aten.view: adjust the target shape at the chunk dimension
+            if (
+                original_node.target == aten.view.default
+                and isinstance(original_node.args[0], torch.fx.Node)
+                and (meta := get_chunking_meta(original_node)) is not None
+                and meta.chunk_dim is not None
+            ):
+                shape = list(original_node.args[1])  # type: ignore[arg-type]
+                # pyrefly: ignore [unsupported-operation]
+                shape[meta.chunk_dim] = chunk_size
+                env[original_node] = new_graph.call_function(
+                    aten.view.default,
+                    (env[original_node.args[0]], shape),  # type: ignore[arg-type]
                     original_node.kwargs,
                 )
                 continue
@@ -281,7 +315,8 @@ class ChunkingApplier:
         # Do the accumulation inside this subgraph
         for node, accum in self.accumulators.items():
             lhs = env[node]
-            assert accum is not None
+            if accum is None:
+                raise AssertionError("expected accumulator to be set")
             rhs = env[accum]
 
             # add `addend` and `accum`
@@ -303,7 +338,8 @@ class ChunkingApplier:
         return sub_gm
 
     def build_subgraphs(self) -> None:
-        assert self.chunk_sizes is not None
+        if self.chunk_sizes is None:
+            raise AssertionError("expected chunk_sizes to be set")
         for chunk_size in self.chunk_sizes:
             if chunk_size in self.chunk_size_to_gm_attr:
                 continue
@@ -319,7 +355,8 @@ class ChunkingApplier:
 
     def call_subgraph_for_each_chunk(self) -> None:
         for chunk_id in range(self.num_chunk):
-            assert self.chunk_sizes is not None
+            if self.chunk_sizes is None:
+                raise AssertionError("expected chunk_sizes to be set")
             chunk_size = self.chunk_sizes[chunk_id]
             subgraph_id = self.chunk_size_to_gm_attr[chunk_size]
             sub_gm = self.parent_graph.get_attr(subgraph_id)
@@ -328,7 +365,8 @@ class ChunkingApplier:
             chunks_iter = iter(self.chunked_subgraph_input)
             for node in self.subgraph_input:
                 chunking_meta = get_chunking_meta(node)
-                assert chunking_meta is not None
+                if chunking_meta is None:
+                    raise AssertionError("expected chunking meta for subgraph input")
                 if chunking_meta.chunk_dim is not None:
                     args.append(next(chunks_iter)[chunk_id])
                 else:
@@ -338,7 +376,8 @@ class ChunkingApplier:
             args += list(self.overriden_tangent.values())  # type: ignore[arg-type]
 
             for accum in self.accumulators.values():
-                assert accum is not None
+                if accum is None:
+                    raise AssertionError("expected accumulator to be set")
                 args.append(accum)
 
             output_node = self.parent_graph.call_function(
@@ -364,7 +403,8 @@ class ChunkingApplier:
         """
         for node in self.subgraph_output:
             meta = get_chunking_meta(node)
-            assert meta is not None
+            if meta is None:
+                raise AssertionError("expected chunking meta for subgraph output")
 
             recovered: torch.fx.Node = node
 
@@ -391,7 +431,8 @@ class ChunkingApplier:
                         prims.convert_element_type.default, (recovered, original_dtype)
                     )
 
-            assert recovered is not node
+            if recovered is node:
+                raise AssertionError("expected recovered node to differ from original")
             node.replace_all_uses_with(recovered)
 
     def erase_original_nodes(self) -> None:

@@ -11,6 +11,8 @@
 
 // see https://bugs.python.org/issue35886
 #define Py_BUILD_CORE
+// avoid dependency on _Py_tss_tstate
+#define Py_BUILD_CORE_MODULE
 
 #ifndef __cplusplus
 // C-only headers
@@ -18,7 +20,10 @@
 
 #endif // __cplusplus
 
-#if IS_PYTHON_3_11_PLUS
+#if IS_PYTHON_3_13_PLUS
+#include <internal/pycore_ceval.h>
+#endif
+
 #include <internal/pycore_frame.h>
 
 #include <torch/csrc/dynamo/stackref_bridge.h>
@@ -31,9 +36,8 @@
 #include <internal/pycore_interpframe_structs.h> // _PyInterpreterFrame
 #endif
 
-#endif
-
 #undef Py_BUILD_CORE
+#undef Py_BUILD_CORE_MODULE
 
 #ifdef __cplusplus
 extern "C" {

@@ -102,6 +102,7 @@ class _SerializationLocal(threading.local):
         self.map_location: MAP_LOCATION | None = None
         self.skip_data: bool = False
         self.materialize_fake_tensors: bool = False
+        self.sparse_tensors_to_validate: list[torch.Tensor] = []
 
 
 _serialization_tls = _SerializationLocal()
@@ -219,7 +220,7 @@ def _get_storage_alignment() -> int:
     Defaults to 64.
 
     Returns:
-        storage_alginment: int
+        storage_alignment: int
     """
     from torch.utils.serialization import config
 
@@ -817,8 +818,7 @@ class _open_zipfile_writer_file(_opener[torch._C.PyTorchFileWriter]):
             # PyTorchFileWriter only supports ascii filename.
             # For filenames with non-ascii characters, we rely on Python
             # for writing out the file.
-            # pyrefly: ignore [bad-assignment]
-            self.file_stream = io.FileIO(self.name, mode="w")
+            self.file_stream = open(self.name, mode="wb")  # noqa: SIM115
             super().__init__(
                 torch._C.PyTorchFileWriter(  # pyrefly: ignore  # no-matching-overload
                     self.file_stream, get_crc32_options(), _get_storage_alignment()
@@ -876,7 +876,7 @@ def _is_compressed_file(f) -> bool:
 def _should_read_directly(f):
     """
     Checks if f is a file that should be read directly. It should be read
-    directly if it is backed by a real file (has a fileno) and is not a
+    directly if it is backed by a real file (has a fileno) and is not
     a compressed file (e.g. gzip)
     """
     if _is_compressed_file(f):
@@ -979,9 +979,10 @@ def save(
 
     .. note::
         The 1.6 release of PyTorch switched ``torch.save`` to use a new
-        zipfile-based file format. ``torch.load`` still retains the ability to
-        load files in the old format. If for any reason you want ``torch.save``
-        to use the old format, pass the kwarg ``_use_new_zipfile_serialization=False``.
+        zipfile-based file format. ``torch.load`` can still load files in the old
+        format, but only with ``weights_only=False``. If for any reason you want
+        ``torch.save`` to use the old format, pass the kwarg
+        ``_use_new_zipfile_serialization=False``.
 
     Example:
         >>> # xdoctest: +SKIP("makes cwd dirty")
@@ -1377,14 +1378,20 @@ def load(
         weights_only: Indicates whether unpickler should be restricted to
             loading only tensors, primitive types, dictionaries
             and any types added via :func:`torch.serialization.add_safe_globals`.
-            See :ref:`weights-only` for more details.
+            See :ref:`weights-only` for more details. When ``weights_only=True``
+            and the checkpoint contains sparse tensors, their invariants (e.g.
+            index bounds) are always validated to prevent malformed indices from
+            causing out-of-bounds reads later; this is an O(nnz) scan per sparse
+            tensor and may be slow for large checkpoints. ``weights_only=True``
+            requires the zipfile format; checkpoints saved before PyTorch 1.6 or
+            with ``_use_new_zipfile_serialization=False`` are rejected.
         mmap: Indicates whether the file should be mapped rather than loading all the storages into memory.
             Typically, tensor storages in the file will first be moved from disk to CPU memory, after which they
             are moved to the location that they were tagged with when saving, or specified by ``map_location``. This
             second step is a no-op if the final location is CPU. When the ``mmap`` flag is set, instead of copying the
             tensor storages from disk to CPU memory in the first step, ``f`` is mapped, which means tensor storages
             will be lazily loaded when their data is accessed.
-        pickle_load_args: (Python 3 only) optional keyword arguments passed over to
+        pickle_load_args: optional keyword arguments passed over to
             :func:`pickle_module.load` and :func:`pickle_module.Unpickler`,
             only works if :attr:`weights_only=False`, e.g., :attr:`errors=...`.
 
@@ -1480,10 +1487,10 @@ def load(
     true_values = ["1", "y", "yes", "true"]
     # Add ability to force safe only or non-safe weight loads via environment variables
     force_weights_only_load = (
-        os.getenv("TORCH_FORCE_WEIGHTS_ONLY_LOAD", "0") in true_values
+        os.getenv("TORCH_FORCE_WEIGHTS_ONLY_LOAD", "0").lower() in true_values
     )
     force_no_weights_only_load = (
-        os.getenv("TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD", "0") in true_values
+        os.getenv("TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD", "0").lower() in true_values
     )
 
     if force_weights_only_load and force_no_weights_only_load:
@@ -1527,29 +1534,48 @@ def load(
     if "encoding" not in pickle_load_args:
         pickle_load_args["encoding"] = "utf-8"
 
+    # Check if the file is a safetensors file
+    if _is_path(f):
+        fspath = os.fspath(f)
+        if fspath.endswith(".safetensors"):
+            try:
+                import safetensors.torch  # type: ignore[import-not-found]
+
+                # Convert map_location to a device string for safetensors
+                device = "cpu"
+                if map_location is not None:
+                    if isinstance(map_location, (str, bytes)):
+                        device = str(map_location)
+                    elif isinstance(map_location, torch.device):
+                        device = str(map_location)
+                    elif isinstance(map_location, dict):
+                        raise RuntimeError(
+                            "Loading safetensors file with dict map_location is not supported. "
+                            "Use a device string or torch.device instead."
+                        )
+                    elif callable(map_location):
+                        raise RuntimeError(
+                            "Loading safetensors file with callable map_location is not supported. "
+                            "Use a device string or torch.device instead."
+                        )
+
+                return safetensors.torch.load_file(fspath, device=device)
+            except ImportError as e:
+                raise RuntimeError(
+                    "Attempting to load a safetensors file but safetensors is not installed. "
+                    "Please install safetensors with: pip install safetensors"
+                ) from e
+
     with _open_file_like(f, "rb") as opened_file:
         if _is_zipfile(opened_file):
-            # The zipfile reader is going to advance the current file position.
-            # If we want to actually tail call to torch.jit.load, we need to
-            # reset back to the original position.
-            orig_position = opened_file.tell()
             overall_storage = None
             with _open_zipfile_reader(opened_file) as opened_zipfile:
                 if _is_torchscript_zip(opened_zipfile):
-                    warnings.warn(
-                        "'torch.load' received a zip file that looks like a TorchScript archive"
-                        " dispatching to 'torch.jit.load' (call 'torch.jit.load' directly to"
-                        " silence this warning)",
-                        UserWarning,
-                        stacklevel=2,
+                    raise RuntimeError(
+                        "TorchScript archives are no longer supported by torch.load. "
+                        "Use an older PyTorch version to load a legacy archive, or migrate "
+                        "the original model to torch.export and use torch.export.load."
                     )
-                    if weights_only:
-                        raise RuntimeError(
-                            "Cannot use ``weights_only=True`` with TorchScript archives passed to "
-                            "``torch.load``. " + UNSAFE_MESSAGE
-                        )
-                    opened_file.seek(orig_position)
-                    return torch.jit.load(opened_file, map_location=map_location)
                 if mmap:
                     if not _is_path(f):
                         raise ValueError(
@@ -1572,6 +1598,7 @@ def load(
                             map_location,
                             _weights_only_unpickler,
                             overall_storage=overall_storage,
+                            weights_only=True,
                             **pickle_load_args,
                         )
                     except pickle.UnpicklingError as e:
@@ -1581,6 +1608,7 @@ def load(
                     map_location,
                     pickle_module,
                     overall_storage=overall_storage,
+                    weights_only=False,
                     **pickle_load_args,
                 )
         if mmap:
@@ -1590,18 +1618,11 @@ def load(
                 f"`torch.save({f_name}_use_new_zipfile_serialization=True), "
                 "please torch.save your checkpoint with this option in order to use mmap."
             )
-        if weights_only:
-            try:
-                return _legacy_load(
-                    opened_file,
-                    map_location,
-                    _weights_only_unpickler,
-                    **pickle_load_args,
-                )
-            except pickle.UnpicklingError as e:
-                raise pickle.UnpicklingError(_get_wo_message(str(e))) from None
         return _legacy_load(
-            opened_file, map_location, pickle_module, **pickle_load_args
+            opened_file,
+            map_location,
+            _weights_only_unpickler if weights_only else pickle_module,
+            **pickle_load_args,
         )
 
 
@@ -1622,7 +1643,20 @@ _get_layout.cache = {}  # type: ignore[attr-defined]
 copyreg.pickle(torch.layout, lambda obj: (_get_layout, (str(obj),)))
 
 
-def _legacy_load(f, map_location, pickle_module, **pickle_load_args):
+def _legacy_load(
+    f,
+    map_location,
+    pickle_module,
+    **pickle_load_args,
+):
+    if pickle_module is _weights_only_unpickler:
+        raise pickle.UnpicklingError(
+            "Cannot use ``weights_only=True`` with a checkpoint that is not in the zipfile "
+            "format, such as one saved before PyTorch 1.6 or with "
+            "``_use_new_zipfile_serialization=False``. If the file is from a trusted source, "
+            "load it with ``weights_only=False`` and re-save it with ``torch.save``. "
+            + UNSAFE_MESSAGE
+        )
     deserialized_objects: dict[int, Any] = {}
 
     restore_location = _get_restore_location(map_location)
@@ -1705,11 +1739,6 @@ def _legacy_load(f, map_location, pickle_module, **pickle_load_args):
             ) as tar,
             mkdtemp() as tmpdir,
         ):
-            if pickle_module is _weights_only_unpickler:
-                raise RuntimeError(
-                    "Cannot use ``weights_only=True`` with files saved in the "
-                    "legacy .tar format. " + UNSAFE_MESSAGE
-                )
             tar.extract("storages", path=tmpdir)
             with open(os.path.join(tmpdir, "storages"), "rb", 0) as f:
                 num_storages = pickle_module.load(f, **pickle_load_args)
@@ -1806,12 +1835,16 @@ def _legacy_load(f, map_location, pickle_module, **pickle_load_args):
                 deserialized_objects[root_key] = typed_storage
             else:
                 typed_storage = deserialized_objects[root_key]
-                if typed_storage._data_ptr() == 0:
-                    typed_storage = torch.storage.TypedStorage(
-                        device=typed_storage._untyped_storage.device,
-                        dtype=dtype,
-                        _internal=True,
-                    )
+                if typed_storage.dtype != dtype:
+                    untyped_storage = typed_storage._untyped_storage
+                    if untyped_storage.nbytes() == nbytes:
+                        typed_storage = torch.storage.TypedStorage(
+                            wrap_storage=untyped_storage, dtype=dtype, _internal=True
+                        )
+                    else:
+                        typed_storage = torch.storage.TypedStorage(
+                            device=untyped_storage.device, dtype=dtype, _internal=True
+                        )
 
             if view_metadata is not None:
                 view_key, offset, view_size = view_metadata
@@ -1847,7 +1880,7 @@ def _legacy_load(f, map_location, pickle_module, **pickle_load_args):
             if _is_zipfile(f):
                 # .zip is used for torch.jit.save and will throw an un-pickling error here
                 raise RuntimeError(
-                    f"{f.name} is a zip archive (did you mean to use torch.jit.load()?)"
+                    f"{f.name} is a zip archive, not a legacy tensor checkpoint"
                 ) from None
             # if not a tarfile, reset file offset and proceed
             f.seek(0)
@@ -1948,6 +1981,8 @@ def _load(
     pickle_module,
     pickle_file="data.pkl",
     overall_storage=None,
+    *,
+    weights_only=False,
     **pickle_load_args,
 ):
     restore_location = _get_restore_location(map_location)
@@ -2043,9 +2078,10 @@ def _load(
             )
             local_header_offset = current_offset
 
-        # This is only actually needed for storages that have typed_storage._data_ptr() == 0
-        # after being read. Otherwise persistent_load would never "re-call" load_tensor
-        # for a given key.
+        # load_tensor is normally called at most once per key, but a record with no
+        # data can be referenced under dtypes that disagree on its byte length, and
+        # those references each get their own storage. Memoize so the repeat call
+        # does not recompute the offset from a current_offset that has moved on.
         offsets[name] = storage_offset
 
         # Increment current_offset to offset where next zipfile header starts
@@ -2124,9 +2160,6 @@ def _load(
             _internal=True,
         )
 
-        if typed_storage._data_ptr() != 0:
-            loaded_storages[key] = typed_storage
-
         return typed_storage
 
     def persistent_load(saved_id):
@@ -2147,13 +2180,29 @@ def _load(
         else:
             dtype = storage_type.dtype
 
-        if key in loaded_storages:
-            typed_storage = loaded_storages[key]
-        else:
-            nbytes = numel * torch._utils._element_size(dtype)
+        nbytes = numel * torch._utils._element_size(dtype)
+        typed_storage = loaded_storages.get(key)
+
+        if typed_storage is None:
             typed_storage = load_tensor(
                 dtype, nbytes, key, _maybe_decode_ascii(location)
             )
+            loaded_storages[key] = typed_storage
+        elif typed_storage.dtype != dtype:
+            # _save only allows one dtype per record for storages that have data, so
+            # this is a record with none: an empty storage, or one saved from meta.
+            untyped_storage = typed_storage._untyped_storage
+            if untyped_storage.nbytes() == nbytes:
+                typed_storage = torch.storage.TypedStorage(
+                    wrap_storage=untyped_storage, dtype=dtype, _internal=True
+                )
+            else:
+                # The references disagree on how long the record is, so no single
+                # storage can serve both. Give this one its own and keep the cached
+                # storage for whoever asked first.
+                typed_storage = load_tensor(
+                    dtype, nbytes, key, _maybe_decode_ascii(location)
+                )
 
         return typed_storage
 
@@ -2190,7 +2239,7 @@ def _load(
     result = unpickler.load()
     _serialization_tls.map_location = None
 
-    torch._utils._validate_loaded_sparse_tensors()
+    torch._utils._validate_loaded_sparse_tensors(weights_only=weights_only)
     torch._C._log_api_usage_metadata(
         "torch.load.metadata", {"serialization_id": zip_file.serialization_id()}
     )

@@ -1,7 +1,9 @@
+# Owner(s): ["module: pytree"]
+
 """
 Contains utility functions for working with nested python data structures.
 
-A *pytree* is Python nested data structure. It is a tree in the sense that
+A *pytree* is a Python nested data structure. It is a tree in the sense that
 nodes are Python collections (e.g., list, tuple, dict) and the leaves are
 Python values. Furthermore, a pytree should not contain reference cycles.
 
@@ -20,6 +22,7 @@ import functools
 import importlib
 import importlib.metadata
 import json
+import logging
 import sys
 import threading
 import types
@@ -36,14 +39,17 @@ from typing import (
     NoReturn,
     overload,
     Protocol,
+    Self,
     TYPE_CHECKING,
     TypeAlias,
     TypeVar,
-    Union,
 )
-from typing_extensions import deprecated, NamedTuple, Self, TypeIs
+from typing_extensions import deprecated, NamedTuple, TypeIs
 
 from torch.torch_version import TorchVersion as _TorchVersion
+
+
+log = logging.getLogger(__name__)
 
 
 if TYPE_CHECKING:
@@ -53,8 +59,8 @@ if TYPE_CHECKING:
 __all__ = [
     "PyTree",
     "Context",
-    "FlattenFunc",
-    "UnflattenFunc",
+    "FlattenFn",
+    "UnflattenFn",
     "DumpableContext",
     "ToDumpableContextFn",
     "FromDumpableContextFn",
@@ -126,15 +132,20 @@ class EnumEncoder(json.JSONEncoder):
 
 Context = Any
 PyTree = Any
-FlattenFunc = Callable[[PyTree], tuple[list[Any], Context]]
-UnflattenFunc = Callable[[Iterable[Any], Context], PyTree]
+FlattenFn = Callable[[PyTree], tuple[list[Any], Context]]
+UnflattenFn = Callable[[Iterable[Any], Context], PyTree]
 DumpableContext = Any  # Any json dumpable text
 ToDumpableContextFn = Callable[[Context], DumpableContext]
 FromDumpableContextFn = Callable[[DumpableContext], Context]
-ToStrFunc = Callable[["TreeSpec", list[str]], str]
-MaybeFromStrFunc = Callable[[str], tuple[Any, Context, str] | None]
+ToStrFunc = Callable[["TreeSpec", list[str]], str]  # deprecated
+MaybeFromStrFunc = Callable[[str], tuple[Any, Context, str] | None]  # deprecated
 KeyPath = tuple[KeyEntry, ...]
-FlattenWithKeysFunc = Callable[[PyTree], tuple[list[tuple[KeyEntry, Any]], Any]]
+FlattenWithKeysFn = Callable[[PyTree], tuple[list[tuple[KeyEntry, Any]], Any]]
+
+# Keep deprecated alias for backward compatibility
+FlattenFunc = FlattenFn  # deprecated
+UnflattenFunc = UnflattenFn  # deprecated
+FlattenWithKeysFunc = FlattenWithKeysFn  # deprecated
 
 
 # A NodeDef holds two callables:
@@ -148,9 +159,9 @@ FlattenWithKeysFunc = Callable[[PyTree], tuple[list[tuple[KeyEntry, Any]], Any]]
 #   pytree and returns a list of (keypath, value) pairs and a context.
 class NodeDef(NamedTuple):
     type: type[Any]
-    flatten_fn: FlattenFunc
-    unflatten_fn: UnflattenFunc
-    flatten_with_keys_fn: FlattenWithKeysFunc | None
+    flatten_fn: FlattenFn
+    unflatten_fn: UnflattenFn
+    flatten_with_keys_fn: FlattenWithKeysFn | None
 
 
 _NODE_REGISTRY_LOCK = threading.RLock()
@@ -201,13 +212,13 @@ _cxx_pytree_pending_imports: list[Any] = []
 
 def register_pytree_node(
     cls: type[Any],
-    flatten_fn: FlattenFunc,
-    unflatten_fn: UnflattenFunc,
+    flatten_fn: FlattenFn,
+    unflatten_fn: UnflattenFn,
     *,
     serialized_type_name: str | None = None,
     to_dumpable_context: ToDumpableContextFn | None = None,
     from_dumpable_context: FromDumpableContextFn | None = None,
-    flatten_with_keys_fn: FlattenWithKeysFunc | None = None,
+    flatten_with_keys_fn: FlattenWithKeysFn | None = None,
 ) -> None:
     """Register a container-like type as pytree node.
 
@@ -504,10 +515,12 @@ def _register_namedtuple(
     serialized.
 
     Args:
-        cls: the dataclass type to register
-        serialized_type_name: The serialized name for the dataclass. This is
+        cls: the namedtuple class to register. A tuple subclass that is built
+        as ``cls(*fields)`` also works, and its specs save and load. The key
+        path APIs, such as ``tree_flatten_with_path``, also need ``cls._fields``.
+        serialized_type_name: The serialized name for the class. This is
         required if you want to serialize the pytree TreeSpec containing this
-        namedtuple.
+        class.
     """
     _private_register_pytree_node(
         cls,
@@ -527,15 +540,15 @@ def _register_namedtuple(
 )
 def _register_pytree_node(
     cls: type[Any],
-    flatten_fn: FlattenFunc,
-    unflatten_fn: UnflattenFunc,
+    flatten_fn: FlattenFn,
+    unflatten_fn: UnflattenFn,
     to_str_fn: ToStrFunc | None = None,  # deprecated
     maybe_from_str_fn: MaybeFromStrFunc | None = None,  # deprecated
     *,
     serialized_type_name: str | None = None,
     to_dumpable_context: ToDumpableContextFn | None = None,
     from_dumpable_context: FromDumpableContextFn | None = None,
-    flatten_with_keys_fn: FlattenWithKeysFunc | None = None,
+    flatten_with_keys_fn: FlattenWithKeysFn | None = None,
 ) -> None:
     """Register a container-like type as pytree node for the Python pytree only.
 
@@ -583,38 +596,71 @@ def _register_pytree_node(
 def _deregister_pytree_node(
     cls: type[Any],
 ) -> None:
-    """This is an internal function that is used to deregister a pytree node type
-    for the Python pytree only. This should be only used inside PyTorch.
+    """This is an internal function that is used to deregister a pytree node type.
+    This should be only used inside PyTorch.
     """
     with _NODE_REGISTRY_LOCK:
         del SUPPORTED_NODES[cls]
         node_def = SUPPORTED_SERIALIZED_TYPES[cls]
-        del SERIALIZED_TYPE_TO_PYTHON_TYPE[node_def.serialized_type_name]
+        # A type registered without a name has no entry, and a later
+        # registration may have taken the name.
+        if SERIALIZED_TYPE_TO_PYTHON_TYPE.get(node_def.serialized_type_name) is cls:
+            del SERIALIZED_TYPE_TO_PYTHON_TYPE[node_def.serialized_type_name]
         del SUPPORTED_SERIALIZED_TYPES[cls]
         CONSTANT_NODES.discard(cls)
+
+    if not _cxx_pytree_exists:
+        return
+
+    if _cxx_pytree_imported:
+        import optree
+
+        # not everything reaches optree, e.g. register_dataclass and structseq types
+        try:
+            optree.unregister_pytree_node(cls, namespace="torch")
+        except ValueError:
+            pass
+    else:
+        _cxx_pytree_pending_imports[:] = [
+            entry for entry in _cxx_pytree_pending_imports if entry[0][0] is not cls
+        ]
 
 
 def _private_register_pytree_node(
     cls: type[Any],
-    flatten_fn: FlattenFunc,
-    unflatten_fn: UnflattenFunc,
+    flatten_fn: FlattenFn,
+    unflatten_fn: UnflattenFn,
     *,
     serialized_type_name: str | None = None,
     to_dumpable_context: ToDumpableContextFn | None = None,
     from_dumpable_context: FromDumpableContextFn | None = None,
-    flatten_with_keys_fn: FlattenWithKeysFunc | None = None,
+    flatten_with_keys_fn: FlattenWithKeysFn | None = None,
 ) -> None:
     """This is an internal function that is used to register a pytree node type
     for the Python pytree only. End-users should use :func:`register_pytree_node`
     instead.
     """
-    from torch._library.opaque_object import is_opaque_type
+    from torch._library.opaque_object import is_custom_class
 
-    if is_opaque_type(cls):
-        raise ValueError(
-            f"{cls} cannot be registered as a pytree as it has been "
-            "registered as an opaque object. Opaque objects must be pytree leaves."
-        )
+    if isinstance(cls, type) and is_custom_class(cls):
+        # TODO: remove this allowance once downstream callers stop calling
+        # register_constant on Enum subclasses. Enums are now natively
+        # supported as opaque value types and don't need pytree registration.
+        import enum
+
+        if issubclass(cls, enum.Enum):
+            log.warning(
+                "%s is an Enum subclass and is now natively supported by "
+                "torch.compile as an opaque value type. Calling "
+                "register_constant() on Enum subclasses is deprecated and "
+                "will be an error in a future release.",
+                cls,
+            )
+        else:
+            raise ValueError(
+                f"{cls} cannot be registered as a pytree as it has been "
+                "registered as an opaque object. Opaque objects must be pytree leaves."
+            )
 
     with _NODE_REGISTRY_LOCK:
         if cls in SUPPORTED_NODES:
@@ -643,8 +689,19 @@ def _private_register_pytree_node(
             to_dumpable_context,
             from_dumpable_context,
         )
+        # Registering a type again replaces its name, unless a later
+        # registration took that name.
+        old_def = SUPPORTED_SERIALIZED_TYPES.get(cls)
+        if (
+            old_def is not None
+            and SERIALIZED_TYPE_TO_PYTHON_TYPE.get(old_def.serialized_type_name) is cls
+        ):
+            del SERIALIZED_TYPE_TO_PYTHON_TYPE[old_def.serialized_type_name]
         SUPPORTED_SERIALIZED_TYPES[cls] = serialize_node_def
-        SERIALIZED_TYPE_TO_PYTHON_TYPE[serialized_type_name] = cls
+        # Every type registered without a name gets the placeholder, so it
+        # cannot name one of them.
+        if serialized_type_name != NO_SERIALIZED_TYPE_NAME_FOUND:
+            SERIALIZED_TYPE_TO_PYTHON_TYPE[serialized_type_name] = cls
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -840,7 +897,7 @@ def _namedtuple_serialize(context: Context) -> DumpableContext:
     if context not in SUPPORTED_SERIALIZED_TYPES:
         raise NotImplementedError(
             f"Can't serialize TreeSpec of namedtuple class {context} because we "
-            "didn't register a serializated_type_name. Please register using "
+            "didn't register a serialized_type_name. Please register using "
             "`_register_namedtuple`."
         )
 
@@ -850,7 +907,7 @@ def _namedtuple_serialize(context: Context) -> DumpableContext:
     if serialized_type_name == NO_SERIALIZED_TYPE_NAME_FOUND:
         raise NotImplementedError(
             f"Can't serialize TreeSpec of namedtuple class {context} because we "
-            "couldn't find a serializated_type_name. Please register using "
+            "couldn't find a serialized_type_name. Please register using "
             "`_register_namedtuple`."
         )
     return serialized_type_name
@@ -860,11 +917,40 @@ def _namedtuple_deserialize(dumpable_context: DumpableContext) -> Context:
     if dumpable_context not in SERIALIZED_TYPE_TO_PYTHON_TYPE:
         raise NotImplementedError(
             f"Can't deserialize TreeSpec of namedtuple class {dumpable_context} "
-            "because we couldn't find a serializated name."
+            "because we couldn't find a serialized name."
         )
 
     typ = SERIALIZED_TYPE_TO_PYTHON_TYPE[dumpable_context]
-    return typ
+    # Best effort: the name can point to any registered type when the spec was
+    # edited, or when the class under the name changed since it was saved.
+    # A class registered with _register_namedtuple loads too. The
+    # collections.namedtuple factory shares its flatten function but is not a class.
+    node = SUPPORTED_NODES.get(typ)
+    if isinstance(typ, type) and (
+        is_namedtuple_class(typ)
+        or (node is not None and node.flatten_fn is _namedtuple_flatten)
+    ):
+        return typ
+    if (
+        not isinstance(typ, type)
+        or typ in BUILTIN_TYPES
+        or typ.__module__.split(".")[0] == "torch"
+    ):
+        hint = "The spec was edited or is corrupt."
+    else:
+        hint = (
+            "Another class in this process may also be registered under this "
+            "name; if so, give each class its own serialized_type_name. "
+            "Otherwise, regenerate the serialized artifact with the current "
+            "class. To load it as is, register the original namedtuple class "
+            "with `torch.utils._pytree._register_namedtuple(cls, "
+            f"serialized_type_name={dumpable_context!r})`, which replaces {typ} "
+            "under this name in this process."
+        )
+    raise TypeError(
+        f"Can't deserialize TreeSpec of namedtuple class {dumpable_context}: "
+        f"the name points to {typ}, which is not a namedtuple class. {hint}"
+    )
 
 
 def _ordereddict_flatten(d: OrderedDict[Any, T]) -> tuple[list[T], Context]:
@@ -1025,6 +1111,7 @@ _private_register_pytree_node(
 STANDARD_DICT_TYPES: frozenset[type] = frozenset({dict, OrderedDict, defaultdict})
 # pyrefly: ignore [no-matching-overload]
 BUILTIN_TYPES: frozenset[type] = frozenset(
+    # pyrefly: ignore [bad-argument-type]
     {
         tuple,
         list,
@@ -1101,6 +1188,8 @@ def _is_leaf(tree: PyTree, is_leaf: Callable[[PyTree], bool] | None = None) -> b
 #   is_leaf(): whether the root Node is a leaf
 @dataclasses.dataclass(init=False, frozen=True, eq=True, repr=False, slots=True)
 class TreeSpec:
+    """Representing the structure of the pytree."""
+
     type: Any
     _context: Context
     _children: list[Self]
@@ -1184,15 +1273,20 @@ class TreeSpec:
         return self._children
 
     def is_leaf(self) -> bool:
+        """Test whether the treespec represents a leaf."""
         return self.num_nodes == 1 and self.num_leaves == 1
 
     def children(self) -> list[Self]:
+        """Get all the child treespecs."""
         return self._children.copy()
 
     def child(self, index: int) -> Self:
+        """Get the child treespec at the given index."""
         return self._children[index]
 
     def flatten_up_to(self, tree: PyTree) -> list[PyTree]:
+        """Flatten the subtrees in ``tree`` up to the structure of this treespec and return a list of subtrees."""
+
         def helper(treespec: TreeSpec, node: PyTree, subtrees: list[PyTree]) -> None:
             if treespec.is_leaf():
                 subtrees.append(node)
@@ -1276,6 +1370,7 @@ class TreeSpec:
         return subtrees
 
     def unflatten(self, leaves: Iterable[Any]) -> PyTree:
+        """Reconstruct a pytree from the leaves."""
         if not isinstance(leaves, (list, tuple)):
             leaves = list(leaves)
         if len(leaves) != self.num_leaves:
@@ -1333,20 +1428,32 @@ PyTreeSpec: TypeAlias = TreeSpec
     "use `isinstance(treespec, TreeSpec) and treespec.is_leaf()` instead.",
     category=FutureWarning,
 )
-@dataclasses.dataclass(init=True, frozen=True, eq=False, repr=False, slots=True)
+@dataclasses.dataclass(init=False, frozen=True, eq=False, repr=False, slots=True)
 class LeafSpec(TreeSpec):
     type: Any = dataclasses.field(default=None, init=False)
     _context: Context = dataclasses.field(default=None, init=False)
     _children: list[Self] = dataclasses.field(default_factory=list, init=False)
 
-    def __post_init__(self) -> None:
-        # Override `__post_init__` for `num_leaves` derivation.
+    def __init__(self) -> None:
+        # On Python 3.10.0, the dataclass-generated __init__ for frozen+slots
+        # dataclasses doesn't populate init=False fields with simple defaults,
+        # causing copy.deepcopy to fail with AttributeError. Avoid the bug by
+        # providing a custom __init__ (init=False above) instead.
+        object.__setattr__(self, "type", None)
+        object.__setattr__(self, "_context", None)
+        object.__setattr__(self, "_children", [])
         object.__setattr__(self, "num_nodes", 1)
         object.__setattr__(self, "num_leaves", 1)
         object.__setattr__(self, "num_children", 0)
 
     def __repr__(self, indent: int = 0) -> str:
         return "*"
+
+    def __reduce__(self) -> tuple[Callable[[], "LeafSpec"], tuple[()]]:
+        # Reconstruct via the factory rather than the deprecated LeafSpec
+        # constructor, so copy/pickle round-trips don't emit the FutureWarning
+        # and reuse the shared singleton.
+        return (treespec_leaf, ())
 
 
 # All leaves are equivalent, so represent with a single object to save on
@@ -1385,7 +1492,7 @@ def treespec_dict(
 
 def _is_pytreespec_instance(
     obj: Any,
-) -> TypeIs[Union[TreeSpec, "cxx_pytree.PyTreeSpec"]]:
+) -> TypeIs["TreeSpec | cxx_pytree.PyTreeSpec"]:
     if isinstance(obj, TreeSpec):
         return True
     if "torch.utils._cxx_pytree" in sys.modules:
@@ -1407,7 +1514,7 @@ def _is_pytreespec_instance(
 
 
 def _ensure_python_treespec_instance(
-    treespec: Union[TreeSpec, "cxx_pytree.PyTreeSpec"],
+    treespec: "TreeSpec | cxx_pytree.PyTreeSpec",
 ) -> TreeSpec:
     if isinstance(treespec, TreeSpec):
         return treespec
@@ -1995,8 +2102,18 @@ def _json_to_treespec(json_schema: DumpableContext) -> TreeSpec:
         return _LEAF_SPEC
 
     if json_schema["type"] not in SERIALIZED_TYPE_TO_PYTHON_TYPE:
+        serialized_type_name = json_schema["type"]
         raise NotImplementedError(
-            f"Deserializing {json_schema['type']} in pytree is not registered.",
+            f"Deserializing {serialized_type_name} in pytree failed because the "
+            "serialized type is not registered in this process. If this type is "
+            "defined in another package, import that package before loading this "
+            "artifact so its pytree registrations run. If you control the type, "
+            "register it with "
+            "`torch.utils._pytree.register_pytree_node(..., "
+            "serialized_type_name=...)` or "
+            "`torch.export.register_dataclass(..., serialized_type_name=...)` "
+            "before deserializing. The `serialized_type_name` must match "
+            f"{serialized_type_name!r}.",
         )
 
     typ = SERIALIZED_TYPE_TO_PYTHON_TYPE[json_schema["type"]]
@@ -2054,16 +2171,22 @@ def treespec_loads(serialized: str) -> TreeSpec:
     )
 
 
-class _DummyLeaf:
+class _Asterisk(str):
+    __slots__ = ()
+
+    def __new__(cls) -> Self:
+        return super().__new__(cls, "*")
+
     def __repr__(self) -> str:
-        return "*"
+        return "*"  # no quotes
+
+
+_asterisk = _Asterisk()
+del _Asterisk
 
 
 def treespec_pprint(treespec: TreeSpec) -> str:
-    dummy_tree = tree_unflatten(
-        [_DummyLeaf() for _ in range(treespec.num_leaves)],
-        treespec,
-    )
+    dummy_tree = tree_unflatten([_asterisk] * treespec.num_leaves, treespec)
     return repr(dummy_tree)
 
 

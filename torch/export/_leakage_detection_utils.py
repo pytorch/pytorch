@@ -1,9 +1,11 @@
 import gc
 import types
 import typing
-import weakref
+from collections.abc import Iterable
+from typing_extensions import TypeIs
 
 import torch
+from torch.fx.experimental.symbolic_shapes import TrackedFake
 
 
 """
@@ -37,8 +39,8 @@ def _is_globals_or_locals(obj: typing.Any) -> bool:
     return obj is globals() or obj is locals()
 
 
-def _is_tracked_fake(obj: typing.Any) -> bool:
-    return isinstance(obj, torch.fx.experimental.symbolic_shapes.TrackedFake)
+def _is_tracked_fake(obj: typing.Any) -> TypeIs[TrackedFake]:
+    return isinstance(obj, TrackedFake)
 
 
 def _is_gm_meta_like_dict(d: dict, o: typing.Any) -> bool:
@@ -61,8 +63,14 @@ def _dict_is_attr_of_tracked_fake(d: dict) -> bool:
     return False
 
 
-def find_legit_leaks_from_referrers(active_fakes: weakref.WeakSet) -> weakref.WeakSet:
-    legit_leak: weakref.WeakSet = weakref.WeakSet()
+def find_legit_leaks_from_referrers(
+    active_fakes: Iterable[torch.Tensor],
+) -> list[torch.Tensor]:
+    # Tensor == returns an elementwise tensor, not a bool, so set equality is
+    # ambiguous. List duplication is not a concern because the input tracker is
+    # a WeakIdKeyDictionary, which deduplicates by object identity, and the
+    # caller never uses set operations.
+    legit_leak: list[torch.Tensor] = []
 
     # This is so that we don't falsely flag generator to be holding fake tensor
     fake_list = list(active_fakes)
@@ -107,6 +115,6 @@ def find_legit_leaks_from_referrers(active_fakes: weakref.WeakSet) -> weakref.We
             break
 
         if flagged:
-            legit_leak.add(act)
+            legit_leak.append(act)
 
     return legit_leak

@@ -24,9 +24,6 @@ std::pair<const char*, const char*> InternedStrings::string(Symbol sym) {
   // we can bypass the need to acquire a lock
   // to read the map for Builtins because we already
   // know their string value
-#if defined C10_MOBILE
-  return customString(sym);
-#else
   switch (sym) {
 #define DEFINE_CASE(ns, s) \
   case static_cast<unique_t>(ns::s): \
@@ -36,14 +33,9 @@ std::pair<const char*, const char*> InternedStrings::string(Symbol sym) {
     default:
       return customString(sym);
   }
-#endif
 }
 
 Symbol InternedStrings::ns(Symbol sym) {
-#if defined C10_MOBILE
-  std::lock_guard<std::mutex> guard(mutex_);
-  return sym_to_info_.at(sym).ns;
-#else
   switch (sym) {
 #define DEFINE_CASE(ns, s) \
   case static_cast<unique_t>(ns::s): \
@@ -56,7 +48,6 @@ Symbol InternedStrings::ns(Symbol sym) {
       return sym_to_info_.at(sym).ns;
     }
   }
-#endif
 }
 
 Symbol InternedStrings::_symbol(const std::string& s) {
@@ -128,6 +119,5 @@ bool Symbol::is_nvprims() const { return ns() == namespaces::nvprims; }
 bool Symbol::is_onnx() const { return ns() == namespaces::onnx; }
 bool Symbol::is_user() const { return ns() == namespaces::user; }
 bool Symbol::is_caffe2() const { return ns() == namespaces::_caffe2; }
-bool Symbol::is_dimname() const { return ns() == namespaces::dimname; }
 
 } // namespace c10

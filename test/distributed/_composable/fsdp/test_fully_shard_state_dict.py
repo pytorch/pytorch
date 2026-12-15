@@ -3,7 +3,6 @@
 import copy
 import functools
 from contextlib import nullcontext
-from typing import Optional
 
 import torch
 import torch.nn as nn
@@ -17,7 +16,7 @@ from torch.distributed.tensor.parallel import (
 )
 from torch.testing._internal.common_distributed import skip_if_lt_x_gpu
 from torch.testing._internal.common_fsdp import (
-    FSDPTest,
+    FSDPTestContinuous,
     FSDPTestMultiThread,
     get_devtype,
     MLP,
@@ -33,7 +32,7 @@ from torch.testing._internal.distributed._tensor.common_dtensor import (
 device_type = torch.device(get_devtype())
 
 
-class TestFullyShardStateDictMultiProcess(FSDPTest):
+class TestFullyShardStateDictMultiProcess(FSDPTestContinuous):
     @property
     def world_size(self) -> int:
         return min(8, torch.get_device_module(device_type).device_count())
@@ -47,7 +46,7 @@ class TestFullyShardStateDictMultiProcess(FSDPTest):
         )
         if 16 % self.world_size == 0:
             # TODO: remove this evenness check when FSDP2 supports uneven sharding
-            # see: https://github.com/pytorch/pytorch/blob/cbb03e69717943ddf912f9a68b3a6f935bbf21f5/torch/distributed/fsdp/_fully_shard/_fsdp_param.py#L353-L361  # noqa: B950
+            # see: https://github.com/pytorch/pytorch/blob/cbb03e69717943ddf912f9a68b3a6f935bbf21f5/torch/distributed/fsdp/_fully_shard/_fsdp_param.py#L353-L361
             self.run_subtests(
                 {
                     "mlp_dim": [16],
@@ -82,7 +81,7 @@ class TestFullyShardStateDictMultiProcess(FSDPTest):
             MLP(mlp_dim),
         )
 
-        def _shard_placement_fn(param: nn.Parameter) -> Optional[Shard]:
+        def _shard_placement_fn(param: nn.Parameter) -> Shard | None:
             largest_dim = largest_dim_size = -1
             for dim, dim_size in enumerate(param.shape):
                 if dim_size > largest_dim_size:
@@ -132,7 +131,8 @@ class TestFullyShardStateDictMultiProcess(FSDPTest):
 
         # call .state_dict() once and use `sd` directly to reduce cpu overhead
         sd = model.state_dict()
-        assert isinstance(model.weight, DTensor)
+        if not isinstance(model.weight, DTensor):
+            raise AssertionError(f"Expected DTensor, got {type(model.weight)}")
 
         if not mutate_after_state_dict:
             self.assertTrue(
@@ -141,14 +141,14 @@ class TestFullyShardStateDictMultiProcess(FSDPTest):
             )
         else:
             model = model.cpu()
-            model = model.cuda()
+            model = model.to(device_type)
             self.assertTrue(
                 sd["weight"]._local_tensor.untyped_storage().data_ptr()
                 != model.weight._local_tensor.untyped_storage().data_ptr()
             )
 
         torch.manual_seed(42 + self.rank)
-        inp = torch.rand(mlp_dim, mlp_dim, device="cuda")
+        inp = torch.rand(mlp_dim, mlp_dim, device=device_type.type)
         for _ in range(5):
             optim.zero_grad()
             loss = model(inp).sum()
@@ -334,7 +334,7 @@ class TestFullyShardStateDictMultiProcess(FSDPTest):
             self.assertIsInstance(
                 param,
                 DTensor,
-                f"Expects parameters to be sharded as DTensors but got {param_name} "
+                lambda msg: f"{msg}\nExpects parameters to be sharded as DTensors but got {param_name} "
                 f"as {type(param)}: {param}",
             )
         old_fill_value = 1
@@ -398,6 +398,41 @@ class TestFullyShardStateDictMultiThread(FSDPTestMultiThread):
     @property
     def world_size(self):
         return 2
+
+    @skip_if_lt_x_gpu(2, allow_cpu=True)
+    def test_set_keep_unsharded_storage(self):
+        """Tests storage retention and recursion across state-dict resharding."""
+        device = torch.device(device_type.type, 0)
+        model = nn.Sequential(nn.Linear(8, 8, device=device))
+        fully_shard(model[0], reshard_after_forward=False)
+        fully_shard(model, reshard_after_forward=False)
+
+        # Enable storage retention recursively and verify the child parameters
+        model.set_keep_unsharded_storage(keep=True, recurse=True)
+        param_group = model[0]._get_fsdp_state()._fsdp_param_group
+        self.assertIsNotNone(param_group)
+        self.assertTrue(
+            all(param.keep_unsharded_storage for param in param_group.fsdp_params)
+        )
+
+        def get_data_ptrs() -> list[int]:
+            return [
+                param.unsharded_param.data_ptr() for param in param_group.fsdp_params
+            ]
+
+        with torch.inference_mode():
+            model(torch.randn(2, 8, device=device))
+        data_ptrs = get_data_ptrs()
+
+        # State dict reshards without releasing the unsharded storage
+        model.state_dict()
+        self.assertTrue(param_group.is_sharded)
+        self.assertEqual(get_data_ptrs(), data_ptrs)
+
+        # Forward triggers an unshard that should reuse the retained storage
+        with torch.inference_mode():
+            model(torch.randn(2, 8, device=device))
+        self.assertEqual(get_data_ptrs(), data_ptrs)
 
     @skip_if_lt_x_gpu(1)
     def test_rank0_offload_full_state_dict(self):

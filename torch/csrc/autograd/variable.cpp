@@ -1,25 +1,26 @@
 #include <torch/csrc/autograd/variable.h>
 
-#include <torch/csrc/autograd/InferenceMode.h>
 #include <torch/csrc/autograd/autograd.h>
 #include <torch/csrc/autograd/edge.h>
-#include <torch/csrc/autograd/engine.h>
 #include <torch/csrc/autograd/function.h>
 #include <torch/csrc/autograd/functions/accumulate_grad.h>
 #include <torch/csrc/autograd/functions/tensor.h>
-#include <torch/csrc/autograd/functions/utils.h>
 #include <torch/csrc/autograd/generated/Functions.h>
 #include <torch/csrc/autograd/generated/ViewFuncs.h>
 #include <torch/csrc/autograd/utils/error_messages.h>
 
 #include <ATen/ATen.h>
+#include <ATen/FakeTensor.h>
 #include <ATen/FuncTorchTLS.h>
+#include <ATen/FunctionalTensorWrapper.h>
 #include <ATen/MemoryOverlap.h>
+#include <c10/core/impl/FakeTensorModeTLS.h>
+#include <c10/core/impl/LocalDispatchKeySet.h>
 #include <c10/util/Exception.h>
+#include <c10/util/ScopeExit.h>
 
 #include <memory>
 #include <mutex>
-#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
@@ -52,6 +53,7 @@ DifferentiableViewMeta::DifferentiableViewMeta(
       creation_meta_(creation_meta) {
   is_view_ = true;
   if (backward_info_.has_value()) {
+    view_chain_override_ = at::getDeterministicAlgorithmsOverride();
     self_impl->set_version_counter(
         impl::version_counter(backward_info_.value().base_));
     attr_version_ = self_impl->version_counter().current_version();
@@ -81,7 +83,7 @@ ViewInfo ViewInfo::chain(
   // [View + Inplace update on view tensor] for more details how we use this
   // function in backward.
   if (view_func) {
-    // both current_view and it's parent have a view_func
+    // both current_view and its parent have a view_func
     if (view_fn_) {
       view_func = std::make_unique<ChainedViewFunc>(
           view_fn_->clone_and_set(), std::move(view_func));
@@ -93,7 +95,7 @@ ViewInfo ViewInfo::chain(
         return prev_rev_fn(temp);
       };
     } else {
-      // current_view has a view_func and but it's parent doesn't have one
+      // current_view has a view_func but its parent doesn't have one
       if (base.unsafeGetTensorImpl()->support_as_strided()) {
         auto match_base_view_func = create_view_func_matching(base);
         view_func = std::make_unique<ChainedViewFunc>(
@@ -118,14 +120,13 @@ ViewInfo ViewInfo::chain(
             "Attempted to chain views when the parent view has no view_func() and "
             "does not support as_strided(). This is not supported.";
         view_func = std::make_unique<ErroringViewFunc>(error_msg);
-        rev_view_func = [=](const at::Tensor& root_view) {
+        rev_view_func = [=](const at::Tensor& root_view) -> at::Tensor {
           TORCH_CHECK(false, error_msg);
-          return root_view;
         };
       }
     }
   } else if (view_fn_) {
-    // if current_view doesn't have a view_func but it's parent has one
+    // if current_view doesn't have a view_func but its parent has one
     auto match_tensor_view_func = create_view_func_matching(tensor);
     view_func = std::make_unique<ChainedViewFunc>(
         view_fn_->clone_and_set(), std::move(match_tensor_view_func));
@@ -180,8 +181,8 @@ AutogradMeta* materialize_autograd_meta(const at::TensorBase& self) {
 
 static void update_tensor_hooks_on_new_gradfn(
     const at::TensorBase& self,
-    const std::shared_ptr<torch::autograd::Node>& old_fn,
-    const std::shared_ptr<torch::autograd::Node>& new_fn) {
+    const c10::intrusive_ptr<torch::autograd::Node>& old_fn,
+    const c10::intrusive_ptr<torch::autograd::Node>& new_fn) {
   // This function is called whenever the grad_fn of the tensor is
   // changed. We assume here that new_fn does not yet have hooks of
   // its own.
@@ -198,10 +199,9 @@ static void update_tensor_hooks_on_new_gradfn(
   TORCH_INTERNAL_ASSERT(meta);
   TORCH_INTERNAL_ASSERT(new_fn);
   meta->cpp_hooks_list_ = nullptr;
-  const c10::impl::PyInterpreter* interp =
-      self.unsafeGetTensorImpl()->pyobj_slot()->pyobj_interpreter();
-  if (interp) {
-    (*interp)->reset_backward_hooks(self.unsafeGetTensorImpl());
+  if (self.unsafeGetTensorImpl()->pyobj_slot()->load_pyobj()) {
+    (*c10::impl::getGlobalPyInterpreter())
+        ->reset_backward_hooks(self.unsafeGetTensorImpl());
   }
   if (self.retains_grad()) {
     TORCH_INTERNAL_ASSERT(old_fn);
@@ -211,7 +211,9 @@ static void update_tensor_hooks_on_new_gradfn(
   }
 }
 
-void rebase_history(const Variable& self, Edge gradient_edge) {
+c10::intrusive_ptr<Node> rebase_history(
+    const Variable& self,
+    Edge gradient_edge) {
   TORCH_INTERNAL_ASSERT(gradient_edge.function != nullptr);
   const auto& meta = impl::get_autograd_meta(self);
   auto old_fn = meta != nullptr ? meta->grad_fn_ : nullptr;
@@ -229,7 +231,7 @@ void rebase_history(const Variable& self, Edge gradient_edge) {
         "Functions which modify views in-place must return a single Variable");
     const auto& view_info = diff_view_meta->get_backward_view();
     diff_view_meta->output_nr_ = gradient_edge.input_nr;
-    auto copy_slices = std::make_shared<CopySlices>(
+    auto copy_slices = c10::make_intrusive<CopySlices>(
         view_info.base_,
         at::TensorGeometry(self),
         view_info.has_view_fn() ? view_info.view_fn().clone_and_set() : nullptr,
@@ -239,18 +241,22 @@ void rebase_history(const Variable& self, Edge gradient_edge) {
       torch::autograd::impl::update_tensor_hooks_on_new_gradfn(
           view_info.base_, view_info.base_.grad_fn(), copy_slices);
     }
-    set_gradient_edge(view_info.base_, {std::move(copy_slices), 0});
+    set_gradient_edge(view_info.base_, {copy_slices, 0});
     self.grad_fn(); // trigger an update to the view's grad_fn
-    return;
+    return copy_slices;
   }
 
+  auto fn = gradient_edge.function;
   set_gradient_edge(self, std::move(gradient_edge));
   // Pass both self and its grad_fn to avoid calling into grad_fn reentrantly
   torch::autograd::impl::update_tensor_hooks_on_new_gradfn(
       self, old_fn, self.grad_fn());
+  return fn;
 }
 
-void create_cpp_hook(const at::TensorBase& self, bool is_retains_grad_hook) {
+void create_cpp_hook(
+    const at::TensorBase& self,
+    bool /*is_retains_grad_hook*/) {
   const auto& fn = self.grad_fn();
   std::shared_ptr<hooks_list>& list =
       materialize_autograd_meta(self)->cpp_hooks_list_;
@@ -269,12 +275,12 @@ void create_cpp_hook(const at::TensorBase& self, bool is_retains_grad_hook) {
 
 void set_grad_accumulator(
     const Variable& self,
-    std::weak_ptr<Node> grad_accumulator) {
+    c10::weak_intrusive_ptr<Node> grad_accumulator) {
   materialize_autograd_meta(self)->grad_accumulator_ =
       std::move(grad_accumulator);
 }
 
-std::shared_ptr<Node> try_get_grad_accumulator(const at::TensorBase& self) {
+c10::intrusive_ptr<Node> try_get_grad_accumulator(const at::TensorBase& self) {
   if (get_autograd_meta(self)) {
     return get_autograd_meta(self)->grad_accumulator_.lock();
   } else {
@@ -282,35 +288,45 @@ std::shared_ptr<Node> try_get_grad_accumulator(const at::TensorBase& self) {
   }
 }
 
-std::shared_ptr<Node> try_get_grad_accumulator(const Variable& self) {
+c10::intrusive_ptr<Node> try_get_grad_accumulator(const Variable& self) {
   return try_get_grad_accumulator(get_tensor_base(self));
 }
 
-std::shared_ptr<Node> grad_accumulator(const Variable& self) {
+c10::intrusive_ptr<Node> grad_accumulator(const Variable& self) {
   auto autograd_meta = get_autograd_meta(self);
   if (!autograd_meta) {
     return nullptr;
   }
-  if (autograd_meta->grad_fn_) {
-    throw std::logic_error(
-        "grad_accumulator() should be only called on leaf Variables");
-  }
+  TORCH_CHECK(
+      !autograd_meta->grad_fn_,
+      "grad_accumulator() should be only called on leaf Variables");
   if (!autograd_meta->requires_grad_) {
     return nullptr;
   }
 
-  std::lock_guard<std::mutex> lock(autograd_meta->mutex_);
+  c10::intrusive_ptr<Node> result;
+  {
+    std::lock_guard<std::mutex> lock(autograd_meta->mutex_);
 
-  auto result = autograd_meta->grad_accumulator_.lock();
-  if (result)
-    return result;
+    result = autograd_meta->grad_accumulator_.lock();
+    if (result)
+      return result;
 
-  c10::raw::intrusive_ptr::incref(self.unsafeGetTensorImpl());
-  auto intrusive_from_this =
-      c10::intrusive_ptr<at::TensorImpl>::reclaim(self.unsafeGetTensorImpl());
-  result = std::make_shared<AccumulateGrad>(
-      Variable(std::move(intrusive_from_this)));
-  autograd_meta->grad_accumulator_ = result;
+    c10::raw::intrusive_ptr::incref(self.unsafeGetTensorImpl());
+    auto intrusive_from_this =
+        c10::intrusive_ptr<at::TensorImpl>::reclaim(self.unsafeGetTensorImpl());
+    result = c10::make_intrusive<AccumulateGrad>(
+        Variable(std::move(intrusive_from_this)));
+    autograd_meta->grad_accumulator_ = c10::weak_intrusive_ptr<Node>(result);
+  }
+  // Fire only when the node is actually created. The result is cached as a
+  // weak ref on the leaf, so an AccumulateGrad already alive from a prior use
+  // of this parameter is returned above without firing again. Well-behaved
+  // code frees the old autograd graph (and thus the acc grad node) between
+  // iterations, so the hook fires consistently on each parameter's first use.
+  // Fired outside the lock: the hook takes the GIL, and elsewhere the GIL is
+  // acquired before this mutex, so firing under it could deadlock.
+  fire_node_creation_hooks(result);
   return result;
 }
 
@@ -439,10 +455,51 @@ using at::Tensor;
 VariableHooks variableHooks;
 at::impl::VariableHooksRegisterer registerVariableHooks(&variableHooks);
 
+// See [Note: multi-output view replay]. Functionalization rebuilds one output
+// of a multi-output view as a plain select or slice, which autograd would
+// otherwise let the user mutate in place.
+static void mark_multi_output_view(const at::Tensor& self) {
+  auto* meta = impl::get_view_autograd_meta(self);
+  // Only DEFAULT is ours to overwrite: a view created under no-grad or
+  // inference mode already holds a more specific reason to reject a mutation.
+  if (meta != nullptr && meta->has_bw_view() &&
+      meta->get_creation_meta() == CreationMeta::DEFAULT) {
+    meta->set_creation_meta(CreationMeta::MULTI_OUTPUT_NODE);
+  }
+}
+
+struct MultiOutputViewMarkerRegisterer {
+  MultiOutputViewMarkerRegisterer() {
+    at::functionalization::impl::setMultiOutputViewMarker(
+        &mark_multi_output_view);
+  }
+};
+MultiOutputViewMarkerRegisterer registerMultiOutputViewMarker;
+
+namespace {
+
+c10::intrusive_ptr<at::TensorImpl> shallow_copy_for_data(
+    const at::TensorBase& self,
+    const c10::VariableVersion& version_counter,
+    bool allow_tensor_metadata_change) {
+  if (self.is_fake() &&
+      !c10::impl::tls_is_dispatch_key_excluded(c10::DispatchKey::Fake) &&
+      !c10::impl::FakeTensorModeTLS::in_kernel_invocation()) {
+    return at::impl::fake_tensor_data(
+               at::Tensor(self), version_counter, allow_tensor_metadata_change)
+        .getIntrusivePtr();
+  }
+  return self.unsafeGetTensorImpl()->shallow_copy_and_detach(
+      version_counter, allow_tensor_metadata_change);
+}
+
+} // namespace
+
 at::TensorBase VariableHooks::variable_data(const at::TensorBase& self) const {
   TORCH_CHECK(
       self.defined(), "cannot call variable_data() on undefined tensor");
-  auto self_impl_copy = self.unsafeGetTensorImpl()->shallow_copy_and_detach(
+  auto self_impl_copy = shallow_copy_for_data(
+      self,
       /*version_counter=*/0,
       /*allow_tensor_metadata_change=*/false);
   self_impl_copy->set_autograd_meta(nullptr);
@@ -451,7 +508,8 @@ at::TensorBase VariableHooks::variable_data(const at::TensorBase& self) const {
 
 at::TensorBase VariableHooks::tensor_data(const at::TensorBase& self) const {
   TORCH_CHECK(self.defined(), "cannot call tensor_data() on undefined tensor");
-  auto self_impl_copy = self.unsafeGetTensorImpl()->shallow_copy_and_detach(
+  auto self_impl_copy = shallow_copy_for_data(
+      self,
       /*version_counter=*/self.unsafeGetTensorImpl()->version_counter(),
       /*allow_tensor_metadata_change=*/
       self.unsafeGetTensorImpl()->allow_tensor_metadata_change());
@@ -519,6 +577,9 @@ void VariableHooks::set_data(
   // hatch for changing a tensor's metadata regardless of its
   // `allow_tensor_metadata_change_` value, and the users are responsible for
   // ensuring this is the behavior they want.
+  // Releasing the old mode can run Python. Keep it alive until storage, keys,
+  // and any subclass metadata have all been replaced.
+  auto old_fake_mode = self.unsafeGetTensorImpl()->fake_tensor_mode();
   self.unsafeGetTensorImpl()->shallow_copy_from(new_data.getIntrusivePtr());
 }
 
@@ -646,10 +707,10 @@ const std::string& VariableHooks::name(const at::TensorBase& self) const {
 }
 
 namespace {
-std::shared_ptr<torch::autograd::Node> singleton_shared_ptr;
+c10::intrusive_ptr<torch::autograd::Node> singleton_intrusive_ptr;
 }
 
-const std::shared_ptr<torch::autograd::Node>& VariableHooks::grad_fn(
+const c10::intrusive_ptr<torch::autograd::Node>& VariableHooks::grad_fn(
     const at::TensorBase& self) const {
   auto diff_view_meta = torch::autograd::impl::get_view_autograd_meta(self);
   if (diff_view_meta && diff_view_meta->has_bw_view()) {
@@ -694,6 +755,19 @@ const std::shared_ptr<torch::autograd::Node>& VariableHooks::grad_fn(
       // TODO: Potentially the following logic can be replaced by special logic
       // in VariableType_x.cpp
       //       that would provide a way to recreate the grad_fn chain.
+      //
+      // The rebuilt node represents the original view chain on the mutated
+      // base. Neither the policy at this read nor a prior rebuild belongs to
+      // it. See Note [Scoped deterministic algorithms].
+      const auto& base_grad_fn = view_info.base_.grad_fn();
+      const auto previous_override = at::getDeterministicAlgorithmsOverride();
+      at::setDeterministicAlgorithmsOverride(at::stricterDeterministicOverride(
+          diff_view_meta->view_chain_override(),
+          base_grad_fn ? base_grad_fn->deterministic_algorithms_override()
+                       : std::nullopt));
+      auto restore_override = c10::make_scope_exit([&previous_override]() {
+        at::setDeterministicAlgorithmsOverride(previous_override);
+      });
       if (view_info.has_view_fn()) {
         auto& view_fn = view_info.view_fn();
         Tensor diff_view;
@@ -704,8 +778,8 @@ const std::shared_ptr<torch::autograd::Node>& VariableHooks::grad_fn(
         }
         diff_view_meta->grad_fn_ = diff_view.grad_fn();
       } else {
-        auto fn =
-            std::make_shared<torch::autograd::generated::AsStridedBackward0>();
+        auto fn = c10::make_intrusive<
+            torch::autograd::generated::AsStridedBackward0>();
         fn->self_geometry = at::TensorGeometry(view_info.base_);
         fn->size = self.sym_sizes().vec();
         fn->stride = self.sym_strides().vec();
@@ -719,6 +793,7 @@ const std::shared_ptr<torch::autograd::Node>& VariableHooks::grad_fn(
             self.unsafeGetTensorImpl()->is_python_dispatch(),
             self.is_nested(),
             self.grad_dtype());
+        torch::autograd::fire_node_creation_hooks(fn);
         diff_view_meta->grad_fn_ = std::move(fn);
       }
       diff_view_meta->set_attr_version(current_version);
@@ -732,7 +807,7 @@ const std::shared_ptr<torch::autograd::Node>& VariableHooks::grad_fn(
   if (torch::autograd::impl::get_autograd_meta(self)) {
     return torch::autograd::impl::get_autograd_meta(self)->grad_fn_;
   } else {
-    return singleton_shared_ptr;
+    return singleton_intrusive_ptr;
   }
 }
 
@@ -788,7 +863,7 @@ void handle_view_on_rebase(
             "Output ",
             diff_view_meta->output_nr_,
             " of ",
-            grad_fn->name(),
+            grad_fn->forward_op_name(),
             " is a view of a view which was created in");
       } else {
         prefix = "A view was created in";
@@ -815,7 +890,7 @@ void handle_view_on_rebase(
           "Output ",
           diff_view_meta->output_nr_,
           " of ",
-          grad_fn->name(),
+          grad_fn->forward_op_name(),
           " is a view and ",
           modified_obj,
           " modified inplace.");

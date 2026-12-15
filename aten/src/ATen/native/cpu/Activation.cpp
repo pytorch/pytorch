@@ -234,7 +234,7 @@ void elu_backward_kernel(TensorIteratorBase& it, const Scalar& alpha, const Scal
           auto [b0, b1] = convert_to_float<scalar_t>(b);
           auto cmp0 = (b0 > zero_vec);
           auto cmp1 = (b1 > zero_vec);
-          auto get_res_masked = [&](Vectorized<float>& cmp, Vectorized<float>& a, Vectorized<float>& b) {
+          auto get_res_masked = [&](const VecBool<float>& cmp, Vectorized<float>& a, Vectorized<float>& b) {
             if (is_result) {
               return !cmp.zero_mask() ? a * poscoef_vec :
                 Vectorized<float>::blendv(a * negiptcoef_vec * (b + negcoef_vec), a * poscoef_vec, cmp);
@@ -290,20 +290,12 @@ void GeluKernelImpl(TensorIteratorBase& it, GeluType approximate) {
   auto grain_size = at::internal::GRAIN_SIZE;
   // Numbers based on benchmarking.
   // Benchmark: benchmarks/operator_benchmarks/pt/gelu_test.py
-#ifdef C10_MOBILE
-  // Benchmarked on S8 US phone.
-  // Internal benchmarking that converts operator benchmark into
-  // a torchscript module and run that on mobile.
-  // Same benchmark as server side.
-  constexpr int64_t GELU_MIN_ELEMENTS_FOR_MULTI_THREADING{6144};
-#else
   // Benchmarked on i9 8 core 16 thread machine.
   // 1 thread: cd benchmark/operator_benchmarks;
   //           python -m pt.gelu_test --tag_filter long --omp_num_threads 1
   // 2 threads: cd benchmark/operator_benchmarks;
   //           python -m pt.gelu_test --tag_filter long --omp_num_threads 1
   constexpr int64_t GELU_MIN_ELEMENTS_FOR_MULTI_THREADING{16384};
-#endif
   if (it.numel() > GELU_MIN_ELEMENTS_FOR_MULTI_THREADING) {
     grain_size = it.numel() / at::get_num_threads();
   }
@@ -533,7 +525,7 @@ void hardsigmoid_kernel(TensorIteratorBase& iter) {
     cpu_kernel_vec(
         iter,
         [&](scalar_t self_val) -> scalar_t {
-          return std::min(std::max(float(self_val) + three, zero), six) / six;
+          return std::clamp(float(self_val) + three, zero, six) / six;
         },
         [&](vec::Vectorized<scalar_t> self_val) -> vec::Vectorized<scalar_t> {
           auto [self_val0, self_val1] = convert_to_float<scalar_t>(self_val);
@@ -560,7 +552,7 @@ void hardsigmoid_kernel(TensorIteratorBase& iter) {
     cpu_kernel_vec(
         iter,
         [&](scalar_t self_val) {
-          return std::min(std::max(self_val + three, zero), six) / six;
+          return std::clamp(self_val + three, zero, six) / six;
         },
         [&](Vec self_val) {
           return vec::minimum(
@@ -642,7 +634,7 @@ void hardshrink_kernel(TensorIteratorBase& iter, const Scalar& lambd) {
 void softshrink_kernel(TensorIteratorBase& iter, const Scalar& lambd) {
   if (at::isReducedFloatingType(iter.dtype())) {
     AT_DISPATCH_REDUCED_FLOATING_TYPES(iter.common_dtype(), "softshrink_cpu", [&]() {
-    auto lambd_val = lambd.to<float>();
+    auto lambd_val = static_cast<float>(lambd.to<scalar_t>());
     auto lambdVec = Vectorized<float>(lambd_val);
     cpu_kernel_vec(
       iter,
@@ -743,7 +735,7 @@ void hardswish_kernel(TensorIterator& iter) {
     cpu_kernel_vec(
       iter,
       [&](scalar_t x) -> scalar_t {
-        return float(x) * std::min(std::max(float(x) + three, zero), six) / six;
+        return float(x) * std::clamp(float(x) + three, zero, six) / six;
       },
       [&](vec::Vectorized<scalar_t> x_vec) {
         auto [x_vec0, x_vec1] = convert_to_float<scalar_t>(x_vec);
@@ -770,7 +762,7 @@ void hardswish_kernel(TensorIterator& iter) {
     cpu_kernel_vec(
       iter,
       [&](scalar_t x) {
-        return x * std::min(std::max(x + three, zero), six) / six;
+        return x * std::clamp(x + three, zero, six) / six;
       },
       [&](Vec x_vec) {
         return x_vec * vec::minimum(

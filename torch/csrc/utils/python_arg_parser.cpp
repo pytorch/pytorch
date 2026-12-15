@@ -17,7 +17,6 @@
 #include <c10/util/irange.h>
 
 #include <sstream>
-#include <stdexcept>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -51,8 +50,6 @@ static std::unordered_map<std::string, ParameterType> type_map = {
     {"c10::string_view", ParameterType::STRING},
     {"std::string_view", ParameterType::STRING},
     {"::std::string_view", ParameterType::STRING},
-    {"Dimname", ParameterType::DIMNAME},
-    {"DimnameList", ParameterType::DIMNAME_LIST},
     {"ScalarList", ParameterType::SCALAR_LIST},
     {"DispatchKeySet", ParameterType::DISPATCH_KEY_SET},
 };
@@ -80,49 +77,8 @@ static const std::unordered_map<std::string, std::vector<std::string>>
         {"other", {"x2"}},
 };
 
-// TODO: remove this. This is a temporary list of functions that allow Python
-// numbers to bind to Tensors. Some binary ops have separate Tensor and Scalar
-// overloads and binding to the Tensor overload with a number of a different
-// type will trigger a type error.
-//
-// If you modify this, you will need to adjust the blocklist in
-// tools/pyi/gen_pyi.py (and add hardcoded signatures for these
-// functions.)
 bool should_allow_numbers_as_tensors(const std::string& name) {
-  static std::unordered_set<std::string> allowed = {
-      "add",
-      "add_",
-      "add_out",
-      "div",
-      "div_",
-      "div_out",
-      "divide",
-      "divide_",
-      "divide_out", // alias of div
-      "mul",
-      "mul_",
-      "mul_out",
-      "multiply",
-      "multiply_",
-      "multiply_out", // alias of mul
-      "sub",
-      "sub_",
-      "sub_out",
-      "subtract",
-      "subtract_",
-      "subtract_out", // alias of sub
-      "true_divide",
-      "true_divide_",
-      "true_divide_out",
-      "to",
-      "_to_copy",
-      "copy_",
-      "copy",
-      "floor_divide",
-      "floor_divide_",
-      "floor_divide_out",
-      "_conj"}; // _conj needed because mul.Tensor backward calls it
-  return allowed.find(name) != allowed.end();
+  return at::should_allow_numbers_as_tensors(name);
 }
 
 // NOLINTNEXTLINE(cppcoreguidelines-pro-type-member-init)
@@ -302,8 +258,22 @@ static py::object maybe_get_registered_torch_dispatch_rule(
 static bool is_dtensor(PyObject* obj) {
 #ifdef USE_DISTRIBUTED
   const py::handle dtensor = get_dtensor_class();
-  return (PyObject*)Py_TYPE(obj) == dtensor.ptr() ||
-      py::isinstance(py::handle(obj), dtensor);
+  if ((PyObject*)Py_TYPE(obj) == dtensor.ptr()) {
+    return true;
+  }
+  if (!py::isinstance(py::handle(obj), dtensor)) {
+    return false;
+  }
+  // DTensor subclass: only use the C++ fast path if it does not override
+  // __torch_dispatch__. Subclasses with a custom override should fall
+  // through to the normal Python dispatch path.
+  // Compare via __func__ because @classmethod descriptors create new bound
+  // method objects on each attr access, making direct identity checks fail.
+  static py::object base_td =
+      dtensor.attr("__torch_dispatch__").attr("__func__");
+  py::object sub_td =
+      py::type::handle_of(obj).attr("__torch_dispatch__").attr("__func__");
+  return sub_td.is(base_td);
 #else
   return false;
 #endif
@@ -366,9 +336,7 @@ static py::object dispatch_on_subclass(
             args,
             kwargs,
             NULL));
-        if (ret.ptr() == nullptr) {
-          throw python_error();
-        }
+        TORCH_CHECK_PYTHON(ret.ptr() != nullptr);
         if (ret.ptr() != Py_NotImplemented) {
           break;
         }
@@ -408,9 +376,7 @@ static py::object dispatch_on_subclass(
           kwargs,
           NULL));
     }
-    if (ret.ptr() == nullptr) {
-      throw python_error();
-    }
+    TORCH_CHECK_PYTHON(ret.ptr() != nullptr);
     if (ret.ptr() != Py_NotImplemented) {
       // Return the reference to the result. This also covers the case where
       // ret is NULL and __torch_function__/__torch_dispatch raised an
@@ -471,10 +437,8 @@ static std::tuple<py::object, py::object> dispatch_on_mode(
           args,
           kwargs,
           NULL));
-      if (ret.ptr() == nullptr) {
-        throw python_error();
-      }
-      return std::make_tuple(ret, mode_obj);
+      TORCH_CHECK_PYTHON(ret.ptr() != nullptr);
+      return std::make_tuple(std::move(ret), std::move(mode_obj));
     }
   }
 
@@ -499,10 +463,8 @@ static std::tuple<py::object, py::object> dispatch_on_mode(
         args,
         kwargs));
   }
-  if (ret.ptr() == nullptr) {
-    throw python_error();
-  }
-  return std::make_tuple(ret, mode_obj);
+  TORCH_CHECK_PYTHON(ret.ptr() != nullptr);
+  return std::make_tuple(std::move(ret), std::move(mode_obj));
 }
 
 // See Note: [Overloaded args] for what they hold
@@ -603,7 +565,7 @@ auto handle_torch_function_no_python_arg_parser(
   // (5) FakeTensorMode.__torch_dispatch__ (infra modes next highest)
   // (6) FakeTensor.__torch_fake_dispatch__ (infra subclasses next highest)
 
-  // Why does do FunctionalTensor and FakeTensor even need to be special-cased
+  // Why do FunctionalTensor and FakeTensor even need to be special-cased
   // in the ordering?
   // In theory we could remove their __torch_dispatch__, but both of these
   // subclasses override sizes/strides metadata calls with __torch_dispatch__,
@@ -675,8 +637,9 @@ auto handle_torch_function_no_python_arg_parser(
          << '\n';
     }
     ss << "\nFor more information, try re-running with TORCH_LOGS=not_implemented";
-    const std::string& tmp = ss.str();
+    const std::string& tmp = std::move(ss).str();
     PyErr_SetString(PyExc_TypeError, tmp.c_str());
+    // @allow-raw-throw: raises the TypeError set immediately above
     throw python_error();
   }
   return ret.release().ptr();
@@ -755,9 +718,12 @@ auto handle_torch_function_indexing(
   }
   py::object func =
       PyObject_FastGetAttrString(THPVariableClass, (char*)func_name);
-  py::object args = (val == nullptr)
-      ? py::make_tuple(py::handle(self), py::handle(index))
-      : py::make_tuple(py::handle(self), py::handle(index), py::handle(val));
+  py::tuple args;
+  if (val == nullptr) {
+    args = py::make_tuple(py::handle(self), py::handle(index));
+  } else {
+    args = py::make_tuple(py::handle(self), py::handle(index), py::handle(val));
+  }
   return handle_torch_function_no_python_arg_parser(
       overridable_args,
       args.ptr(),
@@ -878,7 +844,7 @@ bool is_tensor_and_append_overloaded(
 static bool is_scalar_list(
     PyObject* obj,
     std::vector<PyObject*>* overloaded_args = nullptr) {
-  auto tuple = six::isTuple(obj);
+  auto tuple = PyTuple_Check(obj);
   if (!(tuple || PyList_Check(obj))) {
     return false;
   }
@@ -909,7 +875,7 @@ bool is_tensor_list_and_append_overloaded(
     std::vector<PyObject*>* overloaded_args,
     size_t argnum,
     bool throw_error) {
-  auto tuple = six::isTuple(obj);
+  auto tuple = PyTuple_Check(obj);
   if (!(tuple || PyList_Check(obj))) {
     return false;
   }
@@ -950,7 +916,7 @@ static bool is_float_or_symfloat(PyObject* obj) {
 static bool is_float_or_complex_list(
     PyObject* obj,
     std::vector<PyObject*>* overloaded_args = nullptr) {
-  auto tuple = six::isTuple(obj);
+  auto tuple = PyTuple_Check(obj);
   if (!(tuple || PyList_Check(obj))) {
     return false;
   }
@@ -1023,7 +989,7 @@ static bool is_int_or_symint(PyObject* obj) {
 static bool is_int_or_symint_list(
     PyObject* obj,
     int broadcast_size,
-    int64_t* failed_idx = nullptr,
+    py::object* failed_item = nullptr,
     std::vector<PyObject*>* overloaded_args = nullptr) {
   const bool is_tuple = PyTuple_Check(obj);
   if (is_tuple || PyList_Check(obj)) {
@@ -1058,8 +1024,8 @@ static bool is_int_or_symint_list(
         bool r =
             (jit::tracer::isTracing() && THPVariable_Check(item_ptr) &&
              THPVariable_Unpack(item_ptr).sizes().empty());
-        if (!r && failed_idx != nullptr) {
-          *failed_idx = 0;
+        if (!r && failed_item != nullptr) {
+          *failed_item = py::reinterpret_borrow<py::object>(item_ptr);
         }
         if (!r && !has_torch_func) {
           return false;
@@ -1080,8 +1046,8 @@ auto FunctionParameter::check(
     PyObject* obj,
     std::vector<PyObject*>& overloaded_args,
     int argnum,
-    int64_t* failed_idx) -> bool {
-  if (_check(obj, overloaded_args, argnum, failed_idx)) {
+    py::object* failed_item) -> bool {
+  if (_check(obj, overloaded_args, argnum, failed_item)) {
     return true;
   }
   // NB: This will not detect torch function inside elements of a list.  So
@@ -1101,7 +1067,7 @@ auto FunctionParameter::_check(
     PyObject* obj,
     std::vector<PyObject*>& overloaded_args,
     int argnum,
-    int64_t* failed_idx) -> bool {
+    py::object* failed_item) -> bool {
   switch (type_) {
     case ParameterType::TENSOR: {
       if (is_tensor_and_append_overloaded(obj, &overloaded_args)) {
@@ -1154,16 +1120,6 @@ auto FunctionParameter::_check(
       }
       return false;
     }
-    case ParameterType::DIMNAME:
-      return THPUtils_checkDimname(obj);
-    case ParameterType::DIMNAME_LIST: {
-      if (THPUtils_checkDimnameList(obj)) {
-        return true;
-      }
-      // if a size is specified (e.g. DimnameList[1]) we also allow passing a
-      // single Dimname
-      return size == 1 && THPUtils_checkDimname(obj);
-    }
     case ParameterType::TENSOR_LIST: {
       return is_tensor_list_and_append_overloaded(
           obj, &overloaded_args, argnum, true /* throw_error */);
@@ -1173,7 +1129,8 @@ auto FunctionParameter::_check(
     case ParameterType::GENERATOR:
       return THPGenerator_Check(obj);
     case ParameterType::BOOL:
-      return PyBool_Check(obj);
+      // This will induce a guard
+      return PyBool_Check(obj) || torch::is_symbool(py::handle(obj));
     case ParameterType::STORAGE:
       return isStorage(obj);
     case ParameterType::PYOBJECT:
@@ -1203,7 +1160,7 @@ auto FunctionParameter::_check(
     // Allow SymInt where int is expected; we'll guard in this case
     case ParameterType::INT_LIST:
     case ParameterType::SYM_INT_LIST:
-      return is_int_or_symint_list(obj, size, failed_idx, &overloaded_args);
+      return is_int_or_symint_list(obj, size, failed_item, &overloaded_args);
     case ParameterType::DISPATCH_KEY_SET:
       return py::isinstance<c10::DispatchKeySet>(py::handle(obj));
     default:
@@ -1253,10 +1210,6 @@ std::string FunctionParameter::type_name() const {
       return "torch.device";
     case ParameterType::STRING:
       return "str";
-    case ParameterType::DIMNAME:
-      return "name";
-    case ParameterType::DIMNAME_LIST:
-      return "tuple of names";
     case ParameterType::SCALAR_LIST:
       return "tuple of Scalars";
     case ParameterType::SYM_INT_LIST:
@@ -1451,10 +1404,6 @@ void FunctionParameter::set_default_str(const std::string& str) {
     // throw std::runtime_error("ParameterType::PYOBJECT");
   } else if (type_ == ParameterType::MEMORY_FORMAT) { // NOLINT
     // throw std::runtime_error("ParameterType::MEMORY_FORMAT");
-  } else if (type_ == ParameterType::DIMNAME) { // NOLINT
-    // throw std::runtime_error("ParameterType::DIMNAME");
-  } else if (type_ == ParameterType::DIMNAME_LIST) { // NOLINT
-    // throw std::runtime_error("ParameterType::DIMNAME_LIST");
   } else if (type_ == ParameterType::SCALAR_LIST) { // NOLINT
     // throw std::runtime_error("ParameterType::SCALAR_LIST");
   } else if (type_ == ParameterType::STORAGE) { // NOLINT
@@ -1476,7 +1425,7 @@ FunctionSignature::FunctionSignature(const std::string& fmt, int index)
   }
   name = fmt.substr(0, open_paren);
 
-  bool allow_numbers_as_tensors = should_allow_numbers_as_tensors(name);
+  bool allow_numbers_as_tensors = at::should_allow_numbers_as_tensors(name);
 
   auto last_offset = open_paren + 1;
   bool keyword_only = false;
@@ -1510,7 +1459,6 @@ FunctionSignature::FunctionSignature(const std::string& fmt, int index)
 
   if (fmt.substr(last_offset) == "|deprecated") {
     hidden = true;
-    // TODO: raise warning when parsing deprecated signatures
     deprecated = true;
   } else if (fmt.substr(last_offset) == "|hidden") {
     hidden = true;
@@ -1550,7 +1498,7 @@ std::string FunctionSignature::toString() const {
     i++;
   }
   ss << ')';
-  return ss.str();
+  return std::move(ss).str();
 }
 
 [[noreturn]] static void extra_args(
@@ -1604,16 +1552,15 @@ std::string FunctionSignature::toString() const {
           signature.name,
           num_missing,
           num_missing == 1 ? "s" : "",
-          ss.str()));
+          std::move(ss).str()));
 }
 
 static Py_ssize_t find_param(FunctionSignature& signature, PyObject* name) {
   Py_ssize_t i = 0;
   for (auto& param : signature.params) {
     int cmp = PyObject_RichCompareBool(name, param.python_name, Py_EQ);
-    if (cmp < 0) {
-      throw python_error();
-    } else if (cmp) {
+    TORCH_CHECK_PYTHON(cmp >= 0);
+    if (cmp) {
       return i;
     }
     i++;
@@ -1678,14 +1625,13 @@ bool FunctionSignature::parse(
   if (max_pos_args == 1 &&
       (params[0].type_ == ParameterType::INT_LIST ||
        params[0].type_ == ParameterType::SYM_INT_LIST)) {
-    int64_t failed_idx = -1;
     allow_varargs_intlist = is_int_or_symint_list(
-        args, params[0].size, &failed_idx, &overloaded_args);
+        args, params[0].size, /*failed_item=*/nullptr, &overloaded_args);
   }
 
   if (static_cast<size_t>(nargs) > max_pos_args && !allow_varargs_intlist) {
     if (raise_exception) {
-      // foo() takes takes 2 positional arguments but 3 were given
+      // foo() takes 2 positional arguments but 3 were given
       extra_args(*this, nargs);
     }
     return false;
@@ -1720,9 +1666,9 @@ bool FunctionSignature::parse(
       is_kwd = true;
     }
 
-    int64_t failed_idx = -1;
+    py::object failed_item;
     bool varargs_eligible = allow_varargs_intlist && arg_pos == 0 && !is_kwd;
-    if ((!obj && param.optional) || (obj == Py_None && param.allow_none)) {
+    if ((!obj && param.optional) || (Py_IsNone(obj) && param.allow_none)) {
       dst[i++] = nullptr;
     } else if (!obj) {
       if (raise_exception) {
@@ -1730,7 +1676,7 @@ bool FunctionSignature::parse(
         missing_args(*this, i);
       }
       return false;
-    } else if (param.check(obj, overloaded_args, i, &failed_idx)) {
+    } else if (param.check(obj, overloaded_args, i, &failed_item)) {
       dst[i++] = obj;
       // XXX: the Variable check is necessary because sizes become tensors when
       // tracer is enabled. This behavior easily leads to ambiguities, and we
@@ -1738,7 +1684,7 @@ bool FunctionSignature::parse(
     } else if (
         varargs_eligible &&
         (is_int_or_symint_list(
-            args, param.size, &failed_idx, &overloaded_args))) {
+            args, param.size, &failed_item, &overloaded_args))) {
       // take all positional arguments as this parameter
       // e.g. permute(1, 2, 3) -> permute((1, 2, 3))
       dst[i++] = args;
@@ -1756,36 +1702,30 @@ bool FunctionSignature::parse(
                 param.type_name(),
                 Py_TYPE(obj)->tp_name));
       } else {
-        // foo(): argument 'other' (position 2) must be str, not int
-        if (failed_idx != -1) {
-          if (!(PyTuple_Check(obj) || PyList_Check(obj))) {
-            TORCH_INTERNAL_ASSERT(varargs_eligible);
-            obj = args;
-          }
-          TORCH_INTERNAL_ASSERT(failed_idx < PySequence_Size(obj));
+        // foo(): argument 'other' (position 2) must be ...
+        // is_int_or_symint_list only type-checks index 0, so "at pos 0" is
+        // accurate whenever failed_item is set.
+        if (failed_item) {
           TORCH_CHECK_TYPE(
               false,
               fmt::format(
-                  "{}(): argument '{}' (position {}) must be {}, but found element of type {} at pos {}",
+                  "{}(): argument '{}' (position {}) must be {}, but found element of type {} at pos 0",
                   name,
                   param.name,
                   arg_pos + 1,
                   param.type_name(),
-                  Py_TYPE(py::reinterpret_steal<py::object>(
-                              PySequence_GetItem(obj, failed_idx))
-                              .ptr())
-                      ->tp_name,
-                  failed_idx));
+                  Py_TYPE(failed_item.ptr())->tp_name));
+        } else {
+          TORCH_CHECK_TYPE(
+              false,
+              fmt::format(
+                  "{}(): argument '{}' (position {}) must be {}, not {}",
+                  name,
+                  param.name,
+                  arg_pos + 1,
+                  param.type_name(),
+                  Py_TYPE(obj)->tp_name));
         }
-        TORCH_CHECK_TYPE(
-            false,
-            fmt::format(
-                "{}(): argument '{}' (position {}) must be {}, not {}",
-                name,
-                param.name,
-                arg_pos + 1,
-                param.type_name(),
-                Py_TYPE(obj)->tp_name));
       }
     } else {
       return false;
@@ -1859,13 +1799,18 @@ PythonArgs PythonArgParser::raw_parse(
     PyObject* args,
     PyObject* kwargs,
     PyObject* parsed_args[]) { // NOLINT
+  const bool skip_torch_function = torch::consume_should_skip_torch_function();
   if (signatures_.size() == 1) {
     auto& signature = signatures_[0];
     std::vector<PyObject*> overloaded_args;
     signature.parse(self, args, kwargs, parsed_args, overloaded_args, true);
     check_deprecated(signature);
     return PythonArgs(
-        traceable, signature, parsed_args, std::move(overloaded_args));
+        traceable,
+        skip_torch_function,
+        signature,
+        parsed_args,
+        std::move(overloaded_args));
   }
 
   for (auto& signature : signatures_) {
@@ -1874,7 +1819,11 @@ PythonArgs PythonArgParser::raw_parse(
             self, args, kwargs, parsed_args, overloaded_args, false)) {
       check_deprecated(signature);
       return PythonArgs(
-          traceable, signature, parsed_args, std::move(overloaded_args));
+          traceable,
+          skip_torch_function,
+          signature,
+          parsed_args,
+          std::move(overloaded_args));
     }
   }
 
@@ -1904,9 +1853,27 @@ void PythonArgParser::print_error(
     signature.parse(self, args, kwargs, parsed_args, overloaded_args, true);
   }
 
+  // Say why each plausible overload did not match with its own parse() error;
+  // format_invalid_args can only guess it from the signature strings (#87514).
+  std::vector<std::string> mismatch_reasons;
+  for (auto& signature : signatures_) {
+    if (signature.hidden) {
+      continue;
+    }
+    std::string& reason = mismatch_reasons.emplace_back();
+    if (num_args >= signature.min_args && num_args <= signature.max_args) {
+      try {
+        std::vector<PyObject*> overloaded_args;
+        signature.parse(self, args, kwargs, parsed_args, overloaded_args, true);
+      } catch (const c10::Error& e) {
+        reason = e.what_without_backtrace();
+      }
+    }
+  }
+
   auto options = get_signatures();
-  auto msg =
-      torch::format_invalid_args(args, kwargs, function_name + "()", options);
+  auto msg = torch::format_invalid_args(
+      args, kwargs, function_name + "()", options, mismatch_reasons);
   TORCH_CHECK_TYPE(false, msg);
 }
 
@@ -1929,7 +1896,7 @@ at::Tensor PythonArgs::tensor_slow(int i) {
     return THPVariable_Unpack(obj);
   }
 
-  bool save_symint = false;
+  c10::SymNode symbolic_node;
   at::Scalar scalar;
   if (PyBool_Check(obj)) {
     scalar = at::Scalar(THPUtils_unpackBool(obj));
@@ -1944,16 +1911,16 @@ at::Tensor PythonArgs::tensor_slow(int i) {
     // conversion to Tensor does not.  Instead, do it out of band.
   } else if (
       torch::is_symint(py::handle(obj)) || torch::is_dynint(py::handle(obj))) {
-    save_symint = true;
+    symbolic_node = py::handle(obj).cast<c10::SymInt>().toSymNode();
     // This scalar value doesn't matter, it shouldn't ever actually
     // get read out.  Make it a big and weird looking number to help
     // people figure out if there's aproblem.
     scalar = at::Scalar(7777777);
   } else if (torch::is_symfloat(py::handle(obj))) {
-    save_symint = true;
+    symbolic_node = py::handle(obj).cast<c10::SymFloat>().toSymNodeImpl();
     scalar = at::Scalar(std::numeric_limits<double>::quiet_NaN());
   } else if (torch::is_symbool(py::handle(obj))) {
-    save_symint = true;
+    symbolic_node = py::handle(obj).cast<c10::SymBool>().toSymNodeImpl();
     scalar = at::Scalar(true);
   } else {
     // NB: Are you here because you passed None to a Variable method,
@@ -1968,17 +1935,17 @@ at::Tensor PythonArgs::tensor_slow(int i) {
             i,
             Py_TYPE(obj)->tp_name));
   }
-  at::AutoDispatchBelowADInplaceOrView guard; // TODO: remove
   at::tracer::impl::NoTracerDispatchMode tracer_guard;
 
   at::Tensor tensor = scalar_to_tensor(scalar);
   tensor.unsafeGetTensorImpl()->set_wrapped_number(true);
 
-  if (save_symint) {
+  if (symbolic_node) {
+    tensor.unsafeGetTensorImpl()->set_symbolic_wrapped_number(
+        std::move(symbolic_node));
     auto py_tensor = py::cast(tensor);
-    if (PyObject_SetAttrString(py_tensor.ptr(), "_wrapped_number", obj) < 0) {
-      throw python_error();
-    }
+    TORCH_CHECK_PYTHON(
+        PyObject_SetAttrString(py_tensor.ptr(), "_wrapped_number", obj) >= 0);
   }
 
   return tensor;
@@ -2004,15 +1971,12 @@ at::Scalar PythonArgs::scalar_slow(PyObject* arg) {
   if (THPUtils_checkLong(arg)) {
     int overflow = -1;
     long long value = PyLong_AsLongLongAndOverflow(arg, &overflow);
-    if (value == -1 && PyErr_Occurred()) {
-      throw python_error();
-    }
+    TORCH_CHECK_PYTHON(value != -1 || !PyErr_Occurred());
     if (overflow != 0) {
       // try unsigned
       unsigned long long value = PyLong_AsUnsignedLongLong(arg);
-      if (value == static_cast<unsigned long long>(-1) && PyErr_Occurred()) {
-        throw python_error();
-      }
+      TORCH_CHECK_PYTHON(
+          value != static_cast<unsigned long long>(-1) || !PyErr_Occurred());
       return at::Scalar(static_cast<uint64_t>(value));
     } else {
       return at::Scalar(static_cast<int64_t>(value));

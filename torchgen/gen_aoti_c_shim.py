@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import difflib
 import os
+import re
 import textwrap
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
@@ -84,13 +85,12 @@ def convert_arg_type_and_name(
     typ: Type,
     name: str,
     is_write: bool = False,
+    resolve_dispatch_flags: bool = True,
 ) -> tuple[list[str], list[str], list[str], list[str]]:
+    materialize = resolve_dispatch_flags and not is_write
     if isinstance(typ, BaseType):
         if typ.name in base_type_to_c_type:
-            if typ.name == BaseTy.Tensor and is_write:
-                # For output tensors, our normal call to resolve_tensor_dispatch_flags
-                # results in an rvalue tensor, which can't be passed to at::Tensor&.
-                # Override this case specifically.
+            if typ.name == BaseTy.Tensor and not materialize:
                 callsite_expr = [f"*tensor_handle_to_tensor_pointer({name})"]
             else:
                 callsite_expr = [
@@ -115,11 +115,10 @@ def convert_arg_type_and_name(
                 ],
             )
         else:
-            # TODO: BaseTy.Dimname, etc.
             raise NotImplementedError(f"TODO: add support for arg type {repr(typ)}")
     elif isinstance(typ, OptionalType):
         c_types, names, aten_types, callsite_exprs = convert_arg_type_and_name(
-            typ.elem, name
+            typ.elem, name, resolve_dispatch_flags=materialize
         )
         j = 0  # index for names
         new_aten_types = []
@@ -142,7 +141,7 @@ def convert_arg_type_and_name(
                     f"pointer_to_optional_device({names[j]}, {names[j + 1]})"
                 )
                 j += 2
-            elif aten_type == "at::Tensor":
+            elif aten_type == "at::Tensor" and materialize:
                 new_aten_types.append(f"::std::optional<{aten_type}>")
                 new_callsite_exprs.append(f"resolve_tensor_dispatch_flags({names[j]})")
                 j += 1
@@ -161,7 +160,9 @@ def convert_arg_type_and_name(
         )
     elif isinstance(typ, ListType):
         # Need to explicitly pass the list as pointer + length
-        c_types, names, aten_types, _ = convert_arg_type_and_name(typ.elem, name)
+        c_types, names, aten_types, _ = convert_arg_type_and_name(
+            typ.elem, name, resolve_dispatch_flags=materialize
+        )
         if len(c_types) != 1:
             raise AssertionError(f"ListType with unsupported element type {repr(typ)}")
 
@@ -179,14 +180,19 @@ def convert_arg_type_and_name(
             if typ.size is None:
                 raise AssertionError("bool ListType must have a size")
             callsite_exprs.append(f"pointer_to_list<{typ.size}>({name})")
-        elif atype == "at::Tensor" and not is_write:
+        elif atype == "at::Tensor" and materialize:
             callsite_exprs.append(
                 f"resolve_tensor_list_dispatch_flags({name}, {name}_len_)"
             )
         elif atype == "::std::optional<at::Tensor>":
             # convert from std::vector<::std::optional<at::Tensor>> to c10::List<::std::optional<at::Tensor>>
+            to_vector = (
+                f"resolve_tensor_list_dispatch_flags({name}, {name}_len_)"
+                if materialize
+                else f"pointer_to_list<{atype}>({name}, {name}_len_)"
+            )
             callsite_exprs.append(
-                f"c10::List<{atype}>(c10::ArrayRef<{atype}>(resolve_tensor_list_dispatch_flags({name}, {name}_len_)))"
+                f"c10::List<{atype}>(c10::ArrayRef<{atype}>({to_vector}))"
             )
         else:
             callsite_exprs.append(f"pointer_to_list<{atype}>({name}, {name}_len_)")
@@ -207,17 +213,28 @@ def zip_type_and_name(types: list[str], names: list[str]) -> list[str]:
 
 # Generate argument declarations and callsite expressions
 def gen_arguments(
-    flat_arguments: Sequence[Argument], skipped_args: set[str]
+    flat_arguments: Sequence[Argument],
+    skipped_args: set[str],
+    resolve_dispatch_flags: bool = True,
 ) -> tuple[list[str], list[str]]:
     types: list[str] = []
     new_names: list[str] = []
     callsite_exprs: list[str] = []
     for arg in flat_arguments:
         if arg.name in skipped_args:
-            callsite_exprs.append("std::nullopt")
+            # Pass the arg's schema default when available (e.g. "false" for
+            # a bool arg with default=False), so non-optional args with defaults
+            # can be versioned too. Fall back to std::nullopt for optional args
+            # with no default (matches historical behavior).
+            if arg.default is not None:
+                from torchgen.api.cpp import default_expr
+
+                callsite_exprs.append(default_expr(arg.default, arg.type, symint=False))
+            else:
+                callsite_exprs.append("std::nullopt")
             continue
         new_types, names, _, new_callsite_exprs = convert_arg_type_and_name(
-            arg.type, arg.name, arg.is_write
+            arg.type, arg.name, arg.is_write, resolve_dispatch_flags
         )
         types.extend(new_types)
         new_names.extend(names)
@@ -284,25 +301,63 @@ def gen_returns(schema: FunctionSchema) -> tuple[list[str], list[str]]:
 
 
 # gen.py generates header first and then src, so caching the result here to avoid duplicate work
-declaration_definition_cache: dict[tuple[str, str, str], tuple[str, str]] = {}
+declaration_definition_cache: dict[tuple[str, str, str, bool], tuple[str, str]] = {}
+
+
+_TORCH_VERSION_PATTERN = re.compile(r"^TORCH_VERSION_\d+_\d+_\d+$")
+
+
+def _get_earliest_torch_version_for_op_variant(
+    op_metadata: dict[str, str | dict[str, list[str] | str]],
+    op_version: int,
+) -> str | None:
+    """
+    Return the TORCH_VERSION_X_Y_Z macro string at which the given op variant became
+    available, or None if the variant is ungated.
+
+    op_metadata contains the entry for an op in a dictionary like aten_shimified_ops
+    in torchgen/aoti/fallback_ops.py
+
+    op_version is the integer extracted from a "vN" key in `op_metadata`. The base op
+    has op_version == 1 and reads from a top-level "since" key; later variants read
+    "since" from their own dict-form entry {"new_args": [...], "since": "..."}.
+    """
+    if op_version == 1:
+        since = op_metadata.get("since")
+    else:
+        variant = op_metadata.get(f"v{op_version}")
+        since = variant.get("since") if isinstance(variant, dict) else None
+    if since is None:
+        return None
+    if not isinstance(since, str) or not _TORCH_VERSION_PATTERN.match(since):
+        raise AssertionError(
+            f"`since` value {since!r} is not of the form TORCH_VERSION_X_Y_Z"
+        )
+    return since
 
 
 def gen_declaration_and_definition(
     schema: FunctionSchema,
     device: str,
     backend_call: str,
-    version_info: dict[str, list[str]],
+    op_metadata: dict[str, str | dict[str, list[str] | str]],
+    resolve_dispatch_flags: bool = True,
 ) -> tuple[str, str]:
     base_name = schema.name.unambiguous_name()
 
     global declaration_definition_cache
-    if (base_name, device, backend_call) in declaration_definition_cache:
-        return declaration_definition_cache[(base_name, device, backend_call)]
+    cache_key = (base_name, device, backend_call, resolve_dispatch_flags)
+    if cache_key in declaration_definition_cache:
+        return declaration_definition_cache[cache_key]
 
-    # Check the validity of version_info. The format should look like
-    # {"v2" : ["new_arg1"], "v3": ["new_arg2, new_arg3"]}.
-    indexed_version_info: dict[int, list[str]] = {1: []}
-    for ver_str, new_args in sorted(version_info.items()):
+    # Check the validity of op_metadata. Each "vN" entry is a dict
+    # {"new_args": [...], "since": "TORCH_VERSION_X_Y_Z"} where "since" is optional;
+    # op_metadata may also carry a top-level "since" key that would version-gate v1.
+    indexed_op_metadata: dict[int, list[str]] = {1: []}
+    for ver_str, payload in sorted(op_metadata.items()):
+        # since will get processed later per op
+        if ver_str == "since":
+            continue
         if not ver_str.startswith("v"):
             raise AssertionError(
                 f"Version number for {base_name} is {ver_str}, not starting with 'v'"
@@ -313,15 +368,26 @@ def gen_declaration_and_definition(
             raise AssertionError(
                 f"Version number for {base_name} is {ver_str}, not a valid integer after 'v'"
             ) from e
-        if ver_id in indexed_version_info:
+        if ver_id in indexed_op_metadata:
             raise AssertionError(f"{ver_str} for {base_name} has already been defined")
-        indexed_version_info[ver_id] = new_args
+        if not isinstance(payload, dict):
+            raise AssertionError(
+                f"Variant {ver_str} for {base_name} must be a dict of the form "
+                "{'new_args': [...], 'since': 'TORCH_VERSION_X_Y_Z'}"
+            )
+        new_args = payload.get("new_args", [])
+        if not isinstance(new_args, list):
+            raise AssertionError(
+                f"Variant {ver_str} for {base_name} has non-list 'new_args' field when a "
+                "list of arg names differing from prev versions is expected."
+            )
+        indexed_op_metadata[ver_id] = new_args
 
     declarations: list[str] = []
     definitions: list[str] = []
     skipped_args: set[str] = set()
 
-    for ver_id, new_args in sorted(indexed_version_info.items(), reverse=True):
+    for ver_id, new_args in sorted(indexed_op_metadata.items(), reverse=True):
         # Iterate in the reverse order, so the latest version of an op will get generated first
         # with all the arguments included, while a set of to-be-trimmed args is carried down
         # to generate earlier version of the op.
@@ -330,12 +396,14 @@ def gen_declaration_and_definition(
             # out_variant has out arguments in the front, and it's ok to ignore return values
             # because C shim functions only return AOTITorchError
             args, callsite_exprs = gen_arguments(
-                [*schema.arguments.out, *schema.arguments.flat_non_out], skipped_args
+                [*schema.arguments.out, *schema.arguments.flat_non_out],
+                skipped_args,
+                resolve_dispatch_flags,
             )
             ret_assignments: list[str] = []
         else:
             args, callsite_exprs = gen_arguments(
-                schema.arguments.flat_all, skipped_args
+                schema.arguments.flat_all, skipped_args, resolve_dispatch_flags
             )
             # ignore return values for inplace ops
             ret_declarations, ret_assignments = (
@@ -367,20 +435,25 @@ def gen_declaration_and_definition(
         """)
         )
         skipped_args.update(new_args)
-        declarations.append(f"AOTI_TORCH_EXPORT {declaration};")
+        decl = f"AOTI_TORCH_EXPORT {declaration};"
+        since = _get_earliest_torch_version_for_op_variant(op_metadata, ver_id)
+        if since is not None:
+            decl = (
+                f"#if TORCH_FEATURE_VERSION >= {since}\n"
+                f"{decl}\n"
+                f"#endif // TORCH_FEATURE_VERSION >= {since}"
+            )
+        declarations.append(decl)
         definitions.append(definition)
 
-    declaration_definition_cache[(base_name, device, backend_call)] = (
+    declaration_definition_cache[cache_key] = (
         "\n".join(declarations),
         "\n".join(definitions),
     )
-    return declaration_definition_cache[(base_name, device, backend_call)]
+    return declaration_definition_cache[cache_key]
 
 
-def gen_static_dispatch_backend_call_signature(
-    sig: CppSignature | DispatcherSignature,
-    f: NativeFunction,
-) -> CppSignature:
+def gen_static_dispatch_backend_call_signature(f: NativeFunction) -> CppSignature:
     sig = DispatcherSignature.from_schema(f.func)
     cpp_sigs = CppSignatureGroup.from_native_function(
         f, method=False, fallback_binding=False
@@ -399,7 +472,7 @@ def gen_static_dispatch_backend_call(
     backend_index: BackendIndex | None = None,
 ) -> str:
     sig = DispatcherSignature.from_schema(f.func)
-    cpp_sig = gen_static_dispatch_backend_call_signature(sig, f)
+    cpp_sig = gen_static_dispatch_backend_call_signature(f)
 
     if backend_index is None:
         # Check if this is a symint function and if the function only has method variants
@@ -415,6 +488,11 @@ def gen_static_dispatch_backend_call(
                 base_name = cpp_sig.name()
                 base_name = base_name.removesuffix("_symint")  # Remove "_symint" suffix
                 return f"at::symint::{base_name}<c10::SymInt>"
+
+        # For ops not having a function variant, such as Tensor.index_fill_
+        if Variant.function not in f.variants:
+            # Dispatcher order is safe here because NativeFunction requires out variants to be function-only.
+            return f"at::_ops::{f.func.name.unambiguous_name()}::call"
 
         return f"at::{cpp_sig.name()}"
     else:
@@ -491,7 +569,7 @@ def get_fallback_op_name(func: NativeFunction) -> str:
 
 def gen_c_shim(
     func: NativeFunction,
-    version_info: dict[str, list[str]],
+    version_info: dict[str, str | dict[str, list[str] | str]],
     func_group_mapping: dict[OperatorName, NativeFunctionsGroup],
     dispatch_key: DispatchKey | None,
     backend_indices: dict[DispatchKey, BackendIndex],
@@ -510,16 +588,24 @@ def gen_c_shim(
         func,
         backend_index,
     )
+    # ATen shims and CompositeImplicitAutograd kernels already handle conj/neg.
+    # Views need the original tensors to preserve aliasing and checks on math bits.
+    # Other direct kernel calls need materialized inputs.
+    resolve_dispatch_flags = (
+        backend_index is not None
+        and backend_index.dispatch_key != DispatchKey.CompositeImplicitAutograd
+        and not func.is_view_op
+    )
 
     try:
         if header:
             declaration, _ = gen_declaration_and_definition(
-                schema, device, backend_call, version_info
+                schema, device, backend_call, version_info, resolve_dispatch_flags
             )
             return declaration
         else:
             _, definition = gen_declaration_and_definition(
-                schema, device, backend_call, version_info
+                schema, device, backend_call, version_info, resolve_dispatch_flags
             )
             return definition
 
@@ -529,7 +615,7 @@ def gen_c_shim(
 
 @dataclass(frozen=True)
 class ShimGenerator:
-    inductor_fallback_ops: dict[str, dict[str, list[str]]]
+    inductor_fallback_ops: dict[str, dict[str, str | dict[str, list[str] | str]]]
     func_group_mapping: dict[OperatorName, NativeFunctionsGroup]
     dispatch_key: DispatchKey | None
     backend_indices: dict[DispatchKey, BackendIndex]
@@ -556,7 +642,7 @@ class ShimGenerator:
 
 def gen_aoti_c_shim(
     native_functions: Sequence[NativeFunction],
-    inductor_fallback_ops: dict[str, dict[str, list[str]]],
+    inductor_fallback_ops: dict[str, dict[str, str | dict[str, list[str] | str]]],
     func_group_mapping: dict[OperatorName, NativeFunctionsGroup],
     dispatch_key: DispatchKey | None,
     backend_indices: dict[DispatchKey, BackendIndex],

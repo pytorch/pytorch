@@ -6,6 +6,8 @@
 // applies to other files under torch/csrc/inductor/aoti_runtime/.
 #include <torch/csrc/inductor/aoti_runtime/model_base.h>
 
+struct AOTInductorArrayRefTensor;
+
 namespace torch::aot_inductor {
 
 class AOTInductorModel : public AOTInductorModelBase<AOTInductorModel> {
@@ -15,6 +17,13 @@ class AOTInductorModel : public AOTInductorModelBase<AOTInductorModel> {
       std::shared_ptr<std::vector<ConstantHandle>> constants_array,
       const std::string& device_str,
       std::optional<std::string> cubin_dir);
+
+#ifdef USE_CUDA
+  // Captured graphs launch kernels from kernels_, so they go first.
+  ~AOTInductorModel() {
+    cudagraph_manager_.reset();
+  }
+#endif // USE_CUDA
 
   std::unordered_map<std::string, AtenTensorHandle> const_run_impl(
       DeviceStreamType stream,
@@ -40,6 +49,12 @@ class AOTInductorModel : public AOTInductorModelBase<AOTInductorModel> {
   template <typename Inputs, typename Outputs>
   Outputs run_impl_minimal_arrayref_interface(
       const Inputs& inputs,
+      DeviceStreamType stream,
+      AOTIProxyExecutorHandle proxy_executor);
+
+  void run_impl_minimal_arrayref_interface_v2_raw(
+      const AOTInductorArrayRefTensor* c_inputs,
+      AOTInductorArrayRefTensor* c_outputs,
       DeviceStreamType stream,
       AOTIProxyExecutorHandle proxy_executor);
 

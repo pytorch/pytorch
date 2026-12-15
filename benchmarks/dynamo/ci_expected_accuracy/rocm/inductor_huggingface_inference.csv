@@ -30,7 +30,7 @@ DistilBertForMaskedLM,pass,0
 
 
 
-DistillGPT2,pass,2
+DistillGPT2,pass,3
 
 
 
@@ -122,8 +122,12 @@ google/gemma-3-4b-it,pass_due_to_skip,0
 
 
 
-openai/whisper-tiny,pass,6
+openai/whisper-tiny,pass,0
 
 
 
 Qwen/Qwen3-0.6B,pass,5
+
+
+
+Qwen/Qwen3.5-0.8B,pass,0

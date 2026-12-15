@@ -2,11 +2,11 @@
 #include <ATen/native/TensorFactories.h>
 
 #include <ATen/CPUGeneratorImpl.h>
+#include <ATen/Context.h>
 #include <ATen/Dispatch.h>
 #include <ATen/EmptyTensor.h>
 #include <ATen/ExpandUtils.h>
 #include <ATen/MapAllocator.h>
-#include <ATen/NamedTensorUtils.h>
 #include <ATen/Parallel.h>
 #include <ATen/SparseCsrTensorUtils.h>
 #include <ATen/TensorOperators.h>
@@ -188,7 +188,7 @@ Tensor _dim_arange(const Tensor& like, int64_t dim) {
 // ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~ complex / polar ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 static void complex_check_floating(const Tensor& a, const Tensor& b) {
-  TORCH_CHECK(
+  TORCH_CHECK_NOT_IMPLEMENTED(
       (a.scalar_type() == kFloat || a.scalar_type() == kDouble ||
        a.scalar_type() == kHalf) &&
           (b.scalar_type() == kFloat || b.scalar_type() == kDouble ||
@@ -276,41 +276,10 @@ Tensor empty_cpu(
       pin_memory_opt,
       memory_format_opt);
   // See Note [Enabling Deterministic Operations]
-  if (C10_UNLIKELY(
-          at::globalContext().deterministicAlgorithms() &&
-          at::globalContext().deterministicFillUninitializedMemory())) {
+  if (at::globalContext().deterministicAlgorithms() &&
+      at::globalContext().deterministicFillUninitializedMemory()) [[unlikely]] {
     fill_empty_deterministic_(result);
   }
-  return result;
-}
-
-Tensor empty_names(
-    IntArrayRef size,
-    std::optional<DimnameList> names,
-    std::optional<ScalarType> dtype,
-    std::optional<Layout> layout,
-    std::optional<Device> device,
-    std::optional<bool> pin_memory,
-    std::optional<MemoryFormat> optional_memory_format) {
-  // See [Note: hacky wrapper removal for TensorOptions]
-  TensorOptions options =
-      TensorOptions().dtype(dtype).layout(layout).device(device).pinned_memory(
-          pin_memory);
-
-  if (!names.has_value()) {
-    return at::empty(size, options, optional_memory_format);
-  }
-  TORCH_CHECK(
-      options.layout() == Layout::Strided,
-      "NYI: named tensors only support strided layout");
-  TORCH_CHECK(
-      options.device().is_cpu() || options.device().is_cuda() ||
-          options.device().is_xpu() || options.device().is_privateuseone(),
-      "NYI: named tensors only support CPU, CUDA, XPU or ",
-      c10::get_privateuse1_backend(),
-      " tensors.");
-  auto result = at::empty(size, options, optional_memory_format);
-  internal_set_names_inplace(result, names);
   return result;
 }
 
@@ -382,9 +351,8 @@ Tensor empty_strided_cpu(
   Tensor result = at::detail::empty_strided_cpu(
       size, stride, dtype_opt, layout_opt, device_opt, pin_memory_opt);
   // See Note [Enabling Deterministic Operations]
-  if (C10_UNLIKELY(
-          at::globalContext().deterministicAlgorithms() &&
-          at::globalContext().deterministicFillUninitializedMemory())) {
+  if (at::globalContext().deterministicAlgorithms() &&
+      at::globalContext().deterministicFillUninitializedMemory()) [[unlikely]] {
     fill_empty_deterministic_(result);
   }
   return result;
@@ -406,9 +374,8 @@ Tensor& empty_out(
     result.resize_(size);
   }
   // See Note [Enabling Deterministic Operations]
-  if (C10_UNLIKELY(
-          at::globalContext().deterministicAlgorithms() &&
-          at::globalContext().deterministicFillUninitializedMemory())) {
+  if (at::globalContext().deterministicAlgorithms() &&
+      at::globalContext().deterministicFillUninitializedMemory()) [[unlikely]] {
     fill_empty_deterministic_(result);
   }
   return result;
@@ -487,10 +454,6 @@ Tensor empty_like(
     // See Note [Explicit nullopt MemoryFormat argument]
     result = at::empty_symint(
         self.sym_sizes(), options.memory_format(memory_format), std::nullopt);
-  }
-
-  if (self.opt_names()) {
-    namedinference::propagate_names(result, self.names());
   }
 
   // never propagate Conjugate, Negative, and ZeroTensor dispatch key
@@ -974,6 +937,21 @@ Tensor ones(
 
 Tensor& ones_out(IntArrayRef size, Tensor& result) {
   return native::full_out(size, /*fill_value=*/1., result);
+}
+
+// SymInt-aware Meta kernel for ones
+Tensor ones_meta_symint(
+    SymIntArrayRef size,
+    std::optional<ScalarType> dtype,
+    std::optional<Layout> layout,
+    std::optional<Device> device,
+    std::optional<bool> pin_memory) {
+  TensorOptions options =
+      TensorOptions().dtype(dtype).layout(layout).device(device).pinned_memory(
+          pin_memory);
+  TORCH_CHECK_NOT_IMPLEMENTED(
+      options.layout() != kSparse, "ones is not implemented for sparse layout");
+  return at::empty_symint(size, infer_full_options(/*fill_value=*/1., options));
 }
 
 Tensor ones_like(
@@ -1476,7 +1454,7 @@ void randperm_cpu(Tensor& result, int64_t n, CPUGeneratorImpl* generator) {
           }
         });
 
-    for (int64_t i = 0; i < n - 1; i++) {
+    for (const auto i : c10::irange(n - 1)) {
       // NOLINTNEXTLINE(clang-analyzer-security.insecureAPI.rand)
       int64_t z = generator->random() % (n - i);
       scalar_t save = r__data[i * r__stride_0];
@@ -1493,7 +1471,7 @@ void randperm_cpu(Tensor& result, int64_t n, CPUGeneratorImpl* generator) {
   // start seeing the skew
   // use no-initialization Fischer-Yates variant
   // https://en.wikipedia.org/wiki/Fisher%E2%80%93Yates_shuffle#The_.22inside-out.22_algorithm
-  for (int64_t i = 0; i < n; i++) {
+  for (const auto i : c10::irange(n)) {
     int64_t z = static_cast<int64_t>(generator->random64() % (i + 1));
     r__data[i * r__stride_0] = i;
     r__data[i * r__stride_0] = r__data[z * r__stride_0];
@@ -1753,7 +1731,8 @@ Tensor zeros_symint(
     std::optional<Device> device,
     std::optional<bool> pin_memory) {
   for (const auto& dim_size : size) {
-    TORCH_CHECK(dim_size >= 0, "zeros: Dimension size must be non-negative.");
+    TORCH_SYM_CHECK(
+        dim_size.sym_ge(0), "zeros: Dimension size must be non-negative.");
   }
   Layout layout_ = layout.value_or(Layout::Strided);
   if (at::sparse_csr::is_sparse_compressed(layout_)) {
@@ -2209,24 +2188,28 @@ Tensor vander(const Tensor& x, std::optional<int64_t> N, bool increasing) {
 // ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~ tensor ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 template <typename T>
-static Tensor tensor_cpu(ArrayRef<T> values, const TensorOptions& options) {
+[[maybe_unused]] static Tensor tensor_cpu(
+    ArrayRef<T> values,
+    const TensorOptions& options) {
   return at::detail::tensor_cpu(values, options);
 }
 
 template <typename T>
-static Tensor tensor_backend(ArrayRef<T> values, const TensorOptions& options) {
+[[maybe_unused]] static Tensor tensor_backend(
+    ArrayRef<T> values,
+    const TensorOptions& options) {
   return at::detail::tensor_backend(values, options);
 }
 
 template <typename T>
-static Tensor tensor_complex_cpu(
+[[maybe_unused]] static Tensor tensor_complex_cpu(
     ArrayRef<T> values,
     const TensorOptions& options) {
   return at::detail::tensor_complex_cpu(values, options);
 }
 
 template <typename T>
-static Tensor tensor_complex_backend(
+[[maybe_unused]] static Tensor tensor_complex_backend(
     ArrayRef<T> values,
     const TensorOptions& options) {
   return at::detail::tensor_complex_backend(values, options);
@@ -2290,112 +2273,6 @@ Tensor clone(
     self.copy_(src);
   }
   return self;
-}
-
-// ~~~~~~~~~~~~~~~~~~~~~~~~~ named tensor overloads ~~~~~~~~~~~~~~~~~~~~~~~~~~~
-// In the short term, these exist.
-// In the long term, we should move DimnameList into TensorOptions to avoid
-// having these overloads.
-
-Tensor full(
-    IntArrayRef size,
-    const Scalar& fill_value,
-    std::optional<DimnameList> names,
-    std::optional<ScalarType> dtype,
-    std::optional<Layout> layout,
-    std::optional<Device> device,
-    std::optional<bool> pin_memory) {
-  // See [Note: hacky wrapper removal for TensorOptions]
-  TensorOptions options =
-      TensorOptions().dtype(dtype).layout(layout).device(device).pinned_memory(
-          pin_memory);
-
-  TORCH_CHECK(
-      options.layout() != kSparse,
-      "full(...) is not implemented for sparse layout");
-
-  auto result = at::empty(size, names, infer_full_options(fill_value, options));
-  return result.fill_(fill_value);
-}
-
-Tensor ones(
-    IntArrayRef size,
-    std::optional<DimnameList> names,
-    std::optional<ScalarType> dtype,
-    std::optional<Layout> layout,
-    std::optional<Device> device,
-    std::optional<bool> pin_memory) {
-  // See [Note: hacky wrapper removal for TensorOptions]
-
-  return native::full(
-      size, /*fill_value=*/1., names, dtype, layout, device, pin_memory);
-}
-
-Tensor zeros(
-    IntArrayRef size,
-    std::optional<DimnameList> names,
-    std::optional<ScalarType> dtype,
-    std::optional<Layout> layout,
-    std::optional<Device> device,
-    std::optional<bool> pin_memory) {
-  return native::full(
-      size, /*fill_value=*/0., names, dtype, layout, device, pin_memory);
-}
-
-Tensor randn(
-    IntArrayRef size,
-    std::optional<DimnameList> names,
-    std::optional<ScalarType> dtype,
-    std::optional<Layout> layout,
-    std::optional<Device> device,
-    std::optional<bool> pin_memory) {
-  return native::randn(
-      size, std::nullopt, names, dtype, layout, device, pin_memory);
-}
-
-Tensor randn(
-    IntArrayRef size,
-    std::optional<Generator> generator,
-    std::optional<DimnameList> names,
-    std::optional<ScalarType> dtype,
-    std::optional<Layout> layout,
-    std::optional<Device> device,
-    std::optional<bool> pin_memory) {
-  // See [Note: hacky wrapper removal for TensorOptions]
-  TensorOptions options =
-      TensorOptions().dtype(dtype).layout(layout).device(device).pinned_memory(
-          pin_memory);
-
-  auto result = at::empty(size, names, options);
-  return result.normal_(0, 1, std::move(generator));
-}
-
-Tensor rand(
-    IntArrayRef size,
-    std::optional<DimnameList> names,
-    std::optional<ScalarType> dtype,
-    std::optional<Layout> layout,
-    std::optional<Device> device,
-    std::optional<bool> pin_memory) {
-  return native::rand(
-      size, std::nullopt, names, dtype, layout, device, pin_memory);
-}
-
-Tensor rand(
-    IntArrayRef size,
-    std::optional<Generator> generator,
-    std::optional<DimnameList> names,
-    std::optional<ScalarType> dtype,
-    std::optional<Layout> layout,
-    std::optional<Device> device,
-    std::optional<bool> pin_memory) {
-  // See [Note: hacky wrapper removal for TensorOptions]
-  TensorOptions options =
-      TensorOptions().dtype(dtype).layout(layout).device(device).pinned_memory(
-          pin_memory);
-
-  auto result = at::empty(size, names, options);
-  return result.uniform_(0, 1, std::move(generator));
 }
 
 DEFINE_DISPATCH(kaiser_window_stub);

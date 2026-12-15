@@ -154,9 +154,10 @@ from torch.ao.quantization.observer import (
 )
 
 # test utils
-from hypothesis import given, settings
-from hypothesis import strategies as st
-from torch.testing._internal.common_cuda import TEST_MULTIGPU, TEST_CUDA
+from torch.testing._internal.common_device_type import (
+    expectedFailureXPU,
+    instantiate_device_type_tests,
+)
 from torch.testing._internal.common_quantization import (
     LinearReluLinearModel,
     LinearReluModel,
@@ -190,6 +191,7 @@ from torch.testing._internal.common_quantized import (
 )
 
 from torch.testing._internal.common_utils import (
+    HardwareClassification,
     TemporaryFileName,
     IS_ARM64,
     skipIfTorchDynamo,
@@ -197,14 +199,12 @@ from torch.testing._internal.common_utils import (
 
 from torch.testing._internal.common_quantization import NodeSpec as ns
 
-from torch.testing import FileCheck
 
 import copy
 import itertools
 import operator
 import unittest
 import io
-from typing import Optional
 from collections.abc import Callable
 
 class BinaryOp(torch.nn.Module):
@@ -269,6 +269,8 @@ def _user_func_with_complex_return_type(x):
     return list(torch.split(x, 1, 1))
 
 class TestFuseFx(QuantizationTestCase):
+    hw_classification = HardwareClassification.GENERIC
+
     def test_fuse_conv_bn_relu(self):
         class M(torch.nn.Module):
             def __init__(self) -> None:
@@ -896,6 +898,8 @@ class TestFuseFx(QuantizationTestCase):
 
 @skipIfNoFBGEMM
 class TestQuantizeFx(QuantizationTestCase):
+    hw_classification = HardwareClassification.GENERIC
+
     def test_pattern_match(self):
         """ test MatchAllNode with
             conv - bn - add - relu pattern
@@ -1793,48 +1797,76 @@ class TestQuantizeFx(QuantizationTestCase):
                     m = convert_fn(m)
                     self.checkGraphModuleNodes(m, expected_node_occurrence=node_occurrence)
 
-
-
-    @unittest.skipIf(not TEST_MULTIGPU, "multi-GPU not supported")
-    @unittest.skipIf(not TEST_CUDA, "CUDA unavailable")
-    @override_qengines
-    def test_qat_prepare_device_affinity(self):
+    @skipIfNoFBGEMM
+    def test_fold_weight_preserves_external_weight_users(self):
+        """fold_weight keeps a weight get_attr alive when a non-prepack user
+        (here x.to(self.weight.dtype)) still consumes it.
         """
-        Tests that FX QAT prepare pass respects device affinity
+        with override_quantized_engine('fbgemm'):
+            class Linear(torch.nn.Module):
+                def __init__(self) -> None:
+                    super().__init__()
+                    self.weight = torch.nn.Parameter(torch.rand(10, 5))
+
+                def forward(self, x):
+                    return F.linear(x.to(self.weight.dtype), self.weight)
+
+            inputs = (torch.rand(8, 5, dtype=torch.float64),)
+            model = Linear().eval()
+            expected = model(*inputs)
+            qconfig_mapping = QConfigMapping().set_object_type(
+                F.linear, float16_dynamic_qconfig
+            )
+            prepared = prepare_fx(model, qconfig_mapping, example_inputs=inputs)
+            converted = convert_fx(prepared, keep_original_weights=True)
+
+            actual = converted(*inputs)
+            torch.testing.assert_close(actual, expected, rtol=1e-3, atol=1e-3)
+            self.checkGraphModuleNodes(
+                converted,
+                expected_node_occurrence={
+                    ns.call_function(torch.ops.quantized.linear_dynamic_fp16): 1,
+                    ns.call_function(torch.ops.quantized.linear_prepack_fp16): 0,
+                },
+            )
+            self.assertIn('weight', converted.state_dict())
+            self.assertIn('_packed_weight_0', converted.state_dict())
+
+    @skipIfNoFBGEMM
+    def test_fold_weight_removes_exclusively_used_weight(self):
+        """fold_weight still drops a weight get_attr shared by several linears
+        once every one of its users has been folded into a packed weight.
         """
-        class Model(nn.Module):
+        with override_quantized_engine('fbgemm'):
+            class Linear(torch.nn.Module):
+                def __init__(self) -> None:
+                    super().__init__()
+                    self.weight = torch.nn.Parameter(torch.rand(10, 5))
 
-            def __init__(self) -> None:
-                super().__init__()
-                self.conv = nn.Conv2d(1, 1, 1)
-                self.bn = nn.BatchNorm2d(1)
-                self.relu = nn.ReLU()
+                def forward(self, x):
+                    return F.linear(x, self.weight) + F.linear(x, self.weight)
 
-            def forward(self, x):
-                x = self.conv(x)
-                x = self.bn(x)
-                x = self.relu(x)
-                return x
+            inputs = (torch.rand(8, 5),)
+            model = Linear().eval()
+            qconfig_mapping = QConfigMapping().set_object_type(
+                F.linear, float16_dynamic_qconfig
+            )
+            prepared = prepare_fx(model, qconfig_mapping, example_inputs=inputs)
+            converted = convert_fx(prepared)
 
-        model = Model()
-        qengine = torch.backends.quantized.engine
-        qconfig_dict = {'': torch.ao.quantization.get_default_qat_qconfig(qengine)}
-        device = torch.device('cuda:0')
-        model.to(device)
-
-        example_inputs = (torch.randn(4, 1, 4, 4, device=device),)
-        # QAT prepare
-        model = prepare_qat_fx(model, qconfig_dict, example_inputs=example_inputs)
-
-        # ensure that running an input on CUDA works without any needed changes
-        model(*example_inputs)
-
-        # ensure all buffers and parameters are on the device we expect
-        model_devices = {p.device for p in model.parameters()} | \
-            {p.device for p in model.buffers()}
-        self.assertEqual(len(model_devices), 1)
-        model_device = next(iter(model_devices))
-        self.assertEqual(model_device, device)
+            state_dict = converted.state_dict()
+            self.assertNotIn('weight', state_dict)
+            self.assertEqual(
+                2,
+                len([key for key in state_dict if key.startswith('_packed_weight_')]),
+            )
+            self.checkGraphModuleNodes(
+                converted,
+                expected_node_occurrence={
+                    ns.call_function(torch.ops.quantized.linear_dynamic_fp16): 2,
+                    ns.call_function(torch.ops.quantized.linear_prepack_fp16): 0,
+                },
+            )
 
     @skipIfNoFBGEMM
     def test_dict_output(self):
@@ -3071,7 +3103,7 @@ class TestQuantizeFx(QuantizationTestCase):
         assertAttrPreserved(m)
 
     @skipIfNoFBGEMM
-    def test_qat_and_script(self):
+    def test_qat_enable_disable(self):
         model = LinearModelWithSubmodule().train()
         qengine = torch.backends.quantized.engine
         qconfig_dict = {'': torch.ao.quantization.get_default_qat_qconfig(qengine)}
@@ -3079,30 +3111,26 @@ class TestQuantizeFx(QuantizationTestCase):
         example_inputs = (x,)
         model = prepare_qat_fx(model, qconfig_dict, example_inputs=example_inputs)
 
-        # ensure scripting works
-        scripted = torch.jit.script(model)
-        # run one round to make sure model runs
-        scripted(x)
-        FileCheck().check_count('FakeQuantize = prim::GetAttr[name="', 4, exactly=True) \
-                   .run(scripted.graph)
+
+        model(x)
 
         # disable fake_quant and observer
         for epoch in range(3):
             if epoch == 1:
-                scripted.apply(torch.ao.quantization.disable_observer)
+                model.apply(torch.ao.quantization.disable_observer)
             if epoch == 2:
-                scripted.apply(torch.ao.quantization.disable_fake_quant)
+                model.apply(torch.ao.quantization.disable_fake_quant)
 
         # ensure the fake_quant and observer have been disabled.
         matches = ['.fake_quant_enabled', '.observer_enabled']
-        for key, v in scripted.state_dict().items():
+        for key, v in model.state_dict().items():
             if any(x in key for x in matches):
                 self.assertEqual(v, torch.tensor([0], dtype=torch.int64))
 
         # enable them back
-        scripted.apply(torch.ao.quantization.enable_fake_quant)
-        scripted.apply(torch.ao.quantization.enable_observer)
-        for key, v in scripted.state_dict().items():
+        model.apply(torch.ao.quantization.enable_fake_quant)
+        model.apply(torch.ao.quantization.enable_observer)
+        for key, v in model.state_dict().items():
             if any(x in key for x in matches):
                 self.assertEqual(v, torch.tensor([1], dtype=torch.int64))
 
@@ -3158,7 +3186,8 @@ class TestQuantizeFx(QuantizationTestCase):
 
             @classmethod
             def from_float(cls, float_module):
-                assert hasattr(float_module, 'qconfig')
+                if not hasattr(float_module, 'qconfig'):
+                    raise AssertionError(f"float_module missing 'qconfig': {type(float_module)}")
                 observed = cls(float_module.linear)
                 observed.qconfig = float_module.qconfig
                 return observed
@@ -3173,8 +3202,10 @@ class TestQuantizeFx(QuantizationTestCase):
 
             @classmethod
             def from_observed(cls, observed_module):
-                assert hasattr(observed_module, 'qconfig')
-                assert hasattr(observed_module, 'activation_post_process')
+                if not hasattr(observed_module, 'qconfig'):
+                    raise AssertionError(f"observed_module missing 'qconfig': {type(observed_module)}")
+                if not hasattr(observed_module, 'activation_post_process'):
+                    raise AssertionError(f"observed_module missing 'activation_post_process': {type(observed_module)}")
                 observed_module.linear.activation_post_process = \
                     observed_module.activation_post_process
                 quantized = cls(nnq.Linear.from_float(observed_module.linear))
@@ -3190,7 +3221,8 @@ class TestQuantizeFx(QuantizationTestCase):
 
             @classmethod
             def from_observed(cls, observed_module):
-                assert hasattr(observed_module, 'qconfig')
+                if not hasattr(observed_module, 'qconfig'):
+                    raise AssertionError(f"observed_module missing 'qconfig': {type(observed_module)}")
                 observed_module.linear.qconfig = observed_module.qconfig
                 quantized = cls(nnqd.Linear.from_float(observed_module.linear))
                 return quantized
@@ -3328,7 +3360,8 @@ class TestQuantizeFx(QuantizationTestCase):
 
             @classmethod
             def from_float(cls, float_module):
-                assert hasattr(float_module, 'qconfig')
+                if not hasattr(float_module, 'qconfig'):
+                    raise AssertionError(f"float_module missing 'qconfig': {type(float_module)}")
                 observed = cls(float_module.linear)
                 observed.qconfig = float_module.qconfig
                 return observed
@@ -3343,8 +3376,10 @@ class TestQuantizeFx(QuantizationTestCase):
 
             @classmethod
             def from_observed(cls, observed_module):
-                assert hasattr(observed_module, 'qconfig')
-                assert hasattr(observed_module, 'activation_post_process')
+                if not hasattr(observed_module, 'qconfig'):
+                    raise AssertionError(f"observed_module missing 'qconfig': {type(observed_module)}")
+                if not hasattr(observed_module, 'activation_post_process'):
+                    raise AssertionError(f"observed_module missing 'activation_post_process': {type(observed_module)}")
                 observed_module.linear.activation_post_process = \
                     observed_module.activation_post_process
                 quantized = cls(nnq.Linear.from_float(observed_module.linear))
@@ -3412,7 +3447,8 @@ class TestQuantizeFx(QuantizationTestCase):
 
             @classmethod
             def from_float(cls, float_module):
-                assert hasattr(float_module, 'qconfig')
+                if not hasattr(float_module, 'qconfig'):
+                    raise AssertionError(f"float_module missing 'qconfig': {type(float_module)}")
                 observed = cls(float_module.linear)
                 observed.qconfig = float_module.qconfig
                 return observed
@@ -3427,8 +3463,10 @@ class TestQuantizeFx(QuantizationTestCase):
 
             @classmethod
             def from_observed(cls, observed_module):
-                assert hasattr(observed_module, 'qconfig')
-                assert hasattr(observed_module, 'activation_post_process')
+                if not hasattr(observed_module, 'qconfig'):
+                    raise AssertionError(f"observed_module missing 'qconfig': {type(observed_module)}")
+                if not hasattr(observed_module, 'activation_post_process'):
+                    raise AssertionError(f"observed_module missing 'activation_post_process': {type(observed_module)}")
                 observed_module.linear.activation_post_process = \
                     observed_module.activation_post_process
                 quantized = cls(nnq.Linear.from_float(observed_module.linear))
@@ -3763,14 +3801,6 @@ class TestQuantizeFx(QuantizationTestCase):
         self.assertTrue(scale_count == 3, "Expect each quantized linear op to have a scale in state_dict")
         self.assertTrue(zero_point_count == 3, "Expect each quantized linear op to have a zero_point in state_dict")
         m(*example_inputs)
-        # ensure it is scriptable
-        scripted = torch.jit.script(m)
-        scripted_keys = scripted.state_dict().keys()
-        scripted.mods1_0_packed_weight_0 = m.state_dict()["mods1_0_packed_weight_0"]
-        non_packed_weight_keys = [key for key in keys if "_packed_weight" not in key]
-        self.assertTrue(
-            set(scripted_keys) == set(non_packed_weight_keys),
-            "Expected the scripted model to preserve the state_dict for non-packed weight attributes")
         # TODO: probably don't want to hardcode the attribute names, since they are generated
         for attr_name in [
                 "mods1_0_input_scale_0", "mods1_0_input_zero_point_0",
@@ -3812,9 +3842,12 @@ class TestQuantizeFx(QuantizationTestCase):
         m = prepare_fx(model, qconfig_dict, example_inputs=example_inputs)
         m(*example_inputs)
         m = convert_fx(m)
-        assert hasattr(m, "mods1_0_packed_weight_0")
-        assert hasattr(m, "mods1_1_packed_weight_0")
-        assert hasattr(m, "mods2_packed_weight_0")
+        if not hasattr(m, "mods1_0_packed_weight_0"):
+            raise AssertionError(f"m missing 'mods1_0_packed_weight_0', attrs: {list(m.__dict__.keys())}")
+        if not hasattr(m, "mods1_1_packed_weight_0"):
+            raise AssertionError(f"m missing 'mods1_1_packed_weight_0', attrs: {list(m.__dict__.keys())}")
+        if not hasattr(m, "mods2_packed_weight_0"):
+            raise AssertionError(f"m missing 'mods2_packed_weight_0', attrs: {list(m.__dict__.keys())}")
 
     @skipIfNoFBGEMM
     def test_mul_add_fp16_config(self):
@@ -4916,7 +4949,8 @@ class TestQuantizeFx(QuantizationTestCase):
             """
             @classmethod
             def from_float(cls, float_lstm):
-                assert isinstance(float_lstm, cls._FLOAT_MODULE)
+                if not isinstance(float_lstm, cls._FLOAT_MODULE):
+                    raise AssertionError(f"Expected instance of {cls._FLOAT_MODULE}, got {type(float_lstm)}")
                 # uint16, [-16, 16)
                 linear_output_obs_ctr = FixedQParamsObserver.with_args(scale=2 ** -11, zero_point=2 ** 15, dtype=torch.qint32)
                 # uint16, [0, 1)
@@ -4946,7 +4980,8 @@ class TestQuantizeFx(QuantizationTestCase):
             """
             @classmethod
             def from_observed(cls, observed_lstm):
-                assert isinstance(observed_lstm, cls._FLOAT_MODULE)
+                if not isinstance(observed_lstm, cls._FLOAT_MODULE):
+                    raise AssertionError(f"Expected instance of {cls._FLOAT_MODULE}, got {type(observed_lstm)}")
                 return torch.ao.quantization.fx.lstm_utils._get_reference_quantized_lstm_module(
                     observed_lstm=observed_lstm,
                     backend_config=my_backend_config,
@@ -5375,7 +5410,8 @@ class TestQuantizeFx(QuantizationTestCase):
                               'activation_post_process_6',
                               'activation_post_process_7',
                               'activation_post_process_10']
-        assert name_list == expected_name_list
+        if name_list != expected_name_list:
+            raise AssertionError(f"name_list mismatch: {name_list} != {expected_name_list}")
 
     def test_conv_lowering(self):
         convs = {1: nn.Conv1d, 2: nn.Conv2d, 3: nn.Conv3d}
@@ -5777,7 +5813,7 @@ class TestQuantizeFx(QuantizationTestCase):
             qconfig: QConfig,
             backend_config: BackendConfig,
             satisfies_constraints: bool,
-            qconfig_name: Optional[str] = None):
+            qconfig_name: str | None = None):
         """
         Helper method to validate whether `qconfig` satisfies the constraints specified in `backend_config`.
         """
@@ -5836,7 +5872,7 @@ class TestQuantizeFx(QuantizationTestCase):
         )
         backend_config = BackendConfig() \
             .set_backend_pattern_config(BackendPatternConfig(torch.nn.Linear)
-                .set_observation_type(ObservationType.OUTPUT_USE_DIFFERENT_OBSERVER_AS_INPUT)  # noqa: E128
+                .set_observation_type(ObservationType.OUTPUT_USE_DIFFERENT_OBSERVER_AS_INPUT)
                 .add_dtype_config(dtype_config)
                 .set_root_module(torch.nn.Linear)
                 .set_reference_quantized_module(nnqr.Linear))
@@ -5888,7 +5924,7 @@ class TestQuantizeFx(QuantizationTestCase):
 
         backend_config = BackendConfig() \
             .set_backend_pattern_config(BackendPatternConfig(torch.nn.Linear)
-                .set_observation_type(ObservationType.OUTPUT_USE_DIFFERENT_OBSERVER_AS_INPUT)  # noqa: E128
+                .set_observation_type(ObservationType.OUTPUT_USE_DIFFERENT_OBSERVER_AS_INPUT)
                 .add_dtype_config(dtype_config)
                 .set_root_module(torch.nn.Linear)
                 .set_reference_quantized_module(nnqr.Linear))
@@ -6261,7 +6297,7 @@ class TestQuantizeFx(QuantizationTestCase):
 
             backend_pattern_configs.append(
                 BackendPatternConfig()
-                ._set_pattern_complex_format((torch.reshape, torch.transpose, MatchAllNode))  # noqa: E131
+                ._set_pattern_complex_format((torch.reshape, torch.transpose, MatchAllNode))
                 .set_observation_type(observation_type)
                 .set_dtype_configs(dtype_configs)
                 ._set_root_node_getter(root_node_getter)
@@ -6747,8 +6783,248 @@ class TestQuantizeFx(QuantizationTestCase):
             None
         )
 
+
+def _check_qat_functional_linear(device):
+    if torch.backends.quantized.engine not in ('fbgemm', 'qnnpack'):
+        return
+
+    class Linear(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.w = torch.ones(5, 5)
+            self.b = torch.zeros(5)
+
+        def forward(self, x):
+            return torch.nn.functional.linear(x, self.w, self.b)
+
+    class M(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.mods1 = torch.nn.Sequential(Linear(), Linear())
+            self.mods2 = Linear()
+
+        def forward(self, x):
+            x = self.mods1(x)
+            x = self.mods2(x)
+            return x
+
+    model = M().train()
+    ref_fake_quant = FakeQuantize.with_args(
+        observer=MovingAverageMinMaxObserver,
+        quant_min=0,
+        quant_max=255,
+        dtype=torch.quint8,
+        reduce_range=False,
+    )
+    ref_weight_fake_quant = FakeQuantize.with_args(
+        observer=MovingAverageMinMaxObserver,
+        quant_min=-128,
+        quant_max=127,
+        dtype=torch.qint8,
+        reduce_range=False,
+    )
+    ref_qat_qconfig = QConfig(
+        activation=ref_fake_quant, weight=ref_weight_fake_quant
+    )
+    qconfig_dict = {"": ref_qat_qconfig}
+    example_inputs = (torch.randn(1, 5),)
+    prepared_ref = prepare_qat_fx(model, qconfig_dict, example_inputs=example_inputs)
+
+    custom_fake_quant = FusedMovingAvgObsFakeQuantize.with_args(
+        observer=MovingAverageMinMaxObserver,
+        quant_min=0,
+        quant_max=255,
+        dtype=torch.quint8,
+        reduce_range=False,
+    )
+    custom_weight_fake_quant = FusedMovingAvgObsFakeQuantize.with_args(
+        observer=MovingAverageMinMaxObserver,
+        quant_min=-128,
+        quant_max=127,
+        dtype=torch.qint8,
+        reduce_range=False,
+    )
+    custom_qconfig = QConfig(
+        activation=custom_fake_quant, weight=custom_weight_fake_quant
+    )
+    custom_qconfig_dict = {"": custom_qconfig}
+    prepared = prepare_qat_fx(model, custom_qconfig_dict, example_inputs=example_inputs)
+
+    prepared.to(device)
+    prepared_ref.to(device)
+
+    prepared.apply(torch.ao.quantization.disable_fake_quant)
+    prepared.apply(torch.ao.quantization.disable_observer)
+    prepared_ref.apply(torch.ao.quantization.disable_fake_quant)
+    prepared_ref.apply(torch.ao.quantization.disable_observer)
+
+    inp = torch.randn(5, 5, device=device, requires_grad=True)
+    for i in range(10):
+        if i == 2:
+            prepared.apply(torch.ao.quantization.enable_observer)
+            prepared_ref.apply(torch.ao.quantization.enable_observer)
+        if i == 4:
+            prepared.apply(torch.ao.quantization.enable_fake_quant)
+            prepared_ref.apply(torch.ao.quantization.enable_fake_quant)
+
+        inp = torch.randn(5, 5, device=device, requires_grad=True)
+        out_ref = prepared_ref(inp)
+        out = prepared(inp)
+        torch.testing.assert_close(out, out_ref)
+
+        # try backward pass
+        labels = torch.randn(5, 5, device=device)
+        loss = (out - labels).sum()
+        grad = torch.autograd.grad(loss, [inp])
+        loss_ref = (out_ref - labels).sum()
+        grad_ref = torch.autograd.grad(loss_ref, [inp])
+        torch.testing.assert_close(grad[0], grad_ref[0])
+
+    if 'fbgemm' in torch.backends.quantized.supported_engines:
+        # During the lowering step in convert, fold_weight calls quantized::linear_prepack
+        # which doesn't support QuantizedCuda backend
+        prepared.cpu()
+        prepared_ref.cpu()
+        converted = convert_fx(prepared)
+        converted_ref = convert_fx(prepared_ref)
+        inp = torch.rand(5, 5)
+        out = converted(inp)
+        out_ref = converted_ref(inp)
+
+        torch.testing.assert_close(out, out_ref)
+
+
+class TestQuantizeFxDevice(QuantizationTestCase):
+    hw_classification = HardwareClassification.ACCELERATOR
+
+    @override_qengines
+    def test_qat_prepare_device_affinity(self, device):
+        """
+        Tests that FX QAT prepare pass respects device affinity
+        """
+        class Model(nn.Module):
+
+            def __init__(self) -> None:
+                super().__init__()
+                self.conv = nn.Conv2d(1, 1, 1)
+                self.bn = nn.BatchNorm2d(1)
+                self.relu = nn.ReLU()
+
+            def forward(self, x):
+                x = self.conv(x)
+                x = self.bn(x)
+                x = self.relu(x)
+                return x
+
+        device = torch.device(device)
+        model = Model().to(device)
+        qengine = torch.backends.quantized.engine
+        qconfig_dict = {'': torch.ao.quantization.get_default_qat_qconfig(qengine)}
+        example_inputs = (torch.randn(4, 1, 4, 4, device=device),)
+        model = prepare_qat_fx(model, qconfig_dict, example_inputs=example_inputs)
+        model(*example_inputs)
+
+        model_devices = {p.device for p in model.parameters()} | {p.device for p in model.buffers()}
+        self.assertEqual(len(model_devices), 1)
+        model_device = next(iter(model_devices))
+        self.assertEqual(model_device, device)
+
+    @skipIfNoFBGEMM
+    @expectedFailureXPU  # QuantizedXPU won't get a dequantize kernel: https://github.com/pytorch/pytorch/issues/184982
+    def test_static_gpu_convert_basic(self, device):
+
+        class Net(nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.relu1 = nn.ReLU()
+                self.conv1 = nn.Conv2d(1, 6, 5)
+                self.linear1 = nn.Linear(120, 1)
+
+            def forward(self, x):
+                x = self.relu1(self.conv1(x))
+                y = self.linear1(x.view(-1))
+                return y
+
+        input = torch.randn((5, 1, 6, 6)).to(device)
+        example_inputs = (input,)
+        model = Net().to(device).eval()
+        qconfig_dict = {"": torch.ao.quantization.get_default_qconfig('fbgemm')}
+        model_prepared = prepare_fx(model, qconfig_dict, example_inputs=example_inputs)
+        model_prepared(*example_inputs)
+        model_quantized = convert_to_reference_fx(model_prepared)
+        out = model_quantized(*example_inputs)
+        self.assertEqual(out.device, torch.device(device))
+
+    @skipIfNoFBGEMM
+    @expectedFailureXPU  # QuantizedXPU won't get a dequantize kernel: https://github.com/pytorch/pytorch/issues/184982
+    def test_switch_device_prepare_convert(self, device):
+
+        class Net(nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.relu1 = nn.ReLU()
+                self.conv1 = nn.Conv2d(1, 6, 5)
+                self.linear1 = nn.Linear(120, 1)
+
+            def forward(self, x):
+                x = self.relu1(self.conv1(x))
+                y = self.linear1(x.view(-1))
+                return y
+
+        for device_before in [device, 'cpu']:
+            device_after = device if device_before == 'cpu' else 'cpu'
+            input = torch.randn((5, 1, 6, 6)).to(device_before)
+            model = Net().to(device_before).eval()
+            qconfig_dict = {"": torch.ao.quantization.get_default_qconfig('fbgemm')}
+            model_prepared = prepare_fx(model, qconfig_dict, example_inputs=(input,))
+            model_prepared(input)
+            model_prepared.to(device_after)
+            model_quantized = convert_to_reference_fx(model_prepared)
+            out = model_quantized(input.to(device_after))
+            self.assertEqual(out.device, torch.device(device_after))
+
+    @skipIfNoFBGEMM
+    @expectedFailureXPU  # QuantizedXPU won't get a dequantize kernel: https://github.com/pytorch/pytorch/issues/184982
+    def test_prepare_serialize_switch_device_convert(self, device):
+        class Net(nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.conv1 = nn.Conv2d(1, 6, 5)
+                self.linear1 = nn.Linear(120, 1)
+
+            def forward(self, x):
+                x = self.conv1(x)
+                y = self.linear1(x.view(-1))
+                return y
+
+        for device_before in [device, 'cpu']:
+            for device_after in [device, 'cpu']:
+                input = torch.randn((5, 1, 6, 6)).to(device_before)
+                model = Net().to(device_before).eval()
+                qconfig_dict = {"": torch.ao.quantization.get_default_qconfig('fbgemm')}
+                model_prepared_first = prepare_fx(model, qconfig_dict, example_inputs=(input,))
+                model_prepared_second = prepare_fx(model, qconfig_dict, example_inputs=(input,))
+                model_prepared_first(input)
+                state_dict = model_prepared_first.state_dict()
+                del model_prepared_first
+                model_prepared_second.load_state_dict(state_dict)
+                model_prepared_second.to(device_after)
+                model_quantized = convert_to_reference_fx(model_prepared_second)
+                out = model_quantized(input.to(device_after))
+                self.assertEqual(out.device, torch.device(device_after))
+
+    @override_qengines
+    def test_qat_functional_linear(self, device):
+        _check_qat_functional_linear(device)
+
+
+instantiate_device_type_tests(TestQuantizeFxDevice, globals(), except_for="cpu", allow_xpu=True)
+
+
 @skipIfNoFBGEMM
 class TestQuantizeFxOps(QuantizationTestCase):
+    hw_classification = HardwareClassification.GENERIC
+
     def setUp(self):
         super().setUp()
         self.custom_qconfig = torch.ao.quantization.QConfig(
@@ -7455,8 +7731,6 @@ class TestQuantizeFxOps(QuantizationTestCase):
             ns.call_method("dequantize"): 1,
         }
         self.checkGraphModuleNodes(m, expected_node_occurrence=node_occurrence)
-        # check the model is scriptable
-        m = torch.jit.script(m)
         # check the model is runnable
         m(*example_inputs)
 
@@ -8839,7 +9113,6 @@ class TestQuantizeFxOps(QuantizationTestCase):
             model_graph = prepare_fx(model_graph, graph_qconfig_dict, example_inputs=(sample_input,))
             model_graph = convert_fx(model_graph)
             self.assertEqual(model_eager(sample_input), model_graph(sample_input))
-            self.checkScriptable(model_graph, [[sample_input]], True)
 
     @override_qengines
     def test_rnn_cell(self):
@@ -9288,89 +9561,7 @@ class TestQuantizeFxOps(QuantizationTestCase):
             self.checkGraphModuleNodes(m, expected_node_occurrence=expected_occurrence)
 
 class TestQuantizeFxModels(QuantizationTestCase):
-    @skipIfNoFBGEMM
-    @unittest.skipIf(not TEST_CUDA, "gpu is not available.")
-    def test_static_gpu_convert_basic(self):
-
-        class Net(nn.Module):
-            def __init__(self) -> None:
-                super().__init__()
-                self.relu1 = nn.ReLU()
-                self.conv1 = nn.Conv2d(1, 6, 5)
-                self.linear1 = nn.Linear(120, 1)
-
-            def forward(self, x):
-                x = self.relu1(self.conv1(x))
-                y = self.linear1(x.view(-1))
-                return y
-
-        input = torch.randn((5, 1, 6, 6)).to('cuda')
-        example_inputs = (input,)
-        model = Net().to('cuda').eval()
-        qconfig_dict = {"": torch.ao.quantization.get_default_qconfig('fbgemm')}
-        model_prepared = prepare_fx(model, qconfig_dict, example_inputs=example_inputs)
-        model_prepared(*example_inputs)
-        model_quantized = convert_to_reference_fx(model_prepared)
-        out = model_quantized(*example_inputs)
-        self.assertEqual(out.device.type, 'cuda')
-
-    @skipIfNoFBGEMM
-    @unittest.skipIf(not TEST_CUDA, "gpu is not available.")
-    def test_switch_device_prepare_convert(self):
-
-        class Net(nn.Module):
-            def __init__(self) -> None:
-                super().__init__()
-                self.relu1 = nn.ReLU()
-                self.conv1 = nn.Conv2d(1, 6, 5)
-                self.linear1 = nn.Linear(120, 1)
-
-            def forward(self, x):
-                x = self.relu1(self.conv1(x))
-                y = self.linear1(x.view(-1))
-                return y
-
-        for device in ['cuda', 'cpu']:
-            device_after = 'cuda' if device == 'cpu' else 'cpu'
-            input = torch.randn((5, 1, 6, 6)).to(device)
-            model = Net().to(device).eval()
-            qconfig_dict = {"": torch.ao.quantization.get_default_qconfig('fbgemm')}
-            model_prepared = prepare_fx(model, qconfig_dict, example_inputs=(input,))
-            model_prepared(input)
-            model_prepared.to(device_after)
-            model_quantized = convert_to_reference_fx(model_prepared)
-            out = model_quantized(input.to(device_after))
-            self.assertEqual(out.device.type, device_after)
-
-    @skipIfNoFBGEMM
-    @unittest.skipIf(not TEST_CUDA, "gpu is not available.")
-    def test_prepare_serialize_switch_device_convert(self):
-        class Net(nn.Module):
-            def __init__(self) -> None:
-                super().__init__()
-                self.conv1 = nn.Conv2d(1, 6, 5)
-                self.linear1 = nn.Linear(120, 1)
-
-            def forward(self, x):
-                x = self.conv1(x)
-                y = self.linear1(x.view(-1))
-                return y
-
-        for device in ['cuda', 'cpu']:
-            for device_after in ['cuda', 'cpu']:
-                input = torch.randn((5, 1, 6, 6)).to(device)
-                model = Net().to(device).eval()
-                qconfig_dict = {"": torch.ao.quantization.get_default_qconfig('fbgemm')}
-                model_prepared_first = prepare_fx(model, qconfig_dict, example_inputs=(input,))
-                model_prepared_second = prepare_fx(model, qconfig_dict, example_inputs=(input,))
-                model_prepared_first(input)
-                state_dict = model_prepared_first.state_dict()
-                del model_prepared_first
-                model_prepared_second.load_state_dict(state_dict)
-                model_prepared_second.to(device_after)
-                model_quantized = convert_to_reference_fx(model_prepared_second)
-                out = model_quantized(input.to(device_after))
-                self.assertEqual(out.device.type, device_after)
+    hw_classification = HardwareClassification.GENERIC
 
     @skipIfTorchDynamo("too slow")
     @skip_if_no_torchvision
@@ -9410,12 +9601,9 @@ class TestQuantizeFxModels(QuantizationTestCase):
 
         qconfig = default_qconfig if mode == 'static' else default_qat_qconfig
         qconfig_dict = {'': qconfig}
-        script = torch.jit.script(model)
 
-        # make sure graph module and script module are both runanble
         original_out = model(input_value)
         is_not_tuple_out = not isinstance(original_out, tuple)
-        script_out = script(input_value)
 
         # set to train just before quantization
         prepare_fx_fn = prepare_fx
@@ -9431,7 +9619,8 @@ class TestQuantizeFxModels(QuantizationTestCase):
                      nprocs=world_size,  # noqa: F821
                      join=True)
         elif mode == 'qat':
-            assert prepared.training, 'prepared must be in training mode for qat'
+            if not prepared.training:
+                raise AssertionError("prepared must be in training mode for qat")
             optimizer = torch.optim.SGD(prepared.parameters(), lr=0.0001)
             criterion = nn.CrossEntropyLoss()
             train_one_epoch(prepared, criterion, optimizer, [(input_value, output_value)], torch.device('cpu'), 1)
@@ -9445,15 +9634,11 @@ class TestQuantizeFxModels(QuantizationTestCase):
         # print('after quantization root:', qgraph.root)
         # print('after quantization code:', qgraph.src)
         qgraph.eval()
-        qgraph_script = torch.jit.script(qgraph)
-        # print('quantized and scripted:', qgraph_script.graph)
 
         qgraph_out = qgraph(input_value)
-        qgraph_script = qgraph_script(input_value)
 
         if is_not_tuple_out:
             diff_of_quant[mode][name] = (original_out - qgraph_out).abs().max()
-            assert torch.allclose(qgraph_out, qgraph_script), 'graph, scripted graph'
         else:
             print('tuple output')
 
@@ -9477,7 +9662,8 @@ class TestQuantizeFxModels(QuantizationTestCase):
                          nprocs=world_size,  # noqa: F821
                          join=True)
             elif mode == 'qat':
-                assert qeager.training, 'qeager should be in training mode for qat'
+                if not qeager.training:
+                    raise AssertionError("qeager should be in training mode for qat")
                 optimizer = torch.optim.SGD(qeager.parameters(), lr=0.0001)
                 train_one_epoch(qeager, criterion, optimizer, [(input_value, output_value)], torch.device('cpu'), 1)
             else:
@@ -9491,8 +9677,6 @@ class TestQuantizeFxModels(QuantizationTestCase):
 
             # print('ref after quantization:', qeager)
             qeager_out = qeager(input_value)
-            qeager_script = torch.jit.script(qeager)
-            qscript_out = qeager_script(input_value)
             if is_not_tuple_out:
                 diff_from_eager[mode][name] = (qeager_out - qgraph_out).abs().max()
                 if check_with_eager:
@@ -9516,7 +9700,8 @@ class TestQuantizeFxModels(QuantizationTestCase):
             data = self.img_data_2d
             is_qat = False
         else:
-            assert quant_type == QuantType.QAT
+            if quant_type != QuantType.QAT:
+                raise AssertionError(f"Expected QuantType.QAT, got {quant_type}")
             qconfig = default_qat_qconfig
             eager_prepare = prepare_qat
             graph_prepare = prepare_qat_fx
@@ -9657,8 +9842,8 @@ class TestQuantizeFxModels(QuantizationTestCase):
                     self.emb = torch.nn.EmbeddingBag(num_embeddings=10, embedding_dim=12, mode='sum')
                     self.linear = torch.nn.Linear(12, 1).to(dtype=torch.float)
 
-                def forward(self, input: torch.Tensor, offsets: Optional[torch.Tensor] = None,
-                            per_sample_weights: Optional[torch.Tensor] = None):
+                def forward(self, input: torch.Tensor, offsets: torch.Tensor | None = None,
+                            per_sample_weights: torch.Tensor | None = None):
                     x = self.emb(input, offsets, per_sample_weights)
                     x = self.linear(x)
                     return x
@@ -9684,7 +9869,6 @@ class TestQuantizeFxModels(QuantizationTestCase):
                 self.assertTrue(type(model.linear), nnq.Linear)
 
                 test_only_eval_fn(model, eval_output)
-                self.checkScriptable(model, eval_output)
                 self.checkNoQconfig(model)
             checkQuantized(quant_model)
 
@@ -9724,125 +9908,12 @@ class TestQuantizeFxModels(QuantizationTestCase):
                 self.assertTrue(type(model.linear), nnq.Linear)
 
                 test_only_eval_fn(model, eval_output)
-                self.checkScriptable(model, eval_output)
                 self.checkNoQconfig(model)
             checkQuantized(quant_model)
 
-    @given(
-        device=st.sampled_from(
-            ["cpu", "cuda"] if torch.cuda.is_available() else ["cpu"]
-        )
-    )
-    @settings(deadline=None)
     @override_qengines
-    def test_qat_functional_linear(self, device):
-        if torch.backends.quantized.engine not in ('fbgemm', 'qnnpack'):
-            return
-
-        class Linear(torch.nn.Module):
-            def __init__(self) -> None:
-                super().__init__()
-                self.w = torch.ones(5, 5)
-                self.b = torch.zeros(5)
-
-            def forward(self, x):
-                return torch.nn.functional.linear(x, self.w, self.b)
-
-        class M(torch.nn.Module):
-            def __init__(self) -> None:
-                super().__init__()
-                self.mods1 = torch.nn.Sequential(Linear(), Linear())
-                self.mods2 = Linear()
-
-            def forward(self, x):
-                x = self.mods1(x)
-                x = self.mods2(x)
-                return x
-
-        model = M().train()
-        ref_fake_quant = FakeQuantize.with_args(
-            observer=MovingAverageMinMaxObserver,
-            quant_min=0,
-            quant_max=255,
-            dtype=torch.quint8,
-            reduce_range=False,
-        )
-        ref_weight_fake_quant = FakeQuantize.with_args(
-            observer=MovingAverageMinMaxObserver,
-            quant_min=-128,
-            quant_max=127,
-            dtype=torch.qint8,
-            reduce_range=False,
-        )
-        ref_qat_qconfig = QConfig(
-            activation=ref_fake_quant, weight=ref_weight_fake_quant
-        )
-        qconfig_dict = {"": ref_qat_qconfig}
-        example_inputs = (torch.randn(1, 5),)
-        prepared_ref = prepare_qat_fx(model, qconfig_dict, example_inputs=example_inputs)
-
-        custom_fake_quant = FusedMovingAvgObsFakeQuantize.with_args(
-            observer=MovingAverageMinMaxObserver,
-            quant_min=0,
-            quant_max=255,
-            dtype=torch.quint8,
-            reduce_range=False,
-        )
-        custom_weight_fake_quant = FusedMovingAvgObsFakeQuantize.with_args(
-            observer=MovingAverageMinMaxObserver,
-            quant_min=-128,
-            quant_max=127,
-            dtype=torch.qint8,
-            reduce_range=False,
-        )
-        custom_qconfig = QConfig(
-            activation=custom_fake_quant, weight=custom_weight_fake_quant
-        )
-        custom_qconfig_dict = {"": custom_qconfig}
-        prepared = prepare_qat_fx(model, custom_qconfig_dict, example_inputs=example_inputs)
-
-        prepared.to(device)
-        prepared_ref.to(device)
-
-        prepared.apply(torch.ao.quantization.disable_fake_quant)
-        prepared.apply(torch.ao.quantization.disable_observer)
-        prepared_ref.apply(torch.ao.quantization.disable_fake_quant)
-        prepared_ref.apply(torch.ao.quantization.disable_observer)
-
-        inp = torch.randn(5, 5, device=device, requires_grad=True)
-        for i in range(10):
-            if i == 2:
-                prepared.apply(torch.ao.quantization.enable_observer)
-                prepared_ref.apply(torch.ao.quantization.enable_observer)
-            if i == 4:
-                prepared.apply(torch.ao.quantization.enable_fake_quant)
-                prepared_ref.apply(torch.ao.quantization.enable_fake_quant)
-
-            inp = torch.randn(5, 5, device=device, requires_grad=True)
-            out_ref = prepared_ref(inp)
-            out = prepared(inp)
-            torch.testing.assert_close(out, out_ref)
-
-            # try backward pass
-            labels = torch.randn(5, 5, device=device)
-            loss = (out - labels).sum()
-            grad = torch.autograd.grad(loss, [inp])
-            loss_ref = (out_ref - labels).sum()
-            grad_ref = torch.autograd.grad(loss_ref, [inp])
-            torch.testing.assert_close(grad[0], grad_ref[0])
-
-        if 'fbgemm' in torch.backends.quantized.supported_engines:
-            # During the lowering step in convert, fold_weight calls quantized::linear_prepack
-            # which doesn't support QuantizedCuda backend
-            prepared.cpu()
-            prepared_ref.cpu()
-            converted = convert_fx(prepared)
-            converted_ref = convert_fx(prepared_ref)
-            inp = torch.rand(5, 5)
-            out = converted(inp)
-            out_ref = converted_ref(inp)
-
-            torch.testing.assert_close(out, out_ref)
+    def test_qat_functional_linear(self):
+        _check_qat_functional_linear("cpu")
 if __name__ == '__main__':
     raise RuntimeError("This test file is not meant to be run directly, use:\n\n"
                        "\tpython test/test_quantization.py TESTNAME\n\n"

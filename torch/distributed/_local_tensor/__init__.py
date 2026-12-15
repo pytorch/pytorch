@@ -14,7 +14,7 @@ autograd needs multithreading to keep up!)  (It might potentially be possible
 to trace through this with torch.compile and then compile it with CUDA graphs
 but this is currently a non-goal.)
 
-We do not directly handling MPMD. However in practice even in SPMD you may
+We do not directly handle MPMD. However in practice even in SPMD you may
 encounter divergence in behavior per rank (for example, uneven sharding
 across ranks). To support scenarios like this, we provide a helper decorator
 that allows you to run a function with no side effects for each LocalTensor
@@ -67,7 +67,7 @@ from torch import Size, SymBool, SymInt, Tensor
 from torch._C import DispatchKey, DispatchKeySet, ScriptObject
 from torch._export.wrappers import mark_subclass_constructor_exportable_experimental
 from torch._ops import OpOverload
-from torch._subclasses.fake_tensor import FakeTensor, FakeTensorMode
+from torch._subclasses.fake_tensor import FakeCopyMode, FakeTensor
 from torch.distributed import DeviceMesh, ProcessGroup
 from torch.distributed._functional_collectives import AsyncCollectiveTensor
 from torch.distributed.distributed_c10d import _get_default_group
@@ -75,11 +75,7 @@ from torch.fx.experimental._constant_symnode import ConstantIntNode
 from torch.nested._internal.nested_int import NestedIntNode
 from torch.utils import _pytree as pytree
 from torch.utils._mode_utils import no_dispatch
-from torch.utils._python_dispatch import (
-    _get_current_dispatch_mode_stack,
-    return_and_correct_aliasing,
-    TorchDispatchMode,
-)
+from torch.utils._python_dispatch import return_and_correct_aliasing, TorchDispatchMode
 from torch.utils.checkpoint import get_device_states, set_device_states
 
 
@@ -93,9 +89,73 @@ from . import _c10d
 
 
 def _is_in_fake_tensor_mode() -> bool:
-    return any(
-        isinstance(mode, FakeTensorMode) for mode in _get_current_dispatch_mode_stack()
-    )
+    mode_key = torch._C._TorchDispatchModeKey.FAKE
+    return torch._C._get_dispatch_mode(mode_key) is not None
+
+
+@contextlib.contextmanager
+def _without_torch_function_modes() -> Generator[None, None, None]:
+    """
+    Temporarily pops active ``TorchFunctionMode``s from the stack and restores
+    them on exit, leaving newly entered inner modes (such as ``torch.device``)
+    and tensor-subclass ``__torch_function__`` enabled.
+    """
+    n = torch._C._len_torch_function_stack()
+    if n == 0:
+        yield
+        return
+    modes = [torch._C._pop_torch_function_stack() for _ in range(n)]
+    try:
+        yield
+    finally:
+        for mode in reversed(modes):
+            torch._C._push_on_torch_function_stack(mode)
+
+
+def _hide_from_torch_function(fn: Callable[_P, _R], /) -> Callable[_P, _R]:
+    """
+    Runs ``fn`` with active ``TorchFunctionMode``s temporarily popped.
+
+    Applied to LocalTensor's simulator work: fanning an op or collective out
+    to every rank, inspecting or comparing the per-rank tensors, saving,
+    restoring and copying the RNG state around each rank's work, and computing
+    every rank's DeviceMesh coordinates (a real rank reads its own from an
+    attribute). None of this per-rank work exists on a real rank, so outer
+    TorchFunctionModes (e.g. a type checker that rejects tensors it has not
+    seen) must not observe it. This matters even inside ``__torch_dispatch__``:
+    a user mode is only inactive there when dispatch was entered through a
+    torch function call, not when C++ calls an op directly (e.g. the DTensor
+    constructor reading ``storage_offset``).
+
+    Per-rank callback helpers (``maybe_run_for_local_tensor``, ``rank_map``,
+    ``tensor_map``) are not wrapped, since they execute code once per rank.
+
+    TODO:
+    - The DTensor RNG helpers (``_LocalOffsetBasedRNGTracker``,
+      ``_LocalPhiloxState``, ``_LocalDeviceHandle``) and
+      ``get_generator_seed_for_device_type`` still expose their per-rank
+      RNG-state ops; their real-rank counterparts expose similar ops on their
+      own RNG state.
+    - ``LocalTensor`` Python method overrides (``__deepcopy__``, ``contiguous``,
+      ``is_contiguous``, ``tolist``, ``numpy``, ``__repr__``) do not forward
+      to ``__torch_function__`` before hiding their per-rank work (aside from
+      ``__deepcopy__`` preserving ``FakeCopyMode``), so other active modes
+      observe zero calls instead of the single ``Tensor`` call seen on a real
+      rank.
+    - DTensor helpers using ``maybe_run_for_local_tensor`` (e.g. padding and
+      splitting in ``Shard`` / ``redistribute`` / ``full_tensor``) and
+      plain-tensor replication in ``distribute_tensor`` run with outer modes
+      active and expose per-rank plain tensors.
+    """
+
+    @functools.wraps(fn)
+    def wrapper(*args: _P.args, **kwargs: _P.kwargs) -> _R:
+        if torch._C._len_torch_function_stack() == 0:
+            return fn(*args, **kwargs)
+        with _without_torch_function_modes():
+            return fn(*args, **kwargs)
+
+    return wrapper
 
 
 def _reduce_multidim_lists(
@@ -230,7 +290,7 @@ def _map_to_rank_local_val(val: Any, rank: int) -> Any:
 
 def _collect_accelerator_rng_states() -> dict[int, torch.Tensor]:
     """
-    Collects RNG state from all available acceleator devices.
+    Collects RNG state from all available accelerator devices.
 
     Returns:
         List of RNG state tensors, one for each accelerator device.
@@ -263,6 +323,7 @@ def _set_accelerator_rng_states(rng_states: dict[int, torch.Tensor]) -> None:
                 torch.get_device_module().set_rng_state(device_rng_state)
 
 
+@_hide_from_torch_function
 def _get_rng_state() -> tuple[torch.Tensor, dict[int, torch.Tensor]]:
     """
     Gets CPU and accelerator (e.g., CUDA, XPU device) rng states from all devices.
@@ -270,6 +331,7 @@ def _get_rng_state() -> tuple[torch.Tensor, dict[int, torch.Tensor]]:
     return (torch.get_rng_state(), _collect_accelerator_rng_states())
 
 
+@_hide_from_torch_function
 def _set_rng_state(
     cpu_state: torch.Tensor, accelerator_states: dict[int, torch.Tensor]
 ) -> None:
@@ -302,32 +364,35 @@ def _combine_any_rank_results(rank_results: dict[int, Any]) -> Any:
         return _combine_int_rank_results(rank_results)
 
     if isinstance(any_v, torch.device):
-        assert all(v.type == any_v.type for v in rank_results.values()), (
-            "device type should be the same"
-        )
+        if not all(v.type == any_v.type for v in rank_results.values()):
+            raise AssertionError("device type should be the same")
         # Just use the first device - the device type is what matters,
         # and LocalTensorMode runs on a single physical device anyway
         return any_v
 
-    assert all(v == any_v for v in rank_results.values()), (
-        "Non Tensor or int rank results must be equal for all ranks"
-    )
+    if not all(v == any_v for v in rank_results.values()):
+        raise AssertionError(
+            "Non Tensor or int rank results must be equal for all ranks"
+        )
 
     return any_v
 
 
-def _combine_rank_results(rank_results: dict[int, Any], default: Any | None) -> Any:
-    rank_ids = rank_results.keys()
-    rank_value = rank_results[next(iter(rank_ids))]
+def _combine_rank_results(rank_results: dict[int, Any]) -> Any:
+    rank_value = next(iter(rank_results.values()))
 
+    # Lists and tuples are combined element by element, recursively, so nested
+    # results such as tuples of tuples work. A rank whose sequence is shorter gets
+    # None for the missing elements (aten.split results are padded beforehand by
+    # _pad_split_results).
     if isinstance(rank_value, (list, tuple)):
         max_rank_result_len = max(len(v) for v in rank_results.values())
         ret_list = []
         for i in range(max_rank_result_len):
             rank_col_results = {
-                r: v[i] if i < len(v) else default for r, v in rank_results.items()
+                r: v[i] if i < len(v) else None for r, v in rank_results.items()
             }
-            ret_list.append(_combine_any_rank_results(rank_col_results))
+            ret_list.append(_combine_rank_results(rank_col_results))
         return type(rank_value)(ret_list)
     else:
         return _combine_any_rank_results(rank_results)
@@ -338,6 +403,27 @@ def _zero_sized_like(tensor: torch.Tensor, dim: int) -> torch.Tensor:
     tensor_size[dim] = 0
     empty_tensor = torch.empty(*tensor_size, dtype=tensor.dtype, device=tensor.device)
     return empty_tensor
+
+
+def _pad_split_results(flat_rank_rets: dict[int, Any], flat_args: list[Any]) -> None:
+    """Pad every rank's aten.split result to the same number of chunks.
+
+    Under LocalTensor, torch.chunk becomes a per-rank split whose split size is
+    computed per rank, so ranks whose split dims differ can get different numbers
+    of chunks (an empty dim gives one). Pad each short list with empty views of
+    that rank's own input along the split dim: same sizes on the other dims,
+    dtype and dispatch keys as that rank's tensor.
+    """
+    num_chunks = max(len(chunks) for chunks in flat_rank_rets.values())
+    split_dim = 0 if len(flat_args) < 3 else flat_args[2]
+    for r, chunks in flat_rank_rets.items():
+        missing = num_chunks - len(chunks)
+        if missing:
+            tensor = _map_to_rank_local_val(flat_args[0], r)
+            end = tensor.size(split_dim)
+            flat_rank_rets[r] = list(chunks) + [
+                tensor.narrow(split_dim, end, 0) for _ in range(missing)
+            ]
 
 
 def _for_each_rank_run_func(
@@ -360,14 +446,15 @@ def _for_each_rank_run_func(
 
     flat_rank_rets = {}
 
-    default_value: Tensor | None = None
     for r in sorted(ranks):
         if use_per_rank_rng:
-            assert lm is not None
+            if lm is None:
+                raise AssertionError
             if r in lm._per_rank_rng_states:
                 _set_rng_state(*lm._per_rank_rng_states[r])
         else:
-            assert global_rng_state is not None
+            if global_rng_state is None:
+                raise AssertionError
             _set_rng_state(*global_rng_state)
 
         rank_flat_args = [_map_to_rank_local_val(a, r) for a in flat_args]
@@ -380,17 +467,12 @@ def _for_each_rank_run_func(
         flat_rank_rets[r] = rank_ret
 
         if use_per_rank_rng:
-            assert lm is not None
+            if lm is None:
+                raise AssertionError
             lm._per_rank_rng_states[r] = _get_rng_state()
 
-        if default_value is None and func is torch.ops.aten.split.Tensor:
-            # If split happens over the dimension smaller than the number of chunks
-            # it is possible that some ranks will produce shorter lists of chunks.
-            # In order to make the result across all ranks of the same length we
-            # append empty tensors (zero size on the split dimension).
-            tensor = rank_flat_args[0]
-            split_dim = 0 if len(rank_flat_args) < 3 else rank_flat_args[2]
-            default_value = _zero_sized_like(tensor, split_dim)
+    if func is torch.ops.aten.split.Tensor:
+        _pad_split_results(flat_rank_rets, flat_args)
 
     if _is_inplace_op(func):
         alias = False
@@ -400,7 +482,7 @@ def _for_each_rank_run_func(
             # Ensure that wrapper tensor size is synchronized with its local tensors
             ret._sync_meta()
     else:
-        ret = _combine_rank_results(flat_rank_rets, default_value)
+        ret = _combine_rank_results(flat_rank_rets)
 
     if alias:
         return return_and_correct_aliasing(func, args, kwargs, ret)
@@ -465,6 +547,9 @@ class LocalIntNode:
         return False
 
     def is_constant(self) -> bool:
+        return False
+
+    def has_hint(self) -> bool:
         return False
 
     def sym_max(
@@ -548,22 +633,26 @@ class LocalIntNode:
 
     def ge(self, other: "int | LocalIntNode | ConstantIntNode") -> bool | SymBool:
         r = {self._local_ints[r] >= _int_on_rank(other, r) for r in self._local_ints}
-        assert len(r) == 1, (self, other)
+        if len(r) != 1:
+            raise AssertionError((self, other))
         return torch._C._get_constant_bool_symnode(next(iter(r)))
 
     def le(self, other: "int | LocalIntNode | ConstantIntNode") -> bool | SymBool:
         r = {self._local_ints[r] <= _int_on_rank(other, r) for r in self._local_ints}
-        assert len(r) == 1, (self, other)
+        if len(r) != 1:
+            raise AssertionError((self, other))
         return torch._C._get_constant_bool_symnode(next(iter(r)))
 
     def gt(self, other: "int | LocalIntNode | ConstantIntNode") -> bool | SymBool:
         r = {self._local_ints[r] > _int_on_rank(other, r) for r in self._local_ints}
-        assert len(r) == 1, (self, other)
+        if len(r) != 1:
+            raise AssertionError((self, other))
         return torch._C._get_constant_bool_symnode(next(iter(r)))
 
     def lt(self, other: "int | LocalIntNode | ConstantIntNode") -> bool | SymBool:
         r = {self._local_ints[r] < _int_on_rank(other, r) for r in self._local_ints}
-        assert len(r) == 1, (self, other)
+        if len(r) != 1:
+            raise AssertionError((self, other))
         return torch._C._get_constant_bool_symnode(next(iter(r)))
 
     def wrap_int(self, num: int) -> "LocalIntNode | ConstantIntNode":
@@ -634,7 +723,8 @@ class _LocalDeviceHandle:
         """
         if isinstance(state, LocalTensor):
             lm = enabled_local_tensor_mode()
-            assert lm is not None
+            if lm is None:
+                raise AssertionError
 
             # Similar to get_rng_state but in reverse: we need to convert from
             # device-specific tensor format to full state tuple format.
@@ -678,7 +768,7 @@ class _LocalOffsetBasedRNGTracker:
 
     @property
     def _device(self):
-        return torch.device(self._device_type, torch.cuda.current_device())
+        return torch.device(self._device_type, torch.accelerator.current_device_index())
 
     def _set_pre_op_offset(self, state, spec) -> None:
         """Compute and set per-rank offsets before the random operation."""
@@ -689,7 +779,8 @@ class _LocalOffsetBasedRNGTracker:
         from torch.distributed.tensor.placement_types import Shard
 
         lm = enabled_local_tensor_mode()
-        assert lm is not None
+        if lm is None:
+            raise AssertionError
 
         state._per_rank_offsets = {}
 
@@ -740,7 +831,8 @@ class _LocalOffsetBasedRNGTracker:
         from torch.distributed.tensor._ops.utils import prod
 
         lm = enabled_local_tensor_mode()
-        assert lm is not None
+        if lm is None:
+            raise AssertionError
 
         dtensor_shape = spec.shape
         numel = prod(dtensor_shape)
@@ -767,7 +859,8 @@ class _LocalOffsetBasedRNGTracker:
     def _distribute_region(self, spec, generator=None):
         """Context manager for LocalTensor mode distribute region."""
         lm = enabled_local_tensor_mode()
-        assert lm is not None
+        if lm is None:
+            raise AssertionError
 
         # get base state
         if generator is not None:
@@ -786,8 +879,9 @@ class _LocalOffsetBasedRNGTracker:
                 any_rank_state = lm._any_local_rng_state()
                 any_rank_cpu, any_rank_cuda = any_rank_state
 
-                if self._device.type == "cuda":
-                    assert self._device.index in any_rank_cuda
+                if self._device.type in {"cuda", "xpu"}:
+                    if self._device.index not in any_rank_cuda:
+                        raise AssertionError
                     any_rank_device_state = any_rank_cuda[self._device.index]
                 else:
                     any_rank_device_state = any_rank_cpu
@@ -867,15 +961,19 @@ def _compute_local_tensor_meta(
     # Assert that all tensors have the same dtype, layout and dispatch keys. Due
     # to uneven sharding, it is possible that tensors will have different shapes.
     for local_tensor in it:
-        assert dtype == local_tensor.dtype, (
-            "Tensors representing LocalTensor shards must have the same dtype"
-        )
-        assert layout == local_tensor.layout, (
-            "Tensors representing LocalTensor shards must have the same layout"
-        )
-        assert extra_dispatch_keys == _get_extra_dispatch_keys(local_tensor), (
-            "Tensors representing LocalTensor shards must have the same set of extra dispatch keys"
-        )
+        if dtype != local_tensor.dtype:
+            raise AssertionError(
+                "Tensors representing LocalTensor shards must have the same dtype"
+            )
+        if layout != local_tensor.layout:
+            raise AssertionError(
+                "Tensors representing LocalTensor shards must have the same layout"
+            )
+        if extra_dispatch_keys != _get_extra_dispatch_keys(local_tensor):
+            raise AssertionError(
+                "Tensors representing LocalTensor shards must have the "
+                "same set of extra dispatch keys"
+            )
 
     # Compute shape/stride.  We allow for non-SPMD'ness here
     local_shapes: dict[int, dict[int, int]] = defaultdict(dict)  # dim => rank => size
@@ -926,6 +1024,7 @@ class LocalTensor(torch.Tensor):
 
     @staticmethod
     @torch._disable_dynamo
+    @_hide_from_torch_function
     def __new__(
         cls,
         local_tensors: dict[int, torch.Tensor],
@@ -980,16 +1079,40 @@ class LocalTensor(torch.Tensor):
         super().__init__()
 
     def __deepcopy__(self, memo: dict[Any, Any] | None) -> "LocalTensor":
-        local_tensors_copy = {
-            r: copy.deepcopy(t, memo) for r, t in self._local_tensors.items()
-        }
-        # pyrefly: ignore [bad-argument-type, bad-argument-count]
-        return LocalTensor(local_tensors_copy, self.requires_grad)
+        if memo is None:
+            memo = {}
+        if id(self) in memo:
+            return memo[id(self)]
+        fake_copy_mode: FakeCopyMode | None = None
+        if torch._C._is_torch_function_mode_enabled():
+            for i in range(torch._C._len_torch_function_stack() - 1, -1, -1):
+                mode = torch._C._get_function_stack_at(i)
+                if isinstance(mode, FakeCopyMode):
+                    fake_copy_mode = mode
+                    break
+        with _without_torch_function_modes():
+            ctx: contextlib.AbstractContextManager[Any] = (
+                fake_copy_mode
+                if fake_copy_mode is not None
+                else contextlib.nullcontext()
+            )
+            with ctx:
+                local_tensors_copy = {
+                    r: copy.deepcopy(t, memo) for r, t in self._local_tensors.items()
+                }
+            # pyrefly: ignore [bad-argument-type, bad-argument-count]
+            res = LocalTensor(local_tensors_copy, self.requires_grad)
+            memo[id(self)] = res
+            self._clear_non_serializable_cached_data()
+            if self.__dict__:
+                with ctx:
+                    res.__dict__ = copy.deepcopy(self.__dict__, memo)
+            return res
 
+    @_hide_from_torch_function
     def __repr__(self) -> str:  # type: ignore[override]
         parts = []
         for k, v in self._local_tensors.items():
-            # pyrefly: ignore [bad-argument-type]
             parts.append(f"  {k}: {v}")
         tensors_str = ",\n".join(parts)
         return f"LocalTensor(\n{tensors_str}\n)"
@@ -1017,9 +1140,10 @@ class LocalTensor(torch.Tensor):
         outer_size: torch.Size,
         outer_stride: tuple[int, ...],
     ) -> "LocalTensor":
-        assert flatten_spec is not None, (
-            "Expecting spec to be not None from `__tensor_flatten__` return value!"
-        )
+        if flatten_spec is None:
+            raise AssertionError(
+                "Expecting spec to be not None from `__tensor_flatten__` return value!"
+            )
         local_tensors = {
             _from_local_tensor_attr(a): t for a, t in inner_tensors.items()
         }
@@ -1028,6 +1152,7 @@ class LocalTensor(torch.Tensor):
 
     @classmethod
     @torch._disable_dynamo
+    @_hide_from_torch_function
     def __torch_dispatch__(  # type: ignore[override]
         cls,
         func: Any,
@@ -1046,9 +1171,8 @@ class LocalTensor(torch.Tensor):
                 local_tensor = arg
                 break
 
-        assert local_tensor is not None, (
-            "At least one of the arguments must be a LocalTensor"
-        )
+        if local_tensor is None:
+            raise AssertionError("At least one of the arguments must be a LocalTensor")
 
         # Check for unrecognized tensor subclasses (but allow regular tensors and scalars)
         has_unrecognized_types = _check_for_subclass(flat_args)
@@ -1064,6 +1188,7 @@ class LocalTensor(torch.Tensor):
         with LocalTensorMode(local_tensor._ranks):
             return func(*args, **kwargs)
 
+    @_hide_from_torch_function
     def numpy(self, *, force: bool = False) -> Any:
         if HAS_NUMPY:
             return self.reconcile().numpy(force=force)
@@ -1076,6 +1201,7 @@ class LocalTensor(torch.Tensor):
     ) -> torch.Tensor:
         return _LocalContiguous.apply(self, memory_format)
 
+    @_hide_from_torch_function
     def is_contiguous(
         self,
         memory_format: torch.memory_format = torch.contiguous_format,
@@ -1085,6 +1211,7 @@ class LocalTensor(torch.Tensor):
             for t in self._local_tensors.values()
         )
 
+    @_hide_from_torch_function
     def tolist(self) -> list[Any]:
         """
         Try to reconcile, if successful convert to list, otherwise if dtype is integer,
@@ -1106,6 +1233,7 @@ class LocalTensor(torch.Tensor):
 
         raise RuntimeError("Cannot convert local tensor to list")
 
+    @_hide_from_torch_function
     def reconcile(self) -> torch.Tensor:
         """
         Reconciles the LocalTensor into a single torch.Tensor by ensuring all local
@@ -1119,9 +1247,8 @@ class LocalTensor(torch.Tensor):
 
         # Force all local tensor shards across ranks to be the same
         equal_obj = self._equal_local_tensors()
-        assert isinstance(equal_obj, torch.Tensor), (
-            "LocalTensor shards must be the same to reconcile"
-        )
+        if not isinstance(equal_obj, torch.Tensor):
+            raise AssertionError("LocalTensor shards must be the same to reconcile")
         cl = equal_obj.clone().detach()
         cl.requires_grad_(self.requires_grad)
         return cl
@@ -1135,6 +1262,7 @@ class LocalTensor(torch.Tensor):
             return t1.shape
         return None
 
+    @_hide_from_torch_function
     def _sync_meta(self) -> None:
         with no_dispatch():
             (shape, strides, device, dtype, layout, extra_dispatch_keys) = (
@@ -1152,15 +1280,16 @@ class _LocalContiguous(torch.autograd.Function):
         input: LocalTensor,
         memory_format: torch.memory_format,
     ) -> LocalTensor:
-        # pyrefly: ignore [bad-argument-type]
-        return LocalTensor(
-            # pyrefly: ignore [bad-argument-count]
-            {
-                r: t.contiguous(memory_format=memory_format)
-                for r, t in input._local_tensors.items()
-            },
-            input.requires_grad,
-        )
+        with _without_torch_function_modes():
+            # pyrefly: ignore [bad-argument-type]
+            return LocalTensor(
+                # pyrefly: ignore [bad-argument-count]
+                {
+                    r: t.contiguous(memory_format=memory_format)
+                    for r, t in input._local_tensors.items()
+                },
+                input.requires_grad,
+            )
 
     @staticmethod
     def backward(  # type: ignore[override]
@@ -1207,6 +1336,8 @@ _PATCHED_RANDOM_FUNCTIONS: Sequence[tuple[str, str]] = (
     ("torch.initial_seed", "torch_initial_seed"),
 )
 
+_PATCHED_DIST_FUNCTIONS: Sequence[str] = ("get_rank",)
+
 
 class LocalTensorMode(TorchDispatchMode):
     """
@@ -1226,25 +1357,35 @@ class LocalTensorMode(TorchDispatchMode):
     functions over ranks.
     """
 
+    @classmethod
+    def ignore_compile_internals(cls) -> bool:
+        return True
+
     # What ranks this local tensor mode is operating over
     def __init__(self, ranks: int | frozenset[int]):
         if isinstance(ranks, int):
             # assume is world size
             self.ranks = frozenset(range(ranks))
         else:
-            assert isinstance(ranks, frozenset)
+            if not isinstance(ranks, frozenset):
+                raise AssertionError
             self.ranks = ranks
         self._disable = True
         # Used to store the patched DeviceMesh methods
         self._old_device_mesh_methods: dict[str, Callable[..., object]] | None = None
         # Used to store the patched "random" functions
         self._old_random_functions: dict[str, Callable[..., object]] = {}
+        # Used to store the patched dist functions
+        self._old_dist_functions: dict[str, Callable[..., object]] | None = None
         self._per_rank_rng_states: dict[
             int, tuple[torch.Tensor, dict[int, torch.Tensor]]
         ] = {}
-        # Cache for get_coordinate results, keyed by mesh id
-        # Protected by _coordinate_cache_lock for thread safety in MPMD contexts
-        self._coordinate_cache: dict[int, list[SymInt]] = {}
+        # Cache for get_coordinate results, keyed by the inputs used to compute them:
+        # (ndim, flattened rank map, layout).
+        # Protected by _coordinate_cache_lock for thread safety in MPMD contexts.
+        self._coordinate_cache: dict[
+            tuple[int, tuple, torch.distributed._mesh_layout._MeshLayout], list[SymInt]
+        ] = {}
         self._coordinate_cache_lock = threading.Lock()
 
     def __enter__(self) -> "LocalTensorMode":
@@ -1254,12 +1395,7 @@ class LocalTensorMode(TorchDispatchMode):
         # _distribute_region will compute correct per-shard offsets
         # but we want all ranks to start with the same state
         if not _is_in_fake_tensor_mode():
-            cpu_state, cuda_states = _get_rng_state()
-            for rank in self.ranks:
-                self._per_rank_rng_states[rank] = (
-                    cpu_state.clone(),
-                    {idx: state.clone() for idx, state in cuda_states.items()},
-                )
+            self._copy_rng_state_to_all_ranks()
 
         return super().__enter__()
 
@@ -1279,6 +1415,7 @@ class LocalTensorMode(TorchDispatchMode):
                 local_tensor_mode_list[-1].enable_()
         super().__exit__(exc_type, exc_val, exc_tb)
 
+    @_hide_from_torch_function
     def __torch_dispatch__(
         self,
         func: Any,
@@ -1305,6 +1442,44 @@ class LocalTensorMode(TorchDispatchMode):
             )
             return NotImplemented
 
+        # device_mesh::_runtime_compute_coordinate_on_dim is checked before the
+        # no-LocalTensor early return because compile-on-one-rank calls it with
+        # only a plain mesh-tensor argument, but the result must still vary per
+        # simulated rank under LocalTensorMode.
+        if (
+            not self._disable
+            and func.namespace == "device_mesh"
+            and func is torch.ops.device_mesh._runtime_compute_coordinate_on_dim.default
+        ):
+            from torch.fx.operator_schemas import normalize_function
+
+            normalized = normalize_function(
+                func,
+                args,
+                kwargs,
+                normalize_to_only_use_kwargs=True,
+            )
+            if normalized is None:
+                raise AssertionError(
+                    "LocalTensorMode could not normalize arguments for "
+                    "device_mesh::_runtime_compute_coordinate_on_dim"
+                )
+            full_mesh = normalized.kwargs["full_mesh"]
+            index = normalized.kwargs["index"]
+            rank_results: dict[int, int] = {}
+            for r in self.ranks:
+                mesh_tensor = DeviceMesh._get_mesh_tensor_from_full_mesh(
+                    full_mesh, current_rank=r
+                )
+                mesh_coords = DeviceMesh._compute_coordinates_from_mesh(mesh_tensor, r)
+                if mesh_coords is None:
+                    raise RuntimeError(
+                        f"Rank {r} not found in mesh tensor for "
+                        "_runtime_compute_coordinate_on_dim"
+                    )
+                rank_results[r] = mesh_coords[index]
+            return _combine_int_rank_results(rank_results)
+
         # Factory functions convert into LocalTensor, so we don't have to
         # transmute a Tensor into a LocalTensor if mutation happens...
         # But if you do an operation on a Tensor, do NOT wrap it into a
@@ -1317,9 +1492,11 @@ class LocalTensorMode(TorchDispatchMode):
         # For LocalTensors, verify they have compatible ranks
         for a in flat_args:
             if isinstance(a, LocalTensor):
-                assert a._ranks <= self.ranks, (
-                    f"Input LocalTensor {a} must be configured for a subset of the LocalTensorMode ranks {self.ranks}"
-                )
+                if a._ranks > self.ranks:
+                    raise AssertionError(
+                        f"Input LocalTensor {a} must be configured for a "
+                        f"subset of the LocalTensorMode ranks {self.ranks}"
+                    )
 
         if func.overloadpacket == torch.ops.aten.dim:
             return len(args[0]._size)
@@ -1395,6 +1572,7 @@ class LocalTensorMode(TorchDispatchMode):
 
         self._unpatch_device_mesh()
         self._unpatch_random_functions()
+        self._unpatch_dist()
         self._disable = True
 
     def enable_(self):
@@ -1403,6 +1581,7 @@ class LocalTensorMode(TorchDispatchMode):
 
         self._patch_device_mesh()
         self._patch_random_functions()
+        self._patch_dist()
         self._disable = False
 
     @contextlib.contextmanager
@@ -1430,7 +1609,7 @@ class LocalTensorMode(TorchDispatchMode):
 
     def rank_map(self, cb: Callable[[int], Tensor]) -> LocalTensor:
         """
-        Creates a LocalTensor instance by mapping rank id to ids local shard.
+        Creates a LocalTensor instance by mapping rank id to its local shard.
         """
 
         with self.disable():
@@ -1441,7 +1620,7 @@ class LocalTensorMode(TorchDispatchMode):
         self, tensor: LocalTensor, cb: Callable[[int, Tensor], Tensor | None]
     ) -> LocalTensor:
         """
-        Creates a LocalTensor instance by mapping rank id to ids local shard.
+        Creates a LocalTensor instance by mapping rank id to its local shard.
         """
 
         with self.disable():
@@ -1457,8 +1636,19 @@ class LocalTensorMode(TorchDispatchMode):
     def _any_local_rng_state(self) -> tuple[torch.Tensor, dict[int, torch.Tensor]]:
         return self._per_rank_rng_states[next(iter(self.ranks))]
 
+    @_hide_from_torch_function
+    def _copy_rng_state_to_all_ranks(self) -> None:
+        """Sets every rank's RNG state to a copy of the current global RNG state."""
+        cpu_state, cuda_states = _get_rng_state()
+        for rank in self.ranks:
+            self._per_rank_rng_states[rank] = (
+                cpu_state.clone(),
+                {idx: state.clone() for idx, state in cuda_states.items()},
+            )
+
     def _patch_device_mesh(self) -> None:
-        assert self._old_device_mesh_methods is None
+        if self._old_device_mesh_methods is not None:
+            raise AssertionError
         saved = {}
         for name in _PATCHED_DEVICE_MESH_METHODS:
             saved[name] = getattr(DeviceMesh, name)
@@ -1468,7 +1658,8 @@ class LocalTensorMode(TorchDispatchMode):
 
     def _unpatch_device_mesh(self) -> None:
         saved, self._old_device_mesh_methods = self._old_device_mesh_methods, None
-        assert saved is not None
+        if saved is None:
+            raise AssertionError
         for name, value in saved.items():
             setattr(DeviceMesh, name, value)
 
@@ -1497,6 +1688,27 @@ class LocalTensorMode(TorchDispatchMode):
                 mod = importlib.import_module(mod_name)
                 setattr(mod, attr_name, value)
 
+    def _patch_dist(self) -> None:
+        if self._old_dist_functions is not None:
+            raise AssertionError
+        import torch.distributed as dist
+
+        saved = {}
+        for name in _PATCHED_DIST_FUNCTIONS:
+            saved[name] = getattr(dist, name)
+            local = getattr(_LocalDist, name)
+            setattr(dist, name, local)
+        self._old_dist_functions = saved
+
+    def _unpatch_dist(self) -> None:
+        saved, self._old_dist_functions = self._old_dist_functions, None
+        if saved is None:
+            raise AssertionError
+        import torch.distributed as dist
+
+        for name, value in saved.items():
+            setattr(dist, name, value)
+
 
 class _LocalRandom:
     """
@@ -1524,12 +1736,7 @@ class _LocalRandom:
         result = _manual_seed_impl(seed)
 
         if lm is not None and len(lm._per_rank_rng_states) > 0:
-            cpu_state, cuda_states = _get_rng_state()
-            for rank in lm.ranks:
-                lm._per_rank_rng_states[rank] = (
-                    cpu_state.clone(),
-                    {idx: state.clone() for idx, state in cuda_states.items()},
-                )
+            lm._copy_rng_state_to_all_ranks()
 
         return result
 
@@ -1561,6 +1768,7 @@ class _LocalDeviceMesh:
     """
 
     @staticmethod
+    @_hide_from_torch_function
     def get_coordinate(self: DeviceMesh) -> list[SymInt] | None:
         # NB: In order to support submeshes the code below recreates for each
         # rank submesh with the same mesh dimensions as current mesh. We are
@@ -1568,18 +1776,20 @@ class _LocalDeviceMesh:
         # rank (therefore below we are patching get_rank method). We are trying to
         # limit the invasiveness of local tensor.
         lm = enabled_local_tensor_mode()
-        assert lm is not None, "Unexpectedly not in LocalTensorMode"
+        if lm is None:
+            raise AssertionError("Unexpectedly not in LocalTensorMode")
 
+        # Include all attributes used below in the cache key
+        cache_key = (self.ndim, self._flatten_rank_map, self._layout)
         # Check cache first (fast path without lock)
-        mesh_id = id(self)
-        if mesh_id in lm._coordinate_cache:
-            return lm._coordinate_cache[mesh_id]
+        if cache_key in lm._coordinate_cache:
+            return lm._coordinate_cache[cache_key]
 
         # Acquire lock for thread safety in MPMD contexts
         with lm._coordinate_cache_lock:
             # Double-check after acquiring lock
-            if mesh_id in lm._coordinate_cache:
-                return lm._coordinate_cache[mesh_id]
+            if cache_key in lm._coordinate_cache:
+                return lm._coordinate_cache[cache_key]
 
             coords: list[dict[int, int]] = [{} for _ in range(self.ndim)]
             # Clone rank_map to avoid "Cannot set version_counter for inference tensor"
@@ -1588,13 +1798,14 @@ class _LocalDeviceMesh:
             for r in lm.ranks:
                 rank_tensor = self._layout.remap_to_tensor(rank_map)
                 rank_coords = (rank_tensor == r).nonzero().tolist()
-                assert len(rank_coords) == 1
+                if len(rank_coords) != 1:
+                    raise AssertionError
                 for d, c in enumerate(rank_coords[0][1:]):
                     coords[d][r] = c
 
             out = [torch.SymInt(LocalIntNode(c)) for c in coords]
             # Cache the result
-            lm._coordinate_cache[mesh_id] = out
+            lm._coordinate_cache[cache_key] = out
             # The output contains coordinates for each of the ranks with respect to
             # their meshes formed from root mesh and selecting the same dimensions
             # as the current mesh.
@@ -1608,19 +1819,22 @@ class _LocalDeviceMesh:
     @staticmethod
     def _sym_get_coordinate(self: DeviceMesh, index: int) -> int:
         my_coordinate = self.get_coordinate()
-        assert my_coordinate is not None
+        if my_coordinate is None:
+            raise AssertionError
         return my_coordinate[index]
 
     @staticmethod
     def get_rank(self) -> int | SymInt:
         lm = enabled_local_tensor_mode()
-        assert lm is not None, "Unexpectedly not in LocalTensorMode"
+        if lm is None:
+            raise AssertionError("Unexpectedly not in LocalTensorMode")
         return torch.SymInt(LocalIntNode(local_ints={r: r for r in lm.ranks}))
 
     @staticmethod
     def get_local_rank(self, mesh_dim: int | str | None = None) -> int | SymInt:
         lm = enabled_local_tensor_mode()
-        assert lm is not None, "Unexpectedly not in LocalTensorMode"
+        if lm is None:
+            raise AssertionError("Unexpectedly not in LocalTensorMode")
 
         if self.ndim > 1 and mesh_dim is None:
             raise RuntimeError(
@@ -1637,8 +1851,34 @@ class _LocalDeviceMesh:
         # get_coordinate returns a list of SymInt, one per mesh dimension
         # We need to extract the coordinate for the specified mesh_dim
         coords = _LocalDeviceMesh.get_coordinate(self)
-        assert coords is not None
+        if coords is None:
+            raise AssertionError
         return coords[mesh_dim]
+
+
+class _LocalDist:
+    """
+    Holds implementations of torch.distributed functions that must be patched while
+    running under LocalTensorMode.
+    """
+
+    @staticmethod
+    def get_rank(group: "ProcessGroup | None" = None) -> "int | SymInt":
+        import torch.distributed as dist
+
+        lm = enabled_local_tensor_mode()
+        if lm is None:
+            raise AssertionError("Unexpectedly not in LocalTensorMode")
+        if group is None or group is dist.GroupMember.WORLD:
+            return torch.SymInt(LocalIntNode({r: r for r in lm.ranks}))
+        from ._c10d import _prepare_collective_groups
+
+        ranks, group_offsets = _prepare_collective_groups(group)
+        mapping: dict[int, int] = {}
+        for group_offset in group_offsets:
+            for local_rank, r in enumerate(ranks):
+                mapping[group_offset + r] = local_rank
+        return torch.SymInt(LocalIntNode(mapping))
 
 
 def reconcile_args(args: Any, kwargs: dict[str, Any] | None = None) -> Any:
@@ -1736,6 +1976,42 @@ def maybe_run_for_local_tensor(func: Callable[_P, _R]) -> Callable[_P, _R]:
     return wrapper
 
 
+def rank_map(cb: Callable[[int], Tensor]) -> Tensor:
+    """
+    Creates a tensor by mapping a callback over the current rank.
+
+    Under LocalTensorMode, calls cb(rank) for each simulated rank and returns
+    a LocalTensor. In real distributed (no LocalTensorMode), calls
+    cb(dist.get_rank()) and returns a plain Tensor.
+    """
+    lm = enabled_local_tensor_mode()
+    if lm is not None:
+        return lm.rank_map(cb)
+    else:
+        return cb(dist.get_rank())
+
+
+def tensor_map(tensor: Tensor, cb: Callable[[int, Tensor], Tensor | None]) -> Tensor:
+    """
+    Transforms a tensor by mapping a callback over the current rank and its
+    local shard.
+
+    Under LocalTensorMode, calls cb(rank, shard) for each simulated rank and
+    returns a LocalTensor. In real distributed (no LocalTensorMode), calls
+    cb(dist.get_rank(), tensor) and returns the result directly.
+    """
+    lm = enabled_local_tensor_mode()
+    if lm is not None:
+        if not isinstance(tensor, LocalTensor):
+            raise AssertionError(f"Expected LocalTensor, got {type(tensor)}")
+        return lm.tensor_map(tensor, cb)
+    else:
+        r = cb(dist.get_rank(), tensor)
+        if r is None:
+            raise AssertionError("callback returned None")
+        return r
+
+
 def maybe_disable_local_tensor_mode() -> contextlib.AbstractContextManager:
     """
     Context manager that disables LocalTensorMode for the duration of the context.
@@ -1830,7 +2106,7 @@ class _ExceptionRaisingThread(threading.Thread):
     def run(self):
         try:
             super().run()
-        except BaseException as e:  # noqa: B036
+        except BaseException as e:
             self.exception = e
 
     def join(self, timeout=None):
@@ -1871,7 +2147,8 @@ class LocalRunnerMode:
 
     def __enter__(self) -> "LocalRunnerMode":
         global _LOCAL_RUNNER_MODE
-        assert _LOCAL_RUNNER_MODE is None, "LocalRunnerMode is already running"
+        if _LOCAL_RUNNER_MODE is not None:
+            raise AssertionError("LocalRunnerMode is already running")
         _LOCAL_RUNNER_MODE = self
 
         global _PROCESS_MODE
@@ -1913,9 +2190,8 @@ class LocalRunnerMode:
         self._run_lock.release()
 
     def _assert_holds_run_lock(self) -> None:
-        assert self._run_id == LocalRunnerMode.runner_context.id, (
-            "Calling thread does not hold the run lock"
-        )
+        if self._run_id != LocalRunnerMode.runner_context.id:
+            raise AssertionError("Calling thread does not hold the run lock")
 
     def _get_recv_object(self, src: int, dst: int) -> object | None:
         peers = [src] if src != -1 else list(self._ranks)
@@ -1928,7 +2204,8 @@ class LocalRunnerMode:
         return None
 
     def _signal_send(self, src: int, dst: int, obj: object) -> None:
-        assert obj is not None, "Cannot signal None"
+        if obj is None:
+            raise AssertionError("Cannot signal None")
         # Only a single thread a time executes so it is safe to mutate
         # read objects queue (executing thread is already holding the lock)
         self._recv_objects[dst][src].put(obj)
@@ -1950,7 +2227,8 @@ class LocalRunnerMode:
     @staticmethod
     def current() -> "LocalRunnerMode":
         global _LOCAL_RUNNER_MODE
-        assert _LOCAL_RUNNER_MODE is not None, "LocalRunnerMode is not enabled"
+        if _LOCAL_RUNNER_MODE is None:
+            raise AssertionError("LocalRunnerMode is not enabled")
         return _LOCAL_RUNNER_MODE
 
 
@@ -1965,9 +2243,8 @@ class _LocalPhiloxState:
     """
 
     def __init__(self, state: torch.Tensor):
-        assert isinstance(state, LocalTensor), (
-            "_LocalPhiloxState requires a LocalTensor"
-        )
+        if not isinstance(state, LocalTensor):
+            raise AssertionError("_LocalPhiloxState requires a LocalTensor")
         self._local_tensor = state
         self._per_rank_states = {
             rank: local_state.to("cpu")
@@ -2048,7 +2325,8 @@ class _LocalPhiloxState:
         if not enabled_local_tensor_mode():
             return
 
-        assert hasattr(self, "_per_rank_offsets")
+        if not hasattr(self, "_per_rank_offsets"):
+            raise AssertionError
 
         for rank in sorted(self._per_rank_states.keys()):
             offset_value = self._per_rank_offsets[rank]

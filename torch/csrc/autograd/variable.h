@@ -7,8 +7,9 @@
 #include <torch/csrc/autograd/edge.h>
 #include <torch/csrc/autograd/forward_grad.h>
 #include <torch/csrc/autograd/function_hook.h>
+#include <torch/csrc/autograd/node.h>
 
-#include <ATen/NamedTensorUtils.h>
+#include <ATen/Context.h>
 #include <ATen/core/Tensor.h>
 #include <ATen/core/VariableHooksInterface.h>
 #include <c10/util/Exception.h>
@@ -48,8 +49,6 @@ namespace torch::autograd {
 inline bool isDifferentiableType(at::ScalarType t) {
   return isFloatingType(t) || isComplexType(t);
 }
-
-struct Node;
 
 ///~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 ///                                Variable
@@ -124,19 +123,19 @@ TORCH_API AutogradMeta* materialize_autograd_meta(
 /// leaf variables. Interior variables should call `set_gradient_edge()`.
 TORCH_API void set_grad_accumulator(
     const Variable& /*self*/,
-    std::weak_ptr<Node> grad_accumulator);
+    c10::weak_intrusive_ptr<Node> grad_accumulator);
 
 /// Attempts to get a pointer to the gradient accumulator of the `Variable`,
 /// if it still exists. If the gradient accumulator function has been
 /// destroyed, returns a `nullptr`.
-TORCH_API std::shared_ptr<Node> try_get_grad_accumulator(
+TORCH_API c10::intrusive_ptr<Node> try_get_grad_accumulator(
     const Variable& /*self*/);
-TORCH_API std::shared_ptr<Node> try_get_grad_accumulator(
+TORCH_API c10::intrusive_ptr<Node> try_get_grad_accumulator(
     const at::TensorBase& /*self*/);
 
 /// Gets the gradient accumulator of the `Variable` if it has one, or else
 /// create one on the fly and return it.
-TORCH_API std::shared_ptr<Node> grad_accumulator(const Variable& /*self*/);
+TORCH_API c10::intrusive_ptr<Node> grad_accumulator(const Variable& /*self*/);
 
 /// Returns the "canonical" gradient edge of this `Variable`, i.e. either the
 /// gradient function if this is an interior `Variable`, or the gradient
@@ -165,7 +164,13 @@ TORCH_API void set_gradient_edge(const Variable& /*self*/, Edge edge);
 /// For View Variables:
 /// Called after in-place modifications. Modifies the grad_fn of the base
 /// Variable.
-TORCH_API void rebase_history(const Variable& /*self*/, Edge gradient_edge);
+///
+/// Returns the node that was actually attached as the new history: the
+/// CopySlices node for views, otherwise the passed-in function. Callers use
+/// it to fire node creation hooks on the composed node.
+TORCH_API c10::intrusive_ptr<Node> rebase_history(
+    const Variable& /*self*/,
+    Edge gradient_edge);
 
 /// Gets the raw gradient function pointer, whatever it currently is.
 TORCH_API Node* grad_fn_unsafe(const Variable& /*self*/);
@@ -228,8 +233,8 @@ struct TORCH_API AutogradMeta : public c10::AutogradMetaInterface {
   std::string name_;
 
   Variable grad_;
-  std::shared_ptr<Node> grad_fn_;
-  std::weak_ptr<Node> grad_accumulator_;
+  c10::intrusive_ptr<Node> grad_fn_;
+  c10::weak_intrusive_ptr<Node> grad_accumulator_;
 
   // This field is used to store all the forward AD gradients
   // associated with this AutogradMeta (and the Tensor it corresponds to)
@@ -333,7 +338,7 @@ struct TORCH_API AutogradMeta : public c10::AutogradMetaInterface {
       bool requires_grad = false,
       Edge gradient_edge = Edge())
       : grad_fn_(std::move(gradient_edge.function)),
-
+        grad_accumulator_(c10::intrusive_ptr<Node>()),
         output_nr_(gradient_edge.input_nr) {
     // set_requires_grad also checks error conditions.
     if (requires_grad) {
@@ -488,7 +493,7 @@ struct TORCH_API ViewInfo {
   /// The "base" and "tensor" are respectively the input and output of the
   /// differentiable view function that happened. They are required to properly
   /// set the optional view_fn_ when it is not provided. The "view_func", if
-  /// provided, should be a function that allows to re-do the view between
+  /// provided, should be a function that allows re-doing the view between
   /// "base" and "tensor".
   ViewInfo chain(
       const Variable& base,
@@ -525,7 +530,7 @@ struct TORCH_API ViewInfo {
 ///
 /// Differentiable Views
 /// ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-/// This class allows to track both forward and backward AD differentiable
+/// This class allows tracking both forward and backward AD differentiable
 /// views. These views can have different base as non-differentiable view for
 /// forward and backward mode AD are not the same.
 ///
@@ -654,7 +659,7 @@ struct TORCH_API ViewInfo {
 /// Such views include:
 ///   1. Views created from .detach()
 ///   2. Views that are non-differentiable by its nature.
-///      E.g., `sparse_tensor.indices()` is a integral view on a (possibly)
+///      E.g., `sparse_tensor.indices()` is an integral view on a (possibly)
 ///      floating point tensor.
 ///      See top of `derivatives.yaml` on how to specify that outputs of a
 ///      function are non-differentiable.
@@ -737,6 +742,11 @@ struct TORCH_API DifferentiableViewMeta : public AutogradMeta {
   //      - forward_info_.has_value() == false
   bool shared_view_info_;
 
+  // Cache the strongest original view override so grad_fn rebuilds need not
+  // walk the view chain. Keep mutations out of this field: their overrides
+  // apply to the current rebuild, not to later ones.
+  std::optional<at::DeterministicAlgorithmsSetting> view_chain_override_;
+
   /// The two following fields are extra information that we track to ensure
   /// that any operation on this backward view is valid.
 
@@ -752,6 +762,16 @@ struct TORCH_API DifferentiableViewMeta : public AutogradMeta {
   bool requires_grad() const override {
     return requires_grad_ || grad_fn_ ||
         (has_bw_view() && get_backward_view().base_.requires_grad());
+  }
+
+  auto view_chain_override() const {
+    return view_chain_override_;
+  }
+
+  // Called only while constructing a view of another view.
+  void inherit_view_chain_override(const DifferentiableViewMeta& parent) {
+    view_chain_override_ = at::stricterDeterministicOverride(
+        parent.view_chain_override_, view_chain_override_);
   }
 
   bool shared_view_info() const {
@@ -843,7 +863,8 @@ inline Variable make_variable_differentiable_view(
     std::optional<ViewInfo> forward_info,
     bool shared_view_info,
     CreationMeta creation_meta,
-    bool allow_tensor_metadata_change = true) {
+    bool allow_tensor_metadata_change = true,
+    const DifferentiableViewMeta* parent_view_meta = nullptr) {
   if (data.defined()) {
     TORCH_CHECK(
         data.getIntrusivePtr()->autograd_meta() == nullptr,
@@ -858,12 +879,16 @@ inline Variable make_variable_differentiable_view(
         "If this doesn't seem applicable, please file a bug to PyTorch.");
     at::TensorImpl* data_impl = data.unsafeGetTensorImpl();
     data_impl->set_allow_tensor_metadata_change(allow_tensor_metadata_change);
-    data_impl->set_autograd_meta(std::make_unique<DifferentiableViewMeta>(
+    auto meta = std::make_unique<DifferentiableViewMeta>(
         data_impl,
         std::move(backward_info),
         std::move(forward_info),
         shared_view_info,
-        creation_meta));
+        creation_meta);
+    if (parent_view_meta && meta->has_bw_view()) {
+      meta->inherit_view_chain_override(*parent_view_meta);
+    }
+    data_impl->set_autograd_meta(std::move(meta));
     return data;
   }
   return Variable();
@@ -961,7 +986,7 @@ struct VariableHooks final : at::impl::VariableHooksInterface {
       const at::TensorBase& /*self*/ /*unused*/) const override;
   at::TensorBase variable_data(
       const at::TensorBase& /*self*/ /*unused*/) const override;
-  const std::shared_ptr<torch::autograd::Node>& grad_fn(
+  const c10::intrusive_ptr<torch::autograd::Node>& grad_fn(
       const at::TensorBase& /*self*/ /*unused*/) const override;
   unsigned _register_hook(
       const at::TensorBase& /*self*/ /*unused*/,

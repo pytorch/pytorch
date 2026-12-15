@@ -30,7 +30,7 @@ DistilBertForMaskedLM,pass,0
 
 
 
-DistillGPT2,pass,2
+DistillGPT2,pass,3
 
 
 
@@ -86,6 +86,10 @@ Qwen/Qwen3-0.6B,pass,0
 
 
 
+Qwen/Qwen3.5-0.8B,pass,0
+
+
+
 RobertaForCausalLM,pass,0
 
 
@@ -122,4 +126,4 @@ meta-llama/Llama-3.2-1B,pass,0
 
 
 
-openai/whisper-tiny,pass,5
+openai/whisper-tiny,pass,0

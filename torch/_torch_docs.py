@@ -241,6 +241,15 @@ Example::
 )
 
 add_docstr(
+    torch.abs_,
+    r"""
+abs_(input) -> Tensor
+
+In-place version of :func:`torch.abs`
+""",
+)
+
+add_docstr(
     torch.absolute,
     r"""
 absolute(input: Tensor, *, out: Optional[Tensor]) -> Tensor
@@ -277,11 +286,29 @@ Example::
 )
 
 add_docstr(
+    torch.acos_,
+    r"""
+acos_(input) -> Tensor
+
+In-place version of :func:`torch.acos`
+""",
+)
+
+add_docstr(
     torch.arccos,
     r"""
 arccos(input: Tensor, *, out: Optional[Tensor]) -> Tensor
 
 Alias for :func:`torch.acos`.
+""",
+)
+
+add_docstr(
+    torch.arccos_,
+    r"""
+arccos_(input) -> Tensor
+
+In-place version of :func:`torch.arccos`
 """,
 )
 
@@ -317,11 +344,29 @@ Example::
 )
 
 add_docstr(
+    torch.acosh_,
+    r"""
+acosh_(input) -> Tensor
+
+In-place version of :func:`torch.acosh`
+""",
+)
+
+add_docstr(
     torch.arccosh,
     r"""
 arccosh(input: Tensor, *, out: Optional[Tensor]) -> Tensor
 
 Alias for :func:`torch.acosh`.
+""",
+)
+
+add_docstr(
+    torch.arccosh_,
+    r"""
+arccosh_(input) -> Tensor
+
+In-place version of :func:`torch.arccosh`
 """,
 )
 
@@ -339,7 +384,7 @@ add_docstr(
     r"""
 index_copy(input: Tensor, dim: int, index: Tensor, source: Tensor, *, out: Optional[Tensor]) -> Tensor
 
-See :meth:`~Tensor.index_add_` for function description.
+See :meth:`~Tensor.index_copy_` for function description.
 """,
 )
 
@@ -547,7 +592,7 @@ Example::
 add_docstr(
     torch.addmm,
     r"""
-addmm(input, mat1, mat2, out_dtype=None, *, beta=1, alpha=1, out=None) -> Tensor
+addmm(input, mat1, mat2, *, beta=1, alpha=1, out=None) -> Tensor
 
 Performs a matrix multiplication of the matrices :attr:`mat1` and :attr:`mat2`.
 The matrix :attr:`input` is added to the final result.
@@ -584,9 +629,6 @@ Args:
     input (Tensor): matrix to be added
     mat1 (Tensor): the first matrix to be matrix multiplied
     mat2 (Tensor): the second matrix to be matrix multiplied
-    out_dtype (dtype, optional): the dtype of the output tensor,
-        Supported only on CUDA and for torch.float32 given
-        torch.float16/torch.bfloat16 input dtypes
 
 Keyword args:
     beta (Number, optional): multiplier for :attr:`input` (:math:`\beta`)
@@ -601,6 +643,24 @@ Example::
     >>> torch.addmm(M, mat1, mat2)
     tensor([[-4.8716,  1.4671, -1.3746],
             [ 0.7573, -3.9555, -2.8681]])
+
+.. function:: addmm(input, mat1, mat2, out_dtype, *, beta=1, alpha=1, out=None) -> Tensor
+   :noindex:
+
+Args:
+    input (Tensor): matrix to be added
+    mat1 (Tensor): the first matrix to be matrix multiplied
+    mat2 (Tensor): the second matrix to be matrix multiplied
+    out_dtype (dtype): the dtype of the output tensor.
+        On CUDA and XPU, only ``torch.float32`` is supported given
+        ``torch.float16``/``torch.bfloat16`` input dtypes. Other backends
+        (including out-of-tree accelerators) may support additional
+        input/output dtype combinations.
+
+Keyword args:
+    beta (Number, optional): multiplier for :attr:`input` (:math:`\beta`)
+    alpha (Number, optional): multiplier for :math:`mat1 @ mat2` (:math:`\alpha`)
+    {out}
 """.format(**common_args, **tf32_notes, **rocm_fp16_notes, **sparse_support_notes),
 )
 
@@ -713,6 +773,15 @@ Example::
     >>> torch.addmv(M, mat, vec)
     tensor([-0.3768, -5.5565])
 """.format(**common_args),
+)
+
+add_docstr(
+    torch.addmv_,
+    r"""
+addmv_(input, mat, vec, *, beta=1, alpha=1) -> Tensor
+
+In-place version of :func:`torch.addmv`
+""",
 )
 
 add_docstr(
@@ -891,7 +960,7 @@ Example::
    :noindex:
 
 For each row of :attr:`input` in the given dimension :attr:`dim`,
-returns `True` if any element in the row evaluate to `True` and `False` otherwise.
+returns `True` if any element in the row evaluates to `True` and `False` otherwise.
 
 {keepdim_details}
 
@@ -958,7 +1027,7 @@ Create a view of an existing `torch.Tensor` :attr:`input` with specified
 .. warning::
     Prefer using other view functions, like :meth:`torch.Tensor.view` or
     :meth:`torch.Tensor.expand`, to setting a view's strides manually with
-    `as_strided`, as this function will throw an error on non-standard Pytorch
+    `as_strided`, as this function will throw an error on non-standard PyTorch
     backends (that do not have a concept of stride) and the result will depend
     on the current layout in memory. The constructed view must only refer to
     elements within the Tensor's storage or a runtime error will be thrown.
@@ -988,6 +1057,24 @@ Example::
     tensor([[0.6291, 0.1586],
             [1.0795, 2.1939]])
 """.format(**common_args),
+)
+
+add_docstr(
+    torch.alpha_dropout_,
+    r"""
+alpha_dropout_(input, p, train) -> Tensor
+
+In-place version of :func:`torch.alpha_dropout`
+""",
+)
+
+add_docstr(
+    torch.as_strided_,
+    r"""
+as_strided_(input, size, stride, storage_offset=None) -> Tensor
+
+In-place version of :func:`torch.as_strided`
+""",
 )
 
 add_docstr(
@@ -1071,11 +1158,29 @@ Example::
 )
 
 add_docstr(
+    torch.asin_,
+    r"""
+asin_(input) -> Tensor
+
+In-place version of :func:`torch.asin`
+""",
+)
+
+add_docstr(
     torch.arcsin,
     r"""
 arcsin(input: Tensor, *, out: Optional[Tensor]) -> Tensor
 
 Alias for :func:`torch.asin`.
+""",
+)
+
+add_docstr(
+    torch.arcsin_,
+    r"""
+arcsin_(input) -> Tensor
+
+In-place version of :func:`torch.arcsin`
 """,
 )
 
@@ -1107,11 +1212,29 @@ Example::
 )
 
 add_docstr(
+    torch.asinh_,
+    r"""
+asinh_(input) -> Tensor
+
+In-place version of :func:`torch.asinh`
+""",
+)
+
+add_docstr(
     torch.arcsinh,
     r"""
 arcsinh(input: Tensor, *, out: Optional[Tensor]) -> Tensor
 
 Alias for :func:`torch.asinh`.
+""",
+)
+
+add_docstr(
+    torch.arcsinh_,
+    r"""
+arcsinh_(input) -> Tensor
+
+In-place version of :func:`torch.arcsinh`
 """,
 )
 
@@ -1143,11 +1266,29 @@ Example::
 )
 
 add_docstr(
+    torch.atan_,
+    r"""
+atan_(input) -> Tensor
+
+In-place version of :func:`torch.atan`
+""",
+)
+
+add_docstr(
     torch.arctan,
     r"""
 arctan(input: Tensor, *, out: Optional[Tensor]) -> Tensor
 
 Alias for :func:`torch.atan`.
+""",
+)
+
+add_docstr(
+    torch.arctan_,
+    r"""
+arctan_(input) -> Tensor
+
+In-place version of :func:`torch.arctan`
 """,
 )
 
@@ -1224,6 +1365,15 @@ Example::
 )
 
 add_docstr(
+    torch.atanh_,
+    r"""
+atanh_(input) -> Tensor
+
+In-place version of :func:`torch.atanh`
+""",
+)
+
+add_docstr(
     torch.arctanh,
     r"""
 arctanh(input: Tensor, *, out: Optional[Tensor]) -> Tensor
@@ -1233,9 +1383,18 @@ Alias for :func:`torch.atanh`.
 )
 
 add_docstr(
+    torch.arctanh_,
+    r"""
+arctanh_(input) -> Tensor
+
+In-place version of :func:`torch.arctanh`
+""",
+)
+
+add_docstr(
     torch.asarray,
     r"""
-asarray(obj: Any, *, dtype: Optional[dtype], device: Optional[DeviceLikeType], copy: Optional[bool] = None, requires_grad: bool = False) -> Tensor # noqa: B950
+asarray(obj: Any, *, dtype: Optional[dtype], device: Optional[DeviceLikeType], copy: Optional[bool] = None, requires_grad: Optional[bool] = None) -> Tensor # noqa: B950
 
 Converts :attr:`obj` to a tensor.
 
@@ -1249,20 +1408,23 @@ Converts :attr:`obj` to a tensor.
 6. a sequence of scalars
 
 When :attr:`obj` is a tensor, NumPy array, or DLPack capsule the returned tensor will,
-by default, not require a gradient, have the same datatype as :attr:`obj`, be on the
-same device, and share memory with it. These properties can be controlled with the
-:attr:`dtype`, :attr:`device`, :attr:`copy`, and :attr:`requires_grad` keyword arguments.
-If the returned tensor is of a different datatype, on a different device, or a copy is
-requested then it will not share its memory with :attr:`obj`. If :attr:`requires_grad`
-is ``True`` then the returned tensor will require a gradient, and if :attr:`obj` is
-also a tensor with an autograd history then the returned tensor will have the same history.
+by default, have the same requires_grad as :attr:`obj` (defaulting to False), have the
+same datatype, be on the same device, and share memory with it. These properties can be
+controlled with the :attr:`dtype`, :attr:`device`, :attr:`copy`, and
+:attr:`requires_grad` keyword arguments. If the returned tensor is of a different
+datatype, on a different device, or a copy is requested then it will not share its
+memory with :attr:`obj`. If :attr:`requires_grad` is ``True`` (or ``None``, and
+:attr:`obj` was a tensor with requires_grad set), then the returned tensor will require
+a gradient, and if :attr:`obj` is also a tensor with an autograd history then the
+returned tensor will have the same history.
 
 When :attr:`obj` is not a tensor, NumPy array, or DLPack capsule but implements Python's
 buffer protocol then the buffer is interpreted as an array of bytes grouped according to
-the size of the datatype passed to the :attr:`dtype` keyword argument. (If no datatype is
-passed then the default floating point datatype is used, instead.) The returned tensor
-will have the specified datatype (or default floating point datatype if none is specified)
-and, by default, be on the CPU device and share memory with the buffer.
+the size of the datatype passed to the :attr:`dtype` keyword argument. If no :attr:`dtype`
+is passed then it is inferred from the buffer's format, and an error is raised if the
+format cannot be mapped to a PyTorch datatype, in which case :attr:`dtype` must be passed
+explicitly. The returned tensor will have the specified (or inferred) datatype and, by
+default, be on the CPU device and share memory with the buffer.
 
 When :attr:`obj` is a NumPy scalar, the returned tensor will be a 0-dimensional tensor on
 the CPU and that doesn't share its memory (i.e. ``copy=True``). By default datatype will
@@ -1298,10 +1460,10 @@ Keyword args:
            Default: ``None``, which causes the device of :attr:`obj` to be used. Or, if
            :attr:`obj` is a Python sequence, the current default device will be used.
     requires_grad (bool, optional): whether the returned tensor requires grad.
-           Default: ``False``, which causes the returned tensor not to require a gradient.
-           If ``True``, then the returned tensor will require a gradient, and if :attr:`obj`
-           is also a tensor with an autograd history then the returned tensor will have
-           the same history.
+           Default: ``None``, which causes requires_grad for the returned tensor to be
+           inferred from :attr:`obj`. If ``True``, then the returned tensor will require
+           a gradient, and if :attr:`obj` is also a tensor with an autograd history then
+           the returned tensor will have the same history.
 
 Example::
 
@@ -1320,12 +1482,16 @@ Example::
     >>> b
     tensor([3., 4., 5.], grad_fn=<AddBackward0>)
     >>> # Shares memory with tensor 'b', with no grad
-    >>> c = torch.asarray(b)
+    >>> c = torch.asarray(b, requires_grad=False)
     >>> c
     tensor([3., 4., 5.])
     >>> # Shares memory with tensor 'b', retaining autograd history
     >>> d = torch.asarray(b, requires_grad=True)
     >>> d
+    tensor([3., 4., 5.], grad_fn=<AddBackward0>)
+    >>> # Shares memory with tensor 'b', retaining autograd history
+    >>> e = torch.asarray(b)
+    >>> e
     tensor([3., 4., 5.], grad_fn=<AddBackward0>)
 
     >>> array = numpy.array([1, 2, 3])
@@ -1347,7 +1513,7 @@ Example::
 add_docstr(
     torch.baddbmm,
     r"""
-baddbmm(input, batch1, batch2, out_dtype=None, *, beta=1, alpha=1, out=None) -> Tensor
+baddbmm(input, batch1, batch2, *, beta=1, alpha=1, out=None) -> Tensor
 
 Performs a batch matrix-matrix product of matrices in :attr:`batch1`
 and :attr:`batch2`.
@@ -1381,9 +1547,6 @@ Args:
     input (Tensor): the tensor to be added
     batch1 (Tensor): the first batch of matrices to be multiplied
     batch2 (Tensor): the second batch of matrices to be multiplied
-    out_dtype (dtype, optional): the dtype of the output tensor,
-        Supported only on CUDA and for torch.float32 given
-        torch.float16/torch.bfloat16 input dtypes
 
 Keyword args:
     beta (Number, optional): multiplier for :attr:`input` (:math:`\beta`)
@@ -1397,6 +1560,24 @@ Example::
     >>> batch2 = torch.randn(10, 4, 5)
     >>> torch.baddbmm(M, batch1, batch2).size()
     torch.Size([10, 3, 5])
+
+.. function:: baddbmm(input, batch1, batch2, out_dtype, *, beta=1, alpha=1, out=None) -> Tensor
+   :noindex:
+
+Args:
+    input (Tensor): the tensor to be added
+    batch1 (Tensor): the first batch of matrices to be multiplied
+    batch2 (Tensor): the second batch of matrices to be multiplied
+    out_dtype (dtype): the dtype of the output tensor.
+        On CUDA and XPU, only ``torch.float32`` is supported given
+        ``torch.float16``/``torch.bfloat16`` input dtypes. Other backends
+        (including out-of-tree accelerators) may support additional
+        input/output dtype combinations.
+
+Keyword args:
+    beta (Number, optional): multiplier for :attr:`input` (:math:`\beta`)
+    alpha (Number, optional): multiplier for :math:`\text{{batch1}} \mathbin{{@}} \text{{batch2}}` (:math:`\alpha`)
+    {out}
 """.format(**common_args, **tf32_notes, **rocm_fp16_notes),
 )
 
@@ -1526,7 +1707,7 @@ Example::
 add_docstr(
     torch.bmm,
     r"""
-bmm(input, mat2, out_dtype=None, *, out=None) -> Tensor
+bmm(input, mat2, *, out=None) -> Tensor
 
 Performs a batch matrix-matrix product of matrices stored in :attr:`input`
 and :attr:`mat2`.
@@ -1552,9 +1733,6 @@ If :attr:`input` is a :math:`(b \times n \times m)` tensor, :attr:`mat2` is a
 Args:
     input (Tensor): the first batch of matrices to be multiplied
     mat2 (Tensor): the second batch of matrices to be multiplied
-    out_dtype (dtype, optional): the dtype of the output tensor,
-        Supported only on CUDA and for torch.float32 given
-        torch.float16/torch.bfloat16 input dtypes
 
 Keyword Args:
     {out}
@@ -1566,6 +1744,21 @@ Example::
     >>> res = torch.bmm(input, mat2)
     >>> res.size()
     torch.Size([10, 3, 5])
+
+.. function:: bmm(input, mat2, out_dtype, *, out=None) -> Tensor
+   :noindex:
+
+Args:
+    input (Tensor): the first batch of matrices to be multiplied
+    mat2 (Tensor): the second batch of matrices to be multiplied
+    out_dtype (dtype): the dtype of the output tensor.
+        On CUDA and XPU, only ``torch.float32`` is supported given
+        ``torch.float16``/``torch.bfloat16`` input dtypes. Other backends
+        (including out-of-tree accelerators) may support additional
+        input/output dtype combinations.
+
+Keyword Args:
+    {out}
 """.format(**common_args, **tf32_notes, **rocm_fp16_notes),
 )
 
@@ -1894,25 +2087,32 @@ along dimension :attr:`dim` according to the indices or number of sections speci
 by :attr:`indices_or_sections`. This function is based on NumPy's
 :func:`numpy.array_split`.
 
+.. function:: tensor_split(input, sections, dim=0) -> List of Tensors
+   :noindex:
+
+   Splits :attr:`input` into :attr:`sections` sections along dimension :attr:`dim`.
+   If :attr:`input` is divisible by :attr:`sections` along dimension :attr:`dim`, each
+   section will be of equal size, :code:`input.size(dim) / sections`. If :attr:`input`
+   is not divisible by :attr:`sections`, the sizes of the first
+   :code:`int(input.size(dim) % sections)` sections will have size
+   :code:`int(input.size(dim) / sections) + 1`, and the rest will have size
+   :code:`int(input.size(dim) / sections)`.
+
+   :attr:`sections` can also be a zero-dimensional long tensor.
+
+.. function:: tensor_split(input, indices, dim=0) -> List of Tensors
+   :noindex:
+
+   Splits :attr:`input` along dimension :attr:`dim` at each of the indices in
+   :attr:`indices`. For instance, :code:`indices=[2, 3]` and :code:`dim=0`
+   would result in the tensors :code:`input[:2]`, :code:`input[2:3]`, and
+   :code:`input[3:]`.
+
+   :attr:`indices` can be a list or tuple of ints, or a one-dimensional long
+   tensor on the CPU.
+
 Args:
     input (Tensor): the tensor to split
-    indices_or_sections (Tensor, int or list or tuple of ints):
-        If :attr:`indices_or_sections` is an integer ``n`` or a zero dimensional long tensor
-        with value ``n``, :attr:`input` is split into ``n`` sections along dimension :attr:`dim`.
-        If :attr:`input` is divisible by ``n`` along dimension :attr:`dim`, each
-        section will be of equal size, :code:`input.size(dim) / n`. If :attr:`input`
-        is not divisible by ``n``, the sizes of the first :code:`int(input.size(dim) % n)`
-        sections will have size :code:`int(input.size(dim) / n) + 1`, and the rest will
-        have size :code:`int(input.size(dim) / n)`.
-
-        If :attr:`indices_or_sections` is a list or tuple of ints, or a one-dimensional long
-        tensor, then :attr:`input` is split along dimension :attr:`dim` at each of the indices
-        in the list, tuple or tensor. For instance, :code:`indices_or_sections=[2, 3]` and :code:`dim=0`
-        would result in the tensors :code:`input[:2]`, :code:`input[2:3]`, and :code:`input[3:]`.
-
-        If :attr:`indices_or_sections` is a tensor, it must be a zero-dimensional or one-dimensional
-        long tensor on the CPU.
-
     dim (int, optional): dimension along which to split the tensor. Default: ``0``
 
 Example::
@@ -2427,6 +2627,15 @@ Example::
 )
 
 add_docstr(
+    torch.ceil_,
+    r"""
+ceil_(input) -> Tensor
+
+In-place version of :func:`torch.ceil`
+""",
+)
+
+add_docstr(
     torch.real,
     r"""
 real(input) -> Tensor
@@ -2569,84 +2778,11 @@ Example::
 )
 
 add_docstr(
-    torch.cholesky,
+    torch.reciprocal_,
     r"""
-cholesky(input, upper=False, *, out=None) -> Tensor
+reciprocal_(input) -> Tensor
 
-Computes the Cholesky decomposition of a symmetric positive-definite
-matrix :math:`A` or for batches of symmetric positive-definite matrices.
-
-If :attr:`upper` is ``True``, the returned matrix ``U`` is upper-triangular, and
-the decomposition has the form:
-
-.. math::
-
-  A = U^TU
-
-If :attr:`upper` is ``False``, the returned matrix ``L`` is lower-triangular, and
-the decomposition has the form:
-
-.. math::
-
-    A = LL^T
-
-If :attr:`upper` is ``True``, and :math:`A` is a batch of symmetric positive-definite
-matrices, then the returned tensor will be composed of upper-triangular Cholesky factors
-of each of the individual matrices. Similarly, when :attr:`upper` is ``False``, the returned
-tensor will be composed of lower-triangular Cholesky factors of each of the individual
-matrices.
-
-.. warning::
-
-    :func:`torch.cholesky` is deprecated in favor of :func:`torch.linalg.cholesky`
-    and will be removed in a future PyTorch release.
-
-    ``L = torch.cholesky(A)`` should be replaced with
-
-    .. code:: python
-
-        L = torch.linalg.cholesky(A)
-
-    ``U = torch.cholesky(A, upper=True)`` should be replaced with
-
-    .. code:: python
-
-        U = torch.linalg.cholesky(A).mH
-
-    This transform will produce equivalent results for all valid (symmetric positive definite) inputs.
-
-Args:
-    input (Tensor): the input tensor :math:`A` of size :math:`(*, n, n)` where `*` is zero or more
-                batch dimensions consisting of symmetric positive-definite matrices.
-    upper (bool, optional): flag that indicates whether to return a
-                            upper or lower triangular matrix. Default: ``False``
-
-Keyword args:
-    out (Tensor, optional): the output matrix
-
-Example::
-
-    >>> a = torch.randn(3, 3)
-    >>> a = a @ a.mT + 1e-3 # make symmetric positive-definite
-    >>> l = torch.cholesky(a)
-    >>> a
-    tensor([[ 2.4112, -0.7486,  1.4551],
-            [-0.7486,  1.3544,  0.1294],
-            [ 1.4551,  0.1294,  1.6724]])
-    >>> l
-    tensor([[ 1.5528,  0.0000,  0.0000],
-            [-0.4821,  1.0592,  0.0000],
-            [ 0.9371,  0.5487,  0.7023]])
-    >>> l @ l.mT
-    tensor([[ 2.4112, -0.7486,  1.4551],
-            [-0.7486,  1.3544,  0.1294],
-            [ 1.4551,  0.1294,  1.6724]])
-    >>> a = torch.randn(3, 2, 2) # Example for batched input
-    >>> a = a @ a.mT + 1e-03 # make symmetric positive-definite
-    >>> l = torch.cholesky(a)
-    >>> z = l @ l.mT
-    >>> torch.dist(z, a)
-    tensor(2.3842e-07)
+In-place version of :func:`torch.reciprocal`
 """,
 )
 
@@ -2842,11 +2978,105 @@ Example::
 )
 
 add_docstr(
+    torch.clamp_,
+    r"""
+clamp_(input, min=None, max=None) -> Tensor
+
+In-place version of :func:`torch.clamp`
+""",
+)
+
+add_docstr(
+    torch.clamp_max,
+    r"""
+clamp_max(input, max, *, out=None) -> Tensor
+
+Clamps each element of :attr:`input` to be at most :attr:`max`.
+Equivalent to :func:`torch.clamp` with only :attr:`max` specified.
+If :attr:`max` is a tensor, :attr:`input` and :attr:`max` are
+broadcast to a common shape.
+
+Args:
+    {input}
+    max (Number or Tensor): upper bound for each element.
+
+Keyword args:
+    {out}
+
+Examples::
+
+    >>> a = torch.tensor([-1.0, 0.5, 2.0])
+    >>> torch.clamp_max(a, 1.0)
+    tensor([-1.0000,  0.5000,  1.0000])
+    >>> torch.clamp_max(a, torch.tensor([[0.0], [1.0]]))
+    tensor([[-1.0000,  0.0000,  0.0000],
+            [-1.0000,  0.5000,  1.0000]])
+""".format(**common_args),
+)
+
+add_docstr(
+    torch.clamp_max_,
+    r"""
+clamp_max_(input, max) -> Tensor
+
+In-place version of :func:`torch.clamp_max`.
+Broadcasting must not change the shape of the tensor being modified.
+""",
+)
+
+add_docstr(
+    torch.clamp_min,
+    r"""
+clamp_min(input, min, *, out=None) -> Tensor
+
+Clamps each element of :attr:`input` to be at least :attr:`min`.
+Equivalent to :func:`torch.clamp` with only :attr:`min` specified.
+If :attr:`min` is a tensor, :attr:`input` and :attr:`min` are
+broadcast to a common shape.
+
+Args:
+    {input}
+    min (Number or Tensor): lower bound for each element.
+
+Keyword args:
+    {out}
+
+Examples::
+
+    >>> a = torch.tensor([-1.0, 0.5, 2.0])
+    >>> torch.clamp_min(a, 0.0)
+    tensor([0.0000, 0.5000, 2.0000])
+    >>> torch.clamp_min(a, torch.tensor([[0.0], [1.0]]))
+    tensor([[0.0000, 0.5000, 2.0000],
+            [1.0000, 1.0000, 2.0000]])
+""".format(**common_args),
+)
+
+add_docstr(
+    torch.clamp_min_,
+    r"""
+clamp_min_(input, min) -> Tensor
+
+In-place version of :func:`torch.clamp_min`.
+Broadcasting must not change the shape of the tensor being modified.
+""",
+)
+
+add_docstr(
     torch.clip,
     r"""
 clip(input, min=None, max=None, *, out=None) -> Tensor
 
 Alias for :func:`torch.clamp`.
+""",
+)
+
+add_docstr(
+    torch.clip_,
+    r"""
+clip_(input, min=None, max=None) -> Tensor
+
+In-place version of :func:`torch.clip`
 """,
 )
 
@@ -2940,7 +3170,7 @@ corresponding to the polar coordinates with absolute value :attr:`abs` and angle
 """
     + r"""
 Args:
-    abs (Tensor): The absolute value the complex tensor. Must be float or double.
+    abs (Tensor): The absolute value of the complex tensor. Must be float or double.
     angle (Tensor): The angle of the complex tensor. Must be same dtype as
         :attr:`abs`.
 
@@ -2990,6 +3220,15 @@ Example::
     >>> torch.conj_physical(torch.tensor([-1 + 1j, -2 + 2j, 3 - 3j]))
     tensor([-1 - 1j, -2 - 2j, 3 + 3j])
 """.format(**common_args),
+)
+
+add_docstr(
+    torch.conj_physical_,
+    r"""
+conj_physical_(input) -> Tensor
+
+In-place version of :func:`torch.conj_physical`
+""",
 )
 
 add_docstr(
@@ -3159,6 +3398,15 @@ Example::
 )
 
 add_docstr(
+    torch.cos_,
+    r"""
+cos_(input) -> Tensor
+
+In-place version of :func:`torch.cos`
+""",
+)
+
+add_docstr(
     torch.cosh,
     r"""
 cosh(input, *, out=None) -> Tensor
@@ -3184,11 +3432,16 @@ Example::
     >>> torch.cosh(a)
     tensor([ 1.0133,  1.7860,  1.2536,  1.2805])
 
-.. note::
-   When :attr:`input` is on the CPU, the implementation of torch.cosh may use
-   the Sleef library, which rounds very large results to infinity or negative
-   infinity. See `here <https://sleef.org/purec.xhtml>`_ for details.
 """.format(**common_args),
+)
+
+add_docstr(
+    torch.cosh_,
+    r"""
+cosh_(input) -> Tensor
+
+In-place version of :func:`torch.cosh`
+""",
 )
 
 add_docstr(
@@ -3638,7 +3891,7 @@ add_docstr(
     r"""
 diagonal(input, offset=0, dim1=0, dim2=1) -> Tensor
 
-Returns a partial view of :attr:`input` with the its diagonal elements
+Returns a partial view of :attr:`input` with its diagonal elements
 with respect to :attr:`dim1` and :attr:`dim2` appended as a dimension
 at the end of the shape.
 
@@ -4096,11 +4349,29 @@ Alias for :func:`torch.special.erf`.
 )
 
 add_docstr(
+    torch.erf_,
+    r"""
+erf_(input) -> Tensor
+
+In-place version of :func:`torch.erf`
+""",
+)
+
+add_docstr(
     torch.erfc,
     r"""
 erfc(input, *, out=None) -> Tensor
 
 Alias for :func:`torch.special.erfc`.
+""",
+)
+
+add_docstr(
+    torch.erfc_,
+    r"""
+erfc_(input) -> Tensor
+
+In-place version of :func:`torch.erfc`
 """,
 )
 
@@ -4139,6 +4410,15 @@ Example::
 )
 
 add_docstr(
+    torch.exp_,
+    r"""
+exp_(input) -> Tensor
+
+In-place version of :func:`torch.exp`
+""",
+)
+
+add_docstr(
     torch.exp2,
     r"""
 exp2(input, *, out=None) -> Tensor
@@ -4148,11 +4428,29 @@ Alias for :func:`torch.special.exp2`.
 )
 
 add_docstr(
+    torch.exp2_,
+    r"""
+exp2_(input) -> Tensor
+
+In-place version of :func:`torch.exp2`
+""",
+)
+
+add_docstr(
     torch.expm1,
     r"""
 expm1(input, *, out=None) -> Tensor
 
 Alias for :func:`torch.special.expm1`.
+""",
+)
+
+add_docstr(
+    torch.expm1_,
+    r"""
+expm1_(input) -> Tensor
+
+In-place version of :func:`torch.expm1`
 """,
 )
 
@@ -4215,6 +4513,15 @@ Example::
     >>> torch.floor(a)
     tensor([-1.,  1., -1., -1.])
 """.format(**common_args),
+)
+
+add_docstr(
+    torch.floor_,
+    r"""
+floor_(input) -> Tensor
+
+In-place version of :func:`torch.floor`
+""",
 )
 
 add_docstr(
@@ -4322,6 +4629,15 @@ Example::
 
     >>> torch.frac(torch.tensor([1, 2.5, -3.2]))
     tensor([ 0.0000,  0.5000, -0.2000])
+""",
+)
+
+add_docstr(
+    torch.frac_,
+    r"""
+frac_(input) -> Tensor
+
+In-place version of :func:`torch.frac`
 """,
 )
 
@@ -4642,6 +4958,15 @@ Example::
 )
 
 add_docstr(
+    torch.gcd_,
+    r"""
+gcd_(input, other) -> Tensor
+
+In-place version of :func:`torch.gcd`
+""",
+)
+
+add_docstr(
     torch.ge,
     r"""
 ge(input, other, *, out=None) -> Tensor
@@ -4738,7 +5063,7 @@ Keyword args:
 
     dim (``int``, ``list of int``, optional): the dimension or dimensions to approximate the gradient over.  By default
         the partial  gradient in every dimension is computed. Note that when :attr:`dim` is  specified the elements of
-        the :attr:`spacing` argument must correspond with the specified dims."
+        the :attr:`spacing` argument must correspond with the specified dims.
 
     edge_order (``int``, optional): 1 or 2, for `first-order
         <https://www.ams.org/journals/mcom/1988-51-184/S0025-5718-1988-0935077-0/S0025-5718-1988-0935077-0.pdf>`_ or
@@ -5286,6 +5611,15 @@ Alias for :func:`torch.special.i0`.
 )
 
 add_docstr(
+    torch.i0_,
+    r"""
+i0_(input) -> Tensor
+
+In-place version of :func:`torch.i0`
+""",
+)
+
+add_docstr(
     torch.igamma,
     r"""
 igamma(input, other, *, out=None) -> Tensor
@@ -5631,7 +5965,7 @@ allocated during inference mode. A view tensor is an inference
 tensor if and only if the tensor it is a view of is an inference tensor.
 
 For details on inference mode please see
-`Inference Mode <https://pytorch.org/cppdocs/notes/inference_mode.html>`_.
+`Inference Mode <https://docs.pytorch.org/docs/2.9/notes/autograd.html#inference-mode>`_.
 
 Args:
     {input}
@@ -5827,6 +6161,15 @@ Example::
 )
 
 add_docstr(
+    torch.lcm_,
+    r"""
+lcm_(input, other) -> Tensor
+
+In-place version of :func:`torch.lcm`
+""",
+)
+
+add_docstr(
     torch.ldexp,
     r"""
 ldexp(input, other, *, out=None) -> Tensor
@@ -5858,6 +6201,15 @@ Example::
 
 
 """.format(**common_args),
+)
+
+add_docstr(
+    torch.ldexp_,
+    r"""
+ldexp_(input, other) -> Tensor
+
+In-place version of :func:`torch.ldexp`
+""",
 )
 
 add_docstr(
@@ -5969,7 +6321,7 @@ add_docstr(
 linspace(start, end, steps, *, out=None, dtype=None, layout=torch.strided, device=None, requires_grad=False) -> Tensor
 
 Creates a one-dimensional tensor of size :attr:`steps` whose values are evenly
-spaced from :attr:`start` to :attr:`end`, inclusive. That is, the value are:
+spaced from :attr:`start` to :attr:`end`, inclusive. That is, the values are:
 
 .. math::
     (\text{start},
@@ -6041,6 +6393,15 @@ Example::
 )
 
 add_docstr(
+    torch.log_,
+    r"""
+log_(input) -> Tensor
+
+In-place version of :func:`torch.log`
+""",
+)
+
+add_docstr(
     torch.log10,
     r"""
 log10(input: Tensor, *, out: Optional[Tensor]) -> Tensor
@@ -6070,6 +6431,15 @@ Example::
     tensor([-0.2820, -0.0290, -0.1392, -0.8857, -0.6476])
 
 """.format(**common_args),
+)
+
+add_docstr(
+    torch.log10_,
+    r"""
+log10_(input) -> Tensor
+
+In-place version of :func:`torch.log10`
+""",
 )
 
 add_docstr(
@@ -6103,6 +6473,15 @@ Example::
 )
 
 add_docstr(
+    torch.log1p_,
+    r"""
+log1p_(input) -> Tensor
+
+In-place version of :func:`torch.log1p`
+""",
+)
+
+add_docstr(
     torch.log2,
     r"""
 log2(input: Tensor, *, out: Optional[Tensor]) -> Tensor
@@ -6132,6 +6511,15 @@ Example::
     tensor([-0.2483, -0.3213, -0.0042, -0.9196, -4.3504])
 
 """.format(**common_args),
+)
+
+add_docstr(
+    torch.log2_,
+    r"""
+log2_(input) -> Tensor
+
+In-place version of :func:`torch.log2`
+""",
 )
 
 add_docstr(
@@ -6193,6 +6581,15 @@ add_docstr(
 xlogy(input, other, *, out=None) -> Tensor
 
 Alias for :func:`torch.special.xlogy`.
+""",
+)
+
+add_docstr(
+    torch.xlogy_,
+    r"""
+xlogy_(input, other) -> Tensor
+
+In-place version of :func:`torch.xlogy`
 """,
 )
 
@@ -6743,7 +7140,7 @@ Example::
 add_docstr(
     torch.amax,
     r"""
-amax(input, dim, keepdim=False, *, out=None) -> Tensor
+amax(input, dim=None, keepdim=False, *, out=None) -> Tensor
 
 Returns the maximum value of each slice of the :attr:`input` tensor in the given
 dimension(s) :attr:`dim`.
@@ -6999,7 +7396,8 @@ Returns the median of the values in :attr:`input`.
     compute the mean of both medians, use :func:`torch.quantile` with ``q=0.5`` instead.
 
 .. warning::
-    This function produces deterministic (sub)gradients unlike ``median(dim=0)``
+    This function spreads the (sub)gradient evenly over every element equal to the
+    median, while ``median(dim=0)`` sends it to the element at the returned index.
 
 Args:
     {input}
@@ -7023,7 +7421,7 @@ By default, :attr:`dim` is the last dimension of the :attr:`input` tensor.
 If :attr:`keepdim` is ``True``, the output tensors are of the same size
 as :attr:`input` except in the dimension :attr:`dim` where they are of size 1.
 Otherwise, :attr:`dim` is squeezed (see :func:`torch.squeeze`), resulting in
-the outputs tensor having 1 fewer dimension than :attr:`input`.
+the output tensors having 1 fewer dimension than :attr:`input`.
 
 .. note::
     The median is not unique for :attr:`input` tensors with an even number
@@ -7034,9 +7432,9 @@ the outputs tensor having 1 fewer dimension than :attr:`input`.
 .. warning::
     ``indices`` does not necessarily contain the first occurrence of each
     median value found, unless it is unique.
-    The exact implementation details are device-specific.
-    Do not expect the same result when run on CPU and GPU in general.
-    For the same reason do not expect the gradients to be deterministic.
+    The exact implementation details are device-specific: CUDA returns the
+    first occurrence, while other devices may return another one.
+    Do not expect the same indices, or the same gradients, on CPU and GPU.
 
 Args:
     {input}
@@ -7367,7 +7765,7 @@ Example::
 add_docstr(
     torch.amin,
     r"""
-amin(input, dim, keepdim=False, *, out=None) -> Tensor
+amin(input, dim=None, keepdim=False, *, out=None) -> Tensor
 
 Returns the minimum value of each slice of the :attr:`input` tensor in the given
 dimension(s) :attr:`dim`.
@@ -7511,7 +7909,7 @@ Example::
 add_docstr(
     torch.mm,
     r"""
-mm(input, mat2, out_dtype=None, *, out=None) -> Tensor
+mm(input, mat2, *, out=None) -> Tensor
 
 Performs a matrix multiplication of the matrices :attr:`input` and :attr:`mat2`.
 
@@ -7537,9 +7935,6 @@ layout will be deduced from that of :attr:`input`.
 Args:
     input (Tensor): the first matrix to be matrix multiplied
     mat2 (Tensor): the second matrix to be matrix multiplied
-    out_dtype (dtype, optional): the dtype of the output tensor,
-        Supported only on CUDA and for torch.float32 given
-        torch.float16/torch.bfloat16 input dtypes
 
 Keyword args:
     {out}
@@ -7551,6 +7946,21 @@ Example::
     >>> torch.mm(mat1, mat2)
     tensor([[ 0.4851,  0.5037, -0.3633],
             [-0.0760, -3.6705,  2.4784]])
+
+.. function:: mm(input, mat2, out_dtype, *, out=None) -> Tensor
+   :noindex:
+
+Args:
+    input (Tensor): the first matrix to be matrix multiplied
+    mat2 (Tensor): the second matrix to be matrix multiplied
+    out_dtype (dtype): the dtype of the output tensor.
+        On CUDA and XPU, only ``torch.float32`` is supported given
+        ``torch.float16``/``torch.bfloat16`` input dtypes. Other backends
+        (including out-of-tree accelerators) may support additional
+        input/output dtype combinations.
+
+Keyword args:
+    {out}
 """.format(**common_args, **tf32_notes, **rocm_fp16_notes, **sparse_support_notes),
 )
 
@@ -7774,7 +8184,7 @@ Indices are ordered from left to right according to when each was sampled
 
 If :attr:`input` is a vector, :attr:`out` is a vector of size :attr:`num_samples`.
 
-If :attr:`input` is a matrix with `m` rows, :attr:`out` is an matrix of shape
+If :attr:`input` is a matrix with `m` rows, :attr:`out` is a matrix of shape
 :math:`(m \times \text{{num\_samples}})`.
 
 If replacement is ``True``, samples are drawn with replacement.
@@ -8118,6 +8528,15 @@ Example::
 )
 
 add_docstr(
+    torch.nan_to_num_,
+    r"""
+nan_to_num_(input, nan=0.0, posinf=None, neginf=None) -> Tensor
+
+In-place version of :func:`torch.nan_to_num`
+""",
+)
+
+add_docstr(
     torch.ne,
     r"""
 ne(input, other, *, out=None) -> Tensor
@@ -8183,11 +8602,29 @@ Example::
 )
 
 add_docstr(
+    torch.neg_,
+    r"""
+neg_(input) -> Tensor
+
+In-place version of :func:`torch.neg`
+""",
+)
+
+add_docstr(
     torch.negative,
     r"""
 negative(input, *, out=None) -> Tensor
 
 Alias for :func:`torch.neg`
+""",
+)
+
+add_docstr(
+    torch.negative_,
+    r"""
+negative_(input) -> Tensor
+
+In-place version of :func:`torch.negative`
 """,
 )
 
@@ -8251,7 +8688,7 @@ non-zero elements in the :attr:`input` tensor.
 
 Returns a tuple of 1-D tensors, one for each dimension in :attr:`input`,
 each containing the indices (in that dimension) of all non-zero elements of
-:attr:`input` .
+:attr:`input`.
 
 If :attr:`input` has :math:`n` dimensions, then the resulting tuple contains :math:`n`
 tensors of size :math:`z`, where :math:`z` is the total number of
@@ -8300,6 +8737,58 @@ Example::
 )
 
 add_docstr(
+    torch.nonzero_static,
+    r"""
+nonzero_static(input, *, size, fill_value=-1) -> Tensor
+
+Returns a 2-D tensor where each row is the index for a non-zero value.
+The returned Tensor has the same `torch.dtype` as `torch.nonzero()`.
+
+Args:
+    {input}
+
+Keyword args:
+    size (int): the size of non-zero elements expected to be included in the out
+        tensor. Pad the out tensor with `fill_value` if the `size` is larger
+        than total number of non-zero elements, truncate out tensor if `size`
+        is smaller. The size must be a non-negative integer.
+    fill_value (int, optional): the value to fill the output tensor with when `size` is larger
+        than the total number of non-zero elements. Default is `-1` to represent
+        invalid index.
+
+Example::
+
+    # Example 1: Padding
+    >>> input_tensor = torch.tensor([[1, 0], [3, 2]])
+    >>> static_size = 4
+    >>> t = torch.nonzero_static(input_tensor, size=static_size)
+    tensor([[  0,   0],
+            [  1,   0],
+            [  1,   1],
+            [  -1, -1]], dtype=torch.int64)
+
+    # Example 2: Truncating
+    >>> input_tensor = torch.tensor([[1, 0], [3, 2]])
+    >>> static_size = 2
+    >>> t = torch.nonzero_static(input_tensor, size=static_size)
+    tensor([[  0,   0],
+            [  1,   0]], dtype=torch.int64)
+
+    # Example 3: 0 size
+    >>> input_tensor = torch.tensor([10])
+    >>> static_size = 0
+    >>> t = torch.nonzero_static(input_tensor, size=static_size)
+    tensor([], size=(0, 1), dtype=torch.int64)
+
+    # Example 4: 0 rank input
+    >>> input_tensor = torch.tensor(10)
+    >>> static_size = 2
+    >>> t = torch.nonzero_static(input_tensor, size=static_size)
+    tensor([], size=(2, 0), dtype=torch.int64)
+""".format(**common_args),
+)
+
+add_docstr(
     torch.normal,
     r"""
 normal(mean, std, *, generator=None, out=None) -> Tensor
@@ -8323,8 +8812,8 @@ total number of elements in each tensor need to be the same.
           its device with the CPU.
 
 Args:
-    mean (Tensor): the tensor of per-element means
-    std (Tensor): the tensor of per-element standard deviations
+    mean (float or Tensor): per-element mean(s). Only floating point types are supported.
+    std (float or Tensor): per-element standard deviation(s). Only floating point types are supported.
 
 Keyword args:
     {generator}
@@ -8372,7 +8861,8 @@ Example::
     >>> torch.normal(mean=torch.arange(1., 6.))
     tensor([ 1.1552,  2.6148,  2.6535,  5.8318,  4.2361])
 
-.. function:: normal(mean, std, size, *, out=None) -> Tensor
+.. function:: normal(mean, std, size, *, generator=None, out=None, dtype=None, \
+    layout=torch.strided, device=None, requires_grad=False, pin_memory=False) -> Tensor
    :noindex:
 
 Similar to the function above, but the means and standard deviations are shared
@@ -8384,13 +8874,19 @@ Args:
     size (int...): a sequence of integers defining the shape of the output tensor.
 
 Keyword args:
+    {generator}
     {out}
+    {dtype}
+    {layout}
+    {device}
+    {requires_grad}
+    {pin_memory}
 
 Example::
 
     >>> torch.normal(2, 3, size=(1, 4))
     tensor([[-1.3987, -1.9544,  3.6048,  0.7909]])
-""".format(**common_args),
+""".format(**factory_common_args),
 )
 
 add_docstr(
@@ -8806,90 +9302,6 @@ Example::
 )
 
 add_docstr(
-    torch.qr,
-    r"""
-qr(input: Tensor, some: bool = True, *, out: Union[Tensor, Tuple[Tensor, ...], List[Tensor], None]) -> (Tensor, Tensor)
-
-Computes the QR decomposition of a matrix or a batch of matrices :attr:`input`,
-and returns a namedtuple (Q, R) of tensors such that :math:`\text{input} = Q R`
-with :math:`Q` being an orthogonal matrix or batch of orthogonal matrices and
-:math:`R` being an upper triangular matrix or batch of upper triangular matrices.
-
-If :attr:`some` is ``True``, then this function returns the thin (reduced) QR factorization.
-Otherwise, if :attr:`some` is ``False``, this function returns the complete QR factorization.
-
-.. warning::
-
-    :func:`torch.qr` is deprecated in favor of :func:`torch.linalg.qr`
-    and will be removed in a future PyTorch release. The boolean parameter :attr:`some` has been
-    replaced with a string parameter :attr:`mode`.
-
-    ``Q, R = torch.qr(A)`` should be replaced with
-
-    .. code:: python
-
-        Q, R = torch.linalg.qr(A)
-
-    ``Q, R = torch.qr(A, some=False)`` should be replaced with
-
-    .. code:: python
-
-        Q, R = torch.linalg.qr(A, mode="complete")
-
-.. warning::
-          If you plan to backpropagate through QR, note that the current backward implementation
-          is only well-defined when the first :math:`\min(input.size(-1), input.size(-2))`
-          columns of :attr:`input` are linearly independent.
-          This behavior will probably change once QR supports pivoting.
-
-.. note:: This function uses LAPACK for CPU inputs and MAGMA for CUDA inputs,
-          and may produce different (valid) decompositions on different device types
-          or different platforms.
-
-Args:
-    input (Tensor): the input tensor of size :math:`(*, m, n)` where `*` is zero or more
-                batch dimensions consisting of matrices of dimension :math:`m \times n`.
-    some (bool, optional): Set to ``True`` for reduced QR decomposition and ``False`` for
-                complete QR decomposition. If `k = min(m, n)` then:
-
-                  * ``some=True`` : returns `(Q, R)` with dimensions (m, k), (k, n) (default)
-
-                  * ``'some=False'``: returns `(Q, R)` with dimensions (m, m), (m, n)
-
-Keyword args:
-    out (tuple, optional): tuple of `Q` and `R` tensors.
-                The dimensions of `Q` and `R` are detailed in the description of :attr:`some` above.
-
-Example::
-
-    >>> a = torch.tensor([[12., -51, 4], [6, 167, -68], [-4, 24, -41]])
-    >>> q, r = torch.qr(a)
-    >>> q
-    tensor([[-0.8571,  0.3943,  0.3314],
-            [-0.4286, -0.9029, -0.0343],
-            [ 0.2857, -0.1714,  0.9429]])
-    >>> r
-    tensor([[ -14.0000,  -21.0000,   14.0000],
-            [   0.0000, -175.0000,   70.0000],
-            [   0.0000,    0.0000,  -35.0000]])
-    >>> torch.mm(q, r).round()
-    tensor([[  12.,  -51.,    4.],
-            [   6.,  167.,  -68.],
-            [  -4.,   24.,  -41.]])
-    >>> torch.mm(q.t(), q).round()
-    tensor([[ 1.,  0.,  0.],
-            [ 0.,  1., -0.],
-            [ 0., -0.,  1.]])
-    >>> a = torch.randn(3, 4, 5)
-    >>> q, r = torch.qr(a, some=False)
-    >>> torch.allclose(torch.matmul(q, r), a)
-    True
-    >>> torch.allclose(torch.matmul(q.mT, q), torch.eye(5))
-    True
-""",
-)
-
-add_docstr(
     torch.rad2deg,
     r"""
 rad2deg(input: Tensor, *, out: Optional[Tensor]) -> Tensor
@@ -8915,6 +9327,15 @@ Example::
 )
 
 add_docstr(
+    torch.rad2deg_,
+    r"""
+rad2deg_(input) -> Tensor
+
+In-place version of :func:`torch.rad2deg`
+""",
+)
+
+add_docstr(
     torch.deg2rad,
     r"""
 deg2rad(input, *, out=None) -> Tensor
@@ -8937,6 +9358,15 @@ Example::
             [ 1.5708, -1.5708]])
 
 """.format(**common_args),
+)
+
+add_docstr(
+    torch.deg2rad_,
+    r"""
+deg2rad_(input) -> Tensor
+
+In-place version of :func:`torch.deg2rad`
+""",
 )
 
 add_docstr(
@@ -9355,7 +9785,7 @@ Args:
 Keyword args:
     {out}
     {dtype} If `dtype` is not given, infer the data type from the other input
-        arguments. If any of `start`, `end`, or `stop` are floating-point, the
+        arguments. If any of `start`, `end`, or `step` are floating-point, the
         `dtype` is inferred to be the default dtype, see
         :meth:`~torch.get_default_dtype`. Otherwise, the `dtype` is inferred to
         be `torch.int64`.
@@ -9584,11 +10014,11 @@ Example::
     tensor([ 5.,  -2.,  9., -8.])
 
     >>> # Values equidistant from two integers are rounded towards the
-    >>> #   the nearest even value (zero is treated as even)
+    >>> #   nearest even value (zero is treated as even)
     >>> torch.round(torch.tensor([-0.5, 0.5, 1.5, 2.5]))
     tensor([-0., 0., 2., 2.])
 
-    >>> # A positive decimals argument rounds to the to that decimal place
+    >>> # A positive decimals argument rounds to that decimal place
     >>> torch.round(torch.tensor([0.1234567]), decimals=3)
     tensor([0.1230])
 
@@ -9596,6 +10026,15 @@ Example::
     >>> torch.round(torch.tensor([1200.1234567]), decimals=-3)
     tensor([1000.])
 """.format(**common_args),
+)
+
+add_docstr(
+    torch.round_,
+    r"""
+round_(input, *, decimals=0) -> Tensor
+
+In-place version of :func:`torch.round`
+""",
 )
 
 add_docstr(
@@ -9624,6 +10063,15 @@ Example::
     >>> torch.rsqrt(a)
     tensor([    nan,  1.8351,  0.8053,     nan])
 """.format(**common_args),
+)
+
+add_docstr(
+    torch.rsqrt_,
+    r"""
+rsqrt_(input) -> Tensor
+
+In-place version of :func:`torch.rsqrt`
+""",
 )
 
 add_docstr(
@@ -9691,7 +10139,7 @@ This function returns a view of the original tensor with the given dimension rem
 
 .. note:: If :attr:`input` is a sparse tensor and returning a view of
           the tensor is not possible, a RuntimeError exception is
-          raised. In this is the case, consider using
+          raised. If this is the case, consider using
           :func:`torch.select_copy` function.
 
 Args:
@@ -9844,6 +10292,17 @@ add_docstr(
 sigmoid(input, *, out=None) -> Tensor
 
 Alias for :func:`torch.special.expit`.
+
+See :class:`torch.nn.Sigmoid` for a plot of the function and related APIs.
+""",
+)
+
+add_docstr(
+    torch.sigmoid_,
+    r"""
+sigmoid_(input) -> Tensor
+
+In-place version of :func:`torch.sigmoid`
 """,
 )
 
@@ -9853,6 +10312,15 @@ add_docstr(
 logit(input, eps=None, *, out=None) -> Tensor
 
 Alias for :func:`torch.special.logit`.
+""",
+)
+
+add_docstr(
+    torch.logit_,
+    r"""
+logit_(input, eps=None) -> Tensor
+
+In-place version of :func:`torch.logit`
 """,
 )
 
@@ -9973,11 +10441,29 @@ Example::
 )
 
 add_docstr(
+    torch.sin_,
+    r"""
+sin_(input) -> Tensor
+
+In-place version of :func:`torch.sin`
+""",
+)
+
+add_docstr(
     torch.sinc,
     r"""
 sinc(input, *, out=None) -> Tensor
 
 Alias for :func:`torch.special.sinc`.
+""",
+)
+
+add_docstr(
+    torch.sinc_,
+    r"""
+sinc_(input) -> Tensor
+
+In-place version of :func:`torch.sinc`
 """,
 )
 
@@ -10007,11 +10493,16 @@ Example::
     >>> torch.sinh(a)
     tensor([ 0.5644, -0.9744, -0.1268,  1.0845])
 
-.. note::
-   When :attr:`input` is on the CPU, the implementation of torch.sinh may use
-   the Sleef library, which rounds very large results to infinity or negative
-   infinity. See `here <https://sleef.org/purec.xhtml>`_ for details.
 """.format(**common_args),
+)
+
+add_docstr(
+    torch.sinh_,
+    r"""
+sinh_(input) -> Tensor
+
+In-place version of :func:`torch.sinh`
+""",
 )
 
 add_docstr(
@@ -10179,9 +10670,9 @@ Args:
         coordinates of each element or block in values. (B+1)-dimensional
         tensor with the same length as values.
 
-    values (array_list): Initial values for the tensor. Can be a list,
-        tuple, NumPy ``ndarray``, scalar, and other types.  that
-        represents a (1+K)-dimensional (for CSR and CSC layouts) or
+    values (array_like): Initial values for the tensor. Can be a list,
+        tuple, NumPy ``ndarray``, scalar, and other types that
+        represent a (1+K)-dimensional (for CSR and CSC layouts) or
         (1+2+K)-dimensional tensor (for BSR and BSC layouts) where
         ``K`` is the number of dense dimensions.
     size (list, tuple, :class:`torch.Size`, optional): Size of the
@@ -10231,7 +10722,7 @@ add_docstr(
 
 Constructs a :ref:`sparse tensor in CSR (Compressed Sparse Row) <sparse-csr-docs>` with specified
 values at the given :attr:`crow_indices` and :attr:`col_indices`. Sparse matrix multiplication operations
-in CSR format are typically faster than that for sparse tensors in COO format. Make you have a look
+in CSR format are typically faster than that for sparse tensors in COO format. Make sure you have a look
 at :ref:`the note on the data type of the indices <sparse-csr-docs>`.
 
 {sparse_factory_device_note}
@@ -10247,9 +10738,9 @@ Args:
     col_indices (array_like): Column coordinates of each element in
         values. (B+1)-dimensional tensor with the same length
         as values.
-    values (array_list): Initial values for the tensor. Can be a list,
+    values (array_like): Initial values for the tensor. Can be a list,
         tuple, NumPy ``ndarray``, scalar, and other types that
-        represents a (1+K)-dimensional tensor where ``K`` is the number
+        represent a (1+K)-dimensional tensor where ``K`` is the number
         of dense dimensions.
     size (list, tuple, :class:`torch.Size`, optional): Size of the
         sparse tensor: ``(*batchsize, nrows, ncols, *densesize)``. If
@@ -10294,7 +10785,7 @@ Constructs a :ref:`sparse tensor in CSC (Compressed Sparse Column)
 <sparse-csc-docs>` with specified values at the given
 :attr:`ccol_indices` and :attr:`row_indices`. Sparse matrix
 multiplication operations in CSC format are typically faster than that
-for sparse tensors in COO format. Make you have a look at :ref:`the
+for sparse tensors in COO format. Make sure you have a look at :ref:`the
 note on the data type of the indices <sparse-csc-docs>`.
 
 {sparse_factory_device_note}
@@ -10310,9 +10801,9 @@ Args:
     row_indices (array_like): Row coordinates of each element in
         values. (B+1)-dimensional tensor with the same length as
         values.
-    values (array_list): Initial values for the tensor. Can be a list,
+    values (array_like): Initial values for the tensor. Can be a list,
         tuple, NumPy ``ndarray``, scalar, and other types that
-        represents a (1+K)-dimensional tensor where ``K`` is the number
+        represent a (1+K)-dimensional tensor where ``K`` is the number
         of dense dimensions.
     size (list, tuple, :class:`torch.Size`, optional): Size of the
         sparse tensor: ``(*batchsize, nrows, ncols, *densesize)``. If
@@ -10353,11 +10844,11 @@ add_docstr(
     r"""sparse_bsr_tensor(crow_indices, col_indices, values, size=None, """
     r"""*, dtype=None, device=None, pin_memory=False, requires_grad=False, check_invariants=None) -> Tensor
 
-Constructs a :ref:`sparse tensor in BSR (Block Compressed Sparse Row))
+Constructs a :ref:`sparse tensor in BSR (Block Compressed Sparse Row)
 <sparse-bsr-docs>` with specified 2-dimensional blocks at the given
 :attr:`crow_indices` and :attr:`col_indices`. Sparse matrix
 multiplication operations in BSR format are typically faster than that
-for sparse tensors in COO format. Make you have a look at :ref:`the
+for sparse tensors in COO format. Make sure you have a look at :ref:`the
 note on the data type of the indices <sparse-bsr-docs>`.
 
 {sparse_factory_device_note}
@@ -10373,9 +10864,9 @@ Args:
     col_indices (array_like): Column block coordinates of each block
         in values. (B+1)-dimensional tensor with the same length as
         values.
-    values (array_list): Initial values for the tensor. Can be a list,
+    values (array_like): Initial values for the tensor. Can be a list,
         tuple, NumPy ``ndarray``, scalar, and other types that
-        represents a (1 + 2 + K)-dimensional tensor where ``K`` is the
+        represent a (1 + 2 + K)-dimensional tensor where ``K`` is the
         number of dense dimensions.
     size (list, tuple, :class:`torch.Size`, optional): Size of the
         sparse tensor: ``(*batchsize, nrows * blocksize[0], ncols *
@@ -10422,10 +10913,10 @@ add_docstr(
     r"""*, dtype=None, device=None, pin_memory=False, requires_grad=False, check_invariants=None) -> Tensor
 
 Constructs a :ref:`sparse tensor in BSC (Block Compressed Sparse
-Column)) <sparse-bsc-docs>` with specified 2-dimensional blocks at the
+Column) <sparse-bsc-docs>` with specified 2-dimensional blocks at the
 given :attr:`ccol_indices` and :attr:`row_indices`. Sparse matrix
 multiplication operations in BSC format are typically faster than that
-for sparse tensors in COO format. Make you have a look at :ref:`the
+for sparse tensors in COO format. Make sure you have a look at :ref:`the
 note on the data type of the indices <sparse-bsc-docs>`.
 
 {sparse_factory_device_note}
@@ -10441,13 +10932,13 @@ Args:
     row_indices (array_like): Row block coordinates of each block in
         values. (B+1)-dimensional tensor with the same length
         as values.
-    values (array_list): Initial blocks for the tensor. Can be a list,
+    values (array_like): Initial blocks for the tensor. Can be a list,
         tuple, NumPy ``ndarray``, and other types that
-        represents a (1 + 2 + K)-dimensional tensor where ``K`` is the
+        represent a (1 + 2 + K)-dimensional tensor where ``K`` is the
         number of dense dimensions.
     size (list, tuple, :class:`torch.Size`, optional): Size of the
         sparse tensor: ``(*batchsize, nrows * blocksize[0], ncols *
-        blocksize[1], *densesize)`` If not provided, the size will be
+        blocksize[1], *densesize)``. If not provided, the size will be
         inferred as the minimum size big enough to hold all non-zero
         blocks.
 
@@ -10522,15 +11013,15 @@ Keyword args:
     {pin_memory}
     {requires_grad}
     {check_invariants}
-    is_coalesced (bool, optional): When``True``, the caller is
+    is_coalesced (bool, optional): When ``True``, the caller is
         responsible for providing tensor indices that correspond to a
         coalesced tensor.  If the :attr:`check_invariants` flag is
         False, no error will be raised if the prerequisites are not
         met and this will lead to silently incorrect results. To force
-        coalescion please use :meth:`coalesce` on the resulting
+        coalescing please use :meth:`coalesce` on the resulting
         Tensor.
         Default: None: except for trivial cases (e.g. nnz < 2) the
-        resulting Tensor has is_coalesced set to ``False```.
+        resulting Tensor has is_coalesced set to ``False``.
 
 Example::
 
@@ -10609,6 +11100,15 @@ Example::
 )
 
 add_docstr(
+    torch.sqrt_,
+    r"""
+sqrt_(input) -> Tensor
+
+In-place version of :func:`torch.sqrt`
+""",
+)
+
+add_docstr(
     torch.square,
     r"""
 square(input: Tensor, *, out: Optional[Tensor]) -> Tensor
@@ -10629,6 +11129,15 @@ Example::
     >>> torch.square(a)
     tensor([ 4.3077,  1.0457,  0.0069,  0.2310])
 """.format(**common_args),
+)
+
+add_docstr(
+    torch.square_,
+    r"""
+square_(input) -> Tensor
+
+In-place version of :func:`torch.square`
+""",
 )
 
 add_docstr(
@@ -11009,8 +11518,7 @@ always be real-valued, even if :attr:`input` is complex.
 
 .. note:: The implementation of :func:`torch.linalg.svd` on CPU uses LAPACK's routine `?gesdd`
           (a divide-and-conquer algorithm) instead of `?gesvd` for speed. Analogously,
-          on GPU, it uses cuSOLVER's routines `gesvdj` and `gesvdjBatched` on CUDA 10.1.243
-          and later, and MAGMA's routine `gesdd` on earlier versions of CUDA.
+          on GPU, it uses cuSOLVER's routines `gesvdj` and `gesvdjBatched`.
 
 .. note:: The returned `U` will not be contiguous. The matrix (or batch of matrices) will
           be represented as a column-major matrix (i.e. Fortran-contiguous).
@@ -11019,7 +11527,7 @@ always be real-valued, even if :attr:`input` is complex.
              have zero nor repeated singular values.
 
 .. warning:: If the distance between any two singular values is close to zero, the gradients with respect to
-             `U` and `V` will be numerically unstable, as they depends on
+             `U` and `V` will be numerically unstable, as they depend on
              :math:`\frac{1}{\min_{i \neq j} \sigma_i^2 - \sigma_j^2}`. The same happens when the matrix
              has small singular values, as these gradients also depend on `S^{-1}`.
 
@@ -11344,7 +11852,7 @@ are designed to work with this function. See the examples below.
 Args:
     {input}
     indices (LongTensor): the indices into :attr:`input`. Must have long dtype.
-    dim (int, optional): dimension to select along. Default: 0
+    dim (int, optional): dimension to select along. Default: `None`.
 
 Keyword args:
     {out}
@@ -11391,6 +11899,15 @@ Example::
 )
 
 add_docstr(
+    torch.tan_,
+    r"""
+tan_(input) -> Tensor
+
+In-place version of :func:`torch.tan`
+""",
+)
+
+add_docstr(
     torch.tanh,
     r"""
 tanh(input, *, out=None) -> Tensor
@@ -11416,6 +11933,15 @@ Example::
     >>> torch.tanh(a)
     tensor([ 0.7156, -0.6218,  0.8257,  0.2553])
 """.format(**common_args),
+)
+
+add_docstr(
+    torch.tanh_,
+    r"""
+tanh_(input) -> Tensor
+
+In-place version of :func:`torch.tanh`
+""",
 )
 
 add_docstr(
@@ -11632,7 +12158,7 @@ The argument :attr:`diagonal` controls which diagonal to consider. If
 :attr:`diagonal` = 0, all elements on and below the main diagonal are
 retained. A positive value includes just as many diagonals above the main
 diagonal, and similarly a negative value excludes just as many diagonals below
-the main diagonal. The main diagonal are the set of indices
+the main diagonal. The main diagonal is the set of indices
 :math:`\lbrace (i, i) \rbrace` for :math:`i \in [0, \min\{d_{1}, d_{2}\} - 1]` where
 :math:`d_{1}, d_{2}` are the dimensions of the matrix.
 """
@@ -11675,7 +12201,7 @@ Example::
 """.format(**common_args),
 )
 
-# docstr is split in two parts to avoid format mis-captureing :math: braces '{}'
+# docstr is split in two parts to avoid format mis-capturing :math: braces '{}'
 # as common args.
 add_docstr(
     torch.tril_indices,
@@ -11694,7 +12220,7 @@ The argument :attr:`offset` controls which diagonal to consider. If
 :attr:`offset` = 0, all elements on and below the main diagonal are
 retained. A positive value includes just as many diagonals above the main
 diagonal, and similarly a negative value excludes just as many diagonals below
-the main diagonal. The main diagonal are the set of indices
+the main diagonal. The main diagonal is the set of indices
 :math:`\lbrace (i, i) \rbrace` for :math:`i \in [0, \min\{d_{1}, d_{2}\} - 1]`
 where :math:`d_{1}, d_{2}` are the dimensions of the matrix.
 
@@ -11749,7 +12275,7 @@ The argument :attr:`diagonal` controls which diagonal to consider. If
 :attr:`diagonal` = 0, all elements on and above the main diagonal are
 retained. A positive value excludes just as many diagonals above the main
 diagonal, and similarly a negative value includes just as many diagonals below
-the main diagonal. The main diagonal are the set of indices
+the main diagonal. The main diagonal is the set of indices
 :math:`\lbrace (i, i) \rbrace` for :math:`i \in [0, \min\{d_{1}, d_{2}\} - 1]` where
 :math:`d_{1}, d_{2}` are the dimensions of the matrix.
 """
@@ -11819,7 +12345,7 @@ The argument :attr:`offset` controls which diagonal to consider. If
 :attr:`offset` = 0, all elements on and above the main diagonal are
 retained. A positive value excludes just as many diagonals above the main
 diagonal, and similarly a negative value includes just as many diagonals below
-the main diagonal. The main diagonal are the set of indices
+the main diagonal. The main diagonal is the set of indices
 :math:`\lbrace (i, i) \rbrace` for :math:`i \in [0, \min\{d_{1}, d_{2}\} - 1]`
 where :math:`d_{1}, d_{2}` are the dimensions of the matrix.
 
@@ -11893,6 +12419,15 @@ Example::
     >>> torch.trunc(a)
     tensor([ 3.,  0., -0., -0.])
 """.format(**common_args),
+)
+
+add_docstr(
+    torch.trunc_,
+    r"""
+trunc_(input) -> Tensor
+
+In-place version of :func:`torch.trunc`
+""",
 )
 
 add_docstr(
@@ -11991,11 +12526,29 @@ Example::
 )
 
 add_docstr(
+    torch.fill_,
+    r"""
+fill_(input, value) -> Tensor
+
+In-place version of :func:`torch.fill`
+""",
+)
+
+add_docstr(
     torch.fix,
     r"""
 fix(input, *, out=None) -> Tensor
 
 Alias for :func:`torch.trunc`
+""",
+)
+
+add_docstr(
+    torch.fix_,
+    r"""
+fix_(input) -> Tensor
+
+In-place version of :func:`torch.fix`
 """,
 )
 
@@ -12220,6 +12773,15 @@ defined by the variable argument :attr:`size`.
     nondeterministic behavior from using the data as an input to an operation.
     Floating point and complex tensors are filled with NaN, and integer tensors
     are filled with the maximum value.
+
+.. warning::
+    For ``dtype=torch.bool``, the uninitialized bytes may hold values other
+    than ``0`` (``False``) and ``1`` (``True``), which are not valid booleans.
+    The behavior of operations that read such values is undefined: they may be
+    preserved as-is or normalized to ``1`` depending on the operation, device
+    and memory layout. Write to the tensor (e.g. with :meth:`~Tensor.fill_` or
+    :meth:`~Tensor.copy_`) before reading from it, or use :func:`torch.zeros`
+    instead.
 
 Args:
     size (int...): a sequence of integers defining the shape of the output tensor.
@@ -12538,7 +13100,7 @@ a negative determinant.
 .. note::
     Backward through :meth:`logdet` internally uses SVD results when :attr:`input`
     is not invertible. In this case, double backward through :meth:`logdet` will
-    be unstable in when :attr:`input` doesn't have distinct singular values. See
+    be unstable when :attr:`input` doesn't have distinct singular values. See
     :func:`torch.linalg.svd` for details.
 
 .. seealso::
@@ -13062,7 +13624,7 @@ Arguments:
     x (Tensor): If specified, defines spacing between values as specified above.
 
 Keyword arguments:
-    dx (float): constant spacing between values. If neither :attr:`x` or :attr:`dx`
+    dx (float): constant spacing between values. If neither :attr:`x` nor :attr:`dx`
         are specified then this defaults to 1. Effectively multiplies the result by its value.
     dim (int): The dimension along which to compute the trapezoidal rule.
         The last (inner-most) dimension by default.
@@ -13123,7 +13685,7 @@ Examples::
 add_docstr(
     torch.trapz,
     r"""
-trapz(y, x, *, dim=-1) -> Tensor
+trapz(y, x=None, *, dim=-1) -> Tensor
 
 Alias for :func:`torch.trapezoid`.
 """,
@@ -13141,7 +13703,7 @@ used to specify arbitrary spacing along :attr:`dim`.
 
 For more details, please read :func:`torch.trapezoid`. The difference between :func:`torch.trapezoid`
 and this function is that, :func:`torch.trapezoid` returns a value for each integration,
-where as this function returns a cumulative value for every spacing within the integration. This
+whereas this function returns a cumulative value for every spacing within the integration. This
 is analogous to how `.sum` returns a value and `.cumsum` returns a cumulative sum.
 
 Arguments:
@@ -13149,7 +13711,7 @@ Arguments:
     x (Tensor): If specified, defines spacing between values as specified above.
 
 Keyword arguments:
-    dx (float): constant spacing between values. If neither :attr:`x` or :attr:`dx`
+    dx (float): constant spacing between values. If neither :attr:`x` nor :attr:`dx`
         are specified then this defaults to 1. Effectively multiplies the result by its value.
     dim (int): The dimension along which to compute the trapezoidal rule.
         The last (inner-most) dimension by default.
@@ -13564,7 +14126,7 @@ Arguments:
         numbers indicate higher priority. By default, streams have priority 0.
 
 Returns:
-    Stream: An torch.Stream object.
+    Stream: A torch.Stream object.
 
 Example::
 
@@ -13634,6 +14196,24 @@ Example::
 """,
 )
 
+add_docstr(
+    torch.Stream.is_capturing,
+    r"""
+Stream.is_capturing() -> bool
+
+Return true if this stream is currently recording work for graph capture.
+
+Returns:
+    bool: A boolean indicating if the stream is capturing.
+
+Example::
+
+    >>> # xdoctest: +REQUIRES(env:TORCH_DOCTEST_CUDA)
+    >>> s_cuda = torch.Stream(device='cuda')
+    >>> s_cuda.is_capturing()
+""",
+)
+
 
 add_docstr(
     torch.Stream.wait_event,
@@ -13691,12 +14271,8 @@ Arguments:
     blocking (bool, optional): if ``True``, :meth:`wait` will be blocking (default: ``False``)
     interprocess (bool): if ``True``, the event can be shared between processes (default: ``False``)
 
-.. warning::
-
-    Both blocking and interprocess are not supported right now and are noops.
-
 Returns:
-    Event: An torch.Event object.
+    Event: A torch.Event object.
 
 Example::
 
@@ -13815,6 +14391,56 @@ Example::
 
 
 add_docstr(
+    torch.Event.ipc_handle,
+    r"""
+Event.ipc_handle() -> bytes
+
+Return an IPC handle of this event.
+
+The event must have been constructed with ``interprocess=True``.
+If not yet recorded, the event is eagerly initialized on the current device.
+.. note:: The event reconstructed with :meth:`from_ipc_handle` cannot be re-exported via :meth:`ipc_handle`.
+
+Returns:
+    bytes: an opaque byte string that can be passed to :meth:`from_ipc_handle`
+        in another process to reconstruct this event.
+
+Example::
+
+    >>> # xdoctest: +REQUIRES(env:TORCH_DOCTEST_CUDA)
+    >>> e_cuda = torch.Event(device='cuda', interprocess=True)
+    >>> ipc_handle = e_cuda.ipc_handle()
+""",
+)
+
+
+add_docstr(
+    torch.Event.from_ipc_handle,
+    r"""
+Event.from_ipc_handle(device, ipc_handle) -> Event
+
+Class method. Reconstruct an event from an IPC handle on the given device.
+
+Arguments:
+    device (:class:`torch.device`): the device on which to open the handle.
+    ipc_handle (bytes): the IPC handle returned by :meth:`ipc_handle`.
+
+Returns:
+    Event: an event reconstructed from the IPC handle.
+
+Example::
+
+    >>> # xdoctest: +REQUIRES(env:TORCH_DOCTEST_CUDA)
+    >>> e_cuda = torch.Event(device='cuda', interprocess=True)
+    >>> e_cuda.record()
+    >>> ipc_handle = e_cuda.ipc_handle()
+    >>> # pass ipc handle to another process and reconstruct the event with it there
+    >>> ipc_event = torch.Event.from_ipc_handle(torch.device('cuda'), ipc_handle)
+""",
+)
+
+
+add_docstr(
     torch.Generator,
     r"""
 Generator(device='cpu') -> Generator
@@ -13827,7 +14453,12 @@ Arguments:
     device (:class:`torch.device`, optional): the desired device for the generator.
 
 Returns:
-    Generator: An torch.Generator object.
+    Generator: A torch.Generator object.
+
+.. seealso::
+    :class:`torch.Generator` is stateful. For a stateless, key-based PRNG API
+    (``key``, ``split``, ``fold_in``, ``uniform``, ``normal``, ``randint``,
+    ``bits``), see the experimental :mod:`torch.func._random` module.
 
 Example::
 
@@ -13884,7 +14515,7 @@ Sets the state of the generator to the specified state in a manner that is safe 
 This method is crucial for ensuring that the generator's state can be captured in the CUDA graph.
 
 Arguments:
-    state (torch.Generator): A Generator point to the new state for the generator, typically obtained from `graphsafe_get_state`.
+    state (torch.Generator): A Generator pointing to the new state for the generator, typically obtained from `graphsafe_get_state`.
 
 Example:
     >>> g_cuda = torch.Generator(device='cuda')
@@ -13903,11 +14534,85 @@ Retrieves the current state of the generator in a manner that is safe for graph 
 This method is crucial for ensuring that the generator's state can be captured in the CUDA graph.
 
 Returns:
-    torch.Generator: A Generator point to the current state of the generator
+    torch.Generator: A Generator pointing to the current state of the generator
 
 Example:
     >>> g_cuda = torch.Generator(device='cuda')
     >>> current_state = g_cuda.graphsafe_get_state()
+""",
+)
+
+add_docstr(
+    torch.Generator.philox_state,
+    r"""
+Generator.philox_state(increment) -> tuple[Tensor, Tensor, Tensor]
+
+Reserves ``increment`` values from this generator's Philox4x32-10 stream and
+returns the reserved position as ``(seed, offset, intragraph_offset)``, three
+1-element ``int64`` tensors. This is the same reservation protocol the
+built-in CUDA random kernels use (``PhiloxCudaState`` in C++), so kernels
+built on it draw from the same stream as, and compose with, the built-in
+random operations. Only Philox-based generators (currently CUDA) support this
+method.
+
+**What the reservation grants.** With ``effective_offset =
+(uint64(offset) + uint64(intragraph_offset)) % 2**64`` (both operands
+reinterpreted back from int64 to uint64 first; see below), the caller owns
+the Philox counter values ``effective_offset / 4`` through
+``effective_offset / 4 + ceil(increment / 4) - 1`` (the counter advances once
+per 4 generated values), at the fixed ``seed``, for **every** subsequence.
+Following the built-in kernels' convention of one subsequence per thread
+(``curand_init(seed, subsequence, effective_offset, ...)``, where the counter
+occupies ``counter.x/y`` and the subsequence ``counter.z/w``), a thread may
+generate up to ``increment`` values rounded up to a multiple of 4. The
+generator's offset advances by that rounded amount, so ``increment`` must be
+at least the number of 32-bit values any single thread of the consuming
+kernel generates.
+
+**int64 reinterpretation.** Seed and offset are unsigned 64-bit quantities
+returned bit-exactly in ``int64`` tensors (PyTorch tensors have no uint64
+arithmetic support); values at or above ``2**63`` appear negative. Kernels
+should reinterpret the bits back to uint64 (e.g. load as int64 and bitcast);
+for host-side inspection use ``.item() & (2**64 - 1)``. The offset wraps
+modulo ``2**64`` on advancement.
+
+**Graph capture.** The two return modes mirror the C++ ``PhiloxCudaState``
+protocol. Outside capture (``HostState``), ``seed`` and ``offset`` are CPU
+tensors holding the current values; ``.item()`` is cheap and does not
+synchronize, so callers pass the values as scalar kernel arguments. During
+capture (``DevState``, under :class:`torch.accelerator.Graph` or
+:class:`torch.cuda.CUDAGraph`), ``seed`` and ``offset`` are CUDA tensors
+aliasing generator state that each replay refills with the values current at
+replay time, so kernels must load them from device memory at run time.
+``intragraph_offset`` is always a CPU tensor: 0 outside capture, and this
+reservation's position within the graph during capture. Callers branch on
+capture state (e.g. :func:`torch.cuda.is_current_stream_capturing`, or the
+device of the returned tensors), exactly like the built-in kernels branch on
+``PhiloxCudaState`` via ``at::cuda::philox::unpack``.
+
+.. warning::
+    Tensors returned during capture alias the capture's state: their contents
+    are undefined until the first replay and they must not be used after the
+    graph is destroyed.
+
+Arguments:
+    increment (int): Number of Philox outputs to reserve. Must be
+        non-negative and at most ``2**64 - 1``; the offset it advances
+        wraps modulo ``2**64`` (under graph capture, where the intragraph
+        offset starts at 0, the total reserved within one graph must stay
+        below ``2**64``).
+
+Returns:
+    tuple[Tensor, Tensor, Tensor]: ``(seed, offset, intragraph_offset)``,
+    each a 1-element ``int64`` tensor. ``seed`` and ``offset`` hold the
+    generator's seed and the reserved stream position as uint64 bits (CPU
+    tensors outside capture, CUDA tensors aliasing generator state during
+    capture); ``intragraph_offset`` is always a CPU tensor holding this
+    reservation's position within the capturing graph (0 outside capture).
+
+Example:
+    >>> g_cuda = torch.Generator(device='cuda')
+    >>> seed, offset, intragraph = g_cuda.philox_state(4)
 """,
 )
 
@@ -13942,7 +14647,7 @@ Arguments:
         `0xffff_ffff_ffff_ffff + seed`.
 
 Returns:
-    Generator: An torch.Generator object.
+    Generator: A torch.Generator object.
 
 Example::
 
@@ -14054,7 +14759,8 @@ the returned index satisfies the following rules:
 Args:
     sorted_sequence (Tensor): N-D or 1-D tensor, containing monotonically increasing sequence on the *innermost*
                               dimension unless :attr:`sorter` is provided, in which case the sequence does not
-                              need to be sorted
+                              need to be sorted. PyTorch does not validate this condition when :attr:`sorter` is
+                              not provided, and the behavior is undefined if the sequence is not sorted.
     values (Tensor or Scalar): N-D tensor or a Scalar containing the search value(s).
 
 Keyword args:
@@ -14063,7 +14769,7 @@ Keyword args:
     right (bool, optional): if False, return the first suitable location that is found. If True, return the
                             last such index. If no suitable index found, return 0 for non-numerical value
                             (eg. nan, inf) or the size of *innermost* dimension within :attr:`sorted_sequence`
-                            (one pass the last index of the *innermost* dimension). In other words, if False,
+                            (one past the last index of the *innermost* dimension). In other words, if False,
                             gets the lower bound index for each value in :attr:`values` on the corresponding
                             *innermost* dimension of the :attr:`sorted_sequence`. If True, gets the upper
                             bound index instead. Default value is False. :attr:`side` does the same and is
@@ -14339,54 +15045,47 @@ are freshly created instead of aliasing the input.
 """,
 )
 
-for unary_base_func_name in (
-    "exp",
-    "sqrt",
-    "abs",
-    "acos",
-    "asin",
-    "atan",
-    "ceil",
-    "cos",
-    "cosh",
-    "erf",
-    "erfc",
-    "expm1",
-    "floor",
-    "log",
-    "log10",
-    "log1p",
-    "log2",
-    "neg",
-    "tan",
-    "tanh",
-    "sin",
-    "sinh",
-    "round",
-    "lgamma",
-    "frac",
-    "reciprocal",
-    "sigmoid",
-    "trunc",
-    "zero",
-):
-    unary_foreach_func_name = f"_foreach_{unary_base_func_name}"
-    if hasattr(torch, unary_foreach_func_name):
+# Create docs for our private APIs that will link to the public ones
+for private_func_name in dir(torch):
+    if not private_func_name.startswith("_foreach_"):
+        continue
+    if private_func_name == "_foreach_powsum":
+        continue
+    foreach_func_name = private_func_name.removeprefix("_foreach_")
+    private_func = getattr(torch, private_func_name)
+    if private_func.__doc__ is None:
         add_docstr(
-            getattr(torch, unary_foreach_func_name),
+            private_func,
             rf"""
-{unary_foreach_func_name}(self: List[Tensor]) -> List[Tensor]
-
-Apply :func:`torch.{unary_base_func_name}` to each Tensor of the input list.
+Please use our public :func:`torch.foreach.{foreach_func_name}` instead.
+This private API is maintained during migration to support backwards
+compatibility.
             """,
         )
-    unary_inplace_foreach_func_name = f"{unary_foreach_func_name}_"
-    if hasattr(torch, unary_inplace_foreach_func_name):
-        add_docstr(
-            getattr(torch, unary_inplace_foreach_func_name),
-            rf"""
-{unary_inplace_foreach_func_name}(self: List[Tensor]) -> None
 
-Apply :func:`torch.{unary_base_func_name}` to each Tensor of the input list.
-        """,
-        )
+add_docstr(
+    torch.detach_,
+    r"""
+detach_(input) -> Tensor
+
+In-place version of :func:`torch.detach`
+""",
+)
+
+add_docstr(
+    torch.feature_alpha_dropout_,
+    r"""
+feature_alpha_dropout_(input, p, train) -> Tensor
+
+In-place version of :func:`torch.feature_alpha_dropout`
+""",
+)
+
+add_docstr(
+    torch.feature_dropout_,
+    r"""
+feature_dropout_(input, p, train) -> Tensor
+
+In-place version of :func:`torch.feature_dropout`
+""",
+)

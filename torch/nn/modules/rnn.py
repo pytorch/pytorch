@@ -314,7 +314,7 @@ class RNNBase(Module):
         if not torch.jit.is_scripting():
             if (
                 input.dtype != self._flat_weights[0].dtype  # type: ignore[union-attr]
-                and not torch._C._is_any_autocast_enabled()
+                and not torch.is_autocast_enabled(input.device.type)
             ):
                 raise ValueError(
                     f"RNN input dtype ({input.dtype}) does not match weight dtype ({self._flat_weights[0].dtype}). "  # type: ignore[union-attr]
@@ -509,21 +509,22 @@ class RNN(RNNBase):
             seq_len, batch_size, _ = x.size()
             if hx is None:
                 hx = torch.zeros(rnn.num_layers, batch_size, rnn.hidden_size)
-            h_t_minus_1 = hx.clone()
-            h_t = hx.clone()
+            h_t_minus_1 = hx
             output = []
             for t in range(seq_len):
+                h_t = []
                 for layer in range(rnn.num_layers):
                     input_t = x[t] if layer == 0 else h_t[layer - 1]
-                    h_t[layer] = torch.tanh(
+                    h_t.append(torch.tanh(
                         input_t @ params[f"weight_ih_l{layer}"].T
                         + h_t_minus_1[layer] @ params[f"weight_hh_l{layer}"].T
                         + params[f"bias_hh_l{layer}"]
                         + params[f"bias_ih_l{layer}"]
-                    )
-                output.append(h_t[-1].clone())
-                h_t_minus_1 = h_t.clone()
+                    ))
+                output.append(h_t[-1])
+                h_t_minus_1 = h_t
             output = torch.stack(output)
+            h_t = torch.stack(h_t)
             if batch_first:
                 output = output.transpose(0, 1)
             return output, h_t
@@ -603,7 +604,8 @@ class RNN(RNNBase):
     .. note::
         ``batch_first`` argument is ignored for unbatched inputs.
 
-    .. include:: ../cudnn_rnn_determinism.rst
+    .. include:: ../cudnn_rnn_determinism.md
+        :parser: myst_parser.sphinx_
 
     .. include:: ../cudnn_persistent_rnn.rst
 
@@ -654,27 +656,24 @@ class RNN(RNNBase):
         super().__init__(mode, *args, **kwargs)
 
     @overload
-    @torch._jit_internal._overload_method  # noqa: F811
-    # pyrefly: ignore [bad-override]
+    @torch._jit_internal._overload_method
     def forward(
         self,
         input: Tensor,
         hx: Tensor | None = None,
-        # pyrefly: ignore [bad-return]
     ) -> tuple[Tensor, Tensor]:
         pass
 
     @overload
-    @torch._jit_internal._overload_method  # noqa: F811
+    @torch._jit_internal._overload_method
     def forward(
         self,
         input: PackedSequence,
         hx: Tensor | None = None,
-        # pyrefly: ignore [bad-return]
     ) -> tuple[PackedSequence, Tensor]:
         pass
 
-    def forward(self, input, hx=None):  # noqa: F811
+    def forward(self, input, hx=None):
         """
         Runs the forward pass.
         """
@@ -802,7 +801,6 @@ class RNN(RNNBase):
         if isinstance(orig_input, PackedSequence):
             output_packed = PackedSequence(
                 output,
-                # pyrefly: ignore [bad-argument-type]
                 batch_sizes,
                 sorted_indices,
                 unsorted_indices,
@@ -827,7 +825,7 @@ class RNN(RNNBase):
 # More discussion details in https://github.com/pytorch/pytorch/pull/23266
 #
 # TODO: remove the overriding implementations for LSTM and GRU when TorchScript
-# support expressing these two modules generally.
+# supports expressing these two modules generally.
 
 
 class LSTM(RNNBase):
@@ -978,7 +976,8 @@ class LSTM(RNNBase):
     .. note::
         ``proj_size`` should be smaller than ``hidden_size``.
 
-    .. include:: ../cudnn_rnn_determinism.rst
+    .. include:: ../cudnn_rnn_determinism.md
+        :parser: myst_parser.sphinx_
 
     .. include:: ../cudnn_persistent_rnn.rst
 
@@ -1062,28 +1061,25 @@ class LSTM(RNNBase):
 
     # Same as above, see torch/nn/modules/module.py::_forward_unimplemented
     @overload  # type: ignore[override]
-    @torch._jit_internal._overload_method  # noqa: F811
-    # pyrefly: ignore [bad-override]
+    @torch._jit_internal._overload_method
     def forward(
         self,
         input: Tensor,
         hx: tuple[Tensor, Tensor] | None = None,
-        # pyrefly: ignore [bad-return]
-    ) -> tuple[Tensor, tuple[Tensor, Tensor]]:  # noqa: F811
+    ) -> tuple[Tensor, tuple[Tensor, Tensor]]:
         pass
 
     # Same as above, see torch/nn/modules/module.py::_forward_unimplemented
     @overload
-    @torch._jit_internal._overload_method  # noqa: F811
+    @torch._jit_internal._overload_method
     def forward(
         self,
         input: PackedSequence,
         hx: tuple[Tensor, Tensor] | None = None,
-        # pyrefly: ignore [bad-return]
-    ) -> tuple[PackedSequence, tuple[Tensor, Tensor]]:  # noqa: F811
+    ) -> tuple[PackedSequence, tuple[Tensor, Tensor]]:
         pass
 
-    def forward(self, input, hx=None):  # noqa: F811
+    def forward(self, input, hx=None):
         self._update_flat_weights()
 
         orig_input = input
@@ -1196,7 +1192,6 @@ class LSTM(RNNBase):
         if isinstance(orig_input, PackedSequence):
             output_packed = PackedSequence(
                 output,
-                # pyrefly: ignore [bad-argument-type]
                 batch_sizes,
                 sorted_indices,
                 unsorted_indices,
@@ -1364,27 +1359,24 @@ class GRU(RNNBase):
         super().__init__("GRU", *args, **kwargs)
 
     @overload  # type: ignore[override]
-    @torch._jit_internal._overload_method  # noqa: F811
-    # pyrefly: ignore [bad-override]
+    @torch._jit_internal._overload_method
     def forward(
         self,
         input: Tensor,
         hx: Tensor | None = None,
-        # pyrefly: ignore [bad-return]
-    ) -> tuple[Tensor, Tensor]:  # noqa: F811
+    ) -> tuple[Tensor, Tensor]:
         pass
 
     @overload
-    @torch._jit_internal._overload_method  # noqa: F811
+    @torch._jit_internal._overload_method
     def forward(
         self,
         input: PackedSequence,
         hx: Tensor | None = None,
-        # pyrefly: ignore [bad-return]
-    ) -> tuple[PackedSequence, Tensor]:  # noqa: F811
+    ) -> tuple[PackedSequence, Tensor]:
         pass
 
-    def forward(self, input, hx=None):  # noqa: F811
+    def forward(self, input, hx=None):
         self._update_flat_weights()
 
         orig_input = input
@@ -1477,7 +1469,6 @@ class GRU(RNNBase):
         if isinstance(orig_input, PackedSequence):
             output_packed = PackedSequence(
                 output,
-                # pyrefly: ignore [bad-argument-type]
                 batch_sizes,
                 sorted_indices,
                 unsorted_indices,

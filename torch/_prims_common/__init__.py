@@ -33,6 +33,8 @@ if TYPE_CHECKING:
 
     import sympy
 
+    from torch.types import BoolLikeType
+
     class _WorksWithInt(typing.Protocol):
         def __add__(self, other: Any) -> typing.Self: ...
 
@@ -45,16 +47,16 @@ if TYPE_CHECKING:
     _IntLikeT = TypeVar("_IntLikeT", bound=_WorksWithInt)
 
 
-ShapeType: TypeAlias = Union[torch.Size, list[int], tuple[int, ...]]
-StrideType: TypeAlias = Union[list[int], tuple[int, ...]]
-DimsType: TypeAlias = Union[int, list[int], tuple[int, ...]]
-DimsSequenceType: TypeAlias = Union[list[int], tuple[int, ...]]
+ShapeType: TypeAlias = torch.Size | list[int] | tuple[int, ...]
+StrideType: TypeAlias = list[int] | tuple[int, ...]
+DimsType: TypeAlias = int | list[int] | tuple[int, ...]
+DimsSequenceType: TypeAlias = list[int] | tuple[int, ...]
 # TODO: Type[torch.SymInt], Type[torch.SymFloat]
-NumberTypeType: TypeAlias = Union[type[bool], type[int], type[float], type[complex]]
+NumberTypeType: TypeAlias = type[bool] | type[int] | type[float] | type[complex]
 # TODO: This needs a lot more type annotations
 # NumberType = Union[bool, int, float, complex, torch.SymInt, torch.SymFloat]
-NumberType: TypeAlias = Union[bool, int, float, complex]
-RealNumberType: TypeAlias = Union[bool, int, float]
+NumberType: TypeAlias = bool | int | float | complex
+RealNumberType: TypeAlias = bool | int | float
 
 Number = (bool, int, float, complex, torch.SymInt, torch.SymFloat, torch.SymBool)
 # I don't call it Integral because numbers.Integral includes bool, but IntLike
@@ -65,7 +67,7 @@ FloatLike = (float, torch.SymFloat)
 BoolLike = (bool, torch.SymBool)
 IntWithoutSymInt = int
 FloatWithoutSymFloat = float
-DeviceLikeType: TypeAlias = Union[str, torch.device, int]
+DeviceLikeType: TypeAlias = str | torch.device | int
 Tensor = torch.Tensor
 
 
@@ -101,8 +103,8 @@ torch_function_passthrough = {
 
 TensorLikeType = torch.Tensor
 TensorLike = torch.Tensor
-TensorSequenceType: TypeAlias = Union[list[TensorLikeType], tuple[TensorLikeType, ...]]
-TensorOrNumberLikeType: TypeAlias = Union[TensorLikeType, NumberType]
+TensorSequenceType: TypeAlias = list[TensorLikeType] | tuple[TensorLikeType, ...]
+TensorOrNumberLikeType: TypeAlias = TensorLikeType | NumberType
 
 CustomOutParamAnnotation = "__custom_out_param__"
 
@@ -185,7 +187,7 @@ def compare_tensor_meta(
     # Stride checking is currently disabled, see https://github.com/pytorch/pytorch/issues/78050
     if check_strides:
         same_strides, idx = check_significant_strides(
-            a, b, allow_rhs_unbacked=allow_rhs_unbacked
+            a, b, only_cuda=False, allow_rhs_unbacked=allow_rhs_unbacked
         )
         if not same_strides:
             msg = f"Stride mismatch! Strides are {a.stride()} and {b.stride()} (mismatched at {idx})!"
@@ -214,14 +216,17 @@ def _check_strides_helper(
     only_cuda=True,
     significant_only=True,
     allow_rhs_unbacked=False,
-) -> tuple[bool, Optional[int]]:
+) -> tuple[bool, int | None]:
+    from torch.fx.experimental.symbolic_shapes import guard_or_false
+
     # NOTE: only on CUDA because CPU elementwise strides are incorrect in PyTorch
     # See https://github.com/pytorch/pytorch/issues/77553
     # Only compares strides that are "meaningful" -- strides for dimensions with length > 1
-    # and for tensors with more than one element
+    # and for tensors with more than one element. Use guard_or_false on the
+    # numel gate so unbacked shapes don't trigger a data-dependent guard.
     if (
         not only_cuda or a.device.type == "cuda" or b.device.type == "cuda"
-    ) and a.numel() > 0:
+    ) and guard_or_false(a.numel() > 0):
         for idx in range(a.ndim):
             check = not significant_only or a.shape[idx] > 1
             # TODO: Check the symbols are consistent with each other
@@ -235,7 +240,7 @@ def _check_strides_helper(
 
 def check_significant_strides(
     a: TensorLikeType, b: TensorLikeType, *, only_cuda=True, allow_rhs_unbacked=False
-) -> tuple[bool, Optional[int]]:
+) -> tuple[bool, int | None]:
     return _check_strides_helper(
         a,
         b,
@@ -247,53 +252,19 @@ def check_significant_strides(
 
 def check_all_strides(
     a: TensorLikeType, b: TensorLikeType, *, only_cuda=True
-) -> tuple[bool, Optional[int]]:
+) -> tuple[bool, int | None]:
     return _check_strides_helper(a, b, only_cuda=only_cuda, significant_only=False)
 
 
-def check_contiguous_sizes_strides(sizes, strides, false_if_dde=False):
+def check_contiguous_sizes_strides(sizes, strides):
     """
     Performs an equality check between actual stride & expected stride (based on composed sizes),
     handling contiguous stride representations:
     e.g. torch.empty(u0, u1, u2).contiguous().stride() -> (Max(1, u1) * Max(1, u2), Max(1, u2), 1)
     and we'd like to treat this equal to (u1 * u2, u2, 1) for comparison purposes.
+    Returns False on data dependency.
     """
-
-    from torch.fx.experimental.symbolic_shapes import (
-        guard_or_false,
-        guard_or_true,
-        is_nested_int,
-    )
-
-    def eval_eager(x):
-        return bool(x)
-
-    maybe_guard_or_false = guard_or_false if false_if_dde else eval_eager
-    maybe_guard_or_true = guard_or_true if false_if_dde else eval_eager
-
-    expected_stride = 1
-    expected_stride_max = 1
-
-    # pyrefly: ignore [bad-assignment]
-    for x, y in reversed(tuple(zip(sizes, strides))):
-        # Skips checking strides when a dimension has length 1.
-        if maybe_guard_or_false(x == 1):
-            continue
-
-        if maybe_guard_or_true(y != expected_stride) and maybe_guard_or_true(
-            y != expected_stride_max
-        ):
-            return False
-
-        #  We symbolically check both paths to maximize the cases where this function
-        #  returns true. This is because make_contiguous_strides_for adds the max
-        #  symbolically, and in some other situations the max might not be there.
-        #  And we want to ensure we return true in both cases.
-        expected_stride_max *= x if is_nested_int(x) else sym_max(x, 1)  # type:ignore[assignment]
-
-        expected_stride *= x
-
-    return True
+    return torch._C._is_contiguous_or_false(sizes, strides)
 
 
 # This function is equivalent to compute_contiguous() from TensorImpl.cpp
@@ -304,79 +275,28 @@ def is_contiguous(a: TensorLikeType, false_if_dde=False) -> bool:
     Tensors are contiguous when they have no elements,
     one element, or when they have "nested" strides.
     """
-    from torch.fx.experimental.symbolic_shapes import (
-        guard_or_false,
-        guard_size_oblivious,
-    )
+    if not false_if_dde:
+        return torch._C._is_contiguous(a.shape, a.stride(), a.numel())
 
-    def eval_eager(x):
-        return bool(x)
+    from torch.fx.experimental.symbolic_shapes import guard_or_false
 
-    maybe_guard_or_false = guard_or_false if false_if_dde else eval_eager
-
-    if maybe_guard_or_false(a.numel() < 2):
+    if guard_or_false(a.numel() < 2):
         return True
 
-    return check_contiguous_sizes_strides(
-        a.shape, a.stride(), false_if_dde=false_if_dde
-    )
+    return check_contiguous_sizes_strides(a.shape, a.stride())
 
 
 # This function is equivalent to compute_channels_last_contiguous_2d() in TensorImpl.cpp
 def is_channels_last_contiguous_2d(a: Tensor, false_if_dde=False) -> bool:
-    # NHWC or not channels last 2D contiguous
-    if a.ndim != 4:
-        return False
-
-    from torch.fx.experimental.symbolic_shapes import guard_or_false, guard_or_true
-
-    def eval_eager(x):
-        return bool(x)
-
-    maybe_guard_or_false = guard_or_false if false_if_dde else eval_eager
-    maybe_guard_or_true = guard_or_true if false_if_dde else eval_eager
-
-    expected_stride = 1
-    for idx in (1, 3, 2, 0):
-        length = a.shape[idx]
-        if maybe_guard_or_false(length == 1):
-            continue
-
-        stride = a.stride()[idx]
-        if maybe_guard_or_true(stride != expected_stride):
-            return False
-
-        expected_stride *= length
-
-    return True
+    if false_if_dde:
+        return torch._C._is_channels_last_contiguous_2d_or_false(a.shape, a.stride())
+    return torch._C._is_channels_last_contiguous_2d(a.shape, a.stride())
 
 
 def is_channels_last_contiguous_3d(a: Tensor, false_if_dde=False) -> bool:
-    # NDHWC or not channels last 3D contiguous
-    if a.ndim != 5:
-        return False
-
-    from torch.fx.experimental.symbolic_shapes import guard_or_false, guard_or_true
-
-    def eval_eager(x):
-        return bool(x)
-
-    maybe_guard_or_false = guard_or_false if false_if_dde else eval_eager
-    maybe_guard_or_true = guard_or_true if false_if_dde else eval_eager
-
-    expected_stride = 1
-    for idx in (1, 4, 3, 2, 0):
-        length = a.shape[idx]
-        if maybe_guard_or_false(length == 1):
-            continue
-
-        stride = a.stride()[idx]
-        if maybe_guard_or_true(stride != expected_stride):
-            return False
-
-        expected_stride *= length
-
-    return True
+    if false_if_dde:
+        return torch._C._is_channels_last_contiguous_3d_or_false(a.shape, a.stride())
+    return torch._C._is_channels_last_contiguous_3d(a.shape, a.stride())
 
 
 _memory_formats = {
@@ -463,6 +383,32 @@ def is_channels_last_contiguous_or_false(a: Tensor) -> bool:
     ) or is_channels_last_contiguous_or_false_3d(a)
 
 
+# Defined at module scope so the class is built once, not rebuilt on every call.
+class K(NamedTuple):
+    size: int
+    stride: int
+
+    def __lt__(self, other):
+        from torch.fx.experimental.symbolic_shapes import guard_or_false, guard_or_true
+
+        # for backed symbols, this is practically a < operation
+        # for unbacked, we return True if < is statically known,
+        # then try to answer this symbolically, with stride ordering semantics
+        # (e.g. u0 < u0 is False, u0 < u1 is False with no axioms, u0 < 2 * u0 is True)
+        return (
+            guard_or_false(
+                self.stride < other.stride
+            )  # checks statically known inequality
+            or (
+                (
+                    guard_or_false(self.stride == 0)
+                    or guard_or_false(other.stride % self.stride == 0)
+                )
+                and guard_or_true(self.stride != other.stride)
+            )  # checks symbolic inequality (e.g. u0 < 2048 * u0)
+        )
+
+
 def _is_non_overlapping_and_dense_or_false(sizes, strides) -> bool:
     """
     Helper function for is_non_overlapping_and_dense.
@@ -473,7 +419,7 @@ def _is_non_overlapping_and_dense_or_false(sizes, strides) -> bool:
     this may be non-overlapping & dense at runtime, for values {u0: 4, u1: 4, u2: 4, u3: 1},
     but isn't true for all values.
     """
-    from torch.fx.experimental.symbolic_shapes import guard_or_false, guard_or_true
+    from torch.fx.experimental.symbolic_shapes import guard_or_false
     from torch.utils._sympy.functions import Max
 
     # Short-circuits for 0/1-element tensors
@@ -491,34 +437,12 @@ def _is_non_overlapping_and_dense_or_false(sizes, strides) -> bool:
     # This sort is done in a size-oblivious way, which helps if we do a
     # comparison like 2048*u0 > u0; we just want this to return True
     # (and not worry about what if u0 is zero).
-    class K(NamedTuple):
-        size: int
-        stride: int
-
-        def __lt__(self, other):
-            # for backed symbols, this is practically a < operation
-            # for unbacked, we return True if < is statically known,
-            # then try to answer this symbolically, with stride ordering semantics
-            # (e.g. u0 < u0 is False, u0 < u1 is False with no axioms, u0 < 2 * u0 is True)
-            return (
-                guard_or_false(
-                    self.stride < other.stride
-                )  # checks statically known inequality
-                or (
-                    (
-                        guard_or_false(self.stride == 0)
-                        or guard_or_false(other.stride % self.stride == 0)
-                    )
-                    and guard_or_true(self.stride != other.stride)
-                )  # checks symbolic inequality (e.g. u0 < 2048 * u0)
-            )
-
     lengths_and_strides = sorted(map(K, sizes, strides))
 
     # verify actual strides match the expected (composed sizes)
     sizes = [x.size for x in lengths_and_strides][::-1]
     strides = [x.stride for x in lengths_and_strides][::-1]
-    return check_contiguous_sizes_strides(sizes, strides, false_if_dde=True)
+    return check_contiguous_sizes_strides(sizes, strides)
 
 
 def is_non_overlapping_and_dense_or_false(a: Tensor) -> bool:
@@ -835,6 +759,21 @@ def canonicalize_dim(rank: int, idx: int, wrap_scalar: bool = True) -> int:
     return _idx
 
 
+# Mirrors zero_numel_check_dims in aten/src/ATen/native/ReduceOpsUtils.h.
+# `> 0` rather than `!= 0` so unbacked sizes get narrowed to >= 1.
+def zero_numel_check_dims(a: TensorLikeType, dim: int, fn_name: str) -> None:
+    if a.ndim == 0:
+        torch._check_index(
+            dim == 0 or dim == -1,
+            lambda: f"{fn_name}: Expected reduction dim -1 or 0 for scalar but got {dim}",
+        )
+    else:
+        torch._check_index(
+            a.shape[dim] > 0,
+            lambda: f"{fn_name}: Expected reduction dim {dim} to have non-zero size.",
+        )
+
+
 # Takes a dimension or sequence of dimensions and "wraps" them,
 # mapping negative offsets to positive ones
 @overload
@@ -868,13 +807,18 @@ def is_valid_permutation(rank: int, perm: DimsSequenceType) -> bool:
     return isinstance(perm, Sequence) and sorted(perm) == list(range(rank))
 
 
-def is_same_shape(a: Sequence, b: Sequence) -> bool:
+def is_same_shape(a: Sequence, b: Sequence) -> BoolLikeType:
     """
     Compares two shapes a and b, returning True if they are the same
     (their ranks and corresponding lengths match) and False otherwise.
-    """
 
-    return tuple(a) == tuple(b)
+    Uses sym_eq for shape comparison so the result is safe to pass to
+    torch._check on tensors with unbacked SymInt dimensions; for backed
+    or concrete shapes the behaviour is unchanged.
+    """
+    from torch.fx.experimental.symbolic_shapes import sym_eq
+
+    return sym_eq(tuple(a), tuple(b))
 
 
 def is_cpu_scalar_tensor(a: object) -> TypeGuard[TensorLike]:
@@ -967,7 +911,7 @@ def check_same_shape(*args, allow_cpu_scalar_tensors: bool):
 
 # Acquires a common shape, if it exists, from one or more tensor arguments,
 # filtering number arguments
-def extract_shape(*args, allow_cpu_scalar_tensors: bool) -> Optional[ShapeType]:
+def extract_shape(*args, allow_cpu_scalar_tensors: bool) -> ShapeType | None:
     shape = None
     scalar_shape = None
 
@@ -994,7 +938,7 @@ def extract_shape(*args, allow_cpu_scalar_tensors: bool) -> Optional[ShapeType]:
 # Extracts dimensions that might be passed either as a list/tuple or as varargs.
 # A typical case is Tensor.permute .
 def extract_dims_from_varargs(
-    dims: Union[DimsSequenceType, tuple[DimsSequenceType, ...]],
+    dims: DimsSequenceType | tuple[DimsSequenceType, ...],
 ) -> DimsSequenceType:
     if dims and isinstance(dims[0], Sequence):
         if len(dims) != 1:
@@ -1008,7 +952,7 @@ def extract_dims_from_varargs(
 
 
 def extract_shape_from_varargs(
-    shape: Union[ShapeType, tuple[ShapeType]],
+    shape: ShapeType | tuple[ShapeType],
     validate=True,
 ) -> tuple[int, ...]:
     """
@@ -1123,8 +1067,63 @@ _integer_dtypes = (
     torch.int32,
     torch.int64,
 )
-_low_precision_dtypes = (torch.float16, torch.bfloat16, torch.complex32)
-_complex_dtypes = (torch.complex32, torch.complex64, torch.complex128)
+_low_precision_dtypes = (
+    torch.float16,
+    torch.bfloat16,
+    torch.complex32,
+    torch.bcomplex32,
+)
+_complex_dtypes = (torch.complex32, torch.bcomplex32, torch.complex64, torch.complex128)
+
+
+# Shell dtypes with no defined value conversion. Mirrors c10::isShellType and
+# the eager check in aten/src/ATen/native/Copy.cpp so tracing rejects the same
+# casts.
+_uncastable_shell_dtypes = frozenset(
+    (
+        torch.float4_e2m1fn_x2,
+        torch.float6_e2m3fn_x4,
+        torch.bits1x8,
+        torch.bits2x4,
+        torch.bits4x2,
+        torch.bits8,
+        torch.bits16,
+        *(getattr(torch, f"uint{i}") for i in range(1, 8)),
+        *(getattr(torch, f"int{i}") for i in range(1, 8)),
+    )
+)
+
+
+def check_shell_dtype_cast(src: torch.dtype, dst: torch.dtype) -> None:
+    if src == dst or not (
+        src in _uncastable_shell_dtypes or dst in _uncastable_shell_dtypes
+    ):
+        return
+    if torch.float4_e2m1fn_x2 in (src, dst):
+        raise NotImplementedError(
+            f"Casting from {src} to {dst} is not supported. "
+            "torch.float4_e2m1fn_x2 packs two fp4 values per byte, so there is no "
+            "elementwise conversion. To decode, use .view(torch.uint8) and unpack "
+            "the nibbles (low 4 bits are the first element, high 4 bits the "
+            "second); to encode, pack fp4 codes into torch.uint8 and "
+            ".view(torch.float4_e2m1fn_x2)."
+        )
+    if torch.float6_e2m3fn_x4 in (src, dst):
+        raise NotImplementedError(
+            f"Casting from {src} to {dst} is not supported. "
+            "torch.float6_e2m3fn_x4 packs four fp6 values into three bytes, so "
+            "there is no elementwise conversion. To decode, use "
+            ".unsqueeze(-1).view(torch.uint8) "
+            "and unpack each 3-byte group as a little-endian 24-bit word whose "
+            "bits [6i, 6i + 6) hold value i; to encode, pack fp6 codes the same way "
+            "into torch.uint8 and .view(torch.float6_e2m3fn_x4)."
+        )
+    shell = src if src in _uncastable_shell_dtypes else dst
+    raise NotImplementedError(
+        f"Casting from {src} to {dst} is not supported: {shell} is a shell dtype "
+        "with no defined conversions. Use .view() to reinterpret the bytes as a "
+        "same-size integer dtype instead."
+    )
 
 
 def is_boolean_dtype(dtype: torch.dtype) -> bool:
@@ -1168,11 +1167,12 @@ _complex_to_real_dtype_map = {
     torch.complex128: torch.float64,
     torch.complex64: torch.float32,
     torch.complex32: torch.float16,
+    torch.bcomplex32: torch.bfloat16,
 }
 
 _real_to_complex_dtype_map = {
     torch.float16: torch.complex32,
-    torch.bfloat16: torch.complex64,
+    torch.bfloat16: torch.bcomplex32,
     torch.float32: torch.complex64,
     torch.float64: torch.complex128,
 }
@@ -1219,6 +1219,7 @@ def dtype_to_type_ctor(dtype: torch.dtype) -> Callable[[NumberType], NumberType]
     if dtype in _integer_dtypes:
         return sym_int
     if dtype.is_floating_point:
+        # pyrefly: ignore [bad-return]
         return sym_float
     if dtype in _complex_dtypes:
         # TODO: type error here is real, replace with sym_complex
@@ -1248,7 +1249,7 @@ def type_to_dtype(typ: type) -> torch.dtype:
     raise ValueError(f"Invalid type {typ}!")
 
 
-def get_dtype(x: Union[torch.Tensor, NumberType]):
+def get_dtype(x: torch.Tensor | NumberType):
     if isinstance(x, torch.Tensor):
         return x.dtype
     else:
@@ -1263,13 +1264,13 @@ def check_fp_or_complex(
 ):
     """
     Checks whether the input is floating point or complex.
-    If allow_low_precision_dtypes is True, it allows having float16, bfloat16, and complex32
+    If allow_low_precision_dtypes is True, it allows having float16, bfloat16, and [b]complex32
     """
-    torch._check(
+    torch._check_not_implemented(
         is_float_dtype(dtype) or is_complex_dtype(dtype),
         lambda: f"{fn_name}: Expected a floating point or complex tensor as input. Got {dtype}",
     )
-    torch._check(
+    torch._check_not_implemented(
         allow_low_precision_dtypes or not is_low_precision_dtype(dtype),
         lambda: f"{fn_name}: Half precision dtypes not supported. Got {dtype}",
     )
@@ -1309,9 +1310,9 @@ def get_higher_type(a: type, b: type) -> type:
 #   are not ordered relative to each other, the next
 #   higher datatype
 def get_higher_dtype(
-    a: Optional[Union[torch.dtype, TensorLikeType, NumberType]],
-    b: Optional[Union[torch.dtype, TensorLikeType, NumberType]],
-) -> Optional[torch.dtype]:
+    a: torch.dtype | TensorLikeType | NumberType | None,
+    b: torch.dtype | TensorLikeType | NumberType | None,
+) -> torch.dtype | None:
     """
     Computes the "lowest" datatype that is weakly
     "higher" than both a and b.
@@ -1328,8 +1329,8 @@ def get_higher_dtype(
         )
 
     def _extract_dtype(
-        x: Optional[Union[torch.dtype, TensorLikeType, NumberType]],
-    ) -> Optional[torch.dtype]:
+        x: torch.dtype | TensorLikeType | NumberType | None,
+    ) -> torch.dtype | None:
         if x is None:
             return None
         if isinstance(x, torch.dtype):
@@ -1361,7 +1362,7 @@ def get_higher_dtype(
         (torch.float16, torch.bfloat16),
         (torch.float32,),
         (torch.float64,),
-        (torch.complex32,),
+        (torch.complex32, torch.bcomplex32),
         (torch.complex64,),
         (torch.complex128,),
     )
@@ -1491,6 +1492,7 @@ _computation_dtype_map = {
     torch.bfloat16: torch.float32,
     torch.float16: torch.float32,
     torch.complex32: torch.complex64,
+    torch.bcomplex32: torch.complex64,
 }
 
 
@@ -1537,7 +1539,7 @@ class REDUCTION_OUTPUT_TYPE_KIND(Enum):
 #   - VIEW, a view of an input tensor is returned
 #   - INPLACE, one or more input tensors is modified
 #
-# these descriptors are mututally exclusive and exhaustive.
+# these descriptors are mutually exclusive and exhaustive.
 class RETURN_TYPE(Enum):
     NEW = (0,)
     VIEW = (1,)
@@ -1547,7 +1549,7 @@ class RETURN_TYPE(Enum):
 
 # TODO: when NumberType contains the sym types, can simplify this
 def number_type(
-    x: Union[NumberType, torch.SymInt, torch.SymFloat, torch.SymBool],
+    x: NumberType | torch.SymInt | torch.SymFloat | torch.SymBool,
 ) -> type:
     if isinstance(x, torch.SymInt):
         return int
@@ -1598,7 +1600,7 @@ def elementwise_dtypes(
     partially ordered as follows:
 
     bool -> uint8, int8 -> int16 -> int32 -> int64 ->
-      float16, bfloat16 -> float32 -> float64 -> complex32 -> complex64 -> complex128
+      float16, bfloat16 -> float32 -> float64 -> complex32, bcomplex32 -> complex64 -> complex128
 
     The result dtype is selected by:
       - if no tensor's dtype has the same corresponding type as the one selected,
@@ -1618,7 +1620,7 @@ def elementwise_dtypes(
 
     The "corresponding complex dtypes" are:
       float16    -> complex32
-      bfloat16   -> complex64
+      bfloat16   -> bcomplex32
       float32    -> complex64
       float64    -> complex128
       complex32  -> complex32
@@ -1629,7 +1631,7 @@ def elementwise_dtypes(
     dtype by mapping low precision floating point and complex dtypes as follows:
 
       float16   -> float32
-      bfloat16  -> float32
+      bfloat16  -> bcomplex32
       complex32 -> complex64
 
     This is referred to as "op math", and the NO_OPMATH type promotion kind disables this mapping, making the
@@ -1687,7 +1689,7 @@ def elementwise_dtypes(
 
     def _find_highest_dtype_filtered(
         args, filter, *, float_as_complex=False
-    ) -> Optional[torch.dtype]:
+    ) -> torch.dtype | None:
         zero_dim_tensor_dtype = None
         one_plus_dim_tensor_dtype = None
         for x in args:
@@ -1758,8 +1760,8 @@ def elementwise_dtypes(
 def reduction_dtypes(
     arg,
     output_dtype_kind: REDUCTION_OUTPUT_TYPE_KIND,
-    dtype: Optional[torch.dtype] = None,
-) -> tuple[torch.dtype, Optional[torch.dtype]]:
+    dtype: torch.dtype | None = None,
+) -> tuple[torch.dtype, torch.dtype | None]:
     # even though some reductions, like amin or amax, don't strictly require type promotion,
     # all the math ops (including comparisons) are still defined only for a computation type,
     # so promotion will still happen. We are doing it explicitly here
@@ -1786,7 +1788,7 @@ def reduction_dtypes(
 # batched_matrix_contiguous_strides and contiguous_strides
 def make_contiguous_strides_for(
     shape: ShapeType, row_major: bool = True
-) -> tuple[Union[_IntLikeT, int], ...]:
+) -> tuple[_IntLikeT | int, ...]:
     """
     Returns the strides of a contiguous tensor if row_major
     If row_major=True, it returns the strides of a contiguous batch of Fortran-contiguous matrices
@@ -1799,7 +1801,7 @@ def make_contiguous_strides_for(
 
     from torch.fx.experimental.symbolic_shapes import is_nested_int
 
-    multiplier: Union[_IntLikeT, int] = 1
+    multiplier: _IntLikeT | int = 1
     strides = []
     for l in reversed(shape):
         strides.append(multiplier)
@@ -1814,21 +1816,21 @@ def make_contiguous_strides_for(
         if len(shape) < 2:
             return result
         # Use sym_max to handle unbacked symbolic dimensions
-        return result[:-2] + (1, sym_max(shape[-2], 1))
+        return result[:-2] + (1, sym_max(shape[-2], 1))  # type: ignore[return-value]
 
 
 def make_channels_last_1d_strides_for(
     shape: Sequence[_IntLikeT],
-) -> tuple[Union[_IntLikeT, int], ...]:
+) -> tuple[_IntLikeT | int, ...]:
     torch._check(
         len(shape) == 3,
         lambda: "Only tensors of rank 3 can use the channels_last_1d memory format",
     )
 
-    multiplier: Union[_IntLikeT, int] = 1
-    strides: list[Union[_IntLikeT, int]] = [0] * 3
+    multiplier: _IntLikeT | int = 1
+    strides: list[_IntLikeT | int] = [0] * 3
     for idx in (1, -1, 0):
-        # NOTE: intentionally divergence from make_contiguous_strides_for
+        # NOTE: intentional divergence from make_contiguous_strides_for
         # This is consistent with eager
         strides[idx] = multiplier
         multiplier *= shape[idx]
@@ -1838,17 +1840,17 @@ def make_channels_last_1d_strides_for(
 
 def make_channels_last_2d_strides_for(
     shape: Sequence[_IntLikeT],
-) -> tuple[Union[_IntLikeT, int], ...]:
+) -> tuple[_IntLikeT | int, ...]:
     # TODO: maybe inform the user of channels_last_3d if rank of the tensor is 5?
     torch._check(
         len(shape) == 4,
         lambda: "Only tensors of rank 4 can use the channels_last memory format",
     )
 
-    multiplier: Union[_IntLikeT, int] = 1
-    strides: list[Union[_IntLikeT, int]] = [0] * 4
+    multiplier: _IntLikeT | int = 1
+    strides: list[_IntLikeT | int] = [0] * 4
     for idx in (1, -1, -2, 0):
-        # NOTE: intentionally divergence from make_contiguous_strides_for
+        # NOTE: intentional divergence from make_contiguous_strides_for
         # This is consistent with eager
         strides[idx] = multiplier
         multiplier *= shape[idx]
@@ -1858,16 +1860,16 @@ def make_channels_last_2d_strides_for(
 
 def make_channels_last_3d_strides_for(
     shape: Sequence[_IntLikeT],
-) -> tuple[Union[_IntLikeT, int], ...]:
+) -> tuple[_IntLikeT | int, ...]:
     torch._check(
         len(shape) == 5,
         lambda: "Only tensors of rank 5 can use the channels_last_3d memory format",
     )
 
-    multiplier: Union[_IntLikeT, int] = 1
-    strides: list[Union[_IntLikeT, int]] = [0] * 5
+    multiplier: _IntLikeT | int = 1
+    strides: list[_IntLikeT | int] = [0] * 5
     for idx in (1, -1, -2, -3, 0):
-        # NOTE: intentionally divergence from make_contiguous_strides_for
+        # NOTE: intentional divergence from make_contiguous_strides_for
         # This is consistent with eager
         strides[idx] = multiplier
         multiplier *= shape[idx]
@@ -1877,7 +1879,7 @@ def make_channels_last_3d_strides_for(
 
 def make_channels_last_strides_for(
     shape: Sequence[_IntLikeT],
-) -> tuple[Union[_IntLikeT, int], ...]:
+) -> tuple[_IntLikeT | int, ...]:
     ndim = len(shape) if isinstance(shape, Sequence) else 1
     if ndim == 3:
         return make_channels_last_1d_strides_for(shape)
@@ -1912,7 +1914,7 @@ def validate_no_repeating_dims(dims: Sequence):
         raise RuntimeError("duplicate value in the list of dims")
 
 
-def reduction_dims(shape: ShapeType, dims: Optional[Sequence]) -> tuple[int, ...]:
+def reduction_dims(shape: ShapeType, dims: Sequence | None) -> tuple[int, ...]:
     if dims is None:
         return tuple(range(len(shape)))
     dims = tuple(canonicalize_dim(len(shape), idx) for idx in dims)
@@ -1921,8 +1923,8 @@ def reduction_dims(shape: ShapeType, dims: Optional[Sequence]) -> tuple[int, ...
 
 
 def set_correction(
-    unbiased: Optional[bool] = None,
-    correction: Optional[NumberType] = None,
+    unbiased: bool | None = None,
+    correction: NumberType | None = None,
 ) -> float:
     if correction is not None and unbiased is not None:
         raise RuntimeError("cannot specify both correction and unbiased arguments")
@@ -1933,6 +1935,7 @@ def set_correction(
     # NB: we don't actually support symint here, but it's harmless to accept
     if not isinstance(correction, (IntLike, FloatLike)):
         raise ValueError("correction argument should be integer or float")
+    # pyrefly: ignore [bad-return]
     return sym_float(correction)
 
 
@@ -2065,6 +2068,17 @@ def are_strides_like_channels_last_or_false(
 
 
 def suggest_memory_format(x: TensorLikeType) -> torch.memory_format:
+    """DDE-safe Python equivalent of ``Tensor.suggest_memory_format()``.
+
+    Returns ``torch.channels_last`` for 4D tensors with NHWC-pattern strides,
+    ``torch.channels_last_3d`` for 5D NDHWC, otherwise ``torch.contiguous_format``.
+    Uses ``are_strides_like_channels_last_or_false`` internally — when
+    contiguity can't be statically decided (e.g., unbacked symbolic strides),
+    falls back to ``contiguous_format`` instead of raising a data-dependent
+    error. Mirrors eager ``Tensor.suggest_memory_format()`` (with the default
+    ``channels_last_strides_exact_match=false``) for inputs eager would also
+    classify the same way.
+    """
     if x.layout != torch.strided:
         return torch.contiguous_format
 
@@ -2072,6 +2086,37 @@ def suggest_memory_format(x: TensorLikeType) -> torch.memory_format:
         return torch.channels_last if x.ndim == 4 else torch.channels_last_3d
 
     return torch.contiguous_format
+
+
+def upsample_output_memory_format(
+    input: TensorLikeType, *, allow_single_channel: bool = True
+) -> torch.memory_format:
+    # Mirrors at::native::upsample::output_memory_format. For a uint8 CPU
+    # input, suggest_memory_format() also requires the stride of a size-1 batch dimension
+    # to fit the layout, so e.g. `hwc.permute(2, 0, 1)[None]` is reported as contiguous; retry with a
+    # batch stride that fits any layout.
+    from torch._subclasses.fake_tensor import maybe_get_fake_device
+    from torch.fx.experimental.symbolic_shapes import guard_or_false, guard_or_true
+
+    memory_format = suggest_memory_format(input)
+    # Inside a fake tensor's meta function, input.device is "meta".
+    device = maybe_get_fake_device(input) or input.device
+    if (
+        memory_format != torch.contiguous_format
+        or device.type != "cpu"
+        or input.dtype != torch.uint8
+        or input.ndim != 4
+        or not guard_or_false(input.shape[0] == 1)
+        or (not allow_single_channel and guard_or_true(input.shape[1] == 1))
+    ):
+        return memory_format
+    strides = list(input.stride())
+    strides[0] = 1
+    for s, n in zip(input.stride()[1:], input.shape[1:]):
+        strides[0] = cast(int, sym_max(strides[0], s * n))
+    if are_strides_like_channels_last_or_false(input.shape, strides):
+        return torch.channels_last
+    return memory_format
 
 
 def prod(xs: Sequence[NumberType]) -> NumberType:
@@ -2128,22 +2173,50 @@ def get_aten_op(fn: Callable, name: str):
     return getattr(torch._ops.ops.aten, f"{module}{name}")
 
 
-def dtype_or_default(dtype: Optional[torch.dtype]) -> torch.dtype:
+def dtype_or_default(dtype: torch.dtype | None) -> torch.dtype:
     return dtype if dtype is not None else torch.get_default_dtype()
 
 
-def device_or_default(device: Optional[DeviceLikeType]) -> DeviceLikeType:
+def device_or_default(device: DeviceLikeType | None) -> DeviceLikeType:
     return device if device is not None else torch.device("cpu")
 
 
-def layout_or_default(layout: Optional[torch.layout]) -> torch.layout:
+def layout_or_default(layout: torch.layout | None) -> torch.layout:
     return layout if layout is not None else torch.strided
 
 
-def clone_preserve_strides(x):
+def clone_preserve_strides(x, *, base=None):
+    """Clone x, preserving its size, stride and storage_offset.
+
+    The clone spans storage_offset + span elements and is copied out of x's storage,
+    so it is only meaningful while all of that storage is addressable. That holds in
+    eager, but a tracing backend may materialize an intermediate view as a buffer
+    sized to the view alone, leaving the leading storage_offset elements outside any
+    allocation. Callers tracing a view with a non-zero storage_offset must therefore
+    pass its ``base``, so the clone is taken from the base and x's view re-derived
+    from it -- every access then stays inside one real buffer. See how
+    auto_functionalize clones mutable custom-op args via their bases.
+
+    A ``base`` must span all of x: the buffer is sized to the base's required
+    extent, and x is then re-derived from it at x's own storage_offset. Anything
+    x addresses beyond that extent is not in the clone. Eager catches this when
+    setStorage bounds-checks the re-derive, but under fake tensors it passes and
+    codegens an out-of-bounds read, so the contract is checked explicitly.
+    """
+    src = x if base is None else base
     needed_size = compute_required_storage_length(
-        x.size(), x.stride(), x.storage_offset()
+        src.size(), src.stride(), src.storage_offset()
     )
+    if base is not None:
+        x_size = compute_required_storage_length(
+            x.size(), x.stride(), x.storage_offset()
+        )
+        torch._check(
+            x_size <= needed_size,
+            lambda: f"clone_preserve_strides: base spans {needed_size} elements but x "
+            f"addresses {x_size}, so cloning through the base would drop what x needs. "
+            f"Pass a base that spans x, or omit base to clone x's own storage.",
+        )
     # Our eager implementations for *_scatter ops are all primitives w.r.t autograd,
     # so these as_strided() calls are not seen by autograd.
     # We need to mimic this behavior in our ref/prim implementations.
@@ -2157,7 +2230,7 @@ def clone_preserve_strides(x):
         torch._C._dispatch_tls_set_dispatch_key_excluded(
             torch._C.DispatchKey.ADInplaceOrView, True
         )
-        buffer = torch.as_strided(x, (needed_size,), (1,), 0).clone()
+        buffer = torch.as_strided(src, (needed_size,), (1,), 0).clone()
         return torch.as_strided(buffer, x.size(), x.stride(), x.storage_offset())
     finally:
         torch._C._dispatch_tls_set_dispatch_key_excluded(

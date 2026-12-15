@@ -8,10 +8,12 @@ import operator
 import os
 import re
 import sys
+import textwrap
 import time
+import typing_extensions
 from collections import defaultdict
 from contextlib import contextmanager
-from typing import Any, NoReturn, Optional, TYPE_CHECKING, Union
+from typing import Any, cast, Literal, NoReturn, TYPE_CHECKING
 
 import sympy
 from sympy import Expr
@@ -22,20 +24,32 @@ import torch.fx
 from torch import device, Tensor
 from torch._decomp import get_decompositions
 from torch._dynamo.utils import defake, dynamo_timed
+from torch._higher_order_ops.user_kernel_hop import (
+    get_user_kernel_hop_info,
+    is_user_kernel_mutation_hop,
+)
 from torch._library.fake_class_registry import FakeScriptObject
-from torch._library.opaque_object import is_opaque_type
+from torch._library.opaque_object import (
+    is_custom_class,
+    is_opaque_constant_type,
+    is_opaque_symbolic_type,
+)
 from torch._library.utils import get_layout_constraint_tag
 from torch._logging import LazyString, trace_structured
 from torch._prims_common import (
     compute_required_storage_length,
     make_channels_last_strides_for,
 )
-from torch._subclasses.fake_tensor import FakeTensor
+from torch._subclasses.fake_tensor import (
+    CppFakeTensorMode,
+    FakeTensorMode,
+    is_fake_tensor,
+)
 from torch._utils_internal import full_aoti_runtime_assert
 from torch.fx.experimental._backward_state import BackwardState
-from torch.fx.experimental.sym_node import magic_methods, method_to_operator
 from torch.fx.experimental.symbolic_shapes import (
     _get_placeholder_expr,
+    free_symbols,
     free_unbacked_symbols,
     has_free_symbols,
     resolve_unbacked_bindings,
@@ -49,14 +63,17 @@ from torch.fx.passes.reinplace import _is_view_op
 from torch.utils._mode_utils import no_dispatch
 from torch.utils._ordered_set import OrderedSet
 from torch.utils._sympy.numbers import int_oo
+from torch.utils._typing_utils import not_none
 
-from . import config, ir, metrics
+from . import config, ir
 from .codegen.common import (
+    _uses_gpu_cpp_wrapper,
     BackendFeature,
     DeviceOpOverrides,
     FileBackedGraphModule,
     get_backend_features,
     get_device_op_overrides,
+    get_max_inline_constant_numel,
     get_wrapper_codegen_for_device,
     init_backend_registration,
     WorkspaceArg,
@@ -67,7 +84,7 @@ from .exc import (
     MissingOperatorWithDecomp,
     MissingOperatorWithoutDecomp,
 )
-from .fx_utils import count_flops_fx
+from .fx_utils import count_flops_fx, get_mutated_storages
 from .ir import (
     assign_origin_node,
     Constant,
@@ -92,21 +109,23 @@ from .lowering import (
     lowerings,
     make_fallback,
     maybe_layout_constraints,
+    mutate_to,
     needs_realized_inputs,
     require_contiguous,
     tag_to_layout_constraint,
     unsupported_output_tensor,
+    user_lowerings,
 )
 from .runtime import autotune_cache
 from .runtime.autotune_cache import AutotuneCacheBundler
 from .sizevars import SizeVarAllocator
 from .utils import (
-    convert_shape_to_inductor,
     gather_origins,
     get_cloned_parameter_buffer_name,
     get_donated_idxs,
     get_sympy_Expr_dtype,
     GraphPartitionMap,
+    GraphPartitionPlan,
     is_same_tensor,
     maybe_get_suppress_shape_guards_ctx,
     normalize_name,
@@ -130,7 +149,7 @@ if TYPE_CHECKING:
     from .dependencies import Dep
     from .scheduler import BaseSchedulerNode
 
-    CompiledModule = Union[ModuleType, FileBackedGraphModule]
+    CompiledModule = ModuleType | FileBackedGraphModule
 
 from torch._inductor.codecache import output_code_log
 
@@ -138,24 +157,32 @@ from torch._inductor.codecache import output_code_log
 log = logging.getLogger(__name__)
 perf_hint_log = torch._logging.getArtifactLogger(__name__, "perf_hints")
 
+
 aten = torch.ops.aten
 
 _post_grad_graph_counter = itertools.count()
 
 if config.is_fbcode():
+    from torch._inductor.fb.triton_kernel_metadata import (
+        save_triton_kernel_perf_artifact,
+    )
     from torch._inductor.fb.utils import log_module_code
 else:
 
     def log_module_code(*args: Any, **kwargs: Any) -> None:
         pass
 
+    def save_triton_kernel_perf_artifact(*args: Any, **kwargs: Any) -> None:
+        pass
 
-def may_get_constant_buffer_dtype(constant_buffer: sympy.Expr) -> Optional[torch.dtype]:
-    assert isinstance(
+
+def may_get_constant_buffer_dtype(constant_buffer: sympy.Expr) -> torch.dtype | None:
+    if not isinstance(
         constant_buffer, (sympy.Symbol, sympy.Expr, sympy.core.numbers.Integer)
-    ), (
-        "get_constant_buffer_dtype only supports input of sympy.Symbol, sympy.Expr or sympy.core.numbers.Integer"
-    )
+    ):
+        raise AssertionError(
+            "get_constant_buffer_dtype only supports input of sympy.Symbol, sympy.Expr or sympy.core.numbers.Integer"
+        )
     if isinstance(constant_buffer, sympy.core.numbers.Integer):
         return torch.int64
 
@@ -170,14 +197,9 @@ def may_get_constant_buffer_dtype(constant_buffer: sympy.Expr) -> Optional[torch
         return None
 
 
-def is_magic_method(op: Any) -> bool:
-    magic_ops = OrderedSet(method_to_operator(m) for m in magic_methods)
-    return op in magic_ops
-
-
 def getattr_recursive(
     obj: GraphModule, target: str
-) -> Union[Tensor, torch._C.ScriptObject, GraphModule]:
+) -> Tensor | torch._C.ScriptObject | GraphModule:
     target_atoms = target.split(".")
     attr_itr = obj
     for i, atom in enumerate(target_atoms):
@@ -205,6 +227,10 @@ def get_user_visible_output_strides(g: Graph) -> dict[Node, tuple[int, ...]]:
         if idx in output_node.meta["user_visible_output_idxs"]:
             ret[node] = output_node.meta["original_output_strides"][idx]
     return ret
+
+
+def _is_cpu_strided_tensor_pinned(t: torch.Tensor) -> bool:
+    return t.device.type == "cpu" and t.layout == torch.strided and t.is_pinned()
 
 
 def extend_user_visible_output_strides(
@@ -253,6 +279,7 @@ def mark_nodes_dislike_padding(
             aten.convolution,
             aten.convolution_backward,
             aten._scaled_mm,
+            aten._scaled_mm_v2,
         ]
     )
     # what's a better way to collect the reduction ops?
@@ -275,7 +302,7 @@ def mark_nodes_dislike_padding(
 
     def _get_overload_packet(
         node: torch.fx.Node,
-    ) -> Optional[torch._ops.OpOverloadPacket]:
+    ) -> torch._ops.OpOverloadPacket | None:
         return (
             node.target._overloadpacket
             if node.op == "call_function"
@@ -286,10 +313,7 @@ def mark_nodes_dislike_padding(
         )
 
     for cur in reversed(g.nodes):
-        if isinstance(
-            cur.target,
-            torch._higher_order_ops.triton_kernel_wrap.TritonKernelWrapperMutation,
-        ):
+        if is_user_kernel_mutation_hop(cur.target):
             cur.meta["dislike_padding"] = True
             continue
 
@@ -317,7 +341,15 @@ def mark_nodes_dislike_padding(
                     prior.meta["dislike_padding"] = True
         # We only want to mark output nodes. So, move it after the above prior nodes process.
         if not config.pad_outputs and cur in extended_user_visible_nodes:
-            cur.meta["dislike_padding"] = True
+            # Reductions (ops_like_padding) produce new output buffers with
+            # fresh strides, so their output stride constraint is already
+            # enforced by allow_padding=False in as_exact_strides. Setting
+            # dislike_padding here would suppress input padding during
+            # freeze, causing a stride mismatch when an earlier lowering
+            # step (e.g. is_contiguous_storage_and_layout) already mutated
+            # the input layout to padded strides.
+            if op not in ops_like_padding:
+                cur.meta["dislike_padding"] = True
 
 
 def is_mkldnn_conv(node: Node) -> bool:
@@ -341,33 +373,66 @@ def is_mkldnn_conv(node: Node) -> bool:
     return False
 
 
+def _realize_efficient_zerotensor_output(r: ir.IRNode, fx_node: object) -> ir.IRNode:
+    if (
+        isinstance(fx_node, torch.fx.Node)
+        and fx_node.target is torch.ops.aten._efficientzerotensor.default
+        and isinstance(r, (ir.TensorBox, ir.BaseView))
+    ):
+        return ir.ExternKernel.realize_input(
+            fallback_handler(
+                torch.ops.aten._efficientzerotensor.default,
+                add_to_fallback_set=False,
+            )(
+                list(r.get_size()),
+                dtype=r.get_dtype(),
+                layout=torch.strided,
+                device=r.get_device(),
+                pin_memory=False,
+            )
+        )
+    return r
+
+
 class GraphLowering(torch.fx.Interpreter):
+    """Lowers an FX graph to Inductor IR and drives backend code generation.
+
+    Walks the FX graph node-by-node, materializing inputs/outputs and
+    constants, dispatching each call to an Inductor lowering, and accumulating
+    the resulting IR nodes. Holds graph-wide state needed by lowerings and
+    codegen (sizevars, scheduler inputs, device/dtype tracking, wrapper code,
+    etc.) and orchestrates the call into `codegen()` to produce a wrapper +
+    kernel module via the configured backend (Python/C++ wrappers, AOTI).
+    """
+
     graph_outputs: list[ir.IRNode]
 
     def __init__(
         self,
         gm: torch.fx.GraphModule,
-        example_inputs: Optional[Sequence[object]] = None,
-        shape_env: Optional[ShapeEnv] = None,
-        graph_id: Optional[int] = None,
+        example_inputs: Sequence[object] | None = None,
+        shape_env: ShapeEnv | None = None,
+        graph_id: int | None = None,
         cpp_wrapper: bool = False,
         aot_mode: bool = False,
-        layout_opt: Optional[bool] = None,
-        extern_node_serializer: Optional[
-            Callable[[list[ir.ExternKernelNode]], Any]
-        ] = None,
+        layout_opt: bool | None = None,
+        extern_node_serializer: Callable[[list[ir.ExternKernelNode]], Any]
+        | None = None,
         is_inference: bool = False,
         is_backward: bool = False,
         is_const_graph: bool = False,
-        const_output_index: Optional[dict[str, int]] = None,
-        const_wrapper_code: Optional[str] = None,
-        const_kernel_code: Optional[str] = None,
-        const_module: Optional[GraphLowering] = None,
-        name: Optional[str] = None,
-        inputs_to_check: Optional[Sequence[int]] = None,
+        const_output_index: dict[str, int] | None = None,
+        const_wrapper_code: str | None = None,
+        const_kernel_code: str | None = None,
+        const_module: GraphLowering | None = None,
+        name: str | None = None,
+        inputs_to_check: Sequence[int] | None = None,
         fx_wrapper: bool = False,
+        get_decomp_fn: Callable[..., dict[Any, Callable[..., Any]]] | None = None,
+        partition_plan: GraphPartitionPlan | None = None,
     ) -> None:
         super().__init__(gm)
+        self.get_decomp_fn = get_decomp_fn
         self.example_inputs = example_inputs
         self.layout_opt = (
             layout_opt
@@ -382,6 +447,7 @@ class GraphLowering(torch.fx.Interpreter):
         self.const_kernel_code = const_kernel_code
         self.const_module = const_module
         self.inputs_to_check = inputs_to_check
+        self._defers_input_alignment = False
 
         self.extra_traceback = False  # we do our own error wrapping
         if shape_env is None:
@@ -391,16 +457,25 @@ class GraphLowering(torch.fx.Interpreter):
             self.reuse_shape_env = True
         self._shape_env = shape_env
         # We're going to mutate ras_by_symbol as we finish generating them
-        self.ras_by_symbol: dict[Optional[sympy.Symbol], list[RuntimeAssert]] = (
+        self.ras_by_symbol: dict[sympy.Symbol | None, list[RuntimeAssert]] = (
             shape_env.deferred_runtime_asserts.copy()
         )
         self.bound_unbacked_symbols = OrderedSet[sympy.Symbol]()
 
         self.sizevars = SizeVarAllocator(shape_env)
         self.graph_input_names: list[str] = []
-        self.graph_inputs: dict[str, Union[TensorBox, TorchBindObject, sympy.Expr]] = {}
+        self.graph_inputs: dict[str, TensorBox | TorchBindObject | sympy.Expr] = {}
         self.graph_inputs_original: dict[str, InputBuffer] = {}
-        self.partition_maps: Optional[list[GraphPartitionMap]] = None
+        # InputBuffer offsets are relative to input.data_ptr(); explicit FX
+        # as_strided storage offsets are relative to the input's storage.
+        self.graph_input_storage_offsets: dict[str, Expr] = {}
+        self.inputs_with_negative_as_strided_offset: OrderedSet[str] = OrderedSet()
+        self.symbolic_input_sources: dict[
+            sympy.Symbol, tuple[str, Literal["size", "stride"], int]
+        ] = {}
+        self.partition_maps: list[GraphPartitionMap] | None = None
+        # Whether graph partitioning left any partition outside a CUDA Graph.
+        self.has_uncaptured_partition = False
         self.zero_dim_cpu_tensor_list: OrderedSet[str] = OrderedSet()
         self.device_types: OrderedSet[str] = (
             const_module.device_types if const_module else OrderedSet()
@@ -412,7 +487,10 @@ class GraphLowering(torch.fx.Interpreter):
         self.additional_buffer_deps: dict[str, OrderedSet[str]] = defaultdict(
             OrderedSet
         )
-        self.additional_star_deps: dict[str, OrderedSet[str]] = defaultdict(OrderedSet)
+        # Maps control_deps FX node to operation names created when lowering it,
+        # for void ops (e.g. record_event) that return None and therefore cannot
+        # be referenced by name in subsequent control_deps ordering constraints.
+        self._void_ctrl_dep_op_names: dict[torch.fx.Node, list[str]] = {}
 
         # Inplace padding may require Inductor to allocate slightly larger
         # tensor for padding.
@@ -420,6 +498,16 @@ class GraphLowering(torch.fx.Interpreter):
 
         self.buffers: list[ir.Buffer] = []
         self.operations: list[ir.Operation] = []
+        # Maps FX node name -> fully-qualified module FQN string, e.g.
+        # "convolution_1" -> "networks.1.conv.convolution".
+        # Populated during run_node for every FX node that has nn_module_stack.
+        self.fx_fqn_map: dict[str, str] = {}
+        # FQN strings claimed by ExternKernelSchedulerNodes (e.g. convolution).
+        # get_fused_kernel_module_fqn keeps these out of a fused Triton kernel's
+        # label, unless the kernel computes nothing else.
+        self.fx_extern_fqns: OrderedSet[str] = OrderedSet()
+        # Set per-kernel during SIMD codegen so the wrapper can bake the FQN.
+        self._current_kernel_module_fqn: str | None = None
         self.const_output_index: dict[str, int] = (
             const_output_index if const_output_index else {}
         )
@@ -441,7 +529,10 @@ class GraphLowering(torch.fx.Interpreter):
             const_module.named_parameters if const_module else {}
         )
         self.torchbind_constants: dict[
-            str, Union[torch._C.ScriptObject, FakeScriptObject]
+            str, torch._C.ScriptObject | FakeScriptObject
+        ] = {}
+        self.torchbind_replay_objects: dict[
+            str, torch._C.ScriptObject | FakeScriptObject
         ] = {}
         self.opaque_value_type_classes: dict[str, type] = {}
         self.seen_subgraphs: dict[str, ir.Subgraph] = {}
@@ -450,7 +541,17 @@ class GraphLowering(torch.fx.Interpreter):
         self.removed_buffers: OrderedSet[str] = OrderedSet()
         self.removed_inplace_buffers: OrderedSet[str] = OrderedSet()
         self.mutated_buffers: OrderedSet[str] = OrderedSet()
+        # Fake storages some node writes in place. A buffer over such storage
+        # must not be computed straight into another buffer (see ConcatKernel).
+        self.mutated_storages: OrderedSet[int] = get_mutated_storages(gm)
+        self.sdpa_constraint_cache: dict[tuple, ir.IRNode] = {}
+        # Buffers that are neither recycled nor freed. Aliasing kernels rely on
+        # the second half: some have no output variable to free at all.
         self.never_reuse_buffers: OrderedSet[str] = OrderedSet()
+        # Buffers withheld from the reuse pool but still freed, for storage that
+        # may be retained behind inductor's back. Freeing only drops inductor's
+        # own reference, so a retained tensor survives; recycling would not.
+        self.never_reuse_but_free_buffers: OrderedSet[str] = OrderedSet()
         self.inplaced_to_remove: OrderedSet[str] = OrderedSet()
         self.device_ops: DeviceOpOverrides = None  # type: ignore[assignment]
         self.wrapper_code: PythonWrapperCodegen = None  # type: ignore[assignment]
@@ -468,8 +569,21 @@ class GraphLowering(torch.fx.Interpreter):
         self.mutated_inputs: OrderedSet[str] = OrderedSet()
         self.mutated_input_idxs: list[int] = []
         self.name_to_buffer: dict[str, ir.Buffer] = {}
+        # ((device, ranges, reduction ranges), buffer read) of split reductions
+        # -> whether they keep the flat split (Reduction._split_reduction_ranges)
+        self.reductions_keeping_flat_split: dict[tuple[object, str], bool] = {}
         self.name_to_users: defaultdict[str, list[ir.IRNode]] = defaultdict(list)
+        # Buffers that share memory through a realized alias (e.g. the output of a
+        # fallback view kernel such as aten.view.dtype), in both directions: the
+        # aliased buffer maps to its aliases and each alias to the buffer it
+        # aliases. Built incrementally by mark_buffer_mutated from the tail of
+        # self.buffers, which relies on self.buffers only being appended to while
+        # lowering.
+        self._buffer_aliases: defaultdict[str, list[str]] = defaultdict(list)
+        self._buffer_aliases_indexed_upto: int = 0
         self.name_to_op: dict[str, ir.Operation] = {}
+        # Side table for CuteDSL capture nodes (may include ReinterpretViews)
+        self._cutedsl_capture_nodes: dict[str, ir.IRNode] = {}
         self.creation_time = time.time()
         self.name = name  # type: ignore[assignment]
         self.cpp_wrapper = cpp_wrapper
@@ -488,13 +602,13 @@ class GraphLowering(torch.fx.Interpreter):
 
         # record intermediate results for input of UsedDefinedTritonKernels
         # This will be used if autotuning is done in one pass.
-        self.autotuning_inputs: Optional[list[torch.Tensor]] = None
-        self.autotuning_mapping: Optional[dict[str, dict[str, int]]] = None
-        self.autotuning_grids: Optional[dict[str, Any]] = None
+        self.autotuning_inputs: list[torch.Tensor] | None = None
+        self.autotuning_mapping: dict[str, dict[str, int]] | None = None
+        self.autotuning_grids: dict[str, Any] | None = None
 
         # current_device is set only during codegen of a device-specific kernel
         # a graph can have many devices
-        self.current_device: Optional[torch.device] = None
+        self.current_device: torch.device | None = None
 
         self.nodes_prefer_channels_last = (
             self.find_nodes_prefer_channels_last() if self.layout_opt else OrderedSet()
@@ -508,7 +622,20 @@ class GraphLowering(torch.fx.Interpreter):
             tuple[int, str]
         ] = []  # This is the linemap used by the profiler to mark custom compiled kernels getting run
         # Used if lowering encounters cases where cudagraphs are not supported
-        self.disable_cudagraphs_reason: Optional[str] = None
+        self.disable_cudagraphs_reason: str | None = None
+        # An as_strided of a graph input that may read outside the input's own
+        # elements. AOTI's CUDA graphs copy only those, so
+        # aot_inductor.cudagraphs rejects such graphs.
+        self.input_as_strided_node: torch.fx.Node | None = None
+        self.kernel_free_cudagraph: bool = False
+        # How this compile is split into partitions, and what for. Without a
+        # plan it follows config.graph_partition, which is patched off during
+        # cpp_wrapper/fx_wrapper/AOT lowering (maybe_disable_graph_partition).
+        self.partition_plan = (
+            GraphPartitionPlan.from_config()
+            if partition_plan is None
+            else partition_plan
+        )
 
         # only keeping one node per device for stack trace purposes
         self.device_node_mapping: dict[torch.device, torch.fx.Node] = {}
@@ -558,18 +685,23 @@ class GraphLowering(torch.fx.Interpreter):
     def freeze_runtime_asserts(self) -> None:
         self._shape_env.freeze_runtime_asserts()
 
-    def symbolic_sizes_strides(
+    def get_placeholder_sizes_strides(
         self, ex: torch.Tensor
-    ) -> tuple[Sequence[Union[int, Expr]], Sequence[Union[int, Expr]]]:
+    ) -> tuple[Sequence[int | Expr], Sequence[int | Expr]]:
+        sizes, strides, _ = self.symbolic_sizes_strides_storage_offset(ex)
+        return sizes, strides
+
+    def symbolic_sizes_strides_storage_offset(
+        self, ex: torch.Tensor
+    ) -> tuple[Sequence[int | Expr], Sequence[int | Expr], Expr]:
         """
         Support dynamic shapes and dynamic strides by assigning variables
         to each dimension.  We duck-shape tensors, so if two tensors
         have the same size they get assigned the same symbolic variable.
         """
         if self.reuse_shape_env:
-            return convert_shape_to_inductor(ex.size()), convert_shape_to_inductor(
-                ex.stride()
-            )
+            size, stride = ex.size(), ex.stride()
+            storage_offset = ex.storage_offset()
         else:
             from torch._dynamo.source import ConstantSource
 
@@ -577,7 +709,7 @@ class GraphLowering(torch.fx.Interpreter):
             # https://github.com/pytorch/pytorch/pull/94031#discussion_r1096044816
             # TODO: make a dedicated UnknownSource for this?
             # NB: This is using the legacy default behavior from
-            # create_symbolic_sizes_strides_storage_offset but we hope we can
+            # transfer_symbols_from_foreign_shape_env but we hope we can
             # just delete this entirely
             source = ConstantSource(
                 f"__inductor_unknown_tensor_{len(self._shape_env.backed_var_to_val)}"
@@ -585,15 +717,22 @@ class GraphLowering(torch.fx.Interpreter):
             (
                 size,
                 stride,
-                _,
-            ) = self._shape_env.create_symbolic_sizes_strides_storage_offset(
-                ex,
+                storage_offset,
+            ) = self._shape_env.transfer_symbols_from_foreign_shape_env(
+                ex.size(),
+                ex.stride(),
+                ex.storage_offset(),
                 source,
             )
 
-        r_size = [i.node.expr if isinstance(i, torch.SymInt) else i for i in size]
-        r_stride = [i.node.expr if isinstance(i, torch.SymInt) else i for i in stride]
-        return r_size, r_stride
+        r_size = [sympy.sympify(i) for i in size]
+        r_stride = [sympy.sympify(i) for i in stride]
+        r_storage_offset = (
+            storage_offset.node.expr
+            if isinstance(storage_offset, torch.SymInt)
+            else sympy.sympify(storage_offset)
+        )
+        return r_size, r_stride, r_storage_offset
 
     def static_sizes_strides(
         self, ex: torch.Tensor
@@ -607,9 +746,11 @@ class GraphLowering(torch.fx.Interpreter):
 
     def get_allocation_size(
         self,
-        node: Union[
-            ir.TensorBox, ir.StorageBox, ir.Buffer, WorkspaceArg, ir.TorchBindObject
-        ],
+        node: ir.TensorBox
+        | ir.StorageBox
+        | ir.Buffer
+        | WorkspaceArg
+        | ir.TorchBindObject,
     ) -> Sequence[Expr]:
         if isinstance(node, ir.TensorBox):
             node = node.data  # type: ignore[assignment]
@@ -625,7 +766,7 @@ class GraphLowering(torch.fx.Interpreter):
             return node.get_size()
 
     def get_allocation_storage_size(
-        self, node: Union[ir.Buffer, WorkspaceArg, ir.TorchBindObject]
+        self, node: ir.Buffer | WorkspaceArg | ir.TorchBindObject
     ) -> Expr:
         layout = node.get_layout()
         size = self.get_allocation_size(node)  # consider inplace padding
@@ -635,10 +776,13 @@ class GraphLowering(torch.fx.Interpreter):
 
     def has_feature(
         self,
-        device: Union[torch._inductor.ir.IRNode, device, None],
+        device: torch._inductor.ir.IRNode | device | None,
         feature: BackendFeature,
     ) -> bool:
-        assert isinstance(feature, BackendFeature), feature
+        if not isinstance(feature, BackendFeature):
+            raise AssertionError(
+                f"Expected BackendFeature, got {type(feature)}: {feature}"
+            )
         return feature in self.get_backend_features(get_device_type(device))
 
     def get_dep_size_hint(self, dep: Dep, count_bytes: bool = True) -> int:
@@ -647,8 +791,17 @@ class GraphLowering(torch.fx.Interpreter):
         """
         if (dep, count_bytes) not in self.dep_size_hint_cache:
             res = 0
+            # Non-tensor graph inputs (TorchBindObject, OpaqueObjectState)
+            # have no meaningful size — skip the size computation entirely.
+            inp = self.graph_inputs.get(dep.name)
+            if isinstance(inp, ir.NonTensorObj):
+                self.dep_size_hint_cache[(dep, count_bytes)] = 0
+                return 0
             try:
-                if not dep.has_unbacked_symbols():
+                if (
+                    not dep.has_unbacked_symbols()
+                    or self.sizevars.all_unbacked_explicitly_hinted(dep.get_numel())
+                ):
                     if count_bytes:
                         res = dep.numbytes_hint()
                     else:
@@ -695,8 +848,25 @@ class GraphLowering(torch.fx.Interpreter):
         if config.force_layout_optimization:
             return True
 
+        # aten.convolution_backward prepends grad_output to aten.convolution's
+        # (input, weight) and takes groups at index 9 instead of last, so the
+        # heuristics below have to index the two schemas differently.
+        def is_conv_bwd(n: Node) -> bool:
+            return n.target is torch.ops.aten.convolution_backward.default
+
+        def get_conv_input_weight_vals(n: Node) -> tuple[Any, Any]:
+            if is_conv_bwd(n):
+                return n.args[1].meta["val"], n.args[2].meta["val"]  # type: ignore[union-attr, operator]
+            return n.args[0].meta["val"], n.args[1].meta["val"]  # type: ignore[union-attr, operator]
+
         conv_nodes = [
-            n for n in gm.graph.nodes if n.target is torch.ops.aten.convolution.default
+            n
+            for n in gm.graph.nodes
+            if n.target
+            in (
+                torch.ops.aten.convolution.default,
+                torch.ops.aten.convolution_backward.default,
+            )
         ]
 
         for n in gm.graph.nodes:
@@ -713,9 +883,9 @@ class GraphLowering(torch.fx.Interpreter):
             torch.backends.mkldnn.enabled  # pyrefly: ignore [unbound-name]
             and torch.backends.mkldnn.is_available()  # pyrefly: ignore [unbound-name]
             and all(
-                n.args[idx].meta["val"].device.type in SUPPORTED_MKLDNN_DEVICES
+                val.device.type in SUPPORTED_MKLDNN_DEVICES
                 for n in conv_nodes
-                for idx in [0, 1]
+                for val in get_conv_input_weight_vals(n)
             )
         ):
             return True
@@ -728,9 +898,9 @@ class GraphLowering(torch.fx.Interpreter):
             return False
 
         if any(
-            has_free_symbols(n.args[idx].meta["val"])
+            has_free_symbols(val)
             for n in conv_nodes
-            for idx in [0, 1]
+            for val in get_conv_input_weight_vals(n)
         ):
             log.debug(
                 "See perf regression with dynamic shape. Follow up in https://github.com/pytorch/pytorch/issues/102670"
@@ -738,21 +908,19 @@ class GraphLowering(torch.fx.Interpreter):
             return False
 
         def is_grouped(n: Any) -> bool:
-            meta_val = n.args[1].meta["val"]  # type: ignore[union-attr, operator]
-            assert isinstance(meta_val, torch.Tensor)
-            return n.args[-1] > 1 and meta_val.size(1) > 1  # type: ignore[union-attr, operator]
+            meta_val = get_conv_input_weight_vals(n)[1]
+            if not isinstance(meta_val, torch.Tensor):
+                raise AssertionError(f"Expected torch.Tensor, got {type(meta_val)}")
+            groups = n.args[9] if is_conv_bwd(n) else n.args[-1]
+            return groups > 1 and meta_val.size(1) > 1
 
         def is_in_out_channel(n: torch.fx.Node) -> bool:
-            return (
-                n.args[1].meta["val"].size(0) * 2 <= n.args[1].meta["val"].size(1)  # type: ignore[union-attr, operator]
-                and n.args[1].meta["val"].size(2) > 1  # type: ignore[union-attr, operator]
-            )
+            meta_val = get_conv_input_weight_vals(n)[1]
+            return meta_val.size(0) * 2 <= meta_val.size(1) and meta_val.size(2) > 1
 
         def is_small_channel(n: torch.fx.Node) -> bool:
-            return (
-                n.args[1].meta["val"].size(0) <= 64  # type: ignore[union-attr, operator]
-                and n.args[1].meta["val"].size(1) <= 64  # type: ignore[union-attr, operator]
-            )
+            meta_val = get_conv_input_weight_vals(n)[1]
+            return meta_val.size(0) <= 64 and meta_val.size(1) <= 64
 
         # only grouped convolutions benchmarked as slower in conv samples for inference only
         if is_inference:
@@ -875,11 +1043,12 @@ class GraphLowering(torch.fx.Interpreter):
             is_inference=self.is_inference,
             is_backward=self.is_backward,
             name=self.qualify_name(subgraph_name),
+            partition_plan=GraphPartitionPlan.no_partition(),
         )
 
     def find_nodes_prefer_channels_last(self) -> OrderedSet[Node]:
         """
-        The rule to decide if an node prefer channels last is simple.
+        The rule to decide if a node prefers channels last is simple.
         1. if it's input/output of a convolution
         2. if one of its user prefers channels last
 
@@ -892,8 +1061,8 @@ class GraphLowering(torch.fx.Interpreter):
         1. the output of batch-norm should be channels last initially since its input is a conv's output.
            Forcing the batch-norm's output to be contiguous results in the first copy
         2. The second conv's input is initially contiguous. This layout is propagated from the batch-norm's output.
-           We need convert it to channels last layout which results in the second copy.
-        With rule 2, we makes sure all the tensors in the chain uses channels last layout. So both copies
+           We need to convert it to channels last layout which results in the second copy.
+        With rule 2, we make sure all the tensors in the chain use channels last layout. So both copies
         can be saved.
         """
         last_conv = None
@@ -946,20 +1115,36 @@ class GraphLowering(torch.fx.Interpreter):
             self._warned_fallback.add(name)
             perf_hint_log.info("Using FallbackKernel: %s", name)
 
-    def add_device_info(self, device: torch.device) -> None:
+    def add_device_info(self, device: torch.device, *, runs_work: bool = True) -> None:
         self.device_types.add(device.type)
         if device.index is not None:
             self.device_idxs.add(device.index)
-        if V.graph.current_node and device not in self.device_node_mapping:
+        if (
+            runs_work
+            and V.graph.current_node
+            and device not in self.device_node_mapping
+        ):
             self.device_node_mapping[device] = V.graph.current_node
 
     @property
-    def fake_mode(self) -> torch._subclasses.fake_tensor.FakeTensorMode:
+    def fake_mode(self) -> FakeTensorMode | CppFakeTensorMode:
         return V.fake_mode
+
+    @property
+    def is_dual_wrapper_mode(self) -> bool:
+        """True when generating dual-wrapper-mode C++ for both JIT and AOTI.
+
+        Dual-wrapper mode emits a JIT pass that drives Triton autotune/compile
+        alongside the AOTI output, so it is needed iff at least one device in
+        the graph uses the Triton backend.
+        """
+        if not self.aot_mode or config.triton.autotune_at_compile_time:
+            return False
+        return any(ir.is_triton(d) for d in self.device_types)
 
     def try_get_buffer(
         self, buffer_name: str
-    ) -> Optional[Union[ir.TensorBox, ir.Buffer, ir.TorchBindObject]]:
+    ) -> ir.TensorBox | ir.Buffer | ir.TorchBindObject | None:
         if buffer_name in self.name_to_buffer:
             return self.name_to_buffer[buffer_name]
         if buffer_name in self.graph_inputs:
@@ -980,7 +1165,7 @@ class GraphLowering(torch.fx.Interpreter):
 
     def get_buffer(
         self, buffer_name: str
-    ) -> Union[ir.TensorBox, ir.Buffer, ir.TorchBindObject]:
+    ) -> ir.TensorBox | ir.Buffer | ir.TorchBindObject:
         buf = self.try_get_buffer(buffer_name)
         if buf is not None:
             return buf
@@ -1008,7 +1193,7 @@ class GraphLowering(torch.fx.Interpreter):
             return self.get_dtype(m.group(1))
         raise KeyError(f"could not find {buffer_name}")
 
-    def get_numel(self, buffer_name: str) -> Union[int, Expr]:
+    def get_numel(self, buffer_name: str) -> int | Expr:
         if buffer_name in self.constants:
             return self.constants[buffer_name].numel()
         if buffer_name in self.name_to_buffer:
@@ -1025,8 +1210,10 @@ class GraphLowering(torch.fx.Interpreter):
             return super().run(*args)
 
     def register_operation(self, op: ir.Operation) -> str:
-        assert op.operation_name is None, f"Operation registered twice: {op}"
-        assert isinstance(op, ir.Operation)
+        if op.operation_name is not None:
+            raise AssertionError(f"Operation registered twice: {op}")
+        if not isinstance(op, ir.Operation):
+            raise AssertionError(f"Expected ir.Operation, got {type(op)}")
         name = self.qualify_name(f"op{len(self.operations)}")
         self.operations.append(op)
         self.name_to_op[name] = op
@@ -1058,10 +1245,8 @@ class GraphLowering(torch.fx.Interpreter):
         self.lists[name] = operation_names
         return name
 
-    def register_users_of(
-        self, node_output: Union[Iterable[ir.IRNode], ir.IRNode]
-    ) -> None:
-        def register(value: Union[Iterable[ir.IRNode], ir.IRNode]) -> None:
+    def register_users_of(self, node_output: Iterable[ir.IRNode] | ir.IRNode) -> None:
+        def register(value: Iterable[ir.IRNode] | ir.IRNode) -> None:
             if isinstance(value, (list, tuple)):
                 for x in value:
                     register(x)
@@ -1076,14 +1261,39 @@ class GraphLowering(torch.fx.Interpreter):
         When a buffer is mutated we need to make sure all the reads to
         the old version are realized before the mutation happens.
         """
-        assert isinstance(name, str)
+        if not isinstance(name, str):
+            raise AssertionError(f"Expected str, got {type(name)}")
         self.mutated_buffers.add(name)
 
-        if name not in self.name_to_users:
-            return
+        # Buffers that share memory with the mutated one through an alias (e.g.
+        # buf0 = aten.view.dtype(arg0) lowered as a fallback kernel) read the
+        # mutated memory too, whichever of them is mutated, so their pending,
+        # not-yet-realized users must be realized before the mutation as well.
+        # Otherwise they are materialized later and observe the mutated value:
+        #     y = x.view(torch.int32) * 2; y.sub_(-4); x[:, 2:5] = 2
+        #     return y.view(torch.int64)      # was computed from the mutated x
+        for buf in self.buffers[self._buffer_aliases_indexed_upto :]:
+            aliases = buf.get_inputs_that_alias_output()
+            # A NoneLayout node that lists several aliases (e.g. an in-place
+            # coalesced collective) does not make them alias one another, so
+            # skip it like Scheduler.compute_dependencies does.
+            if isinstance(buf.layout, ir.NoneLayout) and len(aliases) > 1:
+                continue
+            for aliased in aliases:
+                self._buffer_aliases[aliased].append(buf.get_name())
+                self._buffer_aliases[buf.get_name()].append(aliased)
+        self._buffer_aliases_indexed_upto = len(self.buffers)
 
-        for user in self.name_to_users[name]:
-            user.realize()
+        names = [name]
+        seen = OrderedSet([name])
+        while names:
+            current = names.pop()
+            for user in self.name_to_users.get(current, ()):
+                user.realize()
+            for alias in self._buffer_aliases.get(current, ()):
+                if alias not in seen:
+                    seen.add(alias)
+                    names.append(alias)
 
     def get_original_value_of_constant(self, name: str) -> torch.Tensor:
         """
@@ -1091,9 +1301,8 @@ class GraphLowering(torch.fx.Interpreter):
         Thus we need to read from previously stored original buffers, to make sure the
         generated model.so uses correct initial values.
         """
-        assert name in self.allocated_constant_name and name in self.constants, (
-            "Can not find the original value for " + name
-        )
+        if name not in self.allocated_constant_name or name not in self.constants:
+            raise AssertionError("Can not find the original value for " + name)
         orig_name = get_cloned_parameter_buffer_name(self.allocated_constant_name[name])
         return (
             self.module.meta[orig_name]  # type: ignore[index]
@@ -1101,9 +1310,7 @@ class GraphLowering(torch.fx.Interpreter):
             else self.constants[name]
         )
 
-    def allocate_non_dup_const_name(
-        self, name: Optional[str], data: Union[Tensor]
-    ) -> str:
+    def allocate_non_dup_const_name(self, name: str | None, data: Tensor) -> str:
         if not config.aot_inductor.use_runtime_constant_folding:
             for constant_name, value in self.constants.items():
                 if is_same_tensor(data, value):
@@ -1132,20 +1339,21 @@ class GraphLowering(torch.fx.Interpreter):
         self.allocated_constant_name[name] = orig_name  # type: ignore[assignment]
         return name
 
-    def add_tensor_constant(
-        self, data: Tensor, name: Optional[str] = None
-    ) -> TensorBox:
+    def add_tensor_constant(self, data: Tensor, name: str | None = None) -> TensorBox:
         new_name = self.allocate_non_dup_const_name(name, data)
         return TensorBox.create(
             ir.ConstantBuffer(
                 name=new_name,
                 layout=FixedLayout(
-                    data.device, data.dtype, *self.static_sizes_strides(data)
+                    data.device,
+                    data.dtype,
+                    *self.static_sizes_strides(data),
+                    is_pinned=_is_cpu_strided_tensor_pinned(data),
                 ),
             )
         )
 
-    def constant_name(self, name: str, device_override: Optional[torch.device]) -> str:
+    def constant_name(self, name: str, device_override: torch.device | None) -> str:
         """
         We AOT copy constants to the devices they are needed on.
         If device_override doesn't match the constant's device, then
@@ -1161,9 +1369,10 @@ class GraphLowering(torch.fx.Interpreter):
                 self.constants[name].to(device_override),
             )
 
-            assert non_dup_const_name in self.constants, (
-                f"{non_dup_const_name} should be in V.graph.constants already"
-            )
+            if non_dup_const_name not in self.constants:
+                raise AssertionError(
+                    f"{non_dup_const_name} should be in V.graph.constants already"
+                )
 
             # register device-copied buffers and parameters to graph as well
             # to codegen correct torch::aot_inductor::ConstantType for them rather than `Unknown`
@@ -1185,23 +1394,18 @@ class GraphLowering(torch.fx.Interpreter):
 
             return non_dup_const_name
 
-    # pyrefly: ignore [bad-override]
-    def placeholder(
+    @typing_extensions.override
+    def placeholder(  # pyrefly: ignore [bad-override]
         self,
         target: str,  # type: ignore[override]
         args: tuple[object],  # type: ignore[override]
         kwargs: dict[str, object],
-    ) -> Union[Expr, TensorBox, None]:
+    ) -> Expr | TensorBox | None:
         self.placeholder_idx += 1
         example = super().placeholder(target, args, kwargs)  # type: ignore[arg-type]
         target = self.qualify_name(target)
         if isinstance(example, SymTypes):
-            # TODO fix partitioning issue and re-enable for backward
-            # https://github.com/pytorch/pytorch/issues/155468.
-            if not V.graph.is_backward:
-                expr = _get_placeholder_expr(example.node)
-            else:
-                expr = example.node.expr
+            expr = _get_placeholder_expr(example.node)
             self.graph_inputs[target] = expr
             self.graph_input_names.append(target)
             return expr
@@ -1225,18 +1429,20 @@ class GraphLowering(torch.fx.Interpreter):
             return None
         # See note: Note: [Generator arguments in AOTDispatcher]
         elif isinstance(example, torch.Generator):
-            assert len(V.graph.current_node.users) == 1 and next(
-                iter(V.graph.current_node.users)
-            ).target in (
-                torch._prims.rng_prims.graphsafe_run_with_rng_state,
-                torch.ops.higher_order.invoke_subgraph,
-            )
             gen = ir.GeneratorState(name=target, device=example.device)
             self.graph_inputs[target] = gen  # type: ignore[assignment]
             self.graph_input_names.append(target)
             return gen
+        elif is_opaque_symbolic_type(type(example)):
+            opaque_obj = ir.OpaqueObjectState(name=target, value=example)
+            self.graph_inputs[target] = opaque_obj  # type: ignore[assignment]
+            self.graph_input_names.append(target)
+            return opaque_obj
 
-        assert isinstance(example, torch.Tensor), example
+        if not isinstance(example, torch.Tensor):
+            raise AssertionError(
+                f"Expected torch.Tensor, got {type(example)}: {example}"
+            )
         # todo(chilli): We can remove the last check once we turn buffers into
         # static shape tensors. That's a hack to workaround Inductor believing
         # the buffer should be static but us passing in a fake tensor with
@@ -1244,8 +1450,11 @@ class GraphLowering(torch.fx.Interpreter):
         if not example._has_symbolic_sizes_strides:
             # the first N inputs are weights
             sizes, strides = self.static_sizes_strides(example)
+            storage_offset = sympy.Integer(example.storage_offset())
         else:
-            sizes, strides = self.symbolic_sizes_strides(example)  # type: ignore[assignment]
+            sizes, strides, storage_offset = self.symbolic_sizes_strides_storage_offset(
+                example
+            )
 
         if (
             self.is_backward
@@ -1269,6 +1478,7 @@ class GraphLowering(torch.fx.Interpreter):
 
         self.graph_inputs[target] = tensor
         self.graph_input_names.append(target)
+        self.graph_input_storage_offsets[target] = storage_offset
         self.graph_inputs_original[target] = tensor.data.data  # type: ignore[union-attr]
         if self.current_node.users:  # cudagraphs should work with an unused CPU input
             self.add_device_info(example.device)
@@ -1290,7 +1500,8 @@ class GraphLowering(torch.fx.Interpreter):
                 self.unaligned_buffers.add(target)
         return tensor
 
-    def call_function(self, target: Callable, args: Any, kwargs: dict[str, Any]) -> Any:  # type: ignore[type-arg, override]
+    @typing_extensions.override
+    def call_function(self, target: Callable, args: Any, kwargs: dict[str, Any]) -> Any:  # type: ignore[type-arg]
         if target is operator.getitem and isinstance(args[0], (list, tuple, dict)):
             return super().call_function(target, args, kwargs)
 
@@ -1302,12 +1513,16 @@ class GraphLowering(torch.fx.Interpreter):
             return target(*args, **kwargs)
 
         if target not in lowerings:
-            assert isinstance(target, torch._ops.OpOverload), (
-                f"{target} is not an OpOverload"
-            )
+            if not isinstance(target, torch._ops.OpOverload):
+                raise AssertionError(f"{target} is not an OpOverload")
             base_name = target.name().split(".")[0]
             if base_name in FALLBACK_ALLOW_LIST:
-                make_fallback(target, warn=False, override_decomp=True)
+                make_fallback(
+                    target,
+                    warn=False,
+                    get_decomp_fn=self.get_decomp_fn,
+                    override_decomp=True,
+                )
             elif config.implicit_fallbacks:
                 error = (
                     MissingOperatorWithDecomp
@@ -1316,10 +1531,10 @@ class GraphLowering(torch.fx.Interpreter):
                 )
                 log.info(
                     "Creating implicit fallback for:\n%s",
-                    error.operator_str(target, args, kwargs),
+                    LazyString(error.operator_str, target, args, kwargs),
                 )
 
-                tag: Optional[torch._C.Tag] = get_layout_constraint_tag(
+                tag: torch._C.Tag | None = get_layout_constraint_tag(
                     target, with_default=False
                 )
                 if (
@@ -1336,7 +1551,7 @@ class GraphLowering(torch.fx.Interpreter):
                     #
                     # TODO: should really switch to "needs_fixed_stride" constraint on these
                     # and identify them one by one.
-                    decided_constraint: Optional[Callable[..., tuple[Any, Any]]] = (
+                    decided_constraint: Callable[..., tuple[Any, Any]] | None = (
                         require_contiguous
                     )
                 else:
@@ -1345,7 +1560,11 @@ class GraphLowering(torch.fx.Interpreter):
                     )
                     decided_constraint = tag_to_layout_constraint(default_tag)
 
-                make_fallback(target, layout_constraint=decided_constraint)
+                make_fallback(
+                    target,
+                    layout_constraint=decided_constraint,
+                    get_decomp_fn=self.get_decomp_fn,
+                )
 
             elif get_decompositions([target]):
                 # There isn't a good way to dynamically patch this in
@@ -1372,13 +1591,19 @@ class GraphLowering(torch.fx.Interpreter):
 
                         # (fake_args, fake_kwargs) might not align with (args, kwargs).
                         # we need to normalize them based on the schema
-                        assert isinstance(target, torch._ops.OpOverload)
+                        if not isinstance(target, torch._ops.OpOverload):
+                            raise AssertionError(
+                                f"Expected torch._ops.OpOverload, got {type(target)}"
+                            )
 
                         def normalize(args: Any, kwargs: Any) -> tuple[Any, Any]:
                             result = torch.fx.operator_schemas.normalize_function(
                                 target, args, kwargs
                             )
-                            assert result is not None
+                            if result is None:
+                                raise AssertionError(
+                                    f"normalize_function returned None for {target}"
+                                )
                             return result[0], result[1]
 
                         fake_args, fake_kwargs = normalize(fake_args, fake_kwargs)
@@ -1386,17 +1611,41 @@ class GraphLowering(torch.fx.Interpreter):
                         old_args, old_kwargs = normalize(old_args, old_kwargs)
 
                         args, kwargs = constrain_to_fake_tensors(
-                            args, kwargs, fake_args, fake_kwargs
+                            args, kwargs, fake_args, fake_kwargs, fx_node=n
                         )
                 else:
                     args, kwargs = layout_constraints(n, *args, **kwargs)
 
-            if "should_fallback" in n.meta:
+            if "should_fallback" in n.meta or n.meta.get("custom", {}).get(
+                "fallback_to_eager"
+            ):
                 out = fallback_handler(target, add_to_fallback_set=False)(
                     *args, **kwargs
                 )
             else:
-                out = lowerings[target](*args, **kwargs)  # type: ignore[index]
+                out = None
+
+                if (
+                    target in user_lowerings
+                    and target not in V.active_user_lowering_ops
+                ):
+                    # User-registered lowering takes priority, with recursion guard
+                    V.active_user_lowering_ops.add(target)
+                    try:
+                        # pyrefly: ignore[bad-index]
+                        out = user_lowerings[target](*args, **kwargs)
+                    finally:
+                        V.active_user_lowering_ops.discard(target)
+
+                # If no user_lowering, or it returned None fall back to normal lowering
+                if out is None:
+                    if target in lowerings:
+                        out = lowerings[target](*args, **kwargs)
+                    else:
+                        # Fallback for ops not in lowerings (e.g., custom ops during recursion)
+                        out = fallback_handler(target, add_to_fallback_set=False)(
+                            *args, **kwargs
+                        )
 
             if layout_constraints:
                 # layout_constraints are allowed to make new copies of the inputs.
@@ -1423,7 +1672,9 @@ class GraphLowering(torch.fx.Interpreter):
         """
         True if this is a small constant attr that will be inlined.
         """
-        return len(t.shape) == 1 and t.shape[0] <= 8
+        return len(t.shape) == 1 and t.shape[0] <= get_max_inline_constant_numel(
+            t.device
+        )
 
     # pyrefly: ignore [bad-override]
     def get_attr(
@@ -1431,9 +1682,7 @@ class GraphLowering(torch.fx.Interpreter):
         target: str,  # type: ignore[override]
         args: tuple[()],  # type: ignore[override]
         kwargs: dict[str, object],
-    ) -> Union[
-        Constant, TensorBox, ShapeAsConstantBuffer, ir.Subgraph, TorchBindObject
-    ]:
+    ) -> Constant | TensorBox | ShapeAsConstantBuffer | ir.Subgraph | TorchBindObject:
         # this is a constant
         value = getattr_recursive(self.module, target)  # type: ignore[arg-type]
 
@@ -1442,7 +1691,15 @@ class GraphLowering(torch.fx.Interpreter):
             if target in self.seen_subgraphs:
                 return self.seen_subgraphs[target]
 
-            out = ir.Subgraph(name=target, graph_module=value)
+            nested_config = getattr(value, "meta", {}).get("nested_region_config")
+            inductor_config_patches = getattr(
+                nested_config, "inductor_config_patches", None
+            )
+            out = ir.Subgraph(
+                name=target,
+                graph_module=value,
+                inductor_config_patches=inductor_config_patches,
+            )
             self.seen_subgraphs[target] = out
             return out
 
@@ -1454,12 +1711,13 @@ class GraphLowering(torch.fx.Interpreter):
             self.torchbind_constants[target] = value
             self.constant_reprs[target] = ""
             return TorchBindObject(name=target, value=value)
-        elif is_opaque_type(type(value)):
+        elif is_custom_class(type(value)):
             self.torchbind_constants[target] = value  # type: ignore[arg-type]
             self.constant_reprs[target] = ""
             return TorchBindObject(name=target, value=value)  # type: ignore[arg-type]
 
-        assert isinstance(value, torch.Tensor)
+        if not isinstance(value, torch.Tensor):
+            raise AssertionError(f"Expected torch.Tensor, got {type(value)}")
         if (
             config.aot_inductor.use_runtime_constant_folding
             or config.always_keep_tensor_constants
@@ -1474,50 +1732,76 @@ class GraphLowering(torch.fx.Interpreter):
                     value=value.item(), dtype=value.dtype, device=value.device
                 )
             if self.can_inline_constant(value):
-                log.debug("Inlining constant: %s ", str(target))
+                log.debug("Inlining constant: %s ", target)
                 # tensor lowering has constant inlining logic
                 from .lowering import tensor
 
-                return tensor(value.tolist(), dtype=value.dtype, device=value.device)
+                return tensor(
+                    value.tolist(),
+                    dtype=value.dtype,
+                    device=value.device,
+                    pin_memory=_is_cpu_strided_tensor_pinned(value),
+                )
 
         return self.add_tensor_constant(value, target)
 
-    def call_module(self, target: Any, args: Any, kwargs: Any) -> NoReturn:
+    @typing_extensions.override
+    def call_module(
+        self,
+        target: torch.fx.node.Target,
+        args: tuple[torch.fx.node.Argument, ...],
+        kwargs: dict[str, object],
+    ) -> NoReturn:
         raise AssertionError
 
-    def call_method(self, target: Any, args: Any, kwargs: Any) -> NoReturn:
+    @typing_extensions.override
+    def call_method(
+        self,
+        target: torch.fx.node.Target,
+        args: tuple[torch.fx.node.Argument, ...],
+        kwargs: dict[str, object],
+    ) -> NoReturn:
         raise AssertionError
 
-    # pyrefly: ignore [bad-override]
+    @typing_extensions.override
     def output(
         self,
-        target: str,  # type: ignore[override]
-        args: tuple[object],  # type: ignore[override]
+        target: torch.fx.node.Target,
+        args: tuple[torch.fx.node.Argument, ...],
         kwargs: dict[str, object],
     ) -> None:
         result = super().output(target, args, kwargs)  # type: ignore[arg-type]
         if not isinstance(result, (tuple, list)):
             # nested subgraphs can have singleton outputs
             result = (result,)
-        assert isinstance(result, (tuple, list)), type(result)
-        assert all(
-            isinstance(
-                x,
-                (
-                    TensorBox,
-                    ir.Constant,
-                    type(None),
-                    ir.ConstantBuffer,
-                    sympy.Expr,
-                    sympy.logic.boolalg.Boolean,
-                    int,
-                    ir.EffectfulKernel,
-                    ir.ShapeAsConstantBuffer,
-                    TorchBindObject,
-                ),
-            )
+        if not isinstance(result, (tuple, list)):
+            raise AssertionError(f"Expected tuple or list, got {type(result)}")
+        result = [
+            ir.OpaqueValueTypeConstant(value=x)
+            if is_opaque_constant_type(type(x))
+            else x
             for x in result
-        ), result
+        ]
+        _allowed_output_types = (
+            TensorBox,
+            ir.Constant,
+            type(None),
+            ir.ConstantBuffer,
+            sympy.Expr,
+            sympy.logic.boolalg.Boolean,
+            int,
+            ir.EffectfulKernel,
+            ir.ShapeAsConstantBuffer,
+            TorchBindObject,
+            ir.OpaqueMultiOutput,
+            ir.OpaqueValueTypeConstant,
+            ir.OpaqueObjectState,
+        )
+        if not all(isinstance(x, _allowed_output_types) for x in result):
+            bad = [x for x in result if not isinstance(x, _allowed_output_types)]
+            raise AssertionError(
+                f"Unexpected output types: {[type(x) for x in bad]}, full result: {result}"
+            )
 
         fx_node_args = V.graph.current_node.args[0]  # type: ignore[arg-type]
         if not isinstance(fx_node_args, (tuple, list)):
@@ -1526,8 +1810,12 @@ class GraphLowering(torch.fx.Interpreter):
         result = [ir.ExternKernel.realize_input(x) for x in result]
         result_correct_strides = []
 
-        assert len(fx_node_args) == len(result)
+        if len(fx_node_args) != len(result):
+            raise AssertionError(
+                f"Mismatch between fx_node_args length ({len(fx_node_args)}) and result length ({len(result)})"
+            )
         for r, fx_node in zip(result, fx_node_args):
+            r = _realize_efficient_zerotensor_output(r, fx_node)
             if not isinstance(r, (ir.TensorBox, ir.BaseView)):
                 result_correct_strides.append(r)
             elif isinstance(r.get_output_spec(), ir.CommBufferLayout):
@@ -1539,30 +1827,53 @@ class GraphLowering(torch.fx.Interpreter):
                 # Here, we try to avoid spurious divergence by matching insignificant strides such as
 
                 # should have already been realized
-                assert torch._inductor.ir.is_storage_and_layout(r)
+                if not torch._inductor.ir.is_storage_and_layout(r):
+                    raise AssertionError(f"Expected storage_and_layout, got {type(r)}")
                 meta_strides = [
                     s.node.expr if isinstance(s, torch.SymInt) else s
                     # pyrefly: ignore [missing-attribute]
                     for s in fx_node.meta["val"].stride()
                 ]
-                result_correct_strides.append(
-                    ir.try_match_insignificant_strides(r, meta_strides)
-                )
+                r = ir.try_match_insignificant_strides(r, meta_strides)
+                # ArrayRefTensor outputs are read as numel() contiguous elements,
+                # so copy non-contiguous views such as x[:, :1] of an [N, 2]
+                # buffer. Non-dense constants are rejected at codegen instead.
+                if (
+                    self.aot_mode
+                    and config.aot_inductor.use_minimal_arrayref_interface
+                    and r.get_name() not in self.constants
+                    and not ir.is_contiguous_strides_for_shape(
+                        r.get_stride(), r.get_size()
+                    )
+                ):
+                    r = ir.ExternKernel.require_contiguous(r)
+                result_correct_strides.append(r)
 
         self.graph_outputs = result_correct_strides
         value: ir.IRNode
         for name, value in self.graph_inputs.items():
-            if isinstance(value, TorchBindObject):
+            if isinstance(
+                value,
+                (
+                    TorchBindObject,
+                    sympy.Basic,
+                    torch._inductor.ir.GeneratorState,
+                    torch._inductor.ir.OpaqueObjectState,
+                ),
+            ):
                 continue
-            assert isinstance(
-                value, (TensorBox, sympy.Expr, torch._inductor.ir.GeneratorState)
-            ), f"Unsupported inductor graph input type: {type(value)}"
             if not isinstance(value, TensorBox):
-                continue
+                raise AssertionError(
+                    f"Unsupported inductor graph input type: {type(value)}"
+                )
             value.realize()
-            assert isinstance(value, TensorBox)
+            if not isinstance(value, TensorBox):
+                raise AssertionError(
+                    f"Expected TensorBox after realize(), got {type(value)}"
+                )
             value = value.data
-            assert isinstance(value, ir.StorageBox)
+            if not isinstance(value, ir.StorageBox):
+                raise AssertionError(f"Expected ir.StorageBox, got {type(value)}")
             value_storage_box = value
             value = value.data
             if not isinstance(value, InputBuffer) or value.get_name() != name:
@@ -1621,31 +1932,54 @@ class GraphLowering(torch.fx.Interpreter):
         If fx_node mutates any of new_args/new_kwargs, and they are different from
         old_args/old_kwargs, then we need to update the original tensor.
         """
-        assert len(old_args) == len(new_args)
-        assert len(old_kwargs) == len(new_kwargs)
+        if len(old_args) != len(new_args):
+            raise AssertionError(
+                f"old_args length ({len(old_args)}) != new_args length ({len(new_args)})"
+            )
+        if len(old_kwargs) != len(new_kwargs):
+            raise AssertionError(
+                f"old_kwargs length ({len(old_kwargs)}) != new_kwargs length ({len(new_kwargs)})"
+            )
 
-        if fx_node.target is torch.ops.higher_order.triton_kernel_wrapper_mutation:
+        def already_reflected(old_arg: object, new_arg: object) -> bool:
+            # No propagation is needed when new_arg already reflects the
+            # mutation of old_arg: either they are the same object, or they are
+            # distinct IR nodes aliasing the same buffer (e.g. an in-place op
+            # whose output was not cloned). Emitting copy_ in the aliasing case
+            # would lower to a self-referential (buf = buf) node, which the
+            # scheduler's compute_ancestors cannot represent (self-edge).
+            if old_arg is new_arg:
+                return True
+            if isinstance(old_arg, ir.IRNode) and isinstance(new_arg, ir.IRNode):
+                name = old_arg.maybe_get_name()
+                return name is not None and name == new_arg.maybe_get_name()
+            return False
+
+        user_kernel_hop = get_user_kernel_hop_info(fx_node.target, "mutation")
+        if user_kernel_hop is not None:
             kwargs = fx_node.kwargs["kwargs"]
-            assert isinstance(kwargs, dict)
-            mutated = torch._higher_order_ops.triton_kernel_wrap.get_mutated_tensors(
-                old_kwargs["kernel_idx"],
-                old_kwargs["constant_args_idx"],
+            if not isinstance(kwargs, dict):
+                raise AssertionError(f"Expected dict, got {type(kwargs)}")
+            mutated = user_kernel_hop.get_mutated_tensors(
+                old_kwargs,
                 {
                     k: v.meta["val"] if isinstance(v, torch.fx.Node) else v
                     for k, v in kwargs.items()
                 },
-                old_kwargs["tma_descriptor_metadata"],
             )
             for name in mutated:
                 old_arg = old_kwargs["kwargs"][name]
                 new_arg = new_kwargs["kwargs"][name]
-                if old_arg is new_arg:
+                if already_reflected(old_arg, new_arg):
                     continue
 
-                self.call_function(torch.ops.aten.copy_.default, (old_arg, new_arg), {})
+                mutate_to(old_arg, new_arg, share_value=True)
             return
 
-        assert isinstance(fx_node.target, torch._ops.OpOverload)
+        if not isinstance(fx_node.target, torch._ops.OpOverload):
+            raise AssertionError(
+                f"Expected torch._ops.OpOverload, got {type(fx_node.target)}"
+            )
 
         def maybe_propagate(
             schema_arg: torch._C.Argument, old_arg: ir.IRNode, new_arg: ir.IRNode
@@ -1653,19 +1987,21 @@ class GraphLowering(torch.fx.Interpreter):
             if old_arg is new_arg:
                 return
             if schema_arg.alias_info is not None and schema_arg.alias_info.is_write:
-                # The lowering for copy_ is smart enough to "replace" old_arg with
-                # new_arg in all future uses so a copy_ kernel never gets emitted.
+                # new_arg is the copy made for the layout constraint, which
+                # nothing else reads, so an old_arg that is not realized can
+                # take its buffer and no copy kernel is emitted. A realized
+                # old_arg may be read by name already: new_arg is copied into
+                # it in place. new_arg has old_arg's dtype, device and size, so
+                # the conversions of the copy_ lowering are not needed.
                 # old_arg, new_arg may be immutable_list
                 if isinstance(old_arg, ir.IRNode):
                     old_arg = (old_arg,)  # type: ignore[assignment]
                     new_arg = (new_arg,)  # type: ignore[assignment]
 
                 for old_arg_item, new_arg_item in zip(old_arg, new_arg):  # type: ignore[call-overload]
-                    if old_arg_item is new_arg_item:
+                    if already_reflected(old_arg_item, new_arg_item):
                         continue
-                    self.call_function(
-                        torch.ops.aten.copy_.default, (old_arg_item, new_arg_item), {}
-                    )
+                    mutate_to(old_arg_item, new_arg_item, share_value=True)
 
         schema = fx_node.target._schema
         for idx, (old_arg, new_arg) in enumerate(zip(old_args, new_args)):
@@ -1679,6 +2015,40 @@ class GraphLowering(torch.fx.Interpreter):
             new_arg = new_kwargs[key]
             schema_arg = schema_kwargs[key]
             maybe_propagate(schema_arg, old_arg, new_arg)
+
+    @staticmethod
+    def _get_node_stream(n: torch.fx.Node) -> int | None:
+        """Get the user-annotated stream index from FX node metadata."""
+        return n.meta.get("custom", {}).get("stream")
+
+    @staticmethod
+    def _get_node_mempool(n: torch.fx.Node) -> tuple[int, int] | None:
+        """Get the user-annotated CUDA MemPool from FX node metadata."""
+        custom = n.meta.get("custom", {})
+        if "mempool" not in custom:
+            return None
+        return custom["mempool"], custom["mempool_device"]
+
+    def _realize_inputs_at_context_boundaries(self, n: torch.fx.Node) -> None:
+        """Realize IR inputs that are in a different stream or mempool context.
+
+        Without this, pointwise ops across context boundaries would be inlined
+        into each other during lowering, making it impossible for the scheduler
+        to split them into separate kernels or allocate buffers in the right
+        memory pool.
+
+        None means the default stream, so it is compared like any other value.
+        """
+        node_stream = self._get_node_stream(n)
+        node_mempool = self._get_node_mempool(n)
+        for input_node in n.all_input_nodes:
+            input_stream = self._get_node_stream(input_node)
+            input_mempool = self._get_node_mempool(input_node)
+            if input_stream == node_stream and input_mempool == node_mempool:
+                continue
+            ir_value = self.env.get(input_node)
+            if isinstance(ir_value, ir.TensorBox):
+                ir_value.realize()
 
     def run_node(self, n: torch.fx.Node) -> object:
         """Lower and execute a single FX node into Inductor IR."""
@@ -1721,16 +2091,51 @@ class GraphLowering(torch.fx.Interpreter):
         # origins: OrderedSet[Union[Node, ir.IRNode]] = OrderedSet([n])
         origins: OrderedSet[Any] = OrderedSet([n])
         is_call_function = n.op == "call_function"
+        if (
+            is_call_function
+            and isinstance(n.target, torch._ops.OpOverload)
+            and n.target.name() in ("mempool::begin", "mempool::end")
+        ):
+            # Drop marker ops; codegen reintroduces use_mem_pool blocks from
+            # per-node metadata around scheduler nodes that may allocate.
+            return None
         if is_call_function:
             args, kwargs = self.fetch_args_kwargs_from_env(n)
             origins |= gather_origins(args, kwargs)
+            self._realize_inputs_at_context_boundaries(n)
+        node_mempool = self._get_node_mempool(n)
+        if node_mempool is not None and self.disable_cudagraphs_reason is None:
+            # User MemPool regions must route allocations to the explicit pool.
+            # CUDA graphs use a private capture pool, so capture would violate
+            # that routing and trip cudagraph memory-pool assertions.
+            self.disable_cudagraphs_reason = (
+                "user CUDA MemPool contexts are not compatible with CUDA graphs"
+            )
+        # Populate fx_fqn_map for n itself if it has nn_module_stack.
+        # Every FX node is processed by run_node exactly once, so iterating
+        # over n (not the accumulated origins) gives us a complete map by the
+        # time lowering finishes.
+        _stack = n.meta.get("nn_module_stack")
+        if _stack and config.triton.cudagraph_kernel_annotations:
+            from torch._inductor.fx_passes.graph_view import (
+                _clean_stack_name,
+                _strip_instance_suffix,
+            )
+
+            _innermost = _clean_stack_name(list(_stack.values())[-1][0])
+            if _innermost:
+                self.fx_fqn_map[n.name] = (
+                    f"{_innermost}.{_strip_instance_suffix(n.name)}"
+                )
         with (
             ir.IRNode.current_origins(origins),
+            ir.IRNode.current_stream_idx(self._get_node_stream(n)),
+            ir.IRNode.current_mempool(node_mempool),
             self.set_current_node(n),
             V.set_current_node(n),
         ):
             if (
-                n.op == "call_function"
+                is_call_function
                 # this path only for built-in operators
                 and n.target
                 and isinstance(n.target, torch._ops.OpOverload)
@@ -1763,14 +2168,11 @@ class GraphLowering(torch.fx.Interpreter):
                 )
             elif (
                 n.op == "call_function"
-                and n.target is torch.ops.higher_order.triton_kernel_wrapper_mutation
-                and config.triton_kernel_default_layout_constraint != "flexible_layout"
+                and (info := get_user_kernel_hop_info(n.target, "mutation")) is not None
+                and (constraint := info.get_layout_constraint()) != "flexible_layout"
             ):
-                debug("user_defined_triton_kernel_layout_constraints")
-                if (
-                    config.triton_kernel_default_layout_constraint
-                    == "needs_fixed_stride_order"
-                ):
+                debug("user_defined_kernel_layout_constraints")
+                if constraint == "needs_fixed_stride_order":
                     old_args = args  # type: ignore[possibly-undefined]
                     old_kwargs = kwargs  # type: ignore[possibly-undefined]
 
@@ -1784,6 +2186,7 @@ class GraphLowering(torch.fx.Interpreter):
                             kwargs,
                             inp_args,
                             inp_kwargs,
+                            fx_node=n,
                         )
                     else:
                         args, kwargs = constrain_to_fx_strides(n, *args, **kwargs)  # type: ignore[index]
@@ -1791,19 +2194,9 @@ class GraphLowering(torch.fx.Interpreter):
                     self.propagate_mutation(n, old_args, old_kwargs, args, kwargs)  # type: ignore[possibly-undefined]
                 else:
                     raise RuntimeError(
-                        f"Unknown triton_kernel_default_layout_constraint: {config.triton_kernel_default_layout_constraint}"
+                        f"Unknown layout constraint for {info.dsl} user kernels: "
+                        f"{constraint}"
                     )
-            elif is_magic_method(n.target):
-                # TODO: this is sus, it probably should be handled in the
-                # lowerings themselves similarly to sym_size/sym-stride
-                # https://github.com/pytorch/pytorch/issues/127789
-                debug("is_magic_method")
-                if isinstance(
-                    n.meta["val"], (torch.SymInt, torch.SymFloat, torch.SymBool)
-                ):
-                    result = n.meta["val"].node.expr
-                else:
-                    result = super().run_node(n)
             else:
                 debug("")
                 result = super().run_node(n)
@@ -1813,7 +2206,7 @@ class GraphLowering(torch.fx.Interpreter):
             # output different strides than eager
             # long term the solution is to make view() always succeed
             # with infallible strides.
-            # 2: as_strided ops, we need make sure its input has same size/stride with
+            # 2: as_strided ops, we need to make sure its input has same size/stride with
             # eager model to align with eager behavior.
             as_strided_ops = [
                 torch.ops.aten.as_strided.default,
@@ -1846,7 +2239,7 @@ class GraphLowering(torch.fx.Interpreter):
                 result.realize()
 
             if (is_output or is_input_for_as_strided) and isinstance(
-                n.meta["val"], torch.Tensor
+                n.meta.get("val"), torch.Tensor
             ):
                 if is_user_visible:
                     strides = self.user_visible_output_strides.get(n)
@@ -1875,21 +2268,17 @@ class GraphLowering(torch.fx.Interpreter):
                             result.get_size(), torch.channels_last
                         )
                     if not unbacked_symbols_in_strides and len(strides):
-                        # To avoid converting possible view ops to a copy kernel, we use the previous
-                        # require_exact_strides to handle views. But ultimately it's better to require
-                        # the right strides at the tensor definition.
-                        if n.meta["val"]._is_view() or isinstance(
-                            result.data,
+                        is_view = n.meta["val"]._is_view() or isinstance(
+                            result.data,  # type: ignore[missing-attribute]
                             ir.BaseView,
-                        ):
+                        )
+                        if is_view and not (is_output and config.strict_output_strides):
                             result = ir.ExternKernel.require_stride_order(
                                 result,
                                 ir.get_stride_order(strides),
                                 allow_padding=allow_padding,
                             )
                         else:
-                            # Fix for 0-d tensors: if result size is empty,
-                            # strides should also be empty
                             if len(result.get_size()) == 0 and len(strides) > 0:
                                 strides = []
                             result = ir.ExternKernel.require_exact_strides(
@@ -1960,6 +2349,19 @@ class GraphLowering(torch.fx.Interpreter):
                     if user.op == "output":
                         # pyrefly: ignore [missing-attribute]
                         if isinstance(result.data.data, (Pointwise, Reduction)):
+                            # Cheap-to-recompute nodes (0 buffer reads, e.g.
+                            # index arithmetic or constant fills) can be
+                            # deferred to realize_input at output processing.
+                            # This prevents cascade materialization where
+                            # shared constants inflate downstream read counts.
+                            if (
+                                config.delay_realize_cheap_outputs
+                                # pyrefly: ignore [missing-attribute]
+                                and result.data.num_reads() == 0
+                                # pyrefly: ignore [missing-attribute]
+                                and not result.data.has_large_inner_fn()
+                            ):
+                                continue
                             result.realize()
 
                 _data = result.data  # type: ignore[attr-defined]
@@ -2052,7 +2454,8 @@ class GraphLowering(torch.fx.Interpreter):
         unbacked_bindings = resolve_unbacked_bindings(
             V.graph.sizevars.shape_env, n.meta.get("unbacked_bindings", {})
         )
-        assert unbacked_bindings is not None
+        if unbacked_bindings is None:
+            raise AssertionError("resolve_unbacked_bindings returned None")
         # When we do lowering, it is possible we reallocate unbacked SymInts.
         # So we need to line up the unbacked SymInts when performing the test
         # here
@@ -2068,21 +2471,29 @@ class GraphLowering(torch.fx.Interpreter):
         # symbol is likely to hit lots of GuardOnDataDependent errors that
         # we already know facts for.
         renamed_unbacked_bindings = OrderedSet(
+            # unbacked_renamings is not declared on every ShapeEnv path
+            # pyrefly: ignore[missing-attribute]
             V.fake_mode.shape_env.unbacked_renamings.get(s, s)
             for s in unbacked_bindings
         )
 
-        assert new_unbacked_defs >= renamed_unbacked_bindings, (
-            f"failed {new_unbacked_defs} >= {renamed_unbacked_bindings} (inductor >= fx)\n"
-            f"fx node is: {n.format_node()}\n"
-            f"new operations are:\n\n{format_new_defs()}"
-        )
+        if not (new_unbacked_defs >= renamed_unbacked_bindings):
+            raise AssertionError(
+                f"failed {new_unbacked_defs} >= {renamed_unbacked_bindings} (inductor >= fx)\n"
+                f"fx node is: {n.format_node()}\n"
+                f"new operations are:\n\n{format_new_defs()}"
+            )
         self.create_deferred_runtime_asserts(n, new_unbacked_defs)
         return result
 
     def create_deferred_runtime_asserts(
         self, n: torch.fx.Node, new_unbacked_defs: OrderedSet[sympy.Symbol]
     ) -> None:
+        """
+        Register wrapper-level runtime asserts after their symbolic inputs are bound.
+        """
+        if config.do_not_emit_runtime_assertions:
+            return
         # [NOTE] Codegen runtime asserts in Inductor
         #
         # We need to generate runtime asserts directly in Inductor instead
@@ -2119,14 +2530,21 @@ class GraphLowering(torch.fx.Interpreter):
             self.register_buffer(assert_op, set_name=True)
             self.register_operation(assert_op)
 
-        if (
-            full_aoti_runtime_assert()
-            and n.target is torch.ops.aten._assert_scalar.default
-            and self.aot_mode
-        ):
+        codegen_input_assert = False
+        assert_expr: Any = None
+        if n.target is torch.ops.aten._assert_scalar.default:
             node_args, _ = self.fetch_args_kwargs_from_env(n)
-            if node_args[0] != True:  # noqa: E712
-                make_assert(node_args[0], f"{node_args[0]} to be True")
+            assert_expr = node_args[0]
+            # has_free_symbols() ignores Boolean expressions such as sympy.And,
+            # so inspect the free symbols directly.
+            codegen_input_assert = (full_aoti_runtime_assert() and self.aot_mode) or (
+                bool(free_symbols(assert_expr))
+                and not bool(free_unbacked_symbols(assert_expr))
+            )
+
+        if codegen_input_assert:
+            if assert_expr != True:  # noqa: E712
+                make_assert(assert_expr, f"{assert_expr} to be True")
         else:
             # bound_unbacked_symbols tracks the symbols that are created so far,
             # we use it to make sure that runtime assertions are added after all
@@ -2172,20 +2590,30 @@ class GraphLowering(torch.fx.Interpreter):
         if sys.platform not in ("linux", "darwin", "win32"):
             raise CppWrapperCodegenError(f"Unsupported platform {sys.platform}")
 
+        graph_module = cast(torch.fx.GraphModule, self.module)
+        if any(
+            "mempool" in node.meta.get("custom", {})
+            for node in graph_module.graph.nodes
+        ):
+            raise CppWrapperCodegenError(
+                "torch.cuda.use_mem_pool is not supported with C++ wrapper codegen"
+            )
+
     def init_wrapper_code(
         self,
         is_subgraph: bool = False,
-        subgraph_name: Optional[str] = None,
-        parent_wrapper_code: Optional[PythonWrapperCodegen] = None,
-        partition_signatures: Optional[GraphPartitionSignature] = None,
+        subgraph_name: str | None = None,
+        parent_wrapper_code: PythonWrapperCodegen | None = None,
+        partition_signatures: GraphPartitionSignature | None = None,
     ) -> None:
         device_types = self.device_types.copy()
         device_types.discard("cpu")
         device_types.discard("meta")
         # TODO(Eikan): Only support mixing cpu and other device now.
-        assert len(device_types) <= 1, "Does not support mixing {}".format(
-            "+".join(device_types)
-        )
+        if len(device_types) > 1:
+            raise AssertionError(
+                "Does not support mixing {}".format("+".join(device_types))
+            )
         only_cpu = len(device_types) == 0
         self.device_type = "cpu" if only_cpu else device_types.pop()
 
@@ -2196,9 +2624,8 @@ class GraphLowering(torch.fx.Interpreter):
         wrapper_code_gen_cls = get_wrapper_codegen_for_device(
             self.device_type, self.cpp_wrapper, self.fx_wrapper
         )
-        assert wrapper_code_gen_cls is not None, (
-            f"Device {self.device_type} not supported"
-        )
+        if wrapper_code_gen_cls is None:
+            raise AssertionError(f"Device {self.device_type} not supported")
         self.wrapper_code = wrapper_code_gen_cls.create(
             is_subgraph,
             subgraph_name,
@@ -2210,9 +2637,11 @@ class GraphLowering(torch.fx.Interpreter):
             self.wrapper_code._names_iter = self.const_module.wrapper_code._names_iter
 
     def extract_autotune_inputs(
-        self, example_inputs: list[Union[int, float, torch.Tensor]]
+        self, example_inputs: list[int | float | torch.Tensor]
     ) -> None:
         import copy
+
+        from .compile_fx import clone_preserve_strides
 
         cloned_gm = copy.deepcopy(self.orig_gm)
         example_inputs = copy.deepcopy(example_inputs)
@@ -2258,7 +2687,10 @@ class GraphLowering(torch.fx.Interpreter):
             with cloned_gm.graph.inserting_before(node):
                 for k, v in kwargs.items():
                     if k in mutated:
-                        new_node = cloned_gm.graph.call_function(torch.clone, args=(v,))
+                        # Kernels keep the original stride arguments when autotuned.
+                        new_node = cloned_gm.graph.call_function(
+                            clone_preserve_strides, args=(v,)
+                        )
                         new_kwargs[k] = len(kwargs_inputs)
                         kwargs_inputs.append(new_node)
                         continue
@@ -2308,26 +2740,46 @@ class GraphLowering(torch.fx.Interpreter):
         self,
     ) -> tuple[ValueWithLineMap, ValueWithLineMap]:
         """
-        For GPU, Triton kernels are autotuned and stored as cubin files
-        """
-        if any(device in self.device_types for device in ["cuda", "xpu"]):
+        For GPU, Triton kernels are autotuned and stored as cubin files.
 
-            def extract_real_inputs() -> list[Union[int, float, torch.Tensor]]:
+        For CPU with user-defined Triton kernels, AOTI also needs the
+        same two-pass compile when `autotune_at_compile_time` is off,
+        since `CpuTritonKernelCache` is otherwise only populated by the
+        autotune block (see `DeferredCpuTritonCallWrapper` in
+        `cpp_wrapper_cpu.py`).
+        """
+        self.validate_can_generate_cpp_wrapper()
+        has_gpu = any(_uses_gpu_cpp_wrapper(device) for device in self.device_types)
+        # CPU + user-defined Triton + AOTI + autotune block disabled is the
+        # only CPU configuration that needs the two-pass dance: the autotune
+        # block normally populates CpuTritonKernelCache, but here it doesn't run.
+        needs_cpu_triton_two_pass = (
+            "cpu" in self.device_types
+            and self.aot_mode
+            and not config.triton.autotune_at_compile_time
+            and any(
+                isinstance(op, ir.UserDefinedTritonKernel) for op in self.operations
+            )
+        )
+        if has_gpu or needs_cpu_triton_two_pass:
+
+            def extract_real_inputs() -> list[int | float | torch.Tensor]:
                 def materialize(
-                    x: Union[torch.SymInt, torch.SymFloat, torch.Tensor],
-                ) -> Union[int, float, torch.Tensor]:
+                    x: torch.SymInt | torch.SymFloat | torch.Tensor,
+                ) -> int | float | torch.Tensor:
                     if x is None:
                         # pyrefly: ignore [bad-return]
                         return None
                     elif isinstance(x, (torch.SymInt, torch.SymFloat)):
                         # Need concrete value to run dynamic shapes and tune the result
-                        return x.node.hint
-                    elif isinstance(x, FakeTensor):
+                        return not_none(x.hint)
+                    elif is_fake_tensor(x):
                         return defake(x)
                     else:
-                        assert isinstance(x, torch.Tensor), (
-                            "Unknown type when creating real inputs" + str(type(x))
-                        )
+                        if not isinstance(x, torch.Tensor):
+                            raise AssertionError(
+                                "Unknown type when creating real inputs" + str(type(x))
+                            )
                         return x
 
                 tracing_context = torch._guards.TracingContext.try_get()
@@ -2343,6 +2795,7 @@ class GraphLowering(torch.fx.Interpreter):
                         if param is not None
                     ]
                     real_inputs = [
+                        # pyrefly: ignore[bad-argument-type]
                         materialize(x)
                         for x in itertools.chain(params_flat, V.real_inputs)
                     ]
@@ -2377,7 +2830,10 @@ class GraphLowering(torch.fx.Interpreter):
                         # once here, and again when running the compiled model;
                         # this will also lead to a numerically incorrect output
                         mutated_inp = real_inputs[idx]
-                        assert isinstance(mutated_inp, torch.Tensor)
+                        if not isinstance(mutated_inp, torch.Tensor):
+                            raise AssertionError(
+                                f"Expected torch.Tensor for mutated input, got {type(mutated_inp)}"
+                            )
                         real_inputs[idx] = clone_preserve_strides(mutated_inp)
                         del mutated_inp
                 return real_inputs
@@ -2394,30 +2850,292 @@ class GraphLowering(torch.fx.Interpreter):
                     if user_defined_kernels:
                         real_inputs = extract_real_inputs()
                         self.extract_autotune_inputs(real_inputs)
+                        save_triton_kernel_perf_artifact(self)
                 return self.codegen()
             else:
-                # first pass
-                self.cpp_wrapper = False
-                compiled = self.compile_to_module().call
-
-                real_inputs = extract_real_inputs()
-                with torch.utils._python_dispatch._disable_current_modes():
-                    compiled(real_inputs)
-                del real_inputs
-
-                # second pass
-                self.cpp_wrapper = True
-                self.removed_buffers.clear()
-                self.removed_operations.clear()
-                self.inplaced_to_remove.clear()
-                V.graph.sizevars.precomputed_replacements.clear()
-                V.graph.sizevars.inv_precomputed_replacements.clear()
-                metrics.reset()
-                with config.patch({"triton.autotune_at_compile_time": False}):
+                if not self.aot_mode:
+                    # cpp_wrapper JIT does not require two passes
                     return self.codegen()
+
+                # AOTI with lazy compile: single codegen pass producing
+                # two separate C++ files — JIT (for autotuning) and AOTI
+                # (for packaging) — via DualIndentedBuffer.
+                # wrapper_code is the JIT variant; the AOTI variant is
+                # populated into wrapper_codegen._aot_output.
+                from .codegen.cpp_wrapper_gpu import (
+                    CppWrapperGpu,
+                    generate_aoti_kernel_config_header,
+                )
+
+                wrapper_code, kernel_code = self.codegen()
+                if not isinstance(self.wrapper_code, CppWrapperGpu):
+                    raise AssertionError(
+                        f"expected CppWrapperGpu, got {type(self.wrapper_code)}"
+                    )
+                lazy_kernel_names = list(self.wrapper_code._lazy_kernel_names)
+                if lazy_kernel_names:
+                    try:
+                        self._run_jit_variant_for_autotune(
+                            wrapper_code,
+                            kernel_code,
+                            extract_real_inputs,
+                            lazy_kernel_names,
+                        )
+                    except Exception as exc:
+                        raise RuntimeError(
+                            "When autotune_at_compile_time is False, AOTInductor generates "
+                            "both JIT code and AOT code. The JIT code failed to run."
+                            "\n" + str(exc)
+                        ) from exc
+
+                # Prepend config header with kernel compile results
+                # to the AOTI source for packaging.
+                config_header = generate_aoti_kernel_config_header(lazy_kernel_names)
+                aot_output: str | None = self.wrapper_code._aot_output
+                if aot_output is None:
+                    raise RuntimeError(
+                        "When autotune_at_compile_time is False, AOTInductor generates "
+                        "both JIT code and AOT code. The AOT code should not be None."
+                    )
+                aoti_wrapper = ValueWithLineMap(
+                    config_header + "\n" + aot_output,
+                    wrapper_code.line_map,
+                )
+
+                return aoti_wrapper, kernel_code
         else:
             # cpu
             return self.codegen()
+
+    @staticmethod
+    def _python_source_literal(name: str, source: str | None) -> str:
+        if source is None:
+            return f"{name} = None\n"
+        if source == "":
+            return f"{name} = ''\n"
+        if '"""' in source:
+            return f"{name} = {source!r}\n"
+        return f'{name} = (\nr"""\n{source}"""\n)\n'
+
+    @staticmethod
+    def _tensor_repro_expr(tensor: torch.Tensor) -> str:
+        return (
+            f"_make_strided_tensor({tuple(tensor.size())!r}, "
+            f"{tuple(tensor.stride())!r}, {tensor.storage_offset()!r}, "
+            f"{tensor.dtype}, {str(tensor.device)!r})"
+        )
+
+    @classmethod
+    def _log_jit_variant_for_autotune_repro(
+        cls,
+        *,
+        cpp_source: str,
+        kernel_source: str | None,
+        device_type: str,
+        num_outputs: int,
+        kernel_names: list[str],
+        input_exprs: list[str],
+    ) -> None:
+        from .codecache import output_code_log, PyCodeCache
+
+        if not (
+            output_code_log.isEnabledFor(logging.DEBUG)
+            or output_code_log.isEnabledFor(logging.INFO)
+        ):
+            return
+
+        input_lines = "".join(f"        {expr},\n" for expr in input_exprs)
+        log_name = "JIT wrapper code for AOT lazy autotuning"
+        source = (
+            textwrap.dedent(
+                """
+            import torch
+            from torch._inductor import config
+            from torch._inductor.codecache import (
+                CppWrapperCodeCache,
+                CudaKernelParamCache,
+                get_cpp_wrapper_cubin_path_name,
+            )
+
+            {cpp_wrapper_src}
+            {kernel_src}
+            kernel_names = {kernel_names!r}
+
+
+            def _make_strided_tensor(size, stride, storage_offset, dtype, device):
+                if 0 in size:
+                    storage_size = storage_offset + 1
+                else:
+                    storage_size = storage_offset + 1 + sum(
+                        (dim - 1) * stride_dim
+                        for dim, stride_dim in zip(size, stride)
+                    )
+                base = torch.zeros((storage_size,), dtype=dtype, device=device)
+                return torch.as_strided(base, size, stride, storage_offset)
+
+
+            def make_inputs():
+                return [
+            {input_lines}    ]
+
+
+            def main():
+                for name in kernel_names:
+                    CudaKernelParamCache.cache.pop(name, None)
+                with config.patch('aot_inductor.link_libtorch', True):
+                    compiled_fn = CppWrapperCodeCache.load_pybinding(
+                        argtypes=['std::vector<AtenTensorHandle>'],
+                        main_code=cpp_wrapper_src,
+                        device_type={device_type!r},
+                        num_outputs={num_outputs!r},
+                        kernel_code=kernel_src,
+                    )
+                input_tensors = make_inputs()
+                input_handles = torch._C._aoti.unsafe_alloc_void_ptrs_from_tensors(
+                    input_tensors
+                )
+                output_handles = compiled_fn(input_handles)
+                output_tensors = torch._C._aoti.alloc_tensors_by_stealing_from_void_ptrs(
+                    output_handles
+                )
+                print(f'Produced {{len(output_tensors)}} outputs')
+                cubin_path_name = get_cpp_wrapper_cubin_path_name()
+                for name in kernel_names:
+                    params = CudaKernelParamCache.get(name)
+                    if params and cubin_path_name in params:
+                        print(f'{{name}}: {{params[cubin_path_name]}}')
+
+
+            if __name__ == '__main__':
+                main()
+            """
+            )
+            .lstrip()
+            .format(
+                cpp_wrapper_src=cls._python_source_literal(
+                    "cpp_wrapper_src", cpp_source
+                ),
+                kernel_src=cls._python_source_literal("kernel_src", kernel_source),
+                kernel_names=kernel_names,
+                input_lines=input_lines,
+                device_type=device_type,
+                num_outputs=num_outputs,
+            )
+        )
+        output_code_log.debug("%s: \n%s", log_name, source)
+        _, path = PyCodeCache.write(source)
+        output_code_log.info("%s written to: %s", log_name, path)
+
+    def _run_jit_variant_for_autotune(
+        self,
+        wrapper_code,
+        kernel_code,
+        extract_real_inputs,
+        kernel_names: list[str],
+    ) -> None:
+        """Compile dual-wrapper-mode C++ as JIT variant and run to autotune kernels.
+
+        Compiles the dual-wrapper-mode C++ source without -DAOT_INDUCTOR, which
+        activates the JIT path (inductor_entry_impl). Running this with
+        real inputs triggers lazy Triton compilation and autotuning,
+        populating CudaKernelParamCache for the AOTI packaging step.
+        """
+        from .codecache import (
+            CppWrapperCodeCache,
+            CudaKernelParamCache,
+            get_cpp_wrapper_cubin_path_name,
+        )
+
+        cpp_source = wrapper_code.value
+        kernel_source = kernel_code.value if kernel_code else None
+
+        # The JIT wrapper keeps lazy kernel state in function-local statics.
+        # Compile a fresh wrapper for each first pass so autotuning always reruns.
+        # Not id(self): a later graph can reuse a freed graph's id.
+        cpp_source += f"\n// AOTI lazy autotune first pass: {self.post_grad_graph_id}\n"
+        for name in kernel_names:
+            CudaKernelParamCache.cache.pop(name, None)
+
+        # Prefer the GPU device for the JIT compile: the wrapper includes
+        # cpp_wrapper/<gpu>.h which transitively pulls in cuda_runtime.h.
+        # A "cpu" device would precompile cpp_wrapper/cpu.h, which does not
+        # include the CUDA headers needed to compile the kernel call sites.
+        device_type = next(
+            (d for d in self.device_types if _uses_gpu_cpp_wrapper(d)),
+            next((d for d in self.device_types if d != "meta"), "cpu"),
+        )
+
+        # A const graph has no runtime graph inputs (its weights are read as
+        # constants, not placeholders), so its JIT entry point expects only the
+        # appended constant handles. extract_real_inputs() would return the main
+        # model's params/inputs, producing a handle-count/type mismatch, so pass
+        # an empty input list here and rely solely on the constants below.
+        real_inputs = [] if self.is_const_graph else extract_real_inputs()
+
+        def materialize_constant(name: str) -> torch.Tensor:
+            constant = self.constants[name]
+            if is_fake_tensor(constant):
+                constant = defake(constant)
+            if not isinstance(constant, torch.Tensor):
+                raise AssertionError(f"Expected tensor constant for {name}")
+            return constant
+
+        # Non-tensor scalars become 0-d CPU tensors; None and ints/floats
+        # that the graph specialized away aren't part of the C++ wrapper
+        # signature and must be skipped.
+        input_tensors: list[torch.Tensor] = []
+        input_exprs: list[str] = []
+        for arg in real_inputs:
+            if arg is None:
+                continue
+            if isinstance(arg, torch.Tensor):
+                input_tensors.append(arg)
+                input_exprs.append(self._tensor_repro_expr(arg))
+            else:
+                input_tensors.append(torch.tensor(arg, device="cpu"))
+                input_exprs.append(f"torch.tensor({arg!r}, device='cpu')")
+        for name in self.constants:
+            constant = materialize_constant(name)
+            input_tensors.append(constant)
+            input_exprs.append(self._tensor_repro_expr(constant))
+
+        self._log_jit_variant_for_autotune_repro(
+            cpp_source=cpp_source,
+            kernel_source=kernel_source,
+            device_type=device_type,
+            num_outputs=len(self.graph_outputs),
+            kernel_names=kernel_names,
+            input_exprs=input_exprs,
+        )
+
+        # This temporary Python-loaded wrapper can depend on libtorch even when
+        # the final packaged AOTI artifact is built with link_libtorch=False.
+        with config.patch("aot_inductor.link_libtorch", True):
+            compiled_fn = CppWrapperCodeCache.load_pybinding(
+                argtypes=["std::vector<AtenTensorHandle>"],
+                main_code=cpp_source,
+                device_type=device_type,
+                num_outputs=len(self.graph_outputs),
+                kernel_code=kernel_source,
+            )
+
+        input_handles = torch._C._aoti.unsafe_alloc_void_ptrs_from_tensors(
+            input_tensors
+        )
+        del real_inputs, input_tensors, input_exprs
+
+        output_handles = compiled_fn(input_handles)
+        output_tensors = torch._C._aoti.alloc_tensors_by_stealing_from_void_ptrs(
+            output_handles
+        )
+        del output_tensors
+
+        # Collect cubin files produced by lazy compilation for AOTI packaging
+        cubin_path_name = get_cpp_wrapper_cubin_path_name()
+        for name in kernel_names:
+            params = CudaKernelParamCache.get(name)
+            if params and cubin_path_name in params:
+                self.wrapper_code.additional_files.append(params[cubin_path_name])
 
     def _update_scheduler(self) -> None:
         """
@@ -2487,7 +3205,7 @@ class GraphLowering(torch.fx.Interpreter):
         return total_bytes, node_counts, node_runtimes
 
     # No-op to be patched for unit tests
-    save_output_code: Optional[Callable[[str], None]] = None
+    save_output_code: Callable[[str], None] | None = None
 
     def compile_to_module(self) -> CompiledModule:
         with dynamo_timed(
@@ -2516,7 +3234,8 @@ class GraphLowering(torch.fx.Interpreter):
 
         # Logged twice as per https://github.com/pytorch/pytorch/pull/99038#discussion_r1167826029
         # TODO. Revisit this once the logging API is more mature
-        assert mod.__file__ is not None
+        if mod.__file__ is None:
+            raise AssertionError("mod.__file__ is None")
 
         log_module_code(mod.__file__)
         log.debug("Output code written to: %s", mod.__file__)
@@ -2534,7 +3253,12 @@ class GraphLowering(torch.fx.Interpreter):
     ) -> CompiledModule:
         from .codecache import PyCodeCache
 
-        if config.triton.autotune_at_compile_time:
+        # Under compile-time autotuning the C++ wrapper's main code embeds no Triton
+        # source, so this block is the only place its module shows the kernels. The
+        # python wrapper defines them as code; for it the block is only the
+        # inductor_autotune_at_compile_time_code artifact and, with output_code at
+        # DEBUG, the file whose path generate_and_run_autotune_block logs.
+        if config.triton.autotune_at_compile_time and self.cpp_wrapper:
             # sanitize docstrings in kernel defs (#155006)
             kernel_autotune_defs = self.wrapper_code.kernel_autotune_defs.getvalue()
             kernel_autotune_defs = kernel_autotune_defs.replace('"""', '\\"\\"\\"')
@@ -2561,6 +3285,13 @@ class GraphLowering(torch.fx.Interpreter):
             ]
             key, path = PyCodeCache.write(wrapper_code.value)
             output_code_log.debug("Output code written to: %s", path)
+            kernel_sources = self.wrapper_code.kernel_sources
+            if kernel_sources:
+                # write() keeps a file already at this path, e.g. a hand-edited copy;
+                # its defs must compile themselves.
+                with open(path) as f:
+                    if f.read() != wrapper_code.value:
+                        kernel_sources.clear()
 
             V.debug.output_code(path)
             V.debug.copy(os.path.splitext(path)[0] + ".debug")
@@ -2590,6 +3321,7 @@ class GraphLowering(torch.fx.Interpreter):
                     **self.torchbind_constants,
                     **self.opaque_value_type_classes,
                 },
+                kernel_sources=self.wrapper_code.kernel_sources,
             )
         self.cache_key = key
         self.cache_path = path
@@ -2597,7 +3329,8 @@ class GraphLowering(torch.fx.Interpreter):
 
         if config.benchmark_harness and config.profile_bandwidth_output:
             # run the inputs code gen to get the bandwidth info
-            mod.benchmark_compiled_module(times=1, repeat=1)
+            args = mod.get_args()
+            mod.benchmark_compiled_module(args, times=1, repeat=1)
 
         return mod
 
@@ -2617,15 +3350,42 @@ class GraphLowering(torch.fx.Interpreter):
     def get_output_names(self) -> list[str]:
         return self._get_output_names(self.graph_outputs)
 
+    def is_zero_dim_cpu_buffer(self, name: str) -> bool:
+        """Check CPU scalar eligibility, not whether codegen unwraps the buffer.
+
+        GPU consumers must first register intermediate buffers with the
+        scheduler; `should_unwrap_unspec_arg` decides whether to unwrap them.
+        """
+        buffer = self.name_to_buffer.get(name, self.graph_inputs.get(name))
+        return (
+            isinstance(buffer, (ir.Buffer, TensorBox))
+            and get_device_type(buffer) == "cpu"
+            and not isinstance(
+                buffer.get_output_spec(), (ir.NoneLayout, ir.MultiOutputLayout)
+            )
+            and buffer.get_size() == []
+        )
+
     def is_unspec_arg(self, name: str) -> bool:
         # dynamo wraps unspec variable as 0d CPU tensor,
         # need to convert to scalar during codegen (triton only)
         return (
-            name in self.graph_inputs
-            and self.graph_inputs[name].get_numel() == 1
-            and len(self.graph_inputs[name].get_size()) == 0
-            and get_device_type(self.graph_inputs[name]) == "cpu"
+            name in self.graph_inputs and self.is_zero_dim_cpu_buffer(name)
         ) or name in self.zero_dim_cpu_tensor_list
+
+    @functools.cached_property
+    def input_symbols(self) -> OrderedSet[sympy.Symbol]:
+        symbols = OrderedSet[sympy.Symbol]()
+        for name, value in self.graph_inputs.items():
+            if isinstance(value, ir.TensorBox):
+                layout = self.graph_inputs_original[name].get_layout()
+                expressions = (*layout.size, *layout.stride)
+            else:
+                expressions = (value,)
+            for expr in expressions:
+                if isinstance(expr, sympy.Symbol):
+                    symbols.add(expr)
+        return symbols
 
 
 class SubgraphLowering(GraphLowering):
@@ -2637,13 +3397,27 @@ class SubgraphLowering(GraphLowering):
     def __init__(self, parent: GraphLowering, *args: Any, **kwargs: Any) -> None:
         self.parent = parent
         super().__init__(*args, **kwargs)
+        # Donation indices use the parent graph's placeholder ordering, not ours.
+        self.bw_donated_idxs = None
+
+    def allocate_non_dup_const_name(self, name: str | None, data: Tensor) -> str:
+        name = super().allocate_non_dup_const_name(name, data)
+        # The generated subgraph wrapper shares the parent's module, but tensor
+        # constants are attached to the module from the root graph's constants
+        # dict at load time. Propagate the value up so it is not left as None.
+        root = self.parent
+        while isinstance(root, SubgraphLowering):
+            root = root.parent
+        root.constants[name] = data
+        root.allocated_constant_name[name] = self.allocated_constant_name[name]
+        return name
 
     def init_wrapper_code(
         self,
         is_subgraph: bool = False,
-        subgraph_name: Optional[str] = None,
-        parent_wrapper_code: Optional[PythonWrapperCodegen] = None,
-        partition_signatures: Optional[GraphPartitionSignature] = None,
+        subgraph_name: str | None = None,
+        parent_wrapper_code: PythonWrapperCodegen | None = None,
+        partition_signatures: GraphPartitionSignature | None = None,
     ) -> None:
         super().init_wrapper_code(
             is_subgraph=True,

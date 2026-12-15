@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import itertools
 import re
-from typing import Any, Optional, TYPE_CHECKING, Union
+from typing import Any, TYPE_CHECKING
 
 import torch.fx as fx  # noqa: TC001
 from torch.utils._ordered_set import OrderedSet
@@ -65,9 +65,7 @@ class GraphView:
             self.data.append(data)
             self.unique_nodes.add(data)
 
-    def get_child(
-        self, module_stack: str, klass: Optional[type[Any]] = None
-    ) -> GraphView:
+    def get_child(self, module_stack: str, klass: type[Any] | None = None) -> GraphView:
         if module_stack not in self.children:
             new_stack = GraphView(module_stack, klass or self.klass)
             self.children[module_stack] = new_stack
@@ -94,25 +92,43 @@ class GraphView:
 
 def _clean_stack_name(stack_name: str) -> str:
     """
-    Clean up FX node's nn_module_stack metadata string to match the module name hierarchies
+    Clean up FX node's nn_module_stack metadata string to a dot-separated path.
 
-    Example:
+    Examples:
         Input: "L['self']._modules['layers']['0']._modules['attention']"
         Output: "layers.0.attention"
+
+        Input: "L['self'].networks.1.conv"
+        Output: "networks.1.conv"
+
+        Input: "L['enc'].fc"
+        Output: "enc.fc"
     """
-    cleaned = re.sub(r"^L\['self'\]\.?", "", stack_name)
-    parts = re.findall(r"\['([^']+)'\]", cleaned)
-    return ".".join(parts) if parts else cleaned
+
+    # Drop `L['self']` (the compiled module) so names match state_dict; keep other
+    # roots like `L['enc']` so modules passed in as arguments stay distinct.
+    def frame_root(match: re.Match[str]) -> str:
+        return "" if match.group(2) == "self" else match.group(2)
+
+    cleaned = re.sub(r"^[LG]\[(['\"])(.*?)\1\]", frame_root, stack_name, count=1)
+    cleaned = re.sub(r"\.(?:__dict__\['_modules'\]|_modules)(?=\[)", "", cleaned)
+    cleaned = re.sub(r"\['([^']+)'\]", r".\1", cleaned)
+    return cleaned.lstrip(".")
 
 
 def _is_root(stack: str) -> bool:
     return stack == ""
 
 
+def _strip_instance_suffix(name: str) -> str:
+    """Strip the _N uniqueness suffix added by FX to node names (e.g. convolution_1 -> convolution)."""
+    return re.sub(r"_\d+$", "", name)
+
+
 def make_graph_view(
     graph: fx.Graph,
     module_stack_fn: Callable[[fx.Node], list[tuple[str, type[Any]]]] | None = None,
-) -> Optional[GraphView]:
+) -> GraphView | None:
     """
     Code from: https://github.com/meta-pytorch/autoparallel/pull/158
 
@@ -209,7 +225,7 @@ def make_graph_view(
 
 
 def get_subgraph_by_path(
-    graph_view: GraphView, paths: Union[str, list[str]]
+    graph_view: GraphView, paths: str | list[str]
 ) -> list[fx.Node]:
     """
     Get subgraph by path(s).

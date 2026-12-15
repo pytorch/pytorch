@@ -5,6 +5,7 @@
 #include <torch/csrc/jit/ir/ir.h>
 #include <torch/csrc/jit/serialization/export_bytecode.h>
 #include <torch/csrc/jit/serialization/flatbuffer_serializer.h>
+#include <torch/csrc/jit/serialization/pickler_helper.h>
 #include <torch/csrc/jit/serialization/python_print.h>
 #include <torch/csrc/jit/serialization/storage_context.h>
 #include <torch/csrc/jit/serialization/type_name_uniquer.h>
@@ -65,7 +66,7 @@ TORCH_API std::string serialize_model_proto_to_string(
 
 TORCH_API void check_onnx_proto(const std::string& proto_string);
 
-// Serializer for both oldsyle and unified format TorchScript serialization
+// Serializer for both oldstyle and unified format TorchScript serialization
 class TORCH_API ScriptModuleSerializer {
  public:
   explicit ScriptModuleSerializer(
@@ -114,7 +115,7 @@ class TORCH_API ScriptModuleSerializer {
 
   // Uniquely identifies a SourceRange in a model.
   // SourceRanges are associated with Nodes of Graphs.
-  // However for mobile deployment we dont intend to ship
+  // However for mobile deployment we don't intend to ship
   // full JIT with capabilities of reading code and constructing
   // graphs.
   // Instead we serialize the Code generated from graph of the methods.
@@ -175,15 +176,6 @@ TORCH_API void ExportModule(
     bool bytecode_format = false,
     bool save_mobile_debug_info = false,
     bool use_flatbuffer = false);
-
-// Write the bytes of a pickle archive and the tensors referenced inside that
-// archive
-TORCH_API void writeArchiveAndTensors(
-    const std::string& archive_name,
-    const char* pickle_bytes,
-    size_t size,
-    const std::vector<at::Tensor>& tensors,
-    caffe2::serialize::PyTorchStreamWriter& out);
 
 // Surrounding system can install an additional hook to produce extra files
 // with metadata based on environment every time a module is serialized.

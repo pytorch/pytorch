@@ -1,26 +1,31 @@
 # Owner(s): ["module: pytree"]
 
+import copy
 import enum
 import inspect
 import os
+import pickle
 import re
 import subprocess
 import sys
 import time
 import unittest
+import warnings
 from collections import defaultdict, deque, namedtuple, OrderedDict, UserDict
 from dataclasses import dataclass, field
 from enum import auto
-from typing import Any, NamedTuple, Optional
+from typing import Any, NamedTuple
 
 import torch
 import torch.utils._pytree as python_pytree
 from torch.fx.immutable_collections import immutable_dict, immutable_list
+from torch.return_types import all_return_types
 from torch.testing._internal.common_utils import (
     instantiate_parametrized_tests,
     IS_FBCODE,
     parametrize,
     run_tests,
+    skipIfTorchDynamo,
     subtest,
     TEST_WITH_TORCHDYNAMO,
     TestCase,
@@ -32,6 +37,7 @@ pytree_modules = {
 }
 if not IS_FBCODE:
     import torch.utils._cxx_pytree as cxx_pytree
+    from torch._dynamo.polyfills import pytree as dynamo_pytree
 
     pytree_modules["cxx"] = cxx_pytree
 else:
@@ -46,6 +52,14 @@ parametrize_pytree_module = parametrize(
 
 
 GlobalPoint = namedtuple("GlobalPoint", ["x", "y"])
+
+
+class GlobalPair(tuple):
+    # Not a namedtuple class, but _register_namedtuple accepts it.
+    __slots__ = ()
+
+    def __new__(cls, a, b):
+        return super().__new__(cls, (a, b))
 
 
 class GlobalDummyType:
@@ -149,7 +163,7 @@ class TestGenericPytree(TestCase):
                                 str(python_param.annotation),
                             ),
                             msg=(
-                                f"C++ parameter {cxx_param} "
+                                lambda msg: f"{msg}\nC++ parameter {cxx_param} "
                                 f"does not match Python parameter {python_param} "
                                 f"for API `{name}`"
                             ),
@@ -159,7 +173,7 @@ class TestGenericPytree(TestCase):
                             cxx_param.annotation,
                             python_param.annotation,
                             msg=(
-                                f"C++ parameter {cxx_param} "
+                                lambda msg: f"{msg}\nC++ parameter {cxx_param} "
                                 f"does not match Python parameter {python_param} "
                                 f"for API `{name}`"
                             ),
@@ -496,6 +510,21 @@ class TestGenericPytree(TestCase):
         self.assertEqual(type(result), type(expected))
         self.assertEqual(result, expected)
 
+    @parametrize(
+        "return_type",
+        [subtest(cls, name=cls.__name__) for cls in all_return_types],
+    )
+    @parametrize_pytree_module
+    def test_return_types_treespec_roundtrip(self, pytree, return_type):
+        expected = return_type(range(return_type.n_sequence_fields))
+        values, spec = pytree.tree_flatten(expected)
+        roundtrip_spec = pytree.treespec_loads(pytree.treespec_dumps(spec))
+        self.assertEqual(roundtrip_spec, spec)
+
+        result = pytree.tree_unflatten(values, roundtrip_spec)
+        self.assertIs(type(result), return_type)
+        self.assertEqual(result, expected)
+
     @parametrize_pytree_module
     def test_flatten_unflatten_nested(self, pytree):
         def run_test(tree):
@@ -620,12 +649,12 @@ class TestGenericPytree(TestCase):
             self.assertEqual(
                 list(result.keys()),
                 list(tree.keys()),
-                msg=f"Dictionary keys order changed in tree_map: {tree!r} vs. {result!r}",
+                msg=lambda msg: f"{msg}\nDictionary keys order changed in tree_map: {tree!r} vs. {result!r}",
             )
             self.assertEqual(
                 list(result.values()),
                 list(tree.values()),
-                msg=f"Dictionary keys order changed in tree_map: {tree!r} vs. {result!r}",
+                msg=lambda msg: f"{msg}\nDictionary keys order changed in tree_map: {tree!r} vs. {result!r}",
             )
 
     @parametrize_pytree_module
@@ -817,8 +846,55 @@ class TestGenericPytree(TestCase):
         deserialized_spec = pytree.treespec_loads(serialized)
         self.assertEqual(spec, deserialized_spec)
 
+    @parametrize_pytree_module
+    def test_treespec_deepcopy_roundtrip(self, pytree):
+        cases = [
+            1,
+            (1, 2),
+            [1, 2, 3],
+            {"a": 1, "b": 2},
+            (1, [2, {"a": 3}]),
+            {"a": [1, 2], "b": (3, 4)},
+        ]
+
+        for tree in cases:
+            treespec = pytree.tree_structure(tree)
+            reconstructed = copy.deepcopy(treespec)
+            self.assertEqual(treespec, reconstructed)
+
+    @parametrize_pytree_module
+    def test_treespec_pickle_roundtrip(self, pytree):
+        cases = [
+            1,
+            (1, 2),
+            [1, 2, 3],
+            {"a": 1, "b": 2},
+            (1, [2, {"a": 3}]),
+            {"a": [1, 2], "b": (3, 4)},
+        ]
+
+        for tree in cases:
+            treespec = pytree.tree_structure(tree)
+            reconstructed = pickle.loads(pickle.dumps(treespec))
+            self.assertEqual(treespec, reconstructed)
+
 
 class TestPythonPytree(TestCase):
+    def test_leafspec_copy_pickle_no_deprecation_warning(self):
+        # LeafSpec is @deprecated, so reconstructing it via copy/pickle used to
+        # re-invoke the constructor and leak a FutureWarning to users who never
+        # wrote an isinstance check. __reduce__ rebuilds via the factory, which
+        # both silences the warning and reuses the shared singleton.
+        leaf = python_pytree.treespec_leaf()
+        for reconstruct in (
+            lambda: copy.deepcopy(leaf),
+            lambda: pickle.loads(pickle.dumps(leaf)),
+        ):
+            with warnings.catch_warnings():
+                warnings.simplefilter("error", FutureWarning)
+                reconstructed = reconstruct()
+            self.assertIs(reconstructed, leaf)
+
     def test_deprecated_register_pytree_node(self):
         class DummyType:
             def __init__(self, x, y):
@@ -869,6 +945,29 @@ if "optree" in sys.modules:
                     + e.output.decode("utf-8")
                 )
             )
+
+    @unittest.skipIf(IS_FBCODE, "optree is not enabled in fbcode")
+    def test_deregister_before_cxx_pytree_import(self):
+        script = """
+import torch.utils._pytree as pytree
+
+class Foo:
+    pass
+
+pytree.register_pytree_node(Foo, lambda f: ([1], None), lambda v, c: Foo())
+pytree._deregister_pytree_node(Foo)
+
+import torch.utils._cxx_pytree as cxx_pytree
+
+foo = Foo()
+if cxx_pytree.tree_leaves(foo) != [foo]:
+    raise RuntimeError("deregistered node was registered in optree on import")
+"""
+        subprocess.check_output(
+            [sys.executable, "-c", script],
+            stderr=subprocess.STDOUT,
+            cwd=os.path.dirname(os.path.realpath(__file__)),
+        )
 
     def test_treespec_equality(self):
         self.assertEqual(
@@ -1099,6 +1198,47 @@ if "optree" in sys.modules:
         ):
             python_pytree.treespec_dumps(spec)
 
+    @parametrize(
+        "tree",
+        [
+            subtest(namedtuple("Empty", [])(), name="empty_namedtuple"),
+            subtest(GlobalPair(1, 2), name="tuple_subclass"),
+        ],
+    )
+    def test_pytree_serialize_registered_namedtuple(self, tree):
+        cls = type(tree)
+        python_pytree._register_namedtuple(
+            cls, serialized_type_name=f"test_pytree.{cls.__name__}"
+        )
+        self.addCleanup(python_pytree._deregister_pytree_node, cls)
+        self.addCleanup(python_pytree.treespec_loads.cache_clear)
+        spec = python_pytree.tree_structure(tree)
+        self.assertEqual(
+            python_pytree.treespec_loads(python_pytree.treespec_dumps(spec)), spec
+        )
+
+    @parametrize(
+        "name,hint",
+        [
+            subtest(("builtins.tuple", "edited or is corrupt"), name="tuple"),
+            subtest(("torch.Size", "edited or is corrupt"), name="torch_size"),
+            subtest(("collections.namedtuple", "edited or is corrupt"), name="factory"),
+            subtest(("test_pytree.Data", "_register_namedtuple"), name="dataclass"),
+        ],
+    )
+    def test_pytree_deserialize_namedtuple_class_check(self, name, hint):
+        import json
+
+        @dataclass
+        class Data:
+            x: int
+
+        python_pytree.register_dataclass(Data, serialized_type_name="test_pytree.Data")
+        self.addCleanup(python_pytree._deregister_pytree_node, Data)
+        node = {"type": "collections.namedtuple", "context": name, "children_spec": []}
+        with self.assertRaisesRegex(TypeError, f"not a namedtuple class.*{hint}"):
+            python_pytree.treespec_loads(json.dumps([1, node]))
+
     def test_pytree_custom_type_serialize_bad(self):
         class DummyType:
             def __init__(self, x, y):
@@ -1256,7 +1396,7 @@ if "optree" in sys.modules:
         class Data:
             a: torch.Tensor
             b: str = "moo"
-            c: Optional[str] = None
+            c: str | None = None
             d: str = field(init=False, default="")
 
         python_pytree.register_dataclass(Data)
@@ -1306,6 +1446,90 @@ if "optree" in sys.modules:
         finally:
             python_pytree._deregister_pytree_node(CustomClass)
 
+    def test_deregister_then_reregister_pytree_node(self):
+        class MyDict(UserDict):
+            pass
+
+        def register():
+            python_pytree.register_pytree_node(
+                MyDict,
+                lambda d: (list(d.values()), list(d.keys())),
+                lambda values, keys: MyDict(zip(keys, values)),
+            )
+
+        register()
+        python_pytree._deregister_pytree_node(MyDict)
+        register()
+        python_pytree._deregister_pytree_node(MyDict)
+
+    def test_deregister_pytree_node_keeps_other_types(self):
+        # Removing a type must not remove the name of another type, whether the
+        # two were registered without a name or under the same name.
+        @dataclass(frozen=True)
+        class First:
+            pass
+
+        @dataclass(frozen=True)
+        class Second:
+            pass
+
+        def deregister(cls):
+            if cls in python_pytree.SUPPORTED_NODES:
+                python_pytree._deregister_pytree_node(cls)
+
+        for cls in (First, Second):
+            python_pytree.register_constant(cls)
+            self.addCleanup(deregister, cls)
+        # The name that stands for types without a name names none of them.
+        no_name = python_pytree.NO_SERIALIZED_TYPE_NAME_FOUND
+        self.assertNotIn(no_name, python_pytree.SERIALIZED_TYPE_TO_PYTHON_TYPE)
+        python_pytree._deregister_pytree_node(First)
+        python_pytree._deregister_pytree_node(Second)
+        self.assertNotIn(Second, python_pytree.SUPPORTED_NODES)
+
+        name = "test_pytree.test_deregister_pytree_node_keeps_other_types"
+        for cls in (First, Second):
+            python_pytree.register_pytree_node(
+                cls,
+                lambda x: ([], None),
+                lambda children, context: None,
+                serialized_type_name=name,
+            )
+            self.addCleanup(deregister, cls)
+        python_pytree._deregister_pytree_node(First)
+        self.assertIs(python_pytree.SERIALIZED_TYPE_TO_PYTHON_TYPE[name], Second)
+
+    def test_register_pytree_node_again_replaces_its_name(self):
+        # Registering a type again drops its old name, unless another type
+        # took that name in between.
+        class First:
+            pass
+
+        class Second:
+            pass
+
+        def register(cls, name):
+            python_pytree._private_register_pytree_node(
+                cls,
+                lambda x: ([], None),
+                lambda children, context: cls(),
+                serialized_type_name=f"test_pytree.register_again.{name}",
+            )
+
+        names = python_pytree.SERIALIZED_TYPE_TO_PYTHON_TYPE
+        register(First, "a")
+        self.addCleanup(python_pytree._deregister_pytree_node, First)
+        with self.assertWarnsRegex(UserWarning, "Overwriting"):
+            register(First, "b")
+        self.assertNotIn("test_pytree.register_again.a", names)
+
+        register(Second, "b")
+        self.addCleanup(python_pytree._deregister_pytree_node, Second)
+        with self.assertWarnsRegex(UserWarning, "Overwriting"):
+            register(First, "c")
+        self.assertIs(names["test_pytree.register_again.b"], Second)
+
+    @skipIfTorchDynamo(msg="https://github.com/pytorch/pytorch/issues/182645")
     def test_constant(self):
         # Either use `frozen=True` or `unsafe_hash=True` so we have a
         # non-default `__hash__`.
@@ -1347,6 +1571,7 @@ if "optree" in sys.modules:
             msg = "register_constant(cls) expects `cls` to have a non-default `__hash__` implementation."
             self.assertIn(msg, str(e))
 
+    @skipIfTorchDynamo(msg="https://github.com/pytorch/pytorch/issues/184507")
     def test_tree_map_with_path_multiple_trees(self):
         @dataclass
         class ACustomPytree:
@@ -1499,6 +1724,7 @@ if "optree" in sys.modules:
 
 class TestCxxPytree(TestCase):
     def setUp(self):
+        super().setUp()
         if IS_FBCODE:
             raise unittest.SkipTest("C++ pytree tests are not supported in fbcode")
 
@@ -1584,6 +1810,38 @@ class TestCxxPytree(TestCase):
 
         roundtrip_spec = cxx_pytree.treespec_loads(cxx_pytree.treespec_dumps(spec))
         self.assertEqual(roundtrip_spec.type._fields, spec.type._fields)
+
+    @unittest.skipIf(IS_FBCODE, "Optree is not available in fbcode")
+    @parametrize(
+        "tree",
+        [
+            GlobalDummyType([1, 2], {"a": 3}),
+            GlobalDummyType(GlobalDummyType(1, None), 2),
+            [GlobalDummyType(1, None)],
+            (GlobalDummyType(1, None),),
+            {"a'b\\c": GlobalDummyType(1, None)},
+            defaultdict(list, a=GlobalDummyType(1, None)),
+            deque([GlobalDummyType(1, None)]),
+            deque([GlobalDummyType(1, None)], maxlen=2),
+            GlobalPoint(GlobalDummyType(1, None), 2),
+            GlobalDummyType([GlobalDummyType(1, None)], {"a": GlobalDummyType(2, 3)}),
+        ],
+    )
+    def test_nested_custom_spec_polyfill(self, tree):
+        # Keep the reference out of Dynamo's polyfill substitution.
+        @torch.compiler.disable
+        def eager_reference(tree):
+            leaves, spec = cxx_pytree.tree_flatten(tree)
+            return leaves, repr(spec)
+
+        leaves, expected_repr = eager_reference(tree)
+        polyfill_flatten = dynamo_pytree.tree_flatten.__torch_dynamo_polyfill__
+        polyfill_leaves, polyfill_spec = polyfill_flatten(
+            tree, none_is_leaf=True, namespace="torch"
+        )
+        self.assertEqual(polyfill_leaves, leaves)
+        self.assertEqual(repr(polyfill_spec), expected_repr)
+        self.assertEqual(polyfill_spec.flatten_up_to(tree), leaves)
 
     def test_pytree_custom_type_serialize(self):
         spec = cxx_pytree.tree_structure(GlobalDummyType(0, 1))

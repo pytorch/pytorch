@@ -3,10 +3,16 @@ import functools
 from collections import deque
 
 import torch
+from torch.fx.experimental.symbolic_shapes import (
+    has_free_unbacked_symbols,
+    optimization_hint,
+)
 from torch.utils._ordered_set import OrderedSet
 from torch.utils._pytree import tree_map
 
 from ..._dynamo.utils import counters
+from ..codegen.common import BackendFeature, has_backend_feature
+from ..heuristics.template.triton import mm_allow_tf32
 from ..ir import (
     ComputedBuffer,
     FixedLayout,
@@ -26,12 +32,11 @@ from ..pattern_matcher import (
 )
 from ..select_algorithm import (
     autotune_select_algorithm,
-    ExternKernelChoice,
     SymbolicGridFn,
     TritonTemplate,
     TritonTemplateCaller,
 )
-from ..utils import ceildiv
+from ..utils import ceildiv, is_bf16x9_matmul, is_gpu
 
 
 B2B_GEMM_PASS = PatternMatcherPass(
@@ -92,17 +97,17 @@ b2b_gemm_left_template = TritonTemplate(
     for _ in range(num_o_block):
         c_mask = (offs_o[:, None] < O) & (offs_p[None, :] < P)
         c_ptrs = C + (offs_o[:, None] * stride_co + offs_p[None, :] * stride_cp)
-        c = tl.load(c_ptrs, mask=c_mask, other=0.0).to(tl.float32)  # BLOCK_SIZE_O * BLOCK_SIZE_P
+        c = tl.load(c_ptrs, mask=c_mask, other=0.0)  # BLOCK_SIZE_O * BLOCK_SIZE_P
         acc_ab = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_O), dtype=tl.float32)
         offs_n = tl.arange(0, BLOCK_SIZE_N)
         for __ in range(num_n_block):
             a_mask = (offs_m[:, None] < M) & (offs_n[None, :] < N)
             a_ptrs = A + (offs_m[:, None] * stride_am + offs_n[None, :] * stride_an)
-            a = tl.load(a_ptrs, mask=a_mask, other=0.0).to(tl.float32)  # BLOCK_SIZE_M * BLOCK_SIZE_N
+            a = tl.load(a_ptrs, mask=a_mask, other=0.0)  # BLOCK_SIZE_M * BLOCK_SIZE_N
             b_mask = (offs_n[:, None] < N) & (offs_o[None, :] < O)
             b_ptrs = B + (offs_n[:, None] * stride_bn + offs_o[None, :] * stride_bo)
-            b = tl.load(b_ptrs, mask=b_mask, other=0.0).to(tl.float32)  # BLOCK_SIZE_N * BLOCK_SIZE_O
-            acc_ab += tl.dot(a, b, out_dtype=tl.float32)
+            b = tl.load(b_ptrs, mask=b_mask, other=0.0)  # BLOCK_SIZE_N * BLOCK_SIZE_O
+            acc_ab += tl.dot(a, b, out_dtype=tl.float32, input_precision=None if ALLOW_TF32_INNER else "ieee")
             offs_n += BLOCK_SIZE_N
         # apply the subgraph
         {{ modification(
@@ -110,11 +115,8 @@ b2b_gemm_left_template = TritonTemplate(
             output_name="post_subgraph_acc_ab",
             inner_mm="acc_ab"
         ) | indent_except_first(2) }}
-        acc += tl.dot(post_subgraph_acc_ab, c, out_dtype=tl.float32)
+        acc += tl.dot(post_subgraph_acc_ab.to(C.dtype.element_ty), c, out_dtype=tl.float32, input_precision=None if ALLOW_TF32_OUTER else "ieee")
         offs_o += BLOCK_SIZE_O
-
-    # type conversion
-    acc = acc.to(tl.float16)
 
     # store preparation
     idx_m = offs_m[:, None]
@@ -174,17 +176,17 @@ b2b_gemm_right_template = TritonTemplate(
     for _ in range(num_n_block):
         a_mask = (offs_m[:, None] < M) & (offs_n[None, :] < N)
         a_ptrs = A + (offs_m[:, None] * stride_am + offs_n[None, :] * stride_an)
-        a = tl.load(a_ptrs, mask=a_mask, other=0.0).to(tl.float32)  # BLOCK_SIZE_M * BLOCK_SIZE_N
+        a = tl.load(a_ptrs, mask=a_mask, other=0.0)  # BLOCK_SIZE_M * BLOCK_SIZE_N
         acc_bc = tl.zeros((BLOCK_SIZE_N, BLOCK_SIZE_P), dtype=tl.float32)
         offs_o = tl.arange(0, BLOCK_SIZE_O)
         for __ in range(num_o_block):
             b_mask = (offs_n[:, None] < N) & (offs_o[None, :] < O)
             b_ptrs = B + (offs_n[:, None] * stride_bn + offs_o[None, :] * stride_bo)
-            b = tl.load(b_ptrs, mask=b_mask, other=0.0).to(tl.float32)  # BLOCK_SIZE_N * BLOCK_SIZE_O
+            b = tl.load(b_ptrs, mask=b_mask, other=0.0)  # BLOCK_SIZE_N * BLOCK_SIZE_O
             c_mask = (offs_o[:, None] < O) & (offs_p[None, :] < P)
             c_ptrs = C + (offs_o[:, None] * stride_co + offs_p[None, :] * stride_cp)
-            c = tl.load(c_ptrs, mask=c_mask, other=0.0).to(tl.float32)  # BLOCK_SIZE_O * BLOCK_SIZE_P
-            acc_bc += tl.dot(b, c, out_dtype=tl.float32)
+            c = tl.load(c_ptrs, mask=c_mask, other=0.0)  # BLOCK_SIZE_O * BLOCK_SIZE_P
+            acc_bc += tl.dot(b, c, out_dtype=tl.float32, input_precision=None if ALLOW_TF32_INNER else "ieee")
             offs_o += BLOCK_SIZE_O
         # apply the subgraph
         {{ modification(
@@ -192,11 +194,8 @@ b2b_gemm_right_template = TritonTemplate(
             output_name="post_subgraph_acc_bc",
             inner_mm="acc_bc"
         ) | indent_except_first(2) }}
-        acc += tl.dot(a, post_subgraph_acc_bc, out_dtype=tl.float32)
+        acc += tl.dot(a, post_subgraph_acc_bc.to(A.dtype.element_ty), out_dtype=tl.float32, input_precision=None if ALLOW_TF32_OUTER else "ieee")
         offs_n += BLOCK_SIZE_N
-
-    # type conversion
-    acc = acc.to(tl.float16)
 
     # store preparation
     idx_m = offs_m[:, None]
@@ -359,6 +358,9 @@ b2b_gemm_configs = [
 ]
 
 
+_B2B_GEMM_DTYPES = OrderedSet([torch.float16, torch.bfloat16, torch.float32])
+
+
 def is_b2b_gemm_good_on(
     is_left_assoc: bool,
     A_node: torch.fx.Node,
@@ -378,21 +380,40 @@ def is_b2b_gemm_good_on(
     )  # torch._subclasses.fake_tensor.FakeTensor
 
     A, B, C = fake_tensors
+    if any(is_bf16x9_matmul(t.device.type, t.dtype) for t in fake_tensors):
+        return False
+    # The templates accumulate in fp32 and accept only 16-bit or fp32 inputs.
+    if any(t.dtype not in _B2B_GEMM_DTYPES for t in fake_tensors):
+        return False
 
-    def check_all_attr_true(objects, attr):
-        return all(hasattr(obj, attr) and getattr(obj, attr) for obj in objects)
-
-    if not check_all_attr_true(fake_tensors, "is_cuda") and not check_all_attr_true(
-        fake_tensors, "is_xpu"
+    # Same device/backend gate as use_triton_template's GPU branch
+    # (GPU-class + TRITON_TEMPLATES; excludes MPS).
+    if not all(
+        is_gpu(t.device.type)
+        and has_backend_feature(t.device, BackendFeature.TRITON_TEMPLATES)
+        for t in fake_tensors
     ):
         return False
     if not all([len(A.shape) == 2, len(B.shape) == 2, len(C.shape) == 2]):
         return False
-    if not ((A.shape[1] == B.shape[0]) and (B.shape[1] == C.shape[0])):
+    if has_free_unbacked_symbols(fake_tensors):
         return False
     # size checks: we only dispatch to B2B-GEMM when the average load ratio is > 1
     M, N = A.shape
+    B_N, B_O = B.shape
     O, P = C.shape
+    # The load ratio is only a profitability heuristic, so do not guard on the
+    # representative values of backed symbolic dimensions.
+    M, N, B_N, B_O, O, P = (
+        optimization_hint(d, fallback=0) for d in (M, N, B_N, B_O, O, P)
+    )
+    # `all_reach_via_pointwise_with_no_other_inputs` (enforced during matching)
+    # forbids external operands in the epilogue, so B's extents are fully
+    # determined by A and C. The templates read only B's strides and derive its
+    # extents from A and C. This is a belt-and-suspenders sanity check on the
+    # example values above; it does not prove symbolic extent agreement.
+    if 0 in (M, N, O, P) or N != B_N or B_O != O:
+        return False
     ratios = []
     if is_left_assoc:
         for config in b2b_gemm_configs:
@@ -430,26 +451,44 @@ def is_b2b_gemm_good_on(
     )  # even if average_ratio is close to 1, the number of stores is always better
 
 
-def unoptimized_b2b_gemm(
+def _make_unoptimized_b2b_gemm_choice(
     is_left_assoc: bool,
     subgraph: Subgraph,
-    A: torch.Tensor,
-    B: torch.Tensor,
-    C: torch.Tensor,
-    *,
-    out: torch.Tensor,
-) -> torch.Tensor:
-    """
-    The unoptimized version is used as a fallback when the b2b_gemm kernel is not beneficial.
-    """
-    if is_left_assoc:
-        torch.mm(subgraph.graph_module(torch.mm(A, B)), C, out=out)
-    else:
-        torch.mm(A, subgraph.graph_module(torch.mm(B, C)), out=out)
-    return out
+    input_nodes: list[TensorBox],
+    layout: FixedLayout,
+):  # -> SubgraphChoiceCaller (local import)
+    from ..codegen.subgraph import SubgraphChoiceCaller
 
+    tag = "left" if is_left_assoc else "right"
+    epilogue = subgraph.graph_module
 
-unoptimized_choice = ExternKernelChoice(unoptimized_b2b_gemm)
+    def make_fx_graph(*args: torch.Tensor) -> torch.fx.GraphModule:
+        from torch.fx.experimental.proxy_tensor import make_fx
+
+        from ..decomposition import select_decomp_table
+
+        A, B, C = args
+
+        def computation(A, B, C):
+            if is_left_assoc:
+                return torch.mm(epilogue(torch.mm(A, B)), C)
+            else:
+                return torch.mm(A, epilogue(torch.mm(B, C)))
+
+        return make_fx(
+            computation,
+            decomposition_table=select_decomp_table(),
+            tracing_mode="symbolic",
+        )(A, B, C)
+
+    return SubgraphChoiceCaller(
+        name=f"unoptimized_b2b_gemm_{tag}",
+        # pyrefly: ignore [bad-argument-type]
+        input_nodes=input_nodes,
+        layout=layout,
+        description=f"unoptimized b2b_gemm ({tag}-associative)",
+        make_fx_graph=make_fx_graph,
+    )
 
 
 def build_subgraph_buffer(
@@ -483,16 +522,23 @@ def build_subgraph_buffer(
                     return None
                 output_node = output
                 output_buffer = env[output_node]
-                assert isinstance(output_buffer, TensorBox), (
-                    "The output node for B2B-GEMM's subgraph must be a TensorBox, but got: ",
-                    type(output_buffer),
-                )
-                assert isinstance(output_buffer.data, StorageBox), (
-                    "The output node for B2B-GEMM's subgraph must be a StorageBox, but got: ",
-                    type(output_buffer),
-                )
+                if not isinstance(output_buffer, TensorBox):
+                    raise AssertionError(
+                        (
+                            "The output node for B2B-GEMM's subgraph must be a TensorBox, but got: ",
+                            type(output_buffer),
+                        )
+                    )
+                if not isinstance(output_buffer.data, StorageBox):
+                    raise AssertionError(
+                        (
+                            "The output node for B2B-GEMM's subgraph must be a StorageBox, but got: ",
+                            type(output_buffer),
+                        )
+                    )
                 device = output_buffer.data.get_device()
-                assert device is not None
+                if device is None:
+                    raise AssertionError("expected output buffer to have a device")
                 subgraph_buffer = ComputedBuffer(
                     name=None,
                     layout=FlexibleLayout(
@@ -533,19 +579,41 @@ def tuned_b2b_gemm(
     A.realize()
     B.realize()
     C.realize()
+    inner_dtype = A.get_dtype() if is_left_assoc else B.get_dtype()
+    outer_dtype = C.get_dtype() if is_left_assoc else A.get_dtype()
     layout = FixedLayout(
         A.get_device_or_error(),
-        A.get_dtype(),
+        outer_dtype,
         [A.shape[0], C.shape[1]],  # type: ignore[index]
     )
-    placeholders = [
-        create_placeholder("inner_mm", A.get_dtype(), A.get_device_or_error())
-    ]
+    placeholders = [create_placeholder("inner_mm", inner_dtype, layout.device)]
     subgraph_buffer = build_subgraph_buffer(
         placeholders,  # type: ignore[arg-type, list-item]
         subgraph,
     )
     choices: list[TritonTemplateCaller] = []
+    M, N = A.get_size()
+    O, P = C.get_size()
+    device_type = A.get_device_or_error().type
+    # Follow the mm templates' TF32 policy, including CUDA's shape threshold, so
+    # each tuple is that GEMM's (m, n, k). A disallowed GEMM requests
+    # input_precision="ieee" explicitly, which TRITON_F32_DEFAULT cannot
+    # override; an allowed one keeps Triton's default. The allow_tf32 field of
+    # the autotune log reads ALLOW_TF32 and does not cover these kwargs.
+    inner_m, inner_n, inner_k = (M, O, N) if is_left_assoc else (N, P, O)
+    allow_tf32_inner = inner_dtype != torch.float32 or mm_allow_tf32(
+        inner_m, inner_n, inner_k, device_type
+    )
+    allow_tf32_outer = outer_dtype != torch.float32 or mm_allow_tf32(
+        M, P, O if is_left_assoc else N, device_type
+    )
+    # Same Triton workaround as TritonTemplate.generate applies to ALLOW_TF32.
+    if (
+        device_type == "cuda"
+        and torch.cuda.is_available()
+        and not torch.cuda.is_tf32_supported()
+    ):
+        allow_tf32_inner = allow_tf32_outer = False
     for config in b2b_gemm_configs:
         if is_left_assoc:
             b2b_gemm_left_template.maybe_append_choice(
@@ -553,6 +621,8 @@ def tuned_b2b_gemm(
                 input_nodes=(A, B, C),
                 layout=layout,
                 subgraphs=[subgraph_buffer],
+                ALLOW_TF32_INNER=allow_tf32_inner,
+                ALLOW_TF32_OUTER=allow_tf32_outer,
                 **config,
             )
         else:
@@ -561,16 +631,17 @@ def tuned_b2b_gemm(
                 input_nodes=(A, B, C),
                 layout=layout,
                 subgraphs=[subgraph_buffer],
+                ALLOW_TF32_INNER=allow_tf32_inner,
+                ALLOW_TF32_OUTER=allow_tf32_outer,
                 **config,
             )
     # add the unoptimized choice to mitigate performance degradation
     choices.append(
-        unoptimized_choice.bind(
-            (A, B, C), layout, is_left_assoc=is_left_assoc, subgraph=subgraph
-        )
+        _make_unoptimized_b2b_gemm_choice(is_left_assoc, subgraph, [A, B, C], layout)
     )
     # autotune
-    return autotune_select_algorithm("b2b_gemm", choices, [A, B, C], layout)
+    node, _ = autotune_select_algorithm("b2b_gemm", choices, [A, B, C], layout)
+    return node
 
 
 # match the inner mm of a potential b2b_gemm
@@ -673,7 +744,10 @@ def b2b_gemm_handler(match: Match, mat1: torch.fx.Node, mat2: torch.fx.Node) -> 
     # i.e. they neither have other users nor have other inputs
 
     # original graph and module
-    graph, module = inner_mm.graph, inner_mm.graph.owning_module
+    graph = inner_mm.graph
+    module = graph.owning_module
+    if module is None:
+        raise AssertionError("graph.owning_module must not be None")
 
     # construct the new (sub)graph
     subgraph_node_list: list[
@@ -759,6 +833,7 @@ def b2b_gemm_handler(match: Match, mat1: torch.fx.Node, mat2: torch.fx.Node) -> 
         function = functools.partial(tuned_b2b_gemm, is_left_assoc, subgraph)
         function.__name__ = tuned_b2b_gemm.__name__  # type: ignore[attr-defined]
         function._inductor_lowering_function = True  # type: ignore[attr-defined]
+        function._inductor_lowering_output_metadata_ignores_input_storage = True  # type: ignore[attr-defined]
         replacement: torch.fx.Node = graph.call_function(
             function,
             (A, B, C),

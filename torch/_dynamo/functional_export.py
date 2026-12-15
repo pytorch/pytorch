@@ -1,38 +1,47 @@
+from __future__ import annotations
+
 import inspect
 import logging
 import sys
 import traceback
 import types
 from collections import namedtuple
-from collections.abc import Callable, Iterable, Sequence
-from typing import Any, Optional, TYPE_CHECKING, TypeVar, Union
+from contextlib import nullcontext
+from typing import Any, cast, TYPE_CHECKING, TypeVar
 
 import sympy
 
 import torch
 import torch.fx
 import torch.utils._pytree as pytree
+from torch._dynamo._dynamo_graph_transformer import DynamoGraphTransformer
+from torch._dynamo._export_signature import argument_names, check_user_input_output
 from torch._dynamo.convert_frame import CaptureOutput, fullgraph_capture, get_traced_fn
 from torch._dynamo.decorators import disable as dynamo_disable
-from torch._dynamo.eval_frame import argument_names, check_user_input_output
 from torch._dynamo.exc import UserErrorType
+from torch._dynamo.source import GetItemSource
 from torch._dynamo.utils import dynamo_timed, get_metrics_context
 from torch._export.utils import _compiling_state_context
-from torch._guards import TracingContext
-from torch.export import _restore_state_dict
+from torch._guards import detect_fake_mode, TracingContext
 from torch.export.dynamic_shapes import _RelaxedConstraint, Constraint
-from torch.fx import Node
-from torch.fx.experimental.symbolic_shapes import (
-    ConstraintViolationError,
-    DimDynamic,
-    StatelessSymbolicContext,
-)
+from torch.fx.experimental.symbolic_shapes import ConstraintViolationError
 from torch.fx.graph import _PyTreeCodeGen, _PyTreeInfo
-from torch.fx.node import Argument, Target
 
 
 if TYPE_CHECKING:
-    from torch._subclasses.fake_tensor import FakeTensorMode
+    from collections.abc import Callable, Iterable, Sequence
+
+    from torch._subclasses.fake_tensor import CppFakeTensorMode, FakeTensorMode
+    from torch.export._trace import _DynamicShapesInput
+
+from torch.fx.experimental._spec_binding import _bind_spec_to_args
+from torch.fx.experimental.dynamic_spec import (
+    _coerce_to_shapes_spec,
+    IntermediateSpec,
+    ParamsSpec,
+    ShapesSpec,
+)
+
 
 T = TypeVar("T")
 log = logging.getLogger(__name__)
@@ -131,10 +140,8 @@ def clean_nn_module_stack_and_source_fn(
                 name, cls = item
                 if isinstance(name, str):
                     clean_name = clean_export_root_string(name)
-                    # pyrefly: ignore[bad-argument-type]
                     cleaned_stack.append((clean_name, cls))
                 else:
-                    # pyrefly: ignore[bad-argument-type]
                     cleaned_stack.append(item)
             else:
                 # pyrefly: ignore [bad-argument-type]
@@ -182,7 +189,10 @@ def clean_export_root(graph_module: torch.fx.GraphModule) -> None:
             new_target = clean_export_root_string(old_target)
             if new_target != old_target:
                 node.target = new_target
-                assert hasattr(graph_module, old_target)
+                if not hasattr(graph_module, old_target):
+                    raise AssertionError(
+                        f"graph_module missing attribute {old_target!r}"
+                    )
                 # Move the parameter to the new name
                 param = torch.fx.graph_module._get_attr(graph_module, old_target)
                 torch.fx.graph_module._assign_attr(param, graph_module, new_target)
@@ -190,9 +200,15 @@ def clean_export_root(graph_module: torch.fx.GraphModule) -> None:
         # Dynamo will only have one nested level
         if node.op == "call_module":
             old_target = node.target
-            assert isinstance(old_target, str)
+            if not isinstance(old_target, str):
+                raise AssertionError(
+                    f"expected old_target to be str, got {type(old_target)}"
+                )
             new_target = clean_export_root_string(old_target)
-            assert isinstance(new_target, str)
+            if not isinstance(new_target, str):
+                raise AssertionError(
+                    f"expected new_target to be str, got {type(new_target)}"
+                )
             new_name = clean_export_root_string(node.name)
             if new_target == old_target:
                 continue
@@ -216,7 +232,7 @@ class ModuleToTrace(torch.nn.Module):
         self._export_root = foo
         self.in_spec = in_spec
 
-    def forward(self, *flat_args: Any) -> "ExportTracerOutput":
+    def forward(self, *flat_args: Any) -> ExportTracerOutput:
         args, kwargs = pytree.tree_unflatten(flat_args, self.in_spec)
         res = self._export_root(*args, **kwargs)
         out_flat, out_spec = pytree.tree_flatten(res)
@@ -226,187 +242,14 @@ class ModuleToTrace(torch.nn.Module):
 ExportTracerOutput = namedtuple("ExportTracerOutput", ["flat_args", "out_spec"])
 
 
-# mypy: disable-error-code="no-untyped-def,var-annotated,assignment,index,operator"
-class DynamoGraphTransformer(torch.fx.Transformer):
-    """Graph transformer for dynamo export that flattens inputs/outputs without complex matching."""
-
-    def __init__(
-        self,
-        module: torch.fx.GraphModule,
-        flat_inputs: list[Any],
-        flat_args_dynamic_dims: list[set[int]],
-        graph_input_order: dict[int, int],
-        graph_output_map: dict[int, tuple[str, Any]],
-        fake_mode: Optional[Any] = None,
-    ) -> None:
-        super().__init__(module)
-
-        assert len(flat_args_dynamic_dims) == len(flat_inputs)
-
-        self.flat_inputs = flat_inputs
-        self.flat_args_dynamic_dims = flat_args_dynamic_dims
-        self.graph_input_order = graph_input_order
-        self.graph_output_map = graph_output_map
-        self.fake_mode = fake_mode
-
-        # Get original placeholders and output
-        self.placeholders = [n for n in module.graph.nodes if n.op == "placeholder"]
-        self.output_node = next(n for n in module.graph.nodes if n.op == "output")
-
-        # Create new flattened input placeholders
-        self.new_input_nodes: dict[int, torch.fx.Node] = {}
-        self._create_flattened_inputs()
-
-        # Iterator for replacing old placeholders
-        self.old_to_new_mapping = {}
-        self._create_placeholder_mapping()
-
-    def _create_flattened_inputs(self) -> None:
-        """Create new placeholder nodes for flattened inputs with proper fake tensors."""
-        for i in range(len(self.flat_inputs)):
-            placeholder = super().placeholder(f"arg_{i}", (), {})
-
-            # Check if this user input (index i) maps to a graph placeholder
-            if i in self.graph_input_order:
-                # graph_input_order[i] gives us which graph placeholder this user input corresponds to
-                graph_placeholder_idx = self.graph_input_order[i]
-                if graph_placeholder_idx < len(self.placeholders):
-                    orig_placeholder = self.placeholders[graph_placeholder_idx]
-                    # Copy other metadata but not "val" yet
-                    for key, value in orig_placeholder.meta.items():
-                        if key != "val":
-                            placeholder.node.meta[key] = value
-
-            # Always ensure we have proper "val" metadata from fake tensor
-            if self.fake_mode is not None and isinstance(
-                self.flat_inputs[i], torch.Tensor
-            ):
-                placeholder.node.meta["val"] = self.fake_mode.from_tensor(
-                    self.flat_inputs[i],
-                    symbolic_context=StatelessSymbolicContext(
-                        dynamic_sizes=[
-                            (
-                                DimDynamic.DYNAMIC
-                                if d in self.flat_args_dynamic_dims[i]
-                                else DimDynamic.STATIC
-                            )
-                            for d in range(len(self.flat_inputs[i].shape))
-                        ],
-                        constraint_sizes=[None] * len(self.flat_inputs[i].shape),
-                    ),
-                )
-            elif hasattr(self.flat_inputs[i], "val"):  # _IntWrapper case
-                placeholder.node.meta["val"] = self.flat_inputs[i].val
-            else:
-                placeholder.node.meta["val"] = self.flat_inputs[i]
-
-            # pyrefly: ignore [unsupported-operation]
-            self.new_input_nodes[i] = placeholder
-
-    def _create_placeholder_mapping(self) -> None:
-        """Create mapping from old placeholders to new ones."""
-        # graph_input_order maps: user_input_index -> graph_placeholder_index
-        # We need to create: old_graph_placeholder -> new_user_input_placeholder
-        for user_input_idx, graph_placeholder_idx in self.graph_input_order.items():
-            if graph_placeholder_idx < len(self.placeholders):
-                old_placeholder = self.placeholders[graph_placeholder_idx]
-                new_placeholder = self.new_input_nodes[user_input_idx]
-                self.old_to_new_mapping[old_placeholder] = new_placeholder
-
-    def placeholder(
-        self, target: Target, args: tuple[Argument, ...], kwargs: dict[str, Any]
-    ) -> Any:
-        """Replace old placeholders with new flattened ones."""
-        # Return the corresponding new placeholder
-        if self.current_node in self.old_to_new_mapping:
-            new_arg = self.old_to_new_mapping[self.current_node]
-
-            # Copy over additional metadata from current node, but don't overwrite "val"
-            for key in ["tensor_dict", "example_value", "unbacked_bindings"]:
-                if key in self.current_node.meta:
-                    new_arg.node.meta[key] = self.current_node.meta[key]
-
-            # Only copy "val" if we don't already have a good one
-            if "val" in self.current_node.meta and "val" not in new_arg.node.meta:
-                new_arg.node.meta["val"] = self.current_node.meta["val"]
-
-            return new_arg
-        else:
-            # Shouldn't happen if mapping is correct, but fallback
-            return super().placeholder(target, args, kwargs)
-
-    def output(
-        self, target: Target, args: Sequence[Any], kwargs: dict[str, Any]
-    ) -> Any:
-        """Transform output according to graph_output_map."""
-        original_outputs = args[0]
-
-        # Build new output list based on graph_output_map
-        new_outputs = []
-        for i in sorted(self.graph_output_map.keys()):
-            output_type, val = self.graph_output_map[i]
-
-            if output_type == "graph_out":
-                new_outputs.append(original_outputs[val])
-            elif output_type == "input":
-                input_idx = val.index
-                new_outputs.append(self.new_input_nodes[input_idx])
-            elif output_type == "constant":
-                new_outputs.append(val)
-
-        return super().output(target, (tuple(new_outputs),), {})
-
-    def run_node(self, n: Node) -> Any:
-        """Run node transformation and preserve metadata."""
-        self.current_node = n
-        result = super().run_node(n)
-
-        # Copy important metadata
-        if hasattr(result, "node") and result.node is not n:
-            for key in ["val", "example_value", "unbacked_bindings"]:
-                if key in n.meta:
-                    result.node.meta[key] = n.meta[key]
-
-            # Preserve node names (except output)
-            if n.op != "output" and hasattr(n, "name"):
-                result.node._rename(n.name)
-
-        return result
-
-    def transform(self) -> torch.fx.GraphModule:
-        """Perform the graph transformation and copy module metadata."""
-        result_gm = super().transform()
-
-        # Copy module metadata like the original implementation
-        if hasattr(self.module, "meta"):
-            # pyrefly: ignore [unsupported-operation]
-            if "dynamo_flat_name_to_original_fqn" in self.module.meta:
-                # pyrefly: ignore [bad-index]
-                result_gm.meta["dynamo_flat_name_to_original_fqn"] = self.module.meta[
-                    # pyrefly: ignore [bad-index, index-error]
-                    # pyrefly: ignore [bad-index, index-error]
-                    "dynamo_flat_name_to_original_fqn"
-                ]
-            # pyrefly: ignore [unsupported-operation]
-            if "dynamo_compile_id" in self.module.meta:
-                # pyrefly: ignore [bad-index]
-                result_gm.meta["dynamo_compile_id"] = self.module.meta[
-                    # pyrefly: ignore [bad-index, index-error]
-                    # pyrefly: ignore [bad-index, index-error]
-                    "dynamo_compile_id"
-                ]
-
-        return result_gm
-
-
 def _suggest_or_raise_constraint_violation(
     module_to_trace: torch.nn.Module,
     orig_callable: Callable[..., Any],
-    fake_mode: Optional["FakeTensorMode"],
+    fake_mode: FakeTensorMode | CppFakeTensorMode | None,
     graph_capture_output: CaptureOutput,
     args: Any,
     kwargs: Any,
-    dynamic_shapes: Optional[Union[dict[str, Any], tuple[Any], list[Any]]],
+    dynamic_shapes: dict[str, Any] | tuple[Any] | list[Any] | None,
 ) -> None:
     constraint_violation_error = None
     try:
@@ -503,14 +346,23 @@ class InputProcessor:
             args = args[: self.num_args]
         if self.root is not None:
             if isinstance(self.root, torch.fx.GraphModule):
-                assert isinstance(self.root.graph._codegen, _DynamoBytecodeCodeGen)
-                assert hasattr(
+                if not isinstance(self.root.graph._codegen, _DynamoBytecodeCodeGen):
+                    raise AssertionError(
+                        f"expected _DynamoBytecodeCodeGen, got {type(self.root.graph._codegen)}"
+                    )
+                if not hasattr(
                     self.root.graph._codegen.dynamo_bytecode_flatten, "input_processor"
-                )
-                assert (
+                ):
+                    raise AssertionError(
+                        "dynamo_bytecode_flatten missing input_processor attribute"
+                    )
+                if (
                     self.root.graph._codegen.dynamo_bytecode_flatten.input_processor
-                    is self
-                )
+                    is not self
+                ):
+                    raise AssertionError(
+                        "dynamo_bytecode_flatten.input_processor is not self"
+                    )
             args = (self.root, *args)
         return args, kwargs
 
@@ -543,7 +395,8 @@ class DynamoBytecodeFlatten:
                 compiled_fn=backend_dummy, extra_globals=self.f_globals
             )(*args, **kwargs)
         except Yield:
-            assert self.gm_inputs is not None
+            if self.gm_inputs is None:
+                raise AssertionError("gm_inputs must not be None after Yield") from None
             return self.gm_inputs
         raise RuntimeError
 
@@ -577,26 +430,26 @@ class DynamoBytecodeUnflatten:
 def create_fx_graph_from_captured_output(
     out: CaptureOutput, mod: Any, args: tuple[Any, ...], kwargs: dict[str, Any]
 ) -> torch.fx.GraphModule:
-    assert out.backend_input is not None
+    if out.backend_input is None:
+        raise AssertionError("out.backend_input must not be None")
     backend_input = out.backend_input
 
     _, root = torch._dynamo.convert_frame.get_traced_fn(mod)
 
     flat_real_args = pytree.tree_leaves((args, kwargs))
-    torch._dynamo.eval_frame.check_user_input_output(
-        flat_real_args, UserErrorType.INVALID_INPUT
-    )
+    check_user_input_output(flat_real_args, UserErrorType.INVALID_INPUT)
     f_globals = out.graph_capture_output.f_globals
 
     graph_module = backend_input.graph_module
     if isinstance(root, torch.nn.Module):
-        graph_module._parameters = root._parameters.copy()
-        graph_module._buffers = root._buffers.copy()
-        assert all(not hasattr(graph_module, m) for m in root._modules)
+        graph_module._parameters = root._parameters
+        graph_module._buffers = root._buffers
+        if not all(not hasattr(graph_module, m) for m in root._modules):
+            raise AssertionError(
+                "graph_module already has attributes conflicting with root._modules"
+            )
         graph_module._modules.update(root._modules)
-        graph_module._non_persistent_buffers_set = (
-            root._non_persistent_buffers_set.copy()
-        )
+        graph_module._non_persistent_buffers_set = root._non_persistent_buffers_set
         if sys.version_info >= (3, 14):
             import annotationlib  # added in 3.14
 
@@ -615,14 +468,20 @@ def create_fx_graph_from_captured_output(
             # of state through closure. We need to make sure these data are
             # accessible through the captured module (but the hooks should be
             # disabled).
-            assert getattr(graph_module, "_wrapped_call", None) is not None
-            assert isinstance(
+            if getattr(graph_module, "_wrapped_call", None) is None:
+                raise AssertionError("graph_module._wrapped_call must not be None")
+            if not isinstance(
                 graph_module._wrapped_call, torch.fx.graph_module._WrappedCall
-            )
-            assert graph_module._wrapped_call.cls_call is None
+            ):
+                raise AssertionError(
+                    f"expected _WrappedCall, got {type(graph_module._wrapped_call)}"
+                )
+            if graph_module._wrapped_call.cls_call is not None:
+                raise AssertionError("graph_module._wrapped_call.cls_call must be None")
 
             def dynamo_wrapped_call(self, *args: object, **kwargs: object) -> object:
-                assert "forward" not in self.__dict__
+                if "forward" in self.__dict__:
+                    raise AssertionError("'forward' should not be in self.__dict__")
 
                 fwd_hooks = self._forward_hooks
                 fwd_pre_hooks = self._forward_pre_hooks
@@ -660,8 +519,14 @@ def create_fx_graph_from_captured_output(
         dynamo_bytecode_unflatten,
     )  # type: ignore[attr-defined]
     normalize_graph_module(graph_module)
-    assert not hasattr(graph_module, "_dynamo_bytecode_flatten")
-    assert not hasattr(graph_module, "_dynamo_bytecode_unflatten")
+    if hasattr(graph_module, "_dynamo_bytecode_flatten"):
+        raise AssertionError(
+            "graph_module already has _dynamo_bytecode_flatten attribute"
+        )
+    if hasattr(graph_module, "_dynamo_bytecode_unflatten"):
+        raise AssertionError(
+            "graph_module already has _dynamo_bytecode_unflatten attribute"
+        )
     # pyrefly: ignore [bad-argument-type]
     graph_module._dynamo_bytecode_flatten = dynamo_bytecode_flatten
     # pyrefly: ignore [bad-argument-type]
@@ -671,7 +536,8 @@ def create_fx_graph_from_captured_output(
     graph_module.meta["module_call_specs"] = (
         out.graph_capture_output.output_graph.export_metadata.module_call_spec
     )
-    assert out.backend_input is not None
+    if out.backend_input is None:
+        raise AssertionError("out.backend_input must not be None for fake_mode")
     graph_module.meta["fake_mode"] = out.backend_input.fake_mode  # type: ignore[attr-defined]
     graph_module.meta["fake_mode"].allow_non_fake_inputs = True
     tracing_context = TracingContext(graph_module.meta["fake_mode"])
@@ -684,10 +550,8 @@ class _DynamoBytecodeCodeGen(torch.fx.graph.CodeGen):
     def __init__(
         self,
         orig_arg_names: list[str],
-        # pyrefly: ignore [implicit-any]
-        dynamo_bytecode_flatten: Callable,
-        # pyrefly: ignore [implicit-any]
-        dynamo_bytecode_unflatten: Callable,
+        dynamo_bytecode_flatten: DynamoBytecodeFlatten,
+        dynamo_bytecode_unflatten: DynamoBytecodeUnflatten,
     ) -> None:
         super().__init__()
         self.orig_arg_names = orig_arg_names
@@ -699,9 +563,23 @@ class _DynamoBytecodeCodeGen(torch.fx.graph.CodeGen):
     def process_inputs(self, *inputs: Any) -> Any:
         self._inputs = inputs
         results = self.dynamo_bytecode_flatten(*inputs)
+        fake_mode = detect_fake_mode()
+        if fake_mode is not None and pytree.tree_any(
+            lambda x: isinstance(x, torch.Tensor) and not fake_mode.is_our_fake(x),
+            results,
+        ):
+            # Bytecode replay can recover tensors captured from module
+            # attributes as extra FX placeholder values. These tensors are not
+            # visible in AOTAutograd's user-facing call signature, so allow the
+            # active FakeTensorMode to convert them at dispatch time. This must
+            # remain enabled for AOT's backward trace too, since autograd can
+            # save the recovered tensors from the forward.
+            fake_mode.allow_non_fake_inputs = True
         return results
 
     def process_outputs(self, outputs: Any) -> Any:
+        if self._inputs is None:
+            raise AssertionError("process_outputs called before process_inputs")
         results = self.dynamo_bytecode_unflatten(outputs, self._inputs)
         if self.wrap_tuple:
             results = (results,)
@@ -719,6 +597,23 @@ class _DynamoBytecodeCodeGen(torch.fx.graph.CodeGen):
         has_orig_self = (fn_args[0] == "self") if len(fn_args) > 0 else False
         if has_orig_self:
             free_vars.insert(0, "self")
+        # Rename any non-first `self` in fn_args to a unique name. The base
+        # CodeGen.gen_fn_def prepends `"self"` for the GraphModule's bound-
+        # method receiver whenever fn_args[0] != "self", which collides with
+        # a schema param literally named `self` (e.g. `aten.where.self(Tensor
+        # cond, Tensor self, Tensor other)` -> `def forward(self, cond, self,
+        # other)` -> `SyntaxError: duplicate argument 'self' in function
+        # definition`). Both the function-def arg list (via super().gen_fn_def)
+        # and the body binding (via gen_var_bindings) reference fn_args, so
+        # the rename is consistent end-to-end.
+        fn_args = list(fn_args)
+        first_pos = 1 if has_orig_self else 0
+        for i in range(first_pos, len(fn_args)):
+            if fn_args[i] == "self":
+                new_name = "self_"
+                while new_name in fn_args:
+                    new_name += "_"
+                fn_args[i] = new_name
         fn_definition = super().gen_fn_def(
             fn_args[:], maybe_return_annotation, expanded_def=expanded_def
         )
@@ -742,23 +637,52 @@ class _DynamoBytecodeCodeGen(torch.fx.graph.CodeGen):
     {", ".join(without_annotation)}, = self._dynamo_bytecode_flatten(*_fn_args)"""
 
     def generate_output(
-        self, output_args: torch.fx.node.Argument, *, descs: object | None = None
+        self,
+        output_args: torch.fx.node.Argument,
+        *,
+        descs: object | None = None,
+        repr_fn: Any | None = None,
     ) -> str:
+        if repr_fn is None:
+            repr_fn = repr
         # pyrefly: ignore [not-iterable]
-        returned = f"self._dynamo_bytecode_unflatten(({', '.join([str(a) for a in output_args])},), _fn_args)"
+        returned = f"self._dynamo_bytecode_unflatten(({', '.join([repr_fn(a) for a in output_args])},), _fn_args)"
         if self.wrap_tuple:
             returned = f"({returned},)"
         return f"return {returned}"
 
 
 def dynamo_graph_capture_for_export(
-    mod: Callable[..., Any],
-    constraints: Optional[list[Constraint]] = None,
-    restore_state_dict: bool = False,
+    fn: Callable[..., Any],
+    constraints: list[Constraint] | None = None,
 ) -> Callable[..., Any]:
+    if isinstance(fn, torch._ops.OpOverload):
+
+        def default_annotation(arg: torch.Argument) -> str:
+            if arg.has_default_value():
+                return f"={arg.default_value!r}"
+            return ""
+
+        has_kwarg_only = False
+        arg_list = []
+        for arg in fn._schema.arguments:
+            if arg.kwarg_only and not has_kwarg_only:
+                has_kwarg_only = True
+                arg_list.append("*")
+            arg_list.append(arg.name + default_annotation(arg))
+        func_str = f"""
+def op_overload_wrapper({", ".join(arg_list)}):
+    return op({", ".join([f"{arg.name}={arg.name}" for arg in fn._schema.arguments])})
+"""
+        out = {}
+        exec(func_str, {"op": fn}, out)
+        fn = out["op_overload_wrapper"]  # type: ignore[assignment]
+
     def inner(*args: Any, **kwargs: Any) -> Any:
-        assert not torch._dynamo.config.install_free_tensors
+        if torch._dynamo.config.install_free_tensors:
+            raise AssertionError("install_free_tensors must be False")
         with (
+            _compiling_state_context(),
             torch._dynamo.config.patch(
                 replay_side_effects=False, side_effect_replay_policy="warn"
             ),
@@ -766,14 +690,12 @@ def dynamo_graph_capture_for_export(
             dynamo_timed("fullgraph_capture"),
         ):
             out = fullgraph_capture(
-                mod,
+                fn,
                 args,
                 kwargs,
                 constraints=constraints,
             )
-        graph_module = create_fx_graph_from_captured_output(out, mod, args, kwargs)
-        if restore_state_dict:
-            _restore_state_dict(mod, graph_module)
+        graph_module = create_fx_graph_from_captured_output(out, fn, args, kwargs)
         return graph_module
 
     return inner
@@ -782,8 +704,8 @@ def dynamo_graph_capture_for_export(
 def _dynamo_graph_capture_for_export(
     mod: Callable[..., Any],
     *,
-    constraints: Optional[list[Constraint]] = None,
-    dynamic_shapes: Optional[Union[dict[str, Any], tuple[Any], list[Any]]] = None,
+    constraints: list[Constraint] | None = None,
+    dynamic_shapes: _DynamicShapesInput = None,
 ) -> Callable[..., torch.fx.GraphModule]:
     """
     Improved dynamo graph capture using transformer approach with proper fake tensor handling.
@@ -806,21 +728,38 @@ def _dynamo_graph_capture_for_export(
     2. Need to attach guards
     """
 
-    _dynamic_shapes = dynamic_shapes
     _constraints = constraints
 
     def inner(*args: Any, **kwargs: Any) -> torch.fx.GraphModule:
         # This sets the is_exporting flag when building guards.
         with _compiling_state_context():
-            flat_inputs, in_spec = pytree.tree_flatten((args, kwargs))
+            # Only a ShapesSpec/ParamsSpec object opts into the new spec API.
+            # A bare dict/tuple in export's `dynamic_shapes` is now bound to
+            # the Dim export API.
+            # TODO: inspect dictionary leaves and enable dict for ParamsSpec
+            # here too, like make_fx and compile.
+            user_spec: ShapesSpec | None = None
+            if isinstance(dynamic_shapes, (ShapesSpec, ParamsSpec)):
+                user_spec = _coerce_to_shapes_spec(dynamic_shapes)
+            flattened_spec: ShapesSpec | None = None
+            if user_spec is not None:
+                # _bind_spec_to_args also flattens (args, kwargs) for us.
+                leaf_specs, flat_inputs, in_spec = _bind_spec_to_args(
+                    mod, args, kwargs, user_spec
+                )
+                flattened_spec = ShapesSpec(
+                    # leaf_specs is list[LeafSpec]; cast around list invariance
+                    # (ParamsSpec wants list[IntermediateSpec]).
+                    ParamsSpec({"*args": cast(list[IntermediateSpec], leaf_specs)}),
+                    assumptions=user_spec._assumptions or None,
+                )
+            else:
+                flat_inputs, in_spec = pytree.tree_flatten((args, kwargs))
             check_user_input_output(flat_inputs, UserErrorType.INVALID_INPUT)
             module_to_trace = ModuleToTrace(mod, in_spec)
             orig_callable = mod.forward if isinstance(mod, torch.nn.Module) else mod
 
-            constraints: Optional[list[Constraint]] = _constraints
-            dynamic_shapes: Optional[Union[dict[str, Any], tuple[Any], list[Any]]] = (
-                _dynamic_shapes
-            )
+            constraints: list[Constraint] | None = _constraints
 
             from . import reset  # type: ignore[attr-defined]
 
@@ -843,10 +782,22 @@ def _dynamo_graph_capture_for_export(
                 install_free_tensors=torch._dynamo.config.install_free_tensors_for_export,
             )
 
+            # If a user spec was supplied, re-key it to the intermediate
+            # ModuleToTrace.forward(*flat_args) layout and expose via
+            # ``torch._dynamo.config._dynamic_shapes_spec`` for the variable
+            # builder.
+            shapes_spec_in_use = user_spec is not None
+            shapes_spec_ctx = nullcontext()
+            if flattened_spec is not None:
+                shapes_spec_ctx = torch._dynamo.config.patch(
+                    _dynamic_shapes_spec=flattened_spec
+                )
+
             with (
                 get_metrics_context(),
                 dynamo_timed("fullgraph_capture"),
                 dynamo_config_ctx,
+                shapes_spec_ctx,
             ):
                 out = fullgraph_capture(
                     module_to_trace,
@@ -855,7 +806,10 @@ def _dynamo_graph_capture_for_export(
                     _is_export_deprecated_do_not_use=True,
                 )
 
-                assert out.graph_capture_output.output_graph is not None
+                if out.graph_capture_output.output_graph is None:
+                    raise AssertionError(
+                        "output_graph must not be None after fullgraph_capture"
+                    )
 
                 example_inputs: list[Any] = []
                 if out.backend_input is not None:
@@ -868,15 +822,18 @@ def _dynamo_graph_capture_for_export(
                     graph.recompile()
                     fake_mode = None
 
-                _suggest_or_raise_constraint_violation(
-                    module_to_trace,
-                    orig_callable,
-                    fake_mode,
-                    out,
-                    args,
-                    kwargs,
-                    dynamic_shapes,
-                )
+                # ShapesSpec is unbacked based, constraint violations are not
+                # relevant.
+                if not shapes_spec_in_use:
+                    _suggest_or_raise_constraint_violation(
+                        module_to_trace,
+                        orig_callable,
+                        fake_mode,
+                        out,
+                        args,
+                        kwargs,
+                        dynamic_shapes,  # type: ignore[arg-type]
+                    )
 
                 # Extract export metadata from the new location
                 export_metadata = out.graph_capture_output.output_graph.export_metadata
@@ -900,11 +857,14 @@ def _dynamo_graph_capture_for_export(
             ]
 
             # Create input order mapping from dynamo's internal order to user order
+            # Only process inputs that come from function arguments (GetItemSource).
+            # Skip inputs that come from other sources like closures (e.g., captured
+            # opaque objects like DeviceMesh).
             graph_input_order: dict[int, int] = {}
             for inp in graph_inputs:
                 source = graph_inputs[inp]
-                assert isinstance(source, torch._dynamo.source.GetItemSource), source
-                graph_input_order[source.index] = len(graph_input_order)
+                if isinstance(source, GetItemSource) and isinstance(source.index, int):
+                    graph_input_order[source.index] = len(graph_input_order)
 
             for real_idx, graph_idx in graph_input_order.items():
                 flat_inputs[real_idx] = example_inputs[graph_idx]
@@ -917,6 +877,7 @@ def _dynamo_graph_capture_for_export(
                 graph_input_order,
                 graph_output_map,
                 fake_mode,
+                graph_inputs,
             ).transform()
 
             # Set up PyTree codegen for proper input/output handling
@@ -929,9 +890,7 @@ def _dynamo_graph_capture_for_export(
             )
             transformed_graph.recompile()
 
-            clean_nn_module_stack_and_source_fn(
-                transformed_graph, torch._dynamo.config.inline_inbuilt_nn_modules
-            )
+            clean_nn_module_stack_and_source_fn(transformed_graph, True)
             clean_export_root(transformed_graph)
 
             transformed_graph.meta["module_call_specs"] = module_call_spec

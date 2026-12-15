@@ -5,8 +5,7 @@ import io
 import sys
 import types
 from collections.abc import Callable, Iterator, Mapping
-from typing import Any, TypeVar, Union
-from typing_extensions import Self
+from typing import Any, Self, TypeVar
 
 import torch
 import torch.distributed.rpc as rpc
@@ -21,7 +20,7 @@ from torch.utils.hooks import RemovableHandle
 
 __all__ = ["RemoteModule"]
 
-_grad_t = Union[tuple[Tensor, ...], Tensor]
+_grad_t = tuple[Tensor, ...] | Tensor
 # See https://mypy.readthedocs.io/en/latest/generics.html#generic-methods-and-generic-self for the use
 # of `T` to annotate `self`. Many methods of `Module` return `self` and we want those return values to be
 # the type of the subclass, not the looser type of `Module`.
@@ -97,7 +96,7 @@ def _create_module_with_interface(
 ):
     module = _create_module(module_cls, args, kwargs, device)
     if module_interface_cls is not None:
-        module = torch.jit.script(module)
+        module = torch.jit._script.script(module)
     return rpc.RRef(module, module_interface_cls)
 
 
@@ -182,9 +181,9 @@ class _RemoteModule(nn.Module):
             args (Sequence, optional): args to be passed to ``module_cls``.
             kwargs (Dict, optional): kwargs to be passed to ``module_cls``.
             _module_interface_cls (type, optional): The TorchScript interface type for the module
-                to be created. The type object should be decorated by @torch.jit.interface.
-                If not provided, the generated RemoteModule is not torchscript-able.
-                Warning, this is an experimental API and susceptible to frequent changes.
+                to be created. This experimental internal-only path requires an existing
+                TorchScript interface; public interface creation is no longer supported.
+                Omit this argument for an ordinary RemoteModule.
 
         Returns:
             A remote module instance which wraps the :class:`~nn.Module` created by the
@@ -457,7 +456,8 @@ class _RemoteModule(nn.Module):
     def _prepare_init(self, remote_device_str: str) -> bool:
         """Prepare the initialization and returns whether to enable automatically moving CPU tensors to CUDA devices."""
         # Sanity check.
-        assert rpc._is_current_rpc_agent_set(), "RemoteModule only works in RPC."
+        if not rpc._is_current_rpc_agent_set():
+            raise AssertionError("RemoteModule only works in RPC.")
 
         remote_device = _remote_device(remote_device_str)
         self.on = (
@@ -564,9 +564,9 @@ class _RemoteModule(nn.Module):
             module_rref (RRef[nn.Module]): The module reference shared by both the caller and
                 the created remote module.
             _module_interface_cls (type, optional): The TorchScript interface type for the module
-                to be created. The type object should be decorated by @torch.jit.interface.
-                If not provided, the generated RemoteModule is not torchscript-able.
-                Warning, this is an experimental API and susceptible to frequent changes.
+                to be created. This experimental internal-only path requires an existing
+                TorchScript interface; public interface creation is no longer supported.
+                Omit this argument for an ordinary RemoteModule.
 
         Returns:
             A remote module instance which wraps the :class:`~nn.Module` created by the
@@ -579,31 +579,23 @@ class _RemoteModule(nn.Module):
 
         remote_module = object.__new__(RemoteModule)
 
-        # pyrefly: ignore [missing-attribute]
         enable_moving_cpu_tensors_to_cuda = remote_module._prepare_init(remote_device)
 
         if _module_interface_cls is not None:
             # Users reply on this field to know if this generated RemoteModule is TorchScript-able.
-            # pyrefly: ignore [missing-attribute]
             remote_module.is_scriptable = True
 
-            # pyrefly: ignore [missing-attribute]
             remote_module._init_template(
                 _module_interface_cls, enable_moving_cpu_tensors_to_cuda
             )
         else:
-            # pyrefly: ignore [missing-attribute]
             remote_module.is_scriptable = False
-            # pyrefly: ignore [missing-attribute]
             remote_module.generated_methods = (
                 _NON_SCRIPTABLE_REMOTE_MODULE_MODULE._generated_methods
             )
-        # pyrefly: ignore [missing-attribute]
         remote_module.module_rref = module_rref
 
-        # pyrefly: ignore [missing-attribute]
         remote_module._install_generated_methods()
-        # pyrefly: ignore [missing-attribute]
         remote_module._check_attribute_picklability()
 
         return remote_module
@@ -612,6 +604,10 @@ class _RemoteModule(nn.Module):
 class RemoteModule(_RemoteModule):
     """
         A RemoteModule instance can only be created after RPC initialization.
+
+        .. deprecated:: 2.16
+            ``torch.distributed.rpc`` is deprecated and will be removed in a future version.
+            See :ref:`distributed-rpc-framework` for alternatives.
 
         It creates a user-specified module on a specified remote node.
         It behaves like a regular ``nn.Module`` except that the ``forward`` method is
@@ -679,10 +675,6 @@ class RemoteModule(_RemoteModule):
         >>>
         >>> rpc.init_rpc("worker1", rank=1, world_size=2)
         >>> rpc.shutdown()
-
-        Furthermore, a more practical example that is combined with
-        `DistributedDataParallel <https://pytorch.org/docs/stable/nn.html#torch.nn.parallel.DistributedDataParallel>`__ (DDP)
-        can be found in this `tutorial <https://pytorch.org/tutorials/advanced/rpc_ddp_tutorial.html>`__.
     """
 
     def __init__(
@@ -706,11 +698,9 @@ def _remote_module_receiver(
     m.__dict__.update(serialized_remote_module._asdict())
 
     # Unpickling the attribute `module_rref` must invoke RRef's `_deserialize()` method.
-    # pyrefly: ignore [missing-attribute]
     m.module_rref = rpc.PyRRef._deserialize(m.module_rref)
 
     # Install generated methods when unpickled.
-    # pyrefly: ignore [missing-attribute]
     for method in m.generated_methods:
         method_name = method.__name__
         method = torch.jit.export(method)
@@ -748,7 +738,7 @@ def _recursive_script_module_receiver(
 ):
     """Deserializes a RecursiveScriptModule that does not contain a script RemoteModule."""
     f = io.BytesIO(recursive_script_module_serialized)
-    m = torch.jit.load(f)
+    m = torch.jit._serialization.load(f)
     return m
 
 
@@ -761,7 +751,7 @@ def _recursive_script_module_reducer(recursive_script_module):
         )
 
     f = io.BytesIO()
-    torch.jit.save(recursive_script_module, f)
+    torch.jit._serialization.save(recursive_script_module, f)
     return (_recursive_script_module_receiver, (f.getvalue(),))
 
 

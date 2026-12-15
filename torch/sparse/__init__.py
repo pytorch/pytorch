@@ -1,7 +1,7 @@
 # mypy: allow-untyped-defs
 # The Tensor classes are added to this module by python_tensor.cpp
 # A workaround to support both TorchScript and MyPy:
-from typing import Any, Optional, TYPE_CHECKING, Union
+from typing import Any, TYPE_CHECKING
 
 import torch
 from torch import Tensor
@@ -19,11 +19,11 @@ from .semi_structured import (
 if TYPE_CHECKING:
     from torch.types import _dtype as DType
 
-    DimOrDims = Optional[int | tuple[int, ...] | list[int]]
+    DimOrDims = int | tuple[int, ...] | list[int] | None
 else:
     # The JIT doesn't understand Union, nor torch.dtype here
     DType = int
-    DimOrDims = Optional[tuple[int]]
+    DimOrDims = tuple[int] | None
 
 
 __all__ = [
@@ -244,7 +244,8 @@ def sum(input: Tensor, dim: DimOrDims = None, dtype: DType | None = None) -> Ten
         >>> V = torch.randn(nnz, dims[2], dims[3])
         >>> size = torch.Size(dims)
         >>> # xdoctest: +IGNORE_WANT("non-deterministic")
-        >>> S = torch.sparse_coo_tensor(I, V, size)
+        >>> with torch.sparse.check_sparse_tensor_invariants():
+        ...     S = torch.sparse_coo_tensor(I, V, size)
         >>> S
         tensor(indices=tensor([[2, 0, 3],
                                [2, 4, 1]]),
@@ -453,7 +454,7 @@ Specifying a positive offset::
 class check_sparse_tensor_invariants:
     """A tool to control checking sparse tensor invariants.
 
-    The following options exists to manage sparsr tensor invariants
+    The following options exists to manage sparse tensor invariants
     checking in sparse tensor construction:
 
     1. Using a context manager:
@@ -575,6 +576,9 @@ def as_sparse_gradcheck(gradcheck):
 
     For example:
 
+    >>> warnings.filterwarnings(
+    ...     "ignore", message=".*Sparse CSR tensor support is in beta state"
+    ... )  # docs: hide
     >>> gradcheck = torch.sparse.as_sparse_gradcheck(torch.autograd.gradcheck)
     >>> x = (
     ...     torch.tensor([[0, 1], [2, 3]], dtype=torch.float64)
@@ -642,20 +646,27 @@ def as_sparse_gradcheck(gradcheck):
                     if obj.layout is torch.sparse_coo:
                         # pyrefly: ignore [no-matching-overload]
                         d.update(
-                            indices=obj._indices(), is_coalesced=obj.is_coalesced()
+                            # pyrefly: ignore [bad-argument-type]
+                            indices=obj._indices(),
+                            # pyrefly: ignore [bad-argument-type]
+                            is_coalesced=obj.is_coalesced(),
                         )
                         values = obj._values()
                     elif obj.layout in {torch.sparse_csr, torch.sparse_bsr}:
                         # pyrefly: ignore [no-matching-overload]
                         d.update(
+                            # pyrefly: ignore [bad-argument-type]
                             compressed_indices=obj.crow_indices(),
+                            # pyrefly: ignore [bad-argument-type]
                             plain_indices=obj.col_indices(),
                         )
                         values = obj.values()
                     else:
                         # pyrefly: ignore [no-matching-overload]
                         d.update(
+                            # pyrefly: ignore [bad-argument-type]
                             compressed_indices=obj.ccol_indices(),
+                            # pyrefly: ignore [bad-argument-type]
                             plain_indices=obj.row_indices(),
                         )
                         values = obj.values()
@@ -667,7 +678,7 @@ def as_sparse_gradcheck(gradcheck):
             return tuple(new_args)
 
         def restore_from_strided_representation(args):
-            """Restore non-strided differentiable tensosr from their strided representations."""
+            """Restore non-strided differentiable tensors from their strided representations."""
             new_args = []
             args = list(args)
             while args:

@@ -1,24 +1,61 @@
 # Owner(s): ["module: higher order operators"]
 import io
+import unittest
 from unittest.mock import patch
 
 import torch
-from torch._dynamo.testing import AotEagerAndRecordGraphs, InductorAndRecordGraphs
+import torch._dynamo.config
+from torch._dynamo.testing import (
+    AotEagerAndRecordGraphs,
+    CompileCounter,
+    CompileCounterWithBackend,
+    EagerAndRecordGraphs,
+    empty_line_normalizer,
+    InductorAndRecordGraphs,
+    normalize_gm,
+)
 from torch._functorch.aot_autograd import aot_export_module
 from torch._inductor.utils import run_and_get_code
 from torch.fx.experimental.proxy_tensor import make_fx
 from torch.testing._internal.common_utils import (
+    HardwareClassification,
     instantiate_parametrized_tests,
     parametrize,
     run_tests,
+    skipIfCrossRef,
     skipIfTorchDynamo,
     TEST_WITH_CROSSREF,
     TestCase,
 )
 
 
+if torch.distributed.is_available():
+    from torch.distributed.tensor import DTensor, Replicate, Shard
+    from torch.testing._internal.distributed._tensor.common_dtensor import (
+        DTensorTestBase,
+        with_comms,
+    )
+else:
+    DTensorTestBase = TestCase  # type: ignore[assignment, misc]
+    with_comms = lambda fn: fn  # type: ignore[assignment]  # noqa: E731
+
+from torch.testing._internal.common_device_type import instantiate_device_type_tests
+
+
 @instantiate_parametrized_tests
 class TestHopPrint(TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        torch._dynamo.config.canonicalize_output_graph_node_order = True
+
+    @classmethod
+    def tearDownClass(cls):
+        torch._dynamo.config.canonicalize_output_graph_node_order = False
+        super().tearDownClass()
+
     def test_base_print(self):
         def f(x):
             x = x + x
@@ -304,6 +341,150 @@ x = add_1, y = add_2);  getitem = None
         self.assertEqual(printed_output, "moo tensor([2])\nmoo tensor([1])")
         self.assertEqual(orig_out, opt_out)
 
+    def _run_and_capture(self, fn, *args):
+        with patch("sys.stdout", new_callable=io.StringIO) as mock_stdout:
+            fn(*args)
+            return mock_stdout.getvalue().strip()
+
+    @skipIfCrossRef
+    @parametrize("backend", ["eager", "aot_eager", "inductor"])
+    def test_symbolic_str_no_recompile(self, backend):
+        def f(x, fmt, s, t):
+            torch._higher_order_ops.print(fmt, s, k=t)
+            torch._higher_order_ops.print("[" + fmt + "]", s, k=t)
+            return x.sin()
+
+        cnt = CompileCounterWithBackend(backend)
+        opt_f = torch.compile(f, backend=cnt, fullgraph=True)
+        x = torch.randn(2)
+        for fmt, s, t in [("a {} {k}", "b", "c"), ("d {} {k}", "e", "f")]:
+            out = self._run_and_capture(opt_f, x, fmt, s, t)
+            self.assertEqual(out, f"{fmt.format(s, k=t)}\n[{fmt.format(s, k=t)}]")
+        self.assertEqual(cnt.frame_count, 1)
+
+    def test_symbolic_str_graph(self):
+        def f(x, s):
+            torch._higher_order_ops.print(s)
+            torch._higher_order_ops.print(s + "!", s)
+            return x.sin()
+
+        backend = EagerAndRecordGraphs()
+        torch.compile(f, backend=backend, fullgraph=True)(torch.randn(2), "moo")
+        self.assertExpectedInline(
+            empty_line_normalizer(
+                normalize_gm(backend.graphs[0].print_readable(print_output=False))
+            ),
+            """\
+class GraphModule(torch.nn.Module):
+    def forward(self, L_x_: "f32[2]", SYNTHETIC_LOCAL_tmp_0_ : torch._library.opaque_object.OpaqueStr, SYNTHETIC_LOCAL_tmp_2_ : torch._library.opaque_object.OpaqueStr):
+        l_x_ = L_x_
+        synthetic_local_tmp_0_ = SYNTHETIC_LOCAL_tmp_0_
+        synthetic_local_tmp_2_ = SYNTHETIC_LOCAL_tmp_2_
+        print_1 = torch.ops.higher_order.print(synthetic_local_tmp_0_);  print_1 = None
+        print_2 = torch.ops.higher_order.print(synthetic_local_tmp_2_, synthetic_local_tmp_0_);  synthetic_local_tmp_2_ = synthetic_local_tmp_0_ = print_2 = None
+        sin: "f32[2]" = l_x_.sin();  l_x_ = None
+        return (sin,)
+""",
+        )
+
+    @skipIfTorchDynamo("Inner compile disabled")
+    def test_symbolic_str_not_in_inductor_code(self):
+        def f(x, s):
+            torch._higher_order_ops.print(s + "!")
+            return x.sin()
+
+        _, (code,) = run_and_get_code(
+            torch.compile(f, fullgraph=True), torch.randn(2), "moo"
+        )
+        self.assertNotIn("moo", code)
+
+    @parametrize("backend", ["eager", "aot_eager", "inductor"])
+    def test_symbolic_str_recompiles(self, backend):
+        def type_guarded(x, s):
+            torch._higher_order_ops.print("{}", s)
+            return x.sin()
+
+        def value_guarded(x, s):
+            torch._higher_order_ops.print(s)
+            return x.sin() if s == "a" else x.cos()
+
+        x = torch.randn(2)
+        for fn, inputs, expected in [
+            (type_guarded, ["a", 1], ["a", "1"]),
+            (value_guarded, ["a", "b"], ["a", "b"]),
+        ]:
+            cnt = CompileCounterWithBackend(backend)
+            opt_fn = torch.compile(fn, backend=cnt, fullgraph=True)
+            for s, exp in zip(inputs, expected):
+                self.assertEqual(self._run_and_capture(opt_fn, x, s), exp)
+                self.assertEqual(opt_fn(x, s), fn(x, s))
+            self.assertEqual(cnt.frame_count, 2)
+
+    def test_symbolic_str_specialized_in_subgraph(self):
+        @torch.compiler.nested_compile_region
+        def region(x, s):
+            torch._higher_order_ops.print(s)
+            return x.sin()
+
+        def f(x, s):
+            return region(x, s)
+
+        cnt = CompileCounter()
+        opt_f = torch.compile(f, backend=cnt, fullgraph=True)
+        x = torch.randn(2)
+        for s in ["a", "b"]:
+            self.assertEqual(self._run_and_capture(opt_f, x, s), s)
+        self.assertEqual(cnt.frame_count, 2)
+
+    def test_symbolic_str_specialized_in_export(self):
+        class M(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.s = "moo"
+
+            def forward(self, x):
+                torch._higher_order_ops.print(self.s)
+                torch._higher_order_ops.print(self.s + "!")
+                return x.sin()
+
+        ep = torch.export.export(M(), (torch.randn(2),), strict=True)
+        self.assertIn("torch.ops.higher_order.print('moo')", ep.graph_module.code)
+        self.assertIn("torch.ops.higher_order.print('moo!')", ep.graph_module.code)
+
+    def test_symbolic_str_computed_guards(self):
+        def f(x, s, n):
+            torch._higher_order_ops.print(s + s)
+            torch._higher_order_ops.print("{:03d}", n + 1)
+            return x.sin()
+
+        cnt = CompileCounter()
+        opt_f = torch.compile(f, backend=cnt, fullgraph=True)
+        x = torch.randn(2)
+        for s in ["ab", "cd"]:
+            self.assertEqual(self._run_and_capture(opt_f, x, s, 5), f"{s + s}\n006")
+        self.assertEqual(cnt.frame_count, 1)
+        with self.assertRaisesRegex(Exception, "format_str must be a string"):
+            opt_f(x, 3, 5)
+
+    @parametrize("backend", ["eager", "aot_eager", "inductor"])
+    def test_symbolic_str_realized_symint_operand(self, backend):
+        # Once n is dynamic, x * k realizes k as a sourceless SymInt. The string
+        # is built before the graph runs, so it must recompute k from n.
+        def f(x, n):
+            k = n + 1
+            msg = "step " + str(k)
+            y = x * k
+            torch._higher_order_ops.print(msg)
+            return y
+
+        cnt = CompileCounterWithBackend(backend)
+        opt_f = torch.compile(f, backend=cnt, fullgraph=True)
+        x = torch.randn(2)
+        for n in [1, 2, 3]:
+            self.assertEqual(self._run_and_capture(opt_f, x, n), f"step {n + 1}")
+            self.assertEqual(opt_f(x, n), f(x, n))
+        self.assertEqual(cnt.frame_count, 2)
+
     @skipIfTorchDynamo("Skipped under Dynamo")
     def test_inductor_python_wrapper_uses_python_print(self):
         """Test that the Python wrapper uses python print instead of HOP for print fallback.
@@ -478,7 +659,7 @@ x = add_1, y = add_2);  getitem = None
         self.assertEqual(
             fusion_ops_no_print,
             fusion_ops_with_print,
-            f"Fusion patterns differ!\n"
+            lambda msg: f"{msg}\nFusion patterns differ!\n"
             f"Without print: {fusion_ops_no_print}\n"
             f"With print: {fusion_ops_with_print}",
         )
@@ -550,7 +731,7 @@ x = add_1, y = add_2);  getitem = None
         self.assertEqual(
             fusion_ops_no_print,
             fusion_ops_with_print,
-            f"Fusion patterns differ!\n"
+            lambda msg: f"{msg}\nFusion patterns differ!\n"
             f"Without print: {fusion_ops_no_print}\n"
             f"With print: {fusion_ops_with_print}",
         )
@@ -599,9 +780,9 @@ x = add_1, y = add_2);  getitem = None
 def forward(self, L_x_ : torch.Tensor):
     l_x_ = L_x_
     print_1 = torch.ops.higher_order.print('moo {x} {y}', x = 1, y = 2);  print_1 = None
-    res = l_x_ + l_x_;  l_x_ = None
-    print_2 = torch.ops.higher_order.print('values {} {}', 3, res);  print_2 = None
-    return (res,)""",
+    add = l_x_ + l_x_;  l_x_ = None
+    print_2 = torch.ops.higher_order.print('values {} {}', 3, add);  print_2 = None
+    return (add,)""",
             )
 
         # Check forward graph - should have with_effects wrapping print
@@ -616,7 +797,7 @@ def forward(self, primals_1, primals_2):
     with_effects_1 = torch.ops.higher_order.with_effects(getitem, torch.ops.higher_order.print, \
 'values {} {}', 3, add);  getitem = None
     getitem_2 = with_effects_1[0];  with_effects_1 = None
-    return (getitem_2, add)""",  # noqa: B950
+    return (getitem_2, add)""",
         )
 
         # Check backward graph - print HOP doesn't contribute to gradients
@@ -668,9 +849,216 @@ def forward(self, arg1_1):
     with_effects_1 = torch.ops.higher_order.with_effects(getitem, torch.ops.higher_order.print, 'values {} {}', 3, add);  getitem = None
     getitem_2 = with_effects_1[0];  with_effects_1 = None
     _sink_tokens_default = torch.ops.prims._sink_tokens.default([getitem_2]);  getitem_2 = _sink_tokens_default = None
-    return (add,)""",  # noqa: B950
+    return (add,)""",
         )
 
+
+@unittest.skipIf(
+    not torch.distributed.is_available(), "torch.distributed not available"
+)
+class TestHopPrintDTensor(DTensorTestBase):
+    hw_classification = HardwareClassification.ACCELERATOR
+
+    @property
+    def world_size(self) -> int:
+        return 4
+
+    @with_comms
+    def test_print_dtensor_basic(self, device):
+        """Sharded DTensor prints local shard on all ranks."""
+        device_mesh = self.build_device_mesh()
+        full_tensor = torch.arange(8, dtype=torch.float, device=self.device_type)
+        local_shard = full_tensor.chunk(self.world_size)[self.rank]
+        dtensor = DTensor.from_local(local_shard, device_mesh, [Shard(0)])
+
+        def f(x):
+            x = x + x
+            torch._higher_order_ops.print("tensor: {}", x)
+            return x
+
+        local_doubled = local_shard + local_shard
+        expected = f"[rank {self.rank}] tensor: {local_doubled}\n"
+
+        with patch("sys.stdout", new_callable=io.StringIO) as mock_stdout:
+            f(dtensor)
+            output = mock_stdout.getvalue()
+        self.assertEqual(output, expected)
+
+    @with_comms
+    def test_print_dtensor_replicate(self, device):
+        """Replicated DTensor prints full tensor on all ranks."""
+        device_mesh = self.build_device_mesh()
+        full_tensor = torch.tensor([1.0, 2.0, 3.0], device=self.device_type)
+        dtensor = DTensor.from_local(full_tensor, device_mesh, [Replicate()])
+
+        def f(x):
+            x = x * 2
+            torch._higher_order_ops.print("val: {}", x)
+            return x
+
+        expected = f"[rank {self.rank}] val: {full_tensor * 2}\n"
+
+        with patch("sys.stdout", new_callable=io.StringIO) as mock_stdout:
+            eager_result = f(dtensor)
+            eager_output = mock_stdout.getvalue()
+        self.assertEqual(eager_output, expected)
+
+        opt_f = torch.compile(f, backend="aot_eager", fullgraph=True)
+        with patch("sys.stdout", new_callable=io.StringIO) as mock_stdout:
+            compiled_result = opt_f(dtensor)
+            compiled_output = mock_stdout.getvalue()
+
+        self.assertEqual(compiled_result.to_local(), eager_result.to_local())
+        self.assertEqual(compiled_output, expected)
+
+    @with_comms
+    def test_print_dtensor_format_str(self, device):
+        """Test both positional and keyword sharded DTensor args in format strings."""
+        device_mesh = self.build_device_mesh()
+        full_tensor = torch.arange(4, dtype=torch.float, device=self.device_type)
+        local_shard = full_tensor.chunk(self.world_size)[self.rank]
+        dtensor = DTensor.from_local(local_shard, device_mesh, [Shard(0)])
+
+        def f_pos(x):
+            torch._higher_order_ops.print("pos: {}", x)
+
+        def f_kw(x):
+            torch._higher_order_ops.print("kw: {x}", x=x)
+
+        with patch("sys.stdout", new_callable=io.StringIO) as mock_stdout:
+            f_pos(dtensor)
+            pos_output = mock_stdout.getvalue()
+
+        with patch("sys.stdout", new_callable=io.StringIO) as mock_stdout:
+            f_kw(dtensor)
+            kw_output = mock_stdout.getvalue()
+
+        self.assertEqual(pos_output, f"[rank {self.rank}] pos: {local_shard}\n")
+        self.assertEqual(kw_output, f"[rank {self.rank}] kw: {local_shard}\n")
+
+    @with_comms
+    def test_print_dtensor_mixed_args(self, device):
+        """Mix sharded DTensor and scalar args in a single print call."""
+        device_mesh = self.build_device_mesh()
+        full_tensor = torch.arange(4, dtype=torch.float, device=self.device_type)
+        local_shard = full_tensor.chunk(self.world_size)[self.rank]
+        dtensor = DTensor.from_local(local_shard, device_mesh, [Shard(0)])
+
+        def f(x):
+            torch._higher_order_ops.print("dt: {} scalar: {}", x, 42)
+
+        with patch("sys.stdout", new_callable=io.StringIO) as mock_stdout:
+            f(dtensor)
+            output = mock_stdout.getvalue()
+
+        self.assertEqual(output, f"[rank {self.rank}] dt: {local_shard} scalar: 42\n")
+
+    @with_comms
+    def test_print_dtensor_multiple_prints(self, device):
+        """Multiple sharded DTensor prints with intermediate computations."""
+        device_mesh = self.build_device_mesh()
+        full_tensor = torch.arange(4, dtype=torch.float, device=self.device_type)
+        local_shard = full_tensor.chunk(self.world_size)[self.rank]
+        dtensor = DTensor.from_local(local_shard, device_mesh, [Shard(0)])
+
+        def f(x):
+            x1 = x + x
+            torch._higher_order_ops.print("after add: {}", x1)
+            x2 = x1 * x1
+            torch._higher_order_ops.print("after mul: {}", x2)
+            return x2
+
+        local_added = local_shard + local_shard
+        local_mulled = local_added * local_added
+        r = self.rank
+        expected = f"[rank {r}] after add: {local_added}\n[rank {r}] after mul: {local_mulled}\n"
+
+        with patch("sys.stdout", new_callable=io.StringIO) as mock_stdout:
+            f(dtensor)
+            output = mock_stdout.getvalue()
+        self.assertEqual(output, expected)
+
+    @with_comms
+    def test_print_dtensor_kwargs(self, device):
+        """Sharded DTensor print with kwargs."""
+        device_mesh = self.build_device_mesh()
+        full_tensor = torch.arange(4, dtype=torch.float, device=self.device_type)
+        local_shard = full_tensor.chunk(self.world_size)[self.rank]
+        dtensor = DTensor.from_local(local_shard, device_mesh, [Shard(0)])
+
+        def f(x):
+            x = x + 1
+            torch._higher_order_ops.print("result: {x} count: {n}", x=x, n=42)
+            return x
+
+        expected = f"[rank {self.rank}] result: {local_shard + 1} count: 42\n"
+
+        with patch("sys.stdout", new_callable=io.StringIO) as mock_stdout:
+            f(dtensor)
+            output = mock_stdout.getvalue()
+        self.assertEqual(output, expected)
+
+    @with_comms
+    @skipIfTorchDynamo("Skipped under Dynamo")
+    def test_print_dtensor_inductor_output_code(self, device):
+        """Verify inductor generated code contains print for replicated DTensor."""
+        device_mesh = self.build_device_mesh()
+        full_tensor = torch.arange(8, dtype=torch.float, device=self.device_type)
+        dtensor = DTensor.from_local(full_tensor, device_mesh, [Replicate()])
+
+        def f(x):
+            x = x + x
+            torch._higher_order_ops.print("val: {}", x)
+            return x
+
+        compiled_f = torch.compile(f, backend="inductor", fullgraph=True)
+        with patch("sys.stdout", new_callable=io.StringIO):
+            _, codes = run_and_get_code(compiled_f, dtensor)
+
+        merged_code = "\n".join(codes)
+        self.assertIn(
+            "print",
+            merged_code,
+            "Inductor output code should contain print call",
+        )
+        self.assertNotIn(
+            "torch.ops.higher_order.print",
+            merged_code,
+            "Inductor should use python print, not the HOP directly",
+        )
+
+    @with_comms
+    @skipIfTorchDynamo("Skipped under Dynamo")
+    def test_print_dtensor_compiled_sharded(self, device):
+        """Verify compiled sharded DTensor prints match eager output per rank."""
+        device_mesh = self.build_device_mesh()
+        full_tensor = torch.arange(8, dtype=torch.float, device=self.device_type)
+        local_shard = full_tensor.chunk(self.world_size)[self.rank]
+        dtensor = DTensor.from_local(local_shard, device_mesh, [Shard(0)])
+
+        def f(x):
+            x = x + x
+            torch._higher_order_ops.print("val: {}", x)
+            return x
+
+        local_doubled = local_shard + local_shard
+        expected = f"[rank {self.rank}] val: {local_doubled}\n"
+
+        with patch("sys.stdout", new_callable=io.StringIO) as mock_stdout:
+            eager_result = f(dtensor)
+            eager_output = mock_stdout.getvalue()
+        self.assertEqual(eager_output, expected)
+
+        opt_f = torch.compile(f, backend="aot_eager", fullgraph=True)
+        with patch("sys.stdout", new_callable=io.StringIO) as mock_stdout:
+            compiled_result = opt_f(dtensor)
+            compiled_output = mock_stdout.getvalue()
+
+        self.assertEqual(compiled_result.to_local(), eager_result.to_local())
+        self.assertEqual(compiled_output, expected)
+
+
+instantiate_device_type_tests(TestHopPrintDTensor, globals())
 
 if __name__ == "__main__":
     run_tests()

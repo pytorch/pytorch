@@ -7,7 +7,93 @@
 #include <fmha_bwd.hpp>
 #include <mask.hpp>
 
+#include <memory>
+#include <type_traits>
+#include <utility>
+#include <vector>
+
 namespace pytorch_flash {
+
+// SFINAE for newer composable_kernel `fmha_bwd.hpp` vs older CK (see mha_fwd_ck.hip).
+// `fmha_bwd_args` / `aiter::mha_bwd_args` may gain `sink_ptr` / `d_sink_ptr` after `dq_acc_ptr`.
+// Same pattern as `mha_fwd_ck.hip`: value-init, assign fields, then `set_fmha_bwd_sink_ptr_fields`.
+template <typename T, typename = void>
+struct has_fmha_bwd_args_sink_fields : std::false_type {};
+
+template <typename T>
+struct has_fmha_bwd_args_sink_fields<T, std::void_t<decltype(std::declval<T&>().sink_ptr)>>
+    : std::true_type {};
+
+template <typename Args>
+void set_fmha_bwd_sink_ptr_fields([[maybe_unused]] Args &args)
+{
+    if constexpr(has_fmha_bwd_args_sink_fields<Args>::value) {
+        args.sink_ptr   = nullptr;
+        args.d_sink_ptr = nullptr;
+    }
+}
+
+// SFINAE for an older composable_kernel `fmha_bwd.hpp` snapshot (see mha_fwd_ck.hip).
+// In older CK, `aiter::mha_bwd_args` carried a `ck_mask_type` field in its `fmha_bwd_traits`
+// block (alongside the aiter-level `mask_type`); newer CK renamed/collapsed it into `mask_type`.
+template <typename T, typename = void>
+struct has_fmha_bwd_args_ck_mask_type : std::false_type {};
+
+template <typename T>
+struct has_fmha_bwd_args_ck_mask_type<T, std::void_t<decltype(std::declval<T&>().ck_mask_type)>>
+    : std::true_type {};
+
+template <typename Args>
+void set_fmha_bwd_ck_mask_type([[maybe_unused]] Args &args, [[maybe_unused]] int ck_mask_type)
+{
+    if constexpr(has_fmha_bwd_args_ck_mask_type<Args>::value) {
+        args.ck_mask_type = ck_mask_type;
+    }
+}
+
+// SFINAE for the dq accumulation interface. Older `aiter::mha_bwd_args` consumes an
+// explicit dq_acc buffer (pointer + strides); newer AITER removed these fields and
+// instead lets the kernel manage scratch internally via a `workspace_alloc` callback.
+// Exactly one regime is present in a given submodule snapshot, so gate both.
+template <typename T, typename = void>
+struct has_fmha_bwd_args_dq_acc : std::false_type {};
+
+template <typename T>
+struct has_fmha_bwd_args_dq_acc<T, std::void_t<decltype(std::declval<T&>().dq_acc_ptr)>>
+    : std::true_type {};
+
+template <typename Args>
+void set_fmha_bwd_dq_acc_fields([[maybe_unused]] Args &args,
+                                [[maybe_unused]] void *dq_acc_ptr,
+                                [[maybe_unused]] int64_t stride_dq_acc,
+                                [[maybe_unused]] int64_t nhead_stride_dq_acc,
+                                [[maybe_unused]] int64_t batch_stride_dq_acc,
+                                [[maybe_unused]] int64_t split_stride_dq_acc)
+{
+    if constexpr(has_fmha_bwd_args_dq_acc<Args>::value) {
+        args.dq_acc_ptr          = dq_acc_ptr;
+        args.stride_dq_acc       = stride_dq_acc;
+        args.nhead_stride_dq_acc = nhead_stride_dq_acc;
+        args.batch_stride_dq_acc = batch_stride_dq_acc;
+        args.split_stride_dq_acc = split_stride_dq_acc;
+    }
+}
+
+template <typename T, typename = void>
+struct has_fmha_bwd_args_workspace_alloc : std::false_type {};
+
+template <typename T>
+struct has_fmha_bwd_args_workspace_alloc<T, std::void_t<decltype(std::declval<T&>().workspace_alloc)>>
+    : std::true_type {};
+
+template <typename Args, typename Fn>
+void set_fmha_bwd_workspace_alloc([[maybe_unused]] Args &args, [[maybe_unused]] Fn &&workspace_alloc)
+{
+    if constexpr(has_fmha_bwd_args_workspace_alloc<Args>::value) {
+        args.workspace_alloc = std::forward<Fn>(workspace_alloc);
+    }
+}
+
 
 aiter::mha_bwd_args get_ck_fmha_bwd_args(const mask_info &mask,
                                          std::string dtype,
@@ -86,12 +172,6 @@ aiter::mha_bwd_args get_ck_fmha_bwd_args(const mask_info &mask,
     ck_tile::index_t stride_dv = dv.stride(1);
     ck_tile::index_t nhead_stride_dv = dv.stride(2);
 
-    // dq_acc: (split, batch_size, nheads, seqlen_q, hdim)
-    ck_tile::index_t split_stride_dq_acc = dq_acc.stride(0);
-    ck_tile::long_index_t batch_stride_dq_acc = dq_acc.stride(1);
-    ck_tile::index_t stride_dq_acc = dq_acc.stride(3);
-    ck_tile::long_index_t nhead_stride_dq_acc = dq_acc.stride(2);
-
     // bias: (batch_size, nheads, seqlen_q, seqlen_k)
     void *attn_bias_ptr = nullptr;
     ck_tile::index_t nhead_stride_bias = 0;
@@ -124,100 +204,110 @@ aiter::mha_bwd_args get_ck_fmha_bwd_args(const mask_info &mask,
 
     float p_undrop = 1.0 - p_dropout;
 
-    return aiter::mha_bwd_args{
-        // aiter args
-        static_cast<int>(mask.type),
-        true,   // use_asm_v3
-        true,   // v3_atomic_fp32
-        1,      // v3_bf16_cvt
-        false,  // v3_api_check
+    aiter::mha_bwd_args args{};
+    // ASM v3 only supports head dim <= 192. On gfx950 its hd128 kernel (used for head
+    // dims 65..128) returns wrong dq/dk/dv at seqlen_q == 1; use CK tile for any seqlen_q == 1.
+    args.use_asm_v3     = hdim <= 192 && seqlen_q > 1;
+    args.v3_atomic_fp32 = true;
+    args.v3_bf16_cvt    = 1;
+    args.v3_api_check   = false;
 
-        // From ck fmha_bwd_traits
-        hdim,   // hdim_q
-        hdim,   // hdim_v
-        dtype,  // data_type
-        false,  // is_group_mode
-        static_cast<int>(mask.type),  // ck_mask_type
-        enable_bias ? static_cast<int>(bias_enum::elementwise_bias) : static_cast<int>(bias_enum::no_bias),
-        bias_requires_grad,  // has_dbias
-        has_dropout,
-        false,  // is_store_randval
-        deterministic,  // is_deterministic
+    args.hdim_q            = hdim;
+    args.hdim_v            = hdim;
+    args.data_type         = dtype;
+    args.is_group_mode     = false;
+    args.mask_type         = static_cast<int>(mask.type);
+    set_fmha_bwd_ck_mask_type(args, static_cast<int>(mask.type));
+    args.bias_type =
+        enable_bias ? static_cast<int>(bias_enum::elementwise_bias)
+                    : static_cast<int>(bias_enum::no_bias);
+    args.has_dbias           = bias_requires_grad;
+    args.has_dropout         = has_dropout;
+    args.is_store_randval    = false;
+    args.is_deterministic    = deterministic;
 
-        // From ck fmha_bwd_args
-        q.data_ptr(),
-        k.data_ptr(),
-        v.data_ptr(),
-        attn_bias_ptr,
-        out.data_ptr(),  // o_ptr
-        softmax_lse.data_ptr(),  // lse_ptr
-        dout.data_ptr(),  // do_ptr
-        d.data_ptr(),
-        nullptr,  // rand_val_ptr
-        dq.data_ptr(),
-        dk.data_ptr(),
-        dv.data_ptr(),
-        dbias_ptr,
-        dq_acc.data_ptr(),  // dq_acc_ptr
-        nullptr,  // seqstart_q_ptr
-        nullptr,  // seqstart_k_ptr
-        nullptr,  // seqlen_q_ptr
-        nullptr,  // seqlen_k_ptr
-        nullptr,  // cu_seqlen_q_ptr
-        nullptr,  // cu_seqlen_k_ptr
-        seqlen_q,
-        seqlen_k,
-        b,  // batch
-        seqlen_q,  // max_seqlen_q
-        seqlen_k,  // max_seqlen_k
-        h,  // nhead_q
-        h_k,  // nhead_k
-        softmax_scale,  // scale
-        stride_q,
-        stride_k,
-        stride_v,
-        stride_attn_bias,  // stride_bias
-        stride_o,
-        0,  // stride_randval
-        stride_do,
-        stride_dq_acc,
-        stride_dq,
-        stride_dk,
-        stride_dv,
-        stride_dbias,
-        nhead_stride_q,
-        nhead_stride_k,
-        nhead_stride_v,
-        nhead_stride_bias,
-        nhead_stride_o,
-        0,  // nhead_stride_randval
-        nhead_stride_do,
-        nhead_stride_lse,
-        nhead_stride_dq_acc,
-        nhead_stride_dq,
-        nhead_stride_dk,
-        nhead_stride_dv,
-        nhead_stride_dbias,
-        batch_stride_q,
-        batch_stride_k,
-        batch_stride_v,
-        batch_stride_bias,
-        batch_stride_o,
-        0,  // batch_stride_randval
-        batch_stride_do,
-        batch_stride_lse,
-        batch_stride_dq_acc,
-        batch_stride_dq,
-        batch_stride_dk,
-        batch_stride_dv,
-        batch_stride_dbias,
-        split_stride_dq_acc,
-        mask.left,  // window_size_left
-        mask.right,  // window_size_right
-        p_dropout,  // p_drop
-        p_undrop,
-        drop_seed_offset
-    };
+    args.q_ptr        = q.data_ptr();
+    args.k_ptr        = k.data_ptr();
+    args.v_ptr        = v.data_ptr();
+    args.bias_ptr     = attn_bias_ptr;
+    args.o_ptr        = out.data_ptr();
+    args.lse_ptr      = softmax_lse.data_ptr();
+    args.do_ptr       = dout.data_ptr();
+    args.d_ptr        = d.data_ptr();
+    args.rand_val_ptr = nullptr;
+    args.dq_ptr       = dq.data_ptr();
+    args.dk_ptr       = dk.data_ptr();
+    args.dv_ptr       = dv.data_ptr();
+    args.dbias_ptr    = dbias_ptr;
+    set_fmha_bwd_sink_ptr_fields(args);
+    args.seqstart_q_ptr   = nullptr;
+    args.seqstart_k_ptr   = nullptr;
+    args.seqlen_q_ptr     = nullptr;
+    args.seqlen_k_ptr     = nullptr;
+    args.cu_seqlen_q_ptr  = nullptr;
+    args.cu_seqlen_k_ptr  = nullptr;
+    args.seqlen_q         = seqlen_q;
+    args.seqlen_k         = seqlen_k;
+    args.batch            = b;
+    args.max_seqlen_q     = seqlen_q;
+    args.max_seqlen_k     = seqlen_k;
+    args.nhead_q          = h;
+    args.nhead_k          = h_k;
+    args.scale            = softmax_scale;
+    args.stride_q         = stride_q;
+    args.stride_k         = stride_k;
+    args.stride_v         = stride_v;
+    args.stride_bias      = stride_attn_bias;
+    args.stride_o         = stride_o;
+    args.stride_randval   = 0;
+    args.stride_do        = stride_do;
+    args.stride_dq        = stride_dq;
+    args.stride_dk        = stride_dk;
+    args.stride_dv        = stride_dv;
+    args.stride_dbias     = stride_dbias;
+    args.nhead_stride_q       = nhead_stride_q;
+    args.nhead_stride_k       = nhead_stride_k;
+    args.nhead_stride_v       = nhead_stride_v;
+    args.nhead_stride_bias    = nhead_stride_bias;
+    args.nhead_stride_o       = nhead_stride_o;
+    args.nhead_stride_randval = 0;
+    args.nhead_stride_do      = nhead_stride_do;
+    args.nhead_stride_lsed    = nhead_stride_lse;
+    args.nhead_stride_dq      = nhead_stride_dq;
+    args.nhead_stride_dk      = nhead_stride_dk;
+    args.nhead_stride_dv      = nhead_stride_dv;
+    args.nhead_stride_dbias   = nhead_stride_dbias;
+    args.batch_stride_q         = batch_stride_q;
+    args.batch_stride_k         = batch_stride_k;
+    args.batch_stride_v         = batch_stride_v;
+    args.batch_stride_bias      = batch_stride_bias;
+    args.batch_stride_o         = batch_stride_o;
+    args.batch_stride_randval   = 0;
+    args.batch_stride_do        = batch_stride_do;
+    args.batch_stride_lsed      = batch_stride_lse;
+    args.batch_stride_dq        = batch_stride_dq;
+    args.batch_stride_dk        = batch_stride_dk;
+    args.batch_stride_dv        = batch_stride_dv;
+    args.batch_stride_dbias     = batch_stride_dbias;
+    args.window_size_left       = mask.left;
+    args.window_size_right      = mask.right;
+    args.p_drop                 = p_dropout;
+    args.p_undrop               = p_undrop;
+    args.drop_seed_offset       = drop_seed_offset;
+
+    // Older AITER consumes an explicit dq accumulation buffer; gate so this compiles
+    // against newer AITER where the kernel manages dq scratch via workspace_alloc.
+    if constexpr(has_fmha_bwd_args_dq_acc<aiter::mha_bwd_args>::value) {
+        // dq_acc: (split, batch_size, nheads, seqlen_q, hdim)
+        set_fmha_bwd_dq_acc_fields(
+            args,
+            dq_acc.data_ptr(),
+            dq_acc.stride(3),   // stride_dq_acc
+            dq_acc.stride(2),   // nhead_stride_dq_acc
+            dq_acc.stride(1),   // batch_stride_dq_acc
+            dq_acc.stride(0));  // split_stride_dq_acc
+    }
+    return args;
 }
 
 std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor>
@@ -240,7 +330,8 @@ mha_bwd_ck(const at::Tensor &dout,                   // batch_size x seqlen_q x 
            int window_size_right,
            const bool deterministic,
            const at::Tensor philox_seed,
-           const at::Tensor philox_offset)
+           const at::Tensor philox_offset,
+           const bool causal_top_left)
 {
 #ifdef FLASHATTENTION_DISABLE_BACKWARD
     TORCH_CHECK(false, "This flash attention build does not support backward.");
@@ -248,6 +339,11 @@ mha_bwd_ck(const at::Tensor &dout,                   // batch_size x seqlen_q x 
     if (is_causal) { window_size_right = 0; }
 
     bool is_dropout = p_dropout > 0.0;
+    // CK loads the seed/offset through these tensors' pointers on the device.
+    TORCH_CHECK(!is_dropout || (philox_seed.is_cuda() && philox_offset.is_cuda()),
+                "CK flash attention backward with dropout needs philox_seed and philox_offset on the "
+                "GPU (the tensors the forward returned), got ", philox_seed.device(), " and ",
+                philox_offset.device());
     auto stream = at::cuda::getCurrentCUDAStream().stream();
 
     auto q_dtype = q.dtype();
@@ -268,7 +364,11 @@ mha_bwd_ck(const at::Tensor &dout,                   // batch_size x seqlen_q x 
     TORCH_CHECK(k.stride(-1) == 1, "Input tensor must have contiguous last dimension");
     TORCH_CHECK(v.stride(-1) == 1, "Input tensor must have contiguous last dimension");
     TORCH_CHECK(out.stride(-1) == 1, "out tensor must have contiguous last dimension");
-    TORCH_CHECK(dout.stride(-1) == 1, "dout tensor must have contiguous last dimension");
+    // A 0-element grad has no meaningful last-dim stride, and an empty batch reaches here
+    // with one: `out.sum().backward()` expands a scalar, giving stride 0. CUDA accepts it
+    // because its early return sits above this check (flash_api.cpp mha_bwd).
+    TORCH_CHECK(dout.numel() == 0 || dout.stride(-1) == 1,
+                "dout tensor must have contiguous last dimension");
 
     TORCH_CHECK((bias_requires_grad && grad_bias.has_value()) || (!bias_requires_grad),
             "If bias_requires_grad is set, grad_bias must have a value");
@@ -282,7 +382,6 @@ mha_bwd_ck(const at::Tensor &dout,                   // batch_size x seqlen_q x 
     const int head_size_8x = sizes[3];
     const int seqlen_k = k.size(1);
     const int num_heads_k = k.size(2);
-    TORCH_CHECK(batch_size > 0, "batch size must be positive");
     TORCH_CHECK(head_size_8x % 8 == 0, "head_size_8x should be a multiple of 8");
     TORCH_CHECK(head_size_8x <= 256, "CK FlashAttention backward only supports head dimension at most 256");
     TORCH_CHECK(num_heads % num_heads_k == 0, "Number of heads in key/value must divide number of heads in query");
@@ -295,7 +394,7 @@ mha_bwd_ck(const at::Tensor &dout,                   // batch_size x seqlen_q x 
 
     mask_info mask;
     if (is_causal) {
-        std::string mask_identify = "b:" + std::to_string(window_size_left) + "," + "0";
+        std::string mask_identify = (causal_top_left ? "t:" : "b:") + std::to_string(window_size_left) + "," + "0";
         mask = mask_info::decode(mask_identify, seqlen_q, seqlen_k); // casual
     }
     else if (window_size_left == -1 && window_size_right == -1) {
@@ -351,19 +450,22 @@ mha_bwd_ck(const at::Tensor &dout,                   // batch_size x seqlen_q x 
         dout_padded = dout;
     }
 
-    // Cast to char to avoid compiler warning about narrowing
-    at::cuda::CUDAGuard device_guard{(char)q.get_device()};
+    at::cuda::CUDAGuard device_guard{q.get_device()};
 
     auto opts = q.options();
     auto softmax_d = at::empty({batch_size, num_heads, seqlen_q}, opts.dtype(at::kFloat));
     at::Tensor dq_accum;
 
-    if (!deterministic) {
-        dq_accum = at::zeros({1, batch_size, num_heads, seqlen_q, head_size_8x}, opts.dtype(at::kFloat));
-    } else {
-        const ck_tile::index_t kN0 = head_size_8x <= 128 ? 128 : 64;
-        const ck_tile::index_t nsplits = ck_tile::integer_divide_ceil(seqlen_k, kN0);
-        dq_accum = at::zeros({nsplits, batch_size, num_heads, seqlen_q, head_size_8x}, opts.dtype(at::kFloat));
+    // Newer AITER manages dq scratch internally (via workspace_alloc); only allocate the
+    // explicit dq accumulation buffer when the struct still exposes the dq_acc fields.
+    if constexpr(has_fmha_bwd_args_dq_acc<aiter::mha_bwd_args>::value) {
+        if (!deterministic) {
+            dq_accum = at::zeros({1, batch_size, num_heads, seqlen_q, head_size_8x}, opts.dtype(at::kFloat));
+        } else {
+            const ck_tile::index_t kN0 = head_size_8x <= 128 ? 128 : 64;
+            const ck_tile::index_t nsplits = ck_tile::integer_divide_ceil(seqlen_k, kN0);
+            dq_accum = at::zeros({nsplits, batch_size, num_heads, seqlen_q, head_size_8x}, opts.dtype(at::kFloat));
+        }
     }
 
     at::Tensor dk_expanded, dv_expanded;
@@ -375,13 +477,20 @@ mha_bwd_ck(const at::Tensor &dout,                   // batch_size x seqlen_q x 
         dv_expanded = dv;
     }
 
-    uint64_t drop_seed = 1, drop_offset = 0;
-    drop_seed = *philox_seed.data_ptr<int64_t>();
-    drop_offset = *philox_offset.data_ptr<int64_t>();
-    auto drop_seed_offset = std::make_pair(&drop_seed, &drop_offset);
+    auto gen = at::get_generator_or_default<at::CUDAGeneratorImpl>(
+            std::nullopt, at::cuda::detail::getDefaultCUDAGenerator());
 
+    uint64_t* drop_seed, drop_offset;
+    int64_t counter_offset = batch_size * num_heads * ck_tile::get_warp_size();
+    std::pair<uint64_t*, uint64_t*> drop_seed_offset = {nullptr,nullptr};
+    if(is_dropout) {
+        drop_seed_offset.first = reinterpret_cast<uint64_t*>(philox_seed.data_ptr<int64_t>());
+        drop_seed_offset.second = reinterpret_cast<uint64_t*>(philox_offset.data_ptr<int64_t>());
+    }
 
-    if (seqlen_q > 0) {
+    // An empty batch or query sequence has no work: the grads allocated above are
+    // already the correct empty result, so skip the launch rather than reject it.
+    if (batch_size > 0 && seqlen_q > 0) {
         ck_tile::stream_config stream_config{stream};
         dq.zero_(); // ck use atomic operation on dq
 
@@ -416,11 +525,31 @@ mha_bwd_ck(const at::Tensor &dout,                   // batch_size x seqlen_q x 
                 p_dropout,
                 drop_seed_offset);
 
+        // Device scratch allocator for newer AITER (kernel-managed dq workspace). Every
+        // pointer it hands out is used by kernels queued before aiter::mha_bwd returns,
+        // so each allocation is kept until this scope ends: reusing one tensor would
+        // free an earlier buffer that a later allocation could then alias. Freeing at
+        // scope end is safe, the caching allocator is stream-ordered. No-op against
+        // older AITER (field absent).
+        std::vector<at::Tensor> workspaces;
+        auto workspace_alloc = [&workspaces, opts](size_t bytes, bool zero_init) -> void* {
+            workspaces.push_back(zero_init
+                            ? at::zeros({static_cast<int64_t>(bytes)}, opts.dtype(at::kByte))
+                            : at::empty({static_cast<int64_t>(bytes)}, opts.dtype(at::kByte)));
+            return workspaces.back().data_ptr();
+        };
+        // No pinned-host allocator: aiter requires one only in group mode, and
+        // fmha_bwd_launcher::prepare_workspace_async ignores it (the workspace metadata
+        // is built on the device).
+        set_fmha_bwd_workspace_alloc(args, workspace_alloc);
+
         float t = aiter::mha_bwd(args, stream_config);
 
         TORCH_CHECK(t >= 0, "invalid argument for fmha_bwd");
     } else {
-        // If seqlen_q == 0, then we have an empty tensor. We need to set the output to 0.
+        // No kernel ran, so nothing wrote the grads. All three are empty when
+        // batch_size == 0; when only seqlen_q is 0 they are not, and the grad of an
+        // output that consumed no queries is zero.
         dk_expanded.zero_();
         dv_expanded.zero_();
         softmax_d.zero_();
@@ -437,11 +566,12 @@ mha_bwd_ck(const at::Tensor &dout,                   // batch_size x seqlen_q x 
         dv = dv.index({"...", at::indexing::Slice(at::indexing::None, head_size_og)});
     }
 
+    // Undefined unless a bias gradient was requested: the kernel writes none otherwise
+    // (has_dbias is false), and a dense [b, h, s_q, s_k] placeholder could exceed device
+    // memory at long sequence lengths.
     at::Tensor dbias;
     if(bias_requires_grad) {
         dbias = grad_bias.value();
-    } else {
-        dbias = at::empty({batch_size, num_heads, seqlen_q, seqlen_k}, q.options());
     }
 
 

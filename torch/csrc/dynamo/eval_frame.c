@@ -1,7 +1,5 @@
 #define PY_SSIZE_T_CLEAN
-#include <opcode.h>
 #include <signal.h>
-#include <torch/csrc/dynamo/cache_entry.h>
 #include <torch/csrc/dynamo/cpp_shim.h>
 #include <torch/csrc/dynamo/cpython_defs.h>
 #include <torch/csrc/dynamo/cpython_includes.h>
@@ -12,9 +10,9 @@
 
 #if IS_PYTHON_3_14_PLUS && defined(_WIN32)
 #define Py_BUILD_CORE
-#include <internal/pycore_stackref.h>
 #include <internal/pycore_code.h>
 #include <internal/pycore_interpframe.h>
+#include <internal/pycore_stackref.h>
 #undef Py_BUILD_CORE
 #endif
 
@@ -25,11 +23,96 @@ typedef struct {
   int active_dynamo_threads;
 } ModuleState;
 
-// static int active_dynamo_threads = 0;
-
 static Py_tss_t eval_frame_callback_key = Py_tss_NEEDS_INIT;
 
-static PyObject* eval_frame_callback_get(void) {
+// The flags below all describe "the Dynamo region this thread is currently
+// inside".  Stored as per-thread tagged pointers.
+static Py_tss_t isolate_recompiles_key = Py_tss_NEEDS_INIT; // int64_t
+static Py_tss_t skip_guard_eval_key = Py_tss_NEEDS_INIT; // bool
+static Py_tss_t fullgraph_count_key = Py_tss_NEEDS_INIT; // int64_t
+static Py_tss_t fullgraph_error_key = Py_tss_NEEDS_INIT; // bool
+
+// TSS slots hold a void*.  NULL means "never set on this thread" and that's the
+// default.  Scalars are stored biased by +2 so that no real value collides with
+// NULL.  Tagged scalars need no heap allocation, so reads and writes are
+// GIL-free and there is nothing to free at thread exit.
+
+static void* tag_int64(int64_t v) {
+  return (void*)(intptr_t)(v + 2);
+}
+
+static int64_t untag_int64(void* p) {
+  return (int64_t)(intptr_t)p - 2;
+}
+
+static void* tag_bool(bool b) {
+  return tag_int64((int64_t)b);
+}
+
+static bool untag_bool(void* p) {
+  return (bool)untag_int64(p);
+}
+
+static int64_t get_isolate_recompiles_id_raw(Py_tss_t* key) {
+  void* p = PyThread_tss_get(key);
+  return p == NULL ? -1 : untag_int64(p);
+}
+
+static void set_isolate_recompiles_id_raw(Py_tss_t* key, int64_t id) {
+  PyThread_tss_set(key, tag_int64(id));
+}
+
+static bool get_skip_guard_eval_raw(Py_tss_t* key) {
+  void* p = PyThread_tss_get(key);
+  return p == NULL ? false : untag_bool(p);
+}
+
+static void set_skip_guard_eval_raw(Py_tss_t* key, bool v) {
+  PyThread_tss_set(key, tag_bool(v));
+}
+
+// -1 means inactive, >= 0 means active with that many compiled frames.
+static int get_fullgraph_count_raw(Py_tss_t* key) {
+  void* p = PyThread_tss_get(key);
+  return p == NULL ? -1 : (int)untag_int64(p);
+}
+
+static void set_fullgraph_count_raw(Py_tss_t* key, int v) {
+  PyThread_tss_set(key, tag_int64((int64_t)v));
+}
+
+// When true and fullgraph_compiled_frame_count > 0, sub-frames under fullgraph
+// compilation will error (via get_fail_callback) instead of being silently
+// skipped.
+static bool get_fullgraph_error_raw(Py_tss_t* key) {
+  void* p = PyThread_tss_get(key);
+  return p == NULL ? false : untag_bool(p);
+}
+
+static void set_fullgraph_error_raw(Py_tss_t* key, bool v) {
+  PyThread_tss_set(key, tag_bool(v));
+}
+
+bool get_skip_guard_eval_unsafe(void) {
+  return get_skip_guard_eval_raw(&skip_guard_eval_key);
+}
+
+int get_fullgraph_compiled_frame_count(void) {
+  return get_fullgraph_count_raw(&fullgraph_count_key);
+}
+
+void bump_fullgraph_compiled_frame_count(void) {
+  void* p = PyThread_tss_get(&fullgraph_count_key);
+  if (p != NULL) {
+    PyThread_tss_set(&fullgraph_count_key, tag_int64(untag_int64(p) + 1));
+  }
+}
+
+bool get_fullgraph_error_on_nested_compile(void) {
+  return get_fullgraph_error_raw(&fullgraph_error_key);
+}
+
+PyObject* eval_frame_callback_get(void) {
   void* result = PyThread_tss_get(&eval_frame_callback_key);
   if (unlikely(result == NULL)) {
     return (PyObject*)Py_None;
@@ -42,8 +125,38 @@ void eval_frame_callback_set(PyObject* obj) {
   PyThread_tss_set(&eval_frame_callback_key, obj);
 }
 
-// 3.15 Not supported at all. See cpython_defs.c for hints
-#if !(IS_PYTHON_3_15_PLUS)
+int64_t get_current_isolate_recompiles_id(void) {
+  return get_isolate_recompiles_id_raw(&isolate_recompiles_key);
+}
+
+static void set_current_isolate_recompiles_id(int64_t id) {
+  set_isolate_recompiles_id_raw(&isolate_recompiles_key, id);
+}
+
+static PyObject* get_eval_frame_isolate_recompiles_id_py(
+    PyObject* dummy,
+    PyObject* args) {
+  return PyLong_FromLongLong(get_current_isolate_recompiles_id());
+}
+
+static PyObject* set_eval_frame_isolate_recompiles_id_py(
+    PyObject* dummy,
+    PyObject* arg) {
+  if (!PyLong_Check(arg)) {
+    PyErr_SetString(PyExc_TypeError, "expected an int");
+    return NULL;
+  }
+  int64_t new_id = PyLong_AsLongLong(arg);
+  if (new_id == -1 && PyErr_Occurred()) {
+    return NULL;
+  }
+  int64_t old_id = get_current_isolate_recompiles_id();
+  set_current_isolate_recompiles_id(new_id);
+  return PyLong_FromLongLong(old_id);
+}
+
+// 3.16 Not supported at all. See cpython_defs.c for hints
+#if !(IS_PYTHON_3_16_PLUS)
 
 #define DECLARE_PYOBJ_ATTR(name)                        \
   static PyObject* THPPyInterpreterFrame_##name(        \
@@ -68,6 +181,9 @@ static PyObject* THPPyInterpreterFrame_f_locals(
 static PyObject* THPPyInterpreterFrame_f_executable(
     THPPyInterpreterFrame* self,
     PyObject* _noargs) {
+  if (PyStackRef_IsNull(self->frame->f_executable)) {
+    Py_RETURN_NONE;
+  }
   return PyStackRef_AsPyObjectNew(self->frame->f_executable);
 }
 #elif IS_PYTHON_3_13_PLUS
@@ -83,17 +199,12 @@ DECLARE_PYOBJ_ATTR(f_code)
 static PyObject* THPPyInterpreterFrame_f_lasti(
     THPPyInterpreterFrame* self,
     PyObject* _noargs) {
-#if IS_PYTHON_3_11_PLUS
   return PyLong_FromLong(_PyInterpreterFrame_LASTI(self->frame));
-#else
-  return PyLong_FromLong(self->frame->f_lasti);
-#endif // IS_PYTHON_3_11_PLUS
 }
 
 static PyObject* THPPyInterpreterFrame_f_lineno(
     THPPyInterpreterFrame* self,
     PyObject* _noargs) {
-#if IS_PYTHON_3_11_PLUS
   if (!self->frame->frame_obj) {
     return PyLong_FromLong(F_CODE(self->frame)->co_firstlineno);
   }
@@ -102,47 +213,22 @@ static PyObject* THPPyInterpreterFrame_f_lineno(
     Py_RETURN_NONE;
   }
   return PyLong_FromLong(lineno);
-#else
-  return PyLong_FromLong(self->frame->f_lineno);
-#endif // IS_PYTHON_3_11_PLUS
 }
 
 static PyObject* THPPyInterpreterFrame_f_back(
     THPPyInterpreterFrame* self,
     PyObject* _noargs) {
-#if IS_PYTHON_3_11_PLUS
   if (!self->frame->frame_obj) {
     Py_RETURN_NONE;
   }
   return (PyObject*)PyFrame_GetBack(self->frame->frame_obj);
-#else
-  return Py_XNewRef(self->frame->f_back);
-#endif // IS_PYTHON_3_11_PLUS
 }
 
 static PyObject* THPPyInterpreterFrame_closure(
     THPPyInterpreterFrame* self,
     PyObject* _noargs) {
-#if IS_PYTHON_3_11_PLUS
   PyObject* closure = FUNC(self->frame)->func_closure;
   return closure == NULL ? PyTuple_New(0) : Py_XNewRef(closure);
-#else
-  PyCodeObject* code = self->frame->f_code;
-  // Why this check? See
-  // https://github.com/python/cpython/blob/5f24da9d75bb0150781b17ee4706e93e6bb364ea/Objects/frameobject.c#L1058-L1065
-  if (code->co_flags & CO_OPTIMIZED) {
-    int size = PyTuple_GET_SIZE(code->co_freevars);
-    PyObject* freevars = PyTuple_New(size);
-    int ncells = PyTuple_GET_SIZE(code->co_cellvars);
-    PyObject** freevarArr =
-        self->frame->f_localsplus + code->co_nlocals + ncells;
-    for (int i = 0; i < size; i++) {
-      PyTuple_SET_ITEM(freevars, i, Py_XNewRef(freevarArr[i]));
-    }
-    return freevars;
-  }
-  return PyTuple_New(0);
-#endif // IS_PYTHON_3_11_PLUS
 }
 
 // NOLINTNEXTLINE(cppcoreguidelines-avoid-c-arrays,cppcoreguidelines-avoid-non-const-global-variables,modernize-avoid-c-arrays)
@@ -237,7 +323,11 @@ const char* get_frame_name(THP_EVAL_API_FRAME_OBJECT* frame) {
 
 #if IS_PYTHON_3_14_PLUS
 static void dup_obj(_PyStackRef* dst, _PyStackRef src) {
-  *dst = PyStackRef_DUP(src);
+  if (PyStackRef_IsNull(src)) {
+    *dst = PyStackRef_NULL;
+  } else {
+    *dst = PyStackRef_DUP(src);
+  }
 }
 #else
 static void dup_obj(PyObject** dst, PyObject* src) {
@@ -254,8 +344,6 @@ static PyObject* dynamo_eval_custom_code_impl(
   DEBUG_NULL_CHECK(tstate);
   DEBUG_NULL_CHECK(frame);
   DEBUG_NULL_CHECK(code);
-
-#if IS_PYTHON_3_11_PLUS
 
   // Generate Python function object and _PyInterpreterFrame in a way similar to
   // https://github.com/python/cpython/blob/e715da6db1d1d70cd779dc48e1ba8110c51cc1bf/Python/ceval.c#L1130
@@ -309,23 +397,6 @@ static PyObject* dynamo_eval_custom_code_impl(
   }
 #endif
 
-#else
-
-  THP_EVAL_API_FRAME_OBJECT* shadow =
-      PyFrame_New(tstate, code, frame->f_globals, NULL);
-  if (shadow == NULL) {
-    return NULL;
-  }
-
-  PyObject** fastlocals_old = frame->f_localsplus;
-  PyObject** fastlocals_new = shadow->f_localsplus;
-  Py_ssize_t n_old = F_CODE(frame)->co_nlocals +
-      PyCode_GetNFreevars(F_CODE(frame)) + PyCode_GetNCellvars(F_CODE(frame));
-  Py_ssize_t n_new =
-      code->co_nlocals + PyCode_GetNFreevars(code) + PyCode_GetNCellvars(code);
-
-#endif
-
   // ============== Initialize new frame from old frame ============
   // Python internal for executing a function:
   //  1. CPython interpreter first creates an empty frame according to the code
@@ -334,7 +405,7 @@ static PyObject* dynamo_eval_custom_code_impl(
   //  variables into frame and initializing cell variables
   //  3. CPython interpreter executes the code object
   //
-  // Dynamo hooks the 3th step: before executing the code object, Dynamo
+  // Dynamo hooks the 3rd step: before executing the code object, Dynamo
   // transforms the code object into a new code object. Then, the old frame is
   // not suitable for executing the new code. Therefore, Dynamo needs to
   // manually create and initialize a new frame to execute the new code. The
@@ -345,17 +416,13 @@ static PyObject* dynamo_eval_custom_code_impl(
   // |   args   |   new_locals    |    cell_variables |   free_variables    |
   // | <--- from left to right, index from 0 to n - 1 ---> |
   // code.co_varnames == args + new_locals, code.co_nlocals ==
-  // len(code.co_varnames) code.co_freevars == free_variables In Python 3.10 and
-  // lower, `n == code.co_nlocals + len(code.co_cellvars) +
-  // len(code.co_freevars)` (Python expression) In Python 3.11 and higher, `n <=
+  // len(code.co_varnames) code.co_freevars == free_variables, and `n <=
   // code.co_nlocals + len(code.co_cellvars) + len(code.co_freevars)` (Python
   // expression). There is an extra field in Python C-API: `n ==
   // code->co_nlocalsplus` (C expression) to retrieve the length of array. The
   // complexity happens if an argument becomes a cell variable:
-  //  In Python 3.10 and lower, `code.co_cellvars == cell_variables`, and the
-  //  corresponding slot in args becomes `NULL`. In Python 3.11 and higher,
-  //  `code.co_cellvars > cell_variables`, that cell variable is still stored in
-  //  args, with a flag set in corresponding item's `co_localspluskinds` .
+  // `code.co_cellvars > cell_variables`, that cell variable is still stored in
+  // args, with a flag set in corresponding item's `co_localspluskinds` .
   //
   // ideally, we need to look up new localsplus from old localsplus by name:
   // for i, name, value in enumerate(localsplusnames_old):
@@ -412,23 +479,12 @@ static PyObject* dynamo_eval_custom_code_impl(
   for (Py_ssize_t i = n_old - nfrees_old - 1, j = n_new - nfrees_old - 1;
        i >= total_argcount_old;
        i--, j--) {
-    // conditional test to tell if a variable is not a cell variable
-    // this is straightforward in Python 3.11 and higher, as there are bit flags
-    // in `co_localspluskinds` to tell if a variable is a cell variable. in
-    // Python 3.10 and lower, essentially we are checking if a variable is a new
-    // local variable (because of the layout mentioned above, the first variable
-    // that is not cell variable is the first new local variable). the
-    // corresponding slot in `flocalsplus` is NULL for new local variables.
-#if IS_PYTHON_3_11_PLUS
+    // conditional test to tell if a variable is not a cell variable, using the
+    // bit flags in `co_localspluskinds`.
     if (!(_PyLocals_GetKind(F_CODE(frame)->co_localspluskinds, i) &
           CO_FAST_CELL)) {
       break;
     }
-#else
-    if (fastlocals_old[i] == NULL) {
-      break;
-    }
-#endif
 
     dup_obj(&fastlocals_new[j], fastlocals_old[i]);
   }
@@ -445,17 +501,13 @@ static PyObject* dynamo_eval_custom_code_impl(
   // frame is cleared by caller
   Py_DECREF(func);
 
-#elif IS_PYTHON_3_11_PLUS
+#else
 
   // In 3.11, shadow has is_entry set to true, so _PyEvalFrameClearAndPop is not
   // called, so we manually clear and pop the shadow frame.
   THP_PyFrame_Clear(shadow);
   THP_PyThreadState_PopFrame(tstate, shadow);
   Py_DECREF(func);
-
-#else
-
-  Py_DECREF(shadow);
 
 #endif
 
@@ -488,7 +540,7 @@ static PyObject* dynamo__custom_eval_frame_shim(
   //  - Python callable(): enables TorchDynamo
   PyObject* callback = eval_frame_callback_get();
 
-  if (callback == Py_None) {
+  if (Py_IsNone(callback)) {
     return dynamo_eval_frame_default(tstate, frame, throw_flag);
   }
 
@@ -532,6 +584,8 @@ static PyTypeObject THPPyInterpreterFrameType = {
 
 #endif // !(IS_PYTHON_3_15_PLUS)
 
+#if !IS_PYTHON_3_13_PLUS
+
 void clear_old_frame_if_python_312_plus(
     PyThreadState* tstate,
     THP_EVAL_API_FRAME_OBJECT* frame) {
@@ -542,6 +596,8 @@ void clear_old_frame_if_python_312_plus(
 
 #endif
 }
+
+#endif // !IS_PYTHON_3_13_PLUS
 
 static PyObject* increment_working_threads(
     PyThreadState* tstate,
@@ -575,7 +631,7 @@ static PyObject* decrement_working_threads(
   Py_RETURN_NONE;
 }
 
-static PyObject* set_eval_frame(PyObject* new_callback, PyObject* module) {
+PyObject* dynamo_set_eval_frame(PyObject* new_callback, PyObject* module) {
   // Change the eval frame callback and return the old one
   //  - None: disables TorchDynamo
   //  - False: run-only mode (reuse existing compiles)
@@ -587,7 +643,7 @@ static PyObject* set_eval_frame(PyObject* new_callback, PyObject* module) {
   // None. Skip messing with threading, thread-local storage, and
   // reference counts.
   if (old_callback != new_callback) {
-    if (new_callback == Py_None) {
+    if (Py_IsNone(new_callback)) {
       decrement_working_threads(PyThreadState_GET(), module);
     } else {
       increment_working_threads(PyThreadState_GET(), module);
@@ -612,7 +668,7 @@ static PyObject* set_eval_frame(PyObject* new_callback, PyObject* module) {
 }
 
 static PyObject* set_eval_frame_py(PyObject* module, PyObject* callback) {
-  if (callback != Py_None && callback != Py_False &&
+  if (!Py_IsNone(callback) && !Py_IsFalse(callback) &&
       !PyCallable_Check(callback)) {
     DEBUG_TRACE0("arg error");
     PyErr_SetString(PyExc_TypeError, "expected a callable");
@@ -620,21 +676,23 @@ static PyObject* set_eval_frame_py(PyObject* module, PyObject* callback) {
   }
   DEBUG_TRACE(
       "python enabled=%d and is run_only=%d",
-      callback != Py_None,
-      callback == Py_False);
-  return set_eval_frame(callback, module);
+      !Py_IsNone(callback),
+      Py_IsFalse(callback));
+  return dynamo_set_eval_frame(callback, module);
 }
 
 static PyObject* set_skip_guard_eval_unsafe(
     PyObject* dummy,
     PyObject* skip_guard_unsafe_flag) {
-  if (skip_guard_unsafe_flag != Py_False && skip_guard_unsafe_flag != Py_True) {
+  if (!Py_IsFalse(skip_guard_unsafe_flag) && !Py_IsTrue(skip_guard_unsafe_flag)) {
     DEBUG_TRACE0("arg error");
     PyErr_SetString(PyExc_TypeError, "expected True/False");
     return NULL;
   }
-  bool old_skip_guard_eval_unsafe = is_skip_guard_eval_unsafe;
-  is_skip_guard_eval_unsafe = skip_guard_unsafe_flag == Py_True;
+  bool old_skip_guard_eval_unsafe =
+      get_skip_guard_eval_raw(&skip_guard_eval_key);
+  set_skip_guard_eval_raw(
+      &skip_guard_eval_key, Py_IsTrue(skip_guard_unsafe_flag));
   if (old_skip_guard_eval_unsafe) {
     Py_RETURN_TRUE;
   }
@@ -644,8 +702,7 @@ static PyObject* set_skip_guard_eval_unsafe(
 static PyObject* get_eval_frame_callback_py(PyObject* dummy, PyObject* args) {
   // New reference
   PyObject* callback = eval_frame_callback_get();
-  Py_INCREF(callback);
-  return callback;
+  return Py_NewRef(callback);
 }
 
 static PyObject* reset_code(PyObject* dummy, PyObject* code) {
@@ -667,12 +724,11 @@ static PyObject* unsupported(PyObject* dummy, PyObject* args) {
   if (!PyArg_ParseTuple(args, "OO", &obj1, &obj2)) {
     return NULL;
   }
-  Py_INCREF(obj2);
-  return obj2;
+  return Py_NewRef(obj2);
 }
 
 static PyObject* set_guard_error_hook(PyObject* dummy, PyObject* obj) {
-  if (obj == Py_None) {
+  if (Py_IsNone(obj)) {
     obj = NULL;
   }
   Py_XSETREF(guard_error_hook, Py_XNewRef(obj));
@@ -682,7 +738,7 @@ static PyObject* set_guard_error_hook(PyObject* dummy, PyObject* obj) {
 static PyObject* set_guard_complete_hook(PyObject* dummy, PyObject* obj) {
   PyObject* old_hook = guard_complete_hook;
 
-  if (obj == Py_None) {
+  if (Py_IsNone(obj)) {
     obj = NULL;
   }
 
@@ -725,7 +781,39 @@ static int clear_state(PyObject* module) {
   return -1;
 }
 
-bool is_skip_guard_eval_unsafe = false;
+// Set the fullgraph compiled frame counter and return the old value.
+// If setting to >= 0 (activating) and already active, no-op.
+static PyObject* set_fullgraph_compiled_frame_count_py(
+    PyObject* dummy,
+    PyObject* arg) {
+  long val = PyLong_AsLong(arg);
+  if (val == -1 && PyErr_Occurred()) {
+    return NULL;
+  }
+  int old = get_fullgraph_count_raw(&fullgraph_count_key);
+  if (val >= 0 && old >= 0) {
+    // Already active, no-op.
+  } else {
+    set_fullgraph_count_raw(&fullgraph_count_key, (int)val);
+  }
+  return PyLong_FromLong(old);
+}
+
+// Set fullgraph_error_on_nested_compile and return the old value.
+static PyObject* set_fullgraph_error_on_nested_compile_py(
+    PyObject* dummy,
+    PyObject* arg) {
+  if (!Py_IsFalse(arg) && !Py_IsTrue(arg)) {
+    PyErr_SetString(PyExc_TypeError, "expected True/False");
+    return NULL;
+  }
+  bool old = get_fullgraph_error_raw(&fullgraph_error_key);
+  set_fullgraph_error_raw(&fullgraph_error_key, Py_IsTrue(arg));
+  if (old) {
+    Py_RETURN_TRUE;
+  }
+  Py_RETURN_FALSE;
+}
 
 static PyMethodDef _methods[] = {
     {"set_eval_frame", set_eval_frame_py, METH_O, NULL},
@@ -740,6 +828,16 @@ static PyMethodDef _methods[] = {
     {"set_guard_error_hook", set_guard_error_hook, METH_O, NULL},
     {"set_guard_complete_hook", set_guard_complete_hook, METH_O, NULL},
     {"raise_sigtrap", raise_sigtrap, METH_NOARGS, NULL},
+    {"set_fullgraph_compiled_frame_count",
+     set_fullgraph_compiled_frame_count_py,
+     METH_O,
+     NULL},
+    {"set_fullgraph_error_on_nested_compile",
+     set_fullgraph_error_on_nested_compile_py,
+     METH_O,
+     NULL},
+    {"set_eval_frame_isolate_recompiles_id", set_eval_frame_isolate_recompiles_id_py, METH_O, NULL},
+    {"get_eval_frame_isolate_recompiles_id", get_eval_frame_isolate_recompiles_id_py, METH_NOARGS, NULL},
     {NULL, NULL, 0, NULL}};
 
 static struct PyModuleDef _module = {
@@ -773,18 +871,28 @@ PyObject* torch_c_dynamo_eval_frame_init(void) {
     return NULL;
   }
 
+  Py_tss_t* keys[] = {
+      &isolate_recompiles_key,
+      &skip_guard_eval_key,
+      &fullgraph_count_key,
+      &fullgraph_error_key};
+  for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); i++) {
+    if (PyThread_tss_create(keys[i]) != 0) {
+      for (size_t j = 0; j < i; j++) {
+        PyThread_tss_delete(keys[j]);
+      }
+      Py_DECREF(module);
+      PyErr_SetString(
+          PyExc_RuntimeError, "dynamo: unable to create TSS key");
+      return NULL;
+    }
+  }
+
 #ifdef Py_GIL_DISABLED
   PyUnstable_Module_SetGIL(module, Py_MOD_GIL_NOT_USED);
 #endif
 
-  if (PyType_Ready(&THPPyInterpreterFrameType) < 0) {
-    return NULL;
-  }
-  Py_INCREF(&THPPyInterpreterFrameType);
-  if (PyModule_AddObject(
-          module,
-          "_PyInterpreterFrame",
-          (PyObject*)&THPPyInterpreterFrameType) != 0) {
+  if (PyModule_AddType(module, &THPPyInterpreterFrameType) < 0) {
     return NULL;
   }
 

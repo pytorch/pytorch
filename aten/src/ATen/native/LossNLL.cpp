@@ -47,6 +47,10 @@ TORCH_META_FUNC(nll_loss_forward)
   TORCH_CHECK(
       target.dim() <= 1,
       "0D or 1D target tensor expected, multi-target not supported");
+  TORCH_CHECK(
+      target.scalar_type() == kLong || target.scalar_type() == kByte,
+      "expected target dtype to be Long or Byte, but got ",
+      target.scalar_type());
   if (self.dim() == 1 && target.dim() == 1) {
       TORCH_CHECK_VALUE(
           target.size(0) == 1,
@@ -154,7 +158,7 @@ inline scalar_t* optional_data(const Tensor& source) {
   if constexpr (std::is_const_v<scalar_t>) {
     return source.defined() ? source.const_data_ptr<scalar_t>() : nullptr;
   } else {
-    return source.defined() ? source.data_ptr<scalar_t>() : nullptr;
+    return source.defined() ? source.mutable_data_ptr<scalar_t>() : nullptr;
   }
 }
 
@@ -170,7 +174,7 @@ void nll_loss_out_frame(
   const auto n_dims = input.dim();
   const auto n_classes = input.size(-1);
 
-  scalar_t* total_weight_data = total_weight.data_ptr<scalar_t>();
+  scalar_t* total_weight_data = total_weight.mutable_data_ptr<scalar_t>();
   *total_weight_data = 0;
 
   auto weight_contiguous = optional_contiguous(weight);
@@ -269,7 +273,7 @@ void nll_loss_out_frame(
 
     for (int64_t j = 0; j + 1 < cascade_sum_num_levels; ++j) {
       const auto mask = (level_mask << (j * level_power));
-      if (C10_LIKELY((b & mask) != 0)) {
+      if ((b & mask) != 0) [[likely]] {
         break;
       }
 
@@ -296,7 +300,7 @@ void nll_loss_out_frame(
   }
 
   // write result to output tensors
-  *output.data_ptr<scalar_t>() = output_val;
+  *output.mutable_data_ptr<scalar_t>() = output_val;
   *total_weight_data = total_weight_val;
 }
 
@@ -498,21 +502,22 @@ static Tensor cross_entropy_loss_prob_target(
     int64_t reduction,
     double label_smoothing) {
   const auto class_dim = self.dim() == 1 ? 0 : 1;
-  const auto n_classes = self.size(class_dim);
+  const auto n_classes = self.sym_size(class_dim);
   TORCH_CHECK(
-      !weight.defined() || (weight.dim() == 1 && weight.numel() == n_classes),
+      !weight.defined() || (weight.dim() == 1 && weight.sym_numel() == n_classes),
       "cross_entropy: weight tensor should be defined either for all ",
       n_classes,
       " classes or no classes"
       " but got weight tensor of shape: ",
-      weight.sizes());
+      weight.sym_sizes());
 
-  auto input = at::log_softmax(self, class_dim, self.scalar_type());
+  auto input = at::log_softmax(self, class_dim);
   Tensor target;
 
   if (label_smoothing > 0.0) {
     TORCH_CHECK(label_smoothing <= 1.0, "label_smoothing must be between 0.0 and 1.0. Got: ", label_smoothing);
-    target = target_ * (1 - label_smoothing) + label_smoothing / n_classes;
+    target = target_.to(c10::promoteTypes(input.scalar_type(), target_.scalar_type())) * (1 - label_smoothing) +
+        label_smoothing / n_classes;
   } else {
     target = target_;
   }
@@ -567,7 +572,7 @@ static Tensor cross_entropy_loss_label_smoothing(
     c10::SymInt ignore_index,
     double label_smoothing) {
     auto class_dim = self.dim() == 1 ? 0 : 1;
-    auto input = at::log_softmax(self, class_dim, self.scalar_type());
+    auto input = at::log_softmax(self, class_dim);
     auto nllloss = at::nll_loss_nd_symint(input, target, weight, reduction, ignore_index);
 
     auto n_classes = input.sym_size(class_dim);
@@ -617,7 +622,7 @@ static Tensor cross_entropy_loss_label_smoothing(
         ret = smooth_loss.sum();
         break;
       case Reduction::None:
-        ret = smooth_loss;
+        ret = std::move(smooth_loss);
         break;
       default:
         TORCH_CHECK(false, "Invalid reduction type encountered in cross_entropy: ", reduction);
@@ -653,7 +658,7 @@ Tensor cross_entropy_loss_symint(
   } else {
     auto class_dim = self.dim() == 1 ? 0 : 1;
     ret = at::nll_loss_nd_symint(
-        at::log_softmax(self, class_dim, self.scalar_type()),
+        at::log_softmax(self, class_dim),
         target,
         weight,
         reduction,
@@ -682,9 +687,21 @@ Tensor nll_loss_nd_symint(
         false, "Expected 1 or more dimensions (got ", self.dim(), ")");
   }
 
-  if (self.dim() != 1 && self.sym_sizes()[0] != target.sym_sizes()[0]) {
-    TORCH_CHECK_VALUE(
-        false,
+  if (self.dim() != 1) {
+    auto sizes_match = self.sym_sizes()[0].sym_eq(target.sym_sizes()[0]);
+    if (TORCH_GUARD_OR_FALSE(sizes_match.sym_not())) {
+      // Statically known mismatch - raise ValueError for eager mode
+      TORCH_CHECK_VALUE(
+          false,
+          "Expected input batch_size (",
+          self.sym_sizes()[0],
+          ") to match target batch_size (",
+          target.sym_sizes()[0],
+          ").");
+    }
+    // For unbacked symbolic shapes, emit runtime check.
+    TORCH_SYM_CHECK(
+        sizes_match,
         "Expected input batch_size (",
         self.sym_sizes()[0],
         ") to match target batch_size (",

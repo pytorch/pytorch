@@ -1,35 +1,50 @@
+import ast
 import collections
 import copy
 import dataclasses
 import functools
+import importlib
 import inspect
 import itertools
 import logging
 import operator
-import threading
+import types
+import typing
 from collections import defaultdict
-from collections.abc import Callable, Sequence
-from typing import Any, Optional, TYPE_CHECKING, Union
-from typing_extensions import Never
+from collections.abc import Callable, Mapping, Sequence
+from typing import Any, Never, Optional, Protocol, TYPE_CHECKING, Union
 
 import sympy
 
 import torch.fx as fx
 import torch.utils._pytree as pytree
-from torch import SymInt, Tensor
+from torch import SymBool, SymFloat, SymInt, Tensor
 from torch._C import DispatchKey
-from torch._higher_order_ops.utils import redirect_to_mode
-from torch._ops import HigherOrderOperator
-from torch._prims_common import clone_preserve_strides
-from torch._subclasses.fake_tensor import FakeTensorMode
-from torch.fx.experimental.proxy_tensor import (
-    disable_proxy_modes_tracing,
-    ProxyTorchDispatchMode,
-    track_tensor_tree,
+from torch._higher_order_ops.reinplace_trigger import ReInplaceTrigger
+from torch._higher_order_ops.user_kernel_hop import (
+    functional_hop_dense,
+    functional_hop_fake,
+    functionalize_functional_hop,
+    functionalize_mutation_hop,
+    KernelSideTable,
+    register_user_kernel_hop,
+    register_user_kernel_hop_dispatch,
+    store_non_graphable_args,
+    trace_user_kernel_wrapper,
+    UserKernelHOPifier,
+    UserKernelHOPInfo,
+    UserKernelLayoutConstraint,
+    UserKernelWrapperHOP,
 )
+from torch._higher_order_ops.utils import register_fake
+
+# Re-exported: MTIA's cpu_dispatch / dtype_conversion dispatch modes and the APS memory
+# estimator import it from this module.
+from torch._prims_common import clone_preserve_strides  # noqa: F401
+from torch.fx.experimental.proxy_tensor import ProxyTorchDispatchMode
 from torch.fx.experimental.symbolic_shapes import guard_scalar
 from torch.types import IntLikeType
-from torch.utils.checkpoint import _CachedTorchDispatchMode, _CachingTorchDispatchMode
+from torch.utils._ordered_set import OrderedSet
 
 
 if TYPE_CHECKING:
@@ -38,17 +53,20 @@ if TYPE_CHECKING:
         operation as TritonIROperation,
     )
 
-    from torch._dynamo.symbolic_convert import InstructionTranslator
+    from torch._dynamo.symbolic_convert import InstructionTranslatorBase
+    from torch._dynamo.variables.base import VariableTracker
     from torch._dynamo.variables.constant import ConstantVariable
     from torch._dynamo.variables.functions import TritonKernelVariable
+    from torch._guards import Source
+    from torch._inductor.dependencies import ReadWrites
     from torch._subclasses.functional_tensor import BaseFunctionalizeAPI
     from torch.fx.proxy import Proxy
     from torch.utils._triton import has_triton
 
     TritonMetaParamsType = dict[str, int]
-    TritonGridTupleType = tuple[Union[int, sympy.Expr, SymInt], ...]
+    TritonGridTupleType = tuple[int | sympy.Expr | SymInt, ...]
     TritonGridCallableType = Callable[[TritonMetaParamsType], tuple[int, ...]]
-    TritonGridType = Union[TritonGridTupleType, TritonGridCallableType]
+    TritonGridType = TritonGridTupleType | TritonGridCallableType
 
     if has_triton():
         from triton.runtime.autotuner import Autotuner, Config as TritonConfig
@@ -61,9 +79,9 @@ if TYPE_CHECKING:
         class JITFunction:  # type: ignore[no-redef]
             pass
 
-    TritonKernelType = Union[Autotuner, JITFunction]
+    TritonKernelType = Autotuner | JITFunction
     # mypy specifically complains that TritonAutotunerType is not a valid type if Autotuner is not inside of a Union.
-    TritonAutotunerType = Union[Autotuner]
+    TritonAutotunerType = Union[Autotuner]  # noqa: UP007
 
 log = logging.getLogger("torch._dynamo")
 
@@ -79,10 +97,11 @@ TMAExperimentalMetadata = tuple[
 ]
 
 # e.g. for host-side Triton TMA API call ``TensorDescriptor.from_tensor(ptr, [32, 64])``
-# the metadata will look like ``("stable", ([32, 64],))``
+# the metadata will look like
+# ``("stable", ([32, 64], "triton.tools.tensor_descriptor", "TensorDescriptor"))``
 TMAStableMetadata = tuple[
     str,  # type of TMA ("experimental" or "stable")
-    tuple[list[IntLikeType],],  # block_shape
+    tuple[list[IntLikeType], str, str],  # block_shape, module, class
 ]
 
 
@@ -95,8 +114,8 @@ def create_tma_experimental_metadata(
 
 
 def maybe_unpack_tma_experimental_metadata(
-    tma_meta: Union[TMAExperimentalMetadata, TMAStableMetadata],
-) -> Optional[tuple[list[IntLikeType], list[IntLikeType], IntLikeType]]:
+    tma_meta: TMAExperimentalMetadata | TMAStableMetadata,
+) -> tuple[list[IntLikeType], list[IntLikeType], IntLikeType] | None:
     if not tma_meta or len(tma_meta) != 2:
         return None
     if tma_meta[0] == "experimental":
@@ -106,18 +125,226 @@ def maybe_unpack_tma_experimental_metadata(
 
 def create_tma_stable_metadata(
     block_shape: list[IntLikeType],
+    descriptor_module: str,
+    descriptor_class: str,
 ) -> TMAStableMetadata:
-    return ("stable", (block_shape,))
+    return ("stable", (block_shape, descriptor_module, descriptor_class))
 
 
 def maybe_unpack_tma_stable_metadata(
-    tma_meta: Union[TMAExperimentalMetadata, TMAStableMetadata],
-) -> Optional[tuple[list[IntLikeType]]]:
+    tma_meta: TMAExperimentalMetadata | TMAStableMetadata,
+) -> tuple[list[IntLikeType], str, str] | None:
     if not tma_meta or len(tma_meta) != 2:
         return None
     if tma_meta[0] == "stable":
         return tma_meta[1]  # type: ignore[return-value]
     return None
+
+
+def get_importable_tma_descriptor_path(
+    descriptor_type: type[Any],
+) -> tuple[str, str] | None:
+    module_name = descriptor_type.__module__
+    class_name = descriptor_type.__name__
+    if module_name == "__main__":
+        return None
+    try:
+        resolved = getattr(importlib.import_module(module_name), class_name)
+    except (AttributeError, ImportError):
+        return None
+    return (module_name, class_name) if resolved is descriptor_type else None
+
+
+def get_tma_descriptor_factory_signature(
+    factory: Callable[..., Any],
+) -> inspect.Signature:
+    """Inspect Python parameters and defaults without wrapper/signature metadata."""
+    function = factory.__func__ if isinstance(factory, types.MethodType) else factory
+    if not isinstance(function, types.FunctionType):
+        raise TypeError("TMA descriptor factory must be a Python function")
+    function_copy = types.FunctionType(
+        function.__code__,
+        function.__globals__,
+        function.__name__,
+        function.__defaults__,
+        function.__closure__,
+    )
+    function_copy.__kwdefaults__ = function.__kwdefaults__
+    if isinstance(factory, types.MethodType):
+        return inspect.signature(types.MethodType(function_copy, factory.__self__))
+    return inspect.signature(function_copy)
+
+
+def bind_tma_descriptor_factory_call(
+    factory: Callable[..., Any],
+    args: list["VariableTracker"],
+    kwargs: dict[str, "VariableTracker"],
+) -> tuple["VariableTracker", "VariableTracker", list[tuple[str, int | None]]] | None:
+    """Validate a call and locate supplied defaults for guarding.
+
+    Bound-method signatures omit cls, so default indices are computed from
+    that signature even though __defaults__ belongs to the underlying function.
+    """
+    from torch._dynamo.utils import constants_identical
+
+    parameter = inspect.Parameter
+    positional = (parameter.POSITIONAL_ONLY, parameter.POSITIONAL_OR_KEYWORD)
+    variadic = (parameter.VAR_POSITIONAL, parameter.VAR_KEYWORD)
+    arg_names = ("tensor", "block_shape")
+    canonical_call = len(args) <= 2 and set(kwargs) == set(arg_names[len(args) :])
+    tensor = block_shape = None
+    try:
+        signature = get_tma_descriptor_factory_signature(factory)
+        parameters = list(signature.parameters.values())
+        bound = signature.bind(*args, **kwargs).arguments
+        forwarding_factory = False
+        if canonical_call:
+            tensor = kwargs["tensor"] if "tensor" in kwargs else args[0]
+            block_shape = kwargs["block_shape"] if "block_shape" in kwargs else args[1]
+            forwarding_factory = all(
+                param.kind in variadic
+                or (
+                    index < 2
+                    and param.kind in positional
+                    and bound.get(param.name) is (tensor, block_shape)[index]
+                )
+                for index, param in enumerate(parameters)
+            )
+        if not forwarding_factory:
+            if len(parameters) < 2 or not all(
+                param.kind in positional and param.name in bound
+                for param in parameters[:2]
+            ):
+                return None
+            tensor, block_shape = (bound[param.name] for param in parameters[:2])
+        if tensor is None or block_shape is None or not tensor.is_tensor():
+            return None
+        signature.bind(tensor, block_shape)
+    except (TypeError, ValueError):
+        return None
+
+    if forwarding_factory:
+        return tensor, block_shape, []
+
+    supplied_options = [
+        (index, param)
+        for index, param in enumerate(parameters[2:], 2)
+        if param.name in bound
+    ]
+    function = factory.__func__ if isinstance(factory, types.MethodType) else factory
+    if supplied_options and (
+        hasattr(function, "__wrapped__")
+        or getattr(function, "__signature__", None) is not None
+    ):
+        return None
+
+    scalar_types = (str, bool, int, float, complex, bytes, type(None))
+    if any(
+        param.kind not in (*positional, parameter.KEYWORD_ONLY)
+        or type(param.default) not in scalar_types
+        or not bound[param.name].is_python_constant()
+        or type(bound[param.name].as_python_constant()) is not type(param.default)
+        or not constants_identical(
+            bound[param.name].as_python_constant(), param.default
+        )
+        for _, param in supplied_options
+    ):
+        return None
+
+    positional_count = sum(param.kind in positional for param in parameters)
+    default_offset = positional_count - len(function.__defaults__ or ())
+    supplied_defaults = []
+    for index, param in supplied_options:
+        default_index = (
+            None if param.kind == parameter.KEYWORD_ONLY else index - default_offset
+        )
+        supplied_defaults.append((param.name, default_index))
+    return tensor, block_shape, supplied_defaults
+
+
+def _validate_host_tma_descriptor_factory(arg: Any) -> None:
+    try:
+        signature = get_tma_descriptor_factory_signature(type(arg).from_tensor)
+        bound = signature.bind(arg.base, list(arg.block_shape))
+    except (TypeError, ValueError):
+        raise RuntimeError(
+            "TMA descriptor must be reconstructible with from_tensor(base, block_shape)"
+        ) from None
+
+    variadic = (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD)
+    if any(
+        param.name not in bound.arguments
+        and param.kind not in variadic
+        and param.name not in ("padding", "round_f32_to_tf32")
+        for param in signature.parameters.values()
+    ):
+        raise RuntimeError("TMA descriptor factory has unsupported optional arguments")
+
+    bound.apply_defaults()
+    padding = bound.arguments.get("padding", "zero")
+    rounding = bound.arguments.get("round_f32_to_tf32", False)
+    if padding != arg.padding or rounding != getattr(arg, "round_f32_to_tf32", False):
+        raise RuntimeError(
+            "TMA descriptor factory defaults do not reproduce the captured descriptor"
+        )
+
+
+def maybe_unpack_host_tma_descriptor(
+    arg: object,
+) -> tuple[Tensor, TMAStableMetadata] | None:
+    """Split a host-side (stable API) TMA descriptor into its base tensor and the
+    metadata needed to rebuild it downstream. Returns None for non-descriptor args.
+
+    Only descriptors equivalent to their class's ``from_tensor(base, block_shape)``
+    can be represented: the metadata carries the block shape and class identity,
+    so shape/strides must match the base tensor and factory defaults must match.
+    Optional factory arguments must use the supported padding and rounding names.
+    """
+    from torch.utils._triton import has_triton_tensor_descriptor_host_tma
+
+    if not has_triton_tensor_descriptor_host_tma():
+        return None
+
+    from triton.tools.tensor_descriptor import TensorDescriptor
+
+    if not isinstance(arg, TensorDescriptor):
+        return None
+
+    from torch.fx.experimental.symbolic_shapes import statically_known_true
+
+    def matches(actual: Sequence[IntLikeType], expected: Sequence[IntLikeType]) -> bool:
+        # Sizes may be symbolic, so compare without installing guards.
+        return len(actual) == len(expected) and all(
+            a is b or statically_known_true(a == b) for a, b in zip(actual, expected)
+        )
+
+    base = arg.base
+    if (
+        not matches(arg.shape, base.shape)
+        or not matches(arg.strides, base.stride())
+        or arg.padding != "zero"
+        or getattr(arg, "round_f32_to_tf32", False)
+    ):
+        raise RuntimeError(
+            "Only TMA descriptors built by TensorDescriptor.from_tensor() with the "
+            "default padding and rounding can be traced; the descriptor's "
+            "shape/strides must match its base tensor because only the block shape is "
+            "carried through the graph."
+        )
+
+    descriptor_type = type(arg)
+    descriptor_path = get_importable_tma_descriptor_path(descriptor_type)
+    if descriptor_path is None:
+        raise RuntimeError("TMA descriptor class must be importable")
+
+    _validate_host_tma_descriptor_factory(arg)
+
+    descriptor_module, descriptor_class = descriptor_path
+    return base, create_tma_stable_metadata(
+        list(arg.block_shape),
+        descriptor_module,
+        descriptor_class,
+    )
 
 
 # TMADescriptorMetadata maps kernel parameter names to the metadata that allows
@@ -132,7 +359,7 @@ def maybe_unpack_tma_stable_metadata(
 # These are stored as raw tuples (instead of classes) for ease of serialization.
 TMADescriptorMetadata = dict[
     str,  # kernel parameter name
-    Union[TMAExperimentalMetadata, TMAStableMetadata],
+    TMAExperimentalMetadata | TMAStableMetadata,
 ]
 
 
@@ -140,60 +367,27 @@ TMADescriptorMetadata = dict[
 # Kernel Side Table
 
 
-# We cannot put Triton Kernels into the FX graph as the graph nodes
-# do not support arbitrary functions.
-# Use a side table.
-# We use two dicts so that fetching both the kernel and id are O(1)
-class KernelSideTable:
-    id_to_kernel: dict[int, "TritonKernelType"] = {}
-    kernel_to_id: dict["TritonKernelType", int] = {}
-    constant_args: dict[int, dict[str, Any]] = {}
-    lock = threading.Lock()
-
-    # Returns index on the table
-    def add_kernel(self, kernel: "TritonKernelType") -> int:
-        with self.lock:
-            if kernel in self.kernel_to_id:
-                return self.kernel_to_id[kernel]
-
-            idx = len(self.id_to_kernel)
-            self.id_to_kernel[idx] = kernel
-            self.kernel_to_id[kernel] = idx
-            return idx
-
-    # Returns the triton kernel at the given index
-    def get_kernel(self, idx: int) -> "TritonKernelType":
-        # No need to lock here as fetching from dict is atomic
-        if idx not in self.id_to_kernel:
-            raise AssertionError(f"Kernel index {idx} not found in id_to_kernel")
-        return self.id_to_kernel[idx]
-
-    # Not every constant arg can be added to the graph. Use this side table
-    # for constant args.
-    def add_constant_args(self, args: dict[str, Any]) -> int:
-        with self.lock:
-            idx = len(self.constant_args)
-            self.constant_args[idx] = args
-            return idx
-
-    # Returns the constant args
-    def get_constant_args(self, idx: int) -> dict[str, Any]:
-        # No need to lock here as fetching from dict is atomic
-        if idx not in self.constant_args:
-            raise AssertionError(
-                f"Constant args index {idx} not found in constant_args"
-            )
-        return self.constant_args[idx]
-
-    # Resets the table (only meant to be used in unit tests)
-    # This is only safe assuming single threaded execution
-    def reset_table(self) -> None:
-        self.id_to_kernel = {}
-        self.kernel_to_id = {}
-        self.constant_args = {}
+# The side table class is shared with the other user-kernel DSLs; each DSL owns an
+# instance, so their kernel indices never collide.
+kernel_side_table: "KernelSideTable[TritonKernelType]" = KernelSideTable()
 
 
-kernel_side_table = KernelSideTable()
+# Before Triton 3.2 (https://github.com/triton-lang/triton/pull/5083), Autotuner
+# stored these as argument indices in reset_idx and restore_idx.
+def get_reset_to_zero_args(kernel: "TritonAutotunerType") -> list[str]:
+    if hasattr(kernel, "reset_idx"):
+        # pyrefly: ignore [missing-attribute]
+        return [kernel.fn.arg_names[i] for i in kernel.reset_idx]
+    # pyrefly: ignore [missing-attribute]
+    return list(kernel.reset_to_zero)
+
+
+def get_restore_value_args(kernel: "TritonAutotunerType") -> list[str]:
+    if hasattr(kernel, "restore_idx"):
+        # pyrefly: ignore [missing-attribute]
+        return [kernel.fn.arg_names[i] for i in kernel.restore_idx]
+    # pyrefly: ignore [missing-attribute]
+    return list(kernel.restore_value)
 
 
 ###############################################################################
@@ -216,11 +410,11 @@ class Intermediate:
 @dataclasses.dataclass(frozen=True, slots=True)
 class Op:
     name: str
-    fn_call_name: Optional[str]
-    args: list[Union[Param, Intermediate]]
+    fn_call_name: str | None
+    args: list[Param | Intermediate]
     ret: Intermediate = dataclasses.field(repr=False)
     # used for scf.yield: see [Note: scf.yield fix-up]
-    sub_idx: Optional[int] = None
+    sub_idx: int | None = None
     # used for tt.elementwise_inline_asm
     # `is_pure = True` assumes the asm block has no side-effects
     is_pure: bool = False
@@ -261,7 +455,7 @@ def generate_ttir(
     triton_version = get_triton_attrs_descriptor_version()
 
     import torch._inductor.ir
-    from torch._subclasses.fake_tensor import FakeTensor
+    from torch._subclasses.fake_tensor import is_fake_tensor
 
     if isinstance(kernel, Autotuner):
         if len(kernel.configs) > 0:
@@ -285,6 +479,8 @@ def generate_ttir(
         if name not in kernel.arg_names and name in options.__dict__:
             kwargs.pop(name)
 
+    # Like Triton's launcher, bind the params the caller left at their defaults
+    kwargs = {**{p.name: p.default for p in kernel.params if p.has_default}, **kwargs}
     if len(kwargs) != len(kernel.arg_names):
         raise ValueError(
             "Incorrect number of arguments passed to kernel: "
@@ -305,9 +501,10 @@ def generate_ttir(
                 tma_descriptor_metadata.get(name, None)
             )
         ) is not None:
-            from triton.tools.tensor_descriptor import TensorDescriptor
-
-            block_shape = stable_meta[0]
+            block_shape, descriptor_module, descriptor_class = stable_meta
+            descriptor_type = getattr(
+                importlib.import_module(descriptor_module), descriptor_class
+            )
             with torch._C._DisableTorchDispatch():
                 # need 16-byte aligned strides
                 elements_per_dim = max(1, 16 // a.dtype.itemsize)
@@ -315,14 +512,14 @@ def generate_ttir(
                     [elements_per_dim] * len(block_shape), dtype=a.dtype
                 )
 
-            ordered_args[name] = TensorDescriptor.from_tensor(base_tensor, block_shape)
-        elif isinstance(a, (FakeTensor, torch._inductor.ir.TensorBox)):
+            ordered_args[name] = descriptor_type.from_tensor(base_tensor, block_shape)
+        elif is_fake_tensor(a) or isinstance(a, torch._inductor.ir.TensorBox):
             with torch._C._DisableTorchDispatch():
                 ordered_args[name] = torch.empty(2, dtype=a.dtype)
         else:
             ordered_args[name] = a
 
-    def is_stable_tensor_descriptor_arg(arg: Any) -> bool:
+    def is_stable_tensor_descriptor_arg(arg: object) -> bool:
         if has_triton_tensor_descriptor_host_tma():
             from triton.tools.tensor_descriptor import TensorDescriptor
 
@@ -330,10 +527,9 @@ def generate_ttir(
                 return True
         return False
 
-    def is_tensor_like_arg(arg: Any) -> bool:
-        if isinstance(arg, Tensor) or is_stable_tensor_descriptor_arg(arg):
-            return True
-        return False
+    def _is_constexpr_or_none(name: str, arg: object) -> bool:
+        param_idx = kernel.arg_names.index(name)
+        return kernel.params[param_idx].is_constexpr or arg is None
 
     # Note: one would expect that each input to the triton kernel maps to
     # one input parameter in the TTIR. This is _not_ true for TMA descriptors:
@@ -343,14 +539,21 @@ def generate_ttir(
     #   * N sizes, for a rank-N tensor
     # To account for this, we inject some fake arg names as placeholders for
     # the stride and size parameters.
-    def get_tensor_names(name: str, arg: Any) -> list[str]:
-        if isinstance(arg, Tensor):
-            return [name]
+    #
+    # Additionally, tensors and scalars are both included as TTIR parameters,
+    # whereas `constexpr` are inlined, and None are excluded. We both preserve
+    # scalars and tensors as this matters for "odd" ordering,
+    # eg. [tensor, scalar, tensor].
+    def get_arg_names(name: str, arg: object) -> list[str]:
+        if _is_constexpr_or_none(name, arg):
+            return []
+
         if is_stable_tensor_descriptor_arg(arg):
-            stable_meta = maybe_unpack_tma_stable_metadata(
-                tma_descriptor_metadata[name]
-            )
-            if stable_meta is None:
+            if (
+                stable_meta := maybe_unpack_tma_stable_metadata(
+                    tma_descriptor_metadata[name]
+                )
+            ) is None:
                 raise AssertionError(f"Failed to unpack stable TMA metadata for {name}")
             block_shape = stable_meta[0]
             tensor_rank = len(block_shape)
@@ -358,11 +561,12 @@ def generate_ttir(
             names.extend(name + f" STRIDE PLACEHOLDER {i}" for i in range(tensor_rank))
             names.extend(name + f" SIZE PLACEHOLDER {i}" for i in range(tensor_rank))
             return names
-        return []
 
-    ordered_tensor_names = list(
+        return [name]
+
+    ordered_arg_names = list(
         itertools.chain.from_iterable(
-            get_tensor_names(name, arg) for name, arg in ordered_args.items()
+            get_arg_names(name, arg) for name, arg in ordered_args.items()
         )
     )
 
@@ -452,8 +656,12 @@ def generate_ttir(
             return attrs
 
     specialization = _get_specialization(ordered_args.values())
+    # Triton explicitly interprets ASTSource.constants entries as constexpr
+    # Thus, only None and arguments marked `is_constexpr` should be treated as such.
     constants = {
-        name: arg for name, arg in ordered_args.items() if not is_tensor_like_arg(arg)
+        name: arg
+        for name, arg in ordered_args.items()
+        if _is_constexpr_or_none(name, arg)
     }
 
     if (mangle_type := getattr(triton.runtime.jit, "mangle_type", None)) is not None:
@@ -462,7 +670,14 @@ def generate_ttir(
             if kernel.params[idx].is_constexpr:
                 return "constexpr"
             # pyrefly: ignore [not-callable]
-            return mangle_type(arg)
+            result = mangle_type(arg)
+            # Workaround for Triton i1/u1 AOTI bug: PyTorch stores bool
+            # tensors as uint8 (1 byte per element), but *i1/*u1 causes
+            # the compiled kernel to generate bit-packed loads. Use *u8
+            # so loads correctly read 1 byte per element.
+            if result in ("*i1", "*u1"):
+                result = "*u8"
+            return result
 
     else:
 
@@ -518,7 +733,7 @@ def generate_ttir(
     if not ttir_module.verify():
         raise RuntimeError("Verification for TTIR module has failed")
 
-    return ttir_module, ordered_tensor_names
+    return ttir_module, ordered_arg_names
 
 
 def ttir_to_functions(
@@ -537,7 +752,8 @@ def ttir_to_functions(
     )
     region_id_to_block_ids: dict[int, list[int]] = defaultdict(list)
     block_id_to_block_arg_ids: dict[int, list[int]] = {}
-    replacements: dict[int, Union[Intermediate, Param]] = {}
+    warp_specialize_partition_block_args: dict[int, list[list[int]]] = defaultdict(list)
+    replacements: dict[int, Intermediate | Param] = {}
     reindex_map: dict[int, int] = {}
     next_fake_intermediate = 0
 
@@ -576,7 +792,7 @@ def ttir_to_functions(
                         reindex(parent_block.get_argument(i).id()),
                     )
                 # the region info is collected via ops' parent blocks to be
-                # used later when the region's encloding op is traversed
+                # used later when the region's enclosing op is traversed
                 parent_region = parent_block.get_parent()
                 if parent_region is not None:
                     region_id_to_block_ids[parent_region.id()].append(parent_block_id)
@@ -619,7 +835,18 @@ def ttir_to_functions(
             fn_name = op.get_str_attr("sym_name")
             functions[fn_name] = fn_ops
         elif child_block_ids:
-            if name in {"scf.if", "scf.for", "scf.while", "tt.reduce", "tt.scan"}:
+            structured_region_ops = {
+                "scf.if",
+                "scf.for",
+                "scf.while",
+                "tt.reduce",
+                "tt.scan",
+            }
+            supported_region_ops = structured_region_ops | {
+                "ttg.warp_specialize",
+                "ttg.warp_specialize.partitions",
+            }
+            if name in supported_region_ops:
                 # for blocked ops: inline the enclosed ops into
                 # the parent block + rewire the last op in each
                 # child block to return the block result
@@ -655,11 +882,7 @@ def ttir_to_functions(
                         for idx in block_id_to_block_arg_ids[block_id]:
                             next_fake_intermediate -= 1
                             replacements[idx] = Intermediate(next_fake_intermediate)
-                    else:
-                        if name not in ("tt.reduce", "tt.scan"):
-                            raise AssertionError(
-                                f"Expected op name to be 'tt.reduce' or 'tt.scan', got {name}"
-                            )
+                    elif name in ("tt.reduce", "tt.scan"):
                         # wire the block arguments to the op arguments
                         num_operands = len(operand_ids)
                         block_arg_ids = block_id_to_block_arg_ids[block_id]
@@ -676,6 +899,38 @@ def ttir_to_functions(
                             replacements[idx] = Intermediate(
                                 operand_ids[i % num_operands]
                             )
+                    elif name == "ttg.warp_specialize.partitions":
+                        block_arg_ids = block_id_to_block_arg_ids[block_id]
+                        # Beta puts explicit captures on this container; stable
+                        # puts them on the enclosing ttg.warp_specialize.
+                        if operand_ids and len(block_arg_ids) != len(operand_ids):
+                            raise RuntimeError(
+                                "Cannot map explicit captures for "
+                                "ttg.warp_specialize.partitions: "
+                                f"{len(block_arg_ids)} block arguments for "
+                                f"{len(operand_ids)} operands"
+                            )
+                        if operand_ids:
+                            for idx, operand_id in zip(block_arg_ids, operand_ids):
+                                replacements[idx] = Intermediate(operand_id)
+                        elif block_arg_ids:
+                            warp_specialize_partition_block_args[
+                                parent_block_id
+                            ].append(block_arg_ids)
+                    else:
+                        block_arg_groups = [block_id_to_block_arg_ids[block_id]]
+                        block_arg_groups.extend(
+                            warp_specialize_partition_block_args.pop(block_id, [])
+                        )
+                        for block_arg_ids in block_arg_groups:
+                            if len(block_arg_ids) not in (0, len(operand_ids)):
+                                raise RuntimeError(
+                                    "Cannot map block arguments for region op "
+                                    f"{name}: {len(block_arg_ids)} block arguments "
+                                    f"for {len(operand_ids)} operands"
+                                )
+                            for idx, operand_id in zip(block_arg_ids, operand_ids):
+                                replacements[idx] = Intermediate(operand_id)
 
                     if block_id in op_stack:
                         block_ops = op_stack.pop(block_id)
@@ -684,7 +939,13 @@ def ttir_to_functions(
                         last_ret, last_ops = block_ops.popitem()
                         if all(
                             op.name
-                            in ("scf.yield", "tt.reduce.return", "tt.scan.return")
+                            in (
+                                "scf.yield",
+                                "tt.reduce.return",
+                                "tt.scan.return",
+                                "ttg.warp_yield",
+                                "ttg.warp_return",
+                            )
                             for op in last_ops
                         ):
                             # if last_ops are all return ops, treat them separately
@@ -697,8 +958,23 @@ def ttir_to_functions(
 
                 scf_results = [Intermediate(idx) for idx in result_ids]
 
+                if name not in structured_region_ops:
+                    return_ops = [
+                        op for op in return_ops if len(op.args) == len(result_ids)
+                    ]
+                    if result_ids and not return_ops:
+                        raise RuntimeError(
+                            f"Cannot map results for region op {name}: no region "
+                            "terminator returns the expected number of values"
+                        )
+
                 if return_ops and all(
-                    (op.name == "scf.yield" and len(result_ids) == len(op.args))
+                    (
+                        len(result_ids) == len(op.args)
+                        and (
+                            op.name == "scf.yield" or name not in structured_region_ops
+                        )
+                    )
                     for op in return_ops
                 ):
                     # [Note: scf.yield fix-up]
@@ -757,7 +1033,7 @@ def ttir_to_functions(
             callee = None
             if name == "tt.call":
                 callee = op.get_flat_symbol_ref_attr("callee")
-            args: list[Union[Param, Intermediate]] = [
+            args: list[Param | Intermediate] = [
                 Intermediate(operand) for operand in operand_ids
             ]
             block_ops = op_stack[parent_block_id]
@@ -796,7 +1072,7 @@ class MemoizeWithCycleCheck:
         functions: dict[str, dict[Intermediate, list[Op]]],
         fn_name: str,
         *args: Any,
-    ) -> list[bool]:
+    ) -> Any:
         key: tuple[Any, ...] = (fn_name, *args)
         if key not in self.cache:
             self.cache[key] = None
@@ -812,7 +1088,7 @@ class MemoizeWithCycleCheck:
 @MemoizeWithCycleCheck
 def get_tma_stores(
     functions: dict[str, dict[Intermediate, list[Op]]], fn_name: str
-) -> set[Union[Intermediate, Param]]:
+) -> set[Intermediate | Param]:
     """
     Identifies all intermediates and parameters that are written to by a
     `tt.experimental_descriptor_store`. It tracks only the specific values
@@ -837,7 +1113,7 @@ def get_tma_stores(
     function will also be marked.
     """
 
-    result: set[Union[Intermediate, Param]] = set()
+    result: set[Intermediate | Param] = set()
 
     ops = functions[fn_name]
     for op_list in ops.values():
@@ -852,18 +1128,14 @@ def get_tma_stores(
                 for i, inp in enumerate(op.args):
                     if Param(idx=i) in tma_stores:
                         result.add(inp)
-            elif op.name == "tt.experimental_descriptor_store":
-                if len(op.args) < 1:
-                    raise AssertionError(
-                        f"tt.experimental_descriptor_store expected at least 1 arg, got {len(op.args)}"
-                    )
-                result.add(op.args[0])
-            elif op.name == "tt.descriptor_store":
-                if len(op.args) < 1:
-                    raise AssertionError(
-                        f"tt.descriptor_store expected at least 1 arg, got {len(op.args)}"
-                    )
-                result.add(op.args[0])
+            else:
+                op_info = _KERNEL_ACCESS_OPS.get(op.name)
+                if (
+                    op_info is not None
+                    and op_info.is_tma_store
+                    and op_info.write_indexes is not None
+                ):
+                    result.update(op.args[idx] for idx in op_info.write_indexes(op))
 
     for val in list(result):
         if val in ops:
@@ -881,33 +1153,152 @@ def get_tma_stores(
     return result
 
 
-@MemoizeWithCycleCheck
-def analyze_kernel_mutations(
-    functions: dict[str, dict[Intermediate, list[Op]]], fn_name: str, num_args: int
-) -> list[bool]:
-    """
-    Analyzes the graph to detect all sinks from a predefined list of sinks
-    by using triton's MemWrite trait list. NOTE: What if triton exposed this?
-    From each sink, it traverses the CFG backwards to identify all the input
-    pointers that are mutated.
-    """
-    # Name of mutation op to mutated parameter indices
-    # List from Triton Github include/triton/Dialect/Triton/IR/TritonOps.td
-    # All the OPs that have MemWrite trait.
-    # What if Triton exposed this?
-    MUTATION_OPS = {
-        "tt.store": [0],
-        "tt.atomic_cas": [0],
-        "tt.atomic_rmw": [0],
-        "tt.experimental_descriptor_store": [0],
-        "tt.experimental_tensormap_create": [0],
-        "tt.descriptor_store": [0],
-    }
-    # Ops that we want to bail out on
-    UNKNOWN_OPS = {"tt.elementwise_inline_asm"}
+@dataclasses.dataclass
+class TensorAccesses:
+    read_writes: "ReadWrites"
+    can_fuse_epilogue: bool
 
-    stack: list[Union[Param, Intermediate]] = []
-    visited = set()
+
+class IgnoreUnknownOp(Protocol):
+    """Returns True if the op should be skipped; otherwise the caller raises."""
+
+    def __call__(self, op: Op) -> bool: ...
+
+
+class ReadWriteIndexes(Protocol):
+    """Return the argument indexes read / written."""
+
+    def __call__(self, op: Op) -> Sequence[int]: ...
+
+
+def first_arg(op: Op) -> list[int]:
+    """Return the first argument index after checking that it exists."""
+    if len(op.args) < 1:
+        raise AssertionError(f"{op.name} expected at least 1 arg, got {len(op.args)}")
+    return [0]
+
+
+def first_two_args(op: Op) -> list[int]:
+    """Cover descriptor positions with and without an optional multicast target."""
+    return list(range(min(2, len(op.args))))
+
+
+@dataclasses.dataclass(frozen=True)
+class _KernelAccessOpInfo:
+    read_indexes: ReadWriteIndexes | None = None
+    write_indexes: ReadWriteIndexes | None = None
+    is_tma_store: bool = False
+    ignore_if: IgnoreUnknownOp | None = None
+
+
+# List from Triton Github include/triton/Dialect/Triton/IR/TritonOps.td.
+# What if Triton exposed this?
+_KERNEL_ACCESS_OPS: dict[str, _KernelAccessOpInfo] = {
+    "tt.experimental_descriptor_store": _KernelAccessOpInfo(
+        write_indexes=first_arg, is_tma_store=True
+    ),
+    "tt.descriptor_store": _KernelAccessOpInfo(
+        write_indexes=first_arg, is_tma_store=True
+    ),
+    "tt.store": _KernelAccessOpInfo(write_indexes=first_arg),
+    "tt.atomic_cas": _KernelAccessOpInfo(write_indexes=first_arg),
+    "tt.atomic_rmw": _KernelAccessOpInfo(
+        read_indexes=first_arg, write_indexes=first_arg
+    ),
+    "tt.experimental_tensormap_create": _KernelAccessOpInfo(write_indexes=first_arg),
+    "tt.load": _KernelAccessOpInfo(read_indexes=first_arg),
+    "tt.load_tensor_descriptor": _KernelAccessOpInfo(read_indexes=first_arg),
+    "tt.descriptor_load": _KernelAccessOpInfo(read_indexes=first_arg),
+    "tt.descriptor_reduce": _KernelAccessOpInfo(
+        read_indexes=first_arg, write_indexes=first_arg
+    ),
+    "tt.descriptor_scatter": _KernelAccessOpInfo(write_indexes=first_arg),
+    "tt.descriptor_gather": _KernelAccessOpInfo(read_indexes=first_arg),
+    "ttng.async_tma_copy_global_to_local": _KernelAccessOpInfo(
+        read_indexes=first_two_args
+    ),
+    "ttng.async_tma_copy_local_to_global": _KernelAccessOpInfo(write_indexes=first_arg),
+    "ttng.async_tma_reduce": _KernelAccessOpInfo(
+        read_indexes=first_arg, write_indexes=first_arg
+    ),
+    "ttng.async_tma_scatter": _KernelAccessOpInfo(write_indexes=first_arg),
+    "ttng.async_tma_gather": _KernelAccessOpInfo(read_indexes=first_arg),
+    "tt.elementwise_inline_asm": _KernelAccessOpInfo(ignore_if=lambda op: op.is_pure),
+}
+
+
+def _read_write_indexes(indexes: Sequence[int] | ReadWriteIndexes) -> ReadWriteIndexes:
+    if callable(indexes):
+        return indexes
+    index_tuple = tuple(indexes)
+    return lambda op: index_tuple
+
+
+def register_kernel_access_op(
+    name: str,
+    *,
+    read_indexes: Sequence[int] | ReadWriteIndexes | None = None,
+    write_indexes: Sequence[int] | ReadWriteIndexes | None = None,
+    is_tma_store: bool = False,
+    ignore_if: IgnoreUnknownOp | None = None,
+) -> None:
+    """Register a Triton op for kernel read/write analysis."""
+    if is_tma_store and write_indexes is None:
+        raise AssertionError(
+            f"{name} is marked as a TMA store but has no write indexes"
+        )
+    has_indexes = read_indexes is not None or write_indexes is not None
+    if ignore_if is not None and has_indexes:
+        raise AssertionError(
+            f"{name}: ignore_if cannot be combined with read/write indexes"
+        )
+    _KERNEL_ACCESS_OPS[name] = _KernelAccessOpInfo(
+        read_indexes=(
+            None if read_indexes is None else _read_write_indexes(read_indexes)
+        ),
+        write_indexes=(
+            None if write_indexes is None else _read_write_indexes(write_indexes)
+        ),
+        is_tma_store=is_tma_store,
+        ignore_if=ignore_if,
+    )
+
+
+def unregister_kernel_access_op(name: str) -> None:
+    """
+    Unregister a Triton op from kernel read/write analysis.
+
+    This is mainly useful for tests and temporary backend registrations. It
+    does not reset memoized analysis, so direct analyze_kernel_access callers
+    must reset their own caches.
+    """
+    _KERNEL_ACCESS_OPS.pop(name, None)
+
+
+@MemoizeWithCycleCheck
+def analyze_kernel_access(
+    functions: dict[str, dict[Intermediate, list[Op]]],
+    fn_name: str,
+    num_args: int,
+    tensor_names: tuple[str, ...],
+    tensor_arg_indices: frozenset[int] | None,
+) -> TensorAccesses:
+    """
+    Analyzes the graph to detect which arguments are written to and which are read.
+
+    For writes: traverses from write sinks (tt.store, tt.atomic_cas, etc.) backwards
+    to identify input pointers that are written to.
+
+    For reads: traverses from read operations (tt.load) backwards to identify
+    input pointers that are read from.
+
+    Returns ReadWrites with StarDep objects for each accessed tensor.
+    """
+    from torch._inductor.dependencies import Dep, ReadWrites, StarDep
+
+    write_stack: list[Param | Intermediate] = []
+    read_stack: list[Param | Intermediate] = []
+
     ops = functions[fn_name]
     tma_stores = get_tma_stores(functions, fn_name)
 
@@ -915,8 +1306,9 @@ def analyze_kernel_mutations(
         for op in op_list:
             # If we encounter an operation with effects that cannot be reliably analyzed
             # (e.g. `tt.elementwise_inline_asm`), we assume it does not mutate any input parameters.
-            if op.name in UNKNOWN_OPS:
-                if op.name == "tt.elementwise_inline_asm" and op.is_pure:
+            op_info = _KERNEL_ACCESS_OPS.get(op.name)
+            if op_info is not None and op_info.ignore_if is not None:
+                if op_info.ignore_if(op):
                     continue
                 raise RuntimeError(
                     f"ttir analysis hit an op we do not know how to analyze: {op.name}"
@@ -937,61 +1329,139 @@ def analyze_kernel_mutations(
                         f"got {len(op.args)}"
                     )
                 if op.args[0] in tma_stores:
-                    stack.append(op.args[1])
+                    write_stack.append(op.args[1])
 
             if op.name == "tt.call":
                 if op.fn_call_name not in functions:
                     raise AssertionError(
                         f"Function {op.fn_call_name} not found in functions dict"
                     )
-                mutations = analyze_kernel_mutations(
+                # Create placeholder names for nested function arguments
+                nested_names = tuple(f"_arg{i}" for i in range(len(op.args)))
+
+                # Do not pass tensor_arg_indices, most outer call of
+                # analyze_kernel_access will filter Param nodes.
+                accesses = analyze_kernel_access(
                     functions,
                     # pyrefly: ignore [bad-argument-type]
                     op.fn_call_name,
                     len(op.args),
+                    nested_names,
+                    None,
                 )
-                stack.extend(arg for arg, mutated in zip(op.args, mutations) if mutated)
+                # Map back from StarDep names to args
+                written_set = {dep.name for dep in accesses.read_writes.writes}
+                read_set = {dep.name for dep in accesses.read_writes.reads}
+                for arg, name in zip(op.args, nested_names):
+                    if name in written_set:
+                        write_stack.append(arg)
+                    if name in read_set:
+                        read_stack.append(arg)
             else:
-                stack.extend(op.args[idx] for idx in MUTATION_OPS.get(op.name, []))
+                if op_info is not None and op_info.write_indexes is not None:
+                    write_stack.extend(
+                        op.args[idx] for idx in op_info.write_indexes(op)
+                    )
+                if op_info is not None and op_info.read_indexes is not None:
+                    read_stack.extend(op.args[idx] for idx in op_info.read_indexes(op))
 
-    # The following is an iterative DFS algorithm
-    mutated = [False] * num_args
-    while stack:
-        arg = stack.pop()
-        if arg in visited:
-            continue
+    # For these ops, only the first argument (base pointer) refers to actual
+    # memory. The remaining arguments are shape/stride/offset metadata and
+    # should not be traced during mutation analysis.
+    POINTER_ONLY_OPS = {
+        "tt.make_tensor_ptr",
+        "tt.advance",
+        "tt.make_tensor_descriptor",
+    }
 
-        visited.add(arg)
+    def _find_arg_access_count(
+        initial_stack: list[Param | Intermediate],
+        skip_loads: bool,
+    ) -> dict[int, int]:
+        """DFS traversal to find argument indices that are accessed (and how many times they are accessed)."""
+        access_count = dict()
+        stack = initial_stack[:]
 
-        if isinstance(arg, Param):
-            if arg.idx >= num_args:
-                # This is an argument defined in the kernel, not passed in
-                continue
-            mutated[arg.idx] = True
-        elif isinstance(arg, Intermediate) and not arg.fake():
-            for op in ops[arg]:
-                # Skip arguments to load
-                if op.name != "tt.load":
-                    stack.extend(op.args)
-    return mutated
+        while stack:
+            arg = stack.pop()
+
+            if isinstance(arg, Param):
+                if arg.idx >= num_args:
+                    continue
+                if tensor_arg_indices is not None and arg.idx not in tensor_arg_indices:
+                    continue
+                if arg.idx not in access_count:
+                    access_count[arg.idx] = 1
+                else:
+                    access_count[arg.idx] += 1
+            elif isinstance(arg, Intermediate) and not arg.fake():
+                for op in ops[arg]:
+                    if skip_loads and op.name == "tt.load":
+                        continue
+                    if op.name in POINTER_ONLY_OPS:
+                        stack.append(op.args[0])
+                    else:
+                        stack.extend(op.args)
+
+        return access_count
+
+    write_count = _find_arg_access_count(write_stack, skip_loads=True)
+    read_count = _find_arg_access_count(read_stack, skip_loads=False)
+
+    writes: OrderedSet[Dep] = OrderedSet(
+        StarDep(tensor_names[i]) for i in sorted(write_count.keys())
+    )
+    reads: OrderedSet[Dep] = OrderedSet(
+        StarDep(tensor_names[i]) for i in sorted(read_count.keys())
+    )
+
+    read_writes = ReadWrites(
+        reads=reads,
+        writes=writes,
+        index_exprs=OrderedSet(),
+    )
+
+    def _decide_can_fuse_epilogue():
+        # only do epilogue fusion if the kernel has a single output tensor
+        if len(write_count) != 1:
+            return False
+
+        written_arg_index = next(iter(write_count))
+        # only do epilogue fusion if the written tensor is written exactly once
+        if write_count[written_arg_index] != 1:
+            return False
+
+        written_arg_name = next(iter(writes)).name
+        #  cannot fuse if the kernel also reads from the output buffer
+        if any(read_dep.name == written_arg_name for read_dep in reads):
+            return False
+
+        return True
+
+    can_fuse_epilogue = _decide_can_fuse_epilogue()
+
+    return TensorAccesses(read_writes=read_writes, can_fuse_epilogue=can_fuse_epilogue)
 
 
-def identify_mutated_tensors(
+def identify_accessed_tensors(
     kernel: "TritonKernelType",
     kwargs: dict[str, Any],
     tma_descriptor_metadata: TMADescriptorMetadata,
-) -> list[str]:
+) -> TensorAccesses:
     """
     Given a triton kernel and the arguments for this kernel, this function
     1) Retrieves the TTIR converted version of the kernel from Triton's API.
     2) Parses the TTIR and creates a control flow graph
-    3) Analyzes the graph to detect all input tensor mutations
+    3) Analyzes the graph to detect which input tensors are read and/or written
     """
+
+    from torch._inductor.dependencies import Dep, ReadWrites, StarDep
+    from torch._inductor.ir import TensorBox
 
     ttir_module = None
     functions = None
     try:
-        ttir_module, ordered_tensor_names = generate_ttir(
+        ttir_module, ordered_arg_names = generate_ttir(
             kernel, kwargs, tma_descriptor_metadata
         )
 
@@ -1009,37 +1479,119 @@ def identify_mutated_tensors(
                 f"Kernel name {kernel_fn_name} not found in TTIR kernel name {kernel_name}"
             )
         # Reset the cache between top level invocations
-        # The cache for analyze kernel mutations is mainly used for cycle
+        # The cache for analyze kernel access is mainly used for cycle
         # detection, so each top level invocation needs a clean cache
-        analyze_kernel_mutations.reset()
+        analyze_kernel_access.reset()
         get_tma_stores.reset()
-        mutations = analyze_kernel_mutations(
-            functions, kernel_name, len(ordered_tensor_names)
+
+        # Build frozenset of indices corresponding to tensor args only.
+        # Used to filter out scalars which are transitively captured as mutated
+        # during traversal.
+        tensor_arg_indices = frozenset(
+            i
+            for i, name in enumerate(ordered_arg_names)
+            if isinstance(kwargs.get(name), (Tensor, TensorBox))
         )
 
-        return [
-            ordered_tensor_names[i] for i, mutated in enumerate(mutations) if mutated
-        ]
+        return analyze_kernel_access(
+            functions,
+            kernel_name,
+            len(ordered_arg_names),
+            tuple(ordered_arg_names),
+            tensor_arg_indices,
+        )
     except Exception:
-        import torch._inductor.ir
-
         log.warning(
-            "Encountered an exception in identify_mutated_tensors, assuming every input is mutated",
+            "Encountered an exception in identify_accessed_tensors, assuming every input is mutated",
             exc_info=True,
         )
         if ttir_module is not None:
-            log.debug("TTIR:\n%s", str(ttir_module))
+            log.debug("TTIR:\n%s", ttir_module)
         if functions is not None:
             log.debug("functions:")
             for name, fn in functions.items():
                 log.debug("===\t%s\t===", name)
                 for ret, ops in fn.items():
                     log.debug("%s\t=>\t%s", ret, ops)
-        return [
+
+        all_tensor_names = [
             key
             for key, value in kwargs.items()
-            if isinstance(value, (Tensor, torch._inductor.ir.TensorBox))
+            if isinstance(value, (Tensor, TensorBox))
         ]
+        all_deps = OrderedSet(StarDep(name) for name in all_tensor_names)
+        all_deps = typing.cast(OrderedSet[Dep], all_deps)
+        return TensorAccesses(
+            ReadWrites(
+                reads=all_deps,
+                writes=all_deps,
+                index_exprs=OrderedSet(),
+            ),
+            can_fuse_epilogue=False,
+        )
+
+
+@dataclasses.dataclass
+class TritonStore:
+    store_node: ast.Call
+    store_pointer_node: ast.Expr
+    store_value_node: ast.Expr
+
+
+@dataclasses.dataclass
+class TritonStores:
+    stores: list[TritonStore]
+
+
+@functools.cache
+def identify_triton_stores(source_code: str) -> TritonStores:
+    """
+    Parse Python source code of triton kernel and find all tl.store calls.
+    Returns a TritonStores object containing information about pointer, value, and mask.
+
+    tl.store signature: store(pointer, value, mask=None, boundary_check=(), ...)
+    """
+    return identify_triton_stores_from_ast(ast.parse(source_code))
+
+
+def identify_triton_stores_from_ast(tree: ast.Module) -> TritonStores:
+    stores = []
+
+    def _extract_arg(node, arg_name, positional_index):
+        """
+        Extract an argument from a Call node, checking both positional and keyword args.
+        Returns the AST node for the argument, or None if not found.
+        """
+        # Check positional args first
+        if len(node.args) > positional_index:
+            return node.args[positional_index]
+
+        # Check keyword args
+        for keyword in node.keywords:
+            if keyword.arg == arg_name:
+                return keyword.value
+
+        return None
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call):
+            # Check if this is a tl.store call
+            if (
+                isinstance(node.func, ast.Attribute)
+                and isinstance(node.func.value, ast.Name)
+                and node.func.value.id == "tl"
+                and node.func.attr == "store"
+            ):
+                # Extract required arguments
+                pointer_node = _extract_arg(node, "pointer", 0)
+                value_node = _extract_arg(node, "value", 1)
+
+                if pointer_node is None or value_node is None:
+                    continue
+
+                stores.append(TritonStore(node, pointer_node, value_node))
+
+    return TritonStores(stores=stores)
 
 
 ###############################################################################
@@ -1047,7 +1599,7 @@ def identify_mutated_tensors(
 
 
 # Used for wrapping a Triton Kernel
-class TritonKernelWrapperMutation(HigherOrderOperator):
+class TritonKernelWrapperMutation(UserKernelWrapperHOP):
     def __init__(self) -> None:
         super().__init__("triton_kernel_wrapper_mutation", cacheable=True)
 
@@ -1058,22 +1610,27 @@ class TritonKernelWrapperMutation(HigherOrderOperator):
         grid: list["TritonGridType"],
         tma_descriptor_metadata: TMADescriptorMetadata,
         kwargs: dict[str, Any],
+        launch_kwargs: tuple[str, ...] | None = None,
     ) -> Any:
+        hop_kwargs: dict[str, Any] = {
+            "kernel_idx": kernel_idx,
+            "constant_args_idx": constant_args_idx,
+            "grid": grid,
+            "tma_descriptor_metadata": tma_descriptor_metadata,
+            "kwargs": kwargs,
+        }
+        if launch_kwargs:
+            hop_kwargs["launch_kwargs"] = launch_kwargs
+
         # pyrefly: ignore [missing-attribute]
-        return super().__call__(
-            kernel_idx=kernel_idx,
-            constant_args_idx=constant_args_idx,
-            grid=grid,
-            tma_descriptor_metadata=tma_descriptor_metadata,
-            kwargs=kwargs,
-        )
+        return super().__call__(**hop_kwargs)
 
 
 triton_kernel_wrapper_mutation = TritonKernelWrapperMutation()
 
 
 # Used for wrapping a Triton Kernel in a functional manner
-class TritonKernelWrapperFunctional(HigherOrderOperator):
+class TritonKernelWrapperFunctional(UserKernelWrapperHOP):
     def __init__(self) -> None:
         super().__init__("triton_kernel_wrapper_functional", cacheable=True)
 
@@ -1085,16 +1642,24 @@ class TritonKernelWrapperFunctional(HigherOrderOperator):
         tma_descriptor_metadata: TMADescriptorMetadata,
         kwargs: dict[str, Any],
         tensors_to_clone: list[str],
+        launch_kwargs: tuple[str, ...] | None = None,
+        tensor_bases: dict[str, Tensor] | None = None,
     ) -> dict[str, Any]:
+        hop_kwargs: dict[str, Any] = {
+            "kernel_idx": kernel_idx,
+            "constant_args_idx": constant_args_idx,
+            "grid": grid,
+            "tma_descriptor_metadata": tma_descriptor_metadata,
+            "kwargs": kwargs,
+            "tensors_to_clone": tensors_to_clone,
+        }
+        if tensor_bases:
+            hop_kwargs["tensor_bases"] = tensor_bases
+        if launch_kwargs:
+            hop_kwargs["launch_kwargs"] = launch_kwargs
+
         # pyrefly: ignore [missing-attribute]
-        return super().__call__(
-            kernel_idx=kernel_idx,
-            constant_args_idx=constant_args_idx,
-            grid=grid,
-            tma_descriptor_metadata=tma_descriptor_metadata,
-            kwargs=kwargs,
-            tensors_to_clone=tensors_to_clone,
-        )
+        return super().__call__(**hop_kwargs)
 
 
 triton_kernel_wrapper_functional = TritonKernelWrapperFunctional()
@@ -1112,6 +1677,7 @@ def triton_kernel_wrapper_mutation_dense(
     grid: list["TritonGridType"],
     tma_descriptor_metadata: TMADescriptorMetadata,
     kwargs: dict[str, Any],
+    launch_kwargs: tuple[str, ...] | None = None,
 ) -> None:
     from torch._inductor.codegen.wrapper import user_defined_kernel_grid_fn_code
 
@@ -1141,7 +1707,7 @@ def triton_kernel_wrapper_mutation_dense(
         for k, v in tma_descriptor_metadata.items():
             tensor = kwargs[k]
             if (exp_meta := maybe_unpack_tma_experimental_metadata(v)) is not None:
-                from triton.tools.experimental_descriptor import (  # noqa: F401
+                from triton.tools.experimental_descriptor import (
                     create_1d_tma_descriptor,
                     create_2d_tma_descriptor,
                 )
@@ -1164,11 +1730,12 @@ def triton_kernel_wrapper_mutation_dense(
                     raise AssertionError(
                         f"Failed to unpack stable TMA metadata for key {k}"
                     )
-                from triton.tools.tensor_descriptor import TensorDescriptor
+                block_shape, descriptor_module, descriptor_class = stable_meta
+                descriptor_type = getattr(
+                    importlib.import_module(descriptor_module), descriptor_class
+                )
 
-                block_shape = stable_meta[0]
-
-                kwargs[k] = TensorDescriptor.from_tensor(tensor, block_shape)
+                kwargs[k] = descriptor_type.from_tensor(tensor, block_shape)
 
     # move as many positional arguments from dicts to args as we
     # can to circumvent the bug with the kwargs and pre_/post_hook:
@@ -1179,8 +1746,23 @@ def triton_kernel_wrapper_mutation_dense(
     # avoid mutating the original inputs
     kwargs = kwargs.copy()
     constant_args = constant_args.copy()
+    launch_kwargs = () if launch_kwargs is None else launch_kwargs
     # pyrefly: ignore [missing-attribute]
     for name in kernel.arg_names:
+        if name in launch_kwargs:
+            # Preserve the original kwarg form for launch kwargs. Triton's
+            # binder uses the kwarg to bind the kernel parameter, and
+            # _pack_args still exposes launch kwargs to backend.parse_options()
+            # so the same name may also be parsed as a compiler option.
+            #
+            # Stop positional packing entirely at this point. A later kernel
+            # parameter cannot be safely packed positionally after an earlier
+            # parameter is intentionally left in kwargs/constant_args; doing so
+            # would shift it into the wrong argument slot. Triton accepts the
+            # remaining parameters by keyword, so the only trade-off is that
+            # the triton#5082 workaround no longer applies after this first
+            # backend-option/kernel-parameter overlap.
+            break
         if name in kwargs:
             args.append(kwargs.pop(name))
         elif name in constant_args:
@@ -1192,18 +1774,17 @@ def triton_kernel_wrapper_mutation_dense(
     kernel[grid_fn](*args, **kwargs, **constant_args)
 
 
-@triton_kernel_wrapper_mutation.py_impl(FakeTensorMode)
+@register_fake(triton_kernel_wrapper_mutation, skip_cache=True)
 def triton_kernel_wrapper_mutation_fake_tensor_mode(
-    mode: FakeTensorMode,
     *,
     kernel_idx: int,
     constant_args_idx: int,
     grid: list["TritonGridType"],
     tma_descriptor_metadata: TMADescriptorMetadata,
     kwargs: dict[str, Any],
+    launch_kwargs: tuple[str, ...] | None = None,
 ) -> None:
-    with mode:
-        return None
+    return None
 
 
 @triton_kernel_wrapper_mutation.py_impl(DispatchKey.Meta)
@@ -1214,32 +1795,29 @@ def _(
     grid: list["TritonGridType"],
     tma_descriptor_metadata: TMADescriptorMetadata,
     kwargs: dict[str, Any],
+    launch_kwargs: tuple[str, ...] | None = None,
 ) -> None:
     return None
 
 
-def trace_triton_kernel_wrapper(
-    proxy_mode: ProxyTorchDispatchMode,
-    func_overload: Callable[..., Any],
-    node_args: dict[str, Any],
-) -> Optional[dict[str, Any]]:
-    with disable_proxy_modes_tracing():
-        out = func_overload(**node_args)
-
-    proxy_args = pytree.tree_map(
-        proxy_mode.tracer.unwrap_proxy,  # type: ignore[union-attr]
-        node_args,
-    )
-    out_proxy = proxy_mode.tracer.create_proxy(
-        "call_function",
-        func_overload,
-        (),
-        proxy_args,
-        name=func_overload.__name__ + "_proxy",
-    )
-
-    ret = track_tensor_tree(out, out_proxy, constant=None, tracer=proxy_mode.tracer)
-    return ret
+def _triton_hop_kwargs(
+    kernel_idx: int,
+    constant_args_idx: int,
+    grid: list["TritonGridType"],
+    tma_descriptor_metadata: TMADescriptorMetadata,
+    launch_kwargs: tuple[str, ...] | None,
+) -> dict[str, Any]:
+    """The Triton HOP arguments that the shared helpers pass through unchanged
+    (everything but kwargs, tensors_to_clone and tensor_bases)."""
+    hop_kwargs: dict[str, Any] = {
+        "kernel_idx": kernel_idx,
+        "constant_args_idx": constant_args_idx,
+        "grid": grid,
+        "tma_descriptor_metadata": tma_descriptor_metadata,
+    }
+    if launch_kwargs:
+        hop_kwargs["launch_kwargs"] = launch_kwargs
+    return hop_kwargs
 
 
 @triton_kernel_wrapper_mutation.py_impl(ProxyTorchDispatchMode)
@@ -1251,17 +1829,22 @@ def triton_kernel_wrapper_mutation_proxy_torch_dispatch_mode(
     grid: list["TritonGridType"],
     tma_descriptor_metadata: TMADescriptorMetadata,
     kwargs: dict[str, Any],
+    launch_kwargs: tuple[str, ...] | None = None,
 ) -> None:
-    trace_triton_kernel_wrapper(
+    node_args: dict[str, Any] = {
+        "kernel_idx": kernel_idx,
+        "constant_args_idx": constant_args_idx,
+        "grid": grid,
+        "tma_descriptor_metadata": tma_descriptor_metadata,
+        "kwargs": kwargs,
+    }
+    if launch_kwargs:
+        node_args["launch_kwargs"] = launch_kwargs
+
+    trace_user_kernel_wrapper(
         mode,
         triton_kernel_wrapper_mutation,
-        {
-            "kernel_idx": kernel_idx,
-            "constant_args_idx": constant_args_idx,
-            "grid": grid,
-            "tma_descriptor_metadata": tma_descriptor_metadata,
-            "kwargs": kwargs,
-        },
+        node_args,
     )
 
     return None
@@ -1275,9 +1858,16 @@ def get_mutated_tensors(
 ) -> list[str]:
     kernel = kernel_side_table.get_kernel(kernel_idx)
     constant_args = kernel_side_table.get_constant_args(constant_args_idx)
-    return identify_mutated_tensors(
+    tensor_accesses = identify_accessed_tensors(
         kernel, {**kwargs, **constant_args}, tma_descriptor_metadata
     )
+    # Filter to only tensor kwargs: with Triton 3.7+, ordered_arg_names
+    # includes scalars, so writes may reference non-tensor args like SymInts.
+    return [
+        dep.name
+        for dep in tensor_accesses.read_writes.writes
+        if isinstance(kwargs.get(dep.name), Tensor)
+    ]
 
 
 @triton_kernel_wrapper_mutation.py_functionalize_impl
@@ -1288,43 +1878,24 @@ def triton_kernel_wrapper_mutation_functionalize(
     grid: list["TritonGridType"],
     tma_descriptor_metadata: TMADescriptorMetadata,
     kwargs: dict[str, Any],
+    launch_kwargs: tuple[str, ...] | None = None,
 ) -> None:
-    unwrapped_kwargs = ctx.unwrap_tensors(kwargs)  # type: ignore[arg-type]
+    hop_kwargs = _triton_hop_kwargs(
+        kernel_idx, constant_args_idx, grid, tma_descriptor_metadata, launch_kwargs
+    )
     # TODO(oulgen): Preexisting bug, if two kernel inputs are views of each
     # other, and one gets mutated in kernel, and later another gets mutated,
     # they are no longer equal. Fix this by graph breaking on this condition
     # earlier in dynamo.
-    tensors_to_clone = get_mutated_tensors(
-        kernel_idx, constant_args_idx, unwrapped_kwargs, tma_descriptor_metadata
+    functionalize_mutation_hop(
+        ctx,
+        triton_kernel_wrapper_functional,
+        lambda unwrapped_kwargs: get_mutated_tensors(
+            kernel_idx, constant_args_idx, unwrapped_kwargs, tma_descriptor_metadata
+        ),
+        hop_kwargs=hop_kwargs,
+        kwargs=kwargs,
     )
-    with ctx.redispatch_to_next():
-        unwrapped_outputs = triton_kernel_wrapper_functional(
-            kernel_idx=kernel_idx,
-            constant_args_idx=constant_args_idx,
-            grid=grid,
-            tma_descriptor_metadata=tma_descriptor_metadata,
-            kwargs=unwrapped_kwargs,
-            tensors_to_clone=tensors_to_clone,
-        )
-
-    if not set(unwrapped_outputs.keys()).issubset(set(kwargs.keys())):
-        raise AssertionError(
-            f"Output keys {set(unwrapped_outputs.keys())} not subset of input keys {set(kwargs.keys())}"
-        )
-    for key, output_arg in unwrapped_outputs.items():
-        if not isinstance(output_arg, Tensor):
-            continue
-        input_arg = kwargs[key]
-        if not isinstance(input_arg, Tensor):
-            raise AssertionError(
-                f"Expected input_arg for key {key} to be a Tensor, got {type(input_arg)}"
-            )
-
-        ctx.replace(input_arg, output_arg)
-        # indicate that above replace is hidden from autograd
-        ctx.mark_mutation_hidden_from_autograd(input_arg)
-        ctx.commit_update(input_arg)
-        ctx.sync(input_arg)
     return None
 
 
@@ -1337,28 +1908,23 @@ def triton_kernel_wrapper_functional_dense(
     tma_descriptor_metadata: TMADescriptorMetadata,
     kwargs: dict[str, Any],
     tensors_to_clone: list[str],
+    launch_kwargs: tuple[str, ...] | None = None,
+    tensor_bases: dict[str, Tensor] | None = None,
 ) -> dict[str, Any]:
-    # TODO(oulgen): For performance reasons, we want to ensure that these
-    # `clone_preserve_strides` calls are never executed at runtime
-    # (inductor should always optimize them away).
-    # Requires https://github.com/pytorch/pytorch/issues/109240
-    kwargs = {
-        key: (clone_preserve_strides(val) if key in tensors_to_clone else val)
-        for key, val in kwargs.items()
-    }
-    triton_kernel_wrapper_mutation(
-        kernel_idx=kernel_idx,
-        constant_args_idx=constant_args_idx,
-        grid=grid,
-        tma_descriptor_metadata=tma_descriptor_metadata,
-        kwargs=kwargs,
+    hop_kwargs = _triton_hop_kwargs(
+        kernel_idx, constant_args_idx, grid, tma_descriptor_metadata, launch_kwargs
     )
-    return {key: val for key, val in kwargs.items() if key in tensors_to_clone}
+    return functional_hop_dense(
+        triton_kernel_wrapper_mutation,
+        hop_kwargs=hop_kwargs,
+        kwargs=kwargs,
+        tensors_to_clone=tensors_to_clone,
+        tensor_bases=tensor_bases,
+    )
 
 
-@triton_kernel_wrapper_functional.py_impl(FakeTensorMode)
+@register_fake(triton_kernel_wrapper_functional, skip_cache=True)
 def triton_kernel_wrapper_functional_fake_tensor_mode(
-    mode: FakeTensorMode,
     *,
     kernel_idx: int,
     constant_args_idx: int,
@@ -1366,17 +1932,12 @@ def triton_kernel_wrapper_functional_fake_tensor_mode(
     tma_descriptor_metadata: TMADescriptorMetadata,
     kwargs: dict[str, Any],
     tensors_to_clone: list[str],
+    launch_kwargs: tuple[str, ...] | None = None,
+    tensor_bases: dict[str, Tensor] | None = None,
 ) -> dict[str, Any]:
-    # TODO(oulgen): For performance reasons, we want to ensure that these
-    # `clone_preserve_strides` calls are never executed at runtime
-    # (inductor should always optimize them away).
-    # Requires https://github.com/pytorch/pytorch/issues/109240
-    with mode:
-        return {
-            key: clone_preserve_strides(val)
-            for key, val in kwargs.items()
-            if key in tensors_to_clone
-        }
+    return functional_hop_fake(
+        kwargs=kwargs, tensors_to_clone=tensors_to_clone, tensor_bases=tensor_bases
+    )
 
 
 @triton_kernel_wrapper_functional.py_impl(ProxyTorchDispatchMode)
@@ -1389,21 +1950,29 @@ def triton_kernel_wrapper_functional_proxy_torch_dispatch_mode(
     tma_descriptor_metadata: TMADescriptorMetadata,
     kwargs: dict[str, Any],
     tensors_to_clone: list[str],
+    launch_kwargs: tuple[str, ...] | None = None,
+    tensor_bases: dict[str, Tensor] | None = None,
 ) -> dict[str, Any]:
-    ret = trace_triton_kernel_wrapper(
+    node_args: dict[str, Any] = {
+        "kernel_idx": kernel_idx,
+        "constant_args_idx": constant_args_idx,
+        "grid": grid,
+        "tma_descriptor_metadata": tma_descriptor_metadata,
+        "kwargs": kwargs,
+        "tensors_to_clone": tensors_to_clone,
+    }
+    if tensor_bases:
+        node_args["tensor_bases"] = tensor_bases
+    if launch_kwargs:
+        node_args["launch_kwargs"] = launch_kwargs
+
+    ret = trace_user_kernel_wrapper(
         mode,
         triton_kernel_wrapper_functional,
-        {
-            "kernel_idx": kernel_idx,
-            "constant_args_idx": constant_args_idx,
-            "grid": grid,
-            "tma_descriptor_metadata": tma_descriptor_metadata,
-            "kwargs": kwargs,
-            "tensors_to_clone": tensors_to_clone,
-        },
+        node_args,
     )
     if ret is None:
-        raise AssertionError("trace_triton_kernel_wrapper returned None")
+        raise AssertionError("trace_user_kernel_wrapper returned None")
     return ret
 
 
@@ -1416,49 +1985,69 @@ def triton_kernel_wrapper_functional_functionalize(
     tma_descriptor_metadata: TMADescriptorMetadata,
     kwargs: dict[str, Any],
     tensors_to_clone: list[str],
+    launch_kwargs: tuple[str, ...] | None = None,
+    tensor_bases: dict[str, Tensor] | None = None,
 ) -> dict[str, Any]:
-    unwrapped_kwargs = ctx.unwrap_tensors(kwargs)  # type: ignore[arg-type]
-    with ctx.redispatch_to_next():
-        outputs = triton_kernel_wrapper_functional(
-            kernel_idx=kernel_idx,
-            constant_args_idx=constant_args_idx,
-            grid=grid,
-            tma_descriptor_metadata=tma_descriptor_metadata,
-            kwargs=unwrapped_kwargs,
-            tensors_to_clone=tensors_to_clone,
+    hop_kwargs = _triton_hop_kwargs(
+        kernel_idx, constant_args_idx, grid, tma_descriptor_metadata, launch_kwargs
+    )
+    return functionalize_functional_hop(
+        ctx,
+        triton_kernel_wrapper_functional,
+        hop_kwargs=hop_kwargs,
+        kwargs=kwargs,
+        tensors_to_clone=tensors_to_clone,
+        tensor_bases=tensor_bases,
+    )
+
+
+register_user_kernel_hop_dispatch(
+    triton_kernel_wrapper_mutation, triton_kernel_wrapper_functional
+)
+
+
+def get_triton_kernel_name(hop_kwargs: Mapping[str, Any]) -> str:
+    from triton.runtime.autotuner import Autotuner
+    from triton.runtime.jit import JITFunction
+
+    from torch._inductor import config
+
+    kernel = kernel_side_table.get_kernel(hop_kwargs["kernel_idx"])
+    if isinstance(kernel, JITFunction):
+        return kernel.fn.__name__
+    elif isinstance(kernel, Autotuner):
+        if config.is_fbcode():
+            # Autotuner has different implementations for AMD and NV
+            import torch
+
+            if torch.version.hip is None:
+                return kernel.base_fn.__name__
+            else:
+                return kernel.fn.__name__
+        else:
+            return kernel.base_fn.__name__
+    else:
+        raise AssertionError("Unknown triton kernel type")
+
+
+def get_triton_layout_constraint() -> UserKernelLayoutConstraint:
+    from torch._inductor import config
+
+    # The config module does not check values against their Literal type.
+    constraint = config.triton_kernel_default_layout_constraint
+    if constraint not in typing.get_args(UserKernelLayoutConstraint):
+        raise RuntimeError(
+            f"Unknown triton_kernel_default_layout_constraint: {constraint}"
         )
-        return ctx.wrap_tensors(outputs)  # type: ignore[return-value,arg-type]
+    return constraint
 
-
-triton_kernel_wrapper_mutation.fallthrough(DispatchKey.PythonDispatcher)  # type: ignore[attr-defined]
-triton_kernel_wrapper_mutation.fallthrough(DispatchKey.PythonTLSSnapshot)  # type: ignore[attr-defined]
-triton_kernel_wrapper_mutation.fallthrough(DispatchKey.ADInplaceOrView)
-triton_kernel_wrapper_mutation.fallthrough(DispatchKey.BackendSelect)
-triton_kernel_wrapper_mutation.fallthrough(DispatchKey.AutocastCPU)  # type: ignore[attr-defined]
-triton_kernel_wrapper_mutation.fallthrough(DispatchKey.AutocastCUDA)  # type: ignore[attr-defined]
-triton_kernel_wrapper_mutation.fallthrough(DispatchKey.AutogradCUDA)
-triton_kernel_wrapper_mutation.fallthrough(DispatchKey.AutogradCPU)
-
-triton_kernel_wrapper_functional.fallthrough(DispatchKey.PythonDispatcher)  # type: ignore[attr-defined]
-triton_kernel_wrapper_functional.fallthrough(DispatchKey.PythonTLSSnapshot)  # type: ignore[attr-defined]
-triton_kernel_wrapper_functional.fallthrough(DispatchKey.ADInplaceOrView)
-triton_kernel_wrapper_functional.fallthrough(DispatchKey.BackendSelect)
-triton_kernel_wrapper_functional.fallthrough(DispatchKey.AutocastCPU)  # type: ignore[attr-defined]
-triton_kernel_wrapper_functional.fallthrough(DispatchKey.AutocastCUDA)  # type: ignore[attr-defined]
-triton_kernel_wrapper_functional.fallthrough(DispatchKey.AutogradCUDA)
-triton_kernel_wrapper_functional.fallthrough(DispatchKey.AutogradCUDA)
-triton_kernel_wrapper_functional.fallthrough(DispatchKey.AutogradCPU)
-
-# Adds SAC support for triton ops
-redirect_to_mode(triton_kernel_wrapper_mutation, _CachingTorchDispatchMode)
-redirect_to_mode(triton_kernel_wrapper_mutation, _CachedTorchDispatchMode)
 
 ###############################################################################
 # The "TritonHOPifier": a class that transforms a call to a triton kernel into
 # a call to the triton_kernel_wrapper_mutation HOP.
 
 
-class TritonHOPifier:
+class TritonHOPifier(UserKernelHOPifier):
     """Orchestrator for converting a user-defined triton kernel into a call
     to the triton_kernel_wrapper_mutation HOP.
 
@@ -1478,30 +2067,31 @@ class TritonHOPifier:
     TritonHOPifier is an abstract class that can be overridden by its subclasses.
     """
 
-    def raise_unsupported(self, msg: str) -> Never:
+    def is_callable(self, maybe_callable: object) -> bool:
         raise NotImplementedError("abstract method")
 
-    def is_callable(self, maybe_callable: Any) -> bool:
-        raise NotImplementedError("abstract method")
-
-    def get_value(self, val: Any) -> Any:
-        raise NotImplementedError("abstract method")
+    @staticmethod
+    def get_kernel_source(
+        variable: "TritonKernelVariable | TraceableTritonKernelWrapper",
+    ) -> "Source | None":
+        kernel_source = getattr(variable, "kernel_source", None)
+        if kernel_source is None:
+            kernel_source = getattr(variable, "source", None)
+        return kernel_source
 
     def call_grid(  # type: ignore[no-untyped-def]
         self,
         grid,
         meta,
         tx,
-    ) -> Union[tuple[Union[int, sympy.Expr, SymInt], ...], tuple["Proxy", ...]]:
+    ) -> tuple[int | sympy.Expr | SymInt, ...] | tuple["Proxy", ...]:
         raise NotImplementedError("abstract method")
 
     def wrap_user_defined_obj(
         self,
         user_obj: Any,
-        tx: Optional["InstructionTranslator"],
-        variable: Optional[
-            Union["TritonKernelVariable", "TraceableTritonKernelWrapper"]
-        ],
+        tx: Optional["InstructionTranslatorBase"],
+        variable: Union["TritonKernelVariable", "TraceableTritonKernelWrapper"] | None,
         name: str,
     ) -> Any:
         raise NotImplementedError("abstract method")
@@ -1511,15 +2101,13 @@ class TritonHOPifier:
         user_fn: Callable[..., Any],
         args: list,
         kwargs: dict,
-        tx: Optional["InstructionTranslator"],
-        variable: Optional[
-            Union["TritonKernelVariable", "TraceableTritonKernelWrapper"]
-        ],
+        tx: Optional["InstructionTranslatorBase"],
+        variable: Union["TritonKernelVariable", "TraceableTritonKernelWrapper"] | None,
     ) -> Any:
         raise NotImplementedError("abstract method")
 
     def maybe_unpack_configs(
-        self, configs: list["TritonConfig"], tx: Optional["InstructionTranslator"]
+        self, configs: list["TritonConfig"], tx: Optional["InstructionTranslatorBase"]
     ) -> list["TritonConfig"]:
         raise NotImplementedError("abstract method")
 
@@ -1529,15 +2117,15 @@ class TritonHOPifier:
     @staticmethod
     def do_prune_configs(  # type: ignore[no-untyped-def]
         autotuner: "TritonAutotunerType",
-        early_config_prune: Optional[Callable],
-        perf_model: Optional[Callable],
+        early_config_prune: Callable | None,
+        perf_model: Callable | None,
         top_k: float,
         configs: list,
         named_args: dict,
         kwargs: dict,
     ) -> list["TritonConfig"]:
         # Reimplement autotuner.prune_configs(...) here
-        # see: https://github.com/triton-lang/triton/blob/e57b46897191b3b3061c78d0d60e58e94be565b6/python/triton/runtime/autotuner.py   # noqa: E501,B950
+        # see: https://github.com/triton-lang/triton/blob/e57b46897191b3b3061c78d0d60e58e94be565b6/python/triton/runtime/autotuner.py
         # We do this to avoid calling prune_configs, which in turn calls early_config_prune and perf_model
         # These are both user-defined functions which can contain side effects, so we want to sandbox them in Dynamo
 
@@ -1576,20 +2164,22 @@ class TritonHOPifier:
         variable,
         grids,
         combined_args: dict[str, Any],
+        launch_kwargs: tuple[str, ...],
+        kernel_arg_names: set[str],
         tx,
     ) -> Optional["ConstantVariable"]:
         raise NotImplementedError("abstract method")
 
     def check_grid(  # type: ignore[no-untyped-def]
         self, grid
-    ) -> Union[tuple[Union[int, sympy.Expr, SymInt], ...], tuple["Proxy", ...]]:
+    ) -> tuple[int | sympy.Expr | SymInt, ...] | tuple["Proxy", ...]:
         raise NotImplementedError("abstract method")
 
     def init_variable(
         self,
         variable: Union["TraceableTritonKernelWrapper", "TritonKernelVariable"],
         kernel: "TritonKernelType",
-        kernel_idx: Optional[int],
+        kernel_idx: int | None,
         grid: Optional["TritonGridType"],
     ) -> None:
         from triton.runtime.autotuner import Autotuner
@@ -1619,7 +2209,7 @@ class TritonHOPifier:
             # The call to get_first_attr is to maintain backward-compatibility.
 
             def defaults_ok(
-                attr: str, alternates: tuple[str, ...], values: tuple[Any, ...]
+                attr: str, alternates: tuple[str, ...], values: tuple[object, ...]
             ) -> bool:
                 if attr not in defaults:
                     return True
@@ -1664,6 +2254,21 @@ class TritonHOPifier:
                     "pre_hook and post_hook are not supported in triton.Autotune or triton.Config"
                 )
 
+    def recreate_variable(
+        self,
+        variable: "TritonKernelVariable | TraceableTritonKernelWrapper",
+        *,
+        kernel: "TritonKernelType",
+        kernel_idx: int | None,
+        grid: "TritonGridType | None",
+    ) -> "TritonKernelVariable | TraceableTritonKernelWrapper":
+        return type(variable)(
+            kernel=kernel,
+            kernel_idx=kernel_idx,
+            grid=grid,
+            kernel_source=self.get_kernel_source(variable),
+        )
+
     def call_getitem(
         self,
         variable: Union["TritonKernelVariable", "TraceableTritonKernelWrapper"],
@@ -1676,7 +2281,8 @@ class TritonHOPifier:
                 "Triton kernels should be called with only a single grid"
             )
 
-        return type(variable)(
+        return self.recreate_variable(
+            variable,
             kernel=variable.kernel,
             kernel_idx=variable.kernel_idx,
             grid=args[0],
@@ -1687,7 +2293,7 @@ class TritonHOPifier:
         variable: Union["TritonKernelVariable", "TraceableTritonKernelWrapper"],
         args: Sequence[Any],
         kwargs: dict[str, Any],
-        tx: Optional["InstructionTranslator"],
+        tx: Optional["InstructionTranslatorBase"],
     ) -> Optional["ConstantVariable"]:
         if "grid" not in kwargs:
             self.raise_unsupported("Triton kernel requires to be called with a grid")
@@ -1695,8 +2301,11 @@ class TritonHOPifier:
         kwargs.pop("warmup", None)
         # rewrite kernel.run(*args, grid=grid) to kernel[grid](*args)
         return self.call_triton_kernel(
-            type(variable)(
-                kernel=variable.kernel, kernel_idx=variable.kernel_idx, grid=grid
+            self.recreate_variable(
+                variable,
+                kernel=variable.kernel,
+                kernel_idx=variable.kernel_idx,
+                grid=grid,
             ),
             args,
             kwargs,
@@ -1708,7 +2317,7 @@ class TritonHOPifier:
         variable: Union["TritonKernelVariable", "TraceableTritonKernelWrapper"],
         args: Sequence[Any],
         kwargs: dict[str, Any],
-        tx: Optional["InstructionTranslator"],
+        tx: Optional["InstructionTranslatorBase"],
     ) -> Optional["ConstantVariable"]:
         from triton import JITFunction
         from triton.runtime.autotuner import autotune, Autotuner, Config, Heuristics
@@ -1737,6 +2346,8 @@ class TritonHOPifier:
                 )
 
             iter_kernel = iter_kernel.fn
+
+        jit_arg_names = set(iter_kernel.arg_names)
 
         # Process the @triton.heuristics decorator:
         # - We know there is only 1 autotuner decorator here
@@ -1794,14 +2405,23 @@ class TritonHOPifier:
             prune_configs_by = {
                 "perf_model": variable.kernel.perf_model,
                 "early_config_prune": variable.kernel.early_config_prune,
-                "configs_top_k": variable.kernel.configs_top_k,
+                "top_k": variable.kernel.configs_top_k,
             }
             new_kernel = autotune(
-                configs=new_configs, key=[], prune_configs_by=prune_configs_by
+                configs=new_configs,
+                key=[],
+                prune_configs_by=prune_configs_by,
+                reset_to_zero=get_reset_to_zero_args(variable.kernel),
+                restore_value=get_restore_value_args(variable.kernel),
             )(iter_kernel)
             # create a new variable to contain the new (wrapped) kernel;
             # skip kernel_idx to get a new record in the kernel side table
-            new_var = type(variable)(new_kernel, None, variable.grid)
+            new_var = self.recreate_variable(
+                variable,
+                kernel=new_kernel,
+                kernel_idx=None,
+                grid=variable.grid,
+            )
             return self.call_triton_kernel(new_var, args, kwargs, tx)
 
         SPECIAL_CONFIG_NAMES = {
@@ -1831,11 +2451,15 @@ class TritonHOPifier:
                 prune_configs_by = {
                     "perf_model": variable.kernel.perf_model,
                     "early_config_prune": variable.kernel.early_config_prune,
-                    "configs_top_k": variable.kernel.configs_top_k,
+                    "top_k": variable.kernel.configs_top_k,
                 }
 
                 new_kernel = autotune(
-                    configs=new_configs, key=[], prune_configs_by=prune_configs_by
+                    configs=new_configs,
+                    key=[],
+                    prune_configs_by=prune_configs_by,
+                    reset_to_zero=get_reset_to_zero_args(variable.kernel),
+                    restore_value=get_restore_value_args(variable.kernel),
                 )(variable.kernel.fn)
             else:
                 # if there is no Autotuner, wrap the kernel into a
@@ -1846,13 +2470,18 @@ class TritonHOPifier:
 
             # create a new variable to contain the new (wrapped) kernel;
             # skip kernel_idx to get a new record in the kernel side table
-            new_var = type(variable)(new_kernel, None, variable.grid)
+            new_var = self.recreate_variable(
+                variable,
+                kernel=new_kernel,
+                kernel_idx=None,
+                grid=variable.grid,
+            )
             return self.call_triton_kernel(new_var, args, kwargs, tx)
 
         if isinstance(variable.kernel, Autotuner):
             special_param_names = []
             for name in SPECIAL_CONFIG_NAMES:
-                if name in variable.kernel.fn.arg_names:
+                if name in jit_arg_names:
                     special_param_names.append(name)
 
             if special_param_names:
@@ -1880,17 +2509,26 @@ class TritonHOPifier:
                     prune_configs_by = {
                         "perf_model": variable.kernel.perf_model,
                         "early_config_prune": variable.kernel.early_config_prune,
-                        "configs_top_k": variable.kernel.configs_top_k,
+                        "top_k": variable.kernel.configs_top_k,
                     }
 
                     new_kernel = autotune(
-                        configs=new_configs, prune_configs_by=prune_configs_by, key=[]
+                        configs=new_configs,
+                        prune_configs_by=prune_configs_by,
+                        key=[],
+                        reset_to_zero=get_reset_to_zero_args(variable.kernel),
+                        restore_value=get_restore_value_args(variable.kernel),
                     )(variable.kernel.fn)
-                    new_var = type(variable)(new_kernel, None, variable.grid)
+                    new_var = self.recreate_variable(
+                        variable,
+                        kernel=new_kernel,
+                        kernel_idx=None,
+                        grid=variable.grid,
+                    )
                     return self.call_triton_kernel(new_var, args, kwargs, tx)
 
         # These are the default values in upstream Triton
-        # see: https://github.com/triton-lang/triton/blob/e57b46897191b3b3061c78d0d60e58e94be565b6/python/triton/runtime/autotuner.py # noqa: E501,B950
+        # see: https://github.com/triton-lang/triton/blob/e57b46897191b3b3061c78d0d60e58e94be565b6/python/triton/runtime/autotuner.py
         default_perf_model = None
         default_early_config_prune = None
 
@@ -1943,16 +2581,66 @@ class TritonHOPifier:
 
             # after pruning the configs, create a new autotuner object with
             # these configs and recurse.
-            new_kernel = autotune(configs=pruned_configs, key=[])(variable.kernel.fn)
+            new_kernel = autotune(
+                configs=pruned_configs,
+                key=[],
+                reset_to_zero=get_reset_to_zero_args(variable.kernel),
+                restore_value=get_restore_value_args(variable.kernel),
+            )(variable.kernel.fn)
             # create a new variable to contain the new (wrapped) kernel;
             # skip kernel_idx to get a new record in the kernel side table
-            new_var = type(variable)(new_kernel, None, variable.grid)
+            new_var = self.recreate_variable(
+                variable,
+                kernel=new_kernel,
+                kernel_idx=None,
+                grid=variable.grid,
+            )
             return self.call_triton_kernel(new_var, args, kwargs, tx)
 
-        # Both for grid's meta as well as for the kernel, we need combined
-        # args and kwargs combined and normalized
+        # Triton passes launch kwargs to backend.parse_options(), even when a
+        # kwarg also binds a kernel parameter. Preserve the launch-site names;
+        # values stay in combined_args_raw so Inductor materializes backend
+        # options only after the target backend is known.
+        launch_kwargs = tuple(kwargs)
 
-        combined_args_raw = {**dict(zip(variable.kernel.arg_names, args)), **kwargs}
+        if isinstance(variable.kernel, Autotuner):
+            config_kwarg_names = set().union(
+                *(set(config.kwargs) for config in variable.kernel.configs)
+            )
+            # Eager Triton launches with config.all_kwargs(), which includes a
+            # set maxnreg, so a launch kwarg maxnreg is a duplicate there too.
+            if any(
+                getattr(config, "maxnreg", None) is not None
+                for config in variable.kernel.configs
+            ):
+                config_kwarg_names.add("maxnreg")
+            config_conflicts = sorted(set(launch_kwargs) & config_kwarg_names)
+            if config_conflicts:
+                self.raise_unsupported(
+                    "Triton launch kwargs conflict with autotune config kwargs: "
+                    f"{config_conflicts!r}."
+                )
+
+        positional_arg_names = iter_kernel.arg_names[: len(args)]
+        if len(args) > len(iter_kernel.arg_names):
+            self.raise_unsupported(
+                f"{iter_kernel.__name__}() takes {len(iter_kernel.arg_names)} "
+                f"positional arguments but {len(args)} were given"
+            )
+
+        duplicate_kwargs = sorted(set(positional_arg_names) & set(kwargs))
+        if duplicate_kwargs:
+            self.raise_unsupported(
+                f"{iter_kernel.__name__}() got multiple values for argument "
+                f"{duplicate_kwargs[0]!r}"
+            )
+
+        # Both for grid's meta as well as for the kernel, we need combined
+        # args and launch kwargs combined and normalized. Non-signature launch
+        # kwargs are included here so Inductor can later recover their values
+        # when materializing target-specific backend options.
+
+        combined_args_raw = {**dict(zip(iter_kernel.arg_names, args)), **kwargs}
 
         # precompute the grid for the kernel
         configs = (
@@ -2015,7 +2703,9 @@ class TritonHOPifier:
                     combined_args_raw[arg_name] = variable.specialize_symbolic(
                         combined_args_raw[arg_name]
                     )
-        return self.call_HOP(variable, grids, combined_args_raw, tx)
+        return self.call_HOP(
+            variable, grids, combined_args_raw, launch_kwargs, jit_arg_names, tx
+        )
 
 
 ###############################################################################
@@ -2027,7 +2717,7 @@ class TracingTritonHOPifier(TritonHOPifier):
     def raise_unsupported(self, msg: str) -> Never:
         raise RuntimeError(msg)
 
-    def is_callable(self, maybe_callable: Any) -> bool:
+    def is_callable(self, maybe_callable: object) -> bool:
         return callable(maybe_callable)
 
     def get_value(self, val: Any) -> Any:
@@ -2038,7 +2728,7 @@ class TracingTritonHOPifier(TritonHOPifier):
         grid: "TritonGridCallableType",
         meta: "TritonMetaParamsType",
         tx: None,
-    ) -> tuple[Union[int, sympy.Expr, SymInt], ...]:
+    ) -> tuple[int | sympy.Expr | SymInt, ...]:
         if tx is not None:
             raise AssertionError("tx must be None for TracingTritonHOPifier")
         if not isinstance(meta, dict):
@@ -2050,10 +2740,8 @@ class TracingTritonHOPifier(TritonHOPifier):
     def wrap_user_defined_obj(
         self,
         user_obj: Any,
-        tx: Optional["InstructionTranslator"],
-        variable: Optional[
-            Union["TritonKernelVariable", "TraceableTritonKernelWrapper"]
-        ],
+        tx: Optional["InstructionTranslatorBase"],
+        variable: Union["TritonKernelVariable", "TraceableTritonKernelWrapper"] | None,
         name: str,
     ) -> Any:
         if tx is not None:
@@ -2065,10 +2753,8 @@ class TracingTritonHOPifier(TritonHOPifier):
         user_fn: Callable[..., Any],
         args: list,
         kwargs: dict,
-        tx: Optional["InstructionTranslator"],
-        variable: Optional[
-            Union["TritonKernelVariable", "TraceableTritonKernelWrapper"]
-        ],
+        tx: Optional["InstructionTranslatorBase"],
+        variable: Union["TritonKernelVariable", "TraceableTritonKernelWrapper"] | None,
     ) -> Any:
         if not isinstance(args, list):
             raise AssertionError(f"args must be a list, got {type(args)}")
@@ -2079,7 +2765,7 @@ class TracingTritonHOPifier(TritonHOPifier):
         return user_fn(*args, **kwargs)
 
     def maybe_unpack_configs(
-        self, configs: list["TritonConfig"], tx: Optional["InstructionTranslator"]
+        self, configs: list["TritonConfig"], tx: Optional["InstructionTranslatorBase"]
     ) -> list["TritonConfig"]:
         if not isinstance(configs, list):
             raise AssertionError(f"configs must be a list, got {type(configs)}")
@@ -2091,7 +2777,7 @@ class TracingTritonHOPifier(TritonHOPifier):
     def check_grid(
         self,
         grid: "TritonGridType",
-    ) -> tuple[Union[int, sympy.Expr, SymInt], ...]:
+    ) -> tuple[int | sympy.Expr | SymInt, ...]:
         if not isinstance(grid, collections.abc.Sequence):
             raise RuntimeError(
                 "wrap_triton can only handle grids that resolve to Sequence[int]."
@@ -2107,24 +2793,36 @@ class TracingTritonHOPifier(TritonHOPifier):
         Some args cannot be stored in the FX graph.
         Put them in the side table.
         """
+        return store_non_graphable_args(kernel_side_table, combined_args)
 
-        def is_graphable(val: Any) -> bool:
-            return isinstance(val, (fx.node.base_types, fx.Node))
-
-        non_graphable_args = {
-            k: v for k, v in combined_args.items() if not is_graphable(v)
-        }
-        graphable_args = {k: v for k, v in combined_args.items() if is_graphable(v)}
-
-        constant_args_idx = kernel_side_table.add_constant_args(non_graphable_args)
-
-        return graphable_args, constant_args_idx
+    def is_dynamic_backend_option(self, value: object) -> bool:
+        # Backend options are compile-time values. In proxy tracing, a value can
+        # be a Proxy/Node directly or be nested inside a tuple/list option such
+        # as backend_option=(sym_size,). Reject those unless the name is later
+        # identified as a real kernel parameter.
+        leaves, _ = pytree.tree_flatten(value)
+        return any(
+            isinstance(
+                leaf,
+                (
+                    fx.Node,
+                    fx.Proxy,
+                    Tensor,
+                    SymInt,
+                    SymBool,
+                    SymFloat,
+                ),
+            )
+            for leaf in leaves
+        )
 
     def call_HOP(
         self,
         variable: "TraceableTritonKernelWrapper",
         grids: list["TritonGridTupleType"],
         combined_args: dict[str, Any],
+        launch_kwargs: tuple[str, ...],
+        kernel_arg_names: set[str],
         tx: None,
     ) -> None:
         if tx is not None:
@@ -2134,7 +2832,38 @@ class TracingTritonHOPifier(TritonHOPifier):
                 f"Expected TraceableTritonKernelWrapper, got {type(variable)}"
             )
 
+        # Only tensors can be passed as non-const args in the fx graph, so replace
+        # host-side TMA descriptors with their base tensors and carry the descriptor
+        # metadata alongside, mirroring what Dynamo does. Without this the descriptor
+        # would be stashed as an opaque constant arg and downstream consumers (TTIR
+        # generation, Inductor codegen) would not recognize it as a TMA descriptor.
+        combined_args = dict(combined_args)
+        tma_descriptor_metadata: TMADescriptorMetadata = {}
+        for k in list(combined_args.keys()):
+            if (
+                unpacked := maybe_unpack_host_tma_descriptor(combined_args[k])
+            ) is not None:
+                tensor, metadata = unpacked
+                combined_args[k] = tensor
+                tma_descriptor_metadata[k] = metadata
+
         graphable_args, constant_args_idx = self.store_non_graphable_args(combined_args)
+        # launch_kwargs records the names passed as kwargs at the Triton launch
+        # site. A non-kernel launch kwarg can only be a compiler option, so it
+        # must be concrete before entering the graph. Kernel launch kwargs may
+        # also be compiler options, but that target-specific check happens in
+        # Inductor after backend.parse_options().
+        non_const_options = [
+            k
+            for k in launch_kwargs
+            if k not in kernel_arg_names
+            and self.is_dynamic_backend_option(combined_args[k])
+        ]
+        if non_const_options:
+            self.raise_unsupported(
+                "Triton backend options must be concrete values: "
+                f"{sorted(non_const_options)!r}."
+            )
 
         if not isinstance(variable.kernel_idx, int):
             raise AssertionError(
@@ -2144,10 +2873,9 @@ class TracingTritonHOPifier(TritonHOPifier):
             kernel_idx=variable.kernel_idx,
             constant_args_idx=constant_args_idx,
             grid=grids,  # type: ignore[arg-type]
-            # TMA descriptor capturing not yet
-            # supported in non-dynamo tracing
-            tma_descriptor_metadata={},
+            tma_descriptor_metadata=tma_descriptor_metadata,
             kwargs=graphable_args,
+            launch_kwargs=launch_kwargs,
         )
 
 
@@ -2156,17 +2884,20 @@ tracing_triton_hopifier_singleton = TracingTritonHOPifier()
 
 class TraceableTritonKernelWrapper:
     kernel: "TritonKernelType"
-    kernel_idx: Optional[int]
+    kernel_idx: int | None
     grid: Optional["TritonGridType"]
+    kernel_source: "Source | None"
 
     def __init__(
         self,
         kernel: "TritonKernelType",
-        kernel_idx: Optional[int],
+        kernel_idx: int | None,
         grid: Optional["TritonGridType"],
+        kernel_source: "Source | None" = None,
     ) -> None:
         self.kernel = None
         self.grid = None
+        self.kernel_source = kernel_source
         tracing_triton_hopifier_singleton.init_variable(self, kernel, kernel_idx, grid)
         if self.kernel is None:
             raise AssertionError("kernel was not initialized properly")
@@ -2205,3 +2936,22 @@ class TraceableTritonKernelWrapper:
         if isinstance(arg, (torch.SymInt, torch.SymBool, torch.SymFloat)):
             return guard_scalar(arg)
         return arg
+
+
+register_user_kernel_hop(
+    UserKernelHOPInfo(
+        dsl="triton",
+        mutation=triton_kernel_wrapper_mutation,
+        functional=triton_kernel_wrapper_functional,
+        get_mutated_tensors=lambda hop_kwargs, kwargs: get_mutated_tensors(
+            hop_kwargs["kernel_idx"],
+            hop_kwargs["constant_args_idx"],
+            kwargs,
+            hop_kwargs["tma_descriptor_metadata"],
+        ),
+        get_kernel_name=get_triton_kernel_name,
+        get_layout_constraint=get_triton_layout_constraint,
+        reinplace_trigger=ReInplaceTrigger.TRITON_OPS,
+        serializable=True,
+    )
+)

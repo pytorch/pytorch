@@ -2,7 +2,6 @@
 #include <ATen/core/Tensor.h>
 #include <ATen/core/grad_mode.h>
 #include <ATen/Dispatch.h>
-#include <ATen/Parallel.h>
 #include <ATen/TensorMeta.h>
 #include <ATen/TensorOperators.h>
 #include <ATen/TensorSubclassLikeUtils.h>
@@ -10,8 +9,8 @@
 #include <ATen/native/BatchLinearAlgebra.h>
 #include <ATen/native/LinearAlgebraUtils.h>
 #include <ATen/native/Resize.h>
-#include <ATen/native/cpu/zmath.h>
 
+#include <c10/util/accumulate.h>
 #include <c10/util/irange.h>
 
 #include <utility>
@@ -41,10 +40,8 @@
 #include <ATen/ops/all.h>
 #include <ATen/ops/arange.h>
 #include <ATen/ops/cat.h>
-#include <ATen/ops/cholesky.h>
 #include <ATen/ops/cholesky_inverse.h>
 #include <ATen/ops/cholesky_inverse_native.h>
-#include <ATen/ops/cholesky_native.h>
 #include <ATen/ops/cholesky_solve.h>
 #include <ATen/ops/cholesky_solve_native.h>
 #include <ATen/ops/clone.h>
@@ -88,6 +85,9 @@
 #include <ATen/ops/linalg_lu_solve.h>
 #include <ATen/ops/linalg_lu_solve_meta.h>
 #include <ATen/ops/linalg_lu_solve_native.h>
+#include <ATen/ops/linalg_polar.h>
+#include <ATen/ops/linalg_polar_meta.h>
+#include <ATen/ops/linalg_polar_native.h>
 #include <ATen/ops/linalg_qr.h>
 #include <ATen/ops/linalg_qr_meta.h>
 #include <ATen/ops/linalg_qr_native.h>
@@ -107,7 +107,6 @@
 #include <ATen/ops/lu_unpack_native.h>
 #include <ATen/ops/orgqr_native.h>
 #include <ATen/ops/ormqr_native.h>
-#include <ATen/ops/qr_native.h>
 #include <ATen/ops/real.h>
 #include <ATen/ops/resize_as_native.h>
 #include <ATen/ops/sum.h>
@@ -499,7 +498,7 @@ TORCH_META_FUNC(linalg_ldl_factor_ex)
 
   // prefer column major strides
   auto ld_strides = at::native::batched_matrix_contiguous_strides(shape, /*f-contig=*/true);
-  set_output_strided(0, shape, ld_strides, self.options(), {}); // LD
+  set_output_strided(0, shape, ld_strides, self.options()); // LD
 
   set_output_contiguous(
       1, shape.slice(0, ndim - 1), self.options().dtype(ScalarType::Int)); // pivots
@@ -545,7 +544,7 @@ TORCH_META_FUNC(linalg_ldl_solve)
 
   // prefer column major strides
   auto result_strides = at::native::batched_matrix_contiguous_strides(B_broadcast_size, /*f_contig=*/true);
-  set_output_strided(0, B_broadcast_size, result_strides, B.options(), {});
+  set_output_strided(0, B_broadcast_size, result_strides, B.options());
 }
 
 TORCH_META_FUNC(triangular_solve)(const Tensor& self, const Tensor& A, bool upper, bool transpose, bool unitriangular) {
@@ -561,15 +560,15 @@ TORCH_META_FUNC(triangular_solve)(const Tensor& self, const Tensor& A, bool uppe
 
     // make column major strides for BLAS
     const auto solution_strides = at::native::batched_matrix_contiguous_strides(self_broadcast_size, /*f-contig=*/true);
-    set_output_raw_strided(0, self_broadcast_size, solution_strides, self.options(), {});
+    set_output_raw_strided(0, self_broadcast_size, solution_strides, self.options());
 
     // make column major strides for BLAS
     auto clone_A_strides = at::native::batched_matrix_contiguous_strides(A_broadcast_size, /*f_contig=*/true);
-    set_output_raw_strided(1, A_broadcast_size, clone_A_strides, A.options(), {});
+    set_output_raw_strided(1, A_broadcast_size, clone_A_strides, A.options());
   } else if (A.layout() == Layout::SparseCsr || A.layout() == Layout::SparseBsr) {
     // no broadcasting for non-strided layout
-    set_output_raw_strided(0, self.sizes(), {}, self.options(), {}); // make row major strides for Sparse BLAS
-    set_output_raw_strided(1, {0}, {}, self.options(), {}); // return 0-sized tensor
+    set_output_raw_strided(0, self.sizes(), {}, self.options()); // make row major strides for Sparse BLAS
+    set_output_raw_strided(1, {0}, {}, self.options()); // return 0-sized tensor
   } else if (A.layout() == Layout::SparseCsc) {
       TORCH_CHECK_VALUE(false, "triangular_solve: unsupported sparse layout.");
   } else {
@@ -602,17 +601,15 @@ TORCH_META_FUNC(_linalg_solve_ex)(const Tensor& A,
   TORCH_CHECK(left || !vector_case, "linalg.solve: Vector broadcasting of the left hand side is not supported for left=False. In this case linalg.solve is equivalent to B / A.squeeze(-1)");
   auto result_shape = vector_case ? IntArrayRef(B_broad_shape.data(), B_broad_shape.size() - 1)
                                   : B_broad_shape;
-  // row major for mps implementation
-  auto result_strides = at::native::batched_matrix_contiguous_strides(result_shape, /*f_contig=*/A.device().type() != at::kMPS? left : false);
+  auto result_strides = at::native::batched_matrix_contiguous_strides(result_shape, /*f_contig=*/left);
 
-  set_output_strided(0, result_shape, result_strides, B.options(), {});
+  set_output_strided(0, result_shape, result_strides, B.options());
 
   auto shape = A.sizes();
   auto ndim = shape.size();
 
-  // LU, row major for mps
-  auto LU_strides = at::native::batched_matrix_contiguous_strides(shape, /*f-contig*=*/A.device().type() != at::kMPS? true : false);
-  set_output_strided(1, shape, LU_strides, A.options(), {});
+  auto LU_strides = at::native::batched_matrix_contiguous_strides(shape, /*f_contig=*/true);
+  set_output_strided(1, shape, LU_strides, A.options());
 
   // pivots
   set_output_contiguous(2, shape.slice(0, ndim - 1), A.options().dtype(kInt));
@@ -628,7 +625,7 @@ TORCH_META_FUNC(linalg_inv_ex)(const Tensor& A, bool check_errors) {
   auto shape = A.sizes();
 
   auto result_strides = at::native::batched_matrix_contiguous_strides(shape, /*f-contig*=*/true);
-  set_output_strided(0, shape, result_strides, A.options(), {});
+  set_output_strided(0, shape, result_strides, A.options());
   set_output_contiguous(
       1, shape.slice(0, shape.size() - 2), A.options().dtype(ScalarType::Int)); // info
 }
@@ -640,18 +637,18 @@ TORCH_META_FUNC(linalg_lu_factor_ex)(const Tensor& A, bool pivot, bool check_err
   const auto m = sizes.cend()[-2];
   const auto n = sizes.cend()[-1];
 
-  // row major for MPS device, otherwise column major strides for BLAS
-  auto LU_strides = at::native::batched_matrix_contiguous_strides(sizes, /*f-contig*=*/A.device().type() != at::kMPS);
-  set_output_strided(0, sizes, LU_strides, A.options(), {});
+  // column major strides for BLAS
+  auto LU_strides = at::native::batched_matrix_contiguous_strides(sizes, /*f-contig*=*/true);
+  set_output_strided(0, sizes, LU_strides, A.options());
 
   // Set sizes to the size of pivots
   sizes.pop_back();
   sizes.back() = std::min(m, n);
-  set_output_contiguous(1, sizes, A.options().dtype(kInt), {});
+  set_output_contiguous(1, sizes, A.options().dtype(kInt));
 
   // Set sizes to the size of info
   sizes.pop_back();
-  set_output_contiguous(2, sizes, A.options().dtype(kInt), {});
+  set_output_contiguous(2, sizes, A.options().dtype(kInt));
 }
 
 TORCH_META_FUNC(linalg_lu_solve)(const Tensor& LU,
@@ -684,7 +681,7 @@ TORCH_META_FUNC(linalg_lu_solve)(const Tensor& LU,
   auto B_broadcast_size = std::get<0>(at::native::_linalg_broadcast_batch_dims(B, LU));
   auto result_strides = at::native::batched_matrix_contiguous_strides(B_broadcast_size, /*f_contig=*/left);
 
-  set_output_strided(0, B_broadcast_size, result_strides, B.options(), {});
+  set_output_strided(0, B_broadcast_size, result_strides, B.options());
 }
 
 TORCH_META_FUNC(linalg_cholesky_ex)(const Tensor& A,
@@ -698,7 +695,7 @@ TORCH_META_FUNC(linalg_cholesky_ex)(const Tensor& A,
 
   // L
   auto L_strides = at::native::batched_matrix_contiguous_strides(A_shape, /*f-contig*=*/true);
-  set_output_strided(0, A_shape, L_strides, A.options(), {});
+  set_output_strided(0, A_shape, L_strides, A.options());
 
   // info
   set_output_contiguous(1, A_shape.slice(0, ndim - 2), A.options().dtype(ScalarType::Int));
@@ -719,18 +716,45 @@ TORCH_META_FUNC(linalg_qr)(const Tensor& A,
     auto Q_shape = A_shape;
     Q_shape.end()[-1] = reduced_mode ? k : m;
     auto Q_strides = at::native::batched_matrix_contiguous_strides(Q_shape, /*f-contig*=*/true);
-    set_output_strided(0, Q_shape, Q_strides, A.options(), {});
+    set_output_strided(0, Q_shape, Q_strides, A.options());
   } else {
-    set_output_raw_strided(0, {0}, {}, A.options(), {});
+    set_output_raw_strided(0, {0}, {}, A.options());
   }
 
   // For readability
   auto R_shape = std::move(A_shape);
   R_shape.end()[-2] = (reduced_mode || !compute_q) ? k : m;
   auto R_strides = at::native::batched_matrix_contiguous_strides(R_shape, /*f-contig*=*/true);
-  set_output_strided(1, R_shape, R_strides, A.options(), {});
+  set_output_strided(1, R_shape, R_strides, A.options());
 }
 
+TORCH_META_FUNC(linalg_polar)(const Tensor& A) {
+  at::native::checkIsMatrix(A, "linalg.polar");
+  at::native::checkFloatingOrComplex(A, "linalg.polar");
+
+  // Use a symbolic comparison for the shape check so a dynamic (exported /
+  // compiled) row dimension is not specialized to a constant here. Output
+  // allocation below uses the concrete sizes, matching linalg_qr / _linalg_svd.
+  const auto sym_m = A.sym_size(-2);
+  const auto sym_n = A.sym_size(-1);
+  TORCH_SYM_CHECK(
+      sym_m.sym_ge(sym_n),
+      "linalg.polar: input must have at least as many rows as columns, but got ",
+      sym_m, " by ", sym_n, " matrices");
+
+  auto A_shape = A.sizes().vec();
+  const auto n = A_shape.cend()[-1];
+
+  // U has the same shape as A; H is the (n x n) symmetric/Hermitian factor.
+  // Both are row-major contiguous: the SVD-based kernel and the CUDA override
+  // both materialize contiguous outputs, so the meta must promise the same
+  // layout (otherwise compiled/exported graphs would assume the wrong strides).
+  set_output_contiguous(0, A_shape, A.options());
+
+  auto H_shape = std::move(A_shape);
+  H_shape.end()[-2] = n;
+  set_output_contiguous(1, H_shape, A.options());
+}
 
 TORCH_META_FUNC(_linalg_svd)(const Tensor& A,
                              bool full_matrices,
@@ -738,6 +762,12 @@ TORCH_META_FUNC(_linalg_svd)(const Tensor& A,
                              std::optional<std::string_view> driver) {
   at::native::checkIsMatrix(A, "linalg.svd");
   at::native::checkFloatingOrComplex(A, "linalg.svd");
+  if (driver.has_value()) {
+    TORCH_CHECK(
+        *driver == "gesvd" || *driver == "gesvdj" || *driver == "gesvda",
+        "torch.linalg.svd: unknown svd driver ", *driver,
+        ". Expected one of gesvd, gesvdj, or gesvda.");
+  }
 
   auto sizes = A.sizes().vec();
   const auto m = sizes.cend()[-2];
@@ -748,7 +778,7 @@ TORCH_META_FUNC(_linalg_svd)(const Tensor& A,
   if (compute_uv) {
     sizes.back() = full_matrices ? m : k;
     auto U_strides = at::native::batched_matrix_contiguous_strides(sizes, /*f-contig*=*/true);
-    set_output_strided(0, sizes, U_strides, A.options(), {});
+    set_output_strided(0, sizes, U_strides, A.options());
 
     // Prepare sizes for Vh
     sizes.end()[-2] = full_matrices ? n : k;
@@ -758,16 +788,16 @@ TORCH_META_FUNC(_linalg_svd)(const Tensor& A,
     // expect F-contig matrices, but they compute V rather than Vh
     const bool use_cusolver = at::native::svd_uses_cusolver(A);
     auto Vh_strides = at::native::batched_matrix_contiguous_strides(sizes, /*f-contig*=*/!use_cusolver);
-    set_output_strided(2, sizes, Vh_strides, A.options(), {});
+    set_output_strided(2, sizes, Vh_strides, A.options());
   } else {
-    set_output_raw_strided(0, {0}, {}, A.options(), {});
-    set_output_raw_strided(2, {0}, {}, A.options(), {});
+    set_output_raw_strided(0, {0}, {}, A.options());
+    set_output_raw_strided(2, {0}, {}, A.options());
   }
 
   // Prepare sizes for S. S is always real, even when A is complex.
   sizes.pop_back();
   sizes.end()[-1] = k;
-  set_output_contiguous(1, sizes, A.options().dtype(c10::toRealValueType(A.scalar_type())), {});
+  set_output_contiguous(1, sizes, A.options().dtype(c10::toRealValueType(A.scalar_type())));
 }
 
 TORCH_META_FUNC(lu_unpack)(const Tensor& LU, const Tensor& pivots, bool unpack_data, bool unpack_pivots) {
@@ -783,26 +813,38 @@ TORCH_META_FUNC(lu_unpack)(const Tensor& LU, const Tensor& pivots, bool unpack_d
   const auto n = sizes.cend()[-1];
   const auto k = std::min(m, n);
 
+  if (unpack_pivots) {
+    // pivots is produced by lu_factor and must have shape (*LU.shape[:-2], min(m, n)).
+    // Without this check, a mismatched pivots tensor leads to out-of-bounds reads in
+    // the unpack_pivots kernel.
+    auto expected_pivots_sizes = LU.sizes().vec();
+    expected_pivots_sizes.pop_back();
+    expected_pivots_sizes.back() = k;
+    TORCH_CHECK_VALUE(pivots.sizes() == IntArrayRef(expected_pivots_sizes),
+        "Expected LU_pivots to have shape ", IntArrayRef(expected_pivots_sizes),
+        " but got ", pivots.sizes(), " instead.");
+  }
+
   // P.shape[-2:] == (m, m) (or size zero if pivot == False)
   sizes.end()[-1] = m;
   if (unpack_pivots) {
-    set_output_raw_strided(0, sizes, {}, LU.options(), {});
+    set_output_raw_strided(0, sizes, {}, LU.options());
   } else {
-    set_output_raw_strided(0, {0}, {}, LU.options(), {});
+    set_output_raw_strided(0, {0}, {}, LU.options());
   }
 
   if (unpack_data) {
     // L.shape[-2:] == (m, k)
     sizes.end()[-1] = k;
-    set_output_raw_strided(1, sizes, {}, LU.options(), {});
+    set_output_raw_strided(1, sizes, {}, LU.options());
 
     // U.shape[-2:] == (k, n)
     sizes.end()[-2] = k;
     sizes.end()[-1] = n;
-    set_output_raw_strided(2, sizes, {}, LU.options(), {});
+    set_output_raw_strided(2, sizes, {}, LU.options());
   } else {
-    set_output_raw_strided(1, {0}, {}, LU.options(), {});
-    set_output_raw_strided(2, {0}, {}, LU.options(), {});
+    set_output_raw_strided(1, {0}, {}, LU.options());
+    set_output_raw_strided(2, {0}, {}, LU.options());
   }
 }
 
@@ -816,14 +858,14 @@ TORCH_META_FUNC(_linalg_eigh)(const Tensor& A,
   if (compute_v) {
     // eigenvectors
     auto V_strides = at::native::batched_matrix_contiguous_strides(shape, /*f-contig*=*/true);
-    set_output_strided(1, shape, V_strides, A.options(), {});
+    set_output_strided(1, shape, V_strides, A.options());
   } else {
-    set_output_raw_strided(1, {0}, {}, A.options(), {});
+    set_output_raw_strided(1, {0}, {}, A.options());
   }
 
   // eigenvalues
   shape.pop_back();
-  set_output_contiguous(0, shape, A.options().dtype(c10::toRealValueType(A.scalar_type())), {});
+  set_output_contiguous(0, shape, A.options().dtype(c10::toRealValueType(A.scalar_type())));
 }
 
 TORCH_META_FUNC(linalg_lu)(const Tensor& A, bool pivot) {
@@ -837,19 +879,19 @@ TORCH_META_FUNC(linalg_lu)(const Tensor& A, bool pivot) {
   // P.shape[-2:] == (m, m) (or size zero if pivot == False)
   sizes.end()[-1] = m;
   if (pivot) {
-    set_output_raw_strided(0, sizes, {}, A.options(), {});
+    set_output_raw_strided(0, sizes, {}, A.options());
   } else {
-    set_output_raw_strided(0, {0}, {}, A.options(), {});
+    set_output_raw_strided(0, {0}, {}, A.options());
   }
 
   // L.shape[-2:] == (m, k)
   sizes.end()[-1] = k;
-  set_output_raw_strided(1, sizes, {}, A.options(), {});
+  set_output_raw_strided(1, sizes, {}, A.options());
 
   // U.shape[-2:] == (k, n)
   sizes.end()[-2] = k;
   sizes.end()[-1] = n;
-  set_output_raw_strided(2, sizes, {}, A.options(), {});
+  set_output_raw_strided(2, sizes, {}, A.options());
 }
 
 } // namespace at::meta
@@ -1580,7 +1622,7 @@ void _linalg_check_errors(
 
   // If it's all zeros, we return early.
   // We optimise for the most likely case.
-  if (C10_LIKELY(!infos.any().item<bool>())) {
+  if (!infos.any().item<bool>()) [[likely]] {
     return;
   }
 
@@ -1761,62 +1803,6 @@ Tensor& cholesky_solve_out(const Tensor& self, const Tensor& A, bool upper, Tens
 
 DEFINE_DISPATCH(cholesky_stub);
 
-Tensor cholesky(const Tensor &self, bool upper) {
-   TORCH_WARN_ONCE(
-    "torch.cholesky is deprecated in favor of torch.linalg.cholesky and will be ",
-    "removed in a future PyTorch release.\n",
-    "L = torch.cholesky(A)\n",
-    "should be replaced with\n",
-    "L = torch.linalg.cholesky(A)\n",
-    "and\n"
-    "U = torch.cholesky(A, upper=True)\n",
-    "should be replaced with\n",
-    "U = torch.linalg.cholesky(A).mH\n"
-    "This transform will produce equivalent results for all valid (symmetric positive definite) inputs."
-  );
-  if (self.numel() == 0) {
-    return at::empty_like(self, LEGACY_CONTIGUOUS_MEMORY_FORMAT);
-  }
-  squareCheckInputs(self, "cholesky");
-
-  auto raw_cholesky_output = cloneBatchedColumnMajor(self);
-  auto info_shape = IntArrayRef(
-      self.sizes().cbegin(), self.sizes().cend() - 2); // self.shape[:-2]
-  auto info = at::empty({info_shape}, self.options().dtype(kInt));
-
-  // fill the raw_cholesky_output with the result
-  cholesky_stub(self.device().type(), raw_cholesky_output, info, upper);
-
-  at::_linalg_check_errors(info, "cholesky", self.dim() == 2);
-
-  if (upper) {
-    return raw_cholesky_output.triu_();
-  } else {
-    return raw_cholesky_output.tril_();
-  }
-}
-
-Tensor& cholesky_out(const Tensor &self, bool upper, Tensor &result) {
-   TORCH_WARN_ONCE(
-    "torch.cholesky is deprecated in favor of torch.linalg.cholesky and will be ",
-    "removed in a future PyTorch release.\n",
-    "L = torch.cholesky(A)\n",
-    "should be replaced with\n",
-    "L = torch.linalg.cholesky(A)\n",
-    "and\n"
-    "U = torch.cholesky(A, upper=True)\n",
-    "should be replaced with\n",
-    "U = torch.linalg.cholesky(A).mH\n"
-    "This transform will produce equivalent results for all valid (symmetric positive definite) inputs."
-  );
-  checkSameDevice("cholesky", result, self);
-  checkLinalgCompatibleDtype("cholesky", result, self);
-  Tensor result_tmp = at::cholesky(self, upper);
-  at::native::resize_output(result, result_tmp.sizes());
-  result.copy_(result_tmp);
-  return result;
-}
-
 TORCH_IMPL_FUNC(linalg_cholesky_ex_out)(const Tensor& A,
                                         bool upper,
                                         bool check_errors,
@@ -1843,7 +1829,21 @@ TORCH_IMPL_FUNC(linalg_cholesky_ex_out)(const Tensor& A,
 
   cholesky_stub(L.device().type(), L, info, upper);
 
-  if (!cpu) {
+  // On non-CPU devices (MAGMA) the pre-copy doesn't zero the unused triangle,
+  // so we must clean up after. On macOS, Accelerate's LAPACK writes into the
+  // unreferenced triangle for matrices larger than its internal block size
+  // (e.g. n > 64), violating the LAPACK spec which says "not referenced"
+  // elements are "never read, written to, or otherwise accessed"
+  // (see https://www.netlib.org/lapack/lug/node121.html).
+  // We work around this by applying the same cleanup on macOS.
+  // TODO(https://github.com/pytorch/pytorch/issues/179152): always
+  // clean up the unused triangle on all platforms.
+#if defined(__APPLE__)
+  constexpr bool needs_triangle_cleanup = true;
+#else
+  const bool needs_triangle_cleanup = !cpu;
+#endif
+  if (needs_triangle_cleanup) {
     if (upper) {
       L.triu_();
     } else {
@@ -2278,13 +2278,13 @@ static void triangular_solve_out_impl(
   TORCH_INTERNAL_ASSERT_DEBUG_ONLY(input.scalar_type() == clone_input.scalar_type());
 
   // if 'result' has no elements we can modify it
-  if (result.numel() == 0) {
+  if (result.numel() == 0 && !result.sizes().equals(other.sizes())) {
     result.resize_(other.mT().sizes(), MemoryFormat::Contiguous);
     result.transpose_(-2, -1);  // make 'result' to have Fortran contiguous memory layout
   }
 
   // if 'clone_input' has no elements we can modify it
-  if (clone_input.numel() == 0) {
+  if (clone_input.numel() == 0 && !clone_input.sizes().equals(input.sizes())) {
     clone_input.resize_(input.mT().sizes(), MemoryFormat::Contiguous);
     clone_input.transpose_(-2, -1);  // make 'clone_input' to have Fortran contiguous memory layout
   }
@@ -2336,8 +2336,8 @@ static void geqrf_out_helper(const Tensor& input, const Tensor& QR, const Tensor
   TORCH_INTERNAL_ASSERT(input.scalar_type() == tau.scalar_type());
   TORCH_INTERNAL_ASSERT(input.device() == tau.device());
 
-  // if 'QR' has no elements we can modify it
-  if (QR.numel() == 0) {
+  // if 'QR' has no elements and the wrong shape, we can modify it
+  if (QR.numel() == 0 && !QR.sizes().equals(input.sizes())) {
     QR.resize_as_(input.mT(), MemoryFormat::Contiguous);
     QR.transpose_(-2, -1); // make Fortran-contiguous
   }
@@ -2486,30 +2486,24 @@ TORCH_IMPL_FUNC(linalg_qr_out)(const Tensor& A,
   }
 }
 
-
-std::tuple<Tensor,Tensor> qr(const Tensor& self, bool some) {
-  TORCH_WARN_ONCE(
-    "torch.qr is deprecated in favor of torch.linalg.qr and will be removed in a future PyTorch release.\n",
-    "The boolean parameter 'some' has been replaced with a string parameter 'mode'.\n",
-    "Q, R = torch.qr(A, some)\n",
-    "should be replaced with\n",
-    "Q, R = torch.linalg.qr(A, 'reduced' if some else 'complete')"
-  );
-  const char* mode = some ? "reduced" : "complete";
-  return at::linalg_qr(self, mode);
+TORCH_IMPL_FUNC(linalg_polar_out)(const Tensor& A,
+                                  const Tensor& U,
+                                  const Tensor& H) {
+  // Polar decomposition A = U @ H via the (reduced) SVD A = Up diag(S) Vh:
+  //   U = Up @ Vh           (orthonormal columns)
+  //   H = Vh^H diag(S) Vh   (symmetric/Hermitian positive-semidefinite)
+  // This is the portable backend kernel. On CUDA a Python native-op override
+  // (cuSOLVER QDWH/Xpolar via nvmath-python) intercepts the functional op for
+  // supported inputs and only falls through to here when unavailable, so this
+  // path also serves as the CUDA fallback and the CPU/compile/out= path.
+  auto [Up, S, Vh] = at::linalg_svd(A, /*full_matrices=*/false);
+  auto Hsym = Vh.mH().matmul(S.unsqueeze(-1) * Vh);
+  // Symmetrize/Hermitianize to remove round-off asymmetry.
+  Hsym = 0.5 * (Hsym + Hsym.mH());
+  U.copy_(Up.matmul(Vh));
+  H.copy_(Hsym);
 }
 
-std::tuple<Tensor&,Tensor&> qr_out(const Tensor& self, bool some, Tensor& Q, Tensor& R) {
-  TORCH_WARN_ONCE(
-    "torch.qr is deprecated in favor of torch.linalg.qr and will be removed in a future PyTorch release.\n",
-    "The boolean parameter 'some' has been replaced with a string parameter 'mode'.\n",
-    "Q, R = torch.qr(A, some)\n",
-    "should be replaced with\n",
-    "Q, R = torch.linalg.qr(A, 'reduced' if some else 'complete')"
-  );
-  const char* mode = some ? "reduced" : "complete";
-  return at::linalg_qr_out(Q, R, self, mode);
-}
 
 // ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~ orgqr ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
@@ -2875,6 +2869,11 @@ void linalg_eig_make_complex_eigenvectors(const Tensor& complex_vectors, const T
 DEFINE_DISPATCH(linalg_eig_stub);
 
 static std::tuple<Tensor&, Tensor&> linalg_eig_out_info(const Tensor& input, Tensor& values, Tensor& vectors, Tensor& infos, bool compute_eigenvectors) {
+  // The MPS impl only operates on complex inputs
+  if (input.is_mps() && input.scalar_type() == c10::kFloat) {
+    return linalg_eig_out_info(input.to(toComplexType(input.scalar_type())), values, vectors, infos, compute_eigenvectors);
+  }
+
   auto options = input.options();
 
   // These internal asserts make explicit the assumptions in the implementation
@@ -3065,7 +3064,7 @@ std::tuple<Tensor, Tensor> linalg_eig(const Tensor& input) {
 
   at::linalg_eig_outf(input, values, vectors);
 
-  return std::tuple<Tensor, Tensor>(values, vectors);
+  return std::tuple<Tensor, Tensor>(std::move(values), std::move(vectors));
 }
 
 Tensor& linalg_eigvals_out(const Tensor& input, Tensor& values) {
@@ -3155,6 +3154,14 @@ TORCH_IMPL_FUNC(_linalg_svd_out)(const Tensor& A,
                                  const Tensor & U,
                                  const Tensor & S,
                                  const Tensor & Vh) {
+  TORCH_CHECK(at::native::svd_uses_cusolver(A) || !driver.has_value(),
+    "torch.linalg.svd: keyword argument `driver=` is only supported on CUDA inputs with cuSOLVER backend.");
+  if (driver.has_value() && at::globalContext().hasROCM()) {
+    TORCH_WARN_ONCE(
+        "torch.linalg.svd: the `driver` argument is ignored on ROCm; "
+        "the default algorithm and fallback behavior are unchanged.");
+  }
+
   // Half optimisation half precondition for some parts of the LAPACK / cuSOLVER
   // In particular, the call to lapackSvd to compute lwork fails otherwise
   if (A.numel() == 0) {
@@ -3172,12 +3179,6 @@ TORCH_IMPL_FUNC(_linalg_svd_out)(const Tensor& A,
     }
     return;
   }
-
-  // We need to distinguish the cuSOLVER case, as cuSOLVER expects F-contig matrices, but
-  // it computes V rather than Vh
-  const bool use_cusolver = at::native::svd_uses_cusolver(A);
-  TORCH_CHECK(use_cusolver || !driver.has_value(),
-    "torch.linalg.svd: keyword argument `driver=` is only supported on CUDA inputs with cuSOLVER backend.");
 
   // A always needs to be copied as its contents will be destroyed during the computation of the SVD
   // Now, MAGMA needs the copy to be on CPU, while cuSOLVER needs it to be on CUDA, so we'll defer
@@ -3329,7 +3330,7 @@ DEFINE_DISPATCH(lstsq_stub);
   * 'residuals' - Tensor to store values of the residual sum of squares for each column of the solution.
   * 'rank' - Tensor to store the rank of A.
   * 'singular_values' - Tensor to store the singular values of A.
-  * 'infos' - Tensor to store error codes of linear algebra math library.
+  * 'infos' - Tensor to store error codes of linear algebra math library, one per element of the broadcast batch.
 
   For further details, please see the LAPACK documentation for GELS/GELSY/GELSS/GELSD routines.
 */
@@ -3369,7 +3370,6 @@ static void linalg_lstsq_out_info(
 
   TORCH_INTERNAL_ASSERT(infos.scalar_type() == at::kInt);
   TORCH_INTERNAL_ASSERT(infos.device() == input.device());
-  TORCH_INTERNAL_ASSERT(infos.numel() == std::max<int64_t>(1, batchCount(input)));
   TORCH_INTERNAL_ASSERT(infos.is_contiguous());
 
   bool vector_case = linalg_solve_is_vector_rhs(input, other);
@@ -3379,6 +3379,7 @@ static void linalg_lstsq_out_info(
   TORCH_INTERNAL_ASSERT(input.size(-2) == other_2d.size(-2));
 
   std::vector<int64_t> expected_solution_shape = broadcast_batch_size(input, other_2d, input.dim() - 2);
+  TORCH_INTERNAL_ASSERT(infos.numel() == std::max<int64_t>(1, c10::multiply_integers(expected_solution_shape)));
   // the actual shape of the solution returned is (*, n,) or (*, n, nrhs)
   // but LAPACK requires extra dimensions to store raw residuals
   // so the expected shape is (*, max(m, n),) or (*, max(m, n), nrhs)
@@ -3431,6 +3432,8 @@ static void linalg_lstsq_out_info(
   if (driver != "gels") {
     TORCH_INTERNAL_ASSERT(rank.sizes().equals(input_batch_shape));
     TORCH_INTERNAL_ASSERT(rank.is_contiguous());
+  } else {
+    at::native::resize_output(rank, {0});
   }
 
   // if 'singular_values' is empty we might resize it
@@ -3444,18 +3447,37 @@ static void linalg_lstsq_out_info(
   if (driver == "gelsd" || driver == "gelss") {
     TORCH_INTERNAL_ASSERT(singular_values.sizes().equals(singular_values_shape));
     TORCH_INTERNAL_ASSERT(singular_values.is_contiguous());
+  } else {
+    at::native::resize_output(singular_values, {0});
   }
 
   // 'input' is modified in-place so we need a column-major copy
   auto input_working_copy = copyBatchedColumnMajor(input);
 
-  // now the actual call that computes the result in-place (apply_lstsq)
-  lstsq_stub(input.device().type(), input_working_copy, solution, rank, singular_values, infos, rcond, driver);
+  // Degenerate shapes are handled here rather than by the backends, whose LAPACK quick returns
+  // disagree: gels zeroes B (so the residuals read as zero), gelsy reports rank 0 when there are
+  // no right-hand sides, and gelsd/gelss access B even then.
+  if (std::min(m, n) == 0) {
+    // No singular values: the solution is zero, and B is left in place as the residual.
+    if (driver != "gels") {
+      rank.zero_();
+    }
+    infos.zero_();
+  } else if (solution.size(-1) == 0) {
+    // rank and singular values depend only on A, so solve against a single zero column.
+    auto rhs_shape = solution.sizes().vec();
+    rhs_shape.back() = 1;
+    auto rhs = at::zeros(rhs_shape, solution.options());
+    lstsq_stub(input.device().type(), input_working_copy, rhs, rank, singular_values, infos, rcond, driver);
+  } else {
+    // now the actual call that computes the result in-place (apply_lstsq)
+    lstsq_stub(input.device().type(), input_working_copy, solution, rank, singular_values, infos, rcond, driver);
+  }
 
   // residuals are available only if m > n and drivers other than gelsy used
-  if (m > n && driver != "gelsy") {
+  bool compute_residuals = m > n && driver != "gelsy";
+  if (compute_residuals) {
     // if the driver is gelss or gelsd then the residuals are available only if rank == n
-    bool compute_residuals = true;
     if (driver == "gelss" || driver == "gelsd") {
       if (input.dim() == 2) {
         compute_residuals = (rank.item().toInt() == n);
@@ -3478,6 +3500,10 @@ static void linalg_lstsq_out_info(
       }
       at::sum_out(residuals, raw_residuals, /*dim=*/-2, /*keepdim=*/false, /*dtype*/real_dtype);
     }
+  }
+  if (!compute_residuals) {
+    // an out= residuals tensor must come back empty, as it does from the functional variant
+    at::native::resize_output(residuals, {0});
   }
   auto solution_view = solution.narrow(/*dim=*/-2, /*start=*/0, /*length*/n);
   // manually restride original
@@ -3505,16 +3531,17 @@ static std::string get_default_lstsq_driver(std::optional<std::string_view> driv
     static std::unordered_set<std::string_view> allowed_drivers = {
       "gels", "gelsy", "gelsd", "gelss"
     };
-    if (input.device() == at::kCPU) {
+    // CUDA supports only the 'gels' driver; CPU and MPS support all four.
+    if (input.is_cuda()) {
+      TORCH_CHECK(
+        driver_str == "gels",
+        "torch.linalg.lstsq: `driver` other than `gels` is not supported on CUDA"
+      );
+    } else { // CPU and MPS
       TORCH_CHECK(
         allowed_drivers.find(driver_str) != allowed_drivers.end(),
         "torch.linalg.lstsq: parameter `driver` should be one of "
         "(gels, gelsy, gelsd, gelss)"
-      );
-    } else { // else if (input.is_cuda())
-      TORCH_CHECK(
-        driver_str == "gels",
-        "torch.linalg.lstsq: `driver` other than `gels` is not supported on CUDA"
       );
     }
   } else {
@@ -3594,7 +3621,9 @@ std::tuple<Tensor&, Tensor&, Tensor&, Tensor&> linalg_lstsq_out(
     ? rcond.value()
     : _get_epsilon(c10::toRealValueType(input.scalar_type())) * static_cast<double>(std::max<int64_t>(input.size(-2), input.size(-1)));
 
-  auto infos = at::zeros({std::max<int64_t>(1, batchCount(input))}, input.options().dtype(kInt));
+  // The batched driver broadcasts input over other and writes one info per broadcast batch
+  std::vector<int64_t> batch_shape = broadcast_batch_size(input, other_2d, input.dim() - 2);
+  auto infos = at::zeros({std::max<int64_t>(1, c10::multiply_integers(batch_shape))}, input.options().dtype(kInt));
 
   // provided output tensor can be used directly if:
   // 1. the shape matches the expected shape
@@ -3602,7 +3631,7 @@ std::tuple<Tensor&, Tensor&, Tensor&, Tensor&> linalg_lstsq_out(
   // 3. the tensor is contiguous
 
   // Checks for the 'solution' tensor
-  std::vector<int64_t> expected_solution_shape = broadcast_batch_size(input, other_2d, input.dim() - 2);
+  std::vector<int64_t> expected_solution_shape = batch_shape;
   // the actual shape of the shape of the solution returned in (*, n,) or (*, n, nrhs)
   // but LAPACK requires extra dimensions so the expected shape is (*, max(m, n),) or (*, max(m, n), nrhs)
   expected_solution_shape.push_back(std::max(input.size(-1), input.size(-2)));
@@ -3900,9 +3929,9 @@ Tensor& linalg_solve_triangular_out(
 
   Tensor out_f; // the out that will go into fortran
   // We use C10_LIKELY mostly for documentation as it helps following what's the most likely path
-  if C10_LIKELY (is_row_or_column_contiguous(out)) {
+  if (is_row_or_column_contiguous(out)) [[likely]] {
     out_f = out;
-    if C10_LIKELY (!out.is_same(B_)) {
+    if (!out.is_same(B_)) [[likely]] {
       out_f.copy_(B_);
     }
   } else {
@@ -3935,7 +3964,7 @@ Tensor& linalg_solve_triangular_out(
   bool A_is_conj = A_f.is_conj() != out_f.is_conj();
   bool A_is_neg = A_f.is_neg() != out_f.is_neg();
   bool A_is_f_contig = (A_f.stride(-1) == 1) == transpose_A;
-  if C10_UNLIKELY (!is_row_or_column_contiguous(A_f)) {
+  if (!is_row_or_column_contiguous(A_f)) [[unlikely]] {
     // We first annotate with flags on A_f all the conj / transpose / neg coming from out
     // and then we clone the resulting tensor to resolve all of them in memory
     if (out_f.is_conj()) {
@@ -3954,8 +3983,8 @@ Tensor& linalg_solve_triangular_out(
     A_f = transpose_A ? A_f.clone(at::MemoryFormat::Contiguous)
                       : cloneBatchedColumnMajor(A_f);
     A_is_f_contig = true;
-  } else if C10_UNLIKELY (A_is_f_contig && A_is_conj) {
-    if C10_UNLIKELY (A_f.is_neg() || out_f.is_neg()) {
+  } else if (A_is_f_contig && A_is_conj) [[unlikely]] {
+    if (A_f.is_neg() || out_f.is_neg()) [[unlikely]] {
       // Cases A_is_neg (remember that B.is_neg() iff out_f.is_same(B))
       // -AX = -B => A(-X) = B. Swap neg of A_f. Nothing to do on X as X.is_same(B).
       // -AX = B. We resolve the neg in memory
@@ -3977,7 +4006,7 @@ Tensor& linalg_solve_triangular_out(
     }
     // As we've already resolved the conj of A in the clone
     A_is_conj = out_f.is_conj();
-  } else if C10_UNLIKELY (A_is_neg) {
+  } else if (A_is_neg) [[unlikely]] {
     // We follow the same logic as above, only that in this case we need to perform the
     // negation in memory
     if (out_f.is_neg()) {
@@ -4029,7 +4058,7 @@ Tensor linalg_vander_symint(
     const Tensor& x,
     std::optional<c10::SymInt> N) {
   auto t = x.scalar_type();
-  TORCH_CHECK(t == ScalarType::Float ||
+  TORCH_CHECK_NOT_IMPLEMENTED(t == ScalarType::Float ||
               t == ScalarType::Double ||
               t == ScalarType::ComplexFloat ||
               t == ScalarType::ComplexDouble ||

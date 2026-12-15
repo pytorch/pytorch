@@ -24,7 +24,7 @@ import sys
 import types
 import unittest
 from collections.abc import Callable, Generator, Sequence
-from typing import Any, Optional, overload, TypeVar, Union
+from typing import Any, overload, TypeVar
 from typing_extensions import ParamSpec
 from unittest.mock import patch
 
@@ -32,6 +32,7 @@ import torch
 from torch import fx
 from torch._dynamo.backends.debugging import aot_eager
 from torch._dynamo.output_graph import OutputGraph
+from torch._guards import CompileId
 
 from . import config, eval_frame, optimize_assert, reset
 from .bytecode_transformation import (
@@ -40,12 +41,12 @@ from .bytecode_transformation import (
     is_generator,
     transform_code_object,
 )
-from .guards import CheckFunctionManager, CompileId, GuardedCode
+from .guards import CheckFunctionManager, GuardedCode
 from .types import ConvertFrameReturn, DynamoFrameType, wrap_guarded_code
 from .utils import CompileCounterInt, same
 
 
-np: Optional[types.ModuleType] = None
+np: types.ModuleType | None = None
 try:
     import numpy as np
 except ModuleNotFoundError:
@@ -60,7 +61,7 @@ log = logging.getLogger(__name__)
 _P = ParamSpec("_P")
 
 
-def clone_me(x: Optional[torch.Tensor]) -> Optional[torch.Tensor]:
+def clone_me(x: torch.Tensor | None) -> torch.Tensor | None:
     if x is None:
         return None
     return x.detach().clone().requires_grad_(x.requires_grad)
@@ -151,11 +152,11 @@ def reduce_to_scalar_loss(out: torch.Tensor) -> torch.Tensor: ...
 
 @overload
 def reduce_to_scalar_loss(
-    out: Union[list[Any], tuple[Any, ...], dict[Any, Any]],
+    out: list[Any] | tuple[Any, ...] | dict[Any, Any],
 ) -> float: ...
 
 
-def reduce_to_scalar_loss(out: Any) -> Union[torch.Tensor, float]:
+def reduce_to_scalar_loss(out: Any) -> torch.Tensor | float:
     """Reduce the output of a model to get scalar loss"""
     if isinstance(out, torch.Tensor):
         # Mean does not work on integer tensors
@@ -208,7 +209,8 @@ def debug_insert_nops(
         debug_checks(frame.f_code)
         code, _ = transform_code_object(frame.f_code, insert_nops)
         graph = OutputGraph(
-            code_options={},
+            # The nop-insertion path does not inspect code object attributes.
+            code_options={},  # type: ignore[arg-type]
             compiler_fn=None,
             root_tx=None,  # type: ignore[arg-type]
             export=False,
@@ -233,7 +235,7 @@ def debug_insert_nops(
 
 class CompileCounter:
     def __init__(self) -> None:
-        self.frame_count: Union[int, CompileCounterInt] = 0
+        self.frame_count: int | CompileCounterInt = 0
         self.clear()
 
     def __call__(
@@ -255,7 +257,7 @@ class CompileCounter:
 
 class CompileCounterWithBackend:
     def __init__(self, backend: str) -> None:
-        self.frame_count: Union[int, CompileCounterInt] = 0
+        self.frame_count: int | CompileCounterInt = 0
         self.backend = backend
         self.graphs: list[torch.fx.GraphModule] = []
         self.clear()
@@ -388,8 +390,8 @@ def standard_test(
     self: Any,
     fn: Callable[..., Any],
     nargs: int,
-    expected_ops: Optional[int] = None,
-    expected_ops_dynamic: Optional[int] = None,
+    expected_ops: int | None = None,
+    expected_ops_dynamic: int | None = None,
     expected_frame_count: int = 1,
 ) -> None:
     if not config.assume_static_by_default and expected_ops_dynamic is not None:
@@ -440,7 +442,7 @@ def rand_strided(
     size: Sequence[int],
     stride: Sequence[int],
     dtype: torch.dtype = torch.float32,
-    device: Union[str, torch.device] = "cpu",
+    device: str | torch.device = "cpu",
     extra_size: int = 0,
 ) -> torch.Tensor:
     needed_size = extra_size
@@ -450,7 +452,12 @@ def rand_strided(
             sum((shape - 1) * stride for shape, stride in zip(size, stride)) + 1
         )
     if dtype.is_floating_point:
-        if dtype.itemsize == 1:
+        if dtype in (torch.float4_e2m1fn_x2, torch.float6_e2m3fn_x4):
+            num_bytes = needed_size * dtype.itemsize
+            buffer = torch.randint(
+                0, 256, (num_bytes,), dtype=torch.uint8, device=device
+            ).view(dtype)
+        elif dtype.itemsize == 1:
             """
             normal distribution kernel is not implemented for fp8..
             Workaround that by creating a fp16 tensor and then cast.
@@ -490,7 +497,7 @@ def make_test_cls_with_patches(
     cls_prefix: str,
     fn_suffix: str,
     *patches: Any,
-    xfail_prop: Optional[str] = None,
+    xfail_prop: str | None = None,
     decorator: Callable[[Callable[..., Any]], Callable[..., Any]] = lambda x: x,
 ) -> type:
     DummyTestClass = type(f"{cls_prefix}{cls.__name__}", cls.__bases__, {})
@@ -509,18 +516,23 @@ def make_test_cls_with_patches(
                 new_fn = unittest.expectedFailure(new_fn)
             setattr(DummyTestClass, new_name, decorator(new_fn))
         # NB: Doesn't handle slots correctly, but whatever
+        # Preserve lifecycle hooks installed by instantiate_device_type_tests
+        # for hardware-classified device test wrappers.
+        elif (
+            name in ("setUpClass", "tearDownClass")
+            and name in cls.__dict__
+            and getattr(cls, "hw_classification", None) is not None
+        ):
+            setattr(DummyTestClass, name, cls.__dict__[name])
         elif not hasattr(DummyTestClass, name):
             setattr(DummyTestClass, name, getattr(cls, name))
 
     return DummyTestClass
 
 
-# test Python 3.11+ specific features
+# No-op since Python 3.11 is the minimum supported version
 def skipIfNotPy311(fn: Callable[_P, _T]) -> Callable[_P, _T]:
-    if sys.version_info >= (3, 11):
-        return fn
-    # pyrefly: ignore [bad-return, bad-argument-type]
-    return unittest.skip(fn)
+    return fn
 
 
 def skipIfNotPy312(fn: Callable[_P, _T]) -> Callable[_P, _T]:
@@ -560,7 +572,7 @@ def expectedFailureCodegenDynamic(fn: Callable[_P, _T]) -> Callable[_P, _T]:
     return fn
 
 
-# Controls test generated in test/inductor/test_cpp_wrapper.py
+# Controls tests generated in test/inductor/test_cpp_wrapper.py
 def expectedFailureDynamicWrapper(fn: Callable[_P, _T]) -> Callable[_P, _T]:
     fn._expected_failure_dynamic_wrapper = True  # type: ignore[attr-defined]
     return fn
@@ -575,6 +587,20 @@ def reset_rng_state(use_xla: bool = False) -> None:
         import torch_xla.core.xla_model as xm
 
         xm.set_rng_state(1337, str(xm.xla_device()))
+
+
+@contextlib.contextmanager
+def lru_cache_reordering(enabled: bool) -> Generator[None]:
+    """Force Dynamo's LRU cache reordering on or off, restoring it on exit.
+
+    The default differs between GIL and free-threaded builds, so tests that
+    assert on cache entry order must pin it.  Also usable as a decorator.
+    """
+    prior = torch._C._dynamo.eval_frame._set_lru_cache(enabled)
+    try:
+        yield
+    finally:
+        torch._C._dynamo.eval_frame._set_lru_cache(prior)
 
 
 def _skipped_function_for_test_reconstruct(
@@ -600,6 +626,7 @@ def _testing_capture_invoke_subgraph_inductor_compile_gms() -> Generator[
         # captured_gms will contain the list of captured graph modules
     """
     global _testing_invoke_subgraph_inductor_compile_captured_gms
+    # pyrefly: ignore [implicit-any]
     _testing_invoke_subgraph_inductor_compile_captured_gms = []
     try:
         yield _testing_invoke_subgraph_inductor_compile_captured_gms

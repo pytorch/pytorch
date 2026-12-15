@@ -27,16 +27,15 @@ std::string XPUHooks::showConfig() const {
   return "XPU backend";
 }
 
+// Forwards to the deprecated at::xpu::getGlobalIdxFromDevice until both are
+// removed.
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
 int32_t XPUHooks::getGlobalIdxFromDevice(const at::Device& device) const {
   TORCH_CHECK(device.is_xpu(), "Only the XPU device type is expected.");
-#if defined(_WIN32) && SYCL_COMPILER_VERSION < 20250000
-  TORCH_CHECK_NOT_IMPLEMENTED(
-      false,
-      "Default context is not supported on XPU by default on Windows for SYCL compiler versions earlier than 2025.0.0. So we can NOT find its global index of the ATen device.");
-#else
   return at::xpu::getGlobalIdxFromDevice(device.index());
-#endif
 }
+#pragma GCC diagnostic pop
 
 const Generator& XPUHooks::getDefaultGenerator(DeviceIndex device_index) const {
   return at::xpu::detail::getDefaultXPUGenerator(device_index);
@@ -47,13 +46,7 @@ Generator XPUHooks::getNewGenerator(DeviceIndex device_index) const {
 }
 
 Device XPUHooks::getDeviceFromPtr(void* data) const {
-#if defined(_WIN32) && SYCL_COMPILER_VERSION < 20250000
-  TORCH_CHECK_NOT_IMPLEMENTED(
-      false,
-      "Default context is not supported on XPU by default on Windows for SYCL compiler versions earlier than 2025.0.0. So we can NOT find the ATen device of a pointer.");
-#else
   return at::xpu::getDeviceFromPtr(data);
-#endif
 }
 
 /**
@@ -71,8 +64,6 @@ DeviceIndex XPUHooks::current_device() const {
 }
 
 void XPUHooks::deviceSynchronize(DeviceIndex device_index) const {
-  // Only the SYCL queues we have reserved will be synchronized, see Note
-  // [Synchronize Streams on Device].
   c10::xpu::syncStreamsOnDevice(device_index);
 }
 

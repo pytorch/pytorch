@@ -15,11 +15,29 @@ namespace at::vec {
 // accessed as `at::vec`.
 inline namespace CPU_CAPABILITY {
 
-#if defined(CPU_CAPABILITY_SVE)
+#if defined(CPU_CAPABILITY_SVE256)
+
+#if defined(TORCH_INDUCTOR_PRECOMPILE_HEADERS) && defined(__GNUC__) && \
+    !defined(__clang__) &&                                             \
+    ((__GNUC__ == 14 && __GNUC_MINOR__ < 4) ||                         \
+     (__GNUC__ == 15 && __GNUC_MINOR__ < 3))
+// GCC 14/15 can ICE when compiling AArch64 SVE intrinsics with PCH enabled
+// (GCC PR target/123457). The fix is expected in GCC 14.4 and 15.3, and is
+// backported to only some 14.3 and 15.2 packages, so conservatively guard by
+// upstream minor version.
+#define VEC_INT_SVE_GCC_PCH_ICE_WORKAROUND __attribute__((optimize("O0")))
+#else
+#define VEC_INT_SVE_GCC_PCH_ICE_WORKAROUND
+#endif
 
 #define VEC_INT_SVE_TEMPLATE(vl, bit)                                         \
   template <>                                                                 \
   struct is_vec_specialized_for<int##bit##_t> : std::bool_constant<true> {};  \
+                                                                              \
+  template <>                                                                 \
+  struct VecBoolType<int##bit##_t> {                                          \
+    using type = SveVecBool<int##bit##_t>;                                    \
+  };                                                                          \
                                                                               \
   template <>                                                                 \
   class Vectorized<int##bit##_t> {                                            \
@@ -39,6 +57,12 @@ inline namespace CPU_CAPABILITY {
     Vectorized(int##bit##_t val) {                                            \
       values = svdup_n_s##bit(val);                                           \
     }                                                                         \
+    /* A comparison result as a mask: all bits set in a true lane. */         \
+    Vectorized(VecBool<int##bit##_t> p)                                       \
+        : values(svsel_s##bit(                                                \
+              p,                                                              \
+              ALL_S##bit##_TRUE_MASK,                                         \
+              ALL_S##bit##_FALSE_MASK)) {}                                    \
     template <                                                                \
         typename... Args,                                                     \
         typename = std::enable_if_t<(sizeof...(Args) == size())>>             \
@@ -67,6 +91,12 @@ inline namespace CPU_CAPABILITY {
         const Vectorized<int##bit##_t>& b,                                    \
         const Vectorized<int##bit##_t>& mask_) {                              \
       svbool_t mask = svcmpeq_s##bit(ptrue, mask_, ALL_S##bit##_TRUE_MASK);   \
+      return svsel_s##bit(mask, b, a);                                        \
+    }                                                                         \
+    static Vectorized<int##bit##_t> blendv(                                   \
+        const Vectorized<int##bit##_t>& a,                                    \
+        const Vectorized<int##bit##_t>& b,                                    \
+        VecBool<int##bit##_t> mask) {                                         \
       return svsel_s##bit(mask, b, a);                                        \
     }                                                                         \
     /* step sometimes requires a higher precision type (e.g., T=int,          \
@@ -127,41 +157,29 @@ inline namespace CPU_CAPABILITY {
     Vectorized<int##bit##_t> neg() const {                                    \
       return svneg_s##bit##_x(ptrue, values);                                 \
     }                                                                         \
-    Vectorized<int##bit##_t> operator==(                                      \
+    VecBool<int##bit##_t> operator==(                                         \
         const Vectorized<int##bit##_t>& other) const {                        \
-      svbool_t mask = svcmpeq_s##bit(ptrue, values, other);                   \
-      return svsel_s##bit(                                                    \
-          mask, ALL_S##bit##_TRUE_MASK, ALL_S##bit##_FALSE_MASK);             \
+      return svcmpeq_s##bit(ptrue, values, other);                            \
     }                                                                         \
-    Vectorized<int##bit##_t> operator!=(                                      \
+    VecBool<int##bit##_t> operator!=(                                         \
         const Vectorized<int##bit##_t>& other) const {                        \
-      svbool_t mask = svcmpne_s##bit(ptrue, values, other);                   \
-      return svsel_s##bit(                                                    \
-          mask, ALL_S##bit##_TRUE_MASK, ALL_S##bit##_FALSE_MASK);             \
+      return svcmpne_s##bit(ptrue, values, other);                            \
     }                                                                         \
-    Vectorized<int##bit##_t> operator<(                                       \
+    VecBool<int##bit##_t> operator<(                                          \
         const Vectorized<int##bit##_t>& other) const {                        \
-      svbool_t mask = svcmplt_s##bit(ptrue, values, other);                   \
-      return svsel_s##bit(                                                    \
-          mask, ALL_S##bit##_TRUE_MASK, ALL_S##bit##_FALSE_MASK);             \
+      return svcmplt_s##bit(ptrue, values, other);                            \
     }                                                                         \
-    Vectorized<int##bit##_t> operator<=(                                      \
+    VecBool<int##bit##_t> operator<=(                                         \
         const Vectorized<int##bit##_t>& other) const {                        \
-      svbool_t mask = svcmple_s##bit(ptrue, values, other);                   \
-      return svsel_s##bit(                                                    \
-          mask, ALL_S##bit##_TRUE_MASK, ALL_S##bit##_FALSE_MASK);             \
+      return svcmple_s##bit(ptrue, values, other);                            \
     }                                                                         \
-    Vectorized<int##bit##_t> operator>(                                       \
+    VecBool<int##bit##_t> operator>(                                          \
         const Vectorized<int##bit##_t>& other) const {                        \
-      svbool_t mask = svcmpgt_s##bit(ptrue, values, other);                   \
-      return svsel_s##bit(                                                    \
-          mask, ALL_S##bit##_TRUE_MASK, ALL_S##bit##_FALSE_MASK);             \
+      return svcmpgt_s##bit(ptrue, values, other);                            \
     }                                                                         \
-    Vectorized<int##bit##_t> operator>=(                                      \
+    VecBool<int##bit##_t> operator>=(                                         \
         const Vectorized<int##bit##_t>& other) const {                        \
-      svbool_t mask = svcmpge_s##bit(ptrue, values, other);                   \
-      return svsel_s##bit(                                                    \
-          mask, ALL_S##bit##_TRUE_MASK, ALL_S##bit##_FALSE_MASK);             \
+      return svcmpge_s##bit(ptrue, values, other);                            \
     }                                                                         \
     Vectorized<int##bit##_t> eq(const Vectorized<int##bit##_t>& other) const; \
     Vectorized<int##bit##_t> ne(const Vectorized<int##bit##_t>& other) const; \
@@ -181,7 +199,8 @@ inline namespace CPU_CAPABILITY {
     return svsub_s##bit##_x(ptrue, a, b);                                     \
   }                                                                           \
   template <>                                                                 \
-  Vectorized<int##bit##_t> inline operator*(                                  \
+  VEC_INT_SVE_GCC_PCH_ICE_WORKAROUND Vectorized<int##bit##_t> inline          \
+  operator*(                                                                  \
       const Vectorized<int##bit##_t>& a, const Vectorized<int##bit##_t>& b) { \
     return svmul_s##bit##_x(ptrue, a, b);                                     \
   }                                                                           \
@@ -236,27 +255,27 @@ inline namespace CPU_CAPABILITY {
   }                                                                           \
   Vectorized<int##bit##_t> inline Vectorized<int##bit##_t>::eq(               \
       const Vectorized<int##bit##_t>& other) const {                          \
-    return (*this == other) & Vectorized<int##bit##_t>(1);                    \
+    return svsel_s##bit(*this == other, ONE_S##bit, ZERO_S##bit);             \
   }                                                                           \
   Vectorized<int##bit##_t> inline Vectorized<int##bit##_t>::ne(               \
       const Vectorized<int##bit##_t>& other) const {                          \
-    return (*this != other) & Vectorized<int##bit##_t>(1);                    \
+    return svsel_s##bit(*this != other, ONE_S##bit, ZERO_S##bit);             \
   }                                                                           \
   Vectorized<int##bit##_t> inline Vectorized<int##bit##_t>::gt(               \
       const Vectorized<int##bit##_t>& other) const {                          \
-    return (*this > other) & Vectorized<int##bit##_t>(1);                     \
+    return svsel_s##bit(*this > other, ONE_S##bit, ZERO_S##bit);              \
   }                                                                           \
   Vectorized<int##bit##_t> inline Vectorized<int##bit##_t>::ge(               \
       const Vectorized<int##bit##_t>& other) const {                          \
-    return (*this >= other) & Vectorized<int##bit##_t>(1);                    \
+    return svsel_s##bit(*this >= other, ONE_S##bit, ZERO_S##bit);             \
   }                                                                           \
   Vectorized<int##bit##_t> inline Vectorized<int##bit##_t>::lt(               \
       const Vectorized<int##bit##_t>& other) const {                          \
-    return (*this < other) & Vectorized<int##bit##_t>(1);                     \
+    return svsel_s##bit(*this < other, ONE_S##bit, ZERO_S##bit);              \
   }                                                                           \
   Vectorized<int##bit##_t> inline Vectorized<int##bit##_t>::le(               \
       const Vectorized<int##bit##_t>& other) const {                          \
-    return (*this <= other) & Vectorized<int##bit##_t>(1);                    \
+    return svsel_s##bit(*this <= other, ONE_S##bit, ZERO_S##bit);             \
   }
 
 VEC_INT_SVE_TEMPLATE(VECTOR_WIDTH / sizeof(int64_t), 64)
@@ -279,14 +298,14 @@ Vectorized<T> inline intdiv_nosve(
 }
 
 template <>
-Vectorized<int64_t> inline operator/(
+VEC_INT_SVE_GCC_PCH_ICE_WORKAROUND Vectorized<int64_t> inline operator/(
     const Vectorized<int64_t>& a,
     const Vectorized<int64_t>& b) {
   return svdiv_s64_x(ptrue, a, b);
 }
 
 template <>
-Vectorized<int32_t> inline operator/(
+VEC_INT_SVE_GCC_PCH_ICE_WORKAROUND Vectorized<int32_t> inline operator/(
     const Vectorized<int32_t>& a,
     const Vectorized<int32_t>& b) {
   return svdiv_s32_x(ptrue, a, b);
@@ -493,7 +512,9 @@ Vectorized<int8_t> inline operator>>(
   return svasr_s8_x(ptrue, a, svreinterpret_u8_s8(b));
 }
 
-#endif // defined(CPU_CAPABILITY_SVE)
+#undef VEC_INT_SVE_GCC_PCH_ICE_WORKAROUND
+
+#endif // defined(CPU_CAPABILITY_SVE256)
 
 } // namespace CPU_CAPABILITY
 } // namespace at::vec

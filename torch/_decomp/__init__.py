@@ -1,5 +1,6 @@
 # mypy: allow-untyped-defs
 import inspect
+import typing
 from collections import defaultdict
 from collections.abc import Callable, Sequence
 from functools import lru_cache, partial, wraps
@@ -32,7 +33,7 @@ __all__ = [
 _T = TypeVar("_T")
 _P = ParamSpec("_P")
 
-# TODO: relax key type here; torch registrations should be possible to; but
+# TODO: relax key type here; torch registrations should be possible too; but
 # right now this type is accurate
 global_decomposition_table: dict[str, dict[torch._ops.OperatorBase, Callable]] = (
     defaultdict(dict)
@@ -41,6 +42,15 @@ global_decomposition_table: dict[str, dict[torch._ops.OperatorBase, Callable]] =
 decomposition_table = global_decomposition_table["post_autograd"]
 pre_autograd_decomposition_table = global_decomposition_table["pre_autograd"]
 meta_table = global_decomposition_table["meta"]
+_static_shape_decomps_initialized: bool = False
+
+
+def is_torch_decomp_decomposition(func: OpOverload) -> bool:
+    decompositions = torch._decomp.decompositions
+    # Out-parameter wrappers can differ from the function in the module.
+    fn = decomposition_table[func]
+    in_decomp_module = fn.__module__.startswith("torch._decomp")
+    return in_decomp_module and hasattr(decompositions, fn.__name__)
 
 
 def _should_decompose_because_unsafe_op(op: torch._ops.OperatorBase) -> bool:
@@ -66,9 +76,9 @@ def _add_op_to_registry(registry, op, fn):
     This is an internal API for adding an op to the decomposition table.
 
     If op is OpOverload, it will be added to the registry directly.
-    If op is OpOverloadPacket, all the valid op_overloads in the packet will be added to the registry.
+    If op is OpOverloadPacket, all the valid overload_ops in the packet will be added to the registry.
     """
-    overloads: list[Union[torch._ops.OperatorBase]] = []
+    overloads: list[torch._ops.OpOverload] = []
     if isinstance(op, HigherOrderOperator):
         # There's no concept of overloads for HigherOrderOperator
         registry[op] = fn
@@ -78,8 +88,7 @@ def _add_op_to_registry(registry, op, fn):
     else:
         if not isinstance(op, OpOverloadPacket):
             raise AssertionError(f"expected OpOverloadPacket, got {type(op)}")
-        for ol in op.overloads():
-            overloads.append(getattr(op, ol))
+        overloads.extend(op.op_overloads())
 
     for op_overload in overloads:
         if op_overload in registry:
@@ -89,6 +98,25 @@ def _add_op_to_registry(registry, op, fn):
         # to filter those out, e.g aten.add.float_int
         if torch._C._dispatch_has_kernel(op_overload.name()):
             registry[op_overload] = fn
+            schema = op_overload._schema
+            if registry is decomposition_table:
+                torch._C._fake_dispatch_register_decomp(
+                    schema.name, schema.overload_name
+                )
+                if _static_shape_decomps_initialized:
+                    from torch._meta_registrations import _register_static_shape_decomps
+
+                    _register_static_shape_decomps((op_overload,))
+            elif registry is meta_table:
+                torch._C._fake_dispatch_register_meta(schema.name, schema.overload_name)
+            elif registry is pre_autograd_decomposition_table:
+                # pre-autograd decomp not used by C++ faketensor
+                pass
+            elif any(registry is t for t in global_decomposition_table.values()):
+                raise AssertionError(
+                    f"decomposition registry {registry!r} is not mirrored into "
+                    "the C++ fake dispatch tables"
+                )
 
 
 def _convert_out_params(f):
@@ -123,7 +151,7 @@ def _convert_out_params(f):
                 default=None,
                 annotation=t,
             )
-            for o, t in zip(out_names, out_annotation.__args__)
+            for o, t in zip(out_names, typing.get_args(out_annotation))
         ]
         # Drop the out parameter and concatenate the new kwargs in the signature
         params = chain((v for k, v in sig.parameters.items() if k != "out"), out_params)
@@ -229,7 +257,7 @@ def register_decomposition(
 
 
 def get_decompositions(
-    aten_ops: Sequence[Union[torch._ops.OperatorBase, OpOverloadPacket]],
+    aten_ops: Sequence[torch._ops.OperatorBase | OpOverloadPacket],
     type: str = "post_autograd",
 ) -> dict[torch._ops.OperatorBase, Callable]:
     """
@@ -266,7 +294,7 @@ def get_decompositions(
 
 def remove_decompositions(
     decompositions: dict[torch._ops.OperatorBase, Callable],
-    aten_ops: Sequence[Union[OpOverload, OpOverloadPacket]],
+    aten_ops: Sequence[OpOverload | OpOverloadPacket],
 ) -> None:
     """
     Given a dictionary of decompositions obtained from get_decompositions(), removes
@@ -276,11 +304,22 @@ def remove_decompositions(
     """
     for op in aten_ops:
         if isinstance(op, OpOverloadPacket):
-            for overload_name in op.overloads():
-                opo = getattr(op, overload_name)
-                decompositions.pop(opo, None)
+            overloads = op.op_overloads()
         elif isinstance(op, OpOverload):
-            decompositions.pop(op, None)
+            overloads = (op,)
+        else:
+            continue
+        for overload in overloads:
+            decompositions.pop(overload, None)
+            schema = overload._schema
+            if decompositions is decomposition_table:
+                torch._C._fake_dispatch_deregister_decomp(
+                    schema.name, schema.overload_name
+                )
+            elif decompositions is meta_table:
+                torch._C._fake_dispatch_deregister_meta(
+                    schema.name, schema.overload_name
+                )
 
 
 # populate the table
@@ -297,7 +336,7 @@ def core_aten_decompositions() -> "CustomDecompTable":
 # See NOTE [Core ATen Ops]
 #
 # list was copied from torch/_inductor/decomposition.py
-# excluding decompositions that results in prim ops
+# excluding decompositions that result in prim ops
 # Resulting opset of decomposition is core aten ops
 def _core_aten_decompositions_post_autograd() -> dict[
     torch._ops.OperatorBase, Callable
@@ -334,6 +373,7 @@ def _core_aten_decompositions_post_autograd() -> dict[
             aten.linalg_cross,
             aten.cudnn_batch_norm,
             aten.cudnn_batch_norm_backward,
+            aten.miopen_batch_norm,
             aten.miopen_batch_norm_backward,
             aten.deg2rad,
             aten.deg2rad_,
@@ -371,6 +411,7 @@ def _core_aten_decompositions_post_autograd() -> dict[
             aten.hardswish_backward,
             aten.hardtanh_,
             aten.hardtanh_backward,
+            aten.hann_window,
             aten.heaviside,
             aten.heaviside_,
             aten.huber_loss,
@@ -397,6 +438,7 @@ def _core_aten_decompositions_post_autograd() -> dict[
             aten.leaky_relu_backward,
             aten.lerp,
             aten.lerp_,
+            aten.linalg_vector_norm,
             aten.linspace,
             aten.logaddexp,
             aten.logaddexp2,
@@ -446,8 +488,6 @@ def _core_aten_decompositions_post_autograd() -> dict[
             aten.norm.ScalarOpt_dim,
             aten.norm.dtype_out,
             aten.norm.out,
-            aten.norm.names_dtype_out,
-            aten.norm.names_out,
             aten.norm.ScalarOpt_dtype_out,
             aten.norm.Scalar_out,
             aten.ones,
@@ -499,6 +539,7 @@ def _core_aten_decompositions_post_autograd() -> dict[
             aten.softplus,
             aten.softplus_backward,
             aten.softshrink,
+            aten.softshrink_backward,
             aten.special_entr,
             aten.special_log_ndtr,
             aten.special_xlog1py,
@@ -510,8 +551,6 @@ def _core_aten_decompositions_post_autograd() -> dict[
             aten.std.correction,
             aten.std.out,
             aten.std.correction_out,
-            aten.std.names_out,
-            aten.std.correction_names_out,
             aten.std_mean.correction,
             aten.std_mean.correction_out,
             aten.stack,
@@ -527,6 +566,7 @@ def _core_aten_decompositions_post_autograd() -> dict[
             aten.trace,
             aten.transpose.int,
             aten.transpose_copy,
+            aten._trilinear,
             aten.tril,
             aten.tril_,
             aten.triu,

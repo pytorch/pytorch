@@ -19,6 +19,7 @@
 #include <ATen/core/dispatch/Dispatcher.h>
 #include <ATen/VmapGeneratedPlumbing.h>
 
+#include <c10/util/irange.h>
 #include <utility>
 
 // This file contains helper functions for batching rules.
@@ -141,6 +142,8 @@ void boxed_tensor_inputs_batch_rule(const c10::OperatorHandle& op, torch::jit::S
   auto arguments = torch::jit::pop(*stack, num_arguments);
   std::vector<std::pair<Tensor, std::optional<int64_t>>> tensor_inputs;
   std::vector<int64_t> tensor_pos;
+  tensor_inputs.reserve(num_arguments);
+  tensor_pos.reserve(num_arguments);
   for (const auto idx : c10::irange(0, num_arguments)) {
     const auto& ivalue = arguments[idx];
     if (ivalue.isTensor()) {
@@ -469,7 +472,7 @@ inline VmapDimVector range(int64_t start, int64_t stop) {
   TORCH_INTERNAL_ASSERT(stop >= start);
   VmapDimVector dims;
   dims.reserve(stop - start);
-  for (int64_t i = start; i < stop; i++) {
+  for (const auto i : c10::irange(start, stop)) {
     dims.emplace_back(i);
   }
   return dims;

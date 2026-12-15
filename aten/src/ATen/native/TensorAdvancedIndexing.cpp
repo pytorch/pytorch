@@ -58,7 +58,6 @@
 #include <ATen/Dispatch.h>
 #include <ATen/ExpandUtils.h>
 #include <ATen/MemoryOverlap.h>
-#include <ATen/NamedTensorUtils.h>
 #include <ATen/NumericUtils.h>
 #include <ATen/Parallel.h>
 #include <ATen/TensorIterator.h>
@@ -115,7 +114,6 @@
 #include <ATen/ops/masked_scatter_native.h>
 #include <ATen/ops/masked_select_backward_native.h>
 #include <ATen/ops/masked_select_native.h>
-#include <ATen/ops/nested_to_padded_tensor_native.h>
 #include <ATen/ops/nonzero_native.h>
 #include <ATen/ops/nonzero_numpy_native.h>
 #include <ATen/ops/nonzero_static_native.h>
@@ -338,7 +336,7 @@ TORCH_PRECOMPUTE_META_FUNC(index_copy)
        << dim;
     ss << " and source slice shape: " << sourceSlicedSizes
        << " at dimension 0.";
-    TORCH_CHECK(false, ss.str());
+    TORCH_CHECK(false, std::move(ss).str());
   }
   TORCH_CHECK_INDEX(
       source.dim() == 0 || numIndices == source.size(dim),
@@ -413,6 +411,16 @@ static void index_func_meta_impl(
       self.sizes(),
       " source.shape = ",
       source.sizes());
+  TORCH_CHECK(
+      self.device() == source.device() && self.device() == index.device(),
+      func,
+      "_(): self, index and source expected to be in the same device, "
+      "but got (self) ",
+      self.device(),
+      ", (index) ",
+      index.device(),
+      ", and (source) ",
+      source.device());
 
   auto& result = meta.maybe_get_output(0);
   bool is_defined = result.defined();
@@ -541,6 +549,18 @@ TORCH_PRECOMPUTE_META_FUNC2(index, Tensor)
   }
 
   auto info = at::native::make_info(self, std::move(indices));
+  // expandTensors drops 0-dim bool/byte masks, so a list whose only
+  // defined entries are such masks yields no index tensors, which the
+  // index kernels cannot handle. The Python frontend converts these
+  // masks before reaching aten::index (TensorIndexing.h); mixed lists
+  // that keep another index tensor work as before.
+  const bool has_defined_indices = std::any_of(
+      materialized.cbegin(),
+      materialized.cend(),
+      [](const at::OptionalTensorRef& index) { return index.has_value(); });
+  TORCH_CHECK_INDEX(
+      !has_defined_indices || !info.indices.empty(),
+      "0-dim bool/byte indices are not supported by aten::index");
   build_index_op(*this, info, result);
   return TORCH_PRECOMPUTE_STRUCT2(index, Tensor)()
       .set_sizes(std::move(info.indexed_sizes))
@@ -681,24 +701,38 @@ AdvancedIndex::AdvancedIndex(const Tensor& src, TensorList indices_list) {
   }
 }
 
-static TensorIterator make_index_put_iterator(
-    const AdvancedIndex& info,
-    const Tensor& value) {
+static void check_index_put_device(const Tensor& dst, const Tensor& value) {
   TORCH_CHECK(
-      is_expandable_to(value.sizes(), info.src.sizes()),
+      value.device() == dst.device(),
+      "expected device ",
+      dst.device(),
+      " but got device ",
+      value.device(),
+      " for value tensor");
+}
+
+static void check_index_put_value(const Tensor& dst, const Tensor& value) {
+  TORCH_CHECK(
+      is_expandable_to(value.sizes(), dst.sizes()),
       "shape mismatch: value tensor of shape ",
       value.sizes(),
       " cannot be broadcast to indexing result of shape ",
-      info.src.sizes());
+      dst.sizes());
   TORCH_CHECK(
-      value.scalar_type() == info.src.scalar_type(),
+      value.scalar_type() == dst.scalar_type(),
       "Index put requires the source and destination dtypes match, "
       "got ",
-      info.src.scalar_type(),
+      dst.scalar_type(),
       " for the destination "
       "and ",
       value.scalar_type(),
       " for the source.");
+}
+
+static TensorIterator make_index_put_iterator(
+    const AdvancedIndex& info,
+    const Tensor& value) {
+  check_index_put_value(info.src, value);
   TensorIteratorConfig config;
   // info.src is restrided by restride_src with 0 strided dimensions
   config.set_check_mem_overlap(false);
@@ -714,6 +748,12 @@ static TensorIterator make_index_put_iterator(
 
 TORCH_IMPL_FUNC(index_out)
 (const Tensor& self, DimVector sizes, DimVector strides, const Tensor& result) {
+  if (sizes.empty()) {
+    // No index tensors (all indices are undefined, i.e. full slices),
+    // so the result is a copy of self.
+    result.copy_(self);
+    return;
+  }
   index_stub(device_type(), *this, sizes, strides);
 }
 
@@ -969,11 +1009,31 @@ Tensor& _index_put_impl_(
         "Please clone() the tensor before performing this operation. "
         "This also applies to advanced indexing e.g. tensor[indices] = tensor");
   }
-  if (!accumulate) {
+  const bool has_defined_indices = std::any_of(
+      indices.begin(), indices.end(), [](const std::optional<Tensor>& index) {
+        return index.has_value() && index->defined();
+      });
+  if (!accumulate && has_defined_indices) {
     auto masked_fill_dispatch = canDispatchToMaskedFill(self, indices, value);
     if (std::get<0>(masked_fill_dispatch)) {
       return self.masked_fill_(std::get<1>(masked_fill_dispatch), value.item());
     }
+  }
+  if (has_defined_indices) {
+    // expandTensors drops 0-dim bool/byte masks, so a list whose only
+    // defined entries are such masks yields no index tensors, which the
+    // index kernels cannot handle. Reject it before every dispatch;
+    // mixed lists that keep another index tensor work as before.
+    const bool has_index_tensors = std::any_of(
+        indices.begin(), indices.end(), [](const std::optional<Tensor>& index) {
+          return index.has_value() && index->defined() &&
+              !(index->dim() == 0 &&
+                (index->scalar_type() == at::kBool ||
+                 index->scalar_type() == at::kByte));
+        });
+    TORCH_CHECK_INDEX(
+        has_index_tensors,
+        "0-dim bool/byte indices are not supported by aten::index_put");
   }
   auto value_ = value;
   if (value.device() != self.device() && value.numel() == 1 &&
@@ -987,17 +1047,27 @@ Tensor& _index_put_impl_(
       at::assert_no_overlap(self, *index);
     }
   }
+  if (!has_defined_indices) {
+    // An undefined index is a full slice (`:`) placeholder, so indexing
+    // with no defined indices selects the whole tensor. The index kernels
+    // cannot handle an empty index set, so handle it here instead. Unlike
+    // the kernel path, copy_/add_ below reject an internally overlapping
+    // (e.g. expanded) self instead of only warning.
+    check_index_put_value(self, value_);
+    check_index_put_device(self, value_);
+    if (accumulate) {
+      self.add_(value_);
+    } else {
+      self.copy_(value_);
+    }
+    return self;
+  }
   if ((self.device().type() == DeviceType::CUDA ||
-       self.device().type() == DeviceType::XPU) &&
+       self.device().type() == DeviceType::XPU ||
+       self.device().type() == DeviceType::PrivateUse1) &&
       (accumulate ||
        (globalContext().deterministicAlgorithms() && value_.numel() > 1))) {
-    TORCH_CHECK(
-        value_.device() == self.device(),
-        "expected device ",
-        self.device(),
-        " but got device ",
-        value_.device(),
-        " for value tensor");
+    check_index_put_device(self, value_);
     index_put_with_sort_stub(
         self.device().type(), self, indices, value_, accumulate, unsafe);
     return self;
@@ -1078,12 +1148,12 @@ Tensor& index_put_(
       self, indices, value, accumulate, /*unsafe=*/false);
 }
 
-TORCH_IMPL_FUNC(index_copy_out)
-(const Tensor& self,
- int64_t dim,
- const Tensor& index,
- const Tensor& source,
- const Tensor& result) {
+void index_copy_out_impl(
+    const Tensor& self,
+    int64_t dim,
+    const Tensor& index,
+    const Tensor& source,
+    const Tensor& result) {
   if (!result.is_same(self))
     result.copy_(self);
 
@@ -1146,6 +1216,15 @@ TORCH_IMPL_FUNC(index_copy_out)
   auto result_dim_stride = result_nonzero.stride(dim);
   index_copy_stub(
       iter.device_type(), iter, dim, result_dim_size, result_dim_stride);
+}
+
+TORCH_IMPL_FUNC(index_copy_out)
+(const Tensor& self,
+ int64_t dim,
+ const Tensor& index,
+ const Tensor& source,
+ const Tensor& result) {
+  index_copy_out_impl(self, dim, index, source, result);
 }
 
 // Not calling into index_reduce_func_impl because of a different dtype dispatch
@@ -1519,7 +1598,7 @@ TORCH_IMPL_FUNC(index_reduce_cpu_out)
 // Check that indices fall within dimension array size
 // Avoid redispatch call to min/max
 template <typename IndexType>
-static void check_indexarray_range(
+[[noreturn]] static void report_index_out_of_bounds(
     const IndexType* indices,
     int64_t n,
     IndexType indexing_axis_dim) {
@@ -1531,6 +1610,22 @@ static void check_indexarray_range(
         idx,
         " axis_dim=",
         indexing_axis_dim);
+  }
+  TORCH_INTERNAL_ASSERT(false);
+}
+
+template <typename IndexType>
+static void check_indexarray_range(
+    const IndexType* indices,
+    int64_t n,
+    IndexType indexing_axis_dim) {
+  // This version of the loop is autovectorized.
+  int oob = 0;
+  for (const auto i : c10::irange(n)) {
+    oob |= !(0 <= indices[i] && indices[i] < indexing_axis_dim);
+  }
+  if (oob != 0) [[unlikely]] {
+    report_index_out_of_bounds(indices, n, indexing_axis_dim);
   }
 }
 
@@ -1851,7 +1946,8 @@ Tensor& index_select_out_cpu_(
           ScalarType::Half,
           ScalarType::Bool,
           ScalarType::BFloat16,
-          AT_EXPAND(AT_FLOAT8_TYPES));
+          AT_EXPAND(AT_FLOAT8_TYPES),
+          AT_EXPAND(AT_BAREBONES_UNSIGNED_TYPES));
     }
   }
 
@@ -1894,8 +1990,6 @@ Tensor& index_fill_(
     int64_t dim,
     const Tensor& index,
     const Scalar& source) {
-  at::NoNamesGuard guard;
-
   TORCH_CHECK_INDEX(
       index.scalar_type() == ScalarType::Long,
       "index_fill_(): Expected dtype int64 for index.");
@@ -2003,7 +2097,10 @@ static bool can_use_expanded_index_path(
     return false;
   }
 #else
+// On non-FBGEMM platforms, allow fast path only if OpenMP is available
+#ifndef _OPENMP
   return false;
+#endif
 #endif
 
   if (!self.device().is_cpu()) {
@@ -2432,7 +2529,6 @@ static Tensor& masked_fill_impl_cpu(
     Tensor& self,
     const Tensor& mask,
     const Scalar& value) {
-  NoNamesGuard guard;
   TORCH_CHECK(
       mask.dtype() == ScalarType::Bool,
       "masked_fill_ only supports boolean masks, but got mask "
@@ -2464,11 +2560,7 @@ Tensor& masked_fill__cpu(
     Tensor& self,
     const Tensor& mask,
     const Scalar& value) {
-  auto maybe_outnames =
-      namedinference::broadcast_to_outnames(self, mask, "masked_fill_");
-
   masked_fill_impl_cpu(self, mask, value);
-  namedinference::propagate_names_if_nonempty(self, maybe_outnames);
   return self;
 }
 
@@ -2476,8 +2568,6 @@ Tensor& masked_fill__cpu(
     Tensor& self,
     const Tensor& mask,
     const Tensor& value) {
-  auto maybe_outnames =
-      namedinference::broadcast_to_outnames(self, mask, "masked_fill_");
   TORCH_CHECK(
       value.dim() == 0,
       "masked_fill_ only supports a 0-dimensional value tensor, but got tensor "
@@ -2486,7 +2576,6 @@ Tensor& masked_fill__cpu(
       " dimension(s).");
 
   masked_fill_impl_cpu(self, mask, value.item());
-  namedinference::propagate_names_if_nonempty(self, maybe_outnames);
   return self;
 }
 
@@ -2495,15 +2584,9 @@ Tensor masked_fill(
     const Tensor& mask,
     const Scalar& source) {
   Tensor result;
-  auto maybe_outnames =
-      namedinference::broadcast_to_outnames(mask, self, "masked_fill");
-  {
-    NoNamesGuard guard;
-    auto [_mask, _self] = expand_outplace(mask, self);
-    result = _self->clone(at::MemoryFormat::Contiguous);
-    result.masked_fill_(mask, source);
-  }
-  namedinference::propagate_names_if_nonempty(result, maybe_outnames);
+  auto [_mask, _self] = expand_outplace(mask, self);
+  result = _self->clone(at::MemoryFormat::Contiguous);
+  result.masked_fill_(mask, source);
   return result;
 }
 
@@ -2512,15 +2595,9 @@ Tensor masked_fill(
     const Tensor& mask,
     const Tensor& source) {
   Tensor result;
-  auto maybe_outnames =
-      namedinference::broadcast_to_outnames(mask, self, "masked_fill");
-  {
-    NoNamesGuard guard;
-    auto [_mask, _self] = expand_outplace(mask, self);
-    result = _self->clone(at::MemoryFormat::Contiguous);
-    result.masked_fill_(mask, source);
-  }
-  namedinference::propagate_names_if_nonempty(result, maybe_outnames);
+  auto [_mask, _self] = expand_outplace(mask, self);
+  result = _self->clone(at::MemoryFormat::Contiguous);
+  result.masked_fill_(mask, source);
   return result;
 }
 
@@ -2528,8 +2605,6 @@ static Tensor& masked_select_out_impl_cpu(
     Tensor& result,
     const Tensor& self,
     const Tensor& mask) {
-  NoNamesGuard guard;
-
   TORCH_CHECK(
       mask.scalar_type() == ScalarType::Bool,
       "masked_select: expected BoolTensor for mask");
@@ -2585,7 +2660,7 @@ static Tensor& masked_select_out_impl_cpu(
   auto mask_long =
       at::empty(shape, self.options().dtype(at::kLong)).copy_(*_mask);
   auto mask_prefix_sum = at::empty(shape, self.options().dtype(at::kLong));
-  auto mask_long_data = mask_long.data_ptr<int64_t>();
+  auto mask_long_data = mask_long.const_data_ptr<int64_t>();
   auto mask_prefix_sum_data = mask_prefix_sum.data_ptr<int64_t>();
   // TODO: Here can only use std::partial_sum for C++14,
   // use std::exclusive_scan when PyTorch upgrades to C++17, which have better
@@ -2613,7 +2688,6 @@ Tensor& masked_select_out_cpu(
     const Tensor& self,
     const Tensor& mask,
     Tensor& result) {
-  namedinference::compute_broadcast_outnames(self, mask);
   return masked_select_out_impl_cpu(result, self, mask);
 }
 
@@ -2844,8 +2918,9 @@ Tensor count_nonzero_cpu(const Tensor& self, IntArrayRef dims) {
   const auto num_threads = at::get_num_threads();
   DimVector thread_count_nonzero(num_threads);
 
-  AT_DISPATCH_ALL_TYPES_AND_COMPLEX_AND4(
+  AT_DISPATCH_ALL_TYPES_AND_COMPLEX_AND5(
       kComplexHalf,
+      kBComplex32,
       kHalf,
       kBFloat16,
       kBool,
@@ -2898,8 +2973,9 @@ Tensor& nonzero_out_cpu(const Tensor& self, Tensor& result) {
   DimVector thread_count_nonzero(num_threads + 1);
 
   // Pass 1: Count nonzero element per-thread
-  AT_DISPATCH_ALL_TYPES_AND_COMPLEX_AND4(
+  AT_DISPATCH_ALL_TYPES_AND_COMPLEX_AND5(
       kComplexHalf,
+      kBComplex32,
       kHalf,
       kBFloat16,
       kBool,
@@ -2935,8 +3011,9 @@ Tensor& nonzero_out_cpu(const Tensor& self, Tensor& result) {
   auto out_accessor = result.accessor<int64_t, 2>();
 
   // Pass 2: Write indexes
-  AT_DISPATCH_ALL_TYPES_AND_COMPLEX_AND4(
+  AT_DISPATCH_ALL_TYPES_AND_COMPLEX_AND5(
       kComplexHalf,
+      kBComplex32,
       kHalf,
       kBFloat16,
       kBool,
@@ -2995,7 +3072,7 @@ Tensor& nonzero_out_cpu(const Tensor& self, Tensor& result) {
                     // Advance current index
                     int64_t k = ndim - 1;
                     ++local_idx[k];
-                    while (C10_UNLIKELY(local_idx[k] == local_sizes[k])) {
+                    while (local_idx[k] == local_sizes[k]) [[unlikely]] {
                       local_idx[k] = 0;
                       --k;
                       ++local_idx[k];

@@ -1,11 +1,11 @@
 import copy
 from dataclasses import dataclass
-from typing import Any, Optional
+from typing import Any
 
 import torch
 import torch.utils._pytree as pytree
 from torch._library.fake_class_registry import FakeScriptObject
-from torch._library.opaque_object import is_opaque_type
+from torch._library.opaque_object import is_custom_class
 from torch.fx.node import Target
 
 
@@ -18,7 +18,7 @@ class HopArgumentInfo:
     # Could give a name to the operand by default it's empty string.
     name: str
     example_value: Any
-    # Provide an default_value
+    # Provide a default_value
     default_value: Any
     # Whether this argument gets mutated in the hop subgraph.
     # For output, this should always be False
@@ -32,7 +32,7 @@ class HopArgumentInfoGen:
         example_value: Any,
         *,
         name: str = "",
-        default_value: Optional[Any] = None,
+        default_value: Any | None = None,
         is_mutated: bool = False,
         kw_only: bool = False,
     ) -> HopArgumentInfo:
@@ -72,7 +72,7 @@ class CTypeGen:
             return torch._C.SymBoolType.get()
         elif isinstance(obj, torch.SymFloat):
             return torch._C.FloatType.get()
-        elif isinstance(obj, (FakeScriptObject, pytree.TreeSpec)) or is_opaque_type(
+        elif isinstance(obj, (FakeScriptObject, pytree.TreeSpec)) or is_custom_class(
             type(obj)
         ):
             return torch._C.PyObjectType.get()  # pyrefly: ignore[missing-attribute]
@@ -104,18 +104,18 @@ class HopSchemaGenerator:
     def __init__(self, hop: torch._ops.HigherOrderOperator):
         self.arg_infos: list[HopArgumentInfo] = []
         self.example_outputs: list[Any] = []
-        self.schema_tree_spec: Optional[pytree.TreeSpec] = None
+        self.schema_tree_spec: pytree.TreeSpec | None = None
         self.hop = hop
 
     def add_arg(
         self,
         name: str,
         example_value: Any,
-        default_value: Optional[Any] = None,
+        default_value: Any | None = None,
         is_mutated: bool = False,
         kw_only: bool = False,
     ) -> None:
-        if callable(example_value):
+        if callable(example_value) and not is_custom_class(type(example_value)):
             if not isinstance(
                 example_value, (torch.fx.GraphModule, torch._ops.OperatorBase)
             ):
@@ -212,7 +212,7 @@ class CFunctionSchemaGen:
         op_name: str,
         inp_argument_info: list[HopArgumentInfo],
         out_argument_info: HopArgumentInfo,
-        schema_tree_spec: Optional[pytree.TreeSpec],
+        schema_tree_spec: pytree.TreeSpec | None,
     ) -> Any:
         args = []
         for i, arg_info in enumerate(inp_argument_info):
@@ -265,7 +265,7 @@ class HopSchema(torch._C.FunctionSchema):
         returns: list[torch._C.Argument],
         is_vararg: bool,
         is_varret: bool,
-        schema_tree_spec: Optional[pytree.TreeSpec],
+        schema_tree_spec: pytree.TreeSpec | None,
     ):
         self.tree_spec = schema_tree_spec
         self.is_vararg = is_vararg
@@ -278,6 +278,14 @@ class HopSchema(torch._C.FunctionSchema):
             self.is_vararg,
             self.is_varret,
         )
+
+    def __getstate__(self) -> tuple[str, dict[str, Any]]:
+        return str(self), self.__dict__
+
+    def __setstate__(self, state: str | tuple[str, dict[str, Any]]) -> None:
+        schema, metadata = (state, {}) if isinstance(state, str) else state
+        super().__setstate__(schema)  # pyrefly: ignore[missing-attribute]
+        self.__dict__.update(metadata)
 
     def __deepcopy__(self, memo: Any) -> "HopSchema":
         # Need to additionally copy the tree_spec since

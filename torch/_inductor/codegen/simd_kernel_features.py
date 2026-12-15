@@ -5,18 +5,21 @@ import dataclasses
 import functools
 import itertools
 import typing
-from typing import Any, Optional, Union
+from typing import Any
 
 import sympy
 
 import torch
 
 from ...utils._ordered_set import OrderedSet
-from ...utils._sympy.functions import FloorDiv, ModularIndexing
+from ...utils._sympy.functions import FloorDiv, Min, ModularIndexing
 from ...utils._sympy.symbol import make_symbol, SymT
+from .. import config, ir
 from ..dependencies import Dep, extract_loop_body_with_args, MemoryDep
 from ..runtime.hints import ReductionHint
-from ..scheduler import SchedulerNode
+from ..runtime.runtime_utils import next_power_of_2
+from ..runtime.tiling import get_pointwise_prefixes
+from ..scheduler import grid_split_factors, SchedulerNode
 from ..utils import cache_on_self
 from ..virtualized import V
 
@@ -25,6 +28,34 @@ if typing.TYPE_CHECKING:
     from collections.abc import Iterable, Sequence
 
     from torch._inductor.tiling_utils import CoalesceVarAnalysis
+
+
+_INNER_REDUCTION_RATIO = 32
+_SMALL_INNER_REDUCTION_RATIO = 16
+_SMALL_INNER_REDUCTION_MAX_RBLOCK = 512
+
+
+def tiling_scores_suggest_inner_reduction(
+    tiling_scores: dict[str, sympy.Expr], reduction_numel: sympy.Expr
+) -> bool:
+    """Return whether tiling scores justify treating a reduction as inner."""
+    sizevars = V.graph.sizevars
+    non_reduction_score = sum(
+        sizevars.optimization_hint(tiling_scores.get(dim, 0), fallback=0)
+        for dim in get_pointwise_prefixes(tiling_scores)
+    )
+    non_reduction_score = max(non_reduction_score, 1)
+    r_score = sizevars.optimization_hint(tiling_scores["r0_"], fallback=0)
+    if r_score >= _INNER_REDUCTION_RATIO * non_reduction_score:
+        return True
+    if r_score < _SMALL_INNER_REDUCTION_RATIO * non_reduction_score:
+        return False
+
+    # Moderate score ratios are useful while persistent configs can keep XBLOCK=8.
+    rblock_hint = next_power_of_2(
+        max(sizevars.optimization_hint(reduction_numel, fallback=1), 1)
+    )
+    return rblock_hint <= _SMALL_INNER_REDUCTION_MAX_RBLOCK
 
 
 class NodeScheduleMarker:
@@ -39,7 +70,7 @@ class NodeScheduleMarker:
         return False
 
 
-NodeScheduleEntry = Union[SchedulerNode, type[NodeScheduleMarker]]
+NodeScheduleEntry = SchedulerNode | type[NodeScheduleMarker]
 
 
 class DisableReduction(NodeScheduleMarker):
@@ -74,7 +105,8 @@ class EnableReduction(NodeScheduleMarker):
 
 class SIMDKernelFeatures:
     """
-    An ordered schedule of nodes that will become a single kernel.
+    An ordered schedule of nodes that will become a single kernel. A separately
+    emitted stage may contribute only to ``indexing_node_schedule``.
     """
 
     def __init__(
@@ -82,14 +114,33 @@ class SIMDKernelFeatures:
         node_schedule: list[NodeScheduleEntry],
         numel: sympy.Expr,
         reduction_numel: sympy.Expr = sympy.S.One,
-        coalesce_analysis: Optional[CoalesceVarAnalysis] = None,
+        coalesce_analysis: CoalesceVarAnalysis | None = None,
+        tiling_scores: dict[str, sympy.Expr] | None = None,
+        *,
+        indexing_node_schedule: list[NodeScheduleEntry] | None = None,
     ):
         self.node_schedule = node_schedule
+        self.indexing_node_schedule = (
+            node_schedule if indexing_node_schedule is None else indexing_node_schedule
+        )
         # numel excludes reduction_numel
         self.numel: sympy.Expr = V.graph.sizevars.simplify(numel)
         self.reduction_numel: sympy.Expr = V.graph.sizevars.simplify(reduction_numel)
         self._stats_cache: dict[tuple[sympy.Expr, ...], MemoryStats] = {}
         self.coalesce_analysis = coalesce_analysis
+        self.tiling_scores = tiling_scores
+
+    def with_tiling_scores(
+        self, tiling_scores: dict[str, sympy.Expr] | None
+    ) -> SIMDKernelFeatures:
+        return SIMDKernelFeatures(
+            self.node_schedule,
+            self.numel,
+            self.reduction_numel,
+            self.coalesce_analysis,
+            tiling_scores,
+            indexing_node_schedule=self.indexing_node_schedule,
+        )
 
     @cache_on_self
     def is_reduction(self) -> bool:
@@ -99,14 +150,44 @@ class SIMDKernelFeatures:
     def scheduler_nodes(self) -> Iterable[SchedulerNode]:
         return tuple(NodeScheduleMarker.only_nodes(self.node_schedule))
 
+    @cache_on_self
+    def indexing_scheduler_nodes(self) -> Iterable[SchedulerNode]:
+        return tuple(NodeScheduleMarker.only_nodes(self.indexing_node_schedule))
+
     def reduction_nodes(self) -> list[SchedulerNode]:
         return [n for n in self.scheduler_nodes() if n.is_reduction()]
+
+    @cache_on_self
+    def strict_reductions(self) -> tuple[ir.Reduction, ...]:
+        return tuple(
+            node.node.data
+            for node in self.reduction_nodes()
+            if isinstance(node.node, ir.ComputedBuffer)
+            and isinstance(node.node.data, ir.Reduction)
+            and node.node.data.strict_reduction_rblock is not None
+        )
+
+    def has_strict_multirow_reduction(self) -> bool:
+        return any(r.strict_reduction_multirow for r in self.strict_reductions())
+
+    @cache_on_self
+    def strict_reduction_rblock(self) -> int | None:
+        rblocks = OrderedSet(
+            reduction.strict_reduction_rblock for reduction in self.strict_reductions()
+        )
+        if not rblocks:
+            return None
+        if len(rblocks) != 1:
+            raise AssertionError(
+                f"strict reductions require one reduction block size, got {rblocks}"
+            )
+        return next(iter(rblocks))
 
     @cache_on_self
     def buf_accesses(self) -> dict[str, list[Dep]]:
         """only needed for config.benchmark_kernel"""
         buf_accesses = collections.defaultdict(list)
-        for node in self.scheduler_nodes():
+        for node in self.indexing_scheduler_nodes():
             for access in node.read_writes.reads | node.read_writes.writes:
                 buf_accesses[access.name].append(access)
         return buf_accesses
@@ -124,34 +205,166 @@ class SIMDKernelFeatures:
 
     def get_mutations(self) -> OrderedSet[str]:
         mutations: OrderedSet[str] = OrderedSet()
-        for node in self.scheduler_nodes():
+        for node in self.indexing_scheduler_nodes():
             for buf in node.get_outputs():
                 mutations.update(buf.get_mutations())
         return mutations
 
-    @cache_on_self
-    def select_index_dtype(self) -> torch.dtype:
-        # Gather all used buffer names
+    def _index_dtype_buffers(
+        self,
+    ) -> list[ir.Buffer | ir.TensorBox | ir.TorchBindObject]:
+        """Every buffer the kernel reads or writes; their sizes bound the indexing."""
         buffer_names: OrderedSet[str] = OrderedSet()
-        for node in self.scheduler_nodes():
+        for node in self.indexing_scheduler_nodes():
             buffer_names.update(node.get_buffer_names())
             buffer_names.update(node.used_buffer_names())
-        buffers = [V.graph.get_buffer(name) for name in buffer_names]
+        return [V.graph.get_buffer(name) for name in buffer_names]
 
+    def _index_dtype_numel(self) -> sympy.Expr:
+        """The number of elements the indexing covers."""
         # In theory we can separately check xnumel and rnumel are <= int_max
         # but some indexers do use the full linear index so we need to be
         # conservative here.
         total_numel = self.numel * self.reduction_numel
 
+        grid_split = self.get_grid_split()
+        if grid_split:
+            total_numel = self.numel * ir.grid_split_chunk(
+                self.reduction_numel, grid_split
+            )
+        return total_numel
+
+    @cache_on_self
+    def select_index_dtype(self) -> torch.dtype:
+        total_numel = self._index_dtype_numel()
+
         from .simd import SIMDScheduling
 
-        if SIMDScheduling.can_use_32bit_indexing(total_numel, buffers):
+        # Fused address expressions can overflow int32 even when numel/storage_size
+        # are within range. Check them first: can_use_32bit_indexing installs a size
+        # guard when it says yes, which is useless if int64 is needed anyway.
+        if self.any_index_expr_overflows_int32():
+            return torch.int64
+        if SIMDScheduling.can_use_32bit_indexing(
+            total_numel, self._index_dtype_buffers()
+        ):
             return torch.int32
         return torch.int64
 
+    @cache_on_self
+    def int32_index_conditions(self) -> list[sympy.Expr] | None:
+        """Conditions under which int32 indexing is valid for this kernel, without
+        installing guards. Empty if int32 is provably valid; None if a fused index
+        expression may overflow it, or a size provably or by its current hint
+        exceeds it. In both cases select_index_dtype picks the same dtype without a
+        guard, so a single kernel suffices."""
+        from .simd import SIMDScheduling
+
+        if self.any_index_expr_overflows_int32():
+            return None
+        int_max = torch.iinfo(torch.int32).max
+        sizevars = V.graph.sizevars
+        sizes = SIMDScheduling.indexing_sizes(
+            self._index_dtype_numel(), self._index_dtype_buffers()
+        )
+        unproven: list[sympy.Expr] = []
+        for size in OrderedSet(sizevars.simplify(size) for size in sizes):
+            if sizevars.statically_known_true(size <= int_max):
+                continue
+            if sizevars.statically_known_true(size > int_max):
+                return None
+            if (
+                sizevars.shape_env.has_guarding_hint(size)
+                and sizevars.guarding_hint_or_throw(size) > int_max
+            ):
+                return None
+            unproven.append(size)
+        # Drop sizes bounded by another one, e.g. a row count by the full numel. Of
+        # sizes provably equal to each other, keep the first.
+        largest = [
+            size
+            for i, size in enumerate(unproven)
+            if not any(
+                j != i
+                and sizevars.statically_known_leq(size, other)
+                and (j < i or not sizevars.statically_known_leq(other, size))
+                for j, other in enumerate(unproven)
+            )
+        ]
+        return [sympy.Le(size, int_max) for size in largest]
+
+    @cache_on_self
+    def any_index_expr_overflows_int32(self) -> bool:
+        """Return True if any MemoryDep addressing expression can overflow int32.
+
+        Two complementary checks are applied to each index:
+
+        - Constant offset: the index evaluated at the origin (every loop
+          variable set to 0) must lie within [-2**31, 2**31 - 1]. This is cheap
+          and independent of loop-var ranges, so it also covers deps whose sizes
+          are symbolic.
+        - Variable-scaled bound: the index bounded over the actual iteration
+          range of every loop variable must not exceed 2**31 - 1. This catches
+          overflow such as the `V * x0` synthesized when unrolled chunked-loop
+          slices are stitched into one pointwise kernel (`V` a per-chunk stride,
+          `x0` spanning the fused numel); unlike a `numel * max_stride` proxy it
+          is exact, since a stride on a size-1 dim multiplies an empty range and
+          drops out. Deps with a symbolic loop-var size, or whose bound is
+          unknown/indirect (infinite), are skipped here and left to the
+          constant-offset and per-buffer storage-size checks.
+        """
+        from torch.utils._sympy.numbers import int_oo
+        from torch.utils._sympy.value_ranges import bound_sympy, ValueRanges
+
+        int32_max = sympy.Integer(2**31 - 1)
+        int32_min = sympy.Integer(-(2**31))
+        for node in self.indexing_scheduler_nodes():
+            for dep in itertools.chain(node.read_writes.reads, node.read_writes.writes):
+                if not isinstance(dep, MemoryDep):
+                    continue
+                index = dep.index
+                if not isinstance(index, sympy.Expr):
+                    continue
+
+                # Constant offset (index at the origin).
+                try:
+                    const_part = index.subs(
+                        {s: sympy.Integer(0) for s in index.free_symbols}
+                    )
+                    if isinstance(const_part, sympy.Expr) and (
+                        const_part > int32_max or const_part < int32_min
+                    ):
+                        return True
+                except (ZeroDivisionError, TypeError, ValueError):
+                    pass
+
+                # Variable-scaled bound over concrete loop-var ranges. A
+                # ValueRanges bound must be concrete, so skip a dep with any
+                # symbolic loop-var size.
+                sizes = dep.size
+                if any(getattr(s, "free_symbols", None) for s in sizes):
+                    continue
+                try:
+                    var_ranges = {
+                        var: ValueRanges(0, max(int(size) - 1, 0))
+                        for var, size in zip(dep.var_names, sizes)
+                    }
+                    upper = bound_sympy(index, var_ranges).upper
+                    if (
+                        isinstance(upper, sympy.Expr)
+                        and not upper.has(int_oo, sympy.oo)
+                        and upper > int32_max
+                    ):
+                        return True
+                except (ZeroDivisionError, TypeError, ValueError):
+                    continue
+        return False
+
     def get_reduction_hint(
-        self, tiling_scores: Optional[dict[str, int]] = None
+        self, tiling_scores: dict[str, sympy.Expr] | None = None
     ) -> ReductionHint:
+        if tiling_scores is None:
+            tiling_scores = self.tiling_scores
         reductions = self.reduction_nodes()
         if len(reductions) > 0:
             hints = [self.reduction_hint(n) for n in reductions]
@@ -173,17 +386,25 @@ class SIMDKernelFeatures:
                 and "x" in tiling_scores
                 and "r0_" in tiling_scores
             ):
-                # If reduction dimension has much better coalescing than non-reduction dimensions,
-                # this is an inner reduction
-                from ..codegen.triton import INNER_REDUCTION_RATIO_THRESHOLD
-
-                r_coalesce_ratio = tiling_scores["r0_"] / max(tiling_scores["x"], 1)
-                contiguous_red = r_coalesce_ratio >= INNER_REDUCTION_RATIO_THRESHOLD
-                if contiguous_red:
+                if tiling_scores_suggest_inner_reduction(
+                    tiling_scores, self.reduction_numel
+                ):
                     reduction_hint_val = ReductionHint.INNER
         else:
             reduction_hint_val = ReductionHint.DEFAULT
         return reduction_hint_val
+
+    @cache_on_self
+    def get_grid_split(self) -> int | None:
+        if not config.triton.split_reductions_as_grid:
+            return None
+        grid_splits = grid_split_factors(self.reduction_nodes())
+        if len(grid_splits) > 1:
+            raise AssertionError(
+                "fused reductions must use one consistent grid split factor, "
+                f"got {grid_splits}"
+            )
+        return next(iter(grid_splits), None)
 
     @cache_on_self
     def buffer_read_counts(self) -> dict[str, int]:
@@ -220,7 +441,8 @@ class SIMDKernelFeatures:
 
     @staticmethod
     def reduction_hint(node: Any) -> ReductionHint:
-        assert node.is_reduction()
+        if not node.is_reduction():
+            raise AssertionError("expected node to be a reduction")
         if node.node.data.reduction_hint != ReductionHint.INNER and all(
             dep.is_contiguous()
             for dep in itertools.chain(node.read_writes.reads, node.read_writes.writes)
@@ -230,7 +452,7 @@ class SIMDKernelFeatures:
             return node.node.data.reduction_hint
 
     def memory_stats(
-        self, groups_dict: Optional[dict[str, sympy.Expr]] = None
+        self, groups_dict: dict[str, sympy.Expr] | None = None
     ) -> MemoryStats:
         """Analysis to generate features that can be used in heuristics"""
         if groups_dict is None:
@@ -268,7 +490,7 @@ class MemoryEstimator:
         self.groups = groups
         self.symbols = [make_symbol(SymT.INDEX, i) for i in range(len(groups))]
         # We are doing two estimates simultaneously:
-        # 1) the first is a for a non-persistent (aka looped) reduction, using self.outside_loop/self.loops
+        # 1) the first is for a non-persistent (aka looped) reduction, using self.outside_loop/self.loops
         # we add an item to loops each corresponding to each reduction loop in the kernel
         # outside_loop is only used for broadcasting or point-wise ops that don't use the reduction dimension
         # 2) the second is for a persistent kernel, using self.persistent
@@ -297,7 +519,8 @@ class MemoryEstimator:
                 self.kernel_sizes = kernel_size_inside_loop
                 self.loops.append(MemoryEstimate())
                 continue
-            assert isinstance(node, SchedulerNode)
+            if not isinstance(node, SchedulerNode):
+                raise AssertionError(f"expected SchedulerNode, got {type(node)}")
             rw = extract_loop_body_with_args(
                 node._body,
                 SIMDKernel.map_kernel_groups_to_node_sizes(
@@ -369,7 +592,11 @@ class MemoryEstimator:
         return False
 
     def set_ranges(self, *lengths: list[list[sympy.Expr]]) -> list[list[sympy.Expr]]:
-        assert len(self.kernel_sizes) == len(lengths)
+        if len(self.kernel_sizes) != len(lengths):
+            raise AssertionError(
+                f"expected len(kernel_sizes) == len(lengths), got "
+                f"{len(self.kernel_sizes)} != {len(lengths)}"
+            )
         return [
             self.make_flat_range(sym, numel, length)
             for sym, numel, length in zip(self.symbols, self.kernel_sizes, lengths)
@@ -508,8 +735,16 @@ class StatsForReadsOrWrites:
     bytes_non_contiguous: sympy.Expr = sympy.S.Zero
 
     def __add__(self, other: typing.Self) -> StatsForReadsOrWrites:
-        assert len(self.dim) == len(other.dim)
-        assert len(self.loop) == len(other.loop)
+        if len(self.dim) != len(other.dim):
+            raise AssertionError(
+                f"expected len(self.dim) == len(other.dim), got "
+                f"{len(self.dim)} != {len(other.dim)}"
+            )
+        if len(self.loop) != len(other.loop):
+            raise AssertionError(
+                f"expected len(self.loop) == len(other.loop), got "
+                f"{len(self.loop)} != {len(other.loop)}"
+            )
         return StatsForReadsOrWrites(
             dim=[a + b for a, b in zip(self.dim, other.dim)],
             loop=[a + b for a, b in zip(self.loop, other.loop)],
@@ -541,7 +776,8 @@ class StatsForReadsOrWrites:
         for dep_group in loop_deps:
             result.loop.append(loop_stats := StatsForLoop())
             for name, deps in dep_group.items():
-                assert deps
+                if not deps:
+                    raise AssertionError(f"expected non-empty deps for {name}")
                 contiguous_or_broadcast = [True] * ndim
                 numel = sympy.S.Zero
                 itemsize = V.graph.get_dtype(name).itemsize
@@ -568,7 +804,7 @@ class StatsForReadsOrWrites:
                     numel += dep.get_numel()
                 if len(deps) > 1:
                     # can't read more elements than exist in the buffer
-                    numel = sympy.Min(numel, V.graph.get_numel(name))
+                    numel = Min(numel, V.graph.get_numel(name))
                 nbytes = numel * itemsize
                 for i in range(ndim):
                     if contiguous_or_broadcast[i]:

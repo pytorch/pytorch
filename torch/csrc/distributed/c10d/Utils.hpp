@@ -27,6 +27,7 @@ typedef SSIZE_T ssize_t;
 #include <cstdlib>
 #include <functional>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 namespace c10d {
@@ -56,26 +57,26 @@ inline std::string toString(at::IntArrayRef l) {
     ss << l[i];
   }
   ss << ')';
-  return ss.str();
+  return std::move(ss).str();
 }
 
 inline std::string toString(const c10::Layout& layout) {
   std::stringstream ss;
   ss << layout;
-  return ss.str();
+  return std::move(ss).str();
 }
 
 inline void assertSameType(
     const at::DeprecatedTypeProperties& type,
     const std::vector<at::Tensor>& tensors) {
-  for (const auto i : c10::irange(tensors.size())) {
-    if (!tensors[i].options().type_equal(type.options())) {
-      const std::string expected = type.toString();
-      const std::string actual = tensors[i].toString();
-      throw std::invalid_argument(
-          // NOLINTNEXTLINE(performance-inefficient-string-concatenation)
-          "mixed types (" + expected + " and " + actual + ")");
-    }
+  for (const auto& tensor : tensors) {
+    TORCH_CHECK_VALUE(
+        tensor.options().type_equal(type.options()),
+        "mixed types (",
+        type.toString(),
+        " and ",
+        tensor.toString(),
+        ")");
   }
 }
 
@@ -190,43 +191,39 @@ inline bool getCvarBool(const std::vector<std::string>& env, bool def) {
 inline void assertSameSizes(
     const at::IntArrayRef& sizes,
     const std::vector<at::Tensor>& tensors) {
-  for (const auto i : c10::irange(tensors.size())) {
-    if (!tensors[i].sizes().equals(sizes)) {
-      const auto expected = toString(sizes);
-      const auto actual = toString(tensors[i].sizes());
-      throw std::invalid_argument(
-          // NOLINTNEXTLINE(performance-inefficient-string-concatenation)
-          "mixed sizes (" + expected + " and " + actual + ")");
-    }
+  for (const auto& tensor : tensors) {
+    TORCH_CHECK_VALUE(
+        tensor.sizes().equals(sizes),
+        "mixed sizes (",
+        toString(sizes),
+        " and ",
+        toString(tensor.sizes()),
+        ")");
   }
 }
 
 inline void assertSameSizeAndType(const std::vector<at::Tensor>& tensors) {
   // Ensure we have at least one tensor
-  if (tensors.empty()) {
-    throw std::invalid_argument("argument is empty");
-  }
+  TORCH_CHECK_VALUE(!tensors.empty(), "argument is empty");
 
   // Ensure all tensors have identical type and shape
   auto options = tensors[0].options();
   auto sizes = tensors[0].sizes();
   for (const auto i : c10::irange(1, tensors.size())) {
-    if (!tensors[i].options().type_equal(options)) {
-      const auto expected = toString(options);
-      const auto actual = toString(tensors[i].options());
-      throw std::invalid_argument(
-          // NOLINTNEXTLINE(performance-inefficient-string-concatenation)
-          "argument contains mixed types (" + expected + " and " + actual +
-          ")");
-    }
-    if (!tensors[i].sizes().equals(sizes)) {
-      const auto expected = toString(sizes);
-      const auto actual = toString(tensors[i].sizes());
-      throw std::invalid_argument(
-          // NOLINTNEXTLINE(performance-inefficient-string-concatenation)
-          "argument contains mixed types (" + expected + " and " + actual +
-          ")");
-    }
+    TORCH_CHECK_VALUE(
+        tensors[i].options().type_equal(options),
+        "argument contains mixed types (",
+        toString(options),
+        " and ",
+        toString(tensors[i].options()),
+        ")");
+    TORCH_CHECK_VALUE(
+        tensors[i].sizes().equals(sizes),
+        "argument contains mixed types (",
+        toString(sizes),
+        " and ",
+        toString(tensors[i].sizes()),
+        ")");
   }
 }
 
@@ -331,6 +328,111 @@ inline void assertRootTensor(
     int64_t size) {
   if (rank < 0 || rank >= size) {
     fn("invalid root tensor: " + std::to_string(rank));
+  }
+}
+
+inline void assertGatherOutputTensorList(
+    const std::function<void(const std::string&)>& fn,
+    const std::vector<std::vector<at::Tensor>>& outputTensors,
+    int64_t size) {
+  if (outputTensors.size() != 1) {
+    fn("requires a single-element output list containing a list with " +
+       std::to_string(size) + " tensors.");
+  } else if (outputTensors[0].size() != static_cast<size_t>(size)) {
+    fn("Incorrect output list size " + std::to_string(outputTensors[0].size()) +
+       ". Output list size should be " + std::to_string(size) +
+       ", same as size of the process group.");
+  }
+}
+
+inline void assertScatterInputTensorList(
+    const std::function<void(const std::string&)>& fn,
+    const std::vector<std::vector<at::Tensor>>& inputTensors,
+    int64_t size) {
+  if (inputTensors.size() != 1) {
+    fn("requires a single-element input list containing a list with " +
+       std::to_string(size) + " tensors.");
+  } else if (inputTensors[0].size() != static_cast<size_t>(size)) {
+    fn("Incorrect input list size " + std::to_string(inputTensors[0].size()) +
+       ". Input list size should be " + std::to_string(size) +
+       ", same as size of the process group.");
+  }
+}
+
+template <typename TensorList>
+inline void assertEmptyOutputTensorList(
+    const std::function<void(const std::string&)>& fn,
+    const TensorList& outputTensors) {
+  if (!outputTensors.empty()) {
+    fn("requires empty output on non-root");
+  }
+}
+
+template <typename TensorList>
+inline void assertEmptyInputTensorList(
+    const std::function<void(const std::string&)>& fn,
+    const TensorList& inputTensors) {
+  if (!inputTensors.empty()) {
+    fn("requires empty input on non-root");
+  }
+}
+
+inline void assertNonEmptyInputTensorList(
+    const std::function<void(const std::string&)>& fn,
+    size_t inputTensorListSize) {
+  if (inputTensorListSize == 0) {
+    fn("requires non-empty input tensor list");
+  }
+}
+
+inline void assertInputOutputTensorListsSameSize(
+    const std::function<void(const std::string&)>& fn,
+    size_t outputTensorListSize,
+    size_t inputTensorListSize) {
+  if (outputTensorListSize != inputTensorListSize) {
+    fn("requires input/output tensor lists to have the same length");
+  }
+}
+
+inline void assertInputTensorListSizeEqualsWorldSize(
+    const std::function<void(const std::string&)>& fn,
+    size_t inputTensorListSize,
+    int64_t worldSize) {
+  if (inputTensorListSize != static_cast<size_t>(worldSize)) {
+    fn("invalid input tensor list size, must be world size");
+  }
+}
+
+inline void assertAllgatherCoalescedOutputTensorLists(
+    const std::function<void(const std::string&)>& fn,
+    const std::vector<std::vector<at::Tensor>>& outputTensorLists,
+    size_t inputTensorListSize,
+    int64_t worldSize) {
+  if (outputTensorLists.size() != static_cast<size_t>(worldSize)) {
+    fn("output lists should be equal to world size");
+  }
+  for (const auto& outputTensorList : outputTensorLists) {
+    const auto actual = outputTensorList.size();
+    if (actual != inputTensorListSize) {
+      fn("invalid output size: (expected length " +
+         std::to_string(inputTensorListSize) + ", got " +
+         std::to_string(actual) + ")");
+    }
+  }
+}
+
+inline void assertAllToAllTensorListSizes(
+    const std::function<void(const std::string&)>& fn,
+    size_t outputTensorListSize,
+    size_t inputTensorListSize,
+    int64_t worldSize) {
+  if (inputTensorListSize != static_cast<size_t>(worldSize)) {
+    fn("input tensor list size " + std::to_string(inputTensorListSize) +
+       " does not match world size " + std::to_string(worldSize));
+  }
+  if (outputTensorListSize != static_cast<size_t>(worldSize)) {
+    fn("output tensor list size " + std::to_string(outputTensorListSize) +
+       " does not match world size " + std::to_string(worldSize));
   }
 }
 
@@ -500,6 +602,9 @@ inline void checkSplitSizes(
     const std::vector<int64_t>& split_sizes,
     const at::Tensor& tensor,
     int group_size) {
+  for (const auto split_size : split_sizes) {
+    TORCH_CHECK(split_size >= 0, "Split sizes must be non-negative");
+  }
   if (split_sizes.empty()) {
     TORCH_CHECK(
         tensor.size(0) % group_size == 0,
@@ -691,17 +796,38 @@ void recvBytes(int socket, T* buffer, size_t length) {
   }
 }
 
+// Overloads for stream types (e.g. a socket with TLS) that provide
+// sendBytes(data, length, moreData) and recvBytes(data, length).
+template <typename T, typename Stream>
+  requires std::is_class_v<Stream>
+void sendBytes(
+    const Stream& stream,
+    const T* buffer,
+    size_t length,
+    bool moreData = false) {
+  stream.sendBytes(buffer, sizeof(T) * length, moreData);
+}
+
+template <typename T, typename Stream>
+  requires std::is_class_v<Stream>
+void recvBytes(const Stream& stream, T* buffer, size_t length) {
+  stream.recvBytes(buffer, sizeof(T) * length);
+}
+
 // send a vector's length and data
-template <typename T>
-void sendVector(int socket, const std::vector<T>& vec, bool moreData = false) {
+template <typename T, typename Socket>
+void sendVector(
+    const Socket& socket,
+    const std::vector<T>& vec,
+    bool moreData = false) {
   SizeType size = vec.size();
   sendBytes<SizeType>(socket, &size, 1, true);
   sendBytes<T>(socket, vec.data(), size, moreData);
 }
 
 // receive a vector as sent in sendVector
-template <typename T>
-std::vector<T> recvVector(int socket) {
+template <typename T, typename Socket>
+std::vector<T> recvVector(const Socket& socket) {
   SizeType valueSize = 0;
   recvBytes<SizeType>(socket, &valueSize, 1);
   std::vector<T> value(valueSize);
@@ -710,21 +836,22 @@ std::vector<T> recvVector(int socket) {
 }
 
 // this is only for convenience when sending rvalues
-template <typename T>
-void sendValue(int socket, const T& value, bool moreData = false) {
+template <typename T, typename Socket>
+void sendValue(const Socket& socket, const T& value, bool moreData = false) {
   sendBytes<T>(socket, &value, 1, moreData);
 }
 
-template <typename T>
-T recvValue(int socket) {
+template <typename T, typename Socket>
+T recvValue(const Socket& socket) {
   T value;
   recvBytes<T>(socket, &value, 1);
   return value;
 }
 
 // send a string's length and data
-inline void sendString(
-    int socket,
+template <typename Socket>
+void sendString(
+    const Socket& socket,
     const std::string& str,
     bool moreData = false) {
   SizeType size = str.size();
@@ -733,7 +860,8 @@ inline void sendString(
 }
 
 // receive a string as sent in sendString
-inline std::string recvString(int socket) {
+template <typename Socket>
+std::string recvString(const Socket& socket) {
   SizeType valueSize = 0;
   recvBytes<SizeType>(socket, &valueSize, 1);
   std::vector<char> value(valueSize);

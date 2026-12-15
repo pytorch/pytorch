@@ -10,31 +10,44 @@ from functools import partial
 import torch._inductor.decomposition
 import torch.autograd
 from torch import Tensor
-from torch._decomp import core_aten_decompositions, decomposition_table
+from torch._decomp import (
+    core_aten_decompositions,
+    decomposition_table,
+    get_decompositions,
+)
 from torch._dispatch.python import enable_python_dispatcher
 from torch._export.utils import _is_cia_op
 from torch._ops import DispatchKey
+from torch._subclasses import FakeTensorMode
 from torch.testing import make_tensor
-from torch.testing._internal.common_cuda import SM70OrLater, tf32_off
+from torch.testing._internal.common_cuda import (
+    PLATFORM_SUPPORTS_TRITON,
+    TEST_CUDA,
+    tf32_off,
+)
 from torch.testing._internal.common_device_type import (
+    dtypes,
     instantiate_device_type_tests,
+    onlyAccelerator,
     onlyCPU,
-    onlyCUDA,
     onlyNativeDeviceTypes,
     ops,
-)
-from torch.testing._internal.common_methods_invocations import (
-    op_db,
     skip,
     skipOps,
     xfail,
 )
+from torch.testing._internal.common_methods_invocations import op_db
 from torch.testing._internal.common_modules import module_db, modules
 from torch.testing._internal.common_utils import (
+    decorateIf,
+    HardwareClassification,
     is_iterable_of_tensors,
+    IS_WINDOWS,
+    parametrize,
     run_tests,
     skipIfCrossRef,
     skipIfTorchDynamo,
+    subtest,
     suppress_warnings,
     TEST_WITH_ASAN,
     TEST_WITH_SLOW,
@@ -181,6 +194,56 @@ def _getDefaultRtolAndAtol(dtype0, dtype1):
     return rtol, atol
 
 
+op_assert_ref_tol_table = {
+    (torch.bfloat16, torch.ops.aten.native_layer_norm.default): 1e-5,
+    (torch.float16, torch.ops.aten.native_layer_norm.default): 1e-5,
+    (torch.float16, torch.ops.aten.native_layer_norm_backward.default): 1e-3,
+    (torch.bfloat16, torch.ops.aten.native_layer_norm_backward.default): 2e-2,
+    (torch.bfloat16, torch.ops.aten.native_batch_norm.default): 1e-5,
+    (torch.float16, torch.ops.aten.native_batch_norm.default): 1e-5,
+    (torch.bfloat16, torch.ops.aten._native_batch_norm_legit.default): 1e-5,
+    (torch.bfloat16, torch.ops.aten._native_batch_norm_legit.no_stats): 1e-5,
+    (torch.float16, torch.ops.aten._native_batch_norm_legit.default): 1e-5,
+    (torch.float16, torch.ops.aten._native_batch_norm_legit.no_stats): 1e-5,
+    (torch.bfloat16, torch.ops.aten.linalg_vector_norm.default): 1e-4,
+    (torch.float16, torch.ops.aten.linalg_vector_norm.default): 1e-4,
+    (torch.bfloat16, torch.ops.aten.var_mean.correction): 5e-7,
+    (torch.float16, torch.ops.aten.var_mean.correction): 5e-7,
+    (torch.bfloat16, torch.ops.aten.var_mean.dim): 5e-7,
+    (torch.float16, torch.ops.aten.var_mean.dim): 5e-7,
+    (torch.float16, torch.ops.aten.nll_loss_forward.default): 1e-2,
+    (torch.bfloat16, torch.ops.aten.nll_loss_forward.default): 1e-1,
+    (torch.float16, torch.ops.aten.nll_loss2d_forward.default): 1e-2,
+    (torch.bfloat16, torch.ops.aten.nll_loss2d_forward.default): 2e-1,
+    (torch.float16, torch.ops.aten.hardswish.default): 2e-7,
+    (torch.bfloat16, torch.ops.aten.hardswish.default): 2e-7,
+    (torch.float16, torch.ops.aten.multi_margin_loss.default): 3e-2,
+    (torch.bfloat16, torch.ops.aten.multi_margin_loss.default): 5e-2,
+    (torch.float16, torch.ops.aten.multilabel_margin_loss_forward.default): 3e-2,
+    (torch.bfloat16, torch.ops.aten.multilabel_margin_loss_forward.default): 3e-2,
+    (torch.float16, torch.ops.aten.reflection_pad1d_backward.default): 5e-3,
+    (torch.bfloat16, torch.ops.aten.reflection_pad1d_backward.default): 5e-3,
+    (torch.float16, torch.ops.aten.reflection_pad2d_backward.default): 5e-3,
+    (torch.bfloat16, torch.ops.aten.reflection_pad2d_backward.default): 5e-2,
+    (torch.float16, torch.ops.aten.reflection_pad3d_backward.default): 5e-3,
+    (torch.bfloat16, torch.ops.aten.reflection_pad3d_backward.default): 5e-2,
+    (torch.float16, torch.ops.aten._batch_norm_with_update.default): 2e-7,
+    (torch.bfloat16, torch.ops.aten._batch_norm_with_update.default): 5e-7,
+    # see https://github.com/pytorch/pytorch/pull/96264
+    (torch.float16, torch.ops.aten.mv.default): 2e-5,
+    (torch.bfloat16, torch.ops.aten.mv.default): 1e-5,
+    (torch.float16, torch.ops.aten.dot.default): 2e-6,
+    (torch.float16, torch.ops.aten._softmax_backward_data.default): 3e-7,
+    (torch.bfloat16, torch.ops.aten._softmax_backward_data.default): 2e-7,
+    # decomp for addcmul is x + y * z, but it typically compiles into an FMA for the
+    # eager operator, causing a significant difference on float16
+    (torch.bfloat16, torch.ops.aten.addcmul.default): 1e-5,
+    (torch.float16, torch.ops.aten.addcmul.default): 1e-5,
+    (torch.float16, torch.ops.aten._trilinear.default): 2e-3,
+    (torch.bfloat16, torch.ops.aten._trilinear.default): 1e-2,
+}
+
+
 def op_assert_ref(test_case, op, test_dtype, i, orig, decomp, ref, args, kwargs):
     if orig.dtype != decomp.dtype:
         raise AssertionError(
@@ -194,51 +257,10 @@ def op_assert_ref(test_case, op, test_dtype, i, orig, decomp, ref, args, kwargs)
         raise AssertionError(
             f"{i} Operation: {op} shape mismatch: {orig.shape} != {decomp.shape}"
         )
-    tol_table = {
-        (torch.bfloat16, torch.ops.aten.native_layer_norm.default): 1e-5,
-        (torch.float16, torch.ops.aten.native_layer_norm.default): 1e-5,
-        (torch.float16, torch.ops.aten.native_layer_norm_backward.default): 1e-3,
-        (torch.bfloat16, torch.ops.aten.native_layer_norm_backward.default): 2e-2,
-        (torch.bfloat16, torch.ops.aten.native_batch_norm.default): 1e-5,
-        (torch.float16, torch.ops.aten.native_batch_norm.default): 1e-5,
-        (torch.bfloat16, torch.ops.aten._native_batch_norm_legit.default): 1e-5,
-        (torch.bfloat16, torch.ops.aten._native_batch_norm_legit.no_stats): 1e-5,
-        (torch.float16, torch.ops.aten._native_batch_norm_legit.default): 1e-5,
-        (torch.float16, torch.ops.aten._native_batch_norm_legit.no_stats): 1e-5,
-        (torch.bfloat16, torch.ops.aten.linalg_vector_norm.default): 1e-4,
-        (torch.float16, torch.ops.aten.linalg_vector_norm.default): 1e-4,
-        (torch.bfloat16, torch.ops.aten.var_mean.correction): 5e-7,
-        (torch.float16, torch.ops.aten.var_mean.correction): 5e-7,
-        (torch.bfloat16, torch.ops.aten.var_mean.dim): 5e-7,
-        (torch.float16, torch.ops.aten.var_mean.dim): 5e-7,
-        (torch.float16, torch.ops.aten.nll_loss_forward.default): 1e-2,
-        (torch.bfloat16, torch.ops.aten.nll_loss_forward.default): 1e-1,
-        (torch.float16, torch.ops.aten.nll_loss2d_forward.default): 1e-2,
-        (torch.bfloat16, torch.ops.aten.nll_loss2d_forward.default): 2e-1,
-        (torch.float16, torch.ops.aten.hardswish.default): 2e-7,
-        (torch.bfloat16, torch.ops.aten.hardswish.default): 2e-7,
-        (torch.float16, torch.ops.aten.multi_margin_loss.default): 3e-2,
-        (torch.bfloat16, torch.ops.aten.multi_margin_loss.default): 5e-2,
-        (torch.float16, torch.ops.aten.multilabel_margin_loss_forward.default): 3e-2,
-        (torch.bfloat16, torch.ops.aten.multilabel_margin_loss_forward.default): 3e-2,
-        (torch.float16, torch.ops.aten.reflection_pad1d_backward.default): 5e-3,
-        (torch.bfloat16, torch.ops.aten.reflection_pad1d_backward.default): 5e-3,
-        (torch.float16, torch.ops.aten.reflection_pad2d_backward.default): 5e-3,
-        (torch.bfloat16, torch.ops.aten.reflection_pad2d_backward.default): 5e-3,
-        (torch.float16, torch.ops.aten.reflection_pad3d_backward.default): 5e-3,
-        (torch.bfloat16, torch.ops.aten.reflection_pad3d_backward.default): 5e-2,
-        (torch.float16, torch.ops.aten._batch_norm_with_update.default): 2e-7,
-        (torch.bfloat16, torch.ops.aten._batch_norm_with_update.default): 2e-7,
-        # see https://github.com/pytorch/pytorch/pull/96264
-        (torch.float16, torch.ops.aten.mv.default): 1e-5,
-        (torch.bfloat16, torch.ops.aten.mv.default): 1e-5,
-        (torch.float16, torch.ops.aten.log_sigmoid_backward.default): 2e-5,
-        (torch.float16, torch.ops.aten._softmax_backward_data.default): 3e-7,
-    }
     if ref.is_floating_point():
         orig_diff = (orig - ref).abs().max()
         decomp_diff = (decomp - ref).abs().max()
-        atol = tol_table.get((test_dtype, op), 1e-7)
+        atol = op_assert_ref_tol_table.get((test_dtype, op), 1e-7)
         if decomp_diff > orig_diff + atol:
             raise RuntimeError(
                 f"Difference from float64 is larger with decomposition {op.__name__}"
@@ -249,59 +271,63 @@ def op_assert_ref(test_case, op, test_dtype, i, orig, decomp, ref, args, kwargs)
             )
     else:
         test_case.assertEqual(
-            orig, decomp, msg=f"{op.__name__}\nargs = {args}\nkwargs = {kwargs}"
+            orig,
+            decomp,
+            msg=lambda msg: f"{msg}\n{op.__name__}\nargs = {args}\nkwargs = {kwargs}",
         )
+
+
+# Before adding an entry to this table, make sure your decomposition is right :)
+op_assert_equal_tol_table = {
+    # Due to strange epsilon behaviors, see https://github.com/pytorch/pytorch/issues/73161
+    (torch.float32, torch.ops.aten.native_layer_norm.default): (1e-3, 1e-3),
+    (torch.float32, torch.ops.aten.native_layer_norm_backward.default): (1e-3, 1e-3),
+    (torch.float64, torch.ops.aten.native_layer_norm.default): (1e-6, 1e-6),
+    # Due to strange epsilon behaviors, see https://github.com/pytorch/pytorch/issues/73161
+    (torch.float32, torch.ops.aten.native_group_norm.default): (1e-4, 5e-6),
+    # This exceeds default tolerances only on CPU, on CUDA it's fine
+    (torch.float32, torch.ops.aten.grid_sampler_2d.default): (7e-6, 3e-5),
+    # Exceeds tolerances on CUDA, likely due to fma
+    (torch.float32, torch.ops.aten.mv.default): (1e-5, 3e-5),
+    (torch.complex64, torch.ops.aten.mv.default): (5e-5, 5e-5),
+    (torch.float64, torch.ops.aten.upsample_bicubic2d.vec): (1e-5, 5e-4),
+    (torch.float64, torch.ops.aten.upsample_bicubic2d.default): (1e-5, 5e-4),
+    # The decomposition is TOO correct. It computes everything in int64, so sometimes
+    # there's an off-by-one error. See
+    # https://github.com/pytorch/pytorch/issues/81996
+    # https://github.com/pytorch/pytorch/issues/82230
+    (torch.int8, torch.ops.aten.linspace.default): (0, 1),
+    (torch.uint8, torch.ops.aten.linspace.default): (0, 1),
+    (torch.int16, torch.ops.aten.linspace.default): (0, 1),
+    (torch.int32, torch.ops.aten.linspace.default): (0, 1),
+    (torch.int64, torch.ops.aten.linspace.default): (0, 1),
+    (torch.int8, torch.ops.aten.linspace.Tensor_Tensor): (0, 1),
+    (torch.uint8, torch.ops.aten.linspace.Tensor_Tensor): (0, 1),
+    (torch.int16, torch.ops.aten.linspace.Tensor_Tensor): (0, 1),
+    (torch.int32, torch.ops.aten.linspace.Tensor_Tensor): (0, 1),
+    (torch.int64, torch.ops.aten.linspace.Tensor_Tensor): (0, 1),
+    (torch.int8, torch.ops.aten.linspace.Tensor_Scalar): (0, 1),
+    (torch.uint8, torch.ops.aten.linspace.Tensor_Scalar): (0, 1),
+    (torch.int16, torch.ops.aten.linspace.Tensor_Scalar): (0, 1),
+    (torch.int32, torch.ops.aten.linspace.Tensor_Scalar): (0, 1),
+    (torch.int64, torch.ops.aten.linspace.Tensor_Scalar): (0, 1),
+    (torch.int8, torch.ops.aten.linspace.Scalar_Tensor): (0, 1),
+    (torch.uint8, torch.ops.aten.linspace.Scalar_Tensor): (0, 1),
+    (torch.int16, torch.ops.aten.linspace.Scalar_Tensor): (0, 1),
+    (torch.int32, torch.ops.aten.linspace.Scalar_Tensor): (0, 1),
+    (torch.int64, torch.ops.aten.linspace.Scalar_Tensor): (0, 1),
+}
 
 
 def op_assert_equal(test_case, op, test_dtype, orig, decomp, args, kwargs):
     test_case.assertEqual(
         orig.dtype,
         decomp.dtype,
-        f"Operation: {op}, orig.dtype: {orig.dtype}, decomp.dtype: {decomp.dtype}, {args}, {kwargs}",
+        lambda msg: f"{msg}\nOperation: {op}, orig.dtype: {orig.dtype}, "
+        f"decomp.dtype: {decomp.dtype}, {args}, {kwargs}",
     )
-    # Before adding an entry to this table, make sure your decomposition is right :)
-    tol_table = {
-        # Due to strange epsilon behaviors, see https://github.com/pytorch/pytorch/issues/73161
-        (torch.float32, torch.ops.aten.native_layer_norm.default): (1e-3, 1e-3),
-        (torch.float32, torch.ops.aten.native_layer_norm_backward.default): (
-            1e-3,
-            1e-3,
-        ),
-        (torch.float64, torch.ops.aten.native_layer_norm.default): (1e-6, 1e-6),
-        # This exceeds default tolerances only on CPU, on CUDA it's fine
-        (torch.float32, torch.ops.aten.grid_sampler_2d.default): (7e-6, 3e-5),
-        # Exceeds tolerances on CUDA, likely due to fma
-        (torch.float32, torch.ops.aten.mv.default): (1e-5, 3e-5),
-        (torch.complex64, torch.ops.aten.mv.default): (5e-5, 5e-5),
-        (torch.float64, torch.ops.aten.upsample_bicubic2d.vec): (1e-5, 5e-4),
-        (torch.float64, torch.ops.aten.upsample_bicubic2d.default): (1e-5, 5e-4),
-        # The decomposition is TOO correct. It computes everything in int64, so sometimes
-        # there's an off-by-one error. See
-        # https://github.com/pytorch/pytorch/issues/81996
-        # https://github.com/pytorch/pytorch/issues/82230
-        (torch.int8, torch.ops.aten.linspace.default): (0, 1),
-        (torch.uint8, torch.ops.aten.linspace.default): (0, 1),
-        (torch.int16, torch.ops.aten.linspace.default): (0, 1),
-        (torch.int32, torch.ops.aten.linspace.default): (0, 1),
-        (torch.int64, torch.ops.aten.linspace.default): (0, 1),
-        (torch.int8, torch.ops.aten.linspace.Tensor_Tensor): (0, 1),
-        (torch.uint8, torch.ops.aten.linspace.Tensor_Tensor): (0, 1),
-        (torch.int16, torch.ops.aten.linspace.Tensor_Tensor): (0, 1),
-        (torch.int32, torch.ops.aten.linspace.Tensor_Tensor): (0, 1),
-        (torch.int64, torch.ops.aten.linspace.Tensor_Tensor): (0, 1),
-        (torch.int8, torch.ops.aten.linspace.Tensor_Scalar): (0, 1),
-        (torch.uint8, torch.ops.aten.linspace.Tensor_Scalar): (0, 1),
-        (torch.int16, torch.ops.aten.linspace.Tensor_Scalar): (0, 1),
-        (torch.int32, torch.ops.aten.linspace.Tensor_Scalar): (0, 1),
-        (torch.int64, torch.ops.aten.linspace.Tensor_Scalar): (0, 1),
-        (torch.int8, torch.ops.aten.linspace.Scalar_Tensor): (0, 1),
-        (torch.uint8, torch.ops.aten.linspace.Scalar_Tensor): (0, 1),
-        (torch.int16, torch.ops.aten.linspace.Scalar_Tensor): (0, 1),
-        (torch.int32, torch.ops.aten.linspace.Scalar_Tensor): (0, 1),
-        (torch.int64, torch.ops.aten.linspace.Scalar_Tensor): (0, 1),
-    }
-    if (decomp.dtype, op) in tol_table:
-        rtol, atol = tol_table[(decomp.dtype, op)]
+    if (decomp.dtype, op) in op_assert_equal_tol_table:
+        rtol, atol = op_assert_equal_tol_table[(decomp.dtype, op)]
     else:
         rtol, atol = _getDefaultRtolAndAtol(orig.dtype, decomp.dtype)
 
@@ -310,7 +336,7 @@ def op_assert_equal(test_case, op, test_dtype, orig, decomp, args, kwargs):
         decomp,
         rtol=rtol,
         atol=atol,
-        msg=f"{op.__name__}\nargs = {args}\nkwargs = {kwargs}",
+        msg=lambda msg: f"{msg}\n{op.__name__}\nargs = {args}\nkwargs = {kwargs}",
     )
 
 
@@ -415,7 +441,6 @@ CROSS_REF_EXCLUDE_SET = {
     (None, None, "meshgrid"),
     # Decomposition registered as Autograd
     (None, None, "nn.functional.hardshrink"),
-    (None, None, "nn.functional.softshrink"),
     # diag was not decomposed (it just registers a decomp for diag_out, torch.diag is CompImplicit)
     (None, None, "diag"),
     # _softmax_backward_data's CPU kernel for bfloat16 always return the grad_input as float32
@@ -430,12 +455,32 @@ CROSS_REF_EXCLUDE_SET = {
         None,
         "bernoulli",
     ),  # bernoulli is a function of randomness, so couldn't do cross-reference.
+    # Decomposition is intentionally partial: returns NotImplemented for
+    # non-evenly-divisible output sizes.
+    (None, None, "nn.functional.adaptive_max_pool1d"),
+    (None, None, "nn.functional.adaptive_max_pool2d"),
+    (None, None, "nn.functional.adaptive_max_pool3d"),
+    ("xpu", None, "max_pool2d_with_indices_backward"),
+    ("xpu", torch.int8, "__rmatmul__"),
+    ("xpu", torch.uint8, "__rmatmul__"),
+    ("xpu", torch.int8, "tensordot"),
+    ("xpu", torch.uint8, "tensordot"),
+    ("xpu", torch.int8, "baddbmm"),
+    ("xpu", torch.uint8, "baddbmm"),
+    ("xpu", torch.int8, "addmm"),
+    ("xpu", torch.uint8, "addmm"),
+    ("xpu", torch.int8, "addmv"),
+    ("xpu", torch.uint8, "addmv"),
+    ("xpu", torch.int8, "mv"),
+    ("xpu", torch.uint8, "mv"),
 }
 
 CROSS_REF_BACKWARD_EXCLUDE_SET = {
     # Decomposed backward formula is not as precise
     ("cpu", torch.bfloat16, "nn.functional.hardswish"),
     ("cuda", torch.float16, "nn.functional.cross_entropy"),
+    ("xpu", None, "nn.functional.max_pool1d"),
+    ("xpu", None, "nn.functional.max_pool2d"),
     (
         None,
         None,
@@ -499,19 +544,14 @@ def any_unsupported(args, kwargs):
 
 core_backward_failures = {
     skip("_softmax_backward_data"),  # slow: fails with --timeout=360 secs
-    xfail("addcdiv"),
-    skip("addcmul"),  # slow: fails with --timeout=360 secs
     skip("deg2rad"),  # slow: fails with --timeout=360 secs
     skip("diag_embed"),  # slow: fails with --timeout=360 secs
     skip("frac"),  # slow: fails with --timeout=360 secs
     skip("grid_sampler_2d"),  # slow: fails with --timeout=360 secs
-    xfail("lerp"),
     skip("logaddexp"),  # slow: fails with --timeout=360 secs
     skip("native_dropout_backward"),  # slow: fails with --timeout=360 secs
-    xfail("nn.functional.binary_cross_entropy_with_logits"),
     skip("nn.functional.glu"),  # slow: fails with --timeout=360 secs
     xfail("nn.functional.hardshrink"),
-    xfail("nn.functional.softshrink"),
     skip("nn.functional.unfold"),  # slow: fails with --timeout=360 secs
     xfail("norm"),
     xfail("norm", "fro"),
@@ -560,8 +600,22 @@ comprehensive_failures = {
 }
 
 
+skip_cross_ref = decorateIf(
+    unittest.skip("Op and dtype excluded from decomposition cross-reference tests"),
+    lambda p: any(
+        key in CROSS_REF_EXCLUDE_SET
+        for key in (
+            (torch.device(p["device"]).type, p["dtype"], p["op"].name),
+            (None, p["dtype"], p["op"].name),
+            (None, None, p["op"].name),
+        )
+    ),
+)
+
+
 @unMarkDynamoStrictTest
 class TestDecomp(TestCase):
+    hw_classification = HardwareClassification.ACCELERATOR
     longMessage = True
 
     # NB: This actually overlaps with test_comprehensive, but it only
@@ -571,14 +625,28 @@ class TestDecomp(TestCase):
     @skipIfCrossRef
     @suppress_warnings
     @ops(_decomp_test_ops)
+    @skip_cross_ref
     def test_quick(self, device, dtype, op):
         self.do_cross_ref(device, dtype, op, run_all=False)
 
-    @skipOps("TestDecomp", "test_quick_core_backward", core_backward_failures)
+    @skipOps(core_backward_failures)
     @onlyNativeDeviceTypes
     @skipIfCrossRef
     @suppress_warnings
     @ops(_decomp_test_ops_core_autograd, allowed_dtypes=(torch.float64,))
+    @decorateIf(
+        unittest.skip(
+            "Op and dtype excluded from backward decomposition cross-reference tests"
+        ),
+        lambda p: any(
+            key in CROSS_REF_BACKWARD_EXCLUDE_SET
+            for key in (
+                (torch.device(p["device"]).type, p["dtype"], p["op"].name),
+                (None, p["dtype"], p["op"].name),
+                (None, None, p["op"].name),
+            )
+        ),
+    )
     def test_quick_core_backward(self, device, dtype, op):
         test_keys = [
             (torch.device(device).type, dtype, op.name),
@@ -604,11 +672,137 @@ class TestDecomp(TestCase):
     @unittest.skipIf(TEST_WITH_ASAN, "Skipped under ASAN")
     @onlyNativeDeviceTypes
     @skipIfCrossRef
-    @skipOps("TestDecomp", "test_comprehensive", comprehensive_failures)
+    @skipOps(comprehensive_failures)
     @suppress_warnings
     @ops(op_db)
+    @skip_cross_ref
     def test_comprehensive(self, device, dtype, op):
         self.do_cross_ref(device, dtype, op, run_all=True)
+
+    def test_hann_window_decomp(self, device):
+        # Verify the hann_window decomp matches the native kernel for all four
+        # overloads: .default, .periodic, .out, .periodic_out.
+        from torch._decomp.decompositions import hann_window, hann_window_periodic
+
+        for n in (0, 1, 8, 9):
+            # .default (periodic=True)
+            ref = torch.hann_window(n, device=device)
+            res = hann_window(n, device=device)
+            self.assertEqual(ref, res)
+
+            # .periodic overload, explicit periodic flag
+            for periodic in (True, False):
+                ref = torch.hann_window(n, periodic, device=device)
+                res = hann_window_periodic(n, periodic, device=device)
+                self.assertEqual(ref, res)
+
+        # dtype forwarding
+        ref = torch.hann_window(8, dtype=torch.float64, device=device)
+        res = hann_window_periodic(8, dtype=torch.float64, device=device)
+        self.assertEqual(ref, res)
+        self.assertEqual(res.dtype, torch.float64)
+
+    @onlyCPU
+    @parametrize(
+        "kernel_size,stride,ceil_mode,expect_scatter",
+        [
+            subtest(([2, 2], [2, 2], False, False), name="two_by_two"),
+            subtest(([2, 2], [2, 2], True, False), name="ceil_mode"),
+            subtest(([2, 2], [3, 3], False, False), name="stride_gap"),
+            subtest(([5, 5], [5, 5], False, False), name="five_by_five"),
+            subtest(([2, 13], [2, 13], False, False), name="larger_than_25_area"),
+            subtest(([2, 2], [1, 1], False, True), name="overlap"),
+        ],
+    )
+    def test_max_pool2d_backward_nonoverlap_decomp(
+        self, device, kernel_size, stride, ceil_mode, expect_scatter
+    ):
+        from torch.fx.experimental.proxy_tensor import make_fx
+
+        decomp = get_decompositions([aten.max_pool2d_with_indices_backward])[
+            aten.max_pool2d_with_indices_backward.default
+        ]
+        x = torch.randn(2, 4, 15, 16, device=device).contiguous(
+            memory_format=torch.channels_last
+        )
+        result, indices = aten.max_pool2d_with_indices(
+            x,
+            kernel_size,
+            stride,
+            [0, 0],
+            [1, 1],
+            ceil_mode,
+        )
+        grad_output = torch.randn_like(result)
+        graph = make_fx(
+            lambda grad, inp, ind: decomp(
+                grad,
+                inp,
+                kernel_size,
+                stride,
+                [0, 0],
+                [1, 1],
+                ceil_mode,
+                ind,
+            )
+        )(grad_output, x, indices)
+        targets = {node.target for node in graph.graph.nodes}
+
+        self.assertEqual(
+            aten.scatter_add.default in targets,
+            expect_scatter,
+        )
+        self.assertEqual(
+            graph(grad_output, x, indices),
+            aten.max_pool2d_with_indices_backward(
+                grad_output,
+                x,
+                kernel_size,
+                stride,
+                [0, 0],
+                [1, 1],
+                ceil_mode,
+                indices,
+            ),
+            exact_stride=True,
+        )
+
+    @onlyCPU
+    def test_max_pool2d_backward_nonoverlap_decomp_symbolic(self, device):
+        from torch.fx.experimental.proxy_tensor import make_fx
+
+        kernel_size = [2, 2]
+        decomp = get_decompositions([aten.max_pool2d_with_indices_backward])[
+            aten.max_pool2d_with_indices_backward.default
+        ]
+
+        def fn(grad_output, x, indices):
+            return decomp(
+                grad_output,
+                x,
+                kernel_size,
+                kernel_size,
+                [0, 0],
+                [1, 1],
+                True,
+                indices,
+            )
+
+        def inputs(shape):
+            x = torch.randn(shape, device=device)
+            result, indices = aten.max_pool2d_with_indices(
+                x,
+                kernel_size,
+                kernel_size,
+                [0, 0],
+                [1, 1],
+                True,
+            )
+            return torch.randn_like(result), x, indices
+
+        graph = make_fx(fn, tracing_mode="symbolic")(*inputs((2, 4, 15, 16)))
+        args = inputs((3, 4, 17, 19))
+        self.assertEqual(graph(*args), fn(*args), exact_stride=True)
 
     def test_uniform(self, device):
         size = (2, 3, 4, 5)
@@ -718,6 +912,64 @@ class TestDecomp(TestCase):
         )
         self.assertEqual(shape, res[0].shape)
 
+    @onlyCPU
+    def test_log_sigmoid_forward_buffer_shape(self, device):
+        # The buffer output of aten.log_sigmoid_forward is only consumed by the
+        # CPU backward kernel (log_sigmoid_backward_cpu); the accelerator
+        # forward kernels (log_sigmoid_forward_{cuda,mps}, and the registered
+        # PrivateUse1 backend) allocate an empty (0,) buffer and ignore it. The
+        # decomposition used for FakeTensor shape inference must match the real
+        # kernels, otherwise torch.compile/export raise a MetadataMismatchError
+        # (see log_sigmoid_forward in torch/_decomp/decompositions.py). The
+        # assertions pivot on fake/meta devices and are independent of the
+        # injected `device`.
+        with FakeTensorMode():
+            # Resolved at runtime so renamed PrivateUse1 trees (e.g. npu) are
+            # covered too; the explicit :0 index skips _pin_device_index,
+            # which would getattr(torch, "privateuseone") and fail on trees
+            # where the backend module is absent.
+            privateuse1 = torch._C._get_privateuse1_backend_name()
+            for fake_device, expected_shape in (
+                ("cpu", (3,)),
+                ("cuda", (0,)),
+                ("mps", (0,)),
+                (f"{privateuse1}:0", (0,)),
+            ):
+                _, buffer = torch.ops.aten.log_sigmoid_forward(
+                    torch.randn(3, device=fake_device)
+                )
+                self.assertEqual(buffer.shape, torch.Size(expected_shape))
+        # Meta tensors follow the CPU branch: this op has no Meta kernel, so
+        # the decomposition defines its meta behavior.
+        _, buffer = torch.ops.aten.log_sigmoid_forward(torch.randn(3, device="meta"))
+        self.assertEqual(buffer.shape, torch.Size([3]))
+
+    def test_batch_norm_eval_emits_rsqrt(self, device):
+        # The eval/inference branch of native_batch_norm_helper computes the
+        # inverse std as rsqrt(running_var + eps), matching the training branch,
+        # rather than the un-fused 1 / sqrt(running_var + eps). Assert the
+        # decomposed graph contains a single rsqrt and no reciprocal + sqrt pair.
+        from torch.fx.experimental.proxy_tensor import make_fx
+
+        def func(input, weight, bias, mean, var):
+            return torch.ops.aten._native_batch_norm_legit_no_training.default(
+                input, weight, bias, mean, var, 0.1, 1e-05
+            )
+
+        shape = (2, 3, 4, 4)
+        input = torch.randn(shape, device=device)
+        weight = torch.randn(3, device=device)
+        bias = torch.randn(3, device=device)
+        mean = torch.randn(3, device=device)
+        var = torch.rand(3, device=device) + 1.0
+
+        fx_g = make_fx(func, decomposition_table=decomposition_table)(
+            input, weight, bias, mean, var
+        )
+        graph_str = fx_g.code
+        self.assertIn("rsqrt", graph_str)
+        self.assertNotIn("reciprocal", graph_str)
+
     def test_arange_graph(self, device):
         from torch.fx.experimental.proxy_tensor import make_fx
 
@@ -762,6 +1014,11 @@ def forward(self, x_1, start_1):
     return convert_element_type""",
         )
 
+    @decorateIf(
+        unittest.skip("only runs on XPU and CUDA and PrivateUse1."),
+        lambda p: torch.device(p["device"]).type
+        not in ("xpu", "cuda", torch._C._get_privateuse1_backend_name()),
+    )
     def test_masked_fill(self, device):
         from torch.fx.experimental.proxy_tensor import make_fx
 
@@ -812,7 +1069,7 @@ def forward(self, scores_1, mask_1, value_1):
             # Stuff we shouldn't bother testing
             # (TODO: remove detach from the decomp table?)
             # N.b. Testing in-place ops would need dedicated logic
-            in_place = func.name()[-1] == "_"
+            in_place = func._schema.name.endswith("_")
             ignored_ops = [
                 torch.ops.aten.detach.default,
                 # non-deterministic ops
@@ -944,10 +1201,44 @@ def forward(self, scores_1, mask_1, value_1):
             ),
         )
 
+    @onlyCPU
+    @skipIfCrossRef
+    def test_decomp_crossref_mode_skips_overloaded_inplace(self, device):
+        x = torch.tensor(2.0, device=device)
+        mode = self.DecompCrossRefMode(
+            self, self.precision, self.rel_tol, x.dtype, run_all=False
+        )
+        with mode, enable_python_dispatcher():
+            aten.pow_.Scalar(x, 3.0)
+
+        self.assertIn(aten.pow_.Scalar, mode.called)
+        self.assertNotIn(aten.pow_.Scalar, mode.decomposed)
+
+    @onlyCPU
+    @skipIfCrossRef
+    def test_decomp_crossref_mode_decomposes_mutable_functional_ops(self, device):
+        x = torch.randn(2, 3, 4, 4, device=device)
+        weight = torch.randn(3, device=device)
+        bias = torch.randn(3, device=device)
+        running_mean = torch.randn(3, device=device)
+        running_var = torch.rand(3, device=device) + 1
+        mode = self.DecompCrossRefMode(
+            self, self.precision, self.rel_tol, x.dtype, run_all=False
+        )
+
+        with mode, enable_python_dispatcher():
+            aten._batch_norm_with_update.default(
+                x, weight, bias, running_mean, running_var, 0.1, 1e-5
+            )
+
+        self.assertIn(aten._batch_norm_with_update.default, mode.called)
+        self.assertIn(aten._batch_norm_with_update.default, mode.decomposed)
+
     @skipIfTorchDynamo("Test does not work with TorchDynamo")
     def do_cross_ref(self, device, dtype, op, *, run_all):
         test_keys = [
             (torch.device(device).type, dtype, op.name),
+            (torch.device(device).type, None, op.name),
             (None, dtype, op.name),
             (None, None, op.name),
         ]
@@ -985,9 +1276,6 @@ def forward(self, scores_1, mask_1, value_1):
         for sample_input in samples:
             if requires_grad:
                 fn, primals = normalize_op_input_output(func, sample_input)
-                primals = tree_map(
-                    lambda x: x if isinstance(x, torch.Tensor) else x, primals
-                )
 
                 # Once https://github.com/pytorch/pytorch/pull/75965/ I can
                 # store the called list on the mode object instance and no
@@ -1062,11 +1350,257 @@ def forward(self, scores_1, mask_1, value_1):
                     "only backwards is decomposed, but dtype doesn't support AD"
                 )
 
+    def test_binary_cross_entropy_with_logits_decomp(self, device):
+        op_config = {
+            "self": torch.randn([4, 5, 6], dtype=torch.bfloat16, device=device),
+            "target": torch.randn([4, 5, 6], dtype=torch.bfloat16, device=device),
+            "weight": torch.randn([6], dtype=torch.float32, device=device),
+            "reduction": 2,
+        }
 
-instantiate_device_type_tests(TestDecomp, globals())
+        ref = torch.ops.aten.binary_cross_entropy_with_logits.default(**op_config)
+
+        decomp_table = torch._inductor.decomposition.select_decomp_table()
+        bce_decomp = decomp_table[
+            torch.ops.aten.binary_cross_entropy_with_logits.default
+        ]
+        res = bce_decomp(**op_config)
+
+        torch.testing.assert_close(ref, res, check_dtype=True)
+
+
+instantiate_device_type_tests(TestDecomp, globals(), allow_xpu=True)
 
 
 class DecompOneOffTests(TestCase):
+    hw_classification = HardwareClassification.ACCELERATOR
+
+    @onlyNativeDeviceTypes
+    @parametrize("memory_format", [torch.contiguous_format, torch.channels_last_3d])
+    @parametrize("resize_out", [False, True])
+    @parametrize("align_corners", [False, True])
+    def test_upsample_trilinear3d_out_layout(
+        self, device, memory_format, resize_out, align_corners
+    ):
+        op = aten.upsample_trilinear3d.out
+        ref = decomposition_table[op]
+        x = torch.randn(2, 3, 2, 3, 4, device=device).contiguous(
+            memory_format=memory_format
+        )
+        output_size = [4, 6, 8]
+        shape = (0,) if resize_out else (2, 3, *output_size)
+        expected = x.new_empty(shape)
+        actual = x.new_empty(shape)
+        self.assertIs(op(x, output_size, align_corners, out=expected), expected)
+        self.assertIs(ref(x, output_size, align_corners, out=actual), actual)
+        self.assertEqual(actual, expected, exact_stride=True)
+
+    @onlyNativeDeviceTypes
+    @skipIfCrossRef
+    def test_polar_decomposition_is_functional(self, device):
+        # A decomposition is inlined into a graph that must stay functional, so
+        # it may not build its result and then write the parts into it.
+        from torch.fx.experimental.proxy_tensor import make_fx
+
+        table = torch._decomp.get_decompositions([torch.ops.aten.polar])
+        dist = torch.rand(8, device=device)
+        angle = torch.randn(8, device=device)
+
+        gm = make_fx(torch.polar, decomposition_table=table)(dist, angle)
+        targets = [
+            node.target
+            for node in gm.graph.nodes
+            if isinstance(node.target, torch._ops.OpOverload)
+        ]
+        self.assertNotIn(torch.ops.aten.polar.default, targets)
+        self.assertEqual([t for t in targets if t._schema.is_mutable], [])
+        self.assertEqual(gm(dist, angle), torch.polar(dist, angle))
+
+    @onlyNativeDeviceTypes
+    @skipIfCrossRef
+    def test_softshrink_backward_lambd_range(self, device):
+        # Like the kernel, reject finite lambd outside the computation dtype's
+        # range, but accept inf and nan. (Long enough for the CPU kernel to take
+        # its vectorized path, which the decomposition matches.)
+        from torch._decomp.decompositions import softshrink_backward
+
+        for dtype in (torch.float16, torch.bfloat16, torch.float32):
+            x = torch.tensor([0.0, 1.0, float("nan")], device=device, dtype=dtype)
+            x = x.repeat(64)
+            grad = torch.ones_like(x)
+            limit = torch.finfo(dtype).max
+            for lambd in (limit, -limit, float("inf"), float("nan")):
+                self.assertEqual(
+                    softshrink_backward(grad, x, lambd),
+                    torch.ops.aten.softshrink_backward(grad, x, lambd),
+                )
+            for lambd in (1e40, -1e40, limit * (1 + 2**-20)):
+                with self.assertRaisesRegex(RuntimeError, "overflow"):
+                    torch.ops.aten.softshrink_backward(grad, x, lambd)
+                with self.assertRaisesRegex(RuntimeError, "overflow"):
+                    softshrink_backward(grad, x, lambd)
+
+    @onlyNativeDeviceTypes
+    @skipIfCrossRef
+    @parametrize(
+        "shapes, dims",
+        [
+            # normal trilinear operations
+            subtest(
+                ([(4, 3), (5, 3, 6), (4, 6)], ([1, 3], [0], [1, 2], [2, 3], 1)),
+                name="bilinear",
+            ),
+            # negative dimension indices
+            subtest(
+                ([(4, 3), (5, 3, 6), (4, 6)], ([-3, -1], [0], [1, -2], [2, 3], 2)),
+                name="neg_dims",
+            ),
+            # no dimensions to sum
+            subtest(
+                ([(2, 3), (3, 4), (2, 4)], ([2], [0], [1], [], 0)), name="no_sumdim"
+            ),
+            # zero size input dimensions
+            subtest(
+                ([(0, 3), (5, 3, 6), (0, 6)], ([1, 3], [0], [1, 2], [2, 3], 1)),
+                name="zero_size",
+            ),
+        ],
+    )
+    def test_trilinear(self, device, shapes, dims):
+        from torch._decomp.decompositions import _trilinear
+
+        inputs = [torch.randn(s, device=device) for s in shapes]
+        args = (*inputs, *dims)
+
+        actual = _trilinear(*args)
+        expected = torch._trilinear(*args)
+
+        self.assertEqual(actual, expected)
+
+    @onlyNativeDeviceTypes
+    @skipIfCrossRef
+    @parametrize(
+        "dims",
+        [
+            subtest(([0], [0], [0], [2], 1), name="out_dim"),
+            subtest(([0], [0], [0], [0], 0), name="unroll_dim"),
+        ],
+    )
+    def test_trilinear_dim_expanded_by_all_inputs(self, device, dims):
+        from torch._decomp.decompositions import _trilinear
+
+        x = torch.randn(2, 3, device=device)
+
+        actual = _trilinear(x, x, x, *dims)
+        expected = torch._trilinear(x, x, x, *dims)
+
+        self.assertEqual(actual, expected)
+
+    @onlyNativeDeviceTypes
+    @skipIfCrossRef
+    @parametrize(
+        "dtypes",
+        [
+            subtest((torch.float32, torch.float64, torch.float32), name="f32_f64"),
+            subtest((torch.float64, torch.float32, torch.float32), name="f64_f32"),
+            subtest((torch.bool, torch.bool, torch.bool), name="bool"),
+            subtest((torch.float32, torch.int64, torch.int64), name="f32_i64"),
+        ],
+    )
+    @parametrize("sumdim", [[], [1]])
+    def test_trilinear_dtypes(self, device, dtypes, sumdim):
+        from torch._decomp.decompositions import _trilinear
+
+        a, b, c = (torch.randn(2, 3, device=device).to(dt) for dt in dtypes)
+        args = (a, b, c, [], [], [], sumdim, 1)
+
+        actual = _trilinear(*args)
+        expected = torch._trilinear(*args)
+
+        self.assertEqual(actual, expected, exact_dtype=True)
+
+    @onlyNativeDeviceTypes
+    @skipIfCrossRef
+    @parametrize(
+        "dtypes",
+        [
+            subtest((torch.int64, torch.float32), name="i64_f32"),
+            subtest((torch.bool, torch.float32), name="bool_f32"),
+            subtest((torch.float32, torch.complex64), name="f32_c64"),
+        ],
+    )
+    def test_trilinear_unsafe_cast(self, device, dtypes):
+        from torch._decomp.decompositions import _trilinear
+
+        a, b = (torch.randn(2, 3, device=device).to(dt) for dt in dtypes)
+        args = (a, b, b, [], [], [], [1], 1)
+
+        with self.assertRaisesRegex(RuntimeError, "can't be cast"):
+            torch._trilinear(*args)
+        with self.assertRaisesRegex(RuntimeError, "can't be cast"):
+            _trilinear(*args)
+
+    @onlyNativeDeviceTypes
+    @skipIfCrossRef
+    def test_softshrink_backward_symbolic_lambd(self, device):
+        # A symbolic lambd is not specialized, and is still range-checked
+        from torch._dynamo.testing import CompileCounterWithBackend
+
+        def fn(grad, x, lambd):
+            return torch.ops.aten.softshrink_backward(grad, x, lambd)
+
+        grad = torch.ones(4, device=device, dtype=torch.float16)
+        x = torch.tensor([0.0, 3.0, -3.0, 2000.0], device=device, dtype=torch.float16)
+        for lambds in ((1, 2, 1024), (0.5, 1.5, 1024.5)):
+            torch._dynamo.reset()
+            counter = CompileCounterWithBackend("aot_eager_decomp_partition")
+            with torch._dynamo.config.patch(specialize_float=False):
+                compiled = torch.compile(
+                    fn, backend=counter, fullgraph=True, dynamic=True
+                )
+                for lambd in lambds:
+                    self.assertEqual(compiled(grad, x, lambd), fn(grad, x, lambd))
+                self.assertEqual(counter.frame_count, 1)
+                with self.assertRaisesRegex(RuntimeError, "overflow"):
+                    compiled(grad, x, type(lambds[0])(70000))
+
+    @onlyNativeDeviceTypes
+    @skipIfCrossRef
+    @dtypes(torch.float32, torch.bfloat16)
+    def test_softshrink_matches_kernel_bitwise(self, device, dtype):
+        # NaN and signed zeros differ between backends. The input is long and
+        # contiguous so that the CPU kernel takes its vectorized path.
+        from torch._decomp.decompositions import softshrink_backward
+        from torch._refs.nn.functional import softshrink
+
+        lambd = 0.3
+        bits = torch.int16 if dtype.itemsize == 2 else torch.int32
+        snan = 0x7F81 if dtype.itemsize == 2 else 0x7F800001
+        x = torch.cat(
+            (
+                torch.tensor(
+                    [-1.0, -lambd, -0.25, -0.0, 0.0, 0.25, lambd, 1.0, float("nan")],
+                    device=device,
+                    dtype=dtype,
+                ),
+                torch.tensor([snan], device=device, dtype=bits).view(dtype),
+            )
+        ).repeat(64)
+        grad = torch.tensor([1.5, -0.0], device=device, dtype=dtype).repeat(320)
+        self.assertEqual(
+            softshrink(x, lambd).view(bits),
+            torch.ops.aten.softshrink(x, lambd).view(bits),
+        )
+        self.assertEqual(
+            softshrink_backward(grad, x, lambd).view(bits),
+            torch.ops.aten.softshrink_backward(grad, x, lambd).view(bits),
+        )
+        # With mixed dtypes, lambd is compared in the common dtype
+        self.assertEqual(
+            softshrink_backward(grad.float(), x, lambd),
+            torch.ops.aten.softshrink_backward(grad.float(), x, lambd),
+        )
+
     @onlyNativeDeviceTypes
     @skipIfCrossRef
     def test_contiguous_softmax(self, device):
@@ -1095,22 +1629,21 @@ class DecompOneOffTests(TestCase):
         res = torch._decomp.decompositions._log_softmax(x, -1, False)
         self.assertEqual(ref.stride(), res.stride())
 
-    @onlyCUDA
+    @onlyAccelerator
     def test_exponential_non_inf(self, device):
         inp = torch.empty((4, 400, 256), device=device)
-
-        with torch._dynamo.utils.preserve_rng_state():
-            exp_ref = inp.exponential_()
         exp = torch._refs.exponential(inp)
 
-        self.assertEqual(exp, exp_ref)
+        # The CUDA kernel builds each sample from the raw 32-bit draw, which rand_like has already rounded away, so
+        # the ref matches it in distribution rather than elementwise.
         self.assertFalse(exp.isinf().any())
+        self.assertTrue((exp > 0).all())
+        self.assertEqual(exp.mean().item(), 1.0, atol=0.01, rtol=0)
 
     @unittest.skipIf(TEST_WITH_ASAN, "Skipped under ASAN")
     @skipIfCrossRef
-    @onlyCUDA
-    def test_amp_batch_norm_backward(self):
-        device = "cuda"
+    @onlyAccelerator
+    def test_amp_batch_norm_backward(self, device):
         grad_out = torch.randn((1, 2, 16, 16), dtype=torch.float16, device=device)
         x = torch.randn((1, 2, 16, 16), dtype=torch.float16, device=device)
         weight = torch.randn((2,), dtype=torch.float32, device=device)
@@ -1145,6 +1678,46 @@ class DecompOneOffTests(TestCase):
         for a, b in zip(ref, res):
             self.assertEqual(a.stride(), b.stride())
             self.assertEqual(a.dtype, b.dtype)
+
+    @parametrize("train", [True, False])
+    def test_batch_norm_backward_output_mask(self, device, train):
+        # Masked-out outputs are undefined (None) in the native eager kernels;
+        # the decomposition, which is also the meta kernel, must match so that
+        # tracing (e.g. a frozen input with trainable affine params) sees the
+        # same outputs.
+        grad_out = torch.randn(2, 3, 4, 4, device=device)
+        x = torch.randn(2, 3, 4, 4, device=device)
+        weight = torch.randn(3, device=device)
+        rmean = torch.randn(3, device=device)
+        rvar = torch.rand(3, device=device) + 0.5
+        if train:
+            smean = torch.randn(3, device=device)
+            sinvstd = torch.rand(3, device=device) + 0.5
+        else:
+            # Eval mode uses the running stats; pass empty saved stats, since
+            # some backends use non-empty saved stats even in eval mode.
+            smean = sinvstd = torch.empty(0, device=device)
+        args = (grad_out, x, weight, rmean, rvar, smean, sinvstd, train, 1e-5)
+        meta_args = tuple(
+            a.to("meta") if isinstance(a, torch.Tensor) else a for a in args
+        )
+        for output_mask in itertools.product([False, True], repeat=3):
+            mask = list(output_mask)
+            ref = torch.ops.aten.native_batch_norm_backward(*args, mask)
+            res = torch._decomp.decompositions.native_batch_norm_backward(*args, mask)
+            meta = torch.ops.aten.native_batch_norm_backward(*meta_args, mask)
+            for enabled, r, d, m in zip(output_mask, ref, res, meta):
+                if enabled:
+                    self.assertEqual(d, r, atol=1e-5, rtol=1e-5)
+                    self.assertEqual(m.shape, r.shape)
+                    self.assertEqual(m.dtype, r.dtype)
+                    self.assertEqual(m.stride(), r.stride())
+                else:
+                    if torch.device(device).type in ("cpu", "cuda"):
+                        # The native CPU/CUDA kernels honor the mask.
+                        self.assertIsNone(r)
+                    self.assertIsNone(d)
+                    self.assertIsNone(m)
 
     @onlyNativeDeviceTypes
     @skipIfCrossRef
@@ -1187,17 +1760,103 @@ class DecompOneOffTests(TestCase):
             torch._decomp.decompositions._weight_norm_interface(inp, inp2),
         )
 
+        # 1-D v: norm is the per-element abs, kept in float for reduced dtypes.
+        # |v| is bounded away from zero so g / norm cannot overflow in half.
+        for dtype in (torch.float, torch.half, torch.bfloat16):
+            v1d = torch.linspace(-3, 3, 30, device=device, dtype=dtype)
+            g1d = torch.randn(30, device=device, dtype=dtype)
+            self.assertEqual(
+                torch.ops.aten._weight_norm_interface(v1d, g1d),
+                torch._decomp.decompositions._weight_norm_interface(v1d, g1d),
+            )
+
+        # rank-2 reduced dtypes: the norm is kept in float. The decomposition
+        # rounds g / norm and the product separately, so allow a few ulps.
+        for dtype in (torch.half, torch.bfloat16):
+            v2d = torch.randn(30, 10, device=device, dtype=dtype)
+            g2d = torch.randn(30, 1, device=device, dtype=dtype)
+            self.assertEqual(
+                torch.ops.aten._weight_norm_interface(v2d, g2d),
+                torch._decomp.decompositions._weight_norm_interface(v2d, g2d),
+                atol=1e-2,
+                rtol=1e-2,
+            )
+
+    @onlyAccelerator
+    @skipIfCrossRef
+    @dtypes(torch.bfloat16, torch.float16)
+    def test_native_dropout_backward_opmath(self, device, dtype):
+        grad = torch.tensor([7 / 2048, -7 / 2048, 7 / 2048], device=device, dtype=dtype)
+        mask = torch.tensor([True, True, False], device=device)
+        scale = 1.0 / 0.9
+        expected = aten.native_dropout_backward.default(grad, mask, scale)
+        actual = decomposition_table[aten.native_dropout_backward.default](
+            grad, mask, scale
+        )
+        self.assertEqual(actual, expected, atol=0, rtol=0)
+
+    @onlyAccelerator
+    @skipIfCrossRef
+    def test_fused_dropout_decomposition_extreme_p(self, device):
+        input_tensor = torch.randn(10, 10, dtype=torch.float32, device=device)
+
+        ref_out, ref_mask = torch.ops.aten._fused_dropout(input_tensor, 0.0, None)
+        decomp_out, decomp_mask = (
+            torch._decomp.decompositions._fused_dropout_decomposition(
+                input_tensor, 0.0, None
+            )
+        )
+        self.assertTrue(torch.isnan(ref_out).all().item())
+        self.assertFalse(ref_mask.bool().any().item())
+        self.assertEqual(decomp_out.dtype, ref_out.dtype)
+        self.assertEqual(decomp_mask.dtype, torch.uint8)
+        self.assertEqual(decomp_out, ref_out, equal_nan=True)
+        self.assertEqual(decomp_mask, ref_mask)
+
+        ref_out, ref_mask = torch.ops.aten._fused_dropout(input_tensor, 1.0, None)
+        decomp_out, decomp_mask = (
+            torch._decomp.decompositions._fused_dropout_decomposition(
+                input_tensor, 1.0, None
+            )
+        )
+        self.assertEqual(ref_out, input_tensor)
+        self.assertTrue(ref_mask.bool().all().item())
+        self.assertEqual(decomp_out.dtype, ref_out.dtype)
+        self.assertEqual(decomp_mask.dtype, torch.uint8)
+        self.assertEqual(decomp_out, ref_out)
+        self.assertEqual(decomp_mask, ref_mask)
+
+    @onlyAccelerator
+    @skipIfCrossRef
+    def test_fused_dropout_compile_extreme_p(self, device):
+        def fn(input_tensor, p, generator):
+            return torch.ops.aten._fused_dropout(input_tensor, p, generator)
+
+        def mask_dtype(input_tensor, p):
+            return torch.ops.aten._fused_dropout(input_tensor, p, None)[1].dtype
+
+        input_tensor = torch.randn(10, 10, dtype=torch.float32, device=device)
+        compiled_fn = torch.compile(fn, backend="eager")
+        compiled_mask_dtype = torch.compile(mask_dtype, backend="eager")
+
+        for p in (0.0, 1.0):
+            ref_out, ref_mask = fn(input_tensor, p, None)
+            res_out, res_mask = compiled_fn(input_tensor, p, None)
+            self.assertEqual(res_out.dtype, ref_out.dtype)
+            self.assertEqual(res_mask.dtype, ref_mask.dtype)
+            self.assertEqual(compiled_mask_dtype(input_tensor, p), ref_mask.dtype)
+            self.assertEqual(res_out, ref_out, equal_nan=True)
+            self.assertEqual(res_mask, ref_mask)
+
     @onlyCPU
     @skipIfCrossRef
     @skipOps(
-        "DecompOneOffTests",
-        "test_sdpa",
         [
             xfail(
                 "nn.functional.scaled_dot_product_attention",
                 dtypes=[torch.half],
             ),
-        ],
+        ]
     )
     @ops(_sdpa_op_info)
     def test_sdpa(self, device, dtype, op):
@@ -1218,10 +1877,10 @@ class DecompOneOffTests(TestCase):
                 )
             )
             actual_res = decomposed_res[0]
-            # Output has form (N, H, L, E), but should be continuous on (L, N, H, E)
-            # in order for subsequent view(L * N, H * E) to be valid.
-            # So permute(2, 0, 1, 3) before checking that tensor is contiguous
-            self.assertTrue(actual_res.permute(2, 0, 1, 3).is_contiguous())
+            # Native CPU flash attention allocates empty_like(query).
+            self.assertEqual(
+                actual_res.stride(), torch.empty_like(query_layer).stride()
+            )
 
             eager_res = op(
                 query_layer,
@@ -1233,6 +1892,44 @@ class DecompOneOffTests(TestCase):
             )
 
             self.assertTrue(torch.allclose(actual_res, eager_res, atol=atol, rtol=rtol))
+
+    @onlyCPU
+    @parametrize(
+        "make_query",
+        [
+            subtest(lambda randn: randn(2, 3, 4, 8), name="contiguous"),
+            subtest(lambda randn: randn(4, 2, 3, 8).permute(1, 2, 0, 3), name="mha"),
+            subtest(lambda randn: randn(2, 4, 3, 8).transpose(1, 2), name="bert"),
+        ],
+    )
+    def test_cpu_flash_attention_output_layout(self, device, make_query):
+        from torch._subclasses.fake_tensor import FakeTensorMode
+
+        def randn(*shape):
+            return torch.randn(*shape, device=device, dtype=torch.double)
+
+        query = make_query(randn).requires_grad_()
+        key = torch.randn_like(query, requires_grad=True)
+        value = torch.randn_like(query, requires_grad=True)
+        inputs = (query, key, value)
+        decompose = (
+            torch._decomp.decompositions.scaled_dot_product_flash_attention_for_cpu
+        )
+        expected = aten._scaled_dot_product_flash_attention_for_cpu(*inputs)[0]
+        actual = decompose(*inputs)[0]
+        self.assertEqual(actual, expected)
+        self.assertEqual(actual.stride(), expected.stride())
+
+        with FakeTensorMode() as mode:
+            fake_inputs = tuple(mode.from_tensor(x) for x in inputs)
+            fake_actual = decompose(*fake_inputs)[0]
+        self.assertEqual(fake_actual.stride(), expected.stride())
+
+        grad = torch.randn_like(expected)
+        self.assertEqual(
+            torch.autograd.grad(actual, inputs, grad),
+            torch.autograd.grad(expected, inputs, grad),
+        )
 
     @onlyCPU
     def test_native_layer_norm_cpu_decomp(self, device):
@@ -1259,8 +1956,10 @@ class DecompOneOffTests(TestCase):
         for o_ref, o in zip(out_ref, out):
             self.assertEqual(o_ref.dtype, o.dtype)
 
-    @onlyCUDA
-    @unittest.skipIf(not SM70OrLater, "triton")
+    @onlyAccelerator
+    @unittest.skipIf(
+        TEST_CUDA and not PLATFORM_SUPPORTS_TRITON, "triton requires CUDA with SM>=7.0"
+    )
     def test_rms_norm_decomp_cuda(self, device):
         @torch.compile
         def rms_norm_sinh(a, b, c):
@@ -1280,16 +1979,129 @@ class DecompOneOffTests(TestCase):
 
         # check RMSNorm was fused with sinh
         self.assertTrue("triton_per_fused__fused_rms_norm_sinh" in generated_codes[0])
-        self.assertTrue(
-            "triton_per_fused__fused_rms_norm__fused_rms_norm_backward_cosh_mul"
-            in generated_codes[1]
-        )
+        bw_name = "triton_per_fused__fused_rms_norm__fused_rms_norm_backward_cosh_mul"
+        if IS_WINDOWS:
+            # Inductor caps long fused kernel names on Windows (MAX_PATH).
+            bw_name = bw_name[: len("triton_per_") + 41]
+        self.assertTrue(bw_name in generated_codes[1])
+
+    @onlyAccelerator
+    @skipIfCrossRef
+    def test_addmm_out_dtype_decomp(self, device):
+        cases = [
+            {"beta": 1, "alpha": 1},
+            {"beta": 0, "alpha": 1},
+            {"beta": 2, "alpha": 3},
+        ]
+        for kwargs in cases:
+            a = torch.randn(4, 8, dtype=torch.bfloat16, device=device)
+            b = torch.randn(8, 4, dtype=torch.bfloat16, device=device)
+            c = torch.randn(4, 4, dtype=torch.float32, device=device)
+
+            ref = torch.ops.aten.addmm.dtype(c, a, b, torch.float32, **kwargs)
+            res = torch._decomp.decompositions.addmm_dtype(
+                c, a, b, out_dtype=torch.float32, **kwargs
+            )
+
+            self.assertEqual(res.dtype, torch.float32)
+            self.assertEqual(res, ref)
+
+    @onlyCPU
+    @skipIfCrossRef
+    def test_addmv_decomp_rejects_mixed_dtype(self, device):
+        addmv_decomp = get_decompositions([aten.addmv.default])[aten.addmv.default]
+        input = torch.tensor([2.7], dtype=torch.float32, device=device)
+        mat = torch.tensor([[1, 2], [3, 4]], dtype=torch.int32, device=device)
+        vec = torch.tensor([1, 2], dtype=torch.int32, device=device)
+
+        with self.assertRaisesRegex(RuntimeError, "same dtype"):
+            addmv_decomp(input, mat, vec)
+
+    @onlyCPU
+    @skipIfCrossRef
+    def test_addmm_addmv_decomp_reject_input_wider_than_output(self, device):
+        # addmm_out_cpu and addmv_impl_cpu expand `self` to the mm/mv result
+        # shape, so `input` broadcasts *to* it rather than widening it. The
+        # decompositions have to reject the same shapes, otherwise a compiled
+        # addmm/addmv returns a result eager refuses to produce.
+        addmm_decomp = get_decompositions([aten.addmm.default])[aten.addmm.default]
+        addmv_decomp = get_decompositions([aten.addmv.default])[aten.addmv.default]
+
+        input = torch.randn(500, 1, device=device)
+        mat1 = torch.randn(1, 1, device=device)
+        mat2 = torch.randn(1, 1, device=device)
+        with self.assertRaisesRegex(RuntimeError, "expand"):
+            torch.addmm(input, mat1, mat2)
+        with self.assertRaisesRegex(RuntimeError, "expand"):
+            addmm_decomp(input, mat1, mat2)
+
+        vec_input = torch.randn(500, device=device)
+        mat = torch.randn(1, 5, device=device)
+        vec = torch.randn(5, device=device)
+        with self.assertRaisesRegex(RuntimeError, "size mismatch"):
+            torch.addmv(vec_input, mat, vec)
+        with self.assertRaisesRegex(RuntimeError, "expand"):
+            addmv_decomp(vec_input, mat, vec)
+
+    @onlyCPU
+    @skipIfCrossRef
+    def test_linalg_vector_norm_decomp_correctness(self, device):
+        decomp = decomposition_table[aten.linalg_vector_norm.default]
+
+        def make_input(shape, dtype):
+            if dtype.is_complex:
+                real = torch.randn(shape, device=device)
+                imag = torch.randn(shape, device=device)
+                return (real + 1j * imag).to(dtype)
+            return torch.randn(shape, device=device, dtype=dtype)
+
+        cases = [
+            ((2, 3), torch.float32, 2, None, False, None),
+            ((2, 3), torch.float32, 0, 1, True, torch.float64),
+            ((2, 1, 3), torch.float64, float("inf"), (-2, -1), False, None),
+            ((2, 3), torch.float32, 3.5, (), True, None),
+            ((1,), torch.float64, 6, (), False, None),
+            ((2, 3), torch.complex64, 1, 1, True, torch.complex128),
+            ((2, 3), torch.complex64, float("-inf"), None, False, None),
+        ]
+        for shape, input_dtype, ord, dim, keepdim, dtype in cases:
+            x = make_input(shape, input_dtype)
+            actual = decomp(x, ord=ord, dim=dim, keepdim=keepdim, dtype=dtype)
+            expected = torch.linalg.vector_norm(
+                x, ord=ord, dim=dim, keepdim=keepdim, dtype=dtype
+            )
+            self.assertEqual(actual, expected)
+
+        gradcheck_cases = [
+            (
+                torch.tensor(-4.826984902407649, device=device, dtype=torch.float64),
+                6,
+                None,
+                False,
+            ),
+            (
+                torch.randn(2, 3, device=device, dtype=torch.float64) + 0.5,
+                3.5,
+                (),
+                True,
+            ),
+            (torch.randn(2, 3, device=device, dtype=torch.float64) + 0.5, 2, 1, True),
+        ]
+        for x, ord, dim, keepdim in gradcheck_cases:
+            x.requires_grad_()
+            self.assertTrue(
+                torch.autograd.gradcheck(
+                    lambda x: decomp(x, ord=ord, dim=dim, keepdim=keepdim), (x,)
+                )
+            )
 
 
-instantiate_device_type_tests(DecompOneOffTests, globals())
+instantiate_device_type_tests(DecompOneOffTests, globals(), allow_xpu=True)
 
 
 class HasDecompTest(TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
     def setUp(self):
         super().setUp()
         self.maxDiff = None

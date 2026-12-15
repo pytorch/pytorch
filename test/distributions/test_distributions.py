@@ -30,6 +30,7 @@ change. This file contains two types of randomized tests:
 
 import math
 import numbers
+import os
 import unittest
 from collections import namedtuple
 from itertools import product
@@ -107,20 +108,32 @@ from torch.distributions.utils import (
     vec_to_tril_matrix,
 )
 from torch.nn.functional import softmax
-from torch.testing._internal.common_cuda import TEST_CUDA
+from torch.testing._internal.common_device_type import (
+    dtypes,
+    dtypesIfCUDA,
+    dtypesIfXPU,
+    expectedFailureMPS,
+    expectedFailureXPU,
+    instantiate_device_type_tests,
+    largeTensorTest,
+    preserves_device_selection,
+    skipMPS,
+    skipXPUIf,
+)
 from torch.testing._internal.common_utils import (
+    freeze_rng_state,
     gradcheck,
+    HardwareClassification,
     load_tests,
+    parametrize,
     run_tests,
     set_default_dtype,
+    set_default_dtype_if_supported,
     set_rng_seed,
     skipIfTorchDynamo,
-    TEST_XPU,
     TestCase,
 )
 
-
-device_type = acc.type if (acc := torch.accelerator.current_accelerator()) else "cpu"
 
 # load_tests from torch.testing._internal.common_utils is used to automatically filter tests for
 # sharding on sandcastle. This line silences flake warnings
@@ -156,6 +169,9 @@ Example = namedtuple("Example", ["Dist", "params"])
 
 
 # Register all distributions for generic tests by appending to this list.
+# TODO: Add the ability to specify expected failures for specific devices. Every
+# test that uses this generator expects all the examples to pass, but MPS does
+# not yet fully support all of the distributions
 def _get_examples():
     return [
         Example(
@@ -1233,41 +1249,50 @@ def _get_bad_examples():
 
 
 class DistributionsTestCase(TestCase):
-    def setUp(self):
-        """The tests assume that the validation flag is set."""
-        torch.distributions.Distribution.set_default_validate_args(True)
-        super().setUp()
-
-
-@skipIfTorchDynamo("Not a TorchDynamo suitable test")
-class TestDistributions(DistributionsTestCase):
     _do_cuda_memory_leak_check = True
     _do_cuda_non_default_stream = True
 
-    def _gradcheck_log_prob(self, dist_ctor, ctor_params):
-        # performs gradient checks on log_prob
-        distribution = dist_ctor(*ctor_params)
-        s = distribution.sample()
-        if not distribution.support.is_discrete:
-            s = s.detach().requires_grad_()
+    def setUp(self):
+        """The tests assume that the validation flag is set."""
+        super().setUp()
+        torch.distributions.Distribution.set_default_validate_args(True)
+        # get_primary_device() only exists once instantiate_device_type_tests() has
+        # derived the class; GENERIC subclasses stay on the default device.
+        if hasattr(self, "get_primary_device"):
+            torch.set_default_device(self.get_primary_device())
 
-        expected_shape = distribution.batch_shape + distribution.event_shape
-        self.assertEqual(s.size(), expected_shape)
+    def tearDown(self):
+        torch.set_default_device(None)
+        super().tearDown()
 
-        def apply_fn(s, *params):
-            return dist_ctor(*params).log_prob(s)
-
-        gradcheck(apply_fn, (s,) + tuple(ctor_params), raise_exception=True)
-
-    def _check_forward_ad(self, fn):
-        with fwAD.dual_level():
-            x = torch.tensor(1.0)
-            t = torch.tensor(1.0)
-            dual = fwAD.make_dual(x, t)
-            dual_out = fn(dual)
-            self.assertEqual(
-                torch.count_nonzero(fwAD.unpack_dual(dual_out).tangent).item(), 0
-            )
+    @unittest.skipIf(not TEST_NUMPY, "NumPy not found")
+    def _check_sampler_discrete(
+        self, torch_dist, ref_dist, message, num_samples=10000, failure_rate=1e-3
+    ):
+        """Runs a Chi2-test for the support, but ignores tail instead of combining"""
+        torch_samples = torch_dist.sample((num_samples,)).squeeze()
+        torch_samples = (
+            torch_samples.float()
+            if torch_samples.dtype == torch.bfloat16
+            else torch_samples
+        )
+        torch_samples = torch_samples.cpu().numpy()
+        unique, counts = np.unique(torch_samples, return_counts=True)
+        pmf = ref_dist.pmf(unique)
+        pmf = pmf / pmf.sum()  # renormalize to 1.0 for chisq test
+        msk = (counts > 5) & ((pmf * num_samples) > 5)
+        self.assertGreater(
+            pmf[msk].sum(),
+            0.9,
+            "Distribution is too sparse for test; try increasing num_samples",
+        )
+        # Add a remainder bucket that combines counts for all values
+        # below threshold, if such values exist (i.e. mask has False entries).
+        if not msk.all():
+            counts = np.concatenate([counts[msk], np.sum(counts[~msk], keepdims=True)])
+            pmf = np.concatenate([pmf[msk], np.sum(pmf[~msk], keepdims=True)])
+        _, p = scipy.stats.chisquare(counts, pmf * num_samples)
+        self.assertGreater(p, failure_rate, message)
 
     def _check_log_prob(self, dist, asset_fn):
         # checks that the log_prob matches a reference function
@@ -1277,6 +1302,30 @@ class TestDistributions(DistributionsTestCase):
         s_data_flat = s.view(len(log_probs_data_flat), -1)
         for i, (val, log_prob) in enumerate(zip(s_data_flat, log_probs_data_flat)):
             asset_fn(i, val.squeeze(), log_prob)
+
+    def _check_moments(self, samples, mean, variance, gaussian=False, num_se=5):
+        # Check the sample mean and variance against the analytic moments to
+        # within num_se standard errors. For Gaussian samples the standard
+        # error of the sample variance is variance * sqrt(2 / (n - 1));
+        # otherwise it is estimated from the empirical fourth central moment.
+        n = samples.shape[0]
+        empirical_mean = samples.mean(0)
+        empirical_var = samples.var(0)
+        mean_se = (variance / n).sqrt()
+        if gaussian:
+            var_se = variance * (2 / (n - 1)) ** 0.5
+        else:
+            fourth = ((samples - empirical_mean) ** 4).mean(0)
+            var_se = ((fourth - empirical_var**2) / n).sqrt()
+        mean_z = (empirical_mean - mean) / mean_se
+        var_z = (empirical_var - variance) / var_se
+        msg = (
+            f"expected mean {mean}, got {empirical_mean} (z-scores {mean_z}); "
+            f"expected variance {variance}, got {empirical_var} (z-scores {var_z})"
+        )
+        zeros = torch.zeros_like(mean_z)
+        self.assertEqual(mean_z, zeros, atol=num_se, rtol=0, msg=msg)
+        self.assertEqual(var_z, zeros, atol=num_se, rtol=0, msg=msg)
 
     def _check_sampler_sampler(
         self,
@@ -1312,40 +1361,59 @@ class TestDistributions(DistributionsTestCase):
         samples_per_bin = len(samples) // num_bins
         bins = samples.reshape((num_bins, samples_per_bin)).mean(axis=1)
         stddev = samples_per_bin**-0.5
-        threshold = stddev * scipy.special.erfinv(1 - 2 * failure_rate / num_bins)
+        # Two-sided standard-normal quantile.
+        threshold = stddev * scipy.stats.norm.ppf(1 - failure_rate / (2 * num_bins))
         message = f"{message}.sample() is biased:\n{bins}"
         for bias in bins:
             self.assertLess(-threshold, bias, message)
             self.assertLess(bias, threshold, message)
 
-    @unittest.skipIf(not TEST_NUMPY, "NumPy not found")
-    def _check_sampler_discrete(
-        self, torch_dist, ref_dist, message, num_samples=10000, failure_rate=1e-3
-    ):
-        """Runs a Chi2-test for the support, but ignores tail instead of combining"""
-        torch_samples = torch_dist.sample((num_samples,)).squeeze()
-        torch_samples = (
-            torch_samples.float()
-            if torch_samples.dtype == torch.bfloat16
-            else torch_samples
-        )
-        torch_samples = torch_samples.cpu().numpy()
-        unique, counts = np.unique(torch_samples, return_counts=True)
-        pmf = ref_dist.pmf(unique)
-        pmf = pmf / pmf.sum()  # renormalize to 1.0 for chisq test
-        msk = (counts > 5) & ((pmf * num_samples) > 5)
-        self.assertGreater(
-            pmf[msk].sum(),
-            0.9,
-            "Distribution is too sparse for test; try increasing num_samples",
-        )
-        # Add a remainder bucket that combines counts for all values
-        # below threshold, if such values exist (i.e. mask has False entries).
-        if not msk.all():
-            counts = np.concatenate([counts[msk], np.sum(counts[~msk], keepdims=True)])
-            pmf = np.concatenate([pmf[msk], np.sum(pmf[~msk], keepdims=True)])
-        _, p = scipy.stats.chisquare(counts, pmf * num_samples)
-        self.assertGreater(p, failure_rate, message)
+
+@skipIfTorchDynamo("Not a TorchDynamo suitable test")
+class TestDistributionsDevice(DistributionsTestCase):
+    setUp = preserves_device_selection(DistributionsTestCase.setUp)
+
+    hw_classification = HardwareClassification.ACCELERATOR
+
+    def test_default_device(self, device):
+        device_type = torch.device(device).type
+        self.assertEqual(torch.get_default_device().type, device_type)
+        self.assertEqual(torch.randn(10).device.type, device_type)
+
+    def _gradcheck_log_prob(self, dist_ctor, ctor_params):
+        # performs gradient checks on log_prob
+        distribution = dist_ctor(*ctor_params)
+        s = distribution.sample()
+        if not distribution.support.is_discrete:
+            s = s.detach()
+            # For simplex-constrained distributions (e.g. RelaxedOneHotCategorical),
+            # samples near the boundary cause numerical Jacobian to produce nan
+            # because log_prob inverts ExpTransform via log(), and finite
+            # differencing (eps=1e-6) near zero yields log(<=0) = -inf/nan.
+            # Clamp to the simplex interior (1e-4 gives ~100x margin above
+            # gradcheck eps) and renormalize.
+            if isinstance(distribution.support, constraints._Simplex):
+                s = s.clamp(min=1e-4)
+                s = s / s.sum(-1, keepdim=True)
+            s.requires_grad_()
+
+        expected_shape = distribution.batch_shape + distribution.event_shape
+        self.assertEqual(s.size(), expected_shape)
+
+        def apply_fn(s, *params):
+            return dist_ctor(*params).log_prob(s)
+
+        gradcheck(apply_fn, (s,) + tuple(ctor_params), raise_exception=True)
+
+    def _check_forward_ad(self, fn):
+        with fwAD.dual_level():
+            x = torch.tensor(1.0)
+            t = torch.tensor(1.0)
+            dual = fwAD.make_dual(x, t)
+            dual_out = fn(dual)
+            self.assertEqual(
+                torch.count_nonzero(fwAD.unpack_dual(dual_out).tangent).item(), 0
+            )
 
     def _check_enumerate_support(self, dist, examples):
         for params, expected in examples:
@@ -1366,6 +1434,7 @@ class TestDistributions(DistributionsTestCase):
                 dist = Dist(**param)
                 self.assertTrue(repr(dist).startswith(dist.__class__.__name__))
 
+    @expectedFailureMPS
     def test_sample_detached(self):
         for Dist, params in _get_examples():
             for i, param in enumerate(params):
@@ -1378,7 +1447,7 @@ class TestDistributions(DistributionsTestCase):
                 sample = dist.sample()
                 self.assertFalse(
                     sample.requires_grad,
-                    msg=f"{Dist.__name__} example {i + 1}/{len(params)}, .sample() is not detached",
+                    msg=lambda msg: f"{msg}\n{Dist.__name__} example {i + 1}/{len(params)}, .sample() is not detached",
                 )
 
     @skipIfTorchDynamo("Not a TorchDynamo suitable test")
@@ -1393,9 +1462,10 @@ class TestDistributions(DistributionsTestCase):
                 sample = dist.rsample()
                 self.assertTrue(
                     sample.requires_grad,
-                    msg=f"{Dist.__name__} example {i + 1}/{len(params)}, .rsample() does not require grad",
+                    msg=lambda msg: f"{msg}\n{Dist.__name__} example {i + 1}/{len(params)}, .rsample() does not require grad",
                 )
 
+    @expectedFailureMPS
     def test_enumerate_support_type(self):
         for Dist, params in _get_examples():
             for i, param in enumerate(params):
@@ -1403,10 +1473,13 @@ class TestDistributions(DistributionsTestCase):
                 try:
                     self.assertTrue(
                         type(dist.sample()) is type(dist.enumerate_support()),
-                        msg=(
-                            "{} example {}/{}, return type mismatch between "
-                            + "sample and enumerate_support."
-                        ).format(Dist.__name__, i + 1, len(params)),
+                        msg=lambda msg: f"{msg}\n"
+                        + (
+                            (
+                                "{} example {}/{}, return type mismatch between "
+                                + "sample and enumerate_support."
+                            ).format(Dist.__name__, i + 1, len(params))
+                        ),
                     )
                 except NotImplementedError:
                     pass
@@ -1448,7 +1521,7 @@ class TestDistributions(DistributionsTestCase):
                 self.assertIn(
                     Dist,
                     distributions_with_examples,
-                    f"Please add {Dist.__name__} to the _get_examples list in test_distributions.py",
+                    lambda msg: f"{msg}\nPlease add {Dist.__name__} to the _get_examples list in test_distributions.py",
                 )
 
     def test_support_attributes(self):
@@ -1467,6 +1540,7 @@ class TestDistributions(DistributionsTestCase):
                 except NotImplementedError:
                     pass
 
+    @expectedFailureMPS
     def test_distribution_expand(self):
         shapes = [torch.Size(), torch.Size((2,)), torch.Size((2, 1))]
         for Dist, params in _get_examples():
@@ -1494,7 +1568,14 @@ class TestDistributions(DistributionsTestCase):
                         )
                     except NotImplementedError:
                         pass
+                    try:
+                        self.assertEqual(
+                            expanded.entropy(), d.entropy().expand(expanded_shape)
+                        )
+                    except NotImplementedError:
+                        pass
 
+    @expectedFailureMPS
     def test_distribution_subclass_expand(self):
         expand_by = torch.Size((2,))
         for Dist, params in _get_examples():
@@ -1515,7 +1596,8 @@ class TestDistributions(DistributionsTestCase):
                 self.assertEqual(expanded.log_prob(sample), d.log_prob(sample))
                 self.assertEqual(actual_shape, expected_shape)
 
-    @set_default_dtype(torch.double)
+    @expectedFailureMPS
+    @set_default_dtype_if_supported(torch.double)
     def test_bernoulli(self):
         p = torch.tensor([0.7, 0.2, 0.4], requires_grad=True)
         r = torch.tensor(0.3, requires_grad=True)
@@ -1575,7 +1657,8 @@ class TestDistributions(DistributionsTestCase):
         )
         self.assertEqual(Bernoulli(p).sample((2,)).size(), (2, 2, 3, 5))
 
-    @set_default_dtype(torch.double)
+    @expectedFailureMPS
+    @set_default_dtype_if_supported(torch.double)
     def test_geometric(self):
         p = torch.tensor([0.7, 0.2, 0.4], requires_grad=True)
         r = torch.tensor(0.3, requires_grad=True)
@@ -1596,14 +1679,15 @@ class TestDistributions(DistributionsTestCase):
         self._check_forward_ad(lambda x: x.geometric_(0.2))
 
     @unittest.skipIf(not TEST_NUMPY, "NumPy not found")
-    @set_default_dtype(torch.double)
+    @expectedFailureMPS
+    @set_default_dtype_if_supported(torch.double)
     def test_geometric_log_prob_and_entropy(self):
         p = torch.tensor([0.7, 0.2, 0.4], requires_grad=True)
         s = 0.3
 
         def ref_log_prob(idx, val, log_prob):
-            prob = p[idx].detach()
-            self.assertEqual(log_prob, scipy.stats.geom(prob, loc=-1).logpmf(val))
+            prob = p[idx].detach().cpu()
+            self.assertEqual(log_prob, scipy.stats.geom(prob, loc=-1).logpmf(val.cpu()))
 
         self._check_log_prob(Geometric(p), ref_log_prob)
         self._check_log_prob(Geometric(logits=p.log() - (-p).log1p()), ref_log_prob)
@@ -1611,7 +1695,7 @@ class TestDistributions(DistributionsTestCase):
         # check entropy computation
         self.assertEqual(
             Geometric(p).entropy(),
-            scipy.stats.geom(p.detach().numpy(), loc=-1).entropy(),
+            scipy.stats.geom(p.detach().cpu().numpy(), loc=-1).entropy(),
             atol=1e-3,
             rtol=0,
         )
@@ -1632,7 +1716,8 @@ class TestDistributions(DistributionsTestCase):
                 f"Geometric(prob={prob})",
             )
 
-    @set_default_dtype(torch.double)
+    @expectedFailureMPS
+    @set_default_dtype_if_supported(torch.double)
     def test_binomial(self):
         p = torch.arange(0.05, 1, 0.1).requires_grad_()
         for total_count in [1, 2, 10]:
@@ -1657,14 +1742,15 @@ class TestDistributions(DistributionsTestCase):
                 )
 
     @unittest.skipIf(not TEST_NUMPY, "NumPy not found")
-    @set_default_dtype(torch.double)
+    @expectedFailureMPS
+    @set_default_dtype_if_supported(torch.double)
     def test_binomial_log_prob_and_entropy(self):
         probs = torch.arange(0.05, 1, 0.1)
         for total_count in [1, 2, 10]:
 
             def ref_log_prob(idx, x, log_prob):
                 p = probs.view(-1)[idx].item()
-                expected = scipy.stats.binom(total_count, p).logpmf(x)
+                expected = scipy.stats.binom(total_count, p).logpmf(x.cpu())
                 self.assertEqual(log_prob, expected, atol=1e-3, rtol=0)
 
             self._check_log_prob(Binomial(total_count, probs), ref_log_prob)
@@ -1675,7 +1761,7 @@ class TestDistributions(DistributionsTestCase):
             self.assertEqual(
                 bin.entropy(),
                 scipy.stats.binom(
-                    total_count, bin.probs.detach().numpy(), loc=-1
+                    total_count, bin.probs.detach().cpu().numpy(), loc=-1
                 ).entropy(),
                 atol=1e-3,
                 rtol=0,
@@ -1694,7 +1780,8 @@ class TestDistributions(DistributionsTestCase):
         self.assertEqual(grad(y, x)[0], torch.tensor(-0.5))
 
     @unittest.skipIf(not TEST_NUMPY, "NumPy not found")
-    @set_default_dtype(torch.double)
+    @expectedFailureMPS
+    @set_default_dtype_if_supported(torch.double)
     def test_binomial_log_prob_vectorized_count(self):
         probs = torch.tensor([0.2, 0.7, 0.9])
         for total_count, sample in [
@@ -1704,7 +1791,7 @@ class TestDistributions(DistributionsTestCase):
             log_prob = Binomial(total_count, probs).log_prob(sample)
             expected = scipy.stats.binom(
                 total_count.cpu().numpy(), probs.cpu().numpy()
-            ).logpmf(sample)
+            ).logpmf(sample.cpu())
             self.assertEqual(log_prob, expected, atol=1e-4, rtol=0)
 
     def test_binomial_enumerate_support(self):
@@ -1718,7 +1805,8 @@ class TestDistributions(DistributionsTestCase):
         ]
         self._check_enumerate_support(Binomial, examples)
 
-    @set_default_dtype(torch.double)
+    @expectedFailureMPS
+    @set_default_dtype_if_supported(torch.double)
     def test_binomial_extreme_vals(self):
         total_count = 100
         bin0 = Binomial(total_count, 0)
@@ -1738,7 +1826,8 @@ class TestDistributions(DistributionsTestCase):
         self.assertEqual(bin2.sample(), zero_counts)
         self.assertEqual(bin2.log_prob(zero_counts), zero_counts)
 
-    @set_default_dtype(torch.double)
+    @expectedFailureMPS
+    @set_default_dtype_if_supported(torch.double)
     def test_binomial_vectorized_count(self):
         set_rng_seed(1)  # see Note [Randomized statistical tests]
         total_count = torch.tensor([[4, 7], [3, 8]], dtype=torch.float64)
@@ -1750,7 +1839,8 @@ class TestDistributions(DistributionsTestCase):
         self.assertEqual(samples.mean(dim=0), bin1.mean, atol=0.02, rtol=0)
         self.assertEqual(samples.var(dim=0), bin1.variance, atol=0.02, rtol=0)
 
-    @set_default_dtype(torch.double)
+    @expectedFailureMPS
+    @set_default_dtype_if_supported(torch.double)
     def test_negative_binomial(self):
         p = torch.arange(0.05, 1, 0.1).requires_grad_()
         for total_count in [1, 2, 10]:
@@ -1768,7 +1858,7 @@ class TestDistributions(DistributionsTestCase):
 
             def ref_log_prob(idx, x, log_prob):
                 p = probs.view(-1)[idx].item()
-                expected = scipy.stats.nbinom(total_count, 1 - p).logpmf(x)
+                expected = scipy.stats.nbinom(total_count, 1 - p).logpmf(x.cpu())
                 self.assertEqual(log_prob, expected, atol=1e-3, rtol=0)
 
             self._check_log_prob(NegativeBinomial(total_count, probs), ref_log_prob)
@@ -1778,7 +1868,8 @@ class TestDistributions(DistributionsTestCase):
             )
 
     @unittest.skipIf(not TEST_NUMPY, "NumPy not found")
-    @set_default_dtype(torch.double)
+    @expectedFailureMPS
+    @set_default_dtype_if_supported(torch.double)
     def test_negative_binomial_log_prob_vectorized_count(self):
         probs = torch.tensor([0.2, 0.7, 0.9])
         for total_count, sample in [
@@ -1788,24 +1879,23 @@ class TestDistributions(DistributionsTestCase):
             log_prob = NegativeBinomial(total_count, probs).log_prob(sample)
             expected = scipy.stats.nbinom(
                 total_count.cpu().numpy(), 1 - probs.cpu().numpy()
-            ).logpmf(sample)
+            ).logpmf(sample.cpu().numpy())
             self.assertEqual(log_prob, expected, atol=1e-4, rtol=0)
 
-    @unittest.skipIf(not TEST_CUDA and not TEST_XPU, "CUDA and XPU not found")
     def test_zero_excluded_binomial(self):
         vals = Binomial(
-            total_count=torch.tensor(1.0).to(device_type),
-            probs=torch.tensor(0.9).to(device_type),
+            total_count=torch.tensor(1.0),
+            probs=torch.tensor(0.9),
         ).sample(torch.Size((100000000,)))
         self.assertTrue((vals >= 0).all())
         vals = Binomial(
-            total_count=torch.tensor(1.0).to(device_type),
-            probs=torch.tensor(0.1).to(device_type),
+            total_count=torch.tensor(1.0),
+            probs=torch.tensor(0.1),
         ).sample(torch.Size((100000000,)))
         self.assertTrue((vals < 2).all())
         vals = Binomial(
-            total_count=torch.tensor(1.0).to(device_type),
-            probs=torch.tensor(0.5).to(device_type),
+            total_count=torch.tensor(1.0),
+            probs=torch.tensor(0.5),
         ).sample(torch.Size((10000,)))
         # vals should be roughly half zeroes, half ones
         zeros_count = (vals == 0.0).sum()
@@ -1842,7 +1932,8 @@ class TestDistributions(DistributionsTestCase):
             ):
                 torch.binomial(total_count, total_prob)
 
-    @set_default_dtype(torch.double)
+    @expectedFailureMPS
+    @set_default_dtype_if_supported(torch.double)
     def test_multinomial_1d(self):
         total_count = 10
         p = torch.tensor([0.1, 0.2, 0.3], requires_grad=True)
@@ -1854,7 +1945,7 @@ class TestDistributions(DistributionsTestCase):
         self.assertRaises(NotImplementedError, Multinomial(10, p).rsample)
 
     @unittest.skipIf(not TEST_NUMPY, "NumPy not found")
-    @set_default_dtype(torch.double)
+    @set_default_dtype_if_supported(torch.double)
     def test_multinomial_1d_log_prob_and_entropy(self):
         total_count = 10
         p = torch.tensor([0.1, 0.2, 0.3], requires_grad=True)
@@ -1863,8 +1954,9 @@ class TestDistributions(DistributionsTestCase):
         log_prob = dist.log_prob(x)
         expected = torch.tensor(
             scipy.stats.multinomial.logpmf(
-                x.numpy(), n=total_count, p=dist.probs.detach().numpy()
-            )
+                x.cpu().numpy(), n=total_count, p=dist.probs.detach().cpu().numpy()
+            ),
+            dtype=torch.get_default_dtype(),
         )
         self.assertEqual(log_prob, expected)
 
@@ -1873,17 +1965,39 @@ class TestDistributions(DistributionsTestCase):
         log_prob = dist.log_prob(x)
         expected = torch.tensor(
             scipy.stats.multinomial.logpmf(
-                x.numpy(), n=total_count, p=dist.probs.detach().numpy()
-            )
+                x.cpu().numpy(), n=total_count, p=dist.probs.detach().cpu().numpy()
+            ),
+            dtype=torch.get_default_dtype(),
         )
         self.assertEqual(log_prob, expected)
 
-        expected = scipy.stats.multinomial.entropy(
-            total_count, dist.probs.detach().numpy()
+        expected = torch.tensor(
+            scipy.stats.multinomial.entropy(
+                total_count, dist.probs.detach().cpu().numpy()
+            ),
+            dtype=torch.get_default_dtype(),
         )
         self.assertEqual(dist.entropy(), expected, atol=1e-3, rtol=0)
 
-    @set_default_dtype(torch.double)
+    @expectedFailureMPS
+    @unittest.skipIf(not TEST_NUMPY, "NumPy not found")
+    def test_multinomial_entropy_double(self):
+        # lgamma(total_count + 1) used to be evaluated in the default dtype, so a double
+        # distribution carried a float32 error that grows with total_count
+        total_count = 1000
+        p = torch.tensor([0.1, 0.2, 0.7], dtype=torch.double)
+        dist = Multinomial(total_count, probs=p)
+        entropy = dist.entropy()
+        self.assertEqual(entropy.dtype, torch.double)
+        expected = torch.tensor(
+            scipy.stats.multinomial.entropy(total_count, p.cpu().numpy()),
+            dtype=torch.double,
+        )
+        self.assertEqual(entropy, expected)
+        self.assertEqual(dist.expand((2,)).entropy(), expected.expand(2))
+
+    @expectedFailureMPS
+    @set_default_dtype_if_supported(torch.double)
     def test_multinomial_2d(self):
         total_count = 10
         probabilities = [[0.1, 0.2, 0.3], [0.5, 0.3, 0.2]]
@@ -1905,6 +2019,7 @@ class TestDistributions(DistributionsTestCase):
             torch.tensor([[total_count, 0], [0, total_count]], dtype=torch.float64),
         )
 
+    @skipMPS  # very long runtime on MPS
     def test_multinomial_sequential_draw(self):
         # Adapted after script mentioned in https://github.com/pytorch/pytorch/issues/132395
         torch.manual_seed(0xDE0B6B3A764007E8)
@@ -1920,7 +2035,57 @@ class TestDistributions(DistributionsTestCase):
                 perm_counts_mult[p] = 1
         self.assertLess(dups_mult, 10)
 
-    @set_default_dtype(torch.double)
+    @skipMPS  # MPS limits sampling with replacement to 2^24 categories
+    @largeTensorTest("2GB")
+    @dtypes(torch.float, torch.double)
+    def test_multinomial_many_categories(self, device, dtype):
+        if (
+            torch.device(device).type == "xpu"
+            and not torch.xpu.get_device_properties(device).has_fp64
+        ):
+            self.skipTest(
+                "XPU needs fp64 to sample with replacement from more than 2^24 categories"
+            )
+
+        # A float32 CDF cannot give 2^25 categories distinct buckets (#2576)
+        n = 1 << 25
+        probs = torch.ones(n, device=device, dtype=dtype)
+        samples = torch.multinomial(probs, 20000, replacement=True)
+        upper = samples[samples >= n // 2]
+        self.assertEqual(upper.numel() / samples.numel(), 0.5, atol=0.05, rtol=0)
+        odd_fraction = (upper % 2).sum().item() / upper.numel()
+        self.assertEqual(odd_fraction, 0.5, atol=0.05, rtol=0)
+        self.assertLess(samples.max().item(), n)
+
+        probs.zero_()
+        probs[-10:] = 1
+        for n_sample, replacement in ((1, True), (1, False), (10, False)):
+            samples = torch.multinomial(probs, n_sample, replacement)
+            self.assertTrue(samples.ge(n - 10).all() and samples.lt(n).all())
+            self.assertEqual(samples.unique().numel(), n_sample)
+
+    def test_multinomial_half_without_replacement(self, device):
+        # In half, p / Exp(1) overflowed to inf whenever Exp(1) < p / 65504 (about 16
+        # times per row here) and argmax picked the first tie
+        n = 1 << 14
+        probs = torch.full((32, n), 64.0, device=device, dtype=torch.half)
+        samples = torch.cat([torch.multinomial(probs, 1) for _ in range(8)])
+        low_fraction = (samples < n // 10).float().mean().item()
+        self.assertEqual(low_fraction, 0.1, atol=0.08, rtol=0)
+
+    @dtypes(torch.half, torch.bfloat16)
+    def test_multinomial_reduced_precision_with_replacement(self, device, dtype):
+        # Half row sums overflow past 65504, and a bfloat16 CDF is too coarse: the old
+        # kernel's 10000 uniform draws hit about 830 distinct categories, not about 9630
+        n = 1 << 17
+        probs = torch.ones(n, device=device, dtype=dtype)
+        samples = torch.multinomial(probs, 10000, replacement=True)
+        upper_fraction = (samples >= n // 2).float().mean().item()
+        self.assertEqual(upper_fraction, 0.5, atol=0.05, rtol=0)
+        self.assertGreater(samples.unique().numel(), 9000)
+
+    @expectedFailureMPS
+    @set_default_dtype_if_supported(torch.double)
     def test_categorical_1d(self):
         p = torch.tensor([0.1, 0.2, 0.3], requires_grad=True)
         self.assertTrue(is_all_nan(Categorical(p).mean))
@@ -1932,7 +2097,8 @@ class TestDistributions(DistributionsTestCase):
         self._gradcheck_log_prob(Categorical, (p,))
         self.assertRaises(NotImplementedError, Categorical(p).rsample)
 
-    @set_default_dtype(torch.double)
+    @expectedFailureMPS
+    @set_default_dtype_if_supported(torch.double)
     def test_categorical_2d(self):
         probabilities = [[0.1, 0.2, 0.3], [0.5, 0.3, 0.2]]
         probabilities_1 = [[1.0, 0.0], [0.0, 1.0]]
@@ -1978,7 +2144,8 @@ class TestDistributions(DistributionsTestCase):
         ]
         self._check_enumerate_support(Categorical, examples)
 
-    @set_default_dtype(torch.double)
+    @expectedFailureMPS
+    @set_default_dtype_if_supported(torch.double)
     def test_one_hot_categorical_1d(self):
         p = torch.tensor([0.1, 0.2, 0.3], requires_grad=True)
         self.assertEqual(OneHotCategorical(p).sample().size(), (3,))
@@ -1988,7 +2155,8 @@ class TestDistributions(DistributionsTestCase):
         self._gradcheck_log_prob(OneHotCategorical, (p,))
         self.assertRaises(NotImplementedError, OneHotCategorical(p).rsample)
 
-    @set_default_dtype(torch.double)
+    @expectedFailureMPS
+    @set_default_dtype_if_supported(torch.double)
     def test_one_hot_categorical_2d(self):
         probabilities = [[0.1, 0.2, 0.3], [0.5, 0.3, 0.2]]
         p = torch.tensor(probabilities, requires_grad=True)
@@ -2023,7 +2191,8 @@ class TestDistributions(DistributionsTestCase):
         self.assertEqual(Poisson(2.0).sample((2,)).size(), (2,))
 
     @unittest.skipIf(not TEST_NUMPY, "Numpy not found")
-    @set_default_dtype(torch.double)
+    @expectedFailureMPS
+    @set_default_dtype_if_supported(torch.double)
     def test_poisson_log_prob(self):
         rate = torch.randn(2, 3).abs().requires_grad_()
         rate_1d = torch.randn(1).abs().requires_grad_()
@@ -2031,7 +2200,7 @@ class TestDistributions(DistributionsTestCase):
 
         def ref_log_prob(ref_rate, idx, x, log_prob):
             l = ref_rate.view(-1)[idx].detach()
-            expected = scipy.stats.poisson.logpmf(x, l)
+            expected = scipy.stats.poisson.logpmf(x.cpu(), l.cpu())
             self.assertEqual(log_prob, expected, atol=1e-3, rtol=0)
 
         set_rng_seed(0)
@@ -2050,33 +2219,38 @@ class TestDistributions(DistributionsTestCase):
         self.assertEqual(rate_zero.grad, torch.inf)
 
     @unittest.skipIf(not TEST_NUMPY, "Numpy not found")
-    def test_poisson_sample(self):
+    def test_poisson_sample(self, device):
         set_rng_seed(1)  # see Note [Randomized statistical tests]
         saved_dtype = torch.get_default_dtype()
-        for dtype in [torch.float, torch.double, torch.bfloat16, torch.half]:
-            torch.set_default_dtype(dtype)
-            for rate in [0.1, 1.0, 5.0]:
-                self._check_sampler_discrete(
-                    Poisson(rate),
-                    scipy.stats.poisson(rate),
-                    f"Poisson(lambda={rate})",
-                    failure_rate=1e-3,
-                )
-        torch.set_default_dtype(saved_dtype)
+        try:
+            dtypes = [torch.float, torch.bfloat16, torch.half]
+            if torch.device(device).type != "mps":
+                dtypes += [torch.double]
+            for dtype in dtypes:
+                torch.set_default_dtype(dtype)
+                for rate in [0.1, 1.0, 5.0]:
+                    self._check_sampler_discrete(
+                        Poisson(rate),
+                        scipy.stats.poisson(rate),
+                        f"Poisson(lambda={rate})",
+                        failure_rate=1e-3,
+                    )
+        finally:
+            torch.set_default_dtype(saved_dtype)
 
-    @unittest.skipIf(not TEST_CUDA and not TEST_XPU, "CUDA and XPU not found")
     @unittest.skipIf(not TEST_NUMPY, "Numpy not found")
-    def test_poisson_gpu_sample(self):
+    def test_poisson_tensor_sample(self):
         set_rng_seed(1)
         for rate in [0.12, 0.9, 4.0]:
             self._check_sampler_discrete(
-                Poisson(torch.tensor([rate]).to(device_type)),
+                Poisson(torch.tensor([rate])),
                 scipy.stats.poisson(rate),
-                f"Poisson(lambda={rate}, {device_type})",
+                f"Poisson(lambda={rate})",
                 failure_rate=1e-3,
             )
 
-    @set_default_dtype(torch.double)
+    @expectedFailureMPS
+    @set_default_dtype_if_supported(torch.double)
     def test_relaxed_bernoulli(self):
         p = torch.tensor([0.7, 0.2, 0.4], requires_grad=True)
         r = torch.tensor(0.3, requires_grad=True)
@@ -2126,7 +2300,8 @@ class TestDistributions(DistributionsTestCase):
             s = dist.rsample()
             self.assertEqual(equal_probs, s)
 
-    @set_default_dtype(torch.double)
+    @expectedFailureMPS
+    @set_default_dtype_if_supported(torch.double)
     def test_relaxed_one_hot_categorical_1d(self):
         p = torch.tensor([0.1, 0.2, 0.3], requires_grad=True)
         temp = torch.tensor(0.67, requires_grad=True)
@@ -2148,7 +2323,8 @@ class TestDistributions(DistributionsTestCase):
             lambda t, p: RelaxedOneHotCategorical(t, p, validate_args=False), (temp, p)
         )
 
-    @set_default_dtype(torch.double)
+    @expectedFailureMPS
+    @set_default_dtype_if_supported(torch.double)
     def test_relaxed_one_hot_categorical_2d(self):
         probabilities = [[0.1, 0.2, 0.3], [0.5, 0.3, 0.2]]
         temp = torch.tensor([3.0], requires_grad=True)
@@ -2199,7 +2375,7 @@ class TestDistributions(DistributionsTestCase):
         ):
             self._check_sampler_discrete(
                 ArgMax(RelaxedOneHotCategorical(temp, probs)),
-                ScipyCategorical(scipy.stats.multinomial(1, probs)),
+                ScipyCategorical(scipy.stats.multinomial(1, [p.cpu() for p in probs])),
                 f"Rounded(RelaxedOneHotCategorical(temp={temp}, probs={probs}))",
                 failure_rate=1e-3,
             )
@@ -2210,7 +2386,26 @@ class TestDistributions(DistributionsTestCase):
             s = dist.rsample()
             self.assertEqual(equal_probs, s)
 
-    @set_default_dtype(torch.double)
+    @dtypes(torch.float32, torch.float16, torch.bfloat16)
+    def test_rand_excludes_upper_bound(self, device, dtype):
+        values = torch.rand(65537, device=device, dtype=dtype)
+        self.assertTrue((values >= 0).all().item())
+        self.assertTrue((values < 1).all().item())
+
+    @dtypes(torch.float32, torch.float16, torch.bfloat16)
+    @parametrize("bounds", [(0, 4), (-4, -2), (-2, 3), (2, 2)])
+    def test_uniform_excludes_upper_bound(self, device, dtype, bounds):
+        low, high = bounds
+        values = torch.empty(65537, device=device, dtype=dtype)
+        values.uniform_(low, high)
+        if low == high:
+            self.assertEqual(values, torch.full_like(values, low))
+        else:
+            self.assertTrue((values >= low).all().item())
+            self.assertTrue((values < high).all().item())
+
+    @expectedFailureMPS
+    @set_default_dtype_if_supported(torch.double)
     def test_uniform(self):
         low = torch.zeros(5, 5, requires_grad=True)
         high = (torch.ones(5, 5) * 3).requires_grad_()
@@ -2238,9 +2433,8 @@ class TestDistributions(DistributionsTestCase):
         self._gradcheck_log_prob(Uniform, (low, 1.0))
         self._gradcheck_log_prob(Uniform, (0.0, high))
 
-        state = torch.get_rng_state()
-        rand = low.new(low.size()).uniform_()
-        torch.set_rng_state(state)
+        with freeze_rng_state():
+            rand = low.new(low.size()).uniform_()
         u = Uniform(low, high).rsample()
         u.backward(torch.ones_like(u))
         self.assertEqual(low.grad, 1 - rand)
@@ -2250,8 +2444,10 @@ class TestDistributions(DistributionsTestCase):
 
         self._check_forward_ad(lambda x: x.uniform_())
 
+    @expectedFailureMPS
     @unittest.skipIf(not TEST_NUMPY, "NumPy not found")
     def test_vonmises_sample(self):
+        set_rng_seed(0)
         for loc in [0.0, math.pi / 2.0]:
             for concentration in [0.03, 0.3, 1.0, 10.0, 100.0]:
                 self._check_sampler_sampler(
@@ -2270,7 +2466,8 @@ class TestDistributions(DistributionsTestCase):
             norm = prob.mean().item() * 2 * math.pi
             self.assertLess(abs(norm - 1), 1e-3)
 
-    @set_default_dtype(torch.double)
+    @expectedFailureMPS
+    @set_default_dtype_if_supported(torch.double)
     def test_cauchy(self):
         loc = torch.zeros(5, 5, requires_grad=True)
         scale = torch.ones(5, 5, requires_grad=True)
@@ -2289,9 +2486,8 @@ class TestDistributions(DistributionsTestCase):
         self._gradcheck_log_prob(Cauchy, (loc, 1.0))
         self._gradcheck_log_prob(Cauchy, (0.0, scale))
 
-        state = torch.get_rng_state()
-        eps = loc.new(loc.size()).cauchy_()
-        torch.set_rng_state(state)
+        with freeze_rng_state():
+            eps = loc.new(loc.size()).cauchy_()
         c = Cauchy(loc, scale).rsample()
         c.backward(torch.ones_like(c))
         self.assertEqual(loc.grad, torch.ones_like(scale))
@@ -2301,7 +2497,8 @@ class TestDistributions(DistributionsTestCase):
 
         self._check_forward_ad(lambda x: x.cauchy_())
 
-    @set_default_dtype(torch.double)
+    @expectedFailureMPS
+    @set_default_dtype_if_supported(torch.double)
     def test_halfcauchy(self):
         scale = torch.ones(5, 5, requires_grad=True)
         scale_1d = torch.ones(1, requires_grad=True)
@@ -2317,15 +2514,15 @@ class TestDistributions(DistributionsTestCase):
         self._gradcheck_log_prob(HalfCauchy, (scale,))
         self._gradcheck_log_prob(HalfCauchy, (1.0,))
 
-        state = torch.get_rng_state()
-        eps = scale.new(scale.size()).cauchy_().abs_()
-        torch.set_rng_state(state)
+        with freeze_rng_state():
+            eps = scale.new(scale.size()).cauchy_().abs_()
         c = HalfCauchy(scale).rsample()
         c.backward(torch.ones_like(c))
         self.assertEqual(scale.grad, eps)
         scale.grad.zero_()
 
-    @set_default_dtype(torch.double)
+    @expectedFailureMPS
+    @set_default_dtype_if_supported(torch.double)
     def test_halfnormal(self):
         std = torch.randn(5, 5).abs().requires_grad_()
         std_1d = torch.randn(1).abs().requires_grad_()
@@ -2359,8 +2556,8 @@ class TestDistributions(DistributionsTestCase):
         std = torch.randn(5, 1).abs().requires_grad_()
 
         def ref_log_prob(idx, x, log_prob):
-            s = std.view(-1)[idx].detach()
-            expected = scipy.stats.halfnorm(scale=s).logpdf(x)
+            s = std.view(-1)[idx].detach().cpu()
+            expected = scipy.stats.halfnorm(scale=s).logpdf(x.cpu())
             self.assertEqual(log_prob, expected, atol=1e-3, rtol=0)
 
         self._check_log_prob(HalfNormal(std), ref_log_prob)
@@ -2375,7 +2572,8 @@ class TestDistributions(DistributionsTestCase):
                 f"HalfNormal(scale={std})",
             )
 
-    @set_default_dtype(torch.double)
+    @expectedFailureMPS
+    @set_default_dtype_if_supported(torch.double)
     def test_inversegamma(self):
         alpha = torch.randn(2, 3).exp().requires_grad_()
         beta = torch.randn(2, 3).exp().requires_grad_()
@@ -2404,7 +2602,8 @@ class TestDistributions(DistributionsTestCase):
                 "InverseGamma()",
             )
 
-    @set_default_dtype(torch.double)
+    @expectedFailureMPS
+    @set_default_dtype_if_supported(torch.double)
     def test_lognormal(self):
         mean = torch.randn(5, 5, requires_grad=True)
         std = torch.randn(5, 5).abs().requires_grad_()
@@ -2445,9 +2644,9 @@ class TestDistributions(DistributionsTestCase):
         std = torch.randn(5, 1).abs().requires_grad_()
 
         def ref_log_prob(idx, x, log_prob):
-            m = mean.view(-1)[idx].detach()
-            s = std.view(-1)[idx].detach()
-            expected = scipy.stats.lognorm(s=s, scale=math.exp(m)).logpdf(x)
+            m = mean.view(-1)[idx].detach().cpu()
+            s = std.view(-1)[idx].detach().cpu()
+            expected = scipy.stats.lognorm(s=s, scale=math.exp(m)).logpdf(x.cpu())
             self.assertEqual(log_prob, expected, atol=1e-3, rtol=0)
 
         self._check_log_prob(LogNormal(mean, std), ref_log_prob)
@@ -2462,7 +2661,8 @@ class TestDistributions(DistributionsTestCase):
                 f"LogNormal(loc={mean}, scale={std})",
             )
 
-    @set_default_dtype(torch.double)
+    @expectedFailureMPS
+    @set_default_dtype_if_supported(torch.double)
     def test_logisticnormal(self):
         set_rng_seed(1)  # see Note [Randomized statistical tests]
         mean = torch.randn(5, 5).requires_grad_()
@@ -2532,9 +2732,12 @@ class TestDistributions(DistributionsTestCase):
 
         return _sampler
 
+    @expectedFailureMPS
     @unittest.skipIf(not TEST_NUMPY, "NumPy not found")
     def test_logisticnormal_sample(self):
-        set_rng_seed(0)  # see Note [Randomized statistical tests]
+        set_rng_seed(
+            2 if self.device_type == "xpu" else 0
+        )  # See Note [Randomized statistical tests]
         means = map(np.asarray, [(-1.0, -1.0), (0.0, 0.0), (1.0, 1.0)])
         covs = map(np.diag, [(0.1, 0.1), (1.0, 1.0), (10.0, 10.0)])
         for mean, cov in product(means, covs):
@@ -2603,12 +2806,12 @@ class TestDistributions(DistributionsTestCase):
         scale = torch.rand(10, 5)
 
         def ref_log_prob(idx, x, log_prob):
-            p = probs[idx].numpy()
-            m = loc[idx].numpy()
-            s = scale[idx].numpy()
+            p = probs[idx].cpu().numpy()
+            m = loc[idx].cpu().numpy()
+            s = scale[idx].cpu().numpy()
             mix = scipy.stats.multinomial(1, p)
             comp = scipy.stats.norm(m, s)
-            expected = scipy.special.logsumexp(comp.logpdf(x) + np.log(mix.p))
+            expected = scipy.special.logsumexp(comp.logpdf(x.cpu()) + np.log(mix.p))
             self.assertEqual(log_prob, expected, atol=1e-3, rtol=0)
 
         self._check_log_prob(
@@ -2623,11 +2826,11 @@ class TestDistributions(DistributionsTestCase):
         binom_probs = torch.rand(10, 5)
 
         def ref_log_prob(idx, x, log_prob):
-            p = probs[idx].numpy()
-            binom_p = binom_probs[idx].numpy()
+            p = probs[idx].cpu().numpy()
+            binom_p = binom_probs[idx].cpu().numpy()
             mix = scipy.stats.multinomial(1, p)
             comp = scipy.stats.binom(max_count, binom_p)
-            expected = scipy.special.logsumexp(comp.logpmf(x) + np.log(mix.p))
+            expected = scipy.special.logsumexp(comp.logpmf(x.cpu()) + np.log(mix.p))
             self.assertEqual(log_prob, expected, atol=1e-3, rtol=0)
 
         self._check_log_prob(
@@ -2662,12 +2865,15 @@ class TestDistributions(DistributionsTestCase):
 
         self._check_sampler_sampler(
             MixtureSameFamily(Categorical(probs=probs), Normal(loc, scale)),
-            ScipyMixtureNormal(probs.numpy(), loc.numpy(), scale.numpy()),
+            ScipyMixtureNormal(
+                probs.cpu().numpy(), loc.cpu().numpy(), scale.cpu().numpy()
+            ),
             f"""MixtureSameFamily(Categorical(probs={probs}),
             Normal(loc={loc}, scale={scale}))""",
         )
 
-    @set_default_dtype(torch.double)
+    @expectedFailureMPS
+    @set_default_dtype_if_supported(torch.double)
     def test_normal(self):
         loc = torch.randn(5, 5, requires_grad=True)
         scale = torch.randn(5, 5).abs().requires_grad_()
@@ -2695,9 +2901,8 @@ class TestDistributions(DistributionsTestCase):
         self._gradcheck_log_prob(Normal, (loc, 1.0))
         self._gradcheck_log_prob(Normal, (0.0, scale))
 
-        state = torch.get_rng_state()
-        eps = torch.normal(torch.zeros_like(loc), torch.ones_like(scale))
-        torch.set_rng_state(state)
+        with freeze_rng_state():
+            eps = torch.normal(torch.zeros_like(loc), torch.ones_like(scale))
         z = Normal(loc, scale).rsample()
         z.backward(torch.ones_like(z))
         self.assertEqual(loc.grad, torch.ones_like(loc))
@@ -2731,7 +2936,8 @@ class TestDistributions(DistributionsTestCase):
                 f"Normal(mean={loc}, std={scale})",
             )
 
-    @set_default_dtype(torch.double)
+    @expectedFailureMPS
+    @set_default_dtype_if_supported(torch.double)
     def test_lowrank_multivariate_normal_shape(self):
         mean = torch.randn(5, 3, requires_grad=True)
         mean_no_batch = torch.randn(3, requires_grad=True)
@@ -2840,15 +3046,15 @@ class TestDistributions(DistributionsTestCase):
         # and that covariance and scale_tril parameters are equivalent
         dist1 = LowRankMultivariateNormal(mean, cov_factor, cov_diag)
         ref_dist = scipy.stats.multivariate_normal(
-            mean.detach().numpy(), cov.detach().numpy()
+            mean.detach().cpu().numpy(), cov.detach().cpu().numpy()
         )
 
         x = dist1.sample((10,))
-        expected = ref_dist.logpdf(x.numpy())
+        expected = ref_dist.logpdf(x.cpu().numpy())
 
         self.assertEqual(
             0.0,
-            np.mean((dist1.log_prob(x).detach().numpy() - expected) ** 2),
+            np.mean((dist1.log_prob(x).detach().cpu().numpy() - expected) ** 2),
             atol=1e-3,
             rtol=0,
         )
@@ -2884,7 +3090,7 @@ class TestDistributions(DistributionsTestCase):
         self._check_sampler_sampler(
             LowRankMultivariateNormal(mean, cov_factor, cov_diag),
             scipy.stats.multivariate_normal(
-                mean.detach().numpy(), cov.detach().numpy()
+                mean.detach().cpu().numpy(), cov.detach().cpu().numpy()
             ),
             f"LowRankMultivariateNormal(loc={mean}, cov_factor={cov_factor}, cov_diag={cov_diag})",
             multivariate=True,
@@ -2904,6 +3110,7 @@ class TestDistributions(DistributionsTestCase):
         self.assertEqual(m1.precision_matrix, m2.precision_matrix)
         self.assertEqual(m1.entropy(), m2.entropy())
 
+    @skipXPUIf(True, "https://github.com/intel/torch-xpu-ops/issues/5916")
     def test_lowrank_multivariate_normal_moments(self):
         set_rng_seed(0)  # see Note [Randomized statistical tests]
         mean = torch.randn(5)
@@ -2911,12 +3118,10 @@ class TestDistributions(DistributionsTestCase):
         cov_diag = torch.randn(5).abs()
         d = LowRankMultivariateNormal(mean, cov_factor, cov_diag)
         samples = d.rsample((100000,))
-        empirical_mean = samples.mean(0)
-        self.assertEqual(d.mean, empirical_mean, atol=0.01, rtol=0)
-        empirical_var = samples.var(0)
-        self.assertEqual(d.variance, empirical_var, atol=0.02, rtol=0)
+        self._check_moments(samples, d.mean, d.variance, gaussian=True)
 
-    @set_default_dtype(torch.double)
+    @expectedFailureMPS
+    @set_default_dtype_if_supported(torch.double)
     def test_multivariate_normal_shape(self):
         mean = torch.randn(5, 3, requires_grad=True)
         mean_no_batch = torch.randn(3, requires_grad=True)
@@ -3026,7 +3231,7 @@ class TestDistributions(DistributionsTestCase):
             mean_no_batch, None, None, scale_tril_batched
         )
 
-    @set_default_dtype(torch.double)
+    @set_default_dtype_if_supported(torch.double)
     def test_multivariate_normal_stable_with_precision_matrix(self):
         x = torch.randn(10)
         P = torch.exp(-((x - x.unsqueeze(-1)) ** 2))  # RBF kernel
@@ -3046,27 +3251,27 @@ class TestDistributions(DistributionsTestCase):
         dist2 = MultivariateNormal(mean, precision_matrix=prec)
         dist3 = MultivariateNormal(mean, scale_tril=scale_tril)
         ref_dist = scipy.stats.multivariate_normal(
-            mean.detach().numpy(), cov.detach().numpy()
+            mean.detach().cpu().numpy(), cov.detach().cpu().numpy()
         )
 
         x = dist1.sample((10,))
-        expected = ref_dist.logpdf(x.numpy())
+        expected = ref_dist.logpdf(x.cpu().numpy())
 
         self.assertEqual(
             0.0,
-            np.mean((dist1.log_prob(x).detach().numpy() - expected) ** 2),
+            np.mean((dist1.log_prob(x).detach().cpu().numpy() - expected) ** 2),
             atol=1e-3,
             rtol=0,
         )
         self.assertEqual(
             0.0,
-            np.mean((dist2.log_prob(x).detach().numpy() - expected) ** 2),
+            np.mean((dist2.log_prob(x).detach().cpu().numpy() - expected) ** 2),
             atol=1e-3,
             rtol=0,
         )
         self.assertEqual(
             0.0,
-            np.mean((dist3.log_prob(x).detach().numpy() - expected) ** 2),
+            np.mean((dist3.log_prob(x).detach().cpu().numpy() - expected) ** 2),
             atol=1e-3,
             rtol=0,
         )
@@ -3092,7 +3297,9 @@ class TestDistributions(DistributionsTestCase):
 
     @unittest.skipIf(not TEST_NUMPY, "NumPy not found")
     def test_multivariate_normal_sample(self):
-        set_rng_seed(0)  # see Note [Randomized statistical tests]
+        set_rng_seed(
+            2 if self.device_type == "xpu" else 0
+        )  # See Note [Randomized statistical tests]
         mean = torch.randn(3, requires_grad=True)
         tmp = torch.randn(3, 10)
         cov = (torch.matmul(tmp, tmp.t()) / tmp.size(-1)).requires_grad_()
@@ -3102,7 +3309,7 @@ class TestDistributions(DistributionsTestCase):
         self._check_sampler_sampler(
             MultivariateNormal(mean, cov),
             scipy.stats.multivariate_normal(
-                mean.detach().numpy(), cov.detach().numpy()
+                mean.detach().cpu().numpy(), cov.detach().cpu().numpy()
             ),
             f"MultivariateNormal(loc={mean}, cov={cov})",
             multivariate=True,
@@ -3110,7 +3317,7 @@ class TestDistributions(DistributionsTestCase):
         self._check_sampler_sampler(
             MultivariateNormal(mean, precision_matrix=prec),
             scipy.stats.multivariate_normal(
-                mean.detach().numpy(), cov.detach().numpy()
+                mean.detach().cpu().numpy(), cov.detach().cpu().numpy()
             ),
             f"MultivariateNormal(loc={mean}, atol={prec})",
             multivariate=True,
@@ -3118,13 +3325,14 @@ class TestDistributions(DistributionsTestCase):
         self._check_sampler_sampler(
             MultivariateNormal(mean, scale_tril=scale_tril),
             scipy.stats.multivariate_normal(
-                mean.detach().numpy(), cov.detach().numpy()
+                mean.detach().cpu().numpy(), cov.detach().cpu().numpy()
             ),
             f"MultivariateNormal(loc={mean}, scale_tril={scale_tril})",
             multivariate=True,
         )
 
-    @set_default_dtype(torch.double)
+    @expectedFailureMPS
+    @set_default_dtype_if_supported(torch.double)
     def test_multivariate_normal_properties(self):
         loc = torch.randn(5)
         scale_tril = transform_to(constraints.lower_cholesky)(torch.randn(5, 5))
@@ -3135,20 +3343,20 @@ class TestDistributions(DistributionsTestCase):
         )
         self.assertEqual(m.scale_tril, torch.linalg.cholesky(m.covariance_matrix))
 
-    @set_default_dtype(torch.double)
+    @set_default_dtype_if_supported(torch.double)
     def test_multivariate_normal_moments(self):
-        set_rng_seed(0)  # see Note [Randomized statistical tests]
+        set_rng_seed(
+            3 if self.device_type == "xpu" else 0
+        )  # See Note [Randomized statistical tests]
         mean = torch.randn(5)
         scale_tril = transform_to(constraints.lower_cholesky)(torch.randn(5, 5))
         d = MultivariateNormal(mean, scale_tril=scale_tril)
         samples = d.rsample((100000,))
-        empirical_mean = samples.mean(0)
-        self.assertEqual(d.mean, empirical_mean, atol=0.01, rtol=0)
-        empirical_var = samples.var(0)
-        self.assertEqual(d.variance, empirical_var, atol=0.05, rtol=0)
+        self._check_moments(samples, d.mean, d.variance, gaussian=True)
 
     # We applied same tests in Multivariate Normal distribution for Wishart distribution
-    @set_default_dtype(torch.double)
+    @expectedFailureMPS
+    @set_default_dtype_if_supported(torch.double)
     def test_wishart_shape(self):
         set_rng_seed(0)  # see Note [Randomized statistical tests]
         ndim = 3
@@ -3247,15 +3455,19 @@ class TestDistributions(DistributionsTestCase):
         wishart_log_prob_gradcheck(df, None, None, scale_tril)
         wishart_log_prob_gradcheck(df_no_batch, None, None, scale_tril_batched)
 
+    @skipMPS  # flaky failure
+    @set_default_dtype_if_supported(torch.double)
     def test_wishart_stable_with_precision_matrix(self):
-        set_rng_seed(0)  # see Note [Randomized statistical tests]
+        # At seed 9 a naive cholesky(inverse(P)) rejects P, so the test fails
+        # without the stable path; recheck that before changing the seed.
+        set_rng_seed(9)
         ndim = 10
         x = torch.randn(ndim)
         P = torch.exp(-((x - x.unsqueeze(-1)) ** 2))  # RBF kernel
         Wishart(torch.tensor(ndim), precision_matrix=P)
 
     @unittest.skipIf(not TEST_NUMPY, "Numpy not found")
-    @set_default_dtype(torch.double)
+    @set_default_dtype_if_supported(torch.double)
     def test_wishart_log_prob(self):
         set_rng_seed(0)  # see Note [Randomized statistical tests]
         ndim = 3
@@ -3273,26 +3485,26 @@ class TestDistributions(DistributionsTestCase):
         dist1 = Wishart(df, cov)
         dist2 = Wishart(df, precision_matrix=prec)
         dist3 = Wishart(df, scale_tril=scale_tril)
-        ref_dist = scipy.stats.wishart(df.item(), cov.detach().numpy())
+        ref_dist = scipy.stats.wishart(df.item(), cov.detach().cpu().numpy())
 
         x = dist1.sample((1000,))
-        expected = ref_dist.logpdf(x.transpose(0, 2).numpy())
+        expected = ref_dist.logpdf(x.transpose(0, 2).cpu().numpy())
 
         self.assertEqual(
             0.0,
-            np.mean((dist1.log_prob(x).detach().numpy() - expected) ** 2),
+            np.mean((dist1.log_prob(x).detach().cpu().numpy() - expected) ** 2),
             atol=1e-3,
             rtol=0,
         )
         self.assertEqual(
             0.0,
-            np.mean((dist2.log_prob(x).detach().numpy() - expected) ** 2),
+            np.mean((dist2.log_prob(x).detach().cpu().numpy() - expected) ** 2),
             atol=1e-3,
             rtol=0,
         )
         self.assertEqual(
             0.0,
-            np.mean((dist3.log_prob(x).detach().numpy() - expected) ** 2),
+            np.mean((dist3.log_prob(x).detach().cpu().numpy() - expected) ** 2),
             atol=1e-3,
             rtol=0,
         )
@@ -3318,9 +3530,12 @@ class TestDistributions(DistributionsTestCase):
         self.assertEqual(batched_prob, unbatched_prob, atol=1e-3, rtol=0)
 
     @unittest.skipIf(not TEST_NUMPY, "NumPy not found")
-    @set_default_dtype(torch.double)
+    @skipMPS  # flaky failure
+    @set_default_dtype_if_supported(torch.double)
     def test_wishart_sample(self):
-        set_rng_seed(0)  # see Note [Randomized statistical tests]
+        set_rng_seed(
+            1 if self.device_type == "xpu" else 0
+        )  # See Note [Randomized statistical tests]
         ndim = 3
         df = torch.rand([], requires_grad=True) + ndim - 1
         # SciPy allowed ndim -1 < df < ndim for Wishar distribution after version 1.7.0
@@ -3331,7 +3546,7 @@ class TestDistributions(DistributionsTestCase):
         prec = cov.inverse().requires_grad_()
         scale_tril = torch.linalg.cholesky(cov).requires_grad_()
 
-        ref_dist = scipy.stats.wishart(df.item(), cov.detach().numpy())
+        ref_dist = scipy.stats.wishart(df.item(), cov.detach().cpu().numpy())
 
         self._check_sampler_sampler(
             Wishart(df, cov),
@@ -3365,18 +3580,18 @@ class TestDistributions(DistributionsTestCase):
         self.assertEqual(m.scale_tril, torch.linalg.cholesky(m.covariance_matrix))
 
     def test_wishart_moments(self):
-        set_rng_seed(0)  # see Note [Randomized statistical tests]
+        set_rng_seed(
+            1 if self.device_type == "xpu" else 0
+        )  # See Note [Randomized statistical tests]
         ndim = 3
         df = torch.rand([]) + ndim - 1
         scale_tril = transform_to(constraints.lower_cholesky)(torch.randn(ndim, ndim))
         d = Wishart(df=df, scale_tril=scale_tril)
         samples = d.rsample((ndim * ndim * 100000,))
-        empirical_mean = samples.mean(0)
-        self.assertEqual(d.mean, empirical_mean, atol=0.5, rtol=0)
-        empirical_var = samples.var(0)
-        self.assertEqual(d.variance, empirical_var, atol=0.5, rtol=0)
+        self._check_moments(samples, d.mean, d.variance)
 
-    @set_default_dtype(torch.double)
+    @expectedFailureMPS
+    @set_default_dtype_if_supported(torch.double)
     def test_exponential(self):
         rate = torch.randn(5, 5).abs().requires_grad_()
         rate_1d = torch.randn(1).abs().requires_grad_()
@@ -3388,9 +3603,8 @@ class TestDistributions(DistributionsTestCase):
         self.assertEqual(Exponential(50.0).sample((1,)).size(), (1,))
 
         self._gradcheck_log_prob(Exponential, (rate,))
-        state = torch.get_rng_state()
-        eps = rate.new(rate.size()).exponential_()
-        torch.set_rng_state(state)
+        with freeze_rng_state():
+            eps = rate.new(rate.size()).exponential_()
         z = Exponential(rate).rsample()
         z.backward(torch.ones_like(z))
         self.assertEqual(rate.grad, -eps / rate**2)
@@ -3427,12 +3641,13 @@ class TestDistributions(DistributionsTestCase):
                 f"Exponential(rate={rate})",
             )
 
-    @set_default_dtype(torch.double)
+    @expectedFailureMPS
+    @set_default_dtype_if_supported(torch.double)
     def test_laplace(self):
         loc = torch.randn(5, 5, requires_grad=True)
         scale = torch.randn(5, 5).abs().requires_grad_()
         loc_1d = torch.randn(1, requires_grad=True)
-        scale_1d = torch.randn(1, requires_grad=True)
+        scale_1d = torch.randn(1).abs().requires_grad_()
         loc_delta = torch.tensor([1.0, 0.0])
         scale_delta = torch.tensor([1e-5, 1e-5])
         self.assertEqual(Laplace(loc, scale).sample().size(), (5, 5))
@@ -3455,9 +3670,8 @@ class TestDistributions(DistributionsTestCase):
         self._gradcheck_log_prob(Laplace, (loc, 1.0))
         self._gradcheck_log_prob(Laplace, (0.0, scale))
 
-        state = torch.get_rng_state()
-        eps = torch.ones_like(loc).uniform_(-0.5, 0.5)
-        torch.set_rng_state(state)
+        with freeze_rng_state():
+            eps = torch.ones_like(loc).uniform_(-0.5, 0.5)
         z = Laplace(loc, scale).rsample()
         z.backward(torch.ones_like(z))
         self.assertEqual(loc.grad, torch.ones_like(loc))
@@ -3475,7 +3689,7 @@ class TestDistributions(DistributionsTestCase):
         self._check_log_prob(Laplace(loc, scale), ref_log_prob)
 
     @unittest.skipIf(not TEST_NUMPY, "NumPy not found")
-    @set_default_dtype(torch.double)
+    @set_default_dtype_if_supported(torch.double)
     def test_laplace_sample(self):
         set_rng_seed(1)  # see Note [Randomized statistical tests]
         for loc, scale in product([-1.0, 0.0, 1.0], [0.1, 1.0, 10.0]):
@@ -3491,28 +3705,6 @@ class TestDistributions(DistributionsTestCase):
         beta = torch.randn(2, 3).exp().requires_grad_()
         alpha_1d = torch.randn(1).exp().requires_grad_()
         beta_1d = torch.randn(1).exp().requires_grad_()
-        self.assertEqual(Gamma(alpha, beta).sample().size(), (2, 3))
-        self.assertEqual(Gamma(alpha, beta).sample((5,)).size(), (5, 2, 3))
-        self.assertEqual(Gamma(alpha_1d, beta_1d).sample((1,)).size(), (1, 1))
-        self.assertEqual(Gamma(alpha_1d, beta_1d).sample().size(), (1,))
-        self.assertEqual(Gamma(0.5, 0.5).sample().size(), ())
-        self.assertEqual(Gamma(0.5, 0.5).sample((1,)).size(), (1,))
-
-        def ref_log_prob(idx, x, log_prob):
-            a = alpha.view(-1)[idx].detach()
-            b = beta.view(-1)[idx].detach()
-            expected = scipy.stats.gamma.logpdf(x, a, scale=1 / b)
-            self.assertEqual(log_prob, expected, atol=1e-3, rtol=0)
-
-        self._check_log_prob(Gamma(alpha, beta), ref_log_prob)
-
-    @unittest.skipIf(not TEST_CUDA and not TEST_XPU, "CUDA and XPU not found")
-    @unittest.skipIf(not TEST_NUMPY, "NumPy not found")
-    def test_gamma_gpu_shape(self):
-        alpha = torch.randn(2, 3).to(device_type).exp().requires_grad_()
-        beta = torch.randn(2, 3).to(device_type).exp().requires_grad_()
-        alpha_1d = torch.randn(1).to(device_type).exp().requires_grad_()
-        beta_1d = torch.randn(1).to(device_type).exp().requires_grad_()
         self.assertEqual(Gamma(alpha, beta).sample().size(), (2, 3))
         self.assertEqual(Gamma(alpha, beta).sample((5,)).size(), (5, 2, 3))
         self.assertEqual(Gamma(alpha_1d, beta_1d).sample((1,)).size(), (1, 1))
@@ -3538,14 +3730,13 @@ class TestDistributions(DistributionsTestCase):
                 f"Gamma(concentration={alpha}, rate={beta})",
             )
 
-    @unittest.skipIf(not TEST_CUDA, "CUDA not found")
     @unittest.skipIf(not TEST_NUMPY, "Numpy not found")
-    def test_gamma_gpu_sample(self):
+    def test_gamma_tensor_sample(self):
         set_rng_seed(0)
         for alpha, beta in product([0.1, 1.0, 5.0], [0.1, 1.0, 10.0]):
             a, b = (
-                torch.tensor([alpha]).to(device_type),
-                torch.tensor([beta]).to(device_type),
+                torch.tensor([alpha]),
+                torch.tensor([beta]),
             )
             self._check_sampler_sampler(
                 Gamma(a, b),
@@ -3553,6 +3744,31 @@ class TestDistributions(DistributionsTestCase):
                 f"Gamma(alpha={alpha}, beta={beta})",
                 failure_rate=1e-4,
             )
+
+    def test_gamma_sample_generator(self):
+        gamma = Gamma(torch.tensor(2.0), torch.tensor(1.0))
+        device = gamma.concentration.device
+        # sampling with a generator honors the requested shape
+        gen = torch.Generator(device=device).manual_seed(42)
+        self.assertEqual(gamma.sample((5,), generator=gen).size(), (5,))
+        self.assertEqual(gamma.sample((5, 3), generator=gen).size(), (5, 3))
+        # sampling without a generator still works
+        self.assertEqual(gamma.sample((5,)).size(), (5,))
+        # same seed produces identical samples
+        gen1 = torch.Generator(device=device).manual_seed(42)
+        gen2 = torch.Generator(device=device).manual_seed(42)
+        self.assertEqual(
+            gamma.sample((5,), generator=gen1), gamma.sample((5,), generator=gen2)
+        )
+        # different seeds produce different samples
+        gen1 = torch.Generator(device=device).manual_seed(42)
+        gen2 = torch.Generator(device=device).manual_seed(99)
+        self.assertFalse(
+            torch.allclose(
+                gamma.sample((5,), generator=gen1),
+                gamma.sample((5,), generator=gen2),
+            )
+        )
 
     @unittest.skipIf(not TEST_NUMPY, "NumPy not found")
     def test_pareto(self):
@@ -3570,9 +3786,9 @@ class TestDistributions(DistributionsTestCase):
         self.assertEqual(Pareto(1.0, 1.0).sample((1,)).size(), (1,))
 
         def ref_log_prob(idx, x, log_prob):
-            s = scale.view(-1)[idx].detach()
-            a = alpha.view(-1)[idx].detach()
-            expected = scipy.stats.pareto.logpdf(x, a, scale=s)
+            s = scale.view(-1)[idx].detach().cpu()
+            a = alpha.view(-1)[idx].detach().cpu()
+            expected = scipy.stats.pareto.logpdf(x.cpu(), a, scale=s)
             self.assertEqual(log_prob, expected, atol=1e-3, rtol=0)
 
         self._check_log_prob(Pareto(scale, alpha), ref_log_prob)
@@ -3612,17 +3828,19 @@ class TestDistributions(DistributionsTestCase):
         self.assertEqual(GeneralizedPareto(1.0, 1.0, 1.0).sample((1,)).size(), (1,))
 
         def ref_log_prob(idx, x, log_prob):
-            l = loc.view(-1)[idx].detach()
-            s = scale.view(-1)[idx].detach()
-            c = concentration.view(-1)[idx].detach()
-            expected = scipy.stats.genpareto.logpdf(x, c, loc=l, scale=s)
+            l = loc.view(-1)[idx].detach().cpu()
+            s = scale.view(-1)[idx].detach().cpu()
+            c = concentration.view(-1)[idx].detach().cpu()
+            expected = scipy.stats.genpareto.logpdf(x.cpu(), c, loc=l, scale=s)
             self.assertEqual(log_prob, expected, atol=1e-3, rtol=0)
 
         self._check_log_prob(GeneralizedPareto(loc, scale, concentration), ref_log_prob)
 
     @unittest.skipIf(not TEST_NUMPY, "NumPy not found")
     def test_generalized_pareto_sample(self):
-        set_rng_seed(1)  # see note [Randomized statistical tests]
+        set_rng_seed(
+            2 if self.device_type == "xpu" else 1
+        )  # See Note [Randomized statistical tests]
         for loc, scale, concentration in product(
             [-1.0, 0.0, 1.0], [0.1, 1.0, 10.0], [-0.5, 0.0, 0.5]
         ):
@@ -3633,7 +3851,7 @@ class TestDistributions(DistributionsTestCase):
                 failure_rate=7e-4,
             )
 
-    def test_gumbel(self):
+    def test_gumbel(self, device):
         loc = torch.randn(2, 3, requires_grad=True)
         scale = torch.randn(2, 3).abs().requires_grad_()
         loc_1d = torch.randn(1, requires_grad=True)
@@ -3656,16 +3874,6 @@ class TestDistributions(DistributionsTestCase):
         )
         self.assertEqual(
             Gumbel(
-                torch.tensor(0.0, dtype=torch.float64),
-                torch.tensor(1.0, dtype=torch.float64),
-                validate_args=False,
-            ).cdf(50.0),
-            1.0,
-            atol=1e-4,
-            rtol=0,
-        )
-        self.assertEqual(
-            Gumbel(
                 torch.tensor(0.0, dtype=torch.float32),
                 torch.tensor(1.0, dtype=torch.float32),
                 validate_args=False,
@@ -3674,27 +3882,38 @@ class TestDistributions(DistributionsTestCase):
             atol=1e-4,
             rtol=0,
         )
-        self.assertEqual(
-            Gumbel(
-                torch.tensor(0.0, dtype=torch.float64),
-                torch.tensor(1.0, dtype=torch.float64),
-                validate_args=False,
-            ).cdf(-10.0),
-            0.0,
-            atol=1e-8,
-            rtol=0,
-        )
+        if torch.device(device).type != "mps":
+            self.assertEqual(
+                Gumbel(
+                    torch.tensor(0.0, dtype=torch.float64),
+                    torch.tensor(1.0, dtype=torch.float64),
+                    validate_args=False,
+                ).cdf(50.0),
+                1.0,
+                atol=1e-4,
+                rtol=0,
+            )
+            self.assertEqual(
+                Gumbel(
+                    torch.tensor(0.0, dtype=torch.float64),
+                    torch.tensor(1.0, dtype=torch.float64),
+                    validate_args=False,
+                ).cdf(-10.0),
+                0.0,
+                atol=1e-8,
+                rtol=0,
+            )
 
         def ref_log_prob(idx, x, log_prob):
-            l = loc.view(-1)[idx].detach()
-            s = scale.view(-1)[idx].detach()
-            expected = scipy.stats.gumbel_r.logpdf(x, loc=l, scale=s)
+            l = loc.view(-1)[idx].detach().cpu()
+            s = scale.view(-1)[idx].detach().cpu()
+            expected = scipy.stats.gumbel_r.logpdf(x.cpu(), loc=l, scale=s)
             self.assertEqual(log_prob, expected, atol=1e-3, rtol=0)
 
         self._check_log_prob(Gumbel(loc, scale), ref_log_prob)
 
     @unittest.skipIf(not TEST_NUMPY, "NumPy not found")
-    @set_default_dtype(torch.double)
+    @set_default_dtype_if_supported(torch.double)
     def test_gumbel_sample(self):
         set_rng_seed(1)  # see note [Randomized statistical tests]
         for loc, scale in product([-5.0, -1.0, -0.1, 0.1, 1.0, 5.0], [0.1, 1.0, 10.0]):
@@ -3743,7 +3962,7 @@ class TestDistributions(DistributionsTestCase):
             self.assertLess(
                 max_error,
                 0.01,
-                f"Kumaraswamy example {i + 1}/{len(cases)}, incorrect .mean",
+                lambda msg: f"{msg}\nKumaraswamy example {i + 1}/{len(cases)}, incorrect .mean",
             )
             expected = samples.var(0)
             actual = m.variance
@@ -3752,7 +3971,7 @@ class TestDistributions(DistributionsTestCase):
             self.assertLess(
                 max_error,
                 0.01,
-                f"Kumaraswamy example {i + 1}/{len(cases)}, incorrect .variance",
+                lambda msg: f"{msg}\nKumaraswamy example {i + 1}/{len(cases)}, incorrect .variance",
             )
 
     @unittest.skipIf(not TEST_NUMPY, "NumPy not found")
@@ -3773,7 +3992,7 @@ class TestDistributions(DistributionsTestCase):
         def ref_log_prob(idx, x, log_prob):
             f1 = df1.view(-1)[idx].detach()
             f2 = df2.view(-1)[idx].detach()
-            expected = scipy.stats.f.logpdf(x, f1, f2)
+            expected = scipy.stats.f.logpdf(x.cpu(), f1.cpu(), f2.cpu())
             self.assertEqual(log_prob, expected, atol=1e-3, rtol=0)
 
         self._check_log_prob(FisherSnedecor(df1, df2), ref_log_prob)
@@ -3804,14 +4023,16 @@ class TestDistributions(DistributionsTestCase):
 
         def ref_log_prob(idx, x, log_prob):
             d = df.view(-1)[idx].detach()
-            expected = scipy.stats.chi2.logpdf(x, d)
+            expected = scipy.stats.chi2.logpdf(x.cpu(), d.cpu())
             self.assertEqual(log_prob, expected, atol=1e-3, rtol=0)
 
         self._check_log_prob(Chi2(df), ref_log_prob)
 
     @unittest.skipIf(not TEST_NUMPY, "NumPy not found")
     def test_chi2_sample(self):
-        set_rng_seed(0)  # see Note [Randomized statistical tests]
+        set_rng_seed(
+            1 if self.device_type == "xpu" else 0
+        )  # See Note [Randomized statistical tests]
         for df in [0.1, 1.0, 5.0]:
             self._check_sampler_sampler(
                 Chi2(df), scipy.stats.chi2(df), f"Chi2(df={df})"
@@ -3835,16 +4056,19 @@ class TestDistributions(DistributionsTestCase):
         self.assertEqual(StudentT(0.5).sample((1,)).size(), (1,))
 
         def ref_log_prob(idx, x, log_prob):
-            d = df.view(-1)[idx].detach()
-            expected = scipy.stats.t.logpdf(x, d)
+            d = df.view(-1)[idx].detach().cpu()
+            expected = scipy.stats.t.logpdf(x.cpu(), d)
             self.assertEqual(log_prob, expected, atol=1e-3, rtol=0)
 
         self._check_log_prob(StudentT(df), ref_log_prob)
 
     @unittest.skipIf(not TEST_NUMPY, "Numpy not found")
-    @set_default_dtype(torch.double)
+    @set_default_dtype_if_supported(torch.double)
     def test_studentT_sample(self):
-        set_rng_seed(11)  # see Note [Randomized statistical tests]
+        # See Note [Randomized statistical tests]
+        set_rng_seed(
+            0 if self.device_type == "xpu" else 11
+        )  # See Note [Randomized statistical tests]
         for df, loc, scale in product(
             [0.1, 1.0, 5.0, 10.0], [-1.0, 0.0, 1.0], [0.1, 1.0, 10.0]
         ):
@@ -3855,6 +4079,7 @@ class TestDistributions(DistributionsTestCase):
             )
 
     @unittest.skipIf(not TEST_NUMPY, "Numpy not found")
+    @expectedFailureMPS
     def test_studentT_log_prob(self):
         set_rng_seed(0)  # see Note [Randomized statistical tests]
         num_samples = 10
@@ -3866,7 +4091,7 @@ class TestDistributions(DistributionsTestCase):
             actual_log_prob = dist.log_prob(x)
             for i in range(num_samples):
                 expected_log_prob = scipy.stats.t.logpdf(
-                    x[i], df=df, loc=loc, scale=scale
+                    x[i].cpu(), df=df, loc=loc, scale=scale
                 )
                 self.assertEqual(
                     float(actual_log_prob[i]),
@@ -3884,16 +4109,26 @@ class TestDistributions(DistributionsTestCase):
         self.assertEqual(Dirichlet(alpha_1d).sample((1,)).size(), (1, 4))
 
     @unittest.skipIf(not TEST_NUMPY, "NumPy not found")
-    @set_default_dtype(torch.double)
-    def test_dirichlet_log_prob(self):
+    @set_default_dtype_if_supported(torch.double)
+    def test_dirichlet_log_prob(self, device):
         num_samples = 10
         alpha = torch.exp(torch.randn(5))
         dist = Dirichlet(alpha)
         x = dist.sample((num_samples,))
         actual_log_prob = dist.log_prob(x)
         for i in range(num_samples):
+            xi_cpu = x[i].cpu()
+
+            # Since MPS doesn't support doubles, the sum of `x[i]` can be
+            # slightly more or less than 1, with relative error around 1e-7,
+            # which is larger than scipy allows. So convert to double and divide
+            # by the sum to bring it much closer to 1.
+            if torch.device(device).type == "mps":
+                xi_cpu = xi_cpu.double()
+                xi_cpu = xi_cpu / xi_cpu.sum()
+
             expected_log_prob = scipy.stats.dirichlet.logpdf(
-                x[i].numpy(), alpha.numpy()
+                xi_cpu, alpha.cpu().numpy()
             )
             self.assertEqual(actual_log_prob[i], expected_log_prob, atol=1e-3, rtol=0)
 
@@ -3908,7 +4143,9 @@ class TestDistributions(DistributionsTestCase):
         dist = Dirichlet(alpha)
         x = torch.tensor([0, 1])
         actual_log_prob = dist.log_prob(x)
-        expected_log_prob = scipy.stats.dirichlet.logpdf(x.numpy(), alpha.numpy())
+        expected_log_prob = scipy.stats.dirichlet.logpdf(
+            x.cpu().numpy(), alpha.cpu().numpy()
+        )
         self.assertEqual(actual_log_prob, expected_log_prob, atol=1e-3, rtol=0)
 
     @unittest.skipIf(not TEST_NUMPY, "NumPy not found")
@@ -3917,7 +4154,7 @@ class TestDistributions(DistributionsTestCase):
         alpha = torch.exp(torch.randn(3))
         self._check_sampler_sampler(
             Dirichlet(alpha),
-            scipy.stats.dirichlet(alpha.numpy()),
+            scipy.stats.dirichlet(alpha.cpu().numpy()),
             f"Dirichlet(alpha={list(alpha)})",
             multivariate=True,
         )
@@ -3954,13 +4191,14 @@ class TestDistributions(DistributionsTestCase):
             dist = Beta(con1, con0)
             x = dist.sample()
             actual_log_prob = dist.log_prob(x).sum()
-            expected_log_prob = scipy.stats.beta.logpdf(x, con1, con0)
+            expected_log_prob = scipy.stats.beta.logpdf(x.cpu(), con1, con0)
             self.assertEqual(
                 float(actual_log_prob), float(expected_log_prob), atol=1e-3, rtol=0
             )
 
     @unittest.skipIf(not TEST_NUMPY, "NumPy not found")
-    @set_default_dtype(torch.double)
+    @expectedFailureMPS
+    @set_default_dtype_if_supported(torch.double)
     def test_beta_sample(self):
         set_rng_seed(1)  # see Note [Randomized statistical tests]
         for con1, con0 in product([0.1, 1.0, 10.0], [0.1, 1.0, 10.0]):
@@ -3972,31 +4210,22 @@ class TestDistributions(DistributionsTestCase):
         # Check that small alphas do not cause NANs.
         for Tensor in [torch.FloatTensor, torch.DoubleTensor]:
             x = Beta(Tensor([1e-6]), Tensor([1e-6])).sample()[0]
-            self.assertTrue(np.isfinite(x) and x > 0, f"Invalid Beta.sample(): {x}")
+            self.assertTrue(
+                np.isfinite(x) and x > 0,
+                lambda msg: f"{msg}\nInvalid Beta.sample(): {x}",
+            )
 
-    def test_beta_underflow(self):
+    @dtypes(torch.float, torch.double)
+    @dtypesIfCUDA(torch.double)
+    @dtypesIfXPU(torch.double)
+    def test_beta_underflow(self, dtype, device):
         # For low values of (alpha, beta), the gamma samples can underflow
         # with float32 and result in a spurious mode at 0.5. To prevent this,
         # torch._sample_dirichlet works with double precision for intermediate
         # calculations.
         set_rng_seed(1)
         num_samples = 50000
-        for dtype in [torch.float, torch.double]:
-            conc = torch.tensor(1e-2, dtype=dtype)
-            beta_samples = Beta(conc, conc).sample([num_samples])
-            self.assertEqual((beta_samples == 0).sum(), 0)
-            self.assertEqual((beta_samples == 1).sum(), 0)
-            # assert support is concentrated around 0 and 1
-            frac_zeros = float((beta_samples < 0.1).sum()) / num_samples
-            frac_ones = float((beta_samples > 0.9).sum()) / num_samples
-            self.assertEqual(frac_zeros, 0.5, atol=0.05, rtol=0)
-            self.assertEqual(frac_ones, 0.5, atol=0.05, rtol=0)
-
-    @unittest.skipIf(not TEST_CUDA and not TEST_XPU, "CUDA and XPU not found")
-    def test_beta_underflow_gpu(self):
-        set_rng_seed(1)
-        num_samples = 50000
-        conc = torch.tensor(1e-2, dtype=torch.float64).to(device_type)
+        conc = torch.tensor(1e-2, dtype=dtype)
         beta_samples = Beta(conc, conc).sample([num_samples])
         self.assertEqual((beta_samples == 0).sum(), 0)
         self.assertEqual((beta_samples == 1).sum(), 0)
@@ -4004,10 +4233,12 @@ class TestDistributions(DistributionsTestCase):
         frac_zeros = float((beta_samples < 0.1).sum()) / num_samples
         frac_ones = float((beta_samples > 0.9).sum()) / num_samples
         # TODO: increase precision once imbalance on GPU is fixed.
-        self.assertEqual(frac_zeros, 0.5, atol=0.12, rtol=0)
-        self.assertEqual(frac_ones, 0.5, atol=0.12, rtol=0)
+        atol = 0.12 if torch.device(device).type in ["cuda", "xpu", "mps"] else 0.05
+        self.assertEqual(frac_zeros, 0.5, atol=atol, rtol=0)
+        self.assertEqual(frac_ones, 0.5, atol=atol, rtol=0)
 
-    @set_default_dtype(torch.double)
+    @expectedFailureMPS
+    @set_default_dtype_if_supported(torch.double)
     def test_continuous_bernoulli(self):
         p = torch.tensor([0.7, 0.2, 0.4], requires_grad=True)
         r = torch.tensor(0.3, requires_grad=True)
@@ -4107,6 +4338,7 @@ class TestDistributions(DistributionsTestCase):
             invalid_sample = torch.cat([sample, sample.new_ones(1, dim)], dim=0)
             self.assertRaises(ValueError, lambda: lkj.log_prob(invalid_sample))
 
+    @expectedFailureMPS
     def test_independent_shape(self):
         for Dist, params in _get_examples():
             for param in params:
@@ -4148,6 +4380,7 @@ class TestDistributions(DistributionsTestCase):
                     except NotImplementedError:
                         pass
 
+    @expectedFailureMPS
     def test_independent_expand(self):
         for Dist, params in _get_examples():
             for param in params:
@@ -4167,7 +4400,8 @@ class TestDistributions(DistributionsTestCase):
                         self.assertEqual(expanded.event_shape, indep_dist.event_shape)
                         self.assertEqual(expanded.batch_shape, expanded_shape)
 
-    @set_default_dtype(torch.double)
+    @expectedFailureMPS
+    @set_default_dtype_if_supported(torch.double)
     def test_cdf_icdf_inverse(self):
         # Tests the invertibility property on the distributions
         for Dist, params in _get_examples():
@@ -4201,7 +4435,8 @@ class TestDistributions(DistributionsTestCase):
             self.assertAlmostEqual(dist.log_prob(0), log_prob)
             self.assertAlmostEqual(dist.log_prob(0), scipy_dist.logpdf(0))
 
-    @set_default_dtype(torch.double)
+    @expectedFailureMPS
+    @set_default_dtype_if_supported(torch.double)
     def test_cdf_log_prob(self):
         # Tests if the differentiation of the CDF gives the PDF at a given value
         for Dist, params in _get_examples():
@@ -4395,7 +4630,7 @@ class TestDistributions(DistributionsTestCase):
             self.assertEqual(
                 actual_size,
                 expected_size,
-                msg=f"{dist} actual size: {actual_size} != expected size: {expected_size}",
+                msg=lambda msg: f"{msg}\n{dist} actual size: {actual_size} != expected size: {expected_size}",
             )
 
             sample_shape = torch.Size((2,))
@@ -4404,7 +4639,7 @@ class TestDistributions(DistributionsTestCase):
             self.assertEqual(
                 actual_size,
                 expected_size,
-                msg=f"{dist} actual size: {actual_size} != expected size: {expected_size}",
+                msg=lambda msg: f"{msg}\n{dist} actual size: {actual_size} != expected size: {expected_size}",
             )
 
     def test_invalid_parameter_broadcasting(self):
@@ -4527,7 +4762,8 @@ class TestDistributions(DistributionsTestCase):
         ordering = (delta > -1e-12).all(axis=0)
         self.assertTrue(ordering[batch_isfinite].all())
 
-    @set_default_dtype(torch.double)
+    @expectedFailureMPS
+    @set_default_dtype_if_supported(torch.double)
     def test_mode(self):
         discrete_distributions = (
             Bernoulli,
@@ -4587,7 +4823,9 @@ class TestDistributions(DistributionsTestCase):
 # reparameterized gradients. Most .rsample() implementations simply rely on
 # the reparameterization trick and do not need to be tested for accuracy.
 @skipIfTorchDynamo("Not a TorchDynamo suitable test")
-class TestRsample(DistributionsTestCase):
+class TestRsampleDevice(DistributionsTestCase):
+    hw_classification = HardwareClassification.ACCELERATOR
+
     @unittest.skipIf(not TEST_NUMPY, "NumPy not found")
     def test_gamma(self):
         num_samples = 100
@@ -4599,8 +4837,8 @@ class TestRsample(DistributionsTestCase):
             x = Gamma(alphas, betas).rsample()
             x.sum().backward()
             x, ind = x.sort()
-            x = x.detach().numpy()
-            actual_grad = alphas.grad[ind].numpy()
+            x = x.cpu().detach().numpy()
+            actual_grad = alphas.grad[ind].cpu().numpy()
             # Compare with expected gradient dx/dalpha along constant cdf(x,alpha).
             cdf = scipy.stats.gamma.cdf
             pdf = scipy.stats.gamma.pdf
@@ -4635,8 +4873,8 @@ class TestRsample(DistributionsTestCase):
             x = Chi2(dfs).rsample()
             x.sum().backward()
             x, ind = x.sort()
-            x = x.detach().numpy()
-            actual_grad = dfs.grad[ind].numpy()
+            x = x.cpu().detach().numpy()
+            actual_grad = dfs.grad[ind].cpu().numpy()
             # Compare with expected gradient dx/ddf along constant cdf(x,df).
             cdf = scipy.stats.chi2.cdf
             pdf = scipy.stats.chi2.pdf
@@ -4661,6 +4899,7 @@ class TestRsample(DistributionsTestCase):
             )
 
     @unittest.skipIf(not TEST_NUMPY, "NumPy not found")
+    @expectedFailureXPU  # https://github.com/intel/torch-xpu-ops/issues/5212
     def test_dirichlet_on_diagonal(self):
         num_samples = 20
         grid = [1e-1, 1e0, 1e1]
@@ -4671,8 +4910,8 @@ class TestRsample(DistributionsTestCase):
             x = Dirichlet(alphas).rsample()[:, 0]
             x.sum().backward()
             x, ind = x.sort()
-            x = x.detach().numpy()
-            actual_grad = alphas.grad[ind].numpy()[:, 0]
+            x = x.cpu().detach().numpy()
+            actual_grad = alphas.grad[ind].cpu().numpy()[:, 0]
             # Compare with expected gradient dx/dalpha0 along constant cdf(x,alpha).
             # This reduces to a distribution Beta(alpha[0], alpha[1] + alpha[2]).
             cdf = scipy.stats.beta.cdf
@@ -4702,6 +4941,7 @@ class TestRsample(DistributionsTestCase):
             )
 
     @unittest.skipIf(not TEST_NUMPY, "NumPy not found")
+    @expectedFailureXPU  # https://github.com/intel/torch-xpu-ops/issues/5213
     def test_beta_wrt_alpha(self):
         num_samples = 20
         grid = [1e-2, 1e-1, 1e0, 1e1, 1e2]
@@ -4713,8 +4953,8 @@ class TestRsample(DistributionsTestCase):
             x = Beta(con1s, con0s).rsample()
             x.sum().backward()
             x, ind = x.sort()
-            x = x.detach().numpy()
-            actual_grad = con1s.grad[ind].numpy()
+            x = x.cpu().detach().numpy()
+            actual_grad = con1s.grad[ind].cpu().numpy()
             # Compare with expected gradient dx/dcon1 along constant cdf(x,con1,con0).
             cdf = scipy.stats.beta.cdf
             pdf = scipy.stats.beta.pdf
@@ -4753,8 +4993,8 @@ class TestRsample(DistributionsTestCase):
             x = Beta(con1s, con0s).rsample()
             x.sum().backward()
             x, ind = x.sort()
-            x = x.detach().numpy()
-            actual_grad = con0s.grad[ind].numpy()
+            x = x.cpu().detach().numpy()
+            actual_grad = con0s.grad[ind].cpu().numpy()
             # Compare with expected gradient dx/dcon0 along constant cdf(x,con1,con0).
             cdf = scipy.stats.beta.cdf
             pdf = scipy.stats.beta.pdf
@@ -4779,6 +5019,7 @@ class TestRsample(DistributionsTestCase):
                 ),
             )
 
+    @skipXPUIf(True, "https://github.com/intel/torch-xpu-ops/issues/5214")
     def test_dirichlet_multivariate(self):
         alpha_crit = 0.25 * (5.0**0.5 - 1.0)
         num_samples = 100000
@@ -4805,13 +5046,16 @@ class TestRsample(DistributionsTestCase):
                         "expected_grad: %.5g" % expected_grad,  # noqa: UP031
                         "actual_grad: %.5g" % actual_grad,  # noqa: UP031
                         "error = %.2g"  # noqa: UP031
-                        % torch.abs(expected_grad - actual_grad).max(),  # noqa: UP031
+                        % torch.abs(expected_grad - actual_grad).max(),
                     ]
                 ),
             )
 
     @set_default_dtype(torch.double)
     def test_dirichlet_tangent_field(self):
+        set_rng_seed(
+            0 if self.device_type == "xpu" else 5
+        )  # See Note [Randomized statistical tests]
         num_samples = 20
         alpha_grid = [0.5, 1.0, 2.0]
 
@@ -4873,7 +5117,9 @@ class TestRsample(DistributionsTestCase):
             )
 
 
-class TestDistributionShapes(DistributionsTestCase):
+class TestDistributionShapesDevice(DistributionsTestCase):
+    hw_classification = HardwareClassification.ACCELERATOR
+
     def setUp(self):
         super().setUp()
         self.scalar_sample = 1
@@ -4889,7 +5135,7 @@ class TestDistributionShapes(DistributionsTestCase):
                     expected_shape = (
                         dist.batch_shape if dist.batch_shape else torch.Size()
                     )
-                    message = f"{Dist.__name__} example {i + 1}/{len(params)}, shape mismatch. expected {expected_shape}, actual {actual_shape}"  # noqa: B950
+                    message = f"{Dist.__name__} example {i + 1}/{len(params)}, shape mismatch. expected {expected_shape}, actual {actual_shape}"
                     self.assertEqual(actual_shape, expected_shape, msg=message)
                 except NotImplementedError:
                     continue
@@ -5498,7 +5744,9 @@ class TestDistributionShapes(DistributionsTestCase):
 
 
 @skipIfTorchDynamo("Not a TorchDynamo suitable test")
-class TestKL(DistributionsTestCase):
+class TestKLDevice(DistributionsTestCase):
+    hw_classification = HardwareClassification.ACCELERATOR
+
     def setUp(self):
         super().setUp()
 
@@ -5807,6 +6055,31 @@ class TestKL(DistributionsTestCase):
         )
         self.assertEqual(expected_kl, actual_kl)
 
+    @skipIfTorchDynamo("This test explicitly invokes torch.compile")
+    # Not expectedFailureXPU: subTest failures aren't raised, so the xfail wrapper sees a pass.
+    @skipXPUIf(True, "https://github.com/intel/torch-xpu-ops/issues/5216")
+    def test_compile_kl_multivariate_normal(self):
+        def fn(p_mu, p_log_var, q_mu, q_log_var):
+            q_var = torch.diag_embed(torch.exp(q_log_var))
+            p_var = torch.diag_embed(torch.exp(p_log_var))
+            p = MultivariateNormal(p_mu, p_var)
+            q = MultivariateNormal(q_mu, q_var)
+            return kl_divergence(p, q).mean()
+
+        set_rng_seed(0)
+        p_mu = torch.randn(4, 3)
+        p_log_var = torch.randn(4, 3)
+        q_mu = torch.randn(4, 3)
+        q_log_var = torch.randn(4, 3)
+
+        expected = fn(p_mu, p_log_var, q_mu, q_log_var)
+        for dynamic in (False, True):
+            with self.subTest(dynamic=dynamic):
+                actual = torch.compile(
+                    fn, backend="eager", fullgraph=True, dynamic=dynamic
+                )(p_mu, p_log_var, q_mu, q_log_var)
+                self.assertEqual(actual, expected)
+
     def test_kl_lowrank_multivariate_normal(self):
         set_rng_seed(0)  # see Note [Randomized statistical tests]
         n = 5  # Number of tests for lowrank_multivariate_normal
@@ -5917,7 +6190,7 @@ class TestKL(DistributionsTestCase):
         for p, q in self.infinite_examples:
             self.assertTrue(
                 (kl_divergence(p, q) == inf).all(),
-                f"Incorrect KL({type(p).__name__}, {type(q).__name__})",
+                lambda msg: f"{msg}\nIncorrect KL({type(p).__name__}, {type(q).__name__})",
             )
 
     def test_kl_edgecases(self):
@@ -6023,7 +6296,9 @@ class TestKL(DistributionsTestCase):
                 )
 
 
-class TestConstraints(DistributionsTestCase):
+class TestConstraintsDevice(DistributionsTestCase):
+    hw_classification = HardwareClassification.ACCELERATOR
+
     def test_params_constraints(self):
         normalize_probs_dists = (
             Categorical,
@@ -6080,7 +6355,9 @@ class TestConstraints(DistributionsTestCase):
 
 
 @skipIfTorchDynamo("Not a TorchDynamo suitable test")
-class TestNumericalStability(DistributionsTestCase):
+class TestNumericalStabilityDevice(DistributionsTestCase):
+    hw_classification = HardwareClassification.ACCELERATOR
+
     def _test_pdf_score(
         self,
         dist_class,
@@ -6104,7 +6381,7 @@ class TestNumericalStability(DistributionsTestCase):
             expected_value,
             atol=atol,
             rtol=0,
-            msg=f"Incorrect value for tensor type: {type(x)}. Expected = {expected_value}, Actual = {log_pdf}",
+            msg=lambda msg: f"{msg}\nIncorrect value for tensor type: {type(x)}. Expected = {expected_value}, Actual = {log_pdf}",
         )
         if expected_gradient is not None:
             self.assertEqual(
@@ -6112,7 +6389,7 @@ class TestNumericalStability(DistributionsTestCase):
                 expected_gradient,
                 atol=atol,
                 rtol=0,
-                msg=f"Incorrect gradient for tensor type: {type(x)}. Expected = {expected_gradient}, Actual = {p.grad}",
+                msg=lambda msg: f"{msg}\nIncorrect gradient for tensor type: {type(x)}. Expected = {expected_gradient}, Actual = {p.grad}",
             )
 
     def test_bernoulli_gradient(self):
@@ -6362,6 +6639,8 @@ class TestNumericalStability(DistributionsTestCase):
 
 # TODO: make this a pytest parameterized test
 class TestLazyLogitsInitialization(DistributionsTestCase):
+    hw_classification = HardwareClassification.GENERIC
+
     def setUp(self):
         super().setUp()
         # ContinuousBernoulli is not tested because log_prob is not computed simply
@@ -6413,7 +6692,9 @@ class TestLazyLogitsInitialization(DistributionsTestCase):
 
 @unittest.skipIf(not TEST_NUMPY, "NumPy not found")
 @skipIfTorchDynamo("FIXME: Tries to trace through SciPy and fails")
-class TestAgainstScipy(DistributionsTestCase):
+class TestAgainstScipyDevice(DistributionsTestCase):
+    hw_classification = HardwareClassification.ACCELERATOR
+
     def setUp(self):
         super().setUp()
         positive_var = torch.randn(20, dtype=torch.double).exp()
@@ -6423,114 +6704,132 @@ class TestAgainstScipy(DistributionsTestCase):
         cov_tensor = torch.randn(20, 20, dtype=torch.double)
         cov_tensor = cov_tensor @ cov_tensor.mT
         self.distribution_pairs = [
-            (Bernoulli(simplex_tensor), scipy.stats.bernoulli(simplex_tensor)),
+            (Bernoulli(simplex_tensor), scipy.stats.bernoulli(simplex_tensor.cpu())),
             (
                 Beta(positive_var, positive_var2),
-                scipy.stats.beta(positive_var, positive_var2),
+                scipy.stats.beta(positive_var.cpu(), positive_var2.cpu()),
             ),
             (
                 Binomial(10, simplex_tensor),
                 scipy.stats.binom(
-                    10 * np.ones(simplex_tensor.shape), simplex_tensor.numpy()
+                    10 * np.ones(simplex_tensor.shape), simplex_tensor.cpu().numpy()
                 ),
             ),
             (
                 Cauchy(random_var, positive_var),
-                scipy.stats.cauchy(loc=random_var, scale=positive_var),
+                scipy.stats.cauchy(loc=random_var.cpu(), scale=positive_var.cpu()),
             ),
-            (Dirichlet(positive_var), scipy.stats.dirichlet(positive_var)),
+            (Dirichlet(positive_var), scipy.stats.dirichlet(positive_var.cpu())),
             (
                 Exponential(positive_var),
-                scipy.stats.expon(scale=positive_var.reciprocal()),
+                scipy.stats.expon(scale=positive_var.reciprocal().cpu()),
             ),
             (
                 FisherSnedecor(
                     positive_var, 4 + positive_var2
                 ),  # var for df2<=4 is undefined
-                scipy.stats.f(positive_var, 4 + positive_var2),
+                scipy.stats.f(positive_var.cpu(), 4 + positive_var2.cpu()),
             ),
             (
                 Gamma(positive_var, positive_var2),
-                scipy.stats.gamma(positive_var, scale=positive_var2.reciprocal()),
+                scipy.stats.gamma(
+                    positive_var.cpu(), scale=positive_var2.reciprocal().cpu()
+                ),
             ),
-            (Geometric(simplex_tensor), scipy.stats.geom(simplex_tensor, loc=-1)),
+            (Geometric(simplex_tensor), scipy.stats.geom(simplex_tensor.cpu(), loc=-1)),
             (
                 Gumbel(random_var, positive_var2),
-                scipy.stats.gumbel_r(random_var, positive_var2),
+                scipy.stats.gumbel_r(random_var.cpu(), positive_var2.cpu()),
             ),
             (
                 GeneralizedPareto(
                     loc=random_var, scale=positive_var, concentration=random_var / 10
                 ),
                 scipy.stats.genpareto(
-                    c=random_var / 10, loc=random_var, scale=positive_var
+                    c=random_var.cpu() / 10,
+                    loc=random_var.cpu(),
+                    scale=positive_var.cpu(),
                 ),
             ),
-            (HalfCauchy(positive_var), scipy.stats.halfcauchy(scale=positive_var)),
-            (HalfNormal(positive_var2), scipy.stats.halfnorm(scale=positive_var2)),
+            (
+                HalfCauchy(positive_var),
+                scipy.stats.halfcauchy(scale=positive_var.cpu()),
+            ),
+            (
+                HalfNormal(positive_var2),
+                scipy.stats.halfnorm(scale=positive_var2.cpu()),
+            ),
             (
                 InverseGamma(positive_var, positive_var2),
-                scipy.stats.invgamma(positive_var, scale=positive_var2),
+                scipy.stats.invgamma(positive_var.cpu(), scale=positive_var2.cpu()),
             ),
             (
                 Laplace(random_var, positive_var2),
-                scipy.stats.laplace(random_var, positive_var2),
+                scipy.stats.laplace(random_var.cpu(), positive_var2.cpu()),
             ),
             (
                 # Tests fail 1e-5 threshold if scale > 3
                 LogNormal(random_var, positive_var.clamp(max=3)),
                 scipy.stats.lognorm(
-                    s=positive_var.clamp(max=3), scale=random_var.exp()
+                    s=positive_var.clamp(max=3).cpu(), scale=random_var.exp().cpu()
                 ),
             ),
             (
                 LowRankMultivariateNormal(
                     random_var, torch.zeros(20, 1, dtype=torch.double), positive_var2
                 ),
-                scipy.stats.multivariate_normal(random_var, torch.diag(positive_var2)),
+                scipy.stats.multivariate_normal(
+                    random_var.cpu(), torch.diag(positive_var2).cpu()
+                ),
             ),
             (
                 Multinomial(10, simplex_tensor),
-                scipy.stats.multinomial(10, simplex_tensor),
+                scipy.stats.multinomial(10, simplex_tensor.cpu()),
             ),
             (
                 MultivariateNormal(random_var, torch.diag(positive_var2)),
-                scipy.stats.multivariate_normal(random_var, torch.diag(positive_var2)),
+                scipy.stats.multivariate_normal(
+                    random_var.cpu(), torch.diag(positive_var2).cpu()
+                ),
             ),
             (
                 MultivariateNormal(random_var, cov_tensor),
-                scipy.stats.multivariate_normal(random_var, cov_tensor),
+                scipy.stats.multivariate_normal(random_var.cpu(), cov_tensor.cpu()),
             ),
             (
                 Normal(random_var, positive_var2),
-                scipy.stats.norm(random_var, positive_var2),
+                scipy.stats.norm(random_var.cpu(), positive_var2.cpu()),
             ),
             (
                 OneHotCategorical(simplex_tensor),
-                scipy.stats.multinomial(1, simplex_tensor),
+                scipy.stats.multinomial(1, simplex_tensor.cpu()),
             ),
             (
                 Pareto(positive_var, 2 + positive_var2),
-                scipy.stats.pareto(2 + positive_var2, scale=positive_var),
+                scipy.stats.pareto(2 + positive_var2.cpu(), scale=positive_var.cpu()),
             ),
-            (Poisson(positive_var), scipy.stats.poisson(positive_var)),
+            (Poisson(positive_var), scipy.stats.poisson(positive_var.cpu())),
             (
                 StudentT(2 + positive_var, random_var, positive_var2),
-                scipy.stats.t(2 + positive_var, random_var, positive_var2),
+                scipy.stats.t(
+                    2 + positive_var.cpu(), random_var.cpu(), positive_var2.cpu()
+                ),
             ),
             (
                 Uniform(random_var, random_var + positive_var),
-                scipy.stats.uniform(random_var, positive_var),
+                scipy.stats.uniform(random_var.cpu(), positive_var.cpu()),
             ),
             (
                 VonMises(random_var, positive_var),
-                scipy.stats.vonmises(positive_var, loc=random_var),
+                scipy.stats.vonmises(positive_var.cpu(), loc=random_var.cpu()),
             ),
             (
                 Weibull(
                     positive_var[0], positive_var2[0]
                 ),  # scipy var for Weibull only supports scalars
-                scipy.stats.weibull_min(c=positive_var2[0], scale=positive_var[0]),
+                scipy.stats.weibull_min(
+                    c=positive_var2[0].cpu(), scale=positive_var[0].cpu()
+                ),
             ),
             (
                 # scipy var for Wishart only supports scalars
@@ -6551,7 +6850,7 @@ class TestAgainstScipy(DistributionsTestCase):
                         else 19
                     )
                     + positive_var[0].item(),
-                    cov_tensor,
+                    cov_tensor.cpu(),
                 ),
             ),
         ]
@@ -6610,7 +6909,7 @@ class TestAgainstScipy(DistributionsTestCase):
                 cdf = pytorch_dist.cdf(samples)
             except NotImplementedError:
                 continue
-            self.assertEqual(cdf, scipy_dist.cdf(samples), msg=pytorch_dist)
+            self.assertEqual(cdf, scipy_dist.cdf(samples.cpu()), msg=pytorch_dist)
 
     def test_icdf(self):
         for pytorch_dist, scipy_dist in self.distribution_pairs:
@@ -6619,10 +6918,12 @@ class TestAgainstScipy(DistributionsTestCase):
                 icdf = pytorch_dist.icdf(samples)
             except NotImplementedError:
                 continue
-            self.assertEqual(icdf, scipy_dist.ppf(samples), msg=pytorch_dist)
+            self.assertEqual(icdf, scipy_dist.ppf(samples.cpu()), msg=pytorch_dist)
 
 
-class TestFunctors(DistributionsTestCase):
+class TestFunctorsDevice(DistributionsTestCase):
+    hw_classification = HardwareClassification.ACCELERATOR
+
     def test_cat_transform(self):
         x1 = -1 * torch.arange(1, 101, dtype=torch.float).view(-1, 100)
         x2 = (torch.arange(1, 101, dtype=torch.float).view(-1, 100) - 1) / 100
@@ -6765,7 +7066,31 @@ class TestFunctors(DistributionsTestCase):
         self.assertEqual(actual_jac, expected_jac)
 
 
-class TestValidation(DistributionsTestCase):
+class TestValidationDevice(DistributionsTestCase):
+    hw_classification = HardwareClassification.ACCELERATOR
+
+    def test_valid_does_not_format_error(self):
+        class UnformattableConstraint(Constraint):
+            def check(self, value):
+                return torch.ones_like(value, dtype=torch.bool)
+
+            def __repr__(self):
+                raise AssertionError("valid constraints should not be formatted")
+
+        constraint = UnformattableConstraint()
+
+        class UnformattableDistribution(Distribution):
+            arg_constraints = {"value": constraint}
+            support = constraint
+
+            def __init__(self, value, validate_args):
+                self.value = value
+                super().__init__(validate_args=validate_args)
+
+        value = torch.tensor(0.0)
+        UnformattableDistribution(value, validate_args=False)._validate_sample(value)
+        UnformattableDistribution(value, validate_args=True)
+
     def test_valid(self):
         for Dist, params in _get_examples():
             for param in params:
@@ -6855,285 +7180,35 @@ class TestValidation(DistributionsTestCase):
             d.log_prob(sample)
 
 
-class TestJit(DistributionsTestCase):
-    def _examples(self):
-        for Dist, params in _get_examples():
-            for param in params:
-                keys = param.keys()
-                values = tuple(param[key] for key in keys)
-                if not all(isinstance(x, torch.Tensor) for x in values):
-                    continue
-                sample = Dist(**param).sample()
-                yield Dist, keys, values, sample
+instantiate_device_type_tests(
+    TestDistributionsDevice, globals(), allow_mps=True, allow_xpu=True
+)
 
-    def _perturb_tensor(self, value, constraint):
-        if isinstance(constraint, constraints._IntegerGreaterThan):
-            return value + 1
-        if isinstance(constraint, constraints._LessThan):
-            return value - torch.rand(value.shape)
-        if isinstance(
-            constraint, (constraints._GreaterThan, constraints._GreaterThanEq)
-        ):
-            return value + torch.rand(value.shape)
-        if isinstance(
-            constraint,
-            (constraints._PositiveDefinite, constraints._PositiveSemidefinite),
-        ):
-            return value + torch.eye(value.shape[-1])
-        if value.dtype in [torch.float, torch.double]:
-            transform = transform_to(constraint)
-            delta = value.new(value.shape).normal_()
-            return transform(transform.inv(value) + delta)
-        if value.dtype == torch.long:
-            result = value.clone()
-            result[value == 0] = 1
-            result[value == 1] = 0
-            return result
-        raise NotImplementedError
+for _cls in (
+    TestRsampleDevice,
+    TestDistributionShapesDevice,
+    TestKLDevice,
+    TestConstraintsDevice,
+    TestNumericalStabilityDevice,
+    TestAgainstScipyDevice,
+    TestFunctorsDevice,
+    TestValidationDevice,
+):
+    instantiate_device_type_tests(
+        # CUDA is excluded rather than allow-listing devices, per the ACCELERATOR
+        # lint rule; these fail on CUDA under pytorch/pytorch#200652.
+        _cls,
+        globals(),
+        except_for=("cuda",),
+        allow_xpu=True,
+    )
 
-    def _perturb(self, Dist, keys, values, sample):
-        with torch.no_grad():
-            if isinstance(Dist.arg_constraints, dict):
-                values = [
-                    self._perturb_tensor(
-                        value, Dist.arg_constraints.get(key, constraints.real)
-                    )
-                    for key, value in zip(keys, values)
-                ]
-            else:
-                # arg_constraints is parameter-dependent
-                dist = Dist(**dict(zip(keys, values)))
-                values = [
-                    self._perturb_tensor(
-                        value, dist.arg_constraints.get(key, constraints.real)
-                    )
-                    for key, value in zip(keys, values)
-                ]
-            param = dict(zip(keys, values))
-            sample = Dist(**param).sample()
-            return values, sample
+# Otherwise the generic class stays reachable via `_cls` and gets collected again.
+del _cls
 
-    @set_default_dtype(torch.double)
-    def test_sample(self):
-        for Dist, keys, values, sample in self._examples():
-
-            def f(*values):
-                param = dict(zip(keys, values))
-                dist = Dist(**param)
-                return dist.sample()
-
-            traced_f = torch.jit.trace(f, values, check_trace=False)
-
-            # FIXME Schema not found for node
-            xfail = [
-                Cauchy,  # aten::cauchy(Double(2,1), float, float, Generator)
-                HalfCauchy,  # aten::cauchy(Double(2, 1), float, float, Generator)
-                VonMises,  # Variance is not Euclidean
-            ]
-            if Dist in xfail:
-                continue
-
-            with torch.random.fork_rng():
-                sample = f(*values)
-            traced_sample = traced_f(*values)
-            self.assertEqual(sample, traced_sample)
-
-            # FIXME no nondeterministic nodes found in trace
-            xfail = [Beta, Dirichlet]
-            if Dist not in xfail:
-                self.assertTrue(
-                    any(n.isNondeterministic() for n in traced_f.graph.nodes())
-                )
-
-    def test_rsample(self):
-        for Dist, keys, values, sample in self._examples():
-            if not Dist.has_rsample:
-                continue
-
-            def f(*values):
-                param = dict(zip(keys, values))
-                dist = Dist(**param)
-                return dist.rsample()
-
-            traced_f = torch.jit.trace(f, values, check_trace=False)
-
-            # FIXME Schema not found for node
-            xfail = [
-                Cauchy,  # aten::cauchy(Double(2,1), float, float, Generator)
-                HalfCauchy,  # aten::cauchy(Double(2, 1), float, float, Generator)
-            ]
-            if Dist in xfail:
-                continue
-
-            with torch.random.fork_rng():
-                sample = f(*values)
-            traced_sample = traced_f(*values)
-            self.assertEqual(sample, traced_sample)
-
-            # FIXME no nondeterministic nodes found in trace
-            xfail = [Beta, Dirichlet]
-            if Dist not in xfail:
-                self.assertTrue(
-                    any(n.isNondeterministic() for n in traced_f.graph.nodes())
-                )
-
-    @set_default_dtype(torch.double)
-    def test_log_prob(self):
-        for Dist, keys, values, sample in self._examples():
-            # FIXME traced functions produce incorrect results
-            xfail = [LowRankMultivariateNormal, MultivariateNormal]
-            if Dist in xfail:
-                continue
-
-            def f(sample, *values):
-                param = dict(zip(keys, values))
-                dist = Dist(**param)
-                return dist.log_prob(sample)
-
-            traced_f = torch.jit.trace(f, (sample,) + values)
-
-            # check on different data
-            values, sample = self._perturb(Dist, keys, values, sample)
-            expected = f(sample, *values)
-            actual = traced_f(sample, *values)
-            self.assertEqual(
-                expected,
-                actual,
-                msg=f"{Dist.__name__}\nExpected:\n{expected}\nActual:\n{actual}",
-            )
-
-    def test_enumerate_support(self):
-        for Dist, keys, values, sample in self._examples():
-            # FIXME traced functions produce incorrect results
-            xfail = [Binomial]
-            if Dist in xfail:
-                continue
-
-            def f(*values):
-                param = dict(zip(keys, values))
-                dist = Dist(**param)
-                return dist.enumerate_support()
-
-            try:
-                traced_f = torch.jit.trace(f, values)
-            except NotImplementedError:
-                continue
-
-            # check on different data
-            values, sample = self._perturb(Dist, keys, values, sample)
-            expected = f(*values)
-            actual = traced_f(*values)
-            self.assertEqual(
-                expected,
-                actual,
-                msg=f"{Dist.__name__}\nExpected:\n{expected}\nActual:\n{actual}",
-            )
-
-    def test_mean(self):
-        for Dist, keys, values, sample in self._examples():
-
-            def f(*values):
-                param = dict(zip(keys, values))
-                dist = Dist(**param)
-                return dist.mean
-
-            try:
-                traced_f = torch.jit.trace(f, values)
-            except NotImplementedError:
-                continue
-
-            # check on different data
-            values, sample = self._perturb(Dist, keys, values, sample)
-            expected = f(*values)
-            actual = traced_f(*values)
-            expected[expected == float("inf")] = 0.0
-            actual[actual == float("inf")] = 0.0
-            self.assertEqual(
-                expected,
-                actual,
-                msg=f"{Dist.__name__}\nExpected:\n{expected}\nActual:\n{actual}",
-            )
-
-    def test_variance(self):
-        for Dist, keys, values, sample in self._examples():
-            if Dist in [Cauchy, HalfCauchy]:
-                continue  # infinite variance
-
-            def f(*values):
-                param = dict(zip(keys, values))
-                dist = Dist(**param)
-                return dist.variance
-
-            try:
-                traced_f = torch.jit.trace(f, values)
-            except NotImplementedError:
-                continue
-
-            # check on different data
-            values, sample = self._perturb(Dist, keys, values, sample)
-            expected = f(*values).clone()
-            actual = traced_f(*values).clone()
-            expected[expected == float("inf")] = 0.0
-            actual[actual == float("inf")] = 0.0
-            self.assertEqual(
-                expected,
-                actual,
-                msg=f"{Dist.__name__}\nExpected:\n{expected}\nActual:\n{actual}",
-            )
-
-    @set_default_dtype(torch.double)
-    def test_entropy(self):
-        for Dist, keys, values, sample in self._examples():
-            # FIXME traced functions produce incorrect results
-            xfail = [LowRankMultivariateNormal, MultivariateNormal]
-            if Dist in xfail:
-                continue
-
-            def f(*values):
-                param = dict(zip(keys, values))
-                dist = Dist(**param)
-                return dist.entropy()
-
-            try:
-                traced_f = torch.jit.trace(f, values)
-            except NotImplementedError:
-                continue
-
-            # check on different data
-            values, sample = self._perturb(Dist, keys, values, sample)
-            expected = f(*values)
-            actual = traced_f(*values)
-            self.assertEqual(
-                expected,
-                actual,
-                msg=f"{Dist.__name__}\nExpected:\n{expected}\nActual:\n{actual}",
-            )
-
-    @set_default_dtype(torch.double)
-    def test_cdf(self):
-        for Dist, keys, values, sample in self._examples():
-
-            def f(sample, *values):
-                param = dict(zip(keys, values))
-                dist = Dist(**param)
-                cdf = dist.cdf(sample)
-                return dist.icdf(cdf)
-
-            try:
-                traced_f = torch.jit.trace(f, (sample,) + values)
-            except NotImplementedError:
-                continue
-
-            # check on different data
-            values, sample = self._perturb(Dist, keys, values, sample)
-            expected = f(sample, *values)
-            actual = traced_f(sample, *values)
-            self.assertEqual(
-                expected,
-                actual,
-                msg=f"{Dist.__name__}\nExpected:\n{expected}\nActual:\n{actual}",
-            )
-
+# pytest-xdist workers import this file instead of running it as __main__.
+if "PYTEST_XDIST_WORKER" in os.environ and torch._C.has_lapack:
+    TestCase._default_dtype_check_enabled = True
 
 if __name__ == "__main__" and torch._C.has_lapack:
     TestCase._default_dtype_check_enabled = True

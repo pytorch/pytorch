@@ -2,11 +2,9 @@
 #include <torch/csrc/Exceptions.h>
 #include <torch/csrc/Generator.h>
 #include <torch/csrc/THP.h>
-#include <torch/csrc/autograd/generated/VariableType.h>
-#include <torch/csrc/autograd/generated/variable_factories.h>
 #include <torch/csrc/autograd/python_variable.h>
+#include <torch/csrc/utils/pyobject_preservation.h>
 #include <torch/csrc/utils/python_arg_parser.h>
-#include <torch/csrc/utils/tensor_types.h>
 
 #include <ATen/ATen.h>
 #include <ATen/CPUGeneratorImpl.h>
@@ -17,25 +15,31 @@
 
 using namespace at;
 using namespace torch;
+using torch::utils::PyObjectPreservation;
 
 PyObject* THPGeneratorClass = nullptr;
+static bool generatorMetaclassSet = false;
 
 PyObject* THPGenerator_initDefaultGenerator(const at::Generator& cdata) {
-  auto type = reinterpret_cast<PyTypeObject*>(THPGeneratorClass);
-  auto self = THPObjectPtr{type->tp_alloc(type, 0)};
-  if (!self)
-    throw python_error();
-  auto self_ = reinterpret_cast<THPGenerator*>(self.get());
-  self_->cdata = cdata;
-  return self.release();
+  auto obj = THPGenerator_Wrap(cdata);
+  TORCH_CHECK_PYTHON(obj);
+  return obj;
 }
 
 static void THPGenerator_dealloc(PyObject* _self) {
   auto self = reinterpret_cast<THPGenerator*>(_self);
   if (self->cdata.defined()) {
-    self->cdata.set_pyobj(nullptr);
-    self->cdata.~Generator();
+    auto pyobj_slot = self->cdata.unsafeGetGeneratorImpl()->pyobj_slot();
+    // The slot only points elsewhere if this wrapper lost a race in
+    // THPGenerator_NewWithVar. Clear it before weakref callbacks run, so that
+    // weak_intrusive_ptr::lock() cannot resurrect this object.
+    if (pyobj_slot->load_pyobj() == _self) {
+      TORCH_INTERNAL_ASSERT(self->cdata.getIntrusivePtr().use_count() == 1);
+      pyobj_slot->clear();
+    }
   }
+  PyObject_ClearWeakRefs(_self);
+  self->cdata.~Generator();
   Py_TYPE(_self)->tp_free(_self);
 }
 
@@ -44,35 +48,40 @@ static PyObject* THPGenerator_pynew(
     PyObject* args,
     PyObject* kwargs) {
   HANDLE_TH_ERRORS
+  TORCH_CHECK(
+      generatorMetaclassSet,
+      "torch.Generator() cannot be called before the opaque metaclass is set. "
+      "This is a bug — torch._prims.rng_prims must be imported first.");
   static torch::PythonArgParser parser({"Generator(Device device=None)"});
   torch::ParsedArgs<1> parsed_args;
   auto r = parser.parse(args, kwargs, parsed_args);
   auto device = r.deviceWithDefault(0, at::Device(at::kCPU));
 
-  THPGeneratorPtr self(
-      reinterpret_cast<THPGenerator*>(type->tp_alloc(type, 0)));
-
+  Generator gen;
   c10::DeviceType device_type = device.type();
   if (device_type == at::kCPU) {
-    self->cdata = make_generator<CPUGeneratorImpl>();
+    gen = make_generator<CPUGeneratorImpl>();
   } else {
-    self->cdata = globalContext()
-                      .getAcceleratorHooksInterface(device_type)
-                      .getNewGenerator(device.index());
+    gen = globalContext()
+              .getAcceleratorHooksInterface(device_type)
+              .getNewGenerator(device.index());
   }
 
-  return reinterpret_cast<PyObject*>(self.release());
+  return THPGenerator_NewWithVar(type, std::move(gen));
   END_HANDLE_TH_ERRORS
 }
 
-static PyObject* THPGenerator_getState(PyObject* _self, PyObject* noargs) {
+static PyObject* THPGenerator_getState(PyObject* _self, PyObject* /*noargs*/) {
   using namespace torch::autograd;
   HANDLE_TH_ERRORS
   auto& gen = (reinterpret_cast<THPGenerator*>(_self))->cdata;
 
-  // See Note [Acquire lock when using random generators]
-  std::scoped_lock<std::mutex> lock(gen.mutex());
-  auto state_tensor = gen.get_state();
+  at::Tensor state_tensor;
+  {
+    // See Note [Acquire lock when using random generators]
+    std::scoped_lock<std::mutex> lock(gen.mutex());
+    state_tensor = gen.get_state();
+  }
 
   return THPVariable_Wrap(state_tensor);
   END_HANDLE_TH_ERRORS
@@ -97,8 +106,7 @@ static PyObject* THPGenerator_setState(PyObject* _self, PyObject* _new_state) {
   std::scoped_lock<std::mutex> lock(gen.mutex());
   gen.set_state(new_state_tensor);
 
-  Py_INCREF(self);
-  return reinterpret_cast<PyObject*>(self);
+  return Py_NewRef(self);
   END_HANDLE_TH_ERRORS
 }
 
@@ -124,14 +132,17 @@ static uint64_t unpack_uint64(PyObject* pyobj) {
 
 static PyObject* THPGenerator_graphSafeGetState(
     PyObject* _self,
-    PyObject* noargs) {
+    PyObject* /*noargs*/) {
   HANDLE_TH_ERRORS
   auto& gen = (reinterpret_cast<THPGenerator*>(_self))->cdata;
 
-  // See Note [Acquire lock when using random generators]
-  std::scoped_lock<std::mutex> lock(gen.mutex());
-
-  return THPGenerator_Wrap(gen.graphsafe_get_state());
+  Generator state;
+  {
+    // See Note [Acquire lock when using random generators]
+    std::scoped_lock<std::mutex> lock(gen.mutex());
+    state = gen.graphsafe_get_state();
+  }
+  return THPGenerator_Wrap(state);
   END_HANDLE_TH_ERRORS
 }
 
@@ -141,31 +152,36 @@ static PyObject* THPGenerator_graphSafeSetState(
   HANDLE_TH_ERRORS
   auto self = reinterpret_cast<THPGenerator*>(_self);
   auto& gen = self->cdata;
+  auto state = THPGenerator_Unwrap(_state);
 
   // See Note [Acquire lock when using random generators]
   std::scoped_lock<std::mutex> lock(gen.mutex());
-  gen.graphsafe_set_state(THPGenerator_Unwrap(_state));
+  gen.graphsafe_set_state(state);
 
-  Py_INCREF(self);
-  return reinterpret_cast<PyObject*>(self);
+  return Py_NewRef(self);
   END_HANDLE_TH_ERRORS
 }
 
-static PyObject* THPGenerator_cloneState(PyObject* _self, PyObject* noargs) {
+static PyObject* THPGenerator_cloneState(
+    PyObject* _self,
+    PyObject* /*noargs*/) {
   HANDLE_TH_ERRORS
   auto& gen = (reinterpret_cast<THPGenerator*>(_self))->cdata;
 
-  // See Note [Acquire lock when using random generators]
-  std::scoped_lock<std::mutex> lock(gen.mutex());
-
-  return THPGenerator_Wrap(gen.clone());
+  Generator clone;
+  {
+    // See Note [Acquire lock when using random generators]
+    std::scoped_lock<std::mutex> lock(gen.mutex());
+    clone = gen.clone();
+  }
+  return THPGenerator_Wrap(clone);
   END_HANDLE_TH_ERRORS
 }
 
 static PyObject* THPGenerator_manualSeed(PyObject* _self, PyObject* seed) {
   HANDLE_TH_ERRORS
   auto self = reinterpret_cast<THPGenerator*>(_self);
-  auto generator = self->cdata;
+  auto& generator = self->cdata;
   TORCH_CHECK(
       THPUtils_checkLong(seed),
       "manual_seed expected a long, "
@@ -175,15 +191,14 @@ static PyObject* THPGenerator_manualSeed(PyObject* _self, PyObject* seed) {
   // See Note [Acquire lock when using random generators]
   std::scoped_lock<std::mutex> lock(generator.mutex());
   generator.set_current_seed(unsigned_seed);
-  Py_INCREF(self);
-  return reinterpret_cast<PyObject*>(self);
+  return Py_NewRef(self);
   END_HANDLE_TH_ERRORS
 }
 
 static PyObject* THPGenerator_setOffset(PyObject* _self, PyObject* offset) {
   HANDLE_TH_ERRORS
   auto self = reinterpret_cast<THPGenerator*>(_self);
-  auto generator = self->cdata;
+  auto& generator = self->cdata;
   TORCH_CHECK(
       THPUtils_checkLong(offset),
       "manual_offset expected a long, "
@@ -193,12 +208,11 @@ static PyObject* THPGenerator_setOffset(PyObject* _self, PyObject* offset) {
   // See Note [Acquire lock when using random generators]
   std::scoped_lock<std::mutex> lock(generator.mutex());
   generator.set_offset(unsigned_offset);
-  Py_INCREF(self);
-  return reinterpret_cast<PyObject*>(self);
+  return Py_NewRef(self);
   END_HANDLE_TH_ERRORS
 }
 
-static PyObject* THPGenerator_seed(PyObject* _self, PyObject* noargs) {
+static PyObject* THPGenerator_seed(PyObject* _self, PyObject* /*noargs*/) {
   HANDLE_TH_ERRORS
   // See Note [Acquire lock when using random generators]
   auto self = reinterpret_cast<THPGenerator*>(_self);
@@ -208,17 +222,49 @@ static PyObject* THPGenerator_seed(PyObject* _self, PyObject* noargs) {
   END_HANDLE_TH_ERRORS
 }
 
-static PyObject* THPGenerator_initialSeed(PyObject* _self, PyObject* noargs) {
+static PyObject* THPGenerator_initialSeed(
+    PyObject* _self,
+    PyObject* /*noargs*/) {
   HANDLE_TH_ERRORS
   auto self = reinterpret_cast<THPGenerator*>(_self);
   return THPUtils_packUInt64(self->cdata.current_seed());
   END_HANDLE_TH_ERRORS
 }
 
-static PyObject* THPGenerator_getOffset(PyObject* _self, PyObject* noargs) {
+static PyObject* THPGenerator_getOffset(PyObject* _self, PyObject* /*noargs*/) {
   HANDLE_TH_ERRORS
   auto self = reinterpret_cast<THPGenerator*>(_self);
   return THPUtils_packUInt64(self->cdata.get_offset());
+  END_HANDLE_TH_ERRORS
+}
+
+static PyObject* THPGenerator_philoxState(
+    PyObject* _self,
+    PyObject* increment) {
+  HANDLE_TH_ERRORS
+  auto& gen = (reinterpret_cast<THPGenerator*>(_self))->cdata;
+  TORCH_CHECK(
+      THPUtils_checkLong(increment),
+      "philox_state expected an int, but got ",
+      THPUtils_typename(increment));
+  // Deliberately not unpack_uint64: a negative increment is never
+  // meaningful, so let the OverflowError propagate.
+  const uint64_t inc = THPUtils_unpackUInt64(increment);
+
+  std::tuple<at::Tensor, at::Tensor, at::Tensor> state;
+  {
+    // See Note [Acquire lock when using random generators]
+    std::scoped_lock<std::mutex> lock(gen.mutex());
+    state = gen.philox_state(inc);
+  }
+  auto& [seed_t, offset_t, intragraph_t] = state;
+
+  auto ret = THPObjectPtr{PyTuple_New(3)};
+  TORCH_CHECK_PYTHON(ret);
+  PyTuple_SET_ITEM(ret.get(), 0, THPVariable_Wrap(std::move(seed_t)));
+  PyTuple_SET_ITEM(ret.get(), 1, THPVariable_Wrap(std::move(offset_t)));
+  PyTuple_SET_ITEM(ret.get(), 2, THPVariable_Wrap(std::move(intragraph_t)));
+  return ret.release();
   END_HANDLE_TH_ERRORS
 }
 
@@ -228,29 +274,26 @@ static PyObject* THPGenerator_get_device(THPGenerator* self, void* unused) {
   END_HANDLE_TH_ERRORS
 }
 
-static PyObject* THPGenerator_reduce(PyObject* _self, PyObject* noargs) {
+static PyObject* THPGenerator_reduce(PyObject* _self, PyObject* /*noargs*/) {
   HANDLE_TH_ERRORS
   auto self = reinterpret_cast<THPGenerator*>(_self);
   auto& gen = self->cdata;
 
   auto ret = THPObjectPtr{PyTuple_New(3)};
-  if (!ret)
-    throw python_error();
+  TORCH_CHECK_PYTHON(ret);
 
   py::object torch_module = py::module::import("torch");
   py::object torch_generator = torch_module.attr("Generator");
   PyTuple_SET_ITEM(ret.get(), 0, torch_generator.release().ptr());
 
   auto args = THPObjectPtr{PyTuple_New(1)};
-  if (!args)
-    throw python_error();
+  TORCH_CHECK_PYTHON(args);
 
   PyTuple_SET_ITEM(args.get(), 0, THPGenerator_get_device(self, nullptr));
   PyTuple_SET_ITEM(ret.get(), 1, args.release());
 
   auto state = THPObjectPtr{PyTuple_New(3)};
-  if (!state)
-    throw python_error();
+  TORCH_CHECK_PYTHON(state);
 
   c10::DeviceType device_type = gen.device().type();
   PyTuple_SET_ITEM(state.get(), 0, THPGenerator_initialSeed(_self, nullptr));
@@ -258,7 +301,7 @@ static PyObject* THPGenerator_reduce(PyObject* _self, PyObject* noargs) {
       state.get(),
       1,
       device_type != at::kCPU ? THPGenerator_getOffset(_self, nullptr)
-                              : Py_None);
+                              : Py_NewRef(Py_None));
   PyTuple_SET_ITEM(state.get(), 2, THPGenerator_getState(_self, nullptr));
   PyTuple_SET_ITEM(ret.get(), 2, state.release());
 
@@ -270,7 +313,7 @@ static PyObject* THPGenerator_pickleSetState(PyObject* _self, PyObject* state) {
   HANDLE_TH_ERRORS
   THPGenerator_manualSeed(_self, PyTuple_GET_ITEM(state, 0));
   auto& offset = PyTuple_GET_ITEM(state, 1);
-  if (offset != Py_None) {
+  if (!Py_IsNone(offset)) {
     THPGenerator_setOffset(_self, offset);
   }
   THPGenerator_setState(_self, PyTuple_GET_ITEM(state, 2));
@@ -304,6 +347,7 @@ static PyMethodDef THPGenerator_methods[] = {
     {"seed", THPGenerator_seed, METH_NOARGS, nullptr},
     {"initial_seed", THPGenerator_initialSeed, METH_NOARGS, nullptr},
     {"get_offset", THPGenerator_getOffset, METH_NOARGS, nullptr},
+    {"philox_state", THPGenerator_philoxState, METH_O, nullptr},
     {nullptr}};
 
 // NOLINTNEXTLINE(cppcoreguidelines-avoid-c-arrays,modernize-avoid-c-arrays,cppcoreguidelines-avoid-non-const-global-variables)
@@ -337,7 +381,7 @@ static PyTypeObject THPGeneratorType = {
     nullptr, /* tp_traverse */
     nullptr, /* tp_clear */
     nullptr, /* tp_richcompare */
-    0, /* tp_weaklistoffset */
+    offsetof(THPGenerator, weakreflist), /* tp_weaklistoffset */
     nullptr, /* tp_iter */
     nullptr, /* tp_iternext */
     THPGenerator_methods, /* tp_methods */
@@ -353,34 +397,49 @@ static PyTypeObject THPGeneratorType = {
     THPGenerator_pynew, /* tp_new */
 };
 
+static PyObject* THPGenerator_pySetMetaclass(
+    PyObject* /* unused */,
+    PyObject* metaclass) {
+  if (generatorMetaclassSet) {
+    Py_RETURN_NONE;
+  }
+  if (!PyType_Check(metaclass)) {
+    PyErr_SetString(PyExc_TypeError, "metaclass must be a type");
+    return nullptr;
+  }
+  Py_INCREF(metaclass);
+  Py_SET_TYPE(&THPGeneratorType, (PyTypeObject*)metaclass);
+  generatorMetaclassSet = true;
+  // Swapping the metaclass changes __module__ (Python resolves it via the
+  // metaclass). Reset it so pickle can find the class at torch._C.Generator.
+  auto module_name = THPObjectPtr(PyUnicode_FromString("torch._C"));
+  if (!module_name)
+    return nullptr;
+  if (PyDict_SetItemString(
+          THPGeneratorType.tp_dict, "__module__", module_name) < 0)
+    return nullptr;
+  Py_RETURN_NONE;
+}
+
+// NOLINTNEXTLINE(cppcoreguidelines-avoid-c-arrays,modernize-avoid-c-arrays)
+static PyMethodDef THPGenerator_moduleMethods[] = {
+    {"_set_generator_metaclass", THPGenerator_pySetMetaclass, METH_O, nullptr},
+    {nullptr, nullptr, 0, nullptr}};
+
 bool THPGenerator_init(PyObject* module) {
   THPGeneratorClass = reinterpret_cast<PyObject*>(&THPGeneratorType);
-  if (PyType_Ready(&THPGeneratorType) < 0)
+  if (PyModule_AddType(module, &THPGeneratorType) < 0)
     return false;
-  Py_INCREF(&THPGeneratorType);
-  PyModule_AddObject(
-      module, "Generator", reinterpret_cast<PyObject*>(&THPGeneratorType));
+  // Register _set_generator_metaclass on torch._C so Python code can
+  // late-bind CustomClassBaseMeta as Generator's metaclass (see rng_prims.py).
+  if (PyModule_AddFunctions(module, THPGenerator_moduleMethods) < 0)
+    return false;
   return true;
-}
-
-static void set_pyobj(const Generator& self, PyObject* pyobj) {
-  TORCH_CHECK(self.defined(), "cannot call set_pyobj() on undefined generator");
-  self.set_pyobj(pyobj);
-}
-
-static PyObject* pyobj(const Generator& self) {
-  TORCH_CHECK(self.defined(), "cannot call pyobj() on undefined generator");
-  return self.pyobj();
 }
 
 PyObject* THPGenerator_Wrap(const Generator& gen) {
   if (!gen.defined()) {
     Py_RETURN_NONE;
-  }
-
-  if (auto obj = pyobj(gen)) {
-    Py_INCREF(obj);
-    return obj;
   }
 
   return THPGenerator_NewWithVar(
@@ -397,14 +456,31 @@ at::Generator THPGenerator_Unwrap(PyObject* state) {
   return reinterpret_cast<THPGenerator*>(state)->cdata;
 }
 
-// Creates a new Python object for a Generator. The Generator must not already
-// have a PyObject* associated with it.
 PyObject* THPGenerator_NewWithVar(PyTypeObject* type, Generator gen) {
-  PyObject* obj = type->tp_alloc(type, 0);
-  if (obj) {
-    auto g = reinterpret_cast<THPGenerator*>(obj);
-    new (&g->cdata) Generator(std::move(gen));
-    set_pyobj(g->cdata, obj);
+  TORCH_CHECK(
+      gen.defined(),
+      "cannot create a Python wrapper for an undefined generator");
+  try {
+    // Copy rather than move gen into the wrapper: if another thread publishes a
+    // wrapper first, gen must keep the winner alive while ours is discarded.
+    THPObjectPtr obj(
+        PyObjectPreservation::get_or_init(*gen.unsafeGetGeneratorImpl(), [&]() {
+          PyObject* wrapper = type->tp_alloc(type, 0);
+          TORCH_CHECK_PYTHON(wrapper);
+          new (&reinterpret_cast<THPGenerator*>(wrapper)->cdata) Generator(gen);
+          return wrapper;
+        }));
+    TORCH_CHECK_TYPE(
+        PyObject_TypeCheck(obj.get(), type),
+        "Creating a new ",
+        type->tp_name,
+        " but the Generator is already associated to a Python object of type ",
+        Py_TYPE(obj.get())->tp_name,
+        " which is not a subclass of the requested type");
+    return obj.release();
+  } catch (const python_error&) {
+    // tp_alloc failed. Its Python error is still set; report it by returning
+    // nullptr, as this function did before using get_or_init.
+    return nullptr;
   }
-  return obj;
 }

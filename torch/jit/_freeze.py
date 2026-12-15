@@ -6,14 +6,13 @@ functionalities in `torch.jit`.
 """
 
 import warnings
-from typing import Optional
 
 import torch
 from torch.jit._script import RecursiveScriptModule, ScriptModule
 
 
 def freeze(
-    mod, preserved_attrs: Optional[list[str]] = None, optimize_numerics: bool = True
+    mod, preserved_attrs: list[str] | None = None, optimize_numerics: bool = True
 ):
     r"""Freeze ScriptModule, inline submodules, and attributes as constants.
 
@@ -42,53 +41,6 @@ def freeze(
     Returns:
         Frozen :class:`ScriptModule`.
 
-    Example (Freezing a simple module with a Parameter):
-
-    .. testcode::
-        import torch
-        class MyModule(torch.nn.Module):
-            def __init__(self, N, M):
-                super().__init__()
-                self.weight = torch.nn.Parameter(torch.rand(N, M))
-                self.linear = torch.nn.Linear(N, M)
-
-            def forward(self, input):
-                output = self.weight.mm(input)
-                output = self.linear(output)
-                return output
-
-        scripted_module = torch.jit.script(MyModule(2, 3).eval())
-        frozen_module = torch.jit.freeze(scripted_module)
-        # parameters have been removed and inlined into the Graph as constants
-        assert len(list(frozen_module.named_parameters())) == 0
-        # See the compiled graph as Python code
-        print(frozen_module.code)
-
-    Example (Freezing a module with preserved attributes)
-
-    .. testcode::
-        import torch
-        class MyModule2(torch.nn.Module):
-            def __init__(self) -> None:
-                super().__init__()
-                self.modified_tensor = torch.tensor(10.)
-                self.version = 1
-
-            def forward(self, input):
-                self.modified_tensor += 1
-                return input + self.modified_tensor
-
-        scripted_module = torch.jit.script(MyModule2().eval())
-        frozen_module = torch.jit.freeze(scripted_module, preserved_attrs=["version"])
-        # we've manually preserved `version`, so it still exists on the frozen module and can be modified
-        assert frozen_module.version == 1
-        frozen_module.version = 2
-        # `modified_tensor` is detected as being mutated in the forward, so freezing preserves
-        # it to retain model semantics
-        assert frozen_module(torch.tensor(1)) == torch.tensor(12)
-        # now that we've run it once, the next result will be incremented by one
-        assert frozen_module(torch.tensor(1)) == torch.tensor(13)
-
     Note:
         Freezing submodule attributes is also supported:
         frozen_module = torch.jit.freeze(scripted_module, preserved_attrs=["submodule.version"])
@@ -101,12 +53,13 @@ def freeze(
     Note:
         Because freezing makes weights constants and removes module hierarchy, `to` and other
         nn.Module methods to manipulate device or dtype no longer work. As a workaround,
-        You can remap devices by specifying `map_location` in `torch.jit.load`, however
+        you can remap devices by specifying `map_location` in `torch.jit.load`, however
         device-specific logic may have been baked into the model.
     """
     warnings.warn(
         "`torch.jit.freeze` is deprecated. Please use `torch.compile` instead.",
-        DeprecationWarning,
+        FutureWarning,
+        stacklevel=2,
     )
     if not isinstance(mod, ScriptModule):
         raise RuntimeError(
@@ -132,7 +85,7 @@ def freeze(
 
 
 def run_frozen_optimizations(
-    mod, optimize_numerics: bool = True, preserved_methods: Optional[list[str]] = None
+    mod, optimize_numerics: bool = True, preserved_methods: list[str] | None = None
 ) -> None:
     r"""
     Run a series of optimizations looking for patterns that occur in frozen graphs.
@@ -191,7 +144,7 @@ def run_frozen_optimizations(
 
 
 def optimize_for_inference(
-    mod: ScriptModule, other_methods: Optional[list[str]] = None
+    mod: ScriptModule, other_methods: list[str] | None = None
 ) -> ScriptModule:
     """
     Perform a set of optimization passes to optimize a model for the purposes of inference.
@@ -230,7 +183,8 @@ def optimize_for_inference(
     """
     warnings.warn(
         "`torch.jit.optimize_for_inference` is deprecated. Please use `torch.compile` instead.",
-        DeprecationWarning,
+        FutureWarning,
+        stacklevel=2,
     )
     if not isinstance(mod, ScriptModule):
         raise RuntimeError(

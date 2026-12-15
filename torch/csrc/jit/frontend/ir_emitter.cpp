@@ -2,6 +2,7 @@
 #include <torch/csrc/jit/frontend/tree_views.h>
 
 #include <c10/util/Exception.h>
+#include <c10/util/bit_cast.h>
 #include <c10/util/env.h>
 #include <c10/util/irange.h>
 #include <torch/csrc/jit/api/function_impl.h>
@@ -416,7 +417,7 @@ struct Environment {
                    "of another type (torch.jit.annotate(List[T, []]) where T "
                    "is the type of elements in the list for Python 2)";
         }
-        error << '\n' << why_not.str();
+        error << '\n' << std::move(why_not).str();
         throw ErrorReport(error);
       }
     }
@@ -601,12 +602,41 @@ struct Environment {
   ValueTable value_table;
 };
 
-template <class T, class Hash>
+// Constant identity is bitwise for floats: -0.0 == 0.0 under IEEE eq, but
+// memoizing them to one constant changes numerics (reciprocal/copysign);
+// nan keys would never match. Key float/complex memo maps by bit pattern.
+struct BitwiseDoubleHash {
+  size_t operator()(double val) const {
+    return std::hash<int64_t>{}(c10::bit_cast<int64_t>(val));
+  }
+};
+
+struct BitwiseDoubleEq {
+  bool operator()(double lhs, double rhs) const {
+    return c10::bit_cast<int64_t>(lhs) == c10::bit_cast<int64_t>(rhs);
+  }
+};
+
+struct BitwiseComplexHash {
+  size_t operator()(c10::complex<double> val) const {
+    return c10::get_hash(
+        c10::bit_cast<int64_t>(val.real()), c10::bit_cast<int64_t>(val.imag()));
+  }
+};
+
+struct BitwiseComplexEq {
+  bool operator()(c10::complex<double> lhs, c10::complex<double> rhs) const {
+    return BitwiseDoubleEq()(lhs.real(), rhs.real()) &&
+        BitwiseDoubleEq()(lhs.imag(), rhs.imag());
+  }
+};
+
+template <class T, class Hash, class KeyEqual>
 static Value* materializeConstant(
     T val,
     Graph& graph,
     const SourceRange& r,
-    std::unordered_map<T, Value*, Hash>& map) {
+    std::unordered_map<T, Value*, Hash, KeyEqual>& map) {
   auto existing_constant = map.find(val);
   if (existing_constant != map.end()) {
     return existing_constant->second;
@@ -669,7 +699,7 @@ struct to_ir {
 
     // At this point, we might have received a graph that is compiled with
     // old operator schemas that might not exist in the system anymore.
-    // Therefore, we replace such ops with its' valid upgrader.
+    // Therefore, we replace such ops with its valid upgrader.
     ReplaceOldOperatorsWithUpgraders(graph);
 
     // NB ORDERING: SSA conversion has to occur before
@@ -696,11 +726,13 @@ struct to_ir {
   std::shared_ptr<Graph> graph;
   ResolverPtr resolver;
   std::unordered_map<int64_t, Value*, std::hash<int64_t>> integral_constants;
-  std::unordered_map<double, Value*, std::hash<double>> fp_constants;
+  std::unordered_map<double, Value*, BitwiseDoubleHash, BitwiseDoubleEq>
+      fp_constants;
   std::unordered_map<
       c10::complex<double>,
       Value*,
-      c10::hash<c10::complex<double>>>
+      BitwiseComplexHash,
+      BitwiseComplexEq>
       complex_constants;
   std::unordered_set<Block*> exit_blocks;
   ScriptTypeParser typeParser_;
@@ -734,7 +766,7 @@ struct to_ir {
   // If the graph might not return, add an implicit None return at the end
   void handleMaybeNoReturn(const Def& def, Block* block) {
     auto decl_ret = def_stack_.back().declared_return_type_;
-    if (exit_blocks.count(block) == 0) {
+    if (!exit_blocks.contains(block)) {
       auto decl_ret = def_stack_.back().declared_return_type_;
       if (decl_ret && decl_ret != NoneType::get()) {
         throw(
@@ -970,7 +1002,7 @@ struct to_ir {
       const std::string& stmt_name) {
     if (loop_status_ == LoopStatus::NOT_IN_LOOP) {
       throw(
-          ErrorReport(loc) << "SyntaxError: '" << stmt_name << "'"
+          ErrorReport(loc) << "SyntaxError: '" << stmt_name << '\''
                            << " outside loop");
     } else if (loop_status_ == LoopStatus::IN_UNROLLED_LOOP) {
       throw(
@@ -1161,7 +1193,7 @@ struct to_ir {
       }
       // Found an exit statement in this block. The remaining statements aren't
       // reachable so we don't emit them.
-      if (exit_blocks.count(environment_stack->block()))
+      if (exit_blocks.contains(environment_stack->block()))
         return;
     }
   }
@@ -1235,7 +1267,7 @@ struct to_ir {
           static_if = !*v.staticIf();
         }
         return CondValue(result, v.refinements().Not(), static_if);
-      } break;
+      }
       case TK_IS:
       case TK_ISNOT: {
         // meta programming on AST for is/is not cases and emit branches base on
@@ -1271,7 +1303,7 @@ struct to_ir {
               cond_op.lhs(), lhs_val, cond_op.rhs(), rhs_val, expr.kind()));
           return CondValue(cond_value, refinements, std::nullopt);
         }
-      } break;
+      }
       default: {
         if (expr.kind() == TK_APPLY) {
           auto apply = Apply(expr);
@@ -1308,7 +1340,7 @@ struct to_ir {
           static_if = maybe_ivalue->toBool();
         }
         return CondValue(expr_out, RefinementSet({}), static_if);
-      } break;
+      }
     }
   }
 
@@ -1370,7 +1402,7 @@ struct to_ir {
       if (!is_dict_constructor && candidate_types.empty()) {
         throw(
             ErrorReport(src)
-            << "Expected an Union type annotation "
+            << "Expected a Union type annotation "
             << "with an inner " << match_repr << " type, but got "
             << (*refined_type_hint_ptr)->repr_str());
       } else if (candidate_types.size() == 1) {
@@ -1446,7 +1478,7 @@ struct to_ir {
       }
       throw(
           ErrorReport(src) << "Union type annotation `" << type_hint->repr_str()
-                           << "` can hold " << vector_repr.str()
+                           << "` can hold " << std::move(vector_repr).str()
                            << ", but none of "
                            << "those types match the types of the given list "
                            << "elements, which were unified to "
@@ -1499,7 +1531,7 @@ struct to_ir {
       }
       throw(
           ErrorReport(src) << "Union type annotation `" << type_hint->repr_str()
-                           << "` can hold " << vector_repr.str()
+                           << "` can hold " << std::move(vector_repr).str()
                            << ", but none of "
                            << "those dict types can hold the types of the given"
                            << " keys and values, which were unified to Dict["
@@ -1738,11 +1770,11 @@ struct to_ir {
               << "` did not match the "
               << "type of an actual value type `" << v->type()->repr_str()
               << "`\n"
-              << ss.str();
+              << std::move(ss).str();
         }
 
         if (!is_key_subtype || !is_value_subtype) {
-          throw(ErrorReport(dc) << err.str());
+          throw(ErrorReport(dc) << std::move(err).str());
         }
       }
 
@@ -1974,8 +2006,8 @@ struct to_ir {
     auto save_false = emitSingleIfBranch(
         false_block, falseBranch, cond_value.refinements().Not());
 
-    bool true_exits = exit_blocks.count(true_block);
-    bool false_exits = exit_blocks.count(false_block);
+    bool true_exits = exit_blocks.contains(true_block);
+    bool false_exits = exit_blocks.contains(false_block);
     if (true_exits && false_exits) {
       exit_blocks.insert(n->owningBlock());
     }
@@ -2034,7 +2066,7 @@ struct to_ir {
                  << "The source info is eliminated due to the source file is too large. "
                  << "To get it back, please set PYTORCH_JIT_ENABLE_LARGE_SOURCE_LOCATION=1 "
                  << "as env var";
-              return ss.str();
+              return std::move(ss).str();
             });
           }
         }
@@ -2059,7 +2091,7 @@ struct to_ir {
                  << "The source info is eliminated due to the source file is too large. "
                  << "To get it back, please set PYTORCH_JIT_ENABLE_LARGE_SOURCE_LOCATION=1 "
                  << "as env var";
-              return ss.str();
+              return std::move(ss).str();
             });
           }
         }
@@ -3104,6 +3136,28 @@ struct to_ir {
     }
   }
 
+  // Parse a value's declared type annotation. Bare `list`/`tuple` resolve to
+  // the type-erased AnyListType/AnyTupleType, which are only meaningful as
+  // `isinstance` targets, not as a value's element type. Reject them here (as
+  // is already done for `typing.List`/`typing.Tuple`) instead of letting them
+  // flow into the emitters, where they crash or produce confusing errors.
+  TypePtr parseTypeHintFromExpr(const Expr& type_expr) {
+    auto type = typeParser_.parseTypeFromExpr(type_expr);
+    const char* container = nullptr;
+    if (type->kind() == AnyListType::Kind) {
+      container = "list";
+    } else if (type->kind() == AnyTupleType::Kind) {
+      container = "tuple";
+    }
+    if (container) {
+      throw(
+          ErrorReport(type_expr)
+          << "Attempted to use " << container << " without a contained type. "
+          << "Please add a contained type, e.g. " << container << "[int]");
+    }
+    return type;
+  }
+
   void emitSingleAssignment(const Assign& stmt) {
     if (!stmt.rhs().present()) {
       throw(
@@ -3116,7 +3170,7 @@ struct to_ir {
         auto v = Var(stmt.lhs());
         TypePtr type = nullptr;
         if (stmt.type().present()) {
-          type = typeParser_.parseTypeFromExpr(stmt.type().get());
+          type = parseTypeHintFromExpr(stmt.type().get());
         }
         auto rhs_sugared_val = emitSugaredExpr(rhs, 1, type);
         // START BC HACK
@@ -3178,7 +3232,7 @@ struct to_ir {
 
     TypePtr type_hint = nullptr;
     if (stmt.type().present()) {
-      type_hint = typeParser_.parseTypeFromExpr(stmt.type().get());
+      type_hint = parseTypeHintFromExpr(stmt.type().get());
     }
     const auto lhs = Select(stmt.lhs());
     auto lhsObject = emitSugaredExpr(lhs.value(), 1);
@@ -3448,7 +3502,7 @@ struct to_ir {
               ErrorReport(apply.inputs())
               << "expected an expression of type " << type->repr_str()
               << " but found " << expr->type()->repr_str() << '\n'
-              << why_not.str());
+              << std::move(why_not).str());
         }
 
         // None is a subtype of Optional[T], but we want to remember what T is
@@ -3482,7 +3536,7 @@ struct to_ir {
           v = graph->insertUncheckedCast(v, type);
         }
         return std::make_shared<SimpleValue>(v);
-      } break;
+      }
       case prim::GetAttr: {
         checkApplyNumInputsRange(apply, 2, 3);
         auto obj = emitSugaredExpr(apply.inputs()[0], 1);
@@ -3506,7 +3560,7 @@ struct to_ir {
             return emitSugaredExpr(apply.inputs()[2], 1);
           }
         }
-      } break;
+      }
       case prim::Uninitialized: {
         checkApplyNumInputs(apply, 1);
         TypePtr type = typeParser_.parseTypeFromExpr(apply.inputs()[0]);
@@ -3518,9 +3572,10 @@ struct to_ir {
         checkApplyNumInputs(apply, 1);
         auto arg = emitSugaredExpr(apply.inputs()[0], 1);
         auto inputs = arg->asTuple(apply.range(), method);
-        auto inp_values = fmap(inputs, [&](const SugaredValuePtr& sv) {
-          return sv->asValue(apply.range(), method);
-        });
+        auto inp_values =
+            fmap(std::move(inputs), [&](const SugaredValuePtr& sv) {
+              return sv->asValue(apply.range(), method);
+            });
         return std::make_shared<SimpleValue>(
             graph->insertNode(graph->createTuple(inp_values))->output());
       }
@@ -3615,7 +3670,7 @@ struct to_ir {
         checkApplyNumInputs(apply, 2);
         const auto result = emitHasAttr(apply.inputs()[0], apply.inputs()[1]);
         return std::make_shared<SimpleValue>(result.value());
-      } break;
+      }
       // This represents the "__new__" method on classes
       // because it takes a ClassValue as input.
       // So if we see:
@@ -3681,7 +3736,7 @@ struct to_ir {
             throw(
                 ErrorReport(loc)
                 << "enumerate expected kwarg name 'start', got '"
-                << attributes[0].name().name() << "'");
+                << attributes[0].name().name() << '\'');
           }
           start_index =
               emitSugaredExpr(attributes[0].value(), 1)->asValue(loc, method);
@@ -3830,11 +3885,11 @@ struct to_ir {
         err << "Generated value type " << value_type->repr_str()
             << " did not match the annotated value type, which was "
             << annotated_v_type->repr_str() << '\n'
-            << ss.str();
+            << std::move(ss).str();
       }
 
       if (!is_key_subtype || !is_value_subtype) {
-        throw(ErrorReport(apply) << err.str());
+        throw(ErrorReport(apply) << std::move(err).str());
       }
     };
 
@@ -4141,10 +4196,10 @@ struct to_ir {
       case TK_APPLY: {
         auto apply = Apply(tree);
         return emitApplyExpr(apply, n_binders, type_hint);
-      } break;
+      }
       case TK_SUBSCRIPT: {
         return emitSubscript(Subscript(tree), type_hint);
-      } break;
+      }
       default:
         return std::make_shared<SimpleValue>(emitSimpleExpr(tree, type_hint));
     }
@@ -4759,43 +4814,43 @@ struct to_ir {
       }
       case TK_CONST: {
         return emitConst(Const(tree));
-      } break;
+      }
       case TK_TRUE: {
         return graph->insertConstant(true, tree->range());
-      } break;
+      }
       case TK_FALSE: {
         return graph->insertConstant(false, tree->range());
-      } break;
+      }
       case TK_NONE: {
         return graph->insertConstant(IValue(), tree->range());
-      } break;
+      }
       case TK_IF_EXPR: {
         return emitTernaryIf(TernaryIf(tree), type_hint);
-      } break;
+      }
       case TK_STRINGLITERAL: {
         return emitStringLiteral(StringLiteral(tree));
-      } break;
+      }
       case TK_LIST_LITERAL: {
         auto ll = ListLiteral(tree);
         return emitListLiteral(ll, type_hint);
-      } break;
+      }
       case TK_TUPLE_LITERAL: {
         auto ll = TupleLiteral(tree);
         auto values = getValues(ll.inputs(), /*maybe_unpack=*/true);
         return graph->insertNode(graph->createTuple(values))->output();
-      } break;
+      }
       case TK_DICT_LITERAL: {
         auto dc = DictLiteral(tree);
         return emitDictLiteral(dc, type_hint);
-      } break;
+      }
       case TK_LIST_COMP: {
         auto lc = ListComp(tree);
         return emitListComprehension(lc, type_hint);
-      } break;
+      }
       case TK_DICT_COMP: {
         auto dc = DictComp(tree);
         return emitDictComprehension(dc, type_hint);
-      } break;
+      }
       default:
         throw(ErrorReport(tree) << "Cannot emit expr for: " << tree);
     }
@@ -5812,7 +5867,7 @@ void CompilationUnit::define_interface(
     // we need to make sure everything but the last element is just string
     // literals (aka comments) unless there is "pass" in between
     auto stmts_size = method_def.statements().size();
-    for (size_t i = 0; i < stmts_size - 1; i++) {
+    for (const auto i : c10::irange(stmts_size - 1)) {
       auto cur_statement = method_def.statements()[i];
       if (cur_statement.kind() == TK_EXPR_STMT) {
         auto expr = ExprStmt(cur_statement).expr();

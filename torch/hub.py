@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Any
 from typing_extensions import deprecated
 from urllib.error import HTTPError, URLError
-from urllib.parse import urlparse  # noqa: F401
+from urllib.parse import urlparse
 from urllib.request import Request, urlopen
 
 import torch
@@ -278,7 +278,7 @@ def _get_cache_or_reload(
     repo_owner, repo_name, ref = _parse_repo_info(github)
     # Github allows branch name with slash '/',
     # this causes confusion with path on both Linux and Windows.
-    # Backslash is not allowed in Github branch name so no need to
+    # Backslash is not allowed in Github branch name so no need
     # to worry about it.
     normalized_br = ref.replace("/", "_")
     # Github renames folder repo-v1.x.x to repo-1.x.x
@@ -513,7 +513,7 @@ def list(
         hubconf_path = os.path.join(repo_dir, MODULE_HUBCONF)
         hub_module = _import_module(MODULE_HUBCONF, hubconf_path)
 
-    # We take functions starts with '_' as internal helper functions
+    # We take functions starting with '_' as internal helper functions
     entrypoints = [
         f
         for f in dir(hub_module)
@@ -587,7 +587,7 @@ def load(
     r"""
     Load a model from a github repo or a local directory.
 
-    Note: Loading a model is the typical use case, but this can also be used to
+    Note: Loading a model is the typical use case, but this can also be used
     for loading other objects such as tokenizers, loss functions, etc.
 
     If ``source`` is 'github', ``repo_or_dir`` is expected to be
@@ -810,20 +810,28 @@ def _legacy_zip_load(
     map_location: MAP_LOCATION,
     weights_only: bool,
 ) -> dict[str, Any]:
-    # Note: extractall() defaults to overwrite file if exists. No need to clean up beforehand.
-    #       We deliberately don't handle tarfile here since our legacy serialization format was in tar.
+    # Note: We deliberately don't handle tarfile here since our legacy serialization format was in tar.
     #       E.g. resnet18-5c106cde.pth which is widely used.
-    with zipfile.ZipFile(filename) as f:
+    #       The member name is untrusted, so extract into a private directory to
+    #       avoid overwriting other cached checkpoints in model_dir.
+    os.makedirs(model_dir, exist_ok=True)
+    with (
+        zipfile.ZipFile(filename) as f,
+        tempfile.TemporaryDirectory(dir=model_dir) as extract_dir,
+    ):
         members = f.infolist()
         if len(members) != 1:
             raise RuntimeError("Only one file(not dir) is allowed in the zipfile")
         # Use safe extraction to prevent zipslip attacks
-        _safe_extract_zip(f, model_dir)
-        extraced_name = members[0].filename
-        extracted_file = os.path.join(model_dir, extraced_name)
-    return torch.load(
-        extracted_file, map_location=map_location, weights_only=weights_only
-    )
+        _safe_extract_zip(f, extract_dir)
+        extracted_file = os.path.join(extract_dir, members[0].filename)
+        # No mmap: the extracted file is deleted on return.
+        return torch.load(
+            extracted_file,
+            map_location=map_location,
+            weights_only=weights_only,
+            mmap=False,
+        )
 
 
 def load_state_dict_from_url(

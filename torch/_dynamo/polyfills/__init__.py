@@ -6,11 +6,14 @@ Python polyfills for common builtins.
 #       2. While adding a new polyfill module, also add it to POLYFILLED_MODULE_NAMES in loader.py.
 #          Add it in the TYPE_CHECKING block below as well.
 
+from __future__ import annotations
+
+import importlib
+import sys as py_sys
 import types
-from collections import OrderedDict
 from collections.abc import Callable, Hashable, Iterable, Iterator, Mapping, Sequence
 from itertools import repeat as _repeat
-from operator import eq, ne
+from operator import eq, ge, gt, index as _operator_index, le, lt, ne
 from typing import Any, TYPE_CHECKING, TypeVar
 
 import torch
@@ -22,6 +25,9 @@ C = TypeVar("C")
 
 
 if TYPE_CHECKING:
+    import re
+    from types import ModuleType
+
     from ..utils import dict_keys
 
     # Load by torch._dynamo.polyfills.loader
@@ -29,8 +35,11 @@ if TYPE_CHECKING:
     # Put the submodules here to avoid circular imports
     from . import (
         _collections as _collections,
+        _string as _string,
         builtins as builtins,
         functools as functools,
+        heapq as heapq,
+        io as io,
         itertools as itertools,
         operator as operator,
         os as os,
@@ -62,16 +71,83 @@ class NoEnterTorchFunctionMode(BaseTorchFunctionMode):
         pass
 
 
-def index(
-    iterator: Iterator[T], item: T, start: int = 0, end: int | None = None
-) -> int:
-    from itertools import islice
+# Used by WrappedUserFunctionVariable and similar to inline decorated function
+# calls with bytecode backing. Without this, the context enter/exit happens in
+# Python-level VT code, so a nested graph break inside `fn` would skip applying
+# the context in the compiled fn/resume. By inlining through this polyfill, the
+# `with` statement has real bytecode that the resume function can continue from.
+def _fn_with_ctx(ctx: Any, fn: Callable[..., T], *args: Any, **kwargs: Any) -> T:
+    with ctx:
+        return fn(*args, **kwargs)
 
-    for i, elem in islice(enumerate(iterator), start, end):
-        if item == elem:
-            return i
-    # This will not run in dynamo
-    raise ValueError(f"{item} is not in {type(iterator)}")
+
+# Pattern.sub/subn with a callable repl: the C regex engine cannot call a
+# traced function, so rebuild the result from finditer like pattern_subx in
+# Modules/_sre/sre.c.
+def pattern_subn(
+    pattern: re.Pattern[Any], repl: Any, string: Any, count: int = 0
+) -> tuple[Any, int]:
+    count = _operator_index(count)
+    pieces = []
+    last = n = 0
+    for m in pattern.finditer(string):
+        if count and n >= count:
+            break
+        start, end = m.span()
+        if last < start:
+            pieces.append(string[last:start])
+        item = repl(m)
+        if item is not None:
+            pieces.append(item)
+        last = end
+        n += 1
+    if last < len(string):
+        pieces.append(string[last:])
+    joiner = "" if isinstance(string, str) else b""
+    return joiner.join(pieces), n
+
+
+def pattern_sub(
+    pattern: re.Pattern[Any], repl: Any, string: Any, count: int = 0
+) -> Any:
+    return pattern_subn(pattern, repl, string, count)[0]
+
+
+def index(
+    seq: Sequence[T],
+    item: T,
+    *bounds: object,
+    not_found_msg: str = "{!r} is not in list",
+) -> int:
+    if not bounds:
+        for i, elem in enumerate(seq):
+            if elem is item or elem == item:
+                return i
+    else:
+        if len(bounds) > 2:
+            raise TypeError(
+                f"index expected at most 3 arguments, got {len(bounds) + 1}"
+            )
+        start, stop = (*bounds, py_sys.maxsize)[:2]
+        try:
+            start, stop = _operator_index(start), _operator_index(stop)  # type: ignore[call-overload]
+        except TypeError:
+            raise TypeError(
+                "slice indices must be integers or have an __index__ method"
+            ) from None
+        if start < 0:
+            start = max(start + len(seq), 0)
+        if stop < 0:
+            stop = max(stop + len(seq), 0)
+        i = start
+        while i < stop and i < len(seq):
+            elem = seq[i]
+            if elem is item or elem == item:
+                return i
+            i += 1
+    # Callers pass the message their sequence type raises in CPython, which is
+    # not uniform: list/deque repr the value, tuple ignores it.
+    raise ValueError(not_found_msg.format(item))
 
 
 def repeat(item: T, count: int) -> Iterator[T]:
@@ -85,12 +161,86 @@ def radians(x: float) -> float:
     return math.pi / 180.0 * x
 
 
-def impl_IS_MAPPING(a: object) -> bool:
-    return isinstance(a, Mapping)
+def _sumprod_pairs(p: Iterable[Any], q: Iterable[Any]) -> Iterator[tuple[Any, Any]]:
+    # Advance p and q in lockstep like CPython's math_sumprod_impl.
+    p_it = iter(p)
+    q_it = iter(q)
+    while True:
+        try:
+            p_i = next(p_it)
+        except StopIteration:
+            try:
+                next(q_it)
+            except StopIteration:
+                return
+            raise ValueError("Inputs are not the same length") from None
+        try:
+            q_i = next(q_it)
+        except StopIteration:
+            raise ValueError("Inputs are not the same length") from None
+        yield p_i, q_i
 
 
-def impl_MATCH_SEQUENCE(a: object) -> bool:
-    return isinstance(a, Sequence) and not isinstance(a, (str, bytes, bytearray))
+def sumprod(p: Iterable[Any], q: Iterable[Any], /) -> Any:
+    # Materialize arbitrary iterables and call math.sumprod again on the lists.
+    # Lists of constants are constant-folded, which keeps CPython's
+    # extended-precision float accumulation; anything else goes to
+    # sumprod_generic.
+    import math
+
+    # Narrows math for mypy on <3.12 stubs; the handler only dispatches here on 3.12+.
+    if not hasattr(math, "sumprod"):
+        raise NotImplementedError("math.sumprod requires Python 3.12+")
+    ps: list[Any] = []
+    qs: list[Any] = []
+    for p_i, q_i in _sumprod_pairs(p, q):
+        ps.append(p_i)
+        qs.append(q_i)
+    return math.sumprod(ps, qs)
+
+
+def sumprod_generic(p: Iterable[Any], q: Iterable[Any], /) -> Any:
+    # Generic path of CPython's math_sumprod_impl, without the float fast path.
+    # Used for any list containing a non-constant element, so float constants
+    # in that list are accumulated plainly too, like the sum polyfill in
+    # polyfills/builtins.py.
+    total = 0
+    for p_i, q_i in _sumprod_pairs(p, q):
+        total = total + p_i * q_i
+    return total
+
+
+def infer_size(a: Sequence[Any], b: Sequence[Any]) -> torch.Size:
+    from torch.fx.experimental.symbolic_shapes import guard_or_false
+
+    # Keep this in sync with torch._subclasses.fake_impls.infer_size and
+    # aten/src/ATen/ExpandUtils.cpp::infer_size_impl.  In particular, check the
+    # broadcasting cases before size equality: the former are often statically
+    # known, while the latter may need to become a deferred runtime assertion.
+    dims_a = len(a)
+    dims_b = len(b)
+    ndim = max(dims_a, dims_b)
+    expanded_sizes = [0] * ndim
+
+    for i in range(ndim - 1, -1, -1):
+        offset = ndim - 1 - i
+        dim_a = dims_a - 1 - offset
+        dim_b = dims_b - 1 - offset
+        size_a = a[dim_a] if dim_a >= 0 else 1
+        size_b = b[dim_b] if dim_b >= 0 else 1
+
+        # Dynamo requires torch._check message closures to capture only Python
+        # constants, so report the static dimension without capturing sizes.
+        error_message = f"invalid broadcast shape at dimension {i}"
+        torch._check(
+            guard_or_false(size_a == 1)
+            or guard_or_false(size_b == 1)
+            or size_a == size_b,
+            lambda: error_message,
+        )
+        expanded_sizes[i] = size_b if guard_or_false(size_a == 1) else size_a
+
+    return torch.Size(expanded_sizes)
 
 
 def _match_class_attr(obj: object, name: str, seen: set[str]) -> object:
@@ -154,7 +304,8 @@ def impl_MATCH_CLASS(
 
 
 def impl_MATCH_KEYS(obj: Mapping[T, U], keys: tuple[T, ...]) -> tuple[U, ...] | None:
-    assert isinstance(obj, Mapping)
+    if not isinstance(obj, Mapping):
+        raise AssertionError(f"Expected a Mapping, got {type(obj)}")
     if all(key in obj for key in keys):
         return tuple(obj[key] for key in keys)
     else:
@@ -163,27 +314,70 @@ def impl_MATCH_KEYS(obj: Mapping[T, U], keys: tuple[T, ...]) -> tuple[U, ...] | 
 
 def impl_CONTAINS_OP_fallback(a: T, b: Iterable[T]) -> bool:
     # performs fallback "a in b"
+    # CPython: PySequence_Contains → _PySequence_IterSearch → PyObject_GetIter
+    # PyObject_GetIter itself falls back to PySequence_GetItem when tp_iter is NULL.
     if hasattr(b, "__iter__"):
-        # use __iter__ if __contains__ is not available
         for x in b:
-            if x == a:
+            if x is a or x == a:
                 return True
         return False
+    if hasattr(b, "__getitem__"):
+        i = 0
+        while True:
+            try:
+                item = b.__getitem__(i)
+                if item is a or item == a:
+                    return True
+                i += 1
+            except IndexError:
+                return False
     raise TypeError(f"argument of type {type(b)} is not iterable")
 
 
-def accumulate_grad(x: torch.Tensor, new_grad: torch.Tensor | None) -> None:
+def accumulate_grad(
+    x: torch.Tensor,
+    variable_grad: torch.Tensor | None,
+    new_grad: torch.Tensor | None,
+) -> torch.Tensor | None:
     # polyfills according to the Gradient Layout Contract
     if new_grad is None:
-        return
+        return variable_grad
     new_grad_strided = torch.empty_like(x)
     new_grad_strided.copy_(new_grad)
-    if x.grad is None:
-        x.grad = new_grad_strided
+    if variable_grad is None:
+        return new_grad_strided
+    elif variable_grad.is_sparse and not new_grad_strided.is_sparse:
+        return new_grad_strided + variable_grad
     elif torch.is_grad_enabled():
-        x.grad = x.grad + new_grad_strided
+        return variable_grad + new_grad_strided
     else:
-        x.grad.add_(new_grad_strided)
+        variable_grad.add_(new_grad_strided)
+        return variable_grad
+
+
+def accumulate_grad_no_alias(
+    x: torch.Tensor,
+    variable_grad: torch.Tensor | None,
+    new_grad: torch.Tensor | None,
+) -> torch.Tensor | None:
+    # Mirrors inductor::accumulate_grad_: same gradient layout logic as
+    # accumulate_grad, but the returned grad must not alias any input.
+    if new_grad is None:
+        if variable_grad is None:
+            return None
+        return variable_grad.clone()
+    new_grad_strided = torch.empty_like(x)
+    new_grad_strided.copy_(new_grad)
+    if variable_grad is None:
+        return new_grad_strided
+    elif variable_grad.is_sparse and not new_grad_strided.is_sparse:
+        return new_grad_strided + variable_grad
+    elif torch.is_grad_enabled():
+        return variable_grad + new_grad_strided
+    else:
+        result = variable_grad.clone()
+        result.add_(new_grad_strided)
+        return result
 
 
 # This mirrors
@@ -213,176 +407,116 @@ def list_cmp(
 
 
 def dict___eq__(d: dict[T, U], other: dict[T, U]) -> bool:
-    if (len(d) != len(other)) or (d.keys() != other.keys()):
+    # dict_equal reads the C struct (ma_used, dk_entries, _Py_dict_lookup), so
+    # every access below goes through the unbound dict methods -- a dict
+    # subclass overriding __len__ / keys / __getitem__ must not be consulted.
+    # https://github.com/python/cpython/blob/e76aa128fe/Objects/dictobject.c#L4125-L4185
+    if (dict.__len__(d) != dict.__len__(other)) or (dict.keys(d) != dict.keys(other)):
         return False
 
-    if all(isinstance(a, OrderedDict) for a in (d, other)):
-        return list(d.items()) == list(other.items())
-
-    for k, v in d.items():
-        if v != other[k]:
+    # CPython's dict_equal uses PyObject_RichCompareBool for value
+    # comparison, which has an identity shortcut (if v is w, eq is True).
+    # This matters for NaN: {k: nan} == {k: nan} is True when same nan.
+    for k, v in dict.items(d):
+        ov = dict.__getitem__(other, k)
+        if v is not ov and v != ov:
             return False
 
     return True
 
 
-def set_symmetric_difference(
-    set1: Iterable[T],
-    set2: Iterable[T],
-    cls: type[Any] = set,
-) -> Any:
-    symmetric_difference_set: set[T] = set()
-    for x in set1:
-        if x not in set2:
-            symmetric_difference_set.add(x)
-    for x in set2:
-        if x not in set1:
-            symmetric_difference_set.add(x)
-    return cls(symmetric_difference_set)
+def dictview_richcompare(
+    op: Callable[[Any, Any], bool], self: Iterable[T], other: Iterable[T]
+) -> bool:
+    """Mirrors dictview_richcompare for dict_keys/dict_items vs set/frozenset.
+
+    https://github.com/python/cpython/blob/e76aa128fe/Objects/dictobject.c#L5952-L6010
+    Uses len() and ``in`` so that Dynamo traces through sq_length/sq_contains.
+    """
+    len_self = len(self)  # type: ignore[arg-type]
+    len_other = len(other)  # type: ignore[arg-type]
+
+    if op is eq:
+        if len_self != len_other:
+            return False
+        return all(item in other for item in self)
+    if op is ne:
+        if len_self != len_other:
+            return True
+        return not all(item in other for item in self)
+    if op is lt:
+        if len_self >= len_other:
+            return False
+        return all(item in other for item in self)
+    if op is le:
+        if len_self > len_other:
+            return False
+        return all(item in other for item in self)
+    if op is gt:
+        if len_self <= len_other:
+            return False
+        return all(item in self for item in other)
+    # ge
+    if len_self < len_other:
+        return False
+    return all(item in self for item in other)
 
 
-def set_symmetric_difference_update(set1: set[T], set2: set[T]) -> None:
-    result = set1.symmetric_difference(set2)
-    set1.clear()
-    set1.update(result)
+_dict_view_set_types = (type({}.keys()), type({}.items()))
 
 
-def set_isdisjoint(set1: set[T], set2: set[T]) -> bool:
-    if not isinstance(set2, Iterable):
-        raise TypeError(f"'{type(set2)}' object is not iterable")
-
-    for x in set1:
-        for y in set2:
-            if not isinstance(y, Hashable):
-                raise TypeError(f"unhashable type: '{type(y)}'")
-            if x == y:
-                return False
-    return True
+# The dict view number slots are called with the operands in source order, so
+# `left` is the left operand even when only the right one is a dict view.
+# https://github.com/python/cpython/blob/v3.13.0/Objects/dictobject.c#L5995-L6260
+def dictview_or(left: Iterable[T], right: Iterable[T]) -> set[T]:
+    result = set(left)
+    result.update(right)
+    return result
 
 
-def set_intersection(
-    set1: set[T],
-    *others: Iterable[T],
-    # See facebook/pyrefly#1496 - leave generic
-    cls: type[Any] = set,
-) -> Any:
-    if len(others) == 0:
-        return set1.copy()
-
-    if not all(isinstance(s, Iterable) for s in others):
-        raise TypeError(f"set.difference expected an iterable, got {type(others)}")
-
-    for s in others:
-        if any(not isinstance(x, Hashable) for x in s):
-            raise TypeError("unhashable type")
-
-    # return a new set with elements common in all sets
-    intersection_set = set()
-    for x in set1:
-        for set2 in others:
-            if not any(x == y for y in set2):
-                break
-        else:
-            intersection_set.add(x)
-    return cls(intersection_set)
+def dictview_sub(left: Iterable[T], right: Iterable[T]) -> set[T]:
+    result = set(left)
+    result.difference_update(right)
+    return result
 
 
-def set_intersection_update(set1: set[T], *others: Iterable[T]) -> None:
-    result = set1.intersection(*others)
-    set1.clear()
-    set1.update(result)
+def dictview_xor(left: Iterable[T], right: Iterable[T]) -> set[T]:
+    # Skips dictitems_xor, CPython's items ^ items path, which compares values
+    # instead of hashing pairs. The results differ only when a value is
+    # unhashable: CPython can cancel such a pair, set(left) raises TypeError.
+    result = set(left)
+    result.symmetric_difference_update(right)
+    return result
 
 
-def set_union(
-    set1: set[T], *others: Iterable[T], cls: type[C] | None = None
-) -> C | set[T]:
-    # frozenset also uses this function
-    if cls is None:
-        # pyrefly: ignore[bad-assignment]
-        cls = type(set1)
+def dictview_and(left: Iterable[T], right: Iterable[T]) -> set[T]:
+    """Mirrors _PyDictView_Intersect, which picks the operand to iterate.
 
-    if len(others) == 0:
-        return set1.copy()
-
-    if not all(isinstance(s, Iterable) for s in others):
-        raise TypeError(f"set.union expected an iterable, got {type(others)}")
-
-    for s in others:
-        if any(not isinstance(x, Hashable) for x in s):
-            raise TypeError("unhashable type")
-
-    union_set = set(set1.copy())
-    for set2 in others:
-        set_update(union_set, set2)
-
-    # frozenset also uses this function
-    # pyrefly: ignore[not-callable]
-    return cls(union_set)
+    The result holds the iterated operand's elements, so which side wins
+    decides e.g. whether `{True: 0}.keys() & [1]` is `{1}` or `{True}`.
+    """
+    view, other = (
+        (left, right) if isinstance(left, _dict_view_set_types) else (right, left)
+    )
+    if type(other) is set and len(view) <= len(other):  # type: ignore[arg-type]
+        # CPython returns other.intersection(view), which iterates view.
+        return {item for item in view if item in other}
+    if isinstance(other, _dict_view_set_types) and len(other) > len(view):  # type: ignore[arg-type]
+        view, other = other, view
+    return {item for item in other if item in view}
 
 
-# pyrefly: ignore [bad-return]
-def set_update(set1: set[T], *others: Iterable[T]) -> set[T]:
-    if len(others) == 0:
-        return set1
-
-    for set2 in others:
-        for x in set2:
-            if x not in set1:
-                set1.add(x)
-
-
-def set_difference(
-    set1: set[T],
-    *others: Iterable[T],
-    cls: type[Any] = set,
-) -> Any:
-    if len(others) == 0:
-        return set1.copy()
-
-    if not all(isinstance(s, Iterable) for s in others):
-        raise TypeError(f"set.difference expected an iterable, got {type(others)}")
-
-    for s in others:
-        if any(not isinstance(x, Hashable) for x in s):
-            raise TypeError("unhashable type")
-
-    difference_set = set()
-    for x in set1:
-        for set2 in others:
-            if x in set2:
-                break
-        else:
-            difference_set.add(x)
-    return cls(difference_set)
-
-
-def set_difference_update(set1: set[T], *others: Iterable[T]) -> None:
-    result = set1.difference(*others)
-    set1.clear()
-    set1.update(result)
+def dictview_isdisjoint(self: Iterable[T], other: Iterable[T]) -> bool:
+    """Mirrors dictviews_isdisjoint in Objects/dictobject.c, without its
+    iterate-the-shorter-operand optimization, which does not change the result.
+    """
+    return not any(item in self for item in other)
 
 
 def assert_dict_equal(
     self_: Any, d1: dict[T, U], d2: dict[T, U], msg: str | None = None
 ) -> None:
     self_.assertTrue(d1 == d2, msg)
-
-
-def assert_multi_line_equal(
-    self_: Any, first: T, second: T, msg: str | None = None
-) -> None:
-    return self_.assertTrue(first == second, msg)
-
-
-# The original impl. uses difflib
-def assert_sequence_equal(
-    self_: Any,
-    seq1: Sequence[T],
-    seq2: Sequence[T],
-    msg: str | None = None,
-    seq_type: type[Any] | None = None,
-) -> None:
-    return self_.assertTrue(seq1 == seq2, msg)
 
 
 def getattr_and_trace(*args: Any, **kwargs: Any) -> Any:
@@ -392,11 +526,22 @@ def getattr_and_trace(*args: Any, **kwargs: Any) -> Any:
     return fn(*args[2:], **kwargs)
 
 
-def mapping_get(obj: Mapping[T, U], key: T, value: U | None = None, /) -> U | None:
-    try:
-        return obj.__getitem__(key)
-    except KeyError:
-        return value
+def getattr_and_trace_no_nested_graph_breaks(*args: Any, **kwargs: Any) -> Any:
+    with torch._dynamo.disable_nested_graph_breaks():
+        return getattr_and_trace(*args, **kwargs)
+
+
+def unpack_mapping_keys_and_values(
+    mapping: Mapping[T, U],
+) -> tuple[tuple[T, ...], tuple[U, ...]]:
+    # Snapshot `items()` once to keep keys and values aligned, including overrides.
+    items = list(mapping.items())
+    keys: list[T] = []
+    values: list[U] = []
+    for key, value in items:
+        keys.append(key)
+        values.append(value)
+    return tuple(keys), tuple(values)
 
 
 def instantiate_user_defined_class_object(
@@ -404,10 +549,17 @@ def instantiate_user_defined_class_object(
 ) -> T:
     obj = cls.__new__(cls, *args, **kwargs)
 
-    # Only call __init__ if the object is an instance of the class
+    # Only call __init__ if the object's type is a subclass of cls.
+    # CPython uses PyType_IsSubtype(Py_TYPE(obj), type) at the C level, which does NOT
+    # go through metaclass __instancecheck__. Using isinstance() here would be wrong
+    # for classes with custom __instancecheck__ (e.g. torch.ByteStorage).
     # Reference: https://github.com/python/cpython/blob/3.12/Objects/typeobject.c#L1670-L1673
-    if isinstance(obj, cls):
-        obj.__init__(*args, **kwargs)
+    if issubclass(type(obj), cls):
+        init_result = obj.__init__(*args, **kwargs)
+        if init_result is not None:
+            raise TypeError(
+                f"__init__() should return None, not {type(init_result).__name__!r}"
+            )
     return obj
 
 
@@ -421,7 +573,7 @@ def mutable_mapping_update(
         # Merge standard mapping with PyMapping_Items
         for key, value in data.items():
             self[key] = value
-    # FIXME: Enabling the `elif`-branch below needs too many `VariableClass.call_obj_hasattr` changes.
+    # FIXME: Enabling the `elif`-branch below needs too many `tp_getattro_impl` changes.
     #   >>> class Foo:
     #   ...     def __init__(self):
     #   ...         self.keys = lambda: ['a', 'b', 'c']  # not required to be a method
@@ -462,6 +614,14 @@ def construct_dict(
     return self
 
 
+def dict_fromkeys(cls: Any, /, iterable: Iterable[Any], value: Any = None) -> Any:
+    # Mirrors the subclass path in CPython's _PyDict_FromKeys.
+    result = cls()
+    for key in iterable:
+        result[key] = value
+    return result
+
+
 def foreach_map_fn(*args: Any) -> Any:
     op = args[0]
     new_args: list[Any] = []
@@ -486,14 +646,45 @@ def foreach_map_fn(*args: Any) -> Any:
 
 def foreach_lerp_inplace(
     self,
-    end: list[torch.Tensor] | tuple[torch.Tensor, ...] | None,
-    weight: Sequence[bool | complex | float | int],
-) -> None:
-    # decompose foreach lerp into constituent ops, prevents a graph break due to
-    # converting a value to a scalar when arg[2] is a single tensor
-    result = torch._foreach_sub(end, self)
-    result = torch._foreach_mul(result, weight)
-    return torch._foreach_add_(self, result)
+    end: list[torch.Tensor] | tuple[torch.Tensor, ...],
+    weight: float | int | torch.Tensor,
+) -> list[torch.Tensor] | tuple[torch.Tensor, ...]:
+    # Decompose lerp via addcmul_ for FMA.  Uses the same dual-formula
+    # approach as CUDA's native lerp to get bitwise identical results:
+    #   |w| <  0.5  (low):  fma(w, diff, start)
+    #   |w| >= 0.5  (high): fma(-(1-w), diff, end)
+    # For tensor weights (e.g. 0-dim tensor from tensor betas in Adam) the
+    # low formula is always used because the native lerp_scalar lowering
+    # would crash on float(weight) for symbolic expressions.
+    diff = torch._foreach_sub(end, self)
+    if isinstance(weight, torch.Tensor):
+        # Select base and weight for the dual formula before a single addcmul:
+        #   low  (|w| <  0.5): fma(w,      diff, self)
+        #   high (|w| >= 0.5): fma(-(1-w), diff, end)
+        mask = weight.abs() >= 0.5
+        neg_omw = -(1.0 - weight)
+        w = torch.where(mask, neg_omw, weight)
+        bases = [torch.where(mask, e, s) for s, e in zip(self, end)]
+        w_list = [w] * len(diff)
+        torch._foreach_addcmul_(bases, w_list, diff)
+        for s, b in zip(self, bases):
+            s.copy_(b)
+    else:
+        abs_weight = weight if weight >= 0 else -weight
+        if abs_weight >= 0.5:
+            # High formula: end + (-(1-w)) * diff  →  fma(-(1-w), diff, end)
+            # Compute 1-w in target dtype to match CUDA rounding.
+            d0 = self[0]
+            neg_omw = -(1.0 - torch.tensor(weight, dtype=d0.dtype, device=d0.device))
+            neg_omw_list = [neg_omw] * len(diff)
+            for s, e in zip(self, end):
+                s.copy_(e)
+            torch._foreach_addcmul_(self, neg_omw_list, diff)
+        else:
+            # Low formula: start + w * diff  →  fma(w, diff, start)
+            weights = [torch.full_like(d, weight) for d in diff]
+            torch._foreach_addcmul_(self, weights, diff)
+    return self
 
 
 def foreach_pow_scalar(
@@ -502,76 +693,12 @@ def foreach_pow_scalar(
     return torch._foreach_pow([scalar for _ in exps], exps)
 
 
-def addcmul_inplace(
-    self, tensor1: torch.Tensor, tensor2: torch.Tensor, value: Any
-) -> None:
-    return self.add_(tensor1 * tensor2 * value)
-
-
 def predicate(obj: object) -> bool:
     # This will cause the rest of dynamo to handle the if statement correctly, so we don't have to rewrite it here.
     # We can't just use bool() here since we can't trace into that in general.
     if obj:
         return True
     return False
-
-
-def cmp_eq(a: object, b: object) -> bool:
-    # Note that the commented `is` check should ideally be removed. This is a
-    # CPython optimization that skips the __eq__ checks it the obj id's are
-    # same. But, these lines adds many `is` nodes in the Fx graph for
-    # SymNodeVariable. For now, we can just skip this check. This is STILL
-    # correct because one of the __eq__ checks will pass later, just could be
-    # slow in some corner cases.
-    # if a is b:
-    #     return True
-    result = a.__eq__(b)
-    if result is NotImplemented:
-        result = b.__eq__(a)
-    return result is not NotImplemented and result
-
-
-def cmp_ne(a: object, b: object) -> bool:
-    # Check if __ne__ is overridden
-    if isinstance(type(a).__ne__, types.FunctionType):
-        result = a.__ne__(b)
-        if result is not NotImplemented:
-            return result
-        # Fall through to try b.__ne__(a) or cmp_eq
-    if isinstance(type(b).__ne__, types.FunctionType):
-        result = b.__ne__(a)
-        if result is not NotImplemented:
-            return result
-    return not cmp_eq(a, b)
-
-
-def cmp_lt(a: Any, b: Any) -> bool:
-    result = a.__lt__(b)
-    if result is NotImplemented:
-        raise TypeError(f"{type(a)} does not support the < operator")
-    return result
-
-
-def cmp_le(a: Any, b: Any) -> bool:
-    # Check if __le__ is overridden
-    if isinstance(type(a).__le__, types.FunctionType):
-        return a.__le__(b)
-    return cmp_eq(a, b) or cmp_lt(a, b)
-
-
-def cmp_gt(a: Any, b: Any) -> bool:
-    # Check if __gt__ is overridden
-    if isinstance(type(a).__gt__, types.FunctionType):
-        return a.__gt__(b)
-    # a > b is equivalent to b < a
-    return cmp_lt(b, a)
-
-
-def cmp_ge(a: Any, b: Any) -> bool:
-    # Check if __ge__ is overridden
-    if isinstance(type(a).__ge__, types.FunctionType):
-        return a.__ge__(b)
-    return cmp_eq(a, b) or cmp_gt(a, b)
 
 
 def group_tensors_by_device_and_dtype(
@@ -632,3 +759,36 @@ def group_tensors_by_device_and_dtype(
             indices.append(idx)
 
     return result
+
+
+# Partially copied from CPython test/support/import_helper.py
+# https://github.com/python/cpython/blob/bb8791c0b75b5970d109e5557bfcca8a578a02af/Lib/test/support/import_helper.py
+def _save_and_remove_modules(names: set[str]) -> dict[str, ModuleType]:
+    orig_modules = {}
+    prefixes = tuple(name + "." for name in names)
+    for modname in list(py_sys.modules):
+        if modname in names or modname.startswith(prefixes):
+            orig_modules[modname] = py_sys.modules.pop(modname)
+    return orig_modules
+
+
+def import_fresh_module(name: str, blocked: list[str]) -> ModuleType:
+    # Keep track of modules saved for later restoration as well
+    # as those which just need a blocking entry removed
+    names = {name, *blocked}
+    orig_modules = _save_and_remove_modules(names)
+    for modname in blocked:
+        py_sys.modules[modname] = None  # type: ignore[assignment]
+
+    try:
+        return importlib.import_module(name)
+    finally:
+        _save_and_remove_modules(names)
+        py_sys.modules.update(orig_modules)
+
+
+def property_isabstractmethod(prop: property) -> bool:
+    for accessor in (prop.fget, prop.fset, prop.fdel):
+        if getattr(accessor, "__isabstractmethod__", False):
+            return True
+    return False

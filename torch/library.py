@@ -4,7 +4,6 @@ import functools
 import inspect
 import re
 import sys
-import traceback
 import weakref
 from collections.abc import Callable, Sequence
 from typing import Any, overload, TYPE_CHECKING, TypeVar, Union
@@ -20,7 +19,8 @@ from torch._library.custom_ops import (
     device_types_t,
 )
 from torch._library.effects import EffectType
-from torch._library.infer_schema import infer_schema  # noqa: F401
+from torch._library.infer_schema import infer_schema
+from torch._library.opaque_object import _resolve_opaque_type_names_in_schema
 from torch._library.triton import triton_op, wrap_triton
 from torch._ops import OpOverload
 from torch.types import _dtype
@@ -65,6 +65,151 @@ def fallthrough_kernel():
     raise NotImplementedError("fallthrough_kernel() should never be called.")
 
 
+def _validate_out_schema(schema: "str | torch._C.FunctionSchema") -> None:
+    """Validate that a schema has valid out semantics, i.e., it can be tagged with torch.Tag.out.
+
+    Requirements:
+    - Must have at least one mutable argument
+    - All returns must alias the mutable args in declaration order
+
+    torchgen has equivalent checks (torchgen/model.py), but we reimplement them here
+    because (1) it's simple and (2) torchgen uses a different schema object
+    (torchgen.model.FunctionSchema vs torch._C.FunctionSchema) so it's difficult to
+    share the function.
+    """
+    if isinstance(schema, str):
+        schema = torch._C.parse_schema(schema)
+    mutable_args = [
+        arg
+        for arg in schema.arguments
+        if arg.alias_info is not None and arg.alias_info.is_write
+    ]
+    if not mutable_args:
+        raise ValueError(
+            f"Schema tagged with torch.Tag.out must have at least one mutable argument. "
+            f"Got: {schema}"
+        )
+    positional_mutable = [arg for arg in mutable_args if not arg.kwarg_only]
+    if positional_mutable:
+        names = [a.name for a in positional_mutable]
+        raise ValueError(
+            f"Schema tagged with torch.Tag.out requires all mutable arguments to be "
+            f"keyword-only (after the *). Found mutable positional args: {names}. "
+            f"Got: {schema}"
+        )
+    unsupported_mutable = [
+        arg for arg in mutable_args if not isinstance(arg.type, torch.TensorType)
+    ]
+    if unsupported_mutable:
+        names = [a.name for a in unsupported_mutable]
+        raise ValueError(
+            f"Schema tagged with torch.Tag.out only supports Tensor mutable arguments. "
+            f"Found unsupported mutable args: {names}. Got: {schema}"
+        )
+    returns = schema.returns
+    if len(returns) != len(mutable_args):
+        raise ValueError(
+            f"Schema tagged with torch.Tag.out must return all mutable arguments "
+            f"(got {len(mutable_args)} mutable args but {len(returns)} returns). "
+            f"Got: {schema}"
+        )
+    for i, (ret, arg) in enumerate(zip(returns, mutable_args, strict=True)):
+        arg_alias = arg.alias_info
+        ret_alias = ret.alias_info
+        if ret_alias is None:
+            raise ValueError(
+                f"Return {i} of schema tagged with torch.Tag.out must alias mutable arg '{arg.name}'. "
+                f"Got: {schema}"
+            )
+        if not ret_alias.is_write:
+            raise ValueError(
+                f"Return {i} of schema tagged with torch.Tag.out must be a mutable alias "
+                f"(e.g., Tensor(a!), not Tensor(a)) of arg '{arg.name}'. "
+                f"Got: {schema}"
+            )
+        # arg_alias is guaranteed non-None by the mutable_args filter above
+        if ret_alias.before_set != arg_alias.before_set:  # type: ignore[union-attr]
+            raise ValueError(
+                f"Return {i} of schema tagged with torch.Tag.out must alias mutable arg '{arg.name}' "
+                f"(return aliases {ret_alias.before_set} but arg aliases {arg_alias.before_set}). "  # type: ignore[union-attr]
+                f"Got: {schema}"
+            )
+
+
+def _validate_inplace_schema(schema: "str | torch._C.FunctionSchema") -> None:
+    """Validate that a schema has valid inplace semantics, i.e., it can be tagged with torch.Tag.inplace.
+
+    Requirements:
+    - The first positional argument must be a mutable Tensor (Tensor(a!))
+    - Must return exactly that Tensor
+    - Only the first positional argument may be mutable
+
+    Native inplace ops (defined in native_functions.yaml) have relaxed requirements:
+    they may have Tensor[] self and multiple mutable arguments. This validation is
+    stricter because it is only used for custom ops defined via torch.library.
+    """
+    if isinstance(schema, str):
+        schema = torch._C.parse_schema(schema)
+    args = schema.arguments
+    if not args or args[0].kwarg_only:
+        raise ValueError(
+            f"Schema tagged with torch.Tag.inplace must have at least one positional argument. "
+            f"Got: {schema}"
+        )
+    first_arg = args[0]
+    if first_arg.alias_info is None or not first_arg.alias_info.is_write:
+        raise ValueError(
+            f"Schema tagged with torch.Tag.inplace requires the first positional argument "
+            f"to be mutable (e.g., Tensor(a!)). Got: {schema}"
+        )
+    if not isinstance(first_arg.type, torch.TensorType):
+        raise ValueError(
+            f"Schema tagged with torch.Tag.inplace requires the first positional argument "
+            f"to be a Tensor. Got type '{first_arg.type}' for arg '{first_arg.name}'. "
+            f"Got: {schema}"
+        )
+    # Must return exactly one Tensor aliasing the first arg
+    returns = schema.returns
+    if len(returns) != 1:
+        raise ValueError(
+            f"Schema tagged with torch.Tag.inplace must return exactly one value "
+            f"(the first argument). Got {len(returns)} returns. Got: {schema}"
+        )
+    ret = returns[0]
+    if not isinstance(ret.type, torch.TensorType):
+        raise ValueError(
+            f"Schema tagged with torch.Tag.inplace must return the first mutable argument "
+            f"(return must be a Tensor, got type '{ret.type}'). Got: {schema}"
+        )
+    if ret.alias_info is None:
+        raise ValueError(
+            f"Schema tagged with torch.Tag.inplace must return the first mutable argument "
+            f"(return must alias the first argument). Got: {schema}"
+        )
+    if not ret.alias_info.is_write:
+        raise ValueError(
+            f"Schema tagged with torch.Tag.inplace must return the first mutable argument "
+            f"(return must be a mutable alias, e.g., Tensor(a!)). Got: {schema}"
+        )
+    if ret.alias_info.before_set != first_arg.alias_info.before_set:
+        raise ValueError(
+            f"Schema tagged with torch.Tag.inplace must return the first mutable argument "
+            f"(return aliases {ret.alias_info.before_set} but first arg aliases "
+            f"{first_arg.alias_info.before_set}). Got: {schema}"
+        )
+    other_mutable = [
+        arg
+        for arg in args[1:]
+        if arg.alias_info is not None and arg.alias_info.is_write
+    ]
+    if other_mutable:
+        names = [a.name for a in other_mutable]
+        raise ValueError(
+            f"Schema tagged with torch.Tag.inplace must only mutate the first positional argument. "
+            f"Found additional mutable args: {names}. Got: {schema}"
+        )
+
+
 class Library:
     """
     A class to create libraries that can be used to register new operators or
@@ -88,16 +233,16 @@ class Library:
         from torch.fx.operator_schemas import _SCHEMA_TO_SIGNATURE_CACHE
 
         if kind not in ("IMPL", "DEF", "FRAGMENT"):
-            raise ValueError("Unsupported kind: ", kind)
+            raise ValueError(f"Unsupported kind: {kind}")
 
         if ns in _reserved_namespaces and (kind == "DEF" or kind == "FRAGMENT"):
             raise ValueError(
-                ns,
-                " is a reserved namespace. Please try creating a library with another name.",
+                f"{ns} is a reserved namespace. Please try creating a library with another name."
             )
 
-        frame = traceback.extract_stack(limit=2)[0]
-        filename, lineno = frame.filename, frame.lineno
+        f = sys._getframe(1)
+        filename, lineno = f.f_code.co_filename, f.f_lineno
+        self._site = f"{filename}:{lineno}"
         self.m: Any | None = torch._C._dispatch_library(
             kind, ns, dispatch_key, filename, lineno
         )
@@ -111,7 +256,7 @@ class Library:
         # Python __del__ can lead to weird things (globals and locals may already
         # be gone when __del__ actually gets called!). finalizers help the
         # situation because it lets us capture references and keeps them alive
-        weakref.finalize(
+        self._finalizer = weakref.finalize(
             self,
             _del_library,
             _impls,
@@ -162,9 +307,17 @@ class Library:
             getattr(torch.ops, self.ns), packet_name
         )
 
+        schema = _resolve_opaque_type_names_in_schema(schema)
+        if torch.Tag.out in tags:
+            _validate_out_schema(schema)
+        if torch.Tag.inplace in tags:
+            _validate_inplace_schema(schema)
+
         result = self.m.define(schema, alias_analysis, tuple(tags))
         name = schema.split("(")[0]
-        qualname = self.ns + "::" + name
+        # C++ accepts a name prefixed with the matching namespace ("ns::foo");
+        # don't double-prepend the namespace in that case.
+        qualname = name if "::" in name else f"{self.ns}::{name}"
 
         # If the OpOverloadPacket exists already, then this means we're adding a
         # new OpOverload for it. Refresh the packet to include the new OpOverload.
@@ -177,7 +330,7 @@ class Library:
         _defs.add(qualname)
         return result
 
-    def _register_fake(self, op_name, fn, _stacklevel=1, *, allow_override=False):
+    def _register_fake(self, op_name, fn, _stacklevel=1, *, allow_override=True):
         r"""Registers the fake impl for an operator defined in the library."""
 
         source = torch._library.utils.get_source(_stacklevel + 1)
@@ -228,6 +381,22 @@ class Library:
         handle = entry.torch_dispatch_rules.register(torch_dispatch_class, fn)
         self._registration_handles.append(handle)
 
+    def _resolve_op_name(self, op_name, api_name):
+        """Resolve op_name (str or OpOverload) to a name string."""
+        if isinstance(op_name, str):
+            return op_name
+        elif isinstance(op_name, OpOverload):
+            name = op_name._schema.name
+            overload_name = op_name._schema.overload_name
+            if overload_name:
+                name = name + "." + overload_name
+            return name
+        else:
+            raise RuntimeError(
+                f"{api_name} should be passed either a name or an OpOverload object "
+                f"as the first argument, got {type(op_name)}"
+            )
+
     def _impl_with_aoti_compile(self, op_name, dispatch_key=""):
         r"""Register the operator to use the AOTI-compiled implementation.
 
@@ -239,6 +408,7 @@ class Library:
         Example::
 
             >>> my_lib = Library("aten", "IMPL")
+            >>> warnings.filterwarnings("ignore", message=".*other operators may also be overridden")  # docs: hide
             >>> my_lib._impl_with_aoti_compile("div.Tensor", "CPU")
         """
 
@@ -250,18 +420,7 @@ class Library:
                 f"dispatch_key {dispatch_key} does not have Dense in its keyset"
             )
 
-        if isinstance(op_name, str):
-            name = op_name
-        elif isinstance(op_name, OpOverload):
-            name = op_name._schema.name
-            overload_name = op_name._schema.overload_name
-            if overload_name != "":
-                name = name + "." + overload_name
-        else:
-            raise RuntimeError(
-                "_impl_with_aoti_compile should be passed either a name or an OpOverload object "
-                "as the first argument"
-            )
+        name = self._resolve_op_name(op_name, "_impl_with_aoti_compile")
 
         key = self.ns + "/" + name.split("::")[-1] + "/" + dispatch_key
         if key in _impls:
@@ -283,7 +442,7 @@ class Library:
         self._op_impls.add(key)
 
     def impl(
-        self, op_name, fn, dispatch_key="", *, with_keyset=False, allow_override=False
+        self, op_name, fn, dispatch_key="", *, with_keyset=False, allow_override=True
     ):
         r"""Registers the function implementation for an operator defined in the library.
 
@@ -296,10 +455,9 @@ class Library:
             with_keyset: flag controlling if the current dispatcher call keyset should be passed as the first argument
                          to :attr:`fn` when calling. This should be used to create the appropriate keyset for redispatch calls.
             allow_override: Flag controlling if we want to override an
-                         existing registered kernel implementation. This is by
-                         default off, and will error you're trying to register a
-                         kernel to a dispatch key with a kernel already
-                         registered.
+                         existing registered kernel implementation. This is on
+                         by default; pass ``False`` to error if a kernel is
+                         already registered for this dispatch key.
 
         Example::
             >>> # xdoctest: +SKIP("Requires Python <= 3.11")
@@ -316,17 +474,7 @@ class Library:
         if dispatch_key == "":
             dispatch_key = self.dispatch_key
 
-        if isinstance(op_name, str):
-            name = op_name
-        elif isinstance(op_name, OpOverload):
-            name = op_name._schema.name
-            overload_name = op_name._schema.overload_name
-            if overload_name != "":
-                name = name + "." + overload_name
-        else:
-            raise RuntimeError(
-                "impl should be passed either a name or an OpOverload object as the first argument"
-            )
+        name = self._resolve_op_name(op_name, "impl")
 
         key = self.ns + "/" + name.split("::")[-1] + "/" + dispatch_key
         if (not allow_override) and key in _impls:
@@ -369,6 +517,39 @@ class Library:
 
         _impls.add(key)
         self._op_impls.add(key)
+
+    def register_symm_mem_args(self, op_name, arg_names):
+        r"""Registers which arguments require symmetric memory allocation for an operator.
+
+        This method allows operators to declaratively specify which arguments need
+        symmetric memory treatment. When used with ``torch.compile``, Inductor
+        automatically allocates these arguments in P2P-accessible NVLink memory
+        (``empty_strided_p2p``), enabling zero-copy inter-GPU communication.
+
+        The operator's schema should include a ``group_name`` (``str``) argument.
+        Inductor's ``FallbackKernel._maybe_realize_symm_mem_args`` extracts
+        ``group_name`` at compile time to allocate P2P buffers for the correct
+        process group. Without ``group_name``, the automatic realization is skipped.
+
+        Args:
+            op_name: operator name (along with the overload) or OpOverload object.
+            arg_names: list of argument names that require symmetric memory allocation.
+
+        Example::
+            >>> # xdoctest: +SKIP(reason="illustrative example, not runnable")
+            >>> my_lib = Library("symm_mem", "FRAGMENT")
+            >>> my_lib.define("one_shot_all_reduce(Tensor input, str reduce_op, str group_name) -> Tensor")
+            >>> my_lib.register_symm_mem_args("one_shot_all_reduce", ["input"])
+        """
+        name = self._resolve_op_name(op_name, "register_symm_mem_args")
+        if "::" in name:
+            qualname = name
+        else:
+            qualname = f"{self.ns}::{name}"
+
+        entry = torch._library.simple_registry.singleton.find(qualname)
+        handle = entry.symm_mem_args.register(arg_names)
+        self._registration_handles.append(handle)
 
     def fallback(self, fn, dispatch_key="", *, with_keyset=False):
         r"""Registers the function implementation as the fallback for the given key.
@@ -424,29 +605,41 @@ class Library:
         self._registration_handles.append(handle)
 
     def _destroy(self):
-        if self.m is not None:
-            self.m.reset()
+        # Runs _del_library now and only once, so a later GC of this object
+        # can't evict the torch.ops entry or _defs name of an op since redefined.
+        self._finalizer()
         self.m = None
-        for handle in self._registration_handles:
-            handle.destroy()
-        self._registration_handles.clear()
-        global _impls
-        _impls -= self._op_impls
-        for name in self._op_defs:
-            # Delete the cached torch.ops.ns.foo if it was registered.
-            # Otherwise, accessing it leads to a segfault.
-            # It's possible that we only registered an overload in this Library
-            # and another library owns an alive overload.
-            # That's OK - the next time torch.ops.ns.foo gets called, it'll be
-            # recomputed to point at the right collection of overloads.
-            ns, name_with_overload = name.split("::")
-            name = name_with_overload.split(".")[0]
-            if not hasattr(torch.ops, ns):
-                continue
-            namespace = getattr(torch.ops, ns)
-            if not hasattr(namespace, name):
-                continue
-            delattr(namespace, name)
+
+
+def _clear_torch_ops_cache(op_defs):
+    # Delete the cached torch.ops.ns.foo if it was registered.
+    # Otherwise, accessing it leads to a segfault, or to enumerations
+    # over the namespace (e.g. _collect_all_valid_cia_ops) tripping on
+    # an OpOverloadPacket whose underlying overload was just removed.
+    # It's possible that we only registered an overload in this Library
+    # and another library owns an alive overload.
+    # That's OK - the next time torch.ops.ns.foo gets called, it'll be
+    # recomputed to point at the right collection of overloads.
+    for qualname in op_defs:
+        splits = qualname.split("::")
+        if len(splits) != 2:
+            # Defense-in-depth: this runs in a shutdown-time finalizer that must
+            # never raise, so tolerate any qualname that isn't a clean
+            # "namespace::name" instead of unpacking blindly.
+            continue
+        ns, name_with_overload = splits
+        name = name_with_overload.split(".")[0]
+        if not hasattr(torch.ops, ns):
+            continue
+        namespace = getattr(torch.ops, ns)
+        # Use vars() to check the instance dict directly, avoiding
+        # __getattr__ which calls into C++ via _jit_get_operation.
+        # During interpreter shutdown the C++ runtime may already be
+        # torn down, causing UnicodeDecodeError or segfaults.
+        if name not in vars(namespace):
+            continue
+        delattr(namespace, name)
+        if name in namespace._dir:
             namespace._dir.remove(name)
 
 
@@ -477,6 +670,8 @@ def _del_library(
 
     if m is not None:
         m.reset()
+
+    _clear_torch_ops_cache(op_defs)
 
 
 @contextlib.contextmanager
@@ -518,6 +713,8 @@ def define(qualname, schema, *, lib=None, tags=()):
         schema (str): The schema of the operator. E.g. "(Tensor x) -> Tensor"
             for an op that accepts one Tensor and returns one Tensor. It does
             not contain the operator name (that is passed in ``qualname``).
+            A type may name an imported subclass of a registered opaque type,
+            e.g. an ``enum.Enum`` subclass; it is parsed as the registered type.
         lib (Optional[Library]): If provided, the lifetime of this operator
             will be tied to the lifetime of the Library object.
         tags (Tag | Sequence[Tag]): one or more torch.Tag to apply to this
@@ -549,9 +746,11 @@ def define(qualname, schema, *, lib=None, tags=()):
             f"to be instance of str, got {type(qualname)}"
         )
     namespace, name = torch._library.utils.parse_namespace(qualname)
+    caller = None
     if lib is None:
         lib = Library(namespace, "FRAGMENT")
         _keep_alive.append(lib)
+        caller = (torch._library.utils.caller_module(), lib._site)
     if not NAMELESS_SCHEMA.fullmatch(schema):
         raise ValueError(
             f"define(qualname, schema, ...): expected schema "
@@ -559,6 +758,8 @@ def define(qualname, schema, *, lib=None, tags=()):
             f'got "{schema}"'
         )
     lib.define(name + schema, alias_analysis="", tags=tags)
+    if caller is not None:
+        torch._library.utils.REGISTRATION_CALLERS[qualname, ""] = caller
 
 
 @define.register
@@ -755,6 +956,10 @@ def _impl(
         else:
             for key in keys:
                 use_lib.impl(qualname, func, key)
+        if lib is None:
+            caller = (torch._library.utils.caller_module(), use_lib._site)
+            for key in keys:
+                torch._library.utils.REGISTRATION_CALLERS[qualname, key] = caller
 
     if func is None:
         return register_
@@ -790,6 +995,31 @@ def impl_abstract(qualname, func=None, *, lib=None, _stacklevel=1):
 _op_identifier = Union[
     str, "torch._ops.OpOverload", "torch._library.custom_ops.CustomOpDef"
 ]
+
+
+def _resolve_op_for_registration(
+    op: _op_identifier, registration_name: str
+) -> str | CustomOpDef:
+    if not isinstance(op, (str, OpOverload, CustomOpDef)):
+        raise ValueError(
+            f"{registration_name}({op}): got unexpected type for op: {type(op)}"
+        )
+    if isinstance(op, OpOverload):
+        op = op._name
+    opdef = _maybe_get_opdef(op)
+    if opdef is not None:
+        return opdef
+    if not isinstance(op, str):
+        raise AssertionError(f"op must be str at this point, got {type(op).__name__}")
+    return op
+
+
+def _library_for_registration(namespace: str, lib: Library | None) -> Library:
+    if lib is not None:
+        return lib
+    use_lib = Library(namespace, "FRAGMENT")
+    _keep_alive.append(use_lib)
+    return use_lib
 
 
 def register_kernel(
@@ -842,19 +1072,9 @@ def register_kernel(
 
     """
 
-    if not isinstance(
-        op, (str, torch._ops.OpOverload, torch._library.custom_ops.CustomOpDef)
-    ):
-        raise ValueError(
-            f"register_kernel({op}): got unexpected type for op: {type(op)}"
-        )
-    if isinstance(op, torch._ops.OpOverload):
-        op = op._name
-    opdef = _maybe_get_opdef(op)
-    if opdef is not None:
-        return opdef.register_kernel(device_types, func)
-    if not isinstance(op, str):
-        raise AssertionError(f"op must be str at this point, got {type(op).__name__}")
+    op = _resolve_op_for_registration(op, "register_kernel")
+    if isinstance(op, CustomOpDef):
+        return op.register_kernel(device_types, func)
     if device_types is None:
         device_types = "CompositeExplicitAutograd"
 
@@ -871,11 +1091,12 @@ def register_autocast(
 ):
     r"""Register an autocast dispatch rule for this custom op.
 
-    Valid `device_type` include: "cpu" and "cuda".
+    Valid ``device_type`` values include any device type that supports autocast.
+    See :func:`torch.amp.is_autocast_available` for details.
 
     Args:
         op (str | OpOverload): The operator to register an autocast dispatch rule to.
-        device_type(str):  Device type to use. 'cuda' or 'cpu'.
+        device_type(str):  Device type to use. 'cuda', 'cpu', 'xpu', or any other device type that supports autocast.
             The type is the same as the `type` attribute of a :class:`torch.device`.
             Thus, you may obtain the device type of a tensor using `Tensor.device.type`.
         cast_inputs (:class:`torch.dtype`): When custom op runs in an autocast-enabled region,
@@ -903,30 +1124,20 @@ def register_autocast(
         >>> assert y.dtype == torch.float16
 
     """
-    if not isinstance(
-        op, (str, torch._ops.OpOverload, torch._library.custom_ops.CustomOpDef)
-    ):
-        raise ValueError(
-            f"register_autocast({op}): got unexpected type for op: {type(op)}"
-        )
-    if device_type not in ["cpu", "cuda"]:
-        raise ValueError(f"Unknown device type: {device_type}")
+    op = _resolve_op_for_registration(op, "register_autocast")
+    if not torch._C._is_autocast_available(device_type):
+        raise ValueError(f"Device type '{device_type}' does not support autocast.")
 
-    if isinstance(op, torch._ops.OpOverload):
-        op = op._name
-    opdef = _maybe_get_opdef(op)
-    if opdef is not None:
-        return opdef.register_autocast(device_type, cast_inputs)
-
-    if not isinstance(op, str):
-        raise AssertionError(f"op must be str at this point, got {type(op).__name__}")
+    if isinstance(op, CustomOpDef):
+        return op.register_autocast(device_type, cast_inputs)
     qualname = op
     _op = torch._library.utils.lookup_op(qualname)
 
     namespace, opname = torch._library.utils.parse_namespace(qualname)
-    if lib is None:
-        lib = Library(namespace, "FRAGMENT")
-        _keep_alive.append(lib)
+    use_lib = _library_for_registration(namespace, lib)
+
+    autocast_key = "Autocast" + torch._C._dispatch_key_for_device(device_type)
+    autocast_dispatch_key = getattr(torch._C.DispatchKey, autocast_key)
 
     def _maybe_override_py_impl(op: torch._ops.OpOverload, dispatch_key):
         def inner(kernel):
@@ -936,15 +1147,13 @@ def register_autocast(
 
         return inner
 
-    @_maybe_override_py_impl(_op, torch._C.DispatchKey.AutocastCPU)
-    @_maybe_override_py_impl(_op, torch._C.DispatchKey.AutocastCUDA)
+    @_maybe_override_py_impl(_op, autocast_dispatch_key)
     def _autocast_py_impl(*args, **kwargs):
         if len(kwargs) != 0:
             raise AssertionError("Custom ops do not support kwargs yet.")
-        autocast_keyset = torch._C.DispatchKeySet(
-            torch._C.DispatchKey.AutocastCPU
-        ) | torch._C.DispatchKeySet(torch._C.DispatchKey.AutocastCUDA)
-        with torch._C._ExcludeDispatchKeyGuard(autocast_keyset):
+        with torch._C._ExcludeDispatchKeyGuard(
+            torch._C.DispatchKeySet(autocast_dispatch_key)
+        ):
             return _op(*_cast(args, device_type, cast_inputs))
 
     def kernel(_, *args, **kwargs):
@@ -952,11 +1161,7 @@ def register_autocast(
             raise AssertionError("Custom ops do not support kwargs yet.")
         return _autocast_py_impl(*args, **kwargs)
 
-    if device_type == "cuda":
-        return lib.impl(opname, kernel, "AutocastCUDA", with_keyset=True)
-    else:
-        # device_type is "cpu"
-        return lib.impl(opname, kernel, "AutocastCPU", with_keyset=True)
+    return use_lib.impl(opname, kernel, autocast_key, with_keyset=True)
 
 
 def register_fake(
@@ -966,7 +1171,7 @@ def register_fake(
     *,
     lib: Library | None = None,
     _stacklevel: int = 1,
-    allow_override: bool = False,
+    allow_override: bool = True,
 ):
     r"""Register a FakeTensor implementation ("fake impl") for this operator.
 
@@ -996,12 +1201,11 @@ def register_fake(
         func: Fake tensor implementation.
         lib (Optional[Library]): Library to register the fake tensor to.
         allow_override: Flag controlling if we want to override an
-                        existing registered fake impl. This is by default off,
-                        and will error you're trying to register a fake impl to
-                        an operator that already has a fake impl. This also only
-                        applies if the custom operator was not created via
-                        torch.library.custom_op, as overriding and existing fake
-                        impl is already allowed.
+                        existing registered fake impl. This is on by default;
+                        pass ``False`` to error if the operator already has a
+                        fake impl. This also only applies if the custom operator
+                        was not created via torch.library.custom_op, as
+                        overriding an existing fake impl is already allowed.
 
     Examples:
         >>> import torch
@@ -1042,7 +1246,7 @@ def register_fake(
         >>> @torch.library.register_fake("mylib::custom_nonzero")
         >>> def _(x):
         >>> # Number of nonzero-elements is data-dependent.
-        >>> # Since we cannot peek at the data in an fake impl,
+        >>> # Since we cannot peek at the data in a fake impl,
         >>> # we use the ctx object to construct a new symint that
         >>> # represents the data-dependent size.
         >>>     ctx = torch.library.get_ctx()
@@ -1060,30 +1264,18 @@ def register_fake(
         >>> assert torch.allclose(trace(x), torch.ops.mylib.custom_nonzero(x))
 
     """
-    if not isinstance(
-        op, (str, torch._ops.OpOverload, torch._library.custom_ops.CustomOpDef)
-    ):
-        raise ValueError(f"register_fake({op}): got unexpected type for op: {type(op)}")
-    if isinstance(op, torch._ops.OpOverload):
-        op = op._name
-    opdef = _maybe_get_opdef(op)
-    if opdef is not None:
+    op = _resolve_op_for_registration(op, "register_fake")
+    if isinstance(op, CustomOpDef):
         if func is None:
-            return opdef.register_fake
+            return op.register_fake
         else:
-            return opdef.register_fake(func)
-    if not isinstance(op, str):
-        raise AssertionError(f"op must be str at this point, got {type(op).__name__}")
+            return op.register_fake(func)
 
     stacklevel = _stacklevel
 
     def register(func):
         namespace, op_name = torch._library.utils.parse_namespace(op)
-        if lib is None:
-            use_lib = Library(namespace, "FRAGMENT")
-            _keep_alive.append(use_lib)
-        else:
-            use_lib = lib
+        use_lib = _library_for_registration(namespace, lib)
         use_lib._register_fake(
             op_name, func, _stacklevel=stacklevel + 1, allow_override=allow_override
         )
@@ -1159,6 +1351,17 @@ def register_autograd(
     :class:`torch.autograd.Function`. The semantics of ``backward_fn`` are the
     same as :meth:`torch.autograd.Function.backward`.
 
+    .. warning::
+        The strides of the gradients passed to ``backward_fn`` are undefined:
+        they may not match the strides of the corresponding forward outputs
+        (for example, the backward of :func:`torch.cat` produces gradients
+        that are non-contiguous views into a larger tensor). If
+        ``backward_fn`` calls a kernel that assumes a particular memory
+        layout (such as a raw Triton or CUDA kernel), it must call
+        :meth:`~torch.Tensor.contiguous` on the gradients or handle their
+        strides explicitly. Backward formulas composed of PyTorch operations
+        handle arbitrary strides automatically.
+
     ``setup_context(ctx, inputs, output)`` runs during the forward pass.
     Please save quantities needed for backward onto the ``ctx`` object via
     either :meth:`torch.autograd.function.FunctionCtx.save_for_backward`
@@ -1226,24 +1429,19 @@ def register_autograd(
         >>> assert torch.allclose(grad_x, torch.full_like(x, 3.14))
 
     """
-    if not isinstance(
-        op, (str, torch._ops.OpOverload, torch._library.custom_ops.CustomOpDef)
-    ):
-        raise ValueError(
-            f"register_autograd({op}): got unexpected type for op: {type(op)}"
-        )
-    if isinstance(op, torch._ops.OpOverload):
-        op = op._name
-    opdef = _maybe_get_opdef(op)
-    if opdef is not None:
-        opdef.register_autograd(backward, setup_context=setup_context)
+    op = _resolve_op_for_registration(op, "register_autograd")
+    if isinstance(op, CustomOpDef):
+        op.register_autograd(backward, setup_context=setup_context)
         return
 
-    if not isinstance(op, str):
-        raise AssertionError(f"op must be str at this point, got {type(op).__name__}")
     qualname = op
     op = torch._library.utils.lookup_op(qualname)
     schema = op._schema
+    if _library.utils.is_out(op):
+        raise RuntimeError(
+            f"Cannot register autograd formula for operator tagged with "
+            f"torch.Tag.out: {op}. Out variants do not support autograd."
+        )
     if not _library.utils.is_functional_schema(schema):
         raise RuntimeError(
             f"Cannot register autograd formula for non-functional operator "
@@ -1260,10 +1458,8 @@ def register_autograd(
     info = _library.autograd.Info(backward, setup_context)
     autograd_kernel = _library.autograd.make_autograd_impl(op, info)
     namespace, opname = torch._library.utils.parse_namespace(qualname)
-    if lib is None:
-        lib = Library(namespace, "FRAGMENT")
-        _keep_alive.append(lib)
-    lib.impl(opname, autograd_kernel, "Autograd", with_keyset=True)
+    use_lib = _library_for_registration(namespace, lib)
+    use_lib.impl(opname, autograd_kernel, "Autograd", with_keyset=True)
 
 
 def register_torch_dispatch(
@@ -1318,27 +1514,13 @@ def register_torch_dispatch(
         >>> assert torch.allclose(y, x + 1)
 
     """
-    if not isinstance(
-        op, (str, torch._ops.OpOverload, torch._library.custom_ops.CustomOpDef)
-    ):
-        raise ValueError(
-            f"register_torch_dispatch({op}): got unexpected type for op: {type(op)}"
-        )
-    if isinstance(op, torch._ops.OpOverload):
-        op = op._name
-    opdef = _maybe_get_opdef(op)
-    if opdef is not None:
-        return opdef.register_torch_dispatch(torch_dispatch_class, func)
-    if not isinstance(op, str):
-        raise AssertionError(f"op must be str at this point, got {type(op).__name__}")
+    op = _resolve_op_for_registration(op, "register_torch_dispatch")
+    if isinstance(op, CustomOpDef):
+        return op.register_torch_dispatch(torch_dispatch_class, func)
 
     def register(func):
         namespace, op_name = torch._library.utils.parse_namespace(op)
-        if lib is None:
-            use_lib = Library(namespace, "FRAGMENT")
-            _keep_alive.append(use_lib)
-        else:
-            use_lib = lib
+        use_lib = _library_for_registration(namespace, lib)
         use_lib._register_torch_dispatch_rule(op_name, torch_dispatch_class, func)
         return func
 
@@ -1433,20 +1615,12 @@ def register_vmap(
         keep this in mind.
 
     """
-    if not isinstance(
-        op, (str, torch._ops.OpOverload, torch._library.custom_ops.CustomOpDef)
-    ):
-        raise ValueError(f"register_vmap({op}): got unexpected type for op: {type(op)}")
-    if isinstance(op, torch._ops.OpOverload):
-        op = op._name
-    opdef = _maybe_get_opdef(op)
-    if opdef is not None:
-        return opdef.register_vmap(func)
-    if not isinstance(op, str):
-        raise AssertionError(f"op must be str at this point, got {type(op).__name__}")
+    op = _resolve_op_for_registration(op, "register_vmap")
+    if isinstance(op, CustomOpDef):
+        return op.register_vmap(func)
     qualname = op
-    op = torch._library.utils.lookup_op(qualname)
-    schema = op._schema
+    op_overload = torch._library.utils.lookup_op(qualname)
+    schema = op_overload._schema
     if _library.utils.has_kwarg_only_tensors(schema):
         raise NotImplementedError(
             f"register_vmap with kwarg-only Tensor args. In the original "
@@ -1455,12 +1629,12 @@ def register_vmap(
         )
 
     def register(func):
-        nonlocal op, lib
+        nonlocal lib
 
         namespace, opname = torch._library.utils.parse_namespace(qualname)
+        use_lib = _library_for_registration(namespace, lib)
         if lib is None:
-            lib = Library(namespace, "FRAGMENT")
-            _keep_alive.append(lib)
+            lib = use_lib
 
         from torch._functorch.autograd_function import custom_function_call_vmap_helper
         from torch._functorch.pyfunctorch import retrieve_current_functorch_interpreter
@@ -1471,12 +1645,12 @@ def register_vmap(
                 # pyrefly: ignore[bad-argument-type]
                 interpreter,
                 func,
-                op,
+                op_overload,
                 *args,
                 **kwargs,
             )
 
-        lib.impl(opname, wrapped_func, "FuncTorchBatched", with_keyset=True)
+        use_lib.impl(opname, wrapped_func, "FuncTorchBatched", with_keyset=True)
 
     if func is None:
         return register
@@ -1541,7 +1715,7 @@ def _check_pystubs_once(func, qualname, actual_module_name):
 def get_ctx() -> "torch._library.fake_impl.FakeImplCtx":
     """get_ctx() returns the current AbstractImplCtx object.
 
-    Calling ``get_ctx()`` is only valid inside of an fake impl
+    Calling ``get_ctx()`` is only valid inside of a fake impl
     (see :func:`torch.library.register_fake` for more usage details.
     """
     return torch._library.fake_impl.global_ctx_getter()
@@ -1670,6 +1844,10 @@ def opcheck(
       running the operator on real tensors and the result of running
       the operator on FakeTensors and checks that they have the same
       Tensor metadata (sizes/strides/dtype/device/etc).
+    - test_symbolic_faketensor: Experimental. If an explicit Meta/Fake kernel
+      can run with symbolic Tensor input sizes without adding shape guards.
+      Size constraints must use torch._check or TORCH_SYM_CHECK. This opt-in
+      check does not validate output metadata.
     - test_aot_dispatch_dynamic: If the operator has correct behavior
       with PyTorch compilation APIs (torch.compile/export/FX).
       This checks that the outputs (and gradients, if applicable) are the
@@ -1691,7 +1869,12 @@ def opcheck(
             found in torch.ops.* (e.g. torch.ops.aten.sin, torch.ops.mylib.foo)
         args: The args to the operator
         kwargs: The kwargs to the operator
-        test_utils: Tests that we should run. Default: all of them.
+        test_utils: Tests that we should run. By default, this runs
+            ``"test_schema"``, ``"test_autograd_registration"``,
+            ``"test_faketensor"``, and ``"test_aot_dispatch_dynamic"``.
+            ``"ALL"`` also runs ``"test_aot_dispatch_static"``. Experimental
+            checks, such as ``"test_symbolic_faketensor"``, must be specified
+            explicitly.
             Example: ("test_schema", "test_faketensor")
         raise_exception: If we should raise an exception on the first
             error. If False, we will return a dict with information

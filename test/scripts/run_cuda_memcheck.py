@@ -173,7 +173,7 @@ async def run1(coroutine_id):
         )
         try:
             stdout, stderr = await asyncio.wait_for(proc.communicate(), args.timeout)
-        except asyncio.TimeoutError:
+        except TimeoutError:
             print("Timeout:", test, file=logfile)
             proc.kill()
             if args.ci and not args.nohang:
@@ -204,5 +204,4 @@ async def main():
 
 
 if __name__ == "__main__":
-    loop = asyncio.get_event_loop()
-    loop.run_until_complete(main())
+    asyncio.run(main())

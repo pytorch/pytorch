@@ -8,7 +8,7 @@ import platform
 import timeit
 from collections import namedtuple
 from dataclasses import asdict, dataclass
-from typing import Any, Optional
+from typing import Any
 
 import benchmark_utils
 
@@ -112,6 +112,17 @@ def _build_test(
                     keep_config = False
                     break
 
+            if "mps" in attr.values():
+                if not torch.backends.mps.is_available():
+                    keep_config = False
+                    break
+
+            # same for 'xpu': skip configs that target XPU on machines without XPU support
+            if "xpu" in attr.values():
+                if not torch.xpu.is_available():
+                    keep_config = False
+                    break
+
             test_attrs.update(attr)
 
         if not keep_config:
@@ -165,6 +176,7 @@ def _build_test(
             # performance issue.
             new_op = copy.deepcopy(op)
             new_op.init(**init_dict)
+            new_op.extract_inputs_tuple()
             # Input name index will start from input1
             input_name = i + 1
             yield _create_test(
@@ -193,12 +205,7 @@ class BenchmarkRunner:
         self.multiplier = 2
         self.predefined_minimum_secs = 1
         self.max_iters = 1e6
-        self.use_jit = args.use_jit
         self.use_compile = args.use_compile
-        if self.use_jit and self.use_compile:
-            raise ValueError(
-                "use_jit and use_compile are mutually exclusive, please specify one."
-            )
         self.num_runs = args.num_runs
         self.print_per_iter = False
         self.output_csv = args.output_csv
@@ -249,9 +256,7 @@ class BenchmarkRunner:
                     )
                 )
         else:
-            print(
-                f"# Mode: {'JIT' if self.use_jit else 'Compile' if self.use_compile else 'Eager'}"
-            )
+            print(f"# Mode: {'Compile' if self.use_compile else 'Eager'}")
             print(
                 f"# Name: {test_case.test_config.test_name}\n# Input: {test_case.test_config.input_config}"
             )
@@ -285,9 +290,7 @@ class BenchmarkRunner:
         out = {
             "test_name": test_case.test_config.test_name,
             "input_config": test_case.test_config.input_config,
-            "runtime": (
-                "JIT" if self.use_jit else "Compile" if self.use_compile else "Eager"
-            ),
+            "runtime": "Compile" if self.use_compile else "Eager",
             "run": "Backward" if test_case.test_config.run_backward else "Forward",
             "latency": round(results["reported_run_time_us"][0], 3),
             "latency unit": "us",
@@ -353,26 +356,24 @@ class BenchmarkRunner:
 
     def _launch_forward(self, test_case, iters, print_per_iter):
         """Use Python's timeit module to measure execution time (unit: second)."""
-        cuda_sync = "cuda" in test_case.test_config.test_name
+        test_name = test_case.test_config.test_name
+        gpu_sync = ("cuda" in test_name) or ("xpu" in test_name)
         func = test_case.run_forward
-        if self.use_jit:
-            func = test_case.run_jit_forward
         if self.use_compile:
             func = test_case.run_compile_forward
 
-        if not cuda_sync:
+        if not gpu_sync:
             forward_time = timeit.timeit(
-                functools.partial(func, iters, print_per_iter, cuda_sync), number=1
+                functools.partial(func, iters, print_per_iter, gpu_sync), number=1
             )
             return forward_time
-        # Stable timing with Timer
         timer = Timer(
-            stmt="func(iters, print_per_iter, cuda_sync)",
+            stmt="func(iters, print_per_iter, gpu_sync)",
             globals={
                 "func": func,
                 "iters": iters,
                 "print_per_iter": print_per_iter,
-                "cuda_sync": cuda_sync,
+                "gpu_sync": gpu_sync,
             },
         )
         result = timer.adaptive_autorange(min_run_time=0.0001)
@@ -382,12 +383,22 @@ class BenchmarkRunner:
         """This function runs forward path of an op to get an output. Then the backward path is executed
         and the execution time is reported
         """
-        test_case.run_forward(num_runs=1, print_per_iter=False, cuda_sync=False)
+        test_name = test_case.test_config.test_name
+        gpu_sync = ("cuda" in test_name) or ("xpu" in test_name)
+        test_case.run_forward(num_runs=1, print_per_iter=False, gpu_sync=gpu_sync)
         test_case._output_mean()
-        backward_time = timeit.timeit(
-            functools.partial(test_case.run_backward, iters, print_per_iter), number=1
+
+        timer = Timer(
+            stmt="test_case.run_backward(iters, print_per_iter, gpu_sync)",
+            globals={
+                "test_case": test_case,
+                "iters": iters,
+                "print_per_iter": print_per_iter,
+                "gpu_sync": gpu_sync,
+            },
         )
-        return backward_time
+        result = timer.adaptive_autorange(min_run_time=0.0001)
+        return result.median * iters
 
     def _measure_metrics(self, launch_test, test_case, iters, print_per_iter):
         """
@@ -408,14 +419,16 @@ class BenchmarkRunner:
             device_module = torch.get_device_module(device.type)
         # TODO: add support for cpu memory measurement
         while True:
-            if hasattr(device_module, "reset_peak_memory_stats"):
-                device_module.reset_peak_memory_stats(device)
+            if device_module is not None:
+                if hasattr(device_module, "reset_peak_memory_stats"):
+                    device_module.reset_peak_memory_stats(device)
             run_time_sec = launch_test(test_case, iters, print_per_iter)
-            if hasattr(device_module, "synchronize"):
-                device_module.synchronize(device)
+            if device_module is not None:
+                device_module.synchronize()
             # Memory measurement process
-            if hasattr(device_module, "max_memory_allocated"):
-                peak_memory = device_module.max_memory_allocated(device)
+            if device_module is not None:
+                if hasattr(device_module, "max_memory_allocated"):
+                    peak_memory = device_module.max_memory_allocated(device)
             curr_test_total_time += run_time_sec
             # Analyze time after each run to decide if the result is stable
             results_are_significant = self._iteration_result_is_significant(
@@ -429,13 +442,7 @@ class BenchmarkRunner:
             time_trace.append(report_run_time)
             # Print out the time spent in each epoch in ms
             if self.args.report_aibench:
-                mode = (
-                    "JIT"
-                    if self.use_jit
-                    else "Compile"
-                    if self.use_compile
-                    else "Eager"
-                )
+                mode = "Compile" if self.use_compile else "Eager"
                 test_name = "_".join(
                     [test_case.framework, test_case.test_config.test_name, mode]
                 )
@@ -598,7 +605,7 @@ class BenchmarkRunner:
             @dataclass
             class BenchmarkInfo:
                 name: str
-                mode: Optional[str]
+                mode: str | None
                 dtype: str
                 extra_info: dict[str, Any]
 
@@ -614,7 +621,7 @@ class BenchmarkRunner:
                 name: str
                 unit: str
                 benchmark_values: list[float]
-                target_value: Optional[float]
+                target_value: float | None
 
             @dataclass
             class BenchmarkRecord:

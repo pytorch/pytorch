@@ -19,7 +19,7 @@ import sys
 import warnings
 from collections.abc import Callable
 from enum import Enum
-from typing import Any, Optional, TypeVar
+from typing import Any, TypeVar
 from typing_extensions import ParamSpec
 
 import torch
@@ -341,7 +341,7 @@ def _check_trace(
 
             for name, data in inputs.items():
                 copied_dict[name] = _clone_inputs(data)
-            check_mod = torch.jit.trace_module(
+            check_mod = torch.jit._trace.trace_module(
                 getattr(func, "__self__", func),
                 copied_dict,
                 check_trace=False,
@@ -362,7 +362,7 @@ def _check_trace(
                 inputs = (inputs,)
         else:
             if example_inputs_is_kwarg:
-                check_mod = torch.jit.trace(
+                check_mod = torch.jit._trace.trace(
                     func,
                     check_trace=False,
                     strict=strict,
@@ -372,7 +372,7 @@ def _check_trace(
                     _store_inputs=False,
                 )
             else:
-                check_mod = torch.jit.trace(
+                check_mod = torch.jit._trace.trace(
                     func,
                     _clone_inputs(inputs),
                     check_trace=False,
@@ -501,7 +501,7 @@ def _check_trace(
             if len(nondeterm_ops) > 0:
                 nondeterministic_ops_warning = "Trace had nondeterministic nodes. "
                 nondeterministic_ops_warning += (
-                    "Did you forget call .eval() on your model? Nodes:\n"
+                    "Did you forget to call .eval() on your model? Nodes:\n"
                 )
                 nondeterministic_ops_warning += "\n".join(
                     [indent(str(op)) for op in nondeterm_ops][:20]
@@ -610,7 +610,7 @@ class TracerWarning(Warning):
         warnings.filterwarnings("ignore", "torch::jit::fuser::cuda")
 
 
-# We ignore the tracer warnings coming form inside the library, because all our shape
+# We ignore the tracer warnings coming from inside the library, because all our shape
 # checks in nn will trigger them.
 TracerWarning.ignore_lib_warnings()
 torch._C._tracer_warn_use_python()
@@ -661,7 +661,7 @@ def analyze_ts_result_with_export_result(export, trace):
         if type(orig) is not type(loaded):
             return False
 
-        if isinstance(orig, torch._subclasses.FakeTensor):
+        if torch._subclasses.fake_tensor.is_fake_tensor(orig):
             # Skip for FakeTensor.
             return True
         elif isinstance(orig, torch.Tensor):
@@ -953,59 +953,19 @@ def trace(
         ``nn.Module``.  If ``func`` is a standalone function, ``trace``
         returns `ScriptFunction`.
 
-    Example (tracing a function):
-
-    .. testcode::
-
-        import torch
-
-        def foo(x, y):
-            return 2 * x + y
-
-        # Run `foo` with the provided inputs and record the tensor operations
-        traced_foo = torch.jit.trace(foo, (torch.rand(3), torch.rand(3)))
-
-        # `traced_foo` can now be run with the TorchScript interpreter or saved
-        # and loaded in a Python-free environment
-
-    Example (tracing an existing module)::
-
-        import torch
-        import torch.nn as nn
-
-
-        class Net(nn.Module):
-            def __init__(self) -> None:
-                super().__init__()
-                self.conv = nn.Conv2d(1, 1, 3)
-
-            def forward(self, x):
-                return self.conv(x)
-
-
-        n = Net()
-        example_weight = torch.rand(1, 1, 3, 3)
-        example_forward_input = torch.rand(1, 1, 3, 3)
-
-        # Trace a specific method and construct `ScriptModule` with
-        # a single `forward` method
-        module = torch.jit.trace(n.forward, example_forward_input)
-
-        # Trace a module (implicitly traces `forward`) and construct a
-        # `ScriptModule` with a single `forward` method
-        module = torch.jit.trace(n, example_forward_input)
-
     """
     if sys.version_info >= (3, 14):
         warnings.warn(
             "`torch.jit.trace` is not supported in Python 3.14+ and may break. "
             "Please switch to `torch.compile` or `torch.export`.",
-            DeprecationWarning,
+            FutureWarning,
+            stacklevel=2,
         )
     else:
         warnings.warn(
             "`torch.jit.trace` is deprecated. Please switch to `torch.compile` or `torch.export`.",
-            DeprecationWarning,
+            FutureWarning,
+            stacklevel=2,
         )
     if not _enabled:
         return func
@@ -1037,7 +997,7 @@ def trace(
     return traced_func
 
 
-_trace_module_map: Optional[dict[Any, Any]] = None
+_trace_module_map: dict[Any, Any] | None = None
 
 
 def trace_module(
@@ -1139,12 +1099,14 @@ def trace_module(
         warnings.warn(
             "`torch.jit.trace_method` is not supported in Python 3.14+ and may break. "
             "Please switch to `torch.compile` or `torch.export`.",
-            DeprecationWarning,
+            FutureWarning,
+            stacklevel=2,
         )
     else:
         warnings.warn(
             "`torch.jit.trace_method` is deprecated. Please switch to `torch.compile` or `torch.export`.",
-            DeprecationWarning,
+            FutureWarning,
+            stacklevel=2,
         )
     if not _enabled:
         return mod
@@ -1426,11 +1388,6 @@ def _get_trace_graph(
         kwargs (dict): the keyword arguments to pass to the function/module
             to be traced.
 
-    Example (trace a cell):
-
-    .. testcode::
-
-        trace = torch.jit.trace(nn.LSTMCell(), (input, hidden))
     """
     if kwargs is None:
         kwargs = {}

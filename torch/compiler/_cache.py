@@ -6,7 +6,7 @@ from collections import defaultdict
 from collections.abc import Generator
 from contextlib import contextmanager
 from itertools import chain
-from typing import Any, Optional
+from typing import Any
 
 from torch.utils._appending_byte_serializer import (
     AppendingByteSerializer,
@@ -48,6 +48,11 @@ class CacheArtifact(ABC):
     @abstractmethod
     def populate_cache(self) -> None:
         pass
+
+    @staticmethod
+    def populate_first() -> bool:
+        """Whether populate_caches must populate this artifact before others."""
+        return False
 
     @staticmethod
     def type() -> str:
@@ -171,6 +176,23 @@ def _deserialize_single_cache(
 CacheArtifactsResult = dict[str, list[CacheArtifact]]
 
 
+@dataclasses.dataclass(frozen=True)
+class CacheArtifactRecorder:
+    """
+    Shared entry point for cache implementations to record artifacts.
+    """
+
+    artifact_type: str
+    key: str
+
+    def record(self, content: Any) -> None:
+        CacheArtifactManager.record_artifact(self.artifact_type, self.key, content)
+
+    def record_if_present(self, content: Any | None) -> None:
+        if content is not None:
+            self.record(content)
+
+
 class CacheArtifactManager:
     """
     Lightweight manager class for collecting and processing cache artifacts for
@@ -178,7 +200,7 @@ class CacheArtifactManager:
 
     Intended Lifecycle:
     - Execute code via torch.compile, this will call
-        CacheArtifactManager.record_artifact on each cache artifact
+        CacheArtifactRecorder.record on each cache artifact
     - Call CacheArtifactManager.serialize to convert all the cache artifacts
         to portable format
     - Call CacheArtifactManager.deserialize to hot load the cache artifacts on
@@ -190,7 +212,7 @@ class CacheArtifactManager:
 
     # Protected by the compile_lock
     _new_cache_artifacts: CacheArtifactsResult = defaultdict(list)
-    # Keep a separate seen artifacts list to make avoid unnecessary duplicates
+    # Keep a separate seen artifacts list to avoid unnecessary duplicates
     # This list will not be cleared between serialize() calls
     _seen_artifacts: OrderedSet[CacheArtifact] = OrderedSet()
     # When serialize() is called, artifacts are transferred from _cache_artifacts to
@@ -242,7 +264,7 @@ class CacheArtifactManager:
         artifact = CacheArtifactFactory.encode_create(artifact_type, key, content)
         if artifact in cls._seen_artifacts:
             return
-        log.debug("Recording %s", str(artifact))
+        log.debug("Recording %s", artifact)
         cls._new_cache_artifacts[artifact_type].append(artifact)
         cls._seen_artifacts.add(artifact)
 
@@ -254,7 +276,7 @@ class CacheArtifactManager:
         return len(cls._new_cache_artifacts) != 0
 
     @classmethod
-    def serialize(cls) -> Optional[tuple[bytes, CacheInfo]]:
+    def serialize(cls) -> tuple[bytes, CacheInfo] | None:
         """
         Converts the "mega" list into portable format
         """
@@ -263,7 +285,7 @@ class CacheArtifactManager:
             cls._cache_info.add(artifact)
 
         if cls._cache_info.empty():
-            # If there are not artifacts, dont just return bytes with
+            # If there are no artifacts, don't just return bytes with
             # version.
             return None
 
@@ -280,7 +302,7 @@ class CacheArtifactManager:
         return None
 
     @staticmethod
-    def deserialize(serialized_artifacts: bytes) -> Optional[CacheArtifactsResult]:
+    def deserialize(serialized_artifacts: bytes) -> CacheArtifactsResult | None:
         """
         Converts the portable format back into CacheArtifacts
         """
@@ -301,7 +323,11 @@ class CacheArtifactManager:
     @staticmethod
     def populate_caches(artifacts: CacheArtifactsResult) -> CacheInfo:
         info = CacheInfo()
-        for artifact in chain(*artifacts.values()):
+        ordered = sorted(
+            chain(*artifacts.values()),
+            key=lambda artifact: not artifact.populate_first(),
+        )
+        for artifact in ordered:
             log.debug("writing: %s", artifact)
             info.add(artifact)
             artifact.populate_cache()
@@ -322,4 +348,7 @@ class CacheArtifactManager:
         from torch._inductor.codecache import InductorCacheArtifact  # noqa: F401
         from torch._inductor.runtime.autotune_cache import (  # noqa: F401
             AutotuneCacheArtifact,
+        )
+        from torch.compiler._runtime_cache import (  # noqa: F401
+            TritonRuntimeCacheArtifact,
         )

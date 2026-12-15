@@ -1,6 +1,7 @@
 #include <torch/csrc/jit/frontend/script_type_parser.h>
 
 #include <ATen/core/type_factory.h>
+#include <c10/util/FbcodeMaps.h>
 #include <torch/csrc/jit/frontend/parser.h>
 #include <torch/csrc/jit/ir/ir.h>
 #include <torch/custom_class.h>
@@ -46,6 +47,7 @@ TypePtr ScriptTypeParser::subscriptToType(
       return TupleType::create({});
     }
     std::vector<TypePtr> subscript_expr_types;
+    subscript_expr_types.reserve(subscript.subscript_exprs().size());
     for (auto expr : subscript.subscript_exprs()) {
       subscript_expr_types.emplace_back(parseTypeFromExprImpl(expr));
     }
@@ -129,7 +131,7 @@ std::optional<std::pair<TypePtr, int32_t>> ScriptTypeParser::parseBroadcastList(
     constexpr auto _size_suffix = "_t";
     constexpr auto _size_n_len = 9; // strlen("_size_X_t")
     constexpr auto _size_prefix_len = 6; // strlen("_size_");
-    if (name.find(_size_prefix) == 0 && name.length() == _size_n_len &&
+    if (name.starts_with(_size_prefix) && name.length() == _size_n_len &&
         name.find(_size_suffix) == _size_prefix_len + 1 &&
         ::isdigit(name[_size_prefix_len])) {
       int n = name[_size_prefix_len] - '0';
@@ -145,7 +147,7 @@ std::optional<std::pair<TypePtr, int32_t>> ScriptTypeParser::parseBroadcastList(
   auto var = Var(subscript.value());
   auto subscript_exprs = subscript.subscript_exprs();
 
-  // handle the case where the BroadcastingList is wrapped in a Optional type
+  // handle the case where the BroadcastingList is wrapped in an Optional type
   if (var.name().name() == "Optional") {
     auto broadcast_list = parseBroadcastList(subscript_exprs[0]);
     if (broadcast_list) {
@@ -154,7 +156,7 @@ std::optional<std::pair<TypePtr, int32_t>> ScriptTypeParser::parseBroadcastList(
     } else {
       return std::nullopt;
     }
-  } else if (var.name().name().find("BroadcastingList") != 0) {
+  } else if (!var.name().name().starts_with("BroadcastingList")) {
     return std::nullopt;
   }
 
@@ -225,7 +227,7 @@ std::optional<std::string> ScriptTypeParser::parseBaseTypeName(
         // Otherwise, it's a fully qualified class name
         return collectQualname(select);
       }
-    } break;
+    }
   }
   return std::nullopt;
 }
@@ -266,7 +268,7 @@ TypePtr ScriptTypeParser::parseTypeFromExprImpl(const Expr& expr) const {
 
     // Check if the type is a custom class. This is done by checking
     // if type_name starts with "torch.classes."
-    if (type_name.find("torch.classes.") == 0) {
+    if (type_name.starts_with("torch.classes.")) {
       auto custom_class_type = getCustomClass("__torch__." + type_name);
       return custom_class_type;
     }
@@ -275,13 +277,13 @@ TypePtr ScriptTypeParser::parseTypeFromExprImpl(const Expr& expr) const {
     // custom classes of type torch.classes.cuda.Stream and
     // torch.classes.cuda.Event respectively. Return the respective
     // custom class types for these two cases.
-    if (type_name.find("torch.cuda.Stream") == 0) {
+    if (type_name.starts_with("torch.cuda.Stream")) {
       auto custom_class_type =
           getCustomClass("__torch__.torch.classes.cuda.Stream");
       return custom_class_type;
     }
 
-    if (type_name.find("torch.cuda.Event") == 0) {
+    if (type_name.starts_with("torch.cuda.Event")) {
       auto custom_class_type =
           getCustomClass("__torch__.torch.classes.cuda.Event");
       return custom_class_type;
@@ -293,7 +295,7 @@ TypePtr ScriptTypeParser::parseTypeFromExprImpl(const Expr& expr) const {
       }
     }
 
-    throw ErrorReport(expr) << "Unknown type name '" << type_name << "'";
+    throw ErrorReport(expr) << "Unknown type name '" << type_name << '\'';
   } else if (auto name = parseBaseTypeName(expr)) {
     auto itr = string_to_type_lut().find(*name);
     if (itr != string_to_type_lut().end()) {
@@ -309,7 +311,7 @@ TypePtr ScriptTypeParser::parseTypeFromExprImpl(const Expr& expr) const {
       return custom_class_type;
     }
 
-    throw ErrorReport(expr) << "Unknown type name '" << *name << "'";
+    throw ErrorReport(expr) << "Unknown type name '" << *name << '\'';
   }
   throw ErrorReport(expr.range())
       << "Expression of type " << kindToString(expr.kind())
@@ -319,6 +321,39 @@ TypePtr ScriptTypeParser::parseTypeFromExprImpl(const Expr& expr) const {
 TypePtr ScriptTypeParser::parseType(const std::string& str) {
   Parser p(std::make_shared<Source>(str));
   return parseTypeFromExpr(p.parseExp());
+}
+
+// NOTE [ Cached type string parsing ]
+// Parsing a type string runs the full TorchScript lexer and parser. The
+// Unpickler uses this on every type-tagged container, and jit::unpickle builds
+// a fresh Unpickler per message, so its instance-level cache cannot amortize
+// parsing across messages. With no resolver the result depends only on the
+// string and the custom-class registry. Newly built container types are never
+// mutated after construction, and builtin singletons and registered custom
+// classes were already shared, so handing out the same TypePtr is safe.
+//
+// The cache is per thread so hits take no lock. Strings come from untrusted
+// payloads: entries and key length are bounded, and at capacity new strings
+// are parsed but not retained. A null result (a custom class that is not
+// registered yet) is not cached so a later registration is observed.
+TypePtr ScriptTypeParser::parseTypeCached(const std::string& str) {
+#ifdef ENABLE_RECORD_KERNEL_FUNCTION_DTYPE
+  // Model tracing records every custom-class lookup; a cache hit would hide it.
+  return ScriptTypeParser().parseType(str);
+#else
+  static constexpr size_t kMaxCachedTypes = 1024;
+  static constexpr size_t kMaxCachedTypeStringBytes = 4096;
+  thread_local c10::FastMap<std::string, TypePtr> cache;
+  if (auto it = cache.find(str); it != cache.end()) {
+    return it->second;
+  }
+  auto type = ScriptTypeParser().parseType(str);
+  if (type && str.size() <= kMaxCachedTypeStringBytes &&
+      cache.size() < kMaxCachedTypes) {
+    cache.emplace(str, type);
+  }
+  return type;
+#endif
 }
 
 std::vector<IValue> ScriptTypeParser::evaluateDefaults(
@@ -370,8 +405,8 @@ std::vector<IValue> ScriptTypeParser::evaluateDefaults(
   // we are going to log all the calls for GraphFunction::run. The logging was
   // noisy we also call GraphFunction::run for the default value evaluation
   // which generates a lot of useless log samples. Therefore as a workaround we
-  // just directly use the executor API which avoids this placing producing
-  // un-necessary log entries.
+  // just directly use the executor API which avoids producing
+  // unnecessary log entries.
   gf->get_executor().run(stack);
   return stack.at(0).toTupleRef().elements().vec();
 }

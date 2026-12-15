@@ -13,7 +13,6 @@
 #include <ATen/ops/zeros.h>
 #endif
 
-#include <ATen/Config.h>
 #include <ATen/cuda/Exceptions.h>
 #include <ATen/native/cudnn/ConvShared.h>
 #include <ATen/cuda/CUDAGraphsUtils.cuh>
@@ -22,7 +21,6 @@
 #include <vector>
 
 #include <ATen/cudnn/Types.h>
-#include <ATen/cudnn/Utils.h>
 #include <ATen/native/utils/ParamsHash.h>
 
 #include <ATen/TensorUtils.h>
@@ -32,9 +30,7 @@
 #include <cstdint>
 #include <functional>
 #include <iterator>
-#include <memory>
 #include <mutex>
-#include <sstream>
 #include <unordered_map>
 
 // Note [behavior of cudnnFind and cudnnGet]
@@ -104,18 +100,24 @@ std::ostream& operator<<(std::ostream& out, const ConvolutionArgs& args) {
 //
 // ---------------------------------------------------------------------
 
+struct BenchmarkCacheKey {
+  ConvolutionParams params;
+  // cuDNN's y is the forward output or grad_output in backward operations.
+  int64_t output_strides[2 + max_dim];
+};
+
 // TODO: Use something less heavy duty than a big honking mutex
 template <typename T>
 struct BenchmarkCache {
   std::mutex mutex;
   std::unordered_map<
-      ConvolutionParams,
+      BenchmarkCacheKey,
       T,
-      ParamsHash<ConvolutionParams>,
-      ParamsEqual<ConvolutionParams>>
+      ParamsHash<BenchmarkCacheKey>,
+      ParamsEqual<BenchmarkCacheKey>>
       map;
 
-  bool find(const ConvolutionParams& params, T* results) {
+  bool find(const BenchmarkCacheKey& params, T* results) {
     std::lock_guard<std::mutex> guard(mutex);
     auto it = map.find(params);
     if (it == map.end()) {
@@ -125,7 +127,7 @@ struct BenchmarkCache {
     return true;
   }
 
-  void insert(const ConvolutionParams& params, const T& results) {
+  void insert(const BenchmarkCacheKey& params, const T& results) {
     std::lock_guard<std::mutex> guard(mutex);
     map[params] = results;
   }
@@ -241,7 +243,8 @@ template <typename perf_t>
 std::vector<perf_t> getValidAlgorithms(
     perf_t* perfResults,
     const ConvolutionArgs& args,
-    int n_algo) {
+    int n_algo,
+    bool allow_empty = false) {
   std::vector<perf_t> result;
   result.reserve(n_algo);
   for (const auto i : c10::irange(n_algo)) {
@@ -256,10 +259,19 @@ std::vector<perf_t> getValidAlgorithms(
       }
     }
   }
+  if (allow_empty && result.empty()) {
+    return result;
+  }
   TORCH_CHECK(
       result.size() > 0, "no valid convolution algorithms available in CuDNN");
   return result;
 }
+
+template <typename perf_t>
+struct AlgorithmSearchResult {
+  std::vector<perf_t> perfResults;
+  int perf_count;
+};
 
 template <>
 struct algorithm_search<cudnnConvolutionFwdAlgoPerf_t> {
@@ -272,9 +284,10 @@ struct algorithm_search<cudnnConvolutionFwdAlgoPerf_t> {
     return fwd_algos;
   }
 
-  static std::vector<perf_t> findAlgorithms(
+  static AlgorithmSearchResult<perf_t> findAlgorithms(
       const ConvolutionArgs& args,
-      bool benchmark) {
+      bool benchmark,
+      bool get_all_algorithms = false) {
     static const algo_t algos[] = {
         CUDNN_CONVOLUTION_FWD_ALGO_GEMM,
         CUDNN_CONVOLUTION_FWD_ALGO_FFT,
@@ -292,6 +305,7 @@ struct algorithm_search<cudnnConvolutionFwdAlgoPerf_t> {
     int perf_count;
     c10::SmallVector<perf_t, CUDNN_CONVOLUTION_FWD_ALGO_COUNT> perf_results;
     if (!benchmark) {
+      const auto requested_algo_count = get_all_algorithms ? num_algos : 1;
       AT_CUDNN_CHECK_WITH_SHAPES(
           cudnnGetConvolutionForwardAlgorithm_v7(
               args.handle,
@@ -299,7 +313,7 @@ struct algorithm_search<cudnnConvolutionFwdAlgoPerf_t> {
               args.wdesc.desc(),
               args.cdesc.desc(),
               args.odesc.desc(),
-              num_algos,
+              requested_algo_count,
               &perf_count,
               perf_results.data()),
           args);
@@ -329,7 +343,13 @@ struct algorithm_search<cudnnConvolutionFwdAlgoPerf_t> {
       // memory, e.g. a few GBs.
       c10::cuda::CUDACachingAllocator::emptyCache();
     }
-    return getValidAlgorithms<perf_t>(perf_results.data(), args, perf_count);
+    return AlgorithmSearchResult<perf_t>{
+        getValidAlgorithms<perf_t>(
+            perf_results.data(),
+            args,
+            perf_count,
+            !benchmark && !get_all_algorithms),
+        perf_count};
   }
 
   static void getWorkspaceSize(
@@ -359,9 +379,10 @@ struct algorithm_search<cudnnConvolutionBwdDataAlgoPerf_t> {
     return bwd_data_algos;
   }
 
-  static std::vector<perf_t> findAlgorithms(
+  static AlgorithmSearchResult<perf_t> findAlgorithms(
       const ConvolutionArgs& args,
-      bool benchmark) {
+      bool benchmark,
+      bool get_all_algorithms = false) {
     static const algo_t algos[] = {
         CUDNN_CONVOLUTION_BWD_DATA_ALGO_0,
         CUDNN_CONVOLUTION_BWD_DATA_ALGO_1,
@@ -377,6 +398,7 @@ struct algorithm_search<cudnnConvolutionBwdDataAlgoPerf_t> {
     c10::SmallVector<perf_t, CUDNN_CONVOLUTION_BWD_DATA_ALGO_COUNT>
         perf_results;
     if (!benchmark) {
+      const auto requested_algo_count = get_all_algorithms ? num_algos : 1;
       AT_CUDNN_CHECK_WITH_SHAPES(
           cudnnGetConvolutionBackwardDataAlgorithm_v7(
               args.handle,
@@ -384,7 +406,7 @@ struct algorithm_search<cudnnConvolutionBwdDataAlgoPerf_t> {
               args.odesc.desc(),
               args.cdesc.desc(),
               args.idesc.desc(),
-              num_algos,
+              requested_algo_count,
               &perf_count,
               perf_results.data()),
           args);
@@ -414,7 +436,13 @@ struct algorithm_search<cudnnConvolutionBwdDataAlgoPerf_t> {
       // memory, e.g. a few GBs.
       c10::cuda::CUDACachingAllocator::emptyCache();
     }
-    return getValidAlgorithms<perf_t>(perf_results.data(), args, perf_count);
+    return AlgorithmSearchResult<perf_t>{
+        getValidAlgorithms<perf_t>(
+            perf_results.data(),
+            args,
+            perf_count,
+            !benchmark && !get_all_algorithms),
+        perf_count};
   }
 
   static void getWorkspaceSize(
@@ -445,9 +473,10 @@ struct algorithm_search<cudnnConvolutionBwdFilterAlgoPerf_t> {
     return bwd_filter_algos;
   }
 
-  static std::vector<perf_t> findAlgorithms(
+  static AlgorithmSearchResult<perf_t> findAlgorithms(
       const ConvolutionArgs& args,
-      bool benchmark) {
+      bool benchmark,
+      bool get_all_algorithms = false) {
     static const algo_t algos[] = {
         CUDNN_CONVOLUTION_BWD_FILTER_ALGO_0,
         CUDNN_CONVOLUTION_BWD_FILTER_ALGO_1,
@@ -466,6 +495,7 @@ struct algorithm_search<cudnnConvolutionBwdFilterAlgoPerf_t> {
         perf_results;
     int perf_count;
     if (!benchmark) {
+      const auto requested_algo_count = get_all_algorithms ? num_algos : 1;
       AT_CUDNN_CHECK_WITH_SHAPES(
           cudnnGetConvolutionBackwardFilterAlgorithm_v7(
               args.handle,
@@ -473,7 +503,7 @@ struct algorithm_search<cudnnConvolutionBwdFilterAlgoPerf_t> {
               args.odesc.desc(),
               args.cdesc.desc(),
               args.wdesc.desc(),
-              num_algos,
+              requested_algo_count,
               &perf_count,
               perf_results.data()),
           args);
@@ -503,7 +533,13 @@ struct algorithm_search<cudnnConvolutionBwdFilterAlgoPerf_t> {
       // memory, e.g. a few GBs.
       c10::cuda::CUDACachingAllocator::emptyCache();
     }
-    return getValidAlgorithms<perf_t>(perf_results.data(), args, perf_count);
+    return AlgorithmSearchResult<perf_t>{
+        getValidAlgorithms<perf_t>(
+            perf_results.data(),
+            args,
+            perf_count,
+            !benchmark && !get_all_algorithms),
+        perf_count};
   }
 
   static void getWorkspaceSize(
@@ -551,10 +587,23 @@ class AlgoIterator {
 
   void try_all(std::function<void(const perf_t& perf)> f) {
     bool only_use_default = args.params.deterministic && !benchmark;
+    ParamsWrapper<BenchmarkCacheKey> key;
+    key.pod.params = args.params;
+    const auto dim = args.output.dim();
+    TORCH_INTERNAL_ASSERT(dim >= 3 && dim <= 2 + max_dim);
+    std::copy(
+        args.output.strides().begin(),
+        args.output.strides().end(),
+        key.pod.output_strides);
+    const auto memory_format = args.params.memory_format;
+    const bool nhwc = memory_format == at::MemoryFormat::ChannelsLast ||
+        memory_format == at::MemoryFormat::ChannelsLast3d;
+    fixSizeOneDimStride<int64_t>(
+        dim, args.output.sizes().data(), key.pod.output_strides, nhwc);
 
     auto& cache = search::cache();
     perf_t algoPerf;
-    if (!only_use_default && cache.find(args.params, &algoPerf)) {
+    if (!only_use_default && cache.find(key.pod, &algoPerf)) {
       try {
         f(algoPerf);
         return;
@@ -563,18 +612,41 @@ class AlgoIterator {
       }
     }
 
-    auto perfResults = only_use_default
-        ? onlyDefaultAlgorithm(args)
+    auto try_perf_results = [&](auto perf_begin, auto perf_end) {
+      for (auto perf_iter = perf_begin; perf_iter != perf_end; ++perf_iter) {
+        try {
+          f(*perf_iter);
+          cache.insert(key.pod, *perf_iter);
+          return true;
+        } catch (c10::OutOfMemoryError&) {
+          std::ignore = cudaGetLastError(); // clear CUDA error
+        } catch (c10::CuDNNError&) {
+          std::ignore = cudaGetLastError(); // clear CUDA error
+        }
+      }
+      return false;
+    };
+
+    auto searchResult = only_use_default
+        ? AlgorithmSearchResult<perf_t>{onlyDefaultAlgorithm(args), 1}
         : search::findAlgorithms(args, benchmark);
-    for (auto& algoPerf : perfResults) {
-      try {
-        f(algoPerf);
-        cache.insert(args.params, algoPerf);
+    auto& perfResults = searchResult.perfResults;
+
+    if (!perfResults.empty()) {
+      if (try_perf_results(perfResults.begin(), perfResults.end())) {
         return;
-      } catch (c10::OutOfMemoryError&) {
-        std::ignore = cudaGetLastError(); // clear CUDA error
-      } catch (c10::CuDNNError&) {
-        std::ignore = cudaGetLastError(); // clear CUDA error
+      }
+    }
+
+    if (!only_use_default && !benchmark && searchResult.perf_count > 0) {
+      auto fallbackSearchResult = search::findAlgorithms(args, benchmark, true);
+      auto& fallbackPerfResults = fallbackSearchResult.perfResults;
+      auto perf_begin = fallbackPerfResults.begin();
+      if (!perfResults.empty() && perf_begin != fallbackPerfResults.end()) {
+        perf_begin = std::next(perf_begin);
+      }
+      if (try_perf_results(perf_begin, fallbackPerfResults.end())) {
+        return;
       }
     }
     TORCH_CHECK(
@@ -621,6 +693,7 @@ static inline void split_batch_dim_to_32bit_out(
     bool benchmark,
     bool deterministic,
     bool allow_tf32,
+    at::MemoryFormat memory_format,
     int64_t max_worksize,
     func_t func_32bit) {
   constexpr int64_t int_max = std::numeric_limits<int>::max();
@@ -639,7 +712,8 @@ static inline void split_batch_dim_to_32bit_out(
         groups,
         benchmark,
         deterministic,
-        allow_tf32);
+        allow_tf32,
+        memory_format);
     return;
   }
   // else, if C * D1 * D2 * ... <= int_max, then we just need to split across
@@ -668,7 +742,8 @@ static inline void split_batch_dim_to_32bit_out(
           groups,
           benchmark,
           deterministic,
-          allow_tf32);
+          allow_tf32,
+          memory_format);
     }
     return;
   }
@@ -711,13 +786,12 @@ void raw_cudnn_convolution_forward_out_32bit(
     int64_t groups,
     bool benchmark,
     bool deterministic,
-    bool allow_tf32) {
+    bool allow_tf32,
+    at::MemoryFormat memory_format) {
   auto dataType = getCudnnDataType(input);
 
   ConvolutionArgs args{input, output, weight};
   args.handle = getCudnnHandle();
-  at::MemoryFormat memory_format =
-      cudnn_conv_suggest_memory_format(input, weight);
   setConvolutionParams(
       &args.params,
       input,
@@ -794,7 +868,8 @@ void raw_cudnn_convolution_forward_out_v7(
     int64_t groups,
     bool benchmark,
     bool deterministic,
-    bool allow_tf32) {
+    bool allow_tf32,
+    at::MemoryFormat memory_format) {
   split_batch_dim_to_32bit_out(
       output,
       input,
@@ -806,6 +881,7 @@ void raw_cudnn_convolution_forward_out_v7(
       benchmark,
       deterministic,
       allow_tf32,
+      memory_format,
       1024 * 1024 * 256,
       raw_cudnn_convolution_forward_out_32bit);
 }
@@ -826,13 +902,12 @@ void raw_cudnn_convolution_backward_input_out_32bit(
     int64_t groups,
     bool benchmark,
     bool deterministic,
-    bool allow_tf32) {
+    bool allow_tf32,
+    at::MemoryFormat memory_format) {
   auto dataType = getCudnnDataType(grad_output);
 
   ConvolutionArgs args{grad_input, grad_output, weight};
   args.handle = getCudnnHandle();
-  at::MemoryFormat memory_format =
-      cudnn_conv_suggest_memory_format(grad_input, weight);
   setConvolutionParams(
       &args.params,
       grad_input,
@@ -912,7 +987,8 @@ void raw_cudnn_convolution_backward_input_out_v7(
     int64_t groups,
     bool benchmark,
     bool deterministic,
-    bool allow_tf32) {
+    bool allow_tf32,
+    at::MemoryFormat memory_format) {
   split_batch_dim_to_32bit_out(
       grad_input,
       grad_output,
@@ -924,6 +1000,7 @@ void raw_cudnn_convolution_backward_input_out_v7(
       benchmark,
       deterministic,
       allow_tf32,
+      memory_format,
       1024 * 1024 * 128,
       raw_cudnn_convolution_backward_input_out_32bit);
 }
@@ -944,13 +1021,12 @@ void raw_cudnn_convolution_backward_weight_out_32bit(
     int64_t groups,
     bool benchmark,
     bool deterministic,
-    bool allow_tf32) {
+    bool allow_tf32,
+    at::MemoryFormat memory_format) {
   auto dataType = getCudnnDataType(input);
 
   ConvolutionArgs args{input, grad_output, grad_weight};
   args.handle = getCudnnHandle();
-  at::MemoryFormat memory_format =
-      cudnn_conv_suggest_memory_format(input, grad_weight);
   setConvolutionParams(
       &args.params,
       input,
@@ -1031,7 +1107,8 @@ void raw_cudnn_convolution_backward_weight_out_v7(
     int64_t groups,
     bool benchmark,
     bool deterministic,
-    bool allow_tf32) {
+    bool allow_tf32,
+    at::MemoryFormat memory_format) {
   constexpr int64_t int_max = std::numeric_limits<int>::max();
   const int64_t ni = input.numel();
   const int64_t no = grad_output.numel();
@@ -1048,7 +1125,8 @@ void raw_cudnn_convolution_backward_weight_out_v7(
         groups,
         benchmark,
         deterministic,
-        allow_tf32);
+        allow_tf32,
+        memory_format);
     return;
   }
   // else, if C * D1 * D2 * ... <= int_max, then we just need to split across
@@ -1085,7 +1163,8 @@ void raw_cudnn_convolution_backward_weight_out_v7(
           groups,
           benchmark,
           deterministic,
-          allow_tf32);
+          allow_tf32,
+          memory_format);
       grad_weight_accumulator.add_(grad_weight_);
     }
     grad_weight.copy_(grad_weight_accumulator);
@@ -1121,12 +1200,11 @@ void raw_cudnn_convolution_add_relu_out_v7(
     int64_t groups,
     bool benchmark,
     bool deterministic,
-    bool allow_tf32) {
+    bool allow_tf32,
+    at::MemoryFormat memory_format) {
   auto dataType = getCudnnDataType(input);
   ConvolutionArgs args{input, output, weight};
   args.handle = getCudnnHandle();
-  at::MemoryFormat memory_format =
-      cudnn_conv_suggest_memory_format(input, weight);
   setConvolutionParams(
       &args.params,
       input,
@@ -1219,7 +1297,8 @@ void raw_cudnn_convolution_add_relu_fallback_out(
     int64_t groups,
     bool benchmark,
     bool deterministic,
-    bool allow_tf32) {
+    bool allow_tf32,
+    at::MemoryFormat memory_format) {
   // cuDNN Conv-Bias-Activation:
   // y = act ( alpha1 * conv(x) + alpha2 * z + bias )
   // In pytorch function `raw_cudnn_convolution_add_relu_out`: alpha1 is 1,
@@ -1235,7 +1314,8 @@ void raw_cudnn_convolution_add_relu_fallback_out(
       groups,
       benchmark,
       deterministic,
-      allow_tf32);
+      allow_tf32,
+      memory_format);
   at::Tensor alpha_mul_z_add_bias =
       at::native::reshape_bias(input.dim(), bias).add(z, alpha);
   output.add_(alpha_mul_z_add_bias);

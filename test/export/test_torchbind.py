@@ -1,7 +1,10 @@
 # Owner(s): ["oncall: export"]
 # ruff: noqa: F841
 
+import contextlib
 import copy
+import unittest
+from types import SimpleNamespace
 
 import torch
 import torch.utils._pytree as pytree
@@ -10,21 +13,25 @@ from torch._functorch.aot_autograd import aot_export_module
 from torch._higher_order_ops.torchbind import enable_torchbind_tracing
 from torch._higher_order_ops.wrap import wrap
 from torch._library.fake_class_registry import FakeScriptObject
+from torch._subclasses.fake_tensor import FakeTensorMode
 from torch.export._trace import _export
 from torch.fx.experimental.proxy_tensor import make_fx
+from torch.testing._internal.common_device_type import instantiate_device_type_tests
 from torch.testing._internal.common_utils import (
+    HardwareClassification,
     instantiate_parametrized_tests,
+    IS_MACOS,
     parametrize,
     run_tests,
     skipIfCrossRef,
     skipIfTorchDynamo,
     TestCase,
 )
+from torch.testing._internal.inductor_utils import requires_triton
 from torch.testing._internal.torchbind_impls import (
     _empty_tensor_queue,
     init_torchbind_implementations,
 )
-from torch.testing._internal.triton_utils import requires_cuda_and_triton
 
 
 def _assertEqualSkipScriptObject(test_case, exp, actual):
@@ -57,8 +64,12 @@ def _assertEqualScriptObject(
 
 
 @skipIfTorchDynamo("torchbind not supported with dynamo yet")
+@unittest.skipIf(IS_MACOS, "non-portable load_library call used in test")
 class TestExportTorchbind(TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
     def setUp(self):
+        super().setUp()
         init_torchbind_implementations()
 
         test = self
@@ -198,12 +209,19 @@ def forward(self, token, obj_attr, x, n):
     getitem = with_effects[0]
     getitem_1 = with_effects[1];  with_effects = None
     add = torch.ops.aten.add.Tensor(x, getitem_1);  x = getitem_1 = None
-    return (getitem, add)""",  # noqa: B950
+    return (getitem, add)""",
         )
 
-    def test_method_schema(self):
+    @parametrize("propagate_real_tensors", [False, True])
+    @parametrize("active", [False, True])
+    def test_method_schema(self, propagate_real_tensors, active):
+        if not active and not torch._dynamo.config.use_cpp_fake_tensor:
+            self.skipTest("Python TorchBind dispatch requires an active fake mode")
         tq = _empty_tensor_queue()
-        fake_mode = torch._subclasses.fake_tensor.FakeTensorMode()
+        with torch._functorch.config.patch(
+            fake_tensor_propagate_real_tensors=propagate_real_tensors
+        ):
+            fake_mode = FakeTensorMode()
         fake_obj = torch._library.fake_class_registry.maybe_to_fake_obj(fake_mode, tq)
         self.assertExpectedInline(
             str(fake_obj.push.schema),
@@ -213,6 +231,49 @@ def forward(self, token, obj_attr, x, n):
             str(fake_obj.pop.schema),
             """pop(__torch__.torch.classes._TorchScriptTesting._TensorQueue _0) -> Tensor _0""",
         )
+        with fake_mode:
+            x = torch.ones(2, 3)
+            torch.ops._TorchScriptTesting.queue_push(fake_obj, x)
+            self.assertEqual(torch.ops._TorchScriptTesting.queue_size(fake_obj), 1)
+            self.assertIs(torch.ops._TorchScriptTesting.queue_pop(fake_obj), x)
+
+        foo = torch.classes._TorchScriptTesting._Foo(2, 3)
+        fake_foo = torch._library.fake_class_registry.maybe_to_fake_obj(fake_mode, foo)
+        with fake_mode if active else contextlib.nullcontext():
+            out = torch.ops._TorchScriptTesting.takes_foo(fake_foo, x)
+            self.assertIs(
+                torch._guards.active_fake_mode(), fake_mode if active else None
+            )
+        self.assertIs(torch._subclasses.fake_tensor.maybe_get_fake_mode(out), fake_mode)
+        self.assertEqual(
+            (out.shape, out.stride(), out.device), (x.shape, x.stride(), x.device)
+        )
+        if propagate_real_tensors:
+            self.assertEqual(
+                torch._subclasses.fake_tensor.maybe_get_real_tensor(out),
+                torch.full((2, 3), 5.0),
+            )
+
+        def profile_kernel(func, mode, foo, x):
+            self.assertIsNone(torch._guards.active_fake_mode())
+            with mode:
+                return x.new_empty(7)
+
+        profile = SimpleNamespace(
+            data={torch.ops._TorchScriptTesting.takes_foo.default},
+            generic_fake_kernel=profile_kernel,
+        )
+        with (
+            fake_mode if active else contextlib.nullcontext(),
+            torch._dynamo.config.patch(_custom_ops_profile=profile),
+        ):
+            self.assertEqual(
+                torch.ops._TorchScriptTesting.takes_foo(fake_foo, x).shape, (7,)
+            )
+            self.assertIs(
+                torch._guards.active_fake_mode(), fake_mode if active else None
+            )
+        self.assertIsNone(torch._guards.active_fake_mode())
 
     @parametrize("pre_dispatch", [True, False])
     def test_attribute(self, pre_dispatch):
@@ -246,7 +307,7 @@ def forward(self, token, obj_attr, x):
     getitem = with_effects[0]
     getitem_1 = with_effects[1];  with_effects = None
     add = torch.ops.aten.add.Tensor(x, getitem_1);  x = getitem_1 = None
-    return (getitem, add)""",  # noqa: B950
+    return (getitem, add)""",
         )
 
     @parametrize("pre_dispatch", [True, False])
@@ -281,7 +342,7 @@ def forward(self, token, obj_attr, x):
     getitem = with_effects[0]
     getitem_1 = with_effects[1];  with_effects = None
     add = torch.ops.aten.add.Tensor(x, getitem_1);  x = getitem_1 = None
-    return (getitem, add)""",  # noqa: B950
+    return (getitem, add)""",
         )
 
     @parametrize("pre_dispatch", [True, False])
@@ -316,7 +377,7 @@ def forward(self, token, x, cc):
     getitem = with_effects[0]
     getitem_1 = with_effects[1];  with_effects = None
     add = torch.ops.aten.add.Tensor(x, getitem_1);  x = getitem_1 = None
-    return (getitem, add)""",  # noqa: B950
+    return (getitem, add)""",
         )
         # aot_export_function runs the program twice
         # in run_functionalized_fw_and_collect_metadata and create_aot_dispatcher_function
@@ -379,7 +440,7 @@ def forward(self, token, x, cc):
     getitem = with_effects[0]
     getitem_1 = with_effects[1];  with_effects = None
     add = torch.ops.aten.add.Tensor(x, getitem_1);  x = getitem_1 = None
-    return (getitem, add)""",  # noqa: B950
+    return (getitem, add)""",
         )
 
     @parametrize("pre_dispatch", [True, False])
@@ -464,7 +525,7 @@ def forward(self, x):
     takes_foo_default = torch.ops._TorchScriptTesting.takes_foo.default(attr, x)
     takes_foo_default_1 = torch.ops._TorchScriptTesting.takes_foo.default(attr, takes_foo_default);  attr = takes_foo_default = None
     add = torch.ops.aten.add.Tensor(x, takes_foo_default_1);  x = takes_foo_default_1 = None
-    return pytree.tree_unflatten((add,), self._out_spec)""",  # noqa: B950
+    return pytree.tree_unflatten((add,), self._out_spec)""",
         )
         self.assertExpectedInline(
             ep.graph_module.code.strip(),
@@ -477,7 +538,7 @@ def forward(self, token, obj_attr, x):
     getitem_2 = with_effects_1[0]
     getitem_3 = with_effects_1[1];  with_effects_1 = None
     add = torch.ops.aten.add.Tensor(x, getitem_3);  x = getitem_3 = None
-    return (getitem_2, add)""",  # noqa: B950
+    return (getitem_2, add)""",
         )
 
     @parametrize("pre_dispatch", [True, False])
@@ -530,7 +591,7 @@ def forward(self, token, obj_attr, x):
     getitem_5 = with_effects_1[0]
     getitem_6 = with_effects_1[1];  with_effects_1 = None
     add_2 = torch.ops.aten.add.Tensor(x, getitem_6);  x = getitem_6 = None
-    return (getitem_5, add_2)""",  # noqa: B950
+    return (getitem_5, add_2)""",
         )
 
     @parametrize("pre_dispatch", [True, False])
@@ -578,7 +639,7 @@ def forward(self, token, obj_attr, x):
     getitem_3 = with_effects_1[0]
     getitem_4 = with_effects_1[1];  with_effects_1 = None
     add_1 = torch.ops.aten.add.Tensor(x, getitem_4);  x = getitem_4 = None
-    return (getitem_3, add_1)""",  # noqa: B950
+    return (getitem_3, add_1)""",
         )
 
     @parametrize("pre_dispatch", [True, False])
@@ -777,7 +838,7 @@ def forward(self, token, p_linear_weight, p_linear_bias, tq, x):
     getitem_8 = with_effects_4[0];  with_effects_4 = None
     add_2 = torch.ops.aten.add.Tensor(getitem_7, 0);  getitem_7 = None
     add_3 = torch.ops.aten.add.Tensor(add_2, x);  add_2 = x = None
-    return (getitem_8, add_3, add_1, tq)""",  # noqa: B950
+    return (getitem_8, add_3, add_1, tq)""",
         )
         self.assertEqual(tq.size(), 2)
         self.assertTrue(tq.pop() is a)
@@ -818,7 +879,7 @@ def forward(self, token, safe_obj):
     getitem = with_effects[0]
     getitem_1 = with_effects[1];  with_effects = None
     sin = torch.ops.aten.sin.default(getitem_1);  getitem_1 = None
-    return (getitem, sin)""",  # noqa: B950
+    return (getitem, sin)""",
             )
 
     def test_identifying_torchbind_ops(self):
@@ -1050,7 +1111,7 @@ def forward(self, arg0_1, arg1_1, arg2_1):
     with_effects_5 = torch.ops.higher_order.with_effects(getitem_8, torch.ops._TorchScriptTesting.queue_size.default, arg1_1);  getitem_8 = None
     getitem_10 = with_effects_5[0];  with_effects_5 = None
     add = torch.ops.aten.add.Tensor(getitem_9, 0);  getitem_9 = None
-    return (getitem_10, sub, add, arg1_1)""",  # noqa: B950
+    return (getitem_10, sub, add, arg1_1)""",
         )
 
     def test_export_inplace_custom_op(self):
@@ -1081,7 +1142,7 @@ def forward(self, tq, x):
 def forward(self, token, tq, x):
     with_effects = torch.ops.higher_order.with_effects(token, torch.ops._TorchScriptTesting.queue_push.default, tq, x);  token = x = None
     getitem = with_effects[0];  with_effects = None
-    return (getitem, tq)""",  # noqa: B950
+    return (getitem, tq)""",
         )
         self.assertExpectedInline(
             str(ep.graph_module.graph).strip(),
@@ -1092,7 +1153,7 @@ graph():
     %x : [num_users=1] = placeholder[target=x]
     %with_effects : [num_users=1] = call_function[target=torch.ops.higher_order.with_effects](args = (%token, _TorchScriptTesting.queue_push.default, %tq, %x), kwargs = {})
     %getitem : [num_users=1] = call_function[target=operator.getitem](args = (%with_effects, 0), kwargs = {})
-    return (getitem, tq)""",  # noqa: B950
+    return (getitem, tq)""",
         )
 
     def test_deepcopy(self):
@@ -1120,8 +1181,12 @@ graph():
         self.assertEqual(foo.add(1), 7)
 
 
+@unittest.skipIf(IS_MACOS, "non-portable load_library call used in test")
 class TestCompileTorchbind(TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
     def setUp(self):
+        super().setUp()
         init_torchbind_implementations()
 
         @torch._library.register_fake_class("_TorchScriptTesting::_TensorQueue")
@@ -1270,10 +1335,15 @@ class TestCompileTorchbind(TestCase):
         self.assertEqual(cnt.frame_count, 4)
 
         tq6 = _empty_tensor_queue()
-        tq6.push(torch.randn(2, 3, requires_grad=True, dtype=torch.float64))
-        torch.compile(mod, backend=cnt)(tq6, x)
+        tq6_ref = _empty_tensor_queue()
+        queued_tensor = torch.randn(2, 3, requires_grad=True, dtype=torch.float64)
+        tq6.push(queued_tensor)
+        tq6_ref.push(queued_tensor.detach().clone().requires_grad_(True))
+        compiled_out, _ = torch.compile(mod, backend=cnt)(tq6, x)
+        eager_out, _ = mod(tq6_ref, x)
         # Tensor in queue changes dtype causes re-compile
         self.assertEqual(cnt.frame_count, 5)
+        self.assertEqual(compiled_out, eager_out)
 
     def test_compile_script_object_input_automatic_dynamic_shape(self):
         class Model(torch.nn.Module):
@@ -1421,7 +1491,7 @@ def forward(self, token, obj, x):
     with_effects_1 = torch.ops.higher_order.with_effects(getitem, torch.ops.higher_order.call_torchbind, obj, 'get');  getitem = obj = None
     getitem_2 = with_effects_1[0];  with_effects_1 = None
     add_1 = torch.ops.aten.add.Tensor(add, 3);  add = None
-    return (getitem_2, add_1)""",  # noqa: B950
+    return (getitem_2, add_1)""",
         )
         self.assertEqual(eager_out, compiled_out)
         self.assertEqual(eager_out, ep.module()(test_obj, x))
@@ -1561,8 +1631,37 @@ def forward(self, token, obj, x):
             self, f(_empty_tensor_queue(), x), opt_f(_empty_tensor_queue(), x)
         )
 
-    @requires_cuda_and_triton
-    @parametrize("device", ["cpu", "cuda"])
+
+@unittest.skipIf(IS_MACOS, "non-portable load_library call used in test")
+class TestCompileTorchbindDevice(TestCase):
+    hw_classification = HardwareClassification.ACCELERATOR
+
+    def setUp(self):
+        super().setUp()
+        init_torchbind_implementations()
+
+        @torch._library.register_fake_class("_TorchScriptTesting::_TensorQueue")
+        class FakeTensorQueue:
+            def __init__(self, queue):
+                self.queue = queue
+
+            @classmethod
+            def __obj_unflatten__(cls, flattened_ctx):
+                return cls(**dict(flattened_ctx))
+
+            def push(self, x):
+                self.queue.append(x)
+
+            def pop(self):
+                return self.queue.pop(0)
+
+            def size(self):
+                return len(self.queue)
+
+    def tearDown(self):
+        torch._dynamo.reset()
+
+    @requires_triton()
     @parametrize("backend", ["eager", "aot_eager", "inductor"])
     def test_compile_obj_torchbind_op_with_autocast(self, backend, device):
         def f(tq, x):
@@ -1579,8 +1678,6 @@ def forward(self, token, obj, x):
             self, f(_empty_tensor_queue(), x), opt_f(_empty_tensor_queue(), x)
         )
 
-    @requires_cuda_and_triton
-    @parametrize("device", ["cpu", "cuda"])
     def test_export_obj_torchbind_op_with_autocast(self, device):
         class Mod(torch.nn.Module):
             def forward(self, x, tq):
@@ -1601,8 +1698,12 @@ def forward(self, token, obj, x):
 
 
 @skipIfTorchDynamo("torchbind not supported with dynamo yet")
+@unittest.skipIf(IS_MACOS, "non-portable load_library call used in test")
 class TestRegisterFakeClass(TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
     def setUp(self):
+        super().setUp()
         init_torchbind_implementations()
 
     def tearDown(self):
@@ -1634,7 +1735,7 @@ class TestRegisterFakeClass(TestCase):
                     self.x = x
                     self.y = y
 
-                def __obj_unflatten__(cls, flattend_foo):  # noqa: B902
+                def __obj_unflatten__(cls, flattend_foo):
                     return cls(**dict(flattend_foo))
 
     def test_register_fake_class_valid(self):
@@ -1652,6 +1753,7 @@ class TestRegisterFakeClass(TestCase):
 
 instantiate_parametrized_tests(TestExportTorchbind)
 instantiate_parametrized_tests(TestCompileTorchbind)
+instantiate_device_type_tests(TestCompileTorchbindDevice, globals(), allow_xpu=True)
 
 if __name__ == "__main__":
     run_tests()

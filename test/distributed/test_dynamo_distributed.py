@@ -4,6 +4,7 @@ import copy
 import functools
 import logging
 import random
+import re
 import unittest
 from contextlib import contextmanager
 from datetime import timedelta
@@ -16,6 +17,7 @@ import torch
 import torch._dynamo
 import torch._dynamo.logging
 import torch._dynamo.test_case
+import torch._inductor.test_case
 import torch.distributed as dist
 import torch.optim as optim
 from torch import nn
@@ -23,7 +25,8 @@ from torch._C import FileCheck
 from torch._dynamo import config
 from torch._dynamo.backends.distributed import DDPOptimizer
 from torch._dynamo.comptime import comptime
-from torch._dynamo.testing import collect_results
+from torch._dynamo.device_interface import CudaInterface, DeviceGuard, XpuInterface
+from torch._dynamo.testing import collect_results, CompileCounter
 from torch._dynamo.utils import same
 from torch._higher_order_ops.wrap import tag_activation_checkpoint
 from torch.compiler import set_enable_guard_collectives
@@ -39,6 +42,7 @@ from torch.testing._internal.common_cuda import (
     PLATFORM_SUPPORTS_FLASH_ATTENTION,
     PLATFORM_SUPPORTS_MEM_EFF_ATTENTION,
 )
+from torch.testing._internal.common_device_type import instantiate_device_type_tests
 from torch.testing._internal.common_distributed import (
     _dynamo_dist_per_rank_init,
     DynamoDistributedMultiProcTestCase,
@@ -47,12 +51,38 @@ from torch.testing._internal.common_distributed import (
     requires_accelerator_dist_backend,
     skip_if_lt_x_gpu,
 )
-from torch.testing._internal.common_utils import skipIfXpu
+from torch.testing._internal.common_utils import (
+    skipIfTorchInductor,
+    skipIfXpu,
+    TEST_MULTIACCELERATOR,
+    TEST_XPU,
+)
 from torch.testing._internal.inductor_utils import HAS_GPU
-from torch.testing._internal.triton_utils import requires_cuda_and_triton
+from torch.testing._internal.triton_utils import requires_gpu_and_triton
+
+
+try:
+    from importlib.metadata import version as pkg_version
+
+    _transformers_version = tuple(
+        int(x) for x in pkg_version("transformers").split(".")[:2]
+    )
+except Exception:
+    _transformers_version = (0, 0)
+
+# https://github.com/huggingface/transformers/issues/44188
+# expectedFailure only applies to transformers >= 5.2 which introduced the bug
+_expectedFailureIf_transformers_ge_5_2 = (
+    unittest.expectedFailure if _transformers_version >= (5, 2) else lambda fn: fn
+)
+_skipIf_transformers_ge_5_2 = unittest.skipIf(
+    _transformers_version >= (5, 2),
+    "transformers >= 5.2 is affected by huggingface/transformers#44188",
+)
 
 
 log = logging.getLogger(__name__)
+device_type = acc.type if (acc := torch.accelerator.current_accelerator()) else "cpu"
 
 
 def reset_rng_state():
@@ -74,6 +104,14 @@ def enable_guard_collectives():
         yield
     finally:
         set_enable_guard_collectives(old)
+
+
+def compile_count():
+    # get_compilation_metrics() also returns is_runtime rows, appended when a
+    # compiled graph's first call spends time in Triton autotuning.  Whether a
+    # rank autotunes at all depends on its own graph and on cache state, so
+    # those rows must not be counted where ranks compare compilation counts.
+    return sum(not m.is_runtime for m in torch._dynamo.utils.get_compilation_metrics())
 
 
 class ToyModel(nn.Module):
@@ -275,9 +313,6 @@ def get_hf_bert(rank):
     except ImportError as e:
         raise unittest.SkipTest("Unable to import transformers") from e
 
-    device_type = (
-        acc.type if (acc := torch.accelerator.current_accelerator()) else "cpu"
-    )
     batch_size, max_length, config, device = (
         4,
         512,
@@ -316,11 +351,12 @@ class FakeDDP(nn.Module):
 
     @contextmanager
     def _inside_ddp_forward(self):
+        old = DDP._active_ddp_module
         DDP._active_ddp_module = self
         try:
             yield
         finally:
-            DDP._active_ddp_module = None
+            DDP._active_ddp_module = old
 
     def forward(self, *inputs, **kwargs):
         if not DDP._active_ddp_module:
@@ -351,7 +387,8 @@ def run_hf_bert_ddp(self, model, inputs, backend):
 
 
 class TestFakeDistributedSingleProc(torch._dynamo.test_case.TestCase):
-    @unittest.skipIf(not HAS_GPU, "Inductor+gpu needs triton and recent GPU arch")
+    @_expectedFailureIf_transformers_ge_5_2
+    @requires_gpu_and_triton
     @patch.object(config, "optimize_ddp", True)
     @patch.object(torch._inductor.config, "fallback_random", True)
     @unittest.skipIf(
@@ -363,6 +400,7 @@ class TestFakeDistributedSingleProc(torch._dynamo.test_case.TestCase):
         model = FakeDDP(model)
         run_hf_bert_ddp(self, model, inputs, "inductor")
 
+    @_expectedFailureIf_transformers_ge_5_2
     @patch.object(config, "optimize_ddp", True)
     def test_hf_bert_ddp_aot_eager(self):
         model, inputs = get_hf_bert(0)
@@ -437,6 +475,156 @@ class TestFakeDistributedSingleProc(torch._dynamo.test_case.TestCase):
             self.assertEqual(compile_count_before, compile_count_after)
         finally:
             DDP._active_ddp_module = None
+
+    @patch.object(config, "optimize_ddp", True)
+    def test_ddp_optimizer_fakify_first_call_scoping(self):
+        import gc
+        import inspect
+
+        from torch._dynamo.backends.distributed import SubmodCompiler
+
+        class Model(nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.fc0 = nn.Linear(512, 512, bias=False)
+                self.fc1 = nn.Linear(512, 512, bias=False)
+                self.fc2 = nn.Linear(512, 512, bias=False)
+
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                return self.fc2(self.fc1(self.fc0(x)))
+
+        ddp_model = FakeDDP(Model(), bucket_cap_mb=1)
+        inp = torch.randn(2, 512)
+        expected = ddp_model(inp)
+
+        compile_entry_flags: list[bool] = []
+        replay_flags: list[bool] = []
+        after_run_node_flags: list[bool] = []
+        orig_compile_submod = SubmodCompiler.compile_submod
+        orig_run_node = SubmodCompiler.run_node
+
+        def patched_compile_submod(self_sc, real_mod, new_args, kwargs):
+            if len(compile_entry_flags) == 2:
+                # Simulate cyclic GC finalizing earlier leaked run_node frames
+                # right as a later bucket enters compile_submod.
+                gc.collect()
+            compile_entry_flags.append(
+                torch._guards.TracingContext.get().fakify_first_call
+            )
+            # Keep caller (run_node) frame in a reference cycle so a __del__
+            # guard would not be reset on return when cyclic GC is disabled.
+            frame = inspect.currentframe()
+            self.assertIsNotNone(frame)
+            cycle: list[object] = [frame.f_back]
+            cycle.append(cycle)
+            del frame, cycle
+
+            compiled = orig_compile_submod(self_sc, real_mod, new_args, kwargs)
+            orig_forward = compiled.forward
+
+            def wrapped_forward(*f_args, **f_kwargs):
+                tc = torch._guards.TracingContext.try_get()
+                if tc is not None:
+                    replay_flags.append(tc.fakify_first_call)
+                return orig_forward(*f_args, **f_kwargs)
+
+            compiled.forward = wrapped_forward
+            return compiled
+
+        def patched_run_node(self_sc, n):
+            is_submod = n.op == "call_module"
+            out = orig_run_node(self_sc, n)
+            if is_submod:
+                after_run_node_flags.append(
+                    torch._guards.TracingContext.get().fakify_first_call
+                )
+            return out
+
+        gc_was_enabled = gc.isenabled()
+        gc.disable()
+        try:
+            with (
+                patch.object(SubmodCompiler, "compile_submod", patched_compile_submod),
+                patch.object(SubmodCompiler, "run_node", patched_run_node),
+            ):
+                opt_model = torch.compile(ddp_model, backend="aot_eager")
+                actual = opt_model(inp)
+        finally:
+            if gc_was_enabled:
+                gc.enable()
+            gc.collect()
+
+        self.assertEqual(compile_entry_flags, [True, True, True])
+        self.assertEqual(replay_flags, [False, False, False])
+        self.assertEqual(after_run_node_flags, [False, False, False])
+        self.assertEqual(actual, expected)
+
+    @patch.object(config, "optimize_ddp", True)
+    def test_ddp_optimizer_fakify_first_call_reset_on_compile_error(self):
+        import gc
+
+        from torch._dynamo.backends.distributed import SubmodCompiler
+
+        class Model(nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.fc0 = nn.Linear(512, 512, bias=False)
+                self.fc1 = nn.Linear(512, 512, bias=False)
+                self.fc2 = nn.Linear(512, 512, bias=False)
+
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                return self.fc2(self.fc1(self.fc0(x)))
+
+        ddp_model = FakeDDP(Model(), bucket_cap_mb=1)
+        inp = torch.randn(2, 512)
+
+        compile_entry_flags: list[bool] = []
+        after_run_node_flags: list[bool] = []
+        seen_tcs: list[torch._guards.TracingContext] = []
+        orig_compile_submod = SubmodCompiler.compile_submod
+        orig_run_node = SubmodCompiler.run_node
+
+        def patched_compile_submod(self_sc, real_mod, new_args, kwargs):
+            tc = torch._guards.TracingContext.get()
+            seen_tcs.append(tc)
+            compile_entry_flags.append(tc.fakify_first_call)
+            if len(compile_entry_flags) == 2:
+                raise RuntimeError("compile_submod boom")
+            return orig_compile_submod(self_sc, real_mod, new_args, kwargs)
+
+        def patched_run_node(self_sc, n):
+            is_submod = n.op == "call_module"
+            try:
+                return orig_run_node(self_sc, n)
+            finally:
+                if is_submod:
+                    after_run_node_flags.append(
+                        torch._guards.TracingContext.get().fakify_first_call
+                    )
+
+        gc_was_enabled = gc.isenabled()
+        gc.disable()
+        try:
+            with (
+                patch.object(SubmodCompiler, "compile_submod", patched_compile_submod),
+                patch.object(SubmodCompiler, "run_node", patched_run_node),
+                self.assertRaisesRegex(
+                    torch._dynamo.exc.BackendCompilerFailed, "compile_submod boom"
+                ),
+            ):
+                opt_model = torch.compile(ddp_model, backend="aot_eager")
+                opt_model(inp)
+            last_tc_flag = seen_tcs[-1].fakify_first_call
+            seen_tcs.clear()
+        finally:
+            seen_tcs.clear()
+            if gc_was_enabled:
+                gc.enable()
+            gc.collect()
+
+        self.assertEqual(compile_entry_flags, [True, True])
+        self.assertEqual(after_run_node_flags, [False, False])
+        self.assertFalse(last_tc_flag)
 
     @config.patch(optimize_ddp=True, capture_scalar_outputs=True)
     def test_unbacked_symbol_splitting_direct(self):
@@ -564,6 +752,284 @@ class TestFakeDistributedSingleProc(torch._dynamo.test_case.TestCase):
         opt_model = torch.compile(model)
         opt_model(torch.randn(2, 129, 100, 96))
 
+    @patch.object(config, "optimize_ddp", True)
+    def test_nested_ddp_preserves_active_ddp_module(self):
+        """
+        When an inner DDP (e.g., TorchRec's data-parallel embedding lookup) is
+        nested inside an outer DDP, the inner DDP's _inside_ddp_forward exit
+        must restore _active_ddp_module to the outer DDP, not clear it to None.
+        Otherwise DDPOptimizer won't activate for compiled regions that run
+        after the inner DDP forward.
+        """
+
+        class InnerModule(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.linear = nn.Linear(10, 10)
+
+            def forward(self, x):
+                return self.linear(x)
+
+        class OuterModel(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.inner_ddp = FakeDDP(InnerModule())
+                self.weight = nn.Parameter(torch.randn(10, 10))
+
+            def forward(self, x):
+                # Inner DDP forward runs first (like DP embedding lookup)
+                x = self.inner_ddp(x)
+                # After inner DDP exits, _active_ddp_module must still be set
+                # for DDPOptimizer to split this region
+                x = x @ self.weight
+                return x
+
+        outer_model = OuterModel()
+        outer_ddp = FakeDDP(outer_model)
+
+        # Verify the context manager nesting directly
+        self.assertIsNone(DDP._active_ddp_module)
+        with outer_ddp._inside_ddp_forward():
+            self.assertIs(DDP._active_ddp_module, outer_ddp)
+            with outer_ddp.module.inner_ddp._inside_ddp_forward():
+                self.assertIs(DDP._active_ddp_module, outer_ddp.module.inner_ddp)
+            # After inner exits, outer must be restored
+            self.assertIs(DDP._active_ddp_module, outer_ddp)
+        # After outer exits, must be None again
+        self.assertIsNone(DDP._active_ddp_module)
+
+        # Verify DDPOptimizer activates with nested DDP during compilation
+        ddp_optimizer_activated = False
+        orig_init = DDPOptimizer.__init__
+
+        def tracking_init(self_opt, *args, **kwargs):
+            nonlocal ddp_optimizer_activated
+            ddp_optimizer_activated = True
+            return orig_init(self_opt, *args, **kwargs)
+
+        with patch.object(DDPOptimizer, "__init__", tracking_init):
+            opt_model = torch.compile(outer_ddp, backend="aot_eager")
+            opt_model(torch.randn(4, 10))
+
+        self.assertTrue(
+            ddp_optimizer_activated,
+            "DDPOptimizer should activate for compiled regions inside nested DDP",
+        )
+
+
+# These tests aren't really distributed, but need multiple GPUs to run
+class TestMultiGPU(torch._inductor.test_case.TestCase):
+    @unittest.skipIf(not TEST_MULTIACCELERATOR, "need multiple accelerators")
+    def test_cuda__exchange_device(self):
+        device_mod = torch.get_device_module(device_type)
+
+        def fn(x):
+            dev = device_mod._exchange_device(0)
+            x = torch.sin(x + dev)
+            device_mod._maybe_exchange_device(dev)
+            return x
+
+        initial_dev = torch.accelerator.current_device_index()
+        x = torch.randn((2, 2), device=f"{device_type}")
+        ref = fn(x)
+        opt_fn = torch.compile(backend="eager", fullgraph=True)(fn)
+        res = opt_fn(x)
+        self.assertEqual(ref, res)
+
+        # make sure we recompile if device changes
+        with torch.accelerator.device_index(1):
+            ref = fn(x)
+            res = opt_fn(x)
+        self.assertEqual(ref, res)
+        self.assertEqual(torch.accelerator.current_device_index(), initial_dev)
+
+    @unittest.skipIf(not TEST_MULTIACCELERATOR, "need multiple accelerators")
+    def test_device_guard(self):
+        current_device = torch.accelerator.current_device_index()
+
+        device_guard = (
+            DeviceGuard(XpuInterface, 1) if TEST_XPU else DeviceGuard(CudaInterface, 1)
+        )
+
+        with device_guard as _:
+            self.assertEqual(torch.accelerator.current_device_index(), 1)
+            self.assertEqual(device_guard.prev_idx, 0)
+            self.assertEqual(device_guard.idx, 1)
+
+        self.assertEqual(torch.accelerator.current_device_index(), current_device)
+        self.assertEqual(device_guard.prev_idx, 0)
+        self.assertEqual(device_guard.idx, 1)
+
+    @unittest.skipIf(not TEST_MULTIACCELERATOR, "need multiple accelerators")
+    def test_new_event_api(self) -> None:
+        from torch._dynamo.graph_bytecode_inputs import get_external_object_by_index
+        from torch._dynamo.variables.streams import new_event
+
+        def event_generation_backend(gm, *args, **kwargs):  # type: ignore[no-untyped-def]
+            e0_ind = new_event()
+            with torch.Stream(device=f"{device_type}:1"):
+                get_external_object_by_index(e0_ind).record()
+            e1_ind = new_event()
+            self.assertNotEqual(e0_ind, e1_ind)
+            self.assertNotEqual(
+                get_external_object_by_index(e0_ind),
+                get_external_object_by_index(e1_ind),
+            )
+            with gm.graph.inserting_after(next(iter(gm.graph.nodes))):
+                gm.graph.call_function(
+                    get_external_object_by_index, args=(1,), kwargs={}
+                )
+            return gm
+
+        @torch.compile(backend=event_generation_backend)
+        def fn(x):
+            return x + 1
+
+        fn(torch.ones(2, 2, device=f"{device_type}:0"))
+
+    @unittest.skipIf(not TEST_MULTIACCELERATOR, "need multiple accelerators")
+    def test_get_current_stream_return_no_index(self):
+        def fn(x, s0, s1):
+            with s1:
+                with s0:
+                    s = torch.accelerator.current_stream(torch.device(device_type))
+            return s
+
+        s0 = torch.Stream(device=f"{device_type}:0")
+        s1 = torch.Stream(device=f"{device_type}:1")
+        inp = (torch.ones(2, 2) + 1, s0, s1)
+        fn_opt = torch.compile(fn, fullgraph=True)
+        s_act = fn_opt(*inp)
+        s_exp = fn(*inp)
+        self.assertEqual(s_act, s_exp)
+
+    @unittest.skipIf(not TEST_MULTIACCELERATOR, "need multiple accelerators")
+    def test_get_current_stream_return_different_device(self):
+        def fn(x, s0, s1):
+            with s1:
+                with s0:
+                    s = torch.accelerator.current_stream(
+                        torch.device(f"{device_type}:1")
+                    )
+            return s
+
+        s0 = torch.Stream(device=f"{device_type}:0")
+        s1 = torch.Stream(device=f"{device_type}:1")
+        inp = (torch.ones(2, 2) + 1, s0, s1)
+        fn_opt = torch.compile(fn, fullgraph=True)
+        s_act = fn_opt(*inp)
+        s_exp = fn(*inp)
+        self.assertEqual(s_act, s_exp)
+
+    @unittest.skipIf(not TEST_MULTIACCELERATOR, "need multiple accelerators")
+    def test_gpu_current_device(self):
+        def fn(x):
+            y = torch.empty(
+                (2, 3),
+                dtype=torch.float32,
+                device=torch.accelerator.current_device_index(),
+            )
+            y.copy_(x)
+            return torch.sin(y + y.device.index)
+
+        counter = torch._dynamo.testing.CompileCounter()
+        opt_fn = torch.compile(backend=counter, fullgraph=True)(fn)
+
+        with torch.accelerator.device_index(0):
+            x = torch.randn(2, 3)
+            self.assertEqual(opt_fn(x), fn(x))
+            self.assertEqual(counter.frame_count, 1)
+            with torch.accelerator.device_index(1):
+                self.assertEqual(opt_fn(x), fn(x))
+                self.assertEqual(counter.frame_count, 2)
+
+    @unittest.skipIf(not TEST_MULTIACCELERATOR, "need multiple accelerators")
+    def test_symint_as_device_kwarg_multi_gpu(self):
+        def fn(rank):
+            # -2 to make device id smaller for easier testing on CI
+            return torch.ones(10, device=rank.size(0) - 2)
+
+        x = torch.randn(2)
+        out = fn(torch.randn(2))
+
+        guard_failure = None
+
+        def guard_failures(failure):
+            nonlocal guard_failure
+            guard_failure = failure
+
+        opt_fn = torch._dynamo.optimize(
+            "eager", guard_fail_fn=guard_failures, dynamic=True
+        )(fn)
+        self.assertEqual(out, opt_fn(x))
+
+        x = torch.randn(3)
+        self.assertEqual(fn(x), opt_fn(x))
+        self.assertTrue(guard_failure is not None)
+        self.assertIn("""tensor 'rank' size mismatch at index 0""", guard_failure[0])
+
+    def _clear_dynamo_and_codecache(self):
+        """
+        Clear unrelated caches, like dynamo and PyCodeCache
+        """
+        torch._dynamo.reset()
+        torch._inductor.codecache.PyCodeCache.cache_clear(purge=True)
+
+    @torch._inductor.config.patch("fx_graph_cache", True)
+    @torch._inductor.config.patch("fx_graph_remote_cache", False)
+    @torch._functorch.config.patch({"enable_autograd_cache": True})
+    @unittest.skipIf(not TEST_MULTIACCELERATOR, "only one accelerator detected")
+    def test_constant_tensor_device_guards(self):
+        """
+        Usually, when there are example inputs, the device index of the inputs
+        is sufficient to make sure we don't cache hit with the results from different
+        devices.
+        When the input has no arguments, we still need to have the
+        device index in the cache key.
+        """
+
+        device_mod = torch.get_device_module(device_type)
+
+        @torch.compile(backend="inductor")
+        def f():
+            y = torch.tensor([5], device=device_type)
+            return (y,)
+
+        with device_mod._DeviceGuard(0):
+            device_mod.set_device(0)
+            result = f()
+            self.assertEqual(result[0].device, torch.device(f"{device_type}:0"))
+
+        self._clear_dynamo_and_codecache()
+
+        with device_mod._DeviceGuard(1):
+            device_mod.set_device(1)
+            result = f()
+            self.assertEqual(result[0].device, torch.device(f"{device_type}:1"))
+
+
+class TestMultiGPUDevice(torch._inductor.test_case.TestCase):
+    @unittest.skipIf(not TEST_MULTIACCELERATOR, "need multiple accelerators")
+    def test_gpu_set_device(self, device):
+        def fn():
+            a = torch.ones(2, device=device)
+            torch.get_device_module(device).set_device(1)
+            return a + 1
+
+        with torch.get_device_module(device).device(0):
+            counter = CompileCounter()
+            opt_fn = torch.compile(fn, backend=counter)
+            res = opt_fn()
+            self.assertTrue(res.device.type in device)
+            self.assertEqual(res.device.index, 0)
+            self.assertEqual(counter.frame_count, 2)
+
+
+devices = ("cuda", "hpu", "xpu")
+instantiate_device_type_tests(
+    TestMultiGPUDevice, globals(), only_for=devices, allow_xpu=True
+)
+
 
 # Are these tests failing?  Check and see if TestFakeDistributedSingleProc has a
 # single process version; if it's just a problem in the Dynamo distributed
@@ -576,55 +1042,61 @@ class TestMultiProc(DynamoDistributedMultiProcTestCase):
     sparingly for integration tests.
     """
 
-    device_type = (
-        acc.type if (acc := torch.accelerator.current_accelerator()) else "cpu"
-    )
-
     @skip_if_lt_x_gpu(2)
     @config.patch(optimize_ddp=False, enable_compiler_collectives=True)
     def test_ddp_baseline_aot_eager_multiprocess(self):
-        with _dynamo_dist_per_rank_init(self.rank, self.world_size):
+        with _dynamo_dist_per_rank_init(
+            self.rank, self.world_size, rdvz_file=self.file_name
+        ):
             self.assertFalse(config.optimize_ddp)
-            m, inputs, correct_outputs = get_model(f"{self.device_type}:{self.rank}")
+            m, inputs, correct_outputs = get_model(f"{device_type}:{self.rank}")
             m = DDP(m, device_ids=[self.rank])
             m = torch.compile(m, backend="aot_eager")
             outputs = m(inputs)
             self.assertTrue(same(correct_outputs, outputs))
 
     def _test_hf_bert_ddp_inductor(self, static_graph):
-        with _dynamo_dist_per_rank_init(self.rank, self.world_size):
+        with _dynamo_dist_per_rank_init(
+            self.rank, self.world_size, rdvz_file=self.file_name
+        ):
             model, inputs = get_hf_bert(self.rank)
             model = DDP(model, static_graph=static_graph)
             run_hf_bert_ddp(self, model, inputs, "inductor")
 
+    @_skipIf_transformers_ge_5_2
     @skip_if_lt_x_gpu(2)
     @import_transformers_or_skip()
-    @unittest.skipIf(not HAS_GPU, "Inductor+gpu needs triton and recent GPU arch")
+    @requires_gpu_and_triton
     @config.patch(optimize_ddp=True, enable_compiler_collectives=True)
     @patch.object(torch._inductor.config, "fallback_random", True)
     def test_hf_bert_ddp_inductor(self):
         self._test_hf_bert_ddp_inductor(static_graph=False)
 
+    @_skipIf_transformers_ge_5_2
     @skip_if_lt_x_gpu(2)
     @import_transformers_or_skip()
-    @unittest.skipIf(not HAS_GPU, "Inductor+gpu needs triton and recent GPU arch")
+    @requires_gpu_and_triton
     @config.patch(optimize_ddp=True, enable_compiler_collectives=True)
     @patch.object(torch._inductor.config, "fallback_random", True)
     def test_hf_bert_ddp_inductor_static_graph(self):
         self._test_hf_bert_ddp_inductor(static_graph=True)
 
     def _test_hf_bert_aot_eager(self, static_graph):
-        with _dynamo_dist_per_rank_init(self.rank, self.world_size):
+        with _dynamo_dist_per_rank_init(
+            self.rank, self.world_size, rdvz_file=self.file_name
+        ):
             model, inputs = get_hf_bert(self.rank)
             model = DDP(model, static_graph=static_graph)
             run_hf_bert_ddp(self, model, inputs, "aot_eager")
 
+    @_skipIf_transformers_ge_5_2
     @skip_if_lt_x_gpu(2)
     @import_transformers_or_skip()
     @config.patch(optimize_ddp=True, enable_compiler_collectives=True)
     def test_hf_bert_ddp_aot_eager(self):
         self._test_hf_bert_aot_eager(static_graph=False)
 
+    @_skipIf_transformers_ge_5_2
     @skip_if_lt_x_gpu(2)
     @import_transformers_or_skip()
     @config.patch(optimize_ddp=True, enable_compiler_collectives=True)
@@ -632,7 +1104,7 @@ class TestMultiProc(DynamoDistributedMultiProcTestCase):
         self._test_hf_bert_aot_eager(static_graph=True)
 
     @skip_if_lt_x_gpu(2)
-    @unittest.skipIf(not HAS_GPU, "Inductor+gpu needs triton and recent GPU arch")
+    @requires_gpu_and_triton
     @config.patch(optimize_ddp=False, enable_compiler_collectives=True)
     def test_ddp_activation_checkpointing(self):
         from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import (
@@ -651,9 +1123,11 @@ class TestMultiProc(DynamoDistributedMultiProcTestCase):
             def forward(self, inp):
                 return self.fc3(self.fc2(self.fc1(inp)))
 
-        with _dynamo_dist_per_rank_init(self.rank, self.world_size):
+        with _dynamo_dist_per_rank_init(
+            self.rank, self.world_size, rdvz_file=self.file_name
+        ):
             self.assertFalse(config.optimize_ddp)
-            model = MyModel().to(device=self.device_type)
+            model = MyModel().to(device=device_type)
 
             # Activation checkpointing for Linear layers.
             non_reentrant_wrapper = functools.partial(
@@ -668,7 +1142,7 @@ class TestMultiProc(DynamoDistributedMultiProcTestCase):
             )
 
             model = DDP(model)
-            x = torch.randn(10, 64).to(self.device_type)
+            x = torch.randn(10, 64).to(device_type)
             correct_outputs = model(x)
 
             opt_model = torch.compile(model)
@@ -678,16 +1152,18 @@ class TestMultiProc(DynamoDistributedMultiProcTestCase):
     @config.patch(enable_compiler_collectives=True)
     @skip_if_lt_x_gpu(1)
     def test_fsdp_aot_eager(self):
-        with _dynamo_dist_per_rank_init(self.rank, self.world_size):
+        with _dynamo_dist_per_rank_init(
+            self.rank, self.world_size, rdvz_file=self.file_name
+        ):
             # Test with basic FSDP wrapping (outer wrap around whole model)
-            m, inputs, correct_outputs = get_model(f"{self.device_type}:{self.rank}")
+            m, inputs, correct_outputs = get_model(f"{device_type}:{self.rank}")
             fsdp_m = FSDP(m, use_orig_params=True)
             fsdp_m = torch.compile(fsdp_m, backend="aot_eager")
             outputs = fsdp_m(inputs)
             self.assertTrue(same(correct_outputs, outputs))
 
             # Test with recursive wrapping, nested FSDP around each Linear
-            m, inputs, correct_outputs = get_model(f"{self.device_type}:{self.rank}")
+            m, inputs, correct_outputs = get_model(f"{device_type}:{self.rank}")
             fsdp_m = FSDP(
                 m,
                 auto_wrap_policy=functools.partial(
@@ -700,8 +1176,10 @@ class TestMultiProc(DynamoDistributedMultiProcTestCase):
             self.assertTrue(same(correct_outputs, outputs))
 
     @skip_if_lt_x_gpu(2)
-    @unittest.skipIf(not HAS_GPU, "Inductor+gpu needs triton and recent GPU arch")
-    @requires_cuda_and_triton
+    @requires_gpu_and_triton
+    @skipIfXpu(
+        msg="Inductor cudagraph trees are not supported on XPU, https://github.com/intel/torch-xpu-ops/issues/5338"
+    )
     def test_ddp_optimizer_cudagraph(self):
         class Net(nn.Module):
             def __init__(self):
@@ -720,7 +1198,9 @@ class TestMultiProc(DynamoDistributedMultiProcTestCase):
                 x = self.convp(x)
                 return x
 
-        with _dynamo_dist_per_rank_init(self.rank, self.world_size):
+        with _dynamo_dist_per_rank_init(
+            self.rank, self.world_size, rdvz_file=self.file_name
+        ):
             net = Net().to(self.rank)
             optimizer = torch.optim.SGD(
                 net.parameters(),
@@ -733,7 +1213,9 @@ class TestMultiProc(DynamoDistributedMultiProcTestCase):
 
             for _ in range(10):
                 optimizer.zero_grad()
-                data = torch.randn((16, 46, 8, 8), dtype=torch.float32, device="cuda")
+                data = torch.randn(
+                    (16, 46, 8, 8), dtype=torch.float32, device=device_type
+                )
                 opt_net(data).sum().backward()
 
             # 2 fwd and 2 bwd graph such that 4 graphs in total
@@ -747,13 +1229,15 @@ class TestMultiProc(DynamoDistributedMultiProcTestCase):
     @config.patch(enable_compiler_collectives=True)
     @skip_if_lt_x_gpu(1)
     def test_fsdp_setattr(self):
-        with _dynamo_dist_per_rank_init(self.rank, self.world_size):
+        with _dynamo_dist_per_rank_init(
+            self.rank, self.world_size, rdvz_file=self.file_name
+        ):
             # Test with basic FSDP wrapping (outer wrap around whole model)
             from torch._dynamo.utils import counters
 
             counters.clear()
             m, inputs, correct_outputs = get_mutating_model(
-                f"{self.device_type}:{self.rank}"
+                f"{device_type}:{self.rank}"
             )
             fsdp_m = FSDP(m, use_orig_params=True)
             fsdp_m = torch.compile(fsdp_m, backend="eager", fullgraph=False)
@@ -763,33 +1247,18 @@ class TestMultiProc(DynamoDistributedMultiProcTestCase):
             first_graph_break = list(counters["graph_break"].keys())[0]  # noqa: RUF015
             self.assertIn("setattr() on Tensor.requires_grad", first_graph_break)
 
-    @config.patch(inline_inbuilt_nn_modules=False)
-    @config.patch(enable_compiler_collectives=True)
-    @skip_if_lt_x_gpu(1)
-    def test_fsdp_unspecialized_forced_getattr_no_inline(self):
-        with _dynamo_dist_per_rank_init(self.rank, self.world_size):
-            # Test with basic FSDP wrapping (outer wrap around whole model)
-            from torch._dynamo.utils import counters
-
-            counters.clear()
-            m, inputs, correct_outputs = get_forced_getattr_module(
-                f"{self.device_type}:{self.rank}"
-            )
-            fsdp_m = FSDP(m, use_orig_params=True)
-            fsdp_m = torch.compile(fsdp_m, backend="eager", fullgraph=False)
-            outputs = fsdp_m(inputs)
-            self.assertTrue(same(correct_outputs, outputs))
-
     @config.patch(enable_compiler_collectives=True)
     @skip_if_lt_x_gpu(1)
     def test_fsdp_unspecialized_forced_getattr_inline(self):
-        with _dynamo_dist_per_rank_init(self.rank, self.world_size):
+        with _dynamo_dist_per_rank_init(
+            self.rank, self.world_size, rdvz_file=self.file_name
+        ):
             # Test with basic FSDP wrapping (outer wrap around whole model)
             from torch._dynamo.utils import counters
 
             counters.clear()
             m, inputs, correct_outputs = get_forced_getattr_module(
-                f"{self.device_type}:{self.rank}"
+                f"{device_type}:{self.rank}"
             )
             fsdp_m = FSDP(m, use_orig_params=True)
             fsdp_m = torch.compile(fsdp_m, backend="eager", fullgraph=False)
@@ -798,18 +1267,20 @@ class TestMultiProc(DynamoDistributedMultiProcTestCase):
 
     @config.patch(enable_compiler_collectives=True)
     @skip_if_lt_x_gpu(1)
-    @unittest.skipIf(not HAS_GPU, "Inductor+gpu needs triton and recent GPU arch")
+    @requires_gpu_and_triton
     def test_fsdp_inductor(self):
-        with _dynamo_dist_per_rank_init(self.rank, self.world_size):
+        with _dynamo_dist_per_rank_init(
+            self.rank, self.world_size, rdvz_file=self.file_name
+        ):
             # Test with basic FSDP wrapping (outer wrap around whole model)
-            m, inputs, correct_outputs = get_model(f"{self.device_type}:{self.rank}")
+            m, inputs, correct_outputs = get_model(f"{device_type}:{self.rank}")
             fsdp_m = FSDP(m, use_orig_params=True)
             fsdp_m = torch.compile(fsdp_m, backend="inductor")
             outputs = fsdp_m(inputs)
             self.assertTrue(same(correct_outputs, outputs))
 
             # Test with recursive wrapping, nested FSDP around each Linear
-            m, inputs, correct_outputs = get_model(f"{self.device_type}:{self.rank}")
+            m, inputs, correct_outputs = get_model(f"{device_type}:{self.rank}")
             fsdp_m = FSDP(
                 m,
                 auto_wrap_policy=functools.partial(
@@ -823,11 +1294,13 @@ class TestMultiProc(DynamoDistributedMultiProcTestCase):
 
     @config.patch(enable_compiler_collectives=True)
     @skip_if_lt_x_gpu(1)
-    @unittest.skipIf(not HAS_GPU, "Inductor+gpu needs triton and recent GPU arch")
+    @requires_gpu_and_triton
     def test_fsdp_activation_checkpointing(self):
-        with _dynamo_dist_per_rank_init(self.rank, self.world_size):
+        with _dynamo_dist_per_rank_init(
+            self.rank, self.world_size, rdvz_file=self.file_name
+        ):
             model, inputs = get_toy_model_for_activation_checkpointing(
-                f"{self.device_type}:{self.rank}"
+                f"{device_type}:{self.rank}"
             )
             is_inner = lambda module: isinstance(module, ToyInnerModel)  # noqa: E731
             wrap_policy = functools.partial(lambda_auto_wrap_policy, lambda_fn=is_inner)
@@ -843,8 +1316,9 @@ class TestMultiProc(DynamoDistributedMultiProcTestCase):
                 find_first_node(cnt.graphs[0], tag_activation_checkpoint) is not None
             )
 
+    @_expectedFailureIf_transformers_ge_5_2
     @import_transformers_or_skip()
-    @unittest.skipIf(not HAS_GPU, "Inductor+gpu needs triton and recent GPU arch")
+    @requires_gpu_and_triton
     # TODO(whc) Investigate why cudagraphs breaks inductor+fsdp for hf_bert
     @patch.object(torch._inductor.config.triton, "cudagraphs", False)
     @patch.object(torch._inductor.config, "fallback_random", True)
@@ -860,7 +1334,9 @@ class TestMultiProc(DynamoDistributedMultiProcTestCase):
             )
             return model
 
-        with _dynamo_dist_per_rank_init(self.rank, self.world_size):
+        with _dynamo_dist_per_rank_init(
+            self.rank, self.world_size, rdvz_file=self.file_name
+        ):
             for wrap_policy, test_instance in (
                 (None, "FSDP without recursive wrapping"),
             ):
@@ -888,8 +1364,9 @@ class TestMultiProc(DynamoDistributedMultiProcTestCase):
                 )
                 self.assertTrue(same(correct_results, opt_results))
 
+    @_expectedFailureIf_transformers_ge_5_2
     @import_transformers_or_skip()
-    @unittest.skipIf(not HAS_GPU, "Inductor+gpu needs triton and recent GPU arch")
+    @requires_gpu_and_triton
     # TODO(whc) Investigate why cudagraphs breaks inductor+fsdp for hf_bert
     @patch.object(torch._inductor.config.triton, "cudagraphs", False)
     @patch.object(torch._inductor.config, "fallback_random", True)
@@ -897,7 +1374,9 @@ class TestMultiProc(DynamoDistributedMultiProcTestCase):
     def test_hf_bert_fsdp_activation_checkpointing(self):
         from transformers.models.bert.modeling_bert import BertLayer
 
-        with _dynamo_dist_per_rank_init(self.rank, self.world_size):
+        with _dynamo_dist_per_rank_init(
+            self.rank, self.world_size, rdvz_file=self.file_name
+        ):
             for wrap_policy, test_instance in (
                 (
                     functools.partial(
@@ -937,10 +1416,13 @@ class TestMultiProc(DynamoDistributedMultiProcTestCase):
                 )
                 self.assertTrue(same(correct_results, opt_results))
 
+    @skipIfTorchInductor(msg="https://github.com/pytorch/pytorch/issues/152944")
     @unittest.skipIf(not HAS_GPU, "Inductor+gpu needs triton and recent GPU arch")
     @config.patch(enable_compiler_collectives=True)
     def test_compiler_collectives_automatic_dynamic_tensor(self):
-        with _dynamo_dist_per_rank_init(self.rank, self.world_size):
+        with _dynamo_dist_per_rank_init(
+            self.rank, self.world_size, rdvz_file=self.file_name
+        ):
 
             class SimpleModel(nn.Module):
                 def __init__(self, input_size, output_size):
@@ -975,21 +1457,22 @@ class TestMultiProc(DynamoDistributedMultiProcTestCase):
                 loss.backward()
                 optimizer.step()
 
-            metrics = torch._dynamo.utils.get_compilation_metrics()
             # Number of compiles same on all nodes
             res = [None] * self.world_size
-            torch.distributed.all_gather_object(res, len(metrics))
+            torch.distributed.all_gather_object(res, compile_count())
             for r in res[1:]:
                 self.assertEqual(res[0], r)
 
-    @unittest.skipIf(not HAS_GPU, "Inductor+gpu needs triton and recent GPU arch")
+    @requires_gpu_and_triton
     @config.patch(enable_compiler_collectives=True)
     def test_compiler_collectives_automatic_dynamic_scalar(self):
-        with _dynamo_dist_per_rank_init(self.rank, self.world_size):
+        with _dynamo_dist_per_rank_init(
+            self.rank, self.world_size, rdvz_file=self.file_name
+        ):
             torch._dynamo.utils.clear_compilation_metrics()
 
             # TODO: This should be possible to do inside the function, but
-            device = f"{self.device_type}:{self.rank}"
+            device = f"{device_type}:{self.rank}"
 
             @torch.compile()
             def f(x, y):
@@ -1003,17 +1486,18 @@ class TestMultiProc(DynamoDistributedMultiProcTestCase):
             for data in dataloader:
                 f(torch.randn(5, device=self.rank), data)
 
-            metrics = torch._dynamo.utils.get_compilation_metrics()
             # Number of compiles same on all nodes
             res = [None] * self.world_size
-            torch.distributed.all_gather_object(res, len(metrics))
+            torch.distributed.all_gather_object(res, compile_count())
             for r in res[1:]:
                 self.assertEqual(res[0], r)
 
-    @unittest.skipIf(not HAS_GPU, "Inductor+gpu needs triton and recent GPU arch")
+    @requires_gpu_and_triton
     @config.patch(enable_compiler_collectives=True)
     def test_compiler_collectives_automatic_dynamic_speculation_divergence(self):
-        with _dynamo_dist_per_rank_init(self.rank, self.world_size):
+        with _dynamo_dist_per_rank_init(
+            self.rank, self.world_size, rdvz_file=self.file_name
+        ):
             torch._dynamo.utils.clear_compilation_metrics()
 
             @torch.compile()
@@ -1033,17 +1517,18 @@ class TestMultiProc(DynamoDistributedMultiProcTestCase):
                     torch.randn(data, device=self.rank),
                 )
 
-            metrics = torch._dynamo.utils.get_compilation_metrics()
             # Number of compiles same on all nodes
             res = [None] * self.world_size
-            torch.distributed.all_gather_object(res, len(metrics))
+            torch.distributed.all_gather_object(res, compile_count())
             for r in res[1:]:
                 self.assertEqual(res[0], r)
 
-    @unittest.skipIf(not HAS_GPU, "Inductor+gpu needs triton and recent GPU arch")
+    @requires_gpu_and_triton
     @config.patch(enable_compiler_collectives=True)
     def test_compiler_collectives_graph_break_empty_graph_still_collective(self):
-        with _dynamo_dist_per_rank_init(self.rank, self.world_size):
+        with _dynamo_dist_per_rank_init(
+            self.rank, self.world_size, rdvz_file=self.file_name
+        ):
             torch._dynamo.utils.clear_compilation_metrics()
 
             @torch.compile()
@@ -1065,17 +1550,18 @@ class TestMultiProc(DynamoDistributedMultiProcTestCase):
                     torch.randn(data, device=self.rank),
                 )
 
-            metrics = torch._dynamo.utils.get_compilation_metrics()
             # Number of compiles same on all nodes
             res = [None] * self.world_size
-            torch.distributed.all_gather_object(res, len(metrics))
+            torch.distributed.all_gather_object(res, compile_count())
             for r in res[1:]:
                 self.assertEqual(res[0], r)
 
-    @unittest.skipIf(not HAS_GPU, "Inductor+gpu needs triton and recent GPU arch")
+    @requires_gpu_and_triton
     @config.patch(enable_compiler_collectives=True)
     def test_compiler_collectives_dim_mismatch(self):
-        with _dynamo_dist_per_rank_init(self.rank, self.world_size):
+        with _dynamo_dist_per_rank_init(
+            self.rank, self.world_size, rdvz_file=self.file_name
+        ):
             torch._dynamo.utils.clear_compilation_metrics()
 
             @torch.compile()
@@ -1095,16 +1581,17 @@ class TestMultiProc(DynamoDistributedMultiProcTestCase):
                     torch.randn(data, device=self.rank),
                 )
 
-            metrics = torch._dynamo.utils.get_compilation_metrics()
             res = [None] * self.world_size
-            torch.distributed.all_gather_object(res, len(metrics))
+            torch.distributed.all_gather_object(res, compile_count())
             for r in res[1:]:
                 self.assertEqual(res[0], r)
 
-    @unittest.skipIf(not HAS_GPU, "Inductor+gpu needs triton and recent GPU arch")
+    @requires_gpu_and_triton
     @config.patch(enable_compiler_collectives=True)
     def test_compiler_collectives_missing_source(self):
-        with _dynamo_dist_per_rank_init(self.rank, self.world_size):
+        with _dynamo_dist_per_rank_init(
+            self.rank, self.world_size, rdvz_file=self.file_name
+        ):
             torch._dynamo.utils.clear_compilation_metrics()
 
             @torch.compile()
@@ -1117,16 +1604,17 @@ class TestMultiProc(DynamoDistributedMultiProcTestCase):
 
             f(self.rank, xs)
 
-            metrics = torch._dynamo.utils.get_compilation_metrics()
             res = [None] * self.world_size
-            torch.distributed.all_gather_object(res, len(metrics))
+            torch.distributed.all_gather_object(res, compile_count())
             for r in res[1:]:
                 self.assertEqual(res[0], r)
 
-    @unittest.skipIf(not HAS_GPU, "Inductor+gpu needs triton and recent GPU arch")
+    @requires_gpu_and_triton
     @config.patch(enable_compiler_collectives=True)
     def test_compiler_collectives_scalar_missing_source(self):
-        with _dynamo_dist_per_rank_init(self.rank, self.world_size):
+        with _dynamo_dist_per_rank_init(
+            self.rank, self.world_size, rdvz_file=self.file_name
+        ):
             torch._dynamo.utils.clear_compilation_metrics()
 
             @torch.compile()
@@ -1139,16 +1627,17 @@ class TestMultiProc(DynamoDistributedMultiProcTestCase):
 
             f(self.rank, xs)
 
-            metrics = torch._dynamo.utils.get_compilation_metrics()
             res = [None] * self.world_size
-            torch.distributed.all_gather_object(res, len(metrics))
+            torch.distributed.all_gather_object(res, compile_count())
             for r in res[1:]:
                 self.assertEqual(res[0], r)
 
-    @unittest.skipIf(not HAS_GPU, "Inductor+gpu needs triton and recent GPU arch")
+    @requires_gpu_and_triton
     @config.patch(enable_compiler_collectives=True)
     def test_compiler_collectives_type_mismatch(self):
-        with _dynamo_dist_per_rank_init(self.rank, self.world_size):
+        with _dynamo_dist_per_rank_init(
+            self.rank, self.world_size, rdvz_file=self.file_name
+        ):
             torch._dynamo.utils.clear_compilation_metrics()
 
             @torch.compile()
@@ -1173,16 +1662,19 @@ class TestMultiProc(DynamoDistributedMultiProcTestCase):
             f(x)
             """
 
-            metrics = torch._dynamo.utils.get_compilation_metrics()
+            # Ranks take different code paths (tensor vs int), so compilation counts
+            # can differ. Check that every rank triggered compilation at least once.
             res = [None] * self.world_size
-            torch.distributed.all_gather_object(res, len(metrics))
-            for r in res[1:]:
-                self.assertEqual(res[0], r)
+            torch.distributed.all_gather_object(res, compile_count())
+            for r in res:
+                self.assertGreaterEqual(r, 1, "each rank should compile at least once")
 
-    @unittest.skipIf(not HAS_GPU, "Inductor+gpu needs triton and recent GPU arch")
+    @requires_gpu_and_triton
     @enable_guard_collectives()
     def test_guard_collective(self):
-        with _dynamo_dist_per_rank_init(self.rank, self.world_size):
+        with _dynamo_dist_per_rank_init(
+            self.rank, self.world_size, rdvz_file=self.file_name
+        ):
             torch._dynamo.utils.clear_compilation_metrics()
 
             @torch.compile()
@@ -1198,18 +1690,19 @@ class TestMultiProc(DynamoDistributedMultiProcTestCase):
                 x = torch.randn(12, device=self.rank)  # recompile on one rank
             f(x)
 
-            metrics = torch._dynamo.utils.get_compilation_metrics()
             res = [None] * self.world_size
-            torch.distributed.all_gather_object(res, len(metrics))
+            torch.distributed.all_gather_object(res, compile_count())
             for r in res[1:]:
                 self.assertEqual(res[0], r)
 
-    @unittest.skipIf(not HAS_GPU, "Inductor+gpu needs triton and recent GPU arch")
+    @requires_gpu_and_triton
     @patch.object(torch._dynamo.config, "enable_compiler_collectives", True)
     @patch.object(torch._inductor.config, "max_autotune_gemm", True)
     @patch.object(torch._inductor.config, "distributed_max_autotune_gemm", True)
     def test_multiproc_autotune(self):
-        with _dynamo_dist_per_rank_init(self.rank, self.world_size):
+        with _dynamo_dist_per_rank_init(
+            self.rank, self.world_size, rdvz_file=self.file_name
+        ):
             torch._dynamo.utils.clear_compilation_metrics()
 
             @torch.compile()
@@ -1232,20 +1725,21 @@ class TestMultiProc(DynamoDistributedMultiProcTestCase):
                 log.exception("Caught exception running f")
                 raise
 
-            metrics = torch._dynamo.utils.get_compilation_metrics()
             res = [None] * self.world_size
-            torch.distributed.all_gather_object(res, len(metrics))
+            torch.distributed.all_gather_object(res, compile_count())
             for r in res[1:]:
                 self.assertEqual(res[0], r)
 
             print(f"Result from {self.rank} is {f(a, b, c)}")
 
-    @unittest.skipIf(not HAS_GPU, "Inductor+gpu needs triton and recent GPU arch")
+    @requires_gpu_and_triton
     @patch.object(torch._dynamo.config, "enable_compiler_collectives", True)
     @patch.object(torch._inductor.config, "max_autotune_gemm", True)
     @patch.object(torch._inductor.config, "distributed_max_autotune_gemm", True)
     def test_multiproc_autotune_dynamic_shapes(self):
-        with _dynamo_dist_per_rank_init(self.rank, self.world_size):
+        with _dynamo_dist_per_rank_init(
+            self.rank, self.world_size, rdvz_file=self.file_name
+        ):
             torch._dynamo.utils.clear_compilation_metrics()
 
             @torch.compile()
@@ -1276,16 +1770,15 @@ class TestMultiProc(DynamoDistributedMultiProcTestCase):
                 log.exception("Caught exception running f")
                 raise
 
-            metrics = torch._dynamo.utils.get_compilation_metrics()
             res = [None] * self.world_size
-            torch.distributed.all_gather_object(res, len(metrics))
+            torch.distributed.all_gather_object(res, compile_count())
             for r in res[1:]:
                 self.assertEqual(res[0], r)
 
             print(f"Result from {self.rank} is {f(a, b, c)}")
 
             # Store the initial compilation count
-            initial_compile_count = len(metrics)
+            initial_compile_count = compile_count()
 
             # # Test with different sizes to ensure dynamic shapes work without recompilation
             a2 = torch.randn(512, 512, device=self.rank, dtype=torch.bfloat16)
@@ -1300,8 +1793,7 @@ class TestMultiProc(DynamoDistributedMultiProcTestCase):
                 raise
 
             # Verify no recompilation occurred
-            metrics_after = torch._dynamo.utils.get_compilation_metrics()
-            final_compile_count = len(metrics_after)
+            final_compile_count = compile_count()
             self.assertEqual(
                 initial_compile_count,
                 final_compile_count,
@@ -1314,12 +1806,14 @@ class TestMultiProc(DynamoDistributedMultiProcTestCase):
             for r in res_after[1:]:
                 self.assertEqual(res_after[0], r)
 
-    @unittest.skipIf(not HAS_GPU, "Inductor+gpu needs triton and recent GPU arch")
+    @requires_gpu_and_triton
     def test_get_pg_attr(self):
-        with _dynamo_dist_per_rank_init(self.rank, self.world_size):
+        with _dynamo_dist_per_rank_init(
+            self.rank, self.world_size, rdvz_file=self.file_name
+        ):
             pg = dist.distributed_c10d._get_default_group()
 
-            device = f"{self.device_type}:{self.rank}"
+            device = f"{device_type}:{self.rank}"
 
             @torch.compile(fullgraph=True)
             def f(x):
@@ -1334,17 +1828,19 @@ class TestMultiProc(DynamoDistributedMultiProcTestCase):
             pg = dist.distributed_c10d.GroupMember.NON_GROUP_MEMBER
             self.assertEqual(f(x), x + 1)
 
-    @skipIfXpu  # ProcessGroupXCCL doesn't support _set_default_timeout yet.
+    @skipIfXpu  # ProcessGroupXCCL doesn't support set_timeout yet.
     @unittest.skipIf(not HAS_GPU, "Inductor+gpu needs triton and recent GPU arch")
     @patch.object(torch._inductor.config, "fx_graph_cache", False)
     @patch.object(torch._inductor.config, "fx_graph_remote_cache", False)
     def test_asymmetric_compilation(self):
         from torch._dynamo.comptime import comptime
 
-        with _dynamo_dist_per_rank_init(self.rank, self.world_size):
+        with _dynamo_dist_per_rank_init(
+            self.rank, self.world_size, rdvz_file=self.file_name
+        ):
             torch._dynamo.utils.clear_compilation_metrics()
 
-            device = f"{self.device_type}:{self.rank}"
+            device = f"{device_type}:{self.rank}"
 
             pg = dist.distributed_c10d._get_default_group()
 
@@ -1359,34 +1855,34 @@ class TestMultiProc(DynamoDistributedMultiProcTestCase):
                 y = 2 * x
                 return y.sum()
 
-            backend = pg._get_backend(torch.device(device))
-            backend._set_default_timeout(timedelta(seconds=sleep_time - 2))
-
             x = torch.ones(4, device=device)
 
-            # NCCL startup is lazy
+            # NCCL startup is lazy; keep it out of the short timeout below
             w = pg.allreduce(x)
             w.wait()
+            torch.accelerator.synchronize(device)
+
+            dist.set_timeout(timedelta(seconds=sleep_time - 2), pg)
 
             f(x)
             if self.rank != 0:
                 # test fails with NCCL timeout without this line
                 dist.distributed_c10d._add_ephemeral_timeout_for_all_pgs(
-                    timedelta(seconds=sleep_time)
+                    timedelta(seconds=30)
                 )
 
             w = pg.allreduce(x)
             w.wait()
             torch.accelerator.synchronize(device)
+            dist.set_timeout(dist.constants.default_pg_nccl_timeout, pg)
 
-            metrics = torch._dynamo.utils.get_compilation_metrics()
             # Number of compiles same on all nodes
             res = [None] * self.world_size
-            torch.distributed.all_gather_object(res, len(metrics))
+            torch.distributed.all_gather_object(res, compile_count())
             for r in res[1:]:
                 self.assertEqual(res[0], r)
 
-    @skipIfXpu  # ProcessGroupXCCL doesn't support _set_default_timeout yet.
+    @skipIfXpu  # ProcessGroupXCCL doesn't support set_timeout yet.
     @unittest.skipIf(not HAS_GPU, "Inductor+gpu needs triton and recent GPU arch")
     @patch.object(torch._inductor.config, "fx_graph_cache", True)
     @patch.object(torch._inductor.config, "fx_graph_remote_cache", False)
@@ -1395,10 +1891,15 @@ class TestMultiProc(DynamoDistributedMultiProcTestCase):
         from torch._dynamo.utils import counters
         from torch._inductor.utils import fresh_cache
 
-        with fresh_cache(), _dynamo_dist_per_rank_init(self.rank, self.world_size):
+        with (
+            fresh_cache(),
+            _dynamo_dist_per_rank_init(
+                self.rank, self.world_size, rdvz_file=self.file_name
+            ),
+        ):
             torch._dynamo.utils.clear_compilation_metrics()
 
-            device = f"{self.device_type}:{self.rank}"
+            device = f"{device_type}:{self.rank}"
 
             pg = dist.distributed_c10d._get_default_group()
 
@@ -1407,8 +1908,6 @@ class TestMultiProc(DynamoDistributedMultiProcTestCase):
                 y = 2 * x
                 return y.sum()
 
-            backend = pg._get_backend(torch.device(device))
-            backend._set_default_timeout(timedelta(seconds=5))
             counters.clear()
 
             x = torch.ones(4, device=device)
@@ -1423,6 +1922,8 @@ class TestMultiProc(DynamoDistributedMultiProcTestCase):
             w.wait()
             torch.accelerator.synchronize(device)
             torch._dynamo.reset()
+            dist.set_timeout(timedelta(seconds=5), pg)
+            dist.barrier()
 
             if self.rank == 0:
                 with fresh_cache():
@@ -1450,10 +1951,6 @@ class TestSingleProc(DynamoDistributedSingleProcTestCase):
     Test simple things here since they are simpler to debug.
     Use TestMultiProc for things that really need to run on multiple nodes
     """
-
-    device_type = (
-        acc.type if (acc := torch.accelerator.current_accelerator()) else "cpu"
-    )
 
     def get_model(
         self, bsz=20, in_feat=10, hidden_feat=5000, out_feat=5, ctx_manager=None
@@ -1492,7 +1989,8 @@ class TestSingleProc(DynamoDistributedSingleProcTestCase):
 
     @patch.object(config, "optimize_ddp", True)
     def test_graph_split(self):
-        assert config.optimize_ddp
+        if not config.optimize_ddp:
+            raise AssertionError("Expected config.optimize_ddp to be True")
         """
         Just ensures that the appropriate number of splits happen (based on
         bucket size and model parameters) - verifies the number of times
@@ -1519,6 +2017,84 @@ class TestSingleProc(DynamoDistributedSingleProcTestCase):
         break_reasons = explain_out.break_reasons
         self.assertEqual(len(break_reasons), 3)
         self.assertTrue(all("DDPOptimizer" in r.reason for r in break_reasons))
+
+    @patch.object(config, "optimize_ddp", True)
+    def test_inductor_config_override_with_ddp(self):
+        """
+        Verifies that TORCH_COMPILE_OVERRIDE_INDUCTOR_CONFIGS works end-to-end
+        when DDPOptimizer is active: config_patches should be forwarded through
+        DDPOptimizer to compile_fx for each subgraph.
+
+        Uses reduce-overhead mode (which enables cudagraphs=True). The model
+        has a graph break producing 2 Dynamo frames. The override targets only
+        the second frame, so frame 0 keeps cudagraphs=True while frame 1 gets
+        cudagraphs=False.
+        """
+        from torch._dynamo.graph_id_filter import _create_inductor_config_router
+        from torch._inductor import compile_fx as compile_fx_mod
+
+        N = 5000
+
+        class GraphBreakModel(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.linear0 = nn.Linear(N, N)
+                self.linear1 = nn.Linear(N, N)
+
+            def forward(self, x):
+                x = self.linear0(x)
+                torch._dynamo.graph_break()
+                x = self.linear1(x)
+                return x
+
+        m = GraphBreakModel().to(self.device)
+        m.apply(init_weights)
+        inputs = torch.rand(20, N).to(self.device)
+        correct_outputs = m(inputs)
+        ddp_m = DDP(m, device_ids=self.device_ids, bucket_cap_mb=25)
+
+        cudagraphs_by_frame: dict[int, bool] = {}
+        original_compile_fx = compile_fx_mod.compile_fx
+
+        def tracking_compile_fx(model_, inputs_, **kwargs):
+            compile_id = torch._guards.CompileContext.current_compile_id()
+            fid = compile_id.frame_id
+            if fid not in cudagraphs_by_frame:
+                patches = kwargs.get("config_patches", {})
+                cudagraphs_by_frame[fid] = patches.get("triton.cudagraphs")
+            return original_compile_fx(model_, inputs_, **kwargs)
+
+        # First compile: discover frame_ids without any override
+        with patch.object(compile_fx_mod, "compile_fx", tracking_compile_fx):
+            opt_fn = torch.compile(ddp_m, mode="reduce-overhead")
+            opt_outputs = opt_fn(inputs)
+
+        self.assertTrue(same(correct_outputs, opt_outputs))
+        frame_ids = sorted(cudagraphs_by_frame.keys())
+        self.assertEqual(len(frame_ids), 2)
+        # Both frames should have cudagraphs=True from reduce-overhead
+        for fid in frame_ids:
+            self.assertTrue(cudagraphs_by_frame[fid])
+
+        # Second compile: override only the second frame
+        torch._dynamo.reset()
+        _create_inductor_config_router.cache_clear()
+        cudagraphs_by_frame.clear()
+
+        override = f">{frame_ids[0]}:triton.cudagraphs=False"
+        with (
+            torch._dynamo.config.patch(debug_inductor_config_override=override),
+            patch.object(compile_fx_mod, "compile_fx", tracking_compile_fx),
+        ):
+            opt_fn = torch.compile(ddp_m, mode="reduce-overhead")
+            opt_outputs = opt_fn(inputs)
+
+        self.assertTrue(same(correct_outputs, opt_outputs))
+        self.assertEqual(len(cudagraphs_by_frame), 2)
+        # First frame: no override, reduce-overhead keeps cudagraphs=True
+        self.assertTrue(cudagraphs_by_frame[frame_ids[0]])
+        # Second frame: override sets cudagraphs=False
+        self.assertFalse(cudagraphs_by_frame[frame_ids[1]])
 
     @patch.object(config, "optimize_ddp", True)
     def test_graph_split_ctx_manager(self):
@@ -1572,7 +2148,6 @@ class TestSingleProc(DynamoDistributedSingleProcTestCase):
                 self.assertEqual(len(break_reasons), 4)
                 self.assertTrue(all("DDPOptimizer" in r.reason for r in break_reasons))
 
-    @skipIfXpu  # XPU device doesn't support flex_attention yet.
     @patch.object(config, "optimize_ddp", True)
     def test_compiled_flex_attention_full_model_ddp(self):
         class Model(torch.nn.Module):
@@ -1620,15 +2195,14 @@ class TestSingleProc(DynamoDistributedSingleProcTestCase):
         D = 64
 
         model = Model(S, H, D)
-        model.to(self.device_type)
+        model.to(device_type)
         model = torch.compile(model)
         model = DDP(model, device_ids=self.device_ids)
 
-        hidden_states = torch.randn(B, S, H * D).to(self.device_type)
+        hidden_states = torch.randn(B, S, H * D).to(device_type)
         model(hidden_states)
         torch.accelerator.synchronize()
 
-    @skipIfXpu  # XPU device doesn't support flex_attention yet.
     @patch.object(config, "optimize_ddp", True)
     def test_compiled_flex_attention_local_ddp(self):
         class Model(torch.nn.Module):
@@ -1676,18 +2250,19 @@ class TestSingleProc(DynamoDistributedSingleProcTestCase):
         D = 64
 
         model = Model(S, H, D)
-        model.to(self.device_type)
+        model.to(device_type)
         model = torch.compile(model)
         model = DDP(model, device_ids=self.device_ids)
 
-        hidden_states = torch.randn(B, S, H * D).to(self.device_type)
+        hidden_states = torch.randn(B, S, H * D).to(device_type)
         model(hidden_states)
         torch.accelerator.synchronize()
 
     @patch.object(config, "optimize_ddp", True)
-    @unittest.skipIf(not HAS_GPU, "Inductor+gpu needs triton and recent GPU arch")
+    @requires_gpu_and_triton
     def test_graph_split_inductor(self):
-        assert config.optimize_ddp
+        if not config.optimize_ddp:
+            raise AssertionError("Expected config.optimize_ddp to be True")
         """
         Same as above, but using inductor backend.
         We observed issues with inductor/fx interface in the past.
@@ -1707,7 +2282,8 @@ class TestSingleProc(DynamoDistributedSingleProcTestCase):
     )
     @patch.object(config, "optimize_ddp", True)
     def _test_graph_split_inductor_layout_optimizations_impl(self, context):
-        assert config.optimize_ddp
+        if not config.optimize_ddp:
+            raise AssertionError("Expected config.optimize_ddp to be True")
         channel_dim = 512
         # channel dim must be > 64 for inductor to do layout optimization and use NHWC
 
@@ -1754,20 +2330,21 @@ class TestSingleProc(DynamoDistributedSingleProcTestCase):
             opt_outputs = opt_fn(inputs)
             self.assertTrue(same(correct_outputs, opt_outputs))
 
-    @unittest.skipIf(not HAS_GPU, "Inductor+gpu needs triton and recent GPU arch")
+    @requires_gpu_and_triton
     def test_graph_split_inductor_layout_optimizations_training(self):
         self._test_graph_split_inductor_layout_optimizations_impl(
             contextlib.nullcontext
         )
 
-    @unittest.skipIf(not HAS_GPU, "Inductor+gpu needs triton and recent GPU arch")
+    @requires_gpu_and_triton
     def test_graph_split_inductor_layout_optimizations_inference(self):
         self._test_graph_split_inductor_layout_optimizations_impl(torch.no_grad)
 
     @patch.object(config, "optimize_ddp", True)
-    @unittest.skipIf(not HAS_GPU, "Inductor+gpu needs triton and recent GPU arch")
+    @requires_gpu_and_triton
     def test_graph_split_inductor_transpose(self):
-        assert config.optimize_ddp
+        if not config.optimize_ddp:
+            raise AssertionError("Expected config.optimize_ddp to be True")
 
         B = 100
         N = 30
@@ -1856,7 +2433,7 @@ class TestSingleProc(DynamoDistributedSingleProcTestCase):
         self.assertTrue(same(correct_outputs, opt_outputs))
         self.assertEqual(check_splits_compiler.compiler_called, 3)
 
-    @unittest.skipIf(not HAS_GPU, "Inductor+gpu needs triton and recent GPU arch")
+    @requires_gpu_and_triton
     def test_empty_graph_inductor(self):
         def fn():
             get_world_size = torch.distributed.distributed_c10d.get_world_size()
@@ -1931,9 +2508,9 @@ class TestSingleProc(DynamoDistributedSingleProcTestCase):
                 a = torch.cos(a)
                 return a
 
-        mod = MockModule().to(self.device_type)
+        mod = MockModule().to(device_type)
         mod = DDP(mod, bucket_cap_mb=1)
-        x = torch.randn(N, N, device=self.device_type, requires_grad=True)
+        x = torch.randn(N, N, device=device_type, requires_grad=True)
         args = (x,)
 
         backend = "aot_eager"
@@ -1941,9 +2518,50 @@ class TestSingleProc(DynamoDistributedSingleProcTestCase):
 
         torch.compile(mod, backend=cnt)(*args)
 
+    @patch.object(config, "optimize_ddp", True)
+    def test_selective_activation_checkpoint(self):
+        """DDPOptimizer must not clobber SAC's _checkpoint_context_fn metadata."""
+        from torch.utils.checkpoint import (
+            checkpoint,
+            CheckpointPolicy,
+            create_selective_checkpoint_contexts,
+        )
+
+        N = 1000
+        policy_call_count = 0
+
+        def policy_fn(ctx, op, *args, **kwargs):
+            nonlocal policy_call_count
+            policy_call_count += 1
+            return CheckpointPolicy.PREFER_RECOMPUTE
+
+        context_fn = functools.partial(create_selective_checkpoint_contexts, policy_fn)
+
+        class MockModule(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.linear1 = torch.nn.Linear(N, N)
+                self.linear2 = torch.nn.Linear(N, N)
+
+            def forward(self, x):
+                x = checkpoint(
+                    self.linear1, x, use_reentrant=False, context_fn=context_fn
+                )
+                return checkpoint(
+                    self.linear2, x, use_reentrant=False, context_fn=context_fn
+                )
+
+        mod = MockModule().to(device_type)
+        mod = DDP(mod, bucket_cap_mb=1)
+        x = torch.randn(N, N, device=device_type, requires_grad=True)
+
+        compiled = torch.compile(mod, backend="aot_eager")
+        compiled(x).sum().backward()
+        self.assertGreater(policy_call_count, 0)
+
     def test_fsdp_orig_params_assert(self):
         # Test with basic FSDP wrapping (outer wrap around whole model)
-        m, inputs, _ = get_model(f"{self.device_type}:{self.rank}")
+        m, inputs, _ = get_model(f"{device_type}:{self.rank}")
         fsdp_m = FSDP(m, use_orig_params=False)
         # Test is that this function call does not throw an exception.
         fsdp_m = torch.compile(fsdp_m)
@@ -1989,7 +2607,7 @@ class TestSingleProc(DynamoDistributedSingleProcTestCase):
 
                     return out
 
-            device = f"{self.device_type}:{self.rank}"
+            device = f"{device_type}:{self.rank}"
             m = ToyModel(
                 in_feat=10,
                 hidden_feat=5000,
@@ -2036,7 +2654,7 @@ class TestSingleProc(DynamoDistributedSingleProcTestCase):
 
         torch._dynamo.reset()
 
-        device = f"{self.device_type}:{self.rank}"
+        device = f"{device_type}:{self.rank}"
         m = ToyModel(
             in_feat=10,
             hidden_feat=5000,
@@ -2058,7 +2676,7 @@ class TestSingleProc(DynamoDistributedSingleProcTestCase):
                     ]:
                         self.assertFalse(
                             name in node.name,
-                            f"FSDP module {name} should not be registered as attributes",
+                            lambda msg: f"{msg}\nFSDP module {name} should not be registered as attributes",
                         )
             return gm
 
@@ -2077,11 +2695,7 @@ class TestSingleProc(DynamoDistributedSingleProcTestCase):
         class DuplicateModule(nn.Module):
             def __init__(self) -> None:
                 super().__init__()
-                device_type = (
-                    acc.type
-                    if (acc := torch.accelerator.current_accelerator())
-                    else "cpu"
-                )
+
                 self._param = torch.randn((3,), device=device_type)
                 self._buf = torch.nn.Buffer(
                     torch.randn((3,), requires_grad=False, device=device_type)
@@ -2097,7 +2711,7 @@ class TestSingleProc(DynamoDistributedSingleProcTestCase):
         model = DuplicateModule()
         fsdp_model = FSDP(copy.deepcopy(model), use_orig_params=True)
         fsdp_model = torch.compile(fsdp_model, backend="aot_eager")
-        inp = torch.randn((2, 3), device=self.device_type)
+        inp = torch.randn((2, 3), device=device_type)
         local_out = model(inp)
         fsdp_out = fsdp_model(inp)
         self.assertEqual(local_out, fsdp_out)
@@ -2114,11 +2728,7 @@ class TestSingleProc(DynamoDistributedSingleProcTestCase):
         class BufModule(nn.Module):
             def __init__(self) -> None:
                 super().__init__()
-                device_type = (
-                    acc.type
-                    if (acc := torch.accelerator.current_accelerator())
-                    else "cpu"
-                )
+
                 self._buf = nn.Buffer(
                     torch.randn((3,), requires_grad=False, device=device_type)
                 )
@@ -2129,11 +2739,7 @@ class TestSingleProc(DynamoDistributedSingleProcTestCase):
         class Model(nn.Module):
             def __init__(self) -> None:
                 super().__init__()
-                device_type = (
-                    acc.type
-                    if (acc := torch.accelerator.current_accelerator())
-                    else "cpu"
-                )
+
                 self._param = nn.Parameter(torch.randn((1,), device=device_type))
                 self._buf_module = BufModule()
                 # Share the buffer, meaning same tensor but different source
@@ -2151,7 +2757,7 @@ class TestSingleProc(DynamoDistributedSingleProcTestCase):
         fsdp_model = FSDP(Model(), use_orig_params=True)
         cnt = torch._dynamo.testing.CompileCounterWithBackend("aot_eager")
         fsdp_model = torch.compile(fsdp_model, backend=cnt)
-        inp = torch.randn((2, 3), device=self.device_type)
+        inp = torch.randn((2, 3), device=device_type)
         for _ in range(15):
             fsdp_model(inp)
         # Check for no recompiles (if there were incorrect de-dup guards, then
@@ -2170,11 +2776,7 @@ class TestSingleProc(DynamoDistributedSingleProcTestCase):
                 super().__init__()
                 self._use_self = use_self
                 torch.manual_seed(42)  # force `_param` to be deterministic
-                device_type = (
-                    acc.type
-                    if (acc := torch.accelerator.current_accelerator())
-                    else "cpu"
-                )
+
                 self._param = nn.Parameter(torch.randn((3,), device=device_type))
 
             def forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -2190,7 +2792,7 @@ class TestSingleProc(DynamoDistributedSingleProcTestCase):
                 return x + y
 
         model = ModuleWithStaticMethod(False)
-        x = torch.randn((2, 3), device=self.device_type)
+        x = torch.randn((2, 3), device=device_type)
         ref_out = model(x)
         test_outs: list[torch.Tensor] = []
 
@@ -2202,8 +2804,6 @@ class TestSingleProc(DynamoDistributedSingleProcTestCase):
             test_outs.append(fsdp_model(x))
             # Check for no recompiles, which could happen if incorrectly
             # passing args to the staticmethod (e.g. doubly passing `self`)
-            # 3 is expected here for 1 forward.
-            # Graph 1 should be add and imul
             self.assertEqual(cnt.frame_count, 1)
         for test_out in test_outs:
             self.assertEqual(test_out, ref_out)
@@ -2219,6 +2819,303 @@ class TestSingleProc(DynamoDistributedSingleProcTestCase):
         f(_maybe_wrap_tensor(torch.randn(12)))
 
         self.assertEqual(cnt.frame_count, 1)
+
+    def test_compiled_all_reduce_returns_none(self):
+        def fn(x, w):
+            result = dist.all_reduce(x, async_op=False)
+            assert result is None  # noqa: S101
+            return x @ w
+
+        x = torch.randn(4, 4, device=self.device)
+        w = torch.randn(4, 4, device=self.device)
+        expected = x @ w
+        compiled_fn = torch.compile(fn, backend="aot_eager", fullgraph=True)
+        actual = compiled_fn(x, w)
+        self.assertEqual(actual, expected)
+
+    def test_compiled_all_gather_into_tensor_returns_none(self):
+        def fn(output, input, w):
+            result = dist.all_gather_single(output, input, async_op=False)
+            assert result is None  # noqa: S101
+            return output @ w
+
+        input = torch.randn(4, 4, device=self.device)
+        output = torch.empty(4, 4, device=self.device)
+        w = torch.randn(4, 4, device=self.device)
+        compiled_fn = torch.compile(fn, backend="aot_eager", fullgraph=True)
+        actual = compiled_fn(output, input, w)
+        self.assertEqual(actual, input @ w)
+
+    def test_compiled_reduce_scatter_tensor_returns_none(self):
+        def fn(output, input, w):
+            result = dist.reduce_scatter_single(output, input, async_op=False)
+            assert result is None  # noqa: S101
+            return output @ w
+
+        input = torch.randn(4, 4, device=self.device)
+        output = torch.empty(4, 4, device=self.device)
+        w = torch.randn(4, 4, device=self.device)
+        compiled_fn = torch.compile(fn, backend="aot_eager", fullgraph=True)
+        actual = compiled_fn(output, input, w)
+        self.assertEqual(actual, input @ w)
+
+    def test_compiled_all_to_all_single_returns_none(self):
+        def fn(output, input, w):
+            result = dist.all_to_all_single(output, input, async_op=False)
+            assert result is None  # noqa: S101
+            return output @ w
+
+        input = torch.randn(4, 4, device=self.device)
+        output = torch.empty(4, 4, device=self.device)
+        w = torch.randn(4, 4, device=self.device)
+        compiled_fn = torch.compile(fn, backend="aot_eager", fullgraph=True)
+        actual = compiled_fn(output, input, w)
+        self.assertEqual(actual, input @ w)
+
+    def test_compiled_all_gather_returns_none(self):
+        def fn(tensor_list, tensor, w):
+            result = dist.all_gather(tensor_list, tensor, async_op=False)
+            assert result is None  # noqa: S101
+            return tensor_list[0] @ w
+
+        tensor = torch.randn(4, 4, device=self.device)
+        tensor_list = [torch.empty(4, 4, device=self.device)]
+        w = torch.randn(4, 4, device=self.device)
+        compiled_fn = torch.compile(fn, backend="aot_eager", fullgraph=True)
+        actual = compiled_fn(tensor_list, tensor, w)
+        self.assertEqual(actual, tensor @ w)
+
+    def test_compiled_reduce_scatter_base_returns_none(self):
+        def fn(output, input, w):
+            result = dist._reduce_scatter_base(output, input, async_op=False)
+            assert result is None  # noqa: S101
+            return output @ w
+
+        input = torch.randn(4, 4, device=self.device)
+        output = torch.empty(4, 4, device=self.device)
+        w = torch.randn(4, 4, device=self.device)
+        compiled_fn = torch.compile(fn, backend="aot_eager", fullgraph=True)
+        actual = compiled_fn(output, input, w)
+        self.assertEqual(actual, input @ w)
+
+    def test_compiled_all_gather_base_returns_none(self):
+        def fn(output, input, w):
+            result = dist._all_gather_base(output, input, async_op=False)
+            assert result is None  # noqa: S101
+            return output @ w
+
+        input = torch.randn(4, 4, device=self.device)
+        output = torch.empty(4, 4, device=self.device)
+        w = torch.randn(4, 4, device=self.device)
+        compiled_fn = torch.compile(fn, backend="aot_eager", fullgraph=True)
+        actual = compiled_fn(output, input, w)
+        self.assertEqual(actual, input @ w)
+
+        input = torch.ones(4, device=self.device)
+        output = torch.empty(4, device=self.device)
+        w = torch.ones(4, device=self.device)
+        compiled_fn = torch.compile(fn, backend="aot_eager", fullgraph=True)
+        actual = compiled_fn(output, input, w)
+        self.assertEqual(actual, input @ w)
+
+
+@unittest.skipIf(not dist.is_available(), "requires distributed")
+class TestNNFunctionalCompile(torch._dynamo.test_case.TestCase):
+    """Tests for torch.distributed.nn.functional under torch.compile."""
+
+    def setUp(self):
+        super().setUp()
+        dist.init_process_group(backend="fake", rank=0, world_size=2)
+
+    def tearDown(self):
+        dist.destroy_process_group()
+        super().tearDown()
+
+    def _assert_not_supported(self, fn, x, name, *, suggestion=None, note=None):
+        expected = f"torch.distributed.nn.functional.{name} is not supported under torch.compile."
+        if suggestion:
+            expected += f" Use {suggestion} instead."
+        if note:
+            expected += f" Note: {note}"
+        with self.assertRaisesRegex(RuntimeError, re.escape(expected)):
+            fn(x)
+
+    def test_nn_functional_deprecated(self):
+        import torch.distributed.nn.functional as F
+
+        x = torch.randn(4)
+        calls = {
+            "broadcast": lambda: F.broadcast(x, src=0),
+            "gather": lambda: F.gather(x, dst=0),
+            "scatter": lambda: F.scatter([x, x], src=0),
+            "reduce": lambda: F.reduce(x, dst=0),
+            "reduce_scatter": lambda: F.reduce_scatter(x, [x, x]),
+            "all_gather": lambda: F.all_gather(x),
+            "_all_gather_base": lambda: F._all_gather_base(torch.empty(8), x),
+            "all_to_all": lambda: F.all_to_all([x, x], [x, x]),
+            "all_to_all_single": lambda: F.all_to_all_single(torch.empty(4), x),
+            "all_reduce": lambda: F.all_reduce(x),
+        }
+        for name, call in calls.items():
+            with self.subTest(name=name):
+                msg = f"torch.distributed.nn.functional.{name} is deprecated"
+                with self.assertWarnsOnceRegex(FutureWarning, re.escape(msg)):
+                    call()
+
+    def test_nn_functional_all_reduce_unsupported(self):
+        from torch.distributed.nn.functional import all_reduce
+
+        @torch.compile(fullgraph=True)
+        def fn(x):
+            return all_reduce(x, op=dist.ReduceOp.SUM)
+
+        self._assert_not_supported(
+            fn,
+            torch.randn(4, 4),
+            "all_reduce",
+            suggestion="torch.distributed.functional_collectives.all_reduce",
+        )
+
+    def test_nn_functional_all_gather_unsupported(self):
+        from torch.distributed.nn.functional import all_gather
+
+        @torch.compile(fullgraph=True)
+        def fn(x):
+            return all_gather(x)
+
+        self._assert_not_supported(
+            fn,
+            torch.randn(4, 4),
+            "all_gather",
+            suggestion="torch.distributed.functional_collectives.all_gather_single",
+        )
+
+    def test_nn_functional_reduce_scatter_unsupported(self):
+        from torch.distributed.nn.functional import reduce_scatter
+
+        @torch.compile(fullgraph=True)
+        def fn(input_list):
+            output = torch.empty(4, 4)
+            return reduce_scatter(output, input_list)
+
+        self._assert_not_supported(
+            fn,
+            [torch.randn(4, 4), torch.randn(4, 4)],
+            "reduce_scatter",
+            suggestion="torch.distributed.functional_collectives.reduce_scatter_single",
+        )
+
+    def test_nn_functional_all_to_all_single_unsupported(self):
+        from torch.distributed.nn.functional import all_to_all_single
+
+        @torch.compile(fullgraph=True)
+        def fn(x):
+            output = torch.empty_like(x)
+            return all_to_all_single(output, x)
+
+        self._assert_not_supported(
+            fn,
+            torch.randn(4, 4),
+            "all_to_all_single",
+            suggestion="torch.distributed.functional_collectives.all_to_all_single",
+        )
+
+    def test_nn_functional_broadcast_unsupported(self):
+        from torch.distributed.nn.functional import broadcast
+
+        @torch.compile(fullgraph=True)
+        def fn(x):
+            return broadcast(x, src=0)
+
+        self._assert_not_supported(
+            fn,
+            torch.randn(4),
+            "broadcast",
+            suggestion="torch.distributed.functional_collectives.broadcast",
+        )
+
+    def test_nn_functional_reduce_unsupported(self):
+        from torch.distributed.nn.functional import reduce
+
+        @torch.compile(fullgraph=True)
+        def fn(x):
+            return reduce(x, dst=0)
+
+        self._assert_not_supported(
+            fn,
+            torch.randn(4),
+            "reduce",
+            suggestion="torch.distributed.functional_collectives.reduce",
+            note=(
+                "dst is a group-local rank, op is renamed to reduceOp, reduceOp and "
+                "group are required, and non-dst ranks return zeros."
+            ),
+        )
+
+    def test_nn_functional_gather_unsupported(self):
+        from torch.distributed.nn.functional import gather
+
+        @torch.compile(fullgraph=True)
+        def fn(x):
+            return gather(x, dst=0)
+
+        self._assert_not_supported(
+            fn,
+            torch.randn(4),
+            "gather",
+            suggestion="torch.distributed.functional_collectives.gather_single",
+            note=(
+                "dst is a group-local rank, group is required, and the output is a "
+                "single tensor concatenated along dim 0."
+            ),
+        )
+
+    def test_nn_functional_scatter_unsupported(self):
+        from torch.distributed.nn.functional import scatter
+
+        @torch.compile(fullgraph=True)
+        def fn(x):
+            return scatter([x, x], src=0)
+
+        self._assert_not_supported(
+            fn,
+            torch.randn(4),
+            "scatter",
+            suggestion="torch.distributed.functional_collectives.scatter_single",
+            note=(
+                "src is a group-local rank, group is required, and every rank passes "
+                "a same-shape tensor split along dim 0."
+            ),
+        )
+
+    def test_nn_functional_all_to_all_unsupported(self):
+        from torch.distributed.nn.functional import all_to_all
+
+        @torch.compile(fullgraph=True)
+        def fn(x):
+            return all_to_all([torch.empty_like(x)], [x])
+
+        self._assert_not_supported(
+            fn,
+            torch.randn(4),
+            "all_to_all",
+            suggestion="torch.distributed.functional_collectives.all_to_all_single",
+        )
+
+    def test_nn_functional_all_gather_base_unsupported(self):
+        from torch.distributed.nn.functional import _all_gather_base
+
+        @torch.compile(fullgraph=True)
+        def fn(x):
+            output = torch.empty(8)
+            return _all_gather_base(output, x)
+
+        self._assert_not_supported(
+            fn,
+            torch.randn(4),
+            "_all_gather_base",
+            suggestion="torch.distributed.functional_collectives.all_gather_single",
+        )
 
 
 if __name__ == "__main__":

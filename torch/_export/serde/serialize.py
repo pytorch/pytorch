@@ -13,13 +13,14 @@ import math
 import operator
 import re
 import traceback
+import types
 import typing
 from collections import namedtuple, OrderedDict
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Annotated, Any, cast, final, Optional, Union
+from typing import Annotated, Any, cast, final, Optional
 
 import sympy
 
@@ -27,7 +28,9 @@ import torch
 import torch.export.exported_program as ep
 from torch._export.non_strict_utils import _enable_graph_inputs_of_type_nn_module
 from torch._export.verifier import load_verifier
-from torch._subclasses.fake_tensor import FakeTensor, FakeTensorMode
+from torch._higher_order_ops.user_kernel_hop import get_user_kernel_hop_info
+from torch._library.opaque_object import get_opaque_type_name, is_custom_class_obj
+from torch._subclasses.fake_tensor import FakeTensor, FakeTensorMode, is_fake_tensor
 from torch.fx._symbolic_trace import _ConstantAttributeType
 from torch.fx.experimental import symbolic_shapes
 from torch.fx.traceback import NodeSource
@@ -117,16 +120,16 @@ def _reverse_map(d: dict[Any, Enum]):
     return {v.value: k for k, v in d.items()}
 
 
-MetaType = Union[
-    FakeTensor,
-    int,
-    torch.SymInt,
-    float,
-    torch.SymFloat,
-    bool,
-    torch.SymBool,
-    ep.CustomObjArgument,
-]
+MetaType = (
+    FakeTensor
+    | int
+    | torch.SymInt
+    | float
+    | torch.SymFloat
+    | bool
+    | torch.SymBool
+    | ep.CustomObjArgument
+)
 
 DEFAULT_PICKLE_PROTOCOL = 2
 
@@ -151,6 +154,9 @@ _TORCH_TO_SERIALIZE_DTYPE = {
     torch.float8_e5m2: ScalarType.FLOAT8E5M2,
     torch.float8_e4m3fnuz: ScalarType.FLOAT8E4M3FNUZ,
     torch.float8_e5m2fnuz: ScalarType.FLOAT8E5M2FNUZ,
+    torch.float8_e8m0fnu: ScalarType.FLOAT8E8M0FNU,
+    torch.uint32: ScalarType.UINT32,
+    torch.uint64: ScalarType.UINT64,
 }
 
 
@@ -287,13 +293,13 @@ def deserialize_storage_offset(offset: SymInt) -> int:
     return offset.as_int
 
 
-def _print_sympy(s: Union[torch.SymInt, torch.SymBool, torch.SymFloat, sympy.Expr]):
+def _print_sympy(s: torch.SymInt | torch.SymBool | torch.SymFloat | sympy.Expr):
     if isinstance(s, (torch.SymInt, torch.SymBool, torch.SymFloat)):
         s = s.node.expr
     return sympy.printing.repr.srepr(s)
 
 
-def serialize_sym_int(s: Union[int, torch.SymInt]) -> SymInt:
+def serialize_sym_int(s: int | torch.SymInt) -> SymInt:
     if isinstance(s, (torch.SymInt, sympy.Symbol, int)):
         if symbolic_shapes.is_concrete_int(s):
             return SymInt.create(as_int=int(s))
@@ -317,7 +323,7 @@ def serialize_sym_int(s: Union[int, torch.SymInt]) -> SymInt:
         )
 
 
-def serialize_sym_float(s: Union[float, torch.SymFloat]) -> SymFloat:
+def serialize_sym_float(s: float | torch.SymFloat) -> SymFloat:
     if isinstance(s, (torch.SymFloat, sympy.Symbol, float)):
         if symbolic_shapes.is_concrete_float(s):
             return SymFloat.create(as_float=float(s))
@@ -341,7 +347,7 @@ def serialize_sym_float(s: Union[float, torch.SymFloat]) -> SymFloat:
         )
 
 
-def serialize_sym_bool(s: Union[bool, torch.SymBool]) -> SymBool:
+def serialize_sym_bool(s: bool | torch.SymBool) -> SymBool:
     if isinstance(s, (torch.SymBool, bool)):
         if symbolic_shapes.is_concrete_bool(s):
             return SymBool.create(as_bool=bool(s))
@@ -371,7 +377,7 @@ def serialize_tensor_meta(t: torch.Tensor) -> TensorMeta:
 _CURRENT_DESERIALIZER: Optional["GraphModuleDeserializer"] = None
 
 
-def _reduce_fake_tensor(fake_tensor: FakeTensor):
+def _reduce_fake_tensor(fake_tensor: torch.Tensor):
     is_parameter = isinstance(fake_tensor, torch.nn.Parameter)
     tensor_meta = serialize_tensor_meta(fake_tensor)
     tensor_meta_bytes = json.dumps(
@@ -397,15 +403,24 @@ def _reconstruct_fake_tensor(
 
 
 def serialize_torch_artifact(
-    artifact: Optional[Any], pickle_protocol: int = DEFAULT_PICKLE_PROTOCOL
+    artifact: Any | None, pickle_protocol: int = DEFAULT_PICKLE_PROTOCOL
 ) -> bytes:
     if artifact is None:
         return b""
 
     if FakeTensor in copyreg.dispatch_table:
         raise AssertionError("Refusing to stomp on existing FakeTensor reducer")
+    if torch.Tensor in copyreg.dispatch_table:
+        raise AssertionError("Refusing to stomp on existing Tensor reducer")
+
+    def reduce_tensor(t: torch.Tensor):
+        if is_fake_tensor(t):
+            return _reduce_fake_tensor(t)
+        return t.__reduce_ex__(pickle_protocol)
+
     try:
         copyreg.pickle(FakeTensor, _reduce_fake_tensor)
+        copyreg.pickle(torch.Tensor, reduce_tensor)
         buffer = io.BytesIO()
         # This is a workaround for backend's tensor deserialization problem:
         # unpickleTensor() always create a tensor on the device where it was originally saved
@@ -417,10 +432,11 @@ def serialize_torch_artifact(
         return buffer.getvalue()
     finally:
         del copyreg.dispatch_table[FakeTensor]
+        del copyreg.dispatch_table[torch.Tensor]
 
 
 def deserialize_torch_artifact(
-    serialized: Union[dict[str, Any], tuple[Any, ...], bytes],
+    serialized: dict[str, Any] | tuple[Any, ...] | bytes,
 ):
     if isinstance(serialized, (dict, tuple)):
         return serialized
@@ -438,6 +454,7 @@ def deserialize_torch_artifact(
             "Fallback to weights_only=False succeeded. "
             "Loaded object of type %s after initial failure: %s",
             type(artifact),
+            e,
             exc_info=e,
         )
     if not isinstance(artifact, (tuple, dict)):
@@ -445,7 +462,7 @@ def deserialize_torch_artifact(
     return artifact
 
 
-def _sympy_int_to_int(val: sympy.Expr, adjust: str) -> Optional[int]:
+def _sympy_int_to_int(val: sympy.Expr, adjust: str) -> int | None:
     # Convert simple sympy Integers into concrete int
     if val in (sympy.oo, int_oo):
         return None
@@ -472,7 +489,7 @@ def _sympy_int_to_int(val: sympy.Expr, adjust: str) -> Optional[int]:
         raise RuntimeError(f"Got invalid adjustment {adjust}")
 
 
-def _int_to_sympy_int(val: Optional[int], default) -> sympy.Expr:
+def _int_to_sympy_int(val: int | None, default) -> sympy.Expr:
     # Convert concrete int into simple sympy Integers
     if val is None:
         return default
@@ -548,7 +565,8 @@ def get_triton_kernel_and_cache_entry(node: torch.fx.Node):
             f"expected triton_kernel_wrapper_functional, got {node.target}"
         )
 
-    if not has_triton():
+    # Triton kernel serialization also supports the CPU backend.
+    if not has_triton(include_cpu=True):
         raise AssertionError("triton required to serialize triton kernels")
     from triton.runtime.autotuner import Autotuner
     from triton.runtime.jit import JITFunction
@@ -702,7 +720,7 @@ class GraphModuleSerializer(metaclass=Final):
         self.graph_state = GraphState()
         self.graph_signature = graph_signature
         self.module_call_graph = module_call_graph
-        self.custom_objs: dict[str, torch._C.ScriptObject] = {}
+        self.custom_objs: dict[str, Any] = {}
         self.duplicate_getitem_nodes: dict[str, str] = {}
         self.treespec_namedtuple_fields: dict[str, NamedTupleDef] = {}
 
@@ -825,6 +843,13 @@ class GraphModuleSerializer(metaclass=Final):
                 meta_val = node.meta.get("val", None)
                 return meta_val is not None and isinstance(meta_val, torch.Tensor)
 
+            user_kernel_hop = get_user_kernel_hop_info(node.target)
+            if user_kernel_hop is not None and not user_kernel_hop.serializable:
+                raise SerializeError(
+                    f"Serializing {node.target.__name__} nodes ({user_kernel_hop.dsl} "
+                    "user kernels) is not supported"
+                )
+
             # Special handle serialization for aoti_call_delegate
             if node.target is torch._higher_order_ops.aoti_call_delegate:
                 serializable_args = list(node.args)
@@ -891,7 +916,7 @@ class GraphModuleSerializer(metaclass=Final):
 
                 constexpr_keys = {p.name for p in kernel.params if p.is_constexpr}
                 found_constexpr = False
-                args_new = ()
+                inputs_new = []
                 i = 0
 
                 if not isinstance(node.kwargs["kwargs"], dict):
@@ -913,7 +938,13 @@ class GraphModuleSerializer(metaclass=Final):
 
                     if k in output_keys:
                         output_indices.append(i)
-                    args_new += (v,)  # type: ignore[assignment]
+                    inputs_new.append(
+                        NamedArgument(
+                            name=k,
+                            arg=self.serialize_input(v),
+                            kind=ArgumentKind.POSITIONAL,
+                        )
+                    )
                     i += 1
 
                 if not isinstance(node.kwargs["grid"], list):
@@ -978,7 +1009,15 @@ class GraphModuleSerializer(metaclass=Final):
                 ex_node = Node(
                     name=node.name,
                     target=self.serialize_operator(node.target),
-                    inputs=self.serialize_hoo_inputs(args_new, kwargs_new),
+                    inputs=inputs_new
+                    + [
+                        NamedArgument(
+                            name=name,
+                            arg=self.serialize_input(a),
+                            kind=ArgumentKind.KEYWORD,
+                        )
+                        for name, a in kwargs_new.items()
+                    ],
                     outputs=self.serialize_hoo_outputs(node),
                     metadata=self.serialize_metadata(node),
                     is_hop_single_tensor_return=_is_hop_single_tensor_return(node),
@@ -1017,6 +1056,16 @@ class GraphModuleSerializer(metaclass=Final):
                 outputs=self.serialize_outputs(node),
                 metadata=self.serialize_metadata(node),
             )
+        elif callable(node.target):
+            # Handle predispatch wrapper functions (vmap, JVP, etc.) that appear
+            # as plain Python function call_function nodes in pre_dispatch graphs.
+            ex_node = Node(
+                name=node.name,
+                target=self.serialize_operator(node.target),
+                inputs=self.serialize_hoo_inputs(node.args, node.kwargs),
+                outputs=self.serialize_hoo_outputs(node),
+                metadata=self.serialize_metadata(node),
+            )
         else:
             raise SerializeError(f"Serializing {node.target} is not supported")
 
@@ -1025,7 +1074,7 @@ class GraphModuleSerializer(metaclass=Final):
     def handle_get_attr(self, node):
         log.debug("[handle_get_attr] %s", node.name)
 
-    def _output_node_at_index(self, node, index) -> Optional[torch.fx.Node]:
+    def _output_node_at_index(self, node, index) -> torch.fx.Node | None:
         user_node = None
         for user in node.users:
             if user.target is not operator.getitem:
@@ -1105,8 +1154,8 @@ class GraphModuleSerializer(metaclass=Final):
         return ret
 
     def _serialize_from_node(
-        self, from_node: Optional[list[NodeSource]]
-    ) -> Optional[list[dict[str, Any]]]:
+        self, from_node: list[NodeSource] | None
+    ) -> list[dict[str, Any]] | None:
         """
         Serialize from_node metadata from a list of NodeSource objects to a list of dictionaries.
         """
@@ -1245,7 +1294,7 @@ class GraphModuleSerializer(metaclass=Final):
         )
 
     # should be torch._C.JitType but that annotation is busted
-    def serialize_input(self, arg, arg_type: Optional[Any] = None) -> Argument:
+    def serialize_input(self, arg, arg_type: Any | None = None) -> Argument:
         import torch._inductor.ir as inductor_ir
 
         inductor_tensor_buffers = (
@@ -1273,7 +1322,7 @@ class GraphModuleSerializer(metaclass=Final):
                     )
                 elif type(attr).__name__ == "LoweredBackendModule":
                     # Special handling for executorch_call_delegate HOP
-                    # It's first argument is a LoweredBackendModule, for which we
+                    # Its first argument is a LoweredBackendModule, for which we
                     # serialize name and backend id of the lowered module
                     module_name = getattr(attr, "module_name", None)
                     backend_id = getattr(attr, "backend_id", None)
@@ -1381,12 +1430,24 @@ class GraphModuleSerializer(metaclass=Final):
                         return Argument.create(as_bools=[])
                     elif isinstance(elem_type, torch.IntType):
                         return Argument.create(as_ints=[])
-                    elif isinstance(elem_type, torch.FloatType):
+                    # An empty Scalar[] has no element to pick int or float
+                    # from; it deserializes to [] either way.
+                    elif isinstance(elem_type, (torch.FloatType, torch.NumberType)):
                         return Argument.create(as_floats=[])
                     elif isinstance(elem_type, torch.StringType):
                         return Argument.create(as_strings=[])
                     elif isinstance(elem_type, torch.TensorType):
                         return Argument.create(as_tensors=[])
+                    elif isinstance(elem_type, torch.ListType):
+                        inner_elem_type = elem_type.getElementType()
+                        if isinstance(inner_elem_type, torch.IntType):
+                            return Argument.create(as_int_lists=[])
+                        elif isinstance(inner_elem_type, torch.FloatType):
+                            return Argument.create(as_float_lists=[])
+                        else:
+                            raise SerializeError(
+                                f"Empty list with nested type {elem_type} nyi."
+                            )
                     else:
                         # I believe empty symint lists default to ints, but
                         # please file an issue if this is not the case
@@ -1514,10 +1575,17 @@ class GraphModuleSerializer(metaclass=Final):
                     as_optional_tensors=list(map(serialize_optional_tensor_args, arg))
                 )
             elif all(
-                isinstance(a, tuple) and all(type(x) is int for x in a) for a in arg
+                isinstance(a, (list, tuple)) and all(type(x) is int for x in a)
+                for a in arg
             ):
-                # list of int tuples
+                # list of int lists (List[List[int]])
                 return Argument.create(as_int_lists=[list(t) for t in arg])
+            elif all(
+                isinstance(a, (list, tuple)) and all(isinstance(x, float) for x in a)
+                for a in arg
+            ):
+                # list of float lists (List[List[float]])
+                return Argument.create(as_float_lists=[list(t) for t in arg])
             else:
                 raise SerializeError(
                     f"Unsupported list/tuple argument type: {[type(a) for a in arg]}"
@@ -1551,6 +1619,13 @@ class GraphModuleSerializer(metaclass=Final):
             return Argument.create(
                 as_custom_obj=CustomObjArgument(custom_obj_name, class_fqn)
             )
+        elif is_custom_class_obj(arg):
+            custom_obj_name = f"_custom_obj_{len(self.custom_objs)}"
+            self.custom_objs[custom_obj_name] = arg
+            class_fqn = get_opaque_type_name(type(arg))
+            return Argument.create(
+                as_custom_obj=CustomObjArgument(custom_obj_name, class_fqn)
+            )
         elif isinstance(arg, (torch._ops.OpOverload, torch._ops.HigherOrderOperator)):
             return Argument.create(as_operator=self.serialize_operator(arg))
         else:
@@ -1576,7 +1651,7 @@ class GraphModuleSerializer(metaclass=Final):
         self.graph_state.sym_float_values[name] = serialize_sym_float(meta_val)
         return SymFloatArgument.create(as_name=name)
 
-    def serialize_sym_bool_output(self, name, meta_val) -> SymIntArgument:
+    def serialize_sym_bool_output(self, name, meta_val) -> SymBoolArgument:
         if name in self.graph_state.sym_bool_values:
             raise AssertionError(f"name {name!r} already in sym_bool_values")
         self.graph_state.sym_bool_values[name] = serialize_sym_bool(meta_val)
@@ -1797,6 +1872,8 @@ class GraphModuleSerializer(metaclass=Final):
             return Argument.create(as_sym_int=SymIntArgument.create(as_name=x.name))
         elif isinstance(x, ep.SymFloatArgument):
             return Argument.create(as_sym_float=SymFloatArgument.create(as_name=x.name))
+        elif isinstance(x, ep.SymBoolArgument):
+            return Argument.create(as_sym_bool=SymBoolArgument.create(as_name=x.name))
         elif isinstance(x, ep.ConstantArgument):
             return self.serialize_input(x.value)
         elif isinstance(x, ep.CustomObjArgument):
@@ -1953,7 +2030,7 @@ class GraphModuleSerializer(metaclass=Final):
                 # When the return type is annotated as Tensor type, the op can also return an
                 # undefined Tensor which will be implicitly converted to None in Python.
                 output_arguments.append(Argument.create(as_none=True))
-            elif isinstance(meta, FakeTensor):
+            elif isinstance(meta, torch.Tensor):
                 if not isinstance(
                     return_schema.real_type, (torch.OptionalType, torch.TensorType)
                 ):
@@ -1974,19 +2051,19 @@ class GraphModuleSerializer(metaclass=Final):
                         f"expected ListType with TensorType element, got {type(return_schema.real_type).__name__}"
                     )
                 user_node = self._output_node_at_index(node, idx)
-                if user_node is None:
-                    raise AssertionError(
-                        f"user_node should not be None for list output at index {idx}"
-                    )
-
                 args = []
                 for i, m in enumerate(meta):
                     if m is None:
                         continue
-                    sub_user_node_name = self._output_node_name_at_index(user_node, i)
-                    args.append(self.serialize_tensor_output(sub_user_node_name, m))
+                    if user_node is None:
+                        name = f"{node.name}_unused_{idx}_{i}"
+                    else:
+                        name = self._output_node_name_at_index(user_node, i)
+                    args.append(self.serialize_tensor_output(name, m))
                 output_arguments.append(Argument.create(as_tensors=args))
-            elif isinstance(meta, (int, SymInt, float, SymFloat)):
+            elif isinstance(
+                meta, (int, float, torch.SymInt, torch.SymFloat, torch.SymBool)
+            ):
                 user_node_name = self._output_node_name_at_index(node, idx)
                 output_arguments.append(self.serialize_output(user_node_name, meta))
             else:
@@ -2008,11 +2085,6 @@ class GraphModuleSerializer(metaclass=Final):
                 user_node = self._output_node_at_index(node, i)
                 if isinstance(element_meta_val, list):
                     # e.g "-> Tensor[]"
-                    if user_node is None:
-                        raise AssertionError(
-                            f"user_node should not be None for list output at index {i}"
-                        )
-
                     tensors = []
                     for j, m in enumerate(element_meta_val):
                         if not isinstance(m, torch.Tensor):
@@ -2020,7 +2092,10 @@ class GraphModuleSerializer(metaclass=Final):
                                 f"Serialize list output with type {type(m)} nyi"
                             )
 
-                        name = self._output_node_name_at_index(user_node, j)
+                        if user_node is None:
+                            name = f"{node.name}_unused_{i}_{j}"
+                        else:
+                            name = self._output_node_name_at_index(user_node, j)
                         tensors.append(self.serialize_tensor_output(name, m))
                     outputs.append(Argument.create(as_tensors=tensors))
 
@@ -2166,7 +2241,7 @@ class GraphModuleSerializer(metaclass=Final):
 class ExportedProgramSerializer(metaclass=Final):
     def __init__(
         self,
-        opset_version: Optional[dict[str, int]] = None,
+        opset_version: dict[str, int] | None = None,
         pickle_protocol: int = DEFAULT_PICKLE_PROTOCOL,
     ):
         self.opset_version: dict[str, int] = {}
@@ -2177,7 +2252,14 @@ class ExportedProgramSerializer(metaclass=Final):
 
         self.pickle_protocol = pickle_protocol
 
-    def serialize(self, exported_program: ep.ExportedProgram) -> _SerializedProgram:
+    def serialize(
+        self,
+        exported_program: ep.ExportedProgram,
+        *,
+        serialize_state_dict: bool = True,
+        serialize_constants: bool = True,
+        serialize_example_inputs: bool = True,
+    ) -> _SerializedProgram:
         """
         Args:
             exported_program: Exported Program to serialize
@@ -2221,13 +2303,29 @@ class ExportedProgramSerializer(metaclass=Final):
         new_state_dict = remove_proxy_from_state_dict(
             exported_program.state_dict, in_place=False
         )
+        serialized_state_dict = b""
+        if serialize_state_dict:
+            serialized_state_dict = serialize_torch_artifact(
+                new_state_dict, self.pickle_protocol
+            )
+
+        serialized_constants = b""
+        if serialize_constants:
+            serialized_constants = serialize_torch_artifact(
+                constants, self.pickle_protocol
+            )
+
+        serialized_example_inputs = b""
+        if serialize_example_inputs:
+            serialized_example_inputs = serialize_torch_artifact(
+                exported_program.example_inputs, self.pickle_protocol
+            )
+
         return _SerializedProgram(
             serialized_ep,
-            serialize_torch_artifact(new_state_dict, self.pickle_protocol),
-            serialize_torch_artifact(constants, self.pickle_protocol),
-            serialize_torch_artifact(
-                exported_program.example_inputs, self.pickle_protocol
-            ),
+            serialized_state_dict,
+            serialized_constants,
+            serialized_example_inputs,
         )
 
 
@@ -2239,9 +2337,9 @@ class GraphModuleDeserializer(metaclass=Final):
         signature: ep.ExportGraphSignature
         module_call_graph: list[ep.ModuleCallEntry]
         names_to_symbols: dict[str, sympy.Symbol]
-        state_dict: dict[str, Union[torch.Tensor, torch.nn.Parameter]]
+        state_dict: dict[str, torch.Tensor | torch.nn.Parameter]
         constants: dict[str, _ConstantAttributeType]
-        example_inputs: Optional[tuple[tuple[torch.Tensor, ...], dict[str, Any]]]
+        example_inputs: tuple[tuple[torch.Tensor, ...], dict[str, Any]] | None
 
     def __init__(self) -> None:
         self.serialized_name_to_node: dict[str, torch.fx.Node] = {}
@@ -2306,7 +2404,7 @@ class GraphModuleDeserializer(metaclass=Final):
         return target
 
     def _parse_sym_expr(
-        self, expr_str: str, hint: Optional[Union[int, bool, float]] = None
+        self, expr_str: str, hint: int | bool | float | None = None
     ) -> sympy.Expr:
         """
         Parses and does bottom-up processing of sympy.Expr nodes,
@@ -2314,7 +2412,7 @@ class GraphModuleDeserializer(metaclass=Final):
         """
 
         def _process_sym_expr(
-            sym: sympy.Expr, hint: Optional[Union[int, bool, float]] = None
+            sym: sympy.Expr, hint: int | bool | float | None = None
         ) -> sympy.Expr:
             if sym.is_Integer or sym.is_Float or sym.is_Boolean:  # base case
                 return sym
@@ -2323,7 +2421,7 @@ class GraphModuleDeserializer(metaclass=Final):
                 # str(expr) is key for self.symbol_name_to_range
                 expr_str = str(sym)
                 for arg in sym.args:
-                    self._parse_sym_expr(arg)
+                    _process_sym_expr(arg)
                 # symbol caching
                 if expr_str in self.symbol_name_to_symbol:
                     sym = self.symbol_name_to_symbol[expr_str]
@@ -2334,7 +2432,11 @@ class GraphModuleDeserializer(metaclass=Final):
                     ):
                         self.unbacked_symbols.add(sym)
                 # hints
-                if hint is not None and sym not in self.shape_env.backed_var_to_val:
+                if (
+                    hint is not None
+                    and isinstance(sym, sympy.Symbol)
+                    and sym not in self.shape_env.backed_var_to_val
+                ):
                     self.shape_env.add_backed_var_to_val(sym, hint)  # type: ignore[arg-type]
                 # ValueRanges
                 if vr := self.symbol_name_to_range.get(expr_str):
@@ -2354,7 +2456,7 @@ class GraphModuleDeserializer(metaclass=Final):
         )
         return _process_sym_expr(expr, hint)
 
-    def deserialize_sym_int(self, s: SymInt) -> Union[int, torch.SymInt]:
+    def deserialize_sym_int(self, s: SymInt) -> int | torch.SymInt:
         val = s.value
         if s.type == "as_expr":
             if val.hint is None:
@@ -2377,7 +2479,7 @@ class GraphModuleDeserializer(metaclass=Final):
                 f"SymInt has invalid field type {s.type} with value {s.value}"
             )
 
-    def deserialize_sym_float(self, s: SymFloat) -> Union[float, torch.SymFloat]:
+    def deserialize_sym_float(self, s: SymFloat) -> float | torch.SymFloat:
         val = s.value
         if s.type == "as_expr":
             hint = val.hint.as_float if val.hint else None
@@ -2392,7 +2494,7 @@ class GraphModuleDeserializer(metaclass=Final):
                 f"SymFloat has invalid field type {s.type} with value {s.value}"
             )
 
-    def deserialize_sym_bool(self, s: SymBool) -> Union[bool, torch.SymBool]:
+    def deserialize_sym_bool(self, s: SymBool) -> bool | torch.SymBool:
         val = s.value
         if s.type == "as_expr":
             expr = self._parse_sym_expr(val.expr_str)
@@ -2430,7 +2532,7 @@ class GraphModuleDeserializer(metaclass=Final):
             class_fqn=script_obj_meta.class_fqn,
         )
 
-    def deserialize_graph_output(self, output) -> Optional[Union[torch.fx.Node, int]]:
+    def deserialize_graph_output(self, output) -> torch.fx.Node | int | None:
         if output.type == "as_tensor":
             return self.serialized_name_to_node[output.as_tensor.name]
         elif output.type == "as_sym_int":
@@ -2549,11 +2651,21 @@ class GraphModuleDeserializer(metaclass=Final):
         output_node = self.graph.output(outputs)
 
         if serialized_graph.is_single_tensor_return:
-            output_node.meta["val"] = output_node.args[0].meta["val"]
+            first_arg = output_node.args[0]
+            if not isinstance(first_arg, torch.fx.Node):
+                raise AssertionError(
+                    f"Expected Node for single tensor return, got {type(first_arg)}"
+                )
+            output_node.meta["val"] = first_arg.meta["val"]
         else:
+            first_arg = output_node.args[0]
+            if not isinstance(first_arg, (tuple, list)):
+                raise AssertionError(
+                    f"Expected tuple/list for multi tensor return, got {type(first_arg)}"
+                )
             output_node.meta["val"] = tuple(
                 arg.meta["val"] if isinstance(arg, torch.fx.Node) else arg
-                for arg in output_node.args[0]
+                for arg in first_arg
             )
 
         # recompute unbacked bindings
@@ -2657,6 +2769,14 @@ class GraphModuleDeserializer(metaclass=Final):
                 )
 
             args, kwargs = self.deserialize_inputs(target, serialized_node)
+            fx_node = self.graph.create_node(
+                "call_function", target, args, kwargs, name
+            )
+            self.deserialize_outputs(serialized_node, fx_node)
+        elif callable(target):
+            # Handle predispatch wrapper functions (vmap, JVP, etc.)
+            args, kwargs = self.deserialize_hoo_inputs(serialized_node.inputs)
+            name = serialized_node.name if serialized_node.name else None
             fx_node = self.graph.create_node(
                 "call_function", target, args, kwargs, name
             )
@@ -2823,12 +2943,12 @@ class GraphModuleDeserializer(metaclass=Final):
     def deserialize(
         self,
         serialized_graph_module: GraphModule,
-        serialized_state_dict: Union[dict[str, torch.Tensor], bytes],
-        constants: Union[dict[str, Any], bytes],
-        example_inputs: Optional[
-            Union[tuple[tuple[torch.Tensor, ...], dict[str, Any]], bytes]
-        ] = None,
-        symbol_name_to_range: Optional[dict[str, symbolic_shapes.ValueRanges]] = None,
+        serialized_state_dict: dict[str, torch.Tensor] | bytes,
+        constants: dict[str, Any] | bytes,
+        example_inputs: tuple[tuple[torch.Tensor, ...], dict[str, Any]]
+        | bytes
+        | None = None,
+        symbol_name_to_range: dict[str, symbolic_shapes.ValueRanges] | None = None,
     ) -> Result:
         global _CURRENT_DESERIALIZER
         if _CURRENT_DESERIALIZER is not None:
@@ -2871,10 +2991,6 @@ class GraphModuleDeserializer(metaclass=Final):
                 "Identity": torch.utils._sympy.functions.Identity,
             }
             self.symbol_name_to_symbol: dict[str, sympy.Symbol] = {}
-            self.constants = deserialize_torch_artifact(constants)
-            self.signature = self.deserialize_signature(
-                serialized_graph_module.signature
-            )
 
             # deserialization does analysis with checks on 0/1, so we create fake range constraints and
             # restore the original range constraints afterwards
@@ -2905,6 +3021,13 @@ class GraphModuleDeserializer(metaclass=Final):
                 self.shape_env.unbacked_symfloat_counter += 1
             for _ in range(count_unbacked_symint + 1):
                 self.shape_env.unbacked_symint_counter += 1
+
+            # Fake tensor constants may reconstruct symbolic sizes, which need
+            # the symbol range map initialized above.
+            self.constants = deserialize_torch_artifact(constants)
+            self.signature = self.deserialize_signature(
+                serialized_graph_module.signature
+            )
 
             if example_inputs is not None and len(example_inputs) > 0:
                 self.example_inputs = deserialize_torch_artifact(example_inputs)
@@ -3002,10 +3125,10 @@ class GraphModuleDeserializer(metaclass=Final):
         args = []
         kwargs = {}
         for input_ in inputs:
-            if input_.name != "":
-                kwargs[input_.name] = self.deserialize_input(input_.arg)
-            else:
+            if input_.kind == ArgumentKind.POSITIONAL or input_.name == "":
                 args.append(self.deserialize_input(input_.arg))
+            else:
+                kwargs[input_.name] = self.deserialize_input(input_.arg)
         return (tuple(args), kwargs)
 
     def deserialize_input(self, inp: Argument) -> Any:
@@ -3073,6 +3196,8 @@ class GraphModuleDeserializer(metaclass=Final):
             elif typ_ == "as_int_lists":
                 # Convert list of lists back to list of tuples for Triton grids
                 return [tuple(dims) for dims in value]
+            elif typ_ == "as_float_lists":
+                return [list(floats) for floats in value]
             elif typ_ == "as_nested_tensors":
                 # nested list of tensors (List[List[Tensor]])
                 return [
@@ -3142,6 +3267,9 @@ class GraphModuleDeserializer(metaclass=Final):
     def deserialize_outputs(self, serialized_node: Node, fx_node: torch.fx.Node):
         # Check single value return
         if len(serialized_node.outputs) == 0:
+            if isinstance(fx_node.target, torch._ops.HigherOrderOperator):
+                # serialize_hoo_outputs saves no outputs when the HOP returns ().
+                fx_node.meta["val"] = ()
             return
 
         if (
@@ -3166,7 +3294,6 @@ class GraphModuleDeserializer(metaclass=Final):
                 )
                 if arg is None:
                     raise AssertionError("arg should not be None")
-                # pyrefly: ignore [bad-argument-type]
                 self.generate_getitem(meta_val, fx_node, arg, 0, deserialized_metadata)
                 fx_node.meta["val"] = tuple(meta_val)
                 self.serialized_name_to_node[fx_node.name] = fx_node
@@ -3201,15 +3328,13 @@ class GraphModuleDeserializer(metaclass=Final):
         self,
         meta_val,
         fx_node: torch.fx.Node,
-        arg: Union[TensorArgument, SymIntArgument, SymFloatArgument],
+        arg: TensorArgument | SymIntArgument | SymFloatArgument | SymBoolArgument,
         idx: int,
         deserialized_metadata: dict[str, Any],
     ):
         if isinstance(arg, TensorArgument):
             name = arg.name
-        elif isinstance(arg, SymIntArgument):
-            name = arg.as_name
-        elif isinstance(arg, SymFloatArgument):
+        elif isinstance(arg, (SymIntArgument, SymBoolArgument, SymFloatArgument)):
             name = arg.as_name
         else:
             raise AssertionError(
@@ -3235,7 +3360,9 @@ class GraphModuleDeserializer(metaclass=Final):
         deserialized_metadata: dict[str, Any],
     ):
         for idx, arg in enumerate(args):
-            if isinstance(arg, (TensorArgument, SymIntArgument, SymFloatArgument)):
+            if isinstance(
+                arg, (TensorArgument, SymIntArgument, SymBoolArgument, SymFloatArgument)
+            ):
                 self.generate_getitem(
                     meta_val, fx_node, arg, idx, deserialized_metadata
                 )
@@ -3243,7 +3370,7 @@ class GraphModuleDeserializer(metaclass=Final):
 
             if not isinstance(arg, Argument):
                 raise AssertionError(f"expected Argument, got {type(arg).__name__}")
-            if arg.type in ("as_tensor", "as_sym_int", "as_sym_float"):
+            if arg.type in ("as_tensor", "as_sym_int", "as_sym_float", "as_sym_bool"):
                 self.generate_getitem(
                     meta_val, fx_node, arg.value, idx, deserialized_metadata
                 )
@@ -3392,8 +3519,8 @@ class GraphModuleDeserializer(metaclass=Final):
         return ret
 
     def _deserialize_from_node(
-        self, from_node_data: Optional[list[dict[str, Any]]]
-    ) -> Optional[list[NodeSource]]:
+        self, from_node_data: list[dict[str, Any]] | None
+    ) -> list[NodeSource] | None:
         """
         Deserialize from_node metadata from JSON data.
         """
@@ -3417,6 +3544,8 @@ class GraphModuleDeserializer(metaclass=Final):
             return ep.SymIntArgument(name=x.as_sym_int.as_name)
         elif x.type == "as_sym_float":
             return ep.SymFloatArgument(name=x.as_sym_float.as_name)
+        elif x.type == "as_sym_bool":
+            return ep.SymBoolArgument(name=x.as_sym_bool.as_name)
         elif x.type == "as_custom_obj":
             return ep.ConstantArgument(
                 name=x.as_custom_obj.name, value=self.deserialize_input(x)
@@ -3460,7 +3589,7 @@ class GraphModuleDeserializer(metaclass=Final):
 
 @final
 class ExportedProgramDeserializer(metaclass=Final):
-    def __init__(self, expected_opset_version: Optional[dict[str, int]] = None):
+    def __init__(self, expected_opset_version: dict[str, int] | None = None):
         self.expected_opset_version: dict[str, int] = {}
         if expected_opset_version:
             self.expected_opset_version.update(expected_opset_version)
@@ -3487,11 +3616,11 @@ class ExportedProgramDeserializer(metaclass=Final):
     def deserialize(
         self,
         exported_program: ExportedProgram,
-        state_dict: Union[dict[str, torch.Tensor], bytes],
-        constants: Union[dict[str, torch.Tensor], bytes],
-        example_inputs: Optional[
-            Union[tuple[tuple[torch.Tensor, ...], dict[str, Any]], bytes]
-        ] = None,
+        state_dict: dict[str, torch.Tensor] | bytes,
+        constants: dict[str, torch.Tensor] | bytes,
+        example_inputs: tuple[tuple[torch.Tensor, ...], dict[str, Any]]
+        | bytes
+        | None = None,
         *,
         _unsafe_skip_version_check=False,
     ) -> ep.ExportedProgram:
@@ -3590,13 +3719,22 @@ def _to_json_bytes(obj: Any) -> bytes:
 
 def serialize(
     exported_program: ep.ExportedProgram,
-    opset_version: Optional[dict[str, int]] = None,
+    opset_version: dict[str, int] | None = None,
     pickle_protocol: int = DEFAULT_PICKLE_PROTOCOL,
+    *,
+    serialize_state_dict: bool = True,
+    serialize_constants: bool = True,
+    serialize_example_inputs: bool = True,
 ) -> SerializedArtifact:
     with _enable_graph_inputs_of_type_nn_module(exported_program.example_inputs):
         serialized_program = ExportedProgramSerializer(
             opset_version, pickle_protocol
-        ).serialize(exported_program)
+        ).serialize(
+            exported_program,
+            serialize_state_dict=serialize_state_dict,
+            serialize_constants=serialize_constants,
+            serialize_example_inputs=serialize_example_inputs,
+        )
     if not isinstance(serialized_program.exported_program, ExportedProgram):
         raise AssertionError(
             f"expected ExportedProgram, got {type(serialized_program.exported_program).__name__}"
@@ -3628,7 +3766,9 @@ def _dict_to_dataclass(cls, data):
         raise AssertionError(f"Unresolved class type: '{cls}'.")
     if typing.get_origin(cls) is Annotated:
         return _dict_to_dataclass(cls.__origin__, data)
-    if typing.get_origin(cls) == typing.Union and type(None) in typing.get_args(cls):
+    if typing.get_origin(cls) in (typing.Union, types.UnionType) and type(
+        None
+    ) in typing.get_args(cls):
         if data is None:
             return None
         ty_args = typing.get_args(cls)
@@ -3682,7 +3822,7 @@ def _bytes_to_dataclass(cls: Any, artifact_bytes: bytes) -> Any:
 
 def deserialize(
     artifact: SerializedArtifact,
-    expected_opset_version: Optional[dict[str, int]] = None,
+    expected_opset_version: dict[str, int] | None = None,
     *,
     _unsafe_skip_version_check=False,
 ) -> ep.ExportedProgram:
@@ -3760,6 +3900,8 @@ def _canonicalize_graph(
             return None
         elif a.type == "as_int_lists":
             return None
+        elif a.type == "as_float_lists":
+            return None
         elif a.type == "as_string_to_argument":
             return None
         elif a.type == "as_nested_tensors":
@@ -3786,7 +3928,7 @@ def _canonicalize_graph(
         rank: dict[str, int] = {}
         ret: list[Node] = []
 
-        def get_name(a) -> Optional[str]:
+        def get_name(a) -> str | None:
             if a is None:
                 return None
             if isinstance(a, TensorArgument):
@@ -4026,7 +4168,7 @@ def _canonicalize_graph(
 
 
 def canonicalize(
-    ep: ExportedProgram, constants: Optional[set[str]] = None
+    ep: ExportedProgram, constants: set[str] | None = None
 ) -> ExportedProgram:
     """
     Normalize a serialized ExportedProgram, so that different eager program which
@@ -4069,7 +4211,7 @@ def canonicalize(
             f"graph.outputs length {len(graph.outputs)} != signature.output_specs length {len(signature.output_specs)}"
         )
 
-    def rank_input(inp) -> tuple[int, Optional[str], int]:
+    def rank_input(inp) -> tuple[int, str | None, int]:
         idx, (_arg, spec) = inp
         if not isinstance(spec, InputSpec):
             raise AssertionError(f"expected InputSpec, got {type(spec).__name__}")
@@ -4090,7 +4232,7 @@ def canonicalize(
         else:
             raise AssertionError(f"Unknown input type: {spec}")
 
-    def rank_output(out) -> tuple[int, Optional[str], int]:
+    def rank_output(out) -> tuple[int, str | None, int]:
         idx, (_arg, spec) = out
         if not isinstance(spec, OutputSpec):
             raise AssertionError(f"expected OutputSpec, got {type(spec).__name__}")
@@ -4126,7 +4268,11 @@ def canonicalize(
     sorted_outs = sorted(
         enumerate(zip(graph.outputs, signature.output_specs)), key=rank_output
     )
-    sorted_outputs, output_specs = zip(*(i for idx, i in sorted_outs))  # type: ignore[assignment]
+    if len(sorted_outs) > 0:
+        sorted_outputs, output_specs = zip(*(i for idx, i in sorted_outs))  # type: ignore[assignment]
+    else:
+        sorted_outputs = ()
+        output_specs = ()
 
     sorted_graph, replace_table = _canonicalize_graph(
         sorted_inputs, sorted_outputs, graph, constants
@@ -4156,6 +4302,14 @@ def canonicalize(
                     pass
                 else:
                     raise AssertionError(f"Unknown sym_float type: {f}")
+            elif arg.type == "as_sym_bool":
+                b = arg.as_sym_bool
+                if b.type == "as_name":
+                    b.as_name = replace_table[b.as_name]
+                elif b.type == "as_bool":
+                    pass
+                else:
+                    raise AssertionError(f"Unknown sym_bool type: {b}")
             elif arg.type in (
                 "as_none",
                 "as_bool",
@@ -4212,6 +4366,14 @@ def canonicalize(
                     pass
                 else:
                     raise AssertionError(f"Unknown sym_float type: {f}")
+            elif arg.type == "as_sym_bool":
+                b = arg.as_sym_bool
+                if b.type == "as_name":
+                    b.as_name = replace_table[b.as_name]
+                elif b.type == "as_bool":
+                    pass
+                else:
+                    raise AssertionError(f"Unknown sym_bool type: {b}")
             elif arg.type in ("as_none", "as_bool", "as_int", "as_float", "as_string"):
                 return
             else:
@@ -4318,7 +4480,7 @@ def _registered_extension_types():
 
 
 # Registry to store all custom serialization implementations.
-# The registry maps a operation to its serialization function (a callable), in their own
+# The registry maps an operation to its serialization function (a callable), in their own
 # namespace to avoid conflicts.
 # Serialization: Op type --> custom handler.
 # De-serialization: Namespace --> custom handler.

@@ -22,16 +22,19 @@ Key components:
 """
 
 import functools
+import logging
 from collections import defaultdict
 from collections.abc import Callable, Sequence
-from typing import Any, Optional
+from typing import Any
 
 import torch
+import torch._inductor.graph_tree_backend as tree_backend
 import torch.fx
 from torch._dynamo import config
 from torch._dynamo.backends.common import aot_autograd
 from torch._dynamo.backends.debugging import boxed_nop
 from torch._inductor.cudagraph_utils import (
+    _with_fx_subgraphs,
     BoxedDeviceIndex,
     check_multiple_devices_or_any_cpu_nodes,
     format_default_skip_message,
@@ -49,6 +52,9 @@ from torch._inductor.utils import (
 from torch.multiprocessing.reductions import StorageWeakRef
 
 from .registry import register_backend
+
+
+log = logging.getLogger(__name__)
 
 
 def find_input_mutations(g: torch.fx.Graph) -> set[int]:
@@ -103,7 +109,7 @@ def get_device_node_mapping(
 
 def check_for_mutation_ignore_cuda_graph_managed_tensor(
     aot_model: torch.fx.GraphModule, num_fixed: int
-) -> Optional[str]:
+) -> str | None:
     mutation_indices = find_input_mutations(aot_model.graph) - set(range(num_fixed))
     if not mutation_indices:
         return None
@@ -112,17 +118,28 @@ def check_for_mutation_ignore_cuda_graph_managed_tensor(
     return get_mutation_stack_trace(placeholders, mutation_indices)
 
 
-def check_for_skip(aot_model: torch.fx.GraphModule, num_fixed: int) -> Optional[str]:
+def check_for_skip(aot_model: torch.fx.GraphModule, num_fixed: int) -> str | None:
     if not config.cudagraph_backend_support_input_mutation:
         if mut_skip := check_for_mutation_ignore_cuda_graph_managed_tensor(
             aot_model, num_fixed
         ):
             return mut_skip
 
+    # This backend never partitions, whatever Inductor's graph_partition says.
+    device_node_mapping = get_device_node_mapping(aot_model)
     if skip := check_multiple_devices_or_any_cpu_nodes(
-        get_device_node_mapping(aot_model)
+        device_node_mapping, cpu_nodes_partitioned_out=False
     ):
         return skip
+
+    device = next(iter(device_node_mapping))
+    # XPU doesn't support cond node currently
+    if device.type != "cuda":
+        hops = torch.ops.higher_order
+        for gm in _with_fx_subgraphs(aot_model):
+            for node in gm.graph.nodes:
+                if node.target in (hops.cond, hops.switch, hops.while_loop):
+                    return format_default_skip_message(f"incompatible op ({node.name})")
 
     if node := get_first_incompatible_cudagraph_node(aot_model):
         return format_default_skip_message(f"incompatible op ({node.name})")
@@ -132,13 +149,20 @@ def check_for_skip(aot_model: torch.fx.GraphModule, num_fixed: int) -> Optional[
 
 def get_device_index(gm: torch.fx.GraphModule) -> int:
     device = next(iter(get_device_node_mapping(gm)))
-    assert device.type == "cuda"
+    expected_device_type = tree_backend.get_device_type()
+    if device.type != expected_device_type:
+        raise AssertionError(
+            f"Expected {expected_device_type} device, got {device.type}"
+        )
     return device.index
 
 
-def get_stack_traces(gm: torch.fx.GraphModule) -> list[Optional[str]]:
+def get_stack_traces(gm: torch.fx.GraphModule) -> list[str | None]:
     output = output_node(gm)
-    assert len(output.args) == 1
+    if len(output.args) != 1:
+        raise AssertionError(
+            f"Expected output node to have 1 arg, got {len(output.args)}"
+        )
     args = output.args[0]
     if not hasattr(args, "__iter__"):
         return []
@@ -149,7 +173,7 @@ def get_stack_traces(gm: torch.fx.GraphModule) -> list[Optional[str]]:
 
 
 def cudagraphs(dynamo_model: torch.fx.GraphModule, dynamo_inputs: Sequence[Any]) -> Any:
-    from torch._inductor.cudagraph_trees import cudagraphify_impl
+    from torch._inductor.cudagraph_trees import cudagraphify_impl, mark_running_backward
 
     do_cudagraphs = BoxedBool(True)
     boxed_device_index = BoxedDeviceIndex(None)
@@ -196,18 +220,15 @@ def cudagraphs(dynamo_model: torch.fx.GraphModule, dynamo_inputs: Sequence[Any])
                 f"skipping cudagraphs due to {skip_msg}"
             )
 
-            # See [Backward Generation Handling]
+            # See [Backward Generation Handling]. The forward compiled first and set
+            # the index; the manager is looked up when the backward runs (see
+            # mark_running_backward).
             device_idx = boxed_device_index.value
             if device_idx is None:
-                device_idx = 0  # Default to device 0 if not set
-            manager = torch._inductor.cudagraph_trees.get_manager(
-                device_idx, create_if_none_exists=False
-            )
-            assert manager is not None
+                raise AssertionError("boxed_device_index.value must not be None")
 
             def fn(inputs: list[Any]) -> Any:
-                # pyrefly: ignore [missing-attribute]
-                manager.set_to_running_backward()
+                mark_running_backward(device_idx)
                 return aot_model(inputs)
 
             fn._boxed_call = True  # type: ignore[attr-defined]
@@ -246,7 +267,11 @@ class CudagraphsBackend:
         reset_cudagraph_trees()
 
     @staticmethod
-    def __call__(model: torch.fx.GraphModule, inputs: Sequence[Any]) -> Any:
+    def __call__(
+        model: torch.fx.GraphModule, inputs: Sequence[Any], **kwargs: Any
+    ) -> Any:
+        if kwargs:
+            log.warning("cudagraphs backend ignoring extra kwargs %s", kwargs)
         return cudagraphs(model, inputs)
 
 
@@ -262,9 +287,11 @@ def cudagraphs_inner(
     copy_inputs: bool = True,
 ) -> Callable[..., Sequence[Any]]:
     """This isn't registered as a backend, but is used in some benchmarks"""
-    assert isinstance(inputs, (list, tuple))
+    if not isinstance(inputs, (list, tuple)):
+        raise AssertionError(
+            f"Expected inputs to be a list or tuple, got {type(inputs)}"
+        )
     if copy_inputs:
-        # pyrefly: ignore [bad-argument-type]
         static_inputs = [torch.zeros_like(x) for x in inputs]
     else:
         static_inputs = list(inputs)
@@ -280,14 +307,20 @@ def cudagraphs_inner(
     torch.cuda.synchronize()
 
     # record
-    graph = torch.cuda.CUDAGraph()
+    num_rng_states = max(
+        8, 1 + sum(isinstance(x, torch.Generator) for x in static_inputs)
+    )
+    graph = torch.cuda.CUDAGraph(num_rng_states=num_rng_states)
     with torch.cuda.graph(graph, stream=stream):
         static_outputs = model(*static_inputs)
     if not isinstance(static_outputs, (list, tuple)):
         static_outputs = (static_outputs,)
 
     def run(*new_inputs: Any) -> Sequence[Any]:
-        assert len(static_inputs) == len(new_inputs)
+        if len(static_inputs) != len(new_inputs):
+            raise AssertionError(
+                f"Expected {len(static_inputs)} inputs, got {len(new_inputs)}"
+            )
         if copy_inputs:
             for dst, src in zip(static_inputs, new_inputs):
                 dst.copy_(src)

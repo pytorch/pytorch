@@ -13,15 +13,22 @@ Global flags for aot autograd
 
 import os
 import sys
-from typing import Literal, Optional, TYPE_CHECKING
+from typing import Literal, TYPE_CHECKING
 
 from torch.utils._config_module import Config, install_config_module
+
+
+if TYPE_CHECKING:
+    from torch._functorch._aot_autograd.utils import CompiledGraphWrapper
+else:
+    CompiledGraphWrapper = Callable
 
 
 # [@compile_ignored: debug]
 _save_config_ignore = [
     # callable not serializable
     "joint_custom_pass",
+    "compiled_graph_wrapper",
     # callable configs with uuid() for caching, or raw callables
     "activation_memory_budget_runtime_estimator",
     "activation_memory_budget_solver",
@@ -54,6 +61,16 @@ treat_parameters_as_free_to_save = True
 
 # Applies CSE to the graph before partitioning
 cse = True
+
+# When the partitioner's _size_of encounters a (Fake)ScriptObject in node
+# metadata, it has no general way to know the object's true memory footprint:
+# a ScriptObject may hold tensors internally. By default we raise rather than
+# guess. Enabling this flag makes _size_of assume such objects are zero size,
+# which unblocks dynamic-shapes compilation of models containing ScriptObject
+# parameters (e.g. embedding-table configs from FBGEMM) at the cost of
+# soundness. This is a temporary escape hatch until we have a principled way to
+# probe the size of a (Fake)ScriptObject.
+unsafe_treat_script_objects_as_zero_size = False
 
 from torch._environment import is_fbcode
 
@@ -93,13 +110,16 @@ autograd_cache_normalize_inputs = not is_fbcode()
 #   - When False: Emits UserWarning on aliasing violations.
 #
 # Deprecated: Custom ops returning aliased outputs is deprecated and will
-# become an error in PyTorch 2.12. Currently error_on_custom_op_aliasing
-# is True only in CI.
+# become an error in a future version of PyTorch. Currently error_on_custom_op_aliasing
+# is True in CI unless explicitly overridden.
 check_custom_op_aliasing = True
-error_on_custom_op_aliasing = bool(os.getenv("CI"))
+error_on_custom_op_aliasing: bool = Config(
+    env_name_force="TORCHINDUCTOR_ERROR_ON_CUSTOM_OP_ALIASING",
+    default=bool(os.getenv("CI")),
+)
 
 
-def remote_autograd_cache_default() -> Optional[bool]:
+def remote_autograd_cache_default() -> bool | None:
     if os.environ.get("TORCHINDUCTOR_AUTOGRAD_REMOTE_CACHE") == "1":
         return True
     if os.environ.get("TORCHINDUCTOR_AUTOGRAD_REMOTE_CACHE") == "0":
@@ -179,7 +199,9 @@ remat_using_tags_for_fwd_loss_bwd_graph = True
 # This knob controls the partitioner to make that tradeoff for you, choosing the
 # fastest option that saves less activations than the memory budget.
 # Specifically, 0.0 corresponds to the activation memory from applying
-# activation checkpointing to the full compiled region, and 1.0 corresponds to
+# activation checkpointing to the full compiled region (except that reads of
+# inputs the forward mutates are still saved, see
+# unsafe_allow_recompute_of_mutated_input_reads), and 1.0 corresponds to
 # the activation memory from the default runtime-optimized strategy.  So, 0.4
 # would result in a strategy that saves 40% of the activations compared to the
 # default strategy.
@@ -187,6 +209,11 @@ remat_using_tags_for_fwd_loss_bwd_graph = True
 # the activation memory budget.
 # NOTE: This *cannot* be treated as
 activation_memory_budget = 1.0
+
+# By default, a regional activation memory budget must cover every forward
+# operation in its compiled graph. Disable this check to allow an annotation on
+# part of a graph to select the budget for the whole graph.
+activation_memory_budget_require_full_coverage = True
 
 # This controls how we estimate the runtime when deciding what the cheapest
 # operators to recompute are. The 3 options are
@@ -201,7 +228,7 @@ activation_memory_budget_runtime_estimator = "flops"
 # used memory-efficient quantized DP solution
 activation_memory_budget_solver = "dp"
 
-# This dumps out a SVG visualization of the expected runtime vs. activation
+# This dumps out an SVG visualization of the expected runtime vs. activation
 # memory tradeoffs for all memory budget values from 0 to 1 in increments of
 # 0.5. See an example here:
 # https://github.com/pytorch/pytorch/pull/126320#discussion_r1625104015
@@ -229,6 +256,10 @@ activation_offload_sink_wait = False
 
 # activation reloading with prefetching when using separate streams (bwd graph)
 activation_reload_prefetch = False
+
+# CPU ↔ GPU bandwidth in GB/s, used to estimate transfer times for prefetch
+# scheduling. This is hardware-specific and should be set by the user.
+activation_offload_cpu_gpu_bw: float = 50.0
 
 # If FakeTensor.data_ptr() should error.
 # This option is independent of AOTAutograd and torch.compile, but our policy
@@ -329,8 +360,9 @@ backward_pass_autocast = "same_as_forward"
 # False if a user wants to retain_graph=True for backward.
 donated_buffer = not is_fbcode()
 
-# Controls the default graph output format used by draw_graph
-# Supported formats are defined here https://graphviz.org/docs/outputs/
+# Controls the default graph output format used by draw_graph.
+# Most supported formats are defined here https://graphviz.org/docs/outputs/.
+# The "dot" and "raw" formats write raw DOT text without invoking Graphviz.
 torch_compile_graph_format = os.environ.get("TORCH_COMPILE_GRAPH_FORMAT", "svg")
 
 # Valid only if fake_tensor_propagate_real_tensors = True; if a fake-real
@@ -347,10 +379,9 @@ generate_fake_kernels_from_real_mismatches = False
 # compiler to proceed with compilation by choosing the preferred device type
 # for consistency. For example, set to "mtia" to prefer MTIA devices over
 # CPU, or "cuda" to prefer CUDA devices over CPU.
-fake_tensor_prefer_device_type: Optional[str] = None
+fake_tensor_prefer_device_type: str | None = None
 
 # CUDAGraph safe run_with_rng functionalization.
-# TODO: turn on by default
 graphsafe_rng_functionalization = True
 
 # Whether or not to eagerly compile the backward
@@ -390,6 +421,14 @@ strict_autograd_cache = False
 # that any decisions on collectives are made consistently.
 unsafe_allow_optimization_of_collectives = False
 
+# The partitioners save, rather than recompute, the forward reads of an input the
+# forward mutates, since a recompute in the backward would see the mutated value.
+# This holds at activation_memory_budget=0 and overrides PREFER_RECOMPUTE tags from
+# activation checkpointing, so it can save more than full checkpointing would.
+# Setting this to True restores recomputing such reads, which may give wrong
+# gradients.
+unsafe_allow_recompute_of_mutated_input_reads = False
+
 # See Note [AOTAutograd Tangent Subclassness for mutated inputs]
 # TODO(ivankobzarev): Remove this config, being able to deduce it compile time.
 disable_guess_zero_tangent_for_mutated_input_subclass = False
@@ -397,13 +436,33 @@ disable_guess_zero_tangent_for_mutated_input_subclass = False
 # See Note [Tangents memory format]
 # By default tangents strideness is guessed to be contiguous,
 # At runtime non contiguous tangents will be coerced to be contiguous.
-# This config changes this guess for tangents strides to be the same as outputs.
+# Dense outputs keep their strides; other non-dense static outputs not caught by the
+# expand check get dense strides in the output's dim order (see Note [Tangents memory format]).
 # TODO(ivankobzarev): Remove this config once extra memory usage is investigated.
-guess_tangent_strides_as_outputs = False
+guess_tangent_strides_as_outputs = not is_fbcode()
+
 
 # This is a temporary config to ensure all ranks take the same decision in the partitioner
 # it will ultimately be removed once we share size_hints across ranks through compiler collectives
+# Only the ranks that actually compile reach the partitioner, so with AOTAutogradCache on
+# this needs _sync_cache_decision_cross_ranks below to keep hits unanimous. Without it a
+# partial cache hit hangs the ranks that missed, as it did before that config existed.
 _sync_decision_cross_ranks = False
+
+# Compilation itself issues collectives, for example, when _sync_decision_cross_ranks is
+# set, those collectives only run on the ranks that actually compile, so a cache hit on
+# one rank and a miss on another desyncs the process group and hangs. This config makes
+# the outcome uniform: after every rank has consulted AOTAutogradCache, the hits are discarded
+# unless *all* ranks hit.
+# Synchronizing the outcome rather than the cache key is deliberate. A key only covers
+# whether an entry exists; a rank can find its entry and still miss because the entry's
+# dynamic shape guards do not hold for that rank's hints (`guard_miss`).
+# Precondition: every rank has to reach AOTAutogradCache.try_load for the same compiles,
+# since that is where the collective is issued. try_load runs only for a
+# SerializableAOTDispatchCompiler backend with local or remote caching on, so a rank that
+# differs on enable_autograd_cache, force_disable_caches, or the remote cache JustKnob
+# never joins the all_reduce and hangs the ranks that did.
+_sync_cache_decision_cross_ranks = False
 
 # By default apply inlined saved_tensors_hooks only for "donated" buffers.
 # "donated" buffers are invisible to the user, they are intermediates of the forward graph.
@@ -430,9 +489,35 @@ force_autograd_cache = False
 # on to explicitly annotate. This is currently only used by inductor lite mode.
 selective_decompose: bool = False
 
+# Complex Support
+# This config disallows decomposition of complex-valued Tensors using
+# `torch._subclasses.complex_tensor.ComplexTensor` by decomposing everything into
+# real-valued operations, passing through the regular pipeline as necessary,
+# then converting back to a regular tensor.
+enable_complex_wrapper: bool = False
+
+
+# Optional hook called after each AOT graph compiles:
+# `hook(compiled, graph_name, graph_role=...)`, where graph_name is e.g.
+# "model__0_backward_3" and graph_role is "forward", "backward" or "inference".
+# Its result replaces `compiled` only if it is callable, keeps `_boxed_call`,
+# reaches `compiled` through `__wrapped__`, and keeps every instance attribute
+# of `compiled` by identity; otherwise a warning is logged and `compiled` is
+# used. functools.wraps covers all but `_boxed_call`, which must be copied
+# explicitly. Exceptions raised by the hook propagate.
+#
+# If None, torch._utils_internal.get_compiled_graph_wrapper() supplies the hook.
+#
+# While a hook is active, AOTAutogradCache lookup is skipped (a hit would bypass
+# the hook); saving and the FX graph cache still apply. Like other config, it is
+# per-thread, and a lazily compiled backward uses the hook active when it runs.
+# Not wrapped: backwards already restored from the cache (so enable the hook
+# before the forward compiles), artifacts loaded without compiling, and backward
+# graphs inlined by compiled autograd.
+compiled_graph_wrapper: CompiledGraphWrapper | None = None
 
 if TYPE_CHECKING:
-    from torch.utils._config_typing import *  # noqa: F401, F403
+    from torch.utils._config_typing import *  # noqa: F403
 
 
 # adds patch, save_config, invalid config checks, etc

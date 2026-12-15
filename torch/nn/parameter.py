@@ -51,14 +51,24 @@ class Parameter(torch.Tensor, metaclass=_ParameterMeta):
     def __new__(cls, data=None, requires_grad=True):
         if data is None:
             data = torch.empty(0)
-        if type(data) is torch.Tensor or type(data) is Parameter:
+        if (
+            type(data) is torch.Tensor or type(data) is Parameter
+        ) and not torch._C._is_fake_tensor(data):
             # For ease of BC maintenance, keep this path for standard Tensor.
             # Eventually (tm), we should change the behavior for standard Tensor to match.
+            # C++ fake tensors take the path below instead, giving the same
+            # marker form as a Python FakeTensor Parameter. As with a Python
+            # FakeTensor, this holds for Parameter subclasses too, so the result
+            # is not an instance of cls. _make_subclass also fails for C++ fakes
+            # under fake_tensor_propagate_real_tensors.
             return torch.Tensor._make_subclass(cls, data, requires_grad)
 
         # Path for custom tensors: set a flag on the instance to indicate parameter-ness.
         t = data.detach().requires_grad_(requires_grad)
-        if type(t) is not type(data):
+        # detach() on a C++ fake Parameter returns a plain Tensor, which gets the
+        # marker below.
+        cpp_fake_param = type(data) is Parameter and torch._C._is_fake_tensor(data)
+        if type(t) is not type(data) and not cpp_fake_param:
             raise RuntimeError(
                 f"Creating a Parameter from an instance of type {type(data).__name__} "
                 "requires that detach() returns an instance of the same type, but return "
@@ -71,6 +81,7 @@ class Parameter(torch.Tensor, metaclass=_ParameterMeta):
 
     # Note: the 3 methods below only apply to standard Tensor. Parameters of custom tensor types
     # are still considered that custom tensor type and these methods will not be called for them.
+    # The same holds for fake tensor Parameters made by the marker path in __new__.
     def __deepcopy__(self, memo):
         if id(self) in memo:
             return memo[id(self)]
@@ -101,6 +112,7 @@ class Parameter(torch.Tensor, metaclass=_ParameterMeta):
             (self.data, self.requires_grad, hooks, state),
         )
 
+    # pyrefly: ignore [bad-override]
     __torch_function__ = _disabled_torch_function_impl
 
 
@@ -144,7 +156,7 @@ class UninitializedTensorMixin:
         if dtype is None:
             dtype = self.data.dtype
         self.data = torch.empty(shape, device=device, dtype=dtype)
-        # pyrefly: ignore [bad-override, missing-attribute]
+        # pyrefly: ignore [missing-attribute]
         self.__class__ = self.cls_to_become
 
     @property
@@ -208,7 +220,7 @@ class UninitializedParameter(UninitializedTensorMixin, Parameter):
 
     Unlike a :class:`torch.nn.Parameter`, uninitialized parameters
     hold no data and attempting to access some properties, like their shape,
-    will throw a runtime error. The only operations that can be performed on a uninitialized
+    will throw a runtime error. The only operations that can be performed on an uninitialized
     parameter are changing its datatype, moving it to a different device and
     converting it to a regular :class:`torch.nn.Parameter`.
 
@@ -273,18 +285,19 @@ class Buffer(torch.Tensor, metaclass=_BufferMeta):
         t._is_buffer = True
         return t
 
+    # pyrefly: ignore [bad-override]
     __torch_function__ = _disabled_torch_function_impl
 
 
 class UninitializedBuffer(UninitializedTensorMixin, torch.Tensor):
     r"""A buffer that is not initialized.
 
-    Uninitialized Buffer is a a special case of :class:`torch.Tensor`
+    Uninitialized Buffer is a special case of :class:`torch.Tensor`
     where the shape of the data is still unknown.
 
     Unlike a :class:`torch.Tensor`, uninitialized parameters
     hold no data and attempting to access some properties, like their shape,
-    will throw a runtime error. The only operations that can be performed on a uninitialized
+    will throw a runtime error. The only operations that can be performed on an uninitialized
     parameter are changing its datatype, moving it to a different device and
     converting it to a regular :class:`torch.Tensor`.
 

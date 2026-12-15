@@ -16,11 +16,15 @@ exclude_patterns = [
     'functorch/docs/source/tutorials/**',
     'torch/_inductor/fx_passes/serialized_patterns/**',
     'torch/_inductor/autoheuristic/artifacts/**',
+    'torch/_inductor/kernel/vendored_templates/cutedsl/kernels/**',
+    'torch/_inductor/kernel/vendored_templates/cutedsl/dense_blockscaled_gemm_persistent.py',
+    'torch/_inductor/kernel/vendored_templates/flydsl/kernels/**',
+    'torch/_vendor/**',
     'scripts/**',
     'test/generated_type_hints_smoketest.py',
     'test/test_torchfuzz_repros.py',
     # CPython tests
-    'test/dynamo/cpython/**',
+    'test/cpython/**',
     # Tests from the NumPy test suite
     'test/torch_np/numpy_test/**/*.py',
     'third_party/**',
@@ -34,6 +38,8 @@ exclude_patterns = [
 command = [
     'uv',
     'run',
+    '--python',
+    '3.11',
     '--script',
     'tools/linter/adapters/flake8_linter.py',
     '--',
@@ -46,6 +52,9 @@ code = 'CLANGFORMAT'
 include_patterns = [
     'aten/src/ATen/*.h',
     'aten/src/ATen/cpu/vec/**/*.h',
+    'aten/src/ATen/cuda/Atomic.cuh',
+    'aten/src/ATen/accelerator/**/*.h',
+    'aten/src/ATen/accelerator/**/*.cpp',
     'aten/src/ATen/mps/**/*.mm',
     'aten/src/ATen/mps/**/*.h',
     'aten/src/ATen/xpu/**/*.h',
@@ -58,10 +67,13 @@ include_patterns = [
     'aten/src/ATen/native/mps/**/*.h',
     'aten/src/ATen/native/vulkan/**/*.h',
     'aten/src/ATen/native/vulkan/**/*.cpp',
+    'aten/src/ATen/native/cuda/KernelUtils.cuh',
     'aten/src/ATen/native/cuda/MultiTensorApply.cuh',
     'aten/src/ATen/native/**/Foreach*.*',
     'aten/src/ATen/native/cuda/fused*.*',
     'aten/src/ATen/native/cuda/Fused*.cu',
+    'aten/src/ATen/native/group_norm*',
+    'aten/src/ATen/native/**/group_norm*',
     'aten/src/ATen/native/cudnn/*.h',
     'aten/src/ATen/native/cudnn/*.cpp',
     'aten/src/ATen/native/mkldnn/xpu/**/*.h',
@@ -117,11 +129,20 @@ include_patterns = [
     'torchgen/**/*.pyi',
     'functorch/**/*.py',
     'functorch/**/*.pyi',
+    'tools/**/*.py',
+    'tools/**/*.pyi',
 ]
-exclude_patterns = []
+exclude_patterns = [
+    'torch/_inductor/kernel/vendored_templates/cutedsl/kernels/**',
+    'torch/_inductor/kernel/vendored_templates/cutedsl/dense_blockscaled_gemm_persistent.py',
+    'torch/_inductor/kernel/vendored_templates/flydsl/kernels/**',
+    'torch/_vendor/**',
+]
 command = [
     'uv',
     'run',
+    '--python',
+    '3.11',
     '--script',
     'tools/linter/adapters/pyrefly_linter.py',
     '--config=pyrefly.toml',
@@ -137,6 +158,8 @@ include_patterns = [
     'aten/src/ATen/cuda/*.cpp',
     'aten/src/ATen/cpu/*.h',
     'aten/src/ATen/cpu/*.cpp',
+    'aten/src/ATen/accelerator/**/*.h',
+    'aten/src/ATen/accelerator/**/*.cpp',
     'aten/src/ATen/core/*.h',
     'aten/src/ATen/core/*.cpp',
     'aten/src/ATen/cudnn/*.h',
@@ -146,6 +169,8 @@ include_patterns = [
     'aten/src/ATen/detail/*',
     'aten/src/ATen/functorch/*.h',
     'aten/src/ATen/functorch/*.cpp',
+    'aten/src/ATen/native/group_norm*',
+    'aten/src/ATen/native/cpu/group_norm*',
     'aten/src/ATen/native/nested/cuda/*.cpp',
     'aten/src/ATen/native/nested/cuda/*.h',
     'aten/src/ATen/native/nested/*.cpp',
@@ -163,10 +188,6 @@ include_patterns = [
     'torch/csrc/**/*.cpp',
     'torch/csrc/jit/serialization/*.h',
     'torch/csrc/jit/serialization/*.cpp',
-    'torch/nativert/*.h',
-    'torch/nativert/*.cpp',
-    'torch/nativert/**/*.h',
-    'torch/nativert/**/*.cpp',
     'torch/headeronly/**/*.h',
 ]
 exclude_patterns = [
@@ -174,19 +195,25 @@ exclude_patterns = [
     # caffe2_pb.h, otherwise we'd have to build protos as part of this CI job.
     # CUDA files are also excluded.
     '**/fb/**',
-    '**/generated/**',
     '**/*pb.h',
     '**/*inl.h',
     'aten/src/ATen/cpu/FlushDenormal.cpp',
     'aten/src/ATen/cpu/vml.h',
-    'aten/src/ATen/CPUFixedAllocator.h',
+    # interned_strings.h includes the generated aten_interned_strings.h which
+    # #errors under TORCH_ASSERT_ONLY_METHOD_OPERATORS. The .cpp file #undefs
+    # the macro before including the header, but clang-tidy lints the .h
+    # standalone using the .cpp's compile flags, so the #error always fires.
+    'aten/src/ATen/core/interned_strings.h',
     'aten/src/ATen/Parallel*.h',
     'c10/xpu/**/*.h',
     'c10/xpu/**/*.cpp',
+    'c10/xpu/XPUMacros.h',
     'c10/benchmark/intrusive_ptr_benchmark.cpp',
     'c10/cuda/CUDAAlgorithm.h',
-    'c10/util/complex_math.h',
-    'c10/util/complex_utils.h',
+    'torch/headeronly/util/complex_math.h',
+    'torch/headeronly/util/complex_utils.h',
+    'torch/headeronly/cuda/Atomic.h',
+    'torch/headeronly/cuda/KernelUtils.h',
     'c10/util/flat_hash_map.h',
     'c10/util/logging*.h',
     'c10/metal/*.h',
@@ -197,17 +224,66 @@ exclude_patterns = [
     'c10/test/**/*.h',
     'c10/test/**/*.cpp',
     'third_party/**/*',
-    'torch/csrc/autograd/generated/**',
+    'torch/csrc/profiler/kineto/benchmarks/**',
+    'torch/csrc/profiler/kineto/libkineto/test/**',
+    # Need ROCm/XPU SDK headers, which the lint image doesn't have
+    'torch/csrc/profiler/kineto/libkineto/src/Roc*',
+    'torch/csrc/profiler/kineto/libkineto/src/plugin/xpupti/**',
     'torch/csrc/distributed/**/*.cu',
-    'torch/csrc/distributed/c10d/WinSockUtils.hpp',
     'torch/csrc/distributed/c10d/quantization/quantization_gpu.h',
     'torch/csrc/dynamo/eval_frame.h',
     'torch/csrc/inductor/aoti_torch/c/shim.h',
     'torch/csrc/jit/**/*',
     'torch/csrc/jit/serialization/mobile_bytecode_generated.h',
-    'torch/csrc/utils/generated_serialization_types.h',
     'torch/csrc/utils/pythoncapi_compat.h',
     'torch/csrc/inductor/aoti_runtime/sycl_runtime_wrappers.h',
+    # TODO: Temporary suppression to be removed soon
+    # See https://github.com/pytorch/pytorch/issue/178341
+    # Pre-existing violations surfaced when --all-files linting got re-enabled for
+    # clang-tidy
+    'aten/src/ATen/core/IListRef.h',
+    'aten/src/ATen/dlpack.h',
+    'aten/src/ATen/native/mkldnn/xpu/detail/Deconv.cpp',
+    'c10/core/AllocatorConfig.cpp',
+    'c10/core/AutogradState.cpp',
+    'c10/core/CachingDeviceAllocator.h',
+    'c10/core/Device.cpp',
+    'c10/core/DeviceCapability.h',
+    'c10/core/impl/DeviceGuardImplInterface.h',
+    'c10/core/impl/InlineDeviceGuard.h',
+    'c10/core/impl/InlineStreamGuard.h',
+    'c10/core/impl/SizesAndStrides.h',
+    'c10/core/Scalar.h',
+    'c10/core/ScalarType.h',
+    'c10/core/Stream.h',
+    'c10/core/SymInt.h',
+    'c10/core/SymIntArrayRef.h',
+    'c10/cuda/CUDACachingAllocator.cpp',
+    'c10/cuda/CUDACachingAllocator.h',
+    'c10/cuda/CUDAEvent.h',
+    'c10/cuda/PeerToPeerAccess.cpp',
+    'c10/mobile/CPUProfilingAllocator.cpp',
+    'c10/util/accumulate.h',
+    'c10/util/ApproximateClock.cpp',
+    'c10/util/generic_math.h',
+    'c10/util/IntrusiveList.h',
+    'c10/util/llvmMathExtras.h',
+    'c10/util/NetworkFlow.cpp',
+    'c10/util/order_preserving_flat_hash_map.h',
+    'c10/util/safe_numerics.h',
+    'c10/util/signal_handler.cpp',
+    'c10/util/StringUtil.cpp',
+    'c10/util/typeid.h',
+    'torch/csrc/dynamo/guards.cpp',
+    'torch/csrc/distributed/c10d/symm_mem/NVSHMEMSymmetricMemory.cpp',
+    'torch/headeronly/util/bit_cast.h',
+    'torch/headeronly/util/complex.h',
+    'torch/headeronly/util/BFloat16-math.h',
+    'torch/headeronly/util/irange.h',
+    'torch/headeronly/util/MathConstants.h',
+    'torch/headeronly/util/overflows.h',
+    'torch/headeronly/native/cpu/zmath.h',
+    'torch/headeronly/native/Math.h',
 ]
 init_command = [
     'python3',
@@ -237,6 +313,7 @@ include_patterns = [
     'c10/util/BFloat16.h',
     'c10/util/BFloat16-inl.h',
     'c10/util/BFloat16-math.h',
+    'c10/util/FloatRounding.h',
     'c10/util/Half.h',
     'c10/util/Half-inl.h',
     'c10/util/TypeSafeSignMath.h',
@@ -252,11 +329,15 @@ include_patterns = [
     'torch/headeronly/macros/Export.h',
     'torch/headeronly/macros/Macros.h',
     'torch/headeronly/util/BFloat16.h',
+    'torch/headeronly/util/BFloat16-math.h',
+    'torch/headeronly/util/FloatRounding.h',
     'torch/headeronly/util/Half.h',
     'torch/headeronly/util/TypeSafeSignMath.h',
     'torch/headeronly/util/bit_cast.h',
     'torch/headeronly/util/complex.h',
     'torch/headeronly/util/floating_point_utils.h',
+    'torch/headeronly/util/irange.h',
+    'torch/headeronly/util/overflows.h',
 ]
 exclude_patterns = [
     '**/fb/**',
@@ -328,7 +409,8 @@ include_patterns = ['**/*.py', '**/*.pyi']
 exclude_patterns = [
     'caffe2/**',
     'fb/**',
-    '**/fb/**'
+    '**/fb/**',
+    'torch/_vendor/**',
     ]
 command = [
     'python3',
@@ -350,6 +432,8 @@ include_patterns=['aten/src/ATen/native/native_functions.yaml']
 command = [
     'uv',
     'run',
+    '--python',
+    '3.11',
     '--script',
     'tools/linter/adapters/nativefunctions_linter.py',
     '--native-functions-yml=aten/src/ATen/native/native_functions.yaml',
@@ -362,6 +446,8 @@ include_patterns=['.github/workflows/**/*.yml']
 command = [
     'uv',
     'run',
+    '--python',
+    '3.11',
     '--script',
     'tools/linter/adapters/gha_linter.py',
     '--',
@@ -380,14 +466,19 @@ exclude_patterns=[
     '**/*.ps1',
     '**/*.ptl',
     'fb/**',
+    # Directory paths, not files: the .claude/skills symlink, and .agents/skills
+    # when a diff replaces that path's earlier symlink. Files are linted below them.
+    '.claude/skills',
+    '.agents/skills',
     '**/fb/**',
     'tools/clang_format_hash/**',
     'test/cpp/jit/upgrader_models/*.ptl',
     'test/cpp/jit/upgrader_models/*.ptl.ff',
-    'test/dynamo/cpython/**',
+    'test/cpython/**',
     '**/*.png',
     '**/*.gz',
     '**/*.patch',
+    'cmake/bolt_profiles/torch.tar.zst',
 ]
 command = [
     'python3',
@@ -440,7 +531,6 @@ exclude_patterns = [
     'aten/src/ATen/native/vulkan/api/vk_mem_alloc.h',
     'test/cpp/jit/upgrader_models/*.ptl',
     'test/cpp/jit/upgrader_models/*.ptl.ff',
-    '.ci/docker/common/install_rocm_drm.sh',
     '.lintrunner.toml',
     '**/*.patch',
 ]
@@ -506,6 +596,46 @@ command = [
 ]
 
 [[linter]]
+code = 'RAWTHROW'
+include_patterns = [
+    '**/*.cpp',
+    '**/*.h',
+    '**/*.cc',
+    '**/*.cu',
+    '**/*.cuh',
+    '**/*.hpp',
+    '**/*.inl',
+    '**/*.mm',
+]
+exclude_patterns = [
+    # Vendored: raw throws are upstream's call, not ours.
+    'c10/util/flat_hash_map.h',  # skarupke/flat_hash_map
+    'third_party/concurrentqueue/**',
+    'third_party/dynolog_headers/**',
+    'third_party/perfetto/sdk/**',  # amalgamated perfetto SDK
+    # Fork of flat_hash_map. Also: at()'s out_of_range becomes KeyError in
+    # jit/python/python_dict.cpp, so converting it breaks TorchScript dicts.
+    'c10/util/order_preserving_flat_hash_map.h',
+    # These headers are also compiled by qnnpack's own test/ and bench/ targets,
+    # which link the c10-free pytorch_qnnpack static lib, so pulling in
+    # c10/util/Exception.h would break those builds. AlignedAllocator.h has a
+    # second reason: its bad_alloc reaches Python as MemoryError.
+    'aten/src/ATen/native/quantized/cpu/qnnpack/**',
+    # llvm/ADT/SmallVector.cpp, carried verbatim under Apache-2.0 WITH
+    # LLVM-exception with a three-line delta recorded at the top of the file.
+    # Its length_error/bad_alloc are upstream's contract, and c10 has no type
+    # that preserves bad_alloc's MemoryError anyway: torch.OutOfMemoryError
+    # derives from RuntimeError, not MemoryError.
+    'c10/util/SmallVector.cpp',
+]
+command = [
+    'python3',
+    'tools/linter/adapters/raw_throw_linter.py',
+    '--',
+    '@{{PATHSFILE}}'
+]
+
+[[linter]]
 code = 'INCLUDE'
 include_patterns = [
     'c10/**',
@@ -520,6 +650,8 @@ exclude_patterns = [
     '**/fb/**',
     'torch/csrc/jit/serialization/mobile_bytecode_generated.h',
     'torch/csrc/utils/pythoncapi_compat.h',
+    # TODO: use full <torch/csrc/profiler/kineto/...> includes
+    'torch/csrc/profiler/kineto/**',
 ]
 command = [
     'python3',
@@ -595,6 +727,32 @@ command = [
         both regular and symbolic numbers, Dim for ints representing \
         dimensions, or IntWithoutSymInt/FloatWithoutSymFloat if you really \
         meant to exclude symbolic numbers.
+    """,
+    '--',
+    '@{{PATHSFILE}}'
+]
+
+[[linter]]
+code = 'ISINSTANCE_FAKE_TENSOR'
+include_patterns = ['torch/**/*.py']
+exclude_patterns = [
+    '**/fb/**',
+    'torch/testing/**',
+]
+command = [
+    'python3',
+    'tools/linter/adapters/grep_linter.py',
+    '--pattern=isinstance\([^)]*\bFakeTensor\b',
+    '--line-allowlist-pattern=noqa: ISINSTANCE_FAKE_TENSOR',
+    '--linter-name=ISINSTANCE_FAKE_TENSOR',
+    '--error-name=isinstance(x, FakeTensor)',
+    """--error-description=\
+        Do not use isinstance(x, FakeTensor). It matches C++ FakeTensors \
+        only through a slower compatibility shim that will be removed. \
+        Use is_fake_tensor(x) for a leaf fake check, or \
+        is_python_fake_tensor(x) to match only a Python FakeTensor. \
+        Where isinstance is required, as in code Dynamo traces, add a \
+        `# noqa: ISINSTANCE_FAKE_TENSOR` comment to the line.\
     """,
     '--',
     '@{{PATHSFILE}}'
@@ -678,6 +836,10 @@ exclude_patterns = [
     '**/gradlew',
     'fb/**',
     '**/fb/**',
+    # Directory paths, not files: the .claude/skills symlink, and .agents/skills
+    # when a diff replaces that path's earlier symlink. Files are linted below them.
+    '.claude/skills',
+    '.agents/skills',
 ]
 command = [
     'python3',
@@ -718,12 +880,14 @@ exclude_patterns = [
     'aten/src/ATen/test/**',
     'c10/cuda/CUDAFunctions.h',
     'c10/cuda/CUDACachingAllocator.cpp',
+    'c10/cuda/CUDAMallocAsyncAllocator.cpp',
     '**/fb/**',
 ]
 command = [
     'python3',
     'tools/linter/adapters/grep_linter.py',
     '--pattern=cudaStreamSynchronize',
+    '--line-allowlist-pattern=C10_CUDA_ERROR_HANDLED',
     '--linter-name=RAWCUDA',
     '--error-name=raw CUDA API usage',
     """--error-description=\
@@ -838,6 +1002,8 @@ exclude_patterns = [
 command = [
     'uv',
     'run',
+    '--python',
+    '3.11',
     '--script',
     'tools/linter/adapters/cmake_linter.py',
     '--config=.cmakelintrc',
@@ -848,7 +1014,8 @@ command = [
 [[linter]]
 code = 'SHELLCHECK'
 include_patterns = [
-    '.ci/pytorch/**/*.sh'
+    '.ci/pytorch/**/*.sh',
+    '.claude/hooks/claude_code/*.sh',
 ]
 exclude_patterns = [
     '**/fb/**',
@@ -856,6 +1023,8 @@ exclude_patterns = [
 command = [
     'uv',
     'run',
+    '--python',
+    '3.11',
     '--script',
     'tools/linter/adapters/shellcheck_linter.py',
     '--',
@@ -909,6 +1078,51 @@ command = [
 ]
 
 [[linter]]
+code = 'CODEOWNERS_TAXONOMY'
+include_patterns = ['**']
+command = [
+    'python3',
+    'scripts/codeowners/check_taxonomy.py',
+    '--lintrunner',
+]
+
+[[linter]]
+code = 'CODEOWNERS_GENERATED'
+include_patterns = [
+    'OWNERSHIP.yaml',
+    'scripts/codeowners/CODEOWNERS',
+    '.github/label_to_label.yml',
+    'tools/linter/adapters/pytorch_labels.json',
+    'scripts/codeowners/generate_codeowners.py',
+]
+command = [
+    'uv',
+    'run',
+    '--python',
+    '3.11',
+    '--script',
+    'scripts/codeowners/generate_codeowners.py',
+    '--lintrunner',
+]
+
+[[linter]]
+code = 'CPYTHON_DIFF_SYNC'
+# Trigger set only: the adapter always runs verify_all() over the whole tree.
+include_patterns = [
+    'test/cpython/v3_13/**',
+    'tools/cpython_diff_sync.py',
+    'tools/regenerate_cpython_diffs.py',
+    'tools/linter/adapters/cpython_diff_sync_linter.py',
+    'test/test_cpython_diff_sync.py',
+]
+command = [
+    'python3',
+    'tools/linter/adapters/cpython_diff_sync_linter.py',
+    '--',
+    '@{{PATHSFILE}}',
+]
+
+[[linter]]
 code = 'TEST_HAS_MAIN'
 include_patterns = [
     'test/**/test_*.py',
@@ -916,7 +1130,7 @@ include_patterns = [
 exclude_patterns = [
     'test/run_test.py',
     '**/fb/**',
-    'test/dynamo/cpython/3.13/**',
+    'test/cpython/**',
     'test/quantization/**',  # should be run through test/test_quantization.py
     'test/jit/**',  # should be run through test/test_jit.py
     'test/ao/sparsity/**',  # should be run through test/test_ao_sparsity.py
@@ -974,6 +1188,8 @@ exclude_patterns = [
 command = [
     'uv',
     'run',
+    '--python',
+    '3.11',
     '--script',
     'tools/linter/adapters/test_has_main_linter.py',
     '--',
@@ -991,6 +1207,7 @@ include_patterns = [
 exclude_patterns = [
     'c10/util/CallOnce.h',
     '**/fb/**',
+    'torch/csrc/profiler/kineto/**',  # Kineto doesn't depend on c10
 ]
 command = [
     'python3',
@@ -1036,6 +1253,7 @@ include_patterns = [
 ]
 exclude_patterns = [
     '**/fb/**',
+    'torch/csrc/profiler/kineto/**',  # Kineto doesn't depend on c10
 ]
 command = [
     'python3',
@@ -1060,8 +1278,27 @@ include_patterns = [
 command = [
     'uv',
     'run',
+    '--python',
+    '3.11',
     '--script',
     'tools/linter/adapters/workflow_consistency_linter.py',
+    '--',
+    '@{{PATHSFILE}}'
+]
+
+[[linter]]
+code = 'WORKFLOWDUP'
+include_patterns = [
+    '.github/workflows/*.yml',
+    '.github/workflows/*.yaml',
+]
+command = [
+    'uv',
+    'run',
+    '--python',
+    '3.11',
+    '--script',
+    'tools/linter/adapters/workflow_duplicate_jobs_linter.py',
     '--',
     '@{{PATHSFILE}}'
 ]
@@ -1078,6 +1315,8 @@ exclude_patterns = [
 command = [
     'uv',
     'run',
+    '--python',
+    '3.11',
     '--script',
     'tools/linter/adapters/no_workflows_on_fork.py',
     '--',
@@ -1089,6 +1328,8 @@ code = 'CODESPELL'
 command = [
     'uv',
     'run',
+    '--python',
+    '3.11',
     '--script',
     'tools/linter/adapters/codespell_linter.py',
     '--',
@@ -1104,11 +1345,16 @@ exclude_patterns = [
     'fb/**',
     '**/fb/**',
     'third_party/**',
-    'test/dynamo/cpython/**',
+    'test/cpython/**',
     'torch/_vendor/**',
     'torch/_inductor/fx_passes/serialized_patterns/**',
     'torch/_inductor/autoheuristic/artifacts/**',
+    'torch/_inductor/kernel/vendored_templates/cutedsl/kernels/**',
+    'torch/_inductor/kernel/vendored_templates/cutedsl/dense_blockscaled_gemm_persistent.py',
+    'torch/_inductor/kernel/vendored_templates/flydsl/kernels/**',
     'torch/utils/model_dump/preact.mjs',
+    # Generated: mirrors the label names on GitHub verbatim
+    'tools/linter/adapters/pytorch_labels.json',
 ]
 is_formatter = true
 
@@ -1122,6 +1368,8 @@ include_patterns = [
 command = [
     'uv',
     'run',
+    '--python',
+    '3.11',
     '--script',
     'tools/linter/adapters/pyfmt_linter.py',
     '--',
@@ -1135,12 +1383,23 @@ exclude_patterns = [
     'caffe2/**/*.pyi',
     'fb/**',
     '**/fb/**',
-    'test/dynamo/cpython/**',
+    'test/cpython/**',
     'third_party/**/*.py',
     'third_party/**/*.pyi',
     'torch/_vendor/**',
     'torch/_inductor/fx_passes/serialized_patterns/**',
     'torch/_inductor/autoheuristic/artifacts/**',
+    # Autogenerated pyi stubs (see .gitignore) — format the .pyi.in templates
+    # instead.
+    'torch/_C/__init__.pyi',
+    'torch/_C/_nn.pyi',
+    'torch/_C/_VariableFunctions.pyi',
+    'torch/_VF.pyi',
+    'torch/return_types.pyi',
+    'torch/nn/functional.pyi',
+    'torch/utils/data/datapipes/datapipe.pyi',
+    # Needs Python 3.12+
+    'torch/testing/_internal/py312_intrinsics.py',
     # These files are all grandfathered in, feel free to remove from this list
     # as necessary
     'test/quantization/__init__.py',
@@ -1206,7 +1465,6 @@ exclude_patterns = [
     'test/test_mkldnn.py',
     'test/test_mkldnn_fusion.py',
     'test/test_mkldnn_verbose.py',
-    'test/test_mobile_optimizer.py',
     'test/test_model_dump.py',
     'test/test_modules.py',
     'test/test_monitor.py',
@@ -1292,7 +1550,6 @@ exclude_patterns = [
     'torch/testing/_internal/codegen/__init__.py',
     'torch/testing/_internal/codegen/random_topo_test.py',
     'torch/testing/_internal/common_cuda.py',
-    'torch/testing/_internal/common_jit.py',
     'torch/testing/_internal/common_methods_invocations.py',
     'torch/testing/_internal/common_modules.py',
     'torch/testing/_internal/common_nn.py',
@@ -1311,7 +1568,6 @@ exclude_patterns = [
     'torch/testing/_internal/generated/__init__.py',
     'torch/testing/_internal/hypothesis_utils.py',
     'torch/testing/_internal/inductor_utils.py',
-    'torch/testing/_internal/jit_metaprogramming_utils.py',
     'torch/testing/_internal/jit_utils.py',
     'torch/testing/_internal/logging_tensor.py',
     'torch/testing/_internal/logging_utils.py',
@@ -1394,6 +1650,8 @@ code = 'PYPROJECT'
 command = [
     'uv',
     'run',
+    '--python',
+    '3.11',
     '--script',
     'tools/linter/adapters/pyproject_linter.py',
     '--',
@@ -1404,10 +1662,31 @@ include_patterns = [
 ]
 
 [[linter]]
+code = 'LICENSE_FILES'
+command = [
+    'uv',
+    'run',
+    '--python',
+    '3.11',
+    '--script',
+    'tools/linter/adapters/license_files_linter.py',
+    '--',
+    '@{{PATHSFILE}}'
+]
+include_patterns = [
+    'pyproject.toml',
+    'test/test_license.py',
+    'tools/linter/license_files_audit.py',
+    'tools/linter/license_audit_manifest.toml',
+]
+
+[[linter]]
 code = 'CMAKE_MINIMUM_REQUIRED'
 command = [
     'uv',
     'run',
+    '--python',
+    '3.11',
     '--script',
     'tools/linter/adapters/cmake_minimum_required_linter.py',
     '--',
@@ -1446,27 +1725,6 @@ command = [
 ]
 
 [[linter]]
-code = 'BAZEL_LINTER'
-include_patterns = ['WORKSPACE']
-command = [
-    'python3',
-    'tools/linter/adapters/bazel_linter.py',
-    '--binary=.lintbin/bazel',
-    '--',
-    '@{{PATHSFILE}}'
-]
-init_command = [
-    'python3',
-    'tools/linter/adapters/s3_init.py',
-    '--config-json=tools/linter/adapters/s3_init_config.json',
-    '--linter=bazel',
-    '--dry-run={{DRYRUN}}',
-    '--output-dir=.lintbin',
-    '--output-name=bazel',
-]
-is_formatter = true
-
-[[linter]]
 code = 'LINTRUNNER_VERSION'
 include_patterns = ['**']
 exclude_patterns = [
@@ -1491,16 +1749,31 @@ exclude_patterns = [
     'functorch/docs/**',
     'torch/_inductor/fx_passes/serialized_patterns/**',
     'torch/_inductor/autoheuristic/artifacts/**',
-    'test/dynamo/cpython/**',
+    'torch/_inductor/kernel/vendored_templates/cutedsl/kernels/**',
+    'torch/_inductor/kernel/vendored_templates/cutedsl/dense_blockscaled_gemm_persistent.py',
+    'torch/_inductor/kernel/vendored_templates/flydsl/kernels/**',
+    'torch/_vendor/**',
+    'test/cpython/**',
     'test/test_torchfuzz_repros.py',
     'scripts/**',
     'third_party/**',
     'fb/**',
     '**/fb/**',
+    # Autogenerated pyi stubs (see .gitignore) — lint the .pyi.in templates
+    # instead.
+    'torch/_C/__init__.pyi',
+    'torch/_C/_nn.pyi',
+    'torch/_C/_VariableFunctions.pyi',
+    'torch/_VF.pyi',
+    'torch/return_types.pyi',
+    'torch/nn/functional.pyi',
+    'torch/utils/data/datapipes/datapipe.pyi',
 ]
 command = [
     'uv',
     'run',
+    '--python',
+    '3.11',
     '--script',
     'tools/linter/adapters/ruff_linter.py',
     '--config=pyproject.toml',
@@ -1509,6 +1782,26 @@ command = [
     '@{{PATHSFILE}}'
 ]
 is_formatter = true
+
+[[linter]]
+code = 'SCOPED_LIBRARY'
+include_patterns = [
+    'test/**/*.py',
+]
+exclude_patterns = [
+    'test/cpython/**',
+    'test/test_torchfuzz_repros.py',
+    'test/torch_np/numpy_test/**',
+    'third_party/**',
+    'fb/**',
+    '**/fb/**',
+]
+command = [
+    'python3',
+    'tools/linter/adapters/scoped_library_linter.py',
+    '--',
+    '@{{PATHSFILE}}'
+]
 
 # This linter prevents merge conflicts in csv files in pytorch by enforcing
 # three lines of whitespace between entries such that unless people are modifying
@@ -1670,6 +1963,11 @@ command = [
 include_patterns = [
    'torch/_inductor/**/*.py'
 ]
+exclude_patterns = [
+    'torch/_inductor/kernel/vendored_templates/cutedsl/kernels/**',
+    'torch/_inductor/kernel/vendored_templates/cutedsl/dense_blockscaled_gemm_persistent.py',
+    'torch/_inductor/kernel/vendored_templates/flydsl/kernels/**',
+]
 is_formatter = false
 
 # `import_linter` reports on importing disallowed third party libraries.
@@ -1699,7 +1997,7 @@ include_patterns = [
 ]
 exclude_patterns = [
     # CPython tests
-    'test/dynamo/cpython/**',
+    'test/cpython/**',
 ]
 
 # 'header_only_linter' reports on properly testing header-only APIs.
@@ -1711,6 +2009,16 @@ command = [
 ]
 include_patterns = [
     'torch/header_only_apis.txt',
+    'test/cpp/aoti_abi_check/*.cpp',
+    'test/cpp/aoti_abi_check/cuda/*.cu',
+    'tools/linter/adapters/header_only_linter.py',
+    # headers the listed APIs are filed under
+    'torch/headeronly/**',
+    'c10/util/TypeCast.h',
+    'c10/util/complex.h',
+    'c10/util/generic_math.h',
+    'aten/src/ATen/core/PhiloxRNGEngine.h',
+    'aten/src/ATen/cpu/vec/**',
 ]
 is_formatter = false
 
@@ -1724,10 +2032,25 @@ command = [
 ]
 
 [[linter]]
+code = "RAW_VT_CONSTRUCTION"
+include_patterns = [
+  "torch/**/*.py",
+  "tools/linter/adapters/raw_vt_construction_linter.py",
+  "tools/test/test_raw_vt_construction_linter.py",
+]
+command = [
+  "python3",
+  "tools/linter/adapters/raw_vt_construction_linter.py",
+]
+
+[[linter]]
 code = 'STABLE_SHIM_VERSION'
 include_patterns = [
     'torch/csrc/stable/c/shim.h',
-    'torch/csrc/inductor/aoti_torch/c/shim.h'
+    'torch/csrc/inductor/aoti_torch/c/shim.h',
+    'torch/csrc/inductor/aoti_torch/c/shim_cpu.h',
+    'torch/csrc/inductor/aoti_torch/c/shim_mps.h',
+    'torch/csrc/inductor/aoti_torch/c/shim_xpu.h',
 ]
 command = [
     'python3',
@@ -1740,10 +2063,148 @@ command = [
 code = 'STABLE_SHIM_USAGE'
 include_patterns = [
     'torch/csrc/stable/**/*.h',
+    # We're including shim files because this linter writes a shim_function_versions.txt that it reads
+    # in order to check usages of the shim. Even if the shim API is added but not used anywhere, we want
+    # to update that file.
+    'torch/csrc/inductor/aoti_torch/c/shim.h',
+    'torch/csrc/inductor/aoti_torch/c/shim_cpu.h',
+    'torch/csrc/inductor/aoti_torch/c/shim_mps.h',
+    'torch/csrc/inductor/aoti_torch/c/shim_xpu.h',
+    'torch/csrc/inductor/aoti_torch/generated/c_shim_aten.h',
+    'torch/csrc/inductor/aoti_torch/generated/c_shim_cpu.h',
+    'torch/csrc/inductor/aoti_torch/generated/c_shim_cuda.h',
+    'torch/csrc/inductor/aoti_torch/generated/c_shim_mps.h',
+    'torch/csrc/inductor/aoti_torch/generated/c_shim_xpu.h',
 ]
 command = [
     'python3',
     'tools/linter/adapters/stable_shim_usage_linter.py',
     '--',
     '@{{PATHSFILE}}'
+]
+
+[[linter]]
+code = 'SYMPY_MINMAX'
+include_patterns = [
+    'torch/_inductor/**/*.py',
+]
+command = [
+    'python3',
+    'tools/linter/adapters/grep_linter.py',
+    '--pattern=sympy\.(Min|Max)',
+    '--line-allowlist-pattern=isinstance|\.has\(|@allow-raw-sympy-minmax',
+    '--linter-name=SYMPY_MINMAX',
+    '--error-name=raw sympy.Min/Max in Inductor',
+    """--error-description=\
+        Use torch.utils._sympy.functions.Min/Max instead of \
+        sympy.Min/Max in Inductor. The builtin sympy.Min/Max \
+        trigger expensive is-connected simplification. \
+        isinstance/has checks on sympy.Min/Max are allowed. \
+        If you have a legitimate need for the raw sympy version, \
+        add @allow-raw-sympy-minmax to the line.\
+    """,
+    '--',
+    '@{{PATHSFILE}}'
+]
+
+[[linter]]
+code = 'GENERATED_SHIMS_VERSION'
+include_patterns = [
+    'torchgen/aoti/fallback_ops.py',
+]
+command = [
+    'python3',
+    'tools/linter/adapters/generated_shims_version_linter.py',
+    '--',
+    '@{{PATHSFILE}}'
+]
+
+[[linter]]
+code = 'UNSPECIFIED_BACKEND'
+include_patterns = [
+    'test/dynamo/**/*.py',
+]
+command = [
+    'python3',
+    'tools/linter/adapters/unspecified_backend_linter.py',
+    '--',
+    '@{{PATHSFILE}}',
+]
+
+[[linter]]
+code = 'CMAKE_INSTALL_PREFIX_ROOT'
+include_patterns = [
+    "**/*.cmake",
+    "**/*.cmake.in",
+    "**/CMakeLists.txt",
+]
+exclude_patterns = [
+    'cmake/Modules/**',
+    'cmake/Modules_CUDA_fix/**',
+    'cmake/Caffe2Config.cmake.in',
+    'aten/src/ATen/ATenConfig.cmake.in',
+    'cmake/TorchConfig.cmake.in',
+    'cmake/TorchConfigVersion.cmake.in',
+    'cmake/cmake_uninstall.cmake.i',
+    'third_party/**',
+    'fb/**',
+    '**/fb/**',
+]
+command = [
+    'python3',
+    'tools/linter/adapters/grep_linter.py',
+    '--pattern=DESTINATION[[:space:]]+"\."',
+    '--linter-name=CMAKE_INSTALL_PREFIX_ROOT',
+    '--error-name=install destination at the install prefix root',
+    """--error-description=\
+        Nothing is installed at the root of the install prefix. C++ artifacts \
+        belong under the CMAKE_INSTALL_*DIR directories (bin, include, lib, \
+        share); Python package data belongs in the wheel tree, addressed as \
+        ${SKBUILD_PLATLIB_DIR}/torch and guarded on SKBUILD so that a build \
+        scikit-build-core does not drive installs the C++ distribution alone. \
+        A destination of "." lands package data next to bin/ and lib/ in any \
+        standalone cmake --install. See gh-191102. \
+    """,
+    '--',
+    '@{{PATHSFILE}}'
+]
+
+[[linter]]
+code = 'CMAKE_PLATLIB_DESTINATION'
+include_patterns = [
+    'cmake/PackageData.cmake',
+    'cmake/FileMirroring.cmake',
+]
+command = [
+    'python3',
+    'tools/linter/adapters/grep_linter.py',
+    '--pattern=DESTINATION[[:space:]]+"',
+    '--line-allowlist-pattern=\$\{(SKBUILD_PLATLIB_DIR|_torch_pkg|_cutedsl_dest)\}',
+    '--linter-name=CMAKE_PLATLIB_DESTINATION',
+    '--error-name=package data addressed through the install prefix',
+    """--error-description=\
+        These files install Python package data, so every destination must \
+        name the wheel tree rather than rely on the install prefix: use \
+        ${SKBUILD_PLATLIB_DIR}/... here, or ${_torch_pkg}/... inside \
+        PackageData.cmake (${_cutedsl_dest} is derived from the former). A \
+        prefix-relative destination only lands in the right place while the \
+        prefix happens to be the torch package directory, which is true under \
+        scikit-build-core and false for a standalone cmake --install. See \
+        gh-191102. \
+    """,
+    '--',
+    '@{{PATHSFILE}}'
+]
+
+[[linter]]
+code = 'TEST_LINTER'
+include_patterns = [
+    'test/**/*.py',
+    'tools/linter/adapters/test_linter_allowlist.json',
+]
+command = [
+    'python3',
+    'tools/linter/adapters/test_linter.py',
+    '--',
+    '@{{PATHSFILE}}',
 ]

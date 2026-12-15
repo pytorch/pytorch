@@ -6,20 +6,27 @@ import dataclasses
 import functools
 import itertools
 import logging
+import math
 import operator
 import textwrap
+import threading
 import traceback
 from collections.abc import Callable, Generator, Iterable, Iterator, Sequence
 from contextlib import AbstractContextManager, nullcontext
 from enum import Enum
 from functools import partial
+from numbers import Number
 from typing import (
     Any,
+    assert_never,
     cast,
     ClassVar,
     Literal,
-    Optional,
+    NamedTuple,
+    Never,
     overload,
+    Protocol,
+    Self,
     SupportsFloat,
     SupportsInt,
     TYPE_CHECKING,
@@ -27,26 +34,32 @@ from typing import (
     TypeVar,
     Union,
 )
-from typing_extensions import assert_never, Never, override, ParamSpec, Self, TypeIs
+from typing_extensions import override, ParamSpec, TypedDict, TypeIs
 from unittest.mock import patch
 
 import sympy
 from sympy import Expr, Integer, Symbol
 
 import torch._export.serde.schema as export_schema
+import torch._library.custom_ops as custom_ops
 import torch._library.utils as library_utils
 import torch._logging
 import torch.fx
+import torch.fx.experimental._config as symbolic_shapes_config
 import torch.utils._pytree as pytree
+from torch._dispatch.python import enable_python_dispatcher
 from torch._dynamo.utils import identity
 from torch._export.serde.serialize import GraphModuleSerializer
 from torch._higher_order_ops.auto_functionalize import can_auto_functionalize
 from torch._inductor import metrics
 from torch._inductor.utils import get_free_symbols
-from torch._library.opaque_object import is_opaque_type
+from torch._library.fake_class_registry import FakeScriptObject, maybe_to_fake_obj
+from torch._library.opaque_object import get_opaque_obj_repr, is_custom_class_obj
+from torch._native.ops.reductions import inner_tree_plan
 from torch._prims_common import (
     compute_required_storage_length,
     is_boolean_dtype,
+    is_contiguous_for_memory_format_or_false,
     is_float_dtype,
     make_channels_last_strides_for,
     StrideType,
@@ -56,6 +69,8 @@ from torch.fx.experimental.symbolic_shapes import (
     compute_unbacked_bindings,
     free_symbols,
     free_unbacked_symbols,
+    GuardOnDataDependentSymNode,
+    has_free_unbacked_symbols,
     IterateExprs,
     rebind_unbacked,
     resolve_unbacked_bindings,
@@ -65,13 +80,22 @@ from torch.fx.experimental.symbolic_shapes import (
 from torch.fx.node import Node
 from torch.utils._ordered_set import OrderedSet
 from torch.utils._python_dispatch import _disable_current_modes
-from torch.utils._sympy.functions import CleanDiv, FloorDiv, Mod, ModularIndexing
+from torch.utils._sympy.functions import (
+    CleanDiv,
+    FloorDiv,
+    Max,
+    Min,
+    Mod,
+    ModularIndexing,
+)
 from torch.utils._sympy.symbol import SymT
+from torch.utils._sympy.value_ranges import bound_sympy, ValueRanges
 
 from . import config, dependencies
 from .codegen.common import (
     BackendFeature,
     CodegenSymbol,
+    get_aten_c_shim_ops,
     get_scheduling_for_device,
     index_prevent_reordering,
     Kernel,
@@ -81,12 +105,15 @@ from .dependencies import (
     extract_free_symbols,
     extract_input_node_reduction_ranges,
     extract_read_writes,
+    SymbolUsageCollectorOpsHandler,
     var_builder,
 )
+from .fx_utils import get_node_storage
 from .loop_body import LoopBody
 from .ops_handler import OpCounterCSE, OpCountResult, ReductionType, StoreMode
 from .runtime.benchmarking import benchmarker
 from .runtime.hints import DeviceProperties, ReductionHint
+from .sizevars import is_range_bound
 from .utils import (
     argsort,
     argsort_sym,
@@ -102,26 +129,32 @@ from .utils import (
     get_kernel_metadata,
     GPU_ALIGN_BYTES,
     ir_dataclass,
+    is_affine_indexing,
     is_dynamic,
     is_gpu,
+    ModularIndexingUse,
     sympy_dot,
     sympy_index_symbol,
     sympy_index_symbol_with_prefix,
     sympy_product,
     sympy_subs,
     tensor_is_aligned,
+    VarRanges,
 )
 from .virtualized import ops, OpsValue, V
 
 
 if TYPE_CHECKING:
-    from torch._library.fake_class_registry import FakeScriptObject
     from torch.fx.experimental.symbolic_shapes import SympyBoolean
     from torch.fx.node import Argument
+    from torch.types import IntLikeType
 
+    from .codegen.cpp_template import CppTemplate
     from .codegen.cutlass.template import CUTLASSTemplate
     from .codegen.wrapper import PythonWrapperCodegen
     from .graph import GraphLowering
+    from .kernel.gemm_epilogue import GemmEpiloguePlan, GemmReductionPlan
+    from .scheduler import BaseSchedulerNode
     from .utils import IndentedBuffer
 
 else:
@@ -143,10 +176,17 @@ _T = TypeVar("_T")
 _U = TypeVar("_U")
 _V = TypeVar("_V")
 
-_IntLike: TypeAlias = Union[int, Expr]
-_NumLike: TypeAlias = Union[int, float, Expr]
+_IntLike: TypeAlias = int | Expr
+_NumLike: TypeAlias = int | float | Expr
 
-_OpOverloads: TypeAlias = Union[torch._ops.OpOverload, torch._ops.HigherOrderOperator]
+_OpOverloads: TypeAlias = torch._ops.OpOverload | torch._ops.HigherOrderOperator
+
+
+class ArgProperty(TypedDict, total=False):
+    name: str
+    type: torch.JitType
+    default_value: object
+
 
 log = logging.getLogger(__name__)
 indent = functools.partial(textwrap.indent, prefix="  ")
@@ -201,12 +241,12 @@ _NodeOrNodes: TypeAlias = Union[
     "Symbol",
     "IRNode",
     Sequence[
-        Optional[Union[int, dict[str, "TensorBox"], "TensorBox", "Symbol", "IRNode"]]
+        Union[int, dict[str, "TensorBox"], "TensorBox", "Symbol", "IRNode"] | None
     ],
 ]
 
 
-def _is_static(x: object) -> TypeIs[Union[int, Integer]]:
+def _is_static(x: object) -> TypeIs[int | Integer]:
     return isinstance(x, (int, Integer))
 
 
@@ -217,7 +257,7 @@ class GraphPartitionSignature:
 
     # mapping from partition input name to IRNode or Expr. Need the name str since
     # we cannot get name from Expr.
-    input_nodes: dict[str, Union[IRNode, sympy.Expr, TorchBindObject]]
+    input_nodes: dict[str, IRNode | Expr | TorchBindObject]
     output_nodes: list[IRNode]
 
     # mapping from partition input name to a boolean for whether deallocating it
@@ -229,8 +269,8 @@ class GraphPartitionSignature:
     constant_names: list[str]
 
 
-def validate_ir(node_or_nodes: Optional[_NodeOrNodes]) -> None:
-    def _check_tensorbox(nodes: Optional[_NodeOrNodes]) -> None:
+def validate_ir(node_or_nodes: _NodeOrNodes | None) -> None:
+    def _check_tensorbox(nodes: _NodeOrNodes | None) -> None:
         # Could expand this to check deeper properties
         # (e.g. TensorBox points to View or StorageBox)
         if nodes is None:
@@ -242,7 +282,7 @@ def validate_ir(node_or_nodes: Optional[_NodeOrNodes]) -> None:
             for node in nodes.values():
                 _check_tensorbox(node)
         else:
-            assert isinstance(
+            if not isinstance(
                 nodes,
                 (
                     ExpandView,
@@ -254,17 +294,20 @@ def validate_ir(node_or_nodes: Optional[_NodeOrNodes]) -> None:
                     int,
                     EffectfulKernel,
                     ShapeAsConstantBuffer,
+                    OpaqueMultiOutput,
                 ),
-            ), (
-                f"Found {type(nodes)}, which is not a supported top level IR node. See [Note: Inductor IR]"
-            )
+            ):
+                raise AssertionError(
+                    f"Found {type(nodes)}, which is not a supported top level IR node. See [Note: Inductor IR]"
+                )
 
     # Be picky about the accepted data structure (don't use pytree here)
     _check_tensorbox(node_or_nodes)
 
 
 def ops_wrapper(name: str) -> Callable[..., OpsValue]:
-    assert isinstance(name, str), type(name)
+    if not isinstance(name, str):
+        raise AssertionError(type(name))
 
     def fn(*args: object, **kwargs: object) -> OpsValue:
         return getattr(ops, name)(*args, **kwargs)
@@ -276,7 +319,8 @@ def inverse_reorder(order: Sequence[int]) -> Callable[[Sequence[_T]], Sequence[_
     inv_order = dict(zip(order, range(len(order))))
 
     def reindex(index: Sequence[_T]) -> Sequence[_T]:
-        assert len(index) == len(inv_order)
+        if len(index) != len(inv_order):
+            raise AssertionError("Expected len(index) == len(inv_order)")
         return [index[inv_order[i]] for i in range(len(index))]
 
     return reindex
@@ -284,7 +328,8 @@ def inverse_reorder(order: Sequence[int]) -> Callable[[Sequence[_T]], Sequence[_
 
 def same_reorder(order: Sequence[int]) -> Callable[[Sequence[_T]], Sequence[_T]]:
     def reindex(index: Sequence[_T]) -> Sequence[_T]:
-        assert len(index) == len(order)
+        if len(index) != len(order):
+            raise AssertionError("Expected len(index) == len(order)")
         return [index[order[i]] for i in range(len(index))]
 
     return reindex
@@ -304,13 +349,42 @@ NHWC_STRIDE_ORDER = [3, 0, 2, 1]
 NHWDC_STRIDE_ORDER = [4, 0, 3, 2, 1]
 
 
+def _get_shape_env_for_symbolic_stride_order(
+    seq: Sequence[int | torch.SymInt | Expr],
+) -> ShapeEnv | None:
+    for s in seq:
+        # ConstantIntNode and other non-ShapeEnv SymNodes have no shape_env.
+        if isinstance(s, torch.SymInt):
+            shape_env = getattr(s.node, "shape_env", None)
+            if shape_env is not None:
+                return shape_env
+
+    try:
+        graph = V.graph
+    except (AttributeError, RuntimeError):
+        return None
+
+    sizevars = getattr(graph, "sizevars", None)
+    shape_env = getattr(sizevars, "shape_env", None)
+    if shape_env is None:
+        shape_env = getattr(graph, "_shape_env", None)
+    return shape_env
+
+
 def get_fill_order(
-    seq: Sequence[Union[int, torch.SymInt, Expr]], shape_env: Optional[ShapeEnv] = None
+    seq: Sequence[int | torch.SymInt | Expr], shape_env: ShapeEnv | None = None
 ) -> Sequence[int]:
     """
     Convert strides to fill order (argsort)
     """
-    if shape_env is None or all(isinstance(s, (int, sympy.Integer)) for s in seq):
+    if shape_env is None:
+        if all(isinstance(s, (int, sympy.Integer)) for s in seq):
+            return argsort(seq)
+        shape_env = _get_shape_env_for_symbolic_stride_order(seq)
+    elif all(isinstance(s, (int, sympy.Integer)) for s in seq):
+        return argsort(seq)
+
+    if shape_env is None:
         sorted_idx: Sequence[int] = argsort(seq)
     else:
         # argsort_sym handles unbacked symints (with the help of the shape_env)
@@ -318,7 +392,7 @@ def get_fill_order(
     return sorted_idx
 
 
-def stride_order2fill_order(order: Sequence[Union[int, Integer]]) -> Sequence[int]:
+def stride_order2fill_order(order: Sequence[int | Integer]) -> Sequence[int]:
     """
     Convert stride order to fill order
     For channel last format,
@@ -331,7 +405,7 @@ def stride_order2fill_order(order: Sequence[Union[int, Integer]]) -> Sequence[in
 
 
 def get_stride_order(
-    seq: Sequence[Union[int, torch.SymInt, Expr]], shape_env: Optional[ShapeEnv] = None
+    seq: Sequence[int | torch.SymInt | Expr], shape_env: ShapeEnv | None = None
 ) -> Sequence[int]:
     """
     Convert strides to stride order
@@ -344,22 +418,29 @@ def get_stride_order(
 
 
 @overload
-def ir_node_to_tensor(x: None, guard_shape: bool = True) -> None: ...
+def ir_node_to_tensor(x: None, replace_symbols_with_hints: bool = False) -> None: ...
 
 
 @overload
-def ir_node_to_tensor(x: IRNode, guard_shape: bool = True) -> torch.Tensor: ...
+def ir_node_to_tensor(
+    x: IRNode, replace_symbols_with_hints: bool = False
+) -> torch.Tensor: ...
 
 
 def ir_node_to_tensor(
-    x: Optional[IRNode], guard_shape: bool = True
-) -> Optional[torch.Tensor]:
+    x: IRNode | None, replace_symbols_with_hints: bool = False
+) -> torch.Tensor | None:
+    # When replace_symbols_with_hints=False (default), sizes/strides remain as
+    # symbolic expressions, so downstream operations on the resulting tensor (e.g.,
+    # shape comparisons inside a kernel's meta function) may install guards. When
+    # True, symbolic expressions are replaced with concrete integer hints via
+    # size_hint, preventing any downstream guards.
     if x is None:
         return None
 
-    shape_fn: Callable[[Union[int, Expr]], Union[int, Expr]]
-    if not guard_shape:
-        shape_fn = V.graph.sizevars.size_hint
+    shape_fn: Callable[[int | Expr], int | Expr]
+    if replace_symbols_with_hints:
+        shape_fn = V.graph.sizevars.optimization_hint
     else:
         shape_fn = identity
     size = [shape_fn(s) for s in x.get_size()]
@@ -381,8 +462,8 @@ def ir_node_to_tensor(
 
 
 def may_convert_to_optional(
-    value: Optional[Sequence[_T]],
-) -> Optional[Sequence[Optional[_T]]]:
+    value: Sequence[_T] | None,
+) -> Sequence[_T | None] | None:
     if isinstance(value, list) and not value:
         # [None] makes sure the cpp wrapper codegen will generate something like
         # {std::nullopt} instead of {}
@@ -391,8 +472,8 @@ def may_convert_to_optional(
 
 
 def get_device_type(
-    x: Union[IRNode, OutputSpec, torch.device, None, str],
-) -> Optional[str]:
+    x: IRNode | OutputSpec | torch.device | None | str,
+) -> str | None:
     if isinstance(x, str) or x is None:
         return x
     elif isinstance(x, torch.device):
@@ -403,12 +484,12 @@ def get_device_type(
     assert_never(f"get_device_type({x}: {type(x).__name__})")
 
 
-def is_triton(x: Union[IRNode, torch.device, None, str]) -> bool:
+def is_triton(x: IRNode | torch.device | None | str) -> bool:
     device = get_device_type(x)
     # Special case cpu and cuda as using the method below
     # to determine if the scheduler is a triton scheduler subclass
     # requires instantiating a scheduler for them
-    if device in ["cpu", "cuda"]:
+    if device in ["cpu", "cuda", "xpu"]:
         if getattr(config, f"{device}_backend") == "triton":
             return True
         return False
@@ -419,18 +500,22 @@ def is_triton(x: Union[IRNode, torch.device, None, str]) -> bool:
         return False
     from .codegen.triton import TritonScheduling
 
-    assert isinstance(device_scheduling, type), type(device_scheduling)
+    if not isinstance(device_scheduling, type):
+        raise AssertionError(type(device_scheduling))
     return issubclass(device_scheduling, TritonScheduling)
 
 
-def is_cpu(x: Union[IRNode, torch.device, None, str]) -> bool:
+def is_cpu(x: IRNode | torch.device | None | str) -> bool:
     return get_device_type(x) == "cpu"
 
 
-def is_aligned_realized_tensor(x: Union[Buffer, TensorBox], alignment: int) -> bool:
+def is_aligned_realized_tensor(x: Buffer | TensorBox, alignment: int) -> bool:
     if (
         not isinstance(x, IRNode)
         or x.maybe_get_stride() is None
+        # FlexibleLayout strides are provisional: the layout can still be frozen in a
+        # different order (e.g. by decide_layout() in ExternKernel.process_kernel).
+        or isinstance(x.maybe_get_layout(), FlexibleLayout)
         or free_unbacked_symbols(x.get_stride())
         or free_unbacked_symbols(x.get_size())
     ):
@@ -454,24 +539,28 @@ def significant_strides_equal(
     shape: Sequence[_IntLike],
 ) -> bool:
     """
-    Returns true if the strides are equal, ignoring dimensions of size 1 .
+    Returns true if the strides are equal, ignoring dimensions of size 0 or 1.
+    If any dimension is size 0, all strides are insignificant since the tensor
+    is empty.
     """
-    assert len(shape) == len(strides1) and len(strides1) == len(strides2)
+    if not (len(shape) == len(strides1) and len(strides1) == len(strides2)):
+        raise AssertionError(
+            "Expected len(shape) == len(strides1) and len(strides1) == len(strides2)"
+        )
+    if any(V.graph.sizevars.statically_known_equals(dim, 0) for dim in shape):
+        return True
     for dim, s1, s2 in zip(shape, strides1, strides2):
         if V.graph.sizevars.statically_known_leq(dim, 1):
             continue
 
-        if not V.graph.sizevars.statically_known_equals(
-            s1, s2
-        ) and V.graph.sizevars.symbolic_hint(s1) != V.graph.sizevars.symbolic_hint(s2):
+        if not V.graph.sizevars.guard_or_false(sympy.Eq(s1, s2)):
             return False
-
     return True
 
 
 def try_match_insignificant_strides(
     tensor: IRNode,
-    strides: Sequence[Union[int, torch.SymInt]],
+    strides: Sequence[int | torch.SymInt],
 ) -> IRNode:
     """
     Tries to match the strides of the tensor to those in the meta_strides. Strides of insignificant
@@ -493,8 +582,9 @@ def try_match_insignificant_strides(
 
     storage, old_layout = as_storage_and_layout(tensor)
     new_stride = [*old_layout.stride]
+    is_empty = tensor.is_zero_elements()
     for i, s in enumerate(tensor.get_size()):
-        if V.graph.sizevars.statically_known_leq(s, 1):
+        if is_empty or V.graph.sizevars.statically_known_leq(s, 1):
             new_stride[i] = strides[i]
 
     new_layout = FixedLayout(
@@ -537,6 +627,32 @@ def try_get_name(x):
     return x.get_name() if isinstance(x, Buffer) else None
 
 
+# Compute-node tracking for FQN annotation of fused kernels.
+# When active, every Loops.inner_fn that executes records its lowering_fx_node
+# into the sink. Tracing a fused buffer's inner_fn therefore collects ALL the
+# original FX nodes inlined into it, one per original layer that was fused.
+# Realized inputs are read via ops.load (not inner_fn descent), so they are
+# natural boundaries with no transitive cascade. Thread-local so concurrent
+# compiles don't share a sink; the sink is None when collection is off.
+_compute_sink_tls = threading.local()
+
+
+def _get_compute_sink() -> OrderedSet[Any] | None:
+    return getattr(_compute_sink_tls, "sink", None)
+
+
+@contextlib.contextmanager
+def collect_compute_nodes(
+    sink: OrderedSet[Any],
+) -> Generator[None, None, None]:
+    prev = _get_compute_sink()
+    _compute_sink_tls.sink = sink
+    try:
+        yield
+    finally:
+        _compute_sink_tls.sink = prev
+
+
 class IRNode:
     """Base class for all intermediate representation (IR) nodes in TorchInductor.
 
@@ -546,14 +662,23 @@ class IRNode:
     """
 
     _current_origins: ClassVar[OrderedSet[Any]] = OrderedSet()
+    _current_stream_idx: ClassVar[int | None] = None
+    _current_mempool: ClassVar[tuple[int, int] | None] = None
 
     # NB: These are kinda weird,
     origins: OrderedSet[Any] = dataclasses.field(init=False)
     # traces back to where the IRNode is created in Inductor
-    traceback: Optional[list[str]] = dataclasses.field(init=False)
-    origin_node: Optional[torch.fx.Node] = dataclasses.field(init=False)
+    traceback: list[str] | None = dataclasses.field(init=False)
+    origin_node: torch.fx.Node | None = dataclasses.field(init=False)
     # Annotations dict for storing metadata (e.g., KernelTemplateChoice)
-    annotations: dict[str, Any] = dataclasses.field(init=False)
+    annotations: dict[str, object] = dataclasses.field(init=False)
+    # User-annotated stream index from FX node metadata (set during lowering)
+    stream_idx: int | None = dataclasses.field(init=False)
+    # User-annotated CUDA MemPool from FX node metadata (set during lowering)
+    mempool: tuple[int, int] | None = dataclasses.field(init=False)
+    # The FX node that is being lowered when this IRNode is created.
+    # Set from V.current_node; None outside of lowering.
+    lowering_fx_node: torch.fx.Node | None = dataclasses.field(init=False)
 
     @staticmethod
     @contextlib.contextmanager
@@ -564,6 +689,30 @@ class IRNode:
             yield
         finally:
             IRNode._current_origins = old
+
+    @staticmethod
+    @contextlib.contextmanager
+    def current_stream_idx(
+        stream_idx: int | None,
+    ) -> Generator[None, None, None]:
+        old = IRNode._current_stream_idx
+        IRNode._current_stream_idx = stream_idx
+        try:
+            yield
+        finally:
+            IRNode._current_stream_idx = old
+
+    @staticmethod
+    @contextlib.contextmanager
+    def current_mempool(
+        mempool: tuple[int, int] | None,
+    ) -> Generator[None, None, None]:
+        old = IRNode._current_mempool
+        IRNode._current_mempool = mempool
+        try:
+            yield
+        finally:
+            IRNode._current_mempool = old
 
     @staticmethod
     def is_realized_node(node: IRNode) -> bool:
@@ -578,7 +727,10 @@ class IRNode:
             ),
         )
 
-    def _post_init_setattr(self, attr: str, value: Any) -> None:
+    def wrap_for_lowering(self) -> IRNode:
+        return TensorBox.create(self)
+
+    def _post_init_setattr(self, attr: str, value: object) -> None:
         # Intended for use in __post_init__ for enforcing an invariant on a dataclass
         # If you must, can also be used for setting provenance info
         # We would like to try and minimize these usages though
@@ -593,18 +745,32 @@ class IRNode:
         self._post_init_setattr("origin_node", None)
         # Annotations dict for storing metadata (e.g., KernelTemplateChoice)
         self._post_init_setattr("annotations", {})
+        self._post_init_setattr("stream_idx", self._current_stream_idx)
+        self._post_init_setattr("mempool", self._current_mempool)
+        current = V.get_current_node()
+        self._post_init_setattr(
+            "lowering_fx_node",
+            current if isinstance(current, torch.fx.Node) else None,
+        )
 
     def get_read_names(self) -> OrderedSet[str]:
         return OrderedSet(dep.name for dep in self.get_reads())
 
-    def get_traceback(self) -> Optional[list[str]]:
+    def get_traceback(self) -> list[str] | None:
         return self.traceback
 
-    def get_origin_node(self) -> Optional[torch.fx.Node]:
+    def get_origin_node(self) -> torch.fx.Node | None:
         return self.origin_node
 
-    def get_defining_op(self) -> Optional[Operation]:
+    def get_lowering_fx_node(self) -> torch.fx.Node | None:
+        return self.lowering_fx_node
+
+    def get_defining_op(self) -> Operation | None:
         return None
+
+    def get_subgraphs(self) -> list[Subgraph]:
+        """Return subgraphs contained in this node"""
+        return []
 
     def get_stack_traces(self) -> OrderedSet[str]:
         # Return stack traces to user model code
@@ -669,7 +835,7 @@ class IRNode:
     def get_dtype(self) -> torch.dtype:
         return self.dtype
 
-    def maybe_get_dtype(self) -> Optional[torch.dtype]:
+    def maybe_get_dtype(self) -> torch.dtype | None:
         try:
             return self.get_dtype()
         except NotImplementedError:
@@ -678,7 +844,7 @@ class IRNode:
     def get_layout(self) -> Layout:
         raise NotImplementedError(f"get_layout() is not implemented by {type(self)}!")
 
-    def maybe_get_layout(self) -> Optional[Layout]:
+    def maybe_get_layout(self) -> Layout | None:
         try:
             return self.get_layout()
         except NotImplementedError:
@@ -687,7 +853,7 @@ class IRNode:
     def get_output_spec(self) -> OutputSpec:
         return self.get_layout()
 
-    def maybe_get_output_spec(self) -> Optional[OutputSpec]:
+    def maybe_get_output_spec(self) -> OutputSpec | None:
         try:
             return self.get_output_spec()
         except NotImplementedError:
@@ -697,17 +863,17 @@ class IRNode:
         """True for single tensor output (excludes MultiOutput)"""
         return isinstance(self.maybe_get_output_spec(), Layout)
 
-    def get_size(self) -> Sequence[Expr]:
+    def get_size(self) -> Sequence[_IntLike]:
         raise NotImplementedError(f"get_size() is not implemented by {type(self)}!")
 
-    def maybe_get_size(self) -> Optional[Sequence[_IntLike]]:
+    def maybe_get_size(self) -> Sequence[_IntLike] | None:
         try:
             return self.get_size()
         except NotImplementedError:
             return None
 
     @property
-    def shape(self) -> Union[_IntLike, sympy.Rel, Sequence[_IntLike]]:
+    def shape(self) -> _IntLike | sympy.Rel | Sequence[_IntLike]:
         return self.get_size()
 
     def get_numel(self) -> Expr:
@@ -716,7 +882,7 @@ class IRNode:
     def is_zero_elements(self) -> bool:
         return V.graph.sizevars.statically_known_true(sympy.Eq(self.get_numel(), 0))
 
-    def realize(self) -> Optional[str]:
+    def realize(self) -> str | None:
         """
         If the IRNode refers to data which has not been materialized (e.g.,
         it is a Pointwise/Reduction that could potentially have more
@@ -734,15 +900,16 @@ class IRNode:
         """
         raise NotImplementedError(f"realize NYI on {type(self)}")
 
-    def codegen_reference(self, writer: Optional[IndentedBuffer] = None) -> str:
+    def codegen_reference(self, writer: IndentedBuffer | None = None) -> str:
         raise NotImplementedError(f"codegen_reference NYI on {type(self)}")
 
-    def get_device(self) -> Optional[torch.device]:
+    def get_device(self) -> torch.device | None:
         return None
 
     def get_device_or_error(self) -> torch.device:
         device = self.get_device()
-        assert device is not None
+        if device is None:
+            raise AssertionError("Expected device is not None")
         return device
 
     def has_exceeded_max_reads(self) -> bool:
@@ -757,7 +924,7 @@ class IRNode:
     def get_stride(self) -> Sequence[_IntLike]:
         raise NotImplementedError(type(self).__name__)
 
-    def maybe_get_stride(self) -> Optional[Sequence[_IntLike]]:
+    def maybe_get_stride(self) -> Sequence[_IntLike] | None:
         try:
             return self.get_stride()
         except NotImplementedError:
@@ -766,7 +933,7 @@ class IRNode:
     def get_name(self) -> str:
         raise NotImplementedError(type(self).__name__)
 
-    def maybe_get_name(self) -> Optional[str]:
+    def maybe_get_name(self) -> str | None:
         try:
             return self.get_name()
         except NotImplementedError:
@@ -778,11 +945,18 @@ class IRNode:
         except NotImplementedError:
             return False
 
-    def has_large_inner_fn(self, threshold: Optional[int] = None) -> bool:
+    def has_large_inner_fn(self, threshold: int | None = None) -> bool:
         return False
 
-    def mark_reuse(self, users: int) -> None:
-        pass
+    def mark_reuse(self, users: int, *, graph_reuse: bool = True) -> None:
+        """
+        Hint that this node's value will be reused.
+
+        `users` estimates the reuse count. When `graph_reuse` is true, this
+        represents graph fanout and can trigger fanout-based realization
+        heuristics. When false, the reuse comes from loop-level indexing, such
+        as a broadcast expand, and should not be treated as graph fanout.
+        """
 
     def realize_hint(self) -> None:
         pass
@@ -826,7 +1000,7 @@ class IRNode:
     ) -> OrderedSet[sympy.Symbol]:
         raise NotImplementedError(type(self).__name__)
 
-    def get_reduction_type(self) -> Optional[str]:
+    def get_reduction_type(self) -> str | None:
         raise NotImplementedError(type(self).__name__)
 
     def get_reduction_size(self) -> Sequence[Expr]:
@@ -859,22 +1033,47 @@ class IRNode:
 @ir_dataclass(frozen=False)
 class Operation:
     def __post_init__(self) -> None:
-        self.operation_name: Optional[str] = None
+        self.operation_name: str | None = None
+        self._config_patches: dict[str, Any] = {}
 
-    def get_device(self) -> Optional[torch.device]:
+    def get_device(self) -> torch.device | None:
         raise NotImplementedError
 
-    def get_origin_node(self) -> Optional[torch.fx.Node]:
-        assert hasattr(self, "origin_node")
+    def get_origin_node(self) -> torch.fx.Node | None:
+        if not hasattr(self, "origin_node"):
+            raise AssertionError('Expected hasattr(self, "origin_node")')
         return self.origin_node
 
     def get_origins(self) -> OrderedSet[Any]:
-        assert hasattr(self, "origins")
+        if not hasattr(self, "origins"):
+            raise AssertionError('Expected hasattr(self, "origins")')
         return self.origins
 
+    def get_stream_idx(self) -> int | None:
+        if not hasattr(self, "stream_idx"):
+            raise AssertionError('Expected hasattr(self, "stream_idx")')
+        return self.stream_idx
+
+    def get_mempool(self) -> tuple[int, int] | None:
+        if not hasattr(self, "mempool"):
+            raise AssertionError('Expected hasattr(self, "mempool")')
+        return self.mempool
+
     def get_operation_name(self) -> str:
-        assert self.operation_name is not None
+        if self.operation_name is None:
+            raise AssertionError("Expected self.operation_name is not None")
         return self.operation_name
+
+    def get_buffer_name(self) -> str | None:
+        return None
+
+    def get_config_patches(self) -> dict[str, Any]:
+        """Get config patches for this operation (e.g., coordinate_descent_tuning)."""
+        return self._config_patches
+
+    def set_config_patches(self, patches: dict[str, Any]) -> None:
+        """Set config patches for this operation."""
+        self._config_patches = patches
 
     def is_extern(self) -> bool:
         return False
@@ -934,10 +1133,34 @@ class Operation:
 
 @ir_dataclass
 class Loops(IRNode):
+    """Base class for pointwise and reduction loop-body IR nodes."""
+
     device: torch.device
     dtype: torch.dtype
     inner_fn: Callable[..., Any]
     ranges: Sequence[_IntLike]
+
+    def __post_init__(self) -> None:
+        super().__post_init__()
+        # Wrap inner_fn so executing it under an active collect_compute_nodes
+        # sink records this node's lowering_fx_node. When a fused kernel's
+        # outer inner_fn is traced, it calls each inlined Loops's inner_fn,
+        # which records that Loops's original layer FX node. This gives the
+        # complete set of original layers fused into the kernel.
+        # Only installed when cudagraph_kernel_annotations is on.
+        if not config.triton.cudagraph_kernel_annotations:
+            return
+        orig_inner_fn = self.inner_fn
+
+        def _tracking_inner_fn(*args: Any, **kwargs: Any) -> Any:
+            sink = _get_compute_sink()
+            if sink is not None:
+                node = self.lowering_fx_node
+                if node is not None:
+                    sink.add(node)
+            return orig_inner_fn(*args, **kwargs)
+
+        self._post_init_setattr("inner_fn", _tracking_inner_fn)
 
     @cache_on_self_and_args("Loops")
     def get_free_symbol_uses(
@@ -964,16 +1187,16 @@ class Loops(IRNode):
 
     __repr__ = __str__
 
-    def get_device(self) -> Optional[torch.device]:
+    def get_device(self) -> torch.device | None:
         return self.device
 
-    def get_origin_node(self) -> Optional[torch.fx.Node]:
+    def get_origin_node(self) -> torch.fx.Node | None:
         return self.origin_node
 
-    def get_size(self) -> Sequence[Expr]:
+    def get_size(self) -> Sequence[_IntLike]:
         return self.ranges
 
-    def get_pointwise_size(self) -> Sequence[Expr]:
+    def get_pointwise_size(self) -> Sequence[_IntLike]:
         return self.ranges
 
     @classmethod
@@ -1005,6 +1228,24 @@ class Loops(IRNode):
             self.inner_fn(*self.inner_fn_args())
             return opcounter.getvalue()
 
+    def collect_compute_fx_nodes(self) -> OrderedSet[torch.fx.Node]:
+        """Return all FX nodes whose compute is inlined into this loop body.
+
+        Traces inner_fn under MockHandler with an active sink. Each inlined
+        Loops's _tracking_inner_fn fires and records its lowering_fx_node,
+        giving the complete set of original-layer FX nodes fused into this
+        kernel. Reads of realized buffers go through ops.load (not inner_fn
+        descent) so are natural boundaries; no transitive cascade.
+        """
+        sink: OrderedSet[torch.fx.Node] = OrderedSet()
+        with (
+            collect_compute_nodes(sink),
+            V.set_ops_handler(V.MockHandler()),
+            patch.object(FlexibleLayout, "allow_indexing", True),
+        ):
+            self.inner_fn(*self.inner_fn_args())
+        return sink
+
     def inner_fn_args(self) -> Sequence[Sequence[_IntLike]]:
         return (self._index(self.ranges),)
 
@@ -1014,15 +1255,40 @@ class Loops(IRNode):
             self.inner_fn, *self.inner_fn_args()
         )
 
-    def has_large_inner_fn(self, threshold: Optional[int] = None) -> bool:
+    def get_realize_opcount_threshold(self, threshold: int | None = None) -> int:
         if threshold is None:
             threshold = 0
-        threshold = max(threshold, config.realize_opcount_threshold)
-        return self.inner_fn_opcount().num_ops > threshold
+        realize_opcount_threshold = config.realize_opcount_threshold
+        if realize_opcount_threshold is None:
+            if is_cpu(self):
+                realize_opcount_threshold = config.realize_cpu_opcount_threshold
+            else:
+                realize_opcount_threshold = config._realize_opcount_threshold_default
+        else:
+            if not isinstance(realize_opcount_threshold, int):
+                raise AssertionError(
+                    f"expected int realize_opcount_threshold, got {type(realize_opcount_threshold)}"
+                )
+        return max(threshold, realize_opcount_threshold)
+
+    def has_large_inner_fn(self, threshold: int | None = None) -> bool:
+        return self.inner_fn_opcount().num_ops > self.get_realize_opcount_threshold(
+            threshold
+        )
 
     def inner_fn_free_symbols(self, unbacked_only: bool = False) -> OrderedSet[Symbol]:
         index = self._index(self.ranges)
         return extract_free_symbols(self.inner_fn, index, unbacked_only=unbacked_only)
+
+    # returns a list of op names which references the symbol
+    def collect_inner_fn_symbol_usage(self, symbol: Symbol) -> OrderedSet[str]:
+        index = self._index(self.ranges)
+        handler = SymbolUsageCollectorOpsHandler(symbol)
+        with (
+            V.set_ops_handler(handler),
+        ):
+            self.inner_fn(index)
+        return handler.usages
 
     def get_reads(self) -> OrderedSet[Dep]:
         with patch.object(FlexibleLayout, "allow_indexing", True):
@@ -1049,7 +1315,7 @@ class Loops(IRNode):
             f"get_reduction_size() is not implemented by {type(self)}!"
         )
 
-    def get_reduction_type(self) -> Optional[str]:
+    def get_reduction_type(self) -> str | None:
         raise NotImplementedError(
             f"get_reduction_type() is not implemented by {type(self)}!"
         )
@@ -1060,7 +1326,7 @@ class Loops(IRNode):
         )
 
 
-def nop_loader_fn(idx: Union[Expr, Sequence[Expr]], *, dtype: torch.dtype) -> OpsValue:
+def nop_loader_fn(idx: Expr | Sequence[Expr], *, dtype: torch.dtype) -> OpsValue:
     if dtype.is_floating_point:
         return ops.constant(float("nan"), dtype)
     else:
@@ -1081,15 +1347,15 @@ class Pointwise(Loops):
 
     __repr__ = __str__
 
-    def get_reduction_size(self) -> Sequence[sympy.Expr]:
+    def get_reduction_size(self) -> Sequence[_IntLike]:
         return []
 
-    def get_reduction_type(self) -> Optional[str]:
+    def get_reduction_type(self) -> str | None:
         return None
 
     def store_output(
         self,
-        output_name: Optional[str],
+        output_name: str | None,
         indexer: Callable[[Sequence[Expr]], Never],
         vars: Sequence[Expr],
     ) -> None:
@@ -1128,7 +1394,7 @@ class Scatter(Pointwise):
 
     def store_output(
         self,
-        output_name: Optional[str],
+        output_name: str | None,
         indexer: Callable[[Sequence[Expr]], Never],
         vars: Sequence[Expr],
     ) -> Any:
@@ -1146,6 +1412,7 @@ class Scatter(Pointwise):
 REDUCTION_COMBINE_FN: dict[str, Callable[..., OpsValue]] = {
     "any": ops_wrapper("logical_or"),
     "max": ops_wrapper("maximum"),
+    "fmax": ops_wrapper("fmaximum"),
     "min": ops_wrapper("minimum"),
     "prod": ops_wrapper("mul"),
     "sum": ops_wrapper("add"),
@@ -1158,9 +1425,30 @@ def get_reduction_combine_fn(
     reduction_type: str, dtype: torch.dtype, arg_break_ties_left: bool = True
 ) -> Callable[..., object]:
     if reduction_type in REDUCTION_COMBINE_FN:
-        return REDUCTION_COMBINE_FN[reduction_type]
+        combine_fn = REDUCTION_COMBINE_FN[reduction_type]
 
-    elif reduction_type in ("argmax", "argmin"):
+        if (
+            config.strict_signed_zero
+            and reduction_type in ("max", "min")
+            and is_float_dtype(dtype)
+        ):
+
+            def strict_signed_zero_combine_fn(a: object, b: object) -> OpsValue:
+                value = combine_fn(a, b)
+                return ops.where(ops.eq(a, b), b, value)
+
+            return strict_signed_zero_combine_fn
+
+        return combine_fn
+
+    elif reduction_type in (
+        "argmax",
+        "argmin",
+        "argmax_value",
+        "argmin_value",
+        "argmax_with_value",
+        "argmin_with_value",
+    ):
 
         def argmax_combine_fn(
             a: tuple[object, object], b: tuple[object, object]
@@ -1168,7 +1456,7 @@ def get_reduction_combine_fn(
             a_value, a_index = a
             b_value, b_index = b
 
-            if reduction_type == "argmin":
+            if reduction_type in ("argmin", "argmin_value", "argmin_with_value"):
                 mask = ops.lt(a_value, b_value)
             else:
                 mask = ops.gt(a_value, b_value)
@@ -1202,7 +1490,14 @@ def get_reduction_combine_fn(
             a_mean, a_m2, a_weight = a
             b_mean, b_m2, b_weight = b
 
-            delta = b_mean - a_mean
+            # Guard against inf - inf = NaN when both means are infinite and
+            # equal. This occurs during FP16/BF16 LayerNorm when inputs
+            # overflow to inf.
+            delta = ops.where(
+                ops.logical_and(ops.isinf(a_mean), ops.eq(a_mean, b_mean)),
+                ops.constant(0.0, torch.float32),
+                b_mean - a_mean,
+            )
             new_weight = a_weight + b_weight
             w2_over_w = b_weight / new_weight
             return (
@@ -1217,13 +1512,96 @@ def get_reduction_combine_fn(
         raise NotImplementedError(f"unknown reduction_type={reduction_type}")
 
 
+class AlignedSplit(NamedTuple):
+    """
+    A split of a multi-dim reduction at a dim boundary
+    (Reduction._split_reduction_ranges): the first stage reduces over
+    inner_ranges for each index of [*ranges, *outer_ranges].
+    """
+
+    # a prefix of the reduction dims plus the chunk count of the boundary dim
+    outer_ranges: list[Integer]
+    # the chunk size of the boundary dim plus the remaining dims
+    inner_ranges: list[Integer]
+    boundary_size: Integer
+    # the reduction dims were permuted so the dense dim is reduced innermost
+    perm: list[int] | None
+
+    @property
+    def split(self) -> Integer:
+        return sympy_product(self.outer_ranges)
+
+    @property
+    def need_mask(self) -> bool:
+        # the last chunk is partial unless the chunks cover the dim exactly
+        return self.outer_ranges[-1] * self.inner_ranges[0] != self.boundary_size
+
+    def map_index(
+        self,
+        num_ranges: int,
+        index: Sequence[Expr],
+        reduction_index: Sequence[Expr],
+    ) -> tuple[list[Expr], list[Expr], OpsValue | None]:
+        """
+        Map an index of the first stage to the original reduction's index,
+        plus the mask of the boundary dim's tail (None when no chunk
+        overshoots it).
+        """
+        outer = index[num_ranges:]
+        boundary = self.inner_ranges[0] * outer[-1] + reduction_index[0]
+        reduction = [*outer[:-1], boundary, *reduction_index[1:]]
+        if self.perm is not None:
+            permuted = reduction
+            reduction = [sympy.S.Zero] * len(permuted)
+            for j, i in enumerate(self.perm):
+                reduction[i] = permuted[j]
+        mask = None
+        if self.need_mask:
+            index_dtype = dtype_from_size(self.boundary_size)
+            mask = ops.lt(
+                ops.index_expr(boundary, index_dtype),
+                ops.index_expr(self.boundary_size, index_dtype),
+            )
+        return list(index[:num_ranges]), reduction, mask
+
+    def wrap_loader(
+        self,
+        loader: Callable[..., OpsValue],
+        num_ranges: int,
+        default: _NumLike | Sequence[_NumLike],
+    ) -> Callable[..., OpsValue]:
+        def wrapper_fn(
+            index: Sequence[Expr], reduction_index: Sequence[Expr]
+        ) -> OpsValue:
+            new_index, new_reduction_index, mask = self.map_index(
+                num_ranges, index, reduction_index
+            )
+            if mask is None:
+                return loader(new_index, new_reduction_index)
+            return ops.masked(
+                mask, lambda: loader(new_index, new_reduction_index), default
+            )
+
+        return wrapper_fn
+
+
+def grid_split_chunk(extent: _IntLike, split: _IntLike) -> Expr:
+    """Compute ceil(extent / split) without overflowing for positive extents."""
+    return FloorDiv(extent - 1, split) + 1
+
+
 @ir_dataclass
 class Reduction(Loops):
+    r"""IR node representing a reduction over one or more iteration dimensions."""
+
     reduction_ranges: Sequence[_IntLike]
     reduction_type: ReductionType
     # self.dtype represents the dst dtype
     src_dtype: torch.dtype
     reduction_hint: ReductionHint
+    # Exact eager tile; rblock 1 is the split final stage.
+    strict_reduction_multirow: bool = False
+    strict_reduction_rblock: int | None = None
 
     def __str__(self) -> str:
         return self._to_str(("ranges", "reduction_ranges", "reduction_type"))
@@ -1236,15 +1614,15 @@ class Reduction(Loops):
             *(get_free_symbols(e, unbacked_only) for e in self.reduction_ranges)
         )
 
-    def get_reduction_size(self) -> Sequence[Expr]:
+    def get_reduction_size(self) -> Sequence[_IntLike]:
         return self.reduction_ranges
 
-    def get_reduction_type(self) -> Optional[str]:
+    def get_reduction_type(self) -> str | None:
         return self.reduction_type
 
     def store_reduction(
         self,
-        output_name: Optional[str],
+        output_name: str | None,
         indexer: Callable[[Sequence[Expr]], Never],
         vars: Sequence[Expr],
         reduction_vars: Sequence[Symbol],
@@ -1285,6 +1663,8 @@ class Reduction(Loops):
             reduction_type=self.reduction_type,
             src_dtype=self.src_dtype,
             reduction_hint=ReductionHint.DEFAULT,
+            strict_reduction_multirow=self.strict_reduction_multirow,
+            strict_reduction_rblock=self.strict_reduction_rblock,
         )
 
     @staticmethod
@@ -1295,26 +1675,47 @@ class Reduction(Loops):
         inner_fn: Callable[_P, OpsValue],
         ranges: Sequence[_IntLike],
         reduction_ranges: Sequence[_IntLike],
-        reduction_type: Union[ReductionType, Literal["scan"]],
+        reduction_type: ReductionType | Literal["scan"],
         reduction_numel: Expr,
-        input_node: Optional[IRNode] = None,
+        input_node: IRNode | None = None,
     ) -> tuple[ReductionHint, _IntLike]:
-        reduction_numel_hint = V.graph.sizevars.symbolic_hint(reduction_numel)
-        numel_hint = V.graph.sizevars.symbolic_hint(sympy_product(ranges))
+        """
+        Choose the reduction hint and split count from shape and input stride information.
+        """
+        # Use optimization_hint when all unbacked symbols have explicit hints,
+        # otherwise fall back conservatively.
+        exprs = [reduction_numel, sympy_product(ranges)]
+        if not V.graph.sizevars.all_unbacked_explicitly_hinted(exprs):
+            return ReductionHint.DEFAULT, 1
+        reduction_numel_hint = V.graph.sizevars.optimization_hint(reduction_numel)
+        numel = sympy_product(ranges)
+        numel_hint = V.graph.sizevars.optimization_hint(numel)
 
-        should_split = reduction_type == "scan" or (
-            not V.graph.has_feature(device, BackendFeature.REDUCE_TO_SINGLE_ELEMENT)
-            and reduction_type
-            not in (
-                "argmax",
-                "argmin",
+        # The Triton backend adds REDUCE_TO_SINGLE_ELEMENT unconditionally if the
+        # cooperative_reductions feature flag is enabled, but we should still use a
+        # split scan if we don't actually do a cooperative reduction.
+        should_reduce_to_single_element = V.graph.has_feature(
+            device, BackendFeature.REDUCE_TO_SINGLE_ELEMENT
+        ) and (
+            not is_triton(device)
+            or V.choices.should_use_cooperative_reduction(
+                device, numel, reduction_numel
             )
-            and config.split_reductions
+        )
+        arg_reduction_types = (
+            "argmax",
+            "argmin",
+            "argmax_value",
+            "argmin_value",
+            "argmax_with_value",
+            "argmin_with_value",
         )
 
-        if not (_is_static(reduction_numel_hint) and _is_static(numel_hint)):
-            # We don't support unbacked symints
-            return ReductionHint.DEFAULT, 1
+        should_split = reduction_type == "scan" or (
+            not should_reduce_to_single_element
+            and reduction_type not in arg_reduction_types
+            and config.split_reductions
+        )
 
         if reduction_type == "dot":
             # Don't split when doing native matmul
@@ -1346,17 +1747,26 @@ class Reduction(Loops):
             if split == 1:
                 # No need to split.
                 return ReductionHint.INNER, split
-            if input_node is not None and isinstance(input_node, TensorBox):
+            # The reuse loader requires statically proven unit output ranges,
+            # not merely an optimization hint of 1.
+            if (
+                input_node is not None
+                and isinstance(input_node, TensorBox)
+                and all(V.graph.sizevars.statically_known_equals(r, 1) for r in ranges)
+            ):
                 with patch.object(FlexibleLayout, "allow_indexing", True):
                     (
                         new_ranges,
                         new_reduction_ranges,
                     ) = extract_input_node_reduction_ranges(input_node)
                 if new_ranges is not None and new_reduction_ranges is not None:
-                    extracted_numel_hint = V.graph.sizevars.symbolic_hint(
-                        sympy_product(new_ranges + new_reduction_ranges)
-                    )
-                    if reduction_numel_hint == extracted_numel_hint:
+                    extracted_numel = sympy_product(new_ranges + new_reduction_ranges)
+                    # Reuse changes iteration-space indexing; equal optimization
+                    # hints cannot prove equal extents. A hint-only choice would
+                    # need a guard, so require static equality to keep reuse guardless.
+                    if V.graph.sizevars.statically_known_equals(
+                        reduction_numel, extracted_numel
+                    ):
                         log.debug(
                             "Use previous IRNode's range and reduction_ranges instead of split. "
                             "current ranges: %s, current reduction ranges: %s, current split: %d, "
@@ -1390,7 +1800,8 @@ class Reduction(Loops):
 
         def get_read_indices(r: Reduction) -> tuple[Sequence[Expr], bool]:
             device = r.get_device()
-            assert device is not None
+            if device is None:
+                raise AssertionError("Expected device is not None")
             cb = ComputedBuffer(
                 name=None,
                 layout=FlexibleLayout(
@@ -1404,24 +1815,45 @@ class Reduction(Loops):
             # try finding the full size producer
             # TODO this will fail for something like ((1, N) * (N, 1)).sum()
             # this would also possibly be wrong for producers with the different contiguity but we hope those cases are rare
-            assert read_writes.range_vars is not None
+            if read_writes.range_vars is None:
+                raise AssertionError("Expected read_writes.range_vars is not None")
             range_vars = [
-                r
-                for r in read_writes.range_vars
-                if isinstance(r, Expr) and not isinstance(r, sympy.Number)
+                var
+                for var in read_writes.range_vars
+                if isinstance(var, Expr) and not isinstance(var, sympy.Number)
+            ]
+            (_, reduction_vars), _ = dependencies.index_vars_squeeze(
+                r.get_size(), r.get_reduction_size()
+            )
+            reduction_vars = [
+                var
+                for var in reduction_vars
+                if isinstance(var, Expr) and not isinstance(var, sympy.Number)
             ]
             indices = []
+            broadcasted_reduction_indices = []
             changed = False
             for md in sorted(read_writes.reads, key=lambda x: x.name):
-                if all(r in md.index.free_symbols for r in range_vars):
+                free_symbols = md.index.free_symbols
+                is_full_size_read = all(var in free_symbols for var in range_vars)
+                # Prefer full-size reads, but fall back to reads that still
+                # vary across the reduction.  Missing reduction vars are
+                # zero-stride broadcasts, not proof of an inner reduction.
+                is_broadcasted_reduction_read = not is_full_size_read and any(
+                    var in free_symbols for var in reduction_vars
+                )
+                if is_full_size_read:
                     indices.append(md.index)
+                elif is_broadcasted_reduction_read:
+                    broadcasted_reduction_indices.append(md.index)
+                if is_full_size_read or is_broadcasted_reduction_read:
                     if md.name in V.graph.name_to_buffer:
                         buf = V.graph.name_to_buffer[md.name]
                         original_stride = getattr(buf.layout, "stride", None)
                         buf.decide_layout()
                         if getattr(buf.layout, "stride", None) != original_stride:
                             changed = True
-            return indices, changed
+            return indices or broadcasted_reduction_indices, changed
 
         indices, changed = get_read_indices(r)
         if changed:
@@ -1441,6 +1873,16 @@ class Reduction(Loops):
             strides = V.graph.sizevars.stride_hints(
                 j, reduction_vars, list(ranges1.keys())
             )
+            # A read that doesn't move over the first reduction steps (e.g. a
+            # per-group mask broadcast within each group) abstains instead of
+            # voting OUTER. Step 1 alone is not enough: x.t() repeat-interleaved
+            # by 2 doesn't move at step 1 but jumps a full row at step 2.
+            zero = dict.fromkeys(ranges1, sympy.S.Zero)
+            if all(s == 0 for s in strides) and all(
+                sympy_subs(j, {**zero, v: 2}) == sympy_subs(j, zero)
+                for v in reduction_vars
+            ):
+                continue
             # A 0 stride does not make a reduction contiguous.
             # This can happen when the reduction ranges contains a 1.
             outer = all(s == 0 or s > 1 for s in strides)
@@ -1481,7 +1923,14 @@ class Reduction(Loops):
             )
 
         value_fn: Callable[[Sequence[_IntLike], Sequence[_IntLike]], Any]
-        if reduction_type in ("argmin", "argmax"):
+        if reduction_type in (
+            "argmin",
+            "argmax",
+            "argmin_value",
+            "argmax_value",
+            "argmin_with_value",
+            "argmax_with_value",
+        ):
             flatten_index = _fixed_indexer(
                 reduction_ranges,
                 FlexibleLayout.contiguous_strides(reduction_ranges),
@@ -1491,11 +1940,18 @@ class Reduction(Loops):
                 index: Sequence[_IntLike], rindex: Sequence[_IntLike]
             ) -> tuple[OpsValue, OpsValue]:
                 rindex = [sympy.expand(i) for i in rindex]
+                value = inner_fn(index, rindex)
+                if isinstance(value, tuple):
+                    return value
                 return (
-                    inner_fn(index, rindex),
+                    value,
                     ops.index_expr(flatten_index(rindex), torch.int64),
                 )
 
+            if reduction_type in ("argmin_with_value", "argmax_with_value"):
+                return fn
+            if reduction_type in ("argmin_value", "argmax_value"):
+                return lambda index: fn(index)[0]
             return lambda index: fn(index)[1]
         else:
             value_fn = inner_fn
@@ -1509,11 +1965,14 @@ class Reduction(Loops):
         dst_dtype: torch.dtype,
         src_dtype: torch.dtype,
         inner_fn: Callable[..., Any],
-        ranges: Sequence[Expr],
-        reduction_ranges: Sequence[Expr],
+        ranges: Sequence[_IntLike],
+        reduction_ranges: Sequence[_IntLike],
         reduction_type: ReductionType,
         reduction_hint: ReductionHint = ReductionHint.DEFAULT,
-        input_node: Optional[IRNode] = None,
+        input_node: IRNode | None = None,
+        *,
+        strict_reduction: bool = False,
+        allow_split: bool = True,
     ) -> TensorBox:
         """
         Create a reduction node. May split the reduction to multiple layers to expose
@@ -1525,14 +1984,16 @@ class Reduction(Loops):
             # N.B. This is a hack to generate the literal of the given type
             # Ideally, we should be fixing `def constant` in triton.py
             # but it breaks due to hardcoded dtypes in other places
-            def py_cnst(val: object) -> Union[bool, float, int]:
+            def py_cnst(val: object) -> bool | float | int:
                 if dst_dtype == torch.bool:
                     return bool(val)
                 elif dst_dtype.is_floating_point:
-                    assert isinstance(val, SupportsFloat), type(val)
+                    if not isinstance(val, SupportsFloat):
+                        raise AssertionError(type(val))
                     return float(val)
                 else:
-                    assert isinstance(val, SupportsInt), type(val)
+                    if not isinstance(val, SupportsInt):
+                        raise AssertionError(type(val))
                     return int(val)
 
             rtypes_to_inits = {
@@ -1543,9 +2004,10 @@ class Reduction(Loops):
                 # "all" is desugared to `!any(!val)`
             }
 
-            assert reduction_type in rtypes_to_inits, (
-                f"{reduction_type} not supported for zero-dimension tensors!"
-            )
+            if reduction_type not in rtypes_to_inits:
+                raise AssertionError(
+                    f"{reduction_type} not supported for zero-dimension tensors!"
+                )
 
             def const_fn(index: int) -> OpsValue:
                 return ops.constant(rtypes_to_inits[reduction_type], dst_dtype)
@@ -1557,7 +2019,83 @@ class Reduction(Loops):
                 ranges=list(ranges),
             )
 
-        if reduction_numel == 1:
+        strict_split = None
+        strict_reduction_multirow = False
+        strict_reduction_rblock = None
+        if strict_reduction and reduction_hint in (
+            ReductionHint.DEFAULT,
+            ReductionHint.INNER,
+        ):
+            num_outputs = sympy_product(ranges)
+            if V.graph.sizevars.all_unbacked_explicitly_hinted(
+                [reduction_numel, num_outputs]
+            ):
+                guarded_reduction_numel = V.graph.sizevars.guard_int(reduction_numel)
+                vector_size = inner_tree_plan.vec_size(src_dtype.itemsize)
+                num_batches_ub = ceildiv(guarded_reduction_numel, 32 * vector_size)
+                int32_max = 2**31 - 1
+                indexing_safe = (
+                    guarded_reduction_numel <= int32_max
+                    and V.graph.sizevars.evaluate_expr(
+                        sympy.And(
+                            sympy.Gt(num_outputs, 0),
+                            sympy.Le(num_outputs, int32_max),
+                            sympy.Le(num_outputs * num_batches_ub, int32_max),
+                        ),
+                        fallback_value=False,
+                    )
+                )
+                if indexing_safe:
+                    strict_split = 1
+                    strict_reduction_multirow = (
+                        guarded_reduction_numel
+                        <= vector_size * inner_tree_plan._K_MULTIROW_MAX_LOADS
+                    )
+                    if strict_reduction_multirow:
+                        num_loads = ceildiv(guarded_reduction_numel, vector_size)
+                        num_loads = 1 << (num_loads - 1).bit_length()
+                        strict_reduction_rblock = num_loads * vector_size
+                    else:
+                        params = inner_tree_plan.compute_inner_tree_params(
+                            guarded_reduction_numel,
+                            1,
+                            vector_size,
+                        )
+                        strict_reduction_rblock = params.batch_total_elements
+                        if (
+                            params.num_batches > inner_tree_plan._K_TWO_KERNEL_THRESHOLD
+                            and guarded_reduction_numel % strict_reduction_rblock == 0
+                        ):
+                            strict_split = params.num_batches
+        strict_reduction = strict_split is not None
+
+        if strict_reduction_multirow:
+            if strict_reduction_rblock is None:
+                raise AssertionError(
+                    "strict multirow reduction requires a reduction block"
+                )
+            actual_reduction_numel = reduction_numel
+            original_inner_fn = inner_fn
+            default = cls.default_value(reduction_type, dst_dtype)
+
+            def padded_inner_fn(
+                index: Sequence[Symbol], reduction_index: Sequence[Symbol]
+            ) -> OpsValue:
+                (rindex,) = reduction_index
+
+                index_dtype = dtype_from_size(actual_reduction_numel)
+                mask = ops.lt(
+                    ops.index_expr(rindex, index_dtype),
+                    ops.index_expr(actual_reduction_numel, index_dtype),
+                )
+                body = functools.partial(original_inner_fn, index, reduction_index)
+                return ops.masked(mask, body, default)
+
+            inner_fn = cast(Callable[..., Any], padded_inner_fn)
+            reduction_ranges = [sympy.Integer(strict_reduction_rblock)]
+            reduction_numel = sympy.Integer(strict_reduction_rblock)
+
+        if reduction_numel == 1 and not strict_reduction:
             # this reduction is actually a pointwise op
             if reduction_type in ("argmin", "argmax"):
 
@@ -1576,10 +2114,10 @@ class Reduction(Loops):
 
         if (
             isinstance(reduction_numel, Integer)
-            and V.graph.sizevars.size_hint_or_throw(reduction_numel)
-            < config.unroll_reductions_threshold
+            and int(reduction_numel) < config.unroll_reductions_threshold
             and (sympy_product(ranges) != 1 or is_gpu(device.type))
             and reduction_type != "dot"
+            and not strict_reduction
         ):
             # When native matmul, don't unroll the dot reduction.
 
@@ -1595,17 +2133,20 @@ class Reduction(Loops):
             )
 
         # triton doesn't support reduce to single element well, so break it up
-        hint, split = cls.num_splits(
-            device,
-            dst_dtype,
-            src_dtype,
-            inner_fn,
-            ranges,
-            reduction_ranges,
-            reduction_type,
-            reduction_numel,
-            input_node,
-        )
+        if strict_split is None:
+            hint, split = cls.num_splits(
+                device,
+                dst_dtype,
+                src_dtype,
+                inner_fn,
+                ranges,
+                reduction_ranges,
+                reduction_type,
+                reduction_numel,
+                input_node,
+            )
+        else:
+            hint, split = ReductionHint.INNER, strict_split
 
         def _maybe_increase_split(split: int) -> int:
             # don't apply min_num_split constraint for static shape case.
@@ -1616,7 +2157,10 @@ class Reduction(Loops):
             else:
                 return split
 
-        split = _maybe_increase_split(split)
+        if strict_split is None:
+            split = _maybe_increase_split(split)
+        if not allow_split:
+            split = 1
 
         # intermediate reduction in split can contain complex indexing,
         # and num_splits will fail to correctly set the hint
@@ -1624,13 +2168,16 @@ class Reduction(Loops):
         if reduction_hint == ReductionHint.DEFAULT:
             reduction_hint = hint
         if split == -1:
-            assert input_node is not None
+            if input_node is None:
+                raise AssertionError("Expected input_node is not None")
             with patch.object(FlexibleLayout, "allow_indexing", True):
                 new_ranges, new_reduction_ranges = extract_input_node_reduction_ranges(
                     input_node
                 )
-            assert new_ranges is not None
-            assert new_reduction_ranges is not None
+            if new_ranges is None:
+                raise AssertionError("Expected new_ranges is not None")
+            if new_reduction_ranges is None:
+                raise AssertionError("Expected new_reduction_ranges is not None")
             return cls.create_multilayer_existing_ranges(
                 device,
                 dst_dtype,
@@ -1656,6 +2203,7 @@ class Reduction(Loops):
                 split,
                 reduction_hint,
                 input_node,
+                strict_reduction=strict_reduction,
             )
 
             # Find the reduction that get split
@@ -1664,7 +2212,7 @@ class Reduction(Loops):
 
                 def _find_split_reduction(
                     cur_node: TensorBox,
-                ) -> Optional[ComputedBuffer]:
+                ) -> ComputedBuffer | None:
                     read_names = cur_node.get_read_names()
                     if len(read_names) != 1:
                         return None
@@ -1676,11 +2224,19 @@ class Reduction(Loops):
                     if not isinstance(buf, ComputedBuffer):
                         return None
 
-                    assert buf.data.get_reduction_type() is not None
+                    if buf.data.get_reduction_type() is None:
+                        raise AssertionError(
+                            "Expected buf.data.get_reduction_type() is not None"
+                        )
 
                     return buf
 
                 split_reduction = _find_split_reduction(out)
+                if (
+                    split_reduction is not None
+                    and split_reduction._grid_split_factor is not None
+                ):
+                    split_reduction = None
 
             if split_reduction:
                 # If a reduction is split to more than 2 layers,
@@ -1689,9 +2245,8 @@ class Reduction(Loops):
                 # The setting on layer2 may be incorrect but it's fine
                 # since they are never get used.
                 # TODO: should we skip setting these fields for layer2
-                assert isinstance(split_reduction.data, Reduction), (
-                    f"{type(split_reduction.data)}"
-                )
+                if not isinstance(split_reduction.data, Reduction):
+                    raise AssertionError(f"{type(split_reduction.data)}")
                 split_reduction._split_size = split_reduction.data.reduction_ranges[0]
                 split_reduction._original_inner_fn = inner_fn
                 split_reduction._original_ranges = ranges
@@ -1708,6 +2263,8 @@ class Reduction(Loops):
                 reduction_type=reduction_type,
                 src_dtype=src_dtype,
                 reduction_hint=reduction_hint,
+                strict_reduction_multirow=strict_reduction_multirow,
+                strict_reduction_rblock=strict_reduction_rblock,
             )
         )
         return out
@@ -1715,15 +2272,21 @@ class Reduction(Loops):
     @staticmethod
     def default_accumulator(
         reduction_type: str, dtype: torch.dtype
-    ) -> Union[_NumLike, Sequence[_NumLike]]:
-        if reduction_type in ("max", "argmax"):
+    ) -> _NumLike | Sequence[_NumLike]:
+        if reduction_type in (
+            "max",
+            "fmax",
+            "argmax",
+            "argmax_value",
+            "argmax_with_value",
+        ):
             if is_float_dtype(dtype):
                 return float("-inf")
             elif is_boolean_dtype(dtype):
                 return False
             else:
                 return torch.iinfo(dtype).min
-        if reduction_type in ("min", "argmin"):
+        if reduction_type in ("min", "argmin", "argmin_value", "argmin_with_value"):
             if is_float_dtype(dtype):
                 return float("inf")
             elif is_boolean_dtype(dtype):
@@ -1747,7 +2310,7 @@ class Reduction(Loops):
     @staticmethod
     def default_value(
         reduction_type: str, dtype: torch.dtype
-    ) -> Union[_NumLike, Sequence[_NumLike]]:
+    ) -> _NumLike | Sequence[_NumLike]:
         if reduction_type == "welford_reduce":
             return 0
         return Reduction.default_accumulator(reduction_type, dtype)
@@ -1771,8 +2334,8 @@ class Reduction(Loops):
 
     @classmethod
     def check_for_split_dense_dim_reindexing(
-        cls, reduction_numel: _IntLike, input_node: Optional[IRNode]
-    ) -> Optional[int]:
+        cls, reduction_numel: _IntLike, input_node: IRNode | None
+    ) -> int | None:
         """
         If we are reducing over the full tensor, and it is non-dense in the last dimension,
         reindex so we reduce over the dense dimension. initially just handle complete
@@ -1809,8 +2372,8 @@ class Reduction(Loops):
         reduction_numel: _IntLike,
         split: _IntLike,
         block_size: _IntLike,
-        default: Union[_NumLike, Sequence[_NumLike]],
-        input_node: Optional[IRNode] = None,
+        default: _NumLike | Sequence[_NumLike],
+        input_node: IRNode | None = None,
     ) -> Callable[..., object]:
         dense_index = cls.check_for_split_dense_dim_reindexing(
             reduction_numel, input_node
@@ -1819,7 +2382,7 @@ class Reduction(Loops):
             reduction_ranges, [reduction_numel], dense_index
         )
         need_mask = not V.graph.sizevars.statically_known_true(
-            sympy.Eq(reduction_numel % split, 0)
+            sympy.Eq(Mod(reduction_numel, split), 0)
         )
 
         def wrapper_fn(
@@ -1845,6 +2408,154 @@ class Reduction(Loops):
         return wrapper_fn
 
     @classmethod
+    def _dense_reduction_dim(
+        cls, reduction_sizes: list[int], input_node: IRNode | None
+    ) -> int | None:
+        """
+        The reduction dim to reduce innermost in a full reduction over
+        input_node: its dense dim, mapped from the input's dims to the
+        reduction dims (kept size-1 dims are not reduction dims). None when
+        there is none or it is the last reduction dim already.
+        """
+        dense = cls.check_for_split_dense_dim_reindexing(
+            sympy_product(reduction_sizes), input_node
+        )
+        if dense is None or input_node is None:
+            return None
+        input_size = input_node.get_size()
+        if not all(_is_static(s) for s in input_size):
+            return None
+        input_sizes = [int(s) for s in input_size]
+        if input_sizes == reduction_sizes:
+            pos = dense
+        else:
+            # the non-unit dims appear in the same order on both sides
+            input_dims = [i for i, s in enumerate(input_sizes) if s != 1]
+            reduction_dims = [i for i, s in enumerate(reduction_sizes) if s != 1]
+            if dense not in input_dims or [input_sizes[i] for i in input_dims] != [
+                reduction_sizes[i] for i in reduction_dims
+            ]:
+                return None
+            pos = reduction_dims[input_dims.index(dense)]
+        return None if pos == len(reduction_sizes) - 1 else pos
+
+    @classmethod
+    def _flat_reduction_reads(
+        cls,
+        inner_fns: Sequence[Callable[..., Any]],
+        ranges: Sequence[_IntLike],
+        reduction_ranges: Sequence[_IntLike],
+        input_node: IRNode | None,
+    ) -> tuple[bool, list[str]]:
+        """
+        Whether inner_fns load with affine indices through the flattened
+        reduction index (the reduced dims are row-major contiguous in every
+        operand, so the flat split leaves at most the modulus of its masked
+        tail in the kernel), and the buffers they read.
+        """
+        numel = sympy_product(reduction_ranges)
+        dense = cls.check_for_split_dense_dim_reindexing(numel, input_node)
+        reindex = View.dynamic_reshape_indexer(reduction_ranges, [numel], dense)
+
+        def flat(index: Sequence[Expr], reduction_index: Sequence[Expr]) -> None:
+            for fn in inner_fns:
+                fn(index, reindex(reduction_index))
+
+        with patch.object(FlexibleLayout, "allow_indexing", True):
+            rw = dependencies.extract_read_writes(flat, ranges, [numel])
+        var_ranges = rw.var_ranges or {}
+        simplify = V.graph.sizevars.simplify_with_ranges
+        reads = [dep for dep in rw.reads if isinstance(dep, dependencies.MemoryDep)]
+        affine = all(is_affine_indexing(simplify(d.index, var_ranges)) for d in reads)
+        return affine, list(dict.fromkeys(dep.name for dep in reads))
+
+    @classmethod
+    def _split_reduction_ranges(
+        cls,
+        device: torch.device,
+        inner_fns: Sequence[Callable[..., Any]],
+        ranges: Sequence[_IntLike],
+        reduction_ranges: Sequence[_IntLike],
+        split: _IntLike,
+        input_node: IRNode | None = None,
+    ) -> AlignedSplit | None:
+        """
+        Split reduction_ranges at a dim boundary, dividing the boundary dim
+        into chunks, so that both layers of the split reduction index the
+        input linearly instead of through a flattened reduction index. Picks
+        the outer numel closest to split, preferring an even division (an
+        uneven one needs a mask). Like the flat split, a full reduction over
+        an input whose dense dim is not the last one reduces the dense dim
+        innermost. Returns None when the flat split stays: the backend keeps
+        it, a range is symbolic, there is one reduction dim, whose flat split
+        is affine as it is, or the backend keeps it for reduced dims that are
+        row-major contiguous in every operand. Reductions over the same ranges
+        that read a common buffer take the decision of the first one lowered.
+        """
+        use_modular_indexing = functools.partial(
+            V.choices.use_modular_indexing,
+            device,
+            numel=sympy_product([*ranges, *reduction_ranges]),
+            reduction_numel=sympy_product(reduction_ranges),
+        )
+        if use_modular_indexing(kind="reduction"):
+            return None
+        if not all(_is_static(r) for r in [*reduction_ranges, split]):
+            return None
+        sizes = [int(r) for r in reduction_ranges]
+        if sum(s != 1 for s in sizes) <= 1:
+            return None
+        if use_modular_indexing(kind="reduction_linear"):
+            args = (inner_fns, ranges, reduction_ranges, input_node)
+            keeps_flat, reads = cls._flat_reduction_reads(*args)
+            # Reductions over the same ranges that read a common buffer split
+            # alike, so that their first stages still fuse with each other and
+            # join one mix-order kernel: the first one lowered decides.
+            shape = (device, tuple(ranges), tuple(reduction_ranges))
+            decided = V.graph.reductions_keeping_flat_split
+            earlier = [decided[shape, r] for r in reads if (shape, r) in decided]
+            keeps_flat = earlier[0] if earlier else keeps_flat
+            for name in reads:
+                decided[shape, name] = keeps_flat
+            if keeps_flat:
+                return None
+        perm = None
+        dense = cls._dense_reduction_dim(sizes, input_node)
+        if dense is not None:
+            perm = [i for i in range(len(sizes)) if i != dense] + [dense]
+            sizes = [sizes[i] for i in perm]
+        best: tuple[float, list[int], list[int]] | None = None
+        prefix = 1
+        for k, size in enumerate(sizes):
+            uneven = min(max(round(int(split) / prefix), 1), size)
+            for candidate in {*sympy.divisors(size), uneven}:
+                # chunks of this size cover the dim with no empty chunk; the
+                # last one is partial (masked) unless d * chunk == size
+                chunk = ceildiv(size, candidate)
+                d = ceildiv(size, chunk)
+                inner = [chunk, *sizes[k + 1 :]]
+                # Reduction.create unrolls tiny reductions into a pointwise,
+                # which would no longer be a split reduction.
+                if (
+                    prefix * d == 1
+                    or math.prod(inner) < config.unroll_reductions_threshold
+                ):
+                    continue
+                uneven_penalty = 0.5 if d * chunk != size else 0.0
+                score = abs(math.log(prefix * d / int(split))) + uneven_penalty
+                if best is None or score < best[0]:
+                    best = (score, [*sizes[:k], d], inner)
+            prefix *= size
+        if best is None:
+            return None
+        return AlignedSplit(
+            [Integer(s) for s in best[1]],
+            [Integer(s) for s in best[2]],
+            Integer(sizes[len(best[1]) - 1]),
+            perm,
+        )
+
+    @classmethod
     def _multilayer_wrap_loader_existing_ranges(
         cls,
         loader: Callable[[Sequence[Expr], Sequence[Expr]], OpsValue],
@@ -1852,10 +2563,13 @@ class Reduction(Loops):
         original_reduction_ranges: Sequence[Expr],
         new_ranges: Sequence[Integer],
         new_reduction_ranges: Sequence[Integer],
-    ) -> Callable[[Sequence[sympy.Expr], Sequence[sympy.Expr]], OpsValue]:
-        assert all(r == 1 for r in original_ranges), (
-            f"Only enabled for numel_hint == 1, found {original_ranges=}"
-        )
+    ) -> Callable[[Sequence[Expr], Sequence[Expr]], OpsValue]:
+        if not all(
+            V.graph.sizevars.statically_known_equals(r, 1) for r in original_ranges
+        ):
+            raise AssertionError(
+                f"Only enabled for statically unit output ranges, found {original_ranges=}"
+            )
         reindex = View.dynamic_reshape_indexer(
             original_reduction_ranges, tuple(new_ranges) + tuple(new_reduction_ranges)
         )
@@ -1887,10 +2601,15 @@ class Reduction(Loops):
         reduction_type: ReductionType,
         split: _IntLike,
         reduction_hint: ReductionHint,
+        strict_reduction: bool = False,
+        *,
+        split_first_stage: bool = True,
+        grid_split: _IntLike | None = None,
     ) -> TensorBox:
         """
         Break a large reduction up into multiple smaller reductions
-        recursively
+        recursively. With `grid_split`, stage 1 is built as is and tagged with
+        the split factor (see create_multilayer_split_as_grid).
         """
         # triton will automatically compute reductions in fp32 if reducing over fp16/bf16
         # within the kernel. keep the intermediate in fp32 so as to keep the whole reduction
@@ -1900,17 +2619,41 @@ class Reduction(Loops):
             if dst_dtype not in (torch.float16, torch.bfloat16)
             else torch.float
         )
-        intermediate = Reduction.create(
-            device,
-            intermediate_dtype,
-            src_dtype,
-            wrapper_fn,
-            new_ranges,
-            new_reduction_ranges,
-            reduction_type,
-            reduction_hint,
-        )
+        if grid_split is None:
+            intermediate = Reduction.create(
+                device,
+                intermediate_dtype,
+                src_dtype,
+                wrapper_fn,
+                new_ranges,
+                new_reduction_ranges,
+                reduction_type,
+                reduction_hint,
+                strict_reduction=strict_reduction,
+                allow_split=split_first_stage,
+            )
+        else:
+            intermediate = TensorBox.create(
+                Reduction(
+                    device=device,
+                    dtype=intermediate_dtype,
+                    inner_fn=wrapper_fn,
+                    ranges=new_ranges,
+                    reduction_ranges=new_reduction_ranges,
+                    reduction_type=reduction_type,
+                    src_dtype=src_dtype,
+                    reduction_hint=reduction_hint,
+                )
+            )
         intermediate.realize()
+        if grid_split is not None:
+            stage1_buf = V.graph.name_to_buffer.get(intermediate.get_name())
+            if not isinstance(stage1_buf, ComputedBuffer):
+                raise AssertionError(
+                    "split-as-grid stage-1 must realize to a ComputedBuffer, got "
+                    f"{type(stage1_buf).__name__}"
+                )
+            stage1_buf._grid_split_factor = grid_split
         intermediate_loader = intermediate.make_loader()
 
         def intermediate_fn(
@@ -1923,7 +2666,10 @@ class Reduction(Loops):
             split, numel_hint, reduction_hint
         )
 
-        assert original_ranges == new_ranges[: len(original_ranges)]
+        if original_ranges != new_ranges[: len(original_ranges)]:
+            raise AssertionError(
+                "Expected original_ranges == new_ranges[: len(original_ranges)]"
+            )
         return TensorBox.create(
             Reduction(
                 device=device,
@@ -1934,6 +2680,7 @@ class Reduction(Loops):
                 reduction_type=reduction_type,
                 src_dtype=src_dtype,
                 reduction_hint=reduction_hint,
+                strict_reduction_rblock=1 if strict_reduction else None,
             )
         )
 
@@ -1944,17 +2691,73 @@ class Reduction(Loops):
         dst_dtype: torch.dtype,
         src_dtype: torch.dtype,
         inner_fn: Callable[..., Any],
-        ranges: Sequence[Expr],
-        reduction_ranges: Sequence[Expr],
+        ranges: Sequence[_IntLike],
+        reduction_ranges: Sequence[_IntLike],
         reduction_type: ReductionType,
         split: _IntLike,
         reduction_hint: ReductionHint,
-        input_node: Optional[IRNode] = None,
+        input_node: IRNode | None = None,
+        *,
+        strict_reduction: bool = False,
     ) -> TensorBox:
         """
         Break a large reduction up into multiple smaller reductions
         recursively
         """
+        aligned = (
+            None
+            if strict_reduction
+            else cls._split_reduction_ranges(
+                device, [inner_fn], ranges, reduction_ranges, split, input_node
+            )
+        )
+        if aligned is not None:
+            return cls.create_multilayer_helper(
+                device,
+                dst_dtype,
+                src_dtype,
+                aligned.wrap_loader(
+                    inner_fn, len(ranges), cls.default_value(reduction_type, dst_dtype)
+                ),
+                ranges,
+                reduction_ranges,
+                [*ranges, *aligned.outer_ranges],
+                aligned.inner_ranges,
+                reduction_type,
+                aligned.split,
+                reduction_hint,
+                strict_reduction,
+                # The split count of an inner reduction makes each partial
+                # one kernel's worth, but the chunks of the boundary dim can
+                # leave the first stage above that size, and splitting it
+                # again would only add a kernel. An outer reduction over few
+                # outputs is split recursively by design.
+                split_first_stage=reduction_hint != ReductionHint.INNER,
+            )
+
+        # strict_reduction needs the classic lowering's fixed summation order.
+        if (
+            config.triton.split_reductions_as_grid
+            and is_triton(device)
+            and not strict_reduction
+            and sum(
+                not V.graph.sizevars.statically_known_equals(rng, 1)
+                for rng in reduction_ranges
+            )
+            == 1
+        ):
+            return cls.create_multilayer_split_as_grid(
+                device,
+                dst_dtype,
+                src_dtype,
+                inner_fn,
+                ranges,
+                reduction_ranges,
+                reduction_type,
+                split,
+                reduction_hint,
+            )
+
         # TODO(jansel): realize the reduction so we can do dynamic indexing
         reduction_numel = sympy_product(reduction_ranges)
         block_size = FloorDiv(reduction_numel + (split - 1), split)
@@ -1981,6 +2784,78 @@ class Reduction(Loops):
             reduction_type,
             split,
             reduction_hint,
+            strict_reduction,
+        )
+
+    @classmethod
+    def create_multilayer_split_as_grid(
+        cls,
+        device: torch.device,
+        dst_dtype: torch.dtype,
+        src_dtype: torch.dtype,
+        inner_fn: Callable[..., Any],
+        ranges: Sequence[_IntLike],
+        reduction_ranges: Sequence[_IntLike],
+        reduction_type: ReductionType,
+        split: _IntLike,
+        reduction_hint: ReductionHint,
+    ) -> TensorBox:
+        """
+        Split a reduction using an extra grid dimension for the split factor.
+
+        Stage-1 keeps the reduction axis at its true extent, with a mask selecting
+        one contiguous chunk for each split slot. Loads retain their real extent
+        for block pointers. Codegen can narrow the loop to the selected chunk;
+        stage-2 combines over the appended split axis.
+        """
+        reduction_numel = sympy_product(reduction_ranges)
+        chunk = grid_split_chunk(reduction_numel, split)
+        reduction_strides = [
+            sympy_product(reduction_ranges[i + 1 :])
+            for i in range(len(reduction_ranges))
+        ]
+        index_dtype = dtype_from_size(split * chunk)
+        default = cls.default_value(reduction_type, src_dtype)
+        if not isinstance(default, (int, float)):
+            raise AssertionError(
+                f"split-as-grid needs a scalar identity for {reduction_type}, "
+                f"got {default!r}"
+            )
+
+        def wrapper_fn(
+            index: Sequence[Symbol], reduction_index: Sequence[Symbol]
+        ) -> OpsValue:
+            *new_index, split_block = index
+            # One index_expr over both r and the split slot: an expression in the
+            # grid-only split dim alone has no tensor dim, which codegen's shape
+            # tracking treats as a scalar while the kernel holds it as a [1] block.
+            chunk_offset = ops.index_expr(
+                sympy_dot(reduction_index, reduction_strides) - split_block * chunk,
+                index_dtype,
+            )
+            mask = ops.logical_and(
+                ops.ge(chunk_offset, ops.constant(0, index_dtype)),
+                ops.lt(chunk_offset, ops.index_expr(chunk, index_dtype)),
+            )
+            return ops.where(
+                mask,
+                inner_fn(new_index, reduction_index),
+                ops.constant(default, src_dtype),
+            )
+
+        return cls.create_multilayer_helper(
+            device,
+            dst_dtype,
+            src_dtype,
+            wrapper_fn,
+            ranges,
+            reduction_ranges,
+            [*ranges, split],
+            [*reduction_ranges],
+            reduction_type,
+            split,
+            reduction_hint,
+            grid_split=split,
         )
 
     @classmethod
@@ -1990,8 +2865,8 @@ class Reduction(Loops):
         dst_dtype: torch.dtype,
         src_dtype: torch.dtype,
         inner_fn: Callable[..., Any],
-        original_ranges: Sequence[Expr],
-        original_reduction_ranges: Sequence[Expr],
+        original_ranges: Sequence[_IntLike],
+        original_reduction_ranges: Sequence[_IntLike],
         new_ranges: list[Integer],
         new_reduction_ranges: list[Integer],
         reduction_type: ReductionType,
@@ -2024,15 +2899,19 @@ class Reduction(Loops):
 
 
 def _fixed_indexer(
-    size: Sequence[int],
-    stride: Optional[Sequence[int]] = None,
+    size: Sequence[_IntLike],
+    stride: Sequence[_IntLike] | None = None,
     offset: Expr = Integer(0),
-) -> Callable[[Sequence[Expr]], Expr]:
+) -> Callable[[Sequence[_IntLike]], Expr]:
     """A closure containing math to read a given element"""
 
-    def indexer(index: Sequence[int]) -> int:
-        assert stride is not None and len(index) == len(stride)
-        assert len(index) == len(size)
+    def indexer(index: Sequence[_IntLike]) -> Expr:
+        if not (stride is not None and len(index) == len(stride)):
+            raise AssertionError(
+                "Expected stride is not None and len(index) == len(stride)"
+            )
+        if len(index) != len(size):
+            raise AssertionError("Expected len(index) == len(size)")
         result = offset
         for idx, st, sz in zip(index, stride, size):
             if sz != 1:
@@ -2052,7 +2931,7 @@ class MultiOutputReduction(Reduction):
         self,
         device: torch.device,
         dst_dtype: torch.dtype,
-        inner_fns: Union[INNER_FN_TY, Sequence[INNER_FN_TY]],
+        inner_fns: INNER_FN_TY | Sequence[INNER_FN_TY],
         ranges: Sequence[Integer],
         reduction_ranges: Sequence[Integer],
         reduction_type: ReductionType,
@@ -2087,7 +2966,7 @@ class MultiOutputReduction(Reduction):
 
     def store_reduction(
         self,
-        output_name: Optional[str],
+        output_name: str | None,
         indexer: Callable[[Sequence[Expr]], Never],
         vars: Sequence[Expr],
         reduction_vars: Sequence[Symbol],
@@ -2098,12 +2977,15 @@ class MultiOutputReduction(Reduction):
             self.reduction_type,
             self.inner_fn(vars, reduction_vars),
         )
-        assert isinstance(values, (tuple, list)), type(values)
+        if not isinstance(values, (tuple, list)):
+            raise AssertionError(type(values))
         value = values[self.output_index]
         return ops.store_reduction(output_name or "unnamed", indexer(vars), value)
 
 
-class OnlineSoftmaxReduction(MultiOutputReduction):
+class ArgReduction(MultiOutputReduction):
+    """Multi-output arg reduction that returns both the selected value and index."""
+
     @classmethod
     def create(  # type: ignore[override]
         cls,
@@ -2113,13 +2995,123 @@ class OnlineSoftmaxReduction(MultiOutputReduction):
         inner_fn: Callable[..., Any],
         ranges: Sequence[Expr],
         reduction_ranges: Sequence[Expr],
+        reduction_type: ReductionType,
+        reduction_hint: ReductionHint = ReductionHint.DEFAULT,
+        input_node: IRNode | None = None,
+    ) -> Sequence[TensorBox]:
+        if reduction_type not in ("argmax_with_value", "argmin_with_value"):
+            raise AssertionError(f"unexpected reduction_type {reduction_type!r}")
+        reduction_numel = V.graph.sizevars.simplify(sympy_product(reduction_ranges))
+        if reduction_numel == 0:
+            raise AssertionError(
+                f"{reduction_type} not supported for zero-dimension tensors!"
+            )
+
+        if reduction_numel == 1:
+
+            def value_fn(index: Sequence[Expr]) -> OpsValue:
+                reduction_index = [sympy.S.Zero for _ in reduction_ranges]
+                value = inner_fn(index, reduction_index)
+                if isinstance(value, tuple):
+                    return value[0]
+                return value
+
+            def index_fn(index: Sequence[Expr]) -> OpsValue:
+                return ops.constant(0, torch.int64)
+
+            return (
+                Pointwise.create(
+                    device=device,
+                    dtype=dst_dtype,
+                    inner_fn=value_fn,
+                    ranges=list(ranges),
+                ),
+                Pointwise.create(
+                    device=device,
+                    dtype=torch.int64,
+                    inner_fn=index_fn,
+                    ranges=list(ranges),
+                ),
+            )
+
+        if (
+            isinstance(reduction_numel, Integer)
+            and int(reduction_numel) < config.unroll_reductions_threshold
+            and (sympy_product(ranges) != 1 or is_gpu(device.type))
+        ):
+            unrolled_fn = Reduction._unroll_reduction_fn(
+                inner_fn, reduction_ranges, reduction_type, src_dtype
+            )
+
+            def project(index: Sequence[Expr], output_index: int) -> OpsValue:
+                result = unrolled_fn(index)
+                if not isinstance(result, tuple):
+                    raise AssertionError(f"expected tuple result, got {type(result)}")
+                return result[output_index]
+
+            return tuple(
+                Pointwise.create(
+                    device=device,
+                    dtype=dtype,
+                    inner_fn=partial(project, output_index=output_index),
+                    ranges=list(ranges),
+                )
+                for output_index, dtype in enumerate((dst_dtype, torch.int64))
+            )
+
+        hint, split = Reduction.num_splits(
+            device,
+            dst_dtype,
+            src_dtype,
+            inner_fn,
+            ranges,
+            reduction_ranges,
+            reduction_type,
+            reduction_numel,
+            input_node,
+        )
+        if split != 1:
+            raise AssertionError("arg reductions do not support split reductions")
+        if reduction_hint == ReductionHint.DEFAULT:
+            reduction_hint = hint
+
+        results = tuple(
+            TensorBox.create(
+                cls(
+                    device,
+                    dtype,
+                    inner_fn,
+                    ranges,
+                    reduction_ranges,
+                    reduction_type,
+                    src_dtype,
+                    reduction_hint,
+                    output_index,
+                )
+            )
+            for output_index, dtype in enumerate((dst_dtype, torch.int64))
+        )
+        for result in results:
+            result.realize()
+        return results
+
+
+class OnlineSoftmaxReduction(MultiOutputReduction):
+    """Multi-output reduction that computes softmax max/sum in one pass."""
+
+    @classmethod
+    def _create_no_split(
+        cls,
+        device: torch.device,
+        dst_dtype: torch.dtype,
+        src_dtype: torch.dtype,
+        inner_fn: Callable[..., Any],
+        ranges: Sequence[Expr],
+        reduction_ranges: Sequence[Expr],
         num_output: int,
         reduction_hint: ReductionHint = ReductionHint.DEFAULT,
-        input_node: Optional[IRNode] = None,
+        input_node: IRNode | None = None,
     ) -> Sequence[TensorBox]:
-        """
-        Create the reduction disregarding splitting.
-        """
         results = tuple(
             TensorBox.create(
                 MultiOutputReduction(
@@ -2140,8 +3132,186 @@ class OnlineSoftmaxReduction(MultiOutputReduction):
             t.realize()
         return results
 
+    @classmethod
+    def create(  # type: ignore[override]
+        cls,
+        device: torch.device,
+        dst_dtype: torch.dtype,
+        src_dtype: torch.dtype,
+        inner_fn: Callable[..., Any],
+        ranges: Sequence[Expr],
+        reduction_ranges: Sequence[Expr],
+        num_output: int,
+        reduction_hint: ReductionHint = ReductionHint.DEFAULT,
+        input_node: IRNode | None = None,
+    ) -> Sequence[TensorBox]:
+        reduction_numel = V.graph.sizevars.simplify(sympy_product(reduction_ranges))
+        hint, split = Reduction.num_splits(
+            device,
+            dst_dtype,
+            src_dtype,
+            inner_fn,
+            ranges,
+            reduction_ranges,
+            reduction_type="online_softmax_reduce",
+            reduction_numel=reduction_numel,
+            input_node=input_node,
+        )
+        if reduction_hint == ReductionHint.DEFAULT:
+            reduction_hint = hint
+        if split > 1:
+            return cls.create_multilayer(
+                device,
+                dst_dtype,
+                src_dtype,
+                inner_fn,
+                ranges,
+                reduction_ranges,
+                num_output,
+                split,
+                reduction_hint,
+                input_node,
+            )
+        return cls._create_no_split(
+            device,
+            dst_dtype,
+            src_dtype,
+            inner_fn,
+            ranges,
+            reduction_ranges,
+            num_output,
+            reduction_hint,
+            input_node,
+        )
+
+    @classmethod
+    def create_multilayer(
+        cls,
+        device: torch.device,
+        dst_dtype: torch.dtype,
+        src_dtype: torch.dtype,
+        inner_fn: Callable[..., Any],
+        ranges: Sequence[Expr],
+        reduction_ranges: Sequence[Expr],
+        num_output: int,
+        split: _IntLike,
+        reduction_hint: ReductionHint,
+        input_node: IRNode | None = None,
+    ) -> Sequence[TensorBox]:
+        reduction_numel = sympy_product(reduction_ranges)
+        aligned = cls._split_reduction_ranges(
+            device, [inner_fn], ranges, reduction_ranges, split, input_node
+        )
+        if aligned is not None:
+            aligned_split = aligned
+
+            def wrapper_fn(
+                index: Sequence[Symbol], reduction_index: Sequence[Symbol]
+            ) -> tuple[OpsValue, OpsValue]:
+                new_index, new_reduction_index, mask = aligned_split.map_index(
+                    len(ranges), index, reduction_index
+                )
+                one = ops.constant(1, src_dtype)
+                if mask is None:
+                    return inner_fn(new_index, new_reduction_index), one
+                return (
+                    ops.masked(
+                        mask,
+                        lambda: inner_fn(new_index, new_reduction_index),
+                        float("-inf"),
+                    ),
+                    ops.where(mask, one, ops.constant(0, src_dtype)),
+                )
+
+            new_ranges: list[Expr] = [*ranges, *aligned.outer_ranges]
+            new_reduction_ranges: list[Expr] = list(aligned.inner_ranges)
+            split = aligned.split
+        else:
+            block_size = FloorDiv(reduction_numel + (split - 1), split)
+            dense_index = cls.check_for_split_dense_dim_reindexing(
+                reduction_numel, input_node
+            )
+            reindex = View.dynamic_reshape_indexer(
+                reduction_ranges, [reduction_numel], dense_index
+            )
+            need_mask = not V.graph.sizevars.statically_known_true(
+                sympy.Eq(Mod(reduction_numel, split), 0)
+            )
+
+            def wrapper_fn(
+                index: Sequence[Symbol], reduction_index: Sequence[Symbol]
+            ) -> tuple[OpsValue, OpsValue]:
+                (reduction_index,) = reduction_index
+                *new_index, reduction_block = index
+                indices = block_size * reduction_block + reduction_index
+
+                def body() -> OpsValue:
+                    return inner_fn(new_index, reindex([indices]))
+
+                one = ops.constant(1, src_dtype)
+                if need_mask:
+                    index_dtype = dtype_from_size(reduction_numel)
+                    mask = ops.lt(
+                        ops.index_expr(indices, index_dtype),
+                        ops.index_expr(reduction_numel, index_dtype),
+                    )
+                    return (
+                        ops.masked(mask, body, float("-inf")),
+                        ops.where(mask, one, ops.constant(0, src_dtype)),
+                    )
+                else:
+                    return body(), one
+
+            new_ranges = [*ranges, split]
+            new_reduction_ranges = [block_size]
+
+        intermediate_dtype = (
+            dst_dtype
+            if dst_dtype not in (torch.float16, torch.bfloat16)
+            else torch.float
+        )
+        intermediates = cls._create_no_split(
+            device,
+            intermediate_dtype,
+            src_dtype,
+            wrapper_fn,
+            new_ranges,
+            new_reduction_ranges,
+            num_output,
+            reduction_hint,
+        )
+        for i in intermediates:
+            i.realize()
+
+        intermediate_loaders = tuple(i.make_loader() for i in intermediates)
+
+        def intermediate_fn(
+            index: Sequence[_IntLike], reduction_index: Sequence[_IntLike]
+        ) -> tuple[OpsValue, ...]:
+            return tuple(
+                loader([*index, *reduction_index]) for loader in intermediate_loaders
+            )
+
+        numel_hint = V.graph.sizevars.optimization_hint(sympy_product(ranges))
+        reduction_hint = cls._multilayer_second_step_hint(
+            split, numel_hint, reduction_hint
+        )
+
+        return cls._create_no_split(
+            device,
+            dst_dtype,
+            intermediate_dtype,
+            intermediate_fn,
+            ranges,
+            new_ranges[len(ranges) :],
+            num_output,
+            reduction_hint,
+        )
+
 
 class WelfordReduction(MultiOutputReduction):
+    """Reduction producing (mean, m2, weight) with Welford's algorithm."""
+
     @classmethod
     def create(  # type: ignore[override]
         cls,
@@ -2152,8 +3322,17 @@ class WelfordReduction(MultiOutputReduction):
         reduction_ranges: list[Integer],
         reduction_type: ReductionType,
         reduction_hint: ReductionHint = ReductionHint.DEFAULT,
+        *,
+        allow_split: bool = True,
     ) -> Sequence[TensorBox]:
-        assert reduction_type in ("welford_reduce", "welford_combine")
+        if reduction_type not in ("welford_reduce", "welford_combine"):
+            raise AssertionError(
+                'Expected reduction_type in ("welford_reduce", "welford_combine")'
+            )
+        if config.mtia.disable_welford_reduction:
+            raise AssertionError(
+                "welford reduction usage is explicitly disabled, please check you config"
+            )
 
         reduction_numel = V.graph.sizevars.simplify(sympy_product(reduction_ranges))
 
@@ -2201,7 +3380,7 @@ class WelfordReduction(MultiOutputReduction):
         # TODO: Unrolled reduction
         # if (
         #     isinstance(reduction_numel, Integer)
-        #     and V.graph.sizevars.size_hint(reduction_numel)
+        #     and int(reduction_numel)
         #     < config.unroll_reductions_threshold
         #     and sympy_product(ranges) != 1
         # ):
@@ -2230,7 +3409,7 @@ class WelfordReduction(MultiOutputReduction):
         # reuse the passed hint if available
         if reduction_hint == ReductionHint.DEFAULT:
             reduction_hint = hint
-        if split > 1:
+        if split > 1 and allow_split:
             # triton doesn't support reduce to single element well, so break it up
             return cls.create_multilayer(
                 device,
@@ -2266,7 +3445,7 @@ class WelfordReduction(MultiOutputReduction):
     @staticmethod
     def default_value(
         reduction_type: str, dtype: torch.dtype
-    ) -> Union[_NumLike, Sequence[_NumLike]]:
+    ) -> _NumLike | Sequence[_NumLike]:
         return (0, 0, 0)
 
     @classmethod
@@ -2286,9 +3465,15 @@ class WelfordReduction(MultiOutputReduction):
         recursively
         """
         reduction_numel = sympy_product(reduction_ranges)
-        need_mask = not V.graph.sizevars.statically_known_true(
-            sympy.Eq(reduction_numel % split, 0)
+        aligned = cls._split_reduction_ranges(
+            device, inner_fns, ranges, reduction_ranges, split
         )
+        if aligned is not None:
+            need_mask = aligned.need_mask
+        else:
+            need_mask = not V.graph.sizevars.statically_known_true(
+                sympy.Eq(Mod(reduction_numel, split), 0)
+            )
 
         if need_mask and reduction_type != "welford_combine":
             # If we need mask, then "welford_reduce" doesn't work because
@@ -2314,11 +3499,18 @@ class WelfordReduction(MultiOutputReduction):
                 reduction_hint=reduction_hint,
             )
 
-        block_size = FloorDiv(reduction_numel + (split - 1), split)
-        intermediates = WelfordReduction.create(
-            device,
-            dtype,
-            tuple(
+        if aligned is not None:
+            new_ranges: list[Expr] = [*ranges, *aligned.outer_ranges]
+            new_reduction_ranges = list(aligned.inner_ranges)
+            split = aligned.split
+            loaders = tuple(
+                aligned.wrap_loader(loader, len(ranges), 0) for loader in inner_fns
+            )
+        else:
+            block_size = FloorDiv(reduction_numel + (split - 1), split)
+            new_ranges = [*ranges, split]
+            new_reduction_ranges = [block_size]
+            loaders = tuple(
                 cls._multilayer_wrap_loader(
                     loader,
                     reduction_ranges,
@@ -2328,11 +3520,17 @@ class WelfordReduction(MultiOutputReduction):
                     default=0,
                 )
                 for loader in inner_fns
-            ),
-            [*ranges, split],
-            [block_size],
+            )
+        intermediates = WelfordReduction.create(
+            device,
+            dtype,
+            loaders,
+            new_ranges,
+            new_reduction_ranges,
             reduction_type,
             reduction_hint,
+            # like Reduction.create_multilayer
+            allow_split=aligned is None or reduction_hint != ReductionHint.INNER,
         )
         for i in intermediates:
             i.realize()
@@ -2344,7 +3542,9 @@ class WelfordReduction(MultiOutputReduction):
         ) -> OpsValue:
             return loader([*index, *reduction_index])
 
-        numel_hint = V.graph.sizevars.size_hint(sympy_product(ranges))
+        # numel_hint is only used to choose between ReductionHint.OUTER vs
+        # OUTER_TINY, which is a performance heuristic, not a correctness decision.
+        numel_hint = V.graph.sizevars.optimization_hint(sympy_product(ranges))
         reduction_hint = cls._multilayer_second_step_hint(
             split, numel_hint, reduction_hint
         )
@@ -2356,7 +3556,7 @@ class WelfordReduction(MultiOutputReduction):
                 for i in intermediates
             ),
             ranges,
-            [split],
+            new_ranges[len(ranges) :],
             # welford_reduce turns one input into three outputs, which are combined with welford_combine
             "welford_combine",
             reduction_hint,
@@ -2393,12 +3593,15 @@ class Scan(Loops):
         )
 
     def __post_init__(self) -> None:
-        assert len(self.ranges) + len(self.scan_ranges) == len(self.size)
+        if len(self.ranges) + len(self.scan_ranges) != len(self.size):
+            raise AssertionError(
+                "Expected len(self.ranges) + len(self.scan_ranges) == len(self.size)"
+            )
         super().__post_init__()
 
     def store_reduction(
         self,
-        output_name: Optional[str],
+        output_name: str | None,
         indexer: Callable[[Sequence[_IntLike]], Never],
         vars: Sequence[Expr],
         scan_vars: Sequence[Symbol],
@@ -2410,7 +3613,7 @@ class Scan(Loops):
             output_name or "unnamed", indexer(idx), result[self.output_index]
         )
 
-    def get_reduction_type(self) -> Optional[str]:
+    def get_reduction_type(self) -> str | None:
         # return self.scan_op
         return "custom"
 
@@ -2452,7 +3655,7 @@ class Scan(Loops):
         # Whether we have the option to fallback to aten
         can_fallback_to_aten: bool = True,
         **kwargs: Any,
-    ) -> Sequence[Optional[TensorBox]]:
+    ) -> Sequence[TensorBox | None]:
         pointwise_ranges = [*size[:axis], *size[axis + 1 :]]
         scan_ranges = [size[axis]]
 
@@ -2467,7 +3670,8 @@ class Scan(Loops):
         sizevars = V.graph.sizevars
         scan_numel = sizevars.simplify(sympy_product(scan_ranges))
 
-        assert len(dtypes) == len(inner_fns)
+        if len(dtypes) != len(inner_fns):
+            raise AssertionError("Expected len(dtypes) == len(inner_fns)")
 
         # Scan with a single element is just a copy
         if sizevars.statically_known_true(sympy.Le(scan_numel, 1)):
@@ -2493,10 +3697,15 @@ class Scan(Loops):
         )
         scan_type = Scan
         if num_splits > 1:
-            supports_split = (
+            triton_supports_split = (
                 # pyrefly: ignore [unsupported-operation]
                 torch.version.hip is None or (has_triton and triton_version >= "3.3.0")
-            ) and (len(dtypes) == 1)
+            )
+            supports_split = (
+                triton_supports_split
+                and len(dtypes) == 1
+                and not torch.are_deterministic_algorithms_enabled()
+            )
             if not supports_split:
                 if can_fallback_to_aten:
                     # Fallback to ATen
@@ -2507,8 +3716,10 @@ class Scan(Loops):
                 scan_type = SplitScan
 
         def reindex(index: Sequence[Expr], scan_index: Sequence[Expr]) -> list[Expr]:
-            assert len(scan_index) == len(scan_ranges)
-            assert len(index) == len(pointwise_ranges)
+            if len(scan_index) != len(scan_ranges):
+                raise AssertionError("Expected len(scan_index) == len(scan_ranges)")
+            if len(index) != len(pointwise_ranges):
+                raise AssertionError("Expected len(index) == len(pointwise_ranges)")
             return [*index[:axis], *scan_index, *index[axis:]]
 
         results = [
@@ -2601,12 +3812,15 @@ class Sort(Loops):
         )
 
     def __post_init__(self) -> None:
-        assert len(self.ranges) + len(self.sort_ranges) == len(self.size)
+        if len(self.ranges) + len(self.sort_ranges) != len(self.size):
+            raise AssertionError(
+                "Expected len(self.ranges) + len(self.sort_ranges) == len(self.size)"
+            )
         super().__post_init__()
 
     def store_reduction(
         self,
-        output_name: Optional[str],
+        output_name: str | None,
         indexer: Callable[[Sequence[Expr]], Expr],
         vars: Sequence[Expr],
         reduction_vars: Sequence[Expr],
@@ -2618,16 +3832,16 @@ class Sort(Loops):
             output_name or "unnamed", indexer(idx), result[self.output_index]
         )
 
-    def get_reduction_type(self) -> Optional[str]:
+    def get_reduction_type(self) -> str | None:
         return "sort"
 
-    def get_reduction_size(self) -> Sequence[Expr]:
+    def get_reduction_size(self) -> Sequence[Integer]:
         return self.sort_ranges
 
-    def get_size(self) -> Sequence[Expr]:
+    def get_size(self) -> Sequence[Integer]:
         return self.size
 
-    def get_pointwise_size(self) -> Sequence[Expr]:
+    def get_pointwise_size(self) -> Sequence[_IntLike]:
         return self.ranges
 
     def index_length(self) -> int:
@@ -2657,7 +3871,7 @@ class Sort(Loops):
         descending: bool,
         reduction_hint: ReductionHint = ReductionHint.DEFAULT,
         **kwargs: Any,
-    ) -> Sequence[Optional[TensorBox]]:
+    ) -> Sequence[TensorBox | None]:
         pointwise_ranges = [*size[:axis], *size[axis + 1 :]]
         sort_ranges = [size[axis]]
 
@@ -2667,18 +3881,24 @@ class Sort(Loops):
         sizevars = V.graph.sizevars
         sort_numel = sizevars.simplify(sympy_product(sort_ranges))
 
-        # Heuristic, smallest rblock where triton usually outperforms aten.sort
+        # Heuristic, smallest rblock where triton usually outperforms aten.sort.
         # It also isn't bandwidth bound so fusion is unlikely to help.
-        max_rblock = 512
-        is_persistent_kernel = (
-            config.triton.persistent_reductions
-            and sizevars.statically_known_true(sympy.Le(sort_numel, max_rblock))
-        )
+        # When decompose_sort_ops is enabled, skip the size limit to always
+        # attempt Triton sort (index dtype is widened to int32 in lowering).
+        if config.triton.decompose_sort_ops:
+            is_persistent_kernel = config.triton.persistent_reductions
+        else:
+            max_rblock = 512
+            is_persistent_kernel = (
+                config.triton.persistent_reductions
+                and sizevars.statically_known_true(sympy.Le(sort_numel, max_rblock))
+            )
         if not is_persistent_kernel:
             # We only support persistent triton kernels
             return [None] * len(dtypes)
 
-        assert len(dtypes) == len(inner_fns)
+        if len(dtypes) != len(inner_fns):
+            raise AssertionError("Expected len(dtypes) == len(inner_fns)")
 
         # Sort with a single element is just a copy
         if sizevars.statically_known_true(sympy.Le(sort_numel, 1)):
@@ -2693,8 +3913,10 @@ class Sort(Loops):
             ]
 
         def reindex(index: Sequence[Expr], sort_index: Sequence[Expr]) -> list[Expr]:
-            assert len(sort_index) == len(sort_ranges)
-            assert len(index) == len(pointwise_ranges)
+            if len(sort_index) != len(sort_ranges):
+                raise AssertionError("Expected len(sort_index) == len(sort_ranges)")
+            if len(index) != len(pointwise_ranges):
+                raise AssertionError("Expected len(index) == len(pointwise_ranges)")
             return [*index[:axis], *sort_index, *index[axis:]]
 
         results = [
@@ -2736,11 +3958,32 @@ def is_storage_and_layout(x: IRNode) -> bool:
 def is_contiguous_storage_and_layout(x: IRNode) -> bool:
     try:
         _buffer, layout = as_storage_and_layout(x, freeze=False)
-        # pad the stride here so we will NOT claim an tensor as contiguous
+        # pad the stride here so we will NOT claim a tensor as contiguous
         # if a padding is gonna happen.
         if layout.should_pad_strides():
-            layout.pad_strides()
+            if not isinstance(layout, FlexibleLayout):
+                raise AssertionError(type(layout))
+            layout = FixedLayout(
+                layout.device,
+                layout.dtype,
+                layout.size,
+                layout._pad_strides(layout.stride, layout.size, layout.dtype),
+                layout.offset,
+                layout.is_pinned,
+            )
         return layout.is_contiguous()
+    except NotImplementedError:
+        return False
+
+
+def is_dense_contiguous_storage_and_layout(x: IRNode) -> bool:
+    try:
+        _buffer, layout = as_storage_and_layout(x, freeze=False)
+        if not layout.is_contiguous():
+            return False
+        return V.graph.sizevars.statically_known_equals(
+            layout.storage_size(), layout.offset + sympy_product(layout.size)
+        )
     except NotImplementedError:
         return False
 
@@ -2749,9 +3992,9 @@ def as_storage_and_layout(
     x: IRNode,
     freeze: bool = True,
     want_contiguous: bool = False,
-    stride_order: Optional[Sequence[Union[int, Integer]]] = None,
+    stride_order: Sequence[int | Integer] | None = None,
     allow_padding: bool = False,
-    exact_strides: Optional[Sequence[Union[int, Integer]]] = None,
+    exact_strides: Sequence[int | Integer] | None = None,
 ) -> tuple[StorageBox, Layout]:
     """
     Try to simplify x into a StorageBox and a Layout.
@@ -2782,7 +4025,8 @@ def as_storage_and_layout(
         if freeze:
             if want_contiguous:
                 x.freeze_layout()
-                assert x.get_layout().is_contiguous()
+                if not x.get_layout().is_contiguous():
+                    raise AssertionError("Expected x.get_layout().is_contiguous()")
             elif stride_order is not None:
                 x.freeze_layout_with_stride_order(
                     stride_order, allow_padding=allow_padding
@@ -2806,7 +4050,7 @@ def as_storage_and_layout(
 
 
 def is_stride_order_storage_and_layout(
-    x: IRNode, stride_order: Sequence[Union[int, Integer]]
+    x: IRNode, stride_order: Sequence[int | Integer]
 ) -> bool:
     try:
         _buffer, layout = as_storage_and_layout(x, freeze=False)
@@ -2869,10 +4113,10 @@ class BaseView(IRNode):
     def get_layout(self) -> Layout:
         return self.data.get_layout()
 
-    def get_device(self) -> Optional[torch.device]:
+    def get_device(self) -> torch.device | None:
         return self.data.get_device()
 
-    def get_origin_node(self) -> Optional[torch.fx.Node]:
+    def get_origin_node(self) -> torch.fx.Node | None:
         return None
 
     def get_name(self) -> str:
@@ -2881,13 +4125,13 @@ class BaseView(IRNode):
     def get_pointwise_size(self) -> Sequence[Expr]:
         return self.get_size()
 
-    def mark_reuse(self, users: int) -> None:
-        return self.data.mark_reuse(users)
+    def mark_reuse(self, users: int, *, graph_reuse: bool = True) -> None:
+        return self.data.mark_reuse(users, graph_reuse=graph_reuse)
 
     def has_exceeded_max_reads(self) -> bool:
         return self.data.has_exceeded_max_reads()
 
-    def realize(self) -> Optional[str]:
+    def realize(self) -> str | None:
         return self.data.realize()
 
     def realize_hint(self) -> None:
@@ -2900,7 +4144,8 @@ class BaseView(IRNode):
         return self.data.is_extern()
 
     def is_module_buffer(self) -> bool:
-        assert isinstance(self.data, BaseView), type(self.data)
+        if not isinstance(self.data, BaseView):
+            raise AssertionError(type(self.data))
         return self.data.is_module_buffer()
 
     def get_read_names(self) -> OrderedSet[str]:
@@ -2933,6 +4178,8 @@ class BaseView(IRNode):
 
 @ir_dataclass
 class ExpandView(BaseView):
+    """Broadcast `data` to `size`; input dims of size 1 always read index 0."""
+
     size: Sequence[Expr]
 
     @staticmethod
@@ -2942,16 +4189,20 @@ class ExpandView(BaseView):
         new_size = [sympy.expand(s) for s in new_size]
         old_size = x.get_size()
         old_size = [None] * (len(new_size) - len(old_size)) + list(old_size)
-        assert len(new_size) == len(old_size)
+        if len(new_size) != len(old_size):
+            raise AssertionError("Expected len(new_size) == len(old_size)")
         for i in range(len(new_size)):
             if new_size[i] == -1:
-                assert old_size[i] is not None
+                if old_size[i] is None:
+                    raise AssertionError("Expected old_size[i] is not None")
                 new_size[i] = old_size[i]
             elif old_size[i] is None or V.graph.sizevars.is_size_one_or_false(
                 old_size[i]
             ):
                 pass
-            else:
+            elif not has_free_unbacked_symbols(
+                old_size
+            ) and not has_free_unbacked_symbols(new_size):
                 # Sanity check: Expect broadcast compatibility
                 #
                 # NB: new_size[i] == old_size[i] is expected to already be
@@ -2959,18 +4210,21 @@ class ExpandView(BaseView):
                 # us this equality.
                 v1 = new_size[i]
                 v2 = old_size[i]
-                assert v1 is not None
-                assert v2 is not None
+                if v1 is None:
+                    raise AssertionError("Expected v1 is not None")
+                if v2 is None:
+                    raise AssertionError("Expected v2 is not None")
                 diff = v1 - v2
-                assert (
+                if (
                     sizevars.optimization_hint(
                         diff,
                         fallback=0,
                     )
-                    == 0
-                ), (
-                    f"Broadcast failed in ExpandView({x.get_size()}, {new_size}) on dimension {i}"
-                )
+                    != 0
+                ):
+                    raise AssertionError(
+                        f"Broadcast failed in ExpandView({x.get_size()}, {new_size}) on dimension {i}"
+                    )
         return new_size
 
     @classmethod
@@ -2980,7 +4234,8 @@ class ExpandView(BaseView):
         if is_storage_and_layout(x):
             storage, old_layout = as_storage_and_layout(x)
             skip = len(new_size) - len(old_layout.size)
-            assert skip >= 0
+            if skip < 0:
+                raise AssertionError("Expected skip >= 0")
             new_stride = [sympy.S.Zero] * skip
             for stride, size in zip(old_layout.stride, old_layout.size):
                 new_stride.append(
@@ -3009,14 +4264,19 @@ class ExpandView(BaseView):
         target = self.get_size()
         actual = self.data.get_size()
         skip = len(target) - len(actual)
+        # A symbolic size such as TruncToInt(s0/300) can be known to be 1 by
+        # the shape env without being the literal 1, so decide broadcast dims
+        # the same way create() does when zeroing strides.
+        broadcast = [V.graph.sizevars.is_size_one_or_false(s) for s in actual]
 
         def reindex(
             index: Sequence[Expr],
         ) -> Sequence[Expr]:
             index = list(index[skip:])
-            assert len(index) == len(actual)
+            if len(index) != len(actual):
+                raise AssertionError("Expected len(index) == len(actual)")
             for i in range(len(actual)):
-                if actual[i] == 1:
+                if broadcast[i]:
                     # zero out broadcast dimension
                     index[i] = sympy.S.Zero
             return index
@@ -3031,7 +4291,10 @@ class PermuteView(BaseView):
     @classmethod
     def create(cls, x: IRNode, dims: Sequence[int]) -> BaseView:
         dims = cls._map_neg_dims(dims)
-        assert OrderedSet(dims) == OrderedSet(range(len(dims)))
+        if OrderedSet(dims) != OrderedSet(range(len(dims))):
+            raise AssertionError(
+                "Expected OrderedSet(dims) == OrderedSet(range(len(dims)))"
+            )
 
         if is_storage_and_layout(x):
             storage, old_layout = as_storage_and_layout(x)
@@ -3052,18 +4315,33 @@ class PermuteView(BaseView):
         return [dim if dim >= 0 else len(dims) + dim for dim in dims]
 
     def get_size(self) -> Sequence[Expr]:
-        assert OrderedSet(self._map_neg_dims(self.dims)) == OrderedSet(
+        if OrderedSet(self._map_neg_dims(self.dims)) != OrderedSet(
             range(len(self.dims))
-        )
+        ):
+            raise AssertionError(
+                "Expected OrderedSet(self._map_neg_dims(self.dims)) == OrderedSet( range(len(self.dims)) )"
+            )
         size = self.data.get_size()
         return [size[i] for i in self.dims]
+
+    def get_stride(self) -> Sequence[Expr]:
+        if not (
+            OrderedSet(self._map_neg_dims(self.dims))
+            == OrderedSet(range(len(self.dims)))
+        ):
+            raise AssertionError("dims must be a permutation of range(len(dims))")
+        stride = self.data.get_stride()
+        return [stride[i] for i in self.dims]
 
     def make_reindexer(
         self,
     ) -> Callable[[Sequence[Expr]], Sequence[Expr]]:
         inv = {j: i for i, j in enumerate(self.dims)}
         inv = [inv[i] for i in range(len(self.dims))]
-        assert OrderedSet(inv) == OrderedSet(range(len(self.dims)))
+        if OrderedSet(inv) != OrderedSet(range(len(self.dims))):
+            raise AssertionError(
+                "Expected OrderedSet(inv) == OrderedSet(range(len(self.dims)))"
+            )
 
         def reindex(
             index: Sequence[Expr],
@@ -3076,14 +4354,18 @@ class PermuteView(BaseView):
 @ir_dataclass
 class SqueezeView(BaseView):
     @classmethod
-    def create(cls, x: IRNode, *, dim: Optional[int] = None) -> IRNode:
+    def create(cls, x: IRNode, *, dim: int | None = None) -> IRNode:
         if is_storage_and_layout(x):
             storage, old_layout = as_storage_and_layout(x)
             new_size = []
             new_stride = []
             if dim is not None:
-                assert isinstance(dim, int), type(dim)
-                assert 0 <= dim and dim < len(old_layout.size)
+                if not isinstance(dim, int):
+                    raise AssertionError(type(dim))
+                if not (0 <= dim and dim < len(old_layout.size)):
+                    raise AssertionError(
+                        "Expected 0 <= dim and dim < len(old_layout.size)"
+                    )
 
             for i, (size, stride) in enumerate(zip(old_layout.size, old_layout.stride)):
                 if dim is None:
@@ -3096,7 +4378,8 @@ class SqueezeView(BaseView):
                         new_size.append(size)
                         new_stride.append(stride)
                     else:
-                        assert size == 1, "expected squeezed size to be 1"
+                        if size != 1:
+                            raise AssertionError("expected squeezed size to be 1")
 
             new_layout = FixedLayout(
                 old_layout.device,
@@ -3118,7 +4401,8 @@ class SqueezeView(BaseView):
                 ],
             )
         else:
-            assert x.get_size()[dim] == 1
+            if x.get_size()[dim] != 1:
+                raise AssertionError("Expected x.get_size()[dim] == 1")
             return View.create(x, [s for i, s in enumerate(x.get_size()) if i != dim])
 
     @staticmethod
@@ -3130,7 +4414,8 @@ class SqueezeView(BaseView):
         length = len(size)
 
         def reindex(index: Sequence[Expr]) -> tuple[Expr, ...]:
-            assert len(index) == len(not_one), f"{index} {not_one}"
+            if len(index) != len(not_one):
+                raise AssertionError(f"{index} {not_one}")
             new_index: list[Expr] = [sympy.S.Zero] * length
             for idx, s in zip(not_one, index):
                 new_index[idx] = s
@@ -3138,7 +4423,7 @@ class SqueezeView(BaseView):
 
         return new_size, reindex
 
-    def __init__(self, data: Any) -> None:
+    def __init__(self, data: object) -> None:
         raise AssertionError("use SqueezeView.create()")
 
 
@@ -3198,7 +4483,8 @@ class View(GenericView):
     @classmethod
     @override
     def create(cls, x: IRNode, new_size: Sequence[Expr]) -> IRNode:  # type: ignore[override]
-        assert isinstance(new_size, Sequence), type(new_size)
+        if not isinstance(new_size, Sequence):
+            raise AssertionError(type(new_size))
         old_size, new_size = cls.resolve_negative_size(x.get_size(), new_size)
 
         # Skip pointless views
@@ -3209,12 +4495,15 @@ class View(GenericView):
             len(free_unbacked_symbols(old_size)) > 0
             or len(free_unbacked_symbols(new_size)) > 0
         )
-        is_contiguous = is_contiguous_storage_and_layout(x)
+        is_contiguous = is_dense_contiguous_storage_and_layout(x)
 
         def create_reinterpret_view(
             inp: IRNode, new_size: Sequence[Expr], new_stride: Sequence[Expr]
         ) -> ReinterpretView:
-            storage, old_layout = as_storage_and_layout(inp, want_contiguous=True)
+            inp = ExternKernel.require_exact_strides(
+                inp, FlexibleLayout.contiguous_strides(inp.get_size())
+            )
+            storage, old_layout = as_storage_and_layout(inp)
             new_layout = FixedLayout(
                 old_layout.device,
                 old_layout.dtype,
@@ -3230,20 +4519,35 @@ class View(GenericView):
         ) -> IRNode:
             """
             Handle the case where view is not possible with current strides.
-            For unbacked symbols, make contiguous; otherwise use dynamic_reshape_indexer.
+            Try dynamic_reshape_indexer first; if it fails with unbacked
+            symbols (guard_or_false can't resolve comparisons), fall back
+            to making the tensor contiguous.
             """
-            nonlocal old_size, new_size, unbacked_symbols_in_sizes
-            if unbacked_symbols_in_sizes:
-                # For unbacked symbols, we must require contiguous
+            nonlocal old_size, new_size
+            try:
+                reindex = cls.dynamic_reshape_indexer(old_size, new_size)
+            except GuardOnDataDependentSymNode:
                 # dynamic_reshape_indexer cannot handle unbacked SymInts
+                # because guard_or_false can't resolve size comparisons.
                 # https://github.com/pytorch/pytorch/issues/145561
-                x = ExternKernel.require_contiguous(x)
-                return create_reinterpret_view(
-                    x, new_size, FlexibleLayout.contiguous_strides(new_size)
+                reindex = None
+            if reindex is not None and (
+                all(map(is_affine_indexing, reindex(cls._view_symbols(new_size))))
+                or V.choices.use_modular_indexing(
+                    x.get_device(),
+                    numel=sympy_product(new_size),
+                    kind=lambda: cls._merge_kind(x, new_size, reindex),
                 )
-            # For backed symbols, fall back to dynamic_reshape_indexer
-            reindex = cls.dynamic_reshape_indexer(old_size, new_size)
-            return cls(data=x, size=list(new_size), reindex=reindex)
+            ):
+                return cls(data=x, size=list(new_size), reindex=reindex)
+            # Merging dims needs ModularIndexing, and consumers may offset the
+            # index (cat, pad, slice), so even a merge that simplifies over the
+            # view's own range is not safe to inline. Make the input contiguous
+            # (a copy unless its layout is still flexible) and reinterpret it.
+            x = ExternKernel.require_contiguous(x)
+            return create_reinterpret_view(
+                x, new_size, FlexibleLayout.contiguous_strides(new_size)
+            )
 
         if 0 in new_size:
 
@@ -3265,7 +4569,9 @@ class View(GenericView):
             return handle_unbacked_or_dynamic_reshape(x)
 
         # Try to compute valid output strides.
-        storage, old_layout = as_storage_and_layout(x, freeze=False)
+        # ReinterpretView stores an index map derived from this layout, so the
+        # backing storage must not remain flexible after the view is created.
+        storage, old_layout = as_storage_and_layout(x)
 
         old_stride = old_layout.stride
 
@@ -3321,16 +4627,156 @@ class View(GenericView):
         V.graph.sizevars.check_equals(sympy_product(old_size), sympy_product(new_size))
         return old_size, new_size
 
+    _COPY_LIKE_OPS = OrderedSet(["load", "to_dtype", "constant", "index_expr"])
+
+    @classmethod
+    def _merge_kind(
+        cls,
+        x: IRNode,
+        new_size: Sequence[Expr],
+        reindex: Callable[[Sequence[Expr]], Sequence[Expr]],
+    ) -> ModularIndexingUse:
+        """
+        Classify a view that merges dims of x for
+        InductorChoices.use_modular_indexing:
+        "view_linear" when the loads are affine once the view is inlined (a
+        row-major merge of row-major loads) or the only non-affine loads touch
+        far fewer elements than the view (labels or position tables broadcast
+        over the merged dims, whose index arithmetic is negligible next to the
+        affine traffic), "view_copy" when realizing x only copies an existing
+        buffer (x is realized, or a load/cast of one), and, for fresh compute
+        whose inlined loads need ModularIndexing, "view" when realizing x
+        costs no extra pass (_realized_view_fuses) and "view_pass" when it
+        does.
+        """
+        if is_storage_and_layout(x):
+            return "view_copy"
+        loader = x.make_loader()
+        with patch.object(FlexibleLayout, "allow_indexing", True):
+            rw = dependencies.extract_read_writes(
+                lambda index: loader(reindex(index)), new_size
+            )
+        # the raw loads carry the reindex's FloorDiv/ModularIndexing; a
+        # row-major merge of row-major loads simplifies back to affine, which
+        # is what the kernel will see
+        var_ranges = rw.var_ranges or {}
+        sizevars = V.graph.sizevars
+
+        def spans_modulus(e: Expr) -> bool:
+            # A merged dim whose size is its own symbol (x.view(y.shape))
+            # equals the product of the dims it merges only through the
+            # view's size guard, which the range simplification does not
+            # use: the modulus is left over, the load is still row-major.
+            return (
+                isinstance(e, ModularIndexing)
+                and e.args[1] == 1
+                and e.args[0] in var_ranges
+                and sizevars.statically_known_leq(var_ranges[e.args[0]], e.args[2])
+            )
+
+        modular = [
+            index
+            for dep in rw.reads
+            if isinstance(dep, dependencies.MemoryDep)
+            and not is_affine_indexing(
+                index := sizevars.simplify_with_ranges(dep.index, var_ranges).replace(
+                    spans_modulus, lambda e: e.args[0]
+                )
+            )
+        ]
+        if not modular:
+            return "view_linear"
+        # the value range of an index bounds the elements the load touches
+        # (a table indexed by d0 % 8 spans 8 rows, not the merged range);
+        # symbolic sizes and indirect indices count as large
+        if all(isinstance(s, (int, sympy.Integer)) for s in var_ranges.values()):
+            bounds = {v: ValueRanges(0, int(s) - 1) for v, s in var_ranges.items()}
+            spans: list[int] = []
+            for index in modular:
+                if not index.free_symbols <= bounds.keys():
+                    break
+                b = bound_sympy(index, bounds)
+                span = b.upper - b.lower + 1
+                if not isinstance(span, sympy.Integer):
+                    break  # int_oo is not an Integer
+                spans.append(int(span))
+            else:
+                hint = V.graph.sizevars.optimization_hint
+                if 4 * sum(spans) <= hint(sympy_product(new_size)):
+                    return "view_linear"
+        inner = x
+        while isinstance(inner, (MutableBox, BaseView)) and not isinstance(
+            inner, ReinterpretView
+        ):
+            inner = inner.data
+        # a view chain over a realized buffer, or a load/cast of one
+        if isinstance(inner, (ReinterpretView, Buffer)) or (
+            isinstance(inner, Pointwise)
+            and inner.inner_fn_opcount().used_ops <= cls._COPY_LIKE_OPS
+        ):
+            return "view_copy"
+        return "view" if cls._realized_view_fuses(x, new_size) else "view_pass"
+
+    @staticmethod
+    def _realized_view_fuses(x: IRNode, new_size: Sequence[Expr]) -> bool:
+        """
+        Whether realizing x, the fresh compute under a dim-merging view of
+        new_size, is expected to cost no pass of its own. Realizing cuts the
+        kernel at the view. The cut is free when x reads its large inputs in
+        row-major order, so that it shares their loop order, and either the
+        view has several users (those of the FX node being lowered: x is
+        computed once instead of once per user) or x reads the result of a
+        reduction that iterates over as many elements as x has (that
+        reduction's kernel can store x). Otherwise the realized buffer needs
+        its own kernel, a transposing one when x permutes its inputs, and its
+        users read it in one more pass.
+        """
+        node = V.graph.current_node
+        fuses = node is not None and len(node.users) > 1
+        with patch.object(FlexibleLayout, "allow_indexing", True):
+            rw = dependencies.extract_read_writes(x.make_loader(), x.get_size())
+        var_ranges = rw.var_ranges or {}
+        sizevars = V.graph.sizevars
+        hint = sizevars.optimization_hint
+        numel = sympy_product(new_size)
+        reads_large_input = False
+        for dep in rw.reads:
+            buf = V.graph.try_get_buffer(dep.name)
+            if not isinstance(dep, dependencies.MemoryDep) or buf is None:
+                continue
+            if isinstance(buf, ComputedBuffer) and isinstance(buf.data, Reduction):
+                loops = [*buf.data.ranges, *buf.data.reduction_ranges]
+                if sizevars.statically_known_equals(sympy_product(loops), numel):
+                    fuses = True
+            if 4 * hint(buf.get_numel()) < hint(numel):
+                continue  # a table or per-row operand broadcast over the view
+            index = sizevars.simplify_with_ranges(dep.index, var_ranges)
+            if dep.is_indirect() or not is_affine_indexing(index):
+                return False
+            strides = sizevars.stride_vars(index, list(var_ranges))
+            # a stride without a hint (unbacked) cannot be ordered
+            hints = [abs(hint(s, fallback=0)) for s in strides if s != 0]
+            if 0 in hints or hints != sorted(hints, reverse=True):
+                return False
+            reads_large_input = True
+        return fuses and reads_large_input
+
+    @staticmethod
+    def _view_symbols(new_size: Sequence[_IntLike]) -> list[sympy.Symbol]:
+        return [
+            sympy_index_symbol_with_prefix(SymT.VIEW, i) for i in range(len(new_size))
+        ]
+
     @classmethod
     def dynamic_reshape_indexer(
         cls,
         old_size: Sequence[_IntLike],
         new_size: Sequence[_IntLike],
-        dense_dim: Optional[int] = None,
+        dense_dim: int | None = None,
     ) -> Callable[[Sequence[_T]], Sequence[_V]]:
         try:
             reindex = cls._dynamic_reshape_indexer(old_size, new_size, dense_dim)
-        except (AssertionError, IndexError):
+        except (AssertionError, GuardOnDataDependentSymNode, IndexError):
             # optimistic algorithm failed, lets do a fallback
             flat = [sympy_product(old_size)]
             reindex1 = cls._dynamic_reshape_indexer(old_size, flat)
@@ -3342,17 +4788,61 @@ class View(GenericView):
     def _dynamic_reshape_indexer(
         old_size: Sequence[Expr],
         new_size: Sequence[Expr],
-        dense_dim: Optional[int] = None,
+        dense_dim: int | None = None,
     ) -> Callable[[Sequence[Expr]], Sequence[Expr]]:
         """
         Perform a reshape entirely by modifying indexing math
         """
-        size_hint = V.graph.sizevars.size_hint
+        guard_or_false = V.graph.sizevars.guard_or_false
+
+        def compare_sizes(a: Expr, b: Expr) -> int:
+            """
+            Compare two symbolic sizes, returning -1 if a < b, 0 if a == b, 1 if a > b.
+
+            For unbacked symbols, guard_or_false returns False, so we fall back
+            to divisibility checks.
+            """
+            if guard_or_false(sympy.Eq(a, b)):
+                return 0
+            if guard_or_false(sympy.Lt(a, b)):
+                return -1
+            if guard_or_false(sympy.Gt(a, b)):
+                return 1
+
+            # Divisibility fallback for unbacked symbols:
+            # e.g. comparing u0 vs u0*u1, statically_known_multiple_of(u0*u1, u0)
+            # returns True so we take the merge path (return -1).
+            # The merge reindex for old=[u0, u1] -> new=[u0*u1] is:
+            #   for k in range(u0 * u1):
+            #     i = k // u1
+            #     j = k % u1
+            #     z[k] = x[i, j] + 1
+            # Two cases where this could seem wrong but is still safe:
+            #   u1=1: the merge reindex is correct since the extra dim is
+            #         size 1 (a no-op). e.g. k // 1 = k, k % 1 = 0.
+            #   u0=0: loop is range(0), no kernel runs, result doesn't matter.
+
+            if V.graph.sizevars.statically_known_multiple_of(b, a):
+                return -1
+            if V.graph.sizevars.statically_known_multiple_of(a, b):
+                return 1
+
+            raise GuardOnDataDependentSymNode(sympy.Eq(a, b))
+
+        def check_equals_or_raise(a: Expr, b: Expr) -> None:
+            if V.graph.sizevars.statically_known_equals(a, b):
+                return
+            # For unbacked symbols check_equals() adds a runtime assert instead
+            # of raising. That is only safe when both stacks are empty: every
+            # other size has been matched, and for a valid reshape the total
+            # sizes must match, so a == b must hold.
+            if stack_old or stack_new:
+                raise GuardOnDataDependentSymNode(sympy.Eq(a, b))
+            V.graph.sizevars.check_equals(a, b)
+
         # TODO: These symbols may not escape, if they don't assert so and
         # treat them as temporary
-        vars = [
-            sympy_index_symbol_with_prefix(SymT.VIEW, i) for i in range(len(new_size))
-        ]
+        vars = View._view_symbols(new_size)
 
         stack_new = list(zip(vars, new_size))
         stack_old = list(old_size)
@@ -3364,7 +4854,8 @@ class View(GenericView):
             and len(new_size) == 1
         )
         if reordering_dense_dim:
-            assert dense_dim is not None  # mypy
+            if dense_dim is None:  # mypy
+                raise AssertionError("Expected dense_dim is not None")
             old_dim = stack_old.pop(dense_dim)
             stack_old.append(old_dim)
 
@@ -3377,27 +4868,26 @@ class View(GenericView):
                 stack_new.append((var, size_new))  # re-add
             elif size_new == 1:
                 stack_old.append(size_old)  # re-add
-            elif size_hint(size_new) == size_hint(size_old):
+            elif compare_sizes(size_new, size_old) == 0:
                 view_expr.append(var)
-                V.graph.sizevars.check_equals(size_new, size_old)
-            elif size_hint(size_new) < size_hint(size_old):
-                while size_hint(size_new) < size_hint(size_old):
+            elif compare_sizes(size_new, size_old) < 0:
+                while compare_sizes(size_new, size_old) < 0:
                     var2, size_new2 = stack_new.pop()
                     var = var2 * size_new + var
                     size_new = size_new * size_new2
                 view_expr.append(var)
-                V.graph.sizevars.check_equals(size_new, size_old)
-            elif size_hint(size_new) > size_hint(size_old):
+                check_equals_or_raise(size_new, size_old)
+            elif compare_sizes(size_new, size_old) > 0:
                 divisor = sympy.S.One
                 modulus = size_old
                 view_expr.append(ModularIndexing(var, divisor, modulus))
                 divisor = divisor * modulus
-                while size_hint(size_new) > size_hint(size_old):
+                while compare_sizes(size_new, size_old) > 0:
                     modulus = stack_old.pop()
                     view_expr.append(ModularIndexing(var, divisor, modulus))
                     divisor = divisor * modulus
                     size_old = size_old * modulus
-                V.graph.sizevars.check_equals(size_new, size_old)
+                check_equals_or_raise(size_new, size_old)
             else:
                 raise AssertionError
 
@@ -3418,12 +4908,14 @@ class View(GenericView):
         else:
             view_expr.reverse()
 
-        assert len(view_expr) == len(old_size)
+        if len(view_expr) != len(old_size):
+            raise AssertionError("Expected len(view_expr) == len(old_size)")
 
         def reindex(
             index: Sequence[Expr],
         ) -> Sequence[Expr]:
-            assert len(index) == len(vars), (len(index), len(vars))
+            if len(index) != len(vars):
+                raise AssertionError((len(index), len(vars)))
             replacements = dict(zip(vars, index))
             return tuple(sympy_subs(x, replacements) for x in view_expr)
 
@@ -3454,10 +4946,13 @@ class ReinterpretView(BaseView):
     def get_name(self) -> str:
         return self.data.get_name()
 
-    def get_device(self) -> Optional[torch.device]:
+    def get_read_names(self) -> OrderedSet[str]:
+        return OrderedSet([self.get_name()])
+
+    def get_device(self) -> torch.device | None:
         return self.layout.device
 
-    def get_origin_node(self) -> Optional[torch.fx.Node]:
+    def get_origin_node(self) -> torch.fx.Node | None:
         return None
 
     @property
@@ -3473,7 +4968,11 @@ class ReinterpretView(BaseView):
     def make_loader(self) -> Callable[[Sequence[Expr]], OpsValue]:
         def loader(index: Sequence[Expr]) -> OpsValue:
             indexer = self.layout.make_indexer()
-            tmp_loader = ops.load(self.get_name(), indexer(index))
+            name = self.get_name()
+            device = ConstantBuffer.override_device
+            if device is not None and name in V.graph.constants:
+                name = V.graph.constant_name(name, device)
+            tmp_loader = ops.load(name, indexer(index))
             if self.layout.dtype != self.data.dtype:
                 return ops.to_dtype_bitcast(tmp_loader, self.dtype, self.data.dtype)
             else:
@@ -3500,7 +4999,7 @@ class ReinterpretView(BaseView):
             | get_free_symbols(self.layout.offset, unbacked_only)
         )
 
-    def codegen_reference(self, writer: Optional[IndentedBuffer] = None) -> str:
+    def codegen_reference(self, writer: IndentedBuffer | None = None) -> str:
         # reinterpret_tensor is similar to as_strided except:
         # - offset is added to the existing offset (rather than replacing it)
         # - view tracking is disabled similar to unsafe_view
@@ -3550,6 +5049,12 @@ class DtypeView(BaseView):
     def get_size(self) -> Sequence[Expr]:
         return self.data.get_size()
 
+    def make_reindexer(self) -> Callable[[Sequence[Expr]], Sequence[Expr]]:
+        def reindex(index: Sequence[Expr]) -> Sequence[Expr]:
+            return index
+
+        return reindex
+
     def make_loader(self) -> Callable[[Sequence[Expr]], OpsValue]:
         inner = self.data.make_loader()
 
@@ -3560,6 +5065,34 @@ class DtypeView(BaseView):
 
 
 class SliceView(View):
+    """View that represents a slice along a single dimension.
+
+    Corresponds to tensor[..., start:end:step, ...].
+    """
+
+    @classmethod
+    def create_with_size(
+        cls,
+        x: IRNode,
+        dim: int,
+        start: Expr,
+        size: Expr,
+        step: Expr,
+    ) -> IRNode:
+        new_size = list(x.get_size())
+        new_size[dim] = size
+
+        def reindex(
+            index: Sequence[Expr],
+        ) -> Sequence[Expr]:
+            if len(index) != len(new_size):
+                raise AssertionError(f"wrong ndim {index} {new_size}")
+            index = list(index)
+            index[dim] = index[dim] * step + start
+            return index
+
+        return cls(data=x, size=new_size, reindex=reindex)
+
     @classmethod
     def normalize_start_end(
         cls, x: IRNode, dim: int, start: int, end: int
@@ -3571,9 +5104,19 @@ class SliceView(View):
         sizevars = V.graph.sizevars
         dim_size = x.get_size()[dim]
 
-        if any(free_unbacked_symbols(x) for x in (start, end, dim_size)):
-            min_func = sympy.Min
-            max_func = sympy.Max
+        if (
+            symbolic_shapes_config.backed_size_oblivious
+            or any(free_unbacked_symbols(x) for x in (start, end, dim_size))
+            or any(
+                x.has(sympy.Min, sympy.Max, Min, Max)
+                for x in (start, end, dim_size)
+                if isinstance(x, Expr)
+            )
+        ):
+            # Avoid hint-based comparisons for size-oblivious and unbacked bounds;
+            # preserve symbolic Min/Max already present in the inputs.
+            min_func = Min
+            max_func = Max
         else:
             min_func = sizevars.evaluate_min
             max_func = sizevars.evaluate_max
@@ -3590,8 +5133,8 @@ class SliceView(View):
             return clamped_full
 
         def clamp_wrap(
-            val: Union[int, None], lower: int, upper: int, default: Union[Expr, int]
-        ) -> Union[Expr, int]:
+            val: int | None, lower: int, upper: int, default: Expr | int
+        ) -> Expr | int:
             if val is None:
                 # TODO(rec): can this really happen?
                 return default
@@ -3613,7 +5156,8 @@ class SliceView(View):
         clamp: bool = True,
     ) -> IRNode:
         step = sympy.expand(step)
-        assert isinstance(step, Expr) or step > 0, step
+        if not (isinstance(step, Expr) or step > 0):
+            raise AssertionError(step)
         try:
             if start == 0 and end >= 2**63 - 1 and step == 1:
                 return x
@@ -3645,16 +5189,8 @@ class SliceView(View):
             )
             return ReinterpretView(data=storage, layout=new_layout)
 
-        def reindex(
-            index: Sequence[Expr],
-        ) -> Sequence[Expr]:
-            assert len(index) == len(new_size), f"wrong ndim {index} {new_size}"
-            index = list(index)
-            index[dim] = index[dim] * step + start
-            return index
-
         # redirect to a generic view
-        return SliceView(data=x, size=new_size, reindex=reindex)
+        return cls.create_with_size(x, dim, start, new_size[dim], step)
 
 
 @ir_dataclass
@@ -3665,10 +5201,10 @@ class BaseConstant(IRNode):
     def get_size(self) -> Sequence[Expr]:
         return ()
 
-    def get_device(self) -> Optional[torch.device]:
+    def get_device(self) -> torch.device | None:
         return self.device
 
-    def get_origin_node(self) -> Optional[torch.fx.Node]:
+    def get_origin_node(self) -> torch.fx.Node | None:
         return None
 
     def get_reads(self) -> OrderedSet[Dep]:
@@ -3687,7 +5223,7 @@ class Constant(BaseConstant):
 
         return loader
 
-    def realize(self) -> Optional[str]:
+    def realize(self) -> str | None:
         pass
 
     def constant_to_device(self, device: torch.device) -> IRNode:
@@ -3724,21 +5260,21 @@ def is_contiguous_strides_for_shape(
         ) and not V.graph.sizevars.statically_known_equals(y, expected_stride_max):
             return False
 
-        expected_stride_max *= sympy.Max(1, x)
+        expected_stride_max *= Max(1, x)
         expected_stride *= x
 
     return True
 
 
 def get_align_for_dtype(dtype: torch.dtype) -> int:
-    return config.padding_alignment_bytes // dtype.itemsize
+    return max(1, config.padding_alignment_bytes // dtype.itemsize)
 
 
 class OutputSpec:
     """Abstract base for Layout, MultiOutputLayout, NoneLayout.
     Represents the memory layout of the output of an Operation."""
 
-    def get_device(self) -> Optional[torch.device]:
+    def get_device(self) -> torch.device | None:
         raise NotImplementedError(type(self).__name__)
 
     def storage_size(self) -> int:
@@ -3763,8 +5299,8 @@ class Layout(OutputSpec):
         self,
         device: torch.device,
         dtype: torch.dtype,
-        size: Sequence[Expr],
-        stride: Optional[Sequence[Expr]] = None,
+        size: Sequence[_IntLike],
+        stride: Sequence[Expr] | None = None,
         offset: Expr = Integer(0),
         is_pinned: bool = False,
     ) -> None:
@@ -3773,23 +5309,24 @@ class Layout(OutputSpec):
         # pyrefly: ignore [read-only]
         self.device = device
         self.dtype = dtype
-        assert len(size) == len(stride), f"size={size}, stride={stride}"
-        assert all(isinstance(s, (Expr, int)) for s in size)
+        if len(size) != len(stride):
+            raise AssertionError(f"size={size}, stride={stride}")
+        if not all(isinstance(s, _IntLike) for s in size):
+            raise AssertionError("Expected all(isinstance(s, _IntLike) for s in size)")
         self._size = size
         self._stride = stride
         self._offset = offset
         self.is_pinned = is_pinned
         # is_pinned implies cpu
-        assert (not self.is_pinned) or (self.device.type == "cpu"), (
-            "Only CPU tensors can be pinned"
-        )
+        if not ((not self.is_pinned) or (self.device.type == "cpu")):
+            raise AssertionError("Only CPU tensors can be pinned")
 
     @property
-    def size(self) -> Sequence[Expr]:
+    def size(self) -> Sequence[_IntLike]:
         return self._size
 
     @size.setter
-    def size(self, value: Sequence[Expr]) -> None:
+    def size(self, value: Sequence[_IntLike]) -> None:
         self._size = value
 
     @property
@@ -3868,14 +5405,51 @@ class Layout(OutputSpec):
                 return False
         return True
 
-    def is_stride_ordered(self, order: Sequence[int]) -> bool:
-        assert len(self.stride) == len(order)
+    @staticmethod
+    def _stride_expr_ge_or_false(
+        left: _IntLike, right: _IntLike, *, layout_sizes: Sequence[_IntLike] = ()
+    ) -> bool:
+        """
+        Returns true if left is symbolically greater than or equal to right,
+        assuming both expressions are tensor strides. layout_sizes must describe
+        this same layout; the ordering need only hold for its nonempty instances,
+        whose dimensions are positive.
+        """
+        sizevars = V.graph.sizevars
+        if sizevars.guard_or_false(sympy.Eq(right, 0)):
+            return True
+        if sizevars.guard_or_false(sympy.Eq(left, 0)):
+            return False
+        # Prove unbacked divisibility structurally, and keep SymPy from
+        # introducing reciprocal powers into any backed-symbol guard.
+        if sizevars.guard_or_false(sympy.Ge(left, right)):
+            return True
+        if sizevars.statically_known_multiple_of(left, right):
+            quotient = FloorDiv(left, right)
+            # Stronger divisibility proofs must not imply stronger ordering facts.
+            # For left=256*u0 and right=256, divisibility holds even when u0=0,
+            # but left >= right does not. Require a positive quotient unless it
+            # equals a dimension of this same tensor. Then u0=0 makes it empty,
+            # where stride ordering is irrelevant: there are no elements to access.
+            # Every nonempty instance has u0>=1, so left >= right holds.
+            if sizevars.statically_known_gt(quotient, 0) or any(
+                sizevars.statically_known_equals(quotient, size)
+                for size in layout_sizes
+            ):
+                return True
+        return sizevars.statically_known_gt(left, 0) and sizevars.guard_or_false(
+            sympy.Eq(Mod(left, right), 0)
+        )
 
-        # ignore dimensions of size 1, they dont affect layout
+    def is_stride_ordered(self, order: Sequence[int]) -> bool:
+        if len(self.stride) != len(order):
+            raise AssertionError("Expected len(self.stride) == len(order)")
+
+        # ignore dimensions of size 1, they don't affect layout
         non_1_indices = [
             i
             for i, dim in enumerate(self.size)
-            if V.graph.sizevars.optimization_hint(dim, fallback=2) != 1
+            if not V.graph.sizevars.statically_known_equals(dim, 1)
         ]
 
         stride = [self.stride[i] for i in non_1_indices]
@@ -3894,12 +5468,13 @@ class Layout(OutputSpec):
             stride_ordered[order[i]] = stride[i]
         # check if it is in ascending order
         for i in range(len(order) - 1):
-            expr = stride_ordered[i] > stride_ordered[i + 1]
-            if not isinstance(expr, bool):
-                expr = V.graph._shape_env.evaluate_expr(
-                    stride_ordered[i] > stride_ordered[i + 1], size_oblivious=True
-                )
-            if expr:
+            left = stride_ordered[i]
+            right = stride_ordered[i + 1]
+            if V.graph.sizevars.guard_or_false(sympy.Eq(left, right)):
+                continue
+            if self._stride_expr_ge_or_false(left, right, layout_sizes=self.size):
+                return False
+            if not self._stride_expr_ge_or_false(right, left, layout_sizes=self.size):
                 return False
         return True
 
@@ -3943,10 +5518,10 @@ class Layout(OutputSpec):
 
         shape_env = V.graph._shape_env if hasattr(V.graph, "_shape_env") else None
 
-        def contains_unbacked_symints(expr: sympy.Expr | int) -> bool:
+        def contains_unbacked_symints(expr: Expr | int) -> bool:
             if shape_env is None:
                 return False
-            if not isinstance(expr, sympy.Expr):
+            if not isinstance(expr, Expr):
                 return False
             return any(shape_env.is_unbacked_symint(s) for s in expr.free_symbols)
 
@@ -3972,7 +5547,7 @@ class Layout(OutputSpec):
                 isinstance(stride, (int, sympy.Integer))
                 and stride > config.padding_stride_threshold
                 and stride % align != 0
-            ) or (isinstance(stride, sympy.Expr) and config.pad_dynamic_shapes)
+            ) or (isinstance(stride, Expr) and config.pad_dynamic_shapes)
             new_strides[idx] = stride
             if require_padding:
                 new_strides[idx] = ceildiv(stride, align) * align
@@ -3989,8 +5564,10 @@ class Layout(OutputSpec):
         return new_strides
 
     def pad_strides(self) -> None:
-        assert isinstance(self, FlexibleLayout), type(self)
-        assert self.stride is not None
+        if not isinstance(self, FlexibleLayout):
+            raise AssertionError(type(self))
+        if self.stride is None:
+            raise AssertionError("Expected self.stride is not None")
         self.stride = self._pad_strides(self.stride, self.size, self.dtype)
 
     def should_pad_strides(self) -> bool:
@@ -4012,9 +5589,8 @@ class Layout(OutputSpec):
         )
 
     def make_indexer(self) -> Callable[[Sequence[Expr]], Expr]:
-        assert FlexibleLayout.allow_indexing, (
-            f"convert {type(self).__name__} to FixedLayout first"
-        )
+        if not FlexibleLayout.allow_indexing:
+            raise AssertionError(f"convert {type(self).__name__} to FixedLayout first")
         return self.as_fixed().make_indexer()
 
     def __eq__(self, other: object) -> bool:
@@ -4086,7 +5662,8 @@ class FlexibleLayout(Layout):
         In this format, channels last would be:
             [1, 3, 2, 0]
         """
-        assert OrderedSet(range(len(sizes))) == OrderedSet(order), (sizes, order)
+        if OrderedSet(range(len(sizes))) != OrderedSet(order):
+            raise AssertionError((sizes, order))
         next_stride = sympy.S.One
         strides = [None] * len(order)
 
@@ -4103,7 +5680,10 @@ class FlexibleLayout(Layout):
         In this format, channels last would be:
             [3, 0, 2, 1]
         """
-        assert OrderedSet(range(len(sizes))) == OrderedSet(order)
+        if OrderedSet(range(len(sizes))) != OrderedSet(order):
+            raise AssertionError(
+                "Expected OrderedSet(range(len(sizes))) == OrderedSet(order)"
+            )
         fill_order = stride_order2fill_order(order)
         return FlexibleLayout.fill_ordered(sizes, fill_order)
 
@@ -4144,8 +5724,9 @@ class FlexibleLayout(Layout):
         For example, if given stride is [1000, 1, 100, 10],
         the fill order should be [1, 3, 2, 0]
         """
-        assert len(sizes) == len(stride)
-        stride = [V.graph.sizevars.size_hint_or_throw(x) for x in stride]
+        if len(sizes) != len(stride):
+            raise AssertionError("Expected len(sizes) == len(stride)")
+        stride = V.graph.sizevars.guarding_hints_or_throw(stride)
         fill_order = sorted(range(len(stride)), key=stride.__getitem__)
         return FlexibleLayout.fill_ordered(sizes, fill_order)
 
@@ -4249,16 +5830,17 @@ class FlexibleLayout(Layout):
         for unbacked_only in [True, False]:
             old_free_symbols = self.initial_free_symbols[(name, unbacked_only)]
             new_free_symbols = OrderedSet(get_free_symbols(value, unbacked_only))
-            assert new_free_symbols == old_free_symbols, (
-                f"Expected free symbols unchanged, but got {new_free_symbols} vs {old_free_symbols}"
-            )
+            if new_free_symbols != old_free_symbols:
+                raise AssertionError(
+                    f"Expected free symbols unchanged, but got {new_free_symbols} vs {old_free_symbols}"
+                )
 
     def __init__(
         self,
         device: torch.device,
         dtype: torch.dtype,
         size: Sequence[Expr],
-        stride_order: Optional[Sequence[Union[int, Integer]]] = None,
+        stride_order: Sequence[int | Integer] | None = None,
         is_pinned: bool = False,
     ) -> None:
         if stride_order:
@@ -4273,9 +5855,13 @@ class FlexibleLayout(Layout):
 
 
 class NonOwningLayout(Layout):
-    """Is a view into the storage of another tensor"""
+    """Layout for a named buffer that aliases another tensor or view.
 
-    def __init__(self, view: Union[BaseView, TensorBox]) -> None:
+    This layout does not add a view transformation. ``view`` is the logical
+    tensor being aliased and carries any view-specific layout metadata.
+    """
+
+    def __init__(self, view: BaseView | TensorBox) -> None:
         layout = view.get_layout()
         super().__init__(
             layout.device,
@@ -4300,11 +5886,14 @@ class NonOwningLayout(Layout):
     def get_free_symbol_uses(
         self, unbacked_only: bool = False
     ) -> OrderedSet[sympy.Symbol]:
-        assert isinstance(self.view, ReinterpretView)
+        if not isinstance(self.view, ReinterpretView):
+            raise AssertionError("Expected isinstance(self.view, ReinterpretView)")
         box = self.view.data
-        assert isinstance(box, StorageBox), type(box)
+        if not isinstance(box, StorageBox):
+            raise AssertionError(type(box))
         input_buffer = box.data
-        assert isinstance(input_buffer, Buffer), type(box)
+        if not isinstance(input_buffer, Buffer):
+            raise AssertionError(type(box))
         return input_buffer.layout.get_free_symbol_uses(unbacked_only)
 
 
@@ -4329,7 +5918,7 @@ class CommBufferLayout(FixedLayout):
 
     def __init__(
         self,
-        layout: Union[FlexibleLayout, FixedLayout],
+        layout: FlexibleLayout | FixedLayout,
         comm_buffer_type: CommBufferType,
         group_name: str,
     ):
@@ -4356,7 +5945,7 @@ class NoneLayout(OutputSpec):
     # If you have an ir.Node with NoneLayout, you probably need to setup
     # dependencies manually in scheduler
 
-    device: Optional[torch.device]
+    device: torch.device | None
     size: list[int] = dataclasses.field(default_factory=lambda: [0])
     stride: list[int] = dataclasses.field(default_factory=lambda: [0])
 
@@ -4366,11 +5955,19 @@ class NoneLayout(OutputSpec):
     def as_fixed(self) -> OutputSpec:
         return self
 
-    def get_device(self) -> Optional[torch.device]:
+    def get_device(self) -> torch.device | None:
         return self.device
 
 
 class MutationLayoutSHOULDREMOVE(Layout):
+    """Layout for an operation that writes into an existing tensor or view.
+
+    A buffer with this layout does not own a new allocation or add a view
+    transformation. ``target`` is the logical mutation destination and carries
+    any view-specific layout metadata. ``get_buffer()`` unwraps it to the buffer
+    whose storage is mutated.
+    """
+
     def __init__(self, target: IRNode) -> None:
         super().__init__(
             target.get_device_or_error(),
@@ -4394,7 +5991,7 @@ class MutationLayoutSHOULDREMOVE(Layout):
         return self.real_layout().storage_size()
 
     def get_buffer(self) -> Buffer:
-        def unwrap_views(target: Any) -> Any:
+        def unwrap_views(target: object) -> object:
             if isinstance(target, MutationLayoutSHOULDREMOVE):
                 return unwrap_views(target.target)
             if isinstance(target, BaseView):
@@ -4404,13 +6001,41 @@ class MutationLayoutSHOULDREMOVE(Layout):
             return target
 
         result = unwrap_views(self.target)
-        assert isinstance(result, Buffer), type(result)
+        if not isinstance(result, Buffer):
+            raise AssertionError(type(result))
         return result
 
     def real_layout(self) -> Layout:
         layout = self.get_buffer().layout
-        assert isinstance(layout, Layout)
+        if not isinstance(layout, Layout):
+            raise AssertionError("Expected isinstance(layout, Layout)")
         return layout
+
+    @staticmethod
+    def _reads_only_where_it_writes(node: Pointwise, dst: IRNode) -> bool:
+        """
+        Whether the kernel that computes node, storing straight into dst's
+        buffer, reads that buffer only at the element it writes: x + y does,
+        x + x.flip(0) does not. This is the same index rule that
+        Scheduler.fusable_weak_dep applies to a read and a later in-place write
+        of the same buffer.
+        """
+        name = dst.get_name()
+        if name not in node.get_read_names():
+            return True
+        with patch.object(FlexibleLayout, "allow_indexing", True):
+            loader, indexer = node.make_loader(), dst.make_indexer()
+
+            def body(index: Sequence[Expr]) -> None:
+                ops.store(name, indexer(index), loader(index))
+
+            read_writes = extract_read_writes(body, node.get_size())
+        (write,) = read_writes.writes
+        return all(
+            isinstance(read, dependencies.MemoryDep) and read.index == write.index
+            for read in read_writes.reads
+            if read.name == name
+        )
 
     @classmethod
     def realize_into(
@@ -4433,6 +6058,20 @@ class MutationLayoutSHOULDREMOVE(Layout):
         # dst, we can alias src to dst.
         src.realize_hint()
 
+        if unsafe_alias:
+            # The kernel that computes src would write dst itself. Unless it is
+            # a pointwise one that reads dst only where it writes, compute src
+            # into a buffer of its own and copy that into dst.
+            loops = src.data if isinstance(src, StorageBox) else src
+            if isinstance(loops, ComputedBuffer):
+                loops = loops.data
+            if not (
+                isinstance(loops, Pointwise)
+                and cls._reads_only_where_it_writes(loops, dst)
+            ):
+                src.realize()
+                unsafe_alias = False
+
         if not unsafe_alias:
             node = Pointwise.create(
                 device=src.get_device(),
@@ -4443,12 +6082,17 @@ class MutationLayoutSHOULDREMOVE(Layout):
                     for a, b in zip(src.get_size(), dst.get_size())
                 ],
             )
-            assert isinstance(node, (BaseView, MutableBox))
+            if not isinstance(node, (BaseView, MutableBox)):
+                raise AssertionError(
+                    "Expected isinstance(node, (BaseView, MutableBox))"
+                )
             src = node.data
 
         src.realize()
-        assert hasattr(src, "data"), src
-        assert isinstance(src.data.layout, FlexibleLayout), type(src.data.layout)
+        if not hasattr(src, "data"):
+            raise AssertionError(src)
+        if not isinstance(src.data.layout, FlexibleLayout):
+            raise AssertionError(type(src.data.layout))
         src.data.layout = MutationLayoutSHOULDREMOVE(dst)
         return src.data
 
@@ -4463,8 +6107,9 @@ class MutationLayoutSHOULDREMOVE(Layout):
 class Buffer(IRNode, CodegenSymbol):
     # Name is sometimes None; e.g., ForceInPlace, where there isn't
     # a meaningful name
-    name: Optional[str]
+    name: str | None
     layout: OutputSpec
+    ordering_only: ClassVar[bool] = False
 
     # Multi-output buffers will define 'outputs: List[Buffer]'. Confusingly,
     # MultiOutput does NOT define this!
@@ -4477,18 +6122,22 @@ class Buffer(IRNode, CodegenSymbol):
         return self.get_layout().make_indexer()
 
     def get_name(self) -> str:
-        assert self.name, self
+        if not self.name:
+            raise AssertionError(self)
         return self.name
 
-    def get_example(self) -> Union[torch.Tensor, torch.SymInt]:
+    def get_buffer_name(self) -> str | None:
+        return self.name
+
+    def get_example(self) -> torch.Tensor | torch.SymInt:
         if isinstance(self.layout, Layout):
             return self.layout.get_example()
         raise NotImplementedError(type(self.layout).__name__)
 
-    def get_device(self) -> Optional[torch.device]:
+    def get_device(self) -> torch.device | None:
         return self.get_output_spec().get_device()
 
-    def get_defining_op(self) -> Optional[Operation]:
+    def get_defining_op(self) -> Operation | None:
         return None
 
     @property
@@ -4527,21 +6176,25 @@ class Buffer(IRNode, CodegenSymbol):
     def freeze_layout_with_stride_order(
         self, order: Sequence[int], allow_padding: bool = False
     ) -> None:
-        assert isinstance(self.layout, FlexibleLayout), type(self.layout)
+        if not isinstance(self.layout, FlexibleLayout):
+            raise AssertionError(type(self.layout))
         self.layout = self.layout.as_stride_order(order, allow_padding=allow_padding)
 
     def freeze_layout_with_fill_order(self, order: Sequence[int]) -> None:
-        assert isinstance(self.layout, FlexibleLayout), type(self.layout)
+        if not isinstance(self.layout, FlexibleLayout):
+            raise AssertionError(type(self.layout))
         self.layout = self.layout.as_fill_order(order)
 
     def freeze_layout_with_same_order(self, stride: Sequence[int]) -> None:
-        assert isinstance(self.layout, FlexibleLayout), type(self.layout)
+        if not isinstance(self.layout, FlexibleLayout):
+            raise AssertionError(type(self.layout))
         self.layout = self.layout.as_same_order(stride)
 
     def freeze_layout_with_exact_strides(
         self, exact_strides: Sequence[int], allow_padding: bool = False
     ) -> None:
-        assert isinstance(self.layout, FlexibleLayout), type(self.layout)
+        if not isinstance(self.layout, FlexibleLayout):
+            raise AssertionError(type(self.layout))
         self.layout = self.layout.as_exact_strides(
             exact_strides, allow_padding=allow_padding
         )
@@ -4560,7 +6213,7 @@ class Buffer(IRNode, CodegenSymbol):
 
         return loader
 
-    def codegen_reference(self, writer: Optional[IndentedBuffer] = None) -> str:
+    def codegen_reference(self, writer: IndentedBuffer | None = None) -> str:
         return self.get_name()
 
     def decide_layout(self) -> None:
@@ -4588,7 +6241,7 @@ class Buffer(IRNode, CodegenSymbol):
     def get_unbacked_symbol_defs(self) -> OrderedSet[sympy.Symbol]:
         return OrderedSet()
 
-    def realize(self) -> Optional[str]:
+    def realize(self) -> str | None:
         pass
 
     def should_allocate(self) -> bool:
@@ -4629,7 +6282,7 @@ class DonatedBuffer(InputBuffer):
 
 
 class ConstantBuffer(InputBuffer):
-    override_device: Optional[torch.device] = None
+    override_device: torch.device | None = None
 
     def make_loader(self) -> Callable[[Sequence[Expr]], OpsValue]:
         def loader(index: Sequence[Expr]) -> OpsValue:
@@ -4658,7 +6311,7 @@ class NoneAsConstantBuffer(IRNode):
     ) -> OrderedSet[sympy.Symbol]:
         return OrderedSet()
 
-    def codegen_reference(self, writer: Optional[IndentedBuffer] = None) -> str:
+    def codegen_reference(self, writer: IndentedBuffer | None = None) -> str:
         return V.graph.wrapper_code.none_str
 
     def get_output_spec(self) -> OutputSpec:
@@ -4678,11 +6331,24 @@ class ShapeAsConstantBuffer(IRNode):
     ) -> OrderedSet[sympy.Symbol]:
         return get_free_symbols(self.expr, unbacked_only)
 
-    def codegen_reference(self, writer: Optional[IndentedBuffer] = None) -> str:
+    def codegen_reference(self, writer: IndentedBuffer | None = None) -> str:
         return V.graph.wrapper_code.codegen_sizevar(self.expr)
 
     def has_tensor_output(self) -> bool:
         return False
+
+
+@dataclasses.dataclass(frozen=True)
+class ExtraIndexingConstraints:
+    """Extra indexing constraints appended during simplify_and_reorder.
+
+    Produced by the cpp fusion path to force compatible index/reduce ranges
+    across scheduler nodes, then threaded through simplify_and_reorder and
+    recompute_size_and_body. Replaces a bare tuple[VarRanges, list[Expr]].
+    """
+
+    ranges: VarRanges
+    exprs: list[sympy.Expr]
 
 
 @ir_dataclass(frozen=False)
@@ -4695,19 +6361,32 @@ class ComputedBuffer(OperationBuffer):
     _force_realize: ClassVar[bool] = False
 
     # fields for split reduction
-    _split_size: Optional[int] = None
-    _original_inner_fn: Optional[Callable[..., Any]] = None
-    _original_ranges: Optional[Sequence[_IntLike]] = None
-    _original_reduction_ranges: Optional[Sequence[_IntLike]] = None
+    _split_size: int | None = None
+    _original_inner_fn: Callable[..., Any] | None = None
+    _original_ranges: Sequence[_IntLike] | None = None
+    _original_reduction_ranges: Sequence[_IntLike] | None = None
+    # See Reduction.create_multilayer_split_as_grid.
+    _grid_split_factor: int | None = None
 
     @contextlib.contextmanager
-    def with_original_inner_fn(self) -> Iterator[None]:
-        assert self._split_size is not None
-        assert self._original_inner_fn is not None
-        assert self._original_ranges is not None
-        assert self._original_reduction_ranges is not None
+    def with_original_inner_fn(self, layout: Layout) -> Iterator[None]:
+        if self._split_size is None:
+            raise AssertionError("Expected self._split_size is not None")
+        if self._original_inner_fn is None:
+            raise AssertionError("Expected self._original_inner_fn is not None")
+        if self._original_ranges is None:
+            raise AssertionError("Expected self._original_ranges is not None")
+        if self._original_reduction_ranges is None:
+            raise AssertionError("Expected self._original_reduction_ranges is not None")
+        if not V.graph.sizevars.statically_known_list_equals(
+            layout.size, self._original_ranges
+        ):
+            raise AssertionError(
+                f"Expected layout size {self._original_ranges}, got {layout.size}"
+            )
 
-        assert isinstance(self.data, Reduction), f"{type(self.data)}"
+        if not isinstance(self.data, Reduction):
+            raise AssertionError(f"{type(self.data)}")
         old_data = self.data
         old_layout = self.layout
         try:
@@ -4720,20 +6399,24 @@ class ComputedBuffer(OperationBuffer):
                 reduction_type=old_data.reduction_type,
                 src_dtype=old_data.src_dtype,
                 reduction_hint=old_data.reduction_hint,
+                strict_reduction_multirow=old_data.strict_reduction_multirow,
+                strict_reduction_rblock=old_data.strict_reduction_rblock,
             )
             self.data = new_data
-            # this layout does not matter since we skip tl.store
-            # later
+            # Give the reconstructed store the second stage's output layout.
             self.layout = FixedLayout(
                 old_data.device,
                 old_data.dtype,
                 self._original_ranges,
+                layout.stride,
+                layout.offset,
             )
             self.get_default_sizes_body.clear_cache(self)
             yield
         finally:
             self.data = old_data
             self.layout = old_layout
+            self.get_default_sizes_body.clear_cache(self)
 
     @staticmethod
     @contextlib.contextmanager
@@ -4745,7 +6428,7 @@ class ComputedBuffer(OperationBuffer):
         finally:
             ComputedBuffer._force_realize = old_value
 
-    def get_computed_buffer_name(self) -> Optional[str]:
+    def get_computed_buffer_name(self) -> str | None:
         """
         Returns self.name if it exists, otherwise returns the name of the data node if that exists.
         If neither exist, returns None.
@@ -4831,10 +6514,11 @@ class ComputedBuffer(OperationBuffer):
         if isinstance(self.data, (Reduction, Scan, Sort)):
             return partial(self.data.store_reduction, self.name, indexer)
         else:
-            assert isinstance(self.data, Pointwise), type(self.data)
+            if not isinstance(self.data, Pointwise):
+                raise AssertionError(type(self.data))
             return partial(self.data.store_output, self.name, indexer)
 
-    def get_fill_order(self) -> Optional[list[int]]:
+    def get_fill_order(self) -> list[int] | None:
         """
         If our layout is still flexible, try to determine the stride order based on stride orders of reads.
 
@@ -4849,10 +6533,13 @@ class ComputedBuffer(OperationBuffer):
             reads = self.get_read_writes().reads
             # only consider reads to buffer of same size
             # ignore StarDeps because they don't contribute stride information
-            assert all(
+            if not all(
                 isinstance(r, (dependencies.StarDep, dependencies.MemoryDep))
                 for r in reads
-            )
+            ):
+                raise AssertionError(
+                    "Expected all( isinstance(r, (dependencies.StarDep, dependencies.MemoryDep)) for r in reads )"
+                )
             reads = [
                 sympy_subs(r.index, {v: sympy.S.Zero for v in reduction_vars if v != 0})
                 for r in reads
@@ -4892,12 +6579,14 @@ class ComputedBuffer(OperationBuffer):
         args, var_ranges = dependencies.index_vars_squeeze(
             self.get_pointwise_size(), self.get_reduction_size(), prefix="q"
         )
-        with patch.object(ConstantBuffer, "override_device", self.get_device()):
+        device = self.get_device_or_error()
+        with patch.object(ConstantBuffer, "override_device", device):
             body = LoopBody(
                 self.get_store_function(),
                 (args if self.get_reduction_type() else args[:1]),
                 var_ranges,
                 *args,
+                device=device,
             )
         index_vars = []
         reduce_vars: list[Any] = []
@@ -4905,20 +6594,22 @@ class ComputedBuffer(OperationBuffer):
         reduce_size = []
         for v, s in var_ranges.items():
             if v in args[0]:
-                assert not reduce_vars
+                if reduce_vars:
+                    raise AssertionError("Expected not reduce_vars")
                 index_vars.append(v)
                 index_size.append(s)
             else:
-                assert v in args[1]
+                if v not in args[1]:
+                    raise AssertionError("Expected v in args[1]")
                 reduce_vars.append(v)
                 reduce_size.append(s)
         return (index_size, reduce_size), body, (index_vars, reduce_vars)
 
     def simplify_and_reorder(
         self,
-        extra_indexing_constraints: Optional[tuple[dict[Any, Any], list[Any]]] = None,
-        recompute_sizes_body_func: Optional[Callable[..., Any]] = None,
-    ) -> tuple[tuple[list[Expr], list[Expr]], Optional[LoopBody]]:
+        extra_indexing_constraints: ExtraIndexingConstraints | None = None,
+        recompute_sizes_body_func: Callable[..., Any] | None = None,
+    ) -> tuple[tuple[list[Expr], list[Expr]], LoopBody | None]:
         """
         This is a main place where we do loop transformations in a
         backend-agnostic way.
@@ -4953,23 +6644,17 @@ class ComputedBuffer(OperationBuffer):
 
         index_formulas = [*body.indexing_exprs.values()]
         if extra_indexing_constraints is not None:
-            assert (
-                isinstance(extra_indexing_constraints, tuple)
-                and len(extra_indexing_constraints) == 2
-            )
-            extra_indexing_ranges, extra_indexing_expr = extra_indexing_constraints
-            assert isinstance(extra_indexing_ranges, dict), type(extra_indexing_ranges)
-            assert isinstance(extra_indexing_expr, list), type(extra_indexing_expr)
-            assert all(isinstance(f, Expr) for f in extra_indexing_expr)
-
             expected_var_ranges = body.var_ranges
-            assert expected_var_ranges == extra_indexing_ranges, (
-                expected_var_ranges,
-                extra_indexing_ranges,
-            )
+            if expected_var_ranges != extra_indexing_constraints.ranges:
+                raise AssertionError(
+                    (
+                        expected_var_ranges,
+                        extra_indexing_constraints.ranges,
+                    )
+                )
             # remove already existing expressions
             extra_indexing_expr = [
-                e for e in extra_indexing_expr if e not in index_formulas
+                e for e in extra_indexing_constraints.exprs if e not in index_formulas
             ]
             index_formulas += extra_indexing_expr
 
@@ -5070,8 +6755,8 @@ class ComputedBuffer(OperationBuffer):
         index_vars: Sequence[sympy.Symbol],
         support_vars: Sequence[sympy.Symbol],
         sizes: Sequence[int],
-        memory_addrs: list[sympy.Expr],
-        priority_idx: Optional[list[int]] = None,
+        memory_addrs: list[Expr],
+        priority_idx: list[int] | None = None,
     ) -> tuple[
         list[int],
         Callable[[Sequence[int]], Sequence[int]],
@@ -5090,9 +6775,12 @@ class ComputedBuffer(OperationBuffer):
                 V.graph.sizevars.stride_hints(expr, index_vars, support_vars)
                 for expr in memory_addrs
             ]
-            assert len(strides) == len(memory_addrs) and len(strides[0]) == len(
-                index_vars
-            )
+            if not (
+                len(strides) == len(memory_addrs) and len(strides[0]) == len(index_vars)
+            ):
+                raise AssertionError(
+                    "Expected len(strides) == len(memory_addrs) and len(strides[0]) == len( index_vars )"
+                )
             order = list(reversed(pick_loop_order(strides, sizes, priority_idx)))
         except Exception:
             if config.debug:
@@ -5111,7 +6799,7 @@ class ComputedBuffer(OperationBuffer):
     def get_reduction_size(self) -> Sequence[Expr]:
         return self.data.get_reduction_size()
 
-    def get_reduction_type(self) -> Optional[str]:
+    def get_reduction_type(self) -> str | None:
         return self.data.get_reduction_type()
 
     def is_no_op(self) -> bool:
@@ -5125,17 +6813,43 @@ class ComputedBuffer(OperationBuffer):
         return self.data.constant_to_device(device)
 
 
+@dataclasses.dataclass(frozen=True)
+class FinalizeCodegenResult:
+    """Structured result from TemplateBuffer._finalize_codegen for external backends."""
+
+    source: str
+    imports: list[str]
+    call_preamble: list[str]
+    call_args: list[str]
+
+
+class _HasAliasingOrMutation(Protocol):
+    """Minimal view of scheduler.BaseSchedulerNode used by producer fusion.
+
+    ir.py cannot import scheduler (circular), so this documents the single
+    method consumed by has_aliasing_or_mutation_for_producer_fusion instead
+    of typing the argument as Any.
+    """
+
+    def has_aliasing_or_mutation(self) -> bool: ...
+
+
 class TemplateBuffer(OperationBuffer):
     """
-    Represents a Triton (in the future other type) of template operator
-    that we can fuse an epilogue onto.
+    Base class for template operators that support epilogue and prologue fusion.
+    Subclasses: TritonTemplateBuffer (built-in Triton templates),
+    HelionTemplateBuffer (Helion kernels), etc.
     """
 
     def __init__(
         self,
         layout: OutputSpec,
         inputs: Sequence[IRNode],
-        make_kernel_render: Optional[Callable[..., Any]],
+        make_kernel_render: Callable[..., Any] | None,
+        mutated_inputs: Iterable[IRNode] | None = None,
+        load_input_fusion_allowed_inputs: OrderedSet[str] | None = None,
+        store_output_fusion_allowed_inputs: OrderedSet[str] | None = None,
+        named_inputs: dict[str, IRNode] | None = None,
     ) -> None:
         super().__init__(name=None, layout=layout)
         self.inputs = InputsKernel.unwrap_storage(inputs)
@@ -5143,44 +6857,122 @@ class TemplateBuffer(OperationBuffer):
         self.name = V.graph.register_buffer(self)
         V.graph.register_operation(self)
         # Annotations dict for storing metadata (e.g., KernelTemplateChoice)
-        self.annotations: dict[str, Any] = {}
+        self.annotations: dict[str, object] = {}
+
+        # Output buffer names eligible for epilogue fusion.
+        # Maps buffer name → kernel parameter name (e.g. "buf3" → "result").
+        self.epilogue_fusable_outputs: dict[str, str] = {}
+        # For multi-output kernels: maps child buffer name → MultiOutput
+        # node.  Used by call_kernel to emit tuple-unpacking lines.
+        self._multi_output_children: dict[str, MultiOutput] = {}
+        # Maps kernel parameter name → IRNode for each tensor input.
+        # Used by ExternalTritonTemplateKernel to set up prologue fusion and
+        # by HelionTemplateBuffer to resolve call arguments.
+        self._named_inputs: dict[str, IRNode] = (
+            dict(named_inputs) if named_inputs else {}
+        )
+
+        # Inputs that the kernel mutates in-place
+        self.mutated_inputs = mutated_inputs
+        self.mutation_outputs: list[MutationOutput] = []
+        if mutated_inputs is not None:
+            first_input = self.inputs[0]
+            if not isinstance(first_input, IRNode):
+                raise AssertionError(type(first_input))
+            device = first_input.get_device()
+            self.mutation_outputs = [
+                MutationOutput(NoneLayout(device=device), buf, self)
+                for buf in mutated_inputs
+            ]
+        # Input buffer names eligible for producer fusion, separated by where
+        # the producer code is emitted inside the template.
+        self.load_input_fusion_allowed_inputs: OrderedSet[str] = (
+            load_input_fusion_allowed_inputs or OrderedSet()
+        )
+        self.store_output_fusion_allowed_inputs: OrderedSet[str] = (
+            store_output_fusion_allowed_inputs or OrderedSet()
+        )
+        # Per-template overrides; None falls back to the corresponding global flag.
+        # Prologue controls load-input producer fusion. Epilogue controls both
+        # downstream consumer fusion and store-output producer fusion.
+        self.allow_epilogue_fusion: bool | None = None
+        self.allow_prologue_fusion: bool | None = None
+
+    @property
+    def dtype(self) -> torch.dtype:
+        if isinstance(self.layout, MultiOutputLayout):
+            raise NotImplementedError(
+                "Multi-output templates do not have a single dtype"
+            )
+        return self.get_layout().dtype
 
     def get_read_writes(self) -> dependencies.ReadWrites:
         return self.extract_read_writes(normalize=True)
 
+    def _read_deps_from_inputs(self, normalize: bool) -> OrderedSet[dependencies.Dep]:
+        """Build read dependencies from all inputs."""
+        reads: OrderedSet[dependencies.Dep] = OrderedSet()
+        for inp_raw in self.inputs:
+            if not isinstance(inp_raw, (ReinterpretView, Buffer)):
+                raise AssertionError(type(inp_raw))
+            inp: ReinterpretView | Buffer = inp_raw
+            if not isinstance(inp.layout, Layout):
+                raise AssertionError(type(inp.layout))
+            inp_indexer = inp.layout.make_indexer()
+
+            def dummy(index: Sequence[Any], rindex: Sequence[Any]) -> Any:
+                if len(rindex) != 0:
+                    raise AssertionError("Expected len(rindex) == 0")
+                return ops.load(inp.get_name(), inp_indexer(index))
+
+            reads |= dependencies.extract_read_writes(
+                dummy, inp.get_size(), (), normalize=normalize
+            ).reads
+        return reads
+
     def extract_read_writes(self, normalize: bool = False) -> dependencies.ReadWrites:
+        """Extract read/write dependencies for this TemplateBuffer.
+
+        When the layout is MultiOutputLayout (multi-output templates), the
+        buffer itself has no data layout, so we cannot build an indexer.
+        Instead, synthesize a trivial write dep and derive read deps from
+        the named tensor inputs (``_named_inputs``).  For single-output
+        templates with a concrete layout, fall through to the standard path.
+        """
+        if isinstance(self.layout, MultiOutputLayout):
+            writes: OrderedSet[dependencies.Dep] = OrderedSet(
+                [
+                    dependencies.MemoryDep(
+                        self.get_name(), sympy.Integer(0), var_names=(), size=()
+                    ),
+                ]
+            )
+            return dependencies.ReadWrites(
+                reads=self._read_deps_from_inputs(normalize),
+                writes=writes,
+                index_exprs=OrderedSet(),
+                range_vars=None,
+                var_ranges=None,
+            )
+
         name = self.get_name()
         indexer = self.get_layout().make_indexer()
 
         def dummy(index: Sequence[Any], rindex: Sequence[Any]) -> Any:
-            assert len(rindex) == 0
+            if len(rindex) != 0:
+                raise AssertionError("Expected len(rindex) == 0")
             return ops.store(name, indexer(index), "fake")
 
         deps = dependencies.extract_read_writes(
             dummy, self.get_size(), (), normalize=normalize
         )
-
-        for inp in self.inputs:
-            assert isinstance(inp, (ReinterpretView, Buffer)), type(inp)
-            assert isinstance(inp.layout, Layout), type(inp.layout)
-
-            indexer = inp.layout.make_indexer()
-
-            def dummy(index: Sequence[Any], rindex: Sequence[Any]) -> Any:
-                assert len(rindex) == 0
-                # pyrefly: ignore [missing-attribute]
-                return ops.load(inp.get_name(), indexer(index))
-
-            deps.reads |= dependencies.extract_read_writes(
-                dummy, inp.get_size(), (), normalize=normalize
-            ).reads
-
+        deps.reads |= self._read_deps_from_inputs(normalize)
         return deps
 
     def get_reduction_size(self) -> Sequence[Expr]:
         return sympy.S.One
 
-    def get_reduction_type(self) -> Optional[str]:
+    def get_reduction_type(self) -> str | None:
         return None
 
     def should_allocate(self) -> bool:
@@ -5188,9 +6980,9 @@ class TemplateBuffer(OperationBuffer):
 
     def simplify_and_reorder(
         self,
-        extra_indexing_constraints: Optional[tuple[dict[Any, Any], list[Any]]] = None,
-        recompute_sizes_body_func: Optional[Callable[..., Any]] = None,
-    ) -> tuple[tuple[Sequence[Expr], list[Expr]], Optional[LoopBody]]:
+        extra_indexing_constraints: ExtraIndexingConstraints | None = None,
+        recompute_sizes_body_func: Callable[..., Any] | None = None,
+    ) -> tuple[tuple[Sequence[Expr], list[Expr]], LoopBody | None]:
         return (
             (
                 self.get_size(),
@@ -5199,15 +6991,104 @@ class TemplateBuffer(OperationBuffer):
             None,
         )
 
+    def is_multi_outputs_template(self) -> bool:
+        """Whether this template produces multiple outputs via MultiOutputLayout."""
+        return isinstance(self.layout, MultiOutputLayout)
+
+    def has_aliasing_or_mutation_for_producer_fusion(
+        self, scheduler_node: _HasAliasingOrMutation
+    ) -> bool:
+        """Return whether this template's aliasing/mutation blocks producer fusion.
+
+        The default preserves the scheduler's conservative behavior. External
+        template subclasses may override this when they can prove a producer only
+        feeds independent, non-mutated template inputs.
+        """
+        return scheduler_node.has_aliasing_or_mutation()
+
+    def _finalize_codegen(
+        self, hook_outputs: dict[str, str]
+    ) -> FinalizeCodegenResult | None:
+        """Called after epilogue/prologue subgraph codegen with rendered hook outputs.
+
+        ``hook_outputs`` maps placeholder keys (e.g. ``<STORE_OUTPUT_0>``,
+        ``<LOAD_INPUT_x>``) to the Triton code generated by Inductor for
+        each fused subgraph.
+
+        Return a ``FinalizeCodegenResult`` to provide custom source code and
+        call metadata, or ``None`` to use the default codegen path.
+        """
+        return None
+
+    @classmethod
+    def realize_template_input(cls, tb: TensorBox) -> IRNode:
+        """Realize a TensorBox, preserving MultiOutput layout (unlike ExternKernel.realize_input)."""
+        if isinstance(tb, TensorBox) and isinstance(tb.data, MultiOutput):
+            return tb.data
+        result = ExternKernel.realize_input(tb)
+        if isinstance(result, StorageBox):
+            result = result.data
+        if isinstance(result.layout, FlexibleLayout):  # type: ignore[union-attr]
+            result.freeze_layout()
+        return result
+
+    @classmethod
+    def build_multi_outputs(
+        cls,
+        template_buf: TemplateBuffer,
+        structured: object,
+        *,
+        direct_alias_at_leaf: dict[int, IRNode] | None = None,
+        on_tensor_leaf: Callable[[str, MultiOutput, list[tuple[type, int]], int], None]
+        | None = None,
+        on_non_tensor_leaf: Callable[[int], None] | None = None,
+    ) -> tuple[TensorBox, ...]:
+        """Walk a structured output tree, creating MultiOutput nodes for tensor leaves."""
+        seen_outputs: dict[int, TensorBox] = {}
+        leaf_counter = itertools.count()
+
+        def walk(output: object, indices: list[tuple[type, int]]) -> list[TensorBox]:
+            if isinstance(output, (list, tuple)):
+                results: list[TensorBox] = []
+                for i, item in enumerate(output):
+                    results.extend(walk(item, [*indices, (type(output), i)]))
+                return results
+            leaf_idx = next(leaf_counter)
+            if isinstance(output, torch.Tensor):
+                if direct_alias_at_leaf and leaf_idx in direct_alias_at_leaf:
+                    return [TensorBox.create(direct_alias_at_leaf[leaf_idx])]
+                tid = id(output)
+                if tid in seen_outputs:
+                    return [seen_outputs[tid]]
+                mo = MultiOutput(
+                    FallbackKernel.tensor_to_layout(output), template_buf, indices
+                )
+                template_buf._multi_output_children[mo.get_name()] = mo
+                if on_tensor_leaf is not None:
+                    on_tensor_leaf(mo.get_name(), mo, indices, leaf_idx)
+                # Boxed as every other lowering's result is, so that a graph
+                # output or an extern kernel input sees a realized buffer.
+                tb = TensorBox.create(mo)
+                seen_outputs[tid] = tb
+                return [tb]
+            # Non-tensor leaf (int, SymInt, None, etc.)
+            if on_non_tensor_leaf is not None:
+                on_non_tensor_leaf(leaf_idx)
+            return []
+
+        return tuple(walk(structured, []))
+
 
 class TritonTemplateBuffer(TemplateBuffer):
     def __init__(
         self,
         layout: Layout,
         inputs: Sequence[IRNode],
-        make_kernel_render: Optional[Callable[_P, _T]],
-        mutated_inputs: Optional[Iterable[IRNode]] = None,
-        allowed_prologue_inps: Optional[OrderedSet[str]] = None,
+        make_kernel_render: Callable[_P, _T] | None,
+        mutated_inputs: Iterable[IRNode] | None = None,
+        load_input_fusion_allowed_inputs: OrderedSet[str] | None = None,
+        store_output_fusion_allowed_inputs: OrderedSet[str] | None = None,
+        output_tile: tuple[int, int, int] | None = None,
     ) -> None:
         """
         NOTE:[TritonTemplates with multiple outputs]
@@ -5218,23 +7099,21 @@ class TritonTemplateBuffer(TemplateBuffer):
         We work around this by creating an extra input buffer during the lowering
         and we mark them as mutated inputs.
         """
-        super().__init__(layout, inputs, make_kernel_render)
-        self.mutated_inputs = mutated_inputs
-        self.outputs: list[Buffer] = [self]
-        if mutated_inputs is not None:
-            assert isinstance(self.inputs[0], IRNode), type(self.inputs[0])
-            device = self.inputs[0].get_device()
-            self.outputs += [
-                MutationOutput(NoneLayout(device=device), buf, self)
-                for buf in mutated_inputs
-            ]
-
-        self.allowed_prologue_inps = (
-            allowed_prologue_inps if allowed_prologue_inps else OrderedSet()
+        super().__init__(
+            layout,
+            inputs,
+            make_kernel_render,
+            mutated_inputs=mutated_inputs,
+            load_input_fusion_allowed_inputs=load_input_fusion_allowed_inputs,
+            store_output_fusion_allowed_inputs=store_output_fusion_allowed_inputs,
         )
+        if self.name is None:
+            raise AssertionError("Expected self.name is not None")
+        self.epilogue_fusable_outputs = {self.name: self.name}
+        self._output_tile = output_tile
 
-        self.subgraph_inps: Optional[list[Optional[Union[IRNode, sympy.Expr]]]] = None
-        self.subgraph_outs: Optional[list[Optional[IRNode]]] = None
+        self.subgraph_inps: list[IRNode | Expr | None] | None = None
+        self.subgraph_outs: list[IRNode | None] | None = None
 
     @cache_on_self_and_args("TritonTemplateBuffer")
     def get_free_symbol_uses(
@@ -5245,33 +7124,85 @@ class TritonTemplateBuffer(TemplateBuffer):
         subgraph_inps = self.subgraph_inps if self.subgraph_inps else []
 
         for inp in subgraph_inps:
-            if isinstance(inp, sympy.Expr):
+            if isinstance(inp, Expr):
                 res.update(get_free_symbols(inp, unbacked_only))
             elif isinstance(inp, IRNode):
                 res.update(inp.get_free_symbol_uses(unbacked_only))
             else:
-                assert inp is None
+                if inp is not None:
+                    raise AssertionError("Expected inp is None")
 
         for out in subgraph_outs:
             if isinstance(out, IRNode):
                 res.update(out.get_free_symbol_uses(unbacked_only))
             else:
-                assert out is None
+                if out is not None:
+                    raise AssertionError("Expected out is None")
 
         return res
 
-    def get_outputs(self) -> list[Buffer]:
-        return self.outputs
+    @property
+    def output_tile(self) -> tuple[int, int, int] | None:
+        """See TritonTemplateCallerBase.output_tile."""
+        return self._output_tile
 
-    def get_allowed_prologue_inps(self) -> OrderedSet[str]:
-        return self.allowed_prologue_inps
+    def get_outputs(self) -> list[Buffer]:
+        return [self, *self.mutation_outputs]
 
     def __str__(self) -> str:
         out = f"TritonTemplateBuffer(layout={self.layout})"
         return out
 
 
-PrimitiveInfoType = Union[int, float, bool, str, list[Union[int, str, float, bool]]]
+PrimitiveInfoType = int | float | bool | str | list[int | str | float | bool]
+
+
+class ReductionEpilogue:
+    """The epilogue, with reductions, that the template in node1 or node2 would
+    host if they fused. ChoiceCaller.supports_reduction_epilogue judges each
+    choice by its own backend's rules. The analysis each backend needs is cached
+    here, so it runs once per fusion candidate, not once per choice."""
+
+    def __init__(self, node1: BaseSchedulerNode, node2: BaseSchedulerNode) -> None:
+        from .scheduler import BaseSchedulerNode
+
+        self.node1 = node1
+        self.node2 = node2
+        _, template_node, self.nodes = BaseSchedulerNode.get_prologue_template_epilogue(
+            [*node1.get_nodes(), *node2.get_nodes()]
+        )
+        template = template_node.get_template_node()
+        if template is None:
+            raise AssertionError("expected a template node")
+        self.template: TemplateBuffer = template
+        self._triton_tile_fits: dict[tuple[int, int, int] | None, bool] = {}
+
+    @functools.cached_property
+    def triton_supported(self) -> bool:
+        """Whether a Triton template can host the epilogue, given an output tile
+        that fits it (see triton_tile_fits)."""
+        from .codegen.triton import template_reduction_epilogue_supported
+
+        return template_reduction_epilogue_supported(self.template, self.nodes)
+
+    def triton_tile_fits(self, tile: tuple[int, int, int] | None) -> bool:
+        if tile not in self._triton_tile_fits:
+            from .codegen.simd import tile_fits_reduction_epilogue
+
+            self._triton_tile_fits[tile] = tile_fits_reduction_epilogue(
+                tile, self.template, self.nodes
+            )
+        return self._triton_tile_fits[tile]
+
+    @functools.cached_property
+    def nvgemm_min_tile_shape(self) -> tuple[int, int] | None:
+        """The tile an NVGEMM choice needs to host the epilogue, or None if
+        NVGEMM can't fuse it."""
+        from .codegen.nv_universal_gemm.nv_universal_gemm_scheduling import (
+            NVUniversalGemmScheduling,
+        )
+
+        return NVUniversalGemmScheduling.reduction_epilogue_min_tile_shape(self)
 
 
 class ChoiceCaller:
@@ -5298,13 +7229,22 @@ class ChoiceCaller:
         # knowing what autotuning is choosing)
         self.description = description
         self.failed: bool = False
+        # When True, benchmark using CUDA graph capture/replay
+        self._benchmark_with_cudagraphs: bool = False
         # A place to store annotations that can be read post benchmarking
         # Use this to shuttle information between ChoieCaller generation
         # and the end of benchmarking
-        self.annotations: dict[Any, Any] = {}
+        self.annotations: dict[str, object] = {}
+        # Subclass-overridden attributes for subgraph-based choices
+        self.gm: torch.fx.GraphModule | None = None
+        self.decomposition: Callable[..., Any] | None = None
+        self.decomposition_kwargs: dict[str, object] = {}
+        self.config_patches: dict[str, Any] = {}
 
     def benchmark(self, *args: Any, out: torch.Tensor) -> float:
         algo = self.to_callable()
+        if self._benchmark_with_cudagraphs:
+            return benchmarker.benchmark_gpu_with_cuda_graph(lambda: algo(*args))
         if config.profile_bandwidth_with_do_bench_using_profiling:
             return do_bench_using_profiling(lambda: algo(*args))  # type: ignore[arg-type]
         return benchmarker.benchmark(algo, args, {"out": out}, device=None)
@@ -5328,7 +7268,7 @@ class ChoiceCaller:
     def output_node(self) -> TensorBox:
         raise NotImplementedError
 
-    def info_dict(self) -> dict[str, Union[PrimitiveInfoType, list[PrimitiveInfoType]]]:
+    def info_dict(self) -> dict[str, PrimitiveInfoType | list[PrimitiveInfoType]]:
         """Information returned here is logged to the autotune log file when that is enabled."""
         return {}
 
@@ -5343,10 +7283,37 @@ class ChoiceCaller:
         """
         self.failed = True
 
+    def supports_reduction_epilogue(self, epilogue: ReductionEpilogue) -> bool:
+        """Whether this choice's kernel can be generated with epilogue fused."""
+        return False
+
 
 class TritonTemplateCallerBase(ChoiceCaller):
+    # (rows, cols, subtiles) of the output tile each store_output call writes,
+    # when the template stores through scalar tile offsets. A tile spans
+    # cols * subtiles columns, split into subtiles stored by an unrolled loop.
+    output_tile: tuple[int, int, int] | None = None
+
     def get_make_kernel_render(self) -> Any:
         raise NotImplementedError
+
+    def supports_reduction_epilogue(self, epilogue: ReductionEpilogue) -> bool:
+        return epilogue.triton_supported and epilogue.triton_tile_fits(self.output_tile)
+
+
+_NVUniversalGemmCallerClass: type | None = None
+
+
+def _is_output_plannable_nvgemm_choice(choice: ChoiceCaller) -> bool:
+    global _NVUniversalGemmCallerClass
+    if _NVUniversalGemmCallerClass is None:
+        try:
+            from torch._inductor.codegen.nv_universal_gemm import NVUniversalGemmCaller
+
+            _NVUniversalGemmCallerClass = NVUniversalGemmCaller
+        except ImportError:
+            return False
+    return isinstance(choice, _NVUniversalGemmCallerClass)
 
 
 class MultiTemplateBuffer(TritonTemplateBuffer):
@@ -5362,43 +7329,55 @@ class MultiTemplateBuffer(TritonTemplateBuffer):
         self,
         layout: Layout,
         inputs: Sequence[IRNode],
-        choice_timings_fn: Callable[[Optional[int]], dict[ChoiceCaller, float]],
+        choice_timings_fn: Callable[[int | None], dict[ChoiceCaller, float]],
         unfiltered_choices: list[ChoiceCaller],
-        allowed_prologue_inps: OrderedSet[str],
+        load_input_fusion_allowed_inputs: OrderedSet[str],
+        store_output_fusion_allowed_inputs: OrderedSet[str],
     ) -> None:
         super().__init__(
             layout=layout,
             inputs=inputs,
             make_kernel_render=None,
-            allowed_prologue_inps=allowed_prologue_inps,
+            load_input_fusion_allowed_inputs=load_input_fusion_allowed_inputs,
+            store_output_fusion_allowed_inputs=store_output_fusion_allowed_inputs,
         )
         self._choice_timings_fn = choice_timings_fn
-        self._choice_timings: dict[Optional[int], dict[ChoiceCaller, float]] = {}
+        self._choice_timings: dict[int | None, dict[ChoiceCaller, float]] = {}
         self._choices: list[ChoiceCaller] = unfiltered_choices
         self.original_inputs = inputs
         self._output_plannable = all(
             isinstance(choice, TritonTemplateCallerBase)
+            or _is_output_plannable_nvgemm_choice(choice)
             or (
                 isinstance(choice, torch._inductor.select_algorithm.ExternKernelCaller)
                 and choice.has_out_variant
             )
             for choice in unfiltered_choices
         )
-        self._make_kernel_renders: dict[Optional[int], Any] = {}
+        self._make_kernel_renders: dict[int | None, Any] = {}
+        self._render_kind: str | None = None
+        # Tracks the bound caller so the fusion-benchmark loop's per-iteration
+        # swap is not silently overridden by re-selection from choice_timings().
+        self._render_caller: ChoiceCaller | None = None
 
     @property
     def output_plannable(self) -> bool:
-        """
-        Are all possible choices TritonTemplates or Extern Kernels with out variants
-        """
+        """True when all choices are TritonTemplates, NVUniversalGemmCallers, or Extern Kernels with out variants."""
         return self._output_plannable
 
     @property
     def choices(self) -> list[ChoiceCaller]:
         return self._choices
 
+    @property
+    def output_tile(self) -> tuple[int, int, int] | None:
+        caller = self._render_caller
+        if isinstance(caller, TritonTemplateCallerBase):
+            return caller.output_tile
+        return None
+
     def choice_timings(
-        self, hint_override: Optional[int] = None
+        self, hint_override: int | None = None
     ) -> dict[ChoiceCaller, float]:
         if hint_override not in self._choice_timings:
             self._choice_timings[hint_override] = self._choice_timings_fn(hint_override)
@@ -5406,35 +7385,88 @@ class MultiTemplateBuffer(TritonTemplateBuffer):
 
     @contextlib.contextmanager
     def swap_as_triton_caller(self, caller: TritonTemplateCallerBase) -> Iterator[None]:
-        assert isinstance(
+        if not isinstance(
             caller, torch._inductor.select_algorithm.TritonTemplateCaller
-        ), type(caller)
-        assert self.layout == caller.layout
+        ):
+            raise AssertionError(type(caller))
+        if self.layout != caller.layout:
+            raise AssertionError("Expected self.layout == caller.layout")
 
         render = self.make_kernel_render
+        prev_kind = self._render_kind
+        prev_caller = self._render_caller
         self.make_kernel_render = caller.get_make_kernel_render()
+        self._render_kind = "triton"
+        self._render_caller = caller
         try:
             yield
         finally:
             self.make_kernel_render = render
+            self._render_kind = prev_kind
+            self._render_caller = prev_caller
 
     def finalize_as_triton_caller(self, caller: TritonTemplateCallerBase) -> None:
-        assert isinstance(
+        if not isinstance(
             caller, torch._inductor.select_algorithm.TritonTemplateCaller
-        ), type(caller)
-        assert self.get_size() == caller.layout.size
-        assert self.get_stride() == caller.layout.stride
+        ):
+            raise AssertionError(type(caller))
+        if self.get_size() != caller.layout.size:
+            raise AssertionError("Expected self.get_size() == caller.layout.size")
+        if self.get_stride() != caller.layout.stride:
+            raise AssertionError("Expected self.get_stride() == caller.layout.stride")
         self.make_kernel_render = caller.get_make_kernel_render()
+        self._render_kind = "triton"
+        self._render_caller = caller
+
+    @contextlib.contextmanager
+    def swap_as_nvgemm_caller(self, caller: ChoiceCaller) -> Iterator[None]:
+        from torch._inductor.codegen.nv_universal_gemm import NVUniversalGemmCaller
+
+        if not isinstance(caller, NVUniversalGemmCaller):
+            raise AssertionError(f"expected NVUniversalGemmCaller, got {type(caller)}")
+        if self.layout != caller.layout:
+            raise AssertionError("Expected self.layout == caller.layout")
+
+        render = self.make_kernel_render
+        prev_kind = self._render_kind
+        prev_caller = self._render_caller
+        self.make_kernel_render = caller.get_make_kernel_render()
+        self._render_kind = "nvgemm"
+        self._render_caller = caller
+        try:
+            yield
+        finally:
+            self.make_kernel_render = render
+            self._render_kind = prev_kind
+            self._render_caller = prev_caller
+
+    def finalize_as_nvgemm_caller(self, caller: ChoiceCaller) -> None:
+        from torch._inductor.codegen.nv_universal_gemm import NVUniversalGemmCaller
+
+        if not isinstance(caller, NVUniversalGemmCaller):
+            raise AssertionError(f"expected NVUniversalGemmCaller, got {type(caller)}")
+        if self.get_size() != caller.layout.size:
+            raise AssertionError("Expected self.get_size() == caller.layout.size")
+        if self.get_stride() != caller.layout.stride:
+            raise AssertionError("Expected self.get_stride() == caller.layout.stride")
+        self.make_kernel_render = caller.get_make_kernel_render()
+        self._render_kind = "nvgemm"
+        self._render_caller = caller
 
     def get_min_choice(
-        self, hint_override: Optional[int] = None
+        self, hint_override: int | None = None
     ) -> tuple[ChoiceCaller, float]:
+        """The fastest choice, or the fastest extern choice when it is within
+        ``max_autotune_extern_gemm_preference`` of it, with its raw timing."""
         timings = self.choice_timings(hint_override=hint_override)
         min_choice = min(timings, key=timings.get)  # type: ignore[arg-type]
+        min_choice = torch._inductor.select_algorithm.prefer_extern_choice(
+            min_choice, timings
+        )
         return (min_choice, timings[min_choice])
 
     def finalize_as_triton_callers(
-        self, callers: dict[Optional[int], TritonTemplateCallerBase]
+        self, callers: dict[int | None, TritonTemplateCallerBase]
     ) -> None:
         """Finalize with multiple callers for different hint overrides"""
         for hint_override, caller in callers.items():
@@ -5442,6 +7474,8 @@ class MultiTemplateBuffer(TritonTemplateBuffer):
 
         # Set the default to be the one without hint override
         self.make_kernel_render = self._make_kernel_renders[None]
+        self._render_kind = "triton"
+        self._render_caller = callers[None]
 
 
 class CUTLASSTemplateBuffer(TemplateBuffer):
@@ -5474,22 +7508,27 @@ class CppTemplateBuffer(TemplateBuffer):
         layout: Layout,
         inputs: Sequence[IRNode],
         make_kernel_render: Callable[_P, _T],
-        template: CUTLASSTemplate,
+        template: CppTemplate,
         choice: Any,
     ) -> None:
         super().__init__(layout, inputs, make_kernel_render)
         self.template = template
         self.choice = choice
-        self.outputs: Optional[list[Buffer]] = None
+        self.outputs: list[Buffer] | None = None
+        if not template.supports_epilogue_fusion:
+            self.allow_epilogue_fusion = False
 
     def get_layout(self) -> Layout:
         if isinstance(self.layout, MultiOutputLayout):
-            assert isinstance(self.outputs, Iterable), type(self.outputs)
+            if not isinstance(self.outputs, Iterable):
+                raise AssertionError(type(self.outputs))
 
             first_output = self.outputs[0]
-            assert isinstance(first_output, Buffer), type(first_output)
+            if not isinstance(first_output, Buffer):
+                raise AssertionError(type(first_output))
             layout = first_output.layout
-            assert isinstance(layout, Layout), type(layout)
+            if not isinstance(layout, Layout):
+                raise AssertionError(type(layout))
             return layout
         else:
             return super().get_layout()
@@ -5507,7 +7546,7 @@ class CuteDSLTemplateBuffer(TemplateBuffer):
         inputs: Sequence[IRNode],
         make_kernel_render: Callable[_P, _T],
         template: Any,
-        mutated_inputs: Optional[Iterable[IRNode]] = None,
+        mutated_inputs: Iterable[IRNode] | None = None,
     ) -> None:
         super().__init__(layout, inputs, make_kernel_render)
         self.template = template
@@ -5515,7 +7554,42 @@ class CuteDSLTemplateBuffer(TemplateBuffer):
         self.outputs: list[Buffer] = [self]
 
         if mutated_inputs is not None:
-            assert isinstance(self.inputs[0], IRNode), type(self.inputs[0])
+            if not isinstance(self.inputs[0], IRNode):
+                raise AssertionError(type(self.inputs[0]))
+            device = self.inputs[0].get_device()
+            self.outputs += [
+                MutationOutput(NoneLayout(device=device), buf, self)
+                for buf in mutated_inputs
+            ]
+
+    def get_outputs(self) -> list[Buffer]:
+        return self.outputs
+
+
+# TODO: Factor out a common DSL template buffer base shared with
+# CuteDSLTemplateBuffer.
+class FlyDSLTemplateBuffer(TemplateBuffer):
+    """
+    Buffer for FlyDSL template kernels.
+    Similar to CuteDSLTemplateBuffer but routed through FlyDSL scheduling.
+    """
+
+    def __init__(
+        self,
+        layout: Layout,
+        inputs: Sequence[IRNode],
+        make_kernel_render: Callable[_P, _T],
+        template: Any,
+        mutated_inputs: Iterable[IRNode] | None = None,
+    ) -> None:
+        super().__init__(layout, inputs, make_kernel_render)
+        self.template = template
+        self.mutated_inputs = mutated_inputs
+        self.outputs: list[Buffer] = [self]
+
+        if mutated_inputs is not None:
+            if not isinstance(self.inputs[0], IRNode):
+                raise AssertionError(type(self.inputs[0]))
             device = self.inputs[0].get_device()
             self.outputs += [
                 MutationOutput(NoneLayout(device=device), buf, self)
@@ -5531,7 +7605,7 @@ class NVUniversalGemmBuffer(TemplateBuffer):
     Buffer for NVIDIA Universal GEMM kernels.
 
     Unlike CuteDSL templates which use Jinja templates, this generates
-    simpler Python code that directly calls the cutlass_api library.
+    simpler Python code that directly calls the cutlass.operators library.
     """
 
     def __init__(
@@ -5542,10 +7616,14 @@ class NVUniversalGemmBuffer(TemplateBuffer):
         accumulator_type: Any,
         variant: Any,  # GemmVariant, use Any to avoid circular import
         workspace_size: int = 0,
-        scale_type_a: Optional[Any] = None,
-        scale_type_b: Optional[Any] = None,
-        swizzle_type_a: Optional[Any] = None,
-        swizzle_type_b: Optional[Any] = None,
+        scale_type_a: Any | None = None,
+        scale_type_b: Any | None = None,
+        swizzle_type_a: Any | None = None,
+        swizzle_type_b: Any | None = None,
+        supports_epilogue_fusion: bool = False,
+        swap_ab: bool = False,
+        bias_node: Buffer | None = None,
+        output_scale_node: Buffer | None = None,
     ) -> None:
         # We pass None initially, then override with our method below
         super().__init__(layout, inputs, make_kernel_render=None)
@@ -5558,10 +7636,32 @@ class NVUniversalGemmBuffer(TemplateBuffer):
         self.scale_type_b = scale_type_b
         self.swizzle_type_a = swizzle_type_a
         self.swizzle_type_b = swizzle_type_b
+        self.supports_epilogue_fusion = supports_epilogue_fusion
+        self.swap_ab = swap_ab
+        # When set, the last entry of `inputs` is an addmm bias consumed as a
+        # fixed bias-add epilogue; the GEMM operands are the remaining inputs.
+        self.bias_node = bias_node
+        # Native scaled-GEMM alpha is kept as a TemplateBuffer input so the
+        # scheduler tracks the dependency, then separated from GEMM operands
+        # when rendering the runtime call.
+        self.output_scale_node = output_scale_node
         # Store kernel metadata for code generation since kernels aren't serializeable yet
+        kernel_impl = getattr(kernel, "impl", None)
         self.kernel_metadata = {
-            "kernel_name": kernel.metadata.kernel_name,
-            "min_cc": kernel.metadata.min_cc,
+            "kernel_name": kernel.metadata.operator_name,
+            "min_cc": kernel.designed_for_min_cc,
+            "supports_output_scale": getattr(kernel, "supports_output_scale", False),
+            "use_prefetch": getattr(
+                kernel_impl,
+                "use_prefetch",
+                getattr(kernel.metadata.design, "use_prefetch", False),
+            ),
+            "use_pdl": getattr(
+                kernel_impl,
+                "use_pdl",
+                getattr(kernel.metadata.design, "use_pdl", False),
+            ),
+            "output_dtype": layout.dtype,
         }
         # Override the instance attribute set by parent with our method
         # This is necessary because TemplateBuffer stores make_kernel_render as instance attr
@@ -5575,7 +7675,11 @@ class NVUniversalGemmBuffer(TemplateBuffer):
         return self.outputs
 
     def _make_kernel_render(
-        self, out_node: Any, hint_override: Optional[int] = None
+        self,
+        out_node: Any,
+        hint_override: int | None = None,
+        epilogue: GemmEpiloguePlan | None = None,
+        local_reduce: GemmReductionPlan | None = None,
     ) -> tuple[Any, Any]:
         """
         Create a kernel renderer for code generation.
@@ -5597,6 +7701,18 @@ class NVUniversalGemmBuffer(TemplateBuffer):
                 inp = inp.data
             input_nodes.append(inp)
 
+        output_scale_node = None
+        if self.output_scale_node is not None:
+            output_scale_node = input_nodes[-1]
+            input_nodes = input_nodes[:-1]
+
+        # For a baked addmm bias, the bias is the last input and is consumed by
+        # the epilogue, not as a GEMM operand.
+        bias_node = None
+        if self.bias_node is not None:
+            bias_node = input_nodes[-1]
+            input_nodes = input_nodes[:-1]
+
         kernel_name = str(Placeholder.KERNEL_NAME)
 
         render_kernel = NVUniversalGemmKernel(
@@ -5611,6 +7727,11 @@ class NVUniversalGemmBuffer(TemplateBuffer):
             scale_type_b=self.scale_type_b,
             swizzle_type_a=self.swizzle_type_a,
             swizzle_type_b=self.swizzle_type_b,
+            epilogue=epilogue,
+            local_reduce=local_reduce,
+            swap_ab=self.swap_ab,
+            bias_node=bias_node,
+            output_scale_node=output_scale_node,
         )
 
         def render():
@@ -5618,20 +7739,30 @@ class NVUniversalGemmBuffer(TemplateBuffer):
 
         return render_kernel, render
 
+    def gemm_inputs(self) -> Sequence[IRNode]:
+        inputs = cast(Sequence[IRNode], self.inputs)
+        num_auxiliary_inputs = int(self.bias_node is not None) + int(
+            self.output_scale_node is not None
+        )
+        if num_auxiliary_inputs:
+            return inputs[:-num_auxiliary_inputs]
+        return inputs
+
 
 def is_node_sequence(
-    nodes: Sequence[Union[IRNode, Sequence[IRNode]]],
+    nodes: Sequence[IRNode | Sequence[IRNode]],
 ) -> TypeIs[Sequence[IRNode]]:
     return all(isinstance(n, IRNode) for n in nodes)
 
 
 @ir_dataclass(frozen=False)
 class InputsKernel(OperationBuffer):
-    inputs: Sequence[Union[IRNode, Sequence[IRNode]]]
+    inputs: Sequence[IRNode | Sequence[IRNode]]
 
     def input_name(self, i: int) -> str:
         input = self.inputs[i]
-        assert isinstance(input, IRNode)
+        if not isinstance(input, IRNode):
+            raise AssertionError("Expected isinstance(input, IRNode)")
         return input.get_name()
 
     def get_read_writes(self) -> dependencies.ReadWrites:
@@ -5675,14 +7806,15 @@ class InputsKernel(OperationBuffer):
             return cls.unwrap_storage_for_input(x)
         if isinstance(x, TorchBindObject):
             return x
-        assert isinstance(x, (Buffer, ReinterpretView)), type(x)
+        if not isinstance(x, (Buffer, ReinterpretView)):
+            raise AssertionError(type(x))
         return x
 
     @staticmethod
     def unwrap_storage(
-        inputs: Sequence[Union[IRNode, Sequence[IRNode]]],
-    ) -> list[Union[IRNode, Sequence[IRNode]]]:
-        inputs_new: list[Union[IRNode, Sequence[IRNode]]] = []
+        inputs: Sequence[IRNode | Sequence[IRNode]],
+    ) -> list[IRNode | Sequence[IRNode]]:
+        inputs_new: list[IRNode | Sequence[IRNode]] = []
         for x in inputs:
             if isinstance(x, Sequence):
                 x = [InputsKernel.unwrap_storage_for_input(i) for i in x]
@@ -5735,13 +7867,17 @@ class ConcatKernel(NopKernel):
         new_size = list(inputs[0].get_size())
         offsets_start = [0]
         offsets_end = [new_size[dim]]
-        assert 0 <= dim < len(new_size)
+        if not (0 <= dim < len(new_size)):
+            raise AssertionError("Expected 0 <= dim < len(new_size)")
         for i in range(1, len(inputs)):
             input_size = inputs[i].get_size()
             offsets_start.append(new_size[dim])
-            assert len(input_size) == len(new_size)
-            assert inputs[i].get_dtype() == dtype
-            assert inputs[i].get_device() == device
+            if len(input_size) != len(new_size):
+                raise AssertionError("Expected len(input_size) == len(new_size)")
+            if inputs[i].get_dtype() != dtype:
+                raise AssertionError("Expected inputs[i].get_dtype() == dtype")
+            if inputs[i].get_device() != device:
+                raise AssertionError("Expected inputs[i].get_device() == device")
             for j in range(len(new_size)):
                 if j == dim:
                     new_size[j] = new_size[j] + input_size[j]
@@ -5771,18 +7907,28 @@ class ConcatKernel(NopKernel):
                     break
         any_input_is_storage_and_layout = any(is_storage_and_layout(x) for x in inputs)
         fx_node_args = V.graph.current_node.args[0]
-        assert isinstance(fx_node_args, list), type(fx_node_args)
         # If any of the inputs has meta tensor and the meta tensor is in CL format, use CL format for the output
-        if any_input_is_storage_and_layout is False and any(
-            # pyrefly: ignore [missing-attribute]
-            "val" in arg.meta
-            and (
+        # Skip this check when fx_node_args is not a list (e.g., called from _pad_as_cat).
+        if (
+            any_input_is_storage_and_layout is False
+            and isinstance(fx_node_args, list)
+            and any(
                 # pyrefly: ignore [missing-attribute]
-                arg.meta["val"].is_contiguous(memory_format=torch.channels_last)
-                # pyrefly: ignore [missing-attribute]
-                or arg.meta["val"].is_contiguous(memory_format=torch.channels_last_3d)
+                "val" in arg.meta
+                and (
+                    is_contiguous_for_memory_format_or_false(
+                        # pyrefly: ignore [missing-attribute]
+                        arg.meta["val"],
+                        memory_format=torch.channels_last,
+                    )
+                    or is_contiguous_for_memory_format_or_false(
+                        # pyrefly: ignore [missing-attribute]
+                        arg.meta["val"],
+                        memory_format=torch.channels_last_3d,
+                    )
+                )
+                for arg in fx_node_args
             )
-            for arg in fx_node_args
         ):
             output_stride = make_channels_last_strides_for(new_size)
 
@@ -5790,7 +7936,8 @@ class ConcatKernel(NopKernel):
             is_storage_and_layout(x) and x.get_layout().is_pinned for x in inputs
         )
 
-        assert device is not None
+        if device is None:
+            raise AssertionError("Expected device is not None")
         concat_kernel = ConcatKernel(
             name=None,
             layout=FixedLayout(
@@ -5803,30 +7950,47 @@ class ConcatKernel(NopKernel):
             inputs=[],
         )
         kernel = StorageBox(concat_kernel)
+        # An input computed straight into the concat storage would leak any
+        # in-place mutation of that input into the concat result. Conservative
+        # on purpose: these are the inputs of the node being lowered (for
+        # aten.cat, the cat's own), and a mutation anywhere in the graph, even
+        # before the cat, turns the aliasing off for all of them.
+        nodes = V.graph.current_node.all_input_nodes
+        mutated = V.graph.mutated_storages
+        allow_alias = not any(get_node_storage(n) in mutated for n in nodes)
         op_names = []
         for i, inp in enumerate(inputs):
-            assert isinstance(inp, (BaseView, MutableBox)), type(inp)
+            if not isinstance(inp, (BaseView, MutableBox)):
+                raise AssertionError(type(inp))
             input_buffer = cls.realize_into(
                 inp,
                 SliceView.create(
                     kernel, dim, offsets_start[i], offsets_end[i], clamp=False
                 ),
+                allow_alias=allow_alias,
             )
-            assert isinstance(input_buffer, Buffer), type(input_buffer)
-            assert isinstance(concat_kernel.inputs, list), type(concat_kernel.inputs)
+            if not isinstance(input_buffer, Buffer):
+                raise AssertionError(type(input_buffer))
+            if not isinstance(concat_kernel.inputs, list):
+                raise AssertionError(type(concat_kernel.inputs))
             concat_kernel.inputs.append(input_buffer)
 
             if isinstance(inp.data, BaseView):
                 input_unwrapped = inp.data.unwrap_view()
             else:
                 input_unwrapped = inp.data
-
             if (
                 isinstance(input_unwrapped, StorageBox)
                 and input_unwrapped.is_input_buffer()
                 and (dev := inp.get_device()) is not None
                 and is_gpu(dev.type)
-                and not is_dynamic(input_buffer)
+                and (
+                    not is_dynamic(input_buffer)
+                    or (
+                        dev.type != "mtia"
+                        and config.combo_kernel_foreach_dynamic_shapes
+                    )
+                )
             ):
                 op_names.append(input_buffer.get_operation_name())
 
@@ -5841,13 +8005,14 @@ class ConcatKernel(NopKernel):
 
     @classmethod
     def can_realize_into_without_copy(
-        cls, src: IRNode, dst: Optional[IRNode] = None
+        cls, src: IRNode, dst: IRNode | None = None
     ) -> bool:
         if isinstance(src, TensorBox):
             # unwrap a TensorBox
             return cls.can_realize_into_without_copy(src.data, dst)
 
-        assert isinstance(src, (BaseView, StorageBox)), type(src)
+        if not isinstance(src, (BaseView, StorageBox)):
+            raise AssertionError(type(src))
         if isinstance(src.data, MultiTemplateBuffer):
             if (
                 not isinstance(src.data.layout, FixedLayout)
@@ -5882,7 +8047,7 @@ class ConcatKernel(NopKernel):
         return NopKernel.get_free_symbol_uses(self, unbacked_only)
 
     @classmethod
-    def realize_into(cls, src: IRNode, dst: IRNode) -> IRNode:
+    def realize_into(cls, src: IRNode, dst: IRNode, allow_alias: bool = True) -> IRNode:
         # Attempt to turn this into a ReinterpretView rather than assert.
         # This has concessions around layout, as as_storage_and_layout
         # can cause us to go from flexible to fixed layout.
@@ -5890,15 +8055,17 @@ class ConcatKernel(NopKernel):
             if is_storage_and_layout(dst):
                 storage, layout = as_storage_and_layout(dst)
                 dst = ReinterpretView(data=storage, layout=layout)
-        assert isinstance(dst, ReinterpretView), type(dst)
+        if not isinstance(dst, ReinterpretView):
+            raise AssertionError(type(dst))
         if isinstance(src, TensorBox):
             # unwrap a TensorBox
-            return cls.realize_into(src.data, dst)
+            return cls.realize_into(src.data, dst, allow_alias)
 
-        if isinstance(src, StorageBox):
+        if isinstance(src, StorageBox) and allow_alias:
             src.realize()
             # ExternKernelAlloc has specific requirements for output layout, should create a copy
-            assert hasattr(src.data, "layout")
+            if not hasattr(src.data, "layout"):
+                raise AssertionError('Expected hasattr(src.data, "layout")')
             if cls.can_realize_into_without_copy(src, dst):
                 # pyrefly: ignore [missing-attribute]
                 src.data.layout = NonOwningLayout(dst)
@@ -5919,6 +8086,39 @@ class ConcatKernel(NopKernel):
         return True
 
 
+@contextlib.contextmanager
+def _track_fresh_unbacked_symbols(shape_env: ShapeEnv) -> Iterator[None]:
+    prev = shape_env._ignore_fresh_unbacked_symbols_set(False)
+    try:
+        yield
+    finally:
+        shape_env._ignore_fresh_unbacked_symbols_set(prev)
+
+
+def _fallback_kernel_symbol_tracking_context(
+    shape_env: ShapeEnv | None,
+) -> AbstractContextManager[None]:
+    if shape_env is not None and shape_env._ignore_fresh_unbacked_symbols_tls():
+        return _track_fresh_unbacked_symbols(shape_env)
+    return nullcontext()
+
+
+@dataclasses.dataclass(frozen=True)
+class ProcessKernelResult:
+    """Structured result of ExternKernel.process_kernel.
+
+    Replaces the positional 5-tuple that was unpacked at every call site.
+    unflatten_args(new_tensor_args, new_non_tensor_args) reconstructs the
+    original (args, kwargs) tree from replacement lists.
+    """
+
+    example_output: Any
+    tensor_args: list[IRNode]
+    non_tensor_args: list[object]
+    unflatten_args: Callable[[Any, Any], Any]
+    unbacked_bindings: dict[sympy.Symbol, pytree.KeyPath] | None
+
+
 @ir_dataclass(frozen=False)
 class ExternKernel(InputsKernel):
     """
@@ -5928,37 +8128,36 @@ class ExternKernel(InputsKernel):
 
     constant_args: Sequence[Any] = ()
     kwargs: dict[str, Any] = dataclasses.field(default_factory=dict)
-    output_view: Optional[ReinterpretView] = None
-    python_kernel_name: Optional[str] = None
-    cpp_kernel_name: Optional[str] = None
+    output_view: ReinterpretView | None = None
+    python_kernel_name: str | None = None
+    cpp_kernel_name: str | None = None
     # FIXME: in some cases we sill need to explicitly pass in ordered_kwargs_for_cpp_kernel
     # We shouldn't need to do this since the information can be retrieved from op_overload._schema.
     ordered_kwargs_for_cpp_kernel: Iterable[str] = dataclasses.field(
         default_factory=list
     )
-    op_overload: Optional[_OpOverloads] = None
-    arg_properties: Optional[list[dict[str, Any]]] = None
-    allarg_properties: dict[str, dict[str, Any]] = dataclasses.field(
-        default_factory=dict
-    )
-    kwarg_properties: Optional[dict[str, dict[str, Any]]] = None
+    op_overload: _OpOverloads | None = None
+    arg_properties: list[ArgProperty] | None = None
+    allarg_properties: dict[str, ArgProperty] = dataclasses.field(default_factory=dict)
+    kwarg_properties: dict[str, ArgProperty] | None = None
     unbacked_bindings: dict[sympy.Symbol, pytree.KeyPath] = dataclasses.field(
         default_factory=dict
     )
     mutation_outputs: list[MutationOutput] = dataclasses.field(default_factory=list)
+    tunable_dyn_dims_mask: tuple[bool, bool, bool, bool] | None = None
 
     def __init__(
         self,
-        name: Optional[str],
+        name: str | None,
         layout: OutputSpec,
-        inputs: Sequence[Union[IRNode, Sequence[IRNode]]],
+        inputs: Sequence[IRNode | Sequence[IRNode]],
         constant_args: Sequence[Any] = (),
         kwargs: dict[str, Any] | None = None,
-        output_view: Optional[ReinterpretView] = None,
-        python_kernel_name: Optional[str] = None,
-        cpp_kernel_name: Optional[str] = None,
+        output_view: ReinterpretView | None = None,
+        python_kernel_name: str | None = None,
+        cpp_kernel_name: str | None = None,
         ordered_kwargs_for_cpp_kernel: Iterable[str] = (),
-        op_overload: Optional[_OpOverloads] = None,
+        op_overload: _OpOverloads | None = None,
     ) -> None:
         super().__init__(
             name=name,
@@ -5975,15 +8174,32 @@ class ExternKernel(InputsKernel):
         self.collect_arg_kwarg_properties()
         self.unbacked_bindings = {}
         self.mutation_outputs = []
+        self.tunable_dyn_dims_mask = None
         self.fx_node = V.graph.current_node
         # Annotations dict for storing metadata (e.g., KernelTemplateChoice)
-        self.annotations: dict[str, Any] = {}
+        self.annotations: dict[str, object] = {}
 
     def get_outputs(self) -> list[Buffer]:
         return [self, *self.mutation_outputs]
 
     def get_unbacked_symbol_defs(self) -> OrderedSet[sympy.Symbol]:
         return OrderedSet()
+
+    def get_read_writes(self) -> dependencies.ReadWrites:
+        read_writes = super().get_read_writes()
+
+        def add_ir_read(value: object) -> None:
+            if isinstance(value, IRNode):
+                name = value.maybe_get_name()
+                if name is not None:
+                    read_writes.reads.add(dependencies.StarDep(name))
+
+        pytree.tree_map_(
+            add_ir_read,
+            (self.constant_args, self.kwargs),
+            is_leaf=lambda value: isinstance(value, IRNode),
+        )
+        return read_writes
 
     def collect_arg_kwarg_properties(self) -> None:
         # if self.op_overload is torch._ops.OpOverload, we can use its schema to collect additional
@@ -6028,7 +8244,7 @@ class ExternKernel(InputsKernel):
             self.freeze_layout()
 
     def codegen_comment(
-        self, wrapper: PythonWrapperCodegen, kernel_name: Optional[str] = None
+        self, wrapper: PythonWrapperCodegen, kernel_name: str | None = None
     ) -> None:
         origin_str, _detailed_origin_str = get_kernel_metadata(self, wrapper)
         if origin_str:
@@ -6047,7 +8263,7 @@ class ExternKernel(InputsKernel):
     def codegen(self, wrapper: PythonWrapperCodegen) -> None:
         raise NotImplementedError
 
-    def set_cpp_kernel_name(self, cpp_kernel_name: Optional[str] = None) -> None:
+    def set_cpp_kernel_name(self, cpp_kernel_name: str | None = None) -> None:
         self.cpp_kernel_name = cpp_kernel_name
         if not V.graph.cpp_wrapper or not isinstance(
             self.op_overload, torch._ops.OpOverload
@@ -6067,11 +8283,24 @@ class ExternKernel(InputsKernel):
                     if kernel._overloadname == "default"
                     else kernel.__name__.replace(".", "_")
                 )
+                # If the op has a versioned c_shim entry, call the latest _v{N}
+                # variant so new AOTI artifacts match the current op schema. The
+                # unversioned shim is retained solely for BC with existing
+                # already-compiled artifacts.
+                version_info = get_aten_c_shim_ops(self.get_device()).get(
+                    f"aten.{kernel.__name__}", {}
+                )
+                latest_version = max(
+                    (int(v[1:]) for v in version_info if v.startswith("v")),
+                    default=1,
+                )
+                if latest_version > 1:
+                    opname = f"{opname}_v{latest_version}"
                 self.cpp_kernel_name = f"at::_ops::{opname}::call"
             else:
                 self.cpp_kernel_name = kernel._schema.name
 
-    def set_python_kernel_name(self, python_kernel_name: Optional[str]) -> None:
+    def set_python_kernel_name(self, python_kernel_name: str | None) -> None:
         self.python_kernel_name = python_kernel_name
         if python_kernel_name is not None:
             return
@@ -6086,16 +8315,15 @@ class ExternKernel(InputsKernel):
                 f"{kernel.__module__.replace('._ops.', '.ops.')}.{kernel.__name__}"
             )
 
-    def try_get_kernel_name(self) -> Optional[str]:
+    def try_get_kernel_name(self) -> str | None:
         from .codegen.cpp_wrapper_cpu import CppWrapperCpu
 
         device = d.type if (d := self.get_device()) else V.graph.device_type
         if V.graph.fx_wrapper:
             return self.python_kernel_name
         elif V.graph.cpp_wrapper:
-            assert isinstance(V.graph.wrapper_code, CppWrapperCpu), type(
-                V.graph.wrapper_code
-            )
+            if not isinstance(V.graph.wrapper_code, CppWrapperCpu):
+                raise AssertionError(type(V.graph.wrapper_code))
             if self.cpp_kernel_name is None:
                 return None
             return V.graph.wrapper_code.get_c_shim_func_name(
@@ -6106,7 +8334,8 @@ class ExternKernel(InputsKernel):
 
     def get_kernel_name(self) -> str:
         name = self.try_get_kernel_name()
-        assert name is not None
+        if name is None:
+            raise AssertionError("Expected name is not None")
         return name
 
     @staticmethod
@@ -6125,31 +8354,63 @@ class ExternKernel(InputsKernel):
     @classmethod
     def process_kernel(
         cls, kernel: _OpOverloads, *args: Any, **kwargs: Any
-    ) -> tuple[
-        Any,
-        list[Any],
-        list[Any],
-        Callable[[Any, Any], Any],
-        Optional[dict[sympy.Symbol, pytree.KeyPath]],
-    ]:
+    ) -> ProcessKernelResult:
+        """Partition kernel args into tensor and non-tensor, realize tensor inputs,
+        re-run fake tensor propagation with the realized strides, and return a
+        ProcessKernelResult (see that class for field semantics).
+        """
         binded_args = {"args": args, "kwargs": kwargs}
 
         args_flat, args_spec = pytree.tree_flatten(binded_args)
 
-        is_arg_tensor = []
+        args_flat_is_tensor: list[bool] = []
         # tensor_args can be either tensor or torchbind objects
-        tensor_args = []
-        non_tensor_args: list[Any] = []
+        tensor_args: list[IRNode] = []
+        non_tensor_args: list[object] = []
+        real_non_tensor_args: list[
+            FakeScriptObject
+            | torch._C.Generator
+            | torch._C.ScriptObject
+            | torch.Tensor
+            | IntLikeType
+        ] = []
         for arg in args_flat:
-            is_arg_tensor.append(
-                isinstance(arg, IRNode) and not isinstance(arg, GeneratorState)
-            )
-            if is_arg_tensor[-1]:
-                tensor_args.append(arg)
-            else:
-                if isinstance(arg, Expr):
-                    arg = V.graph.sizevars.shape_env.create_symintnode(arg, hint=None)
-                non_tensor_args.append(arg)
+            match arg:
+                case Expr():
+                    node = V.graph.sizevars.shape_env.create_symintnode(arg, hint=None)
+                    args_flat_is_tensor.append(False)
+                    non_tensor_args.append(node)
+                    real_non_tensor_args.append(node)
+
+                case GeneratorState():
+                    args_flat_is_tensor.append(False)
+                    non_tensor_args.append(arg)
+                    device_index = arg.device.index
+                    if not (
+                        arg.device.type in ["cuda", "xpu"] and device_index is not None
+                    ):
+                        raise AssertionError(
+                            'Expected arg.device.type in ["cuda", "xpu"] and device_index is not None'
+                        )
+                    real_non_tensor_args.append(
+                        torch._C._accelerator_getDefaultGenerator(
+                            device_index
+                        ).clone_state()
+                    )
+
+                case OpaqueObjectState():
+                    args_flat_is_tensor.append(False)
+                    non_tensor_args.append(arg)
+                    real_non_tensor_args.append(arg.value)
+
+                case IRNode():
+                    args_flat_is_tensor.append(True)
+                    tensor_args.append(arg)
+
+                case _:
+                    args_flat_is_tensor.append(False)
+                    non_tensor_args.append(arg)
+                    real_non_tensor_args.append(arg)
 
         def unflatten_args(
             new_tensor_args: Sequence[_T], new_non_tensor_args: Sequence[_T]
@@ -6157,7 +8418,7 @@ class ExternKernel(InputsKernel):
             result = []
             it_tensors = iter(new_tensor_args)
             it_non_tensors = iter(new_non_tensor_args)
-            for is_tensor in is_arg_tensor:
+            for is_tensor in args_flat_is_tensor:
                 if is_tensor:
                     result.append(next(it_tensors))
                 else:
@@ -6177,14 +8438,19 @@ class ExternKernel(InputsKernel):
         # strides of inputs and we need to determine accurately what the
         # output stride will be.
         example_args: list[
-            Union[
-                torch.Tensor, torch._C.ScriptObject, FakeScriptObject, torch.Generator
-            ]
+            torch.Tensor | torch._C.ScriptObject | FakeScriptObject | torch.Generator
         ] = []
 
         # We need to retain the constant values of fake tensors that we originally
         # propagated the graph with, because for some operators running without a
         # constant would trigger an error / DataDependentException
+        # TorchBind fake objects are mutable and may have been advanced by AOT
+        # tracing. Replay effectful ops on a fresh per-graph copy of the guarded
+        # object state instead of the already-mutated lowering value.
+        replay_torchbind = (
+            isinstance(kernel, torch._higher_order_ops.torchbind.CallTorchBind)
+            or V.current_node.target is torch._higher_order_ops.effects.with_effects
+        )
         for x in tensor_args:
             # if x is a view of a constant, we need to realize the view
             # (we can't pass the constant into the kernel directly)
@@ -6196,25 +8462,46 @@ class ExternKernel(InputsKernel):
             ):
                 example_args.append(V.graph.torchbind_constants[x.get_name()])
             elif isinstance(x, TorchBindObject):
-                example_args.append(x.get_value())
+                if replay_torchbind:
+                    replay_objects = V.graph.torchbind_replay_objects
+                    if x.get_name() not in replay_objects:
+                        replay_objects[x.get_name()] = maybe_to_fake_obj(
+                            V.fake_mode, x.get_real_obj()
+                        )
+                    example_args.append(replay_objects[x.get_name()])
+                else:
+                    example_args.append(x.get_value())
+            elif isinstance(x, OpaqueMultiOutput):
+                example_args.append(x.opaque_example_value)
             elif isinstance(x, torch._inductor.ir.GeneratorState):
                 device_index = x.device.index
-                assert x.device.type == "cuda" and device_index is not None
+                if not (x.device.type in ["cuda", "xpu"] and device_index is not None):
+                    raise AssertionError(
+                        'Expected x.device.type in ["cuda", "xpu"] and device_index is not None'
+                    )
                 example_args.append(
-                    torch.cuda.default_generators[device_index].clone_state()
+                    torch._C._accelerator_getDefaultGenerator(
+                        device_index
+                    ).clone_state()
                 )
             else:
-                example_args.append(ir_node_to_tensor(x, guard_shape=True))
+                example_args.append(ir_node_to_tensor(x))
 
-        new_args, new_kwargs = unflatten_args(example_args, non_tensor_args)
-        example_output = kernel(*new_args, **new_kwargs)
+        new_args, new_kwargs = unflatten_args(example_args, real_non_tensor_args)
+        shape_env = V.fake_mode.shape_env
+        with (
+            enable_python_dispatcher(),
+            _fallback_kernel_symbol_tracking_context(shape_env),
+        ):
+            example_output = kernel(*new_args, **new_kwargs)
 
-        unbacked_bindings: Optional[dict[sympy.Symbol, pytree.KeyPath]] = None
-        if shape_env := V.fake_mode.shape_env:
+        unbacked_bindings: dict[sympy.Symbol, pytree.KeyPath] | None = None
+        if shape_env:
             node_meta_val = V.current_node.meta.get("val")
             ctx: AbstractContextManager[None] = nullcontext()
             if V.current_node.target is torch._higher_order_ops.effects.with_effects:
                 # remove the first effect token in meta["val"] and meta["unbacked_bindings"]
+                # pyrefly: ignore[unsupported-operation]
                 node_meta_val = node_meta_val[1]
                 ctx = _remove_effect_token_unbacked_bindings(V.current_node)
 
@@ -6229,24 +8516,24 @@ class ExternKernel(InputsKernel):
             if not isinstance(example_output, (list, tuple))
             else example_output
         )
-        # When graph_partition is enabled, skip - partitioning handles sparse outputs
+        # Skip when partitioning splits off cudagraph-unsafe ops: it handles sparse outputs
         for t in example_out_li:
             if (
                 isinstance(t, torch.Tensor)
                 and t.is_sparse
-                and not config.graph_partition
+                and not V.graph.partition_plan.cudagraphs_per_partition
             ):
                 msg = "sparsity not handled. Please file issue for sparse inference weights."
                 if stack_trace := V.graph.current_node.meta.get("stack_trace", None):
                     msg = f"{msg} Found from : \n {stack_trace}"
                 V.graph.disable_cudagraphs_reason = msg
 
-        return (
-            example_output,
-            tensor_args,
-            non_tensor_args,
-            unflatten_args,
-            unbacked_bindings,
+        return ProcessKernelResult(
+            example_output=example_output,
+            tensor_args=tensor_args,
+            non_tensor_args=non_tensor_args,
+            unflatten_args=unflatten_args,
+            unbacked_bindings=unbacked_bindings,
         )
 
     @classmethod
@@ -6256,7 +8543,8 @@ class ExternKernel(InputsKernel):
         ReinterpretView not a View.  This allows us to avoid some
         unneeded copies.
         """
-        assert isinstance(x, BaseView), type(x)
+        if not isinstance(x, BaseView):
+            raise AssertionError(type(x))
         if isinstance(x, ReinterpretView):
             return x
 
@@ -6264,7 +8552,8 @@ class ExternKernel(InputsKernel):
         # make_loader() inlines the computation
         x_unwrap_view = x.unwrap_view()
         buf = V.graph.get_buffer(x_unwrap_view.get_name())
-        assert buf is not None
+        if buf is None:
+            raise AssertionError("Expected buf is not None")
         x_unwrap_view_fx_node = buf.get_origin_node()
         # Prefer channels last format according to how the format is set from eager.
         if (
@@ -6273,11 +8562,13 @@ class ExternKernel(InputsKernel):
             and isinstance(x_unwrap_view, (ReinterpretView, Buffer, MutableBox))
             and isinstance(x_unwrap_view.layout, FlexibleLayout)
             and (
-                x_unwrap_view_fx_node.meta["val"].is_contiguous(
-                    memory_format=torch.channels_last
+                is_contiguous_for_memory_format_or_false(
+                    x_unwrap_view_fx_node.meta["val"],
+                    memory_format=torch.channels_last,
                 )
-                or x_unwrap_view_fx_node.meta["val"].is_contiguous(
-                    memory_format=torch.channels_last_3d
+                or is_contiguous_for_memory_format_or_false(
+                    x_unwrap_view_fx_node.meta["val"],
+                    memory_format=torch.channels_last_3d,
                 )
             )
         ):
@@ -6351,7 +8642,7 @@ class ExternKernel(InputsKernel):
             # TODO(jansel): impose layout preference on realized buffer
             x.realize()
             return x
-        if isinstance(x, (NonTensorObj, ShapeAsConstantBuffer)):
+        if isinstance(x, (NonTensorObj, ShapeAsConstantBuffer, OpaqueMultiOutput)):
             return x
         return cls.copy_input(x)
 
@@ -6369,11 +8660,15 @@ class ExternKernel(InputsKernel):
     def require_strides(
         cls,
         x: IRNode,
-        order: Optional[Sequence[int]] = None,
-        exact_strides: Optional[Sequence[_IntLike]] = None,
+        order: Sequence[int] | None = None,
+        exact_strides: Sequence[_IntLike] | None = None,
         allow_padding: bool = False,
     ) -> IRNode:
-        assert order is not None or exact_strides is not None
+        """Ensure x has the requested stride order or exact strides, inserting a copy if needed."""
+        if not (order is not None or exact_strides is not None):
+            raise AssertionError(
+                "Expected order is not None or exact_strides is not None"
+            )
         # Layout generally doesn't matter, but some consuming external ops might have requirements
         if x.get_numel() in (0, 1) and not exact_strides:
             return x
@@ -6392,23 +8687,18 @@ class ExternKernel(InputsKernel):
                     # size=[s0, 1, 28, 28], stride=[784, 1, 28, 1]), which is not actually necessary.
                     use_current_stride_order = is_stride_order_storage_and_layout(
                         x, order
-                    ) and not free_unbacked_symbols(x.get_layout().stride)
-                    # fix flexiblelayout to be FixedLayout with stride_order
-                    as_storage_and_layout(
-                        x,
-                        freeze=True,
-                        want_contiguous=False,
-                        stride_order=(
-                            get_stride_order(
-                                V.graph.sizevars.size_hints_or_throw(
-                                    x.get_layout().stride
-                                )
-                            )
-                            if use_current_stride_order
-                            else order
-                        ),
-                        allow_padding=allow_padding,
                     )
+                    if use_current_stride_order:
+                        x.freeze_layout()
+                    else:
+                        # fix flexiblelayout to be FixedLayout with stride_order
+                        as_storage_and_layout(
+                            x,
+                            freeze=True,
+                            want_contiguous=False,
+                            stride_order=order,
+                            allow_padding=allow_padding,
+                        )
                     return x
                 else:
                     # If the exact_strides is given, freeze the FlexibleLayout to a FixedLayout with the exact_strides.
@@ -6421,7 +8711,17 @@ class ExternKernel(InputsKernel):
                         exact_strides=exact_strides,
                     )
                     return x
-            elif isinstance(x.get_layout(), (FixedLayout, NonOwningLayout)) and (
+
+            # When padding is allowed, check if the buffer's existing strides
+            # match padded versions of the requested strides (e.g. concat graph
+            # outputs that were already padded by ConcatKernel).
+            padded_exact_strides = None
+            if allow_padding and exact_strides:
+                padded_exact_strides = list(
+                    Layout._pad_strides(exact_strides, x.get_size(), x.get_dtype())
+                )
+
+            if isinstance(x.get_layout(), (FixedLayout, NonOwningLayout)) and (
                 (order and x.get_layout().is_stride_ordered(order))
                 or (
                     exact_strides
@@ -6435,6 +8735,15 @@ class ExternKernel(InputsKernel):
                     if exact_strides is not None
                     else x
                 )
+            # Accept already-padded buffers when padding is allowed
+            elif (
+                padded_exact_strides is not None
+                and isinstance(x.get_layout(), (FixedLayout, NonOwningLayout))
+                and significant_strides_equal(
+                    padded_exact_strides, x.get_layout().stride, x.get_size()
+                )
+            ):
+                return try_match_insignificant_strides(x, padded_exact_strides)
             elif isinstance(
                 (mutation_layout := x.get_layout()), MutationLayoutSHOULDREMOVE
             ):
@@ -6493,7 +8802,7 @@ class ExternKernel(InputsKernel):
         # across expanded dims.
         # TODO: could also be good to have a codegen fix to recognize overlapping elements
 
-        expanded_dims: Optional[list[int]] = None
+        expanded_dims: list[int] | None = None
         orig_size = x.get_size()
         if exact_strides is not None:
             sizevars = V.graph.sizevars
@@ -6507,22 +8816,57 @@ class ExternKernel(InputsKernel):
             for dim in expanded_dims:
                 x = torch._inductor.lowering.slice_(x, dim, 0, 1)
 
-        # Although this is a clone, inductor is good about fusing clones into previous
-        # operations if they weren't realized and their layouts were flexible.
-        x = cls.copy_input(x)
+        if x.get_dtype().is_complex:
+            # Triton signature codegen has no complex pointer dtype, so avoid
+            # materializing complex layout constraints through a pointwise copy.
+            if exact_strides is not None:
+                layout = FlexibleLayout(
+                    x.get_device_or_error(), x.get_dtype(), x.get_size()
+                ).as_exact_strides(exact_strides, allow_padding=allow_padding)
+            else:
+                if order is None:
+                    raise AssertionError(
+                        "Expected order is not None when exact_strides is None"
+                    )
+                layout = FlexibleLayout(
+                    x.get_device_or_error(), x.get_dtype(), x.get_size()
+                ).as_stride_order(order, allow_padding=allow_padding)
 
-        as_storage_and_layout(
-            x,
-            freeze=True,
-            want_contiguous=False,
-            stride_order=order,
-            allow_padding=allow_padding,
-            exact_strides=exact_strides,
-        )
-        if order:
-            assert is_stride_order_storage_and_layout(x, order)
+            src = x
+            x = torch._inductor.lowering.empty_strided(
+                x.get_size(),
+                layout.stride,
+                dtype=x.get_dtype(),
+                device=x.get_device_or_error(),
+            )
+            InplaceCopyFallback.create(x, src)
+        else:
+            # Although this is a clone, inductor is good about fusing clones into previous
+            # operations if they weren't realized and their layouts were flexible.
+            x = cls.copy_input(x)
+
+            as_storage_and_layout(
+                x,
+                freeze=True,
+                want_contiguous=False,
+                stride_order=order,
+                allow_padding=allow_padding,
+                exact_strides=exact_strides,
+            )
+        if (
+            order
+            and not free_unbacked_symbols(x.get_size())
+            and not free_unbacked_symbols(x.get_stride())
+        ):
+            if not is_stride_order_storage_and_layout(x, order):
+                raise AssertionError(
+                    "Expected is_stride_order_storage_and_layout(x, order)"
+                )
         elif expanded_dims:
-            assert orig_size is not None and exact_strides is not None
+            if not (orig_size is not None and exact_strides is not None):
+                raise AssertionError(
+                    "Expected orig_size is not None and exact_strides is not None"
+                )
             x = torch._inductor.lowering.expand(x, orig_size)
             # the expand will sometimes may change insignificant strides, so match them back
             return try_match_insignificant_strides(x, exact_strides)
@@ -6595,16 +8939,24 @@ class ExternKernel(InputsKernel):
         # part if we see real FC requirement. More details related to FC
         # can be found at:
         # https://docs.google.com/document/d/1FzWm-sHYwmRi3x_g036kOxd99KaYquUsA-L5JwOn8ys/edit?usp=sharing
-        assert isinstance(args, Sequence), type(args)
+        if not isinstance(args, Sequence):
+            raise AssertionError(type(args))
         if not isinstance(args, list):
             args = list(args)
-        assert self.arg_properties, "ExternKernel.arg_properties should not be empty"
+        if not self.arg_properties:
+            raise AssertionError("ExternKernel.arg_properties should not be empty")
 
         n_args = len(args)
         n_pos_args = len(self.arg_properties)
         # For cpp wrapper, if some positional args are not provided, we need to check
-        # if they're in the kwargs or use their default value
-        if n_args < n_pos_args:
+        # if they're in the kwargs or use their default value. This is schema-based and
+        # only applies to OpOverloads: for HigherOrderOperators (and other non-OpOverload
+        # kernels) collect_arg_kwarg_properties fills arg_properties with empty placeholder
+        # dicts (one per flattened input, not the positional-arg count), so they have no
+        # "name"/"default_value" to fill from and the args/kwargs from unflatten_args are
+        # already complete. e.g. triton_kernel_wrapper_functional passes all its tensors via
+        # kwargs (n_args == 0), which would otherwise index empty dicts here -> KeyError.
+        if n_args < n_pos_args and isinstance(self.op_overload, torch._ops.OpOverload):
             log.debug(
                 "%s has %d unprovided positional arguments. "
                 "Will check if they are in the keyword arguments or will use default values.",
@@ -6620,25 +8972,29 @@ class ExternKernel(InputsKernel):
                 )
         return args
 
-    def codegen_const_args(self, names: Optional[list[str]] = None) -> list[str]:
+    def codegen_const_args(self, names: list[str] | None = None) -> list[str]:
         if V.graph.cpp_wrapper:
             result = []
             # Aten ops follow the convention that tensor args are before non-tensor args,
             # in which case the following 'len(self.inputs) + i' logic works. But this
             # may not be true for other ops, and if that is the case, caller needs to
             # pass in a list of const arg names for arg_properties lookup.
-            name_to_arg_properties = None
+            name_to_arg_properties: dict[str, ArgProperty] | None = None
             if names and self.arg_properties:
-                assert len(self.constant_args) == len(names), (
-                    "names passed to codegen_const_args does not match self.constant_args"
-                )
+                if len(self.constant_args) != len(names):
+                    raise AssertionError(
+                        "names passed to codegen_const_args does not match self.constant_args"
+                    )
                 name_to_arg_properties = {
-                    arg.get("name"): arg for arg in self.arg_properties
+                    name: arg
+                    for arg in self.arg_properties
+                    if (name := arg.get("name")) is not None
                 }
 
             for i, x in enumerate(self.constant_args):
                 if name_to_arg_properties is not None:
-                    assert names is not None
+                    if names is None:
+                        raise AssertionError("Expected names is not None")
                     prop = name_to_arg_properties.get(names[i])
                     type_ = prop.get("type") if prop else None
                 else:
@@ -6668,9 +9024,10 @@ class ExternKernel(InputsKernel):
         args = []
         for i, x in enumerate(inputs):
             if V.graph.cpp_wrapper:
-                assert self.arg_properties and i < len(self.arg_properties), (
-                    "Invalid access to ExternKernel.arg_properties"
-                )
+                if not (self.arg_properties and i < len(self.arg_properties)):
+                    raise AssertionError(
+                        "Invalid access to ExternKernel.arg_properties"
+                    )
                 type_ = self.arg_properties[i].get("type")
                 args.append(V.graph.wrapper_code.val_to_arg_str(x, type_))
             else:
@@ -6708,7 +9065,10 @@ class ExternKernel(InputsKernel):
                 if isinstance(v, Expr):
                     kwargs.append(v)
                 else:
-                    assert self.allarg_properties is not None
+                    if self.allarg_properties is None:
+                        raise AssertionError(
+                            "Expected self.allarg_properties is not None"
+                        )
                     type_ = self.allarg_properties.get(arg_name, {}).get("type")
                     kwargs.append(V.graph.wrapper_code.val_to_arg_str(v, type_))
         else:
@@ -6729,30 +9089,67 @@ class ExternKernel(InputsKernel):
             op_name = "unknown_op"
         return op_name
 
-    def codegen_size_asserts(self, wrapper: PythonWrapperCodegen) -> None:
-        if config.size_asserts and not V.graph.cpp_wrapper:
-            # comparing strides for 0 size tensor is tricky. Ignore them for now.
-            if sympy_product(self.get_size()) == 0:
-                return
-            size = V.graph.wrapper_code.codegen_shape_tuple(self.get_size())
-            stride = V.graph.wrapper_code.codegen_shape_tuple(self.get_stride())
-            op_name = self.get_op_name()
-            wrapper.writeline(
-                f"assert_size_stride({self.get_name()}, {size}, {stride}, {op_name!r})"
+    def is_inplace_view(self) -> bool:
+        return (
+            isinstance(self.op_overload, torch._ops.OpOverload)
+            and torch.Tag.inplace_view in self.op_overload.tags
+        )
+
+    def should_assert_dtype(self, op_name: str) -> bool:
+        # FakeTensor does not support quantized meta tensors today, so
+        # quantize_per_tensor's fake dtype intentionally remains non-quantized.
+        return (
+            not self.is_inplace_view()
+            and not op_name.startswith("torch.ops.aten.quantize_per_tensor.")
+            and (
+                self.op_overload
+                not in (
+                    torch.ops.aten.quantize_per_tensor.default,
+                    torch.ops.aten.quantize_per_tensor.tensor_qparams,
+                )
             )
+        )
+
+    def get_assert_name(self) -> str:
+        name = self.get_name()
+        if V.graph.cpp_wrapper and self.is_inplace_view():
+            # inplace_view ops (e.g. set_.source_Tensor) don't declare an
+            # output variable; assert on the mutated input instead.
+            if not isinstance(self.inputs[0], IRNode):
+                raise AssertionError("Expected isinstance(self.inputs[0], IRNode)")
+            name = self.inputs[0].get_name()
+        return name
+
+    def codegen_size_asserts(self, wrapper: PythonWrapperCodegen) -> None:
+        if not config.size_asserts:
+            return
+        if self.is_inplace_view() and not V.graph.cpp_wrapper:
+            return
+        op_name = self.get_op_name()
+        name = self.get_assert_name()
+        dtype = self.get_dtype() if self.should_assert_dtype(op_name) else None
+        wrapper.write_assert_size_stride(
+            name, self.get_size(), self.get_stride(), op_name, dtype
+        )
 
     def codegen_alignment_asserts(self, wrapper: PythonWrapperCodegen) -> None:
-        if config.alignment_asserts and not V.graph.cpp_wrapper:
-            name = self.get_name()
-            aligned = name not in V.graph.unaligned_buffers
+        # Preserve the existing Python-wrapper behavior for inplace-view
+        # results. Only cpp_wrapper needs get_assert_name() to spell the check
+        # with the mutated input handle because its shim declares no output.
+        if config.alignment_asserts:
+            name = self.get_assert_name()
+            # For cpp_wrapper inplace-view ops, `name` is the mutated input
+            # variable used to spell the runtime check, while self.get_name()
+            # describes the post-mutation result whose layout was classified.
+            # Keep the alignment decision tied to that result layout.
+            aligned = self.get_name() not in V.graph.unaligned_buffers
             op_name = self.get_op_name()
             if aligned:
-                wrapper.writeline(
-                    f"assert_alignment({name}, {GPU_ALIGN_BYTES}, {op_name!r})"
-                )
+                wrapper.write_assert_alignment(name, GPU_ALIGN_BYTES, op_name)
             else:
-                wrapper.writeline(
-                    f"# buffer {name} (op: {op_name}) is assumed to be not aligned"
+                wrapper.make_comment(
+                    f"{wrapper.comment} buffer {name} (op: {op_name}) "
+                    "is assumed to be not aligned"
                 )
 
     def codegen_memory_tracking(self, wrapper: PythonWrapperCodegen) -> None:
@@ -6783,7 +9180,9 @@ class ExternKernel(InputsKernel):
         sizevars = V.graph.sizevars
         sizes = self.get_size()
         strides = self.get_stride()
-        strides = [sizevars.size_hint(x) for x in strides]
+        # Stride hints are only used as sort keys to determine dimension
+        # ordering for canonicalization, not for correctness.
+        strides = [sizevars.optimization_hint(x) for x in strides]
         # TODO: I can't tell if the symbols here are temporary
         index_vars = [sympy_index_symbol(f"d{i}") for i in range(len(sizes))]
         # reorder index vars according to stride
@@ -6847,15 +9246,16 @@ class ExternKernelOut(ExternKernel):
         layout: Layout,
         inputs: Sequence[IRNode],
         constant_args: Sequence[Any] = (),
-        kwargs: Optional[dict[str, Any]] = None,
-        output_view: Optional[ReinterpretView] = None,
-        python_kernel_name: Optional[str] = None,
-        cpp_kernel_name: Optional[str] = None,
+        kwargs: dict[str, Any] | None = None,
+        output_view: ReinterpretView | None = None,
+        python_kernel_name: str | None = None,
+        cpp_kernel_name: str | None = None,
         ordered_kwargs_for_cpp_kernel: Sequence[Any] = (),
-        op_overload: Optional[_OpOverloads] = None,
+        op_overload: _OpOverloads | None = None,
     ) -> None:
         unwrapped_inputs = self.unwrap_storage(inputs)
-        assert isinstance(unwrapped_inputs, Sequence), type(unwrapped_inputs)
+        if not isinstance(unwrapped_inputs, Sequence):
+            raise AssertionError(type(unwrapped_inputs))
         super().__init__(
             None,
             layout,
@@ -6904,14 +9304,17 @@ class ExternKernelAlloc(ExternKernel):
         layout: OutputSpec,
         inputs: Sequence[IRNode],
         constant_args: Sequence[Any] = (),
-        kwargs: Optional[dict[str, Any]] = None,
-        python_kernel_name: Optional[str] = None,
-        cpp_kernel_name: Optional[str] = None,
+        kwargs: dict[str, Any] | None = None,
+        python_kernel_name: str | None = None,
+        cpp_kernel_name: str | None = None,
         ordered_kwargs_for_cpp_kernel: Sequence[Any] = (),
-        op_overload: Optional[_OpOverloads] = None,
+        op_overload: _OpOverloads | None = None,
     ) -> None:
         unwrapped_inputs = self.unwrap_storage(inputs)
-        assert all(isinstance(i, IRNode) for i in unwrapped_inputs)
+        if not all(isinstance(i, IRNode) for i in unwrapped_inputs):
+            raise AssertionError(
+                "Expected all(isinstance(i, IRNode) for i in unwrapped_inputs)"
+            )
         super().__init__(
             None,
             layout,
@@ -6971,6 +9374,38 @@ class MutationOutput(Buffer):
         ]
 
 
+class OrderingBarrier(NopKernel):
+    """A no-op that creates a rename chain for scheduling order.
+
+    Takes a source buffer and produces a new buffer name. The scheduler
+    sees this as a node with a rename (source -> self), so future readers
+    of the source are redirected through this barrier.
+
+    Uses WeakDep(is_fake=True) instead of StarDep via the ``ordering_only``
+    flag, avoiding lifetime extension and mark_buffer_mutated side effects.
+    No kernel is generated and no allocation occurs.
+    """
+
+    ordering_only = True
+
+    def __init__(self, source_node: IRNode) -> None:
+        source_node.realize()
+        super().__init__(
+            name=None,
+            layout=NoneLayout(device=source_node.get_device()),
+            inputs=[source_node],
+        )
+        self.mutation_names = [source_node.get_name()]
+        self.name = V.graph.register_buffer(self)
+        V.graph.register_operation(self)
+
+    def get_mutation_names(self) -> Sequence[str]:
+        return self.mutation_names
+
+    def should_allocate(self) -> bool:
+        return False
+
+
 class TMADescriptor(ExternKernel):
     """
     An IR node representing a generic host-side TMA descriptor in the Triton API
@@ -6989,11 +9424,13 @@ class TMADescriptor(ExternKernel):
     def _create_impl(
         cls, tensor: IRNode, tma_meta: tuple[str, tuple[Any, ...]]
     ) -> TMADescriptor:
-        assert len(tma_meta) == 2
+        if len(tma_meta) != 2:
+            raise AssertionError("Expected len(tma_meta) == 2")
         if tma_meta[0] == "experimental":
             return TMADescriptorExperimental(tensor, *tma_meta[1])
         else:
-            assert tma_meta[0] == "stable"
+            if tma_meta[0] != "stable":
+                raise AssertionError('Expected tma_meta[0] == "stable"')
             return TMADescriptorStable(tensor, *tma_meta[1])
 
     @classmethod
@@ -7046,12 +9483,14 @@ class TMADescriptorExperimental(TMADescriptor):
     def __init__(
         self,
         tensor: IRNode,
-        dims: list[Union[int, torch.SymInt]],
-        block_dims: list[Union[int, torch.SymInt]],
-        element_size: Optional[int] = None,
+        dims: list[int | torch.SymInt],
+        block_dims: list[int | torch.SymInt],
+        element_size: int | None = None,
     ) -> None:
-        assert len(dims) in (1, 2)
-        assert len(dims) == len(block_dims)
+        if len(dims) not in (1, 2):
+            raise AssertionError("Expected len(dims) in (1, 2)")
+        if len(dims) != len(block_dims):
+            raise AssertionError("Expected len(dims) == len(block_dims)")
 
         if element_size is None:
             element_size = tensor.get_dtype().itemsize
@@ -7083,8 +9522,16 @@ class TMADescriptorStable(TMADescriptor):
     See also TMADescriptorExperimental for the old API.
     """
 
-    def __init__(self, tensor: IRNode, block_shape: list[Union[int, torch.SymInt]]):
+    def __init__(
+        self,
+        tensor: IRNode,
+        block_shape: list[int | torch.SymInt],
+        descriptor_module: str,
+        descriptor_class: str,
+    ):
         self.block_shape = block_shape
+        self.descriptor_module = descriptor_module
+        self.descriptor_class = descriptor_class
 
         super().__init__(
             tensor=tensor,
@@ -7101,6 +9548,7 @@ class SubgraphBuffer(ExternKernel):
         gm: torch.fx.GraphModule,
         example_inputs: list[Any],
         subgraph_name: str,
+        config_patches: dict[str, Any] | None = None,
     ):
         super().__init__(None, layout, input_nodes)
         self.gm = gm
@@ -7110,7 +9558,8 @@ class SubgraphBuffer(ExternKernel):
 
         self.subgraph = V.graph.make_subgraph(self.gm, example_inputs, subgraph_name)
 
-        assert is_node_sequence(self.inputs)
+        if not is_node_sequence(self.inputs):
+            raise AssertionError("Expected is_node_sequence(self.inputs)")
         sym_inputs = get_symbolic_inputs(self.inputs)
 
         for sym_inp in sym_inputs:
@@ -7122,13 +9571,22 @@ class SubgraphBuffer(ExternKernel):
         import torch._inductor.config as inductor_config
 
         with V.set_graph_handler(self.subgraph):
-            # Don't bother autotuning on Triton here
-            with inductor_config.patch(
-                max_autotune=False,
-                max_autotune_gemm=False,
-                max_autotune_gemm_backends="ATEN",
-            ):
+            # Base config: don't autotune Triton, but allow other optimizations
+            base_patches = {
+                "max_autotune": False,
+                "max_autotune_gemm": False,
+                "max_autotune_gemm_backends": "ATEN",
+            }
+            # Merge with user config_patches (e.g., coordinate_descent_tuning)
+            merged_patches: dict[str, Any] = {**base_patches, **(config_patches or {})}
+            with inductor_config.patch(merged_patches):
                 self.subgraph.run(*self.example_inputs)
+
+            # Tag all operations in subgraph with config_patches
+            # These will be applied during kernel codegen via SIMD scheduling
+            if config_patches:
+                for op in self.subgraph.operations:
+                    op.set_config_patches(config_patches.copy())
 
     def codegen(self, wrapper: PythonWrapperCodegen) -> None:
         class CodegenGraph:
@@ -7136,8 +9594,10 @@ class SubgraphBuffer(ExternKernel):
                 self.graph = graph
                 self.name = graph.name
 
-        assert is_node_sequence(self.inputs)
+        if not is_node_sequence(self.inputs):
+            raise AssertionError("Expected is_node_sequence(self.inputs)")
         outer_inputs = [t.codegen_reference() for t in self.inputs]
+
         wrapper.codegen_subgraph_with_flattened_outputs(
             CodegenGraph(self.subgraph),
             [*self.sym_inputs, *outer_inputs],
@@ -7146,40 +9606,105 @@ class SubgraphBuffer(ExternKernel):
 
 
 class UserDefinedTritonKernel(ExternKernel):
+    """
+    A user-defined triton kernel (e.g. via @triton.jit).
+    """
+
     def get_kernel_and_metadata(self) -> tuple[Kernel, Any, list[str], list[str]]:
         from triton.runtime.autotuner import Autotuner
 
-        from torch._higher_order_ops.triton_kernel_wrap import kernel_side_table
+        from torch._higher_order_ops.triton_kernel_wrap import (
+            get_reset_to_zero_args,
+            get_restore_value_args,
+            kernel_side_table,
+        )
 
         kernel = kernel_side_table.get_kernel(self.kernel_idx)
         configs = []
         restore_value_args: list[str] = []
         reset_to_zero_args: list[str] = []
         if isinstance(kernel, Autotuner):
-            # https://github.com/triton-lang/triton/pull/5083
-            # changes kernel.restore_idx to kernel.restore_value
-            if hasattr(kernel, "restore_idx"):
-                restore_value_args.extend(
-                    kernel.fn.arg_names[i] for i in kernel.restore_idx
-                )
-            else:
-                assert hasattr(kernel, "restore_value")
-                restore_value_args.extend(kernel.restore_value)
-
-            if hasattr(kernel, "reset_idx"):
-                for i in kernel.reset_idx:
-                    reset_to_zero_args.append(kernel.fn.arg_names[i])
-            else:
-                assert hasattr(kernel, "reset_to_zero")
-                reset_to_zero_args.extend(kernel.reset_to_zero)
-
+            restore_value_args = get_restore_value_args(kernel)
+            reset_to_zero_args = get_reset_to_zero_args(kernel)
             configs = kernel.configs
             kernel = kernel.fn
 
         return kernel, configs, restore_value_args, reset_to_zero_args
 
+    def can_fuse_epilogue(self) -> bool:
+        """
+        For kernels like
+
+        @triton.jit
+        def add_kernel(in_ptr0, in_ptr1, out_ptr, n_elements, BLOCK_SIZE: tl.constexpr):
+            pid = tl.program_id(0)
+            offs = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+            mask = offs < n_elements
+            x = tl.load(in_ptr0 + offs, mask=mask)
+            y = tl.load(in_ptr1 + offs, mask=mask)
+            tl.store(out_ptr + offs, x + y, mask=mask)
+
+        @torch.compile
+        def fn(a, b):
+            out = torch.empty_like(a)
+            grid = (triton.cdiv(a.numel(), 1024),)
+            add_kernel[grid](a, b, out, a.numel(), BLOCK_SIZE=1024)
+            return out.relu()
+
+        We can potentially fuse the relu epilogue into the add_kernel.
+        We do this by pruning the `out` tensor allocation and directly writing the relu-output.
+        """
+
+        if not config.epilogue_fusion_user_defined_triton_kernel:
+            return False
+
+        if not self.arg_accesses.can_fuse_epilogue:
+            return False
+
+        # We achieve fusion by parsing the original src into a python AST,
+        # then identify the expr containing the original value written via tl.store().
+        # We generate an expr for the value after the epilogue and replace that into the tl.store.
+        # So far we only support the simple case where there is a single tl.store in the kernel.
+        if len(self.kernel_stores.stores) != 1:
+            return False
+
+        # Only fuse if the mutated arg is originally an "empty" tensor.
+        # This is because we don't know exactly which element of that tensor is being written to.
+        # If the kernel only writes to a subset of the tensor, then we only apply the epilogue to that subset.
+        # In these edge cases, our fusion is only correct if the original tensor is empty,
+        # where the semantics is that content values are UB, and we can rely on the fact that `epilogue(UB) == UB`.
+        if len(self.mutable_args) != 1:
+            raise AssertionError("Expected len(self.mutable_args) == 1")
+        if not isinstance(self.mutable_args[0], TensorBox):
+            return False
+        if not isinstance(self.mutable_args[0].data, StorageBox):
+            return False
+        if not isinstance(self.mutable_args[0].data.data, ComputedBuffer):
+            return False
+        if not isinstance(self.mutable_args[0].data.data.data, Pointwise):
+            return False
+        if not all(r == 0 for r in self.mutable_args[0].data.data.data.ranges):
+            return False
+
+        return True
+
     @override
     def codegen(self, wrapper: PythonWrapperCodegen) -> None:
+        return self._codegen(wrapper, epilogue_fusion=None)
+
+    def codegen_with_epilogue_fusion(
+        self, wrapper: PythonWrapperCodegen, epilogue_fusion: tuple[ComputedBuffer, str]
+    ) -> None:
+        """
+        epilogue_fusion: (fused epilogue node, modified kerel src code)
+        """
+        return self._codegen(wrapper, epilogue_fusion)
+
+    def _codegen(
+        self,
+        wrapper: PythonWrapperCodegen,
+        epilogue_fusion: tuple[ComputedBuffer, str] | None,
+    ) -> None:
         """Overrides the parent member.
         See https://github.com/pytorch/pytorch/issues/151692"""
 
@@ -7192,7 +9717,20 @@ class UserDefinedTritonKernel(ExternKernel):
             reset_to_zero_args,
         ) = self.get_kernel_and_metadata()
 
-        # Definition of kernel
+        # For an epilogue containing a cast, the output arg in kwargs must point to the
+        # epilogue's output so that the compiled signature uses the correct dtype.
+        kernel_kwargs = self.kwargs
+        epilogue_out_override: dict[str, Any] = {}
+        if epilogue_fusion:
+            if len(self.arg_accesses.read_writes.writes) != 1:
+                raise AssertionError(
+                    f"expected one write, got {len(self.arg_accesses.read_writes.writes)}"
+                )
+            mutable_arg_name = next(iter(self.arg_accesses.read_writes.writes)).name
+            epilogue_computed_buffer, _ = epilogue_fusion
+            kernel_kwargs = {**self.kwargs, mutable_arg_name: epilogue_computed_buffer}
+            epilogue_out_override = {mutable_arg_name: epilogue_computed_buffer}
+
         (
             new_name,
             triton_meta,
@@ -7201,14 +9739,18 @@ class UserDefinedTritonKernel(ExternKernel):
         ) = wrapper.define_user_defined_triton_kernel(
             kernel,
             configs,
-            self.kwargs,
+            kernel_kwargs,
             restore_value_args,
             reset_to_zero_args,
             self.grid,
+            epilogue_fusion,
+            self.launch_kwargs,
         )
         named_args = {
             k: self.get_kwargs_value(k) for k in self.ordered_kwargs_for_cpp_kernel
         }
+        named_args.update(epilogue_out_override)
+
         arg_names = [p.name for p in kernel.params]  # type: ignore[attr-defined]
         constexprs = [p.num for p in kernel.params if p.is_constexpr]  # type: ignore[attr-defined]
         constexpr_names = OrderedSet(arg_names[i] for i in constexprs)
@@ -7228,7 +9770,7 @@ class UserDefinedTritonKernel(ExternKernel):
             if isinstance(arg, IRNode):
                 args.append(arg.codegen_reference())
                 arg_types.append(arg.get_dtype())
-            elif isinstance(arg, (int, float, bool, sympy.Expr)):
+            elif isinstance(arg, (int, float, bool, Expr)):
                 args.append(arg)
                 arg_types.append(type(arg))
             elif name in constexpr_names:
@@ -7289,6 +9831,7 @@ class UserDefinedTritonKernel(ExternKernel):
         grid: Any,
         tma_descriptor_metadata: dict[str, Any],
         kernel_args: dict[str, Any],
+        launch_kwargs: tuple[str, ...],
     ) -> None:
         inputs: list[IRNode] = []
         kwargs: dict[str, IRNode] = {}
@@ -7305,10 +9848,12 @@ class UserDefinedTritonKernel(ExternKernel):
                 constant_args.append(v)
                 kwargs[k] = v
 
-        assert len(inputs) != 0
+        if len(inputs) == 0:
+            raise AssertionError("Expected len(inputs) != 0")
         self.device = inputs[0].get_device()
 
-        assert isinstance(inputs, Sequence), type(inputs)
+        if not isinstance(inputs, Sequence):
+            raise AssertionError(type(inputs))
         super().__init__(
             None,
             NoneLayout(device=self.device),
@@ -7318,25 +9863,44 @@ class UserDefinedTritonKernel(ExternKernel):
         )
         self.kernel_idx = kernel_idx
         self.grid = grid
+        self.launch_kwargs = launch_kwargs
 
         kernel, configs, _, _ = self.get_kernel_and_metadata()
 
         # If we are autotuning, not all arguments will be passed
-        assert hasattr(kernel, "arg_names")
+        if not hasattr(kernel, "arg_names"):
+            raise AssertionError('Expected hasattr(kernel, "arg_names")')
         self.ordered_kwargs_for_cpp_kernel = [
             arg for arg in kernel.arg_names if arg in kernel_args
         ]
 
-        from torch._higher_order_ops.triton_kernel_wrap import identify_mutated_tensors
+        from torch._higher_order_ops.triton_kernel_wrap import (
+            identify_accessed_tensors,
+            identify_triton_stores,
+        )
 
         autotuned_kwargs = configs[0].kwargs if len(configs) > 0 else {}
+
+        import ast
+
+        # pyrefly: ignore [missing-attribute]
+        self.kernel_src = kernel.src
+        self.kernel_ast = ast.parse(self.kernel_src)
+        self.kernel_stores = identify_triton_stores(self.kernel_src)
+        self.kernel_args = kernel_args
+        # names in `arg_accesses.read_writes` are names of formal arguments in the kernel's prototype
+        self.arg_accesses = identify_accessed_tensors(
+            kernel,
+            {**kernel_args, **autotuned_kwargs},
+            tma_descriptor_metadata,
+        )
+
+        # Filter to only tensor args: with Triton 3.7+, ordered_arg_names
+        # includes scalars, so writes may reference non-tensor args like SymInts.
         self.mutable_args = [
-            kernel_args[key]
-            for key in identify_mutated_tensors(
-                kernel,
-                {**kernel_args, **autotuned_kwargs},
-                tma_descriptor_metadata,
-            )
+            kernel_args[key.name]
+            for key in self.arg_accesses.read_writes.writes
+            if isinstance(kernel_args.get(key.name), TensorBox)
         ]
 
         self.mutation_outputs = [
@@ -7348,7 +9912,7 @@ class UserDefinedTritonKernel(ExternKernel):
     def get_outputs(self) -> list[Buffer]:
         return list(self.mutation_outputs)
 
-    def get_device(self) -> Optional[torch.device]:
+    def get_device(self) -> torch.device | None:
         return self.device
 
 
@@ -7358,7 +9922,10 @@ class InplaceBernoulliFallback(ExternKernel):
     """
 
     def codegen(self, wrapper: PythonWrapperCodegen) -> None:
-        assert all(isinstance(t, IRNode) for t in self.inputs)
+        if not all(isinstance(t, IRNode) for t in self.inputs):
+            raise AssertionError(
+                "Expected all(isinstance(t, IRNode) for t in self.inputs)"
+            )
         (x,) = (cast(IRNode, t).codegen_reference() for t in self.inputs)
 
         if V.graph.cpp_wrapper:
@@ -7404,7 +9971,8 @@ class InplaceCopyFallback(ExternKernel):
 
     def codegen(self, wrapper: PythonWrapperCodegen) -> None:
         (dst, src, non_blocking) = self.codegen_args()
-        wrapper.codegen_device_copy(src, dst, non_blocking)
+        with wrapper.profiled_kernel_scope("aoti_torch_copy_", self):
+            wrapper.codegen_device_copy(src, dst, non_blocking)
 
     def should_allocate(self) -> bool:
         return False
@@ -7453,7 +10021,8 @@ class MutatingFirstArgExternKernel(ExternKernel):
     """
 
     def codegen(self, wrapper: PythonWrapperCodegen) -> None:
-        assert is_node_sequence(self.inputs)
+        if not is_node_sequence(self.inputs):
+            raise AssertionError("Expected is_node_sequence(self.inputs)")
         argrefs = [
             *(t.codegen_reference() for t in self.inputs),
             *map(repr, self.constant_args),
@@ -7477,7 +10046,8 @@ class MutatingFirstArgExternKernel(ExternKernel):
 
 class ResizeStorageBytes(MutatingFirstArgExternKernel):
     def __init__(self, variable: IRNode, new_size: int) -> None:
-        assert isinstance(new_size, int), "TODO: dynamic shapes"
+        if not isinstance(new_size, int):
+            raise AssertionError("TODO: dynamic shapes")
         super().__init__(
             None,
             NoneLayout(device=variable.get_device()),
@@ -7489,12 +10059,14 @@ class ResizeStorageBytes(MutatingFirstArgExternKernel):
         V.graph.register_operation(self)
         self.python_kernel_name = "inductor_ops.resize_storage_bytes_"
         self.cpp_kernel_name = "torch::inductor::resize_storage_bytes_"
-        assert isinstance(variable, (BaseView, StorageBox, TensorBox)), type(variable)
+        if not isinstance(variable, (BaseView, StorageBox, TensorBox)):
+            raise AssertionError(type(variable))
         V.graph.never_reuse_buffers.add(variable.data.get_name())
 
 
 class SetSourceTensorKernel(ExternKernelAlloc):
     def __init__(self, self_tensor: IRNode, storage_tensor: IRNode) -> None:
+        storage_tensor = self.realize_input(storage_tensor)
         storage_tensor.freeze_layout()
         super().__init__(
             storage_tensor.get_layout(),
@@ -7502,9 +10074,33 @@ class SetSourceTensorKernel(ExternKernelAlloc):
             python_kernel_name="torch.ops.aten.set_.source_Tensor",
             op_overload=torch.ops.aten.set_.source_Tensor,
         )
-        assert isinstance(self_tensor, (BaseView, StorageBox, TensorBox)), type(
-            self_tensor
+        if not isinstance(self_tensor, (BaseView, StorageBox, TensorBox)):
+            raise AssertionError(type(self_tensor))
+        V.graph.never_reuse_buffers.add(self_tensor.data.get_name())
+        V.graph.never_reuse_buffers.add(storage_tensor.get_name())
+        V.graph.never_reuse_buffers.add(self.get_name())
+        device = storage_tensor.get_device()
+        self.mutation_outputs = [
+            MutationOutput(NoneLayout(device=device), self_tensor, self),
+            MutationOutput(NoneLayout(device=device), storage_tensor, self),
+        ]
+
+    def get_inputs_that_alias_output(self) -> Sequence[str]:
+        return [self.input_name(0), self.input_name(1)]
+
+
+class ShallowCopyDataKernel(ExternKernelAlloc):
+    def __init__(self, self_tensor: IRNode, storage_tensor: IRNode) -> None:
+        storage_tensor = self.realize_input(storage_tensor)
+        storage_tensor.freeze_layout()
+        super().__init__(
+            storage_tensor.get_layout(),
+            [self_tensor, storage_tensor],
+            python_kernel_name="torch.ops.aten.shallow_copy_data_",
+            op_overload=torch.ops.aten.set_.source_Tensor,
         )
+        if not isinstance(self_tensor, (BaseView, StorageBox, TensorBox)):
+            raise AssertionError(type(self_tensor))
         V.graph.never_reuse_buffers.add(self_tensor.data.get_name())
         V.graph.never_reuse_buffers.add(storage_tensor.get_name())
         V.graph.never_reuse_buffers.add(self.get_name())
@@ -7533,7 +10129,8 @@ class ScatterFallback(ExternKernel):
 
     def get_mutation_names(self) -> list[str]:
         inp = self.inputs[0]
-        assert isinstance(inp, IRNode)
+        if not isinstance(inp, IRNode):
+            raise AssertionError("Expected isinstance(inp, IRNode)")
         return [inp.get_name()]
 
     def get_unbacked_symbol_defs(self) -> OrderedSet[sympy.Symbol]:
@@ -7547,7 +10144,7 @@ class ScatterFallback(ExternKernel):
         index: IRNode,
         src: IRNode,
         *,
-        reduce: Optional[str] = None,
+        reduce: str | None = None,
         include_self: bool = True,
     ) -> None:
         self.src_is_tensor = isinstance(src, TensorBox)
@@ -7623,7 +10220,8 @@ class DeviceCopy(ExternKernelOut):
     @classmethod
     def create(cls, x: IRNode, device: torch.device, non_blocking: bool) -> IRNode:
         x_device = x.get_device()
-        assert x_device is not None
+        if x_device is None:
+            raise AssertionError("Expected x_device is not None")
         if (
             not x.is_extern()
             # Can not apply this optimization if x has been mutated
@@ -7633,9 +10231,10 @@ class DeviceCopy(ExternKernelOut):
         ):
             if V.graph.cpp_wrapper:
                 # Even if x is promoted to be a device constant, we still need to
-                # register device info to construct the correct CppWrapper class later
+                # register device info to construct the correct CppWrapper class later.
+                # Nothing runs on x_device, so cudagraph checks ignore it.
                 V.graph.add_device_info(device)
-                V.graph.add_device_info(x_device)
+                V.graph.add_device_info(x_device, runs_work=False)
             return x.constant_to_device(device)
 
         V.graph.add_device_info(device)
@@ -7670,13 +10269,25 @@ class DeviceCopy(ExternKernelOut):
 
     def codegen(self, wrapper: PythonWrapperCodegen) -> None:
         args = self.codegen_args()
-        assert len(args) == 2
-        if self.output_view:
-            wrapper.codegen_device_copy(
-                args[0], self.output_view.codegen_reference(), args[1]
-            )
-        else:
-            wrapper.codegen_device_copy(args[0], self.codegen_reference(), args[1])
+        if len(args) != 2:
+            raise AssertionError("Expected len(args) == 2")
+        # copy_(Tensor(a!) self, Tensor src, bool non_blocking): the
+        # destination is this node's own output, not one of its inputs, so
+        # deriving the metadata from inputs would record src in self's place
+        # and drop the destination entirely.
+        destination = self.output_view or self
+        profiling_args = wrapper.make_profiling_args(
+            [destination, self.inputs[0], None]
+        )
+        with wrapper.profiled_kernel_scope("aoti_torch_copy_", self, profiling_args):
+            if self.output_view:
+                wrapper.codegen_device_copy(
+                    args[0], self.output_view.codegen_reference(), args[1]
+                )
+            else:
+                wrapper.codegen_device_copy(args[0], self.codegen_reference(), args[1])
+        if isinstance(self.layout, Layout) and self.layout.is_pinned:
+            wrapper.sync_d2h_copy(self.get_name())
 
 
 class DynamicSelectStorageOffset(ExternKernel):
@@ -7698,9 +10309,9 @@ class DynamicSelectStorageOffset(ExternKernel):
         self,
         unbacked_offset_symbol: sympy.Symbol,
         index: sympy.Symbol,
-        base_offset: Union[sympy.Symbol, int],
-        base_dim_stride: Union[sympy.Symbol, int],
-        size: Union[sympy.Symbol, int],
+        base_offset: sympy.Symbol | int,
+        base_dim_stride: sympy.Symbol | int,
+        size: sympy.Symbol | int,
         clamp: bool,
     ) -> None:
         super().__init__(None, NoneLayout(device=torch.device("cpu")), [])
@@ -7720,7 +10331,12 @@ class DynamicSelectStorageOffset(ExternKernel):
     def get_free_symbol_uses(
         self, unbacked_only: bool = False
     ) -> OrderedSet[sympy.Symbol]:
-        return get_free_symbols(self.index, unbacked_only)
+        return (
+            get_free_symbols(self.index, unbacked_only)
+            .union(get_free_symbols(self.size, unbacked_only))
+            .union(get_free_symbols(self.base_offset, unbacked_only))
+            .union(get_free_symbols(self.base_dim_stride, unbacked_only))
+        )
 
     def codegen(self, wrapper: PythonWrapperCodegen) -> None:
         wrapper.codegen_dynamic_select_index(self, clamp=self.clamp)
@@ -7751,10 +10367,10 @@ class DynamicSliceSize(ExternKernel):
     def __init__(
         self,
         unbacked_size_symbol: sympy.Symbol,
-        start: Union[sympy.Symbol, int],
-        end: Union[sympy.Symbol, int],
-        step: Union[sympy.Symbol, int],
-        size: Union[sympy.Symbol, int],
+        start: sympy.Symbol | int,
+        end: sympy.Symbol | int,
+        step: sympy.Symbol | int,
+        size: sympy.Symbol | int,
     ):
         super().__init__(None, NoneLayout(device=torch.device("cpu")), [])
         # This node codegen
@@ -7771,8 +10387,11 @@ class DynamicSliceSize(ExternKernel):
     def get_free_symbol_uses(
         self, unbacked_only: bool = False
     ) -> OrderedSet[sympy.Symbol]:
-        return get_free_symbols(self.start, unbacked_only).union(
-            get_free_symbols(self.end, unbacked_only)
+        return (
+            get_free_symbols(self.start, unbacked_only)
+            .union(get_free_symbols(self.end, unbacked_only))
+            .union(get_free_symbols(self.size, unbacked_only))
+            .union(get_free_symbols(self.step, unbacked_only))
         )
 
     def codegen(self, wrapper: PythonWrapperCodegen) -> None:
@@ -7841,33 +10460,15 @@ class AssertScalar(ExternKernel):
     def codegen(self, wrapper: PythonWrapperCodegen) -> None:
         if not config.scalar_asserts:
             return
+        if config.unsafe_skip_scalar_range_asserts and is_range_bound(self.scalar):
+            return
         # NB: It is EXTREMELY important not to simplify the scalar under assertion here,
         # because simplify is done with respect to runtime asserts.  So if you have
         # "u0 == 0" in the runtime asserts, if you subsequently try to
         # simplify(u0 == 0), you will get True (because we've already runtime assert'ed
         # that it's true).  But we're code generating the actual runtime assert here!!
-        symbol = next(iter(self.get_free_symbol_uses(unbacked_only=False)))
-        if V.graph.fx_wrapper:
-            # TODO fix
-            pass
-        elif V.graph.cpp_wrapper:
-            symbol_str = f"std::to_string({symbol})"
-            sizevar = V.graph.wrapper_code.codegen_cpp_sizevar(
-                self.scalar, simplify=False
-            )
-            # TODO: when we start compiling in C++20, annotate with [[unlikely]].
-            wrapper.writeline(
-                f'if (!({sizevar})) {{ throw std::runtime_error("Expected {self.msg} but received " + {symbol_str}); }}'
-            )
-        else:
-            sizevar = V.graph.wrapper_code.codegen_python_sizevar(
-                self.scalar, simplify=False
-            )
-            wrapper.writeline(f"if not ({sizevar}):")
-            wrapper.writeline(f"    raise RuntimeError({repr(self.msg)})")
-            # No one should ever use this buffer, but for uniformity
-            # define the variable and assign it None
-            wrapper.writeline(f"{self.get_name()} = None")
+        symbol = next(iter(self.get_free_symbol_uses(unbacked_only=False)), None)
+        wrapper.codegen_scalar_assert(self.scalar, self.msg, self.get_name(), symbol)
 
 
 @ir_dataclass(frozen=False)
@@ -7890,9 +10491,9 @@ class FallbackKernel(ExternKernelAlloc):
         tensor_args: Sequence[IRNode],
         nontensor_args: Sequence[Any],
         unflatten_args: Callable[..., Any],
-        kwargs: Optional[dict[str, Any]] = None,
+        kwargs: dict[str, Any] | None = None,
         *,
-        unbacked_bindings: Optional[dict[sympy.Symbol, pytree.KeyPath]] = None,
+        unbacked_bindings: dict[sympy.Symbol, pytree.KeyPath] | None = None,
     ) -> None:
         super().__init__(
             layout,
@@ -7904,19 +10505,21 @@ class FallbackKernel(ExternKernelAlloc):
         self.use_runtime_dispatch = False
         self.unbacked_bindings = unbacked_bindings or {}
 
-        assert isinstance(
+        if not isinstance(
             kernel, (torch._ops.OpOverload, torch._ops.HigherOrderOperator)
-        ), f"Fails to create FallbackKernel for {kernel}: {type(kernel)} not supported"
+        ):
+            raise AssertionError(
+                f"Fails to create FallbackKernel for {kernel}: {type(kernel)} not supported"
+            )
         self.op_overload = kernel
         self.unflatten_args = unflatten_args
         self.kwargs = {} if kwargs is None else kwargs
-        assert self.python_kernel_name is not None
+        if self.python_kernel_name is None:
+            raise AssertionError("Expected self.python_kernel_name is not None")
         V.graph.warn_fallback(self.python_kernel_name)
 
         # args that are aliased
         self.alias_names: list[str] = []
-        # args that are mutated AND returned from the op
-        self.mutation_names: list[str] = []
 
         if isinstance(self.op_overload, torch._ops.HigherOrderOperator):
             # We assume here that HOPs with FallbackKernel are functional.
@@ -7946,7 +10549,16 @@ class FallbackKernel(ExternKernelAlloc):
         # AOTAutograd functionalized them away); the only way for an in-place
         # op to show up here is if a lowering or pass introduced it.
         if torch._library.utils.mutates_and_returns_first_arg(self.op_overload):
-            self.mutation_names.append(tensor_args[0].get_name())
+            # The returned tensor aliases arg0; it is not a rename of it.
+            # Track the write separately via a MutationOutput.
+            arg = tensor_args[0]
+            mutation_output = MutationOutput(
+                NoneLayout(device=arg.get_device()), arg, self
+            )
+            self.mutation_outputs.append(mutation_output)
+            # Include the sibling mutation version so compute_dependencies merges
+            # its reader list with those of arg0 and the returned alias.
+            self.alias_names.extend((arg.get_name(), mutation_output.get_name()))
             return
 
         def has_functionalize_impl(op: torch._ops.OpOverload) -> bool:
@@ -7971,11 +10583,13 @@ class FallbackKernel(ExternKernelAlloc):
         def handle_aliasing_and_mutation(info: torch._C.Argument, arg: Any) -> None:
             # Assertions to make sure we didn't mismatch args
             if isinstance(info.type, torch.ListType):
-                assert isinstance(arg, (list, tuple)), type(arg)
+                if not isinstance(arg, (list, tuple)):
+                    raise AssertionError(type(arg))
             if library_utils.is_tensor_like_type(info.type):
                 # PyTorch also accepts None and scalar types for args marked as "Tensor".
                 # We're not going to check all of them here.
-                assert not isinstance(arg, (tuple, list))
+                if isinstance(arg, (tuple, list)):
+                    raise AssertionError("Expected not isinstance(arg, (tuple, list))")
 
             if arg is None:
                 return
@@ -7984,20 +10598,36 @@ class FallbackKernel(ExternKernelAlloc):
 
             def add_alias(t: IRNode) -> None:
                 self.alias_names.append(t.get_name())
-                assert info.alias_info is not None
+                if info.alias_info is None:
+                    raise AssertionError("Expected info.alias_info is not None")
                 if info.alias_info.is_write:
                     self.mutation_outputs.append(
                         MutationOutput(NoneLayout(device=t.get_device()), t, self)
                     )
 
+            def add_alias_if_graph_buffer(t: Any) -> None:
+                if t is None:
+                    return
+                if isinstance(t, (Number, Expr, *SymTypes)):
+                    # The dispatcher accepts Python scalars for some Tensor
+                    # schema arguments by boxing them into temporary scalar tensors.
+                    # Those temporaries cannot alias or mutate graph buffers.
+                    return
+                if not isinstance(t, IRNode):
+                    raise AssertionError(type(t))
+                add_alias(t)
+
             if library_utils.is_tensorlist_like_type(info.type):
                 if arg is not None:
                     for optional_tensor_arg in arg:
-                        add_alias(optional_tensor_arg)
+                        add_alias_if_graph_buffer(optional_tensor_arg)
             else:
-                assert library_utils.is_tensor_like_type(info.type)
+                if not library_utils.is_tensor_like_type(info.type):
+                    raise AssertionError(
+                        "Expected library_utils.is_tensor_like_type(info.type)"
+                    )
 
-                add_alias(arg)
+                add_alias_if_graph_buffer(arg)
 
         for info, arg in torch._library.utils.zip_schema(schema, args, kwargs):
             handle_aliasing_and_mutation(info, arg)
@@ -8016,15 +10646,25 @@ class FallbackKernel(ExternKernelAlloc):
 
     def codegen_unbacked_symbol_defs(self, wrapper: PythonWrapperCodegen) -> None:
         return wrapper.codegen_unbacked_symbol_defs_for_outputs(
-            self.get_name(), self.outputs, getattr(self, "unbacked_bindings", None)
+            self.get_name(),
+            self.codegen_outputs(),
+            getattr(self, "unbacked_bindings", None),
         )
+
+    def codegen_outputs(self) -> Sequence[Any]:
+        if self.outputs or isinstance(self.layout, MultiOutputLayout):
+            return self.outputs
+        if isinstance(self.layout, Layout):
+            return [self]
+        return self.mutation_outputs
 
     def get_unbacked_symbol_defs(self) -> OrderedSet[sympy.Symbol]:
         if unbacked_bindings := getattr(self, "unbacked_bindings", None):
             resolved = resolve_unbacked_bindings(
                 V.graph.sizevars.shape_env, unbacked_bindings
             )
-            assert resolved is not None
+            if resolved is None:
+                raise AssertionError("Expected resolved is not None")
             return OrderedSet(resolved.keys())
         else:
             return OrderedSet()
@@ -8037,7 +10677,8 @@ class FallbackKernel(ExternKernelAlloc):
             def __repr__(self) -> str:
                 return self.ref
 
-        assert is_node_sequence(self.inputs)
+        if not is_node_sequence(self.inputs):
+            raise AssertionError("Expected is_node_sequence(self.inputs)")
         tensor_args = [Shim(x.codegen_reference()) for x in self.inputs]
         args, kwargs = self.unflatten_args(tensor_args, self.constant_args)
         if V.graph.cpp_wrapper and isinstance(self.op_overload, torch._ops.OpOverload):
@@ -8055,7 +10696,7 @@ class FallbackKernel(ExternKernelAlloc):
 
     @staticmethod
     def find_device(
-        tensor_args: Optional[Sequence[torch.Tensor]], example_output: Sequence[Any]
+        tensor_args: Sequence[IRNode] | None, example_output: Sequence[Any]
     ) -> Any:
         non_torch_bind_tensor_args = (
             [t for t in tensor_args if not isinstance(t, TorchBindObject)]
@@ -8063,11 +10704,20 @@ class FallbackKernel(ExternKernelAlloc):
             else None
         )
         if non_torch_bind_tensor_args:
-            assert tensor_args
+            if not tensor_args:
+                raise AssertionError("Expected tensor_args")
             devices = [arg.get_device() for arg in tensor_args if arg.get_device()]
             return devices[0]
         if isinstance(example_output, torch.Tensor):
             return example_output.device
+        if isinstance(
+            example_output, (torch._C.ScriptObject, FakeScriptObject)
+        ) or is_custom_class_obj(example_output):
+            return torch.device("cpu")
+        if isinstance(example_output, dict):
+            # generate_output builds a MultiOutput per value, so the values carry
+            # the devices; the keys never do.
+            example_output = list(example_output.values())
         if isinstance(example_output, (list, tuple)):
             device_set = OrderedSet(
                 # pyrefly: ignore [bad-argument-type]
@@ -8078,8 +10728,11 @@ class FallbackKernel(ExternKernelAlloc):
             devices = [device for device in device_set if device]
             if len(devices) == 1:
                 return devices[0]
+            if not devices:
+                return None
             for device in devices:
-                assert isinstance(device, torch.device)
+                if not isinstance(device, torch.device):
+                    raise AssertionError("Expected isinstance(device, torch.device)")
                 if is_gpu(device.type):
                     return device
             return devices[0]
@@ -8093,12 +10746,13 @@ class FallbackKernel(ExternKernelAlloc):
         return is_impure(self.op_overload)  # pyrefly: ignore[bad-argument-type]
 
     def get_inputs_that_alias_output(self) -> Sequence[str]:
-        assert isinstance(
+        if not isinstance(
             self.op_overload, (torch._ops.OpOverload, torch._ops.HigherOrderOperator)
-        ), (
-            f"Fails to create FallbackKernel for {self.op_overload}: "
-            f"{type(self.op_overload)} not supported"
-        )
+        ):
+            raise AssertionError(
+                f"Fails to create FallbackKernel for {self.op_overload}: "
+                f"{type(self.op_overload)} not supported"
+            )
 
         # See [Note: FallbackKernel supported operators]: for a mutating
         # op that is auto-functionalizable, its outputs does NOT
@@ -8112,10 +10766,6 @@ class FallbackKernel(ExternKernelAlloc):
             return []
         else:
             return self.alias_names
-
-    def get_mutation_names(self) -> Sequence[str]:
-        assert len(self.mutation_names) <= 1
-        return self.mutation_names
 
     def export_extern_kernel_node(self):  # type: ignore[no-untyped-def]
         """
@@ -8132,7 +10782,8 @@ class FallbackKernel(ExternKernelAlloc):
             self.op_overload,
         )
 
-        assert isinstance(self, FallbackKernel), type(self)
+        if not isinstance(self, FallbackKernel):
+            raise AssertionError(type(self))
         args, kwargs = self.unflatten_args(self.inputs, self.constant_args)
         args = self.fill_non_provided_args(args, kwargs)
         ordered_kwargs = [
@@ -8150,27 +10801,31 @@ class FallbackKernel(ExternKernelAlloc):
 
         # serialize_outputs
         def handle_single_output(
-            return_type: Union[torch.TensorType, torch.ListType, torch.JitType],
-            output: Union[IRNode, Sequence[IRNode]],
+            return_type: torch.TensorType | torch.ListType | torch.JitType,
+            output: IRNode | Sequence[IRNode],
         ) -> export_schema.Argument:
             if isinstance(return_type, (torch.TensorType, torch.NoneType)):
                 # For single Tensor or None
                 out = output
                 if isinstance(output, (list, tuple)):
-                    assert len(output) == 1
+                    if len(output) != 1:
+                        raise AssertionError("Expected len(output) == 1")
                     out = output[0]
                 if isinstance(return_type, torch.TensorType):
-                    assert isinstance(out, IRNode)
+                    if not isinstance(out, IRNode):
+                        raise AssertionError("Expected isinstance(out, IRNode)")
                     return export_schema.Argument.create(
                         as_tensor=export_schema.TensorArgument(name=out.get_name())
                     )
                 else:  # NoneType
-                    assert out is None
+                    if out is not None:
+                        raise AssertionError("Expected out is None")
                     return export_schema.Argument.create(as_none=True)
             elif isinstance(return_type, torch.ListType) and isinstance(
                 return_type.getElementType(), torch.TensorType
             ):
-                assert isinstance(output, Sequence), type(output)
+                if not isinstance(output, Sequence):
+                    raise AssertionError(type(output))
                 # For single TensorList
                 return export_schema.Argument.create(
                     as_tensors=[
@@ -8189,7 +10844,8 @@ class FallbackKernel(ExternKernelAlloc):
                         )
                     )
                 else:
-                    assert isinstance(output, IRNode)
+                    if not isinstance(output, IRNode):
+                        raise AssertionError("Expected isinstance(output, IRNode)")
                     return export_schema.Argument.create(
                         as_optional_tensor=export_schema.OptionalTensorArgument.create(
                             as_tensor=export_schema.TensorArgument(
@@ -8200,7 +10856,13 @@ class FallbackKernel(ExternKernelAlloc):
             elif isinstance(return_type, torch.IntType):
                 return export_schema.Argument.create(as_int=output)
             else:
-                raise RuntimeError(f"Unsupported return type {type(return_type)}")
+                # Name the op: the bare message gives no way to tell which
+                # extern kernel has the unsupported return. `target` is the op
+                # whose schema produced `return_type`.
+                raise RuntimeError(
+                    f"Unsupported return type {type(return_type)} for "
+                    f"target={target} schema={getattr(target, '_schema', None)}"
+                )
 
         if isinstance(target, torch._higher_order_ops.torchbind.CallTorchBind):
             returns = target.schema(args[0], args[1]).returns
@@ -8209,7 +10871,7 @@ class FallbackKernel(ExternKernelAlloc):
         if len(returns) == 1:
             # NOTE: [special handling of all_reduce_coalesced_'s return value]
             # all_reduce_coalesced_ return a list of tensors via self.mutation_outputs
-            outputs = self.outputs if self.outputs else self.mutation_outputs
+            outputs = self.codegen_outputs()
             return_type = returns[0].real_type
             output_arguments = [handle_single_output(return_type, outputs)]
         else:
@@ -8223,14 +10885,22 @@ class FallbackKernel(ExternKernelAlloc):
                 for return_schema, output in zip(returns, self.outputs)
             ]
 
-        assert self.op_overload is not None
+        if self.op_overload is None:
+            raise AssertionError("Expected self.op_overload is not None")
+        metadata = {}
+        if (
+            isinstance(self.op_overload, torch._ops.OpOverload)
+            and custom_ops._maybe_get_opdef(self.op_overload) is not None
+        ):
+            metadata["torch_library_custom_op"] = "1"
+
         node = ExternKernelNode(
             name=self.get_name(),
             node=export_schema.Node(
                 target=self.op_overload.name(),
                 inputs=named_arguments,
                 outputs=output_arguments,
-                metadata={},
+                metadata=metadata,
             ),
         )
 
@@ -8243,24 +10913,29 @@ class FallbackKernel(ExternKernelAlloc):
         """Overrides the parent member.
         See https://github.com/pytorch/pytorch/issues/151692"""
         kernel = self.op_overload
-        assert kernel is not None
+        if kernel is None:
+            raise AssertionError("Expected kernel is not None")
         if kernel.namespace == "aten":
             # Aten Fallback Ops
-            assert isinstance(kernel, torch._ops.OpOverload), type(kernel)
+            if not isinstance(kernel, torch._ops.OpOverload):
+                raise AssertionError(type(kernel))
             if V.graph.cpp_wrapper:
-                from torchgen.aoti.fallback_ops import inductor_fallback_ops
-
-                if str(kernel) not in inductor_fallback_ops:
-                    # C shim v2 is torchgen-ed, which should cover all aten ops.
-                    # If you do hit a missed op, please update fallback_ops.py.
-                    log.warning(
-                        "%s is missing a c-shim implementation, using proxy executor as fallback",
-                        kernel,
-                    )
+                device = self.get_device()
+                if self._uses_aot_proxy_executor(kernel, device):
                     self.use_runtime_dispatch = True
+                    from torchgen.aoti.fallback_ops import inductor_fallback_ops
+
+                    if get_aten_c_shim_ops(device) is inductor_fallback_ops:
+                        # C shim v2 is torchgen-ed, which should cover all aten ops.
+                        # If you do hit a missed op, please update fallback_ops.py.
+                        log.warning(
+                            "%s is missing a c-shim implementation, using proxy executor as fallback",
+                            kernel,
+                        )
         elif kernel.namespace == "_quantized":
             # Internal Quantized Fallback Ops
-            assert isinstance(kernel, torch._ops.OpOverload), type(kernel)
+            if not isinstance(kernel, torch._ops.OpOverload):
+                raise AssertionError(type(kernel))
         elif V.graph.cpp_wrapper:
             # For non-aten OpOverload, i.e. custom ops
             # If the op is in custom_ops_to_c_shims, generate direct function call
@@ -8268,43 +10943,28 @@ class FallbackKernel(ExternKernelAlloc):
                 kernel not in config.aot_inductor.custom_ops_to_c_shims
             )
 
-        # Handle the special case where a complex number is input to a C-shim kernel for
-        # a scalar input.  The torchgen'ed shim API will use type "double", which is
-        # incompatible with complex numbers, forcing a fallback to runtime dispatch.
+        # Scalars the C-shim's double ABI cannot represent must use the proxy executor
+        # instead; see _cshim_scalar_abi_forces_proxy.
         if (
             V.graph.cpp_wrapper
             and isinstance(kernel, torch._ops.OpOverload)
             and not self.use_runtime_dispatch
         ):
-
-            def is_number(t: torch.JitType) -> bool:
-                if isinstance(t, torch.OptionalType):
-                    return is_number(t.getElementType())
-                return isinstance(t, torch.NumberType)
-
-            # Using unflatten_args is a bit of a hack, but all the complex arguments we
+            # Using unflatten_args is a bit of a hack, but all the scalar arguments we
             # care about are in self.constant_args, and calling unflatten_args puts them
             # in the correct order without triggering codegen.
             args, kwargs = self.unflatten_args(self.inputs, self.constant_args)
-            # Append kwarg values to args.  ordered_kwargs_for_cpp_kernel is guaranteed
-            # to be set, since this is an OpOverload kernel.
-            args_iter = itertools.chain(
-                args,
-                (
-                    self.get_kwargs_value(k, **kwargs)
-                    for k in self.ordered_kwargs_for_cpp_kernel
-                ),
-            )
-            self.use_runtime_dispatch = any(
-                isinstance(v, complex) and is_number(a.real_type)
-                for v, a in zip(args_iter, kernel._schema.arguments)
+            self.use_runtime_dispatch = self._cshim_scalar_abi_forces_proxy(
+                kernel, args, kwargs
             )
 
         self.codegen_comment(wrapper)
         if self.use_runtime_dispatch:
             exported_args = self.export_extern_kernel_node()
-            assert self.python_kernel_name is not None
-            assert self.op_overload is not None
+            if self.python_kernel_name is None:
+                raise AssertionError("Expected self.python_kernel_name is not None")
+            if self.op_overload is None:
+                raise AssertionError("Expected self.op_overload is not None")
 
             wrapper.generate_fallback_kernel_with_runtime_lookup(
                 self.get_name(),
@@ -8313,16 +10973,18 @@ class FallbackKernel(ExternKernelAlloc):
                 self.op_overload,
                 exported_args,
                 # NOTE: [special handling of all_reduce_coalesced_'s return value]
-                self.outputs if self.outputs else self.mutation_outputs,
+                self.codegen_outputs(),
             )
         else:
             wrapper.generate_fallback_kernel(self)
-            if isinstance(self.layout, Layout):
-                self.codegen_size_asserts(wrapper)
-                self.codegen_alignment_asserts(wrapper)
-                self.codegen_memory_tracking(wrapper)
 
         self.codegen_unbacked_symbol_defs(wrapper)
+        # After the unbacked symbol defs, which may read an unused output's size.
+        wrapper.codegen_free_unused_outputs(self)
+        if isinstance(self.layout, Layout):
+            self.codegen_size_asserts(wrapper)
+            self.codegen_alignment_asserts(wrapper)
+            self.codegen_memory_tracking(wrapper)
 
     @staticmethod
     def tensor_to_layout(output: torch.Tensor) -> FixedLayout:
@@ -8341,22 +11003,317 @@ class FallbackKernel(ExternKernelAlloc):
         )
 
     @classmethod
+    def _maybe_realize_symm_mem_args(
+        cls, kernel: torch._ops.OpOverload, *args: Any, **kwargs: Any
+    ) -> None:
+        """Realize symm_mem args as comm buffers based on registry metadata."""
+        from torch._library.simple_registry import singleton
+
+        qualname = kernel.__qualname__
+        entry = singleton.get(qualname)
+        if entry is None or not entry.symm_mem_args.is_registered():
+            return
+
+        from .comm_lowering import can_realize_as_comm_buffer, realize_as_comm_buffer
+
+        symm_mem_args = entry.symm_mem_args.get()
+        if symm_mem_args is None:
+            return
+
+        from torch.fx.operator_schemas import normalize_function
+
+        normalized = normalize_function(
+            kernel, args, kwargs, normalize_to_only_use_kwargs=True
+        )
+        if normalized is None:
+            log.warning(
+                "Failed to normalize arguments for symm_mem realization: %s",
+                qualname,
+            )
+            return
+
+        _, all_args = normalized
+
+        group_name = all_args.get("group_name")
+        if group_name is None:
+            return
+
+        for arg_name in symm_mem_args:
+            arg_value = all_args.get(arg_name)
+            tensors, _ = pytree.tree_flatten(arg_value)
+            for t in tensors:
+                if not isinstance(t, TensorBox):
+                    continue
+                if can_realize_as_comm_buffer(t, CommBufferType.SYMM_MEM):
+                    realize_as_comm_buffer(t, CommBufferType.SYMM_MEM, group_name)
+                else:
+                    log.warning(
+                        "Failed to realize %s as a symmetric memory buffer for %s",
+                        arg_name,
+                        qualname,
+                    )
+
+    @staticmethod
+    def _uses_aot_proxy_executor(
+        kernel: torch._ops.OpOverload, device: torch.device | None
+    ) -> bool:
+        # Share codegen's c-shim availability check: an op with no c-shim
+        # is dispatched through the AOT ProxyExecutor, whose only runtime channels are an
+        # int64[] and an AtenTensorHandle[]. That is the path where a Python scalar bound
+        # to a Tensor-typed schema arg cannot be serialized (fill_args has no channel for
+        # it). C-shim ops handle scalar-in-Tensor-slot already (codegen_scalar_to_tensor),
+        # so restricting to the proxy path keeps this change to cases that otherwise fail.
+        if not V.graph.cpp_wrapper:
+            return False
+        if kernel.namespace == "aten":
+            return str(kernel) not in get_aten_c_shim_ops(device)
+        if kernel.namespace == "_quantized":
+            return False
+        return kernel not in config.aot_inductor.custom_ops_to_c_shims
+
+    @staticmethod
+    def _cshim_scalar_abi_forces_proxy(
+        kernel: _OpOverloads, args: Any, kwargs: Any
+    ) -> bool:
+        # Whether a Scalar arg cannot survive the C-shim's `double` Scalar ABI. Complex
+        # does not fit a double at all; bool and int lose their type, which ATen rejects
+        # (`alpha=1` -> `1.0`) or silently mis-promotes. Such ops go to the proxy executor,
+        # which serializes each scalar with its real type. Used by both codegen() and
+        # _materialize_scalar_tensor_args.
+        if not V.graph.cpp_wrapper or not isinstance(kernel, torch._ops.OpOverload):
+            return False
+
+        def is_number(t: torch.JitType) -> bool:
+            if isinstance(t, torch.OptionalType):
+                return is_number(t.getElementType())
+            return isinstance(t, torch.NumberType)
+
+        def is_integral_tensor(v: Any) -> bool:
+            if not isinstance(v, IRNode):
+                return False
+            try:
+                dtype = v.get_dtype()
+            except (AttributeError, NotImplementedError):
+                return False
+            return (
+                dtype is not None
+                and not dtype.is_floating_point
+                and not dtype.is_complex
+            )
+
+        has_integral_tensor = any(
+            is_integral_tensor(v) for v in itertools.chain(args, kwargs.values())
+        )
+
+        for i, arg_info in enumerate(kernel._schema.arguments):
+            if arg_info.name in kwargs:
+                value = kwargs[arg_info.name]
+            elif not arg_info.kwarg_only and i < len(args):
+                value = args[i]
+            else:
+                value = arg_info.default_value
+            if not is_number(arg_info.real_type):
+                continue
+            if isinstance(value, complex):
+                return True
+            # A bool Scalar is its own c10::Scalar kind; the double ABI turns True into
+            # 1.0, which is neither boolean nor integral. Ungated by has_integral_tensor
+            # because it also changes dtype inference on ops with no tensor arg at all
+            # (full(size, True) is bool, full(size, 1.0) is float).
+            if type(value) is bool:
+                return True
+            # `type(...) is int`, not isinstance: bool subclasses int, handled above.
+            if type(value) is int and has_integral_tensor:
+                return True
+        return False
+
+    @classmethod
+    def _materialize_scalar_tensor_args(
+        cls, kernel: _OpOverloads, args: Any, kwargs: Any
+    ) -> tuple[Any, Any, bool]:
+        # A scalar bound to a Tensor-typed schema arg ("scalar in place of a tensor", a
+        # wrapped number) cannot be serialized by the AOT ProxyExecutor fill_args path.
+        # Materialize it into a real constant tensor buffer up front so it flows through
+        # the tensor path uniformly (arg classification, serialization, and the host proxy
+        # executor all agree that it is a TensorArgument). The constant dtype follows
+        # eager's weak-scalar promotion (torch.result_type) so numerics match normal
+        # lowering, which inlines the scalar via promote_constants.
+        #
+        # Returns the rewritten (args, kwargs) plus whether anything was materialized;
+        # the caller needs to know because process_kernel feeds graph constants back in
+        # as *real* tensors (see the V.graph.constants branch there).
+        if not V.graph.cpp_wrapper or not isinstance(kernel, torch._ops.OpOverload):
+            return args, kwargs, False
+
+        tensor_dtypes: list[torch.dtype] = []
+        device: torch.device | None = None
+        for v in itertools.chain(args, kwargs.values()):
+            if not isinstance(v, IRNode):
+                continue
+            # Not every IRNode exposes a dtype/device (e.g. non-tensor outputs); skip
+            # those for scalar-promotion inference rather than failing the compile.
+            try:
+                dt = v.get_dtype()
+            except (AttributeError, NotImplementedError):
+                dt = None
+            if dt is not None:
+                tensor_dtypes.append(dt)
+            if device is None:
+                try:
+                    device = v.get_device()
+                except (AttributeError, NotImplementedError):
+                    device = None
+        if device is None:
+            device = torch.device("cpu")
+
+        if not (
+            cls._uses_aot_proxy_executor(kernel, device)
+            or cls._cshim_scalar_abi_forces_proxy(kernel, args, kwargs)
+        ):
+            return args, kwargs, False
+
+        def scalar_dtype(value: int | float | complex) -> torch.dtype:
+            if tensor_dtypes:
+                acc = tensor_dtypes[0]
+                for dt in tensor_dtypes[1:]:
+                    acc = torch.promote_types(acc, dt)
+                ref = torch.empty((), dtype=acc, device="cpu")
+                promoted = torch.result_type(ref, value)
+                # Keep the promotion CATEGORY but not a sub-single-precision width:
+                # eager keeps a wrapped float scalar at double precision and casts it
+                # inside the kernel, so storing e.g. an fp16 epsilon in an fp16 tensor
+                # would flush it to zero. A 0-d tensor only contributes its category to
+                # type promotion, so widening here leaves the op's output dtype alone.
+                if promoted.is_floating_point and promoted.itemsize < 4:
+                    return torch.float32
+                return promoted
+            if isinstance(value, bool):
+                return torch.bool
+            if isinstance(value, int):
+                return torch.int64
+            if isinstance(value, complex):
+                return torch.complex64
+            return torch.get_default_dtype()
+
+        def is_tensor_slot(arg_info: torch._C.Argument) -> bool:
+            t = arg_info.real_type
+            if isinstance(t, torch.OptionalType):
+                t = t.getElementType()
+            return isinstance(t, torch.TensorType)
+
+        def maybe_wrap(value: Any, arg_info: torch._C.Argument) -> Any:
+            # bool is a subclass of int; SymInt/SymFloat/SymBool are not int/float/complex.
+            if not isinstance(value, (int, float, complex, sympy.Expr)):
+                return value
+            if not is_tensor_slot(arg_info):
+                return value
+            alias = arg_info.alias_info
+            if alias is not None and alias.is_write:
+                return value
+            if isinstance(value, sympy.Expr):
+                # A symbolic scalar is only known at runtime, so build the 0-d tensor
+                # at runtime; the proxy executor passes a SymInt in a Scalar slot.
+                dtype = scalar_dtype(0 if value.is_integer else 0.0)
+                return pytree.tree_map(
+                    lambda x: x.wrap_for_lowering() if isinstance(x, IRNode) else x,
+                    cls.create(
+                        aten.scalar_tensor.default, value, dtype=dtype, device=device
+                    ),
+                )
+            with torch.utils._python_dispatch._disable_current_modes():
+                const = torch.tensor(value, dtype=scalar_dtype(value), device=device)
+            materialized.append(True)
+            return V.graph.add_tensor_constant(const)
+
+        materialized: list[bool] = []
+        new_args = list(args)
+        new_kwargs = dict(kwargs)
+        for i, arg_info in enumerate(kernel._schema.arguments):
+            if arg_info.name in new_kwargs:
+                new_kwargs[arg_info.name] = maybe_wrap(
+                    new_kwargs[arg_info.name], arg_info
+                )
+            elif not arg_info.kwarg_only and i < len(new_args):
+                new_args[i] = maybe_wrap(new_args[i], arg_info)
+        return tuple(new_args), new_kwargs, bool(materialized)
+
+    @staticmethod
+    @contextlib.contextmanager
+    def _allow_non_fake_constant_args(enabled: bool) -> Iterator[None]:
+        # process_kernel deliberately re-runs fake propagation with the *real* tensor
+        # for anything registered in V.graph.constants, so that ops which inspect their
+        # operand values do not hit a DataDependentError. A constant we just created in
+        # _materialize_scalar_tensor_args therefore reaches the op as a real tensor
+        # alongside fake ones, which FakeTensorMode rejects with "Please convert all
+        # Tensors to FakeTensors first". Let the mode absorb it for this one
+        # propagation; it is a compile-time constant we synthesised ourselves, and the
+        # scope is a single kernel. Mirrors force_allow_non_fake_inputs in
+        # compile_fx.fake_tensor_prop.
+        fake_mode = V.graph.fake_mode
+        if not enabled or fake_mode is None:
+            yield
+            return
+        prev = fake_mode.allow_non_fake_inputs
+        fake_mode.allow_non_fake_inputs = True
+        try:
+            yield
+        finally:
+            fake_mode.allow_non_fake_inputs = prev
+
+    @classmethod
     def create(cls, kernel: _OpOverloads, *args: Any, **kwargs: Any) -> FallbackKernel:
         """Create an instance of FallbackKernel from an _OpOverloads"""
+        args, kwargs, materialized = cls._materialize_scalar_tensor_args(
+            kernel, args, kwargs
+        )
         fake_incorrect_kernels = (aten._fused_moving_avg_obs_fq_helper_functional,)
         if kernel not in fake_incorrect_kernels:
             context = cast(AbstractContextManager[None], V.graph.fake_mode)
         else:
             context = nullcontext()
 
-        with context:
-            (
-                example_output,
-                tensor_args,
-                non_tensor_args,
-                unflatten_args,
-                unbacked_bindings,
-            ) = cls.process_kernel(kernel, *args, **kwargs)
+        with context, cls._allow_non_fake_constant_args(materialized):
+            result = cls.process_kernel(kernel, *args, **kwargs)
+        example_output = result.example_output
+        tensor_args = result.tensor_args
+        non_tensor_args = result.non_tensor_args
+        unflatten_args = result.unflatten_args
+        unbacked_bindings = result.unbacked_bindings
+
+        # For ops with registered symm_mem args, realize those args as
+        # symmetric memory buffers before creating the FallbackKernel.
+        if isinstance(kernel, torch._ops.OpOverload):
+            cls._maybe_realize_symm_mem_args(kernel, *args, **kwargs)
+
+        # Try to lower single output functional custom ops to their out-variant.
+        if (
+            isinstance(kernel, torch._ops.OpOverload)
+            and not torch._library.utils.is_builtin(kernel)
+            and isinstance(example_output, torch.Tensor)
+        ):
+            from torch._library._out_variant import (
+                _is_functional,
+                get_out_arg_names,
+                lookup_manual_out_variant,
+                to_out_variant,
+            )
+
+            out_op = None
+            if _is_functional(kernel._schema):
+                out_op = to_out_variant(kernel)
+            if out_op is None:
+                out_op = lookup_manual_out_variant(kernel)
+
+            if out_op is not None and len(get_out_arg_names(out_op)) == 1:
+                layout = cls.tensor_to_layout(example_output)
+                return ExternKernelOut(  # type: ignore[return-value]
+                    layout=layout,
+                    inputs=list(tensor_args),
+                    constant_args=list(non_tensor_args),
+                    kwargs=kwargs,
+                    python_kernel_name=_make_out_variant_kernel_name(out_op),
+                    op_overload=out_op,
+                )
 
         # We need this extra check for input alignment since the example
         # inputs we created are always aligned.
@@ -8371,6 +11328,45 @@ class FallbackKernel(ExternKernelAlloc):
         ):
             device = torch.device("cpu")
 
+        def create_direct_output(output: torch.Tensor) -> FallbackKernel:
+            packed = cls(
+                cls.tensor_to_layout(output),
+                kernel,
+                tensor_args,
+                non_tensor_args,
+                unflatten_args,
+                kwargs=kwargs,
+                unbacked_bindings=unbacked_bindings,
+            )
+            if (
+                config.assume_unaligned_fallback_output
+                or has_unaligned_input
+                or not tensor_is_aligned(output)
+            ):
+                V.graph.unaligned_buffers.add(packed.get_name())
+            return packed
+
+        # Try multi-output .out() lowering for custom ops with the out tag.
+        if (
+            isinstance(kernel, torch._ops.OpOverload)
+            and not torch._library.utils.is_builtin(kernel)
+            and not V.graph.cpp_wrapper
+            and device
+        ):
+            out_result = ExternKernelMultiOut.try_create(
+                kernel,
+                example_output,
+                device,
+                tensor_args,
+                non_tensor_args,
+                unflatten_args,
+                kwargs,
+                unbacked_bindings=unbacked_bindings,
+                has_unaligned_input=has_unaligned_input,
+            )
+            if out_result is not None:
+                return out_result  # type: ignore[return-value]
+
         if example_output is None:
             packed = cls(
                 NoneLayout(device=device),
@@ -8382,8 +11378,16 @@ class FallbackKernel(ExternKernelAlloc):
                 unbacked_bindings=unbacked_bindings,
             )
 
+        elif isinstance(example_output, torch.Tensor):
+            return create_direct_output(example_output)
+
         else:
-            assert device, "Not sure where to find device info"
+            # No tensor in or out, so there is no device to inherit and nothing to
+            # run on but the host. An op that produces no output keeps None above --
+            # its placement is decided by the scheduler, and forcing a device there
+            # moves stream and event HOPs out of the stream block they belong to.
+            if not device:
+                device = torch.device("cpu")
             packed = cls(
                 MultiOutputLayout(device=device),
                 kernel,
@@ -8422,17 +11426,27 @@ class FallbackKernel(ExternKernelAlloc):
                 return output
             elif isinstance(output, torch.SymInt):
                 return output.node.expr
-            else:
-                assert output is None, (
-                    f"FallbackKernel output type {type(output)} is not supported"
+            elif isinstance(
+                output, (torch._C.ScriptObject, FakeScriptObject)
+            ) or is_custom_class_obj(output):
+                return OpaqueMultiOutput(
+                    NoneLayout(device=device),
+                    packed,
+                    indices,
+                    output,
                 )
+            else:
+                if output is not None:
+                    raise AssertionError(
+                        f"FallbackKernel output type {type(output)} is not supported"
+                    )
                 return None
 
         outputs = generate_output(example_output, [])
         if isinstance(outputs, (list, tuple)):
             packed.outputs = outputs
         elif isinstance(outputs, dict):
-            packed.outputs = tuple(outputs)
+            packed.outputs = tuple(outputs.values())
         else:
             packed.outputs = [outputs]
 
@@ -8459,7 +11473,7 @@ class ComplexView(FallbackKernel):
         unflatten_args: Callable[..., Any],
         *,
         kwargs: dict[str, Any] | None = None,
-        unbacked_bindings: Optional[dict[sympy.Symbol, pytree.KeyPath]] = None,
+        unbacked_bindings: dict[sympy.Symbol, pytree.KeyPath] | None = None,
     ) -> None:
         super().__init__(
             layout,
@@ -8489,7 +11503,7 @@ class MemoryCheckKernel(FallbackKernel):
         dead_repr = repr(dead_list)
         if is_final_step:
             wrapper.writeline(
-                "# note: dont currently distinguish between buffers returned and dealloc'd in last step"
+                "# note: don't currently distinguish between buffers returned and dealloc'd in last step"
             )
             call = f"check_memory_step(allocated={alive_repr}, freed={dead_repr}, is_final_step={is_final_step})"
         else:
@@ -8501,7 +11515,7 @@ class MemoryCheckKernel(FallbackKernel):
 class MultiOutputLayout(OutputSpec):
     device: torch.device
 
-    def get_device(self) -> Optional[torch.device]:
+    def get_device(self) -> torch.device | None:
         return self.device
 
 
@@ -8530,7 +11544,8 @@ class MultiOutput(ExternKernel):
         self, unbacked_only: bool = False
     ) -> OrderedSet[sympy.Symbol]:
         input_node = self.inputs[0]
-        assert isinstance(input_node, IRNode), input_node
+        if not isinstance(input_node, IRNode):
+            raise AssertionError(input_node)
         return input_node.get_free_symbol_uses(unbacked_only)
 
     def should_allocate(self) -> bool:
@@ -8546,6 +11561,205 @@ class MultiOutput(ExternKernel):
             and len(inp.get_inputs_that_alias_output()) > 0
         ]
 
+    def get_read_writes(self) -> dependencies.ReadWrites:
+        # Reads: StarDep on parent (we don't know which elements of the
+        # packed output we index into — conservative is correct).
+        reads: OrderedSet[dependencies.Dep] = OrderedSet()
+        for inp in self.inputs:
+            if isinstance(inp, IRNode):
+                reads.add(dependencies.StarDep(inp.get_name()))
+
+        # Writes: build proper MemoryDep from our FixedLayout so the
+        # scheduler can match our write with downstream epilogue reads.
+        # Normalize using the same policy as SchedulerNode so that the
+        # index expressions are directly comparable during fusion checks.
+        name = self.get_name()
+        indexer = self.get_layout().make_indexer()
+
+        def dummy(index: Sequence[Any], rindex: Sequence[Any]) -> Any:
+            if len(rindex) != 0:
+                raise AssertionError("Expected len(rindex) == 0")
+            return ops.store(name, indexer(index), "fake")
+
+        device = self.get_device()
+        should_normalize = (
+            not config.loop_ordering_after_fusion
+            or device is None
+            or not is_gpu(device.type)
+        )
+        write_rw = dependencies.extract_read_writes(
+            dummy, self.get_size(), (), normalize=should_normalize
+        )
+        return dependencies.ReadWrites(
+            reads=reads,
+            writes=write_rw.writes,
+            index_exprs=OrderedSet(),
+        )
+
+
+class OpaqueMultiOutput(MultiOutput):
+    """MultiOutput for opaque objects."""
+
+    def __init__(
+        self,
+        layout: OutputSpec,
+        input: IRNode,
+        indices: list[tuple[Any, ...]],
+        opaque_value: Any,
+    ) -> None:
+        super().__init__(layout, input, indices, skip_size_stride_alignment_checks=True)
+        self.opaque_example_value = opaque_value
+
+    @property  # type: ignore[override]
+    def dtype(self) -> Never:
+        raise AttributeError("OpaqueMultiOutput has no dtype")
+
+    def wrap_for_lowering(self) -> OpaqueMultiOutput:
+        return self
+
+    def get_read_writes(self) -> dependencies.ReadWrites:
+        reads: OrderedSet[dependencies.Dep] = OrderedSet()
+        for inp in self.inputs:
+            if isinstance(inp, IRNode):
+                reads.add(dependencies.StarDep(inp.get_name()))
+        writes: OrderedSet[dependencies.Dep] = OrderedSet(
+            [dependencies.StarDep(self.get_name())]
+        )
+        return dependencies.ReadWrites(
+            reads=reads,
+            writes=writes,
+            index_exprs=OrderedSet(),
+        )
+
+
+class AllocatingMultiOutput(MultiOutput):
+    """MultiOutput with Inductor-controlled allocation for .out() variant ops.
+
+    Overrides should_allocate()=True so Inductor allocates the output buffer,
+    and skips tuple-indexing codegen since .out() writes directly into these buffers.
+    """
+
+    def should_allocate(self) -> bool:
+        return True
+
+    def codegen(self, wrapper: PythonWrapperCodegen) -> None:
+        if not self.skip_size_stride_alignment_checks:
+            self.codegen_size_asserts(wrapper)
+            self.codegen_alignment_asserts(wrapper)
+
+
+def _make_out_variant_kernel_name(out_op: torch._ops.OpOverload) -> str:
+    """Build fully-qualified kernel name for an out-variant op."""
+    ns = out_op.namespace
+    op_name = out_op._schema.name.split("::")[1]
+    overload = out_op._overloadname
+    return f"torch.ops.{ns}.{op_name}.{overload}"
+
+
+class ExternKernelMultiOut(FallbackKernel):
+    """Multi-output .out() variant lowering.
+
+    Subclass of FallbackKernel that emits .out() calls with pre-allocated
+    output buffers. Uses AllocatingMultiOutput child nodes for each output.
+    """
+
+    out_arg_names: list[str]
+    out_variant_output_nodes: list[AllocatingMultiOutput]
+
+    def __init__(
+        self,
+        *args: Any,
+        out_op: torch._ops.OpOverload,
+        out_arg_names: list[str],
+        **kwargs: Any,
+    ) -> None:
+        super().__init__(*args, **kwargs)
+        self.out_arg_names = out_arg_names
+        self.out_variant_output_nodes = []
+        self.python_kernel_name = _make_out_variant_kernel_name(out_op)
+        self.op_overload = out_op
+
+    def codegen(self, wrapper: PythonWrapperCodegen) -> None:
+        self.codegen_comment(wrapper)
+        wrapper.generate_extern_kernel_multi_out(self)
+
+    @classmethod
+    def try_create(
+        cls,
+        kernel: torch._ops.OpOverload,
+        example_output: Any,
+        device: torch.device,
+        tensor_args: Sequence[IRNode],
+        non_tensor_args: Sequence[Any],
+        unflatten_args: Callable[..., Any],
+        kwargs: dict[str, Any] | None,
+        *,
+        unbacked_bindings: dict[sympy.Symbol, pytree.KeyPath] | None = None,
+        has_unaligned_input: bool = False,
+    ) -> Sequence[AllocatingMultiOutput] | None:
+        """Create an ExternKernelMultiOut if the op has a matching .out() variant."""
+        from torch._library._out_variant import (
+            _is_functional,
+            get_out_arg_names,
+            to_out_variant,
+        )
+
+        if not _is_functional(kernel._schema):
+            return None
+
+        if not isinstance(example_output, (tuple, list)):
+            return None
+
+        out_op = to_out_variant(kernel)
+        if out_op is None:
+            return None
+
+        out_arg_names = get_out_arg_names(out_op)
+        if not all(isinstance(t, torch.Tensor) for t in example_output):
+            return None
+        if len(example_output) != len(out_arg_names):
+            return None
+
+        packed = cls(
+            MultiOutputLayout(device=device),
+            kernel,
+            tensor_args,
+            non_tensor_args,
+            unflatten_args,
+            kwargs=kwargs,
+            unbacked_bindings=unbacked_bindings,
+            out_op=out_op,
+            out_arg_names=out_arg_names,
+        )
+
+        outputs: list[AllocatingMultiOutput] = []
+        for i, tensor_out in enumerate(example_output):
+            layout = FixedLayout(
+                device=tensor_out.device,
+                dtype=tensor_out.dtype,
+                size=[*tensor_out.shape],
+                stride=[*tensor_out.stride()],
+            )
+            multi_out = AllocatingMultiOutput(
+                layout=layout,
+                input=packed,
+                indices=[(type(example_output), i)],
+            )
+            if (
+                config.assume_unaligned_fallback_output
+                or has_unaligned_input
+                or not tensor_is_aligned(tensor_out)
+            ):
+                V.graph.unaligned_buffers.add(multi_out.name)  # type: ignore[arg-type]
+            outputs.append(multi_out)
+
+        packed.out_variant_output_nodes = outputs
+        packed.outputs = outputs
+
+        if isinstance(example_output, tuple):
+            return tuple(outputs)  # type: ignore[return-value]
+        return list(outputs)
+
 
 # We just use a normal dataclass for MutableBox/TensorBox/StorageBox since
 # they're mainly lowering-time constructs that we expect to mutate and such.
@@ -8560,7 +11774,7 @@ class MutableBox(IRNode):
     def has_exceeded_max_reads(self) -> bool:
         return self.data.has_exceeded_max_reads()
 
-    def get_device(self) -> Optional[torch.device]:
+    def get_device(self) -> torch.device | None:
         return self.data.get_device()
 
     def make_loader(self) -> Callable[[Sequence[Expr]], OpsValue]:
@@ -8575,11 +11789,11 @@ class MutableBox(IRNode):
     def get_name(self) -> str:
         return self.data.get_name()
 
-    def has_large_inner_fn(self, threshold: Optional[int] = None) -> bool:
+    def has_large_inner_fn(self, threshold: int | None = None) -> bool:
         return self.data.has_large_inner_fn(threshold)
 
-    def mark_reuse(self, users: int) -> None:
-        return self.data.mark_reuse(users)
+    def mark_reuse(self, users: int, *, graph_reuse: bool = True) -> None:
+        return self.data.mark_reuse(users, graph_reuse=graph_reuse)
 
     def realize_hint(self) -> None:
         return self.data.realize_hint()
@@ -8621,7 +11835,7 @@ class MutableBox(IRNode):
     def get_storage_numel(self) -> _IntLike:
         return self.data.get_storage_numel()
 
-    def get_reduction_type(self) -> Optional[str]:
+    def get_reduction_type(self) -> str | None:
         return self.data.get_reduction_type()
 
     def get_reduction_size(self) -> Sequence[Expr]:
@@ -8645,7 +11859,7 @@ class MutableBox(IRNode):
     def get_inputs_that_alias_output(self) -> Sequence[str]:
         return self.data.get_inputs_that_alias_output()
 
-    def realize(self) -> Optional[str]:
+    def realize(self) -> str | None:
         return self.data.realize()
 
     @cache_on_self_and_args("MutableBox")
@@ -8657,10 +11871,10 @@ class MutableBox(IRNode):
     def get_read_names(self) -> OrderedSet[str]:
         return self.data.get_read_names()
 
-    def get_defining_op(self) -> Optional[Operation]:
+    def get_defining_op(self) -> Operation | None:
         return self.data.get_defining_op()
 
-    def codegen_reference(self, writer: Optional[IndentedBuffer] = None) -> str:
+    def codegen_reference(self, writer: IndentedBuffer | None = None) -> str:
         return self.data.codegen_reference(writer)
 
     @property
@@ -8732,17 +11946,17 @@ class StorageBox(MutableBox):
             and self.data.get_name() in V.graph.constants
         )
 
-    def realize(self) -> Optional[str]:
+    def realize(self) -> str | None:
         if IRNode.is_realized_node(self.data):
             return self.data.get_name()
 
-        assert isinstance(self.data, (Pointwise, Reduction, Scan, Sort)), type(
-            self.data
-        )
+        if not isinstance(self.data, (Pointwise, Reduction, Scan, Sort)):
+            raise AssertionError(type(self.data))
         origin_node = self.data.get_origin_node()
         traceback = self.data.get_traceback()
         device = self.data.get_device()
-        assert device is not None
+        if device is None:
+            raise AssertionError("Expected device is not None")
 
         self.data = ComputedBuffer(
             name=None,
@@ -8759,6 +11973,8 @@ class StorageBox(MutableBox):
         self.data.origins = self.origins
         self.data.origin_node = origin_node
         self.data.traceback = traceback
+        self.data.stream_idx = self.data.data.stream_idx
+        self.data.mempool = self.data.data.mempool
         return self.data.name
 
     def realize_hint(self) -> None:
@@ -8791,8 +12007,21 @@ class StorageBox(MutableBox):
         )
 
     def has_exceeded_max_reads(self) -> bool:
+        realize_acc_reads_threshold = config.realize_acc_reads_threshold
+        if realize_acc_reads_threshold is None:
+            if is_cpu(self.data):
+                realize_acc_reads_threshold = config.realize_cpu_acc_reads_threshold
+            else:
+                realize_acc_reads_threshold = (
+                    config._realize_acc_reads_threshold_default
+                )
+        else:
+            if not isinstance(realize_acc_reads_threshold, int):
+                raise AssertionError(
+                    f"expected int realize_acc_reads_threshold, got {type(realize_acc_reads_threshold)}"
+                )
         return isinstance(self.data, Pointwise) and (
-            self.num_reads() > config.realize_acc_reads_threshold
+            self.num_reads() > realize_acc_reads_threshold
             or self.has_large_inner_fn()
             or (
                 config.realize_acc_reads_size_threshold is not None
@@ -8802,26 +12031,46 @@ class StorageBox(MutableBox):
             )
         )
 
-    def should_realize_on_reuse(self, users: int) -> bool:
+    def should_realize_on_reuse(self, users: int, *, graph_reuse: bool = True) -> bool:
         """
         A heuristic to decide if we should realize a tensor
         that is used multiple times.
         """
         if users > 1 and isinstance(self.data, (Pointwise, Reduction)):
+            opcount = self.data.inner_fn_opcount()
+            if "inline_asm_elementwise" in opcount.used_ops:
+                return True
             if is_cpu(self.data):
                 # Heuristic for realizing reused result of heavy ops on cpu
-                opcount = self.data.inner_fn_opcount()
-                heavy_ops = ["exp", "sigmoid"]  # a list of heavy ops
+                heavy_ops = [
+                    "exp",
+                    "log",
+                    "log10",
+                    "log1p",
+                    "log2",
+                    "sigmoid",
+                    "tanh",
+                ]
                 if any(x in opcount.used_ops for x in heavy_ops):
                     return True
-            return (
+                realize_threshold = self.data.get_realize_opcount_threshold()
+                if (
+                    isinstance(self.data, Pointwise)
+                    and graph_reuse
+                    and users > config.realize_opusers_threshold
+                    and opcount.num_ops > max(0, realize_threshold - 2)
+                ):
+                    return True
+            if self.has_large_inner_fn():
+                return True
+            broadcast_reuse = users >= config.realize_broadcast_reuse_threshold
+            return (graph_reuse or broadcast_reuse) and (
                 self.num_reads() > config.realize_reads_threshold
-                or self.has_large_inner_fn()
             )
         return False
 
-    def mark_reuse(self, users: int) -> None:
-        if self.should_realize_on_reuse(users):
+    def mark_reuse(self, users: int, *, graph_reuse: bool = True) -> None:
+        if self.should_realize_on_reuse(users, graph_reuse=graph_reuse):
             self.realize()
 
     def num_reads(self) -> int:
@@ -8832,7 +12081,8 @@ class StorageBox(MutableBox):
 class Subgraph(IRNode):
     name: str
     graph_module: torch.fx.GraphModule
-    graph: Optional[GraphLowering] = None
+    inductor_config_patches: dict[str, Any] | None = None
+    graph: GraphLowering | None = None
 
 
 def _has_aliased_buffers(buffers: Sequence[IRNode]) -> bool:
@@ -8850,9 +12100,9 @@ class InvokeSubgraph(ExternKernel):
     Ir node for the invoke_subgraph HOP.
     """
 
-    subgraph: Optional[Subgraph] = None
-    operands: Optional[Sequence[IRNode]] = None
-    outputs: Optional[Sequence[IRNode]] = None
+    subgraph: Subgraph | None = None
+    operands: Sequence[IRNode] | None = None
+    outputs: Sequence[IRNode] | None = None
 
     def __init__(
         self, subgraph: Subgraph, operands: Sequence[IRNode], layout: MultiOutputLayout
@@ -8866,10 +12116,13 @@ class InvokeSubgraph(ExternKernel):
         self.name = V.graph.register_buffer(self)
         V.graph.register_operation(self)
 
+    def get_subgraphs(self) -> list[Subgraph]:
+        return [self.subgraph] if self.subgraph else []
+
     @classmethod
     def create(
         cls, subgraph: Subgraph, *operands: IRNode
-    ) -> list[Union[ShapeAsConstantBuffer, NoneAsConstantBuffer, MultiOutput]]:
+    ) -> list[ShapeAsConstantBuffer | NoneAsConstantBuffer | MultiOutput]:
         """For each operand, get a realized input, force it to have the same
         strides as the subgraph inputs, then use an InvokeSubgraph"""
         from .lowering import constrain_to_fake_tensor
@@ -8883,14 +12136,20 @@ class InvokeSubgraph(ExternKernel):
             offset = 2
             if current_node.target is torch.ops.higher_order.with_effects:
                 # Aruguments eagerly are (token, subgraph, identifier, *operands)
-                assert current_node.args[1] is torch.ops.higher_order.invoke_subgraph
+                if current_node.args[1] is not torch.ops.higher_order.invoke_subgraph:
+                    raise AssertionError(
+                        "Expected current_node.args[1] is torch.ops.higher_order.invoke_subgraph"
+                    )
                 offset = 3
             fake_operands = eager_input_vals[0][offset:]
         else:
             offset = 2
             if current_node.target is torch.ops.higher_order.with_effects:
                 # with_effects args: (token, invoke_subgraph, subgraph, identifier, *operands)
-                assert current_node.args[1] is torch.ops.higher_order.invoke_subgraph
+                if current_node.args[1] is not torch.ops.higher_order.invoke_subgraph:
+                    raise AssertionError(
+                        "Expected current_node.args[1] is torch.ops.higher_order.invoke_subgraph"
+                    )
                 offset = 4
 
             # For the partitioned backward graph, we do not have
@@ -8906,7 +12165,9 @@ class InvokeSubgraph(ExternKernel):
         new_operands: list[IRNode] = []
 
         for idx, operand in enumerate(operands):
-            if isinstance(operand, (ShapeAsConstantBuffer, GeneratorState)):
+            if isinstance(
+                operand, (ShapeAsConstantBuffer, GeneratorState, OpaqueObjectState)
+            ):
                 new_operands.append(operand)
             else:
                 new_operands.append(
@@ -8916,15 +12177,29 @@ class InvokeSubgraph(ExternKernel):
         # pyrefly: ignore [bad-assignment]
         operands = new_operands
 
+        if subgraph.inductor_config_patches is None:
+            nested_config = current_node.meta.get("custom", {}).get(
+                "nested_region_config"
+            )
+            subgraph.inductor_config_patches = getattr(
+                nested_config, "inductor_config_patches", None
+            )
+
         if subgraph.graph is None:
             # create and lower subgraphs
-            subgraph.graph = V.graph.make_subgraph(
-                gm=subgraph.graph_module,
-                example_inputs=fake_operands,
-                subgraph_name=subgraph.name,
+            ctx = (
+                config.patch(subgraph.inductor_config_patches)
+                if subgraph.inductor_config_patches
+                else nullcontext()
             )
-            with V.set_graph_handler(subgraph.graph):
-                subgraph.graph.run(*fake_operands)
+            with ctx:
+                subgraph.graph = V.graph.make_subgraph(
+                    gm=subgraph.graph_module,
+                    example_inputs=fake_operands,
+                    subgraph_name=subgraph.name,
+                )
+                with V.set_graph_handler(subgraph.graph):
+                    subgraph.graph.run(*fake_operands)
 
         outputs = subgraph.graph.graph_outputs
 
@@ -8935,7 +12210,13 @@ class InvokeSubgraph(ExternKernel):
             if not isinstance(operand, ShapeAsConstantBuffer):
                 device = operand.get_device()
                 break
-        assert device is not None
+        if device is None:
+            # A subgraph that reads no tensors (e.g. one that only builds an
+            # arange) has no operands to take the device from, but its outputs
+            # carry it.
+            device = next(filter(None, (out.get_device() for out in outputs)), None)
+        if device is None:
+            raise AssertionError("Expected device is not None")
         invoke_subgraph = InvokeSubgraph(
             subgraph=subgraph,
             operands=operands,
@@ -8944,12 +12225,13 @@ class InvokeSubgraph(ExternKernel):
 
         def create_output(
             output: IRNode, ind: int
-        ) -> Union[ShapeAsConstantBuffer, NoneAsConstantBuffer, MultiOutput]:
+        ) -> ShapeAsConstantBuffer | NoneAsConstantBuffer | MultiOutput:
             if isinstance(output, (ShapeAsConstantBuffer, NoneAsConstantBuffer)):
                 return output
             else:
                 device = output.get_device()
-                assert device is not None
+                if device is None:
+                    raise AssertionError("Expected device is not None")
 
                 return MultiOutput(
                     FixedLayout(
@@ -8973,40 +12255,52 @@ class InvokeSubgraph(ExternKernel):
         wrapper.codegen_invoke_subgraph(self)
 
 
+def _maybe_expr(s: int | torch.SymInt) -> int | Expr:
+    """Convert an int or SymInt to a plain int or sympy Expr for use in IR layouts."""
+    if isinstance(s, int):
+        return s
+    return s.node.expr
+
+
 @ir_dataclass(frozen=False)
-class Conditional(ExternKernel):
+class Switch(ExternKernel):
     """
-    IR node representing torch.cond
+    IR node representing torch.cond and torch.switch.
+
+    For torch.cond: ``selector`` is a boolean scalar tensor, branches contains exactly
+    two subgraphs (true branch, false branch), and is_cond=True.
+    For torch.switch: ``selector`` is an integer scalar tensor, branches contains one
+    subgraph per case, and is_cond=False.
 
     Attributes:
-        predicate: A boolean scalar tensor determining which branch to execute.
-        operands: Input tensors passed to both true and false subgraphs.
-        true_subgraph: Subgraph executed when predicate is True.
-        false_subgraph: Subgraph executed when predicate is False.
-        outputs: MultiOutput nodes representing the conditional's outputs.
+        selector: A scalar tensor selecting which branch to execute.
+        branches: Non-empty sequence of subgraphs representing the individual branches.
+        operands: Input tensors passed to the individual subgraphs.
+        is_cond: True when this node represents a torch.cond (boolean 2-branch select).
+        outputs: MultiOutput nodes representing the node's outputs.
     """
 
-    predicate: Optional[IRNode] = None
-    operands: Optional[Sequence[IRNode]] = None
-    true_subgraph: Optional[Subgraph] = None
-    false_subgraph: Optional[Subgraph] = None
-    outputs: Optional[Sequence[MultiOutput]] = None
+    selector: IRNode | None = None
+    branches: Sequence[Subgraph] | None = None
+    operands: Sequence[IRNode] | None = None
+    is_cond: bool = False
+    outputs: Sequence[MultiOutput] | None = None
 
     def __init__(
         self,
-        predicate: IRNode,
+        selector: IRNode,
+        branches: Sequence[Subgraph],
         operands: Sequence[IRNode],
-        true_subgraph: Subgraph,
-        false_subgraph: Subgraph,
         layout: MultiOutputLayout,
-        unbacked_bindings: Optional[dict[sympy.Symbol, pytree.KeyPath]],
+        unbacked_bindings: dict[sympy.Symbol, pytree.KeyPath] | None,
+        is_cond: bool = False,
     ) -> None:
-        self.predicate = predicate
+        self.selector = selector
+        self.branches = branches
         self.operands = operands
-        self.true_subgraph = true_subgraph
-        self.false_subgraph = false_subgraph
+        self.is_cond = is_cond
 
-        sym_args, tensor_args = _split_by_sym_type([predicate, *operands])
+        sym_args, tensor_args = _split_by_sym_type([selector, *operands])
 
         super().__init__(
             name=None,
@@ -9020,51 +12314,66 @@ class Conditional(ExternKernel):
         self.name = V.graph.register_buffer(self)
         V.graph.register_operation(self)
 
-    @staticmethod
-    def _maybe_expr(s: Union[int, torch.SymInt]) -> Union[int, sympy.Expr]:
-        if isinstance(s, int):
-            return s
-        return s.node.expr
+    def get_subgraphs(self) -> list[Subgraph]:
+        return list(self.branches) if self.branches is not None else []
 
     @classmethod
     def create(
         cls,
-        predicate: TensorBox,
-        true_fn: Subgraph,
-        false_fn: Subgraph,
+        selector: TensorBox,
+        branches: list[Subgraph],
         operands: list[TensorBox],
+        is_cond: bool = False,
     ) -> list[MultiOutput]:
-        """Create a Sequence of IRNodes from a conditional statement (see .lowering.cond)"""
+        """Create a sequence of IRNodes from a switch/cond statement."""
         # pyrefly: ignore [bad-assignment]
-        predicate = cls.realize_input(predicate)
+        selector = cls.realize_input(selector)
         # pyrefly: ignore [bad-assignment]
         operands = [cls.realize_input(x) for x in operands]
         fx_operands: Argument = V.graph.current_node.args[-1]
 
-        assert isinstance(fx_operands, Sequence), type(fx_operands)
-        assert all(isinstance(n, Node) for n in fx_operands)
-        fake_operands = [cast(Node, x).meta["val"] for x in fx_operands]
+        if not isinstance(fx_operands, Sequence):
+            raise AssertionError(type(fx_operands))
+        # Build fake_operands from FX nodes' metadata
+        # For FX Nodes, get the fake tensor from meta["val"]
+        # For non-Nodes (e.g., symbolic integers from sym_size lowering), pass directly
+        fake_operands: list[Any] = []
+        for fx_op in fx_operands:
+            if isinstance(fx_op, Node):
+                fake_operands.append(fx_op.meta["val"])
+            else:
+                # Symbolic integer or constant - pass directly
+                fake_operands.append(fx_op)
         fake_outputs = V.graph.current_node.meta["val"]
 
         def _require_exact_strides(
             graph_outputs: Sequence[IRNode],
             fake_tensors: Sequence[torch.Tensor],
+            branch_fakes: Sequence[torch.Tensor | int | None],
         ) -> list[IRNode]:
             ret = []
-            for output, fake in zip(graph_outputs, fake_tensors):
+            for output, fake, branch_fake in zip(
+                graph_outputs, fake_tensors, branch_fakes
+            ):
                 if isinstance(output, ShapeAsConstantBuffer):
                     ret.append(output)
                 else:
+                    strides = fake.stride()
+                    # merged strides can contain unbacked symbols (from mismatched
+                    # branch output shapes) undefined inside the subgraph
+                    if has_free_unbacked_symbols(strides):
+                        # pyrefly: ignore [missing-attribute]
+                        strides = branch_fake.stride()
                     ret.append(
                         # pyrefly: ignore [bad-argument-type]
                         ExternKernel.require_exact_strides(
-                            TensorBox(output), fake.stride(), allow_padding=False
+                            TensorBox(output), strides, allow_padding=False
                         )
                     )
             # pyrefly: ignore [bad-return]
             return ret
 
-        for subgraph in (true_fn, false_fn):
+        for subgraph in branches:
             if subgraph.graph is None:
                 # create and lower subgraphs
                 subgraph.graph = V.graph.make_subgraph(
@@ -9072,33 +12381,48 @@ class Conditional(ExternKernel):
                     example_inputs=fake_operands,
                     subgraph_name=subgraph.name,
                 )
+                branch_out_args = subgraph.graph_module.graph.output_node().args[0]
+                if not isinstance(branch_out_args, Sequence):
+                    raise AssertionError(type(branch_out_args))
+                branch_fakes: list[Any] = [
+                    a.meta["val"] if isinstance(a, Node) else a for a in branch_out_args
+                ]
                 with V.set_graph_handler(subgraph.graph):
                     subgraph.graph.run(*fake_operands)
-                    # Force subgraph outputs to have the expected strides from
-                    # FakeTensor metadata. This ensures both branches produce
-                    # outputs with consistent strides.
+                    # Force subgraph outputs to the expected strides from
+                    # FakeTensor metadata. Branches share the merged strides
+                    # unless those carry an unbacked symbol (mismatched inner
+                    # dims), in which case each branch keeps its own strides.
                     subgraph.graph.graph_outputs = _require_exact_strides(
-                        subgraph.graph.graph_outputs, fake_outputs
+                        subgraph.graph.graph_outputs, fake_outputs, branch_fakes
                     )
 
-        assert true_fn.graph is not None
-        assert false_fn.graph is not None
-        true_outputs = true_fn.graph.graph_outputs
-        false_outputs = false_fn.graph.graph_outputs
+        if any(branch.graph is None for branch in branches):
+            raise AssertionError("Expected all branch.graph to be not None")
 
-        for name, outputs in (("true_fn", true_outputs), ("false_fn", false_outputs)):
-            if _has_aliased_buffers(true_outputs):
+        branch_outputs = [branch.graph.graph_outputs for branch in branches]  # type: ignore[union-attr]
+
+        op_name = "torch.cond" if is_cond else "torch.switch"
+        for branch, b_outputs in zip(branches, branch_outputs):
+            if _has_aliased_buffers(b_outputs):
                 raise AssertionError(
-                    "Output aliasing is currently not supported in compiled torch.cond. "
-                    f"The outputs of the {name} subgraph of torch.cond are aliased: {outputs}"
+                    f"Output aliasing is currently not supported in compiled {op_name}. "
+                    f"The outputs of the {branch.name} subgraph of {op_name} are aliased: {b_outputs}"
                 )
 
-        # make sure true and false outputs are structurally equivalent
-        assert len(true_outputs) == len(false_outputs), (true_outputs, false_outputs)
-        for i, (t_o, f_o) in enumerate(zip(true_outputs, false_outputs)):
-            assert t_o.get_device() == f_o.get_device(), (i, t_o, f_o)
-            assert t_o.get_dtype() == f_o.get_dtype(), (i, t_o, f_o)
-            assert t_o.get_layout().offset == f_o.get_layout().offset, (i, t_o, f_o)
+        # All branches must produce structurally equivalent outputs (same count,
+        # device, dtype, and layout offset).
+        ref_outputs = branch_outputs[0]
+        for b_outputs in branch_outputs[1:]:
+            if len(ref_outputs) != len(b_outputs):
+                raise AssertionError((ref_outputs, b_outputs))
+            for i, (r_o, b_o) in enumerate(zip(ref_outputs, b_outputs)):
+                if r_o.get_device() != b_o.get_device():
+                    raise AssertionError((i, r_o, b_o))
+                if r_o.get_dtype() != b_o.get_dtype():
+                    raise AssertionError((i, r_o, b_o))
+                if r_o.get_layout().offset != b_o.get_layout().offset:
+                    raise AssertionError((i, r_o, b_o))
 
         # Determine device from operands and predicate
         # The predicate can be on a different device (e.g., CPU for control flow)
@@ -9106,21 +12430,22 @@ class Conditional(ExternKernel):
         # using predicate device as a fallback.
         device = next(
             o.get_device()
-            for o in operands + [predicate]
+            for o in operands + [selector]
             if not isinstance(o, ShapeAsConstantBuffer)
         )
         unbacked_bindings = resolve_unbacked_bindings(
             V.graph.sizevars.shape_env,
             V.graph.current_node.meta.get("unbacked_bindings", None),
         )
-        assert device is not None, "cannot determine device"
-        conditional = Conditional(
-            predicate=predicate,
+        if device is None:
+            raise AssertionError("cannot determine device")
+        switch = Switch(
+            selector=selector,
+            branches=branches,
             operands=operands,
-            true_subgraph=true_fn,
-            false_subgraph=false_fn,
             layout=MultiOutputLayout(device=device),
             unbacked_bindings=unbacked_bindings,
+            is_cond=is_cond,
         )
 
         outputs = [
@@ -9131,28 +12456,44 @@ class Conditional(ExternKernel):
                     if output.get_device() is not None
                     else device,  # type: ignore[arg-type]
                     dtype=output.get_dtype(),
-                    size=[Conditional._maybe_expr(sz) for sz in merged_output.size()],
-                    stride=[
-                        Conditional._maybe_expr(sz) for sz in merged_output.stride()
-                    ],
+                    size=[_maybe_expr(sz) for sz in merged_output.size()],
+                    stride=[_maybe_expr(sz) for sz in merged_output.stride()],
                     offset=output.get_layout().offset,
                     is_pinned=output.get_layout().is_pinned,
                 ),
-                conditional,
+                switch,
                 [(list, i)],
             )
             # as the true and false outputs are equivalent,
             # we can use either of them here as a "template"
             for i, (output, merged_output) in enumerate(
-                zip(true_outputs, V.graph.current_node.meta["val"])
+                zip(ref_outputs, V.graph.current_node.meta["val"])
             )
         ]
 
-        conditional.outputs = outputs  # type: ignore[assignment]
+        switch.outputs = outputs  # type: ignore[assignment]
+
+        from torch._higher_order_ops.utils import (
+            check_input_alias_and_mutation_return_outputs,
+        )
+
+        mutated_operand_indices: OrderedSet[int] = OrderedSet()
+        for branch in branches:
+            (_, _, _, branch_mutated, _) = (
+                check_input_alias_and_mutation_return_outputs(branch.graph_module)
+            )
+            mutated_operand_indices |= OrderedSet(branch_mutated)
+
+        # Create MutationOutput for each mutated operand (for scheduler dependencies)
+        switch.mutation_outputs = [
+            MutationOutput(operands[idx].layout, operands[idx], switch)  # type: ignore[union-attr]
+            for idx in sorted(mutated_operand_indices)
+        ]
+
         return outputs
 
     def codegen(self, wrapper: PythonWrapperCodegen) -> None:
-        wrapper.codegen_conditional(self)
+        wrapper.codegen_switch(self)
         wrapper.codegen_unbacked_symbol_defs_for_outputs(
             self.get_name(), self.outputs, getattr(self, "unbacked_bindings", {})
         )
@@ -9162,7 +12503,8 @@ class Conditional(ExternKernel):
             resolved = resolve_unbacked_bindings(
                 V.graph.sizevars.shape_env, unbacked_bindings
             )
-            assert resolved is not None
+            if resolved is None:
+                raise AssertionError("Expected resolved is not None")
             return OrderedSet(resolved.keys())
         else:
             return OrderedSet()
@@ -9186,11 +12528,11 @@ def _split_by_sym_type(
 class WhileLoop(ExternKernel):
     """The IR node for while_loop and while_loop_stack_output. It supports input mutation."""
 
-    carried_inputs: Optional[Sequence[IRNode]] = None
-    additional_inputs: Optional[Sequence[IRNode]] = None
-    cond_subgraph: Optional[Subgraph] = None
-    body_subgraph: Optional[Subgraph] = None
-    outputs: Optional[Sequence[MultiOutput]] = None
+    carried_inputs: Sequence[IRNode] | None = None
+    additional_inputs: Sequence[IRNode] | None = None
+    cond_subgraph: Subgraph | None = None
+    body_subgraph: Subgraph | None = None
+    outputs: Sequence[MultiOutput] | None = None
 
     def __init__(
         self,
@@ -9199,7 +12541,7 @@ class WhileLoop(ExternKernel):
         cond_subgraph: Subgraph,
         body_subgraph: Subgraph,
         layout: MultiOutputLayout,
-        unbacked_bindings: Optional[dict[sympy.Symbol, pytree.KeyPath]],
+        unbacked_bindings: dict[sympy.Symbol, pytree.KeyPath] | None,
         stack_output: bool,
     ) -> None:
         self.carried_inputs = carried_inputs
@@ -9223,6 +12565,14 @@ class WhileLoop(ExternKernel):
         self.name = V.graph.register_buffer(self)
         V.graph.register_operation(self)
 
+    def get_subgraphs(self) -> list[Subgraph]:
+        subgraphs = []
+        if self.cond_subgraph:
+            subgraphs.append(self.cond_subgraph)
+        if self.body_subgraph:
+            subgraphs.append(self.body_subgraph)
+        return subgraphs
+
     # Accidental aliasing can be created due to cse, where the empty buffers we
     # allocated for backward to use gets csed into the same buffer in function fx_graph_cse.
     # See test_scan_multiple_layers_gradient for a concrete example.
@@ -9241,7 +12591,7 @@ class WhileLoop(ExternKernel):
 
         # Track which buffers we've seen and their indices
         seen_buffers: OrderedSet[int] = OrderedSet()
-        result: list[Union[IRNode, TensorBox]] = []
+        result: list[IRNode | TensorBox] = []
 
         for original_input, unwrapped_buffer in zip(carried_inputs, unwrapped_buffers):
             if id(unwrapped_buffer) in seen_buffers:
@@ -9271,7 +12621,7 @@ class WhileLoop(ExternKernel):
         carried_inputs: Sequence[IRNode],
         additional_inputs: Sequence[IRNode],
         stack_output: bool,
-    ) -> Union[IRNode, Sequence[IRNode]]:
+    ) -> IRNode | Sequence[IRNode]:
         """create the while_loop IR node. stack_output controls whether it stack
         each iterations' output, which is necessary for training.
         """
@@ -9279,9 +12629,10 @@ class WhileLoop(ExternKernel):
 
         def _require_exact_strides(
             tensor_boxes: Sequence[IRNode],
-            fake_tensors: list[Union[int, torch.SymInt, torch.Tensor]],
+            fake_tensors: list[int | torch.SymInt | torch.Tensor],
         ) -> list[IRNode]:
-            assert len(tensor_boxes) == len(fake_tensors)
+            if len(tensor_boxes) != len(fake_tensors):
+                raise AssertionError("Expected len(tensor_boxes) == len(fake_tensors)")
             ret = []
             for tb, fk in zip(tensor_boxes, fake_tensors):
                 if isinstance(fk, torch.Tensor):
@@ -9325,7 +12676,8 @@ class WhileLoop(ExternKernel):
         for subgraph in (cond_fn, body_fn):
             if subgraph.graph is None:
                 # create and lower subgraphs
-                assert isinstance(fx_all_inputs, Sequence), type(fx_all_inputs)
+                if not isinstance(fx_all_inputs, Sequence):
+                    raise AssertionError(type(fx_all_inputs))
                 subgraph.graph = V.graph.make_subgraph(
                     gm=subgraph.graph_module,
                     example_inputs=fx_all_inputs,  # type: ignore[arg-type]
@@ -9340,15 +12692,19 @@ class WhileLoop(ExternKernel):
                     # are not user-facing so the special handling for strides of user-facing output in graph
                     # lowering is not applicable.
                     if subgraph is body_fn:
-                        assert len(subgraph.graph.graph_outputs) == len(
+                        if len(subgraph.graph.graph_outputs) != len(
                             fake_carried_inputs
-                        )
+                        ):
+                            raise AssertionError(
+                                "Expected len(subgraph.graph.graph_outputs) == len( fake_carried_inputs )"
+                            )
                         subgraph.graph.graph_outputs = _require_exact_strides(  # type: ignore[assignment]
                             subgraph.graph.graph_outputs,
                             fake_carried_inputs,
                         )
 
-        assert cond_fn.graph and body_fn.graph
+        if not (cond_fn.graph and body_fn.graph):
+            raise AssertionError("Expected cond_fn.graph and body_fn.graph")
         cond_outputs = cond_fn.graph.graph_outputs
         body_outputs = body_fn.graph.graph_outputs
 
@@ -9359,31 +12715,40 @@ class WhileLoop(ExternKernel):
             )
 
         # make sure cond_fn returns a boolean scalar Tensor
-        assert len(cond_outputs) == 1, cond_outputs
+        if len(cond_outputs) != 1:
+            raise AssertionError(cond_outputs)
         p = cond_outputs[0]
         if not isinstance(p, ShapeAsConstantBuffer):
-            assert p.get_dtype() == torch.bool, p
-            assert len(p.get_size()) == 0, p
+            if p.get_dtype() != torch.bool:
+                raise AssertionError(p)
+            if len(p.get_size()) != 0:
+                raise AssertionError(p)
 
-        assert len(all_inputs) > 0, (
-            "torch.while_loop is assumed to have at least one operand."
-        )
+        if len(all_inputs) <= 0:
+            raise AssertionError(
+                "torch.while_loop is assumed to have at least one operand."
+            )
 
         device = all_inputs[0].get_device()
 
-        assert device is not None  # to make linter happy
+        if device is None:  # to make linter happy
+            raise AssertionError("Expected device is not None")
         # make sure carried_inputs_ and body outputs are structurally equivalent
-        assert len(carried_inputs_) == len(body_outputs), (
-            carried_inputs_,
-            body_outputs,
-        )
+        if len(carried_inputs_) != len(body_outputs):
+            raise AssertionError(
+                (
+                    carried_inputs_,
+                    body_outputs,
+                )
+            )
         for i, (op, bo) in enumerate(zip(carried_inputs_, body_outputs)):
 
             def _guard_list_equals(
-                lhs_exprs: Sequence[Union[int, sympy.Expr]],
-                rhs_exprs: Sequence[Union[int, sympy.Expr]],
+                lhs_exprs: Sequence[int | Expr],
+                rhs_exprs: Sequence[int | Expr],
             ) -> None:
-                assert len(lhs_exprs) == len(rhs_exprs)
+                if len(lhs_exprs) != len(rhs_exprs):
+                    raise AssertionError("Expected len(lhs_exprs) == len(rhs_exprs)")
                 for lhs, rhs in zip(lhs_exprs, rhs_exprs):
                     V.graph.sizevars.check_equals(lhs, rhs)
 
@@ -9391,10 +12756,13 @@ class WhileLoop(ExternKernel):
             _guard_list_equals(op.get_stride(), bo.get_stride())
             # assume all carried_inputs_ and outputs are on the same device
             # as the MultiOutputLayout below requires single device
-            assert op.get_device() == bo.get_device(), (i, op, bo, device)
-            assert op.get_dtype() == bo.get_dtype(), (i, op, bo)
+            if op.get_device() != bo.get_device():
+                raise AssertionError((i, op, bo, device))
+            if op.get_dtype() != bo.get_dtype():
+                raise AssertionError((i, op, bo))
 
-        assert device is not None
+        if device is None:
+            raise AssertionError("Expected device is not None")
 
         unbacked_bindings = resolve_unbacked_bindings(
             V.graph.sizevars.shape_env,
@@ -9412,34 +12780,39 @@ class WhileLoop(ExternKernel):
             stack_output=stack_output,
         )
 
-        assert body_fn.graph is not None and isinstance(
-            body_fn.graph.module, torch.fx.GraphModule
-        )  # to make linter happy
-
-        # Handling input mutations
-        mutated_idxs = check_input_alias_and_mutation(
-            body_fn.graph.module, fake_all_inputs
-        )[3]
-        mutated_idx_set = OrderedSet(mutated_idxs)
-        mutated_inputs = [all_inputs[idx] for idx in mutated_idx_set]
+        # Handling input mutations. Inputs can be mutated by cond_fn,
+        # body_fn or both (e.g. a captured tensor mutated only in cond_fn).
+        subgraph_mutated_idxs: list[OrderedSet[int]] = []
+        for subgraph in (cond_fn, body_fn):
+            if subgraph.graph is None or not isinstance(
+                subgraph.graph.module, torch.fx.GraphModule
+            ):
+                raise AssertionError(
+                    "Expected lowered subgraph with a GraphModule, got "
+                    f"{subgraph.graph and subgraph.graph.module}"
+                )
+            mutated_idxs = check_input_alias_and_mutation(
+                subgraph.graph.module, fake_all_inputs
+            )[3]
+            subgraph_mutated_idxs.append(OrderedSet(mutated_idxs))
+        cond_mutated_idxs, body_mutated_idxs = subgraph_mutated_idxs
+        mutated_idx_set = cond_mutated_idxs | body_mutated_idxs
 
         # Create all outputs first
-        mutated_inputs_iter = iter(mutated_inputs)
         all_outputs: list[IRNode] = []
         while_loop.outputs = []
         while_loop.mutation_outputs = []
         if stack_output:
-            assert len(mutated_idx_set) == 0, (
-                "NYI: while_loop_stack_output input mutations."
-            )
+            if len(mutated_idx_set) != 0:
+                raise AssertionError("NYI: while_loop_stack_output input mutations.")
             for idx, output in enumerate(V.graph.current_node.meta["val"]):
                 # Create MultiOutput for regular outputs
                 multi_out = MultiOutput(
                     FixedLayout(
                         device=output.device,  # type: ignore[arg-type]
                         dtype=output.dtype,
-                        size=[Conditional._maybe_expr(sz) for sz in output.size()],
-                        stride=[Conditional._maybe_expr(st) for st in output.stride()],
+                        size=[_maybe_expr(sz) for sz in output.size()],
+                        stride=[_maybe_expr(st) for st in output.stride()],
                     ),
                     while_loop,
                     [(list, idx)],
@@ -9448,14 +12821,13 @@ class WhileLoop(ExternKernel):
                 all_outputs.append(multi_out)
         else:
             for idx, output in enumerate(body_outputs):
-                if idx in mutated_idx_set:
-                    assert idx < len(carried_inputs), "only carries can be mutated."
-                    # Create MutationOutput for mutated inputs
-                    mutated_input = next(mutated_inputs_iter)
-                    while_loop.mutation_outputs.append(
-                        MutationOutput(mutated_input.layout, mutated_input, while_loop)  # type: ignore[attr-defined, union-attr]
-                    )
-                    all_outputs.append(mutated_input)
+                if idx in body_mutated_idxs:
+                    # Carries mutated in place by body_fn: the input buffer
+                    # itself is the output. cond_fn mutations must not take
+                    # this branch: the loop state is rebound to body_fn's
+                    # outputs each iteration, so the carry's final value
+                    # still lives in body_outputs[idx].
+                    all_outputs.append(all_inputs[idx])
                 else:
                     multi_out = MultiOutput(
                         FixedLayout(
@@ -9470,6 +12842,16 @@ class WhileLoop(ExternKernel):
                     )
                     while_loop.outputs.append(multi_out)
                     all_outputs.append(multi_out)
+
+            # Register a MutationOutput for every input mutated by either
+            # subgraph (carried or additional, e.g. captured tensors) so
+            # reads of these buffers in the outer graph are ordered after
+            # the loop.
+            for idx in sorted(mutated_idx_set):
+                mutated_input = all_inputs[idx]
+                while_loop.mutation_outputs.append(
+                    MutationOutput(mutated_input.layout, mutated_input, while_loop)  # type: ignore[attr-defined, union-attr]
+                )
 
         for inp, out in zip(carried_inputs, all_outputs):
             if inp.get_name() in V.graph.graph_inputs:
@@ -9492,7 +12874,8 @@ class WhileLoop(ExternKernel):
             resolved = resolve_unbacked_bindings(
                 V.graph.sizevars.shape_env, unbacked_bindings
             )
-            assert resolved is not None
+            if resolved is None:
+                raise AssertionError("Expected resolved is not None")
             return OrderedSet(resolved.keys())
         else:
             return OrderedSet()
@@ -9506,9 +12889,9 @@ class EffectfulKernel(FallbackKernel):
         tensor_args: Sequence[IRNode],
         nontensor_args: Sequence[Any],
         unflatten_args: Callable[..., Any],
-        kwargs: Optional[dict[str, Any]] = None,
+        kwargs: dict[str, Any] | None = None,
         *,
-        unbacked_bindings: Optional[dict[sympy.Symbol, pytree.KeyPath]] = None,
+        unbacked_bindings: dict[sympy.Symbol, pytree.KeyPath] | None = None,
     ) -> None:
         super().__init__(
             layout,
@@ -9523,7 +12906,8 @@ class EffectfulKernel(FallbackKernel):
         from torch._higher_order_ops.effects import _get_effect
 
         effect_type = _get_effect(kernel)
-        assert effect_type is not None
+        if effect_type is None:
+            raise AssertionError("Expected effect_type is not None")
         self.effect_type = effect_type
         self.prev_effect_buffer = V.graph.effectful_ops.get(effect_type, None)
         V.graph.effectful_ops[effect_type] = self
@@ -9549,19 +12933,22 @@ class NonTensorObj(IRNode):
     ) -> OrderedSet[sympy.Symbol]:
         return OrderedSet()
 
+    def realize(self) -> str | None:
+        return None
+
 
 @ir_dataclass
 class TorchBindObject(NonTensorObj):
     name: str
-    value: Union[FakeScriptObject, torch.ScriptObject]
+    value: FakeScriptObject | torch.ScriptObject
 
     def get_name(self) -> str:
         return self.name
 
-    def codegen_reference(self, writer: Optional[IndentedBuffer] = None) -> str:
+    def codegen_reference(self, writer: IndentedBuffer | None = None) -> str:
         return self.name
 
-    def get_value(self) -> Union[FakeScriptObject, torch.ScriptObject]:
+    def get_value(self) -> FakeScriptObject | torch.ScriptObject:
         return self.value
 
     def get_real_obj(self) -> torch.ScriptObject:
@@ -9574,10 +12961,11 @@ class TorchBindObject(NonTensorObj):
         # Returns the sum of all tensors in the flattened object
         real_script_obj = self.get_real_obj()
 
-        if is_opaque_type(real_script_obj):
+        if is_custom_class_obj(real_script_obj):
             return 0
 
-        assert hasattr(real_script_obj, "__obj_flatten__")
+        if not hasattr(real_script_obj, "__obj_flatten__"):
+            raise AssertionError('Expected hasattr(real_script_obj, "__obj_flatten__")')
         flat_dict = dict(real_script_obj.__obj_flatten__())
         flat_elems = pytree.tree_flatten(flat_dict)[0]
         flat_sizes = [
@@ -9589,6 +12977,27 @@ class TorchBindObject(NonTensorObj):
 
 
 @ir_dataclass
+class OpaqueValueTypeConstant(NonTensorObj):
+    """IR node for opaque value type constants that appear directly in graph outputs.
+
+    Unlike TorchBindObject (which references named constants loaded at runtime),
+    this inlines the value's repr into the generated code since value types are
+    reconstructed from their repr.
+    """
+
+    value: Any
+
+    def get_name(self) -> str:
+        return repr(self.value)
+
+    def codegen_reference(self, writer: IndentedBuffer | None = None) -> str:
+        obj_repr, opaque_types = get_opaque_obj_repr(self.value)
+        for n, t in opaque_types.items():
+            V.graph.opaque_value_type_classes[n] = t
+        return obj_repr
+
+
+@ir_dataclass
 class GeneratorState(NonTensorObj):
     name: str
     device: torch.device
@@ -9596,7 +13005,25 @@ class GeneratorState(NonTensorObj):
     def get_name(self) -> str:
         return self.name
 
-    def codegen_reference(self, writer: Optional[IndentedBuffer] = None) -> str:
+    def codegen_reference(self, writer: IndentedBuffer | None = None) -> str:
+        return self.name
+
+
+@ir_dataclass
+class OpaqueObjectState(NonTensorObj):
+    """
+    Represents an opaque object (e.g., ProcessGroup) that is passed through
+    as a graph input. Similar to GeneratorState, this wraps the object with
+    its placeholder name so codegen can reference it properly.
+    """
+
+    name: str
+    value: Any  # The actual opaque object (for reference, not used in codegen)
+
+    def get_name(self) -> str:
+        return self.name
+
+    def codegen_reference(self, writer: IndentedBuffer | None = None) -> str:
         return self.name
 
 
@@ -9607,12 +13034,19 @@ class _CollectiveKernel(FallbackKernel):
     def has_side_effects(self) -> bool:
         return True
 
+    def codegen_outputs(self) -> Sequence[Any]:
+        # See NOTE: [special handling of all_reduce_coalesced_'s return value]
+        # Collective lowerings such as batch_p2p_ops carry list returns as
+        # mutation outputs, so empty `outputs` does not mean an empty return.
+        if not self.outputs and isinstance(self.layout, MultiOutputLayout):
+            return self.mutation_outputs
+        return super().codegen_outputs()
+
     # This is identical to FallbackKernel.set_cpp_kernel(), minus the
     # part that checks against input aliasing and mutation.
-    def set_cpp_kernel_name(self, cpp_kernel_name: Optional[str] = None) -> None:
-        assert type(self.op_overload) is torch._ops.OpOverload, (
-            "Setting cpp kernel needs a valid op_overload"
-        )
+    def set_cpp_kernel_name(self, cpp_kernel_name: str | None = None) -> None:
+        if type(self.op_overload) is not torch._ops.OpOverload:
+            raise AssertionError("Setting cpp kernel needs a valid op_overload")
         kernel = self.op_overload
         if cpp_kernel_name is not None:
             self.cpp_kernel_name = cpp_kernel_name
@@ -9627,30 +13061,36 @@ class _CollectiveKernel(FallbackKernel):
     # Between the initiation and completion of an in-place collective, the
     # input buffers are subject to both volatile reads and volatile writes.
     # They must not be read, written to or reused by another kernel. To ensure
-    # the constraints, we model collective -> wait_tensor as as two-step
+    # the constraints, we model collective -> wait_tensor as a two-step
     # mutation of the input buffers.
     @classmethod
     def create_inplace(
         cls,
         kernel: _OpOverloads,
-        inputs: Union[IRNode, list[IRNode]],
+        inputs: IRNode | list[IRNode],
         *args: Any,
         **kwargs: Any,
     ) -> None:
         with V.graph.fake_mode:
-            (
-                _example_output,
-                tensor_args,
-                non_tensor_args,
-                unflatten_args,
-                unbacked_bindings,
-            ) = cls.process_kernel(kernel, inputs, *args, **kwargs)
-        assert not unbacked_bindings, f"{kernel} {unbacked_bindings}"
+            result = cls.process_kernel(kernel, inputs, *args, **kwargs)
+        tensor_args = result.tensor_args
+        non_tensor_args = result.non_tensor_args
+        unflatten_args = result.unflatten_args
+        if result.unbacked_bindings:
+            raise AssertionError(f"{kernel} {result.unbacked_bindings}")
+        device = None
         for tensor_arg in tensor_args:
+            if isinstance(tensor_arg, NonTensorObj):
+                continue
             tensor_arg.realize()
             V.graph.mark_buffer_mutated(tensor_arg.get_name())
-
-        device = tensor_args[0].get_device()
+            if device is None:
+                device = tensor_arg.get_device()
+        if device is None:
+            raise AssertionError(
+                f"In-place collective {kernel} requires at least one tensor "
+                f"argument; got only non-tensor IR nodes."
+            )
         packed = cls(
             NoneLayout(device=device),
             kernel,
@@ -9699,26 +13139,26 @@ class _CollectiveKernel(FallbackKernel):
     def create_out_of_place(
         cls,
         kernel: _OpOverloads,
-        inputs: Union[TensorBox, list[TensorBox]],
+        inputs: TensorBox | list[TensorBox],
         *args: Any,
         **kwargs: Any,
-    ) -> Union[list[MultiOutput], _CollectiveKernel]:
+    ) -> list[MultiOutput] | _CollectiveKernel:
         with V.graph.fake_mode:
-            (
-                example_output,
-                tensor_args,
-                non_tensor_args,
-                unflatten_args,
-                unbacked_bindings,
-            ) = cls.process_kernel(kernel, inputs, *args, **kwargs)
-        assert not unbacked_bindings, f"{kernel}, {unbacked_bindings}"
+            result = cls.process_kernel(kernel, inputs, *args, **kwargs)
+        example_output = result.example_output
+        tensor_args = result.tensor_args
+        non_tensor_args = result.non_tensor_args
+        unflatten_args = result.unflatten_args
+        if result.unbacked_bindings:
+            raise AssertionError(f"{kernel}, {result.unbacked_bindings}")
         for tensor_arg in tensor_args:
             if not isinstance(tensor_arg, TorchBindObject):
                 tensor_arg.realize()
 
         if isinstance(example_output, list):
             device = cls.find_device(tensor_args, example_output)
-            assert device is not None
+            if device is None:
+                raise AssertionError("Expected device is not None")
             packed = cls(
                 MultiOutputLayout(device=device),
                 kernel,
@@ -9756,6 +13196,16 @@ class _CollectiveKernel(FallbackKernel):
             return packed
 
 
+def _drop_shim_config(args: Sequence[Any]) -> Sequence[Any]:
+    # The all_reduce C shims predate the optional config argument.
+    if not V.graph.cpp_wrapper:
+        return args
+    *args, config = args
+    if config is not None:
+        raise NotImplementedError("cpp_wrapper does not support collective configs")
+    return args
+
+
 class _AllReduce_Kernel(_CollectiveKernel):
     def __init__(
         self,
@@ -9764,9 +13214,9 @@ class _AllReduce_Kernel(_CollectiveKernel):
         tensor_args: Sequence[IRNode],
         nontensor_args: Sequence[Any],
         unflatten_args: Callable[..., Any],
-        kwargs: Optional[dict[str, Any]] = None,
+        kwargs: dict[str, Any] | None = None,
         *,
-        unbacked_bindings: Optional[dict[sympy.Symbol, pytree.KeyPath]] = None,
+        unbacked_bindings: dict[sympy.Symbol, pytree.KeyPath] | None = None,
     ) -> None:
         super().__init__(
             layout,
@@ -9778,6 +13228,11 @@ class _AllReduce_Kernel(_CollectiveKernel):
             unbacked_bindings=unbacked_bindings,
         )
         self.set_cpp_kernel_name("aoti_torch_cpu__c10d_functional_all_reduce_")
+
+    def fill_non_provided_args(
+        self, args: Sequence[Any], kwargs: dict[str, Any]
+    ) -> Sequence[Any]:
+        return _drop_shim_config(super().fill_non_provided_args(args, kwargs))
 
     def codegen(self, wrapper: PythonWrapperCodegen) -> None:
         wrapper.include_extra_header("torch/csrc/inductor/aoti_torch/c/shim_cpu.h")
@@ -9795,9 +13250,9 @@ class _AllReduceKernel(_CollectiveKernel):
         tensor_args: Sequence[IRNode],
         nontensor_args: Sequence[Any],
         unflatten_args: Callable[..., Any],
-        kwargs: Optional[dict[str, Any]] = None,
+        kwargs: dict[str, Any] | None = None,
         *,
-        unbacked_bindings: Optional[dict[sympy.Symbol, pytree.KeyPath]] = None,
+        unbacked_bindings: dict[sympy.Symbol, pytree.KeyPath] | None = None,
     ) -> None:
         super().__init__(
             layout,
@@ -9826,9 +13281,9 @@ class _WaitKernel(_CollectiveKernel):
         tensor_args: Sequence[IRNode],
         nontensor_args: Sequence[Any],
         unflatten_args: Callable[..., Any],
-        kwargs: Optional[dict[str, Any]] = None,
+        kwargs: dict[str, Any] | None = None,
         *,
-        unbacked_bindings: Optional[dict[sympy.Symbol, pytree.KeyPath]] = None,
+        unbacked_bindings: dict[sympy.Symbol, pytree.KeyPath] | None = None,
     ) -> None:
         super().__init__(
             layout,
@@ -9842,6 +13297,16 @@ class _WaitKernel(_CollectiveKernel):
         self.set_cpp_kernel_name("aoti_torch_cpu__c10d_functional_wait_tensor")
 
     def codegen(self, wrapper: PythonWrapperCodegen) -> None:
+        if (
+            self.op_overload is torch.ops._c10d_functional.wait_tensors.default
+            and V.graph.cpp_wrapper
+        ):
+            from .exc import CppWrapperCodegenError
+
+            raise CppWrapperCodegenError(
+                "_c10d_functional.wait_tensors is not supported with "
+                "C++ wrapper/AOTInductor"
+            )
         wrapper.include_extra_header("torch/csrc/inductor/aoti_torch/c/shim_cpu.h")
         wrapper.generate_extern_kernel_alloc(self)
 
@@ -9849,12 +13314,22 @@ class _WaitKernel(_CollectiveKernel):
             self.codegen_size_asserts(wrapper)
 
     def get_volatile_reads(self) -> Sequence[IRNode]:
-        inp = self.inputs[0]
-        assert isinstance(inp, IRNode)
+        volatile_reads: list[IRNode] = []
+        for inp in pytree.tree_leaves(self.inputs):
+            if not isinstance(inp, IRNode):
+                raise AssertionError("Expected isinstance(inp, IRNode)")
+            volatile_reads.extend(self._get_volatile_reads(inp))
+        return volatile_reads
+
+    @staticmethod
+    def _get_volatile_reads(inp: IRNode) -> Sequence[IRNode]:
+        if not isinstance(inp, IRNode):
+            raise AssertionError("Expected isinstance(inp, IRNode)")
         if isinstance(inp, _CollectiveKernel):
             # Out-of-place single-output
             i = inp.inputs[0]
-            assert isinstance(i, IRNode), type(i)
+            if not isinstance(i, IRNode):
+                raise AssertionError(type(i))
             return [i]
         elif isinstance(inp, MultiOutput):
             # This can be two things:
@@ -9874,25 +13349,26 @@ class _WaitKernel(_CollectiveKernel):
             return []
 
     @classmethod
-    def create_wait(cls, kernel: _OpOverloads, inp: TensorBox) -> None:
+    def create_wait(
+        cls, kernel: _OpOverloads, inp: TensorBox | list[TensorBox]
+    ) -> None:
         with V.graph.fake_mode:
-            (
-                _example_output,
-                tensor_args,
-                non_tensor_args,
-                unflatten_args,
-                unbacked_bindings,
-            ) = cls.process_kernel(kernel, inp)
-        assert not unbacked_bindings, f"{kernel} {unbacked_bindings}"
+            result = cls.process_kernel(kernel, inp)
+        if result.unbacked_bindings:
+            raise AssertionError(f"{kernel} {result.unbacked_bindings}")
+        inps = pytree.tree_leaves(inp)
+        if not inps:
+            raise AssertionError(f"{kernel} requires at least one tensor")
+        device = inps[0].get_device()
         packed = cls(
-            NoneLayout(device=inp.get_device()),
+            NoneLayout(device=device),
             kernel,
-            tensor_args,
-            non_tensor_args,
-            unflatten_args,
+            result.tensor_args,
+            result.non_tensor_args,
+            result.unflatten_args,
         )
-        packed.mutation_outputs.append(
-            MutationOutput(NoneLayout(device=inp.get_device()), inp, packed)
+        packed.mutation_outputs.extend(
+            MutationOutput(NoneLayout(device=device), tensor, packed) for tensor in inps
         )
 
     def get_read_writes(self) -> dependencies.ReadWrites:
@@ -9904,11 +13380,10 @@ class _WaitKernel(_CollectiveKernel):
         return read_writes
 
 
-# NB: recursive structure here reflects val_to_arg_str, avoid
-# calling free_unbacked_symbols on "exotic" types that don't get pexpr
-# treatment
+# NB: relationals reach constant_args via ShapeAsConstantBuffer and need symbol
+# scanning even though codegen_switch, rather than val_to_arg_str, emits them.
 def maybe_free_unbacked_symbols(s: object) -> OrderedSet[Symbol]:
-    if isinstance(s, (SymTypes, Expr)):
+    if isinstance(s, (SymTypes, sympy.Basic)):
         # This branch should be impossible in return position
         return free_unbacked_symbols(s)
     elif isinstance(s, (tuple, list)):
@@ -9924,7 +13399,7 @@ def maybe_free_unbacked_symbols(s: object) -> OrderedSet[Symbol]:
 
 
 def maybe_free_symbols(s: object) -> OrderedSet[Symbol]:
-    if isinstance(s, (SymTypes, Expr)):
+    if isinstance(s, (SymTypes, sympy.Basic)):
         # This branch should be impossible in return position
         return free_symbols(s)
     elif isinstance(s, (tuple, list)):

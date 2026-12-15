@@ -309,7 +309,7 @@ logit(input, eps=None, *, out=None) -> Tensor
 
 Returns a new tensor with the logit of the elements of :attr:`input`.
 :attr:`input` is clamped to [eps, 1 - eps] when eps is not None.
-When eps is None and :attr:`input` < 0 or :attr:`input` > 1, the function will yields NaN.
+When eps is None and :attr:`input` < 0 or :attr:`input` > 1, the function will yield NaN.
 
 .. math::
     \begin{align}
@@ -355,6 +355,8 @@ expit = _add_docstr(
 expit(input, *, out=None) -> Tensor
 
 Computes the expit (also known as the logistic sigmoid function) of the elements of :attr:`input`.
+
+See :class:`torch.nn.Sigmoid` for a plot of the function and related APIs.
 
 .. math::
     \text{out}_{i} = \frac{1}{1 + e^{-\text{input}_{i}}}

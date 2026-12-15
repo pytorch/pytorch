@@ -121,7 +121,7 @@ class ComputeCodegenUnboxedKernels:
                 arg_cpp = "c10::IValue(::std::nullopt)"
             else:
                 # The unboxing code uses the faithful C++ API to avoid the overhead
-                # from wrapping/unwrapping TensorOptios.
+                # from wrapping/unwrapping TensorOptions.
                 # However, we would look to include default args for schema parsing.
                 # Default args only show up in the nonfaithful C++ API,
                 arg_default = cpp.default_expr(
@@ -132,14 +132,12 @@ class ComputeCodegenUnboxedKernels:
                 else:
                     arg_cpp = f"c10::IValue({arg_default})"
             args_code.append(
-                # pyrefly: ignore [bad-argument-type]
                 f"""c10::Argument("{arg.name}", nullptr, ::std::nullopt, {arg_cpp})"""
             )
 
         returns = f.func.returns
         returns_code = []
         for ret in returns:
-            # pyrefly: ignore [bad-argument-type]
             returns_code.append(f"""c10::Argument("{ret.name if ret.name else ""}")""")
         return f"""
 // aten::{schema}

@@ -1,5 +1,6 @@
 # pyre-strict
 # mypy: allow-untyped-defs
+import faulthandler
 import gc
 import logging
 import os
@@ -23,6 +24,8 @@ from torch.distributed.elastic.utils.distributed import get_free_port
 
 
 logger = logging.getLogger()
+
+_DEAD_PROCESS_JOIN_TIMEOUT_S: int = 30
 
 
 class _CheckpointSaveProcessControlOpts(Enum):
@@ -85,12 +88,10 @@ class _ProcessGroupInitInfo:
             if self.use_prefix_store:
                 master_addr = os.environ.get("MASTER_ADDR")
                 master_port = os.environ.get("MASTER_PORT")
-                assert master_addr is not None, (
-                    "DCP needs MASTER_ADDR to use prefix store"
-                )
-                assert master_port is not None, (
-                    "DCP needs MASTER_PORT to use prefix store"
-                )
+                if master_addr is None:
+                    raise AssertionError("DCP needs MASTER_ADDR to use prefix store")
+                if master_port is None:
+                    raise AssertionError("DCP needs MASTER_PORT to use prefix store")
                 master_port = int(master_port)
             else:
                 master_addr = os.environ.get("MASTER_ADDR")
@@ -155,9 +156,11 @@ class _AsyncCheckpointProcess:
         if not self._save_process.is_alive():
             logger.info("Checkpoint background process is dead calling join()...")
             self._save_process.join()
-            raise RuntimeError(
-                f"Checkpoint background process is dead. Exit code: {self._save_process.exitcode}"
-            )
+            exitcode = self._save_process.exitcode
+            message = "Checkpoint background process is dead."
+            if exitcode is not None:
+                message += f" Exit code: {exitcode}"
+            raise RuntimeError(message)
 
         if timeout is not None and not self._process_pipe.poll(timeout=timeout):
             raise RuntimeError(
@@ -167,9 +170,13 @@ class _AsyncCheckpointProcess:
         try:
             response = self._process_pipe.recv()
         except EOFError:
-            raise RuntimeError(  # noqa: B904
-                f"Checkpoint background process is dead. Exit code: {self._save_process.exitcode}"
-            )
+            # The pipe can close before the child exits and exitcode is set.
+            self._save_process.join(timeout=_DEAD_PROCESS_JOIN_TIMEOUT_S)
+            exitcode = self._save_process.exitcode
+            message = "Checkpoint background process is dead."
+            if exitcode is not None:
+                message += f" Exit code: {exitcode}"
+            raise RuntimeError(message) from None
 
         if isinstance(response, BaseException):
             raise response
@@ -230,6 +237,13 @@ class _AsyncCheckpointProcess:
         pg_init_info: _ProcessGroupInitInfo,
         parent_conn,
     ) -> None:
+        # A spawned process does not inherit the parent's fault handler, so a
+        # native crash here would otherwise leave no stack trace.
+        try:
+            faulthandler.enable(all_threads=True)
+        except (AttributeError, OSError, RuntimeError, ValueError) as e:
+            logger.warning(f"Could not enable faulthandler: {e}")  # noqa: G004
+
         # Phase 1: Process Group Initialization
         # Only needs to execute once during the lifetime of the checkpoint background process.
         try:
@@ -277,7 +291,7 @@ class _AsyncCheckpointProcess:
                 # GC can optionally be called manually after each checkpoint
                 gc.disable()
                 logger.info("Disabled automatic garbage collection")
-        except BaseException as e:  # noqa: B036
+        except BaseException as e:
             logger.error(
                 f"Checkpoint background process failed during initialization: {e}"  # noqa: G004
             )
@@ -339,7 +353,7 @@ class _AsyncCheckpointProcess:
                             )
                             gc.freeze()
                     first_request = False
-                except BaseException as e:  # noqa: B036
+                except BaseException as e:
                     logger.error(
                         f"Checkpoint save failed for checkpoint_id={obj.checkpoint_request_id.checkpoint_id}: {e}"  # noqa: G004
                     )

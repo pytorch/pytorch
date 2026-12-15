@@ -371,6 +371,9 @@ class HuggingfaceRunner(BenchmarkRunner):
     def use_larger_multiplier_for_smaller_tensor(self, name):
         return name in [
             "GPT2ForSequenceClassification",
+            # Scalar-loss training output; the fp64 RMSE ratio is noise-dominated
+            # and drifts just past the 3x multiplier on CUDA 13.2 (passes on 13.0).
+            "BertForMaskedLM",
         ]
 
     def _get_model_cls_and_config(self, model_name):
@@ -443,12 +446,13 @@ class HuggingfaceRunner(BenchmarkRunner):
             model, example_inputs = benchmark_cls.get_model_and_inputs(
                 model_name, device
             )
+            model.generation_config.disable_compile = True
 
             # Set this flag so that when we test for speedup, we use
             # model.generate instead of using model.forward
             self.hf_llm = True
 
-            def generate(self, _, example_inputs, collect_outputs=True):
+            def generate(self, model, example_inputs, collect_outputs=True):
                 return model.generate(**example_inputs)
 
             self.generate = types.MethodType(generate, self)
@@ -489,7 +493,7 @@ class HuggingfaceRunner(BenchmarkRunner):
         else:
             model.eval()
 
-        self.validate_model(model, example_inputs)
+        self.validate_model(model_name, model, example_inputs)
         return device, model_name, model, example_inputs, batch_size
 
     def iter_model_names(self, args):
@@ -540,6 +544,11 @@ class HuggingfaceRunner(BenchmarkRunner):
                 return 1e-2, cosine
         else:
             if (
+                self.args.bfloat16
+                and name in self._config["tolerance"]["higher_inference_bf16"]
+            ):
+                return 8e-2, cosine
+            if (
                 current_device == "cpu"
                 and name in self._config["tolerance"]["higher_inference_cpu"]
             ):
@@ -552,7 +561,7 @@ class HuggingfaceRunner(BenchmarkRunner):
         return pred[0]
 
     def forward_pass(self, mod, inputs, collect_outputs=True):
-        with self.autocast(**self.autocast_arg):
+        with torch.no_grad(), self.autocast(**self.autocast_arg):
             res = mod(**inputs)
         return res.logits if self.hf_llm else res
 

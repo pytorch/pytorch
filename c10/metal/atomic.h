@@ -9,12 +9,42 @@ struct AtomicType {};
 template <typename T>
 using AtomicType_t = typename AtomicType<T>::type;
 
+// Compare-and-exchange is done on the bit pattern even for atomic<float>: on
+// some GPUs (e.g. M1) it compares as floats, so once a NaN is stored the
+// exchange never succeeds and the loop spins forever.
+template <typename AT, typename T>
+static inline void atomic_binary_op_helper(
+    device ::metal::atomic<AT>* data,
+    long offset,
+    T value,
+    T (*op)(T, T)) {
+  static_assert(sizeof(AT) == sizeof(uint), "expected 32-bit atomic type");
+  auto ptr = reinterpret_cast<device ::metal::atomic<uint>*>(data) + offset;
+  auto old = ::metal::atomic_load_explicit(ptr, ::metal::memory_order_relaxed);
+  uint val;
+  do {
+    val = as_type<uint>(op(as_type<T>(old), value));
+  } while (!::metal::atomic_compare_exchange_weak_explicit(
+      ptr,
+      &old,
+      val,
+      ::metal::memory_order_relaxed,
+      ::metal::memory_order_relaxed));
+}
+
 template <>
 struct AtomicType<float> {
   using type = ::metal::atomic<float>;
   static inline void atomic_add(device type* data, long offset, float value) {
     ::metal::atomic_fetch_add_explicit(
         data + offset, value, ::metal::memory_order_relaxed);
+  }
+  static inline void atomic_binary_op(
+      device type* data,
+      long offset,
+      float value,
+      float (*op)(float, float)) {
+    atomic_binary_op_helper(data, offset, value, op);
   }
 };
 
@@ -24,6 +54,13 @@ struct AtomicType<int> {
   static inline void atomic_add(device type* data, long offset, int value) {
     ::metal::atomic_fetch_add_explicit(
         data + offset, value, ::metal::memory_order_relaxed);
+  }
+  static inline void atomic_binary_op(
+      device type* data,
+      long offset,
+      int value,
+      int (*op)(int, int)) {
+    atomic_binary_op_helper(data, offset, value, op);
   }
 };
 
@@ -35,6 +72,13 @@ static inline void atomic_add_helper(
     device ::metal::atomic<uint>* data,
     long offset,
     T value) {
+  // atomic<uint> requires 4-byte alignment; fix up misaligned pointers
+  auto addr = reinterpret_cast<ulong>(data);
+  auto misalign = (addr % alignof(::metal::atomic<uint>)) / sizeof(T);
+  data = reinterpret_cast<device ::metal::atomic<uint>*>(
+      reinterpret_cast<device char*>(data) - misalign * sizeof(T));
+  offset += misalign;
+
   constexpr auto elem_per_enum = sizeof(uint) / sizeof(T);
   auto ptr = data + (offset / elem_per_enum);
   auto old = ::metal::atomic_load_explicit(ptr, ::metal::memory_order_relaxed);
@@ -53,11 +97,50 @@ static inline void atomic_add_helper(
       ::metal::memory_order_relaxed));
 }
 
+template <typename T>
+static inline void atomic_binary_op_helper(
+    device ::metal::atomic<uint>* data,
+    long offset,
+    T value,
+    T (*Op)(T, T)) {
+  // atomic<uint> requires 4-byte alignment; fix up misaligned pointers
+  auto addr = reinterpret_cast<ulong>(data);
+  auto misalign = (addr % alignof(::metal::atomic<uint>)) / sizeof(T);
+  data = reinterpret_cast<device ::metal::atomic<uint>*>(
+      reinterpret_cast<device char*>(data) - misalign * sizeof(T));
+  offset += misalign;
+
+  constexpr auto elem_per_enum = sizeof(uint) / sizeof(T);
+  auto ptr = data + (offset / elem_per_enum);
+  auto old = ::metal::atomic_load_explicit(ptr, ::metal::memory_order_relaxed);
+  union {
+    uint i;
+    T t[elem_per_enum];
+  } val;
+  do {
+    val.i = old;
+    val.t[offset & (elem_per_enum - 1)] =
+        Op(val.t[offset & (elem_per_enum - 1)], value);
+  } while (!::metal::atomic_compare_exchange_weak_explicit(
+      ptr,
+      &old,
+      val.i,
+      ::metal::memory_order_relaxed,
+      ::metal::memory_order_relaxed));
+}
+
 template <>
 struct AtomicType<half> {
   using type = ::metal::atomic<uint>;
   static inline void atomic_add(device type* data, long offset, half value) {
     atomic_add_helper(data, offset, value);
+  }
+  static inline void atomic_binary_op(
+      device type* data,
+      long offset,
+      half value,
+      half (*op)(half, half)) {
+    atomic_binary_op_helper(data, offset, value, op);
   }
 };
 
@@ -67,6 +150,13 @@ struct AtomicType<short> {
   static inline void atomic_add(device type* data, long offset, short value) {
     atomic_add_helper(data, offset, value);
   }
+  static inline void atomic_binary_op(
+      device type* data,
+      long offset,
+      short value,
+      short (*op)(short, short)) {
+    atomic_binary_op_helper(data, offset, value, op);
+  }
 };
 
 template <>
@@ -74,6 +164,13 @@ struct AtomicType<char> {
   using type = ::metal::atomic<uint>;
   static inline void atomic_add(device type* data, long offset, char value) {
     atomic_add_helper(data, offset, value);
+  }
+  static inline void atomic_binary_op(
+      device type* data,
+      long offset,
+      char value,
+      char (*op)(char, char)) {
+    atomic_binary_op_helper(data, offset, value, op);
   }
 };
 
@@ -83,6 +180,13 @@ struct AtomicType<uchar> {
   static inline void atomic_add(device type* data, long offset, char value) {
     atomic_add_helper(data, offset, value);
   }
+  static inline void atomic_binary_op(
+      device type* data,
+      long offset,
+      uchar value,
+      uchar (*op)(uchar, uchar)) {
+    atomic_binary_op_helper(data, offset, value, op);
+  }
 };
 
 template <>
@@ -91,13 +195,21 @@ struct AtomicType<bfloat> {
   static inline void atomic_add(device type* data, long offset, bfloat value) {
     atomic_add_helper<bfloat>(data, offset, value);
   }
+  static inline void atomic_binary_op(
+      device type* data,
+      long offset,
+      bfloat value,
+      bfloat (*op)(bfloat, bfloat)) {
+    atomic_binary_op_helper(data, offset, value, op);
+  }
 };
 
-// Metal supports atomic_store_explicit for bools, but
-// sizeof(::metal::atomic_bool) is 4 Therefore it could not be used to
-// atomically modify unaligned memory, so fall back to compare and exchange
-// trick As accumulation over booleans are just or operation, do nothing if
-// value is false
+static inline bool true_op(bool, bool) {
+  return true;
+}
+
+// Accumulating booleans is an OR: skip false, otherwise OR in true via the
+// shared packed-CAS helper, which handles the sub-32-bit alignment fixup.
 template <>
 struct AtomicType<bool> {
   using type = ::metal::atomic<uint>;
@@ -105,22 +217,15 @@ struct AtomicType<bool> {
     if (!value) {
       return;
     }
-    auto ptr = data + (offset >> 2);
-    auto old =
-        ::metal::atomic_load_explicit(ptr, ::metal::memory_order_relaxed);
-    union {
-      uint i;
-      bool t[4];
-    } val;
-    do {
-      val.i = old;
-      val.t[offset & 3] = true;
-    } while (!::metal::atomic_compare_exchange_weak_explicit(
-        ptr,
-        &old,
-        val.i,
-        ::metal::memory_order_relaxed,
-        ::metal::memory_order_relaxed));
+    atomic_binary_op_helper<bool>(data, offset, true, true_op);
+  }
+  // Generic packed-CAS supports any bool op (AND for prod/amin, OR for amax).
+  static inline void atomic_binary_op(
+      device type* data,
+      long offset,
+      bool value,
+      bool (*op)(bool, bool)) {
+    atomic_binary_op_helper<bool>(data, offset, value, op);
   }
 };
 

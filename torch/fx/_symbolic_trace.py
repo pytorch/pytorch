@@ -1,24 +1,25 @@
-# mypy: allow-untyped-defs
 import builtins
 import collections
 import contextlib
 import copy
 import functools
+import importlib
 import inspect
 import logging
 import math
 import os
+import threading
 import warnings
-from collections.abc import Callable
+from collections.abc import Callable, Iterable, Iterator
 from itertools import chain
-from types import CodeType, FunctionType, ModuleType
-from typing import Any, get_args, NamedTuple, Optional, TypeAlias, Union
+from types import CodeType, FunctionType, ModuleType, TracebackType
+from typing import Any, get_args, NamedTuple, overload, ParamSpec, TypeAlias, TypeVar
 
 import torch
 import torch.utils._pytree as pytree
 from torch._C import ScriptObject  # type: ignore[attr-defined]
 from torch._library.fake_class_registry import FakeScriptObject
-from torch._library.opaque_object import is_opaque_reference_type, is_opaque_type
+from torch._library.opaque_object import is_custom_class, is_opaque_symbolic_type
 
 from ._compatibility import compatibility
 from ._lazy_graph_module import _make_graph_module
@@ -32,24 +33,28 @@ log = logging.getLogger(__name__)
 
 HAS_VARSTUFF = inspect.CO_VARARGS | inspect.CO_VARKEYWORDS
 
+_F = TypeVar("_F", bound=Callable[..., Any])
+_P = ParamSpec("_P")
+_T = TypeVar("_T")
+
 # These need to run in global scope to handle nested calls correctly
-_orig_module_call: Callable = torch.nn.Module.__call__
-_orig_module_getattr: Callable = torch.nn.Module.__getattr__
+_orig_module_call: Callable[..., Any] = torch.nn.Module.__call__
+_orig_module_getattr: Callable[..., Any] = torch.nn.Module.__getattr__
 
 _proxyable_classes: dict[type, None] = {}
 
-_is_fx_tracing_flag = False
+_is_fx_tracing_tls = threading.local()
 
-_ConstantAttributeType: TypeAlias = Union[
-    torch.Tensor, torch.ScriptObject, FakeScriptObject, pytree.TreeSpec
-]
+_ConstantAttributeType: TypeAlias = (
+    torch.Tensor | torch.ScriptObject | FakeScriptObject | pytree.TreeSpec
+)
 
 _constant_attribute_types = get_args(_ConstantAttributeType)
 
 
 # We only want to print this once to avoid flooding logs
 @functools.lru_cache
-def is_fx_tracing_warning():
+def is_fx_tracing_warning() -> None:
     log.warning(
         "is_fx_tracing will return true for both fx.symbolic_trace and "
         "torch.export. Please use "
@@ -58,13 +63,31 @@ def is_fx_tracing_warning():
     )
 
 
-def is_fx_tracing():
+def _set_is_fx_tracing(value: bool) -> None:
+    _is_fx_tracing_tls.flag = value
+
+
+def _get_is_fx_tracing() -> bool:
+    return getattr(_is_fx_tracing_tls, "flag", False)
+
+
+@contextlib.contextmanager
+def _is_fx_tracing_context(value: bool) -> Iterator[None]:
+    previous = _get_is_fx_tracing()
+    _set_is_fx_tracing(value)
+    try:
+        yield
+    finally:
+        _set_is_fx_tracing(previous)
+
+
+def is_fx_tracing() -> bool:
     is_fx_tracing_warning()
-    return _is_fx_tracing_flag
+    return _get_is_fx_tracing()
 
 
-def is_fx_symbolic_tracing():
-    return _is_fx_tracing_flag and not torch.compiler.is_compiling()
+def is_fx_symbolic_tracing() -> bool:
+    return _get_is_fx_tracing() and not torch.compiler.is_compiling()
 
 
 @compatibility(is_backward_compatible=True)
@@ -116,20 +139,22 @@ class ProxyableClassMeta(type):
     tracing.
     """
 
-    def __init__(cls, name, bases, attrs):
+    def __init__(
+        cls, name: str, bases: tuple[type, ...], attrs: dict[str, Any]
+    ) -> None:
         _proxyable_classes.setdefault(cls)
         super().__init__(name, bases, attrs)
 
-    def __call__(cls, *args, **kwargs):
+    def __call__(cls, *args: Any, **kwargs: Any) -> Any:
         instance = cls.__new__(cls)  # type: ignore[call-overload]
 
         if not is_fx_tracing():
             cls.__init__(instance, *args, **kwargs)  # type: ignore[misc]
             return instance
 
-        found_proxies = []
+        found_proxies: list[Proxy] = []
 
-        def check_proxy(a):
+        def check_proxy(a: object) -> None:
             if isinstance(a, Proxy):
                 found_proxies.append(a)
 
@@ -147,7 +172,7 @@ class ProxyableClassMeta(type):
 def _patch_function(fn: FunctionType, nargs: int) -> FunctionType:
     co = fn.__code__
     co_flags = co.co_flags & ~HAS_VARSTUFF
-    co_args: tuple
+    co_args: tuple[Any, ...]
     if hasattr(co, "co_qualname"):
         # Python-3.11+ code signature
         co_args = (
@@ -223,7 +248,7 @@ class PHBase:
     Object representing an input placeholder to `concrete_args`
     """
 
-    def __repr__(self):
+    def __repr__(self) -> str:
         return "PH"
 
 
@@ -236,14 +261,14 @@ class PHWithMeta(PHBase):
     Object representing an input placeholder to `concrete_args`
     """
 
-    def __init__(self, ph_key: Optional[str] = None):
+    def __init__(self, ph_key: str | None = None) -> None:
         super().__init__()
 
-        # Provide a hey for user to identify placeholder node during analysis
+        # Provide a key for user to identify placeholder node during analysis
         self.ph_key = ph_key
 
 
-def _transfer_attrs(fr, to):
+def _transfer_attrs(fr: object, to: object) -> None:
     for attr_name in dir(fr):
         attr_val = getattr(fr, attr_name)
         if (
@@ -272,14 +297,24 @@ class Tracer(TracerBase):
     in the docstrings of the methods on this class.
     """
 
+    #: When False (the default), a function registered with :func:`wrap` is a leaf
+    #: only under the name it was registered under, in the module that registered
+    #: it, with one wrapper per registration. When True, a function registered in
+    #: the module that defines it is also a leaf under every other global name a
+    #: scanned scope binds it to, e.g. ``from x import wrapped_fn``, and all its
+    #: names share one wrapper during a trace. Set it on a subclass, an instance, or
+    #: on ``torch.fx.Tracer`` itself for the whole process. A trace nested in
+    #: another one keeps the names the outer one patched, whatever either value.
+    wrap_aliases: bool = False
+
     # Not checking BC on this API because the default value for `autowrap_modules`
     # includes the local filepath to the `math` module, which would jitter
     # across machines.
     @compatibility(is_backward_compatible=True)
     def __init__(
         self,
-        autowrap_modules: tuple[ModuleType] = (math,),
-        autowrap_functions: tuple[Callable, ...] = (),
+        autowrap_modules: tuple[ModuleType, ...] = (math,),
+        autowrap_functions: tuple[Callable[..., Any], ...] = (),
         param_shapes_constant: bool = False,
     ) -> None:
         # This method's signature is overridden by the first line of this class'
@@ -291,7 +326,7 @@ class Tracer(TracerBase):
 
         Args:
 
-            autowrap_modules (Tuple[ModuleType]): defaults to `(math, )`,
+            autowrap_modules (Tuple[ModuleType, ...]): defaults to `(math, )`,
                 Python modules whose functions should be wrapped automatically
                 without needing to use fx.wrap(). Backward-compatibility for
                 this parameter is guaranteed.
@@ -310,6 +345,11 @@ class Tracer(TracerBase):
 
         super().__init__()
 
+        # A Tracer built inside another trace must not resolve lazy globals under it.
+        if CURRENT_PATCHER is not None:
+            for m in autowrap_modules:
+                _resolve_lazy_imports(CURRENT_PATCHER, m.__dict__)
+
         # Functions we will eagerly wrap when we see them while tracing
         # this captures both `math.sqrt()` and `from math import sqrt` automatically
         self._autowrap_function_ids: set[int] = {
@@ -326,7 +366,7 @@ class Tracer(TracerBase):
         self._autowrap_search: list[ModuleType] = list(autowrap_modules)
         self.param_shapes_constant = param_shapes_constant
 
-        self.submodule_paths: Optional[dict[torch.nn.Module, str]] = None
+        self.submodule_paths: dict[torch.nn.Module, str] | None = None
         self.root_module_name: str = ""
         # Maps the containing module's name to the operator name
         self.scope = Scope("", None)
@@ -335,6 +375,17 @@ class Tracer(TracerBase):
         self.num_calls: dict[str, int] = {}
         # Mapping of node name to module scope
         self.node_name_to_scope: dict[str, tuple[str, type]] = {}
+
+    @classmethod
+    def _graph_module_deserialization_tracer(cls, root: torch.nn.Module) -> "Tracer":
+        """Construct a tracer for replaying a serialized GraphModule.
+
+        GraphModule deserialization retraces generated forward code while treating
+        every submodule as a leaf. Tracers with required constructor arguments or
+        tracing-only behavior can override this hook. The reconstructed graph still
+        records the original tracer class.
+        """
+        return cls()
 
     _qualname_counter: dict[str, int] = collections.defaultdict(int)
 
@@ -423,9 +474,9 @@ class Tracer(TracerBase):
         # tensor value into a special attribute on the Module s.t. we can
         # retrieve it with a get_attr.
         if isinstance(a, _constant_attribute_types) or (
-            is_opaque_reference_type(type(a))
+            is_opaque_symbolic_type(type(a))
         ):
-            qualname: Optional[str] = self.tensor_attrs.get(a)
+            qualname: str | None = self.tensor_attrs.get(a)
 
             # Tensor was not found in the Module hierarchy, stow it away in a
             # special attribute and set the qualname to refer to that
@@ -436,7 +487,7 @@ class Tracer(TracerBase):
                     base_name = "_torchbind_obj"
                 elif isinstance(a, pytree.TreeSpec):
                     base_name = "_tree_spec_constant"
-                elif is_opaque_type(type(a)):
+                elif is_custom_class(type(a)):
                     base_name = "_opaque_obj"
                 else:
                     raise RuntimeError(
@@ -581,7 +632,9 @@ class Tracer(TracerBase):
         return ret_val
 
     @compatibility(is_backward_compatible=False)
-    def getattr(self, attr: str, attr_val: Any, parameter_proxy_cache: dict[str, Any]):
+    def getattr(
+        self, attr: str, attr_val: Any, parameter_proxy_cache: dict[str, Proxy]
+    ) -> Any:
         """
         Method that specifies the behavior of this ``Tracer`` when we call getattr
         on a call to an ``nn.Module`` instance.
@@ -605,8 +658,10 @@ class Tracer(TracerBase):
         """
 
         def maybe_get_proxy_for_attr(
-            attr_val, collection_to_search, parameter_proxy_cache
-        ):
+            attr_val: Any,
+            collection_to_search: Iterable[tuple[str, Any]],
+            parameter_proxy_cache: dict[str, Proxy],
+        ) -> Proxy | None:
             for n, p in collection_to_search:
                 if attr_val is p:
                     if n not in parameter_proxy_cache:
@@ -646,7 +701,12 @@ class Tracer(TracerBase):
 
     # This method will be refactored
     @compatibility(is_backward_compatible=False)
-    def create_args_for_root(self, root_fn, is_module, concrete_args=None):
+    def create_args_for_root(
+        self,
+        root_fn: Callable[..., Any],
+        is_module: bool,
+        concrete_args: dict[str, Any] | tuple[Any, ...] | None = None,
+    ) -> tuple[Any, list[Any]]:
         """
         Create ``placeholder`` nodes corresponding to the signature of the ``root``
         Module. This method introspects root's signature and emits those
@@ -708,7 +768,7 @@ class Tracer(TracerBase):
                 )
             concrete_args = dict(zip(arg_names, concrete_args))
 
-        def proxy_placeholder(name):
+        def proxy_placeholder(name: str) -> Any:
             return self._proxy_placeholder(name, concrete_args, sig, fn_for_analysis)
 
         args.extend(proxy_placeholder(names) for names in arg_names)
@@ -730,7 +790,11 @@ class Tracer(TracerBase):
                 _PyTreeInfo(orig_args[:total_args], in_spec, None)
             )
 
-            def flatten_fn(*args):
+            # TODO: annotate return type. inspect.get_annotations(flatten_fn)
+            # leaks the return annotation into the generated forward() code.
+            def flatten_fn(  # pyrefly: ignore[unannotated-parameter, unannotated-return]
+                *args: Any,
+            ):
                 tree_args = pytree.tree_unflatten(list(args), in_spec)
                 tree_out = root_fn(*tree_args)
                 out_args, out_spec = pytree.tree_flatten(tree_out)
@@ -750,8 +814,8 @@ class Tracer(TracerBase):
     @compatibility(is_backward_compatible=True)
     def trace(
         self,
-        root: Union[torch.nn.Module, Callable[..., Any]],
-        concrete_args: Optional[dict[str, Any]] = None,
+        root: torch.nn.Module | Callable[..., Any],
+        concrete_args: dict[str, Any] | None = None,
     ) -> Graph:
         """
         Trace ``root`` and return the corresponding FX ``Graph`` representation. ``root``
@@ -776,9 +840,8 @@ class Tracer(TracerBase):
 
             A ``Graph`` representing the semantics of the passed-in ``root``.
         """
-        global _is_fx_tracing_flag
-        old_is_fx_tracing_flag = _is_fx_tracing_flag
-        _is_fx_tracing_flag = True
+        old_is_fx_tracing_flag = _get_is_fx_tracing()
+        _set_is_fx_tracing(True)
         try:
             if isinstance(root, torch.nn.Module):
                 # do real recompilation for _LazyGraphModule before retracing since the trace
@@ -787,7 +850,9 @@ class Tracer(TracerBase):
                 # without this.
                 from torch.fx._lazy_graph_module import _LazyGraphModule
 
-                _LazyGraphModule.force_recompile(root)
+                _LazyGraphModule.force_recompile(
+                    root  # pyrefly: ignore[bad-argument-type]
+                )
 
                 self.root = root
 
@@ -804,7 +869,7 @@ class Tracer(TracerBase):
                 self.root = torch.nn.Module()
                 fn = root
 
-            tracer_cls: Optional[type[Tracer]] = getattr(self, "__class__", None)
+            tracer_cls: type[Tracer] | None = getattr(self, "__class__", None)
             self.graph = Graph(tracer_cls=tracer_cls)
             if hasattr(fn, "__code__"):
                 code = fn.__code__
@@ -823,7 +888,9 @@ class Tracer(TracerBase):
                 str,
             ] = {}
 
-            def collect_tensor_attrs(m: torch.nn.Module, prefix_atoms: list[str]):
+            def collect_tensor_attrs(
+                m: torch.nn.Module, prefix_atoms: list[str]
+            ) -> None:
                 for k, v in m.__dict__.items():
                     if isinstance(v, _constant_attribute_types):
                         self.tensor_attrs[v] = ".".join(prefix_atoms + [k])
@@ -836,6 +903,13 @@ class Tracer(TracerBase):
                 raise AssertionError(f"Expected FunctionType, got {type(fn)}")
 
             fn_globals = fn.__globals__  # run before it gets patched
+            # A deserialized GraphModule is re-traced through _CodeOnlyModule, whose
+            # forward FX generated, whichever loader compiled it (torch.package's too).
+            from .graph_module import _CodeOnlyModule
+
+            fn_is_generated = isinstance(root, _CodeOnlyModule) or _is_generated_code(
+                fn
+            )
             fn, args = self.create_args_for_root(
                 fn, isinstance(root, torch.nn.Module), concrete_args
             )
@@ -847,23 +921,30 @@ class Tracer(TracerBase):
             # Method dispatch on parameters is not recorded unless it's directly used.
             # Thus, we need to insert a proxy when __getattr__ requests a parameter.
             @functools.wraps(_orig_module_getattr)
-            def module_getattr_wrapper(mod, attr):
+            def module_getattr_wrapper(mod: torch.nn.Module, attr: str) -> Any:
                 attr_val = _orig_module_getattr(mod, attr)
                 return self.getattr(attr, attr_val, parameter_proxy_cache)
 
             @functools.wraps(_orig_module_call)
-            def module_call_wrapper(mod, *args, **kwargs):
-                def forward(*args, **kwargs):
+            def module_call_wrapper(
+                mod: torch.nn.Module, *args: Any, **kwargs: Any
+            ) -> Any:
+                def forward(*args: Any, **kwargs: Any) -> Any:
                     return _orig_module_call(mod, *args, **kwargs)
 
+                mod_forward = getattr(mod, "forward", mod)
                 _autowrap_check(
                     patcher,  # type: ignore[has-type]
-                    getattr(getattr(mod, "forward", mod), "__globals__", {}),
+                    getattr(mod_forward, "__globals__", {}),
                     self._autowrap_function_ids,
+                    scan_importable=not _is_generated_code(mod_forward),
                 )
                 return self.call_module(mod, forward, args, kwargs)
 
             with _new_patcher() as patcher:
+                # Resolve fn's lazy globals before patching, so a torch.fx.wrap their
+                # module bodies call applies to this trace.
+                _resolve_lazy_imports(patcher, fn_globals)
                 # allow duplicate patches to support the case of nested calls
                 patcher.patch_method(
                     torch.nn.Module,
@@ -877,8 +958,13 @@ class Tracer(TracerBase):
                     module_call_wrapper,
                     deduplicate=False,
                 )
-                _patch_wrapped_functions(patcher)
-                _autowrap_check(patcher, fn_globals, self._autowrap_function_ids)
+                _patch_wrapped_functions(patcher, aliases=self.wrap_aliases)
+                _autowrap_check(
+                    patcher,
+                    fn_globals,
+                    self._autowrap_function_ids,
+                    scan_importable=not fn_is_generated,
+                )
                 for module in self._autowrap_search:
                     _autowrap_check(
                         patcher, module.__dict__, self._autowrap_function_ids
@@ -904,10 +990,10 @@ class Tracer(TracerBase):
 
             raise
         finally:
-            _is_fx_tracing_flag = old_is_fx_tracing_flag
+            _set_is_fx_tracing(old_is_fx_tracing_flag)
         return self.graph
 
-    def __deepcopy__(self, memo):
+    def __deepcopy__(self, memo: dict[int, Any]) -> "Tracer":
         # _autowrap_search contains modules, which cannot be deepcopied.
         new_tracer = Tracer.__new__(Tracer)
 
@@ -921,11 +1007,17 @@ class Tracer(TracerBase):
 
         return new_tracer
 
-    def _proxy_placeholder(self, name, concrete_args, sig, fn_for_analysis):
+    def _proxy_placeholder(
+        self,
+        name: str,
+        concrete_args: dict[str, Any] | None,
+        sig: inspect.Signature,
+        fn_for_analysis: Callable[..., Any],
+    ) -> Any:
         if concrete_args is not None and name in concrete_args:
             cnt = 0
 
-            def replace_ph(x):
+            def replace_ph(x: object) -> object:
                 nonlocal cnt
                 cnt += 1
                 param = sig.parameters[name]
@@ -993,7 +1085,9 @@ class Tracer(TracerBase):
 # the purposes of the wrap() API.
 # We key by the globals dict id and function name to ensure we're wrapping a given
 # function only once.
-_wrapped_fns_to_patch: dict[tuple[int, str], dict] = {}
+_wrapped_fns_to_patch: dict[tuple[int, str], dict[str, Any]] = {}
+# The thread that registered each _wrapped_fns_to_patch entry.
+_wrapped_fn_threads: dict[tuple[int, str], int] = {}
 
 # List of methods on classes to wrap (class type, function name)
 # this currently only works for Tensor.* methods that aren't traced properly
@@ -1008,27 +1102,28 @@ if os.environ.get("FX_PATCH_GETITEM") == "1":
     _wrapped_methods_to_patch.append((torch.Tensor, "__getitem__"))
 
 
-def _find_proxy(*objects_to_search):
+def _find_proxy(*objects_to_search: object) -> Proxy | None:
     """
     Recursively search a data structure for a Proxy() and return it,
     return None if not found.
     """
     proxy = None
 
-    def find_proxy(x):
+    def find_proxy(x: object) -> None:
         nonlocal proxy
         if isinstance(x, Proxy):
             proxy = x
 
+    # pyrefly: ignore[bad-specialization]
     map_aggregate(objects_to_search, find_proxy)
     return proxy
 
 
-def _create_wrapped_func(orig_fn):
+def _create_wrapped_func(orig_fn: Callable[_P, _T]) -> Callable[_P, _T]:
     @functools.wraps(orig_fn)
-    def wrapped(*args, **kwargs):
+    def wrapped(*args: _P.args, **kwargs: _P.kwargs) -> Any:
         """
-        Given an closed-over ``orig_function`` to invoke, search the args and kwargs for
+        Given a closed-over ``orig_function`` to invoke, search the args and kwargs for
         a Proxy object. If there is one, emit a ``call_function`` node to preserve the
         call to this leaf function directly. Otherwise, just return the results of
         this function call, as this function is not being traced.
@@ -1042,14 +1137,18 @@ def _create_wrapped_func(orig_fn):
             return return_proxy
         return orig_fn(*args, **kwargs)
 
+    # Scripting a caller of a patched global, e.g. on another thread mid-trace,
+    # compiles orig_fn rather than this wrapper, whose globals are this module's.
+    if isinstance(orig_fn, FunctionType):
+        wrapped.__prepare_scriptable__ = lambda: orig_fn  # type: ignore[attr-defined]
     return wrapped
 
 
-def _create_wrapped_method(cls, name):
+def _create_wrapped_method(cls: type, name: str) -> Callable[..., Any]:
     orig_fn = getattr(cls, name)
 
     @functools.wraps(orig_fn)
-    def wrapped(*args, **kwargs):
+    def wrapped(*args: Any, **kwargs: Any) -> Any:
         """
         Search the args and kwargs for a Proxy object. If there is one,
         emit a ``call_method`` node to preserve the call to this method
@@ -1065,63 +1164,75 @@ def _create_wrapped_method(cls, name):
 
 
 class _PatchedFn(NamedTuple):
-    frame_dict: Any
+    frame_dict: Any  # dict[str, Any] for SetItem/Del, type for SetAttr
     fn_name: str
-    orig_fn: Any
-    new_fn: Any
+    orig_fn: Callable[..., Any] | None
+    new_fn: Callable[..., Any]
 
-    def revert(self):
+    def revert(self) -> None:
         raise NotImplementedError
 
-    def patch(self):
+    def patch(self) -> None:
         raise NotImplementedError
 
 
 class _PatchedFnSetItem(_PatchedFn):
-    def revert(self):
+    def revert(self) -> None:
         self.frame_dict[self.fn_name] = self.orig_fn
 
-    def patch(self):
+    def patch(self) -> None:
         self.frame_dict[self.fn_name] = self.new_fn
 
 
 class _PatchedFnDel(_PatchedFn):
-    def revert(self):
+    def revert(self) -> None:
         del self.frame_dict[self.fn_name]
 
-    def patch(self):
+    def patch(self) -> None:
         self.frame_dict[self.fn_name] = self.new_fn
 
 
 class _PatchedFnSetAttr(_PatchedFn):
-    def revert(self):
+    def revert(self) -> None:
         setattr(self.frame_dict, self.fn_name, self.orig_fn)
 
-    def patch(self):
+    def patch(self) -> None:
         setattr(self.frame_dict, self.fn_name, self.new_fn)
 
 
 class _Patcher:
-    def __init__(self) -> None:
+    def __init__(self, outer: "_Patcher | None" = None) -> None:
         super().__init__()
         self.patches_made: list[_PatchedFn] = []
         self.visited: set[int] = set()
+        # wrap_aliases only: id of each function torch.fx.wrap registered => its
+        # wrapper in this trace. _patch_wrapped_functions binds it to the registered
+        # names it patches; _autowrap_check, for ids in importable_fn_ids, to the
+        # other names it patches.
+        self.wrapped_fns: dict[int, Callable[..., Any]] = {}
+        # ids of those registered in the module that defines them; _autowrap_check
+        # also wraps their other names (aliases, from-imports).
+        self.importable_fn_ids: set[int] = set()
+        # The patcher of the trace this one is nested in, if any.
+        self.outer = outer
+        # Open _maybe_revert_all_patches windows; only the outermost one reverts.
+        self.revert_depth = 0
 
     def patch(
         self,
         frame_dict: dict[str, Any],
         name: str,
-        new_fn: Callable,
+        new_fn: Callable[..., Any],
         deduplicate: bool = True,
-    ):
+    ) -> None:
         """
         Replace frame_dict[name] with new_fn until we exit the context manager.
         """
-        new_fn.__fx_already_patched = deduplicate  # type: ignore[attr-defined]
+        new_fn._fx_already_patched = deduplicate  # type: ignore[attr-defined]
         if name not in frame_dict and hasattr(builtins, name):
             self.patches_made.append(_PatchedFnDel(frame_dict, name, None, new_fn))
             self.patches_made[-1].patch()
-        elif getattr(frame_dict[name], "__fx_already_patched", False):
+        elif getattr(frame_dict[name], "_fx_already_patched", False):
             return  # already patched, no need to do it again
         else:
             self.patches_made.append(
@@ -1130,19 +1241,19 @@ class _Patcher:
             self.patches_made[-1].patch()
 
     def patch_method(
-        self, cls: type, name: str, new_fn: Callable, deduplicate: bool = True
-    ):
+        self, cls: type, name: str, new_fn: Callable[..., Any], deduplicate: bool = True
+    ) -> None:
         """
         Replace object_or_dict.name with new_fn until we exit the context manager.
         """
-        new_fn.__fx_already_patched = deduplicate  # type: ignore[attr-defined]
+        new_fn._fx_already_patched = deduplicate  # type: ignore[attr-defined]
         orig_fn = getattr(cls, name)
-        if getattr(orig_fn, "__fx_already_patched", False):
+        if getattr(orig_fn, "_fx_already_patched", False):
             return  # already patched, no need to do it again
         self.patches_made.append(_PatchedFnSetAttr(cls, name, orig_fn, new_fn))
         self.patches_made[-1].patch()
 
-    def visit_once(self, thing: Any):
+    def visit_once(self, thing: object) -> bool:
         """Return True on the first call to with thing, otherwise false"""
         idx = id(thing)
         if idx in self.visited:
@@ -1150,7 +1261,7 @@ class _Patcher:
         self.visited.add(idx)
         return True
 
-    def revert_all_patches(self):
+    def revert_all_patches(self) -> list[_PatchedFn]:
         """
         Remove all the stored patcheds. It doesn't modify patches_made.
         """
@@ -1158,7 +1269,7 @@ class _Patcher:
             patch.revert()
         return self.patches_made
 
-    def reapply_all_patches(self):
+    def reapply_all_patches(self) -> list[_PatchedFn]:
         """
         Patch all the stored patcheds. It doesn't modify patches_made.
         """
@@ -1166,10 +1277,15 @@ class _Patcher:
             patch.patch()
         return self.patches_made
 
-    def __enter__(self):
+    def __enter__(self) -> "_Patcher":
         return self
 
-    def __exit__(self, exc_type, exc_val, exc_tb):
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_val: BaseException | None,
+        exc_tb: TracebackType | None,
+    ) -> None:
         """
         Undo all the changes made via self.patch() and self.patch_method()
         """
@@ -1177,17 +1293,19 @@ class _Patcher:
             # unpatch in reverse order to handle duplicates correctly
             self.patches_made.pop().revert()
         self.visited.clear()
+        self.wrapped_fns.clear()
+        self.importable_fn_ids.clear()
 
 
-CURRENT_PATCHER: Optional[_Patcher] = None
+CURRENT_PATCHER: _Patcher | None = None
 
 
 @contextlib.contextmanager
-def _new_patcher():
+def _new_patcher() -> Iterator[_Patcher]:
     global CURRENT_PATCHER
     prior_patcher = CURRENT_PATCHER
     try:
-        CURRENT_PATCHER = _Patcher()
+        CURRENT_PATCHER = _Patcher(outer=prior_patcher)
         yield CURRENT_PATCHER
     finally:
         # Clear all the patches made by when using current patcher.
@@ -1198,16 +1316,27 @@ def _new_patcher():
 
 
 @contextlib.contextmanager
-def _maybe_revert_all_patches():
-    current_patcher = CURRENT_PATCHER
+def _maybe_revert_all_patches(patcher: _Patcher | None = None) -> Iterator[None]:
+    current_patcher = CURRENT_PATCHER if patcher is None else patcher
+    # A nested window, e.g. Dynamo compiling from a lazy import FX resolves, finds
+    # the patches already reverted and leaves reapplying them to the outer one.
+    if current_patcher is not None and current_patcher.revert_depth > 0:
+        current_patcher.revert_depth += 1
+        try:
+            yield
+        finally:
+            current_patcher.revert_depth -= 1
+        return
     patches_made = None
     patches_removed = None
     try:
         if current_patcher is not None:
+            current_patcher.revert_depth += 1
             patches_removed = current_patcher.revert_all_patches()
         yield
     finally:
         if current_patcher is not None:
+            current_patcher.revert_depth -= 1
             patches_made = current_patcher.reapply_all_patches()
         if patches_made != patches_removed:
             raise AssertionError(
@@ -1215,41 +1344,160 @@ def _maybe_revert_all_patches():
             )
 
 
-def _patch_wrapped_functions(patcher: _Patcher):
+def _resolve_lazy_imports(
+    patcher: _Patcher, frame_dict: dict[str, Any], names: Iterable[str] | None = None
+) -> None:
+    """Resolve the unresolved lazy imports among ``names`` (default: every global of
+    ``frame_dict``) with the patches of ``patcher``, and of every trace it is nested
+    in, reverted.
+
+    Reading an unresolved lazy import runs its module body, which must not see the
+    globals FX patches mid-trace or FX's tracing flag. This covers only the scopes FX
+    scans (the traced function's globals, the autowrap modules, the wrapped names and
+    each called submodule's ``forward.__globals__``); a lazy global read by any other
+    code during the trace still resolves under FX's patches.
+    ``importlib.is_lazy_import`` exists only on PEP 690-style lazy-import runtimes
+    (e.g. Cinder).
     """
-    Go through ``_wrapped_fn_patch_table`` and, for each frame object, wrap
+    is_lazy_import = getattr(importlib, "is_lazy_import", None)
+    if is_lazy_import is None:
+        return
+    lazy_names = [
+        name
+        for name in (frame_dict if names is None else names)
+        if name in frame_dict and is_lazy_import(frame_dict, name)
+    ]
+    if not lazy_names:
+        return
+    with contextlib.ExitStack() as stack:
+        stack.enter_context(_is_fx_tracing_context(False))
+        # Innermost first: a nested patcher recorded the outer one's wrappers as the
+        # originals it restores. A patcher whose patches are already reverted (Dynamo
+        # compiling inside the trace) is left as it is.
+        current: _Patcher | None = patcher
+        while current is not None:
+            stack.enter_context(_maybe_revert_all_patches(current))
+            current = current.outer
+        for name in lazy_names:
+            _ = frame_dict[name]
+
+
+def _is_defined_in(fn: Callable[..., Any], frame_dict: dict[str, Any]) -> bool:
+    """Whether ``fn``, or a function on its ``__wrapped__`` chain (decorators using
+    ``functools.wraps``), was defined in the module whose globals are ``frame_dict``."""
+
+    def defined_here(f: Callable[..., Any]) -> bool:
+        return getattr(f, "__globals__", None) is frame_dict
+
+    try:
+        return defined_here(inspect.unwrap(fn, stop=defined_here))
+    except ValueError:  # a __wrapped__ cycle, or a chain past the recursion limit
+        return False
+
+
+def _patch_wrapped_functions(patcher: _Patcher, *, aliases: bool | None = None) -> None:
+    """
+    Go through ``_wrapped_fns_to_patch`` and, for each frame object, wrap
     the listed global functions in the `_create_wrapped_func` wrapper.
+    If ``aliases`` (default: ``Tracer.wrap_aliases``), also record the functions
+    registered in the module that defines them, so that ``_autowrap_check`` wraps
+    their other names too. The default reads the class attribute on ``Tracer``
+    itself, so an override of ``Tracer.trace`` that calls this helper must pass
+    ``aliases=self.wrap_aliases`` to honour a value set on its subclass or instance.
     """
-    for (_, name), frame_dict in _wrapped_fns_to_patch.copy().items():
-        if name not in frame_dict and hasattr(builtins, name):
-            orig_fn = getattr(builtins, name)
-        else:
-            orig_fn = frame_dict[name]
-        patcher.patch(frame_dict, name, _create_wrapped_func(orig_fn))
+    if aliases is None:
+        aliases = Tracer.wrap_aliases
+    this_thread = threading.get_ident()
+    patched: set[tuple[int, str]] = set()
+    pending = list(_wrapped_fns_to_patch)
+    while pending:
+        for key in pending:
+            patched.add(key)
+            frame_dict = _wrapped_fns_to_patch[key]
+            name = key[1]
+            _resolve_lazy_imports(patcher, frame_dict, (name,))
+            if name in frame_dict:
+                orig_fn = frame_dict[name]
+            elif hasattr(builtins, name):
+                orig_fn = getattr(builtins, name)
+            else:
+                # Its module body has not defined it yet, e.g. one another thread is
+                # running.
+                continue
+            if not aliases:  # one wrapper per registration
+                patcher.patch(frame_dict, name, _create_wrapped_func(orig_fn))
+                continue
+            defined_fn = orig_fn
+            if getattr(defined_fn, "_fx_already_patched", False):
+                # A nested trace finds the enclosing trace's wrapper here. The default
+                # covers a MagicMock, which answers _fx_already_patched but raises
+                # AttributeError for the dunder __wrapped__.
+                defined_fn = getattr(defined_fn, "__wrapped__", defined_fn)
+            # One wrapper per function, whichever names and modules register it.
+            wrapper = patcher.wrapped_fns.get(id(defined_fn))
+            if wrapper is None:
+                wrapper = _create_wrapped_func(orig_fn)
+            patcher.patch(frame_dict, name, wrapper)
+            patcher.wrapped_fns.setdefault(id(defined_fn), frame_dict[name])
+            if _is_defined_in(defined_fn, frame_dict):
+                patcher.importable_fn_ids.add(id(defined_fn))
+        # A module body _resolve_lazy_imports ran may have registered more wraps.
+        # Another thread's body may still be running, e.g. about to script a caller
+        # of the name it just registered, so leave its registrations alone.
+        pending = [
+            k
+            for k in list(_wrapped_fns_to_patch)
+            if k not in patched and _wrapped_fn_threads.get(k) == this_thread
+        ]
 
     for cls, name in _wrapped_methods_to_patch:
         patcher.patch_method(cls, name, _create_wrapped_method(cls, name))
 
 
+def _is_generated_code(fn: object) -> bool:
+    """Whether ``fn`` was compiled from source FX's loader holds: a GraphModule's
+    ``forward``, as ``recompile`` or a pickle load builds it. Its globals bind each
+    call_function target under a global name, and codegen already re-registers with
+    :func:`wrap` the names of nodes a trace leafed, so the scan for other names of
+    wrapped functions skips those globals: a re-trace leafs what the first trace
+    leafed, as before. Ordinary code that shares those globals is scanned as the
+    first visitor of the dict decides."""
+    from .graph_module import _loader
+
+    filename = getattr(getattr(fn, "__code__", None), "co_filename", None)
+    return filename is not None and filename in _loader.eval_cache
+
+
 def _autowrap_check(
-    patcher: _Patcher, frame_dict: dict[str, Any], function_ids: set[int]
-):
+    patcher: _Patcher,
+    frame_dict: dict[str, Any],
+    function_ids: set[int],
+    *,
+    scan_importable: bool = True,
+) -> None:
     """
     Some methods, like `math.sqrt` are common enough we want to automatically wrap them as we see them.
-    This method searches a scope for them and patches them if found.
+    This method searches a scope for them and patches them if found, along with any
+    other name bound to a function in ``patcher.importable_fn_ids`` (e.g.
+    ``from x import wrapped_fn``) unless ``scan_importable`` is False.
     """
     if patcher.visit_once(frame_dict):
+        _resolve_lazy_imports(patcher, frame_dict)
         for name, value in frame_dict.items():
-            if (
-                not name.startswith("_")
-                and callable(value)
-                and id(value) in function_ids
-            ):
+            if not callable(value):
+                continue
+            if scan_importable and id(value) in patcher.importable_fn_ids:
+                patcher.patch(frame_dict, name, patcher.wrapped_fns[id(value)])
+            elif not name.startswith("_") and id(value) in function_ids:
                 patcher.patch(frame_dict, name, _create_wrapped_func(value))
 
 
+@overload
+def wrap(fn_or_name: _F) -> _F: ...
+@overload
+def wrap(fn_or_name: str) -> str: ...
 @compatibility(is_backward_compatible=True)
-def wrap(fn_or_name: Union[str, Callable]):
+def wrap(fn_or_name: str | Callable[..., Any]) -> str | Callable[..., Any]:
     """
     This function can be called at module-level scope to register fn_or_name as a "leaf function".
     A "leaf function" will be preserved as a CallFunction node in the FX trace instead of being
@@ -1279,6 +1527,27 @@ def wrap(fn_or_name: Union[str, Callable]):
     "leaf modules", that is, they are functions that are left as calls in the FX trace
     rather than traced through.
 
+    The function is a leaf only under the name it was registered under, in the
+    module that registered it: by default, another module's
+    ``from foo.bar.baz import my_custom_function`` binding is traced through. To
+    also leaf it under its other names, set :attr:`Tracer.wrap_aliases` to True on a
+    ``Tracer`` subclass or instance, or on ``torch.fx.Tracer`` for the whole process.
+
+    With ``wrap_aliases``, a function wrapped in the module that defines it is also a
+    leaf under any other global name bound to it in a scope the trace scans: an alias
+    in its own module, or a from-import under any name elsewhere. The trace scans the
+    traced function's globals and the tracer's ``autowrap_modules`` when it starts,
+    and a submodule's ``forward`` globals when that submodule is first called, so a
+    call made from those globals before then is traced through. "Defines" looks
+    through decorators that set ``__wrapped__`` (``functools.wraps``, so
+    ``torch.no_grad()`` and ``functools.cache`` too). If only modules that imported a
+    function wrap it, it is a leaf only under the names they registered. During such
+    a trace, the names leafed for a function registered in its defining module all
+    hold one wrapper, so those names stay identical (``a is b``), except in a trace
+    nested in one without ``wrap_aliases``: it keeps that trace's wrappers. A
+    reference taken another way (an attribute set in ``__init__``, a dict key, a
+    default argument or a closure) still holds the original function.
+
     Args:
 
         fn_or_name (Union[str, Callable]): The function or name of the global function to insert into the
@@ -1303,24 +1572,33 @@ def wrap(fn_or_name: Union[str, Callable]):
         fn_name = fn_or_name
 
     currentframe = inspect.currentframe()
-    if currentframe is None:
-        raise AssertionError("inspect.currentframe() returned None")
-    f = currentframe.f_back
-    if f is None:
-        raise AssertionError("currentframe.f_back is None")
-    if f.f_code.co_name != "<module>":
-        raise NotImplementedError("wrap must be called at the top level of a module")
+    f = None
+    try:
+        if currentframe is None:
+            raise AssertionError("inspect.currentframe() returned None")
+        f = currentframe.f_back
+        if f is None:
+            raise AssertionError("currentframe.f_back is None")
+        if f.f_code.co_name != "<module>":
+            raise NotImplementedError(
+                "wrap must be called at the top level of a module"
+            )
 
-    # consider implementing Callable version of this via _autowrap_function_ids / _autowrap_search
-    # semantics would be slightly different, but would add support `from x import wrapped_function`
-    _wrapped_fns_to_patch[(id(f.f_globals), fn_name)] = f.f_globals
+        key = (id(f.f_globals), fn_name)
+        _wrapped_fn_threads[key] = threading.get_ident()
+        _wrapped_fns_to_patch[key] = f.f_globals
+    finally:
+        # Holding our own frame in a local makes a reference cycle that keeps the
+        # entire calling stack (and its tensors) alive until the next gc. That stack
+        # is deep when the module is first imported lazily from inside a running op.
+        del currentframe, f
     return fn_or_name
 
 
 @compatibility(is_backward_compatible=True)
 def symbolic_trace(
-    root: Union[torch.nn.Module, Callable[..., Any]],
-    concrete_args: Optional[dict[str, Any]] = None,
+    root: torch.nn.Module | Callable[..., Any],
+    concrete_args: dict[str, Any] | None = None,
 ) -> GraphModule:
     """
     Symbolic tracing API
@@ -1382,6 +1660,6 @@ def symbolic_trace(
 
 
 @wrap
-def _assert_is_none(value, msg):
+def _assert_is_none(value: object, msg: str) -> None:
     if value is not None:
         raise AssertionError(msg)

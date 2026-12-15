@@ -42,7 +42,7 @@ dcgan,pass,6
 
 
 
-demucs,pass,9
+demucs,pass,10
 
 
 
@@ -130,10 +130,6 @@ phlippe_resnet,pass,6
 
 
 
-pytorch_CycleGAN_and_pix2pix,pass,6
-
-
-
 pytorch_stargan,pass,6
 
 
@@ -186,7 +182,7 @@ torchrec_dlrm,pass,6
 
 
 
-tts_angular,pass,9
+tts_angular,pass,12
 
 
 
@@ -194,7 +190,7 @@ vgg16,pass,6
 
 
 
-vision_maskrcnn,fail_to_run,37
+vision_maskrcnn,fail_to_run,33
 
 
 

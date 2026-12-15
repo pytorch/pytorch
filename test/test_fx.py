@@ -8,6 +8,7 @@ import contextlib
 import copy
 import gc
 import functools
+import importlib
 import inspect
 import io
 import math
@@ -15,18 +16,25 @@ import numbers
 import operator
 import os
 import pickle
+import subprocess
 import sys
+import threading
 import traceback
 import types
 import typing
 import unittest
+import unittest.mock
 import weakref
 import warnings
 from math import sqrt
 from torch.multiprocessing import Process
 from torch.testing import FileCheck
 from torch.testing._internal.common_methods_invocations import op_db
-from torch.testing._internal.common_device_type import ops, onlyCPU, instantiate_device_type_tests
+from torch.testing._internal.common_device_type import (
+    instantiate_device_type_tests,
+    ops,
+    preserves_device_selection,
+)
 import torch.utils._pytree as pytree
 import torch.fx._pytree as fx_pytree
 from torch.fx import symbolic_trace, Proxy, Node, GraphModule, Interpreter, Tracer, Transformer, Graph, wrap, PH, CodeGen
@@ -37,7 +45,7 @@ from torch.fx.experimental.rewriter import RewritingTracer
 from torch.fx.operator_schemas import get_signature_for_torch_op
 from copy import deepcopy
 from collections import namedtuple
-from typing import Any, NamedTuple, Optional, Union
+from typing import Any, NamedTuple
 from collections.abc import Callable
 
 import torch
@@ -52,11 +60,18 @@ from fx.test_fx_const_fold import TestConstFold  # noqa: F401
 from fx.test_fx_param_shape_control_flow import (  # noqa: F401
     TestConstParamShapeInControlFlow,
 )
+from fx.test_fx_split import (  # noqa: F401
+    TestFXSplit,
+    TestSplitByTags,
+    TestSplitOutputType,
+)
+from fx.test_fx_traceback import TestFXNodeSource  # noqa: F401
 
 from fx.test_gradual_type import (  # noqa: F401  # noqa: F401
     AnnotationsTest,
     TypeCheckerTest,
 )
+from fx.test_hop_schema_pickle import TestHopSchemaPickle  # noqa: F401
 from fx.test_matcher_utils import TestMatcher  # noqa: F401
 from fx.test_opaque_infrastructure import TestOpaqueInfrastructure  # noqa: F401
 from fx.test_pass_infra import TestPassManager  # noqa: F401
@@ -66,13 +81,21 @@ from torch.fx._compatibility import _BACK_COMPAT_OBJECTS, _MARKED_WITH_COMPATIBI
 from torch.fx._symbolic_trace import PHBase, PHWithMeta
 
 from torch.fx.proxy import TraceError
+from torch.testing._internal.common_cuda import blas_library_context
 from torch.testing._internal.common_utils import (
     find_library_location,
+    HardwareClassification,
     IS_FBCODE,
     IS_MACOS,
+    IS_ARM64,
+    IS_LINUX,
+    IS_CPU_CAPABILITY_SVE256,
     IS_WINDOWS,
+    TEST_WITH_CROSSREF,
     run_tests,
     skipIfTorchDynamo,
+    xfailIf,
+    xfailIfNoAcceleratorTriton,
 )
 from torch.testing._internal.jit_utils import JitTestCase
 
@@ -175,12 +198,6 @@ real_a_lifed_leaf = a_lifted_leaf
 real_a_lifed_leaf2 = a_lifted_leaf2
 _sqrt = sqrt
 
-wrap("wrapper_fn")
-
-
-def wrapper_fn(x):
-    return torch.foo(x)
-
 
 class Pair(NamedTuple):
     x: torch.Tensor
@@ -206,6 +223,13 @@ class Add(torch.nn.Module):
 @torch.fx.wrap
 def side_effect_func(x: torch.Tensor):
     print(x)
+
+
+@torch.fx.wrap
+def wrapped_optional_typing_dict(
+    value: dict[int, tuple[torch.Tensor, torch.Tensor]] | None,
+):
+    return value
 
 
 def _enrich_profiler_traces(prof):
@@ -238,7 +262,34 @@ def _enrich_profiler_traces(prof):
         return actual_traces
 
 
+def _parse_profiler_trace_lines(traces: str) -> list[tuple[str, str, str]]:
+    lines = []
+    for line in traces.splitlines():
+        if not line:
+            continue
+        event_part, rest = line.split(" node=", 1)
+        event = event_part.removeprefix("event=")
+        node, stack_trace = rest.split(" stack_trace=", 1)
+        lines.append((event, node, stack_trace))
+    return lines
+
+
+def _normalize_xpu_profiler_traces(traces: str) -> str:
+    r"""Canonicalize UR launch names; drop other UR/ZE calls and profiler overhead."""
+    lines = []
+    for event, node, stack in _parse_profiler_trace_lines(traces):
+        # UR launch names vary across runtime versions.
+        if event.startswith("urEnqueueKernelLaunch"):
+            event = "urEnqueueKernelLaunch"
+        elif event.startswith(("ze", "ur")) or event == "Instrumentation":
+            continue
+        lines.append(f"event={event} node={node} stack_trace={stack}")
+    return "\n".join(lines)
+
+
 class TestFX(JitTestCase):
+    hw_classification = HardwareClassification.GENERIC
+
     def setUp(self):
         super().setUp()
         # Checking for mutable operations while tracing is feature flagged
@@ -294,8 +345,6 @@ class TestFX(JitTestCase):
         m = MyModule()
         gm = symbolic_trace(m)
 
-        ms = torch.jit.script(gm)
-
         class M2(torch.nn.Module):
             def forward(self, A):
                 m, idx = torch.max(A, 0)
@@ -344,6 +393,101 @@ class TestFX(JitTestCase):
         x, y = torch.rand(1), torch.rand(1)
         self.assertEqual(torch.sin(x + y), gm(x, y))
 
+    def test_codegen_with_invalid_keyword_arguments(self):
+        for name in ("from", "not-an-identifier"):
+            with self.subTest(name=name):
+                graph = torch.fx.Graph()
+                result = graph.call_function(dict, kwargs={name: 1})
+                graph.output(result)
+                gm = GraphModule(torch.nn.Module(), graph)
+
+                self.assertEqual(gm(), {name: 1})
+                self.assertIn(f"**{{{name!r}: 1}}", gm.code)
+
+    def test_boxed_codegen_with_invalid_keyword_argument(self):
+        def boxed_call(values, **kwargs):
+            return values[0] + kwargs["from"]
+
+        graph = torch.fx.Graph()
+        value = graph.placeholder("value")
+        result = graph.call_function(boxed_call, ([value],), {"from": 2})
+        result.meta["boxed_arg_indices"] = (0,)
+        graph.output(result)
+        gm = GraphModule(torch.nn.Module(), graph)
+
+        self.assertEqual(gm(1), 3)
+        self.assertIn("**{'from': 2}", gm.code)
+
+    def test_tuple_return_annotation_for_schemas(self):
+
+        # Target an op that returns multiple tensors (e.g., var_mean)
+        op = torch.ops.aten.var_mean.default
+
+        # get_signature_for_torch_op returns a list of signatures
+        sigs = get_signature_for_torch_op(op)
+        self.assertTrue(len(sigs) > 0, "Expected at least one signature")
+
+        # Grab the first signature schema
+        sig = sigs[0]
+        ret_ann = sig.return_annotation
+
+        # 1. Ensure it's not a raw Python tuple (The bug you fixed)
+        self.assertNotEqual(
+            type(ret_ann), tuple,
+            "return_annotation should be a generic type hint, not a raw tuple of types"
+        )
+
+        # 2. Ensure it resolves to a proper tuple typing origin (tuple or typing.Tuple)
+        origin = getattr(ret_ann, "__origin__", None)
+        self.assertIn(
+            origin, (tuple, tuple),
+            f"Expected tuple or typing.Tuple origin, got {origin}"
+        )
+
+        # 3. Ensure the inner arguments are properly set to torch.Tensor
+        args = getattr(ret_ann, "__args__", None)
+        self.assertIsNotNone(args, "Tuple annotation must have __args__")
+        self.assertTrue(
+            all(issubclass(a, torch.Tensor) for a in args),
+            "Inner tuple arguments should be subclass of torch.Tensor"
+        )
+
+    def test_boxed_arg_indices_codegen(self):
+        def multi_boxed_call(left, passthrough, right):
+            return left[0] + left[1] + passthrough + right[0]
+
+        graph = torch.fx.Graph()
+        a = graph.placeholder("a")
+        b = graph.placeholder("b")
+        c = graph.placeholder("c")
+        d = graph.placeholder("d")
+        out = graph.call_function(multi_boxed_call, ([a, b], c, [d]))
+        out.meta["boxed_arg_indices"] = (0, 2)
+        graph.output(out)
+        gm = GraphModule(torch.nn.Module(), graph)
+
+        self.assertEqual(gm(1, 2, 3, 4), 10)
+        self.assertIn("multi_boxed_call_boxed_arg_0 = [a, b]", gm.code)
+        self.assertIn("multi_boxed_call_boxed_arg_2 = [d];  a = b = d = None", gm.code)
+        self.assertRegex(
+            gm.code,
+            r"multi_boxed_call\(multi_boxed_call_boxed_arg_0, c, multi_boxed_call_boxed_arg_2\)",
+        )
+        boxed_arg_cleanup = "multi_boxed_call_boxed_arg_0 = multi_boxed_call_boxed_arg_2 = None"
+        self.assertIn(boxed_arg_cleanup, gm.code)
+
+        graph = torch.fx.Graph()
+        a = graph.placeholder("a")
+        b = graph.placeholder("b")
+        out = graph.call_function(multi_boxed_call, ([a, b], a, [b]))
+        out.meta["boxed_arg_indices"] = (0, 2)
+        graph.output(out)
+        gm = GraphModule(torch.nn.Module(), graph)
+
+        self.assertEqual(gm(1, 2), 6)
+        self.assertIn("multi_boxed_call_boxed_arg_2 = [b];  b = None", gm.code)
+        self.assertNotIn("a = b = None", gm.code)
+
     def test_args_kwargs(self):
         class T(torch.nn.Module):
             def forward(self, *args, **kwargs):
@@ -370,7 +514,7 @@ class TestFX(JitTestCase):
 
     def test_args_kwargs_no_self(self):
         class T(torch.nn.Module):
-            def forward(*args, **kwargs):  # noqa: B902
+            def forward(*args, **kwargs):
                 self = args[0]
                 return torch.relu(args[1])
 
@@ -451,11 +595,11 @@ class TestFX(JitTestCase):
             def create_node(
                 self,
                 kind: str,
-                target: Union[str, Callable],
+                target: str | Callable,
                 args: tuple[Argument, ...],
                 kwargs: dict[str, Any],
-                name: Optional[str] = None,
-                type_expr: Optional[Any] = None,
+                name: str | None = None,
+                type_expr: Any | None = None,
             ) -> Node:
                 name = target if isinstance(target, str) else torch.typename(target)
                 if name[-1] == "_":
@@ -555,7 +699,7 @@ class TestFX(JitTestCase):
         self.assertIn("wrapped_via_decorator", m.code)
         self.assertEqual(m(0), 1)
         self.assertIs(wrapped_via_decorator, real_wrapped_via_decorator)
-        self.assertFalse(hasattr(wrapped_via_decorator, "__fx_already_patched"))
+        self.assertFalse(hasattr(wrapped_via_decorator, "_fx_already_patched"))
 
     def test_wrapped_via_decorator_and_transformed(self):
         self.assertEqual(wrapped_via_decorator(0), 1)
@@ -567,13 +711,13 @@ class TestFX(JitTestCase):
         self.assertIn("wrapped_via_decorator", m.code)
         self.assertEqual(m(0), 1)
         self.assertIs(wrapped_via_decorator, real_wrapped_via_decorator)
-        self.assertFalse(hasattr(wrapped_via_decorator, "__fx_already_patched"))
+        self.assertFalse(hasattr(wrapped_via_decorator, "_fx_already_patched"))
 
         transformed = torch.fx.Transformer(m).transform()
         self.assertIn("wrapped_via_decorator", transformed.code)
         self.assertEqual(transformed(0), 1)
         self.assertIs(wrapped_via_decorator, real_wrapped_via_decorator)
-        self.assertFalse(hasattr(wrapped_via_decorator, "__fx_already_patched"))
+        self.assertFalse(hasattr(wrapped_via_decorator, "_fx_already_patched"))
 
     def test_wrap_with_submodule(self):
         class M(torch.nn.Module):
@@ -604,6 +748,18 @@ class TestFX(JitTestCase):
         self.assertIn("wrapped_via_decorator", retraced.code)
         self.assertEqual(retraced(0), 1)
 
+    def test_wrapped_trace_while_already_patched(self):
+        def to_trace(y):
+            return wrapped_via_decorator(y)
+
+        with torch.fx._symbolic_trace._Patcher() as patcher:
+            torch.fx._symbolic_trace._patch_wrapped_functions(patcher)
+            m = symbolic_trace(to_trace)
+
+        targets = [n.target for n in m.graph.nodes if n.op == "call_function"]
+        self.assertEqual(targets, [real_wrapped_via_decorator])
+        self.assertEqual(m(0), 1)
+
     def test_wrap_decorated_function(self):
         def to_trace(y):
             return wrapped_decorated_fn(y)
@@ -611,6 +767,458 @@ class TestFX(JitTestCase):
         m = symbolic_trace(to_trace)
         self.assertIn("wrapped_decorated_fn", m.code)
         self.assertEqual(m(1), 1)
+
+    def test_wrap_does_not_keep_caller_frames_alive(self):
+        # A module can be imported lazily from deep inside a running op; wrap()
+        # must not form a frame cycle that pins that stack until the next gc.
+        class Sentinel:
+            pass
+
+        module_globals = {"wrap": wrap}
+
+        def import_module_from_caller():
+            sentinel = Sentinel()
+            exec("wrap('_wrap_frame_leak_target')", module_globals)
+            return weakref.ref(sentinel)
+
+        gc.collect()
+        gc.disable()
+        try:
+            sentinel_ref = import_module_from_caller()
+            self.assertIsNone(sentinel_ref())
+        finally:
+            gc.enable()
+            torch.fx._symbolic_trace._wrapped_fns_to_patch.pop(
+                (id(module_globals), "_wrap_frame_leak_target"), None
+            )
+
+    def _wrap_aliases(test):
+        # A decorator for this class body: runs a test of the opt-in rule with
+        # torch.fx.Tracer.wrap_aliases set.
+        return unittest.mock.patch.object(torch.fx.Tracer, "wrap_aliases", True)(test)
+
+    # A function FX cannot trace through: iterating a Proxy raises TraceError.
+    _UNTRACEABLE_LEAF = "def leaf(x):\n    return [v for v in x]\n"
+
+    def _exec_module(self, src):
+        # Run ``src`` as a module body and return its globals. The torch.fx.wrap
+        # registrations it makes are dropped when the test ends, even if it raises.
+        module = types.ModuleType("_fx_test_wrap_defining_module")
+        module.wrap = wrap
+        table = torch.fx._symbolic_trace._wrapped_fns_to_patch
+
+        def unregister():
+            for key in [k for k in table if k[0] == id(module.__dict__)]:
+                del table[key]
+
+        self.addCleanup(unregister)
+        exec(src, module.__dict__)
+        return module.__dict__
+
+    def _call_function_targets(self, gm):
+        return [n.target for n in gm.graph.nodes if n.op == "call_function"]
+
+    @_wrap_aliases
+    def test_wrap_leafs_a_lazily_from_imported_function(self):
+        defining = self._exec_module("@wrap\n" + self._UNTRACEABLE_LEAF)
+        leaf = defining["leaf"]
+        # Under PEP 690 lazy imports the importer's binding resolves when the trace
+        # first scans it, here mid-trace, as a called submodule's forward globals.
+        # Resolved under FX's patches, it would bind FX's wrapper for good.
+        importer = self._lazy_globals("leaf", lambda d: defining["leaf"])
+        exec("def forward(self, x):\n    return leaf(x)\n", importer)
+
+        class Child(torch.nn.Module):
+            forward = dict.__getitem__(importer, "forward")
+
+        class Root(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.child = Child()
+
+            def forward(self, x):
+                return self.child(x)
+
+        with self._patch_is_lazy_import():
+            gm = symbolic_trace(Root())
+        self.assertEqual(self._call_function_targets(gm), [leaf])
+        self.assertIs(dict.__getitem__(importer, "leaf"), leaf)
+
+    @_wrap_aliases
+    def test_wrap_leafs_a_from_imported_function_under_an_alias(self):
+        leaf = self._exec_module("@wrap\n" + self._UNTRACEABLE_LEAF)["leaf"]
+        importer = {"alias": leaf}  # from <defining module> import leaf as alias
+        exec("def forward(self, x):\n    return alias(x)\n", importer)
+
+        class Child(torch.nn.Module):
+            forward = importer["forward"]
+
+        class Root(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.child = Child()
+
+            def forward(self, x):
+                return self.child(x)
+
+        # The importer is a called submodule's forward globals, not the root's.
+        gm = symbolic_trace(Root())
+        self.assertEqual(self._call_function_targets(gm), [leaf])
+
+    @_wrap_aliases
+    def test_wrap_leafs_a_from_imported_function_under_a_private_alias(self):
+        leaf = self._exec_module("@wrap\n" + self._UNTRACEABLE_LEAF)["leaf"]
+        importer = {"_leaf": leaf}  # from <defining module> import leaf as _leaf
+        exec("def f(x):\n    return _leaf(x)\n", importer)
+        gm = symbolic_trace(importer["f"])
+        self.assertEqual(self._call_function_targets(gm), [leaf])
+
+    @_wrap_aliases
+    def test_wrap_leafs_an_unregistered_alias_in_the_defining_module(self):
+        defining = self._exec_module(
+            "@wrap\n" + self._UNTRACEABLE_LEAF + "alias = leaf\n"
+            "def f(x):\n    return alias(x)\n"
+        )
+        gm = symbolic_trace(defining["f"])
+        self.assertEqual(self._call_function_targets(gm), [defining["leaf"]])
+
+    @_wrap_aliases
+    def test_wrap_leafs_a_private_binding_in_an_autowrap_module(self):
+        leaf = self._exec_module("@wrap\n" + self._UNTRACEABLE_LEAF)["leaf"]
+        autowrapped = types.ModuleType("_fx_test_wrap_autowrap_module")
+        autowrapped._leaf = leaf  # from <defining module> import leaf as _leaf
+        tracer = torch.fx.Tracer(autowrap_modules=(autowrapped,))
+        # Reached only through the module attribute, so only the scan of the
+        # tracer's autowrap_modules can patch it.
+        graph = tracer.trace(lambda x: autowrapped._leaf(x))
+        targets = [n.target for n in graph.nodes if n.op == "call_function"]
+        self.assertEqual(targets, [leaf])
+
+    @_wrap_aliases
+    def test_wrap_leafs_a_from_imported_function_in_a_nested_trace(self):
+        leaf = self._exec_module("@wrap\n" + self._UNTRACEABLE_LEAF)["leaf"]
+        importer = {"leaf": leaf}
+        exec("def f(x):\n    return leaf(x)\n", importer)
+        # The defining module's binding already holds an enclosing trace's wrapper.
+        with torch.fx._symbolic_trace._new_patcher() as patcher:
+            torch.fx._symbolic_trace._patch_wrapped_functions(patcher)
+            gm = symbolic_trace(importer["f"])
+        self.assertEqual(self._call_function_targets(gm), [leaf])
+
+    @_wrap_aliases
+    def test_wrap_keeps_from_imported_aliases_identical_while_tracing(self):
+        # Eagerly a, b and the defining module's leaf are one object; so in the trace.
+        # Calling both checks they are patched: unpatched names are identical too.
+        defining = self._exec_module("@wrap\ndef leaf(x):\n    return x + 1\n")
+        leaf = defining["leaf"]
+        importer = {"a": leaf, "b": leaf, "defining": defining}
+        exec(
+            "def f(x):\n"
+            "    same = a is b is defining['leaf']\n"
+            "    return a(x) + b(x) + (1 if same else 2)\n",
+            importer,
+        )
+        gm = symbolic_trace(importer["f"])
+        self.assertEqual(self._call_function_targets(gm).count(leaf), 2)
+        self.assertEqual(gm(torch.zeros(1)), torch.full((1,), 3.0))
+
+    @_wrap_aliases
+    def test_wrap_keeps_a_function_wrapped_under_two_names_identical(self):
+        defining = self._exec_module(
+            "@wrap\ndef leaf(x):\n    return x + 1\nalias = leaf\nwrap('alias')\n"
+        )
+        leaf = defining["leaf"]
+        importer = {"leaf": leaf, "defining": defining}
+        exec(
+            "def f(x):\n"
+            "    same = leaf is defining['leaf'] is defining['alias']\n"
+            "    return leaf(x) + defining['alias'](x) + (1 if same else 2)\n",
+            importer,
+        )
+        gm = symbolic_trace(importer["f"])
+        self.assertEqual(self._call_function_targets(gm).count(leaf), 2)
+        self.assertEqual(gm(torch.zeros(1)), torch.full((1,), 3.0))
+
+    @_wrap_aliases
+    def test_wrap_shares_one_wrapper_when_an_importer_also_registers_it(self):
+        for importer_first in (False, True):
+            with self.subTest(importer_first=importer_first):
+                importer = {"wrap": wrap}
+                # Before the first wrap('leaf'): a stale registration would break
+                # every later trace in the process.
+                self.addCleanup(
+                    torch.fx._symbolic_trace._wrapped_fns_to_patch.pop,
+                    (id(importer), "leaf"),
+                    None,
+                )
+                if importer_first:  # as when the defining module is imported lazily
+                    exec("wrap('leaf')\n", importer)
+                defining = self._exec_module("@wrap\ndef leaf(x):\n    return x + 1\n")
+                importer.update(leaf=defining["leaf"], defining=defining)
+                if not importer_first:
+                    exec("wrap('leaf')\n", importer)
+                exec(
+                    "def f(x):\n"
+                    "    same = leaf is defining['leaf']\n"
+                    "    return leaf(x) + defining['leaf'](x) + (1 if same else 2)\n",
+                    importer,
+                )
+                gm = symbolic_trace(importer["f"])
+                targets = self._call_function_targets(gm)
+                self.assertEqual(targets.count(defining["leaf"]), 2)
+                self.assertEqual(gm(torch.zeros(1)), torch.full((1,), 3.0))
+
+    @_wrap_aliases
+    def test_wrap_traces_with_a_wrapped_function_mocked_out(self):
+        # A mock answers every attribute, _fx_already_patched included.
+        defining = self._exec_module("@wrap\ndef leaf(x):\n    return x + 1\n")
+        with unittest.mock.patch.dict(defining, {"leaf": unittest.mock.MagicMock()}):
+            gm = symbolic_trace(lambda x: x * 2)
+        self.assertEqual(gm(torch.ones(1)), torch.full((1,), 2.0))
+
+    def test_wrap_ends_the_walk_down_an_endless_wrapped_chain(self):
+        # Each __wrapped__ is a new object, so the chain never ends; the walk must
+        # still stop. The bound makes a walk that does not stop fail instead of hang.
+        from torch.fx._symbolic_trace import _is_defined_in
+
+        steps = 0
+
+        class Endless:
+            def __init__(self, parent=None):
+                self.parent = parent  # keeps the chain alive, so no id() is reused
+
+            @property
+            def __wrapped__(self):
+                nonlocal steps
+                steps += 1
+                if steps > 10 * sys.getrecursionlimit():
+                    raise AssertionError("the __wrapped__ walk did not stop")
+                return Endless(self)
+
+        self.assertFalse(_is_defined_in(Endless(), {}))
+        # Endless has no __globals__, so False alone holds without any walk.
+        self.assertGreater(steps, 0)
+
+    @_wrap_aliases
+    def test_wrap_by_name_of_an_imported_function_leafs_it_only_there(self):
+        # wrap("leaf") in a module that itself imported leaf keeps its old scope.
+        # A __wrapped__ cycle must end the walk and count as defined elsewhere.
+        for cycle in ("", "leaf.__wrapped__ = leaf\n"):
+            with self.subTest(cycle=bool(cycle)):
+                leaf = self._exec_module(self._UNTRACEABLE_LEAF + cycle)["leaf"]
+                registering = {"wrap": wrap, "leaf": leaf}
+                self.addCleanup(
+                    torch.fx._symbolic_trace._wrapped_fns_to_patch.pop,
+                    (id(registering), "leaf"),
+                    None,
+                )
+                exec("wrap('leaf')\ndef f(x):\n    return leaf(x)\n", registering)
+                gm = symbolic_trace(registering["f"])
+                self.assertEqual(self._call_function_targets(gm), [leaf])
+                importer = {"leaf": leaf}
+                exec("def f(x):\n    return leaf(x)\n", importer)
+                with self.assertRaisesRegex(
+                    TraceError, "Proxy object cannot be iterated"
+                ):
+                    symbolic_trace(importer["f"])
+
+    @_wrap_aliases
+    def test_wrap_does_not_leaf_an_unwrapped_from_imported_function(self):
+        leaf = self._exec_module(self._UNTRACEABLE_LEAF)["leaf"]
+        importer = {"leaf": leaf}
+        exec("def f(x):\n    return leaf(x)\n", importer)
+        with self.assertRaisesRegex(TraceError, "Proxy object cannot be iterated"):
+            symbolic_trace(importer["f"])
+
+    @_wrap_aliases
+    def test_wrap_restores_a_from_imported_function_after_the_trace(self):
+        defining = self._exec_module("@wrap\n" + self._UNTRACEABLE_LEAF)
+        leaf = defining["leaf"]
+        importer = {"leaf": leaf}
+        exec("def f(x):\n    return leaf(x)\n", importer)
+        gm = symbolic_trace(importer["f"])
+        # A leaf here means the importer's binding was patched for the trace.
+        self.assertEqual(self._call_function_targets(gm), [leaf])
+        self.assertIs(importer["leaf"], leaf)
+        self.assertIs(defining["leaf"], leaf)
+
+    @_wrap_aliases
+    def test_wrap_leaves_fx_generated_code_to_the_is_wrapped_contract(self):
+        # A pass may insert a registered function by hand (no meta["is_wrapped"]) and
+        # re-trace or pickle the GraphModule to inline it. A node a trace leafed stays
+        # a leaf, because codegen re-registers its name with wrap().
+        defining = self._exec_module(
+            "import torch\n@wrap\ndef leaf(x):\n    return torch.relu(x) + 1\n"
+        )
+        leaf = defining["leaf"]
+
+        class Double(torch.nn.Module):
+            def forward(self, x):
+                return x * 2
+
+        gm = symbolic_trace(Double())
+        output = next(n for n in gm.graph.nodes if n.op == "output")
+        with gm.graph.inserting_before(output):
+            output.args = (gm.graph.call_function(leaf, output.args),)
+        gm.recompile()
+
+        importable = types.ModuleType(leaf.__module__)
+        importable.leaf = leaf
+
+        def unpickled():
+            with unittest.mock.patch.dict(sys.modules, {leaf.__module__: importable}):
+                return pickle.loads(pickle.dumps(gm))
+
+        def unpackaged():
+            # torch.package compiles the generated forward with its own importer.
+            from torch.package import PackageExporter, PackageImporter
+
+            buffer = io.BytesIO()
+            with unittest.mock.patch.dict(sys.modules, {leaf.__module__: importable}):
+                with PackageExporter(buffer) as exporter:
+                    exporter.extern(leaf.__module__)
+                    exporter.save_pickle("model", "model.pkl", gm)
+                buffer.seek(0)
+                return PackageImporter(buffer).load_pickle("model", "model.pkl")
+
+        x = torch.randn(3)
+        for how, rebuild in (
+            ("re-trace", lambda: symbolic_trace(gm)),
+            ("pickle", unpickled),
+            ("torch.package", unpackaged),
+        ):
+            with self.subTest(how=how):
+                rebuilt = rebuild()
+                targets = self._call_function_targets(rebuilt)
+                self.assertNotIn(leaf, targets)
+                self.assertIn(torch.relu, targets)
+                self.assertEqual(rebuilt(x), gm(x))
+
+        exec("def f(x):\n    return leaf(x)\n", defining)
+        traced = symbolic_trace(defining["f"])
+        self.assertEqual(self._call_function_targets(traced), [leaf])
+        self.assertEqual(self._call_function_targets(symbolic_trace(traced)), [leaf])
+
+    @_wrap_aliases
+    def test_wrap_leafs_an_alias_in_a_graph_module_forward_written_by_hand(self):
+        # Only FX-generated code is left to the is_wrapped contract: a GraphModule
+        # whose forward is ordinary code gets the scan like any other module.
+        leaf = self._exec_module("@wrap\n" + self._UNTRACEABLE_LEAF)["leaf"]
+        importer = {"alias": leaf}
+        exec("def forward(self, x):\n    return alias(x)\n", importer)
+
+        class Double(torch.nn.Module):
+            def forward(self, x):
+                return x * 2
+
+        gm = symbolic_trace(Double())
+        type(gm).forward = importer["forward"]
+        self.assertEqual(self._call_function_targets(symbolic_trace(gm)), [leaf])
+
+    @_wrap_aliases
+    def test_wrap_leafs_a_from_imported_decorated_function(self):
+        # The decorators' wrappers are defined elsewhere; __wrapped__ leads home.
+        for decorator in ("torch.no_grad()", "functools.cache"):
+            with self.subTest(decorator=decorator):
+                leaf = self._exec_module(
+                    f"import functools, torch\n@wrap\n@{decorator}\n"
+                    + self._UNTRACEABLE_LEAF
+                )["leaf"]
+                importer = {"leaf": leaf}
+                exec("def f(x):\n    return leaf(x)\n", importer)
+                gm = symbolic_trace(importer["f"])
+                self.assertEqual(self._call_function_targets(gm), [leaf])
+
+    @_wrap_aliases
+    def test_wrap_leafs_a_from_imported_wrapper_of_a_foreign_function(self):
+        # Defined in the registering module, though __wrapped__ leads elsewhere;
+        # under torch.no_grad() neither end of the chain is the registering module.
+        foreign = self._exec_module(self._UNTRACEABLE_LEAF)["leaf"]
+        for outer in ("", "@torch.no_grad()\n"):
+            with self.subTest(outer=outer):
+                defining = {
+                    "wrap": wrap,
+                    "functools": functools,
+                    "torch": torch,
+                    "foreign": foreign,
+                }
+                self.addCleanup(
+                    torch.fx._symbolic_trace._wrapped_fns_to_patch.pop,
+                    (id(defining), "leaf"),
+                    None,
+                )
+                exec(
+                    outer
+                    + "@functools.wraps(foreign)\ndef leaf(x):\n    return foreign(x)\n"
+                    "wrap('leaf')\n",
+                    defining,
+                )
+                leaf = defining["leaf"]
+                importer = {"other_name": leaf}
+                exec("def f(x):\n    return other_name(x)\n", importer)
+                gm = symbolic_trace(importer["f"])
+                self.assertEqual(self._call_function_targets(gm), [leaf])
+
+    def test_wrap_traces_through_from_imports_unless_wrap_aliases_is_set(self):
+        leaf = self._exec_module("@wrap\n" + self._UNTRACEABLE_LEAF)["leaf"]
+        importer = {"leaf": leaf}
+        exec("def f(x):\n    return leaf(x)\n", importer)
+        # The default keeps the old rule: the from-import is traced through.
+        with self.assertRaisesRegex(TraceError, "Proxy object cannot be iterated"):
+            symbolic_trace(importer["f"])
+
+        class Aliases(torch.fx.Tracer):
+            wrap_aliases = True
+
+        per_instance = torch.fx.Tracer()
+        per_instance.wrap_aliases = True
+        for how, tracer in (("subclass", Aliases()), ("instance", per_instance)):
+            with self.subTest(how=how):
+                graph = tracer.trace(importer["f"])
+                targets = [n.target for n in graph.nodes if n.op == "call_function"]
+                self.assertEqual(targets, [leaf])
+        with unittest.mock.patch.object(torch.fx.Tracer, "wrap_aliases", True):
+            self.assertEqual(
+                self._call_function_targets(symbolic_trace(importer["f"])), [leaf]
+            )
+
+    def test_wrap_aliases_reaches_a_direct_call_of_the_patch_helper(self):
+        # An override of Tracer.trace may call _patch_wrapped_functions itself.
+        leaf = self._exec_module("@wrap\n" + self._UNTRACEABLE_LEAF)["leaf"]
+        patch_wrapped_functions = torch.fx._symbolic_trace._patch_wrapped_functions
+        for aliases in (False, True):
+            with self.subTest(aliases=aliases):
+                with unittest.mock.patch.object(
+                    torch.fx.Tracer, "wrap_aliases", aliases
+                ):
+                    with torch.fx._symbolic_trace._new_patcher() as patcher:
+                        patch_wrapped_functions(patcher)
+                        found = id(leaf) in patcher.importable_fn_ids
+                self.assertEqual(found, aliases)
+
+    def test_wrap_keeps_one_wrapper_per_registration_by_default(self):
+        # The old rule: each registered name gets its own wrapper.
+        defining = self._exec_module(
+            "@wrap\ndef leaf(x):\n    return x + 1\nalias = leaf\nwrap('alias')\n"
+            "def f(x):\n    return x + (1 if leaf is alias else 2)\n"
+        )
+        gm = symbolic_trace(defining["f"])
+        self.assertEqual(gm(torch.zeros(1)), torch.full((1,), 2.0))
+
+    def test_wrap_leafs_the_defining_module_by_default(self):
+        defining = self._exec_module(
+            "@wrap\n" + self._UNTRACEABLE_LEAF + "def f(x):\n    return leaf(x)\n"
+        )
+        gm = symbolic_trace(defining["f"])
+        self.assertEqual(self._call_function_targets(gm), [defining["leaf"]])
+
+    @_wrap_aliases
+    def test_wrap_by_name_leafs_a_from_imported_function(self):
+        leaf = self._exec_module(self._UNTRACEABLE_LEAF + "wrap('leaf')\n")["leaf"]
+        importer = {"leaf": leaf}
+        exec("def f(x):\n    return leaf(x)\n", importer)
+        gm = symbolic_trace(importer["f"])
+        self.assertEqual(self._call_function_targets(gm), [leaf])
 
     def test_graph_edit_with_proxy(self):
         class M(torch.nn.Module):
@@ -868,6 +1476,7 @@ class TestFX(JitTestCase):
         m = M()
         self.checkGraphModule(m, (a, b))
 
+    @unittest.skipIf(IS_FBCODE or IS_WINDOWS or IS_MACOS, 'non-portable load_library call used in test')
     def test_native_callable(self):
         if IS_FBCODE or IS_WINDOWS or IS_MACOS:
             raise unittest.SkipTest("non-portable load_library call used in test")
@@ -883,10 +1492,6 @@ class TestFX(JitTestCase):
         #    native callable rather than the original code
         # 3) Run both the original code and native callable wrapper with
         #    equivalent results
-        # 4) TorchScript compile the native callable wrapper and confirm
-        #    equivalent results with the reference
-        # 5) TorchScript serialize and deserialize the native callable
-        #    and confirm equivalent results with the reference
 
         # We use this simple Module as a reference computation
         class MySimpleMod(torch.nn.Module):
@@ -914,7 +1519,7 @@ class TestFX(JitTestCase):
 
             target_to_name = {operator.add: "add", operator.mul: "mul"}
 
-            output_node: Optional[Node] = None
+            output_node: Node | None = None
             # For each instruction, create a triple
             # (instruction_name : str, inputs : List[str], output : str)
             # to feed into the C++ interpreter
@@ -1017,16 +1622,6 @@ class TestFX(JitTestCase):
         test_out = lowered(x)
         torch.testing.assert_close(test_out, ref_out)
 
-        # Test TorchScript compilation
-        scripted_lowered = torch.jit.script(lowered)
-        script_out = scripted_lowered(x)
-        torch.testing.assert_close(script_out, ref_out)
-
-        # Test TorchScript Ser/De
-        import_copy = self.getExportImportCopy(scripted_lowered)
-        imported_out = import_copy(x)
-        torch.testing.assert_close(imported_out, ref_out)
-
     def test_reserved_getattr(self):
         """Ensure that we do not name any nodes with a reserved builtin like `getattr`"""
 
@@ -1040,6 +1635,7 @@ class TestFX(JitTestCase):
         for node in m_g.graph.nodes:
             self.assertTrue(node.name != "getattr")
 
+    @unittest.skip("https://github.com/pytorch/pytorch/issues/74208")
     @unittest.skip("Hotfix for SEV remediation")
     def test_trace_buffer_slice(self):
         bs, d_hid = 10, 23
@@ -1076,11 +1672,11 @@ class TestFX(JitTestCase):
             def create_node(
                 self,
                 kind: str,
-                target: Union[str, Callable],
+                target: str | Callable,
                 args: tuple[Argument, ...],
                 kwargs: dict[str, Any],
-                name: Optional[str] = None,
-                type_expr: Optional[Any] = None,
+                name: str | None = None,
+                type_expr: Any | None = None,
             ) -> Node:
                 n = super().create_node(kind, target, args, kwargs, name)
                 n.tag = "foo"
@@ -1368,6 +1964,58 @@ class TestFX(JitTestCase):
                 f"Expected 2 occurrences of '_torch__ops_aten_aten_relu_', got {count}"
             )
 
+    def test_print_readable_with_sparse_meta_val(self):
+        # The compressed sparse layouts have no strides; annotating a node
+        # whose meta["val"] carries one used to raise from Tensor.stride().
+        for layout in (
+            torch.sparse_csr,
+            torch.sparse_csc,
+            torch.sparse_bsr,
+            torch.sparse_bsc,
+        ):
+            with self.subTest(layout=layout):
+                dense = torch.eye(4)
+                kwargs = (
+                    {"blocksize": (2, 2)}
+                    if layout in (torch.sparse_bsr, torch.sparse_bsc)
+                    else {}
+                )
+                sparse = dense.to_sparse(layout=layout, **kwargs)
+
+                graph = torch.fx.Graph()
+                node = graph.create_node("placeholder", "x")
+                node.meta["val"] = sparse
+                graph.output(node)
+                gm = torch.fx.GraphModule(torch.nn.Module(), graph)
+
+                text = gm.print_readable(
+                    print_output=False, include_stride=True, include_device=True
+                )
+                self.assertIn("x", text)
+
+    def test_print_sparse_tensor_metadata(self):
+        crow = torch.tensor([0, 1, 2])
+        col = torch.tensor([0, 1])
+        vals = [
+            torch.sparse_coo_tensor(torch.tensor([[0, 1], [0, 1]]), torch.randn(2), (2, 2)),
+            torch.sparse_csr_tensor(crow, col, torch.randn(2), size=(2, 2)),
+            torch.sparse_csc_tensor(crow, col, torch.randn(2), size=(2, 2)),
+            torch.sparse_bsr_tensor(crow, col, torch.randn(2, 2, 2), size=(4, 4)),
+            torch.sparse_bsc_tensor(crow, col, torch.randn(2, 2, 2), size=(4, 4)),
+        ]
+
+        for val in vals:
+            graph: torch.fx.Graph = torch.fx.Graph()
+            x: torch.fx.Node = graph.create_node("placeholder", "x")
+            node: torch.fx.Node = graph.create_node("call_function", torch.relu, args=(x,))
+            node.meta["val"] = val
+            graph.output(node)
+            gm = torch.fx.GraphModule(torch.nn.Module(), graph)
+            text = gm.print_readable(print_output=False, include_stride=True, include_device=True)
+            if val.layout is not torch.sparse_coo:
+                self.assertIn(f'"f32{list(val.shape)}cpu"', text)
+                self.assertIn(f'"f32{list(val.shape)}cpu"', node.format_node(include_tensor_metadata=True))
+
     def test_print_readable_no_trailing_whitespace_with_inner_graph(self):
         # When a GraphModule has a child GraphModule (e.g., from invoke_subgraph),
         # print_readable() should not produce lines with trailing whitespace.
@@ -1411,20 +2059,8 @@ class TestFX(JitTestCase):
             self.assertEqual(
                 line,
                 line.rstrip(),
-                f"Line {i + 1} has trailing whitespace: {repr(line)}",
+                lambda msg: f"{msg}\nLine {i + 1} has trailing whitespace: {repr(line)}",
             )
-
-    def test_script_tensor_constant(self):
-        # TorchScript seems to ignore attributes that start with `__`.
-        # We used to call anonymous Tensor values `__tensor_constant*`, but
-        # they were getting ignored by script. Now they're called
-        # `_tensor_constant*`
-        class IHaveATensorConstant(torch.nn.Module):
-            def forward(self, x):
-                return x + torch.rand(3, 4)
-
-        traced = torch.fx.symbolic_trace(IHaveATensorConstant())
-        torch.jit.script(traced)
 
     def test_autowrap_functions(self):
         class AutowrapFnTest(torch.nn.Module):
@@ -1442,10 +2078,471 @@ class TestFX(JitTestCase):
         traced = GraphModule(tracer.root, graph, "test")
         tracer_2 = Tracer(autowrap_functions=(fx_int, fx_int_x2))
         tracer_2.trace(AutowrapFnTest2())
+        self.assertEqual(traced(torch.rand(4)), 2)
 
-        # Test scriptability
-        traced_scripted = torch.jit.script(traced)
-        self.assertEqual(traced_scripted(torch.rand(4)), 2)
+
+    _LAZY = object()
+
+    def _lazy_globals(self, name, resolve, **values):
+        # A module's globals under PEP 690 lazy imports: reading ``name`` the first
+        # time runs ``resolve`` (the module body) and binds what it returns.
+        lazy = self._LAZY
+
+        class Globals(dict):
+            def _resolve(self):
+                if dict.__getitem__(self, name) is lazy:
+                    dict.__setitem__(self, name, resolve(self))
+
+            def __getitem__(self, key):
+                if key == name:
+                    self._resolve()
+                return super().__getitem__(key)
+
+            def get(self, key, default=None):
+                if key == name:
+                    self._resolve()
+                return super().get(key, default)
+
+            def items(self):
+                self._resolve()
+                return super().items()
+
+            def values(self):
+                self._resolve()
+                return super().values()
+
+        return Globals({name: lazy, "__builtins__": builtins, **values})
+
+    def _patch_is_lazy_import(self):
+        return unittest.mock.patch.object(
+            importlib,
+            "is_lazy_import",
+            lambda d, name: name in d and dict.__getitem__(d, name) is self._LAZY,
+            create=True,
+        )
+
+    def _records_unpatched(self, seen):
+        from torch.fx._symbolic_trace import _orig_module_call
+
+        def resolve(d):
+            seen.append(torch.nn.Module.__call__ is _orig_module_call)
+            return math.sqrt
+
+        return resolve
+
+    def test_autowrap_resolves_lazy_imports_with_patches_reverted(self):
+        from torch.fx._symbolic_trace import _autowrap_check, _Patcher
+
+        def leaf(x):
+            return x
+
+        seen = []
+
+        def resolve(d):
+            seen.append(dict.__getitem__(d, "leaf"))
+            return math.sqrt
+
+        frame_dict = self._lazy_globals("sqrt", resolve, leaf=leaf)
+        with self._patch_is_lazy_import(), _Patcher() as patcher:
+            patcher.patch(frame_dict, "leaf", lambda x: x)
+            _autowrap_check(patcher, frame_dict, {id(math.sqrt)})
+            self.assertEqual(seen, [leaf])
+            self.assertIsNot(dict.__getitem__(frame_dict, "leaf"), leaf)
+            self.assertIsNot(dict.__getitem__(frame_dict, "sqrt"), math.sqrt)
+        self.assertIs(dict.__getitem__(frame_dict, "sqrt"), math.sqrt)
+        self.assertIs(dict.__getitem__(frame_dict, "leaf"), leaf)
+
+    def test_autowrap_restores_patches_when_resolving_a_lazy_import_fails(self):
+        from torch.fx._symbolic_trace import _autowrap_check, _Patcher
+
+        def leaf(x):
+            return x
+
+        def resolve(d):
+            raise ImportError("module body failed")
+
+        frame_dict = self._lazy_globals("broken", resolve, leaf=leaf)
+        patched = lambda x: x  # noqa: E731
+        with self._patch_is_lazy_import(), _Patcher() as patcher:
+            patcher.patch(frame_dict, "leaf", patched)
+            with self.assertRaisesRegex(ImportError, "module body failed"):
+                _autowrap_check(patcher, frame_dict, set())
+            self.assertIs(dict.__getitem__(frame_dict, "leaf"), patched)
+        self.assertIs(dict.__getitem__(frame_dict, "leaf"), leaf)
+
+    def test_wrap_resolves_a_lazily_imported_name_with_patches_reverted(self):
+        from torch.fx._symbolic_trace import (
+            _Patcher,
+            _patch_wrapped_functions,
+            _wrapped_fns_to_patch,
+        )
+
+        def leaf(x):
+            return x
+
+        seen = []
+
+        def resolve(d):
+            seen.append(dict.__getitem__(d, "leaf"))
+            return math.sqrt
+
+        frame_dict = self._lazy_globals("bar", resolve, leaf=leaf)
+        key = (id(frame_dict), "bar")
+        _wrapped_fns_to_patch[key] = frame_dict
+        try:
+            with self._patch_is_lazy_import(), _Patcher() as patcher:
+                patcher.patch(frame_dict, "leaf", lambda x: x)
+                _patch_wrapped_functions(patcher)
+                self.assertEqual(seen, [leaf])
+                self.assertIsNot(dict.__getitem__(frame_dict, "bar"), math.sqrt)
+            self.assertIs(dict.__getitem__(frame_dict, "bar"), math.sqrt)
+        finally:
+            del _wrapped_fns_to_patch[key]
+
+    def test_symbolic_trace_registers_wraps_that_resolving_a_lazy_global_runs(self):
+        from torch.fx._symbolic_trace import _wrapped_fns_to_patch
+
+        def leaf_fn(x):
+            return x * 3
+
+        def resolve(d):
+            # What a module body calling torch.fx.wrap("leaf_fn") records.
+            _wrapped_fns_to_patch[(id(d), "leaf_fn")] = d
+            return 1
+
+        frame_dict = self._lazy_globals("helper", resolve, leaf_fn=leaf_fn)
+        exec("def f(x):\n    return leaf_fn(x) + helper\n", frame_dict)
+        traced_fn = dict.__getitem__(frame_dict, "f")
+        try:
+            with self._patch_is_lazy_import():
+                gm = torch.fx.symbolic_trace(traced_fn)
+        finally:
+            _wrapped_fns_to_patch.pop((id(frame_dict), "leaf_fn"), None)
+        targets = [n.target for n in gm.graph.nodes if n.op == "call_function"]
+        self.assertIn(leaf_fn, targets)
+
+    def test_wrap_registered_while_patching_wrapped_functions_is_applied(self):
+        from torch.fx._symbolic_trace import (
+            _Patcher,
+            _patch_wrapped_functions,
+            _wrapped_fns_to_patch,
+        )
+
+        def leaf(x):
+            return x
+
+        def resolve(d):
+            exec("__import__('torch').fx.wrap('leaf')", d)
+            return math.sqrt
+
+        frame_dict = self._lazy_globals("bar", resolve, leaf=leaf)
+        keys = [(id(frame_dict), "bar"), (id(frame_dict), "leaf")]
+        _wrapped_fns_to_patch[keys[0]] = frame_dict
+        try:
+            with self._patch_is_lazy_import(), _Patcher() as patcher:
+                _patch_wrapped_functions(patcher)
+                self.assertIsNot(dict.__getitem__(frame_dict, "leaf"), leaf)
+        finally:
+            for key in keys:
+                _wrapped_fns_to_patch.pop(key, None)
+
+    def test_wrap_registered_on_another_thread_while_patching_is_not_applied(self):
+        # Another thread's module body may not have defined the name yet, or may be
+        # about to script a caller of it.
+        from torch.fx._symbolic_trace import (
+            _Patcher,
+            _patch_wrapped_functions,
+            _wrapped_fns_to_patch,
+        )
+
+        def helper(x):
+            return x
+
+        defined = {"__builtins__": builtins, "helper": helper}
+        undefined = {"__builtins__": builtins}
+
+        def resolve(d):
+            for module_globals in (defined, undefined):
+                body = "__import__('torch').fx.wrap('helper')"
+                t = threading.Thread(target=exec, args=(body, module_globals))
+                t.start()
+                t.join()
+            return math.sqrt
+
+        frame_dict = self._lazy_globals("bar", resolve)
+        keys = [(id(frame_dict), "bar"), (id(defined), "helper"), (id(undefined), "helper")]
+        _wrapped_fns_to_patch[keys[0]] = frame_dict
+        try:
+            with self._patch_is_lazy_import(), _Patcher() as patcher:
+                _patch_wrapped_functions(patcher)
+                self.assertIs(defined["helper"], helper)
+        finally:
+            for key in keys:
+                _wrapped_fns_to_patch.pop(key, None)
+
+    def test_symbolic_trace_skips_a_wrap_whose_function_is_not_defined_yet(self):
+        # E.g. a module body another thread is running, between torch.fx.wrap("name")
+        # and def name, when the trace starts.
+        from torch.fx._symbolic_trace import _wrapped_fns_to_patch
+
+        module_globals = {"__builtins__": builtins}
+        exec("__import__('torch').fx.wrap('not_defined_yet')", module_globals)
+
+        def f(x):
+            return x + 1
+
+        try:
+            gm = torch.fx.symbolic_trace(f)
+        finally:
+            _wrapped_fns_to_patch.pop((id(module_globals), "not_defined_yet"))
+        self.assertEqual(gm(torch.ones(1)), torch.full((1,), 2.0))
+
+    def test_script_a_caller_of_a_wrapped_function_on_another_thread_during_a_trace(self):
+        # TorchScript compiling FX's wrapper for ``scaled`` resolves ``Scale`` in
+        # torch/fx/_symbolic_trace.py's globals and fails with "Unknown type name".
+        from fx import lazy_wrap_helper
+
+        results = []
+
+        def script_double():
+            double = lazy_wrap_helper.double
+            fn = types.FunctionType(double.__code__, double.__globals__)
+            try:
+                results.append(torch.jit._script.script(fn)(torch.ones(1)).item())
+            except Exception as e:
+                results.append(e)
+
+        class M(torch.nn.Module):
+            def forward(self, x):
+                t = threading.Thread(target=script_double)
+                t.start()
+                t.join()
+                return x
+
+        torch.fx.symbolic_trace(M())
+        self.assertEqual(results, [2.0])
+
+    def test_lazy_import_body_scripts_a_function_calling_a_wrapped_helper(self):
+        # TorchScript compiling FX's wrapper for ``scaled`` resolves ``Scale`` in
+        # torch/fx/_symbolic_trace.py's globals and fails with "Unknown type name".
+        from fx import lazy_wrap_helper
+
+        resolved = []
+
+        def resolve(d):
+            double = lazy_wrap_helper.double
+            fn = types.FunctionType(double.__code__, double.__globals__)
+            resolved.append(torch.jit._script.script(fn)(torch.ones(1)).item())
+            return 1
+
+        def child_forward(self, x):
+            return x + child_body  # noqa: F821
+
+        def root_forward(self, x):
+            return self.child(x + root_body)  # noqa: F821
+
+        class Child(torch.nn.Module):
+            forward = types.FunctionType(
+                child_forward.__code__, self._lazy_globals("child_body", resolve)
+            )
+
+        class Root(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.child = Child()
+
+            forward = types.FunctionType(
+                root_forward.__code__, self._lazy_globals("root_body", resolve)
+            )
+
+        with self._patch_is_lazy_import():
+            gm = torch.fx.symbolic_trace(Root())
+        self.assertEqual(resolved, [2.0, 2.0])
+        self.assertEqual(gm(torch.ones(1)), torch.full((1,), 3.0))
+
+    @unittest.skipIf(not hasattr(importlib, "is_lazy_import"), "needs a lazy-import runtime")
+    def test_symbolic_trace_on_a_real_lazy_import_runtime(self):
+        # Same scenario as test_lazy_import_body_scripts_a_function_calling_a_wrapped_helper
+        # with real lazy imports: lazy_body resolves from the root forward's globals,
+        # lazy_body2 from the globals of a child forward defined in another file.
+        # Each body scripts a fresh function so torch.jit.script's per-function
+        # cache cannot reuse lazy_body's compilation for lazy_body2.
+        # No CI runner has a PEP 690 interpreter, so this is skipped in CI and
+        # kept for manual runs on one.
+        from fx import lazy_wrap_helper
+
+        helper_src = inspect.getsource(lazy_wrap_helper)
+        body_src = "import torch, types\nimport lazy_wrap_helper\nd = lazy_wrap_helper.double\nSCALE = torch.jit._script.script(types.FunctionType(d.__code__, d.__globals__))(torch.ones(1)).item()\n"
+        files = {
+            "lazy_wrap_helper.py": helper_src,
+            "lazy_body.py": body_src,
+            "lazy_body2.py": body_src,
+            "lazy_child.py": "import torch\nimport lazy_body2\nclass Child(torch.nn.Module):\n    def forward(self, x):\n        return x * lazy_body2.SCALE\n",
+            "lazy_model.py": "import torch\nimport lazy_body\nimport lazy_child\nclass M(torch.nn.Module):\n    def __init__(self):\n        super().__init__()\n        self.child = lazy_child.Child()\n    def forward(self, x):\n        return self.child(x * lazy_body.SCALE)\n",
+        }
+        script = """
+import importlib, torch
+import lazy_wrap_helper, lazy_model
+# Load the helper so its torch.fx.wrap("scaled") registers before the trace.
+lazy_wrap_helper.__dict__
+m = lazy_model.M()
+assert importlib.is_lazy_import(lazy_model.__dict__, "lazy_body")
+assert importlib.is_lazy_import(lazy_model.lazy_child.__dict__, "lazy_body2")
+gm = torch.fx.symbolic_trace(m)
+assert torch.equal(gm(torch.ones(2)), torch.full((2,), 4.0))
+"""
+        with tempfile.TemporaryDirectory() as d:
+            for name, src in files.items():
+                with open(os.path.join(d, name), "w") as f:
+                    f.write(src)
+            result = subprocess.run(
+                [sys.executable, "-L", "-c", script],
+                cwd=d,
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_nested_symbolic_trace_resolves_lazy_globals_with_every_patch_reverted(
+        self,
+    ):
+        seen = []
+
+        def f(x):
+            return x * 2
+
+        scope = self._lazy_globals("helper", self._records_unpatched(seen))
+        inner_fn = types.FunctionType(f.__code__, scope)
+
+        class Outer(torch.nn.Module):
+            def forward(self, x):
+                torch.fx.symbolic_trace(inner_fn)
+                return x + 1
+
+        with self._patch_is_lazy_import():
+            torch.fx.symbolic_trace(Outer())
+        self.assertEqual(seen, [True])
+
+    def test_nested_tracer_init_resolves_lazy_globals_of_autowrap_modules_unpatched(
+        self,
+    ):
+        seen = []
+        scope = self._lazy_globals("helper", self._records_unpatched(seen))
+
+        class LazyModule(types.ModuleType):
+            @property
+            def __dict__(self):
+                return scope
+
+        class Outer(torch.nn.Module):
+            def forward(self, x):
+                torch.fx.Tracer(autowrap_modules=(LazyModule("lazy_mod"),))
+                return x + 1
+
+        with self._patch_is_lazy_import():
+            torch.fx.symbolic_trace(Outer())
+        self.assertEqual(seen, [True])
+
+    def test_nested_trace_reverts_inner_patches_first_and_reapplies_them_last(self):
+        # The child's globals resolve in the inner module_call_wrapper, after both
+        # traces patched Module.__call__ and the inner one recorded the outer wrapper
+        # as its original.
+        from torch.fx._symbolic_trace import _orig_module_call
+
+        seen = []
+
+        class Child(torch.nn.Module):
+            pass
+
+        def forward(self, x):
+            return x
+
+        scope = self._lazy_globals("helper", self._records_unpatched(seen))
+        Child.forward = types.FunctionType(forward.__code__, scope)
+
+        class LeafTracer(torch.fx.Tracer):
+            def is_leaf_module(self, m, qualname):
+                return isinstance(m, Child) or super().is_leaf_module(m, qualname)
+
+        class Inner(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.child = Child()
+
+            def forward(self, x):
+                return self.child(self.child(x))
+
+        graphs = []
+
+        class Outer(torch.nn.Module):
+            def forward(self, x):
+                graphs.append(LeafTracer().trace(Inner()))
+                return x + 1
+
+        with self._patch_is_lazy_import():
+            torch.fx.symbolic_trace(Outer())
+        self.assertEqual(seen, [True])
+        # The second child call must still go through the inner trace's wrapper.
+        targets = [n.target for n in graphs[0].nodes if n.op == "call_module"]
+        self.assertEqual(targets, ["child", "child"])
+        self.assertIs(torch.nn.Module.__call__, _orig_module_call)
+
+    def _builtin_patch(self, patcher):
+        # What torch.fx.wrap("len") makes: a patch deleted, not restored, on revert.
+        frame_dict = {"__builtins__": builtins}
+        patcher.patch(frame_dict, "len", lambda x: 0)
+        return frame_dict
+
+    def test_lazy_import_resolved_while_an_outer_trace_is_reverted(self):
+        # Dynamo reverts an FX trace's patches to compile under it, then make_fx
+        # traces inside that window.
+        from torch.fx._symbolic_trace import (
+            _autowrap_check,
+            _maybe_revert_all_patches,
+            _new_patcher,
+        )
+
+        seen = []
+        scope = self._lazy_globals("helper", self._records_unpatched(seen))
+        with self._patch_is_lazy_import(), _new_patcher() as outer:
+            frame_dict = self._builtin_patch(outer)
+            with _maybe_revert_all_patches():
+                with _new_patcher() as inner:
+                    _autowrap_check(inner, scope, set())
+                # Still reverted for the rest of Dynamo's window.
+                self.assertNotIn("len", frame_dict)
+            self.assertIn("len", frame_dict)
+        self.assertEqual(seen, [True])
+
+    def test_lazy_import_body_can_open_its_own_revert_window(self):
+        # A module body that calls a torch.compile'd function at import sees no FX
+        # trace, so Dynamo compiles it and reverts the patches inside FX's window.
+        from torch.fx._symbolic_trace import (
+            _autowrap_check,
+            _is_fx_tracing_context,
+            _maybe_revert_all_patches,
+            _new_patcher,
+            is_fx_symbolic_tracing,
+        )
+
+        seen = []
+        with _new_patcher() as patcher, _is_fx_tracing_context(True):
+            frame_dict = self._builtin_patch(patcher)
+
+            def resolve(d):
+                with _maybe_revert_all_patches():
+                    pass
+                # Dynamo's window closing must not reapply FX's patches.
+                seen.append((is_fx_symbolic_tracing(), "len" not in frame_dict))
+                return math.sqrt
+
+            with self._patch_is_lazy_import():
+                _autowrap_check(patcher, self._lazy_globals("helper", resolve), set())
+            self.assertEqual(seen, [(False, True)])
+            self.assertIn("len", frame_dict)
+            self.assertTrue(is_fx_symbolic_tracing())
 
     def test_tuple_no_subscript(self):
         def foo(x: tuple):
@@ -1474,13 +2571,6 @@ class TestFX(JitTestCase):
 
         traced = symbolic_trace(FXLenTest())
         self.assertEqual(traced(torch.rand(3, 4)), 3)
-
-        # Test scriptability
-        scripted = torch.jit.script(FXLenTest())
-        self.assertEqual(scripted(torch.rand(3)), 3)
-
-        traced_scripted = torch.jit.script(traced)
-        self.assertEqual(traced_scripted(torch.rand(3)), 3)
 
         # Test non-proxy len
         class FXLenTest2(torch.nn.Module):
@@ -1795,6 +2885,42 @@ class TestFX(JitTestCase):
         offsets = torch.LongTensor([0, 4])
         self.assertEqual(loaded(input, offsets), traced(input, offsets))
 
+    def test_save_string_type_annotation(self):
+        def f(x: "torch.Tensor") -> "torch.Tensor":
+            return x
+
+        traced = symbolic_trace(f)
+        _, (body, import_block) = traced.__reduce__()
+        self.assertExpectedInline(
+            import_block + body["_code"].rstrip(),
+            """\
+NoneType = type(None)
+_torch_Tensor_ = 'torch.Tensor'
+from math import inf
+from math import nan
+from torch import device
+import torch
+import torch.fx._pytree as fx_pytree
+import torch.utils._pytree as pytree
+
+
+def forward(self, x : _torch_Tensor_) -> _torch_Tensor_:
+    return x""",
+        )
+
+        bio = io.BytesIO()
+        torch.save(traced, bio)
+        bio.seek(0)
+        loaded = torch.load(bio, weights_only=False)
+        loaded.graph.lint()
+
+        x = torch.randn(2, 3)
+        self.assertEqual(loaded(x), traced(x))
+        self.assertEqual(
+            loaded.forward.__annotations__,
+            {"x": "torch.Tensor", "return": "torch.Tensor"},
+        )
+
     def test_return_tuple(self):
         class M(torch.nn.Module):
             def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -1842,10 +2968,6 @@ class TestFX(JitTestCase):
         traced(torch.rand(4, 5))
         with self.assertRaisesRegex(AssertionError, "assert_foobar"):
             traced(torch.rand(4, 3))
-        # verify the symbolically traced module is scriptable
-        ms = torch.jit.script(m)
-        with self.assertRaisesRegex(torch.jit.Error, "assert_foobar"):
-            ms(torch.rand(4, 3))
 
     def test_fx_create_arg(self):
         class CustomArgObject:
@@ -1956,8 +3078,8 @@ class TestFX(JitTestCase):
 
         # Make sure we're testing all opcodes
         opcodes = set()
-        output_shape: Optional[torch.Shape] = None
-        output_stride: Optional[tuple[int]] = None
+        output_shape: torch.Shape | None = None
+        output_stride: tuple[int] | None = None
         for node in tc_traced.graph.nodes:
             opcodes.add(node.op)
             if node.op == "output":
@@ -2052,7 +3174,7 @@ class TestFX(JitTestCase):
                         f"Expected tensor_meta[1].shape == torch.Size([]), "
                         f"got {tensor_meta[1].shape}"
                     )
-
+    @xfailIf(IS_ARM64 and IS_LINUX and IS_CPU_CAPABILITY_SVE256) # RuntimeError: label is too far
     def test_shape_prop_layout_3d(self):
         class ConvTest3d(torch.nn.Module):
             def __init__(self) -> None:
@@ -2134,6 +3256,154 @@ class TestFX(JitTestCase):
                 break
         stack_list = list(mod_stack.items())
         self.assertEqual(stack_list, expected_stack)
+
+    def test_nn_module_stack_deep_nesting(self):
+        """nn_module_stack records every level for >=3 nesting depths.
+
+        Many downstream passes (e.g. ONNX exporter, quantisation, custom
+        backends) reconstruct a module tree from nn_module_stack.  They
+        rely on every intermediate level being present and ordered from
+        outermost to innermost.  The test_nn_module_stack only
+        covers 2 levels; this test ensures 3+ levels work correctly.
+        """
+        def model_creator(depth: int) -> torch.nn.Module:
+            class Chain(torch.nn.Module):
+                def __init__(self, level: int):
+                    super().__init__()
+                    # For depth N, chain of modules is Root.level_0..level_{N-2}; final leaf is .linear
+                    if level == depth - 2:
+                        self.linear = torch.nn.Linear(4, 4)
+                    else:
+                        self._next_name = f"level_{level + 1}"
+                        setattr(self, self._next_name, Chain(level + 1))
+
+                def forward(self, x):
+                    if hasattr(self, "linear"):
+                        return self.linear(x)
+                    return getattr(self, self._next_name)(x)
+
+            class Root(torch.nn.Module):
+                def __init__(self):
+                    super().__init__()
+                    self.level_0 = Chain(level=0)
+
+                def forward(self, x):
+                    return self.level_0(x)
+
+            return Root()
+
+        def expected_paths(depth: int) -> list[str]:
+            module_paths = [
+                ".".join(f"level_{i}" for i in range(level + 1))
+                for level in range(depth - 1)
+            ]
+            return [*module_paths, f"{module_paths[-1]}.linear"]
+
+        for depth in (3, 6, 9):
+            with self.subTest(depth=depth):
+                m = model_creator(depth)
+                gm = torch.fx.symbolic_trace(m)
+
+                deepest_stack = {}
+                for node in gm.graph.nodes:
+                    s = node.meta.get("nn_module_stack") or {}
+                    if len(s) > len(deepest_stack):
+                        deepest_stack = s
+
+                paths = [path for _key, (path, _cls) in deepest_stack.items()]
+                # Outermost-to-innermost ordering: paths should be monotonically
+                # increasing in depth (number of dot-separated components)
+                path_depths = [p.count(".") for p in paths]
+                self.assertEqual(path_depths, sorted(path_depths))
+                # Exact expected paths (also verifies completeness).
+                self.assertEqual(paths, expected_paths(depth))
+
+    def test_nn_module_stack_module_list(self):
+        """nn_module_stack produces numeric path components for ModuleList children.
+
+        nn.ModuleList is widely used for repeated identical blocks (e.g.
+        transformer layers).  Downstream consumers that collapse repeated
+        sub-trees rely on each child appearing with a numeric path suffix
+        (e.g. "layers.0", "layers.1") and having structurally identical
+        nn_module_stack entries.  This test ensures ModuleList children
+        are correctly reflected in the metadata.
+        """
+        class Block(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.linear = torch.nn.Linear(4, 4, bias=False)
+
+            def forward(self, x):
+                return self.linear(x)
+
+        class Model(torch.nn.Module):
+            def __init__(self, n_blocks):
+                super().__init__()
+                self.blocks = torch.nn.ModuleList(
+                    [Block() for _ in range(n_blocks)]
+                )
+
+            def forward(self, x):
+                for blk in self.blocks:
+                    x = blk(x)
+                return x
+
+        n_blocks = 3
+        m = Model(n_blocks)
+        gm = torch.fx.symbolic_trace(m)
+
+        # Collect nn_module_stack for every node that has one
+        stacks_by_node = {}
+        for node in gm.graph.nodes:
+            s = node.meta.get("nn_module_stack") or {}
+            if s and node.op not in ("placeholder", "output"):
+                stacks_by_node[node.name] = s
+
+        # There should be at least n_blocks nodes with stacks (one per block)
+        self.assertGreaterEqual(len(stacks_by_node), n_blocks)
+
+        # Verify numeric indices appear in the paths
+        numeric_paths_seen = set()
+        for stack in stacks_by_node.values():
+            for path, _cls in stack.values():
+                # Look for "blocks.0", "blocks.1", "blocks.2" style paths
+                if "blocks." in path:
+                    parts = path.split(".")
+                    idx = parts.index("blocks")
+                    if idx + 1 < len(parts) and parts[idx + 1].isdigit():
+                        numeric_paths_seen.add(int(parts[idx + 1]))
+
+        self.assertEqual(numeric_paths_seen, set(range(n_blocks)))
+
+    def test_nn_module_stack_class_entries_are_types(self):
+        """nn_module_stack class entries are real types (not strings).
+
+        Several consumers (ONNX export, quantisation utilities, custom
+        compiler backends) access ``cls.__name__`` on nn_module_stack
+        entries.  This requires that the class value is an actual type
+        object, not a serialised string or other placeholder.
+        """
+        class UserModule(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.linear = torch.nn.Linear(4, 4)
+
+            def forward(self, x):
+                return self.linear(x)
+
+        m = UserModule()
+        gm = torch.fx.symbolic_trace(m)
+
+        found_any_stack = False
+        for node in gm.graph.nodes:
+            stack = node.meta.get("nn_module_stack") or {}
+            for _path, cls in stack.values():
+                found_any_stack = True
+                self.assertTrue(
+                    isinstance(cls, type),
+                    f"nn_module_stack class entry should be a type, got {type(cls)}: {cls}",
+                )
+        self.assertTrue(found_any_stack, "Expected at least one nn_module_stack entry")
 
     def test_transformer_preserves_nn_module_stack_for_get_attr(self):
         class M(torch.nn.Module):
@@ -2411,25 +3681,25 @@ class TestFX(JitTestCase):
         input = torch.randn(3, 4)
         self.assertEqual(new_gm(input), gm(input))
 
-    def test_fn_type_annotations(self):
-        class Foo(torch.nn.Module):
+
+
+    def test_optional_typing_dict_placeholder_annotation_python314(self):
+        class OptionalTypingDictModule(torch.nn.Module):
             def forward(
-                self, p: Pair, z: torch.Tensor, i: int
-            ) -> dict[str, torch.Tensor]:
-                return {"a": p.x + p.y + z + i}
+                self,
+                value: typing.Optional[  # noqa: UP045
+                    typing.Dict[  # noqa: UP006
+                        int, typing.Tuple[torch.Tensor, torch.Tensor]  # noqa: UP006
+                    ]
+                ],
+            ):
+                return wrapped_optional_typing_dict(value)
 
-        foo_scripted = torch.jit.script(Foo())
-        foo_scripted(Pair(torch.rand(5), torch.rand(5)), torch.rand(5), 3)
+        traced = symbolic_trace(OptionalTypingDictModule())
 
-        fixed = symbolic_trace(Foo())
-        fxed_scripted = torch.jit.script(fixed)
-        fxed_scripted(Pair(torch.rand(5), torch.rand(5)), torch.rand(5), 3)
-
-    def test_fn_type_annotation_empty(self):
-        def forward(a: list[torch.Tensor]):
-            return a[0]
-
-        torch.jit.script(symbolic_trace(forward))
+        FileCheck().check("value : typing_Union[typing_Dict").check(
+            "typing_Tuple"
+        ).check("NoneType]").run(traced.code)
 
     def test_wrapped_method(self):
         def wrap_with_relu(fn):
@@ -2453,6 +3723,37 @@ class TestFX(JitTestCase):
         graph = torch.fx.Graph()
         gm = torch.fx.GraphModule(torch.nn.Module(), graph)
         self.assertEqual(gm(), None)
+
+    def test_placeholder_only_graph_codegen(self):
+        # Placeholders emit no body lines, so a graph of only placeholders and
+        # no output still needs the `pass` body.
+        graph = torch.fx.Graph()
+        graph.placeholder("x")
+        gm = torch.fx.GraphModule(torch.nn.Module(), graph)
+        self.assertEqual(gm(1), None)
+
+    def test_complex_constant_codegen_preserves_signed_zero(self):
+        values = [
+            complex(-0.0, -1e-28),
+            complex(-0.0, 1e-28),
+            complex(0.0, -1e-28),
+            complex(1.0, -0.0),
+            complex(0.0, -0.0),
+        ]
+
+        graph = torch.fx.Graph()
+        tensor = graph.call_function(
+            torch.tensor, args=(values,), kwargs={"dtype": torch.complex64}
+        )
+        graph.output(tensor)
+        gm = torch.fx.GraphModule(torch.nn.Module(), graph)
+
+        expected = torch.tensor(values, dtype=torch.complex64)
+        result = gm()
+        self.assertEqual(result, expected)
+        self.assertEqual(torch.signbit(result.real), torch.signbit(expected.real))
+        self.assertEqual(torch.signbit(result.imag), torch.signbit(expected.imag))
+        self.assertIn("complex(-0.0, -1e-28)", gm.code)
 
     def test_sequential(self):
         m = torch.nn.Sequential(torch.nn.Conv2d(1, 1, 1))
@@ -3061,6 +4362,7 @@ class TestFX(JitTestCase):
         with self.assertRaisesRegex(AttributeError, "__update_args_kwargs"):
             node.__update_args_kwargs((), {})
 
+    @unittest.skipIf(IS_FBCODE or IS_WINDOWS or IS_MACOS, 'torch.classes._TorchScriptTesting._StackString is registered, skipping')
     def test_torchbind_class_attribute_in_fx(self):
         if IS_FBCODE or IS_WINDOWS or IS_MACOS:
             self.skipTest(
@@ -3078,6 +4380,7 @@ class TestFX(JitTestCase):
         m = FooBar1234()
         self.checkGraphModule(m, ())
 
+    @unittest.skipIf(IS_FBCODE or IS_WINDOWS or IS_MACOS, 'torch.classes._TorchScriptTesting._ReLUClass is registered, skipping')
     def test_torchbind_class_attribute_in_fx_tensor_arg(self):
         if IS_FBCODE or IS_WINDOWS or IS_MACOS:
             self.skipTest(
@@ -3108,7 +4411,7 @@ class TestFX(JitTestCase):
         class Holder(torch.nn.Module):
             def __init__(self) -> None:
                 super().__init__()
-                self.s = torch.jit.script(Scripted())
+                self.s = torch.jit._script.script(Scripted())
 
             def forward(self, x):
                 return self.s(x)
@@ -3173,8 +4476,6 @@ class TestFX(JitTestCase):
 
         traced = symbolic_trace(ReturnTypeModule())
         self.assertIn("-> list[str]", traced._code)
-        scripted = torch.jit.script(traced)
-        self.assertIn("-> List[str]", scripted.code)
 
     def test_return_type_exists_pre_pep585(self):
         class ReturnTypeModule(torch.nn.Module):
@@ -3186,8 +4487,6 @@ class TestFX(JitTestCase):
 
         traced = symbolic_trace(ReturnTypeModule())
         self.assertIn("-> typing_List[str]", traced._code)
-        scripted = torch.jit.script(traced)
-        self.assertIn("-> List[str]", scripted.code)
 
     def getitem_inner(self):
         class GetItemBase(torch.nn.Module):
@@ -3226,32 +4525,7 @@ class TestFX(JitTestCase):
         proc.join()
         self.assertEqual(proc.exitcode, 0)
 
-    def test_user_friendly_call_provenance_with_function(self):
-        def fn(x):
-            return wrapper_fn(x)
 
-        traced = torch.fx.symbolic_trace(fn)
-
-        with self.assertRaisesRegex(
-            RuntimeError,
-            "'wrapper_fn' is "
-            "being compiled since it was called"
-            " from 'fn.forward'",
-        ):
-            scripted = torch.jit.script(traced)
-
-    def test_user_friendly_call_provenance_with_module(self):
-        class M(torch.nn.Module):
-            def forward(self, x):
-                return wrapper_fn(x)
-
-        traced = torch.fx.symbolic_trace(M())
-
-        with self.assertRaisesRegex(
-            RuntimeError,
-            "'wrapper_fn' is " "being compiled since it was called" " from 'M.forward'",
-        ):
-            scripted = torch.jit.script(traced)
 
     def test_snake_case(self):
         class M(torch.nn.Module):
@@ -3528,7 +4802,7 @@ class TestFX(JitTestCase):
         self.assertIn("wrapped_via_decorator", traced.code)
         self.assertEqual(traced(0), 1)
         self.assertIs(wrapped_via_decorator, real_wrapped_via_decorator)
-        self.assertFalse(hasattr(wrapped_via_decorator, "__fx_already_patched"))
+        self.assertFalse(hasattr(wrapped_via_decorator, "_fx_already_patched"))
 
     def test_ast_rewriter_wrapped_via_decorator_and_transformed(self):
         self.assertEqual(wrapped_via_decorator(0), 1)
@@ -3543,13 +4817,13 @@ class TestFX(JitTestCase):
         self.assertIn("wrapped_via_decorator", traced.code)
         self.assertEqual(traced(0), 1)
         self.assertIs(wrapped_via_decorator, real_wrapped_via_decorator)
-        self.assertFalse(hasattr(wrapped_via_decorator, "__fx_already_patched"))
+        self.assertFalse(hasattr(wrapped_via_decorator, "_fx_already_patched"))
 
         transformed = torch.fx.Transformer(traced).transform()
         self.assertIn("wrapped_via_decorator", transformed.code)
         self.assertEqual(transformed(0), 1)
         self.assertIs(wrapped_via_decorator, real_wrapped_via_decorator)
-        self.assertFalse(hasattr(wrapped_via_decorator, "__fx_already_patched"))
+        self.assertFalse(hasattr(wrapped_via_decorator, "_fx_already_patched"))
 
     def test_ast_rewriter_wrap_with_submodule(self):
         class M(torch.nn.Module):
@@ -3751,6 +5025,30 @@ class TestFX(JitTestCase):
         gm2.delete_all_unused_submodules()
         torch.testing.assert_close(gm2(inputs), model(inputs))
 
+    def test_delete_unused_submodules_get_attr(self):
+        # A submodule that a get_attr reads, such as the body of a higher order
+        # op, keeps its own submodules.
+        root = torch.nn.Module()
+        root.submod = torch.nn.Sequential(torch.nn.Linear(10, 10), torch.nn.ReLU())
+        graph = torch.fx.Graph()
+        graph.output(graph.get_attr("submod"))
+        gm = torch.fx.GraphModule(root, graph)
+        gm.delete_all_unused_submodules()
+        self.assertEqual(
+            [name for name, _ in gm.named_modules()], ["", "submod", "submod.0", "submod.1"]
+        )
+
+    def test_has_attr_dotted_name(self):
+        root = torch.nn.Module()
+        root.sub = torch.nn.Linear(1, 1)
+        self.assertTrue(torch.fx.graph_module._has_attr(root, "sub.weight"))
+        self.assertFalse(torch.fx.graph_module._has_attr(root, "sub.missing"))
+        self.assertFalse(torch.fx.graph_module._has_attr(root, "missing.weight"))
+        # A prefix that is not a Module is followed too, as _get_attr does.
+        root.t = torch.ones(1)
+        self.assertTrue(torch.fx.graph_module._has_attr(root, "t.shape"))
+        self.assertFalse(torch.fx.graph_module._has_attr(root, "t.missing"))
+
     def test_fx_stateless(self):
         class MockModule(torch.nn.Module):
             def __init__(self) -> None:
@@ -3945,6 +5243,37 @@ class TestFX(JitTestCase):
     def test_graph_module_init_buffer_param_copied_mod_init(self):
         self._test_graph_module_init_buffer_param_copied(use_dict_init=False)
 
+    def test_graph_module_init_preserves_non_persistent_buffers(self):
+        class Child(torch.nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.register_buffer("nested", torch.ones(1), persistent=False)
+
+        class MyModule(torch.nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.register_buffer("top_level", torch.ones(1), persistent=False)
+                self.child = Child()
+
+            def forward(self, x):
+                return x + self.top_level + self.child.nested
+
+        module = MyModule()
+        graph_module = GraphModule(module, symbolic_trace(module).graph)
+
+        self.assertEqual(torch.full((1,), 2.0), graph_module(torch.zeros(1)))
+        self.assertEqual(
+            {"top_level", "child.nested"},
+            {name for name, _ in graph_module.named_buffers()},
+        )
+        self.assertEqual(
+            {"top_level"}, graph_module._non_persistent_buffers_set
+        )
+        self.assertEqual(
+            {"nested"}, graph_module.child._non_persistent_buffers_set
+        )
+        self.assertEqual({}, graph_module.state_dict())
+
     def test_annotations_with_no_forward_references(self):
         class A:
             def __call__(self, x: torch.Tensor):
@@ -4013,12 +5342,6 @@ class TestFX(JitTestCase):
         FileCheck().check("typing_Tuple[()]").check(
             "typing_Tuple[str,typing_Tuple[()]]"
         ).run(traced.code)
-
-        scripted = torch.jit.script(traced)
-
-        scripted(x, y)
-
-        FileCheck().check("Tuple[()]").check("Tuple[str, Tuple[()]]").run(scripted.code)
 
     def test_pytree(self):
         # Used to test that you can use your own placeholder class
@@ -4193,11 +5516,11 @@ class TestFX(JitTestCase):
             def create_node(
                 self,
                 kind: str,
-                target: Union[str, Callable],
+                target: str | Callable,
                 args: tuple[Argument, ...],
                 kwargs: dict[str, Any],
-                name: Optional[str] = None,
-                type_expr: Optional[Any] = None,
+                name: str | None = None,
+                type_expr: Any | None = None,
             ) -> Node:
                 n = super().create_node(kind, target, args, kwargs, name)
                 n.tag = "foo"
@@ -4253,9 +5576,6 @@ def forward(self, args_list: List[torch.Tensor]){maybe_return_annotation}:
         self.assertEqual(
             nf.graph.process_outputs(bare_fx(*nf.graph.process_inputs(vals))), f(*vals)
         )
-
-        ts_f = torch.jit.script(nf)
-        self.assertEqual(nf(vals), ts_f(vals))
 
     def test_custom_codegen_with_transformer(self):
         class ListCodeGen(CodeGen):
@@ -4426,13 +5746,335 @@ def forward(self, args_list: List[torch.Tensor]){maybe_return_annotation}:
         # recorver mutable checking flag
         torch.fx.proxy.TracerBase.check_mutable_operations = orig_tracer_mutable_flag
 
-    @unittest.skipIf(not torch.cuda.is_available(), "CUDA not available")
+    @staticmethod
+    def _capture_gm(fn, *example_inputs):
+        """Compile ``fn`` with dynamic shapes, return the captured GraphModule."""
+        from torch._dynamo.testing import EagerAndRecordGraphs
+
+        backend = EagerAndRecordGraphs()
+        torch.compile(fn, dynamic=True, backend=backend)(*example_inputs)
+        return backend.graphs[-1]
+
+    @staticmethod
+    def _find_placeholder(gm, example_value_type):
+        """Return the first placeholder whose ``meta['example_value']`` is an
+        instance of ``example_value_type``."""
+        return next(
+            n
+            for n in gm.graph.nodes
+            if n.op == "placeholder"
+            and isinstance(n.meta.get("example_value"), example_value_type)
+        )
+
+    def test_create_tensor_metadata_nodes(self):
+        def check(meta_key):
+            graph = torch.fx.Graph()
+            tensor_node = graph.placeholder("x")
+            fake = torch.empty_strided((2, 3), (5, 2), device="meta")
+            tensor_node.meta[meta_key] = fake
+
+            size_node = graph.create_size_node(tensor_node, 1)
+            stride_node = graph.create_stride_node(tensor_node, 0)
+            storage_offset_node = graph.create_storage_offset_node(tensor_node)
+
+            self.assertEqual(size_node.target, torch.ops.aten.sym_size.int)
+            self.assertEqual(size_node.args, (tensor_node, 1))
+            self.assertEqual(size_node.meta[meta_key], fake.size(1))
+
+            self.assertEqual(stride_node.target, torch.ops.aten.sym_stride.int)
+            self.assertEqual(stride_node.args, (tensor_node, 0))
+            self.assertEqual(stride_node.meta[meta_key], fake.stride(0))
+
+            self.assertEqual(
+                storage_offset_node.target, torch.ops.aten.sym_storage_offset.default
+            )
+            self.assertEqual(storage_offset_node.args, (tensor_node,))
+            self.assertEqual(storage_offset_node.meta[meta_key], fake.storage_offset())
+
+        check("val")
+        check("example_value")
+
+    @unittest.skipIf(TEST_WITH_CROSSREF, "expectedInline graph differs under TorchFunctionMode")
+    def test_materialize_symints_basic(self):
+        """``Graph.materialize_symints`` lowers each SymInt input into an FX
+        subgraph rooted at existing symbol producers."""
+        gm = self._capture_gm(lambda x: x + 1, torch.randn(8, 4))
+        # Pick a tensor placeholder so we can derive its symbolic dims.
+        tensor_placeholder = self._find_placeholder(gm, torch.Tensor)
+        h, _ = tensor_placeholder.meta["example_value"].shape  # h is a SymInt
+        self.assertIsInstance(h, torch.SymInt)
+
+        # Realistic usage: scope the materialization to run before the existing
+        # output so the new nodes land in the body (not orphaned after the
+        # return), and wire the result into the output so they're not dead.
+        output_node = next(n for n in gm.graph.nodes if n.op == "output")
+        with gm.graph.inserting_before(output_node):
+            result = gm.graph.materialize_symints(
+                [h - 1, 3 * (h - 1), (h - 1) ** 2, 5]
+            )
+        output_node.args = (output_node.args[0] + tuple(result),)
+
+        # Plain int passes through, the rest are Nodes.
+        self.assertEqual(result[3], 5)
+        for got in result[:3]:
+            self.assertIsInstance(got, torch.fx.Node)
+
+        # Note: ``h - 1`` is hash-consed across the inputs that share it as a
+        # sub-expression -- ``h - 1`` itself and ``(h - 1) ** 2`` both reference
+        # the same ``%add_1`` (``%pow_1`` takes ``%add_1`` as its base). The
+        # ``3 * (h - 1)`` input is *not* sharing here because sympy distributes
+        # it into ``3*h - 3`` (i.e., ``%mul`` + ``%add_2``), so ``h - 1`` is
+        # not a sub-expression of that lowered form.
+        self.assertExpectedInline(
+            str(gm.graph).strip(),
+            """\
+graph():
+    %s77 : torch.SymInt [num_users=2] = placeholder[target=s77]
+    %s27 : torch.SymInt [num_users=0] = placeholder[target=s27]
+    %l_x_ : torch.Tensor [num_users=1] = placeholder[target=L_x_]
+    %add : [num_users=1] = call_function[target=operator.add](args = (%l_x_, 1), kwargs = {})
+    %add_1 : [num_users=2] = call_function[target=operator.add](args = (-1, %s77), kwargs = {})
+    %mul : [num_users=1] = call_function[target=operator.mul](args = (3, %s77), kwargs = {})
+    %add_2 : [num_users=1] = call_function[target=operator.add](args = (-3, %mul), kwargs = {})
+    %pow_1 : [num_users=1] = call_function[target=operator.pow](args = (%add_1, 2), kwargs = {})
+    return (add, add_1, add_2, pow_1, 5)""",
+        )
+
+    def test_materialize_symints_constant_symint(self):
+        """A SymInt whose expression has folded to a constant is unwrapped
+        to a plain ``int`` rather than emitting any FX nodes."""
+        gm = self._capture_gm(lambda x: x + 1, torch.randn(8, 4))
+        tensor_placeholder = self._find_placeholder(gm, torch.Tensor)
+        h = tensor_placeholder.meta["example_value"].shape[0]
+        self.assertIsInstance(h, torch.SymInt)
+
+        const = h - h  # = 0, constant SymInt
+        result = gm.graph.materialize_symints([const])
+        self.assertEqual(result, [0])
+        self.assertIsInstance(result[0], int)
+
+    def test_materialize_symints_missing_symbol_rejects(self):
+        """Materializing a SymInt whose symbol has no producer in the graph
+        raises ``AssertionError`` rather than producing a dangling node."""
+        from torch.fx.experimental.symbolic_shapes import ShapeEnv
+
+        # Manufacture a SymInt with a non-constant symbol (no graph needed).
+        shape_env = ShapeEnv()
+        h = shape_env.create_unbacked_symint()
+        self.assertIsInstance(h, torch.SymInt)
+
+        # Empty graph has no producer for `h`'s symbol → must reject.
+        empty_graph = torch.fx.Graph()
+        with self.assertRaisesRegex(AssertionError, "no producer for"):
+            empty_graph.materialize_symints([h])
+
+    @unittest.skipIf(TEST_WITH_CROSSREF, "expectedInline graph differs under TorchFunctionMode")
+    def test_materialize_symints_symint_placeholder(self):
+        """When the symbol is produced by a top-level SymInt placeholder, the
+        placeholder itself is used as the symbol's producer — no
+        `sym_size.int` node is emitted."""
+        gm = self._capture_gm(lambda n: torch.zeros(n + 1), 8)
+        sym_placeholder = self._find_placeholder(gm, torch.SymInt)
+        s = sym_placeholder.meta["example_value"]
+        self.assertIsInstance(s, torch.SymInt)
+
+        output_node = next(n for n in gm.graph.nodes if n.op == "output")
+        with gm.graph.inserting_before(output_node):
+            result = gm.graph.materialize_symints([s + 2, s * 3])
+        output_node.args = (output_node.args[0] + tuple(result),)
+
+        self.assertEqual(len(result), 2)
+        for got in result:
+            self.assertIsInstance(got, torch.fx.Node)
+
+        # The new `add_1` and `mul` reference `%l_n_` (the SymInt placeholder)
+        # directly — no `aten.sym_size.int` node was emitted to recover `s`.
+        self.assertExpectedInline(
+            str(gm.graph).strip(),
+            """\
+graph():
+    %l_n_ : torch.SymInt [num_users=3] = placeholder[target=L_n_]
+    %add : [num_users=1] = call_function[target=operator.add](args = (%l_n_, 1), kwargs = {})
+    %zeros : [num_users=1] = call_function[target=torch.zeros](args = (%add,), kwargs = {})
+    %add_1 : [num_users=1] = call_function[target=operator.add](args = (2, %l_n_), kwargs = {})
+    %mul : [num_users=1] = call_function[target=operator.mul](args = (3, %l_n_), kwargs = {})
+    return (zeros, add_1, mul)""",
+        )
+
+    def test_materialize_symints_unbacked_via_unbacked_bindings(self):
+        """When an unbacked SymInt's producer is described by
+        ``node.meta['unbacked_bindings']`` with a non-trivial keypath (e.g.
+        ``nonzero()`` → ``.size(0)``), ``materialize_symints`` follows the
+        keypath to emit the right accessor (``aten.sym_size.int``)."""
+        from torch.fx.experimental.proxy_tensor import make_fx
+
+        def f(x):
+            return torch.nonzero(x)
+
+        gm = make_fx(f, tracing_mode="symbolic")(torch.randn(10))
+        nonzero_node = next(
+            n
+            for n in gm.graph.nodes
+            if n.target == torch.ops.aten.nonzero.default
+        )
+        bindings = nonzero_node.meta["unbacked_bindings"]
+        self.assertEqual(len(bindings), 1)
+        u = next(iter(bindings))
+        # u is the unbacked SymInt for nonzero's first output dim.
+        u_symint = nonzero_node.meta["val"].shape[0]
+        self.assertIsInstance(u_symint, torch.SymInt)
+        self.assertEqual(u_symint.node._expr, u)
+
+        result = gm.graph.materialize_symints([u_symint + 5])
+        self.assertEqual(len(result), 1)
+        self.assertIsInstance(result[0], torch.fx.Node)
+
+        # The keypath `(CallMethodKey("size"), SequenceKey(0))` is traversed,
+        # emitting `aten.sym_size.int(%nonzero, 0)` as the producer.
+        sym_size_nodes = [
+            n
+            for n in gm.graph.nodes
+            if n.target == torch.ops.aten.sym_size.int
+        ]
+        self.assertEqual(len(sym_size_nodes), 1)
+        self.assertIs(sym_size_nodes[0].args[0], nonzero_node)
+        self.assertEqual(sym_size_nodes[0].args[1], 0)
+
+    def test_materialize_symints_unbacked_via_divide_by_key(self):
+        """When an unbacked-binding keypath ends in ``DivideByKey(s_backed)``,
+        ``materialize_symints`` emits ``producer // s_backed_node`` -- where
+        ``s_backed_node`` is the lowered backed shape symbol, not a raw SymInt.
+        """
+        from torch.fx.experimental.proxy_tensor import make_fx
+        from torch.fx.experimental.symbolic_shapes import DivideByKey
+
+        # Trace a graph that has a tensor placeholder + nonzero producer for
+        # an unbacked symbol. We then synthetically rewrite the binding so
+        # the keypath includes a ``DivideByKey(s_backed)`` component, where
+        # ``s_backed`` is a backed shape symbol of the input tensor.
+        def f(x, y):
+            return torch.nonzero(y)
+
+        gm = make_fx(f, tracing_mode="symbolic")(
+            torch.randn(8, 4), torch.randn(10)
+        )
+        nonzero_node = next(
+            n
+            for n in gm.graph.nodes
+            if n.target == torch.ops.aten.nonzero.default
+        )
+        tensor_ph = next(
+            n
+            for n in gm.graph.nodes
+            if n.op == "placeholder"
+            and isinstance(n.meta.get("val"), torch.Tensor)
+            and n.meta["val"].dim() == 2
+        )
+        s_backed_symint = tensor_ph.meta["val"].shape[0]
+        self.assertIsInstance(s_backed_symint, torch.SymInt)
+
+        # Splice DivideByKey(s_backed) onto the existing keypath. The
+        # synthetic semantic: u = nonzero.size(0) // s_backed.
+        u, keypath = next(iter(nonzero_node.meta["unbacked_bindings"].items()))
+        nonzero_node.meta["unbacked_bindings"] = {
+            u: keypath + (DivideByKey(s_backed_symint),)
+        }
+        u_symint = nonzero_node.meta["val"].shape[0]
+
+        output_node = next(n for n in gm.graph.nodes if n.op == "output")
+        with gm.graph.inserting_before(output_node):
+            result = gm.graph.materialize_symints([u_symint + 1])
+        output_node.args = ((output_node.args[0],) + tuple(result),)
+
+        self.assertEqual(len(result), 1)
+        self.assertIsInstance(result[0], torch.fx.Node)
+
+        # A floordiv node was emitted whose divisor is the lowered backed
+        # shape symbol (a ``sym_size.int(%tensor_ph, 0)`` node) -- not a raw
+        # SymInt object.
+        self.assertExpectedInline(
+            str(gm.graph).strip(),
+            """\
+graph():
+    %x_1 : [num_users=1] = placeholder[target=x_1]
+    %y_1 : [num_users=1] = placeholder[target=y_1]
+    %nonzero : [num_users=2] = call_function[target=torch.ops.aten.nonzero.default](args = (%y_1,), kwargs = {})
+    %sym_size_int : [num_users=1] = call_function[target=torch.ops.aten.sym_size.int](args = (%x_1, 0), kwargs = {})
+    %sym_size_int_1 : [num_users=1] = call_function[target=torch.ops.aten.sym_size.int](args = (%nonzero, 0), kwargs = {})
+    %floordiv : [num_users=1] = call_function[target=operator.floordiv](args = (%sym_size_int_1, %sym_size_int), kwargs = {})
+    %add : [num_users=1] = call_function[target=operator.add](args = (1, %floordiv), kwargs = {})
+    return (nonzero, add)""",
+        )
+
+        floordiv_nodes = [
+            n for n in gm.graph.nodes if n.target is operator.floordiv
+        ]
+        self.assertEqual(len(floordiv_nodes), 1)
+        divisor_arg = floordiv_nodes[0].args[1]
+        self.assertIsInstance(divisor_arg, torch.fx.Node)
+        self.assertEqual(divisor_arg.target, torch.ops.aten.sym_size.int)
+        self.assertIs(divisor_arg.args[0], tensor_ph)
+
+def run_getitem_target():
+    from torch.fx._symbolic_trace import _wrapped_methods_to_patch
+
+    _wrapped_methods_to_patch.append((torch.Tensor, "__getitem__"))
+    try:
+        TestFX().getitem_inner()
+    finally:
+        _wrapped_methods_to_patch.pop()
+
+
+class TestFXProfilerDevice(JitTestCase):
+    hw_classification = HardwareClassification.ACCELERATOR
+
+    def setUp(self):
+        super().setUp()
+        # Checking for mutable operations while tracing is feature flagged
+        # Enable it in testing but not by default
+        self.orig_tracer_mutable_flag = (
+            torch.fx.proxy.TracerBase.check_mutable_operations
+        )
+        torch.fx.proxy.TracerBase.check_mutable_operations = True
+
+    def tearDown(self):
+        super().tearDown()
+        torch.fx.proxy.TracerBase.check_mutable_operations = (
+            self.orig_tracer_mutable_flag
+        )
+
+    def _assert_profiler_stack_traces_for_nodes(
+        self,
+        traces: str,
+        node_requirements: dict[str, tuple[str, ...]],
+    ) -> None:
+        parsed = _parse_profiler_trace_lines(traces)
+        self.assertTrue(
+            len(parsed) > 0, "expected enriched profiler events with stack traces"
+        )
+
+        by_node: dict[str, list[str]] = collections.defaultdict(list)
+        for _event, node, stack_trace in parsed:
+            by_node[node].append(stack_trace)
+
+        for node, required_substrings in node_requirements.items():
+            self.assertIn(node, by_node, f"no enriched events for node={node}")
+            stacks = by_node[node]
+            matched = any(
+                all(sub in st for sub in required_substrings) for st in stacks
+            )
+            self.assertTrue(
+                matched,
+                f"node={node}: no stack trace containing {required_substrings}; got {stacks}",
+            )
+
     @torch.fx.experimental._config.patch("enrich_profiler_metadata", True)
-    def test_profiler_stack_trace_augmentation(self):
+    def test_profiler_stack_trace_augmentation(self, device):
         """
         Test that map_recorded_events_to_aten_ops_with_stack_trace correctly
         augments profiler events with stack traces from FX metadata registry.
         """
+        device_activity = getattr(ProfilerActivity, self.device_type.upper())
 
         # Simple test model
         class TestModel(torch.nn.Module):
@@ -4448,27 +6090,37 @@ def forward(self, args_list: List[torch.Tensor]){maybe_return_annotation}:
                 x = self.linear2(x)
                 return x
 
-        model = TestModel().cuda()
+        model = TestModel().to(device)
 
         # Compile the model
         compiled_model = torch.compile(model, backend="aot_eager", fullgraph=True)
 
-        # Warmup
-        for _ in range(3):
-            _ = compiled_model(torch.randn(10, 10, device="cuda"))
+        # Pin cuBLASLt to keep the CUDA trace stable.
+        blas_context = (
+            blas_library_context("cublaslt")
+            if self.device_type == "cuda"
+            else contextlib.nullcontext()
+        )
+        with blas_context:
+            # Warmup
+            for _ in range(3):
+                _ = compiled_model(torch.randn(10, 10, device=device))
 
-        # Profile with the compiled model
-        with profile(
-            activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA],
-        ) as prof:
-            result = compiled_model(torch.randn(10, 10, device="cuda"))
+            # Profile with the compiled model
+            with profile(
+                activities=[ProfilerActivity.CPU, device_activity],
+            ) as prof:
+                result = compiled_model(torch.randn(10, 10, device=device))
 
         actual_traces = _enrich_profiler_traces(prof)
 
-        # Handle platform-specific event names
-        if torch.version.hip:
+        if self.device_type == "xpu":
+            actual_traces = _normalize_xpu_profiler_traces(actual_traces)
+            kernel_event = kernel_event_relu = "urEnqueueKernelLaunch"
+        elif torch.version.hip:
             actual_traces = '\n'.join(
-                line for line in actual_traces.split('\n')
+                line
+                for line in actual_traces.split('\n')
                 if 'hipGetDeviceProperties' not in line
             )
             kernel_event = "hipExtModuleLaunchKernel"
@@ -4477,7 +6129,47 @@ def forward(self, args_list: List[torch.Tensor]){maybe_return_annotation}:
             kernel_event = "cudaLaunchKernel"
             kernel_event_relu = "cudaLaunchKernel"
 
-        expected = f"""\
+        if IS_WINDOWS:
+            self._assert_profiler_stack_traces_for_nodes(
+                actual_traces,
+                {
+                    "addmm": ("linear",),
+                    "relu": ("relu",),
+                    "addmm_1": ("linear",),
+                },
+            )
+        elif self.device_type == "xpu":
+            expected = f"""\
+event=aten::t node=t stack_trace=x = self.linear1(x)
+event=aten::transpose node=t stack_trace=x = self.linear1(x)
+event=aten::as_strided node=t stack_trace=x = self.linear1(x)
+event=aten::addmm node=addmm stack_trace=x = self.linear1(x)
+event=aten::resize_ node=addmm stack_trace=x = self.linear1(x)
+event=aten::expand node=addmm stack_trace=x = self.linear1(x)
+event=aten::as_strided node=addmm stack_trace=x = self.linear1(x)
+event=aten::empty node=addmm stack_trace=x = self.linear1(x)
+event={kernel_event} node=addmm stack_trace=x = self.linear1(x)
+event=aten::relu node=relu stack_trace=x = self.relu(x)
+event=aten::clamp_min node=relu stack_trace=x = self.relu(x)
+event={kernel_event_relu} node=relu stack_trace=x = self.relu(x)
+event=aten::t node=t_1 stack_trace=x = self.linear2(x)
+event=aten::transpose node=t_1 stack_trace=x = self.linear2(x)
+event=aten::as_strided node=t_1 stack_trace=x = self.linear2(x)
+event=aten::addmm node=addmm_1 stack_trace=x = self.linear2(x)
+event=aten::resize_ node=addmm_1 stack_trace=x = self.linear2(x)
+event=aten::expand node=addmm_1 stack_trace=x = self.linear2(x)
+event=aten::as_strided node=addmm_1 stack_trace=x = self.linear2(x)
+event=aten::empty node=addmm_1 stack_trace=x = self.linear2(x)
+event={kernel_event} node=addmm_1 stack_trace=x = self.linear2(x)"""
+            self.assertExpectedInline(actual_traces, expected)
+        else:
+            # cuBLASLt's internal capture checks need not all appear in the trace.
+            actual_traces = "\n".join(
+                line
+                for line in actual_traces.splitlines()
+                if not line.startswith("event=cudaStreamIsCapturing ")
+            )
+            expected = f"""\
 event=aten::t node=t stack_trace=x = self.linear1(x)
 event=aten::transpose node=t stack_trace=x = self.linear1(x)
 event=aten::as_strided node=t stack_trace=x = self.linear1(x)
@@ -4491,16 +6183,15 @@ event=aten::transpose node=t_1 stack_trace=x = self.linear2(x)
 event=aten::as_strided node=t_1 stack_trace=x = self.linear2(x)
 event=aten::addmm node=addmm_1 stack_trace=x = self.linear2(x)
 event={kernel_event} node=addmm_1 stack_trace=x = self.linear2(x)"""
+            self.assertExpectedInline(actual_traces, expected)
 
-        self.assertExpectedInline(actual_traces, expected)
-
-    @unittest.skipIf(not torch.cuda.is_available(), "CUDA not available")
     @torch.fx.experimental._config.patch("enrich_profiler_metadata", True)
-    def test_profiler_multiple_modules(self):
+    def test_profiler_multiple_modules(self, device):
         """
         Test that multiple compiled modules under the same profiler session
         have their events correctly augmented with stack traces.
         """
+        device_activity = getattr(ProfilerActivity, self.device_type.upper())
 
         class ModelA(torch.nn.Module):
             def forward(self, x):
@@ -4510,8 +6201,8 @@ event={kernel_event} node=addmm_1 stack_trace=x = self.linear2(x)"""
             def forward(self, x):
                 return x - 1
 
-        model_a = ModelA().cuda()
-        model_b = ModelB().cuda()
+        model_a = ModelA().to(device)
+        model_b = ModelB().to(device)
 
         # Compile both models
         compiled_a = torch.compile(model_a, backend="aot_eager", fullgraph=True)
@@ -4519,32 +6210,39 @@ event={kernel_event} node=addmm_1 stack_trace=x = self.linear2(x)"""
 
         # Warmup
         for _ in range(3):
-            _ = compiled_a(torch.randn(10, 10, device="cuda"))
-            _ = compiled_b(torch.randn(1, 3, 8, 8, device="cuda"))
+            _ = compiled_a(torch.randn(10, 10, device=device))
+            _ = compiled_b(torch.randn(1, 3, 8, 8, device=device))
 
         # Profile both models in the same session
         with profile(
-            activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA],
+            activities=[ProfilerActivity.CPU, device_activity],
         ) as prof:
-            result_a = compiled_a(torch.randn(10, 10, device="cuda"))
-            result_b = compiled_b(torch.randn(1, 3, 8, 8, device="cuda"))
+            result_a = compiled_a(torch.randn(10, 10, device=device))
+            result_b = compiled_b(torch.randn(1, 3, 8, 8, device=device))
 
         actual_traces = _enrich_profiler_traces(prof)
-        kernel_event = "hipLaunchKernel" if torch.version.hip else "cudaLaunchKernel"
-        self.assertExpectedInline(actual_traces, f"""\
+
+        if self.device_type == "xpu":
+            actual_traces = _normalize_xpu_profiler_traces(actual_traces)
+            kernel_event = "urEnqueueKernelLaunch"
+        else:
+            kernel_event = "hipLaunchKernel" if torch.version.hip else "cudaLaunchKernel"
+        self.assertExpectedInline(
+            actual_traces,
+            f"""\
 event=aten::add node=add stack_trace=return x + 1
 event={kernel_event} node=add stack_trace=return x + 1
 event=aten::sub node=sub stack_trace=return x - 1
-event={kernel_event} node=sub stack_trace=return x - 1"""
-            )
+event={kernel_event} node=sub stack_trace=return x - 1""",
+        )
 
-    @unittest.skipIf(not torch.cuda.is_available(), "CUDA not available")
     @torch.fx.experimental._config.patch("enrich_profiler_metadata", True)
-    def test_profiler_nested_graph_modules(self):
+    def test_profiler_nested_graph_modules(self, device):
         """
         Test that nested graph modules (e.g., graph modules calling subgraphs)
         have their events correctly augmented with stack traces.
         """
+        device_activity = getattr(ProfilerActivity, self.device_type.upper())
 
         # Model with nested structure
         class Mod(torch.nn.Module):
@@ -4559,34 +6257,72 @@ event={kernel_event} node=sub stack_trace=return x - 1"""
                 a = s + self.c
                 return a
 
-        model = Mod().cuda()
+        model = Mod().to(device)
 
         # Compile the model (this may create nested graph modules)
         compiled_model = torch.compile(model, backend="aot_eager", fullgraph=True)
 
         # Warmup
         for _ in range(3):
-            _ = compiled_model(torch.randn(10, 10, device="cuda"), torch.randn(10, 10, device="cuda"))
+            _ = compiled_model(
+                torch.randn(10, 10, device=device), torch.randn(10, 10, device=device)
+            )
 
         # Profile
         with profile(
-            activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA],
+            activities=[ProfilerActivity.CPU, device_activity],
         ) as prof:
-            result = compiled_model(torch.randn(10, 10, device="cuda"), torch.randn(10, 10, device="cuda"))
+            result = compiled_model(
+                torch.randn(10, 10, device=device), torch.randn(10, 10, device=device)
+            )
 
         actual_traces = _enrich_profiler_traces(prof)
-        kernel_event = "hipLaunchKernel" if torch.version.hip else "cudaLaunchKernel"
-        self.assertExpectedInline(actual_traces, f"""\
+
+        if self.device_type == "xpu":
+            actual_traces = _normalize_xpu_profiler_traces(actual_traces)
+            kernel_event = "urEnqueueKernelLaunch"
+        else:
+            kernel_event = "hipLaunchKernel" if torch.version.hip else "cudaLaunchKernel"
+        self.assertExpectedInline(
+            actual_traces,
+            f"""\
 event=aten::mul node=mul stack_trace=m = torch.mul(x, y)
 event={kernel_event} node=mul stack_trace=m = torch.mul(x, y)
 event=aten::sin node=sin stack_trace=s = m.sin()
 event={kernel_event} node=sin stack_trace=s = m.sin()
 event=aten::add node=add stack_trace=a = s + self.c
-event={kernel_event} node=add stack_trace=a = s + self.c"""
-            )
+event={kernel_event} node=add stack_trace=a = s + self.c""",
+        )
 
-    @unittest.skipIf(not torch.cuda.is_available(), "CUDA not available")
-    def test_graph_module_with_hop_serialization(self):
+
+instantiate_device_type_tests(
+    TestFXProfilerDevice,
+    globals(),
+    except_for=("cpu", "privateuse1"),
+    allow_xpu=True,
+)
+
+
+class TestFXDevice(JitTestCase):
+    hw_classification = HardwareClassification.ACCELERATOR
+
+    def setUp(self):
+        super().setUp()
+        # Checking for mutable operations while tracing is feature flagged
+        # Enable it in testing but not by default
+        self.orig_tracer_mutable_flag = (
+            torch.fx.proxy.TracerBase.check_mutable_operations
+        )
+        torch.fx.proxy.TracerBase.check_mutable_operations = True
+
+    def tearDown(self):
+        super().tearDown()
+        torch.fx.proxy.TracerBase.check_mutable_operations = (
+            self.orig_tracer_mutable_flag
+        )
+
+    @xfailIfNoAcceleratorTriton
+    def test_graph_module_with_hop_serialization(self, device):
         """
         Test that a GraphModule containing HigherOrderOperators that don't take
         callable arguments can be serialized and deserialized via __reduce__.
@@ -4595,6 +6331,11 @@ event={kernel_event} node=add stack_trace=a = s + self.c"""
         so they can be symbolically traced during deserialization without needing
         special handling.
         """
+        from torch.utils._triton import has_triton
+
+        if not has_triton(include_cpu=True):
+            self.skipTest("mul2_kernel is only defined when Triton is usable")
+
         from torch._higher_order_ops.triton_kernel_wrap import (
             kernel_side_table,
             triton_kernel_wrapper_functional,
@@ -4624,8 +6365,8 @@ event={kernel_event} node=add stack_trace=a = s + self.c"""
 
         fake_mode = FakeTensorMode(shape_env=ShapeEnv())
         with fake_mode:
-            t1 = torch.randn(5)
-            t2 = torch.randn(5)
+            t1 = torch.randn(5, device=device)
+            t2 = torch.randn(5, device=device)
         gm = make_fx(f, tracing_mode="fake")(t1, t2)
 
         self.assertTrue(
@@ -4655,18 +6396,19 @@ event={kernel_event} node=add stack_trace=a = s + self.c"""
         )
 
 
-def run_getitem_target():
-    from torch.fx._symbolic_trace import _wrapped_methods_to_patch
-
-    _wrapped_methods_to_patch.append((torch.Tensor, "__getitem__"))
-    try:
-        TestFX().getitem_inner()
-    finally:
-        _wrapped_methods_to_patch.pop()
+instantiate_device_type_tests(TestFXDevice, globals(), allow_xpu=True)
 
 
 class TestOperatorSignatures(JitTestCase):
+    hw_classification = HardwareClassification.CPU
+
+    @preserves_device_selection
     def setUp(self):
+        # Don't call super().setUp() — JitTestCase.setUp installs JIT emit
+        # hooks that cause segfaults during process cleanup. Record state
+        # baselines that tearDown checks for.
+        self._prev_torch_function_mode_stack_len = torch._C._len_torch_function_stack()
+        self._prev_torch_function_state = torch._C._get_torch_function_state()
         # Checking for mutable operations while tracing is feature flagged
         # Enable it in testing but not by default
         self.orig_tracer_mutable_flag = (
@@ -4679,8 +6421,7 @@ class TestOperatorSignatures(JitTestCase):
             self.orig_tracer_mutable_flag
         )
 
-    @onlyCPU
-    @ops(op_db, allowed_dtypes=(torch.float,))
+    @ops([op for op in op_db if isinstance(op.op, types.BuiltinFunctionType)], allowed_dtypes=(torch.float,))
     def test_get_torch_func_signature_exhaustive(self, device, dtype, op):
         if not isinstance(op.op, types.BuiltinFunctionType):
             raise unittest.SkipTest("This path doesn't work on Python functions")
@@ -4706,6 +6447,8 @@ class TestOperatorSignatures(JitTestCase):
 
 
 class TestFXAPIBackwardCompatibility(JitTestCase):
+    hw_classification = HardwareClassification.GENERIC
+
     def setUp(self):
         super().setUp()
         self.maxDiff = None
@@ -4814,6 +6557,7 @@ class TestFXAPIBackwardCompatibility(JitTestCase):
         None: "None",
         typing.Iterator: "Iterator",
         collections.abc.Iterator: "Iterator",
+        types.ModuleType: "types.ModuleType",
     }
 
     _UNBOUND_TYPES = {
@@ -4835,6 +6579,11 @@ class TestFXAPIBackwardCompatibility(JitTestCase):
 
         # Forward ref
         if isinstance(t, str):
+            # Normalize "X | None" string annotations to Optional format
+            if t.endswith(" | None"):
+                inner = t[: -len(" | None")]
+                result = f"Optional[{inner}]"
+                return result if recursive else f"'{result}'"
             if recursive:
                 return t
             else:
@@ -4874,7 +6623,7 @@ class TestFXAPIBackwardCompatibility(JitTestCase):
 
         if origin in {tuple, tuple}:
             return f"Tuple{contained_type_str}"
-        if origin == typing.Union:
+        if origin == typing.Union or isinstance(t, types.UnionType):
             # Annoying hack to detect Optional
             if len(contained) == 2 and (contained[0] is type(None)) ^ (
                 contained[1] is type(None)
@@ -5064,6 +6813,8 @@ class TestFXAPIBackwardCompatibility(JitTestCase):
 # This is failing on Python 3.12 : https://github.com/pytorch/pytorch/issues/119454
 @unittest.skipIf(sys.version_info >= (3, 12), "Failing on python 3.12+")
 class TestFunctionalTracing(JitTestCase):
+    hw_classification = HardwareClassification.GENERIC
+
     def setUp(self):
         super().setUp()
         # Checking for mutable operations while tracing is feature flagged
@@ -5140,6 +6891,7 @@ class TestFunctionalTracing(JitTestCase):
         "relu_": BUILT_IN_FUNC,
         "rrelu_": BUILT_IN_FUNC,
         "selu_": BUILT_IN_FUNC,
+        "scaled_addmm_": MUTABLE,
         "scaled_dot_product_attention": BUILT_IN_FUNC,
         "softplus": BUILT_IN_FUNC,
         "softshrink": BUILT_IN_FUNC,
@@ -5157,6 +6909,7 @@ class TestFunctionalTracing(JitTestCase):
         "max_pool1d": PROXY_ITERABLE,
         "max_pool2d": PROXY_ITERABLE,
         "max_pool3d": PROXY_ITERABLE,
+        "max_pool3d_with_indices": CONTROL_FLOW,
         "lp_pool2d": PROXY_ITERATED,
         "lp_pool3d": PROXY_ITERATED,
         "max_unpool1d": PROXY_ITERATED,
@@ -5172,6 +6925,7 @@ class TestFunctionalTracing(JitTestCase):
         "celu": CONTROL_FLOW,
         "cosine_embedding_loss": CONTROL_FLOW,
         "cross_entropy": CONTROL_FLOW,
+        "linear_cross_entropy": CONTROL_FLOW,
         "ctc_loss": CONTROL_FLOW,
         "dropout": CONTROL_FLOW,
         "dropout1d": CONTROL_FLOW,
@@ -5182,6 +6936,16 @@ class TestFunctionalTracing(JitTestCase):
         "embedding_bag": CONTROL_FLOW,
         "feature_alpha_dropout": CONTROL_FLOW,
         "gaussian_nll_loss": CONTROL_FLOW,
+        "flex_bmm": (RuntimeError, r"kernel_options must be a dict, got Proxy"),
+        "flex_grouped_mm": (
+            RuntimeError,
+            r"kernel_options must be a dict, got Proxy",
+        ),
+        "flex_mm": (RuntimeError, r"kernel_options must be a dict, got Proxy"),
+        "flex_scaled_mm": (
+            RuntimeError,
+            r"kernel_options must be a dict, got Proxy",
+        ),
         "glu": CONTROL_FLOW,
         "grid_sample": CONTROL_FLOW,
         "group_norm": CONTROL_FLOW,
@@ -5331,13 +7095,20 @@ class TestFunctionalTracing(JitTestCase):
 TestFunctionalTracing.generate_tests()
 
 
-instantiate_device_type_tests(TestOperatorSignatures, globals())
+instantiate_device_type_tests(TestOperatorSignatures, globals(), only_for="cpu")
 
 
 @skipIfTorchDynamo("too slow")
 @skipIfNoTorchVision
 class TestVisionTracing(JitTestCase):
+    hw_classification = HardwareClassification.GENERIC
+
     def setUp(self):
+        # Don't call super().setUp() — JitTestCase.setUp installs JIT emit
+        # hooks that cause segfaults during process cleanup. Record state
+        # baselines that tearDown checks for.
+        self._prev_torch_function_mode_stack_len = torch._C._len_torch_function_stack()
+        self._prev_torch_function_state = torch._C._get_torch_function_state()
         # Checking for mutable operations while tracing is feature flagged
         # Enable it in testing but not by default
         self.orig_tracer_mutable_flag = (
@@ -5351,10 +7122,6 @@ class TestVisionTracing(JitTestCase):
         )
 
     PROXY_ITERATED = (TraceError, r"Proxy object cannot be iterated")
-    INCONSISTENT_TYPE = (
-        RuntimeError,
-        r"Return value was annotated as having type __torch__.torchvision.models[.\w]+ but is actually of type Tensor",
-    )
 
     UNTRACEABLE_MODELS = {
         "fasterrcnn_resnet50_fpn": PROXY_ITERATED,
@@ -5369,10 +7136,6 @@ class TestVisionTracing(JitTestCase):
         "ssd300_vgg16": PROXY_ITERATED,
         "fcos_resnet50_fpn": PROXY_ITERATED,
         "ssdlite320_mobilenet_v3_large": PROXY_ITERATED,
-    }
-    UNSCRIPTABLE_MODELS = {
-        "googlenet": INCONSISTENT_TYPE,
-        "inception_v3": INCONSISTENT_TYPE,
     }
 
     output_transform = {
@@ -5405,15 +7168,6 @@ class TestVisionTracing(JitTestCase):
                 a = out_transform(model(x))
                 b = out_transform(graph(x))
                 self.assertEqual(a, b)
-
-                if name in self.UNSCRIPTABLE_MODELS:
-                    err, exc = self.UNSCRIPTABLE_MODELS[name]
-                    with self.assertRaisesRegex(err, exc):
-                        script = torch.jit.script(graph)
-                else:
-                    script = torch.jit.script(graph)
-                    c = out_transform(script(x))
-                    self.assertEqual(a, c)
 
         return run_test
 
@@ -5471,6 +7225,7 @@ class TestVisionTracing(JitTestCase):
 
 if HAS_TORCHVISION:
     TestVisionTracing.generate_tests()
+
 
 if __name__ == "__main__":
     run_tests()

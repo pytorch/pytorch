@@ -5,8 +5,10 @@
 #include <typeinfo>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
+#include <c10/util/irange.h>
 #include <torch/csrc/jit/jit_log.h>
 #include <torch/csrc/jit/jit_opt_limit.h>
 #include <torch/csrc/jit/tensorexpr/ir_simplifier.h>
@@ -42,7 +44,7 @@ static std::vector<std::vector<ForPtr>> GetAllPerfectlyNestedLoopNests(
     return all_nested_loops;
   }
   nested_loops.push_back(loops[0]);
-  for (size_t i = 1; i < loops.size(); i++) {
+  for (const auto i : c10::irange(1, loops.size())) {
     auto last_loop = nested_loops.back();
     auto next_loop = loops[i];
     if (last_loop->body()->nstmts() == 1 &&
@@ -71,14 +73,16 @@ static std::tuple<std::vector<T>, std::vector<int>> select_n_randomly(
   std::vector<T> selected_objects;
   std::vector<int> selected_indices;
   if (static_cast<int>(indices.size()) < n) {
-    return std::make_tuple(selected_objects, selected_indices);
+    return std::make_tuple(
+        std::move(selected_objects), std::move(selected_indices));
   }
-  for (int i = 0; i < n; i++) {
+  for (const auto i : c10::irange(n)) {
     int index = indices[i];
     selected_indices.push_back(index);
     selected_objects.push_back(objects[index]);
   }
-  return std::make_tuple(selected_objects, selected_indices);
+  return std::make_tuple(
+      std::move(selected_objects), std::move(selected_indices));
 }
 
 static int find_factor(const ForPtr& loop) {
@@ -210,7 +214,7 @@ void loopnestRandomization(int64_t seed, LoopNest& l) {
   };
   bool can_inline = true;
   try {
-    for (int n_transform = 0; n_transform < n_transforms; n_transform++) {
+    for (const auto n_transform : c10::irange(n_transforms)) {
       int transform = std::rand() % MAX_TRANSFORM;
       switch (transform) {
         case SIMPLIFY: {
@@ -638,7 +642,7 @@ void loopnestRandomization(int64_t seed, LoopNest& l) {
           // simplicity. For now, we collect producer and the immediate parent
           // loop of the consumer. We could collect all the consumer enclosing
           // loops, but then we will have to clean up the ones that are shared
-          // with the producer encloser loop. Currently, we only test on the
+          // with the producer enclosing loop. Currently, we only test on the
           // immediate parent loop.
           auto buffers = BufFinder::find(l.root_stmt());
           std::vector<std::pair<StmtPtr, ForPtr>> producer_consumer_pairs;
@@ -734,7 +738,7 @@ void loopnestRandomization(int64_t seed, LoopNest& l) {
   } catch (...) {
     std::cout << "EXCEPTION THROWN!\n";
     std::cout << "SEED: " << seed << '\n';
-    throw std::runtime_error("Random test failed");
+    TORCH_CHECK(false, "Random test failed");
   }
   message = "End of transformations;\n";
   randomization_helper::printHistory(n_transforms, message);

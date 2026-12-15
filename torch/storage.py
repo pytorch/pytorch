@@ -6,10 +6,10 @@ import collections
 import copy
 import functools
 import io
+import pickle
 import threading
 import warnings
-from typing import Any, cast, TYPE_CHECKING, TypeVar
-from typing_extensions import Self
+from typing import Any, cast, Self, TYPE_CHECKING, TypeVar
 
 import torch
 from torch._utils import _to, _type
@@ -36,6 +36,15 @@ _share_memory_lock = threading.Lock()
 _share_memory_map: dict[int, threading.RLock] = {}
 
 T = TypeVar("T", bound="_StorageBase | TypedStorage")
+
+
+def _throws_on_data_ptr_access(storage: _StorageBase | TypedStorage) -> _bool:
+    # Whether storage.data_ptr() would raise (e.g. FakeTensor,
+    # FunctionalTensor, or a cudagraph-invalidated storage). Non-throwing
+    # replacement for wrapping data_ptr() in a try/except RuntimeError.
+    return torch._C._storage_throw_on_immutable_data_ptr(
+        storage._cdata
+    ) or torch._C._storage_throw_on_mutable_data_ptr(storage._cdata)
 
 
 class _StorageBase:
@@ -222,11 +231,7 @@ class _StorageBase:
         raise NotImplementedError
 
     def __repr__(self):
-        info_str = f"[{torch.typename(self)}(device={self.device}) of size {len(self)}]"
-        if self.device.type == "meta":
-            return "...\n" + info_str
-        data_str = " " + "\n ".join(str(self[i]) for i in range(self.size()))
-        return data_str + "\n" + info_str
+        return f"[{torch.typename(self)}(device={self.device}) of size {len(self)}]"
 
     def __iter__(self):
         return iter(self[i] for i in range(self.size()))
@@ -352,11 +357,11 @@ class _StorageBase:
         """Casts this storage to float8_e4m3fnuz type"""
         return self._to(torch.float8_e4m3fnuz)
 
-    def is_pinned(self, device: str | torch.device = "cuda"):
+    def is_pinned(self, device: DeviceLikeType | None = None):
         r"""Determine whether the CPU storage is already pinned on device.
 
         Args:
-            device (str or torch.device): The device to pin memory on (default: ``'cuda'``).
+            device (str or torch.device): The device to pin memory on (default: ``None``).
                 This argument is discouraged and subject to deprecated.
 
         Returns:
@@ -368,11 +373,11 @@ class _StorageBase:
             .is_pinned(device)
         )
 
-    def pin_memory(self, device: str | torch.device = "cuda"):
+    def pin_memory(self, device: DeviceLikeType | None = None):
         r"""Copy the CPU storage to pinned memory, if it's not already pinned.
 
         Args:
-            device (str or torch.device): The device to pin memory on (default: ``'cuda'``).
+            device (str or torch.device): The device to pin memory on (default: ``None``).
                 This argument is discouraged and subject to deprecated.
 
         Returns:
@@ -392,8 +397,8 @@ class _StorageBase:
         """See :meth:`torch.UntypedStorage.share_memory_`"""
         from torch.multiprocessing import get_sharing_strategy
 
-        if self.device.type in ["cuda", torch._C._get_privateuse1_backend_name()]:
-            pass  # CUDA or PrivateUse1 doesn't use POSIX shared memory
+        if self.device.type not in ("cpu", "meta"):
+            pass  # only CPU uses POSIX shared memory
         elif get_sharing_strategy() == "file_system":
             self._share_filename_cpu_()
         else:
@@ -406,7 +411,7 @@ class _StorageBase:
         from torch.multiprocessing import get_sharing_strategy
 
         device = torch.device(device)
-        if device.type in ["cuda", torch._C._get_privateuse1_backend_name(), "hpu"]:
+        if device.type != "cpu":
             return cls(size, device=device)
         elif get_sharing_strategy() == "file_system":
             return cls._new_using_filename_cpu(size)
@@ -532,7 +537,12 @@ class UntypedStorage(torch._C.StorageBase, _StorageBase):
 
 
 def _load_from_bytes(b):
-    return torch.load(io.BytesIO(b), weights_only=False)
+    # Called while unpickling Storage.__reduce__ output, so the enclosing pickle is
+    # already trusted. Bypass torch.load so TORCH_FORCE_WEIGHTS_ONLY_LOAD does not
+    # reject the legacy-format payload.
+    return torch.serialization._legacy_load(
+        io.BytesIO(b), None, pickle, encoding="utf-8"
+    )
 
 
 @functools.cache
@@ -545,13 +555,16 @@ def _new_dtypes():
         torch.float8_e5m2fnuz,
         torch.float8_e4m3fnuz,
         torch.float8_e8m0fnu,
+        torch.float8_e5m3fnu,
         torch.float4_e2m1fn_x2,
+        torch.float6_e2m3fn_x4,
         torch.bits8,
         torch.bits16,
         torch.bits1x8,
         torch.bits2x4,
         torch.bits4x2,
         torch.complex32,
+        torch.bcomplex32,
         torch.uint16,
         torch.uint32,
         torch.uint64,
@@ -1113,21 +1126,12 @@ class TypedStorage:
         _warn_typed_storage_removal()
         return self._untyped_storage.get_device()
 
-    def __str__(self):
+    def __repr__(self):
         _warn_typed_storage_removal()
-        info_str = (
+        return (
             f"[{torch.typename(self)}(dtype={self.dtype}, "
             f"device={self.device}) of size {len(self)}]"
         )
-        if self.device.type == "meta":
-            return "...\n" + info_str
-        else:
-            data_str = " " + "\n ".join(str(self[i]) for i in range(self.size()))
-            return data_str + "\n" + info_str
-
-    def __repr__(self):
-        _warn_typed_storage_removal()
-        return str(self)
 
     def __iter__(self):
         _warn_typed_storage_removal()
@@ -1164,11 +1168,11 @@ class TypedStorage:
         _warn_typed_storage_removal()
         return self._new_wrapped_storage(self._untyped_storage.cpu())
 
-    def is_pinned(self, device: str | torch.device = "cuda"):
+    def is_pinned(self, device: DeviceLikeType | None = None):
         r"""Determine whether the CPU TypedStorage is already pinned on device.
 
         Args:
-            device (str or torch.device): The device to pin memory on (default: ``'cuda'``).
+            device (str or torch.device): The device to pin memory on (default: ``None``).
                 This argument is discouraged and subject to deprecated.
 
         Returns:
@@ -1177,11 +1181,11 @@ class TypedStorage:
         _warn_typed_storage_removal()
         return self._untyped_storage.is_pinned(device)
 
-    def pin_memory(self, device: str | torch.device = "cuda"):
+    def pin_memory(self, device: DeviceLikeType | None = None):
         r"""Copy the CPU TypedStorage to pinned memory, if it's not already pinned.
 
         Args:
-            device (str or torch.device): The device to pin memory on (default: ``'cuda'``).
+            device (str or torch.device): The device to pin memory on (default: ``None``).
                 This argument is discouraged and subject to deprecated.
 
         Returns:

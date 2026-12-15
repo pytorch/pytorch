@@ -1,6 +1,6 @@
 #include <ATen/native/transformers/xpu/flash_attn/flash_api.h>
 #include <ATen/native/transformers/xpu/sdp_utils.h>
-#include <c10/util/Array.h>
+#include <array>
 
 namespace sdp {
 
@@ -22,14 +22,18 @@ bool check_flash_attention_hardware_support(
     sdp_params const& params,
     bool debug) {
   if (!at::xpu::is_available()) {
-    TORCH_CHECK(false, "FlashAttentionXPU: XPU device is not available.");
+    if (debug) {
+      TORCH_WARN("FlashAttentionXPU: XPU device is not available.");
+    }
+    return false;
   }
 
   constexpr auto supported_architectures =
-      c10::array_of<sycl::ext::oneapi::experimental::architecture>(
+      std::to_array<sycl::ext::oneapi::experimental::architecture>({
           sycl::ext::oneapi::experimental::architecture::intel_gpu_pvc,
           sycl::ext::oneapi::experimental::architecture::intel_gpu_pvc_vg,
-          sycl::ext::oneapi::experimental::architecture::intel_gpu_bmg_g21);
+          sycl::ext::oneapi::experimental::architecture::intel_gpu_bmg_g21,
+          sycl::ext::oneapi::experimental::architecture::intel_gpu_bmg_g31});
   auto* device_prop = at::xpu::getCurrentDeviceProperties();
   auto device_architecture = device_prop->architecture;
 
@@ -39,7 +43,7 @@ bool check_flash_attention_hardware_support(
           device_architecture) == supported_architectures.end()) {
     if (debug) {
       TORCH_WARN(
-          "XPU device architecture does not support flash attention. Supported architectures are: intel_gpu_pvc, intel_gpu_pvc_vg, intel_gpu_bmg_g21.");
+          "XPU device architecture does not support flash attention. Supported architectures are: intel_gpu_pvc, intel_gpu_pvc_vg, intel_gpu_bmg_g21, intel_gpu_bmg_g31.");
     }
     return false;
   }
@@ -51,41 +55,23 @@ inline bool check_flash_attention_datatype(
     sdp_params const& params,
     bool debug) {
   constexpr auto supported_dtypes =
-      c10::array_of<at::ScalarType>(at::kBFloat16, at::kHalf);
-
-  auto query_dtype = params.query.dtype();
-  if (!(query_dtype == params.key.dtype() &&
-        query_dtype == params.value.dtype() &&
-        (std::find(
-             supported_dtypes.begin(), supported_dtypes.end(), query_dtype) !=
-         supported_dtypes.end()))) {
-    if (debug) {
-      TORCH_WARN(
-          "FlashAttentionXPU expected query, key, and value to all be of dtype: {",
-          "bfloat16, half",
-          "}. Got ",
-          "Query dtype: ",
-          params.query.dtype(),
-          ", Key dtype: ",
-          params.key.dtype(),
-          ", and Value dtype: ",
-          params.value.dtype(),
-          " instead.");
-    }
-    return false;
-  }
-  return true;
+      std::to_array<at::ScalarType>({at::kHalf, at::kBFloat16});
+  return check_tensor_dtype(params, supported_dtypes, debug);
 }
 
 inline bool check_flash_attention_head_dim_size(
     sdp_params const& params,
     bool debug) {
-  const int query_size_last = params.query.size(3);
-  const int key_size_last = params.key.size(3);
-  const int value_size_last = params.value.size(3);
+  // Use sym_size to preserve symbolic shapes during tracing.
+  // Using concrete .size() would materialize symbolic dimensions into static
+  // guards, preventing dynamic shape generalization across recompilations.
+  const auto query_size_last = params.query.sym_size(-1);
+  const auto key_size_last = params.key.sym_size(-1);
+  const auto value_size_last = params.value.sym_size(-1);
 
-  const bool head_dims_equal = (query_size_last == key_size_last) &&
-      (query_size_last == value_size_last);
+  const bool head_dims_equal =
+      TORCH_GUARD_OR_FALSE(query_size_last.sym_eq(key_size_last)) &&
+      TORCH_GUARD_OR_FALSE(query_size_last.sym_eq(value_size_last));
   if (!head_dims_equal) {
     if (debug) {
       TORCH_WARN(
@@ -101,8 +87,9 @@ inline bool check_flash_attention_head_dim_size(
     return false;
   }
 
-  constexpr auto max_supported_headdim = 192;
-  if (query_size_last > max_supported_headdim) {
+  constexpr int64_t kXPUFlashAttentionMaxHeadDim = 256;
+  const auto max_supported_headdim = c10::SymInt(kXPUFlashAttentionMaxHeadDim);
+  if (!TORCH_GUARD_OR_FALSE(query_size_last.sym_le(max_supported_headdim))) {
     if (debug) {
       TORCH_WARN(
           "FlashAttentionXPU supports head dimension up to ",
@@ -129,16 +116,41 @@ inline bool check_flash_causal_non_square_seqlens(
   // for non-square masks. We will not support non-square masks for causal w/
   // FAV2
   if (params.is_causal && !params.query.is_nested() &&
-      !params.key.is_nested() &&
-      params.query.sym_size(-2) != params.key.sym_size(-2)) {
+      !params.key.is_nested()) {
+    const auto query_seq_len = params.query.sym_size(-2);
+    const auto key_seq_len = params.key.sym_size(-2);
+    if (!TORCH_GUARD_OR_FALSE(query_seq_len.sym_eq(key_seq_len))) {
+      if (debug) {
+        TORCH_WARN(
+            "Flash attention does not support the is_causal flag when seqlen_q != seqlen_k. ",
+            "Got seqlen_q: ",
+            query_seq_len,
+            " seqlen_k: ",
+            key_seq_len,
+            ". If you would like to use causal attention with non-square masks, please see CausalAttnMask.");
+      }
+      return false;
+    }
+  }
+  return true;
+}
+
+inline bool check_flash_attention_dropout(
+    sdp_params const& params,
+    bool debug) {
+  if (params.dropout == 0.0) {
+    return true;
+  }
+  auto* device_prop = at::xpu::getCurrentDeviceProperties();
+  auto device_architecture = device_prop->architecture;
+  if (device_architecture ==
+          sycl::ext::oneapi::experimental::architecture::intel_gpu_pvc ||
+      device_architecture ==
+          sycl::ext::oneapi::experimental::architecture::intel_gpu_pvc_vg) {
     if (debug) {
       TORCH_WARN(
-          "Flash attention XPU does not support the is_causal flag when seqlen_q != seqlen_k. ",
-          "Got seqlen_q: ",
-          params.query.sym_size(-2),
-          " seqlen_k: ",
-          params.key.sym_size(-2),
-          ". If you would like to use causal attention with non-square masks, please see CausalAttnMask.");
+          "FlashAttentionXPU with dropout is disabled on PVC due to known "
+          "accuracy issues with older IGC versions (requires IGC >= 2.27.10).");
     }
     return false;
   }
@@ -160,21 +172,21 @@ inline bool check_flash_attention_deterministic(
 
 bool can_use_flash_attention(sdp_params const& params, bool debug) {
   constexpr auto constraints =
-      std::array<bool (*)(sdp_params const&, bool), 14>{
+      std::to_array<bool (*)(sdp_params const&, bool)>({
           is_flash_attention_available,
           check_flash_attention_hardware_support,
           check_for_attn_mask,
-          check_for_dropout,
+          check_flash_attention_dropout,
           check_nested_tensor,
           check_tensor_shapes,
           check_batch_size_and_num_heads_dense<true /*supports GQA*/>,
           check_nonzero_sequence_lengths_dense,
-          check_last_dim_stride_equals_1_dense<false /*ignore_singleton_dim*/>,
+          check_last_dim_stride_equals_1_dense<true /*ignore_singleton_dim*/>,
           check_flash_causal_non_square_seqlens,
           check_flash_attention_datatype,
           check_flash_attention_head_dim_size,
           check_flash_attention_layout,
-          check_flash_attention_deterministic};
+          check_flash_attention_deterministic});
   for (auto& constraint : constraints) {
     if (!constraint(params, debug)) {
       return false;

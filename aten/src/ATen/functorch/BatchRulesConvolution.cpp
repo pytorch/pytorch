@@ -6,6 +6,7 @@
 
 #include <ATen/functorch/BatchRulesHelper.h>
 #include <ATen/functorch/PlumbingHelper.h>
+#include <c10/util/irange.h>
 
 namespace at::functorch {
 
@@ -110,7 +111,7 @@ convolution_batch_rule(const Tensor& lhs, std::optional<int64_t> lhs_bdim, const
     auto B_batch_dim = bias_bdim;
     A = moveBatchDimToFront(A, A_batch_dim);
     B = moveBatchDimToFront(B, B_batch_dim);
-    for (size_t i = 0; i < out_spec.size() - 2; i++) {
+    for ([[maybe_unused]] const auto _ : c10::irange(out_spec.size() - 2)) {
       B = B.unsqueeze(-1);
     }
     B = maybePadToLogicalRank(B, B_batch_dim, rankWithoutBatchDim(A, A_batch_dim));
@@ -329,7 +330,7 @@ convolution_backward_weight_batch_rule(
             dilation, transposed, output_padding, groups, mask);
         auto& grad_weight = std::get<1>(result);
         grad_weight = reshape_dim_outof_symint(1, batch_size, grad_weight);
-        return std::make_tuple(grad_weight, 1);
+        return std::make_tuple(std::move(grad_weight), 1);
       } else {
         // transposed: N(GO), BN(GI) -> N(GO), N(GBI) -> (GBI)O
         const auto dummy_weight = make_dummy(weight, weight_bdim, 0, batch_size);

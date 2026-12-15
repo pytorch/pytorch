@@ -9,6 +9,7 @@ bLoads
 bStore
 bStores
 BU
+canonicalizations
 contiguities
 contiguity
 coo
@@ -51,6 +52,7 @@ rebuilt
 reenable
 reenabled
 requestor
+retuned
 ser
 serde
 serder

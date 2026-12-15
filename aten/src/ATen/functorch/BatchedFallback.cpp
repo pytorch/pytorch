@@ -13,29 +13,31 @@
 #include <ATen/MatrixRef.h>
 #include <ATen/core/dispatch/Dispatcher.h>
 #include <c10/util/accumulate.h>
-#include <c10/util/llvmMathExtras.h>
 #include <c10/util/irange.h>
+
+#include <atomic>
+#include <bit>
 
 namespace at::functorch {
 
-static bool kVmapFallbackWarningEnabled = true;
+static constinit std::atomic<bool> kVmapFallbackWarningEnabled{true};
 
 bool isVmapFallbackWarningEnabled() {
-  return kVmapFallbackWarningEnabled;
+  return kVmapFallbackWarningEnabled.load(std::memory_order_relaxed);
 }
 
 void setVmapFallbackWarningEnabled(bool enabled) {
-  kVmapFallbackWarningEnabled = enabled;
+  kVmapFallbackWarningEnabled.store(enabled, std::memory_order_relaxed);
 }
 
-static bool kVmapFallbackEnabled = true;
+static constinit std::atomic<bool> kVmapFallbackEnabled{true};
 
 bool isVmapFallbackEnabled() {
-  return kVmapFallbackEnabled;
+  return kVmapFallbackEnabled.load(std::memory_order_relaxed);
 }
 
 void setVmapFallbackEnabled(bool enabled) {
-  kVmapFallbackEnabled = enabled;
+  kVmapFallbackEnabled.store(enabled, std::memory_order_relaxed);
 }
 
 // Given a linear index, return the actual index.
@@ -143,7 +145,7 @@ static void batchedTensorInplaceForLoopFallback(const c10::OperatorHandle& op, t
     if (self_vmap_levels != (self_vmap_levels | other_vmap_levels)) {
       // Find one vmap level to complain about
       auto additional_bdims = (self_vmap_levels | other_vmap_levels) ^ self_vmap_levels;
-      [[maybe_unused]] auto offending_level = llvm::findLastSet(additional_bdims.to_ulong());
+      [[maybe_unused]] auto offending_level = std::bit_width(additional_bdims.to_ulong()) - 1;
       // The following prints out "vmap: aten::add_(tensor, ...) is not possible",
       // but it would be better to print out "tensor.add_(...) is not possible".
       // Afaict there's no official way to get the add_ and there is no way to
@@ -181,7 +183,7 @@ static void batchedTensorInplaceForLoopFallback(const c10::OperatorHandle& op, t
 
   // Strategy: For each batch, we are going to push slices (where applicable)
   // of the arguments onto `stack`, and call `op`.
-  for (int64_t linear_idx = 0; linear_idx < num_batches; ++linear_idx) {
+  for (const auto linear_idx : c10::irange(num_batches)) {
     auto index = computeIndex(linear_idx, batch_sizes);
     auto batched_tensor_inputs_pos_iter = batched_tensor_inputs_position.begin();
     auto input_physical_views_iter = input_physical_views.begin();
@@ -335,7 +337,7 @@ void batchedTensorForLoopFallback(const c10::OperatorHandle& op, torch::jit::Sta
   // more easily in the next step.
   std::vector<Tensor> output_shards(num_batches * num_returns);
 
-  for (int64_t linear_idx = 0; linear_idx < num_batches; ++linear_idx) {
+  for (const auto linear_idx : c10::irange(num_batches)) {
     auto index = computeIndex(linear_idx, batch_sizes);
     auto batched_tensor_inputs_pos_iter = batched_tensor_inputs_position.begin();
     auto input_physical_views_iter = input_physical_views.begin();
@@ -412,10 +414,8 @@ void batchedNestedTensorForLoopFallback(const c10::OperatorHandle& op, torch::ji
     return;
   }
 
-  if (isInplaceOp(schema)) {
-    TORCH_INTERNAL_ASSERT(false, "vmap fallback not supported for in-place ops on nested tensors");
-    return;
-  }
+  TORCH_INTERNAL_ASSERT(!isInplaceOp(schema), "vmap fallback not supported for in-place ops on nested tensors");
+
   TORCH_CHECK(!schema.is_mutable() && !schema.hasAnyAliasInfo(),
               "Nested batching rule not implemented for ", schema.operator_name(), "; ",
               "the fallback path doesn't work on out= or view ops.");

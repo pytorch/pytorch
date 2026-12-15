@@ -1,7 +1,6 @@
 import warnings
 from collections.abc import Callable, Iterable
-from typing import Any, NamedTuple, TypeVar
-from typing_extensions import Self
+from typing import Any, NamedTuple, Self, TypeVar
 
 import torch
 from torch import _VF, Tensor
@@ -45,7 +44,7 @@ class PackedSequence(PackedSequence_):
         Instances of this class should never be created manually. They are meant
         to be instantiated by functions like :func:`pack_padded_sequence`.
 
-        Batch sizes represent the number elements at each sequence step in
+        Batch sizes represent the number of elements at each sequence step in
         the batch, not the varying sequence lengths passed to
         :func:`pack_padded_sequence`.  For instance, given data ``abc`` and ``x``
         the :class:`PackedSequence` would contain data ``axbc`` with
@@ -119,6 +118,8 @@ class PackedSequence(PackedSequence_):
         if data is self.data:
             return self
         else:
+            # round only applies to data; the indices are integers.
+            kwargs.pop("round", None)
             _device, _dtype, non_blocking, convert_to_format = torch._C._nn._parse_to(
                 *args, **kwargs
             )

@@ -1,12 +1,10 @@
 // See Note [BatchLinearAlgebraLib split implementation files]
 #define TORCH_ASSERT_ONLY_METHOD_OPERATORS
 #include <ATen/Context.h>
-#include <ATen/cuda/CUDAContext.h>
 #include <ATen/Dispatch.h>
 #include <ATen/ExpandUtils.h>
 #include <ATen/cuda/PinnedMemoryAllocator.h>
 #include <ATen/cuda/CUDABlas.h>
-#include <ATen/cuda/CUDAEvent.h>
 #include <c10/cuda/CUDAStream.h>
 #include <c10/util/irange.h>
 
@@ -21,6 +19,8 @@
 #else
 #include <ATen/ops/arange.h>
 #include <ATen/ops/empty.h>
+#include <ATen/ops/linalg_svd.h>
+#include <ATen/ops/linalg_svdvals.h>
 #include <ATen/ops/nan_to_num.h>
 #include <ATen/ops/ones.h>
 #include <ATen/ops/scalar_tensor.h>
@@ -120,11 +120,12 @@ void apply_ldl_solve_cusolver(
     const Tensor& pivots,
     const Tensor& B,
     bool upper) {
-#if !(defined(CUDART_VERSION) && defined(CUSOLVER_VERSION))
+#if !(defined(CUDART_VERSION) && defined(CUSOLVER_VERSION)) && \
+    !(defined(USE_ROCM) && ROCM_VERSION >= 71400)
   TORCH_CHECK(
       false,
       "Calling torch.linalg.ldl_solve on a CUDA tensor requires compiling ",
-      "PyTorch with cuSOLVER. Please use PyTorch built with cuSOLVER 11.1.2+ (CUDA 11.3.1+) support.");
+      "PyTorch with cuSOLVER/hipSOLVER. Please use PyTorch built with cuSOLVER 11.1.2+ (CUDA 11.3.1+) or hipSOLVER (ROCm 7.14+) support.");
 #else
   TORCH_INTERNAL_ASSERT_DEBUG_ONLY(batchCount(A) > 0);
   TORCH_INTERNAL_ASSERT_DEBUG_ONLY(batchCount(pivots.unsqueeze(-1)) > 0);
@@ -636,8 +637,102 @@ std::string _format_non_converging_batches(const std::vector<int64_t>& batches) 
     ss << "and other " << batches.size() - too_long << " batches";
   }
 
-  return ss.str();
+  return std::move(ss).str();
 }
+
+#ifdef USE_ROCM
+// rocSOLVER's gesvdj diagonalizes A^H A, which squares the condition number, so singular values
+// much smaller than sqrt(eps) * S_max come back inaccurate. Recompute the matrices where gesvdj
+// found such a singular value: single precision in double precision (still gesvdj, whose error
+// there is far below float eps), double precision with gesvd, which bidiagonalizes A directly.
+template <typename scalar_t>
+static void apply_svd_rocsolver_ill_conditioned(const Tensor& A, const Tensor& U, const Tensor& S, const Tensor& V,
+  const Tensor& infos, bool full_matrices, bool compute_uv) {
+  using value_t = typename c10::scalar_value_type<scalar_t>::type;
+  const auto m = A.size(-2);
+  const auto n = A.size(-1);
+  const auto k = std::min(m, n);
+
+  // Smallest S_min / S_max at which gesvdj's singular values stay within ~5x of gesvd's error (measured for n <= 128)
+  const value_t tol = (std::is_same_v<value_t, float> ? 2 : 32) * std::sqrt(std::numeric_limits<value_t>::epsilon());
+  const Tensor S_flat = S.view({-1, k});
+  const Tensor idx = S_flat.select(-1, k - 1).lt(S_flat.select(-1, 0).mul(tol)).nonzero().squeeze(-1);
+  const int batch_count = cuda_int_cast(idx.numel(), "batch count");
+  if (batch_count == 0) {
+    return;
+  }
+  const auto u_cols = full_matrices ? m : k;
+  const auto vh_rows = full_matrices ? n : k;
+  const Tensor A_sub = A.reshape({-1, m, n}).index_select(0, idx);
+  Tensor S_sub, U_sub, V_sub;
+
+  if constexpr (std::is_same_v<value_t, float>) {
+    const auto A_double = A_sub.to(A.is_complex() ? kComplexDouble : kDouble);
+    if (compute_uv) {
+      const auto [U_double, S_double, Vh_double] = at::linalg_svd(A_double, full_matrices);
+      U_sub = U_double.to(A.scalar_type());
+      S_sub = S_double.to(S.scalar_type());
+      V_sub = Vh_double.mH().to(A.scalar_type());
+    } else {
+      S_sub = at::linalg_svdvals(A_double).to(S.scalar_type());
+    }
+    infos.view(-1).index_fill_(0, idx, 0);
+  } else {
+    using rocsolver_t = std::conditional_t<std::is_same_v<scalar_t, double>, double, rocblas_double_complex>;
+    const Tensor A_colmajor = cloneBatchedColumnMajor(A_sub);
+    S_sub = S.new_empty({batch_count, k});
+    const Tensor E = S.new_empty({batch_count, k});
+    const Tensor infos_sub = infos.new_empty({batch_count});
+    // F-contig U and Vh
+    U_sub = compute_uv ? A.new_empty({batch_count, u_cols, m}).mT() : Tensor{};
+    const Tensor Vh_sub = compute_uv ? A.new_empty({batch_count, n, vh_rows}).mT() : Tensor{};
+    const auto svect = !compute_uv ? rocblas_svect_none : (full_matrices ? rocblas_svect_all : rocblas_svect_singular);
+
+    auto handle = static_cast<rocblas_handle>(at::cuda::getCurrentCUDASolverDnHandle());
+    if (!rocblas_is_managing_device_memory(handle)) {
+      TORCH_ROCBLAS_CHECK(rocblas_set_workspace(handle, nullptr, 0));
+    }
+    const int mi = cuda_int_cast(m, "m");
+    const int ldvh = std::max<int>(1, vh_rows);
+    auto A_ptr = reinterpret_cast<rocsolver_t*>(A_colmajor.data_ptr<scalar_t>());
+    auto U_ptr = compute_uv ? reinterpret_cast<rocsolver_t*>(U_sub.data_ptr<scalar_t>()) : nullptr;
+    auto Vh_ptr = compute_uv ? reinterpret_cast<rocsolver_t*>(Vh_sub.data_ptr<scalar_t>()) : nullptr;
+    auto S_ptr = S_sub.data_ptr<value_t>();
+    auto E_ptr = E.data_ptr<value_t>();
+    auto infos_ptr = infos_sub.data_ptr<int>();
+    const auto gesvd = [&](auto fn) {
+      return fn(handle, svect, svect, mi, cuda_int_cast(n, "n"), A_ptr, std::max(1, mi), m * n, S_ptr, k,
+                U_ptr, std::max(1, mi), m * u_cols, Vh_ptr, ldvh, vh_rows * n, E_ptr, k, rocblas_outofplace, infos_ptr, batch_count);
+    };
+    if constexpr (std::is_same_v<scalar_t, double>) {
+      TORCH_ROCBLAS_CHECK(gesvd(rocsolver_dgesvd_strided_batched));
+    } else {
+      TORCH_ROCBLAS_CHECK(gesvd(rocsolver_zgesvd_strided_batched));
+    }
+    // gesvd can fail to converge where gesvdj did not; keep gesvdj's result for those matrices
+    const Tensor converged = infos_sub.eq(0);
+    infos.view(-1).index_copy_(0, idx, at::where(converged, 0, infos.view(-1).index_select(0, idx)));
+    S_sub = at::where(converged.unsqueeze(-1), S_sub, S_flat.index_select(0, idx));
+    if (compute_uv) {
+      U_sub = at::where(converged.view({-1, 1, 1}), U_sub, U.view({-1, m, u_cols}).index_select(0, idx));
+      V_sub = at::where(converged.view({-1, 1, 1}), Vh_sub.mH(), V.view({-1, n, vh_rows}).index_select(0, idx));
+    }
+  }
+
+  S_flat.index_copy_(0, idx, S_sub);
+  if (compute_uv) {
+    U.view({-1, m, u_cols}).index_copy_(0, idx, U_sub);
+    V.view({-1, n, vh_rows}).index_copy_(0, idx, V_sub.resolve_conj());
+  }
+}
+
+static void svd_rocsolver_ill_conditioned(const Tensor& A, const Tensor& U, const Tensor& S, const Tensor& V,
+  const Tensor& infos, bool full_matrices, bool compute_uv) {
+  AT_DISPATCH_FLOATING_AND_COMPLEX_TYPES(A.scalar_type(), "svd_rocsolver_ill_conditioned", [&] {
+    apply_svd_rocsolver_ill_conditioned<scalar_t>(A, U, S, V, infos, full_matrices, compute_uv);
+  });
+}
+#endif // USE_ROCM
 
 // This function returns V, not V^H.
 void svd_cusolver(const Tensor& A,
@@ -658,8 +753,10 @@ void svd_cusolver(const Tensor& A,
   // The default heuristic is to use gesvdj driver
 #ifdef USE_ROCM
   const auto driver_v = std::string_view("gesvdj");
+  const bool user_selected_driver = false;
 #else
   const auto driver_v = driver.value_or("gesvdj");
+  const bool user_selected_driver = driver.has_value();
 #endif
 
   if (driver_v == "gesvd") {
@@ -674,12 +771,15 @@ void svd_cusolver(const Tensor& A,
       // gesvdj driver may be numerically unstable for large sized matrix
       svd_cusolver_gesvdj(cloneBatchedColumnMajor(A), U, S, V, info, full_matrices, compute_uv);
     }
+#ifdef USE_ROCM
+    svd_rocsolver_ill_conditioned(A, U, S, V, info, full_matrices, compute_uv);
+#endif
   } else if (driver_v == "gesvda") {
     // cuSOLVER: gesvdaStridedBatched is preferred for "tall skinny" (m > n) matrices
     // We do a transpose here to make it also work for (m < n) matrices.
     svd_cusolver_gesvdaStridedBatched(A, U, S, V, info, full_matrices, compute_uv);
   } else {
-    TORCH_CHECK(false, "torch.linalg.svd: unknown svd driver ", driver_v, " in svd_cusolver computation. ", check_svd_doc);
+    TORCH_INTERNAL_ASSERT(false, "Unexpected SVD driver: ", driver_v);
   }
 
   // Need convergence check
@@ -692,14 +792,14 @@ void svd_cusolver(const Tensor& A,
       TORCH_WARN_ONCE("torch.linalg.svd: During SVD computation with the selected cusolver driver, ",
                       _format_non_converging_batches(svd_non_converging_batches),
                       " failed to converge. ",
-                      (driver.has_value()
+                      (user_selected_driver
                         ?  "It is recommended to redo this SVD with another driver. "
                         : "A more accurate method will be used to compute the SVD as a fallback. "),
                       check_svd_doc);
 
-      // We'll do the fallback if user doesn't specify a driver and the default heuristic doesn't converge well.
-      // However, if user manually chooses a driver, should we just do a warning or a hard crash?
-      if (!driver.has_value()) {
+      // Fall back when using the default driver. On ROCm, the unsupported driver
+      // argument is ignored and must not suppress the fallback.
+      if (!user_selected_driver) {
         svd_cusolver_gesvd(A, U, S, V, info, full_matrices, compute_uv, false, svd_non_converging_batches);
       }
     }
@@ -790,11 +890,17 @@ static void apply_cholesky_cusolver_potrfBatched(const Tensor& self_working_copy
 
   // cusolver batched kernels require input be "device array of device pointers"
   Tensor self_working_copy_array = get_device_pointers<scalar_t>(self_working_copy);
+  auto self_working_copy_array_ptr = reinterpret_cast<scalar_t**>(self_working_copy_array.data_ptr());
+  auto infos_ptr = infos.data_ptr<int>();
 
-  at::cuda::solver::potrfBatched<scalar_t>(
-    handle, uplo, n,
-    reinterpret_cast<scalar_t**>(self_working_copy_array.data_ptr()),
-    lda, infos.data_ptr<int>(), batch_size);
+  constexpr int batch_limit = 65535;
+  for (int mini_idx = 0; mini_idx < batch_size; mini_idx += batch_limit) {
+    int cur_batch_size = std::min<int>(batch_size - mini_idx, batch_limit);
+    at::cuda::solver::potrfBatched<scalar_t>(
+      handle, uplo, n,
+      &self_working_copy_array_ptr[mini_idx],
+      lda, &infos_ptr[mini_idx], cur_batch_size);
+  }
 }
 
 void cholesky_helper_cusolver(const Tensor& input, bool upper, const Tensor& info) {
@@ -802,7 +908,7 @@ void cholesky_helper_cusolver(const Tensor& input, bool upper, const Tensor& inf
     return;
   }
 
-  if (use_cusolver_potrf_batched_ && batchCount(input) > 1) {
+  if (batchCount(input) > 1) {
     AT_DISPATCH_FLOATING_AND_COMPLEX_TYPES(input.scalar_type(), "cholesky_cusolver", [&] {
       apply_cholesky_cusolver_potrfBatched<scalar_t>(input, upper, info);
     });
@@ -825,46 +931,55 @@ static void apply_cholesky_cusolver_potrs(Tensor& self_working_copy, const Tenso
   const int64_t self_matrix_stride = matrixStride(self_working_copy);
   scalar_t* self_working_copy_ptr = self_working_copy.data_ptr<scalar_t>();
 
-  scalar_t* A_ptr = A_column_major_copy.data_ptr<scalar_t>();
+  const scalar_t* A_ptr = A_column_major_copy.const_data_ptr<scalar_t>();
   const int64_t A_matrix_stride = matrixStride(A_column_major_copy);
   const int64_t ldb = std::max<int64_t>(1, A_column_major_copy.size(-1));
 
   int* infos_ptr = infos.data_ptr<int>();
 
 #ifdef USE_CUSOLVER_64_BIT
-  cusolverDnParams_t params;
-  cudaDataType datatype = at::cuda::solver::get_cusolver_datatype<scalar_t>();
-  TORCH_CUSOLVER_CHECK(cusolverDnCreateParams(&params));
-
-  for (int64_t i = 0; i < batch_size; i++) {
-    at::cuda::solver::xpotrs(
-      handle, params, uplo, n, nrhs, datatype,
-      A_ptr + i * A_matrix_stride,
-      lda, datatype,
-      self_working_copy_ptr + i * self_matrix_stride,
-      ldb,
-      infos_ptr
-    );
-  }
-
-  TORCH_CUSOLVER_CHECK(cusolverDnDestroyParams(params));
-#else // USE_CUSOLVER_64_BIT
-  int n_32 = cuda_int_cast(n, "n");
-  int nrhs_32 = cuda_int_cast(nrhs, "nrhs");
-  int lda_32 = cuda_int_cast(lda, "lda");
-  int ldb_32 = cuda_int_cast(ldb, "ldb");
-
-  for (int64_t i = 0; i < batch_size; i++) {
-    at::cuda::solver::potrs<scalar_t>(
-      handle, uplo, n_32, nrhs_32,
-      A_ptr + i * A_matrix_stride,
-      lda_32,
-      self_working_copy_ptr + i * self_matrix_stride,
-      ldb_32,
-      infos_ptr
-    );
-  }
+  // hipSOLVER xpotrs overflows a 16-bit internal counter after 65535 sequential
+  // calls; only use 64-bit path on ROCm when dimensions exceed int32 range.
+  // cuSOLVER does not have this bug, so always use 64-bit on CUDA.
+#if defined(USE_ROCM)
+  if (n > INT_MAX || nrhs > INT_MAX)
+#else
+  if (true)
+#endif
+  {
+    cusolverDnParams_t params;
+    cudaDataType datatype = at::cuda::solver::get_cusolver_datatype<scalar_t>();
+    TORCH_CUSOLVER_CHECK(cusolverDnCreateParams(&params));
+    for (int64_t i = 0; i < batch_size; i++) {
+      at::cuda::solver::xpotrs(
+        handle, params, uplo, n, nrhs, datatype,
+        A_ptr + i * A_matrix_stride,
+        lda, datatype,
+        self_working_copy_ptr + i * self_matrix_stride,
+        ldb,
+        infos_ptr
+      );
+    }
+    TORCH_CUSOLVER_CHECK(cusolverDnDestroyParams(params));
+  } else
 #endif // USE_CUSOLVER_64_BIT
+  {
+    int n_32 = cuda_int_cast(n, "n");
+    int nrhs_32 = cuda_int_cast(nrhs, "nrhs");
+    int lda_32 = cuda_int_cast(lda, "lda");
+    int ldb_32 = cuda_int_cast(ldb, "ldb");
+
+    for (int64_t i = 0; i < batch_size; i++) {
+      at::cuda::solver::potrs<scalar_t>(
+        handle, uplo, n_32, nrhs_32,
+        A_ptr + i * A_matrix_stride,
+        lda_32,
+        self_working_copy_ptr + i * self_matrix_stride,
+        ldb_32,
+        infos_ptr
+      );
+    }
+  }
 }
 
 
@@ -885,66 +1000,48 @@ static void apply_cholesky_cusolver_potrsBatched(Tensor& self_working_copy, cons
 
   auto self_ptr_array = get_device_pointers<scalar_t>(self_working_copy);
   auto A_ptr_array = get_device_pointers<scalar_t>(A_column_major_copy);
+  auto self_ptr_array_data = reinterpret_cast<scalar_t**>(self_ptr_array.data_ptr());
+  auto A_ptr_array_data = reinterpret_cast<scalar_t**>(A_ptr_array.data_ptr());
 
-  at::cuda::solver::potrsBatched(
-    handle, uplo,
-    cuda_int_cast(n, "n"),
-    cuda_int_cast(nrhs, "nrhs"),
-    reinterpret_cast<scalar_t**>(A_ptr_array.data_ptr()),
-    cuda_int_cast(lda, "lda"),
-    reinterpret_cast<scalar_t**>(self_ptr_array.data_ptr()),
-    cuda_int_cast(ldb, "ldb"),
-    infos_ptr,
-    cuda_int_cast(batch_size, "batch_size")
-  );
+  constexpr int batch_limit = 65535;
+  for (int mini_idx = 0; mini_idx < batch_size; mini_idx += batch_limit) {
+    int cur_batch_size = std::min<int>(batch_size - mini_idx, batch_limit);
+    at::cuda::solver::potrsBatched(
+      handle, uplo,
+      cuda_int_cast(n, "n"),
+      cuda_int_cast(nrhs, "nrhs"),
+      &A_ptr_array_data[mini_idx],
+      cuda_int_cast(lda, "lda"),
+      &self_ptr_array_data[mini_idx],
+      cuda_int_cast(ldb, "ldb"),
+      infos_ptr,
+      cur_batch_size
+    );
+  }
 }
 
-Tensor _cholesky_solve_helper_cuda_cusolver(const Tensor& self, const Tensor& A, bool upper) {
+void _cholesky_solve_helper_cuda_cusolver(Tensor& self, const Tensor& A, bool upper) {
   const int64_t batch_size = batchCount(self);
   at::Tensor infos = at::zeros({1}, self.options().dtype(at::kInt));
-  at::Tensor self_working_copy = cloneBatchedColumnMajor(self);
   at::Tensor A_column_major_copy = cloneBatchedColumnMajor(A);
 
-  const int64_t nrhs = self_working_copy.size(-1);
+  const int64_t nrhs = self.size(-1);
 
   // cusolverDn<t>potrsBatched only supports nrhs == 1
   if (batch_size > 1 && nrhs == 1) {
     AT_DISPATCH_FLOATING_AND_COMPLEX_TYPES(self.scalar_type(), "cholesky_cuda_potrs_batched", [&] {
-      apply_cholesky_cusolver_potrsBatched<scalar_t>(self_working_copy, A_column_major_copy, upper, infos);
+      apply_cholesky_cusolver_potrsBatched<scalar_t>(self, A_column_major_copy, upper, infos);
     });
   } else {
     AT_DISPATCH_FLOATING_AND_COMPLEX_TYPES(self.scalar_type(), "cholesky_cuda_potrs", [&] {
-      apply_cholesky_cusolver_potrs<scalar_t>(self_working_copy, A_column_major_copy, upper, infos);
+      apply_cholesky_cusolver_potrs<scalar_t>(self, A_column_major_copy, upper, infos);
     });
   }
 
   // info from potrs and potrsBatched only report if the i-th parameter is wrong, not about the matrix singularity, etc.
   // So we don't need to check it all the time.
   TORCH_INTERNAL_ASSERT_DEBUG_ONLY(infos.item().toInt() == 0);
-
-  return self_working_copy;
 }
-
-
-void _cholesky_inverse_cusolver_potrs_based(Tensor& result, Tensor& infos, bool upper) {
-  at::Tensor input_working_copy = cloneBatchedColumnMajor(result);
-  at::Tensor infos_gpu = at::zeros({1}, result.options().dtype(at::kInt));
-  result.fill_(0);
-  result.diagonal(/*offset=*/0, /*dim1=*/-2, /*dim2=*/-1).fill_(1);
-  AT_DISPATCH_FLOATING_AND_COMPLEX_TYPES(result.scalar_type(), "cholesky_cuda_potri", [&] {
-    apply_cholesky_cusolver_potrs<scalar_t>(result, input_working_copy, upper, infos_gpu);
-  });
-
-  // Debug only: info of cusolver potrs only check if the i-th parameter is wrong
-  // Function argument `infos` is a CPU tensor, the following copy will cause a device-host sync.
-  // infos.copy_(infos_gpu);
-}
-
-Tensor& cholesky_inverse_kernel_impl_cusolver(Tensor &result, Tensor& infos, bool upper) {
-  _cholesky_inverse_cusolver_potrs_based(result, infos, upper);
-  return result;
-}
-
 
 /*
   The geqrf function computes the QR decomposition of a m x n matrix A.
@@ -975,13 +1072,15 @@ static void apply_geqrf(const Tensor& A, const Tensor& tau) {
   auto infos = at::zeros({1}, A.options().dtype(at::kInt));
   auto infos_data = infos.data_ptr<int>();
 
-  // get the optimal work size and allocate workspace tensor
+  auto handle = at::cuda::getCurrentCUDASolverDnHandle();
+  // Get the workspace size once, and reuse allocations across the batch.
 #ifdef USE_CUSOLVER_64_BIT
   size_t worksize_device; // workspaceInBytesOnDevice
   size_t worksize_host; // workspaceInBytesOnHost
-  cusolverDnParams_t params = nullptr; // use default algorithm (currently it's the only option)
+  cusolverDnParams_t params;
+  TORCH_CUSOLVER_CHECK(cusolverDnCreateParams(&params));
   at::cuda::solver::xgeqrf_bufferSize<scalar_t>(
-      at::cuda::getCurrentCUDASolverDnHandle(),
+      handle,
       params,
       m,
       n,
@@ -996,20 +1095,24 @@ static void apply_geqrf(const Tensor& A, const Tensor& tau) {
   int n_32 = cuda_int_cast(n, "n");
   int lda_32 = cuda_int_cast(lda, "lda");
   at::cuda::solver::geqrf_bufferSize<scalar_t>(
-      at::cuda::getCurrentCUDASolverDnHandle(), m_32, n_32, A_data, lda_32, &lwork);
+      handle, m_32, n_32, A_data, lda_32, &lwork);
 #endif // USE_CUSOLVER_64_BIT
+
+#ifdef USE_CUSOLVER_64_BIT
+  auto& device_allocator = *at::cuda::getCUDADeviceAllocator();
+  auto work_device_data = device_allocator.allocate(worksize_device);
+  auto& host_allocator = *at::getCPUAllocator();
+  auto work_host_data = host_allocator.allocate(worksize_host);
+#else
+  auto& allocator = *at::cuda::getCUDADeviceAllocator();
+  auto work_data = allocator.allocate(sizeof(scalar_t) * std::max<int>(1, lwork));
+#endif
 
   for (decltype(batch_size) i = 0; i < batch_size; i++) {
     scalar_t* A_working_ptr = &A_data[i * A_stride];
     scalar_t* tau_working_ptr = &tau_data[i * tau_stride];
-    auto handle = at::cuda::getCurrentCUDASolverDnHandle();
 
 #ifdef USE_CUSOLVER_64_BIT
-    // allocate workspace storage on device and host
-    auto& device_allocator = *at::cuda::getCUDADeviceAllocator();
-    auto work_device_data = device_allocator.allocate(worksize_device);
-    auto& host_allocator = *at::getCPUAllocator();
-    auto work_host_data = host_allocator.allocate(worksize_host);
     at::cuda::solver::xgeqrf<scalar_t>(
         handle,
         params,
@@ -1024,9 +1127,6 @@ static void apply_geqrf(const Tensor& A, const Tensor& tau) {
         worksize_host,
         infos_data);
 #else
-    // allocate workspace storage on device
-    auto& allocator = *at::cuda::getCUDADeviceAllocator();
-    auto work_data = allocator.allocate(sizeof(scalar_t) * std::max<int>(1, lwork));
     at::cuda::solver::geqrf<scalar_t>(
         handle,
         m_32,
@@ -1039,6 +1139,10 @@ static void apply_geqrf(const Tensor& A, const Tensor& tau) {
         infos_data);
 #endif // USE_CUSOLVER_64_BIT
   }
+
+#ifdef USE_CUSOLVER_64_BIT
+  TORCH_CUSOLVER_CHECK(cusolverDnDestroyParams(params));
+#endif
 
   // info from geqrf only reports if the i-th parameter is wrong, not about the matrix singularity
   // so we don't need to check it all the time
@@ -1087,23 +1191,24 @@ static void apply_ormqr(const Tensor& input, const Tensor& tau, const Tensor& ot
   auto lda = std::max<int>(1, left ? m : n);
   auto ldc = std::max<int>(1, m);
 
-  // get the optimal work size and allocate workspace tensor
+  auto handle = at::cuda::getCurrentCUDASolverDnHandle();
+  // Get workspace size once for the entire batch.
   int lwork;
   at::cuda::solver::ormqr_bufferSize<scalar_t>(
-    at::cuda::getCurrentCUDASolverDnHandle(), side, trans, m, n, k, input_data, lda, tau_data, other_data, ldc, &lwork);
+    handle, side, trans, m, n, k, input_data, lda, tau_data, other_data, ldc, &lwork);
 
   auto info = at::zeros({1}, input.options().dtype(at::kInt));
   auto info_data = info.data_ptr<int>();
+
+  // The workspace size is fixed for all matrices in this batch. cuSOLVER
+  // operations use the current stream, so sequential calls can reuse it.
+  auto& allocator = *at::cuda::getCUDADeviceAllocator();
+  auto work_data = allocator.allocate(sizeof(scalar_t) * lwork);
 
   for (auto i = decltype(batch_size){0}; i < batch_size; i++) {
     const scalar_t* input_working_ptr = &input_data[i * input_matrix_stride];
     scalar_t* other_working_ptr = &other_data[i * other_matrix_stride];
     const scalar_t* tau_working_ptr = &tau_data[i * tau_stride];
-    auto handle = at::cuda::getCurrentCUDASolverDnHandle();
-
-    // allocate workspace storage
-    auto& allocator = *at::cuda::getCUDADeviceAllocator();
-    auto work_data = allocator.allocate(sizeof(scalar_t)*lwork);
 
     at::cuda::solver::ormqr<scalar_t>(
       handle, side, trans, m, n, k,
@@ -1165,22 +1270,23 @@ static void apply_orgqr(Tensor& self, const Tensor& tau) {
     return;
   }
 
-  // get the optimal work size and allocate workspace tensor
+  auto handle = at::cuda::getCurrentCUDASolverDnHandle();
+  // Get workspace size once for the entire batch.
   int lwork;
   at::cuda::solver::orgqr_buffersize<scalar_t>(
-    at::cuda::getCurrentCUDASolverDnHandle(), m, n, k, self_data, lda, tau_data, &lwork);
+    handle, m, n, k, self_data, lda, tau_data, &lwork);
 
   auto info = at::zeros({1}, self.options().dtype(at::kInt));
   auto info_data = info.data_ptr<int>();
 
+  // The workspace size is fixed for all matrices in this batch. cuSOLVER
+  // operations use the current stream, so sequential calls can reuse it.
+  auto& allocator = *at::cuda::getCUDADeviceAllocator();
+  auto work_data = allocator.allocate(sizeof(scalar_t) * lwork);
+
   for (auto i = decltype(batchsize){0}; i < batchsize; i++) {
     scalar_t* self_working_ptr = &self_data[i * self_matrix_stride];
     const scalar_t* tau_working_ptr = &tau_data[i * tau_stride];
-    auto handle = at::cuda::getCurrentCUDASolverDnHandle();
-
-    // allocate workspace storage
-    auto& allocator = *at::cuda::getCUDADeviceAllocator();
-    auto work_data = allocator.allocate(sizeof(scalar_t)*lwork);
 
     at::cuda::solver::orgqr<scalar_t>(
       handle, m, n, k,
@@ -1293,25 +1399,52 @@ static void apply_syevd_batched_rocsolver(const Tensor& values, const Tensor& ve
 
   rocblas_handle handle = static_cast<rocblas_handle>(at::cuda::getCurrentCUDASolverDnHandle());
 
-  // rocsolver will manage the workspace size automatically
-   if(!rocblas_is_managing_device_memory(handle))
-        TORCH_ROCBLAS_CHECK(rocblas_set_workspace(handle, nullptr, 0));
+  auto run_syevd = [&] {
+    return _rocsolver_syevd_strided_batched<scalar_t>(
+        handle,
+        evect,
+        uplo,
+        n,
+        vectors_data,
+        lda,
+        vectors_stride,
+        values_data,
+        values_stride,
+        static_cast<scalar_t*>(work_data.get()),
+        work_stride,
+        infos_data,
+        batch_size);
+  };
 
-  TORCH_ROCBLAS_CHECK(_rocsolver_syevd_strided_batched<scalar_t>(
-    handle,
-    evect,
-    uplo,
-    n,
-    vectors_data,
-    lda,
-    vectors_stride,
-    values_data,
-    values_stride,
-    static_cast<scalar_t*>(work_data.get()),
-    work_stride,
-    infos_data,
-    batch_size
-  ));
+  TORCH_ROCBLAS_CHECK(rocblas_start_device_memory_size_query(handle));
+  auto query_status = run_syevd();
+  size_t workspace_size = 0;
+  TORCH_ROCBLAS_CHECK(
+      rocblas_stop_device_memory_size_query(handle, &workspace_size));
+  TORCH_CHECK(
+      query_status == rocblas_status_success ||
+          query_status == rocblas_status_size_increased ||
+          query_status == rocblas_status_size_unchanged,
+      "rocblas error: ",
+      rocblas_status_to_string(query_status),
+      " when querying workspace for rocsolver syevd");
+
+  // The query accumulator starts at 0, so size_increased does not mean the
+  // installed workspace is too small. Bind whenever this call needs memory.
+  c10::DataPtr workspace;
+  if (workspace_size > 0) {
+    workspace = allocator.allocate(workspace_size);
+    TORCH_ROCBLAS_CHECK(
+        rocblas_set_workspace(handle, workspace.get(), workspace_size));
+  }
+  auto status = run_syevd();
+  rocblas_status reset_status = rocblas_status_success;
+  if (workspace_size > 0) {
+    // Drop the user pointer before its DataPtr is freed.
+    reset_status = rocblas_set_workspace(handle, nullptr, 0);
+  }
+  TORCH_ROCBLAS_CHECK(status);
+  TORCH_ROCBLAS_CHECK(reset_status);
 }
 #endif // USE_ROCM && ROCSOLVER_SYEVD_BATCHED_ENABLED
 
@@ -1337,7 +1470,8 @@ static void apply_syevd(const Tensor& values, const Tensor& vectors, const Tenso
 #ifdef USE_CUSOLVER_64_BIT
   size_t worksize_device; // workspaceInBytesOnDevice
   size_t worksize_host; // workspaceInBytesOnHost
-  cusolverDnParams_t params = nullptr; // use default algorithm (currently it's the only option)
+  cusolverDnParams_t params;
+  TORCH_CUSOLVER_CHECK(cusolverDnCreateParams(&params));
   at::cuda::solver::xsyevd_bufferSize<scalar_t>(
       at::cuda::getCurrentCUDASolverDnHandle(),
       params,
@@ -1400,63 +1534,10 @@ static void apply_syevd(const Tensor& values, const Tensor& vectors, const Tenso
         info_working_ptr);
 #endif // USE_CUSOLVER_64_BIT
   }
-}
 
-template <typename scalar_t>
-static void apply_syevj(const Tensor& values, const Tensor& vectors, const Tensor& infos, bool upper, bool compute_eigenvectors) {
-  using value_t = typename c10::scalar_value_type<scalar_t>::type;
-
-  cublasFillMode_t uplo = upper ? CUBLAS_FILL_MODE_UPPER : CUBLAS_FILL_MODE_LOWER;
-  cusolverEigMode_t jobz = compute_eigenvectors ? CUSOLVER_EIG_MODE_VECTOR : CUSOLVER_EIG_MODE_NOVECTOR;
-
-  int n = cuda_int_cast(vectors.size(-1), "n");
-  int lda = std::max<int>(1, n);
-  auto batch_size = batchCount(vectors);
-
-  auto vectors_stride = matrixStride(vectors);
-  auto values_stride = values.size(-1);
-
-  auto vectors_data = vectors.data_ptr<scalar_t>();
-  auto values_data = values.data_ptr<value_t>();
-  auto infos_data = infos.data_ptr<int>();
-
-  // syevj_params controls the numerical accuracy of syevj
-  // by default the tolerance is set to machine accuracy
-  // the maximum number of iteration of Jacobi method by default is 100
-  // cuSOLVER documentations says: "15 sweeps are good enough to converge to machine accuracy"
-  // LAPACK has SVD routine based on similar Jacobi algorithm (gesvj) and there a maximum of 30 iterations is set
-  // Let's use the default values for now
-  syevjInfo_t syevj_params;
-  TORCH_CUSOLVER_CHECK(cusolverDnCreateSyevjInfo(&syevj_params));
-
-  // get the optimal work size and allocate workspace tensor
-  int lwork;
-  at::cuda::solver::syevj_bufferSize<scalar_t>(
-      at::cuda::getCurrentCUDASolverDnHandle(), jobz, uplo, n, vectors_data, lda, values_data, &lwork, syevj_params);
-
-  for (decltype(batch_size) i = 0; i < batch_size; i++) {
-    scalar_t* vectors_working_ptr = &vectors_data[i * vectors_stride];
-    value_t* values_working_ptr = &values_data[i * values_stride];
-    int* info_working_ptr = &infos_data[i];
-    auto handle = at::cuda::getCurrentCUDASolverDnHandle();
-
-    // allocate workspace storage on device
-    auto& allocator = *at::cuda::getCUDADeviceAllocator();
-    auto work_data = allocator.allocate(sizeof(scalar_t) * lwork);
-    at::cuda::solver::syevj<scalar_t>(
-        handle,
-        jobz,
-        uplo,
-        n,
-        vectors_working_ptr,
-        lda,
-        values_working_ptr,
-        static_cast<scalar_t*>(work_data.get()),
-        lwork,
-        info_working_ptr,
-        syevj_params);
-  }
-  TORCH_CUSOLVER_CHECK(cusolverDnDestroySyevjInfo(syevj_params));
+#ifdef USE_CUSOLVER_64_BIT
+  TORCH_CUSOLVER_CHECK(cusolverDnDestroyParams(params));
+#endif
 }
 
 template <typename scalar_t>
@@ -1574,12 +1655,6 @@ static void linalg_eigh_cusolver_syevd(const Tensor& eigenvalues, const Tensor& 
   });
 }
 
-static void linalg_eigh_cusolver_syevj(const Tensor& eigenvalues, const Tensor& eigenvectors, const Tensor& infos, bool upper, bool compute_eigenvectors) {
-  AT_DISPATCH_FLOATING_AND_COMPLEX_TYPES(eigenvectors.scalar_type(), "linalg_eigh_cuda", [&] {
-    apply_syevj<scalar_t>(eigenvalues, eigenvectors, infos, upper, compute_eigenvectors);
-  });
-}
-
 static void linalg_eigh_cusolver_syevj_batched(const Tensor& eigenvalues, const Tensor& eigenvectors, const Tensor& infos, bool upper, bool compute_eigenvectors) {
   AT_DISPATCH_FLOATING_AND_COMPLEX_TYPES(eigenvectors.scalar_type(), "linalg_eigh_cuda", [&] {
     apply_syevj_batched<scalar_t>(eigenvalues, eigenvectors, infos, upper, compute_eigenvectors);
@@ -1602,22 +1677,15 @@ void linalg_eigh_cusolver(const Tensor& eigenvalues, const Tensor& eigenvectors,
 #endif // ROCSOLVER_SYEVD_BATCHED_ENABLED
     linalg_eigh_cusolver_syevd(eigenvalues, eigenvectors, infos, upper, compute_eigenvectors);
 #else // not USE_ROCM
-  if (batchCount(eigenvectors) > 1 && eigenvectors.size(-1) <= 32) {
-    // Use syevjBatched for batched matrix operation when matrix size <= 32
-    // See https://github.com/pytorch/pytorch/pull/53040#issuecomment-788264724
-    linalg_eigh_cusolver_syevj_batched(eigenvalues, eigenvectors, infos, upper, compute_eigenvectors);
-  } else if (eigenvectors.scalar_type() == at::kFloat && eigenvectors.size(-1) >= 32 && eigenvectors.size(-1) <= 512) {
-    // syevj is better than syevd for float32 dtype and matrix sizes 32x32 - 512x512
-    // See https://github.com/pytorch/pytorch/pull/53040#issuecomment-788264724
-    linalg_eigh_cusolver_syevj(eigenvalues, eigenvectors, infos, upper, compute_eigenvectors);
-  } else {
-    linalg_eigh_cusolver_syevd(eigenvalues, eigenvectors, infos, upper, compute_eigenvectors);
-  }
+
+  linalg_eigh_cusolver_syevj_batched(eigenvalues, eigenvectors, infos, upper, compute_eigenvectors);
+
 #endif
 }
 
 // cuSOLVER Xgeev (requires cuSOLVER >= 11.7.2, i.e. CUDA 12.8+)
-#if defined(CUSOLVER_VERSION) && (CUSOLVER_VERSION >= 11702)
+// hipSOLVER Xgeev (requires ROCm >= 7.14)
+#if (defined(CUSOLVER_VERSION) && (CUSOLVER_VERSION >= 11702)) || (defined(USE_ROCM) && ROCM_VERSION >= 71400)
 
 template <typename scalar_t>
 void apply_xgeev(const Tensor& values, const Tensor& vectors, const Tensor& input, const Tensor& infos, bool compute_eigenvectors) {
@@ -1661,7 +1729,7 @@ void apply_xgeev(const Tensor& values, const Tensor& vectors, const Tensor& inpu
   cusolverDnParams_t params = nullptr;
   TORCH_CUSOLVER_CHECK(cusolverDnCreateParams(&params));
 
-  Tensor A_fortran = input.mT().contiguous();
+  Tensor A_fortran = cloneBatchedColumnMajor(input);
   auto* A_data = A_fortran.data_ptr<scalar_t>();
   const auto A_stride = matrixStride(A_fortran);
   auto handle = at::cuda::getCurrentCUDASolverDnHandle();
@@ -1734,7 +1802,7 @@ void linalg_eig_cusolver_xgeev(const Tensor& eigenvalues, const Tensor& eigenvec
   });
 }
 
-#endif // defined(CUSOLVER_VERSION) && (CUSOLVER_VERSION >= 11702)
+#endif // (defined(CUSOLVER_VERSION) && (CUSOLVER_VERSION >= 11702)) || (defined(USE_ROCM) && ROCM_VERSION >= 71400)
 
 // The 'apply_' word is used for templated by dtype functions that call an API routine
 // underneath. Since the cusolver API has a slightly different structure we do not prepend
@@ -1759,11 +1827,20 @@ void lu_factor_looped_cusolver(const Tensor& self, const Tensor& pivots, const T
     const auto pivots_stride = get_pivots ? pivots.size(-1) : 0;
 
     const auto handle = at::cuda::getCurrentCUDASolverDnHandle();
+
+    int lwork;
+    at::cuda::solver::getrf_bufferSize<scalar_t>(
+      handle, m, n, self_data, lda, &lwork);
+    auto& allocator = *::c10::cuda::CUDACachingAllocator::get();
+    auto workspace = allocator.allocate(sizeof(scalar_t) * lwork);
+    auto workspace_ptr = static_cast<scalar_t*>(workspace.get());
+
     for (auto batch = decltype(batch_size){0}; batch < batch_size; ++batch) {
       at::cuda::solver::getrf<scalar_t>(
         handle, m, n,
         self_data + batch * self_stride,
         lda,
+        workspace_ptr,
         get_pivots ? pivots_data + batch * pivots_stride : nullptr,
         infos_data + batch
       );

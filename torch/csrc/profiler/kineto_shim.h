@@ -62,7 +62,8 @@ struct activity_t;
 void addMetadata(
     activity_t* activity,
     const std::string& key,
-    const std::string& value);
+    const std::string& value,
+    bool quote = false);
 
 // Wraps: libkineto::CpuTraceBuffer
 struct TraceWrapper {
@@ -108,13 +109,32 @@ struct ActivityTraceWrapper {
 };
 
 using ActivitySet = std::set<torch::autograd::profiler::ActivityType>;
-void prepareTrace(
-    const bool cpuOnly,
+using ActivityFilter = std::unordered_map<
+    torch::autograd::profiler::ActivityType,
+    std::unordered_set<std::string>>;
+using ProfilerExtensionMap = std::unordered_map<std::string, std::string>;
+
+// The device activities Kineto can trace in this process, not counting CPU.
+// Empty without Kineto. For XPU this only says that PyTorch was built with XPU
+// support. Out-of-tree backends (HPU, PrivateUse1) count once they have
+// registered, which they have not yet done while torch._C initializes. Asking
+// can initialize a device driver; for CUDA it calls cudaGetDeviceCount, as
+// libkineto does anyway when a trace stops.
+TORCH_API ActivitySet supportedDeviceActivities();
+
+// The first call in a process registers libkineto, with device support if
+// supportedDeviceActivities is not empty. A caller that needs libkineto without
+// device support, such as a test, can register it first with libkineto_init.
+// Each trace arms device tracing only if activities request a device.
+TORCH_API void prepareTrace(
     const ActivitySet& activities,
     const torch::profiler::impl::ExperimentalConfig& config,
-    const std::string& trace_id = "");
+    const std::string& trace_id = "",
+    const ActivityFilter& activity_filter = {},
+    const ProfilerExtensionMap& profiler_extensions = {});
 
 void toggleCollectionDynamic(const bool enable);
+void stopCollection();
 void startTrace();
 ActivityTraceWrapper stopTrace();
 void pushCorrelationId(uint64_t correlation_id);
@@ -142,6 +162,8 @@ TORCH_API void addMetadataJson(
     const std::string& value);
 
 TORCH_API void profilerStep();
+
+TORCH_API bool isKinetoStopped();
 
 } // namespace autograd::profiler
 

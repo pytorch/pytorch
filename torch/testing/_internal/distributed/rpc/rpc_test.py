@@ -8,6 +8,8 @@ import os
 import sys
 import threading
 import time
+import unittest
+import warnings
 from collections import namedtuple
 from functools import partial
 from threading import Event, Lock
@@ -40,8 +42,10 @@ from torch.testing._internal.common_distributed import (
 )
 from torch.testing._internal.common_utils import (
     get_cycles_per_ms,
+    IS_LINUX,
     IS_MACOS,
     load_tests,
+    set_warn_always_context,
     skip_but_pass_in_sandcastle_if,
     TemporaryFileName,
 )
@@ -78,7 +82,7 @@ def udf_with_torch_ops(device=-1, use_record_function=False):
         t = t.sigmoid()
 
 
-# Events (operator invocations) that are expected to be ran as part of the above
+# Events (operator invocations) that are expected to be run as part of the above
 # function.
 EXPECTED_REMOTE_EVENTS = [
     "aten::ones",
@@ -392,19 +396,6 @@ def heavy_rpc_sparse(tensor):
     return 0
 
 
-@torch.jit.script
-def heavy_rpc_torchscript(tensor):
-    for i in range(1, 100):
-        tensor *= i
-        tensor /= i + 1
-    return 0
-
-
-@torch.jit.script
-def my_script_func(tensor):
-    return torch.add(tensor, tensor)
-
-
 expected_err = "Expected error"
 
 
@@ -422,11 +413,6 @@ def raise_func():
 
 def custom_raise_func():
     raise CustomException(True, "foo")
-
-
-@torch.jit.script
-def raise_func_script(expected_err: str) -> torch.Tensor:
-    raise ValueError(expected_err)
 
 
 expected_err_escape = (
@@ -587,7 +573,7 @@ def async_cuda_sleep_and_set_to_one(t):
     new_stream = torch.cuda.Stream(device)
     new_stream.wait_stream(original_stream)
     with torch.cuda.stream(new_stream):
-        torch.cuda._sleep(int(1000 * get_cycles_per_ms()))
+        torch.cuda._sleep(int(100 * get_cycles_per_ms()))
         t.fill_(1)
         fut = Future(devices=[device])
         fut.set_result(t)
@@ -597,7 +583,7 @@ def async_cuda_sleep_and_set_to_one(t):
 @rpc.functions.async_execution
 def async_cuda_nested_add(to, x, y, z):
     def cb(fut):
-        torch.cuda._sleep(int(1000 * get_cycles_per_ms()))
+        torch.cuda._sleep(int(100 * get_cycles_per_ms()))
         return fut.value() + z
 
     return rpc.rpc_async(to, torch.add, args=(x, y)).then(cb)
@@ -734,7 +720,7 @@ class MyConvNetForMNIST(nn.Module):
         x = x.to_here() if is_rref else x
         with torch.cuda.stream(torch.cuda.current_stream(self.device)):
             # intentionally adding delay to current CUDA stream
-            torch.cuda._sleep(10 * FIFTY_MIL_CYCLES)
+            torch.cuda._sleep(FIFTY_MIL_CYCLES)
             return self.net(x)
 
     def __getstate__(self):
@@ -859,7 +845,7 @@ class RpcTestCommon:
         self._run_uneven_workload(f, x)
 
         # worker0 calls this at the end after waiting for RPC responses.
-        # worker1/2 calls this immediately and has some works after it.
+        # worker1/2 calls this immediately and has some work after it.
         # worker3 calls this immediately and has no more work.
         rpc.api._wait_all_workers()
 
@@ -881,7 +867,7 @@ class RpcTestCommon:
         self._run_uneven_workload(f, x)
 
         # worker0 calls this at the end after waiting for RPC responses.
-        # worker1/2 calls this immediately and has some works after it.
+        # worker1/2 calls this immediately and has some work after it.
         # worker3 calls this immediately and has no more work.
         rpc.api._wait_all_workers()
         rpc.api._wait_all_workers()
@@ -1083,7 +1069,7 @@ class RpcTestCommon:
                     tensor = torch.zeros((100,), device="cuda:0")
                     add_tensor = torch.ones((100,), device="cuda:0")
                     expected_tensor = tensor + add_tensor
-                torch.cuda._sleep(int(1000 * get_cycles_per_ms()))
+                torch.cuda._sleep(int(100 * get_cycles_per_ms()))
                 tensor += add_tensor
                 if sparse_tensor:
                     tensor = tensor.coalesce()
@@ -1636,7 +1622,7 @@ class RpcTest(RpcAgentTestFixture, RpcTestCommon):
 
     @dist_init
     def test_rpc_barrier_multithreaded(self):
-        # This tests validates the implementation of barrier when multiple threads call into it
+        # This test validates the implementation of barrier when multiple threads call into it
         # We only need to check that it does not hang in this case
         info = rpc.get_worker_info()
         all_worker_info = rpc._get_current_rpc_agent().get_worker_infos()
@@ -1809,6 +1795,7 @@ class RpcTest(RpcAgentTestFixture, RpcTestCommon):
                     )
                     self.assertTrue(event_exists)
 
+    @unittest.skipIf(IS_LINUX, "https://github.com/pytorch/pytorch/issues/125365")
     @dist_init
     def test_profiler_rpc_key_names(self):
         # tests that remote events are properly prefixed with the RPC profiling key.
@@ -2323,67 +2310,6 @@ class RpcTest(RpcAgentTestFixture, RpcTestCommon):
     def test_profiler_with_remote_builtin_single_threaded(self):
         self._run_test_profiler_with_remote_builtin()
 
-    def _run_test_profiler_with_script_async_rpc(self):
-        self._profiler_test_with_rpc(
-            RPCExecMode.ASYNC, my_script_func, args=(torch.tensor(1),)
-        )
-        self._profiler_test_with_rpc(
-            RPCExecMode.ASYNC,
-            my_script_func,
-            args=(torch.tensor(1),),
-            use_record_function=True,
-        )
-
-    @dist_init
-    def test_profiler_with_script_async_rpc(self):
-        self._run_test_profiler_with_script_async_rpc()
-
-    @dist_init
-    def test_profiler_with_script_async_rpc_single_threaded(self):
-        self._run_test_profiler_with_script_async_rpc()
-
-    def _run_test_profiler_with_script_sync_rpc(self):
-        self._profiler_test_with_rpc(
-            RPCExecMode.SYNC, my_script_func, args=(torch.tensor(1),)
-        )
-        self._profiler_test_with_rpc(
-            RPCExecMode.SYNC,
-            my_script_func,
-            args=(torch.tensor(1),),
-            use_record_function=True,
-        )
-
-    @dist_init
-    def test_profiler_with_script_sync_rpc(self):
-        self._run_test_profiler_with_script_sync_rpc()
-
-    @dist_init
-    def test_profiler_with_script_sync_rpc_single_threaded(self):
-        self._run_test_profiler_with_script_sync_rpc()
-
-    def _run_test_profiler_with_script_remote_rpc(self):
-        self._profiler_test_with_rpc(
-            RPCExecMode.REMOTE, my_script_func, args=(torch.tensor(1),)
-        )
-        self._profiler_test_with_rpc(
-            RPCExecMode.REMOTE,
-            my_script_func,
-            args=(torch.tensor(1),),
-            use_record_function=True,
-        )
-        # test remote to self
-        self._profiler_test_with_rpc(
-            RPCExecMode.REMOTE, my_script_func, args=(torch.tensor(1),), dst=self.rank
-        )
-
-    @dist_init
-    def test_profiler_with_script_remote_rpc(self):
-        self._run_test_profiler_with_script_remote_rpc()
-
-    @dist_init
-    def test_profiler_with_script_remote_rpc_single_threaded(self):
-        self._run_test_profiler_with_script_remote_rpc()
-
     def _assert_top_level_events(
         self, process_global_events, expected_top_level_event_names
     ):
@@ -2478,37 +2404,6 @@ class RpcTest(RpcAgentTestFixture, RpcTestCommon):
                     torch.ops.profiler._record_function_exit(handle)
 
                 fut.wait()
-
-    @dist_init
-    def test_async_record_function_cbs_jit_call(self):
-        if self.rank == 1:
-            with _profile() as pf:
-                key = _build_rpc_profiling_key(
-                    RPCExecMode.ASYNC,
-                    torch._jit_internal._qualified_name(my_script_func),
-                    "worker1",
-                    "worker0",
-                )
-                with torch.autograd.profiler.record_function(key) as rf:
-                    fut = rpc.rpc_async(
-                        worker_name(0), my_script_func, args=(torch.tensor(1),)
-                    )
-                    # Intentionally calling record_function internals
-                    fut = torch.ops.profiler._call_end_callbacks_on_jit_fut(
-                        rf.record, fut
-                    )
-                result = fut.wait()
-                # Validate that the profiling future returns the same value as the RPC
-                # future.
-                expected = torch.add(torch.tensor(1), torch.tensor(1))
-                self.assertEqual(result, expected)
-            events = pf.function_events
-            rpc_event = get_function_event(
-                events, torch._jit_internal._qualified_name(my_script_func)
-            )
-            self.assertTrue(
-                torch._jit_internal._qualified_name(my_script_func) in rpc_event.name
-            )
 
     @dist_init
     def test_py_class_constructor(self):
@@ -2637,7 +2532,7 @@ class RpcTest(RpcAgentTestFixture, RpcTestCommon):
             with self.assertRaisesRegex(ValueError, expected_err):
                 fut.wait()
             # This barrier prevents a race condition where the main thread exits
-            # context manager before the remote function has ran.
+            # context manager before the remote function has run.
             dist.barrier()
 
         # Validate that trainers log errors when running functions.
@@ -2669,12 +2564,6 @@ class RpcTest(RpcAgentTestFixture, RpcTestCommon):
     @dist_init
     def test_stress_heavy_rpc(self):
         self._stress_test_rpc(heavy_rpc, repeat=20, args=(torch.ones(100, 100),))
-
-    @dist_init
-    def test_stress_heavy_rpc_torchscript(self):
-        self._stress_test_rpc(
-            heavy_rpc_torchscript, repeat=20, args=(torch.ones(100, 100),)
-        )
 
     @dist_init
     def test_builtin_remote_ret(self):
@@ -3152,12 +3041,6 @@ class RpcTest(RpcAgentTestFixture, RpcTestCommon):
             fut = rref._get_future()
             self.assertIsInstance(fut, torch._C.Future)
 
-            # Script
-            rref = rpc.remote(worker_name(1), my_script_func, args=(torch.tensor(1),))
-            rref.to_here()
-            fut = rref._get_future()
-            self.assertIsInstance(fut, torch._C.Future)
-
     @dist_init
     def test_rref_context_debug_info(self):
         # This test checks local states that are modified by remote workers.
@@ -3549,7 +3432,7 @@ class RpcTest(RpcAgentTestFixture, RpcTestCommon):
                 print(f"Got msg {msg}")
                 self.assertTrue("Original exception on remote side was" in msg)
                 self.assertTrue("CustomException" in msg)
-            except BaseException as e:  # noqa: B036
+            except BaseException as e:
                 raise RuntimeError(f"Failure - expected RuntimeError, got {e}") from e
             finally:
                 self.assertTrue(exc_caught)
@@ -3599,27 +3482,6 @@ class RpcTest(RpcAgentTestFixture, RpcTestCommon):
 
         # We should receive the error from fut2
         with self.assertRaisesRegex(RuntimeError, "size of tensor"):
-            torch.futures.wait_all([fut1, fut2, fut3])
-
-        # Unblock RPC thread for fut1
-        RpcTest.timed_out_rpc_event.set()
-
-    @dist_init
-    def test_wait_all_exit_early_script_function(self):
-        # Initialize the event in the subprocess.
-        RpcTest.timed_out_rpc_event = Event()
-
-        # Wait for all processes to initialize event.
-        initialize_pg(self.file_init_method, self.rank, self.world_size)
-        dist.barrier()
-
-        dst = worker_name((self.rank + 1) % self.world_size)
-        fut1 = rpc.rpc_async(dst, RpcTest.timed_out_rpc)
-        fut2 = rpc.rpc_async(dst, raise_func_script, args=(expected_err,))
-        fut3 = rpc.rpc_async(dst, raise_func_script, args=(expected_err,))
-
-        # We should receive the error from fut2
-        with self.assertRaisesRegex(RuntimeError, expected_err):
             torch.futures.wait_all([fut1, fut2, fut3])
 
         # Unblock RPC thread for fut1
@@ -4293,13 +4155,16 @@ class RpcTest(RpcAgentTestFixture, RpcTestCommon):
     def test_init_rpc_twice(self):
         initialize_pg(self.file_init_method, self.rank, self.world_size)
 
-        rpc.init_rpc(
-            name=worker_name(self.rank),
-            backend=self.rpc_backend,
-            rank=self.rank,
-            world_size=self.world_size,
-            rpc_backend_options=self.rpc_backend_options,
-        )
+        with self.assertWarnsRegex(
+            FutureWarning, "torch.distributed.rpc is deprecated"
+        ):
+            rpc.init_rpc(
+                name=worker_name(self.rank),
+                backend=self.rpc_backend,
+                rank=self.rank,
+                world_size=self.world_size,
+                rpc_backend_options=self.rpc_backend_options,
+            )
         rpc.shutdown()
 
         # Wait for all init to complete.
@@ -4309,14 +4174,30 @@ class RpcTest(RpcAgentTestFixture, RpcTestCommon):
         new_backend_options = self.rpc_backend_options
         new_backend_options.init_method += "init_2"
 
-        # Ensure rpc initialization works again.
-        rpc.init_rpc(
-            name=worker_name(self.rank),
-            backend=self.rpc_backend,
-            rank=self.rank,
-            world_size=self.world_size,
-            rpc_backend_options=new_backend_options,
-        )
+        # Ensure rpc initialization works again and only warns once.
+        with warnings.catch_warnings(record=True) as w:
+            warnings.simplefilter("always")
+            rpc.init_rpc(
+                name=worker_name(self.rank),
+                backend=self.rpc_backend,
+                rank=self.rank,
+                world_size=self.world_size,
+                rpc_backend_options=new_backend_options,
+            )
+        deprecations = [
+            str(x.message)
+            for x in w
+            if "torch.distributed.rpc is deprecated" in str(x.message)
+        ]
+        self.assertEqual(deprecations, [])
+
+        # Warns again when warn_always is enabled.
+        with (
+            set_warn_always_context(True),
+            self.assertWarnsRegex(FutureWarning, "torch.distributed.rpc is deprecated"),
+            self.assertRaisesRegex(TypeError, "must be a member of BackendType"),
+        ):
+            rpc.init_rpc(name=worker_name(self.rank), backend="bad")
 
         # Verify RPCs work after re-init.
         dst = worker_name((self.rank + 1) % self.world_size)
@@ -4490,6 +4371,7 @@ class RpcTest(RpcAgentTestFixture, RpcTestCommon):
 
 
 class CudaRpcTest(RpcAgentTestFixture):
+    @unittest.skipIf(IS_LINUX, "https://github.com/pytorch/pytorch/issues/154587")
     @skip_if_lt_x_gpu(2)
     @dist_init
     def test_profiler_remote_cuda(self):
@@ -4595,6 +4477,7 @@ class TensorPipeAgentRpcTest(RpcAgentTestFixture, RpcTestCommon):
         rpc.shutdown()
 
     # FIXME Merge this test with the corresponding one in RpcTest.
+    @unittest.skipIf(IS_MACOS, "https://github.com/pytorch/pytorch/issues/70546")
     @dist_init(setup_rpc=False)
     def test_tensorpipe_set_default_timeout(self):
         # Set a high timeout since it doesn't affect test runtime and ensures
@@ -4700,7 +4583,7 @@ class TensorPipeAgentRpcTest(RpcAgentTestFixture, RpcTestCommon):
         # specified timeout.
         with self.assertRaisesRegex(RuntimeError, expected_error):
             result = rref_api(timeout=timeout).my_instance_method(torch.ones(2, 2))
-            # rpc_async returns immediately and surface a timeout through wait()
+            # rpc_async returns immediately and surfaces a timeout through wait()
             if rref_api == slow_rref.rpc_async:
                 result.wait()
 
@@ -5111,7 +4994,7 @@ class TensorPipeAgentCudaRpcTest(RpcAgentTestFixture, RpcTestCommon):
     def test_device_maps_invalid_max_local_device(self):
         options = self.rpc_backend_options
         dst = worker_name((self.rank + 1) % self.world_size)
-        options.set_device_map(dst, {torch.cuda.device_count(): 0})
+        options.set_device_map(dst, {torch.accelerator.device_count(): 0})
 
         self._test_device_maps(
             options,
@@ -5122,7 +5005,7 @@ class TensorPipeAgentCudaRpcTest(RpcAgentTestFixture, RpcTestCommon):
     def test_device_maps_invalid_max_remote_device(self):
         options = self.rpc_backend_options
         dst = worker_name((self.rank + 1) % self.world_size)
-        options.set_device_map(dst, {0: torch.cuda.device_count()})
+        options.set_device_map(dst, {0: torch.accelerator.device_count()})
 
         self._test_device_maps(
             options,
@@ -5657,7 +5540,7 @@ class TensorPipeAgentCudaRpcTest(RpcAgentTestFixture, RpcTestCommon):
         x.record_stream(s1)
         y.record_stream(s1)
         with torch.cuda.stream(s1):
-            torch.cuda._sleep(10 * FIFTY_MIL_CYCLES)
+            torch.cuda._sleep(FIFTY_MIL_CYCLES)
             z = x + y
         s0.wait_stream(s1)
         z.record_stream(s0)
@@ -6015,11 +5898,12 @@ class TensorPipeAgentCudaRpcTest(RpcAgentTestFixture, RpcTestCommon):
 
     @staticmethod
     def _return_tensor_view(i):
-        x = torch.ones(1000, 200).cuda(0) * i
-        torch.cuda._sleep(10 * FIFTY_MIL_CYCLES)
-        # serialization of the return value will create a new tensor from the
-        # view, which is done outside of the user function.
-        return x.split(100)[0]
+        with torch.cuda.stream(torch.cuda.current_stream(0)):
+            x = torch.ones(1000, 200).cuda(0) * i
+            torch.cuda._sleep(FIFTY_MIL_CYCLES)
+            # serialization of the return value will create a new tensor from the
+            # view, which is done outside of the user function.
+            return x.split(100)[0]
 
     @skip_if_lt_x_gpu(1)
     def test_tensor_view_as_return_value(self):
@@ -6147,7 +6031,7 @@ class TensorPipeAgentCudaRpcTest(RpcAgentTestFixture, RpcTestCommon):
         with torch.cuda.device("cuda:0"):
             stream = torch.cuda.Stream()
             with torch.cuda.stream(stream):
-                torch.cuda._sleep(int(1000 * get_cycles_per_ms()))
+                torch.cuda._sleep(int(100 * get_cycles_per_ms()))
                 tensor0.fill_(1)
                 parent_future.set_result(tensor0)
         with torch.cuda.device("cuda:1"):
@@ -6166,7 +6050,7 @@ class TensorPipeAgentCudaRpcTest(RpcAgentTestFixture, RpcTestCommon):
         # don't access the parent future.
         def cb(fut):
             with torch.cuda.device("cuda:1"):
-                torch.cuda._sleep(int(1000 * get_cycles_per_ms()))
+                torch.cuda._sleep(int(100 * get_cycles_per_ms()))
                 tensor1.fill_(1)
                 return tensor1
 
@@ -6174,7 +6058,7 @@ class TensorPipeAgentCudaRpcTest(RpcAgentTestFixture, RpcTestCommon):
         with torch.cuda.device("cuda:0"):
             stream = torch.cuda.Stream()
             with torch.cuda.stream(stream):
-                torch.cuda._sleep(int(1000 * get_cycles_per_ms()))
+                torch.cuda._sleep(int(100 * get_cycles_per_ms()))
                 tensor0.fill_(1)
                 parent_future.set_result(tensor0)
         with self.assertRaisesRegex(

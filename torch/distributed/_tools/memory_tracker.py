@@ -108,7 +108,8 @@ class MemoryTracker:
             # h3 = m.register_backward_hook(self._create_backward_hook(name))
             self._hooks.extend([h1, h2])
         self._device_module.empty_cache()
-        assert getattr(self, "profile_mode", None) is None
+        if getattr(self, "profile_mode", None) is not None:
+            raise AssertionError
         self.profile_mode = MemoryProfileDispatchMode(self)
         self.profile_mode.__enter__()
 
@@ -126,7 +127,8 @@ class MemoryTracker:
         for h in self._hooks:
             h.remove()
         self._hooks.clear()
-        assert getattr(self, "profile_mode", None) is not None
+        if getattr(self, "profile_mode", None) is None:
+            raise AssertionError
         self.profile_mode.__exit__(None, None, None)
         self.profile_mode = None
 
@@ -210,6 +212,7 @@ class MemoryTracker:
             "memories_reserved": self.memories_reserved,
             "markers": self._markers,
             "num_alloc_retries": self._num_alloc_retries,
+            "op_index": self._op_index,
         }
 
         with open(path, "wb") as f:
@@ -225,6 +228,10 @@ class MemoryTracker:
         self.memories_reserved = stats["memories_reserved"]
         self._markers = stats["markers"]
         self._num_alloc_retries = stats["num_alloc_retries"]
+        # Restore the operation count so summary()/show_traces() can bound their
+        # iteration. Stats files written before op_index was persisted do not
+        # carry it, so reconstruct it from the number of recorded operations.
+        self._op_index = stats.get("op_index", len(self.memories_allocated))
 
     def _create_pre_forward_hook(self, name: str) -> Callable:
         """Prefix operator name with current module and 'forward', and insert 'fw_start' marker at forward pass start."""

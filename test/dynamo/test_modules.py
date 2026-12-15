@@ -3,6 +3,7 @@
 
 import collections
 import copy
+import inspect
 import itertools
 import os
 import tempfile
@@ -10,7 +11,7 @@ import traceback
 import types
 import unittest
 from copy import deepcopy
-from functools import partial
+from functools import partial, update_wrapper
 from typing import NamedTuple
 from unittest.mock import patch
 
@@ -21,13 +22,18 @@ import torch.nn.functional as F
 from torch._dynamo.debug_utils import same_two_models
 from torch._dynamo.eval_frame import unsupported
 from torch._dynamo.mutation_guard import GenerationTracker
-from torch._dynamo.testing import expectedFailureDynamic, same
+from torch._dynamo.testing import same
 from torch._dynamo.utils import ifdynstaticdefault
 from torch._dynamo.variables.torch_function import TensorWithTFOverrideVariable
 from torch.nn.modules.lazy import LazyModuleMixin
 from torch.nn.parameter import Parameter, UninitializedParameter
 from torch.testing._internal.common_device_type import instantiate_device_type_tests
-from torch.testing._internal.common_utils import skipIfHpu
+from torch.testing._internal.common_utils import (
+    HardwareClassification,
+    instantiate_parametrized_tests,
+    parametrize,
+    skipIfHpu,
+)
 
 
 try:
@@ -1195,6 +1201,8 @@ def temporary_tensor_subclass(torch_function=None):
 
 
 class NNModuleTests(torch._dynamo.test_case.TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
     test_seq = make_test(Seq())
     test_basicmodule1 = make_test(BasicModule())
     test_basicmodule2 = make_test(BasicModule())
@@ -1309,6 +1317,33 @@ class NNModuleTests(torch._dynamo.test_case.TestCase):
         r = opt_m(i)
         self.assertTrue(torch._dynamo.testing.same(r, m(i)))
         self.assertEqual(cnt.op_count, 6)
+
+    def test_rnn_graph_break_resumes_after_call(self):
+        class RecurrentModel(torch.nn.Module):
+            def __init__(self, recurrent_cls) -> None:
+                super().__init__()
+                self.pre = torch.nn.Linear(8, 8)
+                self.rnn = recurrent_cls(8, 8, batch_first=True)
+                self.post = torch.nn.Linear(8, 4)
+
+            def forward(self, x):
+                x = self.pre(x)
+                x, _ = self.rnn(x)
+                return self.post(x[:, -1, :])
+
+        inp = torch.randn(2, 3, 8)
+
+        for recurrent_cls in (torch.nn.RNN, torch.nn.GRU, torch.nn.LSTM):
+            with self.subTest(recurrent_cls=recurrent_cls):
+                m = RecurrentModel(recurrent_cls).eval()
+                cnt = torch._dynamo.testing.CompileCounter()
+                opt_m = torch.compile(m, backend=cnt)
+
+                r = opt_m(inp)
+
+                self.assertTrue(torch._dynamo.testing.same(r, m(inp)))
+                self.assertEqual(cnt.frame_count, 2)
+                self.assertEqual(cnt.op_count, 3)
 
     @patch.object(torch._dynamo.config, "allow_unspec_int_on_nn_module", True)
     def test_self_mutating1(self):
@@ -1511,8 +1546,6 @@ class NNModuleTests(torch._dynamo.test_case.TestCase):
         self.assertEqual(cnt.op_count, 1)
         self.assertTrue(torch._dynamo.testing.same(out1, out2))
 
-    # RuntimeError: SymIntArrayRef expected to contain only concrete integers
-    @expectedFailureDynamic
     def test_lazy_module1(self):
         input_shape = (16, 3, 6, 7, 8)
 
@@ -1581,8 +1614,6 @@ class NNModuleTests(torch._dynamo.test_case.TestCase):
         )
         self.assertEqual(cnt.frame_count, 1, "No guards should have triggered.")
 
-    # RuntimeError: SymIntArrayRef expected to contain only concrete integers
-    @expectedFailureDynamic
     def test_lazy_module2(self):
         # Test FX graph 'call_module' works well if argument is lazy module
         m = LazyMLP()
@@ -1594,8 +1625,6 @@ class NNModuleTests(torch._dynamo.test_case.TestCase):
         ref = m(x)
         self.assertTrue(torch.allclose(ref, res))
 
-    # RuntimeError: SymIntArrayRef expected to contain only concrete integers
-    @expectedFailureDynamic
     def test_lazy_module4(self):
         m = LazyMLP()
         x = torch.rand([10, 10])
@@ -1612,8 +1641,6 @@ class NNModuleTests(torch._dynamo.test_case.TestCase):
         except RuntimeError:
             self.assertIn("must have same reduction dim", traceback.format_exc())
 
-    # RuntimeError: SymIntArrayRef expected to contain only concrete integers
-    @expectedFailureDynamic
     def test_lazy_module5(self):
         # Test lazy module works well with list/tuple input
         m = LazyModuleWithListInput()
@@ -1623,8 +1650,6 @@ class NNModuleTests(torch._dynamo.test_case.TestCase):
         ref = m(x)
         self.assertTrue(torch.allclose(ref, res))
 
-    # RuntimeError: SymIntArrayRef expected to contain only concrete integers
-    @expectedFailureDynamic
     def test_lazy_module6(self):
         # Test new lazy submodule in lazy module's initialize_parameters
         m = LazyModuleWithLazySubmodule()
@@ -1634,8 +1659,6 @@ class NNModuleTests(torch._dynamo.test_case.TestCase):
         ref = m(x)
         self.assertTrue(torch.allclose(ref, res))
 
-    # RuntimeError: SymIntArrayRef expected to contain only concrete integers
-    @expectedFailureDynamic
     def test_lazy_module7(self):
         # Test lazy module works well with namedtuple/dict input
         m = LazyModuleWithNamedTupleInput()
@@ -1691,8 +1714,6 @@ class NNModuleTests(torch._dynamo.test_case.TestCase):
         with self.assertRaises(AttributeError):
             exp_res = opt_m(x, y)
 
-    # RuntimeError: SymIntArrayRef expected to contain only concrete integers
-    @expectedFailureDynamic
     def test_lazy_module_speculation_log_divergence(self):
         class ModWithOneLazyLinear(torch.nn.Module):
             def __init__(self) -> None:
@@ -1729,6 +1750,22 @@ class NNModuleTests(torch._dynamo.test_case.TestCase):
         expect_res = mod(x)
         self.assertTrue(torch.allclose(expect_res, actual_res))
         self.assertEqual(cnt.frame_count, 1)
+
+    def test_lazy_module_symbolic_shapes(self):
+        # Regression test: lazy module initialization must handle symbolic
+        # shapes from dynamic inputs without hitting "SymIntArrayRef expected
+        # to contain only concrete integers".
+        m = torch.nn.LazyBatchNorm1d()
+
+        @torch.compile(backend="eager", dynamic=True)
+        def fn(x):
+            return m(x)
+
+        x = torch.randn(16, 3, 6)
+        result = fn(x)
+        self.assertEqual(result.shape, x.shape)
+        self.assertIsInstance(m, torch.nn.BatchNorm1d)
+        self.assertEqual(m.num_features, 3)
 
     def test_call_fn_with_non_const_inputs_safe(self):
         class ModuleSpecialFwd(torch.nn.Module):
@@ -1816,7 +1853,8 @@ class NNModuleTests(torch._dynamo.test_case.TestCase):
 
 
 class NNModuleTestsDevice(torch._dynamo.test_case.TestCase):
-    @expectedFailureDynamic
+    hw_classification = HardwareClassification.ACCELERATOR
+
     @skipIfHpu
     def test_lazy_module3(self, device):
         m = LazyMLP()
@@ -1848,6 +1886,26 @@ class MockModule(torch.nn.Module):
 
 
 class OptimizedModuleTest(torch._dynamo.test_case.TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
+    def test_wrapping_does_not_use_getattr_static(self):
+        # Wrapping a module can happen while the eval frame callback is
+        # installed (compiled autograd compiles the backward graph that way),
+        # and Dynamo then intercepts and traces CPython's inspect internals.
+        # Use _static_getattr instead (gh-190500).
+        seen = []
+        orig = inspect.getattr_static
+
+        def spy(obj, name, default=None):
+            seen.append(name)
+            return orig(obj, name, default)
+
+        with patch("inspect.getattr_static", spy):
+            torch.compile(MockModule(), backend="eager")
+
+        static = [n for n in seen if n in ("_initialize_hook", "get_compiler_config")]
+        self.assertFalse(static, "should be looked up with _static_getattr")
+
     def test_nn_module(self):
         mod = MockModule()
         cnt = torch._dynamo.testing.CompileCounter()
@@ -2140,35 +2198,8 @@ class OptimizedModuleTest(torch._dynamo.test_case.TestCase):
         ):
             x = torch.randn(*size, requires_grad=True)
             mod(x)
-            if torch._dynamo.config.inline_inbuilt_nn_modules:
-                self.assertEqual(cnts.frame_count, 1)
-            else:
-                self.assertEqual(cnts.frame_count, num_submodules)
+            self.assertEqual(cnts.frame_count, 1)
 
-    @patch.object(torch._dynamo.config, "accumulated_recompile_limit", 2)
-    @patch.object(torch._dynamo.config, "inline_inbuilt_nn_modules", False)
-    def test_recompile_limit_on_freed_module(self):
-        class Mod(torch.nn.Module):
-            def __init__(self) -> None:
-                super().__init__()
-                self.lin = torch.nn.Linear(5, 5)
-
-            def forward(self, x):
-                return self.lin(x)
-
-        def fn(x, mod):
-            return mod(x)
-
-        cnts = torch._dynamo.testing.CompileCounterWithBackend("eager")
-        opt_mod = torch.compile(fn, backend=cnts)
-        for _ in range(8):
-            mod = Mod()
-            opt_mod(torch.randn(5, 5), mod)
-
-        # fn compiles twice
-        self.assertEqual(cnts.frame_count, 2)
-
-    @patch.object(torch._dynamo.config, "inline_inbuilt_nn_modules", True)
     def test_inline_inbuilt_nn_modules(self):
         size = (10, 10)
         recompile_limit = 1
@@ -2249,10 +2280,7 @@ class OptimizedModuleTest(torch._dynamo.test_case.TestCase):
             ]:
                 x = torch.randn(size)
                 mod(x)
-        if torch._dynamo.config.inline_inbuilt_nn_modules:
-            self.assertEqual(cnts.frame_count, 2)
-        else:
-            self.assertEqual(cnts.frame_count, 2 * num_submodules)
+        self.assertEqual(cnts.frame_count, 2)
 
     def test_recursion(self):
         mod = MockModule()
@@ -2291,6 +2319,33 @@ class OptimizedModuleTest(torch._dynamo.test_case.TestCase):
         self.assertIsInstance(opt_outer_mod, torch._dynamo.OptimizedModule)
         self.assertTrue(torch._dynamo.testing.same(outer_mod(x), opt_outer_mod(x)))
         self.assertEqual(cnt.frame_count, 1)
+
+    @parametrize("specialize", [False, True])
+    def test_compile_module_with_compiled_no_grad_method(self, specialize):
+        class Mod(torch.nn.Module):
+            @torch.compile(backend="eager", fullgraph=True)
+            @torch.no_grad()
+            def foo(self, x):
+                return x.sin() + 1
+
+            def forward(self, x):
+                y = x
+                # Keep the call inside a loop to match the original nested compile repro.
+                for _ in range(1):
+                    y = self.foo(x)
+                return y
+
+        mod = Mod()
+        if specialize:
+            mod.torchdynamo_force_dynamic = False
+        x = torch.randn(4, requires_grad=True)
+        opt_mod = torch.compile(mod, backend="eager", fullgraph=True)
+
+        ref = mod(x)
+        res = opt_mod(x)
+
+        self.assertEqual(ref, res)
+        self.assertFalse(res.requires_grad)
 
     def test_composition_with_opt_mod(self):
         class InnerModule(torch.nn.Module):
@@ -2334,6 +2389,140 @@ class OptimizedModuleTest(torch._dynamo.test_case.TestCase):
                 torch.compile(fn, backend="eager", fullgraph=True)(torch.ones(10)),
                 torch.zeros(1),
             )
+        )
+
+    def test_celu_matches_eager(self):
+        for alpha, inplace in itertools.product((0.5, 1.0, 2.0), (False, True)):
+            with self.subTest(alpha=alpha, inplace=inplace):
+
+                def fn(x):
+                    if inplace:
+                        return torch.celu_(x, alpha=alpha)
+                    return torch.celu(x, alpha=alpha)
+
+                eager_inp = torch.linspace(-2, 2, 17)
+                compiled_inp = eager_inp.clone()
+                opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
+
+                self.assertEqual(fn(eager_inp), opt_fn(compiled_inp))
+                self.assertEqual(eager_inp, compiled_inp)
+
+    def test_celu_zero_alpha_raises(self):
+        for inplace in (False, True):
+            with self.subTest(inplace=inplace):
+
+                def fn(x):
+                    if inplace:
+                        return torch.celu_(x, alpha=0.0)
+                    return torch.celu(x, alpha=0.0)
+
+                with self.assertRaisesRegex(
+                    RuntimeError, "ZeroDivisionError: alpha cannot be 0 for CELU"
+                ):
+                    fn(torch.randn(8))
+
+                with self.assertRaisesRegex(
+                    RuntimeError, "ZeroDivisionError: alpha cannot be 0 for CELU"
+                ):
+                    torch.compile(fn, backend="eager", fullgraph=True)(torch.randn(8))
+
+    def test_partial_monkeypatched_forward_no_recompile(self):
+        class Hook:
+            def pre_forward(self, module, *args, **kwargs):
+                return args, kwargs
+
+            def post_forward(self, module, output):
+                return output
+
+        def add_hook_to_module(module):
+            old_forward = module.forward
+            module._old_forward = old_forward
+            module._hf_hook = Hook()
+
+            def new_forward(module, *args, **kwargs):
+                args, kwargs = module._hf_hook.pre_forward(module, *args, **kwargs)
+                output = module._old_forward(*args, **kwargs)
+                return module._hf_hook.post_forward(module, output)
+
+            module.forward = update_wrapper(partial(new_forward, module), old_forward)
+
+        class Layer(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.q_proj = torch.nn.Linear(4, 4)
+                add_hook_to_module(self.q_proj)
+
+            def forward(self, x):
+                return self.q_proj(x)
+
+        cnt = torch._dynamo.testing.CompileCounterWithBackend("eager")
+
+        @torch.compile(backend=cnt)
+        def run(layer, x):
+            return layer(x)
+
+        x = torch.randn(2, 4)
+        layers = [Layer() for _ in range(4)]
+
+        self.assertTrue(same(layers[0](x), run(layers[0], x)))
+        with patch.object(torch._dynamo.config, "error_on_recompile", True):
+            for layer in layers[1:]:
+                self.assertTrue(same(layer(x), run(layer, x)))
+        self.assertEqual(cnt.frame_count, 1)
+
+    @parametrize(
+        "bind_as, guarded_source",
+        [
+            ("arg", "layer.forward.args[1]"),
+            ("keyword", "layer.forward.keywords['box']"),
+        ],
+        name_fn=lambda bind_as, guarded_source: bind_as,
+    )
+    def test_partial_monkeypatched_forward_bound_object_recompile_hint(
+        self, bind_as, guarded_source
+    ):
+        class Box:
+            def __init__(self, value):
+                self.value = value
+
+        def new_forward(module, *args, box=None):
+            *bound, x = args
+            box = bound[0] if bound else box
+            return module.lin(x) + box.value
+
+        class Layer(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.lin = torch.nn.Linear(2, 2)
+
+        def patch_forward(layer, box):
+            if bind_as == "arg":
+                layer.forward = partial(new_forward, layer, box)
+            else:
+                layer.forward = partial(new_forward, layer, box=box)
+
+        def run(layer, x):
+            return layer(x)
+
+        failures = []
+        compiled = torch._dynamo.optimize(
+            "eager", guard_fail_fn=lambda failure: failures.append(failure.reason)
+        )(run)
+        layer = Layer()
+        x = torch.randn(2)
+        # Keep both boxes alive so the replacement cannot reuse the original's id.
+        boxes = [Box(1), Box(1)]
+        patch_forward(layer, boxes[0])
+        self.assertEqual(compiled(layer, x), run(layer, x))
+        self.assertEqual(failures, [])
+
+        patch_forward(layer, boxes[1])
+        self.assertEqual(compiled(layer, x), run(layer, x))
+        self.assertEqual(len(failures), 1)
+        self.assertIn(f"___check_obj_id({guarded_source}", failures[0])
+        self.assertIn(
+            "(HINT: This module's forward was replaced with a functools.partial, and Dynamo checks that each object bound into it is the same object as during compilation. A new partial that binds a different object, even an equal one, recompiles. Reuse the same bound object to avoid this.)",
+            failures[0],
         )
 
     @patch.object(torch._dynamo.config, "skip_nnmodule_hook_guards", False)
@@ -2449,55 +2638,32 @@ class OptimizedModuleTest(torch._dynamo.test_case.TestCase):
         self.assertEqual(compiled_func(inp), outer_func(inp))
         self.assertEqual(compiled_func(inp).item(), 16)
 
-    @patch.object(torch._dynamo.config, "guard_nn_modules", False)
-    @patch.object(torch._dynamo.config, "skip_nnmodule_hook_guards", True)
-    @patch.object(torch._dynamo.config, "inline_inbuilt_nn_modules", False)
-    def test_hooks_skip_guards(self):
+    def test_forward_hook_handle_attr_in_hasattr(self):
         class TestModule(torch.nn.Module):
-            def forward(self, x: torch.Tensor) -> torch.Tensor:
-                return 2 * x + 1
+            def __init__(self) -> None:
+                super().__init__()
+                self.encoder = torch.nn.Linear(8, 4)
+                self.decoder = torch.nn.Linear(4, 8)
 
-        m = TestModule()
+            def forward(self, x):
+                if not hasattr(self, "_forward_hook"):
+                    self._forward_hook = self.register_forward_hook(
+                        lambda module, inputs, output: output + 1
+                    )
+                return self.decoder(self.encoder(x))
 
-        def forward_hook(
-            module: torch.nn.Module, inputs: tuple[torch.Tensor], output: torch.Tensor
-        ) -> torch.Tensor:
-            return 2 * output + 1
+        model = TestModule().eval()
+        x = torch.randn(2, 8)
 
-        handle = m.register_forward_hook(forward_hook)
+        with torch.no_grad():
+            model(x)
+            expected = model(x)
 
-        def outer_func(tensor):
-            x = tensor * 2 + 1
-            y = m(x)
-            return y
+        compiled_model = torch.compile(model, backend="eager", fullgraph=True)
+        with torch.no_grad():
+            actual = compiled_model(x)
 
-        inp = torch.tensor(1.0, requires_grad=True)
-
-        failure_reason = None
-
-        def guard_fail_fn(failure):
-            nonlocal failure_reason
-            failure_reason = failure[0]
-
-        cc = torch._dynamo.testing.CompileCounterWithBackend("aot_eager")
-        compiled_func = torch._dynamo.optimize(
-            guard_fail_fn=guard_fail_fn,
-            backend=cc,
-        )(outer_func)
-
-        m = TestModule()
-        handle = m.register_forward_hook(forward_hook)
-        failure_reason = None
-        self.assertEqual(compiled_func(inp), outer_func(inp))
-        self.assertEqual(compiled_func(inp).item(), 15)
-        self.assertEqual(cc.frame_count, 1)
-        self.assertEqual(cc.op_count, 6)
-
-        # if we remove the hook, dynamo shouldn't notice
-        handle.remove()
-        self.assertNotEqual(compiled_func(inp), outer_func(inp))
-        self.assertEqual(compiled_func(inp).item(), 15)
-        self.assertEqual(cc.frame_count, 1)
+        self.assertEqual(actual, expected)
 
     def _forward_hook_test_helper(self, model):
         forward_handles = {}
@@ -2738,7 +2904,7 @@ class OptimizedModuleTest(torch._dynamo.test_case.TestCase):
         model = ToyModel()
         x = torch.zeros((3, 4))
         obj = CustomClass(model)
-        out = torch.compile(obj, fullgraph=True)(x)
+        out = torch.compile(obj, fullgraph=True, backend="eager")(x)
         self.assertEqual(out, (x + 1) * (x + 1))
 
     def test_module_dict_iter_name(self):
@@ -2779,6 +2945,49 @@ class OptimizedModuleTest(torch._dynamo.test_case.TestCase):
         x = torch.randn(10)
         self.assertEqual(f(x), opt_f(x))
 
+    def test_specialized_module_partial_staticmethod(self):
+        def get_value(mod, scale):
+            return mod.weight * scale
+
+        class Mod(torch.nn.Module):
+            value = staticmethod(partial(get_value, scale=2))
+
+            def __init__(self):
+                super().__init__()
+                self.weight = torch.nn.Parameter(torch.ones(3))
+
+            def forward(self, x):
+                return x + self.value(self)
+
+        mod = Mod()
+        mod.torchdynamo_force_dynamic = False
+        x = torch.randn(3)
+        opt_mod = torch.compile(mod, backend="eager")
+        self.assertEqual(opt_mod(x), mod(x))
+
+        def check_alias(x, original):
+            alias = mod.value
+            y = alias(mod)
+            torch._dynamo.graph_break()
+            return x + y, alias is mod.value, alias is original, alias
+
+        original = mod.value
+        counter = torch._dynamo.testing.CompileCounter()
+        opt_check_alias = torch.compile(check_alias, backend=counter)
+        for _ in range(2):
+            result = opt_check_alias(x, original)
+            self.assertEqual(result[:3], check_alias(x, original)[:3])
+            self.assertIs(result[3], original)
+        self.assertEqual(counter.frame_count, 1)
+
+        Mod.value = staticmethod(partial(get_value, scale=2))
+        for _ in range(2):
+            result = opt_check_alias(x, original)
+            self.assertEqual(result[:3], check_alias(x, original)[:3])
+            self.assertIs(result[3], mod.value)
+            self.assertIsNot(result[3], original)
+        self.assertEqual(counter.frame_count, 1)
+
     def test_module_dict_iter_keys(self):
         class MyModule(torch.nn.Module):
             def __init__(self) -> None:
@@ -2810,20 +3019,9 @@ class OptimizedModuleTest(torch._dynamo.test_case.TestCase):
             x = torch.randn(1, 3)
             return models(x)
 
-        run = torch.compile(run, fullgraph=True)
+        run = torch.compile(run, fullgraph=True, backend="eager")
         run()
         self.assertTrue(models[0].abc)
-
-    @torch._dynamo.config.patch(inline_inbuilt_nn_modules=False)
-    def test_assign_does_not_exist(self):
-        class MyModule(torch.nn.Module):
-            def forward(self, x):
-                self.text_encoding = x + 1
-                return self.text_encoding
-
-        mod = MyModule()
-        out = torch.compile(mod, fullgraph=True)(torch.randn(10))
-        assert mod.text_encoding is out
 
     def test_module_dict_iter_values(self):
         class MyModule(torch.nn.Module):
@@ -2885,16 +3083,10 @@ class OptimizedModuleTest(torch._dynamo.test_case.TestCase):
 
         mod = Mod()
         foo(mod, torch.rand([4]))
-        if torch._dynamo.config.inline_inbuilt_nn_modules:
-            self.assertEqual(compiles_without_buffers, 1)
-        else:
-            self.assertEqual(compiles_without_buffers, 0)
+        self.assertEqual(compiles_without_buffers, 1)
 
         foo(mod, torch.rand([4], dtype=torch.half))
-        if torch._dynamo.config.inline_inbuilt_nn_modules:
-            self.assertEqual(compiles_without_buffers, 2)
-        else:
-            self.assertEqual(compiles_without_buffers, 1)
+        self.assertEqual(compiles_without_buffers, 2)
 
         class Mod2(Mod):
             def __setattr__(self, name, value):
@@ -2912,7 +3104,6 @@ class OptimizedModuleTest(torch._dynamo.test_case.TestCase):
         expected = mod(x)
         self.assertEqual(actual, expected)
 
-    @torch._dynamo.config.patch("inline_inbuilt_nn_modules", True)
     def test_mark_static_previously_seen_tensor(self):
         # This test verifies that dynamo will mark
         # the buffers/params of a module as static
@@ -2958,7 +3149,6 @@ class OptimizedModuleTest(torch._dynamo.test_case.TestCase):
         fn(inp, buf, mod)
         self.assertEqual(num_compiles, 1)
 
-    @torch._dynamo.config.patch("inline_inbuilt_nn_modules", True)
     def test_mark_static_nn_module_tensor(self):
         # This test verifies that dynamo will mark
         # the nn module tensor attributes as static
@@ -3001,7 +3191,6 @@ class OptimizedModuleTest(torch._dynamo.test_case.TestCase):
         fn(inp)
         self.assertEqual(num_compiles, 1)
 
-    @torch._dynamo.config.patch("inline_inbuilt_nn_modules", True)
     @torch._inductor.config.patch("freezing", True)
     @torch.no_grad()
     def test_mark_static_with_freezing(self):
@@ -3109,12 +3298,83 @@ class OptimizedModuleTest(torch._dynamo.test_case.TestCase):
                 return x + 1
 
         model = Mod()
-        compiled_model = torch.compile(model)
+        compiled_model = torch.compile(model, backend="eager")
         compiled_model.foo = 42
         del compiled_model.foo
 
         self.assertFalse(hasattr(model, "foo"))
         self.assertFalse(hasattr(compiled_model, "foo"))
+
+    def test_custom_getattr_hasattr_no_recursion(self):
+        class Mod(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.linear = torch.nn.Linear(4, 4)
+
+            def __getattr__(self, name):
+                try:
+                    return super().__getattr__(name)
+                except AttributeError:
+                    if (
+                        hasattr(self, "custom_attributes")
+                        and name in self.custom_attributes
+                    ):
+                        return self.custom_attributes[name]
+                    raise
+
+            def forward(self, x):
+                return self.linear(x).relu()
+
+        mod = Mod()
+        x = torch.randn(2, 4)
+        compiled_mod = torch.compile(mod, backend="eager", fullgraph=True)
+        self.assertEqual(mod(x), compiled_mod(x))
+
+        class ModWithAttrs(Mod):
+            def __init__(self):
+                super().__init__()
+                self.custom_attributes = {"scale": 2.0}
+
+            def forward(self, x):
+                return self.linear(x) * self.scale
+
+        mod2 = ModWithAttrs()
+        compiled_mod2 = torch.compile(mod2, backend="eager", fullgraph=True)
+        self.assertEqual(mod2(x), compiled_mod2(x))
+
+    def test_lazy_module_custom_getattr_no_recursion(self):
+        class LazyMod(torch.nn.modules.lazy.LazyModuleMixin, torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.weight = torch.nn.UninitializedParameter()
+
+            def initialize_parameters(self, x):
+                with torch.no_grad():
+                    self.weight.materialize((x.shape[-1],))
+                    self.weight.fill_(2.0)
+
+            def forward(self, x):
+                return x * self.weight
+
+        class LazyModWithGetattr(LazyMod):
+            def __getattr__(self, name):
+                try:
+                    return super().__getattr__(name)
+                except AttributeError:
+                    if (
+                        hasattr(self, "custom_attributes")
+                        and name in self.custom_attributes
+                    ):
+                        return self.custom_attributes[name]
+                    raise
+
+        mod = LazyMod()
+        mod.__class__ = LazyModWithGetattr
+        x = torch.randn(2, 4)
+        compiled_mod = torch.compile(mod, backend="eager")
+        compiled_mod(x)
+        res = compiled_mod(x)
+        self.assertEqual(x * 2.0, res)
 
     def test_globals_change_in_other_file(self):
         global _variable, _variable1
@@ -3241,8 +3501,175 @@ class OptimizedModuleTest(torch._dynamo.test_case.TestCase):
             self.assertEqual(cnt.frame_count, 2)
 
         helper()
-        with torch._dynamo.config.patch(inline_inbuilt_nn_modules=True):
-            helper()
+
+    @parametrize("name", ["sub", "w", "b"])
+    @parametrize("nested", [False, True])
+    @parametrize("specialize", [False, True])
+    @parametrize("registry_type", [dict, collections.OrderedDict])
+    @parametrize("delegating_getattr", [False, True])
+    def test_instance_dict_shadows_registered_attr(
+        self, name, nested, specialize, registry_type, delegating_getattr
+    ):
+        class Wrapper(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.sub = torch.nn.Linear(4, 4, bias=False)
+                self.w = torch.nn.Parameter(torch.ones(4))
+                self.register_buffer("b", torch.zeros(4))
+                with torch.no_grad():
+                    self.sub.weight.copy_(torch.eye(4))
+                # Dict subclasses exercise the non-manual __getattr__ path.
+                self._modules = registry_type(self._modules)
+                self._parameters = registry_type(self._parameters)
+                self._buffers = registry_type(self._buffers)
+
+            def forward(self, x):
+                return self.sub(x) * self.w + self.b
+
+        class Outer(torch.nn.Module):
+            def __init__(self, block):
+                super().__init__()
+                self.block = block
+
+            def forward(self, x):
+                return self.block(x)
+
+        class DelegatingWrapper(Wrapper):
+            def __getattr__(self, name):
+                return super().__getattr__(name)
+
+        target = DelegatingWrapper() if delegating_getattr else Wrapper()
+        model = Outer(target) if nested else target
+        if specialize:
+            model.torchdynamo_force_dynamic = False
+            target.torchdynamo_force_dynamic = False
+        x = torch.arange(4.0)
+        cnt = torch._dynamo.testing.CompileCounter()
+        compiled = torch.compile(model, backend=cnt, fullgraph=True)
+        for _ in range(2):
+            self.assertEqual(compiled(x), model(x))
+            self.assertEqual(cnt.frame_count, 1)
+
+        if name == "sub":
+            replacement = torch.nn.Linear(4, 4, bias=False)
+            with torch.no_grad():
+                replacement.weight.fill_(5.0)
+        elif name == "w":
+            replacement = torch.nn.Parameter(torch.full((4,), 2.0))
+        else:
+            replacement = torch.full((4,), 7.0)
+
+        object.__setattr__(target, name, replacement)
+        for _ in range(2):
+            self.assertEqual(compiled(x), model(x))
+            self.assertEqual(cnt.frame_count, 2)
+
+        del target.__dict__[name]
+        for _ in range(2):
+            self.assertEqual(compiled(x), model(x))
+            self.assertEqual(cnt.frame_count, 2)
+
+        object.__setattr__(target, name, replacement)
+        self.assertEqual(compiled(x), model(x))
+        self.assertEqual(cnt.frame_count, 2)
+
+    @parametrize("replace_dict", [False, True])
+    @parametrize("delegating_getattr", [False, True])
+    def test_registered_attr_after_pending_instance_dict_mutation(
+        self, replace_dict, delegating_getattr
+    ):
+        class Mod(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.register_buffer("b", torch.zeros(4))
+
+        def fn(model, x):
+            if replace_dict:
+                model.__dict__ = {k: v for k, v in model.__dict__.items() if k != "b"}
+            else:
+                del model.__dict__["b"]
+            return x + model.b
+
+        class DelegatingMod(Mod):
+            def __getattr__(self, name):
+                return super().__getattr__(name)
+
+        model = DelegatingMod() if delegating_getattr else Mod()
+        x = torch.arange(4.0)
+        cnt = torch._dynamo.testing.CompileCounter()
+        compiled = torch.compile(fn, backend=cnt, fullgraph=True)
+        for _ in range(2):
+            object.__setattr__(model, "b", torch.ones(4))
+            self.assertEqual(compiled(model, x), x)
+            self.assertNotIn("b", model.__dict__)
+            self.assertEqual(model.b, torch.zeros(4))
+            self.assertEqual(cnt.frame_count, 1)
+
+    @parametrize("specialize", [False, True])
+    @parametrize("case", ["own_buffer", "forwarded_name", "wrapped_buffer"])
+    def test_forwarding_getattr_shadows_registered_attr(self, case, specialize):
+        class Inner(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.register_buffer("b", torch.zeros(4))
+
+        # Same __getattr__ as FSDP and ActivationWrapper: defer to nn.Module,
+        # then forward unknown names to the wrapped module.
+        class Wrapper(torch.nn.Module):
+            def __init__(self, inner):
+                super().__init__()
+                self._wrapped = inner
+                self.register_buffer("w", torch.zeros(4))
+
+            def __getattr__(self, name):
+                try:
+                    return super().__getattr__(name)
+                except AttributeError:
+                    return getattr(self._wrapped, name)
+
+            def forward(self, x):
+                return x + self.w + self.b
+
+        inner = Inner()
+        model = Wrapper(inner)
+        if specialize:
+            model.torchdynamo_force_dynamic = False
+            inner.torchdynamo_force_dynamic = False
+        x = torch.arange(4.0)
+        cnt = torch._dynamo.testing.CompileCounter()
+        compiled = torch.compile(model, backend=cnt, fullgraph=True)
+        self.assertEqual(compiled(x), model(x))
+        self.assertEqual(cnt.frame_count, 1)
+
+        target, name, value = {
+            "own_buffer": (model, "w", torch.ones(4)),
+            "forwarded_name": (model, "b", torch.full((4,), 5.0)),
+            "wrapped_buffer": (inner, "b", torch.full((4,), 7.0)),
+        }[case]
+        object.__setattr__(target, name, value)
+        for _ in range(2):
+            self.assertEqual(compiled(x), model(x))
+            self.assertEqual(cnt.frame_count, 2)
+
+    def test_monkeypatching_forward_inside_compiled_region(self):
+        class Mod(torch.nn.Module):
+            def forward(self, x):
+                return x - 1
+
+        @torch.compile(backend="eager", fullgraph=True)
+        def fn(mod, x, y):
+            def patch(x):
+                return x + y
+
+            mod.forward = patch
+            return mod(x)
+
+        inp0 = torch.ones(3)
+        inp1 = torch.ones(3)
+        mod = Mod()
+
+        self.assertEqual(fn(mod, inp0, inp1), inp0 + inp1)
+        self.assertEqual(mod(inp0), inp0 + inp1)
 
     def test_user_defined_nn_module_dynamic(self):
         class Conv2d(torch.nn.Conv2d):
@@ -3278,7 +3705,6 @@ class OptimizedModuleTest(torch._dynamo.test_case.TestCase):
         # Must be 3 compilations. If not marked static there would be 2, because strides would be converted to symints.
         self.assertEqual(cnts.frame_count, 3)
 
-    @patch.object(torch._dynamo.config, "inline_inbuilt_nn_modules", True)
     def test_overridden_call(self):
         class OverRiddenCallModule(torch.nn.Module):
             def __init__(self):
@@ -3303,8 +3729,6 @@ class OptimizedModuleTest(torch._dynamo.test_case.TestCase):
         res = opt_fn(x)
         self.assertEqual(ref, res)
 
-    @torch._dynamo.config.patch("skip_tensor_guards_with_matching_dict_tags", False)
-    @torch._dynamo.config.patch("inline_inbuilt_nn_modules", True)
     def test_param_requires_grad(self):
         def adjust_model(model):
             to_freeze = model.num_iter % 2 == 0
@@ -3349,6 +3773,94 @@ class OptimizedModuleTest(torch._dynamo.test_case.TestCase):
 
         # Check that we have recompiled twice, which leads to 3 frames
         self.assertEqual(cnt.frame_count, 3)
+
+    @torch._dynamo.config.patch("use_recursive_dict_tags_for_guards", False)
+    def test_param_requires_grad_no_recursive_dict_tags(self):
+        class MyModule(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.linear = torch.nn.Linear(4, 4)
+
+            def forward(self, x):
+                return self.linear(x)
+
+        model = MyModule()
+        model.linear.weight.requires_grad_(False)
+
+        cnt = torch._dynamo.testing.CompileCounter()
+        opt_model = torch.compile(model, backend=cnt, fullgraph=True)
+
+        x = torch.randn(4, 4)
+        opt_model(x).sum().backward()
+        self.assertEqual(cnt.frame_count, 1)
+        self.assertIsNone(model.linear.weight.grad)
+
+        model.linear.weight.requires_grad_(True)
+        opt_model(x).sum().backward()
+        self.assertEqual(cnt.frame_count, 2)
+        self.assertIsNotNone(model.linear.weight.grad)
+
+    @torch._dynamo.config.patch(skip_tensor_guards_with_matching_dict_tags=True)
+    @torch._dynamo.config.patch("use_recursive_dict_tags_for_guards", True)
+    def test_param_dtype_change_recompiles_with_recursive_dict_tags(self):
+        class MyModule(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.scale = torch.nn.Parameter(torch.randn(4))
+
+            def forward(self, x):
+                return x * self.scale
+
+        model = MyModule()
+        x = torch.randn(4)
+
+        cnt = torch._dynamo.testing.CompileCounter()
+        compiled = torch.compile(model, backend=cnt, fullgraph=True)
+
+        self.assertTrue(torch._dynamo.testing.same(model(x), compiled(x)))
+        self.assertEqual(cnt.frame_count, 1)
+
+        model.to(dtype=torch.float64)
+
+        recompiled = torch.compile(model, backend=cnt, fullgraph=True)
+        result = recompiled(x)
+
+        self.assertEqual(result.dtype, torch.float64)
+        self.assertTrue(torch._dynamo.testing.same(model(x), result))
+        self.assertEqual(cnt.frame_count, 2)
+
+    def test_param_requires_grad_submodule(self):
+        class Inner(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.conv = torch.nn.Conv2d(3, 16, 3, 1)
+
+            def forward(self, x):
+                return self.conv(x)
+
+        class Outer(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.inner = Inner()
+
+            def forward(self, x):
+                return self.inner(x)
+
+        model = Outer()
+        model.inner.conv.weight.requires_grad_(False)
+
+        cnt = torch._dynamo.testing.CompileCounter()
+        opt_model = torch.compile(model, backend=cnt, fullgraph=True)
+
+        x = torch.randn(1, 3, 10, 10)
+        opt_model(x).sum().backward()
+        self.assertEqual(cnt.frame_count, 1)
+        self.assertIsNone(model.inner.conv.weight.grad)
+
+        model.inner.conv.weight.requires_grad_(True)
+        opt_model(x).sum().backward()
+        self.assertEqual(cnt.frame_count, 2)
+        self.assertIsNotNone(model.inner.conv.weight.grad)
 
     def test_branch_on_nn_module_custom_len(self):
         class Cache(torch.nn.Module):
@@ -3398,6 +3910,24 @@ class OptimizedModuleTest(torch._dynamo.test_case.TestCase):
         self.assertEqual(res, x + 1)
         # Make sure Dynamo actually traced the method.
         self.assertEqual(cache.bool_invoked, 1)
+
+    def test_optimized_module_bool(self):
+        # Modules without __bool__/__len__ used to raise TypeError via __len__
+        opt_mod = torch.compile(torch.nn.Linear(2, 2), backend="eager")
+        self.assertTrue(bool(opt_mod))
+        with self.assertRaisesRegex(TypeError, "does not support len"):
+            len(opt_mod)
+
+        # Sized containers keep their len-based truthiness
+        for mod in [torch.nn.Sequential(), torch.nn.ModuleDict()]:
+            self.assertFalse(bool(torch.compile(mod, backend="eager")))
+
+        # A user-defined __bool__ on the original module is respected
+        class Falsy(torch.nn.Module):
+            def __bool__(self):
+                return False
+
+        self.assertFalse(bool(torch.compile(Falsy(), backend="eager")))
 
     def test_patch_module(self):
         def set_attrs_from_orig_model(cls_instance, mod, *func_names):
@@ -3495,18 +4025,26 @@ class OptimizedModuleTest(torch._dynamo.test_case.TestCase):
         input_tensor = torch.randn(4, 10)
 
         eager_output = model(input_tensor)
-        assert hasattr(model.linear, "weight")
-        assert not hasattr(model.linear, "_tmp_weight")
+        if not hasattr(model.linear, "weight"):
+            raise AssertionError("Expected model.linear to have weight")
+        if hasattr(model.linear, "_tmp_weight"):
+            raise AssertionError("Expected model.linear to not have _tmp_weight")
 
         torch.manual_seed(0)
         model_to_compile = SimpleModel()
         model_to_compile.linear.register_forward_pre_hook(pre_forward_rename_hook)
         model_to_compile.linear.register_forward_hook(post_forward_restore_hook)
 
-        compiled_model = torch.compile(model_to_compile, fullgraph=True)
+        compiled_model = torch.compile(
+            model_to_compile, fullgraph=True, backend="eager"
+        )
         compiled_output = compiled_model(input_tensor)
-        assert hasattr(model.linear, "weight")
-        assert not hasattr(compiled_model.linear, "_tmp_weight")
+        if not hasattr(model.linear, "weight"):
+            raise AssertionError("Expected model.linear to have weight")
+        if hasattr(compiled_model.linear, "_tmp_weight"):
+            raise AssertionError(
+                "Expected compiled_model.linear to not have _tmp_weight"
+            )
         torch.testing.assert_close(eager_output, compiled_output)
 
     def test_submodule_forward_hooks_with_kwargs(self):
@@ -3545,7 +4083,9 @@ class OptimizedModuleTest(torch._dynamo.test_case.TestCase):
             layer.linear.register_forward_hook(noop_hook, with_kwargs=True)
 
         for i, layer in model.layers.named_children():
-            model.layers.register_module(i, torch.compile(layer, fullgraph=True))
+            model.layers.register_module(
+                i, torch.compile(layer, fullgraph=True, backend="eager")
+            )
 
         output = model(inp)
         self.assertEqual(output_eager, output)
@@ -3600,7 +4140,9 @@ class OptimizedModuleTest(torch._dynamo.test_case.TestCase):
         self.assertEqual(eager_call_count, 7)
 
         for i, layer in model.layers.named_children():
-            model.layers.register_module(i, torch.compile(layer, fullgraph=True))
+            model.layers.register_module(
+                i, torch.compile(layer, fullgraph=True, backend="eager")
+            )
 
         call_count[0] = 0
         output = model(inp)
@@ -3609,10 +4151,110 @@ class OptimizedModuleTest(torch._dynamo.test_case.TestCase):
         self.assertEqual(compiled_call_count, eager_call_count)
         self.assertTrue(torch.allclose(output_eager, output))
 
+    @patch.object(torch._dynamo.config, "guard_nn_modules", True)
+    def test_dict_insertion_guard_method_func(self):
+        class SimpleModel(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.linear = torch.nn.Linear(10, 10)
 
-devices = ["cuda", "hpu", "xpu"]
+            def forward(self, x):
+                return self.linear(x)
+
+        def hook_function(module, args):
+            return (args[0] + 1.0,)
+
+        class HookHelper:
+            def hook_method(self, module, args):
+                return (args[0] + 2.0,)
+
+        model = SimpleModel()
+        helper = HookHelper()
+
+        model.register_forward_pre_hook(hook_function)
+        model.register_forward_pre_hook(helper.hook_method, prepend=True)
+
+        @torch.compile(fullgraph=True, backend="eager")
+        def runner_func(mod, x):
+            return mod(x)
+
+        input_tensor = torch.randn(1, 10)
+        # This would error before fixing guard orering on nn.Modules (https://github.com/pytorch/pytorch/issues/170429)
+        _ = runner_func(model, input_tensor)
+
+    @patch.object(torch._dynamo.config, "guard_nn_modules", True)
+    def test_prepend_forward_pre_hook_after_hook_with_closure(self):
+        class SimpleModel(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.linear = torch.nn.Linear(10, 10)
+
+            def forward(self, x):
+                return self.linear(x)
+
+        def make_hook(offset):
+            def hook(module, args):
+                return (args[0] + offset,)
+
+            return hook
+
+        def prepended_hook(module, args):
+            return args[0] + 2.0
+
+        model = SimpleModel()
+        existing_handle = model.linear.register_forward_pre_hook(make_hook(1.0))
+        prepended_handle = model.linear.register_forward_pre_hook(
+            prepended_hook, prepend=True
+        )
+
+        self.assertEqual(
+            list(model.linear._forward_pre_hooks.keys()),
+            [prepended_handle.id, existing_handle.id],
+        )
+        self.assertEqual(
+            list(dict.keys(model.linear._forward_pre_hooks)),
+            [existing_handle.id, prepended_handle.id],
+        )
+
+        compiled_model = torch.compile(model, fullgraph=True, backend="eager")
+        input_tensor = torch.randn(1, 10)
+        self.assertEqual(compiled_model(input_tensor), model(input_tensor))
+
+    def test_prepend_hook_ordering(self):
+        class HookedLinear(torch.nn.Linear):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                self.register_forward_pre_hook(self._hook_add)
+                self.register_forward_pre_hook(self._hook_mul, prepend=True)
+
+            @staticmethod
+            def _hook_add(module, args):
+                return (args[0] + 1,)
+
+            @staticmethod
+            def _hook_mul(module, args):
+                return (args[0] * 2,)
+
+        class Model(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.layer = HookedLinear(4, 4, bias=False)
+
+            def forward(self, x):
+                return self.layer(x)
+
+        model = Model()
+        x = torch.ones(1, 4)
+
+        eager = model(x)
+        compiled = torch.compile(model, backend="eager", fullgraph=True)(x)
+        self.assertEqual(eager, compiled)
+
+
+instantiate_parametrized_tests(OptimizedModuleTest)
+
 instantiate_device_type_tests(
-    NNModuleTestsDevice, globals(), only_for=devices, allow_xpu=True
+    NNModuleTestsDevice, globals(), except_for="cpu", allow_xpu=True
 )
 
 if __name__ == "__main__":

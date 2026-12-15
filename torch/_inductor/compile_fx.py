@@ -10,6 +10,7 @@ import json
 import logging
 import os
 import sys
+import threading
 import time
 import warnings
 from abc import ABC, abstractmethod
@@ -19,9 +20,8 @@ from dataclasses import dataclass
 from inspect import currentframe
 from itertools import count
 from operator import attrgetter
-from typing import Any, Optional, TYPE_CHECKING, TypeVar, Union
-from typing_extensions import Never, override, ParamSpec, Protocol, TypedDict, Unpack
-from unittest import mock
+from typing import Any, Generic, Never, TYPE_CHECKING, TypeVar
+from typing_extensions import override, ParamSpec, Protocol, TypedDict, Unpack
 
 import torch._inductor.async_compile
 import torch.fx
@@ -35,6 +35,7 @@ from torch._dynamo import (
     logging as dynamo_logging,
     utils as dynamo_utils,
 )
+from torch._dynamo.backends import common as dynamo_common
 from torch._dynamo.device_interface import get_interface_for_device
 from torch._dynamo.repro.after_aot import wrap_compiler_debug
 from torch._dynamo.utils import (
@@ -46,10 +47,12 @@ from torch._dynamo.utils import (
     flatten_graph_inputs,
     get_inputs_devices,
     get_metrics_context,
+    GmWrapper,
     lazy_format_graph_code,
     set_feature_use,
 )
-from torch._functorch import config as functorch_config
+from torch._functorch import aot_autograd, config as functorch_config
+from torch._functorch._aot_autograd.schemas import OutputType
 from torch._functorch._aot_autograd.subclass_parametrization import (
     unwrap_tensor_subclass_parameters,
 )
@@ -59,22 +62,31 @@ from torch._functorch.aot_autograd import (
     make_boxed_func,
     SerializableAOTDispatchCompiler,
 )
+from torch._higher_order_ops.user_kernel_hop import user_kernel_hop_infos
 from torch._inductor.codecache import code_hash, FxGraphCache, output_code_log
 from torch._inductor.cudagraph_utils import (
     BoxedDeviceIndex,
+    check_aot_cudagraphs,
+    cudagraph_trees_clone_live_user_visible_outputs,
+    cudagraphs_log,
     format_default_skip_message,
     log_cudagraph_skip_and_bump_counter,
     PlaceholderInfo,
 )
 from torch._inductor.custom_graph_pass import CustomPartitionerFn
 from torch._inductor.debug import (
+    create_kernel_information_json,
     create_mapping_pre_post_grad_nodes,
+    get_kernel_information_jsons,
     save_args_for_compile_fx_inner,
 )
 from torch._inductor.output_code import (
+    annotate_fx_graph_runnable,
     CompiledAOTI,
     CompiledFxGraph,
     CompiledFxGraphConstantsWithGm,
+    copy_strided_storage_,
+    fx_graph_runnable_metadata,
     get_expanded_dims,
     index_expanded_dims,
     OutputCode,
@@ -85,6 +97,7 @@ from torch._inductor.utils import (
     count_tangents,
     fresh_cache,
     get_all_devices,
+    get_static_bw_input_idxs,
     InputType,
     is_gpu,
     should_assume_input_aligned,
@@ -92,8 +105,13 @@ from torch._inductor.utils import (
     tensor_is_aligned,
 )
 from torch._library.fake_class_registry import FakeScriptObject
-from torch._library.opaque_object import is_opaque_type
+from torch._library.opaque_object import is_custom_class
 from torch._logging import trace_structured
+from torch._subclasses.fake_tensor import (
+    allow_non_fake_inputs_temporarily,
+    CppFakeTensorMode,
+    FakeTensorMode,
+)
 from torch._utils_internal import compile_time_strobelight_meta
 from torch.fx import GraphModule
 from torch.fx.experimental.symbolic_shapes import free_unbacked_symbols, SymExprPrinter
@@ -101,29 +119,39 @@ from torch.fx.passes.fake_tensor_prop import FakeTensorProp
 from torch.monitor import _WaitCounter
 from torch.utils._ordered_set import OrderedSet
 
-from .._dynamo.backends.common import aot_autograd
 from .._dynamo.exc import ShortenTraceback, SkipFrame
 from ..fx._lazy_graph_module import _use_lazy_graph_module
 from ..fx.graph import _PyTreeCodeGen
 from ..utils._triton import has_triton
 from . import config, distributed_autotune, metrics
-from .codegen.common import get_wrapper_codegen_for_device, init_backend_registration
+from .codegen.common import (
+    get_compile_option_owner,
+    get_wrapper_codegen_for_device,
+    init_backend_registration,
+    patch_compile_options,
+)
 from .debug import DebugContext
 from .decomposition import select_decomp_table
 from .exc import InductorError
 from .fx_passes.joint_graph import joint_graph_passes
-from .fx_passes.post_grad import post_grad_passes, view_to_reshape
+from .fx_passes.post_grad import (
+    decompose_user_kernel_wrapper_functional,
+    post_grad_passes,
+    view_to_reshape,
+)
 from .fx_passes.pre_grad import pre_grad_passes
 from .graph import GraphLowering
-from .ir import get_device_type, IRNode
-from .output_code import complex_memory_overlap  # noqa: F401
+from .ir import get_device_type, IRNode, is_triton
 from .triton_bundler import TritonBundler
 from .utils import (
+    _unstable_customized_partition_wrapper,
     align_inputs_from_check_idxs,
     clone_preserve_strides,
     copy_misaligned_inputs,
     get_cloned_parameter_buffer_name,
     get_first_incompatible_cudagraph_node,
+    GraphPartitionMode,
+    GraphPartitionPlan,
     maybe_get_suppress_shape_guards_ctx,
     output_node,
     remove_unaligned_input_idxs,
@@ -135,10 +163,11 @@ from .virtualized import V
 if TYPE_CHECKING:
     from collections.abc import Callable, Generator, Sequence
 
-    from torch._inductor.output_code import _StrideExprStr
+    from torch._inductor.output_code import _StrideExprStr, CompiledFnRunner
     from torch._ops import OpOverload
     from torch.export.pt2_archive._package_weights import Weights
 
+    from .codecache import CacheInfo
     from .ir import ExternKernelNode
 
 
@@ -157,26 +186,21 @@ else:
     from torch._inductor.fb.utils import log_optimus_to_scuba, time_and_log
 
 if TYPE_CHECKING:
-    import types
-
     from torch._functorch._aot_autograd.schemas import (
         FQN,
         GraphInputName,
         GraphSignature,
     )
 
-    CompileFxOutput = Union[
-        Callable[[list[object]], Sequence[torch.Tensor]],
-        str,
-        list[str],
-        Weights,
-    ]
+    CompileFxOutput = (
+        Callable[[list[object]], Sequence[torch.Tensor]] | str | list[str] | Weights
+    )
 
 
 class FxCompileMode(enum.Enum):
     NORMAL = 0
     # For testing - use the serde FxCompile scheme to debug serialization and
-    # deserialization of GraphMoule and CompiledFxGraph.
+    # deserialization of GraphModule and CompiledFxGraph.
     SERIALIZE = 1
     # Compile using a subprocess instead of in-process.
     SUBPROCESS = 2
@@ -245,6 +269,142 @@ static_inputs_log = torch._logging.getArtifactLogger(
 inductor_metrics_log = torch._logging.getArtifactLogger(__name__, "inductor_metrics")
 
 
+# Note: [static_input_idxs semantics]
+#
+# static_input_idxs, confusingly, describes the compiler's expectations about
+# inputs sent to the compiled function in two ways:
+#
+# - ADDRESS-stable: we expect the same data_ptr every call. cudagraphs cares
+#   about this, since stable inputs can be burned into the recorded cudagraph
+#   instead of being copied into graph-owned buffers.
+#
+# - ALIGNMENT-stable: we expect data_ptr % 16 is the same every call. Most Triton
+#   kernels are more efficient if they can assume alignment, and if we chose to
+#   compile kernels for aligned inputs (because the input to be compiled
+#   happened to be aligned), if we run into an unaligned input we will
+#   copy_if_misaligned at runtime (nonstatic inputs only -- see the tables).
+#
+# Note that an ADDRESS-stable input doesn't have to be aligned, but it will
+# be ALIGNMENT-stable (since the alignment will always be the same each
+# time around.)
+#
+# Both of these properties are tracked together via `static_input_idxs`.
+# However, this is mostly for the benefit of the wrapper code (in this file);
+# when we do triton codegen, whether or not it gets to do aligned or unaligned
+# code simply depends on the precise real tensors it happens to get
+# JIT-compiled with (see Note: [Input Alignment handling in Inductor]).
+# Although traditional triton launcher would check (and recompile) a kernel if
+# alignment on inputs changed, for performance reasons Inductor bypasses this:
+# the wrapper code here is responsible for safety checks / recompiling if
+# necessary.
+#
+# Another confusing thing about these properties is that in some cases, a user
+# can SAFELY violate the compiler expectation.  If you obey the expectation you
+# get good performance, but the runtime wrapper can (inefficiently) fix things
+# up if you had got it wrong.  For example, if a param's address changes
+# (because you used one torch.compile for multiple instances, e.g.,
+# inline_inbuilt_nn_modules, #126822).  But there's quite a lot of variation
+# of WHO notices and WHAT repairs the problem, and it has also been a bit
+# of a bug farm (thus this comment!)
+#
+# Every input is classified into one of three classes:
+#
+#   STATIC-G  static, guarded:
+#       Only explicitly via mark_static_address(guard=True).
+#   STATIC-U  static, unguarded:
+#       Inferred from nn.Module params/buffers (#130391),
+#       some saved-for-backward tensors (see the backward table) and
+#       explicitly via mark_static_address(guard=False).
+#   NONSTATIC everything else:
+#       plain user inputs, tangents.
+#
+# We now enumerate the detector/repair apparatus for each property under
+# certain situations:
+#
+# ADDRESS changes. Addresses are only baked in where a CUDA graph records
+# the input (no cudagraphs => addresses are passed fresh to every kernel
+# launch and nothing needs detecting). Under cudagraphs:
+#
+#   class     | detector on address change               | repair
+#   ----------+------------------------------------------+-----------
+#   STATIC-U  | data_ptr comparison at replay            | re-record
+#             | (check_invariants /                      |
+#             | cudagraphify_impl assert)                |
+#             |                                          |
+#   STATIC-G  | dynamo data_ptr guard                    | recompile
+#             |                                          |
+#   NONSTATIC | no detector needed: copied into graph-owned buffer
+#             | every replay
+#
+# Without cudagraphs, we do nothing (but the alignment checks, see below.)
+#
+# ALIGNMENT changes. Alignment is only baked in if the example input was
+# statically known 16-byte aligned (tensor_is_aligned; a symbolic
+# storage_offset that cannot be proven aligned counts as misaligned even
+# if the example happens to be). A misaligned example produces
+# no-assumption codegen: correct for any alignment, nothing to detect.
+# (config.assume_aligned_inputs, non-default, disables that escape:
+# everything is assumed aligned.) For an aligned example:
+#
+#   class     | detector on align change                 | repair
+#   ----------+------------------------------------------+-----------
+#   STATIC-U  | NOBODY: misaligned-address crash.        | (TODO: needs
+#             | A misaligned static at cudagraph record  | a dynamo
+#             | time is demoted to NONSTATIC             | alignment
+#             | (remove_unaligned_input_idxs), but that  | guard ->
+#             | only helps if the flip happens to        | recompile)
+#             | coincide with a record                   |
+#             |                                          |
+#   STATIC-G  | dynamo data_ptr guard                    | recompile
+#             | (same ptr => same alignment)             |
+#             |                                          |
+#   NONSTATIC | per-call check emitted before first use  | clone
+#             | (copy_if_misaligned)                     |
+#
+# BACKWARD inputs are tangents plus saved tensors.  We infer a class
+# for these as follows:
+#
+#   backward input                    | class
+#   ----------------------------------+------------------------------------
+#   saved fw input                    | same class as that input in the
+#                                     | forward (requires the
+#                                     | is_static_input stamp; see below)
+#                                     |
+#   saved inductor intermediate       | STATIC-U; sound with NO detector [1]
+#                                     |
+#   saved fallback (custom) op output | STATIC-U, but alignment can
+#                                     | genuinely vary: detector is NOBODY.
+#                                     | KNOWN HOLE [2]
+#                                     |
+#   tangent                           | NONSTATIC
+#
+# [1] Alignment cannot change: allocator-aligned base + deterministic
+#     codegen offsets (a saved odd-offset view is *stably* misaligned and
+#     gets no-assumption codegen). Address is baked in only where a CUDA
+#     graph records the backward, and then the same pool serves the
+#     forward, so replay keeps pool offsets stable. Piecewise caveat:
+#     "cudagraphs is on" does not imply pool-owned. Tensors allocated by
+#     eager code BETWEEN graph partitions (graph_partition mode) or
+#     between dynamo graphs move per call; partitioned forwards therefore
+#     demote ALL saved activations, conservatively including pool-owned
+#     ones (forward_is_cudagraph_partitioned -> get_static_bw_input_idxs, see
+#     compile_fx_backward), and across dynamo graph breaks staticness only
+#     transfers within a pool lineage (cudagraph_managed_idxs, cudagraph
+#     trees).
+# [2] Allocated by arbitrary user code, so alignment may differ call to
+#     call with no address-stability contract to lean on; but it is
+#     classified static (unstamped, non-primal) and gets no runtime check,
+#     so an alignment flip IMAs in the backward. Inductor judges fallback
+#     output alignment from the fake tensor (ir.py,
+#     V.graph.unaligned_buffers), which cannot express "sometimes
+#     misaligned". TORCHINDUCTOR_ALIGNMENT_ASSERTS (default on in OSS)
+#     catches the fake-vs-real mismatch in the forward;
+#     TORCHINDUCTOR_ASSUME_UNALIGNED_FALLBACK_OUTPUT=1 is the workaround.
+#
+# A part of the bug farm is that static_input_idxs covers both address changes
+# and alignment changes.  In particular, it's easy to elide a test for
+# alignment which is OK assuming the address checks are on (cudagraphs), but
+# then forget to restore this test when cudagraphs are off.
 def get_static_input_idxs(num_fixed: int) -> list[int]:
     # If we are inlining NNModules, we treat all torch.nn.Parameters as static for the purposes
     # of cudagraphs. Rather than copying these into cudagraph-owned memory
@@ -260,6 +420,12 @@ def get_static_input_idxs(num_fixed: int) -> list[int]:
 
 def record_original_output_strides(gm: GraphModule) -> None:
     output_node = gm.graph.find_nodes(op="output")[0]
+
+    # Don't overwrite strides that were already recorded (e.g., before
+    # joint_graph_passes which can introduce padded strides via pad_mm).
+    if "original_output_strides" in output_node.meta:
+        return
+
     output_strides = []
 
     if not isinstance(output_node.args[0], torch.fx.Node):
@@ -307,6 +473,10 @@ def _recursive_record_user_visible_output_idxs(gm: GraphModule) -> None:
         _recursive_record_user_visible_output_idxs(subgraph)
 
 
+def _cudagraph_trees_clone_live_user_outputs() -> bool:
+    return cudagraph_trees_clone_live_user_visible_outputs()
+
+
 @functools.lru_cache(None)
 def _step_logger() -> Callable[..., None]:
     return dynamo_logging.get_step_logger(log)
@@ -314,12 +484,8 @@ def _step_logger() -> Callable[..., None]:
 
 @functools.cache
 def _warn_tf32_disabled() -> None:
-    if (
-        torch.cuda.is_available()
-        and torch.backends.cuda.matmul.fp32_precision != "tf32"
-        and torch.cuda.get_device_capability() >= (8, 0)
-    ):
-        warnings.warn(
+    if torch.cuda.is_available() and torch.cuda.is_tf32_supported():
+        perf_hint_log.info(
             "TensorFloat32 tensor cores for float32 matrix multiplication available but not enabled. "
             "Consider setting `torch.set_float32_matmul_precision('high')` for better performance."
         )
@@ -407,7 +573,7 @@ def _unlift_graph(
 
     _resolve_name_collision(mod, gm)
 
-    state_dict: dict[str, Union[torch.nn.parameter.Parameter, torch.Tensor]] = {}
+    state_dict: dict[str, torch.nn.parameter.Parameter | torch.Tensor] = {}
     for name, param in mod.named_parameters(remove_duplicate=False):
         state_dict[name] = param
         _assign_attr(
@@ -426,7 +592,7 @@ def _unlift_graph(
         )
 
     placeholder_nodes = gm.graph.find_nodes(op="placeholder")
-    lifted_inputs: list[Optional[FQN]] = []
+    lifted_inputs: list[FQN | None] = []
 
     # In AOTI, module parameters and buffers are not lifted as graph inputs.
     # As a result, mutation to buffers has side effect which makes their initial
@@ -445,7 +611,10 @@ def _unlift_graph(
                 clone_preserve_strides(state_dict[buffer_name])
             )
         else:
-            assert node_name in graph_signature.user_inputs
+            if node_name not in graph_signature.user_inputs:
+                raise AssertionError(
+                    f"Expected {node_name} to be in graph_signature.user_inputs"
+                )
             lifted_inputs.append(None)
 
     from torch.export._unlift import _unlift
@@ -456,7 +625,7 @@ def _unlift_graph(
     user_input_mutations = graph_signature.user_inputs_to_mutate
     output_tokens = graph_signature.output_tokens
     for idx, out in enumerate(outputs):
-        value: Optional[Union[FQN, GraphInputName]] = None
+        value: FQN | GraphInputName | None = None
 
         if idx < len(buffer_mutations) + len(user_input_mutations) + len(output_tokens):
             name = GraphOutputName(out.name)
@@ -504,6 +673,47 @@ def _get_subgraph_names(
     yield from fx_subgraph_names
 
 
+def _get_nested_region_inductor_config_patches(
+    gm: GraphModule,
+) -> dict[str, Any] | None:
+    nested_config = getattr(gm, "meta", {}).get("nested_region_config")
+    patches = getattr(nested_config, "inductor_config_patches", None)
+    return patches or None
+
+
+def _patch_nested_region_inductor_config(
+    gm: GraphModule,
+) -> AbstractContextManager[None]:
+    patches = _get_nested_region_inductor_config_patches(gm)
+    if patches is None:
+        return contextlib.nullcontext()
+    return config.patch(patches)
+
+
+def _propagate_invoke_subgraph_nested_region_config(gm: GraphModule) -> None:
+    # Seed each invoke_subgraph subgraph module's meta from the node meta, which
+    # (unlike a GraphModule's meta) survives FX transforms. Re-run at the start of
+    # every pass phase because each is an independent entry point that may see a
+    # freshly-created module (e.g. the partitioned backward graph); setdefault
+    # makes re-entry on an already-seeded module a no-op.
+    for node in gm.graph.find_nodes(
+        op="call_function", target=torch.ops.higher_order.invoke_subgraph
+    ):
+        nested_config = node.meta.get("custom", {}).get("nested_region_config")
+        if nested_config is None:
+            continue
+        subgraph_node = node.args[0]
+        if (
+            not isinstance(subgraph_node, torch.fx.Node)
+            or subgraph_node.op != "get_attr"
+            or not isinstance(subgraph_node.target, str)
+        ):
+            continue
+        subgraph = getattr(gm, subgraph_node.target, None)
+        if isinstance(subgraph, GraphModule):
+            subgraph.meta.setdefault("nested_region_config", nested_config)
+
+
 def _recursive_pre_grad_passes(
     gm: GraphModule,
     example_inputs: Sequence[InputType],
@@ -513,23 +723,25 @@ def _recursive_pre_grad_passes(
         log_pt2_compile_event=True,
         dynamo_compile_column_us="pre_grad_pass_time_us",
     ):
-        if not config.use_pre_grad_passes:
-            return gm
+        _propagate_invoke_subgraph_nested_region_config(gm)
+        with _patch_nested_region_inductor_config(gm):
+            if not config.use_pre_grad_passes:
+                return gm
 
-        add_passes = config.add_pre_grad_passes
-        remove_passes = config.remove_pre_grad_passes
-        for subgraph_name in _get_subgraph_names(gm):
-            subgraph = getattr(gm, subgraph_name)
-            # as we don't have recursive example inputs, passing empty set here
-            new_subgraph = _recursive_pre_grad_passes(subgraph, ())
-            setattr(gm, subgraph_name, new_subgraph)
-        return pre_grad_passes(gm, example_inputs, add_passes, remove_passes)
+            add_passes = config.add_pre_grad_passes
+            remove_passes = config.remove_pre_grad_passes
+            for subgraph_name in _get_subgraph_names(gm):
+                subgraph = getattr(gm, subgraph_name)
+                # as we don't have recursive example inputs, passing empty set here
+                new_subgraph = _recursive_pre_grad_passes(subgraph, ())
+                setattr(gm, subgraph_name, new_subgraph)
+            return pre_grad_passes(gm, example_inputs, add_passes, remove_passes)
 
 
 def _recursive_joint_graph_passes(
     gm: GraphModule,
     skip_invoke_subgraph: bool = False,
-    input_device: Optional[torch.device] = None,
+    input_device: torch.device | None = None,
 ) -> GraphModule:
     def _run_on_sub_graph_module(subgraph_name: str) -> None:
         subgraph = getattr(gm, subgraph_name)
@@ -543,29 +755,35 @@ def _recursive_joint_graph_passes(
         log_pt2_compile_event=True,
         dynamo_compile_column_us="joint_graph_pass_time_us",
     ):
-        if not config.use_joint_graph_passes:
-            return gm
+        _propagate_invoke_subgraph_nested_region_config(gm)
+        with _patch_nested_region_inductor_config(gm):
+            if not config.use_joint_graph_passes:
+                return gm
 
-        # invoke_subgraph already runs the _recursive_joint_graph_passes.  In
-        # AOTAutograd, `run_joint_graph_passes_on_hops` partitions the
-        # invoke_subgraph HOP before calling the partitioner on the outer graph.
-        # AOTAutograd has access to partition_fn, which internally calls the
-        # `_recursive_joint_graph_passes` for the subgraph. So, skip recursing
-        # skip_invoke_subgraph.
-        old_subgraph_names = OrderedSet(_get_subgraph_names(gm, skip_invoke_subgraph))
-        for subgraph_name in old_subgraph_names:
-            _run_on_sub_graph_module(subgraph_name)
-
-        out_gm = joint_graph_passes(gm, input_device)
-
-        # Some joint graph passes may create new sub graph module. Run one round
-        # for the newly created graph modules.
-        # We should not skip graphs for invoke_subgraph HOPs for newly
-        # generated subgraphs.
-        for subgraph_name in _get_subgraph_names(out_gm, skip_invoke_subgraph=False):
-            if subgraph_name not in old_subgraph_names:
+            # invoke_subgraph already runs the _recursive_joint_graph_passes.  In
+            # AOTAutograd, `run_joint_graph_passes_on_hops` partitions the
+            # invoke_subgraph HOP before calling the partitioner on the outer graph.
+            # AOTAutograd has access to partition_fn, which internally calls the
+            # `_recursive_joint_graph_passes` for the subgraph. So, skip recursing
+            # skip_invoke_subgraph.
+            old_subgraph_names = OrderedSet(
+                _get_subgraph_names(gm, skip_invoke_subgraph)
+            )
+            for subgraph_name in old_subgraph_names:
                 _run_on_sub_graph_module(subgraph_name)
-        return out_gm
+
+            out_gm = joint_graph_passes(gm, input_device)
+
+            # Some joint graph passes may create new sub graph module. Run one round
+            # for the newly created graph modules.
+            # We should not skip graphs for invoke_subgraph HOPs for newly
+            # generated subgraphs.
+            for subgraph_name in _get_subgraph_names(
+                out_gm, skip_invoke_subgraph=False
+            ):
+                if subgraph_name not in old_subgraph_names:
+                    _run_on_sub_graph_module(subgraph_name)
+            return out_gm
 
 
 def _recursive_post_grad_passes(gm: GraphModule, is_inference: bool = False) -> None:
@@ -574,20 +792,48 @@ def _recursive_post_grad_passes(gm: GraphModule, is_inference: bool = False) -> 
         log_pt2_compile_event=True,
         dynamo_compile_column_us="post_grad_pass_time_us",
     ):
-        if not config.use_post_grad_passes:
-            return
+        _propagate_invoke_subgraph_nested_region_config(gm)
+        with _patch_nested_region_inductor_config(gm):
+            if not config.use_post_grad_passes:
+                # A user-kernel functional HOP (e.g. triton_kernel_wrapper_functional,
+                # a user-defined Triton kernel already in the model) has no inductor
+                # lowering; post_grad_passes normally decomposes it into its mutation
+                # form, which lowers to a UserDefined*Kernel and compiles into the AOT
+                # artifact. With post-grad passes disabled (e.g. lite mode /
+                # fallback_by_default), still run just that decomposition -- it is a
+                # correctness pass, not an optimization -- so such kernels keep
+                # compiling instead of hard-erroring at lowering (the functional HOP is
+                # neither an OpOverload with a lowering nor serializable by the proxy
+                # executor). Gated on the graph actually containing one so a lite-mode
+                # graph without user kernels -- the common case -- pays neither the
+                # pattern match nor the recompile.
+                #
+                # Reinplacing must run FIRST: the decomposition emits "clone(s) + the
+                # mutation node" and relies on it to mark which clones are unnecessary,
+                # so without it every user kernel pays a device-to-device copy.
+                if any(
+                    gm.graph.find_nodes(op="call_function", target=info.functional)
+                    for info in user_kernel_hop_infos()
+                ):
+                    from .fx_passes.reinplace import reinplace_inplaceable_ops
+                    from .fx_utils import FakeTensorUpdater
 
-        for subgraph_name in _get_subgraph_names(gm):
-            subgraph = getattr(gm, subgraph_name)
-            _recursive_post_grad_passes(subgraph, is_inference)
-        post_grad_passes(gm, is_inference)
+                    reinplace_inplaceable_ops(FakeTensorUpdater(gm), gm.graph)
+                    decompose_user_kernel_wrapper_functional(gm.graph)
+                    gm.recompile()
+                return
+
+            for subgraph_name in _get_subgraph_names(gm):
+                subgraph = getattr(gm, subgraph_name)
+                _recursive_post_grad_passes(subgraph, is_inference)
+            post_grad_passes(gm, is_inference)
 
 
 def split_const_gm(
     gm: GraphModule,
     skip_constructor: bool = True,
-    lifted_constant_names: Optional[list[str]] = None,
-    skip_folding_node_fn: Optional[Callable[[torch.fx.Node], bool]] = None,
+    lifted_constant_names: list[str] | None = None,
+    skip_folding_node_fn: Callable[[torch.fx.Node], bool] | None = None,
 ) -> tuple[GraphModule, dict[str, int]]:
     """
     This function takes an GraphModule input "gm".
@@ -647,7 +893,8 @@ def split_const_gm(
     for node in to_erase_node[::-1]:
         if node.users:
             for n in node.users:
-                assert n.meta[META_TAG] == MODULE_TAG, f"node: {node} user not empty."
+                if n.meta[META_TAG] != MODULE_TAG:
+                    raise AssertionError(f"node: {node} user not empty.")
         else:
             gm.graph.erase_node(node)
     gm.recompile()
@@ -700,22 +947,42 @@ def maybe_disable_comprehensive_padding(
 
 
 def maybe_disable_graph_partition(
-    cpp_wrapper: bool, aot_mode: bool
+    cpp_wrapper: bool, aot_mode: bool, fx_wrapper: bool
 ) -> AbstractContextManager[None, None]:
-    """
-    graph partition does not support cpp_wrapper and aot_mode yet.
-    """
-    if cpp_wrapper or aot_mode:
+    """Graph partitioning is only supported by the non-AOT Python wrapper."""
+    if cpp_wrapper or fx_wrapper or aot_mode:
         return config.patch(graph_partition=False)
     else:
         return contextlib.nullcontext()
+
+
+def maybe_disable_const_graph_autotune() -> AbstractContextManager[None, None]:
+    """
+    The constant-folding graph runs once at model load to pre-transform
+    weights, so running the slow max-autotune passes and combo-kernel
+    benchmarking for it spends compile time on kernels whose runtime does
+    not recur. Unless `aot_inductor.autotune_const_graph` opts in, compile
+    the constant graph with only default autotuning.
+    """
+    if config.aot_inductor.autotune_const_graph:
+        return contextlib.nullcontext()
+    return config.patch(
+        {
+            "max_autotune": False,
+            "max_autotune_pointwise": False,
+            "max_autotune_reduction": False,
+            "max_autotune_gemm": False,
+            "benchmark_combo_kernel": False,
+            "combo_kernels_autotune": 0,
+        }
+    )
 
 
 def fake_tensor_prop(
     gm: GraphModule,
     example_inputs: Sequence[InputType],
     force_allow_non_fake_inputs: bool = False,
-) -> torch._subclasses.FakeTensorMode:
+) -> FakeTensorMode | CppFakeTensorMode:
     """
     If we can not detect fake mode from the context of inputs, create one.
 
@@ -731,7 +998,7 @@ def fake_tensor_prop(
             ctx = (
                 contextlib.nullcontext()
                 if not force_allow_non_fake_inputs
-                else mock.patch.object(fake_mode, "allow_non_fake_inputs", True)
+                else allow_non_fake_inputs_temporarily(fake_mode)
             )
             with ctx:  # type: ignore[attr-defined]
                 FakeTensorProp(gm, mode=fake_mode).propagate_dont_convert_inputs(
@@ -743,10 +1010,23 @@ def fake_tensor_prop(
 
 # pass config dict back to user
 def get_patched_config_dict(
-    config_patches: Optional[Union[str, dict[str, Any]]] = None,
+    config_patches: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    with config.patch(config_patches):
-        return config.get_config_copy()
+    with patch_compile_options(config_patches):
+        # Entries excluded from saved configs, such as custom passes, can hold
+        # arbitrary state, so they are not deep-copied.
+        config_copy = config.get_serializable_config_copy()
+        for name in config._save_config_ignore:
+            config_copy[name] = getattr(config, name)
+        for name in config_patches or {}:
+            # core inductor keys take precedence over device namespaces
+            if name.replace("-", "_") in config._config:  # type: ignore[attr-defined]
+                continue
+            route = get_compile_option_owner(name)
+            if route is not None:
+                owner_config, key = route
+                config_copy[name] = getattr(owner_config, key)
+        return config_copy
 
 
 @contextlib.contextmanager
@@ -762,17 +1042,21 @@ def with_fresh_cache_if_config() -> Generator[None, None, None]:
 
 
 class _CompileFxKwargs(TypedDict, total=False):
-    cudagraphs: Optional[BoxedBool]
+    cudagraphs: BoxedBool | None
+    # CompilerConfigExtra.cudagraphs_bwd_override, in AOTAutograd's fx config
+    # (create_fx_config) only; compile_fx_inner ignores it.
+    cudagraphs_bwd_override: bool | None
     static_input_idxs: Sequence[int]
     is_backward: bool
-    graph_id: Optional[int]
+    graph_id: int | None
     cpp_wrapper: bool
     aot_mode: bool
     is_inference: bool
-    layout_opt: Optional[bool]
-    extern_node_serializer: Optional[Callable[[list[ExternKernelNode]], Any]]
-    boxed_forward_device_index: Optional[BoxedDeviceIndex]
+    layout_opt: bool | None
+    extern_node_serializer: Callable[[list[ExternKernelNode]], Any] | None
+    boxed_forward_device_index: BoxedDeviceIndex | None
     fx_wrapper: bool
+    get_decomp_fn: Callable[..., dict[Any, Callable[..., Any]]]
 
 
 class _CompileFxCallable(Protocol):
@@ -780,6 +1064,7 @@ class _CompileFxCallable(Protocol):
         self,
         gm: GraphModule,
         example_inputs: Sequence[InputType],
+        compile_region_name: str | None = None,
         **kwargs: Unpack[_CompileFxKwargs],
     ) -> OutputCode: ...
 
@@ -787,8 +1072,10 @@ class _CompileFxCallable(Protocol):
 def compile_fx_inner(
     gm: GraphModule,
     example_inputs: Sequence[InputType],
+    compile_region_name: str | None = None,
     **kwargs: Unpack[_CompileFxKwargs],
 ) -> OutputCode:
+    """Compile an AOT-produced FX graph into an OutputCode with Inductor."""
     kwargs.setdefault("cudagraphs", None)
     kwargs.setdefault("static_input_idxs", ())
     kwargs.setdefault("is_backward", False)
@@ -805,6 +1092,34 @@ def compile_fx_inner(
     # compile_fx return and we may want to use the _LazyGraphModule for compiling
     # the backward graph as well.
     with contextlib.ExitStack() as stack:
+        # The only place override_cudagraphs is applied: after torch.compile options,
+        # which may reset it, and before the cpp_wrapper patch, which may turn it off.
+        if isinstance(kwargs["cudagraphs"], BoxedBool):
+            stack.enter_context(cudagraph_annotation_context(kwargs["cudagraphs"]))
+        # When cpp_wrapper is enabled, ensure the required triton config
+        # (store_cubin, autotune_at_compile_time, etc.) is applied. This is
+        # needed because lazy backward compilation may run after the
+        # config.patch context from compile_fx has already exited.
+        # Suppress cudagraph skip logging here; compile_fx already logged it.
+        if kwargs["cpp_wrapper"]:
+            stack.enter_context(
+                config.patch(get_cpp_wrapper_config(log_cudagraph_skip=False))
+            )
+        # Host-side TMA only selects the descriptor flavor; it needs the TMA path
+        # itself enabled. Warn (don't silently no-op) if it's set without its
+        # prerequisites.
+        if config.triton.enable_host_side_tma and not (
+            config.triton.use_tensor_descriptor and config.assume_aligned_inputs
+        ):
+            warnings.warn(
+                "config.triton.enable_host_side_tma requires both "
+                "config.triton.use_tensor_descriptor and "
+                "config.assume_aligned_inputs for pointwise/reduction kernels; "
+                "host-side TMA will be skipped for those. GEMM templates are "
+                "unaffected: their operands are validated by can_use_tma() "
+                "before the template is offered as a choice.",
+                stacklevel=2,
+            )
         stack.enter_context(torch.utils._python_dispatch._disable_current_modes())
         stack.enter_context(_use_lazy_graph_module(dynamo_config.use_lazy_graph_module))
         stack.enter_context(
@@ -823,17 +1138,28 @@ def compile_fx_inner(
             "inductor_compile",
             is_backward=kwargs["is_backward"],
         )
-        return wrap_compiler_debug(_compile_fx_inner, compiler_name="inductor")(
+        compiled_graph = wrap_compiler_debug(
+            _compile_fx_inner, compiler_name="inductor"
+        )(
             gm,
             example_inputs,
+            compile_region_name=compile_region_name,
             **kwargs,
         )
+        if config.trace.provenance_tracking_to_timeline:
+            compile_id = torch._guards.CompileContext.current_compile_id()
+            kernel_information_jsons = get_kernel_information_jsons()
+            key = str((f"Torch-Compiled Region: {compile_id}", kwargs["is_backward"]))
+            if key not in kernel_information_jsons:
+                kernel_information_jsons[key] = create_kernel_information_json()
+        return compiled_graph
 
 
 @time_and_log(attr="compilation time (in seconds)")
 def _compile_fx_inner(
     gm: GraphModule,
     example_inputs: Sequence[InputType],
+    compile_region_name: str | None = None,
     **graph_kwargs: Unpack[_CompileFxKwargs],
 ) -> OutputCode:
     """
@@ -882,9 +1208,12 @@ def _compile_fx_inner(
     static_inputs_log.debug("static input idxs compile_fx_inner: %s", static_input_idxs)
     inputs_to_check = get_input_idxs_to_check(example_inputs, static_input_idxs)
 
-    assert isinstance(next(iter(reversed(gm.graph.nodes))).args[0], (tuple, list)), (
-        f"inductor can only compile FX graphs which return a tuple/list, but got {gm.graph}"
-    )
+    if not isinstance(next(iter(reversed(gm.graph.nodes))).args[0], (tuple, list)):
+        raise AssertionError(
+            f"inductor can only compile FX graphs which return a tuple/list, but got {gm.graph}"
+        )
+
+    _propagate_invoke_subgraph_nested_region_config(gm)
 
     if graph_kwargs.get("cudagraphs") is None:
         graph_kwargs["cudagraphs"] = BoxedBool(config.triton.cudagraphs)
@@ -892,6 +1221,7 @@ def _compile_fx_inner(
         save_args_for_compile_fx_inner(
             gm,
             example_inputs,
+            compile_region_name=compile_region_name,
             **graph_kwargs,
         )
 
@@ -945,9 +1275,9 @@ def _compile_fx_inner(
             ):
                 input._is_inductor_static = True  # type: ignore[attr-defined]
 
-        mb_compiled_graph: Optional[OutputCode] = None
+        mb_compiled_graph: OutputCode | None = None
         key_info = None
-        cache_info = None
+        cache_info: CacheInfo | None = None
         remote_cache = None
         constants = CompiledFxGraphConstantsWithGm(gm)
         # TODO: this time will be slightly inconsistent with the one computed
@@ -974,13 +1304,20 @@ def _compile_fx_inner(
                     remote_cache,
                     is_backward=graph_kwargs.get("is_backward", False),
                     constants=constants,
+                    fx_kwargs=graph_kwargs,
                 )
             else:
                 log.debug("Failed to generate FX cache key")
 
         if torch._functorch.config.bundled_autograd_cache:
-            assert mb_compiled_graph is None
-            assert cache_info is None
+            if mb_compiled_graph is not None:
+                raise AssertionError(
+                    "Expected mb_compiled_graph to be None for bundled_autograd_cache path"
+                )
+            if cache_info is not None:
+                raise AssertionError(
+                    "Expected cache_info to be None for bundled_autograd_cache path"
+                )
             # When using bundled autograd cache, we still want
             # to use the TritonBundler, but we don't want to save
             # the results here. The results will get saved directly
@@ -988,9 +1325,16 @@ def _compile_fx_inner(
             TritonBundler.begin_compile()
             try:
                 mb_compiled_graph = fx_codegen_and_compile(
-                    gm, example_inputs, inputs_to_check, **graph_kwargs
+                    gm,
+                    example_inputs,
+                    inputs_to_check,
+                    compile_region_name=compile_region_name,
+                    **graph_kwargs,
                 )
-                assert mb_compiled_graph is not None
+                if mb_compiled_graph is None:
+                    raise AssertionError(
+                        "fx_codegen_and_compile returned None in bundled_autograd_cache path"
+                    )
                 (
                     triton_bundle,
                     triton_bundler_meta,
@@ -1009,7 +1353,10 @@ def _compile_fx_inner(
         # (this can happen either because cache was disabled, or we
         # determined the input is uncacheable)
         elif cache_info is None or cache_info["cache_state"] == "bypass":
-            assert mb_compiled_graph is None
+            if mb_compiled_graph is not None:
+                raise AssertionError(
+                    "Expected mb_compiled_graph to be None in cache bypass path"
+                )
             log.debug(
                 "FX cache bypass reason: %s",
                 (
@@ -1020,7 +1367,11 @@ def _compile_fx_inner(
             )
             try:
                 mb_compiled_graph = fx_codegen_and_compile(
-                    gm, example_inputs, inputs_to_check, **graph_kwargs
+                    gm,
+                    example_inputs,
+                    inputs_to_check,
+                    compile_region_name=compile_region_name,
+                    **graph_kwargs,
                 )
             except Exception as e:
                 raise InductorError(e, currentframe()).with_traceback(
@@ -1029,15 +1380,26 @@ def _compile_fx_inner(
 
         # CACHE MISS: Compile the graph and save to cache
         elif cache_info["cache_state"] == "miss":
-            assert mb_compiled_graph is None
-            assert key_info is not None
+            if mb_compiled_graph is not None:
+                raise AssertionError(
+                    "Expected mb_compiled_graph to be None in cache miss path"
+                )
+            if key_info is None:
+                raise AssertionError("Expected key_info to be set in cache miss path")
             log.debug("FX cache miss, compiling and saving to cache")
             TritonBundler.begin_compile()
             try:
                 mb_compiled_graph = fx_codegen_and_compile(
-                    gm, example_inputs, inputs_to_check, **graph_kwargs
+                    gm,
+                    example_inputs,
+                    inputs_to_check,
+                    compile_region_name=compile_region_name,
+                    **graph_kwargs,
                 )
-                assert mb_compiled_graph is not None
+                if mb_compiled_graph is None:
+                    raise AssertionError(
+                        "fx_codegen_and_compile returned None in cache miss path"
+                    )
                 mb_compiled_graph._time_taken_ns = time.time_ns() - start_time
                 cache_key, debug_lines = key_info
                 mb_compiled_graph._fx_graph_cache_key = cache_key
@@ -1070,16 +1432,28 @@ def _compile_fx_inner(
         # CACHE HIT: not much to really do, just make sure the cache key
         # is recorded on the graph
         else:
-            assert cache_info["cache_state"] == "hit"
-            assert mb_compiled_graph is not None
-            assert key_info is not None
+            if cache_info["cache_state"] != "hit":
+                raise AssertionError(
+                    f"Expected cache_state to be 'hit', got {cache_info['cache_state']!r}"
+                )
+            if mb_compiled_graph is None:
+                raise AssertionError(
+                    "Expected mb_compiled_graph to be set in cache hit path"
+                )
+            if key_info is None:
+                raise AssertionError("Expected key_info to be set in cache hit path")
             (cache_key, debug_lines) = key_info
             log.debug("FX cache hit with key: %s", cache_key)
             mb_compiled_graph._fx_graph_cache_key = cache_key
             mb_compiled_graph._fx_graph_cache_debug_lines = debug_lines
 
-        assert mb_compiled_graph is not None
+        if mb_compiled_graph is None:
+            raise AssertionError(
+                "Expected mb_compiled_graph to be set after cache handling"
+            )
         compiled_graph = mb_compiled_graph
+        if isinstance(compiled_graph, CompiledFxGraph):
+            compiled_graph.compile_region_name = compile_region_name
 
         # Logging and observability: we log a single chromium event
         # and a tlparse log for every cache action.
@@ -1093,9 +1467,10 @@ def _compile_fx_inner(
         # fx_graph_cache_miss
         # fx_graph_cache_bypass
         # fx_graph_cache_disabled
+        cache_event_metadata = dict(cache_info) if cache_info else {}
         CompileEventLogger.instant(
             f"fx_graph_cache_{cache_state}",
-            metadata=cache_info or {},
+            metadata=cache_event_metadata,
             time_ns=start_time,
         )
         # Add event data about cache hits/miss
@@ -1126,6 +1501,10 @@ def _compile_fx_inner(
                 payload_fn=lambda: json.dumps(cache_info),
             )
         compiled_graph.post_compile(example_inputs, constants, graph_kwargs)
+
+        policy = config.cudagraph_policy
+        if policy is not None:
+            compiled_graph = policy.wrap_output(compiled_graph)
 
     log.debug("FX codegen and compilation took %.3fs", time.time() - start)
 
@@ -1194,6 +1573,7 @@ class FxCompile(ABC):
 
     # Some stats for logging/debugging
     _compile_stats: dict[type[FxCompile], _FxCompileStat] = defaultdict(_FxCompileStat)
+    compile_region_name: str | None = None
 
     # TODO: We should probably eventually add some kind of async version of this
     # so we can kick off a compile and then go do other things - but we'll need
@@ -1229,19 +1609,22 @@ class _InProcessFxCompile(FxCompile):
         # TODO: _CompileFxKwargs actually has stronger types than in the
         # signature, need to tighten it up
 
-        assert "cudagraphs" in graph_kwargs and graph_kwargs["cudagraphs"] is not None
+        if "cudagraphs" not in graph_kwargs or graph_kwargs["cudagraphs"] is None:
+            raise AssertionError("Expected 'cudagraphs' to be set in graph_kwargs")
         cudagraphs: BoxedBool = graph_kwargs["cudagraphs"]
         static_input_idxs: Sequence[int] = graph_kwargs.get("static_input_idxs", ())
         is_backward: bool = graph_kwargs.get("is_backward", False)
-        graph_id: Optional[int] = graph_kwargs.get("graph_id", None)
+        graph_id: int | None = graph_kwargs.get("graph_id", None)
         cpp_wrapper: bool = graph_kwargs.get("cpp_wrapper", False)
         fx_wrapper: bool = graph_kwargs.get("fx_wrapper", False)
         aot_mode: bool = V.aot_compilation
         is_inference: bool = graph_kwargs.get("is_inference", False)
-        extern_node_serializer: Optional[Callable[[list[ExternKernelNode]], Any]] = (
+        extern_node_serializer: Callable[[list[ExternKernelNode]], Any] | None = (
             graph_kwargs.get("extern_node_serializer", None)
         )
-
+        get_decomp_fn: Callable[..., dict[Any, Callable[..., Any]]] = graph_kwargs.get(
+            "get_decomp_fn", select_decomp_table
+        )
         with (
             _WaitCounter("pytorch.wait_counter.actual_codegen_and_compile").guard(),
             dynamo_utils.preserve_rng_state(),
@@ -1254,14 +1637,17 @@ class _InProcessFxCompile(FxCompile):
                 )
                 time.sleep(sleep_sec)
 
-            if is_tf32_warning_applicable(gm):
+            if torch.backends.cuda.matmul.fp32_precision not in (
+                "tf32",
+                "bfx9",
+            ) and is_tf32_warning_applicable(gm):
                 _warn_tf32_disabled()
 
             inductor_counters = counters["inductor"].copy()
 
             # lift the maximum depth of the Python interpreter stack
             # to adapt large/deep models
-            sys.setrecursionlimit(max(sys.getrecursionlimit(), 2000))
+            sys.setrecursionlimit(max(sys.getrecursionlimit(), 3000))
 
             _step_logger()(
                 logging.INFO,
@@ -1270,22 +1656,36 @@ class _InProcessFxCompile(FxCompile):
                 f"graph {graph_id}",
             )
 
-            fd = io.StringIO()
-            torch._dynamo.repro.after_aot.save_graph_repro(
-                fd, gm, example_inputs, "inductor", save_dir=None
-            )
-            runnable_graph_str = fd.getvalue()
+            # Building this parses the source of every Triton kernel in the
+            # graph, and it is only ever used as a structured-trace artifact:
+            # logged here, and logged again by the FX graph cache when this
+            # graph is loaded from it. Produce it from payload_fn so that
+            # trace_structured's own "is anyone listening" check decides
+            # whether the work happens at all, and keep what it produced for
+            # the cache to replay.
+            produced: list[str] = []
+
+            def _fx_graph_runnable_payload() -> str:
+                fd = io.StringIO()
+                torch._dynamo.repro.after_aot.save_graph_repro(
+                    fd,
+                    gm,
+                    example_inputs,
+                    "inductor",
+                    save_dir=None,
+                    is_inference=is_inference,
+                )
+                produced.append(fd.getvalue())
+                return annotate_fx_graph_runnable(produced[0], graph_kwargs)
 
             trace_structured(
                 "artifact",
-                metadata_fn=lambda: {
-                    "name": "fx_graph_runnable",
-                    "encoding": "string",
-                },
-                payload_fn=lambda: runnable_graph_str,
+                metadata_fn=lambda: fx_graph_runnable_metadata(graph_kwargs),
+                payload_fn=_fx_graph_runnable_payload,
             )
+            runnable_graph_str = produced[0] if produced else ""
 
-            V.debug.fx_graph(gm, example_inputs)
+            V.debug.fx_graph(gm, example_inputs, is_inference=is_inference)
             # TODO: Should we actually dump this?  It should be redundant with the aot
             # structured logs...
             # trace_structured("inductor_input_graph", payload_fn=lambda: gm.print_readable(print_output=False))
@@ -1297,7 +1697,7 @@ class _InProcessFxCompile(FxCompile):
             # Convert view to reshape in the graph. This is necessary primarily for
             # layout optimization. Do it unconditionally for uniformity.
             #
-            # It's needed because when we do layout optimization, an contiguous tensor
+            # It's needed because when we do layout optimization, a contiguous tensor
             # in eager mode may becomes a channels last tensor. A view op previously
             # can be applied to the contiguous tensor may not be able to be applied
             # on the channels tensor any more. An error like
@@ -1339,8 +1739,8 @@ class _InProcessFxCompile(FxCompile):
             )
             with V.set_fake_mode(fake_mode):
                 # has some issues with memory in training
-                cuda_context = get_cuda_device_context(gm)
-                with cuda_context:
+                device_context = get_device_context(gm)
+                with device_context:
                     _recursive_post_grad_passes(gm, is_inference=is_inference)
                 V.debug.fx_graph_transformed(gm, example_inputs)
                 post_grad_graphs_log.debug(
@@ -1373,7 +1773,7 @@ class _InProcessFxCompile(FxCompile):
                     },
                     payload_fn=lambda: inductor_post_grad_graph_str,
                 )
-                if config.trace.provenance_tracking_level != 0:
+                if config.effective_provenance_tracking_level() != 0:
                     provenance_tracking_json = (
                         torch.fx.traceback.get_graph_provenance_json(gm.graph)
                     )
@@ -1405,12 +1805,15 @@ class _InProcessFxCompile(FxCompile):
             with (
                 V.set_fake_mode(fake_mode),
                 maybe_disable_comprehensive_padding(example_inputs),
-                maybe_disable_graph_partition(cpp_wrapper, aot_mode),
+                maybe_disable_graph_partition(cpp_wrapper, aot_mode, fx_wrapper),
             ):
                 const_output_index = None
                 const_graph = None
                 const_wrapper_code = None
                 const_kernel_code = None
+                # Shared so the const graph's proxy-executor calls get indices
+                # distinct from the main graph's in the one serialized list.
+                extern_kernel_nodes: list[ExternKernelNode] = []
 
                 if aot_mode and config.aot_inductor.use_runtime_constant_folding:
                     # torchbind objects have name that starts with _torchbind_obj
@@ -1437,17 +1840,31 @@ class _InProcessFxCompile(FxCompile):
                         is_backward=is_backward,
                         is_const_graph=True,
                         fx_wrapper=fx_wrapper,
+                        get_decomp_fn=get_decomp_fn,
                     )
                     with (
                         V.set_graph_handler(const_graph),
-                        V.set_extern_kernel_nodes([]),
+                        V.set_extern_kernel_nodes(extern_kernel_nodes),
+                        maybe_disable_const_graph_autotune(),
                     ):
-                        assert cpp_wrapper, "AOT mode only supports C++ wrapper"
+                        if not cpp_wrapper:
+                            raise AssertionError("AOT mode only supports C++ wrapper")
                         const_graph.run()
                         const_wrapper_code, const_kernel_code = (
                             const_graph.codegen_with_cpp_wrapper()
                         )
 
+                # Per compile: override_cudagraphs can turn capture off for this
+                # graph while config.triton.cudagraphs stays on.
+                partition_plan = (
+                    GraphPartitionPlan(
+                        GraphPartitionMode.FROM_CONFIG,
+                        cudagraphs_per_partition=bool(cudagraphs)
+                        or _unstable_customized_partition_wrapper.wrapper is not None,
+                    )
+                    if config.graph_partition
+                    else GraphPartitionPlan.no_partition()
+                )
                 graph = GraphLowering(
                     gm,
                     # example_inputs will be used by AOTInductor to dry-run the generated code for Triton kernel tuning.
@@ -1471,6 +1888,8 @@ class _InProcessFxCompile(FxCompile):
                     const_module=const_graph,
                     inputs_to_check=inputs_to_check,
                     fx_wrapper=fx_wrapper,
+                    get_decomp_fn=get_decomp_fn,
+                    partition_plan=partition_plan,
                 )
                 metrics_helper = metrics.CachedMetricsHelper()
 
@@ -1479,11 +1898,11 @@ class _InProcessFxCompile(FxCompile):
                 graph.freeze_runtime_asserts()
                 with (
                     V.set_graph_handler(graph),
-                    V.set_extern_kernel_nodes([]),
+                    V.set_extern_kernel_nodes(extern_kernel_nodes),
                     distributed_autotune.graph_context(),
                 ):
                     graph.run(*example_inputs)
-                    output_strides: list[Optional[tuple[_StrideExprStr, ...]]] = []
+                    output_strides: list[tuple[_StrideExprStr, ...] | None] = []
                     if graph.graph_outputs is not None:
                         # We'll put the output strides in the compiled graph so we
                         # can later return them to the caller via TracingContext
@@ -1502,18 +1921,23 @@ class _InProcessFxCompile(FxCompile):
                                 output_strides.append(None)
 
                     _check_triton_bf16_support(graph)
+                    if graph.aot_mode and config.aot_inductor.cudagraphs:
+                        check_aot_cudagraphs(graph)
 
                     # TODO: The switching between AOT mode and not here is a bit
                     # messy, but it's localized to the block of code below so I'm
                     # not going to touch it for now
 
                     compiled_fn: Any
-                    compiled_fn_runner = None
+                    compiled_fn_runner: CompiledFnRunner | None = None
                     with dynamo_timed(
                         "GraphLowering.compile_to_fn", log_pt2_compile_event=True
                     ):
                         if graph.aot_mode and graph.fx_wrapper:
-                            assert not graph.cpp_wrapper
+                            if graph.cpp_wrapper:
+                                raise AssertionError(
+                                    "Expected cpp_wrapper to be False for fx_wrapper AOT mode"
+                                )
                             compiled_fn = graph.codegen()[0].gm  # type: ignore[attr-defined]
                             output_code_log.debug(
                                 "Output graph module: \n%s",
@@ -1523,16 +1947,17 @@ class _InProcessFxCompile(FxCompile):
                         elif graph.aot_mode:
                             from .codecache import AotCodeCompiler
 
-                            assert graph.cpp_wrapper, (
-                                "AOT mode only supports C++ wrapper"
-                            )
+                            if not graph.cpp_wrapper:
+                                raise AssertionError(
+                                    "AOT mode only supports C++ wrapper"
+                                )
                             wrapper_code, kernel_code = graph.codegen_with_cpp_wrapper()
                             output_code_log.debug(
-                                "Output wrapper code: \n%s", wrapper_code.value
+                                "AOT wrapper code: \n%s", wrapper_code.value
                             )
                             if kernel_code.value:
                                 output_code_log.debug(
-                                    "Output kernel code:\n%s", kernel_code.value
+                                    "AOT kernel code:\n%s", kernel_code.value
                                 )
 
                             serialized_extern_kernel_nodes = None
@@ -1576,7 +2001,7 @@ class _InProcessFxCompile(FxCompile):
                     # Dump provenance artifacts for debugging trace
                     inductor_provenance_tracking_node_mappings = None
                     inductor_kernel_stack_trace_str = None
-                    if config.trace.provenance_tracking_level != 0:
+                    if config.effective_provenance_tracking_level() != 0:
                         inductor_provenance_tracking_node_mappings = json.dumps(
                             torch._inductor.debug.dump_inductor_provenance_info()
                         )
@@ -1631,11 +2056,11 @@ class _InProcessFxCompile(FxCompile):
                     # Collect and dump collective-op schedule for external diagnostics
                     torch._inductor.debug.log_collective_schedule(graph.scheduler.nodes)
 
-                    # When graph_partition is enabled, skip this check - partitioning handles dynamic shapes
+                    # Skip when partitioning splits off cudagraph-unsafe ops: it handles dynamic shapes
                     if (
                         cudagraphs
                         and config.triton.cudagraph_skip_dynamic_graphs
-                        and not config.graph_partition
+                        and not V.graph.partition_plan.cudagraphs_per_partition
                         and not V.graph.disable_cudagraphs_reason
                         and torch._inductor.utils.any_is_symbolic(*example_inputs)
                     ):
@@ -1660,11 +2085,11 @@ class _InProcessFxCompile(FxCompile):
                         V.graph.disable_cudagraphs_reason = disable
 
                     # pyrefly: ignore [unbound-name]
-                    # When graph_partition is enabled, skip this check - partitioning handles incompatible ops
+                    # Skip when partitioning splits off cudagraph-unsafe ops: it handles incompatible ops
                     if (
                         cudagraphs
                         # pyrefly: ignore [unbound-name]
-                        and not config.graph_partition
+                        and not V.graph.partition_plan.cudagraphs_per_partition
                         # pyrefly: ignore [unbound-name]
                         and not V.graph.disable_cudagraphs_reason
                     ):
@@ -1680,11 +2105,14 @@ class _InProcessFxCompile(FxCompile):
 
                     # pyrefly: ignore [unbound-name]
                     if V.aot_compilation:
-                        assert isinstance(
+                        if not isinstance(
                             compiled_fn,
                             # pyrefly: ignore [unbound-name]
                             (str, list, torch.fx.GraphModule),
-                        ), type(compiled_fn)
+                        ):
+                            raise AssertionError(
+                                f"Expected compiled_fn to be str, list, or GraphModule, got {type(compiled_fn)}"
+                            )
                         return CompiledAOTI(
                             filename=compiled_fn, device_type=graph.device_type
                         )
@@ -1700,9 +2128,22 @@ class _InProcessFxCompile(FxCompile):
                         V.graph.disable_cudagraphs_reason = (
                             check_lowering_disable_cudagraph(
                                 # pyrefly: ignore [unbound-name]
-                                V.graph.device_node_mapping
+                                V.graph.device_node_mapping,
+                                V.graph.device_type,
+                                cpu_nodes_partitioned_out=(
+                                    # pyrefly: ignore [unbound-name]
+                                    V.graph.partition_plan.cudagraphs_per_partition
+                                ),
                             )
                         )
+
+                    if (
+                        cudagraphs
+                        and not V.graph.disable_cudagraphs_reason
+                        and graph.scheduler.count_kernel_nodes(graph.scheduler.nodes)
+                        == 0
+                    ):
+                        V.graph.kernel_free_cudagraph = True
 
                     self._compile_stats[type(self)].codegen_and_compile += 1
 
@@ -1735,6 +2176,7 @@ class _InProcessFxCompile(FxCompile):
                         cudagraphs,
                         example_inputs,
                         static_input_idxs,
+                        self.compile_region_name,
                         graph_kwargs,
                         inputs_to_check,
                         runnable_graph_str,
@@ -1751,6 +2193,7 @@ def fx_codegen_and_compile(
     # This is derivable from the other inputs to this function, but we pass it
     # in explicitly because it's nontrivial to compute
     inputs_to_check: Sequence[int],
+    compile_region_name: str | None = None,
     **graph_kwargs: Unpack[_CompileFxKwargs],
 ) -> OutputCode:
     scheme: FxCompile
@@ -1771,28 +2214,39 @@ def fx_codegen_and_compile(
         from .compile_fx_ext import _OutOfProcessFxCompile
 
         # pyrefly: ignore [unbound-name]
-        assert isinstance(scheme, _OutOfProcessFxCompile), (
-            "async is only valid with an out-of-process compile mode"
-        )
+        if not isinstance(scheme, _OutOfProcessFxCompile):
+            raise AssertionError(
+                "async is only valid with an out-of-process compile mode"
+            )
         # pyrefly: ignore [unbound-name]
         scheme = _AsyncFxCompile(scheme)
+        scheme._compile.compile_region_name = (
+            compile_region_name  # pyrefly: ignore[attr-defined]
+        )
 
     if fx_compile_progressive:
         from .compile_fx_async import _ProgressiveFxCompile
         from .compile_fx_ext import _OutOfProcessFxCompile
 
         # pyrefly: ignore [unbound-name]
-        assert isinstance(scheme, _OutOfProcessFxCompile), (
-            "progressive is only valid with an out-of-process compile mode"
-        )
+        if not isinstance(scheme, _OutOfProcessFxCompile):
+            raise AssertionError(
+                "progressive is only valid with an out-of-process compile mode"
+            )
 
         progression_configs = _get_progression_configs()
 
         # Use in-process compile for the fast version
         fast_scheme = _InProcessFxCompile()
+        fast_scheme.compile_region_name = compile_region_name
 
         # pyrefly: ignore [unbound-name]
         scheme = _ProgressiveFxCompile(fast_scheme, scheme, progression_configs)
+        scheme._optimized_compile.compile_region_name = (
+            compile_region_name  # pyrefly: ignore[attr-defined]
+        )
+
+    scheme.compile_region_name = compile_region_name  # pyrefly: ignore[unbound-name]
 
     # pyrefly: ignore [unbound-name]
     return scheme.codegen_and_compile(gm, example_inputs, inputs_to_check, graph_kwargs)
@@ -1806,7 +2260,12 @@ def get_input_idxs_to_check(
     This function runs at compile time, and generates a list of indices for which we
     might need to do a copy to preserve alignment requirements.
     """
-    ids_to_check = []
+    ids_to_check: list[int] = []
+
+    # Strict mode: the generated wrapper asserts that inputs assumed aligned
+    # actually are, instead of the runtime realigning them with a clone.
+    if config.alignment_asserts_inputs:
+        return ids_to_check
 
     for i, input in enumerate(inputs):
         if not isinstance(input, torch.Tensor):
@@ -1818,6 +2277,10 @@ def get_input_idxs_to_check(
         with maybe_get_suppress_shape_guards_ctx():
             # suppress guards so that tensor_is_aligned and should_assume_input_aligned
             # do not add guards on input's storage offset
+            #
+            # Static inputs are address-stable, so compile-time alignment
+            # holds for every call and cloning would break the address
+            # cudagraphs recorded; see Note: [static_input_idxs semantics].
             if i in static_input_idxs and tensor_is_aligned(input):
                 continue
             if not should_assume_input_aligned(input):
@@ -1838,19 +2301,34 @@ def cudagraphify(
     static_input_idxs: Sequence[int] = (),
     *,
     device_index: int,
-    stack_traces: list[Optional[str]],
+    stack_traces: list[str | None],
     is_backward: bool,
     is_inference: bool,
     constants: tuple[torch.Tensor, ...] = (),
     placeholders: Sequence[PlaceholderInfo] = (),
     mutated_input_idxs: tuple[int, ...] = (),
+    kernel_free_cudagraph: bool = False,
+    user_visible_output_idxs: tuple[int, ...] = (),
 ) -> Callable[..., Any]:
-    from torch._inductor.cudagraph_trees import (
-        cudagraphify_impl as new_cudagraphify_impl,
-    )
-
     cudagraphify_fn: Callable[..., Any]
     if config.triton.cudagraph_trees:
+        from torch._inductor.graph_tree_backend import is_graph_tree_backend_available
+
+        if not is_graph_tree_backend_available():
+            raise RuntimeError(
+                "No Graph Trees backend is available for the current accelerator"
+            )
+
+        from torch._inductor.cudagraph_trees import (
+            cudagraphify_impl as new_cudagraphify_impl,
+        )
+
+        managed_input_rerecord_limit = (
+            config.triton.cudagraph_managed_input_rerecord_limit
+        )
+        managed_input_rerecord_action = (
+            config.triton.cudagraph_managed_input_rerecord_action
+        )
         cudagraphify_fn = functools.partial(
             new_cudagraphify_impl,
             device_index=device_index,
@@ -1860,18 +2338,33 @@ def cudagraphify(
             constants=constants,
             placeholders=placeholders,
             mutated_input_idxs=mutated_input_idxs,
+            kernel_free_cudagraph=kernel_free_cudagraph,
+            user_visible_output_idxs=user_visible_output_idxs,
+            cudagraph_managed_input_rerecord_limit=managed_input_rerecord_limit,
+            cudagraph_managed_input_rerecord_action=managed_input_rerecord_action,
+            cudagraph_initial_mempool_allocation_gb=(
+                config.triton.cudagraph_initial_mempool_allocation_gb
+            ),
             compile_id=torch._guards.CompileContext.current_compile_id(),
         )
     else:
-        cudagraphify_fn = cudagraphify_impl
+        cudagraphify_fn = functools.partial(
+            cudagraphify_impl,
+            kernel_free_cudagraph=kernel_free_cudagraph,
+        )
 
-    compiled_fn = None
+    thread_local = threading.local()
 
     def run(new_inputs: Sequence[InputType]) -> Any:
-        nonlocal compiled_fn
+        compiled_fn = getattr(thread_local, "compiled_fn", None)
         if compiled_fn is None:
-            with dynamo_utils.preserve_rng_state():
+            accelerator = torch.accelerator.current_accelerator()
+            with dynamo_utils.preserve_rng_state(
+                device_type=None if accelerator is None else accelerator.type,
+                device_index=device_index,
+            ):
                 compiled_fn = cudagraphify_fn(model, new_inputs, static_input_idxs)  # type: ignore[arg-type]
+            thread_local.compiled_fn = compiled_fn
         return compiled_fn(new_inputs)  # type: ignore[arg-type]
 
     return run
@@ -1890,19 +2383,30 @@ def index_expanded_dims_and_copy_(
     expanded_dims: list[int],
 ) -> None:
     "Index into expanded dimensions of both dst and src then copy_"
-    dst = index_expanded_dims(dst, expanded_dims)
-    src = index_expanded_dims(src, expanded_dims)
-    dst.copy_(src)
+    indexed_dst = index_expanded_dims(dst, expanded_dims)
+    if torch._debug_has_internal_overlap(indexed_dst) != 0:
+        # dst still self-overlaps after dropping expanded dims (rare). A regular
+        # copy_ would have ambiguous semantics; bytewise-copy the strided extent
+        # instead so dst's overlap pattern is reproduced verbatim.
+        copy_strided_storage_(dst, src)
+        return
+    indexed_src = index_expanded_dims(src, expanded_dims)
+    indexed_dst.copy_(indexed_src)
 
 
 def cudagraphify_impl(
     model: Callable[..., Any],
     inputs: list[torch.Tensor],
     static_input_idxs: Sequence[int] = (),
+    *,
+    kernel_free_cudagraph: bool = False,
 ) -> Callable[[list[InputType]], Any]:
     """
     Assumes inputs[static_input_idxs[i]] are always the same memory address
     """
+    if kernel_free_cudagraph:
+        return model
+
     check_input_idxs = get_input_idxs_to_check(inputs, static_input_idxs)  # type: ignore[arg-type]
     # pyrefly: ignore [annotation-mismatch, redefinition]
     static_input_idxs: OrderedSet[int] = OrderedSet(
@@ -1910,7 +2414,8 @@ def cudagraphify_impl(
     )
     copy_misaligned_inputs(inputs, check_input_idxs)  # type: ignore[arg-type]
 
-    assert isinstance(inputs, list)
+    if not isinstance(inputs, list):
+        raise AssertionError(f"Expected inputs to be a list, got {type(inputs)}")
 
     inps_expanded_dims = [
         get_expanded_dims(x) if idx not in static_input_idxs else []
@@ -1946,7 +2451,10 @@ def cudagraphify_impl(
     torch.cuda.synchronize()
 
     # record
-    graph = torch.cuda.CUDAGraph()
+    num_rng_states = max(
+        8, 1 + sum(isinstance(x, torch.Generator) for x in static_inputs)
+    )
+    graph = torch.cuda.CUDAGraph(num_rng_states=num_rng_states)
     with torch.cuda.graph(graph, stream=stream, capture_error_mode="thread_local"):
         static_outputs = model(list(static_inputs))
     if not isinstance(static_outputs, (list, tuple)):
@@ -1955,15 +2463,26 @@ def cudagraphify_impl(
     if config.size_asserts:
 
         def run(new_inputs: list[InputType]) -> Callable[[list[InputType]], Any]:
-            assert len(static_inputs) == len(new_inputs)
+            if len(static_inputs) != len(new_inputs):
+                raise AssertionError(
+                    f"Expected static_inputs and new_inputs to have same length, "
+                    f"got {len(static_inputs)} vs {len(new_inputs)}"
+                )
             for idx, (dst, src, expanded_dims) in enumerate(
                 zip(static_inputs, new_inputs, inps_expanded_dims)
             ):
                 if not isinstance(dst, torch.Tensor):
                     continue
-                assert isinstance(src, torch.Tensor)
+                if not isinstance(src, torch.Tensor):
+                    raise AssertionError(
+                        f"Expected src at index {idx} to be a Tensor, got {type(src)}"
+                    )
                 if idx in static_input_idxs:
-                    assert dst.data_ptr() == src.data_ptr()
+                    if dst.data_ptr() != src.data_ptr():
+                        raise AssertionError(
+                            f"Expected static input at index {idx} to have same data_ptr, "
+                            f"got {dst.data_ptr()} vs {src.data_ptr()}"
+                        )
                 else:
                     # TODO - could make one single op of multiple slices
                     # and avoid dispatch.
@@ -1983,7 +2502,10 @@ def cudagraphify_impl(
             for idx in copy_indices:
                 expanded_dims = inps_expanded_dims[idx]
                 src = new_inputs[idx]
-                assert isinstance(src, torch.Tensor)
+                if not isinstance(src, torch.Tensor):
+                    raise AssertionError(
+                        f"Expected src at index {idx} to be a Tensor, got {type(src)}"
+                    )
                 index_expanded_dims_and_copy_(static_inputs[idx], src, expanded_dims)
             new_inputs.clear()
             graph.replay()
@@ -1997,9 +2519,10 @@ def compile_fx_aot(
     model_: GraphModule,
     example_inputs_: list[InputType],
     inner_compile: _CompileFxCallable = compile_fx_inner,
-    config_patches: Optional[dict[str, Any]] = None,
-) -> Union[list[Union[str, Weights]], str, GraphModule]:
-    assert isinstance(model_, GraphModule), model_
+    config_patches: dict[str, Any] | None = None,
+) -> list[str | Weights] | str | GraphModule:
+    if not isinstance(model_, GraphModule):
+        raise AssertionError(f"Expected GraphModule, got {type(model_)}: {model_}")
 
     # [See NOTE] Unwrapping subclasses AOT
     unwrap_tensor_subclass_parameters(model_)
@@ -2016,12 +2539,13 @@ def compile_fx_aot(
     )
 
     if output_path:
-        assert not output_path.endswith(".pt2"), (
-            "The output path for aot_compile should not have an extension with .pt2 "
-            "this is for specifying the output path for the .so in AOTInductor. "
-            "If you would like to package the AOTInductor generated files "
-            "into a pt2, please call `torch._inductor.aoti_compile_and_package`."
-        )
+        if output_path.endswith(".pt2"):
+            raise AssertionError(
+                "The output path for aot_compile should not have an extension with .pt2 "
+                "this is for specifying the output path for the .so in AOTInductor. "
+                "If you would like to package the AOTInductor generated files "
+                "into a pt2, please call `torch._inductor.aoti_compile_and_package`."
+            )
     else:
         config_patches = {
             **config_patches,
@@ -2055,7 +2579,10 @@ def compile_fx_aot(
             config_patches=config_patches,
         )
 
-        assert isinstance(compiled_artifacts, CompiledAOTI)
+        if not isinstance(compiled_artifacts, CompiledAOTI):
+            raise AssertionError(
+                f"Expected CompiledAOTI, got {type(compiled_artifacts)}"
+            )
 
         return compiled_artifacts.filename
 
@@ -2069,16 +2596,15 @@ def fw_compiler_freezing(
     dynamo_model: GraphModule,
     num_example_inputs: int,
     inner_compile: Callable[..., Any],
-    cudagraphs: BoxedBool,
-    graph_id: int,
-    forward_device: BoxedDeviceIndex,
+    compiler_config_extra: CompilerConfigExtra,
 ) -> Callable[[list[object]], Sequence[torch.Tensor]]:
     from torch._inductor.freezing import convert_conv_weights_to_channels_last, freeze
 
     # partition_fn won't be called
     inputs_devices = get_inputs_devices(aot_example_inputs, aot_autograd_model)
     aot_autograd_model = _recursive_joint_graph_passes(
-        aot_autograd_model, input_device=next(iter(inputs_devices))
+        aot_autograd_model,
+        input_device=next(iter(inputs_devices)),
     )
 
     layout_opt = GraphLowering.decide_layout_opt(aot_autograd_model, is_inference=True)
@@ -2110,12 +2636,18 @@ def fw_compiler_freezing(
     unwrapped_args_offsets = [0]
     max_offset_idx = 0
     if tracing_context is not None:
-        assert tracing_context.params_flat_unwrap_subclasses is not None
+        if tracing_context.params_flat_unwrap_subclasses is None:
+            raise AssertionError(
+                "Expected tracing_context.params_flat_unwrap_subclasses to be set"
+            )
         params_flat_unwrap = tracing_context.params_flat_unwrap_subclasses
         max_offset_idx = max(0, len(params_flat_unwrap) - 1)
         preserved_indices_params_flat = OrderedSet[int]()
         unwrapped_idxs = tracing_context.params_unwrapped_to_flat_index
-        assert unwrapped_idxs is not None
+        if unwrapped_idxs is None:
+            raise AssertionError(
+                "Expected tracing_context.params_unwrapped_to_flat_index to be set"
+            )
         current_offset = 0
         if len(params_flat_unwrap) > 0:
             unwrapped_args_offsets = []
@@ -2130,7 +2662,8 @@ def fw_compiler_freezing(
             unwrapped_args_offsets.append(current_offset)
 
         # Deallocate wrapped params, if all subelements were deallocated
-        assert tracing_context.params_flat is not None
+        if tracing_context.params_flat is None:
+            raise AssertionError("Expected tracing_context.params_flat to be set")
         for i in range(len(tracing_context.params_flat)):
             if i not in preserved_indices_params_flat:
                 tracing_context.params_flat[i] = None
@@ -2138,15 +2671,15 @@ def fw_compiler_freezing(
         if tracing_context.fw_metadata:
             static_input_idxs = tracing_context.fw_metadata.static_input_indices
 
-    with mock.patch.object(fake_mode, "allow_non_fake_inputs", True):
+    with allow_non_fake_inputs_temporarily(fake_mode):
         optimized_function = inner_compile(
             opt_model,
             aot_example_inputs,
             static_input_idxs=static_input_idxs,
-            cudagraphs=cudagraphs,
-            graph_id=graph_id,
+            cudagraphs=compiler_config_extra.cudagraphs,
+            graph_id=compiler_config_extra.graph_id,
             is_inference=True,
-            boxed_forward_device_index=forward_device,
+            boxed_forward_device_index=compiler_config_extra.forward_device_index,
             layout_opt=layout_opt,
         )
 
@@ -2168,61 +2701,148 @@ def fw_compiler_freezing(
     return wrapper
 
 
-def get_cpp_wrapper_config() -> dict[str, object]:
-    if config.triton.cudagraphs:
-        log_cudagraph_skip_and_bump_counter(
-            format_default_skip_message("cpp wrapper enabled")
-        )
+def get_wrapper_cudagraph_skip_reason() -> str | None:
+    if config.graph_partition and (config.cpp_wrapper or config.fx_wrapper):
+        wrapper = "fx-wrapper" if config.fx_wrapper else "cpp-wrapper"
+        return f"{wrapper} does not support graph partition yet"
+    return None
 
+
+def get_cpp_wrapper_config(log_cudagraph_skip: bool = True) -> dict[str, object]:
+    skip_reason = get_wrapper_cudagraph_skip_reason()
+    if log_cudagraph_skip and config.triton.cudagraphs and skip_reason:
+        log_cudagraph_skip_and_bump_counter(format_default_skip_message(skip_reason))
+
+    autotune_at_compile_time = (
+        config.triton.autotune_at_compile_time
+        if config.triton.autotune_at_compile_time is not None
+        # Default to True for AOTI when an accelerator or the selected CPU
+        # Triton backend is available. Subject to change in future.
+        else (
+            has_triton(include_cpu=config.cpu_backend == "triton") and V.aot_compilation
+        )
+    )
     return {
-        # Set autotune_at_compile_time to True as default if the option is not explicitly set
-        "triton.autotune_at_compile_time": (
-            config.triton.autotune_at_compile_time
-            if config.triton.autotune_at_compile_time is not None
-            else has_triton()
+        "triton.autotune_at_compile_time": autotune_at_compile_time,
+        "triton.autotune_cublasLt": not autotune_at_compile_time,
+        "triton.cudagraphs": (
+            config.triton.cudagraphs and not V.aot_compilation and skip_reason is None
         ),
-        "triton.autotune_cublasLt": False,
-        "triton.cudagraphs": False,  # TODO: to be removed
         "triton.store_cubin": True,
     }
 
 
-def get_cuda_device_context(gm: torch.fx.GraphModule) -> AbstractContextManager[None]:
+def get_device_context(gm: torch.fx.GraphModule) -> AbstractContextManager[None]:
     """
-    Returns a cuda device context manager if there is a single device in the graph
+    Returns the compile-time device context used by post-grad passes and
+    partitioning. A single cuda device takes precedence: a graph with exactly
+    one cuda device uses torch.cuda.device even alongside other device types.
+    Otherwise a guard is returned only when the graph lives on exactly one
+    non-cpu, non-meta device type (CPU scalars and meta placeholders are
+    incidental), on a single index of that type, and that backend's
+    DeviceInterface declares a real device guard (exposes_device_guard). In
+    either case the backend must also report itself available on this host;
+    any other shape returns a null context.
     """
-    if not torch.cuda.is_available():
+    all_devices = get_all_devices(gm)
+
+    # CUDA takes precedence: a single cuda device activates the cuda context
+    # even alongside other device types, so mixed graphs behave identically
+    # regardless of which other backends are registered.
+    cuda_devices: OrderedSet[torch.device] = OrderedSet(
+        device for device in all_devices if device.type == "cuda"
+    )
+    if len(cuda_devices) == 1:
+        if torch.cuda.is_available():
+            return torch.cuda.device(next(iter(cuda_devices)))  # type: ignore[return-value]
         return contextlib.nullcontext()
 
-    cuda_devices: OrderedSet[torch.device] = OrderedSet(
-        device for device in get_all_devices(gm) if device.type == "cuda"
-    )
+    # No single cuda device.  Extend the same semantic to any other device type
+    # that has an interface with a real device context manager.  cpu and meta
+    # are placeholders (CPU scalar inputs, fake intermediate states), not where
+    # the graph runs; discard them the way the wrapper codegen picks the graph
+    # device type (torch/_inductor/graph.py), so the guard does not depend on
+    # incidental CPU tensors.
+    device_types: OrderedSet[str] = OrderedSet(device.type for device in all_devices)
+    device_types.discard("cpu")
+    device_types.discard("meta")
+    if len(device_types) != 1:
+        return contextlib.nullcontext()
 
-    return (
-        torch.cuda.device(next(iter(cuda_devices)))  # type: ignore[return-value]
-        if len(cuda_devices) == 1
-        else contextlib.nullcontext()
+    device_type = next(iter(device_types))
+    # Check the guard opt-in before probing availability: interfaces without a
+    # guard (the base stub, torch.device, unregistered types) then cost a
+    # single registry lookup and never call the backend's is_available().
+    try:
+        interface = get_interface_for_device(device_type)
+    except NotImplementedError:
+        # Device type with no registered interface: nothing to guard.
+        return contextlib.nullcontext()
+    if not interface.exposes_device_guard():
+        # The interface only carries the raising base stub or torch.device
+        # (a default-device TorchFunctionMode, not a guard): nothing to enter.
+        return contextlib.nullcontext()
+    try:
+        available = interface.is_available()
+    except NotImplementedError:
+        # A partially-implemented interface cannot answer; treat it as
+        # unavailable.
+        available = False
+    if not available:
+        # Entering the guard on a host without the runtime would raise where
+        # the expected behavior is a no-op (mocked device tags, AOT
+        # cross-compile flows).
+        return contextlib.nullcontext()
+
+    devices: OrderedSet[torch.device] = OrderedSet(
+        device for device in all_devices if device.type == device_type
     )
+    if len(devices) == 1:
+        return interface.device(next(iter(devices)))  # type: ignore[return-value]
+    return contextlib.nullcontext()
+
+
+# Kept for import compatibility with the old CUDA-specific name; internal
+# call sites use get_device_context, so patching this alias does not intercept
+# them.
+get_cuda_device_context = get_device_context
 
 
 def partition_fn(
     gm: GraphModule,
     joint_inputs: Sequence[object],
+    *,
+    # When set, replaces the default partitioner (`config.custom_partitioner_fn`
+    # or `min_cut_rematerialization_partition`) while still running Inductor's
+    # joint-graph passes first. Used by `_get_partition_fn` so HOP subgraphs
+    # go through the same joint-pass + raw-partitioner pipeline as the outer
+    # Inductor compile.
+    partitioner_fn_override: Callable[..., Any] | None = None,
     **kwargs: object,
 ) -> tuple[GraphModule, GraphModule]:
-    cuda_context = get_cuda_device_context(gm)
-    with cuda_context:
+    device_context = get_device_context(gm)
+    with device_context:
         # We can skip the invoke_subgraph because the
         # entire_partition_fn is called recursively for invoke_subgraph
         # in partitioning.
         inputs_devices = get_inputs_devices(joint_inputs, gm)
         gm = _recursive_joint_graph_passes(
-            gm, skip_invoke_subgraph=True, input_device=next(iter(inputs_devices))
+            gm,
+            skip_invoke_subgraph=True,
+            input_device=next(iter(inputs_devices)),
         )
 
-    static_lifetime_input_indices: Optional[list[int]] = kwargs.pop(  # type: ignore[assignment]
+    static_lifetime_input_indices: list[int] | None = kwargs.pop(  # type: ignore[assignment]
         "static_lifetime_input_indices", None
     )
+
+    if partitioner_fn_override is not None:
+        return partitioner_fn_override(
+            gm,
+            joint_inputs,
+            static_lifetime_input_indices=static_lifetime_input_indices,
+            **kwargs,
+        )
 
     if config.custom_partitioner_fn is None:
         with dynamo_utils.dynamo_timed(
@@ -2237,7 +2857,11 @@ def partition_fn(
                 **kwargs,
             )
     else:
-        assert isinstance(config.custom_partitioner_fn, CustomPartitionerFn)
+        if not isinstance(config.custom_partitioner_fn, CustomPartitionerFn):
+            raise AssertionError(
+                f"Expected custom_partitioner_fn to be CustomPartitionerFn, "
+                f"got {type(config.custom_partitioner_fn)}"
+            )
         with dynamo_utils.dynamo_timed(
             config.custom_partitioner_fn.__class__.__name__,
             log_pt2_compile_event=True,
@@ -2257,19 +2881,69 @@ def get_num_model_outputs(model: GraphModule) -> int:
     return len(model_outputs)
 
 
+def cudagraph_annotation_context(
+    cudagraphs: BoxedBool,
+) -> contextlib.AbstractContextManager[None]:
+    # When an annotation force-enables cudagraphs but the global config has them
+    # off, patch config.triton.cudagraphs for the duration of compilation,
+    # so existing codepaths that access config.triton.cudagraphs work
+    if cudagraphs.value and not config.triton.cudagraphs:
+        return config.patch({"triton.cudagraphs": True})
+    return contextlib.nullcontext()
+
+
 @dataclass(frozen=True)
 class CompilerConfigExtra:
     cudagraphs: BoxedBool
     graph_id: int
-    forward_device: BoxedDeviceIndex
+    forward_device_index: BoxedDeviceIndex
+    forward_is_cudagraph_partitioned: BoxedBool
+    cudagraphs_bwd_override: bool | None = None
 
 
-def create_compiler_config_extra(config: types.ModuleType) -> CompilerConfigExtra:
+def create_compiler_config_extra(
+    gm: GraphModule | GmWrapper,
+) -> CompilerConfigExtra:
+    """Compute state shared by the AOT forward and backward compilers."""
+    dynamo_graph_metadata = gm.meta if isinstance(gm, GraphModule) else None
+
     # Although cudagraphs may have been enabled via config, various
     # conditions (which are tested within the bowels of Inductor) may
     # force cudagraphs to be disabled.  This mutable box lets us retrieve
     # the final determination if cudagraphs actually can be used or not.
     cudagraphs = BoxedBool(config.triton.cudagraphs)
+
+    cudagraphs_bwd_override: bool | None = None
+
+    # Override cudagraphs BoxedBool based on override_cudagraphs annotation.
+    # Disabling fwd disables bwd (copying activations isn't profitable),
+    # so cudagraphs_bwd_override is only needed for fwd=True / bwd=False.
+    if (
+        dynamo_graph_metadata is not None
+        and (annotation := dynamo_graph_metadata.get("cudagraph_annotation"))
+        is not None
+    ):
+        skip_reason = get_wrapper_cudagraph_skip_reason()
+        if annotation.fwd and skip_reason:
+            log.warning("ignoring override_cudagraphs annotation: %s", skip_reason)
+        elif annotation.fwd is not None and annotation.fwd != config.triton.cudagraphs:
+            cudagraphs = BoxedBool(annotation.fwd)
+            if annotation.fwd:
+                cudagraphs_log.info(
+                    "enabling cudagraphs due to override_cudagraphs annotation"
+                )
+            else:
+                log_cudagraph_skip_and_bump_counter(
+                    "disabling cudagraphs due to override_cudagraphs annotation"
+                )
+
+        # bwd override only matters when fwd enables cudagraphs but bwd
+        # explicitly disables them.
+        if cudagraphs.value and annotation.bwd is not None and not annotation.bwd:
+            cudagraphs_bwd_override = annotation.bwd
+            log_cudagraph_skip_and_bump_counter(
+                "disabling cudagraphs for backward due to override_cudagraphs annotation"
+            )
 
     # TODO: The modern style is to use CompileId from TracingContext to
     # identify Inductor compilation.  However, this CompileId cannot
@@ -2278,12 +2952,19 @@ def create_compiler_config_extra(config: types.ModuleType) -> CompilerConfigExtr
     graph_id = next(_graph_counter)
 
     # See [Backward Generation Handling]
-    forward_device = BoxedDeviceIndex(None)
+    forward_device_index = BoxedDeviceIndex(None)
+
+    # Set by the forward compilation when it is partitioned for CUDA graphs.
+    # The backward reads this to decide whether saved tensors can be assumed
+    # to have fixed addresses.
+    forward_is_cudagraph_partitioned = BoxedBool(False)
 
     return CompilerConfigExtra(
         cudagraphs=cudagraphs,
         graph_id=graph_id,
-        forward_device=forward_device,
+        forward_device_index=forward_device_index,
+        cudagraphs_bwd_override=cudagraphs_bwd_override,
+        forward_is_cudagraph_partitioned=forward_is_cudagraph_partitioned,
     )
 
 
@@ -2322,6 +3003,23 @@ def compile_fx_forward(
             ),
         )
 
+        # Snapshot stack traces on the output node before passes run,
+        # as later passes may strip stack_trace from individual nodes.
+        output = output_node(gm)
+        output.meta["output_stack_traces"] = [
+            (
+                arg.meta.get("stack_trace")
+                if isinstance(arg, torch.fx.node.Node)
+                else None
+            )
+            for arg in output.args[0]  # type: ignore[union-attr]
+        ]
+
+        # Record original output strides BEFORE joint_graph_passes, because
+        # pad_mm (run as part of joint_graph_passes) can introduce views with
+        # padded strides that would be incorrectly captured as "original".
+        _recursive_record_original_output_strides(gm)
+
         inputs_devices = get_inputs_devices(example_inputs, gm)
         gm = _recursive_joint_graph_passes(gm, input_device=next(iter(inputs_devices)))
 
@@ -2341,20 +3039,28 @@ def compile_fx_forward(
     )
 
     model_outputs_node = output_node(gm)
-    if config.keep_output_stride:
+    clone_live_user_outputs = _cudagraph_trees_clone_live_user_outputs()
+    model_outputs = None
+    user_visible_output_idxs: list[int] = []
+    context = torch._guards.TracingContext.try_get()
+    fw_metadata = (
+        context.fw_metadata if context is not None and not is_inference else None
+    )
+    if config.keep_output_stride or clone_live_user_outputs:
         model_outputs = pytree.arg_tree_leaves(*model_outputs_node.args)
         num_model_outputs = len(model_outputs)
 
-        context = torch._guards.TracingContext.try_get()
         # See Note [User Outputs in the inductor graph]
-        if context is not None and context.fw_metadata and not is_inference:
-            original_output_start_index = (
-                context.fw_metadata.num_mutated_inp_runtime_indices
-            )
+        if fw_metadata is not None:
+            original_output_start_index = fw_metadata.num_mutated_inp_runtime_indices
         else:
             original_output_start_index = 0
 
-        assert num_orig_model_outputs <= num_model_outputs
+        if num_orig_model_outputs > num_model_outputs:
+            raise AssertionError(
+                f"Expected num_orig_model_outputs ({num_orig_model_outputs}) "
+                f"<= num_model_outputs ({num_model_outputs})"
+            )
 
         # Note [User Outputs in the inductor graph]
         # We makes the following assumption
@@ -2372,30 +3078,72 @@ def compile_fx_forward(
         orig_output_end_idx = original_output_start_index + num_orig_model_outputs
         # Sanity check: we are about to splice out the "user" outputs from the full set
         # of "graph" outputs. Make sure we're within bounds.
-        assert orig_output_end_idx <= num_model_outputs
+        if orig_output_end_idx > num_model_outputs:
+            raise AssertionError(
+                f"Expected orig_output_end_idx ({orig_output_end_idx}) "
+                f"<= num_model_outputs ({num_model_outputs})"
+            )
 
-        model_outputs_node.meta["user_visible_output_idxs"] = [
+        user_visible_output_idxs = [
             idx
             for idx in range(original_output_start_index, orig_output_end_idx)
             if isinstance(model_outputs[idx], torch.fx.Node)
         ]
-    else:
-        model_outputs_node.meta["user_visible_output_idxs"] = []
+
+    # AOTAutograd regenerates output aliases using both output and base layouts.
+    if fw_metadata is not None:
+        num_mutated_inputs = fw_metadata.num_mutated_inp_runtime_indices
+        intermediate_base_start = num_mutated_inputs + fw_metadata.num_outputs
+        user_visible_output_idxs.extend(
+            range(
+                intermediate_base_start,
+                intermediate_base_start + fw_metadata.num_intermediate_bases,
+            )
+        )
+        alias_of_output = OutputType.alias_of_intermediate_base_is_user_output
+        alias_types = (
+            OutputType.alias_of_intermediate,
+            OutputType.alias_of_intermediate_save_as_output,
+            alias_of_output,
+        )
+        for idx, info in enumerate(fw_metadata.output_info):
+            if info.output_type in alias_types:
+                output_idx = num_mutated_inputs + idx
+                if output_idx not in user_visible_output_idxs:
+                    user_visible_output_idxs.append(output_idx)
+            if info.output_type == alias_of_output:
+                if info.base_idx is None:
+                    raise AssertionError("Expected a user output base index")
+                base_idx = num_mutated_inputs + info.base_idx
+                if base_idx not in user_visible_output_idxs:
+                    user_visible_output_idxs.append(base_idx)
+
+    model_outputs_node.meta["user_visible_output_idxs"] = user_visible_output_idxs
 
     # We also mark the invoke_subgraph outputs as user_visible to
     # force the outputs of invoke_subgraph subgraph to follow the
     # original strides
     _recursive_record_user_visible_output_idxs(gm)
 
-    return inner_compile(
+    result = inner_compile(
         gm,
         example_inputs,
         static_input_idxs=get_static_input_idxs(fixed),
         cudagraphs=compiler_config_extra.cudagraphs,
         graph_id=compiler_config_extra.graph_id,
         is_inference=is_inference,
-        boxed_forward_device_index=compiler_config_extra.forward_device,
+        boxed_forward_device_index=compiler_config_extra.forward_device_index,
     )
+
+    if (
+        not is_inference
+        and isinstance(result, CompiledFxGraph)
+        and result.partition_maps
+        and result.has_uncaptured_partition
+    ):
+        compiler_config_extra.forward_is_cudagraph_partitioned.value = True
+
+    return result
 
 
 def compile_fx_backward(
@@ -2428,6 +3176,38 @@ def compile_fx_backward(
             model_outputs_node.meta["user_visible_output_idxs"] = []
 
         fixed = count_tangents(gm)
+
+        # Check if cudagraphs should be overridden for backward via annotation
+        cudagraphs = compiler_config_extra.cudagraphs
+        if compiler_config_extra.cudagraphs_bwd_override is not None:
+            cudagraphs = BoxedBool(compiler_config_extra.cudagraphs_bwd_override)
+
+        # Static backward inputs (see Note: [static_input_idxs semantics])
+        # are the saved tensors, minus two over-approximations of the
+        # name-based classification:
+        # 1. When the forward was partitioned, saved activations from inline
+        #    code between partitions are NOT at fixed addresses; keep only
+        #    "primals_*" (get_static_bw_input_idxs).
+        # 2. A saved-for-backward plain user input is a "primals_*" but gets
+        #    a fresh tensor every call; the partitioner stamps
+        #    meta["is_static_input"] to demote it to the runtime
+        #    copy_if_misaligned treatment. Unstamped placeholders default to
+        #    static, preserving the name-based classification.
+        if compiler_config_extra.forward_is_cudagraph_partitioned.value:
+            candidate_idxs: Sequence[int] = get_static_bw_input_idxs(gm)
+        else:
+            candidate_idxs = range(fixed)
+        placeholders = gm.graph.find_nodes(op="placeholder")
+        static_input_idxs = [
+            i
+            for i in candidate_idxs
+            if placeholders[i].meta.get("is_static_input", True)
+        ]
+
+        # Record AOT output strides before fake_tensor_prop in compile_fx_inner,
+        # which can already be channels-last for convolution_backward (#197514).
+        _recursive_record_original_output_strides(gm)
+
         with (
             config.patch(get_cpp_wrapper_config())
             if config.cpp_wrapper
@@ -2436,11 +3216,11 @@ def compile_fx_backward(
             return inner_compile(
                 gm,
                 example_inputs,
-                static_input_idxs=list(range(fixed)),
-                cudagraphs=compiler_config_extra.cudagraphs,
+                static_input_idxs=static_input_idxs,
+                cudagraphs=cudagraphs,
                 is_backward=True,
                 graph_id=compiler_config_extra.graph_id,
-                boxed_forward_device_index=compiler_config_extra.forward_device,
+                boxed_forward_device_index=compiler_config_extra.forward_device_index,
             )
 
 
@@ -2472,7 +3252,7 @@ def run_pre_grad_passes(
     )
     torch._inductor.debug._pre_grad_graph_id = id(model_.graph)
 
-    if config.trace.provenance_tracking_level == 1:
+    if config.effective_provenance_tracking_level() == 1:
         for node in model_.graph.nodes:
             if node.stack_trace:
                 torch._inductor.debug._inductor_pre_grad_node_stack_trace[node.name] = (
@@ -2494,13 +3274,29 @@ def run_pre_grad_passes(
     return model_
 
 
+@dataclass(frozen=True)
+class _ConstantDecompTable(Generic[_P, _T]):
+    """
+    Picklable wrapper around a user-supplied decomposition dict.
+
+    This module-level class is addressable as (module, qualname), so pickle can
+    serialize an instance by reducing its single field.
+    """
+
+    table: dict[OpOverload, Callable[_P, _T]]
+
+    def __call__(self) -> dict[OpOverload, Callable[_P, _T]]:
+        return self.table
+
+
 def compile_fx(
     model_: GraphModule,
     example_inputs_: Sequence[InputType],
     inner_compile: Callable[..., OutputCode] = compile_fx_inner,
-    config_patches: Optional[dict[str, Any]] = None,
-    decompositions: Optional[dict[OpOverload, Callable[..., Any]]] = None,
+    config_patches: dict[str, Any] | None = None,
+    decompositions: dict[OpOverload, Callable[..., Any]] | None = None,
     ignore_shape_env: bool = False,
+    compile_region_name: str | None = None,
 ) -> CompileFxOutput:
     """
     Main entry point for compiling given FX graph.  Despite the fact that this
@@ -2510,9 +3306,24 @@ def compile_fx(
     function orchestrates end-to-end compilation for the inductor backend when
     you use :func:`torch.compile`.
 
+    Entries of ``config_patches`` of the form ``"<device>.<key>"`` are
+    patched onto that device's ``device_custom_config`` module instead of
+    ``torch._inductor.config``.
+
     NB: This function TAKES OWNERSHIP of the input ``model_`` and can potentially
     mutate it!  Make a copy if you need to preserve the original GraphModule.
     """
+    if decompositions is not None:
+        get_decomp_fn: Callable[..., dict[Any, Callable[..., Any]]] = (
+            _ConstantDecompTable(decompositions)
+        )
+    else:
+        get_decomp_fn = select_decomp_table
+
+    from torch.compiler._no_compile import check_compilation_allowed
+
+    check_compilation_allowed("Inductor graph compilation")
+
     # Some arguments trigger a recursive call to compile_fx.  Handle these
     # short circuits first, before anything else
 
@@ -2523,24 +3334,45 @@ def compile_fx(
         return model_
 
     if config_patches:
-        with config.patch(config_patches):
+        with patch_compile_options(config_patches):
             return compile_fx(
                 model_,
                 example_inputs_,
                 # need extra layer of patching as backwards is compiled out of scope
-                inner_compile=config.patch(config_patches)(inner_compile),
+                inner_compile=patch_compile_options(config_patches)(inner_compile),
                 decompositions=decompositions,
                 ignore_shape_env=ignore_shape_env,
+                compile_region_name=compile_region_name,
             )
 
-    # Wake up the AsyncCompile subproc pool as early as possible (if there's cuda).
+    # Keep region names out of graph_kwargs so they don't perturb FX cache keys.
+    inner_compile = functools.partial(
+        inner_compile,
+        compile_region_name=compile_region_name,
+    )
+
+    # Wake up the AsyncCompile subproc pool as early as possible (if the graph uses Triton).
     if any(
-        isinstance(e, torch.Tensor) and e.device.type in ("cuda", "xpu")
-        for e in example_inputs_
+        isinstance(e, torch.Tensor) and is_triton(e.device) for e in example_inputs_
     ):
         torch._inductor.async_compile.AsyncCompile.wakeup()
 
     if config.cpp_wrapper or config.fx_wrapper:
+        from torch.fx.experimental.proxy_tensor import _coor_enabled
+
+        if _coor_enabled():
+            # cpp_wrapper/AOTInductor bakes the compile-time device index into the C++
+            # device guard, and fx_wrapper's device-context codegen is a no-op (see
+            # wrapper_fxir.py); neither is rank-portable, so refuse rather than silently
+            # emit a non-portable artifact.
+            #
+            # cudagraphs is not refused: CompiledFxGraph.device_index() resolves its
+            # device at load time, so the shared artifact carries no rank's index.
+            raise RuntimeError(
+                "compile-on-one-rank (device-as-parameter) is not supported with "
+                "cpp_wrapper/AOTInductor or fx_wrapper: the device guard bakes the "
+                "compile-time device index, which is not rank-portable."
+            )
         from torch._export.non_strict_utils import _fakify_script_objects
 
         cpp_wrapper_config = config.cpp_wrapper
@@ -2571,16 +3403,18 @@ def compile_fx(
                         cpp_wrapper=cpp_wrapper_config,
                         fx_wrapper=fx_wrapper_config,
                     ),
-                    decompositions=decompositions,
                     ignore_shape_env=ignore_shape_env,
+                    get_decomp_fn=get_decomp_fn,
+                    compile_region_name=compile_region_name,
                 )
 
     return _maybe_wrap_and_compile_fx_main(
         model_,
         example_inputs_,
         inner_compile,
-        decompositions,
         ignore_shape_env,
+        get_decomp_fn=get_decomp_fn,
+        compile_region_name=compile_region_name,
     )
 
 
@@ -2603,7 +3437,10 @@ def _extract_inputs_from_exported_gm(
         # Validate devices before switching to fake tensors.
         for idx, fi, i in zip(count(), fake_inputs, example_inputs_):
             if fi is not None and isinstance(fi, torch.Tensor):
-                assert isinstance(i, torch.Tensor)
+                if not isinstance(i, torch.Tensor):
+                    raise AssertionError(
+                        f"Expected example input at position #{idx} to be a Tensor, got {type(i)}"
+                    )
                 if fi.device != i.device:
                     raise ValueError(
                         f"Device mismatch between fake input and example input at position #{idx}: "
@@ -2619,8 +3456,10 @@ def _maybe_wrap_and_compile_fx_main(
     model_: GraphModule,
     example_inputs_: Sequence[InputType],
     inner_compile: Callable[..., OutputCode],
-    decompositions: Optional[dict[OpOverload, Callable[..., Any]]],
     ignore_shape_env: bool,
+    *,
+    get_decomp_fn: Callable[..., dict[Any, Callable[..., Any]]] = select_decomp_table,
+    compile_region_name: str | None = None,
 ) -> CompileFxOutput:
     """
     Part of compile_fx, called after patching configs.
@@ -2634,8 +3473,9 @@ def _maybe_wrap_and_compile_fx_main(
     compile_gm = functools.partial(
         _maybe_wrap_and_compile_fx_main,
         inner_compile=inner_compile,
-        decompositions=decompositions,
         ignore_shape_env=ignore_shape_env,
+        get_decomp_fn=get_decomp_fn,
+        compile_region_name=compile_region_name,
     )
     if not graph_returns_tuple(model_):
         return make_graph_return_tuple(model_, example_inputs_, compile_gm)
@@ -2656,8 +3496,9 @@ def _maybe_wrap_and_compile_fx_main(
         model_,
         example_inputs_,
         inner_compile,
-        decompositions,
         ignore_shape_env,
+        get_decomp_fn=get_decomp_fn,
+        compile_region_name=compile_region_name,
     )
 
 
@@ -2665,8 +3506,10 @@ def _compile_fx_main(
     model_: GraphModule,
     example_inputs_: Sequence[InputType],
     inner_compile: Callable[..., OutputCode],
-    decompositions: Optional[dict[OpOverload, Callable[..., Any]]],
     ignore_shape_env: bool,
+    *,
+    get_decomp_fn: Callable[..., dict[Any, Callable[..., Any]]] = select_decomp_table,
+    compile_region_name: str | None = None,
 ) -> CompileFxOutput:
     """
     Main part of compile_fx, called after wrapping is done.
@@ -2684,27 +3527,28 @@ def _compile_fx_main(
         _use_lazy_graph_module(dynamo_config.use_lazy_graph_module),
         enable_python_dispatcher(),
         torch.fx.traceback.preserve_node_meta(
-            config.trace.provenance_tracking_level == 1
+            config.effective_provenance_tracking_level() == 1
         ),
         torch._inductor.debug.reset_provenance_globals(),
     ):
-        # Pre-grad passes cannot be run if we weren't given a GraphModule.
-        # Dynamo will always produce a GraphModule, but this handles cases
-        # where a user directly passes a plain Module with the intention of
-        # having AOTAutograd trace it.
-        # TODO: Get rid of this?
-        if isinstance(model_, GraphModule):
-            model_ = run_pre_grad_passes(model_, example_inputs_)
+        # Note: Pre-grad passes are now run inside aot_module_simplified (via the
+        # pre_grad_passes callback) after the cache lookup.
 
-        assert not config._raise_error_for_testing
+        if config._raise_error_for_testing:
+            raise AssertionError("config._raise_error_for_testing is set")
 
         num_example_inputs = len(example_inputs_)
 
-        compiler_config_extra = create_compiler_config_extra(config)
+        compiler_config_extra = create_compiler_config_extra(model_)
 
-        decompositions = (
-            decompositions if decompositions is not None else select_decomp_table()
-        )
+        # Load device backends (privateuse1 vendors) before the decomposition
+        # table is snapshotted below: _inductor_backend_init may register
+        # decompositions, custom passes, and codegen backends, all of which are
+        # consumed from this point on.
+        init_backend_registration()
+
+        decompositions = get_decomp_fn()
+        inner_compile = functools.partial(inner_compile, get_decomp_fn=get_decomp_fn)
 
         def fw_compiler_base(
             gm: GraphModule,
@@ -2737,9 +3581,7 @@ def _compile_fx_main(
                 dynamo_model=model_,
                 num_example_inputs=num_example_inputs,
                 inner_compile=inner_compile,
-                cudagraphs=compiler_config_extra.cudagraphs,
-                graph_id=compiler_config_extra.graph_id,
-                forward_device=compiler_config_extra.forward_device,
+                compiler_config_extra=compiler_config_extra,
             )
         else:
             inference_compiler = functools.partial(fw_compiler_base, is_inference=True)
@@ -2763,9 +3605,9 @@ def _compile_fx_main(
 
         bw_compiler = SerializableAOTDispatchCompiler(OutputCode, bw_compiler)
 
-        fake_mode = detect_fake_mode(
-            example_inputs_
-        ) or torch._subclasses.FakeTensorMode(allow_non_fake_inputs=True)
+        fake_mode = detect_fake_mode(example_inputs_) or FakeTensorMode(
+            allow_non_fake_inputs=True
+        )
         tracing_context = (
             torch._guards.TracingContext.try_get()
             or torch._guards.TracingContext(fake_mode)
@@ -2775,6 +3617,12 @@ def _compile_fx_main(
             from .utils import is_valid_aoti_model_name
 
             is_valid_aoti_model_name()
+
+            # Pre-grad passes for the aot_autograd path are run inside
+            # aot_module_simplified after the cache lookup.  The
+            # aot_export_module path doesn't use that cache so run them here.
+            if isinstance(model_, GraphModule):
+                model_ = run_pre_grad_passes(model_, example_inputs_)
 
             with functorch_config.patch(
                 unlift_effect_tokens=True,
@@ -2786,7 +3634,10 @@ def _compile_fx_main(
                     trace_joint=False,
                     decompositions=decompositions,
                 )
-                assert isinstance(gm, GraphModule)
+                if not isinstance(gm, GraphModule):
+                    raise AssertionError(
+                        f"Expected GraphModule from aot_export_module, got {type(gm)}"
+                    )
                 from torch._export.utils import _detect_fake_mode_from_gm
 
                 fake_mode = _detect_fake_mode_from_gm(gm)  # type: ignore[assignment]
@@ -2800,11 +3651,14 @@ def _compile_fx_main(
                     if node.op == "get_attr" and "val" not in node.meta:
                         target = attrgetter(node.target)(gm)
                         if isinstance(target, torch.Tensor):
-                            assert fake_mode is not None
+                            if fake_mode is None:
+                                raise AssertionError(
+                                    "Expected fake_mode to be set for get_attr tensor node"
+                                )
                             node.meta["val"] = fake_mode.from_tensor(
                                 target, static_shapes=True
                             )
-                        elif isinstance(target, torch.ScriptObject) or is_opaque_type(
+                        elif isinstance(target, torch.ScriptObject) or is_custom_class(
                             type(target)
                         ):
                             node.meta["val"] = (
@@ -2847,21 +3701,22 @@ def _compile_fx_main(
             ),
         ):
             try:
-                return aot_autograd(
+                return dynamo_common.aot_autograd(
                     fw_compiler=fw_compiler,
                     bw_compiler=bw_compiler,
                     inference_compiler=inference_compiler,
                     decompositions=decompositions,
                     partition_fn=partition_fn,
                     keep_inference_input_mutations=True,
-                    cudagraphs=compiler_config_extra.cudagraphs,
-                    boxed_forward_device_index=compiler_config_extra.forward_device,
+                    compiler_config_extra=compiler_config_extra,
                     ignore_shape_env=ignore_shape_env,
+                    pre_grad_passes=run_pre_grad_passes,
+                    compile_region_name=compile_region_name,
                 )(model_, example_inputs_)
             except ShortenTraceback as e:
                 # We will also shorten the traceback inside dynamo.
                 # This is only useful if inductor is called directly with an FX graph.
-                raise e.remove_dynamo_frames() from None  # see TORCHDYNAMO_VERBOSE=1
+                raise e.remove_dynamo_frames() from None
 
 
 def graph_returns_tuple(gm: GraphModule) -> bool:
@@ -2897,7 +3752,9 @@ def make_graph_return_tuple(
     with gm.graph.inserting_before(node):
         gm.graph.output(rv)
     gm.graph.erase_node(node)
-    assert graph_returns_tuple(gm)
+    gm.recompile()
+    if not graph_returns_tuple(gm):
+        raise AssertionError("Expected graph to return a tuple")
 
     compiled_fn = compile_gm(gm, inputs)
 
@@ -2931,11 +3788,11 @@ def handle_dynamo_export_graph(
 
 
 def _check_triton_bf16_support(graph: GraphLowering) -> None:
-    def warn_and_skip(device: Optional[torch.device]) -> Never:
+    def warn_and_skip(device: torch.device | None) -> Never:
         from torch._dynamo.exc import SkipFrame
 
-        assert device is not None
-
+        if device is None:
+            raise AssertionError("Expected device to be set for bf16 support check")
         device_interface = get_interface_for_device(device.type)
         device_props = device_interface.get_device_properties(device)
         warnings.warn(
@@ -2953,8 +3810,6 @@ def _check_triton_bf16_support(graph: GraphLowering) -> None:
             or node.get_dtype() != torch.bfloat16
         ):
             continue
-        # Print warning and skip frame if attempting to compile for bfloat16
-        # on device without hardware support for dtype
         device_interface = get_interface_for_device(device_type)
         if device_interface.is_bf16_supported(including_emulation=False):
             return
@@ -2963,10 +3818,10 @@ def _check_triton_bf16_support(graph: GraphLowering) -> None:
 
 def _aoti_flatten_inputs(
     gm: torch.fx.GraphModule,
-    args: Union[list[Any], tuple[Any, ...]],
-    kwargs: Optional[dict[str, Any]] = None,
+    args: list[Any] | tuple[Any, ...],
+    kwargs: dict[str, Any] | None = None,
     *,
-    options: Optional[dict[str, Any]] = None,
+    options: dict[str, Any] | None = None,
 ) -> tuple[list[Any], dict[str, Any]]:
     """
     Flatten the inputs to the graph module and return the flat inputs and options.
@@ -2975,11 +3830,12 @@ def _aoti_flatten_inputs(
     # pyrefly: ignore [missing-module-attribute]
     from .compile_fx import graph_returns_tuple
 
-    assert graph_returns_tuple(gm), (
-        "Graph output must be a tuple(). This is so that we can avoid "
-        "pytree processing of the outputs. Please change the module to "
-        "have tuple outputs."
-    )
+    if not graph_returns_tuple(gm):
+        raise AssertionError(
+            "Graph output must be a tuple(). This is so that we can avoid "
+            "pytree processing of the outputs. Please change the module to "
+            "have tuple outputs."
+        )
 
     # We will serialize the pytree info into the .so as constant strings
     in_spec = None
@@ -3025,7 +3881,7 @@ def _aoti_flatten_inputs(
     ]
 
     if in_spec is not None and received_spec != in_spec:
-        raise ValueError(  # noqa: B904
+        raise ValueError(
             "Trying to flatten user inputs with exported input tree spec: \n"
             f"{in_spec}\n"
             "but actually got inputs with tree spec of: \n"
@@ -3045,3 +3901,73 @@ def _aoti_flatten_inputs(
         }
     )
     return flat_example_inputs, options
+
+
+def autograd_cache_key(
+    graph,
+    example_inputs,
+    ignore_shape_env: bool,
+    decompositions=None,
+):
+    if config.cpp_wrapper or config.fx_wrapper:
+        raise RuntimeError(
+            "autograd_cache_key is not supported with cpp_wrapper or fx_wrapper"
+        )
+
+    decompositions = (
+        decompositions if decompositions is not None else select_decomp_table()
+    )
+    # compile_fx applies these graph transforms before reaching _compile_fx_main.
+    # Neither occurs on the torch.compile/Dynamo path (which always produces
+    # tuple-returning, pre-flattened graphs). Not supported by this API.
+    if isinstance(graph, GraphModule) and not graph_returns_tuple(graph):
+        raise NotImplementedError(
+            "autograd_cache_key does not support graphs that don't return a tuple"
+        )
+    if any(isinstance(x, (list, tuple, dict)) for x in example_inputs):
+        raise NotImplementedError(
+            "autograd_cache_key does not support nested container inputs"
+        )
+
+    compiler_config_extra = create_compiler_config_extra(graph)
+
+    # These context managers replicate the ones that _compile_fx_main sets up
+    # before calling aot_autograd, so that the config snapshot captured by
+    # autograd_cache_key is identical to a real compile_fx run:
+    #   _compile_fx_main outer with-block: _use_lazy_graph_module,
+    #       enable_python_dispatcher, preserve_node_meta,
+    #       reset_provenance_globals
+    #   _compile_fx_main aot_autograd with-block: V.set_fake_mode,
+    #       torch._guards.tracing, compiled_autograd._disable,
+    #       functorch_config.patch
+
+    fake_mode = detect_fake_mode(example_inputs) or FakeTensorMode(
+        allow_non_fake_inputs=True
+    )
+    tracing_context = (
+        torch._guards.TracingContext.try_get()
+        or torch._guards.TracingContext(fake_mode)
+    )
+
+    with (
+        functorch_config.patch(
+            unlift_effect_tokens=True, selective_decompose=config.selective_decompose
+        ),
+        _use_lazy_graph_module(dynamo_config.use_lazy_graph_module),
+        enable_python_dispatcher(),
+        torch.fx.traceback.preserve_node_meta(
+            config.effective_provenance_tracking_level() == 1
+        ),
+        torch._inductor.debug.reset_provenance_globals(),
+        V.set_fake_mode(fake_mode),
+        torch._guards.tracing(tracing_context),
+        compiled_autograd._disable(),
+    ):
+        return aot_autograd.autograd_cache_key(
+            graph,
+            example_inputs,
+            ignore_shape_env=ignore_shape_env,
+            decompositions=decompositions,
+            compiler_config_extra=compiler_config_extra,
+            keep_inference_input_mutations=True,
+        )

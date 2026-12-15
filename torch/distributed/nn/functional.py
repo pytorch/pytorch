@@ -1,4 +1,12 @@
 # mypy: allow-untyped-defs
+"""
+.. warning::
+    ``torch.distributed.nn.functional`` is deprecated. Use
+    :mod:`torch.distributed.functional_collectives` instead.
+"""
+
+import warnings
+
 import torch
 import torch.distributed as dist
 from torch.autograd import Function
@@ -7,6 +15,31 @@ from torch.autograd import Function
 # USE_DISTRIBUTED compile flag. Make sure they raise import error
 # if we're trying to use them.
 from torch.distributed import group, ReduceOp
+
+
+def _not_supported_under_compile(name, *, suggestion=None, note=None):
+    msg = (
+        f"torch.distributed.nn.functional.{name} is not supported under torch.compile."
+    )
+    if suggestion:
+        msg += f" Use {suggestion} instead."
+    if note:
+        msg += f" Note: {note}"
+    raise RuntimeError(msg)
+
+
+def _deprecated(name, suggestion, *, note=None):
+    msg = (
+        f"torch.distributed.nn.functional.{name} is deprecated, "
+        f"use {suggestion} instead."
+    )
+    if note:
+        msg += f" Note: {note}"
+    warnings.warn(
+        msg,
+        category=FutureWarning,
+        stacklevel=3,
+    )
 
 
 def broadcast(tensor, src, group=group.WORLD):
@@ -26,6 +59,12 @@ def broadcast(tensor, src, group=group.WORLD):
         Tensor: Received tensor from the broadcast op.
 
     """
+    if torch.compiler.is_compiling():
+        _not_supported_under_compile(
+            "broadcast",
+            suggestion="torch.distributed.functional_collectives.broadcast",
+        )
+    _deprecated("broadcast", "torch.distributed.functional_collectives.broadcast")
     return _Broadcast.apply(src, group, tensor)
 
 
@@ -41,6 +80,21 @@ def gather(tensor, dst=0, group=group.WORLD):
     Returns:
         tuple[Tensor]: List of appropriately-sized tensors with the gathered data.
     """
+    note = (
+        "dst is a group-local rank, group is required, and the output is a single "
+        "tensor concatenated along dim 0."
+    )
+    if torch.compiler.is_compiling():
+        _not_supported_under_compile(
+            "gather",
+            suggestion="torch.distributed.functional_collectives.gather_single",
+            note=note,
+        )
+    _deprecated(
+        "gather",
+        "torch.distributed.functional_collectives.gather_single",
+        note=note,
+    )
     return _Gather.apply(dst, group, tensor)
 
 
@@ -53,7 +107,7 @@ def scatter(tensors, src=0, group=group.WORLD):
 
     Arguments:
         tensors (list[Tensor]): List of tensors to scatter on the source rank.
-            Receivers must pass ``None`.
+            Receivers must pass ``None``.
         src (int, optional): Source rank (default is 0).
         group (ProcessGroup, optional): The process group to work on.
 
@@ -61,6 +115,21 @@ def scatter(tensors, src=0, group=group.WORLD):
         Tensor: Output tensor from the scatter operation.
 
     """
+    note = (
+        "src is a group-local rank, group is required, and every rank passes a "
+        "same-shape tensor split along dim 0."
+    )
+    if torch.compiler.is_compiling():
+        _not_supported_under_compile(
+            "scatter",
+            suggestion="torch.distributed.functional_collectives.scatter_single",
+            note=note,
+        )
+    _deprecated(
+        "scatter",
+        "torch.distributed.functional_collectives.scatter_single",
+        note=note,
+    )
     return _Scatter.apply(src, group, *tensors)
 
 
@@ -69,6 +138,11 @@ def reduce(tensor, dst, op=ReduceOp.SUM, group=group.WORLD):
     Reduces the tensor data across all machines.
 
     Only the process with rank ``dst`` is going to receive the final result.
+
+    .. warning::
+        The backward broadcasts the gradient from ``dst`` and is only correct
+        for ``ReduceOp.SUM``. Gradients of the outputs on other ranks are
+        ignored.
 
     Arguments:
         tensor (Tensor): Input of the collective.
@@ -82,12 +156,31 @@ def reduce(tensor, dst, op=ReduceOp.SUM, group=group.WORLD):
         Tensor: Output of the collective.
 
     """
+    note = (
+        "dst is a group-local rank, op is renamed to reduceOp, reduceOp and group "
+        "are required, and non-dst ranks return zeros."
+    )
+    if torch.compiler.is_compiling():
+        _not_supported_under_compile(
+            "reduce",
+            suggestion="torch.distributed.functional_collectives.reduce",
+            note=note,
+        )
+    _deprecated(
+        "reduce",
+        "torch.distributed.functional_collectives.reduce",
+        note=note,
+    )
     return _Reduce.apply(dst, op, group, tensor)
 
 
 def reduce_scatter(output, input_list, op=ReduceOp.SUM, group=group.WORLD):
     """
     Reduces, then scatters a list of tensors to all processes in a group.
+
+    .. warning::
+        The backward all-gathers the gradient and is only correct for
+        ``ReduceOp.SUM``.
 
     Arguments:
         output (Tensor): Output tensor.
@@ -101,6 +194,15 @@ def reduce_scatter(output, input_list, op=ReduceOp.SUM, group=group.WORLD):
         Tensor: Output of the collective.
 
     """
+    if torch.compiler.is_compiling():
+        _not_supported_under_compile(
+            "reduce_scatter",
+            suggestion="torch.distributed.functional_collectives.reduce_scatter_single",
+        )
+    _deprecated(
+        "reduce_scatter",
+        "torch.distributed.functional_collectives.reduce_scatter_single",
+    )
     return _Reduce_Scatter.apply(op, group, output, *input_list)
 
 
@@ -116,6 +218,14 @@ def all_gather(tensor, group=group.WORLD):
         tuple([Tensor]): Output of the collective.
 
     """
+    if torch.compiler.is_compiling():
+        _not_supported_under_compile(
+            "all_gather",
+            suggestion="torch.distributed.functional_collectives.all_gather_single",
+        )
+    _deprecated(
+        "all_gather", "torch.distributed.functional_collectives.all_gather_single"
+    )
     return _AllGather.apply(group, tensor)
 
 
@@ -132,7 +242,7 @@ def _all_gather_base(output_tensor, input_tensor, group=group.WORLD):
 
     Examples:
         >>> # All tensors below are of torch.int64 dtype.
-        >>> # We have 2 process groups, 2 ranks.
+        >>> # We have 2 ranks.
         >>> # xdoctest: +SKIP("incorrect want text")
         >>> output_tensor = torch.zeros(2, dtype=torch.int64)
         >>> output_tensor
@@ -152,6 +262,14 @@ def _all_gather_base(output_tensor, input_tensor, group=group.WORLD):
         is correctly sized.
 
     """
+    if torch.compiler.is_compiling():
+        _not_supported_under_compile(
+            "_all_gather_base",
+            suggestion="torch.distributed.functional_collectives.all_gather_single",
+        )
+    _deprecated(
+        "_all_gather_base", "torch.distributed.functional_collectives.all_gather_single"
+    )
     return _AllGatherBase.apply(output_tensor, input_tensor, group)
 
 
@@ -168,6 +286,14 @@ def all_to_all(output_tensor_list, input_tensor_list, group=group.WORLD):
         tuple([Tensor]): Output of the collective.
 
     """
+    if torch.compiler.is_compiling():
+        _not_supported_under_compile(
+            "all_to_all",
+            suggestion="torch.distributed.functional_collectives.all_to_all_single",
+        )
+    _deprecated(
+        "all_to_all", "torch.distributed.functional_collectives.all_to_all_single"
+    )
     return _AlltoAll.apply(group, output_tensor_list, *input_tensor_list)
 
 
@@ -197,6 +323,15 @@ def all_to_all_single(
         Tensor: Output of the collective.
 
     """
+    if torch.compiler.is_compiling():
+        _not_supported_under_compile(
+            "all_to_all_single",
+            suggestion="torch.distributed.functional_collectives.all_to_all_single",
+        )
+    _deprecated(
+        "all_to_all_single",
+        "torch.distributed.functional_collectives.all_to_all_single",
+    )
     return _AlltoAllSingle.apply(
         group, output, output_split_sizes, input_split_sizes, input
     )
@@ -209,6 +344,12 @@ def all_reduce(tensor, op=ReduceOp.SUM, group=group.WORLD):
     After the call the returned tensor is going to be bitwise
     identical in all processes.
 
+    .. warning::
+        The backward all-reduces the gradient with ``op`` and is only correct
+        for ``ReduceOp.SUM`` and ``ReduceOp.AVG``. For example, for
+        ``ReduceOp.PRODUCT`` it returns the product of the gradients rather
+        than the summed gradient times the product of the other ranks' inputs.
+
     Arguments:
         tensor (Tensor): Input of the collective.
         op (optional): One of the values from
@@ -220,6 +361,12 @@ def all_reduce(tensor, op=ReduceOp.SUM, group=group.WORLD):
         Tensor: Output of the collective
 
     """
+    if torch.compiler.is_compiling():
+        _not_supported_under_compile(
+            "all_reduce",
+            suggestion="torch.distributed.functional_collectives.all_reduce",
+        )
+    _deprecated("all_reduce", "torch.distributed.functional_collectives.all_reduce")
     return _AllReduce.apply(op, group, tensor)
 
 
@@ -229,7 +376,7 @@ class _Broadcast(Function):
     def forward(ctx, src, group, tensor):
         ctx.src = src
         ctx.group = group
-        ctx.rank = dist.get_rank(group=group)
+        ctx.global_rank = dist.get_rank()
         # torch.distributed makes all the calls in place
         # we allocate new tensors to avoid this
         tensor = tensor.clone()
@@ -240,7 +387,7 @@ class _Broadcast(Function):
     # pyrefly: ignore [bad-override]
     def backward(ctx, grad_output):
         gx = _Reduce.apply(ctx.src, ReduceOp.SUM, ctx.group, grad_output)
-        if ctx.src != ctx.rank:
+        if ctx.src != ctx.global_rank:
             gx.zero_()
         return (None, None, gx)
 
@@ -277,7 +424,8 @@ class _Scatter(Function):
     def forward(ctx, src, group, *tensors):
         ctx.src = src
         ctx.group = group
-        assert all(t.size() == tensors[0].size() for t in tensors)
+        if not all(t.size() == tensors[0].size() for t in tensors):
+            raise AssertionError
         output = torch.zeros_like(tensors[0])
         if dist.get_rank(group=group) == src:
             dist.scatter(output, list(tensors), src, group=group)
@@ -346,7 +494,7 @@ class _AllGather(Function):
             gx = torch.empty_like(grad_outputs[rank])
             gx = _Reduce_Scatter.apply(ReduceOp.SUM, ctx.group, gx, *grad_outputs)
         else:
-            # As many backends doesn't support ReduceScatter, we use AlltoAll with .sum()
+            # As many backends don't support ReduceScatter, we use AlltoAll with .sum()
             # to emulate the ReduceScatter behavior
             tensor_list = [torch.empty_like(tensor) for tensor in grad_outputs]
             gxs = _AlltoAll.apply(ctx.group, tensor_list, *grad_outputs)

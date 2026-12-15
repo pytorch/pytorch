@@ -11,7 +11,7 @@ import tempfile
 import threading
 import unittest
 from collections.abc import Callable, Sequence
-from typing import Any, Optional, Union
+from typing import Any
 
 import torch
 import torch._dynamo
@@ -25,6 +25,7 @@ from torch.testing._internal.optests import (
     aot_autograd_check,
     autograd_registration_check,
     fake_check,
+    symbolic_fake_check,
 )
 
 
@@ -50,8 +51,8 @@ def safe_schema_check(
     kwargs: dict[str, Any],
     *,
     copy_inputs: bool = True,
-    rtol: Optional[float] = None,
-    atol: Optional[float] = None,
+    rtol: float | None = None,
+    atol: float | None = None,
 ) -> Any:
     if copy_inputs:
         args, kwargs = deepcopy_tensors((args, kwargs))
@@ -68,8 +69,8 @@ def safe_autograd_registration_check(
     kwargs: dict[str, Any],
     *,
     copy_inputs: bool = True,
-    rtol: Optional[float] = None,
-    atol: Optional[float] = None,
+    rtol: float | None = None,
+    atol: float | None = None,
 ) -> None:
     if pytree.tree_any_only(torch.Tensor, is_abstract, (args, kwargs)):
         return
@@ -89,14 +90,28 @@ def safe_fake_check(
     kwargs: dict[str, Any],
     *,
     copy_inputs: bool = True,
-    rtol: Optional[float] = None,
-    atol: Optional[float] = None,
+    rtol: float | None = None,
+    atol: float | None = None,
 ) -> None:
     if pytree.tree_any_only(torch.Tensor, is_abstract, (args, kwargs)):
         return None
     if copy_inputs:
         args, kwargs = deepcopy_tensors((args, kwargs))
     return fake_check(op, args, kwargs)
+
+
+def safe_symbolic_fake_check(
+    op: torch._ops.OpOverload,
+    args: tuple[Any, ...],
+    kwargs: dict[str, Any],
+    *,
+    copy_inputs: bool = True,
+    rtol: float | None = None,
+    atol: float | None = None,
+) -> None:
+    if pytree.tree_any_only(torch.Tensor, is_abstract, (args, kwargs)):
+        return None
+    return symbolic_fake_check(op, args, kwargs)
 
 
 def safe_aot_autograd_check(
@@ -106,16 +121,16 @@ def safe_aot_autograd_check(
     dynamic: bool,
     *,
     copy_inputs: bool = True,
-    rtol: Optional[float] = None,
-    atol: Optional[float] = None,
+    rtol: float | None = None,
+    atol: float | None = None,
 ) -> Any:
-    # NB: copy_inputs does nothing for aot_autograd_check: it always needs to copy
-    # inputs.
+    # NB: the copy_inputs argument to this wrapper is ignored: safe AOT checks
+    # always need to copy inputs because they run func(*args, **kwargs) multiple
+    # times.
     if pytree.tree_any_only(torch.Tensor, is_abstract, (args, kwargs)):
         return None
 
     def func(*args, **kwargs):
-        args, kwargs = pytree.tree_map_only(torch.Tensor, torch.clone, (args, kwargs))
         return op(*args, **kwargs)
 
     # aot_autograd_check runs func(*args, **kwargs) multiple times
@@ -133,6 +148,7 @@ def safe_aot_autograd_check(
         dynamic,
         check_gradients="auto",
         assert_equals_fn=assert_equals_fn,
+        copy_inputs=True,
     )
 
 
@@ -161,6 +177,12 @@ ALL_TEST_UTILS = {
     ),
 }
 
+EXPERIMENTAL_TEST_UTILS = {
+    "test_symbolic_faketensor": safe_symbolic_fake_check,
+}
+
+SUPPORTED_TEST_UTILS = ALL_TEST_UTILS | EXPERIMENTAL_TEST_UTILS
+
 GDOC = "https://docs.google.com/document/d/1Pj5HRZvdOq3xpFpbEjUZp2hBovhy7Wnxw14m6lF2154/edit"
 
 DEFAULT_TEST_UTILS = [
@@ -178,8 +200,8 @@ DEPRECATED_DEFAULT_TEST_UTILS = DEFAULT_TEST_UTILS + [
 def generate_opcheck_tests(
     testcase: Any,
     namespaces: list[str],
-    failures_dict_path: Optional[str] = None,
-    additional_decorators: Optional[dict[str, Callable]] = None,
+    failures_dict_path: str | None = None,
+    additional_decorators: dict[str, Callable] | None = None,
     test_utils: list[str] = DEFAULT_TEST_UTILS,
 ) -> None:
     """Given an existing TestCase, use the existing tests to generate
@@ -190,10 +212,13 @@ def generate_opcheck_tests(
     that intercepts ``op(*args, **kwargs)`` calls and invokes
     ``test_util(op, *args, **kwargs)``, where ``op`` is an operator.
 
-    The test_util that we support are in ALL_TEST_UTILS. They are:
+    The supported test utilities are:
     - test_schema: This runs SchemaCheckMode.
     - test_autograd_registration: This runs autograd_registration_check.
     - test_faketensor: This runs CrossRefFakeMode.
+    - test_symbolic_faketensor: Experimental. This checks that explicit
+        Meta/Fake kernels do not specialize symbolic Tensor input sizes. Size
+        constraints must use torch._check or TORCH_SYM_CHECK.
     - test_aot_dispatch_static: This runs aot_autograd_check, which:
         checks that the outputs (and gradients, if they are computable)
         are the same under eager-mode PyTorch and using AOTAutograd.
@@ -295,7 +320,7 @@ def generate_opcheck_tests(
             )
         setattr(testcase, new_method_name, new_method)
 
-    test_utils = {name: ALL_TEST_UTILS[name] for name in test_utils}
+    test_utils = {name: SUPPORTED_TEST_UTILS[name] for name in test_utils}
     for attr in test_methods:
         for prefix, tester in test_utils.items():
             construct_method(attr, prefix, tester)
@@ -332,6 +357,7 @@ def generate_tag_tests(testcase, failures_dict, additional_decorators):
             # We're about to delete the following test after Ed's PR
             # to specialize on C++ .size() calls
             if "test_aot_dispatch_static" not in test
+            and not any(test_util in test for test_util in EXPERIMENTAL_TEST_UTILS)
             and status_dict["status"] == "xfail"
         ]
         definitely_not_pt2_compliant = len(xfailed_tests) > 0
@@ -586,7 +612,7 @@ class OpCheckMode(TorchFunctionMode):
             # or if we're in a torch.compile block. Just ignore these
             # since we can't handle them and reporting them as failures
             # is too noisy.
-            pass
+            return
 
     def __torch_function__(self, func, types, args=(), kwargs=None):
         kwargs = kwargs if kwargs else {}
@@ -649,14 +675,14 @@ def should_print_better_repro() -> None:
 
 
 def opcheck(
-    op: Union[torch._ops.OpOverload, torch._ops.OpOverloadPacket, CustomOpDef],
+    op: torch._ops.OpOverload | torch._ops.OpOverloadPacket | CustomOpDef,
     args: tuple[Any, ...],
-    kwargs: Optional[dict[str, Any]] = None,
+    kwargs: dict[str, Any] | None = None,
     *,
-    test_utils: Union[str, Sequence[str]] = DEFAULT_TEST_UTILS,
+    test_utils: str | Sequence[str] = DEFAULT_TEST_UTILS,
     raise_exception: bool = True,
-    rtol: Optional[float] = None,
-    atol: Optional[float] = None,
+    rtol: float | None = None,
+    atol: float | None = None,
 ) -> dict[str, str]:
     """See torch.library.opcheck for docstring"""
 
@@ -681,16 +707,16 @@ def opcheck(
     if isinstance(test_utils, str):
         test_utils = (test_utils,)
     if not isinstance(test_utils, (tuple, list)) or not set(test_utils).issubset(
-        ALL_TEST_UTILS.keys()
+        SUPPORTED_TEST_UTILS.keys()
     ):
         raise ValueError(
             f"opcheck(op, ..., test_utils={test_utils}), expected test_utils "
-            f"to be subset of {tuple(ALL_TEST_UTILS.keys())} but it was not"
+            f"to be subset of {tuple(SUPPORTED_TEST_UTILS.keys())} but it was not"
         )
 
     results_dict = {}
     for test_util in test_utils:
-        tester = ALL_TEST_UTILS[test_util]
+        tester = SUPPORTED_TEST_UTILS[test_util]
         try:
             tester(op, args, kwargs, rtol=rtol, atol=atol)
             results_dict[test_util] = "SUCCESS"
@@ -729,7 +755,7 @@ def generate_repro(
     else:
         args_kwargs = (
             "# If you rerun your test with PYTORCH_OPCHECK_PRINT_BETTER_REPRO=1\n"
-            "# we will fill them in same (args, kwargs) as in your test\n"
+            "# we will fill in the same (args, kwargs) as in your test\n"
             "args = ()  # args to the operator\n"
             "kwargs = {}  # kwargs to the operator"
         )
@@ -817,7 +843,7 @@ class FailuresDict:
                     )
         return FailuresDict(path, dct["data"])
 
-    def _save(self, to_str=False) -> Optional[str]:
+    def _save(self, to_str=False) -> str | None:
         to_dump = {
             "_description": DESCRIPTION,
             "data": self.data,
@@ -849,7 +875,7 @@ class FailuresDict:
         test_name: str,
         status: str,
         *,
-        comment: Optional[str] = None,
+        comment: str | None = None,
     ):
         if qualname not in self.data:
             self.data[qualname] = {}

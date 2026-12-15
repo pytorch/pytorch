@@ -18,7 +18,7 @@
 
 namespace torch::nativert {
 
-inline constexpr std::array<std::string_view, 7> kSymIntOps = {
+inline constexpr auto kSymIntOps = std::to_array<std::string_view>({
     "_operator.floordiv",
     "_operator.mod",
     "torch.sym_int",
@@ -26,9 +26,9 @@ inline constexpr std::array<std::string_view, 7> kSymIntOps = {
     "torch.sym_ite",
     "torch.sym_max",
     "torch.sym_min",
-};
+});
 
-inline constexpr std::array<std::string_view, 8> kSymBoolOps = {
+inline constexpr auto kSymBoolOps = std::to_array<std::string_view>({
     "_operator.eq",
     "_operator.ne",
     "_operator.le",
@@ -37,21 +37,21 @@ inline constexpr std::array<std::string_view, 8> kSymBoolOps = {
     "_operator.gt",
     "_operator.and_",
     "torch.sym_not",
-};
+});
 
-inline constexpr std::array<std::string_view, 4> kSymFloatOps = {
+inline constexpr auto kSymFloatOps = std::to_array<std::string_view>({
     "torch._sym_sqrt",
     "math.trunc",
     "_operator.neg",
     "_operator.truediv",
-};
+});
 
-inline constexpr std::array<std::string_view, 4> kScalarBinaryOps = {
+inline constexpr auto kScalarBinaryOps = std::to_array<std::string_view>({
     "_operator.mul",
     "_operator.add",
     "_operator.sub",
     "_operator.pow",
-};
+});
 
 namespace {
 
@@ -128,21 +128,18 @@ ExecutionKernels KernelFactory::initializeNodeKernels(
 
     if (PrimKernelRegistry()->Has(target)) {
       nodeKernels.push_back(PrimKernelRegistry()->Create(target, &node));
-    } else if (c10::starts_with(
-                   node.target(), "torch.ops.higher_order.call_torchbind")) {
+    } else if (node.target().starts_with(
+                   "torch.ops.higher_order.call_torchbind")) {
       nodeKernels.push_back(std::make_unique<CallTorchBindKernel>(&node));
-    } else if (c10::starts_with(
-                   node.target(),
+    } else if (node.target().starts_with(
                    "torch.ops.higher_order.triton_kernel_wrapper_functional")) {
       nodeKernels.push_back(
           std::make_unique<TritonKernel>(&node, pytorchStreamReader.get()));
     } else if (
-        c10::starts_with(
-            node.target(),
+        node.target().starts_with(
             "torch.ops.higher_order.auto_functionalized") ||
-        c10::starts_with( // TODO Remove this condition once the old
-                          // pt2 archives are expired.
-            node.target(),
+        node.target().starts_with( // TODO Remove this condition once the old
+                                   // pt2 archives are expired.
             "torch._higher_order_ops.auto_functionalize.auto_functionalized")) {
       nodeKernels.push_back(
           std::make_unique<UnsafeAutoFunctionalizeKernel>(&node));
@@ -167,7 +164,7 @@ ExecutionKernels KernelFactory::initializeNodeKernels(
             std::end(kScalarBinaryOps),
             node.target()) != std::end(kScalarBinaryOps)) {
       nodeKernels.push_back(std::make_unique<ScalarBinaryOpKernel>(&node));
-    } else if (c10::starts_with(node.target(), "torch.ops.higher_order")) {
+    } else if (node.target().starts_with("torch.ops.higher_order")) {
       std::vector<std::unique_ptr<GraphExecutorBase>> graphExecutors;
       for (const auto& attr : node.attributes()) {
         if (std::holds_alternative<std::unique_ptr<Graph>>(attr.value)) {
@@ -200,12 +197,11 @@ ExecutionKernels KernelFactory::initializeNodeKernels(
       }
       nodeKernels.push_back(std::make_unique<HigherOrderKernel>(
           &node, std::move(graphExecutors)));
-    } else if (c10::starts_with(node.target(), "torch.ops")) {
+    } else if (node.target().starts_with("torch.ops")) {
       nodeKernels.push_back(std::make_unique<C10Kernel>(&node));
 
       std::string opName = std::string(node.target());
-      if (opsWithoutStaticDispatchCount.find(opName) ==
-          opsWithoutStaticDispatchCount.end()) {
+      if (!opsWithoutStaticDispatchCount.contains(opName)) {
         opsWithoutStaticDispatchCount[opName] = 0;
       }
       opsWithoutStaticDispatchCount[opName] += 1;
@@ -221,7 +217,7 @@ ExecutionKernels KernelFactory::initializeNodeKernels(
       ss << op << ": " << count << ", \n";
     }
     LOG(WARNING) << "Following ops are missing static dispatched kernels: \n"
-                 << ss.str();
+                 << std::move(ss).str();
   }
 
   return {

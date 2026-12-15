@@ -14,7 +14,7 @@ This module contains utilities for writing microbenchmark tests.
 
 # Here are the reserved keywords in the benchmark suite
 _reserved_keywords = {"probs", "total_samples", "tags"}
-_supported_devices = {"cpu", "cuda"}
+_supported_devices = {"cpu", "cuda", "mps", "xpu"}
 
 
 def shape_to_string(shape):
@@ -144,7 +144,7 @@ def config_list(**configs):
     Reserved Args:
         attr_names(reserved): a list of names for input shapes.
         attrs(reserved): a list of values for each input shape.
-        corss_product: a dictionary of attributes which will be
+        cross_product: a dictionary of attributes which will be
                        cross produced with the input shapes.
         tags(reserved): a tag used to filter inputs.
 

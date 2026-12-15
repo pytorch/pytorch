@@ -3,12 +3,13 @@ import itertools
 import operator
 import typing
 from collections.abc import Callable, Sequence
-from typing import Any, Optional
+from typing import Any
 
 import torch
 import torch._inductor.runtime.runtime_utils
 from torch import Tensor
 from torch._dynamo.utils import counters
+from torch._higher_order_ops.flex_gemm import _PRESERVE_FLEX_GEMM_GEMM_OP
 from torch._inductor import utils
 from torch._inductor.autoheuristic.autoheuristic import (
     AHContext,
@@ -22,10 +23,11 @@ from torch._inductor.autoheuristic.autoheuristic_utils import (
     pad_mm_precondition,
 )
 from torch._inductor.runtime.caching import encoders, memoizers
-from torch._subclasses.fake_tensor import FakeTensor
+from torch._subclasses.fake_tensor import is_fake_tensor
+from torch.fx.experimental.symbolic_shapes import statically_known_true
 from torch.utils._mode_utils import no_dispatch
 
-from ...utils._triton import has_triton
+from ...utils._triton import has_triton_for_device
 from ..pattern_matcher import (
     fwd_only,
     gen_register_replacement,
@@ -77,18 +79,64 @@ def get_alignment_size_dtype(dtype: torch.dtype) -> int:
 
 
 def check_device(a: Tensor, b: Tensor) -> bool:
-    return (a.is_cuda and b.is_cuda) or (a.is_xpu and b.is_xpu)
+    # Any accelerator both operands agree on: cpu and meta can't run the padded
+    # mm, while FakeTensor inputs already report their target device.
+    a_device = a.device.type
+    return a_device == b.device.type and a_device not in ("cpu", "meta")
 
 
 def check_dtype(a: Tensor, b: Tensor) -> bool:
     return a.is_floating_point() and b.is_floating_point()
 
 
-def realize_symbols(
-    ds: torch.Size | tuple[torch.SymInt, ...],
+def _pad_pass_measured(device: torch.device) -> bool:
+    """Whether pad_mm's benefit has been measured on this device's backend.
+
+    A backend opts in by benchmarking the pass on its hardware and declaring
+    DeviceInterface.supports_pad_mm, not by an entry here. is_triton_capable()
+    alone is not enough: capability with no roofline data would silently turn
+    benchmark-driven padding on for a backend nobody agreed to change.
+    """
+    from torch._dynamo.device_interface import get_interface_for_device
+
+    try:
+        interface = get_interface_for_device(device.type)
+    except NotImplementedError:
+        # No backend registers this device type: nothing was measured on it.
+        return False
+    return interface.supports_pad_mm(device)
+
+
+def _bf16_large_k_needs_pad(device: torch.device) -> bool:
+    """
+    Large-K bf16 matmuls regress without padding on XPU and on NVIDIA GPUs
+    older than Hopper (sm90); other accelerators have not shown the regression.
+
+    device is the device the matmul is compiled for, so that we only ever probe
+    the hardware we are deciding about. New backends: add an entry here only
+    after measuring the regression on that device; absence from this table means
+    no pad-forcing and lets the benchmark decide.
+    """
+    if device.type == "xpu":
+        return True
+    if device.type == "cuda":
+        try:
+            capability = torch.cuda.get_device_capability(device.index)
+        except (AssertionError, IndexError, RuntimeError, ValueError):
+            # The operand names a GPU this host can't resolve; there is no
+            # measured regression to force a pad for, so let the decision go.
+            return False
+        return capability < (9, 0)
+    return False
+
+
+def hint_symbols(
+    ds: Sequence[int | torch.SymInt],
 ) -> list[int]:
     """Helper to convert symbolic dimensions to their concrete hint values."""
-    return [d if isinstance(d, int) else d.node.hint for d in ds]
+    from torch.fx.experimental.symbolic_shapes import optimization_hint
+
+    return [optimization_hint(d) for d in ds]
 
 
 def can_pad(
@@ -102,31 +150,15 @@ def can_pad(
     All logic related to whether it's safe to pad should be here.
     """
 
-    # It's fine we have symbolic shapes or strides as long as they
-    # have hints. Later, we will make sure we only pad non-symbolic dimensions.
-    def valid_shape_and_stride(t: Tensor | None) -> bool:
-        if t is None:
-            return True
-
-        symbolic_cnt = 0
+    # Can't pad if there is no static dims, we pad static dims only.
+    def has_one_static_dim(t: Tensor) -> bool:
+        """Return False if all dimensions are symbolic — nothing concrete to pad."""
         for x in t.size():
             if isinstance(x, int):
-                continue
-            elif utils.is_symbolic(x):
-                # pyrefly: ignore [missing-attribute]
-                if not x.node.has_hint():
-                    return False
-                symbolic_cnt += 1
-            else:
-                return False
-        # filter out cases where all dimensions are symbolic
-        if symbolic_cnt == len(t.size()):
-            return False
-        return all(
-            # pyrefly: ignore [missing-attribute]
-            isinstance(x, int) or (utils.is_symbolic(x) and x.node.has_hint())
-            for x in t.stride()
-        )
+                return True
+            elif not isinstance(x, torch.SymInt):
+                raise RuntimeError("not expected size")
+        return False
 
     # Basic safety checks
     if not torch._inductor.config.shape_padding:
@@ -135,18 +167,26 @@ def can_pad(
     if not check_device(mat1, mat2):
         return False
 
+    # Only backends whose interface declares supports_pad_mm reach the rest of
+    # the pass: an unmeasured backend is never padded. In deterministic mode it
+    # is rejected here too, so _should_pad never realizes the operands just to
+    # drop them at the autoheuristic gate.
+    if not _pad_pass_measured(mat1.device):
+        return False
+
     if not check_dtype(mat1, mat2):
         return False
 
-    if not all(valid_shape_and_stride(t) for t in (mat1, mat2, input)):
+    # For padding to be vaible each tensor should have at least one static dim.
+    tensors = [t for t in (mat1, mat2, input) if t is not None]
+    if not all(has_one_static_dim(t) for t in tensors):
         return False
 
-    # Check for zero dimensions - not safe to pad
+    # Skip zero-sized dimensions — padding would be wasteful (mm on empty tensors)
+    from torch.fx.experimental.symbolic_shapes import optimization_hint
+
     if any(
-        dim == 0
-        for dim in itertools.chain(
-            realize_symbols(mat1.shape), realize_symbols(mat2.shape)
-        )
+        optimization_hint(dim) == 0 for dim in itertools.chain(mat1.shape, mat2.shape)
     ):
         return False
 
@@ -172,15 +212,18 @@ def can_pad(
             return False
 
     # In deterministic mode, we can't safely benchmark - disallow padding
-    # Check this after other basic checks so force_shape_pad can override
+    # Check this after other basic checks so force_shape_pad/autoheuristic can override
     if (
-        torch._inductor.config.deterministic
+        torch._inductor.config.deterministic_mode_enabled()
         and not torch._inductor.config.force_shape_pad
+        and not torch._inductor.config.use_autoheuristic("pad_mm")
     ):
         return False
 
-    # Triton availability check - required for padding to work
-    if not has_triton():
+    # Triton availability check - required for padding to work, gated on the
+    # operand's full device (index included) so another accelerator's Triton, or
+    # another index of this one, does not pad tensors this operand cannot run.
+    if not has_triton_for_device(mat1.device):
         return False
 
     return True
@@ -211,8 +254,28 @@ def addmm_pattern(
     return aten.addmm(input, mat1, mat2, beta=beta, alpha=alpha)
 
 
+def _is_statically_expandable_to(shape: torch.Size, desired: Sequence[Any]) -> bool:
+    if len(shape) > len(desired):
+        return False
+    return all(
+        statically_known_true(dim == desired_dim) or statically_known_true(dim == 1)
+        for dim, desired_dim in zip(reversed(shape), reversed(desired))
+    )
+
+
 def should_pad_addmm(match: Match) -> bool:
     mat1, mat2, input = fetch_fake_tensors(match, ("mat1", "mat2", "input"))
+    beta = match.kwargs["beta"]
+    # Kept CUDA-scoped: xpu operands already reach this path, and widening
+    # the guard would move their skip decisions -- dedicated follow-up.
+    if (
+        beta == 0
+        and input.is_cuda
+        and not _is_statically_expandable_to(
+            input.shape, (mat1.shape[0], mat2.shape[1])
+        )
+    ):
+        return False
     return should_pad(match, mat1, mat2, torch.ops.aten.addmm, input=input)
 
 
@@ -280,7 +343,15 @@ def addmm_replace(
     )
 
 
-def is_mm_compute_bound(M: int, K: int, N: int, dtype: torch.dtype) -> bool:
+def is_mm_compute_bound(
+    M: int, K: int, N: int, dtype: torch.dtype, device: torch.device
+) -> bool:
+    """Whether an M x K x N matmul of this dtype is compute bound on device.
+
+    Roofline rates are looked up for device explicitly, index included; a
+    device with no roofline info makes this return True and lets the measured
+    benchmark decide about padding.
+    """
     denominator = M * K + N * K + M * N
     if denominator == 0:
         return False
@@ -288,18 +359,18 @@ def is_mm_compute_bound(M: int, K: int, N: int, dtype: torch.dtype) -> bool:
 
     # we have experienced some large perf hits in this case, even in bandwidth bound regimes
     if (
-        dtype is torch.bfloat16
-        and K > M
-        and K > N
-        and (torch.xpu.is_available() or torch.cuda.get_device_capability() < (9, 0))
+        dtype is torch.bfloat16 and K > M and K > N and _bf16_large_k_needs_pad(device)
     ):  # doesn't repro on h100s:
         return True
 
     # Fails with AMD
     try:
-        machine_balance = (
-            1000 * utils.get_device_tflops(dtype)
-        ) / utils.get_gpu_dram_gbps()
+        tflops = utils.get_device_tflops(dtype, device)
+        dram_gbps = utils.get_device_dram_gbps(device)
+        if dram_gbps is None:
+            # No device-specific roofline info: let the benchmark decide.
+            return True
+        machine_balance = (1000 * tflops) / dram_gbps
     except Exception:
         return True
 
@@ -334,6 +405,23 @@ def set_cached_base_mm_benchmark_time(key: str, value: float) -> None:
     return get_pad_cache().set_value(key, value=value)
 
 
+def _pad_device_key(device: torch.device) -> str:
+    """Persistent-cache scope for the operand device: type plus hardware name.
+
+    Ranks share cache_dir(), so the rank-local ordinal never enters the key;
+    the hardware name separates GPU models, and an unresolvable name or an
+    interface whose Worker cannot answer scopes the entry by device type.
+    """
+    try:
+        name = utils._get_device_info_key(device)
+    except NotImplementedError:
+        # An interface whose Worker cannot answer is scoped by type alone.
+        name = None
+    if name is None:
+        return device.type
+    return f"{device.type}:{name}"
+
+
 def should_pad_bench_key(
     match: Match,
     mat1: Tensor,
@@ -345,12 +433,7 @@ def should_pad_bench_key(
     def tensor_key(t: Tensor) -> tuple[torch.Size, tuple[int, ...], torch.dtype]:
         return (t.shape, t.stride(), t.dtype)
 
-    tf32_key = (
-        None
-        if mat1.dtype != torch.float32
-        else torch.backends.cuda.matmul.fp32_precision == "tf32"
-        or torch.backends.mkldnn.fp32_precision == "tf32"
-    )
+    fp32_precision = encoders.get_matmul_precision_for_cache(mat1)
 
     def fmt_pad(name: str) -> str | None:
         if is_base_time_key:
@@ -358,13 +441,14 @@ def should_pad_bench_key(
         return f"exclude_pad:{should_exclude_padding_time(match, name)}"
 
     key = (
+        _pad_device_key(mat1.device),
         tensor_key(mat1),
         tensor_key(mat2),
         fmt_pad("mat1"),
         fmt_pad("mat2"),
         op,
         input if input is None else tensor_key(input),
-        tf32_key,
+        fp32_precision,
     )
 
     key = str(key)
@@ -374,7 +458,7 @@ def should_pad_bench_key(
 
 
 def get_non_view_def(node: torch.fx.Node) -> torch.fx.Node:
-    if node.op is operator.getitem:
+    if node.op == "call_function" and node.target is operator.getitem:
         return get_non_view_def(node.args[0])  # type: ignore[arg-type]
 
     if (
@@ -388,11 +472,15 @@ def get_non_view_def(node: torch.fx.Node) -> torch.fx.Node:
 
 
 def should_exclude_padding_time(match: Match, arg_name: str) -> bool:
+    from torch._prims_common import is_contiguous_or_false
+
     node_def = get_non_view_def(match.kwargs[arg_name])
 
     # constant padding converts tensors to contiguous so even if the input tensor
     # can be planned layout transform is not free. TODO - way to pad and preserve layout ?
-    if not fetch_fake_tensors(match, (arg_name,))[0].is_contiguous():
+    # Use is_contiguous_or_false to avoid guarding on data-dependent expressions
+    # with unbacked symints - returns False instead of raising an error.
+    if not is_contiguous_or_false(fetch_fake_tensors(match, (arg_name,))[0]):
         return False
 
     # TODO - see issue https://github.com/pytorch/pytorch/issues/128889
@@ -443,7 +531,9 @@ def is_padded_faster(key: str, ori_time: float, pad_time: float) -> bool:
     return padded_is_faster
 
 
-def should_pad_mm_bf16(dtype: torch.dtype, M: int, N: int, K: int) -> bool:
+def should_pad_mm_bf16(
+    dtype: torch.dtype, M: int, N: int, K: int, device: torch.device
+) -> bool:
     # always force pad for mm with bf16 when the following are satisfied to avoid perf regression
     large_k_threshold_to_pad = torch._inductor.config.post_grad_fusion_options[
         "pad_aten_mm_pass"
@@ -454,7 +544,7 @@ def should_pad_mm_bf16(dtype: torch.dtype, M: int, N: int, K: int) -> bool:
         and K > N
         and N % 2 == 1
         and K >= large_k_threshold_to_pad
-        and (torch.xpu.is_available() or torch.cuda.get_device_capability() < (9, 0))
+        and _bf16_large_k_needs_pad(device)
     ):  # doesn't repro on h100s:
         return True
     return False
@@ -467,17 +557,43 @@ def should_pad(
     op: torch._ops.OpOverloadPacket,
     input: Tensor | None = None,
 ) -> bool:
-    _can_pad = can_pad(mat1, mat2, op, input)
+    if match.output_node().meta.get(_PRESERVE_FLEX_GEMM_GEMM_OP):
+        return False
+    if not can_pad(mat1, mat2, op, input):
+        return False
+
+    # Force padding when explicitly requested - performance override
+    if torch._inductor.config.force_shape_pad:
+        return True
+
+    # Small-K/N mm is lowered to a fused pointwise kernel in tuned_mm.
+    # Leave those shapes unpadded and let the pointwise lowering handle them.
+    if op is torch.ops.aten.mm:
+        from ..kernel.mm_common import _use_small_mm_pointwise
+
+        m, k, n = mat1.shape[0], mat1.shape[1], mat2.shape[1]
+        if _use_small_mm_pointwise(
+            m, k, n, mat1.device.type, statically_known_true=statically_known_true
+        ):
+            return False
+
     # Note that if you're tempted to insert a dynamo_timed call here, this function can
     # be called enough that the dynamo_timed overhead is not negligible.
-    return _can_pad and _should_pad(match, mat1, mat2, op, input)
+    return _should_pad(match, mat1, mat2, op, input)
 
 
-def get_do_bench() -> Callable[[Callable[[], Any]], float]:
+def get_do_bench(device_type: str) -> Callable[[Callable[[], Any]], float]:
+    # A device *type*, not the operand's torch.device: benchmarking's
+    # _normalize_gpu_device_type collapses any torch.device to its type. The
+    # Inductor/TorchProfiler benchmarkers honor it (L2 flush buffer and events);
+    # TritonBenchmarker ignores device_type (not in its triton_do_bench
+    # signature), so Triton timings are taken on the process's active device:
+    # per-index benchmarking stays a caller-side concern here too.
     return functools.partial(
         # pyrefly: ignore [bad-argument-type]
         torch._inductor.runtime.benchmarking.benchmarker.benchmark_gpu,
         warmup=5,
+        device_type=device_type,
     )
 
 
@@ -495,7 +611,7 @@ def _should_pad(
     Determines if an operation SHOULD be padded (performance checks).
     All logic related to whether padding would be performant should be here.
     """
-    do_bench = get_do_bench()
+    do_bench = get_do_bench(mat1.device.type)
 
     with no_dispatch():
         if op is torch.ops.aten.mm or op is torch.ops.aten.addmm:
@@ -515,19 +631,23 @@ def _should_pad(
         else:
             return False
 
-        # Force padding when explicitly requested - performance override
-        if torch._inductor.config.force_shape_pad:
-            return True
+        # Resolve symbolic dims to concrete hints for heuristic checks below.
+        # These are performance decisions, not correctness — optimization_hint is safe.
+        m_concrete, k_concrete, n_concrete = hint_symbols((m, k, n))
 
         # Performance heuristic for bf16 large K scenarios
         if (
             "pad_aten_mm_pass" in torch._inductor.config.post_grad_fusion_options
-            and should_pad_mm_bf16(mat1.dtype, m, n, k)
+            and should_pad_mm_bf16(
+                mat1.dtype, m_concrete, n_concrete, k_concrete, mat1.device
+            )
         ):
             return True
 
         # Check if operation is compute bound (performance check)
-        if not is_mm_compute_bound(m, k, n, mat1.dtype):
+        if not is_mm_compute_bound(
+            m_concrete, k_concrete, n_concrete, mat1.dtype, mat1.device
+        ):
             return False
 
         # We don't want to look up the cache for cases that are trivially false
@@ -539,10 +659,10 @@ def _should_pad(
             return cached_pad
 
         def realize_tensor(t):
-            if isinstance(t, FakeTensor):
-                size_hints = realize_symbols(t.size())
+            if is_fake_tensor(t):
+                size_hints = hint_symbols(t.size())
                 # pyrefly: ignore [bad-argument-type]
-                stride_hint = realize_symbols(t.stride())
+                stride_hint = hint_symbols(t.stride())
                 real_size = (
                     sum((d - 1) * s for d, s in zip(size_hints, stride_hint)) + 1
                 )
@@ -606,7 +726,7 @@ def _should_pad(
 
         if op is torch.ops.aten.addmm:
             input_pad = None
-            if input is not None and (input.is_cuda or input.is_xpu):
+            if input is not None and check_device(input, mat1):
                 input_pad = torch.randn_like(input)
             fns.append(
                 lambda: pad_addmm(
@@ -655,6 +775,10 @@ def _should_pad(
             for fn in fns:
                 fn()
 
+        # AutoHeuristic's metadata comes from process-wide CUDA queries
+        # (get_gpu_shared_memory() and torch.cuda.get_device_capability()):
+        # that is how cuda and xpu operands are judged here, and any backend
+        # that opts in through supports_pad_mm is judged the same way.
         if (
             torch._inductor.config.run_autoheuristic("pad_mm")
             and op is torch.ops.aten.mm
@@ -676,6 +800,10 @@ def _should_pad(
             )
             if ah_should_pad is not None:
                 return ah_should_pad
+
+        # AH didn't make a decision, so if we're in deterministic mode, we should return false
+        if torch._inductor.config.deterministic_mode_enabled():
+            return False
 
         if ori_time is None:
             ori_time = do_bench(orig_bench_fn)
@@ -917,21 +1045,10 @@ def bmm_replace(mat1: Tensor, mat2: Tensor) -> Tensor:
 
 
 @functools.cache
-def _pad_mm_init(input_device: Optional[torch.device] = None) -> None:
+def _pad_mm_init(device: str) -> None:
     from .joint_graph import patterns
 
-    if input_device:
-        device = str(input_device)
-    else:
-        if torch.cuda.is_available():
-            # workaround https://github.com/pytorch/pytorch/issues/97894
-            device = "cuda"
-        elif torch.xpu.is_available():
-            device = "xpu"
-        else:
-            device = "cpu"
-
-    # sizes/values dont actually matter for initial trace
+    # sizes/values don't actually matter for initial trace
     # once we get a possible match we re-trace with the actual values and verify the match still holds
 
     dim2a = functools.partial(torch.empty, (4, 4), device=device, requires_grad=True)
@@ -969,7 +1086,12 @@ def _pad_mm_init(input_device: Optional[torch.device] = None) -> None:
             should_pad_addmm,
         ),
     ]:
-        assert isinstance(workaround, dict)  # mypy is unable to infer the type properly
+        if not isinstance(
+            workaround, dict
+        ):  # mypy is unable to infer the type properly
+            raise AssertionError(
+                f"expected workaround to be a dict, got {type(workaround)}"
+            )
         name = pattern.__name__
 
         gen_register_replacement(

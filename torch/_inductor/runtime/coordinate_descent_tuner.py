@@ -7,9 +7,27 @@ from typing import TYPE_CHECKING
 
 from torch.utils._ordered_set import OrderedSet
 
+from .. import config as inductor_config
 from ..utils import get_max_numwarps
-from .hints import TRITON_MAX_BLOCK
-from .runtime_utils import red_text, triton_config_to_hashable
+from .hints import (
+    InductorMeta,
+    is_valid_mix_order_reduction_config,
+    native_matmul_block_numel,
+    native_matmul_persistent_rblock,
+    TRITON_MAX_BLOCK,
+    TRITON_MAX_TENSOR_NUMEL,
+)
+from .runtime_utils import get_max_y_grid, red_text, triton_config_to_hashable
+from .tiling import (
+    block_to_prefix,
+    get_max_block,
+    get_pointwise_prefixes,
+    get_reduction_prefixes,
+    get_yz_grid_extents,
+    get_z_prefixes,
+    pointwise_prefixes,
+    reduction_prefixes,
+)
 
 
 if TYPE_CHECKING:
@@ -17,6 +35,8 @@ if TYPE_CHECKING:
 
 
 log = logging.getLogger(__name__)
+
+_MAX_COMBO_ALL_DIRECTIONS_CONFIGS = 1000
 
 
 def get_field(config, name):
@@ -57,27 +77,30 @@ class CoordescTuner:
         is_mix_order_reduction=False,
         name="unknown",
         size_hints=None,
-        inductor_meta=None,
+        inductor_meta: InductorMeta | None = None,
         frozen_fields=None,
     ):
         self.is_mm = is_mm  # we will tune num_stages for mm
 
-        # Native matmul codegen assumes ZBLOCK=1 always.
+        # Native matmul codegen assumes Z0_BLOCK=1 always.
         # This is because 3d tl.dot is slow and so we want to tile y and x only.
         # tl.dot also does not support size smaller than 16; we put this restriction.
         self.is_native_matmul = is_native_matmul
-        assert not (self.is_mm and self.is_native_matmul)
+        if self.is_mm and self.is_native_matmul:
+            raise AssertionError("is_mm and is_native_matmul are mutually exclusive")
         self.is_mix_order_reduction = is_mix_order_reduction
         self.cached_benchmark_results = {}
         self.name = name
         self.size_hints = size_hints
-        self.inductor_meta = inductor_meta or {}
+        self.inductor_meta: InductorMeta = (
+            inductor_meta if inductor_meta is not None else {}
+        )
         self.frozen_fields: OrderedSet[str] = (
             OrderedSet(frozen_fields) if frozen_fields is not None else OrderedSet()
         )
 
     def get_config_max(self, prefix: str) -> int:
-        max_block = TRITON_MAX_BLOCK[prefix.upper()]
+        max_block = get_max_block(prefix, TRITON_MAX_BLOCK)
         size_hint = self.size_hints.get(prefix) if self.size_hints is not None else None
         return min(max_block, size_hint) if size_hint is not None else max_block
 
@@ -106,16 +129,21 @@ class CoordescTuner:
         return timing
 
     @property
-    def tunable_fields(self):
-        out = [
-            "XBLOCK",
-            "YBLOCK",
-            "ZBLOCK",
+    def tunable_fields(self) -> list[str]:
+        prefixes = self.size_hints
+        if not prefixes:
+            max_tiles = inductor_config.triton.max_tiles
+            prefixes = (
+                (*pointwise_prefixes(max_tiles), *reduction_prefixes(max_tiles))
+                if max_tiles is not None
+                else tuple(p.lower() for p in TRITON_MAX_BLOCK)
+            )
+        out: list[str] = [
+            *(f"{p.upper()}BLOCK" for p in reversed(get_pointwise_prefixes(prefixes))),
             # NOTE: we should not tune R0_BLOCK for persistent reduction.
             # We rely on the fact that persistent reduction's triton.Config
             # does not have the R0_BLOCK field to guarantee that.
-            "R0_BLOCK",
-            "R1_BLOCK",
+            *(f"{p.upper()}BLOCK" for p in get_reduction_prefixes(prefixes)),
             # the following 3 are for mm
             "BLOCK_M",
             "BLOCK_N",
@@ -128,7 +156,7 @@ class CoordescTuner:
             out.append("waves_per_eu")
         if self.is_native_matmul:
             out.append("num_stages")
-            out.remove("ZBLOCK")  # ZBLOCK=1 always in native matmul
+            out = [field for field in out if field != "Z0_BLOCK"]
 
         if self.is_mix_order_reduction:
             # unlike TritonConfig.num_stages, this one is
@@ -136,12 +164,25 @@ class CoordescTuner:
             # control the stage of pipelining of tl.range.
             out.append("NUM_STAGES")
 
+        # Combo-kernel per-subkernel block fields (e.g. XBLOCK_0/1, YBLOCK_0/1)
+        # come from the worker-side metadata in ``inductor_meta``. Prepend
+        # them so coordesc iterates them alongside the base fields. Read
+        # live each call so any post-construction mutation of
+        # ``inductor_meta`` is observed.
+        combo_fields: list[str] = self.inductor_meta.get(
+            "combo_coordesc_field_order", []
+        )
+        out = combo_fields + out
         return [f for f in out if f not in self.frozen_fields]
 
     def value_too_large(self, name: str, val: int) -> bool:
+        field_limits = self.inductor_meta.get("combo_coordesc_field_limits")
+        if isinstance(field_limits, dict) and name in field_limits:
+            return val > field_limits[name]
+
         block_suffix = "BLOCK"
         if name.endswith(block_suffix):
-            prefix = name.strip(block_suffix).lower()
+            prefix = block_to_prefix(name)
             return val > self.get_config_max(prefix)
         if name == "num_warps":
             return val > self.get_warpsmax()
@@ -151,6 +192,31 @@ class CoordescTuner:
         return False
 
     def value_too_small(self, name: str, val: int) -> bool:
+        field_minimums = self.inductor_meta.get("combo_coordesc_field_minimums")
+        if (
+            isinstance(field_minimums, dict)
+            and name in field_minimums
+            and val < field_minimums[name]
+        ):
+            return True
+
+        tma_minimums = self.inductor_meta.get("tma_min_block_sizes")
+        if (
+            self.inductor_meta.get("uses_tma")
+            and isinstance(tma_minimums, dict)
+            and name in tma_minimums
+            and val < tma_minimums[name]
+        ):
+            return True
+
+        min_block = None
+        if name == "XBLOCK":
+            min_block = self.inductor_meta.get("min_xblock")
+        elif name == "R0_BLOCK":
+            min_block = self.inductor_meta.get("min_rblock")
+        if min_block is not None and val < min_block:
+            return True
+
         # In native matmul, block size should be >= 16 for tl.dot
         if self.is_native_matmul:
             if name in ["YBLOCK", "XBLOCK", "R0_BLOCK"]:
@@ -162,7 +228,7 @@ class CoordescTuner:
     def get_neighbour_values(self, name, orig_val, radius=None, include_self=False):
         """
         Get neighbour values in 'radius' steps. The original value is not
-        returned as it's own neighbour.
+        returned as its own neighbour.
         """
         if radius is None:
             radius = 1
@@ -172,7 +238,8 @@ class CoordescTuner:
             # while NUM_STAGES=1 is worse than NUM_STAGES=3
             radius = max(radius, 2)
 
-        assert radius >= 1
+        if radius < 1:
+            raise AssertionError(f"radius must be >= 1, got {radius}")
 
         def update(cur_val, inc=True):
             if name in ["num_stages", "NUM_STAGES"]:
@@ -210,16 +277,96 @@ class CoordescTuner:
     @staticmethod
     def has_improvement(baseline, test):
         threshold = 0.001  # 0.1%
-        return test is not None and test < baseline * (1 - threshold)
+        # GPU event timers (e.g. HIP on Windows) can report negative times. For a
+        # negative baseline, baseline * (1 - threshold) is above the baseline, so an
+        # equal timing would count as an improvement and autotune() would cycle
+        # between cached configs forever. (1 + threshold) keeps the 0.1% decrease.
+        factor = (1 - threshold) if baseline >= 0 else (1 + threshold)
+        return test is not None and test < baseline * factor
 
     def is_valid_config(self, config) -> bool:
+        # Rounded size hints can overestimate launchable legacy 3D grids.
+        if (
+            not self.is_mm
+            and not self.is_native_matmul
+            and self.size_hints
+            and len(get_z_prefixes(self.size_hints)) > 1
+        ):
+            block_sizes = {block_to_prefix(k): v for k, v in config.kwargs.items()}
+            if any(
+                extent > get_max_y_grid()
+                for extent in get_yz_grid_extents(self.size_hints, block_sizes).values()
+            ):
+                return False
         if self.is_mix_order_reduction:
-            # Mix order reduction has an extra constraint that
-            # we should not tune XBLOCK beyond RSPLIT_SIZE
-            xblock = config.kwargs["XBLOCK"]
             split_size = config.kwargs["RSPLIT_SIZE"]
-            return xblock <= split_size
+            rnumel_hint = (
+                self.size_hints.get("r0_") if self.size_hints is not None else None
+            )
+            return is_valid_mix_order_reduction_config(
+                config.kwargs, split_size, rnumel_hint, self.inductor_meta
+            )
+        if self.is_native_matmul:
+            r0_block = None
+            if "R0_BLOCK" not in config.kwargs:
+                r0_block = self.inductor_meta.get("native_matmul_persistent_rblock")
+                if r0_block is None and self.size_hints is not None:
+                    r0_block_hint = self.size_hints.get("r0_")
+                    if r0_block_hint is not None:
+                        r0_block = native_matmul_persistent_rblock(r0_block_hint)
+            if (
+                native_matmul_block_numel(config.kwargs, r0_block=r0_block)
+                > TRITON_MAX_TENSOR_NUMEL
+            ):
+                return False
         return True
+
+    def get_all_tuning_directions(
+        self,
+        # pyrefly: ignore [missing-attribute]
+        config: "triton.Config",
+    ) -> list["triton.Config"]:  # pyrefly: ignore [missing-attribute]
+        """Return the Cartesian product of neighbour values across every
+        tunable field, as a list of valid candidate configs."""
+        candidate_values_list = []
+        effective_fields = []
+        num_candidates = 1
+        combo_fields = self.inductor_meta.get("combo_coordesc_field_order")
+        for field in self.tunable_fields:
+            old_value = get_field(config, field)
+            if old_value is None:
+                continue
+            radius = self.inductor_meta.get("coordinate_descent_search_radius", 1)
+            candidate_values = self.get_neighbour_values(
+                field,
+                old_value,
+                radius=radius,
+                include_self=True,
+            )
+            num_candidates *= len(candidate_values)
+            if combo_fields and num_candidates > _MAX_COMBO_ALL_DIRECTIONS_CONFIGS:
+                log.debug(
+                    "Skipping all-directions search for %s: %d candidates exceeds %d",
+                    self.name,
+                    num_candidates,
+                    _MAX_COMBO_ALL_DIRECTIONS_CONFIGS,
+                )
+                return []
+            candidate_values_list.append(candidate_values)
+            effective_fields.append(field)
+
+        configs = []
+        for choice in itertools.product(*candidate_values_list):
+            if len(choice) != len(effective_fields):
+                raise AssertionError(
+                    f"Expected {len(effective_fields)} values, got {len(choice)}"
+                )
+            candidate = copy.deepcopy(config)
+            for new_val, field in zip(choice, effective_fields):
+                set_field(candidate, field, new_val)
+            if self.is_valid_config(candidate):
+                configs.append(candidate)
+        return configs
 
     def check_all_tuning_directions(
         self,
@@ -233,31 +380,8 @@ class CoordescTuner:
         descent tuning find no better choices any more.
         We only have a few tunable fields, so this should be fine.
         """
-        candidate_values_list = []
-        effective_fields = []
-        for field in self.tunable_fields:
-            old_value = get_field(best_config, field)
-            if old_value is None:
-                continue
-            radius = self.inductor_meta.get("coordinate_descent_search_radius", 1)
-            candidate_values = self.get_neighbour_values(
-                field,
-                old_value,
-                radius=radius,
-                include_self=True,
-            )
-            candidate_values_list.append(candidate_values)
-            effective_fields.append(field)
-
-        choices = itertools.product(*candidate_values_list)
         improved = False
-        for choice in choices:
-            assert len(choice) == len(effective_fields)
-            candidate_config = copy.deepcopy(best_config)
-            for new_val, field in zip(choice, effective_fields):
-                set_field(candidate_config, field, new_val)
-            if not self.is_valid_config(candidate_config):
-                continue
+        for candidate_config in self.get_all_tuning_directions(best_config):
             cmp_res, candidate_timing = self.compare_config(
                 func, candidate_config, best_config, best_timing
             )
@@ -279,7 +403,7 @@ class CoordescTuner:
         try:
             candidate_timing = self.call_func(func, candidate_config)
         except Exception as e:
-            log.debug("Got exception %s", e)  # noqa: G200
+            log.debug("Got exception %s", e)
             return False, float("inf")
 
         if self.has_improvement(best_timing, candidate_timing):
@@ -294,6 +418,29 @@ class CoordescTuner:
             return True, candidate_timing
         return False, candidate_timing
 
+    def get_neighbour_configs(
+        self,
+        # pyrefly: ignore [missing-attribute]
+        config: "triton.Config",
+        field: str,
+    ) -> list["triton.Config"]:  # pyrefly: ignore [missing-attribute]
+        """Return every valid neighbour of ``config`` along ``field``
+        only — the per-axis counterpart of ``get_neighbour_values``.
+
+        Precondition: ``field`` must be present on ``config``. Callers
+        iterating ``tunable_fields`` against arbitrary configs must
+        filter empty fields up front; ``autotune`` does."""
+        cur_val = get_field(config, field)
+        if cur_val is None:
+            raise AssertionError(f"field {field!r} not present on config")
+        neighbours = []
+        for next_val in self.get_neighbour_values(field, cur_val):
+            candidate = copy.deepcopy(config)
+            set_field(candidate, field, next_val)
+            if self.is_valid_config(candidate):
+                neighbours.append(candidate)
+        return neighbours
+
     def autotune(
         self,
         # pyrefly: ignore [missing-attribute]
@@ -302,6 +449,9 @@ class CoordescTuner:
         baseline_config: "triton.Config",
         baseline_timing: float | None = None,
     ) -> "triton.Config":  # pyrefly: ignore  # missing-attribute
+        """
+        Perform coordinate descent autotuning starting from a baseline configuration.
+        """
         if baseline_timing is None:
             baseline_timing = self.call_func(func, baseline_config)
 
@@ -315,28 +465,21 @@ class CoordescTuner:
         improved = True
         best_config = baseline_config
         best_timing = baseline_timing
-        tunable_fields = self.tunable_fields
 
         while improved:
             improved = False
 
-            for name in tunable_fields:
-                cur_val = get_field(best_config, name)
-                # some kernel don't have R0_BLOCK/YBLOCK/ZBLOCK. So cur_val may be None
-                if cur_val is None:
+            # Gauss-Seidel: walk one field at a time, applying any
+            # improvement immediately so subsequent fields see the
+            # updated working point.
+            for field in self.tunable_fields:
+                # Some kernels don't have R0_BLOCK / YBLOCK / Z0_BLOCK,
+                # so the field may be absent from ``best_config``.
+                # Filter here so ``get_neighbour_configs`` can assume
+                # the field is present.
+                if get_field(best_config, field) is None:
                     continue
-
-                # It's possible that candidate_values is empty.
-                # E.g., if XBLOCK is 1 initially and size_hint for x is also 1.
-                # We would not try either larger or smaller XBLOCK in this case.
-                candidate_values = self.get_neighbour_values(name, cur_val)
-
-                for next_val in candidate_values:
-                    candidate_config = copy.deepcopy(best_config)
-                    set_field(candidate_config, name, next_val)
-
-                    if not self.is_valid_config(candidate_config):
-                        continue
+                for candidate_config in self.get_neighbour_configs(best_config, field):
                     cmp_res, candidate_timing = self.compare_config(
                         func, candidate_config, best_config, best_timing
                     )

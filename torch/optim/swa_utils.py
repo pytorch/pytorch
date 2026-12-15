@@ -1,12 +1,13 @@
 # mypy: allow-untyped-defs
 r"""Implementation for Stochastic Weight Averaging implementation."""
 
+from __future__ import annotations
+
 import itertools
 import math
 import warnings
-from collections.abc import Callable, Iterable
 from copy import deepcopy
-from typing import Any, cast, Literal, Union
+from typing import Any, cast, Literal, TYPE_CHECKING
 from typing_extensions import override
 
 import torch
@@ -15,7 +16,11 @@ from torch.nn import Module
 from torch.optim.lr_scheduler import _format_param, LRScheduler
 from torch.utils._foreach_utils import _get_foreach_kernels_supported_devices
 
-from .optimizer import Optimizer
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Iterable
+
+    from .optimizer import Optimizer
 
 
 __all__ = [
@@ -31,7 +36,7 @@ __all__ = [
 from torch.utils._foreach_utils import _group_tensors_by_device_and_dtype
 
 
-PARAM_LIST = Union[tuple[Tensor, ...], list[Tensor]]
+PARAM_LIST = tuple[Tensor, ...] | list[Tensor]
 
 
 def get_ema_multi_avg_fn(decay=0.999):
@@ -56,7 +61,7 @@ def get_ema_multi_avg_fn(decay=0.999):
         Callable: A function that updates EMA parameters given current model parameters
     """
 
-    if decay < 0.0 or decay > 1.0:
+    if not 0.0 <= decay <= 1.0:
         raise ValueError(
             f"Invalid decay value {decay} provided. Please provide a value in [0,1] range."
         )
@@ -133,7 +138,7 @@ def get_ema_avg_fn(decay=0.999):
         Callable: A function that updates EMA parameters given current model parameters
     """
 
-    if decay < 0.0 or decay > 1.0:
+    if not 0.0 <= decay <= 1.0:
         raise ValueError(
             f"Invalid decay value {decay} provided. Please provide a value in [0,1] range."
         )
@@ -169,7 +174,7 @@ class AveragedModel(Module):
     but using exponential weights instead of equal weights across iterations.
 
     AveragedModel class creates a copy of the provided module :attr:`model`
-    on the device :attr:`device` and allows to compute running averages of the
+    on the device :attr:`device` and allows computing running averages of the
     parameters of the :attr:`model`.
 
     Args:
@@ -266,7 +271,7 @@ class AveragedModel(Module):
         multi_avg_fn: Callable[[PARAM_LIST, PARAM_LIST, Tensor | int], None]
         | None = None,
         use_buffers=False,
-    ) -> None:  # noqa: D107
+    ) -> None:
         super().__init__()
         if avg_fn is not None and multi_avg_fn is not None:
             raise AssertionError(
@@ -394,6 +399,11 @@ def update_bn(
         is either a tensor or a list or tuple of tensors; in the latter case it
         is assumed that :meth:`model.forward()` should be called on the first
         element of the list or tuple corresponding to the data batch.
+
+    .. note::
+        `update_bn` restores the training mode of :attr:`model` and of each
+        submodule afterwards. The running statistics of every BatchNorm layer
+        are still reset and re-estimated, including layers in eval mode.
     """
     momenta = {}
     for module in model.modules():
@@ -404,7 +414,8 @@ def update_bn(
     if not momenta:
         return
 
-    was_training = model.training
+    # Save every module's mode, not just the root's.
+    was_training = {module: module.training for module in model.modules()}
     model.train()
     for module in momenta:
         module.momentum = None
@@ -419,7 +430,12 @@ def update_bn(
 
     for bn_module in momenta:
         bn_module.momentum = momenta[bn_module]
-    model.train(was_training)
+    # A shared module is visited once per parent, so its last check runs after
+    # every parent's train(). Modules created in forward() take their parent's mode.
+    for module in model.modules(remove_duplicate=False):
+        training = was_training.get(module)
+        if training is not None and module.training != training:
+            module.train(training)
 
 
 class SWALR(LRScheduler):
@@ -473,13 +489,13 @@ class SWALR(LRScheduler):
         anneal_epochs=10,
         anneal_strategy: Literal["cos", "linear"] = "cos",
         last_epoch=-1,
-    ) -> None:  # noqa: D107
+    ) -> None:
         swa_lrs = _format_param("swa_lr", optimizer, swa_lr)
         for swa_lr, group in zip(swa_lrs, optimizer.param_groups, strict=True):
             group["swa_lr"] = swa_lr
         if anneal_strategy not in ["cos", "linear"]:
             raise ValueError(
-                "anneal_strategy must by one of 'cos' or 'linear', "
+                "anneal_strategy must be one of 'cos' or 'linear', "
                 f"instead got {anneal_strategy}"
             )
         self._set_anneal_func(anneal_strategy)

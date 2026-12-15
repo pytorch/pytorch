@@ -4,8 +4,8 @@ from __future__ import annotations
 import operator
 from collections import abc as container_abcs, OrderedDict
 from itertools import chain, islice
-from typing import Any, overload, TYPE_CHECKING, TypeVar
-from typing_extensions import deprecated, Self
+from typing import Any, overload, Self, TYPE_CHECKING, TypeVar
+from typing_extensions import deprecated
 
 import torch
 from torch._jit_internal import _copy_to_script_wrapper
@@ -46,7 +46,7 @@ def _addindent(s_, numSpaces):
 
 @deprecated(
     "`nn.Container` is deprecated. "
-    "All of it's functionality is now implemented in `nn.Module`. Subclass that instead.",
+    "All of its functionality is now implemented in `nn.Module`. Subclass that instead.",
     category=FutureWarning,
 )
 class Container(Module):
@@ -129,6 +129,12 @@ class Sequential(Module):
             raise IndexError(f"index {idx} is out of range")
         idx %= size
         return next(islice(iterator, idx, None))
+
+    @overload
+    def __getitem__(self, idx: slice) -> Sequential: ...
+
+    @overload
+    def __getitem__(self, idx: int) -> Module: ...
 
     @_copy_to_script_wrapper
     def __getitem__(self, idx: slice | int) -> Sequential | Module:
@@ -499,8 +505,6 @@ class ModuleList(Module):
             self.add_module(str(offset + i), module)
         return self
 
-    # remove forward altogether to fallback on Module's _forward_unimplemented
-
 
 class ModuleDict(Module):
     r"""Holds submodules in a dictionary.
@@ -640,8 +644,6 @@ class ModuleDict(Module):
                 # that's too cumbersome to type correctly with overloads, so we add an ignore here
                 self[m[0]] = m[1]  # type: ignore[assignment]
 
-    # remove forward altogether to fallback on Module's _forward_unimplemented
-
 
 class ParameterList(Module):
     r"""Holds parameters in a list.
@@ -778,11 +780,9 @@ class ParameterList(Module):
                     size_str,
                     device_str,
                 )
-                # pyrefly: ignore [bad-argument-type]
                 child_lines.append("  (" + str(k) + "): " + parastr)
             else:
                 child_lines.append(
-                    # pyrefly: ignore [bad-argument-type]
                     "  (" + str(k) + "): Object of type: " + type(p).__name__
                 )
 
@@ -1015,11 +1015,9 @@ class ParameterDict(Module):
                     size_str,
                     device_str,
                 )
-                # pyrefly: ignore [bad-argument-type]
                 child_lines.append("  (" + str(k) + "): " + parastr)
             else:
                 child_lines.append(
-                    # pyrefly: ignore [bad-argument-type]
                     "  (" + str(k) + "): Object of type: " + type(p).__name__
                 )
         tmpstr = "\n".join(child_lines)

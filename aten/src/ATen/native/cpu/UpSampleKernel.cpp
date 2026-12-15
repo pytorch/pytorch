@@ -9,6 +9,7 @@
 #include <ATen/native/cpu/utils.h>
 #include <c10/util/irange.h>
 #include <ATen/native/cpu/UpSampleKernelAVXAntialias.h>
+#include <ATen/native/cpu/UpSampleKernelNEONAntialias.h>
 
 #ifndef AT_PER_OPERATOR_HEADERS
 #include <ATen/Functions.h>
@@ -23,67 +24,54 @@ namespace {
 
 using scale_t = std::vector<std::optional<double>>;
 
-// TODO: this file could benefit from a global renaming of its functions /
-// classes and terms, as well as from adding more comments. In particular:
-// - It's not obvious that despite their names (and the file name), all these
-//   kernels don't just do upsampling: they do general interpolation, i.e. they
-//   also all support downscaling.
-// - the term "horizontal" or "within dims" or "contiguous dim" refers to the
-//   last dimension.
-//   It's not specific to 2D images and applies to 3D (and 1D??) inputs as well.
-//   Similarly "vertical" or "across dims" refers to all dims that aren't the
-//   last one. In other kernels these are also referred to as "zero-stride" and
-//   "non-zero-stride" - we should unify all this.
-// - the terms "zero-stride" and "non-zero strides" refer to the weights and
-//   indices, not to the contiguity of input or output
-// - It's not always clear which kernel is vectorized and which one isn't.
-// - The functions like _use_vectorized_kernel_cond() should be renamed and
-//   their description updated, because they're not the only "fork" in the
-//   code-path where a choice is made between a vectorized kernel vs a
-//   non-vectorized one. See e.g. upsample_bilinear2d_kernel_impl() where we
-//   already make a similar check, before the one in
-//   _use_vectorized_kernel_cond().
-// - It's not always clear which code is part of a "separable interpolation"
-//   code-path.
-// - Some names need to be more specific. For example
-//   "cpu_upsample_generic_aa()" looks like a super generic name, but the function
-//   is instead fairly specific - we need to make that clearer.
-// - Some functions have a "aa" suffix but it doesn't mean that they only
-//   support antialias. Some of them also support antialias=False now.
-// - Various comments are outdated. Case in point: the one just below about the
-//   `Interpolate` struct being used for cpu_upsample_linear:
-//   cpu_upsample_linear doesn't exist anymore, and these structs are used for
-//   various modes, *not* just linear.
-// - It'd be useful to document how interpolation works in general, and in particular state explicitly:
-//   - that the weights and indices across a given dimension are the same for
-//     all pixels (hence the benefit of pre-computing them)
-//   - that it can be "separated", i.e. we can do the horizontal pass and the
-//     vertical pass independently (and that some kernels are written this way,
-//     while some aren't.)
-// - we can probably remove the template over index_t, because it's always
-//   hard-coded as int64_t
-
-
-// Helper structs and methods for cpu_upsample_linear
+// Naming conventions used in this file:
 //
-// Interpolation methods that used below are separable, and as such we can compute the interpolation
-// independently per dimension in a recursive way. Please, refer to #10482 for more context.
+// - "non_separable": All spatial dimensions are interpolated in a single
+//   TensorIterator pass, using the recursive InterpolateNonSeparable struct.
+//   Non-separable is always multi-dimensional (Nd).
+//
+// - "separable": The multi-dimensional interpolation is decomposed into a
+//   sequence of 1d passes (one per spatial dimension). The entry point is Nd
+//   (it loops over dims), and inner functions are 1d.
+//
+//   - "1d": Refers to processing a single spatial dimension within the
+//     separable approach. Not to be confused with 1d interpolation (e.g.
+//     linear); it means one dimension of a multi-dimensional separable
+//     decomposition.
+//
+//   - "Nd": Templated on out_ndims (1, 2, or 3) for the separable approach.
+
+
+// ---- Non-separable interpolation ----
+//
+// Used by: nearest, linear, bilinear (float), cubic (float), trilinear.
+// Processes all spatial dims in a single TensorIterator pass via the recursive
+// InterpolateNonSeparable struct.
+//
+// Call chain:
+//   upsample_non_separable_Nd_kernel_impl
+//     -> upsample_non_separable
+//       -> basic_loop_non_separable
+//         -> interpolate_non_separable
+//           -> InterpolateNonSeparable (recursive struct)
+//
+// Helper structs and methods for upsample_non_separable
 //
 // Interpolation structure to compute output value in n-dimensional case.
 // - recursively compute interpolated output for each dimension
 // - we rely a lot on compiler's code optimization such that implemented operations
 //   can be automatically factorized and vectorized using SSE and AVX2
 template <int n, typename scalar_t, typename opmath_t, typename index_t, int interp_size>
-struct Interpolate {
+struct InterpolateNonSeparable {
     static inline opmath_t eval(char* src, char** data, const int64_t* strides, int64_t i) {
       index_t ids = *(index_t*)&data[0][i * strides[0]];
       opmath_t wts = *(scalar_t*)&data[1][i * strides[1]];
-      opmath_t t = Interpolate<n - 1, scalar_t, opmath_t, index_t, interp_size>::eval(src + ids, &data[2 * interp_size], &strides[2 * interp_size], i);
+      opmath_t t = InterpolateNonSeparable<n - 1, scalar_t, opmath_t, index_t, interp_size>::eval(src + ids, &data[2 * interp_size], &strides[2 * interp_size], i);
       opmath_t output = t * wts;
       for (const auto j : c10::irange(1, interp_size)) {
         ids = *(index_t*)&data[2 * j + 0][i * strides[2 * j + 0]];
         wts = *(scalar_t*)&data[2 * j + 1][i * strides[2 * j + 1]];
-        t = Interpolate<n - 1, scalar_t, opmath_t, index_t, interp_size>::eval(src + ids, &data[2 * interp_size], &strides[2 * interp_size], i);
+        t = InterpolateNonSeparable<n - 1, scalar_t, opmath_t, index_t, interp_size>::eval(src + ids, &data[2 * interp_size], &strides[2 * interp_size], i);
         output += t * wts;
       }
       return output;
@@ -91,7 +79,7 @@ struct Interpolate {
 };
 
 template <typename scalar_t, typename opmath_t, typename index_t, int interp_size>
-struct Interpolate<1, scalar_t, opmath_t, index_t, interp_size> {
+struct InterpolateNonSeparable<1, scalar_t, opmath_t, index_t, interp_size> {
     static inline opmath_t eval(char* src, char** data, const int64_t* strides, int64_t i) {
       index_t ids = *(index_t*)&data[0][i * strides[0]];
       opmath_t wts = *(scalar_t*)&data[1][i * strides[1]];
@@ -108,15 +96,15 @@ struct Interpolate<1, scalar_t, opmath_t, index_t, interp_size> {
 };
 
 template <int n, typename scalar_t, typename opmath_t, typename index_t>
-struct Interpolate<n, scalar_t, opmath_t, index_t, 1> {
+struct InterpolateNonSeparable<n, scalar_t, opmath_t, index_t, 1> {
     static inline opmath_t eval(char* src, char** data, const int64_t* strides, int64_t i) {
       index_t ids = *(index_t*)&data[0][i * strides[0]];
-      return Interpolate<n - 1, scalar_t, opmath_t, index_t, 1>::eval(src + ids, &data[2], &strides[2], i);
+      return InterpolateNonSeparable<n - 1, scalar_t, opmath_t, index_t, 1>::eval(src + ids, &data[2], &strides[2], i);
   }
 };
 
 template <typename scalar_t, typename opmath_t, typename index_t>
-struct Interpolate<1, scalar_t, opmath_t, index_t, 1> {
+struct InterpolateNonSeparable<1, scalar_t, opmath_t, index_t, 1> {
     static inline opmath_t eval(char* src, char** data, const int64_t* strides, int64_t i) {
       index_t ids = *(index_t*)&data[0][i * strides[0]];
       return *(scalar_t *)&src[ids];
@@ -126,25 +114,25 @@ struct Interpolate<1, scalar_t, opmath_t, index_t, 1> {
 // There is an unexpected 2x slowdown for upsample_trilinear3d channels_first
 // for both 1 and 6 threads. We have to specialize this case as below:
 // Once the issue is fixed we can keep generic implementation and remove:
-// struct Interpolate<n, scalar_t, index_t, 2> and
-// struct Interpolate<1, scalar_t, index_t, 2>
+// struct InterpolateNonSeparable<n, scalar_t, index_t, 2> and
+// struct InterpolateNonSeparable<1, scalar_t, index_t, 2>
 template <int n, typename scalar_t, typename opmath_t, typename index_t>
-struct Interpolate<n, scalar_t, opmath_t, index_t, 2> {
+struct InterpolateNonSeparable<n, scalar_t, opmath_t, index_t, 2> {
     static inline opmath_t eval(char* src, char** data, const int64_t* strides, int64_t i) {
         index_t i0 = *(index_t*)&data[0][i * strides[0]];
         index_t i1 = *(index_t*)&data[2][i * strides[2]];
         opmath_t w0 = *(scalar_t *)&data[1][i * strides[1]];
         opmath_t w1 = *(scalar_t *)&data[3][i * strides[3]];
 
-        opmath_t t0 = Interpolate<n - 1, scalar_t, opmath_t, index_t, 2>::eval(src + i0, &data[4], &strides[4], i);
-        opmath_t t1 = Interpolate<n - 1, scalar_t, opmath_t, index_t, 2>::eval(src + i1, &data[4], &strides[4], i);
+        opmath_t t0 = InterpolateNonSeparable<n - 1, scalar_t, opmath_t, index_t, 2>::eval(src + i0, &data[4], &strides[4], i);
+        opmath_t t1 = InterpolateNonSeparable<n - 1, scalar_t, opmath_t, index_t, 2>::eval(src + i1, &data[4], &strides[4], i);
 
         return t0 * w0 + t1 * w1;
   }
 };
 
 template <typename scalar_t, typename opmath_t, typename index_t>
-struct Interpolate<1, scalar_t, opmath_t, index_t, 2> {
+struct InterpolateNonSeparable<1, scalar_t, opmath_t, index_t, 2> {
     static inline opmath_t eval(char* src, char** data, const int64_t* strides, int64_t i) {
         index_t i0 = *(index_t*)&data[0][i * strides[0]];
         index_t i1 = *(index_t*)&data[2][i * strides[2]];
@@ -157,13 +145,33 @@ struct Interpolate<1, scalar_t, opmath_t, index_t, 2> {
 };
 
 template <int n, typename scalar_t, typename index_t, int interp_size>
-inline scalar_t interpolate(char* src, char** data, const int64_t* strides, int64_t i) {
+inline scalar_t interpolate_non_separable(char* src, char** data, const int64_t* strides, int64_t i) {
   using opmath_t = at::opmath_type<scalar_t>;
-  return Interpolate<n, scalar_t, opmath_t, index_t, interp_size>::eval(src, data, strides, i);
+  return InterpolateNonSeparable<n, scalar_t, opmath_t, index_t, interp_size>::eval(src, data, strides, i);
 }
 
+// ---- Separable interpolation ----
+//
+// Used by: bilinear/bicubic with antialias=True, and bilinear/bicubic uint8
+// (as fallback when AVX isn't supported).
+// Processes one spatial dimension at a time. The outer loop over dimensions
+// is in upsample_separable_Nd_kernel_impl.
+//
+// Call chain:
+//   upsample_separable_Nd_kernel_impl  (loops over dims)
+//     -> upsample_separable_1d
+//       -> basic_loop_separable_1d_horizontal  (for last spatial dim, i.e. W)
+//         -> interpolate_separable_1d
+//       -> basic_loop_separable_1d_vertical  (for other spatial dims, e.g. H, D,
+//                                             when the indices/weights are
+//                                             constant along the inner loop)
+//         -> interpolate_separable_1d_zero_strides
+//       -> basic_loop_separable_1d_horizontal (for other spatial dims otherwise,
+//                                             see upsample_separable_1d)
+//         -> interpolate_separable_1d
+
 template <typename scalar_t, typename index_t>
-inline scalar_t interpolate_aa_single_dim_zero_strides(
+inline scalar_t interpolate_separable_1d_zero_strides(
     char* src,
     char** data,
     const index_t ids_stride) {
@@ -187,7 +195,7 @@ inline scalar_t interpolate_aa_single_dim_zero_strides(
 }
 
 template <typename scalar_t, typename index_t>
-inline scalar_t interpolate_aa_single_dim(
+inline scalar_t interpolate_separable_1d(
     char* src,
     char** data,
     const int64_t* strides,
@@ -233,6 +241,10 @@ inline bool is_contiguous_stride(const int64_t* strides) {
 // Helper class to recursively check if all input strides corresponding to interpolated dimensions
 // are equal zero except on a single dimension.
 //
+// Note: "zero-stride" and "non-zero stride" here refer to the strides of the
+// pre-computed indices and weights tensors (extra TensorIterator inputs), NOT
+// to the contiguity of the input or output data tensors.
+//
 // Inputs: array of strides of size N, non_zero_stride_dim which can be -1, 0, 1, 2, ...
 //   if non_zero_stride_dim, we check that all strides are equal zero, otherwise
 //   4 strides corresponding to the strides for index_0, weight_0, index_1 and weight_1 for non_zero_stride_dim
@@ -256,7 +268,7 @@ inline bool is_contiguous_stride(const int64_t* strides) {
 // strides=(0,  0,  0,  0,  0,  0,  0,  0, ..., 0,  0,  0,  0)
 //
 // Using these methods we can hint the compiler to factorize constant indices and weights
-// in cpu_upsample_linear method
+// in upsample_non_separable
 template <int N, int non_zero_stride_dim, typename scalar_t, typename index_t, int interp_size>
 struct CheckAlmostAllZeroStrides {
   static inline bool eval(const int64_t* strides) {
@@ -288,17 +300,17 @@ inline bool check_almost_all_zero_stride(const int64_t* strides) {
 
 // Helper method to compute interpolation for nearest, linear, cubic modes
 template <typename scalar_t, typename index_t, int out_ndims, int interp_size>
-inline void basic_loop(char** data, const int64_t* strides, int64_t n) {
+inline void basic_loop_non_separable(char** data, const int64_t* strides, int64_t n) {
   char* dst = data[0];
   char* src = data[1];
   for (const auto i : c10::irange(n)) {
-    *(scalar_t*)&dst[i * strides[0]] = interpolate<out_ndims, scalar_t, index_t, interp_size>(
+    *(scalar_t*)&dst[i * strides[0]] = interpolate_non_separable<out_ndims, scalar_t, index_t, interp_size>(
         src + i * strides[1], &data[2], &strides[2], i);
   }
 }
 
 template <typename scalar_t>
-inline void basic_loop_aa_vertical(
+inline void basic_loop_separable_1d_vertical(
     char** data,
     const int64_t* strides,
     int64_t n,
@@ -310,13 +322,13 @@ inline void basic_loop_aa_vertical(
 
   for (const auto i : c10::irange(n)) {
     *(scalar_t*)&dst[i * strides[0]] =
-        interpolate_aa_single_dim_zero_strides<scalar_t, int64_t>(
+        interpolate_separable_1d_zero_strides<scalar_t, int64_t>(
             src + i * strides[1], &data[2], ids_stride);
   }
 }
 
 template <>
-inline void basic_loop_aa_vertical<uint8_t>(
+inline void basic_loop_separable_1d_vertical<uint8_t>(
     char** data,
     const int64_t* strides,
     int64_t n,
@@ -354,7 +366,7 @@ inline void basic_loop_aa_vertical<uint8_t>(
 }
 
 template <typename scalar_t>
-inline void basic_loop_aa_horizontal(
+inline void basic_loop_separable_1d_horizontal(
     char** data,
     const int64_t* strides,
     int64_t n,
@@ -367,20 +379,20 @@ inline void basic_loop_aa_horizontal(
   if (strides[1] == 0) {
     for (const auto i : c10::irange(n)) {
       *(scalar_t*)&dst[i * strides[0]] =
-          interpolate_aa_single_dim<scalar_t, int64_t>(
+          interpolate_separable_1d<scalar_t, int64_t>(
               src, &data[2], &strides[2], i, ids_stride);
     }
   } else {
     for (const auto i : c10::irange(n)) {
       *(scalar_t*)&dst[i * strides[0]] =
-          interpolate_aa_single_dim<scalar_t, int64_t>(
+          interpolate_separable_1d<scalar_t, int64_t>(
               src + i * strides[1], &data[2], &strides[2], i, ids_stride);
     }
   }
 }
 
 template <>
-inline void basic_loop_aa_horizontal<uint8_t>(
+inline void basic_loop_separable_1d_horizontal<uint8_t>(
     char** data,
     const int64_t* strides,
     int64_t n,
@@ -431,10 +443,10 @@ inline void basic_loop_aa_horizontal<uint8_t>(
 // output_DN[a] = interpolate(input_DN[a], w_DN[a], input_DN[a+1], w_DN[a+1], ...)
 // and i - dimension index and a - linear index for spatial coordinates
 //
-// The recursive call is implemented with InterpLinear struct using template for
+// The recursive call is implemented with the InterpolateNonSeparable struct using template for
 // the loop unrolling on compile time.
 template <typename scalar_t, int out_ndims, int interp_size>
-void cpu_upsample_generic(at::TensorIterator& iter)
+void upsample_non_separable(at::TensorIterator& iter)
 {
   auto loop = [&](char** data, const int64_t* strides, int64_t n) {
     // special-cases to let the compiler apply compile-time input-specific optimizations
@@ -442,21 +454,21 @@ void cpu_upsample_generic(at::TensorIterator& iter)
         // NOLINTNEXTLINE(bugprone-branch-clone)
         check_almost_all_zero_stride<out_ndims, 1, scalar_t, int64_t, interp_size>(&strides[2]))) {
       // contiguous channels-first case
-      basic_loop<scalar_t, int64_t, out_ndims, interp_size>(data, strides, n);
+      basic_loop_non_separable<scalar_t, int64_t, out_ndims, interp_size>(data, strides, n);
     } else if ((strides[0] == sizeof(scalar_t) && (strides[1] == sizeof(scalar_t)) &&
                check_almost_all_zero_stride<out_ndims, -1, scalar_t, int64_t, interp_size>(&strides[2]))) {
       // contiguous channels-last case
-      basic_loop<scalar_t, int64_t, out_ndims, interp_size>(data, strides, n);
+      basic_loop_non_separable<scalar_t, int64_t, out_ndims, interp_size>(data, strides, n);
     } else {
       // fallback
-      basic_loop<scalar_t, int64_t, out_ndims, interp_size>(data, strides, n);
+      basic_loop_non_separable<scalar_t, int64_t, out_ndims, interp_size>(data, strides, n);
     }
   };
   iter.for_each(loop);
 }
 
 template <typename scalar_t, typename scale_type, nearest_idx_fn_t nearest_idx_fn>
-void cpu_upsample_nearest_channels_last(
+void upsample_nearest_channels_last(
     const Tensor& output_,
     const Tensor& input_,
     const scale_type& scales) {
@@ -561,7 +573,7 @@ inline VecType<scalar_t> interpolate(const scalar_t* t, accscalar_t w, Args... a
 }
 
 template <typename scalar_t, typename scale_type>
-void cpu_upsample_linear_channels_last(
+void upsample_linear_channels_last(
     const Tensor& output_,
     const Tensor& input_,
     bool align_corners,
@@ -708,10 +720,10 @@ void cpu_upsample_linear_channels_last(
   };
 
   if (ndim == 4) {
-    // upsample nearest 2d
+    // bilinear 2d
     at::parallel_for(0, num_batches, at::internal::GRAIN_SIZE / output_slice_size / 4, loop2d);
   } else {
-    // upsample nearest 3d
+    // trilinear 3d
     TORCH_INTERNAL_ASSERT(ndim == 5);
     at::parallel_for(0, num_batches, at::internal::GRAIN_SIZE / output_slice_size / 8, loop3d);
   }
@@ -721,8 +733,14 @@ void cpu_upsample_linear_channels_last(
   }
 }
 
-// Helper structs to use with upsample_generic_Nd_kernel_impl
+// Helper structs to use with upsample_non_separable_Nd_kernel_impl
 struct HelperInterpBase {
+
+  // Whether the separable kernels run the 1d pass of an axis. By default, an axis whose size doesn't
+  // change is left as is.
+  static inline bool needs_pass(int64_t input_size, int64_t output_size, const std::optional<double>& /*opt_scale*/) {
+    return input_size != output_size;
+  }
 
   static inline void init_indices_weights(
     at::ScalarType output_type,
@@ -787,7 +805,7 @@ struct HelperInterpBase {
   // for interpolation with antialiasing=false mode. It returns the maximal weights value.
   // This function is templated with scalar_t for type of scale and weights but is only used for
   // bilinear/bicubic modes on uint8 input and antialiasing=false (in this case scalar_t is double).
-  // For float input types we are using upsample_generic_Nd_kernel_impl and compute_indices_weights methods
+  // For float input types we are using upsample_non_separable_Nd_kernel_impl and compute_indices_weights methods
   template <typename scalar_t, typename aa_filter_fn_t>
   static inline scalar_t _compute_indices_min_size_weights(
     const int64_t i, const int64_t input_size, const scalar_t scale,
@@ -844,34 +862,16 @@ struct HelperInterpBase {
     return wt_max;
   }
 
-  // Note [ Support for antialias=False as a subcase of antialias=True ]
-  // This function was originally written with the hard assumption that
-  // antialias=True and it was later extended to support antialias=False.
-  // The only difference between aa and no-aa is in how the
-  // weights and indices are computed (and their number). In aa their number is
-  // variable but with no-aa, they're fixed to interp_size. The same "filters"
-  // can be used otherwise. HOWEVER, support for antialias=False here may not be
-  // optimally optimized: the code assumes an arbitrary number of weights and
-  // indices, but this can be optimized further when aa=False since we know
-  // their actual dimensions.
-  template <typename scalar_t, typename aa_filter_fn_t, int weight_index_stride=sizeof(scalar_t)>
-  static inline std::tuple<std::vector<Tensor>, int, scalar_t> _compute_index_ranges_weights(
-    int64_t input_size, int64_t output_size, int64_t stride, int64_t ndims,
-    int64_t reshape_dim, scalar_t scale,
-    int interp_size, aa_filter_fn_t aa_filter_fn, bool antialias, bool align_corners
+  // Allocates the {xmin, xsize, stride, weights, weights indices} tensors used by the separable kernels,
+  // for output_size output indices with max_interp_size weights each, and fills them using
+  // compute_weights_fn(i, weights_ptr, xmin, xsize), which returns the largest weight of output index i.
+  template <typename scalar_t, int weight_index_stride, typename compute_weights_fn_t>
+  static inline std::tuple<std::vector<Tensor>, int, scalar_t> _make_index_ranges_weights(
+    int64_t output_size, int64_t stride, int64_t ndims, int64_t reshape_dim, int max_interp_size,
+    compute_weights_fn_t compute_weights_fn
   ) {
 
     std::vector<Tensor> output;
-
-    scalar_t support;
-    int max_interp_size = 0;
-    if (antialias) {
-        support = (scale >= 1.0) ? (interp_size * 0.5) * scale : interp_size * 0.5;
-        max_interp_size = (int) std::ceil(support) * 2 + 1;
-    } else {
-        support = interp_size * 0.5;
-        max_interp_size = interp_size;
-    }
 
     auto new_shape = std::vector<int64_t>(ndims, 1);
     new_shape[reshape_dim] = output_size;
@@ -907,30 +907,7 @@ struct HelperInterpBase {
     scalar_t wt_max = 0.0;
     for (const auto i : c10::irange(output_size)) {
       int64_t xmin = 0, xsize = 0;
-      scalar_t wt_max_i;
-      if (antialias) {
-        wt_max_i = HelperInterpBase::_compute_indices_min_size_weights_aa(
-            i,
-            input_size,
-            scale,
-            support,
-            wt_ptr + i * max_interp_size,
-            max_interp_size,
-            aa_filter_fn,
-            xmin,
-            xsize);
-      } else {
-        wt_max_i = HelperInterpBase::_compute_indices_min_size_weights(
-            i,
-            input_size,
-            scale,
-            wt_ptr + i * max_interp_size,
-            max_interp_size,
-            aa_filter_fn,
-            align_corners,
-            xmin,
-            xsize);
-      }
+      scalar_t wt_max_i = compute_weights_fn(i, wt_ptr + i * max_interp_size, xmin, xsize);
       wt_max = std::max(wt_max, wt_max_i);
 
       idx_ptr_xmin[i] = xmin * stride;
@@ -938,7 +915,46 @@ struct HelperInterpBase {
       idx_ptr_stride[i] = stride;
       wt_idx_ptr[i] = i * max_interp_size * weight_index_stride;
     }
-    return {output, max_interp_size, wt_max};
+    return {std::move(output), max_interp_size, wt_max};
+  }
+
+  // Note [ Support for antialias=False as a subcase of antialias=True ]
+  // This function was originally written with the hard assumption that
+  // antialias=True and it was later extended to support antialias=False.
+  // The only difference between aa and no-aa is in how the
+  // weights and indices are computed (and their number). In aa their number is
+  // variable but with no-aa, they're fixed to interp_size. The same "filters"
+  // can be used otherwise. HOWEVER, support for antialias=False here may not be
+  // optimally optimized: the code assumes an arbitrary number of weights and
+  // indices, but this can be optimized further when aa=False since we know
+  // their actual dimensions.
+  template <typename scalar_t, typename aa_filter_fn_t, int weight_index_stride=sizeof(scalar_t)>
+  static inline std::tuple<std::vector<Tensor>, int, scalar_t> _compute_index_ranges_weights(
+    int64_t input_size, int64_t output_size, int64_t stride, int64_t ndims,
+    int64_t reshape_dim, scalar_t scale,
+    int interp_size, aa_filter_fn_t aa_filter_fn, bool antialias, bool align_corners
+  ) {
+
+    scalar_t support;
+    int max_interp_size = 0;
+    if (antialias) {
+        support = (scale >= 1.0) ? (interp_size * 0.5) * scale : interp_size * 0.5;
+        max_interp_size = (int) std::ceil(support) * 2 + 1;
+    } else {
+        support = interp_size * 0.5;
+        max_interp_size = interp_size;
+    }
+
+    return _make_index_ranges_weights<scalar_t, weight_index_stride>(
+        output_size, stride, ndims, reshape_dim, max_interp_size,
+        [&](int64_t i, scalar_t* wt_ptr, int64_t& xmin, int64_t& xsize) {
+          if (antialias) {
+            return HelperInterpBase::_compute_indices_min_size_weights_aa(
+                i, input_size, scale, support, wt_ptr, max_interp_size, aa_filter_fn, xmin, xsize);
+          }
+          return HelperInterpBase::_compute_indices_min_size_weights(
+              i, input_size, scale, wt_ptr, max_interp_size, aa_filter_fn, align_corners, xmin, xsize);
+        });
   }
 
   /*
@@ -947,7 +963,7 @@ struct HelperInterpBase {
   weights as double, but then convert them to int16 via some conversion logic
   detailed below. This allows us to compute all interpolation operation (sum of
   multiplications) as ints instead of floats. The result is converted back into
-  uint8 in basic_loop_aa_horizontal<uint8_t> (and vertical)
+  uint8 in basic_loop_separable_1d_horizontal<uint8_t> (and vertical)
 
   In essence the idea is to avoid a multiplication between a float (the
   weight) and an int (the pixel value) and instead run a multiplication between
@@ -994,7 +1010,15 @@ struct HelperInterpBase {
 
     auto [indices_weights, aligned_interp_size, wt_max] = HelperInterpBase::_compute_index_ranges_weights<double, aa_filter_fn_t, sizeof(int16_t)>(
         input_size, output_size, stride, ndims, reshape_dim, scale, interp_size, aa_filter_fn, antialias, align_corners);
-    interp_size = aligned_interp_size;
+    return _convert_weights_to_int16(std::move(indices_weights), aligned_interp_size, wt_max, output_size, align_i32);
+  }
+
+  // Converts in place the double weights computed by _make_index_ranges_weights<double, sizeof(int16_t)>
+  // to int16, and returns them with the number of weights per output index and the weights precision.
+  static inline std::tuple<std::vector<Tensor>, int, unsigned int> _convert_weights_to_int16(
+    std::vector<Tensor> indices_weights, int interp_size, double wt_max, int64_t output_size, bool align_i32
+  ) {
+    int aligned_interp_size = interp_size;
 
     // Rescale float weights to int16 and compute weights precision
     auto weights_f64 = indices_weights[3];
@@ -1028,7 +1052,7 @@ struct HelperInterpBase {
       }
     }
 
-    return {indices_weights, aligned_interp_size, weights_precision};
+    return {std::move(indices_weights), aligned_interp_size, weights_precision};
   }
 };
 
@@ -1318,7 +1342,7 @@ struct HelperInterpCubic : public HelperInterpBase {
 
           for (const auto j : c10::irange(interp_size)) {
             idx_ptr = output[2 * j + 0].data_ptr<int64_t>();
-            idx_ptr[i] = static_cast<int64_t>(std::max(std::min(input_index + j - 1, input_size - 1), zero)) * stride;
+            idx_ptr[i] = std::clamp<int64_t>(input_index + j - 1, zero, input_size - 1) * stride;
             wt_ptr = output[2 * j + 1].data_ptr<scalar_t>();
             wt_ptr[i] = coeffs[j];
           }
@@ -1409,6 +1433,226 @@ struct HelperInterpCubic : public HelperInterpBase {
 
 };
 
+struct HelperInterpLanczos : public HelperInterpBase {
+
+  static constexpr int interp_size = 6;
+
+  // Taken from
+  // https://github.com/python-pillow/Pillow/blob/8004234d879254cc354935ad42fbb51b1700925e/src/libImaging/Resample.c#L64-L86
+  template<typename scalar_t>
+  static inline scalar_t sinc_filter(scalar_t x) {
+    if (x == 0.0) {
+      return 1.0;
+    }
+    x *= c10::pi<scalar_t>;
+    return std::sin(x) / x;
+  }
+
+  template<typename scalar_t>
+  static inline scalar_t aa_filter(scalar_t x) {
+    // Lanczos-3 filter: sinc(x) * sinc(x/3) for |x| < 3
+    x = std::abs(x);
+    if (x < 3.0) {
+      return sinc_filter(x) * sinc_filter(x / 3.0);
+    }
+    return 0.0;
+  }
+
+  static inline std::vector<Tensor> compute_index_ranges_weights(
+    at::ScalarType scalar_type,
+    int64_t input_size,
+    int64_t output_size,
+    int64_t stride,
+    int64_t ndims,
+    int64_t reshape_dim,
+    bool align_corners,
+    const std::optional<double>& opt_scale,
+    bool antialias
+  ) {
+
+    std::vector<Tensor> indices_weights;
+    AT_DISPATCH_FLOATING_TYPES(
+      scalar_type, "compute_index_ranges_weights", [&] {
+
+        scalar_t scale = area_pixel_compute_scale<scalar_t>(
+            input_size, output_size, align_corners, opt_scale);
+
+        auto interp_size = HelperInterpLanczos::interp_size;
+
+        indices_weights = std::get<0>(HelperInterpLanczos::_compute_index_ranges_weights<scalar_t>(
+            input_size,
+            output_size,
+            stride,
+            ndims,
+            reshape_dim,
+            scale,
+            interp_size,
+            &HelperInterpLanczos::aa_filter<scalar_t>,
+            /*antialias=*/antialias,
+            /*align_corners=*/align_corners));
+      }
+    );
+    return indices_weights;
+  }
+
+  static inline std::tuple<std::vector<Tensor>, int, unsigned int> compute_index_ranges_int16_weights(
+    int64_t input_size,
+    int64_t output_size,
+    int64_t stride,
+    int64_t ndims,
+    int64_t reshape_dim,
+    bool align_corners,
+    const std::optional<double>& opt_scale,
+    bool antialias,
+    bool align_i32=false
+  ) {
+
+    auto interp_size = HelperInterpLanczos::interp_size;
+    auto fn = HelperInterpLanczos::aa_filter<double>;
+    return HelperInterpLanczos::_compute_index_ranges_int16_weights(
+        input_size, output_size, stride, ndims, reshape_dim,
+        align_corners, opt_scale, interp_size, fn, antialias, align_i32);
+  }
+
+};
+
+// mode="inter-area": OpenCV's cv::resize with INTER_AREA. As in OpenCV, the weights depend on both axes:
+// - If the output is no larger than the input along both axes (kLinear = false), each output pixel is
+//   the average of the input pixels under it, weighted by how much of each it covers. E.g. for a width
+//   of 5 -> 2, output pixel 0 covers input pixels 0, 1 and half of 2, with weights 0.4, 0.4 and 0.2.
+// - Otherwise (kLinear = true), each output pixel uses at most 2 input pixels: it copies the one it
+//   falls in, or blends the 2 it straddles by how much of it lies on each side. E.g. a width of 2 -> 5
+//   gives [a, a, (a+b)/2, b, b]. OpenCV uses this on both axes, including one that shrinks (e.g.
+//   100x50 -> 50x100), where for a shrink factor above 2 it skips input pixels.
+template <bool kLinear>
+struct HelperInterpInterArea : public HelperInterpBase {
+
+  // Number of input pixels per output pixel with kLinear. The area weights use up to ceil(scale) + 1.
+  static constexpr int interp_size = 2;
+
+  // cv::resize's scale (input size / output size) and inverse scale for one axis.
+  static inline std::pair<double, double> scales(
+      int64_t input_size, int64_t output_size, const std::optional<double>& opt_scale) {
+    const double inv_scale = (opt_scale.has_value() && opt_scale.value() > 0)
+        ? opt_scale.value()
+        : static_cast<double>(output_size) / input_size;
+    return {1.0 / inv_scale, inv_scale};
+  }
+
+  static inline int max_interp_size(double scale) {
+    return kLinear ? 2 : static_cast<int>(std::ceil(scale)) + 1;
+  }
+
+  // As in cv::resize, with kLinear an axis whose size doesn't change is still resampled if its scale isn't
+  // 1 (e.g. a size of 10 with scale_factor=1.04). If no size changes, the kernels copy the input, as
+  // cv::resize does.
+  static inline bool needs_pass(int64_t input_size, int64_t output_size, const std::optional<double>& opt_scale) {
+    return input_size != output_size || (kLinear && scales(input_size, output_size, opt_scale).second != 1.0);
+  }
+
+  // Weights of output index i, written to wt_ptr (max_interp_size values, zero-padded). Returns the
+  // largest weight.
+  template <typename scalar_t>
+  static inline scalar_t compute_weights(
+      int64_t i, int64_t input_size, double scale, double inv_scale, scalar_t* wt_ptr,
+      int64_t max_interp_size, int64_t& xmin, int64_t& xsize) {
+    std::fill(wt_ptr, wt_ptr + max_interp_size, static_cast<scalar_t>(0));
+    if constexpr (kLinear) {
+      // Coefficients of the area mode in cv::hal::resize. Past the last input pixel, OpenCV uses the
+      // last pixel with weight 1.
+      const auto sx = static_cast<int64_t>(std::floor(i * scale));
+      if (sx >= input_size - 1) {
+        xmin = input_size - 1;
+        xsize = 1;
+        wt_ptr[0] = 1;
+        return 1;
+      }
+      float fx = static_cast<float>((i + 1) - (sx + 1) * inv_scale);
+      fx = fx <= 0 ? 0.f : fx - std::floor(fx);
+      xmin = sx;
+      xsize = 2;
+      wt_ptr[0] = 1.f - fx;
+      wt_ptr[1] = fx;
+      return std::max(wt_ptr[0], wt_ptr[1]);
+    } else {
+      // computeResizeAreaTab in OpenCV's resize.cpp: the partially covered input pixels at both ends
+      // (if covered by more than 1e-3), and the fully covered ones in between, each weighted by its
+      // covered width divided by the output pixel's width.
+      const double fsx1 = i * scale;
+      const double fsx2 = fsx1 + scale;
+      const double cell_width = std::min(scale, input_size - fsx1);
+      auto sx2 = std::min(static_cast<int64_t>(std::floor(fsx2)), input_size - 1);
+      auto sx1 = std::min(static_cast<int64_t>(std::ceil(fsx1)), sx2);
+      xsize = 0;
+      scalar_t wt_max = 0;
+      auto emit = [&](float w) {
+        wt_ptr[xsize++] = w;
+        wt_max = std::max(wt_max, static_cast<scalar_t>(w));
+      };
+      xmin = sx1;
+      if (sx1 - fsx1 > 1e-3) {
+        xmin = sx1 - 1;
+        emit(static_cast<float>((sx1 - fsx1) / cell_width));
+      }
+      for (int64_t sx = sx1; sx < sx2; sx++) {
+        emit(static_cast<float>(1.0 / cell_width));
+      }
+      if (fsx2 - sx2 > 1e-3) {
+        emit(static_cast<float>(std::min(std::min(fsx2 - sx2, 1.), cell_width) / cell_width));
+      }
+      return wt_max;
+    }
+  }
+
+  static inline std::vector<Tensor> compute_index_ranges_weights(
+    at::ScalarType scalar_type,
+    int64_t input_size,
+    int64_t output_size,
+    int64_t stride,
+    int64_t ndims,
+    int64_t reshape_dim,
+    bool /*align_corners*/,
+    const std::optional<double>& opt_scale,
+    bool /*antialias*/
+  ) {
+    const auto s = scales(input_size, output_size, opt_scale);
+    const double scale = s.first, inv_scale = s.second;
+    const int max_size = max_interp_size(scale);
+    std::vector<Tensor> indices_weights;
+    AT_DISPATCH_FLOATING_TYPES(scalar_type, "compute_index_ranges_weights", [&] {
+      indices_weights = std::get<0>(HelperInterpBase::_make_index_ranges_weights<scalar_t, sizeof(scalar_t)>(
+          output_size, stride, ndims, reshape_dim, max_size,
+          [&](int64_t i, scalar_t* wt_ptr, int64_t& xmin, int64_t& xsize) {
+            return compute_weights<scalar_t>(i, input_size, scale, inv_scale, wt_ptr, max_size, xmin, xsize);
+          }));
+    });
+    return indices_weights;
+  }
+
+  static inline std::tuple<std::vector<Tensor>, int, unsigned int> compute_index_ranges_int16_weights(
+    int64_t input_size,
+    int64_t output_size,
+    int64_t stride,
+    int64_t ndims,
+    int64_t reshape_dim,
+    bool /*align_corners*/,
+    const std::optional<double>& opt_scale,
+    bool /*antialias*/,
+    bool align_i32=false
+  ) {
+    const auto s = scales(input_size, output_size, opt_scale);
+    const double scale = s.first, inv_scale = s.second;
+    const int max_size = max_interp_size(scale);
+    auto [indices_weights, interp_size, wt_max] = HelperInterpBase::_make_index_ranges_weights<double, sizeof(int16_t)>(
+        output_size, stride, ndims, reshape_dim, max_size,
+        [&](int64_t i, double* wt_ptr, int64_t& xmin, int64_t& xsize) {
+          return compute_weights<double>(i, input_size, scale, inv_scale, wt_ptr, max_size, xmin, xsize);
+        });
+    return HelperInterpBase::_convert_weights_to_int16(std::move(indices_weights), interp_size, wt_max, output_size, align_i32);
+  }
+
+};
+
 // Generic upsampling interpolation kernel for N-d case.
 // Input is assumed to be like NCHW, NCL, NCKHW - interpolated spatial dimension
 // are those from the end up to batch size N and number of channels C.
@@ -1418,7 +1662,7 @@ struct HelperInterpCubic : public HelperInterpBase {
 // - scale_type is template type for scales, typically std::optional<double>
 // - template<typename> class F is one of the above structs to compute indices and weights
 template <int out_ndims, typename scale_type, class F>
-void upsample_generic_Nd_kernel_impl(
+void upsample_non_separable_Nd_kernel_impl(
     const Tensor& output,
     const Tensor& input,
     bool align_corners,
@@ -1478,43 +1722,27 @@ void upsample_generic_Nd_kernel_impl(
 
   if (interp_size > 1) {
     // Nearest also supports uint8 tensor, so need to handle it separately
+    // Dispatch name should be "upsample_non_separable" but we keep the old
+    // name for internal BC.
     AT_DISPATCH_FLOATING_TYPES_AND2(
         kBFloat16, kHalf, iter.dtype(), "upsample_generic_Nd", [&] {
         // MSVC can not catch constexpr int interp_size here
         constexpr int mode = F::interp_size;
-        cpu_upsample_generic<scalar_t, out_ndims, mode>(iter);
+        upsample_non_separable<scalar_t, out_ndims, mode>(iter);
     });
   } else {
+    // Dispatch name should be "upsample_non_separable" but we keep the old
+    // name for internal BC.
     AT_DISPATCH_FLOATING_TYPES_AND3(kByte, kBFloat16, kHalf,
         iter.dtype(), "upsample_generic_Nd", [&] {
         constexpr int mode = F::interp_size;
-        cpu_upsample_generic<scalar_t, out_ndims, mode>(iter);
+        upsample_non_separable<scalar_t, out_ndims, mode>(iter);
     });
   }
 }
 
-template <typename scalar_t, bool is_horizontal>
-void cpu_upsample_generic_aa(at::TensorIterator& iter, unsigned int weights_precision) {
-
-  auto loop = [&](char** data, const int64_t* strides, int64_t n) {
-    if constexpr (is_horizontal) {
-
-      // Strides are : X 0 | 8 8 8 0 8  (Channels first)
-      // Strides are : X X | 0 0 0 0 0  (Channels last)
-      basic_loop_aa_horizontal<scalar_t>(data, strides, n, weights_precision);
-    } else {
-      // Strides are : X Y | 0 0 0 0 0 (Channels first)
-      // Strides are : X X | 0 0 0 0 0 (Channels last)
-      // upsampling data between contiguous dimensions (aka vertical resampling)
-      basic_loop_aa_vertical<scalar_t>(data, strides, n, weights_precision);
-    }
-  };
-
-  iter.for_each(loop);
-}
-
 template <int out_ndims, typename scale_type, class F, bool is_horizontal>
-void _separable_upsample_generic_Nd_kernel_impl_single_dim(
+void upsample_separable_1d(
     const Tensor& output,
     const Tensor& input,
     int interp_dim,
@@ -1543,8 +1771,8 @@ void _separable_upsample_generic_Nd_kernel_impl_single_dim(
   unsigned int weights_precision = 0;
 
   if (input_scalar_type == at::kByte) {
-    // This is a special branch to provide uint8 dtype support for bilinear and bicubic modes only
-    TORCH_INTERNAL_ASSERT(F::interp_size == 2 || F::interp_size == 4);
+    // This is a special branch to provide uint8 dtype support for bilinear, bicubic, lanczos and inter-area modes only
+    TORCH_INTERNAL_ASSERT(F::interp_size == 2 || F::interp_size == 4 || F::interp_size == 6);
     int unused = 0;
     std::tie(indices_weights, unused, weights_precision) =
       F::compute_index_ranges_int16_weights(
@@ -1574,9 +1802,36 @@ void _separable_upsample_generic_Nd_kernel_impl_single_dim(
 
   auto iter = config.build();
 
+  // Dispatch name should be "upsample_separable_1d" but we keep the old
+  // name for internal BC.
   AT_DISPATCH_FLOATING_TYPES_AND(
       at::ScalarType::Byte, iter.dtype(), "upsample_generic_Nd_aa", [&] {
-        cpu_upsample_generic_aa<scalar_t, is_horizontal>(iter, weights_precision);
+        auto loop = [&](char** data, const int64_t* strides, int64_t n) {
+          if constexpr (is_horizontal) {
+            // Strides are : X 0 | 8 8 8 0 8  (Channels first)
+            // Strides are : X X | 0 0 0 0 0  (Channels last)
+            basic_loop_separable_1d_horizontal<scalar_t>(data, strides, n, weights_precision);
+          } else {
+            // Usually the inner loop runs over W (channels first) or C
+            // (channels last) and the strides are:
+            //   X Y | 0 0 0 0 0 (Channels first)
+            //   X X | 0 0 0 0 0 (Channels last)
+            // The vertical kernel relies on that: it only reads the first
+            // element of each indices/weights tensor. TensorIterator squashes
+            // size-1 dims, so when every dim inside the interpolated one has
+            // size 1 (W == 1 in channels first, C == 1 and W == 1 in channels
+            // last) the interpolated dim itself becomes the inner loop and the
+            // strides are:
+            //   X 0 | 8 8 8 0 8
+            // The horizontal kernel handles arbitrary strides, so use it then.
+            if (is_zero_stride<5>(&strides[2])) {
+              basic_loop_separable_1d_vertical<scalar_t>(data, strides, n, weights_precision);
+            } else {
+              basic_loop_separable_1d_horizontal<scalar_t>(data, strides, n, weights_precision);
+            }
+          }
+        };
+        iter.for_each(loop);
       });
 }
 
@@ -1585,7 +1840,7 @@ void _separable_upsample_generic_Nd_kernel_impl_single_dim(
 // (dtype == uint8 and mode in ("bilinear", "bicubic")): this is used as
 // fallback in these settings when AVX isn't supported.
 template <int out_ndims, typename scale_type, class F>
-void separable_upsample_generic_Nd_kernel_impl(
+void upsample_separable_Nd_kernel_impl(
     const Tensor& output,
     const Tensor& input,
     bool align_corners,
@@ -1604,29 +1859,29 @@ void separable_upsample_generic_Nd_kernel_impl(
   at::Tensor temp_output, temp_input = input;
 
   int interp_dim = 0;
-  // Precompute the number of single dim resize method invocations
+  // Precompute the number of 1d resize ops
   // to avoid copying temporary buffer to output
-  int num_single_dim_ops = 0;
+  int num_1d_ops = 0;
   for (const auto i : c10::irange(out_ndims)) {
     interp_dim = 2 + out_ndims - 1 - i;
-    if (output_shape[interp_dim] != input_shape[interp_dim]) {
-      num_single_dim_ops += 1;
+    if (F::needs_pass(input_shape[interp_dim], output_shape[interp_dim], scales[interp_dim - 2])) {
+      num_1d_ops += 1;
     }
   }
 
-  // upsampling data within the contiguous dimension (aka horizontal resampling)
+  // Horizontal resampling (last spatial dim, i.e. W)
   interp_dim = 2 + out_ndims - 1;
-  if (output_shape[interp_dim] != input_shape[interp_dim]) {
+  if (F::needs_pass(input_shape[interp_dim], output_shape[interp_dim], scales[interp_dim - 2])) {
 
-    num_single_dim_ops -= 1;
-    if (num_single_dim_ops > 0) {
+    num_1d_ops -= 1;
+    if (num_1d_ops > 0) {
       temp_oshape[interp_dim] = output_shape[interp_dim];
       temp_output = at::empty(temp_oshape, input.options());
     } else {
       temp_output = output;
     }
 
-    _separable_upsample_generic_Nd_kernel_impl_single_dim<
+    upsample_separable_1d<
         out_ndims,
         scale_t,
         F,
@@ -1635,20 +1890,20 @@ void separable_upsample_generic_Nd_kernel_impl(
     temp_input = temp_output;
   }
 
-  // upsampling data between contiguous dimensions (aka vertical resampling)
+  // Vertical resampling (remaining spatial dims, e.g. H, D)
   for (const auto i : c10::irange(1, out_ndims)) {
     interp_dim = 2 + out_ndims - 1 - i;
-    if (output_shape[interp_dim] != input_shape[interp_dim]) {
+    if (F::needs_pass(input_shape[interp_dim], output_shape[interp_dim], scales[interp_dim - 2])) {
 
-      num_single_dim_ops -= 1;
-      if (num_single_dim_ops > 0) {
+      num_1d_ops -= 1;
+      if (num_1d_ops > 0) {
         temp_oshape[interp_dim] = output_shape[interp_dim];
         temp_output = at::empty(temp_oshape, input.options());
       } else {
         temp_output = output;
       }
 
-      _separable_upsample_generic_Nd_kernel_impl_single_dim<
+      upsample_separable_1d<
           out_ndims,
           scale_t,
           F,
@@ -1663,7 +1918,7 @@ void upsample_nearest1d_kernel_impl(
     const Tensor& output,
     const Tensor& input,
     std::optional<double> scales_w) {
-  upsample_generic_Nd_kernel_impl<1, scale_t, HelperInterpNearest>(
+  upsample_non_separable_Nd_kernel_impl<1, scale_t, HelperInterpNearest>(
       output, input, false, {scales_w});
 }
 
@@ -1671,26 +1926,28 @@ void _upsample_nearest_exact1d_kernel_impl(
     const Tensor& output,
     const Tensor& input,
     std::optional<double> scales_w) {
-  upsample_generic_Nd_kernel_impl<1, scale_t, HelperInterpNearestExact>(
+  upsample_non_separable_Nd_kernel_impl<1, scale_t, HelperInterpNearestExact>(
     output, input, false, {scales_w});
 }
 
-int _use_vectorized_kernel_cond_2d(
+int _use_channels_last_kernel_2d(
     const Tensor& output,
     const Tensor& input) {
-      // This condition is used to know whether we should dispatch to a vectorized
-      // kernel, or to the more general upsample_generic_Nd_kernel_impl(). For now,
-      // the vectorized kernels are only optimized for channels_last and when C >= 4
-      // (shape = NCHW). For a very wide range of use-cases (typically image or mask
-      // resizing where we have C < 4), using upsample_generic_Nd_kernel_impl() is
-      // actually faster. On top of that, benchmarks showed that this also depends on
-      // the *output* size (output_H + output_W), for both upsampling and
-      // downsampling. The current 128 threshold was determined through benchmarks.
+      // This condition is used to know whether we should dispatch to a
+      // channels-last-optimized kernel, or to the more general
+      // upsample_non_separable_Nd_kernel_impl(). For now, the channels-last kernels
+      // are only optimized for channels_last and when C >= 4 (shape = NCHW).
+      // For a very wide range of use-cases (typically image or mask resizing
+      // where we have C < 4), using upsample_non_separable_Nd_kernel_impl() is
+      // actually faster. On top of that, benchmarks showed that this also
+      // depends on the *output* size (output_H + output_W), for both
+      // upsampling and downsampling. The current 128 threshold was determined
+      // through benchmarks.
       return ((input.is_contiguous(at::MemoryFormat::ChannelsLast)) && (input.size(1) > 3)) || ((output.size(-2) + output.size(-1)) <= 128);
 }
 
-int _use_vectorized_kernel_cond_3d(
-    // Similar to _use_vectorized_kernel_cond_2d() but for 3d resampling (e.g. videos)
+int _use_channels_last_kernel_3d(
+    // Similar to _use_channels_last_kernel_2d() but for 3d resampling (e.g. videos)
     // Note that unlike the 2d case, this is not subject to small output size
     // overhead - hence the absence of the 128 threshold in the condition.
     const Tensor& output,
@@ -1704,13 +1961,13 @@ void upsample_nearest2d_kernel_impl(
     const Tensor& input,
     std::optional<double> scales_h,
     std::optional<double> scales_w) {
-  if (_use_vectorized_kernel_cond_2d(output, input)) {
+  if (_use_channels_last_kernel_2d(output, input)) {
     AT_DISPATCH_FLOATING_TYPES_AND3(kByte, kBFloat16, kHalf,
         input.scalar_type(), "upsample_nearest2d_channels_last", [&] {
-      cpu_upsample_nearest_channels_last<scalar_t, scale_t, nearest_idx>(output, input, {scales_h, scales_w});
+      upsample_nearest_channels_last<scalar_t, scale_t, nearest_idx>(output, input, {scales_h, scales_w});
     });
   } else {
-    upsample_generic_Nd_kernel_impl<2, scale_t, HelperInterpNearest>(
+    upsample_non_separable_Nd_kernel_impl<2, scale_t, HelperInterpNearest>(
       output, input, false, {scales_h, scales_w});
   }
 }
@@ -1720,12 +1977,12 @@ void _upsample_nearest_exact2d_kernel_impl(
     const Tensor& input,
     std::optional<double> scales_h,
     std::optional<double> scales_w) {
-  if (_use_vectorized_kernel_cond_2d(output, input)) {
+  if (_use_channels_last_kernel_2d(output, input)) {
     AT_DISPATCH_FLOATING_TYPES_AND3(kByte, kBFloat16, kHalf, input.scalar_type(), "upsample_nearest2d_channels_last", [&] {
-      cpu_upsample_nearest_channels_last<scalar_t, scale_t, nearest_exact_idx>(output, input, {scales_h, scales_w});
+      upsample_nearest_channels_last<scalar_t, scale_t, nearest_exact_idx>(output, input, {scales_h, scales_w});
     });
   } else {
-    upsample_generic_Nd_kernel_impl<2, scale_t, HelperInterpNearestExact>(
+    upsample_non_separable_Nd_kernel_impl<2, scale_t, HelperInterpNearestExact>(
       output, input, false, {scales_h, scales_w});
   }
 }
@@ -1736,13 +1993,13 @@ void upsample_nearest3d_kernel_impl(
     std::optional<double> scales_d,
     std::optional<double> scales_h,
     std::optional<double> scales_w) {
-  if (_use_vectorized_kernel_cond_3d(output, input)) {
+  if (_use_channels_last_kernel_3d(output, input)) {
     AT_DISPATCH_FLOATING_TYPES_AND3(kByte, kBFloat16, kHalf,
         input.scalar_type(), "upsample_nearest3d_channels_last", [&] {
-      cpu_upsample_nearest_channels_last<scalar_t, scale_t, nearest_idx>(output, input, {scales_d, scales_h, scales_w});
+      upsample_nearest_channels_last<scalar_t, scale_t, nearest_idx>(output, input, {scales_d, scales_h, scales_w});
     });
   } else {
-    upsample_generic_Nd_kernel_impl<3, scale_t, HelperInterpNearest>(
+    upsample_non_separable_Nd_kernel_impl<3, scale_t, HelperInterpNearest>(
       output, input, false, {scales_d, scales_h, scales_w});
   }
 }
@@ -1753,12 +2010,12 @@ void _upsample_nearest_exact3d_kernel_impl(
     std::optional<double> scales_d,
     std::optional<double> scales_h,
     std::optional<double> scales_w) {
-  if (_use_vectorized_kernel_cond_3d(output, input)) {
+  if (_use_channels_last_kernel_3d(output, input)) {
     AT_DISPATCH_FLOATING_TYPES_AND3(kByte, kBFloat16, kHalf, input.scalar_type(), "upsample_nearest3d_channels_last", [&] {
-      cpu_upsample_nearest_channels_last<scalar_t, scale_t, nearest_exact_idx>(output, input, {scales_d, scales_h, scales_w});
+      upsample_nearest_channels_last<scalar_t, scale_t, nearest_exact_idx>(output, input, {scales_d, scales_h, scales_w});
     });
   } else {
-    upsample_generic_Nd_kernel_impl<3, scale_t, HelperInterpNearestExact>(
+    upsample_non_separable_Nd_kernel_impl<3, scale_t, HelperInterpNearestExact>(
       output, input, false, {scales_d, scales_h, scales_w});
   }
 }
@@ -1768,7 +2025,7 @@ void upsample_linear1d_kernel_impl(
     const Tensor& input,
     bool align_corners,
     std::optional<double> scales_w) {
-  upsample_generic_Nd_kernel_impl<1, scale_t, HelperInterpLinear>(
+  upsample_non_separable_Nd_kernel_impl<1, scale_t, HelperInterpLinear>(
     output, input, align_corners, {scales_w});
 }
 
@@ -1780,17 +2037,17 @@ void upsample_bilinear2d_kernel_impl_float(
     std::optional<double> scales_h,
     std::optional<double> scales_w) {
 
-  // See note above about _use_vectorized_kernel_cond_2d(output, input). The extra cond is present
+  // See note above about _use_channels_last_kernel_2d(output, input). The extra cond is present
   // because benchmarks showed that with only 1 thread, images (C == 3) were
-  // slightly faster with the vectorized kernel than with the generic one.
+  // slightly faster with the channels-last kernel than with the generic one.
   // That's not the case for masks though (C == 1), which strongly benefit from
   // using the generic kernel.
-  if ((_use_vectorized_kernel_cond_2d(output, input)) || (at::get_num_threads() == 1 && input.size(1) == 3)) {
+  if ((_use_channels_last_kernel_2d(output, input)) || (at::get_num_threads() == 1 && input.size(1) == 3)) {
     AT_DISPATCH_FLOATING_TYPES_AND2(kBFloat16, kHalf, input.scalar_type(), "upsample_bilinear2d_channels_last", [&] {
-      cpu_upsample_linear_channels_last<scalar_t, scale_t>(output, input, align_corners, {scales_h, scales_w});
+      upsample_linear_channels_last<scalar_t, scale_t>(output, input, align_corners, {scales_h, scales_w});
     });
   } else {
-    upsample_generic_Nd_kernel_impl<2, scale_t, HelperInterpLinear>(
+    upsample_non_separable_Nd_kernel_impl<2, scale_t, HelperInterpLinear>(
       output, input, align_corners, {scales_h, scales_w});
   }
 }
@@ -1802,25 +2059,27 @@ void upsample_bilinear2d_kernel_impl(
     std::optional<double> scales_h,
     std::optional<double> scales_w) {
 
-  if (input.dtype() == at::kByte){
+  if (input.dtype() == at::kByte) {
     #ifdef CPU_CAPABILITY_AVX2
       if (input.size(1) <= 4) {
-        upsample_avx_bilinear_bicubic_uint8<scale_t, HelperInterpLinear>(input,
+        return upsample_avx_bilinear_bicubic_uint8<scale_t, HelperInterpLinear>(input,
           output, align_corners, {scales_h, scales_w},
           /*antialias=*/false);
-      } else {
-        separable_upsample_generic_Nd_kernel_impl<2, scale_t, HelperInterpLinear>(
-          output, input, align_corners, {scales_h, scales_w},
+      }
+    #elif defined(__aarch64__)
+      if (input.size(1) == 3
+          && input.is_contiguous(at::MemoryFormat::ChannelsLast)
+          && output.is_contiguous(at::MemoryFormat::ChannelsLast)) {
+        return upsample_neon_bilinear_bicubic_uint8<scale_t, HelperInterpLinear>(
+          input, output, align_corners, {scales_h, scales_w},
           /*antialias=*/false);
       }
-    #else  // CPU_CAPABILITY_AVX2
-      separable_upsample_generic_Nd_kernel_impl<2, scale_t, HelperInterpLinear>(
-        output, input, align_corners, {scales_h, scales_w},
-        /*antialias=*/false);
     #endif  // CPU_CAPABILITY_AVX2
-  } else {
-    upsample_bilinear2d_kernel_impl_float(output, input, align_corners, scales_h, scales_w);
+    return upsample_separable_Nd_kernel_impl<2, scale_t, HelperInterpLinear>(
+      output, input, align_corners, {scales_h, scales_w},
+      /*antialias=*/false);
   }
+  return upsample_bilinear2d_kernel_impl_float(output, input, align_corners, scales_h, scales_w);
 }
 
 
@@ -1830,21 +2089,26 @@ void upsample_bilinear2d_aa_kernel_impl(
     bool align_corners,
     std::optional<double> scales_h,
     std::optional<double> scales_w) {
-#ifdef CPU_CAPABILITY_AVX2
-  if (input.dtype() == at::kByte && input.size(1) <= 4) {
-    upsample_avx_bilinear_bicubic_uint8<scale_t, HelperInterpLinear>(
-      input, output, align_corners, {scales_h, scales_w},
-      /*antialias=*/true);
-  } else {
-    separable_upsample_generic_Nd_kernel_impl<2, scale_t, HelperInterpLinear>(
-        output, input, align_corners, {scales_h, scales_w},
-        /*antialias=*/true);
+  if (input.dtype() == at::kByte) {
+    #ifdef CPU_CAPABILITY_AVX2
+      if (input.size(1) <= 4) {
+        return upsample_avx_bilinear_bicubic_uint8<scale_t, HelperInterpLinear>(
+          input, output, align_corners, {scales_h, scales_w},
+          /*antialias=*/true);
+      }
+    #elif defined(__aarch64__)
+      if (input.size(1) == 3
+          && input.is_contiguous(at::MemoryFormat::ChannelsLast)
+          && output.is_contiguous(at::MemoryFormat::ChannelsLast)) {
+        return upsample_neon_bilinear_bicubic_uint8<scale_t, HelperInterpLinear>(
+          input, output, align_corners, {scales_h, scales_w},
+          /*antialias=*/true);
+      }
+    #endif  // CPU_CAPABILITY_AVX2
   }
-#else // CPU_CAPABILITY_AVX2
-  separable_upsample_generic_Nd_kernel_impl<2, scale_t, HelperInterpLinear>(
-      output, input, align_corners, {scales_h, scales_w},
-      /*antialias=*/true);
-#endif // CPU_CAPABILITY_AVX2
+  return upsample_separable_Nd_kernel_impl<2, scale_t, HelperInterpLinear>(
+    output, input, align_corners, {scales_h, scales_w},
+    /*antialias=*/true);
 }
 
 void upsample_trilinear3d_kernel_impl(
@@ -1854,12 +2118,12 @@ void upsample_trilinear3d_kernel_impl(
     std::optional<double> scales_d,
     std::optional<double> scales_h,
     std::optional<double> scales_w) {
-  if ((_use_vectorized_kernel_cond_3d(output, input))) {
+  if ((_use_channels_last_kernel_3d(output, input))) {
     AT_DISPATCH_FLOATING_TYPES_AND2(kBFloat16, kHalf, input.scalar_type(), "upsample_trilinear3d_channels_last", [&] {
-      cpu_upsample_linear_channels_last<scalar_t, scale_t>(output, input, align_corners, {scales_d, scales_h, scales_w});
+      upsample_linear_channels_last<scalar_t, scale_t>(output, input, align_corners, {scales_d, scales_h, scales_w});
     });
   } else {
-    upsample_generic_Nd_kernel_impl<3, scale_t, HelperInterpLinear>(
+    upsample_non_separable_Nd_kernel_impl<3, scale_t, HelperInterpLinear>(
       output, input, align_corners, {scales_d, scales_h, scales_w});
   }
 }
@@ -1871,27 +2135,28 @@ void upsample_bicubic2d_kernel_impl(
     std::optional<double> scales_h,
     std::optional<double> scales_w) {
 
-  if (input.dtype() == at::kByte){
+  if (input.dtype() == at::kByte) {
     #ifdef CPU_CAPABILITY_AVX2
       if (input.size(1) <= 4) {
-        upsample_avx_bilinear_bicubic_uint8<scale_t, HelperInterpCubic>(input,
+        return upsample_avx_bilinear_bicubic_uint8<scale_t, HelperInterpCubic>(input,
           output, align_corners, {scales_h, scales_w},
           /*antialias=*/false);
-      } else {
-        separable_upsample_generic_Nd_kernel_impl<2, scale_t, HelperInterpCubic>(
-          output, input, align_corners, {scales_h, scales_w},
+      }
+    #elif defined(__aarch64__)
+      if (input.size(1) == 3
+          && input.is_contiguous(at::MemoryFormat::ChannelsLast)
+          && output.is_contiguous(at::MemoryFormat::ChannelsLast)) {
+        return upsample_neon_bilinear_bicubic_uint8<scale_t, HelperInterpCubic>(
+          input, output, align_corners, {scales_h, scales_w},
           /*antialias=*/false);
       }
-    #else  // CPU_CAPABILITY_AVX2
-      separable_upsample_generic_Nd_kernel_impl<2, scale_t, HelperInterpCubic>(
-        output, input, align_corners, {scales_h, scales_w},
-        /*antialias=*/false);
     #endif  // CPU_CAPABILITY_AVX2
+    return upsample_separable_Nd_kernel_impl<2, scale_t, HelperInterpCubic>(
+      output, input, align_corners, {scales_h, scales_w},
+      /*antialias=*/false);
   }
-  else {
-    upsample_generic_Nd_kernel_impl<2, scale_t, HelperInterpCubic>(
-      output, input, align_corners, {scales_h, scales_w});
-  }
+  return upsample_non_separable_Nd_kernel_impl<2, scale_t, HelperInterpCubic>(
+    output, input, align_corners, {scales_h, scales_w});
 }
 
 void upsample_bicubic2d_aa_kernel_impl(
@@ -1901,28 +2166,123 @@ void upsample_bicubic2d_aa_kernel_impl(
     std::optional<double> scales_h,
     std::optional<double> scales_w) {
 
-#ifdef CPU_CAPABILITY_AVX2
-  if (input.dtype() == at::kByte && input.size(1) <= 4) {
-    upsample_avx_bilinear_bicubic_uint8<scale_t, HelperInterpCubic>(
-      input, output, align_corners, {scales_h, scales_w},
-      /*antialias=*/true);
-  } else {
-    separable_upsample_generic_Nd_kernel_impl<2, scale_t, HelperInterpCubic>(
-        output, input, align_corners, {scales_h, scales_w},
-        /*antialias=*/true);
+  if (input.dtype() == at::kByte) {
+    #ifdef CPU_CAPABILITY_AVX2
+      if (input.size(1) <= 4) {
+        return upsample_avx_bilinear_bicubic_uint8<scale_t, HelperInterpCubic>(
+          input, output, align_corners, {scales_h, scales_w},
+          /*antialias=*/true);
+      }
+    #elif defined(__aarch64__)
+      if (input.size(1) == 3
+          && input.is_contiguous(at::MemoryFormat::ChannelsLast)
+          && output.is_contiguous(at::MemoryFormat::ChannelsLast)) {
+        return upsample_neon_bilinear_bicubic_uint8<scale_t, HelperInterpCubic>(
+          input, output, align_corners, {scales_h, scales_w},
+          /*antialias=*/true);
+      }
+    #endif  // CPU_CAPABILITY_AVX2
   }
-#else // CPU_CAPABILITY_AVX2
-  separable_upsample_generic_Nd_kernel_impl<2, scale_t, HelperInterpCubic>(
-      output, input, align_corners, {scales_h, scales_w},
-      /*antialias=*/true);
-#endif // CPU_CAPABILITY_AVX2
+  return upsample_separable_Nd_kernel_impl<2, scale_t, HelperInterpCubic>(
+    output, input, align_corners, {scales_h, scales_w},
+    /*antialias=*/true);
+}
+
+void upsample_lanczos2d_aa_kernel_impl(
+    const Tensor& output,
+    const Tensor& input,
+    bool align_corners,
+    std::optional<double> scales_h,
+    std::optional<double> scales_w) {
+
+  if (input.dtype() == at::kByte) {
+    #ifdef CPU_CAPABILITY_AVX2
+      if (input.size(1) <= 4) {
+        return upsample_avx_bilinear_bicubic_uint8<scale_t, HelperInterpLanczos>(
+          input, output, align_corners, {scales_h, scales_w},
+          /*antialias=*/true);
+      }
+    #elif defined(__aarch64__)
+      if (input.size(1) == 3
+          && input.is_contiguous(at::MemoryFormat::ChannelsLast)
+          && output.is_contiguous(at::MemoryFormat::ChannelsLast)) {
+        return upsample_neon_bilinear_bicubic_uint8<scale_t, HelperInterpLanczos>(
+          input, output, align_corners, {scales_h, scales_w},
+          /*antialias=*/true);
+      }
+    #endif  // CPU_CAPABILITY_AVX2
+  }
+  return upsample_separable_Nd_kernel_impl<2, scale_t, HelperInterpLanczos>(
+    output, input, align_corners, {scales_h, scales_w},
+    /*antialias=*/true);
+}
+
+// cv::resize uses the area weights if the output is no larger than the input along both axes, and the
+// weights with at most 2 input pixels per output pixel otherwise.
+bool inter_area_uses_linear_weights(
+    const Tensor& input, const Tensor& output, std::optional<double> scales_h, std::optional<double> scales_w) {
+  using H = HelperInterpInterArea<false>;
+  return H::scales(input.size(2), output.size(2), scales_h).first < 1 ||
+      H::scales(input.size(3), output.size(3), scales_w).first < 1;
+}
+
+template <class F>
+void upsample_inter_area2d_kernel_impl_for(
+    const Tensor& output,
+    const Tensor& input,
+    std::optional<double> scales_h,
+    std::optional<double> scales_w) {
+  if (input.dtype() == at::kByte) {
+    #ifdef CPU_CAPABILITY_AVX2
+      // The RGB packing helpers flatten the spatial dimensions using the
+      // width stride, which can be arbitrary for a singleton width.
+      if (input.size(1) <= 4 &&
+          (input.size(3) != 1 || input.size(2) == 1 || input.stride(3) == input.stride(2)) &&
+          (output.is_contiguous() || output.is_contiguous(at::MemoryFormat::ChannelsLast)) &&
+          (output.size(3) != 1 || output.size(2) == 1 || output.stride(3) == output.stride(2))) {
+        return upsample_avx_bilinear_bicubic_uint8<scale_t, F>(
+          input, output, /*align_corners=*/false, {scales_h, scales_w},
+          /*antialias=*/true);
+      }
+    #elif defined(__aarch64__)
+      if (input.size(1) == 3
+          && input.is_contiguous(at::MemoryFormat::ChannelsLast)
+          && output.is_contiguous(at::MemoryFormat::ChannelsLast)) {
+        return upsample_neon_bilinear_bicubic_uint8<scale_t, F>(
+          input, output, /*align_corners=*/false, {scales_h, scales_w},
+          /*antialias=*/true);
+      }
+    #endif  // CPU_CAPABILITY_AVX2
+  }
+  return upsample_separable_Nd_kernel_impl<2, scale_t, F>(
+    output, input, /*align_corners=*/false, {scales_h, scales_w},
+    /*antialias=*/true);
+}
+
+// TODO: with at most 2 input pixels per output pixel (when an axis grows), cv::resize runs its INTER_LINEAR
+// code, which computes each output row in a single pass and reuses its input rows across output rows.
+// The separable kernels instead do a full horizontal pass into a temporary buffer and then a full vertical
+// pass, which is about 2x slower than OpenCV for uint8. A kernel specialized for 2 input pixels per output
+// pixel would close that gap.
+// TODO: for exact integer downscale factors, cv::resize sums integer blocks with a dedicated SIMD kernel
+// (resizeAreaFast_), which is about 4x faster than the separable kernels for a factor of 2.
+void upsample_inter_area2d_kernel_impl(
+    const Tensor& output,
+    const Tensor& input,
+    std::optional<double> scales_h,
+    std::optional<double> scales_w) {
+  if (inter_area_uses_linear_weights(input, output, scales_h, scales_w)) {
+    upsample_inter_area2d_kernel_impl_for<HelperInterpInterArea<true>>(output, input, scales_h, scales_w);
+  } else {
+    upsample_inter_area2d_kernel_impl_for<HelperInterpInterArea<false>>(output, input, scales_h, scales_w);
+  }
 }
 
 template <
     typename scalar_t,
     typename scale_type,
     class F>
-void cpu_upsample_genNd_backward_aa(
+void upsample_separable_Nd_backward_aa(
     const Tensor& grad_input_,
     const Tensor& grad_output_,
     bool align_corners,
@@ -2040,7 +2400,7 @@ void upsample_bilinear2d_aa_backward_kernel_impl(
     std::optional<double> scales_w) {
   AT_DISPATCH_FLOATING_TYPES(
       grad_output.scalar_type(), "upsample_bilinear2d_aa_backward_cpu", [&] {
-        cpu_upsample_genNd_backward_aa<scalar_t, scale_t, HelperInterpLinear>(
+        upsample_separable_Nd_backward_aa<scalar_t, scale_t, HelperInterpLinear>(
             grad_input, grad_output, align_corners, {scales_h, scales_w});
       });
 }
@@ -2053,7 +2413,20 @@ void upsample_bicubic2d_aa_backward_kernel_impl(
     std::optional<double> scales_w) {
   AT_DISPATCH_FLOATING_TYPES(
       grad_output.scalar_type(), "upsample_bicubic2d_aa_backward_cpu", [&] {
-        cpu_upsample_genNd_backward_aa<scalar_t, scale_t, HelperInterpCubic>(
+        upsample_separable_Nd_backward_aa<scalar_t, scale_t, HelperInterpCubic>(
+            grad_input, grad_output, align_corners, {scales_h, scales_w});
+      });
+}
+
+void upsample_lanczos2d_aa_backward_kernel_impl(
+    const Tensor& grad_input,
+    const Tensor& grad_output,
+    bool align_corners,
+    std::optional<double> scales_h,
+    std::optional<double> scales_w) {
+  AT_DISPATCH_FLOATING_TYPES(
+      grad_output.scalar_type(), "upsample_lanczos2d_aa_backward_cpu", [&] {
+        upsample_separable_Nd_backward_aa<scalar_t, scale_t, HelperInterpLanczos>(
             grad_input, grad_output, align_corners, {scales_h, scales_w});
       });
 }
@@ -2076,4 +2449,9 @@ REGISTER_DISPATCH(upsample_trilinear3d_kernel, &upsample_trilinear3d_kernel_impl
 REGISTER_DISPATCH(upsample_bicubic2d_kernel, &upsample_bicubic2d_kernel_impl)
 REGISTER_DISPATCH(_upsample_bicubic2d_aa_kernel, &upsample_bicubic2d_aa_kernel_impl)
 REGISTER_DISPATCH(_upsample_bicubic2d_aa_backward_kernel, &upsample_bicubic2d_aa_backward_kernel_impl)
+
+REGISTER_DISPATCH(_upsample_lanczos2d_aa_kernel, &upsample_lanczos2d_aa_kernel_impl)
+REGISTER_DISPATCH(_upsample_lanczos2d_aa_backward_kernel, &upsample_lanczos2d_aa_backward_kernel_impl)
+
+REGISTER_DISPATCH(_upsample_inter_area2d_kernel, &upsample_inter_area2d_kernel_impl)
 } // namespace at::native

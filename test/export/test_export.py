@@ -11,6 +11,7 @@ import math
 import operator
 import os
 import re
+import subprocess
 import sys
 import traceback
 import unittest
@@ -24,6 +25,7 @@ from unittest.mock import MagicMock, patch
 
 import torch
 import torch._dynamo as torchdynamo
+import torch._functorch._aot_autograd.graph_capture as graph_capture
 import torch.fx.traceback as fx_traceback
 import torch.nn.functional as F
 import torch.utils._pytree as pytree
@@ -42,14 +44,24 @@ from torch._export.utils import (
     is_param,
     register_dataclass_as_pytree_node,
 )
-from torch._functorch.aot_autograd import aot_export_joint_with_descriptors
+from torch._functorch.aot_autograd import (
+    aot_export_joint_with_descriptors,
+    aot_export_module,
+)
 from torch._higher_order_ops.associative_scan import associative_scan
 from torch._higher_order_ops.hints_wrap import hints_wrapper
 from torch._higher_order_ops.scan import scan
 from torch._higher_order_ops.while_loop import while_loop
 from torch._inductor.compile_fx import split_const_gm
+from torch._library.opaque_object import _OPAQUE_TYPES_BY_NAME
 from torch._subclasses import FakeTensorMode
+from torch._subclasses.fake_tensor import (
+    is_fake_tensor,
+    maybe_get_fake_mode,
+    maybe_get_real_tensor,
+)
 from torch.export import default_decompositions, Dim, export, unflatten
+from torch.export._patches import register_lstm_while_loop_decomposition
 from torch.export._trace import (
     _export,
     _export_to_torch_ir,
@@ -65,23 +77,32 @@ from torch.export.graph_signature import (
 from torch.export.passes import move_to_device_pass
 from torch.fx.experimental.proxy_tensor import make_fx
 from torch.fx.experimental.symbolic_shapes import ShapeEnv
+from torch.multiprocessing.reductions import StorageWeakRef
 from torch.testing import FileCheck
 from torch.testing._internal.common_cuda import (
     PLATFORM_SUPPORTS_FLASH_ATTENTION,
+    TEST_CUDA,
     xfailIfDistributedNotSupported,
+)
+from torch.testing._internal.common_device_type import (
+    instantiate_device_type_tests,
+    onlyAccelerator,
 )
 from torch.testing._internal.common_utils import (
     find_library_location,
+    HardwareClassification,
+    instantiate_parametrized_tests,
     IS_FBCODE,
     IS_MACOS,
     IS_SANDCASTLE,
     IS_WINDOWS,
+    parametrize,
     run_tests,
     skipIfCrossRef,
     skipIfRocm,
-    skipIfXpu,
-    TEST_TRANSFORMERS,
+    skipIfTorchDynamo,
     TEST_WITH_CROSSREF,
+    TEST_XPU,
     TestCase as TorchTestCase,
 )
 from torch.testing._internal.custom_tensor import (
@@ -90,7 +111,7 @@ from torch.testing._internal.custom_tensor import (
 )
 from torch.testing._internal.inductor_utils import GPU_TYPE, HAS_GPU
 from torch.testing._internal.torchbind_impls import load_torchbind_test_lib
-from torch.testing._internal.triton_utils import requires_cuda_and_triton, requires_gpu
+from torch.testing._internal.triton_utils import requires_gpu, requires_gpu_and_triton
 from torch.testing._internal.two_tensor import TwoTensor
 from torch.utils._pytree import (
     register_constant,
@@ -126,6 +147,8 @@ except ImportError:
 # will invalidate the patch.
 from torch.export import export
 
+
+device_type = acc.type if (acc := torch.accelerator.current_accelerator()) else "cpu"
 
 torch.library.define("testlib::returns_tensor_symint", "(Tensor x) -> (Tensor, SymInt)")
 torch.library.define(
@@ -310,6 +333,8 @@ def cleanup_dispatch_trace_metadata(mod: torch.export.ExportedProgram) -> None:
 
 @unittest.skipIf(not torchdynamo.is_dynamo_supported(), "dynamo isn't support")
 class TestDynamismExpression(TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
     def test_export_inline_constraints(self):
         class Module(torch.nn.Module):
             def forward(self, x):
@@ -383,12 +408,12 @@ class TestDynamismExpression(TestCase):
 graph():
     %p_parameter : [num_users=1] = placeholder[target=p_parameter]
     %x : [num_users=1] = placeholder[target=x]
-    %div : [num_users=2] = call_function[target=torch.ops.aten.div.Tensor](args = (%p_parameter, 2), kwargs = {})
-    %add : [num_users=1] = call_function[target=torch.ops.aten.add.Tensor](args = (%x, %div), kwargs = {})
-    return (div, add)""",
+    %div_tensor : [num_users=2] = call_function[target=torch.ops.aten.div.Tensor](args = (%p_parameter, 2), kwargs = {})
+    %add_tensor : [num_users=1] = call_function[target=torch.ops.aten.add.Tensor](args = (%x, %div_tensor), kwargs = {})
+    return (div_tensor, add_tensor)""",
         )
 
-        self.assertTrue("div" in val.keys())
+        self.assertTrue("div_tensor" in val.keys())
         self.assertTrue("parameter" in val.values())
 
         test_inp = torch.rand(4, 4)
@@ -435,6 +460,45 @@ graph():
             "x": (Dim.AUTO, Dim.STATIC),
         }
         ep = export(MyModel(), inps, dynamic_shapes=spec)
+
+    @torch.fx.experimental._config.patch(backed_size_oblivious=True)
+    def test_view_unify_cross_symbols(self):
+        """
+        Cross-symbol view triggers `Eq(s, 1)` specialization in
+        `_view_unbacked_meta` because `is_contiguous_or_false` returns False
+        on the non-contiguous slice from `cat → split`, and the recursive
+        non-size-oblivious branch uses `eval_eager` to specialize.
+
+        - With `unify_view_symbols_bso_meta=False` (default): export
+          fails with ConstraintViolationError ("specialized value of 1").
+        - With `unify_view_symbols_bso_meta=True`: `_view_unbacked_meta`
+          discovers the cross-symbol equality automatically, unifies the
+          symbols, and export succeeds without specialization.
+        """
+
+        class M(torch.nn.Module):
+            def forward(self, getattr_1, values_1):
+                wide = torch.cat([values_1] * 9, dim=1)
+                a, _ = torch.split(wide, [33536, 3328], dim=1)
+                x = a.view(getattr_1.size(0), -1, 256)
+                return x.sum() + getattr_1.sum()
+
+        getattr_1 = torch.randn(1, 8)
+        values_1 = torch.randn(1, 4096)
+        B = Dim("B", min=0, max=1024)
+        ds = {"getattr_1": {0: B}, "values_1": {0: B}}
+
+        # Without the flag → must FAIL with ConstraintViolationError.
+        with torch.fx.experimental._config.patch(unify_view_symbols_bso_meta=False):
+            with self.assertRaises(
+                torch._dynamo.exc.UserError,
+            ):
+                export(M(), (getattr_1, values_1), dynamic_shapes=ds, strict=False)
+
+        # With the flag → must SUCCEED.
+        with torch.fx.experimental._config.patch(unify_view_symbols_bso_meta=True):
+            ep = export(M(), (getattr_1, values_1), dynamic_shapes=ds, strict=False)
+            self.assertIsNotNone(ep)
 
     def test_export_constraints_error(self):
         class ConflictingConstraints(torch.nn.Module):
@@ -492,12 +556,7 @@ graph():
 
         inputs = (torch.arange(10), torch.tensor(2))
 
-        # See https://github.com/pytorch/pytorch/issues/154574
-        # # Without transforming the unbacked int expression, we can't export.
-        # with self.assertRaisesRegex(
-        #     RuntimeError, escape("Could not guard on data-dependent expression")
-        # ):
-        #     export(Module(identity), inputs, strict=True)
+        export(Module(identity), inputs, strict=True)
 
         # It works if we transform the whole unbacked int expression into
         # an unbacked int.
@@ -535,7 +594,6 @@ class InputModuleWithNestedSubclass(torch.nn.Module):
         return x + a
 
 
-@unittest.skipIf(IS_WINDOWS, "Windows isn't supported for this case")
 @unittest.skipIf(not torchdynamo.is_dynamo_supported(), "dynamo isn't support")
 class TestExport(TestCase):
     def _test_export_same_as_eager(self, f, args, kwargs=None):
@@ -547,6 +605,27 @@ class TestExport(TestCase):
         # self.assertEqual(
         #     exported_program.module()(*args, **reversed_kwargs), f(*args, **reversed_kwargs)
         # )
+
+    def test_guards_fn_recovers_from_unparse_recursion_error(self):
+        # Regression test: guards-fn codegen pretty-prints each guard for the
+        # assert error message via ast.unparse(ast.parse(...)), which recurses
+        # once per AST node. A deeply-nested guard (e.g. a sum over thousands of
+        # symbolic sizes) overflowed the recursion limit there, crashing export
+        # even though the pretty-printing is cosmetic and the executed guard
+        # does not depend on it. Codegen must fall back to the raw guard string
+        # instead of propagating the error.
+        #
+        # We inject the overflow via a mocked ast.unparse rather than building a
+        # genuinely deep expression: the test target is ASAN-instrumented, where
+        # deep ast.parse/compile recursion can abort the process before the
+        # pure-Python RecursionError is reached.
+        from torch.export._unlift import _convert_guards_code_to_fn
+
+        guard = "args[0] == 0"
+        with patch("ast.unparse", side_effect=RecursionError):
+            guards_fn = _convert_guards_code_to_fn([guard], [])
+
+        self.assertIsNotNone(guards_fn)
 
     def _check_dynamic_shapes_specs_and_shapes(
         self,
@@ -609,7 +688,523 @@ class TestExport(TestCase):
         inp = ([torch.ones(1, 3)], torch.ones(1, 3))
         self._test_export_same_as_eager(f, inp)
 
-    @testing.expectedFailureStrictV2
+    def test_non_strict_scalar_tensor_slice_bounds(self):
+        class Module(torch.nn.Module):
+            def forward(self, x, i):
+                start = i * 2
+                end = torch.minimum(start + 5, torch.tensor(x.size(0), device=x.device))
+                return x[start:end]
+
+        x = torch.randn(10)
+        i = torch.tensor(1, dtype=torch.int64)
+        ep = export(Module(), (x, i), strict=False)
+        self.assertEqual(ep.module()(x, i), Module()(x, i))
+        FileCheck().check_count("torch.ops.aten.slice.Tensor", 1, exactly=True).run(
+            str(ep.graph)
+        )
+
+    def test_non_strict_scalar_tensor_slice_step(self):
+        class Module(torch.nn.Module):
+            def forward(self, x, step):
+                torch._check(step.item() > 0)
+                return x[::step]
+
+        x = torch.randn(10)
+        step = torch.tensor(2, dtype=torch.int64)
+        ep = export(Module(), (x, step), strict=False)
+        self.assertEqual(ep.module()(x, step), Module()(x, step))
+        FileCheck().check_count("torch.ops.aten.slice.Tensor", 1, exactly=True).run(
+            str(ep.graph)
+        )
+
+    def test_non_strict_bool_scalar_tensor_slice_not_rewritten(self):
+        class Module(torch.nn.Module):
+            def forward(self, x, b):
+                return x[:b]
+
+        with self.assertRaisesRegex(
+            torch.fx.experimental.symbolic_shapes.GuardOnDataDependentSymNode,
+            "Could not guard on data-dependent expression",
+        ) as cm:
+            export(Module(), (torch.arange(5), torch.tensor(True)), strict=False)
+        self.assertNotIn("Expected a value of type 'Optional[int]'", str(cm.exception))
+
+    def test_non_strict_while_loop_scalar_tensor_slice_bounds(self):
+        class Module(torch.nn.Module):
+            def forward(self, x):
+                i = torch.tensor(0, dtype=torch.int64, device=x.device)
+                out = torch.zeros((), dtype=x.dtype, device=x.device)
+
+                def cond_fn(i, out, x):
+                    return i < 1
+
+                def body_fn(i, out, x):
+                    start = i * 2
+                    end = torch.minimum(
+                        start + 3, torch.tensor(x.size(0), device=x.device)
+                    )
+                    patch = x[start:end]
+                    return i + 1, out + patch.sum(), x.clone()
+
+                _, out, _ = torch.while_loop(cond_fn, body_fn, (i, out, x))
+                return out
+
+        x = torch.randn(10)
+        dynamic_shapes = {"x": {0: Dim("n", min=4, max=20)}}
+        ep = export(Module(), (x,), dynamic_shapes=dynamic_shapes, strict=False)
+        self.assertEqual(ep.module()(x), Module()(x))
+        FileCheck().check_count(
+            "torch.ops.higher_order.while_loop", 1, exactly=True
+        ).run(str(ep.graph))
+        FileCheck().check_count("torch.ops.aten.slice.Tensor", 1, exactly=True).run(
+            ep.graph_module.while_loop_body_graph_0.code
+        )
+
+    def test_non_strict_while_loop_scalar_tensor_slice_step(self):
+        class Module(torch.nn.Module):
+            def forward(self, x, step):
+                i = torch.tensor(0, dtype=torch.int64, device=x.device)
+                out = torch.zeros((), dtype=x.dtype, device=x.device)
+
+                def cond_fn(i, out, x, step):
+                    return i < 1
+
+                def body_fn(i, out, x, step):
+                    torch._check(step.item() > 0)
+                    patch = x[::step]
+                    return i + 1, out + patch.sum(), x.clone(), step.clone()
+
+                _, out, _, _ = torch.while_loop(cond_fn, body_fn, (i, out, x, step))
+                return out
+
+        x = torch.randn(10)
+        step = torch.tensor(2, dtype=torch.int64)
+        dynamic_shapes = {
+            "x": {0: Dim("n", min=4, max=20)},
+            "step": None,
+        }
+        ep = export(Module(), (x, step), dynamic_shapes=dynamic_shapes, strict=False)
+        self.assertEqual(ep.module()(x, step), Module()(x, step))
+        FileCheck().check_count(
+            "torch.ops.higher_order.while_loop", 1, exactly=True
+        ).run(str(ep.graph))
+        FileCheck().check_count("torch.ops.aten.slice.Tensor", 1, exactly=True).run(
+            ep.graph_module.while_loop_body_graph_0.code
+        )
+
+    def test_non_strict_while_loop_bool_scalar_tensor_slice_not_rewritten(self):
+        class Module(torch.nn.Module):
+            def forward(self, x, b):
+                i = torch.tensor(0, dtype=torch.int64, device=x.device)
+                out = torch.zeros((), dtype=x.dtype, device=x.device)
+
+                def cond_fn(i, out, x, b):
+                    return i < 1
+
+                def body_fn(i, out, x, b):
+                    patch = x[:b]
+                    return i + 1, out + patch.sum(), x.clone(), b.clone()
+
+                _, out, _, _ = torch.while_loop(cond_fn, body_fn, (i, out, x, b))
+                return out
+
+        dynamic_shapes = {
+            "x": {0: Dim("n", min=4, max=10)},
+            "b": None,
+        }
+        with self.assertRaisesRegex(
+            torchdynamo.exc.TorchRuntimeError,
+            "slice indices must be integers",
+        ) as cm:
+            export(
+                Module(),
+                (torch.arange(5, dtype=torch.float32), torch.tensor(True)),
+                dynamic_shapes=dynamic_shapes,
+                strict=False,
+            )
+        self.assertNotIn("Expected a value of type 'Optional[int]'", str(cm.exception))
+
+    @skipIfCrossRef  # CrossRefMode interferes with functorch ops
+    @skipIfTorchDynamo("export inside dynamo is not supported")
+    def test_gradient_tracking_tensors(self) -> None:
+        class JVP(torch.nn.Module):
+            def foo(self, x, r, t) -> torch.Tensor:
+                return x - 0.1 * r + 0.1 * t
+
+            def forward(self, x, y, r, t, z, o) -> tuple[torch.Tensor, torch.Tensor]:
+                return torch.func.jvp(
+                    self.foo,
+                    (x, r, t),
+                    (y, z, o),
+                )
+
+        inp = (
+            torch.rand(2, 4),
+            torch.rand(2, 4),
+            torch.rand(2, 1),
+            torch.rand(2, 1),
+            torch.zeros(2, 1),
+            torch.ones(2, 1),
+        )
+
+        output_before = JVP()(*inp)
+        ep = torch.export.export(JVP(), inp)
+        unf = torch.export.unflatten(ep)
+        output_after = unf(*inp)
+        self.assertTrue(torch.allclose(output_after[0], output_before[0]))
+        self.assertTrue(torch.allclose(output_after[1], output_before[1]))
+
+    @skipIfCrossRef
+    @skipIfTorchDynamo("export inside dynamo is not supported")
+    def test_jvp_export_complex_dtype(self) -> None:
+        class ComplexJVP(torch.nn.Module):
+            def forward(
+                self, x: torch.Tensor, v: torch.Tensor
+            ) -> tuple[torch.Tensor, torch.Tensor]:
+                def fn(x: torch.Tensor) -> torch.Tensor:
+                    return x * x
+
+                return torch.func.jvp(fn, (x,), (v,))
+
+        inp = (
+            torch.randn(3, 3, dtype=torch.complex64),
+            torch.randn(3, 3, dtype=torch.complex64),
+        )
+
+        output_before = ComplexJVP()(*inp)
+        ep = torch.export.export(ComplexJVP(), inp)
+        unf = torch.export.unflatten(ep)
+        output_after = unf(*inp)
+        self.assertTrue(torch.allclose(output_after[0], output_before[0]))
+        self.assertTrue(torch.allclose(output_after[1], output_before[1]))
+
+    @skipIfCrossRef
+    @skipIfTorchDynamo("export inside dynamo is not supported")
+    def test_jvp_export_inplace_ops(self) -> None:
+        class InplaceJVP(torch.nn.Module):
+            def forward(
+                self, x: torch.Tensor, v: torch.Tensor
+            ) -> tuple[torch.Tensor, torch.Tensor]:
+                def fn(x: torch.Tensor) -> torch.Tensor:
+                    y = x.clone()
+                    y.mul_(2.0)
+                    y.add_(1.0)
+                    return y
+
+                return torch.func.jvp(fn, (x,), (v,))
+
+        inp = (torch.randn(4, 4), torch.randn(4, 4))
+
+        output_before = InplaceJVP()(*inp)
+        ep = torch.export.export(InplaceJVP(), inp)
+        unf = torch.export.unflatten(ep)
+        output_after = unf(*inp)
+        self.assertTrue(torch.allclose(output_after[0], output_before[0]))
+        self.assertTrue(torch.allclose(output_after[1], output_before[1]))
+
+    @skipIfCrossRef
+    @skipIfTorchDynamo("export inside dynamo is not supported")
+    def test_jvp_export_nested(self) -> None:
+        class NestedJVP(torch.nn.Module):
+            def forward(
+                self, x: torch.Tensor, v: torch.Tensor
+            ) -> tuple[torch.Tensor, torch.Tensor]:
+                def outer_fn(x: torch.Tensor) -> torch.Tensor:
+                    def inner_fn(x: torch.Tensor) -> torch.Tensor:
+                        return torch.sin(x)
+
+                    primal, tangent = torch.func.jvp(inner_fn, (x,), (x,))
+                    return primal + tangent
+
+                return torch.func.jvp(outer_fn, (x,), (v,))
+
+        inp = (torch.randn(3, 3), torch.randn(3, 3))
+
+        output_before = NestedJVP()(*inp)
+        ep = torch.export.export(NestedJVP(), inp)
+        unf = torch.export.unflatten(ep)
+        output_after = unf(*inp)
+        self.assertTrue(torch.allclose(output_after[0], output_before[0]))
+        self.assertTrue(torch.allclose(output_after[1], output_before[1]))
+
+    @skipIfCrossRef
+    @skipIfTorchDynamo("export inside dynamo is not supported")
+    def test_jvp_export_multiple_outputs(self) -> None:
+        class MultiOutputJVP(torch.nn.Module):
+            def forward(
+                self, x: torch.Tensor, v: torch.Tensor
+            ) -> tuple[
+                tuple[torch.Tensor, torch.Tensor], tuple[torch.Tensor, torch.Tensor]
+            ]:
+                def fn(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+                    return torch.sin(x), torch.cos(x)
+
+                return torch.func.jvp(fn, (x,), (v,))
+
+        inp = (torch.randn(4, 4), torch.randn(4, 4))
+
+        output_before = MultiOutputJVP()(*inp)
+        ep = torch.export.export(MultiOutputJVP(), inp)
+        unf = torch.export.unflatten(ep)
+        output_after = unf(*inp)
+        # Check primals
+        self.assertTrue(torch.allclose(output_after[0][0], output_before[0][0]))
+        self.assertTrue(torch.allclose(output_after[0][1], output_before[0][1]))
+        # Check tangents
+        self.assertTrue(torch.allclose(output_after[1][0], output_before[1][0]))
+        self.assertTrue(torch.allclose(output_after[1][1], output_before[1][1]))
+
+    def _check_functorch_fake_views(self, graph, num_batched):
+        # Values recorded inside vmap and jvp are fake views of the tensors the
+        # functorch wrappers wrap, as in eager. Saving and loading rebuild the
+        # values without aliasing, so callers pass the graph of a direct export.
+        for node in graph.nodes:
+            if isinstance(node.meta.get("val"), torch.Tensor):
+                self.assertTrue(is_fake_tensor(node.meta["val"]), node.name)
+        add_batch_dim = torch._functorch.predispatch._add_batch_dim
+        batched = graph.find_nodes(op="call_function", target=add_batch_dim)
+        self.assertEqual(len(batched), num_batched)
+        for node in batched:
+            val, wrapped, dim = node.meta["val"], node.args[0].meta["val"], node.args[1]
+            self.assertEqual(
+                StorageWeakRef(val.untyped_storage()),
+                StorageWeakRef(wrapped.untyped_storage()),
+            )
+            self.assertEqual(val.storage_offset(), wrapped.storage_offset())
+            self.assertEqual(
+                val.stride(), wrapped.stride()[:dim] + wrapped.stride()[dim + 1 :]
+            )
+
+    @skipIfCrossRef
+    @skipIfTorchDynamo("export inside dynamo is not supported")
+    def test_nested_vmap_export(self) -> None:
+        class NestedVmap(torch.nn.Module):
+            def forward(self, x):
+                return torch.vmap(torch.vmap(lambda v: v * 2 + 1), in_dims=1)(x)
+
+        # x starts at a storage offset, and the outer vmap is over its second dim.
+        x = torch.randn(3, 4, 6)[:, :, 1:]
+        graph = torch.export.export(NestedVmap(), (x,)).graph
+        self._check_functorch_fake_views(graph, num_batched=2)
+        self.assertEqual(export(NestedVmap(), (x,)).module()(x), NestedVmap()(x))
+
+    @skipIfCrossRef
+    @skipIfTorchDynamo("export inside dynamo is not supported")
+    def test_vmap_export_dynamic_shapes(self) -> None:
+        # The recorded views get symbolic sizes from x, and a symbolic stride
+        # and storage offset from the slice of y.
+        class VmapOverColumns(torch.nn.Module):
+            def forward(self, x, y):
+                f = torch.vmap(lambda col: col * 2 + 1, in_dims=1)
+                return f(x), f(y[1:])
+
+        inp = (torch.randn(5, 4), torch.randn(4, 6))
+        dynamic_shapes = ({0: Dim("s")}, {1: Dim("t")})
+        graph = torch.export.export(
+            VmapOverColumns(), inp, dynamic_shapes=dynamic_shapes
+        ).graph
+        self._check_functorch_fake_views(graph, num_batched=2)
+        ep = export(VmapOverColumns(), inp, dynamic_shapes=dynamic_shapes)
+        for args in (inp, (torch.randn(7, 4), torch.randn(4, 9))):
+            self.assertEqual(ep.module()(*args), VmapOverColumns()(*args))
+
+    @skipIfCrossRef
+    @skipIfTorchDynamo("export inside dynamo is not supported")
+    def test_jvp_in_vmap_export(self) -> None:
+        class JvpInVmap(torch.nn.Module):
+            def forward(self, x, t):
+                def sin_jvp(x, t):
+                    return torch.func.jvp(torch.sin, (x,), (t,))
+
+                return torch.vmap(sin_jvp, in_dims=(0, 1))(x, t)
+
+        # x starts at a storage offset, and t is batched along its second dim.
+        inp = (torch.randn(3, 5)[:, 1:], torch.randn(4, 3))
+        graph = torch.export.export(JvpInVmap(), inp).graph
+        self._check_functorch_fake_views(graph, num_batched=2)
+        # Passes must not remove, fold or run the vmap and jvp calls on their
+        # own, and the calls that enter and leave a level have no users.
+        predispatch = torch._functorch.predispatch.__name__
+        calls = [
+            node
+            for node in graph.nodes
+            if getattr(node.target, "__module__", None) == predispatch
+        ]
+        self.assertLessEqual(
+            {
+                "_vmap_increment_nesting",
+                "_vmap_decrement_nesting",
+                "_jvp_increment_nesting",
+                "_jvp_decrement_nesting",
+                "_enter_dual_level",
+                "_exit_dual_level",
+            },
+            {node.target.__name__ for node in calls},
+        )
+        for node in calls:
+            self.assertTrue(node.is_impure(), node.name)
+        gm = export(JvpInVmap(), inp).module()
+        self.assertEqual(gm(*inp), JvpInVmap()(*inp))
+        gm.graph.eliminate_dead_code()
+        gm.recompile()
+        self.assertEqual(gm(*inp), JvpInVmap()(*inp))
+
+    @skipIfCrossRef
+    @skipIfTorchDynamo("export inside dynamo is not supported")
+    def test_vmap_dead_code_elimination(self) -> None:
+        # The calls that enter and leave the vmap level have no users.
+        class M(torch.nn.Module):
+            def forward(self, x):
+                return torch.vmap(lambda row: row * 2 + 1)(x)
+
+        x = torch.randn(3, 4)
+        gm = export(M(), (x,)).module()
+        gm.graph.eliminate_dead_code()
+        gm.recompile()
+        self.assertEqual(gm(x), M()(x))
+
+    @skipIfCrossRef
+    @skipIfTorchDynamo("export inside dynamo is not supported")
+    def test_scan_in_vmap_strict_export(self) -> None:
+        # Strict export traces scan inside vmap with batched operands. The
+        # outputs of scan stay batched, so leaving vmap does not broadcast them
+        # along the batch dim.
+
+        def combine(carry, x):
+            carry = carry + x
+            return carry, carry * 2
+
+        def scan_rows(x):
+            return scan(combine, torch.zeros_like(x[0]), x)
+
+        class ScanInVmap(torch.nn.Module):
+            def forward(self, xs):
+                return torch.vmap(scan_rows)(xs)
+
+        xs = torch.randn(3, 5, 4)
+        ep = torch.export.export(ScanInVmap(), (xs,), strict=True)
+        for node in ep.graph.output_node().args[0]:
+            self.assertNotIn(0, node.meta["val"].stride(), node.name)
+        ep = export(ScanInVmap(), (xs,), strict=True)
+        self.assertEqual(ep.module()(xs), ScanInVmap()(xs))
+
+    @skipIfCrossRef
+    @skipIfTorchDynamo("export inside dynamo is not supported")
+    def test_scan_in_vmap_inplace_write_strict_export(self) -> None:
+        # Writing a batched value in place into a scan output needs that output
+        # to be batched too.
+        def combine(carry, x):
+            return carry + x, carry * 2
+
+        class WriteIntoScanOutput(torch.nn.Module):
+            def forward(self, xs, other):
+                def per_sample(x, o):
+                    _, ys = scan(combine, torch.zeros_like(x[0]), x)
+                    return ys.add_(o)
+
+                return torch.vmap(per_sample)(xs, other)
+
+        inp = (torch.randn(3, 5, 4), torch.randn(3, 5, 4))
+        m = WriteIntoScanOutput()
+        self.assertEqual(export(m, inp, strict=True).module()(*inp), m(*inp))
+
+    @skipIfCrossRef
+    @skipIfTorchDynamo("export inside dynamo is not supported")
+    def test_cond_in_vmap_strict_export(self) -> None:
+        # The placeholders of the branches are batched values. They are
+        # recorded as fake views, except under real tensor propagation, where
+        # they keep the wrapper that carries the real tensor.
+        class CondInVmap(torch.nn.Module):
+            def forward(self, x, flag):
+                def branches(row):
+                    return torch.cond(flag.sum() > 0, torch.sin, torch.cos, (row,))
+
+                return torch.vmap(branches)(x)
+
+        inp = (torch.randn(3, 4), torch.ones(2))
+        functorch = torch._C._functorch
+        for real in (False, True):
+            with self.subTest(real=real):
+                with torch._functorch.config.patch(
+                    fake_tensor_propagate_real_tensors=real
+                ):
+                    ep = torch.export.export(CondInVmap(), inp, strict=True)
+                    exported = export(CondInVmap(), inp, strict=True)
+                placeholders = [
+                    node
+                    for name in ("true_graph_0", "false_graph_0")
+                    for node in getattr(ep.graph_module, name).graph.find_nodes(
+                        op="placeholder"
+                    )
+                ]
+                self.assertEqual(len(placeholders), 2)
+                for node in placeholders:
+                    val = node.meta["val"]
+                    if real:
+                        self.assertIsNotNone(
+                            maybe_get_real_tensor(functorch.get_unwrapped(val))
+                        )
+                    else:
+                        self.assertTrue(is_fake_tensor(val), node.name)
+                for args in (inp, (torch.randn(3, 4), -torch.ones(2))):
+                    self.assertEqual(exported.module()(*args), CondInVmap()(*args))
+
+    @skipIfCrossRef
+    @skipIfTorchDynamo("export inside dynamo is not supported")
+    def test_scan_output_keeps_no_constant(self) -> None:
+        # Tracing runs the combine function for one step, and the outputs of
+        # scan must not keep the constant values of that step. Outside vmap the
+        # output takes meta["val"], which holds none, not the combine output.
+
+        def combine(carry, x):
+            step, acc = carry
+            return (step + 1, acc + x), acc * 2
+
+        class StepCounter(torch.nn.Module):
+            def forward(self, xs):
+                (step, _), _ = scan(combine, (torch.tensor(0), torch.zeros(4)), xs)
+                return torch.zeros(step.item())
+
+        xs = torch.randn(5, 4)
+        ep = export(StepCounter(), (xs,), strict=False)
+        self.assertEqual(ep.module()(xs).shape, (5,))
+
+    # run_decompositions fails on a TwoTensor input, with or without vmap.
+    @testing.expectedFailureTrainingIRToRunDecomp
+    @testing.expectedFailureTrainingIRToRunDecompNonStrict
+    @skipIfCrossRef
+    @skipIfTorchDynamo("export inside dynamo is not supported")
+    def test_vmap_over_tensor_subclass(self) -> None:
+        # A wrapped tensor subclass may not support the view that is recorded
+        # for a plain fake tensor, so its values keep their functorch wrapper,
+        # also in nested vmap and inside jvp.
+        class Vmap(torch.nn.Module):
+            def forward(self, x):
+                return torch.vmap(lambda row: row * 2 + 1)(x)
+
+        class NestedVmap(torch.nn.Module):
+            def forward(self, x):
+                return torch.vmap(torch.vmap(lambda v: v * 2 + 1))(x)
+
+        class VmapInJvp(torch.nn.Module):
+            def forward(self, x):
+                return torch.func.jvp(torch.vmap(torch.sin), (x,), (x,))
+
+        x = TwoTensor(torch.randn(3, 4), torch.randn(3, 4))
+        add_batch_dim = torch._functorch.predispatch._add_batch_dim
+        for m in (Vmap(), NestedVmap(), VmapInJvp()):
+            with self.subTest(type(m).__name__):
+                # Saving and loading rebuild the values, so check a direct export.
+                graph = torch.export.export(m, (x,)).graph
+                batched = graph.find_nodes(op="call_function", target=add_batch_dim)
+                self.assertTrue(batched)
+                for node in batched:
+                    val = node.meta["val"]
+                    self.assertTrue(
+                        torch._C._functorch.is_batchedtensor(val), node.name
+                    )
+                self.assertEqual(export(m, (x,)).module()(x), m(x))
+
     @skipIfCrossRef
     def test_custom_tag_metadata_re_export(self):
         class Foo(torch.nn.Module):
@@ -646,7 +1241,7 @@ class TestExport(TestCase):
         # should not be copied to other nodes
         counter = 0
         for node in new_ep.graph.nodes:
-            if "custom" in node.meta:
+            if "quantization_tag" in node.meta.get("custom", {}):
                 counter += 1
                 self.assertTrue(node.meta["custom"]["quantization_tag"] == "foo")
                 self.assertTrue(node.target == torch.ops.aten.linear.default)
@@ -682,8 +1277,6 @@ class TestExport(TestCase):
                 self.assertTrue("custom" in node.meta)
                 self.assertTrue(node.meta["custom"] != {})
 
-    @testing.expectedFailureSerDer  # can't serialize functorch ops
-    @testing.expectedFailureSerDerNonStrict  # can't serialize functorch ops
     def test_vmap_to_assert(self):
         class VmapToAssert(torch.nn.Module):
             def forward(self, x, y):
@@ -801,14 +1394,14 @@ class TestExport(TestCase):
         self.assertExpectedInline(
             str(custom_metadata),
             """\
-('call_function', 'cat', {'moo': 0})
-('call_function', 'item', {'moo': 0})
-('call_function', 'ge_1', {'moo': 0})
+('call_function', 'cat_default', {'moo': 0})
+('call_function', 'item_default', {'moo': 0})
+('call_function', 'ge', {'moo': 0})
 ('call_function', '_assert_scalar_default', {'moo': 0})
-('call_function', 'mul_1', {'moo': 0})
+('call_function', 'mul', {'moo': 0})
 ('call_function', 'le', {'moo': 0})
 ('call_function', '_assert_scalar_default_1', {'moo': 0})
-('call_function', 'mul', {'moo': 0})""",
+('call_function', 'mul_tensor', {'moo': 0})""",
         )
 
     def test_uplift_common_custom_meta(self) -> None:
@@ -973,143 +1566,144 @@ def forward(self, x):
     v_proj_weight = self.v_proj.weight
     v_proj_bias = self.v_proj.bias
     _guards_fn = self._guards_fn(x);  _guards_fn = None
-    linear = torch.ops.aten.linear.default(x, q_proj_weight, q_proj_bias);  x = None
-    sum_1 = torch.ops.aten.sum.dim_IntList(linear, [-1])
-    detach = torch.ops.aten.detach.default(sum_1);  sum_1 = None
-    arange = torch.ops.aten.arange.start(0, 2, device = device(type='cpu'), pin_memory = False)
-    arange_1 = torch.ops.aten.arange.start(0, 1, device = device(type='cpu'), pin_memory = False)
-    arange_2 = torch.ops.aten.arange.start(0, 128, device = device(type='cpu'), pin_memory = False)
-    arange_3 = torch.ops.aten.arange.start(0, 128, device = device(type='cpu'), pin_memory = False)
+    linear_default = torch.ops.aten.linear.default(x, q_proj_weight, q_proj_bias);  x = None
+    sum_dim_int_list = torch.ops.aten.sum.dim_IntList(linear_default, [-1])
+    arange_start = torch.ops.aten.arange.start(0, 2, device = device(type='cpu'), pin_memory = False)
+    arange_start_1 = torch.ops.aten.arange.start(0, 1, device = device(type='cpu'), pin_memory = False)
+    arange_start_2 = torch.ops.aten.arange.start(0, 128, device = device(type='cpu'), pin_memory = False)
+    arange_start_3 = torch.ops.aten.arange.start(0, 128, device = device(type='cpu'), pin_memory = False)
+    detach_default = torch.ops.aten.detach.default(sum_dim_int_list);  sum_dim_int_list = None
     lazy_load_decompositions = torch._functorch.predispatch.lazy_load_decompositions();  lazy_load_decompositions = None
     _vmap_increment_nesting = torch._functorch.predispatch._vmap_increment_nesting(2, 'error');  _vmap_increment_nesting = None
-    _add_batch_dim = torch._functorch.predispatch._add_batch_dim(arange, 0, 1);  arange = None
+    _add_batch_dim = torch._functorch.predispatch._add_batch_dim(arange_start, 0, 1);  arange_start = None
     lazy_load_decompositions_1 = torch._functorch.predispatch.lazy_load_decompositions();  lazy_load_decompositions_1 = None
     _vmap_increment_nesting_1 = torch._functorch.predispatch._vmap_increment_nesting(1, 'error');  _vmap_increment_nesting_1 = None
-    _add_batch_dim_1 = torch._functorch.predispatch._add_batch_dim(arange_1, 0, 2);  arange_1 = _add_batch_dim_1 = None
+    _add_batch_dim_1 = torch._functorch.predispatch._add_batch_dim(arange_start_1, 0, 2);  arange_start_1 = _add_batch_dim_1 = None
     lazy_load_decompositions_2 = torch._functorch.predispatch.lazy_load_decompositions();  lazy_load_decompositions_2 = None
     _vmap_increment_nesting_2 = torch._functorch.predispatch._vmap_increment_nesting(128, 'error');  _vmap_increment_nesting_2 = None
-    _add_batch_dim_2 = torch._functorch.predispatch._add_batch_dim(arange_2, 0, 3);  arange_2 = None
+    _add_batch_dim_2 = torch._functorch.predispatch._add_batch_dim(arange_start_2, 0, 3);  arange_start_2 = None
     lazy_load_decompositions_3 = torch._functorch.predispatch.lazy_load_decompositions();  lazy_load_decompositions_3 = None
     _vmap_increment_nesting_3 = torch._functorch.predispatch._vmap_increment_nesting(128, 'error');  _vmap_increment_nesting_3 = None
-    _add_batch_dim_3 = torch._functorch.predispatch._add_batch_dim(arange_3, 0, 4);  arange_3 = None
-    remainder = torch.ops.aten.remainder.Scalar(_add_batch_dim_2, 128)
-    torch__dynamo__trace_wrapped_higher_order_op_mod_index0 = self.torch__dynamo__trace_wrapped_higher_order_op_ModIndex0
+    _add_batch_dim_3 = torch._functorch.predispatch._add_batch_dim(arange_start_3, 0, 4);  arange_start_3 = None
+    le_tensor = torch.ops.aten.le.Tensor(_add_batch_dim_3, _add_batch_dim_2);  _add_batch_dim_3 = None
+    remainder_scalar = torch.ops.aten.remainder.Scalar(_add_batch_dim_2, 128);  _add_batch_dim_2 = None
     function_const_func_spec0 = self.function_const_func_spec0
-    flat_apply = torch.ops.higher_order.flat_apply(function_const_func_spec0, torch__dynamo__trace_wrapped_higher_order_op_mod_index0, 'torch._dynamo._trace_wrapped_higher_order_op.ModIndex', detach, _add_batch_dim, remainder);  function_const_func_spec0 = torch__dynamo__trace_wrapped_higher_order_op_mod_index0 = _add_batch_dim = remainder = None
-    le = torch.ops.aten.le.Tensor(_add_batch_dim_3, _add_batch_dim_2);  _add_batch_dim_3 = _add_batch_dim_2 = None
-    gt = torch.ops.aten.gt.Scalar(flat_apply, 0);  flat_apply = None
-    and_1 = torch.ops.aten.__and__.Tensor(le, gt);  le = gt = None
-    _remove_batch_dim = torch._functorch.predispatch._remove_batch_dim(and_1, 4, 128, 0);  and_1 = None
+    torch__dynamo__trace_wrapped_higher_order_op_mod_index0 = self.torch__dynamo__trace_wrapped_higher_order_op_ModIndex0
+    flat_apply = torch.ops.higher_order.flat_apply(function_const_func_spec0, torch__dynamo__trace_wrapped_higher_order_op_mod_index0, 'torch._dynamo._trace_wrapped_higher_order_op.ModIndex', detach_default, _add_batch_dim, remainder_scalar);  function_const_func_spec0 = torch__dynamo__trace_wrapped_higher_order_op_mod_index0 = _add_batch_dim = remainder_scalar = None
+    gt_scalar = torch.ops.aten.gt.Scalar(flat_apply, 0);  flat_apply = None
+    __and___tensor = torch.ops.aten.__and__.Tensor(le_tensor, gt_scalar);  le_tensor = gt_scalar = None
+    _remove_batch_dim = torch._functorch.predispatch._remove_batch_dim(__and___tensor, 4, 128, 0);  __and___tensor = None
     _vmap_decrement_nesting = torch._functorch.predispatch._vmap_decrement_nesting();  _vmap_decrement_nesting = None
     _remove_batch_dim_1 = torch._functorch.predispatch._remove_batch_dim(_remove_batch_dim, 3, 128, 0);  _remove_batch_dim = None
     _vmap_decrement_nesting_1 = torch._functorch.predispatch._vmap_decrement_nesting();  _vmap_decrement_nesting_1 = None
     _remove_batch_dim_2 = torch._functorch.predispatch._remove_batch_dim(_remove_batch_dim_1, 2, 1, 0)
-    expand = torch.ops.aten.expand.default(_remove_batch_dim_1, [1, 128, 128]);  _remove_batch_dim_1 = expand = None
+    unsqueeze_default = torch.ops.aten.unsqueeze.default(_remove_batch_dim_1, 0);  _remove_batch_dim_1 = None
+    expand_default = torch.ops.aten.expand.default(unsqueeze_default, [1, 128, 128]);  unsqueeze_default = expand_default = None
     _vmap_decrement_nesting_2 = torch._functorch.predispatch._vmap_decrement_nesting();  _vmap_decrement_nesting_2 = None
     _remove_batch_dim_3 = torch._functorch.predispatch._remove_batch_dim(_remove_batch_dim_2, 1, 2, 0);  _remove_batch_dim_2 = None
     _vmap_decrement_nesting_3 = torch._functorch.predispatch._vmap_decrement_nesting();  _vmap_decrement_nesting_3 = None
-    pad = torch.ops.aten.pad.default(_remove_batch_dim_3, [0, 0, 0, 0]);  _remove_batch_dim_3 = None
-    view = torch.ops.aten.view.default(pad, [2, 1, 1, 128, 1, 128]);  pad = None
-    permute = torch.ops.aten.permute.default(view, [0, 1, 2, 4, 3, 5]);  view = None
-    sum_2 = torch.ops.aten.sum.dim_IntList(permute, [-2, -1]);  permute = None
-    eq = torch.ops.aten.eq.Scalar(sum_2, 16384)
-    gt_1 = torch.ops.aten.gt.Scalar(sum_2, 0)
-    lt = torch.ops.aten.lt.Scalar(sum_2, 16384);  sum_2 = None
-    and_2 = torch.ops.aten.__and__.Tensor(gt_1, lt);  gt_1 = lt = None
-    _assert_tensor_metadata_default = torch.ops.aten._assert_tensor_metadata.default(and_2, dtype = torch.bool, device = device(type='cpu'), layout = torch.strided);  _assert_tensor_metadata_default = None
-    to = torch.ops.aten.to.dtype(and_2, torch.int8);  and_2 = None
-    _assert_tensor_metadata_default_1 = torch.ops.aten._assert_tensor_metadata.default(eq, dtype = torch.bool, device = device(type='cpu'), layout = torch.strided);  _assert_tensor_metadata_default_1 = None
-    to_1 = torch.ops.aten.to.dtype(eq, torch.int8);  eq = None
-    _assert_tensor_metadata_default_2 = torch.ops.aten._assert_tensor_metadata.default(to, dtype = torch.int8, device = device(type='cpu'), layout = torch.strided);  _assert_tensor_metadata_default_2 = None
-    to_2 = torch.ops.aten.to.dtype(to, torch.int32);  to = None
-    sum_3 = torch.ops.aten.sum.dim_IntList(to_2, [-1])
-    argsort = torch.ops.aten.argsort.stable(to_2, stable = True, descending = True);  to_2 = None
-    _assert_tensor_metadata_default_3 = torch.ops.aten._assert_tensor_metadata.default(sum_3, dtype = torch.int64, device = device(type='cpu'), layout = torch.strided);  _assert_tensor_metadata_default_3 = None
-    to_3 = torch.ops.aten.to.dtype(sum_3, torch.int32, False, False, torch.contiguous_format);  sum_3 = None
-    _assert_tensor_metadata_default_4 = torch.ops.aten._assert_tensor_metadata.default(argsort, dtype = torch.int64, device = device(type='cpu'), layout = torch.strided);  _assert_tensor_metadata_default_4 = None
-    to_4 = torch.ops.aten.to.dtype(argsort, torch.int32, False, False, torch.contiguous_format);  argsort = None
-    _assert_tensor_metadata_default_5 = torch.ops.aten._assert_tensor_metadata.default(to_1, dtype = torch.int8, device = device(type='cpu'), layout = torch.strided);  _assert_tensor_metadata_default_5 = None
-    to_5 = torch.ops.aten.to.dtype(to_1, torch.int32);  to_1 = None
-    sum_4 = torch.ops.aten.sum.dim_IntList(to_5, [-1])
-    argsort_1 = torch.ops.aten.argsort.stable(to_5, stable = True, descending = True);  to_5 = None
-    _assert_tensor_metadata_default_6 = torch.ops.aten._assert_tensor_metadata.default(sum_4, dtype = torch.int64, device = device(type='cpu'), layout = torch.strided);  _assert_tensor_metadata_default_6 = None
-    to_6 = torch.ops.aten.to.dtype(sum_4, torch.int32, False, False, torch.contiguous_format);  sum_4 = None
-    _assert_tensor_metadata_default_7 = torch.ops.aten._assert_tensor_metadata.default(argsort_1, dtype = torch.int64, device = device(type='cpu'), layout = torch.strided);  _assert_tensor_metadata_default_7 = None
-    to_7 = torch.ops.aten.to.dtype(argsort_1, torch.int32, False, False, torch.contiguous_format);  argsort_1 = None
+    pad_default = torch.ops.aten.pad.default(_remove_batch_dim_3, [0, 0, 0, 0]);  _remove_batch_dim_3 = None
+    view_default = torch.ops.aten.view.default(pad_default, [2, 1, 1, 128, 1, 128]);  pad_default = None
+    permute_default = torch.ops.aten.permute.default(view_default, [0, 1, 2, 4, 3, 5]);  view_default = None
+    sum_dim_int_list_1 = torch.ops.aten.sum.dim_IntList(permute_default, [-2, -1]);  permute_default = None
+    eq_scalar = torch.ops.aten.eq.Scalar(sum_dim_int_list_1, 16384)
+    gt_scalar_1 = torch.ops.aten.gt.Scalar(sum_dim_int_list_1, 0)
+    lt_scalar = torch.ops.aten.lt.Scalar(sum_dim_int_list_1, 16384);  sum_dim_int_list_1 = None
+    __and___tensor_1 = torch.ops.aten.__and__.Tensor(gt_scalar_1, lt_scalar);  gt_scalar_1 = lt_scalar = None
+    _assert_tensor_metadata_default = torch.ops.aten._assert_tensor_metadata.default(__and___tensor_1, dtype = torch.bool, device = device(type='cpu'), layout = torch.strided);  _assert_tensor_metadata_default = None
+    to_dtype = torch.ops.aten.to.dtype(__and___tensor_1, torch.int8);  __and___tensor_1 = None
+    _assert_tensor_metadata_default_1 = torch.ops.aten._assert_tensor_metadata.default(eq_scalar, dtype = torch.bool, device = device(type='cpu'), layout = torch.strided);  _assert_tensor_metadata_default_1 = None
+    to_dtype_1 = torch.ops.aten.to.dtype(eq_scalar, torch.int8);  eq_scalar = None
+    _assert_tensor_metadata_default_2 = torch.ops.aten._assert_tensor_metadata.default(to_dtype, dtype = torch.int8, device = device(type='cpu'), layout = torch.strided);  _assert_tensor_metadata_default_2 = None
+    to_dtype_2 = torch.ops.aten.to.dtype(to_dtype, torch.int32);  to_dtype = None
+    argsort_stable = torch.ops.aten.argsort.stable(to_dtype_2, stable = True, descending = True)
+    sum_dim_int_list_2 = torch.ops.aten.sum.dim_IntList(to_dtype_2, [-1]);  to_dtype_2 = None
+    _assert_tensor_metadata_default_3 = torch.ops.aten._assert_tensor_metadata.default(sum_dim_int_list_2, dtype = torch.int64, device = device(type='cpu'), layout = torch.strided);  _assert_tensor_metadata_default_3 = None
+    to_dtype_3 = torch.ops.aten.to.dtype(sum_dim_int_list_2, torch.int32, False, False, torch.contiguous_format);  sum_dim_int_list_2 = None
+    _assert_tensor_metadata_default_4 = torch.ops.aten._assert_tensor_metadata.default(argsort_stable, dtype = torch.int64, device = device(type='cpu'), layout = torch.strided);  _assert_tensor_metadata_default_4 = None
+    to_dtype_4 = torch.ops.aten.to.dtype(argsort_stable, torch.int32, False, False, torch.contiguous_format);  argsort_stable = None
+    _assert_tensor_metadata_default_5 = torch.ops.aten._assert_tensor_metadata.default(to_dtype_1, dtype = torch.int8, device = device(type='cpu'), layout = torch.strided);  _assert_tensor_metadata_default_5 = None
+    to_dtype_5 = torch.ops.aten.to.dtype(to_dtype_1, torch.int32);  to_dtype_1 = None
+    argsort_stable_1 = torch.ops.aten.argsort.stable(to_dtype_5, stable = True, descending = True)
+    sum_dim_int_list_3 = torch.ops.aten.sum.dim_IntList(to_dtype_5, [-1]);  to_dtype_5 = None
+    _assert_tensor_metadata_default_6 = torch.ops.aten._assert_tensor_metadata.default(sum_dim_int_list_3, dtype = torch.int64, device = device(type='cpu'), layout = torch.strided);  _assert_tensor_metadata_default_6 = None
+    to_dtype_6 = torch.ops.aten.to.dtype(sum_dim_int_list_3, torch.int32, False, False, torch.contiguous_format);  sum_dim_int_list_3 = None
+    _assert_tensor_metadata_default_7 = torch.ops.aten._assert_tensor_metadata.default(argsort_stable_1, dtype = torch.int64, device = device(type='cpu'), layout = torch.strided);  _assert_tensor_metadata_default_7 = None
+    to_dtype_7 = torch.ops.aten.to.dtype(argsort_stable_1, torch.int32, False, False, torch.contiguous_format);  argsort_stable_1 = None
     lazy_load_decompositions_4 = torch._functorch.predispatch.lazy_load_decompositions();  lazy_load_decompositions_4 = None
     _vmap_increment_nesting_4 = torch._functorch.predispatch._vmap_increment_nesting(2, 'error');  _vmap_increment_nesting_4 = None
-    _add_batch_dim_4 = torch._functorch.predispatch._add_batch_dim(to_3, 0, 1)
-    _add_batch_dim_5 = torch._functorch.predispatch._add_batch_dim(to_4, 0, 1)
+    _add_batch_dim_4 = torch._functorch.predispatch._add_batch_dim(to_dtype_3, 0, 1)
+    _add_batch_dim_5 = torch._functorch.predispatch._add_batch_dim(to_dtype_4, 0, 1)
     lazy_load_decompositions_5 = torch._functorch.predispatch.lazy_load_decompositions();  lazy_load_decompositions_5 = None
     _vmap_increment_nesting_5 = torch._functorch.predispatch._vmap_increment_nesting(1, 'error');  _vmap_increment_nesting_5 = None
     _add_batch_dim_6 = torch._functorch.predispatch._add_batch_dim(_add_batch_dim_4, 0, 2);  _add_batch_dim_4 = None
     _add_batch_dim_7 = torch._functorch.predispatch._add_batch_dim(_add_batch_dim_5, 0, 2);  _add_batch_dim_5 = None
-    new_zeros = torch.ops.aten.new_zeros.default(_add_batch_dim_7, [1, 2], dtype = torch.int32, pin_memory = False)
-    arange_4 = torch.ops.aten.arange.default(1, dtype = torch.int32, device = device(type='cpu'), pin_memory = False)
-    unsqueeze = torch.ops.aten.unsqueeze.default(arange_4, -1);  arange_4 = None
-    arange_5 = torch.ops.aten.arange.default(1, dtype = torch.int32, device = device(type='cpu'), pin_memory = False)
-    unsqueeze_1 = torch.ops.aten.unsqueeze.default(_add_batch_dim_6, -1);  _add_batch_dim_6 = None
-    lt_1 = torch.ops.aten.lt.Tensor(arange_5, unsqueeze_1);  arange_5 = unsqueeze_1 = None
-    where = torch.ops.aten.where.ScalarOther(lt_1, _add_batch_dim_7, 1);  lt_1 = _add_batch_dim_7 = None
-    new_ones = torch.ops.aten.new_ones.default(new_zeros, [], pin_memory = False)
-    index_put_ = torch.ops.aten.index_put_.default(new_zeros, [unsqueeze, where], new_ones);  new_zeros = unsqueeze = where = new_ones = None
-    slice_1 = torch.ops.aten.slice.Tensor(index_put_, 1, 0, 1);  index_put_ = None
-    _remove_batch_dim_4 = torch._functorch.predispatch._remove_batch_dim(slice_1, 2, 1, 0);  slice_1 = None
+    arange_default = torch.ops.aten.arange.default(1, dtype = torch.int32, device = device(type='cpu'), pin_memory = False)
+    arange_default_1 = torch.ops.aten.arange.default(1, dtype = torch.int32, device = device(type='cpu'), pin_memory = False)
+    new_zeros_default = torch.ops.aten.new_zeros.default(_add_batch_dim_7, [1, 2], dtype = torch.int32, pin_memory = False)
+    new_ones_default = torch.ops.aten.new_ones.default(new_zeros_default, [], pin_memory = False)
+    unsqueeze_default_1 = torch.ops.aten.unsqueeze.default(_add_batch_dim_6, -1);  _add_batch_dim_6 = None
+    lt_tensor = torch.ops.aten.lt.Tensor(arange_default_1, unsqueeze_default_1);  arange_default_1 = unsqueeze_default_1 = None
+    unsqueeze_default_2 = torch.ops.aten.unsqueeze.default(arange_default, -1);  arange_default = None
+    where_scalar_other = torch.ops.aten.where.ScalarOther(lt_tensor, _add_batch_dim_7, 1);  lt_tensor = _add_batch_dim_7 = None
+    index_put__default = torch.ops.aten.index_put_.default(new_zeros_default, [unsqueeze_default_2, where_scalar_other], new_ones_default);  new_zeros_default = unsqueeze_default_2 = where_scalar_other = new_ones_default = None
+    slice_tensor = torch.ops.aten.slice.Tensor(index_put__default, 1, 0, 1);  index_put__default = None
+    _remove_batch_dim_4 = torch._functorch.predispatch._remove_batch_dim(slice_tensor, 2, 1, 0);  slice_tensor = None
     _vmap_decrement_nesting_4 = torch._functorch.predispatch._vmap_decrement_nesting();  _vmap_decrement_nesting_4 = None
     _remove_batch_dim_5 = torch._functorch.predispatch._remove_batch_dim(_remove_batch_dim_4, 1, 2, 0);  _remove_batch_dim_4 = None
     _vmap_decrement_nesting_5 = torch._functorch.predispatch._vmap_decrement_nesting();  _vmap_decrement_nesting_5 = None
-    transpose = torch.ops.aten.transpose.int(_remove_batch_dim_5, -2, -1);  _remove_batch_dim_5 = None
-    _assert_tensor_metadata_default_8 = torch.ops.aten._assert_tensor_metadata.default(transpose, dtype = torch.int32, device = device(type='cpu'), layout = torch.strided);  _assert_tensor_metadata_default_8 = None
-    to_8 = torch.ops.aten.to.dtype(transpose, torch.int32);  transpose = None
-    sum_5 = torch.ops.aten.sum.dim_IntList(to_8, [-1])
-    argsort_2 = torch.ops.aten.argsort.stable(to_8, stable = True, descending = True);  to_8 = None
-    _assert_tensor_metadata_default_9 = torch.ops.aten._assert_tensor_metadata.default(sum_5, dtype = torch.int64, device = device(type='cpu'), layout = torch.strided);  _assert_tensor_metadata_default_9 = None
-    to_9 = torch.ops.aten.to.dtype(sum_5, torch.int32, False, False, torch.contiguous_format);  sum_5 = None
-    _assert_tensor_metadata_default_10 = torch.ops.aten._assert_tensor_metadata.default(argsort_2, dtype = torch.int64, device = device(type='cpu'), layout = torch.strided);  _assert_tensor_metadata_default_10 = None
-    to_10 = torch.ops.aten.to.dtype(argsort_2, torch.int32, False, False, torch.contiguous_format);  argsort_2 = None
+    transpose_int = torch.ops.aten.transpose.int(_remove_batch_dim_5, -2, -1);  _remove_batch_dim_5 = None
+    _assert_tensor_metadata_default_8 = torch.ops.aten._assert_tensor_metadata.default(transpose_int, dtype = torch.int32, device = device(type='cpu'), layout = torch.strided);  _assert_tensor_metadata_default_8 = None
+    to_dtype_8 = torch.ops.aten.to.dtype(transpose_int, torch.int32);  transpose_int = None
+    argsort_stable_2 = torch.ops.aten.argsort.stable(to_dtype_8, stable = True, descending = True)
+    sum_dim_int_list_4 = torch.ops.aten.sum.dim_IntList(to_dtype_8, [-1]);  to_dtype_8 = None
+    _assert_tensor_metadata_default_9 = torch.ops.aten._assert_tensor_metadata.default(sum_dim_int_list_4, dtype = torch.int64, device = device(type='cpu'), layout = torch.strided);  _assert_tensor_metadata_default_9 = None
+    to_dtype_9 = torch.ops.aten.to.dtype(sum_dim_int_list_4, torch.int32, False, False, torch.contiguous_format);  sum_dim_int_list_4 = None
+    _assert_tensor_metadata_default_10 = torch.ops.aten._assert_tensor_metadata.default(argsort_stable_2, dtype = torch.int64, device = device(type='cpu'), layout = torch.strided);  _assert_tensor_metadata_default_10 = None
+    to_dtype_10 = torch.ops.aten.to.dtype(argsort_stable_2, torch.int32, False, False, torch.contiguous_format);  argsort_stable_2 = None
     lazy_load_decompositions_6 = torch._functorch.predispatch.lazy_load_decompositions();  lazy_load_decompositions_6 = None
     _vmap_increment_nesting_6 = torch._functorch.predispatch._vmap_increment_nesting(2, 'error');  _vmap_increment_nesting_6 = None
-    _add_batch_dim_8 = torch._functorch.predispatch._add_batch_dim(to_6, 0, 1)
-    _add_batch_dim_9 = torch._functorch.predispatch._add_batch_dim(to_7, 0, 1)
+    _add_batch_dim_8 = torch._functorch.predispatch._add_batch_dim(to_dtype_6, 0, 1)
+    _add_batch_dim_9 = torch._functorch.predispatch._add_batch_dim(to_dtype_7, 0, 1)
     lazy_load_decompositions_7 = torch._functorch.predispatch.lazy_load_decompositions();  lazy_load_decompositions_7 = None
     _vmap_increment_nesting_7 = torch._functorch.predispatch._vmap_increment_nesting(1, 'error');  _vmap_increment_nesting_7 = None
     _add_batch_dim_10 = torch._functorch.predispatch._add_batch_dim(_add_batch_dim_8, 0, 2);  _add_batch_dim_8 = None
     _add_batch_dim_11 = torch._functorch.predispatch._add_batch_dim(_add_batch_dim_9, 0, 2);  _add_batch_dim_9 = None
-    new_zeros_1 = torch.ops.aten.new_zeros.default(_add_batch_dim_11, [1, 2], dtype = torch.int32, pin_memory = False)
-    arange_6 = torch.ops.aten.arange.default(1, dtype = torch.int32, device = device(type='cpu'), pin_memory = False)
-    unsqueeze_2 = torch.ops.aten.unsqueeze.default(arange_6, -1);  arange_6 = None
-    arange_7 = torch.ops.aten.arange.default(1, dtype = torch.int32, device = device(type='cpu'), pin_memory = False)
-    unsqueeze_3 = torch.ops.aten.unsqueeze.default(_add_batch_dim_10, -1);  _add_batch_dim_10 = None
-    lt_2 = torch.ops.aten.lt.Tensor(arange_7, unsqueeze_3);  arange_7 = unsqueeze_3 = None
-    where_1 = torch.ops.aten.where.ScalarOther(lt_2, _add_batch_dim_11, 1);  lt_2 = _add_batch_dim_11 = None
-    new_ones_1 = torch.ops.aten.new_ones.default(new_zeros_1, [], pin_memory = False)
-    index_put__1 = torch.ops.aten.index_put_.default(new_zeros_1, [unsqueeze_2, where_1], new_ones_1);  new_zeros_1 = unsqueeze_2 = where_1 = new_ones_1 = None
-    slice_2 = torch.ops.aten.slice.Tensor(index_put__1, 1, 0, 1);  index_put__1 = None
-    _remove_batch_dim_6 = torch._functorch.predispatch._remove_batch_dim(slice_2, 2, 1, 0);  slice_2 = None
+    arange_default_2 = torch.ops.aten.arange.default(1, dtype = torch.int32, device = device(type='cpu'), pin_memory = False)
+    arange_default_3 = torch.ops.aten.arange.default(1, dtype = torch.int32, device = device(type='cpu'), pin_memory = False)
+    new_zeros_default_1 = torch.ops.aten.new_zeros.default(_add_batch_dim_11, [1, 2], dtype = torch.int32, pin_memory = False)
+    new_ones_default_1 = torch.ops.aten.new_ones.default(new_zeros_default_1, [], pin_memory = False)
+    unsqueeze_default_3 = torch.ops.aten.unsqueeze.default(_add_batch_dim_10, -1);  _add_batch_dim_10 = None
+    lt_tensor_1 = torch.ops.aten.lt.Tensor(arange_default_3, unsqueeze_default_3);  arange_default_3 = unsqueeze_default_3 = None
+    unsqueeze_default_4 = torch.ops.aten.unsqueeze.default(arange_default_2, -1);  arange_default_2 = None
+    where_scalar_other_1 = torch.ops.aten.where.ScalarOther(lt_tensor_1, _add_batch_dim_11, 1);  lt_tensor_1 = _add_batch_dim_11 = None
+    index_put__default_1 = torch.ops.aten.index_put_.default(new_zeros_default_1, [unsqueeze_default_4, where_scalar_other_1], new_ones_default_1);  new_zeros_default_1 = unsqueeze_default_4 = where_scalar_other_1 = new_ones_default_1 = None
+    slice_tensor_1 = torch.ops.aten.slice.Tensor(index_put__default_1, 1, 0, 1);  index_put__default_1 = None
+    _remove_batch_dim_6 = torch._functorch.predispatch._remove_batch_dim(slice_tensor_1, 2, 1, 0);  slice_tensor_1 = None
     _vmap_decrement_nesting_6 = torch._functorch.predispatch._vmap_decrement_nesting();  _vmap_decrement_nesting_6 = None
     _remove_batch_dim_7 = torch._functorch.predispatch._remove_batch_dim(_remove_batch_dim_6, 1, 2, 0);  _remove_batch_dim_6 = None
     _vmap_decrement_nesting_7 = torch._functorch.predispatch._vmap_decrement_nesting();  _vmap_decrement_nesting_7 = None
-    transpose_1 = torch.ops.aten.transpose.int(_remove_batch_dim_7, -2, -1);  _remove_batch_dim_7 = None
-    _assert_tensor_metadata_default_11 = torch.ops.aten._assert_tensor_metadata.default(transpose_1, dtype = torch.int32, device = device(type='cpu'), layout = torch.strided);  _assert_tensor_metadata_default_11 = None
-    to_11 = torch.ops.aten.to.dtype(transpose_1, torch.int32);  transpose_1 = None
-    sum_6 = torch.ops.aten.sum.dim_IntList(to_11, [-1])
-    argsort_3 = torch.ops.aten.argsort.stable(to_11, stable = True, descending = True);  to_11 = None
-    _assert_tensor_metadata_default_12 = torch.ops.aten._assert_tensor_metadata.default(sum_6, dtype = torch.int64, device = device(type='cpu'), layout = torch.strided);  _assert_tensor_metadata_default_12 = None
-    to_12 = torch.ops.aten.to.dtype(sum_6, torch.int32, False, False, torch.contiguous_format);  sum_6 = None
-    _assert_tensor_metadata_default_13 = torch.ops.aten._assert_tensor_metadata.default(argsort_3, dtype = torch.int64, device = device(type='cpu'), layout = torch.strided);  _assert_tensor_metadata_default_13 = None
-    to_13 = torch.ops.aten.to.dtype(argsort_3, torch.int32, False, False, torch.contiguous_format);  argsort_3 = None
-    linear_1 = torch.ops.aten.linear.default(linear, q_proj_weight, q_proj_bias);  q_proj_weight = q_proj_bias = None
-    view_1 = torch.ops.aten.view.default(linear_1, [2, 1, 128, 64]);  linear_1 = None
-    detach_19 = torch.ops.aten.detach.default(view_1);  view_1 = None
-    linear_2 = torch.ops.aten.linear.default(linear, k_proj_weight, k_proj_bias);  k_proj_weight = k_proj_bias = None
-    view_2 = torch.ops.aten.view.default(linear_2, [2, 1, 128, 64]);  linear_2 = None
-    detach_20 = torch.ops.aten.detach.default(view_2);  view_2 = None
-    linear_3 = torch.ops.aten.linear.default(linear, v_proj_weight, v_proj_bias);  linear = v_proj_weight = v_proj_bias = None
-    view_3 = torch.ops.aten.view.default(linear_3, [2, 1, 128, 64]);  linear_3 = None
-    detach_21 = torch.ops.aten.detach.default(view_3);  view_3 = None
-    sdpa_score0 = self.sdpa_score0
+    transpose_int_1 = torch.ops.aten.transpose.int(_remove_batch_dim_7, -2, -1);  _remove_batch_dim_7 = None
+    _assert_tensor_metadata_default_11 = torch.ops.aten._assert_tensor_metadata.default(transpose_int_1, dtype = torch.int32, device = device(type='cpu'), layout = torch.strided);  _assert_tensor_metadata_default_11 = None
+    to_dtype_11 = torch.ops.aten.to.dtype(transpose_int_1, torch.int32);  transpose_int_1 = None
+    argsort_stable_3 = torch.ops.aten.argsort.stable(to_dtype_11, stable = True, descending = True)
+    sum_dim_int_list_5 = torch.ops.aten.sum.dim_IntList(to_dtype_11, [-1]);  to_dtype_11 = None
+    _assert_tensor_metadata_default_12 = torch.ops.aten._assert_tensor_metadata.default(sum_dim_int_list_5, dtype = torch.int64, device = device(type='cpu'), layout = torch.strided);  _assert_tensor_metadata_default_12 = None
+    to_dtype_12 = torch.ops.aten.to.dtype(sum_dim_int_list_5, torch.int32, False, False, torch.contiguous_format);  sum_dim_int_list_5 = None
+    _assert_tensor_metadata_default_13 = torch.ops.aten._assert_tensor_metadata.default(argsort_stable_3, dtype = torch.int64, device = device(type='cpu'), layout = torch.strided);  _assert_tensor_metadata_default_13 = None
+    to_dtype_13 = torch.ops.aten.to.dtype(argsort_stable_3, torch.int32, False, False, torch.contiguous_format);  argsort_stable_3 = None
+    linear_default_1 = torch.ops.aten.linear.default(linear_default, q_proj_weight, q_proj_bias);  q_proj_weight = q_proj_bias = None
+    view_default_1 = torch.ops.aten.view.default(linear_default_1, [2, 1, 128, 64]);  linear_default_1 = None
+    detach_default_1 = torch.ops.aten.detach.default(view_default_1);  view_default_1 = None
+    linear_default_2 = torch.ops.aten.linear.default(linear_default, k_proj_weight, k_proj_bias);  k_proj_weight = k_proj_bias = None
+    view_default_2 = torch.ops.aten.view.default(linear_default_2, [2, 1, 128, 64]);  linear_default_2 = None
+    detach_default_2 = torch.ops.aten.detach.default(view_default_2);  view_default_2 = None
+    linear_default_3 = torch.ops.aten.linear.default(linear_default, v_proj_weight, v_proj_bias);  linear_default = v_proj_weight = v_proj_bias = None
+    view_default_3 = torch.ops.aten.view.default(linear_default_3, [2, 1, 128, 64]);  linear_default_3 = None
+    detach_default_3 = torch.ops.aten.detach.default(view_default_3);  view_default_3 = None
     sdpa_mask0 = self.sdpa_mask0
-    flex_attention = torch.ops.higher_order.flex_attention(detach_19, detach_20, detach_21, sdpa_score0, (128, 128, to_3, to_4, to_6, to_7, to_9, to_10, to_12, to_13, 128, 128, sdpa_mask0), 0.125, {'BACKEND': 'AUTO', 'PRESCALE_QK': False, 'ROWS_GUARANTEED_SAFE': False, 'BLOCKS_ARE_CONTIGUOUS': False, 'WRITE_DQ': True, 'OUTPUT_LOGSUMEXP': False, 'OUTPUT_MAX': False}, (), (detach,));  detach_19 = detach_20 = detach_21 = sdpa_score0 = to_3 = to_4 = to_6 = to_7 = to_9 = to_10 = to_12 = to_13 = sdpa_mask0 = detach = None
+    sdpa_score0 = self.sdpa_score0
+    flex_attention = torch.ops.higher_order.flex_attention(detach_default_1, detach_default_2, detach_default_3, sdpa_score0, (128, 128, to_dtype_3, to_dtype_4, to_dtype_6, to_dtype_7, to_dtype_9, to_dtype_10, to_dtype_12, to_dtype_13, None, None, None, None, 128, 128, sdpa_mask0), 0.125, {'BACKEND': 'AUTO', 'PRESCALE_QK': False, 'ROWS_GUARANTEED_SAFE': False, 'BLOCKS_ARE_CONTIGUOUS': False, 'WRITE_DQ': True, 'OUTPUT_LOGSUMEXP': False, 'OUTPUT_MAX': False}, (), (detach_default,), out_dtype = None);  detach_default_1 = detach_default_2 = detach_default_3 = sdpa_score0 = to_dtype_3 = to_dtype_4 = to_dtype_6 = to_dtype_7 = to_dtype_9 = to_dtype_10 = to_dtype_12 = to_dtype_13 = sdpa_mask0 = detach_default = None
     getitem = flex_attention[0]
     getitem_1 = flex_attention[1];  getitem_1 = None
     getitem_2 = flex_attention[2];  flex_attention = getitem_2 = None
@@ -1140,10 +1734,10 @@ def forward(self, x):
 graph():
     %x : [num_users=4] = placeholder[target=x]
     %_guards_fn : [num_users=0] = call_module[target=_guards_fn](args = (%x,), kwargs = {})
-    %add : [num_users=1] = call_function[target=torch.ops.aten.add.Tensor](args = (%x, %x), kwargs = {})
-    %add_1 : [num_users=1] = call_function[target=torch.ops.aten.add.Tensor](args = (%add, %x), kwargs = {})
-    %add_2 : [num_users=1] = call_function[target=torch.ops.aten.add.Tensor](args = (%x, %add_1), kwargs = {})
-    return (add_2,)""",
+    %add_tensor : [num_users=1] = call_function[target=torch.ops.aten.add.Tensor](args = (%x, %x), kwargs = {})
+    %add_tensor_1 : [num_users=1] = call_function[target=torch.ops.aten.add.Tensor](args = (%add_tensor, %x), kwargs = {})
+    %add_tensor_2 : [num_users=1] = call_function[target=torch.ops.aten.add.Tensor](args = (%x, %add_tensor_1), kwargs = {})
+    return (add_tensor_2,)""",
         )
 
     def test_bincount(self):
@@ -1162,6 +1756,23 @@ graph():
         inp = torch.randint(0, 8, (5,), dtype=torch.int64)
         self.assertTrue(torch.allclose(ep.module()(inp), M()(inp)))
 
+    def test_export_allows_aten_hardtanh_with_inverted_bounds(self):
+        class M(torch.nn.Module):
+            def forward(self, x):
+                return torch.ops.aten.hardtanh(x, min_val=2, max_val=0)
+
+        model = M()
+        x = torch.randn(3)
+        ep = export(model, (x,), strict=True)
+        self.assertEqual(ep.module()(x), model(x))
+        self.assertTrue(
+            any(
+                node.op == "call_function"
+                and node.target == torch.ops.aten.hardtanh.default
+                for node in ep.graph_module.graph.nodes
+            )
+        )
+
     def test_symint_output(self):
         class Foo(torch.nn.Module):
             def forward(self, x):
@@ -1174,192 +1785,243 @@ graph():
         export(Foo(), inputs, dynamic_shapes=dynamic_shapes)
 
     def test_dynamic_lstm(self):
-        from torch.export._patches import (
-            register_gru_while_loop_decomposition,
-            register_lstm_while_loop_decomposition,
-        )
+        # Disable mkldnn so eager uses the same pure-PyTorch LSTM/GRU as the
+        # while-loop decomposition, avoiding numerical divergence from the
+        # fused mkldnn kernel.
+        with torch.backends.mkldnn.flags(enabled=False):
+            from torch.export._patches import register_gru_while_loop_decomposition
 
-        # Test 1: Basic single-layer LSTM with dynamic sequence length
-        seqlen = 32
-        bs = 16
-        h = 512
+            # Test 1: Basic single-layer LSTM with dynamic sequence length
+            seqlen = 32
+            bs = 16
+            h = 512
 
-        class LSTM(torch.nn.Module):
-            def __init__(self, h):
-                super().__init__()
-                self.lstm = torch.nn.LSTM(h, h)
+            class LSTM(torch.nn.Module):
+                def __init__(self, h):
+                    super().__init__()
+                    self.lstm = torch.nn.LSTM(h, h)
 
-            def forward(self, x, h0, c0):
-                out, (_, _) = self.lstm(x, (h0, c0))
-                return out
+                def forward(self, x, h0, c0):
+                    out, (_, _) = self.lstm(x, (h0, c0))
+                    return out
 
-        x = torch.randn(seqlen, bs, h)
-        h0, c0 = torch.randn(1, bs, h), torch.randn(1, bs, h)
+            x = torch.randn(seqlen, bs, h)
+            h0, c0 = torch.randn(1, bs, h), torch.randn(1, bs, h)
 
-        model = LSTM(h)
-        eager_out = model(x, h0, c0)
-        dynamic_shapes = {
-            "x": {0: Dim.DYNAMIC},
-            "h0": None,
-            "c0": None,
-        }
+            model = LSTM(h)
+            eager_out = model(x, h0, c0)
+            dynamic_shapes = {
+                "x": {0: Dim.DYNAMIC},
+                "h0": None,
+                "c0": None,
+            }
 
-        with register_lstm_while_loop_decomposition():
-            ep = export(model, (x, h0, c0), dynamic_shapes=dynamic_shapes)
-        ep_out = ep.module()(x, h0, c0)
-        self.assertEqual(eager_out, ep_out)
-        # test dynamic output with different sequence length
-        x_ = torch.randn(64, bs, h)
-        ep_out_dynamic = ep.module()(x_, h0, c0)
-        self.assertEqual(ep_out_dynamic, model(x_, h0, c0))
+            with register_lstm_while_loop_decomposition():
+                ep = export(model, (x, h0, c0), dynamic_shapes=dynamic_shapes)
+            ep_out = ep.module()(x, h0, c0)
+            self.assertEqual(eager_out, ep_out)
+            # test dynamic output with different sequence length
+            x_ = torch.randn(64, bs, h)
+            ep_out_dynamic = ep.module()(x_, h0, c0)
+            self.assertEqual(ep_out_dynamic, model(x_, h0, c0))
 
-        # Test 2: Bidirectional LSTM
+            # Test 2: Bidirectional LSTM
+            class BiLSTM(torch.nn.Module):
+                def __init__(self, h):
+                    super().__init__()
+                    self.lstm = torch.nn.LSTM(h, h, bidirectional=True)
+
+                def forward(self, x, h0, c0):
+                    out, (_, _) = self.lstm(x, (h0, c0))
+                    return out
+
+            h0_bi = torch.randn(2, bs, h)
+            c0_bi = torch.randn(2, bs, h)
+            model_bi = BiLSTM(h)
+            eager_out_bi = model_bi(x, h0_bi, c0_bi)
+            dynamic_shapes_bi = {
+                "x": {0: Dim.DYNAMIC},
+                "h0": None,
+                "c0": None,
+            }
+
+            with register_lstm_while_loop_decomposition():
+                ep_bi = export(
+                    model_bi, (x, h0_bi, c0_bi), dynamic_shapes=dynamic_shapes_bi
+                )
+            ep_out_bi = ep_bi.module()(x, h0_bi, c0_bi)
+            self.assertEqual(eager_out_bi, ep_out_bi)
+            # test with different sequence length
+            ep_out_bi_dynamic = ep_bi.module()(x_, h0_bi, c0_bi)
+            self.assertEqual(ep_out_bi_dynamic, model_bi(x_, h0_bi, c0_bi))
+
+            # Test 3: Multi-layer LSTM
+            class MultiLayerLSTM(torch.nn.Module):
+                def __init__(self, h, num_layers=2):
+                    super().__init__()
+                    self.lstm = torch.nn.LSTM(h, h, num_layers=num_layers)
+
+                def forward(self, x, h0, c0):
+                    out, (_, _) = self.lstm(x, (h0, c0))
+                    return out
+
+            num_layers = 2
+            h0_multi = torch.randn(num_layers, bs, h)
+            c0_multi = torch.randn(num_layers, bs, h)
+            model_multi = MultiLayerLSTM(h, num_layers)
+            eager_out_multi = model_multi(x, h0_multi, c0_multi)
+            dynamic_shapes_multi = {
+                "x": {0: Dim.DYNAMIC},
+                "h0": None,
+                "c0": None,
+            }
+
+            with register_lstm_while_loop_decomposition():
+                ep_multi = export(
+                    model_multi,
+                    (x, h0_multi, c0_multi),
+                    dynamic_shapes=dynamic_shapes_multi,
+                )
+            ep_out_multi = ep_multi.module()(x, h0_multi, c0_multi)
+            self.assertEqual(eager_out_multi, ep_out_multi)
+            ep_out_multi_dynamic = ep_multi.module()(x_, h0_multi, c0_multi)
+            self.assertEqual(ep_out_multi_dynamic, model_multi(x_, h0_multi, c0_multi))
+
+            # Test 4: batch_first=True
+            class BatchFirstLSTM(torch.nn.Module):
+                def __init__(self, h):
+                    super().__init__()
+                    self.lstm = torch.nn.LSTM(h, h, batch_first=True)
+
+                def forward(self, x, h0, c0):
+                    out, (_, _) = self.lstm(x, (h0, c0))
+                    return out
+
+            x_batch_first = torch.randn(bs, seqlen, h)
+            model_batch_first = BatchFirstLSTM(h)
+            eager_out_batch_first = model_batch_first(x_batch_first, h0, c0)
+            dynamic_shapes_batch_first = {
+                "x": {1: Dim.DYNAMIC},  # dynamic dimension is now dim 1
+                "h0": None,
+                "c0": None,
+            }
+
+            with register_lstm_while_loop_decomposition():
+                ep_batch_first = export(
+                    model_batch_first,
+                    (x_batch_first, h0, c0),
+                    dynamic_shapes=dynamic_shapes_batch_first,
+                )
+            ep_out_batch_first = ep_batch_first.module()(x_batch_first, h0, c0)
+            self.assertEqual(eager_out_batch_first, ep_out_batch_first)
+            x_batch_first_dynamic = torch.randn(bs, 64, h)
+            ep_out_batch_first_dynamic = ep_batch_first.module()(
+                x_batch_first_dynamic, h0, c0
+            )
+            self.assertEqual(
+                ep_out_batch_first_dynamic,
+                model_batch_first(x_batch_first_dynamic, h0, c0),
+            )
+
+            # Test 5: GRU with dynamic sequence length
+            class GRU(torch.nn.Module):
+                def __init__(self, h):
+                    super().__init__()
+                    self.gru = torch.nn.GRU(h, h)
+
+                def forward(self, x, h0):
+                    out, _ = self.gru(x, h0)
+                    return out
+
+            model_gru = GRU(h)
+            eager_out_gru = model_gru(x, h0)
+            dynamic_shapes_gru = {
+                "x": {0: Dim.DYNAMIC},
+                "h0": None,
+            }
+
+            with register_gru_while_loop_decomposition():
+                ep_gru = export(model_gru, (x, h0), dynamic_shapes=dynamic_shapes_gru)
+            ep_out_gru = ep_gru.module()(x, h0)
+            self.assertEqual(eager_out_gru, ep_out_gru)
+            ep_out_gru_dynamic = ep_gru.module()(x_, h0)
+            self.assertEqual(ep_out_gru_dynamic, model_gru(x_, h0))
+
+            # Test 6: Bidirectional GRU
+            class BiGRU(torch.nn.Module):
+                def __init__(self, h):
+                    super().__init__()
+                    self.gru = torch.nn.GRU(h, h, bidirectional=True)
+
+                def forward(self, x, h0):
+                    out, _ = self.gru(x, h0)
+                    return out
+
+            model_bigru = BiGRU(h)
+            eager_out_bigru = model_bigru(x, h0_bi)
+            dynamic_shapes_bigru = {
+                "x": {0: Dim.DYNAMIC},
+                "h0": None,
+            }
+
+            with register_gru_while_loop_decomposition():
+                ep_bigru = export(
+                    model_bigru, (x, h0_bi), dynamic_shapes=dynamic_shapes_bigru
+                )
+            ep_out_bigru = ep_bigru.module()(x, h0_bi)
+            self.assertEqual(eager_out_bigru, ep_out_bigru)
+            ep_out_bigru_dynamic = ep_bigru.module()(x_, h0_bi)
+            self.assertEqual(ep_out_bigru_dynamic, model_bigru(x_, h0_bi))
+
+    def test_dynamic_lstm_with_aliased_flat_weights(self):
+        from torch.export._patches import register_lstm_while_loop_decomposition
+
+        def share_flat_weight_storage(lstm):
+            flat_weight_names = lstm._flat_weights_names
+            old_weights = [getattr(lstm, name).detach() for name in flat_weight_names]
+            flat = torch.nn.Parameter(
+                torch.empty(
+                    sum(weight.numel() for weight in old_weights),
+                    device=old_weights[0].device,
+                    dtype=old_weights[0].dtype,
+                )
+            )
+            offset = 0
+            with torch.no_grad():
+                for name, old_weight in zip(flat_weight_names, old_weights):
+                    view = flat[offset : offset + old_weight.numel()].view_as(
+                        old_weight
+                    )
+                    view.copy_(old_weight)
+                    setattr(lstm, name, torch.nn.Parameter(view))
+                    offset += old_weight.numel()
+            lstm._init_flat_weights()
+
         class BiLSTM(torch.nn.Module):
-            def __init__(self, h):
+            def __init__(self):
                 super().__init__()
-                self.lstm = torch.nn.LSTM(h, h, bidirectional=True)
+                self.lstm = torch.nn.LSTM(4, 3, batch_first=True, bidirectional=True)
+                share_flat_weight_storage(self.lstm)
 
-            def forward(self, x, h0, c0):
-                out, (_, _) = self.lstm(x, (h0, c0))
+            def forward(self, x):
+                out, _ = self.lstm(x)
                 return out
 
-        h0_bi = torch.randn(2, bs, h)
-        c0_bi = torch.randn(2, bs, h)
-        model_bi = BiLSTM(h)
-        eager_out_bi = model_bi(x, h0_bi, c0_bi)
-        dynamic_shapes_bi = {
-            "x": {0: Dim.DYNAMIC},
-            "h0": None,
-            "c0": None,
-        }
+        with torch.backends.mkldnn.flags(enabled=False):
+            model = BiLSTM()
+            storages = {
+                getattr(model.lstm, name).untyped_storage().data_ptr()
+                for name in model.lstm._flat_weights_names
+            }
+            self.assertEqual(len(storages), 1)
 
-        with register_lstm_while_loop_decomposition():
-            ep_bi = export(
-                model_bi, (x, h0_bi, c0_bi), dynamic_shapes=dynamic_shapes_bi
-            )
-        ep_out_bi = ep_bi.module()(x, h0_bi, c0_bi)
-        self.assertEqual(eager_out_bi, ep_out_bi)
-        # test with different sequence length
-        ep_out_bi_dynamic = ep_bi.module()(x_, h0_bi, c0_bi)
-        self.assertEqual(ep_out_bi_dynamic, model_bi(x_, h0_bi, c0_bi))
+            x = torch.randn(2, 5, 4)
+            dynamic_shapes = {"x": {1: Dim.DYNAMIC}}
+            with register_lstm_while_loop_decomposition():
+                ep = export(model, (x,), dynamic_shapes=dynamic_shapes)
 
-        # Test 3: Multi-layer LSTM
-        class MultiLayerLSTM(torch.nn.Module):
-            def __init__(self, h, num_layers=2):
-                super().__init__()
-                self.lstm = torch.nn.LSTM(h, h, num_layers=num_layers)
-
-            def forward(self, x, h0, c0):
-                out, (_, _) = self.lstm(x, (h0, c0))
-                return out
-
-        num_layers = 2
-        h0_multi = torch.randn(num_layers, bs, h)
-        c0_multi = torch.randn(num_layers, bs, h)
-        model_multi = MultiLayerLSTM(h, num_layers)
-        eager_out_multi = model_multi(x, h0_multi, c0_multi)
-        dynamic_shapes_multi = {
-            "x": {0: Dim.DYNAMIC},
-            "h0": None,
-            "c0": None,
-        }
-
-        with register_lstm_while_loop_decomposition():
-            ep_multi = export(
-                model_multi,
-                (x, h0_multi, c0_multi),
-                dynamic_shapes=dynamic_shapes_multi,
-            )
-        ep_out_multi = ep_multi.module()(x, h0_multi, c0_multi)
-        self.assertEqual(eager_out_multi, ep_out_multi)
-        ep_out_multi_dynamic = ep_multi.module()(x_, h0_multi, c0_multi)
-        self.assertEqual(ep_out_multi_dynamic, model_multi(x_, h0_multi, c0_multi))
-
-        # Test 4: batch_first=True
-        class BatchFirstLSTM(torch.nn.Module):
-            def __init__(self, h):
-                super().__init__()
-                self.lstm = torch.nn.LSTM(h, h, batch_first=True)
-
-            def forward(self, x, h0, c0):
-                out, (_, _) = self.lstm(x, (h0, c0))
-                return out
-
-        x_batch_first = torch.randn(bs, seqlen, h)
-        model_batch_first = BatchFirstLSTM(h)
-        eager_out_batch_first = model_batch_first(x_batch_first, h0, c0)
-        dynamic_shapes_batch_first = {
-            "x": {1: Dim.DYNAMIC},  # dynamic dimension is now dim 1
-            "h0": None,
-            "c0": None,
-        }
-
-        with register_lstm_while_loop_decomposition():
-            ep_batch_first = export(
-                model_batch_first,
-                (x_batch_first, h0, c0),
-                dynamic_shapes=dynamic_shapes_batch_first,
-            )
-        ep_out_batch_first = ep_batch_first.module()(x_batch_first, h0, c0)
-        self.assertEqual(eager_out_batch_first, ep_out_batch_first)
-        x_batch_first_dynamic = torch.randn(bs, 64, h)
-        ep_out_batch_first_dynamic = ep_batch_first.module()(
-            x_batch_first_dynamic, h0, c0
-        )
-        self.assertEqual(
-            ep_out_batch_first_dynamic,
-            model_batch_first(x_batch_first_dynamic, h0, c0),
-        )
-
-        # Test 5: GRU with dynamic sequence length
-        class GRU(torch.nn.Module):
-            def __init__(self, h):
-                super().__init__()
-                self.gru = torch.nn.GRU(h, h)
-
-            def forward(self, x, h0):
-                out, _ = self.gru(x, h0)
-                return out
-
-        model_gru = GRU(h)
-        eager_out_gru = model_gru(x, h0)
-        dynamic_shapes_gru = {
-            "x": {0: Dim.DYNAMIC},
-            "h0": None,
-        }
-
-        with register_gru_while_loop_decomposition():
-            ep_gru = export(model_gru, (x, h0), dynamic_shapes=dynamic_shapes_gru)
-        ep_out_gru = ep_gru.module()(x, h0)
-        self.assertEqual(eager_out_gru, ep_out_gru)
-        ep_out_gru_dynamic = ep_gru.module()(x_, h0)
-        self.assertEqual(ep_out_gru_dynamic, model_gru(x_, h0))
-
-        # Test 6: Bidirectional GRU
-        class BiGRU(torch.nn.Module):
-            def __init__(self, h):
-                super().__init__()
-                self.gru = torch.nn.GRU(h, h, bidirectional=True)
-
-            def forward(self, x, h0):
-                out, _ = self.gru(x, h0)
-                return out
-
-        model_bigru = BiGRU(h)
-        eager_out_bigru = model_bigru(x, h0_bi)
-        dynamic_shapes_bigru = {
-            "x": {0: Dim.DYNAMIC},
-            "h0": None,
-        }
-
-        with register_gru_while_loop_decomposition():
-            ep_bigru = export(
-                model_bigru, (x, h0_bi), dynamic_shapes=dynamic_shapes_bigru
-            )
-        ep_out_bigru = ep_bigru.module()(x, h0_bi)
-        self.assertEqual(eager_out_bigru, ep_out_bigru)
-        ep_out_bigru_dynamic = ep_bigru.module()(x_, h0_bi)
-        self.assertEqual(ep_out_bigru_dynamic, model_bigru(x_, h0_bi))
+            x_dynamic = torch.randn(2, 7, 4)
+            self.assertEqual(ep.module()(x_dynamic), model(x_dynamic))
 
     @testing.expectedFailureStrictV2
     def test_no_tensor_computation(self):
@@ -1381,7 +2043,7 @@ graph():
         )
 
     def test_inline_script_function(self):
-        @torch.jit.script
+        @torch.jit._script.script
         def _forward(x: torch.Tensor):
             if torch.jit.is_scripting():
                 return x.cos()
@@ -1435,7 +2097,8 @@ graph():
         class CacheModule(BaseModule):
             def __init__(self, cache: torch.Tensor):
                 super().__init__()
-                assert cache.ndim == 3
+                if cache.ndim != 3:
+                    raise AssertionError(f"Expected cache.ndim == 3, got {cache.ndim}")
                 self.cache = torch.nn.Parameter(cache, requires_grad=False)
 
             def forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -1495,7 +2158,7 @@ graph():
     def test_inline_script_class_method(self):
         class M(torch.nn.Module):
             @staticmethod
-            @torch.jit.script
+            @torch.jit._script.script
             def _forward(x: torch.Tensor):
                 if torch.jit.is_scripting():
                     return x.cos()
@@ -1579,10 +2242,10 @@ graph():
     %arg2_1 : [num_users=1] = placeholder[target=arg2_1]
     %arg3_1 : [num_users=1] = placeholder[target=arg3_1]
     %arg4_1 : [num_users=1] = placeholder[target=arg4_1]
-    %linear : [num_users=1] = call_function[target=torch.ops.aten.linear.default](args = (%arg0_1, %arg1_1, %arg2_1), kwargs = {})
-    %relu : [num_users=1] = call_function[target=torch.ops.aten.relu.default](args = (%linear,), kwargs = {})
-    %linear_1 : [num_users=1] = call_function[target=torch.ops.aten.linear.default](args = (%relu, %arg3_1, %arg4_1), kwargs = {})
-    return (linear_1,)""",
+    %linear_default : [num_users=1] = call_function[target=torch.ops.aten.linear.default](args = (%arg0_1, %arg1_1, %arg2_1), kwargs = {})
+    %relu_default : [num_users=1] = call_function[target=torch.ops.aten.relu.default](args = (%linear_default,), kwargs = {})
+    %linear_default_1 : [num_users=1] = call_function[target=torch.ops.aten.linear.default](args = (%relu_default, %arg3_1, %arg4_1), kwargs = {})
+    return (linear_default_1,)""",
         )
 
         stack = contextlib.ExitStack()
@@ -1631,13 +2294,13 @@ def forward(self, primals, tangents):
         i = 2
         s = "foo"
 
-        @torch.jit.script
+        @torch.jit._script.script
         def _inner(x: torch.Tensor, y: torch.Tensor, f: float, i: int, s_len: int):
             return x * y * f * i * s_len
 
         class M(torch.nn.Module):
             @staticmethod
-            @torch.jit.script
+            @torch.jit._script.script
             def _forward(x: torch.Tensor, y: torch.Tensor, f: float, i: int, s: str):
                 if torch.jit.is_scripting():
                     return _inner(x.cos(), y.cos(), f, i, len(s))
@@ -1661,7 +2324,7 @@ def forward(self, primals, tangents):
 
     def test_inline_script_method(self):
         class M(torch.jit.ScriptModule):
-            @torch.jit.script_method
+            @torch.jit._script.script_method
             def _forward(self, x: torch.Tensor):
                 if torch.jit.is_scripting():
                     return x.cos()
@@ -1759,9 +2422,15 @@ graph():
 
         f = Basic()
         args = (torch.randn(1, 3),)
-        # strict-mode will error out because foo is registered as parameter
-        # in dynamo (a behavior that's different from eager). We decided to
-        # follow eager behavior.
+        # foo is registered as a parameter in Dynamo, but not in eager.
+        # Follow eager behavior and treat it as a lifted tensor constant.
+        ep = export(f, args, strict=True)
+        gm = ep.module()
+        self.assertEqual(len(ep.graph_signature.lifted_tensor_constants), 1)
+        self.assertEqual(len(ep.graph_signature.parameters), 0)
+        self.assertEqual(len(list(gm.named_parameters())), 0)
+        self.assertEqual(gm(*args), f(*args))
+
         ep = export(f, args, strict=False)
         gm = ep.module()
         self.assertEqual(len(ep.graph_signature.lifted_tensor_constants), 1)
@@ -1776,9 +2445,49 @@ graph():
     %lifted_tensor_0 : [num_users=1] = get_attr[target=lifted_tensor_0]
     %x : [num_users=2] = placeholder[target=x]
     %_guards_fn : [num_users=0] = call_module[target=_guards_fn](args = (%x,), kwargs = {})
-    %add : [num_users=1] = call_function[target=torch.ops.aten.add.Tensor](args = (%x, %lifted_tensor_0), kwargs = {})
-    return (add,)""",
+    %add_tensor : [num_users=1] = call_function[target=torch.ops.aten.add.Tensor](args = (%x, %lifted_tensor_0), kwargs = {})
+    return (add_tensor,)""",
         )
+
+    def test_strict_export_unregistered_module_list_parameters(self):
+        class A(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.a = torch.nn.Parameter(torch.ones(3, 3))
+
+            def forward(self, x):
+                return x + self.a
+
+        class M(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.models = [A(), A()]
+
+            def forward(self, x):
+                for m in self.models:
+                    x = m(x)
+                return x
+
+        f = M()
+        args = (torch.ones(3, 3),)
+        ep = export(f, args, strict=True)
+        gm = ep.module()
+
+        self.assertEqual(
+            [spec.kind for spec in ep.graph_signature.input_specs],
+            [
+                InputKind.CONSTANT_TENSOR,
+                InputKind.CONSTANT_TENSOR,
+                InputKind.USER_INPUT,
+            ],
+        )
+        self.assertEqual(len(ep.graph_signature.lifted_tensor_constants), 2)
+        self.assertEqual(len(ep.graph_signature.parameters), 0)
+        self.assertEqual(len(ep.state_dict), 0)
+        self.assertEqual(len(list(gm.named_parameters())), 0)
+        for constant in ep.constants.values():
+            self.assertFalse(isinstance(constant, torch.nn.Parameter))
+        self.assertEqual(gm(*args), f(*args))
 
     def test_int_shape_specialization(self):
         class M(torch.nn.Module):
@@ -2185,6 +2894,45 @@ graph():
         # For non-functional graph module, out_copy is not mutated
         self.assertEqual(out_copy2, out_copy3)
 
+    @requires_gpu_and_triton
+    def test_export_raw_triton_kernel_non_strict_error(self):
+        from torch.testing._internal.triton_utils import add_kernel
+
+        class M(torch.nn.Module):
+            def forward(self, x, y):
+                out = torch.empty_like(x)
+                add_kernel[(1,)](x, y, out, x.numel(), BLOCK_SIZE=16)
+                return out
+
+        args = (
+            torch.randn(3, device=GPU_TYPE),
+            torch.randn(3, device=GPU_TYPE),
+        )
+        with self.assertRaisesRegex(
+            RuntimeError,
+            "Raw Triton kernel calls are not supported by non-strict torch.export",
+        ):
+            export(M(), args, strict=False)
+
+    def test_boolean_mask_setitem_unbacked(self):
+        class M(torch.nn.Module):
+            def forward(self, labels, mask):
+                labels = labels[mask]
+                labels[labels.ne(-1)] = 0
+                return labels
+
+        labels = torch.tensor([[-1, 1, 2], [3, -1, 4], [5, 6, -1]])
+        mask = torch.tensor([True, False, True])
+        m = M()
+        ep = export(m, (labels, mask))
+        for mask in (
+            mask,
+            torch.tensor([False, False, False]),
+            torch.tensor([False, True, False]),
+        ):
+            with self.subTest(mask=mask):
+                self.assertEqual(ep.module()(labels, mask), m(labels, mask))
+
     def test_masked_select_dynamic(self):
         class M(torch.nn.Module):
             def __init__(self) -> None:
@@ -2399,8 +3147,8 @@ graph():
                 """\
 graph():
     %x : [num_users=1] = placeholder[target=x]
-    %add : [num_users=1] = call_function[target=torch.ops.aten.add.Tensor](args = (%x, 1), kwargs = {})
-    return (add,)""",
+    %add_tensor : [num_users=1] = call_function[target=torch.ops.aten.add.Tensor](args = (%x, 1), kwargs = {})
+    return (add_tensor,)""",
             )
 
             with self.assertRaisesRegex(
@@ -2455,6 +3203,49 @@ graph():
             sample_input,
             dynamic_shapes=auto_dynamic_shapes_from_args(sample_input),
         ).run_decompositions({})
+
+    def test_where_decomp_non_strict_inference_mode_dynamic_shapes(self):
+        class TestModule(torch.nn.Module):
+            def forward(self, x):
+                return torch.where(x > 0)
+
+        test_module = TestModule()
+        sample_input = (torch.rand(2, 10),)
+        dynamic_shapes = ({0: Dim("batch_size", max=100)},)
+
+        with torch.inference_mode():
+            ep = torch.export.export(
+                test_module,
+                sample_input,
+                strict=False,
+                dynamic_shapes=dynamic_shapes,
+            ).run_decompositions({})
+
+        self.assertEqual(ep.module()(*sample_input), test_module(*sample_input))
+
+        larger_input = (torch.rand(4, 10),)
+        self.assertEqual(ep.module()(*larger_input), test_module(*larger_input))
+
+    def test_where_decomp_non_bool_input(self):
+        class TestModule(torch.nn.Module):
+            def forward(self, x):
+                return torch.where(x)
+
+        test_module = TestModule()
+        sample_input = (torch.tensor([[0.0, 1.0], [2.0, 0.0]]),)
+        dynamic_shapes = ({0: Dim("batch_size", max=100)},)
+
+        ep = torch.export.export(
+            test_module,
+            sample_input,
+            strict=False,
+            dynamic_shapes=dynamic_shapes,
+        ).run_decompositions({})
+
+        self.assertEqual(ep.module()(*sample_input), test_module(*sample_input))
+
+        larger_input = (torch.tensor([[0.0, 3.0], [4.0, 0.0], [5.0, 6.0]]),)
+        self.assertEqual(ep.module()(*larger_input), test_module(*larger_input))
 
     def test_basic_non_strict_fake_tensor(self):
         class Basic(torch.nn.Module):
@@ -2588,6 +3379,27 @@ graph():
                 foo, bad_example_inp, dynamic_shapes=dynamic_shapes, strict=False
             )
 
+    def test_torch_assert_tensor_condition(self):
+        class Foo(torch.nn.Module):
+            def forward(self, x):
+                torch._assert(x.min() >= 0, "x must be positive")
+                return x
+
+        for strict in (False, True):
+            with self.subTest(strict=strict):
+                inp = torch.ones(1, 32, 64)
+                ep = export(Foo(), (inp,), strict=strict)
+                self.assertTrue(
+                    any(
+                        node.target == torch.ops.aten._assert_async.msg
+                        for node in ep.graph.nodes
+                    )
+                )
+                self.assertEqual(ep.module()(inp), inp)
+
+                with self.assertRaisesRegex(RuntimeError, "x must be positive"):
+                    ep.module()(-inp)
+
     def test_symint_item(self):
         class M(torch.nn.Module):
             def forward(self, tensor):
@@ -2682,28 +3494,28 @@ class GraphModule(torch.nn.Module):
         x, = fx_pytree.tree_flatten_spec(([x], {}), self._in_spec)
         _guards_fn = self._guards_fn(x);  _guards_fn = None
 
-        sum_1: "f32[]" = torch.ops.aten.sum.default(x)
-        gt: "b8[]" = torch.ops.aten.gt.Scalar(sum_1, 3);  sum_1 = None
+        sum_default: "f32[]" = torch.ops.aten.sum.default(x)
+        gt_scalar: "b8[]" = torch.ops.aten.gt.Scalar(sum_default, 3);  sum_default = None
 
-        true_graph_0 = self.true_graph_0
         false_graph_0 = self.false_graph_0
-        cond = torch.ops.higher_order.cond(gt, true_graph_0, false_graph_0, ());  gt = true_graph_0 = false_graph_0 = None
-        getitem_1: "Sym(u0)" = cond[0];  cond = None
-        ge_1: "Sym(u0 >= 0)" = getitem_1 >= 0
-        _assert_scalar_default = torch.ops.aten._assert_scalar.default(ge_1, "Runtime assertion failed for expression u0 >= 0 on node 'ge_1'");  ge_1 = _assert_scalar_default = None
-        le_1: "Sym(u0 <= 1)" = getitem_1 <= 1
-        _assert_scalar_default_1 = torch.ops.aten._assert_scalar.default(le_1, "Runtime assertion failed for expression u0 <= 1 on node 'le_1'");  le_1 = _assert_scalar_default_1 = None
+        true_graph_0 = self.true_graph_0
+        cond = torch.ops.higher_order.cond(gt_scalar, true_graph_0, false_graph_0, ());  gt_scalar = true_graph_0 = false_graph_0 = None
+        getitem: "Sym(u0)" = cond[0];  cond = None
+        ge: "Sym(u0 >= 0)" = getitem >= 0
+        _assert_scalar_default = torch.ops.aten._assert_scalar.default(ge, "Runtime assertion failed for expression u0 >= 0 on node 'ge_1'");  ge = _assert_scalar_default = None
+        le: "Sym(u0 <= 1)" = getitem <= 1
+        _assert_scalar_default_1 = torch.ops.aten._assert_scalar.default(le, "Runtime assertion failed for expression u0 <= 1 on node 'le_1'");  le = _assert_scalar_default_1 = None
 
-        select: "f32[3]" = torch.ops.aten.select.int(x, 0, getitem_1);  x = getitem_1 = None
-        return pytree.tree_unflatten((select,), self._out_spec)
-
-    class true_graph_0(torch.nn.Module):
-        def forward(self):
-            return (0,)
+        select_int: "f32[3]" = torch.ops.aten.select.int(x, 0, getitem);  x = getitem = None
+        return pytree.tree_unflatten((select_int,), self._out_spec)
 
     class false_graph_0(torch.nn.Module):
         def forward(self):
             return (1,)
+
+    class true_graph_0(torch.nn.Module):
+        def forward(self):
+            return (0,)
 """,  # noqa: B950
             )
         self.assertEqual(m(*args), ep.module()(*args))
@@ -2757,22 +3569,22 @@ class GraphModule(torch.nn.Module):
         x, = fx_pytree.tree_flatten_spec(([x], {}), self._in_spec)
         _guards_fn = self._guards_fn(x);  _guards_fn = None
 
-        sum_1: "f32[]" = torch.ops.aten.sum.default(x)
-        gt: "b8[]" = torch.ops.aten.gt.Scalar(sum_1, 3);  sum_1 = None
+        sum_default: "f32[]" = torch.ops.aten.sum.default(x)
+        gt_scalar: "b8[]" = torch.ops.aten.gt.Scalar(sum_default, 3);  sum_default = None
 
-        true_graph_0 = self.true_graph_0
         false_graph_0 = self.false_graph_0
-        cond = torch.ops.higher_order.cond(gt, true_graph_0, false_graph_0, ());  gt = true_graph_0 = false_graph_0 = None
+        true_graph_0 = self.true_graph_0
+        cond = torch.ops.higher_order.cond(gt_scalar, true_graph_0, false_graph_0, ());  gt_scalar = true_graph_0 = false_graph_0 = None
         getitem = cond[0];  cond = getitem = None
 
-        select: "f32[3]" = torch.ops.aten.select.int(x, 0, 0);  x = None
-        return pytree.tree_unflatten((select,), self._out_spec)
+        select_int: "f32[3]" = torch.ops.aten.select.int(x, 0, 0);  x = None
+        return pytree.tree_unflatten((select_int,), self._out_spec)
 
-    class true_graph_0(torch.nn.Module):
+    class false_graph_0(torch.nn.Module):
         def forward(self):
             return (0,)
 
-    class false_graph_0(torch.nn.Module):
+    class true_graph_0(torch.nn.Module):
         def forward(self):
             return (0,)
 """,  # noqa: B950
@@ -2924,6 +3736,113 @@ class GraphModule(torch.nn.Module):
         ):
             export(M(), (torch.randn(2, 3),), strict=False)
 
+    def test_buffer_assignment_hook_cleanup_after_failed_export(self):
+        class M(torch.nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.linear = torch.nn.Linear(10, 20)
+                self.register_buffer("step", torch.tensor(0, dtype=torch.int64))
+                self.register_buffer("flag", torch.tensor(True, dtype=torch.bool))
+
+            def forward(self, x):
+                self.step += 1
+                x = self.linear(x)
+                if self.flag.item():
+                    x = x + 1
+                return x
+
+        model = M()
+        inputs = (torch.randn(1, 10),)
+
+        model(*inputs)
+        step_before_export = model.step.item()
+
+        with self.assertRaisesRegex(
+            torch.fx.experimental.symbolic_shapes.GuardOnDataDependentSymNode,
+            "Could not guard on data-dependent expression",
+        ):
+            export(model, inputs, strict=False)
+
+        model(*inputs)
+        self.assertEqual(model.step.item(), step_before_export + 1)
+
+    def test_aot_export_buffer_assignment_hook_cleanup_after_failed_export(self):
+        class ExpectedFailure(RuntimeError):
+            pass
+
+        class M(torch.nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.register_buffer("step", torch.tensor(0, dtype=torch.int64))
+
+            def forward(self, x):
+                self.step += 1
+                return (x + self.step.to(x.dtype),)
+
+        class Wrapper(torch.nn.Module):
+            def __init__(self, mod) -> None:
+                super().__init__()
+                self._export_root = mod
+
+            def forward(self, *args):
+                return self._export_root(*args)
+
+        real_register_buffer_assignment_hook = (
+            graph_capture.register_buffer_assignment_hook
+        )
+        hook_registered_on = None
+        hook_removed = False
+
+        class HookHandle:
+            def __init__(self, handle) -> None:
+                self.handle = handle
+
+            def remove(self):
+                nonlocal hook_removed
+                hook_removed = True
+                self.handle.remove()
+
+        def register_buffer_assignment_hook(mod, assigned_buffers):
+            nonlocal hook_registered_on
+            hook_registered_on = mod
+            return HookHandle(
+                real_register_buffer_assignment_hook(mod, assigned_buffers)
+            )
+
+        def fail_graph_capture(*args, **kwargs):
+            raise ExpectedFailure("failed inside aot_dispatch_base_graph")
+
+        root = M()
+        inputs = (torch.randn(2, 3),)
+
+        with (
+            patch.object(
+                graph_capture,
+                "register_buffer_assignment_hook",
+                register_buffer_assignment_hook,
+            ),
+            patch.object(
+                graph_capture,
+                "_create_graph_and_save_traced_inputs",
+                fail_graph_capture,
+            ),
+        ):
+            with self.assertRaisesRegex(
+                ExpectedFailure, "failed inside aot_dispatch_base_graph"
+            ):
+                aot_export_module(
+                    Wrapper(root),
+                    inputs,
+                    trace_joint=False,
+                    pre_dispatch=False,
+                )
+
+        self.assertIs(hook_registered_on, root)
+        self.assertTrue(hook_removed)
+
+        root(*inputs)
+        self.assertEqual(root.step.item(), 1)
+
     @torch._dynamo.config.patch(capture_scalar_outputs=True)
     def test_while_loop_tensor_constant_idx(self):
         def while_loop_decomp(x, y0):
@@ -3051,21 +3970,21 @@ class GraphModule(torch.nn.Module):
             str(ufm.graph_module.code).strip(),
             """\
 def forward(self, x):
-    add = torch.ops.aten.add.Tensor(x, 1);  x = None
-    dummy = self.dummy(add);  add = None
-    add_6 = torch.ops.aten.add.Tensor(dummy, 5);  dummy = None
-    return (add_6,)""",
+    add_tensor = torch.ops.aten.add.Tensor(x, 1);  x = None
+    dummy = self.dummy(add_tensor);  add_tensor = None
+    add_tensor_6 = torch.ops.aten.add.Tensor(dummy, 5);  dummy = None
+    return (add_tensor_6,)""",
         )
         self.assertExpectedInline(
             str(ufm.dummy.graph_module.code).strip(),
             """\
-def forward(self, add):
-    add_1 = torch.ops.aten.add.Tensor(add, 2)
-    add_2 = torch.ops.aten.add.Tensor(add, add_1);  add_1 = None
-    add_3 = torch.ops.aten.add.Tensor(add_2, 3);  add_2 = None
-    add_4 = torch.ops.aten.add.Tensor(add_3, add);  add_3 = add = None
-    add_5 = torch.ops.aten.add.Tensor(add_4, 4);  add_4 = None
-    return add_5""",
+def forward(self, add_tensor):
+    add_tensor_1 = torch.ops.aten.add.Tensor(add_tensor, 2)
+    add_tensor_2 = torch.ops.aten.add.Tensor(add_tensor, add_tensor_1);  add_tensor_1 = None
+    add_tensor_3 = torch.ops.aten.add.Tensor(add_tensor_2, 3);  add_tensor_2 = None
+    add_tensor_4 = torch.ops.aten.add.Tensor(add_tensor_3, add_tensor);  add_tensor_3 = add_tensor = None
+    add_tensor_5 = torch.ops.aten.add.Tensor(add_tensor_4, 4);  add_tensor_4 = None
+    return add_tensor_5""",
         )
 
     def test_state_primitives(self):
@@ -3254,6 +4173,101 @@ def forward(self, add):
         self.assertEqual(ep.module()(x, x), model(x, x))
         self.assertEqual(ep.module()(x, y), model(x, y))
 
+    # Disabled on every other platform by https://github.com/pytorch/pytorch/issues/198148
+    # (flaky); Windows is not on that issue's platform list.
+    @unittest.skipIf(
+        IS_WINDOWS, "flaky, see https://github.com/pytorch/pytorch/issues/198148"
+    )
+    def test_non_strict_export_distribution_validation(self):
+        prev_validate_args = torch.distributions.Distribution._validate_args
+        torch.distributions.Distribution.set_default_validate_args(True)
+        self.addCleanup(
+            torch.distributions.Distribution.set_default_validate_args,
+            prev_validate_args,
+        )
+
+        class SquashedNormal(torch.distributions.TransformedDistribution):
+            def __init__(self, loc, scale, tanh_transform_clamp=(-0.99, 0.99)):
+                self.loc = loc
+                self.scale = scale
+                self.tanh_transform_clamp = tanh_transform_clamp
+                self.base_dist = torch.distributions.Normal(loc, scale)
+                super().__init__(self.base_dist, [])
+
+            @property
+            def mean(self):
+                mu = self.loc
+                for tr in self.transforms:
+                    mu = tr(mu)
+                return mu
+
+        def squashed_normal_flatten(t):
+            return [t.loc, t.scale], t.tanh_transform_clamp
+
+        def squashed_normal_unflatten(values, context):
+            return SquashedNormal(*values, context)
+
+        pytree.register_pytree_node(
+            SquashedNormal,
+            squashed_normal_flatten,
+            squashed_normal_unflatten,
+            serialized_type_name="test_export.SquashedNormalIssue135061",
+        )
+
+        class StochasticActor(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.fc = torch.nn.Linear(4, 2)
+
+            def forward(self, state):
+                out = F.relu(self.fc(state))
+                mu, log_std = out.chunk(2, dim=1)
+                log_std = torch.tanh(log_std)
+                std = (-10 + 6 * (log_std + 1)).exp()
+                return SquashedNormal(mu, std)
+
+        model = StochasticActor()
+        inputs = (torch.randn(1, 4),)
+        ep = export(model, inputs, strict=False)
+
+        FileCheck().check("torch.ops.aten._assert_async.msg").run(ep.graph_module.code)
+        eager_dist = model(*inputs)
+        exported_dist = ep.module()(*inputs)
+        self.assertEqual(exported_dist.mean, eager_dist.mean)
+
+        class NormalMean(torch.nn.Module):
+            def forward(self, scale):
+                return torch.distributions.Normal(torch.zeros_like(scale), scale).mean
+
+        normal_inputs = (torch.ones(2, 3),)
+        normal_ep = export(NormalMean(), normal_inputs, strict=False)
+        with self.assertRaisesRegex(
+            RuntimeError, "Expected parameter to satisfy its distribution constraint"
+        ):
+            normal_ep.module()(-normal_inputs[0])
+
+        class LogProb(torch.nn.Module):
+            def forward(self, value):
+                dist = torch.distributions.Normal(
+                    torch.zeros_like(value), torch.ones_like(value)
+                )
+                return dist.log_prob(value)
+
+        log_prob_inputs = (torch.randn(2, 3),)
+        log_prob_ep = export(LogProb(), log_prob_inputs, strict=False)
+        FileCheck().check("Expected value argument to be within the support").run(
+            log_prob_ep.graph_module.code
+        )
+        self.assertEqual(
+            log_prob_ep.module()(*log_prob_inputs), LogProb()(*log_prob_inputs)
+        )
+        invalid_log_prob_input = log_prob_inputs[0].clone()
+        invalid_log_prob_input[0, 0] = torch.nan
+        with self.assertRaisesRegex(
+            RuntimeError, "Expected value argument to be within the support"
+        ):
+            log_prob_ep.module()(invalid_log_prob_input)
+
     def test_draft_export_checks_mutation_with_nan(self):
         @torch.library.custom_op("export::foo", mutates_args={})
         def foo(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
@@ -3400,18 +4414,18 @@ def forward(self, add):
             str(ep.graph_module.code).strip(),
             """\
 def forward(self, x, y):
-    foo = torch.ops.export.foo.default(x, y);  x = None
-    sym_size_int = torch.ops.aten.sym_size.int(foo, 0)
-    sym_size_int_1 = torch.ops.aten.sym_size.int(foo, 1)
+    foo_default = torch.ops.export.foo.default(x, y);  x = None
+    sym_size_int = torch.ops.aten.sym_size.int(foo_default, 0)
     ge = sym_size_int >= 0;  sym_size_int = None
+    sym_size_int_1 = torch.ops.aten.sym_size.int(foo_default, 1)
     _assert_scalar_default = torch.ops.aten._assert_scalar.default(ge, "Runtime assertion failed for expression u0 >= 0 on node 'ge'");  ge = _assert_scalar_default = None
     ge_1 = sym_size_int_1 >= 0;  sym_size_int_1 = None
     _assert_scalar_default_1 = torch.ops.aten._assert_scalar.default(ge_1, "Runtime assertion failed for expression u1 >= 0 on node 'ge_1'");  ge_1 = _assert_scalar_default_1 = None
-    bar = torch.ops.export.bar.default(y);  y = None
-    sym_size_int_2 = torch.ops.aten.sym_size.int(bar, 0)
+    bar_default = torch.ops.export.bar.default(y);  y = None
+    sym_size_int_2 = torch.ops.aten.sym_size.int(bar_default, 0)
     ge_2 = sym_size_int_2 >= 0;  sym_size_int_2 = None
     _assert_scalar_default_2 = torch.ops.aten._assert_scalar.default(ge_2, "Runtime assertion failed for expression u2 >= 0 on node 'ge_2'");  ge_2 = _assert_scalar_default_2 = None
-    return (foo, bar)""",
+    return (foo_default, bar_default)""",
         )
 
     def test_draft_export_fake_kernel_inference_errors(self):
@@ -3466,11 +4480,11 @@ graph():
     %p_p1 : [num_users=1] = placeholder[target=p_p1]
     %p_p2 : [num_users=1] = placeholder[target=p_p2]
     %x : [num_users=1] = placeholder[target=x]
-    %mul : [num_users=1] = call_function[target=torch.ops.aten.mul.Tensor](args = (%p_p1, 2), kwargs = {})
-    %add : [num_users=1] = call_function[target=torch.ops.aten.add.Tensor](args = (%mul, %p_p2), kwargs = {})
-    %sum_1 : [num_users=1] = call_function[target=torch.ops.aten.sum.default](args = (%add,), kwargs = {})
-    %add_1 : [num_users=1] = call_function[target=torch.ops.aten.add.Tensor](args = (%x, %sum_1), kwargs = {})
-    return (add_1,)""",
+    %mul_tensor : [num_users=1] = call_function[target=torch.ops.aten.mul.Tensor](args = (%p_p1, 2), kwargs = {})
+    %add_tensor : [num_users=1] = call_function[target=torch.ops.aten.add.Tensor](args = (%mul_tensor, %p_p2), kwargs = {})
+    %sum_default : [num_users=1] = call_function[target=torch.ops.aten.sum.default](args = (%add_tensor,), kwargs = {})
+    %add_tensor_1 : [num_users=1] = call_function[target=torch.ops.aten.add.Tensor](args = (%x, %sum_default), kwargs = {})
+    return (add_tensor_1,)""",
         )
 
         ep = export(m, (ref_x,)).run_decompositions({})
@@ -3482,13 +4496,13 @@ graph():
     %p_parametrizations_p2_original0 : [num_users=1] = placeholder[target=p_parametrizations_p2_original0]
     %p_parametrizations_p2_original1 : [num_users=1] = placeholder[target=p_parametrizations_p2_original1]
     %x : [num_users=1] = placeholder[target=x]
-    %mul : [num_users=2] = call_function[target=torch.ops.aten.mul.Tensor](args = (%p_p1, 2), kwargs = {})
-    %add : [num_users=1] = call_function[target=torch.ops.aten.add.Tensor](args = (%mul, %p_parametrizations_p2_original0), kwargs = {})
-    %add_1 : [num_users=1] = call_function[target=torch.ops.aten.add.Tensor](args = (%mul, %p_parametrizations_p2_original1), kwargs = {})
-    %add_2 : [num_users=1] = call_function[target=torch.ops.aten.add.Tensor](args = (%add, %add_1), kwargs = {})
-    %sum_1 : [num_users=1] = call_function[target=torch.ops.aten.sum.default](args = (%add_2,), kwargs = {})
-    %add_3 : [num_users=1] = call_function[target=torch.ops.aten.add.Tensor](args = (%x, %sum_1), kwargs = {})
-    return (add_3,)""",
+    %mul_tensor : [num_users=2] = call_function[target=torch.ops.aten.mul.Tensor](args = (%p_p1, 2), kwargs = {})
+    %add_tensor : [num_users=1] = call_function[target=torch.ops.aten.add.Tensor](args = (%mul_tensor, %p_parametrizations_p2_original0), kwargs = {})
+    %add_tensor_1 : [num_users=1] = call_function[target=torch.ops.aten.add.Tensor](args = (%mul_tensor, %p_parametrizations_p2_original1), kwargs = {})
+    %add_tensor_2 : [num_users=1] = call_function[target=torch.ops.aten.add.Tensor](args = (%add_tensor, %add_tensor_1), kwargs = {})
+    %sum_default : [num_users=1] = call_function[target=torch.ops.aten.sum.default](args = (%add_tensor_2,), kwargs = {})
+    %add_tensor_3 : [num_users=1] = call_function[target=torch.ops.aten.add.Tensor](args = (%x, %sum_default), kwargs = {})
+    return (add_tensor_3,)""",
         )
         res = ep.module()(ref_x)
 
@@ -3529,13 +4543,13 @@ graph():
     %p_p1 : [num_users=1] = placeholder[target=p_p1]
     %p_p2 : [num_users=1] = placeholder[target=p_p2]
     %x : [num_users=2] = placeholder[target=x]
-    %mul : [num_users=1] = call_function[target=torch.ops.aten.mul.Tensor](args = (%p_p1, 2), kwargs = {})
-    %add : [num_users=1] = call_function[target=torch.ops.aten.add.Tensor](args = (%x, %mul), kwargs = {})
-    %add_1 : [num_users=1] = call_function[target=torch.ops.aten.add.Tensor](args = (%add, %p_p2), kwargs = {})
-    %sum_1 : [num_users=1] = call_function[target=torch.ops.aten.sum.default](args = (%add_1,), kwargs = {})
-    %sum_2 : [num_users=1] = call_function[target=torch.ops.aten.sum.default](args = (%sum_1,), kwargs = {})
-    %add_2 : [num_users=1] = call_function[target=torch.ops.aten.add.Tensor](args = (%x, %sum_2), kwargs = {})
-    return (add_2,)""",
+    %mul_tensor : [num_users=1] = call_function[target=torch.ops.aten.mul.Tensor](args = (%p_p1, 2), kwargs = {})
+    %add_tensor : [num_users=1] = call_function[target=torch.ops.aten.add.Tensor](args = (%x, %mul_tensor), kwargs = {})
+    %add_tensor_1 : [num_users=1] = call_function[target=torch.ops.aten.add.Tensor](args = (%add_tensor, %p_p2), kwargs = {})
+    %sum_default : [num_users=1] = call_function[target=torch.ops.aten.sum.default](args = (%add_tensor_1,), kwargs = {})
+    %sum_default_1 : [num_users=1] = call_function[target=torch.ops.aten.sum.default](args = (%sum_default,), kwargs = {})
+    %add_tensor_2 : [num_users=1] = call_function[target=torch.ops.aten.add.Tensor](args = (%x, %sum_default_1), kwargs = {})
+    return (add_tensor_2,)""",
         )
 
         ep = export(m, (ref_x,))
@@ -3550,25 +4564,23 @@ graph():
     %p_parametrizations_p2_original2 : [num_users=1] = placeholder[target=p_parametrizations_p2_original2]
     %p_parametrizations_p2_original3 : [num_users=1] = placeholder[target=p_parametrizations_p2_original3]
     %x : [num_users=2] = placeholder[target=x]
-    %mul : [num_users=1] = call_function[target=torch.ops.aten.mul.Tensor](args = (%p_p1, 2), kwargs = {})
-    %add : [num_users=4] = call_function[target=torch.ops.aten.add.Tensor](args = (%x, %mul), kwargs = {})
-    %add_1 : [num_users=1] = call_function[target=torch.ops.aten.add.Tensor](args = (%add, %p_parametrizations_p2_original0), kwargs = {})
-    %add_2 : [num_users=1] = call_function[target=torch.ops.aten.add.Tensor](args = (%add, %p_parametrizations_p2_original1), kwargs = {})
-    %add_3 : [num_users=1] = call_function[target=torch.ops.aten.add.Tensor](args = (%add_1, %add_2), kwargs = {})
-    %add_4 : [num_users=1] = call_function[target=torch.ops.aten.add.Tensor](args = (%add, %p_parametrizations_p2_original2), kwargs = {})
-    %add_5 : [num_users=1] = call_function[target=torch.ops.aten.add.Tensor](args = (%add, %p_parametrizations_p2_original3), kwargs = {})
-    %add_6 : [num_users=1] = call_function[target=torch.ops.aten.add.Tensor](args = (%add_4, %add_5), kwargs = {})
-    %add_7 : [num_users=1] = call_function[target=torch.ops.aten.add.Tensor](args = (%add_3, %add_6), kwargs = {})
-    %sum_1 : [num_users=1] = call_function[target=torch.ops.aten.sum.default](args = (%add_7,), kwargs = {})
-    %sum_2 : [num_users=1] = call_function[target=torch.ops.aten.sum.default](args = (%sum_1,), kwargs = {})
-    %add_8 : [num_users=1] = call_function[target=torch.ops.aten.add.Tensor](args = (%x, %sum_2), kwargs = {})
-    return (add_8,)""",
+    %mul_tensor : [num_users=1] = call_function[target=torch.ops.aten.mul.Tensor](args = (%p_p1, 2), kwargs = {})
+    %add_tensor : [num_users=4] = call_function[target=torch.ops.aten.add.Tensor](args = (%x, %mul_tensor), kwargs = {})
+    %add_tensor_1 : [num_users=1] = call_function[target=torch.ops.aten.add.Tensor](args = (%add_tensor, %p_parametrizations_p2_original0), kwargs = {})
+    %add_tensor_2 : [num_users=1] = call_function[target=torch.ops.aten.add.Tensor](args = (%add_tensor, %p_parametrizations_p2_original1), kwargs = {})
+    %add_tensor_3 : [num_users=1] = call_function[target=torch.ops.aten.add.Tensor](args = (%add_tensor, %p_parametrizations_p2_original2), kwargs = {})
+    %add_tensor_4 : [num_users=1] = call_function[target=torch.ops.aten.add.Tensor](args = (%add_tensor, %p_parametrizations_p2_original3), kwargs = {})
+    %add_tensor_5 : [num_users=1] = call_function[target=torch.ops.aten.add.Tensor](args = (%add_tensor_1, %add_tensor_2), kwargs = {})
+    %add_tensor_6 : [num_users=1] = call_function[target=torch.ops.aten.add.Tensor](args = (%add_tensor_3, %add_tensor_4), kwargs = {})
+    %add_tensor_7 : [num_users=1] = call_function[target=torch.ops.aten.add.Tensor](args = (%add_tensor_5, %add_tensor_6), kwargs = {})
+    %sum_default : [num_users=1] = call_function[target=torch.ops.aten.sum.default](args = (%add_tensor_7,), kwargs = {})
+    %sum_default_1 : [num_users=1] = call_function[target=torch.ops.aten.sum.default](args = (%sum_default,), kwargs = {})
+    %add_tensor_8 : [num_users=1] = call_function[target=torch.ops.aten.add.Tensor](args = (%x, %sum_default_1), kwargs = {})
+    return (add_tensor_8,)""",
         )
         res = ep.module()(ref_x)
         self.assertEqual(res, ref_out)
 
-    @testing.expectedFailureSerDer  # can't serialize functorch ops
-    @testing.expectedFailureSerDerNonStrict  # can't serialize functorch ops
     @testing.expectedFailureCppRuntime
     def test_vmap(self):
         class Vmap(torch.nn.Module):
@@ -3587,18 +4599,18 @@ graph():
 graph():
     %x : [num_users=1] = placeholder[target=x]
     %y : [num_users=2] = placeholder[target=y]
-    %sym_size_int_3 : [num_users=2] = call_function[target=torch.ops.aten.sym_size.int](args = (%y, 0), kwargs = {})
+    %sym_size_int : [num_users=2] = call_function[target=torch.ops.aten.sym_size.int](args = (%y, 0), kwargs = {})
     %lazy_load_decompositions : [num_users=0] = call_function[target=torch._functorch.predispatch.lazy_load_decompositions](args = (), kwargs = {})
-    %_vmap_increment_nesting : [num_users=0] = call_function[target=torch._functorch.predispatch._vmap_increment_nesting](args = (%sym_size_int_3, error), kwargs = {})
+    %_vmap_increment_nesting : [num_users=0] = call_function[target=torch._functorch.predispatch._vmap_increment_nesting](args = (%sym_size_int, error), kwargs = {})
     %_add_batch_dim : [num_users=1] = call_function[target=torch._functorch.predispatch._add_batch_dim](args = (%x, 0, 1), kwargs = {})
     %_add_batch_dim_1 : [num_users=1] = call_function[target=torch._functorch.predispatch._add_batch_dim](args = (%y, 0, 1), kwargs = {})
-    %mul : [num_users=1] = call_function[target=torch.ops.aten.mul.Tensor](args = (%_add_batch_dim, %_add_batch_dim_1), kwargs = {})
-    %add : [num_users=1] = call_function[target=torch.ops.aten.add.Tensor](args = (%mul, 1), kwargs = {})
-    %sum_1 : [num_users=1] = call_function[target=torch.ops.aten.sum.dim_IntList](args = (%add, [0]), kwargs = {})
-    %_remove_batch_dim : [num_users=1] = call_function[target=torch._functorch.predispatch._remove_batch_dim](args = (%sum_1, 1, %sym_size_int_3, 0), kwargs = {})
+    %mul_tensor : [num_users=1] = call_function[target=torch.ops.aten.mul.Tensor](args = (%_add_batch_dim, %_add_batch_dim_1), kwargs = {})
+    %add_tensor : [num_users=1] = call_function[target=torch.ops.aten.add.Tensor](args = (%mul_tensor, 1), kwargs = {})
+    %sum_dim_int_list : [num_users=1] = call_function[target=torch.ops.aten.sum.dim_IntList](args = (%add_tensor, [0]), kwargs = {})
+    %_remove_batch_dim : [num_users=1] = call_function[target=torch._functorch.predispatch._remove_batch_dim](args = (%sum_dim_int_list, 1, %sym_size_int, 0), kwargs = {})
     %_vmap_decrement_nesting : [num_users=0] = call_function[target=torch._functorch.predispatch._vmap_decrement_nesting](args = (), kwargs = {})
-    %sum_2 : [num_users=1] = call_function[target=torch.ops.aten.sum.dim_IntList](args = (%_remove_batch_dim, [0]), kwargs = {})
-    return (sum_2,)""",
+    %sum_dim_int_list_1 : [num_users=1] = call_function[target=torch.ops.aten.sum.dim_IntList](args = (%_remove_batch_dim, [0]), kwargs = {})
+    return (sum_dim_int_list_1,)""",
         )
         ep = torch.export.export(
             Vmap(), inputs, {}, dynamic_shapes=dynamic, strict=True
@@ -3609,22 +4621,60 @@ graph():
 graph():
     %x : [num_users=1] = placeholder[target=x]
     %y : [num_users=2] = placeholder[target=y]
-    %sym_size_int_2 : [num_users=2] = call_function[target=torch.ops.aten.sym_size.int](args = (%y, 0), kwargs = {})
+    %sym_size_int : [num_users=2] = call_function[target=torch.ops.aten.sym_size.int](args = (%y, 0), kwargs = {})
     %lazy_load_decompositions : [num_users=0] = call_function[target=torch._functorch.predispatch.lazy_load_decompositions](args = (), kwargs = {})
-    %_vmap_increment_nesting : [num_users=0] = call_function[target=torch._functorch.predispatch._vmap_increment_nesting](args = (%sym_size_int_2, error), kwargs = {})
+    %_vmap_increment_nesting : [num_users=0] = call_function[target=torch._functorch.predispatch._vmap_increment_nesting](args = (%sym_size_int, error), kwargs = {})
     %_add_batch_dim : [num_users=1] = call_function[target=torch._functorch.predispatch._add_batch_dim](args = (%x, 0, 1), kwargs = {})
     %_add_batch_dim_1 : [num_users=1] = call_function[target=torch._functorch.predispatch._add_batch_dim](args = (%y, 0, 1), kwargs = {})
-    %mul : [num_users=1] = call_function[target=torch.ops.aten.mul.Tensor](args = (%_add_batch_dim, %_add_batch_dim_1), kwargs = {})
-    %add : [num_users=1] = call_function[target=torch.ops.aten.add.Tensor](args = (%mul, 1), kwargs = {})
-    %sum_1 : [num_users=1] = call_function[target=torch.ops.aten.sum.dim_IntList](args = (%add, [0]), kwargs = {})
-    %_remove_batch_dim : [num_users=1] = call_function[target=torch._functorch.predispatch._remove_batch_dim](args = (%sum_1, 1, %sym_size_int_2, 0), kwargs = {})
+    %mul_tensor : [num_users=1] = call_function[target=torch.ops.aten.mul.Tensor](args = (%_add_batch_dim, %_add_batch_dim_1), kwargs = {})
+    %add_tensor : [num_users=1] = call_function[target=torch.ops.aten.add.Tensor](args = (%mul_tensor, 1), kwargs = {})
+    %sum_dim_int_list : [num_users=1] = call_function[target=torch.ops.aten.sum.dim_IntList](args = (%add_tensor, [0]), kwargs = {})
+    %_remove_batch_dim : [num_users=1] = call_function[target=torch._functorch.predispatch._remove_batch_dim](args = (%sum_dim_int_list, 1, %sym_size_int, 0), kwargs = {})
     %_vmap_decrement_nesting : [num_users=0] = call_function[target=torch._functorch.predispatch._vmap_decrement_nesting](args = (), kwargs = {})
-    %sum_2 : [num_users=1] = call_function[target=torch.ops.aten.sum.dim_IntList](args = (%_remove_batch_dim, [0]), kwargs = {})
-    return (sum_2,)""",
+    %sum_dim_int_list_1 : [num_users=1] = call_function[target=torch.ops.aten.sum.dim_IntList](args = (%_remove_batch_dim, [0]), kwargs = {})
+    return (sum_dim_int_list_1,)""",
         )
         self.assertTrue(torch.allclose(ep.module()(*inputs), Vmap()(*inputs)))
         ep = export(Vmap(), inputs, {}, dynamic_shapes=dynamic).run_decompositions({})
         self.assertTrue(torch.allclose(ep.module()(*inputs), Vmap()(*inputs)))
+
+    def test_non_strict_vmap_tensor_indexing(self):
+        class VmapTensorIndex(torch.nn.Module):
+            def forward(self, padding_mask):
+                batch = padding_mask.shape[0]
+                seq = padding_mask.shape[1]
+                batch_arange = torch.arange(batch, device=padding_mask.device)
+                seq_arange = torch.arange(seq, device=padding_mask.device)
+
+                def mask(batch_idx, seq_idx):
+                    return padding_mask[batch_idx, seq_idx]
+
+                return torch.vmap(
+                    torch.vmap(mask, in_dims=(None, 0)),
+                    in_dims=(0, None),
+                )(batch_arange, seq_arange)
+
+        mod = VmapTensorIndex()
+        padding_mask = torch.arange(32).reshape(2, 16) % 3 == 0
+        dynamic_shapes = {
+            "padding_mask": {
+                0: Dim("batch", min=1, max=4),
+                1: Dim("seq", min=1, max=1024),
+            }
+        }
+        ep = export(
+            mod,
+            (padding_mask,),
+            dynamic_shapes=dynamic_shapes,
+            strict=False,
+        )
+        FileCheck().check("torch.ops.aten.index.Tensor").run(str(ep.graph))
+
+        for test_padding_mask in (
+            padding_mask,
+            torch.arange(21).reshape(3, 7) % 2 == 0,
+        ):
+            self.assertEqual(ep.module()(test_padding_mask), mod(test_padding_mask))
 
     @testing.expectedFailureLegacyExportNonStrict  # Old export doesn't work with subclasses
     @testing.expectedFailureLegacyExportStrict  # Old export doesn't work with subclasses
@@ -3663,14 +4713,14 @@ graph():
     %p_p2 : [num_users=1] = placeholder[target=p_p2]
     %b_b1 : [num_users=1] = placeholder[target=b_b1]
     %x : [num_users=1] = placeholder[target=x]
-    %mul : [num_users=1] = call_function[target=torch.ops.aten.mul.Tensor](args = (%p_p1, 2), kwargs = {})
-    %add : [num_users=1] = call_function[target=torch.ops.aten.add.Tensor](args = (%mul, %p_p2), kwargs = {})
-    %add_1 : [num_users=1] = call_function[target=torch.ops.aten.add.Tensor](args = (%add, %b_b1), kwargs = {})
-    %sum_1 : [num_users=1] = call_function[target=torch.ops.aten.sum.default](args = (%add_1,), kwargs = {})
-    %access_subclass_inner_tensor_default_64 : [num_users=1] = call_function[target=torch.ops.export.access_subclass_inner_tensor.default](args = (%sum_1, a), kwargs = {})
-    %access_subclass_inner_tensor_default_69 : [num_users=1] = call_function[target=torch.ops.export.access_subclass_inner_tensor.default](args = (%access_subclass_inner_tensor_default_64, b), kwargs = {})
-    %add_2 : [num_users=1] = call_function[target=torch.ops.aten.add.Tensor](args = (%x, %access_subclass_inner_tensor_default_69), kwargs = {})
-    return (add_2,)""",
+    %mul_tensor : [num_users=1] = call_function[target=torch.ops.aten.mul.Tensor](args = (%p_p1, 2), kwargs = {})
+    %add_tensor : [num_users=1] = call_function[target=torch.ops.aten.add.Tensor](args = (%mul_tensor, %p_p2), kwargs = {})
+    %add_tensor_1 : [num_users=1] = call_function[target=torch.ops.aten.add.Tensor](args = (%add_tensor, %b_b1), kwargs = {})
+    %sum_default : [num_users=1] = call_function[target=torch.ops.aten.sum.default](args = (%add_tensor_1,), kwargs = {})
+    %access_subclass_inner_tensor_default : [num_users=1] = call_function[target=torch.ops.export.access_subclass_inner_tensor.default](args = (%sum_default, a), kwargs = {})
+    %access_subclass_inner_tensor_default_1 : [num_users=1] = call_function[target=torch.ops.export.access_subclass_inner_tensor.default](args = (%access_subclass_inner_tensor_default, b), kwargs = {})
+    %add_tensor_2 : [num_users=1] = call_function[target=torch.ops.aten.add.Tensor](args = (%x, %access_subclass_inner_tensor_default_1), kwargs = {})
+    return (add_tensor_2,)""",
         )
         ep = export(m, (ref_x,))
         self.assertTrue(torch.allclose(ep.module()(ref_x), ref_out))
@@ -3717,14 +4767,14 @@ graph():
     %p_bar_p2 : [num_users=1] = placeholder[target=p_bar_p2]
     %b_bar_b1 : [num_users=1] = placeholder[target=b_bar_b1]
     %x : [num_users=1] = placeholder[target=x]
-    %mul : [num_users=1] = call_function[target=torch.ops.aten.mul.Tensor](args = (%p_bar_p1, 2), kwargs = {})
-    %add : [num_users=1] = call_function[target=torch.ops.aten.add.Tensor](args = (%mul, %p_bar_p2), kwargs = {})
-    %add_1 : [num_users=1] = call_function[target=torch.ops.aten.add.Tensor](args = (%add, %b_bar_b1), kwargs = {})
-    %sum_1 : [num_users=1] = call_function[target=torch.ops.aten.sum.default](args = (%add_1,), kwargs = {})
-    %access_subclass_inner_tensor_default_64 : [num_users=1] = call_function[target=torch.ops.export.access_subclass_inner_tensor.default](args = (%sum_1, a), kwargs = {})
-    %access_subclass_inner_tensor_default_69 : [num_users=1] = call_function[target=torch.ops.export.access_subclass_inner_tensor.default](args = (%access_subclass_inner_tensor_default_64, b), kwargs = {})
-    %add_2 : [num_users=1] = call_function[target=torch.ops.aten.add.Tensor](args = (%x, %access_subclass_inner_tensor_default_69), kwargs = {})
-    return (add_2,)""",
+    %mul_tensor : [num_users=1] = call_function[target=torch.ops.aten.mul.Tensor](args = (%p_bar_p1, 2), kwargs = {})
+    %add_tensor : [num_users=1] = call_function[target=torch.ops.aten.add.Tensor](args = (%mul_tensor, %p_bar_p2), kwargs = {})
+    %add_tensor_1 : [num_users=1] = call_function[target=torch.ops.aten.add.Tensor](args = (%add_tensor, %b_bar_b1), kwargs = {})
+    %sum_default : [num_users=1] = call_function[target=torch.ops.aten.sum.default](args = (%add_tensor_1,), kwargs = {})
+    %access_subclass_inner_tensor_default : [num_users=1] = call_function[target=torch.ops.export.access_subclass_inner_tensor.default](args = (%sum_default, a), kwargs = {})
+    %access_subclass_inner_tensor_default_1 : [num_users=1] = call_function[target=torch.ops.export.access_subclass_inner_tensor.default](args = (%access_subclass_inner_tensor_default, b), kwargs = {})
+    %add_tensor_2 : [num_users=1] = call_function[target=torch.ops.aten.add.Tensor](args = (%x, %access_subclass_inner_tensor_default_1), kwargs = {})
+    return (add_tensor_2,)""",
         )
         ep = export(m, (ref_x,))
         self.assertTrue(torch.allclose(ep.module()(ref_x), ref_out))
@@ -3756,13 +4806,13 @@ graph():
     %p_p1 : [num_users=1] = placeholder[target=p_p1]
     %p_p2 : [num_users=1] = placeholder[target=p_p2]
     %x : [num_users=1] = placeholder[target=x]
-    %mul : [num_users=1] = call_function[target=torch.ops.aten.mul.Tensor](args = (%p_p1, 2), kwargs = {})
-    %add : [num_users=1] = call_function[target=torch.ops.aten.add.Tensor](args = (%mul, %p_p2), kwargs = {})
-    %add_1 : [num_users=1] = call_function[target=torch.ops.aten.add.Tensor](args = (%add, 4), kwargs = {})
-    %access_subclass_inner_tensor_default_10 : [num_users=1] = call_function[target=torch.ops.export.access_subclass_inner_tensor.default](args = (%add_1, elem), kwargs = {})
-    %access_subclass_inner_tensor_default_13 : [num_users=1] = call_function[target=torch.ops.export.access_subclass_inner_tensor.default](args = (%access_subclass_inner_tensor_default_10, elem), kwargs = {})
-    %add_2 : [num_users=1] = call_function[target=torch.ops.aten.add.Tensor](args = (%x, %access_subclass_inner_tensor_default_13), kwargs = {})
-    return (add_2,)""",
+    %mul_tensor : [num_users=1] = call_function[target=torch.ops.aten.mul.Tensor](args = (%p_p1, 2), kwargs = {})
+    %add_tensor : [num_users=1] = call_function[target=torch.ops.aten.add.Tensor](args = (%mul_tensor, %p_p2), kwargs = {})
+    %add_tensor_1 : [num_users=1] = call_function[target=torch.ops.aten.add.Tensor](args = (%add_tensor, 4), kwargs = {})
+    %access_subclass_inner_tensor_default : [num_users=1] = call_function[target=torch.ops.export.access_subclass_inner_tensor.default](args = (%add_tensor_1, elem), kwargs = {})
+    %access_subclass_inner_tensor_default_1 : [num_users=1] = call_function[target=torch.ops.export.access_subclass_inner_tensor.default](args = (%access_subclass_inner_tensor_default, elem), kwargs = {})
+    %add_tensor_2 : [num_users=1] = call_function[target=torch.ops.aten.add.Tensor](args = (%x, %access_subclass_inner_tensor_default_1), kwargs = {})
+    return (add_tensor_2,)""",
         )
         ep = export(m, (ref_x,))
         self.assertTrue(torch.allclose(ep.module()(ref_x), ref_out))
@@ -3833,16 +4883,16 @@ graph():
     %p_p1 : [num_users=1] = placeholder[target=p_p1]
     %p_p2 : [num_users=1] = placeholder[target=p_p2]
     %x : [num_users=1] = placeholder[target=x]
-    %mul : [num_users=1] = call_function[target=torch.ops.aten.mul.Tensor](args = (%p_p1, 2), kwargs = {})
-    %add : [num_users=2] = call_function[target=torch.ops.aten.add.Tensor](args = (%mul, %p_p2), kwargs = {})
-    %access_subclass_inner_tensor_default_18 : [num_users=1] = call_function[target=torch.ops.export.access_subclass_inner_tensor.default](args = (%add, a), kwargs = {})
-    %access_subclass_inner_tensor_default_21 : [num_users=1] = call_function[target=torch.ops.export.access_subclass_inner_tensor.default](args = (%access_subclass_inner_tensor_default_18, elem), kwargs = {})
-    %add_1 : [num_users=1] = call_function[target=torch.ops.aten.add.Tensor](args = (%add, %access_subclass_inner_tensor_default_21), kwargs = {})
-    %add_2 : [num_users=1] = call_function[target=torch.ops.aten.add.Tensor](args = (%add_1, 4), kwargs = {})
-    %access_subclass_inner_tensor_default_25 : [num_users=1] = call_function[target=torch.ops.export.access_subclass_inner_tensor.default](args = (%add_2, a), kwargs = {})
-    %access_subclass_inner_tensor_default_28 : [num_users=1] = call_function[target=torch.ops.export.access_subclass_inner_tensor.default](args = (%access_subclass_inner_tensor_default_25, elem), kwargs = {})
-    %add_3 : [num_users=1] = call_function[target=torch.ops.aten.add.Tensor](args = (%x, %access_subclass_inner_tensor_default_28), kwargs = {})
-    return (add_3,)""",
+    %mul_tensor : [num_users=1] = call_function[target=torch.ops.aten.mul.Tensor](args = (%p_p1, 2), kwargs = {})
+    %add_tensor : [num_users=2] = call_function[target=torch.ops.aten.add.Tensor](args = (%mul_tensor, %p_p2), kwargs = {})
+    %access_subclass_inner_tensor_default : [num_users=1] = call_function[target=torch.ops.export.access_subclass_inner_tensor.default](args = (%add_tensor, a), kwargs = {})
+    %access_subclass_inner_tensor_default_1 : [num_users=1] = call_function[target=torch.ops.export.access_subclass_inner_tensor.default](args = (%access_subclass_inner_tensor_default, elem), kwargs = {})
+    %add_tensor_1 : [num_users=1] = call_function[target=torch.ops.aten.add.Tensor](args = (%add_tensor, %access_subclass_inner_tensor_default_1), kwargs = {})
+    %add_tensor_2 : [num_users=1] = call_function[target=torch.ops.aten.add.Tensor](args = (%add_tensor_1, 4), kwargs = {})
+    %access_subclass_inner_tensor_default_2 : [num_users=1] = call_function[target=torch.ops.export.access_subclass_inner_tensor.default](args = (%add_tensor_2, a), kwargs = {})
+    %access_subclass_inner_tensor_default_3 : [num_users=1] = call_function[target=torch.ops.export.access_subclass_inner_tensor.default](args = (%access_subclass_inner_tensor_default_2, elem), kwargs = {})
+    %add_tensor_3 : [num_users=1] = call_function[target=torch.ops.aten.add.Tensor](args = (%x, %access_subclass_inner_tensor_default_3), kwargs = {})
+    return (add_tensor_3,)""",
         )
         ep = export(m, (ref_x,))
         self.assertTrue(torch.allclose(ep.module()(ref_x), ref_out))
@@ -3873,13 +4923,13 @@ graph():
     %p_p1 : [num_users=1] = placeholder[target=p_p1]
     %p_p2 : [num_users=1] = placeholder[target=p_p2]
     %x : [num_users=1] = placeholder[target=x]
-    %mul : [num_users=1] = call_function[target=torch.ops.aten.mul.Tensor](args = (%p_p1, 2), kwargs = {})
-    %add : [num_users=1] = call_function[target=torch.ops.aten.add.Tensor](args = (%x, %mul), kwargs = {})
-    %add_1 : [num_users=1] = call_function[target=torch.ops.aten.add.Tensor](args = (%add, %p_p2), kwargs = {})
-    %access_subclass_inner_tensor_default_10 : [num_users=1] = call_function[target=torch.ops.export.access_subclass_inner_tensor.default](args = (%add_1, elem), kwargs = {})
-    %access_subclass_inner_tensor_default_13 : [num_users=1] = call_function[target=torch.ops.export.access_subclass_inner_tensor.default](args = (%access_subclass_inner_tensor_default_10, elem), kwargs = {})
-    %add_2 : [num_users=1] = call_function[target=torch.ops.aten.add.Tensor](args = (%access_subclass_inner_tensor_default_13, 4), kwargs = {})
-    return (add_2,)""",
+    %mul_tensor : [num_users=1] = call_function[target=torch.ops.aten.mul.Tensor](args = (%p_p1, 2), kwargs = {})
+    %add_tensor : [num_users=1] = call_function[target=torch.ops.aten.add.Tensor](args = (%x, %mul_tensor), kwargs = {})
+    %add_tensor_1 : [num_users=1] = call_function[target=torch.ops.aten.add.Tensor](args = (%add_tensor, %p_p2), kwargs = {})
+    %access_subclass_inner_tensor_default : [num_users=1] = call_function[target=torch.ops.export.access_subclass_inner_tensor.default](args = (%add_tensor_1, elem), kwargs = {})
+    %access_subclass_inner_tensor_default_1 : [num_users=1] = call_function[target=torch.ops.export.access_subclass_inner_tensor.default](args = (%access_subclass_inner_tensor_default, elem), kwargs = {})
+    %add_tensor_2 : [num_users=1] = call_function[target=torch.ops.aten.add.Tensor](args = (%access_subclass_inner_tensor_default_1, 4), kwargs = {})
+    return (add_tensor_2,)""",
         )
         ep = export(m, (ref_x,))
         self.assertTrue(torch.allclose(ep.module()(ref_x), ref_out))
@@ -3955,7 +5005,7 @@ graph():
                 return rv + i
 
         foo = Foo()
-        foo_script = torch.jit.script(foo)
+        foo_script = torch.jit._script.script(foo)
         inp = (torch.zeros(3, 4), torch.tensor(7))
 
         with self.assertRaisesRegex(
@@ -4046,23 +5096,23 @@ graph():
                 str(ep.graph_module.code).strip(),
                 """\
 def forward(self, causal_mask, fill_value):
-    sym_size_int_4 = torch.ops.aten.sym_size.int(fill_value, 3)
-    clone = torch.ops.aten.clone.default(causal_mask);  causal_mask = None
-    slice_1 = torch.ops.aten.slice.Tensor(clone, 3, 0, sym_size_int_4);  sym_size_int_4 = None
-    copy_ = torch.ops.aten.copy_.default(slice_1, fill_value);  slice_1 = fill_value = copy_ = None
-    return (clone,)""",
+    sym_size_int = torch.ops.aten.sym_size.int(fill_value, 3)
+    clone_default = torch.ops.aten.clone.default(causal_mask);  causal_mask = None
+    slice_tensor = torch.ops.aten.slice.Tensor(clone_default, 3, 0, sym_size_int);  sym_size_int = None
+    copy__default = torch.ops.aten.copy_.default(slice_tensor, fill_value);  slice_tensor = fill_value = copy__default = None
+    return (clone_default,)""",
             )
             decomposed_ep = ep.run_decompositions()
             self.assertExpectedInline(
                 str(decomposed_ep.graph_module.code).strip(),
                 """\
 def forward(self, causal_mask, fill_value):
-    sym_size_int_5 = torch.ops.aten.sym_size.int(fill_value, 3)
-    clone = torch.ops.aten.clone.default(causal_mask);  causal_mask = None
-    slice_1 = torch.ops.aten.slice.Tensor(clone, 3, 0, sym_size_int_5)
-    copy = torch.ops.aten.copy.default(slice_1, fill_value);  slice_1 = fill_value = None
-    slice_scatter = torch.ops.aten.slice_scatter.default(clone, copy, 3, 0, sym_size_int_5);  clone = copy = sym_size_int_5 = None
-    return (slice_scatter,)""",
+    sym_size_int = torch.ops.aten.sym_size.int(fill_value, 3)
+    clone_default = torch.ops.aten.clone.default(causal_mask);  causal_mask = None
+    slice_tensor = torch.ops.aten.slice.Tensor(clone_default, 3, 0, sym_size_int)
+    copy_default = torch.ops.aten.copy.default(slice_tensor, fill_value);  slice_tensor = fill_value = None
+    slice_scatter_default = torch.ops.aten.slice_scatter.default(clone_default, copy_default, 3, 0, sym_size_int);  clone_default = copy_default = sym_size_int = None
+    return (slice_scatter_default,)""",
             )
 
     def test_dim_dynamic_specialization(self):
@@ -4090,7 +5140,7 @@ def forward(self, causal_mask, fill_value):
 
         class Bar(torch.nn.Module):
             def forward(self, x):
-                assert x.shape[0] <= 32
+                assert x.shape[0] <= 32  # noqa: S101
                 return x + 2
 
         # static specialization
@@ -4172,7 +5222,7 @@ def forward(self, causal_mask, fill_value):
         class Foo(torch.nn.Module):
             def forward(self, xs):
                 x, y = xs["data"][0]
-                assert y.shape[0] <= 32
+                assert y.shape[0] <= 32  # noqa: S101
                 return x[6:], y + 2
 
         x, y = torch.randn(8), torch.randn(8)
@@ -4213,8 +5263,8 @@ def forward(self, causal_mask, fill_value):
         # multiple conflicts
         class Moo(torch.nn.Module):
             def forward(self, x, y):
-                assert x.shape[0] <= 32
-                assert y.shape[0] >= 128
+                assert x.shape[0] <= 32  # noqa: S101
+                assert y.shape[0] >= 128  # noqa: S101
                 return x + 2, y + 2
 
         inps = (torch.randn(16), torch.randn(256))
@@ -4301,11 +5351,17 @@ def forward(self, causal_mask, fill_value):
             for node in graph.nodes:
                 # check node.users
                 for user in node.users.keys():
-                    assert _tuple_contains(user.args, node)
+                    if not _tuple_contains(user.args, node):
+                        raise AssertionError(
+                            f"node {node} not found in user {user}'s args"
+                        )
                 # check node.args
                 for arg in node.args:
                     if isinstance(arg, torch.fx.Node):
-                        assert _tuple_contains(arg.users, node)
+                        if not _tuple_contains(arg.users, node):
+                            raise AssertionError(
+                                f"node {node} not found in arg {arg}'s users"
+                            )
 
         # check set grad enabled
         class SetGradCase(torch.nn.Module):
@@ -4359,9 +5415,9 @@ def forward(self, causal_mask, fill_value):
                 str(ep.graph_module.code).strip(),
                 """\
 def forward(self, p_linear_weight, p_linear_bias, x):
-    linear = torch.ops.aten.linear.default(x, p_linear_weight, p_linear_bias);  x = p_linear_weight = p_linear_bias = None
-    sin = torch.ops.aten.sin.default(linear);  linear = None
-    return (sin,)""",
+    linear_default = torch.ops.aten.linear.default(x, p_linear_weight, p_linear_bias);  x = p_linear_weight = p_linear_bias = None
+    sin_default = torch.ops.aten.sin.default(linear_default);  linear_default = None
+    return (sin_default,)""",
             )
 
     def test_export_preserve_linear_at_aot_level(self):
@@ -4386,11 +5442,11 @@ def forward(self, p_linear_weight, p_linear_bias, x):
             str(gm.code).strip(),
             """\
 def forward(self, p_linear_weight, p_linear_bias, x):
-    linear = torch.ops.aten.linear.default(x, p_linear_weight, p_linear_bias);  x = p_linear_weight = p_linear_bias = None
-    split_with_sizes = torch.ops.aten.split_with_sizes.default(linear, [1, 1, 1]);  linear = None
-    getitem = split_with_sizes[0]
-    getitem_1 = split_with_sizes[1]
-    getitem_2 = split_with_sizes[2];  split_with_sizes = None
+    linear_default = torch.ops.aten.linear.default(x, p_linear_weight, p_linear_bias);  x = p_linear_weight = p_linear_bias = None
+    split_with_sizes_default = torch.ops.aten.split_with_sizes.default(linear_default, [1, 1, 1]);  linear_default = None
+    getitem = split_with_sizes_default[0]
+    getitem_1 = split_with_sizes_default[1]
+    getitem_2 = split_with_sizes_default[2];  split_with_sizes_default = None
     return (getitem, getitem_1, getitem_2)""",
         )
 
@@ -4422,15 +5478,17 @@ def forward(self, p_linear_weight, p_linear_bias, x):
         for mod in gm.modules():
             if hasattr(mod, "graph"):
                 for node in mod.graph.nodes:
-                    if node.name in {"sin", "cos"}:
+                    if node.target in (
+                        torch.ops.aten.sin.default,
+                        torch.ops.aten.cos.default,
+                    ):
                         torch_fn = node.meta.get("torch_fn")
-                        print(torch_fn)
                         actual_torch_fns.append(torch_fn)
-        exp_torch_fns = [
-            ("cos_1", "method_descriptor.cos"),
+        exp_torch_fns = {
             ("sin_1", "method_descriptor.sin"),
-        ]
-        self.assertEqual(actual_torch_fns, exp_torch_fns)
+            ("cos_1", "method_descriptor.cos"),
+        }
+        self.assertEqual(set(actual_torch_fns), exp_torch_fns)
 
     def test_is_exporting(self):
         class Mod(torch.nn.Module):
@@ -4862,7 +5920,7 @@ def forward(self, p_linear_weight, p_linear_bias, x):
             )
         except torch._dynamo.exc.UserError as exc:
             expected_error_msg = (
-                "Specializations unexpectedly required \(dy\)!(.*\n)*.*"
+                "Specializations unexpectedly required \\(dy\\)!(.*\n)*.*"
                 ".*solving the guards generated for dy - 6.*resulted in a specialized value of 6(.*\n)*.*"
                 "Suggested fixes(.*\n)*.*"
                 ".*dy = 12(.*\n)*.*"
@@ -4939,13 +5997,13 @@ def forward(self, p_linear_weight, p_linear_bias, x):
             str(ep_has_linear_convd.graph_module.code).strip(),
             """\
 def forward(self, p_conv_weight, p_conv_bias, p_conv1d_weight, p_conv1d_bias, c_linear_weight, c_linear_bias, x, y):
-    conv2d = torch.ops.aten.conv2d.default(x, p_conv_weight, p_conv_bias);  x = p_conv_weight = p_conv_bias = None
-    conv1d = torch.ops.aten.conv1d.default(y, p_conv1d_weight, p_conv1d_bias);  y = p_conv1d_weight = p_conv1d_bias = None
-    linear = torch.ops.aten.linear.default(conv2d, c_linear_weight, c_linear_bias);  conv2d = c_linear_weight = c_linear_bias = None
-    cos = torch.ops.aten.cos.default(linear);  linear = None
-    sum_1 = torch.ops.aten.sum.default(conv1d);  conv1d = None
-    add = torch.ops.aten.add.Tensor(cos, sum_1);  cos = sum_1 = None
-    return (add,)""",
+    conv2d_default = torch.ops.aten.conv2d.default(x, p_conv_weight, p_conv_bias);  x = p_conv_weight = p_conv_bias = None
+    conv1d_default = torch.ops.aten.conv1d.default(y, p_conv1d_weight, p_conv1d_bias);  y = p_conv1d_weight = p_conv1d_bias = None
+    linear_default = torch.ops.aten.linear.default(conv2d_default, c_linear_weight, c_linear_bias);  conv2d_default = c_linear_weight = c_linear_bias = None
+    cos_default = torch.ops.aten.cos.default(linear_default);  linear_default = None
+    sum_default = torch.ops.aten.sum.default(conv1d_default);  conv1d_default = None
+    add_tensor = torch.ops.aten.add.Tensor(cos_default, sum_default);  cos_default = sum_default = None
+    return (add_tensor,)""",
         )
 
         decomp_table = default_decompositions()
@@ -4957,16 +6015,16 @@ def forward(self, p_conv_weight, p_conv_bias, p_conv1d_weight, p_conv1d_bias, c_
             str(ep_has_convd.graph_module.code).strip(),
             """\
 def forward(self, p_conv_weight, p_conv_bias, p_conv1d_weight, p_conv1d_bias, c_linear_weight, c_linear_bias, x, y):
-    conv2d = torch.ops.aten.conv2d.default(x, p_conv_weight, p_conv_bias);  x = p_conv_weight = p_conv_bias = None
-    conv1d = torch.ops.aten.conv1d.default(y, p_conv1d_weight, p_conv1d_bias);  y = p_conv1d_weight = p_conv1d_bias = None
-    view = torch.ops.aten.view.default(conv2d, [31680, 98]);  conv2d = None
-    permute = torch.ops.aten.permute.default(c_linear_weight, [1, 0]);  c_linear_weight = None
-    addmm = torch.ops.aten.addmm.default(c_linear_bias, view, permute);  c_linear_bias = view = permute = None
-    view_1 = torch.ops.aten.view.default(addmm, [20, 33, 48, 20]);  addmm = None
-    cos = torch.ops.aten.cos.default(view_1);  view_1 = None
-    sum_1 = torch.ops.aten.sum.dim_IntList(conv1d, []);  conv1d = None
-    add = torch.ops.aten.add.Tensor(cos, sum_1);  cos = sum_1 = None
-    return (add,)""",
+    conv2d_default = torch.ops.aten.conv2d.default(x, p_conv_weight, p_conv_bias);  x = p_conv_weight = p_conv_bias = None
+    conv1d_default = torch.ops.aten.conv1d.default(y, p_conv1d_weight, p_conv1d_bias);  y = p_conv1d_weight = p_conv1d_bias = None
+    view_default = torch.ops.aten.view.default(conv2d_default, [31680, 98]);  conv2d_default = None
+    permute_default = torch.ops.aten.permute.default(c_linear_weight, [1, 0]);  c_linear_weight = None
+    addmm_default = torch.ops.aten.addmm.default(c_linear_bias, view_default, permute_default);  c_linear_bias = view_default = permute_default = None
+    view_default_1 = torch.ops.aten.view.default(addmm_default, [20, 33, 48, 20]);  addmm_default = None
+    cos_default = torch.ops.aten.cos.default(view_default_1);  view_default_1 = None
+    sum_dim_int_list = torch.ops.aten.sum.dim_IntList(conv1d_default, []);  conv1d_default = None
+    add_tensor = torch.ops.aten.add.Tensor(cos_default, sum_dim_int_list);  cos_default = sum_dim_int_list = None
+    return (add_tensor,)""",
         )
         decomp_table = default_decompositions()
         del decomp_table[torch.ops.aten.conv2d.default]
@@ -4976,16 +6034,16 @@ def forward(self, p_conv_weight, p_conv_bias, p_conv1d_weight, p_conv1d_bias, c_
             str(ep_has_convd.graph_module.code).strip(),
             """\
 def forward(self, p_conv_weight, p_conv_bias, p_conv1d_weight, p_conv1d_bias, c_linear_weight, c_linear_bias, x, y):
-    conv2d = torch.ops.aten.conv2d.default(x, p_conv_weight, p_conv_bias);  x = p_conv_weight = p_conv_bias = None
-    convolution = torch.ops.aten.convolution.default(y, p_conv1d_weight, p_conv1d_bias, [1], [0], [1], False, [0], 1);  y = p_conv1d_weight = p_conv1d_bias = None
-    view = torch.ops.aten.view.default(conv2d, [31680, 98]);  conv2d = None
-    permute = torch.ops.aten.permute.default(c_linear_weight, [1, 0]);  c_linear_weight = None
-    addmm = torch.ops.aten.addmm.default(c_linear_bias, view, permute);  c_linear_bias = view = permute = None
-    view_1 = torch.ops.aten.view.default(addmm, [20, 33, 48, 20]);  addmm = None
-    cos = torch.ops.aten.cos.default(view_1);  view_1 = None
-    sum_1 = torch.ops.aten.sum.dim_IntList(convolution, []);  convolution = None
-    add = torch.ops.aten.add.Tensor(cos, sum_1);  cos = sum_1 = None
-    return (add,)""",
+    conv2d_default = torch.ops.aten.conv2d.default(x, p_conv_weight, p_conv_bias);  x = p_conv_weight = p_conv_bias = None
+    convolution_default = torch.ops.aten.convolution.default(y, p_conv1d_weight, p_conv1d_bias, [1], [0], [1], False, [0], 1);  y = p_conv1d_weight = p_conv1d_bias = None
+    view_default = torch.ops.aten.view.default(conv2d_default, [31680, 98]);  conv2d_default = None
+    permute_default = torch.ops.aten.permute.default(c_linear_weight, [1, 0]);  c_linear_weight = None
+    addmm_default = torch.ops.aten.addmm.default(c_linear_bias, view_default, permute_default);  c_linear_bias = view_default = permute_default = None
+    view_default_1 = torch.ops.aten.view.default(addmm_default, [20, 33, 48, 20]);  addmm_default = None
+    cos_default = torch.ops.aten.cos.default(view_default_1);  view_default_1 = None
+    sum_dim_int_list = torch.ops.aten.sum.dim_IntList(convolution_default, []);  convolution_default = None
+    add_tensor = torch.ops.aten.add.Tensor(cos_default, sum_dim_int_list);  cos_default = sum_dim_int_list = None
+    return (add_tensor,)""",
         )
 
     def test_keep_composite_ops_linear_convd_for_training_ir(self):
@@ -5023,13 +6081,13 @@ def forward(self, p_conv_weight, p_conv_bias, p_conv1d_weight, p_conv1d_bias, c_
             str(ep_has_linear_convd.graph_module.code).strip(),
             """\
 def forward(self, p_conv_weight, p_conv_bias, p_conv1d_weight, p_conv1d_bias, b_linear_weight, b_linear_bias, x, y):
-    conv2d = torch.ops.aten.conv2d.default(x, p_conv_weight, p_conv_bias);  x = p_conv_weight = p_conv_bias = None
-    conv1d = torch.ops.aten.conv1d.default(y, p_conv1d_weight, p_conv1d_bias);  y = p_conv1d_weight = p_conv1d_bias = None
-    linear = torch.ops.aten.linear.default(conv2d, b_linear_weight, b_linear_bias);  conv2d = b_linear_weight = b_linear_bias = None
-    cos = torch.ops.aten.cos.default(linear);  linear = None
-    sum_1 = torch.ops.aten.sum.default(conv1d);  conv1d = None
-    add = torch.ops.aten.add.Tensor(cos, sum_1);  cos = sum_1 = None
-    return (add,)""",
+    conv2d_default = torch.ops.aten.conv2d.default(x, p_conv_weight, p_conv_bias);  x = p_conv_weight = p_conv_bias = None
+    conv1d_default = torch.ops.aten.conv1d.default(y, p_conv1d_weight, p_conv1d_bias);  y = p_conv1d_weight = p_conv1d_bias = None
+    linear_default = torch.ops.aten.linear.default(conv2d_default, b_linear_weight, b_linear_bias);  conv2d_default = b_linear_weight = b_linear_bias = None
+    cos_default = torch.ops.aten.cos.default(linear_default);  linear_default = None
+    sum_default = torch.ops.aten.sum.default(conv1d_default);  conv1d_default = None
+    add_tensor = torch.ops.aten.add.Tensor(cos_default, sum_default);  cos_default = sum_default = None
+    return (add_tensor,)""",
         )
 
         decomp_table = default_decompositions()
@@ -5042,16 +6100,16 @@ def forward(self, p_conv_weight, p_conv_bias, p_conv1d_weight, p_conv1d_bias, b_
             str(ep_has_convd.graph_module.code).strip(),
             """\
 def forward(self, p_conv_weight, p_conv_bias, p_conv1d_weight, p_conv1d_bias, b_linear_weight, b_linear_bias, x, y):
-    conv2d = torch.ops.aten.conv2d.default(x, p_conv_weight, p_conv_bias);  x = p_conv_weight = p_conv_bias = None
-    conv1d = torch.ops.aten.conv1d.default(y, p_conv1d_weight, p_conv1d_bias);  y = p_conv1d_weight = p_conv1d_bias = None
-    view = torch.ops.aten.view.default(conv2d, [31680, 98]);  conv2d = None
-    permute = torch.ops.aten.permute.default(b_linear_weight, [1, 0]);  b_linear_weight = None
-    addmm = torch.ops.aten.addmm.default(b_linear_bias, view, permute);  b_linear_bias = view = permute = None
-    view_1 = torch.ops.aten.view.default(addmm, [20, 33, 48, 20]);  addmm = None
-    cos = torch.ops.aten.cos.default(view_1);  view_1 = None
-    sum_1 = torch.ops.aten.sum.dim_IntList(conv1d, []);  conv1d = None
-    add = torch.ops.aten.add.Tensor(cos, sum_1);  cos = sum_1 = None
-    return (add,)""",
+    conv2d_default = torch.ops.aten.conv2d.default(x, p_conv_weight, p_conv_bias);  x = p_conv_weight = p_conv_bias = None
+    conv1d_default = torch.ops.aten.conv1d.default(y, p_conv1d_weight, p_conv1d_bias);  y = p_conv1d_weight = p_conv1d_bias = None
+    view_default = torch.ops.aten.view.default(conv2d_default, [31680, 98]);  conv2d_default = None
+    permute_default = torch.ops.aten.permute.default(b_linear_weight, [1, 0]);  b_linear_weight = None
+    addmm_default = torch.ops.aten.addmm.default(b_linear_bias, view_default, permute_default);  b_linear_bias = view_default = permute_default = None
+    view_default_1 = torch.ops.aten.view.default(addmm_default, [20, 33, 48, 20]);  addmm_default = None
+    cos_default = torch.ops.aten.cos.default(view_default_1);  view_default_1 = None
+    sum_dim_int_list = torch.ops.aten.sum.dim_IntList(conv1d_default, []);  conv1d_default = None
+    add_tensor = torch.ops.aten.add.Tensor(cos_default, sum_dim_int_list);  cos_default = sum_dim_int_list = None
+    return (add_tensor,)""",
         )
 
         decomp_table = default_decompositions()
@@ -5062,16 +6120,16 @@ def forward(self, p_conv_weight, p_conv_bias, p_conv1d_weight, p_conv1d_bias, b_
             str(ep_has_convd.graph_module.code).strip(),
             """\
 def forward(self, p_conv_weight, p_conv_bias, p_conv1d_weight, p_conv1d_bias, b_linear_weight, b_linear_bias, x, y):
-    conv2d = torch.ops.aten.conv2d.default(x, p_conv_weight, p_conv_bias);  x = p_conv_weight = p_conv_bias = None
-    convolution = torch.ops.aten.convolution.default(y, p_conv1d_weight, p_conv1d_bias, [1], [0], [1], False, [0], 1);  y = p_conv1d_weight = p_conv1d_bias = None
-    view = torch.ops.aten.view.default(conv2d, [31680, 98]);  conv2d = None
-    permute = torch.ops.aten.permute.default(b_linear_weight, [1, 0]);  b_linear_weight = None
-    addmm = torch.ops.aten.addmm.default(b_linear_bias, view, permute);  b_linear_bias = view = permute = None
-    view_1 = torch.ops.aten.view.default(addmm, [20, 33, 48, 20]);  addmm = None
-    cos = torch.ops.aten.cos.default(view_1);  view_1 = None
-    sum_1 = torch.ops.aten.sum.dim_IntList(convolution, []);  convolution = None
-    add = torch.ops.aten.add.Tensor(cos, sum_1);  cos = sum_1 = None
-    return (add,)""",
+    conv2d_default = torch.ops.aten.conv2d.default(x, p_conv_weight, p_conv_bias);  x = p_conv_weight = p_conv_bias = None
+    convolution_default = torch.ops.aten.convolution.default(y, p_conv1d_weight, p_conv1d_bias, [1], [0], [1], False, [0], 1);  y = p_conv1d_weight = p_conv1d_bias = None
+    view_default = torch.ops.aten.view.default(conv2d_default, [31680, 98]);  conv2d_default = None
+    permute_default = torch.ops.aten.permute.default(b_linear_weight, [1, 0]);  b_linear_weight = None
+    addmm_default = torch.ops.aten.addmm.default(b_linear_bias, view_default, permute_default);  b_linear_bias = view_default = permute_default = None
+    view_default_1 = torch.ops.aten.view.default(addmm_default, [20, 33, 48, 20]);  addmm_default = None
+    cos_default = torch.ops.aten.cos.default(view_default_1);  view_default_1 = None
+    sum_dim_int_list = torch.ops.aten.sum.dim_IntList(convolution_default, []);  convolution_default = None
+    add_tensor = torch.ops.aten.add.Tensor(cos_default, sum_dim_int_list);  cos_default = sum_dim_int_list = None
+    return (add_tensor,)""",
         )
 
     @unittest.skip("See https://github.com/pytorch/pytorch/issues/135759")
@@ -5166,7 +6224,6 @@ def forward(self, p_conv_weight, p_conv_bias, p_conv1d_weight, p_conv1d_bias, b_
             table.materialize()
             self.assertFalse(torch.ops.mylib.foo123.default in table)
 
-    @testing.expectedFailureStrictV2
     def test_if_post_autograd_op_preserved(self):
         class Foo(torch.nn.Module):
             def forward(self, x):
@@ -5183,10 +6240,10 @@ def forward(self, p_conv_weight, p_conv_bias, p_conv1d_weight, p_conv1d_bias, b_
             str(ep_preserve_sum.graph_module.code).strip(),
             """\
 def forward(self, x):
-    sin = torch.ops.aten.sin.default(x)
-    sum_1 = torch.ops.aten.sum.default(x);  x = None
-    add = torch.ops.aten.add.Tensor(sin, sum_1);  sin = sum_1 = None
-    return (add,)""",
+    sin_default = torch.ops.aten.sin.default(x)
+    sum_default = torch.ops.aten.sum.default(x);  x = None
+    add_tensor = torch.ops.aten.add.Tensor(sin_default, sum_default);  sin_default = sum_default = None
+    return (add_tensor,)""",
         )
 
         ep_no_preserve_sum = ep.run_decompositions()
@@ -5194,10 +6251,10 @@ def forward(self, x):
             str(ep_no_preserve_sum.graph_module.code).strip(),
             """\
 def forward(self, x):
-    sin = torch.ops.aten.sin.default(x)
-    sum_1 = torch.ops.aten.sum.dim_IntList(x, []);  x = None
-    add = torch.ops.aten.add.Tensor(sin, sum_1);  sin = sum_1 = None
-    return (add,)""",
+    sin_default = torch.ops.aten.sin.default(x)
+    sum_dim_int_list = torch.ops.aten.sum.dim_IntList(x, []);  x = None
+    add_tensor = torch.ops.aten.add.Tensor(sin_default, sum_dim_int_list);  sin_default = sum_dim_int_list = None
+    return (add_tensor,)""",
         )
 
     def test_set_grad_empty(self):
@@ -5242,7 +6299,7 @@ def forward(self, x):
             )
         except torch._dynamo.exc.UserError as exc:
             expected_error_msg = (
-                "Constraints violated \(dimz\)!(.*\n)*.*"
+                "Constraints violated \\(dimz\\)!(.*\n)*.*"
                 "The values of dimz.*must always be related to the values of _dimz - 2.*by.*(.*\n)*.*"
                 "Suggested fixes:(.*\n)*.*"
                 "dimz = _dimz"
@@ -5285,8 +6342,8 @@ def forward(self, x):
             str(ep_for_training.graph_module.code).strip(),
             """\
 def forward(self, p_linear_weight, p_linear_bias, x):
-    linear = torch.ops.aten.linear.default(x, p_linear_weight, p_linear_bias);  x = p_linear_weight = p_linear_bias = None
-    return (linear,)""",
+    linear_default = torch.ops.aten.linear.default(x, p_linear_weight, p_linear_bias);  x = p_linear_weight = p_linear_bias = None
+    return (linear_default,)""",
         )
         gm = ep_for_training.module()
         self.assertExpectedInline(
@@ -5297,8 +6354,8 @@ def forward(self, x):
     linear_weight = self.linear.weight
     linear_bias = self.linear.bias
     _guards_fn = self._guards_fn(x);  _guards_fn = None
-    linear = torch.ops.aten.linear.default(x, linear_weight, linear_bias);  x = linear_weight = linear_bias = None
-    return pytree.tree_unflatten((linear,), self._out_spec)""",
+    linear_default = torch.ops.aten.linear.default(x, linear_weight, linear_bias);  x = linear_weight = linear_bias = None
+    return pytree.tree_unflatten((linear_default,), self._out_spec)""",
         )
 
         self.assertTrue(
@@ -5325,10 +6382,10 @@ def forward(self, x):
             str(ep_for_training.graph_module.code).strip(),
             """\
 def forward(self, b_buffer, x):
-    add_ = torch.ops.aten.add_.Tensor(x, 5);  x = None
-    add__1 = torch.ops.aten.add_.Tensor(b_buffer, 5);  b_buffer = None
-    add = torch.ops.aten.add.Tensor(add_, add__1);  add_ = add__1 = None
-    return (add,)""",
+    add__tensor = torch.ops.aten.add_.Tensor(x, 5);  x = None
+    add__tensor_1 = torch.ops.aten.add_.Tensor(b_buffer, 5);  b_buffer = None
+    add_tensor = torch.ops.aten.add.Tensor(add__tensor, add__tensor_1);  add__tensor = add__tensor_1 = None
+    return (add_tensor,)""",
         )
         gm = ep_for_training.module()
         self.assertExpectedInline(
@@ -5338,10 +6395,10 @@ def forward(self, x):
     x, = fx_pytree.tree_flatten_spec(([x], {}), self._in_spec)
     buffer = self.buffer
     _guards_fn = self._guards_fn(x);  _guards_fn = None
-    add_ = torch.ops.aten.add_.Tensor(x, 5);  x = None
-    add__1 = torch.ops.aten.add_.Tensor(buffer, 5);  buffer = None
-    add = torch.ops.aten.add.Tensor(add_, add__1);  add_ = add__1 = None
-    return pytree.tree_unflatten((add,), self._out_spec)""",
+    add__tensor = torch.ops.aten.add_.Tensor(x, 5);  x = None
+    add__tensor_1 = torch.ops.aten.add_.Tensor(buffer, 5);  buffer = None
+    add_tensor = torch.ops.aten.add.Tensor(add__tensor, add__tensor_1);  add__tensor = add__tensor_1 = None
+    return pytree.tree_unflatten((add_tensor,), self._out_spec)""",
         )
 
         self.assertTrue(
@@ -5489,9 +6546,7 @@ def forward(self, x):
         foo = Foo()
         ref = ReferenceControl(foo)
         ref(torch.randn(4, 4), torch.randn(4, 4))
-        self.assertTrue(
-            isinstance(ref.bank[0], torch._subclasses.fake_tensor.FakeTensor)
-        )
+        self.assertTrue(is_fake_tensor(ref.bank[0]))
 
         with (
             torch._export.config.patch(detect_non_strict_fake_tensor_leaks=True),
@@ -5558,9 +6613,7 @@ def forward(self, x):
 
         foo = Foo()
         ep = export(foo, (torch.randn(4, 4), torch.randn(4, 4)), strict=False)
-        self.assertTrue(
-            isinstance(global_list[0], torch._subclasses.fake_tensor.FakeTensor)
-        )
+        self.assertTrue(is_fake_tensor(global_list[0]))
 
         with torch._export.config.patch(detect_non_strict_fake_tensor_leaks=True):
             warn_re = re.compile(
@@ -5570,6 +6623,29 @@ def forward(self, x):
             )
             with self.assertWarnsRegex(UserWarning, warn_re):
                 ep = export(foo, (torch.randn(4, 4), torch.randn(4, 4)), strict=False)
+
+    def test_detect_leak_nonstrict_module_input_param(self):
+        global_list = []
+
+        class Foo(torch.nn.Module):
+            def forward(self, x, y, m):
+                global_list.append(m.linear.weight)
+                return m(x, y)
+
+        # The parameters of an nn.Module input are fakified before leak tracking
+        # starts, so FakeTensor.__init__ does not record them; set_proxy_slot
+        # does when tracing registers them.
+        pattern = re.compile(
+            r"Detected\s+1\s+fake tensor.*?"
+            r"from node\s+'m_linear_weight':.*?"
+            r"Used by\s+'.*?':.*?"
+            r"return\s+m\(x,\s*y\)",
+            re.DOTALL,
+        )
+        inputs = (torch.randn(3), torch.randn(3), InputModule())
+        with torch._export.config.patch(detect_non_strict_fake_tensor_leaks=True):
+            with self.assertWarnsRegex(UserWarning, pattern):
+                export(Foo(), inputs, strict=False)
 
     def test_export_cyclic_reference_leak(self):
         class Node:
@@ -5640,12 +6716,12 @@ def forward(self, x):
             str(ep_for_inference.graph_module.code).strip(),
             """\
 def forward(self, p_linear_weight, p_linear_bias, b_buffer, x):
-    add = torch.ops.aten.add.Tensor(b_buffer, 5);  b_buffer = None
-    permute = torch.ops.aten.permute.default(p_linear_weight, [1, 0]);  p_linear_weight = None
-    addmm = torch.ops.aten.addmm.default(p_linear_bias, x, permute);  p_linear_bias = x = permute = None
-    sum_1 = torch.ops.aten.sum.dim_IntList(add, [])
-    add_1 = torch.ops.aten.add.Tensor(addmm, sum_1);  addmm = sum_1 = None
-    return (add, add_1)""",
+    add_tensor = torch.ops.aten.add.Tensor(b_buffer, 5);  b_buffer = None
+    permute_default = torch.ops.aten.permute.default(p_linear_weight, [1, 0]);  p_linear_weight = None
+    addmm_default = torch.ops.aten.addmm.default(p_linear_bias, x, permute_default);  p_linear_bias = x = permute_default = None
+    sum_dim_int_list = torch.ops.aten.sum.dim_IntList(add_tensor, [])
+    add_tensor_1 = torch.ops.aten.add.Tensor(addmm_default, sum_dim_int_list);  addmm_default = sum_dim_int_list = None
+    return (add_tensor, add_tensor_1)""",
         )
 
     def test_derived_dim_out_of_order_simplified_repeat_non_derived(self):
@@ -5819,7 +6895,10 @@ def forward(self, p_linear_weight, p_linear_bias, b_buffer, x):
         inp = (torch.randn(4), torch.randn(4))
         dynamic_shapes = ((torch.export.Dim.DYNAMIC,), (torch.export.Dim.DYNAMIC,))
         ep = export(m, inp, dynamic_shapes=dynamic_shapes)
-        assert len(ep.range_constraints) == 1
+        if len(ep.range_constraints) != 1:
+            raise AssertionError(
+                f"Expected 1 range constraint, got {len(ep.range_constraints)}"
+            )
         vr = next(iter(ep.range_constraints.values()))
         self.assertEqual(vr.lower, 3)
 
@@ -6143,6 +7222,112 @@ def forward(self, p_linear_weight, p_linear_bias, b_buffer, x):
         ):
             torch.export.export(M(), input1, dynamic_shapes=ai)
 
+    def test_dynamic_shapes_kwargs_call_like(self):
+        class KwargsModel(torch.nn.Module):
+            def forward(self, *, x, y, **kwargs):
+                return x.sum() + y.sum() + kwargs["z"].sum()
+
+        inputs = {
+            "z": torch.rand(4, 4),
+            "y": torch.randn(3, 4),
+            "x": torch.randn(2, 4),
+        }
+        dynamic_shapes = torch.utils._pytree.tree_map_only(
+            torch.Tensor,
+            lambda t: {i: torch.export.Dim.AUTO for i in range(t.dim())},
+            inputs,
+        )
+        m = KwargsModel()
+        for strict in (False, True):
+            with self.subTest(strict=strict):
+                epm = export(
+                    m, (), kwargs=inputs, dynamic_shapes=dynamic_shapes, strict=strict
+                ).module()
+                self.assertTrue(torch.allclose(m(**inputs), epm(**inputs)))
+                inputs2 = {**inputs, "z": torch.rand(6, 4)}
+                self.assertTrue(torch.allclose(m(**inputs2), epm(**inputs2)))
+
+    def test_dynamic_shapes_kwargs_nested(self):
+        class KwargsModel(torch.nn.Module):
+            def forward(self, *, x, y, **kwargs):
+                return x.sum() + y.sum() + kwargs["z"].sum()
+
+        inputs = {
+            "z": torch.rand(4, 4),
+            "y": torch.randn(3, 4),
+            "x": torch.randn(2, 4),
+        }
+        dynamic_shapes = {
+            "x": None,
+            "y": None,
+            "kwargs": {"z": {0: torch.export.Dim("z_batch", min=2, max=8)}},
+        }
+        m = KwargsModel()
+        for strict in (False, True):
+            with self.subTest(strict=strict):
+                epm = export(
+                    m, (), kwargs=inputs, dynamic_shapes=dynamic_shapes, strict=strict
+                ).module()
+                self.assertTrue(torch.allclose(m(**inputs), epm(**inputs)))
+                inputs2 = {**inputs, "z": torch.rand(6, 4)}
+                self.assertTrue(torch.allclose(m(**inputs2), epm(**inputs2)))
+
+    def test_dynamic_shapes_kwargs_name_collision(self):
+        class ArgsKwargsModel(torch.nn.Module):
+            def forward(self, *args, **kwargs):
+                return args[0].sum() + kwargs["args_0"].sum()
+
+        class PositionalOnlyCollisionModel(torch.nn.Module):
+            def forward(self, x, /, **kwargs):
+                return x.sum() + kwargs["x"].sum()
+
+        x = torch.randn(4, 4)
+        y = torch.randn(5, 4)
+        dynamic_shapes = {
+            "args": ({0: Dim.AUTO},),
+            "args_0": {0: Dim.AUTO},
+        }
+        for strict in (False, True):
+            with self.subTest(kind="varargs", strict=strict):
+                with self.assertRaisesRegex(
+                    torch._dynamo.exc.UserError,
+                    "collide with another input name",
+                ):
+                    export(
+                        ArgsKwargsModel(),
+                        (x,),
+                        kwargs={"args_0": y},
+                        dynamic_shapes=dynamic_shapes,
+                        strict=strict,
+                    )
+
+                with self.assertRaisesRegex(
+                    torch._dynamo.exc.UserError,
+                    "collide with another input name",
+                ):
+                    export(
+                        ArgsKwargsModel(),
+                        (x,),
+                        kwargs={"args_0": y},
+                        dynamic_shapes=(({0: Dim.AUTO},), {"args_0": {0: Dim.AUTO}}),
+                        strict=strict,
+                    )
+            with self.subTest(kind="positional_only", strict=strict):
+                with self.assertRaisesRegex(
+                    torch._dynamo.exc.UserError,
+                    "collide with another input name",
+                ):
+                    export(
+                        PositionalOnlyCollisionModel(),
+                        (x,),
+                        kwargs={"x": y},
+                        dynamic_shapes={
+                            "x": {0: Dim.AUTO},
+                            "kwargs": {"x": {0: Dim.AUTO}},
+                        },
+                        strict=strict,
+                    )
+
     def test_mismatched_dynamic_shapes(self):
         AUTO, STATIC = Dim.AUTO, Dim.STATIC
 
@@ -6293,7 +7478,11 @@ def forward(self, p_linear_weight, p_linear_bias, b_buffer, x):
             M(),
             (torch.randn(100, 4), torch.tensor(10)),
         )
-        foo = [node for node in ep.graph.nodes if node.name == "foo_unbacked"][0]
+        foo = [
+            node
+            for node in ep.graph.nodes
+            if node.target == torch.ops.mylib.foo_unbacked.default
+        ][0]
         unbacked_bindings = foo.meta["unbacked_bindings"]
         self.assertEqual(len(unbacked_bindings), 1)  # check binding is {u: path}
         u = next(iter(unbacked_bindings.keys()))
@@ -6354,6 +7543,30 @@ def forward(self, p_linear_weight, p_linear_bias, b_buffer, x):
             M2(),
             (torch.tensor(6), torch.tensor(6), torch.tensor(6), torch.randn(1)),
         )
+
+    def test_torch_check_symbool_python_not_strict(self):
+        class M(torch.nn.Module):
+            def forward(self, x):
+                c = x.item()
+                torch._check(not (c * 2 == 0))
+                if c * 2 == 0:
+                    return x.sin()
+                return x + 1
+
+        export(M(), (torch.tensor(3, dtype=torch.int64),), strict=True)
+
+    def test_torch_check_symbool_python_not_nonstrict_error(self):
+        class M(torch.nn.Module):
+            def forward(self, x):
+                c = x.item()
+                torch._check(not (c * 2 == 0))
+                return x + 1
+
+        with self.assertRaisesRegex(
+            torch.fx.experimental.symbolic_shapes.GuardOnDataDependentSymNode,
+            "Python `not` on a symbolic boolean",
+        ):
+            export(M(), (torch.tensor(3, dtype=torch.int64),), strict=False)
 
     def test_replaced_unbacked_bindings(self):
         import sympy
@@ -6727,12 +7940,8 @@ def forward(self, p_linear_weight, p_linear_bias, b_buffer, x):
         y2 = torch.arange(9).reshape((3, 3))
         with self.assertRaisesRegex(
             AssertionError,
-            (
-                escape("Guard failed: max(x.size()[1], y.size()[1]) == x.size()[1]")
-                if is_retracebility_test(self._testMethodName)
-                else escape(
-                    "Guard failed: max(1, x.size()[1], y.size()[1]) == x.size()[1]"
-                )
+            escape(
+                "Guard failed: torch.sym_max(1, torch.sym_max(x.size()[1], y.size()[1])) == x.size()[1]"
             ),
         ):
             # TODO: this should not error?
@@ -6834,6 +8043,26 @@ def forward(self, p_linear_weight, p_linear_bias, b_buffer, x):
                 strict=False,
             ).graph
 
+    def test_export_min_scaled_dynamic_dim(self):
+        class Model(torch.nn.Module):
+            def forward(self, input_ids):
+                seq_len = input_ids.size(1)
+                max_len = min(128 * seq_len, 512 * seq_len)
+                if max_len == 128 * seq_len:
+                    return input_ids.sum()
+                else:
+                    return input_ids.sum()
+
+        input_ids = torch.randn(1, 100)
+        ep = export(
+            Model(),
+            (input_ids,),
+            dynamic_shapes={
+                "input_ids": {1: Dim("text_seq_length", max=2048)},
+            },
+        )
+        self.assertEqual(ep.module()(input_ids), input_ids.sum())
+
     def test_math_pow(self):
         class M(torch.nn.Module):
             def forward(self, x, y):
@@ -6891,8 +8120,8 @@ def forward(self, p_linear_weight, p_linear_bias, b_buffer, x):
         class Foo(torch.nn.Module):
             def forward(self, x, y):
                 # x: [s0, s1], y: [s0 + 1, 4]
-                assert y.shape[1] == 4
-                assert x.shape[0] == y.shape[0] - 1
+                assert y.shape[1] == 4  # noqa: S101
+                assert x.shape[0] == y.shape[0] - 1  # noqa: S101
                 return x * 2, y * 2
 
         # duck sizing would make all static based on these sample inputs
@@ -7199,23 +8428,22 @@ def forward(self, p_linear_weight, p_linear_bias, b_buffer, x):
 
             self.assertTrue(torch.allclose(er, r))
 
-    @testing.expectedFailureSerDerNonStrict
     @testing.expectedFailureCppRuntimeNonStrict
     def test_more_multidimensional_slicing(self):
         # Inputs: a 3d tensor t and a 1d tensor x of indices into t
         # Output: a 3-tuple of indices
         @torch.library.custom_op("demo::indices3d", mutates_args=())
         def indices3d(t: torch.Tensor, x: torch.Tensor) -> tuple[int, int, int]:
-            assert t.ndim == 3
-            assert x.ndim == 1 and x.shape[0] == 3
+            assert t.ndim == 3  # noqa: S101
+            assert x.ndim == 1 and x.shape[0] == 3  # noqa: S101
             return tuple(x[i].item() for i in range(3))
 
         # The meta-kernel for this op constrains the indices in x
         # to be within bounds of t via torch._checks.
         @torch.library.register_fake("demo::indices3d")
         def _(t, x):
-            assert t.ndim == 3
-            assert x.ndim == 1 and x.shape[0] == 3
+            assert t.ndim == 3  # noqa: S101
+            assert x.ndim == 1 and x.shape[0] == 3  # noqa: S101
             sizes = tuple(torch.library.get_ctx().new_dynamic_size() for i in range(3))
             for i, size in enumerate(sizes):
                 torch._check(size >= 0)
@@ -8033,10 +9261,10 @@ def forward(self, p_linear_weight, p_linear_bias, b_buffer, x):
             (
                 "Constraints violated.*!(.*\n)*.*"
                 "Suggested fixes(.*\n)*.*"
-                "_dx = Dim\(\\'_dx\\', max=12\)(.*\n)*.*"
-                "dx = 3\*_dx - 1(.*\n)*.*"
-                "dy = 3\*_dx(.*\n)*.*"
-                "dz = 3\*_dx \+ 2"
+                "_dx = Dim\\('_dx', max=12\\)(.*\n)*.*"
+                "dx = 3\\*_dx - 1(.*\n)*.*"
+                "dy = 3\\*_dx(.*\n)*.*"
+                "dz = 3\\*_dx \\+ 2"
             ),
         ):
             export(Foo(), inputs, dynamic_shapes=dynamic_shapes)
@@ -8401,6 +9629,87 @@ def forward(self, p_linear_weight, p_linear_bias, b_buffer, x):
             ):
                 _ = export(mod, inp, strict=True)
 
+    def test_export_lstm_hidden_state_shapes(self):
+        class M(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.lstm = torch.nn.LSTM(
+                    input_size=13,
+                    hidden_size=20,
+                    num_layers=1,
+                    bias=False,
+                    batch_first=True,
+                    bidirectional=True,
+                )
+
+            def forward(self, x):
+                output, (h_n, c_n) = self.lstm(x)
+                return output, h_n, c_n
+
+        m = M()
+        x = torch.randn(4, 10, 13)
+
+        with torch.backends.mkldnn.flags(enabled=False):
+            ep = export(m, (x,))
+            output_node = next(node for node in ep.graph.nodes if node.op == "output")
+            graph_outputs = output_node.args[0]
+
+            self.assertEqual(
+                graph_outputs[0].meta["val"].shape, torch.Size([4, 10, 40])
+            )
+            self.assertEqual(graph_outputs[1].meta["val"].shape, torch.Size([2, 4, 20]))
+            self.assertEqual(graph_outputs[2].meta["val"].shape, torch.Size([2, 4, 20]))
+            eager_outputs = m(x)
+            export_outputs = ep.module()(x)
+        self.assertEqual(eager_outputs, export_outputs)
+
+        with (
+            torch.backends.mkldnn.flags(enabled=False),
+            register_lstm_while_loop_decomposition(),
+        ):
+            ep = export(m, (x,))
+            output_node = next(node for node in ep.graph.nodes if node.op == "output")
+            graph_outputs = output_node.args[0]
+
+            self.assertEqual(
+                graph_outputs[0].meta["val"].shape, torch.Size([4, 10, 40])
+            )
+            self.assertEqual(graph_outputs[1].meta["val"].shape, torch.Size([2, 4, 20]))
+            self.assertEqual(graph_outputs[2].meta["val"].shape, torch.Size([2, 4, 20]))
+
+    def test_export_lstm_where_hidden_state_shape(self):
+        class M(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.rnn = torch.nn.LSTM(
+                    input_size=24,
+                    hidden_size=32,
+                    num_layers=1,
+                    batch_first=False,
+                )
+
+            def forward(self, x):
+                seq_out, (h_n, _) = self.rnn(x)
+                cond = torch.tensor(True)
+                return torch.where(cond, seq_out[-1], h_n[0])
+
+        m = M().eval()
+        x = torch.randn(6, 2, 24)
+
+        with torch.no_grad(), torch.backends.mkldnn.flags(enabled=False):
+            ep = export(m, (x,), dynamic_shapes={"x": {1: Dim("batch")}})
+
+        where_node = next(
+            node for node in ep.graph.nodes if node.target == torch.ops.aten.where.self
+        )
+        where_shape = where_node.meta["val"].shape
+        self.assertEqual(len(where_shape), 2)
+        self.assertEqual(where_shape[1], 32)
+
+        with torch.no_grad(), torch.backends.mkldnn.flags(enabled=False):
+            runtime_output = ep.module()(torch.randn(6, 4, 24))
+        self.assertEqual(runtime_output.shape, torch.Size([4, 32]))
+
     @requires_gpu
     def test_export_lstm_gpu(self):
         class M(torch.nn.Module):
@@ -8756,10 +10065,10 @@ graph():
     %_positional_arg_0 : [num_users=1] = placeholder[target=_positional_arg_0]
     %_spec_0 : [num_users=1] = get_attr[target=_spec_0]
     %tree_flatten_spec : [num_users=1] = call_function[target=torch.fx._pytree.tree_flatten_spec](args = (((%_positional_arg_0,), {}), %_spec_0), kwargs = {})
-    %to : [num_users=1] = call_function[target=operator.getitem](args = (%tree_flatten_spec, 0), kwargs = {})
-    %sum_1 : [num_users=1] = call_function[target=torch.ops.aten.sum.default](args = (%to,), kwargs = {})
+    %to_dtype : [num_users=1] = call_function[target=operator.getitem](args = (%tree_flatten_spec, 0), kwargs = {})
+    %sum_default : [num_users=1] = call_function[target=torch.ops.aten.sum.default](args = (%to_dtype,), kwargs = {})
     %_spec_1 : [num_users=1] = get_attr[target=_spec_1]
-    %tree_unflatten : [num_users=1] = call_function[target=torch.utils._pytree.tree_unflatten](args = ((%sum_1,), %_spec_1), kwargs = {})
+    %tree_unflatten : [num_users=1] = call_function[target=torch.utils._pytree.tree_unflatten](args = ((%sum_default,), %_spec_1), kwargs = {})
     return tree_unflatten""",
         )
 
@@ -9059,8 +10368,8 @@ graph():
             str(ep.graph_module.code).strip(),
             """\
 def forward(self, c_lifted_tensor_0, x):
-    clone = torch.ops.prims.clone.default(c_lifted_tensor_0, memory_format = torch.preserve_format);  c_lifted_tensor_0 = None
-    _assert_async = torch.ops.aten._assert_async.msg(clone, 'Fail');  clone = _assert_async = None
+    clone_default = torch.ops.prims.clone.default(c_lifted_tensor_0, memory_format = torch.preserve_format);  c_lifted_tensor_0 = None
+    _assert_async_msg = torch.ops.aten._assert_async.msg(clone_default, 'Fail');  clone_default = _assert_async_msg = None
     return (x,)""",
         )
 
@@ -9094,9 +10403,9 @@ def forward(self, x):
     bn_running_var = self.bn.running_var
     bn_num_batches_tracked = self.bn.num_batches_tracked;  bn_num_batches_tracked = None
     _guards_fn = self._guards_fn(x);  _guards_fn = None
-    conv2d = torch.ops.aten.conv2d.default(x, conv_weight, conv_bias);  x = conv_weight = conv_bias = None
-    batch_norm = torch.ops.aten.batch_norm.default(conv2d, bn_weight, bn_bias, bn_running_mean, bn_running_var, False, 0.1, 1e-05, False);  conv2d = bn_weight = bn_bias = bn_running_mean = bn_running_var = None
-    return pytree.tree_unflatten((batch_norm,), self._out_spec)""",
+    conv2d_default = torch.ops.aten.conv2d.default(x, conv_weight, conv_bias);  x = conv_weight = conv_bias = None
+    batch_norm_default = torch.ops.aten.batch_norm.default(conv2d_default, bn_weight, bn_bias, bn_running_mean, bn_running_var, False, 0.1, 1e-05, False);  conv2d_default = bn_weight = bn_bias = bn_running_mean = bn_running_var = None
+    return pytree.tree_unflatten((batch_norm_default,), self._out_spec)""",
         )
 
         mod.train()
@@ -9114,10 +10423,10 @@ def forward(self, x):
     bn_running_var = self.bn.running_var
     bn_num_batches_tracked = self.bn.num_batches_tracked
     _guards_fn = self._guards_fn(x);  _guards_fn = None
-    conv2d = torch.ops.aten.conv2d.default(x, conv_weight, conv_bias);  x = conv_weight = conv_bias = None
-    add_ = torch.ops.aten.add_.Tensor(bn_num_batches_tracked, 1);  bn_num_batches_tracked = add_ = None
-    batch_norm = torch.ops.aten.batch_norm.default(conv2d, bn_weight, bn_bias, bn_running_mean, bn_running_var, True, 0.1, 1e-05, False);  conv2d = bn_weight = bn_bias = bn_running_mean = bn_running_var = None
-    return pytree.tree_unflatten((batch_norm,), self._out_spec)""",
+    conv2d_default = torch.ops.aten.conv2d.default(x, conv_weight, conv_bias);  x = conv_weight = conv_bias = None
+    add__tensor = torch.ops.aten.add_.Tensor(bn_num_batches_tracked, 1);  bn_num_batches_tracked = add__tensor = None
+    batch_norm_default = torch.ops.aten.batch_norm.default(conv2d_default, bn_weight, bn_bias, bn_running_mean, bn_running_var, True, 0.1, 1e-05, False);  conv2d_default = bn_weight = bn_bias = bn_running_mean = bn_running_var = None
+    return pytree.tree_unflatten((batch_norm_default,), self._out_spec)""",
         )
 
     def test_constrain_size_in_eager(self):
@@ -9343,6 +10652,44 @@ def forward(self, x):
                 "_dynamo_unbacked_indices",
             ]:
                 self.assertFalse(hasattr(tensor, attr))
+
+    def test_maybe_mark_dynamic_ranges(self) -> None:
+        class Foo(torch.nn.Module):
+            def forward(self, x):
+                return x.cos() * x.shape[0]
+
+        class Narrowing(torch.nn.Module):
+            def forward(self, x):
+                if x.shape[0] < 5:
+                    return x.sin()
+                return x.cos() * x.shape[0]
+
+        def exported_dim_range(mod, size, strict):
+            x = torch.randn(size)
+            torch._dynamo.maybe_mark_dynamic(x, 0, min=2, max=5)
+            ep = torch.export.export(mod, (x,), strict=strict)
+            placeholder = next(n for n in ep.graph.nodes if n.op == "placeholder")
+            sym_size = placeholder.meta["val"].shape[0]
+            vr = sym_size.node.shape_env.var_to_range[sym_size.node.expr]
+            return (vr.lower, vr.upper)
+
+        # Strict and non strict export raise different exception types.
+        range_errors = (
+            torch._dynamo.exc.UserError,
+            torch.fx.experimental.symbolic_shapes.ConstraintViolationError,
+        )
+
+        for strict in (True, False):
+            with self.subTest(strict=strict):
+                # The declared range is honored.
+                self.assertEqual(exported_dim_range(Foo(), 4, strict), (2, 5))
+
+                # A guard may narrow the declared range.
+                self.assertEqual(exported_dim_range(Narrowing(), 4, strict), (2, 4))
+
+                # The range is never extended to fit the input.
+                with self.assertRaisesRegex(range_errors, r"6 not in range \[2, 5\]"):
+                    exported_dim_range(Foo(), 6, strict)
 
     @testing.expectedFailureCppRuntime
     def test_while_loop_index_assertions(self):
@@ -9904,8 +11251,8 @@ def forward(self, x):
                 ep.graph_module.code.strip(),
                 """\
 def forward(self, b_a_buffer, x):
-    sym_size_int_1 = torch.ops.aten.sym_size.int(x, 0)
-    gt = sym_size_int_1 > 4;  sym_size_int_1 = None
+    sym_size_int = torch.ops.aten.sym_size.int(x, 0)
+    gt = sym_size_int > 4;  sym_size_int = None
     true_graph_0 = self.true_graph_0
     false_graph_0 = self.false_graph_0
     cond = torch.ops.higher_order.cond(gt, true_graph_0, false_graph_0, [x, b_a_buffer]);  gt = true_graph_0 = false_graph_0 = x = b_a_buffer = None
@@ -9918,10 +11265,10 @@ def forward(self, b_a_buffer, x):
                 ep.graph_module.code.strip(),
                 """\
 def forward(self, b_a_buffer, x):
-    sym_size_int_1 = torch.ops.aten.sym_size.int(x, 0)
-    gt = sym_size_int_1 > 4;  sym_size_int_1 = None
-    true_graph_0 = self.true_graph_0
+    sym_size_int = torch.ops.aten.sym_size.int(x, 0)
+    gt = sym_size_int > 4;  sym_size_int = None
     false_graph_0 = self.false_graph_0
+    true_graph_0 = self.true_graph_0
     cond = torch.ops.higher_order.cond(gt, true_graph_0, false_graph_0, (x, b_a_buffer));  gt = true_graph_0 = false_graph_0 = x = b_a_buffer = None
     getitem = cond[0];  cond = None
     return (getitem,)""",
@@ -9994,10 +11341,10 @@ def forward(self, b_a_buffer, x):
                 len([node for node in gm.graph.nodes if node.op == "placeholder"]), 1
             )
 
-    @requires_cuda_and_triton
+    @requires_gpu_and_triton
     @testing.expectedFailureCppRuntime
     def test_export_associative_scan_symbol_dim(self):
-        device = torch.device("cuda")
+        device = torch.device(GPU_TYPE)
         combine_mode = "pointwise"
 
         dim1 = torch.export.Dim("dim0", min=5, max=15)
@@ -10019,10 +11366,10 @@ def forward(self, b_a_buffer, x):
         module_out = Foo()(xs)
         self.assertTrue(torch.allclose(ep.module()(xs), module_out))
 
-    @requires_cuda_and_triton
+    @requires_gpu_and_triton
     @testing.expectedFailureCppRuntime
     def test_export_associative_scan_symbol_scandim(self):
-        device = torch.device("cuda")
+        device = torch.device(GPU_TYPE)
         combine_mode = "pointwise"
 
         dim1 = torch.export.Dim("dim0", min=5, max=15)
@@ -10044,12 +11391,12 @@ def forward(self, b_a_buffer, x):
         module_out = Foo()(xs)
         self.assertTrue(torch.allclose(ep.module()(xs), module_out))
 
-    @requires_cuda_and_triton
+    @requires_gpu_and_triton
     def test_export_associative_scan_lifted_buffers(self):
         if "cpp_runtime_nonstrict" in self.id():
             self.skipTest("TODO Unexpected success in OSS but not in fbcode.")
 
-        device = torch.device("cuda")
+        device = torch.device(GPU_TYPE)
         combine_mode = "pointwise"
 
         class A(torch.nn.Module):
@@ -10086,6 +11433,40 @@ def forward(self, b_a_buffer, x):
                 len([node for node in gm.graph.nodes if node.op == "placeholder"]),
                 1,
             )
+
+    # associative_scan is not supported by the cpp (NativeRT) runtime yet
+    @testing.expectedFailureCppRuntime
+    def test_export_associative_scan_pointwise_cpu(self):
+        # combine_mode="pointwise" only has Inductor codegen on backends with
+        # scan support (CUDA/XPU), but the device constraint is enforced in the
+        # lowering rather than the eager wrapper, so the HOP can be captured on
+        # other devices. See https://github.com/pytorch/pytorch/issues/186594.
+        def combine_fn(x, y):
+            return x + y
+
+        class M(torch.nn.Module):
+            def forward(self, xs):
+                return associative_scan(combine_fn, xs, dim=0, combine_mode="pointwise")
+
+        xs = torch.randn(8, 4)
+
+        # A pure-eager (non-exported) CPU call runs via the generic fallback.
+        self.assertEqual(M()(xs), torch.cumsum(xs, dim=0))
+
+        # Export succeeds and retains the associative_scan HOP.
+        ep = export(M(), (xs,))
+        self.assertTrue(
+            any(
+                node.op == "call_function"
+                and node.target is torch.ops.higher_order.associative_scan
+                for node in ep.graph_module.graph.nodes
+            ),
+            "exported graph should retain the associative_scan HOP",
+        )
+
+        # The exported program runs on CPU via the HOP's eager fallback and
+        # matches the reference scan.
+        self.assertEqual(ep.module()(xs), torch.cumsum(xs, dim=0))
 
     # scan is not supported in sigmoid yet
     @testing.expectedFailureCppRuntime
@@ -10443,6 +11824,33 @@ def forward(self, b_a_buffer, x):
         self.assertTrue(torch.allclose(core_aten_ep.module()(*inp), m(*inp)))
         self.assertEqual(id(state_dict), id(ep.state_dict))
 
+    def test_export_decomps_linalg_vector_norm(self):
+        class M(torch.nn.Module):
+            def forward(self, x):
+                return torch.linalg.vector_norm(x, ord=2, dim=1, keepdim=True)
+
+        inp = (torch.randn(2, 3),)
+        m = M()
+        ep = export(m, inp)
+        self.assertTrue(
+            any(
+                node.target == torch.ops.aten.linalg_vector_norm.default
+                for node in ep.graph.nodes
+            )
+        )
+
+        core_aten_ep = ep.run_decompositions()
+        self.assertFalse(
+            any(
+                node.target == torch.ops.aten.linalg_vector_norm.default
+                for node in core_aten_ep.graph.nodes
+            )
+        )
+        FileCheck().check("torch.ops.aten.pow.Tensor_Scalar").check(
+            "torch.ops.aten.sum.dim_IntList"
+        ).run(core_aten_ep.graph_module.code)
+        self.assertEqual(core_aten_ep.module()(*inp), m(*inp))
+
     @unittest.skipIf(IS_FBCODE, "We can't customize decomp in fbcode")
     def test_export_decomp_torture_case_1(self):
         class M(torch.nn.Module):
@@ -10467,12 +11875,11 @@ def forward(self, b_a_buffer, x):
             str(core_aten_ep.graph_module.code).strip(),
             """\
 def forward(self, p_lin_weight, p_lin_bias, x):
-    add = torch.ops.aten.add.Tensor(x, p_lin_bias);  x = p_lin_bias = None
-    return (add,)""",
+    add_tensor = torch.ops.aten.add.Tensor(x, p_lin_bias);  x = p_lin_bias = None
+    return (add_tensor,)""",
         )
 
     @unittest.skipIf(IS_FBCODE, "We can't customize decomp in fbcode")
-    @testing.expectedFailureStrictV2
     def test_export_decomp_torture_case_2(self):
         class MyLinear(torch.nn.Module):
             def __init__(self) -> None:
@@ -10510,16 +11917,16 @@ def forward(self, p_lin_weight, p_lin_bias, x):
             str(ep_decompose_linear.graph_module.code).strip(),
             """\
 def forward(self, p_conv_weight, p_conv_bias, p_conv1d_weight, p_conv1d_bias, c_linear_weight, c_linear_bias, x, y):
-    conv2d = torch.ops.aten.conv2d.default(x, p_conv_weight, p_conv_bias);  x = p_conv_weight = p_conv_bias = None
-    conv1d = torch.ops.aten.conv1d.default(y, p_conv1d_weight, p_conv1d_bias);  y = p_conv1d_weight = p_conv1d_bias = None
-    permute = torch.ops.aten.permute.default(c_linear_weight, [1, 0]);  c_linear_weight = None
-    matmul = torch.ops.aten.matmul.default(conv2d, permute);  conv2d = permute = None
-    mul = torch.ops.aten.mul.Tensor(c_linear_bias, 2);  c_linear_bias = None
-    add = torch.ops.aten.add.Tensor(matmul, mul);  matmul = mul = None
-    cos = torch.ops.aten.cos.default(add);  add = None
-    sum_1 = torch.ops.aten.sum.default(conv1d);  conv1d = None
-    add_1 = torch.ops.aten.add.Tensor(cos, sum_1);  cos = sum_1 = None
-    return (add_1,)""",
+    conv2d_default = torch.ops.aten.conv2d.default(x, p_conv_weight, p_conv_bias);  x = p_conv_weight = p_conv_bias = None
+    conv1d_default = torch.ops.aten.conv1d.default(y, p_conv1d_weight, p_conv1d_bias);  y = p_conv1d_weight = p_conv1d_bias = None
+    permute_default = torch.ops.aten.permute.default(c_linear_weight, [1, 0]);  c_linear_weight = None
+    matmul_default = torch.ops.aten.matmul.default(conv2d_default, permute_default);  conv2d_default = permute_default = None
+    mul_tensor = torch.ops.aten.mul.Tensor(c_linear_bias, 2);  c_linear_bias = None
+    add_tensor = torch.ops.aten.add.Tensor(matmul_default, mul_tensor);  matmul_default = mul_tensor = None
+    cos_default = torch.ops.aten.cos.default(add_tensor);  add_tensor = None
+    sum_default = torch.ops.aten.sum.default(conv1d_default);  conv1d_default = None
+    add_tensor_1 = torch.ops.aten.add.Tensor(cos_default, sum_default);  cos_default = sum_default = None
+    return (add_tensor_1,)""",
         )
 
     def test_export_decomps_dynamic(self):
@@ -10549,6 +11956,59 @@ def forward(self, p_conv_weight, p_conv_bias, p_conv1d_weight, p_conv1d_bias, c_
             core_aten_ep.graph_module.code
         )
         self.assertTrue(torch.allclose(core_aten_ep.module()(*inp), m(*inp)))
+
+    def test_export_decomps_isin_dynamic(self):
+        class M(torch.nn.Module):
+            def forward(self, elements, test_elements):
+                return torch.isin(elements, test_elements)
+
+        m = M()
+        elements = torch.tensor([1, 2, 3, 4, 5])
+        test_elements = torch.tensor([2, 4])
+        inp = (elements, test_elements)
+
+        ep = export(
+            m,
+            inp,
+            dynamic_shapes={
+                "elements": {0: Dim("n_elements")},
+                "test_elements": {0: Dim("n_test")},
+            },
+        )
+        decomposed = ep.run_decompositions()
+
+        self.assertEqual(decomposed.module()(*inp), m(*inp))
+
+    def test_where_broadcast_preserves_symint(self):
+        import torch.fx.experimental._config as config
+        from torch._dynamo.source import ConstantSource
+        from torch._subclasses.fake_tensor import FakeTensorMode
+        from torch.fx.experimental.symbolic_shapes import DimDynamic, ShapeEnv
+
+        with config.patch(backed_size_oblivious=True):
+            shape_env = ShapeEnv(specialize_zero_one=False)
+            mode = FakeTensorMode(shape_env=shape_env)
+            with mode:
+                s0 = shape_env.create_symintnode(
+                    shape_env.create_symbol(
+                        val=1,
+                        source=ConstantSource("s0"),
+                        dynamic_dim=DimDynamic.DYNAMIC,
+                        do_not_specialize_zero_one=True,
+                    ),
+                    hint=1,
+                )
+                t = torch.empty((s0, 8), device="meta")
+                cond = torch.empty((s0, 8), device="meta", dtype=torch.bool)
+                fill = torch.empty((1,), device="meta")
+
+                result = torch.ops.aten.where.self(cond, fill, t)
+
+            self.assertIsInstance(
+                result.shape[0],
+                torch.SymInt,
+                lambda msg: f"{msg}\nwhere output dim 0 should be symbolic but got {result.shape[0]}",
+            )
 
     def test_nonzero_2(self):
         class Module(torch.nn.Module):
@@ -10646,8 +12106,7 @@ def forward(self, p_conv_weight, p_conv_bias, p_conv1d_weight, p_conv1d_bias, c_
             foo,
             (torch.randn(4, 4), torch.randn(4, 4)),
             {"kw2": torch.ones(4, 4), "kw1": torch.zeros(4, 4)},
-            # We are specifying dynamism on the first kwarg even though user passed in
-            # different order
+            # Tuple dynamic_shapes follows the original function signature order.
             dynamic_shapes=(None, {0: dim}, {0: dim_for_kw1}, None),
         )
 
@@ -10722,9 +12181,9 @@ def forward(self, p_conv_weight, p_conv_bias, p_conv1d_weight, p_conv1d_bias, c_
             """\
 graph():
     %x : [num_users=2] = placeholder[target=x]
-    %add : [num_users=1] = call_function[target=torch.ops.aten.add.Tensor](args = (%x, %x), kwargs = {})
-    %mul : [num_users=1] = call_function[target=torch.ops.aten.mul.Tensor](args = (%add, %x), kwargs = {})
-    return (mul,)""",
+    %add_tensor : [num_users=1] = call_function[target=torch.ops.aten.add.Tensor](args = (%x, %x), kwargs = {})
+    %mul_tensor : [num_users=1] = call_function[target=torch.ops.aten.mul.Tensor](args = (%add_tensor, %x), kwargs = {})
+    return (mul_tensor,)""",
         )
 
         unflattened = unflatten(ep)
@@ -10757,10 +12216,10 @@ graph():
             """\
 graph():
     %x : [num_users=2] = placeholder[target=x]
-    %ones : [num_users=1] = call_function[target=torch.ops.aten.ones.default](args = ([3, 3],), kwargs = {device: cpu, pin_memory: False})
-    %add : [num_users=1] = call_function[target=torch.ops.aten.add.Tensor](args = (%x, %ones), kwargs = {})
-    %mul : [num_users=1] = call_function[target=torch.ops.aten.mul.Tensor](args = (%add, %x), kwargs = {})
-    return (mul,)""",
+    %ones_default : [num_users=1] = call_function[target=torch.ops.aten.ones.default](args = ([3, 3],), kwargs = {device: cpu, pin_memory: False})
+    %add_tensor : [num_users=1] = call_function[target=torch.ops.aten.add.Tensor](args = (%x, %ones_default), kwargs = {})
+    %mul_tensor : [num_users=1] = call_function[target=torch.ops.aten.mul.Tensor](args = (%add_tensor, %x), kwargs = {})
+    return (mul_tensor,)""",
         )
 
         unflattened = unflatten(ep)
@@ -10792,10 +12251,10 @@ graph():
 graph():
     %c_lifted_tensor_0 : [num_users=1] = placeholder[target=c_lifted_tensor_0]
     %x : [num_users=2] = placeholder[target=x]
-    %clone : [num_users=1] = call_function[target=torch.ops.aten.clone.default](args = (%c_lifted_tensor_0,), kwargs = {})
-    %add : [num_users=1] = call_function[target=torch.ops.aten.add.Tensor](args = (%x, %clone), kwargs = {})
-    %mul : [num_users=1] = call_function[target=torch.ops.aten.mul.Tensor](args = (%add, %x), kwargs = {})
-    return (mul,)""",
+    %clone_default : [num_users=1] = call_function[target=torch.ops.aten.clone.default](args = (%c_lifted_tensor_0,), kwargs = {})
+    %add_tensor : [num_users=1] = call_function[target=torch.ops.aten.add.Tensor](args = (%x, %clone_default), kwargs = {})
+    %mul_tensor : [num_users=1] = call_function[target=torch.ops.aten.mul.Tensor](args = (%add_tensor, %x), kwargs = {})
+    return (mul_tensor,)""",
         )
 
         unflattened = unflatten(ep)
@@ -10830,14 +12289,14 @@ graph():
 graph():
     %c_lifted_tensor_0 : [num_users=1] = placeholder[target=c_lifted_tensor_0]
     %x : [num_users=2] = placeholder[target=x]
-    %ones : [num_users=1] = call_function[target=torch.ops.aten.ones.default](args = ([3, 3],), kwargs = {device: cpu, pin_memory: False})
-    %detach : [num_users=1] = call_function[target=torch.ops.aten.detach.default](args = (%ones,), kwargs = {})
-    %clone : [num_users=1] = call_function[target=torch.ops.aten.clone.default](args = (%c_lifted_tensor_0,), kwargs = {})
-    %detach_1 : [num_users=1] = call_function[target=torch.ops.aten.detach.default](args = (%clone,), kwargs = {})
-    %mul : [num_users=1] = call_function[target=torch.ops.aten.mul.Tensor](args = (%detach, %detach_1), kwargs = {})
-    %add : [num_users=1] = call_function[target=torch.ops.aten.add.Tensor](args = (%x, %mul), kwargs = {})
-    %mul_1 : [num_users=1] = call_function[target=torch.ops.aten.mul.Tensor](args = (%add, %x), kwargs = {})
-    return (mul_1,)""",
+    %ones_default : [num_users=1] = call_function[target=torch.ops.aten.ones.default](args = ([3, 3],), kwargs = {device: cpu, pin_memory: False})
+    %clone_default : [num_users=1] = call_function[target=torch.ops.aten.clone.default](args = (%c_lifted_tensor_0,), kwargs = {})
+    %detach_default : [num_users=1] = call_function[target=torch.ops.aten.detach.default](args = (%ones_default,), kwargs = {})
+    %detach_default_1 : [num_users=1] = call_function[target=torch.ops.aten.detach.default](args = (%clone_default,), kwargs = {})
+    %mul_tensor : [num_users=1] = call_function[target=torch.ops.aten.mul.Tensor](args = (%detach_default, %detach_default_1), kwargs = {})
+    %add_tensor : [num_users=1] = call_function[target=torch.ops.aten.add.Tensor](args = (%x, %mul_tensor), kwargs = {})
+    %mul_tensor_1 : [num_users=1] = call_function[target=torch.ops.aten.mul.Tensor](args = (%add_tensor, %x), kwargs = {})
+    return (mul_tensor_1,)""",
         )
 
         unflattened = unflatten(ep)
@@ -10982,13 +12441,15 @@ graph():
             self.assertTrue(export_res.size() == exp_res.size())
             self.assertTrue(all(val.device == x.device for val in all_meta_val))
             self.assertTrue(
-                all(val.fake_mode is all_meta_val[0].fake_mode for val in all_meta_val)
+                all(
+                    maybe_get_fake_mode(val) is maybe_get_fake_mode(all_meta_val[0])
+                    for val in all_meta_val
+                )
             )
             decomposed_ep = exported_program.run_decompositions()
             export_res = decomposed_ep.module()(x)
             self.assertTrue(export_res.size() == exp_res.size())
 
-    @skipIfXpu
     def test_export_with_fake_tensor_inputs_on_cuda_devices(self):
         fake_mode = torch._subclasses.fake_tensor.FakeTensorMode()
 
@@ -11007,9 +12468,9 @@ graph():
             model = Model()
 
         # Manually set the fake_device of fake tensors.
-        x.fake_device = torch.device("cuda:0")
+        x.fake_device = torch.device(f"{device_type}:0")
         for n, p in model.named_parameters():
-            p.fake_device = torch.device("cuda:0")
+            p.fake_device = torch.device(f"{device_type}:0")
 
         # Need to set all the requires_grad of tensors to False, because fake_tensor with CUDA device
         # doesn't quite work well with aot_autograd right now due to some logic fails
@@ -11030,7 +12491,10 @@ graph():
             self.assertTrue(export_res.size() == exp_res.size())
             self.assertTrue(all(val.device == x.device for val in all_meta_val))
             self.assertTrue(
-                all(val.fake_mode is all_meta_val[0].fake_mode for val in all_meta_val)
+                all(
+                    maybe_get_fake_mode(val) is maybe_get_fake_mode(all_meta_val[0])
+                    for val in all_meta_val
+                )
             )
 
         check_device_and_fake_mode()
@@ -11470,9 +12934,9 @@ graph():
     %x : [num_users=1] = placeholder[target=x]
     %weight : [num_users=1] = get_attr[target=weight]
     %bias : [num_users=1] = get_attr[target=bias]
-    %permute : [num_users=1] = call_function[target=torch.ops.aten.permute.default](args = (%weight, [1, 0]), kwargs = {})
-    %addmm : [num_users=1] = call_function[target=torch.ops.aten.addmm.default](args = (%bias, %x, %permute), kwargs = {})
-    return addmm""",
+    %permute_default : [num_users=1] = call_function[target=torch.ops.aten.permute.default](args = (%weight, [1, 0]), kwargs = {})
+    %addmm_default : [num_users=1] = call_function[target=torch.ops.aten.addmm.default](args = (%bias, %x, %permute_default), kwargs = {})
+    return addmm_default""",
         )
 
         gm_flat_non_strict = ep_non_strict.module()
@@ -11542,18 +13006,18 @@ graph():
     %x : [num_users=1] = placeholder[target=x]
     %weight : [num_users=1] = get_attr[target=weight]
     %bias : [num_users=1] = get_attr[target=bias]
-    %linear : [num_users=1] = call_function[target=torch.ops.aten.linear.default](args = (%x, %weight, %bias), kwargs = {})
-    return linear""",
+    %linear_default : [num_users=1] = call_function[target=torch.ops.aten.linear.default](args = (%x, %weight, %bias), kwargs = {})
+    return linear_default""",
         )
         self.assertExpectedInline(
             str(gm_unflat_non_strict.bar_different.leaf.linear.graph).strip(),
             """\
 graph():
-    %add_2 : [num_users=1] = placeholder[target=add_2]
+    %add_tensor_2 : [num_users=1] = placeholder[target=add_tensor_2]
     %weight : [num_users=1] = get_attr[target=weight]
     %bias : [num_users=1] = get_attr[target=bias]
-    %linear_1 : [num_users=1] = call_function[target=torch.ops.aten.linear.default](args = (%add_2, %weight, %bias), kwargs = {})
-    return linear_1""",
+    %linear_default_1 : [num_users=1] = call_function[target=torch.ops.aten.linear.default](args = (%add_tensor_2, %weight, %bias), kwargs = {})
+    return linear_default_1""",
         )
 
         gm_flat_non_strict = ep_non_strict.module()
@@ -11789,8 +13253,10 @@ graph():
         ep = export(n0, inp)
         epm = ep.module()
         ufm = torch.export.unflatten(ep)
-        assert torch.allclose(epm(*inp), eager)
-        assert torch.allclose(ufm(*inp), eager)
+        if not torch.allclose(epm(*inp), eager):
+            raise AssertionError("epm output does not match eager output")
+        if not torch.allclose(ufm(*inp), eager):
+            raise AssertionError("ufm output does not match eager output")
 
     def test_unflatten_random_dag_mutating_buf_4(self):
         class N3(torch.nn.Module):
@@ -11847,8 +13313,10 @@ graph():
         ep = export(N0(), inp)
         epm = ep.module()
         ufm = torch.export.unflatten(ep)
-        assert torch.allclose(epm(*inp), eager)
-        assert torch.allclose(ufm(*inp), eager)
+        if not torch.allclose(epm(*inp), eager):
+            raise AssertionError("epm output does not match eager output")
+        if not torch.allclose(ufm(*inp), eager):
+            raise AssertionError("ufm output does not match eager output")
 
     def test_unflatten_random_dag_mutating_buf_6(self):
         class N5(torch.nn.Module):
@@ -11937,8 +13405,10 @@ graph():
         ep = export(N0(), inp)
         epm = ep.module()
         ufm = torch.export.unflatten(ep)
-        assert torch.allclose(epm(*inp), eager)
-        assert torch.allclose(ufm(*inp), eager)
+        if not torch.allclose(epm(*inp), eager):
+            raise AssertionError("epm output does not match eager output")
+        if not torch.allclose(ufm(*inp), eager):
+            raise AssertionError("ufm output does not match eager output")
 
     def test_unflatten_random_dag_mutating_buf_9(self):
         class N8(torch.nn.Module):
@@ -12082,8 +13552,10 @@ graph():
         ep = export(N0(), inp)
         epm = ep.module()
         ufm = torch.export.unflatten(ep)
-        assert torch.allclose(epm(*inp), eager)
-        assert torch.allclose(ufm(*inp), eager)
+        if not torch.allclose(epm(*inp), eager):
+            raise AssertionError("epm output does not match eager output")
+        if not torch.allclose(ufm(*inp), eager):
+            raise AssertionError("ufm output does not match eager output")
 
     def test_unflatten_random_dag_preserving_4(self):
         # {0: [1, 2, 3], 1: [2], 2: [], 3: []}
@@ -12132,8 +13604,10 @@ graph():
         ep = export(N0(), inp, preserve_module_call_signature=fqns)
         epm = ep.module()
         ufm = torch.export.unflatten(ep)
-        assert torch.allclose(epm(*inp), eager)
-        assert torch.allclose(ufm(*inp), eager)
+        if not torch.allclose(epm(*inp), eager):
+            raise AssertionError("epm output does not match eager output")
+        if not torch.allclose(ufm(*inp), eager):
+            raise AssertionError("ufm output does not match eager output")
 
     def test_unflatten_random_dag_mutating_buf_preserving_4(self):
         # {0: [2, 3], 1: [2], 2: [3], 3: []}
@@ -12194,8 +13668,10 @@ graph():
         ep = export(N0(), inp, preserve_module_call_signature=fqns)
         epm = ep.module()
         ufm = torch.export.unflatten(ep)
-        assert torch.allclose(epm(*inp), eager)
-        assert torch.allclose(ufm(*inp), eager)
+        if not torch.allclose(epm(*inp), eager):
+            raise AssertionError("epm output does not match eager output")
+        if not torch.allclose(ufm(*inp), eager):
+            raise AssertionError("ufm output does not match eager output")
 
     def test_unflatten_random_dag_mutating_buf_preserving_4_1(self):
         # {0: [2], 1: [3], 2: [3], 3: []}
@@ -12255,8 +13731,10 @@ graph():
         ep = export(N0(), inp, preserve_module_call_signature=fqns)
         epm = ep.module()
         ufm = torch.export.unflatten(ep)
-        assert torch.allclose(epm(*inp), eager)
-        assert torch.allclose(ufm(*inp), eager)
+        if not torch.allclose(epm(*inp), eager):
+            raise AssertionError("epm output does not match eager output")
+        if not torch.allclose(ufm(*inp), eager):
+            raise AssertionError("ufm output does not match eager output")
 
     def test_unflatten_random_dag_mutating_buf_preserving_5(self):
         # {0: [1, 2, 3], 1: [3, 4], 2: [3, 4], 3: [4], 4: []}
@@ -12336,8 +13814,10 @@ graph():
         ep = export(N0(), inp, preserve_module_call_signature=fqns)
         epm = ep.module()
         ufm = torch.export.unflatten(ep)
-        assert torch.allclose(epm(*inp), eager)
-        assert torch.allclose(ufm(*inp), eager)
+        if not torch.allclose(epm(*inp), eager):
+            raise AssertionError("epm output does not match eager output")
+        if not torch.allclose(ufm(*inp), eager):
+            raise AssertionError("ufm output does not match eager output")
 
     def test_unflatten_random_dag_mutating_buf_preserving_7(self):
         # {0: [3, 4, 5, 6], 1: [2, 3, 4, 5, 6], 2: [3, 4, 5], 3: [5, 6], 4: [6], 5: [6], 6: []}
@@ -12461,8 +13941,10 @@ graph():
         ep = export(N0(), inp, preserve_module_call_signature=fqns)
         epm = ep.module()
         ufm = torch.export.unflatten(ep)
-        assert torch.allclose(epm(*inp), eager)
-        assert torch.allclose(ufm(*inp), eager)
+        if not torch.allclose(epm(*inp), eager):
+            raise AssertionError("epm output does not match eager output")
+        if not torch.allclose(ufm(*inp), eager):
+            raise AssertionError("ufm output does not match eager output")
 
     def test_unflatten_random_dag_mutating_buf_preserving_10(self):
         class N9(torch.nn.Module):
@@ -12654,8 +14136,10 @@ graph():
         )
         epm = ep.module()
         ufm = torch.export.unflatten(ep)
-        assert torch.allclose(epm(*inp), eager)
-        assert torch.allclose(ufm(*inp), eager)
+        if not torch.allclose(epm(*inp), eager):
+            raise AssertionError("epm output does not match eager output")
+        if not torch.allclose(ufm(*inp), eager):
+            raise AssertionError("ufm output does not match eager output")
 
     def test_unflatten_random_dag_const_preserving_3(self):
         class N2(torch.nn.Module):
@@ -12698,8 +14182,10 @@ graph():
         ep = export(N0(), inp, preserve_module_call_signature=fqns)
         epm = ep.module()
         ufm = torch.export.unflatten(ep)
-        assert torch.allclose(epm(*inp), eager)
-        assert torch.allclose(ufm(*inp), eager)
+        if not torch.allclose(epm(*inp), eager):
+            raise AssertionError("epm output does not match eager output")
+        if not torch.allclose(ufm(*inp), eager):
+            raise AssertionError("ufm output does not match eager output")
 
     def test_none_buffers(self):
         mod = torch.nn.InstanceNorm1d(1)
@@ -12787,8 +14273,8 @@ graph():
     def test_symint_input_specialization(self):
         class M(torch.nn.Module):
             def forward(self, x, y):
-                assert x == 3
-                assert y.shape[0] == 4
+                assert x == 3  # noqa: S101
+                assert y.shape[0] == 4  # noqa: S101
                 return x * y
 
         inp = (3, torch.randn(4, 4))
@@ -12845,8 +14331,8 @@ graph():
         # While tracing the range was found to be a subset of the original range
         class M(torch.nn.Module):
             def forward(self, x, y):
-                assert x > 3
-                assert x <= 5
+                assert x > 3  # noqa: S101
+                assert x <= 5  # noqa: S101
                 return x * y
 
         inp = (4, torch.randn(4, 4))
@@ -12863,8 +14349,8 @@ graph():
         # While tracing the range was found to be bigger than the original range
         class M(torch.nn.Module):
             def forward(self, x, y):
-                assert x > 1
-                assert x < 20
+                assert x > 1  # noqa: S101
+                assert x < 20  # noqa: S101
                 return x * y
 
         inp = (4, torch.randn(4, 4))
@@ -12881,8 +14367,8 @@ graph():
         # While tracing the range was found to be outside of the original range
         class M(torch.nn.Module):
             def forward(self, x, y):
-                assert x > 10
-                assert x < 20
+                assert x > 10  # noqa: S101
+                assert x < 20  # noqa: S101
                 return x * y
 
         inp = (14, torch.randn(4, 4))
@@ -12999,8 +14485,10 @@ graph():
         ep = export(N0(), inp, preserve_module_call_signature=fqns)
         epm = ep.module()
         ufm = torch.export.unflatten(ep)
-        assert torch.allclose(epm(*inp), eager)
-        assert torch.allclose(ufm(*inp), eager)
+        if not torch.allclose(epm(*inp), eager):
+            raise AssertionError("epm output does not match eager output")
+        if not torch.allclose(ufm(*inp), eager):
+            raise AssertionError("ufm output does not match eager output")
 
     def test_unflatten_no_unroll(self):
         inp = (torch.ones(1),)
@@ -13381,13 +14869,13 @@ graph():
             str(ep.graph_module.code).strip(),
             """\
 def forward(self, c_params, x):
-    add = torch.ops.aten.add.Tensor(c_params, 2)
-    add_1 = torch.ops.aten.add.Tensor(c_params, 1);  c_params = None
-    sub = torch.ops.aten.sub.Tensor(add, add_1);  add = add_1 = None
-    sum_1 = torch.ops.aten.sum.dim_IntList(sub, []);  sub = None
-    sum_2 = torch.ops.aten.sum.dim_IntList(x, []);  x = None
-    add_2 = torch.ops.aten.add.Tensor(sum_1, sum_2);  sum_1 = sum_2 = None
-    return (add_2,)""",
+    add_tensor = torch.ops.aten.add.Tensor(c_params, 2)
+    add_tensor_1 = torch.ops.aten.add.Tensor(c_params, 1);  c_params = None
+    sub_tensor = torch.ops.aten.sub.Tensor(add_tensor, add_tensor_1);  add_tensor = add_tensor_1 = None
+    sum_dim_int_list = torch.ops.aten.sum.dim_IntList(x, []);  x = None
+    sum_dim_int_list_1 = torch.ops.aten.sum.dim_IntList(sub_tensor, []);  sub_tensor = None
+    add_tensor_2 = torch.ops.aten.add.Tensor(sum_dim_int_list_1, sum_dim_int_list);  sum_dim_int_list_1 = sum_dim_int_list = None
+    return (add_tensor_2,)""",
         )
 
     def test_constant_tensor_with_non_functional_nested(self):
@@ -13425,13 +14913,13 @@ def forward(self, c_params, x):
             str(ep.graph_module.code).strip(),
             """\
 def forward(self, c_submod_params, x):
-    add = torch.ops.aten.add.Tensor(c_submod_params, 2)
-    add_1 = torch.ops.aten.add.Tensor(c_submod_params, 1);  c_submod_params = None
-    sub = torch.ops.aten.sub.Tensor(add, add_1);  add = add_1 = None
-    sum_1 = torch.ops.aten.sum.dim_IntList(sub, []);  sub = None
-    sum_2 = torch.ops.aten.sum.dim_IntList(x, []);  x = None
-    add_2 = torch.ops.aten.add.Tensor(sum_1, sum_2);  sum_1 = sum_2 = None
-    return (add_2,)""",
+    add_tensor = torch.ops.aten.add.Tensor(c_submod_params, 2)
+    add_tensor_1 = torch.ops.aten.add.Tensor(c_submod_params, 1);  c_submod_params = None
+    sub_tensor = torch.ops.aten.sub.Tensor(add_tensor, add_tensor_1);  add_tensor = add_tensor_1 = None
+    sum_dim_int_list = torch.ops.aten.sum.dim_IntList(x, []);  x = None
+    sum_dim_int_list_1 = torch.ops.aten.sum.dim_IntList(sub_tensor, []);  sub_tensor = None
+    add_tensor_2 = torch.ops.aten.add.Tensor(sum_dim_int_list_1, sum_dim_int_list);  sum_dim_int_list_1 = sum_dim_int_list = None
+    return (add_tensor_2,)""",
         )
 
     def test_cond_unflatten(self):
@@ -13458,6 +14946,34 @@ def forward(self, c_submod_params, x):
         epm = ep.module()
         ufm = torch.export.unflatten(ep)
         self.assertTrue(torch.allclose(ufm(*inp), epm(*inp)))
+
+    def test_cond_dynamic_shape_trunc_div_one_output_metadata(self):
+        class M(torch.nn.Module):
+            def forward(self, x, flag):
+                def true_fn(x):
+                    ori_size = (
+                        math.trunc(x.shape[-2] / 1),
+                        math.trunc(x.shape[-1] / 1),
+                    )
+                    new_size = (
+                        math.trunc(x.shape[-2] + 0.5),
+                        math.trunc(x.shape[-1] + 0.5),
+                    )
+                    x = F.interpolate(x, size=new_size, mode="bilinear")
+                    return F.interpolate(x, size=ori_size, mode="bilinear")
+
+                def false_fn(x):
+                    return x.clone()
+
+                return torch.cond(flag, true_fn, false_fn, [x])
+
+        inputs = (torch.rand(1, 3, 28, 28), torch.tensor([True]))
+        dynamic_shapes = {
+            "x": {2: Dim.DYNAMIC, 3: Dim.DYNAMIC},
+            "flag": None,
+        }
+        ep = export(M(), inputs, dynamic_shapes=dynamic_shapes, strict=False)
+        self.assertEqual(ep.module()(*inputs).shape, inputs[0].shape)
 
     @testing.expectedFailureStrictV2
     def test_unflatten_multiple_graphs_shared_submodule(self):
@@ -13555,16 +15071,16 @@ def forward(self, c_submod_params, x):
             """\
 graph():
     %x : [num_users=1] = placeholder[target=x]
-    %add : [num_users=1] = call_function[target=torch.ops.aten.add.Tensor](args = (%x, 3), kwargs = {})
-    %n : [num_users=1] = call_module[target=n](args = (%add,), kwargs = {})
-    %add_2 : [num_users=1] = call_function[target=torch.ops.aten.add.Tensor](args = (%n, 4), kwargs = {})
-    %n_1 : [num_users=1] = call_module[target=n@1](args = (%add_2,), kwargs = {})
-    %add_4 : [num_users=1] = call_function[target=torch.ops.aten.add.Tensor](args = (%n_1, 5), kwargs = {})
-    %p : [num_users=1] = call_module[target=p](args = (%add_4,), kwargs = {})
-    %add_6 : [num_users=1] = call_function[target=torch.ops.aten.add.Tensor](args = (%p, 6), kwargs = {})
-    %p_1 : [num_users=1] = call_module[target=p](args = (%add_6,), kwargs = {})
-    %add_8 : [num_users=1] = call_function[target=torch.ops.aten.add.Tensor](args = (%p_1, 7), kwargs = {})
-    return (add_8,)""",
+    %add_tensor : [num_users=1] = call_function[target=torch.ops.aten.add.Tensor](args = (%x, 3), kwargs = {})
+    %n : [num_users=1] = call_module[target=n](args = (%add_tensor,), kwargs = {})
+    %add_tensor_2 : [num_users=1] = call_function[target=torch.ops.aten.add.Tensor](args = (%n, 4), kwargs = {})
+    %n_1 : [num_users=1] = call_module[target=n@1](args = (%add_tensor_2,), kwargs = {})
+    %add_tensor_4 : [num_users=1] = call_function[target=torch.ops.aten.add.Tensor](args = (%n_1, 5), kwargs = {})
+    %p : [num_users=1] = call_module[target=p](args = (%add_tensor_4,), kwargs = {})
+    %add_tensor_6 : [num_users=1] = call_function[target=torch.ops.aten.add.Tensor](args = (%p, 6), kwargs = {})
+    %p_1 : [num_users=1] = call_module[target=p](args = (%add_tensor_6,), kwargs = {})
+    %add_tensor_8 : [num_users=1] = call_function[target=torch.ops.aten.add.Tensor](args = (%p_1, 7), kwargs = {})
+    return (add_tensor_8,)""",
             ["", "n", "n@1", "p"],
             [("n@1", "p")],
         )
@@ -13575,16 +15091,16 @@ graph():
             """\
 graph():
     %x : [num_users=1] = placeholder[target=x]
-    %add : [num_users=1] = call_function[target=torch.ops.aten.add.Tensor](args = (%x, 3), kwargs = {})
-    %n : [num_users=1] = call_module[target=n](args = (%add,), kwargs = {})
-    %add_2 : [num_users=1] = call_function[target=torch.ops.aten.add.Tensor](args = (%n, 4), kwargs = {})
-    %n_1 : [num_users=1] = call_module[target=n@1](args = (%add_2,), kwargs = {})
-    %add_4 : [num_users=1] = call_function[target=torch.ops.aten.add.Tensor](args = (%n_1, 5), kwargs = {})
-    %p : [num_users=1] = call_module[target=p](args = (%add_4,), kwargs = {})
-    %add_6 : [num_users=1] = call_function[target=torch.ops.aten.add.Tensor](args = (%p, 6), kwargs = {})
-    %p_1 : [num_users=1] = call_module[target=p@1](args = (%add_6,), kwargs = {})
-    %add_8 : [num_users=1] = call_function[target=torch.ops.aten.add.Tensor](args = (%p_1, 7), kwargs = {})
-    return (add_8,)""",
+    %add_tensor : [num_users=1] = call_function[target=torch.ops.aten.add.Tensor](args = (%x, 3), kwargs = {})
+    %n : [num_users=1] = call_module[target=n](args = (%add_tensor,), kwargs = {})
+    %add_tensor_2 : [num_users=1] = call_function[target=torch.ops.aten.add.Tensor](args = (%n, 4), kwargs = {})
+    %n_1 : [num_users=1] = call_module[target=n@1](args = (%add_tensor_2,), kwargs = {})
+    %add_tensor_4 : [num_users=1] = call_function[target=torch.ops.aten.add.Tensor](args = (%n_1, 5), kwargs = {})
+    %p : [num_users=1] = call_module[target=p](args = (%add_tensor_4,), kwargs = {})
+    %add_tensor_6 : [num_users=1] = call_function[target=torch.ops.aten.add.Tensor](args = (%p, 6), kwargs = {})
+    %p_1 : [num_users=1] = call_module[target=p@1](args = (%add_tensor_6,), kwargs = {})
+    %add_tensor_8 : [num_users=1] = call_function[target=torch.ops.aten.add.Tensor](args = (%p_1, 7), kwargs = {})
+    return (add_tensor_8,)""",
             ["", "n", "n@1", "p", "p@1"],
             [("n", "p"), ("n@1", "p@1")],
         )
@@ -13595,16 +15111,16 @@ graph():
             """\
 graph():
     %x : [num_users=1] = placeholder[target=x]
-    %add : [num_users=1] = call_function[target=torch.ops.aten.add.Tensor](args = (%x, 3), kwargs = {})
-    %n : [num_users=1] = call_module[target=n](args = (%add,), kwargs = {})
-    %add_2 : [num_users=1] = call_function[target=torch.ops.aten.add.Tensor](args = (%n, 4), kwargs = {})
-    %n_1 : [num_users=1] = call_module[target=n](args = (%add_2,), kwargs = {})
-    %add_4 : [num_users=1] = call_function[target=torch.ops.aten.add.Tensor](args = (%n_1, 5), kwargs = {})
-    %p : [num_users=1] = call_module[target=p](args = (%add_4,), kwargs = {})
-    %add_6 : [num_users=1] = call_function[target=torch.ops.aten.add.Tensor](args = (%p, 6), kwargs = {})
-    %p_1 : [num_users=1] = call_module[target=p@1](args = (%add_6,), kwargs = {})
-    %add_8 : [num_users=1] = call_function[target=torch.ops.aten.add.Tensor](args = (%p_1, 7), kwargs = {})
-    return (add_8,)""",
+    %add_tensor : [num_users=1] = call_function[target=torch.ops.aten.add.Tensor](args = (%x, 3), kwargs = {})
+    %n : [num_users=1] = call_module[target=n](args = (%add_tensor,), kwargs = {})
+    %add_tensor_2 : [num_users=1] = call_function[target=torch.ops.aten.add.Tensor](args = (%n, 4), kwargs = {})
+    %n_1 : [num_users=1] = call_module[target=n](args = (%add_tensor_2,), kwargs = {})
+    %add_tensor_4 : [num_users=1] = call_function[target=torch.ops.aten.add.Tensor](args = (%n_1, 5), kwargs = {})
+    %p : [num_users=1] = call_module[target=p](args = (%add_tensor_4,), kwargs = {})
+    %add_tensor_6 : [num_users=1] = call_function[target=torch.ops.aten.add.Tensor](args = (%p, 6), kwargs = {})
+    %p_1 : [num_users=1] = call_module[target=p@1](args = (%add_tensor_6,), kwargs = {})
+    %add_tensor_8 : [num_users=1] = call_function[target=torch.ops.aten.add.Tensor](args = (%p_1, 7), kwargs = {})
+    return (add_tensor_8,)""",
             ["", "n", "p", "p@1"],
             [("n", "p")],
         )
@@ -13615,16 +15131,16 @@ graph():
             """\
 graph():
     %x : [num_users=1] = placeholder[target=x]
-    %add : [num_users=1] = call_function[target=torch.ops.aten.add.Tensor](args = (%x, 3), kwargs = {})
-    %n : [num_users=1] = call_module[target=n](args = (%add,), kwargs = {})
-    %add_2 : [num_users=1] = call_function[target=torch.ops.aten.add.Tensor](args = (%n, 4), kwargs = {})
-    %n_1 : [num_users=1] = call_module[target=n@1](args = (%add_2,), kwargs = {})
-    %add_4 : [num_users=1] = call_function[target=torch.ops.aten.add.Tensor](args = (%n_1, 5), kwargs = {})
-    %p : [num_users=1] = call_module[target=p](args = (%add_4,), kwargs = {})
-    %add_6 : [num_users=1] = call_function[target=torch.ops.aten.add.Tensor](args = (%p, 6), kwargs = {})
-    %p_1 : [num_users=1] = call_module[target=p@1](args = (%add_6,), kwargs = {})
-    %add_8 : [num_users=1] = call_function[target=torch.ops.aten.add.Tensor](args = (%p_1, 7), kwargs = {})
-    return (add_8,)""",
+    %add_tensor : [num_users=1] = call_function[target=torch.ops.aten.add.Tensor](args = (%x, 3), kwargs = {})
+    %n : [num_users=1] = call_module[target=n](args = (%add_tensor,), kwargs = {})
+    %add_tensor_2 : [num_users=1] = call_function[target=torch.ops.aten.add.Tensor](args = (%n, 4), kwargs = {})
+    %n_1 : [num_users=1] = call_module[target=n@1](args = (%add_tensor_2,), kwargs = {})
+    %add_tensor_4 : [num_users=1] = call_function[target=torch.ops.aten.add.Tensor](args = (%n_1, 5), kwargs = {})
+    %p : [num_users=1] = call_module[target=p](args = (%add_tensor_4,), kwargs = {})
+    %add_tensor_6 : [num_users=1] = call_function[target=torch.ops.aten.add.Tensor](args = (%p, 6), kwargs = {})
+    %p_1 : [num_users=1] = call_module[target=p@1](args = (%add_tensor_6,), kwargs = {})
+    %add_tensor_8 : [num_users=1] = call_function[target=torch.ops.aten.add.Tensor](args = (%p_1, 7), kwargs = {})
+    return (add_tensor_8,)""",
             ["", "n", "n@1", "p", "p@1"],
             [("n", "p@1"), ("p", "n@1")],
         )
@@ -13645,14 +15161,17 @@ graph():
             (torch.randn(4, 4),),
         ).run_decompositions({})
         # check correct lines are in stack trace
-        trace_mul = [node for node in ep.graph.nodes if node.name == "mul"][0].meta.get(
-            "stack_trace", ""
-        )
+        trace_mul = [
+            node for node in ep.graph.nodes if node.target == torch.ops.aten.mul.Tensor
+        ][0].meta.get("stack_trace", "")
         self.assertTrue(
             re.search(r"test_export.py.*in forward\n.*x \*= 2.0", trace_mul)
         )
         trace_addmm = [
-            node for node in ep.graph.nodes if node.name in ["addmm", "linear"]
+            node
+            for node in ep.graph.nodes
+            if node.target
+            in (torch.ops.aten.addmm.default, torch.ops.aten.linear.default)
         ][0].meta.get("stack_trace", "")
         self.assertTrue(
             re.search(
@@ -13700,14 +15219,17 @@ graph():
             (torch.randn(4, 4),),
         ).run_decompositions({})
         # check correct lines are in stack trace
-        trace_mul = [node for node in ep.graph.nodes if node.name == "mul"][0].meta.get(
-            "stack_trace", ""
-        )
+        trace_mul = [
+            node for node in ep.graph.nodes if node.target == torch.ops.aten.mul.Tensor
+        ][0].meta.get("stack_trace", "")
         self.assertTrue(
             re.search(r"test_export.py.*in forward\n.*x \*= 2.0", trace_mul)
         )
         trace_addmm = [
-            node for node in ep.graph.nodes if node.name in ["addmm", "linear"]
+            node
+            for node in ep.graph.nodes
+            if node.target
+            in (torch.ops.aten.addmm.default, torch.ops.aten.linear.default)
         ][0].meta.get("stack_trace", "")
         self.assertTrue(
             re.search(
@@ -13743,7 +15265,7 @@ graph():
     @testing.expectedFailureSerDer  # register_constant needs to handle serialization
     def test_opaque_obj(self):
         @dataclass(frozen=True)
-        class MyInput(torch._opaque_base.OpaqueBase):
+        class MyInput(torch._custom_class_base.CustomClassBase):
             int_1: int
             int_2: int
 
@@ -13760,7 +15282,13 @@ graph():
             def forward(self, x, f):
                 return x + f.int_1 + f.int_2
 
-        torch._library.opaque_object.register_opaque_type(MyInput, typ="value")
+        torch._library.opaque_object.register_custom_class(MyInput, typ="constant")
+        self.addCleanup(
+            lambda name=torch._library.opaque_object.get_opaque_type_name(MyInput): (
+                torch._C._unregister_opaque_type(name),
+                _OPAQUE_TYPES_BY_NAME.pop(name, None),
+            )
+        )
         ep = export(Foo(), (torch.randn(2, 2), MyInput(4, 4)), strict=False)
 
         inp = torch.ones(2, 2)
@@ -13795,15 +15323,15 @@ graph():
             ep.graph_module.code.strip(),
             """\
 def forward(self, p_bar_linear_weight, p_bar_linear_bias, x):
-    cos = torch.ops.aten.cos.default(x)
-    sum_1 = torch.ops.aten.sum.default(x)
-    gt = torch.ops.aten.gt.Scalar(sum_1, 4);  sum_1 = None
-    true_graph_0 = self.true_graph_0
+    cos_default = torch.ops.aten.cos.default(x)
+    sum_default = torch.ops.aten.sum.default(x)
+    gt_scalar = torch.ops.aten.gt.Scalar(sum_default, 4);  sum_default = None
     false_graph_0 = self.false_graph_0
-    cond = torch.ops.higher_order.cond(gt, true_graph_0, false_graph_0, (p_bar_linear_bias, p_bar_linear_weight, x));  gt = true_graph_0 = false_graph_0 = p_bar_linear_bias = p_bar_linear_weight = x = None
+    true_graph_0 = self.true_graph_0
+    cond = torch.ops.higher_order.cond(gt_scalar, true_graph_0, false_graph_0, (p_bar_linear_bias, p_bar_linear_weight, x));  gt_scalar = true_graph_0 = false_graph_0 = p_bar_linear_bias = p_bar_linear_weight = x = None
     getitem = cond[0];  cond = None
-    add = torch.ops.aten.add.Tensor(cos, getitem);  cos = getitem = None
-    return (add,)""",
+    add_tensor = torch.ops.aten.add.Tensor(cos_default, getitem);  cos_default = getitem = None
+    return (add_tensor,)""",
         )
         schema = get_hop_schema(ep)
         self.assertExpectedInline(
@@ -13820,6 +15348,34 @@ def forward(self, p_bar_linear_weight, p_bar_linear_bias, x):
         self.assertTrue(
             "test_cond_with_module_stack_export_with.<locals>.Bar"
             in str(cond_top_level_nn_module_stack)
+        )
+
+    def test_cond_with_shared_module_weak_key_dict(self):
+        # Regression test for https://github.com/pytorch/pytorch/issues/161053
+        class Bar(torch.nn.Module):
+            def forward(self, x):
+                states = weakref.WeakKeyDictionary({self: 1})
+                return torch.cond(
+                    x.sum() > 0,
+                    lambda x: x + states[self],
+                    lambda x: x - 1,
+                    (x,),
+                )
+
+        class M(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.bar = Bar()
+                self.alias = self.bar
+
+            def forward(self, x):
+                return self.bar(x)
+
+        x = torch.ones(2)
+        ep = export(M(), (x,), strict=False)
+        self.assertEqual(ep.module()(x), x + 1)
+        FileCheck().check_count("torch.ops.higher_order.cond", 1, exactly=True).run(
+            ep.graph_module.code
         )
 
     # TODO: See https://github.com/pytorch/pytorch/issues/115790
@@ -13958,8 +15514,8 @@ def forward(self, p_bar_linear_weight, p_bar_linear_bias, x):
             str(exported_program.graph_module.code.strip()),
             """\
 def forward(self, b_pred, b_t, x, y):
-    true_graph_0 = self.true_graph_0
     false_graph_0 = self.false_graph_0
+    true_graph_0 = self.true_graph_0
     cond = torch.ops.higher_order.cond(b_pred, true_graph_0, false_graph_0, (b_t, x, y));  b_pred = true_graph_0 = false_graph_0 = b_t = x = y = None
     getitem = cond[0];  cond = None
     return (getitem,)""",
@@ -13969,9 +15525,9 @@ def forward(self, b_pred, b_t, x, y):
             str(exported_program.graph_module.true_graph_0.code.strip()),
             """\
 def forward(self, b_t, x, y):
-    submod_3 = self.submod_1
-    add_1 = torch.ops.higher_order.wrap_with_set_grad_enabled(True, submod_3, x, b_t, y);  submod_3 = x = b_t = y = None
-    getitem = add_1[0];  add_1 = None
+    submod_1 = self.submod_1
+    wrap_with_set_grad_enabled = torch.ops.higher_order.wrap_with_set_grad_enabled(True, submod_1, x, b_t, y);  submod_1 = x = b_t = y = None
+    getitem = wrap_with_set_grad_enabled[0];  wrap_with_set_grad_enabled = None
     return (getitem,)""",
         )
 
@@ -13979,17 +15535,17 @@ def forward(self, b_t, x, y):
             str(exported_program.graph_module.true_graph_0.submod_1.code.strip()),
             """\
 def forward(self, x, b_t, y):
-    sub = torch.ops.aten.sub.Tensor(x, 1);  x = None
-    add = torch.ops.aten.add.Tensor(sub, b_t);  sub = b_t = None
-    add_1 = torch.ops.aten.add.Tensor(add, y);  add = y = None
-    return (add_1,)""",
+    sub_tensor = torch.ops.aten.sub.Tensor(x, 1);  x = None
+    add_tensor = torch.ops.aten.add.Tensor(sub_tensor, b_t);  sub_tensor = b_t = None
+    add_tensor_1 = torch.ops.aten.add.Tensor(add_tensor, y);  add_tensor = y = None
+    return (add_tensor_1,)""",
         )
 
     def test_python_asserts_with_sym_int(self):
         class Model(torch.nn.Module):
             def forward(self, x):
                 y = x + 1
-                assert y.max().item() > 0
+                assert y.max().item() > 0  # noqa: S101
                 return y
 
         model = Model()
@@ -14170,13 +15726,19 @@ def forward(self, x, b_t, y):
 
             def forward(self, x):
                 with torch.no_grad():
+                    torch._check(x.sum().item() > 0)
                     return self.linear(x)
 
         model = Model()
-        ep = export(model, (torch.randn(4, 4),), {})
+        ep = export(model, (torch.ones(4, 4),), {})
         FileCheck().check_count(
             "torch.ops.higher_order.wrap_with_set_grad_enabled", 1, exactly=True
         ).run(ep.graph_module.code)
+        # An error inside the region must not leak the region's grad mode.
+        with torch.enable_grad():
+            with self.assertRaisesRegex(RuntimeError, "Runtime assertion failed"):
+                ep.module()(-torch.ones(4, 4))
+            self.assertTrue(torch.is_grad_enabled())
 
     def test_export_with_autocast(self):
         class Model(torch.nn.Module):
@@ -14206,6 +15768,123 @@ def forward(self, x, b_t, y):
             "autocast",
             gm.code,
         )
+
+    def test_export_with_outer_autocast(self):
+        class Model(torch.nn.Module):
+            def forward(self, x, y):
+                return x @ y
+
+        x, y = torch.randn(4, 4), torch.randn(4, 4)
+        with torch.autocast("cpu", dtype=torch.bfloat16):
+            ep = export(Model(), (x, y))
+        out = ep.graph.find_nodes(op="output")[0].args[0][0]
+        self.assertEqual(out.meta["val"].dtype, torch.bfloat16)
+        with torch.autocast("cpu", dtype=torch.bfloat16):
+            self.assertEqual(ep.module()(x, y).dtype, torch.bfloat16)
+        expected = torch.float32
+        if is_training_ir_test(self._testMethodName):
+            # These variants lower inside the autocast, which records the casts.
+            expected = torch.bfloat16
+        self.assertEqual(ep.module()(x, y).dtype, expected)
+
+        with torch.autocast("cpu", dtype=torch.bfloat16):
+            lowered = ep.run_decompositions()
+        self.assertEqual(lowered.module()(x, y).dtype, torch.bfloat16)
+        self.assertIn("torch.ops.aten._to_copy.default", lowered.graph_module.code)
+
+    def _check_autocast_casts_inputs(self, device):
+        class Model(torch.nn.Module):
+            def forward(self, q, k, v):
+                with torch.autocast(device, dtype=torch.bfloat16):
+                    return F.scaled_dot_product_attention(q, k, v)
+
+        # Only autocast makes the dtypes of q, k and v match.
+        q = torch.randn(1, 4, 8, 16, device=device)
+        k = torch.randn(1, 4, 8, 16, device=device)
+        v = torch.randn(1, 4, 8, 16, dtype=torch.bfloat16, device=device)
+        self._test_export_same_as_eager(Model(), (q, k, v))
+
+    def test_export_autocast_casts_inputs(self):
+        self._check_autocast_casts_inputs("cpu")
+
+    @requires_gpu
+    def test_export_autocast_casts_inputs_gpu(self):
+        self._check_autocast_casts_inputs(GPU_TYPE)
+
+    def test_export_nested_autocast_dtypes(self):
+        class Model(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.linear = torch.nn.Linear(4, 4)
+
+            def forward(self, x):
+                with torch.autocast("cpu", dtype=torch.bfloat16):
+                    a = self.linear(x)
+                    with torch.autocast("cpu", enabled=False):
+                        b = self.linear(x)
+                    c = self.linear(x)
+                d = self.linear(x)
+                return a, b, c, d
+
+        model, x = Model(), torch.randn(2, 4)
+        ep = export(model, (x,))
+        self.assertEqual(
+            [out.meta["val"].dtype for out in ep.graph.output_node().args[0]],
+            [torch.bfloat16, torch.float32, torch.bfloat16, torch.float32],
+        )
+        self.assertEqual(ep.module()(x), model(x))
+
+    def test_export_autocast_inside_cond_branch(self):
+        class Model(torch.nn.Module):
+            def forward(self, x, w):
+                def true_fn(x, w):
+                    with torch.autocast("cpu", dtype=torch.bfloat16):
+                        return x.mm(w).float()
+
+                return torch.cond(x.sum() > 0, true_fn, torch.mm, (x, w))
+
+        args = (torch.ones(2, 4), torch.randn(4, 4))
+        ep = export(Model(), args)
+        (cond,) = ep.graph.find_nodes(
+            op="call_function", target=torch.ops.higher_order.cond
+        )
+        # Export can move the autocast block into a submodule of the branch.
+        true_branch = getattr(ep.graph_module, cond.args[1].target)
+        (mm,) = (
+            node
+            for gm in true_branch.modules()
+            for node in gm.graph.find_nodes(
+                op="call_function", target=torch.ops.aten.mm.default
+            )
+        )
+        self.assertEqual(mm.meta["val"].dtype, torch.bfloat16)
+        self.assertEqual(ep.module()(*args), Model()(*args))
+
+    def test_export_autocast_inside_while_loop_body(self):
+        class Model(torch.nn.Module):
+            def forward(self, i, x, w):
+                def body_fn(i, x):
+                    with torch.autocast("cpu", dtype=torch.bfloat16):
+                        return i + 1, x.mm(w).float()
+
+                return while_loop(lambda i, x: i < 2, body_fn, (i, x))
+
+        args = (torch.tensor(0), torch.randn(4, 4), torch.randn(4, 4))
+        ep = export(Model(), args)
+        (loop,) = ep.graph.find_nodes(
+            op="call_function", target=torch.ops.higher_order.while_loop
+        )
+        # Export can move the autocast block into a submodule of the body.
+        body = getattr(ep.graph_module, loop.args[1].target)
+        (mm,) = (
+            node
+            for gm in body.modules()
+            for node in gm.graph.find_nodes(
+                op="call_function", target=torch.ops.aten.mm.default
+            )
+        )
+        self.assertEqual(mm.meta["val"].dtype, torch.bfloat16)
+        self.assertEqual(ep.module()(*args), Model()(*args))
 
     def test_export_as_backend(self):
         def f(x, y):
@@ -14465,11 +16144,11 @@ def forward(self, x):
                 str(ep.graph_module.code.strip()),
                 """\
 def forward(self, x):
-    cos = torch.ops.aten.cos.default(x)
-    auto_functionalized_v2 = torch.ops.higher_order.auto_functionalized_v2(torch.ops.testlib.foo.default, _x_base_index = 0, _z_base_index = 1, _all_bases = [x, cos]);  x = cos = None
-    getitem_3 = auto_functionalized_v2[3];  auto_functionalized_v2 = None
-    cos_1 = torch.ops.aten.cos.default(getitem_3)
-    return (getitem_3, getitem_3, cos_1)""",
+    cos_default = torch.ops.aten.cos.default(x)
+    auto_functionalized_v2 = torch.ops.higher_order.auto_functionalized_v2(torch.ops.testlib.foo.default, _x_base_index = 0, _z_base_index = 1, _all_bases = [x, cos_default]);  x = cos_default = None
+    getitem = auto_functionalized_v2[3];  auto_functionalized_v2 = None
+    cos_default_1 = torch.ops.aten.cos.default(getitem)
+    return (getitem, getitem, cos_default_1)""",
             )
 
     def test_custom_op_auto_warn_pre_dispatch(self):
@@ -14500,12 +16179,12 @@ def forward(self, x):
                 str(ep.graph_module.code.strip()),
                 """\
 def forward(self, x):
-    cos = torch.ops.aten.cos.default(x)
-    cos_1 = torch.ops.aten.cos.default(x);  x = None
-    auto_functionalized_v2 = torch.ops.higher_order.auto_functionalized_v2(torch.ops.testlib.foo.default, _x_base_index = 0, _z_base_index = 1, _all_bases = [cos, cos_1]);  cos = cos_1 = None
-    getitem_3 = auto_functionalized_v2[3];  auto_functionalized_v2 = None
-    cos_2 = torch.ops.aten.cos.default(getitem_3);  getitem_3 = None
-    return (cos_2,)""",
+    cos_default = torch.ops.aten.cos.default(x)
+    cos_default_1 = torch.ops.aten.cos.default(x);  x = None
+    auto_functionalized_v2 = torch.ops.higher_order.auto_functionalized_v2(torch.ops.testlib.foo.default, _x_base_index = 0, _z_base_index = 1, _all_bases = [cos_default, cos_default_1]);  cos_default = cos_default_1 = None
+    getitem = auto_functionalized_v2[3];  auto_functionalized_v2 = None
+    cos_default_2 = torch.ops.aten.cos.default(getitem);  getitem = None
+    return (cos_default_2,)""",
             )
 
         ep = torch.export._trace._export(M(), inps, pre_dispatch=True)
@@ -14513,8 +16192,8 @@ def forward(self, x):
             str(ep.graph_module.code.strip()),
             """\
 def forward(self, x):
-    foo_functional = torch.ops.testlib.foo_functional.default(x);  x = None
-    return (foo_functional,)""",
+    foo_functional_default = torch.ops.testlib.foo_functional.default(x);  x = None
+    return (foo_functional_default,)""",
         )
 
     @testing.expectedFailureStrictV2
@@ -14658,9 +16337,9 @@ def forward(self, x):
             ("mul", "placeholder"),
             ("add", "placeholder"),
             ("add_1", "placeholder"),
-            ("mul_1", "call_function"),
-            ("mul_2", "call_function"),
-            ("add_2", "call_function"),
+            ("mul_tensor", "call_function"),
+            ("mul_tensor_1", "call_function"),
+            ("add_tensor", "call_function"),
             ("output", "output"),
         ]
         real_names_and_ops = [(node.name, node.op) for node in ep.graph.nodes]
@@ -14700,8 +16379,8 @@ def forward(self, x):
             ("mul_2", "placeholder"),
             ("mul", "placeholder"),
             ("mul_1", "placeholder"),
-            ("mul_3", "call_function"),
-            ("mul_4", "call_function"),
+            ("mul_tensor", "call_function"),
+            ("mul_tensor_1", "call_function"),
             ("output", "output"),
         ]
         real_names_and_ops = [
@@ -14711,7 +16390,7 @@ def forward(self, x):
         # test set_grad_enabled subgraph
         expected_names_and_ops = [
             ("getitem", "placeholder"),
-            ("mul_1", "call_function"),
+            ("mul_tensor", "call_function"),
             ("output", "output"),
         ]
         real_names_and_ops = [
@@ -14734,15 +16413,15 @@ def forward(self, x):
             (torch.randn(4),),
         )
         ep = export(Foo(), inputs)
-        expected_getattr_names = [
-            "true_graph_2",
+        expected_getattr_names = {
             "false_graph_0",
-            "true_graph_3",
+            "true_graph_2",
             "false_graph_1",
-        ]
-        real_getattr_names = [
+            "true_graph_3",
+        }
+        real_getattr_names = {
             node.name for node in ep.graph.nodes if node.op == "get_attr"
-        ]
+        }
         self.assertEqual(expected_getattr_names, real_getattr_names)
 
     @testing.expectedFailureStrictV2
@@ -14798,8 +16477,8 @@ graph():
     %lazy_load_decompositions : [num_users=0] = call_function[target=torch._functorch.predispatch.lazy_load_decompositions](args = (), kwargs = {})
     %_vmap_increment_nesting : [num_users=0] = call_function[target=torch._functorch.predispatch._vmap_increment_nesting](args = (4, error), kwargs = {})
     %_add_batch_dim : [num_users=1] = call_function[target=torch._functorch.predispatch._add_batch_dim](args = (%indices, 0, 1), kwargs = {})
-    %torch__dynamo__trace_wrapped_higher_order_op_mod_index0 : [num_users=1] = get_attr[target=torch__dynamo__trace_wrapped_higher_order_op_ModIndex0]
     %function_const_func_spec0 : [num_users=1] = get_attr[target=function_const_func_spec0]
+    %torch__dynamo__trace_wrapped_higher_order_op_mod_index0 : [num_users=1] = get_attr[target=torch__dynamo__trace_wrapped_higher_order_op_ModIndex0]
     %flat_apply : [num_users=1] = call_function[target=torch.ops.higher_order.flat_apply](args = (%function_const_func_spec0, %torch__dynamo__trace_wrapped_higher_order_op_mod_index0, torch._dynamo._trace_wrapped_higher_order_op.ModIndex, %b_base, %_add_batch_dim), kwargs = {})
     %_remove_batch_dim : [num_users=1] = call_function[target=torch._functorch.predispatch._remove_batch_dim](args = (%flat_apply, 1, 4, 0), kwargs = {})
     %_vmap_decrement_nesting : [num_users=0] = call_function[target=torch._functorch.predispatch._vmap_decrement_nesting](args = (), kwargs = {})
@@ -14814,8 +16493,8 @@ graph():
 graph():
     %b_base : [num_users=1] = placeholder[target=b_base]
     %indices : [num_users=1] = placeholder[target=indices]
-    %index : [num_users=1] = call_function[target=torch.ops.aten.index.Tensor](args = (%b_base, [%indices]), kwargs = {})
-    return (index,)""",
+    %index_tensor : [num_users=1] = call_function[target=torch.ops.aten.index.Tensor](args = (%b_base, [%indices]), kwargs = {})
+    return (index_tensor,)""",
         )
         self.assertEqual(m(idxs), ep.module()(idxs))
 
@@ -14836,39 +16515,39 @@ graph():
             str(ep_pre.graph_module.submod_1.code).strip(),
             """\
 def forward(self, x):
-    item = torch.ops.aten.item.default(x);  x = None
-    ge = item >= 3
+    item_default = torch.ops.aten.item.default(x);  x = None
+    ge = item_default >= 3
     _assert_scalar_default = torch.ops.aten._assert_scalar.default(ge, "Runtime assertion failed for expression u0 >= 3 on node 'ge'");  ge = _assert_scalar_default = None
-    le = item <= 5
+    le = item_default <= 5
     _assert_scalar_default_1 = torch.ops.aten._assert_scalar.default(le, "Runtime assertion failed for expression u0 <= 5 on node 'le'");  le = _assert_scalar_default_1 = None
-    gt_1 = item > 2
-    _assert_scalar_default_2 = torch.ops.aten._assert_scalar.default(gt_1, "Runtime assertion failed for expression 2 < u0 on node 'gt_1'");  gt_1 = _assert_scalar_default_2 = None
-    lt_1 = item < 6
-    _assert_scalar_default_3 = torch.ops.aten._assert_scalar.default(lt_1, "Runtime assertion failed for expression u0 < 6 on node 'lt_1'");  lt_1 = _assert_scalar_default_3 = None
-    foo_unbacked = torch.ops.testlib.foo_unbacked.default(item);  item = None
-    return (foo_unbacked,)""",
+    gt = item_default > 2
+    _assert_scalar_default_2 = torch.ops.aten._assert_scalar.default(gt, "Runtime assertion failed for expression 2 < u0 on node 'gt_1'");  gt = _assert_scalar_default_2 = None
+    lt = item_default < 6
+    _assert_scalar_default_3 = torch.ops.aten._assert_scalar.default(lt, "Runtime assertion failed for expression u0 < 6 on node 'lt_1'");  lt = _assert_scalar_default_3 = None
+    foo_unbacked_default = torch.ops.testlib.foo_unbacked.default(item_default);  item_default = None
+    return (foo_unbacked_default,)""",
         )
         ep_aot = ep_pre.run_decompositions()
         self.assertExpectedInline(
             str(ep_aot.graph_module.code).strip(),
             """\
 def forward(self, x, y):
-    sin = torch.ops.aten.sin.default(y)
-    sum_1 = torch.ops.aten.sum.dim_IntList(sin, []);  sin = None
-    _local_scalar_dense = torch.ops.aten._local_scalar_dense.default(x);  x = None
-    ge_1 = _local_scalar_dense >= 3
-    _assert_scalar_default = torch.ops.aten._assert_scalar.default(ge_1, "Runtime assertion failed for expression u2 >= 3 on node 'ge_1'");  ge_1 = _assert_scalar_default = None
-    le_1 = _local_scalar_dense <= 5
-    _assert_scalar_default_1 = torch.ops.aten._assert_scalar.default(le_1, "Runtime assertion failed for expression u2 <= 5 on node 'le_1'");  le_1 = _assert_scalar_default_1 = None
-    gt = _local_scalar_dense > 2
-    _assert_scalar_2 = torch.ops.aten._assert_scalar.default(gt, "Runtime assertion failed for expression 2 < u0 on node 'gt_1'");  gt = _assert_scalar_2 = None
-    lt = _local_scalar_dense < 6;  _local_scalar_dense = None
-    _assert_scalar_3 = torch.ops.aten._assert_scalar.default(lt, "Runtime assertion failed for expression u0 < 6 on node 'lt_1'");  lt = _assert_scalar_3 = None
-    full = torch.ops.aten.full.default([4, 4], 1, dtype = torch.float32, layout = torch.strided, device = device(type='cpu'), pin_memory = False)
-    add = torch.ops.aten.add.Tensor(y, sum_1);  y = sum_1 = None
-    sum_2 = torch.ops.aten.sum.dim_IntList(full, []);  full = None
-    add_1 = torch.ops.aten.add.Tensor(add, sum_2);  add = sum_2 = None
-    return (add_1,)""",
+    sin_default = torch.ops.aten.sin.default(y)
+    _local_scalar_dense_default = torch.ops.aten._local_scalar_dense.default(x);  x = None
+    ge = _local_scalar_dense_default >= 3
+    sum_dim_int_list = torch.ops.aten.sum.dim_IntList(sin_default, []);  sin_default = None
+    add_tensor = torch.ops.aten.add.Tensor(y, sum_dim_int_list);  y = sum_dim_int_list = None
+    _assert_scalar_default = torch.ops.aten._assert_scalar.default(ge, "Runtime assertion failed for expression u2 >= 3 on node 'ge_1'");  ge = _assert_scalar_default = None
+    le = _local_scalar_dense_default <= 5
+    _assert_scalar_default_1 = torch.ops.aten._assert_scalar.default(le, "Runtime assertion failed for expression u2 <= 5 on node 'le_1'");  le = _assert_scalar_default_1 = None
+    gt = _local_scalar_dense_default > 2
+    _assert_scalar_default_2 = torch.ops.aten._assert_scalar.default(gt, "Runtime assertion failed for expression 2 < u0 on node 'gt_1'");  gt = _assert_scalar_default_2 = None
+    lt = _local_scalar_dense_default < 6;  _local_scalar_dense_default = None
+    _assert_scalar_default_3 = torch.ops.aten._assert_scalar.default(lt, "Runtime assertion failed for expression u0 < 6 on node 'lt_1'");  lt = _assert_scalar_default_3 = None
+    full_default = torch.ops.aten.full.default([4, 4], 1, dtype = torch.float32, layout = torch.strided, device = device(type='cpu'), pin_memory = False)
+    sum_dim_int_list_1 = torch.ops.aten.sum.dim_IntList(full_default, []);  full_default = None
+    add_tensor_1 = torch.ops.aten.add.Tensor(add_tensor, sum_dim_int_list_1);  add_tensor = sum_dim_int_list_1 = None
+    return (add_tensor_1,)""",
         )
 
     def test_nested_dynamic_shapes_spec(self):
@@ -15198,6 +16877,39 @@ def forward(self, x, y):
             FooModel(), (Foo(torch.ones(4, 4), torch.ones(4, 4)),), strict=False
         )
 
+    def test_custom_pytree_run_decompositions(self):
+        class MyContainer:
+            def __init__(self, t1, t2):
+                self.t1 = t1
+                self.t2 = t2
+
+        torch.utils._pytree.register_pytree_node(
+            MyContainer,
+            lambda mc: ([mc.t1, mc.t2], None),
+            lambda vals, _: MyContainer(vals[0], vals[1]),
+            flatten_with_keys_fn=lambda mc: (
+                [
+                    (torch.utils._pytree.MappingKey("t1"), mc.t1),
+                    (torch.utils._pytree.MappingKey("t2"), mc.t2),
+                ],
+                None,
+            ),
+            serialized_type_name=f"{MyContainer.__module__}.{MyContainer.__qualname__}",
+        )
+
+        class M(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.linear = torch.nn.Linear(4, 4)
+
+            def forward(self, mc):
+                return self.linear(mc.t1) + self.linear(mc.t2) + torch.tensor(1.0)
+
+        m = M()
+        mc = MyContainer(torch.randn(4, 4), torch.randn(4, 4))
+        ep = torch.export.export(m, (mc,), strict=False)
+        ep.run_decompositions()
+
     def test_allow_explicit_guards_as_runtime_asserts(self):
         # check that explicit guards are treated as runtime assertions
         class Foo(torch.nn.Module):
@@ -15323,8 +17035,8 @@ def forward(self, x, y):
 graph():
     %c_foo : [num_users=2] = placeholder[target=c_foo]
     %x : [num_users=1] = placeholder[target=x]
-    %add : [num_users=1] = call_function[target=torch.ops.aten.add.Tensor](args = (%c_foo, %x), kwargs = {})
-    return (c_foo, add)""",
+    %add_tensor : [num_users=1] = call_function[target=torch.ops.aten.add.Tensor](args = (%c_foo, %x), kwargs = {})
+    return (c_foo, add_tensor)""",
         )
 
     def test_constant_requires_grad_const(self):
@@ -15520,17 +17232,17 @@ graph():
     %twotensor___init__0 : [num_users=1] = get_attr[target=twotensor___init__0]
     %twotensor_const_func_spec0 : [num_users=1] = get_attr[target=twotensor_const_func_spec0]
     %flat_apply : [num_users=2] = call_function[target=torch.ops.higher_order.flat_apply](args = (%twotensor_const_func_spec0, %twotensor___init__0, %x, %x), kwargs = {})
-    %access_subclass_inner_tensor_default_7 : [num_users=1] = call_function[target=torch.ops.export.access_subclass_inner_tensor.default](args = (%flat_apply, b), kwargs = {})
+    %access_subclass_inner_tensor_default : [num_users=1] = call_function[target=torch.ops.export.access_subclass_inner_tensor.default](args = (%flat_apply, b), kwargs = {})
     %twotensor___init__1 : [num_users=1] = get_attr[target=twotensor___init__1]
     %twotensor_const_func_spec0_1 : [num_users=1] = get_attr[target=twotensor_const_func_spec0]
-    %flat_apply_1 : [num_users=2] = call_function[target=torch.ops.higher_order.flat_apply](args = (%twotensor_const_func_spec0_1, %twotensor___init__1, %access_subclass_inner_tensor_default_7, %flat_apply), kwargs = {})
-    %access_subclass_inner_tensor_default_17 : [num_users=1] = call_function[target=torch.ops.export.access_subclass_inner_tensor.default](args = (%flat_apply_1, b), kwargs = {})
-    %access_subclass_inner_tensor_default_23 : [num_users=1] = call_function[target=torch.ops.export.access_subclass_inner_tensor.default](args = (%access_subclass_inner_tensor_default_17, b), kwargs = {})
-    %add : [num_users=1] = call_function[target=torch.ops.aten.add.Tensor](args = (%flat_apply_1, %b_buffer), kwargs = {})
-    %add_1 : [num_users=1] = call_function[target=torch.ops.aten.add.Tensor](args = (%access_subclass_inner_tensor_default_23, %add), kwargs = {})
-    %access_subclass_inner_tensor_default_24 : [num_users=1] = call_function[target=torch.ops.export.access_subclass_inner_tensor.default](args = (%add_1, b), kwargs = {})
-    %access_subclass_inner_tensor_default_29 : [num_users=1] = call_function[target=torch.ops.export.access_subclass_inner_tensor.default](args = (%access_subclass_inner_tensor_default_24, a), kwargs = {})
-    return (access_subclass_inner_tensor_default_29,)""",
+    %flat_apply_1 : [num_users=2] = call_function[target=torch.ops.higher_order.flat_apply](args = (%twotensor_const_func_spec0_1, %twotensor___init__1, %access_subclass_inner_tensor_default, %flat_apply), kwargs = {})
+    %access_subclass_inner_tensor_default_1 : [num_users=1] = call_function[target=torch.ops.export.access_subclass_inner_tensor.default](args = (%flat_apply_1, b), kwargs = {})
+    %access_subclass_inner_tensor_default_2 : [num_users=1] = call_function[target=torch.ops.export.access_subclass_inner_tensor.default](args = (%access_subclass_inner_tensor_default_1, b), kwargs = {})
+    %add_tensor : [num_users=1] = call_function[target=torch.ops.aten.add.Tensor](args = (%flat_apply_1, %b_buffer), kwargs = {})
+    %add_tensor_1 : [num_users=1] = call_function[target=torch.ops.aten.add.Tensor](args = (%access_subclass_inner_tensor_default_2, %add_tensor), kwargs = {})
+    %access_subclass_inner_tensor_default_3 : [num_users=1] = call_function[target=torch.ops.export.access_subclass_inner_tensor.default](args = (%add_tensor_1, b), kwargs = {})
+    %access_subclass_inner_tensor_default_4 : [num_users=1] = call_function[target=torch.ops.export.access_subclass_inner_tensor.default](args = (%access_subclass_inner_tensor_default_3, a), kwargs = {})
+    return (access_subclass_inner_tensor_default_4,)""",
         )
 
         inp = torch.randn(4, 4)
@@ -15547,9 +17259,9 @@ graph():
     %b_parametrizations_buffer_original0 : [num_users=0] = placeholder[target=b_parametrizations_buffer_original0]
     %b_parametrizations_buffer_original1 : [num_users=1] = placeholder[target=b_parametrizations_buffer_original1]
     %x : [num_users=2] = placeholder[target=x]
-    %add_1 : [num_users=1] = call_function[target=torch.ops.aten.add.Tensor](args = (%x, %b_parametrizations_buffer_original1), kwargs = {})
-    %add_4 : [num_users=1] = call_function[target=torch.ops.aten.add.Tensor](args = (%x, %add_1), kwargs = {})
-    return (add_4,)""",
+    %add_tensor : [num_users=1] = call_function[target=torch.ops.aten.add.Tensor](args = (%x, %b_parametrizations_buffer_original1), kwargs = {})
+    %add_tensor_1 : [num_users=1] = call_function[target=torch.ops.aten.add.Tensor](args = (%x, %add_tensor), kwargs = {})
+    return (add_tensor_1,)""",
         )
 
         self.assertEqual(ep.module()(inp), mod(inp))
@@ -15566,9 +17278,9 @@ graph():
     %b_parametrizations_buffer_original0 : [num_users=0] = placeholder[target=b_parametrizations_buffer_original0]
     %b_parametrizations_buffer_original1 : [num_users=1] = placeholder[target=b_parametrizations_buffer_original1]
     %x : [num_users=2] = placeholder[target=x]
-    %add : [num_users=1] = call_function[target=torch.ops.aten.add.Tensor](args = (%x, %b_parametrizations_buffer_original1), kwargs = {})
-    %add_1 : [num_users=1] = call_function[target=torch.ops.aten.add.Tensor](args = (%x, %add), kwargs = {})
-    return (add_1,)""",
+    %add_tensor : [num_users=1] = call_function[target=torch.ops.aten.add.Tensor](args = (%x, %b_parametrizations_buffer_original1), kwargs = {})
+    %add_tensor_1 : [num_users=1] = call_function[target=torch.ops.aten.add.Tensor](args = (%x, %add_tensor), kwargs = {})
+    return (add_tensor_1,)""",
             )
         else:
             self.assertExpectedInline(
@@ -15578,9 +17290,9 @@ graph():
     %b_parametrizations_buffer_original0 : [num_users=0] = placeholder[target=b_parametrizations_buffer_original0]
     %b_parametrizations_buffer_original1 : [num_users=1] = placeholder[target=b_parametrizations_buffer_original1]
     %x : [num_users=2] = placeholder[target=x]
-    %add_1 : [num_users=1] = call_function[target=torch.ops.aten.add.Tensor](args = (%x, %b_parametrizations_buffer_original1), kwargs = {})
-    %add_4 : [num_users=1] = call_function[target=torch.ops.aten.add.Tensor](args = (%x, %add_1), kwargs = {})
-    return (add_4,)""",
+    %add_tensor : [num_users=1] = call_function[target=torch.ops.aten.add.Tensor](args = (%x, %b_parametrizations_buffer_original1), kwargs = {})
+    %add_tensor_1 : [num_users=1] = call_function[target=torch.ops.aten.add.Tensor](args = (%x, %add_tensor), kwargs = {})
+    return (add_tensor_1,)""",
             )
 
     def test_capture_subclass_wrong(self):
@@ -15719,6 +17431,45 @@ graph():
         self.assertEqual(filtered_nn_module_stack[0], "sub_net.0")
         self.assertEqual(filtered_nn_module_stack[1], "sub_net.2")
 
+    def test_cond_branch_tracers_share_module_maps(self):
+        from torch.fx.experimental.proxy_tensor import _ModuleStackTracer
+
+        class M(torch.nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                linears = [torch.nn.Linear(4, 4) for _ in range(4)]
+                self.experts = torch.nn.ModuleList(linears)
+                self.shared = self.experts[0]
+
+            def forward(self, x):
+                for e in self.experts:
+                    x = torch.cond(x.sum() > 0, e, torch.clone, (x,))
+                return self.shared(x)
+
+        # submodule_paths is reset to None after each trace, so record it at init.
+        paths = {}
+        children = []
+        orig_init = _ModuleStackTracer.__init__
+
+        def init(self, *args, parent=None, **kwargs):
+            orig_init(self, *args, parent=parent, **kwargs)
+            paths[self] = self.submodule_paths
+            if parent is not None:
+                children.append((self, parent))
+
+        m = M()
+        with patch.object(_ModuleStackTracer, "__init__", init):
+            ep = export(m, (torch.randn(4),), strict=False)
+
+        self.assertGreater(len(children), 0)
+        for child, parent in children:
+            self.assertIsNotNone(paths[child])
+            self.assertIs(paths[child], paths[parent])
+            self.assertEqual(child.enable_attr_proxy, parent.enable_attr_proxy)
+        self.assertTrue(any(child.enable_attr_proxy for child, _ in children))
+        x = torch.randn(4)
+        self.assertEqual(ep.module()(x), m(x))
+
     def test_slice_nn_module_stack(self):
         class N(torch.nn.Module):
             def forward(self, x, y):
@@ -15782,7 +17533,6 @@ graph():
                 Block(torch.randn(4, 4), torch.randn(4, 4))
             )
 
-    @testing.expectedFailureStrictV2
     def test_enum_str(self):
         class TensorDim(str, enum.Enum):
             DDP = "ddp"
@@ -15812,12 +17562,12 @@ graph():
 graph():
     %x : [num_users=4] = placeholder[target=x]
     %_guards_fn : [num_users=0] = call_module[target=_guards_fn](args = (%x,), kwargs = {})
-    %sin : [num_users=1] = call_function[target=torch.ops.aten.sin.default](args = (%x,), kwargs = {})
-    %cos : [num_users=1] = call_function[target=torch.ops.aten.cos.default](args = (%x,), kwargs = {})
-    %add : [num_users=1] = call_function[target=torch.ops.aten.add.Tensor](args = (%sin, %cos), kwargs = {})
-    %cos_1 : [num_users=1] = call_function[target=torch.ops.aten.cos.default](args = (%x,), kwargs = {})
-    %add_1 : [num_users=1] = call_function[target=torch.ops.aten.add.Tensor](args = (%add, %cos_1), kwargs = {})
-    return (add_1,)""",
+    %sin_default : [num_users=1] = call_function[target=torch.ops.aten.sin.default](args = (%x,), kwargs = {})
+    %cos_default : [num_users=1] = call_function[target=torch.ops.aten.cos.default](args = (%x,), kwargs = {})
+    %add_tensor : [num_users=1] = call_function[target=torch.ops.aten.add.Tensor](args = (%sin_default, %cos_default), kwargs = {})
+    %cos_default_1 : [num_users=1] = call_function[target=torch.ops.aten.cos.default](args = (%x,), kwargs = {})
+    %add_tensor_1 : [num_users=1] = call_function[target=torch.ops.aten.add.Tensor](args = (%add_tensor, %cos_default_1), kwargs = {})
+    return (add_tensor_1,)""",
         )
 
         self.assertEqual(gm(inp), Foo()(inp))
@@ -15936,13 +17686,24 @@ def forward(self, x):
                 str(ep.graph_module.code).strip(),
                 """\
 def forward(self, x):
-    foo_functional = torch.ops.testlib.foo_functional.default(x);  x = None
-    cos = torch.ops.aten.cos.default(foo_functional)
-    auto_functionalized_v2 = torch.ops.higher_order.auto_functionalized_v2(torch.ops.testlib.foo.default, _x_base_index = 0, _z_base_index = 1, _all_bases = [foo_functional, cos]);  foo_functional = cos = None
-    getitem_3 = auto_functionalized_v2[3];  auto_functionalized_v2 = None
-    cos_1 = torch.ops.aten.cos.default(getitem_3)
-    return (getitem_3, cos_1)""",
+    foo_functional_default = torch.ops.testlib.foo_functional.default(x);  x = None
+    cos_default = torch.ops.aten.cos.default(foo_functional_default)
+    auto_functionalized_v2 = torch.ops.higher_order.auto_functionalized_v2(torch.ops.testlib.foo.default, _x_base_index = 0, _z_base_index = 1, _all_bases = [foo_functional_default, cos_default]);  foo_functional_default = cos_default = None
+    getitem = auto_functionalized_v2[3];  auto_functionalized_v2 = None
+    cos_default_1 = torch.ops.aten.cos.default(getitem)
+    return (getitem, cos_default_1)""",
             )
+
+    def test_preserve_cia_op_nonzero_numpy_scalar(self):
+        # Preserved CIA ops are fake-propagated by their registered fake rule,
+        # so the nonzero_numpy rule must keep eager's 0-dim special case.
+        class M(torch.nn.Module):
+            def forward(self, x):
+                return torch.nonzero(x, as_tuple=True)
+
+        x = torch.tensor(3.0)
+        ep = export(M(), (x,)).run_decompositions({})
+        self.assertEqual(ep.module()(x), M()(x))
 
     @testing.expectedFailureStrictV2
     def test_run_decompositions_keep_metadata(self):
@@ -15973,6 +17734,21 @@ def forward(self, x):
         decomposed_program = exported_program.run_decompositions()
         for node in decomposed_program.graph.nodes:
             self.assertEqual(node.meta["custom"]["my_field"], "dummy")
+
+    def test_run_decompositions_leafspec_deepcopy(self):
+        # Regression test: run_decompositions internally deepcopies the module
+        # call graph which contains TreeSpec objects with LeafSpec nodes.
+        # and has uninitialized slots on Python 3.10
+        class SimpleModel(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.linear = torch.nn.Linear(10, 5)
+
+            def forward(self, x):
+                return self.linear(x)
+
+        ep = export(SimpleModel(), (torch.randn(1, 10),))
+        ep.run_decompositions({})
 
     @testing.expectedFailureStrictV2
     def test_run_decompositions_keep_tensor_constant_metadata(self):
@@ -16046,6 +17822,29 @@ def forward(self, x):
         self.assertTrue(torch.allclose(M()(*inp), ep.module()(*inp)))
         inp = (torch.randint(0, 10, (2, 3)), torch.randint(0, 10, (2,)))
         self.assertTrue(torch.allclose(M()(*inp), ep.module()(*inp)))
+
+    def test_ctc_loss_tensor_lengths(self):
+        class M(torch.nn.Module):
+            def forward(self, log_probs, targets, input_lengths, target_lengths):
+                return F.ctc_loss(log_probs, targets, input_lengths, target_lengths)
+
+        T, N, C, S = 50, 2, 20, 10
+        inp = (
+            torch.randn(T, N, C).log_softmax(-1),
+            torch.randint(1, C, (N, S)),
+            torch.full((N,), T),
+            torch.randint(1, S + 1, (N,)),
+        )
+        ep = export(M(), inp)
+        self.assertEqual(ep.module()(*inp), M()(*inp))
+
+        gm = ep.run_decompositions().graph_module
+        (node,) = gm.graph.find_nodes(
+            op="call_function", target=torch.ops.aten._ctc_loss.Tensor
+        )
+        log_alpha_len = node.meta["val"][1].shape[-1]
+        self.assertIsInstance(log_alpha_len, torch.SymInt)
+        self.assertIn(log_alpha_len.node.expr, node.meta["unbacked_bindings"])
 
     def test_automatic_dynamic_shapes_simple_equality(self):
         # The next 3 test cases tests for automatic dynamic shapes specs, verifying that automatic dynamism
@@ -16643,29 +18442,23 @@ def forward(self, x):
             """\
 class GraphModule(torch.nn.Module):
     def forward(self, x: "f32[2, 4]", y: "f32[4]"):
-        add: "f32[2, 4]" = torch.ops.aten.add.Tensor(x, y);  x = None
-
+        add_tensor: "f32[2, 4]" = torch.ops.aten.add.Tensor(x, y);  x = None
         hints_wrapper_body_graph_0 = self.hints_wrapper_body_graph_0
-        hints_wrapper = torch.ops.higher_order.hints_wrapper(hints_wrapper_body_graph_0, (add, y), {}, hints = {'outer_body': True});  hints_wrapper_body_graph_0 = add = y = None
+        hints_wrapper = torch.ops.higher_order.hints_wrapper(hints_wrapper_body_graph_0, (add_tensor, y), {}, hints = {'outer_body': True});  hints_wrapper_body_graph_0 = add_tensor = y = None
         getitem: "f32[2, 4]" = hints_wrapper[0];  hints_wrapper = None
         return (getitem,)
-
     class hints_wrapper_body_graph_0(torch.nn.Module):
         def forward(self, arg0_1: "f32[2, 4]", arg1_1: "f32[4]"):
             hints_wrapper_body_graph_0 = self.hints_wrapper_body_graph_0
             hints_wrapper = torch.ops.higher_order.hints_wrapper(hints_wrapper_body_graph_0, (arg0_1, arg1_1), {}, hints = {'inner_body': True});  hints_wrapper_body_graph_0 = arg0_1 = arg1_1 = None
             getitem: "f32[2, 4]" = hints_wrapper[0];  hints_wrapper = None
-
-            abs_1: "f32[2, 4]" = torch.ops.aten.abs.default(getitem);  getitem = None
-            return (abs_1,)
-
+            abs_default: "f32[2, 4]" = torch.ops.aten.abs.default(getitem);  getitem = None
+            return (abs_default,)
         class hints_wrapper_body_graph_0(torch.nn.Module):
             def forward(self, arg0_1: "f32[2, 4]", arg1_1: "f32[4]"):
-                relu: "f32[2, 4]" = torch.ops.aten.relu.default(arg0_1);  arg0_1 = None
-
-                add: "f32[2, 4]" = torch.ops.aten.add.Tensor(relu, arg1_1);  relu = arg1_1 = None
-                return (add,)
-""",
+                relu_default: "f32[2, 4]" = torch.ops.aten.relu.default(arg0_1);  arg0_1 = None
+                add_tensor: "f32[2, 4]" = torch.ops.aten.add.Tensor(relu_default, arg1_1);  relu_default = arg1_1 = None
+                return (add_tensor,)""",
             ignore_empty_lines=True,
         )
 
@@ -16678,31 +18471,27 @@ class GraphModule(torch.nn.Module):
             """\
 class GraphModule(torch.nn.Module):
     def forward(self, x: "f32[2, 4]", y: "f32[4]"):
-        add: "f32[2, 4]" = torch.ops.aten.add.Tensor(x, y);  x = None
-
+        add_tensor: "f32[2, 4]" = torch.ops.aten.add.Tensor(x, y);  x = None
         hints_wrapper_body_graph_0 = self.hints_wrapper_body_graph_0
-        hints_wrapper = torch.ops.higher_order.hints_wrapper(hints_wrapper_body_graph_0, (add, y), {}, hints = {'outer_body': True});  hints_wrapper_body_graph_0 = add = y = None
+        hints_wrapper = torch.ops.higher_order.hints_wrapper(hints_wrapper_body_graph_0, (add_tensor, y), {}, hints = {'outer_body': True});  hints_wrapper_body_graph_0 = add_tensor = y = None
         getitem: "f32[2, 4]" = hints_wrapper[0];  hints_wrapper = None
         return (getitem,)
-
     class hints_wrapper_body_graph_0(torch.nn.Module):
         def forward(self, arg0_1: "f32[2, 4]", arg1_1: "f32[4]"):
             hints_wrapper_body_graph_0 = self.hints_wrapper_body_graph_0
             hints_wrapper = torch.ops.higher_order.hints_wrapper(hints_wrapper_body_graph_0, (arg0_1, arg1_1), {}, hints = {'inner_body': True});  hints_wrapper_body_graph_0 = arg0_1 = arg1_1 = None
             getitem: "f32[2, 4]" = hints_wrapper[0];  hints_wrapper = None
-            abs_1: "f32[2, 4]" = torch.ops.aten.abs.default(getitem);  getitem = None
-            return (abs_1,)
-
+            abs_default: "f32[2, 4]" = torch.ops.aten.abs.default(getitem);  getitem = None
+            return (abs_default,)
         class hints_wrapper_body_graph_0(torch.nn.Module):
             def forward(self, arg0_1: "f32[2, 4]", arg1_1: "f32[4]"):
-                relu: "f32[2, 4]" = torch.ops.aten.relu.default(arg0_1);  arg0_1 = None
-                add: "f32[2, 4]" = torch.ops.aten.add.Tensor(relu, arg1_1);  relu = arg1_1 = None
-                return (add,)
-""",
+                relu_default: "f32[2, 4]" = torch.ops.aten.relu.default(arg0_1);  arg0_1 = None
+                add_tensor: "f32[2, 4]" = torch.ops.aten.add.Tensor(relu_default, arg1_1);  relu_default = arg1_1 = None
+                return (add_tensor,)""",
             ignore_empty_lines=True,
         )
 
-    @unittest.skipIf(not torch.cuda.is_available(), "Test requires CUDA.")
+    @unittest.skipIf(not (TEST_CUDA or TEST_XPU), "Test requires CUDA or XPU.")
     def test_module_to_with_shared_weights(self):
         class Model(torch.nn.Module):
             def __init__(self):
@@ -16720,7 +18509,7 @@ class GraphModule(torch.nn.Module):
                 self.mod = Model()
 
             def forward(self, x):
-                if "cuda" in str(x.device):
+                if GPU_TYPE in str(x.device):
                     mod = self.mod.to(x.device)
                     return mod(x)
                 else:
@@ -16735,42 +18524,42 @@ class GraphModule(torch.nn.Module):
             container_eager = copy.deepcopy(container)
             gm = torch.export.export(
                 container,
-                (torch.randn(4, 4, 4, device="cuda"),),
+                (torch.randn(4, 4, 4, device=GPU_TYPE),),
                 strict=True,
             ).module()
 
             self.assertExpectedInline(
                 str(gm.code).strip(),
-                """\
+                f"""\
 def forward(self, x):
-    args_0, = fx_pytree.tree_flatten_spec(([x], {}), self._in_spec)
+    args_0, = fx_pytree.tree_flatten_spec(([x], {{}}), self._in_spec)
     mod_embedding_weight = self.mod.embedding.weight
     _guards_fn = self._guards_fn(args_0);  _guards_fn = None
-    empty = torch.ops.aten.empty.memory_format([10, 8], dtype = torch.float32, device = device(type='cuda', index=0), pin_memory = False)
-    detach = torch.ops.aten.detach.default(empty);  empty = None
-    submod_6 = self.submod_1
-    to = torch.ops.higher_order.wrap_with_set_grad_enabled(False, submod_6, mod_embedding_weight);  submod_6 = mod_embedding_weight = None
-    getitem = to[0];  to = None
-    set_ = torch.ops.aten.set_.source_Tensor(detach, getitem);  detach = getitem = None
-    view_as = torch.ops.aten.view_as.default(set_, set_);  set_ = None
-    ones = torch.ops.aten.ones.default([4], dtype = torch.int64, device = device(type='cuda', index=0), pin_memory = False)
-    embedding = torch.ops.aten.embedding.default(view_as, ones);  view_as = ones = None
-    sum_1 = torch.ops.aten.sum.default(embedding);  embedding = None
-    sum_2 = torch.ops.aten.sum.default(args_0);  args_0 = None
-    sum_3 = torch.ops.aten.sum.default(sum_1);  sum_1 = None
-    add = torch.ops.aten.add.Tensor(sum_2, sum_3);  sum_2 = sum_3 = None
-    return pytree.tree_unflatten((add,), self._out_spec)""",
+    empty_memory_format = torch.ops.aten.empty.memory_format([10, 8], dtype = torch.float32, device = device(type='{GPU_TYPE}', index=0), pin_memory = False)
+    detach_default = torch.ops.aten.detach.default(empty_memory_format);  empty_memory_format = None
+    submod_1 = self.submod_1
+    wrap_with_set_grad_enabled = torch.ops.higher_order.wrap_with_set_grad_enabled(False, submod_1, mod_embedding_weight);  submod_1 = mod_embedding_weight = None
+    getitem = wrap_with_set_grad_enabled[0];  wrap_with_set_grad_enabled = None
+    set__source_tensor = torch.ops.aten.set_.source_Tensor(detach_default, getitem);  detach_default = getitem = None
+    view_as_default = torch.ops.aten.view_as.default(set__source_tensor, set__source_tensor);  set__source_tensor = None
+    ones_default = torch.ops.aten.ones.default([4], dtype = torch.int64, device = device(type='{GPU_TYPE}', index=0), pin_memory = False)
+    embedding_default = torch.ops.aten.embedding.default(view_as_default, ones_default);  view_as_default = ones_default = None
+    sum_default = torch.ops.aten.sum.default(embedding_default);  embedding_default = None
+    sum_default_1 = torch.ops.aten.sum.default(args_0);  args_0 = None
+    sum_default_2 = torch.ops.aten.sum.default(sum_default);  sum_default = None
+    add_tensor = torch.ops.aten.add.Tensor(sum_default_1, sum_default_2);  sum_default_1 = sum_default_2 = None
+    return pytree.tree_unflatten((add_tensor,), self._out_spec)""",  # noqa: B950
             )
 
-            inp = torch.randn(4, 4, 4, device="cuda")
+            inp = torch.randn(4, 4, 4, device=GPU_TYPE)
 
-            # Call container first to move shared weights to CUDA
+            # Call container first to move shared weights to the accelerator
             export_out = gm(inp)
             eager_out = container_eager(inp)
             self.assertEqual(export_out, eager_out)
 
-            # This should not fail even though weights are now on CUDA
-            # and .to(cuda) returns the same parameter with requires_grad=True
+            # This should not fail even though the weights have already moved
+            # and .to() returns the same parameter with requires_grad=True
             export_out_v2 = gm(inp)
             eager_out_v2 = container_eager(inp)
             self.assertEqual(export_out_v2, eager_out_v2)
@@ -16787,10 +18576,10 @@ def forward(self, x):
             _maybe_run_with_interpreter,
             autograd_not_implemented,
             reenter_make_fx,
+            register_fake,
             unique_graph_id,
         )
         from torch._ops import HigherOrderOperator
-        from torch._subclasses.fake_tensor import FakeTensorMode
         from torch.fx.experimental.proxy_tensor import (
             ProxyTorchDispatchMode,
             track_tensor_tree,
@@ -16831,17 +18620,13 @@ def forward(self, x):
             )
 
         def dense_hop(fn, x, schema):
-            assert isinstance(schema, pytree.TreeSpec)
+            assert isinstance(schema, pytree.TreeSpec)  # noqa: S101
             schema = pytree.tree_unflatten([], schema)
-            assert (
+            assert (  # noqa: S101
                 isinstance(schema, torch.FunctionSchema)
                 and schema == torch.ops.aten.sin.default._schema
             )
             return fn(x)
-
-        def fake_hop(mode, fn, x, schema):
-            with mode:
-                return dense_hop(fn, x, schema)
 
         def func_hop(ctx, fn, x, schema):
             unwrapped_x = ctx.unwrap_tensors(x)
@@ -16851,7 +18636,7 @@ def forward(self, x):
         test_hop = TestFunctionSchemaHop()
         test_hop.py_impl(ProxyTorchDispatchMode)(trace_hop)
         test_hop.py_impl(torch._C.DispatchKey.CompositeExplicitAutograd)(dense_hop)
-        test_hop.py_impl(FakeTensorMode)(fake_hop)
+        register_fake(test_hop, dense_hop, skip_cache=True)
         test_hop.py_autograd_impl(
             autograd_not_implemented(test_hop, deferred_error=True)
         )
@@ -16870,48 +18655,20 @@ def forward(self, x):
         self.assertEqual(x.sin(), ep.module()(x))
         pytree._deregister_pytree_node(torch.FunctionSchema)
 
-    @unittest.skipIf(not torch.cuda.is_available(), "Test requires CUDA.")
+    @unittest.skipIf(not (TEST_CUDA or TEST_XPU), "Test requires CUDA or XPU.")
     def test_exception(self):
         class Model(torch.nn.Module):
-            def __init__(self):
-                super().__init__()
-                self.embedding = torch.nn.Embedding(num_embeddings=10, embedding_dim=8)
-                self.register_buffer("buffer", torch.ones(4, 4))
-                self.register_buffer("param", torch.ones(4, 4))
-
             def forward(self, x):
-                token_ids = torch.randint(0, 10, (4,), device=x.device)
-                embedded = self.embedding(token_ids).sum()
-                return self.buffer.sum() + self.param.sum() + x.sum() + embedded
-
-        class BarModel(torch.nn.Module):
-            def __init__(self):
-                super().__init__()
-                self.mod = Model()
-
-            def forward(self, x):
-                if "cuda" in str(x.device):
-                    mod = self.mod.to(x.device)
-                    return mod(x)
-                else:
-                    return x.sum()
-
-        class BarBar(torch.nn.Module):
-            def __init__(self):
-                super().__init__()
-                self.mod = BarModel()
-
-            def forward(self, x):
-                with torch.amp.autocast(device_type="cuda"):
-                    y = self.mod(x)
-                return y
+                with torch.amp.autocast(device_type=GPU_TYPE):
+                    x.sin()
+                    raise RuntimeError("exception inside autocast")
 
         with torch.no_grad():
-            with self.assertRaisesRegex(RuntimeError, "Couldn't swap Embedding.weight"):
+            with self.assertRaisesRegex(RuntimeError, "exception inside autocast"):
                 _ = torch.export.export(
-                    BarBar(),
+                    Model(),
                     (),
-                    {"x": torch.randn(4, 4, 4, device="cuda")},
+                    {"x": torch.randn(4, 4, 4, device=GPU_TYPE)},
                     strict=False,
                 ).module()
 
@@ -17139,7 +18896,7 @@ def forward(self, x):
         class Foo(torch.nn.Module):
             def forward(self, x):
                 y = torch.empty(2 * 2)
-                torch.distributed.all_gather_into_tensor(y, x)
+                torch.distributed.all_gather_single(y, x)
                 return y
 
         with self.distributed_env(world_size=2):
@@ -17172,7 +18929,7 @@ def forward(self, x):
         class Foo(torch.nn.Module):
             def forward(self, x):
                 y = torch.empty(2)
-                torch.distributed.reduce_scatter_tensor(y, x)
+                torch.distributed.reduce_scatter_single(y, x)
                 return y
 
         with self.distributed_env(world_size=2):
@@ -17246,8 +19003,8 @@ def forward(self, x):
             str(ep.graph_module.code).strip(),
             """\
 def forward(self, args_0):
-    abs_1 = torch.ops.aten.abs.default(args_0);  args_0 = None
-    return (abs_1,)""",
+    abs_default = torch.ops.aten.abs.default(args_0);  args_0 = None
+    return (abs_default,)""",
         )
 
     @testing.expectedFailureStrictV2
@@ -17268,37 +19025,37 @@ def forward(self, args_0):
                 ep_math.graph_module.code.strip(),
                 """\
 def forward(self, q, k, v):
-    mul = torch.ops.aten.mul.Scalar(q, 0.29730177875068026);  q = None
-    unsqueeze = torch.ops.aten.unsqueeze.default(k, 2);  k = None
-    expand = torch.ops.aten.expand.default(unsqueeze, [1, 8, 4, 256, 128]);  unsqueeze = None
-    clone = torch.ops.aten.clone.default(expand, memory_format = torch.contiguous_format);  expand = None
-    view = torch.ops.aten.view.default(clone, [1, 32, 256, 128]);  clone = None
-    unsqueeze_1 = torch.ops.aten.unsqueeze.default(v, 2);  v = None
-    expand_1 = torch.ops.aten.expand.default(unsqueeze_1, [1, 8, 4, 256, 128]);  unsqueeze_1 = None
-    clone_1 = torch.ops.aten.clone.default(expand_1, memory_format = torch.contiguous_format);  expand_1 = None
-    view_1 = torch.ops.aten.view.default(clone_1, [1, 32, 256, 128]);  clone_1 = None
-    permute = torch.ops.aten.permute.default(view, [0, 1, 3, 2]);  view = None
-    mul_1 = torch.ops.aten.mul.Scalar(permute, 0.29730177875068026);  permute = None
-    expand_2 = torch.ops.aten.expand.default(mul, [1, 32, 256, 128]);  mul = None
-    view_2 = torch.ops.aten.view.default(expand_2, [32, 256, 128]);  expand_2 = None
-    expand_3 = torch.ops.aten.expand.default(mul_1, [1, 32, 128, 256]);  mul_1 = None
-    view_3 = torch.ops.aten.view.default(expand_3, [32, 128, 256]);  expand_3 = None
-    bmm = torch.ops.aten.bmm.default(view_2, view_3);  view_2 = view_3 = None
-    view_4 = torch.ops.aten.view.default(bmm, [1, 32, 256, 256]);  bmm = None
-    _softmax = torch.ops.aten._softmax.default(view_4, -1, False)
-    eq = torch.ops.aten.eq.Scalar(view_4, -inf);  view_4 = None
-    logical_not = torch.ops.aten.logical_not.default(eq);  eq = None
-    any_1 = torch.ops.aten.any.dim(logical_not, -1, True);  logical_not = None
-    logical_not_1 = torch.ops.aten.logical_not.default(any_1);  any_1 = None
-    full_like = torch.ops.aten.full_like.default(_softmax, 0, pin_memory = False, memory_format = torch.preserve_format)
-    where = torch.ops.aten.where.self(logical_not_1, full_like, _softmax);  logical_not_1 = full_like = _softmax = None
-    expand_4 = torch.ops.aten.expand.default(where, [1, 32, 256, 256]);  where = None
-    view_5 = torch.ops.aten.view.default(expand_4, [32, 256, 256]);  expand_4 = None
-    expand_5 = torch.ops.aten.expand.default(view_1, [1, 32, 256, 128]);  view_1 = None
-    view_6 = torch.ops.aten.view.default(expand_5, [32, 256, 128]);  expand_5 = None
-    bmm_1 = torch.ops.aten.bmm.default(view_5, view_6);  view_5 = view_6 = None
-    view_7 = torch.ops.aten.view.default(bmm_1, [1, 32, 256, 128]);  bmm_1 = None
-    return (view_7,)""",
+    mul_scalar = torch.ops.aten.mul.Scalar(q, 0.29730177875068026);  q = None
+    expand_default = torch.ops.aten.expand.default(mul_scalar, [1, 32, 256, 128]);  mul_scalar = None
+    unsqueeze_default = torch.ops.aten.unsqueeze.default(k, 2);  k = None
+    expand_default_1 = torch.ops.aten.expand.default(unsqueeze_default, [1, 8, 4, 256, 128]);  unsqueeze_default = None
+    clone_default = torch.ops.aten.clone.default(expand_default_1, memory_format = torch.contiguous_format);  expand_default_1 = None
+    unsqueeze_default_1 = torch.ops.aten.unsqueeze.default(v, 2);  v = None
+    expand_default_2 = torch.ops.aten.expand.default(unsqueeze_default_1, [1, 8, 4, 256, 128]);  unsqueeze_default_1 = None
+    clone_default_1 = torch.ops.aten.clone.default(expand_default_2, memory_format = torch.contiguous_format);  expand_default_2 = None
+    view_default = torch.ops.aten.view.default(expand_default, [32, 256, 128]);  expand_default = None
+    view_default_1 = torch.ops.aten.view.default(clone_default, [1, 32, 256, 128]);  clone_default = None
+    permute_default = torch.ops.aten.permute.default(view_default_1, [0, 1, 3, 2]);  view_default_1 = None
+    mul_scalar_1 = torch.ops.aten.mul.Scalar(permute_default, 0.29730177875068026);  permute_default = None
+    expand_default_3 = torch.ops.aten.expand.default(mul_scalar_1, [1, 32, 128, 256]);  mul_scalar_1 = None
+    view_default_2 = torch.ops.aten.view.default(clone_default_1, [1, 32, 256, 128]);  clone_default_1 = None
+    expand_default_4 = torch.ops.aten.expand.default(view_default_2, [1, 32, 256, 128]);  view_default_2 = None
+    view_default_3 = torch.ops.aten.view.default(expand_default_3, [32, 128, 256]);  expand_default_3 = None
+    bmm_default = torch.ops.aten.bmm.default(view_default, view_default_3);  view_default = view_default_3 = None
+    view_default_4 = torch.ops.aten.view.default(expand_default_4, [32, 256, 128]);  expand_default_4 = None
+    view_default_5 = torch.ops.aten.view.default(bmm_default, [1, 32, 256, 256]);  bmm_default = None
+    _softmax_default = torch.ops.aten._softmax.default(view_default_5, -1, False)
+    eq_scalar = torch.ops.aten.eq.Scalar(view_default_5, -inf);  view_default_5 = None
+    full_like_default = torch.ops.aten.full_like.default(_softmax_default, 0, pin_memory = False, memory_format = torch.preserve_format)
+    logical_not_default = torch.ops.aten.logical_not.default(eq_scalar);  eq_scalar = None
+    any_dim = torch.ops.aten.any.dim(logical_not_default, -1, True);  logical_not_default = None
+    logical_not_default_1 = torch.ops.aten.logical_not.default(any_dim);  any_dim = None
+    where_self = torch.ops.aten.where.self(logical_not_default_1, full_like_default, _softmax_default);  logical_not_default_1 = full_like_default = _softmax_default = None
+    expand_default_5 = torch.ops.aten.expand.default(where_self, [1, 32, 256, 256]);  where_self = None
+    view_default_6 = torch.ops.aten.view.default(expand_default_5, [32, 256, 256]);  expand_default_5 = None
+    bmm_default_1 = torch.ops.aten.bmm.default(view_default_6, view_default_4);  view_default_6 = view_default_4 = None
+    view_default_7 = torch.ops.aten.view.default(bmm_default_1, [1, 32, 256, 128]);  bmm_default_1 = None
+    return (view_default_7,)""",
             )
         with sdpa_kernel(SDPBackend.FLASH_ATTENTION):
             ep_flash = export(Foo(), (q, k, v))
@@ -17307,40 +19064,37 @@ def forward(self, q, k, v):
                 ep_flash.graph_module.code.strip(),
                 """\
 def forward(self, q, k, v):
-    mul = torch.ops.aten.mul.Scalar(q, 0.29730177875068026);  q = None
-    unsqueeze = torch.ops.aten.unsqueeze.default(k, 2);  k = None
-    expand = torch.ops.aten.expand.default(unsqueeze, [1, 8, 4, 256, 128]);  unsqueeze = None
-    clone = torch.ops.aten.clone.default(expand, memory_format = torch.contiguous_format);  expand = None
-    view = torch.ops.aten.view.default(clone, [1, 32, 256, 128]);  clone = None
-    unsqueeze_1 = torch.ops.aten.unsqueeze.default(v, 2);  v = None
-    expand_1 = torch.ops.aten.expand.default(unsqueeze_1, [1, 8, 4, 256, 128]);  unsqueeze_1 = None
-    clone_1 = torch.ops.aten.clone.default(expand_1, memory_format = torch.contiguous_format);  expand_1 = None
-    view_1 = torch.ops.aten.view.default(clone_1, [1, 32, 256, 128]);  clone_1 = None
-    permute = torch.ops.aten.permute.default(view, [0, 1, 3, 2]);  view = None
-    mul_1 = torch.ops.aten.mul.Scalar(permute, 0.29730177875068026);  permute = None
-    expand_2 = torch.ops.aten.expand.default(mul, [1, 32, 256, 128]);  mul = None
-    view_2 = torch.ops.aten.view.default(expand_2, [32, 256, 128]);  expand_2 = None
-    expand_3 = torch.ops.aten.expand.default(mul_1, [1, 32, 128, 256]);  mul_1 = None
-    view_3 = torch.ops.aten.view.default(expand_3, [32, 128, 256]);  expand_3 = None
-    bmm = torch.ops.aten.bmm.default(view_2, view_3);  view_2 = view_3 = None
-    view_4 = torch.ops.aten.view.default(bmm, [1, 32, 256, 256]);  bmm = None
-    _softmax = torch.ops.aten._softmax.default(view_4, -1, False)
-    eq = torch.ops.aten.eq.Scalar(view_4, -inf);  view_4 = None
-    logical_not = torch.ops.aten.logical_not.default(eq);  eq = None
-    any_1 = torch.ops.aten.any.dim(logical_not, -1, True);  logical_not = None
-    logical_not_1 = torch.ops.aten.logical_not.default(any_1);  any_1 = None
-    full_like = torch.ops.aten.full_like.default(_softmax, 0, pin_memory = False, memory_format = torch.preserve_format)
-    where = torch.ops.aten.where.self(logical_not_1, full_like, _softmax);  logical_not_1 = full_like = _softmax = None
-    expand_4 = torch.ops.aten.expand.default(where, [1, 32, 256, 256]);  where = None
-    view_5 = torch.ops.aten.view.default(expand_4, [32, 256, 256]);  expand_4 = None
-    expand_5 = torch.ops.aten.expand.default(view_1, [1, 32, 256, 128]);  view_1 = None
-    view_6 = torch.ops.aten.view.default(expand_5, [32, 256, 128]);  expand_5 = None
-    bmm_1 = torch.ops.aten.bmm.default(view_5, view_6);  view_5 = view_6 = None
-    view_7 = torch.ops.aten.view.default(bmm_1, [1, 32, 256, 128]);  bmm_1 = None
-    permute_1 = torch.ops.aten.permute.default(view_7, [2, 0, 1, 3]);  view_7 = None
-    clone_2 = torch.ops.aten.clone.default(permute_1, memory_format = torch.contiguous_format);  permute_1 = None
-    permute_2 = torch.ops.aten.permute.default(clone_2, [1, 2, 0, 3]);  clone_2 = None
-    return (permute_2,)""",
+    mul_scalar = torch.ops.aten.mul.Scalar(q, 0.29730177875068026);  q = None
+    expand_default = torch.ops.aten.expand.default(mul_scalar, [1, 32, 256, 128]);  mul_scalar = None
+    unsqueeze_default = torch.ops.aten.unsqueeze.default(k, 2);  k = None
+    expand_default_1 = torch.ops.aten.expand.default(unsqueeze_default, [1, 8, 4, 256, 128]);  unsqueeze_default = None
+    clone_default = torch.ops.aten.clone.default(expand_default_1, memory_format = torch.contiguous_format);  expand_default_1 = None
+    unsqueeze_default_1 = torch.ops.aten.unsqueeze.default(v, 2);  v = None
+    expand_default_2 = torch.ops.aten.expand.default(unsqueeze_default_1, [1, 8, 4, 256, 128]);  unsqueeze_default_1 = None
+    clone_default_1 = torch.ops.aten.clone.default(expand_default_2, memory_format = torch.contiguous_format);  expand_default_2 = None
+    view_default = torch.ops.aten.view.default(expand_default, [32, 256, 128]);  expand_default = None
+    view_default_1 = torch.ops.aten.view.default(clone_default, [1, 32, 256, 128]);  clone_default = None
+    permute_default = torch.ops.aten.permute.default(view_default_1, [0, 1, 3, 2]);  view_default_1 = None
+    mul_scalar_1 = torch.ops.aten.mul.Scalar(permute_default, 0.29730177875068026);  permute_default = None
+    expand_default_3 = torch.ops.aten.expand.default(mul_scalar_1, [1, 32, 128, 256]);  mul_scalar_1 = None
+    view_default_2 = torch.ops.aten.view.default(clone_default_1, [1, 32, 256, 128]);  clone_default_1 = None
+    expand_default_4 = torch.ops.aten.expand.default(view_default_2, [1, 32, 256, 128]);  view_default_2 = None
+    view_default_3 = torch.ops.aten.view.default(expand_default_3, [32, 128, 256]);  expand_default_3 = None
+    bmm_default = torch.ops.aten.bmm.default(view_default, view_default_3);  view_default = view_default_3 = None
+    view_default_4 = torch.ops.aten.view.default(expand_default_4, [32, 256, 128]);  expand_default_4 = None
+    view_default_5 = torch.ops.aten.view.default(bmm_default, [1, 32, 256, 256]);  bmm_default = None
+    _softmax_default = torch.ops.aten._softmax.default(view_default_5, -1, False)
+    eq_scalar = torch.ops.aten.eq.Scalar(view_default_5, -inf);  view_default_5 = None
+    full_like_default = torch.ops.aten.full_like.default(_softmax_default, 0, pin_memory = False, memory_format = torch.preserve_format)
+    logical_not_default = torch.ops.aten.logical_not.default(eq_scalar);  eq_scalar = None
+    any_dim = torch.ops.aten.any.dim(logical_not_default, -1, True);  logical_not_default = None
+    logical_not_default_1 = torch.ops.aten.logical_not.default(any_dim);  any_dim = None
+    where_self = torch.ops.aten.where.self(logical_not_default_1, full_like_default, _softmax_default);  logical_not_default_1 = full_like_default = _softmax_default = None
+    expand_default_5 = torch.ops.aten.expand.default(where_self, [1, 32, 256, 256]);  where_self = None
+    view_default_6 = torch.ops.aten.view.default(expand_default_5, [32, 256, 256]);  expand_default_5 = None
+    bmm_default_1 = torch.ops.aten.bmm.default(view_default_6, view_default_4);  view_default_6 = view_default_4 = None
+    view_default_7 = torch.ops.aten.view.default(bmm_default_1, [1, 32, 256, 128]);  bmm_default_1 = None
+    return (view_default_7,)""",
             )
         # test backend check for invalid inputs
         error_type = (
@@ -17442,9 +19196,110 @@ def forward(self, q, k, v):
         expected_mask = torch.ones(3, 5, dtype=torch.bool).triu(diagonal=2)
         self.assertEqual(eager_out, expected_mask)
 
+    def test_quantile_export(self):
+        class QuantilePair(torch.nn.Module):
+            def __init__(self, noise=0.1):
+                super().__init__()
+                self.noise = noise
 
+            def forward(self, x):
+                q = torch.tensor(
+                    [self.noise, 1.0 - self.noise],
+                    device=x.device,
+                    dtype=x.dtype,
+                )
+                return torch.quantile(x, q, dim=-1, keepdim=True)
+
+        model = QuantilePair(noise=0.1)
+        x = torch.randn(1, 3200)
+        ep = export(model, (x,))
+        self.assertEqual(ep.module()(x), model(x))
+
+
+@instantiate_parametrized_tests
 @unittest.skipIf(not torchdynamo.is_dynamo_supported(), "dynamo isn't support")
 class TestOneOffModelExportResult(TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
+    @parametrize("sequence_first", [True, False])
+    @parametrize("dynamic", [False, True])
+    def test_cpu_flash_attention_projection_layout(self, sequence_first, dynamic):
+        from torch.nn.attention import sdpa_kernel, SDPBackend
+
+        class AttentionProjection(torch.nn.Module):
+            def __init__(self, sequence_first):
+                super().__init__()
+                self.sequence_first = sequence_first
+
+            def forward(self, q, k, v):
+                output = F.scaled_dot_product_attention(q, k, v)
+                if self.sequence_first:
+                    # MHA projects from (L, N, H, E).
+                    output = output.permute(2, 0, 1, 3)
+                else:
+                    # BERT-style attention projects from (N, L, H, E).
+                    output = output.transpose(1, 2)
+                return output.contiguous().view(
+                    q.shape[0] * q.shape[2], q.shape[1] * q.shape[3]
+                )
+
+        def inputs(batch, sequence, sequence_first):
+            if sequence_first:
+                query = torch.randn(sequence, batch, 4, 8).permute(1, 2, 0, 3)
+            else:
+                query = torch.randn(batch, sequence, 4, 8).transpose(1, 2)
+            return query, torch.randn_like(query), torch.randn_like(query)
+
+        with sdpa_kernel(SDPBackend.FLASH_ATTENTION):
+            model = AttentionProjection(sequence_first)
+            example_inputs = inputs(3, 5, sequence_first)
+            dynamic_shapes = None
+            if dynamic:
+                shape = {
+                    0: Dim("batch", min=2),
+                    2: Dim("sequence", min=2),
+                }
+                dynamic_shapes = (shape, shape, shape)
+            ep = export(model, example_inputs, dynamic_shapes=dynamic_shapes)
+            decomposed = ep.run_decompositions()
+            targets = {
+                node.target
+                for node in decomposed.graph.nodes
+                if node.op == "call_function"
+            }
+            self.assertNotIn(
+                torch.ops.aten.scaled_dot_product_attention.default, targets
+            )
+            self.assertNotIn(
+                torch.ops.aten._scaled_dot_product_flash_attention_for_cpu.default,
+                targets,
+            )
+            self.assertNotIn(torch.ops.aten.as_strided.default, targets)
+            self.assertNotIn(torch.ops.aten.as_strided_copy.default, targets)
+            self.assertEqual(
+                decomposed.module()(*example_inputs), model(*example_inputs)
+            )
+            if dynamic:
+                other_inputs = inputs(4, 7, sequence_first)
+                self.assertEqual(
+                    decomposed.module()(*other_inputs), model(*other_inputs)
+                )
+
+    def test_cpu_flash_attention_sym_batch_size(self):
+        from torch.nn.attention import sdpa_kernel, SDPBackend
+
+        class M(torch.nn.Module):
+            def forward(self, x, mask):
+                x = x[mask]
+                q = x.view(x.shape[0], x.shape[1], 4, 8).transpose(1, 2)
+                out = F.scaled_dot_product_attention(q, q, q).transpose(1, 2)
+                return out.contiguous().view(-1, 32)
+
+        inputs = (torch.randn(3, 5, 32), torch.tensor([True, False, True]))
+        with sdpa_kernel(SDPBackend.FLASH_ATTENTION):
+            ep = export(M(), inputs).run_decompositions()
+            self.assertEqual(ep.module()(*inputs), M()(*inputs))
+
     def test_scaled_dot_product_attention_cpu(self):
         """
         This test makes sure we are always getting the same decomposition result for SDPA.
@@ -17479,58 +19334,6 @@ class TestOneOffModelExportResult(TestCase):
         with torch.nn.attention.sdpa_kernel([SDPBackend.MATH]):
             ep = torch.export.export(ScaledDotProductAttention(), (q, k, v))
             ep.run_decompositions()
-
-    @skipIfCrossRef
-    @unittest.skipIf(
-        not PLATFORM_SUPPORTS_FLASH_ATTENTION,
-        "Can't run fused SDPA on this platform",
-    )
-    def test_scaled_dot_product_attention_cuda(self):
-        """
-        This test makes sure we are always getting the same decomposition result for SDPA.
-        As of now _scaled_dot_product_flash_attention is expected to show up in
-        export() result (GPU tensors are given). Currently there's no downstream
-        backend relies on this export result so if this test fails, feel free to
-        change it to the latest export() result.
-        """
-
-        class ScaledDotProductAttention(torch.nn.Module):
-            def __init__(self) -> None:
-                super().__init__()
-
-            def forward(self, q, k, v):
-                attn_output = F.scaled_dot_product_attention(
-                    q, k, v, None, dropout_p=0.0, is_causal=True
-                )
-                return attn_output
-
-        q = torch.randn(1, 16, 16, 64, dtype=torch.bfloat16, device="cuda")
-        k = torch.randn(1, 16, 16, 64, dtype=torch.bfloat16, device="cuda")
-        v = torch.randn(1, 16, 16, 64, dtype=torch.bfloat16, device="cuda")
-
-        ep = torch.export.export(
-            ScaledDotProductAttention(), (q, k, v)
-        ).run_decompositions()
-        code_str = """\
-def forward(self, q, k, v):
-    _scaled_dot_product_flash_attention = torch.ops.aten._scaled_dot_product_flash_attention.default(q, k, v, 0.0, True, scale = 0.125);  q = k = v = None
-    getitem = _scaled_dot_product_flash_attention[0];  _scaled_dot_product_flash_attention = None
-    return (getitem,)"""
-        try:
-            self.assertExpectedInline(
-                ep.graph_module.code.strip(),
-                code_str,
-            )
-        except AssertionError:
-            code_str = """\
-def forward(self, q, k, v):
-    _scaled_dot_product_cudnn_attention = torch.ops.aten._scaled_dot_product_cudnn_attention.default(q, k, v, None, False, 0.0, True);  q = k = v = None
-    getitem = _scaled_dot_product_cudnn_attention[0];  _scaled_dot_product_cudnn_attention = None
-    return (getitem,)"""
-            self.assertExpectedInline(
-                ep.graph_module.code.strip(),
-                code_str,
-            )
 
     def test_int_list_output(self):
         class M(torch.nn.Module):
@@ -17664,10 +19467,10 @@ def forward(self, q, k, v):
             gm.code.strip(),
             """\
 def forward(self, x):
-    add = torch.ops.aten.add.Tensor(x, x);  x = None
-    mul = torch.ops.aten.mul.Tensor(add, add)
-    add_1 = torch.ops.aten.add.Tensor(mul, mul);  mul = None
-    return (add, add_1)""",
+    add_tensor = torch.ops.aten.add.Tensor(x, x);  x = None
+    mul_tensor = torch.ops.aten.mul.Tensor(add_tensor, add_tensor)
+    add_tensor_1 = torch.ops.aten.add.Tensor(mul_tensor, mul_tensor);  mul_tensor = None
+    return (add_tensor, add_tensor_1)""",
         )
 
     def test_print_graph_signature(self):
@@ -17690,7 +19493,7 @@ b_buf: BUFFER target='buf' persistent=True
 x: USER_INPUT
 
 # outputs
-add: USER_OUTPUT""",
+add_tensor: USER_OUTPUT""",
         )
 
         ep = ep.run_decompositions({})
@@ -17702,35 +19505,40 @@ b_buf: BUFFER target='buf' persistent=True
 x: USER_INPUT
 
 # outputs
-add_1: BUFFER_MUTATION target='buf'
-add: USER_INPUT_MUTATION target='x'
-add_2: USER_OUTPUT""",
+add_tensor_1: BUFFER_MUTATION target='buf'
+add_tensor: USER_INPUT_MUTATION target='x'
+add_tensor_2: USER_OUTPUT""",
         )
 
-    @unittest.skipIf(not TEST_TRANSFORMERS, "No transformers")
     def test_hf_logging_logger(self):
-        import transformers
+        # Replicate the HF transformers logging pattern (stdlib logging.Logger
+        # with a monkey-patched warning_once) without importing transformers,
+        # whose import can hang in CI on HF Hub I/O.
+        @functools.lru_cache(None)
+        def warning_once(self, *args, **kwargs):
+            self.warning(*args, **kwargs)
 
-        logger = transformers.utils.logging.get_logger(__name__)
+        with patch.object(logging.Logger, "warning_once", warning_once, create=True):
+            logger = logging.getLogger(__name__)
 
-        class M(torch.nn.Module):
-            def forward(self, x):
-                logger.warning_once("start")
-                x1 = x + x
-                x2 = x1 * x1
-                x3 = x2 + x2
-                return (x1, x3)
+            class M(torch.nn.Module):
+                def forward(self, x):
+                    logger.warning_once("start")
+                    x1 = x + x
+                    x2 = x1 * x1
+                    x3 = x2 + x2
+                    return (x1, x3)
 
-        gm = export(M(), (torch.randn(3, 3),)).graph_module
-        self.assertExpectedInline(
-            gm.code.strip(),
-            """\
+            gm = export(M(), (torch.randn(3, 3),)).graph_module
+            self.assertExpectedInline(
+                gm.code.strip(),
+                """\
 def forward(self, x):
-    add = torch.ops.aten.add.Tensor(x, x);  x = None
-    mul = torch.ops.aten.mul.Tensor(add, add)
-    add_1 = torch.ops.aten.add.Tensor(mul, mul);  mul = None
-    return (add, add_1)""",
-        )
+    add_tensor = torch.ops.aten.add.Tensor(x, x);  x = None
+    mul_tensor = torch.ops.aten.mul.Tensor(add_tensor, add_tensor)
+    add_tensor_1 = torch.ops.aten.add.Tensor(mul_tensor, mul_tensor);  mul_tensor = None
+    return (add_tensor, add_tensor_1)""",
+            )
 
     def test_warning(self):
         class M(torch.nn.Module):
@@ -17745,8 +19553,8 @@ def forward(self, x):
             gm.code.strip(),
             """\
 def forward(self, x):
-    add = torch.ops.aten.add.Tensor(x, x);  x = None
-    return (add,)""",
+    add_tensor = torch.ops.aten.add.Tensor(x, x);  x = None
+    return (add_tensor,)""",
         )
 
     def test_logging_logger(self):
@@ -17768,10 +19576,10 @@ def forward(self, x):
             gm.code.strip(),
             """\
 def forward(self, x):
-    add = torch.ops.aten.add.Tensor(x, x);  x = None
-    mul = torch.ops.aten.mul.Tensor(add, add)
-    add_1 = torch.ops.aten.add.Tensor(mul, mul);  mul = None
-    return (add, add_1)""",
+    add_tensor = torch.ops.aten.add.Tensor(x, x);  x = None
+    mul_tensor = torch.ops.aten.mul.Tensor(add_tensor, add_tensor)
+    add_tensor_1 = torch.ops.aten.add.Tensor(mul_tensor, mul_tensor);  mul_tensor = None
+    return (add_tensor, add_tensor_1)""",
         )
 
     def test_constant_fqn(self):
@@ -17961,22 +19769,6 @@ def forward(self, x):
             len(list(new_ep.graph.nodes)[-1].args[0]), len(signature.output_specs)
         )
 
-    @requires_cuda_and_triton
-    def test_assert_tensor_metadata_device_index(self):
-        class N(torch.nn.Module):
-            def __init__(self):
-                super().__init__()
-
-            def forward(self, x, y):
-                x = x.float()
-                y = y.float()
-                return x + y
-
-        inp = (torch.randn(3, device="cuda"), torch.randn(3, device="cuda"))
-        ep = export(N(), inp)
-        ep = move_to_device_pass(ep, {"cuda:0": "cuda"})
-        ep.module()(torch.randn(3, device="cuda:0"), torch.randn(3, device="cuda:0"))
-
     @unittest.skipIf(not HAS_TORCHREC, "only run when there is torchrec imported")
     def test_torchrec_jagged_tensor(self):
         class Foo(torch.nn.Module):
@@ -17998,7 +19790,7 @@ def forward(self, x):
             self.assertWarnsRegex(
                 UserWarning,
                 "While exporting, we found certain side effects happened in the model.forward. "
-                "Here are the list of potential sources you can double check: \[\"L\['jt'\]\"\]",
+                "Here are the list of potential sources you can double check: \\[\"L\\['jt'\\]\"\\]",
             ),
             torch._export.config.patch(use_new_tracer_experimental=False),
         ):
@@ -18085,10 +19877,173 @@ def forward(self, x):
         exported_param_names = [name for name, _ in gm.named_parameters()]
         self.assertEqual(original_param_names, exported_param_names)
 
+    def test_run_decompositions_tensor_list_list(self):
+        """run_decompositions should work for custom ops with List[List[Tensor]] args.
+
+        The C++ Functionalize fallback kernel now handles nested list arguments
+        (Tensor[][]) by recursively unwrapping/wrapping functional tensors.
+        """
+        with torch.library._scoped_library("test_tll", "DEF") as lib:
+            lib.define(
+                "merge_op(Tensor[][] nested, Tensor[] flat, int[] weights)"
+                " -> (Tensor[], Tensor)",
+                tags=[torch.Tag.pt2_compliant_tag],
+            )
+
+            @torch.library.impl("test_tll::merge_op", "cpu", lib=lib)
+            def merge_op_cpu(nested, flat, weights):
+                out = [nested[i][0] + flat[i] for i in range(len(flat))]
+                combined = torch.cat([f.unsqueeze(0) for f in flat], dim=0).sum(dim=0)
+                return out, combined
+
+            @torch.library.register_fake("test_tll::merge_op")
+            def merge_op_fake(nested, flat, weights):
+                out = [torch.empty_like(flat[i]) for i in range(len(flat))]
+                combined = torch.empty_like(flat[0])
+                return out, combined
+
+            class M(torch.nn.Module):
+                def forward(self, a, b, c, d):
+                    return torch.ops.test_tll.merge_op([[a, b], [c, d]], [a, c], [1, 2])
+
+            m = M()
+            a, b, c, d = (torch.randn(3, 4) for _ in range(4))
+            ep = export(m, (a, b, c, d))
+            ep2 = ep.run_decompositions({})
+            eager_out = m(a, b, c, d)
+            decomp_out = ep2.module()(a, b, c, d)
+            self.assertEqual(len(eager_out[0]), len(decomp_out[0]))
+            for e, d_ in zip(eager_out[0], decomp_out[0]):
+                self.assertEqual(e, d_)
+            self.assertEqual(eager_out[1], decomp_out[1])
+
+
+@unittest.skipIf(not torchdynamo.is_dynamo_supported(), "dynamo isn't support")
+class TestExportDevice(TorchTestCase):
+    # Not the Dynamo TestCase: instantiate_device_type_tests calls setUpClass at
+    # import time, and the Dynamo TestCase enters a config.patch there that is
+    # never exited, which would leak into every other test in this file.
+    hw_classification = HardwareClassification.ACCELERATOR
+
+    @onlyAccelerator
+    def test_non_strict_export_distribution_validation(self, device):
+        # Runs in a subprocess so a device-side assert triggered by the
+        # distribution constraint check cannot poison this process.
+        script = f"""\
+import torch
+
+
+class NormalMean(torch.nn.Module):
+    def forward(self, scale):
+        return torch.distributions.Normal(torch.zeros_like(scale), scale).mean
+
+
+scale = torch.ones(2, 3, device="{device}")
+ep = torch.export.export(NormalMean(), (scale,), strict=False)
+try:
+    ep.module()(-scale)
+except RuntimeError as exc:
+    if "Expected parameter to satisfy its distribution constraint" not in str(exc):
+        raise
+else:
+    raise AssertionError("invalid scale did not raise")
+torch.ones(1, device="{device}")
+torch.accelerator.synchronize()
+"""
+        result = subprocess.run(
+            [sys.executable, "-c", script], capture_output=True, text=True, timeout=60
+        )
+        self.assertEqual(result.returncode, 0, msg=result.stdout + result.stderr)
+
+    @onlyAccelerator
+    def test_assert_tensor_metadata_device_index(self, device):
+        class N(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+
+            def forward(self, x, y):
+                x = x.float()
+                y = y.float()
+                return x + y
+
+        # The pass drops the device index, so the metadata asserts baked into the
+        # graph must still accept an indexed device at runtime.
+        inp = (torch.randn(3, device=device), torch.randn(3, device=device))
+        ep = export(N(), inp)
+        ep = move_to_device_pass(ep, {device: torch.device(device).type})
+        ep.module()(torch.randn(3, device=device), torch.randn(3, device=device))
+
+    @onlyAccelerator
+    @skipIfCrossRef
+    @torch._dynamo.config.patch(canonicalize_output_graph_node_order=True)
+    @unittest.skipIf(
+        not PLATFORM_SUPPORTS_FLASH_ATTENTION,
+        "Can't run fused SDPA on this platform",
+    )
+    def test_scaled_dot_product_attention_gpu(self, device):
+        """
+        This test makes sure we are always getting the same decomposition result for SDPA.
+        As of now a fused SDPA op is expected to show up in export() result (GPU
+        tensors are given); which one depends on the backend. Currently there's no
+        downstream backend relies on this export result so if this test fails, feel
+        free to change it to the latest export() result.
+        """
+
+        class ScaledDotProductAttention(torch.nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+
+            def forward(self, q, k, v):
+                attn_output = F.scaled_dot_product_attention(
+                    q, k, v, None, dropout_p=0.0, is_causal=True
+                )
+                return attn_output
+
+        q = torch.randn(1, 16, 16, 64, dtype=torch.bfloat16, device=device)
+        k = torch.randn(1, 16, 16, 64, dtype=torch.bfloat16, device=device)
+        v = torch.randn(1, 16, 16, 64, dtype=torch.bfloat16, device=device)
+
+        ep = torch.export.export(
+            ScaledDotProductAttention(), (q, k, v)
+        ).run_decompositions()
+        # Which fused SDPA op survives decomposition is a property of the backend
+        # (flash or cuDNN on CUDA, the overrideable fused op on XPU), so compare
+        # against the golden graph for whichever op actually shows up.
+        expected_graphs = {
+            "_scaled_dot_product_flash_attention": """\
+def forward(self, q, k, v):
+    _scaled_dot_product_flash_attention_default = torch.ops.aten._scaled_dot_product_flash_attention.default(q, k, v, 0.0, True, scale = 0.125);  q = k = v = None
+    getitem = _scaled_dot_product_flash_attention_default[0];  _scaled_dot_product_flash_attention_default = None
+    return (getitem,)""",  # noqa: B950
+            "_scaled_dot_product_cudnn_attention": """\
+def forward(self, q, k, v):
+    _scaled_dot_product_cudnn_attention_default = torch.ops.aten._scaled_dot_product_cudnn_attention.default(q, k, v, None, False, 0.0, True);  q = k = v = None
+    getitem = _scaled_dot_product_cudnn_attention_default[0];  _scaled_dot_product_cudnn_attention_default = None
+    return (getitem,)""",  # noqa: B950
+            "_scaled_dot_product_fused_attention_overrideable": """\
+def forward(self, q, k, v):
+    _scaled_dot_product_fused_attention_overrideable_default = torch.ops.aten._scaled_dot_product_fused_attention_overrideable.default(q, k, v, None, 0.0, True);  q = k = v = None
+    getitem = _scaled_dot_product_fused_attention_overrideable_default[0];  _scaled_dot_product_fused_attention_overrideable_default = None
+    return (getitem,)""",  # noqa: B950
+        }
+        code = ep.graph_module.code.strip()
+        matched = next((op for op in expected_graphs if op in code), None)
+        self.assertIsNotNone(
+            matched, f"no fused SDPA op in the decomposed graph:\n{code}"
+        )
+        self.assertExpectedInline(code, expected_graphs[matched])
+
+
+instantiate_device_type_tests(TestExportDevice, globals(), allow_xpu=True)
+
 
 @unittest.skipIf(not torchdynamo.is_dynamo_supported(), "dynamo doesn't support")
+@unittest.skipIf(IS_MACOS, "non-portable load_library call used in test")
 class TestExportCustomClass(TorchTestCase):
+    hw_classification = HardwareClassification.GENERIC
+
     def setUp(self):
+        super().setUp()
         load_torchbind_test_lib()
 
     def test_lift_custom_obj(self):
@@ -18132,7 +20087,8 @@ class TestExportCustomClass(TorchTestCase):
 
         constants = lift_constants_pass(ep.graph_module, ep.graph_signature, {})
         for k, v in constants.items():
-            assert k not in ep.constants
+            if k in ep.constants:
+                raise AssertionError(f"Key {k} already exists in ep.constants")
             ep._constants[k] = v
         serialized_vals = serialize(ep)
         deserialized_ep = deserialize(serialized_vals)
@@ -18165,7 +20121,7 @@ class TestExportCustomClass(TorchTestCase):
         class Mod(torch.nn.Module):
             def __init__(self):
                 super().__init__()
-                self.add_mod = torch.jit.script(Add())._c
+                self.add_mod = torch.jit._script.script(Add())._c
 
             def forward(self, x, y):
                 return self.add_mod.forward(x, y)
@@ -18278,13 +20234,9 @@ def forward(self, x, mask):
     _assert_scalar_default = torch.ops.aten._assert_scalar.default(ge, "Runtime assertion failed for expression u0 >= 0 on node 'ge'");  ge = _assert_scalar_default = None
     le = sym_size_int_1 <= 1188864
     _assert_scalar_default_1 = torch.ops.aten._assert_scalar.default(le, "Runtime assertion failed for expression u0 <= 1188864 on node 'le'");  le = _assert_scalar_default_1 = None
-    mod = sym_size_int_1 % 1548
+    mod = sym_size_int_1 % 1548;  sym_size_int_1 = None
     eq_2 = mod == 0;  mod = None
     _assert_scalar_default_2 = torch.ops.aten._assert_scalar.default(eq_2, "Runtime assertion failed for expression Eq(Mod(u0, 1548), 0) on node 'eq_2'");  eq_2 = _assert_scalar_default_2 = None
-    floordiv = sym_size_int_1 // 1548
-    mul_2 = 1548 * floordiv;  floordiv = None
-    eq_3 = sym_size_int_1 == mul_2;  sym_size_int_1 = mul_2 = None
-    _assert_scalar_default_3 = torch.ops.aten._assert_scalar.default(eq_3, "Runtime assertion failed for expression Eq(u0, 1548*((u0//1548))) on node 'eq_3'");  eq_3 = _assert_scalar_default_3 = None
     view = torch.ops.aten.view.default(masked_select, [-1, 1548]);  masked_select = None
     add = torch.ops.aten.add.Tensor(view, 1);  view = None
     return (add,)""",
@@ -18312,6 +20264,22 @@ def forward(self, x, y):
     return (select,)""",
             ignore_empty_lines=True,
         )
+
+    def test_scalar_tensor_index(self):
+        class MyModel(torch.nn.Module):
+            def forward(self, x, y):
+                return x[y]
+
+        x = torch.randn((3, 4))
+        for dtype in (torch.int8, torch.int16, torch.int32, torch.int64):
+            with self.subTest(dtype=dtype):
+                y = torch.tensor(1, dtype=dtype)
+                traced = export(MyModel(), (x, y))
+                y2 = torch.tensor(2, dtype=dtype)
+                self.assertEqual(
+                    traced.module()(x, y2),
+                    MyModel()(x, y2),
+                )
 
     def test_is_fx_tracing(self):
         class M(torch.nn.Module):
@@ -18388,6 +20356,20 @@ def forward(self, x, y):
             export_result = exported.module()(boundaries)
             self.assertEqual(eager_result, export_result)
             self.assertEqual(export_result.dtype, expected_dtype)
+
+    def test_constant_pad_nd_run_decompositions(self):
+        # Regression test for https://github.com/pytorch/pytorch/issues/167068
+        # constant_pad_nd's ref decomposition must be fully functional so that
+        # run_decompositions (used by ONNX dynamo export) doesn't trip
+        # assert_functional_graph.
+        class Pad(torch.nn.Module):
+            def forward(self, x):
+                return F.pad(x, (0, 0, 0, 240, 0, 0))
+
+        ep = export(Pad(), (torch.randn(1, 16, 64),), strict=False)
+        decomposed = ep.run_decompositions(decomposition_table)
+        result = decomposed.module()(torch.randn(1, 16, 64))
+        self.assertEqual(result.shape, (1, 256, 64))
 
 
 if __name__ == "__main__":

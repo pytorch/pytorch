@@ -7,6 +7,7 @@
 #include <ATen/core/jit_type.h>
 #include <ATen/core/type_factory.h>
 #include <c10/util/Exception.h>
+#include <c10/util/irange.h>
 
 namespace c10 {
 
@@ -37,17 +38,18 @@ std::string DynamicType::str() const {
   }
   std::string ret = "Dynamic<";
   ret += std::to_string(static_cast<DynamicTypeBits>(tag_));
-  ret += ">";
+  ret += '>';
   if (tag_ != Tag::Class && !arguments_.elems.empty()) {
-    ret += "[";
+    ret += '[';
     for (const auto& arg : arguments_.elems) {
       if (arg.label) {
-        ret += *arg.label + ":";
+        ret += *arg.label;
+        ret += ':';
       }
       ret += arg.ty->str();
-      ret += ",";
+      ret += ',';
     }
-    ret += "]";
+    ret += ']';
   }
   return ret;
 }
@@ -64,7 +66,7 @@ DynamicType::Arguments::Arguments(
     c10::ArrayRef<TypePtr> args)
     : Arguments(args) {
   TORCH_INTERNAL_ASSERT(names.size() == args.size());
-  for (size_t i = 0; i < args.size(); i++) {
+  for (const auto i : c10::irange(args.size())) {
     elems[i].label = std::string{names[i]};
   }
 }
@@ -226,8 +228,7 @@ TypeKind DynamicType::dynamicKind() const {
     // resolve to integers
 #undef CASE_TYPE
     default:
-      TORCH_INTERNAL_ASSERT_DEBUG_ONLY(false);
-      return TypeKind::AnyType;
+      TORCH_INTERNAL_ASSERT_FALSE_OR_RETURN(TypeKind::AnyType);
   }
 }
 
@@ -310,8 +311,7 @@ TypePtr DynamicType::fallback() const {
     case Tag::Any:
       return AnyType::get();
   }
-  TORCH_INTERNAL_ASSERT_DEBUG_ONLY(false);
-  return nullptr;
+  TORCH_INTERNAL_ASSERT_FALSE_OR_RETURN(nullptr);
 }
 
 bool DynamicType::LabeledDynamicType::isSubtypeOf(
@@ -372,8 +372,7 @@ DynamicTypePtr ivalue::TupleTypeFactory<c10::DynamicType>::create(
 
 DynamicTypePtr ivalue::TupleTypeFactory<c10::DynamicType>::fallback(
     const Type& /*unused*/) {
-  TORCH_INTERNAL_ASSERT_DEBUG_ONLY(false);
-  return nullptr;
+  TORCH_INTERNAL_ASSERT_FALSE_OR_RETURN(nullptr);
 }
 
 TORCH_API TupleTypePtr ivalue::TupleTypeFactory<TupleType>::fallback(

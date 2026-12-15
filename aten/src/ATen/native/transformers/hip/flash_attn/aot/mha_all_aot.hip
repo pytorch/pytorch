@@ -80,29 +80,71 @@ void check_gpu_arch(hipStream_t stream) {
 }
 
 std::tuple<bool, int, int>
-calculate_swa(std::optional<int64_t> window_size_left,
-              std::optional<int64_t> window_size_right,
+calculate_swa(int window_size_left,
+              int window_size_right,
               int max_seqlen_q,
               int max_seqlen_k,
-              bool is_causal) {
+              bool is_causal,
+              bool is_varlen) {
+  // Every negative window size is treated as -1. A lone -1 side is not
+  // unbounded: FA2 substitutes max_seqlen_k for it (left = -1 with right = 0
+  // is plain causal instead), and so does the AOTriton >= 0.15 branch below.
 #if AOTRITON_V3_API  // SWA is exposed through V3 API
-  bool needs_swa = false;
   using aotriton::v3::flash::WindowValue;
-  // Default values when std::optional window_size_left/right have no value
+#if AOTRITON_PRINCIPAL_DIAGONAL_API
+  // Normalize the window exactly as the CUDA build does (FA2, flash_api.cpp:
+  // mha_fwd, mha_varlen_fwd, mha_bwd, mha_varlen_bwd and set_params_fprop), so
+  // both mask the same keys. Below, any negative side counts as -1. In varlen,
+  // max_seqlen_k is used here, while the diagonal is placed per sequence.
+  int left = window_size_left;
+  int right = window_size_right;
+  if (left >= max_seqlen_k) { left = -1; }
+  if (right >= max_seqlen_k) { right = -1; }
+  if (is_causal) { right = 0; }
+  if (left < 0 && right < 0) {
+    return std::make_tuple(false, 0, 0);
+  }
+  if (left < 0 && right == 0) {
+    // Bottom-right causal; a window only if the caller did not say is_causal.
+    return std::make_tuple(!is_causal,
+                           static_cast<int>(WindowValue::BottomRightAligned),
+                           static_cast<int>(WindowValue::BottomRightAligned));
+  }
+  // FA2 stands in max_seqlen_k for the unbounded side. That is not unbounded on
+  // the right: the first rows of a sequence with seqlen_q > max_seqlen_k + 1
+  // lose keys, and a right side >= max_seqlen_k is dropped above even where it
+  // did exclude keys. The CUDA build behaves so, hence this build too.
+  if (left < 0) { left = max_seqlen_k; }
+  if (right < 0) { right = max_seqlen_k; }
+  auto [window_left, window_right] =
+      sdp::aotriton_adapter::bottom_right_window(left,
+                                                 right,
+                                                 max_seqlen_q,
+                                                 max_seqlen_k,
+                                                 is_varlen);
+  return std::make_tuple(true, window_left, window_right);
+#else
+  bool needs_swa = false;
+  // Default values for an unbounded (negative) side
   int window_left = max_seqlen_q;
   int window_right = max_seqlen_k;
   if (is_causal) {
     window_left = WindowValue::BottomRightAligned;
     window_right = WindowValue::BottomRightAligned;
   }
-  if (window_size_left.has_value() || window_size_right.has_value()) {
+  if (window_size_left >= 0 || window_size_right >= 0) {
     needs_swa = true;
-    window_left = window_size_left.value_or(window_left);
-    window_right = window_size_right.value_or(window_right);
+    if (window_size_left >= 0) {
+      window_left = window_size_left;
+    }
+    if (window_size_right >= 0) {
+      window_right = window_size_right;
+    }
   }
   return std::make_tuple(needs_swa, window_left, window_right);
+#endif
 #else
-  if (window_size_left.has_value() || window_size_right.has_value()) {
+  if (window_size_left >= 0 || window_size_right >= 0) {
     TORCH_WARN_ONCE("Current AOTriton does not support sliding window attention (SWA)."
                     " Both window_size_left and window_size_right will be ignored."
                     " Re-compile PyTorch with AOTriton >= 0.10b to enable SWA support.");
@@ -157,8 +199,8 @@ mha_fwd_aot(const at::Tensor &q,         // batch_size x seqlen_q x num_heads x 
             const float p_dropout,
             const float softmax_scale,
             bool is_causal,
-            std::optional<int64_t> window_size_left,
-            std::optional<int64_t> window_size_right,
+            int window_size_left,
+            int window_size_right,
             const bool return_softmax,
             const std::optional<at::Generator>& gen_) {
   auto stream = at::cuda::getCurrentCUDAStream().stream();
@@ -185,7 +227,6 @@ mha_fwd_aot(const at::Tensor &q,         // batch_size x seqlen_q x num_heads x 
   const int head_size_og = sizes[3];
   const int seqlen_k = k.size(1);
   const int num_heads_k = k.size(2);
-  TORCH_CHECK(batch_size > 0, "batch size must be positive");
   TORCH_CHECK(head_size_og % 8 == 0, "head_size must be a multiple of 8, this is ensured by padding!");
   TORCH_CHECK(head_size_og <= 512, "FlashAttention on ROCm forward only supports head dimension at most 512");
   TORCH_CHECK(num_heads % num_heads_k == 0, "Number of heads in key/value must divide number of heads in query");
@@ -239,7 +280,8 @@ mha_fwd_aot(const at::Tensor &q,         // batch_size x seqlen_q x num_heads x 
                                                               window_size_right,
                                                               seqlen_q,
                                                               seqlen_k,
-                                                              is_causal);
+                                                              is_causal,
+                                                              false);
 #if AOTRITON_V3_API
   const bool uses_swa = needs_swa;
 #else
@@ -256,9 +298,15 @@ mha_fwd_aot(const at::Tensor &q,         // batch_size x seqlen_q x num_heads x 
     atomic_counter = at::zeros({1}, opts.dtype(at::kInt));
   }
 
-  hipError_t err; // TODO: Error handling
-  using aotriton::v2::flash::attn_fwd;
-  using sdp::aotriton_adapter::mk_aotensor;
+  // An empty batch has no work: the tensors allocated above are already the correct
+  // empty result, so skip the launch rather than reject it.
+  if (batch_size == 0) {
+    return {out, q_padded, k_padded, v_padded,
+            M.view({batch_size, num_heads, seqlen_q}), seed_t, offset_t, softmax_fa_t};
+  }
+
+  using sdp::aotriton_adapter::mk_input_aotensor;
+  using sdp::aotriton_adapter::mk_output_aotensor;
   using sdp::aotriton_adapter::mk_aoscalartensor;
   using sdp::aotriton_adapter::mk_philoxtensor;
   using sdp::aotriton_adapter::mk_atomictensor;
@@ -270,56 +318,42 @@ mha_fwd_aot(const at::Tensor &q,         // batch_size x seqlen_q x num_heads x 
   auto seed_output = mk_philoxtensor(use_philox_state ? seed_t.data_ptr<int64_t>() : nullptr);
   auto offset_output = mk_philoxtensor(use_philox_state ? offset_t.data_ptr<int64_t>() : nullptr);
   auto persistent_counter = mk_atomictensor(is_causal ? atomic_counter.data_ptr<int32_t>() : nullptr);
-  if (uses_swa || AOTRITON_ALWAYS_V3_API) {
-#if AOTRITON_V3_API
-    using aotriton::v3::flash::CausalType;
-    using aotriton::v3::flash::VarlenType;
-    aotriton::v3::flash::attn_fwd_params params;
-    params.Q = mk_aotensor(q_t, "q");
-    params.K = mk_aotensor(k_t, "k");
-    params.V = mk_aotensor(v_t, "v");
-    params.Sm_scale = softmax_scale;
-    params.L = mk_aotensor<2>(M, "M");
-    params.Out = mk_aotensor(output_t, "Out");
-    params.Max_seqlen_q = seqlen_q;    // Unused if cu_seqlens_q is empty
-    params.Max_seqlen_k = seqlen_k;    // Unused if cu_seqlens_k is empty
-    params.dropout_p = p_dropout;
-    params.philox_seed_ptr = seed;
-    params.philox_offset1 = offset1;
-    params.philox_offset2 = offset2;
-    params.philox_seed_output = seed_output;
-    params.philox_offset_output = offset_output;
-    params.encoded_softmax = mk_aotensor(softmax_fa_t, "encoded_softmax");
-    params.persistent_atomic_counter = persistent_counter;
-    params.causal_type = is_causal ? CausalType::WindowedAttention : CausalType::None;
-    params.varlen_type = VarlenType::None;
-    params.window_left = window_left;
-    params.window_right = window_right;
-    err = aotriton::v3::flash::attn_fwd(params,
-                                        aotriton::v3::flash::attn_fwd_params::kVersion,
-                                        stream);
+  using aotriton::v3::flash::CausalType;
+  aotriton::v3::flash::attn_fwd_params params;
+  params.Q = mk_input_aotensor(q_t, "q");
+  params.K = mk_input_aotensor(k_t, "k");
+  params.V = mk_input_aotensor(v_t, "v");
+  params.Sm_scale = softmax_scale;
+  params.L = mk_output_aotensor<2>(M, "M");
+  params.Out = mk_output_aotensor(output_t, "Out");
+  params.Max_seqlen_q = seqlen_q;    // Unused if seqinfo_q0 is empty
+  params.Max_seqlen_k = seqlen_k;    // Unused if seqinfo_k0 is empty
+  params.dropout_p = p_dropout;
+  params.philox_seed_ptr = seed;
+  params.philox_offset1 = offset1;
+  params.philox_offset2 = offset2;
+  params.philox_seed_output = seed_output;
+  params.philox_offset_output = offset_output;
+  params.encoded_softmax = mk_output_aotensor(softmax_fa_t, "encoded_softmax");
+  params.persistent_atomic_counter = persistent_counter;
+  params.causal_type = is_causal ? CausalType::WindowedAttention : CausalType::None;
+#if !AOTRITON_VARLEN_BITS_API
+  params.varlen_type = aotriton::v3::flash::VarlenType::None;
 #endif
-  } else {
-    err = attn_fwd(mk_aotensor(q_t, "q"),
-                   mk_aotensor(k_t, "k"),
-                   mk_aotensor(v_t, "v"),
-                   empty_bias,
-                   softmax_scale,
-                   mk_aotensor<2>(M, "M"),
-                   mk_aotensor(output_t, "Out"),
-                   p_dropout,
-                   seed,
-                   offset1,
-                   offset2,
-                   seed_output,
-                   offset_output,
-                   mk_aotensor(softmax_fa_t, "encoded_softmax"),
-                   is_causal,
-                   persistent_counter,
-                   stream);
-  }
-
-  return {out, q_padded, k_padded, v_padded, M.view({batch_size, num_heads, seqlen_q}), seed_t, offset_t, softmax_fa_t};
+  params.window_left = window_left;
+  params.window_right = window_right;
+  AT_CUDA_CHECK(aotriton::v3::flash::attn_fwd(
+      params, aotriton::v3::flash::attn_fwd_params::kVersion, stream));
+  // Note: These are propagated up to the return of mha_fwd(). comments
+  //       represent the assignments at that level
+  return {out,          // output
+          q_padded,     // q_padded
+          k_padded,     // k_padded
+          v_padded,     // v_padded
+          M.view({batch_size, num_heads, seqlen_q}),   // logsumexp
+          seed_t,       // philox_seed
+          offset_t,     // philox_offset
+          softmax_fa_t};// debug_attn_mask
 }
 
 std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor>
@@ -338,16 +372,15 @@ mha_varlen_fwd_aot(const at::Tensor &q,  // total_q x num_heads x head_size, tot
                const float softmax_scale,
                const bool zero_tensors,
                bool is_causal,
-               std::optional<int64_t> window_size_left,
-               std::optional<int64_t> window_size_right,
+               int window_size_left,
+               int window_size_right,
                const bool return_softmax,
                const std::optional<at::Generator>& gen_) {
-  TORCH_CHECK(!seqused_k.has_value(), "[ROCm] mha_varlen_fwd: seqused_k must be nullopt");
   const bool paged_KV = block_table_.has_value();
   TORCH_CHECK(!paged_KV, "[ROCm] mha_varlen_fwd: block_table_ must be nullopt");
   TORCH_CHECK(!alibi_slopes_.has_value(), "[ROCm] mha_varlen_fwd: alibi_slopes_ must be nullopt");
 
-  at::cuda::CUDAGuard device_guard{(char)q.get_device()};
+  at::cuda::CUDAGuard device_guard{q.get_device()};
   auto stream = at::cuda::getCurrentCUDAStream().stream();
   check_gpu_arch(stream);
 
@@ -393,6 +426,14 @@ mha_varlen_fwd_aot(const at::Tensor &q,  // total_q x num_heads x head_size, tot
   CHECK_SHAPE(v, total_k, num_heads_k, head_size_og);
   CHECK_SHAPE(cu_seqlens_q, batch_size + 1);
   CHECK_SHAPE(cu_seqlens_k, batch_size + 1);
+  if (seqused_k.has_value()) {
+    // Handed to the kernel as-is, so its layout is load-bearing.
+    const auto& seqused = seqused_k.value();
+    TORCH_CHECK(seqused.dtype() == at::kInt, "seqused_k must have dtype int32");
+    CHECK_DEVICE(seqused);
+    CHECK_CONTIGUOUS(seqused);
+    CHECK_SHAPE(seqused, batch_size);
+  }
 
   // AOTriton's varlen API needs input shapes be
   // (1, num_heads, total sequence length, head dimension)
@@ -417,8 +458,13 @@ mha_varlen_fwd_aot(const at::Tensor &q,  // total_q x num_heads x head_size, tot
 
   auto opts = q.options();
 
+#if AOTRITON_COMPACT_VARLEN_LSE
+  auto softmax_lse = at::empty({num_heads, total_q}, opts.dtype(at::kFloat));
+  at::Tensor M = softmax_lse;
+#else
   auto softmax_lse = at::empty({batch_size, num_heads, max_seqlen_q}, opts.dtype(at::kFloat));
   at::Tensor M = softmax_lse.view({batch_size * num_heads, max_seqlen_q});
+#endif
   at::Tensor softmax_fa_t;
   // Only return softmax if there's dropout to reduce compilation time
   if (return_softmax) {
@@ -440,7 +486,8 @@ mha_varlen_fwd_aot(const at::Tensor &q,  // total_q x num_heads x head_size, tot
                                                               window_size_right,
                                                               max_seqlen_q,
                                                               max_seqlen_k,
-                                                              is_causal);
+                                                              is_causal,
+                                                              true);
 #if AOTRITON_V3_API
   const bool uses_swa = needs_swa;
 #else
@@ -456,9 +503,8 @@ mha_varlen_fwd_aot(const at::Tensor &q,  // total_q x num_heads x head_size, tot
     prepare_philox_arguments(p_dropout, batch_size * num_heads * 32);
 
   if (max_seqlen_k > 0) {
-    hipError_t err; // TODO: Error handling
-    using aotriton::v2::flash::attn_fwd_compact_varlen;
-    using sdp::aotriton_adapter::mk_aotensor;
+    using sdp::aotriton_adapter::mk_input_aotensor;
+    using sdp::aotriton_adapter::mk_output_aotensor;
     using sdp::aotriton_adapter::mk_aoscalartensor;
     using sdp::aotriton_adapter::mk_philoxtensor;
     using sdp::aotriton_adapter::mk_atomictensor;
@@ -475,60 +521,73 @@ mha_varlen_fwd_aot(const at::Tensor &q,  // total_q x num_heads x head_size, tot
     auto seed_output = use_philox_state ? mk_philoxtensor(seed_t.data_ptr<int64_t>()) : nullscalar;
     auto offset_output = use_philox_state ? mk_philoxtensor(offset_t.data_ptr<int64_t>()) : nullscalar;
     auto persistent_counter = mk_atomictensor(is_causal ? atomic_counter.data_ptr<int32_t>() : nullptr);
-    if (uses_swa || AOTRITON_ALWAYS_V3_API) {
-#if AOTRITON_V3_API
-      using aotriton::v3::flash::CausalType;
-      using aotriton::v3::flash::VarlenType;
-      aotriton::v3::flash::attn_fwd_params params;
-      params.Q = mk_aotensor(q_padded, "q");
-      params.K = mk_aotensor(k_padded, "k");
-      params.V = mk_aotensor(v_padded, "v");
-      params.Sm_scale = softmax_scale;
-      params.L = mk_aotensor<2>(M, "M");
-      params.Out = mk_aotensor(out_padded, "Out");
-      params.cu_seqlens_q = mk_aotensor<1>(cu_seqlens_q, "cu_seqlens_q");
-      params.cu_seqlens_k = mk_aotensor<1>(cu_seqlens_k, "cu_seqlens_k");
-      params.Max_seqlen_q = max_seqlen_q;    // Unused if cu_seqlens_q is empty
-      params.Max_seqlen_k = max_seqlen_k;    // Unused if cu_seqlens_k is empty
-      params.dropout_p = p_dropout;
-      params.philox_seed_ptr = seed;
-      params.philox_offset1 = offset1;
-      params.philox_offset2 = offset2;
-      params.philox_seed_output = seed_output;
-      params.philox_offset_output = offset_output;
-      params.encoded_softmax = mk_aotensor(softmax_fa_t, "encoded_softmax");
-      params.persistent_atomic_counter = persistent_counter;
-      params.causal_type = is_causal ? CausalType::WindowedAttention : CausalType::None;
-      params.varlen_type = VarlenType::CompactVarlen;
-      params.window_left = window_left;
-      params.window_right = window_right;
-      err = aotriton::v3::flash::attn_fwd(params,
-                                          aotriton::v3::flash::attn_fwd_params::kVersion,
-                                          stream);
+    using aotriton::v3::flash::CausalType;
+#if AOTRITON_VARLEN_BITS_API
+    using sdp::aotriton_adapter::mk_varlen_bits_packed;
+    using sdp::aotriton_adapter::mk_varlen_bits_seqused_k;
+#else
+    using aotriton::v3::flash::VarlenType;
 #endif
+    aotriton::v3::flash::attn_fwd_params params;
+    params.Q = mk_input_aotensor(q_padded, "q");
+    params.K = mk_input_aotensor(k_padded, "k");
+    params.V = mk_input_aotensor(v_padded, "v");
+    params.Sm_scale = softmax_scale;
+    params.L = mk_output_aotensor<2>(M, "logsumexp");
+    params.Out = mk_output_aotensor(out_padded, "Out");
+    params.Max_seqlen_q = max_seqlen_q;    // Unused if seqinfo_q0 is empty
+    params.Max_seqlen_k = max_seqlen_k;    // Unused if seqinfo_k0 is empty
+    params.dropout_p = p_dropout;
+    params.philox_seed_ptr = seed;
+    params.philox_offset1 = offset1;
+    params.philox_offset2 = offset2;
+    params.philox_seed_output = seed_output;
+    params.philox_offset_output = offset_output;
+    params.encoded_softmax = mk_output_aotensor(softmax_fa_t, "encoded_softmax");
+    params.persistent_atomic_counter = persistent_counter;
+    params.causal_type = is_causal ? CausalType::WindowedAttention : CausalType::None;
+#if AOTRITON_VARLEN_BITS_API
+    // Each seqinfo_? slot is named by the ROLE it fills, not by the tensor the
+    // caller happens to keep there, so the two layouts differ in which tensor
+    // goes where rather than in any derived quantity.
+    params.seqinfo_q0 = mk_input_aotensor<1>(cu_seqlens_q, "seqinfo_q0");
+    if (seqused_k.has_value()) {
+      params.varlen_bits = mk_varlen_bits_seqused_k();
+      params.seqinfo_k0 = mk_input_aotensor<1>(seqused_k.value(), "seqinfo_k0");
+      params.seqinfo_k1 = mk_input_aotensor<1>(cu_seqlens_k, "seqinfo_k1");
     } else {
-      err = attn_fwd_compact_varlen(mk_aotensor(q_padded, "q"),
-                                    mk_aotensor(k_padded, "k"),
-                                    mk_aotensor(v_padded, "v"),
-                                    empty_bias,
-                                    mk_aotensor<1>(cu_seqlens_q, "cu_seqlens_q"),
-                                    mk_aotensor<1>(cu_seqlens_k, "cu_seqlens_k"),
-                                    max_seqlen_q,
-                                    max_seqlen_k,
-                                    softmax_scale,
-                                    mk_aotensor<2>(M, "M"),
-                                    mk_aotensor(out_padded, "Out"),
-                                    p_dropout,
-                                    seed,
-                                    offset1,
-                                    offset2,
-                                    seed_output,
-                                    offset_output,
-                                    mk_aotensor(softmax_fa_t, "encoded_softmax"),
-                                    is_causal,
-                                    persistent_counter,
-                                    stream);
+      params.varlen_bits = mk_varlen_bits_packed();
+      params.seqinfo_k0 = mk_input_aotensor<1>(cu_seqlens_k, "seqinfo_k0");
     }
+#else
+    const bool strided_varlen = seqused_k.has_value();
+    params.varlen_type = strided_varlen ? VarlenType::StridedVarlen : VarlenType::CompactVarlen;
+    if (strided_varlen) {
+      // seqused_k holds per-batch actual kv lengths; the kernel expects cumulative
+      // offsets for cu_seqlens_k so it can compute seqlen_k via differencing.
+      // seq_strides_k carries the real memory offsets into the KV cache.
+      const auto& seqused = seqused_k.value();
+      const int num_seqs = seqused.size(0);
+      at::Tensor cu_seqlens_k_from_seqused = at::zeros({num_seqs + 1}, seqused.options());
+      cu_seqlens_k_from_seqused.slice(0, 1).copy_(seqused.cumsum(0));
+      params.cu_seqlens_q = mk_input_aotensor<1>(cu_seqlens_q, "cu_seqlens_q");
+      params.cu_seqlens_k = mk_input_aotensor<1>(cu_seqlens_k_from_seqused, "cu_seqlens_k");
+      params.seq_strides_q = mk_input_aotensor<1>(cu_seqlens_q, "seq_strides_q");
+      params.seq_strides_k = mk_input_aotensor<1>(cu_seqlens_k, "seq_strides_k");
+    } else {
+      params.cu_seqlens_q = mk_input_aotensor<1>(cu_seqlens_q, "cu_seqlens_q");
+      params.cu_seqlens_k = mk_input_aotensor<1>(cu_seqlens_k, "cu_seqlens_k");
+    }
+#endif
+#if AOTRITON_PRINCIPAL_DIAGONAL_API
+    if (needs_swa) {
+      params.varlen_bits = sdp::aotriton_adapter::with_bottom_right_diagonal(params.varlen_bits);
+    }
+#endif
+    params.window_left = window_left;
+    params.window_right = window_right;
+    AT_CUDA_CHECK(aotriton::v3::flash::attn_fwd(
+        params, aotriton::v3::flash::attn_fwd_params::kVersion, stream));
   } else {
     // If seqlen_k == 0, then we have an empty tensor. We need to set the output to 0.
     out.zero_();
@@ -552,14 +611,13 @@ mha_bwd_aot(const at::Tensor &dout,  // batch_size x seqlen_q x num_heads, x hea
         const float p_dropout,         // probability to drop
         const float softmax_scale,
         const bool is_causal,
-        std::optional<int64_t> window_size_left,
-        std::optional<int64_t> window_size_right,
+        int window_size_left,
+        int window_size_right,
         const bool deterministic,
         const at::Tensor& philox_seed,
         const at::Tensor& philox_offset) {
   // Otherwise the kernel will be launched from cuda:0 device
-  // Cast to char to avoid compiler warning about narrowing
-  at::cuda::CUDAGuard device_guard{(char)q.get_device()};
+  at::cuda::CUDAGuard device_guard{q.get_device()};
   auto stream = at::cuda::getCurrentCUDAStream().stream();
   check_gpu_arch(stream);
 
@@ -635,14 +693,15 @@ mha_bwd_aot(const at::Tensor &dout,  // batch_size x seqlen_q x num_heads, x hea
     TORCH_CHECK(dv.stride(-1) == 1, "dv must have contiguous last dimension");
     CHECK_SHAPE(dv, batch_size, seqlen_k, num_heads_k, head_size);
   } else {
-    dv = at::empty_like(k);
+    dv = at::empty_like(v);
   }
 
   auto [needs_swa, window_left, window_right] = calculate_swa(window_size_left,
                                                               window_size_right,
                                                               seqlen_q,
                                                               seqlen_k,
-                                                              is_causal);
+                                                              is_causal,
+                                                              false);
 #if AOTRITON_V3_API
   const bool uses_swa = needs_swa;
 #else
@@ -667,99 +726,49 @@ mha_bwd_aot(const at::Tensor &dout,  // batch_size x seqlen_q x num_heads, x hea
 
   int d_head = head_size_og;
   bool use_fused_bwd = d_head <= 192 && d_head * seqlen_q < 64 * 512;
-  hipError_t err; // TODO: Error handling
-  using sdp::aotriton_adapter::mk_aotensor;
+  using sdp::aotriton_adapter::mk_input_aotensor;
+  using sdp::aotriton_adapter::mk_output_aotensor;
   using sdp::aotriton_adapter::mk_aoscalartensor;
-  if (uses_swa || AOTRITON_ALWAYS_V3_API) {
-#if AOTRITON_V3_API
-    // Fused BWD does not support SWA
-    using aotriton::v3::flash::CausalType;
-    using aotriton::v3::flash::VarlenType;
-    aotriton::v3::flash::attn_bwd_params params;
-    params.Q = mk_aotensor(q_t, "q");
-    params.K = mk_aotensor(k_t, "k");
-    params.V = mk_aotensor(v_t, "v");
-    params.Sm_scale = softmax_scale;
-    params.Out = mk_aotensor(out_t, "out");
-    params.DO = mk_aotensor(dout_t, "dout");
-    params.DQ = mk_aotensor(dq_t, "dq");
-    params.DK = mk_aotensor(dk_t, "dk");
-    params.DV = mk_aotensor(dv_t, "dv");
-    params.L = mk_aotensor<2>(softmax_lse_cont, "L");
-    params.Max_seqlen_q = seqlen_q;        // Unused if cu_seqlens_q is empty
-    params.Max_seqlen_k = seqlen_k;        // Unused if cu_seqlens_k is empty
-    params.dropout_p = p_dropout;
-    params.philox_seed_ptr =  mk_aoscalartensor(philox_seed);
-    params.philox_offset1 = mk_aoscalartensor(philox_offset);
-    params.philox_offset2 = 0;
-    // SWA in AOTriton Kernels is treated as "Generalized Causal masks"
-    params.causal_type = is_causal || uses_swa ? CausalType::WindowedAttention : CausalType::None;
-    params.window_left = window_left;
-    params.window_right = window_right;
-    params.varlen_type = VarlenType::None;
-#if AOTRITON_ALWAYS_V3_API
-    using sdp::aotriton_adapter::mklazy_empty_like;
-    using sdp::aotriton_adapter::mklazy_fp32zeros;
-    using sdp::aotriton_adapter::LazyTensorContext;
-    LazyTensorContext lazy_delta { .like_tensor = softmax_lse_cont, .tensor_name = "delta" };
-    LazyTensorContext lazy_dq_acc { .like_tensor = dq_t, .tensor_name = "dq_acc" };
-    params.D = mklazy_empty_like<2>(&lazy_delta);
-    params.DQ_ACC = mklazy_fp32zeros<4>(&lazy_dq_acc);
-#else
-    at::Tensor delta = at::empty_like(softmax_lse_cont).contiguous();
-    params.D = mk_aotensor<2>(delta, "delta");
+  // Fused BWD does not support SWA
+  using aotriton::v3::flash::CausalType;
+  aotriton::v3::flash::attn_bwd_params params;
+  params.Q = mk_input_aotensor(q_t, "q");
+  params.K = mk_input_aotensor(k_t, "k");
+  params.V = mk_input_aotensor(v_t, "v");
+  params.Sm_scale = softmax_scale;
+  params.Out = mk_input_aotensor(out_t, "out");
+  params.DO = mk_input_aotensor(dout_t, "dout");
+  params.DQ = mk_output_aotensor(dq_t, "dq");
+  params.DK = mk_output_aotensor(dk_t, "dk");
+  params.DV = mk_output_aotensor(dv_t, "dv");
+  params.L = mk_input_aotensor<2>(softmax_lse_cont, "L");
+  params.Max_seqlen_q = seqlen_q;        // Unused if seqinfo_q0 is empty
+  params.Max_seqlen_k = seqlen_k;        // Unused if seqinfo_k0 is empty
+  params.dropout_p = p_dropout;
+  params.philox_seed_ptr =  mk_aoscalartensor(philox_seed);
+  params.philox_offset1 = mk_aoscalartensor(philox_offset);
+  params.philox_offset2 = 0;
+  // SWA in AOTriton Kernels is treated as "Generalized Causal masks"
+  params.causal_type = is_causal || uses_swa ? CausalType::WindowedAttention : CausalType::None;
+#if !AOTRITON_VARLEN_BITS_API
+  params.varlen_type = aotriton::v3::flash::VarlenType::None;
 #endif
-    err = aotriton::v3::flash::attn_bwd(params,
-                                        aotriton::v3::flash::attn_bwd_params::kVersion,
-                                        stream);
-#endif
-  } else if (use_fused_bwd) {
-    using aotriton::v2::flash::attn_bwd_fused;
-    using sdp::aotriton_adapter::cast_dtype;
-    aotriton::TensorView<4> empty_bias(0, {0,0,0,0}, {0,0,0,0}, cast_dtype(q.dtype()));
-    err = attn_bwd_fused(mk_aotensor(q_t, "q"),
-                         mk_aotensor(k_t, "k"),
-                         mk_aotensor(v_t, "v"),
-                         empty_bias,
-                         softmax_scale,
-                         mk_aotensor(out_t, "out"),
-                         mk_aotensor(dout_t, "dout"),
-                         mk_aotensor(dq_t, "dq"),
-                         mk_aotensor(dk_t, "dk"),
-                         mk_aotensor(dv_t, "dv"),
-                         empty_bias,  // dbb
-                         mk_aotensor<2>(softmax_lse_cont, "L"),
-                         p_dropout,
-                         mk_aoscalartensor(philox_seed),
-                         mk_aoscalartensor(philox_offset),
-                         0,
-                         is_causal,
-                         stream);
-  } else {
-    at::Tensor delta = at::empty_like(softmax_lse_cont).contiguous();
-    using aotriton::v2::flash::attn_bwd;
-    using sdp::aotriton_adapter::cast_dtype;
-    aotriton::TensorView<4> empty_bias(0, {0,0,0,0}, {0,0,0,0}, cast_dtype(q.dtype()));
-    err = attn_bwd(mk_aotensor(q_t, "q"),
-                   mk_aotensor(k_t, "k"),
-                   mk_aotensor(v_t, "v"),
-                   empty_bias,
-                   softmax_scale,
-                   mk_aotensor(out_t, "out"),
-                   mk_aotensor(dout_t, "dout"),
-                   mk_aotensor(dq_t, "dq"),
-                   mk_aotensor(dk_t, "dk"),
-                   mk_aotensor(dv_t, "dv"),
-                   empty_bias,  // db
-                   mk_aotensor<2>(softmax_lse_cont, "L"),
-                   mk_aotensor<2>(delta, "delta"),
-                   p_dropout,
-                   mk_aoscalartensor(philox_seed),
-                   mk_aoscalartensor(philox_offset),
-                   0,
-                   is_causal,
-                   stream);
-  }
+  params.window_left = window_left;
+  params.window_right = window_right;
+  using sdp::aotriton_adapter::mklazy_empty_like;
+  using sdp::aotriton_adapter::mklazy_fp32zeros;
+  using sdp::aotriton_adapter::LazyTensorContext;
+  LazyTensorContext lazy_delta { .like_tensor = softmax_lse_cont, .tensor_name = "delta" };
+  LazyTensorContext lazy_dq_acc { .like_tensor = dq_t, .tensor_name = "dq_acc" };
+  params.D = mklazy_empty_like<2>(&lazy_delta);
+  params.DQ_ACC = mklazy_fp32zeros<4>(&lazy_dq_acc);
+  aotriton::v3::flash::attn_options options;
+  options.deterministic = deterministic;
+  AT_CUDA_CHECK(aotriton::v3::flash::attn_bwd(
+      params,
+      aotriton::v3::flash::attn_bwd_params::kVersion,
+      stream,
+      &options));
 
   return { dq, dk, dv, softmax_d };
 }
@@ -783,8 +792,8 @@ mha_varlen_bwd_aot(const at::Tensor &dout,  // total_q x num_heads, x head_size
                const float softmax_scale,
                const bool zero_tensors,
                const bool is_causal,
-               std::optional<int64_t> window_size_left,
-               std::optional<int64_t> window_size_right,
+               int window_size_left,
+               int window_size_right,
                const bool deterministic,
                const at::Tensor& philox_seed,
                const at::Tensor& philox_offset)
@@ -792,12 +801,9 @@ mha_varlen_bwd_aot(const at::Tensor &dout,  // total_q x num_heads, x head_size
   TORCH_CHECK(!alibi_slopes_.has_value(), "[ROCm] mha_varlen_fwd: alibi_slopes_ must be nullopt");
 
   // Otherwise the kernel will be launched from cuda:0 device
-  // Cast to char to avoid compiler warning about narrowing
-  at::cuda::CUDAGuard device_guard{(char)q.get_device()};
+  at::cuda::CUDAGuard device_guard{q.get_device()};
   auto stream = at::cuda::getCurrentCUDAStream().stream();
   check_gpu_arch(stream);
-
-  bool is_dropout = p_dropout > 0.0;
 
   auto q_dtype = q.dtype();
   TORCH_CHECK(q_dtype == at::kHalf || q_dtype == at::kBFloat16,
@@ -842,7 +848,11 @@ mha_varlen_bwd_aot(const at::Tensor &dout,  // total_q x num_heads, x head_size
   CHECK_SHAPE(cu_seqlens_q, batch_size + 1);
   CHECK_SHAPE(cu_seqlens_k, batch_size + 1);
 
+#if AOTRITON_COMPACT_VARLEN_LSE
+  at::Tensor softmax_lse_cont = softmax_lse.view({num_heads, total_q}).contiguous();
+#else
   at::Tensor softmax_lse_cont = softmax_lse.view({batch_size * num_heads, max_seqlen_q}).contiguous();
+#endif
 
   at::Tensor q_padded, k_padded, v_padded;
   q_padded = q.unsqueeze(0).transpose(1, 2);
@@ -899,7 +909,8 @@ mha_varlen_bwd_aot(const at::Tensor &dout,  // total_q x num_heads, x head_size
                                                               window_size_right,
                                                               max_seqlen_q,
                                                               max_seqlen_k,
-                                                              is_causal);
+                                                              is_causal,
+                                                              true);
 #if AOTRITON_V3_API
   const bool uses_swa = needs_swa;
 #else
@@ -908,94 +919,68 @@ mha_varlen_bwd_aot(const at::Tensor &dout,  // total_q x num_heads, x head_size
   constexpr bool uses_swa = false;
 #endif
 
-  at::PhiloxCudaState philox_args;
-  if (is_dropout) {
-    if (at::cuda::currentStreamCaptureStatus() ==
-        at::cuda::CaptureStatus::None)
-    {
-      philox_args = at::PhiloxCudaState(*philox_seed.data_ptr<int64_t>(), *philox_offset.data_ptr<int64_t>());
-    } else { // dropout + capture
-      philox_args = at::PhiloxCudaState(
-          philox_seed.data_ptr<int64_t>(), philox_offset.data_ptr<int64_t>(), 0);
-    }
-  }
   if (max_seqlen_q > 0) {
-    hipError_t err; // TODO: Error handling
-    using sdp::aotriton_adapter::mk_aotensor;
+    using sdp::aotriton_adapter::mk_input_aotensor;
+    using sdp::aotriton_adapter::mk_output_aotensor;
     using sdp::aotriton_adapter::mk_aoscalartensor;
-    if (uses_swa || AOTRITON_ALWAYS_V3_API) {
-#if AOTRITON_V3_API
-      using aotriton::v3::flash::CausalType;
-      using aotriton::v3::flash::VarlenType;
-      aotriton::v3::flash::attn_bwd_params params;
-      params.Q = mk_aotensor(q_padded, "q");
-      params.K = mk_aotensor(k_padded, "k");
-      params.V = mk_aotensor(v_padded, "v");
-      params.Sm_scale = softmax_scale;
-      params.Out = mk_aotensor(out_t, "out");
-      params.DO = mk_aotensor(dout_t, "dout");
-      params.DK = mk_aotensor(dk_padded, "dk");
-      params.DV = mk_aotensor(dv_padded, "dv");
-      params.DQ = mk_aotensor(dq_padded, "dq");
-      params.L = mk_aotensor<2>(softmax_lse_cont, "L");
-      params.cu_seqlens_q = mk_aotensor<1>(cu_seqlens_q, "cu_seqlens_q");
-      params.cu_seqlens_k = mk_aotensor<1>(cu_seqlens_k, "cu_seqlens_k");
-      params.Max_seqlen_q = max_seqlen_q;        // Unused if cu_seqlens_q is empty
-      params.Max_seqlen_k = max_seqlen_k;        // Unused if cu_seqlens_k is empty
-      params.dropout_p = p_dropout;
-      params.philox_seed_ptr =  mk_aoscalartensor(philox_seed);
-      params.philox_offset1 = mk_aoscalartensor(philox_offset);
-      params.philox_offset2 = 0;
-      // SWA in AOTriton Kernels is treated as "Generalized Causal masks"
-      params.causal_type = is_causal || uses_swa ? CausalType::WindowedAttention : CausalType::None;
-      params.varlen_type = VarlenType::CompactVarlen;
-      params.window_left = window_left;
-      params.window_right = window_right;
-#if AOTRITON_ALWAYS_V3_API
-      using sdp::aotriton_adapter::mklazy_empty_like;
-      using sdp::aotriton_adapter::mklazy_fp32zeros;
-      using sdp::aotriton_adapter::LazyTensorContext;
-      LazyTensorContext lazy_delta { .like_tensor = softmax_lse_cont, .tensor_name = "delta" };
-      LazyTensorContext lazy_dq_acc { .like_tensor = dq_padded, .tensor_name = "dq_acc" };
-      params.D = mklazy_empty_like<2>(&lazy_delta);
-      params.DQ_ACC = mklazy_fp32zeros<4>(&lazy_dq_acc);
+    using aotriton::v3::flash::CausalType;
+#if AOTRITON_VARLEN_BITS_API
+    using sdp::aotriton_adapter::mk_varlen_bits_packed;
 #else
-      at::Tensor delta = at::empty_like(softmax_lse_cont).contiguous();
-      params.D = mk_aotensor<2>(delta, "delta");
+    using aotriton::v3::flash::VarlenType;
 #endif
-      err = aotriton::v3::flash::attn_bwd(params,
-                                          aotriton::v3::flash::attn_bwd_params::kVersion,
-                                          stream);
-#endif  // AOTRITON_ALWAYS_V3_API
-    } else {
-      using aotriton::v2::flash::attn_bwd_compact_varlen;
-      using sdp::aotriton_adapter::cast_dtype;
-      at::Tensor delta = at::empty_like(softmax_lse_cont).contiguous();
-      aotriton::TensorView<4> empty_bias(0, {0,0,0,0}, {0,0,0,0}, cast_dtype(q.dtype()));
-      err = attn_bwd_compact_varlen(mk_aotensor(q_padded, "q"),
-                                    mk_aotensor(k_padded, "k"),
-                                    mk_aotensor(v_padded, "v"),
-                                    mk_aotensor<1>(cu_seqlens_q, "cu_seqlens_q"),
-                                    mk_aotensor<1>(cu_seqlens_k, "cu_seqlens_k"),
-                                    max_seqlen_q,
-                                    max_seqlen_k,
-                                    empty_bias,
-                                    softmax_scale,
-                                    mk_aotensor(out_t, "out"),
-                                    mk_aotensor(dout_t, "dout"),
-                                    mk_aotensor(dq_padded, "dq"),
-                                    mk_aotensor(dk_padded, "dk"),
-                                    mk_aotensor(dv_padded, "dv"),
-                                    empty_bias,
-                                    mk_aotensor<2>(softmax_lse_cont, "L"),
-                                    mk_aotensor<2>(delta, "delta"),
-                                    p_dropout,
-                                    mk_aoscalartensor(philox_seed),
-                                    mk_aoscalartensor(philox_offset),
-                                    0,
-                                    is_causal,
-                                    stream);
+    aotriton::v3::flash::attn_bwd_params params;
+    params.Q = mk_input_aotensor(q_padded, "q");
+    params.K = mk_input_aotensor(k_padded, "k");
+    params.V = mk_input_aotensor(v_padded, "v");
+    params.Sm_scale = softmax_scale;
+    params.Out = mk_input_aotensor(out_t, "out");
+    params.DO = mk_input_aotensor(dout_t, "dout");
+    params.DK = mk_output_aotensor(dk_padded, "dk");
+    params.DV = mk_output_aotensor(dv_padded, "dv");
+    params.DQ = mk_output_aotensor(dq_padded, "dq");
+    params.L = mk_input_aotensor<2>(softmax_lse_cont, "L");
+#if AOTRITON_VARLEN_BITS_API
+    params.seqinfo_q0 = mk_input_aotensor<1>(cu_seqlens_q, "seqinfo_q0");
+    params.seqinfo_k0 = mk_input_aotensor<1>(cu_seqlens_k, "seqinfo_k0");
+#else
+    params.cu_seqlens_q = mk_input_aotensor<1>(cu_seqlens_q, "cu_seqlens_q");
+    params.cu_seqlens_k = mk_input_aotensor<1>(cu_seqlens_k, "cu_seqlens_k");
+#endif
+    params.Max_seqlen_q = max_seqlen_q;        // Unused if seqinfo_q0 is empty
+    params.Max_seqlen_k = max_seqlen_k;        // Unused if seqinfo_k0 is empty
+    params.dropout_p = p_dropout;
+    params.philox_seed_ptr =  mk_aoscalartensor(philox_seed);
+    params.philox_offset1 = mk_aoscalartensor(philox_offset);
+    params.philox_offset2 = 0;
+    // SWA in AOTriton Kernels is treated as "Generalized Causal masks"
+    params.causal_type = is_causal || uses_swa ? CausalType::WindowedAttention : CausalType::None;
+#if AOTRITON_VARLEN_BITS_API
+    params.varlen_bits = mk_varlen_bits_packed();
+#else
+    params.varlen_type = VarlenType::CompactVarlen;
+#endif
+#if AOTRITON_PRINCIPAL_DIAGONAL_API
+    if (needs_swa) {
+      params.varlen_bits = sdp::aotriton_adapter::with_bottom_right_diagonal(params.varlen_bits);
     }
+#endif
+    params.window_left = window_left;
+    params.window_right = window_right;
+    using sdp::aotriton_adapter::mklazy_empty_like;
+    using sdp::aotriton_adapter::mklazy_fp32zeros;
+    using sdp::aotriton_adapter::LazyTensorContext;
+    LazyTensorContext lazy_delta { .like_tensor = softmax_lse_cont, .tensor_name = "delta" };
+    LazyTensorContext lazy_dq_acc { .like_tensor = dq_padded, .tensor_name = "dq_acc" };
+    params.D = mklazy_empty_like<2>(&lazy_delta);
+    params.DQ_ACC = mklazy_fp32zeros<4>(&lazy_dq_acc);
+    aotriton::v3::flash::attn_options options;
+    options.deterministic = deterministic;
+    AT_CUDA_CHECK(aotriton::v3::flash::attn_bwd(
+        params,
+        aotriton::v3::flash::attn_bwd_params::kVersion,
+        stream,
+        &options));
   } else {
     // If seqlen_q == 0, then we have an empty tensor. We need to set the output to 0.
     dq.zero_();

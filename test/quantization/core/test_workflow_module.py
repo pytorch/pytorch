@@ -21,7 +21,6 @@ from torch.ao.quantization import (
     convert,
     default_debug_qconfig,
     default_histogram_observer,
-    default_observer,
     default_per_channel_weight_observer,
     FakeQuantize,
     FixedQParamsObserver,
@@ -37,7 +36,6 @@ from torch.ao.quantization import (
     PlaceholderObserver,
     prepare,
     prepare_qat,
-    QConfig,
     RecordingObserver,
 )
 from torch.ao.quantization.quantize import _get_observer_dict
@@ -49,7 +47,6 @@ from torch.testing._internal.common_quantization import (
     AnnotatedSingleLayerLinearModel,
     DeFusedEmbeddingBagLinear,
     QuantizationTestCase,
-    SingleLayerLinearModel,
     test_only_eval_fn,
 )
 
@@ -97,7 +94,8 @@ class TestObserver(QuantizationTestCase):
                                                     reduce_range=reduce_range)]
 
         def _get_ref_params(reduce_range, qscheme, dtype, input_scale, min_val, max_val):
-            assert dtype in _INT_DTYPES, f"Not supported dtype: {dtype}, supported dtypes are {_INT_DTYPES}"
+            if dtype not in _INT_DTYPES:
+                raise AssertionError(f"Not supported dtype: {dtype}, supported dtypes are {_INT_DTYPES}")
             eps = torch.tensor([tolerance])
             if dtype in [torch.qint8, torch.int8]:
                 if reduce_range:
@@ -281,23 +279,6 @@ class TestObserver(QuantizationTestCase):
             self.assertEqual(myobs.max_val, loaded_obs.max_val)
             self.assertEqual(myobs.calculate_qparams(), loaded_obs.calculate_qparams())
 
-
-    def test_observer_scriptable(self):
-        obs_list = [MinMaxObserver(), MovingAverageMinMaxObserver()]
-        for obs in obs_list:
-            scripted = torch.jit.script(obs)
-
-            x = torch.rand(3, 4)
-            obs(x)
-            scripted(x)
-            self.assertEqual(obs.calculate_qparams(), scripted.calculate_qparams())
-
-            buf = io.BytesIO()
-            torch.jit.save(scripted, buf)
-            buf.seek(0)
-            loaded = torch.jit.load(buf)
-            self.assertEqual(obs.calculate_qparams(), loaded.calculate_qparams())
-
     @unittest.skipIf(not TEST_MULTIGPU, "multi-GPU not supported")
     @unittest.skipIf(not TEST_CUDA, "CUDA unavailable")
     @override_qengines
@@ -406,31 +387,6 @@ class TestObserver(QuantizationTestCase):
         self.assertEqual(obs2.max_val.shape, torch.Size([]))
 
 
-    def test_save_load_state_dict_script(self):
-        """
-        Tests that we can save and load state_dict for observers that are scripted
-        in a quantized model.
-        """
-        obs_list = [MinMaxObserver, MovingAverageMinMaxObserver, HistogramObserver]
-
-        for obs in obs_list:
-            model = SingleLayerLinearModel().eval()
-            qconfig = QConfig(activation=default_observer, weight=obs)
-            qconfig_dict = {'' : qconfig}
-            scripted = torch.jit.script(model)
-            scripted = torch.ao.quantization.prepare_jit(scripted, qconfig_dict)
-            x = torch.rand(5, 5)
-            scripted(x)
-            obs_dict = torch.ao.quantization.get_observer_state_dict(scripted)
-
-            # Load stats
-            scripted_2 = torch.jit.script(model)
-            scripted_2 = torch.ao.quantization.prepare_jit(scripted_2, qconfig_dict)
-            torch.ao.quantization.load_observer_state_dict(scripted_2, obs_dict)
-            # Verify that state_dict matches exactly with original one.
-            self.assertEqual(scripted.state_dict(), scripted_2.state_dict())
-
-
     @unittest.skipIf(not TEST_MULTIGPU, "multi-GPU not supported")
     @unittest.skipIf(not TEST_CUDA, "CUDA unavailable")
     def test_observer_qparams_respects_device_affinity(self):
@@ -520,7 +476,8 @@ class _ReferenceHistogramObserver(HistogramObserver):
             norm = density * (integral_{begin, end} x^2)
                  = density * (end^3 - begin^3) / 3
             """
-            assert norm_type == "L2", "Only L2 norms are currently supported"
+            if norm_type != "L2":
+                raise AssertionError("Only L2 norms are currently supported")
             norm = 0.0
             if norm_type == "L2":
                 norm = (
@@ -581,7 +538,8 @@ class _ReferenceHistogramObserver(HistogramObserver):
                     norm = norm + _get_norm(delta_begin, delta_end, density, norm_type)
             return norm
 
-        assert self.histogram.size()[0] == self.bins, "bins mismatch"
+        if self.histogram.size()[0] != self.bins:
+            raise AssertionError("bins mismatch")
         bin_width = (self.max_val - self.min_val) / self.bins
 
         # cumulative sum
@@ -632,6 +590,10 @@ class _ReferenceHistogramObserver(HistogramObserver):
             start_bin = next_start_bin
             end_bin = next_end_bin
 
+        if self.consider_full_range and _compute_quantization_error(0, self.bins - 1, "L2") < norm_min:
+            start_bin = 0
+            end_bin = self.bins - 1
+
         new_min = self.min_val + bin_width * start_bin
         new_max = self.min_val + bin_width * (end_bin + 1)
         return new_min, new_max
@@ -657,50 +619,17 @@ class TestRecordHistogramObserver(QuantizationTestCase):
                 self.assertEqual(observer_dict['fc1.module.activation_post_process'].get_tensor_value()[0],
                                  model(self.calib_data[0][0]))
 
-    @given(qdtype=st.sampled_from((torch.qint8, torch.quint8)))
-    def test_observer_scriptable(self, qdtype):
-        obs = RecordingObserver(dtype=qdtype)
-        scripted = torch.jit.script(obs)
-
-        x = torch.rand(3, 4)
-        obs(x)
-        scripted(x)
-        self.assertTrue(torch.equal(obs.get_tensor_value()[0], scripted.get_tensor_value()[0]))
-        buf = io.BytesIO()
-        torch.jit.save(scripted, buf)
-        buf.seek(0)
-        loaded = torch.jit.load(buf)
-        self.assertTrue(torch.equal(obs.get_tensor_value()[0], loaded.get_tensor_value()[0]))
 
 class TestHistogramObserver(QuantizationTestCase):
-    @given(qdtype=st.sampled_from((torch.qint8, torch.quint8)),
-           qscheme=st.sampled_from(
-               (torch.per_tensor_affine, torch.per_tensor_symmetric))
-           )
-    def test_observer_scriptable(self, qdtype, qscheme):
-        ob_list = [
-            HistogramObserver(dtype=qdtype, qscheme=qscheme),
-            default_histogram_observer()
-        ]
-        for obs in ob_list:
-            scripted = torch.jit.script(obs)
-
-            x = torch.rand(3, 4)
-            obs(x)
-            scripted(x)
-            self.assertTrue(torch.equal(obs.histogram, scripted.histogram))
-            buf = io.BytesIO()
-            torch.jit.save(scripted, buf)
-            buf.seek(0)
-            loaded = torch.jit.load(buf)
-            self.assertTrue(torch.equal(obs.histogram, scripted.histogram))
 
     @given(qdtype=st.sampled_from((torch.qint8, torch.quint8)),
            qscheme=st.sampled_from((torch.per_tensor_affine, torch.per_tensor_symmetric)),
-           reduce_range=st.booleans())
+           reduce_range=st.booleans(),
+           consider_full_range=st.booleans())
     @settings(max_examples=10)
-    def test_histogram_observer(self, qdtype, qscheme, reduce_range):
-        myobs = HistogramObserver(bins=3, dtype=qdtype, qscheme=qscheme, reduce_range=reduce_range)
+    def test_histogram_observer(self, qdtype, qscheme, reduce_range, consider_full_range):
+        flag_kwargs = {"consider_full_range": True} if consider_full_range else {}
+        myobs = HistogramObserver(bins=3, dtype=qdtype, qscheme=qscheme, reduce_range=reduce_range, **flag_kwargs)
         # Calculate qparams should work for empty observers
         qparams = myobs.calculate_qparams()
         x = torch.tensor([2.0, 3.0, 4.0, 5.0], requires_grad=True)
@@ -714,19 +643,22 @@ class TestHistogramObserver(QuantizationTestCase):
 
         qparams = myobs.calculate_qparams()
 
+        # The default trims the top bin (range [2, 6]); consider_full_range keeps [2, 8].
+        symmetric_scale = 0.0627451 if consider_full_range else 0.0470588
+        affine_scale = 0.0313725 if consider_full_range else 0.0235294
         if reduce_range:
             if qscheme == torch.per_tensor_symmetric:
-                ref_scale = 0.0470588 * 255 / 127
+                ref_scale = symmetric_scale * 255 / 127
                 ref_zero_point = 0 if qdtype is torch.qint8 else 128
             else:
-                ref_scale = 0.0235294 * 255 / 127
+                ref_scale = affine_scale * 255 / 127
                 ref_zero_point = -64 if qdtype is torch.qint8 else 0
         else:
             if qscheme == torch.per_tensor_symmetric:
-                ref_scale = 0.0470588
+                ref_scale = symmetric_scale
                 ref_zero_point = 0 if qdtype is torch.qint8 else 128
             else:
-                ref_scale = 0.0235294
+                ref_scale = affine_scale
                 ref_zero_point = -128 if qdtype is torch.qint8 else 0
 
         self.assertEqual(qparams[1].item(), ref_zero_point)
@@ -739,7 +671,7 @@ class TestHistogramObserver(QuantizationTestCase):
         loaded_dict = torch.load(b)
         for key in state_dict:
             self.assertEqual(state_dict[key], loaded_dict[key])
-        loaded_obs = HistogramObserver(bins=3, dtype=qdtype, qscheme=qscheme, reduce_range=reduce_range)
+        loaded_obs = HistogramObserver(bins=3, dtype=qdtype, qscheme=qscheme, reduce_range=reduce_range, **flag_kwargs)
         loaded_obs.load_state_dict(loaded_dict)
         loaded_qparams = loaded_obs.calculate_qparams()
         self.assertEqual(myobs.min_val, loaded_obs.min_val)
@@ -780,11 +712,16 @@ class TestHistogramObserver(QuantizationTestCase):
            bins=st.sampled_from([256, 512, 1024, 2048]),
            dtype=st.sampled_from([torch.qint8, torch.quint8]),
            qscheme=st.sampled_from([torch.per_tensor_affine, torch.per_tensor_symmetric]),
-           reduce_range=st.booleans())
-    def test_histogram_observer_against_reference(self, N, bins, dtype, qscheme, reduce_range):
+           reduce_range=st.booleans(),
+           consider_full_range=st.booleans())
+    def test_histogram_observer_against_reference(self, N, bins, dtype, qscheme, reduce_range, consider_full_range):
 
-        ref_obs = _ReferenceHistogramObserver(bins=bins, dtype=dtype, qscheme=qscheme, reduce_range=reduce_range)
-        my_obs = HistogramObserver(bins=bins, dtype=dtype, qscheme=qscheme, reduce_range=reduce_range)
+        ref_obs = _ReferenceHistogramObserver(
+            bins=bins, dtype=dtype, qscheme=qscheme, reduce_range=reduce_range, consider_full_range=consider_full_range
+        )
+        my_obs = HistogramObserver(
+            bins=bins, dtype=dtype, qscheme=qscheme, reduce_range=reduce_range, consider_full_range=consider_full_range
+        )
 
         for _ in range(10):
             X = torch.randn(N)
@@ -853,6 +790,101 @@ class TestHistogramObserver(QuantizationTestCase):
         self.assertEqual(myobs.max_val, 9.0)
         self.assertEqual(myobs.histogram, [1., 0., 1., 2., 1., 0., 0., 1., 1., 1.])
 
+    def _chosen_and_full_quantization_error(self, obs):
+        new_min, new_max = obs._non_linear_param_search()
+        bin_width = (obs.max_val - obs.min_val) / obs.bins
+        start_bin = int(torch.round((new_min - obs.min_val) / bin_width))
+        end_bin = int(torch.round((new_max - obs.min_val) / bin_width)) - 1
+        chosen = obs._compute_quantization_error(start_bin, end_bin)
+        full = obs._compute_quantization_error(0, obs.bins - 1)
+        return new_min, new_max, chosen, full
+
+    @staticmethod
+    def _sparse_far_tail_input():
+        # A tail of exactly one quantile step (1e-5 of the elements) far from the
+        # bulk: clipping it costs far more than the coarser step of the full range.
+        g = torch.Generator().manual_seed(0)
+        n, n_zero, n_tail = 1_000_000, 640_000, 10
+        bulk = torch.empty(n - n_zero - n_tail).exponential_(4.0, generator=g)
+        tail = 35.0 + 105.0 * torch.rand(n_tail, generator=g)
+        return torch.cat([torch.zeros(n_zero), bulk, tail])
+
+    @staticmethod
+    def _int16_observer(**kwargs):
+        return HistogramObserver(
+            dtype=torch.int16, qscheme=torch.per_tensor_symmetric, quant_min=-32767, quant_max=32767, **kwargs
+        )
+
+    def test_histogram_observer_default_matches_reference(self):
+        g = torch.Generator().manual_seed(0)
+        symmetric = dict(dtype=torch.qint8, qscheme=torch.per_tensor_symmetric)
+        cases = [
+            (dict(dtype=torch.quint8), torch.randn(1000, generator=g)),
+            (symmetric, torch.randn(256, generator=g).abs()),
+            (symmetric, torch.randn(256, generator=torch.Generator().manual_seed(3))),
+        ]
+        for kwargs, x in cases:
+            obs = HistogramObserver(**kwargs)
+            ref_obs = _ReferenceHistogramObserver(consider_full_range=False, **kwargs)
+            obs(x)
+            ref_obs(x)
+            self.assertEqual(obs._non_linear_param_search(), ref_obs._non_linear_param_search())
+        x = self._sparse_far_tail_input()
+        obs = self._int16_observer()
+        obs(x)
+        new_min, new_max, chosen, full = self._chosen_and_full_quantization_error(obs)
+        self.assertLess(new_max, x.max())
+        self.assertGreater(chosen, full)
+
+    def test_histogram_observer_keeps_sparse_far_tail(self):
+        x = self._sparse_far_tail_input()
+        obs = self._int16_observer(consider_full_range=True)
+        obs(x)
+        new_min, new_max, chosen, full = self._chosen_and_full_quantization_error(obs)
+        self.assertEqual(new_min, x.min())
+        self.assertEqual(new_max, x.max())
+        self.assertLessEqual(chosen, full)
+
+    def test_histogram_observer_still_clips_when_it_lowers_error(self):
+        g = torch.Generator().manual_seed(0)
+        x = torch.randn(1_000_000, generator=g)
+        obs = HistogramObserver(dtype=torch.qint8, qscheme=torch.per_tensor_symmetric, consider_full_range=True)
+        obs(x)
+        new_min, new_max, chosen, full = self._chosen_and_full_quantization_error(obs)
+        self.assertGreater(new_min, obs.min_val)
+        self.assertLess(new_max, obs.max_val)
+        self.assertLess(chosen, full)
+
+    def test_histogram_observer_consider_full_range_searches_past_first_trim(self):
+        # The first trim raises the error above the full range, but deeper trims lower it below.
+        x = torch.randn(256, generator=torch.Generator().manual_seed(3))
+        obs = HistogramObserver(dtype=torch.qint8, qscheme=torch.per_tensor_symmetric, consider_full_range=True)
+        obs(x)
+        new_min, new_max, chosen, full = self._chosen_and_full_quantization_error(obs)
+        self.assertGreater(obs._compute_quantization_error(0, obs.bins - 2), full)
+        self.assertLess(new_max, obs.max_val)
+        self.assertLess(chosen, full)
+
+    def test_histogram_observer_consider_full_range_serialization(self):
+        obs = default_histogram_observer.with_args(consider_full_range=True)()
+        self.assertTrue(obs.consider_full_range)
+        self.assertEqual(set(obs.state_dict()), set(HistogramObserver().state_dict()))
+        self.assertTrue(copy.deepcopy(obs).consider_full_range)
+
+        x = self._sparse_far_tail_input()
+        obs = self._int16_observer(consider_full_range=True)
+        obs(x)
+        state = obs.__dict__.copy()
+        del state["consider_full_range"]
+        old_pickle_obs = HistogramObserver.__new__(HistogramObserver)
+        old_pickle_obs.__setstate__(state)
+        self.assertFalse(old_pickle_obs.consider_full_range)
+        ref_obs = self._int16_observer()
+        ref_obs(x)
+        self.assertEqual(old_pickle_obs.calculate_qparams(), ref_obs.calculate_qparams())
+        self.assertNotEqual(obs.calculate_qparams(), ref_obs.calculate_qparams())
+
+
 class TestFakeQuantize(TestCase):
     @given(device=st.sampled_from(['cpu', 'cuda'] if torch.cuda.is_available() else ['cpu']),
            X=hu.per_channel_tensor(shapes=hu.array_shapes(2, 5,),
@@ -867,8 +899,10 @@ class TestFakeQuantize(TestCase):
         X.requires_grad_()
         fq_module = FakeQuantize(default_per_channel_weight_observer, quant_min, quant_max, ch_axis=axis).to(device)
         Y_prime = fq_module(X)
-        assert fq_module.scale is not None
-        assert fq_module.zero_point is not None
+        if fq_module.scale is None:
+            raise AssertionError("fq_module.scale should not be None")
+        if fq_module.zero_point is None:
+            raise AssertionError("fq_module.zero_point should not be None")
         Y = _fake_quantize_per_channel_affine_reference(X, fq_module.scale,
                                                         fq_module.zero_point, axis, quant_min, quant_max)
         np.testing.assert_allclose(Y.cpu().detach().numpy(), Y_prime.cpu().detach().numpy(), rtol=tolerance, atol=tolerance)
@@ -929,10 +963,10 @@ def _get_buffer_ids(module):
     """
     return [id(v) for k, v in module._buffers.items()]
 
-class TestFusedModuleScriptable(QuantizationTestCase):
-    def test_fx_qat_convbn_fused_jit_scriptable(self):
+class TestFusedModule(QuantizationTestCase):
+    def test_fx_qat_convbn_fused(self):
         """
-        Tests jit scriptability works for fused ConvBN.
+        Tests QAT preparation works for fused ConvBN.
         """
         for qengine in ['fbgemm', 'qnnpack']:
             with override_quantized_engine(qengine):
@@ -962,18 +996,15 @@ class TestFusedModuleScriptable(QuantizationTestCase):
                 quantizable_model = torch.ao.quantization.quantize_fx.prepare_qat_fx(fused_model,
                                                                                      qconfig_mapping,
                                                                                      example_inputs=None)
-                assert isinstance(quantizable_model.conv, torch.ao.nn.intrinsic.qat.ConvBn2d)
+                if not isinstance(quantizable_model.conv, torch.ao.nn.intrinsic.qat.ConvBn2d):
+                    raise AssertionError(
+                        f"Expected quantizable_model.conv to be ConvBn2d, got {type(quantizable_model.conv)}"
+                    )
 
-                # jit script
-                scripted_model = torch.jit.script(quantizable_model)
 
-                self.assertTrue(
-                    isinstance(scripted_model, torch.jit.ScriptModule),
-                    "Expected prepared model with to be scriptable")
-
-    def test_qat_convbn_fused_jit_scriptable(self):
+    def test_qat_convbn_fused(self):
         """
-        Tests jit scriptability works for fused ConvBN.
+        Tests QAT preparation works for fused ConvBN.
         """
         for qengine in ['fbgemm', 'qnnpack']:
             with override_quantized_engine(qengine):
@@ -999,12 +1030,11 @@ class TestFusedModuleScriptable(QuantizationTestCase):
                 # convert to QAT
                 fused_model.qconfig = torch.ao.quantization.get_default_qconfig(qengine)
                 torch.ao.quantization.prepare_qat(fused_model, inplace=True)
-                assert isinstance(fused_model.conv, torch.ao.nn.intrinsic.qat.ConvBn2d)
+                if not isinstance(fused_model.conv, torch.ao.nn.intrinsic.qat.ConvBn2d):
+                    raise AssertionError(
+                        f"Expected fused_model.conv to be ConvBn2d, got {type(fused_model.conv)}"
+                    )
 
-                # Test jit script fails
-                # Prepared eager module fails due to observer hooks not being scriptable
-                with self.assertRaises(RuntimeError):
-                    torch.jit.script(fused_model)
 
 class TestDistributed(QuantizationTestCase):
 
@@ -1035,7 +1065,7 @@ class TestDistributed(QuantizationTestCase):
             self.assertEqual(
                 buffer_ids_before,
                 buffer_ids_after,
-                msg=f"{str(observer)}: Buffers must be modified in place")
+                msg=lambda msg: f"{msg}\n{str(observer)}: Buffers must be modified in place")
 
     def test_fake_quant_preserves_buffers(self):
         """
@@ -1338,7 +1368,6 @@ class TestFusedObsFakeQuantModule(TestCase):
                 observer=MovingAveragePerChannelMinMaxObserver,
             )
             mod = obs()
-            mod = torch.jit.script(mod)
             mod.to(device)
 
             for i in range(10):

@@ -146,12 +146,13 @@ class StateDictStager:
         # Check if we've already cached this storage
         if storage in self._cached_storage_mapping:
             cached_storage = self._cached_storage_mapping[storage]
-            assert cached_storage.size() == storage.size(), (
-                "For async checkpointing,  We cache storages in DRAM and reuse them."
-                "Cached storage size does not match original storage size."
-                "This should never happen as we track the original storage weakref "
-                "and clean up the cache storage. Please report this to PyTorch Distributed Checkpointing."
-            )
+            if cached_storage.size() != storage.size():
+                raise AssertionError(
+                    "For async checkpointing,  We cache storages in DRAM and reuse them."
+                    "Cached storage size does not match original storage size."
+                    "This should never happen as we track the original storage weakref "
+                    "and clean up the cache storage. Please report this to PyTorch Distributed Checkpointing."
+                )
             # Reuse cached storage but update with new data
             cached_storage.copy_(storage, non_blocking=non_blocking)
             return cached_storage
@@ -204,15 +205,17 @@ class StateDictStager:
         Returns:
             A CPU copy of the tensor with optimized storage
         """
-        # if data_ptr is not 0, we allocate a new storage below. so we can skip
-        # memory allocation by using [] for size.
-        y = x.new_empty([] if x.data_ptr() != 0 else x.size(), device="cpu")
+        # If x's storage holds data, we stage that storage below, so we can skip
+        # memory allocation by using [] for size. Wrapper subclasses have no
+        # storage data and get a full-size tensor instead.
+        copy_storage = type(x) is torch.Tensor or torch._C._has_storage_data(x)
+        y = x.new_empty([] if copy_storage else x.size(), device="cpu")
 
         # Store in memo dict early to handle recursive references
         d = id(x)
         memo[d] = y
 
-        if type(x) is torch.Tensor or x.data_ptr() != 0:
+        if copy_storage:
             # Get the untyped storage
             untyped_storage = x.untyped_storage()
             storage_id = id(untyped_storage)
@@ -385,7 +388,7 @@ class StateDictStager:
                                     f"Unexpected pickle protocol return value length: {len(rv)}"
                                 )
 
-        # If is its own copy, don't memoize.
+        # If it is its own copy, don't memoize.
         if y is not x:
             memo[d] = y
             self._keep_alive(x, memo)  # Make sure x lives at least as long as d

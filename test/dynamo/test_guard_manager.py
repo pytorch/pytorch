@@ -1,17 +1,38 @@
 # Owner(s): ["module: dynamo"]
 import abc
 import functools
+import gc
 import inspect
+import os
+import sys
+import sysconfig
 import unittest
 import weakref
+from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
+from unittest import mock
 
 import torch
 import torch._dynamo
 import torch._dynamo.test_case
+import torch._dynamo.testing
 from torch._C._dynamo import guards
 from torch._dynamo.convert_frame import GlobalStateGuard
 from torch._dynamo.eval_frame import _debug_get_cache_entry_list
-from torch.testing._internal.common_utils import set_default_dtype
+from torch._dynamo.guards import _ordered_dict_order, GuardBuilder
+from torch._dynamo.source import ConstantSource
+from torch._library.fake_class_registry import FakeScriptObject
+from torch._subclasses.fake_tensor import FakeTensorMode
+from torch.fx.experimental.symbolic_shapes import ShapeEnv
+from torch.testing._internal.common_utils import (
+    HardwareClassification,
+    instantiate_parametrized_tests,
+    parametrize,
+    set_default_dtype,
+    skipIfCppFakeTensor,
+    TEST_WITH_ASAN,
+    TEST_WITH_TSAN,
+)
 
 
 RootGuardManager = guards.RootGuardManager
@@ -23,12 +44,266 @@ OBJECT_ALIASING = guards.OBJECT_ALIASING
 install_object_aliasing_guard = guards.install_object_aliasing_guard
 NO_TENSOR_ALIASING = guards.NO_TENSOR_ALIASING
 install_no_tensor_aliasing_guard = guards.install_no_tensor_aliasing_guard
+install_storage_overlapping_guard = guards.install_storage_overlapping_guard
+compute_overlapping_tensor_groups = guards.compute_overlapping_tensor_groups
+compute_overlapping_tensors = guards.compute_overlapping_tensors
+SWEEP_MIN_BUCKET_SIZE = guards.overlap_sweep_min_bucket_size
 
 
 x = torch.tensor(4)
 weakref_x = weakref.ref(x)
 
 default_mgr_enum = torch._dynamo.guards.GuardManagerType.GUARD_MANAGER
+dict_mgr_enum = torch._dynamo.guards.GuardManagerType.DICT_GUARD_MANAGER
+
+
+@instantiate_parametrized_tests
+class OrderedDictOrderGuardTests(torch._dynamo.test_case.TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
+    @parametrize("order", [(), (0,), (0, 1, 2), (2, 0, 1)])
+    def test_ordered_dict_order_guard(self, order):
+        mapping = OrderedDict.fromkeys(range(len(order)), 1)
+        for key in order:
+            mapping.move_to_end(key)
+        root = RootGuardManager()
+        manager = root.dict_getitem_manager(
+            "mapping", "mapping", mapping, dict_mgr_enum
+        )
+        manager.add_ordered_dict_order_guard(order, ["mapping order"], None)
+        clone = root.clone_manager(lambda manager: True)
+        inputs = {"mapping": mapping}
+        self.assertTrue(root.check(inputs))
+        self.assertTrue(root.check_verbose(inputs).result)
+        self.assertTrue(clone.check(inputs))
+        self.assertIsInstance(
+            manager.get_leaf_guards()[0], guards.ORDERED_DICT_ORDER_MATCH
+        )
+        self.assertTrue(guards.ORDERED_DICT_ORDER_MATCH(root, order, [], None)(mapping))
+        if len(order) > 1:
+            mapping.move_to_end(order[0])
+            self.assertFalse(root.check(inputs))
+            self.assertFalse(clone.check(inputs))
+            self.assertEqual(
+                root.check_verbose(inputs).verbose_code_parts, ["mapping order"]
+            )
+
+    @unittest.skipUnless(
+        sysconfig.get_config_var("Py_GIL_DISABLED") == 1, "requires free threading"
+    )
+    def test_ordered_dict_order_guard_shared_scratch(self):
+        roots = []
+        for size in (17, 128, 16, 1024, 2):
+            mapping = OrderedDict.fromkeys(range(size))
+            mapping.move_to_end(0)
+            root = RootGuardManager()
+            root.add_ordered_dict_order_guard(tuple(mapping), [], None)
+            roots.append((root, root.clone_manager(lambda manager: True), mapping))
+
+        def check_roots():
+            for _ in range(20):
+                for root, clone, mapping in roots:
+                    self.assertTrue(root.check(mapping))
+                    self.assertTrue(clone.check(mapping))
+                    wrong = OrderedDict.fromkeys(range(len(mapping)))
+                    self.assertFalse(root.check(wrong))
+                    self.assertFalse(clone.check(wrong))
+
+        with ThreadPoolExecutor(max_workers=4) as executor:
+            list(executor.map(lambda _: check_roots(), range(4)))
+
+    @parametrize("clone", [False, True])
+    @parametrize("subclass", [False, True])
+    @parametrize("reordered", [False, True])
+    def test_ordered_dict_order_guard_recursive_tags(self, clone, subclass, reordered):
+        from torch._dynamo._guard_manager_wrapper import GuardManagerWrapper
+
+        class Mapping(OrderedDict):
+            pass
+
+        class OtherMapping(OrderedDict):
+            pass
+
+        module = torch.nn.Module()
+        module.mapping = (Mapping if subclass else OrderedDict)({1: None, 2: None})
+        root = RootGuardManager()
+        module_mgr = root.dict_getitem_manager(
+            "module", "module", module, default_mgr_enum
+        )
+        dict_mgr = module_mgr.get_generic_dict_manager(
+            "module.__dict__", vars(module), default_mgr_enum
+        )
+        mapping_mgr = dict_mgr.dict_getitem_manager(
+            "mapping",
+            "module.mapping",
+            module.mapping,
+            torch._dynamo.guards.GuardManagerType.DICT_GUARD_MANAGER,
+        )
+        if reordered:
+            module.mapping.move_to_end(1)
+        order = (1, 0) if reordered else (0, 1)
+        mapping_mgr.add_ordered_dict_order_guard(order, ["mapping order"], None)
+        GuardManagerWrapper(root).find_tag_safe_roots()
+        self.assertEqual(
+            module_mgr.is_tag_safe_root(),
+            not subclass
+            and sys.version_info >= (3, 12)
+            and sysconfig.get_config_var("Py_GIL_DISABLED") != 1,
+        )
+        if clone:
+            root = root.clone_manager(lambda manager: True)
+        inputs = {"module": module}
+        self.assertTrue(root.check(inputs))
+        self.assertTrue(root.check(inputs))
+        module.mapping.move_to_end(2 if reordered else 1)
+        self.assertFalse(root.check(inputs))
+        module.mapping.move_to_end(1 if reordered else 2)
+        self.assertTrue(root.check(inputs))
+        if subclass:
+            module.mapping.__class__ = OtherMapping
+            self.assertFalse(root.check(inputs))
+
+    @parametrize("reordered", [False, True])
+    def test_ordered_dict_order_guard_bypasses_callbacks(self, reordered):
+        class Key:
+            fail = False
+
+            def __init__(self, value):
+                self.value = value
+
+            def __hash__(self):
+                if self.fail:
+                    raise AssertionError("guard called __hash__")
+                return self.value
+
+            def __eq__(self, other):
+                if self.fail:
+                    raise AssertionError("guard called __eq__")
+                return True
+
+        class Mapping(OrderedDict):
+            def __iter__(self):
+                raise AssertionError("guard called a Python mapping callback")
+
+            keys = __len__ = __iter__
+
+        first, second = Key(1), Key(2)
+        mapping = Mapping([(first, 1), (second, 2)])
+        if reordered:
+            mapping.move_to_end(first)
+        Key.fail = True
+        order = _ordered_dict_order(mapping)
+        self.assertEqual(order, (1, 0) if reordered else (0, 1))
+        root = RootGuardManager()
+        root.add_ordered_dict_order_guard(order, [], None)
+        self.assertTrue(root.check(mapping))
+        Key.fail = False
+        mapping.move_to_end(second if reordered else first)
+        Key.fail = True
+        self.assertFalse(root.check(mapping))
+
+    def test_ordered_dict_order_guard_does_not_specialize_keys(self):
+        root = RootGuardManager()
+        root.add_ordered_dict_order_guard((1, 0), [], None)
+        for keys in ((1, 2), (11, 12)):
+            mapping = OrderedDict.fromkeys((None, *keys))
+            del mapping[None]
+            self.assertFalse(root.check(mapping))
+            mapping.move_to_end(keys[0])
+            self.assertTrue(root.check(mapping))
+
+    @parametrize("order", [(-1,), (1,), (0, 0)])
+    def test_ordered_dict_order_guard_rejects_invalid_positions(self, order):
+        root = RootGuardManager()
+        with self.assertRaisesRegex(ValueError, "permutation"):
+            root.add_ordered_dict_order_guard(order, [], None)
+
+    @parametrize(
+        "mutation, linked_count",
+        [(mode, count) for mode in ("before", "after") for count in (0, 1, 2)]
+        + [("delete", 1), ("replace", 1), ("duplicate", 1)],
+    )
+    @parametrize("key_type", [str, int])
+    def test_ordered_dict_invalid_storage(self, mutation, linked_count, key_type):
+        mapping = OrderedDict()
+        if mutation == "before":
+            dict.__setitem__(mapping, key_type(0), 0)
+        mapping.update((key_type(i), i) for i in range(1, linked_count + 1))
+        if mutation in ("delete", "replace", "duplicate"):
+            dict.__delitem__(mapping, key_type(1))
+        if mutation == "duplicate":
+            mapping[key_type(1)] = 1
+        if mutation in ("after", "replace", "duplicate"):
+            dict.__setitem__(mapping, key_type(0), 0)
+        valid = OrderedDict(dict.items(mapping))
+        spec = GuardBuilder.ORDERED_DICT_ORDER_MATCH.guard_check_spec
+        order = spec.get_metadata_fn(None, valid)
+        self.assertTrue(spec.eval_fn(valid, order))
+        self.assertIsNone(_ordered_dict_order(mapping))
+        self.assertFalse(spec.eval_fn(mapping, order))
+        self.assertFalse(spec.eval_fn(mapping, None))
+        root = RootGuardManager()
+        root.add_ordered_dict_order_guard(order, [], None)
+        self.assertFalse(root.check(mapping))
+
+    def test_ordered_dict_snapshot_preserves_instance_state(self):
+        class State(dict):
+            pass
+
+        mapping = OrderedDict.fromkeys([1, 2])
+        before = tuple(map(id, gc.get_referents(mapping)))
+        self.assertEqual(guards.ordered_dict_keys(mapping), [1, 2])
+        self.assertEqual(tuple(map(id, gc.get_referents(mapping))), before)
+        mapping.__dict__ = State(extra=1)
+        mapping.move_to_end(1)
+        self.assertEqual(_ordered_dict_order(mapping), (1, 0))
+
+    def test_empty_order_guard_runs_under_dictionary_manager(self):
+        root = RootGuardManager()
+        mapping = OrderedDict()
+        manager = root.dict_getitem_manager(
+            "mapping", "mapping", mapping, dict_mgr_enum
+        )
+        manager.add_ordered_dict_order_guard((), [], None)
+        self.assertTrue(root.check({"mapping": mapping}))
+        mapping["orphan"] = None
+        dict.clear(mapping)
+        self.assertEqual(dict.__len__(mapping), 0)
+        self.assertFalse(root.check({"mapping": mapping}))
+        self.assertFalse(root.check_verbose({"mapping": mapping}).result)
+
+    def test_invalid_ordered_dict_input_snapshot_graph_breaks(self):
+        mapping = OrderedDict(a=1)
+        dict.__setitem__(mapping, "unlinked", 2)
+
+        def fn(x, mapping):
+            return x + len(mapping)
+
+        counter = torch._dynamo.testing.CompileCounter()
+        x = torch.ones(1)
+        self.assertEqual(torch.compile(fn, backend=counter)(x, mapping), x + 2)
+        self.assertEqual(counter.frame_count, 0)
+
+    def test_ordered_dict_snapshot_rejects_duplicate_storage_key(self):
+        from torch._dynamo.utils import (
+            enumerate_items_with_dict_position,
+            InvalidOrderedDict,
+        )
+
+        class Key:
+            hash_value = 0
+
+            def __hash__(self):
+                return self.hash_value
+
+        key = Key()
+        mapping = OrderedDict([(key, 1)])
+        key.hash_value = 1
+        mapping[key] = 2
+        self.assertEqual(len(mapping), 2)
+        with self.assertRaisesRegex(InvalidOrderedDict, "storage differs"):
+            list(enumerate_items_with_dict_position(mapping))
+        self.assertIsNone(_ordered_dict_order(mapping))
 
 
 class Pair:
@@ -69,6 +344,45 @@ def less_match_verbose_code_parts(expected):
 
 
 class GuardManagerTests(torch._dynamo.test_case.TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
+    def test_empty_dict_identity_guard(self):
+        mapping = {}
+        root = RootGuardManager()
+        manager = root.dict_getitem_manager(
+            "mapping",
+            "mapping",
+            mapping,
+            torch._dynamo.guards.GuardManagerType.DICT_GUARD_MANAGER,
+        )
+        manager.add_id_match_guard(id(mapping), ["mapping identity"], None)
+        self.assertTrue(root.check({"mapping": mapping}))
+        self.assertFalse(root.check({"mapping": {}}))
+        self.assertFalse(root.check_verbose({"mapping": {}}).result)
+
+    def test_cpp_shape_guard_missing_windows_compiler_falls_back(self):
+        from torch._inductor.codecache import CppCodeCache
+        from torch._inductor.cpp_builder import check_compiler_exist_windows
+        from torch._inductor.cpu_vec_isa import valid_vec_isa_list
+
+        def fn(x):
+            return x.sin()
+
+        CppCodeCache.cache_clear()
+        check_compiler_exist_windows.cache_clear()
+        valid_vec_isa_list.cache_clear()
+
+        x = torch.randn(2, 3)
+        torch._dynamo.mark_dynamic(x, 0)
+        with (
+            torch._dynamo.config.patch(enable_cpp_symbolic_shape_guards=True),
+            mock.patch("torch._inductor.cpp_builder._IS_WINDOWS", True),
+            mock.patch.dict(os.environ, {"CXX": "definitely_missing_cl_for_157458"}),
+        ):
+            actual = torch.compile(fn, backend="eager")(x)
+
+        self.assertEqual(actual, fn(x))
+
     def test_guard_debug_info_user_stack(self):
         """Test that GuardDebugInfo can store user stack trace information."""
         import traceback
@@ -160,6 +474,27 @@ user_stack=None)
         finally:
             torch.set_autocast_cache_enabled(old_cache)
 
+    def test_global_state_reason_autocast(self):
+        guard = GlobalStateGuard()
+        with torch.autocast("cpu", dtype=torch.bfloat16):
+            self.assertIs(guard.check(), False)
+            self.assertEqual(guard.reason(), "autocast(cpu)_enabled ")
+            guard = GlobalStateGuard()
+            self.assertIs(guard.check(), True)
+            with torch.autocast("cpu", dtype=torch.float16):
+                self.assertIs(guard.check(), False)
+                self.assertEqual(guard.reason(), "autocast(cpu)_dtype ")
+        self.assertIs(guard.check(), False)
+
+    def test_global_state_autocast_round_trip(self):
+        with torch.autocast("cpu", dtype=torch.bfloat16):
+            state = GlobalStateGuard().__getstate__()
+        guard = GlobalStateGuard()
+        guard.__setstate__(state)
+        self.assertIs(guard.check(), False)
+        with torch.autocast("cpu", dtype=torch.bfloat16):
+            self.assertIs(guard.check(), True)
+
     def test_python_lambda_leaf_guard(self):
         root = RootGuardManager()
         const_guard = guards.LAMBDA_GUARD(
@@ -200,6 +535,34 @@ user_stack=None)
         self.assertFalse(guard({}))
         self.assertFalse(guard(5))
         self.assertFalse(guard("foo"))
+
+    def test_fake_script_type_match_guard(self):
+        class Real:
+            pass
+
+        class Other:
+            pass
+
+        root = RootGuardManager()
+        real = Real()
+        fake = FakeScriptObject(object(), "Real", real)
+        guard = guards.FAKE_SCRIPT_TYPE_MATCH(
+            root,
+            FakeScriptObject,
+            id_type(real),
+            ["type match through FakeScriptObject"],
+            None,
+        )
+
+        # Passes for the FakeScriptObject at compile time and the real
+        # underlying object at runtime.
+        self.assertTrue(guard(fake))
+        self.assertTrue(guard(real))
+        # Different real type wrapped in FakeScriptObject should fail.
+        self.assertFalse(guard(FakeScriptObject(object(), "Other", Other())))
+        # Different raw type should fail.
+        self.assertFalse(guard(Other()))
+        self.assertFalse(guard(5))
 
     def test_id_guard(self):
         root = RootGuardManager()
@@ -255,7 +618,7 @@ user_stack=None)
         self.assertTrue(guard(foo))
 
         try:
-            torch.set_default_device("cuda")
+            torch.set_default_device("meta")
             self.assertFalse(guard(foo))
         finally:
             torch.set_default_device(None)
@@ -333,22 +696,101 @@ user_stack=None)
 
     def test_dynamic_indices_guard(self):
         root = RootGuardManager()
-        guard1 = guards.DYNAMIC_INDICES(root, set(), ["x.size(0) == y.size(0)"], None)
-        guard2 = guards.DYNAMIC_INDICES(
-            root, set({0, 1}), ["x.size(0) == y.size(0)"], None
+
+        # Test with expected attr: _dynamo_dynamic_indices = {0, 1}
+        # and absent attr: _dynamo_static_indices
+        expected_attrs = {"_dynamo_dynamic_indices": {0, 1}}
+        absent_attrs = ["_dynamo_static_indices"]
+        dependent_attrs = {}  # type: ignore[var-annotated]
+        guard = guards.DIMENSION_DYNAMIC_MARKING_GUARD(
+            root,
+            expected_attrs,
+            absent_attrs,
+            dependent_attrs,
+            ["dimension marking guard"],
+            None,
         )
 
+        # No attr at all -> pass (unspecified = don't care)
         x = torch.randn(4)
-        self.assertTrue(guard1(x))
-        self.assertTrue(guard2(x))
+        self.assertTrue(guard(x))
 
-        x._dynamo_dynamic_indices = set({0})
-        self.assertFalse(guard1(x))
-        self.assertTrue(guard2(x))
+        # Exact match -> pass
+        x._dynamo_dynamic_indices = {0, 1}
+        x._has_dynamo_dim_marking = True
+        self.assertTrue(guard(x))
 
-        x._dynamo_dynamic_indices = set({2})
-        self.assertFalse(guard1(x))
-        self.assertFalse(guard2(x))
+        # Subset -> pass (runtime markings are a subset of compiled)
+        x._dynamo_dynamic_indices = {0}
+        x._has_dynamo_dim_marking = True
+        self.assertTrue(guard(x))
+
+        # Different set -> fail
+        x._dynamo_dynamic_indices = {2}
+        x._has_dynamo_dim_marking = True
+        self.assertFalse(guard(x))
+
+        # Absent attr present -> fail
+        x._dynamo_dynamic_indices = {0, 1}
+        x._dynamo_static_indices = {0}
+        x._has_dynamo_dim_marking = True
+        self.assertFalse(guard(x))
+
+    def test_dimension_marking_guard_dependent_attrs(self):
+        root = RootGuardManager()
+
+        # Test dependent_attrs: _dynamo_shape_ids is checked only when
+        # _dynamo_unbacked_indices (gate) is present.
+        expected_attrs = {"_dynamo_unbacked_indices": {0}}
+        absent_attrs = []  # type: ignore[var-annotated]
+        dependent_attrs = {
+            "_dynamo_shape_ids": ({0: "batch"}, "_dynamo_unbacked_indices"),
+        }
+        guard = guards.DIMENSION_DYNAMIC_MARKING_GUARD(
+            root,
+            expected_attrs,
+            absent_attrs,
+            dependent_attrs,
+            ["dimension marking guard dependent"],
+            None,
+        )
+
+        # No gate attr -> pass (don't care)
+        x = torch.randn(4)
+        self.assertTrue(guard(x))
+
+        # Gate present + dependent attr matches -> pass
+        x._dynamo_unbacked_indices = {0}
+        x._dynamo_shape_ids = {0: "batch"}
+        x._has_dynamo_dim_marking = True
+        self.assertTrue(guard(x))
+
+        # Gate present + dependent attr mismatch -> fail
+        x._dynamo_shape_ids = {0: "other"}
+        self.assertFalse(guard(x))
+
+        # Gate present + dependent attr absent + expected non-None -> fail
+        del x._dynamo_shape_ids
+        self.assertFalse(guard(x))
+
+        # Test with expected=None for dependent attr (compile-time also absent)
+        dependent_attrs_none = {
+            "_dynamo_shape_ids": (None, "_dynamo_unbacked_indices"),
+        }
+        guard2 = guards.DIMENSION_DYNAMIC_MARKING_GUARD(
+            root,
+            expected_attrs,
+            absent_attrs,
+            dependent_attrs_none,
+            ["dimension marking guard dependent none"],
+            None,
+        )
+
+        # Gate present + dependent attr absent + expected None -> pass
+        y = torch.randn(4)
+        y._dynamo_unbacked_indices = {0}
+        y._has_dynamo_dim_marking = True
+        self.assertTrue(guard2(y))
 
     def test_tensor_match_guard(self):
         guard_manager = RootGuardManager()
@@ -364,6 +806,7 @@ user_stack=None)
             None,
             type(x),
             torch._C._dispatch_keys(x),
+            False,
         )
         self.assertTrue(guard_manager.check(x))
         self.assertTrue(guard_manager.check_verbose(x).result)
@@ -378,6 +821,44 @@ user_stack=None)
         self.assertTrue(
             "tensor 'x' stride mismatch" in debug_info.verbose_code_parts[0]
         )
+
+    @skipIfCppFakeTensor("no nested tensor support")
+    def test_tensor_match_guard_throw_restores_torch_function(self):
+        # The root disables the TorchFunction TLS while its accessors run and
+        # restores it on scope exit, so a C++ throw out of an accessor leaves
+        # the state as it found it. TENSOR_MATCH on a strided nested tensor is
+        # such a throw: it fires a TORCH_CHECK reading the strides (check) or
+        # sizes (check_verbose). The guard is built from explicit size and
+        # stride lists because building it from the tensor reads the same
+        # strides, and the accessor is the root's own so nothing else can
+        # reject the input first.
+        nested = torch.nested.nested_tensor(
+            [torch.randn(2, 3), torch.randn(3, 3)], layout=torch.strided
+        )
+        root = RootGuardManager()
+        manager = root.dict_getitem_manager("x", "L['x']", nested, default_mgr_enum)
+        manager.add_tensor_match_guard(
+            nested,
+            [None] * 3,
+            [None] * 3,
+            "x",
+            ["check_tensor(x)"],
+            None,
+            type(nested),
+            torch._C._dispatch_keys(nested),
+        )
+        # Under a non-default state, so restoring the captured old state is
+        # told apart from resetting to ENABLED.
+        err = "NestedTensorImpl doesn't support"
+        with torch._C.DisableTorchFunctionSubclass():
+            state = torch._C._get_torch_function_state()
+            self.assertEqual(state, torch._C._TorchFunctionState.SUBCLASSES_DISABLED)
+            with self.assertRaisesRegex(RuntimeError, err):
+                root.check({"x": nested})
+            self.assertEqual(torch._C._get_torch_function_state(), state)
+            with self.assertRaisesRegex(RuntimeError, err):
+                root.check_verbose({"x": nested})
+            self.assertEqual(torch._C._get_torch_function_state(), state)
 
     def test_no_tensor_aliasing_guard(self):
         guard_manager = RootGuardManager()
@@ -412,6 +893,9 @@ user_stack=None)
         self.assertTrue(isinstance(x_guards[0], NO_TENSOR_ALIASING))
         self.assertTrue(isinstance(y_guards[0], NO_TENSOR_ALIASING))
         self.assertTrue(isinstance(z_guards[0], NO_TENSOR_ALIASING))
+        self.assertFalse(x_guard_mgr.has_unoptimized_relational_guard())
+        self.assertFalse(y_guard_mgr.has_unoptimized_relational_guard())
+        self.assertFalse(z_guard_mgr.has_unoptimized_relational_guard())
         # Check that the two guards are the same object
         self.assertTrue(x_guards[0] is y_guards[0] is z_guards[0])
         self.assertFalse(guard_manager.check(f_locals))
@@ -445,14 +929,13 @@ user_stack=None)
         del x
         self.assertFalse(guard(weakref_x()))
 
-    @unittest.skipIf(not torch.cuda.is_available(), "requires cuda")
     def test_call_function_no_args_guard(self):
         root = RootGuardManager()
-        x = torch.cuda.current_device()
+        x = 0
         guard = guards.EQUALS_MATCH(root, x, [0], None)
-        self.assertTrue(guard(0))
-        self.assertFalse(guard(1))
-        self.assertFalse(guard(2))
+        self.assertTrue(guard(x))
+        self.assertFalse(guard(x + 1))
+        self.assertFalse(guard(x + 2))
 
     def test_guard_manager_leaf_guard(self):
         guard_manager = RootGuardManager()
@@ -616,6 +1099,26 @@ user_stack=None)
             guard_str,
         )
 
+    def test_code_parts_include_epilogue_lambda_guards(self):
+        def fn(x):
+            if x.numel() >= 1024:
+                return x + 5
+            return x * 2
+
+        opt_fn = torch.compile(fn, backend="eager")
+        x = torch.ones(2)
+        torch._dynamo.mark_dynamic(x, 0)
+        opt_fn(x)
+
+        cache_entries = _debug_get_cache_entry_list(fn.__code__)
+        self.assertEqual(len(cache_entries), 1)
+        guard_manager = cache_entries[0].guard_manager
+        self.assertIn("L['x'].size()[0]", str(guard_manager))
+        self.assertTrue(
+            any("L['x'].size()[0]" in part for part in guard_manager.code_parts),
+            guard_manager.code_parts,
+        )
+
     def test_dict_getitem_accessor(self):
         foo = {
             "a": 1,
@@ -634,6 +1137,413 @@ user_stack=None)
         self.assertTrue(guards_manager.check(foo))
         self.assertFalse(guards_manager.check({"a": 1, "b": 3}))
 
+    def test_dict_getitem_accessor_with_object_aliasing_guard(self):
+        a = tuple(range(1000, 1002))
+        b = tuple(range(1000, 1002))
+        d = {"a": a}
+
+        guards_manager = RootGuardManager()
+        x_mgr = guards_manager.framelocals_manager(("x", 0), "x", a, default_mgr_enum)
+        d_mgr = guards_manager.framelocals_manager(("d", 1), "d", d, default_mgr_enum)
+        d_a_mgr = d_mgr.dict_getitem_manager("a", "d['a']", a, default_mgr_enum)
+        install_object_aliasing_guard(x_mgr, d_a_mgr, ["x is d['a']"], None)
+
+        self.assertTrue(d_a_mgr.has_object_aliasing_guard())
+        self.assertTrue(d_a_mgr.has_unoptimized_relational_guard())
+        self.assertTrue(guards_manager.check({"x": a, "d": d}))
+        self.assertFalse(guards_manager.check({"x": b, "d": d}))
+
+    def test_nested_framelocals_accessor_with_object_aliasing_guard(self):
+        a = tuple(range(1000, 1002))
+        b = tuple(range(1000, 1002))
+        d = {"t": (a,)}
+
+        guards_manager = RootGuardManager()
+        x_mgr = guards_manager.framelocals_manager(("x", 0), "x", a, default_mgr_enum)
+        d_mgr = guards_manager.framelocals_manager(("d", 1), "d", d, default_mgr_enum)
+        # This synthetic nested FrameLocals accessor directly exercises the
+        # descendant-accessor condition; production installs it only at root.
+        d_t_mgr = d_mgr.framelocals_manager(
+            ("t", 0), "d['t']", d["t"], default_mgr_enum
+        )
+        d_t_item_mgr = d_t_mgr.tuple_getitem_manager(
+            0, "d['t'][0]", a, default_mgr_enum
+        )
+        install_object_aliasing_guard(x_mgr, d_t_item_mgr, ["x is d['t'][0]"], None)
+
+        self.assertTrue(guards_manager.check({"x": a, "d": d}))
+        self.assertFalse(guards_manager.check({"x": b, "d": d}))
+
+    def test_storage_overlapping_guard_not_tag_safe(self):
+        from torch._dynamo._guard_manager_wrapper import GuardManagerWrapper
+
+        storage = torch.randn(6)
+        a = storage[:2]
+        overlapping = storage[1:3]
+        non_overlapping = storage[3:5]
+        d = {"a": a}
+
+        guards_manager = RootGuardManager()
+        x_mgr = guards_manager.framelocals_manager(
+            ("x", 0), "x", overlapping, default_mgr_enum
+        )
+        d_mgr = guards_manager.framelocals_manager(("d", 1), "d", d, default_mgr_enum)
+        d_a_mgr = d_mgr.dict_getitem_manager("a", "d['a']", a, default_mgr_enum)
+        install_storage_overlapping_guard(
+            [x_mgr, d_a_mgr], [], ["x overlaps d['a']"], None
+        )
+
+        GuardManagerWrapper(guards_manager).find_tag_safe_roots()
+
+        self.assertTrue(x_mgr.has_unoptimized_relational_guard())
+        self.assertTrue(d_a_mgr.has_unoptimized_relational_guard())
+        self.assertFalse(x_mgr.is_tag_safe())
+        self.assertFalse(d_mgr.is_tag_safe())
+        self.assertFalse(d_a_mgr.is_tag_safe())
+        self.assertTrue(guards_manager.check({"x": overlapping, "d": d}))
+        self.assertFalse(guards_manager.check({"x": non_overlapping, "d": d}))
+
+    def test_storage_overlapping_guard_separate_storages(self):
+        # Inputs that shared a storage at compile time must still share one,
+        # overlapping or not: AOTAutograd rebuilds all of them from one
+        # synthetic base, or treats them as independent of other storages.
+        storage, other = torch.randn(8), torch.randn(8)
+
+        def make_guard(overlapping, non_overlapping):
+            root = RootGuardManager()
+            values = {**overlapping, **non_overlapping}
+            managers = {
+                name: root.framelocals_manager((name, i), name, v, default_mgr_enum)
+                for i, (name, v) in enumerate(values.items())
+            }
+            install_storage_overlapping_guard(
+                [managers[name] for name in overlapping],
+                [managers[name] for name in non_overlapping],
+                ["storage overlap"],
+                None,
+            )
+            return root
+
+        # a and b overlap, c doesn't.
+        scope = {"a": storage[:2], "b": storage[1:3], "c": storage[4:6]}
+        root = make_guard({"a": scope["a"], "b": scope["b"]}, {"c": scope["c"]})
+        self.assertTrue(root.check(scope))
+        self.assertFalse(root.check({**scope, "b": other[1:3]}))
+        self.assertFalse(root.check({**scope, "c": other[4:6]}))
+
+        # Nothing overlaps.
+        scope = {"a": storage[:2], "c": storage[4:6]}
+        root = make_guard({}, scope)
+        self.assertTrue(root.check(scope))
+        self.assertFalse(root.check({**scope, "c": other[4:6]}))
+
+    def _make_disjoint_storage_partition_guard(
+        self, values, partition=(), storage_groups=()
+    ):
+        root = RootGuardManager()
+        manager = root.framelocals_manager(("x", 0), "x", values, default_mgr_enum)
+        children = [
+            manager.tuple_getitem_manager(i, f"x[{i}]", t, default_mgr_enum)
+            for i, t in enumerate(values)
+        ]
+        label = ["disjoint storage partition"]
+        guards.install_storage_overlap_partition_guard(
+            children, partition, storage_groups, label, None
+        )
+        return root
+
+    def test_storage_overlap_partition_guard_storage_groups(self):
+        # AOTAutograd rebuilds every view of a storage from one synthetic base,
+        # so a view moved to another storage must fail the guard even when the
+        # overlap partition is unchanged.
+        storage, other = torch.randn(8), torch.randn(8)
+        values = (storage[:2], storage[1:3], storage[4:6], torch.randn(2))
+        root = self._make_disjoint_storage_partition_guard(
+            values, partition=((0, 1),), storage_groups=((0, 1, 2),)
+        )
+        self.assertTrue(root.check({"x": values}))
+        moved = (values[0], values[1], other[4:6], values[3])
+        self.assertFalse(root.check({"x": moved}))
+        # The singleton input can move anywhere that doesn't overlap.
+        self.assertTrue(root.check({"x": values[:3] + (storage[6:8],)}))
+
+    def test_disjoint_storage_partition_uses_live_metadata(self):
+        backing = torch.empty(36)
+        buffers = backing.split(4)
+        columns = torch.empty(2, 8)
+        strided = (columns[:, :4], columns[:, 4:])
+        empty_base = torch.empty(1)
+        empty = (empty_base[:0], empty_base[:0])
+        values = buffers + strided + empty
+
+        root = self._make_disjoint_storage_partition_guard(values)
+        scope = {"x": values}
+        self.assertTrue(root.check(scope))
+
+        # Rebind an existing view to overlapping bytes in the same storage.
+        view = buffers[-1]
+        view.set_(backing.untyped_storage(), 2, view.shape, view.stride())
+        self.assertFalse(root.check(scope))
+        view.set_(backing.untyped_storage(), 32, view.shape, view.stride())
+        self.assertTrue(root.check(scope))
+
+        overlapping_columns = (strided[0], columns[:, 2:6])
+        self.assertFalse(root.check({"x": buffers + overlapping_columns + empty}))
+        self.assertFalse(root.check({"x": buffers + strided + (empty[0], empty[0])}))
+        self.assertTrue(root.check(scope))
+
+        class_checks = 0
+
+        class NonTensor:
+            @property
+            def __class__(self):
+                nonlocal class_checks
+                class_checks += 1
+                return type(self)
+
+        value = NonTensor()
+        self.assertTrue(root.check({"x": values[:-1] + (value,)}))
+        self.assertEqual(class_checks, 1)
+
+    def test_disjoint_storage_partition_distinct_storages(self):
+        # The guard skips the overlap check when the inputs' storages are the
+        # same distinct set as on an earlier call, so it must still see an
+        # input's storage changing in place.
+        base = torch.randn(8)
+        values = (base[:4],) + tuple(torch.randn(4) for _ in range(9))
+        root = self._make_disjoint_storage_partition_guard(values)
+        scope = {"x": values}
+        self.assertTrue(root.check(scope))
+        self.assertTrue(root.check(scope))
+
+        last, storage = values[-1], values[-1].untyped_storage()
+        last.set_(base.untyped_storage(), 2, (4,), (1,))
+        self.assertFalse(root.check(scope))
+        last.set_(base.untyped_storage(), 4, (4,), (1,))
+        self.assertTrue(root.check(scope))
+        last.set_(storage, 0, (4,), (1,))
+        self.assertTrue(root.check(scope))
+        self.assertFalse(root.check({"x": values[:-1] + (values[0],)}))
+        self.assertTrue(root.check(scope))
+
+    def test_disjoint_storage_partition_tiled_views(self):
+        backing = torch.empty(16, 16)
+        tiles = tuple(
+            backing[row : row + height, col : col + width]
+            for row in (0, 4, 8, 12)
+            for col, height, width in ((0, 4, 3), (4, 3, 4), (10, 3, 2))
+        )
+        root = self._make_disjoint_storage_partition_guard(tiles)
+        self.assertTrue(root.check({"x": tiles[::-1]}))
+
+        # A staggered tile still falls in disjoint columns. It must pass even
+        # when the row-band check cannot prove the tiles are disjoint.
+        staggered = tiles[:2] + (backing[1:4, 10:12],) + tiles[3:]
+        self.assertTrue(root.check({"x": staggered}))
+
+        overlapping = tiles[:2] + (backing[:3, 1:3],) + tiles[3:]
+        self.assertFalse(root.check({"x": overlapping}))
+
+        # Overlap across different starting rows needs the pairwise check.
+        crossing = tiles[:2] + (backing[2:4, 2:6],) + tiles[3:]
+        self.assertFalse(root.check({"x": crossing}))
+
+        # This view starts in one storage row and overlaps the next.
+        wrapped = backing.as_strided((1, 2), (16, 1), 15)
+        wrapping = (wrapped, backing[1:2, :1], tiles[2][:1]) + tiles[3:]
+        self.assertFalse(root.check({"x": wrapping}))
+
+    def test_storage_overlap_partition_guard_text_appears_once(self):
+        # The partition guard is attached to every input, and its text names
+        # every input, so repeating it per input would be quadratic in size.
+        root = self._make_disjoint_storage_partition_guard(torch.empty(40).split(4))
+        wrapper = torch._dynamo.guards.GuardManagerWrapper(root)
+        wrapper.populate_code_parts_for_debugging()
+        label = "disjoint storage partition"
+        self.assertEqual(str(wrapper).count(label), 1)
+        self.assertEqual(sum(label in p for p in wrapper.code_parts), 1)
+
+    def test_compute_overlapping_tensor_groups_buckets_storages(self):
+        # Tensors on different storages never overlap, even when their element
+        # ranges intersect: first[:6], second[:6] and the last tensor all span
+        # elements 0-5.
+        first = torch.arange(12)
+        second = torch.arange(12)
+        tensors = [
+            first[:6],
+            first[3:9],
+            second[:6],
+            second[3:9],
+            torch.arange(6),
+        ]
+
+        groups = compute_overlapping_tensor_groups(tensors, symbolic=False)
+
+        self.assertEqual(groups, [[0, 1], [2, 3]])
+        self.assertEqual(
+            compute_overlapping_tensors(tensors, symbolic=False),
+            {0, 1, 2, 3},
+        )
+
+    def test_compute_overlapping_tensor_groups_repeated_tensor(self):
+        # A repeated tensor overlaps itself without reading its metadata: a
+        # sparse tensor has no strides, and an unbacked numel can't be compared
+        # with 0.
+        sparse = torch.eye(2).to_sparse_csr()
+        shape_env = ShapeEnv()
+        with FakeTensorMode(shape_env=shape_env):
+            unbacked = torch.empty(shape_env.create_unbacked_symint(), 16)
+        for t in (sparse, unbacked):
+            for n in (2, SWEEP_MIN_BUCKET_SIZE):
+                self.assertEqual(
+                    compute_overlapping_tensor_groups([t] * n), [list(range(n))]
+                )
+
+    def _all_pairs_overlap_groups(self, tensors, symbolic=True):
+        # Two-tensor calls always take the direct pairwise path, so they give
+        # an all-pairs reference for the swept path used by larger buckets.
+        parents = list(range(len(tensors)))
+
+        def find(i):
+            while parents[i] != i:
+                i = parents[i]
+            return i
+
+        for i in range(len(tensors)):
+            for j in range(i):
+                pair = [tensors[j], tensors[i]]
+                if compute_overlapping_tensor_groups(pair, symbolic=symbolic):
+                    parents[find(i)] = find(j)
+        components = {}
+        for i in range(len(tensors)):
+            components.setdefault(find(i), []).append(i)
+        return sorted(c for c in components.values() if len(c) > 1)
+
+    def test_compute_overlapping_tensor_groups_matches_all_pairs(self):
+        gen = torch.Generator().manual_seed(0)
+
+        def randint(lo, hi):
+            return int(torch.randint(lo, hi, (), generator=gen))
+
+        def random_view(base):
+            mat = base[:3600].view(60, 60)
+            cube = base.view(16, 16, 16)
+            kind = randint(0, 100)
+            if kind < 25:
+                s = randint(0, 4000)
+                return base[s : s + randint(1, 64)]
+            if kind < 35:
+                s = randint(0, 4000)
+                return base[s : s + randint(1, 64) : randint(2, 9)]
+            if kind < 60:
+                # Tiles in the same row band have intersecting element ranges
+                # but may be disjoint, which the sweep must hand to the
+                # pairwise check.
+                r, c = randint(0, 56), randint(0, 56)
+                return mat[r : r + randint(1, 5), c : c + randint(1, 5)]
+            if kind < 70:
+                r, c = randint(0, 56), randint(0, 56)
+                return mat[r : r + randint(1, 5), c : c + randint(1, 5)].t()
+            if kind < 90:
+                a, b, c = randint(0, 15), randint(0, 15), randint(0, 15)
+                return cube[a : a + 2, b : b + 2, c : c + 2]
+            if kind < 98:
+                return base[randint(0, 4096) :][:0]
+            return base
+
+        for _ in range(300):
+            bases = [torch.zeros(4096) for _ in range(randint(1, 5))]
+            tensors = [
+                random_view(bases[randint(0, len(bases))])
+                for _ in range(randint(8, 60))
+            ]
+            tensors += [tensors[randint(0, len(tensors))] for _ in range(2)]
+            expected = self._all_pairs_overlap_groups(tensors, symbolic=False)
+            actual = compute_overlapping_tensor_groups(tensors, symbolic=False)
+            self.assertEqual(actual, expected)
+
+    def test_compute_overlapping_tensor_groups_symbolic(self):
+        shape_env = ShapeEnv()
+        s0 = shape_env.create_symintnode(
+            shape_env.create_symbol(20, ConstantSource("s0")), hint=20
+        )
+        s1 = shape_env.create_symintnode(
+            shape_env.create_symbol(10, ConstantSource("s1")), hint=10
+        )
+        with FakeTensorMode(shape_env=shape_env):
+            base = torch.empty(s0, s1)
+            flat = base.view(-1)
+
+            # Views sharing offset 0 must not make the sort install a
+            # tie-break guard on their last elements.
+            tied = [
+                base,
+                base[0],
+                base[0, :3],
+                base[0, :1],
+                base[:, 0],
+                base[:2, 0],
+                base[:3],
+                base[:1],
+                base[:, :2],
+                base[:2, :2],
+            ]
+            self.assertGreaterEqual(len(tied), SWEEP_MIN_BUCKET_SIZE)
+            expected = self._all_pairs_overlap_groups(tied)
+            guards = list(shape_env.guards)
+            self.assertEqual(compute_overlapping_tensor_groups(tied), expected)
+            self.assertEqual(shape_env.guards, guards)
+
+            # Symbolic offsets whose order isn't implied by the symbols'
+            # ranges. The sweep may install different guards here, but the
+            # partition must match the all-pairs result.
+            mixed = [
+                base[1],
+                base[2],
+                base[3],
+                base[1:3, 1],
+                base[5:7, 2:4],
+                base[6:8, 3:5],
+                base[6:8, 5:7],
+                flat[s0 : s0 + 2],
+                flat[s0 + 1 : s0 + 3],
+                flat[2 * s0 : 2 * s0 + 1],
+                base[10:12, :2],
+                base[11],
+                base[14],
+                base[15, :3],
+            ]
+            self.assertGreaterEqual(len(mixed), SWEEP_MIN_BUCKET_SIZE)
+            expected = self._all_pairs_overlap_groups(mixed)
+            groups = compute_overlapping_tensor_groups(mixed)
+            self.assertEqual(groups, expected)
+            self.assertGreaterEqual(len(groups), 2)
+
+    def test_compute_overlapping_tensor_groups_symbolic_ties(self):
+        # Two offsets with equal hints. The pairwise check only records how
+        # the later tensor's offset compares to the earlier one's, so the sweep
+        # must not also record the opposite comparison, which would pin the
+        # offsets as equal.
+        shape_env = ShapeEnv(duck_shape=False)
+        a, b = (
+            shape_env.create_symintnode(
+                shape_env.create_symbol(3, ConstantSource(name)), hint=3
+            )
+            for name in ("a", "b")
+        )
+        with FakeTensorMode(shape_env=shape_env):
+            flat = torch.empty(1000)
+            views = [flat[a : a + 2], flat[b : b + 2]]
+            views += [
+                flat[100 + 5 * k : 102 + 5 * k]
+                for k in range(SWEEP_MIN_BUCKET_SIZE - 2)
+            ]
+            self.assertEqual(compute_overlapping_tensor_groups(views), [[0, 1]])
+        # The pairwise check accepts a = 4, b = 3.
+        values = {a.node.expr: 4, b.node.expr: 3}
+        for guard in shape_env.guards:
+            self.assertTrue(guard.expr.subs(values), guard.expr)
+
     def test_globals(self):
         global global_pair, Pair
         guard_manager = RootGuardManager()
@@ -642,9 +1552,11 @@ user_stack=None)
         ).getitem_manager("global_pair", "", global_pair, default_mgr_enum)
 
         gpair_mgr.add_lambda_guard(
-            lambda x: isinstance(x, Pair)
-            and isinstance(x.x, torch.Tensor)
-            and isinstance(x.y, int),
+            lambda x: (
+                isinstance(x, Pair)
+                and isinstance(x.x, torch.Tensor)
+                and isinstance(x.y, int)
+            ),
             "global guard fail",
             None,
         )
@@ -815,9 +1727,13 @@ user_stack=None)
 
         self.assertTrue(root.check(f_locals))
 
-        # Check that no one can add a leaf guard
+        # ID_MATCH is the only leaf guard supported on DictGuardManager.
+        dict_mgr.add_id_match_guard(id(f_locals["d"]), "id match on dict", None)
+        self.assertTrue(root.check(f_locals))
+
+        # Other leaf guards are rejected.
         with self.assertRaises(RuntimeError):
-            dict_mgr.add_id_match_guard(id_type(f_locals), "id match", None)
+            dict_mgr.add_equals_match_guard(f_locals["d"], ["equals match"], None)
 
         # Check that no one can add an arbitrary accessor
         with self.assertRaises(RuntimeError):
@@ -968,6 +1884,8 @@ user_stack=None)
 
 
 class TypePropagationTests(torch._dynamo.test_case.TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
     @torch._dynamo.config.patch(skip_tensor_guards_with_matching_dict_tags=True)
     def test_basic_types(self):
         class Foo:
@@ -1029,6 +1947,8 @@ class TypePropagationTests(torch._dynamo.test_case.TestCase):
 
 
 class DuplicateGuardTest(torch._dynamo.test_case.TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
     def test_duplicate_guard(self):
         class Foo:
             def __init__(self):
@@ -1056,8 +1976,7 @@ class DuplicateGuardTest(torch._dynamo.test_case.TestCase):
 
         def hook(guard_wrapper, f_locals, builder):
             guard_str = str(guard_wrapper)
-            # One for tensor and one for y
-            self.assertEqual(guard_str.count("NO_HASATTR"), 2)
+            self.assertEqual(guard_str.count("NO_HASATTR"), 1)
 
         opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
         with install_guard_manager_testing_hook(hook):
@@ -1066,19 +1985,25 @@ class DuplicateGuardTest(torch._dynamo.test_case.TestCase):
 
 class RecursiveDictTagTests(torch._dynamo.test_case.TestCase):
     def setUp(self):
+        super().setUp()
         self._prev = torch._dynamo.config.use_recursive_dict_tags_for_guards
         torch._dynamo.config.use_recursive_dict_tags_for_guards = True
 
     def tearDown(self):
+        super().tearDown()
         torch._dynamo.config.use_recursive_dict_tags_for_guards = self._prev
 
 
 class TagSafetyChecks(RecursiveDictTagTests):
+    hw_classification = HardwareClassification.GENERIC
+
     def setUp(self):
+        super().setUp()
         self._prev = torch._dynamo.config.use_recursive_dict_tags_for_guards
         torch._dynamo.config.use_recursive_dict_tags_for_guards = True
 
     def tearDown(self):
+        super().tearDown()
         torch._dynamo.config.use_recursive_dict_tags_for_guards = self._prev
 
     def test_immutable_tag_safe(self):
@@ -1252,6 +2177,145 @@ class TagSafetyChecks(RecursiveDictTagTests):
         with install_guard_manager_testing_hook(hook):
             opt_fn(torch.randn(4, 4))
 
+    def test_unoptimized_relational_guard_not_tag_safe(self):
+        from torch._dynamo._guard_manager_wrapper import GuardManagerWrapper
+
+        a = tuple(range(1000, 1002))
+        d = {"a": a}
+        root = RootGuardManager()
+        x_mgr = root.framelocals_manager(("x", 0), "x", a, default_mgr_enum)
+        d_mgr = root.framelocals_manager(("d", 1), "d", d, default_mgr_enum)
+        d_a_mgr = d_mgr.dict_getitem_manager("a", "d['a']", a, default_mgr_enum)
+        install_object_aliasing_guard(x_mgr, d_a_mgr, ["x is d['a']"], None)
+
+        GuardManagerWrapper(root).find_tag_safe_roots()
+
+        self.assertTrue(x_mgr.has_unoptimized_relational_guard())
+        self.assertTrue(d_a_mgr.has_unoptimized_relational_guard())
+        self.assertFalse(x_mgr.is_tag_safe())
+        self.assertFalse(d_mgr.is_tag_safe())
+        self.assertFalse(d_a_mgr.is_tag_safe())
+
+    def test_nested_relational_guard_not_tag_safe(self):
+        from torch._dynamo.testing import CompileCounter
+
+        class Mod(torch.nn.Module):
+            def __init__(self, value):
+                super().__init__()
+                self.a = (value,)
+
+        base = torch.randn(2)
+        different = base.clone()
+        mod = Mod(base)
+
+        def fn(t, x, m):
+            if x is m.a[0]:
+                return t + 1
+            return t - 1
+
+        try:
+            from .utils import install_guard_manager_testing_hook
+        except ImportError:
+            from utils import install_guard_manager_testing_hook
+
+        checked_matching_graph = False
+
+        def hook(guard_wrapper, f_locals, builder):
+            nonlocal checked_matching_graph
+
+            if f_locals["x"] is not f_locals["m"].a[0]:
+                return
+
+            from torch._dynamo.source import AttrSource, GetItemSource, LocalSource
+
+            checked_matching_graph = True
+            m_source = LocalSource("m")
+            m_a_source = AttrSource(m_source, "a")
+            m_a_item_source = GetItemSource(m_a_source, 0)
+
+            m_mgr = builder.get_guard_manager_from_source(m_source)
+            m_a_mgr = builder.get_guard_manager_from_source(m_a_source)
+            m_a_item_mgr = builder.get_guard_manager_from_source(m_a_item_source)
+
+            self.assertTrue(m_a_item_mgr.has_unoptimized_relational_guard())
+            self.assertFalse(m_a_item_mgr.is_tag_safe())
+            self.assertFalse(m_a_mgr.is_tag_safe())
+            self.assertFalse(m_mgr.is_tag_safe())
+
+        with torch._dynamo.config.patch(use_recursive_dict_tags_for_guards=True):
+            counter = CompileCounter()
+            opt_fn = torch.compile(fn, backend=counter, fullgraph=True)
+            t = torch.tensor(0)
+
+            with install_guard_manager_testing_hook(hook):
+                self.assertEqual(
+                    [
+                        opt_fn(t, base, mod).item(),
+                        opt_fn(t, base, mod).item(),
+                        opt_fn(t, different, mod).item(),
+                    ],
+                    [1, 1, -1],
+                )
+            self.assertEqual(counter.frame_count, 2)
+            self.assertTrue(checked_matching_graph)
+
+    def test_custom_metaclass_mro_first_item_source(self):
+        from torch._dynamo.testing import CompileCounter
+
+        class Meta(type):
+            def mro(cls):
+                return [object, cls]
+
+        class Foo(metaclass=Meta):
+            pass
+
+        def fn(x):
+            if type(x).__mro__[0] is object:
+                return torch.ones(1)
+            return torch.zeros(1)
+
+        counter = CompileCounter()
+        opt_fn = torch.compile(fn, backend=counter, fullgraph=True)
+        foo = Foo()
+        expected = fn(foo)
+
+        self.assertEqual(opt_fn(foo), expected)
+        self.assertEqual(opt_fn(foo), expected)
+        self.assertEqual(counter.frame_count, 1)
+
+    def test_custom_metaclass_mro_first_item_mutation(self):
+        from torch._dynamo.testing import CompileCounter
+
+        use_object_first = False
+
+        class Meta(type):
+            def mro(cls):
+                return [object, cls] if use_object_first else [cls, object]
+
+        class Foo(metaclass=Meta):
+            pass
+
+        def fn(x):
+            if type(x).__mro__[0] is object:
+                return torch.ones(1)
+            return torch.zeros(1)
+
+        counter = CompileCounter()
+        with torch._dynamo.config.patch(
+            assume_dunder_attributes_remain_unchanged=False
+        ):
+            opt_fn = torch.compile(fn, backend=counter, fullgraph=True)
+            foo = Foo()
+
+            self.assertEqual(opt_fn(foo), torch.zeros(1))
+            self.assertEqual(counter.frame_count, 1)
+
+            use_object_first = True
+            Foo.__bases__ = Foo.__bases__
+
+            self.assertEqual(opt_fn(foo), torch.ones(1))
+            self.assertEqual(counter.frame_count, 2)
+
     def test_nn_module_tag_safe(self):
         class Foo(torch.nn.Module):
             c = 2
@@ -1294,9 +2358,15 @@ class TagSafetyChecks(RecursiveDictTagTests):
             from utils import install_guard_manager_testing_hook
 
         def hook(guard_wrapper, f_locals, builder):
-            from torch._dynamo.source import LocalSource
+            from torch._dynamo.source import LocalSource, TypeSource
 
             baz_source = LocalSource("baz")
+
+            # type(baz).__mro__[0] and type(baz) are the same object. Their
+            # sources should be canonicalized rather than related by a
+            # redundant object-aliasing guard, which would make baz tag-unsafe.
+            baz_type_mgr = builder.get_guard_manager_from_source(TypeSource(baz_source))
+            self.assertFalse(baz_type_mgr.has_unoptimized_relational_guard())
 
             # Check tagness of baz
             baz_mgr = builder.get_guard_manager_from_source(baz_source)
@@ -1346,8 +2416,54 @@ class TagSafetyChecks(RecursiveDictTagTests):
         with install_guard_manager_testing_hook(hook):
             opt_fn(torch.randn(4, 4))
 
+    def test_nn_module_tag_safe_with_method_code_guard(self):
+        # forward and helper get a __code__ guard via type(mod).__dict__; that
+        # must not cost the module its tag-safe root.
+        class Mod(torch.nn.Module):
+            def helper(self, x):
+                return x * 2
+
+            def forward(self, x):
+                return self.helper(x)
+
+        mod = Mod()
+
+        def fn(x):
+            return mod(x)
+
+        try:
+            from .utils import install_guard_manager_testing_hook
+        except ImportError:
+            from utils import install_guard_manager_testing_hook
+
+        def hook(guard_wrapper, f_locals, builder):
+            from torch._dynamo.source import LocalSource
+
+            mod_mgr = builder.get_guard_manager_from_source(LocalSource("mod"))
+            self.assertTrue(mod_mgr.is_tag_safe())
+            self.assertTrue(mod_mgr.is_tag_safe_root())
+
+        from torch._dynamo.testing import CompileCounter
+
+        cnt = CompileCounter()
+        opt_fn = torch.compile(fn, backend=cnt, fullgraph=True)
+        x = torch.randn(4, 4)
+        with install_guard_manager_testing_hook(hook):
+            opt_fn(x)
+
+        # The tag-safe root must not hide the guards: rebinding either class
+        # function still recompiles.
+        Mod.helper = lambda self, x: x * 9
+        self.assertEqual(opt_fn(x), x * 9)
+        self.assertEqual(cnt.frame_count, 2)
+        Mod.forward = lambda self, x: self.helper(x) + 1
+        self.assertEqual(opt_fn(x), x * 9 + 1)
+        self.assertEqual(cnt.frame_count, 3)
+
 
 class RecursiveDictGuardTests(RecursiveDictTagTests):
+    hw_classification = HardwareClassification.GENERIC
+
     def test_disabling(self):
         class Mod(torch.nn.Module):
             def __init__(self):
@@ -1460,6 +2576,615 @@ class RecursiveDictGuardTests(RecursiveDictTagTests):
         ):
             with install_guard_manager_testing_hook(max_size_test):
                 opt_fn(x)
+
+
+class SourceCloneTests(torch._dynamo.test_case.TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
+    def test_clone_identity_transform(self):
+        """Identity transform should produce a source with the same name."""
+        from torch._dynamo.source import AttrSource, GetItemSource, LocalSource
+
+        local = LocalSource("x")
+        attr = AttrSource(local, "weight")
+        item = GetItemSource(attr, 0)
+
+        for source in [local, attr, item]:
+            cloned = source.clone(lambda x: x)
+            self.assertEqual(cloned.name, source.name)
+
+    def test_clone_no_transform(self):
+        from torch._dynamo.source import AttrSource, LocalSource
+
+        local = LocalSource("x")
+        attr = AttrSource(local, "weight")
+
+        self.assertIs(local.clone(), local)
+        cloned_attr = attr.clone()
+        self.assertEqual(cloned_attr.name, attr.name)
+
+    def test_clone_parameterized_deep_chain(self):
+        """Replace leaf sources deep in a chain via a find->replace dictionary."""
+        from torch._dynamo.source import (
+            AttrSource,
+            ConstDictKeySource,
+            DictGetItemSource,
+            GetItemSource,
+            LocalSource,
+        )
+
+        # Build: L['x'].layers[0].weight
+        local = LocalSource("x")
+        attr1 = AttrSource(local, "layers")
+        item = GetItemSource(attr1, 0)
+        attr2 = AttrSource(item, "weight")
+
+        replacements = {local: LocalSource("y")}
+
+        def transform(s):
+            return replacements.get(s, s)
+
+        cloned = attr2.clone(transform)
+        self.assertEqual(cloned.name, "L['y'].layers[0].weight")
+
+        # Build: L['d'][list(dict.keys(L['d']))[0]]  (DictGetItemSource with Source key)
+        local_d = LocalSource("d")
+        key = ConstDictKeySource(local_d, 0)
+        dict_src = DictGetItemSource(local_d, key)
+
+        replacements = {local_d: LocalSource("other")}
+        cloned = dict_src.clone(transform)
+        self.assertEqual(cloned.name, "L['other'][list(dict.keys(L['other']))[0]]")
+
+    def test_clone_dict_get_item_source_with_constant_key(self):
+        from torch._dynamo.source import DictGetItemSource, LocalSource
+
+        local = LocalSource("d")
+        source = DictGetItemSource(local, "key")
+        cloned = source.clone()
+        self.assertEqual(cloned.name, source.name)
+
+        replacement = LocalSource("other_d")
+
+        def replace_local(s):
+            if isinstance(s, LocalSource) and s.local_name == "d":
+                return replacement
+            return s
+
+        cloned = source.clone(replace_local)
+        self.assertEqual(cloned.name, "L['other_d']['key']")
+
+    def test_clone_dict_get_item_source_with_source_key(self):
+        from torch._dynamo.source import (
+            ConstDictKeySource,
+            DictGetItemSource,
+            LocalSource,
+        )
+
+        local = LocalSource("d")
+        key_source = ConstDictKeySource(local, 0)
+        source = DictGetItemSource(local, key_source)
+
+        cloned = source.clone(lambda x: x)
+        self.assertEqual(cloned.name, source.name)
+
+    def test_clone_dict_subclass_get_item_source(self):
+        from torch._dynamo.source import DictSubclassGetItemSource, LocalSource
+
+        local = LocalSource("d")
+        source = DictSubclassGetItemSource(local, "key")
+
+        cloned = source.clone()
+        self.assertEqual(cloned.name, source.name)
+
+        cloned = source.clone(lambda x: x)
+        self.assertEqual(cloned.name, source.name)
+
+    def test_clone_get_item_source(self):
+        from torch._dynamo.source import GetItemSource, LocalSource
+
+        local = LocalSource("lst")
+        source = GetItemSource(local, 3)
+
+        cloned = source.clone()
+        self.assertEqual(cloned.name, source.name)
+
+        cloned = source.clone(lambda x: x)
+        self.assertEqual(cloned.name, source.name)
+
+
+class GuardCheckSpecTests(torch._dynamo.test_case.TestCase):
+    """Tests for the GuardCheckSpec get_metadata_fn/eval_fn handlers on GuardBuilder."""
+
+    hw_classification = HardwareClassification.GENERIC
+
+    def _get_handler(self, name):
+        from torch._dynamo.guards import GUARD_VALUE_DISPATCH
+
+        return GUARD_VALUE_DISPATCH[name]
+
+    def _make_guard(self, create_fn):
+        from torch._dynamo.source import LocalSource
+
+        return LocalSource("x").make_guard(create_fn)
+
+    def test_type_match(self):
+        from torch._dynamo.guards import GuardBuilder
+
+        guard = self._make_guard(GuardBuilder.TYPE_MATCH)
+        handler = self._get_handler("TYPE_MATCH")
+
+        expected = handler.get_metadata_fn(guard, 42)
+        self.assertIs(expected, int)
+        self.assertTrue(handler.eval_fn(100, expected))
+        self.assertFalse(handler.eval_fn("hello", expected))
+
+    def test_constant_match(self):
+        from torch._dynamo.guards import GuardBuilder
+
+        guard = self._make_guard(GuardBuilder.CONSTANT_MATCH)
+        handler = self._get_handler("CONSTANT_MATCH")
+
+        expected = handler.get_metadata_fn(guard, 42)
+        self.assertEqual(expected, 42)
+        self.assertTrue(handler.eval_fn(42, expected))
+        self.assertFalse(handler.eval_fn(99, expected))
+
+    def test_equals_match(self):
+        from torch._dynamo.guards import GuardBuilder
+
+        guard = self._make_guard(GuardBuilder.EQUALS_MATCH)
+        handler = self._get_handler("EQUALS_MATCH")
+
+        expected = handler.get_metadata_fn(guard, [1, 2, 3])
+        self.assertTrue(handler.eval_fn([1, 2, 3], expected))
+        self.assertFalse(handler.eval_fn([1, 2], expected))
+
+        expected = handler.get_metadata_fn(guard, [(0.0,), frozenset({0.0})])
+        self.assertFalse(handler.eval_fn([(-0.0,), frozenset({0.0})], expected))
+        self.assertFalse(handler.eval_fn([(0.0,), frozenset({-0.0})], expected))
+
+        expected = handler.get_metadata_fn(guard, [float("nan")])
+        self.assertTrue(handler.eval_fn([float("nan")], expected))
+
+    def test_id_match(self):
+        from torch._dynamo.guards import GuardBuilder
+
+        guard = self._make_guard(GuardBuilder.ID_MATCH)
+        handler = self._get_handler("ID_MATCH")
+
+        obj = object()
+        expected = handler.get_metadata_fn(guard, obj)
+        self.assertIs(expected, obj)
+        self.assertTrue(handler.eval_fn(obj, expected))
+        self.assertFalse(handler.eval_fn(object(), expected))
+
+    def test_class_match(self):
+        from torch._dynamo.guards import GuardBuilder
+
+        guard = self._make_guard(GuardBuilder.CLASS_MATCH)
+        handler = self._get_handler("CLASS_MATCH")
+
+        expected = handler.get_metadata_fn(guard, dict)
+        self.assertIs(expected, dict)
+        self.assertTrue(handler.eval_fn(dict, expected))
+        self.assertFalse(handler.eval_fn(list, expected))
+
+    def test_module_match(self):
+        import types
+
+        from torch._dynamo.guards import GuardBuilder
+
+        guard = self._make_guard(GuardBuilder.MODULE_MATCH)
+        handler = self._get_handler("MODULE_MATCH")
+
+        mod = types.ModuleType("test_mod")
+        expected = handler.get_metadata_fn(guard, mod)
+        self.assertIs(expected, mod)
+        self.assertTrue(handler.eval_fn(mod, expected))
+
+        other = types.ModuleType("other_mod")
+        self.assertFalse(handler.eval_fn(other, expected))
+
+    def test_builtin_match(self):
+        from torch._dynamo.guards import GuardBuilder
+
+        guard = self._make_guard(GuardBuilder.BUILTIN_MATCH)
+        handler = self._get_handler("BUILTIN_MATCH")
+
+        expected = handler.get_metadata_fn(guard, len)
+        self.assertIs(expected, len)
+        self.assertTrue(handler.eval_fn(len, expected))
+        self.assertFalse(handler.eval_fn(print, expected))
+
+    def test_hasattr_present(self):
+        from torch._dynamo.guards import GuardBuilder
+
+        guard = self._make_guard(functools.partial(GuardBuilder.HASATTR, attr="weight"))
+        handler = self._get_handler("HASATTR")
+
+        class Obj:
+            weight = 1.0
+
+        expected = handler.get_metadata_fn(guard, Obj())
+        self.assertEqual(expected, ("weight", True))
+        self.assertTrue(handler.eval_fn(Obj(), expected))
+
+        class Empty:
+            pass
+
+        self.assertFalse(handler.eval_fn(Empty(), expected))
+
+    def test_hasattr_absent(self):
+        from torch._dynamo.guards import GuardBuilder
+
+        guard = self._make_guard(functools.partial(GuardBuilder.HASATTR, attr="bias"))
+        handler = self._get_handler("HASATTR")
+
+        class Obj:
+            weight = 1.0
+
+        obj = Obj()
+        expected = handler.get_metadata_fn(guard, obj)
+        self.assertEqual(expected, ("bias", False))
+        self.assertTrue(handler.eval_fn(obj, expected))
+        # Adding the attr should fail the "not hasattr" guard
+        obj.bias = 0.0  # type: ignore[attr-defined]
+        self.assertFalse(handler.eval_fn(obj, expected))
+
+    def test_sequence_length(self):
+        from torch._dynamo.guards import GuardBuilder
+
+        guard = self._make_guard(GuardBuilder.SEQUENCE_LENGTH)
+        handler = self._get_handler("SEQUENCE_LENGTH")
+
+        expected = handler.get_metadata_fn(guard, [1, 2, 3])
+        self.assertEqual(expected, 3)
+        self.assertTrue(handler.eval_fn([4, 5, 6], expected))
+        self.assertTrue(handler.eval_fn((7, 8, 9), expected))
+        self.assertFalse(handler.eval_fn([1], expected))
+
+    def test_dictionary_storage_length(self):
+        class Mapping(dict):
+            def __len__(self):
+                return 99
+
+        guard = self._make_guard(GuardBuilder.SEQUENCE_LENGTH)
+        handler = self._get_handler("SEQUENCE_LENGTH")
+        value = Mapping(a=1, b=2)
+        expected = handler.get_metadata_fn(guard, value)
+        root = RootGuardManager()
+        root.add_dict_length_check_guard(expected, [], None)
+        self.assertTrue(root.check(value))
+        self.assertTrue(handler.eval_fn(value, expected))
+        self.assertFalse(root.check(Mapping(a=1)))
+        self.assertFalse(handler.eval_fn(Mapping(a=1), expected))
+
+    def test_dict_contains(self):
+        from torch._dynamo.guards import GuardBuilder
+
+        guard = self._make_guard(functools.partial(GuardBuilder.DICT_CONTAINS, key="a"))
+        handler = self._get_handler("DICT_CONTAINS")
+
+        d = {"a": 1, "b": 2}
+        expected = handler.get_metadata_fn(guard, d)
+        self.assertEqual(expected, "a")
+        self.assertTrue(handler.eval_fn({"a": 99}, expected))
+        self.assertFalse(handler.eval_fn({"b": 1}, expected))
+
+    def test_dict_not_contains(self):
+        from torch._dynamo.guards import GuardBuilder
+
+        guard = self._make_guard(
+            functools.partial(GuardBuilder.DICT_NOT_CONTAINS, key="a")
+        )
+        handler = self._get_handler("DICT_NOT_CONTAINS")
+
+        d = {"b": 2}
+        expected = handler.get_metadata_fn(guard, d)
+        self.assertEqual(expected, "a")
+        self.assertTrue(handler.eval_fn({"b": 1}, expected))
+        self.assertFalse(handler.eval_fn({"a": 1}, expected))
+
+    def test_not_present_in_generic_dict(self):
+        from torch._dynamo.guards import GuardBuilder
+
+        guard = self._make_guard(
+            functools.partial(GuardBuilder.NOT_PRESENT_IN_GENERIC_DICT, attr="hidden")
+        )
+        handler = self._get_handler("NOT_PRESENT_IN_GENERIC_DICT")
+
+        class Obj:
+            pass
+
+        obj = Obj()
+        expected = handler.get_metadata_fn(guard, obj)
+        self.assertEqual(expected, "hidden")
+        self.assertTrue(handler.eval_fn(obj, expected))
+        obj.hidden = 1  # type: ignore[attr-defined]
+        self.assertFalse(handler.eval_fn(obj, expected))
+
+    def test_closure_match(self):
+        from torch._dynamo.guards import GuardBuilder
+
+        guard = self._make_guard(GuardBuilder.CLOSURE_MATCH)
+        handler = self._get_handler("CLOSURE_MATCH")
+
+        def fn():
+            return 42
+
+        expected = handler.get_metadata_fn(guard, fn)
+        self.assertIs(expected, fn.__code__)
+        self.assertTrue(handler.eval_fn(fn, expected))
+
+        def other_fn():
+            return 99
+
+        self.assertFalse(handler.eval_fn(other_fn, expected))
+
+    def test_tensor_match(self):
+        from torch._dynamo._guard_check_specs import extract_tensor_metadata
+        from torch._dynamo.guards import GuardBuilder
+
+        guard = self._make_guard(GuardBuilder.TENSOR_MATCH)
+        handler = self._get_handler("TENSOR_MATCH")
+
+        t = torch.randn(3, 4)
+        expected = handler.get_metadata_fn(guard, t)
+        self.assertEqual(expected, extract_tensor_metadata(t))
+        self.assertTrue(handler.eval_fn(t, expected))
+        self.assertTrue(handler.eval_fn(torch.randn(3, 4), expected))
+        self.assertFalse(handler.eval_fn(torch.randn(5, 4), expected))
+        self.assertFalse(
+            handler.eval_fn(torch.randn(3, 4, dtype=torch.float64), expected)
+        )
+        self.assertFalse(handler.eval_fn(42, expected))
+
+    def test_empty_nn_module_hooks_dict(self):
+        from torch._dynamo.guards import GuardBuilder
+
+        guard = self._make_guard(GuardBuilder.EMPTY_NN_MODULE_HOOKS_DICT)
+        handler = self._get_handler("EMPTY_NN_MODULE_HOOKS_DICT")
+
+        expected = handler.get_metadata_fn(guard, {})
+        self.assertIsNone(expected)
+        self.assertTrue(handler.eval_fn({}, expected))
+        self.assertFalse(handler.eval_fn({"hook": lambda: None}, expected))
+
+    def test_bool_match(self):
+        from torch._dynamo.guards import GuardBuilder
+
+        guard = self._make_guard(GuardBuilder.BOOL_MATCH)
+        handler = self._get_handler("BOOL_MATCH")
+
+        expected = handler.get_metadata_fn(guard, True)
+        self.assertTrue(handler.eval_fn(True, expected))
+        self.assertFalse(handler.eval_fn(False, expected))
+
+        expected_false = handler.get_metadata_fn(guard, False)
+        self.assertTrue(handler.eval_fn(False, expected_false))
+        self.assertFalse(handler.eval_fn(True, expected_false))
+
+    def test_none_match(self):
+        from torch._dynamo.guards import GuardBuilder
+
+        guard = self._make_guard(GuardBuilder.NONE_MATCH)
+        handler = self._get_handler("NONE_MATCH")
+
+        expected = handler.get_metadata_fn(guard, None)
+        self.assertIsNone(expected)
+        self.assertTrue(handler.eval_fn(None, expected))
+        self.assertFalse(handler.eval_fn(0, expected))
+        self.assertFalse(handler.eval_fn("", expected))
+
+    def test_function_match(self):
+        from torch._dynamo.guards import GuardBuilder
+
+        guard = self._make_guard(GuardBuilder.FUNCTION_MATCH)
+        handler = self._get_handler("FUNCTION_MATCH")
+
+        def my_fn():
+            return 42
+
+        expected = handler.get_metadata_fn(guard, my_fn)
+        self.assertIs(expected, my_fn)
+        self.assertTrue(handler.eval_fn(my_fn, expected))
+        self.assertFalse(handler.eval_fn(lambda: 42, expected))
+        self.assertFalse(handler.eval_fn(torch.add, expected))
+
+    def test_weakref_alive(self):
+        from torch._dynamo.guards import GuardBuilder
+
+        guard = self._make_guard(GuardBuilder.WEAKREF_ALIVE)
+        handler = self._get_handler("WEAKREF_ALIVE")
+
+        # The guard spec receives the dereferenced value (ref()), not the
+        # weakref itself. A live referent resolves to the object; a dead
+        # one resolves to None.
+        class C:
+            pass
+
+        obj = C()
+        ref = weakref.ref(obj)
+        expected = handler.get_metadata_fn(guard, ref())
+        self.assertIsNone(expected)
+        self.assertTrue(handler.eval_fn(ref(), expected))
+        # Delete the referent — weakref() now returns None
+        del obj
+        self.assertFalse(handler.eval_fn(ref(), expected))
+
+    def test_set_contains(self):
+        from torch._dynamo.guards import GuardBuilder
+
+        guard = self._make_guard(functools.partial(GuardBuilder.SET_CONTAINS, key="a"))
+        handler = self._get_handler("SET_CONTAINS")
+
+        s = {"a", "b", "c"}
+        expected = handler.get_metadata_fn(guard, s)
+        self.assertEqual(expected, "a")
+        self.assertTrue(handler.eval_fn({"a", "x"}, expected))
+        self.assertFalse(handler.eval_fn({"b", "c"}, expected))
+
+    def test_set_not_contains(self):
+        from torch._dynamo.guards import GuardBuilder
+
+        guard = self._make_guard(
+            functools.partial(GuardBuilder.SET_NOT_CONTAINS, key="z")
+        )
+        handler = self._get_handler("SET_NOT_CONTAINS")
+
+        s = {"a", "b"}
+        expected = handler.get_metadata_fn(guard, s)
+        self.assertEqual(expected, "z")
+        self.assertTrue(handler.eval_fn({"a", "b"}, expected))
+        self.assertFalse(handler.eval_fn({"a", "z"}, expected))
+
+    def test_not_none_match(self):
+        from torch._dynamo.guards import GuardBuilder
+
+        guard = self._make_guard(GuardBuilder.NOT_NONE_MATCH)
+        handler = self._get_handler("NOT_NONE_MATCH")
+
+        expected = handler.get_metadata_fn(guard, torch.randn(2))
+        self.assertIsNone(expected)
+        self.assertTrue(handler.eval_fn(torch.randn(3), expected))
+        self.assertTrue(handler.eval_fn(42, expected))
+        self.assertFalse(handler.eval_fn(None, expected))
+
+    def test_dispatch_key_set_match(self):
+        from torch._dynamo.guards import GuardBuilder
+
+        guard = self._make_guard(GuardBuilder.DISPATCH_KEY_SET_MATCH)
+        handler = self._get_handler("DISPATCH_KEY_SET_MATCH")
+
+        dks = torch._C._dispatch_keys(torch.randn(3))
+        expected = handler.get_metadata_fn(guard, dks)
+        self.assertEqual(expected, dks.raw_repr())
+        self.assertTrue(handler.eval_fn(dks, expected))
+        # Different tensor with same dispatch keys should match
+        dks2 = torch._C._dispatch_keys(torch.randn(5))
+        self.assertTrue(handler.eval_fn(dks2, expected))
+
+    def test_tuple_iterator_len(self):
+        from torch._dynamo.guards import GuardBuilder
+
+        guard = self._make_guard(GuardBuilder.TUPLE_ITERATOR_LEN)
+        handler = self._get_handler("TUPLE_ITERATOR_LEN")
+
+        it = iter((1, 2, 3))
+        expected = handler.get_metadata_fn(guard, it)
+        self.assertEqual(expected, 3)
+        self.assertTrue(handler.eval_fn(iter((4, 5, 6)), expected))
+        self.assertFalse(handler.eval_fn(iter((1,)), expected))
+
+    def test_range_iterator_match(self):
+        from torch._dynamo.guards import GuardBuilder
+
+        guard = self._make_guard(GuardBuilder.RANGE_ITERATOR_MATCH)
+        handler = self._get_handler("RANGE_ITERATOR_MATCH")
+
+        it = iter(range(1, 10, 2))
+        expected = handler.get_metadata_fn(guard, it)
+        self.assertTrue(handler.eval_fn(iter(range(1, 10, 2)), expected))
+        self.assertFalse(handler.eval_fn(iter(range(0, 10, 2)), expected))
+        self.assertFalse(handler.eval_fn(iter(range(1, 10, 3)), expected))
+
+    def test_nn_module(self):
+        from torch._dynamo.guards import GuardBuilder
+
+        guard = self._make_guard(GuardBuilder.NN_MODULE)
+        handler = self._get_handler("NN_MODULE")
+
+        mod = torch.nn.Linear(3, 4)
+        expected = handler.get_metadata_fn(guard, mod)
+        self.assertIs(expected, mod)
+        self.assertTrue(handler.eval_fn(mod, expected))
+        self.assertFalse(handler.eval_fn(torch.nn.Linear(3, 4), expected))
+
+    def test_mapping_keys_check(self):
+        import types
+
+        from torch._dynamo.guards import GuardBuilder
+
+        guard = self._make_guard(GuardBuilder.MAPPING_KEYS_CHECK)
+        handler = self._get_handler("MAPPING_KEYS_CHECK")
+
+        mp = types.MappingProxyType({"a": 1, "b": 2})
+        expected = handler.get_metadata_fn(guard, mp)
+        self.assertEqual(expected, ["a", "b"])
+        self.assertTrue(
+            handler.eval_fn(types.MappingProxyType({"a": 10, "b": 20}), expected)
+        )
+        self.assertFalse(handler.eval_fn(types.MappingProxyType({"x": 1}), expected))
+
+        expected = handler.get_metadata_fn(guard, types.MappingProxyType({0.0: None}))
+        self.assertFalse(
+            handler.eval_fn(types.MappingProxyType({-0.0: None}), expected)
+        )
+
+        expected = handler.get_metadata_fn(
+            guard, types.MappingProxyType({float("nan"): None})
+        )
+        self.assertTrue(
+            handler.eval_fn(types.MappingProxyType({float("nan"): None}), expected)
+        )
+
+    @unittest.skipIf(
+        sys.platform != "linux",
+        "Only support mem leak checking on Linux.",
+    )
+    @unittest.skipIf(
+        TEST_WITH_ASAN or TEST_WITH_TSAN,
+        "RSS-based leak detection is unreliable under sanitizers.",
+    )
+    def test_clone_manager_memory_leak(self):
+        def get_mem():
+            with open("/proc/self/statm") as f:
+                return int(f.read().split()[1]) * os.sysconf("SC_PAGE_SIZE")
+
+        def clone_filter(mgr):
+            return True
+
+        root = RootGuardManager()
+
+        # Warmup
+        for _ in range(100):
+            root.clone_manager(clone_filter)
+        gc.collect()
+
+        # Iterate to make the leak larger
+        initial_mem = get_mem()
+        for _ in range(10000):
+            root.clone_manager(clone_filter)
+        gc.collect()
+        final_mem = get_mem()
+        delta = final_mem - initial_mem
+
+        # Only fail if the leak is larger than 1MB.
+        self.assertLessEqual(
+            delta,
+            1 * 1024 * 1024,
+            lambda msg: f"{msg}\nMemory leaked: {delta / 1024 / 1024:.2f} MB",
+        )
+
+    def test_dict_keys_match(self):
+        from torch._dynamo.guards import GuardBuilder
+
+        guard = self._make_guard(GuardBuilder.DICT_KEYS_MATCH)
+        handler = self._get_handler("DICT_KEYS_MATCH")
+
+        d = {"a": 1, "b": 2, "c": 3}
+        expected = handler.get_metadata_fn(guard, d)
+        self.assertEqual(expected, ["a", "b", "c"])
+        self.assertTrue(handler.eval_fn({"a": 10, "b": 20, "c": 30}, expected))
+        self.assertFalse(handler.eval_fn({"a": 1, "b": 2}, expected))
+        self.assertFalse(handler.eval_fn({"x": 1, "y": 2, "z": 3}, expected))
+
+        expected = handler.get_metadata_fn(guard, {0.0: None})
+        self.assertFalse(handler.eval_fn({-0.0: None}, expected))
+
+        expected = handler.get_metadata_fn(guard, {float("nan"): None})
+        self.assertTrue(handler.eval_fn({float("nan"): None}, expected))
 
 
 if __name__ == "__main__":

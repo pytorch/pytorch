@@ -2,24 +2,36 @@
 import contextlib
 import functools
 from collections.abc import Callable
-from typing import Union
 
 import torch
+import torch.fx.traceback as fx_traceback
 import torch.utils._pytree as pytree
 from torch._C import DispatchKey
+from torch._higher_order_ops.auto_functionalize import (
+    can_auto_functionalize,
+    do_auto_functionalize_v2,
+)
 from torch._higher_order_ops.utils import (
+    _check_alias_and_mutation,
+    _fake_mode_handler,
+    _find_or_create_fake_mode,
     _maybe_run_with_interpreter,
     autograd_not_implemented,
-    check_input_alias_and_mutation_return_outputs,
     check_meta_consistency,
     fill_none_with_masks,
     filter_with_masks,
+    get_graph_output_example_values,
+    HopInstance,
     materialize_as_graph,
     reenter_make_fx,
     validate_subgraph_args_types,
 )
 from torch._ops import HigherOrderOperator
-from torch._subclasses.fake_tensor import FakeTensorMode
+from torch._subclasses.fake_tensor import (
+    CppFakeTensorMode,
+    FakeTensorMode,
+    maybe_clear_fake_constant,
+)
 from torch.fx.experimental.proxy_tensor import (
     disable_proxy_modes_tracing,
     ProxyTorchDispatchMode,
@@ -35,9 +47,11 @@ class WhileLoopOp(HigherOrderOperator):
         self,
         cond_fn: Callable,
         body_fn: Callable,
-        carried_inputs: tuple[Union[torch.Tensor, int, float, bool]],
-        additional_inputs: tuple[Union[torch.Tensor, torch.SymInt, int], ...],
+        carried_inputs: tuple[torch.Tensor | int | float | bool],
+        additional_inputs: tuple[torch.Tensor | torch.SymInt | int, ...],
         /,
+        *,
+        mutated_arg_indices: str = "",
     ):
         if not isinstance(carried_inputs, (tuple, list)):
             raise RuntimeError(
@@ -50,11 +64,27 @@ class WhileLoopOp(HigherOrderOperator):
 
         validate_subgraph_args_types(carried_inputs)
         validate_subgraph_args_types(additional_inputs)
+        kwargs = {}
+        if mutated_arg_indices:
+            kwargs["mutated_arg_indices"] = mutated_arg_indices
         # pyrefly: ignore [missing-attribute]
-        return super().__call__(cond_fn, body_fn, carried_inputs, additional_inputs)
+        return super().__call__(
+            cond_fn,
+            body_fn,
+            carried_inputs,
+            additional_inputs,
+            **kwargs,
+        )
 
     # pyrefly: ignore [bad-override]
-    def gen_schema(self, cond_fn, body_fn, carried_inputs, additional_inputs):
+    def gen_schema(
+        self,
+        cond_fn,
+        body_fn,
+        carried_inputs,
+        additional_inputs,
+        mutated_arg_indices="",
+    ):
         from torch._higher_order_ops.schema import HopSchemaGenerator
         from torch._higher_order_ops.utils import materialize_as_graph
 
@@ -71,35 +101,12 @@ class WhileLoopOp(HigherOrderOperator):
             else materialize_as_graph(body_fn, all_inputs)
         )
 
-        def _find_example_value(n, real_inp):
-            if "val" in n.meta:
-                return n.meta["val"]
-            elif "example_value" in n.meta:
-                return n.meta["example_value"]
-            else:
-                if isinstance(real_inp, torch.Tensor):
-                    raise AssertionError(
-                        "expected non-Tensor real_inp when no val/example_value in meta, got Tensor"
-                    )
-                return real_inp
-
-        (
-            _,
-            _,
-            _,
-            body_mutated_inputs,
-            body_outputs,
-        ) = check_input_alias_and_mutation_return_outputs(body_gm)
-
-        (
-            _,
-            _,
-            _,
-            cond_mutated_inputs,
-            _,
-        ) = check_input_alias_and_mutation_return_outputs(cond_gm)
-
-        mutated_inputs = set(body_mutated_inputs) | set(cond_mutated_inputs)
+        body_outputs = get_graph_output_example_values(body_gm)
+        mutated_inputs = (
+            {int(i) for i in mutated_arg_indices.split(",") if i}
+            if mutated_arg_indices
+            else set()
+        )
 
         schema_gen = HopSchemaGenerator(self)
         schema_gen.add_arg("cond_fn", cond_gm)
@@ -122,7 +129,10 @@ class WhileLoopOp(HigherOrderOperator):
             schema_gen.add_output(out)
 
         schema_gen.add_schema_tree_spec(
-            cond_fn, body_fn, carried_inputs, additional_inputs
+            cond_fn,
+            body_fn,
+            carried_inputs,
+            additional_inputs,
         )
         return schema_gen.gen_schema()
 
@@ -196,11 +206,8 @@ def while_loop(cond_fn, body_fn, carried_inputs):
 
         - body_fn and cond_fn's output cannot alias any of the inputs. A clone is required.
 
-    .. warning::
-
-        Temporal Limitations:
-
-        - 'while_loop' only supports **inference** right now. Autograd will be supported in the future.
+        - During inference, body_fn and cond_fn can in-place mutate tensors that are not
+          carried_inputs, such as module buffers and captured tensors from the enclosing scope.
 
     """
 
@@ -249,17 +256,22 @@ def while_loop(cond_fn, body_fn, carried_inputs):
     def _while_loop_op_wrapper(*args, **kwargs):
         return while_loop_op(*args, **kwargs)
 
-    from torch._higher_order_ops.utils import setup_compilation_env
+    from torch._higher_order_ops.utils import _hop_compile_and_call
 
-    with setup_compilation_env() as backend:
-        return torch.compile(_while_loop_op_wrapper, backend=backend, fullgraph=True)(
-            flat_cond_fn, flat_body_fn, tuple(flat_inputs), tuple()
-        )
+    return _hop_compile_and_call(
+        _while_loop_op_wrapper,
+        (flat_cond_fn, flat_body_fn, tuple(flat_inputs), tuple()),
+    )
 
 
 @while_loop_op.py_impl(DispatchKey.CompositeExplicitAutograd)
 def while_loop_dense(
-    cond_fn, body_fn, carried_inputs, additional_inputs, stack_output=False
+    cond_fn,
+    body_fn,
+    carried_inputs,
+    additional_inputs,
+    stack_output=False,
+    mutated_arg_indices="",
 ):
     carried_vals = carried_inputs
 
@@ -324,7 +336,9 @@ def while_loop_dense(
 
 
 @while_loop_op.py_autograd_impl
-def while_loop_autograd(cond_fn, body_fn, operands, additional_inputs):
+def while_loop_autograd(
+    cond_fn, body_fn, operands, additional_inputs, mutated_arg_indices=""
+):
     return WhileLoopAutogradOp.apply(
         cond_fn,
         body_fn,
@@ -335,18 +349,8 @@ def while_loop_autograd(cond_fn, body_fn, operands, additional_inputs):
     )
 
 
-def _find_or_create_fake_mode() -> FakeTensorMode:
-    from torch.fx.experimental.symbolic_shapes import ShapeEnv
-
-    fake_mode = torch._guards.detect_fake_mode()
-    if fake_mode is None:
-        fake_mode = FakeTensorMode(shape_env=ShapeEnv())
-
-    return fake_mode
-
-
 def _create_unbacked_symint(
-    fake_mode: FakeTensorMode, ignore_fresh_unbacked_symbols: bool
+    fake_mode: FakeTensorMode | CppFakeTensorMode, ignore_fresh_unbacked_symbols: bool
 ) -> torch.SymInt:
     if fake_mode is None or fake_mode.shape_env is None:
         raise AssertionError("Must provide a fake_mode with shape_env.")
@@ -367,11 +371,18 @@ def while_loop_tracing(
     carried_inputs,
     additional_inputs,
     stack_output=False,
+    mutated_arg_indices="",
 ):
     op = while_loop_stack_output_op if stack_output else while_loop_op
 
     def _trace_while_loop(
-        proxy_mode, op, cond_fn, body_fn, carried_inputs, additional_inputs
+        proxy_mode,
+        op,
+        cond_fn,
+        body_fn,
+        carried_inputs,
+        additional_inputs,
+        mutated_arg_indices,
     ):
         # NOTE [unspecialize int carry with unbacked symints]
         # When we support int carry, we'll also need to support int output of body_fn because.
@@ -410,7 +421,7 @@ def while_loop_tracing(
         #   users to be >= 0 (either before while_loop or inside body_fn) and it increments by 1 in each
         #   iteration. Ideally, we should know that the final output is >= 0 but we didn't constrain the
         #   unbacked symint output of subgraph as of today because this requires a smart range analysis.
-        fake_mode: FakeTensorMode = _find_or_create_fake_mode()
+        fake_mode = _find_or_create_fake_mode()
 
         def _unspecialize_carried_inputs(x):
             if isinstance(x, (int, torch.SymInt)):
@@ -429,9 +440,7 @@ def while_loop_tracing(
             # be specialized to fixed values during tracing body_fn or cond_fn.
             elif isinstance(x, torch.Tensor):
                 x = x.clone()
-                if hasattr(x, "constant") and x.constant is not None:
-                    # pyrefly: ignore [missing-attribute]
-                    x.constant = None
+                maybe_clear_fake_constant(x)
             return x
 
         with disable_proxy_modes_tracing():
@@ -471,15 +480,22 @@ def while_loop_tracing(
         proxy_mode.tracer.root.register_module(body_graph_name, body_graph)
 
         args = (cond_graph, body_graph, carried_inputs, additional_inputs)
+        kwargs = {}
+        if not stack_output and mutated_arg_indices:
+            kwargs["mutated_arg_indices"] = mutated_arg_indices
 
         proxy_args = pytree.tree_map(proxy_mode.tracer.unwrap_proxy, args)
 
         out_proxy = proxy_mode.tracer.create_proxy(
-            "call_function", op, proxy_args, {}, name=op._name
+            "call_function", op, proxy_args, kwargs, name=op._name
         )
 
         out = op(
-            cond_graph, body_graph, unspecialized_carried_inputs, additional_inputs
+            cond_graph,
+            body_graph,
+            unspecialized_carried_inputs,
+            additional_inputs,
+            **kwargs,
         )
         return track_tensor_tree(
             out, out_proxy, constant=None, tracer=proxy_mode.tracer
@@ -492,12 +508,19 @@ def while_loop_tracing(
         body_fn,
         carried_inputs,
         additional_inputs,
+        mutated_arg_indices,
     )
 
 
 @while_loop_op.py_impl(FakeTensorMode)
 def while_loop_fake_tensor_mode(
-    mode, cond_fn, body_fn, carried_inputs, additional_inputs, stack_output=False
+    mode,
+    cond_fn,
+    body_fn,
+    carried_inputs,
+    additional_inputs,
+    stack_output=False,
+    mutated_arg_indices="",
 ):
     with mode:
         # NOTE: [Handling unback symints in subgraph of while_loop]
@@ -577,13 +600,42 @@ def while_loop_fake_tensor_mode(
         )
 
 
+while_loop_op.py_impl(DispatchKey.Fake)(_fake_mode_handler(while_loop_fake_tensor_mode))
+
+
 @while_loop_op.py_functionalize_impl
 def while_loop_func(
-    ctx, cond_fn, body_fn, carried_inputs, additional_inputs, stack_output=False
+    ctx,
+    cond_fn,
+    body_fn,
+    carried_inputs,
+    additional_inputs,
+    stack_output=False,
+    mutated_arg_indices="",
 ):
-    from torch._higher_order_ops.utils import _check_alias_and_mutation
-
     op = while_loop_stack_output_op if stack_output else while_loop_op
+    # For now, we only support auto-functionalization for while_loop when using python
+    # functionalization mode
+    if not stack_output and hasattr(ctx, "mode"):
+        hop_instance = HopInstance.create(
+            op,
+            cond_fn,
+            body_fn,
+            carried_inputs,
+            additional_inputs,
+            mutated_arg_indices=mutated_arg_indices,
+        )
+        if can_auto_functionalize(hop_instance):
+            return do_auto_functionalize_v2(
+                ctx.mode,
+                hop_instance,
+                tuple(
+                    pytree.tree_flatten(
+                        (cond_fn, body_fn, carried_inputs, additional_inputs)
+                    )[0]
+                ),
+                {},
+            )
 
     unwrapped_carried_inputs = ctx.unwrap_tensors(carried_inputs)
     unwrapped_additional_inputs = ctx.unwrap_tensors(additional_inputs)
@@ -597,11 +649,15 @@ def while_loop_func(
             (body_fn, "body_fn"),
         ]:
             _check_alias_and_mutation(fn, unwrapped_inputs, fn_name, pre_dispatch)
+        op_kwargs = {}
+        if not stack_output and mutated_arg_indices:
+            op_kwargs["mutated_arg_indices"] = mutated_arg_indices
         ret = op(
             functional_cond_fn,
             functional_body_fn,
             unwrapped_carried_inputs,
             unwrapped_additional_inputs,
+            **op_kwargs,
         )
         return ctx.wrap_tensors(ret)
 
@@ -618,6 +674,8 @@ class WhileLoopStackOutputOp(HigherOrderOperator):
         return torch.stack(outs)
 
     It's useful for supporting autograd of while_loop.
+    When the body never runs, each initial carry is cloned and unsqueezed
+    to return a one-entry stack.
     """
 
     def __init__(self) -> None:
@@ -627,8 +685,8 @@ class WhileLoopStackOutputOp(HigherOrderOperator):
         self,
         cond_fn: Callable,
         body_fn: Callable,
-        carried_inputs: tuple[Union[torch.Tensor, int, float, bool]],
-        additional_inputs: tuple[Union[torch.Tensor, torch.SymInt, int], ...],
+        carried_inputs: tuple[torch.Tensor | int | float | bool],
+        additional_inputs: tuple[torch.Tensor | torch.SymInt | int, ...],
         /,
     ):
         if not isinstance(carried_inputs, (tuple, list)):
@@ -654,7 +712,7 @@ class WhileLoopStackOutputOp(HigherOrderOperator):
 #       ↓     ↓     ↓     ↓     ↓
 # x ──→ y0 ─→ y1 ─→ y2 ─→ y3 ─→ y4
 #
-# The bacwkard can be visualized as follows:
+# The backward can be visualized as follows:
 #
 #             g_additional_inputs
 #         ┌──────┬──────┼──────┬──────┐
@@ -675,7 +733,7 @@ class WhileLoopStackOutputOp(HigherOrderOperator):
 #        = ...
 #        = gy4 * bw(y4, y3) * bw(y3, y2) * bw(y2, y1) * bw(y1, y0) * bw(y0, x)
 #
-# since gy4 is the graient of the final output, which is given as the backward input, we've got a formula
+# since gy4 is the gradient of the final output, which is given as the backward input, we've got a formula
 # to compute gx. A abbr for the formula is: gy4 * bw43210x
 #
 # In a similar way, we can compute g_additional_inputs using chain rule:
@@ -686,12 +744,16 @@ class WhileLoopStackOutputOp(HigherOrderOperator):
 #
 # Implementation:
 # The idea of implementation is to construct a while_loop to calculate both gx and g_additional_inputs.
+# A zero-iteration forward stack contains one placeholder entry (the initial
+# carries), so its length cannot distinguish zero iterations from one.
+# Autograd adds a boolean carry initialized to False, sets it to True in the
+# body, and passes the last stacked marker to the backward loop as body_ran.
 # Specifically, we can implement the backward of while_loop with as follows:
 #
-# def cond_fn(idx, grad_carries, grad_additional_inputs, fw_additional_inputs, fw_inps):
-#     return idx < fw_inps.size(0)
+# def cond_fn(idx, grad_carries, grad_additional_inputs, fw_inps, fw_additional_inputs, body_ran):
+#     return (idx < fw_inps.size(0)) & body_ran
 #
-# def body_fn(idx, grad_carries, grad_additional_inputs, fw_additional_inputs, fw_inps):
+# def body_fn(idx, grad_carries, grad_additional_inputs, fw_inps, fw_additional_inputs, body_ran):
 #     reversed_idx = fw_inps.size(0) - 1 - idx
 #     next_grad_carry, next_grad_additional_inputs  = bw(fw_inps[reversed_idx], fw_additional_inputs, grad_carries)
 #     return idx + 1, next_grad_carry, next_grad_additional_inputs + grad_additional_inputs
@@ -700,7 +762,7 @@ class WhileLoopStackOutputOp(HigherOrderOperator):
 # init_grad_carries = grads
 # init_grad_additional_inputs = torch.zeros_like(g_additional_inputs)
 # fw_inps = torch.cat([ctx.fw_carried_inputs, fw_outputs[:-1]])
-# while_loop(cond_fn, body_fn, (idx, init_grad_carries, init_grad_additional_inputs,), (fw_additional_inputs, fw_inps))
+# while_loop(cond_fn, body_fn, (idx, init_grad_carries, init_grad_additional_inputs), (fw_inps, fw_additional_inputs, body_ran))
 
 
 class WhileLoopAutogradOp(torch.autograd.Function):
@@ -719,10 +781,26 @@ class WhileLoopAutogradOp(torch.autograd.Function):
         carries, additional_inputs = split_into_chunks(
             carries_and_inputs, [num_carried_inputs, num_additional_inputs]
         )
+
+        run_cond = _maybe_run_with_interpreter(cond_fn)
+        run_body = _maybe_run_with_interpreter(body_fn)
+
+        # A zero-iteration stack contains the initial carries as a placeholder,
+        # so its length alone cannot tell backward whether the body ran.
+        def cond_with_marker(body_ran, *args):
+            return run_cond(*args)
+
+        def body_with_marker(body_ran, *args):
+            return (torch.ones_like(body_ran), *run_body(*args))
+
         with torch._C._AutoDispatchBelowAutograd():
-            fw_outputs = while_loop_stack_output_op(
-                cond_fn, body_fn, carries, additional_inputs
+            body_ran, *fw_outputs = while_loop_stack_output_op(
+                cond_with_marker,
+                body_with_marker,
+                (torch.zeros((), dtype=torch.bool), *carries),
+                additional_inputs,
             )
+        ctx.body_ran = body_ran[-1]
 
         if hasattr(ctx, "fw_cond_fn"):
             raise AssertionError("ctx already has fw_cond_fn attribute")
@@ -799,7 +877,15 @@ class WhileLoopAutogradOp(torch.autograd.Function):
         ]
 
         init_idx = torch.zeros((), dtype=torch.int64)
-        init_grad_carries = filter_with_masks(grads, carries_tensor_masks)  # type: ignore[arg-type]
+        # Autograd can pass view gradients. The generated backward while_loop
+        # needs stable carry metadata across iterations, so canonicalize tensor
+        # gradients before they become carries.
+        init_grad_carries = tuple(
+            grad.clone(memory_format=torch.contiguous_format)
+            if isinstance(grad, torch.Tensor)
+            else grad
+            for grad in filter_with_masks(grads, carries_tensor_masks)  # type: ignore[arg-type]
+        )
         init_grad_additional_inputs = tuple(
             torch.zeros_like(t)
             for need_keep, t in zip(
@@ -808,7 +894,7 @@ class WhileLoopAutogradOp(torch.autograd.Function):
             if need_keep
         )
         # We need to the forward inputs to each iteration to compute the backward
-        # which is the concatenation of first iteraiton input i.e. ctx.carries and all iterations's
+        # which is the concatenation of first iteration input i.e. ctx.carries and all iterations'
         # output except the last iteration.
         fw_carries = [
             torch.cat([carry.unsqueeze(0), carries[:-1]])
@@ -824,6 +910,7 @@ class WhileLoopAutogradOp(torch.autograd.Function):
                 init_grad_additional_inputs,
                 ctx.fw_outputs,
                 ctx.additional_inputs,
+                ctx.body_ran,
             )
         )
 
@@ -834,13 +921,13 @@ class WhileLoopAutogradOp(torch.autograd.Function):
                 grad_additional_inputs,
                 fw_carries,
                 additional_inputs,
+                body_ran,
             ) = pytree.tree_unflatten(flat_args, spec)
             if not isinstance(fw_carries[0], torch.Tensor):
                 raise AssertionError(
                     f"expected fw_carries[0] to be torch.Tensor, got {type(fw_carries[0])}"
                 )
-            # excluding the last iteration's output
-            return idx < fw_carries[0].size(0)
+            return (idx < fw_carries[0].size(0)) & body_ran
 
         def body_fn(*flat_args):
             (
@@ -849,6 +936,7 @@ class WhileLoopAutogradOp(torch.autograd.Function):
                 grad_additional_inputs,
                 fw_carries,
                 additional_inputs,
+                _,
             ) = pytree.tree_unflatten(flat_args, spec)
             reversed_idx = fw_carries[0].size(0) - idx - 1
             selected_fw_carries = [
@@ -885,6 +973,7 @@ class WhileLoopAutogradOp(torch.autograd.Function):
             *init_grad_additional_inputs,
             *fw_carries,
             *ctx.additional_inputs,
+            ctx.body_ran,
         )
 
         cond_gm = materialize_as_graph(
@@ -903,8 +992,10 @@ class WhileLoopAutogradOp(torch.autograd.Function):
             force_enable_grad=True,
         )
 
-        _, final_grad_carries, final_grad_additional_inputs = split_into_chunks(
-            while_loop_op(
+        # Keep the seq_nr of the bw subgraphs when the HOP re-traces them, so
+        # backward nodes match their own forward node in copy_fwd_metadata_to_bw_nodes.
+        with fx_traceback._preserve_node_seq_nr():
+            bw_outs = while_loop_op(
                 # pyrefly: ignore [bad-argument-type]
                 cond_gm,
                 # pyrefly: ignore [bad-argument-type]
@@ -915,9 +1006,10 @@ class WhileLoopAutogradOp(torch.autograd.Function):
                     *init_grad_carries,
                     *init_grad_additional_inputs,
                 ),
-                (*fw_carries, *ctx.additional_inputs),
-            ),
-            [1, len(init_grad_carries), len(init_grad_additional_inputs)],
+                (*fw_carries, *ctx.additional_inputs, ctx.body_ran),
+            )
+        _, final_grad_carries, final_grad_additional_inputs = split_into_chunks(
+            bw_outs, [1, len(init_grad_carries), len(init_grad_additional_inputs)]
         )
         return (
             None,
@@ -943,6 +1035,12 @@ while_loop_stack_output_op.py_impl(ProxyTorchDispatchMode)(
 
 while_loop_stack_output_op.py_impl(FakeTensorMode)(
     functools.partial(while_loop_fake_tensor_mode, stack_output=True)
+)
+
+while_loop_stack_output_op.py_impl(DispatchKey.Fake)(
+    _fake_mode_handler(
+        functools.partial(while_loop_fake_tensor_mode, stack_output=True)
+    )
 )
 
 while_loop_stack_output_op.py_functionalize_impl(

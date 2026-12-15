@@ -55,7 +55,7 @@ from torch.testing._internal.common_quantized import (
     override_quantized_engine,
     supported_qengines,
 )
-from torch.testing._internal.common_utils import skipIfNoXNNPACK
+from torch.testing._internal.common_utils import HardwareClassification, skipIfNoXNNPACK
 
 
 hu.assert_deadline_disabled()
@@ -106,7 +106,8 @@ class _ReferenceConvBnNd(torch.nn.Conv2d, torch.nn.modules.conv._ConvNd):
             False,
             padding_mode,
         )
-        assert qconfig, "qconfig must be provided for QAT module"
+        if not qconfig:
+            raise AssertionError("qconfig must be provided for QAT module")
         self.qconfig = qconfig
         self.eps = eps
         self.momentum = momentum
@@ -241,17 +242,18 @@ class _ReferenceConvBnNd(torch.nn.Conv2d, torch.nn.modules.conv._ConvNd):
         Args: `mod` a float module, either produced by torch.ao.quantization utilities
         or directly from user
         """
-        assert type(mod) is cls._FLOAT_MODULE, (
-            "qat."
-            + cls.__name__
-            + ".from_float only works for "
-            + cls._FLOAT_MODULE.__name__
-        )
-        if not qconfig:
-            assert hasattr(mod, "qconfig"), (
-                "Input float module must have qconfig defined"
+        if type(mod) is not cls._FLOAT_MODULE:
+            raise AssertionError(
+                "qat."
+                + cls.__name__
+                + ".from_float only works for "
+                + cls._FLOAT_MODULE.__name__
             )
-            assert mod.qconfig, "Input float module must have a valid qconfig"
+        if not qconfig:
+            if not hasattr(mod, "qconfig"):
+                raise AssertionError("Input float module must have qconfig defined")
+            if not mod.qconfig:
+                raise AssertionError("Input float module must have a valid qconfig")
             qconfig = mod.qconfig
         conv, bn = mod[0], mod[1]
         qat_convbn = cls(
@@ -329,6 +331,8 @@ class _ReferenceConvBn2d(_ReferenceConvBnNd, nn.Conv2d):
 
 
 class TestQuantizeEagerQAT(QuantizationTestCase):
+    hw_classification = HardwareClassification.GENERIC
+
     def setUp(self):
         super().setUp()
 
@@ -354,7 +358,6 @@ class TestQuantizeEagerQAT(QuantizationTestCase):
                     self.assertEqual(type(model.fc1), nnq.Linear)
                     self.assertEqual(type(model.fc2), nnq.Linear)
                     test_only_eval_fn(model, self.calib_data)
-                    self.checkScriptable(model, self.calib_data)
                     self.checkNoQconfig(model)
 
                 checkQuantized(model)
@@ -377,7 +380,6 @@ class TestQuantizeEagerQAT(QuantizationTestCase):
                     self.assertEqual(type(model.fc1), nnq.Linear)
                     self.assertEqual(type(model.dropout), nnq.Dropout)
                     test_only_eval_fn(model, self.calib_data)
-                    self.checkScriptable(model, self.calib_data)
                     self.checkNoQconfig(model)
 
                 checkQuantized(model)
@@ -420,7 +422,6 @@ class TestQuantizeEagerQAT(QuantizationTestCase):
                     self.assertEqual(type(model.fc1), nnq.Linear)
                     self.assertEqual(type(model.fc2), nnq.Linear)
                     test_only_eval_fn(model, self.img_data_2d)
-                    self.checkScriptable(model, self.img_data_2d)
                     self.checkNoQconfig(model)
 
                 checkQuantized(model)
@@ -453,7 +454,6 @@ class TestQuantizeEagerQAT(QuantizationTestCase):
                     self.assertEqual(type(model.fc1), nnq.Linear)
                     self.assertEqual(type(model.fc2), nnq.Linear)
                     test_only_eval_fn(model, self.img_data_2d)
-                    self.checkScriptable(model, self.img_data_2d)
                     self.checkNoQconfig(model)
 
                 checkQuantized(model)
@@ -486,7 +486,6 @@ class TestQuantizeEagerQAT(QuantizationTestCase):
                 self.assertEqual(type(model.fc1), nnqd.Linear)
                 self.assertEqual(type(model.fc2), nnqd.Linear)
                 test_only_eval_fn(model, self.calib_data)
-                self.checkScriptable(model, self.calib_data)
                 self.checkNoQconfig(model)
 
     def test_defused_embedding_bag_linear(self):
@@ -523,7 +522,6 @@ class TestQuantizeEagerQAT(QuantizationTestCase):
                     self.assertEqual(type(model.linear), nn.quantized.Linear)
 
                     test_only_eval_fn(model, self.embed_data)
-                    self.checkScriptable(model, self.embed_data)
                     self.checkNoQconfig(model)
 
                 checkQuantized(model)
@@ -556,7 +554,6 @@ class TestQuantizeEagerQAT(QuantizationTestCase):
                     self.assertTrue(type(model.linear), nnq.Linear)
 
                     test_only_eval_fn(model, self.embed_data)
-                    self.checkScriptable(model, self.embed_data)
                     self.checkNoQconfig(model)
 
                 checkQuantized(model)
@@ -763,6 +760,8 @@ class TestQuantizeEagerQAT(QuantizationTestCase):
 
 
 class TestQuantizeEagerQATNumerics(QuantizationTestCase):
+    hw_classification = HardwareClassification.GENERIC
+
     def _test_activation_convert_numerics_impl(self, Act, data):
         class M(torch.nn.Module):
             def __init__(self) -> None:
@@ -975,7 +974,7 @@ class TestQuantizeEagerQATNumerics(QuantizationTestCase):
 
         if not use_relu:
 
-            def relu_op(x):  # noqa: F811
+            def relu_op(x):
                 return x
 
         if freeze_bn:

@@ -13,7 +13,6 @@
 #include <ATen/ops/full.h>
 #include <ATen/ops/pad_sequence_native.h>
 #include <ATen/ops/zeros.h>
-#include <ATen/ops/zeros_like_ops.h>
 #endif
 
 #include <c10/util/irange.h>
@@ -38,7 +37,7 @@ std::tuple<Tensor, Tensor> _pack_padded_sequence(const Tensor& _input, const Ten
   checkLongTensor(lengths_t);
 
   int64_t batch_size = input.size(1);
-  int64_t * lengths = lengths_t.data_ptr<int64_t>();
+  const int64_t * lengths = lengths_t.const_data_ptr<int64_t>();
 
   TORCH_CHECK(lengths_t.size(0) == batch_size,
            "Expected `len(lengths)` to be equal to batch_size, but got ", lengths_t.size(0),
@@ -98,7 +97,7 @@ std::tuple<Tensor, Tensor> _pack_padded_sequence(const Tensor& _input, const Ten
     if (l > prev_l) {
       auto current_batch_size = batch_size - i;
       steps.push_back(input.slice(0, prev_l, l).slice(1, 0, current_batch_size).contiguous().view(step_shape));
-      for (int64_t j = 0; j < (l - prev_l); ++j) {
+      for ([[maybe_unused]] const auto _ : c10::irange(l - prev_l)) {
         (*batch_sizes++) = current_batch_size;
       }
       prev_l = l;
@@ -106,7 +105,7 @@ std::tuple<Tensor, Tensor> _pack_padded_sequence(const Tensor& _input, const Ten
     TORCH_CHECK(l >= prev_l);
   }
 
-  return std::make_tuple(at::cat(steps), batch_sizes_t);
+  return std::make_tuple(at::cat(steps), std::move(batch_sizes_t));
 }
 
 // `grad` could be on arbitrary device and of arbitrary dtype, but `_batch_sizes`
@@ -126,7 +125,7 @@ Tensor _pack_padded_sequence_backward_symint(const Tensor& grad, c10::SymIntArra
   // NOTE: this op advertises as CompositeImplicitAutograd, but uses data_ptr().
   // we should fix this.
   auto max_seq_len = batch_sizes_t.size(0);
-  int64_t * batch_sizes = batch_sizes_t.data_ptr<int64_t>();
+  const int64_t * batch_sizes = batch_sizes_t.const_data_ptr<int64_t>();
   for (const auto i : c10::irange(max_seq_len)) {
     grad_input[i].slice(0, 0, batch_sizes[i]).copy_(grad.slice(0, offset, offset + batch_sizes[i]));
     offset += batch_sizes[i];
@@ -144,7 +143,7 @@ std::tuple<Tensor, Tensor> _pad_packed_sequence(const Tensor& data, const Tensor
   checkLongTensor(batch_sizes_t);
   TORCH_CHECK(batch_sizes_t.numel() > 0, "batch_sizes can not be empty");
 
-  int64_t * batch_sizes = batch_sizes_t.data_ptr<int64_t>();
+  const int64_t * batch_sizes = batch_sizes_t.const_data_ptr<int64_t>();
   int64_t max_batch_size = batch_sizes[0];
   int64_t max_real_seq_length = batch_sizes_t.size(0);
   int64_t max_seq_length = max_real_seq_length;
@@ -200,7 +199,7 @@ std::tuple<Tensor, Tensor> _pad_packed_sequence(const Tensor& data, const Tensor
     output = output.transpose(0, 1);
   }
 
-  return std::make_tuple(output, lengths_t);
+  return std::make_tuple(std::move(output), std::move(lengths_t));
 }
 
 Tensor pad_sequence(TensorList sequences, bool batch_first, double padding_value, const std::string_view padding_side) {

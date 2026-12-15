@@ -53,6 +53,49 @@ class LintMessage(NamedTuple):
     description: str | None
 
 
+def _is_noqa_suppressed(source_lines: list[str], lineno: int) -> bool:
+    if lineno <= 0 or lineno > len(source_lines):
+        return False
+    if source_lines[lineno - 1].rstrip().endswith(f"# noqa: {LINTER_CODE}"):
+        return True
+    if lineno > 1 and source_lines[lineno - 2].strip() == f"# noqa: {LINTER_CODE}":
+        return True
+    return False
+
+
+def _is_forbidden_raise(node: ast.Raise) -> bool:
+    if not isinstance(node.exc, ast.Call):
+        return False
+    if isinstance(node.exc.func, ast.Name):
+        return node.exc.func.id == "Unsupported"
+    if isinstance(node.exc.func, ast.Attribute):
+        return node.exc.func.attr == "Unsupported"
+    return False
+
+
+def _collect_forbidden_unsupported_raises(
+    dynamo_dir: Path,
+) -> list[tuple[Path, int, int]]:
+    forbidden_raises: list[tuple[Path, int, int]] = []
+
+    for py_file in dynamo_dir.rglob("*.py"):
+        source = py_file.read_text(encoding="utf-8")
+        source_lines = source.splitlines()
+        try:
+            tree = ast.parse(source, filename=str(py_file))
+        except SyntaxError:
+            continue
+
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Raise) or not _is_forbidden_raise(node):
+                continue
+            if _is_noqa_suppressed(source_lines, node.lineno):
+                continue
+            forbidden_raises.append((py_file, node.lineno, node.col_offset + 1))
+
+    return forbidden_raises
+
+
 def _collect_all_calls(
     dynamo_dir: Path,
 ) -> dict[str, list[tuple[dict[str, Any], Path]]]:
@@ -122,7 +165,7 @@ def _update_registry_with_changes(
     # Collect new entries separately to insert them all at once
     new_entries: list[tuple[str, list[dict[str, Any]]]] = []
 
-    for gb_type, (call, file_path) in calls.items():
+    for gb_type, (call, _file_path) in calls.items():
         if gb_type in latest_entry:
             existing_entry = latest_entry[gb_type]
 
@@ -175,13 +218,33 @@ def check_registry_sync(dynamo_dir: Path, registry_path: Path) -> list[LintMessa
     """Check registry sync and return lint messages."""
     lint_messages = []
 
+    forbidden_raises = _collect_forbidden_unsupported_raises(dynamo_dir)
+    for path, line, char in forbidden_raises:
+        lint_messages.append(
+            LintMessage(
+                path=str(path),
+                line=line,
+                char=char,
+                code=LINTER_CODE,
+                severity=LintSeverity.ERROR,
+                name="Direct raise Unsupported",
+                original=None,
+                replacement=None,
+                description=(
+                    "Do not directly `raise Unsupported(...)` in `torch/_dynamo`. "
+                    "Use `unimplemented(...)` for graph breaks, or add `# noqa: GB_REGISTRY` "
+                    "for infra-only exceptions."
+                ),
+            )
+        )
+
     all_calls = _collect_all_calls(dynamo_dir)
 
     duplicates = []
     for gb_type, call_list in all_calls.items():
         if len(call_list) > 1:
             first_call = call_list[0][0]
-            for call, file_path in call_list[1:]:
+            for call, _file_path in call_list[1:]:
                 if (
                     call["context"] != first_call["context"]
                     or call["explanation"] != first_call["explanation"]
@@ -258,7 +321,7 @@ def check_registry_sync(dynamo_dir: Path, registry_path: Path) -> list[LintMessa
     renames: dict[str, str] = {}
     remaining_calls = dict(calls)
 
-    for gb_type, (call, file_path) in calls.items():
+    for gb_type, (call, _file_path) in calls.items():
         if gb_type not in latest_entry:
             for existing_gb_type, existing_entry in latest_entry.items():
                 if (
@@ -272,7 +335,7 @@ def check_registry_sync(dynamo_dir: Path, registry_path: Path) -> list[LintMessa
 
     needs_update = bool(renames)
 
-    for gb_type, (call, file_path) in remaining_calls.items():
+    for gb_type, (call, _file_path) in remaining_calls.items():
         if gb_type in latest_entry:
             existing_entry = latest_entry[gb_type]
 

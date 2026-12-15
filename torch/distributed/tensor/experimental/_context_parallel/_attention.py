@@ -127,7 +127,8 @@ def _partial_update(
     The result is a tensor that is the same size as ``original``.
     """
     chunks = list(original.chunk(n_chunks, dim=dim))
-    assert chunks[idx].shape == new.shape, (original.shape, new.shape, idx)
+    if chunks[idx].shape != new.shape:
+        raise AssertionError((original.shape, new.shape, idx))
     if add:
         chunks[idx] += new
     else:
@@ -156,15 +157,18 @@ class _SDPAMerger:
         if len(block_lse.shape) < len(block_out.shape):
             block_lse = block_lse.unsqueeze(dim=-1)
             self._should_lse_squeeze = True
-        assert len(block_lse.shape) == len(block_out.shape)
+        if len(block_lse.shape) != len(block_out.shape):
+            raise AssertionError
 
         if self._lse is None:
             self._lse = block_lse
             self._out = block_out
         else:
             ROUND_ROBIN_CYCLE = 2
-            assert self._lse is not None
-            assert self._out is not None
+            if self._lse is None:
+                raise AssertionError
+            if self._out is None:
+                raise AssertionError
             lse = (
                 self._lse.chunk(ROUND_ROBIN_CYCLE, dim=self._seq_dim)[1]
                 if partial
@@ -213,8 +217,10 @@ class _SDPAMerger:
         self._merge_one(out, lse, partial)
 
     def results(self) -> tuple[torch.Tensor, torch.Tensor]:
-        assert self._out is not None
-        assert self._lse is not None
+        if self._out is None:
+            raise AssertionError
+        if self._lse is None:
+            raise AssertionError
         out = self._out.to(self._out_dtype)
         if self._should_lse_squeeze:
             lse = self._lse.squeeze(-1).to(self._lse_dtype)
@@ -259,7 +265,8 @@ class _AllToAllRotater(_RingRotater):
         self._buffer = ft_c.permute_tensor(curr_buffer, dsts, self._pg)
 
     def next_buffer(self) -> torch.Tensor:
-        assert self._buffer is not None
+        if self._buffer is None:
+            raise AssertionError
         return _maybe_wait(self._buffer)
 
 
@@ -279,7 +286,7 @@ class _AllGatherRotater(_RingRotater):
         # We only need to perform allgather once.
         self._idx += 1
         if self._aggregated_buffer is None:
-            self._aggregated_buffer = ft_c.all_gather_tensor(
+            self._aggregated_buffer = ft_c.all_gather_single(
                 curr_buffer.contiguous(), gather_dim=0, group=self._pg
             )
 
@@ -287,7 +294,8 @@ class _AllGatherRotater(_RingRotater):
         rank = dist.get_rank(self._pg)
         idx = rank - self._idx
 
-        assert self._aggregated_buffer is not None
+        if self._aggregated_buffer is None:
+            raise AssertionError
         self._aggregated_buffer = _maybe_wait(self._aggregated_buffer)
         return self._aggregated_buffer.chunk(dist.get_world_size(self._pg))[idx]
 
@@ -397,9 +405,8 @@ def _templated_ring_attention(
     if not is_causal and _cp_options.enable_load_balance:
         raise RuntimeError("Load balancing requires `is_causal=True`.")
 
-    assert isinstance(group, dist.ProcessGroup), (
-        "process group must be single dimension"
-    )
+    if not isinstance(group, dist.ProcessGroup):
+        raise AssertionError("process group must be single dimension")
     rank = dist.get_rank(group)
     size = dist.get_world_size(group)
 
@@ -413,7 +420,7 @@ def _templated_ring_attention(
 
     sdpa_merger = _SDPAMerger(_cp_options.convert_to_f32, seq_dim=seq_dim)
 
-    rest: list[Any]
+    saved_rest: list[Any] | None = None
     out: torch.Tensor
     logsumexp: torch.Tensor
 
@@ -472,10 +479,13 @@ def _templated_ring_attention(
             is_causal=is_causal_behavior.value,
             **kwargs,
         )
+        if saved_rest is None:
+            saved_rest = rest
         sdpa_merger.step(out, logsumexp, partial)
 
-    # pyrefly: ignore [unbound-name]
-    return *sdpa_merger.results(), *rest
+    if saved_rest is None:
+        raise AssertionError("No SDPA op was executed in ring attention forward")
+    return *sdpa_merger.results(), *saved_rest
 
 
 def _templated_ring_attention_backward(
@@ -562,6 +572,13 @@ def _templated_ring_attention_backward(
                 )
 
             kwargs[grad_out_name] = dout
+            iter_kwargs = kwargs
+            if _cp_options.enable_load_balance and i > 0:
+                iter_kwargs = dict(kwargs)
+                if "max_q" in iter_kwargs:
+                    iter_kwargs["max_q"] = q.shape[seq_dim]
+                if "max_k" in iter_kwargs:
+                    iter_kwargs["max_k"] = k.shape[seq_dim]
             # See https://github.com/pytorch/pytorch/blob/release/2.4/aten/src/ATen/native/native_functions.yaml#L14695
             # for the SDPA kernel definitions.
             grad_query_, grad_key_, grad_value_, *rest = op(
@@ -571,7 +588,7 @@ def _templated_ring_attention_backward(
                 out=out_,
                 logsumexp=lse,
                 is_causal=is_causal_behavior.value,
-                **kwargs,
+                **iter_kwargs,
             )
         else:
             grad_query_ = torch.zeros_like(query, dtype=accum_dtype)
@@ -631,8 +648,10 @@ def _templated_ring_attention_backward(
                 add=True,
             )
 
-    assert grad_key_ is not None
-    assert grad_value_ is not None
+    if grad_key_ is None:
+        raise AssertionError
+    if grad_value_ is None:
+        raise AssertionError
     grad_query = grad_query.to(query.dtype)
     next_grad_kv = dkv_rotater.next_buffer().to(key.dtype)
     grad_key = next_grad_kv[: grad_key.numel()].reshape(grad_key.shape)
@@ -890,7 +909,7 @@ def _sdpa_handler(
     args: tuple[object, ...],
     kwargs: dict[str, object],
 ) -> object:
-    # extract local tensor and sharding infos to a OpInfo
+    # extract local tensor and sharding infos to an OpInfo
     op_info = DTensor._op_dispatcher.unwrap_to_op_info(op_call, args, kwargs)
     logger.debug("Dispatching op_call: %s", op_info.schema or op_call)
 
@@ -900,8 +919,10 @@ def _sdpa_handler(
     # propagate.
     DTensor._op_dispatcher.sharding_propagator.propagate(op_info)
     output_sharding = op_info.output_sharding
-    assert output_sharding is not None, "output sharding should not be None"
-    assert not output_sharding.needs_redistribute, "inputs need to be redistributed"
+    if output_sharding is None:
+        raise AssertionError("output sharding should not be None")
+    if output_sharding.needs_redistribute:
+        raise AssertionError("inputs need to be redistributed")
 
     call_maps: dict[torch._ops.OpOverload, Callable] = {
         aten._scaled_dot_product_flash_attention.default: _scaled_dot_product_ring_flash_attention,
@@ -1080,10 +1101,11 @@ def _context_parallel_buffers(
     # generate the index tensor for rearranging the buffer if a load-balance
     # is available
     load_balance_indices = load_balancer._generate_indices() if load_balancer else None
-    assert load_balance_indices is None or load_balance_indices.ndim == 2, (
-        "load balance index expects shape (1, seq_len) or (B, seq_len) "
-        f"but got {load_balance_indices.shape}."
-    )
+    if not (load_balance_indices is None or load_balance_indices.ndim == 2):
+        raise AssertionError(
+            "load balance index expects shape (1, seq_len) or (B, seq_len) "
+            f"but got {load_balance_indices.shape}."
+        )
 
     new_buffers = []
     sharded_buffer: torch.Tensor | BlockMask
@@ -1092,7 +1114,7 @@ def _context_parallel_buffers(
             # NOTE: assuming batch dim is 0
 
             if load_balance_indices is not None:
-                # TODO: we should expclitly ask users to unsqueeze the batch dim.
+                # TODO: we should explicitly ask users to unsqueeze the batch dim.
                 # But this is a BC breaking ask.
                 # However, what we have done today is also not very safe.
                 idx_batch_size = load_balance_indices.size(0)
@@ -1148,6 +1170,7 @@ def _context_parallel_buffers(
                 H=buffer.kv_num_blocks.shape[1],
                 Q_LEN=buffer.seq_lengths[0],
                 KV_LEN=buffer.seq_lengths[1],
+                BLOCK_SIZE=buffer.BLOCK_SIZE,
                 device_mesh=mesh,
                 load_balancer=load_balancer,
             )
@@ -1165,6 +1188,7 @@ def _create_cp_block_mask(
     H: int,
     Q_LEN: int,
     KV_LEN: int,
+    BLOCK_SIZE: tuple[int, int],
     device_mesh: DeviceMesh,
     load_balancer: _LoadBalancer | None = None,
 ) -> BlockMask:
@@ -1186,6 +1210,7 @@ def _create_cp_block_mask(
         H (int): Number of query heads.
         Q_LEN (int): Global sequence length of the query.
         KV_LEN (int): Global sequence length of the key/value.
+        BLOCK_SIZE (Tuple[int, int]): Query and key/value block sizes.
         device_mesh (DeviceMesh): Device mesh used for context parallelism.
         load_balancer (Optional[:class:`_LoadBalancer`]): The load-balancer used to rearrange
             QKV before sharding. This will be used to modify the block_mask generated.
@@ -1198,21 +1223,17 @@ def _create_cp_block_mask(
         NotImplementedError: If Q_LEN is not divisible by (CP world size * BLOCK_SIZE).
 
     Warning:
-        Currently requires Q_LEN to be divisible by CP mesh world size * BLOCK_SIZE
-        (BLOCK_SIZE defaults to 128). This constraint exists because the BlockMask
-        must handle both padding and offsets correctly. For example, if Q_LEN is 384,
-        CP world size is 2, and BLOCK_SIZE is 128, the local Q_LEN would be 192. In
-        such cases, both rank0 and rank1 would have paddings in their local BlockMasks.
-        Support for padding in this scenario is planned for future work.
+        Currently requires Q_LEN to be divisible by CP mesh world size * query block
+        size. This constraint exists because the BlockMask must handle both padding and
+        offsets correctly.
 
     """
 
-    from torch.nn.attention.flex_attention import _DEFAULT_SPARSE_BLOCK_SIZE
-
-    if Q_LEN % (device_mesh.size() * _DEFAULT_SPARSE_BLOCK_SIZE) != 0:
+    q_block_size = BLOCK_SIZE[0]
+    if Q_LEN % (device_mesh.size() * q_block_size) != 0:
         raise NotImplementedError(
             f"Q_LEN {Q_LEN} is not divisible by CP mesh world size {device_mesh.size()} * "
-            f"BLOCK_SIZE {_DEFAULT_SPARSE_BLOCK_SIZE}. This is not supported yet. "
+            f"Q_BLOCK_SIZE {q_block_size}. This is not supported yet. "
         )
 
     global _compiled_create_block_mask
@@ -1225,14 +1246,15 @@ def _create_cp_block_mask(
     def _rewrite_mask_mod(
         mask_mod: _mask_mod_signature,
         rank: int,
-        block_size: int,
+        q_block_size: int,
         local_q_size: int,
         qkv_rearrange_indices: torch.Tensor | None = None,
     ) -> _mask_mod_signature:
-        assert qkv_rearrange_indices is None or qkv_rearrange_indices.ndim == 2, (
-            "load balance index expects shape (1, seq_len) or (B, seq_len) "
-            f"but got {qkv_rearrange_indices.shape}."
-        )
+        if not (qkv_rearrange_indices is None or qkv_rearrange_indices.ndim == 2):
+            raise AssertionError(
+                "load balance index expects shape (1, seq_len) or (B, seq_len) "
+                f"but got {qkv_rearrange_indices.shape}."
+            )
 
         def qkv_idx_restore(
             b: torch.Tensor, idx_post_rearrange: torch.Tensor
@@ -1241,7 +1263,18 @@ def _create_cp_block_mask(
                 if (
                     qkv_rearrange_indices.size(0) == 1
                 ):  # identical load-balance in batch
-                    idx_pre_rearrange = qkv_rearrange_indices[0][idx_post_rearrange]
+                    # Use squeeze(0) instead of [0] to drop the singleton batch dim.
+                    # An integer index like [0] is rewritten by TransformGetItemToIndex
+                    # into a torch.tensor(0). Under a functionalized make_fx trace
+                    # (e.g. the TorchTitan graph_trainer aot_fx_trace path) that
+                    # constant is captured as a FunctionalTensor and baked into the
+                    # mask subgraph.
+                    # When regional Inductor later re-traces that subgraph outside
+                    # FunctionalTensorMode, lift_fresh_copy on the functional constant
+                    # raises. squeeze(0) achieves the same goal without the issue.
+                    idx_pre_rearrange = qkv_rearrange_indices.squeeze(0)[
+                        idx_post_rearrange
+                    ]
                 else:
                     idx_pre_rearrange = qkv_rearrange_indices[b][idx_post_rearrange]
             else:
@@ -1252,13 +1285,13 @@ def _create_cp_block_mask(
         def local_q_idx_to_q_idx(local_q_idx: torch.Tensor) -> torch.Tensor:
             # calculate local block_idx and block_offset
             local_blk_idx, local_blk_offset = (
-                local_q_idx // block_size,
-                local_q_idx % block_size,
+                local_q_idx // q_block_size,
+                local_q_idx % q_block_size,
             )
             # NOTE: load balancing is not used
-            local_num_blocks = local_q_size // block_size
+            local_num_blocks = local_q_size // q_block_size
             blk_idx = local_num_blocks * rank + local_blk_idx
-            return blk_idx * block_size + local_blk_offset
+            return blk_idx * q_block_size + local_blk_offset
 
         return lambda b, h, q_idx, kv_idx: mask_mod(
             b,
@@ -1273,7 +1306,6 @@ def _create_cp_block_mask(
         Q_LEN, cp_group_size, device_mesh.device_type
     )
     Q_SHARD_LEN = Q_LEN // cp_group_size
-    block_size = _DEFAULT_SPARSE_BLOCK_SIZE
 
     rearrange_indices = (
         load_balancer._generate_indices(restore=False) if load_balancer else None
@@ -1282,7 +1314,7 @@ def _create_cp_block_mask(
         _rewrite_mask_mod(
             mask_mod,
             cp_rank,
-            block_size,
+            q_block_size,
             Q_SHARD_LEN,
             qkv_rearrange_indices=rearrange_indices,
         ),
@@ -1291,7 +1323,7 @@ def _create_cp_block_mask(
         Q_SHARD_LEN,
         KV_LEN,
         device=device_mesh.device_type,
-        BLOCK_SIZE=(block_size, block_size),
+        BLOCK_SIZE=BLOCK_SIZE,
     )
     return block_mask
 
@@ -1343,9 +1375,12 @@ class _ContextParallel(ParallelStyle):
                 args_list.append(kwargs.pop(name, None))
 
         query, key, value = args_list[: len(expected_arg_names)]
-        assert isinstance(query, torch.Tensor)
-        assert isinstance(key, torch.Tensor)
-        assert isinstance(value, torch.Tensor)
+        if not isinstance(query, torch.Tensor):
+            raise AssertionError
+        if not isinstance(key, torch.Tensor):
+            raise AssertionError
+        if not isinstance(value, torch.Tensor):
+            raise AssertionError
 
         key = key.contiguous()
         value = value.contiguous()
@@ -1374,7 +1409,8 @@ class _ContextParallel(ParallelStyle):
         for arg in itertools.chain(args, kwargs.values()):
             if isinstance(arg, torch.Tensor):
                 if isinstance(arg, DTensor):
-                    assert arg._spec.placements == placement
+                    if arg._spec.placements != placement:
+                        raise AssertionError
                 else:
                     arg = DTensor.from_local(arg, mesh, placement, run_check=False)
 
@@ -1452,7 +1488,14 @@ def _context_parallel_shard(
             "`seq_dims` must have the same number of elements as `buffers`."
         )
 
-    flat_buffers, spec = tree_flatten(buffers)
+    # Treat BlockMask as an atomic leaf. A BlockMask carries one seq_dim entry.
+    # Callers such as TorchTitan's graph_trainer register BlockMask as a pytree
+    # node so make_fx can trace through the mask; without is_leaf that
+    # registration would make tree_flatten explode each BlockMask into its
+    # component tensors and break the seq_dims count match below.
+    flat_buffers, spec = tree_flatten(
+        buffers, is_leaf=lambda x: isinstance(x, BlockMask)
+    )
     flat_seq_dims, _ = tree_flatten(seq_dims)
     if len(flat_buffers) != len(flat_seq_dims):
         raise ValueError("`seq_dims` must have the pytree structure as `buffers`.")
@@ -1463,11 +1506,11 @@ def _context_parallel_shard(
         device = flat_buffers[0].kv_num_blocks.device
     for buffer in flat_buffers:
         if isinstance(buffer, torch.Tensor):
-            assert device == buffer.device, "All buffers must be on the same device"
+            if device != buffer.device:
+                raise AssertionError("All buffers must be on the same device")
         else:
-            assert device == buffer.kv_num_blocks.device, (
-                "All buffers must be on the same device"
-            )
+            if device != buffer.kv_num_blocks.device:
+                raise AssertionError("All buffers must be on the same device")
 
     flat_sharded_buffers = _context_parallel_buffers(
         mesh, flat_buffers, flat_seq_dims, load_balancer
@@ -1560,7 +1603,9 @@ def context_parallel(
     # (:class:`_HeadTailLoadBalancer`) is used to rearrange the buffers before
     # sharding. Otherwise, we don't do any load-balance rearrange by passing
     # `None` to `_context_parallel_shard()`.
+    old_enable_load_balance = _cp_options.enable_load_balance
     load_balancer = _create_default_load_balancer(seq_length, cp_world_size, device)
+    _cp_options.enable_load_balance = load_balancer is not None
     shards = _context_parallel_buffers(
         mesh,
         cast(list[torch.Tensor | BlockMask], buffers),
@@ -1568,19 +1613,23 @@ def context_parallel(
         load_balancer,
     )
     for buffer, shard in zip(buffers, shards):
-        assert isinstance(shard, torch.Tensor), "ContextParallel only supports Tensor"
+        if not isinstance(shard, torch.Tensor):
+            raise AssertionError("ContextParallel only supports Tensor")
         shard = shard.clone()
         buffer.resize_(shard.shape)
         buffer.copy_(shard)
 
     _enable_context_parallel_dispatcher_impl(seq_dim=2, mesh=mesh)
-    yield
-    _disable_context_parallel_dispatcher_impl()
+    try:
+        yield
+    finally:
+        _disable_context_parallel_dispatcher_impl()
+        _cp_options.enable_load_balance = old_enable_load_balance
 
-    for buffer, original_buffer in zip(buffers, original_buffers):
-        if original_buffer is not None:
-            buffer.resize_(original_buffer.shape)
-            buffer.copy_(original_buffer)
+        for buffer, original_buffer in zip(buffers, original_buffers, strict=True):
+            if original_buffer is not None:
+                buffer.resize_(original_buffer.shape)
+                buffer.copy_(original_buffer)
 
 
 @torch.no_grad()
@@ -1630,14 +1679,15 @@ def context_parallel_unshard(
         load_balancer._generate_indices(restore=True) if load_balancer else None
     )
 
-    assert restore_indices is None or restore_indices.ndim == 2, (
-        "load balance restore index expects shape (1, seq_len) or (B, seq_len) "
-        f"but got {restore_indices.shape}."
-    )
+    if not (restore_indices is None or restore_indices.ndim == 2):
+        raise AssertionError(
+            "load balance restore index expects shape (1, seq_len) or (B, seq_len) "
+            f"but got {restore_indices.shape}."
+        )
     unsharded_buffers = []
     for b, dim in zip(buffers, seq_dims):
         b = b.contiguous()
-        unsharded_b = _maybe_wait(ft_c.all_gather_tensor(b, dim, mesh))
+        unsharded_b = _maybe_wait(ft_c.all_gather_single(b, dim, mesh))
 
         if restore_indices is not None:
             # NOTE: assuming batch dim is 0

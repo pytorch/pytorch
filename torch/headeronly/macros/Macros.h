@@ -30,8 +30,6 @@
 #include <torch/headeronly/macros/Export.h>
 
 #if defined(__clang__)
-#define __ubsan_ignore_float_divide_by_zero__ \
-  __attribute__((no_sanitize("float-divide-by-zero")))
 #define __ubsan_ignore_undefined__ __attribute__((no_sanitize("undefined")))
 #define __ubsan_ignore_signed_int_overflow__ \
   __attribute__((no_sanitize("signed-integer-overflow")))
@@ -41,7 +39,6 @@
 #define __ubsan_ignore_float_cast_overflow__ \
   __attribute__((no_sanitize("float-cast-overflow")))
 #else
-#define __ubsan_ignore_float_divide_by_zero__
 #define __ubsan_ignore_undefined__
 #define __ubsan_ignore_signed_int_overflow__
 #define __ubsan_ignore_pointer_overflow__
@@ -121,6 +118,15 @@
 #define C10_HAS_CPP_ATTRIBUTE(x) __has_cpp_attribute(x)
 #else
 #define C10_HAS_CPP_ATTRIBUTE(x) (0)
+#endif
+
+/// Bind a returned reference/pointer's lifetime to a parameter (or *this) so
+/// Clang can warn when it would dangle. Expands to nothing on compilers that
+/// lack the attribute (e.g. non-clang, older nvcc).
+#if C10_HAS_CPP_ATTRIBUTE(clang::lifetimebound)
+#define C10_LIFETIMEBOUND [[clang::lifetimebound]]
+#else
+#define C10_LIFETIMEBOUND
 #endif
 
 #ifndef FBCODE_CAFFE2
@@ -325,44 +331,146 @@ constexpr uint32_t CUDA_THREADS_PER_BLOCK_FALLBACK = 256;
 #define C10_HIP_HOST_DEVICE
 #endif
 
-#if defined(USE_ROCM)
 // C10_WARP_SIZE is only allowed for device code.
-// Host code _must_ use at::cuda::warp_size()
+// Host code dynamically-sized launch configs _must_ use at::cuda::warp_size().
+// Host or device statically-sized arrays _must_ use either
+// C10_WARP_SIZE_UPPER_BOUND or C10_WARP_SIZE_LOWER_BOUND, as needed.
+//
 // HIP header used to define warpSize as a constexpr that was either 32 or 64
 // depending on the target device, and then always set it to 64 for host code.
-// Host pass of HIP compiler needs C10_WARP_SIZE defined to _something_ so we
-// set it to something unreasonable to trigger obvious host code errors.
-
+// For a time, that allowed C10_WARP_SIZE to be defined like so:
+//
+// #ifdef USE_ROCM
+// #define C10_WARP_SIZE warpSize
+// #else
+// #define C10_WARP_SIZE 32
+// #endif
+//
+// In ROCm 7, warpSize is no longer constexpr, matching CUDA behavior.
+// We can now only use warpSize for C10_WARP_SIZE in device code and this is
+// enforced by using __device__ in its definition.  In host code where
+// C10_WARP_SIZE was previously used as a compile-time constant, this will now
+// cause a compile-time error.
+//
+// If an array was previously expected to be sized at compile-time using
+// C10_WARP_SIZE, users must now use either C10_WARP_SIZE_UPPER_BOUND or
+// C10_WARP_SIZE_LOWER_BOUND depending on the situation.
+//
+// If C10_WARP_SIZE was previously used to determine kernel launch sizes, users
+// must now use at::cuda::warp_size() for the dynamic runtime query.
+//
+// Unfortunately, C10_WARP_SIZE has been public and available for both host and
+// device since approximately 2019, so forcing it to be device-only would break
+// existing code in the wild.
+#if defined(USE_ROCM)
 namespace at::cuda {
 TORCH_CUDA_CPP_API int warp_size();
 }
-#ifdef __HIPCC__
-static inline int __host__ C10_WARP_SIZE_INTERNAL() {
+#if defined(__HIPCC__)
+static __host__ inline int C10_WARP_SIZE_INTERNAL() {
   return at::cuda::warp_size();
 }
-
-static inline constexpr int __device__ C10_WARP_SIZE_INTERNAL() {
+// NOTE: __device__ C10_WARP_SIZE_INTERNAL
+// For __SPIRV__, we must use dynamic warpSize. When not targeting __SPIRV__,
+// we can use constexpr. This matches prior behavior. We preserve this for
+// backward compatibility instead of forcing old code to use dynamic warpSize
+// and losing constexpr. However, compiling for --offload-arch=amdgcnspirv
+// could expose where C10_WARP_SIZE was used incorrectly where the dynamic
+// warpSize is not allowed.
+#if defined(__SPIRV__)
+static __device__ inline int C10_WARP_SIZE_INTERNAL() {
+  return warpSize;
+}
+#else // __SPIRV__
+static __device__ inline constexpr int C10_WARP_SIZE_INTERNAL() {
 #if defined(__GFX9__)
   return 64;
 #else // __GFX9__
   return 32;
 #endif // __GFX9__
 }
-#else // __HIPCC__
+#endif // __SPIRV__
+#if defined(__SPIRV__)
+#define C10_WARP_SIZE_LOWER_BOUND 32
+#define C10_WARP_SIZE_UPPER_BOUND 64
+#elif defined(__GFX9__)
+#define C10_WARP_SIZE_LOWER_BOUND 64
+#define C10_WARP_SIZE_UPPER_BOUND 64
+#else
+#define C10_WARP_SIZE_LOWER_BOUND 32
+#define C10_WARP_SIZE_UPPER_BOUND 32
+#endif
+#else // !__HIPCC__
 static inline int C10_WARP_SIZE_INTERNAL() {
   return at::cuda::warp_size();
 }
+#define C10_WARP_SIZE_LOWER_BOUND 32
+#define C10_WARP_SIZE_UPPER_BOUND 64
 #endif // __HIPCC__
-
 #define C10_WARP_SIZE (C10_WARP_SIZE_INTERNAL())
-#define C10_WARP_SIZE_STATIC 64
-
-#else // defined(USE_ROCM)
+#else // !USE_ROCM
 #define C10_WARP_SIZE 32
-#endif
+#define C10_WARP_SIZE_LOWER_BOUND 32
+#define C10_WARP_SIZE_UPPER_BOUND 32
+#endif // USE_ROCM
 
 #if defined(_MSC_VER) && _MSC_VER <= 1900
 #define __func__ __FUNCTION__
+#endif
+
+// The HIDDEN_NAMESPACE_BEGIN and HIDDEN_NAMESPACE_END below
+// are needed for maintaining robustness in our header APIs in
+// torch/headeronly and torch/csrc/stable under the namespaces
+// torch::headeronly and torch::stable respectively. We enforce
+// hidden visibility for these APIs because we want to enable
+// loading custom extensions compiled against different libtorch
+// versions where these APIs may have changed.
+
+// Helper macros to handle 1-3 hidden namespace levels when not windows
+#define _HIDDEN_NS_GET_MACRO(_1, _2, _3, NAME, ...) NAME
+#define _HIDDEN_NS_1(n1) namespace n1 __attribute__((visibility("hidden"))) {
+#define _HIDDEN_NS_2(n1, n2) \
+  namespace n1 {             \
+  namespace n2 __attribute__((visibility("hidden"))) {
+#define _HIDDEN_NS_3(n1, n2, n3) \
+  namespace n1::n2 {             \
+  namespace n3 __attribute__((visibility("hidden"))) {
+
+// Helper macros to close namespaces when not windows
+#define _HIDDEN_NS_END_1(n1) }
+#define _HIDDEN_NS_END_N(n1, ...) \
+  }                               \
+  }
+
+// Helper macros to join strs with :: (for win, where symbols are hidden by
+// default)
+#define _EXPAND(...) __VA_ARGS__
+#define _JOIN_GET_MACRO(_1, _2, _3, NAME, ...) NAME
+#define _JOIN_NS1(a) a
+#define _JOIN_NS2(a, b) a::b
+#define _JOIN_NS3(a, b, c) a::b::c
+
+#if !defined(HIDDEN_NAMESPACE_BEGIN)
+#if defined(__GNUG__) && !defined(_WIN32)
+#define HIDDEN_NAMESPACE_BEGIN(...) \
+  _HIDDEN_NS_GET_MACRO(             \
+      __VA_ARGS__, _HIDDEN_NS_3, _HIDDEN_NS_2, _HIDDEN_NS_1)(__VA_ARGS__)
+#else
+#define HIDDEN_NAMESPACE_BEGIN(...)  \
+  namespace _EXPAND(_JOIN_GET_MACRO( \
+      __VA_ARGS__, _JOIN_NS3, _JOIN_NS2, _JOIN_NS1)(__VA_ARGS__)) {
+#endif
+#endif
+
+#if !defined(HIDDEN_NAMESPACE_END)
+#if defined(__GNUG__) && !defined(_WIN32)
+#define HIDDEN_NAMESPACE_END(...)                                         \
+  _HIDDEN_NS_GET_MACRO(                                                   \
+      __VA_ARGS__, _HIDDEN_NS_END_N, _HIDDEN_NS_END_N, _HIDDEN_NS_END_1)( \
+      __VA_ARGS__)
+#else
+#define HIDDEN_NAMESPACE_END(...) }
+#endif
 #endif
 
 // CUDA_KERNEL_ASSERT checks the assertion
@@ -415,7 +523,7 @@ __host__ __device__
     (void)(printf(                                                    \
         "[CUDA_KERNEL_ASSERT] " __FILE__ ":" C10_STRINGIZE(           \
             __LINE__) ": %s: block: [%d,%d,%d], thread: [%d,%d,%d]: " \
-                      "Assertion failed: `" #cond "`: " msg "\n",     \
+                      "Assertion failed: `%s`: " msg "\n",            \
         __func__,                                                     \
         blockIdx.x,                                                   \
         blockIdx.y,                                                   \
@@ -423,6 +531,7 @@ __host__ __device__
         threadIdx.x,                                                  \
         threadIdx.y,                                                  \
         threadIdx.z,                                                  \
+        #cond,                                                        \
         ##__VA_ARGS__));                                              \
     (void)(_wassert(                                                  \
                _CRT_WIDE(#cond),                                      \
@@ -498,11 +607,89 @@ __host__ __device__
     abort();                     \
   }
 #else
+#if defined(USE_ROCM) && defined(__HIP_DEVICE_COMPILE__)
+HIDDEN_NAMESPACE_BEGIN(torch, headeronly, detail)
+// Compile-time string fragment for CUDA_KERNEL_ASSERT message pieces.
+template <unsigned N>
+struct RoCmAssertLit {
+  char data[N]{};
+  constexpr RoCmAssertLit(const char (&s)[N]) {
+    for (unsigned i = 0; i < N; ++i) {
+      data[i] = s[i];
+    }
+  }
+  static constexpr unsigned size() {
+    return N;
+  }
+  constexpr unsigned percent() const {
+    unsigned count = 0;
+    for (unsigned i = 0; i < N - 1; ++i) {
+      if (data[i] == '%') {
+        ++count;
+      }
+    }
+    return count;
+  }
+};
+
+// OCKL is_last=1 treats the append as printf format; escape '%'. Size the
+// buffer as Out + NumPercent.
+template <RoCmAssertLit A, RoCmAssertLit B, RoCmAssertLit C>
+constexpr auto rocm_assert_concat() {
+  constexpr unsigned out = A.size() + B.size() + C.size() - 2;
+  constexpr unsigned pct = A.percent() + B.percent() + C.percent();
+  struct {
+    char data[out + pct];
+    unsigned length;
+  } msg{};
+  unsigned j = 0;
+  auto append = [&](const char* s, unsigned n) {
+    for (unsigned k = 0; k < n; ++k) {
+      if (s[k] == '%') {
+        msg.data[j++] = '%';
+      }
+      msg.data[j++] = s[k];
+    }
+  };
+  append(A.data, A.size() - 1);
+  append(B.data, B.size() - 1);
+  append(C.data, C.size());
+  msg.length = j;
+  return msg;
+}
+
+// __host__ __device__: hipcc's device pass still type-checks host-only call
+// sites (e.g. MemoryAccess.cuh LoadWithCast ctors). Host runtime uses #else
+// __assert_fail; this body is not emitted for host codegen.
+template <unsigned N>
+__host__ __device__ inline __attribute__((always_inline, flatten)) void
+rocm_assert_one_shot(const char (&msg)[N], unsigned length) {
+  auto d = __ockl_fprintf_stderr_begin();
+  __ockl_fprintf_append_string_n(d, msg, length, 1);
+  __builtin_trap();
+}
+HIDDEN_NAMESPACE_END(torch, headeronly, detail)
+
+#define ROCM_ASSERT_LIT(s) ::torch::headeronly::detail::RoCmAssertLit(s)
+
+#define CUDA_KERNEL_ASSERT(cond)                                        \
+  if C10_UNLIKELY (!(cond)) {                                           \
+    static constexpr auto _rocm_assert_msg =                            \
+        ::torch::headeronly::detail::rocm_assert_concat<                \
+            ROCM_ASSERT_LIT(__FILE__ ":" C10_STRINGIZE(__LINE__) ": "), \
+            ROCM_ASSERT_LIT(__func__),                                  \
+            ROCM_ASSERT_LIT(": Device-side assertion `" #cond           \
+                            "' failed.\n")>();                          \
+    ::torch::headeronly::detail::rocm_assert_one_shot(                  \
+        _rocm_assert_msg.data, _rocm_assert_msg.length);                \
+  }
+#else
 #define CUDA_KERNEL_ASSERT(cond)                                         \
   if (C10_UNLIKELY(!(cond))) {                                           \
     __assert_fail(                                                       \
         #cond, __FILE__, static_cast<unsigned int>(__LINE__), __func__); \
   }
+#endif // defined(USE_ROCM) && defined(__HIP_DEVICE_COMPILE__)
 #define CUDA_KERNEL_ASSERT_MSG(cond, msg)                              \
   if (C10_UNLIKELY(!(cond))) {                                         \
     __assert_fail(                                                     \
@@ -513,7 +700,7 @@ __host__ __device__
     printf(                                                            \
         "[CUDA_KERNEL_ASSERT] " __FILE__ ":" C10_STRINGIZE(            \
             __LINE__) ": %s: block: [%d,%d,%d], thread: [%d,%d,%d]: "  \
-            "Assertion failed: `" #cond "`: " msg "\n",                \
+            "Assertion failed: `%s`: " msg "\n",                        \
         __func__,                                                      \
         blockIdx.x,                                                    \
         blockIdx.y,                                                    \
@@ -521,6 +708,7 @@ __host__ __device__
         threadIdx.x,                                                   \
         threadIdx.y,                                                   \
         threadIdx.z,                                                   \
+        #cond,                                                         \
         ##__VA_ARGS__); \
     __assert_fail(                                                       \
         #cond, __FILE__, static_cast<unsigned int>(__LINE__), __func__); \
@@ -629,66 +817,11 @@ __host__ __device__
 // This macro is used to find older C++ compilers
 // that don't support move optimization for return values.
 
-#if (defined(__GNUC__) && __GNUC__ < 13) || \
+#if (defined(__GNUC__) && __GNUC__ < 13 && __cplusplus < 202002L) || \
     (defined(__clang_major__) && __clang_major__ < 13)
 #define C10_RETURN_MOVE_IF_OLD_COMPILER 1
 #else
 #define C10_RETURN_MOVE_IF_OLD_COMPILER 0
-#endif
-
-// The HIDDEN_NAMESPACE_BEGIN and HIDDEN_NAMESPACE_END below
-// are needed for maintaining robustness in our header APIs in
-// torch/headeronly and torch/csrc/stable under the namespaces
-// torch::headeronly and torch::stable respectively. We enforce
-// hidden visibility for these APIs because we want to enable
-// loading custom extensions compiled against different libtorch
-// versions where these APIs may have changed.
-
-// Helper macros to handle 1-3 hidden namespace levels when not windows
-#define _HIDDEN_NS_GET_MACRO(_1, _2, _3, NAME, ...) NAME
-#define _HIDDEN_NS_1(n1) namespace n1 __attribute__((visibility("hidden"))) {
-#define _HIDDEN_NS_2(n1, n2) \
-  namespace n1 {             \
-  namespace n2 __attribute__((visibility("hidden"))) {
-#define _HIDDEN_NS_3(n1, n2, n3) \
-  namespace n1::n2 {             \
-  namespace n3 __attribute__((visibility("hidden"))) {
-
-// Helper macros to close namespaces when not windows
-#define _HIDDEN_NS_END_1(n1) }
-#define _HIDDEN_NS_END_N(n1, ...) \
-  }                               \
-  }
-
-// Helper macros to join strs with :: (for win, where symbols are hidden by
-// default)
-#define _EXPAND(...) __VA_ARGS__
-#define _JOIN_GET_MACRO(_1, _2, _3, NAME, ...) NAME
-#define _JOIN_NS1(a) a
-#define _JOIN_NS2(a, b) a::b
-#define _JOIN_NS3(a, b, c) a::b::c
-
-#if !defined(HIDDEN_NAMESPACE_BEGIN)
-#if defined(__GNUG__) && !defined(_WIN32)
-#define HIDDEN_NAMESPACE_BEGIN(...) \
-  _HIDDEN_NS_GET_MACRO(             \
-      __VA_ARGS__, _HIDDEN_NS_3, _HIDDEN_NS_2, _HIDDEN_NS_1)(__VA_ARGS__)
-#else
-#define HIDDEN_NAMESPACE_BEGIN(...)  \
-  namespace _EXPAND(_JOIN_GET_MACRO( \
-      __VA_ARGS__, _JOIN_NS3, _JOIN_NS2, _JOIN_NS1)(__VA_ARGS__)) {
-#endif
-#endif
-
-#if !defined(HIDDEN_NAMESPACE_END)
-#if defined(__GNUG__) && !defined(_WIN32)
-#define HIDDEN_NAMESPACE_END(...)                                         \
-  _HIDDEN_NS_GET_MACRO(                                                   \
-      __VA_ARGS__, _HIDDEN_NS_END_N, _HIDDEN_NS_END_N, _HIDDEN_NS_END_1)( \
-      __VA_ARGS__)
-#else
-#define HIDDEN_NAMESPACE_END(...) }
-#endif
 #endif
 
 #endif // C10_MACROS_MACROS_H_

@@ -8,7 +8,7 @@
 // This list of headers was generated using a script that finds
 // high-impact headers and then manually tweaked to remove OS specific
 // or duplicate headers (e.g. <cassert> and <assert.h>) and to remove
-// "impl" headers (e.g BFloat16-inl.h or complex_math.h in c10).
+// "impl" headers (e.g BFloat16-inl.h or complex_math.h).
 
 // To generate the initial list:
 // 1. Build pytorch from scratch with all build caching disabled
@@ -94,10 +94,8 @@
 #include <c10/macros/Export.h>
 #include <c10/macros/Macros.h>
 
-#include <c10/util/AlignOf.h>
 #include <c10/util/ArrayRef.h>
 #include <c10/util/BFloat16.h>
-#include <c10/util/C++17.h>
 #include <c10/util/ConstexprCrc.h>
 #include <c10/util/Deprecated.h>
 #include <c10/util/DimVector.h>
@@ -150,9 +148,7 @@
 #include <ATen/core/DeprecatedTypeProperties.h>
 #include <ATen/core/DeprecatedTypePropertiesRegistry.h>
 #include <ATen/core/DimVector.h>
-#include <ATen/core/Dimname.h>
 #include <ATen/core/Generator.h>
-#include <ATen/core/NamedTensor.h>
 #include <ATen/core/QuantizerBase.h>
 #include <ATen/core/TensorAccessor.h>
 #include <ATen/core/TensorBase.h>

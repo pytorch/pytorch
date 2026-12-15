@@ -1,5 +1,6 @@
 from enum import Enum
 from typing import Literal, TypeAlias
+from typing_extensions import deprecated
 
 from torch._C import device, dtype, layout
 
@@ -27,6 +28,7 @@ class ProfilerState(Enum):
     KINETO = ...
     KINETO_GPU_FALLBACK = ...
     KINETO_PRIVATEUSE1_FALLBACK = ...
+    KINETO_PRIVATEUSE1 = ...
 
 class ActiveProfilerType(Enum):
     NONE = ...
@@ -56,13 +58,19 @@ class _EventType(Enum):
 class _ExperimentalConfig:
     def __init__(
         self,
-        profiler_metrics: list[str] = ...,
-        profiler_measure_per_kernel: bool = ...,
         verbose: bool = ...,
         performance_events: list[str] = ...,
         enable_cuda_sync_events: bool = ...,
+        disable_external_correlation: bool = ...,
         profile_all_threads: bool = ...,
+        capture_overload_names: bool = ...,
+        record_python_gc_info: bool = ...,
+        expose_kineto_event_metadata: bool = ...,
+        custom_profiler_config: str = ...,
+        adjust_timestamps: bool = ...,
+        trace_only: bool = ...,
     ) -> None: ...
+    trace_only: bool
 
 class ProfilerConfig:
     def __init__(
@@ -108,6 +116,8 @@ class _ProfilerEvent:
     @property
     def name(self) -> str: ...
     @property
+    def overload_name(self) -> str: ...
+    @property
     def tag(self) -> _EventType: ...
     @property
     def id(self) -> int: ...
@@ -144,8 +154,13 @@ Input: TypeAlias = _TensorMetadata | list[_TensorMetadata] | Scalar | None
 class _ExtraFields_TorchOp:
     name: str
     sequence_number: int
-    allow_tf32_cublas: bool
-
+    @property
+    @deprecated(
+        "allow_tf32_cublas is deprecated as of PyTorch 2.16 and will be removed "
+        "in 2.18. Read torch.backends.cuda.matmul.fp32_precision instead.",
+        category=None,
+    )
+    def allow_tf32_cublas(self) -> bool: ...
     @property
     def inputs(self) -> list[Input]: ...
     @property
@@ -226,6 +241,99 @@ def _disable_execution_trace_observer() -> None: ...
 def _set_record_concrete_inputs_enabled_val(val: bool) -> None: ...
 def _set_fwd_bwd_enabled_val(val: bool) -> None: ...
 def _set_cuda_sync_enabled_val(val: bool) -> None: ...
+
+# Approximate-clock helpers used by Cuspy (experimental).
+class _ApproximateClockToUnixTimeConverter:
+    def __init__(self) -> None: ...
+    def to_unix_ns(self, t: int) -> int: ...
+
+def _get_approximate_time() -> int: ...
+
+# GIL-free Cuspy buffer pool (torch/csrc/profiler/cuspy/cuspy_native).
+# Exposed as the torch._C._profiler._cuspy submodule.
+class _CuspyModule:
+    @staticmethod
+    def approximate_time_callback_address() -> int: ...
+    @staticmethod
+    def configure_buffers(buffer_size: int) -> None: ...
+    @staticmethod
+    def buffer_request_callback_address() -> int: ...
+    @staticmethod
+    def buffer_complete_callback_address() -> int: ...
+    @staticmethod
+    def get_completed() -> (
+        tuple[int, int, int, int, list[tuple[int, int, list[tuple[int, int, int]]]]]
+        | None
+    ): ...
+    @staticmethod
+    def return_buffer(ptr: int) -> None: ...
+    @staticmethod
+    def pending_buffers() -> int: ...
+    @staticmethod
+    def allocated_buffers() -> int: ...
+    @staticmethod
+    def shutdown_buffers() -> None: ...
+    @staticmethod
+    def reset_buffers() -> None: ...
+    @staticmethod
+    def configure_decoder(
+        subscriber: int,
+        get_next_record_fn: int,
+        fence_kind: int = 0,
+        fence_end_field: int = -1,
+        self_flush: bool = False,
+        flush_period_ns: int = 0,
+        flush_fn: int = 0,
+    ) -> None: ...
+    @staticmethod
+    def start_decoder() -> None: ...
+    @staticmethod
+    def stop_decoder() -> None: ...
+    @staticmethod
+    def decoder_max_sync_ns() -> int: ...
+    @staticmethod
+    def decoder_buffers_decoded() -> int: ...
+    @staticmethod
+    def decoder_valid_bytes() -> int: ...
+    @staticmethod
+    def drain_decoded() -> tuple[list, dict[int, str]]: ...
+    @staticmethod
+    def bench_decode(
+        buffer_addr: int,
+        valid_size: int,
+        record_layouts: list[tuple[int, int, list[tuple[int, int, int]]]],
+        iters: int,
+    ) -> float: ...
+    @staticmethod
+    def note_external_push(external_id: int) -> None: ...
+    @staticmethod
+    def note_external_pop() -> int: ...
+    @staticmethod
+    def current_external_id() -> int: ...
+    @staticmethod
+    def metadata_put_external(blob: str, external_id: int = 0) -> None: ...
+    # groups: each a tuple (ts, end, track_uuid, name_iid, int_annos, str_annos,
+    #   arr_annos, json_annos, flow, gpu_corr, cat_iid) where gpu_corr is a
+    #   (int64_offsets, int64_ids) CSR of per-slice render-stage event_ids or None.
+    # render: (gpu_specs, gfx_contexts, stage_cols, extra, launch, tables, const_extra)
+    #   where stage_cols = (ts, dur, event_id, gpu_id, hw_queue_iid, stage_iid,
+    #   context, name_iid, event_wait) and event_wait is a (int64_offsets, uint64_ids)
+    #   CSR of per-stage event_wait_ids (graph node->node dependency arrows).
+    # CSR offsets are int64 (valid int32 inputs are converted); malformed CSR columns raise ValueError.
+    @staticmethod
+    def encode_pftrace(
+        base_ns: int,
+        tracks: list[tuple[int, int, bool, int, int, str]],
+        name_table: list[str],
+        category_table: list[str],
+        groups: list[tuple],
+        render: tuple | None = None,
+        counters: tuple | None = None,
+        compression_level: int = 1,
+        metadata: list[tuple[str, str]] = ...,
+    ) -> bytes: ...
+
+_cuspy: _CuspyModule
 
 class CapturedTraceback: ...
 

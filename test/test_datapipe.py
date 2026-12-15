@@ -24,8 +24,6 @@ from collections.abc import Awaitable, Iterator
 import operator
 from unittest import skipIf
 
-import numpy as np
-
 import torch
 import torch.nn as nn
 import torch.utils.data.datapipes as dp
@@ -56,9 +54,6 @@ from torch.utils.data.datapipes.dataframe import (
 )
 from torch.utils.data.datapipes.iter.sharding import SHARDING_PRIORITIES
 from torch.utils.data.datapipes.utils.common import StreamWrapper
-from torch.utils.data.datapipes.utils.decoder import (
-    basichandlers as decoder_basichandlers,
-)
 from torch.utils.data.datapipes.utils.snapshot import _simple_graph_snapshot_restoration
 from torch.utils.data.graph import traverse_dps
 
@@ -118,7 +113,7 @@ def create_temp_dir_and_files():
 
 
 def reset_after_n_next_calls(
-    datapipe: Union[IterDataPipe[T_co], MapDataPipe[T_co]], n: int
+    datapipe: IterDataPipe[T_co] | MapDataPipe[T_co], n: int
 ) -> tuple[list[T_co], list[T_co]]:
     """
     Given a DataPipe and integer n, iterate the DataPipe for n elements and store the elements into a list
@@ -139,6 +134,7 @@ def odd_or_even(x: int) -> int:
 
 class TestDataChunk(TestCase):
     def setUp(self):
+        super().setUp()
         self.elements = list(range(10))
         random.shuffle(self.elements)
         self.chunk: DataChunk[int] = DataChunk(self.elements)
@@ -270,6 +266,7 @@ class TestStreamWrapper(TestCase):
 
 class TestIterableDataPipeBasic(TestCase):
     def setUp(self):
+        super().setUp()
         ret = create_temp_dir_and_files()
         self.temp_dir = ret[0][0]
         self.temp_files = ret[0][1:]
@@ -363,57 +360,6 @@ class TestIterableDataPipeBasic(TestCase):
         # __len__ Test
         with self.assertRaises(TypeError):
             len(datapipe3)
-
-    def test_routeddecoder_iterable_datapipe(self):
-        temp_dir = self.temp_dir.name
-        temp_pngfile_pathname = os.path.join(temp_dir, "test_png.png")
-        png_data = np.array(
-            [[[1.0, 0.0, 0.0], [1.0, 0.0, 0.0]], [[1.0, 0.0, 0.0], [1.0, 0.0, 0.0]]],
-            dtype=np.single,
-        )
-        np.save(temp_pngfile_pathname, png_data)
-        datapipe1 = dp.iter.FileLister(temp_dir, ["*.png", "*.txt"])
-        datapipe2 = dp.iter.FileOpener(datapipe1, mode="b")
-
-        def _png_decoder(extension, data):
-            if extension != "png":
-                return None
-            return np.load(data)
-
-        def _helper(prior_dp, dp, channel_first=False):
-            # Byte stream is not closed
-            for inp in prior_dp:
-                self.assertFalse(inp[1].closed)
-            for inp, rec in zip(prior_dp, dp):
-                ext = os.path.splitext(rec[0])[1]
-                if ext == ".png":
-                    expected = np.array(
-                        [
-                            [[1.0, 0.0, 0.0], [1.0, 0.0, 0.0]],
-                            [[1.0, 0.0, 0.0], [1.0, 0.0, 0.0]],
-                        ],
-                        dtype=np.single,
-                    )
-                    if channel_first:
-                        expected = expected.transpose(2, 0, 1)
-                    self.assertEqual(rec[1], expected)
-                else:
-                    with open(rec[0], "rb") as f:
-                        self.assertEqual(rec[1], f.read().decode("utf-8"))
-                # Corresponding byte stream is closed by Decoder
-                self.assertTrue(inp[1].closed)
-
-        cached = list(datapipe2)
-        with warnings.catch_warnings(record=True):
-            datapipe3 = dp.iter.RoutedDecoder(cached, _png_decoder)
-        datapipe3.add_handler(decoder_basichandlers)
-        _helper(cached, datapipe3)
-
-        cached = list(datapipe2)
-        with warnings.catch_warnings(record=True):
-            datapipe4 = dp.iter.RoutedDecoder(cached, decoder_basichandlers)
-        datapipe4.add_handler(_png_decoder)
-        _helper(cached, datapipe4, channel_first=True)
 
     def test_groupby_iterable_datapipe(self):
         file_list = [
@@ -2439,15 +2385,15 @@ class TestTyping(TestCase):
                 self.assertFalse(issubtype(t1, t2))
 
         T = TypeVar("T", int, str)
-        S = TypeVar("S", bool, Union[str, int], tuple[int, T])  # type: ignore[valid-type]
+        S = TypeVar("S", bool, str | int, tuple[int, T])  # type: ignore[valid-type]
         types = (
-            (int, Optional[int]),
-            (list, Union[int, list]),
+            (int, Optional[int]),  # noqa: UP045
+            (list, Union[int, list]),  # noqa: UP007
             (tuple[int, str], S),
             (tuple[int, str], tuple),
             (T, S),
             (S, T_co),
-            (T, Union[S, set]),
+            (T, Union[S, set]),  # noqa: UP007
         )
         for sub, par in types:
             self.assertTrue(issubtype(sub, par))
@@ -2475,7 +2421,7 @@ class TestTyping(TestCase):
 
         basic_data = (1, "1", True, 1.0, complex(1.0, 0.0))
         basic_type = (int, str, bool, float, complex)
-        S = TypeVar("S", bool, Union[str, int])
+        S = TypeVar("S", bool, str | int)
         for d in basic_data:
             self.assertTrue(issubinstance(d, Any))
             self.assertTrue(issubinstance(d, T_co))
@@ -2644,7 +2590,7 @@ class TestTyping(TestCase):
         # Non-DataPipe input with DataPipe hint
         datasource = [(1, "1"), (2, "2"), (3, "3")]
         with self.assertRaisesRegex(
-            TypeError, r"Expected argument 'dp' as a IterDataPipe"
+            TypeError, r"Expected argument 'dp' as an IterDataPipe"
         ):
             dp0 = DP0(datasource)
 

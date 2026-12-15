@@ -4,23 +4,24 @@ import collections
 import copy
 import functools
 import itertools
-from typing import Any, Optional, Union
+import warnings
+from typing import Any
 
 import torch
 import torch.distributed as dist
 import torch.nn as nn
-from torch.distributed.fsdp import fully_shard
+from torch.distributed.fsdp import CPUOffloadPolicy, fully_shard, OffloadPolicy
 from torch.nn.parallel.scatter_gather import _is_namedtuple
 from torch.testing._internal.common_distributed import skip_if_lt_x_gpu
 from torch.testing._internal.common_fsdp import (
     check_sharded_parity,
     DoubleLinear,
-    FSDPTest,
+    FSDPTestContinuous,
     FSDPTestMultiThread,
     get_devtype,
     MLP,
 )
-from torch.testing._internal.common_utils import run_tests
+from torch.testing._internal.common_utils import run_tests, TEST_HPU
 from torch.testing._internal.distributed._tensor.common_dtensor import (
     ModelArgs,
     Transformer,
@@ -30,13 +31,13 @@ from torch.testing._internal.distributed._tensor.common_dtensor import (
 device_type = torch.device(get_devtype())
 
 
-class TestFullyShardAutograd(FSDPTest):
+class TestFullyShardAutograd(FSDPTestContinuous):
     @property
     def world_size(self) -> int:
         return min(4, torch.get_device_module(device_type).device_count())
 
     def _reduce_1d_partial_grads(
-        self, module: nn.Module, group: Optional[dist.ProcessGroup] = None
+        self, module: nn.Module, group: dist.ProcessGroup | None = None
     ) -> None:
         group = group or dist.distributed_c10d._get_default_group()
         for param in module.parameters():
@@ -55,7 +56,7 @@ class TestFullyShardAutograd(FSDPTest):
             self._test_unused_forward_output,
         )
 
-    def _test_unused_forward_output(self, reshard_after_forward: Union[bool, int]):
+    def _test_unused_forward_output(self, reshard_after_forward: bool | int):
         torch.manual_seed(42)
         local_batch_size = 2
         global_batch_size, dim = (self.world_size * local_batch_size, 24)
@@ -101,7 +102,7 @@ class TestFullyShardAutograd(FSDPTest):
             self._test_unused_forward_module,
         )
 
-    def _test_unused_forward_module(self, reshard_after_forward: Union[bool, int]):
+    def _test_unused_forward_module(self, reshard_after_forward: bool | int):
         torch.manual_seed(42)
         local_batch_size, dim = (2, 24)
         global_batch_size = self.world_size * local_batch_size
@@ -241,52 +242,34 @@ class TestFullyShardAutograd(FSDPTest):
                 _optim.step()
                 _optim.zero_grad(set_to_none=(iter_idx % 2))
 
-
-class TestFullyShardPostAccGradHookMultiThread(FSDPTestMultiThread):
-    @property
-    def world_size(self) -> int:
-        return 2
-
-    def test_post_acc_grad_hook_runs(self):
-        param_name_to_hook_count = collections.defaultdict(int)
-
-        def hook(param_name: str, param: torch.Tensor) -> None:
-            nonlocal param_name_to_hook_count
-            param_name_to_hook_count[param_name] += 1
-
-        model = MLP(8)
-        for module in (model.in_proj, model.out_proj, model):
-            fully_shard(module)
-        for param_name, param in model.named_parameters():
-            param_hook = functools.partial(hook, param_name)
-            param.register_post_accumulate_grad_hook(param_hook)
-
-        inp = torch.randn((2, 8), device=device_type)
-        model(inp).sum().backward()
-        param_names = {param_name for param_name, _ in model.named_parameters()}
-        self.assertEqual(param_names, set(param_name_to_hook_count.keys()))
-        for count in param_name_to_hook_count.values():
-            self.assertEqual(count, 1)
-
-
-class TestFullyShardPostAccGradHookMultiProcess(FSDPTest):
-    @property
-    def world_size(self) -> int:
-        return min(torch.get_device_module(device_type).device_count(), 2)
-
     @skip_if_lt_x_gpu(2)
     def test_post_acc_grad_hook_optim_parity(self):
         """
         Tests parity of running the optimizer via the post-accumulate-grad
         hook vs. normally.
+
+        Runs with and without ``CPUOffloadPolicy``. With CPU offload, the
+        sharded grad D2H copy is async by default; the hook (running
+        optimizer-in-backward) must see the reduced grad, not in-flight
+        pinned memory. Divergence between ref and test optimizer states
+        after several iterations catches stale-grad reads.
         """
+        self.run_subtests(
+            {"use_cpu_offload": [False, True]},
+            self._test_post_acc_grad_hook_optim_parity,
+        )
+
+    def _test_post_acc_grad_hook_optim_parity(self, use_cpu_offload: bool):
+        if use_cpu_offload and TEST_HPU:
+            return  # pin_memory requires CUDA/XPU
         torch.manual_seed(42)
         model_args = ModelArgs(dropout_p=0.0)
         model = Transformer(model_args)
 
+        offload_policy = CPUOffloadPolicy() if use_cpu_offload else OffloadPolicy()
         ref_model = copy.deepcopy(model).to(device_type)
         for module in itertools.chain(ref_model.layers, [ref_model]):
-            fully_shard(module)
+            fully_shard(module, offload_policy=offload_policy)
         optim_kwargs = {"lr": 1e-2, "foreach": False}
         ref_optim = torch.optim.AdamW(ref_model.parameters(), **optim_kwargs)
         lr_scheduler_kwargs = {"step_size": 5}
@@ -295,7 +278,7 @@ class TestFullyShardPostAccGradHookMultiProcess(FSDPTest):
         )
 
         for module in itertools.chain(model.layers, [model]):
-            fully_shard(module)
+            fully_shard(module, offload_policy=offload_policy)
         param_to_optim = {}
         param_to_lr_scheduler = {}
         for param in model.parameters():
@@ -325,6 +308,70 @@ class TestFullyShardPostAccGradHookMultiProcess(FSDPTest):
             self.assertTrue(torch.equal(ref_loss, loss))
             for ref_param, param in zip(ref_model.parameters(), model.parameters()):
                 self.assertTrue(torch.equal(ref_param, param))
+
+
+class TestFullyShardPostAccGradHookMultiThread(FSDPTestMultiThread):
+    @property
+    def world_size(self) -> int:
+        return 2
+
+    def test_post_acc_grad_hook_runs(self):
+        param_name_to_hook_count = collections.defaultdict(int)
+
+        def hook(param_name: str, param: torch.Tensor) -> None:
+            nonlocal param_name_to_hook_count
+            param_name_to_hook_count[param_name] += 1
+
+        model = MLP(8)
+        for module in (model.in_proj, model.out_proj, model):
+            fully_shard(module)
+        for param_name, param in model.named_parameters():
+            param_hook = functools.partial(hook, param_name)
+            param.register_post_accumulate_grad_hook(param_hook)
+
+        inp = torch.randn((2, 8), device=device_type)
+        model(inp).sum().backward()
+        param_names = {param_name for param_name, _ in model.named_parameters()}
+        self.assertEqual(param_names, set(param_name_to_hook_count.keys()))
+        for count in param_name_to_hook_count.values():
+            self.assertEqual(count, 1)
+
+
+class TestFullyShardViewOutputWarning(FSDPTestMultiThread):
+    @property
+    def world_size(self) -> int:
+        # warnings.catch_warnings is not thread-safe.
+        return 1
+
+    def test_view_output_warning(self):
+        class ViewInCustomFunction(torch.autograd.Function):
+            @staticmethod
+            def forward(ctx, x):
+                return x.view_as(x)
+
+            @staticmethod
+            def backward(ctx, grad):
+                return grad
+
+        class Model(nn.Module):
+            def __init__(self, custom_fn: bool):
+                super().__init__()
+                self.lin = nn.Linear(8, 8, device=device_type)
+                self.custom_fn = custom_fn
+
+            def forward(self, x):
+                y = self.lin(x)
+                return ViewInCustomFunction.apply(y) if self.custom_fn else y.view(-1)
+
+        inp = torch.randn((2, 8), device=device_type)
+        model = fully_shard(Model(custom_fn=False))
+        with self.assertWarnsRegex(UserWarning, "returned a view tensor"):
+            model(inp)
+        # In-place ops on views created in a custom Function already raise.
+        model = fully_shard(Model(custom_fn=True))
+        with warnings.catch_warnings():
+            warnings.filterwarnings("error", message=".*returned a view tensor")
+            model(inp)
 
 
 if __name__ == "__main__":

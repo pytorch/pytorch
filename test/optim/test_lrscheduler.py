@@ -7,6 +7,7 @@ import tempfile
 import types
 import warnings
 from functools import partial
+from unittest import expectedFailure
 
 import torch
 import torch.nn.functional as F
@@ -33,6 +34,7 @@ from torch.optim.lr_scheduler import (
 )
 from torch.optim.swa_utils import SWALR
 from torch.testing._internal.common_utils import (
+    HardwareClassification,
     instantiate_parametrized_tests,
     load_tests,
     parametrize,
@@ -47,6 +49,8 @@ load_tests = load_tests  # noqa: PLW0127
 
 
 class TestLRScheduler(TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
     class SchedulerTestNet(torch.nn.Module):
         def __init__(self) -> None:
             super().__init__()
@@ -350,6 +354,11 @@ class TestLRScheduler(TestCase):
         scheduler = StepLR(self.opt, gamma=0.1, step_size=3)
         self._test(scheduler, targets, epochs)
 
+    @parametrize("step_size", [0, -1, 0.5, 1.5, 2.0, float("nan")])
+    def test_step_lr_step_size_limits(self, step_size):
+        with self.assertRaisesRegex(ValueError, "Expected positive integer step_size"):
+            StepLR(self.opt, step_size=step_size)
+
     def test_get_last_lr_step_lr(self):
         from torch.nn import Parameter
 
@@ -445,6 +454,33 @@ class TestLRScheduler(TestCase):
         scheduler = ConstantLR(self.opt, factor=1.0 / 2, total_iters=5)
         self._test(scheduler, targets, epochs)
 
+    @parametrize("factor", [-1.0, 1.1, float("nan")])
+    def test_constantlr_factor_limits(self, factor):
+        with self.assertRaisesRegex(ValueError, "Constant multiplicative factor"):
+            ConstantLR(self.opt, factor=factor)
+
+    def test_constantlr_zero_factor_undo(self):
+        scheduler = ConstantLR(self.opt, factor=0.0, total_iters=2)
+        self.opt.step()
+        scheduler.step()
+        self.assertEqual(scheduler.get_last_lr(), [0.0] * len(self.opt.param_groups))
+        self.opt.step()
+        with self.assertRaisesRegex(
+            ValueError, "undoing multiplying by a factor of 0 is undefined"
+        ):
+            scheduler.step()
+
+    @parametrize("milestone", [1, 2])
+    def test_sequentiallr_zero_factor(self, milestone):
+        base_lrs = copy.deepcopy([group["lr"] for group in self.opt.param_groups])
+        zero = ConstantLR(self.opt, factor=0.0, total_iters=2)
+        following = StepLR(self.opt, step_size=2)
+        scheduler = SequentialLR(self.opt, [zero, following], milestones=[milestone])
+        for _ in range(milestone):
+            self.opt.step()
+            scheduler.step()
+        self.assertEqual(scheduler.get_last_lr(), base_lrs)
+
     def test_linearlr(self):
         # lr = 0.025     if epoch == 0
         # lr = 0.03125   if epoch == 1
@@ -473,6 +509,11 @@ class TestLRScheduler(TestCase):
         iters = 4
         with self.assertRaises(ValueError):
             LinearLR(self.opt, start_factor=start_factor, total_iters=iters)
+
+    @parametrize("factor_name", ["start_factor", "end_factor"])
+    def test_linearlr_nan_factor(self, factor_name):
+        with self.assertRaisesRegex(ValueError, "multiplicative factor expected"):
+            LinearLR(self.opt, **{factor_name: float("nan")})
 
     def test_constantlr_with_epoch(self):
         # lr = 0.025     if epoch < 5
@@ -851,6 +892,20 @@ class TestLRScheduler(TestCase):
 
         scheduler = SequentialLR(self.opt, schedulers, milestones=[milestone])
         self._test(scheduler, targets, epochs)
+        self.opt = old_opt
+
+    def test_sequentiallr_skips_preceding_schedulers_with_zero_milestone(self):
+        old_opt = self.opt
+        self.opt = SGD(self.net.parameters(), lr=1.0)
+        schedulers = [
+            LinearLR(self.opt, start_factor=0.1, end_factor=0.1, total_iters=10),
+            LinearLR(self.opt, start_factor=0.2, end_factor=0.2, total_iters=10),
+            LinearLR(self.opt, start_factor=0.3, end_factor=0.3, total_iters=10),
+            LinearLR(self.opt, start_factor=0.4, end_factor=0.4, total_iters=10),
+        ]
+        scheduler = SequentialLR(self.opt, schedulers=schedulers, milestones=[0, 0, 1])
+        targets = [[0.3, 0.4]]
+        self._test(scheduler, targets, epochs=2)
         self.opt = old_opt
 
     def test_chained_lr2_get_last_lr_before_step(self):
@@ -2071,8 +2126,11 @@ class TestLRScheduler(TestCase):
                 self.assertEqual(
                     target[epoch],
                     param_group["lr"],
-                    msg="LR is wrong in epoch {}: expected {}, got {}".format(
-                        epoch, target[epoch], param_group["lr"]
+                    msg=lambda msg: f"{msg}\n"
+                    + (
+                        "LR is wrong in epoch {}: expected {}, got {}".format(
+                            epoch, target[epoch], param_group["lr"]
+                        )
                     ),
                     atol=1e-5,
                     rtol=0,
@@ -2196,7 +2254,7 @@ class TestLRScheduler(TestCase):
                 self.assertEqual(
                     t,
                     r,
-                    msg=f"LR is wrong in epoch {epoch}: expected {t}, got {r}",
+                    msg=lambda msg: f"{msg}\nLR is wrong in epoch {epoch}: expected {t}, got {r}",
                     atol=1e-5,
                     rtol=0,
                 )
@@ -2218,8 +2276,11 @@ class TestLRScheduler(TestCase):
                 self.assertEqual(
                     target[epoch],
                     param_group["lr"],
-                    msg="LR is wrong in epoch {}: expected {}, got {}".format(
-                        epoch, target[epoch], param_group["lr"]
+                    msg=lambda msg: f"{msg}\n"
+                    + (
+                        "LR is wrong in epoch {}: expected {}, got {}".format(
+                            epoch, target[epoch], param_group["lr"]
+                        )
                     ),
                     atol=1e-5,
                     rtol=0,
@@ -2233,8 +2294,11 @@ class TestLRScheduler(TestCase):
                 self.assertEqual(
                     target[epoch],
                     param_group["lr"],
-                    msg="LR is wrong in epoch {}: expected {}, got {}".format(
-                        epoch, target[epoch], param_group["lr"]
+                    msg=lambda msg: f"{msg}\n"
+                    + (
+                        "LR is wrong in epoch {}: expected {}, got {}".format(
+                            epoch, target[epoch], param_group["lr"]
+                        )
                     ),
                     atol=1e-5,
                     rtol=0,
@@ -2249,8 +2313,11 @@ class TestLRScheduler(TestCase):
                 self.assertEqual(
                     target[index],
                     param_group["lr"],
-                    msg="LR is wrong in epoch {}: expected {}, got {}".format(
-                        epoch, target[index], param_group["lr"]
+                    msg=lambda msg: f"{msg}\n"
+                    + (
+                        "LR is wrong in epoch {}: expected {}, got {}".format(
+                            epoch, target[index], param_group["lr"]
+                        )
                     ),
                     atol=1e-5,
                     rtol=0,
@@ -2263,8 +2330,11 @@ class TestLRScheduler(TestCase):
                 self.assertEqual(
                     target[index],
                     param_group["lr"],
-                    msg="LR is wrong in epoch {}: expected {}, got {}".format(
-                        epoch, target[index], param_group["lr"]
+                    msg=lambda msg: f"{msg}\n"
+                    + (
+                        "LR is wrong in epoch {}: expected {}, got {}".format(
+                            epoch, target[index], param_group["lr"]
+                        )
                     ),
                     atol=1e-5,
                     rtol=0,
@@ -2287,8 +2357,11 @@ class TestLRScheduler(TestCase):
                 self.assertEqual(
                     targets[epoch][i],
                     param_group["lr"],
-                    msg="LR is wrong in epoch {}: expected {}, got {}".format(
-                        epoch, targets[epoch][i], param_group["lr"]
+                    msg=lambda msg: f"{msg}\n"
+                    + (
+                        "LR is wrong in epoch {}: expected {}, got {}".format(
+                            epoch, targets[epoch][i], param_group["lr"]
+                        )
                     ),
                     atol=1e-5,
                     rtol=0,
@@ -2312,8 +2385,11 @@ class TestLRScheduler(TestCase):
                 self.assertEqual(
                     target[epoch],
                     param_group["lr"],
-                    msg="LR is wrong in epoch {}: expected {}, got {}".format(
-                        epoch, target[epoch], param_group["lr"]
+                    msg=lambda msg: f"{msg}\n"
+                    + (
+                        "LR is wrong in epoch {}: expected {}, got {}".format(
+                            epoch, target[epoch], param_group["lr"]
+                        )
                     ),
                     atol=1e-5,
                     rtol=0,
@@ -2359,8 +2435,11 @@ class TestLRScheduler(TestCase):
                 self.assertEqual(
                     lr_target[batch_num],
                     param_group["lr"],
-                    msg="LR is wrong in batch_num {}: expected {}, got {}".format(
-                        batch_num, lr_target[batch_num], param_group["lr"]
+                    msg=lambda msg: f"{msg}\n"
+                    + (
+                        "LR is wrong in batch_num {}: expected {}, got {}".format(
+                            batch_num, lr_target[batch_num], param_group["lr"]
+                        )
                     ),
                     atol=1e-5,
                     rtol=0,
@@ -2370,10 +2449,13 @@ class TestLRScheduler(TestCase):
                     self.assertEqual(
                         momentum_target[batch_num],
                         param_group["betas"][0],
-                        msg="Beta1 is wrong in batch_num {}: expected {}, got {}".format(
-                            batch_num,
-                            momentum_target[batch_num],
-                            param_group["betas"][0],
+                        msg=lambda msg: f"{msg}\n"
+                        + (
+                            "Beta1 is wrong in batch_num {}: expected {}, got {}".format(
+                                batch_num,
+                                momentum_target[batch_num],
+                                param_group["betas"][0],
+                            )
                         ),
                         atol=1e-5,
                         rtol=0,
@@ -2382,10 +2464,13 @@ class TestLRScheduler(TestCase):
                     self.assertEqual(
                         momentum_target[batch_num],
                         param_group["momentum"],
-                        msg="Momentum is wrong in batch_num {}: expected {}, got {}".format(
-                            batch_num,
-                            momentum_target[batch_num],
-                            param_group["momentum"],
+                        msg=lambda msg: f"{msg}\n"
+                        + (
+                            "Momentum is wrong in batch_num {}: expected {}, got {}".format(
+                                batch_num,
+                                momentum_target[batch_num],
+                                param_group["momentum"],
+                            )
                         ),
                         atol=1e-5,
                         rtol=0,
@@ -2491,8 +2576,11 @@ class TestLRScheduler(TestCase):
                 self.assertEqual(
                     target[epoch],
                     param_group["lr"],
-                    msg="LR is wrong in epoch {}: expected {}, got {}".format(
-                        epoch, target[epoch], param_group["lr"]
+                    msg=lambda msg: f"{msg}\n"
+                    + (
+                        "LR is wrong in epoch {}: expected {}, got {}".format(
+                            epoch, target[epoch], param_group["lr"]
+                        )
                     ),
                     atol=1e-5,
                     rtol=0,
@@ -2679,6 +2767,95 @@ class TestLRScheduler(TestCase):
             else sch2.get_last_lr()[0],
             optim.param_groups[0]["lr"],
         )
+
+    # NOTE: Expected-failure tests for known scheduler issues.
+    #
+    # These tests should be converted to normal regression tests once
+    # the underlying behavior is fixed.
+
+    @expectedFailure
+    def test_sequentiallr_resume_reproducibility(self):
+        # Note: Saving and restoring both the optimizer and SequentialLR
+        # state mid training should reproduce the same LR sequence as a
+        # continuous uninterrupted run.
+        #
+        # This currently fails around scheduler transition boundaries after
+        # restoring from checkpoint state.
+        #
+        # The problematic state transition comes from SequentialLR's restore
+        # model:
+        # 1. SequentialLR.__init__() sets last_epoch, resets each param group
+        #    lr back to initial_lr, calls recursive_undo(), and then replays
+        #    _schedulers[0]._initial_step().
+        # 2. At this resume point, that constructor path leaves the optimizer
+        #    lr at 0.05 even though the saved scheduler state corresponds to
+        #    an effective lr of 0.08.
+        # 3. SequentialLR.load_state_dict() restores scheduler fields like
+        #    last_epoch and _last_lr, but it does not re-synchronize the
+        #    optimizer param-group lr with that loaded scheduler state.
+        # 4. LinearLR.get_lr() is recursive: it multiplies the current
+        #    optimizer lr, so the next resumed step advances
+        #    0.05 -> 0.05625 instead of the uninterrupted run's 0.08 -> 0.09.
+
+        base_lr = 0.1
+        milestone = 5
+        total_steps = 8
+        resume_step = 3
+
+        def make_scheduler(optim):
+            return SequentialLR(
+                optim,
+                [
+                    LinearLR(optim, start_factor=0.5, total_iters=milestone),
+                    ExponentialLR(optim, gamma=0.5),
+                ],
+                milestones=[milestone],
+            )
+
+        # run the full schedule and record the LR.
+        model = torch.nn.Linear(1, 1)
+        optim = torch.optim.SGD(model.parameters(), lr=base_lr)
+        sched = make_scheduler(optim)
+
+        reference_lrs = []
+        for _ in range(total_steps):
+            optim.step()
+            sched.step()
+            reference_lrs.append(sched.get_last_lr()[0])
+
+        # run a fresh optimizer/scheduler pair up to an intermediate step
+        model2 = torch.nn.Linear(1, 1)
+        optim2 = torch.optim.SGD(model2.parameters(), lr=base_lr)
+        sched2 = make_scheduler(optim2)
+
+        for _ in range(resume_step):
+            optim2.step()
+            sched2.step()
+
+        # save state to simulate checkpointing.
+        optim_state = optim2.state_dict()
+        sched_state = sched2.state_dict()
+
+        # restore into a new optimizer/scheduler pair
+        model3 = torch.nn.Linear(1, 1)
+        optim3 = torch.optim.SGD(model3.parameters(), lr=base_lr)
+        optim3.load_state_dict(optim_state)
+
+        sched3 = make_scheduler(optim3)
+        sched3.load_state_dict(sched_state)
+
+        loaded_optimizer_lr = optim3.param_groups[0]["lr"]
+        loaded_scheduler_lr = sched3.get_last_lr()[0]
+
+        resumed_lrs = []
+        for _ in range(resume_step, total_steps):
+            optim3.step()
+            sched3.step()
+            resumed_lrs.append(sched3.get_last_lr()[0])
+
+        self.assertEqual(loaded_optimizer_lr, loaded_scheduler_lr)
+        self.assertEqual(resumed_lrs[0], reference_lrs[resume_step])
+        self.assertEqual(resumed_lrs, reference_lrs[resume_step:])
 
 
 instantiate_parametrized_tests(TestLRScheduler)

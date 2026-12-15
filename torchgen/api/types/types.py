@@ -52,7 +52,8 @@ float8_e5m2fnuzT = BaseCppType("at", "Float8_e5m2fnuz")
 float8_e4m3fnT = BaseCppType("at", "Float8_e4m3fn")
 float8_e4m3fnuzT = BaseCppType("at", "Float8_e4m3fnuz")
 float8_e8m0fnuT = BaseCppType("at", "Float8_e8m0fnu")
-stringT = BaseCppType("c10", "string_view")
+float8_e5m3fnuT = BaseCppType("at", "Float8_e5m3fnu")
+stringT = BaseCppType("::std", "string_view")
 generatorT = BaseCppType("at", "Generator")
 scalarTypeT = BaseCppType("at", "ScalarType")
 tensorT = BaseCppType("at", "Tensor")
@@ -60,8 +61,6 @@ optionalTensorRefT = BaseCppType("at", "OptionalTensorRef")
 tensorListT = BaseCppType("at", "TensorList")
 iTensorListRefT = BaseCppType("at", "ITensorListRef")
 iOptTensorListRefT = BaseCppType("at", "IOptTensorListRef")
-dimnameT = BaseCppType("at", "Dimname")
-dimnameListT = BaseCppType("at", "DimnameList")
 dimVectorT = BaseCppType("at", "DimVector")
 layoutT = BaseCppType("at", "Layout")
 deviceT = BaseCppType("at", "Device")
@@ -105,6 +104,7 @@ ScalarTypeToCppMapping: dict[ScalarType, BaseCppType] = {
     ScalarType.Float8_e4m3fn: float8_e4m3fnT,
     ScalarType.Float8_e4m3fnuz: float8_e4m3fnuzT,
     ScalarType.Float8_e8m0fnu: float8_e8m0fnuT,
+    ScalarType.Float8_e5m3fnu: float8_e5m3fnuT,
 }
 
 BaseTypeToCppMapping: dict[BaseTy, BaseCppType] = {
@@ -115,7 +115,6 @@ BaseTypeToCppMapping: dict[BaseTy, BaseCppType] = {
     BaseTy.Generator: generatorT,
     BaseTy.ScalarType: scalarTypeT,
     BaseTy.Tensor: tensorT,
-    BaseTy.Dimname: dimnameT,
     BaseTy.DimVector: dimVectorT,
     BaseTy.Layout: layoutT,
     BaseTy.Device: deviceT,

@@ -1,14 +1,18 @@
 import logging
+import operator
 from collections.abc import Callable
-from typing import Any, Union
+from typing import Any
 
 import torch
-from torch._higher_order_ops.utils import create_bw_fn, materialize_as_graph
+import torch.fx.traceback as fx_traceback
+from torch._higher_order_ops.utils import (
+    _maybe_run_with_interpreter,
+    create_bw_fn,
+    materialize_as_graph,
+)
 
 
 logger: logging.Logger = logging.getLogger(__name__)
-
-logger.setLevel(logging.DEBUG)
 
 
 def _find_hop_subgraph_outputs(gm: torch.fx.GraphModule) -> tuple[torch.fx.Node]:
@@ -65,7 +69,7 @@ class HopPartitionedGraph:
 
         if len(fw_outputs) != self.n_fw_outputs + self.n_intermediates:
             invalid_reasons.append(
-                f"len(fw_outputs) ({len(fw_outputs)}) != n_fw_outputs ({self.n_fw_outputs}) + n_intermediates ({self.n_intermediates})"  # noqa: B950
+                f"len(fw_outputs) ({len(fw_outputs)}) != n_fw_outputs ({self.n_fw_outputs}) + n_intermediates ({self.n_intermediates})"
             )
 
         bw_phs = list(self.bw_gm.graph.find_nodes(op="placeholder"))
@@ -83,8 +87,8 @@ class HopPartitionedGraph:
         bw_grads = bw_phs[-self.n_fw_outputs :]
 
         def _match_size_or_expr(
-            val1: Union[torch.SymInt, torch.Tensor],
-            val2: Union[torch.SymInt, torch.Tensor],
+            val1: torch.SymInt | torch.Tensor,
+            val2: torch.SymInt | torch.Tensor,
         ) -> bool:
             if type(val1) is not type(val2):
                 return False
@@ -109,8 +113,7 @@ class HopPartitionedGraph:
         if len(invalid_reasons) > 0:
             newline = "\n"
             raise RuntimeError(
-                "Invalid HopPartitionedGraph. Reasons:\n",
-                f"{newline.join(invalid_reasons)}",
+                f"Invalid HopPartitionedGraph. Reasons:\n{newline.join(invalid_reasons)}"
             )
 
     def _reorder_fw_output(self) -> None:
@@ -122,7 +125,7 @@ class HopPartitionedGraph:
         are inputs that contain symints.
 
         To simplify downstream processing, this graph pass normalizes the output of fw_gm
-        to be consistent with the bacwkard inputs:
+        to be consistent with the backward inputs:
 
         fw_gm:
           - input: fw_args
@@ -268,15 +271,48 @@ class HopJointGraph:
                 continue
             val = n.meta["val"]
             if isinstance(val, torch.SymInt) and is_complex_expr(val.node.expr):
-                if n.meta.get("recompute", None) is not None:
-                    raise AssertionError(
-                        f"node {n} with complex SymInt expression should not have recompute policy set"
+                # The body may already tag this node (e.g. a pass that tags a
+                # whole region). Recomputing is scalar math on the input sizes,
+                # so override any tag, except an explicit request to save it.
+                tag = n.meta.get("recompute", None)
+                if tag == CheckpointPolicy.MUST_SAVE:
+                    raise RuntimeError(
+                        f"Node {n.name} computes the SymInt expression "
+                        f"{val.node.expr} and is tagged {tag}. Inside a "
+                        "control flow operator such as scan, a SymInt expression "
+                        "can't be saved across the forward/backward boundary, so "
+                        "it is always recomputed. Remove the MUST_SAVE tag from "
+                        "this node, e.g. by tagging only tensor ops."
                     )
-
                 n.meta["recompute"] = CheckpointPolicy.MUST_RECOMPUTE
 
         self.joint_gm.graph.lint()
         self.joint_gm.recompile()
+
+    def _mark_rng_ops_as_must_save(self) -> None:
+        """
+        Save the output of random ops that checkpoint marked for recompute.
+
+        Recomputing one needs the forward's RNG state in the backward body, and
+        the HOP has no way to pass it per step. Saving the output keeps the
+        backward on the forward's sample, e.g. the same dropout mask.
+        """
+        from torch._functorch.partitioners import (
+            CheckpointPolicy,
+            is_rng_op,
+            must_recompute,
+        )
+
+        def mark(n: torch.fx.Node) -> None:
+            n.meta["recompute"] = CheckpointPolicy.MUST_SAVE
+            # A multi-output op (e.g. native_dropout) is saved through its getitems.
+            for user in n.users:
+                if user.target is operator.getitem:
+                    mark(user)
+
+        for n in self.joint_gm.graph.nodes:
+            if n.op == "call_function" and must_recompute(n) and is_rng_op(n):
+                mark(n)
 
     def partition(
         self, partition_fn: Callable, always_recompute_complex_exprs: bool
@@ -289,6 +325,7 @@ class HopJointGraph:
 
         if always_recompute_complex_exprs:
             self._mark_complex_exprs_as_must_recompute()
+        self._mark_rng_ops_as_must_save()
 
         fw_gm, bw_gm = partition_fn(
             self.joint_gm, None, num_fwd_outputs=self.n_fw_outputs
@@ -312,7 +349,7 @@ class HopJointGraph:
 
 def create_hop_joint_graph(
     fw_fn: Callable,
-    fw_args: tuple[Union[torch.Tensor, torch.SymInt], ...],
+    fw_args: tuple[torch.Tensor | torch.SymInt, ...],
     functionalize: bool,
 ) -> HopJointGraph:
     fw_gm = materialize_as_graph(fw_fn, fw_args, force_enable_grad=True)
@@ -332,6 +369,9 @@ def create_hop_joint_graph(
         )
     example_grads = tuple(torch.zeros_like(val) for val in fw_gm_output_vals)
 
+    # fw_gm can't replace fw_fn: it dropped the body's no_grad regions.
+    # create_bw_fn interprets GraphModules; a wrapper that holds one must
+    # interpret that graph itself, as _VmapCombineFnWrapper does.
     joint_fn = create_bw_fn(fw_fn, fw_args, return_fw_outputs=True)
     joint_gm = materialize_as_graph(
         joint_fn, fw_args + example_grads, force_enable_grad=True
@@ -340,8 +380,11 @@ def create_hop_joint_graph(
         # Need to first trace out the joint_fn with autograd info on
         # then functionalize the graph otherwise the grad information is lost
         joint_gm = materialize_as_graph(
-            # pyrefly: ignore [bad-argument-type]
-            torch.func.functionalize(joint_gm, remove="mutations_and_views"),
+            torch.func.functionalize(
+                # pyrefly: ignore [bad-argument-type]
+                _maybe_run_with_interpreter(joint_gm),
+                remove="mutations_and_views",
+            ),
             fw_args + example_grads,
         )
 
@@ -357,7 +400,7 @@ class HopGraphMinCutPartitioner:
     @staticmethod
     def create_partitioned_graph(
         fw_fn: Callable,
-        fw_args: tuple[Union[torch.Tensor, torch.SymInt], ...],
+        fw_args: tuple[torch.Tensor | torch.SymInt, ...],
         *,
         always_recompute_complex_exprs: bool = False,
     ) -> HopPartitionedGraph:
@@ -372,10 +415,16 @@ class HopGraphMinCutPartitioner:
         Returns a HopPartitionedGraph
         """
         from torch._functorch.partitioners import min_cut_rematerialization_partition
+        from torch.utils.checkpoint import _tag_recompute_for_partitioner
 
-        joint_graph: HopJointGraph = create_hop_joint_graph(
-            fw_fn, fw_args, functionalize=True
-        )
+        # SAC's eager path traces the recompute into the joint graph, and
+        # min-cut's CSE merges it back into the forward. Make checkpoint write
+        # recompute tags instead, so min-cut follows the policy. The tags only
+        # survive the functionalize re-trace with node meta preserved.
+        with _tag_recompute_for_partitioner(), fx_traceback.preserve_node_meta():
+            joint_graph: HopJointGraph = create_hop_joint_graph(
+                fw_fn, fw_args, functionalize=True
+            )
         return joint_graph.partition(
             min_cut_rematerialization_partition, always_recompute_complex_exprs
         )

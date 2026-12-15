@@ -39,8 +39,10 @@ def store_timeout(store, timeout: float):
 
     old_timeout = store.timeout
     store.set_timeout(timedelta(seconds=timeout))
-    yield
-    store.set_timeout(old_timeout)
+    try:
+        yield
+    finally:
+        store.set_timeout(old_timeout)
 
 
 def get_all(store, rank: int, prefix: str, world_size: int):
@@ -190,7 +192,8 @@ def barrier(
     """
 
     if rank is None:
-        assert rank_tracing_decoder is None, "Tracing requires rank information"
+        if rank_tracing_decoder is not None:
+            raise AssertionError("Tracing requires rank information")
 
     with store_timeout(store, barrier_timeout):
         last_member_key = _barrier_nonblocking(

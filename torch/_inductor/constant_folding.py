@@ -1,10 +1,13 @@
 import collections
+import typing_extensions
 from collections.abc import Callable
-from typing import Any, Optional
+from typing import Any
 
 import torch
 import torch.utils._pytree as pytree
+from torch._higher_order_ops.user_kernel_hop import is_user_kernel_functional_hop
 from torch._inductor.freezing_utils import maybe_set_is_frozen_param
+from torch.fx.graph_module import _get_attr
 from torch.utils._ordered_set import OrderedSet
 
 
@@ -33,8 +36,8 @@ def clear_dont_constant_fold() -> None:
 def replace_node_with_constant(
     gm: torch.fx.GraphModule,
     node: torch.fx.Node,
-    constant: Optional[torch.Tensor] = None,
-    name: Optional[str] = None,
+    constant: torch.Tensor | None = None,
+    name: str | None = None,
 ) -> None:
     g = gm.graph
 
@@ -73,7 +76,7 @@ def replace_node_with_constant(
 
 
 def is_const_source(
-    node: torch.fx.Node, lifted_constant_names: Optional[list[str]]
+    node: torch.fx.Node, lifted_constant_names: list[str] | None
 ) -> bool:
     return node.op == "get_attr" or node.name in (lifted_constant_names or ())
 
@@ -83,8 +86,8 @@ class ConstantFolder(torch.fx.Interpreter):
         self,
         gm: torch.fx.GraphModule,
         skip_constructors: bool = False,
-        lifted_constant_names: Optional[list[str]] = None,
-        skip_folding_node_fn: Optional[Callable[[torch.fx.Node], bool]] = None,
+        lifted_constant_names: list[str] | None = None,
+        skip_folding_node_fn: Callable[[torch.fx.Node], bool] | None = None,
     ) -> None:
         super().__init__(gm)
         self.node_replacements: dict[torch.fx.Node, Any] = {}
@@ -115,7 +118,7 @@ class ConstantFolder(torch.fx.Interpreter):
             if (
                 isinstance(inp, torch.fx.Node)
                 and inp.name not in (self.lifted_constant_names or ())
-                and self.env[inp] != self.deferred_value
+                and self.env[inp] is not self.deferred_value
             ):
                 return self.unknown_value
         return self.deferred_value
@@ -189,6 +192,7 @@ class ConstantFolder(torch.fx.Interpreter):
 
         return last_non_output_use
 
+    @typing_extensions.override
     def run_node(self, node: torch.fx.Node) -> Any:
         if node.target == "output":
             # because we remove nodes from env on last non output use,
@@ -219,11 +223,8 @@ class ConstantFolder(torch.fx.Interpreter):
         ):
             return self.unknown_value
 
-        # TODO - constant folding triton kernel returns the inputs -- fix this
-        if (
-            node.op == "call_function"
-            and node.name == "triton_kernel_wrapper_functional_proxy"
-        ):
+        # TODO - constant folding a user kernel returns the inputs -- fix this
+        if node.op == "call_function" and is_user_kernel_functional_hop(node.target):
             return self.unknown_value
 
         # skip constructors, since inductor generates optimal code for them already
@@ -250,25 +251,36 @@ class ConstantFolder(torch.fx.Interpreter):
 
         out = self._deduce_value(node)
 
-        if isinstance(out, torch._C.ScriptObject):
+        if isinstance(
+            out,
+            (
+                torch._C.ScriptObject,
+                torch._library.fake_class_registry.FakeScriptObject,
+            ),
+        ):
             return out
 
-        if out == self.unknown_value:
+        if out is self.unknown_value:
             return self.unknown_value
 
         if not is_const_source(node, self.lifted_constant_names) and (
-            isinstance(out, torch.Tensor) or out == self.deferred_value
+            isinstance(out, torch.Tensor) or out is self.deferred_value
         ):
-            if out != self.deferred_value and out.device.type == "meta":
+            if (
+                out is not self.deferred_value
+                and out.device.type == "meta"  # pyrefly: ignore[missing-attribute]
+            ):
                 return out
 
-            if not self.insertable_tensor_check(out):
+            if not self.insertable_tensor_check(
+                out  # pyrefly: ignore[bad-argument-type]
+            ):
                 return out
 
             if self.is_impure(node):
                 return self.unknown_value
 
-            self.add_node_replacement(node, out)
+            self.add_node_replacement(node, out)  # pyrefly: ignore[bad-argument-type]
 
             flattened_node_inps = pytree.arg_tree_leaves(*node.args, **node.kwargs)
 
@@ -305,10 +317,83 @@ class ConstantFolder(torch.fx.Interpreter):
                 env[n] = self.deferred_value
 
 
+def _is_view_or_cast(node: torch.fx.Node) -> bool:
+    target = node.target
+    val = node.meta.get("val")
+    return (
+        node.op == "call_function"
+        and isinstance(target, torch._ops.OpOverload)
+        and (target.is_view or target is torch.ops.prims.convert_element_type.default)
+        and not (isinstance(val, torch.Tensor) and val.is_complex())
+    )
+
+
+def _is_fusible_pointwise(node: torch.fx.Node) -> bool:
+    # Inductor falls back to ATen for complex ops and registered fallbacks, so
+    # they don't fuse.
+    target = node.target
+    val = node.meta.get("val")
+    if (
+        node.op != "call_function"
+        or not isinstance(target, torch._ops.OpOverload)
+        or target.is_view
+        or torch.Tag.pointwise not in target.tags
+        or (isinstance(val, torch.Tensor) and val.is_complex())
+    ):
+        return False
+    from torch._inductor.lowering import fallbacks, lowerings
+
+    return target in lowerings and target not in fallbacks
+
+
+def _cheaper_to_recompute(
+    gm: torch.fx.GraphModule, node: torch.fx.Node, constant: Any
+) -> OrderedSet[torch.fx.Node] | None:
+    """If storing `constant` would only add memory traffic, return the nodes that
+    compute it so they can stay in the graph. That holds when it is larger than
+    the constants it is computed from, only views and `convert_element_type`
+    compute it, and every user is a pointwise op the computation fuses into."""
+    if (
+        not isinstance(constant, torch.Tensor)
+        or constant.is_complex()
+        or not node.users
+        or not all(_is_fusible_pointwise(user) for user in node.users)
+    ):
+        return None
+    computation = OrderedSet[torch.fx.Node]()
+    source_bytes: dict[int, int] = {}
+    stack = [node]
+    while stack:
+        cur = stack.pop()
+        if cur.op == "get_attr":
+            source = _get_attr(gm, cur.target)  # type: ignore[arg-type]
+            if not isinstance(source, torch.Tensor):
+                return None
+            storage = source.untyped_storage()
+            source_bytes[storage.data_ptr()] = storage.nbytes()
+        elif cur not in computation:
+            if not _is_view_or_cast(cur):
+                return None
+            computation.add(cur)
+            stack.extend(cur.all_input_nodes)
+    if constant.untyped_storage().nbytes() <= sum(source_bytes.values()):
+        return None
+    return computation
+
+
 def constant_fold(
     gm: torch.fx.GraphModule,
-    constraint_fn: Optional[Callable[[torch.fx.Node], bool]] = None,
-) -> None:
+    constraint_fn: Callable[[torch.fx.Node], bool] | None = None,
+    *,
+    keep_cheap_widenings: bool = False,
+) -> OrderedSet[torch.fx.Node]:
+    """Replace constant subgraphs with their values. With `keep_cheap_widenings`,
+    a widening view/cast subgraph whose stored value would be larger than its
+    inputs and whose users are all pointwise stays in the graph instead (see
+    `_cheaper_to_recompute`).
+
+    Returns the live nodes left in the graph by `keep_cheap_widenings`."""
+    kept = OrderedSet[torch.fx.Node]()
     with torch.utils._python_dispatch._disable_current_modes():
         cf = ConstantFolder(gm, skip_constructors=True)
         cf.run()
@@ -316,6 +401,11 @@ def constant_fold(
         for node, constant in cf.node_replacements.items():
             if constraint_fn is not None and not constraint_fn(node):
                 continue
+            if keep_cheap_widenings:
+                computation = _cheaper_to_recompute(gm, node, constant)
+                if computation is not None:
+                    kept |= computation
+                    continue
             replace_node_with_constant(gm, node, constant)
 
         erased_params = []
@@ -332,12 +422,14 @@ def constant_fold(
         gm.graph.lint()
         gm.recompile()
 
+    return kept & OrderedSet(gm.graph.nodes)
+
 
 def constant_graph_tag(
     gm: torch.fx.GraphModule,
     skip_constructors: bool = True,
-    lifted_constant_names: Optional[list[str]] = None,
-    skip_folding_node_fn: Optional[Callable[[torch.fx.Node], bool]] = None,
+    lifted_constant_names: list[str] | None = None,
+    skip_folding_node_fn: Callable[[torch.fx.Node], bool] | None = None,
 ) -> None:
     with torch.utils._python_dispatch._disable_current_modes():
         cf = ConstantFolder(
@@ -365,8 +457,8 @@ def constant_graph_tag(
 def run_and_get_constant_graph(
     gm: torch.fx.GraphModule,
     skip_constructors: bool = True,
-    lifted_constant_names: Optional[list[str]] = None,
-    skip_folding_node_fn: Optional[Callable[[torch.fx.Node], bool]] = None,
+    lifted_constant_names: list[str] | None = None,
+    skip_folding_node_fn: Callable[[torch.fx.Node], bool] | None = None,
 ) -> torch.fx.GraphModule:
     """
     Construct a GraphModule which corresponds to the part which could be

@@ -7,17 +7,22 @@ from __future__ import annotations
 
 import collections
 import functools
+from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
 from enum import Enum
-from typing import Any, NewType, Optional, Protocol, TYPE_CHECKING, TypeVar, Union
+from typing import Any, NewType, Protocol, TYPE_CHECKING, TypeAlias, TypeVar
 from typing_extensions import ParamSpec
 
 import torch
 import torch.utils._pytree as pytree
 from torch import SymInt, Tensor
-from torch._library.opaque_object import OpaqueType
-from torch._subclasses import FakeTensor, FakeTensorMode
-from torch._subclasses.fake_tensor import is_fake
+from torch._custom_class_base import CustomClassBase
+from torch._prims_common import (
+    compute_elementwise_output_strides,
+    is_non_overlapping_and_dense_or_false,
+    suggest_memory_format,
+)
+from torch._subclasses.fake_tensor import is_fake, is_fake_tensor
 from torch.fx.experimental._backward_state import BackwardState
 from torch.utils._python_dispatch import is_traceable_wrapper_subclass
 
@@ -28,12 +33,13 @@ from .utils import strict_zip
 
 if TYPE_CHECKING:
     import contextlib
-    from collections.abc import Callable, Iterable, Sequence
+    from collections.abc import Callable, Iterable
 
     from torch._guards import Source
     from torch._inductor.output_code import OutputCode
     from torch._inductor.utils import InputType
     from torch._ops import OpOverload
+    from torch._subclasses.fake_tensor import CppFakeTensorMode, FakeTensorMode
     from torch.types import IntLikeType
 
     from .descriptors import AOTInput, AOTOutput
@@ -42,6 +48,9 @@ if TYPE_CHECKING:
 _P = ParamSpec("_P")
 _R = TypeVar("_R")
 zip = strict_zip
+
+ActInputPath: TypeAlias = tuple[int, tuple[str, ...]]
+ActInputPaths: TypeAlias = Sequence[ActInputPath]
 
 
 OutputType = Enum(
@@ -101,11 +110,17 @@ class OutputAliasInfo:
     # If (6) above, then:
     # - Tells us that the base of this alias is output_user_fwds[base_idx]
     #   here, this refers to the index of the *direct* traced
-    base_idx: Optional[int]
+    base_idx: int | None
     # If it is a Tensor, what the dynamic dims are (otherwise is None)
-    dynamic_dims: Optional[set[int]]
-    # requires_grad
+    dynamic_dims: set[int] | None
+    # Whether the output tensor has requires_grad=True. Use for
+    # preserving output properties (mark_non_differentiable, alias reconstruction).
     requires_grad: bool
+    # Whether this output participates in backward as
+    # a tangent. Normally the same as requires_grad, but False for views created
+    # under no_grad() that inherit requires_grad from their base without having a
+    # grad_fn. Use when constructing tangent lists for torch.autograd.grad().
+    requires_grad_for_backward: bool
     # Sequence of ViewMeta objects.
     #
     # Provides us the means to re-run view functions on other tensors.
@@ -113,7 +128,10 @@ class OutputAliasInfo:
     # We need to wrap the actual list of ViewMeta with this class so that
     # we compare the ViewMeta elements appropriately, i.e. their type and
     # the elements returned by the `as_tuple()` call.
-    view_meta_sequence: Optional[ViewMetaSequence] = None
+    view_meta_sequence: ViewMetaSequence | None = None
+    # Suppress the backward edge for an input or intermediate view created under no_grad
+    # during an otherwise grad-enabled trace.
+    replay_under_no_grad: bool = False
 
 
 class MutationType(Enum):
@@ -132,6 +150,7 @@ class InputAliasInfo:
     mutations_under_no_grad_or_inference_mode: bool
     mutation_inductor_storage_resize: bool
     mutates_storage_metadata: bool
+    mutation_is_shallow_copy_data: bool
     requires_grad: bool
     keep_input_mutations: bool
 
@@ -170,45 +189,95 @@ class InputAliasInfo:
         return MutationType.MUTATED_OUT_GRAPH
 
 
+def _has_internal_overlap(t: torch.Tensor) -> bool:
+    # A tensor's strides overlap when two distinct offsets address the same
+    # storage element. Sort dims by stride; each dim's stride must exceed the
+    # total span of all smaller-stride dims, otherwise the dim's elements
+    # collide with the span below it. (torch._debug_has_internal_overlap
+    # returns 2 ("too hard") for cases like unfold, so check it directly.)
+    # Size-1 dims cannot overlap and contribute no span.
+    span = 0
+    for stride, size in sorted(zip(t.stride(), t.size())):
+        if size <= 1:
+            continue
+        if stride <= span:
+            return True
+        span += stride * (size - 1)
+    return False
+
+
 @dataclass
 class MemoryFormatMeta:
-    # For static shapes we assume tangents have the same strideness as outputs
-    size: Optional[Sequence[int]] = None
-    stride: Optional[Sequence[int]] = None
+    # For static shapes we guess the output's strides; see Note [Tangents memory format].
+    size: Sequence[int] | None = None
+    stride: Sequence[int] | None = None
 
     # For dynamic shapes we assume the same memory format: contiguous, channels_last etc.
-    memory_format: Optional[torch.memory_format] = None
+    memory_format: torch.memory_format | None = None
 
     @staticmethod
-    def from_tensor(t: torch.Tensor) -> Optional[MemoryFormatMeta]:
+    def from_tensor(
+        t: torch.Tensor, force_use_memory_format: bool = False
+    ) -> MemoryFormatMeta | None:
         # We only memorize expected memory format for
         # 1. Traceable wrapper subclasses
         # We can not create restrided subclass tensor, as torch.empty_strided works only with dense tensors.
         # 2. Dynamic shape tensors
         # Support for symbolic shapes is not implemented yet.
+        # 3. force_use_memory_format=True (e.g., local_map where shapes change)
         use_memory_format: bool = (
-            not torch._functorch.config.guess_tangent_strides_as_outputs
+            force_use_memory_format
+            or not torch._functorch.config.guess_tangent_strides_as_outputs
             or is_traceable_wrapper_subclass(t)
         )
         if not use_memory_format:
             use_memory_format = t._has_symbolic_sizes_strides
 
+        if (
+            not use_memory_format
+            and t.layout == torch.strided
+            and _has_internal_overlap(t)
+        ):
+            # An internally overlapping output, e.g. from expand() or
+            # unfold(), cannot represent arbitrary incoming gradients with
+            # its own strides.
+            use_memory_format = True
+
         if use_memory_format:
             return MemoryFormatMeta(
-                # pyrefly: ignore [unbound-name]
-                memory_format=torch._prims_common.suggest_memory_format(t),
+                memory_format=suggest_memory_format(t),
             )
+
+        stride = t.stride()
+        if not is_non_overlapping_and_dense_or_false(t):
+            # See Note [Tangents memory format].
+            stride = compute_elementwise_output_strides(t)
 
         return MemoryFormatMeta(
             size=t.size(),
-            stride=t.stride(),
+            stride=stride,
         )
 
 
 @dataclass
 class PlainTensorMeta:
     unwrapped_idx: int
-    memory_format: Optional[MemoryFormatMeta] = None
+    memory_format: MemoryFormatMeta | None = None
+    size_symbol_placeholders: tuple[bool, ...] = ()
+    stride_symbol_placeholders: tuple[bool, ...] = ()
+
+    @property
+    def arg_count(self) -> int:
+        return (
+            1
+            + sum(self.size_symbol_placeholders)
+            + sum(self.stride_symbol_placeholders)
+        )
+
+
+@dataclass
+class OpaqueMeta:
+    pass
 
 
 @dataclass
@@ -241,7 +310,7 @@ class SubclassCreationMeta:
     # meta and attrs are produced by the subclass's __tensor_flatten__.
     # We need to keep them around along with outer_size / outer_stride to plumb them
     # into __tensor_unflatten__
-    attrs: dict[str, SubclassCreationMeta | PlainTensorMeta]
+    attrs: dict[str, SubclassCreationMeta | PlainTensorMeta | OpaqueMeta]
     outer_size: Iterable[IntLikeType | None]
     outer_stride: Iterable[IntLikeType | None]
     meta: Any
@@ -250,15 +319,17 @@ class SubclassCreationMeta:
     # (this is guaranteed to be a wrapper subclass that holds a fake tensor,
     #  so holding onto this at runtime shouldn't leak memory)
     # This field is nulled out after calling make_runtime_safe()
-    original_subclass: Optional[torch.Tensor]
+    original_subclass: torch.Tensor | None
 
     # Used at runtime to determine the subclass type, so we don't need to save the original subclass
-    original_subclass_type: Optional[type] = None
-    memory_format: Optional[MemoryFormatMeta] = None
+    original_subclass_type: type | None = None
+    memory_format: MemoryFormatMeta | None = None
+    outer_size_from_attr: str | None = None
+    outer_stride_from_attr: str | None = None
 
     def compute_outer_size_and_stride(
         self,
-        all_args: Sequence[torch.Tensor | IntLikeType],
+        all_args: Sequence[torch.Tensor | IntLikeType | CustomClassBase],
         *,
         curr_start_idx: int,
     ) -> tuple[
@@ -274,13 +345,12 @@ class SubclassCreationMeta:
             has_symbolic = any(placeholders)
 
             if has_symbolic:
-                start = curr_start_idx
                 end = start_idx + sum(placeholders)
-                it_args = iter(all_args[start:end])
+                it_args = iter(all_args[start_idx:end])
                 it_placeholders = iter(placeholders)
                 return pytree.tree_map_only(
                     lambda _: next(it_placeholders), lambda _: next(it_args), outer
-                ), start + len(placeholders)
+                ), end
             else:
                 return outer, start_idx
 
@@ -290,17 +360,28 @@ class SubclassCreationMeta:
 
     def creation_fn(
         self,
-        all_args: Sequence[torch.Tensor | IntLikeType],
+        all_args: Sequence[torch.Tensor | IntLikeType | CustomClassBase],
         *,
         is_runtime: bool,
     ) -> torch.Tensor:
-        inner_tensors = {}
+        inner_tensors: dict[str, torch.Tensor | CustomClassBase] = {}
 
         curr_start_idx = self.flat_tensor_start_idx
         for attr, creation_meta in self.attrs.items():
+            if isinstance(creation_meta, OpaqueMeta):
+                opaque = all_args[curr_start_idx]
+                if not isinstance(opaque, CustomClassBase):
+                    raise AssertionError(
+                        f"CustomClassBase expected, got {type(opaque)}"
+                    )
+                inner_tensors[attr] = opaque
+                curr_start_idx += 1
+                continue
             if isinstance(creation_meta, PlainTensorMeta):
                 subclass = all_args[curr_start_idx]
-                curr_start_idx += 1
+                if not isinstance(subclass, Tensor):
+                    raise AssertionError("Tensor expected")
+                curr_start_idx += creation_meta.arg_count
             else:
                 subclass = creation_meta.creation_fn(
                     all_args,
@@ -323,6 +404,16 @@ class SubclassCreationMeta:
                 all_args,
                 curr_start_idx=curr_start_idx,
             )
+            if self.outer_size_from_attr is not None:
+                size_attr = inner_tensors[self.outer_size_from_attr]
+                if not isinstance(size_attr, Tensor):
+                    raise AssertionError("Tensor expected")
+                outer_size = size_attr.size()
+            if self.outer_stride_from_attr is not None:
+                stride_attr = inner_tensors[self.outer_stride_from_attr]
+                if not isinstance(stride_attr, Tensor):
+                    raise AssertionError("Tensor expected")
+                outer_stride = stride_attr.stride()
         else:
             outer_size, outer_stride = self.outer_size, self.outer_stride
 
@@ -340,7 +431,7 @@ class SubclassCreationMeta:
         return rebuilt
 
     def make_runtime_safe(self) -> None:
-        def _make_size_runtime_safe(x: Union[None, int, torch.SymInt]) -> Optional[int]:
+        def _make_size_runtime_safe(x: None | int | torch.SymInt) -> int | None:
             dummy = -1
             if isinstance(x, torch.SymInt):
                 # Replace nested ints by a dummy value (-1) as NJT ignores
@@ -359,7 +450,7 @@ class SubclassCreationMeta:
         # `_make_size_runtime_safe` replaces any nested int with a dummy value (-1)
         # to prevent serializing a SymInt at runtime. Internally, nested tensor __tensor_unflatten__
         # is designed to safely ignore this dummy value.
-        # For more details, see: https://github.com/pytorch/pytorch/blob/5141ade8e30c64e873e14dcc8de233da45d15025/torch/nested/_internal/nested_tensor.py#L266-L299  # noqa: B950
+        # For more details, see: https://github.com/pytorch/pytorch/blob/5141ade8e30c64e873e14dcc8de233da45d15025/torch/nested/_internal/nested_tensor.py#L266-L299
         self.outer_size = tuple(map(_make_size_runtime_safe, self.outer_size))
         self.outer_stride = tuple(map(_make_size_runtime_safe, self.outer_stride))
 
@@ -425,7 +516,7 @@ class ViewAndMutationMeta:
     #      inputs[3] and inputs[4] of the plain-tensor graph".
 
     # length = # user inputs
-    subclass_inp_meta: list[Union[PlainTensorMeta, SubclassCreationMeta]]
+    subclass_inp_meta: list[PlainTensorMeta | SubclassCreationMeta]
     # So, the full set of outputs to the forward graph looks something like:
     # (*mutated_inps, *user_outs, *intermediate_bases, *saved_for_bw_tensors)
     # where the first 3 of those 4 can be subclasses
@@ -433,46 +524,67 @@ class ViewAndMutationMeta:
     # and not user visible, so there's no point in wrapping/unwrapping them at runtime).
     # This list contains subclass information on all of the fw graph outputs
     # except for saved_for_bw_tensors.
-    subclass_fw_graph_out_meta: list[Union[PlainTensorMeta, SubclassCreationMeta]]
+    subclass_fw_graph_out_meta: list[PlainTensorMeta | SubclassCreationMeta]
     # length = # backward graph inputs
-    subclass_tangent_meta: list[Union[PlainTensorMeta, SubclassCreationMeta]]
-    # TODO: we should kill this
-    # (need to default it to not break internal)
-    is_train: bool = False
+    subclass_tangent_meta: list[PlainTensorMeta | SubclassCreationMeta]
 
     # length = (# inputs w data mutations) + (# user outputs that are non_aliasing tensors)
     #        + (# intermediate bases)
     # At runtime, we don't keep the traced_tangents around since they're not serializable.
     # Instead, we keep any necessary subclass metadata necessary about each traced_tangent.
     # This list is generated after calling make_runtime_safe().
-    traced_tangent_metas: Optional[list[Any]] = None
+    traced_tangent_metas: list[Any] | None = None
 
-    num_symints_saved_for_bw: Optional[int] = None
+    num_symints_saved_for_bw: int | None = None
 
     # See Note [Activations with no version counter checks in eager]
     # Number of tensors saved for backward that were stashed on ctx (e.g., ctx.x = x)
     # rather than via save_for_backward in an autograd.Function.
     # These tensors are placed at the end of the saved tensors and should skip
     # version counter checks at runtime.
-    num_tensors_saved_with_no_vc_check: Optional[int] = None
+    num_tensors_saved_with_no_vc_check: int | None = None
 
     # Number of opaque objects saved for backward
-    num_opaque_objects_saved_for_bw: Optional[int] = None
+    num_opaque_objects_saved_for_bw: int | None = None
+
+    # Whether each saved tensor is also a graph input.
+    saved_tensor_is_graph_input: list[bool] = field(default_factory=list)
+    # For each saved tensor (by its position among the saved tensors) that is a
+    # graph input the backward writes to, the index of that input in
+    # CompiledFunction.forward's args (deduplicated and with synthetic bases
+    # merged, without effect tokens, with tensor subclasses still wrapped). The
+    # forward saves the caller's tensor for these, because under cudagraphs the
+    # compiled forward returns a static copy. Only plain tensor inputs are
+    # recorded: an inner tensor of a subclass input has no arg of its own, so
+    # that case can still lose the write under cudagraphs, and graphs with
+    # AsyncCollectiveTensor inputs are left out.
+    saved_tensor_inputs_mutated_in_bw: dict[int, int] = field(default_factory=dict)
     # The grad_enabled mutation that will be emitted in the runtime_wrapper epilogue
     # NOTE: AOTAutograd will assume that the ambient `is_grad_enabled` is the grad mode
     # that is intended to be in effect prior to running the graph, in keeping with
     # equivalence to eager mode. It is the responsibility of upstream graph acquisition
     # to reset the grad mode to its pre-graph value prior to calling aot_autograd.
-    grad_enabled_mutation: Optional[bool] = None
+    grad_enabled_mutation: bool | None = None
 
     # Keeps track of whether `torch.use_deterministic_algorithms` was turned on
     # when the forward was run. If deterministic mode was turned off during the
     # forward, but is turned on during the backward call, then an error is
     # raised
-    deterministic: Optional[bool] = None
+    deterministic: bool | None = None
 
-    # Keeps track of which input indices store parameters (which we will treat as static)
+    # Positions of the flat inputs that store parameters (which we will treat as
+    # static). On the metadata of the traced graph (whose inputs are unwrapped
+    # when there are tensor-subclass inputs), the positions also count the
+    # effect tokens while they are inputs: from graph capture until
+    # unlift_tokens, or for good if the tokens are kept. See
+    # Note [Side-Effectful Tokens in AOTAutograd].
     static_input_indices: list[int] = field(default_factory=list)
+
+    # Input paths that held AsyncCollectiveTensors at compile time. A path is
+    # (input_index, attr_path), where an empty attr_path means the top-level
+    # input. Used to emit direct trigger_wait() calls at runtime instead of
+    # scanning every arg on every graph invocation.
+    act_input_paths: list[ActInputPath] = field(default_factory=list)
 
     # Map of effect type (ex. _EffectType.ORDERED) to token.  If there are
     # side-effectful operators, FunctionalTensorMode will populate this
@@ -492,7 +604,7 @@ class ViewAndMutationMeta:
     # Indexes of saved tensors which are donated buffer.
     # Donated buffer means the tensor is not alias of any forward user input, forward user output,
     # and backward output.
-    bw_donated_idxs: Optional[list[int]] = None
+    bw_donated_idxs: list[int] | None = None
 
     # Number of tokens used in backward, appended at the end of backward outputs.
     # Filled after tracing joint function.
@@ -502,14 +614,30 @@ class ViewAndMutationMeta:
     # cudagraph compatible run_and_save_rng
     num_graphsafe_rng_states: int = 0
 
-    graphsafe_rng_state_index: Optional[int] = None
+    graphsafe_rng_state_index: int | None = None
+
+    # Device for graphsafe RNG states (supports CUDA, TPU, etc.)
+    graphsafe_rng_device: torch.device | None = None
 
     # Stream indices for mutated inputs in the epilogue
     # Maps from index in mutated_inp_runtime_indices to the stream index that last touched
     # the storage of the tensor that will be copied back into the original input
     # None means use the current/default stream
     # This is populated during graph compilation when stream assignments are made
-    mutated_inp_stream_indices: Optional[list[Optional[int]]] = None
+    mutated_inp_stream_indices: list[int | None] | None = None
+
+    # compile ID string (e.g., "1/0") for error messages
+    compile_id_str: str | None = None
+
+    # help users identify where to add .detach() in their code
+    tangent_source_stack_traces: list[str | None] | None = None
+
+    # Whether the compiled region runs with the eager saved tensors hooks
+    # disabled because inlineable hooks were inlined into the graphs. Recorded
+    # when the joint graph is partitioned, since a wrapper rebuilt from a cache
+    # entry may run outside the hooks context the graph was compiled under.
+    # None for entries that predate the field.
+    disable_saved_tensors_hooks: bool | None = None
 
     def __post_init__(self) -> None:
         # pre-compute the indices of the inputs that are mutated.
@@ -625,8 +753,7 @@ class ViewAndMutationMeta:
         # Eventually, we should kill this and replace with real backward guards.
         # (we want to precompute the "runtime" types, so replace FakeTensor with torch.Tensor)
         self.output_types = [
-            torch.Tensor if isinstance(x, FakeTensor) else type(x)
-            for x in self.traced_tangents
+            torch.Tensor if is_fake_tensor(x) else type(x) for x in self.traced_tangents
         ]
 
         self.is_rng_op_functionalized = config.functionalize_rng_ops
@@ -837,9 +964,7 @@ class SubclassMeta:
     # in case we made incorrect assumptions about the subclass-ness of our grad_outputs
     #
     # Optional field because we don't compute for inference graphs
-    grad_input_metas: Optional[list[Union[PlainTensorMeta, SubclassCreationMeta]]] = (
-        None
-    )
+    grad_input_metas: list[PlainTensorMeta | SubclassCreationMeta] | None = None
 
     def __init__(self) -> None:
         # The fields in this class get set after its construction.
@@ -920,10 +1045,13 @@ class GraphSignature:
     in_spec: pytree.TreeSpec
     out_spec: pytree.TreeSpec
 
-    backward_signature: Optional[BackwardSignature]
+    backward_signature: BackwardSignature | None
 
     input_tokens: list[GraphInputName]
     output_tokens: list[GraphOutputName]
+
+    # Input mutations that occur exclusively in backward stay in the graph.
+    inputs_mutated_in_backward: list[GraphInputName] = field(default_factory=list)
 
     @classmethod
     def from_tracing_metadata(
@@ -939,8 +1067,8 @@ class GraphSignature:
         num_user_inputs: int,
         num_user_outputs: int,
         trace_joint: bool,
-        loss_index: Optional[int],
-        backward_signature: Optional[BackwardSignature],
+        loss_index: int | None,
+        backward_signature: BackwardSignature | None,
     ) -> GraphSignature:
         graph_inputs = graph_input_names
         graph_outputs = graph_output_names
@@ -985,14 +1113,24 @@ class GraphSignature:
 
         names = [*input_tokens, *parameters, *buffers, *user_inputs]
         mutations: list[str] = []
+        backward_mutation_indices = view_mutation_metadata.indices_of_inputs_that_requires_grad_with_mutations_in_bw
+        inputs_mutated_in_backward = [
+            graph_inputs[num_tokens + idx] for idx in backward_mutation_indices
+        ]
         for idx, input_info in enumerate(view_mutation_metadata.input_info):
+            if (
+                trace_joint
+                and idx < len(parameters)
+                and (input_info.mutates_data or idx in backward_mutation_indices)
+            ):
+                raise RuntimeError(
+                    "Mutating module parameters while exporting a joint "
+                    "forward/backward graph is not supported. Only buffers "
+                    "can be mutated as module state. If this state does "
+                    "not need gradients, register it as a buffer instead. "
+                    f"Found mutation on parameter {parameters[idx]!r}."
+                )
             if input_info.mutates_data:
-                if trace_joint:
-                    # Only buffers can be mutated, not parameters
-                    if idx < len(parameters):
-                        raise AssertionError(
-                            f"expected idx ({idx}) >= len(parameters) ({len(parameters)}) when tracing joint"
-                        )
                 mutations.append(names[idx + num_tokens])
 
         if len(mutations) != view_mutation_metadata.num_mutated_inp_runtime_indices:
@@ -1045,6 +1183,7 @@ class GraphSignature:
             inputs_to_buffers=inputs_to_buffers,  # type: ignore[arg-type]
             inputs_to_parameters=inputs_to_parameters,  # type: ignore[arg-type]
             user_inputs_to_mutate=user_inputs_to_mutate,
+            inputs_mutated_in_backward=inputs_mutated_in_backward,  # type: ignore[arg-type]
             buffers_to_mutate=buffers_to_mutate,  # type: ignore[arg-type]
             parameters_to_mutate=parameters_to_mutate,  # type: ignore[arg-type]
             in_spec=in_spec,
@@ -1063,6 +1202,30 @@ class AOTAutogradCacheInfo:
 
 
 @dataclass
+class CacheableAOTConfig:
+    """
+    Serializable subset of AOTConfig used by cache keys and cached entries.
+    """
+
+    num_params_buffers: int
+    aot_id: int
+    keep_inference_input_mutations: bool
+    is_export: bool = False
+    no_tangents: bool = False
+    dynamic_shapes: bool = False
+    aot_autograd_arg_pos_to_source: list[Source] | None = None
+    static_input_indices: list[int] | None = None
+    enable_log: bool = True
+    # this is always false outside of export.
+    pre_dispatch: bool = False
+    precompile_backend_id: str | None = None
+
+    def __post_init__(self) -> None:
+        if self.pre_dispatch and not self.is_export:
+            raise AssertionError("Can only have pre_dispatch IR for export.")
+
+
+@dataclass(frozen=True)
 class AOTConfig:
     """
     Configuration for AOTDispatcher
@@ -1078,20 +1241,20 @@ class AOTConfig:
     is_export: bool = False
     no_tangents: bool = False
     dynamic_shapes: bool = False
-    aot_autograd_arg_pos_to_source: Optional[list[Source]] = None
-    static_input_indices: Optional[list[int]] = None
+    aot_autograd_arg_pos_to_source: list[Source] | None = None
+    static_input_indices: list[int] | None = None
     inference_compiler: Callable[..., Any] | None = None
     enable_log: bool = True
     # this is always false outside of export.
     pre_dispatch: bool = False
     # Key to use for AOTAutogradCache
-    cache_info: Optional[AOTAutogradCacheInfo] = None
+    cache_info: AOTAutogradCacheInfo | None = None
     # If we should ignore the shape_env in the ambient tracing_context.
     # The net effect is that if dynamic shapes are on, we end up
     # specializing on example_inputs.
     # Used only by standalone_compile.
     ignore_shape_env: bool = False
-    precompile_backend_id: Optional[str] = None
+    precompile_backend_id: str | None = None
     force_non_lazy_backward_lowering: bool = False
     # This config makes sure to check certain things like
     # mutating input with req_grad in export joint tracing.
@@ -1101,6 +1264,21 @@ class AOTConfig:
     # This mode is used to track torch_fn metadata but can interfere with
     # certain tracing scenarios.
     _disable_torch_fn_metadata_mode: bool = False
+
+    def to_cacheable(self) -> CacheableAOTConfig:
+        return CacheableAOTConfig(
+            num_params_buffers=self.num_params_buffers,
+            aot_id=self.aot_id,
+            keep_inference_input_mutations=self.keep_inference_input_mutations,
+            is_export=self.is_export,
+            no_tangents=self.no_tangents,
+            dynamic_shapes=self.dynamic_shapes,
+            aot_autograd_arg_pos_to_source=self.aot_autograd_arg_pos_to_source,
+            static_input_indices=self.static_input_indices,
+            enable_log=self.enable_log,
+            pre_dispatch=self.pre_dispatch,
+            precompile_backend_id=self.precompile_backend_id,
+        )
 
     def __post_init__(self) -> None:
         if self.pre_dispatch:
@@ -1134,7 +1312,7 @@ class AOTState:
 
     # Whether or not we need to handle autograd when doing graph capture and
     # compilation.  Although the calling convention for non-autograd graph
-    # capture in AOTAutograd is simple and can be relied upon, the autograph
+    # capture in AOTAutograd is simple and can be relied upon, the autograd
     # capture calling convention is quite complicated and in general you are
     # only expected to pass to aot_stage2_compile to process.
     needs_autograd: bool
@@ -1160,8 +1338,8 @@ class AOTState:
     # detected by doing an initial trace when we created this state.
     fw_metadata: ViewAndMutationMeta
 
-    # Top-level configuration
-    # This is morally immutable but sometimes we are naughty and mutate it.
+    # Top-level configuration. Stage-local compiler choices are threaded
+    # explicitly rather than mutating this object in place.
     aot_config: AOTConfig
 
     # When performing AOTAutograd traces and other passes, we typically
@@ -1181,10 +1359,10 @@ class AOTState:
     # The fake tensor mode used during tracing.  This is useful for later
     # operations that need to create new fake tensors consistent with the
     # original trace.
-    fake_mode: FakeTensorMode
+    fake_mode: FakeTensorMode | CppFakeTensorMode
 
 
-FxValue = Tensor | int | SymInt | BackwardState | OpaqueType
+FxValue = Tensor | int | SymInt | BackwardState | CustomClassBase
 
 
 class CompilerWrapper:
@@ -1194,7 +1372,7 @@ class CompilerWrapper:
     us factor these into compositional stages so we can handle each transformation incrementally
     instead of having to do it all at once.
 
-    Since there is a calling convention change, there are two parts to the wrpaper:
+    Since there is a calling convention change, there are two parts to the wrapper:
 
     1. The prologue, which is about compile-time behavior: given this original function, what
        is the new function with modified calling convention that we should trace with AOTAutograd
@@ -1339,11 +1517,9 @@ class AOTGraphCapture:  # Produced by aot_stage1_graph_capture
     # larger than the original flat_args as all tangents get inputs.  The
     # tuple organizes into primals and tangents.  When not autograd it's just
     # a plain list.
-    updated_flat_args: Union[list[Any], tuple[list[Any], list[Any]]]
+    updated_flat_args: list[Any] | tuple[list[Any], list[Any]]
 
-    updated_flat_args_descs: Union[
-        list[AOTInput], tuple[list[AOTInput], list[AOTInput]]
-    ]
+    updated_flat_args_descs: list[AOTInput] | tuple[list[AOTInput], list[AOTInput]]
 
     # Metadata about subclass inputs/outputs in the graph trace.
     maybe_subclass_meta: Any
@@ -1416,8 +1592,8 @@ class JointTraceFn(Protocol):
     def __call__(
         self, primals: list[FxValue], tangents: list[FxValue]
     ) -> tuple[
-        tuple[list[FxValue], list[Optional[Tensor]]],
-        tuple[list[AOTOutput], list[Optional[AOTOutput]]],
+        tuple[list[FxValue], list[Tensor | None]],
+        tuple[list[AOTOutput], list[AOTOutput | None]],
     ]: ...
 
 
@@ -1443,7 +1619,7 @@ class JointWithDescriptors:
         self._aot_graph_capture.graph_module = value
 
     @property
-    def fake_mode(self) -> FakeTensorMode:
+    def fake_mode(self) -> FakeTensorMode | CppFakeTensorMode:
         return self._aot_state.fake_mode
 
     def cache_hash(self) -> str:

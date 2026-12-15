@@ -60,7 +60,9 @@ class TORCH_API Reducer {
       int64_t first_bucket_bytes_cap,
       bool skip_all_reduce_unused_params,
       bool use_python_reducer,
-      std::vector<int64_t> bucket_bytes_cap_list);
+      std::vector<int64_t> bucket_bytes_cap_list,
+      bool batched_grad_copy = false,
+      bool lazy_bucket_allocation = false);
 
   ~Reducer() noexcept(false);
 
@@ -162,7 +164,7 @@ class TORCH_API Reducer {
   // a tensor where index i = 1 if the Variable with that index has been used.
   at::Tensor get_local_used_map_on_device() const;
 
-  // An function for users to set sample_rate of collecting
+  // A function for users to set sample_rate of collecting
   // runtime stats. The time stats will be recorded for the
   // first 10 iterations, after 10 iterations time stats will be
   // recorded once every "sample_rate" training iterations.
@@ -200,6 +202,19 @@ class TORCH_API Reducer {
   // Resets reducer state.
   void reset_state();
 
+  // Requires the caller to manually finalize backward after all buckets are
+  // ready. Cannot be changed after forward while backward is expected or in
+  // progress.
+  void set_manual_finalization_required(bool required);
+
+  // Returns whether the current backward must complete before the caller can
+  // manually finalize it.
+  bool should_finalize_after_backward() const;
+
+  // Validates that manual backward finalization is required and all buckets
+  // are ready, then prepares and finalizes backward.
+  void finalize_backward_manual();
+
  protected:
   // Forward declaration.
   struct Bucket;
@@ -215,11 +230,11 @@ class TORCH_API Reducer {
   // NOLINTNEXTLINE(cppcoreguidelines-non-private-member-variables-in-classes)
   std::vector<bool> expect_sparse_gradients_;
 
-  std::vector<std::shared_ptr<torch::autograd::Node>>
+  std::vector<c10::intrusive_ptr<torch::autograd::Node>>
       grad_accumulators_; // NOLINT(cppcoreguidelines-non-private-member-variables-in-classes)
   // NOLINTNEXTLINE(cppcoreguidelines-non-private-member-variables-in-classes)
   std::unordered_map<torch::autograd::Node*, size_t> gradAccToVariableMap_;
-  std::vector<std::pair<uintptr_t, std::shared_ptr<torch::autograd::Node>>>
+  std::vector<std::pair<uintptr_t, c10::intrusive_ptr<torch::autograd::Node>>>
       hooks_; // NOLINT(cppcoreguidelines-non-private-member-variables-in-classes)
 
   // NOLINTNEXTLINE(cppcoreguidelines-non-private-member-variables-in-classes)
@@ -235,6 +250,10 @@ class TORCH_API Reducer {
   const bool find_unused_parameters_;
   // NOLINTNEXTLINE(cppcoreguidelines-non-private-member-variables-in-classes)
   const bool gradient_as_bucket_view_;
+  // NOLINTNEXTLINE(cppcoreguidelines-non-private-member-variables-in-classes)
+  const bool batched_grad_copy_;
+  const bool lazy_bucket_allocation_;
+  bool has_logged_bucket_allocator_{false};
   // NOLINTNEXTLINE(cppcoreguidelines-non-private-member-variables-in-classes)
   std::vector<size_t> unused_parameters_;
   // Previous iteration's unused params, used for checking if unused parameters
@@ -282,6 +301,8 @@ class TORCH_API Reducer {
 
   void finalize_bucket_dense(Bucket& bucket);
 
+  void prepare_for_backward_finalization();
+
   void finalize_backward();
 
   // Returns list of model parameters corresponding to the given bucket.
@@ -312,12 +333,20 @@ class TORCH_API Reducer {
 #endif
   void runGradCallbackForVariable(at::Tensor& variable, const GradCallback& cb);
 
-  // This function is called inside `initialize_buckets()`. It initializes both
-  // `bucket_views_in` and `bucket_views_out` with views for each variable's
-  // gradient into the bucket's flattened `gradients` tensor. Views serve as
-  // entry points to `copy_()` each grad's data in/out of the flattened
-  // `gradients` tensor.
+  // Flushes deferred grad-to-bucket copies for a single bucket when
+  // batched_grad_copy_ is enabled. Called from mark_variable_ready (when
+  // bucket.pending == 0) and from delay_all_reduce (after all variables
+  // are marked ready).
+  void flush_deferred_copies(Bucket& bucket, size_t bucket_index);
+
+  // Initializes views for each variable into the flattened gradient tensor.
   void initialize_bucket_views(Bucket& bucket);
+
+  void initialize_bucket_storage(Bucket& bucket);
+
+  // Parameter gradients retain their bucket views until the optimizer clears
+  // them, so releasing these references does not invalidate visible gradients.
+  void release_bucket_storage();
 
   // This function is called inside `finalize_backward`, it happens only if
   // DDP communication hook was registered to recreate just bucket_views_out
@@ -387,6 +416,10 @@ class TORCH_API Reducer {
     // If no hook is registered, a temporary vanilla allreduce hook is used.
     c10::intrusive_ptr<at::ivalue::Future> future_work;
 
+    // Wait in finalize_backward to release the backend's tensor references
+    // before lazy bucket storage is released or initial buckets are rebuilt.
+    c10::intrusive_ptr<c10d::Work> allreduce_work;
+
     // if this bucket contains complex parameters
     bool is_complex_bucket = false;
 
@@ -402,6 +435,11 @@ class TORCH_API Reducer {
     // done on different CUDA streams. We record an event for every copy
     // so that we can synchronize with them prior to kicking off the reduction.
     // std::vector<at::cuda::CUDAEvent> events;
+
+    // Intra-bucket indices of variables whose grad-to-bucket copies are
+    // deferred for batching. Flushed as _foreach_copy_ + flat div_ when
+    // pending == 0. Only used when batched_grad_copy is enabled.
+    std::vector<size_t> deferred_copy_indices;
   };
 
   std::vector<Bucket> buckets_;
@@ -463,6 +501,10 @@ class TORCH_API Reducer {
 
   // Following variables are to help build dynamic bucket order
   bool has_rebuilt_bucket_;
+
+  // When true, the caller must manually finalize backward.
+  bool is_manual_finalization_required_{false};
+
   std::vector<at::Tensor> rebuilt_params_;
   std::vector<int64_t> rebuilt_param_indices_;
   const int64_t bucket_bytes_cap_;
@@ -515,7 +557,7 @@ class TORCH_API Reducer {
  private:
   // reset counting for buckets before backward starts
   void reset_bucket_counting();
-  // search unused parameters beore backward starts
+  // search unused parameters before backward starts
   void search_unused_parameters(
       const std::vector<torch::autograd::Variable>& outputs);
   void set_divide_factor();

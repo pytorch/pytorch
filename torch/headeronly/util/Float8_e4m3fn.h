@@ -31,6 +31,7 @@
 
 #include <climits>
 #include <iostream>
+#include <limits>
 
 namespace c10 {
 
@@ -49,6 +50,7 @@ struct alignas(1) Float8_e4m3fn {
   inline C10_HOST_DEVICE Float8_e4m3fn(float value);
   inline C10_HOST_DEVICE operator float() const;
   inline C10_HOST_DEVICE bool isnan() const;
+  inline C10_HOST_DEVICE bool isinf() const;
 };
 
 inline std::ostream& operator<<(std::ostream& out, const Float8_e4m3fn& value) {
@@ -203,8 +205,13 @@ inline C10_HOST_DEVICE uint8_t fp8e4m3fn_from_fp32_value(float f) {
   f_bits ^= sign;
 
   if (f_bits >= fp8_max) {
-    // NaN - all exponent and mantissa bits set to 1
-    result = 0x7f;
+    if (f_bits > UINT32_C(0x7F800000)) {
+      // NaN input → NaN output
+      result = 0x7f;
+    } else {
+      // Finite overflow or inf → saturate to max finite value
+      result = 0x7e;
+    }
   } else {
     if (f_bits < (UINT32_C(121) << 23)) {
       // Input number is smaller than 2^(-6), which is the smallest
@@ -224,6 +231,11 @@ inline C10_HOST_DEVICE uint8_t fp8e4m3fn_from_fp32_value(float f) {
 
       // take the bits!
       result = static_cast<uint8_t>(f_bits >> 20);
+
+      // Rounding may carry into the NaN bit pattern (0x7f); saturate to max
+      if (result == 0x7f) {
+        result = 0x7e;
+      }
     }
   }
 
@@ -256,6 +268,11 @@ inline C10_HOST_DEVICE bool Float8_e4m3fn::isnan() const {
   return (x & 0b01111111) == 0b01111111;
 }
 
+inline C10_HOST_DEVICE bool Float8_e4m3fn::isinf() const {
+  // Note: fp8e4m3fn does not have infinity, so this always returns false.
+  return false;
+}
+
 /// Arithmetic
 
 inline C10_HOST_DEVICE Float8_e4m3fn
@@ -273,9 +290,8 @@ operator*(const Float8_e4m3fn& a, const Float8_e4m3fn& b) {
   return static_cast<float>(a) * static_cast<float>(b);
 }
 
-inline C10_HOST_DEVICE Float8_e4m3fn operator/(
-    const Float8_e4m3fn& a,
-    const Float8_e4m3fn& b) __ubsan_ignore_float_divide_by_zero__ {
+inline C10_HOST_DEVICE Float8_e4m3fn
+operator/(const Float8_e4m3fn& a, const Float8_e4m3fn& b) {
   return static_cast<float>(a) / static_cast<float>(b);
 }
 
@@ -322,8 +338,7 @@ inline C10_HOST_DEVICE float operator-(Float8_e4m3fn a, float b) {
 inline C10_HOST_DEVICE float operator*(Float8_e4m3fn a, float b) {
   return static_cast<float>(a) * b;
 }
-inline C10_HOST_DEVICE float operator/(Float8_e4m3fn a, float b)
-    __ubsan_ignore_float_divide_by_zero__ {
+inline C10_HOST_DEVICE float operator/(Float8_e4m3fn a, float b) {
   return static_cast<float>(a) / b;
 }
 
@@ -336,8 +351,7 @@ inline C10_HOST_DEVICE float operator-(float a, Float8_e4m3fn b) {
 inline C10_HOST_DEVICE float operator*(float a, Float8_e4m3fn b) {
   return a * static_cast<float>(b);
 }
-inline C10_HOST_DEVICE float operator/(float a, Float8_e4m3fn b)
-    __ubsan_ignore_float_divide_by_zero__ {
+inline C10_HOST_DEVICE float operator/(float a, Float8_e4m3fn b) {
   return a / static_cast<float>(b);
 }
 
@@ -365,8 +379,7 @@ inline C10_HOST_DEVICE double operator-(Float8_e4m3fn a, double b) {
 inline C10_HOST_DEVICE double operator*(Float8_e4m3fn a, double b) {
   return static_cast<double>(a) * b;
 }
-inline C10_HOST_DEVICE double operator/(Float8_e4m3fn a, double b)
-    __ubsan_ignore_float_divide_by_zero__ {
+inline C10_HOST_DEVICE double operator/(Float8_e4m3fn a, double b) {
   return static_cast<double>(a) / b;
 }
 
@@ -379,8 +392,7 @@ inline C10_HOST_DEVICE double operator-(double a, Float8_e4m3fn b) {
 inline C10_HOST_DEVICE double operator*(double a, Float8_e4m3fn b) {
   return a * static_cast<double>(b);
 }
-inline C10_HOST_DEVICE double operator/(double a, Float8_e4m3fn b)
-    __ubsan_ignore_float_divide_by_zero__ {
+inline C10_HOST_DEVICE double operator/(double a, Float8_e4m3fn b) {
   return a / static_cast<double>(b);
 }
 
@@ -488,7 +500,7 @@ class numeric_limits<c10::Float8_e4m3fn> {
   static constexpr bool has_infinity = false;
   static constexpr bool has_quiet_NaN = true;
   static constexpr bool has_signaling_NaN = false;
-  static constexpr auto has_denorm = true;
+  static constexpr auto has_denorm = std::denorm_present;
   static constexpr auto has_denorm_loss = true;
   static constexpr auto round_style = numeric_limits<float>::round_style;
   static constexpr bool is_iec559 = false;

@@ -1,11 +1,47 @@
 import ctypes
+import functools
+import re
 import sys
 from typing import Any
 
 import torch
+from torch._vendor.packaging.version import Version
+
+
+try:
+    from cuda.bindings import (  # pyrefly: ignore[missing-import]
+        __version__ as _cuda_bindings_version,
+        driver as _cuda_bindings_driver,
+        runtime as _cuda_bindings_runtime,
+    )
+
+    _HAS_CUDA_BINDINGS = True
+except ImportError:
+    _cuda_bindings_version = None
+    _cuda_bindings_driver = None  # type: ignore[assignment]
+    _cuda_bindings_runtime = None  # type: ignore[assignment]
+    _HAS_CUDA_BINDINGS = False
+
+if _HAS_CUDA_BINDINGS and torch.version.hip is not None:
+    # cuda.bindings drives NVIDIA's CUDA runtime, so it is useless in a ROCm build --
+    # but it is an ordinary pip package that installs and imports perfectly well on a
+    # ROCm box, and only fails at the first actual call (cudaErrorInsufficientDriver).
+    # Report it as absent here so every caller degrades the way it already does when the
+    # package is missing, rather than each one having to recognize that failure.
+    _cuda_bindings_driver = None  # type: ignore[assignment]
+    _cuda_bindings_runtime = None  # type: ignore[assignment]
+    _HAS_CUDA_BINDINGS = False
 
 # The _get_device_index has been moved to torch.utils._get_device_index
 from torch._utils import _get_device_index as _torch_get_device_index
+
+
+def _ensure_cuda_bindings_version(version: int, message: str) -> None:
+    if _cuda_bindings_version is None:
+        raise RuntimeError(message)
+    release = Version(_cuda_bindings_version).release
+    if release[:2] < (version // 1000, version % 1000 // 10):
+        raise RuntimeError(message)
 
 
 def _get_hip_runtime_library() -> ctypes.CDLL:
@@ -38,6 +74,94 @@ def _get_cuda_library() -> ctypes.CDLL:
         return ctypes.CDLL("libcuda.so.1")
 
 
+@functools.cache
+def _get_driver_version() -> int:
+    # The driver version is fixed for the process. Avoid initializing CUDA or
+    # loading cuda.bindings' driver dispatch, which can interfere with NVML/fork.
+    try:
+        driver = _get_cuda_library()
+    except OSError as e:
+        raise RuntimeError(f"CUDA driver library could not be loaded: {e}") from e
+    version = ctypes.c_int()
+    _check_cuda(driver.cuDriverGetVersion(ctypes.byref(version)))
+    return version.value
+
+
+def _ensure_cuda_version(version: int, message: str) -> None:
+    if _get_driver_version() < version:
+        raise RuntimeError(message)
+    _ensure_cuda_bindings_version(version, message)
+
+
+def _ensure_green_context_supported() -> None:
+    if torch.version.cuda is None or torch.version.hip is not None:
+        raise RuntimeError("Green Context is only supported on Nvidia CUDA")
+    if sys.platform == "win32":
+        raise RuntimeError("Green Context is not supported on Windows")
+    if not _HAS_CUDA_BINDINGS:
+        raise RuntimeError("GreenContext requires the cuda.bindings package")
+    _ensure_cuda_version(
+        12080, "Green Context requires CUDA driver and cuda.bindings 12.8+"
+    )
+
+
+def _ensure_resource_partitioning_supported() -> None:
+    _ensure_cuda_version(
+        13010,
+        "SM splitting and workqueue configuration require CUDA driver and cuda.bindings 13.1+",
+    )
+
+
+def _ensure_locality_supported() -> None:
+    _ensure_cuda_version(
+        13040, "Locality domains require CUDA driver and cuda.bindings 13.4+"
+    )
+
+
+def _ensure_supplemental_sms_supported() -> None:
+    _ensure_cuda_version(
+        13050,
+        "Supplemental locality-domain SMs require CUDA driver and cuda.bindings 13.5+",
+    )
+
+
+def _is_locality_software_supported() -> bool:
+    if (
+        torch.version.cuda is None
+        or torch.version.hip is not None
+        or sys.platform == "win32"
+        or not _HAS_CUDA_BINDINGS
+    ):
+        return False
+    if _get_driver_version() < 13040:
+        return False
+    try:
+        _ensure_locality_supported()
+    except RuntimeError:
+        return False
+    return True
+
+
+def _get_cuda_device_attribute(device: int, attribute: int) -> int:
+    # This query must not initialize the driver: locality predicates use it
+    # before initialization to preserve fork safety.
+    value = ctypes.c_int()
+    _check_cuda(
+        _get_cuda_library().cuDeviceGetAttribute(ctypes.byref(value), attribute, device)
+    )
+    return value.value
+
+
+def _query_cuda_device_attribute(device_id: int | None, attribute: int) -> int:
+    if device_id is None:
+        device_id = torch.cuda.current_device()
+    driver = _get_cuda_library()
+    _check_cuda(driver.cuInit(0))
+    device = ctypes.c_int()
+    _check_cuda(driver.cuDeviceGet(ctypes.byref(device), device_id))
+    return _get_cuda_device_attribute(device.value, attribute)
+
+
 # Load GPU driver runtime
 def _get_gpu_runtime_library() -> ctypes.CDLL:
     if torch.version.hip:
@@ -57,6 +181,53 @@ def _check_cuda(result: int) -> None:
         err_str.value.decode() if err_str.value is not None else "Unknown CUDA error"
     )
     raise RuntimeError(f"CUDA error: {error_message}")
+
+
+def _check_cuda_bindings(result: Any, *, msg: str = "CUDA error") -> Any:
+    """Check a cuda.bindings (cuda-python) call result for errors.
+
+    All cuda.bindings driver/runtime calls return ``(error, *outputs)``. This
+    helper unpacks the tuple, raises on non-success, and returns the
+    outputs (``None`` for zero outputs, scalar for one, tuple otherwise).
+    """
+    if not _HAS_CUDA_BINDINGS:
+        raise RuntimeError("cuda.bindings is not available")
+    # We assume that `result`` is a return value from cuda bindings API calls.
+    # This means it is always a tuple, of length >= 1 and the first element
+    # represents the error with a `value` attribute.
+    # See also cuda-python error handling here:
+    # https://github.com/NVIDIA/cuda-python/blob/88363f8f17636ecd28772b2b8ad41a33895b41bb/
+    # cuda_bindings/cuda/bindings/_example_helpers/helper_cuda.py#L11-L31
+    err, *out = result
+    if err.value:
+        # pyrefly: ignore [missing-attribute]
+        if isinstance(err, _cuda_bindings_driver.CUresult):
+            # pyrefly: ignore [missing-attribute]
+            err2, name = _cuda_bindings_driver.cuGetErrorString(err)
+            # pyrefly: ignore [missing-attribute]
+            success = _cuda_bindings_driver.CUresult.CUDA_SUCCESS
+            # cuGetErrorString can fail and leave name NULL. cudaGetErrorString
+            # returns a fallback string for unknown runtime errors.
+            err_str = name if err2 == success else "<unknown>"
+        # pyrefly: ignore [missing-attribute]
+        elif isinstance(err, _cuda_bindings_runtime.cudaError_t):
+            # pyrefly: ignore [missing-attribute]
+            err_str = _cuda_bindings_runtime.cudaGetErrorString(err)[1]
+        else:
+            err_str = "unknown error type"
+        if isinstance(err_str, bytes):
+            err_str = err_str.decode()
+        raise RuntimeError(f"{msg}: {err} ({err_str})")
+
+    if len(out) == 0:
+        return None
+    if len(out) == 1:
+        return out[0]
+    return out
+
+
+# Compatibility alias: driver and runtime results share the same checker.
+_check_cuda_bindings_driver = _check_cuda_bindings
 
 
 def _get_hiprtc_library() -> ctypes.CDLL:
@@ -234,13 +405,17 @@ def _nvrtc_compile(
     num_options = len(options)
     options_array = (ctypes.c_char_p * num_options)(*options)
 
+    # Template expressions in kernel_name are not valid filenames on Windows,
+    # where HIPRTC then fails with an empty log (ROCm/TheRock#8216).
+    source_name = re.sub(r"[^\w.-]", "_", kernel_name) + ".cu"
+
     # Create program
     prog = ctypes.c_void_p()
     check_nvrtc(
         libnvrtc.nvrtcCreateProgram(
             ctypes.byref(prog),
             source_bytes,
-            f"{kernel_name}.cu".encode(),
+            source_name.encode(),
             0,
             None,
             None,
@@ -433,13 +608,18 @@ class _CudaKernel:
 
         # Get device properties to validate against limits
         device_props = torch.cuda.get_device_properties()
-        # HIP doesn't have shared_memory_per_block_optin in device properties, so we hard-code it here
         if torch.version.hip:
-            # navi, CDNA1-CDNA3 allows a max of 64KB shared memory
-            # CDNA4 allows a max of 160KB shared memory
-            max_shared_mem = (
-                65536 if device_props.gcnArchName != "gfx950" else 160 * 1024
-            )
+            # TODO: read shared_memory_per_block_optin here as well once its
+            # values on gfx950 and gfx1250 are confirmed to match the sizes below.
+            # navi, CDNA1-CDNA3 allows a max of 64KB shared memory,
+            # CDNA4 (gfx950) 160KB, and CDNA5 (gfx1250/gfx1250-strict) 320KB.
+            gcn_arch = device_props.gcnArchName.split(":", 1)[0]
+            if gcn_arch == "gfx950":
+                max_shared_mem = 160 * 1024
+            elif gcn_arch in ("gfx1250", "gfx1250-strict"):
+                max_shared_mem = 320 * 1024
+            else:
+                max_shared_mem = 65536
         else:
             max_shared_mem = getattr(
                 device_props, "shared_memory_per_block_optin", 49152

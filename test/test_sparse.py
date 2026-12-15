@@ -7,33 +7,37 @@ import functools
 import operator
 import random
 import unittest
+import warnings
 from torch.testing import make_tensor
-from torch.testing._internal.common_utils import TestCase, run_tests, do_test_dtypes, \
+from torch.testing._internal.common_utils import HardwareClassification, TestCase, run_tests, do_test_dtypes, \
     load_tests, TEST_NUMPY, TEST_SCIPY, IS_WINDOWS, gradcheck, coalescedonoff, \
-    DeterministicGuard, first_sample, TEST_WITH_CROSSREF, TEST_WITH_ROCM, skipIfTorchDynamo, \
+    DeterministicGuard, first_sample, TEST_WITH_CROSSREF, TEST_WITH_ROCM, skipIfTorchDynamo, skipIfMPS, \
     parametrize, subtest, is_coalesced_indices, suppress_warnings, instantiate_parametrized_tests, \
-    skipIfCrossRef
-from torch.testing._internal.common_cuda import TEST_CUDA
+    skipIfCrossRef, set_warn_always_context, decorateIf
 from torch.testing._internal.common_mps import mps_ops_modifier
 from numbers import Number
 from typing import Any
-from packaging import version
 from torch.testing._internal.common_cuda import \
-    (SM80OrLater, TEST_MULTIGPU)
+    (ROCM_VERSION, SM80OrLater)
 from torch.testing._internal.common_device_type import \
-    (instantiate_device_type_tests, ops, dtypes, dtypesIfCUDA, dtypesIfMPS, onlyCPU, onlyCUDA, precisionOverride,
-     deviceCountAtLeast, OpDTypes, onlyNativeDeviceTypes, skipCUDAIf, expectedFailureMPS,
-     expectedFailureMPSComplex, largeTensorTest)
+    (instantiate_device_type_tests, ops, dtypes, dtypesIfCUDA, dtypesIfMPS, dtypesIfXPU, precisionOverride,
+     deviceCountAtLeast, OpDTypes, skipCUDAIf, expectedFailureMPS,
+     onlyAccelerator, largeTensorTest, skipCUDAIfRocm)
 from torch.testing._internal.common_methods_invocations import \
     (op_db, reduction_ops, sparse_unary_ufuncs, sparse_masked_reduction_ops, binary_ufuncs)
 from torch.testing._internal.common_dtype import (
     all_types, all_types_and_complex, all_mps_types, all_types_and_complex_and, floating_and_complex_types,
-    floating_and_complex_types_and, integral_types, floating_types_and,
+    floating_and_complex_types_and, highest_precision_complex, highest_precision_float,
+    integral_types, floating_types_and,
 )
 from torch.testing._internal.opinfo.definitions.sparse import validate_sample_input_sparse
 from torch.testing._internal.opinfo.refs import (
     ElementwiseBinaryPythonRefInfo,
     ReductionPythonRefInfo
+)
+from torch.testing._internal.common_utils import (
+    IS_LINUX,
+    IS_MACOS,
 )
 
 def _op_supports_any_sparse(op):
@@ -53,6 +57,40 @@ binary_ufuncs_with_sparse_support = [
     not isinstance(op, ElementwiseBinaryPythonRefInfo)]
 
 like_fns_with_sparse_support = [op for op in op_db if _op_supports_any_sparse(op) and '_like' in op.name]
+
+
+def hub_sparse_mm_inputs(device, dtype, n=10000, k=64, nnz=200000):
+    """n x n sparse COO matrix with nnz random entries plus a fully populated
+    row 0 (a "hub" row, which makes the atomic adds of cuSPARSE's default
+    algorithms visible), and a dense n x k matrix. See gh-202030."""
+    rows = torch.cat([torch.randint(0, n, (nnz,)), torch.zeros(n, dtype=torch.long)])
+    cols = torch.cat([torch.randint(0, n, (nnz,)), torch.arange(n)])
+    values = torch.rand(nnz + n, dtype=dtype)
+    a = torch.sparse_coo_tensor(torch.stack([rows, cols]).to(device), values.to(device), (n, n)).coalesce()
+    b = torch.randn(n, k, dtype=dtype, device=device)
+    return a, b
+
+
+def check_sparse_mm_deterministic(test_case, cases):
+    """Requires each of cases, (name, fn) pairs, to give bit-wise equal
+    results over 10 runs with deterministic algorithms enabled."""
+    with DeterministicGuard(True):
+        for name, fn in cases:
+            first = fn()
+            for _ in range(9):
+                test_case.assertEqual(fn(), first, atol=0, rtol=0, msg=name)
+
+
+def deterministiconoff(f):
+    """Runs the test with deterministic algorithms disabled, then enabled
+    (warn_only, so ops without a deterministic implementation still run)."""
+    @functools.wraps(f)
+    def wrapped(self, *args, **kwargs):
+        for deterministic in (False, True):
+            with DeterministicGuard(deterministic, warn_only=True):
+                f(self, *args, **kwargs)
+    return wrapped
+
 
 if TEST_SCIPY:
     import scipy.sparse
@@ -129,7 +167,7 @@ CUSPARSE_SPMM_COMPLEX128_SUPPORTED = (
     IS_WINDOWS and torch.version.cuda
 ) or (not IS_WINDOWS and not TEST_WITH_ROCM)
 
-HIPSPARSE_SPMM_COMPLEX128_SUPPORTED = torch.version.hip and version.parse(torch.version.hip.split("-")[0]) >= version.parse("6.0")
+HIPSPARSE_SPMM_COMPLEX128_SUPPORTED = ROCM_VERSION >= (6, 0)
 
 def all_sparse_layouts(test_name='layout', include_strided=False):
     return parametrize(test_name, [
@@ -177,6 +215,7 @@ class CrossRefSparseFakeMode(torch._subclasses.CrossRefFakeMode):
         )
 
 class TestSparseLegacyAndDeprecation(TestCase):
+    hw_classification = HardwareClassification.GENERIC
 
     @skipIfTorchDynamo("TorchDynamo fails with unknown reason")
     def test_legacy_warnings(self):
@@ -231,28 +270,6 @@ class TestSparseLegacyAndDeprecation(TestCase):
 
 
 class TestSparseBase(TestCase):
-    def run(self, result=None):
-        if TEST_WITH_CROSSREF:
-            with CrossRefSparseFakeMode():
-                return super().run(result)
-        else:
-            return super().run(result)
-
-class TestSparse(TestSparseBase):
-
-    def setUp(self):
-        super().setUp()
-
-        self.index_tensor = lambda *args, **kwargs: torch.tensor(*args, **kwargs, dtype=torch.int64)
-
-        def sparse_empty_factory(*args, **kwargs):
-            kwargs['layout'] = kwargs.get('layout', torch.sparse_coo)
-            return torch.empty(*args, **kwargs)
-        self.sparse_empty = sparse_empty_factory
-
-        def sparse_tensor_factory(*args, **kwargs):
-            return torch.sparse_coo_tensor(*args, **kwargs)
-        self.sparse_tensor = sparse_tensor_factory
 
     def _gen_sparse(self, sparse_dim, nnz, with_size, dtype, device, coalesced):
         if isinstance(with_size, Number):
@@ -280,6 +297,321 @@ class TestSparse(TestSparseBase):
                 return True
             else:
                 existing_indices.add(index)
+
+    def run(self, result=None):
+        if TEST_WITH_CROSSREF:
+            with CrossRefSparseFakeMode():
+                return super().run(result)
+        else:
+            return super().run(result)
+
+class TestSparseGeneric(TestSparseBase):
+    hw_classification = HardwareClassification.GENERIC
+
+    def test_small_nnz_coalesced(self):
+        # creating a coo tensor with nnz == 0 is always coalesced
+        self.assertTrue(torch.sparse_coo_tensor([[], []], [], (2, 2)).is_coalesced())
+        # same for a coo tensor with only 1 nnz
+        self.assertTrue(torch.sparse_coo_tensor([[0], [0]], [1], (2, 2)).is_coalesced())
+        # two or more nnz coalesced is false as it can't be verified without an expensive check
+        self.assertFalse(torch.sparse_coo_tensor([[0, 0], [0, 0]], [1, 2], (2, 2)).is_coalesced())
+        # even if there are no duplicates
+        self.assertFalse(torch.sparse_coo_tensor([[0, 1], [0, 1]], [1, 2], (2, 2)).is_coalesced())
+
+    @unittest.skipIf(not TEST_NUMPY, "Numpy not found")
+    def test_sparse_to_numpy(self):
+        t = torch.sparse_coo_tensor(torch.tensor(([0, 0], [2, 0])), torch.tensor([1, 4]))
+        self.assertRaises(TypeError, lambda: t.numpy())
+
+    @dtypes(torch.float32)
+    # test_warn_on_sparse_tensor_invariant_checks_disabled must be called exactly once
+    def test_warn_on_sparse_tensor_invariant_checks_disabled(self):
+        indices = torch.tensor([[0, 1, 2], [2, 0, 1]])
+        values = torch.tensor([1, 2, 3])
+        shape = torch.Size([3, 3])
+        with torch.sparse.check_sparse_tensor_invariants(None):
+            msg = "Sparse invariant checks are implicitly disabled."
+            with self.assertWarnsRegex(UserWarning, msg):
+                x = torch.sparse_coo_tensor(indices, values, shape)
+
+
+class TestSparseOnlyCPU(TestSparseBase):
+    hw_classification = HardwareClassification.CPU
+
+    @dtypes(torch.float16, torch.float32, torch.float64, torch.cfloat, torch.cdouble, torch.int64)
+    def test_factory_type_inference(self, device, dtype):
+        t = torch.sparse_coo_tensor(torch.tensor(([0], [2])), torch.tensor([1.], dtype=dtype))
+        self.assertEqual(dtype, t.dtype)
+        t = torch.sparse_coo_tensor(torch.tensor(([0], [2])), torch.tensor([1]))
+        self.assertEqual(torch.int64, t.dtype)
+
+        t = torch.sparse_coo_tensor(torch.tensor(([0], [2])), torch.HalfTensor(1, 0))
+        self.assertEqual(torch.float16, t.dtype)
+        t = torch.sparse_coo_tensor(torch.tensor(([0], [2])), torch.FloatTensor(1, 0))
+        self.assertEqual(torch.float32, t.dtype)
+        t = torch.sparse_coo_tensor(torch.tensor(([0], [2])), torch.DoubleTensor(1, 0))
+        self.assertEqual(torch.float64, t.dtype)
+        t = torch.sparse_coo_tensor(torch.tensor(([0], [2])), torch.LongTensor(1, 0))
+        self.assertEqual(torch.int64, t.dtype)
+
+    @unittest.skipIf(not TEST_NUMPY, "NumPy is not available")
+    @dtypes(*all_types_and_complex_and(torch.bool))
+    def test_sparse_spdiags(self, device, dtype):
+
+        make_diags = functools.partial(make_tensor, dtype=dtype, device=device)
+        make_offsets = functools.partial(torch.tensor, dtype=torch.long, device=device)
+
+        if TEST_SCIPY:
+            def reference(diags, offsets, shape):
+                return scipy.sparse.spdiags(diags, offsets, *shape).toarray()
+
+        else:
+            def reference(diags, offsets, shape):
+                result = torch.zeros(shape, dtype=dtype, device=device)
+                for i, off in enumerate(offsets):
+                    res_view = result.diagonal(off)
+                    data = diags[i]
+                    if off > 0:
+                        data = data[off:]
+
+                    m = min(res_view.shape[0], data.shape[0])
+                    res_view[:m] = data[:m]
+                return result
+
+        def check_valid(diags, offsets, shape, layout=None):
+            ref_out = reference(diags, offsets, shape)
+            out = torch.sparse.spdiags(diags, offsets, shape, layout=layout)
+            if layout is None:
+                ex_layout = torch.sparse_coo
+            else:
+                ex_layout = layout
+            out_dense = out.to_dense()
+            self.assertTrue(out.layout == ex_layout, lambda msg: f"{msg}\nOutput layout {out.layout} expected {ex_layout}")
+            self.assertEqual(out_dense, ref_out, lambda msg: f"{msg}\nResult:\n{out_dense} does not match reference:\n{ref_out}")
+
+        def check_invalid(args, error):
+            with self.assertRaisesRegex(RuntimeError, error):
+                torch.sparse.spdiags(*args)
+
+        def valid_cases():
+            # some normal cases
+            yield (make_diags((1, 5)), make_offsets([0]), (5, 5))
+            yield (make_diags((3, 3)), make_offsets([-1, 0, 1]), (4, 4))
+            # zero-dimension shapes (regression test for issue #171505)
+            yield (make_diags((1, 3)), make_offsets([0]), (0, 4))
+            yield (make_diags((1, 3)), make_offsets([0]), (4, 0))
+            yield (make_diags((1, 3)), make_offsets([0]), (0, 0))
+            yield (make_diags((1, 3)), make_offsets([0]), (0, 4), torch.sparse_csr)
+            yield (make_diags((1, 3)), make_offsets([0]), (0, 4), torch.sparse_csc)
+            # non-contiguous diags
+            yield (make_diags((5, 4), noncontiguous=True), make_offsets([-1, 1, 0, 2, -2]), (5, 5))
+            # non-contiguous offsets
+            yield (make_diags((3, 4)), make_offsets([1, -1, 0, -2, 2])[::2], (5, 5))
+            # non-contiguous diags + offsets
+            yield (make_diags((3, 4), noncontiguous=True), make_offsets([1, -1, 0, -2, 2])[::2], (5, 5))
+            # correct dimensionality, 2d, 2d , and shapes match, but the number of diagonals is zero
+            yield (make_diags((0, 3)), make_offsets([]), (3, 3))
+            # forward rotation of upper diagonals
+            yield (make_diags((3, 8)), make_offsets([1, 2, 3]), (4, 4))
+            # rotation exhausts input space to read from
+            yield (make_diags((2, 3)), make_offsets([2, 1]), (3, 3))
+            # Simple cases repeated with special output format
+            yield (make_diags((1, 5)), make_offsets([0]), (5, 5), torch.sparse_csc)
+            yield (make_diags((3, 3)), make_offsets([-1, 0, 1]), (4, 4), torch.sparse_csr)
+            # vector diags
+            yield (make_diags((3, )), make_offsets([1]), (4, 4))
+            # Scalar offset
+            yield (make_diags((1, 3)), make_offsets(2), (4, 4))
+            # offsets out of range
+            yield (make_diags((1, 3)), make_offsets([3]), (3, 3))
+            yield (make_diags((1, 3)), make_offsets([-3]), (3, 3))
+
+        for case in valid_cases():
+            check_valid(*case)
+
+        def invalid_cases():
+            yield (make_diags((1, 3)), make_offsets([0]), (3, 2, 3)), "Output shape must be 2d"
+            yield (make_diags((2, 3)), make_offsets([[1, 2], [0, 3]]), (3, 3)), "Offsets must be scalar or vector"
+            yield (make_diags((3, 2, 3)), make_offsets([0, 1, 2]), (4, 4)), "Diagonals must be vector or matrix"
+            yield (make_diags((3, 3)), make_offsets([-1, 0]), (3, 3)), \
+                r"Number of diagonals \(\d\) does not match the number of offsets \(\d\)"
+            yield (make_diags((5,)), make_offsets([0, 1, 2, 3, 4]), (3, 3)), \
+                r"Number of diagonals \(\d\) does not match the number of offsets \(\d\)"
+            yield (make_diags((2, 2)), make_offsets([-1, 0]), (2, 3), torch.strided), \
+                r"Only output layouts \(\w+, \w+, \w+\) are supported, got \w+"
+            yield (make_diags((2, 5)), make_offsets([0, 0]), (5, 5)), "Offset tensor contains duplicate values"
+            yield (make_diags((1, 5)), make_offsets([0]).to(torch.int32), (5, 5)), r"Offset Tensor must have dtype Long but got \w+"
+
+
+        for case, error_regex in invalid_cases():
+            check_invalid(case, error_regex)
+
+    @coalescedonoff
+    # adding a graph break before self.assertFalse(weight._indices().is_contiguous())
+    # makes the test pass so some existent sparse related bug
+    @skipIfTorchDynamo("skip")
+    @dtypes(torch.double, torch.cdouble)
+    def test_sspaddmm(self, device, dtype, coalesced):
+
+        def test_shape(di, dj, dk, nnz):
+            x = self._gen_sparse(2, nnz, [di, dj], dtype, device, coalesced)[0]
+            t = self._gen_sparse(2, nnz, [di, dk], dtype, device, coalesced)[0]
+            y = torch.randn(dj, dk, dtype=dtype, device=device)
+            alpha = random.random()
+            beta = random.random()
+
+            res = t.sspaddmm(x, y, beta=beta, alpha=alpha)
+            expected = torch.addmm(self.safeToDense(t), self.safeToDense(x), y, beta=beta, alpha=alpha)
+            self.assertEqual(self.safeToDense(res), expected)
+
+            res = t.sspaddmm(x, y)
+            expected = torch.addmm(self.safeToDense(t), self.safeToDense(x), y)
+            self.assertEqual(self.safeToDense(res), expected)
+
+        test_shape(7, 5, 3, 20)
+        test_shape(1000, 100, 100, 20)
+        test_shape(3000, 64, 300, 20)
+        test_shape(0, 100, 100, 0)
+        test_shape(1000, 0, 100, 0)
+        test_shape(1000, 100, 0, 0)
+
+        # Test code from issue https://github.com/pytorch/pytorch/issues/45113
+        batch_size, input_size, hidden_size = 5, 3, 7
+
+        # Create coalesced sparse tensor with non-contiguous indices
+        weight = torch.randn(hidden_size, input_size, dtype=dtype, device=device).to_sparse()
+        self.assertTrue(weight.is_coalesced())
+        non_contig_indices = weight.indices().mT.contiguous().mT
+        weight = torch.sparse_coo_tensor(
+            indices=non_contig_indices, values=weight.values(), size=weight.shape)
+        weight._coalesced_(True)
+        self.assertFalse(weight._indices().is_contiguous())
+        # Create un/coalesced sparse tensor
+        bias = torch.randn((hidden_size, 1), dtype=dtype, device=device).to_sparse()
+        bias = torch.cat([bias] * batch_size, dim=1)
+
+        if coalesced:
+            bias = bias.coalesce()
+
+        x = torch.randn(input_size, batch_size, dtype=dtype, device=device)
+        res = bias.sspaddmm(weight, x)
+
+        true_result = (bias.to_dense() + torch.matmul(weight.to_dense(), x)).to_sparse()
+        self.assertEqual(self.safeToDense(res), self.safeToDense(true_result))
+
+    @dtypes(torch.double, torch.cdouble)
+    def test_sspaddmm_wrong_mat_types_error_messages(self, device, dtype):
+        m, k, n = 2, 2, 2
+        self_sp = self._gen_sparse(2, 4, [m, n], dtype, device, True)[0]
+        mat1_dense = torch.randn(m, k, dtype=dtype, device=device)
+        mat2_dense = torch.randn(k, n, dtype=dtype, device=device)
+        with self.assertRaisesRegex(
+                RuntimeError,
+                "sspaddmm: expected 'mat1' to have sparse layout, got 'mat1' with layout Strided"):
+            self_sp.sspaddmm(mat1_dense, mat2_dense)
+
+        mat1_sparse = self._gen_sparse(2, 3, [m, k], dtype, device, True)[0]
+        mat2_sparse = self._gen_sparse(2, 3, [k, n], dtype, device, True)[0]
+        with self.assertRaisesRegex(
+                RuntimeError,
+                "sspaddmm: expected 'mat2' to have strided layout, got 'mat2' with layout Sparse"):
+            self_sp.sspaddmm(mat1_sparse, mat2_sparse)
+
+        out_dense = torch.randn(m, n, dtype=dtype, device=device)
+        with self.assertRaisesRegex(
+                RuntimeError,
+                "sspaddmm: expected 'out' to have sparse layout, got 'out' with layout Strided"):
+            torch.sspaddmm(self_sp, mat1_sparse, mat2_dense, out=out_dense)
+
+        self_dense = torch.randn(m, n, dtype=dtype, device=device)
+        with self.assertRaisesRegex(
+                RuntimeError,
+                "sspaddmm: expected 'self' to have sparse layout, got 'self' with layout Strided"):
+            torch.sspaddmm(self_dense, mat1_sparse, mat2_dense)
+
+        self_3d = torch.zeros(m, n, 2, dtype=dtype, device=device).to_sparse()
+        with self.assertRaisesRegex(
+                RuntimeError,
+                "sspaddmm: Argument #1: matrices expected, got 3D tensor"):
+            torch.sspaddmm(self_3d, mat1_sparse, mat2_dense)
+
+        self_hybrid = torch.zeros(m, n, 2, dtype=dtype, device=device).to_sparse(2)
+        with self.assertRaisesRegex(
+                RuntimeError,
+                "sspaddmm: Argument #1: scalar values expected, got 1D values"):
+            torch.sspaddmm(self_hybrid, mat1_sparse, mat2_dense)
+
+    @coalescedonoff
+    @dtypes(torch.double, torch.cdouble)
+    def test_saddmm(self, device, dtype, coalesced):
+        def test_shape(di, dj, dk, nnz):
+            x = self._gen_sparse(2, nnz, [di, dj], dtype, device, coalesced)[0]
+            t = self._gen_sparse(2, nnz, [di, dk], dtype, device, coalesced)[0]
+            y = torch.randn(dj, dk, dtype=dtype, device=device)
+            alpha = random.random()
+            beta = random.random()
+
+            res = torch.saddmm(t, x, y, beta=beta, alpha=alpha)
+            expected = torch.addmm(self.safeToDense(t), self.safeToDense(x), y, beta=beta, alpha=alpha)
+            self.assertEqual(self.safeToDense(res), expected)
+
+            res = torch.saddmm(t, x, y)
+            expected = torch.addmm(self.safeToDense(t), self.safeToDense(x), y)
+            self.assertEqual(self.safeToDense(res), expected)
+
+            res = torch.smm(x, y)
+            expected = torch.mm(self.safeToDense(x), y)
+            self.assertEqual(self.safeToDense(res), expected)
+
+        test_shape(7, 5, 3, 20)
+        test_shape(1000, 100, 100, 20)
+        test_shape(3000, 64, 300, 20)
+        test_shape(0, 100, 100, 0)
+        test_shape(1000, 0, 100, 0)
+        test_shape(1000, 100, 0, 0)
+
+
+class TestSparseOnlyCUDA(TestSparseBase):
+    hw_classification = HardwareClassification.CUDA
+
+    @skipCUDAIfRocm
+    @dtypes(torch.float32, torch.float64, torch.complex64, torch.complex128)
+    def test_mm_deterministic(self, device, dtype):
+        # gh-202030; values in deterministic mode are checked by the @deterministiconoff tests.
+        # The dtypes are all that the CUDA COO kernel (csrmm2) supports.
+        a, b = hub_sparse_mm_inputs(device, dtype)
+        c = torch.randn_like(b)
+        b1 = b[:, :1].contiguous()  # cuSPARSE: "For n == 1, the routine may use cusparseSpMV()"
+
+        def mm_backward():
+            d = b.detach().requires_grad_()
+            torch.sparse.mm(a, d).backward(c)
+            return d.grad
+
+        check_sparse_mm_deterministic(self, [
+            ("mm", lambda: torch.mm(a, b)),
+            ("mm column-major", lambda: torch.mm(a, b.t().contiguous().t())),
+            ("mm n=1", lambda: torch.mm(a, b1)),
+            ("addmm", lambda: torch.addmm(c, a, b, beta=0.5, alpha=2)),
+            ("mm backward", mm_backward),
+        ])
+
+class TestSparse(TestSparseBase):
+    hw_classification = HardwareClassification.ACCELERATOR
+
+    def setUp(self):
+        super().setUp()
+
+        self.index_tensor = lambda *args, **kwargs: torch.tensor(*args, **kwargs, dtype=torch.int64)
+
+        def sparse_empty_factory(*args, **kwargs):
+            kwargs['layout'] = kwargs.get('layout', torch.sparse_coo)
+            return torch.empty(*args, **kwargs)
+        self.sparse_empty = sparse_empty_factory
+
+        def sparse_tensor_factory(*args, **kwargs):
+            return torch.sparse_coo_tensor(*args, **kwargs)
+        self.sparse_tensor = sparse_tensor_factory
 
     def randn(self, *args, **kwargs):
         """
@@ -333,7 +665,7 @@ class TestSparse(TestSparseBase):
             if values.dtype == torch.double:
                 dtypes.append(torch.float)
             else:
-                dtypes.append(torch.double if values.device != torch.device("mps:0") else torch.float32)
+                dtypes.append(highest_precision_float(values.device))
             for dtype in dtypes:
                 printed.append(f"########## {dtype} ##########")
                 x = sp_tensor.detach().to(dtype)
@@ -436,10 +768,11 @@ class TestSparse(TestSparseBase):
             t, _, _ = self._gen_sparse(len(sparse_size), nnz, sparse_size + dense_size, dtype, device, coalesced)
             _test_coalesce(t)  # this tests correctness
 
-    @onlyCUDA
+    @onlyAccelerator
     @largeTensorTest("30GB", "cuda")
     @skipCUDAIf(not SM80OrLater and not TEST_WITH_ROCM, "CUDA capability < SM80 and not ROCM")
     @dtypes(torch.float)
+    @skipIfMPS
     def test_coalesce_accepts_large_tensor(self, device, dtype):
         N = 22500000
         NNZ = 272500000
@@ -450,17 +783,89 @@ class TestSparse(TestSparseBase):
         sparse_matrix = torch.sparse_coo_tensor(indices, values, size=(N, N), dtype=torch.float32, device=device)
         sparse_matrix = sparse_matrix.coalesce()
 
+    @onlyAccelerator
+    @dtypes(torch.float32, torch.float16, torch.bool)
+    @dtypesIfMPS(torch.float32)
+    def test_coalesce_wide_dense_dims(self, device, dtype):
+        # Regression test for https://github.com/pytorch/pytorch/issues/199483
+        sparse_size = 50
+        for nnz, dense_size in itertools.product([2, 3, 8, 64, 1000], [(264,), (300,), (512,), (1024,), (3, 100)]):
+            indices = torch.randint(0, sparse_size, (1, nnz))
+            # Small integers keep the sums exact for every dtype.
+            values = torch.randint(-4, 5, (nnz, *dense_size)).to(dtype)
+            t = torch.sparse_coo_tensor(indices, values, (sparse_size, *dense_size))
+            expected = t.coalesce()
+            actual = t.to(device).coalesce()
+            self.assertEqual(actual._indices(), expected._indices())
+            self.assertEqual(actual._values(), expected._values())
+
+    @onlyAccelerator
+    @dtypes(torch.float16, torch.bfloat16)
+    @dtypesIfMPS(torch.float16, torch.bfloat16, torch.complex32)
+    def test_coalesce_accumulates_in_float(self, device, dtype):
+        # Half and bfloat16 accumulators get stuck at 2048 and 256, as adding 1 rounds back down
+        t = torch.sparse_coo_tensor(torch.zeros(1, 4096, dtype=torch.long), torch.ones(4096, dtype=dtype), (2,), device=device)
+        self.assertEqual(t.coalesce()._values(), torch.tensor([4096], dtype=dtype, device=device))
+
     @dtypes(torch.float32)
-    @onlyCPU
-    # test_warn_on_sparse_tensor_invariant_checks_disabled must be called exactly once
-    def test_warn_on_sparse_tensor_invariant_checks_disabled(self, device, dtype):
-        indices = torch.tensor([[0, 1, 2], [2, 0, 1]])
-        values = torch.tensor([1, 2, 3])
-        shape = torch.Size([3, 3])
-        with torch.sparse.check_sparse_tensor_invariants(None):
-            msg = "Sparse invariant checks are implicitly disabled."
-            with self.assertWarnsRegex(UserWarning, msg):
-                x = torch.sparse_coo_tensor(indices, values, shape)
+    @expectedFailureMPS
+    @skipIfCrossRef
+    def test_no_warn_when_check_invariants_is_explicit(self, device, dtype):
+        # Regression test for https://github.com/pytorch/pytorch/issues/178274
+        def assert_invariant_warning(fn, check):
+            with torch.sparse.check_sparse_tensor_invariants(None), \
+                    set_warn_always_context(True):
+                with warnings.catch_warnings(record=True) as w:
+                    warnings.simplefilter("always")
+                    fn()
+                    invariant_warnings = [
+                        x for x in w if "implicitly disabled" in str(x.message)
+                    ]
+                    if check is None:
+                        self.assertNotEqual(len(invariant_warnings), 0)
+                    else:
+                        self.assertEqual(len(invariant_warnings), 0)
+
+        for check in [True, False, None]:
+            assert_invariant_warning(
+                lambda: torch.sparse_coo_tensor(
+                    torch.tensor([[0, 1], [2, 0]], device=device),
+                    torch.tensor([1, 2], dtype=dtype, device=device),
+                    check_invariants=check,
+                ), check
+            )
+            assert_invariant_warning(
+                lambda: torch.sparse_coo_tensor(
+                    torch.tensor([[0, 1], [2, 0]], device=device),
+                    torch.tensor([1, 2], dtype=dtype, device=device),
+                    (3, 3),
+                    check_invariants=check,
+                ), check
+            )
+            assert_invariant_warning(
+                lambda: torch.sparse_coo_tensor(
+                    (3, 3),
+                    device=device,
+                    check_invariants=check,
+                ), check
+            )
+            assert_invariant_warning(
+                lambda: torch.sparse_csr_tensor(
+                    torch.tensor([0, 2, 4], dtype=torch.int64, device=device),
+                    torch.tensor([0, 1, 0, 1], dtype=torch.int64, device=device),
+                    torch.tensor([1, 2, 3, 4], dtype=dtype, device=device),
+                    (2, 2),
+                    check_invariants=check,
+                ), check
+            )
+            assert_invariant_warning(
+                lambda: torch.sparse_csc_tensor(
+                    torch.tensor([0, 2, 4], dtype=torch.int64, device=device),
+                    torch.tensor([0, 1, 0, 1], dtype=torch.int64, device=device),
+                    torch.tensor([1, 2, 3, 4], dtype=dtype, device=device),
+                    check_invariants=check,
+                ), check
+            )
 
     @dtypes(torch.double)
     @dtypesIfMPS(torch.float32)
@@ -583,7 +988,7 @@ class TestSparse(TestSparseBase):
             x.requires_grad_(True)
             gradcheck(fn, (x,))
 
-        values_types = [torch.double, torch.cdouble] if device != "mps:0" else [torch.float32, torch.complex64]
+        values_types = [highest_precision_float(device), highest_precision_complex(device)]
         for value_type in values_types:
             i = self.index_tensor([
                 [0, 1, 2, 2],
@@ -628,7 +1033,7 @@ class TestSparse(TestSparseBase):
     def test_to_sparse(self, device, dtype, coalesced):
         shape = [5, 2, 10, 4]
         max_nnz = 1
-        dtypes = [torch.double, torch.cdouble] if device != "mps:0" else [torch.float32, torch.complex64]
+        dtypes = [highest_precision_float(device), highest_precision_complex(device)]
         for value_type in dtypes:
             for dim, dim_sz in enumerate(shape, 1):
                 max_nnz *= dim_sz
@@ -651,7 +1056,10 @@ class TestSparse(TestSparseBase):
         b = a.to_sparse().to_dense()
         self.assertEqual(a, b)
 
-    @skipIfTorchDynamo("https://github.com/pytorch/pytorch/issues/108667")
+    @skipIfTorchDynamo(
+        "https://github.com/pytorch/pytorch/issues/183891; "
+        "https://github.com/pytorch/pytorch/issues/108667"
+    )
     @dtypes(torch.double, torch.cdouble)
     @dtypesIfMPS(torch.float32, torch.complex64)
     def test_scalar(self, device, dtype):
@@ -963,7 +1371,7 @@ class TestSparse(TestSparseBase):
         x1.copy_(x2)
         self.assertEqual(x1_dtype, x1.dtype)
 
-        x2 = x2.to(torch.float64) if device != "mps:0" else x2.to(torch.float32)
+        x2 = x2.to(highest_precision_float(device))
         x1_dtype = x1.dtype
         x1.copy_(x2)
         self.assertEqual(x1_dtype, x1.dtype)
@@ -987,39 +1395,41 @@ class TestSparse(TestSparseBase):
         self.assertEqual(None, x1.grad)
 
     @coalescedonoff
-    @unittest.skipIf(not TEST_MULTIGPU, "multi-GPU not supported")
+    @onlyAccelerator
+    @deviceCountAtLeast(2)
     @dtypes(torch.double, torch.cdouble)
-    def test_Sparse_to_Sparse_copy_multi_gpu(self, device, dtype, coalesced):
-        # This is for testing torch.copy_(SparseTensor, SparseTensor) across GPU devices
+    def test_sparse_to_sparse_copy_multi_device(self, devices, dtype, coalesced):
+        # This is for testing torch.copy_(SparseTensor, SparseTensor) across accelerator devices
+        device, secondary_device = devices[:2]
         sparse_dims = 3
         nnz = 10
         sizes = [2, 3, 4, 5]  # hybrid sparse
         x1, _, _ = self._gen_sparse(sparse_dims, nnz, sizes, dtype, device, coalesced)
         x2, _, _ = self._gen_sparse(sparse_dims, nnz + 10, sizes, dtype, device, coalesced)
-        x1 = x1.to('cuda:0')
+        x1 = x1.to(device)
 
         def test_cross_device(x1, x2):
             x1_device = x1.device
             x1.copy_(x2)
-            self.assertEqual(x2.to('cuda:0').to_dense(), x1.to_dense())
+            self.assertEqual(x2.to(device).to_dense(), x1.to_dense())
             self.assertEqual(x1_device, x1.device)
 
-        test_cross_device(x1, x2.to('cuda:1'))  # test across gpu devices
-        test_cross_device(x1, x2.to('cpu'))  # test between cpu and gpu
+        test_cross_device(x1, x2.to(secondary_device))  # test across accelerator devices
+        test_cross_device(x1, x2.to('cpu'))  # test between accelerator and CPU
 
         # test autograd
-        x2 = x2.to('cuda:1')
+        x2 = x2.to(secondary_device)
         x2.requires_grad_(True)
         x1.copy_(x2)
         y = x1 * 2
-        x2_clone = x2.clone().to('cuda:0')
+        x2_clone = x2.clone().to(device)
         y.backward(x2_clone)
         expected_grad = x2_clone * 2
-        self.assertEqual(expected_grad.to_dense(), x2.grad.to('cuda:0').to_dense())
+        self.assertEqual(expected_grad.to_dense(), x2.grad.to(device).to_dense())
         self.assertEqual(None, x1.grad)
 
-    @onlyCUDA
-    def test_cuda_empty(self, device):
+    @onlyAccelerator
+    def test_device_empty(self, device):
         def test_tensor(x):
             y = x.to(device)
             self.assertEqual(x.sparse_dim(), y.sparse_dim())
@@ -1061,6 +1471,7 @@ class TestSparse(TestSparseBase):
         test_shape(4, 3, [7, 7, 7, 3, 3, 3, 0])
         test_shape(4, 0, [0, 0, 7, 3, 3, 3, 0])
 
+    @skipIfTorchDynamo(msg="https://github.com/pytorch/pytorch/issues/184598")
     @coalescedonoff
     @dtypes(torch.double, torch.cdouble)
     @dtypesIfMPS(torch.float32, torch.complex64)
@@ -1117,8 +1528,8 @@ class TestSparse(TestSparseBase):
         test_shape(3, 0, [0, 0, 2])
 
     @coalescedonoff
-    @onlyCPU
     @dtypes(torch.double)
+    @dtypesIfMPS(torch.float32)
     def test_coalesce_transpose_mm(self, device, dtype, coalesced):
         def test_shape(di, dj, dk, nnz):
             x, _, _ = self._gen_sparse(2, nnz, [dj, di], dtype, device, coalesced)
@@ -1424,8 +1835,8 @@ class TestSparse(TestSparseBase):
         # more sophisticated algos
         run_test((10, 100, 100))
 
-    @onlyCPU
     @coalescedonoff
+    @dtypesIfMPS(torch.float32)
     @dtypes(torch.double, torch.cdouble)
     def test_index_select_parallelization(self, device, dtype, coalesced):
         """
@@ -1458,6 +1869,7 @@ class TestSparse(TestSparseBase):
     @coalescedonoff
     @dtypes(torch.double, torch.cdouble)
     @dtypesIfMPS(torch.float32, torch.complex64)
+    @deterministiconoff
     def test_mm(self, device, dtype, coalesced):
         def test_shape(di, dj, dk, nnz):
             x, _, _ = self._gen_sparse(2, nnz, [di, dj], dtype, device, coalesced)
@@ -1486,10 +1898,6 @@ class TestSparse(TestSparseBase):
         test_shape(10, 100, 0, 0)
         test_shape(10, 100, 0, 20)
 
-    @unittest.skipIf(
-        IS_WINDOWS and TEST_CUDA,
-        "bmm sparse-dense CUDA is not yet supported in Windows, at least up to CUDA 10.1"
-    )
     @coalescedonoff
     @dtypes(torch.double)
     @dtypesIfMPS(torch.float32)
@@ -1525,12 +1933,16 @@ class TestSparse(TestSparseBase):
         test_shape(10, 10, 100, 0, 20)
 
         a = torch.rand([10, 23, 32], dtype=dtype, device=device)
-        a[3] = torch.zeros(23, 32, dtype=dtype, device=device)
-        a[6] = torch.zeros(23, 32, dtype=dtype, device=device)
+        a[3].zero_()
+        a[6].zero_()
+        a[7].tril_()
+        a[8].zero_().diagonal().fill_(1)
         a = a.to_sparse()
         b = torch.rand([10, 32, 10], dtype=dtype, device=device)
-        b[4] = torch.zeros(32, 10, dtype=dtype, device=device)
-        b[6] = torch.zeros(32, 10, dtype=dtype, device=device)
+        b[4].zero_()
+        b[6].zero_()
+        b[7].tril_()
+        b[8].zero_().diagonal().fill_(1)
         ab = a.bmm(b)
         for mat_idx in range(ab.size(0)):
             ab_mat = ab[mat_idx]
@@ -1542,13 +1954,10 @@ class TestSparse(TestSparseBase):
         ).transpose(1, 2)
         self.assertEqual(ab, ab_traspose_check)
 
-    @onlyCUDA
+    @onlyAccelerator
     @coalescedonoff
     @dtypes(torch.double)
-    @unittest.skipIf(
-        IS_WINDOWS,
-        "bmm sparse-dense CUDA is not yet supported in Windows, at least up to CUDA 10.1"
-    )
+    @dtypesIfMPS(torch.float32)
     def test_bmm_deterministic(self, device, dtype, coalesced):
         def test_shape(num_mats, dim_i, dim_j, dim_k, nnz):
             a_list = []
@@ -1557,8 +1966,8 @@ class TestSparse(TestSparseBase):
                 a_list.append(self._gen_sparse(2, nnz, [dim_i, dim_j], dtype, device, coalesced)[0])
                 b_list.append(torch.randn([dim_j, dim_k], dtype=dtype, device=device))
 
-            a = torch.stack(a_list).cuda()
-            b = torch.stack(b_list).cuda()
+            a = torch.stack(a_list).to(device)
+            b = torch.stack(b_list).to(device)
             with DeterministicGuard(torch.are_deterministic_algorithms_enabled()):
                 torch.use_deterministic_algorithms(False)
                 ab_nondeterministic = torch.bmm(a, b)
@@ -1582,11 +1991,7 @@ class TestSparse(TestSparseBase):
         test_shape(10, 10, 100, 0, 20)
         test_shape(10, 10, 100, 0, 20)
 
-    @onlyCUDA
-    @unittest.skipIf(
-        IS_WINDOWS and TEST_CUDA,
-        "bmm sparse-dense CUDA is not yet supported in Windows, at least up to CUDA 10.1"
-    )
+    @onlyAccelerator
     def test_bmm_oob(self, device):
         # Targets an out of bounds error when the sparse tensor has no non-zero
         # values in the first batch dimension (#131977).
@@ -1595,7 +2000,7 @@ class TestSparse(TestSparseBase):
         # doesn't perform bounds checking, we need the error to cause an
         # illegal memory access (by indexing into unallocated memory) for the
         # test to fail.
-        torch.cuda.empty_cache()
+        torch.accelerator.empty_cache()
         indices = torch.tensor([[1], [0], [0]], device=device)
         values = torch.tensor([1.], device=device)
         a = torch.sparse_coo_tensor(indices, values, size=(2, 1, 1))
@@ -1603,108 +2008,47 @@ class TestSparse(TestSparseBase):
         ab = torch.bmm(a, b)
         self.assertEqual(ab, torch.zeros((2, 1, 1), device=device))
 
-    @onlyCUDA
-    @unittest.skipIf(
-        not IS_WINDOWS or not TEST_WITH_ROCM,
-        "this test ensures bmm sparse-dense CUDA gives an error when run on Windows with CUDA < 11.0"
-    )
+    @onlyAccelerator
     @dtypes(torch.double)
-    def test_bmm_windows_error(self, device, dtype):
-        a = torch.rand(2, 2, 2, dtype=dtype).to_sparse().cuda()
-        b = torch.rand(2, 2, 2, dtype=dtype).cuda()
-        with self.assertRaisesRegex(
-                RuntimeError,
-                "bmm sparse-dense CUDA is not supported on Windows with cuda before 11.0"):
-            ab = a.bmm(b)
+    @dtypesIfMPS(torch.float32)
+    def test_bmm_coo_row_index_alignment(self, device, dtype):
+        # See https://github.com/pytorch/pytorch/issues/167901
+        # cuSPARSE SpMV has a bug before cuda 13.1 which assumes
+        # 16-byte alignment for COO row index array.
+        batch = 5
+        nrows = 291105
 
-    @onlyCPU
-    @coalescedonoff
-    @dtypes(torch.double, torch.cdouble)
-    def test_saddmm(self, device, dtype, coalesced):
-        def test_shape(di, dj, dk, nnz):
-            x = self._gen_sparse(2, nnz, [di, dj], dtype, device, coalesced)[0]
-            t = self._gen_sparse(2, nnz, [di, dk], dtype, device, coalesced)[0]
-            y = torch.randn(dj, dk, dtype=dtype, device=device)
-            alpha = random.random()
-            beta = random.random()
+        m1 = torch.randn(batch, nrows, 1, device=device, dtype=dtype)
+        m2 = torch.randn(batch, 1, 1, device=device, dtype=dtype)
+        ref = torch.bmm(m1, m2)
 
-            res = torch.saddmm(t, x, y, beta=beta, alpha=alpha)
-            expected = torch.addmm(self.safeToDense(t), self.safeToDense(x), y, beta=beta, alpha=alpha)
-            self.assertEqual(self.safeToDense(res), expected)
+        m1_sparse = m1.to_sparse()
+        row_indices = m1_sparse.indices()[1]
+        del m1
 
-            res = torch.saddmm(t, x, y)
-            expected = torch.addmm(self.safeToDense(t), self.safeToDense(x), y)
-            self.assertEqual(self.safeToDense(res), expected)
+        # Row indices ptr for odd matrices should be 16-byte aligned
+        for i in range(1, batch, 2):
+            self.assertTrue(
+                (row_indices[i * nrows].data_ptr() % 16) == 0
+            )
+        # Row indices ptr for even matrices should be 8-byte aligned
+        for i in range(0, batch, 2):
+            self.assertTrue(
+                (row_indices[i * nrows].data_ptr() % 16) == 8
+            )
 
-            res = torch.smm(x, y)
-            expected = torch.mm(self.safeToDense(x), y)
-            self.assertEqual(self.safeToDense(res), expected)
-
-        test_shape(7, 5, 3, 20)
-        test_shape(1000, 100, 100, 20)
-        test_shape(3000, 64, 300, 20)
-        test_shape(0, 100, 100, 0)
-        test_shape(1000, 0, 100, 0)
-        test_shape(1000, 100, 0, 0)
-
-    @onlyCPU
-    @coalescedonoff
-    # adding a graph break before self.assertFalse(weight._indices().is_contiguous())
-    # makes the test pass so some existent sparse related bug
-    @skipIfTorchDynamo("skip")
-    @dtypes(torch.double, torch.cdouble)
-    def test_sspaddmm(self, device, dtype, coalesced):
-
-        def test_shape(di, dj, dk, nnz):
-            x = self._gen_sparse(2, nnz, [di, dj], dtype, device, coalesced)[0]
-            t = self._gen_sparse(2, nnz, [di, dk], dtype, device, coalesced)[0]
-            y = torch.randn(dj, dk, dtype=dtype, device=device)
-            alpha = random.random()
-            beta = random.random()
-
-            res = t.sspaddmm(x, y, beta=beta, alpha=alpha)
-            expected = torch.addmm(self.safeToDense(t), self.safeToDense(x), y, beta=beta, alpha=alpha)
-            self.assertEqual(self.safeToDense(res), expected)
-
-            res = t.sspaddmm(x, y)
-            expected = torch.addmm(self.safeToDense(t), self.safeToDense(x), y)
-            self.assertEqual(self.safeToDense(res), expected)
-
-        test_shape(7, 5, 3, 20)
-        test_shape(1000, 100, 100, 20)
-        test_shape(3000, 64, 300, 20)
-        test_shape(0, 100, 100, 0)
-        test_shape(1000, 0, 100, 0)
-        test_shape(1000, 100, 0, 0)
-
-        # Test code from issue https://github.com/pytorch/pytorch/issues/45113
-        batch_size, input_size, hidden_size = 5, 3, 7
-
-        # Create coalesced sparse tensor with non-contiguous indices
-        weight = torch.randn(hidden_size, input_size, dtype=dtype, device=device).to_sparse()
-        self.assertTrue(weight.is_coalesced())
-        non_contig_indices = weight.indices().mT.contiguous().mT
-        weight = torch.sparse_coo_tensor(
-            indices=non_contig_indices, values=weight.values(), size=weight.shape)
-        weight._coalesced_(True)
-        self.assertFalse(weight._indices().is_contiguous())
-        # Create un/coalesced sparse tensor
-        bias = torch.randn((hidden_size, 1), dtype=dtype, device=device).to_sparse()
-        bias = torch.cat([bias] * batch_size, dim=1)
-
-        if coalesced:
-            bias = bias.coalesce()
-
-        x = torch.randn(input_size, batch_size, dtype=dtype, device=device)
-        res = bias.sspaddmm(weight, x)
-
-        true_result = (bias.to_dense() + torch.matmul(weight.to_dense(), x)).to_sparse()
-        self.assertEqual(self.safeToDense(res), self.safeToDense(true_result))
+        res = torch.bmm(m1_sparse, m2)
+        self.assertEqual(ref, res)
 
     @coalescedonoff
     @precisionOverride({torch.bfloat16: 5e-2, torch.float16: 5e-2})
     @dtypes(torch.double, torch.cdouble, torch.bfloat16, torch.float16)
     @dtypesIfMPS(torch.float32, torch.complex64, torch.bfloat16, torch.float16)
+    @decorateIf(
+        unittest.skip('addmm_sparse_cuda is not implemented for BFloat16 and Half'),
+        lambda p: (p['dtype'] is torch.bfloat16 or p['dtype'] is torch.float16) and p['device'].startswith('cuda'),
+    )
+    @deterministiconoff
     def test_sparse_addmm(self, device, dtype, coalesced):
         if (dtype is torch.bfloat16 or dtype is torch.float16) and device.startswith("cuda"):
             self.skipTest('addmm_sparse_cuda is not implemented for BFloat16 and Half')
@@ -1747,6 +2091,7 @@ class TestSparse(TestSparseBase):
     @dtypes(torch.double)
     @dtypesIfMPS(torch.float32)
     @unittest.skipIf(TEST_WITH_CROSSREF, "generator unsupported triggers assertion error")
+    @deterministiconoff
     def test_sparse_mm(self, device, dtype, coalesced):
         def test_shape(d1, d2, d3, nnz, transposed):
             if transposed:
@@ -1767,25 +2112,32 @@ class TestSparse(TestSparseBase):
         test_shape(7, 8, 9, 20, False)
         test_shape(7, 8, 9, 20, True)
 
+    @unittest.skipIf(IS_LINUX or IS_MACOS or TEST_WITH_ROCM or IS_WINDOWS, "https://github.com/pytorch/pytorch/issues/174389")
     @coalescedonoff
     @dtypes(torch.double)
     @dtypesIfMPS(torch.float32)
     @unittest.skipIf(TEST_WITH_CROSSREF, "generator unsupported triggers assertion error")
     @gradcheck_semantics()
     def test_sparse_mul(self, device, dtype, coalesced, gradcheck):
+        # check_batched_grad=False: slow gradcheck's batched/vmap Jacobian
+        # path calls aten::view which is unsupported for sparse tensors.
         # https://github.com/pytorch/pytorch/issues/79914
         a = torch.tensor([[0., 1]], dtype=dtype, device=device).to_sparse().requires_grad_(True)
         b = torch.tensor([[0., 1]], dtype=dtype, device=device).to_sparse().requires_grad_(True)
-        gradcheck(lambda x, y: torch.sparse.sum(x * y).to_dense(masked_grad=gradcheck.masked), [a, b])
+        gradcheck(
+            lambda x, y: torch.sparse.sum(x * y).to_dense(masked_grad=gradcheck.masked),
+            [a, b],
+            check_batched_grad=False,
+        )
 
         def test_shape(sparse_dims, nnz, with_shape):
             a = self._gen_sparse(sparse_dims, nnz, with_shape, dtype, device, coalesced)[0].requires_grad_(True)
             b = self._gen_sparse(sparse_dims, nnz, with_shape, dtype, device, coalesced)[0].requires_grad_(True)
 
             self.assertEqual((a * b).to_dense(), a.to_dense() * b.to_dense())
-            gradcheck(lambda x, y: (x * y).to_dense(), [a, b])
+            gradcheck(lambda x, y: (x * y).to_dense(), [a, b], check_batched_grad=False)
             # Issues with 0-dim indices/values
-            gradcheck(lambda x, y: torch.sparse.sum(x * y).to_dense(), [a, b], masked=True)
+            gradcheck(lambda x, y: torch.sparse.sum(x * y).to_dense(), [a, b], masked=True, check_batched_grad=False)
 
         test_shape(2, 3, [2, 3, 4, 5])
         test_shape(2, 3, [2, 2, 0])
@@ -1921,34 +2273,41 @@ class TestSparse(TestSparseBase):
         self.assertEqual(res_fp32, res_bf16, atol=1e-2, rtol=0)
 
     @coalescedonoff
-    @expectedFailureMPSComplex
     @dtypes(torch.double, torch.cdouble)
     @dtypesIfMPS(torch.float32, torch.complex64)
     def test_norm(self, device, dtype, coalesced):
+        norm = torch.linalg.vector_norm
+
         def test_shape(sparse_dims, nnz, with_size):
             x, _, _ = self._gen_sparse(sparse_dims, nnz, with_size, dtype, device, coalesced)
-            y = x.coalesce()
-            self.assertEqual(x.norm(), y._values().norm())
+            all_dims = list(range(x.dim()))
+            dense = x.to_dense()
+            ref = norm(dense)
+            ref_keepdim = norm(dense, dim=all_dims, keepdim=True)
+            self.assertEqual(norm(x), ref)
+            self.assertEqual(norm(x, keepdim=True), ref_keepdim)
+            self.assertEqual(norm(x, dtype=dtype), ref)
+            # torch.norm reaches norm_sparse through a different wrapper
+            self.assertEqual(x.norm(2), ref)
+            self.assertEqual(x.norm(2, all_dims, keepdim=True), ref_keepdim)
+            self.assertEqual(x.norm(2, all_dims, False, dtype=dtype), ref)
 
         test_shape(3, 10, 100)
         test_shape(4, 10, [100, 100, 100, 5, 5, 5, 0])
         test_shape(4, 0, [0, 0, 100, 5, 5, 5, 0])
 
-        # Unsupported arguments should error
-        kwarg_error_pairs = [
-            ({'keepdim': True},
-             RuntimeError, r'norm_sparse currently does not support keepdim=True'),
-            ({'dim': 0},
-             RuntimeError, r'norm_sparse currently only supports full reductions'),
-            ({'dtype': torch.double, 'p': 'fro'},
-             ValueError, r'dtype argument is not supported in frobenius norm'),
-            ({'dtype': torch.double, 'p': 0},
-             RuntimeError, r"norm_sparse currently does not support 'dtype' argument")
-        ]
         x = self._gen_sparse(3, 10, 100, dtype, device, coalesced)[0]
-        for kwargs, err, msg in kwarg_error_pairs:
-            with self.assertRaisesRegex(err, msg):
-                x.norm(**kwargs)
+        with self.assertRaisesRegex(RuntimeError, "only supports full reductions"):
+            norm(x, dim=0)
+
+        with self.assertRaisesRegex(RuntimeError, "floating point or complex"):
+            norm(x, dtype=torch.int32)
+        wrong_domain = torch.float64 if dtype.is_complex else torch.complex128
+        with self.assertRaisesRegex(RuntimeError, "dtype should be"):
+            norm(x, dtype=wrong_domain)
+        narrower = torch.complex32 if dtype.is_complex else torch.float16
+        with self.assertRaisesRegex(RuntimeError, "without narrowing"):
+            norm(x, dtype=narrower)
 
     @coalescedonoff
     @dtypes(torch.double)
@@ -2458,7 +2817,8 @@ class TestSparse(TestSparseBase):
             self.assertTrue(result.layout == torch.strided)
 
         with self.assertRaisesRegex(
-            RuntimeError, r"Could not run 'aten::empty_strided' with arguments from the 'Sparse(CPU|CUDA|MPS)' backend"
+            RuntimeError,
+            rf"Could not run 'aten::empty_strided' with arguments from the 'Sparse({torch.device(device).type.upper()})' backend",
         ):
             dense_tensor = sparse_tensor.to_dense()
             result = torch.empty_like(dense_tensor, layout=torch.sparse_coo)
@@ -2804,7 +3164,7 @@ class TestSparse(TestSparseBase):
 
         self.assertFalse(z._indices().numel() != 2 and z.is_coalesced())
 
-    @onlyCUDA
+    @onlyAccelerator
     def test_storage_not_null(self, device):
         x = torch.sparse_coo_tensor((2,), dtype=torch.float32, device=device)
         self.assertNotEqual(x.get_device(), -1)
@@ -2812,9 +3172,9 @@ class TestSparse(TestSparseBase):
         x = torch.sparse_coo_tensor((2, 0), dtype=torch.float32, device=device)
         self.assertNotEqual(x.get_device(), -1)
 
-    @onlyCUDA
+    @onlyAccelerator
     @deviceCountAtLeast(2)
-    def test_same_gpu(self, devices):
+    def test_same_device(self, devices):
         def check_device(x, device_id):
             self.assertEqual(x.get_device(), device_id)
             self.assertEqual(x._values().get_device(), device_id)
@@ -2838,29 +3198,32 @@ class TestSparse(TestSparseBase):
         x = self.sparse_empty(3, 0, device=1)
         check_device(x, 1)
 
-    def _test_new_device(self, size, device=torch.cuda):
-        with torch.cuda.device(device):
-            x = torch.sparse_coo_tensor(size, device='cuda', dtype=torch.float64)
-        self.assertEqual(x.get_device(), device)
+    def _test_new_device(self, size, device):
+        x = torch.sparse_coo_tensor(size, device=device, dtype=torch.float64)
+        should_be_device = torch.device(device)
+        self.assertEqual(x.device.type, should_be_device.type)
+        self.assertEqual(x.get_device(), should_be_device.index)
         x1 = x.new()
         x2 = x.new(2, 3)
-        self.assertEqual(x1.get_device(), device)
-        self.assertEqual(x2.get_device(), device)
+        self.assertEqual(x1.get_device(), should_be_device.index)
+        self.assertEqual(x2.get_device(), should_be_device.index)
 
-    @onlyCUDA
-    def test_new_device_single_gpu(self):
-        self._test_new_device((), 0)
-        self._test_new_device((30, 20), 0)
-        self._test_new_device((30, 20, 10), 0)
-        self._test_new_device((30, 20, 10, 0), 0)
+    @onlyAccelerator
+    @skipIfMPS
+    def test_new_device_single_device(self, device):
+        self._test_new_device((), device)
+        self._test_new_device((30, 20), device)
+        self._test_new_device((30, 20, 10), device)
+        self._test_new_device((30, 20, 10, 0), device)
 
-    @onlyCUDA
-    @unittest.skipIf(not TEST_MULTIGPU, "only one GPU detected")
-    def test_new_device_multi_gpu(self):
-        self._test_new_device((), 1)
-        self._test_new_device((30, 20), 1)
-        self._test_new_device((30, 20, 10), 1)
-        self._test_new_device((30, 20, 10, 0), 1)
+    @onlyAccelerator
+    @deviceCountAtLeast(2)
+    def test_new_device_multi_device(self, devices):
+        secondary_device = devices[1]
+        self._test_new_device((), secondary_device)
+        self._test_new_device((30, 20), secondary_device)
+        self._test_new_device((30, 20, 10), secondary_device)
+        self._test_new_device((30, 20, 10, 0), secondary_device)
 
     @coalescedonoff
     @dtypes(torch.double, torch.cdouble)
@@ -2879,7 +3242,8 @@ class TestSparse(TestSparseBase):
         test_shape(3, 10, 100)
         test_shape(3, 0, [100, 100, 0])
 
-    @onlyCPU  # not really, but we only really want to run this once
+    @onlyAccelerator
+    @skipIfMPS
     @dtypes(torch.float64, torch.float32, torch.float16, torch.cfloat, torch.cdouble)
     def test_factory(self, device, dtype):
         for test_empty_tensor in [True, False]:
@@ -2892,33 +3256,26 @@ class TestSparse(TestSparseBase):
             for include_size in [True, False]:
                 for use_tensor_idx in [True, False]:
                     for use_tensor_val in [True, False]:
-                        for use_cuda in ([False] if not torch.cuda.is_available() else [True, False]):
-                            # have to include size with cuda sparse tensors
-                            include_size = include_size or use_cuda
-                            long_dtype = torch.int64
-                            device = torch.device('cpu') if not use_cuda else \
-                                torch.device(torch.cuda.device_count() - 1)
-                            indices = torch.tensor(([0], [2]), dtype=long_dtype) if use_tensor_idx else ([0], [2])
-                            if test_empty_tensor:
-                                values = torch.empty(1, 0).to(dtype)
-                            else:
-                                if use_tensor_val:
-                                    values = torch.tensor([1.], dtype=dtype)
-                                else:
-                                    values = 1.
-                            if include_size:
-                                sparse_tensor = torch.sparse_coo_tensor(indices, values, size, dtype=dtype,
-                                                                        device=device, requires_grad=True)
-                            else:
-                                sparse_tensor = torch.sparse_coo_tensor(indices, values, dtype=dtype,
-                                                                        device=device, requires_grad=True)
-                            self.assertEqual(indices, sparse_tensor._indices())
-                            self.assertEqual(values, sparse_tensor._values())
-                            self.assertEqual(size if include_size else default_size, sparse_tensor.size())
-                            self.assertEqual(dtype, sparse_tensor.dtype)
-                            if use_cuda:
-                                self.assertEqual(device, sparse_tensor._values().device)
-                            self.assertEqual(True, sparse_tensor.requires_grad)
+                        include_size = include_size or torch.device(device).type != "cpu"
+                        indices = torch.tensor(([0], [2]), dtype=torch.int64) if use_tensor_idx else ([0], [2])
+                        if test_empty_tensor:
+                            values = torch.empty(1, 0, dtype=dtype)
+                        elif use_tensor_val:
+                            values = torch.tensor([1.], dtype=dtype)
+                        else:
+                            values = 1.
+                        if include_size:
+                            sparse_tensor = torch.sparse_coo_tensor(indices, values, size, dtype=dtype,
+                                                                    device=device, requires_grad=True)
+                        else:
+                            sparse_tensor = torch.sparse_coo_tensor(indices, values, dtype=dtype,
+                                                                    device=device, requires_grad=True)
+                        self.assertEqual(indices, sparse_tensor._indices())
+                        self.assertEqual(values, sparse_tensor._values())
+                        self.assertEqual(size if include_size else default_size, sparse_tensor.size())
+                        self.assertEqual(dtype, sparse_tensor.dtype)
+                        self.assertEqual(torch.device(device), sparse_tensor._values().device)
+                        self.assertTrue(sparse_tensor.requires_grad)
 
     @dtypes(torch.double, torch.cdouble)
     @dtypesIfMPS(torch.float32, torch.complex64)
@@ -3027,7 +3384,7 @@ class TestSparse(TestSparseBase):
         with self.assertRaisesRegex(RuntimeError, "values has incorrect size"):
             torch.sparse_coo_tensor(indices, values, sizes)
 
-    @onlyCPU
+    @onlyAccelerator
     @dtypes(torch.float16, torch.float32, torch.float64, torch.cfloat, torch.cdouble, torch.int64)
     def test_factory_type_inference(self, device, dtype):
         t = torch.sparse_coo_tensor(torch.tensor(([0], [2])), torch.tensor([1.], dtype=dtype))
@@ -3044,18 +3401,16 @@ class TestSparse(TestSparseBase):
         t = torch.sparse_coo_tensor(torch.tensor(([0], [2])), torch.LongTensor(1, 0))
         self.assertEqual(torch.int64, t.dtype)
 
-    @onlyCUDA
+    @onlyAccelerator
     def test_factory_device_type_inference(self, device):
-        # both indices/values are CUDA
-
-        cpu_cuda = ('cpu', 'cuda')
-        cpu_cuda_none = cpu_cuda + (None,)
-        for indices_device, values_device, device in itertools.product(cpu_cuda,
-                                                                       cpu_cuda,
-                                                                       cpu_cuda_none):
+        cpu_device = ('cpu', device)
+        cpu_device_none = cpu_device + (None,)
+        for indices_device, values_device, device in itertools.product(cpu_device,
+                                                                       cpu_device,
+                                                                       cpu_device_none):
             indices = torch.tensor(([0], [2]), device=indices_device)
             values = torch.tensor([1.], device=values_device)
-            empty_values = torch.empty(1, 0).to(values_device)
+            empty_values = torch.empty(1, 0, device=values_device)
             shape = (1, 3)
             empty_shape = (1, 3, 0)
             if device is None and indices_device != values_device:
@@ -3066,11 +3421,12 @@ class TestSparse(TestSparseBase):
             else:
                 t = torch.sparse_coo_tensor(indices, values, shape, device=device)
                 t_empty = torch.sparse_coo_tensor(indices, empty_values, empty_shape, device=device)
-                should_be_cuda = (device == 'cuda' or (device is None and values_device == 'cuda'))
-                self.assertEqual(should_be_cuda, t.is_cuda)
-                self.assertEqual(t.is_cuda, t_empty.is_cuda)
+                should_be_device = values_device if device is None else device
+                self.assertEqual(torch.device(should_be_device).type, t.device.type)
+                self.assertEqual(t.device.type, t_empty.device.type)
 
-    @onlyCPU
+    @onlyAccelerator
+    @skipIfMPS
     def test_factory_copy(self, device):
         def test_tensor(indices, values, indices_equal, values_equal):
             sparse_tensor = torch.sparse_coo_tensor(indices, values, dtype=torch.float64, device=device)
@@ -3084,72 +3440,71 @@ class TestSparse(TestSparseBase):
                 self.assertNotEqual(values.data_ptr(), sparse_tensor._values().data_ptr())
 
         # both correct
-        indices = torch.tensor(([0], [2]), dtype=torch.int64)
-        values = torch.tensor([1.], dtype=torch.float64)
+        indices = torch.tensor(([0], [2]), dtype=torch.int64, device=device)
+        values = torch.tensor([1.], dtype=torch.float64, device=device)
         test_tensor(indices, values, True, True)
 
-        indices = torch.tensor(([0], [2]), dtype=torch.int64)
-        values = torch.DoubleTensor(1, 0)
+        indices = torch.tensor(([0], [2]), dtype=torch.int64, device=device)
+        values = torch.DoubleTensor(1, 0).to(device)
         test_tensor(indices, values, True, True)
 
         # only indices correct
-        indices = torch.tensor(([0], [2]), dtype=torch.int64)
-        values = torch.tensor([1.], dtype=torch.float32)
+        indices = torch.tensor(([0], [2]), dtype=torch.int64, device=device)
+        values = torch.tensor([1.], dtype=torch.float32, device=device)
         test_tensor(indices, values, True, False)
 
-        indices = torch.tensor(([0], [2]), dtype=torch.int64)
-        values = torch.tensor([1.], dtype=torch.float16)
+        indices = torch.tensor(([0], [2]), dtype=torch.int64, device=device)
+        values = torch.tensor([1.], dtype=torch.float16, device=device)
         test_tensor(indices, values, True, False)
 
-        indices = torch.tensor(([0], [2]), dtype=torch.int64)
-        values = torch.FloatTensor(1, 0)
+        indices = torch.tensor(([0], [2]), dtype=torch.int64, device=device)
+        values = torch.FloatTensor(1, 0).to(device)
         test_tensor(indices, values, True, True)  # An empty tensor's data_ptr is always equal to 0
 
         # only values correct
-        indices = torch.tensor(([0], [2]), dtype=torch.int32)
-        values = torch.tensor([1.], dtype=torch.float64)
+        indices = torch.tensor(([0], [2]), dtype=torch.int32, device=device)
+        values = torch.tensor([1.], dtype=torch.float64, device=device)
         test_tensor(indices, values, False, True)
 
-        indices = torch.tensor(([0], [2]), dtype=torch.int32)
-        values = torch.DoubleTensor(1, 0)
+        indices = torch.tensor(([0], [2]), dtype=torch.int32, device=device)
+        values = torch.DoubleTensor(1, 0).to(device)
         test_tensor(indices, values, False, True)
 
         # neither correct
-        indices = torch.tensor(([0], [2]), dtype=torch.int32)
-        values = torch.tensor([1.], dtype=torch.float32)
+        indices = torch.tensor(([0], [2]), dtype=torch.int32, device=device)
+        values = torch.tensor([1.], dtype=torch.float32, device=device)
         test_tensor(indices, values, False, False)
 
-        indices = torch.tensor(([0], [2]), dtype=torch.int32)
-        values = torch.FloatTensor(1, 0)
+        indices = torch.tensor(([0], [2]), dtype=torch.int32, device=device)
+        values = torch.FloatTensor(1, 0).to(device)
         test_tensor(indices, values, False, True)  # An empty tensor's data_ptr is always equal to 0
 
         # complex support
-        indices = torch.tensor(([0], [2]), dtype=torch.int64)
+        indices = torch.tensor(([0], [2]), dtype=torch.int64, device=device)
         values = make_tensor([1, ], dtype=torch.cdouble, device=device)
         test_tensor(indices, values, True, False)
 
-        indices = torch.tensor(([0], [2]), dtype=torch.int32)
+        indices = torch.tensor(([0], [2]), dtype=torch.int32, device=device)
         values = make_tensor([1, 1], dtype=torch.cdouble, device=device)
         test_tensor(indices, values, False, False)
 
-    @onlyCPU  # just run once, we test both cpu and cuda
+    @onlyAccelerator
     def test_legacy_new_device(self, device):
         i = torch.tensor([[0, 1, 1], [2, 0, 2]])
         v = torch.tensor([3., 4., 5.])
         size = torch.Size([2, 3])
 
         x = torch.sparse_coo_tensor(i, v, size, device='cpu')
-        self.assertRaises(RuntimeError, lambda: x.new(device='cuda'))
-        self.assertRaises(RuntimeError, lambda: x.new(i, v, device='cuda'))
-        self.assertRaises(RuntimeError, lambda: x.new(i, v, size, device='cuda'))
-        self.assertRaises(RuntimeError, lambda: x.new(torch.Size([2, 3, 4]), device='cuda'))
+        self.assertRaises(RuntimeError, lambda: x.new(device=device))
+        self.assertRaises(RuntimeError, lambda: x.new(i, v, device=device))
+        self.assertRaises(RuntimeError, lambda: x.new(i, v, size, device=device))
+        self.assertRaises(RuntimeError, lambda: x.new(torch.Size([2, 3, 4]), device=device))
 
-        if torch.cuda.is_available():
-            x = torch.sparse_coo_tensor(i, v, size, device='cuda')
-            self.assertRaises(RuntimeError, lambda: x.new(device='cpu'))
-            self.assertRaises(RuntimeError, lambda: x.new(i, v, device='cpu'))
-            self.assertRaises(RuntimeError, lambda: x.new(i, v, size, device='cpu'))
-            self.assertRaises(RuntimeError, lambda: x.new(torch.Size([2, 3, 4]), device='cpu'))
+        x = torch.sparse_coo_tensor(i, v, size, device=device)
+        self.assertRaises(RuntimeError, lambda: x.new(device='cpu'))
+        self.assertRaises(RuntimeError, lambda: x.new(i, v, device='cpu'))
+        self.assertRaises(RuntimeError, lambda: x.new(i, v, size, device='cpu'))
+        self.assertRaises(RuntimeError, lambda: x.new(torch.Size([2, 3, 4]), device='cpu'))
 
     def test_legacy_new(self, device):
         i = torch.tensor([[0, 1, 1], [2, 0, 2]])
@@ -3163,12 +3518,10 @@ class TestSparse(TestSparseBase):
         self.assertEqual(torch.sparse_coo, s.new(torch.Size([2, 3])).layout)
         self.assertRaises(TypeError, lambda: s.new([6]))
 
-    @onlyCPU  # not really, but we only really want to run this once
+    @skipIfMPS
     def test_dtypes(self, device):
         all_sparse_dtypes = all_types_and_complex_and(torch.half, torch.bool, torch.bfloat16)
-        do_test_dtypes(self, all_sparse_dtypes, torch.sparse_coo, torch.device('cpu'))
-        if torch.cuda.is_available():
-            do_test_dtypes(self, all_sparse_dtypes, torch.sparse_coo, torch.device('cuda:0'))
+        do_test_dtypes(self, all_sparse_dtypes, torch.sparse_coo, torch.device(device))
 
     def _test_empty_full(self, device, dtype, requires_grad):
         shape = (2, 3)
@@ -3179,8 +3532,8 @@ class TestSparse(TestSparseBase):
             self.assertIs(dtype, tensor.dtype)
             self.assertIs(layout, tensor.layout)
             self.assertEqual(tensor.requires_grad, requires_grad)
-            if tensor.is_cuda and device is not None:
-                self.assertEqual(device, tensor.device)
+            if device is not None:
+                self.assertEqual(torch.device(device), tensor.device)
             if value is not None:
                 fill = tensor.empty(shape, dtype=dtype).fill_(value)
                 self.assertEqual(tensor, fill)
@@ -3199,17 +3552,20 @@ class TestSparse(TestSparseBase):
         check_value(torch.empty_like(v, dtype=int64_dtype, layout=layout, device=device, requires_grad=False),
                     dtype=int64_dtype, requires_grad=False)
 
-    @onlyCPU  # not really, but we only really want to run this once
+    @skipIfMPS
     @dtypes(*all_types_and_complex_and(torch.half, torch.bool, torch.bfloat16))
     @parametrize('requires_grad', (True, False))
+    @decorateIf(
+        unittest.skip('requires_grad=True requires a floating point or complex dtype'),
+        lambda p: p['requires_grad'] and (not (p['dtype'].is_floating_point or p['dtype'].is_complex)),
+    )
     def test_empty_full(self, device, dtype, requires_grad):
         if requires_grad and not (dtype.is_floating_point or dtype.is_complex):
             self.skipTest(f'requires_grad==True requires float or complex dtype, got {dtype}')
 
+        self._test_empty_full("cpu", dtype, requires_grad)
+        self._test_empty_full(None, dtype, requires_grad)
         self._test_empty_full(device, dtype, requires_grad)
-        if torch.cuda.is_available():
-            self._test_empty_full(None, dtype, requires_grad)
-            self._test_empty_full(torch.device('cuda:0'), dtype, requires_grad)
 
     def test_is_sparse(self, device):
         x = torch.randn(3, 3)
@@ -3332,12 +3688,14 @@ class TestSparse(TestSparseBase):
             torch.sparse_coo_tensor(([0, 1],), torch.empty(2, 0), (4, 0), device=device).is_nonzero()
         self.assertTrue(torch.sparse_coo_tensor(([0],), 2.3 - 4.5j, (1,), dtype=torch.cfloat, device=device)
                         .is_nonzero())
-        self.assertTrue(torch.sparse_coo_tensor(([0],), 2.3 - 4.5j, (1,), dtype=torch.cdouble, device=device)
-                        .is_nonzero())
+        if device != 'mps:0':
+            self.assertTrue(torch.sparse_coo_tensor(([0],), 2.3 - 4.5j, (1,), dtype=torch.cdouble, device=device)
+                            .is_nonzero())
         self.assertFalse(torch.sparse_coo_tensor(([0],), 0. + 0j, (1,), dtype=torch.cfloat, device=device)
                          .is_nonzero())
-        self.assertFalse(torch.sparse_coo_tensor(([0],), 0. + 0j, (1,), dtype=torch.cdouble, device=device)
-                         .is_nonzero())
+        if device != 'mps:0':
+            self.assertFalse(torch.sparse_coo_tensor(([0],), 0. + 0j, (1,), dtype=torch.cdouble, device=device)
+                             .is_nonzero())
 
     @dtypes(torch.double, torch.cdouble)
     @dtypesIfMPS(torch.float32, torch.complex64)
@@ -3382,6 +3740,7 @@ class TestSparse(TestSparseBase):
         self.assertEqual(list(t.coalesce().indices().size()), [2, 1])
         self.assertEqual(list(t.coalesce().values().size()), [1, 3])
 
+    @skipIfTorchDynamo(msg="https://github.com/pytorch/pytorch/issues/182816")
     @coalescedonoff
     @dtypes(torch.double)
     @dtypesIfMPS(torch.float32)
@@ -3462,12 +3821,6 @@ class TestSparse(TestSparseBase):
         self.assertRaisesRegex(RuntimeError, 'Sparse floor division requires',
                                lambda: torch.tensor(1., device=device).to_sparse()
                                // torch.tensor(1., device=device).to_sparse())
-
-    @unittest.skipIf(not TEST_NUMPY, "Numpy not found")
-    @onlyCPU
-    def test_sparse_to_numpy(self, device):
-        t = torch.sparse_coo_tensor(torch.tensor(([0, 0], [2, 0])), torch.tensor([1, 4]))
-        self.assertRaises(TypeError, lambda: t.numpy())
 
     @coalescedonoff
     @dtypes(torch.double)
@@ -3784,15 +4137,14 @@ class TestSparse(TestSparseBase):
         gradcheck(lambda x: func(x, 0).to_dense(), (t,), masked=True)
 
 
+    @skipIfTorchDynamo(msg="https://github.com/pytorch/pytorch/issues/183435")
     @dtypes(torch.double, torch.float)
-    @dtypesIfMPS(torch.float32)
     @unittest.skipIf(TEST_WITH_CROSSREF, "generator unsupported triggers assertion error")
     def test_softmax_zero_nnz(self, device, dtype):
         self._check_zero_nnz_softmax_op(torch.sparse.softmax, 1, device, dtype)
         self._check_zero_nnz_softmax_op(torch.sparse.softmax, 10, device, dtype)
 
     @dtypes(torch.double, torch.float)
-    @dtypesIfMPS(torch.float32)
     @unittest.skipIf(TEST_WITH_CROSSREF, "generator unsupported triggers assertion error")
     def test_log_softmax_zero_nnz(self, device, dtype):
         self._check_zero_nnz_softmax_op(torch.sparse.log_softmax, 1, device, dtype)
@@ -3809,6 +4161,8 @@ class TestSparse(TestSparseBase):
         self.assertEqual(out, out_double.to(dtype=dtype))
 
     # TODO: Check after why ROCm's cusparseXcsrgemm2Nnz function doesn't return the same nnz value as CUDA
+    @skipIfTorchDynamo(msg="https://github.com/pytorch/pytorch/issues/182600")
+    @skipIfTorchDynamo(msg="https://github.com/pytorch/pytorch/issues/184329")
     @coalescedonoff
     @dtypes(*floating_and_complex_types())
     @dtypesIfMPS(*all_mps_types())
@@ -3818,6 +4172,7 @@ class TestSparse(TestSparseBase):
                                       *[torch.complex128]
                                       if CUSPARSE_SPMM_COMPLEX128_SUPPORTED or HIPSPARSE_SPMM_COMPLEX128_SUPPORTED
                                       else []))
+    @dtypesIfXPU(*floating_types_and(torch.half, torch.bfloat16, torch.complex64, torch.complex128))
     @unittest.skipIf(TEST_WITH_CROSSREF, "not working with fake tensor")
     @precisionOverride({torch.bfloat16: 1e-2, torch.float16: 1e-2, torch.complex64: 1e-2, torch.float32: 1e-2})
     def test_sparse_matmul(self, device, dtype, coalesced):
@@ -4053,6 +4408,19 @@ class TestSparse(TestSparseBase):
                 check(self, x, y)
                 # TODO: uncomment once supported
                 # check_autograd(x, y)
+                if sparse_dim:
+                    x0 = self._gen_sparse(sparse_dim, 0, (0,) + sub_shape[1:], dtype, device, coalesced)[0]
+                    y0 = self._gen_sparse(sparse_dim, 0, (0,) + new_shape[1:], dtype, device, coalesced)[0]
+                    check(self, x0, y0)
+
+        # prod(sparse sizes) overflows int32
+        i = torch.tensor([[0, 1], [0, 1]], device=device)
+        v = make_tensor((2, 3), dtype=dtype, device=device)
+        x = torch.sparse_coo_tensor(i, v, (2**16, 2**16, 3))
+        y = torch.sparse_coo_tensor(i, v[:, :1], (2**16, 2**16, 1))
+        res = (x * y).coalesce()
+        self.assertEqual(res.indices(), i)
+        self.assertEqual(res.values(), v * v[:, :1])
 
     @coalescedonoff
     @expectedFailureMPS
@@ -4144,109 +4512,6 @@ class TestSparse(TestSparseBase):
             check(self, s, d)
             check_empty(shape, nnz, sub_shape, coalesced)
 
-    @unittest.skipIf(not TEST_NUMPY, "NumPy is not available")
-    @onlyCPU
-    @dtypes(*all_types_and_complex_and(torch.bool))
-    def test_sparse_spdiags(self, device, dtype):
-
-        make_diags = functools.partial(make_tensor, dtype=dtype, device=device)
-        make_offsets = functools.partial(torch.tensor, dtype=torch.long, device=device)
-
-        if TEST_SCIPY:
-            def reference(diags, offsets, shape):
-                return scipy.sparse.spdiags(diags, offsets, *shape).toarray()
-
-        else:
-            def reference(diags, offsets, shape):
-                result = torch.zeros(shape, dtype=dtype, device=device)
-                for i, off in enumerate(offsets):
-                    res_view = result.diagonal(off)
-                    data = diags[i]
-                    if off > 0:
-                        data = data[off:]
-
-                    m = min(res_view.shape[0], data.shape[0])
-                    res_view[:m] = data[:m]
-                return result
-
-        def check_valid(diags, offsets, shape, layout=None):
-            ref_out = reference(diags, offsets, shape)
-            out = torch.sparse.spdiags(diags, offsets, shape, layout=layout)
-            if layout is None:
-                ex_layout = torch.sparse_coo
-            else:
-                ex_layout = layout
-            out_dense = out.to_dense()
-            self.assertTrue(out.layout == ex_layout, f"Output layout {out.layout} expected {ex_layout}")
-            self.assertEqual(out_dense, ref_out, f"Result:\n{out_dense} does not match reference:\n{ref_out}")
-
-        def check_invalid(args, error):
-            with self.assertRaisesRegex(RuntimeError, error):
-                torch.sparse.spdiags(*args)
-
-        def valid_cases():
-            # some normal cases
-            yield (make_diags((1, 5)), make_offsets([0]), (5, 5))
-            yield (make_diags((3, 3)), make_offsets([-1, 0, 1]), (4, 4))
-            # zero-dimension shapes (regression test for issue #171505)
-            yield (make_diags((1, 3)), make_offsets([0]), (0, 4))
-            yield (make_diags((1, 3)), make_offsets([0]), (4, 0))
-            yield (make_diags((1, 3)), make_offsets([0]), (0, 0))
-            yield (make_diags((1, 3)), make_offsets([0]), (0, 4), torch.sparse_csr)
-            yield (make_diags((1, 3)), make_offsets([0]), (0, 4), torch.sparse_csc)
-            # non-contiguous diags
-            yield (make_diags((5, 4), noncontiguous=True), make_offsets([-1, 1, 0, 2, -2]), (5, 5))
-            # non-contiguous offsets
-            yield (make_diags((3, 4)), make_offsets([1, -1, 0, -2, 2])[::2], (5, 5))
-            # non-contiguous diags + offsets
-            yield (make_diags((3, 4), noncontiguous=True), make_offsets([1, -1, 0, -2, 2])[::2], (5, 5))
-            # correct dimensionality, 2d, 2d , and shapes match, but the number of diagonals is zero
-            yield (make_diags((0, 3)), make_offsets([]), (3, 3))
-            # forward rotation of upper diagonals
-            yield (make_diags((3, 8)), make_offsets([1, 2, 3]), (4, 4))
-            # rotation exausts input space to read from
-            yield (make_diags((2, 3)), make_offsets([2, 1]), (3, 3))
-            # Simple cases repeated with special output format
-            yield (make_diags((1, 5)), make_offsets([0]), (5, 5), torch.sparse_csc)
-            yield (make_diags((3, 3)), make_offsets([-1, 0, 1]), (4, 4), torch.sparse_csr)
-            # vector diags
-            yield (make_diags((3, )), make_offsets([1]), (4, 4))
-            # Scalar offset
-            yield (make_diags((1, 3)), make_offsets(2), (4, 4))
-            # offsets out of range
-            yield (make_diags((1, 3)), make_offsets([3]), (3, 3))
-            yield (make_diags((1, 3)), make_offsets([-3]), (3, 3))
-
-        for case in valid_cases():
-            check_valid(*case)
-
-        def invalid_cases():
-            yield (make_diags((1, 3)), make_offsets([0]), (3, 2, 3)), "Output shape must be 2d"
-            yield (make_diags((2, 3)), make_offsets([[1, 2], [0, 3]]), (3, 3)), "Offsets must be scalar or vector"
-            yield (make_diags((3, 2, 3)), make_offsets([0, 1, 2]), (4, 4)), "Diagonals must be vector or matrix"
-            yield (make_diags((3, 3)), make_offsets([-1, 0]), (3, 3)), \
-                r"Number of diagonals \(\d\) does not match the number of offsets \(\d\)"
-            yield (make_diags((5,)), make_offsets([0, 1, 2, 3, 4]), (3, 3)), \
-                r"Number of diagonals \(\d\) does not match the number of offsets \(\d\)"
-            yield (make_diags((2, 2)), make_offsets([-1, 0]), (2, 3), torch.strided), \
-                r"Only output layouts \(\w+, \w+, \w+\) are supported, got \w+"
-            yield (make_diags((2, 5)), make_offsets([0, 0]), (5, 5)), "Offset tensor contains duplicate values"
-            yield (make_diags((1, 5)), make_offsets([0]).to(torch.int32), (5, 5)), r"Offset Tensor must have dtype Long but got \w+"
-
-
-        for case, error_regex in invalid_cases():
-            check_invalid(case, error_regex)
-
-    def test_small_nnz_coalesced(self):
-        # creating a coo tensor with nnz == 0 is always coalesced
-        self.assertTrue(torch.sparse_coo_tensor([[], []], [], (2, 2)).is_coalesced())
-        # same for a coo tensor with only 1 nnz
-        self.assertTrue(torch.sparse_coo_tensor([[0], [0]], [1], (2, 2)).is_coalesced())
-        # two or more nnz coalesced is false as it can't be verified without an expensive check
-        self.assertFalse(torch.sparse_coo_tensor([[0, 0], [0, 0]], [1, 2], (2, 2)).is_coalesced())
-        # even if there are no duplicates
-        self.assertFalse(torch.sparse_coo_tensor([[0, 1], [0, 1]], [1, 2], (2, 2)).is_coalesced())
-
     @coalescedonoff
     @dtypes(*all_types_and_complex_and(torch.bool))
     @dtypesIfMPS(*all_mps_types())
@@ -4267,50 +4532,59 @@ class TestSparse(TestSparseBase):
 
 
 class TestSparseOneOff(TestCase):
-    @unittest.skipIf(not TEST_CUDA, 'CUDA not available')
-    def test_cuda_from_cpu(self):
+    hw_classification = HardwareClassification.ACCELERATOR
+
+    def test_device_from_cpu(self, device):
         with self.assertRaisesRegex(
                 RuntimeError,
                 "Expected all tensors to be on the same device"):
-            torch.sparse_coo_tensor(torch.zeros(1, 4).long().cuda(),
+            torch.sparse_coo_tensor(torch.zeros(1, 4).long().to(device),
                                     torch.randn(4, 4, 4),
                                     [3, 4, 4])
 
         with self.assertRaisesRegex(
                 RuntimeError,
                 "Expected all tensors to be on the same device"):
-            torch.sparse_coo_tensor(torch.zeros(1, 4).long().cuda(),
+            torch.sparse_coo_tensor(torch.zeros(1, 4).long().to(device),
                                     torch.randn(4, 4, 4, 0),
                                     [3, 4, 4, 0])
 
         with self.assertRaisesRegex(
                 RuntimeError,
                 "Expected all tensors to be on the same device"):
-            torch.sparse_coo_tensor(torch.empty(1, 0).long().cuda(),
+            torch.sparse_coo_tensor(torch.empty(1, 0).long().to(device),
                                     torch.randn(0, 4, 4, 0),
                                     [0, 4, 4, 0])
 
-    @unittest.skipIf(not TEST_CUDA, 'CUDA not available')
-    def test_cuda_sparse_cpu_dense_add(self):
+    def test_device_sparse_cpu_dense_add(self, device):
         x = torch.zeros(3, 4, 4)
-        sparse_y = torch.sparse_coo_tensor(torch.zeros(1, 4).long().cuda(),
-                                           torch.randn(4, 4, 4).cuda(),
+        sparse_y = torch.sparse_coo_tensor(torch.zeros(1, 4).long().to(device),
+                                           torch.randn(4, 4, 4).to(device),
                                            [3, 4, 4])
-        with self.assertRaisesRegex(RuntimeError, "add: expected 'self' to be a CUDA tensor, but got a CPU tensor"):
+        with self.assertRaisesRegex(
+            RuntimeError,
+            f"add: expected 'self' to be a {torch.device(device).type.upper()} tensor, but got a CPU tensor",
+        ):
             x + sparse_y
 
         x = torch.zeros(3, 4, 4, 0)
-        sparse_y = torch.sparse_coo_tensor(torch.zeros(1, 4).long().cuda(),
-                                           torch.randn(4, 4, 4, 0).cuda(),
+        sparse_y = torch.sparse_coo_tensor(torch.zeros(1, 4).long().to(device),
+                                           torch.randn(4, 4, 4, 0).to(device),
                                            [3, 4, 4, 0])
-        with self.assertRaisesRegex(RuntimeError, "add: expected 'self' to be a CUDA tensor, but got a CPU tensor"):
+        with self.assertRaisesRegex(
+            RuntimeError,
+            f"add: expected 'self' to be a {torch.device(device).type.upper()} tensor, but got a CPU tensor",
+        ):
             x + sparse_y
 
         x = torch.zeros(0, 4, 4, 0)
-        sparse_y = torch.sparse_coo_tensor(torch.empty(1, 0).long().cuda(),
-                                           torch.randn(0, 4, 4, 0).cuda(),
+        sparse_y = torch.sparse_coo_tensor(torch.empty(1, 0).long().to(device),
+                                           torch.randn(0, 4, 4, 0).to(device),
                                            [0, 4, 4, 0])
-        with self.assertRaisesRegex(RuntimeError, "add: expected 'self' to be a CUDA tensor, but got a CPU tensor"):
+        with self.assertRaisesRegex(
+            RuntimeError,
+            f"add: expected 'self' to be a {torch.device(device).type.upper()} tensor, but got a CPU tensor",
+        ):
             x + sparse_y
 
 
@@ -4325,8 +4599,8 @@ def _sparse_to_dense(tensor):
 _sparse_unary_ops = ops(mps_ops_modifier(sparse_unary_ufuncs, sparse=True), dtypes=OpDTypes.supported,
                         allowed_dtypes=all_types_and_complex())
 class TestSparseUnaryUfuncs(TestCase):
+    hw_classification = HardwareClassification.ACCELERATOR
     exact_dtype = True
-
 
     @_sparse_unary_ops
     def test_sparse_consistency(self, device, dtype, op):
@@ -4343,6 +4617,7 @@ class TestSparseUnaryUfuncs(TestCase):
         self.assertEqual(_sparse_to_dense(output), expected)
 
     @_sparse_unary_ops
+    @decorateIf(unittest.skip("Skipped! Out not supported"), lambda p: not p["op"].supports_out)
     def test_out(self, device, dtype, op):
         if not op.supports_out:
             self.skipTest("Skipped! Out not supported")
@@ -4357,6 +4632,7 @@ class TestSparseUnaryUfuncs(TestCase):
         self.assertEqual(out, expect)
 
     @_sparse_unary_ops
+    @decorateIf(unittest.skip("Skipped! Out not supported"), lambda p: p["op"].inplace_variant is None)
     def test_inplace(self, device, dtype, op):
         if op.inplace_variant is None:
             self.skipTest("Skipped! Out not supported")
@@ -4395,7 +4671,7 @@ class TestSparseUnaryUfuncs(TestCase):
         actual = op(sparse_input)
         self.assertEqual(expect, _sparse_to_dense(actual))
 
-    @ops(sparse_unary_ufuncs, dtypes=OpDTypes.supported,
+    @ops([op for op in sparse_unary_ufuncs if op.supports_autograd], dtypes=OpDTypes.supported,
          allowed_dtypes=[torch.double, torch.cdouble])
     def test_sparse_fn_grad(self, device, dtype, op):
         if not op.supports_autograd:
@@ -4419,6 +4695,7 @@ class TestSparseUnaryUfuncs(TestCase):
 
 
 class TestSparseMaskedReductions(TestCase):
+    hw_classification = HardwareClassification.ACCELERATOR
     exact_dtype = True
 
     fp16_low_precision_list = {
@@ -4472,6 +4749,7 @@ class TestSparseMaskedReductions(TestCase):
 
 
 class TestSparseMeta(TestCase):
+    hw_classification = HardwareClassification.GENERIC
     exact_dtype = True
 
     def _test_meta_sparse_coo(self, dtype):
@@ -4674,23 +4952,27 @@ class TestSparseMeta(TestCase):
     @all_sparse_layouts('layout', include_strided=False)
     @parametrize("dtype", [torch.float64])
     def test_fake(self, dtype, layout):
-        from torch._subclasses.fake_tensor import FakeTensorMode, FakeTensor
+        from torch._subclasses.fake_tensor import FakeTensorMode, is_fake_tensor
         fake_mode = FakeTensorMode()
         index_dtype = torch.int64
         device = 'cpu'
         for t in self.generate_simple_inputs(layout, device=device, dtype=dtype, index_dtype=index_dtype):
-            f = FakeTensor.from_tensor(t, fake_mode)
-            self.assertIsInstance(f, FakeTensor)
+            f = fake_mode.from_tensor(t)
+            self.assertTrue(is_fake_tensor(f))
             self.assertEqualMeta(f, t, 0)
 
             d = f.detach()
-            self.assertIsInstance(d, FakeTensor)
+            self.assertTrue(is_fake_tensor(d))
             self.assertEqualMeta(d, t, 0)
 
     @all_sparse_layouts('layout', include_strided=False)
     @parametrize("dtype", [torch.float64])
     def test_zeros_like_fake(self, dtype, layout):
-        from torch._subclasses.fake_tensor import FakeTensorMode, FakeTensor
+        from torch._subclasses.fake_tensor import (
+            FakeTensor,
+            FakeTensorMode,
+            maybe_get_fake_device,
+        )
         from torch.utils._mode_utils import no_dispatch
         fake_mode = FakeTensorMode()
         index_dtype = torch.int64
@@ -4699,7 +4981,7 @@ class TestSparseMeta(TestCase):
             f = FakeTensor.from_tensor(t, fake_mode)
             expected = torch.zeros_like(t)
             with no_dispatch():
-                result = torch.zeros_like(f, device=f.fake_device)
+                result = torch.zeros_like(f, device=maybe_get_fake_device(f))
             self.assertEqual(result, expected)
             self.assertEqualMeta(result, expected, 0)
 
@@ -4741,213 +5023,8 @@ class _SparseDataset(torch.utils.data.Dataset):
 
 
 class TestSparseAny(TestCase):
+    hw_classification = HardwareClassification.ACCELERATOR
 
-    @onlyCPU
-    @all_sparse_layouts('layout', include_strided=False)
-    @torch.sparse.check_sparse_tensor_invariants(enable=False)
-    def test_check_sparse_tensor_invariants(self, layout):
-
-        if layout is torch.sparse_coo:
-
-            def create_invalid_tensor(check_invariants=None):
-                shape = (2, 2)
-                invalid_indices = torch.tensor([[0], [3]])  # column index is out of range
-                values = torch.tensor([1])
-                if check_invariants is None:
-                    return torch.sparse_coo_tensor(invalid_indices, values, shape)
-                else:
-                    return torch.sparse_coo_tensor(invalid_indices, values, shape, check_invariants=check_invariants)
-
-            expected_exception_message = 'size is inconsistent with indices: for dim 1, size is 2 but found index 3'
-
-        elif layout in {torch.sparse_csr, torch.sparse_csc, torch.sparse_bsr, torch.sparse_bsc}:
-
-            def create_invalid_tensor(check_invariants=None):
-                shape = (2, 2)
-                compressed_indices = torch.tensor([0, 0, 1])
-                invalid_plain_indices = torch.tensor([3])  # index is out of range
-                if layout in {torch.sparse_bsr, torch.sparse_bsc}:
-                    values = torch.tensor([[[1]]])
-                else:
-                    values = torch.tensor([1])
-                if check_invariants is None:
-                    return torch.sparse_compressed_tensor(compressed_indices, invalid_plain_indices, values, shape, layout=layout)
-                else:
-                    return torch.sparse_compressed_tensor(compressed_indices, invalid_plain_indices, values, shape, layout=layout,
-                                                          check_invariants=check_invariants)
-
-            if layout in {torch.sparse_csr, torch.sparse_bsr}:
-                expected_exception_message = r'`0 <= col_indices < ncols` is not satisfied.'
-            else:
-                expected_exception_message = r'`0 <= row_indices < nrows` is not satisfied.'
-
-        else:
-            raise NotImplementedError(layout)
-
-        # First, consider the case where invariant checks are disabled
-        # "globally" (read: within the context of this test method
-        # caller) as defined by check_sparse_tensor_invariants(False)
-        # decorator:
-        self.assertFalse(torch.sparse.check_sparse_tensor_invariants.is_enabled())
-
-        # Enable the invariant checks in a local context:
-        with torch.sparse.check_sparse_tensor_invariants():
-            self.assertTrue(torch.sparse.check_sparse_tensor_invariants.is_enabled())
-
-        # Leaving the local context must restore the "global" state of
-        # the invariant check feature:
-        self.assertFalse(torch.sparse.check_sparse_tensor_invariants.is_enabled())
-
-        # Since invariant checks are disabled by default, we can
-        # create an invalid sparse tensor without raising an
-        # exception:
-        r = create_invalid_tensor()
-        self.assertEqual(r.layout, layout)
-
-        # Or, when disabling the invariants check explicitly:
-        r = create_invalid_tensor(check_invariants=False)
-        self.assertEqual(r.layout, layout)
-
-        # Enabling invariant check via constructor's optional argument
-        # will raise an exception when sparse tensor invariants are
-        # violated:
-        with self.assertRaisesRegex(RuntimeError, expected_exception_message):
-            create_invalid_tensor(check_invariants=True)
-
-        # Check that the global invariant check flag has been restored
-        # after raising the exception above:
-        self.assertFalse(torch.sparse.check_sparse_tensor_invariants.is_enabled())
-
-        # Next, consider the case where invariant checks are enabled
-        # within a local context:
-        with torch.sparse.check_sparse_tensor_invariants():
-            self.assertTrue(torch.sparse.check_sparse_tensor_invariants.is_enabled())
-
-            # Since invariant checks are now enabled by default, an
-            # attempt to create an invalid sparse tensor will lead to
-            # an exception:
-            with self.assertRaisesRegex(RuntimeError, expected_exception_message):
-                create_invalid_tensor()
-
-            # Similarly, when enabling the invariant checks
-            # explicitly, invalid sparse tensor construction will lead
-            # to an exception:
-            with self.assertRaisesRegex(RuntimeError, expected_exception_message):
-                create_invalid_tensor(check_invariants=True)
-
-            # However, invariants check can be disabled via
-            # constructor's optional argument so that the invalid
-            # tensor is successfully constructed:
-            r = create_invalid_tensor(check_invariants=False)
-            self.assertEqual(r.layout, layout)
-
-            # Check that the invariant check flag has been restored
-            # when leaving the constructor:
-            self.assertTrue(torch.sparse.check_sparse_tensor_invariants.is_enabled())
-
-        # Double-check restoring the global state when leaving the
-        # local context:
-        self.assertFalse(torch.sparse.check_sparse_tensor_invariants.is_enabled())
-
-        # Test nesting of pre-defined context managers
-        check_ctx = torch.sparse.check_sparse_tensor_invariants(True)
-        no_check_ctx = torch.sparse.check_sparse_tensor_invariants(False)
-        with check_ctx:
-            self.assertTrue(torch.sparse.check_sparse_tensor_invariants.is_enabled())
-            with no_check_ctx:
-                self.assertFalse(torch.sparse.check_sparse_tensor_invariants.is_enabled())
-            self.assertTrue(torch.sparse.check_sparse_tensor_invariants.is_enabled())
-        self.assertFalse(torch.sparse.check_sparse_tensor_invariants.is_enabled())
-
-        # Test an attempt to reuse an activate context manager instance
-        check_ctx2 = torch.sparse.check_sparse_tensor_invariants(True)
-        with check_ctx:
-            self.assertTrue(torch.sparse.check_sparse_tensor_invariants.is_enabled())
-            with no_check_ctx:
-                self.assertFalse(torch.sparse.check_sparse_tensor_invariants.is_enabled())
-                with self.assertRaisesRegex(RuntimeError, "This context manager instance is already activated."
-                                            " Use a different context manager instance for context nesting"):
-                    with check_ctx:
-                        self.assertTrue(torch.sparse.check_sparse_tensor_invariants.is_enabled())
-                self.assertFalse(torch.sparse.check_sparse_tensor_invariants.is_enabled())
-                with check_ctx2:
-                    self.assertTrue(torch.sparse.check_sparse_tensor_invariants.is_enabled())
-                self.assertFalse(torch.sparse.check_sparse_tensor_invariants.is_enabled())
-            self.assertTrue(torch.sparse.check_sparse_tensor_invariants.is_enabled())
-        self.assertFalse(torch.sparse.check_sparse_tensor_invariants.is_enabled())
-
-    def test_generate_simple_inputs(self):
-        layouts = [torch.strided, torch.sparse_coo, torch.sparse_csr, torch.sparse_csc, torch.sparse_bsr, torch.sparse_bsc]
-
-        tested_combinations = set()
-        for tensors in zip(*map(self.generate_simple_inputs, layouts)):
-            for i, t in enumerate(tensors):
-                self.assertEqual(t.layout, layouts[i])
-
-                # all layouts must produce semantically the same tensors
-                self.assertEqual(t, tensors[0])
-
-                if t.layout is torch.strided:
-                    is_hybrid = None
-                else:
-                    is_hybrid = t.dense_dim() > 0
-                if t.layout in {torch.sparse_csr, torch.sparse_bsr}:
-                    is_batch = t.crow_indices().ndim > 1
-                elif t.layout in {torch.sparse_csc, torch.sparse_bsc}:
-                    is_batch = t.ccol_indices().ndim > 1
-                else:
-                    is_batch = None
-                if t.layout in {torch.sparse_bsr, torch.sparse_bsc}:
-                    blocksize = t.values().shape[1:3]
-                    nontrivial_blocksize = 1 not in blocksize
-                else:
-                    nontrivial_blocksize = None
-                if t.layout in {torch.sparse_csr, torch.sparse_bsr}:
-                    contiguous_indices = t.crow_indices().is_contiguous() and t.col_indices().is_contiguous()
-                    contiguous_values = t.values().is_contiguous()
-                elif t.layout in {torch.sparse_csc, torch.sparse_bsc}:
-                    contiguous_indices = t.ccol_indices().is_contiguous() and t.row_indices().is_contiguous()
-                    contiguous_values = t.values().is_contiguous()
-                elif t.layout is torch.sparse_coo:
-                    contiguous_indices = t._indices().is_contiguous()
-                    contiguous_values = t._values().is_contiguous()
-                else:
-                    contiguous_indices = None
-                    contiguous_values = t.is_contiguous()
-
-                tested_combinations.add((t.layout, is_hybrid, is_batch, nontrivial_blocksize,
-                                         contiguous_indices, contiguous_values))
-
-        # Ensure that the inputs generation covers all layout,
-        # non-hybrid/hybrid, non-batch/batch, and contiguity
-        # combinations:
-        untested_combinations = set()
-        for layout in layouts:
-            for is_hybrid in [False, True]:
-                if layout is torch.strided:
-                    is_hybrid = None
-                for is_batch in [False, True]:
-                    if layout in {torch.sparse_coo, torch.strided}:
-                        is_batch = None
-                    for nontrivial_blocksize in [False, True]:
-                        if layout not in {torch.sparse_bsr, torch.sparse_bsc}:
-                            nontrivial_blocksize = None
-                        for contiguous_indices in [False, True]:
-                            if layout is torch.strided:
-                                contiguous_indices = None
-                            elif not is_batch:
-                                # indices are contiguous per-patch
-                                contiguous_indices = True
-                            for contiguous_values in [False, True]:
-                                key = (layout, is_hybrid, is_batch, nontrivial_blocksize,
-                                       contiguous_indices, contiguous_values)
-                                if key not in tested_combinations:
-                                    untested_combinations.add(
-                                        f'layout={layout}, is_hybrid={is_hybrid}, is_batch={is_batch},'
-                                        f' nontrivial_blocksize={nontrivial_blocksize},'
-                                        f' contiguous_indices{contiguous_indices}, contiguous_values={contiguous_values}')
-        if untested_combinations:
-            raise AssertionError(f"untested combinations: {untested_combinations}")
 
     @all_sparse_layouts('layout', include_strided=False)
     def test_constructor_autograd(self, device, layout):
@@ -5215,7 +5292,6 @@ class TestSparseAny(TestCase):
             torch._validate_sparse_compressed_tensor_args(compressed_indices, plain_indices, r.values(), r.shape, r.layout)
             self.assertEqual(r, t)
 
-    @onlyNativeDeviceTypes
     @suppress_warnings
     @ops(reduction_ops_with_sparse_support)
     @precisionOverride({torch.bfloat16: 5e-4, torch.float16: 5e-3})
@@ -5236,7 +5312,6 @@ class TestSparseAny(TestCase):
             # we count samples to avoid false-positive test reports
             self.skipTest('no sample inputs')
 
-    @onlyNativeDeviceTypes
     @suppress_warnings
     @ops(reduction_ops_with_sparse_support, allowed_dtypes=(torch.float32, torch.float64, torch.complex64, torch.complex128))
     @all_sparse_layouts('layout', include_strided=False)
@@ -5259,7 +5334,6 @@ class TestSparseAny(TestCase):
             # we count samples to avoid false-positive test reports
             self.skipTest('no sample inputs')
 
-    @onlyNativeDeviceTypes
     @suppress_warnings
     @parametrize("mth", [subtest(mth, name=mth.__name__)
                          for mth in [torch.Tensor.is_coalesced,
@@ -5305,7 +5379,6 @@ class TestSparseAny(TestCase):
             with self.assertRaisesRegex(RuntimeError, expected_behaviour[1]):
                 mth(inp)
 
-    @onlyNativeDeviceTypes
     @all_sparse_layouts('layout', include_strided=not True)
     @dtypes(torch.float64, torch.cdouble)
     @parametrize("masked", [subtest(False, name='sparse'), subtest(True, name='masked')])
@@ -5336,7 +5409,8 @@ class TestSparseAny(TestCase):
         if layout is torch.sparse_bsr and not masked or layout is torch.sparse_bsc:
             with self.assertRaisesRegex(
                     RuntimeError,
-                    r"addmm: computation on (CPU|CUDA) is not implemented for Strided \+ Sparse(Bsr|Bsc) @ Strided"):
+                    rf"addmm: computation on {torch.device(device).type.upper()} is not implemented for "
+                    r"Strided \+ Sparse(Bsr|Bsc) @ Strided"):
                 torch.autograd.gradcheck(mm, (x, y), fast_mode=fast_mode, masked=masked)
             self.skipTest('NOT IMPL')
         elif layout in {torch.sparse_csc, torch.sparse_bsr, torch.sparse_bsc} and masked:
@@ -5344,17 +5418,20 @@ class TestSparseAny(TestCase):
                     RuntimeError,
                     r"(sparse_addmm_sparse_backward: unsupported combination of layouts,"
                     r" grad: Strided, mat1: Sparse(Csc|Bsr|Bsc), mat2: Strided"
-                    r"|addmm: computation on (CPU|CUDA) is not implemented for "
+                    rf"|addmm: computation on {torch.device(device).type.upper()} is not implemented for "
                     r"Strided \+ Sparse(Csc|Bsr|Bsc) @ Strided without MKL)"):
                 torch.autograd.gradcheck(mm, (x, y), fast_mode=fast_mode, masked=masked)
             self.skipTest('NOT IMPL')
         else:
             torch.autograd.gradcheck(mm, (x, y), fast_mode=fast_mode, masked=masked)
 
-    @onlyNativeDeviceTypes
     @suppress_warnings
     @ops(binary_ufuncs_with_sparse_support)
     @all_sparse_layouts('layout', include_strided=False)
+    @decorateIf(
+        unittest.skip('OpInfo does not support this sparse layout'),
+        lambda p: not p['op'].supports_sparse_layout(p['layout']),
+    )
     def test_binary_operation(self, layout, device, dtype, op):
         if not op.supports_sparse_layout(layout):
             self.skipTest(f'{layout} is not supported in `{op.name}` OpInfo definition. Skipping!')
@@ -5387,26 +5464,6 @@ class TestSparseAny(TestCase):
                 raise
             self.assertEqual(result, dense)
 
-    @onlyCPU
-    @all_sparse_layouts('layout', include_strided=True)
-    @dtypes(torch.double)
-    def test_to_sparse_identity(self, device, layout, dtype):
-        for dense_dim in range(4):
-            x_dense = torch.eye(dense_dim, dtype=dtype, device=device)
-            for sparse_dim_in in range(1, dense_dim):
-                x_sparse = x_dense.to_sparse(sparse_dim_in)
-                for sparse_dim_out in range(dense_dim):
-                    if sparse_dim_out == sparse_dim_in:
-                        self.assertTrue(x_sparse.to_sparse(sparse_dim_out).sparse_dim() == sparse_dim_out)
-                    else:
-                        with self.assertRaisesRegex(
-                                RuntimeError,
-                                r"to_sparse: conversion from Sparse to Sparse with sparse_dim argument !=self.sparse_dim\(\)"
-                                " is not supported"):
-                            x_sparse.to_sparse(sparse_dim_out)
-
-
-    @onlyNativeDeviceTypes
     @suppress_warnings
     @ops(like_fns_with_sparse_support)
     @all_sparse_layouts('layout', include_strided=False)
@@ -5463,7 +5520,6 @@ class TestSparseAny(TestCase):
                                                               result.shape, result.layout)
 
     @all_sparse_layouts('mask_layout', include_strided=False)
-    @onlyNativeDeviceTypes
     @dtypes(*all_types_and_complex_and(torch.half, torch.bool, torch.bfloat16))
     def test_sparse_mask(self, mask_layout, device, dtype):
         input_layout = torch.strided
@@ -5546,44 +5602,13 @@ class TestSparseAny(TestCase):
 
                 gradcheck(func, x.requires_grad_(True), masked=masked, fast_mode=fast_mode)
 
-    @onlyCPU
-    @all_sparse_layouts('layout', include_strided=False)
-    @dtypes(torch.double)
-    def test_dataloader(self, device, layout, dtype):
-
-        data = list(self.generate_simple_inputs(layout, device=device, dtype=dtype))
-
-        dataset = _SparseDataset(data)
-        loader = torch.utils.data.DataLoader(dataset, batch_size=None, num_workers=2)
-
-        loaded_data = list(loader)
-        self.assertEqual(data, loaded_data)
-
-    @onlyCPU
-    def test_invalid_blocksize(self):
-        # Blocksize should be a tuple/list/torch.Size containing two values
-        with self.assertRaisesRegex(RuntimeError, ".*blocksize.*, but got 1"):
-            torch.randn(1).to_sparse(blocksize=(1,))
-        with self.assertRaisesRegex(RuntimeError, ".*blocksize.*, but got 1"):
-            torch.randn(1).to_sparse(blocksize=[1])
-        with self.assertRaisesRegex(RuntimeError, ".*blocksize.*, but got 1"):
-            torch.randn(1).to_sparse(blocksize=torch.Size((1,)))
-        with self.assertRaisesRegex(RuntimeError, ".*blocksize.*, but got 3"):
-            torch.randn(1).to_sparse(blocksize=(1, 1, 1))
-        with self.assertRaisesRegex(RuntimeError, ".*blocksize.*, but got 3"):
-            torch.randn(1).to_sparse(blocksize=[1, 1, 1])
-        with self.assertRaisesRegex(RuntimeError, ".*blocksize.*, but got 3"):
-            torch.randn(1).to_sparse(blocksize=torch.Size((1, 1, 1)))
-
-    @unittest.skipIf(not torch.cuda.is_available(), 'requires cuda')
-    @onlyCPU
+    @onlyAccelerator
     @all_sparse_layouts('layout', include_strided=True)
     def test_constructor_pin_memory(self, device, layout):
         """Tests sparse_xyz_tensor(indices, values, pin_memory=True)
         """
-        self.assertEqual(device, "cpu")
         for t in self.generate_simple_inputs(
-                layout, device=device, dtype=torch.float64,
+                layout, device="cpu", dtype=torch.float64,
                 enable_zero_sized=False,  # pinning zero-sized tensors is a no-op
                 pin_memory=True,
         ):
@@ -5604,15 +5629,14 @@ class TestSparseAny(TestCase):
                 raise AssertionError(f"unreachable: layout={layout}")
             self.assertTrue(t.is_pinned())
 
-    @unittest.skipIf(not torch.cuda.is_available(), 'requires cuda')
-    @onlyCPU
+    @onlyAccelerator
     @all_sparse_layouts('layout', include_strided=True)
     def test_method_pin_memory(self, device, layout):
         """Tests sparse_xyz_tensor(indices, values, pin_memory=False).pin_memory()
         """
 
         for t_ in self.generate_simple_inputs(
-                layout, device=device, dtype=torch.float64,
+                layout, device="cpu", dtype=torch.float64,
                 enable_zero_sized=False,  # pinning zero-sized tensors is a no-op
                 pin_memory=False,         # no pinning
         ):
@@ -5652,16 +5676,13 @@ class TestSparseAny(TestCase):
             else:
                 raise AssertionError(f"unreachable: layout={layout}")
 
-
-    @unittest.skipIf(not torch.cuda.is_available(), 'requires cuda')
-    @onlyCPU
+    @onlyAccelerator
     @all_sparse_layouts('layout', include_strided=True)
     def test_constructor_pinned_memory(self, device, layout):
         """Tests sparse_xyz_tensor(indices.pin_memory(device), values.pin_memory(device))
         """
-        pin_memory_device = "cuda"
         for t in self.generate_simple_inputs(
-                layout, device=device, dtype=torch.float64,
+                layout, device="cpu", dtype=torch.float64,
                 enable_zero_sized=False,     # pinning zero-sized tensors is a no-op
                 pin_memory=None,             # constructor does not specify pin_memory=...
                 members_pin_memory=True,     # indices and values are pinned
@@ -5683,8 +5704,7 @@ class TestSparseAny(TestCase):
                 raise AssertionError(f"unreachable: layout={layout}")
             self.assertTrue(t.is_pinned())
 
-    @unittest.skipIf(not torch.cuda.is_available(), 'requires cuda')
-    @onlyCPU
+    @onlyAccelerator
     @all_sparse_layouts('layout', include_strided=False)
     def test_constructor_mismatched_pinned_memory(self, device, layout):
         """Test the failure to construct sparse tensor from indices and values
@@ -5700,7 +5720,7 @@ class TestSparseAny(TestCase):
                 raise NotImplementedError(layout)
 
         for args, kwargs in self.generate_simple_inputs(
-                layout, device=device, dtype=torch.float64,
+                layout, device="cpu", dtype=torch.float64,
                 enable_zero_sized=False,     # pinning zero-sized tensors is a no-op
                 output_tensor=False):
 
@@ -5718,7 +5738,6 @@ class TestSparseAny(TestCase):
                     RuntimeError, r"memory pinning of \w*indices \(=0\) must match memory pinning of values \(=1\)"):
                 generic_constructor(*args2, **kwargs)
 
-    @onlyNativeDeviceTypes
     @dtypes(torch.complex32, torch.complex64, torch.complex128)
     def test_view_as_real(self, device, dtype):
         for xs in self.generate_simple_inputs(torch.sparse_coo, device=device, dtype=dtype):
@@ -5728,12 +5747,14 @@ class TestSparseAny(TestCase):
             self.assertEqual(res.shape, xs.shape + (2,))
             self.assertEqual(res._values()[..., 0], xs._values().real)
             self.assertEqual(res._values()[..., 1], xs._values().imag)
-            if not (dtype is torch.complex32 and torch.device(device).type == "cpu"):
+            if not (
+                dtype in (torch.complex32, torch.bcomplex32)
+                and torch.device(device).type == "cpu"
+            ):
                 # ComplexHalf to_dense() is not supported on CPU.
                 self.assertEqual(res.to_dense(), torch.view_as_real(xs.to_dense()))
             self.assertEqual(torch.view_as_complex(torch.view_as_real(xs)), xs)
 
-    @onlyNativeDeviceTypes
     @dtypes(torch.float16, torch.float32, torch.float64)
     def test_view_as_complex(self, device, dtype):
         for xs in self.generate_simple_inputs(torch.sparse_coo, device=device, dtype=dtype):
@@ -5759,19 +5780,287 @@ class TestSparseAny(TestCase):
                 self.assertEqual(res.to_dense(), torch.view_as_complex(xs.to_dense()))
             self.assertEqual(torch.view_as_real(torch.view_as_complex(xs)), xs)
 
-# e.g., TestSparseUnaryUfuncsCPU and TestSparseUnaryUfuncsCUDA
-instantiate_device_type_tests(TestSparseUnaryUfuncs, globals(), allow_mps=True, except_for='meta')
 
-instantiate_device_type_tests(TestSparseMaskedReductions, globals(), except_for='meta')
+class TestSparseAnyGeneric(TestCase):
+    hw_classification = HardwareClassification.GENERIC
 
-# e.g., TestSparseCPU and TestSparseCUDA
-instantiate_device_type_tests(TestSparse, globals(), allow_mps=True, except_for='meta')
+    def test_generate_simple_inputs(self):
+        layouts = [torch.strided, torch.sparse_coo, torch.sparse_csr, torch.sparse_csc, torch.sparse_bsr, torch.sparse_bsc]
 
-instantiate_device_type_tests(TestSparseAny, globals(), except_for='meta')
+        tested_combinations = set()
+        for tensors in zip(*map(self.generate_simple_inputs, layouts)):
+            for i, t in enumerate(tensors):
+                self.assertEqual(t.layout, layouts[i])
+
+                # all layouts must produce semantically the same tensors
+                self.assertEqual(t, tensors[0])
+
+                if t.layout is torch.strided:
+                    is_hybrid = None
+                else:
+                    is_hybrid = t.dense_dim() > 0
+                if t.layout in {torch.sparse_csr, torch.sparse_bsr}:
+                    is_batch = t.crow_indices().ndim > 1
+                elif t.layout in {torch.sparse_csc, torch.sparse_bsc}:
+                    is_batch = t.ccol_indices().ndim > 1
+                else:
+                    is_batch = None
+                if t.layout in {torch.sparse_bsr, torch.sparse_bsc}:
+                    blocksize = t.values().shape[1:3]
+                    nontrivial_blocksize = 1 not in blocksize
+                else:
+                    nontrivial_blocksize = None
+                if t.layout in {torch.sparse_csr, torch.sparse_bsr}:
+                    contiguous_indices = t.crow_indices().is_contiguous() and t.col_indices().is_contiguous()
+                    contiguous_values = t.values().is_contiguous()
+                elif t.layout in {torch.sparse_csc, torch.sparse_bsc}:
+                    contiguous_indices = t.ccol_indices().is_contiguous() and t.row_indices().is_contiguous()
+                    contiguous_values = t.values().is_contiguous()
+                elif t.layout is torch.sparse_coo:
+                    contiguous_indices = t._indices().is_contiguous()
+                    contiguous_values = t._values().is_contiguous()
+                else:
+                    contiguous_indices = None
+                    contiguous_values = t.is_contiguous()
+
+                tested_combinations.add((t.layout, is_hybrid, is_batch, nontrivial_blocksize,
+                                         contiguous_indices, contiguous_values))
+
+        # Ensure that the inputs generation covers all layout,
+        # non-hybrid/hybrid, non-batch/batch, and contiguity
+        # combinations:
+        untested_combinations = set()
+        for layout in layouts:
+            for is_hybrid in [False, True]:
+                if layout is torch.strided:
+                    is_hybrid = None
+                for is_batch in [False, True]:
+                    if layout in {torch.sparse_coo, torch.strided}:
+                        is_batch = None
+                    for nontrivial_blocksize in [False, True]:
+                        if layout not in {torch.sparse_bsr, torch.sparse_bsc}:
+                            nontrivial_blocksize = None
+                        for contiguous_indices in [False, True]:
+                            if layout is torch.strided:
+                                contiguous_indices = None
+                            elif not is_batch:
+                                # indices are contiguous per-patch
+                                contiguous_indices = True
+                            for contiguous_values in [False, True]:
+                                key = (layout, is_hybrid, is_batch, nontrivial_blocksize,
+                                       contiguous_indices, contiguous_values)
+                                if key not in tested_combinations:
+                                    untested_combinations.add(
+                                        f'layout={layout}, is_hybrid={is_hybrid}, is_batch={is_batch},'
+                                        f' nontrivial_blocksize={nontrivial_blocksize},'
+                                        f' contiguous_indices{contiguous_indices}, contiguous_values={contiguous_values}')
+        if untested_combinations:
+            raise AssertionError(f"untested combinations: {untested_combinations}")
+
+
+class TestSparseAnyOnlyCPU(TestCase):
+    hw_classification = HardwareClassification.CPU
+
+    @all_sparse_layouts('layout', include_strided=False)
+    @torch.sparse.check_sparse_tensor_invariants(enable=False)
+    def test_check_sparse_tensor_invariants(self, layout):
+
+        if layout is torch.sparse_coo:
+
+            def create_invalid_tensor(check_invariants=None):
+                shape = (2, 2)
+                invalid_indices = torch.tensor([[0], [3]])  # column index is out of range
+                values = torch.tensor([1])
+                if check_invariants is None:
+                    return torch.sparse_coo_tensor(invalid_indices, values, shape)
+                else:
+                    return torch.sparse_coo_tensor(invalid_indices, values, shape, check_invariants=check_invariants)
+
+            expected_exception_message = 'size is inconsistent with indices: for dim 1, size is 2 but found index 3'
+
+        elif layout in {torch.sparse_csr, torch.sparse_csc, torch.sparse_bsr, torch.sparse_bsc}:
+
+            def create_invalid_tensor(check_invariants=None):
+                shape = (2, 2)
+                compressed_indices = torch.tensor([0, 0, 1])
+                invalid_plain_indices = torch.tensor([3])  # index is out of range
+                if layout in {torch.sparse_bsr, torch.sparse_bsc}:
+                    values = torch.tensor([[[1]]])
+                else:
+                    values = torch.tensor([1])
+                if check_invariants is None:
+                    return torch.sparse_compressed_tensor(compressed_indices, invalid_plain_indices, values, shape, layout=layout)
+                else:
+                    return torch.sparse_compressed_tensor(compressed_indices, invalid_plain_indices, values, shape, layout=layout,
+                                                          check_invariants=check_invariants)
+
+            if layout in {torch.sparse_csr, torch.sparse_bsr}:
+                expected_exception_message = r'`0 <= col_indices < ncols` is not satisfied.'
+            else:
+                expected_exception_message = r'`0 <= row_indices < nrows` is not satisfied.'
+
+        else:
+            raise NotImplementedError(layout)
+
+        # First, consider the case where invariant checks are disabled
+        # "globally" (read: within the context of this test method
+        # caller) as defined by check_sparse_tensor_invariants(False)
+        # decorator:
+        self.assertFalse(torch.sparse.check_sparse_tensor_invariants.is_enabled())
+
+        # Enable the invariant checks in a local context:
+        with torch.sparse.check_sparse_tensor_invariants():
+            self.assertTrue(torch.sparse.check_sparse_tensor_invariants.is_enabled())
+
+        # Leaving the local context must restore the "global" state of
+        # the invariant check feature:
+        self.assertFalse(torch.sparse.check_sparse_tensor_invariants.is_enabled())
+
+        # Since invariant checks are disabled by default, we can
+        # create an invalid sparse tensor without raising an
+        # exception:
+        r = create_invalid_tensor()
+        self.assertEqual(r.layout, layout)
+
+        # Or, when disabling the invariants check explicitly:
+        r = create_invalid_tensor(check_invariants=False)
+        self.assertEqual(r.layout, layout)
+
+        # Enabling invariant check via constructor's optional argument
+        # will raise an exception when sparse tensor invariants are
+        # violated:
+        with self.assertRaisesRegex(RuntimeError, expected_exception_message):
+            create_invalid_tensor(check_invariants=True)
+
+        # Check that the global invariant check flag has been restored
+        # after raising the exception above:
+        self.assertFalse(torch.sparse.check_sparse_tensor_invariants.is_enabled())
+
+        # Next, consider the case where invariant checks are enabled
+        # within a local context:
+        with torch.sparse.check_sparse_tensor_invariants():
+            self.assertTrue(torch.sparse.check_sparse_tensor_invariants.is_enabled())
+
+            # Since invariant checks are now enabled by default, an
+            # attempt to create an invalid sparse tensor will lead to
+            # an exception:
+            with self.assertRaisesRegex(RuntimeError, expected_exception_message):
+                create_invalid_tensor()
+
+            # Similarly, when enabling the invariant checks
+            # explicitly, invalid sparse tensor construction will lead
+            # to an exception:
+            with self.assertRaisesRegex(RuntimeError, expected_exception_message):
+                create_invalid_tensor(check_invariants=True)
+
+            # However, invariants check can be disabled via
+            # constructor's optional argument so that the invalid
+            # tensor is successfully constructed:
+            r = create_invalid_tensor(check_invariants=False)
+            self.assertEqual(r.layout, layout)
+
+            # Check that the invariant check flag has been restored
+            # when leaving the constructor:
+            self.assertTrue(torch.sparse.check_sparse_tensor_invariants.is_enabled())
+
+        # Double-check restoring the global state when leaving the
+        # local context:
+        self.assertFalse(torch.sparse.check_sparse_tensor_invariants.is_enabled())
+
+        # Test nesting of pre-defined context managers
+        check_ctx = torch.sparse.check_sparse_tensor_invariants(True)
+        no_check_ctx = torch.sparse.check_sparse_tensor_invariants(False)
+        with check_ctx:
+            self.assertTrue(torch.sparse.check_sparse_tensor_invariants.is_enabled())
+            with no_check_ctx:
+                self.assertFalse(torch.sparse.check_sparse_tensor_invariants.is_enabled())
+            self.assertTrue(torch.sparse.check_sparse_tensor_invariants.is_enabled())
+        self.assertFalse(torch.sparse.check_sparse_tensor_invariants.is_enabled())
+
+        # Test an attempt to reuse an activate context manager instance
+        check_ctx2 = torch.sparse.check_sparse_tensor_invariants(True)
+        with check_ctx:
+            self.assertTrue(torch.sparse.check_sparse_tensor_invariants.is_enabled())
+            with no_check_ctx:
+                self.assertFalse(torch.sparse.check_sparse_tensor_invariants.is_enabled())
+                with self.assertRaisesRegex(RuntimeError, "This context manager instance is already activated."
+                                            " Use a different context manager instance for context nesting"):
+                    with check_ctx:
+                        self.assertTrue(torch.sparse.check_sparse_tensor_invariants.is_enabled())
+                self.assertFalse(torch.sparse.check_sparse_tensor_invariants.is_enabled())
+                with check_ctx2:
+                    self.assertTrue(torch.sparse.check_sparse_tensor_invariants.is_enabled())
+                self.assertFalse(torch.sparse.check_sparse_tensor_invariants.is_enabled())
+            self.assertTrue(torch.sparse.check_sparse_tensor_invariants.is_enabled())
+        self.assertFalse(torch.sparse.check_sparse_tensor_invariants.is_enabled())
+
+    @all_sparse_layouts('layout', include_strided=True)
+    @dtypes(torch.double)
+    def test_to_sparse_identity(self, device, layout, dtype):
+        for dense_dim in range(4):
+            x_dense = torch.eye(dense_dim, dtype=dtype, device=device)
+            for sparse_dim_in in range(1, dense_dim):
+                x_sparse = x_dense.to_sparse(sparse_dim_in)
+                for sparse_dim_out in range(dense_dim):
+                    if sparse_dim_out == sparse_dim_in:
+                        self.assertTrue(x_sparse.to_sparse(sparse_dim_out).sparse_dim() == sparse_dim_out)
+                    else:
+                        with self.assertRaisesRegex(
+                                RuntimeError,
+                                r"to_sparse: conversion from Sparse to Sparse with sparse_dim argument !=self.sparse_dim\(\)"
+                                " is not supported"):
+                            x_sparse.to_sparse(sparse_dim_out)
+
+    @all_sparse_layouts('layout', include_strided=False)
+    @dtypes(torch.double)
+    def test_dataloader(self, device, layout, dtype):
+
+        data = list(self.generate_simple_inputs(layout, device=device, dtype=dtype))
+
+        dataset = _SparseDataset(data)
+        loader = torch.utils.data.DataLoader(dataset, batch_size=None, num_workers=2)
+
+        loaded_data = list(loader)
+        self.assertEqual(data, loaded_data)
+
+    def test_invalid_blocksize(self):
+        # Blocksize should be a tuple/list/torch.Size containing two values
+        with self.assertRaisesRegex(RuntimeError, ".*blocksize.*, but got 1"):
+            torch.randn(1).to_sparse(blocksize=(1,))
+        with self.assertRaisesRegex(RuntimeError, ".*blocksize.*, but got 1"):
+            torch.randn(1).to_sparse(blocksize=[1])
+        with self.assertRaisesRegex(RuntimeError, ".*blocksize.*, but got 1"):
+            torch.randn(1).to_sparse(blocksize=torch.Size((1,)))
+        with self.assertRaisesRegex(RuntimeError, ".*blocksize.*, but got 3"):
+            torch.randn(1).to_sparse(blocksize=(1, 1, 1))
+        with self.assertRaisesRegex(RuntimeError, ".*blocksize.*, but got 3"):
+            torch.randn(1).to_sparse(blocksize=[1, 1, 1])
+        with self.assertRaisesRegex(RuntimeError, ".*blocksize.*, but got 3"):
+            torch.randn(1).to_sparse(blocksize=torch.Size((1, 1, 1)))
+
+# e.g., TestSparseUnaryUfuncsCPU, TestSparseUnaryUfuncsCUDA, and TestSparseUnaryUfuncsXPU
+instantiate_device_type_tests(TestSparseUnaryUfuncs, globals(), allow_mps=True, allow_xpu=True, except_for='meta')
+
+instantiate_device_type_tests(TestSparseMaskedReductions, globals(), allow_xpu=True, except_for='meta')
+
+instantiate_device_type_tests(TestSparseOnlyCPU, globals(), only_for="cpu")
+instantiate_device_type_tests(TestSparseOnlyCUDA, globals(), only_for="cuda")
+
+# e.g., TestSparseCPU, TestSparseCUDA, and TestSparseXPU
+instantiate_device_type_tests(TestSparse, globals(), allow_mps=True, allow_xpu=True, except_for='meta')
+
+instantiate_device_type_tests(TestSparseAny, globals(), allow_xpu=True, except_for='meta')
+instantiate_device_type_tests(TestSparseAnyOnlyCPU, globals(), only_for="cpu")
+
+instantiate_device_type_tests(
+    TestSparseOneOff, globals(), except_for="cpu", allow_xpu=True
+)
 
 instantiate_parametrized_tests(TestSparseMeta)
 
 instantiate_parametrized_tests(TestSparseLegacyAndDeprecation)
+
+instantiate_parametrized_tests(TestSparseGeneric)
 
 if __name__ == '__main__':
     run_tests()

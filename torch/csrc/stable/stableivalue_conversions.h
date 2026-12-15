@@ -3,16 +3,22 @@
 #include <torch/csrc/inductor/aoti_torch/c/shim.h>
 #include <torch/csrc/stable/c/shim.h>
 #include <torch/csrc/stable/device_struct.h>
+#include <torch/csrc/stable/generator_struct.h>
+#include <torch/csrc/stable/macros.h>
+#include <torch/csrc/stable/symint.h>
 #include <torch/csrc/stable/tensor_struct.h>
 #include <torch/headeronly/core/DeviceType.h>
 #include <torch/headeronly/core/Layout.h>
 #include <torch/headeronly/core/MemoryFormat.h>
 #include <torch/headeronly/core/ScalarType.h>
+#include <torch/headeronly/core/TransposeType.h>
+#include <torch/headeronly/core/enum_tag.h>
 #include <torch/headeronly/macros/Macros.h>
 #include <torch/headeronly/util/Deprecated.h>
 #include <torch/headeronly/util/Exception.h>
 #include <torch/headeronly/util/shim_utils.h>
 
+#include <memory>
 #include <optional>
 
 HIDDEN_NAMESPACE_BEGIN(torch, stable, detail)
@@ -38,6 +44,19 @@ template <typename T>
 StableIValue from(T val);
 template <typename T>
 T to(StableIValue val);
+
+/*
+ * The const-reference Tensor overload below and the SymInt overload borrow
+ * their input rather than making a by-value copy. Declare SymInt's overload
+ * before the generic container definitions so qualified detail::from(elem)
+ * finds it by ordinary lookup, avoiding an extra incref/decref pair per
+ * element.
+ * [[maybe_unused]] suppresses warnings from clang12- and gcc11-; these
+ * overloads are used (see https://godbolt.org/z/859cshxrW for Tensor).
+ */
+#if TORCH_FEATURE_VERSION >= TORCH_VERSION_2_16_0
+inline StableIValue from(const torch::stable::SymInt& val);
+#endif // TORCH_FEATURE_VERSION >= TORCH_VERSION_2_16_0
 
 // =============================================================================
 //  Below are the helpers for converting between StableIValue and T
@@ -199,6 +218,10 @@ struct FromImpl<DeviceType> {
         return torch::stable::detail::from(aoti_torch_device_type_xpu());
       case DeviceType::MPS:
         return torch::stable::detail::from(aoti_torch_device_type_mps());
+#if TORCH_FEATURE_VERSION >= TORCH_VERSION_2_16_0
+      case DeviceType::MTIA:
+        return torch::stable::detail::from(aoti_torch_device_type_mtia());
+#endif // TORCH_FEATURE_VERSION >= TORCH_VERSION_2_16_0
       case DeviceType::PrivateUse1:
         return torch::stable::detail::from(
             aoti_torch_device_type_privateuse1());
@@ -210,13 +233,37 @@ struct FromImpl<DeviceType> {
   }
 };
 
+#if TORCH_FEATURE_VERSION >= TORCH_VERSION_2_16_0
+// Translate the extension's TransposeType to the runtime's encoding.
+using torch::headeronly::TransposeType;
+template <>
+struct FromImpl<TransposeType> {
+  static StableIValue call(
+      TransposeType val,
+      [[maybe_unused]] uint64_t extension_build_version,
+      [[maybe_unused]] bool is_internal) {
+    switch (val) {
+      case TransposeType::NoTranspose:
+        return torch::stable::detail::from(torch_transpose_type_no_transpose());
+      case TransposeType::Transpose:
+        return torch::stable::detail::from(torch_transpose_type_transpose());
+      case TransposeType::ConjTranspose:
+        return torch::stable::detail::from(
+            torch_transpose_type_conj_transpose());
+      default:
+        STD_TORCH_CHECK(false, "Unsupported TransposeType value");
+    }
+  }
+};
+#endif // TORCH_FEATURE_VERSION >= TORCH_VERSION_2_16_0
+
 // Specialization for std::nullopt_t => StableIValue
 template <>
 struct FromImpl<std::nullopt_t> {
   static StableIValue call(
-      std::nullopt_t val,
-      [[maybe_unused]] uint64_t extension_build_version,
-      [[maybe_unused]] bool is_internal) {
+      std::nullopt_t /*val*/,
+      uint64_t /*extension_build_version*/,
+      bool /*is_internal*/) {
     return torch::stable::detail::from(nullptr);
   }
 };
@@ -259,9 +306,20 @@ struct FromImpl<std::optional<T>> {
     if (!val.has_value()) {
       return torch::stable::detail::from(std::nullopt);
     }
+#if TORCH_FEATURE_VERSION >= TORCH_VERSION_2_13_0
+
+    const StableIValue value = detail::FromImpl<T>::call(
+        val.value(), extension_build_version, is_internal);
+
+    StableIValue* ivalue_ptr = nullptr;
+    TORCH_ERROR_CODE_CHECK(torch_new_stable_ivalue(&ivalue_ptr));
+    *ivalue_ptr = value;
+    return torch::stable::detail::from(ivalue_ptr);
+#else
     return torch::stable::detail::from(
         new StableIValue(detail::FromImpl<T>::call(
             val.value(), extension_build_version, is_internal)));
+#endif
   }
 };
 
@@ -274,10 +332,41 @@ struct FromImpl<torch::stable::Tensor> {
       [[maybe_unused]] uint64_t extension_build_version,
       [[maybe_unused]] bool is_internal) {
     AtenTensorHandle new_ath;
-    TORCH_ERROR_CODE_CHECK(aoti_torch_new_tensor_handle(val.get(), &new_ath));
+    STABLE_TORCH_ERROR_CODE_CHECK(
+        aoti_torch_new_tensor_handle(val.get(), &new_ath));
     return torch::stable::detail::from(new_ath);
   }
 };
+
+#if TORCH_FEATURE_VERSION >= TORCH_VERSION_2_16_0
+// Boxing acquires a reference for the stack, like Tensor boxing.
+template <>
+struct FromImpl<torch::stable::SymInt> {
+  static StableIValue call(
+      const torch::stable::SymInt& val,
+      [[maybe_unused]] uint64_t extension_build_version,
+      [[maybe_unused]] bool is_internal) {
+    return detail::from(torch::stable::SymInt(val).release());
+  }
+};
+#endif // TORCH_FEATURE_VERSION >= TORCH_VERSION_2_16_0
+
+#if TORCH_FEATURE_VERSION >= TORCH_VERSION_2_13_0
+// Specialization for torch::stable::Generator => StableIValue
+// Returns a new owning reference of the underlying Generator.
+template <>
+struct FromImpl<torch::stable::Generator> {
+  static StableIValue call(
+      const torch::stable::Generator& val,
+      [[maybe_unused]] uint64_t extension_build_version,
+      [[maybe_unused]] bool is_internal) {
+    AtenGeneratorHandle new_gen = nullptr;
+    STABLE_TORCH_ERROR_CODE_CHECK(
+        torch_new_generator_handle(val.get(), &new_gen));
+    return torch::stable::detail::from(new_gen);
+  }
+};
+#endif // TORCH_FEATURE_VERSION >= TORCH_VERSION_2_13_0
 
 // =============================================================================
 // FROM CONVERSIONS requiring TORCH_FEATURE_VERSION >= TORCH_VERSION_2_10_0
@@ -360,17 +449,17 @@ struct FromImpl<torch::headeronly::HeaderOnlyArrayRef<T>> {
       [[maybe_unused]] bool is_internal) {
     StableListHandle new_list_handle;
     try {
-      TORCH_ERROR_CODE_CHECK(
+      STABLE_TORCH_ERROR_CODE_CHECK(
           torch_new_list_reserve_size(val.size(), &new_list_handle));
       for (const auto& elem : val) {
-        TORCH_ERROR_CODE_CHECK(torch_list_push_back(
+        STABLE_TORCH_ERROR_CODE_CHECK(torch_list_push_back(
             new_list_handle, torch::stable::detail::from(elem)));
       }
       return torch::stable::detail::from(new_list_handle);
     } catch (const std::runtime_error&) {
       if (new_list_handle != nullptr) {
         // clean up memory if an error was thrown
-        TORCH_ERROR_CODE_CHECK(torch_delete_list(new_list_handle));
+        STABLE_TORCH_ERROR_CODE_CHECK(torch_delete_list(new_list_handle));
       }
       throw;
     }
@@ -422,7 +511,7 @@ struct FromImpl<std::string> {
       [[maybe_unused]] uint64_t extension_build_version,
       [[maybe_unused]] bool is_internal) {
     StringHandle handle;
-    TORCH_ERROR_CODE_CHECK(
+    STABLE_TORCH_ERROR_CODE_CHECK(
         torch_new_string_handle(val.c_str(), val.length(), &handle))
     return torch::stable::detail::from(handle);
   }
@@ -569,6 +658,10 @@ struct ToImpl<DeviceType> {
       return DeviceType::XPU;
     } else if (shim_devicetype == aoti_torch_device_type_mps()) {
       return DeviceType::MPS;
+#if TORCH_FEATURE_VERSION >= TORCH_VERSION_2_16_0
+    } else if (shim_devicetype == aoti_torch_device_type_mtia()) {
+      return DeviceType::MTIA;
+#endif // TORCH_FEATURE_VERSION >= TORCH_VERSION_2_16_0
     } else if (shim_devicetype == aoti_torch_device_type_privateuse1()) {
       return DeviceType::PrivateUse1;
     } else {
@@ -585,9 +678,9 @@ struct ToImpl<DeviceType> {
 template <>
 struct ToImpl<std::nullopt_t> {
   static std::nullopt_t call(
-      StableIValue val,
-      [[maybe_unused]] uint64_t extension_build_version,
-      [[maybe_unused]] bool is_internal) {
+      StableIValue /*val*/,
+      uint64_t /*extension_build_version*/,
+      bool /*is_internal*/) {
     // val should be equivalent to from(nullptr)
     return std::nullopt;
   }
@@ -611,8 +704,12 @@ struct ToImpl<std::optional<T>> {
     auto inner_val =
         detail::ToImpl<T>::call(*sivp, extension_build_version, is_internal);
 
-    // free the memory associated with StableIValue* sivp
+// free the memory associated with StableIValue* sivp
+#if TORCH_FEATURE_VERSION >= TORCH_VERSION_2_13_0
+    TORCH_ERROR_CODE_CHECK(torch_delete_stable_ivalue(sivp));
+#else
     delete sivp;
+#endif
 
     return std::make_optional(inner_val);
   }
@@ -631,6 +728,35 @@ struct ToImpl<torch::stable::Tensor> {
         torch::stable::detail::to<AtenTensorHandle>(val));
   }
 };
+
+#if TORCH_FEATURE_VERSION >= TORCH_VERSION_2_16_0
+// Unboxing adopts the reference owned by the stack.
+template <>
+struct ToImpl<torch::stable::SymInt> {
+  static torch::stable::SymInt call(
+      StableIValue val,
+      [[maybe_unused]] uint64_t extension_build_version,
+      [[maybe_unused]] bool is_internal) {
+    return torch::stable::SymInt::reclaim(detail::to<int64_t>(val));
+  }
+};
+#endif // TORCH_FEATURE_VERSION >= TORCH_VERSION_2_16_0
+
+#if TORCH_FEATURE_VERSION >= TORCH_VERSION_2_13_0
+// Specialization for StableIValue => torch::stable::Generator
+// The resulting stable::Generator steals ownership of the input's
+// underlying AtenGeneratorHandle.
+template <>
+struct ToImpl<torch::stable::Generator> {
+  static torch::stable::Generator call(
+      StableIValue val,
+      [[maybe_unused]] uint64_t extension_build_version,
+      [[maybe_unused]] bool is_internal) {
+    return torch::stable::Generator(
+        torch::stable::detail::to<AtenGeneratorHandle>(val));
+  }
+};
+#endif // TORCH_FEATURE_VERSION >= TORCH_VERSION_2_13_0
 
 // =============================================================================
 // TO CONVERSIONS requiring TORCH_FEATURE_VERSION >= TORCH_VERSION_2_10_0
@@ -713,19 +839,20 @@ struct ToImpl<std::vector<T>> {
     auto list_handle = torch::stable::detail::to<StableListHandle>(val);
     size_t size;
     try {
-      TORCH_ERROR_CODE_CHECK(torch_list_size(list_handle, &size));
+      STABLE_TORCH_ERROR_CODE_CHECK(torch_list_size(list_handle, &size));
       std::vector<T> result;
       result.reserve(size);
       for (size_t i = 0; i < size; i++) {
         StableIValue element;
-        TORCH_ERROR_CODE_CHECK(torch_list_get_item(list_handle, i, &element));
+        STABLE_TORCH_ERROR_CODE_CHECK(
+            torch_list_get_item(list_handle, i, &element));
         result.push_back(torch::stable::detail::to<T>(element));
       }
-      TORCH_ERROR_CODE_CHECK(torch_delete_list(list_handle));
+      STABLE_TORCH_ERROR_CODE_CHECK(torch_delete_list(list_handle));
       return result;
     } catch (const std::runtime_error&) {
       // clean up memory if an exception is thrown, and rethrow
-      TORCH_ERROR_CODE_CHECK(torch_delete_list(list_handle));
+      STABLE_TORCH_ERROR_CODE_CHECK(torch_delete_list(list_handle));
       throw;
     }
   }
@@ -751,27 +878,149 @@ struct ToImpl<torch::stable::Device> {
 };
 
 // Specialization for std::string
-// Returns a new std::string; the string in val is deleted.
+// Returns a std::string which owns its memory; consumes the handle in val,
+// including when reading or copying the string throws.
 template <>
 struct ToImpl<std::string> {
   static std::string call(
       StableIValue val,
       [[maybe_unused]] uint64_t extension_build_version,
       [[maybe_unused]] bool is_internal) {
-    StringHandle handle = torch::stable::detail::to<StringHandle>(val);
+    std::unique_ptr<StringOpaque, decltype(&torch_delete_string)> handle(
+        torch::stable::detail::to<StringHandle>(val), torch_delete_string);
     size_t length;
-    TORCH_ERROR_CODE_CHECK(torch_string_length(handle, &length));
+    STABLE_TORCH_ERROR_CODE_CHECK(torch_string_length(handle.get(), &length));
     const char* data;
-    TORCH_ERROR_CODE_CHECK(torch_string_c_str(handle, &data));
-    auto strptr = new std::string(data, length);
+    STABLE_TORCH_ERROR_CODE_CHECK(torch_string_c_str(handle.get(), &data));
+    const auto str = std::string(data, length);
 
-    // delete the old string before returning new string
-    TORCH_ERROR_CODE_CHECK(torch_delete_string(handle));
-    return *strptr;
+    // Preserve checked deletion on success; RAII handles exceptional exits.
+    STABLE_TORCH_ERROR_CODE_CHECK(torch_delete_string(handle.release()));
+    return str;
   }
 };
 
 #endif // TORCH_FEATURE_VERSION >= TORCH_VERSION_2_10_0
+
+// =============================================================================
+// FROM/TO CONVERSIONS requiring TORCH_FEATURE_VERSION >= TORCH_VERSION_2_12_0
+// =============================================================================
+#if TORCH_FEATURE_VERSION >= TORCH_VERSION_2_12_0
+
+// Specialization for torch::headeronly::Tag => StableIValue
+// Uses shim getter functions so the integer representation is resolved at
+// runtime from libtorch, not baked in at extension compile time.
+using torch::headeronly::Tag;
+template <>
+struct FromImpl<Tag> {
+  static StableIValue call(
+      Tag val,
+      [[maybe_unused]] uint64_t extension_build_version,
+      [[maybe_unused]] bool is_internal) {
+    switch (val) {
+      case Tag::core:
+        return torch::stable::detail::from(torch_tag_core());
+      case Tag::cudagraph_unsafe:
+        return torch::stable::detail::from(torch_tag_cudagraph_unsafe());
+      case Tag::data_dependent_output:
+        return torch::stable::detail::from(torch_tag_data_dependent_output());
+      case Tag::dynamic_output_shape:
+        return torch::stable::detail::from(torch_tag_dynamic_output_shape());
+      case Tag::flexible_layout:
+        return torch::stable::detail::from(torch_tag_flexible_layout());
+      case Tag::generated:
+        return torch::stable::detail::from(torch_tag_generated());
+      case Tag::inplace_view:
+        return torch::stable::detail::from(torch_tag_inplace_view());
+      case Tag::maybe_aliasing_or_mutating:
+        return torch::stable::detail::from(
+            torch_tag_maybe_aliasing_or_mutating());
+      case Tag::needs_contiguous_strides:
+        return torch::stable::detail::from(
+            torch_tag_needs_contiguous_strides());
+      case Tag::needs_exact_strides:
+        return torch::stable::detail::from(torch_tag_needs_exact_strides());
+      case Tag::needs_fixed_stride_order:
+        return torch::stable::detail::from(
+            torch_tag_needs_fixed_stride_order());
+      case Tag::nondeterministic_bitwise:
+        return torch::stable::detail::from(
+            torch_tag_nondeterministic_bitwise());
+      case Tag::nondeterministic_seeded:
+        return torch::stable::detail::from(torch_tag_nondeterministic_seeded());
+      case Tag::out_variant:
+        return torch::stable::detail::from(torch_tag_out_variant());
+      case Tag::pointwise:
+        return torch::stable::detail::from(torch_tag_pointwise());
+      case Tag::pt2_compliant_tag:
+        return torch::stable::detail::from(torch_tag_pt2_compliant_tag());
+      case Tag::reduction:
+        return torch::stable::detail::from(torch_tag_reduction());
+      case Tag::view_copy:
+        return torch::stable::detail::from(torch_tag_view_copy());
+      default:
+        STD_TORCH_CHECK(
+            false,
+            "Not yet supported Tag, please file an issue describing your use case.");
+    }
+  }
+};
+
+// Specialization for StableIValue => torch::headeronly::Tag
+template <>
+struct ToImpl<Tag> {
+  static Tag call(
+      StableIValue val,
+      [[maybe_unused]] uint64_t extension_build_version,
+      [[maybe_unused]] bool is_internal) {
+    int32_t shim_tag = torch::stable::detail::to<int32_t>(val);
+    if (shim_tag == torch_tag_core()) {
+      return Tag::core;
+    } else if (shim_tag == torch_tag_cudagraph_unsafe()) {
+      return Tag::cudagraph_unsafe;
+    } else if (shim_tag == torch_tag_data_dependent_output()) {
+      return Tag::data_dependent_output;
+    } else if (shim_tag == torch_tag_dynamic_output_shape()) {
+      return Tag::dynamic_output_shape;
+    } else if (shim_tag == torch_tag_flexible_layout()) {
+      return Tag::flexible_layout;
+    } else if (shim_tag == torch_tag_generated()) {
+      return Tag::generated;
+    } else if (shim_tag == torch_tag_inplace_view()) {
+      return Tag::inplace_view;
+    } else if (shim_tag == torch_tag_maybe_aliasing_or_mutating()) {
+      return Tag::maybe_aliasing_or_mutating;
+    } else if (shim_tag == torch_tag_needs_contiguous_strides()) {
+      return Tag::needs_contiguous_strides;
+    } else if (shim_tag == torch_tag_needs_exact_strides()) {
+      return Tag::needs_exact_strides;
+    } else if (shim_tag == torch_tag_needs_fixed_stride_order()) {
+      return Tag::needs_fixed_stride_order;
+    } else if (shim_tag == torch_tag_nondeterministic_bitwise()) {
+      return Tag::nondeterministic_bitwise;
+    } else if (shim_tag == torch_tag_nondeterministic_seeded()) {
+      return Tag::nondeterministic_seeded;
+    } else if (shim_tag == torch_tag_out_variant()) {
+      return Tag::out_variant;
+    } else if (shim_tag == torch_tag_pointwise()) {
+      return Tag::pointwise;
+    } else if (shim_tag == torch_tag_pt2_compliant_tag()) {
+      return Tag::pt2_compliant_tag;
+    } else if (shim_tag == torch_tag_reduction()) {
+      return Tag::reduction;
+    } else if (shim_tag == torch_tag_view_copy()) {
+      return Tag::view_copy;
+    } else {
+      STD_TORCH_CHECK(
+          false,
+          "Not yet supported Tag ",
+          std::to_string(shim_tag),
+          ", please file an issue describing your use case.");
+    }
+  }
+};
+
+#endif // TORCH_FEATURE_VERSION >= TORCH_VERSION_2_12_0
 
 // =============================================================================
 //  end to helpers for converting between StableIValue and T
@@ -792,12 +1041,17 @@ inline StableIValue from(const std::optional<T>& val) {
       val, aoti_torch_abi_version(), /*is_internal=*/false);
 }
 
-// The below overload is used! See https://godbolt.org/z/859cshxrW
-// We are suppressing the warning for versions clang12- and gcc11-
 [[maybe_unused]] inline StableIValue from(const torch::stable::Tensor& val) {
   return detail::FromImpl<torch::stable::Tensor>::call(
       val, aoti_torch_abi_version(), /*is_internal=*/false);
 }
+
+#if TORCH_FEATURE_VERSION >= TORCH_VERSION_2_16_0
+[[maybe_unused]] inline StableIValue from(const torch::stable::SymInt& val) {
+  return detail::FromImpl<torch::stable::SymInt>::call(
+      val, aoti_torch_abi_version(), /*is_internal=*/false);
+}
+#endif // TORCH_FEATURE_VERSION >= TORCH_VERSION_2_16_0
 
 template <typename T>
 inline T to(StableIValue val) {

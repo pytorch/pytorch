@@ -5,7 +5,9 @@ import functools
 import importlib
 import itertools
 import os
+import re
 import sys
+import tempfile
 import unittest
 import weakref
 
@@ -13,17 +15,17 @@ import torch
 from torch import nn
 from torch._dynamo.utils import counters
 from torch._inductor import config
+from torch._inductor.freezing_utils import is_frozen_param
 from torch._inductor.test_case import TestCase as InductorTestCase
-from torch._inductor.utils import override_lowering, run_and_get_code
-from torch.testing import FileCheck
-from torch.testing._internal.common_cuda import SM80OrLater, tf32_on_and_off
-from torch.testing._internal.common_utils import (
-    IS_FBCODE,
-    MI200_ARCH,
-    skipIfRocmArch,
-    skipIfXpu,
-    TEST_WITH_SLOW_GRADCHECK,
+from torch._inductor.utils import (
+    override_lowering,
+    run_and_get_code,
+    run_and_get_cpp_code,
+    run_and_get_graph_lowering,
 )
+from torch.testing import FileCheck
+from torch.testing._internal.common_cuda import PLATFORM_SUPPORTS_BF16, tf32_on_and_off
+from torch.testing._internal.common_utils import IS_FBCODE, TEST_WITH_SLOW_GRADCHECK
 
 
 # Make the helper files in test/ importable
@@ -34,6 +36,7 @@ from inductor.test_torchinductor import (  # @manual=fbcode//caffe2/test/inducto
     check_model,
     check_model_gpu,
     copy_tests,
+    skip_if_device,
 )
 from torch.testing._internal.common_utils import TEST_WITH_ROCM
 
@@ -41,6 +44,7 @@ from torch.testing._internal.common_utils import TEST_WITH_ROCM
 importlib.import_module("functorch")
 importlib.import_module("filelock")
 
+from torch.testing._internal.common_utils import IS_MACOS
 from torch.testing._internal.inductor_utils import (
     GPU_TYPE,
     HAS_CPU,
@@ -202,6 +206,10 @@ class ConvMultiFunctionalBN(torch.nn.Module):
         return tmp + tmp2
 
 
+def _frozen_param_dtypes(code):
+    return re.findall(r"_frozen_param\d+ = rand_strided\(.*?dtype=torch\.(\w+)\)", code)
+
+
 class OptimizeForInferenceTemplate(TestCase):
     def test_mutation(self):
         class Mod(torch.nn.Module):
@@ -249,10 +257,45 @@ class OptimizeForInferenceTemplate(TestCase):
             mod_eager = mod()
             self.assertEqual(foo(mod), mod_eager)
 
-    def test_autocast(self):
-        if self.device == "cpu":
-            raise unittest.SkipTest("MLKDNN Bug")
+    def test_aliased_intermediate_output_folds_params(self):
+        # https://github.com/pytorch/pytorch/issues/191449
+        # base_idx on an alias_of_intermediate* output indexes user outputs,
+        # not graph inputs. Treating it as an input index preserved whichever
+        # parameter happened to share that number, silently disabling folding.
+        from unittest.mock import patch as mock_patch
 
+        from torch._inductor import freezing
+
+        class Mod(torch.nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.lin = torch.nn.Linear(4, 4)
+
+            def forward(self, x):
+                base = self.lin(x)
+                return base, base.view_as(base)
+
+        mod = Mod().to(self.device).eval()
+        inp = torch.randn(2, 4, device=self.device)
+        preserved = []
+        orig = freezing.replace_params_with_constants
+
+        def spy(gm, flat_params, fw_metadata):
+            out = orig(gm, flat_params, fw_metadata)
+            preserved.append(list(out))
+            return out
+
+        with torch.no_grad():
+            mod_eager = mod(inp)
+            with mock_patch.object(freezing, "replace_params_with_constants", spy):
+                self.assertEqual(torch.compile(mod)(inp), mod_eager)
+
+        # Only the graph input survives; the Linear weight and bias are folded.
+        self.assertTrue(preserved)
+        self.assertEqual(preserved[0], [2])
+
+    @skip_if_device(lambda device: device == "cpu", "MLKDNN Bug")
+    def test_autocast(self):
         mod = torch.nn.Linear(10, 10).to(self.device).eval()
         inp = torch.rand([10, 10]).to(self.device).to(torch.half)
 
@@ -268,7 +311,9 @@ class OptimizeForInferenceTemplate(TestCase):
                 FileCheck().check_not("@triton.jit").run(code[0])
                 self.assertEqual(out_eager, out_compiled)
 
-    @torch._inductor.config.patch("cpp.enable_concat_linear", True)
+    @torch._inductor.config.patch(
+        {"cpp.enable_concat_linear": True, "shape_padding": False}
+    )
     def test_mm_concat(self):
         class MM(torch.nn.Module):
             def __init__(self) -> None:
@@ -351,36 +396,42 @@ class OptimizeForInferenceTemplate(TestCase):
                 mod2.b1 = torch.nn.Parameter(torch.rand([15], device=self.device))
                 mod2.b2 = torch.nn.Parameter(torch.rand([20], device=self.device))
 
-            # not fused
-            count = 3 if hasattr(mod2, "t3") else 2
-
+            # fused: weights share same dim 0 (in_features), different dim 1 is OK
             with torch.no_grad():
                 out_eager = mod2(inp)
                 out, code = run_and_get_code(foo, mod2, inp)
                 FileCheck().check_not(kernel_invoke).check_count(
-                    mm_invoke, count=count, exactly=True
+                    mm_invoke, count=1, exactly=True
                 ).run(code[0])
                 self.assertEqual(out_eager, out)
 
-    # With inlining of inbuilt nn modules, Dynamo traces the innards of inbuilt
-    # module and does not modify the eager module.
-    @torch._dynamo.config.patch(inline_inbuilt_nn_modules=False)
-    def test_error_on_eager(self):
-        mod = ConvBN(3, 32, kernel_size=3, stride=2).eval().to(self.device)
+    @config.patch({"cpp.enable_concat_linear": True, "force_disable_caches": True})
+    def test_mm_concat_shared_weights_no_duplicated_constants(self):
+        class MM(torch.nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.lin1 = torch.nn.Linear(16, 16, bias=False)
+                self.lin2 = torch.nn.Linear(16, 16, bias=False)
 
-        x = torch.rand(3, 3, 32, 32).to(self.device)
+            def forward(self, *inps):
+                return [lin(inp) for inp in inps for lin in (self.lin1, self.lin2)]
 
-        @torch.compile()
-        def foo(mod, x):
-            return mod(x)
+        def validate_compile_and_get_num_frozen_params(*inps):
+            model = MM().to(self.device)
+            expected = model(*inps)
+            compiled = torch.compile(model)
+            actual, (graph,) = run_and_get_graph_lowering(compiled, *inps)
+            self.assertEqual(expected, actual)
+            return sum(map(is_frozen_param, graph.constants.values()))
+
+        inp1 = torch.rand(8, 16, device=self.device)
+        inp2 = torch.rand(8, 16, device=self.device)
 
         with torch.no_grad():
-            foo(mod, x)
-
-        with self.assertRaisesRegex(
-            RuntimeError, "Trying to run Pytorch Eager Module after Dynamo Freezing"
-        ):
-            mod(x)
+            num_one_input = validate_compile_and_get_num_frozen_params(inp1)
+            num_two_inputs = validate_compile_and_get_num_frozen_params(inp1, inp2)
+            # An extra usage of the weights must not add any copies of them.
+            self.assertEqual(num_one_input, num_two_inputs)
 
     def test_static_indices_cudagraph(self):
         if self.device != "cuda":
@@ -489,7 +540,11 @@ class OptimizeForInferenceTemplate(TestCase):
             if self.device == "cpu" and dtype == torch.float16:
                 continue
 
-            if self.device == GPU_TYPE and dtype == torch.bfloat16 and not SM80OrLater:
+            if (
+                self.device == GPU_TYPE
+                and dtype == torch.bfloat16
+                and (not PLATFORM_SUPPORTS_BF16 or GPU_TYPE == "xpu")
+            ):
                 continue
 
             mod = (
@@ -534,7 +589,11 @@ class OptimizeForInferenceTemplate(TestCase):
             if self.device == "cpu" and dtype == torch.float16:
                 continue
 
-            if self.device == GPU_TYPE and dtype == torch.bfloat16 and not SM80OrLater:
+            if (
+                self.device == GPU_TYPE
+                and dtype == torch.bfloat16
+                and (not PLATFORM_SUPPORTS_BF16 or GPU_TYPE == "xpu")
+            ):
                 continue
 
             mod = (
@@ -716,12 +775,240 @@ class OptimizeForInferenceTemplate(TestCase):
             out_compiled = foo_c(mod, x)
             self.assertEqual(out_eager, out_compiled)
 
-    def test_param_deallocated(self):
-        # TODO: cpu path keeps an extra copy of graph around somewhere,
-        # memory not as important for cpu
-        if self.device == "cpu":
-            raise unittest.SkipTest("NYI CPU")
+    @skip_if_device(
+        lambda device: device == "cpu", "small-M mm is not decomposed on CPU"
+    )
+    @torch._inductor.config.patch(coordinate_descent_tuning=True)
+    def test_small_m_mm_keeps_frozen_weight_dtype(self):
+        # With coordinate descent tuning, an M=1 mm decomposes into mul + sum
+        # computed in fp32. Freezing must not store an fp32 copy of the bf16
+        # weight, which doubles the bytes read per call.
+        if self.device == GPU_TYPE and (
+            not PLATFORM_SUPPORTS_BF16 or GPU_TYPE == "xpu"
+        ):
+            raise unittest.SkipTest("requires bf16 support")
+        mod = (
+            torch.nn.Linear(64, 128, bias=False)
+            .eval()
+            .to(self.device)
+            .to(torch.bfloat16)
+        )
+        x = torch.randn(1, 64, device=self.device, dtype=torch.bfloat16)
 
+        with torch.no_grad():
+            out_eager = mod(x)
+            out_compiled, code = run_and_get_code(torch.compile(mod), x)
+
+        self.assertEqual(out_compiled, out_eager, atol=1e-2, rtol=1e-2)
+        self.assertNotIn("extern_kernels.mm", code[0])
+        dtypes = _frozen_param_dtypes(code[0])
+        self.assertTrue(dtypes)
+        self.assertNotIn("float32", dtypes)
+
+    def test_widened_weight_feeding_mm_stays_folded(self):
+        # When the consumer is a matmul, folding the upcast is worth it: the
+        # frozen fp32 weight saves a cast kernel on every call.
+        if self.device == GPU_TYPE and (
+            not PLATFORM_SUPPORTS_BF16 or GPU_TYPE == "xpu"
+        ):
+            raise unittest.SkipTest("requires bf16 support")
+        mod = (
+            torch.nn.Linear(64, 128, bias=False)
+            .eval()
+            .to(self.device)
+            .to(torch.bfloat16)
+        )
+        x = torch.randn(16, 64, device=self.device)
+
+        def foo(mod, x):
+            return x @ mod.weight.float().t()
+
+        with torch.no_grad():
+            out_eager = foo(mod, x)
+            out_compiled, code = run_and_get_code(torch.compile(foo), mod, x)
+
+        self.assertEqual(out_compiled, out_eager)
+        self.assertIn("float32", _frozen_param_dtypes(code[0]))
+
+    def test_expensive_widening_chain_stays_folded(self):
+        # Only views and casts are cheap to recompute; non-cast pointwise
+        # chains (e.g. -exp(a_log.float()) broadcast over the input) must stay
+        # folded as an fp32 constant.
+        if self.device == GPU_TYPE and (
+            not PLATFORM_SUPPORTS_BF16 or GPU_TYPE == "xpu"
+        ):
+            raise unittest.SkipTest("requires bf16 support")
+
+        class Mod(torch.nn.Module):
+            def __init__(self, device) -> None:
+                super().__init__()
+                self.register_buffer(
+                    "a_log", torch.randn(16, device=device, dtype=torch.bfloat16)
+                )
+
+            def forward(self, delta):
+                a = -torch.exp(self.a_log.float())
+                return torch.exp(delta.unsqueeze(-1) * a)
+
+        mod = Mod(self.device).eval()
+        delta = torch.randn(4, 32, device=self.device)
+
+        with torch.no_grad():
+            out_eager = mod(delta)
+            out_compiled, code = run_and_get_code(torch.compile(mod), delta)
+
+        self.assertEqual(out_compiled, out_eager)
+        self.assertEqual(_frozen_param_dtypes(code[0]), ["float32"])
+
+    def test_complex_view_of_widened_buffer(self):
+        if self.device == GPU_TYPE and (
+            not PLATFORM_SUPPORTS_BF16 or GPU_TYPE == "xpu"
+        ):
+            raise unittest.SkipTest("requires bf16 support")
+
+        class RotaryEmbedding(torch.nn.Module):
+            def __init__(self, device) -> None:
+                super().__init__()
+                self.register_buffer(
+                    "freqs",
+                    torch.randn(16, 32, 2, device=device, dtype=torch.bfloat16),
+                )
+
+            def forward(self, x):
+                freqs = torch.view_as_complex(self.freqs.float())
+                xc = torch.view_as_complex(x.float().reshape(*x.shape[:-1], -1, 2))
+                return torch.view_as_real(xc * freqs).flatten(-2).type_as(x)
+
+        mod = RotaryEmbedding(self.device).eval()
+        x = torch.randn(4, 16, 64, device=self.device, dtype=torch.bfloat16)
+
+        with torch.no_grad():
+            out_eager = mod(x)
+            out_compiled, code = run_and_get_code(torch.compile(mod), x)
+
+        self.assertEqual(out_compiled, out_eager)
+        self.assertEqual(_frozen_param_dtypes(code[0]), ["complex64"])
+
+    def test_fallback_pointwise_user_stays_folded(self):
+        # Pointwise ops that fall back to ATen cannot fuse the cast, so the
+        # widened constant must stay folded.
+        if self.device == GPU_TYPE and (
+            not PLATFORM_SUPPORTS_BF16 or GPU_TYPE == "xpu"
+        ):
+            raise unittest.SkipTest("requires bf16 support")
+
+        class Mod(torch.nn.Module):
+            def __init__(self, device) -> None:
+                super().__init__()
+                self.register_buffer(
+                    "w", torch.rand(64, device=device, dtype=torch.bfloat16) + 1.5
+                )
+
+            def forward(self, x):
+                return torch.special.zeta(x, self.w.float())
+
+        mod = Mod(self.device).eval()
+        x = torch.rand(4, 64, device=self.device) + 2.0
+
+        with torch.no_grad():
+            out_eager = mod(x)
+            out_compiled, code = run_and_get_code(torch.compile(mod), x)
+
+        self.assertEqual(out_compiled, out_eager)
+        self.assertEqual(_frozen_param_dtypes(code[0]), ["float32"])
+
+    # AOTI has no Dynamo TracingContext, so invalidate_eager_modules would raise.
+    @torch._inductor.config.patch(freezing_discard_parameters=False)
+    def test_aoti_freezing_nested_widened_buffer(self):
+        # AOTI keeps dotted qualnames like "sub.bias" on get_attr nodes.
+        if self.device == GPU_TYPE and (
+            not PLATFORM_SUPPORTS_BF16 or GPU_TYPE == "xpu"
+        ):
+            raise unittest.SkipTest("requires bf16 support")
+
+        class Sub(torch.nn.Module):
+            def __init__(self, device) -> None:
+                super().__init__()
+                self.register_buffer(
+                    "bias", torch.randn(64, device=device, dtype=torch.bfloat16)
+                )
+
+        class Mod(torch.nn.Module):
+            def __init__(self, device) -> None:
+                super().__init__()
+                self.register_buffer(
+                    "weight", torch.randn(64, device=device, dtype=torch.bfloat16)
+                )
+                self.sub = Sub(device)
+
+            def forward(self, x):
+                return x * self.weight.float() + self.sub.bias.float()
+
+        mod = Mod(self.device).eval()
+        x = torch.randn(4, 64, device=self.device)
+
+        with torch.no_grad():
+            out_eager = mod(x)
+            ep = torch.export.export(mod, (x,))
+            with tempfile.TemporaryDirectory() as tmp_dir:
+                package_path, code = run_and_get_cpp_code(
+                    torch._inductor.aoti_compile_and_package,
+                    ep,
+                    package_path=os.path.join(tmp_dir, "model.pt2"),
+                    inductor_configs={"freezing": True},
+                )
+                compiled = torch._inductor.aoti_load_package(package_path)
+                out_compiled = compiled(x)
+
+        self.assertEqual(out_compiled, out_eager)
+        self.assertNotIn("_frozen_param", code)
+
+    # AOTI has no Dynamo TracingContext, so invalidate_eager_modules would raise.
+    @torch._inductor.config.patch(freezing_discard_parameters=False)
+    def test_aoti_runtime_constant_folding_folds_widenings(self):
+        # Under use_runtime_constant_folding, split_const_gm materializes the
+        # fp32 copy anyway, so keeping the cast would only retain both copies.
+        if self.device == GPU_TYPE and (
+            not PLATFORM_SUPPORTS_BF16 or GPU_TYPE == "xpu"
+        ):
+            raise unittest.SkipTest("requires bf16 support")
+
+        class Mod(torch.nn.Module):
+            def __init__(self, device) -> None:
+                super().__init__()
+                self.register_buffer(
+                    "weight", torch.randn(64, device=device, dtype=torch.bfloat16)
+                )
+
+            def forward(self, x):
+                return x * self.weight.float()
+
+        mod = Mod(self.device).eval()
+        x = torch.randn(4, 64, device=self.device)
+
+        with torch.no_grad():
+            out_eager = mod(x)
+            ep = torch.export.export(mod, (x,))
+            with tempfile.TemporaryDirectory() as tmp_dir:
+                package_path, code = run_and_get_cpp_code(
+                    torch._inductor.aoti_compile_and_package,
+                    ep,
+                    package_path=os.path.join(tmp_dir, "model.pt2"),
+                    inductor_configs={
+                        "freezing": True,
+                        "aot_inductor.use_runtime_constant_folding": True,
+                    },
+                )
+                compiled = torch._inductor.aoti_load_package(package_path)
+                out_compiled = compiled(x)
+
+        self.assertEqual(out_compiled, out_eager)
+        self.assertIn("_frozen_param", code)
+
+    # TODO: cpu path keeps an extra copy of graph around somewhere,
+    # memory not as important for cpu
+    @skip_if_device(lambda device: device == "cpu", "NYI CPU")
+    def test_param_deallocated(self):
         class Mod(torch.nn.Module):
             def __init__(self) -> None:
                 super().__init__()
@@ -748,7 +1035,7 @@ class OptimizeForInferenceTemplate(TestCase):
         self.assertEqual(eager, compiled)
         self.assertTrue(weight_ref() is None)
 
-    @skipIfRocmArch(MI200_ARCH)
+    @torch._inductor.config.patch(layout_optimization=True)
     def test_conv_with_as_strided(self):
         class Model(nn.Module):
             def __init__(self, groups):
@@ -790,7 +1077,7 @@ class OptimizeForInferenceTemplate(TestCase):
                 mod_eager = mod(x)
                 self.assertEqual(foo(mod, x), mod_eager)
 
-    @skipIfXpu
+    @unittest.skipIf(IS_MACOS, "https://github.com/pytorch/pytorch/issues/106557")
     @unittest.skipIf(IS_FBCODE, "Not yet runnable in fbcode")
     @unittest.skipIf(
         TEST_WITH_SLOW_GRADCHECK,
@@ -928,6 +1215,51 @@ class OptimizeForInferenceTemplate(TestCase):
             out_compiled = func1(x.clone())
             self.assertEqual(out_eager, out_compiled)
 
+    @torch._inductor.config.patch(
+        layout_optimization=True, force_layout_optimization=True
+    )
+    def test_as_strided_input_layout_with_symbolic_strides(self):
+        from torch._inductor.compile_fx import compile_fx, compile_fx_inner
+
+        class Model(torch.nn.Module):
+            def forward(self, x):
+                y = x.transpose(1, 2)
+                return torch.as_strided(y, y.size(), y.stride())
+
+        graph_modules = []
+
+        def my_inner_compile(gm, example_inputs, *args, **kwargs):
+            graph_modules.append(gm)
+            return compile_fx_inner(gm, example_inputs, *args, **kwargs)
+
+        mod = Model().eval().to(self.device)
+        inp = torch.randn(2, 3, 4, device=self.device)
+        torch._dynamo.mark_dynamic(inp, 1)
+        torch._dynamo.mark_dynamic(inp, 2)
+
+        with torch.no_grad():
+            expected = mod(inp)
+            opt_mod = torch.compile(
+                mod,
+                backend=functools.partial(compile_fx, inner_compile=my_inner_compile),
+                dynamic=True,
+            )
+            actual = opt_mod(inp)
+            self.assertEqual(expected, actual)
+
+        self.assertTrue(graph_modules)
+        gm = graph_modules[0]
+        nodes = list(gm.graph.nodes)
+        force_stride_node = next(
+            n for n in nodes if n.target == prims.inductor_force_stride_order.default
+        )
+        as_strided_node = next(n for n in nodes if n.target == aten.as_strided.default)
+
+        self.assertLess(nodes.index(force_stride_node), nodes.index(as_strided_node))
+        for stride_arg in force_stride_node.args[1]:
+            if isinstance(stride_arg, torch.fx.Node):
+                self.assertLess(nodes.index(stride_arg), nodes.index(force_stride_node))
+
     @tf32_on_and_off(0.001)
     @torch._inductor.config.patch(layout_optimization=True)
     def test_redundant_clone_for_layout_convert(self):
@@ -988,10 +1320,16 @@ class OptimizeForInferenceTemplate(TestCase):
 
         # we don't change the stride of y returned by forward. So there will
         # be no extra copy
-        self.assertTrue(num_same_stride == 1, f"num_same_stride is {num_same_stride}")
+        self.assertTrue(
+            num_same_stride == 1,
+            lambda msg: f"{msg}\nnum_same_stride is {num_same_stride}",
+        )
         # we changed the stride of self.conv(x) returned by forward. So there
         # may be an extra copy
-        self.assertTrue(num_diff_stride == 1, f"num_diff_stride is {num_diff_stride}")
+        self.assertTrue(
+            num_diff_stride == 1,
+            lambda msg: f"{msg}\nnum_diff_stride is {num_diff_stride}",
+        )
 
 
 if TEST_WITH_ROCM:

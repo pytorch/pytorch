@@ -2,7 +2,8 @@ set(PYTORCH_FOUND_HIP FALSE)
 
 # If ROCM_PATH is set, assume intention is to compile with
 # ROCm support and error out if the ROCM_PATH does not exist.
-# Else ROCM_PATH does not exist, assume a default of /opt/rocm
+# Else ROCM_PATH does not exist, try to get it from rocm-sdk,
+# or assume a default of /opt/rocm
 # In the latter case, if /opt/rocm does not exist emit status
 # message and return.
 if(DEFINED ENV{ROCM_PATH})
@@ -13,11 +14,31 @@ if(DEFINED ENV{ROCM_PATH})
       "Set a valid ROCM_PATH or unset ROCM_PATH environment variable to fix.")
   endif()
 else()
-  if(UNIX)
-    set(ROCM_PATH /opt/rocm)
-  else() # Win32
-    set(ROCM_PATH C:/opt/rocm)
+  # Try to get ROCM_PATH from rocm-sdk if available
+  find_program(ROCM_SDK_EXECUTABLE rocm-sdk)
+  if(ROCM_SDK_EXECUTABLE)
+    execute_process(
+      COMMAND ${ROCM_SDK_EXECUTABLE} path --root
+      OUTPUT_VARIABLE ROCM_SDK_PATH
+      OUTPUT_STRIP_TRAILING_WHITESPACE
+      RESULT_VARIABLE ROCM_SDK_RESULT
+      ERROR_QUIET
+    )
+    if(ROCM_SDK_RESULT EQUAL 0 AND EXISTS "${ROCM_SDK_PATH}")
+      set(ROCM_PATH "${ROCM_SDK_PATH}")
+      message(STATUS "Found ROCm installation via rocm-sdk at: ${ROCM_PATH}")
+    endif()
   endif()
+
+  # Fall back to default paths if rocm-sdk did not work
+  if(NOT DEFINED ROCM_PATH OR NOT EXISTS ${ROCM_PATH})
+    if(UNIX)
+      set(ROCM_PATH /opt/rocm)
+    else() # Win32
+      set(ROCM_PATH C:/opt/rocm)
+    endif()
+  endif()
+
   if(NOT EXISTS ${ROCM_PATH})
     message(STATUS
         "ROCM_PATH environment variable is not set and ${ROCM_PATH} does not exist.\n"
@@ -50,15 +71,6 @@ if(PYTORCH_ROCM_ARCH STREQUAL "")
 endif()
 message("Building PyTorch for GPU arch: ${PYTORCH_ROCM_ARCH}")
 
-# Add HIP to the CMAKE Module Path
-# needed because the find_package call to this module uses the Module mode search
-# https://cmake.org/cmake/help/latest/command/find_package.html#search-modes
-if(UNIX)
-  set(CMAKE_MODULE_PATH ${ROCM_PATH}/lib/cmake/hip ${CMAKE_MODULE_PATH})
-else() # Win32
-  set(CMAKE_MODULE_PATH ${ROCM_PATH}/cmake/ ${CMAKE_MODULE_PATH})
-endif()
-
 # Add ROCM_PATH to CMAKE_PREFIX_PATH, needed because the find_package
 # call to individual ROCM components uses the Config mode search
 list(APPEND CMAKE_PREFIX_PATH ${ROCM_PATH})
@@ -75,14 +87,111 @@ macro(find_package_and_print_version PACKAGE_NAME)
   endif()
 endmacro()
 
-# Find the HIP Package
-# MODULE argument is added for clarity that CMake is searching
-# for FindHIP.cmake in Module mode
-find_package_and_print_version(HIP 1.0 MODULE)
+# Use CMake's native HIP language support instead of FindHIP.cmake.
+# Set up the HIP compiler before calling enable_language(HIP). Keep a compiler
+# that is already set, by -D or an earlier enable_language(HIP): replacing it,
+# even with another spelling of the same path, makes CMake delete the whole
+# cache and reconfigure. Not "DEFINED": a failed check_language(HIP) caches
+# NOTFOUND, and that still needs the lookup below.
+if(NOT CMAKE_HIP_COMPILER)
+  if(DEFINED ENV{HIP_CLANG_PATH})
+    file(TO_CMAKE_PATH "$ENV{HIP_CLANG_PATH}" _hip_clang_dir)
+  else()
+    set(_hip_clang_dir "${ROCM_PATH}/lib/llvm/bin")
+  endif()
+  if(WIN32)
+    get_property(_hip_enabled_languages GLOBAL PROPERTY ENABLED_LANGUAGES)
+    if(CMAKE_VERSION VERSION_LESS 4.3 AND NOT "HIP" IN_LIST _hip_enabled_languages)
+      message(FATAL_ERROR
+        "PyTorch's default Windows HIP compiler (clang-cl) requires CMake 4.3 or newer. "
+        "Found CMake ${CMAKE_VERSION}. "
+        "Upgrade with: pip install \"cmake>=4.3\".")
+    endif()
+    set(CMAKE_HIP_COMPILER "${_hip_clang_dir}/clang-cl.exe")
+  else()
+    set(CMAKE_HIP_COMPILER "${_hip_clang_dir}/clang++")
+  endif()
+  if(NOT EXISTS "${CMAKE_HIP_COMPILER}")
+    message(FATAL_ERROR "HIP compiler not found at ${CMAKE_HIP_COMPILER}")
+  endif()
+endif()
 
-if(HIP_FOUND)
-  set(PYTORCH_FOUND_HIP TRUE)
-  find_package_and_print_version(hip REQUIRED CONFIG)
+set(CMAKE_HIP_PLATFORM "amd" CACHE STRING "HIP platform" FORCE)
+set(CMAKE_HIP_ARCHITECTURES ${PYTORCH_ROCM_ARCH})
+
+# CMake populates CMAKE_<LANG>_USING_LINKER_<TYPE> for C/CXX (Clang) but not for
+# HIP, so a global CMAKE_LINKER_TYPE (e.g. LLD) leaks into enable_language(HIP)'s
+# ABI probe and aborts with "LINKER_TYPE '<TYPE>' is unknown or not supported by
+# this toolchain". HIP here is the same clang++ driver as CXX, so reuse the CXX
+# linker-type mapping; fall back to the standard -fuse-ld flag if CXX has none.
+if(CMAKE_LINKER_TYPE AND NOT DEFINED CMAKE_HIP_USING_LINKER_${CMAKE_LINKER_TYPE})
+  if(DEFINED CMAKE_CXX_USING_LINKER_${CMAKE_LINKER_TYPE})
+    set(CMAKE_HIP_USING_LINKER_${CMAKE_LINKER_TYPE}
+        "${CMAKE_CXX_USING_LINKER_${CMAKE_LINKER_TYPE}}")
+    if(DEFINED CMAKE_CXX_USING_LINKER_MODE)
+      set(CMAKE_HIP_USING_LINKER_MODE "${CMAKE_CXX_USING_LINKER_MODE}")
+    endif()
+  else()
+    string(TOLOWER "${CMAKE_LINKER_TYPE}" _hip_linker_lc)
+    set(CMAKE_HIP_USING_LINKER_${CMAKE_LINKER_TYPE} "-fuse-ld=${_hip_linker_lc}")
+  endif()
+endif()
+
+enable_language(HIP)
+message(STATUS "HIP language enabled with compiler: ${CMAKE_HIP_COMPILER}")
+message(STATUS "HIP architectures: ${CMAKE_HIP_ARCHITECTURES}")
+
+if(WIN32 AND CMAKE_HIP_COMPILER_FRONTEND_VARIANT STREQUAL "MSVC")
+  # clang-cl names every intermediate offload job after the object path given
+  # with CMake's default output flag. With more than one --offload-arch, all
+  # device compiles then write to the same file and the last architecture's
+  # bitcode is packaged for every target. /o names only the final object and
+  # leaves the intermediates as unique temporary files.
+  # See https://github.com/llvm/llvm-project/pull/215663.
+  string(REPLACE "/Fo<OBJECT>" "/o <OBJECT>" CMAKE_HIP_COMPILE_OBJECT "${CMAKE_HIP_COMPILE_OBJECT}")  # codespell:ignore fo
+endif()
+
+# Remove any FindHIP.cmake module paths to prevent downstream contamination.
+# FindHIP.cmake overrides global variables like CMAKE_HIP_LINK_EXECUTABLE
+# (pointing to hipcc_linker_cmake_helper, a bash script that doesn't exist on Windows).
+list(FILTER CMAKE_MODULE_PATH EXCLUDE REGEX ".*/cmake/hip$")
+
+set(PYTORCH_FOUND_HIP TRUE)
+find_package_and_print_version(hip REQUIRED CONFIG)
+
+# hip::amdhip64's own DT_NEEDED on libhsa-runtime64.so must resolve at link
+# time. Nothing propagates ${ROCM_PATH}/lib as an -rpath-link entry for it, so
+# if some OTHER -rpath-link source elsewhere in the build (e.g. c10's NUMA
+# workaround, which points at libnuma's directory) happens to also contain an
+# unrelated system libhsa-runtime64.so (a stray distro package sharing that
+# multiarch dir), the linker's rpath-link search -- which is checked before
+# -rpath -- resolves against that wrong/incompatible version instead, causing
+# "undefined reference to hsa_amd_vmem_*"-style failures in ANY target that
+# transitively links hip::amdhip64, however deep. Attach this ROCm install's
+# own lib dir directly to the imported target so every consumer inherits it,
+# regardless of how many levels of target_link_libraries separate them from
+# hip::amdhip64. ELF/GNU-ld only.
+if(NOT WIN32 AND NOT APPLE AND TARGET hip::amdhip64)
+  set_property(TARGET hip::amdhip64 APPEND PROPERTY
+    INTERFACE_LINK_OPTIONS "$<BUILD_INTERFACE:LINKER:-rpath-link,${ROCM_PATH}/lib>")
+  # TheRock's vendored sysdeps (e.g. liblzma, needed by a from-source AOTriton)
+  # live outside lib/, so their DT_NEEDED entries need their own entry.
+  if(EXISTS "${ROCM_PATH}/lib/rocm_sysdeps/lib")
+    set_property(TARGET hip::amdhip64 APPEND PROPERTY
+      INTERFACE_LINK_OPTIONS "$<BUILD_INTERFACE:LINKER:-rpath-link,${ROCM_PATH}/lib/rocm_sysdeps/lib>")
+  endif()
+endif()
+
+# Map lowercase hip_VERSION vars (from CONFIG mode) to uppercase HIP_VERSION
+# vars that the rest of PyTorch's build expects (previously set by FindHIP MODULE).
+if(hip_VERSION AND NOT HIP_VERSION)
+  set(HIP_VERSION "${hip_VERSION}")
+  set(HIP_VERSION_MAJOR "${hip_VERSION_MAJOR}")
+  set(HIP_VERSION_MINOR "${hip_VERSION_MINOR}")
+  set(HIP_VERSION_PATCH "${hip_VERSION_PATCH}")
+endif()
+
+if(PYTORCH_FOUND_HIP)
   if(HIP_VERSION)
     # Check if HIP_VERSION contains a dash (e.g., "7.1.25421-32f9fa6ca5")
     # and strip everything after it to get clean numeric version
@@ -184,6 +293,7 @@ if(HIP_FOUND)
   find_package_and_print_version(rocthrust REQUIRED)
   find_package_and_print_version(hipsolver REQUIRED)
   find_package_and_print_version(rocsolver REQUIRED)
+  find_package_and_print_version(rocshmem)
   # workaround cmake 4 build issue
   if(CMAKE_VERSION VERSION_GREATER_EQUAL "4.0.0")
     message(WARNING "Work around hiprtc cmake failure for cmake >= 4")
@@ -198,64 +308,73 @@ if(HIP_FOUND)
   if(UNIX)
     find_package_and_print_version(rccl)
     find_package_and_print_version(hsa-runtime64 REQUIRED)
+    # hipFile and amd_smi are Linux-only dependencies and ship with
+    # ROCm 7.14 and later, where they are required.
+    if(ROCM_VERSION_DEV VERSION_GREATER_EQUAL "7.14.0")
+      find_package_and_print_version(hipfile REQUIRED)
+      find_package_and_print_version(amd_smi REQUIRED)
+    endif()
   endif()
 
   # Optional components.
   find_package_and_print_version(hipsparselt)  # Will be required when ready.
+  # ROCm 8.0 and later requires libhipcxx! This should be marked as
+  # 'REQUIRED' once minimal ROCm version is bumped to 8.0 or later.
+  find_package_and_print_version(libhipcxx)
 
   list(REMOVE_DUPLICATES ROCM_INCLUDE_DIRS)
 
   if(UNIX)
     # roctx is part of roctracer
     find_library(ROCM_ROCTX_LIB roctx64 HINTS ${ROCM_PATH}/lib)
+  endif()
 
-    set(PROJECT_RANDOM_BINARY_DIR "${PROJECT_BINARY_DIR}")
+  set(PROJECT_RANDOM_BINARY_DIR "${PROJECT_BINARY_DIR}")
 
-    if(ROCM_VERSION_DEV VERSION_GREATER_EQUAL "5.7.0")
-      # check whether hipblaslt provides HIPBLASLT_MATMUL_MATRIX_SCALE_OUTER_VEC_32F
-      set(file "${PROJECT_BINARY_DIR}/hipblaslt_test_outer_vec.cc")
-      file(WRITE ${file} ""
-        "#define LEGACY_HIPBLAS_DIRECT\n"
-        "#include <hipblaslt/hipblaslt.h>\n"
-        "int main() {\n"
-        "    hipblasLtMatmulMatrixScale_t attr = HIPBLASLT_MATMUL_MATRIX_SCALE_OUTER_VEC_32F;\n"
-        "    return 0;\n"
-        "}\n"
-        )
-      try_compile(hipblaslt_compile_result_outer_vec ${PROJECT_RANDOM_BINARY_DIR} ${file}
-        CMAKE_FLAGS "-DINCLUDE_DIRECTORIES=${ROCM_INCLUDE_DIRS}"
-        COMPILE_DEFINITIONS -D__HIP_PLATFORM_AMD__ -D__HIP_PLATFORM_HCC__
-        OUTPUT_VARIABLE hipblaslt_compile_output_outer_vec)
+  if(ROCM_VERSION_DEV VERSION_GREATER_EQUAL "5.7.0")
+    # check whether hipblaslt provides HIPBLASLT_MATMUL_MATRIX_SCALE_OUTER_VEC_32F
+    set(file "${PROJECT_BINARY_DIR}/hipblaslt_test_outer_vec.cc")
+    file(WRITE ${file} ""
+      "#define LEGACY_HIPBLAS_DIRECT\n"
+      "#include <hipblaslt/hipblaslt.h>\n"
+      "int main() {\n"
+      "    hipblasLtMatmulMatrixScale_t attr = HIPBLASLT_MATMUL_MATRIX_SCALE_OUTER_VEC_32F;\n"
+      "    return 0;\n"
+      "}\n"
+      )
+    try_compile(hipblaslt_compile_result_outer_vec ${PROJECT_RANDOM_BINARY_DIR} ${file}
+      CMAKE_FLAGS "-DINCLUDE_DIRECTORIES=${ROCM_INCLUDE_DIRS}"
+      COMPILE_DEFINITIONS -D__HIP_PLATFORM_AMD__ -D__HIP_PLATFORM_HCC__
+      OUTPUT_VARIABLE hipblaslt_compile_output_outer_vec)
 
-      # check whether hipblaslt provides HIPBLASLT_MATMUL_DESC_A_SCALE_POINTER_VEC_EXT
-      set(file "${PROJECT_BINARY_DIR}/hipblaslt_test_vec_ext.cc")
-      file(WRITE ${file} ""
-        "#define LEGACY_HIPBLAS_DIRECT\n"
-        "#include <hipblaslt/hipblaslt.h>\n"
-        "int main() {\n"
-        "    hipblasLtMatmulDescAttributes_t attr = HIPBLASLT_MATMUL_DESC_A_SCALE_POINTER_VEC_EXT;\n"
-        "    return 0;\n"
-        "}\n"
-        )
-      try_compile(hipblaslt_compile_result_vec_ext ${PROJECT_RANDOM_BINARY_DIR} ${file}
-        CMAKE_FLAGS "-DINCLUDE_DIRECTORIES=${ROCM_INCLUDE_DIRS}"
-        COMPILE_DEFINITIONS -D__HIP_PLATFORM_AMD__ -D__HIP_PLATFORM_HCC__
-        OUTPUT_VARIABLE hipblaslt_compile_output_vec_ext)
+    # check whether hipblaslt provides HIPBLASLT_MATMUL_DESC_A_SCALE_POINTER_VEC_EXT
+    set(file "${PROJECT_BINARY_DIR}/hipblaslt_test_vec_ext.cc")
+    file(WRITE ${file} ""
+      "#define LEGACY_HIPBLAS_DIRECT\n"
+      "#include <hipblaslt/hipblaslt.h>\n"
+      "int main() {\n"
+      "    hipblasLtMatmulDescAttributes_t attr = HIPBLASLT_MATMUL_DESC_A_SCALE_POINTER_VEC_EXT;\n"
+      "    return 0;\n"
+      "}\n"
+      )
+    try_compile(hipblaslt_compile_result_vec_ext ${PROJECT_RANDOM_BINARY_DIR} ${file}
+      CMAKE_FLAGS "-DINCLUDE_DIRECTORIES=${ROCM_INCLUDE_DIRS}"
+      COMPILE_DEFINITIONS -D__HIP_PLATFORM_AMD__ -D__HIP_PLATFORM_HCC__
+      OUTPUT_VARIABLE hipblaslt_compile_output_vec_ext)
 
-      if(hipblaslt_compile_result_outer_vec)
-        set(HIPBLASLT_OUTER_VEC ON)
-        set(HIPBLASLT_VEC_EXT OFF)
-        message("hipblaslt is using scale pointer outer vec")
-      elseif(hipblaslt_compile_result_vec_ext)
-        set(HIPBLASLT_OUTER_VEC OFF)
-        set(HIPBLASLT_VEC_EXT ON)
-        message("hipblaslt is using scale pointer vec ext")
-      else()
-        set(HIPBLASLT_OUTER_VEC OFF)
-        set(HIPBLASLT_VEC_EXT OFF)
-        message("hipblaslt is NOT using scale pointer outer vec: ${hipblaslt_compile_output_outer_vec}")
-        message("hipblaslt is NOT using scale pointer vec ext: ${hipblaslt_compile_output_vec_ext}")
-      endif()
+    if(hipblaslt_compile_result_outer_vec)
+      set(HIPBLASLT_OUTER_VEC ON)
+      set(HIPBLASLT_VEC_EXT OFF)
+      message("hipblaslt is using scale pointer outer vec")
+    elseif(hipblaslt_compile_result_vec_ext)
+      set(HIPBLASLT_OUTER_VEC OFF)
+      set(HIPBLASLT_VEC_EXT ON)
+      message("hipblaslt is using scale pointer vec ext")
+    else()
+      set(HIPBLASLT_OUTER_VEC OFF)
+      set(HIPBLASLT_VEC_EXT OFF)
+      message("hipblaslt is NOT using scale pointer outer vec: ${hipblaslt_compile_output_outer_vec}")
+      message("hipblaslt is NOT using scale pointer vec ext: ${hipblaslt_compile_output_vec_ext}")
     endif()
   endif()
 endif()

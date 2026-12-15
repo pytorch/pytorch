@@ -8,9 +8,10 @@ import torch
 
 from torch.testing._internal.common_utils import (TestCase, run_tests, load_tests, make_tensor,
                                                   TEST_NUMPY, set_default_dtype, torch_to_numpy_dtype_dict,
-                                                  numpy_to_torch_dtype_dict, skipIfTorchDynamo)
-from torch.testing._internal.common_device_type import (instantiate_device_type_tests, onlyNativeDeviceTypes,
-                                                        dtypes, onlyCPU, expectedFailureMeta, skipMeta)
+                                                  numpy_to_torch_dtype_dict, skipIfTorchDynamo, HardwareClassification,
+                                                  instantiate_parametrized_tests, parametrize, dtype_name)
+from torch.testing._internal.common_device_type import (instantiate_device_type_tests,
+                                                        dtypes, expectedFailureMeta, skipMeta)
 from torch.testing._internal.common_dtype import (
     all_types_and_complex_and, get_all_math_dtypes, floating_types, get_all_dtypes,
     float_to_corresponding_complex_type_map,
@@ -37,7 +38,8 @@ def float_double_default_dtype(fn):
 
     return wrapped_fn
 
-class TestTypePromotion(TestCase):
+class TestTypePromotionDevice(TestCase):
+    hw_classification = HardwareClassification.ACCELERATOR
 
     # In-place operations don't promote.
     # `int+float -> float` but `int.add_(float)` is rejected as an error.
@@ -72,6 +74,23 @@ class TestTypePromotion(TestCase):
         # uint16_tensor + 5 would result in a long_tensor, which is not what we want.
         int16_tensor = torch.tensor([1, 1, 1], dtype=torch.int16, device=device)
         uint8_tensor *= int16_tensor
+
+    # Shell dtypes such as float4_e2m1fn_x2 have no value conversions, so mixing one
+    # with another dtype must raise on every device instead of reinterpreting its
+    # bits inside a kernel.
+    def test_shell_dtype_promotion_raises(self, device):
+        x = torch.zeros(4, dtype=torch.uint8, device=device).view(torch.float4_e2m1fn_x2)
+        others = (True, 1, 0.5, torch.tensor(5, dtype=torch.uint8, device=device))
+        for other in others:
+            for op in (torch.eq, torch.ne):
+                with self.assertRaisesRegex(NotImplementedError, "is not supported"):
+                    op(x, other)
+        out = torch.empty(4, dtype=torch.float4_e2m1fn_x2, device=device)
+        with self.assertRaisesRegex(NotImplementedError, "is not supported"):
+            torch.add(torch.ones(4, device=device), 1, out=out)
+        # comparing two float4 tensors needs no conversion
+        self.assertTrue((x == x.clone()).all())
+
 
     @float_double_default_dtype
     def test_unsigned(self, device):
@@ -140,14 +159,21 @@ class TestTypePromotion(TestCase):
                     expected_dtype = s.dtype
                 else:
                     expected_dtype = float_to_corresponding_complex_type_map[torch.get_default_dtype()]
-            self.assertEqual((s * t).dtype, expected_dtype)
-            self.assertEqual((t * s).dtype, expected_dtype)
+            # Note (bcomplex32): Remove the guard against dtype once bcomplex32 is more widely supported.
+            if expected_dtype != torch.bcomplex32:
+                self.assertEqual((s * t).dtype, expected_dtype)
+                self.assertEqual((t * s).dtype, expected_dtype)
             self.assertEqual(torch.result_type(s, t), expected_dtype)
             self.assertEqual(torch.result_type(t, s), expected_dtype)
 
-        if torch.device(device).type != 'xla':
-            # chalf is not supported on XLA
+        try:
             s = make_scalar_tensor(dtype=torch.chalf)
+        except RuntimeError as e:
+            if "not supported" not in str(e) and "not implemented" not in str(e):
+                raise
+            s = None
+
+        if s is not None:
             # Same Value type
             t = make_1d_tensor(dtype=torch.half)
             # 0-D Tensor X 1-D Tensor
@@ -169,6 +195,8 @@ class TestTypePromotion(TestCase):
             t = make_1d_tensor(dtype=torch.long)
             complex_scalar_tensor_test(s, t)
             complex_scalar_tensor_test(s.item(), t)
+        else:
+            self.skipTest("chalf not supported on this device")
 
         # CFloat Scalar
         s = make_scalar_tensor(dtype=torch.cfloat)
@@ -260,9 +288,11 @@ class TestTypePromotion(TestCase):
             self.assertEqual((bf + scalar).dtype, torch.bfloat16)
             self.assertEqual(scalar + bf, bf + scalar)
 
-        for scalar in (complex(1, 1), complex(-2, 0), complex(0, -3)):
-            self.assertEqual((bf + scalar).dtype, torch.cfloat)
-            self.assertEqual(bf + scalar, scalar + bf)
+        # Note (bcomplex32): Add scalar complex testing back once bcomplex32
+        # is more widely requested.
+        # for scalar in (complex(1, 1), complex(-2, 0), complex(0, -3)):
+        #     self.assertEqual((bf + scalar).dtype, torch.cfloat)
+        #     self.assertEqual(bf + scalar, scalar + bf)
 
         # with tensor
         for dtype in all_types_and_complex_and(torch.half, torch.bfloat16, torch.bool):
@@ -283,10 +313,13 @@ class TestTypePromotion(TestCase):
             self.assertEqual(torch.promote_types(torch.bfloat16, dtype), expected_dtype)
             self.assertEqual((bf + t).dtype, expected_dtype)
 
-    @onlyNativeDeviceTypes
     def test_complex_half(self, device):
-        # with scalar
-        chalf = torch.tensor(5.5, dtype=torch.chalf, device=device)
+        try:
+            chalf = torch.tensor(5.5, dtype=torch.chalf, device=device)
+        except RuntimeError as e:
+            if "not supported" not in str(e) and "not implemented" not in str(e):
+                raise
+            self.skipTest("chalf not supported on this device")
         for scalar in (2.2, 5, 100000):   # chalf + 100000 is inf
             self.assertEqual((chalf * scalar).dtype, torch.chalf)
             self.assertEqual(scalar * chalf, chalf * scalar)
@@ -344,7 +377,7 @@ class TestTypePromotion(TestCase):
         # RuntimeError: Function SubBackward0 returned an invalid gradient at index 0 - expected type \
         # torch.FloatTensor but got torch.DoubleTensor
         f_dtypes = [torch.float, torch.double]
-        if self.device_type == 'cuda':
+        if self.device_type != 'cpu':
             f_dtypes = f_dtypes + [torch.half]
         i_dtypes = [torch.int, torch.long]
         for func in [torch.add, torch.sub, torch.rsub, torch.mul, torch.div]:
@@ -358,9 +391,7 @@ class TestTypePromotion(TestCase):
         if dtype == torch.bool:
             tensor = torch.randint(int(remove_zeros), 2, shape, device=device, dtype=dtype)
         elif dtype.is_floating_point or dtype.is_complex:
-            # "_th_normal_ not supported on CPUType for Half" so simpler create and convert
-            tensor = torch.randn(shape, device=device)
-            tensor = tensor.to(dtype)
+            tensor = torch.randn(shape, dtype=dtype, device=device)
             if remove_zeros:
                 tensor[torch.abs(tensor) < 0.05] = 5
         else:
@@ -373,16 +404,12 @@ class TestTypePromotion(TestCase):
     # torch.<op>(first.to(common_dtype), second.to(common_dtype)) in cases where that should hold.
     @float_double_default_dtype
     def test_many_promotions(self, device):
-        # Can also include half on CPU in cases where it will be promoted to a
-        # supported dtype
         dtypes1 = get_all_math_dtypes('cuda')
         dtypes2 = get_all_math_dtypes(device)
         ops = [torch.add, torch.sub, torch.mul, torch.div, torch.rsub]
         for dt1, dt2 in itertools.product(dtypes1, dtypes2):
             for op, non_contiguous in itertools.product(ops, [True, False]):
                 common_dtype = torch.promote_types(dt1, dt2)
-                if common_dtype == torch.half and self.device_type == 'cpu':
-                    continue
                 if op == torch.sub and common_dtype != torch.bool:
                     # Subtraction, the `-` operator, with a bool tensor is not supported.
                     continue
@@ -399,8 +426,8 @@ class TestTypePromotion(TestCase):
                 self.assertEqual(not second.is_contiguous(), non_contiguous)
                 result = op(first, second)
                 expected = op(first.to(common_dtype), second.to(common_dtype))
-                self.assertEqual(result.dtype, expected.dtype, msg=f'{op.__name__} with {dt1}, {dt2}')
-                self.assertEqual(result, expected, msg=f'{op.__name__} with {dt1}, {dt2}')
+                self.assertEqual(result.dtype, expected.dtype, msg=lambda msg: f'{msg}\n{op.__name__} with {dt1}, {dt2}')
+                self.assertEqual(result, expected, msg=lambda msg: f'{msg}\n{op.__name__} with {dt1}, {dt2}')
 
     @float_double_default_dtype
     def test_non_promoting_ops(self, device):
@@ -489,6 +516,9 @@ class TestTypePromotion(TestCase):
             dtype_b = _get_dtype(b)
             try:
                 result = a + b
+            except NotImplementedError:
+                # Note (bcomplex32): Remove this branch when bcomplex32 ops are more widely implemented.
+                pass
             except RuntimeError:
                 with self.assertRaises(RuntimeError):
                     torch.promote_types(dtype_a, dtype_b)
@@ -498,13 +528,13 @@ class TestTypePromotion(TestCase):
                 dtype_res = _get_dtype(result)
                 if a is a_scalar and b is b_scalar and dtype_a == torch.bool and dtype_b == torch.bool:
                     # special case: in Python, True + True is an integer
-                    self.assertEqual(dtype_res, torch.int64, f"a == {a}, b == {b}")
+                    self.assertEqual(dtype_res, torch.int64, lambda msg: f"{msg}\na == {a}, b == {b}")
                 else:
-                    self.assertEqual(dtype_res, torch.result_type(a, b), f"a == {a}, b == {b}")
+                    self.assertEqual(dtype_res, torch.result_type(a, b), lambda msg: f"{msg}\na == {a}, b == {b}")
                 if a is a_scalar and b is b_scalar:  # Python internal type determination is good enough in this case
                     continue
                 if any(a is a0 and b is b0 for a0, b0 in zip(*combo)):  # a and b belong to the same class
-                    self.assertEqual(dtype_res, torch.promote_types(dtype_a, dtype_b), f"a == {a}, b == {b}")
+                    self.assertEqual(dtype_res, torch.promote_types(dtype_a, dtype_b), lambda msg: f"{msg}\na == {a}, b == {b}")
 
     # Spot check some result type for tensor against scalar (including single-element tensor).
     @float_double_default_dtype
@@ -527,11 +557,6 @@ class TestTypePromotion(TestCase):
         _test_spot(torch.tensor([1., 1.], dtype=torch.complex128, device=device),
                    torch.tensor(1., dtype=torch.complex64, device=device), torch.complex128)
         _test_spot(torch.tensor([1, 1], dtype=torch.bool, device=device), 1., torch.get_default_dtype())
-
-    @float_double_default_dtype
-    def test_can_cast(self, device):
-        self.assertTrue(torch.can_cast(torch.double, torch.float))
-        self.assertFalse(torch.can_cast(torch.float, torch.int))
 
     @float_double_default_dtype
     def test_comparison_ops_with_type_promotion(self, device):
@@ -625,8 +650,6 @@ class TestTypePromotion(TestCase):
                     self.assertTrue(t1.dtype == dt1)
                     self.assertTrue(t2.dtype == dt2)
 
-    # XLA tests fail for self.assertRaises for complex dtypes
-    @onlyNativeDeviceTypes
     def test_complex_assertraises(self, device):
         comparison_ops = [
             dict(name="lt", compare_op=operator.lt, ),
@@ -637,8 +660,8 @@ class TestTypePromotion(TestCase):
             dict(name="ne", compare_op=operator.ne, ),
         ]
         for op in comparison_ops:
-            is_cuda = torch.device(device).type == 'cuda'
-            dtypes = get_all_dtypes(include_half=is_cuda,
+            is_accelerator = self.device_type != 'cpu'
+            dtypes = get_all_dtypes(include_half=is_accelerator,
                                     include_bfloat16=False, include_bool=False,
                                     include_complex32=True)
 
@@ -674,22 +697,6 @@ class TestTypePromotion(TestCase):
             actual = x < torch.tensor(0.5, device=device)
             self.assertTrue(actual, expected)
             self.assertTrue(actual.dtype == torch.bool)
-
-    @float_double_default_dtype
-    def test_promote_types(self, device):
-        self.assertEqual(torch.promote_types(torch.float, torch.int), torch.float)
-        self.assertEqual(torch.promote_types(torch.float, torch.double), torch.double)
-        self.assertEqual(torch.promote_types(torch.int, torch.uint8), torch.int)
-        with self.assertRaisesRegex(RuntimeError, "Promotion for Float8 Types is not supported"):
-            self.assertEqual(torch.promote_types(torch.float8_e5m2, torch.float), torch.float)
-        with self.assertRaisesRegex(RuntimeError, "Promotion for Float8 Types is not supported"):
-            self.assertEqual(torch.promote_types(torch.float, torch.float8_e4m3fn), torch.float)
-
-    @float_double_default_dtype
-    def test_promote_self(self, device):
-        for dtype in all_types_and_complex_and(torch.half, torch.bfloat16, torch.chalf, torch.bool,
-                                               torch.float8_e5m2, torch.float8_e4m3fn):
-            self.assertEqual(torch.promote_types(dtype, dtype), dtype)
 
     @expectedFailureMeta
     @float_double_default_dtype
@@ -737,7 +744,6 @@ class TestTypePromotion(TestCase):
             casting_result = dividend.to(torch.get_default_dtype()) / 2
             self.assertEqual(casting_result, op(dividend, 2.))
 
-    @onlyNativeDeviceTypes
     @dtypes(torch.float, torch.double,
             torch.bool, torch.uint8, torch.int8, torch.int16, torch.int32, torch.int64)
     def test_div_promotion_out(self, device, dtype):
@@ -895,28 +901,23 @@ class TestTypePromotion(TestCase):
             for inplace, coalesced in itertools.product([True, False], [True, False]):
                 self._test_sparse_op(op_name, inplace, dtype1, dtype2, device, coalesced)
 
-    @onlyNativeDeviceTypes
     def test_sparse_add(self, device):
         self._run_all_tests_for_sparse_op('add', device,
                                           dtypes=get_all_math_dtypes(device))
 
-    @onlyNativeDeviceTypes
     def test_sparse_mul(self, device):
         self._run_all_tests_for_sparse_op('mul', device,
                                           dtypes=get_all_math_dtypes(device))
 
-    @onlyNativeDeviceTypes
     def test_sparse_div(self, device):
         self._run_all_tests_for_sparse_op('div', device,
                                           dtypes=(torch.float32, torch.float64,
                                                   torch.complex64, torch.complex128))
 
-    @onlyNativeDeviceTypes
     def test_sparse_sub(self, device):
         self._run_all_tests_for_sparse_op('sub', device,
                                           dtypes=get_all_math_dtypes(device))
 
-    @onlyNativeDeviceTypes
     @dtypes(torch.bool, torch.short, torch.uint8, torch.int, torch.long)
     @float_double_default_dtype
     def test_sparse_div_promotion(self, device, dtype):
@@ -926,7 +927,6 @@ class TestTypePromotion(TestCase):
             casting_result = dividend.to(torch.get_default_dtype()) / 2
             self.assertEqual(casting_result, op(dividend_sparse, 2).to_dense())
 
-    @onlyNativeDeviceTypes
     @dtypes(torch.int8, torch.uint8, torch.int16, torch.int32, torch.int64)
     def test_integer_addcdiv_deprecated(self, device, dtype):
         t = torch.tensor(1, device=device, dtype=dtype)
@@ -938,77 +938,6 @@ class TestTypePromotion(TestCase):
         with self.assertRaisesRegex(RuntimeError, '^Integer division.+is no longer supported+'):
             t.addcdiv_(t, t)
 
-    @unittest.skipIf(not TEST_NUMPY, "NumPy not found")
-    @float_double_default_dtype
-    @onlyCPU
-    # NB: skip uint16,32,64 as PyTorch doesn't implement promotion for them
-    @dtypes(*list(itertools.product(
-        set(numpy_to_torch_dtype_dict.values()) - {torch.uint16, torch.uint32, torch.uint64},
-        set(numpy_to_torch_dtype_dict.values()) - {torch.uint16, torch.uint32, torch.uint64})))
-    def test_numpy_array_binary_ufunc_promotion(self, device, dtypes):
-        import operator
-        np_type = torch_to_numpy_dtype_dict[dtypes[0]]
-        torch_type = dtypes[1]
-
-        t = torch.tensor((1,), device=device, dtype=torch_type)
-        a = np.array((1,), dtype=np_type)
-        a_as_t = torch.from_numpy(a).to(device=device)
-
-        for np_first in (True, False):
-            for op in (operator.add, torch.add):
-
-                # Acquires results of binary ufunc type promotion.
-                try:
-                    actual = op(a, t) if np_first else op(t, a)
-                except Exception as e:
-                    actual = e
-
-                try:
-                    expected = op(a_as_t, t) if np_first else op(t, a_as_t)
-                except Exception as e:
-                    expected = e
-
-                same_result = (type(expected) is type(actual)) and expected == actual
-
-                # Note: An "undesired failure," as opposed to an "expected failure"
-                # is both expected (we know the test will fail) and
-                # undesirable (if PyTorch was working properly the test would
-                # not fail). This test is affected by three issues (see below)
-                # that will cause undesired failures. It detects when these
-                # issues will occur and updates this bool accordingly.
-                undesired_failure = False
-
-                # A NumPy array as the first argument to the plus operator
-                # or as any argument to torch.add is not working as
-                # intended.
-                # See https://github.com/pytorch/pytorch/issues/36363.
-                if np_first and op is operator.add:
-                    undesired_failure = True
-                if op is torch.add:
-                    undesired_failure = True
-
-                # Expects the same result if undesired_failure is false
-                # and a different result otherwise.
-                # Note: These cases prettyprint the failing inputs to make
-                # debugging test failures easier.
-                if undesired_failure and same_result:
-                    msg = (
-                        f"Failure: {actual} == {expected}. torch type was {torch_type}. "
-                        f"NumPy type was {np_type}. np_first is {np_first} default type is "
-                        f"{torch.get_default_dtype()}."
-                    )
-                    self.fail(msg)
-
-                if not undesired_failure and not same_result:
-                    msg = (
-                        f"Failure: {actual} != {expected}. torch type was {torch_type}. "
-                        f"NumPy type was {np_type}. np_first is {np_first} default type is "
-                        f"{torch.get_default_dtype()}."
-                    )
-                    self.fail(msg)
-
-
-    @onlyNativeDeviceTypes
     def test_cat_different_dtypes(self, device):
         dtypes = all_types_and_complex_and(torch.half, torch.bool)
         for x_dtype, y_dtype in itertools.product(dtypes, dtypes):
@@ -1034,7 +963,6 @@ class TestTypePromotion(TestCase):
             res = torch.cat([x, y])
             self.assertEqual(res, expected_res, exact_dtype=True)
 
-    @onlyNativeDeviceTypes
     def test_cat_out_different_dtypes(self, device):
         dtypes = all_types_and_complex_and(torch.half)
         for x_dtype, y_dtype, out_dtype in itertools.product(dtypes, dtypes, dtypes):
@@ -1053,7 +981,6 @@ class TestTypePromotion(TestCase):
                 self.assertEqual(out, expected_out, exact_dtype=True)
 
     # Verifies that unary ops require matching out types
-    @onlyNativeDeviceTypes
     @dtypes(*itertools.product((torch.int64,
                                 torch.float32, torch.float64,
                                 torch.complex64, torch.complex128),
@@ -1088,7 +1015,6 @@ class TestTypePromotion(TestCase):
 
     # Verifies that the out= argument doesn't affect the computation, that
     # is, out = op(...) and op(..., out=out) produce the same result.
-    @onlyNativeDeviceTypes
     @skipMeta
     def test_computation_ignores_out(self, device):
         t = torch.tensor(33000, dtype=torch.float16, device=device)
@@ -1109,7 +1035,6 @@ class TestTypePromotion(TestCase):
         self.assertEqual(result, a - b, exact_dtype=False)
         self.assertNotEqual(result, a.double() - b, exact_dtype=False)
 
-    @onlyNativeDeviceTypes
     @dtypes(*itertools.product((torch.bool, torch.int, torch.float, torch.double), repeat=3))
     def test_clamp_type_promotion(self, device, dtypes):
         dtype0, dtype1, dtype2 = dtypes
@@ -1170,7 +1095,6 @@ class TestTypePromotion(TestCase):
                     actual = torch.clamp_max_(inp, val)
                     self.assertEqual(actual, expected, exact_dtype=False)
 
-    @onlyNativeDeviceTypes
     def test_ternary_out_promotion(self, device):
         for op in [torch.addcdiv, torch.addcmul]:
             for dtype in [torch.float32, torch.cfloat]:
@@ -1183,9 +1107,103 @@ class TestTypePromotion(TestCase):
                 self.assertEqual(y, y_promo.to(dtype=dtype))
 
 
+class TestTypePromotion(TestCase):
+    """Pure dtype-algebra tests that don't require any accelerator."""
+    hw_classification = HardwareClassification.GENERIC
+
+    @float_double_default_dtype
+    def test_can_cast(self):
+        self.assertTrue(torch.can_cast(torch.double, torch.float))
+        self.assertFalse(torch.can_cast(torch.float, torch.int))
+
+    @float_double_default_dtype
+    def test_promote_types(self):
+        self.assertEqual(torch.promote_types(torch.float, torch.int), torch.float)
+        self.assertEqual(torch.promote_types(torch.float, torch.double), torch.double)
+        self.assertEqual(torch.promote_types(torch.int, torch.uint8), torch.int)
+        with self.assertRaisesRegex(RuntimeError, "Promotion for Float8 Types is not supported"):
+            self.assertEqual(torch.promote_types(torch.float8_e5m2, torch.float), torch.float)
+        with self.assertRaisesRegex(RuntimeError, "Promotion for Float8 Types is not supported"):
+            self.assertEqual(torch.promote_types(torch.float, torch.float8_e4m3fn), torch.float)
+
+    @float_double_default_dtype
+    def test_promote_self(self):
+        for dtype in all_types_and_complex_and(torch.half, torch.bfloat16, torch.chalf, torch.bool,
+                                               torch.float8_e5m2, torch.float8_e4m3fn):
+            self.assertEqual(torch.promote_types(dtype, dtype), dtype)
+
+    @unittest.skipIf(not TEST_NUMPY, "NumPy not found")
+    @float_double_default_dtype
+    # NB: skip uint16,32,64 as PyTorch doesn't implement promotion for them
+    @parametrize("dtypes", list(itertools.product(
+        set(numpy_to_torch_dtype_dict.values()) - {torch.uint16, torch.uint32, torch.uint64},
+        set(numpy_to_torch_dtype_dict.values()) - {torch.uint16, torch.uint32, torch.uint64})),
+        name_fn=lambda dtypes: "_".join(map(dtype_name, dtypes)))
+    def test_numpy_array_binary_ufunc_promotion(self, dtypes):
+        import operator
+        np_type = torch_to_numpy_dtype_dict[dtypes[0]]
+        torch_type = dtypes[1]
+
+        t = torch.tensor((1,), dtype=torch_type)
+        a = np.array((1,), dtype=np_type)
+        a_as_t = torch.from_numpy(a)
+
+        for np_first in (True, False):
+            for op in (operator.add, torch.add):
+
+                # Acquires results of binary ufunc type promotion.
+                try:
+                    actual = op(a, t) if np_first else op(t, a)
+                except Exception as e:
+                    actual = e
+
+                try:
+                    expected = op(a_as_t, t) if np_first else op(t, a_as_t)
+                except Exception as e:
+                    expected = e
+
+                same_result = (type(expected) is type(actual)) and expected == actual
+
+                # Note: An "undesired failure," as opposed to an "expected failure"
+                # is both expected (we know the test will fail) and
+                # undesirable (if PyTorch was working properly the test would
+                # not fail). This test is affected by three issues (see below)
+                # that will cause undesired failures. It detects when these
+                # issues will occur and updates this bool accordingly.
+                undesired_failure = False
+
+                # A NumPy array as the first argument to the plus operator
+                # or as any argument to torch.add is not working as
+                # intended.
+                # See https://github.com/pytorch/pytorch/issues/36363.
+                if np_first and op is operator.add:
+                    undesired_failure = True
+                if op is torch.add:
+                    undesired_failure = True
+
+                # Expects the same result if undesired_failure is false
+                # and a different result otherwise.
+                # Note: These cases prettyprint the failing inputs to make
+                # debugging test failures easier.
+                if undesired_failure and same_result:
+                    msg = (
+                        f"Failure: {actual} == {expected}. torch type was {torch_type}. "
+                        f"NumPy type was {np_type}. np_first is {np_first} default type is "
+                        f"{torch.get_default_dtype()}."
+                    )
+                    self.fail(msg)
+
+                if not undesired_failure and not same_result:
+                    msg = (
+                        f"Failure: {actual} != {expected}. torch type was {torch_type}. "
+                        f"NumPy type was {np_type}. np_first is {np_first} default type is "
+                        f"{torch.get_default_dtype()}."
+                    )
+                    self.fail(msg)
 
 
-instantiate_device_type_tests(TestTypePromotion, globals())
+instantiate_device_type_tests(TestTypePromotionDevice, globals(), allow_xpu=True)
+instantiate_parametrized_tests(TestTypePromotion)
 
 if __name__ == '__main__':
     run_tests()

@@ -130,7 +130,9 @@ must between 1 and the total number of GPUs available.
 ## Tuning Context
 The behavior of TunableOp is currently manipulated through environment variables, the C++ interface of
 at::cuda::tunable::getTuningContext(), or the `torch.cuda.tunable` python interfaces. The environment variables take
-precedence over any setting you manipulate using the C++ or Python APIs.
+precedence over any setting you manipulate using the C++ or Python APIs. In a process that uses managed TunableOp,
+the settings that enable TunableOp, tuning, recording or a results file no longer apply; see
+[Managed (serving) mode](#managed-serving-mode).
 
 ### Environment Variable Interface
 Environment variables are cached the first time they are read. You cannot use the environment variable interface
@@ -150,6 +152,7 @@ programmatically since the settings become fixed. Use the C++ or Python APIs ins
 | PYTORCH_TUNABLEOP_HIPBLASLT_ENABLED | Default is 1. Set to 0 to disable hipblaslt being considered during tuning. |
 | PYTORCH_TUNABLEOP_MAX_TUNING_DURATION_MS | Default is 30. Unit is milliseconds. |
 | PYTORCH_TUNABLEOP_MAX_TUNING_ITERATIONS | Default is 100. |
+| PYTORCH_TUNABLEOP_CUBLASLT_REQUESTED_ALGO_COUNT | Default is 8. CUDA only. Number of cuBLASLt heuristic candidates to request. Values less than 1 are clamped to 1. |
 | PYTORCH_TUNABLEOP_MAX_WARMUP_DURATION_MS | Default is 0, meaning it is not used. Unit is milliseconds. |
 | PYTORCH_TUNABLEOP_MAX_WARMUP_ITERATIONS | Default is 0, meaning it is not used. |
 | PYTORCH_TUNABLEOP_ICACHE_FLUSH_ENABLED | Default is 1. Set to 0 to disable. |
@@ -163,6 +166,7 @@ All python APIs exist in the `torch.cuda.tunable` module.
 | ---------- | ----------- |
 | enable(val: bool = True) -> None | |
 | is_enabled() -> bool | |
+| is_managed() -> bool | True once the process uses managed TunableOp. |
 | tuning_enable(val: bool = True) -> None | Default is True. |
 | tuning_is_enabled() -> bool | |
 | record_untuned_enable(val: bool = True) -> None | Default is True. |
@@ -171,6 +175,8 @@ All python APIs exist in the `torch.cuda.tunable` module.
 | get_max_tuning_duration() -> int | |
 | set_max_tuning_iterations(iterations: int) -> None | |
 | get_max_tuning_iterations() -> int | |
+| set_cublaslt_requested_algo_count(count: int) -> None | CUDA only. Values less than 1 are clamped to 1. |
+| get_cublaslt_requested_algo_count() -> int | CUDA only. |
 | set_filename(filename: str, insert_device_ordinal: bool = False) -> None | |
 | get_filename() -> str | |
 | set_numerical_check_tolerances(enable: bool, atol: float, rtol: float) -> None | Enable or disable numerical checking; atol and rtol default to 1e-5.
@@ -204,3 +210,37 @@ at::cuda::tunable::getTuningContext()->EnableTunableOp(true);
 | void WriteFileOnExit(bool value); | |
 | bool ReadFile(const std::string& filename={}); | |
 | bool WriteFile(const std::string& filename={}); | |
+
+## Managed (serving) mode
+Managed mode is an experimental C++ interface, declared in `ATen/TunableOpExecution.h`, for serving processes that
+run several models, or several versions of one model, at the same time. Each call decides whether it may use TunableOp
+results and which results table it uses, so a request that started on an old model version keeps using that version's
+table after a new version loads.
+
+1. Call `at::InitializeManagedTunableOp()` once, before serving starts. The switch is one-way: managed mode stays on
+   for the life of the process. It warns once if TunableOp was enabled through `torch.cuda.tunable.enable()` /
+   `TuningContext::EnableTunableOp()`, or if any of the six environment variables that managed mode ignores (listed
+   below) is set, whatever its value.
+2. Load each results file with `at::cuda::tunable::LoadServingTunableOpResults(filename)`. It requires managed mode,
+   checks the file's validators against the current device and library versions, and returns a read-only table, or
+   null if the file is missing, fails validation or has no usable rows.
+3. Around each call, install a `TunableOpExecutionBinding` with `at::TunableOpExecutionGuard`. The binding holds the
+   permission, one device and the table. It follows the call into PyTorch worker threads. A call uses TunableOp only
+   when its binding is enabled, has a table, and names the current device; a table is validated for one device, so use
+   one binding per device.
+
+Once managed mode is on:
+- The environment variables and the `torch.cuda.tunable` / `TuningContext` settings that enable TunableOp, tuning,
+  recording untuned GEMMs, wildcard fallback, nearest match, recording borrowed results or a results file no longer
+  apply to any call (`PYTORCH_TUNABLEOP_ENABLED`, `_TUNING`, `_RECORD_UNTUNED`, `_WILDCARD_FALLBACK`, `_FILENAME`,
+  `_UNTUNED_FILENAME`). The setters warn once. `torch.cuda.tunable.read_file()` still loads rows into the process-wide
+  table, which managed calls never read. `torch.cuda.tunable.is_managed()` reports the mode, and `is_enabled()`
+  reports the current thread's binding.
+- Logging (`PYTORCH_TUNABLEOP_VERBOSE*`, `PYTORCH_TUNABLEOP_BLAS_LOG`) still applies. So do
+  `PYTORCH_TUNABLEOP_ROCBLAS_ENABLED` and `PYTORCH_TUNABLEOP_HIPBLASLT_ENABLED`, which decide which candidates exist:
+  a bound row whose candidate is not available uses the default kernel.
+- The process never tunes and never records untuned GEMMs. Produce results tables offline, for example with
+  [Offline Tuning](#offline-tuning), on the same GPU and library versions.
+- Lookups match exact GEMM shapes only. Wildcard rows from dynamic-dims tuning are dropped when a file is loaded. A
+  shape missing from the table uses the default kernel.
+- Stream capture uses the binding of the call being captured, so a captured graph replays the kernels that call chose.

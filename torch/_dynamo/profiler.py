@@ -16,8 +16,7 @@ from __future__ import annotations
 
 import dataclasses
 import os
-from typing import Any
-from typing_extensions import Self
+from typing import Any, Self
 
 import torch
 
@@ -38,7 +37,8 @@ class ProfileMetrics:
         return self
 
     def __add__(self, other: ProfileMetrics) -> ProfileMetrics:
-        assert isinstance(other, ProfileMetrics)
+        if not isinstance(other, ProfileMetrics):
+            raise AssertionError(f"Expected ProfileMetrics, got {type(other)}")
         return ProfileMetrics(
             self.microseconds + other.microseconds,
             self.operators + other.operators,

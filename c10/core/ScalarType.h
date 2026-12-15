@@ -3,10 +3,12 @@
 #include <c10/util/BFloat16.h>
 #include <c10/util/Exception.h>
 #include <c10/util/Float4_e2m1fn_x2.h>
+#include <c10/util/Float6_e2m3fn_x4.h>
 #include <c10/util/Float8_e4m3fn.h>
 #include <c10/util/Float8_e4m3fnuz.h>
 #include <c10/util/Float8_e5m2.h>
 #include <c10/util/Float8_e5m2fnuz.h>
+#include <c10/util/Float8_e5m3fnu.h>
 #include <c10/util/Float8_e8m0fnu.h>
 #include <c10/util/Half.h>
 #include <c10/util/bits.h>
@@ -21,6 +23,7 @@
 #include <cstddef>
 #include <limits>
 #include <ostream>
+#include <string_view>
 #include <type_traits>
 #include <unordered_map>
 
@@ -54,6 +57,31 @@ inline size_t elementSize(ScalarType t) {
 #undef CASE_ELEMENTSIZE_CASE
 }
 
+inline ScalarType opaqueScalarType(ScalarType t) {
+  auto esize = elementSize(t);
+  ScalarType result;
+  switch (esize) {
+    case 1:
+      result = kByte;
+      break;
+    case 2:
+      result = kUInt16;
+      break;
+    case 4:
+      result = kUInt32;
+      break;
+    case 8:
+      result = kUInt64;
+      break;
+    case 16:
+      result = kComplexDouble;
+      break;
+    default:
+      TORCH_CHECK(false, "Unknown ScalarType");
+  }
+  return result;
+}
+
 inline bool isIntegralType(ScalarType t, bool includeBool) {
   bool isIntegral =
       (t == ScalarType::Byte || t == ScalarType::Char || t == ScalarType::Int ||
@@ -64,21 +92,16 @@ inline bool isIntegralType(ScalarType t, bool includeBool) {
   return isIntegral || (includeBool && t == ScalarType::Bool);
 }
 
-[[deprecated(
-    "isIntegralType is deprecated. Please use the overload with 'includeBool' parameter instead.")]] inline bool
-isIntegralType(ScalarType t) {
-  return isIntegralType(t, /*includeBool=*/false);
-}
-
 inline bool isFloat8Type(ScalarType t) {
   return t == ScalarType::Float8_e5m2 || t == ScalarType::Float8_e5m2fnuz ||
       t == ScalarType::Float8_e4m3fn || t == ScalarType::Float8_e4m3fnuz ||
-      t == ScalarType::Float8_e8m0fnu;
+      t == ScalarType::Float8_e8m0fnu || t == ScalarType::Float8_e5m3fnu;
 }
 
 inline bool isReducedFloatingType(ScalarType t) {
   return t == ScalarType::Half || t == ScalarType::BFloat16 ||
-      isFloat8Type(t) || t == ScalarType::Float4_e2m1fn_x2;
+      isFloat8Type(t) || t == ScalarType::Float4_e2m1fn_x2 ||
+      t == ScalarType::Float6_e2m3fn_x4;
 }
 
 inline bool isFloatingType(ScalarType t) {
@@ -89,7 +112,7 @@ inline bool isFloatingType(ScalarType t) {
 inline bool isComplexType(ScalarType t) {
   return (
       t == ScalarType::ComplexHalf || t == ScalarType::ComplexFloat ||
-      t == ScalarType::ComplexDouble);
+      t == ScalarType::ComplexDouble || t == ScalarType::BComplex32);
 }
 
 inline bool isBitsType(ScalarType t) {
@@ -98,7 +121,35 @@ inline bool isBitsType(ScalarType t) {
       t == ScalarType::Bits16;
 }
 
-inline bool isBarebonesUnsignedType(ScalarType t) {
+// Sub-byte integer shell dtypes (UInt1-7, Int1-7). They have no kernels or
+// casts and exist for tensor subclasses to use as a dtype tag.
+constexpr bool isSubByteIntType(ScalarType t) {
+  return t == ScalarType::UInt1 || t == ScalarType::UInt2 ||
+      t == ScalarType::UInt3 || t == ScalarType::UInt4 ||
+      t == ScalarType::UInt5 || t == ScalarType::UInt6 ||
+      t == ScalarType::UInt7 || t == ScalarType::Int1 ||
+      t == ScalarType::Int2 || t == ScalarType::Int3 || t == ScalarType::Int4 ||
+      t == ScalarType::Int5 || t == ScalarType::Int6 || t == ScalarType::Int7;
+}
+
+// Shell dtypes: Float4_e2m1fn_x2, Float6_e2m3fn_x4, Bits*, and the sub-byte
+// ints. They have no defined value conversion to or from any other dtype.
+inline bool isShellType(ScalarType t) {
+  return t == ScalarType::Float4_e2m1fn_x2 ||
+      t == ScalarType::Float6_e2m3fn_x4 || isBitsType(t) || isSubByteIntType(t);
+}
+
+// Dtypes whose element size is not a power of two (Float6_e2m3fn_x4 is 3
+// bytes). Typed kernels cannot be instantiated for them (vectorized loads need
+// power-of-two alignment), so byte-level ops such as copy_, zero_ and cat run
+// on a uint8 view with a trailing dim of the element size instead. The list is
+// maintained by hand: add any new dtype whose element size is not 1, 2, 4 or 8.
+static_assert(sizeof(c10::Float6_e2m3fn_x4) == 3);
+inline bool hasNonPowerOfTwoElementSize(ScalarType t) {
+  return t == ScalarType::Float6_e2m3fn_x4;
+}
+
+constexpr bool isBarebonesUnsignedType(ScalarType t) {
   return t == ScalarType::UInt1 || t == ScalarType::UInt2 ||
       t == ScalarType::UInt3 || t == ScalarType::UInt4 ||
       t == ScalarType::UInt5 || t == ScalarType::UInt6 ||
@@ -151,6 +202,7 @@ inline bool isSignedType(ScalarType t) {
       CASE_ISSIGNED(Float8_e4m3fn);
       CASE_ISSIGNED(Float8_e4m3fnuz);
       CASE_ISSIGNED(Float8_e8m0fnu);
+      CASE_ISSIGNED(Float8_e5m3fnu);
       CASE_ISSIGNED(Byte);
       CASE_ISSIGNED(Char);
       CASE_ISSIGNED(Short);
@@ -162,6 +214,7 @@ inline bool isSignedType(ScalarType t) {
       CASE_ISSIGNED(ComplexHalf);
       CASE_ISSIGNED(ComplexFloat);
       CASE_ISSIGNED(ComplexDouble);
+      CASE_ISSIGNED(BComplex32);
       CASE_ISSIGNED(Bool);
     case ScalarType::Int1:
     case ScalarType::Int2:
@@ -171,6 +224,7 @@ inline bool isSignedType(ScalarType t) {
     case ScalarType::Int6:
     case ScalarType::Int7:
     case ScalarType::Float4_e2m1fn_x2:
+    case ScalarType::Float6_e2m3fn_x4:
       return true;
     case ScalarType::UInt1:
     case ScalarType::UInt2:
@@ -204,6 +258,8 @@ inline ScalarType toRealValueType(ScalarType t) {
   switch (t) {
     case ScalarType::ComplexHalf:
       return ScalarType::Half;
+    case ScalarType::BComplex32:
+      return ScalarType::BFloat16;
     case ScalarType::ComplexFloat:
       return ScalarType::Float;
     case ScalarType::ComplexDouble:
@@ -216,9 +272,7 @@ inline ScalarType toRealValueType(ScalarType t) {
 inline ScalarType toComplexType(ScalarType t) {
   switch (t) {
     case ScalarType::BFloat16:
-      // BFloat16 has range equivalent to Float,
-      // so we map it to ComplexFloat.
-      return ScalarType::ComplexFloat;
+      return ScalarType::BComplex32;
     case ScalarType::Half:
       return ScalarType::ComplexHalf;
     case ScalarType::Float:
@@ -227,6 +281,8 @@ inline ScalarType toComplexType(ScalarType t) {
       return ScalarType::ComplexDouble;
     case ScalarType::ComplexHalf:
       return ScalarType::ComplexHalf;
+    case ScalarType::BComplex32:
+      return ScalarType::BComplex32;
     case ScalarType::ComplexFloat:
       return ScalarType::ComplexFloat;
     case ScalarType::ComplexDouble:
@@ -269,12 +325,15 @@ C10_API ScalarType promoteTypes(ScalarType a, ScalarType b);
 
 // Returns a pair of strings representing the names for each dtype.
 // The returned pair is (name, legacy_name_if_applicable)
-C10_API std::pair<std::string, std::string> getDtypeNames(
+C10_API std::pair<std::string_view, std::string_view> getDtypeNames(
     c10::ScalarType scalarType);
+
+C10_API std::string_view getScalarTypeAbbr(ScalarType scalarType);
 
 // Returns a map of string name to dtype.
 C10_API const std::unordered_map<std::string, ScalarType>& getStringToDtypeMap();
 
 } // namespace c10
 
+C10_DIAGNOSTIC_POP()
 C10_DIAGNOSTIC_POP()

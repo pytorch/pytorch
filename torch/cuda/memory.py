@@ -4,9 +4,13 @@ r"""This package adds support for device memory management implemented in CUDA."
 import collections
 import contextlib
 import ctypes
+import json
+import logging
 import pickle
 import sys
+import threading
 import warnings
+from collections.abc import Callable
 from inspect import signature
 from typing import Any, Literal, TYPE_CHECKING
 from typing_extensions import deprecated
@@ -23,6 +27,8 @@ from . import (
     is_initialized,
 )
 from ._memory_viz import memory as _memory, segments as _segments
+from ._utils import _check_cuda_bindings, _cuda_bindings_driver as _drv
+from .green_contexts import get_num_locality_domains, is_localization_supported
 
 
 if TYPE_CHECKING:
@@ -32,6 +38,7 @@ if TYPE_CHECKING:
 __all__ = [
     "caching_allocator_alloc",
     "caching_allocator_delete",
+    "caching_allocator_disabled",
     "caching_allocator_enable",
     "get_per_process_memory_fraction",
     "set_per_process_memory_fraction",
@@ -60,7 +67,9 @@ __all__ = [
     "CUDAPluggableAllocator",
     "change_current_allocator",
     "MemPool",
+    "LocalizedAllocator",
     "use_mem_pool",
+    "HostMemPool",
 ]
 
 
@@ -83,12 +92,25 @@ if not hasattr(torch._C, "_MemPool"):
     )
     torch._C.__dict__["_cuda_releasePool"] = _dummy_type("_cuda_releasePool")
 
+if not hasattr(torch._C, "_HostMemPool"):
+    # Define dummy base classes
+    torch._C.__dict__["_HostMemPool"] = _dummy_type("_HostMemPool")
+    torch._C.__dict__["_host_beginAllocateCurrentThreadToPool"] = _dummy_type(
+        "_host_beginAllocateCurrentThreadToPool"
+    )
+    torch._C.__dict__["_host_endAllocateCurrentThreadToPool"] = _dummy_type(
+        "_host_endAllocateCurrentThreadToPool"
+    )
+
 from torch._C import (  # noqa: F401
     _cuda_beginAllocateCurrentThreadToPool,
     _cuda_beginAllocateToPool,
     _cuda_CUDAAllocator,
     _cuda_endAllocateToPool,
     _cuda_releasePool,
+    _host_beginAllocateCurrentThreadToPool,
+    _host_endAllocateCurrentThreadToPool,
+    _HostMemPool,
     _MemPool,
 )
 
@@ -96,15 +118,6 @@ from torch._C import (  # noqa: F401
 def _host_allocator():
     _lazy_init()
     return torch._C._cuda_cudaHostAllocator()
-
-
-@contextlib.contextmanager
-def _free_mutex():
-    torch._C._cuda_lock_mutex()
-    try:
-        yield
-    finally:
-        torch._C._cuda_unlock_mutex()
 
 
 def caching_allocator_alloc(size, device: "Device" = None, stream=None):
@@ -137,7 +150,7 @@ def caching_allocator_alloc(size, device: "Device" = None, stream=None):
         raise TypeError(
             "Invalid type for stream argument, must be "
             "`torch.cuda.Stream` or `int` representing a pointer "
-            "to a existing stream"
+            "to an existing stream"
         )
     with torch.cuda.device(device):
         return torch._C._cuda_cudaCachingAllocator_raw_alloc(size, stream)
@@ -164,6 +177,18 @@ def caching_allocator_enable(value: bool = True) -> None:
     r"""Enable or disable the CUDA memory allocator. On by default."""
     if is_initialized():
         torch._C._cuda_cudaCachingAllocator_enable(value)
+
+
+@contextlib.contextmanager
+def caching_allocator_disabled():
+    r"""Context manager that temporarily disables the CUDA caching allocator."""
+    # pyrefly: ignore [missing-attribute]
+    prev = torch._C._cuda_cudaCachingAllocator_is_enabled()
+    caching_allocator_enable(False)
+    try:
+        yield
+    finally:
+        caching_allocator_enable(prev)
 
 
 def set_per_process_memory_fraction(fraction, device: "Device" = None) -> None:
@@ -224,6 +249,16 @@ def empty_cache() -> None:
         torch._C._cuda_emptyCache()
 
 
+def _recurse_add_to_result(result, prefix, obj, format_key):
+    if isinstance(obj, dict):
+        if prefix:
+            prefix += "."
+        for key, value in obj.items():
+            _recurse_add_to_result(result, prefix + format_key(key), value, format_key)
+    else:
+        result.append((prefix, obj))
+
+
 def memory_stats(device: "Device" = None) -> dict[str, Any]:
     r"""Return a dictionary of CUDA memory allocator statistics for a given device.
 
@@ -277,6 +312,8 @@ def memory_stats(device: "Device" = None) -> dict[str, Any]:
       cuMemMap and cudaMalloc.
     - ``"num_device_free"``: number of CUDA free calls. This includes both cuMemUnmap
       and cudaFree.
+    - ``"num_oom_rejections"``: number of allocations preemptively rejected by the
+        throw_on_cudamalloc_oom + per_process_memory_fraction policy.
 
     The caching allocator can be configured via ENV to not split blocks larger than a
     defined size (see Memory Management section of the Cuda Semantics documentation).
@@ -297,6 +334,12 @@ def memory_stats(device: "Device" = None) -> dict[str, Any]:
     - ``"requested_bytes.{all,large_pool,small_pool}.{current,peak,allocated,freed}"``:
       memory requested by client code, compare this with allocated_bytes to check if
       allocation rounding adds too much overhead.
+    - ``"reserved_bytes_by_private_pools"``: nested dictionary keyed by
+      ``torch.cuda.MemPool.id`` tuples. Each value has the same
+      ``{all,large_pool,small_pool}.{current,peak,allocated,freed}`` structure
+      as ``reserved_bytes``, but scoped to a single private pool. In
+      :func:`~torch.cuda.memory_stats`, tuple keys are flattened by joining
+      their stringified elements with ``"_"``, so ``(0, 1)`` becomes ``"0_1"``.
 
     Args:
         device (torch.device or int, optional): selected device. Returns
@@ -313,17 +356,15 @@ def memory_stats(device: "Device" = None) -> dict[str, Any]:
     """
     result = []
 
-    def _recurse_add_to_result(prefix, obj):
-        if isinstance(obj, dict):
-            if len(prefix) > 0:
-                prefix += "."
-            for k, v in obj.items():
-                _recurse_add_to_result(prefix + k, v)
-        else:
-            result.append((prefix, obj))
+    def _format_key(key):
+        if isinstance(key, str):
+            return key
+        if isinstance(key, tuple):
+            return "_".join(str(part) for part in key)
+        return str(key)
 
     stats = memory_stats_as_nested_dict(device=device)
-    _recurse_add_to_result("", stats)
+    _recurse_add_to_result(result, "", stats, _format_key)
     result.sort()
 
     return collections.OrderedDict(result)
@@ -415,17 +456,8 @@ def host_memory_stats() -> dict[str, Any]:
     """
     result = []
 
-    def _recurse_add_to_result(prefix, obj):
-        if isinstance(obj, dict):
-            if len(prefix) > 0:
-                prefix += "."
-            for k, v in obj.items():
-                _recurse_add_to_result(prefix + k, v)
-        else:
-            result.append((prefix, obj))
-
     stats = host_memory_stats_as_nested_dict()
-    _recurse_add_to_result("", stats)
+    _recurse_add_to_result(result, "", stats, str)
     result.sort()
 
     return collections.OrderedDict(result)
@@ -580,6 +612,15 @@ def max_memory_reserved(device: "Device" = None) -> int:
     .. note::
         See :ref:`cuda-memory-management` for more details about GPU memory
         management.
+
+    .. note::
+        Under ``PYTORCH_CUDA_ALLOC_CONF=backend:cudaMallocAsync``, the peak is
+        computed by summing the high-water marks of the default mempool and the
+        device graph-memory pool (CUDA graph captures reserve backing in the
+        latter). Because those two high-water marks need not occur at the same
+        instant, the reported peak is a conservative *upper bound* on the true
+        simultaneous peak. The current value
+        (:func:`~torch.cuda.memory_reserved`) is exact.
     """
     return memory_stats(device=device).get("reserved_bytes.all.peak", 0)
 
@@ -626,6 +667,85 @@ def memory_snapshot(mempool_id=None, include_traces=True):
             # pyrefly: ignore [bad-argument-type]
             (mempool_id[0], mempool_id[1], include_traces)
         )["segments"]
+
+
+def _restore_expandable_segments(
+    segments: list[dict[str, Any]],
+    mempool_id: tuple[int, int],
+    device: "Device" = None,
+) -> None:
+    r"""Re-create expandable segments at the virtual addresses they had in a
+    previous process, and map back the ranges they had mapped.
+
+    ``segments`` are entries from :func:`memory_snapshot` taken in the earlier
+    process, all on ``device``. Each reservation is recreated at its saved
+    address with its saved reservation size and segment size (mapping
+    granularity), regardless of this process's ``expandable_segments_reserve``
+    and ``large_segment_size_mb``. Restored memory gets this process's IPC handle
+    type like any other allocation, but memory saved shareable (and, for fabric
+    handles, fabric-capable) must be so here too.
+    See Note [Expandable Segment Reserved Address].
+
+    The restored ranges become free blocks in the pool ``mempool_id``, so
+    ``UntypedStorage._resize_with_addr_`` can then place a tensor back at its
+    original address. A private pool must already exist, and its owner (e.g. the
+    :class:`MemPool` whose ``.id`` is passed) must outlive the restored
+    addresses; ``(0, 0)`` is the default pool.
+
+    Earlier allocations in this process are allowed, but restoring raises if one
+    of them overlaps a saved reservation (holes included) or leaves too little
+    memory to map the saved ranges back; call this as early as possible. A
+    segment that fails to restore leaves nothing behind, but segments restored
+    before it stay in the pool, so to retry the whole list, first drop the pool
+    and call :func:`empty_cache`, or use a fresh process.
+
+    .. warning::
+        Internal API, subject to change. Requires
+        ``PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True``.
+    """
+    device_index = _get_device_index(device, optional=True)
+    # memory_snapshot reports each mapped run of a segment as its own entry;
+    # regroup the runs by segment base.
+    layouts: dict[tuple[str, int], dict[str, int]] = {}
+    runs: dict[tuple[str, int], list[tuple[int, int]]] = {}
+    for seg in segments:
+        addr, base = seg["address"], seg["expandable_segment_base"]
+        if not seg["is_expandable"]:
+            raise ValueError(
+                f"segment at {addr:#x} is not an expandable segment, so its address "
+                "cannot be reproduced; set expandable_segments:True before making "
+                "the allocations to be saved"
+            )
+        if seg["segment_type"] not in ("small", "large"):
+            raise ValueError(
+                f"segment at {addr:#x} has unknown segment_type {seg['segment_type']!r}"
+            )
+        if seg.get("device", device_index) != device_index:
+            raise ValueError(
+                f"segment at {addr:#x} is on device {seg['device']}, not device {device_index}"
+            )
+        key = (seg["segment_type"], base)
+        layout = {
+            "reserve_size": seg["expandable_reservation_size"],
+            "segment_size": seg["expandable_segment_size"],
+            "handle_type": seg["expandable_segment_handle_type"],
+        }
+        if layouts.setdefault(key, layout) != layout:
+            raise ValueError(
+                f"segments in the reservation at {base:#x} disagree on its layout: "
+                f"{layouts[key]} vs {layout}"
+            )
+        runs.setdefault(key, []).append((addr - base, seg["total_size"]))
+
+    for (segment_type, base), ranges in runs.items():
+        torch._C._cuda_restoreExpandableSegment(
+            device=device_index,
+            mempool_id=mempool_id,
+            is_small=segment_type == "small",
+            address=base,
+            mapped_ranges=sorted(ranges),
+            **layouts[(segment_type, base)],
+        )
 
 
 def memory_summary(device: "Device" = None, abbreviated: bool = False) -> str:
@@ -853,6 +973,8 @@ def _record_memory_history_legacy(
     compile_context=False,
     global_record_annotations=False,
     skip_actions=None,
+    record_pinned_host_memory=False,
+    record_cuda=True,
 ):
     _C._cuda_record_memory_history_legacy(  # type: ignore[call-arg]
         enabled,
@@ -866,6 +988,8 @@ def _record_memory_history_legacy(
         global_record_annotations,
         # pyrefly: ignore [bad-argument-count]
         skip_actions if skip_actions is not None else [],
+        record_pinned_host_memory,
+        record_cuda,
     )
 
 
@@ -954,6 +1078,14 @@ def _record_memory_history(
             `skip_actions=["free_requested"]`
 
             Defaults to None (record all actions).
+        record_pinned_host_memory (bool, optional): If True, also record memory history for
+            the CPU pinned memory (host) allocator. Host allocator traces will
+            appear in the ``host_segments`` and ``host_traces`` keys of the
+            snapshot returned by :func:`_snapshot`. Defaults to False.
+        record_cuda (bool, optional): If True, record memory history for the
+            CUDA device allocator. Set to False (together with
+            ``record_pinned_host_memory=True``) to record only host pinned memory.
+            Defaults to True.
 
     """
     if isinstance(enabled, bool):
@@ -972,6 +1104,8 @@ def _record_memory_history_impl(
     compile_context: bool = False,
     global_record_annotations: bool = False,
     skip_actions: list[str] | None = None,
+    record_pinned_host_memory: bool = False,
+    record_cuda: bool = True,
 ):
     _C._cuda_record_memory_history(  # type: ignore[call-arg]
         enabled,
@@ -983,10 +1117,27 @@ def _record_memory_history_impl(
         global_record_annotations,
         # pyrefly: ignore [bad-argument-count]
         skip_actions if skip_actions is not None else [],
+        record_pinned_host_memory,
+        record_cuda,
     )
 
 
 _record_memory_history.__signature__ = signature(_record_memory_history_impl)  # type: ignore[attr-defined]
+
+
+def _allocation_traceback(data_ptr: int) -> list[dict[str, Any]] | None:
+    r"""Return the allocation traceback for a currently-allocated CUDA pointer,
+    or ``None`` if the pointer is not found or recording was not enabled.
+
+    ``data_ptr`` must be the base address of a recorded allocation, e.g. the
+    result of ``tensor.untyped_storage().data_ptr()``. Passing the result of
+    ``tensor.data_ptr()`` for a view with a nonzero ``storage_offset`` may
+    return ``None`` even if the underlying allocation is still live.
+
+    Requires :func:`_record_memory_history` to have been called with
+    ``context != None`` beforehand.
+    """
+    return torch._C._cuda_allocationTraceback(data_ptr)
 
 
 def _snapshot(device: "Device" = None, augment_with_fx_traces=False):
@@ -1006,12 +1157,15 @@ def _snapshot(device: "Device" = None, augment_with_fx_traces=False):
             # The size of reserved memory is the sum of all Segments.
             # Segments are cached and reused for future allocations.
             # If the reuse is smaller than the segment, the segment
-            # is split into more then one Block.
+            # is split into more than one Block.
             # empty_cache() frees Segments that are entirely inactive.
             address: int
             total_size: int  #  cudaMalloc'd size of segment
             stream: int
             segment_type: Literal["small", "large"]  # 'large' (>1MB)
+            segment_pool_id: Tuple[
+                int, int
+            ]  # id of the memory pool owning this segment
             allocated_size: int  # size of memory in use
             active_size: int  # size of memory in use or in active_awaiting_free state
             blocks: List[Block]
@@ -1061,15 +1215,25 @@ def _snapshot(device: "Device" = None, augment_with_fx_traces=False):
                 "oom",  # the allocator threw an OOM exception. 'size' is
                 # the requested number of bytes that did not succeed
                 "snapshot",  # the allocator generated a memory snapshot
-                # useful to coorelate a previously taken
+                # useful to correlate a previously taken
                 # snapshot with this trace
+                "annotate",  # metadata was attached to a live allocation
+                # via _annotate_tensor. 'addr' is the allocation's base
+                # address and 'user_metadata' holds the annotation
             ]
             addr: int  # not present for OOM
             frames: List[Frame]
             size: int
             stream: int
+            user_metadata: str  # the calling thread's metadata at the time of
+            # the event, as set via _set_memory_metadata (dicts appear as
+            # their JSON serialization)
+            internal_metadata: str  # only present when allocator internals
+            # tagged the event (e.g. "mallocWithAddress" on the synthetic
+            # prefix-block malloc/free pair)
             device_free: int  # only present for OOM, the amount of
             # memory cuda still reports to be free
+            pool_id: Tuple[int, int]  # id of the memory pool for this entry
 
     Args:
         device: Device to capture snapshot for. If None, captures for current device.
@@ -1109,30 +1273,111 @@ def _dump_snapshot(filename="dump_snapshot.pickle", augment_with_fx_traces=False
         pickle.dump(s, f)
 
 
-def _set_memory_metadata(metadata: str):
+def _memory_metadata_supported() -> bool:
     """
-    Set custom metadata that will be attached to all subsequent CUDA memory allocations.
+    Return whether the active CUDA allocator backend records memory metadata.
 
-    This metadata will be recorded in the memory snapshot for all allocations made
-    after this call until the metadata is cleared or changed.
+    Only the native caching allocator supports :func:`_set_memory_metadata`.
+    With other backends (e.g. ``cudaMallocAsync`` or a pluggable allocator),
+    :func:`_set_memory_metadata` is a no-op and :func:`_get_memory_metadata`
+    always returns the empty string. Callers doing best-effort labeling can
+    check this before setting metadata to avoid the one-time warning emitted on
+    unsupported backends.
+    """
+    # pyrefly: ignore [missing-attribute]
+    return torch._C._cuda_memoryMetadataSupported()
+
+
+def _set_memory_metadata(metadata: str | dict[str, Any]):
+    """
+    Set custom metadata to be recorded on memory history trace entries.
+
+    While memory history recording is enabled (see :func:`_record_memory_history`),
+    every allocator trace event generated by the calling thread carries the
+    current metadata string; it appears as the ``user_metadata`` key of trace
+    entries in the snapshot returned by :func:`_snapshot` and is displayed by
+    the pytorch.org/memory_viz visualizer. If memory history recording is not
+    enabled, this setting has no observable effect. The metadata does not
+    appear in the snapshot's segments/blocks view, in :func:`memory_stats`, or
+    on pinned host-memory allocations.
+
+    The metadata is thread-local: allocations made by other threads (including
+    autograd's backward threads) are not affected. It applies to allocations
+    on all devices used by the calling thread.
+
+    This is only supported by the native caching allocator; with other
+    backends (e.g. ``cudaMallocAsync`` or a pluggable allocator) it is
+    silently ignored.
+
+    A dict is accepted as a convenience and is serialized to a compact JSON
+    string; trace entries always carry the string form (the allocator stores a
+    single string, which is what :func:`_snapshot` and the visualizer show).
+    Consequently :func:`_get_memory_metadata` returns the JSON string, not the
+    original dict, and serialization errors (e.g. non-JSON-serializable
+    values) raise at call time.
 
     Args:
-        metadata (str): Custom metadata string to attach to allocations.
-                       Pass an empty string to clear the metadata.
+        metadata (str or dict): Custom metadata to record on trace entries.
+                               Pass an empty string to clear the metadata.
     """
+    if isinstance(metadata, dict):
+        metadata = json.dumps(metadata, separators=(",", ":"))
     # pyrefly: ignore [missing-attribute]
     torch._C._cuda_setMemoryMetadata(metadata)
 
 
 def _get_memory_metadata() -> str:
     """
-    Get the current custom metadata that is being attached to CUDA memory allocations.
+    Get the calling thread's current memory history metadata.
+
+    See :func:`_set_memory_metadata`. Note that with allocator backends that
+    do not support metadata this always returns the empty string, which is
+    indistinguishable from no metadata being set. Metadata set as a dict is
+    returned as its JSON serialization; passing the returned string back to
+    :func:`_set_memory_metadata` restores the same metadata, which makes
+    save/set/restore patterns work without special-casing.
 
     Returns:
         str: The current metadata string, or empty string if no metadata is set.
     """
     # pyrefly: ignore [missing-attribute]
     return torch._C._cuda_getMemoryMetadata()
+
+
+def _annotate_tensor(tensor: torch.Tensor, metadata: str):
+    """
+    Attach metadata to the allocation backing ``tensor``, post facto.
+
+    Unlike :func:`_set_memory_metadata`, which stamps metadata onto trace
+    events as they are generated, this records a dedicated ``annotate`` trace
+    event for an allocation that already exists. This is useful when the
+    information only becomes available after the allocation happened, e.g.
+    noting that a tensor was packed into the autograd graph. Metadata recorded
+    at allocation time is not modified; annotations accumulate as separate
+    trace entries keyed to the allocation's address, each carrying the
+    annotation string as its ``user_metadata`` and a stack trace of the
+    annotation site (subject to the ``context`` setting of
+    :func:`_record_memory_history`). The pytorch.org/memory_viz visualizer
+    shows annotations alongside the allocation's own metadata.
+
+    The annotation is keyed to the base address of the tensor's untyped
+    storage, so it works for views and tensors with a nonzero
+    ``storage_offset``.
+
+    If memory history recording is not enabled (see
+    :func:`_record_memory_history`), this has no observable effect. It is only
+    supported by the native caching allocator; with other backends (e.g.
+    ``cudaMallocAsync`` or a pluggable allocator) it is silently ignored.
+
+    Args:
+        tensor (torch.Tensor): CUDA tensor whose backing allocation to
+                               annotate.
+        metadata (str): Annotation string to record.
+    """
+    if not tensor.is_cuda:
+        raise ValueError(f"expected a CUDA tensor, got device {tensor.device}")
+    # pyrefly: ignore [missing-attribute]
+    torch._C._cuda_annotateMemory(tensor.untyped_storage().data_ptr(), metadata)
 
 
 def _save_segment_usage(filename="output.svg", snapshot=None):
@@ -1168,6 +1413,206 @@ def get_allocator_backend() -> str:
         See :ref:`cuda-memory-management` for details on choosing the allocator backend.
     """
     return torch._C._cuda_getAllocatorBackend()
+
+
+def _make_locality_allocation_prop(
+    driver: Any, device_id: int, locality_domain_id: int
+) -> Any:
+    prop = driver.CUmemAllocationProp()
+    prop.type = driver.CUmemAllocationType.CU_MEM_ALLOCATION_TYPE_PINNED
+    prop.location.type = (
+        driver.CUmemLocationType.CU_MEM_LOCATION_TYPE_DEVICE_LOCALITY_DOMAIN
+    )
+    prop.location.localized.deviceId = device_id
+    prop.location.localized.localityDomainId = locality_domain_id
+    return prop
+
+
+def _make_device_access_desc(driver: Any, device_id: int) -> Any:
+    desc = driver.CUmemAccessDesc()
+    desc.location.type = driver.CUmemLocationType.CU_MEM_LOCATION_TYPE_DEVICE
+    desc.location.id = device_id
+    desc.flags = driver.CUmemAccess_flags.CU_MEM_ACCESS_FLAGS_PROT_READWRITE
+    return desc
+
+
+class _LocalizedSegmentAllocator:
+    """Allocates and frees the localized segments a ``LocalizedAllocator`` pool requests.
+
+    This object and its native allocator reference each other, so both live for the
+    process. It must not reference a ``LocalizedAllocator``, which would then too.
+    """
+
+    def __init__(self, locality_domain_id: int, device_id: int) -> None:
+        self.device_id = device_id
+        if not is_localization_supported(self.device_id):
+            raise RuntimeError(
+                "Green Context localization must be supported on this device "
+                "for localized allocation"
+            )
+        num_domains = get_num_locality_domains(self.device_id)
+        if locality_domain_id < 0 or locality_domain_id >= num_domains:
+            raise ValueError(
+                "Invalid locality_domain_id: "
+                f"{locality_domain_id} (device has {num_domains})"
+            )
+        self.locality_domain_id = locality_domain_id
+        self._records: dict[int, tuple[int, Any]] = {}
+        self._is_finalizing = sys.is_finalizing
+        self._driver = _drv
+        self._check_result = _check_cuda_bindings
+        self._make_allocation_prop = _make_locality_allocation_prop
+        self._make_access_desc = _make_device_access_desc
+        self._log_error = logging.getLogger(__name__).error
+        self._context = self._check_result(
+            # pyrefly: ignore [missing-attribute]
+            self._driver.cuDevicePrimaryCtxRetain(device_id)
+        )
+        # Pools share this native allocator and never drop its last reference: the
+        # caching allocator destroys pools under its mutex, and destroying the
+        # callbacks takes the GIL, which a thread waiting for the mutex can hold.
+        self.cuda_allocator = torch._C._cuda_createPythonAllocator(
+            self._alloc_callback, self._free_callback
+        )
+
+    def _alloc_callback(self, size: int, device: int, stream: int | None) -> int:
+        if self._is_finalizing():
+            return 0
+        return self.allocate(size, device, stream)
+
+    def _free_callback(
+        self, ptr: int | None, size: int, device: int, stream: int | None
+    ) -> None:
+        try:
+            self.free(ptr or 0, stream)
+        except BaseException as error:
+            self._report_errors([("free", error)])
+
+    def _report_errors(self, errors: list[tuple[str, BaseException]]) -> None:
+        try:
+            if self._is_finalizing():
+                return
+            for operation, error in errors:
+                # Interrupts and other control-flow exceptions are not CUDA errors.
+                if isinstance(error, Exception):
+                    self._log_error(
+                        "Localized CUDA %s failed",
+                        operation,
+                        exc_info=(type(error), error, error.__traceback__),
+                    )
+        except BaseException:
+            # No exception, including one from logging, may cross the C callback.
+            pass
+
+    def _try_cleanup(
+        self,
+        operation: Callable[..., Any],
+        errors: list[tuple[str, BaseException]],
+        *args: Any,
+    ) -> bool:
+        try:
+            self._check_result(operation(*args))
+            return True
+        except BaseException as error:
+            errors.append((operation.__name__, error))
+            return False
+
+    def allocate(self, size: int, device_id: int, stream: int | None) -> int:
+        if size == 0:
+            return 0
+        if device_id != self.device_id:
+            raise RuntimeError(
+                f"Device mismatch. Allocator device: {device_id}, "
+                f"locality device: {self.device_id}"
+            )
+
+        drv = self._driver
+        check = self._check_result
+        prop = self._make_allocation_prop(drv, device_id, self.locality_domain_id)
+        granularity = check(
+            # pyrefly: ignore [missing-attribute]
+            drv.cuMemGetAllocationGranularity(
+                prop,
+                # pyrefly: ignore [missing-attribute]
+                drv.CUmemAllocationGranularity_flags.CU_MEM_ALLOC_GRANULARITY_MINIMUM,
+            )
+        )
+        padded_size = ((size + granularity - 1) // granularity) * granularity
+        handle = None
+        ptr = 0
+        mapped = False
+        try:
+            # pyrefly: ignore [missing-attribute]
+            err, created = drv.cuMemCreate(padded_size, prop, 0)
+            # As in the caching allocator, only out-of-memory is a failed allocation
+            # (it frees cached blocks and retries); other CUDA errors raise.
+            # pyrefly: ignore [missing-attribute]
+            if err == drv.CUresult.CUDA_ERROR_OUT_OF_MEMORY:
+                return 0
+            check((err,))
+            handle = created
+            ptr = int(
+                check(
+                    # pyrefly: ignore [missing-attribute]
+                    drv.cuMemAddressReserve(padded_size, granularity, 0, 0)
+                )
+            )
+            # pyrefly: ignore [missing-attribute]
+            check(drv.cuMemMap(ptr, padded_size, 0, handle, 0))
+            mapped = True
+            desc = self._make_access_desc(drv, device_id)
+            # pyrefly: ignore [missing-attribute]
+            check(drv.cuMemSetAccess(ptr, padded_size, [desc], 1))
+            self._records[ptr] = (padded_size, handle)
+            return ptr
+        except BaseException:
+            errors: list[tuple[str, BaseException]] = []
+            unmapped = True
+            if mapped:
+                # pyrefly: ignore [missing-attribute]
+                unmapped = self._try_cleanup(drv.cuMemUnmap, errors, ptr, padded_size)
+            if ptr and unmapped:
+                # pyrefly: ignore [missing-attribute]
+                self._try_cleanup(drv.cuMemAddressFree, errors, ptr, padded_size)
+            if handle is not None:
+                # pyrefly: ignore [missing-attribute]
+                self._try_cleanup(drv.cuMemRelease, errors, handle)
+            self._report_errors(errors)
+            raise
+
+    def free(self, ptr: int, stream: int | None) -> None:
+        errors: list[tuple[str, BaseException]] = []
+        try:
+            # Native allocator bookkeeping is already gone; this cannot be retried.
+            record = self._records.pop(ptr, None)
+            if record is None or self._is_finalizing():
+                # Avoid cleared module globals at shutdown; the driver reclaims memory.
+                return
+            padded_size, handle = record
+            drv = self._driver
+            # pyrefly: ignore [missing-attribute]
+            if not self._try_cleanup(drv.cuCtxPushCurrent, errors, self._context):
+                return
+            try:
+                # Unlike cudaFree, unmapping does not wait for queued stream work.
+                # If waiting fails, leak rather than free memory still in use.
+                # pyrefly: ignore [missing-attribute]
+                if not self._try_cleanup(drv.cuStreamSynchronize, errors, stream or 0):
+                    return
+                # pyrefly: ignore [missing-attribute]
+                if self._try_cleanup(drv.cuMemUnmap, errors, ptr, padded_size):
+                    # pyrefly: ignore [missing-attribute]
+                    self._try_cleanup(drv.cuMemAddressFree, errors, ptr, padded_size)
+                # Releasing the handle is safe even if a mapping remains.
+                # pyrefly: ignore [missing-attribute]
+                self._try_cleanup(drv.cuMemRelease, errors, handle)
+            finally:
+                # pyrefly: ignore [missing-attribute]
+                self._try_cleanup(drv.cuCtxPopCurrent, errors)
+        except BaseException as error:
+            errors.append(("free", error))
+        finally:
+            self._report_errors(errors)
 
 
 class _CUDAAllocator:
@@ -1241,6 +1686,10 @@ class MemPool(_MemPool):
     r"""MemPool represents a pool of memory in a caching allocator. Currently,
     it's just the ID of the pool object maintained in the CUDACachingAllocator.
 
+    The pool belongs to the device that is current when the pool is created. A
+    pool with an :attr:`allocator` can route allocations only on that device,
+    given by :attr:`allocator_device`.
+
     Args:
         allocator(torch._C._cuda_CUDAAllocator, optional): a
             torch._C._cuda_CUDAAllocator object that can be used to
@@ -1263,10 +1712,51 @@ class MemPool(_MemPool):
         # pyrefly: ignore [bad-argument-count]
         super().__init__(allocator, True, use_on_oom, no_split)
 
+    @classmethod
+    def from_py_allocator(
+        cls,
+        alloc_fn: Callable[[int, int, int], int | None],
+        free_fn: Callable[[int, int, int, int], None],
+        *,
+        use_on_oom: bool = False,
+        no_split: bool = False,
+    ) -> "MemPool":
+        r"""Create a MemPool backed by Python allocation callbacks.
+
+        ``alloc_fn(size, device, stream)`` allocates a backing segment and
+        returns its device address as an integer. Return ``None`` or zero if the
+        allocation cannot be satisfied. ``free_fn(ptr, size, device, stream)``
+        releases a segment, where ``size`` is the backing segment's size and
+        ``stream`` is the raw address of its allocation stream. The callbacks
+        are responsible for establishing any required CUDA device or stream
+        context.
+
+        Args:
+            alloc_fn: Callable that allocates a segment and receives its size,
+                device, and allocation stream.
+            free_fn: Callable that frees a segment and receives its device
+                address, backing segment size, device, and allocation stream.
+            use_on_oom: Whether allocations outside this pool may borrow its
+                cached blocks as a last resort. Defaults to ``False``.
+            no_split: Whether the caching allocator should avoid splitting this
+                pool's segments. Defaults to ``False``.
+
+        See :ref:`cuda-memory-python-allocators` for callback requirements and
+        examples.
+        """
+        allocator = torch._C._cuda_createPythonAllocator(alloc_fn, free_fn)
+        return cls(allocator, use_on_oom=use_on_oom, no_split=no_split)
+
     @property
     def id(self) -> tuple[int, int]:
         r"""Returns the ID of this pool as a tuple of two ints."""
         return super().id
+
+    @property
+    def allocator_device(self) -> int | None:
+        r"""Returns the device of the custom allocator of this pool, or ``None``
+        if the pool has no custom allocator."""
+        return super().allocator_device
 
     def use_count(self) -> int:  # pylint: disable=useless-parent-delegation
         r"""Returns the reference count of this pool."""
@@ -1292,29 +1782,360 @@ class MemPool(_MemPool):
         return snapshot
 
 
-@contextlib.contextmanager
-def use_mem_pool(pool: MemPool, device: "Device" = None):
+# Reuse one segment allocator per device/domain.
+_LOCALITY_ALLOCATORS: dict[tuple[int, int], _LocalizedSegmentAllocator] = {}
+
+
+class LocalizedAllocator(_CUDAAllocator):
+    r"""Allocate physical CUDA memory on one locality domain.
+
+    Use ``MemPool(allocator=allocator.allocator())`` to cache and suballocate
+    this memory. Requires CUDA driver and cuda.bindings 13.4+ and a multi-domain
+    GPU. Construction initializes CUDA to validate the actual device topology.
+    Kernel execution is not localized by this allocator.
+
+    Args:
+        locality_domain_id (int): Locality domain to allocate from, excluding bool.
+        device (torch.device or int, optional): Owning CUDA device.
+            Defaults to the current device.
+
+    .. note::
+        Use this allocator only on its owning device; access from other devices
+        is not supported. Callback owners are retained for the process lifetime,
+        so tensors may outlive the Python allocator and pool objects.
+        One owner and primary-context reference per device/domain are deliberately
+        retained, including during interpreter shutdown.
+        Releasing physical memory waits for its allocation stream.
+        Running out of device memory fails the allocation, so the caching
+        allocator can free cached memory and retry; other CUDA errors raise.
+        Freeing is best-effort: failures are logged, not raised. Memory that
+        cannot safely be unmapped is left for the driver to reclaim at exit.
+    """
+
+    def __init__(self, locality_domain_id: int, *, device: "Device" = None) -> None:
+        if isinstance(locality_domain_id, bool) or not isinstance(
+            locality_domain_id, int
+        ):
+            raise ValueError("locality_domain_id must be an integer")
+        # Initialize CUDA before resolving the device and checking its topology.
+        _lazy_init()
+        device_id = _get_device_index(device, optional=True)
+        key = (device_id, locality_domain_id)
+        if key not in _LOCALITY_ALLOCATORS:
+            _LOCALITY_ALLOCATORS[key] = _LocalizedSegmentAllocator(
+                locality_domain_id, device_id
+            )
+        self._localized_allocator = _LOCALITY_ALLOCATORS[key]
+        super().__init__(self._localized_allocator.cuda_allocator)
+
+    @property
+    def locality_domain_id(self) -> int:
+        r"""Return the locality domain ID associated with this allocator."""
+        return self._localized_allocator.locality_domain_id
+
+    @property
+    def device_id(self) -> int:
+        r"""Return the CUDA device index associated with this allocator."""
+        return self._localized_allocator.device_id
+
+
+class HostMemPool(_HostMemPool):
+    r"""HostMemPool represents a pool of pinned (page-locked) host memory in the
+    CUDA host caching allocator, with no device memory.
+
+    Pinned allocations of a thread inside ``use_mem_pool(host_pool)`` come from
+    this pool, and blocks freed by any thread return to it. The pool keeps its
+    cached blocks apart from other pools; it does not choose where memory is
+    placed, unless :meth:`from_py_allocator` created it. A typical use is one
+    pool per NUMA node, entered by the loader threads bound to that node; see
+    :ref:`cuda-pinned-host-memory-pools`.
+
+    Creating a pool allocates no memory. A HostMemPool cannot be a CUDA graph's
+    ``pool``, but a graph keeps the pool until it is reset if the pool's
+    context is entered while the current stream is capturing into the graph.
+    Deleting the pool frees its cached blocks, or, if a graph keeps the pool,
+    the reset of the last such graph does; what remains is freed by a later
+    :func:`torch.accelerator.empty_host_cache`.
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+
+    @classmethod
+    def from_py_allocator(
+        cls,
+        alloc_fn: Callable[[int], int | None],
+        free_fn: Callable[[int, int], None],
+    ) -> "HostMemPool":
+        r"""Create a HostMemPool whose blocks Python callbacks allocate and free.
+
+        ``alloc_fn(size)`` allocates ``size`` bytes of pinned host memory, such
+        as memory from ``cudaHostAlloc``, memory registered with
+        ``cudaHostRegister``, or memory from a CUDA memory pool on a host NUMA
+        node. It returns the address as an integer, or ``None`` or zero on
+        failure. ``free_fn(ptr, size)`` frees the memory, possibly later and on
+        another thread.
+
+        Memory that is not pinned host memory is given back to ``free_fn``, and
+        the allocation raises an error. The pool's blocks never come from the
+        pinned reserve segment, and ``pinned_use_cuda_host_register`` does not
+        apply to them. During a CUDA graph capture the callbacks run in relaxed
+        capture mode.
+
+        See :ref:`cuda-host-mem-pool-allocators` for an example.
+        """
+        pool = cls.__new__(cls)
+        _HostMemPool.__init__(pool, alloc_fn, free_fn)
+        return pool
+
+    @property
+    def id(self) -> tuple[int, int]:
+        r"""Returns the ID of this pool as a tuple of two ints."""
+        return super().id
+
+    def use_count(self) -> int:  # pylint: disable=useless-parent-delegation
+        r"""Returns the reference count of this pool: 1 for the pool object, plus
+        one for each open ``use_mem_pool`` context and each graph that keeps it."""
+        return super().use_count()
+
+
+class _PinnedRoutes(threading.local):
+    def __init__(self) -> None:
+        # The open use_mem_pool contexts that route pinned memory on this
+        # thread, innermost last.
+        self.stack: list[use_mem_pool] = []
+
+
+_pinned_routes = _PinnedRoutes()
+
+
+def _check_mem_pool_device(pool: _MemPool, device: int) -> None:
+    allocator_device = pool.allocator_device
+    if allocator_device is not None and allocator_device != device:
+        raise RuntimeError(
+            f"This memory pool has a custom allocator on device {allocator_device} and "
+            f"cannot route allocations on device {device}. Create the pool while "
+            f"device {device} is the current device."
+        )
+
+
+class use_mem_pool(contextlib.ContextDecorator):
     r"""A context manager that routes allocations to a given pool.
 
     Args:
-        pool(torch.cuda.MemPool): a MemPool object to be made active so that
-            allocations route to this pool.
+        pool (torch.cuda.MemPool or torch.cuda.HostMemPool): the pool that the
+            current thread's allocations route to. A :class:`MemPool` takes
+            device allocations; a :class:`HostMemPool` takes pinned host
+            allocations, such as ``torch.empty(n, pin_memory=True)``.
         device (torch.device or int, optional): selected device. Uses MemPool on
             the current device, given by :func:`~torch.cuda.current_device`,
-            if :attr:`device` is ``None`` (default).
+            if :attr:`device` is ``None`` (default). Must be ``None`` for a
+            HostMemPool.
 
     .. note::
         This context manager makes only current thread's allocations route to
         the given pool. If a new thread is spawned inside the context manager
         (e.g. by calling backward) the allocations in that thread will not
         route to the given pool.
+
+    .. note::
+        When used during :class:`~torch.cuda.CUDAGraph` capture, the graph
+        retains the pool until the graph is reset or destroyed. The newest of
+        the capture and the context wins: allocations on the capturing stream
+        go to the pool when the context is entered inside the capture, and to
+        the graph's pool when the capture is begun inside the context.
+
+    .. note::
+        Contexts that route pinned memory must be exited in reverse order, on
+        the thread that entered them; otherwise exiting raises an error and
+        changes nothing.
     """
-    device_index = (
-        torch.cuda.current_device() if device is None else _get_device_index(device)
-    )
-    _cuda_beginAllocateCurrentThreadToPool(device_index, pool.id)
+
+    def __init__(self, pool: "MemPool | HostMemPool", device: "Device" = None) -> None:
+        if isinstance(pool, HostMemPool) and device is not None:
+            raise ValueError("device does not apply to a HostMemPool")
+        self._args = (pool, device)
+        self._pool = pool
+        # The device of each open entry, for a MemPool: the same context can be
+        # re-entered on another device.
+        self._device_indices: list[int] = []
+
+    def _recreate_cm(self) -> "use_mem_pool":
+        return type(self)(*self._args)
+
+    def __enter__(self) -> None:
+        if isinstance(self._pool, HostMemPool):
+            _host_beginAllocateCurrentThreadToPool(self._pool.id)
+            _pinned_routes.stack.append(self)
+        else:
+            # The current device on entry, not at construction, as it was when
+            # use_mem_pool was a generator.
+            device = self._args[1]
+            if device is None:
+                device = torch.cuda.current_device()
+            device_index = _get_device_index(device)
+            _check_mem_pool_device(self._pool, device_index)
+            _cuda_beginAllocateCurrentThreadToPool(device_index, self._pool.id)
+            self._device_indices.append(device_index)
+        if torch.cuda.is_current_stream_capturing():
+            try:
+                graph = torch.cuda.CUDAGraph.get_currently_capturing_graph()
+                graph._retain_pool(self._pool)
+            except BaseException:
+                self.__exit__()
+                raise
+
+    def __exit__(self, *args: object) -> None:
+        if isinstance(self._pool, HostMemPool):
+            # The native end checks the pool id only, so it cannot tell this
+            # context from another one of the same pool on this thread.
+            stack = _pinned_routes.stack
+            if not stack or stack[-1] is not self:
+                raise RuntimeError(
+                    "use_mem_pool contexts that route pinned memory must be exited "
+                    "in reverse order of entry, on the thread that entered them"
+                )
+            _host_endAllocateCurrentThreadToPool(self._pool.id)
+            stack.pop()
+        else:
+            device_index = self._device_indices.pop()
+            _cuda_endAllocateToPool(device_index, self._pool.id)
+            _cuda_releasePool(device_index, self._pool.id)
+
+
+def _make_uvm_pool():
+    r"""Build a Python-callback MemPool backed by CUDA managed memory."""
     try:
-        yield
-    finally:
-        _cuda_endAllocateToPool(device_index, pool.id)
-        _cuda_releasePool(device_index, pool.id)
+        from cuda.bindings import runtime as _rt  # pyrefly: ignore[missing-import]
+    except ImportError:
+        raise ImportError(
+            "torch.cuda._use_uvm() requires the 'cuda-python' package "
+            "(cuda.bindings.runtime) for cudaMallocManaged, cudaMemAdvise, "
+            "and cudaFree."
+        ) from None
+
+    _advise_uses_struct = hasattr(_rt, "cudaMemLocation")
+
+    def _mem_advise(ptr, size, advice, device_id, _runtime=_rt):
+        """Call cudaMemAdvise, handling struct-vs-int API difference.
+
+        cuda-bindings 13.x requires a cudaMemLocation struct;
+        cuda-bindings 12.x expects a plain int device ordinal.
+        We try struct first and latch to int on TypeError.
+        """
+        nonlocal _advise_uses_struct
+        if _advise_uses_struct:
+            try:
+                loc = _runtime.cudaMemLocation()
+                loc.type = _runtime.cudaMemLocationType.cudaMemLocationTypeDevice
+                loc.id = device_id
+                return _runtime.cudaMemAdvise(ptr, size, advice, loc)
+            except TypeError:
+                _advise_uses_struct = False
+        return _runtime.cudaMemAdvise(ptr, size, advice, device_id)
+
+    _uvm_advise_supported_cache: dict[tuple[int, int], bool] = {}
+
+    def _device_supports_uvm_advise(device_id, _runtime=_rt):
+        cache_key = (device_id, id(_runtime))
+        if cache_key in _uvm_advise_supported_cache:
+            return _uvm_advise_supported_cache[cache_key]
+        attr = getattr(
+            _runtime.cudaDeviceAttr, "cudaDevAttrConcurrentManagedAccess", None
+        )
+        if attr is None:
+            supported = False
+        else:
+            result = _runtime.cudaDeviceGetAttribute(attr, device_id)
+            err = result if not isinstance(result, tuple) else result[0]
+            if err != _runtime.cudaError_t.cudaSuccess:
+                supported = False
+            else:
+                supported = bool(result[1])
+        _uvm_advise_supported_cache[cache_key] = supported
+        return supported
+
+    def _uvm_alloc(size, device, _stream, _runtime=_rt):
+        with torch.cuda.device(device):
+            result = _runtime.cudaMallocManaged(size, _runtime.cudaMemAttachGlobal)
+            if result[0] == _runtime.cudaError_t.cudaErrorMemoryAllocation:
+                return 0
+            ptr = int(
+                _check_cuda_bindings(
+                    result, msg=f"CUDA error in cudaMallocManaged({size})"
+                )
+            )
+            try:
+                if _device_supports_uvm_advise(device, _runtime):
+                    _check_cuda_bindings(
+                        _mem_advise(
+                            ptr,
+                            size,
+                            _runtime.cudaMemoryAdvise.cudaMemAdviseSetPreferredLocation,
+                            device,
+                        ),
+                        msg="CUDA error in cudaMemAdvise(SetPreferredLocation)",
+                    )
+                    _check_cuda_bindings(
+                        _mem_advise(
+                            ptr,
+                            size,
+                            _runtime.cudaMemoryAdvise.cudaMemAdviseSetAccessedBy,
+                            device,
+                        ),
+                        msg="CUDA error in cudaMemAdvise(SetAccessedBy)",
+                    )
+            except Exception:
+                _check_cuda_bindings(
+                    _runtime.cudaFree(ptr),
+                    msg="CUDA error in cudaFree while cleaning up after cudaMemAdvise failure",
+                )
+                raise
+            return ptr
+
+    def _uvm_free(ptr, size, device, _stream, _runtime=_rt):
+        if ptr:
+            with torch.cuda.device(device):
+                _check_cuda_bindings(
+                    _runtime.cudaFree(ptr),
+                    msg="CUDA error in cudaFree while releasing a UVM allocation",
+                )
+
+    return MemPool.from_py_allocator(_uvm_alloc, _uvm_free)
+
+
+@contextlib.contextmanager
+def _use_uvm(device: "Device" = None):
+    r"""A context manager that routes CUDA allocations through ``cudaMallocManaged`` (UVM).
+
+    All tensors allocated inside this context use CUDA Unified Virtual Memory,
+    which allows oversubscribing GPU device memory by transparently paging to
+    system RAM on demand. Numerics are identical to regular device allocations;
+    only performance is affected due to page migration overhead.
+
+    Args:
+        device (torch.device or int, optional): selected device. Uses the
+            current device, given by :func:`~torch.cuda.current_device`,
+            if :attr:`device` is ``None`` (default).
+
+    Example::
+
+        >>> # xdoctest: +SKIP(reason="requires CUDA and cuda-python")
+        >>> with torch.cuda._use_uvm():
+        ...     x = torch.randn(1024, 1024, device="cuda")
+        ...     y = x @ x.T  # computed on GPU, pages in/out as needed
+
+    .. note::
+        Only the current thread's allocations are routed to managed memory.
+        Allocations in threads spawned inside this context (e.g. by backward)
+        will use the default allocator. Use
+        ``torch.autograd.set_multithreading_enabled(False)`` to force backward
+        onto the calling thread so that backward allocations also use UVM.
+
+    .. note::
+        Requires the ``cuda-python`` package (``cuda.bindings``).
+    """
+    with torch.cuda.device(device):
+        pool = _make_uvm_pool()
+    with use_mem_pool(pool, device=device):
+        yield pool

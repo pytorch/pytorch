@@ -1,15 +1,12 @@
 #include <vector>
 
+#include <ATen/MemoryOverlap.h>
 #include <ATen/core/ATen_fwd.h>
-#include <ATen/core/interned_strings.h>
-#include <ATen/native/ConvUtils.h>
 #include <ATen/native/mkldnn/xpu/Conv.h>
 #include <ATen/native/mkldnn/xpu/FusionUtils.h>
 #include <ATen/native/mkldnn/xpu/detail/oneDNN.h>
 #include <ATen/native/utils/ParamUtils.h>
-#include <ATen/ops/full.h>
-#include <ATen/ops/neg.h>
-#include <c10/core/Scalar.h>
+#include <ATen/ops/empty.h>
 #include <c10/util/Exception.h>
 #include <torch/library.h>
 #include <optional>
@@ -28,21 +25,11 @@ struct ConvParams {
   bool transposed{};
   std::vector<int64_t> output_padding;
   int64_t groups{};
-  bool benchmark{};
-  bool deterministic{};
 
-  bool is_strided() const;
-  bool is_dilated() const;
-  bool is_padded() const;
   bool is_output_padding_neg() const;
-  bool is_output_padding_big() const;
   bool is_padding_neg() const;
   bool is_stride_nonpos() const;
   void view1d_as_2d();
-  bool use_cpu_depthwise3x3_winograd(
-      const at::Tensor& input,
-      const at::Tensor& weight) const;
-  bool is_depthwise(const at::Tensor& input, const at::Tensor& weight) const;
 };
 
 std::ostream& operator<<(std::ostream& out, const ConvParams& params) {
@@ -52,33 +39,8 @@ std::ostream& operator<<(std::ostream& out, const ConvParams& params) {
       << "  dilation = " << IntArrayRef{params.dilation}
       << "  transposed = " << params.transposed
       << "  output_padding = " << IntArrayRef{params.output_padding}
-      << "  groups = " << params.groups << "  benchmark = " << params.benchmark
-      << "  deterministic = " << params.deterministic << '}';
+      << "  groups = " << params.groups << '}';
   return out;
-}
-
-bool ConvParams::is_strided() const {
-  bool is_strided = false;
-  for (auto s : stride) {
-    is_strided |= (s != 1);
-  }
-  return is_strided;
-}
-
-bool ConvParams::is_dilated() const {
-  bool is_dilated = false;
-  for (auto d : dilation) {
-    is_dilated |= (d != 1);
-  }
-  return is_dilated;
-}
-
-bool ConvParams::is_padded() const {
-  bool is_padded = false;
-  for (auto p : padding) {
-    is_padded |= (p != 0);
-  }
-  return is_padded;
 }
 
 bool ConvParams::is_output_padding_neg() const {
@@ -87,15 +49,6 @@ bool ConvParams::is_output_padding_neg() const {
     is_non_neg |= (p < 0);
   }
   return is_non_neg;
-}
-
-bool ConvParams::is_output_padding_big() const {
-  bool is_big = false;
-  for (size_t i = 0; i < output_padding.size(); i++) {
-    is_big |=
-        (output_padding[i] >= stride[i] || output_padding[i] >= dilation[i]);
-  }
-  return is_big;
 }
 
 bool ConvParams::is_padding_neg() const {
@@ -123,30 +76,15 @@ void ConvParams::view1d_as_2d() {
   }
 }
 
-bool ConvParams::use_cpu_depthwise3x3_winograd(
-    const at::Tensor& input,
-    const at::Tensor& weight) const {
-  return false;
-}
-
-bool ConvParams::is_depthwise(const at::Tensor& input, const at::Tensor& weight)
-    const {
-  return !transposed && input.ndimension() == 4 && input.size(1) == groups &&
-      groups > 1 && // no point if there is only a single group
-      weight.size(0) % input.size(1) ==
-      0; // output channels must be a multiple of input channels
-}
-
 static void check_shape_forward(
     const at::Tensor& input,
     const at::Tensor& weight,
     const at::Tensor& bias,
-    const ConvParams& params,
-    bool input_is_mkldnn) {
+    const ConvParams& params) {
   int64_t k = input.ndimension();
   int64_t weight_dim = weight.ndimension();
   std::vector<int64_t> weight_sizes(weight_dim);
-  if ((weight_dim == k + 1) && input_is_mkldnn) {
+  if (weight_dim == k + 1) {
     weight_sizes[0] = weight.size(0) * weight.size(1);
     std::copy_n(weight.sizes().cbegin() + 2, k - 1, weight_sizes.begin() + 1);
     weight_dim = k;
@@ -256,10 +194,10 @@ static void check_shape_forward(
       TORCH_CHECK(
           0,
           "Calculated padded input size per channel: (",
-          input_ss.str(),
+          std::move(input_ss).str(),
           "). "
           "Kernel size: (",
-          kernel_ss.str(),
+          std::move(kernel_ss).str(),
           "). Kernel size can't be greater than actual input size");
     }
   } else {
@@ -384,15 +322,21 @@ Tensor _convolution_out(
   at::MemoryFormat mfmt = is_channels_last_suggested
       ? get_cl_tag_by_ndim(input.ndimension())
       : at::MemoryFormat::Contiguous;
-  auto bias = bias_r.defined() ? bias_r.contiguous() : bias_r;
-  input = input.contiguous(mfmt);
-  weight = weight.contiguous(mfmt);
-  check_shape_forward(input, weight, bias, params, true);
 
+  auto bias = bias_r.defined() ? make_contiguous_and_aligned(bias_r) : bias_r;
+  input = make_contiguous_and_aligned(input, mfmt);
+  weight = make_contiguous_and_aligned(weight, mfmt);
+  check_shape_forward(input, weight, bias, params);
+
+  // a caller-supplied output is described to oneDNN by its own strides and
+  // written in place; callers must ensure it does not overlap the inputs
   Tensor output;
+  if (output_r.defined()) {
+    output = ndim == 3 ? view4d(output_r) : output_r;
+  }
   if (transposed_) {
     // create output and propagate memory format
-    if (!output_r.defined()) {
+    if (!output.defined()) {
       auto dst_tz = deconv_dst_size(
           input.sizes(),
           weight.sizes(),
@@ -402,8 +346,6 @@ Tensor _convolution_out(
           params.output_padding,
           params.groups);
       output = at::empty(dst_tz, input.options(), mfmt);
-    } else {
-      output = output_r;
     }
 
     onednn::deconvolution(
@@ -436,7 +378,7 @@ Tensor _convolution_out(
     }
 
     // create output and propagate memory format
-    if (!output_r.defined()) {
+    if (!output.defined()) {
       auto dst_tz = conv_dst_size(
           input.ndimension(),
           input.sizes(),
@@ -446,8 +388,6 @@ Tensor _convolution_out(
           params.stride,
           params.dilation);
       output = at::empty(dst_tz, input.options(), mfmt);
-    } else {
-      output = output_r;
     }
     onednn::convolution(
         output,
@@ -462,13 +402,8 @@ Tensor _convolution_out(
         attr);
   }
 
-  if (ndim == 3) {
-    output = view3d(output);
-  }
-  if (output_r.defined() && !output_r.is_same(output)) {
-    output_r.copy_(output);
-  } else {
-    output_r = output;
+  if (!output_r.defined()) {
+    output_r = ndim == 3 ? view3d(output) : output;
   }
   return output_r;
 }
@@ -551,8 +486,6 @@ std::tuple<Tensor, Tensor, Tensor> convolution_backward_overrideable(
       "so far only support float, bfloat16, half and double convolution backward in XPU backend, your data type is ",
       grad_output.scalar_type());
 
-  bool is_channels_last_suggested = use_channels_last_for_conv(input, weight);
-
   Tensor grad_output_, input_, weight_;
   IntArrayRef stride_, padding_, dilation_, output_padding_;
   bool transposed_ = false;
@@ -587,13 +520,15 @@ std::tuple<Tensor, Tensor, Tensor> convolution_backward_overrideable(
     groups_ = groups;
   }
 
+  bool is_channels_last_suggested = use_channels_last_for_conv(input_, weight_);
+
   // ensure the tensors are contiguous
   auto mfmt = is_channels_last_suggested
       ? get_cl_tag_by_ndim(input_.ndimension())
       : at::MemoryFormat::Contiguous;
-  grad_output_ = grad_output_.contiguous(mfmt);
-  weight_ = weight_.contiguous(mfmt);
-  input_ = input_.contiguous(mfmt);
+  grad_output_ = make_contiguous_and_aligned(grad_output_, mfmt);
+  weight_ = make_contiguous_and_aligned(weight_, mfmt);
+  input_ = make_contiguous_and_aligned(input_, mfmt);
 
   auto opt = grad_output_.options();
   Tensor grad_input;
@@ -767,7 +702,13 @@ Tensor& convolution_pointwise_binary_(
     torch::List<std::optional<at::Scalar>> unary_scalars,
     std::optional<std::string_view> unary_algorithm) {
   c10::DeviceGuard device_guard(input_t.device());
+  at::assert_no_internal_overlap(other_t);
+  at::assert_no_overlap(other_t, input_t);
+  at::assert_no_overlap(other_t, weight_t);
   Tensor bias = bias_opt.has_value() ? bias_opt.value() : at::Tensor();
+  if (bias.defined()) {
+    at::assert_no_overlap(other_t, bias);
+  }
   // Step1: Construct binary attr
   Attr attr;
   attr = construct_binary_attr(attr, binary_attr, other_t);

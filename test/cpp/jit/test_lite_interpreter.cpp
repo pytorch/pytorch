@@ -1,6 +1,7 @@
 #include <test/cpp/jit/test_utils.h>
 
 #include <c10/core/TensorOptions.h>
+#include <caffe2/serialize/inline_container.h>
 #include <gtest/gtest.h>
 #include <torch/csrc/autograd/generated/variable_factories.h>
 #include <torch/csrc/jit/api/module.h>
@@ -17,6 +18,7 @@
 #include <torch/csrc/jit/mobile/upgrader_mobile.h>
 #include <torch/csrc/jit/serialization/export.h>
 #include <torch/csrc/jit/serialization/import.h>
+#include <torch/csrc/jit/serialization/pickle.h>
 #include <torch/custom_class.h>
 #include <torch/torch.h>
 
@@ -26,6 +28,25 @@
 // Tests go in torch::jit
 namespace torch {
 namespace jit {
+
+TEST(LiteInterpreterTest, PickleRoundTrip) {
+  const auto base = at::arange(12, at::kLong).reshape({3, 4});
+  const auto view = base.slice(0, 1, 3).transpose(0, 1);
+  const auto empty = at::empty({0, 3}, at::kFloat);
+  const IValue value = c10::ivalue::Tuple::create({base, view, empty, 42});
+  const auto loaded =
+      torch::jit::pickle_load(torch::jit::pickle_save(value)).toTuple();
+  const auto& elements = loaded->elements();
+  ASSERT_EQ(4, elements.size());
+  const auto loaded_base = elements[0].toTensor();
+  const auto loaded_view = elements[1].toTensor();
+  EXPECT_TRUE(loaded_base.equal(base));
+  EXPECT_TRUE(loaded_view.equal(view));
+  EXPECT_EQ(view.strides(), loaded_view.strides());
+  EXPECT_EQ(loaded_base.storage().data(), loaded_view.storage().data());
+  EXPECT_TRUE(elements[2].toTensor().equal(empty));
+  EXPECT_EQ(42, elements[3].toInt());
+}
 
 TEST(LiteInterpreterTest, UpsampleNearest2d) {
   Module m("m");
@@ -408,7 +429,7 @@ class TorchBindLiteInterpreterTestStruct
     ss << "Hello! Your tensor has ";
     ss << t.numel();
     ss << " elements!";
-    return ss.str();
+    return std::move(ss).str();
   }
 };
 
@@ -541,10 +562,8 @@ TEST(LiteInterpreterTest, GetRuntimeOperatorsVersion) {
  * build/run does).
  */
 TEST(LiteInterpreterTest, GetByteCodeVersion) {
-  std::string filePath(__FILE__);
   auto test_model_file_v4 =
-      filePath.substr(0, filePath.find_last_of("/\\") + 1);
-  test_model_file_v4.append("script_module_v4.ptl");
+      resolveTestDataFile(__FILE__, "script_module_v4.ptl");
 
   auto version_v4 = _get_model_bytecode_version(test_model_file_v4);
   AT_ASSERT(version_v4 == 4);
@@ -995,7 +1014,7 @@ TEST(LiteInterpreterTest, ExtraFiles) {
   extra_files["mobile_info.json"] = "{\"key\": 23}";
   module->_save_for_mobile(oss, extra_files);
 
-  std::istringstream iss(oss.str());
+  std::istringstream iss(std::move(oss).str());
   std::unordered_map<std::string, std::string> loaded_extra_files;
   loaded_extra_files["metadata.json"] = "";
   torch::jit::_load_for_mobile(iss, torch::kCPU, loaded_extra_files);
@@ -1670,9 +1689,8 @@ TEST(LiteInterpreterTest, OperatorTest2) { // NOLINT (use =delete in gtest)
 #if !defined FB_XPLAT_BUILD
 // The following test run in fbcode only
 TEST(LiteInterpreterUpgraderTest, DivTensorV2) {
-  std::string filePath(__FILE__);
-  auto test_model_file = filePath.substr(0, filePath.find_last_of("/\\") + 1);
-  test_model_file.append("upgrader_models/test_versioned_div_tensor_v2.ptl");
+  auto test_model_file = resolveTestDataFile(
+      __FILE__, "upgrader_models/test_versioned_div_tensor_v2.ptl");
   /*
   (('__torch__.MyModule.forward',
     (('instructions',
@@ -1717,10 +1735,8 @@ TEST(LiteInterpreterUpgraderTest, DivTensorV2) {
 }
 
 TEST(LiteInterpreterUpgraderTest, DivTensorOutV2) {
-  std::string filePath(__FILE__);
-  auto test_model_file = filePath.substr(0, filePath.find_last_of("/\\") + 1);
-  test_model_file.append(
-      "upgrader_models/test_versioned_div_tensor_out_v2.ptl");
+  auto test_model_file = resolveTestDataFile(
+      __FILE__, "upgrader_models/test_versioned_div_tensor_out_v2.ptl");
   /*
   (('__torch__.MyModule.forward',
     (('instructions',
@@ -1759,10 +1775,8 @@ TEST(LiteInterpreterUpgraderTest, DivTensorOutV2) {
 }
 
 TEST(LiteInterpreterUpgraderTest, DivTensorInplaceV2) {
-  std::string filePath(__FILE__);
-  auto test_model_file = filePath.substr(0, filePath.find_last_of("/\\") + 1);
-  test_model_file.append(
-      "upgrader_models/test_versioned_div_tensor_inplace_v2.ptl");
+  auto test_model_file = resolveTestDataFile(
+      __FILE__, "upgrader_models/test_versioned_div_tensor_inplace_v2.ptl");
   /*
   (('__torch__.MyModule.forward',
     (('instructions',
@@ -1798,10 +1812,8 @@ TEST(LiteInterpreterUpgraderTest, DivTensorInplaceV2) {
 }
 
 TEST(LiteInterpreterUpgraderTest, DivScalarFloatV2) {
-  std::string filePath(__FILE__);
-  auto test_model_file = filePath.substr(0, filePath.find_last_of("/\\") + 1);
-  test_model_file.append(
-      "upgrader_models/test_versioned_div_scalar_float_v2.ptl");
+  auto test_model_file = resolveTestDataFile(
+      __FILE__, "upgrader_models/test_versioned_div_scalar_float_v2.ptl");
   /*
   (('__torch__.MyModuleFloat.forward',
     (('instructions',
@@ -1838,9 +1850,8 @@ TEST(LiteInterpreterUpgraderTest, DivScalarFloatV2) {
 }
 
 TEST(LiteInterpreterUpgraderTest, DivScalarReciprocalFloatV2) {
-  std::string filePath(__FILE__);
-  auto test_model_file = filePath.substr(0, filePath.find_last_of("/\\") + 1);
-  test_model_file.append(
+  auto test_model_file = resolveTestDataFile(
+      __FILE__,
       "upgrader_models/test_versioned_div_scalar_reciprocal_float_v2.ptl");
   /*
   (('__torch__.MyModuleFloat.forward',
@@ -1879,9 +1890,8 @@ TEST(LiteInterpreterUpgraderTest, DivScalarReciprocalFloatV2) {
 }
 
 TEST(LiteInterpreterUpgraderTest, DivScalarReciprocalIntV2) {
-  std::string filePath(__FILE__);
-  auto test_model_file = filePath.substr(0, filePath.find_last_of("/\\") + 1);
-  test_model_file.append(
+  auto test_model_file = resolveTestDataFile(
+      __FILE__,
       "upgrader_models/test_versioned_div_scalar_reciprocal_int_v2.ptl");
   /*
   (('__torch__.MyModuleInt.forward',
@@ -1919,10 +1929,8 @@ TEST(LiteInterpreterUpgraderTest, DivScalarReciprocalIntV2) {
 }
 
 TEST(LiteInterpreterUpgraderTest, DivScalarScalarV2) {
-  std::string filePath(__FILE__);
-  auto test_model_file = filePath.substr(0, filePath.find_last_of("/\\") + 1);
-  test_model_file.append(
-      "upgrader_models/test_versioned_div_scalar_scalar_v2.ptl");
+  auto test_model_file = resolveTestDataFile(
+      __FILE__, "upgrader_models/test_versioned_div_scalar_scalar_v2.ptl");
   /*
   (('__torch__.MyModule.forward',
     (('instructions',
@@ -1973,10 +1981,8 @@ TEST(LiteInterpreterUpgraderTest, DivScalarScalarV2) {
 }
 
 TEST(LiteInterpreterUpgraderTest, DivScalarIntV2) {
-  std::string filePath(__FILE__);
-  auto test_model_file = filePath.substr(0, filePath.find_last_of("/\\") + 1);
-  test_model_file.append(
-      "upgrader_models/test_versioned_div_scalar_int_v2.ptl");
+  auto test_model_file = resolveTestDataFile(
+      __FILE__, "upgrader_models/test_versioned_div_scalar_int_v2.ptl");
   /*
   (('__torch__.MyModuleInt.forward',
     (('instructions',
@@ -2012,9 +2018,8 @@ TEST(LiteInterpreterUpgraderTest, DivScalarIntV2) {
 }
 
 TEST(LiteInterpreterUpgraderTest, DivScalarInplaceFloatV2) {
-  std::string filePath(__FILE__);
-  auto test_model_file = filePath.substr(0, filePath.find_last_of("/\\") + 1);
-  test_model_file.append(
+  auto test_model_file = resolveTestDataFile(
+      __FILE__,
       "upgrader_models/test_versioned_div_scalar_inplace_float_v2.ptl");
   /*
   (('__torch__.MyModuleFloat.forward',
@@ -2052,10 +2057,8 @@ TEST(LiteInterpreterUpgraderTest, DivScalarInplaceFloatV2) {
 }
 
 TEST(LiteInterpreterUpgraderTest, DivScalarInplaceIntV2) {
-  std::string filePath(__FILE__);
-  auto test_model_file = filePath.substr(0, filePath.find_last_of("/\\") + 1);
-  test_model_file.append(
-      "upgrader_models/test_versioned_div_scalar_inplace_int_v2.ptl");
+  auto test_model_file = resolveTestDataFile(
+      __FILE__, "upgrader_models/test_versioned_div_scalar_inplace_int_v2.ptl");
   /*
   (('__torch__.MyModuleInt.forward',
     (('instructions',
@@ -2091,7 +2094,94 @@ TEST(LiteInterpreterUpgraderTest, DivScalarInplaceIntV2) {
   ASSERT_TRUE(actual_output.equal(expect_output));
 }
 
+TEST(LiteInterpreterUpgraderTest, DivTensorV2OperatorIndexOutOfRange) {
+  // Same model as DivTensorV2 (operator version 2, so upgraders run), with
+  // every OP instruction pointing past its 3-entry operator table.
+  caffe2::serialize::PyTorchStreamReader reader(resolveTestDataFile(
+      __FILE__, "upgrader_models/test_versioned_div_tensor_v2.ptl"));
+  std::function<IValue(const IValue&)> corrupt = [&](const IValue& v) {
+    if (!v.isTuple()) {
+      return v;
+    }
+    const auto& elements = v.toTupleRef().elements();
+    if (elements.size() == 3 && elements[0].isString() &&
+        elements[0].toStringRef() == "OP") {
+      return IValue(c10::ivalue::Tuple::create(elements[0], 1000, elements[2]));
+    }
+    std::vector<IValue> corrupted;
+    for (const auto& e : elements) {
+      corrupted.push_back(corrupt(e));
+    }
+    return IValue(c10::ivalue::Tuple::create(std::move(corrupted)));
+  };
+
+  std::stringstream ss;
+  caffe2::serialize::PyTorchStreamWriter writer([&](const void* buf, size_t n) {
+    ss.write(static_cast<const char*>(buf), n);
+    return n;
+  });
+  for (const auto& name : reader.getAllRecords()) {
+    auto [data, size] = reader.getRecord(name);
+    if (name == "bytecode.pkl") {
+      auto bytecode = unpickle(static_cast<const char*>(data.get()), size);
+      auto pickled = pickle(corrupt(bytecode));
+      writer.writeRecord(name, pickled.data(), pickled.size());
+    } else {
+      writer.writeRecord(name, data.get(), size);
+    }
+  }
+  writer.writeEndOfFile();
+
+  ASSERT_THROWS_WITH_MESSAGE(
+      _load_for_mobile(ss), "applyUpgrader: operator index 1000 out of range");
+}
+
 #endif // !defined(FB_XPLAT_BUILD)
+
+namespace {
+std::unique_ptr<mobile::Function> makeUpgraderTestFunction(
+    size_t num_operators,
+    int64_t op_index) {
+  auto function =
+      std::make_unique<mobile::Function>(c10::QualifiedName("test"));
+  for (auto& byteCodeFunctionWithOperator : getUpgraderBytecodeList()) {
+    function->append_function(byteCodeFunctionWithOperator.function);
+  }
+  for (size_t i = 0; i < num_operators; i++) {
+    function->append_operator("aten::div", "Tensor", std::nullopt);
+  }
+  function->append_instruction(OpCode::OP, op_index, 0);
+  return function;
+}
+} // namespace
+
+TEST(LiteInterpreterUpgraderTest, ApplyUpgraderRejectsOutOfRangeOperatorIndex) {
+  const std::vector<std::pair<size_t, int64_t>> cases = {
+      {3, -1}, {3, 3}, {3, std::numeric_limits<int32_t>::max()}, {0, 0}};
+  for (const auto& [num_operators, op_index] : cases) {
+    auto function = makeUpgraderTestFunction(num_operators, op_index);
+    EXPECT_THROW(applyUpgrader(function.get(), 2), c10::Error)
+        << "operator index " << op_index << " with " << num_operators
+        << " operators";
+  }
+}
+
+TEST(LiteInterpreterUpgraderTest, ApplyUpgraderLastOperatorIndex) {
+  auto upgraded = makeUpgraderTestFunction(3, 2);
+  applyUpgrader(upgraded.get(), 2);
+  const auto& upgraded_inst = upgraded->get_code().instructions_[0];
+  EXPECT_EQ(upgraded_inst.op, OpCode::CALL);
+  EXPECT_EQ(
+      upgraded_inst.X,
+      getOperatorVersionMapForMobile().at("aten::div.Tensor")[0].index);
+
+  // No upgrader covers operator version 4, so the instruction is untouched.
+  auto unchanged = makeUpgraderTestFunction(3, 2);
+  applyUpgrader(unchanged.get(), 4);
+  const auto& unchanged_inst = unchanged->get_code().instructions_[0];
+  EXPECT_EQ(unchanged_inst.op, OpCode::OP);
+  EXPECT_EQ(unchanged_inst.X, 2);
+}
 
 TEST(LiteInterpreterUpgraderTest, Upgrader) {
   std::vector<mobile::Function> upgrader_functions;

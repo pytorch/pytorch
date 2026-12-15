@@ -1,18 +1,25 @@
 # Owner(s): ["module: inductor"]
 import unittest
 
+import torch
 import torch._inductor.config as inductor_config
 from torch._dynamo.test_minifier_common import MinifierTestBase
+from torch.testing._internal.common_device_type import instantiate_device_type_tests
 from torch.testing._internal.common_utils import (
+    HardwareClassification,
     IS_JETSON,
     IS_MACOS,
-    skipIfRocm,
     skipIfWindows,
-    skipIfXpu,
     TEST_WITH_ASAN,
+    TEST_WITH_ROCM,
 )
-from torch.testing._internal.inductor_utils import GPU_TYPE
-from torch.testing._internal.triton_utils import requires_gpu
+from torch.utils._triton import get_triton_version, has_triton
+
+
+skipIfRocmWithoutDebugAsserts = unittest.skipIf(
+    TEST_WITH_ROCM and get_triton_version() < (3, 7),
+    "requires Triton 3.7+ on ROCm for debug asserts",
+)
 
 
 # These minifier tests are slow, because they must be run in separate
@@ -31,6 +38,10 @@ inner(torch.randn(2, 2).to("{device}"))
         # These must isolate because they crash the process
         self._run_full_test(run_code, "aot", expected_error, isolate=True)
 
+
+class MinifierIsolateTestsForCPU(MinifierIsolateTests):
+    hw_classification = HardwareClassification.CPU
+
     @unittest.skipIf(IS_JETSON, "Fails on Jetson")
     @inductor_config.patch("cpp.inject_relu_bug_TESTING_ONLY", "runtime_error")
     @skipIfWindows(
@@ -39,12 +50,28 @@ inner(torch.randn(2, 2).to("{device}"))
     def test_after_aot_cpu_runtime_error(self):
         self._test_after_aot_runtime_error("cpu", "")
 
-    @skipIfRocm
-    @skipIfXpu
-    @requires_gpu
+
+class MinifierIsolateTestsAccelerator(MinifierIsolateTests):
+    hw_classification = HardwareClassification.ACCELERATOR
+
+    @skipIfRocmWithoutDebugAsserts
+    @unittest.skipUnless(has_triton(), "Triton not available")
     @inductor_config.patch("triton.inject_relu_bug_TESTING_ONLY", "runtime_error")
-    def test_after_aot_gpu_runtime_error(self):
-        self._test_after_aot_runtime_error(GPU_TYPE, "device-side assert")
+    def test_after_aot_gpu_runtime_error(self, device):
+        # CUDA's __assertfail surfaces through PyTorch as "device-side assert";
+        # ROCm's Triton AMD lowering prints the injected assertion text before trapping.
+        device_type = torch.device(device).type
+        expected_error = (
+            "injected assert fail"
+            if device_type == "xpu" or TEST_WITH_ROCM
+            else "device-side assert"
+        )
+        self._test_after_aot_runtime_error(device, expected_error)
+
+
+instantiate_device_type_tests(
+    MinifierIsolateTestsAccelerator, globals(), except_for="cpu", allow_xpu=True
+)
 
 
 if __name__ == "__main__":

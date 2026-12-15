@@ -6,6 +6,7 @@ import torch._dynamo.test_case
 import torch._dynamo.testing
 from torch._dynamo.testing import unsupported
 from torch._dynamo.utils import ifdynstaticdefault
+from torch.testing._internal.common_utils import HardwareClassification
 
 
 globalmod = torch.nn.ReLU()
@@ -17,6 +18,8 @@ def indirectly_unsupported(a, b):
 
 
 class SubGraphTests(torch._dynamo.test_case.TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
     def _common(self, fn, frame_count, op_count):
         torch._dynamo.reset()
         v1 = torch.ones(10)
@@ -32,7 +35,7 @@ class SubGraphTests(torch._dynamo.test_case.TestCase):
         self.assertEqual(
             cnt.frame_count,
             frame_count,
-            f"actual {cnt.frame_count} != expected {frame_count}",
+            lambda msg: f"{msg}\nactual {cnt.frame_count} != expected {frame_count}",
         )
         self.assertEqual(cnt.op_count, op_count)
 
@@ -119,7 +122,7 @@ class SubGraphTests(torch._dynamo.test_case.TestCase):
             c2 = b - a
             return indirectly_unsupported(c1, c2)
 
-        self._common(fn, 2, 3)
+        self._common(fn, 1, 3)
 
     def test_indirect_unsupported2(self):
         def fn(a, b):
@@ -129,14 +132,14 @@ class SubGraphTests(torch._dynamo.test_case.TestCase):
             c2 = b - a
             return local_const1 / (local_const2 - indirectly_unsupported(c1, c2))
 
-        self._common(fn, 3, 5)
+        self._common(fn, 2, 5)
 
     def test_indirect_unsupported3(self):
         def fn(a, b):
             args = [a - b, b - a]
             return indirectly_unsupported(*args)
 
-        self._common(fn, 2, 3)
+        self._common(fn, 1, 3)
 
     def test_stack_state1(self):
         def fn(a, b):
@@ -156,7 +159,7 @@ class SubGraphTests(torch._dynamo.test_case.TestCase):
             c2 = b - a
             return t1 / (t2 - indirectly_unsupported(c1, c2))
 
-        self._common(fn, 3, 7)
+        self._common(fn, 2, 7)
 
     def test_multigraph(self):
         def fn(a, b):
@@ -199,7 +202,7 @@ class SubGraphTests(torch._dynamo.test_case.TestCase):
             x = x + 2.0
             return x
 
-        self._common(fn, 3, 7)
+        self._common(fn, 2, 7)
 
     def test_resume3(self):
         def fn(a, b):
@@ -212,7 +215,7 @@ class SubGraphTests(torch._dynamo.test_case.TestCase):
             x = x + 2.0
             return x
 
-        self._common(fn, 3, 7)
+        self._common(fn, 2, 7)
 
     def test_resume4(self):
         def fn(a, b):
@@ -225,7 +228,7 @@ class SubGraphTests(torch._dynamo.test_case.TestCase):
             x = x + 2.0
             return x
 
-        self._common(fn, 3, 7)
+        self._common(fn, 2, 7)
 
     def test_resume5(self):
         def fn(a, b):

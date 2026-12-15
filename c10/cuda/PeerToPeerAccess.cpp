@@ -2,20 +2,25 @@
 
 #include <c10/cuda/CUDACachingAllocator.h>
 #include <c10/cuda/CUDAException.h>
-#include <c10/cuda/CUDAGuard.h>
 #if !defined(USE_ROCM) && defined(PYTORCH_C10_DRIVER_API_SUPPORTED)
 #include <c10/cuda/driver_api.h>
+#elif defined(USE_ROCM)
+#include <c10/cuda/CUDAGuard.h>
+#include <hip/hip_runtime_api.h>
 #endif
 #include <c10/util/Exception.h>
 #include <c10/util/Logging.h>
 #include <c10/util/irange.h>
 
+#include <iomanip>
+#include <sstream>
 #include <vector>
 
 namespace c10::cuda {
 
 static std::vector<int8_t> p2pAccessEnabled_;
 static std::vector<int8_t> fabricAccessEnabled_;
+static std::vector<int> fabricCliqueId_;
 static int64_t num_devices_ = -1;
 
 namespace detail {
@@ -35,6 +40,8 @@ void init_p2p_access_cache(int64_t num_devices) {
   }
   fabricAccessEnabled_.clear();
   fabricAccessEnabled_.resize(num_devices, -1);
+  fabricCliqueId_.clear();
+  fabricCliqueId_.resize(num_devices, kCliqueIdNotQueried);
 }
 
 } // namespace detail
@@ -153,6 +160,94 @@ bool isFabricSupported() {
   return true;
 }
 
+#elif defined(USE_ROCM) && ROCM_VERSION >= 100000
+
+// The device attribute rules out GPUs without UALink. Provisioning is only
+// checked at export, so the full allocate/export/import cycle still runs.
+bool isFabricSupported(c10::DeviceIndex dev) {
+  int fabric_supported = 0;
+  hipError_t err = hipDeviceGetAttribute(
+      &fabric_supported,
+      hipDeviceAttributeHandleTypeFabricSupported,
+      static_cast<int>(dev));
+  if (err != hipSuccess) {
+    C10_CUDA_CLEAR_ERROR();
+    LOG(INFO)
+        << "status " << hipGetErrorString(err)
+        << " Could not query FABRIC handle support, falling back to fd handle exchange";
+    return false;
+  }
+  if (!fabric_supported) {
+    LOG(INFO)
+        << "FABRIC handles are not supported, falling back to fd handle exchange";
+    return false;
+  }
+
+  // hipMemImportFromShareableHandle imports onto the current device.
+  CUDAGuard guard(dev);
+
+  hipMemAllocationProp prop = {};
+  prop.type = hipMemAllocationTypePinned;
+  prop.requestedHandleType = hipMemHandleTypeFabric;
+  prop.location.type = hipMemLocationTypeDevice;
+  prop.location.id = static_cast<int>(dev);
+
+  // Failures below are returned, not checked. Each arms a sticky error that
+  // must be consumed here or it surfaces at an unrelated call later.
+  size_t granularity = 0;
+  err = hipMemGetAllocationGranularity(
+      &granularity, &prop, hipMemAllocationGranularityRecommended);
+  if (err != hipSuccess) {
+    C10_CUDA_CLEAR_ERROR();
+    LOG(INFO)
+        << "status " << hipGetErrorString(err)
+        << " Could not get FABRIC allocation granularity, falling back to fd handle exchange";
+    return false;
+  }
+
+  // 1. try allocating memory with FABRIC handle type
+  hipMemGenericAllocationHandle_t handle{};
+  err = hipMemCreate(&handle, granularity, &prop, 0);
+  if (err != hipSuccess) {
+    C10_CUDA_CLEAR_ERROR();
+    LOG(INFO)
+        << "status " << hipGetErrorString(err)
+        << " Could not allocate memory with FABRIC handle, falling back to fd handle exchange";
+    return false;
+  }
+
+  // 2. check export. An unprovisioned accelerator fails here, not above.
+  hipMemFabricHandle_t shared_handle{};
+  err = hipMemExportToShareableHandle(
+      &shared_handle, handle, hipMemHandleTypeFabric, 0);
+  if (err != hipSuccess) {
+    C10_CUDA_CLEAR_ERROR();
+    LOG(INFO)
+        << "status " << hipGetErrorString(err)
+        << " Could not export FABRIC handle, falling back to fd handle exchange";
+    (void)hipMemRelease(handle);
+    return false;
+  }
+
+  // 3. check import
+  hipMemGenericAllocationHandle_t import_handle{};
+  err = hipMemImportFromShareableHandle(
+      &import_handle, &shared_handle, hipMemHandleTypeFabric);
+  if (err != hipSuccess) {
+    C10_CUDA_CLEAR_ERROR();
+    LOG(INFO)
+        << "status " << hipGetErrorString(err)
+        << " Could not import FABRIC handle, falling back to fd handle exchange";
+    (void)hipMemRelease(handle);
+    return false;
+  }
+
+  (void)hipMemRelease(import_handle);
+  (void)hipMemRelease(handle);
+  LOG(INFO) << "using fabric to exchange memory handles";
+  return true;
+}
+
 #endif
 } // namespace
 
@@ -180,26 +275,135 @@ bool get_fabric_access(c10::DeviceIndex dev) {
     fabricInfo.version = nvmlGpuFabricInfo_v2;
     if (DriverAPI::get()->nvmlDeviceGetGpuFabricInfoV_ == nullptr) {
       cache = 0;
+      fabricCliqueId_[dev] = kCliqueIdUnsupported;
       return false;
     }
-    TORCH_CHECK(
-        NVML_SUCCESS ==
-        DriverAPI::get()->nvmlDeviceGetGpuFabricInfoV_(
-            nvml_device, &fabricInfo));
+    auto nvml_fabric_result = DriverAPI::get()->nvmlDeviceGetGpuFabricInfoV_(
+        nvml_device, &fabricInfo);
+    if (nvml_fabric_result != NVML_SUCCESS) {
+      TORCH_WARN_ONCE(
+          "nvmlDeviceGetGpuFabricInfoV failed. This function is only supported on sm90+");
+      cache = 0;
+      fabricCliqueId_[dev] = kCliqueIdUnsupported;
+      return false;
+    }
     auto state = fabricInfo.state != NVML_GPU_FABRIC_STATE_NOT_SUPPORTED;
     if (state) {
+      fabricCliqueId_[dev] = static_cast<int>(fabricInfo.cliqueId);
       // now perform the full cycle of allocating - exporting - importing memory
       state = isFabricSupported();
+    } else {
+      fabricCliqueId_[dev] = kCliqueIdUnsupported;
     }
     cache = state ? 1 : 0;
     return cache;
   } else {
     cache = 0;
+    fabricCliqueId_[dev] = kCliqueIdUnsupported;
     return false;
   }
+#elif defined(USE_ROCM) && ROCM_VERSION >= 100000
+  TORCH_CHECK(
+      num_devices_ >= 0,
+      "p2p access cache not initialized. "
+      "Ensure c10::cuda::detail::init_p2p_access_cache() is called first.");
+  TORCH_CHECK(
+      dev >= 0 && dev < num_devices_,
+      static_cast<int>(dev),
+      " is not a valid device");
+
+  auto& cache = fabricAccessEnabled_[dev];
+  if (cache != -1) {
+    return cache;
+  }
+  // No UALink domain ID is exposed, so get_fabric_clique_id() reports
+  // unsupported and ranks in different UALink domains fail only at import.
+  cache = isFabricSupported(dev) ? 1 : 0;
+  return cache;
 #else
   (void)dev; // Suppress unused parameter warning
   return false;
+#endif
+}
+
+int get_fabric_clique_id(c10::DeviceIndex dev) {
+#if !defined(USE_ROCM) && defined(CUDA_VERSION) && CUDA_VERSION >= 12040 && \
+    defined(PYTORCH_C10_DRIVER_API_SUPPORTED)
+  // Ensure cache is populated via get_fabric_access (which does the NVML query
+  // and stashes clique_id as a side effect).
+  get_fabric_access(dev);
+  return fabricCliqueId_[dev];
+#else
+  (void)dev;
+  return kCliqueIdUnsupported;
+#endif
+}
+
+std::string get_nvml_fabric_info([[maybe_unused]] c10::DeviceIndex dev) {
+#if !defined(USE_ROCM) && defined(CUDA_VERSION) && CUDA_VERSION >= 12040 && \
+    defined(PYTORCH_C10_DRIVER_API_SUPPORTED)
+  if (DriverAPI::get()->nvmlDeviceGetGpuFabricInfoV_ == nullptr) {
+    return "fabric info unsupported (nvmlDeviceGetGpuFabricInfoV not available)";
+  }
+
+  auto nvml_device = get_nvml_device(dev);
+  if (nvml_device == nullptr) {
+    return "fabric info unknown (failed to get NVML device handle)";
+  }
+
+  nvmlGpuFabricInfoV_t info{};
+#ifdef nvmlGpuFabricInfo_v3
+  bool has_health_summary = false;
+  info.version = nvmlGpuFabricInfo_v3;
+  if (DriverAPI::get()->nvmlDeviceGetGpuFabricInfoV_(nvml_device, &info) ==
+      NVML_SUCCESS) {
+    has_health_summary = true;
+  } else
+#endif
+  {
+    info = {};
+    info.version = nvmlGpuFabricInfo_v2;
+    if (DriverAPI::get()->nvmlDeviceGetGpuFabricInfoV_(nvml_device, &info) !=
+        NVML_SUCCESS) {
+      return "fabric info unknown (nvmlDeviceGetGpuFabricInfoV failed)";
+    }
+  }
+
+  char uuid_hex[33];
+  for (const auto i : c10::irange(16)) {
+    snprintf(uuid_hex + i * 2, 3, "%02x", info.clusterUuid[i]);
+  }
+
+  const char* state_str = "unknown";
+  switch (info.state) {
+    case NVML_GPU_FABRIC_STATE_NOT_SUPPORTED:
+      state_str = "not_supported";
+      break;
+    case NVML_GPU_FABRIC_STATE_NOT_STARTED:
+      state_str = "not_started";
+      break;
+    case NVML_GPU_FABRIC_STATE_IN_PROGRESS:
+      state_str = "in_progress";
+      break;
+    case NVML_GPU_FABRIC_STATE_COMPLETED:
+      state_str = "completed";
+      break;
+  }
+
+  std::ostringstream oss;
+  oss << "clique_id=" << info.cliqueId << ", cluster_uuid=" << uuid_hex
+      << ", state=" << state_str << ", status=" << info.status
+      << ", health_mask=0x" << std::hex << std::setfill('0') << std::setw(8)
+      << info.healthMask;
+#ifdef nvmlGpuFabricInfo_v3
+  if (has_health_summary) {
+    oss << ", health_summary=" << std::dec
+        << static_cast<int>(info.healthSummary);
+  }
+#endif
+  return std::move(oss).str();
+#else
+  return "fabric info unsupported (requires CUDA >= 12.4)";
 #endif
 }
 

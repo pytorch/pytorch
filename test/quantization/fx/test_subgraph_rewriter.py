@@ -12,6 +12,7 @@ from torch.fx.experimental.rewriter import RewritingTracer
 
 pytorch_test_dir = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 sys.path.append(pytorch_test_dir)
+from torch.testing._internal.common_utils import HardwareClassification
 from torch.testing._internal.jit_utils import JitTestCase
 
 if __name__ == '__main__':
@@ -20,6 +21,7 @@ if __name__ == '__main__':
                        "instead.")
 
 class TestSubgraphRewriter(JitTestCase):
+    hw_classification = HardwareClassification.GENERIC
 
     def test_subgraph_rewriter_preserves_logic(self):
         class M(torch.nn.Module):
@@ -454,8 +456,10 @@ class TestSubgraphRewriter(JitTestCase):
         symbolic_traced: torch.fx.GraphModule = symbolic_trace(module)
         for n, m in zip(symbolic_traced.graph.nodes, graph.nodes):
             if n.op == 'placeholder':
-                assert n.type is int
-                assert m.type is int
+                if n.type is not int:
+                    raise AssertionError(f"Expected n.type to be int, got {n.type}")
+                if m.type is not int:
+                    raise AssertionError(f"Expected m.type to be int, got {m.type}")
 
     def test_subgraph_writer_replace_consecutive_submodules(self):
 

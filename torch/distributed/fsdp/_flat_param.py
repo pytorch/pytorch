@@ -14,6 +14,7 @@ import torch.distributed as dist
 import torch.nn as nn
 import torch.nn.functional as F
 from torch import Tensor
+from torch.distributed._backends.fake import FakeProcessGroup
 from torch.distributed.fsdp._common_utils import (
     _FSDPDeviceHandle,
     _named_parameters_with_duplicates,
@@ -28,7 +29,6 @@ from torch.distributed.utils import (
     _p_assert,
 )
 from torch.nn.parameter import _ParameterMeta  # type: ignore[attr-defined]
-from torch.testing._internal.distributed.fake_pg import FakeProcessGroup
 
 from ._fsdp_extensions import (
     _ext_post_unflatten_transform,
@@ -565,7 +565,6 @@ class FlatParamHandle:
         # Only align addresses for `use_orig_params=True` (for now)
         align_addresses = use_orig_params
         self._init_get_unflat_views_fn(align_addresses)
-        # pyrefly: ignore [read-only]
         self.device = device
         self._device_handle = _FSDPDeviceHandle.from_device(self.device)
         self.process_group = process_group
@@ -1474,7 +1473,7 @@ class FlatParamHandle:
             )
             dist.all_gather(tensor_list, sharded_flat_param, group=pg)
         else:
-            dist.all_gather_into_tensor(
+            dist.all_gather_single(
                 padded_unsharded_flat_param,
                 sharded_flat_param,
                 pg,
@@ -1597,9 +1596,7 @@ class FlatParamHandle:
             device=self.device,
             dtype=sharded_grad.dtype,
         )
-        dist.all_gather_into_tensor(
-            padded_unsharded_grad, sharded_grad, self.process_group
-        )
+        dist.all_gather_single(padded_unsharded_grad, sharded_grad, self.process_group)
         unsharded_size = self.flat_param._unpadded_unsharded_size
         flat_param.grad = padded_unsharded_grad[: unsharded_size.numel()].view(
             unsharded_size
@@ -1750,21 +1747,32 @@ class FlatParamHandle:
             _same_storage(self.flat_param, self._get_padded_unsharded_flat_param()),
             "Expects the unpadded parameter to be a view into the padded parameter",
         )
+        cpu_offload_ctx = (
+            contextlib.nullcontext()
+            if self.flat_param.device.type == "cpu"
+            else self._offload_to_cpu()
+        )
+        with cpu_offload_ctx:
+            yield
+
+    @contextlib.contextmanager
+    def _offload_to_cpu(self):
         self.flat_param_to(torch.device("cpu"))
         self._free_unsharded_flat_param()
         try:
             yield
         finally:
-            _p_assert(
-                self.flat_param.size() == self.flat_param._unpadded_unsharded_size,
-                f"Expects size {self.flat_param._unpadded_unsharded_size} but got {self.flat_param.size()}",
-            )
-            padded_unsharded_flat_param = self._alloc_padded_unsharded_flat_param()
-            # Copy from CPU to the compute device
-            padded_unsharded_flat_param[: self.flat_param.numel()].copy_(
-                self.flat_param
-            )
-            self._use_unsharded_flat_param(padded_unsharded_flat_param)
+            self._restore_unsharded_flat_param_from_cpu()
+
+    def _restore_unsharded_flat_param_from_cpu(self):
+        _p_assert(
+            self.flat_param.size() == self.flat_param._unpadded_unsharded_size,
+            f"Expects size {self.flat_param._unpadded_unsharded_size} but got {self.flat_param.size()}",
+        )
+        padded_unsharded_flat_param = self._alloc_padded_unsharded_flat_param()
+        # Copy from CPU to the compute device
+        padded_unsharded_flat_param[: self.flat_param.numel()].copy_(self.flat_param)
+        self._use_unsharded_flat_param(padded_unsharded_flat_param)
 
     def reshard(self, free_unsharded_flat_param: bool):
         """
@@ -1843,6 +1851,14 @@ class FlatParamHandle:
                 device == torch.device("cpu"),
                 f"Expects the local shard to be on CPU but got {device}",
             )
+            # For `NO_SHARD`, this drops the only FSDP reference to the H2D
+            # copy that `pre_unshard()` allocated on the pre-unshard stream,
+            # and no all-gather ran to record it. Hand it to the consuming
+            # stream so the allocator does not reuse it under running kernels.
+            if not self.uses_sharded_strategy:
+                _no_dispatch_record_stream(
+                    flat_param.data, self._device_handle.current_stream()
+                )
         flat_param.data = flat_param._local_shard  # type: ignore[attr-defined]
         if self._use_orig_params:
             if skip_use_sharded_views:  # type: ignore[possibly-undefined]
@@ -1860,14 +1876,7 @@ class FlatParamHandle:
                 # may be confusing to the user
                 and not self._skipped_use_sharded_views
             ):
-                # TODO: Change `_unpadded_unsharded_size` if we change the
-                # gradient to be computed directly with padding.
-                accumulated_grad_in_no_sync = (
-                    flat_param.grad is not None
-                    and self.uses_sharded_strategy
-                    and flat_param.grad.shape == flat_param._unpadded_unsharded_size
-                )
-                if accumulated_grad_in_no_sync:
+                if self._has_accumulated_grad_in_no_sync:
                     self._use_unsharded_grad_views()
                 else:
                     self._use_sharded_grad_views()
@@ -2046,7 +2055,8 @@ class FlatParamHandle:
         Unflatten the unsharded flat parameter's gradient.
 
         The original parameter variables' gradients are set to be views into
-        the unsharded flat parameter's gradient.
+        the unsharded flat parameter's gradient, except parameters with
+        ``requires_grad=False``, whose gradients are set to ``None``.
         """
         # Expects the gradient to be in `flat_param.grad`
         if self.flat_param.grad is None:
@@ -2063,6 +2073,9 @@ class FlatParamHandle:
                 f"{self.flat_param._fqns[i]} is missing",
             )
             param = getattr(module, param_name)
+            if not param.requires_grad:
+                param.grad = None
+                continue
             if (
                 param.shape != view.shape
                 or param.dtype != view.dtype
@@ -2097,6 +2110,9 @@ class FlatParamHandle:
             )
             param = getattr(module, param_name)
             prim_param = getattr(prim_module, prim_param_name)
+            if not param.requires_grad or prim_param.grad is None:
+                param.grad = None
+                continue
             if (
                 param.shape != prim_param.grad.shape
                 or param.dtype != prim_param.grad.dtype
@@ -2243,12 +2259,15 @@ class FlatParamHandle:
     @torch.no_grad()
     def _writeback_orig_params(self) -> bool:
         """
-        Write back any parameters that changed storage to the handle's ``FlatParameter``.
+        Write back any original parameters or gradients that changed storage to the handle's ``FlatParameter``.
 
-        Iterates over the original parameters and writes back any parameters
-        that changed storages (due to a non-inplace operator) to the handle's
-        ``FlatParameter``. This method preserves the ``FlatParameter` 's
-        device even if an original parameter's device changes.
+        Iterates over the original parameters in the local shard and writes back
+        parameters or gradients that changed storage (or trainable gradients set
+        to ``None``) into the handle's ``FlatParameter`` or its gradient,
+        preserving the ``FlatParameter`` 's device. Skips ``None``-gradient
+        zeroing for frozen parameters; when an unsharded gradient is accumulated
+        in ``no_sync()``, zeroes trainable ``None``-gradient slices across all
+        parameters using unsharded offsets.
 
         Raises:
             RuntimeError: If an original parameter or gradient changes storages
@@ -2286,6 +2305,7 @@ class FlatParamHandle:
             if self.uses_sharded_strategy or not self._offload_params
             else flat_param._cpu_grad
         )
+        accumulated_grad_in_no_sync = self._has_accumulated_grad_in_no_sync
         for i, (
             param,
             (in_shard, offset_in_shard, numel_in_shard, _, _),
@@ -2340,11 +2360,21 @@ class FlatParamHandle:
                 # Skip the writeback check because we do not expose gradients
                 # when we skipped using sharded views
                 continue
-            if param.grad is None and flat_param.grad is not None:
+            if (
+                param.grad is None
+                and param.requires_grad
+                and flat_param.grad is not None
+                and not accumulated_grad_in_no_sync
+            ):
+                # Skip frozen parameters (`not param.requires_grad`), whose
+                # `.grad` is set to `None` by FSDP itself, and defer unsharded
+                # `no_sync()` gradients to the full-parameter pass below because
+                # `offset_in_shard` is shard-relative.
                 expected_shape = torch.Size([numel_in_shard])
                 self._writeback_tensor(
                     None, flat_param.grad, i, expected_shape, offset_in_shard, False
                 )
+                wroteback = True
             elif param.grad is not None:
                 # For `NO_SHARD` + CPU offloading, `_cpu_grad` is always in
                 # memory and owns the gradient storage, so it will never
@@ -2378,6 +2408,42 @@ class FlatParamHandle:
                     )
                     flat_param.grad = flat_param_grad
                     flat_param_grad = flat_param.grad
+                    wroteback = True
+
+        if accumulated_grad_in_no_sync and not self._skipped_use_sharded_views:
+            # Every rank holds a full unsharded `flat_param.grad` during
+            # `no_sync()`, so zero any trainable `param.grad is None` slice
+            # across all parameters using unsharded offsets (e.g. after
+            # unfreezing or clearing a parameter's gradient mid-`no_sync()`).
+            unsharded_param_offsets = None
+            for i, (param, (param_name, module, _)) in enumerate(
+                zip(flat_param._params, flat_param._param_infos)
+            ):
+                if (
+                    param.grad is not None
+                    or not param.requires_grad
+                    or not hasattr(module, param_name)
+                ):
+                    continue
+                if unsharded_param_offsets is None:
+                    unsharded_param_offsets = [
+                        (start, end - start + 1)
+                        for (start, end), is_padding in zip(
+                            self._get_flat_param_offsets(),
+                            flat_param._is_padding_mask,
+                        )
+                        if not is_padding
+                    ]
+                offset, numel = unsharded_param_offsets[i]
+                self._writeback_tensor(
+                    None,
+                    flat_param.grad,
+                    i,
+                    torch.Size([numel]),
+                    offset,
+                    False,
+                )
+                wroteback = True
 
         # TODO: If we want to handle shared parameters, we need to re-generate
         # the shared parameter data structures in case sharedness changed.
@@ -2519,6 +2585,16 @@ class FlatParamHandle:
             return False
         sharded_size = self.flat_param._sharded_size  # type: ignore[attr-defined]
         return tensor.size() == sharded_size
+
+    @property
+    def _has_accumulated_grad_in_no_sync(self) -> bool:
+        # TODO: Change `_unpadded_unsharded_size` if we change the
+        # gradient to be computed directly with padding.
+        return (
+            self.flat_param.grad is not None
+            and self.uses_sharded_strategy
+            and self.flat_param.grad.shape == self.flat_param._unpadded_unsharded_size
+        )
 
     def param_module_names(self) -> Iterator[tuple[str, str]]:
         shared_param_infos = [
@@ -2756,7 +2832,7 @@ def _convert_to_params(
 
 
 def _is_truly_contiguous(x: Tensor) -> bool:
-    # Special case: Pytorch thinks that 1x1 channels_last convolution weights are
+    # Special case: PyTorch thinks that 1x1 channels_last convolution weights are
     # both contiguous and channels_last contiguous at the same time.
     # CuDNN does not agree though and refuses to select faster kernels.
     # It is the reason of having the extra check here.

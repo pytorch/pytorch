@@ -6,22 +6,23 @@ import heapq
 import importlib
 import itertools
 import logging
-import operator
 import sys
 from collections import defaultdict
 from dataclasses import dataclass
-from typing import Any, Optional, TYPE_CHECKING, Union
+from typing import Any, cast, TYPE_CHECKING
 
 import torch
 from torch._logging import trace_structured
-from torch.multiprocessing.reductions import StorageWeakRef
 from torch.utils._ordered_set import OrderedSet
 
 from . import config, config_comms, ir
+from .comm_analysis import _get_collective_group_name
 from .dependencies import WeakDep
 
 
 if TYPE_CHECKING:
+    from collections.abc import Iterable, Iterator
+
     from .ir import IRNode, Operation
 
 from .memory import (
@@ -30,15 +31,7 @@ from .memory import (
     get_freeable_input_buf,
     SNodeMemory,
 )
-from .utils import (
-    contains_collective,
-    contains_wait,
-    find_recursive_deps_of_node,
-    find_recursive_users_of_node,
-    is_collective,
-    is_fallback_op,
-    is_wait,
-)
+from .utils import contains_collective, contains_wait, is_fallback_op, is_wait
 from .virtualized import V
 
 
@@ -51,40 +44,50 @@ if TYPE_CHECKING:
 
 def align_runtime_estimations_across_all_distributed_ranks(
     snodes: list[BaseSchedulerNode],
-):
-    from torch._inductor.scheduler import _get_mm_like_fn
-
-    runtime_estimations = {}
-    runtime_estimations_for_mms = {}
-
-    for snode in snodes:
-        runtime_estimations[snode] = snode.get_estimated_runtime()
-        if _get_mm_like_fn(snode) is not None:
-            runtime_estimations_for_mms[snode] = runtime_estimations[snode]
+) -> bool:
+    leaves = [leaf for snode in snodes for leaf in _collective_group_leaves(snode)]
+    runtime_estimations = [estimate_op_runtime(leaf) for leaf in leaves]
 
     import torch.distributed as dist
     from torch.distributed.distributed_c10d import _get_default_group
 
+    signature = [
+        (index, leaf.get_name())
+        for index, snode in enumerate(snodes)
+        for leaf in _collective_group_leaves(snode)
+    ]
     world_size = dist.get_world_size()
     pg = _get_default_group()
-    gathered_runtime_estimations_for_mms: list[list[float]] = [
-        [] for _ in range(world_size)
-    ]
-    dist.all_gather_object(
-        gathered_runtime_estimations_for_mms,
-        list(runtime_estimations_for_mms.values()),
-        pg,
-    )
-    median_runtime_estimations_for_mms = torch.median(
-        torch.tensor(gathered_runtime_estimations_for_mms), dim=0
-    ).values.tolist()
-    for idx, snode in enumerate(runtime_estimations_for_mms.keys()):
-        runtime_estimations_for_mms[snode] = median_runtime_estimations_for_mms[idx]
+    gathered: list[Any] = [None] * world_size
+    dist.all_gather_object(gathered, (signature, runtime_estimations), pg)
+    for rank, (keys, _) in enumerate(gathered):
+        if keys != signature:
+            index = next(
+                (
+                    i
+                    for i, pair in enumerate(zip(signature, keys))
+                    if pair[0] != pair[1]
+                ),
+                min(len(signature), len(keys)),
+            )
+            log.warning(
+                "Scheduler leaf mismatch on rank %s at index %s: %s != %s; "
+                "skipping communication overlap reordering",
+                rank,
+                index,
+                keys[index : index + 1],
+                signature[index : index + 1],
+            )
+            return False
+    gathered_runtime_estimations = [values for _, values in gathered]
 
-    for snode in snodes:
-        if snode in runtime_estimations_for_mms:
-            runtime_estimations[snode] = runtime_estimations_for_mms[snode]
-        snode.override_estimated_runtime = runtime_estimations[snode]
+    median_runtime_estimations = torch.median(
+        torch.tensor(gathered_runtime_estimations), dim=0
+    ).values.tolist()
+
+    for idx, snode in enumerate(leaves):
+        snode.override_estimated_runtime = median_runtime_estimations[idx]
+    return True
 
 
 def sink_waits(snodes: list[BaseSchedulerNode]) -> list[BaseSchedulerNode]:
@@ -183,7 +186,7 @@ class ReorderInfo:
         return self.initial_exposed - self.final_exposed
 
 
-def is_gemm_like(node: Optional[Union[IRNode, Operation]]) -> bool:
+def is_gemm_like(node: IRNode | Operation | None) -> bool:
     if node is None:
         return False
 
@@ -214,7 +217,7 @@ def _temp_group_visit_leaves(snode: BaseSchedulerNode, fn):
 
     if isinstance(snode, GroupedSchedulerNode) and snode.temp_grouping:
         for _snode in snode.snodes:
-            fn(_snode)
+            _temp_group_visit_leaves(_snode, fn)
     else:
         fn(snode)
 
@@ -238,8 +241,13 @@ def _group_names(gns: list[BaseSchedulerNode]) -> str:
     return "~".join([gn.get_name() for gn in gns])
 
 
-def _initialize_memory_tracking(snodes, graph_inputs, graph_outputs):
+def _initialize_memory_tracking(snodes, graph_inputs=None, graph_outputs=None):
     """Initialize memory tracking data structures"""
+    if graph_inputs is None:
+        graph_inputs = OrderedSet(V.graph.graph_inputs.keys())
+    if graph_outputs is None:
+        graph_outputs = OrderedSet(V.graph.get_output_names())
+
     name_to_freeable_input_buf = get_freeable_input_buf(snodes, graph_inputs)
     peak_memory, snodes_curr_memory, snodes_allocfree, buf_to_snode_last_use = (
         estimate_peak_memory_allocfree(
@@ -266,8 +274,8 @@ def _initialize_memory_tracking(snodes, graph_inputs, graph_outputs):
 def _initialize_double_linked_list(
     snodes: list[BaseSchedulerNode],
 ) -> tuple[
-    dict[BaseSchedulerNode, Optional[BaseSchedulerNode]],
-    dict[BaseSchedulerNode, Optional[BaseSchedulerNode]],
+    dict[BaseSchedulerNode, BaseSchedulerNode | None],
+    dict[BaseSchedulerNode, BaseSchedulerNode | None],
     BaseSchedulerNode,
 ]:
     """Create double-linked list structure from snodes"""
@@ -348,9 +356,9 @@ def contains_async_collective(snode):
 
 
 def _group_nodes_from_linked_list(
-    head: Optional[BaseSchedulerNode],
-    tail: Optional[BaseSchedulerNode],
-    next_dict: dict[BaseSchedulerNode, Optional[BaseSchedulerNode]],
+    head: BaseSchedulerNode | None,
+    tail: BaseSchedulerNode | None,
+    next_dict: dict[BaseSchedulerNode, BaseSchedulerNode | None],
 ) -> list[BaseSchedulerNode]:
     """
     Traverse doubly-linked list from head to tail and return nodes as a list.
@@ -391,17 +399,26 @@ def _is_corresponding_collective_wait(
 
 def _coll_exposed_communication_time(
     collective_snode: BaseSchedulerNode,
-    next_dict: dict[BaseSchedulerNode, Optional[BaseSchedulerNode]],
+    next_dict: dict[BaseSchedulerNode, BaseSchedulerNode | None],
     runtimes: dict[BaseSchedulerNode, float],
     node_output_sets: dict[BaseSchedulerNode, frozenset[str]],
     node_dep_sets: dict[BaseSchedulerNode, frozenset[str]],
+    timeline: _CollectiveQueueTimeline | None = None,
 ) -> tuple[float, float, str]:
-    """
-    Calculate exposed communication time by iterating directly over linked list.
-    Avoids O(N) list construction for each call.
+    r"""Return communication and overlap time for ``collective_snode``.
 
-    The collective_snode is the starting point, iteration continues via next_dict.
+    A supplied timeline includes FIFO queue delays and compute-stream stalls.
+    Otherwise, walk ``next_dict`` from the collective to its corresponding wait.
     """
+    if timeline is not None:
+        comm_time, comp_time = timeline.collective_times.get(
+            collective_snode, (0.0, 0.0)
+        )
+        return (
+            comm_time,
+            comp_time,
+            f"queue_delay[{timeline.delays.get(collective_snode, 0.0)}]",
+        )
     comm_time = runtimes[collective_snode]
     comp_time = 0.0
     collective_outs = node_output_sets[collective_snode]
@@ -449,20 +466,352 @@ def _coll_exposed_communication_time(
     return comm_time, comp_time, overlap_info
 
 
+def _collective_process_group_name(snode: BaseSchedulerNode) -> str | None:
+    node = snode.node
+    if not isinstance(node, ir.FallbackKernel):
+        return None
+    try:
+        group_name = _get_collective_group_name(cast(ir._CollectiveKernel, node))
+    except (AttributeError, IndexError, TypeError):
+        return None
+    if not isinstance(group_name, str):
+        group_name = getattr(group_name, "group_name", None)
+    return group_name if isinstance(group_name, str) and group_name else None
+
+
+def _collective_group_leaves(snode: BaseSchedulerNode):
+    from .scheduler import GroupedSchedulerNode
+
+    if isinstance(snode, GroupedSchedulerNode):
+        for child in snode.snodes:
+            yield from _collective_group_leaves(child)
+    else:
+        yield snode
+
+
+def _collective_runtime_estimations(
+    snodes: list[BaseSchedulerNode],
+) -> dict[BaseSchedulerNode, float]:
+    from .scheduler import GroupedSchedulerNode
+
+    runtimes: dict[BaseSchedulerNode, float] = {}
+
+    def estimate(snode: BaseSchedulerNode) -> float:
+        if snode not in runtimes:
+            if isinstance(snode, GroupedSchedulerNode):
+                runtimes[snode] = sum(estimate(child) for child in snode.snodes)
+            else:
+                runtimes[snode] = estimate_op_runtime(
+                    snode
+                ) * _op_runtime_estimate_mult(snode)
+        return runtimes[snode]
+
+    for snode in snodes:
+        estimate(snode)
+    return runtimes
+
+
+def _collective_process_groups(
+    snodes: list[BaseSchedulerNode],
+) -> dict[BaseSchedulerNode, str | None]:
+    return {
+        leaf: _collective_process_group_name(leaf)
+        for snode in snodes
+        for leaf in _collective_group_leaves(snode)
+        if contains_collective(leaf)
+    }
+
+
+@dataclass
+class _CollectiveQueueTimeline:
+    r"""Outer-node timing, selecting the leaf with the greatest exposure.
+
+    ``delays`` and ``wait_delays`` are FIFO queue delays. ``idle`` records
+    removable stream gaps that delay a later outer node's queued collective.
+    ``collective_times`` and ``wait_times`` hold (communication, overlap) pairs;
+    communication includes queue delay and overlap includes earlier wait stalls.
+    """
+
+    delays: dict[BaseSchedulerNode, float]
+    idle: dict[BaseSchedulerNode, float]
+    collective_times: dict[BaseSchedulerNode, tuple[float, float]]
+    wait_times: dict[BaseSchedulerNode, tuple[float, float]]
+    wait_delays: dict[BaseSchedulerNode, float]
+
+
+_MISSING = object()
+
+
+class _CollectiveQueueSimulator:
+    """
+    Estimate FIFO communication per process group and a compute clock stalled by
+    waits and synchronous collectives. Unresolved groups use independent streams;
+    contention across process groups and CPU launch overhead are not modelled.
+
+    Times are keyed by the outer scheduler node, taking its most exposed leaf.
+    Idle only includes gaps whose removal helps the next queued collective.
+
+    Every simulated node pushes an undo frame, so a reorder pass keeps the
+    simulated prefix of the schedule and only re-simulates from the swap point,
+    stopping once the queried values can no longer change.
+    """
+
+    def __init__(
+        self,
+        runtimes: dict[BaseSchedulerNode, float],
+        process_groups: dict[BaseSchedulerNode, str | None],
+        prev_dict: dict[BaseSchedulerNode, BaseSchedulerNode | None],
+    ) -> None:
+        self.runtimes = runtimes
+        self.process_groups = process_groups
+        self.prev_dict = prev_dict
+        self.timeline = _CollectiveQueueTimeline({}, {}, {}, {}, {})
+        self.t = 0.0
+        self.pg_free_ts: dict[str | BaseSchedulerNode, float] = {}
+        self.previous_coll: dict[str | BaseSchedulerNode, Any] = {}
+        self.buffer_times: dict[str, Any] = {}
+        self.launches: dict[BaseSchedulerNode, Any] = {}
+        self.waited: dict[BaseSchedulerNode, None] = {}
+        self.stack: list[tuple[BaseSchedulerNode | None, list[Any], float]] = []
+        self.position: dict[BaseSchedulerNode, int] = {}
+        self._undo: list[Any] = []
+
+    def _set(self, d: dict[Any, Any], key: Any, value: Any) -> None:
+        self._undo.append((d, key, d.get(key, _MISSING)))
+        d[key] = value
+
+    def _record(self, times, snode, comm_time, comp_time) -> None:
+        previous = times.get(snode)
+        if previous is None or comm_time - comp_time > previous[0] - previous[1]:
+            self._set(times, snode, (comm_time, comp_time))
+
+    def push(self, snode: BaseSchedulerNode) -> None:
+        self._undo = []
+        t_before = self.t
+        timeline = self.timeline
+        for leaf in _collective_group_leaves(snode):
+            if contains_wait(leaf):
+                arrival = self.t
+                for dep in leaf.unmet_dependencies:
+                    if _is_fake_dep(dep) or dep.name not in self.buffer_times:
+                        continue
+                    owner, coll, issue, finish = self.buffer_times[dep.name]
+                    delay = finish - issue - self.runtimes[coll]
+                    self._set(
+                        timeline.wait_delays,
+                        snode,
+                        max(timeline.wait_delays.get(snode, 0.0), delay),
+                    )
+                    self._record(
+                        timeline.wait_times, snode, finish - issue, arrival - issue
+                    )
+                    if coll not in self.waited:
+                        self._record(
+                            timeline.collective_times,
+                            owner,
+                            finish - issue,
+                            arrival - issue,
+                        )
+                        self._set(self.waited, coll, None)
+                    self.t = max(self.t, finish)
+            elif contains_collective(leaf):
+                pg = self.process_groups[leaf] or leaf
+                free_ts = self.pg_free_ts.get(pg, 0.0)
+                start = max(self.t, free_ts)
+                finish = start + self.runtimes[leaf]
+                if contains_async_collective(leaf):
+                    self._set(
+                        timeline.delays,
+                        snode,
+                        max(timeline.delays.get(snode, 0.0), start - self.t),
+                    )
+                    if snode not in timeline.idle:
+                        self._set(timeline.idle, snode, 0.0)
+                    if pg in self.previous_coll and start > self.t:
+                        owner, gap = self.previous_coll[pg]
+                        if owner is not snode:
+                            self._set(
+                                timeline.idle, owner, max(timeline.idle[owner], gap)
+                            )
+                    self._set(self.previous_coll, pg, (snode, start - free_ts))
+                    self._set(self.launches, leaf, (snode, self.t, finish))
+                    for output in leaf.get_outputs():
+                        self._set(
+                            self.buffer_times,
+                            output.get_name(),
+                            (snode, leaf, self.t, finish),
+                        )
+                else:
+                    if pg in self.previous_coll:
+                        previous = self.previous_coll.pop(pg)
+                        self._undo.append((self.previous_coll, pg, previous))
+                    self.t = finish
+                self._set(self.pg_free_ts, pg, finish)
+            else:
+                if isinstance(leaf.node, ir.MultiOutput):
+                    for dep in leaf.unmet_dependencies:
+                        if _is_fake_dep(dep) or dep.name not in self.buffer_times:
+                            continue
+                        for output in leaf.get_outputs():
+                            self._set(
+                                self.buffer_times,
+                                output.get_name(),
+                                self.buffer_times[dep.name],
+                            )
+                self.t += self.runtimes[leaf]
+        self.position[snode] = len(self.stack)
+        self.stack.append((snode, self._undo, t_before))
+
+    def finish(self) -> None:
+        self._undo = []
+        times = self.timeline.collective_times
+        for coll, (owner, issue, finish) in self.launches.items():
+            if coll not in self.waited:
+                self._record(times, owner, finish - issue, self.t - issue)
+        self.stack.append((None, self._undo, self.t))
+
+    def rewind(self, depth: int) -> None:
+        while len(self.stack) > depth:
+            snode, undo, t = self.stack.pop()
+            if snode is not None:
+                del self.position[snode]
+            for d, key, old in reversed(undo):
+                if old is _MISSING:
+                    del d[key]
+                else:
+                    d[key] = old
+            self.t = t
+
+    def seek(self, last: BaseSchedulerNode | None) -> None:
+        """Make the simulated prefix end at ``last`` (empty for None).
+
+        The stack must be a prefix of the schedule that ``prev_dict`` describes.
+        """
+        pending = []
+        while last is not None and last not in self.position:
+            pending.append(last)
+            last = self.prev_dict[last]
+        self.rewind(0 if last is None else self.position[last] + 1)
+        for snode in reversed(pending):
+            self.push(snode)
+
+    def query(
+        self,
+        last: BaseSchedulerNode | None,
+        order: Iterable[BaseSchedulerNode],
+        keys: list[BaseSchedulerNode],
+        *,
+        waited: tuple[BaseSchedulerNode, ...] = (),
+        idle: tuple[BaseSchedulerNode, ...] = (),
+    ) -> _CollectiveQueueTimeline:
+        r"""Timeline values of ``keys`` for the schedule prefix ending at ``last``
+        followed by ``order``.
+
+        Simulation stops once ``keys`` are simulated, the async collectives of
+        ``waited`` have been waited on and no later collective can raise the idle
+        of ``idle``; the simulated prefix is restored afterwards.
+        """
+        self.seek(last)
+        depth = len(self.stack)
+        for snode in order:
+            self.push(snode)
+            if (
+                all(key in self.position for key in keys)
+                and all(
+                    leaf in self.waited
+                    for key in waited
+                    for leaf in _collective_group_leaves(key)
+                    if contains_async_collective(leaf)
+                )
+                and not any(owner in idle for owner, _ in self.previous_coll.values())
+            ):
+                break
+        else:
+            self.finish()
+        timeline = self.timeline
+        result = _CollectiveQueueTimeline(
+            {key: timeline.delays[key] for key in keys if key in timeline.delays},
+            {key: timeline.idle[key] for key in keys if key in timeline.idle},
+            {
+                key: timeline.collective_times[key]
+                for key in keys
+                if key in timeline.collective_times
+            },
+            {
+                key: timeline.wait_times[key]
+                for key in keys
+                if key in timeline.wait_times
+            },
+            {
+                key: timeline.wait_delays[key]
+                for key in keys
+                if key in timeline.wait_delays
+            },
+        )
+        self.rewind(depth)
+        return result
+
+
+def _iter_nodes(
+    snode: BaseSchedulerNode | None,
+    next_dict: dict[BaseSchedulerNode, BaseSchedulerNode | None],
+    last: BaseSchedulerNode | None = None,
+) -> Iterator[BaseSchedulerNode]:
+    while snode is not None:
+        yield snode
+        if snode is last:
+            return
+        snode = next_dict[snode]
+
+
+def _collective_queue_timeline(
+    head: BaseSchedulerNode | None,
+    next_dict: dict[BaseSchedulerNode, BaseSchedulerNode | None],
+    runtimes: dict[BaseSchedulerNode, float],
+    process_groups: dict[BaseSchedulerNode, str | None],
+) -> _CollectiveQueueTimeline:
+    simulator = _CollectiveQueueSimulator(runtimes, process_groups, {})
+    for snode in _iter_nodes(head, next_dict):
+        simulator.push(snode)
+    simulator.finish()
+    return simulator.timeline
+
+
+def _swapped_order(
+    candidate: BaseSchedulerNode,
+    group_head: BaseSchedulerNode,
+    group_tail: BaseSchedulerNode,
+    next_dict: dict[BaseSchedulerNode, BaseSchedulerNode | None],
+    *,
+    sink: bool = False,
+) -> Iterator[BaseSchedulerNode]:
+    """Schedule from the swapped pair on, as the reorder or sink swap leaves it."""
+    group = _iter_nodes(group_head, next_dict, group_tail)
+    if sink:
+        rest = _iter_nodes(next_dict[candidate], next_dict)
+        return itertools.chain((candidate,), group, rest)
+    rest = _iter_nodes(next_dict[group_tail], next_dict)
+    return itertools.chain(group, (candidate,), rest)
+
+
 def _wait_exposed_communication_time(
     wait_snode: BaseSchedulerNode,
     head: BaseSchedulerNode,
-    prev_dict: dict[BaseSchedulerNode, Optional[BaseSchedulerNode]],
+    prev_dict: dict[BaseSchedulerNode, BaseSchedulerNode | None],
     runtimes: dict[BaseSchedulerNode, float],
     node_output_sets: dict[BaseSchedulerNode, frozenset[str]],
     node_dep_sets: dict[BaseSchedulerNode, frozenset[str]],
+    timeline: _CollectiveQueueTimeline | None = None,
 ) -> tuple[float, float, str]:
-    """
-    Calculate exposed communication time for a wait operation by iterating
-    directly over linked list backwards. Avoids O(N) list construction.
+    r"""Return communication and overlap time for ``wait_snode``.
 
-    Iterates from wait_snode backwards using prev_dict to find corresponding collective.
+    A supplied timeline includes FIFO queue delays and earlier wait stalls.
+    Otherwise, walk ``prev_dict`` backwards to the corresponding collective.
     """
+    if timeline is not None:
+        comm_time, comp_time = timeline.wait_times.get(wait_snode, (0.0, 0.0))
+        delay = timeline.wait_delays.get(wait_snode, 0.0)
+        return comm_time, comp_time, f"queue_delay[{delay}] wait_stalls_included"
     comm_time = 0.0
     comp_time = 0.0
     overlap_info = ""
@@ -513,8 +862,8 @@ def _perform_double_linked_list_swap(
     candidate: BaseSchedulerNode,
     group_head: BaseSchedulerNode,
     group_tail: BaseSchedulerNode,
-    prev_dict: dict[BaseSchedulerNode, Optional[BaseSchedulerNode]],
-    next_dict: dict[BaseSchedulerNode, Optional[BaseSchedulerNode]],
+    prev_dict: dict[BaseSchedulerNode, BaseSchedulerNode | None],
+    next_dict: dict[BaseSchedulerNode, BaseSchedulerNode | None],
     head: BaseSchedulerNode,
 ) -> BaseSchedulerNode:
     """
@@ -707,7 +1056,7 @@ def _find_buffers_with_changed_last_use(
     gns: list[BaseSchedulerNode],
     buf_to_snode_last_use: dict,
     candidate_buffer_map: dict[BaseSchedulerNode, OrderedSet],
-) -> dict[BaseSchedulerNode, list[Union[FreeableInputBuffer, Any]]]:
+) -> dict[BaseSchedulerNode, list[FreeableInputBuffer | Any]]:
     """
     Find buffers whose last use will change after swapping candidate with group.
 
@@ -725,7 +1074,7 @@ def _find_buffers_with_changed_last_use(
         Dict mapping group nodes to buffers that will change their last-use node
     """
     group_n_to_bufs_after_swap_dealloc_by_candidate: dict[
-        BaseSchedulerNode, list[Union[FreeableInputBuffer, Any]]
+        BaseSchedulerNode, list[FreeableInputBuffer | Any]
     ] = defaultdict(list)
 
     # Optimization: only check buffers where candidate is a successor
@@ -743,7 +1092,7 @@ def _find_buffers_with_changed_last_use(
 
 def _is_node_groupable_for_reorder(
     candidate: BaseSchedulerNode,
-) -> tuple[bool, Optional[str]]:
+) -> tuple[bool, str | None]:
     """
     Check if a candidate node can be grouped with collective during reordering.
 
@@ -774,7 +1123,7 @@ def _is_node_groupable_for_reorder(
 def _format_and_log_reordering_stats(
     stats: dict[BaseSchedulerNode, ReorderInfo],
     head: BaseSchedulerNode,
-    next_dict: dict[BaseSchedulerNode, Optional[BaseSchedulerNode]],
+    next_dict: dict[BaseSchedulerNode, BaseSchedulerNode | None],
     original_snodes_num: int,
     peak_memory: int,
     name_to_freeable_input_buf: dict,
@@ -852,7 +1201,10 @@ def _format_and_log_reordering_stats(
         reorder_log_str += "\n".join(map(str, rows))
 
     new_snodes = _group_nodes_from_linked_list(head, None, next_dict)
-    assert len(new_snodes) == original_snodes_num
+    if len(new_snodes) != original_snodes_num:
+        raise AssertionError(
+            f"expected {original_snodes_num} nodes, got {len(new_snodes)}"
+        )
     new_peak_memory, _, _, _ = estimate_peak_memory_allocfree(
         new_snodes, name_to_freeable_input_buf, graph_outputs
     )
@@ -889,6 +1241,7 @@ def _reorder_communication_preserving_peak_memory_internal(
     if not has_collectives:
         return snodes, {}
 
+    use_runtime_estimations = config_comms.reorder_iterative_use_runtime_estimations
     original_snodes_num = len(snodes)
     # heuristic to avoid degenerating to quadratic time
     graph_inputs: OrderedSet[str] = OrderedSet(V.graph.graph_inputs.keys())
@@ -902,10 +1255,14 @@ def _reorder_communication_preserving_peak_memory_internal(
         candidate_buffer_map,
     ) = _initialize_memory_tracking(snodes, graph_inputs, graph_outputs)
 
-    runtimes: dict[BaseSchedulerNode, float] = {
-        snode: estimate_op_runtime(snode) * _op_runtime_estimate_mult(snode)
-        for snode in snodes
-    }
+    runtimes: dict[BaseSchedulerNode, float] = (
+        _collective_runtime_estimations(snodes)
+        if use_runtime_estimations
+        else {
+            snode: estimate_op_runtime(snode) * _op_runtime_estimate_mult(snode)
+            for snode in snodes
+        }
+    )
 
     # Pre-compute output and dependency sets for O(1) lookup instead of O(N) creation per iteration
     node_output_sets: dict[BaseSchedulerNode, frozenset[str]] = {
@@ -925,16 +1282,21 @@ def _reorder_communication_preserving_peak_memory_internal(
 
     _prev, _next, _head = _initialize_double_linked_list(snodes)
 
-    debug_num_collectives_to_reorder: Optional[int] = (
+    debug_num_collectives_to_reorder: int | None = (
         config_comms.reorder_iterative_debug_limit_to_reorder
     )
 
     num_processed_collectives: int = 0
-    curr: Optional[BaseSchedulerNode] = _head
+    curr: BaseSchedulerNode | None = _head
     debug_iterative_memory_recompute = (
         config_comms.reorder_iterative_debug_memory_recompute
     )
     iterative_recompute_error = False
+    process_groups = {}
+    simulator: _CollectiveQueueSimulator | None = None
+    if config_comms.reorder_iterative_use_runtime_estimations:
+        process_groups = _collective_process_groups(snodes)
+        simulator = _CollectiveQueueSimulator(runtimes, process_groups, _prev)
 
     while curr is not None and _next[curr] is not None:
         _next_curr = _next[curr]
@@ -952,19 +1314,30 @@ def _reorder_communication_preserving_peak_memory_internal(
         num_processed_collectives += 1
 
         info = stats[curr] = ReorderInfo()
+        timeline: _CollectiveQueueTimeline | None = None
+        if simulator is not None:
+            timeline = simulator.query(
+                _prev[curr],
+                _iter_nodes(curr, _next),
+                [curr],
+                waited=(curr,),
+                idle=(curr,),
+            )
         comm_time, comp_time, overlap_info = _coll_exposed_communication_time(
-            curr, _next, runtimes, node_output_sets, node_dep_sets
+            curr, _next, runtimes, node_output_sets, node_dep_sets, timeline
         )
         info.comm_time = comm_time
         info.comp_time = comp_time
         info.initial_exposed = info.final_exposed = comm_time - comp_time
         info.overlap_info = overlap_info
+        stream_idle = timeline.idle.get(curr, 0.0) if timeline is not None else 0.0
+        if timeline is not None:
+            info.overlap_info += f" stream_idle_to_fill[{stream_idle}]"
 
         candidate = _prev[curr]
         group_head = curr
         group_tail = curr
         group_waits = {}
-        group_runtime = 0.0
         group_peak_memory = _curr_memory[curr][0]  # post_alloc memory
 
         # Track group dependencies incrementally - initialize from pre-computed sets
@@ -972,10 +1345,15 @@ def _reorder_communication_preserving_peak_memory_internal(
         group_output_names = OrderedSet(node_output_sets[curr])
 
         while candidate is not None:
-            if config_comms.reorder_iterative_use_runtime_estimations and (
-                info.final_exposed
-                < -config_comms.reorder_iterative_extra_comm_comp_overlap
-                * info.comm_time
+            trial: _CollectiveQueueTimeline | None = None
+            if (
+                config_comms.reorder_iterative_use_runtime_estimations
+                and stream_idle <= 0
+                and (
+                    info.final_exposed
+                    < -config_comms.reorder_iterative_extra_comm_comp_overlap
+                    * info.comm_time
+                )
             ):
                 info.limiting_factor = "unexposed by runtime estimations"
                 break
@@ -1008,19 +1386,21 @@ def _reorder_communication_preserving_peak_memory_internal(
                     group_unmet_deps_names.update(node_dep_sets[candidate])
                     group_output_names.update(node_output_sets[candidate])
 
-                    if config_comms.reorder_iterative_use_runtime_estimations:
-                        if contains_wait(candidate):
-                            comm_time, comp_time, _ = _wait_exposed_communication_time(
-                                candidate,
-                                _head,
-                                _prev,
-                                runtimes,
-                                node_output_sets,
-                                node_dep_sets,
-                            )
-                            group_waits[candidate] = comm_time, comp_time
-                        if not contains_async_collective(candidate):
-                            group_runtime += runtimes[candidate]
+                    if simulator is not None and contains_wait(candidate):
+                        comm_time, comp_time, _ = _wait_exposed_communication_time(
+                            candidate,
+                            _head,
+                            _prev,
+                            runtimes,
+                            node_output_sets,
+                            node_dep_sets,
+                            simulator.query(
+                                _prev[candidate],
+                                _iter_nodes(candidate, _next),
+                                [candidate],
+                            ),
+                        )
+                        group_waits[candidate] = comm_time, comp_time
 
                     group_peak_memory = max(
                         group_peak_memory, _curr_memory[candidate][0]
@@ -1037,7 +1417,7 @@ def _reorder_communication_preserving_peak_memory_internal(
                     info.limiting_factor = msg
                     break
 
-            if config_comms.reorder_iterative_use_runtime_estimations:
+            if simulator is not None:
                 # Check if candidate has sync runtime
                 if not contains_async_collective(candidate):
                     c_runtime = runtimes[candidate]
@@ -1077,27 +1457,44 @@ def _reorder_communication_preserving_peak_memory_internal(
                                     gw_comp_time - c_runtime,
                                 )
                 else:
-                    # Candidate is async_collective
-
-                    # Unsafe collectives reordering
-                    # Cj -> [...group_runtime..., Ci] -> Wj
-                    # Checking that we are not increasing exposed time of Cj
-                    if group_runtime > 0:
-                        comm_time, comp_time, _ = _coll_exposed_communication_time(
-                            candidate, _next, runtimes, node_output_sets, node_dep_sets
+                    current_pgs = OrderedSet(
+                        process_groups[leaf]
+                        for node in _group_nodes_from_linked_list(
+                            group_head, group_tail, _next
                         )
-                        # pyrefly: ignore[no-matching-overload]
-                        exposed_before = max(0, comm_time - comp_time)
-                        # pyrefly: ignore[no-matching-overload]
-                        exposed_after = max(0, comm_time - comp_time + group_runtime)
-                        exposed_delta = exposed_after - exposed_before
-                        if exposed_delta > 0:
-                            info.limiting_factor = (
-                                f"candidate {candidate.get_name()} is collective,"
-                                f" group_runtime:{group_runtime},"
-                                f" exposed_delta:{exposed_delta} c_comm_time:{comm_time} c_comp_time:{comp_time}"
-                            )
-                            break
+                        for leaf in _collective_group_leaves(node)
+                        if leaf in process_groups and process_groups[leaf] is not None
+                    )
+                    candidate_pgs = OrderedSet(
+                        process_groups[leaf]
+                        for leaf in _collective_group_leaves(candidate)
+                        if leaf in process_groups and process_groups[leaf] is not None
+                    )
+                    if current_pgs & candidate_pgs:
+                        info.limiting_factor = f"same process-group FIFO ordering with {candidate.get_name()}"
+                        break
+                    trial = simulator.query(
+                        _prev[candidate],
+                        _swapped_order(candidate, group_head, group_tail, _next),
+                        [candidate, curr],
+                        waited=(candidate, curr),
+                        idle=(curr,),
+                    )
+                    comm_time, comp_time = simulator.query(
+                        _prev[candidate],
+                        _iter_nodes(candidate, _next),
+                        [candidate],
+                        waited=(candidate,),
+                    ).collective_times.get(candidate, (0.0, 0.0))
+                    new_comm, new_comp = trial.collective_times.get(
+                        candidate, (0.0, 0.0)
+                    )
+                    if max(0.0, new_comm - new_comp) > max(0.0, comm_time - comp_time):
+                        info.limiting_factor = (
+                            f"candidate collective exposure increases with {candidate.get_name()}:"
+                            f" {max(0.0, comm_time - comp_time)} -> {max(0.0, new_comm - new_comp)}"
+                        )
+                        break
 
             # Create group nodes list once for swap operations
             gns: list[BaseSchedulerNode] = _group_nodes_from_linked_list(
@@ -1147,19 +1544,56 @@ def _reorder_communication_preserving_peak_memory_internal(
                     f"peak memory new:{potential_peak} vs base:{peak_memory}"
                 )
                 break
+            if simulator is not None:
+                if trial is None:
+                    trial = simulator.query(
+                        _prev[candidate],
+                        _swapped_order(candidate, group_head, group_tail, _next),
+                        [curr],
+                        waited=(curr,),
+                        idle=(curr,),
+                    )
+                new_comm, new_comp = trial.collective_times.get(curr, (0.0, 0.0))
+                candidate_compute = any(
+                    runtimes[leaf] > 0
+                    and not contains_wait(leaf)
+                    and not contains_async_collective(leaf)
+                    for leaf in _collective_group_leaves(candidate)
+                )
+                wait_comm, wait_comp = simulator.query(
+                    _prev[candidate], _iter_nodes(candidate, _next), [candidate]
+                ).wait_times.get(candidate, (0.0, 0.0))
+                if (
+                    (candidate_compute or wait_comm > wait_comp)
+                    and new_comm - new_comp >= info.final_exposed
+                    and trial.idle.get(curr, 0.0) >= stream_idle
+                ):
+                    info.limiting_factor = (
+                        f"no queue-aware overlap improvement with {candidate.get_name()}:"
+                        f" exposed {info.final_exposed} -> {new_comm - new_comp},"
+                        f" idle {stream_idle} -> {trial.idle.get(curr, 0.0)}"
+                    )
+                    break
             info.moves += 1
             total_moves += 1
 
             _head = _perform_double_linked_list_swap(
                 candidate, group_head, group_tail, _prev, _next, _head
             )
+            if timeline is not None:
+                timeline = trial
+                stream_idle = (
+                    timeline.idle.get(curr, 0.0) if timeline is not None else 0.0
+                )
 
             comm_time, comp_time, overlap_info = _coll_exposed_communication_time(
-                curr, _next, runtimes, node_output_sets, node_dep_sets
+                curr, _next, runtimes, node_output_sets, node_dep_sets, timeline
             )
             info.comm_time = comm_time
             info.comp_time = comp_time
             info.overlap_info = overlap_info
+            if timeline is not None:
+                info.overlap_info += f" stream_idle_to_fill[{stream_idle}]"
             info.final_exposed = comm_time - comp_time
 
             _update_memory_tracking_after_swap_reorder(
@@ -1236,7 +1670,7 @@ def _schedule_for_comm(
         The new schedule order.
 
     Some notes on the synergy between different options:
-        - `raise_comms` provides more overlapping oppurtunies for `reorder_compute_for_overlap`.
+        - `raise_comms` provides more overlapping opportunities for `reorder_compute_for_overlap`.
         - When both `raise_comms` and `sink_waits` is `True`, `raise_comms` is prioritized.
     """
     # We assign each node a tuple of scores (score_0, score_1, score_2),
@@ -1343,7 +1777,8 @@ def _schedule_for_comm(
         to overlap with it. The strategy is described in the comment of
         `reorder_compute_for_overlap`.
         """
-        assert contains_collective(snode)
+        if not contains_collective(snode):
+            raise AssertionError("expected snode to contain a collective")
         schedule(snode)
 
         collective_cost = snode_to_cost[snode]
@@ -1366,9 +1801,10 @@ def _schedule_for_comm(
             schedule(snode)
 
     for deps in unmet_deps.values():
-        assert len(deps) == 0, (
-            f"Detected unscheduled nodes. Nodes with unmet dependencies: {unmet_deps}"
-        )
+        if len(deps) != 0:
+            raise AssertionError(
+                f"Detected unscheduled nodes. Nodes with unmet dependencies: {unmet_deps}"
+            )
     return scheduled
 
 
@@ -1416,7 +1852,7 @@ class SinkWaitInfo:
 
 def _is_node_groupable_for_sink_waits(
     candidate: BaseSchedulerNode,
-) -> tuple[bool, Optional[str]]:
+) -> tuple[bool, str | None]:
     """
     Check if a candidate node can be grouped during sink_waits pass.
 
@@ -1584,8 +2020,8 @@ def _perform_double_linked_list_swap_sink_waits(
     candidate: BaseSchedulerNode,
     group_head: BaseSchedulerNode,
     group_tail: BaseSchedulerNode,
-    prev_dict: dict[BaseSchedulerNode, Optional[BaseSchedulerNode]],
-    next_dict: dict[BaseSchedulerNode, Optional[BaseSchedulerNode]],
+    prev_dict: dict[BaseSchedulerNode, BaseSchedulerNode | None],
+    next_dict: dict[BaseSchedulerNode, BaseSchedulerNode | None],
     head: BaseSchedulerNode,
 ) -> BaseSchedulerNode:
     """
@@ -1632,7 +2068,7 @@ def _perform_double_linked_list_swap_sink_waits(
 def _format_and_log_sink_waits_stats(
     stats: dict[BaseSchedulerNode, SinkWaitInfo],
     head: BaseSchedulerNode,
-    next_dict: dict[BaseSchedulerNode, Optional[BaseSchedulerNode]],
+    next_dict: dict[BaseSchedulerNode, BaseSchedulerNode | None],
     original_snodes_num: int,
     peak_memory: int,
     name_to_freeable_input_buf: dict,
@@ -1702,7 +2138,10 @@ def _format_and_log_sink_waits_stats(
         log_str += "\n".join(map(str, rows))
     overlap_log.info(log_str)
     new_snodes = _group_nodes_from_linked_list(head, None, next_dict)
-    assert len(new_snodes) == original_snodes_num
+    if len(new_snodes) != original_snodes_num:
+        raise AssertionError(
+            f"expected {original_snodes_num} nodes, got {len(new_snodes)}"
+        )
     new_peak_memory, _, _, _ = estimate_peak_memory_allocfree(
         new_snodes, name_to_freeable_input_buf, graph_outputs
     )
@@ -1724,7 +2163,7 @@ def _find_buffers_with_changed_last_use_sink_waits(
     gns: list[BaseSchedulerNode],
     buf_to_snode_last_use: dict,
     candidate_buffer_map: dict[BaseSchedulerNode, OrderedSet],
-) -> dict[BaseSchedulerNode, list[Union[FreeableInputBuffer, Any]]]:
+) -> dict[BaseSchedulerNode, list[FreeableInputBuffer | Any]]:
     """
     Find buffers whose last use will change after swapping in sink_waits pass.
 
@@ -1742,7 +2181,7 @@ def _find_buffers_with_changed_last_use_sink_waits(
         Dict mapping group nodes to buffers that will change their last-use node
     """
     group_n_to_bufs_after_swap_dealloc_instead_of_candidate: dict[
-        BaseSchedulerNode, list[Union[FreeableInputBuffer, Any]]
+        BaseSchedulerNode, list[FreeableInputBuffer | Any]
     ] = defaultdict(list)
 
     # Optimization: only check buffers where candidate is a successor
@@ -1751,7 +2190,7 @@ def _find_buffers_with_changed_last_use_sink_waits(
 
     for buf in candidate_bufs:
         snode_last_use = buf_to_snode_last_use[buf]
-        if snode_last_use != candidate:  # noqa: E711
+        if snode_last_use != candidate:
             continue
 
         # candidate is last use of buf
@@ -1777,6 +2216,7 @@ def _find_buffers_with_changed_last_use_sink_waits(
 def _sink_waits_iterative_internal(
     snodes: list[BaseSchedulerNode],
 ) -> tuple[list[BaseSchedulerNode], dict[BaseSchedulerNode, SinkWaitInfo]]:
+    use_runtime_estimations = config_comms.sink_iterative_use_runtime_estimations
     original_snodes_num = len(snodes)
     if original_snodes_num == 0:
         return snodes, {}
@@ -1795,10 +2235,14 @@ def _sink_waits_iterative_internal(
 
     stats: dict[BaseSchedulerNode, SinkWaitInfo] = {}
 
-    runtimes: dict[BaseSchedulerNode, float] = {
-        snode: estimate_op_runtime(snode) * _op_runtime_estimate_mult(snode)
-        for snode in snodes
-    }
+    runtimes: dict[BaseSchedulerNode, float] = (
+        _collective_runtime_estimations(snodes)
+        if use_runtime_estimations
+        else {
+            snode: estimate_op_runtime(snode) * _op_runtime_estimate_mult(snode)
+            for snode in snodes
+        }
+    )
 
     # Pre-compute output and dependency sets for O(1) lookup instead of O(N) creation per iteration
     node_output_sets: dict[BaseSchedulerNode, frozenset[str]] = {
@@ -1810,18 +2254,30 @@ def _sink_waits_iterative_internal(
         )
         for snode in snodes
     }
+    reduce_scatter_outputs = OrderedSet(
+        name
+        for snode in snodes
+        if getattr(getattr(snode, "node", None), "op_overload", None)
+        is torch.ops._c10d_functional.reduce_scatter_tensor.default
+        for name in node_output_sets[snode]
+    )
 
-    curr: Optional[BaseSchedulerNode] = snodes[-1]
+    curr: BaseSchedulerNode | None = snodes[-1]
 
     processed_waits = OrderedSet()  # type: ignore[var-annotated]
     debug_iterative_memory_recompute = (
         config_comms.reorder_iterative_debug_memory_recompute
     )
-    debug_num_sink_waits_to_reorder: Optional[int] = (
+    debug_num_sink_waits_to_reorder: int | None = (
         config_comms.sink_waits_iterative_debug_limit_to_sink
     )
 
     iterative_recompute_error = False
+    simulator: _CollectiveQueueSimulator | None = None
+    if config_comms.sink_iterative_use_runtime_estimations:
+        simulator = _CollectiveQueueSimulator(
+            runtimes, _collective_process_groups(snodes), _prev
+        )
     while curr is not None and _prev[curr] is not None:
         _prev_curr = _prev[curr]
         if iterative_recompute_error:
@@ -1838,8 +2294,11 @@ def _sink_waits_iterative_internal(
 
         processed_waits.add(curr)
         info = stats[curr] = SinkWaitInfo()
+        timeline: _CollectiveQueueTimeline | None = None
+        if simulator is not None:
+            timeline = simulator.query(_prev[curr], _iter_nodes(curr, _next), [curr])
         comm_time, comp_time, overlap_info = _wait_exposed_communication_time(
-            curr, _head, _prev, runtimes, node_output_sets, node_dep_sets
+            curr, _head, _prev, runtimes, node_output_sets, node_dep_sets, timeline
         )
         info.initial_exposed = info.final_exposed = comm_time - comp_time
         info.comm_time = comm_time
@@ -1850,7 +2309,6 @@ def _sink_waits_iterative_internal(
         group_head = curr
         group_tail = curr
         group_colls = {}
-        group_runtime = 0.0
         group_peak_memory = _curr_memory[curr][0]
 
         # Track group outputs and check collective status incrementally - initialize from pre-computed set
@@ -1858,9 +2316,17 @@ def _sink_waits_iterative_internal(
         group_contains_collective = contains_collective(curr)
 
         while candidate is not None:
-            if config_comms.sink_iterative_use_runtime_estimations and (
-                info.final_exposed
-                < -config_comms.sink_iterative_extra_comm_comp_overlap * info.comm_time
+            if (
+                config_comms.sink_iterative_use_runtime_estimations
+                and not (
+                    config_comms.sink_iterative_reduce_scatter_ignore_exposure
+                    and node_dep_sets[curr] & reduce_scatter_outputs
+                )
+                and (
+                    info.final_exposed
+                    < -config_comms.sink_iterative_extra_comm_comp_overlap
+                    * info.comm_time
+                )
             ):
                 info.limiting_factor = "unexposed by runtime estimations"
                 break
@@ -1902,16 +2368,21 @@ def _sink_waits_iterative_internal(
                         group_contains_collective or contains_collective(candidate)
                     )
 
-                    if (
-                        config_comms.sink_iterative_use_runtime_estimations
-                        and contains_collective(candidate)
-                    ):
+                    if simulator is not None and contains_collective(candidate):
                         comm_time, comp_time, _ = _coll_exposed_communication_time(
-                            candidate, _next, runtimes, node_output_sets, node_dep_sets
+                            candidate,
+                            _next,
+                            runtimes,
+                            node_output_sets,
+                            node_dep_sets,
+                            simulator.query(
+                                _prev[candidate],
+                                _iter_nodes(candidate, _next),
+                                [candidate],
+                                waited=(candidate,),
+                            ),
                         )
                         group_colls[candidate] = (comm_time, comp_time)
-                        if not contains_async_collective(candidate):
-                            group_runtime += runtimes[candidate]
 
                     group_peak_memory = max(
                         group_peak_memory, _curr_memory[candidate][0]
@@ -1937,8 +2408,8 @@ def _sink_waits_iterative_internal(
                     )
                     break
 
-            if config_comms.sink_iterative_use_runtime_estimations:
-                if is_wait(candidate.node):
+            if simulator is not None:
+                if contains_wait(candidate):
                     # Corresponding collective is before the group,
                     # Swap can increase exposed time of corresponding collective
                     comm_time, comp_time, _ = _wait_exposed_communication_time(
@@ -1948,11 +2419,21 @@ def _sink_waits_iterative_internal(
                         runtimes,
                         node_output_sets,
                         node_dep_sets,
+                        simulator.query(
+                            _prev[candidate], _iter_nodes(candidate, _next), [candidate]
+                        ),
                     )
                     # pyrefly: ignore[no-matching-overload]
                     exposed_before = max(0, comm_time - comp_time)
-                    # pyrefly: ignore[no-matching-overload]
-                    exposed_after = max(0, comm_time - comp_time + group_runtime)
+                    trial = simulator.query(
+                        _prev[group_head],
+                        _swapped_order(
+                            candidate, group_head, group_tail, _next, sink=True
+                        ),
+                        [candidate],
+                    )
+                    new_comm, new_comp = trial.wait_times.get(candidate, (0.0, 0.0))
+                    exposed_after = max(0.0, new_comm - new_comp)
                     # We do not know how much we can sink more after this swap,
                     # Just comparing advantage at the moment for now.
                     if exposed_after > exposed_before:
@@ -1965,24 +2446,26 @@ def _sink_waits_iterative_internal(
                 # Check if candidate has sync runtime
                 if not contains_async_collective(candidate):
                     # If candidate has sync runtime,
-                    # Waits of gorup_colls are on the right from group.
+                    # Waits of group_colls are on the right from group.
                     # Swap can increase their exposed time.
                     c_runtime = runtimes[candidate]
 
                     if c_runtime > 0 and len(group_colls) > 0:
-                        # Advantage for current Wait to do the Swap
                         # pyrefly: ignore[no-matching-overload]
-                        exposed_delta = max(
-                            0,
-                            info.comm_time - info.comp_time,
+                        exposed_before = max(0, info.comm_time - info.comp_time)
+                        # pyrefly: ignore[no-matching-overload]
+                        exposed_after = max(
+                            0, info.comm_time - info.comp_time - c_runtime
                         )
-                        # pyrefly: ignore[no-matching-overload]
-                        -max(0, info.comm_time - info.comp_time - c_runtime)
+                        exposed_delta = exposed_after - exposed_before
                         for gc_comm_time, gc_comp_time in group_colls.values():
                             # pyrefly: ignore [no-matching-overload]
-                            exposed_delta += max(0, gc_comm_time - gc_comp_time) - max(
+                            gc_exposed_before = max(0, gc_comm_time - gc_comp_time)
+                            # pyrefly: ignore [no-matching-overload]
+                            gc_exposed_after = max(
                                 0, gc_comm_time - gc_comp_time + c_runtime
                             )
+                            exposed_delta += gc_exposed_after - gc_exposed_before
                         if exposed_delta > 0:
                             info.limiting_factor = (
                                 f"candidate has compute {c_runtime}, group contains collectives,"
@@ -2046,12 +2529,19 @@ def _sink_waits_iterative_internal(
             info.moves += 1
             info.moves_info += f"+{candidate.get_name()}"
 
+            if simulator is not None:
+                # The simulated prefix must not include the group being moved.
+                simulator.seek(_prev[group_head])
             _head = _perform_double_linked_list_swap_sink_waits(
                 candidate, group_head, group_tail, _prev, _next, _head
             )
+            if simulator is not None:
+                timeline = simulator.query(
+                    _prev[curr], _iter_nodes(curr, _next), [curr]
+                )
 
             comm_time, comp_time, overlap_info = _wait_exposed_communication_time(
-                curr, _head, _prev, runtimes, node_output_sets, node_dep_sets
+                curr, _head, _prev, runtimes, node_output_sets, node_dep_sets, timeline
             )
             info.comm_time = comm_time
             info.comp_time = comp_time
@@ -2136,13 +2626,21 @@ def sink_waits_iterative(snodes: list[BaseSchedulerNode]) -> list[BaseSchedulerN
 
 
 def estimate_op_runtime(snode: BaseSchedulerNode) -> float:
+    r"""Estimate runtime in milliseconds, honoring aligned leaf overrides.
+
+    Grouped nodes sum their children instead of invoking a group estimator.
     """
-    Returns estimated op runtime in milliseconds (ms)
-    """
+    from .scheduler import GroupedSchedulerNode
+
+    if isinstance(snode, GroupedSchedulerNode):
+        return sum(estimate_op_runtime(child) for child in snode.snodes)
+    if snode.override_estimated_runtime is not None:
+        return snode.override_estimated_runtime
     if config.estimate_op_runtime == "default":
         runtime = snode.get_estimated_runtime()
     else:
-        assert callable(config.estimate_op_runtime)
+        if not callable(config.estimate_op_runtime):
+            raise AssertionError("expected config.estimate_op_runtime to be callable")
         runtime = config.estimate_op_runtime(snode)
     return runtime
 
@@ -2186,7 +2684,7 @@ def visualize_overlap(order):
     cur_comm_node = None
 
     def step_log(step, msg):
-        overlap_log.debug(f"{step:>6}: {msg}")  # noqa: G004
+        overlap_log.debug(f"{step:>6}: {msg}")
 
     for step, snode in enumerate(order):
         if cur_comm_node is None:
@@ -2205,15 +2703,180 @@ def visualize_overlap(order):
             if contains_collective(snode):
                 total_est_runtime += estimate_op_runtime(snode)
                 cur_comm_node = snode.node
-                step_log(step, f"{node_summary(snode)}")  # noqa: G004
+                step_log(step, f"{node_summary(snode)}")
             elif is_wait(snode.node):  # end of this comm op
                 step_log(step, f"{node_summary(snode)}")
                 cur_comm_node = None
             else:  # overlapped compute op
                 step_log(step, f"| {node_summary(snode)}")
-    overlap_log.debug(
-        f"Est. runtime (ms): {total_est_runtime / 1000 / 1000}"  # noqa: G004
-    )
+    overlap_log.debug(f"Est. runtime (ms): {total_est_runtime / 1000 / 1000}")
+
+
+def simple_overlap(snodes: list[BaseSchedulerNode]) -> list[BaseSchedulerNode]:
+    """Move collectives earlier and waits later via adjacent swaps.
+    Each swap is safe: no collective reordering, no memory regression."""
+    if len(snodes) < 2:
+        return snodes
+
+    collectives = [s for s in snodes if contains_async_collective(s)]
+    waits = [s for s in snodes if contains_wait(s)]
+    if not collectives and not waits:
+        return snodes
+
+    outputs_of: dict[BaseSchedulerNode, frozenset[str]] = {
+        s: frozenset(o.get_name() for o in s.get_outputs()) for s in snodes
+    }
+    # Fake WeakDeps encode ordering-only constraints, such as collective order.
+    deps_of: dict[BaseSchedulerNode, frozenset[str]] = {
+        s: frozenset(d.name for d in s.unmet_dependencies) for s in snodes
+    }
+
+    _prev, _next, _head = _initialize_double_linked_list(snodes)
+    (
+        peak_memory,
+        _curr_memory,
+        snodes_allocfree,
+        _buf_last_use,
+        _freeable,
+        _cand_buf_map,
+    ) = _initialize_memory_tracking(snodes)
+
+    n_moved_colls = 0
+    n_moved_waits = 0
+
+    def peak_memory_safe_swap(
+        candidate: BaseSchedulerNode,
+        group_node: BaseSchedulerNode,
+        *,
+        sink_wait: bool,
+    ) -> bool:
+        nonlocal _head
+
+        group_nodes = [group_node]
+        candidate_af = snodes_allocfree[candidate]
+        candidate_delta = candidate_af.size_alloc - candidate_af.size_free
+        size_free_cache: dict[BaseSchedulerNode, int] = {}
+
+        if sink_wait:
+            changed_bufs = _find_buffers_with_changed_last_use_sink_waits(
+                candidate, group_nodes, _buf_last_use, _cand_buf_map
+            )
+            potential_peak, post_alloc_cache, size_free_cache = (
+                _calculate_potential_peak_memory_sink_waits(
+                    candidate,
+                    group_nodes,
+                    group_node,
+                    _curr_memory[group_node][0],
+                    candidate_delta,
+                    candidate_af,
+                    changed_bufs,
+                    _curr_memory,
+                    snodes_allocfree,
+                )
+            )
+        else:
+            changed_bufs = _find_buffers_with_changed_last_use(
+                candidate, group_nodes, _buf_last_use, _cand_buf_map
+            )
+            potential_peak, post_alloc_cache = _calculate_potential_peak_memory_reorder(
+                candidate,
+                group_nodes,
+                group_node,
+                _curr_memory[group_node][0],
+                candidate_delta,
+                candidate_af,
+                changed_bufs,
+                _curr_memory,
+            )
+
+        if potential_peak > peak_memory:
+            return False
+
+        if sink_wait:
+            _head = _perform_double_linked_list_swap_sink_waits(
+                candidate, group_node, group_node, _prev, _next, _head
+            )
+            _update_memory_tracking_after_swap_sink_waits(
+                candidate,
+                group_nodes,
+                candidate_delta,
+                candidate_af,
+                changed_bufs,
+                post_alloc_cache,
+                size_free_cache,
+                _curr_memory,
+                snodes_allocfree,
+            )
+        else:
+            _head = _perform_double_linked_list_swap(
+                candidate, group_node, group_node, _prev, _next, _head
+            )
+            _update_memory_tracking_after_swap_reorder(
+                candidate,
+                group_nodes,
+                group_node,
+                candidate_delta,
+                candidate_af,
+                changed_bufs,
+                post_alloc_cache,
+                _curr_memory,
+                _buf_last_use,
+                snodes_allocfree,
+            )
+
+        return True
+
+    # Phase 1: move each collective earlier via adjacent swaps
+    # Swap [pred, coll] -> [coll, pred]: pred is the "candidate" (moves later)
+    for coll in collectives:
+        coll_deps = deps_of[coll]
+        moved = False
+
+        pred = _prev[coll]
+        while pred is not None:
+            if outputs_of[pred] & coll_deps:
+                break
+            if contains_async_collective(pred):
+                break
+            if not peak_memory_safe_swap(pred, coll, sink_wait=False):
+                break
+
+            moved = True
+            pred = _prev[coll]
+
+        if moved:
+            n_moved_colls += 1
+
+    # Phase 2: move each wait later via adjacent swaps
+    # Swap [wait, succ] -> [succ, wait]: succ is the "candidate" (moves earlier)
+    for wait in reversed(waits):
+        wait_outs = outputs_of[wait]
+        moved = False
+
+        succ = _next[wait]
+        while succ is not None:
+            if deps_of[succ] & wait_outs:
+                break
+            if contains_wait(succ):
+                break
+            if not peak_memory_safe_swap(succ, wait, sink_wait=True):
+                break
+
+            moved = True
+            succ = _next[wait]
+
+        if moved:
+            n_moved_waits += 1
+
+    if n_moved_colls or n_moved_waits:
+        log.info(
+            "simple_overlap: moved %d collectives, %d waits (peak %d MB)",
+            n_moved_colls,
+            n_moved_waits,
+            peak_memory // (1024 * 1024),
+        )
+
+    return _group_nodes_from_linked_list(_head, None, _next)
 
 
 def reorder_compute_and_comm_for_overlap(
@@ -2224,499 +2887,10 @@ def reorder_compute_and_comm_for_overlap(
     for p in config.reorder_for_compute_comm_overlap_passes:
         if isinstance(p, str) and p in globals():
             p = globals()[p]  # it is a builtin pass
-        assert callable(p), (
-            f"Invalid reorder_compute_and_comm_for_overlap pass: {p} is not callable"
-        )
+        if not callable(p):
+            raise AssertionError(
+                f"Invalid reorder_compute_and_comm_for_overlap pass: {p} is not callable"
+            )
         order = p(order)  # type: ignore[operator]
     # pyrefly: ignore [bad-return]
     return order
-
-
-def remove_fsdp2_unsharded_param_graph_input_usage(graph: torch.fx.Graph):
-    """
-    This FX graph pass replaces uses of FSDP2 unsharded params with their corresponding
-    graph intermediates that were fsdp.copy_ into the unsharded params in the original graph.
-
-    NOTE: Can only apply this pass to any of the FSDP2 unsharded params that have this pattern
-    (or repetition of): `resize_(full) -> copy_ -> resize_(0)`. Because of this, for partial-graph case
-    where `resize_(full) -> copy_` is in one graph and `resize_(0)` is in another graph, we can't
-    remove these resize and copy ops and thus we will have worse performance there.
-
-    In other words, "do we try to remove all the resize_(full) -> copy_ -> resize_(0) nodes for this unsharded param"
-    is actually a per-unsharded-param decision, since for each unsharded param, we look at its resize sequence pattern
-    (in `check_resize_pattern()`) to determine if its set of resize and copy nodes can be removed.
-    """
-    node_list = list(graph.nodes)
-
-    # Find all graph inputs and their resize counts
-    graph_input_to_resized_to_full_node_idxes = defaultdict(list)
-    graph_input_to_resized_to_0_node_idxes = defaultdict(list)
-    for idx, node in enumerate(node_list):
-        if (
-            node.op == "call_function"
-            and node.target is torch.ops.inductor.resize_storage_bytes_.default
-        ):
-            assert node.args[0].op == "placeholder", f"""\
-Resize can only operate on graph inputs, but got {node} which is resizing non-graph-input {node.args[0]}
-"""
-            graph_input = node.args[0]
-            new_size = node.args[1]
-            if new_size > 0:
-                graph_input_to_resized_to_full_node_idxes[graph_input].append(idx)
-            else:
-                graph_input_to_resized_to_0_node_idxes[graph_input].append(idx)
-
-    def check_resize_pattern(graph_input):
-        # Check the number of resize-to-full and resize-to-0 nodes are equal,
-        # and that for each (resize-to-full, resize-to-0) pair, the resize-to-full node
-        # always happens before the resize-to-0 node.
-        # This is the precondition for being able to remove all the resize and copy nodes
-        # for this specific unsharded param.
-        resized_to_full_idxes = graph_input_to_resized_to_full_node_idxes.get(
-            graph_input, []
-        )
-        resized_to_0_idxes = graph_input_to_resized_to_0_node_idxes.get(graph_input, [])
-
-        if len(resized_to_full_idxes) != len(resized_to_0_idxes):
-            log.warning(
-                f"""
-Unequal number of resize-to-full and resize-to-0 nodes for graph input {graph_input}:
-{len(resized_to_full_idxes)} vs. {len(resized_to_0_idxes)}.
-Skipping `remove_fsdp2_unsharded_param_graph_input_usage` FX graph pass.
-"""  # noqa: G004
-            )
-            return False
-
-        # Check the sequence: (resize_to_full -> resize_to_0)+
-        for resize_to_full_idx, resize_to_0_idx in zip(
-            resized_to_full_idxes, resized_to_0_idxes
-        ):
-            if resize_to_full_idx >= resize_to_0_idx:
-                log.warning(
-                    f"""
-For graph input {graph_input}: resize-to-full node {node_list[resize_to_full_idx]} at index {resize_to_full_idx}
-happens after resize-to-0 node {node_list[resize_to_0_idx]} at index {resize_to_0_idx}.
-Skipping `remove_fsdp2_unsharded_param_graph_input_usage` FX graph pass for that unsharded param.
-"""  # noqa: G004
-                )
-                return False
-        return True
-
-    # Find all eligible unsharded params and their corresponding graph intermediates.
-    unsharded_param_to_fsdp_copy_node_idxes = defaultdict(list)
-    for idx, node in enumerate(node_list):
-        if node.op == "call_function" and node.target is torch.ops.fsdp.copy_.default:
-            fsdp_copy_node = node
-            unsharded_param = node.args[0]
-            assert unsharded_param.op == "placeholder", f"""
-Assumed all FSDP2 `unsharded_param`s to be graph input, but it's not true!
-Offending node: {unsharded_param}. Graph: {graph}
-"""
-            if check_resize_pattern(unsharded_param):
-                unsharded_param_to_fsdp_copy_node_idxes[unsharded_param].append(idx)
-
-    def is_allowed_mutation(node):
-        return (
-            node.target is torch.ops.fsdp.copy_.default
-            or node.target is torch.ops.inductor.resize_storage_bytes_.default
-        )
-
-    def is_node_mutating_unsharded_param_or_its_alias(node, unsharded_params):
-        # Check whether the node is mutating any of the unsharded params or their aliases.
-        mutated_arg_idxes = (
-            [
-                i
-                for i, x in enumerate(node.target._schema.arguments)
-                if x.alias_info is not None and x.alias_info.is_write
-            ]
-            if isinstance(node.target, torch._ops.OpOverload)
-            else []
-        )
-        mutated_node_arg_storages = OrderedSet(
-            [
-                StorageWeakRef(node.args[i].meta["val"].untyped_storage())
-                for i in mutated_arg_idxes
-            ]
-        )
-        storages_of_unsharded_params = OrderedSet(
-            [
-                StorageWeakRef(unsharded_param.meta["val"].untyped_storage())
-                for unsharded_param in unsharded_params
-            ]
-        )
-        return len(mutated_node_arg_storages & storages_of_unsharded_params) > 0
-
-    # Check no user mutation on any unsharded_param
-    for node in node_list:
-        if (
-            node.op == "call_function"
-            and isinstance(node.target, torch._ops.OpOverload)
-            and node.target._schema.is_mutable
-            and not is_allowed_mutation(node)
-        ):
-            assert not is_node_mutating_unsharded_param_or_its_alias(
-                node, unsharded_param_to_fsdp_copy_node_idxes.keys()
-            ), f"""\
-User mutation on FSDP2 unsharded param is not allowed when Traceable FSDP2 is used. Violating node: {node}
-"""
-
-    # For each `fsdp.copy_(unsharded_param, Y)`, replace downstream usage of `unsharded_param` with `Y`.
-    #
-    # NOTE: Because of "layer reuse" use case, there could be multiple `fsdp.copy_` to the same `unsharded_param` graph input.
-    # e.g.
-    # ```
-    #     fsdp_copy_1 = fsdp.copy_(unsharded_param_1, Y1)
-    #     ... (use of unsharded_param_1)                     -> Subgraph 1
-    #     fsdp_copy_2 = fsdp.copy_(unsharded_param_1, Y2)
-    #     ... (use of unsharded_param_1)                     -> Subgraph 2
-    #     fsdp_copy_3 = fsdp.copy_(unsharded_param_1, Y3)
-    #     ... (use of unsharded_param_1)                     -> Subgraph 3
-    # ```
-    # We must do the replacement only within each subgraph.
-    for (
-        unsharded_param,
-        fsdp_copy_node_idxes,
-    ) in unsharded_param_to_fsdp_copy_node_idxes.items():
-        for i, fsdp_copy_node_idx in enumerate(fsdp_copy_node_idxes):
-            fsdp_copy_node = node_list[fsdp_copy_node_idx]
-            assert fsdp_copy_node.args[0] is unsharded_param
-            _, replacement = fsdp_copy_node.args
-            # subgraph_start_idx is exclusive
-            subgraph_start_idx = fsdp_copy_node_idx + 1
-            # subgraph_end_idx is exclusive (also intentionally don't replace args in return op)
-            subgraph_end_idx = (
-                fsdp_copy_node_idxes[i + 1]
-                if i < len(fsdp_copy_node_idxes) - 1
-                else len(node_list) - 1
-            )
-            subgraph_nodes = node_list[subgraph_start_idx:subgraph_end_idx]
-            assert not any(
-                is_node_mutating_unsharded_param_or_its_alias(node, [unsharded_param])
-                for node in subgraph_nodes
-            ), f"""\
-Assumed no ops mutating unsharded param {unsharded_param} in subgraph {subgraph_nodes}, but it's not true!
-Graph: {graph}
-"""
-            for node in subgraph_nodes:
-                if (
-                    node.op == "call_function"
-                    and unsharded_param in node.args
-                    and node.target != torch.ops.inductor.resize_storage_bytes_.default
-                ):  # TODO(yf225): implement replacement in kwargs
-                    new_args = tuple(
-                        replacement if arg is unsharded_param else arg
-                        for arg in node.args
-                    )
-                    node.args = new_args
-
-    # Delete `fsdp.copy_(unsharded_param, Y)` nodes
-    for fsdp_copy_node_idxes in unsharded_param_to_fsdp_copy_node_idxes.values():
-        for fsdp_copy_node_idx in fsdp_copy_node_idxes:
-            fsdp_copy_node = node_list[fsdp_copy_node_idx]
-            graph.erase_node(fsdp_copy_node)
-
-    # Delete `resize_(unsharded_param, ...)` nodes
-    for node in node_list:
-        if (
-            node.op == "call_function"
-            and node.target is torch.ops.inductor.resize_storage_bytes_.default
-            and node.args[0] in unsharded_param_to_fsdp_copy_node_idxes
-        ):
-            graph.erase_node(node)
-
-
-def reinplace_fsdp_all_gather(graph: torch.fx.Graph) -> None:
-    try:
-        import torch.distributed.fsdp._fully_shard._fsdp_collectives
-
-        assert torch.distributed.is_available()
-        # Assert existence of these ops
-        assert (
-            torch.ops._c10d_functional.all_gather_into_tensor
-            and torch.ops._c10d_functional.all_gather_into_tensor_out
-        )
-    except (ImportError, AttributeError, AssertionError):
-        return
-
-    from .pattern_matcher import (
-        CallFunction,
-        KeywordArg,
-        Match,
-        PatternMatcherPass,
-        register_graph_pattern,
-    )
-
-    """
-    all_gather_copy_in = torch.ops.fsdp.all_gather_copy_in.default(...);
-    getitem = all_gather_copy_in[0];
-    (getitem_1 = all_gather_copy_in[1];)  # optional
-
-    all_gather_into_tensor = torch.ops._c10d_functional.all_gather_into_tensor.default(getitem, ...);
-
-    ->
-
-    all_gather_copy_in = torch.ops.fsdp.all_gather_copy_in.default(...);
-    getitem = all_gather_copy_in[0];
-    getitem_1 = all_gather_copy_in[1];
-
-    all_gather_into_tensor = torch.ops._c10d_functional.all_gather_into_tensor_out.default(getitem, ..., out=getitem_1);
-    """
-
-    def remove_unused_getitem(g):
-        # Remove `getitem_X = all_gather_copy_in[1]` which is never used.
-        node_list = list(g.nodes)
-        for n in node_list:
-            if (
-                n.target is operator.getitem
-                and n.args[0].target is torch.ops.fsdp.all_gather_copy_in.default
-                and n.args[1] == 1
-            ):
-                g.erase_node(n)
-
-    graph_pass = PatternMatcherPass()
-
-    @register_graph_pattern(
-        CallFunction(
-            torch.ops._c10d_functional.all_gather_into_tensor.default,
-            CallFunction(
-                operator.getitem,
-                CallFunction(
-                    torch.ops.fsdp.all_gather_copy_in.default,
-                    KeywordArg("all_gather_inputs"),
-                    KeywordArg("all_gather_output"),
-                    KeywordArg("inp_split_sizes"),
-                    KeywordArg("all_gather_input_numel"),
-                    KeywordArg("rank"),
-                ),
-                KeywordArg("item_idx"),
-            ),
-            KeywordArg("group_size"),
-            KeywordArg("group_name"),
-        ),
-        # pyrefly: ignore [bad-argument-type]
-        pass_dict=graph_pass,
-        extra_check=lambda match: match.kwargs["item_idx"] == 0,
-    )
-    def reinplace_all_gather(match: Match, *args, **kwargs):
-        def repl(
-            *args,
-        ):
-            copy_in_args = args[:-2]
-            group_size = args[-2]
-            group_name = args[-1]
-            all_gather_copy_in = torch.ops.fsdp.all_gather_copy_in.default(
-                *copy_in_args
-            )
-            getitem = all_gather_copy_in[0]
-            getitem_1 = all_gather_copy_in[1]
-            all_gather_into_tensor = (
-                torch.ops._c10d_functional.all_gather_into_tensor_out.default(
-                    getitem, group_size, group_name, out=getitem_1
-                )
-            )
-            return all_gather_into_tensor
-
-        match.replace_by_example(
-            # pyrefly: ignore [bad-argument-type]
-            repl,
-            [
-                kwargs["all_gather_inputs"],
-                kwargs["all_gather_output"],
-                kwargs["inp_split_sizes"],
-                kwargs["all_gather_input_numel"],
-                kwargs["rank"],
-                kwargs["group_size"],
-                kwargs["group_name"],
-            ],
-        )
-
-    remove_unused_getitem(graph)
-    graph_pass.apply(graph)  # type: ignore[arg-type]
-
-
-def get_op_idx(snode):
-    assert not isinstance(
-        snode,
-        (
-            torch._inductor.scheduler.FusedSchedulerNode,
-            torch._inductor.scheduler.GroupedSchedulerNode,
-        ),
-    )
-    return int(snode.get_name()[2:])
-
-
-def enforce_comm_ordering_for_fsdp(
-    snodes: list[torch._inductor.scheduler.BaseSchedulerNode],
-    name_to_buf: dict[str, torch._inductor.scheduler.SchedulerBuffer],
-    name_to_fused_node: dict[str, BaseSchedulerNode],
-) -> list[torch._inductor.scheduler.BaseSchedulerNode]:
-    from . import scheduler
-
-    new_order: list[BaseSchedulerNode] = []
-    scheduled = OrderedSet[Any]()
-    ag_exists = False
-    rs_exists = False
-    ag_grouped_node_to_wait_grouped_node = {}
-    rs_grouped_node_to_wait_grouped_node = {}
-    snode_name_to_final_snode = {}
-
-    def _create_group_node(snodes_to_group):
-        group_node = scheduler.GroupedSchedulerNode.create(snodes_to_group)
-        for snode in snodes_to_group:
-            snode_name_to_final_snode[snode.get_name()] = group_node
-        snode_name_to_final_snode[group_node.get_name()] = group_node
-        return group_node
-
-    # Create grouped nodes for specific sets of ops
-    for snode in snodes:
-        # Case 1: Handle AllGather
-        if is_collective(
-            snode.node, op=torch.ops._c10d_functional.all_gather_into_tensor_out.default
-        ) and any(
-            is_fallback_op(
-                name_to_fused_node[x].node, torch.ops.fsdp.all_gather_copy_in.default
-            )
-            for x in snode.ancestors
-        ):
-            ag_exists = True
-            ag_snode = snode
-            ag_related_snode_set: OrderedSet[scheduler.BaseSchedulerNode] = OrderedSet()
-
-            # Find the "cast + copy_in + getitem + all_gather" code block
-            find_recursive_deps_of_node(
-                ag_snode,
-                ag_related_snode_set,
-                name_to_buf,
-                name_to_fused_node,
-            )
-
-            # Find the "all_gather + all_gather_wait_tensor + copy_out" code block
-            allowed_ops = OrderedSet(
-                [
-                    torch.ops._c10d_functional.all_gather_into_tensor_out.default,
-                    torch.ops._c10d_functional.wait_tensor.default,
-                    torch.ops.fsdp.split_with_sizes_copy.default,
-                ]
-            )
-            find_recursive_users_of_node(
-                ag_snode,
-                ag_related_snode_set,
-                name_to_buf,
-                name_to_fused_node,
-                criteria_cb=lambda x: not (
-                    isinstance(x, scheduler.NopKernelSchedulerNode)
-                    or (
-                        isinstance(x, scheduler.ExternKernelSchedulerNode)
-                        and x.node.op_overload in allowed_ops  # type: ignore[union-attr]
-                    )
-                ),
-            )
-
-            # sort nodes by original operation order
-            ag_related_snodes = sorted(
-                ag_related_snode_set, key=lambda x: get_op_idx(x)
-            )
-
-            # In the "reuse layer" case, some ops in the 2nd all-gather code block could also
-            # depend on ops in the 1st all-gather code block, and we don't want to group them together.
-            end_idx_of_current_ag_block = len(ag_related_snodes)
-            copy_out_count = 0
-            for i in range(len(ag_related_snodes)):
-                cur_snode = ag_related_snodes[i]
-                if is_fallback_op(
-                    cur_snode.node, torch.ops.fsdp.split_with_sizes_copy.default
-                ):
-                    copy_out_count += 1
-                if copy_out_count > 1:
-                    end_idx_of_current_ag_block = i
-                    break
-
-            ag_related_snodes = ag_related_snodes[:end_idx_of_current_ag_block]
-
-            # Group "cast + copy_in + getitem + all_gather" into one GroupedSchedulerNode
-            wait_node_idx = None
-            for i in range(len(ag_related_snodes) - 1):
-                if isinstance(ag_related_snodes[i + 1].node, ir._WaitKernel):
-                    wait_node_idx = i + 1
-                    break
-            assert wait_node_idx is not None
-            ag_group_node = _create_group_node(ag_related_snodes[:wait_node_idx])
-
-            # Group "all_gather_wait_tensor + copy_out" into one GroupedSchedulerNode
-            ag_wait_group_node = _create_group_node(ag_related_snodes[wait_node_idx:])
-
-            ag_grouped_node_to_wait_grouped_node[ag_group_node] = ag_wait_group_node
-
-        # Case 2: Handle ReduceScatter
-        elif is_fallback_op(snode.node, torch.ops.fsdp.chunk_cat.default):
-            rs_exists = True
-            rs_snode = snode
-
-            # Find the "reduce_scatter copy-in + reduce_scatter comm + reduce_scatter wait" code block
-            rs_related_snode_set: OrderedSet[scheduler.BaseSchedulerNode] = OrderedSet()
-            find_recursive_users_of_node(
-                rs_snode,
-                rs_related_snode_set,
-                name_to_buf,
-                name_to_fused_node,
-            )
-
-            # sort nodes by original operation order
-            rs_related_snodes = sorted(
-                rs_related_snode_set, key=lambda x: get_op_idx(x)
-            )
-
-            # Group "reduce_scatter copy-in + reduce_scatter comm" into one GroupedSchedulerNode
-            wait_node_idx = None
-            for i in range(len(rs_related_snodes) - 1):
-                if isinstance(rs_related_snodes[i + 1].node, ir._WaitKernel):
-                    wait_node_idx = i + 1
-                    break
-            assert wait_node_idx is not None
-            rs_group_node = _create_group_node(rs_related_snodes[:wait_node_idx])
-
-            # Group "reduce_scatter wait + related output nodes" into one GroupedSchedulerNode
-            rs_wait_group_node = _create_group_node(rs_related_snodes[wait_node_idx:])
-
-            rs_grouped_node_to_wait_grouped_node[rs_group_node] = rs_wait_group_node
-
-    assert len(snode_name_to_final_snode) > 0
-    if ag_exists:
-        assert len(ag_grouped_node_to_wait_grouped_node) > 0
-    if rs_exists:
-        assert len(rs_grouped_node_to_wait_grouped_node) > 0
-
-    # Build the new node schedule, taking GroupedSchedulerNode into account
-    for snode in snodes:
-        if snode.get_name() in snode_name_to_final_snode:
-            snode = snode_name_to_final_snode[snode.get_name()]
-        if snode in scheduled:
-            continue
-        new_order.append(snode)
-        scheduled.add(snode)
-
-    # Enforce AllGather ordering: previous AllGather's "wait then copy_out" group node must run
-    # before next AllGather's "copy_in then AG" group node
-    prev_ag_wait = None
-    for ag_group_node, wait_group_node in ag_grouped_node_to_wait_grouped_node.items():
-        if prev_ag_wait is not None:
-            mutating_buf = next(iter(ag_group_node.get_buffer_names()))
-            for o in prev_ag_wait.get_outputs():
-                ag_group_node.add_fake_dep(
-                    WeakDep(o.get_name(), mutating_buf=mutating_buf, is_fake=True)
-                )
-        prev_ag_wait = wait_group_node
-
-    # Enforce ReduceScatter ordering: previous ReduceScatter's "wait" group node must run
-    # before next ReduceScatter's "copy_in then RS" group node
-    prev_rs_wait = None
-    for rs_group_node, wait_group_node in rs_grouped_node_to_wait_grouped_node.items():
-        if prev_rs_wait is not None:
-            mutating_buf = next(iter(rs_group_node.get_buffer_names()))
-            for o in prev_rs_wait.get_outputs():
-                rs_group_node.add_fake_dep(
-                    WeakDep(o.get_name(), mutating_buf=mutating_buf, is_fake=True)
-                )
-        prev_rs_wait = wait_group_node
-
-    return new_order  # type: ignore[return-value]

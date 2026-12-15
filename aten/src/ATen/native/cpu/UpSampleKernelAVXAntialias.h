@@ -176,7 +176,7 @@ void ImagingResampleHorizontal(
   //
 
   // TODO: we may want to merge that into the fallback code (currently called
-  // basic_loop_aa_horizontal<uint8_t>)
+  // basic_loop_separable_1d_horizontal<uint8_t>)
   // Although this may not be needed if / when we port all this code to use
   // Vec.h since this would potentially give us another fall-back implem
 
@@ -252,7 +252,7 @@ void ImagingResampleVertical(
   //   oB[xoffset + i] = b[xoffset + ymin[i]] * w[i, 0] + ... + b[xoffset + ymin[i] + (K-1) * xsize] * w[i, K-1]
 
   // TODO: we may want to merge that into the fallback code (currently called
-  // basic_loop_aa_vertical<uint8_t>)
+  // basic_loop_separable_1d_vertical<uint8_t>)
   // Although this may not be needed if / when we port all this code to use
   // Vec.h since this would potentially give us another fall-back implem
   const int16_t* kk = (int16_t*)(vert_indices_weights[3].const_data_ptr<double>());
@@ -289,7 +289,7 @@ void ImagingResampleVertical(
 // mode for uint8 dtype when C <= 4, with or without antialias. The
 // implem is based on PIL-SIMD.
 // Its equivalent implementation (fallback) for when AVX isn't supported or when
-// C > 4 is separable_upsample_generic_Nd_kernel_impl()  There are a bunch of
+// C > 4 is upsample_separable_Nd_kernel_impl()  There are a bunch of
 // future improvement that can be done: look for the TODOs in this file.
 // For details on how the weights are computed and how the multiplications are
 // run on int (instead of float weights), see
@@ -330,15 +330,21 @@ void upsample_avx_bilinear_bicubic_uint8(
     input = input.contiguous(at::MemoryFormat::ChannelsLast);
   }
 
-  auto need_horizontal = xout != xin;
-  auto need_vertical = yout != yin;
+  auto need_horizontal = F::needs_pass(xin, xout, scales[1]);
+  auto need_vertical = F::needs_pass(yin, yout, scales[0]);
 
   int ksize_horiz, ksize_vert;
   std::vector<at::Tensor> horiz_indices_weights, vert_indices_weights;
   unsigned int horiz_weights_precision, vert_weights_precision;
 
   bool skip_unpacking = (num_channels == 3 || num_channels == 4) && input.is_contiguous(at::MemoryFormat::ChannelsLast);
-  bool skip_packing = (num_channels == 3 || num_channels == 4) && output.is_contiguous(at::MemoryFormat::ChannelsLast);
+  // The unpacked data has 4 channels (RGBA) unless unpacking was skipped, so
+  // writing it straight into the output is only valid when the output has 4
+  // channels or holds the input's own layout. The two memory format checks can
+  // disagree because a tensor whose spatial dims are all 1 is contiguous in
+  // both formats, e.g. a (3, H, 1) -> (3, 1, 1) resize of a channels first
+  // input: it has to be unpacked, and the 3-channel output has to be packed.
+  bool skip_packing = (num_channels == 4 || skip_unpacking) && output.is_contiguous(at::MemoryFormat::ChannelsLast);
 
   if (need_horizontal) {
     int interp_dim = 3;
@@ -711,7 +717,7 @@ void ImagingResampleHorizontalConvolution8u4x(
       _write_endline_rgb_as_uint32(lineOut1 + out_x_strided, o1);
       _write_endline_rgb_as_uint32(lineOut2 + out_x_strided, o2);
 
-      if (C10_UNLIKELY(is_last_line)) {
+      if (is_last_line) [[unlikely]] {
         // When we handle the last line, we can not access the next 4 bytes
         // as they are out of memory bounds.
         std::memcpy(lineOut3 + out_x_strided, (uint8_t *) &o3, num_channels);
@@ -1032,7 +1038,7 @@ void ImagingResampleHorizontalConvolution8u(
     auto o = _mm_cvtsi128_si32(sss);
     const auto out_x_strided = stride * out_x;
     if (num_channels == 3 && C10_UNLIKELY(out_x_strided + 4 >= max_out_x_strided)) {
-      if (C10_UNLIKELY(is_last_line)) {
+      if (is_last_line) [[unlikely]] {
         // When we handle the last line, we can not access the next 4 bytes
         // as they are out of memory bounds.
         std::memcpy(lineOut + out_x_strided, (uint8_t *) &o, 3);

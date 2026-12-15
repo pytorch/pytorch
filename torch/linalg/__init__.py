@@ -329,7 +329,7 @@ Examples::
     tensor(0, dtype=torch.int32)
 
 .. _LAPACK's getrf:
-    https://www.netlib.org/lapack/explore-html-3.6.1/dd/d9a/group__double_g_ecomputational_ga0019443faea08275ca60a734d0593e60.html
+    https://www.netlib.org/lapack/explore-html/
 """,
 )
 
@@ -921,7 +921,7 @@ Computes a compact representation of the LDL factorization of a Hermitian or sym
 When :attr:`A` is complex valued it can be Hermitian (:attr:`hermitian`\ `= True`)
 or symmetric (:attr:`hermitian`\ `= False`).
 
-The factorization is of the form the form :math:`A = L D L^T`.
+The factorization is of the form :math:`A = L D L^T`.
 If :attr:`hermitian` is `True` then transpose operation is the conjugate transpose.
 
 :math:`L` (or :math:`U`) and :math:`D` are stored in compact form in ``LD``.
@@ -934,7 +934,9 @@ the output has the same batch dimensions.
 
 """
     + rf"""
-.. note:: {common_notes["sync_note_has_ex"].format("torch.linalg.ldl_factor_ex")}
+.. note:: {common_notes["sync_note"]}
+          So does :func:`torch.linalg.ldl_factor_ex`: it skips checking ``info`` by default, but the
+          factorization itself synchronizes, as its Bunch-Kaufman pivoting is data-dependent.
 """
     + r"""
 
@@ -967,7 +969,7 @@ Examples::
     tensor([1, 2, 3], dtype=torch.int32)
 
 .. _LAPACK's sytrf:
-    https://www.netlib.org/lapack/explore-html-3.6.1/d3/db6/group__double_s_ycomputational_gad91bde1212277b3e909eb6af7f64858a.html
+    https://www.netlib.org/lapack/explore-html/
 """,
 )
 
@@ -984,10 +986,13 @@ Division by 0 will occur if the result is used for solving a system of linear eq
 ``info`` filled with zeros indicates that the factorization was successful.
 If ``check_errors=True`` and ``info`` contains positive integers, then a `RuntimeError` is thrown.
 
+.. note:: When the inputs are on a CUDA device, this function synchronizes that device with the CPU
+          even when :attr:`check_errors`\ `= False`, which only skips checking ``info`` (a check that
+          always synchronizes). The factorization itself synchronizes, as its Bunch-Kaufman pivoting
+          is data-dependent: whether a pivot block is 1x1 or 2x2 depends on the values of :attr:`A`.
+
 """
     + rf"""
-.. note:: {common_notes["sync_note_ex"]}
-
 .. warning:: {common_notes["experimental_warning"]}
 """
     + r"""
@@ -1025,7 +1030,7 @@ Examples::
     tensor(0, dtype=torch.int32)
 
 .. _LAPACK's sytrf:
-    https://www.netlib.org/lapack/explore-html-3.6.1/d3/db6/group__double_s_ycomputational_gad91bde1212277b3e909eb6af7f64858a.html
+    https://www.netlib.org/lapack/explore-html/
 """,
 )
 
@@ -1353,7 +1358,7 @@ Examples::
 norm = _add_docstr(
     _linalg.linalg_norm,
     r"""
-linalg.norm(A, ord=None, dim=None, keepdim=False, *, out=None, dtype=None) -> Tensor
+linalg.norm(input, ord=None, dim=None, keepdim=False, *, out=None, dtype=None) -> Tensor
 
 Computes a vector or matrix norm.
 
@@ -1364,8 +1369,8 @@ Whether this function computes a vector or matrix norm is determined as follows:
 - If :attr:`dim` is an `int`, the vector norm will be computed.
 - If :attr:`dim` is a `2`-`tuple`, the matrix norm will be computed.
 - If :attr:`dim`\ `= None` and :attr:`ord`\ `= None`,
-  :attr:`A` will be flattened to 1D and the `2`-norm of the resulting vector will be computed.
-- If :attr:`dim`\ `= None` and :attr:`ord` `!= None`, :attr:`A` must be 1D or 2D.
+  :attr:`input` will be flattened to 1D and the `2`-norm of the resulting vector will be computed.
+- If :attr:`dim`\ `= None` and :attr:`ord` `!= None`, :attr:`input` must be 1D or 2D.
 
 :attr:`ord` defines the norm that is computed. The following norms are supported:
 
@@ -1394,12 +1399,12 @@ where `inf` refers to `float('inf')`, NumPy's `inf` object, or any equivalent ob
         :func:`torch.linalg.matrix_norm` computes a matrix norm.
 
         The above functions are often clearer and more flexible than using :func:`torch.linalg.norm`.
-        For example, `torch.linalg.norm(A, ord=1, dim=(0, 1))` always
-        computes a matrix norm, but with `torch.linalg.vector_norm(A, ord=1, dim=(0, 1))` it is possible
+        For example, `torch.linalg.norm(input, ord=1, dim=(0, 1))` always
+        computes a matrix norm, but with `torch.linalg.vector_norm(input, ord=1, dim=(0, 1))` it is possible
         to compute a vector norm over the two dimensions.
 
 Args:
-    A (Tensor): tensor of shape `(*, n)` or `(*, m, n)` where `*` is zero or more batch dimensions
+    input (Tensor): tensor of shape `(*, n)` or `(*, m, n)` where `*` is zero or more batch dimensions
     ord (int, float, inf, -inf, 'fro', 'nuc', optional): order of norm. Default: `None`
     dim (int, Tuple[int], optional): dimensions over which to compute
         the vector or matrix norm. See above for the behavior when :attr:`dim`\ `= None`.
@@ -1409,12 +1414,11 @@ Args:
 
 Keyword args:
     out (Tensor, optional): output tensor. Ignored if `None`. Default: `None`.
-    dtype (:class:`torch.dtype`, optional): If specified, the input tensor is cast to
-        :attr:`dtype` before performing the operation, and the returned tensor's type
-        will be :attr:`dtype`. Default: `None`
+    dtype (:class:`torch.dtype`, optional): If specified :attr:`x` is cast to
+        :attr:`dtype` prior to doing the accumulation. Default: `None`
 
 Returns:
-    A real-valued tensor, even when :attr:`A` is complex.
+    A real-valued tensor, even when :attr:`input` is complex.
 
 Examples::
 
@@ -1535,7 +1539,7 @@ Args:
     x (Tensor): tensor, flattened by default, but this behavior can be
         controlled using :attr:`dim`.  (Note: the keyword argument
         `input` can also be used as an alias for `x`.)
-    ord (int, float, inf, -inf, 'fro', 'nuc', optional): order of norm. Default: `2`
+    ord (int, float, inf, -inf, optional): order of norm. Default: `2`
     dim (int, Tuple[int], optional): dimensions over which to compute
         the norm. See above for the behavior when :attr:`dim`\ `= None`.
         Default: `None`
@@ -1544,11 +1548,8 @@ Args:
 
 Keyword args:
     out (Tensor, optional): output tensor. Ignored if `None`. Default: `None`.
-    dtype (:class:`torch.dtype`, optional): type used to perform the accumulation and the return.
-        If specified, :attr:`x` is cast to :attr:`dtype` before performing the operation,
-        and the returned tensor's type will be :attr:`dtype` if real and of its real counterpart if complex.
-        :attr:`dtype` may be complex if :attr:`x` is complex, otherwise it must be real.
-        :attr:`x` should be convertible without narrowing to :attr:`dtype`. Default: None
+    dtype (:class:`torch.dtype`, optional): If specified :attr:`x` is cast to
+        :attr:`dtype` prior to doing the accumulation. Default: `None`
 
 Returns:
     A real-valued tensor, even when :attr:`x` is complex.
@@ -1613,9 +1614,8 @@ Args:
 
 Keyword args:
     out (Tensor, optional): output tensor. Ignored if `None`. Default: `None`.
-    dtype (:class:`torch.dtype`, optional): If specified, the input tensor is cast to
-        :attr:`dtype` before performing the operation, and the returned tensor's type
-        will be :attr:`dtype`. Default: `None`
+    dtype (:class:`torch.dtype`, optional): If specified :attr:`x` is cast to
+        :attr:`dtype` prior to doing the accumulation. Default: `None`
 
 Returns:
     A real-valued tensor, even when :attr:`A` is complex.
@@ -1777,7 +1777,7 @@ The singular values are returned in descending order.
 
 The parameter :attr:`full_matrices` chooses between the full (default) and reduced SVD.
 
-The :attr:`driver` kwarg may be used in CUDA with a cuSOLVER backend to choose the algorithm used to compute the SVD.
+The :attr:`driver` kwarg may be used on NVIDIA CUDA with a cuSOLVER backend to choose the algorithm used to compute the SVD.
 The choice of a driver is a trade-off between accuracy and speed.
 
 - If :attr:`A` is well-conditioned (its `condition number`_ is not too large), or you do not mind some precision loss.
@@ -1788,6 +1788,10 @@ The choice of a driver is a trade-off between accuracy and speed.
 - If :attr:`A` is not well-conditioned or precision is relevant: `'gesvd'` (QR based)
 
 By default (:attr:`driver`\ `= None`), we call `'gesvdj'` and, if it fails, we fallback to `'gesvd'`.
+
+On ROCm, valid non-``None`` driver names are ignored with a once-only warning.
+They do not change the default algorithm or disable its fallback.
+Invalid driver names raise an error, including for empty inputs.
 
 Differences with `numpy.linalg.svd`:
 
@@ -1849,8 +1853,10 @@ Args:
                                     `U` and `Vh`. Default: `True`.
 
 Keyword args:
-    driver (str, optional): name of the cuSOLVER method to be used. This keyword argument only works on CUDA inputs.
+    driver (str, optional): name of the cuSOLVER method to be used on NVIDIA CUDA inputs.
         Available options are: `None`, `gesvd`, `gesvdj`, and `gesvda`.
+        On ROCm, non-``None`` values are ignored with a once-only warning.
+        Non-``None`` values require the cuSOLVER/hipSOLVER backend, even for empty inputs.
         Default: `None`.
     out (tuple, optional): output tuple of three tensors. Ignored if `None`.
 
@@ -1919,8 +1925,10 @@ Args:
     A (Tensor): tensor of shape `(*, m, n)` where `*` is zero or more batch dimensions.
 
 Keyword args:
-    driver (str, optional): name of the cuSOLVER method to be used. This keyword argument only works on CUDA inputs.
+    driver (str, optional): name of the cuSOLVER method to be used on NVIDIA CUDA inputs.
         Available options are: `None`, `gesvd`, `gesvdj`, and `gesvda`.
+        On ROCm, non-``None`` values are ignored with a once-only warning.
+        Non-``None`` values require the cuSOLVER/hipSOLVER backend, even for empty inputs.
         Check :func:`torch.linalg.svd` for details.
         Default: `None`.
     out (Tensor, optional): output tensor. Ignored if `None`. Default: `None`.
@@ -2211,6 +2219,53 @@ Example::
     >>> torch.linalg.matrix_exp(A) # matrix_exp(A) = [[cos(pi/3), sin(pi/3)], [-sin(pi/3), cos(pi/3)]]
     tensor([[ 0.5000,  0.8660],
             [-0.8660,  0.5000]])
+""",
+)
+
+
+matrix_sqrth = _add_docstr(
+    _linalg.linalg_matrix_sqrth,
+    r"""
+linalg.matrix_sqrth(A) -> Tensor
+
+Computes the principal square root of a symmetric (resp. Hermitian) positive-definite matrix.
+
+Letting :math:`\mathbb{K}` be :math:`\mathbb{R}` or :math:`\mathbb{C}`,
+for a symmetric (resp. Hermitian) positive-definite matrix :math:`A \in \mathbb{K}^{n \times n}`,
+this function returns the unique symmetric (resp. Hermitian) positive-definite matrix
+:math:`X \in \mathbb{K}^{n \times n}` such that
+
+.. math::
+    XX = A.
+
+Supports input of float, double, cfloat and cdouble dtypes.
+Also supports batches of matrices, and if :attr:`A` is a batch of matrices then
+the output has the same batch dimensions.
+
+.. note:: Only the lower triangular part of :attr:`A` is used in the computation, and
+          :attr:`A` is assumed to be symmetric (resp. Hermitian). See :func:`torch.linalg.eigh`.
+
+.. seealso::
+
+        :func:`torch.linalg.cholesky` computes a different factorization of a symmetric
+        (resp. Hermitian) positive-definite matrix.
+
+Args:
+    A (Tensor): tensor of shape `(*, n, n)` where `*` is zero or more batch dimensions
+                consisting of symmetric (resp. Hermitian) positive-definite matrices.
+
+Examples::
+
+    >>> A = torch.tensor([[2., 0.], [0., 9.]])
+    >>> torch.linalg.matrix_sqrth(A)
+    tensor([[1.4142, 0.0000],
+            [0.0000, 3.0000]])
+
+    >>> A = torch.randn(2, 3, 3)
+    >>> A = A @ A.mT + 3 * torch.eye(3)  # batch of symmetric positive-definite matrices
+    >>> X = torch.linalg.matrix_sqrth(A)
+    >>> torch.allclose(X @ X, A, atol=1e-5)
+    True
 """,
 )
 
@@ -2516,7 +2571,7 @@ Returns:
     A named tuple `(LU, pivots, info)`.
 
 .. _LAPACK's getrf:
-    https://www.netlib.org/lapack/explore-html-3.6.1/dd/d9a/group__double_g_ecomputational_ga0019443faea08275ca60a734d0593e60.html
+    https://www.netlib.org/lapack/explore-html/
 """,
 )
 
@@ -2542,7 +2597,7 @@ If :attr:`left`\ `= False`, this function returns the matrix :math:`X \in \mathb
     XA = B\mathrlap{\qquad A \in \mathbb{K}^{k \times k}, B \in \mathbb{K}^{n \times k}.}
 
 If  :attr:`adjoint`\ `= True` (and :attr:`left`\ `= True`), given an LU factorization of :math:`A`
-this function function returns the :math:`X \in \mathbb{K}^{n \times k}` that solves the system
+this function returns the :math:`X \in \mathbb{K}^{n \times k}` that solves the system
 
 .. math::
 
@@ -2920,6 +2975,75 @@ Examples::
     tensor(1.6099e-06)
     >>> torch.dist(Q.mT @ Q, torch.eye(4))
     tensor(6.2158e-07)
+""",
+)
+
+polar = _add_docstr(
+    _linalg.linalg_polar,
+    r"""
+linalg.polar(A, *, out=None) -> (Tensor, Tensor)
+
+Computes the polar decomposition of a matrix.
+
+Letting :math:`\mathbb{K}` be :math:`\mathbb{R}` or :math:`\mathbb{C}`,
+the **polar decomposition** of a matrix
+:math:`A \in \mathbb{K}^{m \times n}` with `m >= n` is defined as
+
+.. math::
+
+    A = UH\mathrlap{\qquad U \in \mathbb{K}^{m \times n}, H \in \mathbb{K}^{n \times n}}
+
+where :math:`U` has orthonormal columns (it is orthogonal in the real case and
+unitary in the complex case) and :math:`H` is symmetric positive-semidefinite in
+the real case and Hermitian positive-semidefinite in the complex case.
+
+The orthogonal factor :math:`U` is the closest matrix with orthonormal columns to
+:math:`A` in the Frobenius norm, which makes the polar decomposition a useful tool
+for orthogonalization.
+
+.. note::
+    :func:`torch.linalg.polar` computes the polar decomposition of a matrix, like
+    SciPy's `scipy.linalg.polar <https://docs.scipy.org/doc/scipy/reference/generated/scipy.linalg.polar.html>`_.
+    It is not related to :func:`torch.polar`, which constructs a complex tensor
+    from absolute values and angles like C++'s `std::polar`.
+
+Supports input of float, double, cfloat and cdouble dtypes.
+Also supports batches of matrices, and if :attr:`A` is a batch of matrices then
+the output has the same batch dimensions.
+
+On CUDA, this is computed with the QR-based Dynamically Weighted Halley (QDWH)
+algorithm via cuSOLVER when `nvmath-python <https://pypi.org/project/nvmath-python/>`_
+is installed and the cuSOLVER runtime is >= 12.2 (CUDA 13.2, which introduces
+the required ``cusolverDnXpolar`` routine); otherwise (and on CPU) it falls back
+to an SVD-based computation.
+
+.. note::
+    Gradients with respect to :attr:`A` are supported. The polar decomposition
+    is differentiable wherever :attr:`A` has full column rank; the gradient is
+    not defined at rank-deficient :attr:`A`.
+"""
+    + rf"""
+.. warning:: {common_notes["experimental_warning"]}
+"""
+    + r"""
+Args:
+    A (Tensor): tensor of shape `(*, m, n)` with `m >= n`, where `*` is zero or
+                more batch dimensions.
+
+Keyword args:
+    out (tuple, optional): output tuple of two tensors. Ignored if `None`. Default: `None`.
+
+Returns:
+    A named tuple `(U, H)`.
+
+Examples::
+
+    >>> A = torch.randn(4, 3)
+    >>> U, H = torch.linalg.polar(A)
+    >>> torch.dist(U @ H, A)
+    tensor(7.1512e-07)
+    >>> torch.dist(U.mT @ U, torch.eye(3))
+    tensor(4.8995e-07)
 """,
 )
 

@@ -14,9 +14,14 @@ pytorch_test_dir = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 sys.path.append(pytorch_test_dir)
 
 from torch._dynamo.utils import counters
+from torch._functorch import config as functorch_config
 from torch._inductor import config as inductor_config
 from torch._inductor.test_case import TestCase
 from torch.testing._internal.common_cuda import tf32_on_and_off
+from torch.testing._internal.common_utils import (
+    instantiate_parametrized_tests,
+    parametrize,
+)
 from torch.testing._internal.inductor_utils import GPU_TYPE, HAS_CPU, HAS_GPU
 
 
@@ -93,9 +98,126 @@ class MultiUserConvOp(nn.Module):
         return x
 
 
+@instantiate_parametrized_tests
 class EfficientConvBNEvalTemplate(TestCase):
     @tf32_on_and_off(0.003)
     @inductor_config.patch({"efficient_conv_bn_eval_fx_passes": True})
+    def test_functional_batch_norm_defaults(self):
+        class Model(torch.nn.Module):
+            def forward(self, x, mean, var):
+                return torch.nn.functional.batch_norm(x, mean, var)
+
+        mod = Model().eval()
+        x = torch.randn(1, 3, 4, 4)
+        mean = torch.randn(3)
+        var = torch.abs(torch.randn(3))
+
+        device = getattr(self, "device", "cpu")
+        mod.to(device)
+        x = x.to(device)
+        mean = mean.to(device)
+        var = var.to(device)
+
+        opt = torch.compile(mod, backend="inductor")
+        opt(x, mean, var)
+
+    @tf32_on_and_off(0.003)
+    @inductor_config.patch({"efficient_conv_bn_eval_fx_passes": True})
+    def test_fx_graph_batch_norm_defaults(self):
+        """Regression test for issue #169011.
+
+        Tests that torch.compile handles FX graphs containing F.batch_norm
+        with only 3 positional arguments (input, running_mean, running_var).
+        The original bug was an AssertionError: assert len(bn_node.args) == 8.
+        """
+        from torch.fx import Graph, GraphModule
+
+        graph = Graph()
+
+        # Create input placeholders
+        inp = graph.placeholder("input")
+        mean = graph.placeholder("mean")
+        var = graph.placeholder("var")
+
+        # Create F.batch_norm call with only 3 args (the original bug case)
+        z = graph.call_function(torch.nn.functional.batch_norm, args=(inp, mean, var))
+
+        # Create output node
+        graph.output(z)
+
+        # Wrap in a GraphModule
+        gm = GraphModule({}, graph)
+
+        device = getattr(self, "device", "cpu")
+        gm.to(device)
+        gm_compiled = torch.compile(gm, backend="inductor")
+
+        inp_tensor = torch.randn(4, 4, device=device)
+        mean_tensor = torch.randn(4, device=device)
+        var_tensor = torch.abs(torch.randn(4, device=device))  # Must be positive
+
+        # This should not raise AssertionError
+        out = gm_compiled(inp_tensor, mean_tensor, var_tensor)
+
+        # Verify result matches eager evaluation
+        expected = gm(inp_tensor, mean_tensor, var_tensor)
+        self.assertEqual(out, expected)
+
+    @tf32_on_and_off(0.02)
+    @inductor_config.patch(
+        {"efficient_conv_bn_eval_fx_passes": True, "freezing": False}
+    )
+    @parametrize("dim", (1, 2, 3))
+    def test_fx_graph_conv_padding(self, dim):
+        import torch._inductor.fx_passes.efficient_conv_bn_eval
+        from torch._inductor.fx_passes.pre_grad import efficient_conv_bn_eval_pass
+
+        conv_op = getattr(torch.ops.aten, f"conv{dim}d").padding
+        spatial = [3] * dim
+        ones = [1] * dim
+
+        class Model(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.weight = torch.nn.Parameter(torch.randn(4, 3, *spatial))
+                self.bias = torch.nn.Parameter(torch.randn(4))
+                self.register_buffer("running_mean", torch.randn(4))
+                self.register_buffer("running_var", torch.rand(4) + 1.0)
+
+            def forward(self, x):
+                conv = conv_op(x, self.weight, self.bias, ones, "same", ones, 1)
+                return torch.ops.aten.batch_norm.default(
+                    conv,
+                    None,
+                    None,
+                    self.running_mean,
+                    self.running_var,
+                    False,
+                    0.1,
+                    1e-5,
+                    torch.backends.cudnn.enabled,
+                )
+
+        device = self.device
+        mod = Model().eval().to(device)
+        x = torch.randn(2, 3, *([16] * dim), device=device)
+        gm = torch.fx.symbolic_trace(mod)
+        with torch.no_grad():
+            expected = gm(x)
+
+        efficient_conv_bn_eval_pass.apply(gm.graph)
+        gm.graph.lint()
+        gm.recompile()
+
+        targets = [n.target for n in gm.graph.nodes if n.op == "call_function"]
+        self.assertNotIn(conv_op, targets)
+        self.assertNotIn(torch.ops.aten.batch_norm.default, targets)
+        with torch.no_grad():
+            self.assertEqual(gm(x), expected)
+
+    @tf32_on_and_off(0.003)
+    @inductor_config.patch({"efficient_conv_bn_eval_fx_passes": True})
+    @functorch_config.patch({"enable_autograd_cache": False})
     def test_basic(self):
         def test_conv_bn_eval(
             test_class, use_bias, module, sync_bn, decompose_nn_module

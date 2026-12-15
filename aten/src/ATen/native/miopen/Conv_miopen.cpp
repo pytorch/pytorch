@@ -1,6 +1,6 @@
 #define TORCH_ASSERT_ONLY_METHOD_OPERATORS
+#include <ATen/Context.h>
 #include <ATen/core/Tensor.h>
-#include <ATen/Config.h>
 #include <ATen/native/ConvUtils.h>
 
 #ifndef AT_PER_OPERATOR_HEADERS
@@ -150,6 +150,7 @@ at::Tensor miopen_convolution_relu(
 #include <c10/util/irange.h>
 
 #include <c10/hip/HIPCachingAllocator.h>
+#include <c10/hip/HIPGraphsC10Utils.h>
 
 #include <functional>
 #include <iterator>
@@ -338,6 +339,23 @@ size_t getWorkspaceSize(
     return sz;
 }
 
+// MIOpen reports the largest workspace any applicable solver needs. Cap it at
+// the largest block the allocator can provide, so Find picks among the solvers
+// that fit instead of failing with OOM.
+template<typename algo_t>
+size_t getMaxWorkspaceSize(const ConvolutionArgs& args, const algo_t algo)
+{
+    size_t ws_size = getWorkspaceSize(args, algo);
+    size_t max_block_size = 0;
+    try {
+        c10::cuda::CUDACachingAllocator::cacheInfo(at::cuda::current_device(), &max_block_size);
+    } catch (const c10::Error&) {
+        // A CUDAPluggableAllocator does not implement cacheInfo.
+        return ws_size;
+    }
+    return std::min(ws_size, max_block_size);
+}
+
 template<typename perf_t>
 perf_t getBestAlgorithm(perf_t *perfResults, bool deterministic, int n_algo) {
   return perfResults[0];
@@ -355,7 +373,7 @@ struct algorithm_search<miopenConvFwdAlgorithm_t> {
   static perf_t findAlgorithm(const ConvolutionArgs& args, bool benchmark) {
     int perf_count;
     perf_t perf_results;
-    size_t max_ws_size = getWorkspaceSize(args, DEFAULT_ALGO);
+    size_t max_ws_size = getMaxWorkspaceSize(args, DEFAULT_ALGO);
     Workspace ws(max_ws_size);
     MIOPEN_CHECK(miopenFindConvolutionForwardAlgorithm(
         args.handle,
@@ -398,13 +416,13 @@ struct algorithm_search<miopenConvFwdAlgorithm_t> {
 
     if (force_default) {
         // find default alg
-        for (size_t i=0; i<solution_count; ++i) {
+        for (const auto i : c10::irange(solution_count)) {
             if (solutions[i].algorithm == (miopenConvAlgorithm_t)DEFAULT_ALGO) {
                 return solutions[i];
             }
         }
         // default algo was not found, select first algo without workspace requirement
-        for (size_t i=0; i<solution_count; ++i) {
+        for (const auto i : c10::irange(solution_count)) {
             if (solutions[i].workspace_size == 0) {
                 return solutions[i];
             }
@@ -428,7 +446,7 @@ struct algorithm_search<miopenConvBwdDataAlgorithm_t> {
   static perf_t findAlgorithm(const ConvolutionArgs& args, bool benchmark) {
     int perf_count;
     perf_t perf_results;
-    size_t max_ws_size = getWorkspaceSize(args, DEFAULT_ALGO);
+    size_t max_ws_size = getMaxWorkspaceSize(args, DEFAULT_ALGO);
     Workspace ws(max_ws_size);
     MIOPEN_CHECK(miopenFindConvolutionBackwardDataAlgorithm(
         args.handle,
@@ -471,13 +489,13 @@ struct algorithm_search<miopenConvBwdDataAlgorithm_t> {
 
     if (force_default) {
         // find default alg
-        for (size_t i=0; i<solution_count; ++i) {
+        for (const auto i : c10::irange(solution_count)) {
             if (solutions[i].algorithm == (miopenConvAlgorithm_t)DEFAULT_ALGO) {
                 return solutions[i];
             }
         }
         // default algo was not found, select first algo without workspace requirement
-        for (size_t i=0; i<solution_count; ++i) {
+        for (const auto i : c10::irange(solution_count)) {
             if (solutions[i].workspace_size == 0) {
                 return solutions[i];
             }
@@ -501,7 +519,7 @@ struct algorithm_search<miopenConvBwdWeightsAlgorithm_t> {
   static perf_t findAlgorithm(const ConvolutionArgs& args, bool benchmark) {
     int perf_count;
     perf_t perf_results;
-    size_t max_ws_size = getWorkspaceSize(args, DEFAULT_ALGO);
+    size_t max_ws_size = getMaxWorkspaceSize(args, DEFAULT_ALGO);
     Workspace ws(max_ws_size);
     MIOPEN_CHECK(miopenFindConvolutionBackwardWeightsAlgorithm(
         args.handle,
@@ -544,13 +562,13 @@ struct algorithm_search<miopenConvBwdWeightsAlgorithm_t> {
 
     if (force_default) {
         // find default alg
-        for (size_t i=0; i<solution_count; ++i) {
+        for (const auto i : c10::irange(solution_count)) {
             if (solutions[i].algorithm == (miopenConvAlgorithm_t)DEFAULT_ALGO) {
                 return solutions[i];
             }
         }
         // default algo was not found, select first algo without workspace requirement
-        for (size_t i=0; i<solution_count; ++i) {
+        for (const auto i : c10::irange(solution_count)) {
             if (solutions[i].workspace_size == 0) {
                 return solutions[i];
             }
@@ -635,6 +653,22 @@ Workspace chooseSolution(const ConvolutionArgs& args, uint64_t* solution_id)
     *solution_id = solution.solution_id;
     return Workspace(solution.workspace_size);
   }
+}
+
+// miopenFind* times candidate kernels on the stream, which invalidates a graph
+// capture. While capturing, keep an algorithm already found in eager mode and
+// otherwise use immediate mode, which picks a solution without launching.
+template<typename algo_t>
+bool useImmediateMode(const ConvolutionArgs& args)
+{
+  if (at::globalContext().immediateMiopen()) {
+    return true;
+  }
+  if (c10::cuda::currentStreamCaptureStatusMayInitCtx() == c10::cuda::CaptureStatus::None) {
+    return false;
+  }
+  algo_t algo;
+  return !algorithm_search<algo_t>::cache().find(args.params, &algo);
 }
 
 // See NOTE [ raw_cudnn_convolution_forward_out ] in aten/src/ATen/native/cudnn/Conv_v7.cpp
@@ -853,7 +887,7 @@ void raw_miopen_convolution_forward_out_32bit(
       benchmark,
       deterministic);
 
-  if (at::globalContext().immediateMiopen()) {
+  if (useImmediateMode<miopenConvFwdAlgorithm_t>(args)) {
       uint64_t solution_id;
       Workspace workspace = chooseSolution<miopenConvFwdAlgorithm_t>(args, &solution_id);
 
@@ -1061,34 +1095,46 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> miopen_convolution_transpose_back
   Tensor grad_output = grad_output_t.contiguous(input.suggest_memory_format());
 
   Tensor grad_input, grad_weight, grad_bias;
-  if (output_mask[0]) {
-    grad_input = miopen_convolution_transpose_backward_input(
-        grad_output,
-        weight,
-        padding,
-        stride,
-        dilation,
-        groups,
-        benchmark,
-        deterministic);
-  }
-  if (output_mask[1]) {
-    grad_weight = miopen_convolution_transpose_backward_weight(
-        weight.sizes(),
-        grad_output,
-        input,
-        padding,
-        stride,
-        dilation,
-        groups,
-        benchmark,
-        deterministic);
-  }
-  if (output_mask[2]) {
-    grad_bias = miopen_convolution_backward_bias(grad_output);
+  if (grad_output.numel() == 0) {
+    if (output_mask[0]) {
+      grad_input = at::zeros_like(input, LEGACY_CONTIGUOUS_MEMORY_FORMAT);
+    }
+    if (output_mask[1]) {
+      grad_weight = at::zeros_like(weight, LEGACY_CONTIGUOUS_MEMORY_FORMAT);
+    }
+    if (output_mask[2]) {
+      grad_bias = at::zeros({weight.size(1) * groups}, grad_output.options());
+    }
+  } else {
+    if (output_mask[0]) {
+      grad_input = miopen_convolution_transpose_backward_input(
+          grad_output,
+          weight,
+          padding,
+          stride,
+          dilation,
+          groups,
+          benchmark,
+          deterministic);
+    }
+    if (output_mask[1]) {
+      grad_weight = miopen_convolution_transpose_backward_weight(
+          weight.sizes(),
+          grad_output,
+          input,
+          padding,
+          stride,
+          dilation,
+          groups,
+          benchmark,
+          deterministic);
+    }
+    if (output_mask[2]) {
+      grad_bias = miopen_convolution_backward_bias(grad_output);
+    }
   }
 
-  return std::tuple<Tensor,Tensor,Tensor>{grad_input, grad_weight, grad_bias};
+  return std::tuple<Tensor,Tensor,Tensor>{std::move(grad_input), std::move(grad_weight), std::move(grad_bias)};
 }
 
 // ---------------------------------------------------------------------
@@ -1142,7 +1188,7 @@ void raw_miopen_convolution_backward_input_out_32bit(
       benchmark,
       deterministic);
 
-  if (at::globalContext().immediateMiopen()) {
+  if (useImmediateMode<miopenConvBwdDataAlgorithm_t>(args)) {
       uint64_t solution_id;
       Workspace workspace = chooseSolution<miopenConvBwdDataAlgorithm_t>(args, &solution_id);
 
@@ -1226,6 +1272,9 @@ Tensor miopen_convolution_backward_input(
   TensorArg grad_input{grad_input_t, "result", 0};
   convolution_shape_check(
       c, grad_input, weight, grad_output, padding, stride, dilation, groups);
+  if (grad_input_t.numel() == 0) {
+    return grad_input_t;
+  }
 
   Tensor weight_contig = weight->contiguous(memory_format);
   Tensor grad_output_contig = grad_output->contiguous(memory_format);
@@ -1316,7 +1365,7 @@ void raw_miopen_convolution_backward_weight_out_32bit(
       benchmark,
       deterministic);
 
-  if (at::globalContext().immediateMiopen()) {
+  if (useImmediateMode<miopenConvBwdWeightsAlgorithm_t>(args)) {
       uint64_t solution_id;
       Workspace workspace = chooseSolution<miopenConvBwdWeightsAlgorithm_t>(args, &solution_id);
 
@@ -1572,7 +1621,7 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> miopen_convolution_backward(
     }
   }
 
-  return std::tuple<Tensor, Tensor, Tensor>{grad_input, grad_weight, grad_bias};
+  return std::tuple<Tensor, Tensor, Tensor>{std::move(grad_input), std::move(grad_weight), std::move(grad_bias)};
 }
 
 Tensor miopen_convolution_transpose_forward(
@@ -1658,6 +1707,9 @@ Tensor miopen_convolution_transpose(
       groups,
       benchmark,
       deterministic);
+  if (output_t.numel() == 0) {
+    return output_t;
+  }
   if (bias->defined()) {
     miopen_convolution_add_bias_(c, { output_t, "result", 0 }, bias);
   }
@@ -1761,7 +1813,7 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> miopen_depthwise_convolution_back
     grad_bias = miopen_convolution_backward_bias(grad_output);
   }
 
-  return std::tuple<Tensor,Tensor,Tensor>{grad_input, grad_weight, grad_bias};
+  return std::tuple<Tensor,Tensor,Tensor>{std::move(grad_input), std::move(grad_weight), std::move(grad_bias)};
 }
 
 // ---------------------------------------------------------------------

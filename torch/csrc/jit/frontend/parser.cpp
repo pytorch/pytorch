@@ -223,23 +223,23 @@ struct ParserImpl {
       case TK_MOD_EQ: {
         int modifier = L.next().text()[0];
         return create_compound(modifier, r, {});
-      } break;
+      }
       case TK_LSHIFT_EQ: {
         L.next();
         return create_compound(TK_LSHIFT, r, {});
-      } break;
+      }
       case TK_RSHIFT_EQ: {
         L.next();
         return create_compound(TK_RSHIFT, r, {});
-      } break;
+      }
       case TK_POW_EQ: {
         L.next();
         return create_compound(TK_POW, r, {});
-      } break;
+      }
       case '=': {
         L.next();
         return create_compound('=', r, {}); // no reduction
-      } break;
+      }
       default:
         return std::nullopt;
     }
@@ -310,8 +310,8 @@ struct ParserImpl {
 
       if (kind == TK_FOR) {
         // TK_FOR targets should only parse exprs prec greater than 4, which
-        // only includes subset of Exprs that suppose to be on the LHS according
-        // to the python grammar
+        // only includes subset of Exprs that are supposed to be on the LHS
+        // according to the python grammar
         // https://docs.python.org/3/reference/grammar.html
         auto target = parseLHSExp();
         L.expect(TK_IN);

@@ -4,18 +4,21 @@ import json
 import subprocess
 import sys
 import time
+import unittest
 
 from torch.profiler import profile, ProfilerActivity
 from torch.testing._internal.common_utils import (
+    HardwareClassification,
     run_tests,
-    skipIfPythonVersionMismatch,
     TemporaryFileName,
     TestCase,
 )
 
 
 class TestPythonTracer(TestCase):
-    @skipIfPythonVersionMismatch(lambda major, minor, micro: major == 3 and minor == 12)
+    hw_classification = HardwareClassification.GENERIC
+
+    @unittest.skipUnless(sys.version_info[:2] == (3, 12), "Python version mismatch")
     def test_method_with_c_function(self):
         class A:
             method_with_c_function = classmethod(repr)
@@ -27,9 +30,7 @@ class TestPythonTracer(TestCase):
 
         names = ["Alice", "Bob"]
 
-        with profile(
-            activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA], with_stack=True
-        ) as prof:
+        with profile(activities=[ProfilerActivity.CPU], with_stack=True) as prof:
             sorted(names, key=get_key)
 
         with TemporaryFileName(mode="w+") as fname:
@@ -48,14 +49,12 @@ class TestPythonTracer(TestCase):
                             break
                 self.assertTrue(found)
 
-    @skipIfPythonVersionMismatch(lambda major, minor, micro: major == 3 and minor == 12)
+    @unittest.skipUnless(sys.version_info[:2] == (3, 12), "Python version mismatch")
     def test_monitoring_callback(self):
         vi = sys.version_info
         from sys import monitoring
 
-        with profile(
-            activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA], with_stack=True
-        ):
+        with profile(activities=[ProfilerActivity.CPU], with_stack=True):
             name = monitoring.get_tool(2)
             if vi.micro < 5:
                 self.assertEqual(name, "PyTorch Profiler")

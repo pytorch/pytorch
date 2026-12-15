@@ -6,7 +6,7 @@ import sys
 import unittest
 from copy import deepcopy
 from enum import Enum
-from typing import Any, Union
+from typing import Any
 
 import torch
 from torch import Tensor
@@ -58,9 +58,7 @@ class OptimizerInput:
 
     def __init__(
         self,
-        params: Union[
-            list[Parameter], list[Tensor], dict[Any, Any], list[dict[str, Any]]
-        ],
+        params: list[Parameter] | list[Tensor] | dict[Any, Any] | list[dict[str, Any]],
         kwargs: dict[str, Any],
         desc: str = "",
     ):
@@ -228,6 +226,7 @@ class optims(_TestParametrizer):
                 def test_wrapper(*args, **kwargs):
                     return test(*args, **kwargs)
 
+                test_wrapper._preserves_device_arguments = test_wrapper
                 decorator_fn = functools.partial(
                     optim_info.get_decorators,
                     generic_cls.__name__,
@@ -269,6 +268,15 @@ def get_error_inputs_for_all_optims(device, dtype):
                 ),
                 error_type=UserWarning,
                 error_regex=".*a parameter group with duplicate parameters.*",
+            ),
+            ErrorOptimizerInput(
+                OptimizerInput(
+                    params={sample_param, sample_param2},
+                    kwargs={},
+                    desc="warn on a bare unordered set of params",
+                ),
+                error_type=FutureWarning,
+                error_regex="optimizer parameters need to be organized in ordered collections",
             ),
             ErrorOptimizerInput(
                 OptimizerInput(
@@ -506,6 +514,28 @@ def optim_error_inputs_func_adagrad(device, dtype):
                 ),
                 error_type=ValueError,
                 error_regex="Invalid lr_decay value: -0.5",
+            ),
+        ]
+    if _get_device_type(device) == "cuda":
+        sample_tensor = torch.empty((), device=device, dtype=dtype)
+        error_inputs += [
+            ErrorOptimizerInput(
+                OptimizerInput(
+                    params=[sample_tensor],
+                    kwargs={"foreach": True, "fused": True},
+                    desc="`fused` and `foreach` cannot be `True` together",
+                ),
+                error_type=RuntimeError,
+                error_regex="`fused` and `foreach` cannot be `True` together",
+            ),
+            ErrorOptimizerInput(
+                OptimizerInput(
+                    params=[sample_tensor],
+                    kwargs={"fused": True, "differentiable": True},
+                    desc="`fused` does not support `differentiable`",
+                ),
+                error_type=RuntimeError,
+                error_regex="`fused` does not support `differentiable`",
             ),
         ]
     return error_inputs
@@ -814,6 +844,24 @@ def optim_error_inputs_func_asgd(device, dtype):
                 error_type=ValueError,
                 error_regex="Invalid weight_decay value: -0.5",
             ),
+            ErrorOptimizerInput(
+                OptimizerInput(
+                    params=None,
+                    kwargs=dict(lr=1e-2, lambd=-0.5),
+                    desc="lambd should > 0",
+                ),
+                error_type=ValueError,
+                error_regex="Invalid lambd value: -0.5",
+            ),
+            ErrorOptimizerInput(
+                OptimizerInput(
+                    params=None,
+                    kwargs=dict(lr=1e-2, alpha=-0.5),
+                    desc="alpha should > 0",
+                ),
+                error_type=ValueError,
+                error_regex="Invalid alpha value: -0.5",
+            ),
         ]
     return error_inputs
 
@@ -832,6 +880,16 @@ def optim_inputs_func_lbfgs(device, dtype=None):
             params=None,
             kwargs={"line_search_fn": "strong_wolfe"},
             desc="strong_wolfe",
+        ),
+        OptimizerInput(
+            params=None,
+            kwargs={"maximize": True},
+            desc="maximize",
+        ),
+        OptimizerInput(
+            params=None,
+            kwargs={"maximize": True, "line_search_fn": "strong_wolfe"},
+            desc="maximize_strong_wolfe",
         ),
     ]
 
@@ -870,6 +928,16 @@ def optim_inputs_func_muon(device, dtype=None):
             },
             desc="passing alternative ns_coefficients",
         ),
+        OptimizerInput(
+            params=None,
+            kwargs={"adjust_lr_fn": "match_rms_adamw"},
+            desc="match_rms_adamw lr adjustment",
+        ),
+        OptimizerInput(
+            params=None,
+            kwargs={"adjust_lr_fn": "spectral_unclamped"},
+            desc="spectral_unclamped lr adjustment",
+        ),
     ]
 
 
@@ -896,7 +964,7 @@ def optim_error_inputs_func_muon(device, dtype):
             OptimizerInput(
                 params=[param],
                 kwargs={"adjust_lr_fn": "arbitrary"},
-                desc="only support `original` and `match_rms_adamw`",
+                desc="unsupported adjust_lr_fn",
             ),
             error_type=ValueError,
             error_regex="Adjust learning rate function arbitrary is not supported",
@@ -1159,6 +1227,15 @@ def optim_error_inputs_func_rmsprop(device, dtype):
                 error_type=ValueError,
                 error_regex="Invalid momentum value: -1.0",
             ),
+            ErrorOptimizerInput(
+                OptimizerInput(
+                    params=None,
+                    kwargs=dict(lr=1e-2, alpha=1.5),
+                    desc="alpha should be between 0 and 1",
+                ),
+                error_type=ValueError,
+                error_regex="Invalid alpha value: 1.5",
+            ),
         ]
     return error_inputs
 
@@ -1200,6 +1277,51 @@ def optim_error_inputs_func_rprop(device, dtype):
                 ),
                 error_type=ValueError,
                 error_regex="Invalid eta values: 1.0, 0.5",
+            ),
+            ErrorOptimizerInput(
+                OptimizerInput(
+                    params=None,
+                    kwargs=dict(lr=1e-2, step_sizes=(-2.0, -1.0)),
+                    desc="0 <= step_size_min <= step_size_max",
+                ),
+                error_type=ValueError,
+                error_regex="Invalid step size values: -2.0, -1.0",
+            ),
+            ErrorOptimizerInput(
+                OptimizerInput(
+                    params=None,
+                    kwargs=dict(lr=1e-2, step_sizes=(-1.0, 50.0)),
+                    desc="0 <= step_size_min <= step_size_max",
+                ),
+                error_type=ValueError,
+                error_regex="Invalid step size values: -1.0, 50.0",
+            ),
+            ErrorOptimizerInput(
+                OptimizerInput(
+                    params=None,
+                    kwargs=dict(lr=1e-2, step_sizes=(2.0, 1.0)),
+                    desc="0 <= step_size_min <= step_size_max",
+                ),
+                error_type=ValueError,
+                error_regex="Invalid step size values: 2.0, 1.0",
+            ),
+            ErrorOptimizerInput(
+                OptimizerInput(
+                    params=None,
+                    kwargs=dict(lr=1e-2, step_sizes=(float("nan"), 50.0)),
+                    desc="step_size_min should not be NaN",
+                ),
+                error_type=ValueError,
+                error_regex="Invalid step size values: nan, 50.0",
+            ),
+            ErrorOptimizerInput(
+                OptimizerInput(
+                    params=None,
+                    kwargs=dict(lr=1e-2, step_sizes=(0.0, float("nan"))),
+                    desc="step_size_max should not be NaN",
+                ),
+                error_type=ValueError,
+                error_regex="Invalid step size values: 0.0, nan",
             ),
         ]
     return error_inputs
@@ -1251,6 +1373,60 @@ def optim_error_inputs_func_sgd(device, dtype):
                 ),
                 error_type=ValueError,
                 error_regex="Invalid momentum value: -0.5",
+            ),
+            ErrorOptimizerInput(
+                OptimizerInput(
+                    params=None,
+                    kwargs=dict(lr=float("nan")),
+                    desc="lr should not be NaN",
+                ),
+                error_type=ValueError,
+                error_regex="Invalid learning rate: nan",
+            ),
+            ErrorOptimizerInput(
+                OptimizerInput(
+                    params=None,
+                    kwargs=dict(lr=1e-2, momentum=float("nan")),
+                    desc="momentum should not be NaN",
+                ),
+                error_type=ValueError,
+                error_regex="Invalid momentum value: nan",
+            ),
+            ErrorOptimizerInput(
+                OptimizerInput(
+                    params=None,
+                    kwargs=dict(lr=1e-2, weight_decay=float("nan")),
+                    desc="weight_decay should not be NaN",
+                ),
+                error_type=ValueError,
+                error_regex="Invalid weight_decay value: nan",
+            ),
+            ErrorOptimizerInput(
+                OptimizerInput(
+                    params=None,
+                    kwargs=dict(lr=1e-2, dampening=-0.5),
+                    desc="dampening should be between 0 and 1",
+                ),
+                error_type=ValueError,
+                error_regex="Invalid dampening value: -0.5",
+            ),
+            ErrorOptimizerInput(
+                OptimizerInput(
+                    params=None,
+                    kwargs=dict(lr=1e-2, dampening=1.5),
+                    desc="dampening should be between 0 and 1",
+                ),
+                error_type=ValueError,
+                error_regex="Invalid dampening value: 1.5",
+            ),
+            ErrorOptimizerInput(
+                OptimizerInput(
+                    params=None,
+                    kwargs=dict(lr=1e-2, dampening=float("nan")),
+                    desc="dampening should not be NaN",
+                ),
+                error_type=ValueError,
+                error_regex="Invalid dampening value: nan",
             ),
         ]
     return error_inputs
@@ -1329,7 +1505,7 @@ def optim_error_inputs_func_sparseadam(device, dtype):
     return error_inputs
 
 
-def _get_device_type(device: Union[str, torch.device]) -> str:
+def _get_device_type(device: str | torch.device) -> str:
     # Returns the device type as a string, e.g., "cpu" or "cuda"
     if isinstance(device, torch.device):
         device = str(device.type)
@@ -1405,11 +1581,6 @@ optim_db: list[OptimizerInfo] = [
         supported_impls=("foreach", "differentiable"),
         has_capturable_arg=True,
         skips=(
-            DecorateInfo(
-                skipIfTorchDynamo("See #116028"),
-                "TestOptimRenewed",
-                "test_set_default_dtype_works_with_foreach",
-            ),
             DecorateInfo(
                 skipIfTorchDynamo(
                     "Accessing grad.real errors, see https://github.com/pytorch/pytorch/issues/117184"
@@ -1516,11 +1687,6 @@ optim_db: list[OptimizerInfo] = [
                 device_type="cuda",
             ),
             DecorateInfo(
-                skipIfTorchDynamo("See #116028 regarding copy not supported"),
-                "TestOptimRenewed",
-                "test_set_default_dtype_works_with_foreach",
-            ),
-            DecorateInfo(
                 skipIfTorchDynamo("See #133268 regarding dtype being None"),
                 "TestOptimRenewed",
                 "test_state_dict_deterministic",
@@ -1537,6 +1703,7 @@ optim_db: list[OptimizerInfo] = [
                 "CompiledOptimizerParityTests",
                 "test_correctness",
                 device_type="xpu",
+                active_if=lambda kwargs: kwargs.get("use_closure", False),
             ),
             DecorateInfo(
                 skipIfTorchDynamo("See #133268 regarding dtype being None"),
@@ -1600,7 +1767,7 @@ optim_db: list[OptimizerInfo] = [
             "maximize",
             "capturable",
         ),
-        supports_fused_on=("cpu",),
+        supports_fused_on=("cpu", "cuda", "xpu"),
         supports_sparse=True,
         metadata_for_sparse=(
             {"lr": 0.1, "weight_decay": 0, "lr_decay": 0},
@@ -1612,9 +1779,9 @@ optim_db: list[OptimizerInfo] = [
         decorators=(
             DecorateInfo(
                 #  Note on tolerances:
-                #  difference comes from the fact that the non fused kernel have
+                #  difference comes from the fact that the non-fused kernels have
                 #  more dtype cast operations. We have another test test_fused_cpu_matches_cuda
-                #  to make sure there is no discrepancies between cuda fused kernel
+                #  to make sure there are no discrepancies between cuda fused kernel
                 #  and cpu fused kernel
                 toleranceOverride(
                     {
@@ -1625,13 +1792,18 @@ optim_db: list[OptimizerInfo] = [
                 "TestOptimRenewed",
                 "test_fused_matches_forloop",
             ),
+            DecorateInfo(
+                toleranceOverride(
+                    {  # https://github.com/pytorch/pytorch/issues/116202
+                        torch.float32: tol(atol=5e-04, rtol=0.015),
+                    }
+                ),
+                "TestOptimRenewed",
+                "test_mixed_device_dtype",
+                active_if=TEST_WITH_TORCHDYNAMO,
+            ),
         ),
         skips=(
-            DecorateInfo(
-                skipIfTorchDynamo("See #116028"),
-                "TestOptimRenewed",
-                "test_set_default_dtype_works_with_foreach",
-            ),
             DecorateInfo(
                 skipIfTorchDynamo(
                     "Accessing grad.real errors, see https://github.com/pytorch/pytorch/issues/117184"
@@ -1691,9 +1863,9 @@ optim_db: list[OptimizerInfo] = [
             ),
             DecorateInfo(
                 #  Note on tolerances:
-                #  difference comes from the fact that the non fused kernel have
+                #  difference comes from the fact that the non-fused kernels have
                 #  more dtype cast operations. We have another test test_fused_cpu_matches_cuda
-                #  to make sure there is no discrepancies between cuda fused kernel
+                #  to make sure there are no discrepancies between cuda fused kernel
                 #  and cpu fused kernel
                 toleranceOverride(
                     {
@@ -1706,13 +1878,6 @@ optim_db: list[OptimizerInfo] = [
             ),
         ),
         skips=(
-            DecorateInfo(
-                skipIfTorchDynamo(
-                    "Errors w/ Global state changed, see https://github.com/pytorch/pytorch/issues/116028"
-                ),
-                "TestOptimRenewed",
-                "test_set_default_dtype_works_with_foreach",
-            ),
             DecorateInfo(
                 skipIfTorchDynamo(
                     "Accessing grad.real errors, see https://github.com/pytorch/pytorch/issues/117184"
@@ -1736,11 +1901,6 @@ optim_db: list[OptimizerInfo] = [
         supported_impls=("foreach", "differentiable"),
         has_capturable_arg=True,
         skips=(
-            DecorateInfo(
-                skipIfTorchDynamo("See #116028"),
-                "TestOptimRenewed",
-                "test_set_default_dtype_works_with_foreach",
-            ),
             DecorateInfo(
                 skipIfTorchDynamo(
                     "Accessing grad.real errors, see https://github.com/pytorch/pytorch/issues/117184"
@@ -1788,9 +1948,9 @@ optim_db: list[OptimizerInfo] = [
             DecorateInfo(
                 toleranceOverride(
                     #  Note on tolerances:
-                    #  difference comes from the fact that the non fused kernel have
+                    #  difference comes from the fact that the non-fused kernels have
                     #  more dtype cast operations. We have another test test_fused_cpu_matches_cuda
-                    #  to make sure there is no discrepancies between cuda fused kernel
+                    #  to make sure there are no discrepancies between cuda fused kernel
                     #  and cpu fused kernel
                     {
                         torch.bfloat16: tol(atol=5e-3, rtol=5e-3),
@@ -1802,13 +1962,6 @@ optim_db: list[OptimizerInfo] = [
             ),
         ),
         skips=(
-            DecorateInfo(
-                skipIfTorchDynamo(
-                    "Errors w/ Global state changed, see https://github.com/pytorch/pytorch/issues/116028"
-                ),
-                "TestOptimRenewed",
-                "test_set_default_dtype_works_with_foreach",
-            ),
             DecorateInfo(
                 skipIfTorchDynamo(
                     "Accessing grad.real errors, see https://github.com/pytorch/pytorch/issues/117184"
@@ -1832,13 +1985,6 @@ optim_db: list[OptimizerInfo] = [
         supported_impls=("foreach", "differentiable"),
         has_capturable_arg=True,
         skips=(
-            DecorateInfo(
-                skipIfTorchDynamo(
-                    "Errors w/ Global state changed, see https://github.com/pytorch/pytorch/issues/116028"
-                ),
-                "TestOptimRenewed",
-                "test_set_default_dtype_works_with_foreach",
-            ),
             DecorateInfo(
                 skipIfTorchDynamo(
                     "Accessing grad.real errors, see https://github.com/pytorch/pytorch/issues/117184"
@@ -1933,9 +2079,19 @@ optim_db: list[OptimizerInfo] = [
         Muon,
         optim_inputs_func=optim_inputs_func_muon,
         optim_error_inputs_func=optim_error_inputs_func_muon,
-        supported_impls=(),
-        not_og_supported_flags=(),
+        supported_impls=("foreach",),
+        not_og_supported_flags=("foreach",),
         supports_complex=False,
+        decorators=(
+            # XPU backend kernels accumulate float32 rounding differently from CPU,
+            # resulting in small but tolerable numerical drift in state_dict parity.
+            DecorateInfo(
+                toleranceOverride({torch.float32: tol(atol=2e-5, rtol=1.3e-6)}),
+                "TestOptimRenewed",
+                "test_state_dict_cross_device",
+                device_type="xpu",
+            ),
+        ),
         skips=(
             # Note on numerical differences: `compile` applies different matmul tuning,
             # which leads to deviations compared to eager mode. In the Newton-Schulz
@@ -1957,13 +2113,6 @@ optim_db: list[OptimizerInfo] = [
         supported_impls=("foreach", "differentiable"),
         has_capturable_arg=True,
         skips=(
-            DecorateInfo(
-                skipIfTorchDynamo(
-                    "Errors w/ Global state changed, see https://github.com/pytorch/pytorch/issues/116028"
-                ),
-                "TestOptimRenewed",
-                "test_set_default_dtype_works_with_foreach",
-            ),
             DecorateInfo(
                 skipIfTorchDynamo(
                     "Accessing grad.real errors, see https://github.com/pytorch/pytorch/issues/117184"
@@ -1994,13 +2143,6 @@ optim_db: list[OptimizerInfo] = [
         supported_impls=("foreach", "differentiable"),
         has_capturable_arg=True,
         skips=(
-            DecorateInfo(
-                skipIfTorchDynamo(
-                    "Errors w/ Global state changed, see https://github.com/pytorch/pytorch/issues/116028"
-                ),
-                "TestOptimRenewed",
-                "test_set_default_dtype_works_with_foreach",
-            ),
             DecorateInfo(
                 skipIfTorchDynamo(
                     "Accessing grad.real errors, see https://github.com/pytorch/pytorch/issues/117184"
@@ -2035,11 +2177,6 @@ optim_db: list[OptimizerInfo] = [
         has_capturable_arg=True,
         skips=(
             DecorateInfo(
-                skipIfTorchDynamo("See #116028"),
-                "TestOptimRenewed",
-                "test_set_default_dtype_works_with_foreach",
-            ),
-            DecorateInfo(
                 skipIfTorchDynamo(
                     "Accessing grad.real errors, see https://github.com/pytorch/pytorch/issues/117184"
                 ),
@@ -2072,11 +2209,6 @@ optim_db: list[OptimizerInfo] = [
         supported_impls=("foreach", "differentiable"),
         has_capturable_arg=True,
         skips=(
-            DecorateInfo(
-                skipIfTorchDynamo("See #116028"),
-                "TestOptimRenewed",
-                "test_set_default_dtype_works_with_foreach",
-            ),
             DecorateInfo(
                 skipIfTorchDynamo(
                     "Accessing grad.real errors, see https://github.com/pytorch/pytorch/issues/117184"
@@ -2148,13 +2280,6 @@ optim_db: list[OptimizerInfo] = [
             "mps",
         ),
         skips=(
-            DecorateInfo(
-                skipIfTorchDynamo(
-                    "Errors w/ Global state changed, see https://github.com/pytorch/pytorch/issues/116028"
-                ),
-                "TestOptimRenewed",
-                "test_set_default_dtype_works_with_foreach",
-            ),
             DecorateInfo(
                 skipIfTorchDynamo(
                     "Accessing grad.real errors, see https://github.com/pytorch/pytorch/issues/117184"

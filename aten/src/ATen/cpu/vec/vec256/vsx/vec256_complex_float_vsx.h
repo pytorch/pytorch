@@ -39,7 +39,7 @@ class Vectorized<ComplexFlt> {
   static constexpr size_type size() {
     return 4;
   }
-  Vectorized() {}
+  Vectorized() = default;
 
   C10_ALWAYS_INLINE Vectorized(vfloat32 v) : _vec0{v}, _vec1{v} {}
   C10_ALWAYS_INLINE Vectorized(vbool32 vmask) : _vecb0{vmask}, _vecb1{vmask} {}
@@ -592,21 +592,17 @@ class Vectorized<ComplexFlt> {
     return map(at::native::sgn_impl);
   }
 
-  Vectorized<ComplexFlt> operator<(const Vectorized<ComplexFlt>& other) const {
-    TORCH_CHECK(false, "not supported for complex numbers");
-  }
+  Vectorized<ComplexFlt> operator<(const Vectorized<ComplexFlt>&) const =
+      delete;
 
-  Vectorized<ComplexFlt> operator<=(const Vectorized<ComplexFlt>& other) const {
-    TORCH_CHECK(false, "not supported for complex numbers");
-  }
+  Vectorized<ComplexFlt> operator<=(const Vectorized<ComplexFlt>&) const =
+      delete;
 
-  Vectorized<ComplexFlt> operator>(const Vectorized<ComplexFlt>& other) const {
-    TORCH_CHECK(false, "not supported for complex numbers");
-  }
+  Vectorized<ComplexFlt> operator>(const Vectorized<ComplexFlt>&) const =
+      delete;
 
-  Vectorized<ComplexFlt> operator>=(const Vectorized<ComplexFlt>& other) const {
-    TORCH_CHECK(false, "not supported for complex numbers");
-  }
+  Vectorized<ComplexFlt> operator>=(const Vectorized<ComplexFlt>&) const =
+      delete;
 
   DEFINE_MEMBER_OP(operator==, ComplexFlt, vec_cmpeq)
   DEFINE_MEMBER_OP(operator!=, ComplexFlt, vec_cmpne)

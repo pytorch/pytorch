@@ -16,12 +16,12 @@ recompilation to enable efficient distributed training while maintaining the ben
 of compilation.
 """
 
+import contextlib
 import logging
 import traceback
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import Any, Optional, TYPE_CHECKING
-from unittest import mock
+from typing import Any, TYPE_CHECKING
 
 import torch
 from torch import fx
@@ -29,6 +29,10 @@ from torch._dynamo.backends.registry import CompiledFn, CompilerFn
 from torch._dynamo.output_graph import GraphCompileReason
 from torch._dynamo.utils import deepcopy_to_fake_tensor, detect_fake_mode
 from torch._logging import trace_structured
+from torch._subclasses.fake_tensor import (
+    allow_non_fake_inputs_temporarily,
+    is_fake_tensor,
+)
 from torch.fx.node import Node
 
 
@@ -84,7 +88,7 @@ def bucket_has_external_output(bucket: Bucket) -> bool:
 
 def pretty_print_buckets(buckets: list[Bucket], bucket_bytes_cap: int) -> None:
     headers = ("Index", "Size (b)", "Param Names")
-    rows: list[tuple[Optional[int], Optional[int], str]] = []
+    rows: list[tuple[int | None, int | None, str]] = []
     # pyrefly: ignore [implicit-any]
     extended_buckets = []
     for idx, bucket in enumerate(reversed(buckets)):
@@ -152,8 +156,12 @@ def has_higher_order_op(gm: fx.GraphModule) -> bool:
 
 
 def propagate_metadata(orig_gm: fx.GraphModule, split_gm: fx.GraphModule) -> None:
+    # Only propagate to partition submodules, not to HOP body subgraphs (e.g.
+    # wrap_body_*) which are also hoisted as top-level children by split_module
+    # and carry their own metadata (e.g. _checkpoint_context_fn for SAC).
+    partition_names = split_gm.meta["partition_names"]
     for name, module in split_gm.named_modules():
-        if "." not in name and len(name):
+        if name in partition_names:
             # TODO: add split id to CompileId: https://github.com/pytorch/tlparse/pull/83/files#r1880649384
             module.meta = orig_gm.meta
             module._param_name_to_source = orig_gm._param_name_to_source
@@ -164,8 +172,9 @@ def propagate_dynamo_source(orig_gm: fx.GraphModule, split_gm: fx.GraphModule) -
     for node in orig_gm.graph.find_nodes(op="placeholder"):
         name_to_dynamo_source[node.name] = node._dynamo_source
 
+    partition_names = split_gm.meta["partition_names"]
     for name, module in split_gm.named_modules():
-        if "." not in name and len(name):
+        if name in partition_names:
             for node in module.graph.find_nodes(op="placeholder"):
                 # non-placeholder in original_gm may become placeholder in submodules
                 node._dynamo_source = name_to_dynamo_source.get(node.name)
@@ -183,10 +192,15 @@ class SubmodCompiler(torch.fx.interpreter.Interpreter):
         self,
         module: fx.GraphModule,
         compiler: CompilerFn,
-        fake_mode: torch._subclasses.fake_tensor.FakeTensorMode,
+        fake_mode: (
+            torch._subclasses.fake_tensor.FakeTensorMode
+            | torch._subclasses.fake_tensor.CppFakeTensorMode
+        ),
+        **compiler_configs: Any,
     ) -> None:
         super().__init__(module)
         self.compiler = compiler
+        self.compiler_configs = compiler_configs
         self.fake_mode = fake_mode
         # See Note [DDPOptimizer and fw_metadata]
         ctx = torch._guards.TracingContext.try_get()
@@ -201,7 +215,8 @@ class SubmodCompiler(torch.fx.interpreter.Interpreter):
         using a wrapper to make sure its output is always a tuple,
         which is required by AotAutograd based compilers
         """
-        assert len(kwargs) == 0, "We assume only args for these modules"
+        if len(kwargs) != 0:
+            raise AssertionError("We assume only args for these modules")
 
         class WrapperModule(torch.nn.Module):
             def __init__(
@@ -239,7 +254,7 @@ class SubmodCompiler(torch.fx.interpreter.Interpreter):
         )
 
         wrapper = WrapperModule(
-            self.compiler(input_mod, args),
+            self.compiler(input_mod, args, **self.compiler_configs),
             unwrap_singleton_tuple,
         )
         return wrapper
@@ -267,18 +282,19 @@ class SubmodCompiler(torch.fx.interpreter.Interpreter):
     def run_node(self, n: Node) -> Any:
         args, kwargs = self.fetch_args_kwargs_from_env(n)
         new_args = []
-        assert self.fake_mode
+        if not self.fake_mode:
+            raise AssertionError("fake_mode must be set")
         for arg in args:
-            if isinstance(arg, torch.Tensor) and not isinstance(
-                arg, torch._subclasses.FakeTensor
-            ):
+            if isinstance(arg, torch.Tensor) and not is_fake_tensor(arg):
                 new_args.append(torch._dynamo.utils.to_fake_tensor(arg, self.fake_mode))
             else:
                 new_args.append(arg)
 
         log.debug("run_node %s, %s got args %s", n.op, n.target, args_str(args))
-        assert isinstance(args, tuple)
-        assert isinstance(kwargs, dict)
+        if not isinstance(args, tuple):
+            raise AssertionError(f"Expected args to be a tuple, got {type(args)}")
+        if not isinstance(kwargs, dict):
+            raise AssertionError(f"Expected kwargs to be a dict, got {type(kwargs)}")
 
         if n.op == "call_module":
             real_mod = self.fetch_attr(str(n.target))
@@ -307,24 +323,18 @@ class SubmodCompiler(torch.fx.interpreter.Interpreter):
             # appropriate strides. Then, all of aot autograd's runtime logic is replayed.
             # This gives us the appropriately strided outputs here which will reflect runtime strides.
 
-            class FakeifyFirstAOTInvocationGuard:
-                def __init__(self) -> None:
-                    self.tc = torch._guards.TracingContext.try_get()
-                    assert self.tc
-                    self.tc.fakify_first_call = True
-
-                def __del__(self) -> None:
-                    self.tc.fakify_first_call = False  # type: ignore[union-attr]
-
             # For aot_eager and other backends, tracing context is not set
             has_tracing_context = torch._guards.TracingContext.try_get() is not None
             if has_tracing_context:
-                g = FakeifyFirstAOTInvocationGuard()  # noqa: F841
+                fakify_ctx = torch._guards.TracingContext.patch(fakify_first_call=True)
+            else:
+                fakify_ctx = contextlib.nullcontext()
 
             from torch._dynamo.utils import counters
 
             init = counters["aot_autograd"]["total"]
-            compiled_submod_real = self.compile_submod(real_mod, new_args, kwargs)
+            with fakify_ctx:
+                compiled_submod_real = self.compile_submod(real_mod, new_args, kwargs)
 
             # TODO - better way of doing this?
             # Only aot autograd handles fakifying first call
@@ -341,25 +351,35 @@ class SubmodCompiler(torch.fx.interpreter.Interpreter):
             # Because parameters are not fake we patch fake tensor mode to allow non fake inputs
             with (
                 self.fake_mode,
-                mock.patch.object(self.fake_mode, "allow_non_fake_inputs", True),
+                allow_non_fake_inputs_temporarily(self.fake_mode),
             ):
                 if has_tracing_context and invoked_aot_autograd:
                     tracing_ctx = torch._guards.TracingContext.try_get()
-                    assert tracing_ctx is not None
+                    if tracing_ctx is None:
+                        raise AssertionError("TracingContext must not be None")
                     # DDPOptimizer maintains 1 dynamo graph -> N AOT graphs
                     # Dynamo only has 1 tracing context, so it needs to maintain all N AOT metadata instances
                     ddp_ctx = tracing_ctx.ddp_optimizer_ctx
-                    assert ddp_ctx is not None
-                    assert tracing_ctx.fw_metadata is not None
+                    if ddp_ctx is None:
+                        raise AssertionError("ddp_optimizer_ctx must not be None")
+                    if tracing_ctx.fw_metadata is None:
+                        raise AssertionError("fw_metadata must not be None")
                     ddp_ctx.curr_bucket += 1
                     ddp_ctx.metadata_per_bucket.append(tracing_ctx.fw_metadata)
 
                     out = compiled_submod_real(*new_args, **kwargs)
                     # output should be fake or subclass
-                    assert all(
-                        (not isinstance(t, torch.Tensor) or type(t) is not torch.Tensor)
+                    if not all(
+                        (
+                            not isinstance(t, torch.Tensor)
+                            or is_fake_tensor(t)
+                            or type(t) is not torch.Tensor
+                        )
                         for t in (out if isinstance(out, (list, tuple)) else [out])
-                    )
+                    ):
+                        raise AssertionError(
+                            "Output should be fake or subclass, not plain torch.Tensor"
+                        )
                     return out
                 else:
                     return curr_submod(*new_args, **kwargs)
@@ -433,7 +453,7 @@ class DDPOptimizer:
         self,
         bucket_bytes_cap: int,
         backend_compile_fn: CompilerFn,
-        first_bucket_cap: Optional[int] = None,
+        first_bucket_cap: int | None = None,
     ) -> None:
         if first_bucket_cap is not None:
             self.first_bucket_cap = first_bucket_cap
@@ -444,9 +464,10 @@ class DDPOptimizer:
             self.first_bucket_cap = bucket_bytes_cap
 
         self.bucket_bytes_cap = bucket_bytes_cap
-        assert self.first_bucket_cap <= self.bucket_bytes_cap, (
-            "First bucket should be smaller/equal to other buckets to get comms warmed up ASAP"
-        )
+        if self.first_bucket_cap > self.bucket_bytes_cap:
+            raise AssertionError(
+                "First bucket should be smaller/equal to other buckets to get comms warmed up ASAP"
+            )
 
         self.backend_compile_fn = backend_compile_fn
 
@@ -485,10 +506,13 @@ class DDPOptimizer:
                 self.add_param(bucket, param, str(arg.target))
 
     def compile_fn(
-        self, gm: fx.GraphModule, example_inputs: list[torch.Tensor]
+        self,
+        gm: fx.GraphModule,
+        example_inputs: list[torch.Tensor],
+        **compiler_configs: Any,
     ) -> CompiledFn:
         """
-        Implements graph splitting, first determining a set of of buckets by counting
+        Implements graph splitting, first determining a set of buckets by counting
         parameter sizes in reverse graph order, then invoking the user/backend compiler
         to compile each subgraph. Finally, stitches compiled graphs into one graphmodule
         and returns its callable.
@@ -557,7 +581,8 @@ class DDPOptimizer:
         if len(buckets) > 1 and buckets[0].size == 0:
             # we collected a small preamble graph with ops that don't include parameters, fuse it back
             buckets[1].nodes.extend(buckets[0].nodes)
-            assert len(buckets[0].params) == 0, "Params should be empty if size is 0"
+            if len(buckets[0].params) != 0:
+                raise AssertionError("Params should be empty if size is 0")
             del buckets[0]
 
         # stash buckets for testing/debugging purposes
@@ -566,7 +591,7 @@ class DDPOptimizer:
 
         if len(buckets) == 1:
             # bypass split/fuse logic if there is only one bucket
-            return self.backend_compile_fn(gm, example_inputs)
+            return self.backend_compile_fn(gm, example_inputs, **compiler_configs)
 
         # 2: partition the graphmodule according to bucket capacity
         partition_map = {}
@@ -611,7 +636,9 @@ class DDPOptimizer:
         if fake_mode is None:
             fake_mode = torch._subclasses.fake_tensor.FakeTensorMode()
 
-        submod_compiler = SubmodCompiler(split_gm, self.backend_compile_fn, fake_mode)
+        submod_compiler = SubmodCompiler(
+            split_gm, self.backend_compile_fn, fake_mode, **compiler_configs
+        )
         with torch._dynamo.utils._disable_saved_tensors_hooks_during_tracing():
             submod_compiler.run(*example_inputs)
         split_gm.recompile()

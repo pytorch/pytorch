@@ -4,21 +4,22 @@ import os
 import tempfile
 import unittest
 from collections.abc import Callable
-from typing import Optional
+from unittest import mock
 
 import torch
 import torch._inductor.test_case
 import torch._inductor.utils
 from torch import _dynamo as torchdynamo
 from torch._inductor import config
+from torch._inductor.utils import is_big_gpu
 from torch.profiler import ProfilerActivity, record_function
-from torch.testing._internal.common_utils import skipIfXpu, TemporaryFileName
-from torch.testing._internal.inductor_utils import (
-    GPU_TYPE,
-    HAS_GPU_AND_TRITON,
-    IS_BIG_GPU,
+from torch.testing._internal.common_device_type import instantiate_device_type_tests
+from torch.testing._internal.common_utils import (
+    HardwareClassification,
+    TemporaryFileName,
 )
 from torch.testing._internal.logging_utils import logs_to_string
+from torch.testing._internal.triton_utils import requires_cuda_and_triton
 from torch.torch_version import TorchVersion
 from torch.utils._triton import has_triton
 
@@ -27,12 +28,11 @@ HAS_TRITON = has_triton()
 
 
 class DynamoProfilerTests(torch._inductor.test_case.TestCase):
-    @skipIfXpu(
-        msg="AssertionError: False is not true, "
-        "https://github.com/intel/torch-xpu-ops/issues/2335"
-    )
-    @unittest.skipIf(not HAS_TRITON, "requires cuda & triton")
-    def test_inductor_profiling_triton_launch(self):
+    hw_classification = HardwareClassification.ACCELERATOR
+
+    @unittest.skipIf(not HAS_TRITON, "requires triton")
+    @unittest.skipIf(not torch.autograd.kineto_available(), "Kineto is required")
+    def test_inductor_profiling_triton_launch(self, device):
         # Verify that we get some sort of CPU-side indication of triton kernel launches
         # in the profile traces. Currently, those appear as `cuLaunchKernel`. If this
         # detail changes, the test can be updated or removed.
@@ -40,7 +40,7 @@ class DynamoProfilerTests(torch._inductor.test_case.TestCase):
         def fn(x, y):
             return (x + y).sin().cos()
 
-        x, y = (torch.rand((4, 4), device=GPU_TYPE) for _ in range(2))
+        x, y = (torch.rand((4, 4), device=device) for _ in range(2))
 
         with torch.profiler.profile() as prof:
             fn(x, y)
@@ -61,7 +61,7 @@ class DynamoProfilerTests(torch._inductor.test_case.TestCase):
         self.assertTrue(any((event.get("name") in valid_names) for event in events))
 
     def _test_profiling_kernel_names(
-        self, fn, args, kernel_name_str: str, check_fn: Optional[Callable] = None
+        self, fn, args, kernel_name_str: str, check_fn: Callable | None = None
     ):
         """
         We expect a record_function event to be added on the CPU side, surrounding
@@ -99,12 +99,12 @@ class DynamoProfilerTests(torch._inductor.test_case.TestCase):
         )
         return prof.events()
 
-    @unittest.skipIf(not HAS_TRITON, "requires cuda & triton")
-    def test_inductor_profiling_kernel_names_pointwise(self):
+    @unittest.skipIf(not HAS_TRITON, "requires triton")
+    def test_inductor_profiling_kernel_names_pointwise(self, device):
         def fn(x, y):
             return (x + y).sin().cos()
 
-        args = [torch.rand((4, 4), device=GPU_TYPE) for _ in range(2)]
+        args = [torch.rand((4, 4), device=device) for _ in range(2)]
 
         events = self._test_profiling_kernel_names(fn, args, "sin")
         event_found = False
@@ -118,10 +118,11 @@ class DynamoProfilerTests(torch._inductor.test_case.TestCase):
                 self.assertEqual(event.input_shapes[:4], [[4, 4], [4, 4], [4, 4], []])
         self.assertTrue(event_found)
 
-    @unittest.skipIf(
-        not IS_BIG_GPU, "Skipping triton backend only since not big GPU (not enough SM)"
-    )
-    def test_inductor_profiling_kernel_names_template(self):
+    @unittest.skipIf(not HAS_TRITON, "requires triton")
+    def test_inductor_profiling_kernel_names_template(self, device):
+        if not is_big_gpu(torch.device(device)):
+            return self.skipTest("Need a big GPU (not enough SM)")
+
         with config.patch(
             {"max_autotune": True, "max_autotune_gemm_backends": "TRITON"}
         ):
@@ -129,7 +130,7 @@ class DynamoProfilerTests(torch._inductor.test_case.TestCase):
             def fn(x, y):
                 return x @ y
 
-            args = [torch.rand((4, 4), device=GPU_TYPE) for _ in range(2)]
+            args = [torch.rand((4, 4), device=device) for _ in range(2)]
 
             def check_fn():
                 # test_profiling_kernel_names will check this before asserting mm is in the trace.
@@ -153,8 +154,8 @@ class DynamoProfilerTests(torch._inductor.test_case.TestCase):
                     self.assertEqual(event.input_shapes[:3], [[4, 4], [4, 4], [4, 4]])
             self.assertTrue(event_found)
 
-    @unittest.skipIf(not HAS_TRITON, "requires cuda & triton")
-    def test_inductor_profiling_kernel_names_foreach(self):
+    @unittest.skipIf(not HAS_TRITON, "requires triton")
+    def test_inductor_profiling_kernel_names_foreach(self, device):
         with config.patch(
             {"max_autotune": True, "max_autotune_gemm_backends": "TRITON"}
         ):
@@ -162,8 +163,8 @@ class DynamoProfilerTests(torch._inductor.test_case.TestCase):
             def fn(x, y):
                 return torch._foreach_add(x, y)
 
-            x = [torch.rand((4, 4), device=GPU_TYPE) for _ in range(3)]
-            y = [torch.rand((4, 4), device=GPU_TYPE) for _ in range(3)]
+            x = [torch.rand((4, 4), device=device) for _ in range(3)]
+            y = [torch.rand((4, 4), device=device) for _ in range(3)]
 
             args = (x, y)
 
@@ -188,11 +189,11 @@ class DynamoProfilerTests(torch._inductor.test_case.TestCase):
                     )
             self.assertTrue(event_found)
 
-    @unittest.skipIf(not HAS_TRITON, "requires cuda & triton")
+    @unittest.skipIf(not HAS_TRITON, "requires triton")
     @config.patch(
         "compile_threads", 1
     )  # This test monkey patches global variables, which workers don't see
-    def test_inductor_profiling_triton_hooks(self):
+    def test_inductor_profiling_triton_hooks(self, device):
         from triton.compiler import CompiledKernel  # @manual
 
         from torch._inductor.runtime.triton_compat import knobs
@@ -215,8 +216,8 @@ class DynamoProfilerTests(torch._inductor.test_case.TestCase):
         def fn(x, y):
             return torch._foreach_add(x, y)
 
-        x = [torch.rand((4, 4), device=GPU_TYPE) for _ in range(3)]
-        y = [torch.rand((4, 4), device=GPU_TYPE) for _ in range(3)]
+        x = [torch.rand((4, 4), device=device) for _ in range(3)]
+        y = [torch.rand((4, 4), device=device) for _ in range(3)]
 
         args = (x, y)
         fn_opt = torch.compile(fn)
@@ -225,14 +226,11 @@ class DynamoProfilerTests(torch._inductor.test_case.TestCase):
         self.assertTrue(hooks_called["enter"])
         self.assertTrue(hooks_called["exit"])
 
-    @skipIfXpu(
-        msg="TypeError: list indices must be integers or slices, not str, https://github.com/intel/torch-xpu-ops/issues/2335"
-    )
-    @unittest.skipIf(not HAS_TRITON, "requires cuda & triton")
-    def test_pt2_triton_attributes(self):
+    @unittest.skipIf(not HAS_TRITON, "requires triton")
+    @unittest.skipIf(not torch.autograd.kineto_available(), "Kineto is required")
+    def test_pt2_triton_attributes(self, device):
         from torch._inductor.codecache import code_hash
 
-        device = GPU_TYPE
         debug = False  # set to True to get output file
 
         @torchdynamo.optimize("inductor")
@@ -283,31 +281,74 @@ class DynamoProfilerTests(torch._inductor.test_case.TestCase):
 
         def check_triton_event(e) -> None:
             args = e.get("args", {})
-            self.assertNotEqual(args, {}, msg=f"event = {e}")
+            self.assertNotEqual(args, {}, msg=lambda msg: f"{msg}\nevent = {e}")
 
-            self.assertEqual(args["kernel_backend"], "triton", msg=f"event = {e}")
-
-            self.assertTrue("stream" in args, msg=f"event = {e}")
-            self.assertTrue("kernel_file" in args, msg=f"event = {e}")
-            kernel_file = args["kernel_file"]
-            self.assertTrue(os.path.isfile(kernel_file), msg=f"event = {e}")
-
-            self.assertTrue("kernel_hash" in args, msg=f"event = {e}")
             self.assertEqual(
-                args["kernel_hash"], get_hash(kernel_file), msg=f"event = {e}"
+                args["kernel_backend"], "triton", msg=lambda msg: f"{msg}\nevent = {e}"
             )
 
-            self.assertTrue("kernel_kwargs" in args, msg=f"event = {e}")
+            self.assertTrue("stream" in args, msg=lambda msg: f"{msg}\nevent = {e}")
             self.assertTrue(
-                args["kernel_kwargs"].startswith("XBLOCK="), msg=f"event = {e}"
+                "kernel_file" in args, msg=lambda msg: f"{msg}\nevent = {e}"
+            )
+            kernel_file = args["kernel_file"]
+            self.assertTrue(
+                os.path.isfile(kernel_file), msg=lambda msg: f"{msg}\nevent = {e}"
+            )
+
+            self.assertTrue(
+                "kernel_hash" in args, msg=lambda msg: f"{msg}\nevent = {e}"
+            )
+            self.assertEqual(
+                args["kernel_hash"],
+                get_hash(kernel_file),
+                msg=lambda msg: f"{msg}\nevent = {e}",
+            )
+
+            self.assertTrue(
+                "kernel_kwargs" in args, msg=lambda msg: f"{msg}\nevent = {e}"
+            )
+            self.assertTrue(
+                args["kernel_kwargs"].startswith("XBLOCK="),
+                msg=lambda msg: f"{msg}\nevent = {e}",
             )
 
         for e in triton_events:
             check_triton_event(e)
 
-    @unittest.skipIf(not HAS_TRITON, "requires cuda & triton")
+    @unittest.skipIf(not HAS_TRITON, "requires triton")
+    @unittest.skipIf(not torch.autograd.kineto_available(), "Kineto is required")
+    def test_profiler_uses_cached_launcher(self, device):
+        from torch._inductor.runtime.triton_heuristics import CachingAutotuner
+
+        fn = torch.compile(lambda x, y: (x + y).sin().cos())
+        x, y = (torch.rand((4, 4), device=device) for _ in range(2))
+        fn(x, y)
+        with (
+            mock.patch.object(CachingAutotuner, "_pre_launch") as slow_path,
+            torch.profiler.profile(record_shapes=True) as prof,
+        ):
+            fn(x, y)
+        slow_path.assert_not_called()
+
+        with TemporaryFileName(mode="w+") as fname:
+            prof.export_chrome_trace(fname)
+            with open(fname) as f:
+                events = json.load(f)["traceEvents"]
+        ops = {e["args"]["External id"]: e for e in events if e.get("cat") == "cpu_op"}
+        kernels = [e for e in events if e.get("cat") == "kernel"]
+        self.assertTrue(kernels)
+        for kernel in kernels:
+            op = ops[kernel["args"]["External id"]]
+            self.assertTrue(op["name"].startswith("triton_"))
+
+
+class DynamoProfilerTestsCuda(torch._inductor.test_case.TestCase):
+    hw_classification = HardwareClassification.CUDA
+
+    @requires_cuda_and_triton
     def test_cupti_lazy_reinit(self):
-        x, y = (torch.randn(4, 4, device=GPU_TYPE) for _ in range(2))
+        x, y = (torch.randn(4, 4, device="cuda") for _ in range(2))
 
         def fn(x, y):
             return (x + y).sin()
@@ -321,6 +362,10 @@ class DynamoProfilerTests(torch._inductor.test_case.TestCase):
             self.assertEqual("0", os.environ.get("DISABLE_CUPTI_LAZY_REINIT", "0"))
         else:
             self.assertEqual("1", os.environ.get("DISABLE_CUPTI_LAZY_REINIT", "0"))
+
+
+class DynamoProfilerTestsGeneric(torch._inductor.test_case.TestCase):
+    hw_classification = HardwareClassification.GENERIC
 
     @torch._dynamo.config.patch("capture_profiler_record_function", True)
     def test_inductor_remove_profiler_ops(self):
@@ -350,14 +395,21 @@ class DynamoProfilerTests(torch._inductor.test_case.TestCase):
         sin: "f32[10][1]cpu" = torch.ops.aten.sin.default(arg0_1);  arg0_1 = None
         cos: "f32[10][1]cpu" = torch.ops.aten.cos.default(sin);  sin = None
         add: "f32[10][1]cpu" = torch.ops.aten.add.Tensor(cos, 2);  cos = None
-        return (add,)""",  # noqa: B950
+        return (add,)""",
             ignore_comments=True,
             ignore_empty_lines=True,
         )
 
 
+instantiate_device_type_tests(
+    DynamoProfilerTests,
+    globals(),
+    except_for="cpu",
+    allow_xpu=True,
+)
+
+
 if __name__ == "__main__":
     from torch._inductor.test_case import run_tests
 
-    if HAS_GPU_AND_TRITON:
-        run_tests()
+    run_tests()

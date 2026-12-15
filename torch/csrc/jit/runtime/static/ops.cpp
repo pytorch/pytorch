@@ -44,7 +44,7 @@
 C10_DEFINE_bool(
     static_runtime_enable_fast_math,
     true,
-    "If on, static runtime may use use optimizations that cause accuracy loss "
+    "If on, static runtime may use optimizations that cause accuracy loss "
     "vs the jit interpreter")
 
 namespace at::native {
@@ -155,7 +155,7 @@ static at::Tensor& flatten_copy_out(
     shape.push_back(self.sizes()[i]);
   }
   shape.push_back(slice_numel);
-  for (int64_t i = end_dim + 1; i < self.dim(); i++) {
+  for (const auto i : c10::irange(end_dim + 1, self.dim())) {
     shape.push_back(self.sizes()[i]);
   }
   return reshape_copy_out(out, self, shape, false);
@@ -163,7 +163,7 @@ static at::Tensor& flatten_copy_out(
 
 namespace {
 
-// This is annoying and sily, but it's solving a real problem: the
+// This is annoying and silly, but it's solving a real problem: the
 // _MSC_VER version causes an ICE on our old clang5 builds. The
 // non-_MSC_VER version is a syntax error according to MSVC. Use the
 // appropriate version depending on if we're MSVC or not.
@@ -313,7 +313,7 @@ static Tensor& c2_argmin_out(
           // input is a [prev_size, n] tensor.
           // output is a [prev_size,] tensor.
           // Thus, access is contiguous/coalesced.
-          for (int i = 0; i < prev_size; ++i) {
+          for (const auto i : c10::irange(prev_size)) {
             auto v = std::min_element(
                 in_ptr + i * n,
                 in_ptr + (i + 1) * n,
@@ -342,10 +342,10 @@ static Tensor& c2_argmin_out(
 
           std::memset(out_ptr, 0, prev_size * next_size * sizeof(int64_t));
 
-          for (int i = 0; i < prev_size; ++i) {
+          for (const auto i : c10::irange(prev_size)) {
             const scalar_t* cur_in_ptr = in_ptr + i * n * next_size + next_size;
             for (int k = 1; k < n; ++k) {
-              for (int j = 0; j < next_size; ++j) {
+              for (const auto j : c10::irange(next_size)) {
                 int64_t* cur_out_ptr = out_ptr + i * next_size + j;
                 if (less_or_nan(
                         *cur_in_ptr,
@@ -365,7 +365,7 @@ static Tensor& c2_argmin_out(
 }
 
 static at::Tensor& dequantize_copy_out(Tensor& out, const Tensor& self) {
-  if (C10_UNLIKELY(!self.is_quantized())) {
+  if (!self.is_quantized()) [[unlikely]] {
     // fallback to dequantize_cpu equivalent case: make sure out is at::kFloat
     DCHECK(out.scalar_type() == kFloat);
     return at::native::to_copy_out(out, self, false, false, std::nullopt);
@@ -785,8 +785,8 @@ std::vector<at::Tensor> unsqueezeVarStackInputs(
     const int64_t dim) {
   std::vector<at::Tensor> result;
   result.reserve(inputs.size());
-  for (const auto i : c10::irange(inputs.size())) {
-    result.push_back(at::native::unsqueeze(inputs[i], dim));
+  for (const auto& input : inputs) {
+    result.push_back(at::native::unsqueeze(input, dim));
   }
   return result;
 }

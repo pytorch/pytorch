@@ -7,6 +7,7 @@
 #include <ATen/core/ivalue.h>
 #include <ATen/core/jit_type_base.h>
 #include <c10/macros/Macros.h>
+#include <c10/util/ThreadLocal.h>
 #include <test/cpp/jit/test_utils.h>
 #include <torch/csrc/jit/passes/remove_mutation.h>
 #include <torch/csrc/jit/passes/tensorexpr_fuser.h>
@@ -92,13 +93,13 @@ inline c10::AliasAnalysisKind aliasAnalysisFromSchema() {
 template <typename T>
 std::ostream& operator<<(std::ostream& out, const std::vector<T>& list) {
   size_t i = 0;
-  out << "{";
+  out << '{';
   for (auto&& e : list) {
     if (i++ > 0)
       out << ", ";
     out << e;
   }
-  out << "}";
+  out << '}';
   return out;
 }
 
@@ -587,8 +588,8 @@ TEST(SchemaParserTest, TensorListAnnotatedAliasSets) {
 TEST(SchemaParserTest, AnnotatedAliasWithoutBeforeSet) {
   EXPECT_THAT(
       []() { parseSchema("at::foo(Tensor(!) self) -> Tensor"); },
-      ::testing::Throws<std::runtime_error>(::testing::Property(
-          &std::runtime_error::what,
+      ::testing::Throws<c10::Error>(::testing::Property(
+          &c10::Error::what,
           ::testing::HasSubstr("expected ident but found '!' here"))));
 }
 
@@ -1345,6 +1346,162 @@ TEST(RecordFunctionTest, OperatorNameOverload) {
       << "Expected aten::randn to have been called and recorded, but it was not";
   EXPECT_TRUE(operator_names.count("aten::pow.Tensor_Scalar") == 1)
       << "Expected aten::pow.Tensor_Scalar to have been called and recorded, but it was not";
+}
+
+// at::detail::num_callback_sources may count too high, which only costs the
+// slow path, but never too low, which would skip registered callbacks.
+TEST(RecordFunctionTest, CallbackSourceCount) {
+  at::clearCallbacks();
+  auto count = [] { return at::detail::num_callback_sources.load(); };
+  auto callback = [] {
+    return at::RecordFunctionCallback(
+        [](const at::RecordFunction&) -> std::unique_ptr<at::ObserverContext> {
+          return nullptr;
+        });
+  };
+  // The exported version, for code built against older headers, agrees with
+  // the inline one.
+  auto has_step_callbacks = [](bool expected) {
+    const auto scope = at::RecordScope::FUNCTION;
+    EXPECT_EQ(at::getStepCallbacksUnlessEmpty(scope).has_value(), expected);
+    EXPECT_EQ(
+        at::getStepCallbacksUnlessEmptyInline(scope).has_value(), expected);
+  };
+  const auto base = count();
+  EXPECT_GE(base, 0);
+  has_step_callbacks(false);
+
+  // One per global callback.
+  auto g1 = at::addGlobalCallback(callback());
+  auto g2 = at::addGlobalCallback(callback());
+  EXPECT_EQ(count(), base + 2);
+  has_step_callbacks(true);
+  at::removeCallback(g1);
+  EXPECT_EQ(count(), base + 1);
+  at::removeCallback(g2);
+  EXPECT_EQ(count(), base);
+  has_step_callbacks(false);
+
+  // One per thread that has thread-local callbacks.
+  auto t1 = at::addThreadLocalCallback(callback());
+  auto t2 = at::addThreadLocalCallback(callback());
+  EXPECT_EQ(count(), base + 1);
+  has_step_callbacks(true);
+  at::removeCallback(t1);
+  EXPECT_EQ(count(), base + 1);
+  at::removeCallback(t2);
+  EXPECT_EQ(count(), base);
+  has_step_callbacks(false);
+
+  at::addGlobalCallback(callback());
+  at::addThreadLocalCallback(callback());
+  EXPECT_EQ(count(), base + 2);
+  at::clearCallbacks();
+  EXPECT_EQ(count(), base);
+  has_step_callbacks(false);
+
+  // A thread that exits without removing its thread-local callback.
+  std::thread([&] {
+    at::addThreadLocalCallback(callback());
+    EXPECT_EQ(count(), base + 1);
+    has_step_callbacks(true);
+  }).join();
+  EXPECT_EQ(count(), base);
+  has_step_callbacks(false);
+
+  // Thread-local callbacks carried to another thread, which then restores its
+  // own state. Once the main thread drops the callback, only the other
+  // thread's count keeps the counter nonzero, so if it didn't count itself,
+  // operator calls there would skip the callback.
+  static std::atomic<int> op_calls;
+  op_calls = 0;
+  auto handle = at::addThreadLocalCallback(at::RecordFunctionCallback(
+      [](const at::RecordFunction& fn) -> std::unique_ptr<at::ObserverContext> {
+        if (fn.scope() == at::RecordScope::FUNCTION) {
+          ++op_calls;
+        }
+        return nullptr;
+      }));
+  at::ThreadLocalState state;
+  at::removeCallback(handle);
+  EXPECT_EQ(count(), base);
+  std::thread([&] {
+    EXPECT_EQ(count(), base);
+    has_step_callbacks(false);
+    {
+      at::ThreadLocalStateGuard guard(state);
+      EXPECT_EQ(count(), base + 1);
+      has_step_callbacks(true);
+      at::ones({1});
+      EXPECT_GT(op_calls.load(), 0);
+    }
+    EXPECT_EQ(count(), base);
+    has_step_callbacks(false);
+    const int calls = op_calls.load();
+    at::ones({1});
+    EXPECT_EQ(op_calls.load(), calls);
+  }).join();
+  EXPECT_EQ(count(), base);
+}
+
+// A thread_local destroyed after the thread's LocalCallbackManager, as a
+// profiler's state can be at thread exit, can still add or remove callbacks,
+// clear or replace the thread's callbacks, or toggle RecordFunction. Without
+// the destroyed-manager checks, these calls use the destroyed manager. The
+// count check catches clearing or replacing callbacks, which uncounts the
+// thread a second time, and adding a callback on a thread that wasn't counted,
+// which counts it for good. Removing callbacks or toggling RecordFunction reads
+// freed memory, which only valgrind or ASAN reliably catch.
+TEST(RecordFunctionTest, CallbacksAfterLocalManagerDestroyed) {
+#if defined(C10_PREFER_CUSTOM_THREAD_LOCAL_STORAGE)
+  GTEST_SKIP() << "the manager is destroyed after C++ thread_locals";
+#endif
+  at::clearCallbacks();
+  const auto base = at::detail::num_callback_sources.load();
+  EXPECT_GE(base, 0);
+  static std::atomic<int64_t> count_at_exit;
+  count_at_exit = -1;
+  std::thread([] {
+    struct AtExit {
+      std::vector<at::CallbackHandle> handles;
+      ~AtExit() {
+        count_at_exit = at::detail::num_callback_sources.load();
+        for (auto handle : handles) {
+          at::removeCallback(handle);
+        }
+        at::clearThreadLocalCallbacks();
+        at::enableRecordFunction(false);
+        at::set_record_function_tls_(at::RecordFunctionTLS());
+      }
+    };
+    // Constructed before the LocalCallbackManager, so destroyed after it.
+    static thread_local AtExit at_exit;
+    auto callback = at::RecordFunctionCallback(
+        [](const at::RecordFunction&) -> std::unique_ptr<at::ObserverContext> {
+          return nullptr;
+        });
+    at_exit.handles.push_back(at::addThreadLocalCallback(callback));
+    at_exit.handles.push_back(at::addGlobalCallback(callback));
+  }).join();
+  // The manager was destroyed, uncounting the thread, before at_exit; only the
+  // global callback was left.
+  EXPECT_EQ(count_at_exit.load(), base + 1);
+  EXPECT_FALSE(at::hasGlobalCallbacks());
+  EXPECT_EQ(at::detail::num_callback_sources.load(), base);
+
+  std::thread([] {
+    struct AddAtExit {
+      ~AddAtExit() {
+        at::addThreadLocalCallback(at::RecordFunctionCallback(
+            [](const at::RecordFunction&)
+                -> std::unique_ptr<at::ObserverContext> { return nullptr; }));
+      }
+    };
+    static thread_local AddAtExit add_at_exit;
+    // Builds the thread's manager, with no callbacks, after add_at_exit.
+    at::isRecordFunctionEnabled();
+  }).join();
+  EXPECT_EQ(at::detail::num_callback_sources.load(), base);
 }
 
 class TestThreadLocalDebugInfo : public c10::DebugInfoBase {
@@ -2304,12 +2461,12 @@ TEST(InlinedCallStackTest, BlockAnnotation) {
   ASSERT_NE(add_ss.str().find("line 4"), std::string::npos);
   ASSERT_NE(
       add_ss.str().find("return self.A0.forward(x, y, z)"), std::string::npos);
-  ASSERT_NE(add_ss.str().find("return x + y"), std::string::npos);
+  ASSERT_NE(std::move(add_ss).str().find("return x + y"), std::string::npos);
   ASSERT_NE(mul_ss.str().find("line 3"), std::string::npos);
   ASSERT_NE(mul_ss.str().find("line 6"), std::string::npos);
   ASSERT_NE(
       mul_ss.str().find("return self.A0.forward(x, y, z)"), std::string::npos);
-  ASSERT_NE(mul_ss.str().find("return x * y"), std::string::npos);
+  ASSERT_NE(std::move(mul_ss).str().find("return x * y"), std::string::npos);
 }
 
 // NOLINTNEXTLINE(cppcoreguidelines-avoid-non-const-global-variables)
@@ -3157,6 +3314,11 @@ TEST_F(Composed, ComposedOp) {
 }
 
 TEST(ConstantPropagation, CustomClassesCanBePropagated) {
+#if defined(__aarch64__) || defined(_M_ARM64)
+  // See https://github.com/pytorch/pytorch/issues/178522.
+  GTEST_SKIP()
+      << "Skipping ConstantPropagation.CustomClassesCanBePropagated on AArch64.";
+#endif
 #ifdef USE_PYTORCH_QNNPACK
   const auto src = R"IR(
     graph():

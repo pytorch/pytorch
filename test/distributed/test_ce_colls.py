@@ -1,16 +1,21 @@
 # Owner(s): ["oncall: distributed"]
 import sys
-from typing import Optional
 
 import torch
 import torch.distributed as dist
 import torch.distributed._symmetric_memory as symm_mem
+from torch.testing._internal.common_device_type import instantiate_device_type_tests
 from torch.testing._internal.common_distributed import (
     MultiProcContinuousTest,
     requires_nccl_version,
     skip_if_lt_x_gpu,
+    skip_if_rocm_ver_atleast_multiprocess,
 )
-from torch.testing._internal.common_utils import requires_cuda_p2p_access, run_tests
+from torch.testing._internal.common_utils import (
+    HardwareClassification,
+    requires_cuda_p2p_access,
+    run_tests,
+)
 
 
 if not dist.is_available() or not dist.is_nccl_available():
@@ -24,12 +29,14 @@ if not dist.is_available() or not dist.is_nccl_available():
 @requires_nccl_version((2, 28), "Need NCCL 2.28+ for CE collectives")
 @requires_cuda_p2p_access()
 class NCCLCopyEngineCollectives(MultiProcContinuousTest):
+    hw_classification = HardwareClassification.CUDA
+
     @classmethod
-    def backend_str(cls) -> Optional[str]:
+    def backend_str(cls, device) -> str | None:
         return "nccl"
 
     @classmethod
-    def opts(cls) -> Optional[dist.ProcessGroupNCCL.Options]:
+    def opts(cls) -> dist.ProcessGroupNCCL.Options | None:
         # Enable Zero-CTA policy for CE collectives
         opts = dist.ProcessGroupNCCL.Options()
         opts.config.cta_policy = dist.ProcessGroupNCCL.NCCL_CTA_POLICY_ZERO
@@ -56,12 +63,12 @@ class NCCLCopyEngineCollectives(MultiProcContinuousTest):
             ],
             record_shapes=True,
             with_stack=True,
-            with_modules=True,
         )
         return group_name, prof
 
     @skip_if_lt_x_gpu(2)
-    def test_ce_allgather(self):
+    @skip_if_rocm_ver_atleast_multiprocess([7, 14])
+    def test_ce_allgather(self, device):
         group_name, prof = self._init()
         dtype = torch.float
         numel = 1024 * 1024 * 32
@@ -86,14 +93,14 @@ class NCCLCopyEngineCollectives(MultiProcContinuousTest):
 
         with prof:
             # SM
-            dist.all_gather_into_tensor(out_golden, inp_golden)
+            dist.all_gather_single(out_golden, inp_golden)
             # CE + async
-            work = dist.all_gather_into_tensor(out, inp, async_op=True)
+            work = dist.all_gather_single(out, inp, async_op=True)
             work.wait()
             # CE + side stream
             stream.wait_stream(current_stream)
             with torch.cuda.stream(stream):
-                dist.all_gather_into_tensor(out2, inp)
+                dist.all_gather_single(out2, inp)
 
             prof.step()
 
@@ -104,7 +111,8 @@ class NCCLCopyEngineCollectives(MultiProcContinuousTest):
         #     prof.export_chrome_trace("test_ce_allgather.json")
 
     @skip_if_lt_x_gpu(2)
-    def test_ce_alltoall(self):
+    @skip_if_rocm_ver_atleast_multiprocess([7, 14])
+    def test_ce_alltoall(self, device):
         group_name, prof = self._init()
         dtype = torch.float
         numel = 1024 * 1024 * self.world_size
@@ -140,6 +148,8 @@ class NCCLCopyEngineCollectives(MultiProcContinuousTest):
         self.assertEqual(out, out_golden)
         self.assertEqual(out2, out_golden)
 
+
+instantiate_device_type_tests(NCCLCopyEngineCollectives, globals(), only_for="cuda")
 
 if __name__ == "__main__":
     run_tests()

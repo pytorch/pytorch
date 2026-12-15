@@ -20,6 +20,32 @@ Observed Exceptions:
     - Special handling for StopIteration, LookupError, etc.
     - Exception state management during compilation
 
+    When an exception is raised inside a ``torch.compile`` region,
+    TorchDynamo does **not** immediately propagate it to the caller.
+    Instead, Dynamo symbolically traces the exception so that
+    ``try``/``except`` blocks inside the compiled function can be
+    captured in the FX graph and reasoned about statically.
+
+    Common Python exception types are wrapped in ``ObservedException``
+    subclasses (e.g. ``StopIteration`` → ``ObservedUserStopIteration``,
+    ``KeyError`` → ``ObservedKeyError``).  The full mapping is defined in
+    ``observed_exception_map``.  For exception types not present in that
+    map, :func:`get_dynamo_observed_exception` creates a new
+    ``ObservedException`` subclass dynamically at tracing time.
+
+    If an observed exception is **not caught** inside the compiled region
+    it propagates out and is re-raised as the original exception type in
+    eager mode, preserving the original traceback for the user.
+
+    .. note::
+        This behaviour means that exception-based control flow (e.g.
+        ``StopIteration`` from a custom iterator, ``KeyError`` from a
+        dict access) is generally supported inside ``torch.compile``
+        regions.  However, raising or catching exceptions that depend on
+        *data-dependent* conditions may still cause a graph break because
+        Dynamo cannot statically determine which branch will be taken at
+        compile time.
+
 Error Formatting:
     - Stack trace filtering and formatting
     - Error message augmentation
@@ -29,24 +55,28 @@ Error Formatting:
 import json
 import logging
 import re
+import sys
 import textwrap
+import types
 import typing
 from enum import auto, Enum
 from functools import lru_cache
 from pathlib import Path
-from traceback import extract_stack, format_exc, format_list, FrameSummary, StackSummary
-from typing import Any, NoReturn, Optional, TYPE_CHECKING
+from traceback import format_exc, format_list, FrameSummary, StackSummary
+from typing import Any, NoReturn, TYPE_CHECKING
 
 import torch._guards
 from torch._utils_internal import get_file_path_2
 
 from . import config
+from ._source_range_format import format_source_range
 from .utils import counters
 
 
 if TYPE_CHECKING:
-    import types
+    from collections.abc import Mapping, Sequence
 
+    from torch._dynamo.variables import VariableTracker
     from torch._guards import CompileId
 
     from .output_graph import DynamoTracerOutput
@@ -66,6 +96,49 @@ log = logging.getLogger(__name__)
 graph_breaks_log = torch._logging.getArtifactLogger(__name__, "graph_breaks")
 
 
+_EXCEPTION_STATE_ATTRS_TO_DROP = frozenset(
+    (
+        "_torch_dynamo_tracer_output",
+        "first_useful_frame",
+        "frame_exec_strategy",
+    )
+)
+
+
+class _SerializedException(RuntimeError):
+    _dynamo_original_exception_type: str
+
+    def __init__(self, exc: BaseException) -> None:
+        super().__init__(str(exc))
+        self._dynamo_original_exception_type = (
+            f"{type(exc).__module__}.{type(exc).__qualname__}"
+        )
+
+
+def _safe_inner_exception(exc: BaseException) -> _SerializedException:
+    return _SerializedException(exc)
+
+
+def _safe_exception_state(state: Mapping[str, object]) -> dict[str, object]:
+    result: dict[str, object] = {}
+    for name, value in state.items():
+        if name in _EXCEPTION_STATE_ATTRS_TO_DROP or isinstance(value, types.FrameType):
+            result[name] = None
+        elif name == "inner_exception" and isinstance(value, BaseException):
+            result[name] = _safe_inner_exception(value)
+        else:
+            result[name] = value
+    return result
+
+
+def _reconstruct_torch_dynamo_exception(
+    exc_type: type[TorchDynamoException], args: tuple[object, ...]
+) -> TorchDynamoException:
+    exc = exc_type.__new__(exc_type)
+    BaseException.__init__(exc, *args)
+    return exc
+
+
 class TorchDynamoException(RuntimeError):
     """Base exception class for all TorchDynamo-specific exceptions.
 
@@ -76,12 +149,32 @@ class TorchDynamoException(RuntimeError):
             instead of the default behavior. This allows exceptions to signal specific
             execution strategies (e.g., SKIP, RUN_ONLY) without requiring separate
             exception types for control flow.
+        apply_to_code: Whether frame_exec_strategy should be cached on the code
+            object and applied to future invocations. If frame_exec_strategy is
+            unset, False requests a non-cached SKIP/DEFAULT strategy while True
+            uses normal exception handling. If it is set, the supplied strategy
+            is either cached or limited to the current invocation accordingly.
     """
 
-    def __init__(self, *args: Any, **kwargs: Any) -> None:
+    def __init__(self, *args: object, **kwargs: object) -> None:
         super().__init__(*args, **kwargs)
-        self._torch_dynamo_tracer_output: Optional[DynamoTracerOutput] = None
+        self._torch_dynamo_tracer_output: DynamoTracerOutput | None = None
         self.frame_exec_strategy: FrameExecStrategy | None = None
+        self.apply_to_code = True
+
+    def __reduce__(self) -> tuple[object, ...]:
+        return (
+            _reconstruct_torch_dynamo_exception,
+            (type(self), self.args),
+            self.__getstate__(),
+        )
+
+    def __getstate__(self) -> dict[str, object]:
+        return _safe_exception_state(self.__dict__)
+
+    def __setstate__(self, state: Mapping[str, object] | None, /) -> None:
+        if state is not None:
+            self.__dict__.update(state)
 
 
 class InternalTorchDynamoError(TorchDynamoException):
@@ -92,10 +185,19 @@ class ResumePrologueTracingError(TorchDynamoException):
     pass
 
 
-class RestartAnalysis(TorchDynamoException):
-    restart_reason: Optional[str]
+class CompileOnOneRankUnsupported(TorchDynamoException):
+    """Something a rank-portable graph cannot express under compile_on_one_rank.
 
-    def __init__(self, *args: Any, restart_reason: Optional[str] = None) -> None:
+    Deliberately not a graph break. Breaking out drops the frame back to eager,
+    which silently forfeits the rank-portability the feature was turned on for, so
+    these propagate whether or not graph breaks are allowed.
+    """
+
+
+class RestartAnalysis(TorchDynamoException):
+    restart_reason: str | None
+
+    def __init__(self, *args: object, restart_reason: str | None = None) -> None:
         self.restart_reason = restart_reason
         super().__init__(*args)
 
@@ -108,6 +210,14 @@ class AutogradGradRestartAnalysis(RestartAnalysis):
     """Raised when autograd.grad consumed grad_fns that are returned.
 
     On restart, autograd.grad will graph break instead of being traced.
+    """
+
+
+class RequiresGradRestartAnalysis(RestartAnalysis):
+    """Raised when a source-less requires_grad_() intermediate leaks as output.
+
+    On restart, requires_grad_() will graph break instead of being traced,
+    preserving partial acceleration for code before the call.
     """
 
 
@@ -143,10 +253,15 @@ class TorchRuntimeError(TorchDynamoException):
 
 
 class InvalidBackend(TorchDynamoException):
-    def __init__(self, name: str) -> None:
-        super().__init__(
-            f"Invalid backend: {name!r}, see `torch._dynamo.list_backends()` for available backends."
+    def __init__(self, name: str, suggestions: list[str] | None = None) -> None:
+        msg = f"Invalid backend: {name!r}"
+        msg += (
+            f", did you mean: {', '.join(map(repr, suggestions))}?"
+            if suggestions
+            else "."
         )
+        msg += " See `torch._dynamo.list_backends()` for available backends."
+        super().__init__(msg)
 
 
 class ResetRequired(TorchDynamoException):
@@ -163,7 +278,10 @@ class ResetRequired(TorchDynamoException):
 
 class ShortenTraceback(TorchDynamoException):
     def __init__(
-        self, *args: Any, first_useful_frame: Optional[types.FrameType], **kwargs: Any
+        self,
+        *args: object,
+        first_useful_frame: types.FrameType | None,
+        **kwargs: object,
     ) -> None:
         super().__init__(*args, **kwargs)
         self.first_useful_frame = first_useful_frame
@@ -174,18 +292,19 @@ class ShortenTraceback(TorchDynamoException):
             return self
         while tb.tb_frame is not self.first_useful_frame:
             tb = tb.tb_next
-            assert tb is not None, "internal error, please report a bug"
+            if tb is None:
+                raise AssertionError("internal error, please report a bug")
         return self.with_traceback(tb)
 
 
 class BackendCompilerFailed(ShortenTraceback):
     def __init__(
         self,
-        backend_fn: Any,
+        backend_fn: object,
         inner_exception: Exception,
-        first_useful_frame: Optional[types.FrameType],
+        first_useful_frame: types.FrameType | None,
     ) -> None:
-        self.backend_name = getattr(backend_fn, "__name__", "?")
+        self.backend_name: str = getattr(backend_fn, "__name__", "?")
         self.inner_exception = inner_exception
         msg = f"backend={self.backend_name!r} raised:\n{type(inner_exception).__name__}: {inner_exception}"
         super().__init__(msg, first_useful_frame=first_useful_frame)
@@ -204,8 +323,10 @@ class Unsupported(TorchDynamoException):
         gb_type: str = "",
         skip_frame: bool = False,
         *,
-        case_name: Optional[str] = None,
+        case_name: str | None = None,
         real_stack: StackSummary | None = None,
+        preserve_skip_frame_after_inline: bool = False,
+        apply_to_code: bool = True,
     ) -> None:
         super().__init__(msg)
         if not real_stack:
@@ -213,13 +334,16 @@ class Unsupported(TorchDynamoException):
         self.real_stack = real_stack
         self.msg = msg
         self.skip_frame = skip_frame
-        self.category: Optional[str] = None
+        self.preserve_skip_frame_after_inline = preserve_skip_frame_after_inline
+        self.apply_to_code = apply_to_code
+        self.category: str | None = None
         self.add_to_stats()
         self.gb_type: str | None = gb_type
         self.logged = False
 
     def remove_from_stats(self) -> None:
-        assert self.category is not None
+        if self.category is None:
+            raise AssertionError("category must be set before removing from stats")
         counters[self.category][self.msg] -= 1
         if counters[self.category][self.msg] <= 0:
             del counters[self.category][self.msg]
@@ -259,9 +383,9 @@ class UserErrorType(Enum):
     UNSUPPORTED_ALIASED_MUTATED_DYNAMIC_INPUTS = auto()
 
 
-class UserError(Unsupported):
+class UserError(TorchDynamoException):
     def __init__(
-        self, error_type: UserErrorType, msg: str, case_name: Optional[str] = None
+        self, error_type: UserErrorType, msg: str, case_name: str | None = None
     ) -> None:
         """
         Type of errors that would be valid in Eager, but not supported in TorchDynamo.
@@ -272,14 +396,20 @@ class UserError(Unsupported):
         case_name: (Optional) Unique name (snake case) for the usage example in exportdb.
         """
         if case_name is not None:
-            assert isinstance(case_name, str)
+            if not isinstance(case_name, str):
+                raise AssertionError(f"case_name must be a str, got {type(case_name)}")
             if msg.endswith("."):
                 msg += " "
             else:
                 msg += "\n"
             msg += exportdb_error_message(case_name)
-        super().__init__(msg, case_name if case_name else "UserError")
+        super().__init__(msg)
+        self.real_stack = torch._guards.TracingContext.extract_stack()
+        self.skip_frame = False
+        self.preserve_skip_frame_after_inline = False
+        self.logged = False
         self.error_type = error_type
+        self.msg = msg
         self.message = msg
 
 
@@ -309,10 +439,6 @@ class UncapturedHigherOrderOpError(TorchDynamoException):
         )
 
 
-class IncorrectUsage(Exception):
-    pass
-
-
 # TODO: I'm a little uncertain about what error classification we should have
 # for this.  This is potentially a user error, but regressions in
 # specialization in PyTorch proper could also trigger this problem
@@ -327,7 +453,7 @@ class PackageError(TorchDynamoException):
 class ObservedException(TorchDynamoException):
     # An exception observed during the tracing. This exception is used by Dynamo to handle exceptions.
     def __init__(
-        self, *args: Any, real_stack: Optional[StackSummary] = None, **kwargs: Any
+        self, *args: object, real_stack: StackSummary | None = None, **kwargs: object
     ) -> None:
         super().__init__(*args, **kwargs)
         self.real_stack: StackSummary = (
@@ -339,12 +465,14 @@ class ObservedException(TorchDynamoException):
 
 class ObservedUserStopIteration(ObservedException):
     # An UserStopIteration exception observed during the Dynamo tracing (e.g Dynamo tracing __next__)
-    value: Optional[Any]
+    # Preserve CPython's value attribute for external inspection; Dynamo tracks the
+    # symbolic payload separately through ExceptionVariable.args.
+    value: object | None
 
     # Reference `StopIteration_init` in CPython
     # https://github.com/python/cpython/blob/3.11/Objects/exceptions.c#L568-L584
     def __init__(
-        self, *args: Any, real_stack: Optional[StackSummary] = None, **kwargs: Any
+        self, *args: object, real_stack: StackSummary | None = None, **kwargs: object
     ) -> None:
         super().__init__("unhandled `raise StopIteration`", real_stack=real_stack)
         if len(args) > 0:
@@ -391,6 +519,10 @@ class ObservedTypeError(ObservedException):
     pass
 
 
+class FakeTensorObservedException(ObservedException):
+    pass
+
+
 observed_exception_map = {
     StopIteration: ObservedUserStopIteration,
     LookupError: ObservedLookupError,
@@ -404,13 +536,35 @@ observed_exception_map = {
 }
 
 
+class UnhandledDescriptorError(NotImplementedError):
+    """Raised by object_generic_getattr when a descriptor type is not
+    recognized by _resolve_descriptor_get.  Subclasses NotImplementedError
+    so callers that catch NotImplementedError (e.g., generic_getattr's
+    graph-break fallback) still work, but callers that want to
+    distinguish unhandled descriptors from other NotImplementedErrors can
+    catch this specifically.
+    """
+
+
+class TritonUnavailableError(RuntimeError):
+    """
+    Raised by DeviceInterface.raise_if_triton_unavailable to signal that a
+    device cannot run Triton (e.g. no Triton backend was built for it).
+
+    Subclasses RuntimeError so existing callers that catch RuntimeError keep
+    working, while callers that only want to react to Triton unavailability -
+    such as has_triton() - can catch this specific type instead of swallowing
+    every RuntimeError, which would hide unrelated bugs.
+    """
+
+
 def get_dynamo_observed_exception(exc_type: type[Exception]) -> type[ObservedException]:
     if exc_type not in observed_exception_map:
         name = getattr(exc_type, "__name__", str(exc_type))
         observed_exception_map[exc_type] = type(  # type: ignore[assignment]
             f"Observed{name}Error", (ObservedException,), {}
         )
-    # pyrefly: ignore [bad-index, index-error]
+    # pyrefly: ignore [bad-index]
     return observed_exception_map[exc_type]
 
 
@@ -418,27 +572,62 @@ def raise_observed_exception(
     exc_type: type[Exception],
     tx: InstructionTranslatorBase,
     *,
-    args: Optional[list[Any]] = None,
-    kwargs: Optional[dict[str, Any]] = None,
+    args: Sequence[object] | None = None,
+    kwargs: dict[str, VariableTracker] | None = None,
 ) -> NoReturn:
-    from .symbolic_convert import ExceptionVals
+    from .variables.base import VariableTracker
     from .variables.builder import SourcelessBuilder
+
+    if args:
+        # Callers commonly forward a real exception's .args, whose members are
+        # not all strings (TypeError("msg", 42)). Anything that is not already
+        # a VariableTracker has to be wrapped, or it reaches the VT machinery raw.
+        args_ = [
+            arg
+            if isinstance(arg, VariableTracker)
+            else SourcelessBuilder.create(tx, arg)
+            for arg in args
+        ]
+    else:
+        args_: list[VariableTracker] = []
 
     # CPython here raises an exception. Since there is no python code, we have to manually setup the exception
     # stack and raise the exception.
     exception_vt = SourcelessBuilder.create(tx, exc_type).call_function(
-        tx,  # pyrefly: ignore[bad-argument-type]
-        [SourcelessBuilder.create(tx, a) for a in args] if args else [],
-        kwargs or {},
+        tx, args_, kwargs or {}
     )
-    assert isinstance(exception_vt, ExceptionVals)
-    tx._attach_traceback_to_exception(exception_vt)
-    tx.exn_vt_stack.set_current_exception(exception_vt)  # type: ignore[arg-type]
-    raised_exc = get_dynamo_observed_exception(exc_type)
-    # Store the original exception arguments for better error messages
-    if args:
-        raise raised_exc(*args)
-    raise raised_exc
+    tx.do_raise(exception_vt, None)
+
+
+def raise_attribute_error(tx: InstructionTranslatorBase, msg: str) -> NoReturn:
+    """Raise an AttributeError as an observed exception during tracing."""
+    raise_observed_exception(AttributeError, tx, args=[msg])
+
+
+def raise_type_error(tx: InstructionTranslatorBase, msg: str) -> NoReturn:
+    """Raise a TypeError as an observed exception during tracing."""
+    raise_observed_exception(TypeError, tx, args=[msg])
+
+
+def raise_value_error(tx: InstructionTranslatorBase, msg: str) -> NoReturn:
+    """Raise a ValueError as an observed exception during tracing."""
+    raise_observed_exception(ValueError, tx, args=[msg])
+
+
+def raise_name_error(tx: InstructionTranslatorBase, name: str) -> NoReturn:
+    """Raise a NameError as an observed exception during tracing.
+
+    `kwargs` keeps the built exception's `.name` set to `name`, matching what
+    CPython sets; test_exceptions.py asserts it.
+    """
+    from .variables import ConstantVariable
+
+    raise_observed_exception(
+        NameError,
+        tx,
+        args=[f"name '{name}' is not defined"],
+        kwargs={"name": ConstantVariable.create(name)},
+    )
 
 
 def handle_observed_exception(tx: Any) -> None:
@@ -487,6 +676,7 @@ def unimplemented_with_warning(
     context: str,
     explanation: str,
     hints: list[str],
+    log_warning: bool = True,
 ) -> NoReturn:
     # This function calls unimplemented internally and eventually graph breaks
     # or falls to eager. unimplemented itself does not print any user warnings,
@@ -494,7 +684,8 @@ def unimplemented_with_warning(
     # encountered in the torch.compile stack which is worth showing as warning
     # to the user. For example, if AOT Autograd backend fails with a fake tensor
     # exception, its ok to fallback to eager but not silently. Here, we can use
-    # this function to log the message and the stack trace.
+    # this function to log the message and the stack trace. Callers can disable
+    # the user warning while keeping structured/debug graph-break logging.
     graph_break_msg = format_error_msg_verbose(e, code)
     torch._logging.trace_structured(
         "artifact",
@@ -513,7 +704,7 @@ def unimplemented_with_warning(
         explanation=explanation,
         hints=hints,
         from_exc=e,
-        log_warning=True,
+        log_warning=log_warning,
     )
 
 
@@ -570,7 +761,7 @@ def _load_gb_type_to_gb_id_map() -> dict[str, Any]:
     return mapping
 
 
-def get_gbid_documentation_link(gb_type: str) -> Optional[str]:
+def get_gbid_documentation_link(gb_type: str) -> str | None:
     """
     Retrieves the GBID documentation link for a given graph break type.
 
@@ -606,6 +797,8 @@ def unimplemented(
     from_exc: Any = _NOTHING,
     log_warning: bool = False,
     skip_frame: bool = False,
+    preserve_skip_frame_after_inline: bool = False,
+    apply_to_code: bool = True,
 ) -> NoReturn:
     """
     Called within dynamo to cause a graph break.
@@ -615,29 +808,39 @@ def unimplemented(
         context: Developer context for the graph break. It can contain tracing context/dynamic strings.
         explanation: User-facing context-dependent explanation for the graph break. Can be dynamic.
         hints: List of user-facing hints for the graph break.
+        preserve_skip_frame_after_inline: Keep skip_frame=True if this graph break
+                 is raised from an inlined function and bubbles to the parent frame.
+        apply_to_code: Cache the resulting frame execution strategy on the code object.
     """
 
     msg = format_graph_break_message(gb_type, context, explanation, hints)
 
     if log_warning:
         log.warning(msg)
+    options: dict[str, Any] = {
+        "preserve_skip_frame_after_inline": preserve_skip_frame_after_inline,
+        "apply_to_code": apply_to_code,
+    }
     if from_exc is not _NOTHING:
         past_real_stack = None
         if hasattr(from_exc, "real_stack"):
             past_real_stack = from_exc.real_stack
-        if isinstance(from_exc, Unsupported):
+        options["real_stack"] = past_real_stack
+        if isinstance(from_exc, (Unsupported, StepUnsupported)):
             msg = f"{from_exc.msg}\n\n*** While handling this graph break, another graph break occurred: ***\n\n{msg}"
-            raise Unsupported(msg, gb_type, skip_frame, real_stack=past_real_stack)
-        raise Unsupported(
-            msg, gb_type, skip_frame, real_stack=past_real_stack
-        ) from from_exc
-    raise Unsupported(msg, gb_type, skip_frame)
+        if isinstance(from_exc, Unsupported):
+            # noqa: GB_REGISTRY
+            raise Unsupported(msg, gb_type, skip_frame, **options)
+        # noqa: GB_REGISTRY
+        raise Unsupported(msg, gb_type, skip_frame, **options) from from_exc
+    # noqa: GB_REGISTRY
+    raise Unsupported(msg, gb_type, skip_frame, **options)
 
 
 # KeyError has special handling for its args
 # see https://github.com/python/cpython/blob/3.11/Objects/exceptions.c#L2534 for details
 class KeyErrorMsg:
-    def __init__(self, value: Any) -> None:
+    def __init__(self, value: object) -> None:
         self.value = value
 
     def __str__(self) -> str:
@@ -660,14 +863,12 @@ def augment_exc_message_with_hop_name(exc: Exception, msg: str) -> str:
 
 
 def augment_exc_message(exc: Exception, msg: str = "\n", export: bool = False) -> None:
-    import traceback
-
     exc.innermost_user_frame_summary = None  # type: ignore[attr-defined]
 
     real_stack = get_real_stack(exc)
     if real_stack is not None and len(real_stack) > 0:
         exc.innermost_user_frame_summary = real_stack[-1]  # type: ignore[attr-defined]
-        msg += f"\nfrom user code:\n {''.join(traceback.format_list(real_stack))}"
+        msg += f"\nfrom user code:\n {format_user_stack(real_stack)}"
 
     if config.replay_record_enabled and hasattr(exc, "record_filename"):
         msg += (
@@ -675,9 +876,15 @@ def augment_exc_message(exc: Exception, msg: str = "\n", export: bool = False) -
  torch._dynamo.replay('{exc.record_filename}').\n"
         )
 
-    if not config.verbose and hasattr(exc, "real_stack"):
+    show_verbose_hint = real_stack is not None or isinstance(exc, ShortenTraceback)
+    if not config.verbose and show_verbose_hint:
+        stack_trace = (
+            "the full Dynamo stack trace"
+            if isinstance(exc, ShortenTraceback)
+            else "the internal stack trace"
+        )
         msg += (
-            "\nSet TORCHDYNAMO_VERBOSE=1 for the internal stack trace "
+            f"\nSet TORCHDYNAMO_VERBOSE=1 for {stack_trace} "
             "(please do this especially if you're reporting a bug to PyTorch). "
             'For even more developer context, set TORCH_LOGS="+dynamo"\n'
         )
@@ -708,9 +915,71 @@ def augment_exc_message(exc: Exception, msg: str = "\n", export: bool = False) -
         exc.args = (new_msg,) + exc.args[1:]
 
 
+_MAX_USER_STACK_SOURCE_LINES = 5
+
+
+def _format_frame_summary(frame: FrameSummary) -> str:
+    lineno = frame.lineno
+    colno = getattr(frame, "colno", None)
+    end_colno = getattr(frame, "end_colno", None)
+    end_lineno = getattr(frame, "end_lineno", None)
+    if end_lineno is None:
+        end_lineno = lineno
+
+    line_count = (
+        end_lineno - lineno + 1
+        if lineno is not None and end_lineno is not None
+        else None
+    )
+    if (
+        lineno is not None
+        and colno is not None
+        and end_colno is not None
+        and line_count is not None
+        and 1 <= line_count <= _MAX_USER_STACK_SOURCE_LINES
+        and (end_lineno != lineno or end_colno > colno)
+    ):
+        source_range = format_source_range(
+            frame.filename,
+            lineno,
+            end_lineno,
+            colno,
+            end_colno,
+            function_name=frame.name,
+        )
+        if source_range:
+            header = f'  File "{frame.filename}", line {lineno}, in {frame.name}\n'
+            source_range = textwrap.dedent(source_range).rstrip("\n")
+            return header + textwrap.indent(source_range, "    ") + "\n"
+
+    if line_count is not None and line_count > _MAX_USER_STACK_SOURCE_LINES:
+        # Keep the fallback bounded and avoid markers that bypass our display-width
+        # handling.
+        frame = FrameSummary(
+            frame.filename,
+            frame.lineno,
+            frame.name,
+            line=frame.line,
+        )
+    return "".join(format_list([frame]))
+
+
+class _UserStackSummary(StackSummary):
+    def format_frame_summary(self, frame_summary: FrameSummary, **kwargs: Any) -> str:
+        return _format_frame_summary(frame_summary)
+
+
+def format_user_stack(stack: StackSummary | list[FrameSummary]) -> str:
+    summary = _UserStackSummary()
+    # StackSummary.from_list() normalizes any legacy tuple entries, but it
+    # constructs StackSummary directly rather than preserving subclasses.
+    summary.extend(StackSummary.from_list(stack))
+    return "".join(summary.format())
+
+
 def get_exc_message(
     e: Exception, compile_id: CompileId
-) -> tuple[Optional[str], Optional[int]]:
+) -> tuple[str | None, int | None]:
     filename = None
     lineno = None
     if e.innermost_user_frame_summary is not None:  # type: ignore[attr-defined]
@@ -720,13 +989,49 @@ def get_exc_message(
     return filename, lineno
 
 
+def _extract_stack_with_positions() -> StackSummary:
+    # traceback.extract_stack() does not populate colno/end_colno on
+    # FrameSummary, even though the data is available on live frames via
+    # f_lasti + co_positions(). This means traceback.format_list() never
+    # renders caret annotations for stacks captured this way. We do it
+    # manually here so that "stack above dynamo" frames get carets.
+    stack = StackSummary()
+    frame = sys._getframe(1)
+    while frame is not None:
+        code = frame.f_code
+        kwargs: dict[str, Any] = {}
+        lineno = frame.f_lineno
+        if frame.f_lasti >= 0:
+            positions = list(code.co_positions())
+            idx = frame.f_lasti // 2
+            if idx < len(positions):
+                start_lineno, end_lineno, colno, end_colno = positions[idx]
+                if start_lineno is not None:
+                    lineno = start_lineno
+                kwargs["end_lineno"] = end_lineno
+                kwargs["colno"] = colno
+                kwargs["end_colno"] = end_colno
+        stack.append(
+            FrameSummary(
+                code.co_filename,
+                lineno,
+                code.co_name,
+                lookup_line=False,
+                **kwargs,
+            )
+        )
+        frame = frame.f_back
+    stack.reverse()
+    return stack
+
+
 def get_stack_above_dynamo() -> StackSummary:
-    return filter_stack(extract_stack())
+    return filter_stack(_extract_stack_with_positions())
 
 
 def get_real_stack(
-    exc: Exception, frame: Optional[DynamoFrameType] = None
-) -> Optional[StackSummary]:
+    exc: Exception, frame: DynamoFrameType | None = None
+) -> StackSummary | None:
     real_stack = getattr(exc, "real_stack", None)
     if real_stack is None:
         return None
@@ -773,13 +1078,13 @@ def filter_stack(stack: StackSummary) -> StackSummary:
     return user_stack
 
 
-def remove_resume_prefix(name: str) -> Optional[str]:
+def remove_resume_prefix(name: str) -> str:
     from .resume_execution import TORCH_DYNAMO_RESUME_IN_PREFIX
 
     match = re.match(f"{TORCH_DYNAMO_RESUME_IN_PREFIX}_(\\w+)_at_\\d+", name)
     if match:
         return match.group(1)
-    return None
+    return name
 
 
 def collapse_resume_frames(stack: StackSummary | list[FrameSummary]) -> StackSummary:
@@ -811,6 +1116,7 @@ def collapse_resume_frames(stack: StackSummary | list[FrameSummary]) -> StackSum
             new_stack[-1] = frame
             frame.name = name
         else:
+            frame.name = name
             new_stack.append(frame)
 
     return new_stack
@@ -819,8 +1125,8 @@ def collapse_resume_frames(stack: StackSummary | list[FrameSummary]) -> StackSum
 def format_error_msg_verbose(
     exc: Exception,
     code: types.CodeType,
-    record_filename: Optional[str] = None,
-    frame: Optional[DynamoFrameType] = None,
+    record_filename: str | None = None,
+    frame: DynamoFrameType | None = None,
 ) -> str:
     msg = (
         f"WON'T CONVERT {code.co_name} {code.co_filename} line {code.co_firstlineno}\n"
@@ -836,7 +1142,7 @@ def format_error_msg_verbose(
             + "=" * 10
             + "\n\n"
         )
-        msg += "".join(format_list(real_stack))
+        msg += format_user_stack(real_stack)
         msg += "\n"
         msg += "=" * 10
 
@@ -851,7 +1157,7 @@ def format_frame_info(code: types.CodeType) -> str:
     )
 
 
-def format_skip_frame_message(code: Optional[types.CodeType], reason: str) -> str:
+def format_skip_frame_message(code: types.CodeType | None, reason: str) -> str:
     if code is not None:
         frame_info = format_frame_info(code)
         return (
@@ -868,8 +1174,8 @@ def format_skip_frame_message(code: Optional[types.CodeType], reason: str) -> st
 def format_error_msg(
     exc: Exception,
     code: types.CodeType,
-    record_filename: Optional[str] = None,
-    frame: Optional[DynamoFrameType] = None,
+    record_filename: str | None = None,
+    frame: DynamoFrameType | None = None,
 ) -> str:
     if config.verbose:
         return format_error_msg_verbose(exc, code, record_filename, frame)

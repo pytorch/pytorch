@@ -4,7 +4,7 @@ import functools
 import itertools
 import operator
 from collections.abc import Callable, Iterable, Sequence
-from typing import cast, Optional, TypeAlias, TypeVar, Union
+from typing import Any, cast, TypeAlias, TypeVar
 
 import torch
 from torch._prims_common import DimsSequenceType, DimsType
@@ -22,6 +22,7 @@ from torch.distributed.tensor._op_schema import (
 )
 from torch.distributed.tensor.device_mesh import DeviceMesh
 from torch.distributed.tensor.placement_types import (
+    _is_shard_like,
     _StridedShard,
     Partial,
     Placement,
@@ -32,9 +33,9 @@ from torch.distributed.tensor.placement_types import (
 
 def _get_registration_wrapper(
     registration_fn,
-    op: Union[torch._ops.OpOverload, list[torch._ops.OpOverload]],
-    schema_info: Optional[RuntimeSchemaInfo],
-    arg_names_that_require_specializing_cache_strategy: Optional[list[str]],
+    op: torch._ops.OpOverload | list[torch._ops.OpOverload],
+    schema_info: RuntimeSchemaInfo | None,
+    arg_names_that_require_specializing_cache_strategy: list[str] | None,
 ):
     def wrapper(impl):
         overloads = op if isinstance(op, list) else [op]
@@ -116,7 +117,7 @@ def replicate_op_strategy(op_schema: OpSchema) -> StrategyType:
 
     output_type = [str(ret.type) for ret in op_schema.op._schema.returns]
     output_len = output_type.count("Tensor")
-    # TODO(zpcore): Confirm if view op can be handle properly or not. Prevent
+    # TODO(zpcore): Confirm if view op can be handled properly or not. Prevent
     # handling view ops until confirmed.
     if op_schema.op.is_view:
         raise RuntimeError(
@@ -192,19 +193,43 @@ def is_tensor_shardable(
         True: assumes shardability; we return True, allowing zero-size shards at runtime when u0 < num_shards.
         False: returns False, and lower-bounding u0, e.g. torch._check(u0 >= num_shards), is needed to enable sharding.
     """
-    from torch.fx.experimental.symbolic_shapes import guard_or_false, guard_or_true
+    from torch.fx.experimental.symbolic_shapes import (
+        free_unbacked_symbols,
+        guard_or_false,
+        guard_or_true,
+        optimization_hint,
+    )
 
-    assert allow_unbacked_sharding in [None, True, False]
+    if allow_unbacked_sharding not in [None, True, False]:
+        raise AssertionError
     guard_fn = {
         None: bool,
         True: guard_or_false,
         False: guard_or_true,
     }[allow_unbacked_sharding]
 
+    def hint_proves_at_least(size, lower_bound: int) -> bool:
+        if guard_or_false(size >= lower_bound):
+            return True
+        if not (
+            isinstance(size, torch.SymInt)
+            and (shape_env := getattr(size.node, "shape_env", None)) is not None
+            and (unbacked_symbols := free_unbacked_symbols(size.node.expr))
+            and unbacked_symbols.issubset(shape_env.var_to_hint_override.keys())
+            and optimization_hint(size, fallback=None) >= lower_bound
+        ):
+            return False
+
+        # Shardability is a correctness property, not just an optimization.
+        # A user-provided unbacked hint can select the shardable branch, but
+        # the runtime extent must still be checked before the strategy is used.
+        torch._check(size >= lower_bound)
+        return True
+
     # number of shards in each tensor dimension
     num_shards = [1] * len(shape)
     for i, placement in enumerate(spec.placements):
-        if isinstance(placement, Shard | _StridedShard):
+        if _is_shard_like(placement):
             shard_dim = placement.dim
             if shard_dim >= len(shape):
                 return False
@@ -212,12 +237,16 @@ def is_tensor_shardable(
             if isinstance(placement, _StridedShard):
                 # make sure tensor dim `shard_dim` is shardable after splitting
                 # with split_factor
-                if guard_fn(
-                    shape[shard_dim] < num_shards[shard_dim] * placement.split_factor
+                lower_bound = cast(Any, num_shards[shard_dim]) * placement.split_factor
+                if not hint_proves_at_least(shape[shard_dim], lower_bound) and guard_fn(
+                    shape[shard_dim] < lower_bound
                 ):
                     return False
             else:
-                if guard_fn(shape[shard_dim] < num_shards[shard_dim]):
+                lower_bound = num_shards[shard_dim]
+                if not hint_proves_at_least(shape[shard_dim], lower_bound) and guard_fn(
+                    shape[shard_dim] < lower_bound
+                ):
                     return False
 
     return True
@@ -228,14 +257,15 @@ def is_tensor_evenly_shardable(shape: Sequence[int], spec: DTensorSpec) -> bool:
     # number of shards in each tensor dimension
     num_shards = [1] * len(shape)
     for i, placement in enumerate(spec.placements):
-        if isinstance(placement, Shard | _StridedShard):
+        if _is_shard_like(placement):
             shard_dim = placement.dim
             if shard_dim >= len(shape):
                 return False
             num_shards[shard_dim] *= spec.mesh.size(i)
             if isinstance(placement, _StridedShard):
                 if (
-                    shape[shard_dim] % (placement.split_factor * num_shards[shard_dim])
+                    cast(Any, shape[shard_dim])
+                    % (placement.split_factor * num_shards[shard_dim])
                     != 0
                 ):
                     return False
@@ -253,22 +283,124 @@ def is_tensor_evenly_shardable_on_dim(
 
     num_shards = 1
     for i, placement in enumerate(spec.placements):
-        if placement.is_shard():
-            shard_dim = cast(Shard, placement).dim
-            if shard_dim == dim:
-                num_shards *= spec.mesh.size(i)
+        if _is_shard_like(placement) and placement.dim == dim:
+            num_shards *= spec.mesh.size(i)
+            if isinstance(placement, _StridedShard):
+                # _StridedShard._split_tensor first chunks into split_factor
+                # groups, then into num_shards within each group, so the dim
+                # must be divisible by the product of both.  This is stricter
+                # than the final num_shards check and implies it.  Note:
+                # num_shards already includes spec.mesh.size(i) from this
+                # iteration, so the check covers the full shard count.
+                if cast(Any, shape[dim]) % (placement.split_factor * num_shards) != 0:
+                    return False
 
     return shape[dim] % num_shards == 0
 
 
 def is_tensor_dim_sharded(spec: DTensorSpec, dim: int) -> bool:
     """Return True if tensor dim is sharded."""
-    return any(p.is_shard(dim) for p in spec.placements)
+    return any(_is_shard_like(p) and p.dim == dim for p in spec.placements)
 
 
 def is_tensor_partial(spec: DTensorSpec) -> bool:
     """Return True if tensor is partial on the mesh."""
     return any(p.is_partial() for p in spec.placements)
+
+
+def partial_needs_reduce_for_dtype_cast(
+    reduce_op: str,
+    src_dtype: torch.dtype,
+    target_dtype: torch.dtype | None,
+) -> bool:
+    """Return True when the pending reduce_op must run before the dtype cast.
+
+    That is for any cast to bool, for max/min when a real dtype becomes
+    complex (complex numbers are unordered, so c10d cannot reduce them), for
+    sum/avg when a floating-point dtype becomes a non-floating-point one, and
+    for an integer sum when the target is floating-point, complex or a wider
+    integer (the pieces wrap in the source dtype).
+    """
+    if target_dtype is None or src_dtype == target_dtype:
+        return False
+    if target_dtype == torch.bool:
+        return True
+    if reduce_op in ("max", "min"):
+        return target_dtype.is_complex and not src_dtype.is_complex
+    if src_dtype.is_floating_point:
+        return not target_dtype.is_floating_point
+    if reduce_op != "sum" or src_dtype.is_complex:
+        return False
+    # Integer pieces wrap in src_dtype; only a not-wider integer target wraps alike.
+    return (
+        target_dtype.is_floating_point
+        or target_dtype.is_complex
+        or target_dtype.itemsize > src_dtype.itemsize
+    )
+
+
+def partial_sum_needs_reduce(src_dtype: torch.dtype, dtype: torch.dtype | None) -> bool:
+    """Return True when sum/cumsum(dtype=dtype) must reduce a Partial("sum") input first."""
+    if dtype is None:
+        # Integral inputs are promoted to int64.
+        is_float = src_dtype.is_floating_point or src_dtype.is_complex
+        dtype = src_dtype if is_float else torch.int64
+    return partial_needs_reduce_for_dtype_cast("sum", src_dtype, dtype)
+
+
+def has_empty_shard(spec: DTensorSpec, /, dims: Iterable[int] | None = None) -> bool:
+    """Return True if sharding leaves some rank no elements of a dim in ``dims``.
+
+    Sharding splits a dim like ``torch.chunk``, which can leave trailing ranks
+    empty even when the dim has at least as many elements as there are shards:
+    4 rows on 3 ranks are split 2, 2, 0. Only sharded dims are checked, so an
+    unsharded dim of size 0 does not count. Mesh dims that shard the same tensor
+    dim are applied in the spec's ``shard_order``. Dims that a ``_StridedShard``
+    shards are never reported: for uneven sizes their layout depends on how the
+    DTensor was built, and redistributing them is not reliable. ``dims`` defaults
+    to every dim and may be negative. A size that is not a constant counts as
+    non-empty, so no guard is installed.
+    """
+    shard_order = spec.shard_order
+    if spec.use_strided_shard_as_shard_order:
+        shard_order = DTensorSpec.compute_default_shard_order(spec.placements)
+    dim_set = None if dims is None else set(normalize_dims(list(dims), spec.ndim))
+    for entry in shard_order:
+        size = spec.shape[entry.tensor_dim]
+        static_size = (
+            size.node.maybe_as_int() if isinstance(size, torch.SymInt) else size
+        )
+        if (
+            static_size is None
+            or (dim_set is not None and entry.tensor_dim not in dim_set)
+            or any(
+                isinstance(spec.placements[m], _StridedShard) for m in entry.mesh_dims
+            )
+        ):
+            continue
+        # The sizes the ranks' shards of the dim can have, one mesh dim at a time.
+        # Shard sizes never grow with the rank: if the last rank's shard is
+        # non-empty, all other ranks have the first rank's size, so ranks 0 and
+        # n - 1 have every size; if it is empty, the answer is already known.
+        sizes = {static_size}
+        for mesh_dim in entry.mesh_dims:
+            n = spec.mesh.size(mesh_dim)
+            sizes = {_shard_size(s, n, r) for s in sizes for r in (0, n - 1)}
+            if 0 in sizes:
+                return True
+    return False
+
+
+def _shard_size(size: int, num_shards: int, rank: int) -> int:
+    """The number of elements ``rank`` holds when ``size`` elements are sharded.
+
+    DTensor pads ``size`` to ``num_shards`` chunks of ``ceil(size / num_shards)``
+    elements and drops the padding, so the trailing ranks can get fewer elements
+    or none. Same as ``Shard.local_shard_size_and_offset`` for an int size,
+    without its symbolic-shape handling, which costs more than this whole check.
+    """
+    full = -(-size // num_shards)
+    return max(0, min(full, size - rank * full))
 
 
 def infer_broadcast_dims_map(
@@ -279,11 +411,13 @@ def infer_broadcast_dims_map(
     # e.g. if common_shape = [1, 2, 3, 4] and input_shape = [2, 3, 4],
     # broadcast_dims_map will be [-1, 0, 1, 2]
     # meaning that dim 0 in the output has no mapping to the input, and dim 1 in the output maps to dim 0 in the input
+    from torch.fx.experimental.symbolic_shapes import guard_or_false
+
     common_ndim = len(common_shape)
     input_ndim = len(input_shape)
     broadcast_dims_map = [-1] * common_ndim
     for idx in range(-1, -1 - input_ndim, -1):
-        if input_shape[idx] == common_shape[idx]:
+        if guard_or_false(input_shape[idx] == common_shape[idx]):
             broadcast_dims_map[common_ndim + idx] = input_ndim + idx
     return broadcast_dims_map
 
@@ -306,7 +440,8 @@ def map_placements_after_broadcast(
         elif isinstance(placement, Replicate):
             new_placements.append(placement)
         else:
-            assert isinstance(placement, Shard | _StridedShard)
+            if not _is_shard_like(placement):
+                raise AssertionError
             shard_dim = normalize_dim(placement.dim, len(shape))
             new_shard_dim = broadcast_dims_map[shard_dim]
             if new_shard_dim != -1:
@@ -349,6 +484,16 @@ def generate_redistribute_costs(
     return redistribute_costs
 
 
+def _out_arg_strategies(op_schema: OpSchema) -> list[OpStrategy | None]:
+    """The strategy of each out arg of an out= op, in output order (None if not a DTensor)."""
+    out_args: list[OpStrategy | None] = []
+    for argument in op_schema.op._schema.arguments:
+        if argument.is_out:
+            out_arg = op_schema.kwargs_schema.get(argument.name)
+            out_args.append(out_arg if isinstance(out_arg, OpStrategy) else None)
+    return out_args
+
+
 def expand_to_full_mesh_op_strategy(
     mesh: DeviceMesh,
     op_schema: OpSchema,
@@ -358,10 +503,12 @@ def expand_to_full_mesh_op_strategy(
     input_index: int = 1,
     inplace_op: bool = False,
     allow_unbacked_sharding: bool | None = None,
-    is_valid_strategy_cb: Callable[
+    allow_uneven_sharding: bool = False,
+    full_mesh_strategy_filter: Callable[
         [list[DTensorSpec], DTensorSpec | tuple[DTensorSpec | None, ...]], bool
     ]
     | None = None,
+    different_mesh_args: list[int] | None = None,
 ) -> OpStrategy:
     """
     Convenience function to allow writing a sharding strategy considering only a single mesh dimension,
@@ -376,7 +523,8 @@ def expand_to_full_mesh_op_strategy(
         output_tensor_meta: tensor metadata for the output(s), used to populate DTensorSpec.tensor_meta field
         input_index: the number of outputs of the op, defaults to 1
         inplace_op: whether the op is inplace or not, defaults to False
-        is_valid_strategy_cb: a callback function to filter out invalid sharding rules, defaults to None.
+        full_mesh_strategy_filter: callback to filter invalid full-mesh strategy
+            candidates, defaults to None.
 
     Example: Let's say `my_op(tensor_x, tensor_y) - > output_tensor`  can support sharding or replicating tensor_x,
     but always requires tensor_y to be replicated.  We can specify these valid combinations ignoring mesh dims.
@@ -397,7 +545,31 @@ def expand_to_full_mesh_op_strategy(
 
     args_strategy = op_schema.args_strategy
     kwargs_strategy = op_schema.kwargs_strategy
-    input_args_strategy = args_strategy + kwargs_strategy
+    out_args = _out_arg_strategies(op_schema)
+    # An out arg whose output is None in every rule is neither read nor written,
+    # so it is not an input of the strategy.
+    masked_out_args = {
+        id(out_arg)
+        for out_idx, out_arg in enumerate(out_args)
+        if out_arg is not None
+        and single_mesh_dim_strategies
+        and all(rule[out_idx] is None for rule in single_mesh_dim_strategies)
+    }
+    input_args_strategy = args_strategy + tuple(
+        s for s in kwargs_strategy if id(s) not in masked_out_args
+    )
+
+    # Propagate use_strided_shard_as_shard_order from inputs so that
+    # strategy specs with _StridedShard get the correct flag (and thus
+    # correct shard_order) at construction time, avoiding shard_order
+    # mismatches in redistribute_cost computation.
+    _input_use_strided: bool | None = None
+    for input_strat in input_args_strategy:
+        input_spec = input_strat.strategies[0].output_spec
+        if any(isinstance(p, _StridedShard) for p in input_spec.placements):
+            _input_use_strided = input_spec.use_strided_shard_as_shard_order
+            break
+
     all_strategies = []
     # Track input placements if we skip strategies due to inplace placement mismatch
     blocking_inplace_input_placements: tuple[Placement, ...] | None = None
@@ -411,7 +583,14 @@ def expand_to_full_mesh_op_strategy(
         # (e.g., philox_seed/offset in SDPA are scalar tensors without OpStrategy)
         input_strategy_counter = 0
         for position, specs in enumerate(zip(*strategy_comb, strict=True)):
-            if specs[0] is not None:
+            if any(spec is None for spec in specs):
+                if any(spec is not None for spec in specs):
+                    raise AssertionError(
+                        f"{op_schema.op}: strategy position {position} mixes None "
+                        f"with placements across mesh dims: {specs}"
+                    )
+                spec_list.append(None)
+            else:
                 # Populate tensor_meta field for both output and input specs,
                 # including for tuple output cases
                 tensor_meta = None
@@ -436,9 +615,42 @@ def expand_to_full_mesh_op_strategy(
                         input_strategy_counter += 1
 
                 # pyrefly: ignore [bad-argument-type]
-                spec_list.append(DTensorSpec(mesh, specs, tensor_meta=tensor_meta))
-            else:
-                spec_list.append(None)
+                use_strided = (
+                    _input_use_strided
+                    if _input_use_strided is not None
+                    and any(isinstance(p, _StridedShard) for p in specs)
+                    else None
+                )
+                spec_list.append(
+                    DTensorSpec(
+                        mesh,
+                        specs,
+                        tensor_meta=tensor_meta,
+                        use_strided_shard_as_shard_order=use_strided,
+                    )
+                )
+
+        # Skip strategy combinations that would create mixed partial types
+        # (except sum+avg which commute with each other).
+        # We check (type, reduce_op) pairs rather than just reduce_op because
+        # Partial subclasses like _MaskPartial have different reduction semantics
+        # even when they share the same reduce_op string.
+        has_mixed_partial = False
+        for spec in spec_list:
+            if spec is not None:
+                partial_kinds = {
+                    (type(p), p.reduce_op)
+                    for p in spec.placements
+                    if isinstance(p, Partial)
+                }
+                if len(partial_kinds) > 1:
+                    reduce_ops = {ro for _, ro in partial_kinds}
+                    types = {t for t, _ in partial_kinds}
+                    if not (len(types) == 1 and reduce_ops == {"sum", "avg"}):
+                        has_mixed_partial = True
+                        break
+        if has_mixed_partial:
+            continue
 
         input_specs: list[DTensorSpec] = [
             s for s in spec_list[input_index:] if isinstance(s, DTensorSpec)
@@ -447,31 +659,95 @@ def expand_to_full_mesh_op_strategy(
         if len(input_specs) != len(input_args_strategy):
             raise AssertionError(
                 f"input_specs({len(input_specs)}) != strategies({len(input_args_strategy)}: "
-                f"{len(args_strategy)} args + {len(kwargs_strategy)} kwargs)"
+                f"{len(args_strategy)} args + {len(kwargs_strategy)} kwargs "
+                f"- {len(masked_out_args)} masked out args)"
             )
+
+        # Note [Multi-mesh args]
+        #
+        # Some ops accept args whose DTensor lives on a different DeviceMesh
+        # than the op's primary compute mesh.  We call these "multi-mesh
+        # args".  They arise in fused optimizer ops (e.g. _fused_adam_)
+        # where *state_steps* is a per-rank scalar counter allocated on a
+        # smaller sub-mesh (e.g. 1-D DP) while params and grads live on a
+        # larger mesh (e.g. 2-D DP × TP).
+        #
+        # Why must these args be Replicate?
+        #   Sharding implies a specific partitioning of a tensor's data
+        #   across the ranks of a mesh.  If a tensor doesn't even *exist*
+        #   on the compute mesh, there is no meaningful way to interpret a
+        #   Shard placement for it.  Replicate, on the other hand, is
+        #   mesh-agnostic: every rank already holds the full data, so the
+        #   op can simply read the value regardless of which mesh owns it.
+        #
+        # What we do here:
+        #   We preserve the original mesh and Replicate placement for these
+        #   args so the propagator does not try to redistribute them onto
+        #   the compute mesh (which would fail or produce wrong results).
+        #
+        # This is distinct from the *element_mesh* handling in
+        # single_dim_strategy.py, which deals with foreach ops where
+        # different *elements* in a tensor list may live on different
+        # sub-meshes (e.g. param group A on 2-D mesh, param group B on
+        # 1-D mesh).
+        # TODO: refactor fused_ops handling so that there are no longer
+        # args on different meshes
+        if different_mesh_args is not None:
+            for idx in different_mesh_args:
+                if idx < len(input_args_strategy):
+                    cross_mesh_input = input_args_strategy[idx]
+                    original_spec = cross_mesh_input.strategies[0].output_spec
+                    if original_spec.mesh != mesh:
+                        if not all(p == Replicate() for p in original_spec.placements):
+                            raise RuntimeError(
+                                f"Cross-mesh input at index {idx} must be Replicate, "
+                                f"but got {original_spec.placements}"
+                            )
+                        input_specs[idx] = DTensorSpec(
+                            mesh=original_spec.mesh,
+                            placements=original_spec.placements,
+                            tensor_meta=original_spec.tensor_meta,
+                        )
         self_spec = input_args_strategy[0].strategies[0].output_spec
 
-        if inplace_op and self_spec.placements != input_specs[0].placements:
-            # if it's inplace op, we would only allow the OpSpec to be added when the
-            # input_spec matches the first argument's runtime sharding, otherwise we skip
+        redistribute_input = self_spec.placements != input_specs[0].placements
+        mismatching_input_output = (
+            spec_list[0] is not None and spec_list[0].placements != self_spec.placements
+        )
+        if inplace_op and (redistribute_input or mismatching_input_output):
+            # For inplace ops, both the proposed input[0] and the output must
+            # match self's runtime placement: input[0] because self can't be
+            # redistributed, output because the result IS self.
             if blocking_inplace_input_placements is None:
                 blocking_inplace_input_placements = self_spec.placements
             continue
 
-        # For out= variant ops, output placement must match the "out" kwarg's placement
-        if (
-            op_schema.is_out_variant_op()
-            and "out" in op_schema.kwargs_schema
-            and isinstance(op_schema.kwargs_schema["out"], OpStrategy)
-        ):
-            out_kwarg_spec = op_schema.kwargs_schema["out"].strategies[0].output_spec
-            # spec_list[0] is the output spec for this strategy combination
-            if spec_list[0] is not None:
-                if spec_list[0].placements != out_kwarg_spec.placements:
-                    continue
+        # For out= variant ops, output placement must match each out kwarg's
+        # placement. Kwargs are intentionally not redistributed in dispatch.
+        mismatched_out_arg = False
+        for out_idx, out_arg in enumerate(out_args):
+            if out_arg is None:
+                continue
+            output_spec = spec_list[out_idx]
+            out_arg_spec = out_arg.strategies[0].output_spec
+            if output_spec is None:
+                # A masked output leaves its out arg as is.
+                spec_list[out_idx] = out_arg_spec
+            elif output_spec.placements != out_arg_spec.placements:
+                mismatched_out_arg = True
+                break
+        if mismatched_out_arg:
+            continue
 
         output_specs: tuple[DTensorSpec | None, ...] | DTensorSpec | None
-        if input_index == 0:
+        has_container_output_meta = isinstance(
+            output_tensor_meta, Sequence
+        ) and not isinstance(output_tensor_meta, TensorMeta)
+        if op_schema.return_type_list_tensor_like() and has_container_output_meta:
+            # Tensor[] outputs must stay container-shaped even when there is
+            # only one output spec, so they are distinguishable from Tensor.
+            output_specs = tuple(spec_list[:input_index])
+        elif input_index == 0:
             # No outputs (e.g., _linalg_check_errors)
             output_specs = None
         elif input_index > 1:
@@ -487,14 +763,18 @@ def expand_to_full_mesh_op_strategy(
             is_tensor_shardable(
                 inp.shape, s, allow_unbacked_sharding=allow_unbacked_sharding
             )
+            or (
+                allow_uneven_sharding
+                and inp.strategies[0].output_spec.placements == s.placements
+            )
             for inp, s in zip(input_args_strategy, input_specs)
         ):
             continue
 
         # perform additional op-specific filtering
         # Skip callback for no-output ops (output_specs is None)
-        if is_valid_strategy_cb is not None and output_specs is not None:
-            if not is_valid_strategy_cb(input_specs, output_specs):
+        if full_mesh_strategy_filter is not None and output_specs is not None:
+            if not full_mesh_strategy_filter(input_specs, output_specs):
                 continue
 
         redistribute_cost = [
@@ -519,6 +799,10 @@ def expand_to_full_mesh_op_strategy(
             f"but no valid strategy preserves this placement. "
             f"Please use the out-of-place version of this operation instead."
         )
+    if not all_strategies:
+        raise RuntimeError(
+            f"{op_schema.op}: no valid sharding strategy for the input placements."
+        )
 
     return OpStrategy(all_strategies)
 
@@ -528,7 +812,11 @@ def shift_shard_dims_after_insert(
 ) -> Sequence[Placement]:
     normalized_placements: list[Placement] = []
     for placement in placements:
-        if isinstance(placement, Shard) and placement.dim >= insert_dim:
+        if isinstance(placement, _StridedShard) and placement.dim >= insert_dim:
+            normalized_placements.append(
+                _StridedShard(placement.dim + 1, split_factor=placement.split_factor)
+            )
+        elif isinstance(placement, Shard) and placement.dim >= insert_dim:
             normalized_placements.append(Shard(placement.dim + 1))
         else:
             normalized_placements.append(placement)
@@ -540,7 +828,11 @@ def shift_shard_dims_after_remove(
 ) -> Sequence[Placement]:
     normalized_placements: list[Placement] = []
     for placement in placements:
-        if isinstance(placement, Shard) and placement.dim > remove_dim:
+        if isinstance(placement, _StridedShard) and placement.dim > remove_dim:
+            normalized_placements.append(
+                _StridedShard(placement.dim - 1, split_factor=placement.split_factor)
+            )
+        elif isinstance(placement, Shard) and placement.dim > remove_dim:
             normalized_placements.append(Shard(placement.dim - 1))
         else:
             normalized_placements.append(placement)

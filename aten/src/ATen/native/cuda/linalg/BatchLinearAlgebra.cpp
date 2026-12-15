@@ -12,8 +12,6 @@
 #include <c10/util/Exception.h>
 
 #include <ATen/native/LinearAlgebraUtils.h>
-#include <ATen/native/cuda/MiscUtils.h>
-#include <ATen/native/LinearAlgebra.h>
 #include <ATen/native/cuda/linalg/BatchLinearAlgebraLib.h>
 #include <ATen/native/cuda/linalg/MagmaUtils.h>
 #include <ATen/native/cpu/zmath.h>
@@ -25,21 +23,14 @@
 #include <ATen/ops/_cholesky_solve_helper_native.h>
 #include <ATen/ops/arange.h>
 #include <ATen/ops/empty.h>
-#include <ATen/ops/empty_like.h>
-#include <ATen/ops/empty_strided.h>
 #include <ATen/ops/linalg_eigh.h>
-#include <ATen/ops/linalg_eigvalsh.h>
 #include <ATen/ops/linalg_solve_triangular.h>
-#include <ATen/ops/zeros.h>
-#include <ATen/ops/_linalg_check_errors.h>
 #endif
 
 #if AT_MAGMA_ENABLED()
 #include <magma_types.h>
 #include <magma_v2.h>
 #include <ATen/cuda/detail/CUDAHooks.h>
-
-const bool use_magma_ = true;
 
 namespace {
 struct MagmaInitializer {
@@ -53,19 +44,20 @@ struct MagmaInitializer {
 } initializer;
 }  // namespace (anonymous)
 
-#define AT_MAGMA_VERSION MAGMA_VERSION_MAJOR*100 + MAGMA_VERSION_MINOR*10 + MAGMA_VERSION_MICRO
+#define AT_MAGMA_VERSION MAGMA_VERSION_MAJOR*10000 + MAGMA_VERSION_MINOR*100 + MAGMA_VERSION_MICRO
 
-// Check that MAGMA never releases MAGMA_VERSION_MINOR >= 10 or MAGMA_VERSION_MICRO >= 10
-#if MAGMA_VERSION_MINOR >= 10 || MAGMA_VERSION_MICRO >= 10
-#error "MAGMA release minor or micro version >= 10, please correct AT_MAGMA_VERSION"
+// Check that MAGMA never releases MAGMA_VERSION_MINOR >= 100 or MAGMA_VERSION_MICRO >= 100
+#if MAGMA_VERSION_MINOR >= 100 || MAGMA_VERSION_MICRO >= 100
+#error "MAGMA release minor or micro version >= 100, please correct AT_MAGMA_VERSION"
 #endif
-
-#else
-const bool use_magma_ = false;
 
 #endif
 
 namespace at::native {
+
+void lu_batched_blas3_kernel(const Tensor& input, const Tensor& pivots, const Tensor& infos, bool compute_pivots);
+void ldl_factor_blas3_kernel(const Tensor& LD, const Tensor& pivots, const Tensor& info, bool upper);
+
 #if defined(BUILD_LAZY_CUDA_LINALG)
 // All registrations with PyTorch runtime should be done dynamically
 // so if library is lazy loaded it must not export anything, otherwise
@@ -75,6 +67,7 @@ namespace lazy_linalg {
 
 #if AT_MAGMA_ENABLED()
 
+#if defined(USE_ROCM)
 template <class scalar_t>
 void magmaLdlHermitian(
     magma_uplo_t uplo,
@@ -88,37 +81,7 @@ void magmaLdlHermitian(
       "LDL decomposition is not available.",
       "Please rebuild with MAGMA 2.5.4+.");
 }
-
-template<class scalar_t>
-void magmaLu(
-    magma_int_t m, magma_int_t n, scalar_t* dA, magma_int_t ldda,
-    magma_int_t* ipiv, magma_int_t* info);
-
-template<class scalar_t>
-void magmaLuBatched(
-    magma_int_t m, magma_int_t n, scalar_t** dA_array, magma_int_t ldda,
-    magma_int_t** ipiv_array, magma_int_t* info_array, magma_int_t batchsize,
-    const MAGMAQueue& magma_queue);
-
-template<class scalar_t>
-void magmaLuNoPiv(
-    magma_int_t m, magma_int_t n, scalar_t* dA, magma_int_t ldda,
-    magma_int_t* info);
-
-template<class scalar_t>
-void magmaLuNoPivBatched(
-    magma_int_t m, magma_int_t n, scalar_t** dA_array, magma_int_t ldda,
-    magma_int_t* info_array, magma_int_t batchsize, const MAGMAQueue& magma_queue);
-
-template<class scalar_t>
-void magmaCholeskySolve(
-    magma_uplo_t uplo, magma_int_t n, magma_int_t nrhs, scalar_t* dA, magma_int_t ldda,
-    scalar_t* dB, magma_int_t lddb, magma_int_t* info);
-
-template<class scalar_t>
-void magmaCholeskySolveBatched(
-    magma_uplo_t uplo, magma_int_t n, magma_int_t nrhs, scalar_t** dA_array, magma_int_t ldda,
-    scalar_t** dB_array, magma_int_t lddb, magma_int_t& info, magma_int_t batchsize, const MAGMAQueue& magma_queue);
+#endif
 
 #if defined(USE_ROCM)
 template<class scalar_t>
@@ -128,12 +91,7 @@ void magmaTriangularSolveBatched(
     const MAGMAQueue& magma_queue);
 #endif // defined(USE_ROCM)
 
-template<class scalar_t, class value_t=scalar_t>
-void magmaSyevd(
-    magma_vec_t jobz, magma_uplo_t uplo, magma_int_t n, scalar_t* dA, magma_int_t ldda,
-    value_t* w, scalar_t* wA, magma_int_t ldwa, scalar_t* work, magma_int_t lwork, value_t* rwork,
-    magma_int_t lrwork, magma_int_t* iwork, magma_int_t liwork, magma_int_t* info);
-
+#if defined(USE_ROCM) || !(defined(CUSOLVER_VERSION) && (CUSOLVER_VERSION >= 11702))
 template<class scalar_t, class value_t=scalar_t>
 void magmaEig(
     magma_vec_t jobvl, magma_vec_t jobvr, magma_int_t n, scalar_t *A, magma_int_t lda,
@@ -141,20 +99,11 @@ void magmaEig(
     scalar_t *VR, magma_int_t ldvr, scalar_t *work, magma_int_t lwork,
     value_t *rwork,
     magma_int_t *info);
+#endif
 
-template<class scalar_t>
-void magmaLuSolve(
-    magma_int_t n, magma_int_t nrhs, scalar_t* dA, magma_int_t ldda, magma_int_t* ipiv,
-    scalar_t* dB, magma_int_t lddb, magma_int_t* info, magma_trans_t trans);
+#if AT_MAGMA_VERSION >= 20504
 
-template<class scalar_t>
-void magmaLuSolveBatched(
-    magma_int_t n, magma_int_t nrhs, scalar_t** dA_array, magma_int_t ldda, magma_int_t** dipiv_array,
-    scalar_t** dB_array, magma_int_t lddb, magma_int_t& info,
-    magma_int_t batchsize, const MAGMAQueue& magma_queue, magma_trans_t trans);
-
-#if AT_MAGMA_VERSION >= 254
-
+#if defined(USE_ROCM)
 template <>
 void magmaLdlHermitian<double>(
     magma_uplo_t uplo,
@@ -208,224 +157,9 @@ void magmaLdlHermitian<c10::complex<float>>(
       uplo, n, reinterpret_cast<magmaFloatComplex*>(dA), ldda, ipiv, info);
   AT_CUDA_CHECK(cudaGetLastError());
 }
+#endif
 
-#endif // AT_MAGMA_VERSION >= 254
-
-template<>
-void magmaLu<double>(
-    magma_int_t m, magma_int_t n, double* dA, magma_int_t ldda,
-    magma_int_t* ipiv, magma_int_t* info) {
-  MagmaStreamSyncGuard guard;
-  magma_dgetrf_gpu(m, n, dA, ldda, ipiv, info);
-  AT_CUDA_CHECK(cudaGetLastError());
-}
-
-template<>
-void magmaLu<float>(
-    magma_int_t m, magma_int_t n, float* dA, magma_int_t ldda,
-    magma_int_t* ipiv, magma_int_t* info) {
-  MagmaStreamSyncGuard guard;
-  magma_sgetrf_gpu(m, n, dA, ldda, ipiv, info);
-  AT_CUDA_CHECK(cudaGetLastError());
-}
-
-template<>
-void magmaLu<c10::complex<double>>(
-    magma_int_t m, magma_int_t n, c10::complex<double>* dA, magma_int_t ldda,
-    magma_int_t* ipiv, magma_int_t* info) {
-  MagmaStreamSyncGuard guard;
-  magma_zgetrf_gpu(m, n, reinterpret_cast<magmaDoubleComplex*>(dA), ldda, ipiv, info);
-  AT_CUDA_CHECK(cudaGetLastError());
-}
-
-template<>
-void magmaLu<c10::complex<float>>(
-    magma_int_t m, magma_int_t n, c10::complex<float>* dA, magma_int_t ldda,
-    magma_int_t* ipiv, magma_int_t* info) {
-  MagmaStreamSyncGuard guard;
-  magma_cgetrf_gpu(m, n, reinterpret_cast<magmaFloatComplex*>(dA), ldda, ipiv, info);
-  AT_CUDA_CHECK(cudaGetLastError());
-}
-
-template<>
-void magmaLuBatched<double>(
-    magma_int_t m, magma_int_t n, double** dA_array, magma_int_t ldda,
-    magma_int_t** ipiv_array, magma_int_t* info_array, magma_int_t batchsize,
-    const MAGMAQueue& magma_queue) {
-  magma_dgetrf_batched(m, n, dA_array, ldda, ipiv_array, info_array, batchsize, magma_queue.get_queue());
-  AT_CUDA_CHECK(cudaGetLastError());
-}
-
-template<>
-void magmaLuBatched<float>(
-    magma_int_t m, magma_int_t n, float** dA_array, magma_int_t ldda,
-    magma_int_t** ipiv_array, magma_int_t* info_array, magma_int_t batchsize,
-    const MAGMAQueue& magma_queue) {
-  magma_sgetrf_batched(m, n, dA_array, ldda, ipiv_array, info_array, batchsize, magma_queue.get_queue());
-  AT_CUDA_CHECK(cudaGetLastError());
-}
-
-template<>
-void magmaLuBatched<c10::complex<double>>(
-    magma_int_t m, magma_int_t n, c10::complex<double>** dA_array, magma_int_t ldda,
-    magma_int_t** ipiv_array, magma_int_t* info_array, magma_int_t batchsize,
-    const MAGMAQueue& magma_queue) {
-  magma_zgetrf_batched(m, n, reinterpret_cast<magmaDoubleComplex**>(dA_array), ldda, ipiv_array, info_array, batchsize, magma_queue.get_queue());
-  AT_CUDA_CHECK(cudaGetLastError());
-}
-
-template<>
-void magmaLuBatched<c10::complex<float>>(
-    magma_int_t m, magma_int_t n, c10::complex<float>** dA_array, magma_int_t ldda,
-    magma_int_t** ipiv_array, magma_int_t* info_array, magma_int_t batchsize,
-    const MAGMAQueue& magma_queue) {
-  magma_cgetrf_batched(m, n, reinterpret_cast<magmaFloatComplex**>(dA_array), ldda, ipiv_array, info_array, batchsize, magma_queue.get_queue());
-  AT_CUDA_CHECK(cudaGetLastError());
-}
-
-template<>
-void magmaLuNoPiv<double>(
-    magma_int_t m, magma_int_t n, double* dA, magma_int_t ldda,
-    magma_int_t* info) {
-  MagmaStreamSyncGuard guard;
-  magma_dgetrf_nopiv_gpu(m, n, dA, ldda, info);
-  AT_CUDA_CHECK(cudaGetLastError());
-}
-
-template<>
-void magmaLuNoPiv<float>(
-    magma_int_t m, magma_int_t n, float* dA, magma_int_t ldda,
-    magma_int_t* info) {
-  MagmaStreamSyncGuard guard;
-  magma_sgetrf_nopiv_gpu(m, n, dA, ldda, info);
-  AT_CUDA_CHECK(cudaGetLastError());
-}
-
-template<>
-void magmaLuNoPiv<c10::complex<double>>(
-    magma_int_t m, magma_int_t n, c10::complex<double>* dA, magma_int_t ldda,
-    magma_int_t* info) {
-  MagmaStreamSyncGuard guard;
-  magma_zgetrf_nopiv_gpu(m, n, reinterpret_cast<magmaDoubleComplex*>(dA), ldda, info);
-  AT_CUDA_CHECK(cudaGetLastError());
-}
-
-template<>
-void magmaLuNoPiv<c10::complex<float>>(
-    magma_int_t m, magma_int_t n, c10::complex<float>* dA, magma_int_t ldda,
-    magma_int_t* info) {
-  MagmaStreamSyncGuard guard;
-  magma_cgetrf_nopiv_gpu(m, n, reinterpret_cast<magmaFloatComplex*>(dA), ldda, info);
-  AT_CUDA_CHECK(cudaGetLastError());
-}
-
-template<>
-void magmaLuNoPivBatched<double>(
-    magma_int_t m, magma_int_t n, double** dA_array, magma_int_t ldda,
-    magma_int_t* info_array, magma_int_t batchsize, const MAGMAQueue& magma_queue) {
-  magma_dgetrf_nopiv_batched(m, n, dA_array, ldda, info_array, batchsize, magma_queue.get_queue());
-  AT_CUDA_CHECK(cudaGetLastError());
-}
-
-template<>
-void magmaLuNoPivBatched<float>(
-    magma_int_t m, magma_int_t n, float** dA_array, magma_int_t ldda,
-    magma_int_t* info_array, magma_int_t batchsize, const MAGMAQueue& magma_queue) {
-  magma_sgetrf_nopiv_batched(m, n, dA_array, ldda, info_array, batchsize, magma_queue.get_queue());
-  AT_CUDA_CHECK(cudaGetLastError());
-}
-
-template<>
-void magmaLuNoPivBatched<c10::complex<double>>(
-    magma_int_t m, magma_int_t n, c10::complex<double>** dA_array, magma_int_t ldda,
-    magma_int_t* info_array, magma_int_t batchsize, const MAGMAQueue& magma_queue) {
-  magma_zgetrf_nopiv_batched(m, n, reinterpret_cast<magmaDoubleComplex**>(dA_array), ldda, info_array, batchsize, magma_queue.get_queue());
-  AT_CUDA_CHECK(cudaGetLastError());
-}
-
-template<>
-void magmaLuNoPivBatched<c10::complex<float>>(
-    magma_int_t m, magma_int_t n, c10::complex<float>** dA_array, magma_int_t ldda,
-    magma_int_t* info_array, magma_int_t batchsize, const MAGMAQueue& magma_queue) {
-  magma_cgetrf_nopiv_batched(m, n, reinterpret_cast<magmaFloatComplex**>(dA_array), ldda, info_array, batchsize, magma_queue.get_queue());
-  AT_CUDA_CHECK(cudaGetLastError());
-}
-
-template<>
-void magmaCholeskySolve<double>(
-    magma_uplo_t uplo, magma_int_t n, magma_int_t nrhs, double* dA, magma_int_t ldda,
-    double* dB, magma_int_t lddb, magma_int_t* info) {
-  MagmaStreamSyncGuard guard;
-  magma_dpotrs_gpu(uplo, n, nrhs, dA, ldda, dB, lddb, info);
-  AT_CUDA_CHECK(cudaGetLastError());
-}
-
-template<>
-void magmaCholeskySolve<float>(
-    magma_uplo_t uplo, magma_int_t n, magma_int_t nrhs, float* dA, magma_int_t ldda,
-    float* dB, magma_int_t lddb, magma_int_t* info) {
-  MagmaStreamSyncGuard guard;
-  magma_spotrs_gpu(uplo, n, nrhs, dA, ldda, dB, lddb, info);
-  AT_CUDA_CHECK(cudaGetLastError());
-}
-
-template<>
-void magmaCholeskySolve<c10::complex<double>>(
-    magma_uplo_t uplo, magma_int_t n, magma_int_t nrhs, c10::complex<double>* dA, magma_int_t ldda,
-    c10::complex<double>* dB, magma_int_t lddb, magma_int_t* info) {
-  MagmaStreamSyncGuard guard;
-  magma_zpotrs_gpu(uplo, n, nrhs,
-    reinterpret_cast<magmaDoubleComplex*>(dA), ldda,
-    reinterpret_cast<magmaDoubleComplex*>(dB), lddb, info);
-  AT_CUDA_CHECK(cudaGetLastError());
-}
-
-template<>
-void magmaCholeskySolve<c10::complex<float>>(
-    magma_uplo_t uplo, magma_int_t n, magma_int_t nrhs, c10::complex<float>* dA, magma_int_t ldda,
-    c10::complex<float>* dB, magma_int_t lddb, magma_int_t* info) {
-  MagmaStreamSyncGuard guard;
-  magma_cpotrs_gpu(uplo, n, nrhs,
-    reinterpret_cast<magmaFloatComplex*>(dA), ldda,
-    reinterpret_cast<magmaFloatComplex*>(dB), lddb, info);
-  AT_CUDA_CHECK(cudaGetLastError());
-}
-
-template<>
-void magmaCholeskySolveBatched<double>(
-    magma_uplo_t uplo, magma_int_t n, magma_int_t nrhs, double** dA_array, magma_int_t ldda,
-    double** dB_array, magma_int_t lddb, magma_int_t& info, magma_int_t batchsize, const MAGMAQueue& magma_queue) {
-  info = magma_dpotrs_batched(uplo, n, nrhs, dA_array, ldda, dB_array, lddb, batchsize, magma_queue.get_queue());
-  AT_CUDA_CHECK(cudaGetLastError());
-}
-
-template<>
-void magmaCholeskySolveBatched<float>(
-    magma_uplo_t uplo, magma_int_t n, magma_int_t nrhs, float** dA_array, magma_int_t ldda,
-    float** dB_array, magma_int_t lddb, magma_int_t& info, magma_int_t batchsize, const MAGMAQueue& magma_queue) {
-  info = magma_spotrs_batched(uplo, n, nrhs, dA_array, ldda, dB_array, lddb, batchsize, magma_queue.get_queue());
-  AT_CUDA_CHECK(cudaGetLastError());
-}
-
-template<>
-void magmaCholeskySolveBatched<c10::complex<double>>(
-    magma_uplo_t uplo, magma_int_t n, magma_int_t nrhs, c10::complex<double>** dA_array, magma_int_t ldda,
-    c10::complex<double>** dB_array, magma_int_t lddb, magma_int_t& info, magma_int_t batchsize, const MAGMAQueue& magma_queue) {
-  info = magma_zpotrs_batched(uplo, n, nrhs,
-    reinterpret_cast<magmaDoubleComplex**>(dA_array), ldda,
-    reinterpret_cast<magmaDoubleComplex**>(dB_array), lddb, batchsize, magma_queue.get_queue());
-  AT_CUDA_CHECK(cudaGetLastError());
-}
-
-template<>
-void magmaCholeskySolveBatched<c10::complex<float>>(
-    magma_uplo_t uplo, magma_int_t n, magma_int_t nrhs, c10::complex<float>** dA_array, magma_int_t ldda,
-    c10::complex<float>** dB_array, magma_int_t lddb, magma_int_t& info, magma_int_t batchsize, const MAGMAQueue& magma_queue) {
-  info = magma_cpotrs_batched(uplo, n, nrhs,
-    reinterpret_cast<magmaFloatComplex**>(dA_array), ldda,
-    reinterpret_cast<magmaFloatComplex**>(dB_array), lddb, batchsize, magma_queue.get_queue());
-  AT_CUDA_CHECK(cudaGetLastError());
-}
+#endif // AT_MAGMA_VERSION >= 20504
 
 #if defined(USE_ROCM)
 template<>
@@ -471,54 +205,7 @@ void magmaTriangularSolveBatched<c10::complex<float>>(
 }
 #endif // defined(USE_ROCM)
 
-template<>
-void magmaSyevd<double>(
-    magma_vec_t jobz, magma_uplo_t uplo, magma_int_t n, double* dA, magma_int_t ldda,
-    double* w, double* wA, magma_int_t ldwa, double* work, magma_int_t lwork, double* rwork,
-    magma_int_t lrwork, magma_int_t* iwork, magma_int_t liwork, magma_int_t* info) {
-  (void)rwork;  // unused
-  (void)lrwork;  // unused
-  MagmaStreamSyncGuard guard;
-  magma_dsyevd_gpu(jobz, uplo, n, dA, ldda, w, wA, ldwa, work, lwork, iwork, liwork, info);
-  AT_CUDA_CHECK(cudaGetLastError());
-}
-
-template<>
-void magmaSyevd<float>(
-    magma_vec_t jobz, magma_uplo_t uplo, magma_int_t n, float* dA, magma_int_t ldda,
-    float* w, float* wA, magma_int_t ldwa, float* work, magma_int_t lwork, float* rwork,
-    magma_int_t lrwork, magma_int_t* iwork, magma_int_t liwork, magma_int_t* info) {
-  (void)rwork;  // unused
-  (void)lrwork;  // unused
-  MagmaStreamSyncGuard guard;
-  magma_ssyevd_gpu(jobz, uplo, n, dA, ldda, w, wA, ldwa, work, lwork, iwork, liwork, info);
-  AT_CUDA_CHECK(cudaGetLastError());
-}
-
-template<>
-void magmaSyevd<c10::complex<double>, double>(
-    magma_vec_t jobz, magma_uplo_t uplo, magma_int_t n, c10::complex<double>* dA, magma_int_t ldda,
-    double* w, c10::complex<double>* wA, magma_int_t ldwa, c10::complex<double>* work, magma_int_t lwork, double* rwork,
-    magma_int_t lrwork, magma_int_t* iwork, magma_int_t liwork, magma_int_t* info) {
-  MagmaStreamSyncGuard guard;
-  magma_zheevd_gpu(
-      jobz, uplo, n, reinterpret_cast<magmaDoubleComplex*>(dA), ldda, w, reinterpret_cast<magmaDoubleComplex*>(wA),
-      ldwa, reinterpret_cast<magmaDoubleComplex*>(work), lwork, rwork, lrwork, iwork, liwork, info);
-  AT_CUDA_CHECK(cudaGetLastError());
-}
-
-template<>
-void magmaSyevd<c10::complex<float>, float>(
-    magma_vec_t jobz, magma_uplo_t uplo, magma_int_t n, c10::complex<float>* dA, magma_int_t ldda,
-    float* w, c10::complex<float>* wA, magma_int_t ldwa, c10::complex<float>* work, magma_int_t lwork, float* rwork,
-    magma_int_t lrwork, magma_int_t* iwork, magma_int_t liwork, magma_int_t* info) {
-  MagmaStreamSyncGuard guard;
-  magma_cheevd_gpu(
-      jobz, uplo, n, reinterpret_cast<magmaFloatComplex*>(dA), ldda, w, reinterpret_cast<magmaFloatComplex*>(wA),
-      ldwa, reinterpret_cast<magmaFloatComplex*>(work), lwork, rwork, lrwork, iwork, liwork, info);
-  AT_CUDA_CHECK(cudaGetLastError());
-}
-
+#if defined(USE_ROCM) || !(defined(CUSOLVER_VERSION) && (CUSOLVER_VERSION >= 11702))
 template<>
 void magmaEig<double>(
     magma_vec_t jobvl, magma_vec_t jobvr, magma_int_t n,
@@ -598,78 +285,7 @@ void magmaEig<c10::complex<float>, float>(
          rwork, info);
   AT_CUDA_CHECK(cudaGetLastError());
 }
-
-template<>
-void magmaLuSolve<double>(
-    magma_int_t n, magma_int_t nrhs, double* dA, magma_int_t ldda, magma_int_t* ipiv,
-    double* dB, magma_int_t lddb, magma_int_t* info, magma_trans_t trans) {
-  MagmaStreamSyncGuard guard;
-  magma_dgetrs_gpu(trans, n, nrhs, dA, ldda, ipiv, dB, lddb, info);
-  AT_CUDA_CHECK(cudaGetLastError());
-}
-
-template<>
-void magmaLuSolve<float>(
-    magma_int_t n, magma_int_t nrhs, float* dA, magma_int_t ldda, magma_int_t* ipiv,
-    float* dB, magma_int_t lddb, magma_int_t* info, magma_trans_t trans) {
-  MagmaStreamSyncGuard guard;
-  magma_sgetrs_gpu(trans, n, nrhs, dA, ldda, ipiv, dB, lddb, info);
-  AT_CUDA_CHECK(cudaGetLastError());
-}
-
-template<>
-void magmaLuSolve<c10::complex<double>>(
-    magma_int_t n, magma_int_t nrhs, c10::complex<double>* dA, magma_int_t ldda, magma_int_t* ipiv,
-    c10::complex<double>* dB, magma_int_t lddb, magma_int_t* info, magma_trans_t trans) {
-  MagmaStreamSyncGuard guard;
-  magma_zgetrs_gpu(trans, n, nrhs, reinterpret_cast<magmaDoubleComplex*>(dA), ldda, ipiv, reinterpret_cast<magmaDoubleComplex*>(dB), lddb, info);
-  AT_CUDA_CHECK(cudaGetLastError());
-}
-
-template<>
-void magmaLuSolve<c10::complex<float>>(
-    magma_int_t n, magma_int_t nrhs, c10::complex<float>* dA, magma_int_t ldda, magma_int_t* ipiv,
-    c10::complex<float>* dB, magma_int_t lddb, magma_int_t* info, magma_trans_t trans) {
-  MagmaStreamSyncGuard guard;
-  magma_cgetrs_gpu(trans, n, nrhs, reinterpret_cast<magmaFloatComplex*>(dA), ldda, ipiv, reinterpret_cast<magmaFloatComplex*>(dB), lddb, info);
-  AT_CUDA_CHECK(cudaGetLastError());
-}
-
-template<>
-void magmaLuSolveBatched<double>(
-    magma_int_t n, magma_int_t nrhs, double** dA_array, magma_int_t ldda, magma_int_t** dipiv_array,
-    double** dB_array, magma_int_t lddb, magma_int_t& info,
-    magma_int_t batchsize, const MAGMAQueue& magma_queue, magma_trans_t trans) {
-  info = magma_dgetrs_batched(trans, n, nrhs, dA_array, ldda, dipiv_array, dB_array, lddb, batchsize, magma_queue.get_queue());
-  AT_CUDA_CHECK(cudaGetLastError());
-}
-
-template<>
-void magmaLuSolveBatched<float>(
-    magma_int_t n, magma_int_t nrhs, float** dA_array, magma_int_t ldda, magma_int_t** dipiv_array,
-    float** dB_array, magma_int_t lddb, magma_int_t& info,
-    magma_int_t batchsize, const MAGMAQueue& magma_queue, magma_trans_t trans) {
- info = magma_sgetrs_batched(trans, n, nrhs, dA_array, ldda, dipiv_array, dB_array, lddb, batchsize, magma_queue.get_queue());
- AT_CUDA_CHECK(cudaGetLastError());
-}
-
-template<>
-void magmaLuSolveBatched<c10::complex<double>>(
-    magma_int_t n, magma_int_t nrhs, c10::complex<double>** dA_array, magma_int_t ldda, magma_int_t** dipiv_array,
-    c10::complex<double>** dB_array, magma_int_t lddb, magma_int_t& info,
-    magma_int_t batchsize, const MAGMAQueue& magma_queue, magma_trans_t trans) {
-  info = magma_zgetrs_batched(trans, n, nrhs, reinterpret_cast<magmaDoubleComplex**>(dA_array), ldda, dipiv_array, reinterpret_cast<magmaDoubleComplex**>(dB_array), lddb, batchsize, magma_queue.get_queue());
-  AT_CUDA_CHECK(cudaGetLastError());
-}
-
-template<>
-void magmaLuSolveBatched<c10::complex<float>>(
-    magma_int_t n, magma_int_t nrhs, c10::complex<float>** dA_array, magma_int_t ldda, magma_int_t** dipiv_array,
-    c10::complex<float>** dB_array, magma_int_t lddb, magma_int_t& info,
-    magma_int_t batchsize, const MAGMAQueue& magma_queue, magma_trans_t trans) {
- info = magma_cgetrs_batched(trans, n, nrhs, reinterpret_cast<magmaFloatComplex**>(dA_array), ldda, dipiv_array, reinterpret_cast<magmaFloatComplex**>(dB_array), lddb, batchsize, magma_queue.get_queue());
- AT_CUDA_CHECK(cudaGetLastError());
-}
+#endif
 
 namespace {
 
@@ -719,18 +335,22 @@ magma_trans_t to_magma(TransposeType trans) {
 
 namespace {
 
-void _warn_once_magma_deprecation(const std::string& op_name) {
+void _warn_once_magma_deprecation(const std::string& op_name, bool force_cusolver = true) {
   if (at::globalContext().linalgPreferredBackend() == at::LinalgBackend::Magma) {
+    std::string warn_force_cusolver = force_cusolver
+      ? " " + op_name + " will try dispatching to cuSOLVER instead. " +
+        "If you see any error messages, please, file an issue on GitHub."
+      : "";
     TORCH_WARN_ONCE(
-      op_name, ": ",
-      "MAGMA, as a linear algebra backend, is deprecated and will be removed ",
-      "in future releases. ",
-      op_name, " will try dispatching to cuSOLVER instead. "
-      "If you see any error messages, please, file an issue on GitHub."
+      op_name, ": "
+      "MAGMA, as a linear algebra backend, is deprecated and will be removed "
+      "in future releases.",
+      warn_force_cusolver
     );
   }
 }
 
+#if defined(USE_ROCM)
 template <typename scalar_t>
 void apply_ldl_factor_magma(
     const Tensor& A,
@@ -795,6 +415,7 @@ void ldl_factor_magma(
         apply_ldl_factor_magma<scalar_t>(LD, pivots, info, upper);
       });
 }
+#endif
 
 void ldl_factor_kernel(
     const Tensor& LD,
@@ -802,36 +423,33 @@ void ldl_factor_kernel(
     const Tensor& info,
     bool upper,
     bool hermitian) {
+#if defined(USE_ROCM)
+  _warn_once_magma_deprecation("linalg.eig", /*force_cusolver=*/false);
   auto preferred_backend = at::globalContext().linalgPreferredBackend();
   switch (preferred_backend) {
-    case at::LinalgBackend::Cusolver:
-       { ldl_factor_cusolver(
-          LD, pivots, info, upper, hermitian);
-        return;
-}
-    case at::LinalgBackend::Magma:
-       { ldl_factor_magma(LD, pivots, info, upper, hermitian);
-        return;
-}
-    default:
-    // By default use cusolver if available and magma otherwise.
-    // If cusolver and magma 2.5.4+ are both available and hermitian=true,
-    // call magma for complex inputs
-#ifdef USE_LINALG_SOLVER
-#if AT_MAGMA_ENABLED() && (AT_MAGMA_VERSION >= 254)
-      if (LD.is_complex() && hermitian) {
-        return ldl_factor_magma(
-            LD, pivots, info, upper, hermitian);
-      }
-#endif
-    { ldl_factor_cusolver(
-      LD, pivots, info, upper, hermitian);
-      return;
+    case at::LinalgBackend::Cusolver: {
+      return ldl_factor_cusolver(LD, pivots, info, upper, hermitian);
     }
-#else
+    case at::LinalgBackend::Magma: {
       return ldl_factor_magma(LD, pivots, info, upper, hermitian);
-#endif
+    }
+    default: {
+      // If cusolver and magma 2.5.4+ are both available and hermitian=true (on ROCm),
+      // call magma for complex inputs
+      #if AT_MAGMA_ENABLED() && (AT_MAGMA_VERSION >= 20504)
+      if (LD.is_complex() && hermitian) {
+        return ldl_factor_magma(LD, pivots, info, upper, hermitian);
+      }
+      #endif
+      return ldl_factor_cusolver(LD, pivots, info, upper, hermitian);
+    }
   }
+#endif
+    // cuSOLVER has no Hermitian LDL for complex inputs, so the custom kernel takes them.
+    // For real inputs, where hermitian=true is sytrf too, the custom kernel is faster, yet
+    // they are still dispatched to cuSOLVER.
+    return hermitian && LD.is_complex() ? ::at::native::ldl_factor_blas3_kernel(LD, pivots, info, upper)
+                                          : ldl_factor_cusolver(LD, pivots, info, upper, hermitian);
 }
 
 void ldl_solve_kernel(
@@ -858,112 +476,64 @@ REGISTER_CUDA_DISPATCH(ldl_solve_stub, &ldl_solve_kernel)
 
 // ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~ cholesky_solve ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-template <typename scalar_t>
-static void apply_cholesky_solve(Tensor& b, Tensor& A, bool upper, int64_t& info) {
-#if !AT_MAGMA_ENABLED()
-TORCH_CHECK(false, "cholesky_solve: MAGMA library not found in "
-    "compilation. Please rebuild with MAGMA.");
-#else
-  magma_uplo_t uplo = upper ? MagmaUpper : MagmaLower;
-
-  auto A_data = A.data_ptr<scalar_t>();
-  auto b_data = b.data_ptr<scalar_t>();
-  magma_int_t n = magma_int_cast(A.size(-2), "A.size(-2)");
-  magma_int_t lda = std::max<magma_int_t>(1, n);
-  magma_int_t nrhs = magma_int_cast(b.size(-1), "b.size(-1)");
-
-  int info_tmp = 0;
-  if (b.dim() == 2) {
-    magmaCholeskySolve<scalar_t>(uplo, n, nrhs, A_data, lda,
-                                 b_data, lda, &info_tmp);
-    info = info_tmp;
+namespace {
+// At the time of writing, the unconditional dispatch
+// to the native cholesky_solve method in cuSOLVER is slow
+// with batched inputs.
+template <bool use_dedicated_kernel_unconditionally = false>
+inline void _cholesky_solve_helper_cuda_cusolver_algo_selector(
+  Tensor& self,
+  const Tensor& A,
+  bool upper) {
+  if constexpr (use_dedicated_kernel_unconditionally) {
+    _cholesky_solve_helper_cuda_cusolver(self, A, upper);
   } else {
-    auto A_mat_stride = matrixStride(A);
-    auto b_mat_stride = matrixStride(b);
-    magma_int_t batch_size = magma_int_cast(batchCount(A), "batchCount");
-
-    scalar_t** A_array;
-    scalar_t** b_array;
-
-    ALLOCATE_ARRAY(A_array, scalar_t*, batch_size);
-    ALLOCATE_ARRAY(b_array, scalar_t*, batch_size);
-
-    // Set up the created arrays
-    for (int64_t i = 0; i < batch_size; i++) {
-      A_array[i] = &A_data[i * A_mat_stride];
-      b_array[i] = &b_data[i * b_mat_stride];
+    // TODO: cusolverDn<T>potrsBatched only supports nrhs == 1 and does not have good performance.
+    // TODO: Non-batched potrs is too slow in the batched setting compared to two triangular solves.
+    // Non-batched input -> non-batched potrs.
+    // Batched input -> two triangular solves.
+    if (batchCount(self) == 1) {
+      _cholesky_solve_helper_cuda_cusolver(self, A, upper);
+    } else {
+      const auto L = upper
+        ? c10::MaybeOwned<Tensor>::owned(A.mH())
+        : c10::MaybeOwned<Tensor>::borrowed(A);
+      // NOTE: we tolerate redispatch with at::triangular_solve_triangular
+      // because it handles memory layout optimization and conj/neg flags.
+      // IMPORTANT NOTE: `self` and `A` are not processed for kernel calls yet!
+      // Step 1: Solve for Y: L Y = B or U^H Y = B.
+      at::linalg_solve_triangular_out(self, *L, self, /*upper=*/false);
+      // Step 2: Solve for X: L^H X = Y or U X = Y.
+      at::linalg_solve_triangular_out(self, L->mH(), self, /*upper=*/true);
     }
-
-    MAGMAQueue magma_queue(b.get_device());
-
-    constexpr int64_t batch_limit = 65535;
-    // Compute as many batches of 65535 possible
-    // The number of "mini"-batches are floor(batch_size / batch_limit)
-    // and these cover floor(batch_size / batch_limit) * batch_limit matrix solves
-    int64_t mini_batches = batch_size / batch_limit, mini_idx;
-    for (mini_idx = 0; mini_idx < mini_batches * batch_limit; mini_idx += batch_limit) {
-      scalar_t** A_array_cur = &A_array[mini_idx];
-      scalar_t** b_array_cur = &b_array[mini_idx];
-
-      magmaCholeskySolveBatched<scalar_t>(
-          uplo, n, nrhs, A_array_cur, lda, b_array_cur, lda,
-          info_tmp, batch_limit, magma_queue);
-
-      if (info_tmp != 0) {
-        break;
-      }
-    }
-
-    // Compute whatever is left = batch_size - floor(batch_size / batch_limit) * batch_limit
-    // which concisely is equal to batch_size % batch_limit
-    if (batch_size % batch_limit != 0 && info_tmp == 0) {
-      magmaCholeskySolveBatched<scalar_t>(
-          uplo, n, nrhs, &A_array[mini_idx], lda, &b_array[mini_idx], lda,
-          info_tmp, batch_size % batch_limit, magma_queue);
-    }
-
-    info = info_tmp;
   }
-#endif
 }
 
-Tensor _cholesky_solve_helper_cuda_magma(const Tensor& self, const Tensor& A, bool upper) {
-  int64_t info = 0;
-  auto self_working_copy = cloneBatchedColumnMajor(self);
-  auto A_working_copy = cloneBatchedColumnMajor(A);
-  AT_DISPATCH_FLOATING_AND_COMPLEX_TYPES(self.scalar_type(), "cholesky_solve_cuda", [&]{
-    apply_cholesky_solve<scalar_t>(self_working_copy, A_working_copy, upper, info);
-  });
-  TORCH_CHECK(info == 0, "MAGMA cholesky_solve : invalid argument: ", -info);
-  return self_working_copy;
+inline void _cholesky_solve_helper_cuda_cusolver_dispatcher(
+    Tensor& self,
+    const Tensor& A,
+    bool upper) {
+  // For now, unconditional dispatch to the dedicated cholesky solve
+  // kernel in cuSOLVER is slow for batched inputs.
+  // TODO: switch once resolved.
+  _cholesky_solve_helper_cuda_cusolver_algo_selector<
+    /*use_dedicated_kernel_unconditionally=*/false
+  >(self, A, upper);
 }
 
-// Todo: cusolverDn<T>potrsBatched only supports nrhs == 1 and does not have good performance.
-//     Batched cholesky_solve is dispatched to magma.
+} // namespace (anonymous)
+
 Tensor _cholesky_solve_helper_cuda(const Tensor& self, const Tensor& A, bool upper) {
-#if defined(USE_LINALG_SOLVER)
-  auto preferred_backend = at::globalContext().linalgPreferredBackend();
-  switch (preferred_backend) {
-    case at::LinalgBackend::Cusolver:
-      return _cholesky_solve_helper_cuda_cusolver(self, A, upper);
-    case at::LinalgBackend::Magma:
-      return _cholesky_solve_helper_cuda_magma(self, A, upper);
-    default:
-      if (batchCount(self) == 1 || !use_magma_) {
-        return _cholesky_solve_helper_cuda_cusolver(self, A, upper);
-      } else {
-        return _cholesky_solve_helper_cuda_magma(self, A, upper);
-      }
-  }
-#else
-  return _cholesky_solve_helper_cuda_magma(self, A, upper);
-#endif
+  _warn_once_magma_deprecation("linalg.cholesky_solve");
+  at::Tensor self_working_copy = cloneBatchedColumnMajor(self);
+  _cholesky_solve_helper_cuda_cusolver_dispatcher(self_working_copy, A, upper);
+  return self_working_copy;
 }
 
 // ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~ cholesky ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 static void cholesky_kernel(const Tensor& input, const Tensor& info, bool upper) {
-  _warn_once_magma_deprecation("linalg.eig");
+  _warn_once_magma_deprecation("linalg.cholesky");
   cholesky_helper_cusolver(input, upper, info);
 }
 
@@ -971,281 +541,219 @@ REGISTER_CUDA_DISPATCH(cholesky_stub, &cholesky_kernel)
 
 // ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~ cholesky_inverse ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-/*
-Computes the inverse of a symmetric (Hermitian) positive-definite matrix n-by-n matrix 'input' using the Cholesky solver
-This is an in-place routine, content of 'input' is overwritten.
-'infos' is an int Tensor containing error codes for each matrix in the batched input.
-MAGMA requires 'infos' to reside in CPU memory.
-For more information see MAGMA's documentation for POTRS routine.
-*/
-template <typename scalar_t>
-static void apply_cholesky_inverse(Tensor& input, Tensor& infos, bool upper) {
-#if !AT_MAGMA_ENABLED()
-  TORCH_CHECK(false, "cholesky_inverse: MAGMA library not found in compilation. Please rebuild with MAGMA.");
-#else
-  // magmaCholeskyInverse (magma_dpotri_gpu) is slow because internally
-  // it transfers data several times between GPU and CPU and calls lapack routine on CPU
-  // using magmaCholeskySolveBatched is a lot faster
-  // note that magmaCholeskySolve is also slow
-
-  // 'input' is modified in-place we need to clone it and replace with a diagonal matrix
-  // for apply_cholesky_solve
-  auto input_working_copy = cloneBatchedColumnMajor(input);
-
-  // 'input' tensor has to be a batch of diagonal matrix
-  input.fill_(0);
-  input.diagonal(/*offset=*/0, /*dim1=*/-2, /*dim2=*/-1).fill_(1);
-
-  Tensor result_u, input_u;
-  if (input.dim() == 2) {
-    // unsqueezing here so that the batched version is used
-    result_u = input.unsqueeze(0);
-    input_u = input_working_copy.unsqueeze(0);
-  } else {
-    result_u = input;
-    input_u = input_working_copy;
-  }
-
-  // magma's potrs_batched doesn't take matrix-wise array of ints as an 'info' argument
-  // it returns a single 'magma_int_t'
-  // if info = 0 the operation is successful, if info = -i, the i-th parameter had an illegal value.
-  int64_t info_tmp = 0;
-  apply_cholesky_solve<scalar_t>(result_u, input_u, upper, info_tmp);
-  infos.fill_(info_tmp);
-#endif
-}
-
-// This is a type dispatching helper function for 'apply_cholesky_inverse'
-Tensor& cholesky_inverse_kernel_impl_magma(Tensor &result, Tensor& infos, bool upper) {
-  AT_DISPATCH_FLOATING_AND_COMPLEX_TYPES(result.scalar_type(), "cholesky_inverse_out_cuda", [&]{
-    apply_cholesky_inverse<scalar_t>(result, infos, upper);
-  });
-  return result;
-}
-
-Tensor& cholesky_inverse_kernel_impl(Tensor &result, Tensor& infos, bool upper) {
+Tensor& cholesky_inverse_kernel_impl(Tensor &result, [[maybe_unused]] Tensor& infos, bool upper) {
   // This function calculates the inverse matrix in-place
   // result should be in column major order and contain matrices to invert
-  // the content of result is overwritten by 'apply_cholesky_inverse'
-#if defined(USE_LINALG_SOLVER)
-  auto preferred_backend = at::globalContext().linalgPreferredBackend();
-  switch (preferred_backend) {
-    case at::LinalgBackend::Cusolver:
-      return cholesky_inverse_kernel_impl_cusolver(result, infos, upper);
-    case at::LinalgBackend::Magma:
-      return cholesky_inverse_kernel_impl_magma(result, infos, upper);
-    default:
-      if (batchCount(result) == 1 ||
-          !use_magma_) {
-        return cholesky_inverse_kernel_impl_cusolver(result, infos, upper);
-      } else {
-        return cholesky_inverse_kernel_impl_magma(result, infos, upper);
-      }
-  }
-#else
-  return cholesky_inverse_kernel_impl_magma(result, infos, upper);
-#endif
-
+  // the content of result is overwritten
+  _warn_once_magma_deprecation("linalg.cholesky_inverse");
+  at::Tensor A = cloneBatchedColumnMajor(result);
+  result.fill_(0);
+  result.diagonal(/*offset=*/0, /*dim1=*/-2, /*dim2=*/-1).fill_(1);
+  _cholesky_solve_helper_cuda_cusolver_dispatcher(result, A, upper);
+  return result;
 }
 
 REGISTER_CUDA_DISPATCH(cholesky_inverse_stub, &cholesky_inverse_kernel_impl)
 
 // ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~ lu ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-/*
-  Computes the LU decomposition of a m×n matrix or batch of matrices in 'input' tensor.
-  This is an in-place routine, content of 'input', 'pivots', and 'infos' is overwritten.
-  This is a "looped" variant for calling single input MAGMA function on batched input.
+enum class SolverBackend : char {
+  CUSOLVER,
+  CUBLAS,
+  // a temporary backend for custom kernels before/when cuSOLVER/cuBLAS catches up with MAGMA,
+  // these are mostly batched cases (>= 4) of shapes above 256.
+  CUSTOM
+};
+#ifndef USE_ROCM
+namespace {
 
-  Args:
-  * `input` - [in] the input matrix for LU decomposition
-              [out] the LU decomposition
-  * `pivots` - [out] the pivot indices
-  * `infos` - [out] error codes, positive values indicate singular matrices
-  * `compute_pivots` - controls whether LU is computed with or without pivoting
+  // Based on benchmarks across H100, A100, L40, RTX5090 with about 3800 points:
+  // - with batch dims in the range 2^i, with i in 0-8;
+  // - square matrices of dim 2^i and (2^{i+1} + 2^i)/2, with 2^k <= 8192;
+  // - square matrices of dim 2^i-/+1;
+  // Rule: use cuSOLVER when n * n > threshold, where threshold depends on
+  // batch size and dtype.
 
-  For further details, please see the MAGMA documentation for magma_dgetrf_gpu.
-*/
-template <typename scalar_t>
-static void apply_lu_factor_looped_magma(const Tensor& input, const Tensor& pivots, const Tensor& infos, bool compute_pivots) {
-#if !AT_MAGMA_ENABLED()
-  // This should never be thrown if the calling functions are correct.
-  TORCH_CHECK(false, "linalg.lu_factor: PyTorch was not compiled with MAGMA support.");
-#else
-  // magmaLu and magmaLuNoPiv require infos and pivots tensor to be on CPU
-  // the data is later copied back to the appropriate output tensor
-  Tensor infos_cpu = at::empty_like(infos, infos.options().device(kCPU).pinned_memory(true));
+  // === Pivoted LU (compute_pivots=true) ===
+  // batch <= 2:
+  //   threshold = T * batch
+  //   float32/complex64: T = 8400
+  //   float64/complex128: T = 2200
 
-  auto input_data = input.data_ptr<scalar_t>();
-  auto infos_data = infos_cpu.mutable_data_ptr<magma_int_t>();
-  auto input_matrix_stride = matrixStride(input);
-  auto pivots_stride = pivots.size(-1);
-  auto batch_size = batchCount(input);
-  magma_int_t m = magma_int_cast(input.size(-2), "m");
-  magma_int_t n = magma_int_cast(input.size(-1), "n");
-  auto leading_dimension = std::max<magma_int_t>(1, m);
+  // batch > 2:
+  //   float32/complex64: threshold = 18600 * batch
+  //   float64:           threshold = 16600 * batch * isqrt(batch)
+  //   complex128:        threshold = 5200 * batch * isqrt(batch)
 
-  if (compute_pivots) {
-    Tensor pivots_cpu = at::empty_like(pivots, pivots.options().device(kCPU).pinned_memory(true));
-    auto pivots_data = pivots_cpu.mutable_data_ptr<magma_int_t>();
-    for (decltype(batch_size) i = 0; i < batch_size; i++) {
-      scalar_t* input_working_ptr = &input_data[i * input_matrix_stride];
-      int* pivots_working_ptr = &pivots_data[i * pivots_stride];
-      int* infos_working_ptr = &infos_data[i];
-      magmaLu<scalar_t>(m, n, input_working_ptr, leading_dimension, pivots_working_ptr, infos_working_ptr);
+  // cuBLAS's strided-batched kernel is nearly O(1) in batch for fixed N -
+  // it processes all matrices in one launch. cuSOLVER is O(batch) since it
+  // processes matrices independently. So cuBLAS wins at high batch / small N,
+  // and the threshold grows with batch.
+
+  // float64 needs super-linear scaling (batch^1.5) because cuBLAS's cost
+  // grows more slowly with N for float64 than for other dtypes - its
+  // advantage over cuSOLVER persists to larger N at high batch. Empirically
+  // N^2/batch at the crossover roughly doubles each time batch doubles.
+
+  // complex128 also uses batch^1.5 scaling empirically, though its crossover
+  // ratios are less regular. The lower multiplier (5200 vs 16600) reflects
+  // that cuSOLVER overtakes cuBLAS at smaller N for complex128.
+  //
+  // NOTE: additionally validated on Blackwell CUDA 13.2 with FP64 emulation
+  // on/off for cuSOLVER (on by default for cuBLAS).
+  // No severe mispredictions observed.
+  //
+  // === No-pivot LU (compute_pivots=false) ===
+  // Based on benchmarks across A100, H100, GB200 (~540 points).
+  //
+  // batch <= 4: cuSOLVER
+  // batch 5-16: threshold = 4096 * batch (all dtypes)
+  // batch > 16:
+  //   float32/complex64: threshold = 4096 * batch
+  //   complex128:        threshold = 9216 * batch
+  //   float64:           threshold = 16384 * batch
+  //
+  // Unlike pivoted LU, no super-linear (batch^1.5) scaling is needed because
+  // cuSOLVER's nopiv algorithm has lower per-matrix overhead, keeping the
+  // crossover n^2/batch roughly constant across batch sizes.
+  inline SolverBackend get_lu_factor_solver_backend(int64_t batch, int64_t m, int64_t n, int64_t lda, const ScalarType& dtype, bool compute_pivots = true) {
+    // The custom kernel does int arithmetic on offsets and loop bounds, so it requires
+    // (lda >= m, so bounding lda bounds m too):
+    // - batch * lda: per-batch offsets into pivots and the permutation workspace;
+    // - lda * min(n, MAX_RECNB) + 1024: linearized rank-1 update index in the tall panel kernel;
+    // - n + SWP_WIDTH: column tile count of row swaps.
+    constexpr int64_t int_max = std::numeric_limits<int>::max();
+    const bool custom_fits_int = batch * lda <= int_max
+      && lda * std::min<int64_t>(n, 32) <= int_max - 1024
+      && n <= int_max - 4; // SWP_WIDTH
+
+    // Select a custom (pivoted) LU factorization kernel over cuSOLVER/cuBLAS.
+    // The kernel is benchmarked on/tuned for A100, H100, L40S, GB200.
+    if (m == n && batch <= 65535 && m >= 256 && custom_fits_int
+      && ((compute_pivots && batch >= 4) || (!compute_pivots && batch >= 16 && m <= 1024))
+    ) {
+      return SolverBackend::CUSTOM;
     }
-    pivots.copy_(pivots_cpu);
-  } else {
-    for (decltype(batch_size) i = 0; i < batch_size; i++) {
-      scalar_t* input_working_ptr = &input_data[i * input_matrix_stride];
-      int* infos_working_ptr = &infos_data[i];
-      magmaLuNoPiv<scalar_t>(m, n, input_working_ptr, leading_dimension, infos_working_ptr);
+
+    // cuBLAS does not support rectangular inputs.
+    if (m != n) {
+      // Custom kernel for m <= 1024 and batch >= 4 (pivoted) or batch >= 16 (nopiv).
+      // Based on benchmarks extended from the square case (note, they agree)
+      // TODO: explore m > 1024
+      if ((compute_pivots ? batch >= 4 : batch >= 16) && batch <= 65535
+        && (1 <= m && m <= 1024)
+        && custom_fits_int
+      ) {
+        return SolverBackend::CUSTOM;
+      }
+      return SolverBackend::CUSOLVER;
     }
+
+    int64_t threshold = 0;
+    if (!compute_pivots) {
+      // Batch regimes:
+      // batch <= 4 - cuSOLVER
+      // batch 5-16 (cuBLAS batching advantage is modest) and batch > 16
+      // (cuBLAS batching advantage is substantial, dtype-dependent).
+      if (batch <= 4) {
+        return SolverBackend::CUSOLVER;
+      }
+      else if (batch <= 16) {
+        threshold = 4096 * batch;
+      } else {
+        switch (dtype) {
+          case ScalarType::Float:
+          case ScalarType::ComplexFloat:
+            threshold = 4096 * batch;
+            break;
+          case ScalarType::ComplexDouble:
+            threshold = 9216 * batch;
+            break;
+          default:
+            // i.e. Double
+            threshold = 16384 * batch;
+        }
+      }
+    } else { // pivoted LU
+      if (batch == 1) {
+        // cuBLAS is optimized for batched inputs; at batch=1 it has no advantage.
+        return SolverBackend::CUSOLVER;
+      }
+      if (batch == 2) {
+        // Pivoted LU, batch <= 2: cuBLAS has minimal batching advantage - kernel
+        // launch overhead dominates. cuSOLVER is competitive at much smaller N,
+        // so lower thresholds suffice.
+        switch (dtype) {
+          case ScalarType::Float:
+          case ScalarType::ComplexFloat:
+            threshold = 8400 * batch;
+            break;
+          default:
+            // i.e. Double, ComplexDouble
+            threshold = 2200 * batch;
+        }
+      } else {
+        // Pivoted LU, batch > 2: cuBLAS's batching advantage kicks in.
+        // For float64/complex128 this advantage grows super-linearly (cuBLAS
+        // stays flat while cuSOLVER scales linearly), captured by the
+        // batch * isqrt(batch) term.
+        switch (dtype) {
+          case ScalarType::Float:
+          case ScalarType::ComplexFloat:
+            threshold = 18600 * batch;
+            break;
+          case ScalarType::Double:
+            threshold = 16600 * batch * static_cast<int64_t>(std::sqrt(batch));
+            break;
+          default:
+            // i.e. ComplexDouble
+            threshold = 5200 * batch * static_cast<int64_t>(std::sqrt(batch));
+        }
+      }
+    }
+
+    return n * n > threshold ? SolverBackend::CUSOLVER : SolverBackend::CUBLAS;
   }
-  infos.copy_(infos_cpu);
+
+}
 #endif
-}
-
-/*
-  Computes the LU decomposition of a m×n matrix or batch of matrices in 'input' tensor.
-  This is an in-place routine, content of 'input', 'pivots', and 'infos' is overwritten.
-  This is a specialized batched variant, it is expected to be faster than the "looped" version only for small inputs.
-
-  Args:
-  * `input` - [in] the input matrix for LU decomposition
-              [out] the LU decomposition
-  * `pivots` - [out] the pivot indices
-  * `infos` - [out] error codes, positive values indicate singular matrices
-  * `compute_pivots` - controls whether LU is computed with or without pivoting
-
-  For further details, please see the MAGMA documentation for magma_dgetrf_batched.
-*/
-template <typename scalar_t>
-static void apply_lu_factor_batched_magma(const Tensor& input, const Tensor& pivots, const Tensor& infos, bool compute_pivots) {
-#if !AT_MAGMA_ENABLED()
-  TORCH_CHECK(
-      false,
-      "Calling linalg.lu_factor on a CUDA tensor requires compiling ",
-      "PyTorch with MAGMA. Please rebuild with MAGMA.");
-#else
-  // There is a bug in lu_factor_batched_magma in MAGMA < 2.5.2, see
-  // https://bitbucket.org/icl/magma/issues/13/getrf_batched-kernel-produces-nans-on
-  std::tuple<magma_int_t, magma_int_t, magma_int_t> version;
-  magma_version(&std::get<0>(version), &std::get<1>(version), &std::get<2>(version));
-  const bool magma_batched_buggy = version < std::make_tuple<magma_int_t, magma_int_t, magma_int_t>(2, 5, 2);
-  TORCH_CHECK(!magma_batched_buggy, "linalg.lu_factor has buggs on MAGMA < 2.5.2. Please update your MAGMA version to a newer one.");
-
-  auto input_data = input.data_ptr<scalar_t>();
-  auto infos_data = infos.data_ptr<magma_int_t>();
-  auto input_matrix_stride = matrixStride(input);
-  magma_int_t batch_size = magma_int_cast(batchCount(input), "batchCount");
-
-  magma_int_t m = magma_int_cast(input.size(-2), "m");
-  magma_int_t n = magma_int_cast(input.size(-1), "n");
-  auto leading_dimension = std::max<magma_int_t>(1, m);
-
-  scalar_t** input_array;
-  ALLOCATE_ARRAY(input_array, scalar_t*, batch_size);
-
-  // Set up array of pointers to matrices
-  for (int64_t i = 0; i < batch_size; i++) {
-    input_array[i] = &input_data[i * input_matrix_stride];
-  }
-
-  // needed to run lu tests in parallel, see https://github.com/pytorch/pytorch/issues/82894 for examples
-  // of failures
-  c10::cuda::device_synchronize();
-  MAGMAQueue magma_queue(input.get_device());
-
-  if (compute_pivots) {
-    auto pivots_data = pivots.data_ptr<magma_int_t>();
-    auto pivots_stride = pivots.size(-1);
-    // fill pivots with ones to avoid memory access violations inside magma kernels
-    // magmaLuBatched might not set the values for it
-    // see https://github.com/pytorch/pytorch/pull/53064
-    pivots.fill_(1);
-    magma_int_t** pivots_array;
-    ALLOCATE_ARRAY(pivots_array, magma_int_t*, batch_size);
-    for (int64_t i = 0; i < batch_size; i++) {
-      pivots_array[i] = &pivots_data[i * pivots_stride];
-    }
-    magmaLuBatched<scalar_t>(m, n, input_array, leading_dimension, pivots_array, infos_data, batch_size, magma_queue);
-  } else {
-    magmaLuNoPivBatched<scalar_t>(m, n, input_array, leading_dimension, infos_data, batch_size, magma_queue);
-  }
-
-  // block CPU until all operations on the queue are finished
-  // this explicit sync prevents garbage results from the subsequent magmaLuSolveBatched call from a different queue
-  magma_queue_sync(magma_queue.get_queue());
-#endif
-}
-
-static void lu_factor_looped_magma(const Tensor& input, const Tensor& pivots, const Tensor& infos, bool compute_pivots) {
-  AT_DISPATCH_FLOATING_AND_COMPLEX_TYPES(input.scalar_type(), "lu_factor_magma_looped", [&]{
-    apply_lu_factor_looped_magma<scalar_t>(input, pivots, infos, compute_pivots);
-  });
-}
-
-static void lu_factor_batched_magma(const Tensor& input, const Tensor& pivots, const Tensor& infos, bool compute_pivots) {
-  AT_DISPATCH_FLOATING_AND_COMPLEX_TYPES(input.scalar_type(), "lu_factor_magma_batched", [&]{
-    apply_lu_factor_batched_magma<scalar_t>(input, pivots, infos, compute_pivots);
-  });
-}
 
 static void lu_factor(const Tensor& input, const Tensor& pivots, const Tensor& infos, bool compute_pivots) {
+  _warn_once_magma_deprecation("linalg.lu_factor");
+
   auto batch_size = batchCount(input);
   (void) batch_size; // Silence unused warning in some builds
   auto m = input.size(-2);
   auto n = input.size(-1);
 
-  const auto lu_factor_magma = [batch_size](const Tensor& input, const Tensor& pivots, const Tensor& infos, const bool compute_pivots) {
-    if (batch_size == 1) {
-      lu_factor_looped_magma(input, pivots, infos, compute_pivots);
-    } else {
-      lu_factor_batched_magma(input, pivots, infos, compute_pivots);
-    }
-  };
-
-  const auto preferred_backend = at::globalContext().linalgPreferredBackend();
-#ifdef USE_LINALG_SOLVER
   const auto lu_factor_cusolver = [batch_size, m, n](const Tensor& input, const Tensor& pivots, const Tensor& infos, bool compute_pivots) {
+#ifdef USE_ROCM
+    // FIXME: this heuristic is likely incorrect for ROCM.
     if (m != n || (batch_size == 1 || m >= 512)) {
       lu_factor_looped_cusolver(input, pivots, infos, compute_pivots);
     } else {
       lu_factor_batched_cublas(input, pivots, infos, compute_pivots);
     }
+#else
+    // Same lda as in lu_batched_blas3_kernel
+    const auto lda = std::max(input.stride(-1), std::max<int64_t>(1, m));
+    const auto solver_backend = get_lu_factor_solver_backend(batch_size, m, n, lda, input.scalar_type(), compute_pivots);
+    switch (solver_backend) {
+      case SolverBackend::CUSOLVER:
+        lu_factor_looped_cusolver(input, pivots, infos, compute_pivots);
+        break;
+      case SolverBackend::CUBLAS:
+        lu_factor_batched_cublas(input, pivots, infos, compute_pivots);
+        break;
+      case SolverBackend::CUSTOM:
+        ::at::native::lu_batched_blas3_kernel(input, pivots, infos, compute_pivots);
+        break;
+    }
+#endif
   };
 
-  if (preferred_backend == at::LinalgBackend::Cusolver) {
-    lu_factor_cusolver(input, pivots, infos, compute_pivots);
-  } else
-#endif // ifdef USE_LINALG_SOLVER
-  if (preferred_backend == at::LinalgBackend::Magma) {
-    lu_factor_magma(input, pivots, infos, compute_pivots);
-  } else {  // preferred backend == default
-#ifdef USE_LINALG_SOLVER
-#if AT_MAGMA_ENABLED()
-    // If magma batched is buggy, we use cusolver
-    // otherwise, lu_factor just works for square matrices, for non-square matrices magma batched is the fastest
-    // otherwise (i.e. for square matrices), we choose between cusolver and magma using a heuristic
-    // ROCm: magma_batched is buggy on rocm also. If we are here, we have access to hipSOLVER so always use
-    // it instead of magma
-#ifdef USE_ROCM
-    lu_factor_cusolver(input, pivots, infos, compute_pivots);
-#else
-    if (m == n && (batch_size == 1 || m <= 16 || (m <= 128 && batch_size <= 16))) {
-      lu_factor_cusolver(input, pivots, infos, compute_pivots);
-    } else {
-      lu_factor_batched_magma(input, pivots, infos, compute_pivots);
-    }
-#endif // USE_ROCM
-#else // !AT_MAGMA_ENABLED
-    lu_factor_cusolver(input, pivots, infos, compute_pivots);
-#endif // AT_MAGMA_ENABLED
-#else // !USE_LINALG_SOLVER
-    lu_factor_magma(input, pivots, infos, compute_pivots);
-#endif // USE_LINALG_SOLVER
-  }
+  // cusolver backend by default
+  lu_factor_cusolver(input, pivots, infos, compute_pivots);
 
   // We return the trivial permutation of pivots starting with 1 (FORTRAN indexing)
   if (!compute_pivots) {
@@ -1347,7 +855,7 @@ void triangular_solve_kernel(const Tensor& A, const Tensor& B, bool left, bool u
     } else {
       triangular_solve_batched_magma(A, B, left, upper, transpose, unitriangular);
     }
-#endif // AT_MAGMA_ENABLED() || !defined(USE_ROCM)
+#endif // !AT_MAGMA_ENABLED() || !defined(USE_ROCM)
   }
 }
 
@@ -1408,129 +916,9 @@ REGISTER_CUDA_DISPATCH(geqrf_stub, &geqrf_kernel)
 
 // ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~ linalg_eigh ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-template <typename scalar_t>
-static void apply_magma_eigh(const Tensor& values, const Tensor& vectors, const Tensor& infos, bool upper, bool compute_eigenvectors) {
-#if !AT_MAGMA_ENABLED()
-  TORCH_CHECK(
-    false,
-    "Calling torch.linalg.eigh/eigvalsh on a CUDA tensor requires compiling ",
-    "PyTorch with MAGMA. Please use PyTorch built with MAGMA support.");
-#else
-  TORCH_INTERNAL_ASSERT_DEBUG_ONLY(values.device() == kCPU);
-  TORCH_INTERNAL_ASSERT_DEBUG_ONLY(infos.device() == kCPU);
-
-  using value_t = typename c10::scalar_value_type<scalar_t>::type;
-
-  magma_uplo_t uplo = upper ? MagmaUpper : MagmaLower;
-  magma_vec_t jobz = compute_eigenvectors ? MagmaVec : MagmaNoVec;
-
-  magma_int_t n = magma_int_cast(vectors.size(-1), "n");
-  auto lda = std::max<magma_int_t>(1, n);
-  auto batch_size = batchCount(vectors);
-
-  auto vectors_stride = matrixStride(vectors);
-  auto values_stride = values.size(-1);
-
-  auto vectors_data = vectors.data_ptr<scalar_t>();
-  auto values_data = values.data_ptr<value_t>();
-  auto infos_data = infos.data_ptr<magma_int_t>();
-
-  scalar_t* wA;
-  ALLOCATE_ARRAY(wA, scalar_t, lda * lda);
-
-  // Run once, first to get the optimum work sizes.
-  // Since we deal with batches of matrices with the same dimensions, doing this outside
-  // the loop saves (batch_size - 1) workspace queries which would provide the same result
-  // and (batch_size - 1) calls to allocate and deallocate workspace using at::empty()
-  magma_int_t lwork = -1;
-  scalar_t wkopt;
-  magma_int_t liwork = -1;
-  magma_int_t iwkopt;
-  magma_int_t lrwork = -1;
-  value_t rwkopt;
-  magmaSyevd<scalar_t, value_t>(jobz, uplo, n, vectors_data, lda, values_data,
-    wA, lda, &wkopt, lwork, &rwkopt, lrwork, &iwkopt, liwork, infos_data);
-
-  scalar_t* work;
-  magma_int_t* iwork;
-  lwork = magma_int_cast(std::max<int64_t>(1, real_impl<scalar_t, value_t>(wkopt)), "work_size");
-  liwork = magma_int_cast(std::max<int64_t>(1, iwkopt), "iwork_size");
-  ALLOCATE_ARRAY(work, scalar_t, lwork);
-  ALLOCATE_ARRAY(iwork, magma_int_t, liwork);
-
-  value_t* rwork = nullptr;
-  c10::Storage storage_rwork;
-  if (vectors.is_complex()) {
-    lrwork = magma_int_cast(std::max<int64_t>(1, rwkopt), "rwork_size");
-    storage_rwork = pin_memory<value_t>(lrwork);
-    rwork = static_cast<value_t*>(storage_rwork.mutable_data());
-  }
-
-  for (decltype(batch_size) i = 0; i < batch_size; i++) {
-    scalar_t* vectors_working_ptr = &vectors_data[i * vectors_stride];
-    value_t* values_working_ptr = &values_data[i * values_stride];
-    magma_int_t* info_working_ptr = &infos_data[i];
-    magmaSyevd<scalar_t, value_t>(jobz, uplo, n, vectors_working_ptr, lda, values_working_ptr,
-      wA, lda, work, lwork, rwork, lrwork, iwork, liwork, info_working_ptr);
-    // The current behaviour for Linear Algebra functions to raise an error if something goes wrong
-    // or input doesn't satisfy some requirement
-    // therefore return early since further computations will be wasted anyway
-    if (*info_working_ptr != 0) {
-      return;
-    }
-  }
-#endif
-}
-
-// This is a type dispatch function for 'apply_magma_eigh'
-// For small inputs result is computed on CPU
-void linalg_eigh_magma(const Tensor& eigenvalues, const Tensor& eigenvectors, const Tensor& infos, bool upper, bool compute_eigenvectors) {
-  // MAGMA just calls LAPACK for eigenvectors.size(-1) <= 128
-  // See https://bitbucket.org/icl/magma/src/e6fdca447bd402693e8b0b950a898b6879bbcc41/src/zheevd_gpu.cpp?at=master#lines-258
-  // in addition lda is ignored breaking 0x0 inputs
-  if (eigenvectors.size(-1) > 128) {
-    // MAGMA requires eigenvalues and infos tensors to reside on CPU
-    Tensor eigenvalues_cpu = eigenvalues.to(kCPU);
-    Tensor infos_cpu = infos.to(kCPU);
-
-    AT_DISPATCH_FLOATING_AND_COMPLEX_TYPES(
-      eigenvectors.scalar_type(), "linalg_eigh_magma", [&] {
-        apply_magma_eigh<scalar_t>(
-            eigenvalues_cpu, eigenvectors, infos_cpu, upper, compute_eigenvectors);
-      });
-
-    // Transfer computed by MAGMA results from CPU to GPU
-    eigenvalues.copy_(eigenvalues_cpu);
-    infos.copy_(infos_cpu);
-  } else { // eigenvectors.size(-1) <= 128
-    // transfer to CPU, compute the result and copy back to GPU
-    // this is faster than going through MAGMA that does the same
-    Tensor eigenvalues_cpu = at::empty_like(eigenvalues, eigenvalues.options().device(kCPU));
-    if (compute_eigenvectors) {
-      Tensor eigenvectors_cpu = at::empty_like(eigenvectors, eigenvectors.options().device(kCPU));
-      at::linalg_eigh_out(eigenvalues_cpu, eigenvectors_cpu, eigenvectors.to(kCPU), upper ? "U" : "L");
-      eigenvectors.copy_(eigenvectors_cpu);
-    } else {
-      at::linalg_eigvalsh_out(eigenvalues_cpu, eigenvectors.to(kCPU), upper ? "U" : "L");
-    }
-    eigenvalues.copy_(eigenvalues_cpu);
-  }
-}
-
 void linalg_eigh_kernel(const Tensor& eigenvalues, const Tensor& eigenvectors, const Tensor& infos, bool upper, bool compute_eigenvectors) {
-#if defined(USE_LINALG_SOLVER)
-  auto preferred_backend = at::globalContext().linalgPreferredBackend();
-  switch (preferred_backend) {
-    case at::LinalgBackend::Magma:
-      linalg_eigh_magma(eigenvalues, eigenvectors, infos, upper, compute_eigenvectors);
-      break;
-    case at::LinalgBackend::Cusolver:
-    default:
-      linalg_eigh_cusolver(eigenvalues, eigenvectors, infos, upper, compute_eigenvectors);
-  }
-#else
-  linalg_eigh_magma(eigenvalues, eigenvectors, infos, upper, compute_eigenvectors);
-#endif
+  _warn_once_magma_deprecation("linalg.eigh");
+  linalg_eigh_cusolver(eigenvalues, eigenvectors, infos, upper, compute_eigenvectors);
 }
 
 REGISTER_CUDA_DISPATCH(linalg_eigh_stub, &linalg_eigh_kernel)
@@ -1543,6 +931,7 @@ This is an in-place routine, content of 'input', 'values', 'vectors' is overwrit
 'infos' is an int Tensor containing error codes for each matrix in the batched input.
 For more information see MAGMA's documentation for GEEV routine.
 */
+#if !(defined(CUSOLVER_VERSION) && (CUSOLVER_VERSION >= 11702)) && !(defined(USE_ROCM) && ROCM_VERSION >= 71400)
 template <typename scalar_t>
 void apply_magma_eig(Tensor& values, Tensor& vectors, Tensor& input, Tensor& infos, bool compute_eigenvectors) {
 #if !AT_MAGMA_ENABLED()
@@ -1620,25 +1009,22 @@ void linalg_eig_magma(Tensor& eigenvalues, Tensor& eigenvectors, Tensor& infos, 
   eigenvectors.copy_(eigenvectors_cpu);
   infos.copy_(infos_cpu);
 }
+#endif
+
 void linalg_eig_kernel(Tensor& eigenvalues, Tensor& eigenvectors, Tensor& infos, const Tensor& input, bool compute_eigenvectors) {
+  TORCH_INTERNAL_ASSERT_DEBUG_ONLY(input.is_cuda());
   // This function calculates the non-symmetric eigendecomposition in-place
   // tensors should be in batched column major memory format
   // the content of eigenvalues, eigenvectors and infos is overwritten by 'linalg_eig_magma' or
   // 'linalg_eig_cusolver_xgeev' both geev routines modify the provided input matrix in-place, therefore we need a copy
-
-  TORCH_INTERNAL_ASSERT_DEBUG_ONLY(input.is_cuda());
-#if defined(CUSOLVER_VERSION) && (CUSOLVER_VERSION >= 11702)
-  auto preferred_backend = at::globalContext().linalgPreferredBackend();
-  switch (preferred_backend) {
-    case at::LinalgBackend::Cusolver:
-    default:
-      linalg_eig_cusolver_xgeev(eigenvalues, eigenvectors, input, infos, compute_eigenvectors);
-      return;
-    case at::LinalgBackend::Magma:
-      break; // MAGMA path handled below
-  }
-#endif
+#if (defined(CUSOLVER_VERSION) && (CUSOLVER_VERSION >= 11702)) || (defined(USE_ROCM) && ROCM_VERSION >= 71400)
+  _warn_once_magma_deprecation("linalg.eig");
+  linalg_eig_cusolver_xgeev(eigenvalues, eigenvectors, input, infos, compute_eigenvectors);
+#else
+  // hipSolver < 3.5.0 does not have `geev`
+  _warn_once_magma_deprecation("linalg.eig", /*force_cusolver=*/false);
   linalg_eig_magma(eigenvalues, eigenvectors, infos, input, compute_eigenvectors);
+#endif
 }
 
 REGISTER_CUDA_DISPATCH(linalg_eig_stub, &linalg_eig_kernel)
@@ -1665,160 +1051,6 @@ void svd_kernel(const Tensor& A,
 REGISTER_CUDA_DISPATCH(svd_stub, &svd_kernel)
 
 // ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~ lu_solve ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-
-/*
-  Solves the matrix equation A X = B
-  X and B are n-by-nrhs matrices, A is represented using the LU factorization.
-  This is an in-place routine, content of `B` is overwritten.
-  This is a "looped" variant for calling single input MAGMA function on batched input.
-
-  Args:
-  * `LU` - [in] the LU factorization of matrix A (see at::linalg_lu_factor)
-  * `pivots` - [in] the pivot indices (see at::linalg_lu_factor)
-  * `B` -  [in] the right hand side matrix B
-           [out] the solution matrix X
-
-  For further details, please see the MAGMA documentation for magma_dgetrs_gpu.
-*/
-template <typename scalar_t>
-static void apply_lu_solve_looped_magma(const Tensor& LU, const Tensor& pivots, const Tensor& B, TransposeType transpose) {
-#if !AT_MAGMA_ENABLED()
-  TORCH_CHECK(
-      false,
-      "Calling linalg.lu_solve on a CUDA tensor requires compiling ",
-      "PyTorch with MAGMA. Please rebuild with MAGMA.");
-#else
-  auto trans = to_magma(transpose);
-  auto b_data = B.data_ptr<scalar_t>();
-  auto lu_data = LU.data_ptr<scalar_t>();
-
-  // MAGMA requires pivots to be a CPU tensor
-  Tensor pivots_cpu = pivots.cpu();
-  auto pivots_data = pivots_cpu.data_ptr<magma_int_t>();
-
-  auto b_stride = matrixStride(B);
-  auto lu_stride = LU.dim() > 2 ? LU.stride(-3) : 0;
-  auto pivots_stride = pivots_cpu.dim() > 1 ? pivots_cpu.stride(-2) : 0;
-  auto batch_size = batchCount(B);
-
-  magma_int_t n = magma_int_cast(LU.size(-2), "n");
-  magma_int_t nrhs = magma_int_cast(B.size(-1), "nrhs");
-  auto leading_dimension = std::max<magma_int_t>(1, n);
-
-  // LU and pivots tensors can be broadcasted to B
-  // here we construct a helper indexing tensor to linearly index into lu and pivots
-  IntArrayRef lu_batch_shape(LU.sizes().data(), LU.dim() - 2);
-  IntArrayRef b_batch_shape(B.sizes().data(), B.dim() - 2);
-  BroadcastLinearIndices lu_index(
-      batchCount(LU), lu_batch_shape, b_batch_shape);
-
-  int info = 0;
-  for (decltype(batch_size) i = 0; i < batch_size; i++) {
-    int64_t lu_index_i = lu_index(i);
-    scalar_t* b_working_ptr = &b_data[i * b_stride];
-    scalar_t* lu_working_ptr = &lu_data[lu_index_i * lu_stride];
-    int* pivots_working_ptr = &pivots_data[lu_index_i * pivots_stride];
-
-    magmaLuSolve<scalar_t>(n, nrhs, lu_working_ptr, leading_dimension, pivots_working_ptr, b_working_ptr, leading_dimension, &info, trans);
-
-    // info from magmaLuSolve only reports if the i-th parameter is wrong
-    // so we don't need to check it all the time
-    TORCH_INTERNAL_ASSERT_DEBUG_ONLY(info == 0);
-  }
-#endif
-}
-
-/*
-  Solves the matrix equation A X = B
-  X and B are n-by-nrhs matrices, A is represented using the LU factorization.
-  This is an in-place routine, content of `B` is overwritten.
-  This is a specialized batched variant, it is expected to be faster than the "looped" version only for small inputs.
-
-  Args:
-  * `lu` - [in] the LU factorization of matrix A (see at::linalg_lu_factor)
-  * `pivots` - [in] the pivot indices (see at::linalg_lu_factor)
-  * `B` -  [in] the right hand side matrix B
-           [out] the solution matrix X
-
-  For further details, please see the MAGMA documentation for magma_dgetrs_batched.
-*/
-template <typename scalar_t>
-static void apply_lu_solve_batched_magma(const Tensor& LU, const Tensor& pivots, const Tensor& B, TransposeType transpose) {
-#if !AT_MAGMA_ENABLED()
-  TORCH_CHECK(
-      false,
-      "Calling linalg.lu_solve on a CUDA tensor requires compiling ",
-      "PyTorch with MAGMA. Please rebuild with MAGMA.");
-#else
-  TORCH_INTERNAL_ASSERT(batchCount(B) == batchCount(LU), "batch_size of LU and B must be the same");
-  TORCH_INTERNAL_ASSERT(batchCount(LU) == batchCount(pivots.unsqueeze(-1)), "batch_size of LU and pivots must be the same");
-  auto trans = to_magma(transpose);
-  auto b_data = B.data_ptr<scalar_t>();
-  auto lu_data = LU.data_ptr<scalar_t>();
-
-  magma_int_t n = magma_int_cast(LU.size(-2), "n");
-  magma_int_t nrhs = magma_int_cast(B.size(-1), "nrhs");
-  auto leading_dimension = std::max<magma_int_t>(1, n);
-
-  auto pivots_data = pivots.data_ptr<magma_int_t>();
-
-  auto b_stride = matrixStride(B);
-  auto lu_stride = matrixStride(LU);
-  auto pivots_stride = pivots.size(-1);
-  magma_int_t batch_size = magma_int_cast(batchCount(B), "batchCount");
-
-  magma_int_t** pivots_array;
-  scalar_t** lu_array;
-  scalar_t** b_array;
-
-  ALLOCATE_ARRAY(pivots_array, magma_int_t*, batch_size);
-  ALLOCATE_ARRAY(lu_array, scalar_t*, batch_size);
-  ALLOCATE_ARRAY(b_array, scalar_t*, batch_size);
-
-  for (int64_t i = 0; i < batch_size; i++) {
-    pivots_array[i] = &pivots_data[i * pivots_stride];
-    b_array[i] = &b_data[i * b_stride];
-    lu_array[i] = &lu_data[i * lu_stride];
-  }
-
-  MAGMAQueue magma_queue(B.get_device());
-
-  // Compute the result in batches of 65535
-  // that is the maximum allowed number for batch_size in MAGMA
-  constexpr int64_t batch_limit = 65535;
-
-  for (int64_t mini_idx = 0; mini_idx < batch_size; mini_idx += batch_limit) {
-    int64_t nbatches = std::min(batch_limit, batch_size - mini_idx);
-    scalar_t** lu_array_cur = &lu_array[mini_idx];
-    scalar_t** b_array_cur = &b_array[mini_idx];
-    magma_int_t** pivots_array_cur = &pivots_array[mini_idx];
-
-    int info;
-    magmaLuSolveBatched<scalar_t>(
-        n, nrhs, lu_array_cur, leading_dimension,
-        pivots_array_cur, b_array_cur, leading_dimension,
-        info, nbatches, magma_queue, trans);
-
-    // info from magmaLuSolveBatched only reports if the i-th parameter is wrong
-    // so we don't need to check it all the time
-    TORCH_INTERNAL_ASSERT_DEBUG_ONLY(info == 0);
-  }
-#endif
-}
-
-static void lu_solve_batched_magma(const Tensor& LU, const Tensor& pivots, const Tensor& B, TransposeType trans) {
-  // There is a bug in MAGMA when TransposeType is transpose or conj-transpose.
-  TORCH_INTERNAL_ASSERT(trans == TransposeType::NoTranspose);
-  AT_DISPATCH_FLOATING_AND_COMPLEX_TYPES(LU.scalar_type(), "lu_solve_batched_magma", [&]{
-    apply_lu_solve_batched_magma<scalar_t>(LU, pivots, B, trans);
-  });
-}
-
-static void lu_solve_looped_magma(const Tensor& LU, const Tensor& pivots, const Tensor& B, TransposeType trans) {
-  AT_DISPATCH_FLOATING_AND_COMPLEX_TYPES(LU.scalar_type(), "lu_solve_looped_magma", [&]{
-    apply_lu_solve_looped_magma<scalar_t>(LU, pivots, B, trans);
-  });
-}
 
 c10::MaybeOwned<Tensor> maybe_expand_lu(const Tensor& B, const Tensor& LU) {
   // B and LU have the same number of dimensions
@@ -1853,9 +1085,6 @@ static void lu_solve_kernel(const Tensor& LU, const Tensor& pivots, const Tensor
   auto b = batchCount(B);
   auto n = LU.size(-2);
   auto k = B.size(-1);
-  // magma implementation of LU solve cannot handle a b tensor with last dim > 1024
-  // See https://bitbucket.org/icl/magma/issues/19/dgesv_batched-dgetrs_batched-fails-for
-  bool over_batched_magma_dim_limit = k > 1024;
   // heuristics determined from tests discussed in https://github.com/pytorch/pytorch/pull/72935
 
   // Computes X = U^{-1}L^{-1}P^T B via triangular solves
@@ -1900,52 +1129,35 @@ static void lu_solve_kernel(const Tensor& LU, const Tensor& pivots, const Tensor
     }
   };
 
+  _warn_once_magma_deprecation("linalg.lu_solve");
+
 #ifdef USE_LINALG_SOLVER
   auto lu_solve_batched_cublas_fn = [](const Tensor& LU, const Tensor& pivots, const Tensor& B, TransposeType trans) {
     auto LU_ = maybe_expand_lu(B, LU);
     auto pivots_ = maybe_expand_pivots(B, pivots);
     lu_solve_batched_cublas(*LU_, *pivots_, B, trans);
   };
-#endif
-
-  auto lu_solve_batched_magma_fn = [](const Tensor& LU, const Tensor& pivots, const Tensor& B, TransposeType trans) {
-    auto LU_ = maybe_expand_lu(B, LU);
-    auto pivots_ = maybe_expand_pivots(B, pivots);
-    lu_solve_batched_magma(*LU_, *pivots_, B, trans);
-  };
-
 
   // Preferred Backend
   auto preferred_backend = at::globalContext().linalgPreferredBackend();
-#ifdef USE_LINALG_SOLVER
   if (preferred_backend == at::LinalgBackend::Cusolver) {
+    // TODO: Re-eval this condition
     if (b <= 2 && n >= 64) {
       lu_solve_looped_cusolver(LU, pivots, B, trans);
     } else {
       lu_solve_batched_cublas_fn(LU, pivots, B, trans);
     }
     return;
-  } else
-#endif // ifdef USE_LINALG_SOLVER
-  if (preferred_backend == at::LinalgBackend::Magma) {
-    // Looped magma is very slow, but batched magma is buggy in these two cases
-    if (!over_batched_magma_dim_limit && trans == TransposeType::NoTranspose) {
-      lu_solve_batched_magma_fn(LU, pivots, B, trans);
-    }
-    else {
-      lu_solve_looped_magma(LU, pivots, B, trans);
-    }
-    return;
   }
 
+  // TODO: Re-eval this heuristic
   // Heuristic
   //if (n == k) {
   // if (k <= 16) batched_cublas
   // else solve_triag
   //} else {
   //if (n <= 8) {
-  // if (k >= 256 && NoTranspose) batched_magma
-  // else batched_cusolver
+  // batched_cublas
   //} else if (n <= 32) {
   //  b <= 2 looped_cusolver
   //  k <= 8 batched_cusolver
@@ -1963,8 +1175,6 @@ static void lu_solve_kernel(const Tensor& LU, const Tensor& pivots, const Tensor
   //}
   //}
 
-
-#ifdef USE_LINALG_SOLVER
   // Particular case when multiplying A^{-1}B where B is square
   // In this case doing two triangular solves is almost always fastest
   if (n == k) {
@@ -1976,31 +1186,27 @@ static void lu_solve_kernel(const Tensor& LU, const Tensor& pivots, const Tensor
     return;
   }
 
-if (n <= 8) {
-  if (use_magma_ && !over_batched_magma_dim_limit && trans == TransposeType::NoTranspose && k >= 256) {
-    lu_solve_batched_magma_fn(LU, pivots, B, trans);
-  } else {
+  if (n <= 8) {
     lu_solve_batched_cublas_fn(LU, pivots, B, trans);
-  }
-} else if (n <= 64) {
-  if (b <= 2 && (k <= 64 || trans != TransposeType::NoTranspose || n <= 32)) {
-    lu_solve_looped_cusolver(LU, pivots, B, trans);
-  } else if (k <= 8) {
-    lu_solve_batched_cublas_fn(LU, pivots, B, trans);
-  } else {
+  } else if (n <= 64) {
+    if (b <= 2 && (k <= 64 || trans != TransposeType::NoTranspose || n <= 32)) {
+      lu_solve_looped_cusolver(LU, pivots, B, trans);
+    } else if (k <= 8) {
+      lu_solve_batched_cublas_fn(LU, pivots, B, trans);
+    } else {
+      lu_solve_triangular(LU, pivots, B, trans);
+    }
+  } else if (n <= 128) {
+    if (b <= 2 && k <= 2)  {
+      lu_solve_looped_cusolver(LU, pivots, B, trans);
+    } else if (k <= 2)  {
+      lu_solve_batched_cublas_fn(LU, pivots, B, trans);
+    } else {
+      lu_solve_triangular(LU, pivots, B, trans);
+    }
+  } else { // n > 128
     lu_solve_triangular(LU, pivots, B, trans);
   }
-} else if (n <= 128) {
-  if (b <= 2 && k <= 2)  {
-    lu_solve_looped_cusolver(LU, pivots, B, trans);
-  } else if (k <= 2)  {
-    lu_solve_batched_cublas_fn(LU, pivots, B, trans);
-  } else {
-    lu_solve_triangular(LU, pivots, B, trans);
-  }
-} else { // n > 128
-  lu_solve_triangular(LU, pivots, B, trans);
-}
 #else
   // No cublas or cusolver
   // lu_solve_triangular is almost always best

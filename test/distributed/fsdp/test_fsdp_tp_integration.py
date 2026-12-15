@@ -2,7 +2,7 @@
 import copy
 import sys
 from collections import OrderedDict
-from typing import Optional
+from typing import ClassVar
 
 import torch
 from torch import distributed as dist
@@ -86,6 +86,19 @@ def distribute_rmsnorm(module, device_mesh):
 
 
 class TestTPFSDPIntegration(FSDPTestContinuous):
+    # The workers are reused for every test in this class, and each new mesh adds
+    # NCCL communicators that hold /dev/shm until the workers exit, so build the
+    # (dp, tp) mesh once and share it across tests.
+    _dp_tp_mesh: ClassVar[DeviceMesh | None] = None
+
+    @classmethod
+    def _get_dp_tp_mesh(cls) -> DeviceMesh:
+        if cls._dp_tp_mesh is None:
+            cls._dp_tp_mesh = init_device_mesh(
+                device_type, (cls.world_size // 2, 2), mesh_dim_names=("dp", "tp")
+            )
+        return cls._dp_tp_mesh
+
     def _get_params_and_sharding_info(
         self,
         model: SimpleModel,
@@ -93,9 +106,10 @@ class TestTPFSDPIntegration(FSDPTestContinuous):
         tensor_parallel_size: int,
     ) -> tuple[dict[str, int], dict[str, tuple[torch.Size, int]]]:
         """ """
-        assert type(model) is SimpleModel, (
-            "Expects a `SimpleModel` since the sharding cases on the model definition"
-        )
+        if type(model) is not SimpleModel:
+            raise AssertionError(
+                "Expects a `SimpleModel` since the sharding cases on the model definition"
+            )
         param_name_to_numel = OrderedDict()
         param_name_to_sharding_info = OrderedDict()
         for param_name, param in model.named_parameters():
@@ -143,13 +157,14 @@ class TestTPFSDPIntegration(FSDPTestContinuous):
         """
         tp_world_size = tp_pg.size()
         fsdp_world_size = self.world_size // tp_world_size
-        assert (
+        if not (
             type(tp_fsdp_model) is FSDP
             and len([m for m in tp_fsdp_model.modules() if type(m) is FSDP]) == 1
-        ), (
-            "The following logic assumes a single top-level-only FSDP wrapping "
-            "the model with TP already applied"
-        )
+        ):
+            raise AssertionError(
+                "The following logic assumes a single top-level-only FSDP wrapping "
+                "the model with TP already applied"
+            )
         for flat_param in tp_fsdp_model.params:
             splits = tuple(param_name_to_numel.values())
             # Create a mask over the gradient elements to manually reduce
@@ -181,9 +196,9 @@ class TestTPFSDPIntegration(FSDPTestContinuous):
         uses_tp: bool,
         param_name_to_numel: dict[str, int],
         param_name_to_sharding_info: dict[str, tuple[torch.Size, int]],
-        tp_pg: Optional[dist.ProcessGroup],
-        fsdp_pg: Optional[dist.ProcessGroup],
-        sharded_param_names: Optional[list[str]],
+        tp_pg: dist.ProcessGroup | None,
+        fsdp_pg: dist.ProcessGroup | None,
+        sharded_param_names: list[str] | None,
     ) -> torch.Tensor:
         """
         Returns all unsharded gradients as a single flattened tensor. This
@@ -206,7 +221,7 @@ class TestTPFSDPIntegration(FSDPTestContinuous):
         all_grads_as_flattened = torch.cat(
             [torch.empty_like(local_grads_as_flattened) for _ in range(fsdp_pg.size())]
         ).contiguous()
-        dist.all_gather_into_tensor(
+        dist.all_gather_single(
             all_grads_as_flattened, local_grads_as_flattened, group=fsdp_pg
         )
         if not uses_tp:
@@ -281,11 +296,7 @@ class TestTPFSDPIntegration(FSDPTestContinuous):
             sharding_strategy=sharding_strategy,
             use_orig_params=use_orig_params,
         )
-        mesh_2d = init_device_mesh(
-            device_type,
-            (self.world_size // tensor_parallel_size, tensor_parallel_size),
-            mesh_dim_names=["dp", "tp"],
-        )
+        mesh_2d = self._get_dp_tp_mesh()
         # Shard with TP and then wrap with FSDP
         sequence_parallelize_plan = {
             "net1": ColwiseParallel(input_layouts=Shard(0)),
@@ -297,8 +308,14 @@ class TestTPFSDPIntegration(FSDPTestContinuous):
             sequence_parallelize_plan,
         )
         tp_pg = mesh_2d["tp"].get_group(mesh_dim=0)
-        assert isinstance(tp_fsdp_model.net1.weight, DTensor)
-        assert isinstance(tp_fsdp_model.net2.weight, DTensor)
+        if not isinstance(tp_fsdp_model.net1.weight, DTensor):
+            raise AssertionError(
+                f"Expected DTensor, got {type(tp_fsdp_model.net1.weight)}"
+            )
+        if not isinstance(tp_fsdp_model.net2.weight, DTensor):
+            raise AssertionError(
+                f"Expected DTensor, got {type(tp_fsdp_model.net2.weight)}"
+            )
         tp_fsdp_model = FSDP(
             tp_fsdp_model,
             cpu_offload=cpu_offload,
@@ -358,9 +375,7 @@ class TestTPFSDPIntegration(FSDPTestContinuous):
         """
         Tests TP + FSDP extension with correct gradient (i.e. no ACT)
         """
-        mesh_2d = init_device_mesh(
-            device_type, (self.world_size // 2, 2), mesh_dim_names=["dp", "tp"]
-        )
+        mesh_2d = self._get_dp_tp_mesh()
 
         class TestModel(torch.nn.Module):
             def __init__(self) -> None:
@@ -410,9 +425,7 @@ class TestTPFSDPIntegration(FSDPTestContinuous):
 
     @skip_if_lt_x_gpu(4)
     def test_fsdp_tp_sync_module_state(self):
-        mesh_2d = init_device_mesh(
-            device_type, (self.world_size // 2, 2), mesh_dim_names=["dp", "tp"]
-        )
+        mesh_2d = self._get_dp_tp_mesh()
         tp_mesh = mesh_2d["tp"]
         dp_mesh = mesh_2d["dp"]
 

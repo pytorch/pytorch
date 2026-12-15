@@ -150,7 +150,7 @@ class SavePlanner(abc.ABC):
     There are 3 usual patterns of extension:
 
     Rewriting state_dict. This is the simplest way to extend the save process as it
-    doesn't requite understanding the intrincacies of how SavePlan works:
+    doesn't require understanding the intricacies of how SavePlan works:
 
     >>> # xdoctest: +SKIP("undefined vars")
     >>> class RenamePlanner(DefaultSavePlanner):
@@ -246,7 +246,7 @@ class SavePlanner(abc.ABC):
         """
         Initialize this planner to save ``state_dict``.
 
-        Implementations should save those values as they won't be provided lated in the save process.
+        Implementations should save those values as they won't be provided later in the save process.
 
         This is called on all ranks.
         """
@@ -325,7 +325,9 @@ class LoadPlanner:
         This is called once per non-tensor value in state_dict.
 
     5) resolve_tensor and commit_tensor - called multiple times on each rank
-        They are called in pair for each Tensor value in state_dict.
+        They are called in pair for each Tensor value in state_dict. When
+        ``supports_batched_resolve`` is ``True``, a reader may resolve a batch
+        of tensors before copying and committing them.
 
     Users are recommended to extend DefaultLoadPlanner instead of this interface directly as
     most changes can be expressed by changes in a single method.
@@ -333,7 +335,7 @@ class LoadPlanner:
     There are two usual patterns of extension:
 
     Rewriting state_dict. This is the simplest way to extend the load process as it
-    doesn't requite understanding the intrincacies of how LoadPlan works. We need
+    doesn't require understanding the intricacies of how LoadPlan works. We need
     to keep a reference to the original state_dict as load happens in place so
     we need to be able to perform it in place
 
@@ -374,6 +376,8 @@ class LoadPlanner:
     >>>     def commit_tensor(self, read_item, tensor):
     >>>         self.state_dict[read_item.dest_index.fqn] = tensor
     """
+
+    supports_batched_resolve: bool = False
 
     @abc.abstractmethod
     def set_up_planner(

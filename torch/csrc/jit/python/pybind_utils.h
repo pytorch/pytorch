@@ -9,6 +9,7 @@
 #include <pybind11/pytypes.h>
 #include <torch/csrc/Device.h>
 #include <torch/csrc/Dtype.h>
+#include <torch/csrc/Exceptions.h>
 #include <torch/csrc/Export.h>
 #include <torch/csrc/Layout.h>
 #include <torch/csrc/QScheme.h>
@@ -23,7 +24,6 @@
 #include <torch/csrc/jit/runtime/operator.h>
 #include <torch/csrc/utils/pybind.h>
 #include <torch/csrc/utils/python_arg_parser.h>
-#include <torch/csrc/utils/six.h>
 #ifdef USE_DISTRIBUTED
 #include <torch/csrc/distributed/rpc/py_rref.h>
 #include <torch/csrc/distributed/rpc/rref_impl.h>
@@ -64,7 +64,7 @@ TORCH_PYTHON_API py::object toPyObject(IValue ivalue);
 
 // Hack to overload the behavior of toIValue to accept Python
 // numbers in places where a Tensor is expected
-// See also torch::should_allow_numbers_as_tensors
+// See also at::should_allow_numbers_as_tensors
 class TORCH_PYTHON_API ToIValueAllowNumbersAsTensors {
   bool old_;
 
@@ -174,20 +174,20 @@ struct VISIBILITY_HIDDEN PythonFutureWrapper
             pybind11::gil_scoped_acquire ag;
             return toIValue(pf->func_(pyFut), PyObjectType::get());
           } catch (py::error_already_set& e) {
-            auto err = std::runtime_error(c10::str(
+            auto err = c10::str(
                 "Got the following error when running the callback: ",
-                e.what()));
+                e.what());
             {
               pybind11::gil_scoped_acquire ag;
               // Release ownership on py::objects and also restore Python
               // Error Indicator.
               e.restore();
-              // Clear the Python Error Indicator as we has recorded the
+              // Clear the Python Error Indicator as we have recorded the
               // exception in the response message.
               PyErr_Clear();
             }
 
-            throw std::runtime_error(err);
+            TORCH_CHECK(false, err);
           }
         },
         PyObjectType::get()));
@@ -208,7 +208,7 @@ struct VISIBILITY_HIDDEN PythonFutureWrapper
               // Release ownership on py::objects and also restore Python
               // Error Indicator.
               e.restore();
-              // Clear the Python Error Indicator as we has recorded the
+              // Clear the Python Error Indicator as we have recorded the
               // exception in the response message.
               PyErr_Clear();
             }
@@ -231,6 +231,36 @@ struct VISIBILITY_HIDDEN PythonFutureWrapper
 
     py::gil_scoped_release release;
     fut->markCompleted(std::move(value));
+  }
+
+  // Completes the future with a C++ error wrapping the Python exception so
+  // C++ consumers see hasError(). wait()/value() rethrow the original
+  // exception via python_error.
+  void setError(const py::object& pyException) {
+    DCHECK(PyGILState_Check());
+    PyObject* exc = pyException.ptr();
+    TORCH_CHECK_TYPE(
+        PyExceptionInstance_Check(exc),
+        "_set_exception expects an exception instance, got ",
+        Py_TYPE(exc)->tp_name);
+    // setError asserts internally on a completed future.
+    TORCH_CHECK(
+        !fut->completed(),
+        "Attempting to mark a completed Future as complete again. Note that "
+        "a Future can only be marked completed once.");
+    python_error err;
+    Py_INCREF(Py_TYPE(exc));
+    Py_INCREF(exc);
+    err.type = reinterpret_cast<PyObject*>(Py_TYPE(exc));
+    err.value = exc;
+    err.traceback = PyException_GetTraceback(exc);
+    err.build_message();
+    auto eptr = std::make_exception_ptr(std::move(err));
+
+    // Pass a copy: if setError throws under the future's lock, the last
+    // python_error reference must not drop there, as its dtor takes the GIL.
+    py::gil_scoped_release release;
+    fut->setError(eptr);
   }
 
   c10::intrusive_ptr<c10::ivalue::Future> fut;
@@ -380,8 +410,8 @@ std::optional<InferredType> _tryToInferTypeImpl(py::handle input);
 // Try to infer the type of a Python object
 // The type cannot be inferred if:
 //   input is an empty container (list, dict)
-//   input is an list with element types that cannot be unified
-//   input is an dict with key or value types that cannot be unified
+//   input is a list with element types that cannot be unified
+//   input is a dict with key or value types that cannot be unified
 inline InferredType tryToInferType(py::handle input) {
   // Try tensor types
   if (THPVariable_Check(input.ptr())) {
@@ -427,6 +457,14 @@ inline InferredType tryToInferType(py::handle input) {
     return InferredType(IntType::get());
   } else if (THPLayout_Check(input.ptr())) {
     return InferredType(IntType::get());
+  }
+
+  // Check for types registered in _tryToInferTypeImpl (e.g. ProcessGroup)
+  // before falling through to the expensive inspect.isclass / JIT compilation
+  // path below.
+  auto ty = detail::_tryToInferTypeImpl(input);
+  if (ty.has_value()) {
+    return ty.value();
   }
 
   auto enum_type = py::module::import("enum").attr("Enum");
@@ -518,11 +556,6 @@ inline InferredType tryToInferType(py::handle input) {
     return InferredType("Cannot infer concrete type of torch.nn.Module");
   }
 
-  auto ty = detail::_tryToInferTypeImpl(input);
-  if (ty.has_value()) {
-    return ty.value();
-  }
-
   // Try container types
   return tryToInferContainerType(input, false);
 }
@@ -554,7 +587,7 @@ inline InferredType tryToInferPrimitiveType(py::handle input) {
 inline InferredType tryToInferContainerType(
     py::handle input,
     bool primitiveTypeOnly = false) {
-  if (six::isTuple(input)) {
+  if (PyTuple_Check(input.ptr())) {
     py::tuple tuple = py::cast<py::tuple>(input);
     std::vector<TypePtr> element_types;
     element_types.reserve(tuple.size());
@@ -770,14 +803,6 @@ inline IValue createGenericDict(
   return IValue(elems);
 }
 
-template <class T>
-inline void guardAgainstNamedTensor(const T& var) {
-  TORCH_CHECK(
-      !var.has_names(),
-      "NYI: Named tensors are currently unsupported in TorchScript. As a  "
-      "workaround please drop names via `tensor = tensor.rename(None)`.");
-}
-
 // Extract custom class registered with torchbind
 template <typename T>
 c10::intrusive_ptr<T> toCustomClass(py::handle obj) {
@@ -788,6 +813,47 @@ c10::intrusive_ptr<T> toCustomClass(py::handle obj) {
   return std::move(ivalue).toCustomClass<T>();
 }
 
+inline std::string basicTypeName(py::handle obj) {
+  return py::str(py::type::handle_of(obj).attr("__name__"));
+}
+
+constexpr size_t kMaxElements = 5;
+
+inline std::string sequenceTypeName(py::handle obj) {
+  auto seq = py::reinterpret_borrow<py::sequence>(obj);
+  auto length = py::len(seq);
+
+  if (length == 0) {
+    return basicTypeName(obj);
+  }
+
+  std::stringstream ss;
+  ss << basicTypeName(obj);
+  ss << "(";
+
+  size_t loop_bound = std::min(static_cast<size_t>(length), kMaxElements);
+  bool first = true;
+
+  // Readability cap on error-message output to prevent long sequences.
+  // Assumption: the sequence is homogeneous. This is true for the shape-derived
+  // lists this is meant for. This is NOT guaranteed for an arbitrary list a
+  // caller might pass.
+  for (const auto i : c10::irange(loop_bound)) {
+    if (!first) {
+      ss << ", ";
+    }
+    ss << basicTypeName(seq[i]);
+    first = false;
+  }
+
+  if (length > kMaxElements) {
+    ss << ", ...";
+  }
+
+  ss << ")";
+  return ss.str();
+}
+
 // Small wrapper around getting the type name string from Python to make
 // types easier to interpret, e.g. give the structural type for a NamedTuple
 inline std::string friendlyTypeName(py::handle obj) {
@@ -795,7 +861,7 @@ inline std::string friendlyTypeName(py::handle obj) {
     auto field_names =
         py::cast<std::vector<std::string>>(py::getattr(obj, "_fields"));
     std::stringstream ss;
-    ss << py::str(py::type::handle_of(obj).attr("__name__"));
+    ss << basicTypeName(obj);
     ss << " (aka NamedTuple(";
     bool first = true;
     for (auto& field_name : field_names) {
@@ -806,9 +872,11 @@ inline std::string friendlyTypeName(py::handle obj) {
       first = false;
     }
     ss << "))";
-    return ss.str();
+    return std::move(ss).str();
+  } else if (py::isinstance<py::list>(obj) || py::isinstance<py::tuple>(obj)) {
+    return sequenceTypeName(obj);
   } else {
-    return py::str(py::type::handle_of(obj).attr("__name__"));
+    return basicTypeName(obj);
   }
 }
 
@@ -852,16 +920,18 @@ inline IValue returnToIValue(const TypePtr& type, py::handle object) {
   try {
     return toIValue(object, type);
   } catch (const py::cast_error& error) {
-    throw std::runtime_error(c10::str(
-        " expected value of type ",
-        type->str(),
-        " for return value but instead got value of type ",
-        py::str(py::type::handle_of(object).attr("__name__")),
-        ".",
-        "\nValue: ",
-        py::repr(object),
-        "\nCast error details: ",
-        error.what()));
+    TORCH_CHECK(
+        false,
+        c10::str(
+            " expected value of type ",
+            type->str(),
+            " for return value but instead got value of type ",
+            py::str(py::type::handle_of(object).attr("__name__")),
+            ".",
+            "\nValue: ",
+            py::repr(object),
+            "\nCast error details: ",
+            error.what()));
   }
 }
 
@@ -874,7 +944,7 @@ inline py::object getScriptedClassOrError(const c10::NamedTypePtr& classType) {
     err << "Unknown reference to ScriptClass ";
     err << classType->name()->qualifiedName();
     err << ". (Did you forget to import it?)";
-    throw std::runtime_error(err.str());
+    TORCH_CHECK(false, std::move(err).str());
   }
   return py_class;
 }
@@ -1201,6 +1271,10 @@ inline std::optional<py::object> maybeTorchFunctionDispatch(
     const tuple_slice& args_no_self,
     const py::kwargs& kwargs,
     const c10::QualifiedName& qualname) {
+  if (consume_should_skip_torch_function()) {
+    return std::nullopt;
+  }
+
   std::vector<py::handle> args_vec;
   for (const auto& arg : args_no_self) {
     args_vec.push_back(arg);

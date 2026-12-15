@@ -9,7 +9,7 @@
 
 namespace torch::profiler::impl {
 
-// Identity is a complex concept in PyTorch. A Tensor might not have a
+// Identity is a complex concept in PyTorch. A Tensor might not have
 // an associated storage, multiple Tensors might share the same underlying
 // storage, the storage of a Tensor might change over time, etc.
 //
@@ -72,6 +72,7 @@ using StorageImplData = strong::type<
 // This means that we can safely use address identity to track `TensorImpls`.
 class WeakTensor {
  public:
+  WeakTensor() : WeakTensor(at::Tensor()) {}
   explicit WeakTensor(const at::Tensor& t) : weak_self_(t.getIntrusivePtr()) {}
 
   auto get() const {

@@ -26,12 +26,11 @@ for more information on the design.
 
 import collections
 import contextlib
-import functools
 import inspect
 import operator
-from collections.abc import Generator, Iterable, Sequence
+from collections.abc import Generator, Iterable
 from types import TracebackType
-from typing import Any, Optional, TYPE_CHECKING
+from typing import Any, TYPE_CHECKING
 
 import torch._C
 import torch.utils._pytree as pytree
@@ -45,7 +44,6 @@ from torch.utils._device import DeviceContext
 
 from .. import graph_break_hints
 from ..exc import unimplemented
-from ..guards import GuardBuilder, install_guard
 from ..polyfills import NoEnterTorchFunctionMode
 from ..source import AttrSource, GlobalSource, TorchFunctionModeStackSource, TypeSource
 from ..utils import (
@@ -57,18 +55,18 @@ from ..utils import (
     set_torch_function_mode_stack,
 )
 from .base import VariableTracker
-from .constant import CONSTANT_VARIABLE_NONE, ConstantVariable
+from .constant import ConstantVariable
 from .ctx_manager import GenericContextWrappingVariable
-from .functions import UserMethodVariable
+from .functions import UserFunctionVariable, UserMethodVariable
 from .lazy import LazyVariableTracker
 from .lists import TupleVariable
-from .tensor import TensorSubclassVariable, TensorVariable
+from .tensor import TensorVariable
 from .user_defined import UserDefinedObjectVariable
 
 
 if TYPE_CHECKING:
     from torch._dynamo.codegen import PyCodegen
-    from torch._dynamo.symbolic_convert import InstructionTranslator
+    from torch._dynamo.symbolic_convert import InstructionTranslatorBase
 
 
 bin_ops = [
@@ -131,13 +129,6 @@ banned_attrs = [
 ]
 
 
-@functools.cache
-def get_prev_stack_var_name() -> str:
-    from ..bytecode_transformation import unique_id
-
-    return unique_id("___prev_torch_function_mode_stack")
-
-
 class TorchFunctionModeVariable(GenericContextWrappingVariable):
     @staticmethod
     def is_supported_torch_function_mode(ty: type[TorchFunctionMode]) -> bool:
@@ -157,8 +148,8 @@ class TorchFunctionModeVariable(GenericContextWrappingVariable):
 
     def __init__(
         self,
-        value: Optional[TorchFunctionMode],
-        source: Optional[Source] = None,
+        value: TorchFunctionMode | None,
+        source: Source | None = None,
         **kwargs: Any,
     ) -> None:
         if value is not None:
@@ -170,7 +161,10 @@ class TorchFunctionModeVariable(GenericContextWrappingVariable):
 
     def reconstruct(self, codegen: "PyCodegen") -> None:
         # This shouldn't be called unless we have a source
-        assert self.source
+        if not self.source:
+            raise AssertionError(
+                "TorchFunctionModeVariable requires a source for reconstruct"
+            )
         self.source.reconstruct(codegen)
 
     def module_name(self) -> str:
@@ -184,7 +178,7 @@ class TorchFunctionModeVariable(GenericContextWrappingVariable):
 
     def call_torch_function(
         self,
-        tx: "InstructionTranslator",
+        tx: "InstructionTranslatorBase",
         fn: VariableTracker,
         types: TupleVariable,
         args: Iterable[Any],
@@ -199,24 +193,24 @@ class TorchFunctionModeVariable(GenericContextWrappingVariable):
             kwargs,
         )
 
-    def enter(self, tx: "InstructionTranslator") -> VariableTracker:
-        from .torch import TorchInGraphFunctionVariable
+    def enter(self, tx: "InstructionTranslatorBase") -> VariableTracker:
+        from .builder import SourcelessBuilder
 
         if isinstance(self.value, NoEnterTorchFunctionMode):
-            return CONSTANT_VARIABLE_NONE
+            return ConstantVariable.create(None)
 
-        TorchInGraphFunctionVariable(
+        SourcelessBuilder.create_internal_torch_function(
             torch._C._push_on_torch_function_stack
         ).call_function(tx, [self], {})
-        return CONSTANT_VARIABLE_NONE
+        return ConstantVariable.create(None)
 
-    def exit(self, tx: "InstructionTranslator", *args: Any) -> VariableTracker:
-        from .torch import TorchInGraphFunctionVariable
+    def exit(self, tx: "InstructionTranslatorBase", *args: Any) -> VariableTracker:
+        from .builder import SourcelessBuilder
 
-        TorchInGraphFunctionVariable(torch._C._pop_torch_function_stack).call_function(
-            tx, [], {}
-        )
-        return CONSTANT_VARIABLE_NONE
+        SourcelessBuilder.create_internal_torch_function(
+            torch._C._pop_torch_function_stack
+        ).call_function(tx, [], {})
+        return ConstantVariable.create(None)
 
     def reconstruct_type(self, codegen: "PyCodegen") -> None:
         ty = NoEnterTorchFunctionMode
@@ -245,9 +239,9 @@ class TorchFunctionModeStackStateManager:
 
     def __exit__(
         self,
-        exc_type: Optional[type[BaseException]],
-        exc_val: Optional[BaseException],
-        exc_tb: Optional[TracebackType],
+        exc_type: type[BaseException] | None,
+        exc_val: BaseException | None,
+        exc_tb: TracebackType | None,
     ) -> None:
         set_torch_function_mode_stack(self.stack)
         self.stack = []
@@ -266,7 +260,7 @@ torch_function_mode_stack_state_mgr = TorchFunctionModeStackStateManager()
 
 
 class SymbolicTorchFunctionState:
-    def __init__(self, py_stack: Iterable[Any]) -> None:
+    def __init__(self, py_stack: Iterable[Any], skip_next: bool) -> None:
         # This is annoyingly complicated because of how the torch function subclass + mode C API was designed
         # There are two exposed C knobs here as contexts: torch._C.DisableTorchFunction and torch._C.DisableTorchFunctionSubclass
         # These are their definitions:
@@ -281,6 +275,13 @@ class SymbolicTorchFunctionState:
         # This is important because now if a mode is pushed while dynamo is tracing, we know whether
         # or not torch function modes are enabled and whether we should trace it.
         self.torch_function_subclass_enabled = torch._C._is_torch_function_enabled()
+
+        # Mirrors PythonTorchFunctionTLS::skip_next in C++.
+        # Set by _skip_one_hop_torch_function, consumed by has_torch_function.
+        # The real TLS flag is consumed by save_global_state in
+        # OutputGraph.__init__ (which runs before this) and passed in here.
+        # On tracing failure, restore_graphstate restores the real TLS.
+        self.skip_next = skip_next
 
         # This differs from the C API of the same name
         # this will only be false iff we have entered torch._C.DisableTorchFunction
@@ -314,7 +315,7 @@ class SymbolicTorchFunctionState:
 
     def call_torch_function_mode(
         self,
-        tx: "InstructionTranslator",
+        tx: "InstructionTranslatorBase",
         fn: VariableTracker,
         types: TupleVariable,
         args: Iterable[Any],
@@ -367,7 +368,7 @@ class TorchFunctionModeStackVariable(VariableTracker):
         cls.offset = 0
 
     @classmethod
-    def register_mutation(cls, tx: "InstructionTranslator") -> None:
+    def register_mutation(cls, tx: "InstructionTranslatorBase") -> None:
         if cls.stack_value_singleton not in tx.output.side_effects:
             var = cls(
                 source=Source(),
@@ -377,7 +378,9 @@ class TorchFunctionModeStackVariable(VariableTracker):
             tx.output.side_effects.mutation(var)
 
     @classmethod
-    def register_device_context_insertion(cls, tx: "InstructionTranslator") -> None:
+    def register_device_context_insertion(cls, tx: "InstructionTranslatorBase") -> None:
+        from .builder import VariableBuilder
+
         stack = tx.symbolic_torch_function_state.mode_stack
         if stack and cls.is_device_context(stack[0]):
             return
@@ -385,13 +388,13 @@ class TorchFunctionModeStackVariable(VariableTracker):
             cls.offset += 1
             stack.insert(
                 0,
-                TorchFunctionModeVariable(
-                    None, source=TorchFunctionModeStackSource(-cls.offset)
+                VariableBuilder.create_internal_torch_function_mode_stack_entry(
+                    TorchFunctionModeStackSource(-cls.offset)
                 ),
             )
 
     @classmethod
-    def clear_default_device(cls, tx: "InstructionTranslator") -> None:
+    def clear_default_device(cls, tx: "InstructionTranslatorBase") -> None:
         stack = tx.symbolic_torch_function_state.mode_stack
         if stack and cls.is_device_context(stack[0]):
             stack.popleft()
@@ -441,12 +444,13 @@ def _flatten_vts(vts: Iterable[VariableTracker]) -> list[VariableTracker]:
 
 
 def _get_subclass_type(var: VariableTracker) -> type:
-    assert isinstance(var, (TensorWithTFOverrideVariable, UserDefinedObjectVariable))
+    if not isinstance(var, (TensorWithTFOverrideVariable, UserDefinedObjectVariable)):
+        raise AssertionError(f"Unexpected type {type(var)}")
     return var.python_type()
 
 
 def _get_subclass_type_var(
-    tx: "InstructionTranslator", var: VariableTracker
+    tx: "InstructionTranslatorBase", var: VariableTracker
 ) -> VariableTracker:
     if isinstance(var, TensorWithTFOverrideVariable):
         return var.class_type_var(tx)
@@ -458,7 +462,7 @@ def _get_subclass_type_var(
 
 
 def _is_attr_overridden(
-    tx: "InstructionTranslator", var: VariableTracker, name: str
+    tx: "InstructionTranslatorBase", var: VariableTracker, name: str
 ) -> bool:
     if not isinstance(var, (TensorWithTFOverrideVariable, UserDefinedObjectVariable)):
         return False
@@ -475,19 +479,21 @@ def _is_attr_overridden(
 
 
 def call_torch_function(
-    tx: "InstructionTranslator",
+    tx: "InstructionTranslatorBase",
     torch_function_var: VariableTracker,
     fn: VariableTracker,
     types: TupleVariable,
     args: Iterable[Any],
     kwargs: dict[str, Any],
+    *,
+    is_subclass_dispatch: bool = False,
 ) -> Any:
     # This emulates calling __torch_function__, which has a signature
     #   def __torch_function__(cls, func, types, args=(), kwargs=None):
     #
     # Also notice the `cls` is not explicitly passed in the reference
     # implementations:
-    # 1. https://github.com/pytorch/pytorch/blob/8d81806211bc3c0ee6c2ef235017bacf1d775a85/torch/csrc/utils/python_arg_parser.cpp#L368-L374  # noqa: B950
+    # 1. https://github.com/pytorch/pytorch/blob/8d81806211bc3c0ee6c2ef235017bacf1d775a85/torch/csrc/utils/python_arg_parser.cpp#L368-L374
     # 2. https://github.com/pytorch/pytorch/blob/8d81806211bc3c0ee6c2ef235017bacf1d775a85/torch/overrides.py#L1741-L1743
     tf_args = [
         fn,
@@ -495,24 +501,36 @@ def call_torch_function(
         VariableTracker.build(tx, tuple(args)),
         VariableTracker.build(tx, kwargs),
     ]
-    return torch_function_var.call_function(tx, tf_args, {})
+    # Mirror the C++ THPModule_disable_torch_function behavior: disable
+    # __torch_function__ subclass dispatch during the call to prevent
+    # re-entrant dispatch on operations inside __torch_function__.
+    # Only do this for subclass dispatch, not mode dispatch. Modes need
+    # subclass dispatch to remain enabled because the mode's
+    # __torch_function__ may re-dispatch to the subclass.
+    tf_state = tx.symbolic_torch_function_state
+    old_subclass_enabled = tf_state.torch_function_subclass_enabled
+    if is_subclass_dispatch and old_subclass_enabled:
+        tf_state.torch_function_subclass_enabled = False
+    try:
+        return torch_function_var.call_function(tx, tf_args, {})
+    finally:
+        tf_state.torch_function_subclass_enabled = old_subclass_enabled
 
 
 def get_torch_function_fn(
-    tx: "InstructionTranslator", vt: VariableTracker
+    tx: "InstructionTranslatorBase", vt: VariableTracker
 ) -> VariableTracker:
     # The underlying function could be a classmethod, staticmethod, regular
     # function or a function with C-implementation. It doesn't matter as long as
     # they satisfy the calling convention in `call_torch_function`.
-    from .builtin import BuiltinVariable
 
-    args = [vt, ConstantVariable("__torch_function__")]
-    func_vt = BuiltinVariable(getattr).call_function(tx, args, {})
+    args = [vt, VariableTracker.build(tx, "__torch_function__")]
+    func_vt = VariableTracker.build(tx, getattr).call_function(tx, args, {})
     return func_vt
 
 
 def can_dispatch_torch_function(
-    tx: "InstructionTranslator", args: Iterable[Any], kwargs: dict[str, Any]
+    tx: "InstructionTranslatorBase", args: Iterable[Any], kwargs: dict[str, Any]
 ) -> bool:
     has_overridden_args = any(
         has_torch_function(arg) for arg in _get_all_args(args, kwargs)
@@ -524,25 +542,35 @@ def can_dispatch_torch_function(
 
 
 def dispatch_torch_function(
-    tx: "InstructionTranslator",
+    tx: "InstructionTranslatorBase",
     fn: VariableTracker,
     args: Iterable[Any],
     kwargs: dict[str, Any],
+    relevant_args: Iterable[VariableTracker] | None = None,
 ) -> Any:
-    """Gathers all args that are TensorWithTFOverrideVariable and dispatches based on the ordering in _get_overloaded_args"""
+    """Gathers all args that are TensorWithTFOverrideVariable and dispatches based on the ordering in _get_overloaded_args
 
-    all_args = _get_all_args(args, kwargs)
-    overloaded_args = _get_overloaded_args(
-        [arg for arg in all_args if has_torch_function(arg)],
-        _get_subclass_type,
-    )
+    ``relevant_args`` restricts the overload search to an explicit set of
+    values, matching ``torch.overrides.handle_torch_function``.
+    """
+
+    tf_state = tx.symbolic_torch_function_state
+    overloaded_args: list[Any]
+    if tf_state.torch_function_subclass_enabled:
+        all_args = (
+            _get_all_args(args, kwargs) if relevant_args is None else relevant_args
+        )
+        overloaded_args = _get_overloaded_args(
+            [arg for arg in all_args if has_torch_function(arg)],
+            _get_subclass_type,
+        )
+    else:
+        overloaded_args = []
 
     types = TupleVariable([_get_subclass_type_var(tx, arg) for arg in overloaded_args])
 
-    if tx.symbolic_torch_function_state.in_torch_function_mode():
-        res = tx.symbolic_torch_function_state.call_torch_function_mode(
-            tx, fn, types, args, kwargs
-        )
+    if tf_state.torch_function_mode_enabled and tf_state.in_torch_function_mode():
+        res = tf_state.call_torch_function_mode(tx, fn, types, args, kwargs)
         if not res.is_constant_match(NotImplemented):
             return res
 
@@ -556,12 +584,13 @@ def dispatch_torch_function(
         )
 
         if not res.is_constant_match(NotImplemented):
+            tx.output.torch_function_subclass_inlined = True
             return res
 
     unimplemented(
         gb_type="All __torch_function__ overrides returned NotImplemented due to TypeError from user code",
         context=f"{fn=}, {args=}, {kwargs=}",
-        explanation=f"All __torch_function__ overrides for for function {fn} returned NotImplemented",
+        explanation=f"All __torch_function__ overrides for function {fn} returned NotImplemented",
         hints=[
             *graph_break_hints.USER_ERROR,
         ],
@@ -576,7 +605,7 @@ class TensorWithTFOverrideVariable(TensorVariable):
     @classmethod
     def from_tensor_var(
         cls,
-        tx: "InstructionTranslator",
+        tx: "InstructionTranslatorBase",
         tensor_var: VariableTracker,
         class_type: type,
         cls_source: Source | None,
@@ -585,19 +614,22 @@ class TensorWithTFOverrideVariable(TensorVariable):
         # TensorWithTFOverrideVariable. In eager, this is just a type change.
         import torch
 
+        tensor_var = tensor_var.realize()
         # This simulates shallow-copying the tensor object.
         kwargs = dict(tensor_var.__dict__)
         input_tensor_type = kwargs.pop("class_type")
-        assert input_tensor_type in (torch.Tensor, torch.nn.Parameter) or issubclass(
-            input_tensor_type, torch.Tensor
-        ), (
-            f"invalid class type {input_tensor_type} in TensorWithTFOverrideVariable.from_tensor_var"
-        )
+        if not (
+            input_tensor_type in (torch.Tensor, torch.nn.Parameter)
+            or issubclass(input_tensor_type, torch.Tensor)
+        ):
+            raise AssertionError(
+                f"invalid class type {input_tensor_type} in TensorWithTFOverrideVariable.from_tensor_var"
+            )
         var = cls(class_type=class_type, **kwargs)
         var.install_global(tx)
         return var
 
-    def install_global(self, tx: "InstructionTranslator") -> None:
+    def install_global(self, tx: "InstructionTranslatorBase") -> None:
         # stash the subclass type to rewrap an output tensor if needed
         # this is needed because the actual type needs to be available
         # each time the compiled artifact is run and outputs a wrapped tensor.
@@ -610,20 +642,26 @@ class TensorWithTFOverrideVariable(TensorVariable):
     def python_type(self) -> type:
         return self.class_type
 
-    def class_type_var(self, tx: "InstructionTranslator") -> VariableTracker:
-        return TensorSubclassVariable(
-            self.class_type, source=GlobalSource(self.global_mangled_class_name(tx))
+    def class_type_var(self, tx: "InstructionTranslatorBase") -> VariableTracker:
+        from .builder import VariableBuilder
+
+        return VariableBuilder.create_internal_tensor_subclass(
+            self.class_type, GlobalSource(self.global_mangled_class_name(tx))
         )
 
-    def global_mangled_class_name(self, tx: "InstructionTranslator") -> str:
+    def global_mangled_class_name(self, tx: "InstructionTranslatorBase") -> str:
         return get_safe_global_name(
             tx, f"__subclass_{self.class_type.__name__}", self.class_type
         )
 
-    def var_getattr(self, tx: "InstructionTranslator", name: str) -> VariableTracker:
+    def tp_getattro_impl(
+        self, tx: "InstructionTranslatorBase", name: str
+    ) -> VariableTracker:
         # [Note: __torch_function__] We currently only support attributes that are defined on
         # base tensors, custom attribute accesses will graph break.
         import torch
+
+        from .builder import VariableBuilder
 
         # I think only `_base` is breaking because we aren't modelling view
         # relationship perfectly in some scenarios.
@@ -658,7 +696,7 @@ class TensorWithTFOverrideVariable(TensorVariable):
                     kwargs,
                 )
         else:
-            # `TensorVariable.var_getattr` doesn't handle user-defined
+            # `TensorVariable.tp_getattro_impl` doesn't handle user-defined
             # function/attribute well, so we explicitly handle them here.
             #
             # TODO move this logic into `TensorVariable`, or try to merge it
@@ -673,8 +711,10 @@ class TensorWithTFOverrideVariable(TensorVariable):
                 cls_source = GlobalSource(self.global_mangled_class_name(tx))
                 attr_source = AttrSource(cls_source, name)
                 if isinstance(attr, types.FunctionType):
-                    install_guard(attr_source.make_guard(GuardBuilder.CLOSURE_MATCH))
-                    return UserMethodVariable(attr, self)
+                    return UserMethodVariable(
+                        UserFunctionVariable.create_with_source(attr, attr_source),
+                        self,
+                    )
 
                 elif isinstance(attr, property):
                     getter_source = AttrSource(attr_source, "fget")
@@ -686,7 +726,12 @@ class TensorWithTFOverrideVariable(TensorVariable):
 
                 elif isinstance(attr, classmethod):
                     return UserMethodVariable(
-                        attr.__func__, self.class_type_var(tx), source=attr_source
+                        VariableBuilder.create_internal_user_function(
+                            attr.__func__,
+                            source=AttrSource(attr_source, "__func__"),
+                        ),
+                        self.class_type_var(tx),
+                        source=attr_source,
                     )
 
                 elif attr_is_overridden:
@@ -701,11 +746,11 @@ class TensorWithTFOverrideVariable(TensorVariable):
                         ],
                     )
 
-        return super().var_getattr(tx, name)
+        return super().tp_getattro_impl(tx, name)
 
     def call_torch_function(
         self,
-        tx: "InstructionTranslator",
+        tx: "InstructionTranslatorBase",
         fn: VariableTracker,
         types: TupleVariable,
         args: Iterable[Any],
@@ -722,13 +767,14 @@ class TensorWithTFOverrideVariable(TensorVariable):
             types,
             args,
             kwargs,
+            is_subclass_dispatch=True,
         )
 
     def call_method(
         self,
-        tx: "InstructionTranslator",
+        tx: "InstructionTranslatorBase",
         name: str,
-        args: Sequence[VariableTracker],
+        args: list[VariableTracker],
         kwargs: "dict[str, VariableTracker]",
     ) -> "VariableTracker":
         # This code block implements inlining the __torch_function__ override
@@ -753,7 +799,7 @@ class TensorWithTFOverrideVariable(TensorVariable):
             # we will graph break in other cases this will need a bigger overhaul of extracting methods/comparing them for equality
             # We've established with the above check that the method is not overridden, so we guard that the method is the same
             # as the impl defined on tensor and retrieve it
-            if self.source:
+            if self.source and self.source.subguards_allowed():
                 source = AttrSource(AttrSource(self.source, "__class__"), name)
                 value = inspect.getattr_static(self.python_type(), name)
             else:

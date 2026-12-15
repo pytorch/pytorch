@@ -1,8 +1,13 @@
-# mypy: allow-untyped-defs
-from typing import Optional
+from typing import Any
 
 import torch.fx
-from torch._subclasses.fake_tensor import FakeTensor, FakeTensorMode
+from torch._subclasses.fake_tensor import (
+    CppFakeTensorMode,
+    FakeTensorMode,
+    is_fake_tensor,
+    maybe_get_fake_device,
+    maybe_set_fake_device,
+)
 from torch.fx import Node
 from torch.fx._compatibility import compatibility
 from torch.fx.experimental.proxy_tensor import py_sym_types, snapshot_fake
@@ -29,8 +34,10 @@ class FakeTensorProp(torch.fx.Interpreter):
     """
 
     def __init__(
-        self, module: torch.fx.GraphModule, mode: Optional[FakeTensorMode] = None
-    ):
+        self,
+        module: torch.fx.GraphModule,
+        mode: FakeTensorMode | CppFakeTensorMode | None = None,
+    ) -> None:
         super().__init__(module)
         if mode is None:
             mode = FakeTensorMode()
@@ -39,7 +46,7 @@ class FakeTensorProp(torch.fx.Interpreter):
         mode.reset_nt_tensor_id_counter()
         self.seen_subgraphs: OrderedSet[str] = OrderedSet()
 
-    def run_node(self, n: Node):
+    def run_node(self, n: Node) -> Any:
         from torch.fx.experimental.symbolic_shapes import (
             compute_unbacked_bindings,
             rebind_unbacked,
@@ -80,14 +87,14 @@ class FakeTensorProp(torch.fx.Interpreter):
         result = super().run_node(n)
         rebind_unbacked(self._mode.shape_env, n, result)
 
-        def extract_val(obj):
-            if isinstance(obj, FakeTensor):
+        def extract_val(obj: Any) -> Any:
+            if is_fake_tensor(obj):
                 return snapshot_fake(obj)
             elif isinstance(obj, torch.Tensor):
                 # TODO: How is it possible that we get a non fake tensor?  We
                 # should be running under the mode...
                 return snapshot_fake(self._mode.from_tensor(obj, static_shapes=True))
-            elif isinstance(obj, py_sym_types):
+            elif isinstance(obj, (*py_sym_types, int, float, bool)):
                 return obj
             else:
                 return None
@@ -102,13 +109,26 @@ class FakeTensorProp(torch.fx.Interpreter):
 
         return result
 
-    def propagate(self, *args):
+    def propagate(self, *args: object) -> Any:
         fake_args = [
             self._mode.from_tensor(a) if isinstance(a, torch.Tensor) else a
             for a in args
         ]
         return self.propagate_dont_convert_inputs(*fake_args)
 
-    def propagate_dont_convert_inputs(self, *args):
+    def propagate_dont_convert_inputs(self, *args: object) -> Any:
+        # In-place ops like shallow_copy_data_ can mutate fake_device on
+        # input FakeTensors during propagation. Save and restore so the
+        # caller's inputs are not permanently corrupted.
+        saved_devices = [
+            (a, device)
+            for a in args
+            if isinstance(a, torch.Tensor)
+            and (device := maybe_get_fake_device(a)) is not None
+        ]
         with self._mode:
-            return super().run(*args)
+            try:
+                return super().run(*args)
+            finally:
+                for fake, device in saved_devices:
+                    maybe_set_fake_device(fake, device)

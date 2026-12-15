@@ -1,24 +1,27 @@
 # mypy: allow-untyped-defs
 
 import copy
+import io
 import itertools
 import json
 import math
 import operator
 import os
+import pickle
 import random
 import re
 import sys
 import tempfile
 import time
 import unittest
+import warnings
 from collections import defaultdict, namedtuple, OrderedDict
 from collections.abc import Callable
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import timedelta
 from functools import reduce
-from typing import Any, NamedTuple, Union
+from typing import Any, NamedTuple
 
 import numpy as np
 
@@ -36,7 +39,6 @@ from torch._utils_internal import (
     TEST_MASTER_PORT as MASTER_PORT,
 )
 from torch.autograd import DeviceType
-from torch.cuda.amp import autocast, GradScaler
 from torch.distributed.algorithms.ddp_comm_hooks import (
     default_hooks as default,
     post_localSGD_hook as post_localSGD,
@@ -54,16 +56,22 @@ from torch.distributed.utils import (
     _verify_param_shape_across_processes,
 )
 from torch.nn.parallel import DistributedDataParallel
-from torch.nn.parallel.distributed import _dump_DDP_relevant_env_vars, _MixedPrecision
+from torch.nn.parallel.distributed import (
+    _BucketCapacityConfig,
+    _DEFAULT_BUCKET_CAP_MB,
+    _dump_DDP_relevant_env_vars,
+    _MB_TO_BYTES,
+    _MixedPrecision,
+)
 from torch.profiler import ExecutionTraceObserver, ProfilerActivity
 from torch.testing._internal.common_distributed import (
+    ACCELERATOR_DIST_BACKENDS,
     captured_output,
     cleanup_temp_dir,
     DistTestCases,
     init_multigpu_helper,
     initialize_temp_directories,
     MultiProcessTestCase,
-    nccl_skip_if_lt_x_gpu,
     require_n_gpus_for_nccl_backend,
     requires_nccl_version,
     simple_sparse_reduce_tests,
@@ -78,20 +86,28 @@ from torch.testing._internal.common_distributed import (
     with_nccl_blocking_wait,
 )
 from torch.testing._internal.common_utils import (
+    DeterministicGuard,
     FILE_SCHEMA,
     instantiate_parametrized_tests,
     IS_FBCODE,
+    IS_LINUX,
     IS_MACOS,
     IS_SANDCASTLE,
     IS_WINDOWS,
     skip_but_pass_in_sandcastle,
     skip_but_pass_in_sandcastle_if,
+    skipIfXpu,
     TemporaryFileName,
+    TEST_WITH_ROCM,
+    TEST_XPU,
 )
 from torch.utils._python_dispatch import TorchDispatchMode
 from torch.utils.data.distributed import DistributedSampler
 
 
+device_type = (
+    acc.type if (acc := torch.accelerator.current_accelerator(True)) else "cpu"
+)
 try:
     import torchvision
 
@@ -157,14 +173,20 @@ PROFILING_SUPPORTED_BACKENDS = [
     dist.Backend.GLOO,
     dist.Backend.MPI,
     dist.Backend.UCC,
+    dist.Backend.XCCL,
 ]
 
-# Allowlist of distributed backends where profiling is supported with use_cuda=True
+# Allowlist of distributed backends where profiling collectives with an accelerator
+# device is supported. This filters nothing today. The one branch that consults
+# it is reachable only from the three accelerator all_reduce tests, and all three
+# skip unless the backend is Gloo, NCCL or XCCL, so the MPI and UCC entries below
+# are unreachable and the membership test always passes.
 CUDA_PROFILING_SUPPORTED_BACKENDS = [
     dist.Backend.GLOO,
     dist.Backend.MPI,
     dist.Backend.NCCL,
     dist.Backend.UCC,
+    dist.Backend.XCCL,
 ]
 
 # Allowlist of distributed backends where profiling is supported for p2p ops
@@ -173,6 +195,7 @@ SEND_RECV_PROFILING_SUPPORTED_BACKENDS = [
     dist.Backend.GLOO,
     dist.Backend.NCCL,
     dist.Backend.UCC,
+    dist.Backend.XCCL,
 ]
 
 # Dummy NamedTuple data structures to test DDP support for NamedTuple types.
@@ -190,10 +213,8 @@ skipIfNoTorchVision = skip_but_pass_in_sandcastle_if(
 )
 
 BACKEND = os.environ["BACKEND"]
+IS_ACCEL_BACKEND = BACKEND in ACCELERATOR_DIST_BACKENDS
 INIT_METHOD = os.getenv("INIT_METHOD", "env://")
-
-DEFAULT_TIMEOUT = 300
-CUSTOMIZED_TIMEOUT = {"test_DistributedDataParallel": 500}
 
 
 def get_profiling_event(event_name, profiler, dedup_gpu_user_annotation=False):
@@ -213,6 +234,22 @@ def get_profiling_event(event_name, profiler, dedup_gpu_user_annotation=False):
             )
         )
     ]
+
+
+def _default_pg_is_nccl_legacy():
+    if not dist.distributed_c10d._NCCL_LEGACY_AVAILABLE:
+        return False
+    pg = dist.distributed_c10d._get_default_group()
+    return isinstance(
+        pg._get_backend(torch.device("cuda")),
+        dist.distributed_c10d.ProcessGroupNCCL,
+    )
+
+
+def _profiler_uses_legacy_comm_meta():
+    # Legacy ProcessGroupNCCL and ProcessGroupXCCL record "allreduce", always record
+    # the wait and report PG description/global ranks; nccl2 does none of these.
+    return _default_pg_is_nccl_legacy() or dist.get_backend() == "xccl"
 
 
 def get_profiler_nccl_meta(prof):
@@ -251,7 +288,7 @@ ddp_suggest_debug_mode_str = (
 class DDPUnevenTestInput(NamedTuple):
     name: str
     model: nn.Module
-    inp: Union[torch.tensor, tuple]
+    inp: torch.Tensor | tuple
     sync_interval: int
     throw_on_early_termination: bool = False
     hook: Callable = None
@@ -396,14 +433,6 @@ class ControlFlowToyModel(nn.Module):
             return F.relu(self.lin1(x))
 
 
-def get_timeout(test_id):
-    test_name = test_id.split(".")[-1]
-    if test_name in CUSTOMIZED_TIMEOUT:
-        return CUSTOMIZED_TIMEOUT[test_name]
-    else:
-        return DEFAULT_TIMEOUT
-
-
 default_pg_timeout = 60
 
 CUSTOM_PG_TIMEOUT = {
@@ -429,6 +458,8 @@ def require_backend_is_available(backends):
             return dist.is_mpi_available()
         if backend == dist.Backend.UCC:
             return dist.is_ucc_available()
+        if backend == dist.Backend.XCCL:
+            return dist.is_xccl_available()
         if backend in DistTestCases.backend_feature["plugin"]:
             return True
         return False
@@ -481,30 +512,13 @@ def _lock():
             lf.close()
 
 
-@contextmanager
-def _rank_temp_file():
-    if dist.get_rank() == 0:
-        fd, name = tempfile.mkstemp()
-        os.close(fd)
-    else:
-        name = None
-    object_list = [name]
-    dist.broadcast_object_list(object_list)
-    name = object_list[0]
-    try:
-        yield name
-    finally:
-        if dist.get_rank() == 0:
-            os.remove(name)
-
-
 def _build_tensor(size, value=None, dtype=torch.float, device_id=None):
     if value is None:
         value = size
     if device_id is None:
         return torch.empty(size, size, size, dtype=dtype).fill_(value)
     else:
-        return torch.empty(size, size, size, dtype=dtype).fill_(value).cuda(device_id)
+        return torch.empty(size, size, size, dtype=dtype).fill_(value).to(device_id)
 
 
 def _build_multidim_tensor(dim, dim_size, value=None, dtype=torch.float):
@@ -562,7 +576,7 @@ class Barrier:
 
             if time.time() - start_time > timeout:
                 raise RuntimeError("barrier timeout")
-            time.sleep(0.1)
+            time.sleep(0.01)
 
 
 class TestDistBackend(MultiProcessTestCase):
@@ -573,6 +587,12 @@ class TestDistBackend(MultiProcessTestCase):
         super().setUpClass()
 
     def setUp(self):
+        # Decorators set `_skipped_reason` when every rank would skip; skip here
+        # to avoid spawning ranks. Sandcastle reports rank skips as passes, so
+        # leave those to the ranks.
+        reason = getattr(getattr(self, self._testMethodName), "_skipped_reason", None)
+        if reason is not None and not IS_SANDCASTLE:
+            self.skipTest(reason)
         super().setUp()
         # initialize temp directories
         initialize_temp_directories()
@@ -581,6 +601,15 @@ class TestDistBackend(MultiProcessTestCase):
         # Skip return code checking for following tests as they are expected to
         # crash a process due to TORCH_NCCL_ASYNC_ERROR_HANDLING.
         self.skip_return_code_checks = [self.test_ddp_has_finalized.__wrapped__]
+
+    @classmethod
+    def mark_statically_skipped(cls):
+        if not IS_SANDCASTLE:
+            for name in unittest.defaultTestLoader.getTestCaseNames(cls):
+                test = getattr(cls, name)
+                reason = getattr(test, "_skipped_reason", None)
+                if reason is not None and not getattr(test, "__unittest_skip__", False):
+                    setattr(cls, name, unittest.skip(reason)(test))
 
     def tearDown(self):
         cleanup_temp_dir()
@@ -597,16 +626,14 @@ class TestDistBackend(MultiProcessTestCase):
 
     @classmethod
     def _run(cls, rank, test_name, file_name, pipe, **kwargs):
-        if BACKEND == "nccl" and not torch.cuda.is_available():
-            sys.exit(TEST_SKIPS["no_cuda"].exit_code)
+        if IS_ACCEL_BACKEND and not torch.accelerator.is_available():
+            sys.exit(TEST_SKIPS["no_accelerator"].exit_code)
         self = cls(test_name)
         self.rank = rank
         self.file_name = file_name
 
-        if torch.cuda.is_available() and torch.cuda.device_count() < int(
-            self.world_size
-        ):
-            sys.exit(TEST_SKIPS[f"multi-gpu-{self.world_size}"].exit_code)
+        if IS_ACCEL_BACKEND and torch.accelerator.device_count() < int(self.world_size):
+            sys.exit(TEST_SKIPS[f"multi-device-{self.world_size}"].exit_code)
         try:
             pg_timeout_seconds = CUSTOM_PG_TIMEOUT.get(test_name, default_pg_timeout)
             timeout = timedelta(seconds=pg_timeout_seconds)
@@ -642,6 +669,12 @@ class TestDistBackend(MultiProcessTestCase):
 
 class DistributedTest:
     class _DistTestBase:
+        blocking_str = (
+            f"TORCH_{dist.get_default_backend_for_device(device_type).upper()}_BLOCKING_WAIT"
+            if device_type in {"cuda", "xpu"}
+            else "TORCH_NCCL_BLOCKING_WAIT"
+        )
+
         def _barrier(self, *args, **kwargs):
             Barrier.sync(*args, **kwargs)
 
@@ -693,6 +726,7 @@ class DistributedTest:
             """Torch profiler includes nccl metadata in an inserted operator called "record_param_comms"
             We test for basic fields in this profiler event that correspond to the nccl communication
             collectives"""
+            is_legacy = _profiler_uses_legacy_comm_meta()
             per_coll_meta = defaultdict(list)
             for e in nccl_meta_events:
                 args = e.get("args", {})
@@ -704,12 +738,14 @@ class DistributedTest:
                 if collname == "wait":
                     continue
 
-                self.assertEqual(args["Process Group Description"], "default_pg")
                 self.assertNotEqual(args["Process Group Ranks"], "")
-
                 self.assertGreaterEqual(args.get("In msg nelems", -1), 0)
                 self.assertGreaterEqual(args.get("Out msg nelems", -1), 0)
                 self.assertGreaterEqual(args.get("Group size", -1), 0)
+                # nccl2 does not report the PG description or global ranks.
+                if not is_legacy:
+                    continue
+                self.assertEqual(args["Process Group Description"], "default_pg")
                 self.assertGreaterEqual(args.get("Global rank start", -1), 0)
                 self.assertGreaterEqual(args.get("Global rank stride", -1), 0)
 
@@ -880,6 +916,7 @@ class DistributedTest:
             )
             self._test_barrier_timeout(dist.group.WORLD, timeout)
 
+        @unittest.skipIf(IS_MACOS, "https://github.com/pytorch/pytorch/issues/70755")
         @skip_if_small_worldsize
         @skip_but_pass_in_sandcastle_if(
             BACKEND != "gloo", "Only gloo backend supports timeouts"
@@ -899,9 +936,29 @@ class DistributedTest:
             if group_id is not None:
                 self._test_barrier_timeout(group_id, timeout)
 
+        @unittest.skipIf(IS_LINUX, "https://github.com/pytorch/pytorch/issues/179691")
+        @skip_but_pass_in_sandcastle_if(
+            BACKEND != "gloo", "Only gloo backend supports timeouts"
+        )
+        def test_barrier_timeout_arg(self):
+            """Test that the timeout argument to barrier() overrides PG default.
+
+            Create a PG with a large default timeout, then have only rank 0
+            call barrier with a tiny timeout. The barrier should time out using
+            the per-call timeout (1ms) rather than the PG default (300s).
+            """
+            pg = dist.new_group(timeout=timedelta(seconds=300))
+
+            if dist.get_rank() == 0:
+                with self.assertRaisesRegex(RuntimeError, "Timed out waiting 1ms"):
+                    dist.barrier(group=pg, timeout=timedelta(seconds=0.001))
+
+            dist.destroy_process_group(pg)
+
+        @unittest.skipIf(IS_LINUX, "https://github.com/pytorch/pytorch/issues/164195")
         @skip_but_pass_in_sandcastle_if(
             BACKEND not in DistTestCases.backend_feature["subgroup"],
-            f"The {BACKEND} backend does not support creating subgroups on CUDA devices",
+            f"The {BACKEND} backend does not support creating subgroups on accelerator devices",
         )
         @require_world_size(4)
         @skip_if_lt_x_gpu(2)
@@ -919,7 +976,7 @@ class DistributedTest:
 
         @skip_but_pass_in_sandcastle_if(
             BACKEND not in DistTestCases.backend_feature["subgroup"],
-            f"The {BACKEND} backend does not support creating subgroups on CUDA devices",
+            f"The {BACKEND} backend does not support creating subgroups on accelerator devices",
         )
         @require_exact_world_size(4)
         def test_new_subgroups_with_group_param(self):
@@ -961,7 +1018,7 @@ class DistributedTest:
 
         @skip_but_pass_in_sandcastle_if(
             BACKEND not in DistTestCases.backend_feature["subgroup"],
-            f"The {BACKEND} backend does not support creating subgroups on CUDA devices",
+            f"The {BACKEND} backend does not support creating subgroups on accelerator devices",
         )
         @require_world_size(4)
         @skip_if_lt_x_gpu(4)
@@ -973,9 +1030,10 @@ class DistributedTest:
             ):
                 dist.new_subgroups(3)
 
+        @unittest.skipIf(IS_LINUX, "https://github.com/pytorch/pytorch/issues/162584")
         @skip_but_pass_in_sandcastle_if(
             BACKEND not in DistTestCases.backend_feature["subgroup"],
-            f"The {BACKEND} backend does not support creating subgroups on CUDA devices",
+            f"The {BACKEND} backend does not support creating subgroups on accelerator devices",
         )
         @require_world_size(4)
         @skip_if_lt_x_gpu(4)
@@ -1001,7 +1059,7 @@ class DistributedTest:
 
         @skip_but_pass_in_sandcastle_if(
             BACKEND not in DistTestCases.backend_feature["subgroup"],
-            f"The {BACKEND} backend does not support creating subgroups on CUDA devices",
+            f"The {BACKEND} backend does not support creating subgroups on accelerator devices",
         )
         @require_world_size(4)
         @skip_if_lt_x_gpu(4)
@@ -1012,7 +1070,7 @@ class DistributedTest:
 
             with self.assertRaisesRegex(
                 ValueError,
-                "The new group's rank should be within the world_size set by init_process_group",
+                f"Rank {world_size} is out of range",
             ):
                 dist.new_subgroups_by_enumeration(
                     ranks_per_subgroup_list=[[0, 1], [world_size, 2]]
@@ -1020,7 +1078,7 @@ class DistributedTest:
 
         @skip_but_pass_in_sandcastle_if(
             BACKEND not in DistTestCases.backend_feature["subgroup"],
-            f"The {BACKEND} backend does not support creating subgroups on CUDA devices",
+            f"The {BACKEND} backend does not support creating subgroups on accelerator devices",
         )
         @skip_if_no_gpu
         def test_new_subgroups_by_enumeration_negative_input_rank(self):
@@ -1028,7 +1086,7 @@ class DistributedTest:
 
             with self.assertRaisesRegex(
                 ValueError,
-                "The new group's rank should be within the world_size set by init_process_group",
+                r"Rank -\d+ is out of range",
             ):
                 dist.new_subgroups_by_enumeration(
                     ranks_per_subgroup_list=[[-1, -2], [-3, -4]]
@@ -1036,7 +1094,7 @@ class DistributedTest:
 
         @skip_but_pass_in_sandcastle_if(
             BACKEND not in DistTestCases.backend_feature["subgroup"],
-            f"The {BACKEND} backend does not support creating subgroups on CUDA devices",
+            f"The {BACKEND} backend does not support creating subgroups on accelerator devices",
         )
         @require_world_size(4)
         @skip_if_lt_x_gpu(4)
@@ -1050,7 +1108,7 @@ class DistributedTest:
 
         @skip_but_pass_in_sandcastle_if(
             BACKEND not in DistTestCases.backend_feature["subgroup"],
-            f"The {BACKEND} backend does not support creating subgroups on CUDA devices",
+            f"The {BACKEND} backend does not support creating subgroups on accelerator devices",
         )
         @skip_if_lt_x_gpu(2)
         def test_average_parameters(self):
@@ -1062,7 +1120,7 @@ class DistributedTest:
                 nn.Conv2d(3, 3, kernel_size=3, padding=1),
                 nn.ReLU(),
                 nn.Linear(1, 5, bias=False),
-            ).cuda(device_id)
+            ).to(device_id)
             # Test global model averaging
             for p in model.parameters():
                 p.data = torch.ones_like(p.data)
@@ -1076,7 +1134,7 @@ class DistributedTest:
             # Test partial model averaging
             for p in model.parameters():
                 p.data = torch.ones_like(p.data) * rank
-            group_nccl = dist.new_group(ranks=[0, 1], backend="nccl")
+            group_nccl = dist.new_group(ranks=[0, 1], backend=BACKEND)
             model_averaging_utils.average_parameters(
                 params=model.parameters(), process_group=group_nccl
             )
@@ -1091,7 +1149,7 @@ class DistributedTest:
 
         @skip_but_pass_in_sandcastle_if(
             BACKEND not in DistTestCases.backend_feature["subgroup"],
-            f"The {BACKEND} backend does not support creating subgroups on CUDA devices",
+            f"The {BACKEND} backend does not support creating subgroups on accelerator devices",
         )
         @skip_if_lt_x_gpu(2)
         def test_periodic_model_averager(self):
@@ -1100,7 +1158,7 @@ class DistributedTest:
             rank_to_GPU = init_multigpu_helper(world_size, BACKEND)
             device_id = rank_to_GPU[rank][0]
 
-            model = nn.Linear(1, 5, bias=False).cuda(device_id)
+            model = nn.Linear(1, 5, bias=False).to(device_id)
             param = next(model.parameters())
             tensor = torch.ones_like(param.data) * rank
             expected_avg_tensor = (
@@ -1131,7 +1189,7 @@ class DistributedTest:
             rank_to_GPU = init_multigpu_helper(world_size, BACKEND)
             device_id = rank_to_GPU[rank][0]
 
-            model = nn.Linear(1, 5, bias=False).cuda(device_id)
+            model = nn.Linear(1, 5, bias=False).to(device_id)
             param = next(model.parameters())
             opt = torch.optim.SGD(model.parameters(), lr=0.1)
 
@@ -1171,7 +1229,7 @@ class DistributedTest:
 
         @skip_but_pass_in_sandcastle_if(
             BACKEND not in DistTestCases.backend_feature["subgroup"],
-            f"The {BACKEND} backend does not support creating subgroups on CUDA devices",
+            f"The {BACKEND} backend does not support creating subgroups on accelerator devices",
         )
         @skip_if_lt_x_gpu(2)
         def test_1_level_hierarchical_model_averager_equivalent_to_periodic_model_averager(
@@ -1182,7 +1240,7 @@ class DistributedTest:
             rank_to_GPU = init_multigpu_helper(world_size, BACKEND)
             device_id = rank_to_GPU[rank][0]
 
-            model = nn.Linear(1, 5, bias=False).cuda(device_id)
+            model = nn.Linear(1, 5, bias=False).to(device_id)
             param = next(model.parameters())
             tensor = torch.ones_like(param.data) * rank
             expected_avg_tensor = (
@@ -1215,7 +1273,7 @@ class DistributedTest:
 
         @skip_but_pass_in_sandcastle_if(
             BACKEND not in DistTestCases.backend_feature["subgroup"],
-            f"The {BACKEND} backend does not support creating subgroups on CUDA devices",
+            f"The {BACKEND} backend does not support creating subgroups on accelerator devices",
         )
         @require_exact_world_size(4)
         @skip_if_lt_x_gpu(4)
@@ -1225,7 +1283,7 @@ class DistributedTest:
             rank_to_GPU = init_multigpu_helper(world_size, BACKEND)
             device_id = rank_to_GPU[rank][0]
 
-            model = nn.Linear(1, 5, bias=False).cuda(device_id)
+            model = nn.Linear(1, 5, bias=False).to(device_id)
             param = next(model.parameters())
             tensor = torch.ones_like(param.data) * rank
             # Set up such a hierarchical model averaging as follows:
@@ -1304,8 +1362,8 @@ class DistributedTest:
         # Coalescing manager (sync mode)
         @skip_if_no_gpu
         @skip_but_pass_in_sandcastle_if(
-            BACKEND != "nccl" or IS_FBCODE or IS_SANDCASTLE,
-            "Coalescing manager currently tests with NCCL only; internal test flaky",
+            not IS_ACCEL_BACKEND or IS_FBCODE or IS_SANDCASTLE,
+            "Coalescing manager currently tests with NCCL or XCCL only; internal test flaky",
         )
         def test_coalescing_manager(self):
             self._barrier()
@@ -1313,7 +1371,7 @@ class DistributedTest:
             world_size = dist.get_world_size()
             rank_to_GPU = init_multigpu_helper(world_size, BACKEND)
             device_id = rank_to_GPU[rank][0]
-            torch.cuda.set_device(device_id)
+            torch.accelerator.set_device_index(device_id)
             num_colls = 2
             size_per_coll = 8
             small_tensors = [
@@ -1338,8 +1396,8 @@ class DistributedTest:
         # Coalescing manager (async mode)
         @skip_if_no_gpu
         @skip_but_pass_in_sandcastle_if(
-            BACKEND != "nccl" or IS_FBCODE or IS_SANDCASTLE,
-            "Coalescing manager currently tests with NCCL only; internal test flaky",
+            not IS_ACCEL_BACKEND or IS_FBCODE or IS_SANDCASTLE,
+            "Coalescing manager currently tests with NCCL or XCCL only; internal test flaky",
         )
         def test_coalescing_manager_async(self):
             self._barrier()
@@ -1347,7 +1405,7 @@ class DistributedTest:
             world_size = dist.get_world_size()
             rank_to_GPU = init_multigpu_helper(world_size, BACKEND)
             device_id = rank_to_GPU[rank][0]
-            torch.cuda.set_device(device_id)
+            torch.accelerator.set_device_index(device_id)
             num_colls = 2
             size_per_coll = 8
             small_tensors = [
@@ -1372,21 +1430,27 @@ class DistributedTest:
 
         # NCCL Batch SEND RECV
         @skip_if_no_gpu
-        @skip_but_pass_in_sandcastle_if(BACKEND != "nccl", "NCCL Batch Send Recv Only")
+        @skip_but_pass_in_sandcastle_if(
+            not IS_ACCEL_BACKEND,
+            "NCCL or XCCL Batch Send Recv Only",
+        )
         @requires_nccl_version((2, 7, 0), "Need NCCL 2.7+ for send/recv")
+        @skipIfXpu(
+            msg="batch_isend_irecv hangs on XCCL: https://github.com/intel/torch-xpu-ops/issues/2700"
+        )
         def test_batch_isend_irecv_nccl(self):
             self._barrier()
             rank = dist.get_rank()
             world_size = dist.get_world_size()
             rank_to_GPU = init_multigpu_helper(world_size, BACKEND)
             device_id = rank_to_GPU[rank][0]
-            torch.cuda.set_device(device_id)
+            torch.accelerator.set_device_index(device_id)
             p2p_op_list = []
             recv_tensors = [None for _ in range(world_size)]
             expected_tensors = [None for _ in range(world_size)]
 
             for val in ["1", "0"]:
-                os.environ["TORCH_NCCL_BLOCKING_WAIT"] = val
+                os.environ[self.blocking_str] = val
                 for src in range(world_size):
                     send_tensor = _build_tensor(rank + 1, device_id=device_id).fill_(
                         src
@@ -1412,7 +1476,10 @@ class DistributedTest:
             self._barrier()
 
         @skip_if_no_gpu
-        @skip_but_pass_in_sandcastle_if(BACKEND != "nccl", "NCCL Batch Send Recv Only")
+        @skip_but_pass_in_sandcastle_if(
+            not IS_ACCEL_BACKEND,
+            "NCCL or XCCL Batch Send Recv Only",
+        )
         @requires_nccl_version((2, 7, 0), "Need NCCL 2.7+ for send/recv")
         def test_batch_isend_irecv_ring_exchange_nccl(self):
             self._barrier()
@@ -1420,7 +1487,7 @@ class DistributedTest:
             world_size = dist.get_world_size()
             rank_to_GPU = init_multigpu_helper(world_size, BACKEND)
             device_id = rank_to_GPU[rank][0]
-            torch.cuda.set_device(device_id)
+            torch.accelerator.set_device_index(device_id)
 
             send_tensor = _build_tensor(world_size, device_id=device_id)
             recv_tensor = _build_tensor(world_size, value=-1, device_id=device_id)
@@ -1435,8 +1502,14 @@ class DistributedTest:
             self._barrier()
 
         @skip_if_no_gpu
-        @skip_but_pass_in_sandcastle_if(BACKEND != "nccl", "NCCL Batch Send Recv Only")
+        @skip_but_pass_in_sandcastle_if(
+            not IS_ACCEL_BACKEND,
+            "NCCL or XCCL Batch Send Recv Only",
+        )
         @requires_nccl_version((2, 7, 0), "Need NCCL 2.7+ for send/recv")
+        @skipIfXpu(
+            msg="batch_isend_irecv hangs on XCCL: https://github.com/intel/torch-xpu-ops/issues/2700"
+        )
         def test_batch_isend_irecv_self_nccl(self):
             self._barrier()
             # Ensure the process group has been fully initialized (needed by
@@ -1463,7 +1536,10 @@ class DistributedTest:
 
         @skip_if_no_gpu
         @skip_if_small_worldsize
-        @skip_but_pass_in_sandcastle_if(BACKEND != "nccl", "NCCL Batch Send Recv Only")
+        @skip_but_pass_in_sandcastle_if(
+            not IS_ACCEL_BACKEND,
+            "NCCL or XCCL Batch Send Recv Only",
+        )
         @requires_nccl_version((2, 7, 0), "Need NCCL 2.7+ for send/recv")
         def test_batch_isend_irecv_no_rank_zero_nccl(self):
             self._barrier()
@@ -1473,7 +1549,7 @@ class DistributedTest:
             rank = dist.get_rank()
             rank_to_GPU = init_multigpu_helper(dist.get_world_size(), BACKEND)
             device_id = rank_to_GPU[rank][0]
-            torch.cuda.set_device(device_id)
+            torch.accelerator.set_device_index(device_id)
             p2p_op_list = []
 
             if rank == 1:
@@ -1542,7 +1618,10 @@ class DistributedTest:
             self._barrier()
 
         # NCCL Batch SEND RECV Op Error
-        @skip_but_pass_in_sandcastle_if(BACKEND != "nccl", "NCCL Batch Send Recv Only")
+        @skip_but_pass_in_sandcastle_if(
+            not IS_ACCEL_BACKEND,
+            "NCCL or XCCL Batch Send Recv Only",
+        )
         @requires_nccl_version((2, 7, 0), "Need NCCL 2.7+ for send/recv")
         def test_batch_isend_irecv_op_err(self):
             self._barrier()
@@ -1556,7 +1635,10 @@ class DistributedTest:
                     dist.batch_isend_irecv([send_op])
 
         # NCCL Batch SEND RECV p2p_op_list Error
-        @skip_but_pass_in_sandcastle_if(BACKEND != "nccl", "NCCL Batch Send Recv Only")
+        @skip_but_pass_in_sandcastle_if(
+            not IS_ACCEL_BACKEND,
+            "NCCL or XCCL Batch Send Recv Only",
+        )
         @requires_nccl_version((2, 7, 0), "Need NCCL 2.7+ for send/recv")
         def test_batch_isend_irecv_op_list_err(self):
             self._barrier()
@@ -1566,26 +1648,32 @@ class DistributedTest:
                     dist.batch_isend_irecv([1, 2])
 
         # NCCL Batch SEND RECV Mixed Backend Error
-        @skip_but_pass_in_sandcastle_if(BACKEND != "nccl", "NCCL Batch Send Recv Only")
+        @skip_but_pass_in_sandcastle_if(
+            not IS_ACCEL_BACKEND,
+            "NCCL or XCCL Batch Send Recv Only",
+        )
         @requires_nccl_version((2, 7, 0), "Need NCCL 2.7+ for send/recv")
         def test_batch_isend_irecv_mixed_backend_err(self):
             self._barrier()
             rank = dist.get_rank()
             init_multigpu_helper(dist.get_world_size(), BACKEND)
             group_gloo = dist.new_group(ranks=[0, 1], backend="gloo")
-            group_nccl = dist.new_group(ranks=[0, 1], backend="nccl")
+            group = dist.new_group(ranks=[0, 1], backend=BACKEND)  # nccl or xccl
             if rank == 0:
                 with self.assertRaisesRegex(
                     ValueError, "All ops need to use the same group"
                 ):
                     send_tensor = _build_tensor(rank + 1)
                     send_op_gloo = dist.P2POp(dist.isend, send_tensor, 1, group_gloo)
-                    send_op_nccl = dist.P2POp(dist.isend, send_tensor, 1, group_nccl)
-                    dist.batch_isend_irecv([send_op_gloo, send_op_nccl])
+                    send_op = dist.P2POp(dist.isend, send_tensor, 1, group)
+                    dist.batch_isend_irecv([send_op_gloo, send_op])
 
         # NCCL SEND RECV
         @skip_if_no_gpu
-        @skip_but_pass_in_sandcastle_if(BACKEND != "nccl", "NCCL Send Recv Only")
+        @skip_but_pass_in_sandcastle_if(
+            not IS_ACCEL_BACKEND,
+            "NCCL or XCCL Send Recv Only",
+        )
         @requires_nccl_version((2, 7, 0), "Need NCCL 2.7+ for send/recv")
         def _test_send_recv_nccl(self, profiler_ctx=None):
             # TODO: now that nccl send/recv is supported, there does not seem to
@@ -1594,7 +1682,7 @@ class DistributedTest:
             world_size = dist.get_world_size()
             rank_to_GPU = init_multigpu_helper(world_size, BACKEND)
             device_id = rank_to_GPU[rank][0]
-            torch.cuda.set_device(device_id)
+            torch.accelerator.set_device_index(device_id)
 
             tensor = _build_tensor(rank + 1, device_id=device_id)
             profiler_cls = profiler_ctx if profiler_ctx is not None else nullcontext()
@@ -1634,20 +1722,29 @@ class DistributedTest:
                             self.assertTrue(event.input_shapes in expected_shapes)
 
         @skip_if_no_gpu
-        @skip_but_pass_in_sandcastle_if(BACKEND != "nccl", "NCCL Send Recv Only")
+        @skip_but_pass_in_sandcastle_if(
+            not IS_ACCEL_BACKEND,
+            "NCCL or XCCL Send Recv Only",
+        )
         @requires_nccl_version((2, 7, 0), "Need NCCL 2.7+ for send/recv")
         def test_send_recv_nccl(self):
             self._test_send_recv_nccl()
 
         @skip_if_no_gpu
-        @skip_but_pass_in_sandcastle_if(BACKEND != "nccl", "NCCL Send Recv Only")
+        @skip_but_pass_in_sandcastle_if(
+            not IS_ACCEL_BACKEND,
+            "NCCL or XCCL Send Recv Only",
+        )
         @requires_nccl_version((2, 7, 0), "Need NCCL 2.7+ for send/recv")
         def test_send_recv_nccl_autograd_profiler(self):
             profiler_ctx = torch.autograd.profiler.profile(record_shapes=True)
             self._test_send_recv_nccl(profiler_ctx)
 
         @skip_if_no_gpu
-        @skip_but_pass_in_sandcastle_if(BACKEND != "nccl", "NCCL Send Recv Only")
+        @skip_but_pass_in_sandcastle_if(
+            not IS_ACCEL_BACKEND,
+            "NCCL or XCCL Send Recv Only",
+        )
         @requires_nccl_version((2, 7, 0), "Need NCCL 2.7+ for send/recv")
         @skip_but_pass_in_sandcastle_if(IS_FBCODE, "Kineto in fbcode causes hang")
         @skip_but_pass_in_sandcastle_if(
@@ -1655,12 +1752,10 @@ class DistributedTest:
             "torch.profiler not enabled for mac/windows: https://github.com/pytorch/pytorch/pull/56124",
         )
         def test_send_recv_nccl_torch_profiler(self):
+            cpu_act = torch.profiler.ProfilerActivity.CPU
+            gpu_act = getattr(torch.profiler.ProfilerActivity, device_type.upper())
             profiler_ctx = torch.profiler.profile(
-                activities=[
-                    torch.profiler.ProfilerActivity.CPU,
-                    torch.profiler.ProfilerActivity.CUDA,
-                ],
-                record_shapes=True,
+                activities=[cpu_act, gpu_act], record_shapes=True
             )
             self._test_send_recv_nccl(profiler_ctx)
 
@@ -1705,20 +1800,23 @@ class DistributedTest:
                             self.assertTrue(event.input_shapes in expected_shapes)
 
         @skip_but_pass_in_sandcastle_if(
-            BACKEND == "nccl", "Nccl send/recv tested by test_send_recv_nccl"
+            (IS_ACCEL_BACKEND),
+            "NCCL or XCCL send/recv tested by test_send_recv_nccl",
         )
         def test_send_recv(self):
             self._test_send_recv(profiler_ctx=None)
 
         @skip_but_pass_in_sandcastle_if(
-            BACKEND == "nccl", "NCCL send/recv tested by test_send_recv_nccl"
+            (IS_ACCEL_BACKEND),
+            "NCCL or XCCL send/recv tested by test_send_recv_nccl",
         )
         def test_send_recv_autograd_profiler(self):
             autograd_profiler_ctx = _create_autograd_profiler()
             self._test_send_recv(profiler_ctx=autograd_profiler_ctx)
 
         @skip_but_pass_in_sandcastle_if(
-            BACKEND == "nccl", "NCCL send/recv tested by test_send_recv_nccl"
+            (IS_ACCEL_BACKEND),
+            "NCCL or XCCL send/recv tested by test_send_recv_nccl",
         )
         @skip_but_pass_in_sandcastle_if(IS_FBCODE, "Kineto in fbcode causes hang")
         @skip_but_pass_in_sandcastle_if(
@@ -1871,20 +1969,23 @@ class DistributedTest:
                             self.assertEqual(event.input_shapes, [[send_recv_size] * 3])
 
         @skip_but_pass_in_sandcastle_if(
-            BACKEND == "nccl", "NCCL send/recv tested by test_send_recv_nccl"
+            (IS_ACCEL_BACKEND),
+            "NCCL or XCCL send/recv tested by test_send_recv_nccl",
         )
         def test_send_recv_with_tag(self):
             self._test_send_recv_with_tag(profiler_ctx=None)
 
         @skip_but_pass_in_sandcastle_if(
-            BACKEND == "nccl", "NCCL send/recv tested by test_send_recv_nccl"
+            (IS_ACCEL_BACKEND),
+            "NCCL or XCCL send/recv tested by test_send_recv_nccl",
         )
         def test_send_recv_with_tag_autograd_profiler(self):
             autograd_profiler_ctx = _create_autograd_profiler()
             return self._test_send_recv_with_tag(profiler_ctx=autograd_profiler_ctx)
 
         @skip_but_pass_in_sandcastle_if(
-            BACKEND == "nccl", "NCCL send/recv tested by test_send_recv_nccl"
+            (IS_ACCEL_BACKEND),
+            "NCCL or XCCL send/recv tested by test_send_recv_nccl",
         )
         @skip_but_pass_in_sandcastle_if(IS_FBCODE, "Kineto in fbcode code causes hang")
         @skip_but_pass_in_sandcastle_if(
@@ -1942,20 +2043,23 @@ class DistributedTest:
                             self.assertEqual(event.input_shapes, expected_shapes[rank])
 
         @skip_but_pass_in_sandcastle_if(
-            BACKEND == "nccl", "Nccl does not support isend"
+            (IS_ACCEL_BACKEND),
+            "NCCL or XCCL does not support isend",
         )
         def test_isend(self):
             self._test_isend(profiler_ctx=None)
 
         @skip_but_pass_in_sandcastle_if(
-            BACKEND == "nccl", "Nccl does not support isend"
+            (IS_ACCEL_BACKEND),
+            "NCCL or XCCL does not support isend",
         )
         def test_isend_autograd_profiler(self):
             autograd_profiler_ctx = _create_autograd_profiler()
             self._test_isend(profiler_ctx=autograd_profiler_ctx)
 
         @skip_but_pass_in_sandcastle_if(
-            BACKEND == "nccl", "Nccl does not support isend"
+            (IS_ACCEL_BACKEND),
+            "NCCL or XCCL does not support isend",
         )
         @skip_but_pass_in_sandcastle_if(IS_FBCODE, "Kineto in fbcode code causes hang")
         @skip_but_pass_in_sandcastle_if(
@@ -1968,7 +2072,8 @@ class DistributedTest:
 
         # IRECV
         @skip_but_pass_in_sandcastle_if(
-            BACKEND == "nccl", "Nccl does not support irecv"
+            (IS_ACCEL_BACKEND),
+            "NCCL or XCCL does not support irecv",
         )
         def test_irecv(self):
             rank = dist.get_rank()
@@ -2017,7 +2122,7 @@ class DistributedTest:
                 for src in group:
                     expected_tensor = _build_tensor(src + 1, value, dtype)
                     if cuda:
-                        expected_tensor = expected_tensor.cuda(rank_to_GPU[rank][0])
+                        expected_tensor = expected_tensor.to(rank_to_GPU[rank][0])
                     if rank == src:
                         if with_options:
                             opts = dist.BroadcastOptions()
@@ -2042,7 +2147,7 @@ class DistributedTest:
                     else:
                         tensor = _build_tensor(src + 1, -1, dtype)
                         if cuda:
-                            tensor = tensor.cuda(rank_to_GPU[rank][0])
+                            tensor = tensor.to(rank_to_GPU[rank][0])
                         if with_options:
                             opts = dist.BroadcastOptions()
                             opts.rootTensor = 0
@@ -2067,49 +2172,52 @@ class DistributedTest:
             self._barrier()
 
         @skip_but_pass_in_sandcastle_if(
-            BACKEND == "nccl", "Nccl does not support CPU tensors"
+            (IS_ACCEL_BACKEND),
+            "NCCL or XCCL does not support CPU tensors",
         )
         def test_broadcast(self):
             group, group_id, rank = self._init_global_test()
             self._test_broadcast_helper(group, group_id, rank)
 
         @skip_but_pass_in_sandcastle_if(
-            BACKEND != "gloo" and BACKEND != "nccl",
-            "Only Gloo and Nccl backend supports CUDA allReduce",
+            BACKEND != "gloo" and not IS_ACCEL_BACKEND,
+            "Only Gloo, NCCL and XCCL backends support allReduce",
         )
         @skip_if_no_gpu
         def test_broadcast_cuda(self):
             group, group_id, rank = self._init_global_test()
             rank_to_GPU = init_multigpu_helper(dist.get_world_size(), BACKEND)
             device_id = rank_to_GPU[rank][0]
-            torch.cuda.set_device(device_id)
+            torch.accelerator.set_device_index(device_id)
             self._test_broadcast_helper(group, group_id, rank, True, rank_to_GPU)
 
         @skip_if_small_worldsize
         @skip_but_pass_in_sandcastle_if(
-            BACKEND == "nccl", "Nccl does not support CPU tensors"
+            (IS_ACCEL_BACKEND),
+            "NCCL or XCCL does not support CPU tensors",
         )
         def test_broadcast_group(self):
             group, group_id, rank = self._init_group_test()
             self._test_broadcast_helper(group, group_id, rank)
 
         @skip_but_pass_in_sandcastle_if(
-            BACKEND == "nccl", "Nccl does not support CPU tensors"
+            (IS_ACCEL_BACKEND),
+            "NCCL or XCCL does not support CPU tensors",
         )
         def test_broadcast_full_group(self):
             group, group_id, rank = self._init_full_group_test()
             self._test_broadcast_helper(group, group_id, rank)
 
         @skip_but_pass_in_sandcastle_if(
-            BACKEND != "nccl",
-            "Only NCCL backend supports high priority stream",
+            not IS_ACCEL_BACKEND,
+            "Only NCCL and XCCL backend supports high priority stream",
         )
         @skip_if_no_gpu
         def test_nccl_high_priority_stream(self):
             group, _, rank = self._init_global_test()
             rank_to_GPU = init_multigpu_helper(dist.get_world_size(), BACKEND)
             device_id = rank_to_GPU[rank][0]
-            torch.cuda.set_device(device_id)
+            torch.accelerator.set_device_index(device_id)
 
             new_port = str(MASTER_PORT + 1)
             os.environ["MASTER_PORT"] = new_port
@@ -2117,9 +2225,12 @@ class DistributedTest:
             store, rank, size = next(gen_iterator)
             store = dist.PrefixStore(new_port, store)
 
-            opts = dist.ProcessGroupNCCL.Options()
+            pg_cls = (
+                dist.ProcessGroupXCCL if BACKEND == "xccl" else dist.ProcessGroupNCCL
+            )
+            opts = pg_cls.Options()
             opts.is_high_priority_stream = False
-            group_id = dist.ProcessGroupNCCL(store, rank, size, opts)
+            group_id = pg_cls(store, rank, size, opts)
 
             self._test_broadcast_helper(group, group_id, rank, True, rank_to_GPU, True)
 
@@ -2141,7 +2252,7 @@ class DistributedTest:
                     master_value if rank == src else worker_value
                 )
                 if cuda:
-                    tensor = tensor.cuda(rank_to_GPU[rank][0])
+                    tensor = tensor.to(rank_to_GPU[rank][0])
                 self.call_dist_op(
                     ":reduce",
                     False,
@@ -2158,7 +2269,8 @@ class DistributedTest:
             self._barrier()
 
         @skip_but_pass_in_sandcastle_if(
-            BACKEND == "nccl", "Nccl does not support CPU tensors"
+            (IS_ACCEL_BACKEND),
+            "NCCL or XCCL does not support CPU tensors",
         )
         @skip_but_pass_in_sandcastle_if(
             BACKEND in DistTestCases.skip_collective["reduce"],
@@ -2177,7 +2289,8 @@ class DistributedTest:
             )
 
         @skip_but_pass_in_sandcastle_if(
-            BACKEND != "nccl", "Only Nccl supports CUDA reduce"
+            not IS_ACCEL_BACKEND,
+            "Only NCCL and XCCL support accelerator reduce",
         )
         @skip_but_pass_in_sandcastle_if(
             BACKEND in DistTestCases.skip_collective["reduce"],
@@ -2188,7 +2301,7 @@ class DistributedTest:
             group, group_id, rank = self._init_global_test()
             rank_to_GPU = init_multigpu_helper(dist.get_world_size(), BACKEND)
             device_id = rank_to_GPU[rank][0]
-            torch.cuda.set_device(device_id)
+            torch.accelerator.set_device_index(device_id)
             self._test_reduce_helper(
                 group,
                 group_id,
@@ -2202,7 +2315,8 @@ class DistributedTest:
             )
 
         @skip_but_pass_in_sandcastle_if(
-            BACKEND == "nccl", "Nccl does not support CPU tensors"
+            (IS_ACCEL_BACKEND),
+            "NCCL or XCCL does not support CPU tensors",
         )
         @skip_but_pass_in_sandcastle_if(
             BACKEND in DistTestCases.skip_collective["reduce"],
@@ -2221,7 +2335,8 @@ class DistributedTest:
             )
 
         @skip_but_pass_in_sandcastle_if(
-            BACKEND == "nccl", "Nccl does not support CPU tensors"
+            (IS_ACCEL_BACKEND),
+            "NCCL or XCCL does not support CPU tensors",
         )
         @skip_but_pass_in_sandcastle_if(
             BACKEND in DistTestCases.skip_collective["reduce"],
@@ -2234,7 +2349,8 @@ class DistributedTest:
             )
 
         @skip_but_pass_in_sandcastle_if(
-            BACKEND == "nccl", "Nccl does not support CPU tensors"
+            IS_ACCEL_BACKEND,
+            "NCCL or XCCL does not support CPU tensors",
         )
         @skip_but_pass_in_sandcastle_if(
             BACKEND in DistTestCases.skip_collective["reduce"],
@@ -2247,7 +2363,8 @@ class DistributedTest:
             )
 
         @skip_but_pass_in_sandcastle_if(
-            BACKEND == "nccl", "Nccl does not support CPU tensors"
+            (IS_ACCEL_BACKEND),
+            "NCCL or XCCL does not support CPU tensors",
         )
         @skip_but_pass_in_sandcastle_if(
             BACKEND in DistTestCases.skip_collective["reduce"],
@@ -2267,7 +2384,8 @@ class DistributedTest:
             )
 
         @skip_but_pass_in_sandcastle_if(
-            BACKEND == "nccl", "Nccl does not support CPU tensors"
+            (IS_ACCEL_BACKEND),
+            "NCCL or XCCL does not support CPU tensors",
         )
         @skip_but_pass_in_sandcastle_if(
             BACKEND in DistTestCases.skip_collective["reduce"],
@@ -2287,7 +2405,8 @@ class DistributedTest:
             )
 
         @skip_but_pass_in_sandcastle_if(
-            BACKEND == "nccl", "Nccl does not support CPU tensors"
+            (IS_ACCEL_BACKEND),
+            "NCCL or XCCL does not support CPU tensors",
         )
         @skip_but_pass_in_sandcastle_if(
             BACKEND in DistTestCases.skip_collective["reduce"],
@@ -2301,7 +2420,8 @@ class DistributedTest:
             )
 
         @skip_but_pass_in_sandcastle_if(
-            BACKEND == "nccl", "Nccl does not support CPU tensors"
+            (IS_ACCEL_BACKEND),
+            "NCCL or XCCL does not support CPU tensors",
         )
         @skip_but_pass_in_sandcastle_if(
             BACKEND in DistTestCases.skip_collective["reduce"],
@@ -2315,7 +2435,8 @@ class DistributedTest:
             )
 
         @skip_but_pass_in_sandcastle_if(
-            BACKEND == "nccl", "Nccl does not support CPU tensors"
+            (IS_ACCEL_BACKEND),
+            "NCCL or XCCL does not support CPU tensors",
         )
         @skip_but_pass_in_sandcastle_if(
             BACKEND in DistTestCases.skip_collective["reduce"],
@@ -2334,7 +2455,8 @@ class DistributedTest:
             )
 
         @skip_but_pass_in_sandcastle_if(
-            BACKEND == "nccl", "Nccl does not support CPU tensors"
+            (IS_ACCEL_BACKEND),
+            "NCCL or XCCL does not support CPU tensors",
         )
         @skip_but_pass_in_sandcastle_if(
             BACKEND in DistTestCases.skip_collective["reduce"],
@@ -2353,7 +2475,8 @@ class DistributedTest:
             )
 
         @skip_but_pass_in_sandcastle_if(
-            BACKEND == "nccl", "Nccl does not support CPU tensors"
+            (IS_ACCEL_BACKEND),
+            "NCCL or XCCL does not support CPU tensors",
         )
         @skip_but_pass_in_sandcastle_if(
             BACKEND in DistTestCases.skip_collective["reduce"],
@@ -2365,8 +2488,10 @@ class DistributedTest:
                 group, group_id, rank, dist.ReduceOp.MIN, 1010, 1, 1
             )
 
+        @unittest.skipIf(IS_MACOS, "https://github.com/pytorch/pytorch/issues/75168")
         @skip_but_pass_in_sandcastle_if(
-            BACKEND == "nccl", "Nccl does not support CPU tensors"
+            (IS_ACCEL_BACKEND),
+            "NCCL or XCCL does not support CPU tensors",
         )
         @skip_but_pass_in_sandcastle_if(
             BACKEND in DistTestCases.skip_collective["reduce"],
@@ -2400,7 +2525,7 @@ class DistributedTest:
                 ]
                 if cuda:
                     for i in range(2):
-                        tensors[i] = tensors[i].cuda(rank_to_GPU[rank][0])
+                        tensors[i] = tensors[i].to(rank_to_GPU[rank][0])
                 self.call_dist_op(
                     ":reduce",
                     False,
@@ -2421,7 +2546,8 @@ class DistributedTest:
             self._barrier()
 
         @skip_but_pass_in_sandcastle_if(
-            BACKEND == "nccl", "Nccl does not support CPU tensors"
+            (IS_ACCEL_BACKEND),
+            "NCCL or XCCL does not support CPU tensors",
         )
         @skip_but_pass_in_sandcastle_if(
             BACKEND in DistTestCases.skip_collective["reduce"],
@@ -2440,7 +2566,8 @@ class DistributedTest:
             )
 
         @skip_but_pass_in_sandcastle_if(
-            BACKEND != "nccl", "Only Nccl supports CUDA reduce"
+            not IS_ACCEL_BACKEND,
+            "Only NCCL and XCCL support accelerator reduce",
         )
         @skip_but_pass_in_sandcastle_if(
             BACKEND in DistTestCases.skip_collective["reduce"],
@@ -2451,7 +2578,7 @@ class DistributedTest:
             group, group_id, rank = self._init_global_test()
             rank_to_GPU = init_multigpu_helper(dist.get_world_size(), BACKEND)
             device_id = rank_to_GPU[rank][0]
-            torch.cuda.set_device(device_id)
+            torch.accelerator.set_device_index(device_id)
             self._test_reduce_twice_helper(
                 group,
                 group_id,
@@ -2465,7 +2592,8 @@ class DistributedTest:
             )
 
         @skip_but_pass_in_sandcastle_if(
-            BACKEND != "nccl", "Only Nccl supports reduce_scatter_v"
+            not IS_ACCEL_BACKEND,
+            "Only NCCL or XCCL supports reduce_scatter_v",
         )
         @skip_but_pass_in_sandcastle_if(
             BACKEND in DistTestCases.skip_collective["reduce"],
@@ -2493,7 +2621,7 @@ class DistributedTest:
                         input_split_sizes[rank], sum_len, sum_len, dtype=torch.float
                     )
                     .fill_(-1)
-                    .cuda(device_id)
+                    .to(device_id)
                 )
 
                 req = dist.reduce_scatter(
@@ -2510,7 +2638,7 @@ class DistributedTest:
                 expected_tensor = torch.empty(
                     input_split_sizes[rank], sum_len, sum_len, dtype=torch.float
                 )
-                expected_tensor = expected_tensor.fill_(expected_value).cuda(device_id)
+                expected_tensor = expected_tensor.fill_(expected_value).to(device_id)
 
                 self.assertEqual(out_tensor, expected_tensor)
             self._barrier()
@@ -2520,13 +2648,13 @@ class DistributedTest:
             self, tensor_out, tensor_in, group_id, rank, cuda=True, rank_to_GPU=None
         ):
             if cuda:
-                tensor_in = tensor_in.cuda(rank_to_GPU[rank][0])
-                tensor_out = tensor_out.cuda(rank_to_GPU[rank][0])
+                tensor_in = tensor_in.to(rank_to_GPU[rank][0])
+                tensor_out = tensor_out.to(rank_to_GPU[rank][0])
             tensor_shapes = [tensor_out.shape]
             self.call_dist_op(
                 ":reduce_scatter_tensor",
                 False,
-                dist.reduce_scatter_tensor,
+                dist.reduce_scatter_single,
                 tensor_out,
                 tensor_in,
                 dist.ReduceOp.SUM,
@@ -2538,7 +2666,8 @@ class DistributedTest:
             return tensor_out
 
         @skip_but_pass_in_sandcastle_if(
-            BACKEND != "nccl", "Only Nccl supports CUDA reduce_scatter_tensor"
+            not IS_ACCEL_BACKEND,
+            "Only NCCL or XCCL supports reduce_scatter_tensor",
         )
         @skip_if_no_gpu
         def test_reduce_scatter_tensor_cuda(self):
@@ -2584,7 +2713,7 @@ class DistributedTest:
                 op_calls.append(secondary_op_call)
 
             autograd_profiler_ctx = torch.autograd.profiler.profile(
-                use_cuda=profile_cuda, record_shapes=True
+                use_device="cuda" if profile_cuda else None, record_shapes=True
             )
 
             # TODO: move this test to use torch.profiler once kineto issues are
@@ -2641,7 +2770,7 @@ class DistributedTest:
 
                 tensor = _build_tensor(src + 1, dtype=dtype).fill_(curr_value)
                 if cuda:
-                    tensor = tensor.cuda(rank_to_GPU[rank][0])
+                    tensor = tensor.to(rank_to_GPU[rank][0])
                 if tensor.dtype == torch.complex64:
                     tensor_shapes = [torch.view_as_real(tensor).shape]
                 else:
@@ -2656,7 +2785,11 @@ class DistributedTest:
                     async_op=async_op,
                     tensor_shapes=tensor_shapes,
                 )
-                # Currently, only Gloo backend has profiling tested with CUDA enabled.
+                self.assertEqual(
+                    tensor, _build_tensor(src + 1, expected_value, dtype=dtype)
+                )
+                # Gloo and NCCL are the only backends that reach here; every other
+                # backend skips the enclosing tests.
                 # Only run cuda profiling test for one rank to speed up since
                 # running with different src_rank does not affect the correctness.
                 if (
@@ -2679,7 +2812,8 @@ class DistributedTest:
             self._barrier()
 
         @skip_but_pass_in_sandcastle_if(
-            BACKEND == "nccl", "Nccl does not support CPU tensors"
+            IS_ACCEL_BACKEND,
+            "NCCL or XCCL does not support CPU tensors",
         )
         def test_all_reduce_sum(self):
             group, group_id, rank = self._init_global_test()
@@ -2694,7 +2828,8 @@ class DistributedTest:
             )
 
         @skip_but_pass_in_sandcastle_if(
-            BACKEND == "nccl", "Nccl does not support CPU tensors"
+            IS_ACCEL_BACKEND,
+            "NCCL or XCCL does not support CPU tensors",
         )
         def test_all_reduce_sum_async(self):
             group, group_id, rank = self._init_global_test()
@@ -2710,12 +2845,13 @@ class DistributedTest:
             )
 
         @skip_but_pass_in_sandcastle_if(
-            BACKEND != "gloo" and BACKEND != "nccl",
-            "Only Gloo and NCCL backends will have CUDA allReduce tested",
+            BACKEND != "gloo" and not IS_ACCEL_BACKEND,
+            "Only Gloo, NCCL and XCCL backends will have allReduce tested",
         )
         @skip_if_no_gpu
         def test_all_reduce_sum_cuda(self):
-            torch.cuda.set_device(self.rank)
+            torch.accelerator.set_device_index(self.rank)
+
             group, group_id, rank = self._init_global_test()
             rank_to_GPU = init_multigpu_helper(dist.get_world_size(), BACKEND)
             self._test_all_reduce_helper(
@@ -2731,12 +2867,12 @@ class DistributedTest:
             )
 
         @skip_but_pass_in_sandcastle_if(
-            BACKEND != "gloo" and BACKEND != "nccl",
-            "Only Gloo and NCCL backends will have CUDA allReduce tested",
+            BACKEND != "gloo" and not IS_ACCEL_BACKEND,
+            "Only Gloo, NCCL and XCCL backends will have allReduce tested",
         )
         @skip_if_no_gpu
         def test_all_reduce_sum_cuda_async(self):
-            torch.cuda.set_device(self.rank)
+            torch.accelerator.set_device_index(self.rank)
             group, group_id, rank = self._init_global_test()
             rank_to_GPU = init_multigpu_helper(dist.get_world_size(), BACKEND)
             self._test_all_reduce_helper(
@@ -2753,7 +2889,8 @@ class DistributedTest:
             )
 
         @skip_but_pass_in_sandcastle_if(
-            BACKEND == "nccl", "Nccl does not support CPU tensors"
+            IS_ACCEL_BACKEND,
+            "NCCL or XCCL does not support CPU tensors",
         )
         def test_all_reduce_sum_complex(self):
             group, group_id, rank = self._init_global_test()
@@ -2769,7 +2906,8 @@ class DistributedTest:
             )
 
         @skip_but_pass_in_sandcastle_if(
-            BACKEND == "nccl", "Nccl does not support CPU tensors"
+            IS_ACCEL_BACKEND,
+            "NCCL or XCCL does not support CPU tensors",
         )
         def test_all_reduce_complex_unsupported_ops(self):
             unsupported_ops = [
@@ -2788,12 +2926,13 @@ class DistributedTest:
                     )
 
         @skip_but_pass_in_sandcastle_if(
-            BACKEND != "gloo" and BACKEND != "nccl",
-            "Only Gloo and NCCL backends will have CUDA allReduce tested",
+            BACKEND != "gloo" and not IS_ACCEL_BACKEND,
+            "Only Gloo, NCCL and XCCL backends will have allReduce tested",
         )
         @skip_if_no_gpu
         def test_all_reduce_sum_cuda_complex(self):
-            torch.cuda.set_device(self.rank)
+            torch.accelerator.set_device_index(self.rank)
+
             group, group_id, rank = self._init_global_test()
             rank_to_GPU = init_multigpu_helper(dist.get_world_size(), BACKEND)
             self._test_all_reduce_helper(
@@ -2810,7 +2949,8 @@ class DistributedTest:
             )
 
         @skip_but_pass_in_sandcastle_if(
-            BACKEND == "nccl", "Nccl does not support CPU tensors"
+            IS_ACCEL_BACKEND,
+            "NCCL or XCCL does not support CPU tensors",
         )
         def test_all_reduce_product(self):
             group, group_id, rank = self._init_global_test()
@@ -2825,7 +2965,8 @@ class DistributedTest:
             )
 
         @skip_but_pass_in_sandcastle_if(
-            BACKEND == "nccl", "Nccl does not support CPU tensors"
+            IS_ACCEL_BACKEND,
+            "NCCL or XCCL does not support CPU tensors",
         )
         def test_all_reduce_min(self):
             group, group_id, rank = self._init_global_test()
@@ -2834,7 +2975,8 @@ class DistributedTest:
             )
 
         @skip_but_pass_in_sandcastle_if(
-            BACKEND == "nccl", "Nccl does not support CPU tensors"
+            IS_ACCEL_BACKEND,
+            "NCCL or XCCL does not support CPU tensors",
         )
         def test_all_reduce_max(self):
             group, group_id, rank = self._init_global_test()
@@ -2844,7 +2986,8 @@ class DistributedTest:
 
         @skip_if_small_worldsize
         @skip_but_pass_in_sandcastle_if(
-            BACKEND == "nccl", "Nccl does not support CPU tensors"
+            IS_ACCEL_BACKEND,
+            "NCCL or XCCL does not support CPU tensors",
         )
         def test_all_reduce_group_sum(self):
             group, group_id, rank = self._init_group_test()
@@ -2860,7 +3003,8 @@ class DistributedTest:
 
         @skip_if_small_worldsize
         @skip_but_pass_in_sandcastle_if(
-            BACKEND == "nccl", "Nccl does not support CPU tensors"
+            IS_ACCEL_BACKEND,
+            "NCCL or XCCL does not support CPU tensors",
         )
         def test_all_reduce_group_product(self):
             group, group_id, rank = self._init_group_test()
@@ -2876,7 +3020,8 @@ class DistributedTest:
 
         @skip_if_small_worldsize
         @skip_but_pass_in_sandcastle_if(
-            BACKEND == "nccl", "Nccl does not support CPU tensors"
+            IS_ACCEL_BACKEND,
+            "NCCL or XCCL does not support CPU tensors",
         )
         def test_all_reduce_group_min(self):
             group, group_id, rank = self._init_group_test()
@@ -2886,7 +3031,8 @@ class DistributedTest:
 
         @skip_if_small_worldsize
         @skip_but_pass_in_sandcastle_if(
-            BACKEND == "nccl", "Nccl does not support CPU tensors"
+            IS_ACCEL_BACKEND,
+            "NCCL or XCCL does not support CPU tensors",
         )
         def test_all_reduce_group_max(self):
             group, group_id, rank = self._init_group_test()
@@ -2895,7 +3041,8 @@ class DistributedTest:
             )
 
         @skip_but_pass_in_sandcastle_if(
-            BACKEND == "nccl", "Nccl does not support CPU tensors"
+            IS_ACCEL_BACKEND,
+            "NCCL or XCCL does not support CPU tensors",
         )
         def test_all_reduce_full_group_sum(self):
             group, group_id, rank = self._init_full_group_test()
@@ -2910,7 +3057,8 @@ class DistributedTest:
             )
 
         @skip_but_pass_in_sandcastle_if(
-            BACKEND == "nccl", "Nccl does not support CPU tensors"
+            IS_ACCEL_BACKEND,
+            "NCCL or XCCL does not support CPU tensors",
         )
         def test_all_reduce_full_group_product(self):
             group, group_id, rank = self._init_full_group_test()
@@ -2925,7 +3073,8 @@ class DistributedTest:
             )
 
         @skip_but_pass_in_sandcastle_if(
-            BACKEND == "nccl", "Nccl does not support CPU tensors"
+            IS_ACCEL_BACKEND,
+            "NCCL or XCCL does not support CPU tensors",
         )
         def test_all_reduce_full_group_min(self):
             group, group_id, rank = self._init_full_group_test()
@@ -2934,7 +3083,8 @@ class DistributedTest:
             )
 
         @skip_but_pass_in_sandcastle_if(
-            BACKEND == "nccl", "Nccl does not support CPU tensors"
+            IS_ACCEL_BACKEND,
+            "NCCL or XCCL does not support CPU tensors",
         )
         def test_all_reduce_full_group_max(self):
             group, group_id, rank = self._init_full_group_test()
@@ -2955,17 +3105,17 @@ class DistributedTest:
                 self.assertEqual(tensors[0], outputs[0])
 
         @skip_but_pass_in_sandcastle_if(
-            BACKEND != "gloo", "Only Gloo backend support sparse all reduce"
+            BACKEND != "gloo", "Only Gloo backend supports sparse all reduce"
         )
         def test_sparse_all_reduce_sum(self):
             self._test_sparse_all_reduce_sum(lambda t: t)
 
         @skip_but_pass_in_sandcastle_if(
-            BACKEND != "gloo", "Only Gloo backend support sparse all reduce"
+            BACKEND != "gloo", "Only Gloo backend supports sparse all reduce"
         )
         @skip_if_no_gpu
         def test_sparse_all_reduce_sum_cuda(self):
-            self._test_sparse_all_reduce_sum(lambda t: t.clone().cuda())
+            self._test_sparse_all_reduce_sum(lambda t: t.clone().to(device_type))
 
         # ALL REDUCE - COALESCED
         @staticmethod
@@ -3009,7 +3159,8 @@ class DistributedTest:
             )
 
         @skip_but_pass_in_sandcastle_if(
-            BACKEND == "nccl", "Nccl does not support CPU tensors"
+            IS_ACCEL_BACKEND,
+            "NCCL or XCCL does not support CPU tensors",
         )
         def test_all_reduce_coalesced_max_complex_unsupported(self):
             _group, group_id, _rank = self._init_global_test()
@@ -3045,7 +3196,7 @@ class DistributedTest:
                     for dtype, val in zip(dtypes, curr_values, strict=True)
                 ]
                 if cuda:
-                    tensors = [t.cuda(rank_to_GPU[rank][0]) for t in tensors]
+                    tensors = [t.to(rank_to_GPU[rank][0]) for t in tensors]
                 tensor_shapes = []
                 for tensor in tensors:
                     if tensor.dtype == torch.complex64:
@@ -3135,6 +3286,7 @@ class DistributedTest:
                 rank_to_GPU=None,
             )
 
+        @unittest.skipIf(IS_MACOS, "https://github.com/pytorch/pytorch/issues/70754")
         @skip_if_small_worldsize
         @require_backend_is_available({"gloo"})
         def test_all_reduce_coalesced_group_min(self):
@@ -3202,8 +3354,8 @@ class DistributedTest:
                     else []
                 )
                 if cuda:
-                    tensor = tensor.cuda(rank_to_GPU[rank][0])
-                    tensors = [t.cuda(rank_to_GPU[rank][0]) for t in tensors]
+                    tensor = tensor.to(rank_to_GPU[rank][0])
+                    tensors = [t.to(rank_to_GPU[rank][0]) for t in tensors]
                 if dtype == torch.complex64:
                     tensor_shapes = [torch.view_as_real(t).shape for t in tensors]
                 else:
@@ -3224,7 +3376,8 @@ class DistributedTest:
             self._barrier()
 
         @skip_but_pass_in_sandcastle_if(
-            BACKEND == "nccl", "Nccl does not support CPU tensors"
+            IS_ACCEL_BACKEND,
+            "NCCL or XCCL does not support CPU tensors",
         )
         @skip_but_pass_in_sandcastle_if(
             BACKEND == "ucc", "CPU tensor ops not supported by UCP TL"
@@ -3252,7 +3405,8 @@ class DistributedTest:
             self.assertEqual(output, one * rank)
 
         @skip_but_pass_in_sandcastle_if(
-            BACKEND == "nccl", "Nccl does not support CPU tensors"
+            IS_ACCEL_BACKEND,
+            "NCCL or XCCL does not support CPU tensors",
         )
         @skip_but_pass_in_sandcastle_if(
             BACKEND == "ucc", "CPU tensor ops not supported by UCP TL"
@@ -3262,7 +3416,7 @@ class DistributedTest:
             self._test_scatter_helper(group, group_id, rank)
 
         @skip_but_pass_in_sandcastle_if(
-            BACKEND != "nccl", "Only Nccl supports CUDA gather"
+            not IS_ACCEL_BACKEND, "Only NCCL and XCCL support accelerator scatter"
         )
         @skip_if_no_gpu
         def test_scatter_cuda(self):
@@ -3271,7 +3425,8 @@ class DistributedTest:
             self._test_scatter_helper(group, group_id, rank, True, rank_to_GPU)
 
         @skip_but_pass_in_sandcastle_if(
-            BACKEND == "nccl", "Nccl does not support CPU tensors"
+            IS_ACCEL_BACKEND,
+            "NCCL or XCCL does not support CPU tensors",
         )
         @skip_but_pass_in_sandcastle_if(
             BACKEND == "ucc", "CPU tensor ops not supported by UCP TL"
@@ -3281,7 +3436,7 @@ class DistributedTest:
             self._test_scatter_helper(group, group_id, rank, dtype=torch.cfloat)
 
         @skip_but_pass_in_sandcastle_if(
-            BACKEND != "nccl", "Only Nccl supports CUDA gather"
+            not IS_ACCEL_BACKEND, "Only NCCL and XCCL support accelerator scatter"
         )
         @skip_if_no_gpu
         def test_scatter_cuda_complex(self):
@@ -3292,7 +3447,8 @@ class DistributedTest:
             )
 
         @skip_but_pass_in_sandcastle_if(
-            BACKEND == "nccl", "Nccl does not support CPU tensors"
+            IS_ACCEL_BACKEND,
+            "NCCL or XCCL does not support CPU tensors",
         )
         @skip_but_pass_in_sandcastle_if(
             BACKEND == "ucc", "CPU tensor ops not supported by UCP TL"
@@ -3303,7 +3459,8 @@ class DistributedTest:
             self._test_scatter_helper(group, group_id, rank)
 
         @skip_but_pass_in_sandcastle_if(
-            BACKEND == "nccl", "Nccl does not support CPU tensors"
+            IS_ACCEL_BACKEND,
+            "NCCL or XCCL does not support CPU tensors",
         )
         @skip_but_pass_in_sandcastle_if(
             BACKEND == "ucc", "CPU tensor ops not supported by UCP TL"
@@ -3322,8 +3479,8 @@ class DistributedTest:
                     [_build_tensor(dest + 1, -1) for i in group] if rank == dest else []
                 )
                 if cuda:
-                    tensor = tensor.cuda(rank_to_GPU[rank][0])
-                    tensors = [t.cuda(rank_to_GPU[rank][0]) for t in tensors]
+                    tensor = tensor.to(rank_to_GPU[rank][0])
+                    tensors = [t.to(rank_to_GPU[rank][0]) for t in tensors]
                 self.call_dist_op(
                     ":gather",
                     False,
@@ -3343,7 +3500,8 @@ class DistributedTest:
             self._barrier()
 
         @skip_but_pass_in_sandcastle_if(
-            BACKEND == "nccl", "Nccl does not support CPU tensors"
+            IS_ACCEL_BACKEND,
+            "NCCL or XCCL does not support CPU tensors",
         )
         @skip_but_pass_in_sandcastle_if(
             BACKEND == "ucc", "CPU tensor ops not supported by UCP TL"
@@ -3371,7 +3529,8 @@ class DistributedTest:
                 dist.gather(one * rank)
 
         @skip_but_pass_in_sandcastle_if(
-            BACKEND == "nccl", "Nccl does not support CPU tensors"
+            IS_ACCEL_BACKEND,
+            "NCCL or XCCL does not support CPU tensors",
         )
         @skip_but_pass_in_sandcastle_if(
             BACKEND == "ucc", "CPU tensor ops not supported by UCP TL"
@@ -3381,7 +3540,8 @@ class DistributedTest:
             self._test_gather_helper(group, group_id, rank)
 
         @skip_but_pass_in_sandcastle_if(
-            BACKEND != "nccl", "Only Nccl supports CUDA gather"
+            not IS_ACCEL_BACKEND,
+            "Only NCCL and XCCL support gather",
         )
         @skip_if_no_gpu
         def test_gather_cuda(self):
@@ -3390,7 +3550,8 @@ class DistributedTest:
             self._test_gather_helper(group, group_id, rank, True, rank_to_GPU)
 
         @skip_but_pass_in_sandcastle_if(
-            BACKEND == "nccl", "Nccl does not support CPU tensors"
+            IS_ACCEL_BACKEND,
+            "NCCL or XCCL does not support CPU tensors",
         )
         @skip_but_pass_in_sandcastle_if(
             BACKEND == "ucc", "CPU tensor ops not supported by UCP TL"
@@ -3401,7 +3562,8 @@ class DistributedTest:
             self._test_gather_helper(group, group_id, rank)
 
         @skip_but_pass_in_sandcastle_if(
-            BACKEND == "nccl", "Nccl does not support CPU tensors"
+            IS_ACCEL_BACKEND,
+            "NCCL or XCCL does not support CPU tensors",
         )
         @skip_but_pass_in_sandcastle_if(
             BACKEND == "ucc", "CPU tensor ops not supported by UCP TL"
@@ -3419,8 +3581,8 @@ class DistributedTest:
                 tensors = [_build_tensor(dest + 1, -1, dtype=dtype) for i in group]
                 allgather = dist.all_gather
                 if cuda:
-                    tensor = tensor.cuda(rank_to_GPU[rank][0])
-                    tensors = [t.cuda(rank_to_GPU[rank][0]) for t in tensors]
+                    tensor = tensor.to(rank_to_GPU[rank][0])
+                    tensors = [t.to(rank_to_GPU[rank][0]) for t in tensors]
                 if tensors[0].dtype == torch.complex64:
                     tensor_shapes = [torch.view_as_real(tensors[0]).shape]
                 else:
@@ -3445,14 +3607,16 @@ class DistributedTest:
             self._barrier()
 
         @skip_but_pass_in_sandcastle_if(
-            BACKEND == "nccl", "Nccl does not support CPU tensors"
+            IS_ACCEL_BACKEND,
+            "NCCL or XCCL does not support CPU tensors",
         )
         def test_all_gather(self):
             group, group_id, rank = self._init_global_test()
             self._test_all_gather_helper(group, group_id, rank)
 
         @skip_but_pass_in_sandcastle_if(
-            BACKEND != "nccl", "Only Nccl supports CUDA all gather"
+            not IS_ACCEL_BACKEND,
+            "Only NCCL and XCCL support accelerator all gather",
         )
         @skip_if_no_gpu
         def test_all_gather_cuda(self):
@@ -3461,14 +3625,16 @@ class DistributedTest:
             self._test_all_gather_helper(group, group_id, rank, True, rank_to_GPU)
 
         @skip_but_pass_in_sandcastle_if(
-            BACKEND == "nccl", "Nccl does not support CPU tensors"
+            IS_ACCEL_BACKEND,
+            "NCCL or XCCL does not support CPU tensors",
         )
         def test_all_gather_complex(self):
             group, group_id, rank = self._init_global_test()
             self._test_all_gather_helper(group, group_id, rank, dtype=torch.cfloat)
 
         @skip_but_pass_in_sandcastle_if(
-            BACKEND != "nccl", "Only Nccl supports CUDA all gather"
+            not IS_ACCEL_BACKEND,
+            "Only NCCL and XCCL support accelerator all gather",
         )
         @skip_if_no_gpu
         def test_all_gather_cuda_complex(self):
@@ -3480,21 +3646,24 @@ class DistributedTest:
 
         @skip_if_small_worldsize
         @skip_but_pass_in_sandcastle_if(
-            BACKEND == "nccl", "Nccl does not support CPU tensors"
+            IS_ACCEL_BACKEND,
+            "NCCL or XCCL does not support CPU tensors",
         )
         def test_all_gather_group(self):
             group, group_id, rank = self._init_group_test()
             self._test_all_gather_helper(group, group_id, rank)
 
         @skip_but_pass_in_sandcastle_if(
-            BACKEND == "nccl", "Nccl does not support CPU tensors"
+            IS_ACCEL_BACKEND,
+            "NCCL or XCCL does not support CPU tensors",
         )
         def test_all_gather_full_group(self):
             group, group_id, rank = self._init_full_group_test()
             self._test_all_gather_helper(group, group_id, rank)
 
         @skip_but_pass_in_sandcastle_if(
-            BACKEND != "nccl", "Only Nccl supports all_gather_v"
+            not IS_ACCEL_BACKEND,
+            "Only NCCL and XCCL support all_gather_v",
         )
         @skip_if_no_gpu
         def test_all_gather_v_cuda(self):
@@ -3513,7 +3682,7 @@ class DistributedTest:
                         output_split_sizes[rank], sum_len, sum_len, dtype=torch.float
                     )
                     .fill_(value)
-                    .cuda(device_id)
+                    .to(device_id)
                 )
                 out_tensor = _build_tensor(sum_len, -1, device_id=device_id)
 
@@ -3539,8 +3708,8 @@ class DistributedTest:
             self, tensor_out, tensor_in, group_id, rank, cuda=True, rank_to_GPU=None
         ):
             if cuda:
-                tensor_in = tensor_in.cuda(rank_to_GPU[rank][0])
-                tensor_out = tensor_out.cuda(rank_to_GPU[rank][0])
+                tensor_in = tensor_in.to(rank_to_GPU[rank][0])
+                tensor_out = tensor_out.to(rank_to_GPU[rank][0])
             if tensor_out.dtype == torch.complex64:
                 tensor_shapes = [torch.view_as_real(tensor_in).shape]
             else:
@@ -3548,7 +3717,7 @@ class DistributedTest:
             self.call_dist_op(
                 ":all_gather_into_tensor",
                 False,
-                dist.all_gather_into_tensor,
+                dist.all_gather_single,
                 tensor_out,
                 tensor_in,
                 group_id,
@@ -3559,7 +3728,8 @@ class DistributedTest:
             return tensor_out
 
         @skip_but_pass_in_sandcastle_if(
-            BACKEND != "nccl", "Only Nccl supports CUDA all_gather_into_tensor"
+            not IS_ACCEL_BACKEND,
+            "Only NCCL and XCCL support all_gather_into_tensor",
         )
         @skip_if_no_gpu
         def test_all_gather_into_cat_tensor_cuda(self):
@@ -3580,7 +3750,8 @@ class DistributedTest:
             self._barrier()
 
         @skip_but_pass_in_sandcastle_if(
-            BACKEND != "nccl", "Only Nccl supports CUDA all_gather_into_tensor"
+            not IS_ACCEL_BACKEND,
+            "Only NCCL and XCCL support all_gather_into_tensor",
         )
         @skip_if_no_gpu
         def test_all_gather_into_stack_tensor_cuda(self):
@@ -3757,9 +3928,9 @@ class DistributedTest:
                 )
                 out_tensor = torch.ones([size, size], dtype=dtype) * -1
                 if cuda:
-                    in_tensor = in_tensor.cuda(rank_to_GPU[rank][0])
-                    expected_tensor = expected_tensor.cuda(rank_to_GPU[rank][0])
-                    out_tensor = out_tensor.cuda(rank_to_GPU[rank][0])
+                    in_tensor = in_tensor.to(rank_to_GPU[rank][0])
+                    expected_tensor = expected_tensor.to(rank_to_GPU[rank][0])
+                    out_tensor = out_tensor.to(rank_to_GPU[rank][0])
                 if dtype == torch.complex64:
                     tensor_shapes = [torch.view_as_real(in_tensor).shape]
                 else:
@@ -3789,9 +3960,9 @@ class DistributedTest:
                     [torch.ones([rank + 1, size], dtype=dtype) * i for i in group]
                 )
                 if cuda:
-                    in_tensor = in_tensor.cuda(rank_to_GPU[rank][0])
-                    expected_tensor = expected_tensor.cuda(rank_to_GPU[rank][0])
-                    out_tensor = out_tensor.cuda(rank_to_GPU[rank][0])
+                    in_tensor = in_tensor.to(rank_to_GPU[rank][0])
+                    expected_tensor = expected_tensor.to(rank_to_GPU[rank][0])
+                    out_tensor = out_tensor.to(rank_to_GPU[rank][0])
                 dist.all_to_all_single(
                     out_tensor, in_tensor, out_splits, in_splits, group=group_id
                 )
@@ -3821,11 +3992,11 @@ class DistributedTest:
                     torch.ones([rank + 1, size], dtype=dtype) * i for i in group
                 ]
                 if cuda:
-                    in_tensors = [t.cuda(rank_to_GPU[rank][0]) for t in in_tensors]
+                    in_tensors = [t.to(rank_to_GPU[rank][0]) for t in in_tensors]
                     expected_tensors = [
-                        t.cuda(rank_to_GPU[rank][0]) for t in expected_tensors
+                        t.to(rank_to_GPU[rank][0]) for t in expected_tensors
                     ]
-                    out_tensors = [t.cuda(rank_to_GPU[rank][0]) for t in out_tensors]
+                    out_tensors = [t.to(rank_to_GPU[rank][0]) for t in out_tensors]
                 dist.all_to_all(out_tensors, in_tensors, group=group_id)
                 for t1, t2 in zip(out_tensors, expected_tensors, strict=True):
                     self.assertEqual(t1, t2)
@@ -3839,7 +4010,8 @@ class DistributedTest:
             self._test_all_to_all_single_equal_split_helper(group, group_id, rank)
 
         @skip_but_pass_in_sandcastle_if(
-            BACKEND != "nccl", "Only Nccl supports CUDA all_to_all_single"
+            not IS_ACCEL_BACKEND,
+            "Only NCCL and XCCL support all_to_all_single",
         )
         @skip_if_no_gpu
         def test_all_to_all_single_equal_split_cuda(self):
@@ -3863,7 +4035,8 @@ class DistributedTest:
             )
 
         @skip_but_pass_in_sandcastle_if(
-            BACKEND != "nccl", "Only Nccl supports CUDA all_to_all_single"
+            not IS_ACCEL_BACKEND,
+            "Only NCCL and XCCL support all_to_all_single",
         )
         @skip_if_no_gpu
         def test_all_to_all_single_equal_split_cuda_complex(self):
@@ -3881,7 +4054,8 @@ class DistributedTest:
             self._test_all_to_all_single_unequal_split_helper(group, group_id, rank)
 
         @skip_but_pass_in_sandcastle_if(
-            BACKEND != "nccl", "Only Nccl supports CUDA all_to_all_single"
+            not IS_ACCEL_BACKEND,
+            "Only NCCL and XCCL support all_to_all_single",
         )
         @skip_if_no_gpu
         def test_all_to_all_single_unequal_split_cuda(self):
@@ -3905,7 +4079,8 @@ class DistributedTest:
             )
 
         @skip_but_pass_in_sandcastle_if(
-            BACKEND != "nccl", "Only Nccl supports CUDA all_to_all_single"
+            not IS_ACCEL_BACKEND,
+            "Only NCCL and XCCL support all_to_all_single",
         )
         @skip_if_no_gpu
         def test_all_to_all_single_unequal_split_cuda_complex(self):
@@ -3928,7 +4103,8 @@ class DistributedTest:
             self._test_all_to_all_helper(group, group_id, rank)
 
         @skip_but_pass_in_sandcastle_if(
-            BACKEND != "nccl", "Only NCCL supports CUDA all_to_all"
+            not IS_ACCEL_BACKEND,
+            "Only NCCL and XCCL support all_to_all",
         )
         @skip_if_rocm_multiprocess
         def test_all_to_all_cuda(self):
@@ -3944,7 +4120,8 @@ class DistributedTest:
             self._test_all_to_all_helper(group, group_id, rank, dtype=torch.cfloat)
 
         @skip_but_pass_in_sandcastle_if(
-            BACKEND != "nccl", "Only NCCL supports CUDA all_to_all"
+            not IS_ACCEL_BACKEND,
+            "Only NCCL and XCCL support all_to_all",
         )
         @skip_if_rocm_multiprocess
         def test_all_to_all_cuda_complex(self):
@@ -3963,7 +4140,8 @@ class DistributedTest:
             self._test_all_to_all_single_equal_split_helper(group, group_id, rank)
 
         @skip_but_pass_in_sandcastle_if(
-            BACKEND != "nccl", "Only Nccl supports CUDA all_to_all_single"
+            not IS_ACCEL_BACKEND,
+            "Only NCCL and XCCL support all_to_all_single",
         )
         @skip_if_no_gpu
         @skip_if_small_worldsize
@@ -3987,7 +4165,8 @@ class DistributedTest:
             self._test_all_to_all_single_unequal_split_helper(group, group_id, rank)
 
         @skip_but_pass_in_sandcastle_if(
-            BACKEND != "nccl", "Only Nccl supports CUDA all_to_all_single"
+            not IS_ACCEL_BACKEND,
+            "Only NCCL and XCCL support all_to_all_single",
         )
         @skip_if_no_gpu
         @skip_if_small_worldsize
@@ -4011,7 +4190,8 @@ class DistributedTest:
             self._test_all_to_all_helper(group, group_id, rank)
 
         @skip_but_pass_in_sandcastle_if(
-            BACKEND != "nccl", "Only Nccl supports CUDA all_to_all_single"
+            not IS_ACCEL_BACKEND,
+            "Only NCCL and XCCL support all_to_all",
         )
         @skip_if_small_worldsize
         @skip_if_rocm_multiprocess
@@ -4028,7 +4208,8 @@ class DistributedTest:
             self._test_all_to_all_single_equal_split_helper(group, group_id, rank)
 
         @skip_but_pass_in_sandcastle_if(
-            BACKEND != "nccl", "Only Nccl supports CUDA all_to_all_single"
+            not IS_ACCEL_BACKEND,
+            "Only NCCL and XCCL support all_to_all_single",
         )
         @skip_if_no_gpu
         def test_all_to_all_single_equal_split_full_group_cuda(self):
@@ -4050,7 +4231,8 @@ class DistributedTest:
             self._test_all_to_all_single_unequal_split_helper(group, group_id, rank)
 
         @skip_but_pass_in_sandcastle_if(
-            BACKEND != "nccl", "Only Nccl supports CUDA all_to_all_single"
+            not IS_ACCEL_BACKEND,
+            "Only NCCL and XCCL support all_to_all_single",
         )
         @skip_if_no_gpu
         def test_all_to_all_single_unequal_split_full_group_cuda(self):
@@ -4072,7 +4254,8 @@ class DistributedTest:
             self._test_all_to_all_helper(group, group_id, rank)
 
         @skip_but_pass_in_sandcastle_if(
-            BACKEND != "nccl", "Only NCCL supports CUDA all_to_all"
+            not IS_ACCEL_BACKEND,
+            "Only NCCL and XCCL support all_to_all",
         )
         @skip_if_rocm_multiprocess
         def test_all_to_all_full_group_cuda(self):
@@ -4089,7 +4272,7 @@ class DistributedTest:
             for dest in group:
                 expected_time = torch.DoubleTensor(1).fill_(0.0)
                 if cuda:
-                    expected_time = expected_time.cuda(rank_to_GPU[rank][0])
+                    expected_time = expected_time.to(rank_to_GPU[rank][0])
                 if dest == rank:
                     expected_time.fill_(time.time() + WAIT_TIME)
                     dist.broadcast(expected_time, dest, group_id)
@@ -4114,7 +4297,7 @@ class DistributedTest:
 
         @skip_if_no_gpu
         @skip_but_pass_in_sandcastle_if(
-            BACKEND == "mpi", "MPI doesn't supports GPU barrier"
+            BACKEND == "mpi", "MPI doesn't support GPU barrier"
         )
         @skip_but_pass_in_sandcastle_if(
             BACKEND == "ucc" and IS_SANDCASTLE, "Skipped internally"
@@ -4127,7 +4310,7 @@ class DistributedTest:
         @skip_if_small_worldsize
         @skip_if_no_gpu
         @skip_but_pass_in_sandcastle_if(
-            BACKEND == "mpi", "MPI doesn't supports GPU barrier"
+            BACKEND == "mpi", "MPI doesn't support GPU barrier"
         )
         def test_barrier_group_cuda(self):
             group, group_id, rank = self._init_group_test()
@@ -4137,7 +4320,7 @@ class DistributedTest:
         @skip_if_small_worldsize
         @skip_if_no_gpu
         @skip_but_pass_in_sandcastle_if(
-            BACKEND == "mpi", "MPI doesn't supports GPU barrier"
+            BACKEND == "mpi", "MPI doesn't support GPU barrier"
         )
         def test_barrier_full_group_cuda(self):
             group, group_id, rank = self._init_full_group_test()
@@ -4297,11 +4480,11 @@ class DistributedTest:
 
             # single gpu training setup
             model_gpu = copy.deepcopy(model)
-            model_gpu.cuda(gpu_subset[0])
+            model_gpu.to(gpu_subset[0])
 
             # DDP training setup
             model_DDP = copy.deepcopy(model)
-            model_DDP.cuda(gpu_subset[0])
+            model_DDP.to(gpu_subset[0])
             model_DDP = nn.parallel.DistributedDataParallel(
                 model_DDP,
                 device_ids=gpu_subset,
@@ -4332,8 +4515,8 @@ class DistributedTest:
             self._test_DDP_niter(
                 model_gpu,
                 model_DDP,
-                input_cpu.cuda(gpu_subset[0]),
-                target.cuda(gpu_subset[0]),
+                input_cpu.to(gpu_subset[0]),
+                target.to(gpu_subset[0]),
                 loss,
                 local_bs,
                 rank,
@@ -4378,13 +4561,15 @@ class DistributedTest:
             return model_DDP
 
         @skip_but_pass_in_sandcastle_if(
-            BACKEND == "nccl", "nccl does not support DDP on CPU models"
+            IS_ACCEL_BACKEND,
+            "NCCL and XCCL do not support DDP on CPU models",
         )
         def test_DistributedDataParallelCPU(self):
             self._test_DistributedDataParallelCPU()
 
         @skip_but_pass_in_sandcastle_if(
-            BACKEND == "nccl", "nccl does not support DDP on CPU models"
+            IS_ACCEL_BACKEND,
+            "NCCL and XCCL do not support DDP on CPU models",
         )
         def test_DistributedDataParallelCPU_grad_is_view(self):
             self._test_DistributedDataParallelCPU(gradient_as_bucket_view=True)
@@ -4416,7 +4601,7 @@ class DistributedTest:
             model = ToyModel().to(self.rank)
             nn.parallel.DistributedDataParallel(model, device_ids=[self.rank])
 
-        @skip_but_pass_in_sandcastle_if(BACKEND == "nccl", "Gloo-only test")
+        @skip_but_pass_in_sandcastle_if(IS_ACCEL_BACKEND, "Gloo-only test")
         def test_ddp_create_graph(self):
             class Model(nn.Module):
                 def __init__(self) -> None:
@@ -4438,17 +4623,22 @@ class DistributedTest:
                     all(param.requires_grad for param in ddp_model.parameters())
                 )
 
+        @unittest.skipIf(
+            IS_LINUX or TEST_WITH_ROCM,
+            "https://github.com/pytorch/pytorch/issues/76428",
+        )
         @skip_but_pass_in_sandcastle_if(
             BACKEND not in DistTestCases.backend_feature["ddp"],
             f"The {BACKEND} backend does not support DistributedDataParallel",
         )
         @skip_if_lt_x_gpu(int(os.environ["WORLD_SIZE"]))
         def test_DistributedDataParallel_non_default_stream(self):
-            stream = torch.cuda.Stream(self.rank)
+            stream = torch.Stream(device=f"{device_type}:{self.rank}")
+
             rank = self.rank
-            with torch.cuda.stream(stream):
+            with stream:
                 net = torch.nn.parallel.DistributedDataParallel(
-                    torch.nn.Linear(1, 1, bias=False).cuda(rank), device_ids=[rank]
+                    torch.nn.Linear(1, 1, bias=False).to(rank), device_ids=[rank]
                 )
                 for i in range(1000):
                     # Clear gradients manually
@@ -4457,7 +4647,7 @@ class DistributedTest:
                         grad.requires_grad_(False)
                         grad.zero_()
                     # Forward + BW
-                    batch = torch.tensor([rank]).float().cuda(rank)
+                    batch = torch.tensor([rank]).float().to(rank)
                     loss = net(batch).sum()
                     loss.backward()
                     # For each worker, the gradient on the weight should be worker_rank.
@@ -4477,8 +4667,8 @@ class DistributedTest:
                     )
 
         @skip_but_pass_in_sandcastle_if(
-            BACKEND not in DistTestCases.backend_feature["cuda"],
-            f"The {BACKEND} backend does not support DDP communication hook on CUDA devices",
+            BACKEND not in DistTestCases.backend_feature["gpu"],
+            f"The {BACKEND} backend does not support DDP communication hook on GPU/XPU devices",
         )
         @skip_if_lt_x_gpu(int(os.environ["WORLD_SIZE"]))
         def test_ddp_comm_hook_logging(self):
@@ -4498,7 +4688,7 @@ class DistributedTest:
 
             for hook in hooks:
                 ddp_model = torch.nn.parallel.DistributedDataParallel(
-                    torch.nn.Linear(1, 1, bias=False).cuda(self.rank),
+                    torch.nn.Linear(1, 1, bias=False).to(self.rank),
                     device_ids=[self.rank],
                 )
                 ddp_logging_data = ddp_model._get_ddp_logging_data()
@@ -4510,7 +4700,7 @@ class DistributedTest:
 
             for hook in cpp_builtin_hooks:
                 ddp_model = torch.nn.parallel.DistributedDataParallel(
-                    torch.nn.Linear(1, 1, bias=False).cuda(self.rank),
+                    torch.nn.Linear(1, 1, bias=False).to(self.rank),
                     device_ids=[self.rank],
                 )
                 ddp_logging_data = ddp_model._get_ddp_logging_data()
@@ -4522,7 +4712,7 @@ class DistributedTest:
 
             # No hook registered
             ddp_model = torch.nn.parallel.DistributedDataParallel(
-                torch.nn.Linear(1, 1, bias=False).cuda(self.rank),
+                torch.nn.Linear(1, 1, bias=False).to(self.rank),
                 device_ids=[self.rank],
             )
             ddp_logging_data = ddp_model._get_ddp_logging_data()
@@ -4550,15 +4740,18 @@ class DistributedTest:
             **functional_optim_kwargs,
         ):
             rank = self.rank
-            torch.cuda.set_device(rank)
+            torch.accelerator.set_device_index(rank)
             torch.manual_seed(rank)
-            torch.cuda.manual_seed(rank)
+            torch.get_device_module(device_type).manual_seed(rank)
             models_to_test = [
-                (LargeNet(), torch.randn(1, 1000).cuda()),
+                (LargeNet(), torch.randn(1, 1000).to(device_type)),
             ]
             if HAS_TORCHVISION:
                 models_to_test.append(
-                    (torchvision.models.resnet50(), torch.randn(1, 3, 3, 1000).cuda())
+                    (
+                        torchvision.models.resnet50(),
+                        torch.randn(1, 3, 3, 1000).to(device_type),
+                    )
                 )
             for model, inp in models_to_test:
                 # Enable determinism in cudnn operators
@@ -4568,7 +4761,7 @@ class DistributedTest:
                     # Create DDP model that runs optimizer in fused fashion.
                     ddp_model_with_optimizer_hook = (
                         torch.nn.parallel.DistributedDataParallel(
-                            copy.deepcopy(model).cuda(),
+                            copy.deepcopy(model).to(device_type),
                             device_ids=[self.rank],
                             gradient_as_bucket_view=grad_as_bucket_view,
                             static_graph=static_graph,
@@ -4578,7 +4771,7 @@ class DistributedTest:
                     # Create DDP model with no hook that does optimizer after
                     # backward.
                     ddp_model_with_no_hook = torch.nn.parallel.DistributedDataParallel(
-                        copy.deepcopy(model).cuda(),
+                        copy.deepcopy(model).to(device_type),
                         device_ids=[self.rank],
                         gradient_as_bucket_view=grad_as_bucket_view,
                         static_graph=static_graph,
@@ -4684,7 +4877,7 @@ class DistributedTest:
         from torch.testing._internal.common_utils import parametrize
 
         @skip_but_pass_in_sandcastle_if(
-            BACKEND == "nccl" or BACKEND == "ucc",
+            BACKEND == "nccl" or BACKEND == "ucc" or BACKEND == "xccl",
             "Issues with async error handling, see https://github.com/pytorch/pytorch/issues/73259",
         )
         @skip_if_lt_x_gpu(2)
@@ -4711,7 +4904,7 @@ class DistributedTest:
             )
 
         @skip_but_pass_in_sandcastle_if(
-            BACKEND == "nccl" or BACKEND == "ucc",
+            BACKEND == "nccl" or BACKEND == "ucc" or BACKEND == "xccl",
             "Issues with async error handling, see https://github.com/pytorch/pytorch/issues/73259",
         )
         @skip_if_lt_x_gpu(2)
@@ -4731,7 +4924,7 @@ class DistributedTest:
             )
 
         @skip_but_pass_in_sandcastle_if(
-            BACKEND == "nccl" or BACKEND == "ucc",
+            BACKEND == "nccl" or BACKEND == "ucc" or BACKEND == "xccl",
             "Issues with async error handling, see https://github.com/pytorch/pytorch/issues/73259",
         )
         @skip_if_lt_x_gpu(2)
@@ -4755,8 +4948,8 @@ class DistributedTest:
 
         @skip_if_lt_x_gpu(2)
         def test_get_data_parallel_params(self):
-            torch.cuda.set_device(self.rank)
-            model = TwoLinLayerNet().cuda()
+            torch.accelerator.set_device_index(self.rank)
+            model = TwoLinLayerNet().to(torch.accelerator.current_accelerator())
             # Parameters to ignore are in the format {module_name}.{param_name}
             params_to_ignore = ["a.weight"]
             torch.nn.parallel.DistributedDataParallel._set_params_and_buffers_to_ignore_for_model(
@@ -4794,20 +4987,22 @@ class DistributedTest:
             # Need to seed to ensure inputs are unique across rank. Otherwise,
             # allreduce won't have any effect.
             torch.manual_seed(self.rank)
-            torch.cuda.manual_seed(self.rank)
-            torch.cuda.set_device(self.rank)
+            torch.get_device_module().manual_seed(self.rank)
+            torch.accelerator.set_device_index(self.rank)
 
             # Test a simple linear as well as a ResNet model.
             models_to_test = [
-                nn.Sequential(nn.Linear(3, 3), nn.Linear(3, 3), nn.Linear(3, 3)).cuda(),
+                nn.Sequential(nn.Linear(3, 3), nn.Linear(3, 3), nn.Linear(3, 3)).to(
+                    device_type
+                ),
                 # run model of at least 1M parameters to hit potential race conditions in
                 # stream semantics
                 nn.Sequential(
                     nn.Linear(3, 1024), nn.Linear(1024, 1024), nn.Linear(1024, 3)
-                ).cuda(),
+                ).to(device_type),
             ]
             if HAS_TORCHVISION:
-                models_to_test.append(torchvision.models.resnet50().cuda())
+                models_to_test.append(torchvision.models.resnet50().to(device_type))
 
             for j, model in enumerate(models_to_test):
                 model_optim_in_bwd = copy.deepcopy(model)
@@ -4839,15 +5034,21 @@ class DistributedTest:
                     model.parameters(), model_optim_in_bwd.parameters(), strict=True
                 ):
                     self.assertEqual(p1, p2, "Parameters not initially equal!")
-                # Enable determinism in cudnn operators
-                with torch.backends.cudnn.flags(
-                    enabled=True, deterministic=True, benchmark=False
+                # The loss diverges quickly, so any run-to-run nondeterminism
+                # (e.g. rocBLAS GEMMs using atomics) is amplified past the
+                # default tolerances. Enable determinism in cudnn and BLAS.
+                # ResNet50's adaptive average pool backward has no deterministic path.
+                with (
+                    torch.backends.cudnn.flags(
+                        enabled=True, deterministic=True, benchmark=False
+                    ),
+                    DeterministicGuard(True, warn_only=j == 2),
                 ):
                     for i in range(8):
                         inp = (
-                            torch.randn(1, 3, 1000, 1000, device="cuda")
+                            torch.randn(1, 3, 1000, 1000, device=device_type)
                             if j == 2
-                            else torch.randn(10, 3, device="cuda")
+                            else torch.randn(10, 3, device=device_type)
                         )
                         model(inp).sum().backward()
                         optim.step()
@@ -4895,11 +5096,10 @@ class DistributedTest:
 
         @skip_if_lt_x_gpu(2)
         def test_ddp_apply_optim_in_backward_ignored_params(self):
-            torch.cuda.set_device(self.rank)
+            torch.accelerator.set_device_index(self.rank)
             for init_before in [True, False]:
                 with self.subTest(init_before=init_before):
                     torch.manual_seed(self.rank)
-                    torch.cuda.manual_seed(self.rank)
                     model = TwoLinLayerNet()
                     # Parameters to ignore are in the format {module_name}.{param_name}
                     params_to_ignore = ["a.weight"]
@@ -4913,7 +5113,7 @@ class DistributedTest:
                             optimizer_kwargs={"lr": 0.03},
                         )
                     net = torch.nn.parallel.DistributedDataParallel(
-                        model.cuda(self.rank),
+                        model.to(self.rank),
                         device_ids=[self.rank],
                     )
                     if not init_before:
@@ -4949,8 +5149,8 @@ class DistributedTest:
         def test_ddp_native_mixed_precision_ignored_params(self):
             rank = self.rank
             torch.manual_seed(rank)
-            torch.cuda.manual_seed(rank)
-            torch.cuda.set_device(rank)
+            torch.get_device_module(device_type).manual_seed(rank)
+            torch.accelerator.set_device_index(rank)
             model = TwoLinLayerNet()
             model.register_buffer("buffer", torch.ones(5))
             # Parameters to ignore are in the format {module_name}.{param_name}
@@ -4986,8 +5186,8 @@ class DistributedTest:
         ):
             rank = self.rank
             torch.manual_seed(rank)
-            torch.cuda.manual_seed(rank)
-            torch.cuda.set_device(rank)
+            torch.get_device_module(device_type).manual_seed(rank)
+            torch.accelerator.set_device_index(rank)
             inp = torch.randn(10, 1)
             mp_config = self._get_fp16_config()
 
@@ -4998,7 +5198,7 @@ class DistributedTest:
                     self.register_buffer("buffer", torch.randn(1, 2))
                     self.p = torch.nn.Parameter(torch.randn(10, 5), requires_grad=False)
 
-                def forward(self_, x):  # noqa: B902
+                def forward(self_, x):
                     params = self_.m.parameters()
                     for p in params:
                         self.assertEqual(mp_config.param_dtype, p.dtype)
@@ -5106,7 +5306,7 @@ class DistributedTest:
                         g.requires_grad_(False)
                         g.zero_()
                 # Forward + BW
-                batch = torch.tensor([rank]).float().cuda(rank)
+                batch = torch.tensor([rank]).float().to(rank)
                 loss = net_without_hook(batch).sum()
                 loss.backward()
                 # For each worker, the gradient on the weight should be worker_rank.
@@ -5135,16 +5335,16 @@ class DistributedTest:
                     )
 
         @skip_but_pass_in_sandcastle_if(
-            BACKEND not in DistTestCases.backend_feature["cuda"],
-            f"The {BACKEND} backend does not support DDP communication hook on CUDA devices",
+            BACKEND not in DistTestCases.backend_feature["gpu"],
+            f"The {BACKEND} backend does not support DDP communication hook on GPU/XPU devices",
         )
         @skip_if_lt_x_gpu(int(os.environ["WORLD_SIZE"]))
         def test_ddp_hook_parity_allreduce(self):
             self._test_ddp_hook_parity(state=None, hook=default.allreduce_hook)
 
         @skip_but_pass_in_sandcastle_if(
-            BACKEND not in DistTestCases.backend_feature["cuda"],
-            f"The {BACKEND} backend does not support DDP communication hook on CUDA devices",
+            BACKEND not in DistTestCases.backend_feature["gpu"],
+            f"The {BACKEND} backend does not support DDP communication hook on GPU/XPU devices",
         )
         @skip_if_lt_x_gpu(int(os.environ["WORLD_SIZE"]))
         def test_ddp_hook_parity_allreduce_process_group(self):
@@ -5156,8 +5356,8 @@ class DistributedTest:
             self._test_ddp_hook_parity(state=process_group, hook=default.allreduce_hook)
 
         @skip_but_pass_in_sandcastle_if(
-            BACKEND not in DistTestCases.backend_feature["cuda"],
-            f"The {BACKEND} backend does not support DDP communication hook on CUDA devices",
+            BACKEND not in DistTestCases.backend_feature["gpu"],
+            f"The {BACKEND} backend does not support DDP communication hook on GPU/XPU devices",
         )
         @skip_if_lt_x_gpu(int(os.environ["WORLD_SIZE"]))
         def test_ddp_hook_parity_powerSGD(self):
@@ -5173,8 +5373,8 @@ class DistributedTest:
                 )
 
         @skip_but_pass_in_sandcastle_if(
-            BACKEND not in DistTestCases.backend_feature["cuda"],
-            f"The {BACKEND} backend does not support DDP communication hook on CUDA devices",
+            BACKEND not in DistTestCases.backend_feature["gpu"],
+            f"The {BACKEND} backend does not support DDP communication hook on GPU/XPU devices",
         )
         @skip_if_lt_x_gpu(int(os.environ["WORLD_SIZE"]))
         def test_ddp_hook_parity_post_localSGD(self):
@@ -5286,10 +5486,11 @@ class DistributedTest:
                     group_id, global_batch_size, gradient_as_bucket_view
                 )
 
-            if BACKEND == "nccl":
+            if IS_ACCEL_BACKEND:
                 rank_to_GPU = init_multigpu_helper(dist.get_world_size(), BACKEND)
                 int_devices = rank_to_GPU[rank][:1]
-                devices = [torch.device("cuda:" + str(i)) for i in int_devices]
+                device_type = "xpu" if BACKEND == "xccl" else "cuda"
+                devices = [torch.device(f"{device_type}:{i}") for i in int_devices]
                 global_batch_size = world_size
                 local_batch_size = len(devices)
                 model, ddp_model, input, target = self._prepare_single_device_module(
@@ -5350,10 +5551,13 @@ class DistributedTest:
                 input = input[torch.randperm(global_batch_size)]
 
         @skip_but_pass_in_sandcastle_if(
-            BACKEND != "mpi" and BACKEND != "nccl" and BACKEND != "gloo",
-            "get_future is only supported on mpi, nccl and gloo",
+            BACKEND != "mpi"
+            and BACKEND != "nccl"
+            and BACKEND != "gloo"
+            and BACKEND != "xccl",
+            "get_future is only supported on mpi, nccl, gloo and xccl",
         )
-        @nccl_skip_if_lt_x_gpu(BACKEND, 2)
+        @require_n_gpus_for_nccl_backend(2, BACKEND)
         def test_accumulate_gradients_no_sync(self):
             """
             Runs _test_accumulate_gradients_no_sync using default inputs
@@ -5361,10 +5565,13 @@ class DistributedTest:
             self._test_accumulate_gradients_no_sync()
 
         @skip_but_pass_in_sandcastle_if(
-            BACKEND != "mpi" and BACKEND != "nccl" and BACKEND != "gloo",
-            "get_future is only supported on mpi, nccl and gloo",
+            BACKEND != "mpi"
+            and BACKEND != "nccl"
+            and BACKEND != "gloo"
+            and BACKEND != "xccl",
+            "get_future is only supported on mpi, nccl, gloo and xccl",
         )
-        @nccl_skip_if_lt_x_gpu(BACKEND, 2)
+        @require_n_gpus_for_nccl_backend(2, BACKEND)
         def test_accumulate_gradients_no_sync_grad_is_view(self):
             """
             Runs _test_accumulate_gradients_no_sync using default inputs
@@ -5372,10 +5579,13 @@ class DistributedTest:
             self._test_accumulate_gradients_no_sync(gradient_as_bucket_view=True)
 
         @skip_but_pass_in_sandcastle_if(
-            BACKEND != "mpi" and BACKEND != "nccl" and BACKEND != "gloo",
-            "get_future is only supported on mpi, nccl and gloo",
+            BACKEND != "mpi"
+            and BACKEND != "nccl"
+            and BACKEND != "gloo"
+            and BACKEND != "xccl",
+            "get_future is only supported on mpi, nccl, gloo and xccl",
         )
-        @nccl_skip_if_lt_x_gpu(BACKEND, 2)
+        @require_n_gpus_for_nccl_backend(2, BACKEND)
         def test_accumulate_gradients_no_sync_allreduce_hook(self):
             """
             Runs multiple iterations on _test_accumulate_gradients_no_sync
@@ -5400,10 +5610,13 @@ class DistributedTest:
             )
 
         @skip_but_pass_in_sandcastle_if(
-            BACKEND != "mpi" and BACKEND != "nccl" and BACKEND != "gloo",
-            "get_future is only supported on mpi, nccl and gloo",
+            BACKEND != "mpi"
+            and BACKEND != "nccl"
+            and BACKEND != "gloo"
+            and BACKEND != "xccl",
+            "get_future is only supported on mpi, nccl, gloo and xccl",
         )
-        @nccl_skip_if_lt_x_gpu(BACKEND, 2)
+        @require_n_gpus_for_nccl_backend(2, BACKEND)
         def test_accumulate_gradients_no_sync_allreduce_with_then_hook(self):
             """
             Runs multiple iterations on _test_accumulate_gradients_no_sync using allreduce
@@ -5434,10 +5647,13 @@ class DistributedTest:
             )
 
         @skip_but_pass_in_sandcastle_if(
-            BACKEND != "mpi" and BACKEND != "nccl" and BACKEND != "gloo",
-            "get_future is only supported on mpi, nccl and gloo",
+            BACKEND != "mpi"
+            and BACKEND != "nccl"
+            and BACKEND != "gloo"
+            and BACKEND != "xccl",
+            "get_future is only supported on mpi, nccl, gloo and xccl",
         )
-        @nccl_skip_if_lt_x_gpu(BACKEND, 2)
+        @require_n_gpus_for_nccl_backend(2, BACKEND)
         def test_get_future(self):
             def mult(fut):
                 return [t * 3 for t in fut.wait()]
@@ -5447,7 +5663,7 @@ class DistributedTest:
 
             group, group_id, rank = self._init_global_test()
             input = _build_tensor(3, 2)
-            if BACKEND == "nccl":
+            if IS_ACCEL_BACKEND:
                 rank_to_GPU = init_multigpu_helper(dist.get_world_size(), BACKEND)
                 device_id = rank_to_GPU[rank][0]
                 input = input.to(device_id)
@@ -5457,6 +5673,7 @@ class DistributedTest:
 
             self.assertEqual(res[0], expected)
 
+        @unittest.skipIf(IS_LINUX, "https://github.com/pytorch/pytorch/issues/77317")
         @skip_but_pass_in_sandcastle_if(
             BACKEND not in DistTestCases.backend_feature["ddp"],
             f"The {BACKEND} backend does not support DistributedDataParallel",
@@ -5490,17 +5707,17 @@ class DistributedTest:
                 self._test_DistributedDataParallel(
                     gpu_subset=gpus,
                     rank=rank,
-                    output_device=torch.device("cuda"),
+                    output_device=torch.device(device_type),
                     gradient_as_bucket_view=use_bucket_view,
                     static_graph=static_graph,
                 )
 
                 # test device_ids
-                gpus_list = [torch.device("cuda:" + str(i)) for i in gpus]
+                gpus_list = [torch.device(device_type + ":" + str(i)) for i in gpus]
                 self._test_DistributedDataParallel(
                     gpu_subset=gpus_list,
                     rank=rank,
-                    output_device=torch.device("cuda"),
+                    output_device=torch.device(device_type),
                     gradient_as_bucket_view=use_bucket_view,
                     static_graph=static_graph,
                 )
@@ -5508,18 +5725,18 @@ class DistributedTest:
         def _test_DistributedDataParallel_with_amp(self, grad_is_view=False):
             torch.manual_seed(31415)
             # Creates model and optimizer in default precision
-            model = Net().cuda()
+            model = Net().to(device_type)
             optimizer = torch.optim.SGD(model.parameters(), lr=0.03)
 
             # Creates a GradScaler once at the beginning of training.
-            scaler = GradScaler()
+            scaler = torch.amp.GradScaler(device_type)
 
             ddp_model = nn.parallel.DistributedDataParallel(
                 model, device_ids=[self.rank], gradient_as_bucket_view=grad_is_view
             )
 
-            input = torch.randn(dist.get_world_size() * 2, 2).cuda()
-            target = torch.randn(dist.get_world_size() * 2, 4).cuda()
+            input = torch.randn(dist.get_world_size() * 2, 2).to(device_type)
+            target = torch.randn(dist.get_world_size() * 2, 4).to(device_type)
             loss_fn = nn.MSELoss()
 
             # verify grads are none before training
@@ -5530,7 +5747,7 @@ class DistributedTest:
             for idx in range(20):
                 optimizer.zero_grad()
                 # Runs the forward pass with autocasting.
-                with autocast():
+                with torch.autocast(device_type):
                     output = ddp_model(input)
                     loss = loss_fn(output, target)
 
@@ -5566,7 +5783,8 @@ class DistributedTest:
         )
         @skip_if_no_gpu
         def test_DistributedDataParallel_with_amp_and_grad_is_view(self):
-            torch.cuda.set_device(self.rank)
+            torch.accelerator.set_device_index(self.rank)
+
             ddp_model_grad_not_view = self._test_DistributedDataParallel_with_amp(
                 grad_is_view=False
             )
@@ -5598,11 +5816,11 @@ class DistributedTest:
 
             # single gpu training setup
             model_gpu = copy.deepcopy(model)
-            model_gpu.cuda(gpu_subset[0])
+            model_gpu.to(gpu_subset[0])
 
             # DDP training setup
             model_DDP = nn.SyncBatchNorm.convert_sync_batchnorm(copy.deepcopy(model))
-            model_DDP.cuda(gpu_subset[0])
+            model_DDP.to(gpu_subset[0])
             model_DDP = nn.parallel.DistributedDataParallel(
                 model_DDP, device_ids=gpu_subset
             )
@@ -5628,8 +5846,8 @@ class DistributedTest:
             self._test_DDP_niter(
                 model_gpu,
                 model_DDP,
-                input_cpu.cuda(gpu_subset[0]),
-                target.cuda(gpu_subset[0]),
+                input_cpu.to(gpu_subset[0]),
+                target.to(gpu_subset[0]),
                 loss,
                 local_bs,
                 rank,
@@ -5646,7 +5864,7 @@ class DistributedTest:
 
             DDP_NET = Net()
             net = torch.nn.parallel.DistributedDataParallel(
-                copy.deepcopy(DDP_NET).cuda(),
+                copy.deepcopy(DDP_NET).to(device_type),
                 device_ids=[self.rank],
                 gradient_as_bucket_view=grad_is_view,
             )
@@ -5654,7 +5872,7 @@ class DistributedTest:
             opt = torch.optim.SGD(net.parameters(), lr=learning_rate)
 
             net_using_post_localSGD_opt = torch.nn.parallel.DistributedDataParallel(
-                copy.deepcopy(DDP_NET).cuda(),
+                copy.deepcopy(DDP_NET).to(device_type),
                 device_ids=[self.rank],
                 gradient_as_bucket_view=grad_is_view,
             )
@@ -5666,8 +5884,8 @@ class DistributedTest:
                 net_using_post_localSGD_opt, learning_rate, averager2
             )
 
-            input = torch.randn(dist.get_world_size() * 2, 2).cuda()
-            target = torch.randn(dist.get_world_size() * 2, 4).cuda()
+            input = torch.randn(dist.get_world_size() * 2, 2).to(device_type)
+            target = torch.randn(dist.get_world_size() * 2, 4).to(device_type)
             loss_fn = nn.MSELoss()
 
             for _ in range(20):
@@ -5707,13 +5925,11 @@ class DistributedTest:
             loss.backward()
             optimizer.step()
 
-        def _test_post_localSGD_optimizer_step_reload(
-            self, create_averager, chkpt_file
-        ):
+        def _test_post_localSGD_optimizer_step_reload(self, create_averager):
             learning_rate = 0.03
 
             net_using_post_localSGD_opt = torch.nn.parallel.DistributedDataParallel(
-                Net().cuda(), device_ids=[self.rank]
+                Net().to(device_type), device_ids=[self.rank]
             )
 
             averager = create_averager()
@@ -5726,8 +5942,8 @@ class DistributedTest:
                 net_using_post_localSGD_opt, learning_rate, averager2
             )
 
-            input = torch.randn(dist.get_world_size() * 2, 2).cuda()
-            target = torch.randn(dist.get_world_size() * 2, 4).cuda()
+            input = torch.randn(dist.get_world_size() * 2, 2).to(device_type)
+            target = torch.randn(dist.get_world_size() * 2, 4).to(device_type)
             loss_fn = nn.MSELoss()
 
             for _ in range(20):
@@ -5739,14 +5955,22 @@ class DistributedTest:
                     target,
                 )
 
+            # Broadcast the serialized checkpoint instead of sharing a file, so
+            # that no rank owns a resource whose lifetime the other ranks depend on.
             if self.rank == 0:
+                buffer = io.BytesIO()
                 torch.save(
-                    {"optimizer_state_dict": post_localSGD_opt.state_dict()}, chkpt_file
+                    {"optimizer_state_dict": post_localSGD_opt.state_dict()}, buffer
                 )
+                object_list = [buffer.getvalue()]
+            else:
+                object_list = [None]
+            dist.broadcast_object_list(object_list)
 
-            dist.barrier()
-            map_location = {"cuda:0": f"cuda:{self.rank:d}"}
-            checkpoint = torch.load(chkpt_file, map_location=map_location)
+            map_location = {f"{device_type}:0": f"{device_type}:{self.rank:d}"}
+            checkpoint = torch.load(
+                io.BytesIO(object_list[0]), map_location=map_location
+            )
             dummy_post_localSGD_opt.load_state_dict(checkpoint["optimizer_state_dict"])
 
             # Check that we didn't hit the trivial case
@@ -5777,7 +6001,7 @@ class DistributedTest:
             f"The {BACKEND} backend does not support DistributedDataParallel",
         )
         def test_post_localSGD_optimizer_parity(self):
-            torch.cuda.set_device(self.rank)
+            torch.accelerator.set_device_index(self.rank)
             self._test_post_localSGD_optimizer_parity(
                 self._create_periodic_model_averager,
                 grad_is_view=False,
@@ -5789,7 +6013,7 @@ class DistributedTest:
             f"The {BACKEND} backend does not support DistributedDataParallel",
         )
         def test_post_localSGD_optimizer_parity_grad_is_view(self):
-            torch.cuda.set_device(self.rank)
+            torch.accelerator.set_device_index(self.rank)
             self._test_post_localSGD_optimizer_parity(
                 self._create_periodic_model_averager,
                 grad_is_view=True,
@@ -5808,7 +6032,7 @@ class DistributedTest:
             f"The {BACKEND} backend does not support DistributedDataParallel",
         )
         def test_post_localSGD_optimizer_parity_with_hierarchical_sgd(self):
-            torch.cuda.set_device(self.rank)
+            torch.accelerator.set_device_index(self.rank)
             self._test_post_localSGD_optimizer_parity(
                 self._create_hierarchical_model_averager,
                 grad_is_view=False,
@@ -5823,7 +6047,7 @@ class DistributedTest:
         def test_post_localSGD_optimizer_parity_with_hierarchical_sgd_grad_is_view(
             self,
         ):
-            torch.cuda.set_device(self.rank)
+            torch.accelerator.set_device_index(self.rank)
             self._test_post_localSGD_optimizer_parity(
                 self._create_hierarchical_model_averager,
                 grad_is_view=True,
@@ -5835,11 +6059,10 @@ class DistributedTest:
             f"The {BACKEND} backend does not support DistributedDataParallel",
         )
         def test_post_localSGD_optimizer_step_reload(self):
-            torch.cuda.set_device(self.rank)
-            with _rank_temp_file() as tmp_file:
-                self._test_post_localSGD_optimizer_step_reload(
-                    self._create_periodic_model_averager, tmp_file
-                )
+            torch.accelerator.set_device_index(self.rank)
+            self._test_post_localSGD_optimizer_step_reload(
+                self._create_periodic_model_averager
+            )
 
         @skip_but_pass_in_sandcastle_if(
             BACKEND not in DistTestCases.backend_feature["ddp"],
@@ -5864,7 +6087,7 @@ class DistributedTest:
             global_bs = int(num_processes * 2)
 
             model = nn.SyncBatchNorm(2, momentum=0.99)
-            model_gpu = copy.deepcopy(model).cuda(rank)
+            model_gpu = copy.deepcopy(model).to(rank)
             model_DDP = nn.parallel.DistributedDataParallel(
                 model_gpu, device_ids=[rank]
             )
@@ -5875,12 +6098,12 @@ class DistributedTest:
 
             input_gpu = (
                 torch.randn(*shapes, dtype=torch.float)
-                .cuda(rank)
+                .to(rank)
                 .to(memory_format=memory_format)
             )
             target_gpu = (
                 torch.randn(*shapes, dtype=torch.float)
-                .cuda(rank)
+                .to(rank)
                 .to(memory_format=memory_format)
             )
             loss = nn.MSELoss()
@@ -5933,18 +6156,18 @@ class DistributedTest:
                 local_bs=local_bs,
                 global_bs=global_bs,
                 offset=bs_offset,
-                output_device=torch.device("cuda"),
+                output_device=torch.device(device_type),
             )
 
             # test device_ids
-            gpus = [torch.device("cuda:" + str(i)) for i in gpus]
+            gpus = [torch.device(device_type + ":" + str(i)) for i in gpus]
             self._test_DistributedDataParallel_SyncBatchNorm(
                 gpu_subset=gpus,
                 rank=rank,
                 local_bs=local_bs,
                 global_bs=global_bs,
                 offset=bs_offset,
-                output_device=torch.device("cuda"),
+                output_device=torch.device(device_type),
             )
 
         @skip_but_pass_in_sandcastle_if(
@@ -5987,11 +6210,11 @@ class DistributedTest:
 
             # single gpu training setup
             model_gpu = copy.deepcopy(model)
-            model_gpu.cuda(gpus[0])
+            model_gpu.to(gpus[0])
 
             # DDP training setup
             model_DDP = nn.SyncBatchNorm.convert_sync_batchnorm(copy.deepcopy(model))
-            model_DDP.cuda(gpus[0])
+            model_DDP.to(gpus[0])
             model_DDP = nn.parallel.DistributedDataParallel(model_DDP, device_ids=gpus)
 
             local_bs = len(gpus) * 2
@@ -6008,8 +6231,8 @@ class DistributedTest:
                 self._test_DDP_niter(
                     model_gpu,
                     model_DDP,
-                    input_cpu.cuda(gpus[0]),
-                    target.cuda(gpus[0]),
+                    input_cpu.to(gpus[0]),
+                    target.to(gpus[0]),
                     loss,
                     local_bs,
                     rank,
@@ -6034,11 +6257,11 @@ class DistributedTest:
 
             # single gpu training setup
             model_gpu = copy.deepcopy(model)
-            model_gpu.cuda(gpus[0])
+            model_gpu.to(gpus[0])
 
             # DDP training setup
             model_DDP = nn.SyncBatchNorm.convert_sync_batchnorm(copy.deepcopy(model))
-            model_DDP.cuda(gpus[0])
+            model_DDP.to(gpus[0])
             model_DDP = nn.parallel.DistributedDataParallel(model_DDP, device_ids=gpus)
 
             local_bs = 1
@@ -6055,8 +6278,8 @@ class DistributedTest:
                 self._test_DDP_niter(
                     model_gpu,
                     model_DDP,
-                    input_cpu.cuda(gpus[0]),
-                    target.cuda(gpus[0]),
+                    input_cpu.to(gpus[0]),
+                    target.to(gpus[0]),
                     loss,
                     local_bs,
                     rank,
@@ -6076,7 +6299,7 @@ class DistributedTest:
             ONLY_SBN_NET = nn.SyncBatchNorm(2, momentum=0.99)
             _group, _group_id, rank = self._init_global_test()
             model = nn.parallel.DistributedDataParallel(
-                ONLY_SBN_NET.cuda(rank), device_ids=[rank]
+                ONLY_SBN_NET.to(rank), device_ids=[rank]
             )
 
             input_var = []
@@ -6092,14 +6315,14 @@ class DistributedTest:
 
             all_input_var = torch.cat(
                 [
-                    x.permute(1, 0, 2).contiguous().view(ONLY_SBN_NET.num_features, -1)
+                    x.permute(1, 0, 2).reshape(ONLY_SBN_NET.num_features, -1)
                     for x in input_var
                 ],
                 dim=1,
-            ).cuda(rank)
+            ).to(rank)
 
             for _ in range(100):
-                y = model(input_var[rank].cuda(rank))
+                y = model(input_var[rank].to(rank))
                 y.mean().backward()
 
             running_mean, running_var = (
@@ -6145,7 +6368,7 @@ class DistributedTest:
             model = model.half()
             model = torch.nn.SyncBatchNorm.convert_sync_batchnorm(model)
             model = nn.parallel.DistributedDataParallel(
-                model.cuda(rank), device_ids=[rank]
+                model.to(rank), device_ids=[rank]
             )
             inp = torch.randn(2, 2, dtype=torch.float16, device=torch.device(rank))
             # Check that forward/backward do not error with dtype mismatch
@@ -6160,7 +6383,7 @@ class DistributedTest:
             model_DDP = Net()
             if is_gpu:
                 model_DDP = nn.parallel.DistributedDataParallel(
-                    model_DDP.cuda(rank), device_ids=[rank]
+                    model_DDP.to(rank), device_ids=[rank]
                 )
             else:
                 model_DDP = nn.parallel.DistributedDataParallel(model_DDP)
@@ -6169,8 +6392,8 @@ class DistributedTest:
             local_bs = 2
             batch_size, input, target, loss = self._prepare_dummy_data(local_bs)
             if is_gpu:
-                input = input.cuda(rank)
-                target = target.cuda(rank)
+                input = input.to(rank)
+                target = target.to(rank)
 
             model_DDP._set_ddp_runtime_logging_sample_rate(2)
 
@@ -6189,7 +6412,7 @@ class DistributedTest:
                 self._model_step_with_zero_grad(model_DDP)
 
                 # Verify DDP logging data is sampled as expected
-                # If it has ran more than 10 iterations and this is
+                # If it has run more than 10 iterations and this is
                 # the sampled iteration for measuring run time stats,
                 # the run time stats for this idx-th iteration will not
                 # be zeros.
@@ -6225,7 +6448,8 @@ class DistributedTest:
             return model_DDP
 
         @skip_but_pass_in_sandcastle_if(
-            BACKEND == "nccl", "nccl does not support DDP on CPU models"
+            IS_ACCEL_BACKEND,
+            "NCCL and XCCL do not support DDP on CPU models",
         )
         def test_ddp_logging_data_cpu(self):
             def parse_env(var):
@@ -6437,10 +6661,10 @@ class DistributedTest:
             When bucket_cap_mb_list is provided, it should be used to rebuild buckets.
             When not provided, original logic should be used.
             """
-            torch.cuda.set_device(self.rank)
+            torch.accelerator.set_device_index(self.rank)
 
             # Test 1: With bucket_cap_mb_list provided
-            model_with_list = LargeNet().cuda(self.rank)
+            model_with_list = LargeNet().to(self.rank)
             bucket_cap_mb_list = [1, 2]  # Two buckets with different sizes
             ddp_with_list = nn.parallel.DistributedDataParallel(
                 model_with_list,
@@ -6449,12 +6673,12 @@ class DistributedTest:
             )
 
             # Run a forward/backward pass to trigger bucket rebuilding
-            input_tensor = torch.randn(10, 1000).cuda(self.rank)
+            input_tensor = torch.randn(10, 1000).to(self.rank)
             loss = ddp_with_list(input_tensor).sum()
             loss.backward()
 
             # Run another iteration to trigger rebuild
-            input_tensor = torch.randn(10, 1000).cuda(self.rank)
+            input_tensor = torch.randn(10, 1000).to(self.rank)
             loss = ddp_with_list(input_tensor).sum()
             loss.backward()
 
@@ -6471,7 +6695,7 @@ class DistributedTest:
             )
 
             # Test 2: Without bucket_cap_mb_list (backward compatibility)
-            model_without_list = LargeNet().cuda(self.rank)
+            model_without_list = LargeNet().to(self.rank)
             ddp_without_list = nn.parallel.DistributedDataParallel(
                 model_without_list,
                 device_ids=[self.rank],
@@ -6479,12 +6703,12 @@ class DistributedTest:
             )
 
             # Run a forward/backward pass
-            input_tensor = torch.randn(10, 1000).cuda(self.rank)
+            input_tensor = torch.randn(10, 1000).to(self.rank)
             loss = ddp_without_list(input_tensor).sum()
             loss.backward()
 
             # Run another iteration to trigger rebuild
-            input_tensor = torch.randn(10, 1000).cuda(self.rank)
+            input_tensor = torch.randn(10, 1000).to(self.rank)
             loss = ddp_without_list(input_tensor).sum()
             loss.backward()
 
@@ -6493,7 +6717,8 @@ class DistributedTest:
             self.assertEqual(ddp_without_list.bucket_bytes_cap_list, [])
 
         @skip_but_pass_in_sandcastle_if(
-            BACKEND == "nccl", "nccl does not support DDP on CPU models"
+            IS_ACCEL_BACKEND,
+            "NCCL and XCCL do not support DDP on CPU models",
         )
         def test_static_graph_api_cpu(self):
             model_DDP = nn.parallel.DistributedDataParallel(Net())
@@ -6519,7 +6744,7 @@ class DistributedTest:
         @skipIfNoTorchVision
         def test_SyncBatchNorm_process_group(self):
             # When adopting `convert_sync_batchnorm` to convert a `nn.modules`,
-            # it need to recursively pass the `process_group` in the module when the `SyncBatchNorm`
+            # it needs to recursively pass the `process_group` in the module when the `SyncBatchNorm`
             # is nested in a sub-module or sub-sub-module (e.g. resnet50 in torchvision.models).
 
             process_ids = 0
@@ -6545,10 +6770,10 @@ class DistributedTest:
                 reduction_fn(tensor, op)
                 self.assertEqual(tensor, expected_tensor)
 
-        @require_backend_is_available({"nccl"})
+        @require_backend_is_available({"nccl", "xccl"})
         @skip_if_lt_x_gpu(2)
         def test_nccl_backend_bool_allreduce(self):
-            torch.cuda.set_device(self.rank)
+            torch.accelerator.set_device_index(self.rank)
             # Run all_reduce with PRODUCT
             element = self.rank % 2 == 0
             for op in [dist.ReduceOp.PRODUCT, dist.ReduceOp.MIN]:
@@ -6572,10 +6797,10 @@ class DistributedTest:
             # (see https://github.com/pytorch/pytorch/issues/41362). Add tests for
             # these once it is supported.
 
-        @require_backend_is_available({"nccl"})
+        @require_backend_is_available({"nccl", "xccl"})
         @skip_if_lt_x_gpu(2)
         def test_nccl_backend_bool_allgather(self):
-            torch.cuda.set_device(self.rank)
+            torch.accelerator.set_device_index(self.rank)
             inp = {0: [True, True], 1: [False, True]}
             input_tensor = torch.tensor(inp[self.rank % 2]).to(self.rank)
             # Preserve a copy of the tensor to compare against after allgather.
@@ -6594,10 +6819,10 @@ class DistributedTest:
             # does not modify its input.
             self.assertEqual(input_tensor_copy, input_tensor)
 
-        @require_backend_is_available({"nccl"})
+        @require_backend_is_available({"nccl", "xccl"})
         @skip_if_lt_x_gpu(int(os.environ["WORLD_SIZE"]))
         def test_nccl_backend_bool_reduce(self):
-            torch.cuda.set_device(self.rank)
+            torch.accelerator.set_device_index(self.rank)
             inp = {0: [True, True], 1: [False, False]}
             # Run reduce() with product op
             for op in [dist.ReduceOp.PRODUCT, dist.ReduceOp.MIN]:
@@ -6622,7 +6847,7 @@ class DistributedTest:
                 )
                 self._run_reduction_test(input_tensor, expected, op, dist.reduce, dst=0)
 
-        @require_backend_is_available({"nccl"})
+        @require_backend_is_available({"nccl", "xccl"})
         @skip_if_lt_x_gpu(2)
         def test_nccl_backend_bool_broadcast(self):
             tensor_size = 10
@@ -6726,19 +6951,24 @@ class DistributedTest:
             self.assertEqual(len(indices_list), local_num_samples)
             validate_global_samples(local_num_samples)
 
+        def _nccl_object_test_device(self):
+            # Legacy also covers rank != GPU device; nccl2 rejects tensors off
+            # the group's bound device.
+            if _default_pg_is_nccl_legacy():
+                return (self.rank + 1) % int(self.world_size)
+            return self.rank
+
         def _test_allgather_object(self, subgroup=None):
             # Only set device for NCCL backend since it must use GPUs.
 
             gather_objects = create_collectives_object_test_list()
 
             backend = os.environ["BACKEND"]
-            if backend == "nccl":
-                # Case where rank != GPU device.
-                next_rank = (self.rank + 1) % int(self.world_size)
-                torch.cuda.set_device(next_rank)
+            if backend in ("nccl", "xccl"):
+                torch.accelerator.set_device_index(self._nccl_object_test_device())
 
             # If GPU test, add object with GPU tensor
-            if backend == "nccl":
+            if backend in ("nccl", "xccl"):
                 gather_objects.append(Foo(torch.randn(3, 3, device=0)))
 
             output_gathered = [None for _ in range(dist.get_world_size())]
@@ -6777,13 +7007,11 @@ class DistributedTest:
             my_rank = dist.get_rank(pg)
 
             backend = os.environ["BACKEND"]
-            if backend == "nccl":
-                # Case where rank != GPU device.
-                next_rank = (self.rank + 1) % int(self.world_size)
-                torch.cuda.set_device(next_rank)
+            if backend in ("nccl", "xccl"):
+                torch.accelerator.set_device_index(self._nccl_object_test_device())
 
             # If GPU test, add object with GPU tensor
-            if backend == "nccl":
+            if backend in ("nccl", "xccl"):
                 gather_objects.append(Foo(torch.randn(3, 3, device=my_rank)))
 
             output_gathered = [None for _ in range(dist.get_world_size(pg))]
@@ -6811,7 +7039,10 @@ class DistributedTest:
 
             b = Bar()
             gather_objects = [b for _ in range(dist.get_world_size())]
-            with self.assertRaises(AttributeError):
+            # Pickling a local class fails; the exception type depends on the
+            # Python version: AttributeError on <=3.13, PicklingError on >=3.14
+            # (CPython gh-139806). pickle.PickleError covers PicklingError.
+            with self.assertRaises((AttributeError, pickle.PickleError)):
                 dist.all_gather_object(
                     [None for _ in range(dist.get_world_size())],
                     gather_objects[self.rank],
@@ -6866,9 +7097,9 @@ class DistributedTest:
             torch.manual_seed(rank)
             model = nn.Linear(dim, dim, bias=False)
             net = torch.nn.parallel.DistributedDataParallel(
-                model.cuda(rank), device_ids=[self.rank], bucket_cap_mb=1
+                model.to(rank), device_ids=[self.rank], bucket_cap_mb=1
             )
-            new_model = nn.Linear(dim, dim, bias=False).cuda(rank)
+            new_model = nn.Linear(dim, dim, bias=False).to(rank)
             net.module = copy.deepcopy(new_model)
             # Assert params are different
             net_module_states = list(net.module.state_dict().values())
@@ -6916,7 +7147,7 @@ class DistributedTest:
             model = nn.Linear(dim, dim, bias=False)
             inp = torch.ones(batch, dim, device=self.rank) * grad_scale
             net = torch.nn.parallel.DistributedDataParallel(
-                model.cuda(rank), device_ids=[self.rank], bucket_cap_mb=1
+                model.to(rank), device_ids=[self.rank], bucket_cap_mb=1
             )
             n_iters = 3
             if self.rank > 0:
@@ -6935,7 +7166,8 @@ class DistributedTest:
                     self.assertEqual(expected_grad, param.grad)
                     # Avoid accumulating grads so that it's the same every iteration
                     net.zero_grad()
-                    torch.cuda.synchronize(device=self.rank)
+
+                    torch.accelerator.synchronize(self.rank)
 
             # If divide_by_initial_world_size=True (default), we always scale grads
             # by the initial world_size.
@@ -6955,7 +7187,7 @@ class DistributedTest:
                     self.assertEqual(expected_grad, param.grad)
                     # Avoid accumulating grad so that it's the same every iteration.
                     net.zero_grad()
-                    torch.cuda.synchronize(device=self.rank)
+                    torch.accelerator.synchronize(self.rank)
 
         def _test_ddp_profiling(self, profiler_ctx, profiler_ctx2=None):
             """Runs DDP based model training and captures profiles.
@@ -6974,11 +7206,11 @@ class DistributedTest:
             batch = 3
             dim = 10
             num_iters = 6
-            torch.cuda.set_device(self.rank)
+            torch.accelerator.set_device_index(self.rank)
             model = nn.Linear(dim, dim, bias=False)
             inp = torch.rand(batch, dim, device=self.rank)
             net = torch.nn.parallel.DistributedDataParallel(
-                model.cuda(self.rank),
+                model.to(self.rank),
                 device_ids=[self.rank],
             )
             if profiler_ctx2 is None:
@@ -7013,7 +7245,7 @@ class DistributedTest:
             # for a single pass, and ensure it is recorded. This tests that the
             # thread local state is correctly updated.
             net = torch.nn.parallel.DistributedDataParallel(
-                model.cuda(self.rank),
+                model.to(self.rank),
                 device_ids=[self.rank],
                 find_unused_parameters=True,
             )
@@ -7039,6 +7271,7 @@ class DistributedTest:
 
             return prof
 
+        @unittest.skipIf(IS_LINUX, "https://github.com/pytorch/pytorch/issues/77342")
         @require_backend_is_available(DistTestCases.backend_feature["gpu"])
         @skip_if_lt_x_gpu(2)
         @skip_but_pass_in_sandcastle("Currently failing in NVIDIA internal CI")
@@ -7055,11 +7288,11 @@ class DistributedTest:
         )
         def test_ddp_profiling_torch_profiler(self):
             cpu_act = torch.profiler.ProfilerActivity.CPU
-            cuda_act = torch.profiler.ProfilerActivity.CUDA
-            torch_profiler_ctx = torch.profiler.profile(activities=[cpu_act, cuda_act])
+            gpu_act = getattr(torch.profiler.ProfilerActivity, device_type.upper())
+            torch_profiler_ctx = torch.profiler.profile(activities=[cpu_act, gpu_act])
             prof = self._test_ddp_profiling(profiler_ctx=torch_profiler_ctx)
 
-            if dist.get_backend() != "nccl":
+            if dist.get_backend() != "nccl" and dist.get_backend() != "xccl":
                 return
 
             # Note comment out the "os.remove(trace_file)" in `get_profiler_nccl_meta()`
@@ -7068,16 +7301,22 @@ class DistributedTest:
             self.assertGreater(len(nccl_meta_events), 0)
 
             nccl_meta = self._sanity_check_profiler_nccl_meta(nccl_meta_events)
+            is_legacy = _profiler_uses_legacy_comm_meta()
 
             # additionally check the specific collectives in this test case
-            self.assertEqual(len(nccl_meta["allreduce"]), 2)
-            self.assertEqual(len(nccl_meta["wait"]), 1)
+            allreduce = nccl_meta["allreduce" if is_legacy else "all_reduce"]
+            self.assertEqual(len(allreduce), 2)
+            # nccl2 skips the wait record if the work already completed.
+            if is_legacy:
+                self.assertEqual(len(nccl_meta["wait"]), 1)
+            else:
+                self.assertLessEqual(len(nccl_meta["wait"]), 1)
 
             # check allreduce message sizes
-            a0 = nccl_meta["allreduce"][0]
+            a0 = allreduce[0]
             self.assertEqual(a0["Out msg nelems"], 100, msg=f"{a0}")
             self.assertEqual(a0["dtype"], "Float", msg=f"{a0}")
-            a1 = nccl_meta["allreduce"][1]
+            a1 = allreduce[1]
             self.assertEqual(a1["Out msg nelems"], 1, msg=f"{a1}")
             self.assertEqual(a1["dtype"], "Int", msg=f"{a1}")
 
@@ -7134,6 +7373,7 @@ class DistributedTest:
             self.assertEqual(a1["out_msg_nelems"], 1, msg=f"{a1}")
             self.assertEqual(a1["dtype"], "Int", msg=f"{a1}")
 
+        @unittest.skip("https://github.com/pytorch/pytorch/issues/137765")
         @require_backend_is_available(DistTestCases.backend_feature["gpu"])
         @skip_if_lt_x_gpu(2)
         @skip_but_pass_in_sandcastle_if(IS_FBCODE, "Kineto in fbcode code causes hang")
@@ -7141,9 +7381,12 @@ class DistributedTest:
             IS_MACOS or IS_WINDOWS,
             "torch.profiler not enabled for mac/windows: https://github.com/pytorch/pytorch/pull/56124",
         )
-        @unittest.skipIf(BACKEND != "nccl", "Tests nccl metadata primarily.")
+        @unittest.skipIf(
+            not IS_ACCEL_BACKEND,
+            "Tests nccl/xccl metadata primarily.",
+        )
         def test_ddp_profiling_execution_trace(self):
-            self.assertEqual(dist.get_backend(), "nccl")
+            self.assertIn(dist.get_backend(), ["nccl", "xccl"])
             # Create a temp file to save execution trace data
             with TemporaryFileName("w+t", suffix=".et.json") as et_file:
                 et = ExecutionTraceObserver().register_callback(et_file)
@@ -7179,7 +7422,7 @@ class DistributedTest:
             model = nn.Linear(dim, dim, bias=False)
             inp = torch.rand(batch, dim, device=self.rank)
             local_model = copy.deepcopy(model)
-            local_model = local_model.cuda(self.rank)
+            local_model = local_model.to(self.rank)
             rank_to_iter_mapping = {
                 rank: 2 * (rank + 1) for rank in range(dist.get_world_size())
             }
@@ -7196,7 +7439,7 @@ class DistributedTest:
             # run DDP model with join API
             num_iters = rank_to_iter_mapping[self.rank]
             net = torch.nn.parallel.DistributedDataParallel(
-                model.cuda(self.rank), device_ids=[self.rank]
+                model.to(self.rank), device_ids=[self.rank]
             )
             ddp_optim = torch.optim.SGD(
                 model.parameters(), lr=learning_rate * dist.get_world_size()
@@ -7207,7 +7450,7 @@ class DistributedTest:
                     out = net(inp)
                     loss = out.sum()
                     loss.backward()
-                    torch.cuda.synchronize(device=self.rank)
+                    torch.accelerator.synchronize(self.rank)
                     ddp_optim.step()
 
             # Validate model state dicts are equal
@@ -7228,13 +7471,13 @@ class DistributedTest:
             inp = test_case.inp
             rank = self.rank
             sync_interval = test_case.sync_interval
-            torch.cuda.set_device(rank)
+            torch.accelerator.set_device_index(rank)
             # Ensure all outstanding GPU work is completed so this test runs independently.
             dist.barrier()
             # Bucket_cap_mb is intentionally low to test allreduce scheduling when
             # there are many buckets.
             net = torch.nn.parallel.DistributedDataParallel(
-                model.cuda(rank),
+                model.to(rank),
                 device_ids=[rank],
                 bucket_cap_mb=1,
                 find_unused_parameters=find_unused_params,
@@ -7249,7 +7492,7 @@ class DistributedTest:
             # If we throw when earliest rank terminates, we should ensure
             # that we iterate for that minimum number of times.
             num_iters_tensor = torch.tensor(
-                [num_iters], device=torch.cuda.current_device()
+                [num_iters], device=torch.accelerator.current_device_index()
             )
             dist.all_reduce(num_iters_tensor, op=dist.ReduceOp.MIN)
             min_num_iters = num_iters_tensor.item()
@@ -7289,7 +7532,7 @@ class DistributedTest:
                             # Ensure completion of GPU kernels (including allreduce). If the
                             # join API is not properly implemented, then this should hang
                             # since the allreduce will hang.
-                            torch.cuda.synchronize(device=rank)
+                            torch.accelerator.synchronize(rank)
                         total_iters += 1
             if test_case.throw_on_early_termination:
                 # Ensure we iterated min_num_iters times.
@@ -7299,7 +7542,7 @@ class DistributedTest:
                 self.assertGreaterEqual(total_iters, min_num_iters)
 
             # Ensure completion of all GPU kernels.
-            torch.cuda.synchronize(device=rank)
+            torch.accelerator.synchronize(rank)
             # When throwing on early rank termination, we do not
             # broadcast model state from an authoritative rank. All models
             # should already be in sync.
@@ -7344,13 +7587,15 @@ class DistributedTest:
                     dist.all_reduce(x)
                     return x
 
-            torch.cuda.set_device(self.rank)
+            torch.accelerator.set_device_index(self.rank)
             model_bn = BatchNormNet()
             model_bn = nn.SyncBatchNorm.convert_sync_batchnorm(
                 copy.deepcopy(model_bn)
-            ).cuda(self.rank)
-            comm_model = ModelWithComm().cuda(self.rank)
-            model_input = torch.randn(10, 2).cuda(torch.cuda.current_device())
+            ).to(self.rank)
+            comm_model = ModelWithComm().to(self.rank)
+            model_input = torch.randn(10, 2).to(
+                torch.accelerator.current_device_index()
+            )
 
             for model in [model_bn, comm_model]:
                 model = torch.nn.parallel.DistributedDataParallel(
@@ -7436,7 +7681,7 @@ class DistributedTest:
                 DDPUnevenTestInput(
                     name="large_conv_model",
                     model=large_model,
-                    inp=torch.ones(batch, batch, dim, dim, device=rank),
+                    inp=torch.ones(batch, batch, 64, 64, device=rank),
                     sync_interval=1,
                 ),
                 DDPUnevenTestInput(
@@ -7587,7 +7832,7 @@ class DistributedTest:
             # expected with even inputs.
             torch.manual_seed(self.rank)
             net = torch.nn.parallel.DistributedDataParallel(
-                torch.nn.Linear(1, 1).cuda(self.rank), device_ids=[self.rank]
+                torch.nn.Linear(1, 1).to(self.rank), device_ids=[self.rank]
             )
             inp = torch.ones(1) * self.rank
             n_iters = 5
@@ -7631,7 +7876,7 @@ class DistributedTest:
 
             exception_module = ExceptionModule()
             net = torch.nn.parallel.DistributedDataParallel(
-                exception_module.cuda(self.rank), device_ids=[self.rank]
+                exception_module.to(self.rank), device_ids=[self.rank]
             )
             inp = torch.ones(1)
             with self.assertRaisesRegex(ValueError, error_str):
@@ -7647,12 +7892,12 @@ class DistributedTest:
             # Case where rank != GPU device.
             next_rank = (self.rank + 1) % int(self.world_size)
             backend = os.environ["BACKEND"]
-            if backend == "nccl":
-                torch.cuda.set_device(next_rank)
+            if backend in ("nccl", "xccl"):
+                torch.accelerator.set_device_index(next_rank)
 
             src_rank = 0
             # If GPU test, add object with GPU tensor
-            if backend == "nccl":
+            if backend in ("nccl", "xccl"):
                 gather_objects.append(Foo(torch.randn(3, 3, device=0)))
 
             if IS_FBCODE:
@@ -7666,7 +7911,7 @@ class DistributedTest:
             )
 
             # Single object test with device specified. Backend="gloo", device=cpu
-            if backend != "nccl":
+            if backend not in ("nccl", "xccl"):
                 single_obj_list = [objects[0]]
                 if self.rank != src_rank:
                     self.assertNotEqual(single_obj_list[0], gather_objects[0])
@@ -7678,7 +7923,10 @@ class DistributedTest:
             # Single object test with device specified. Backend="gloo", device=current_device+1
             # The test is gated by the fact GPU count is the same as world size to avoid the case
             # when backend is gloo but there is no multiple GPU devices.
-            if backend != "nccl" and torch.cuda.device_count() == int(self.world_size):
+            if backend not in (
+                "nccl",
+                "xccl",
+            ) and torch.accelerator.device_count() == int(self.world_size):
                 single_obj_list = [objects[0]]
                 if self.rank != src_rank:
                     self.assertNotEqual(single_obj_list[0], gather_objects[0])
@@ -7688,7 +7936,9 @@ class DistributedTest:
                 self.assertEqual(single_obj_list[0], gather_objects[0])
 
             # Single object test with device specified. Backend="nccl", device=current_device+1
-            if backend == "nccl" and torch.cuda.device_count() == int(self.world_size):
+            if backend in ("nccl", "xccl") and torch.accelerator.device_count() == int(
+                self.world_size
+            ):
                 single_obj_list = [objects[0]]
                 if self.rank != src_rank:
                     self.assertNotEqual(single_obj_list[0], gather_objects[0])
@@ -7792,7 +8042,7 @@ class DistributedTest:
                 ddp.module.fc2 = nn.Linear(1, 1, bias=False).to(device_id)
 
                 # local model with the new materialized parameters.
-                local_model = copy.deepcopy(ddp.module).cuda(self.rank)
+                local_model = copy.deepcopy(ddp.module).to(self.rank)
 
                 inp = torch.ones(1, dtype=torch.float).to(device_id) * (self.rank + 1)
                 for _ in range(6):
@@ -7822,7 +8072,7 @@ class DistributedTest:
 
                 # Synchronize since we run multiple iterations of this test, to
                 # isolate failure hangs.
-                torch.cuda.synchronize(device=self.rank)
+                torch.accelerator.synchronize(self.rank)
 
         @require_backend_is_available(DistTestCases.backend_feature["gpu"])
         @skip_if_lt_x_gpu(2)
@@ -7844,7 +8094,7 @@ class DistributedTest:
                     return self.net1(x)
 
             ddp = torch.nn.parallel.DistributedDataParallel(
-                ToyModel().cuda(self.rank), device_ids=[self.rank]
+                ToyModel().to(self.rank), device_ids=[self.rank]
             )
             for i in range(2):
                 inp = torch.rand(1, 10)
@@ -7903,8 +8153,8 @@ class DistributedTest:
                 def forward(self, x):
                     return self.net2(x).sum()
 
-            torch.cuda.set_device(self.rank)
-            model = ToyModel().to(torch.cuda.current_device())
+            torch.accelerator.set_device_index(self.rank)
+            model = ToyModel().to(torch.accelerator.current_device_index())
             for static in [True, False]:
                 ddp_model = torch.nn.parallel.DistributedDataParallel(
                     copy.deepcopy(model),
@@ -7969,11 +8219,11 @@ class DistributedTest:
             }
 
             class ToyModel(torch.nn.Module):
-                def __init__(self_):  # noqa: B902
+                def __init__(self_):
                     super().__init__()
                     self_.lin = nn.Linear(10, 10, bias=False)
 
-                def forward(self_, x, expected_type):  # noqa: B902
+                def forward(self_, x, expected_type):
                     # Similar to scatter, the recursive to in the single-device
                     # case does not move tensors if they are in a custom type.
                     self.assertTrue(isinstance(x, expected_type))
@@ -8032,11 +8282,11 @@ class DistributedTest:
             b = torch.rand(batch, dim, device=self.rank)
 
             class NamedTupleModule(torch.nn.Module):
-                def __init__(self_):  # noqa: B902
+                def __init__(self_):
                     super().__init__()
                     self_.lin = nn.Linear(10, 1)
 
-                def forward(self_, input, expected_type):  # noqa: B902
+                def forward(self_, input, expected_type):
                     # Without NamedTuple support, this would be of type tuple.
                     self.assertTrue(
                         isinstance(input, expected_type),
@@ -8048,7 +8298,7 @@ class DistributedTest:
                     return self_.lin(torch.mul(input.a, input.b))
 
             model = torch.nn.parallel.DistributedDataParallel(
-                NamedTupleModule().cuda(self.rank), device_ids=[self.rank]
+                NamedTupleModule().to(self.rank), device_ids=[self.rank]
             )
             inp = TestNamedTupleInput_0(a, b)
             # The following would fail if DDP does not propagate NamedTuples correctly.
@@ -8141,9 +8391,10 @@ class DistributedTest:
             dim = 10
 
             world_size = dist.get_world_size()
-            torch.cuda.set_device(self.rank)
+
+            torch.accelerator.set_device_index(self.rank)
             model = torch.nn.parallel.DistributedDataParallel(
-                ControlFlowToyModel().cuda(self.rank),
+                ControlFlowToyModel().to(self.rank),
                 device_ids=[self.rank],
                 find_unused_parameters=True,
             )
@@ -8175,7 +8426,7 @@ class DistributedTest:
             # Validate appropriate error message when DDP is used with
             # find_unused_parameters=False.
             model = torch.nn.parallel.DistributedDataParallel(
-                ControlFlowToyModel().cuda(self.rank),
+                ControlFlowToyModel().to(self.rank),
                 device_ids=[self.rank],
                 find_unused_parameters=False,
             )
@@ -8218,9 +8469,9 @@ class DistributedTest:
         @require_backend_is_available(DistTestCases.backend_feature["gpu"])
         @skip_if_lt_x_gpu(2)
         def test_invalid_static_graph(self):
-            torch.cuda.set_device(self.rank)
+            torch.accelerator.set_device_index(self.rank)
             model = torch.nn.parallel.DistributedDataParallel(
-                ControlFlowToyModel().cuda(self.rank),
+                ControlFlowToyModel().to(self.rank),
                 device_ids=[self.rank],
                 static_graph=True,
             )
@@ -8291,9 +8542,11 @@ class DistributedTest:
                         return F.relu(self.lin1(x))
 
             world_size = dist.get_world_size()
-            torch.cuda.set_device(self.rank)
+
+            torch.accelerator.set_device_index(self.rank)
+
             model = torch.nn.parallel.DistributedDataParallel(
-                ToyModel(self.rank).cuda(self.rank),
+                ToyModel(self.rank).to(self.rank),
                 device_ids=[self.rank],
                 find_unused_parameters=True,
             )
@@ -8327,7 +8580,7 @@ class DistributedTest:
             # Validate appropriate error message when DDP is used with
             # find_unused_parameters=False.
             model = torch.nn.parallel.DistributedDataParallel(
-                ToyModel(self.rank).cuda(self.rank),
+                ToyModel(self.rank).to(self.rank),
                 device_ids=[self.rank],
                 find_unused_parameters=False,
             )
@@ -8416,17 +8669,20 @@ class DistributedTest:
             )
             # Set TORCH_NCCL_BLOCKING_WAIT and use a new NCCL group to improve test
             # determinism.
-            os.environ["TORCH_NCCL_BLOCKING_WAIT"] = "1"
+            os.environ[self.blocking_str] = "1"
             group_to_use = dist.new_group(
                 backend=dist.get_backend(), timeout=timedelta(seconds=5)
             )
-            torch.cuda.set_device(self.rank)
+            torch.accelerator.set_device_index(self.rank)
 
             # Create a valid model. The constructor initializes the logger that we use later.
             # We never actually use the rest of the model - we only need its logger.
-            net = EmbeddingNetDifferentParams(0)
+            net = EmbeddingNetDifferentParams(0).to(self.rank)
+            # Device context creation can take seconds on one rank, so line the
+            # ranks up before DDP runs its first collective on the 5s group.
+            dist.barrier(group_gloo)
             net = torch.nn.parallel.DistributedDataParallel(
-                net.to(self.rank),
+                net,
                 device_ids=[self.rank],
                 process_group=group_to_use,
             )
@@ -8455,6 +8711,10 @@ class DistributedTest:
         def test_compute_bucket_assignment_by_size_sparse_error_without_logger(self):
             self._test_compute_bucket_assignment_by_size(use_logger=False)
 
+        @unittest.skipIf(
+            IS_LINUX or TEST_WITH_ROCM,
+            "https://github.com/pytorch/pytorch/issues/85012",
+        )
         @require_backend_is_available(DistTestCases.backend_feature["gpu"])
         @skip_if_lt_x_gpu(2)
         def test_compute_bucket_assignment_by_size_sparse_error_with_logger(self):
@@ -8467,12 +8727,15 @@ class DistributedTest:
             group_to_use = dist.new_group(
                 backend=dist.get_backend(), timeout=timedelta(seconds=5)
             )
-            torch.cuda.set_device(self.rank)
+            torch.accelerator.set_device_index(self.rank)
 
             # Create a valid model. The constructor initializes the logger that we use later.
-            net = EmbeddingNetDifferentParams(0)
+            net = EmbeddingNetDifferentParams(0).to(self.rank)
+            # Device context creation can take seconds on one rank, so line the
+            # ranks up before DDP runs its first collective on the 5s group.
+            dist.barrier(group_gloo)
             net = torch.nn.parallel.DistributedDataParallel(
-                net.to(self.rank),
+                net,
                 device_ids=[self.rank],
                 process_group=group_to_use,
             )
@@ -8533,6 +8796,7 @@ class DistributedTest:
             dist.all_reduce(t, group=group_gloo)
             self.assertGreater(t, 0)
 
+        @unittest.skipIf(IS_LINUX, "https://github.com/pytorch/pytorch/issues/162676")
         @require_backend_is_available(DistTestCases.backend_feature["gpu"])
         @skip_but_pass_in_sandcastle_if(
             BACKEND == "ucc" and IS_SANDCASTLE, "Skipped internally"
@@ -8545,7 +8809,7 @@ class DistributedTest:
             group_to_use = dist.new_group(
                 backend=dist.get_backend(), timeout=timedelta(seconds=10)
             )
-            torch.cuda.set_device(self.rank)
+            torch.accelerator.set_device_index(self.rank)
             # Creates network with different sized embedding table on different
             # ranks. This should throw an error during DDP init.
             net = EmbeddingNetDifferentParams(self.rank)
@@ -8563,7 +8827,7 @@ class DistributedTest:
             group_to_use = dist.new_group(
                 backend=dist.get_backend(), timeout=timedelta(seconds=10)
             )
-            torch.cuda.set_device(self.rank)
+            torch.accelerator.set_device_index(self.rank)
 
             # Creates network with diff # of param across ranks, reducer should
             # recognize this and throw appropriate error.
@@ -8581,7 +8845,7 @@ class DistributedTest:
             model = module_cls()
             local_net = copy.deepcopy(model)
             net = torch.nn.parallel.DistributedDataParallel(
-                copy.deepcopy(model).cuda(self.rank),
+                copy.deepcopy(model).to(self.rank),
                 device_ids=[self.rank],
                 find_unused_parameters=True,
             )
@@ -8744,8 +9008,8 @@ class DistributedTest:
                         return F.relu(self.lin1(x))
 
             torch.manual_seed(31415)
-            torch.cuda.set_device(self.rank)
-            model = ToyModel(self.rank).cuda(self.rank)
+            torch.accelerator.set_device_index(self.rank)
+            model = ToyModel(self.rank).to(self.rank)
             ddp_model = torch.nn.parallel.DistributedDataParallel(
                 model,
                 device_ids=[self.rank],
@@ -8842,13 +9106,24 @@ class DistributedTest:
 
         def _test_monitored_barrier_allreduce_hang(self, wait_all_ranks):
             # tests expected behavior when nonzero rank hangs.
-            nccl_pg = dist.new_group(
-                ranks=list(range(int(self.world_size))),
-                # provide sufficient timeout so communicators
-                # can be initialized in ctor.
-                timeout=timedelta(seconds=15),
-                backend=dist.Backend.NCCL,
-            )
+            # This test requires DETAIL debug flag to match error regex on xccl
+            if TEST_XPU:
+                self.addCleanup(dist.set_debug_level, dist.get_debug_level())
+                dist.set_debug_level(dist.DebugLevel.DETAIL)
+            # Each nonzero rank r hangs on its own group [0, r]. In a group
+            # shared by all hanging ranks, a rank whose wait timed out aborts its
+            # communicator, which can let its ring successor's allreduce
+            # complete without error.
+            nccl_pgs = {
+                r: dist.new_group(
+                    ranks=[0, r],
+                    # provide sufficient timeout so communicators
+                    # can be initialized in ctor.
+                    timeout=timedelta(seconds=15),
+                    backend=dist.get_default_backend_for_device(device_type),
+                )
+                for r in range(1, int(self.world_size))
+            }
             gloo_pg = dist.new_group(
                 ranks=list(range(int(self.world_size))),
                 backend=dist.Backend.GLOO,
@@ -8857,7 +9132,9 @@ class DistributedTest:
             # Let all ranks call allreduce first to set up communicators etc.
             # Directly simulating error here will run into store issue described
             # in https://github.com/pytorch/pytorch/issues/54524.
-            nccl_pg.allreduce(tensors).wait(timedelta(seconds=5))
+            for r, pg in nccl_pgs.items():
+                if self.rank in (0, r):
+                    pg.allreduce(tensors).wait(timedelta(seconds=5))
             # All ranks besides 0 call into allreduce. This is to simulate a
             # desync across the world, where some ranks call into
             # monitored_barrier() and others are stuck in collective comm. In
@@ -8872,6 +9149,7 @@ class DistributedTest:
                     err_regex = "Timed out waiting"
                 else:
                     err_regex = "caught collective operation timeout"
+                nccl_pg = nccl_pgs[self.rank]
                 with self.assertRaisesRegex(RuntimeError, err_regex):
                     nccl_pg.allreduce(tensors).wait(timedelta(seconds=0.1))
             else:
@@ -8891,6 +9169,12 @@ class DistributedTest:
                         monitored_barrier_timeout_seconds, wait_all_ranks=wait_all_ranks
                     )
 
+            # The timed-out waits aborted the nccl_pgs communicators on ranks
+            # != 0, so abort them on every rank. Finalizing them on rank 0 in
+            # destroy_process_group() runs an intra-node barrier with the
+            # aborted peers (NCCL >= 2.31), which fails.
+            for pg in nccl_pgs.values():
+                dist.distributed_c10d._abort_process_group(pg)
             self._barrier(timeout=30)
 
         @with_nccl_blocking_wait
@@ -8967,7 +9251,7 @@ class DistributedTest:
         def test_ddp_build_debug_param_to_name_mapping(self):
             model = TwoLinLayerNet()
             net = torch.nn.parallel.DistributedDataParallel(
-                model.cuda(self.rank),
+                model.to(self.rank),
                 device_ids=[self.rank],
             )
             expected_mapping = {0: "a.weight", 1: "b.weight"}
@@ -8983,7 +9267,7 @@ class DistributedTest:
                 model, params_to_ignore
             )
             net = torch.nn.parallel.DistributedDataParallel(
-                model.cuda(self.rank),
+                model.to(self.rank),
                 device_ids=[self.rank],
             )
             expected_mapping = {0: "b.weight"}
@@ -8996,7 +9280,7 @@ class DistributedTest:
             # happen in user applications.
             model = TwoLinLayerNet()
             net = torch.nn.parallel.DistributedDataParallel(
-                model.cuda(self.rank),
+                model.to(self.rank),
                 device_ids=[self.rank],
             )
             net_params, _ = net._build_params_for_reducer()
@@ -9044,7 +9328,7 @@ class DistributedTest:
 
             model = Net()
             net = torch.nn.parallel.DistributedDataParallel(
-                model.cuda(self.rank), device_ids=[self.rank]
+                model.to(self.rank), device_ids=[self.rank]
             )
             expected_mapping = {
                 0: "lin.weight",
@@ -9123,7 +9407,7 @@ class DistributedTest:
                             used_param_fqns.append(fqn)
 
             net = torch.nn.parallel.DistributedDataParallel(
-                model.cuda(self.rank),
+                model.to(self.rank),
                 device_ids=[self.rank],
             )
             batch, dim = 10, 2
@@ -9192,8 +9476,8 @@ class DistributedTest:
             # tests that DDP module can be run on a single node with no_grad
             # or eval setting and there is no hang.
             rank = self.rank
-            torch.cuda.set_device(rank)
-            model = Net().cuda()
+            torch.accelerator.set_device_index(rank)
+            model = Net().to(device_type)
             local_model = copy.deepcopy(model)
             model = torch.nn.parallel.DistributedDataParallel(
                 model,
@@ -9201,7 +9485,7 @@ class DistributedTest:
             )
             syncbn_model = nn.SyncBatchNorm(
                 2, momentum=0.99, track_running_stats=False
-            ).cuda()
+            ).to(device_type)
             local_syncbn_model = copy.deepcopy(syncbn_model)
             syncbn_model = torch.nn.parallel.DistributedDataParallel(
                 syncbn_model, device_ids=[rank]
@@ -9236,24 +9520,25 @@ class DistributedTest:
         )
         def test_ddp_sync_bn_training_vs_eval(self):
             rank = self.rank
-            torch.cuda.set_device(rank)
+            torch.accelerator.set_device_index(rank)
+
             # Need to set track_running_stats=False, when track_running_stats=True,
             # bn_training is False and sync could not occur in eval model.
-            model = nn.SyncBatchNorm(2, momentum=0.99, track_running_stats=False).cuda(
+            model = nn.SyncBatchNorm(2, momentum=0.99, track_running_stats=False).to(
                 rank
             )
             model = torch.nn.parallel.DistributedDataParallel(model, device_ids=[rank])
             # Test sync occurs in training mode.
             with torch.autograd.profiler.profile() as prof:
                 for _ in range(6):
-                    inp = torch.randn(10, 2, 4, 4).cuda(rank)
+                    inp = torch.randn(10, 2, 4, 4).to(rank)
                     out = model(inp)
                     loss = out.sum()
                     loss.backward()
 
             # SyncBN allgathers stats across all ranks, so verify call to
             # all_gather in profiler.
-            if BACKEND == "nccl":
+            if IS_ACCEL_BACKEND:
                 all_gather_calls = get_profiling_event("_all_gather_base", prof)
             else:
                 all_gather_calls = get_profiling_event("all_gather", prof)
@@ -9266,13 +9551,13 @@ class DistributedTest:
                 model_inference.eval()
                 with torch.autograd.profiler.profile() as prof:
                     for _ in range(6):
-                        inp = torch.randn(10, 2, 4, 4).cuda(rank)
+                        inp = torch.randn(10, 2, 4, 4).to(rank)
                         out = model_inference(inp)
                         loss = out.sum()
                         loss.backward()
 
                 # Ensure sync does not occur in eval() mode.
-                if BACKEND == "nccl":
+                if IS_ACCEL_BACKEND:
                     all_gather_calls = get_profiling_event("_all_gather_base", prof)
                 else:
                     all_gather_calls = get_profiling_event("all_gather", prof)
@@ -9288,7 +9573,7 @@ class DistributedTest:
             # reducer is constructed, so we don't have a logger in those cases.
             # However, the below is one example where a python error is thrown
             # after reducer is constructed.
-            model = TwoLinLayerNet().cuda(self.rank)
+            model = TwoLinLayerNet().to(self.rank)
             model = torch.nn.parallel.DistributedDataParallel(
                 model,
                 device_ids=[self.rank],
@@ -9308,7 +9593,7 @@ class DistributedTest:
             # Tests for static graph training when outputs are not just tensors
             # but can be (nested) tuple, list, dict, etc.
             rank = self.rank
-            torch.cuda.set_device(rank)
+            torch.accelerator.set_device_index(rank)
 
             class NestedOutputModule(torch.nn.Module):
                 def __init__(self) -> None:
@@ -9354,7 +9639,7 @@ class DistributedTest:
                     raise ValueError(f"Unknown model output type {type(model_output)}")
                 return loss
 
-            model = NestedOutputModule().cuda(rank)
+            model = NestedOutputModule().to(rank)
             model_static_graph = copy.deepcopy(model)
             model = torch.nn.parallel.DistributedDataParallel(
                 model,
@@ -9394,7 +9679,7 @@ class DistributedTest:
         )
         def test_ddp_returns_tensor_with_no_grad(self):
             # Tests case where module returns tensor that does not require grad.
-            torch.cuda.set_device(self.rank)
+            torch.accelerator.set_device_index(self.rank)
 
             class MyModel(nn.Module):
                 def __init__(self) -> None:
@@ -9450,15 +9735,15 @@ class DistributedTest:
                         return self.net2(self.net1(x))
 
             # Set of unused parameters don't change across iterations
-            torch.cuda.set_device(self.rank)
-            model = ToyModel().cuda()
+            torch.accelerator.set_device_index(self.rank)
+            model = ToyModel().to(device_type)
             for find_unused in [True, False]:
                 ddp = torch.nn.parallel.DistributedDataParallel(
                     model,
                     device_ids=[self.rank],
                     find_unused_parameters=find_unused,
                 )
-                inp = torch.randn(1, 10, device="cuda")
+                inp = torch.randn(1, 10, device=device_type)
                 for _ in range(6):
                     out = ddp(inp, find_unused=find_unused, dynamic=False)
                     loss = out.sum()
@@ -9471,7 +9756,7 @@ class DistributedTest:
                 device_ids=[self.rank],
                 find_unused_parameters=True,
             )
-            inp = torch.randn(1, 10, device="cuda")
+            inp = torch.randn(1, 10, device=device_type)
             for i in range(6):
                 out = ddp(inp, find_unused=True, dynamic=i % 2 == 0)
                 loss = out.sum()
@@ -9547,12 +9832,11 @@ class DistributedTest:
 
         def _test_ddp_buffer_hook_allreduce(self, return_futures):
             rank = self.rank
-            torch.cuda.set_device(rank)
+            torch.accelerator.set_device_index(rank)
             torch.manual_seed(rank)
-            torch.cuda.manual_seed(rank)
 
             def buffer_comm_hook(ddp, named_buffers):
-                buffers = [buffer for (_, buffer) in named_buffers.items()]
+                buffers = list(named_buffers.values())
                 futs = [
                     dist.all_reduce(
                         buffer, group=ddp.process_group, async_op=True
@@ -9574,7 +9858,7 @@ class DistributedTest:
                 hook_pre_fwd,
                 hook_post_fwd,
             ]:
-                model = NetWithBuffers().cuda(rank)
+                model = NetWithBuffers().to(rank)
                 model_ddp = torch.nn.parallel.DistributedDataParallel(
                     model,
                     device_ids=[self.rank],
@@ -9603,7 +9887,8 @@ class DistributedTest:
                         model_no_hook_buffers = list(model_ddp_no_hook.module.buffers())
                         for tensor in model_no_hook_buffers:
                             dist.all_reduce(tensor)
-                    torch.cuda.synchronize()
+
+                    torch.accelerator.synchronize()
 
                     # if return_futures, they are only awaited on by DDP
                     # at the end of the backwards pass for maximum overlap.
@@ -9647,17 +9932,16 @@ class DistributedTest:
             # test that _distributed_broadcast_coalesced via registered hook is
             # equivalent to DDP's default broadcast coalesced.
             rank = self.rank
-            torch.cuda.set_device(rank)
+            torch.accelerator.set_device_index(rank)
             torch.manual_seed(rank)
-            torch.cuda.manual_seed(rank)
 
             def buffer_comm_hook(ddp, named_buffers):
                 # named_buffers is a Dict[str, Tensor] representing a mapping
                 # from buffer name to buffer.
-                buffers = [buffer for (_, buffer) in named_buffers.items()]
+                buffers = list(named_buffers.values())
                 ddp._default_broadcast_coalesced(buffers)
 
-            model = NetWithBuffers().cuda(rank)
+            model = NetWithBuffers().to(rank)
             model_ddp = torch.nn.parallel.DistributedDataParallel(
                 model,
                 device_ids=[self.rank],
@@ -9694,7 +9978,7 @@ class DistributedTest:
                 def __init__(self, device):
                     super().__init__()
                     self.error = True
-                    self.fc1 = nn.Linear(10, 10).cuda(device)
+                    self.fc1 = nn.Linear(10, 10).to(device)
 
                 def forward(self, inp):
                     if self.error:
@@ -9706,7 +9990,7 @@ class DistributedTest:
             # ready. If we don't remove autograd hooks before running below it would
             # fail on the old autograd hook.
             model = MyModel(self.rank)
-            input = torch.rand(10, 10, requires_grad=True).cuda(self.rank)
+            input = torch.rand(10, 10, requires_grad=True).to(self.rank)
             model_ddp1 = torch.nn.parallel.DistributedDataParallel(
                 model,
                 device_ids=[self.rank],
@@ -9726,6 +10010,10 @@ class DistributedTest:
             )
             model_ddp2(input).sum().backward()
 
+        @unittest.skipIf(
+            IS_LINUX or TEST_WITH_ROCM,
+            "https://github.com/pytorch/pytorch/issues/102751",
+        )
         @skip_if_lt_x_gpu(2)
         @skip_but_pass_in_sandcastle_if(
             BACKEND not in DistTestCases.backend_feature["ddp"],
@@ -9743,8 +10031,8 @@ class DistributedTest:
                 def __init__(self, rank):
                     super().__init__()
                     self.rank = rank
-                    self.fc1 = nn.Linear(1024, 1024).cuda(rank)
-                    self.fc2 = nn.Linear(1024, 2 * 1024).cuda(rank)
+                    self.fc1 = nn.Linear(1024, 1024).to(rank)
+                    self.fc2 = nn.Linear(1024, 2 * 1024).to(rank)
 
                 def forward(self, inp):
                     if self.rank == 0:
@@ -9753,7 +10041,7 @@ class DistributedTest:
                         return self.fc1(inp), self.fc2(inp)
 
             model = MyModel(self.rank)
-            input = torch.rand(10, 1024, requires_grad=True).cuda(self.rank)
+            input = torch.rand(10, 1024, requires_grad=True).to(self.rank)
             ddp = torch.nn.parallel.DistributedDataParallel(
                 model,
                 device_ids=[self.rank],
@@ -9809,9 +10097,9 @@ class DistributedTest:
                 def __init__(self, device):
                     super().__init__()
                     # 4MB for multiple buckets.
-                    self.fc1 = torch.nn.Linear(1024, 1024).cuda(device)
-                    self.fc2 = torch.nn.Linear(1024, 1024).cuda(device)
-                    self.fc3 = torch.nn.Linear(1024, 1024).cuda(device)
+                    self.fc1 = torch.nn.Linear(1024, 1024).to(device)
+                    self.fc2 = torch.nn.Linear(1024, 1024).to(device)
+                    self.fc3 = torch.nn.Linear(1024, 1024).to(device)
 
                 def forward(self, inp, error):
                     if error:
@@ -9820,7 +10108,7 @@ class DistributedTest:
                         return self.fc3(self.fc2(self.fc1(inp)))
 
 
-            input = torch.rand(10, 1024, requires_grad=True).cuda(self.rank)
+            input = torch.rand(10, 1024, requires_grad=True).to(self.rank)
             ddp = torch.nn.parallel.DistributedDataParallel(
                 MyModel(self.rank),
                 device_ids=[self.rank],
@@ -9833,13 +10121,13 @@ class DistributedTest:
                 # Run regular iteration.
                 out = model(input, error=False)
                 out.sum().backward()
-                torch.cuda.synchronize()
+                torch.accelerator.synchronize()
 
                 # Run with error.
                 with self.assertRaises(RuntimeError):
                     out = model(input, error=True)
                     out.sum().backward()
-                torch.cuda.synchronize()
+                torch.accelerator.synchronize()
 
             run_iteration()
             if get_num_torch_recompiles() != 0:
@@ -9930,9 +10218,9 @@ class DistributedTest:
             class MyModel(torch.nn.Module):
                 def __init__(self, device):
                     super().__init__()
-                    self.fc1 = torch.nn.Linear(10, 10).cuda(device)
-                    self.fc2 = torch.nn.Linear(10, 10).cuda(device)
-                    self.fc3 = torch.nn.Linear(10, 10).cuda(device)
+                    self.fc1 = torch.nn.Linear(10, 10).to(device)
+                    self.fc2 = torch.nn.Linear(10, 10).to(device)
+                    self.fc3 = torch.nn.Linear(10, 10).to(device)
 
                 def forward(self, inp, error):
                     if error:
@@ -9941,7 +10229,7 @@ class DistributedTest:
                         return self.fc2(self.fc1(inp))
 
 
-            input = torch.rand(10, 10, requires_grad=True).cuda(self.rank)
+            input = torch.rand(10, 10, requires_grad=True).to(self.rank)
             ddp = torch.nn.parallel.DistributedDataParallel(
                 MyModel(self.rank),
                 device_ids=[self.rank],
@@ -9969,7 +10257,7 @@ class DistributedTest:
         )
         def test_ddp_update_process_group_no_find_unused(self):
             ddp = torch.nn.parallel.DistributedDataParallel(
-                torch.nn.Linear(10, 10).cuda(self.rank),
+                torch.nn.Linear(10, 10).to(self.rank),
                 device_ids=[self.rank],
                 find_unused_parameters=False,
             )
@@ -9983,9 +10271,8 @@ class DistributedTest:
         )
         def test_ddp_broadcast_buffer(self):
             rank = self.rank
-            torch.cuda.set_device(rank)
+            torch.accelerator.set_device_index(rank)
             torch.manual_seed(rank)
-            torch.cuda.manual_seed(rank)
 
             class NetWithBuffers(nn.Module):
                 def __init__(self) -> None:
@@ -9997,7 +10284,7 @@ class DistributedTest:
                 def forward(self, x):
                     return self.b(self.a(x))
 
-            model = NetWithBuffers().cuda(rank)
+            model = NetWithBuffers().to(rank)
             model_ddp = torch.nn.parallel.DistributedDataParallel(
                 model,
                 device_ids=[self.rank],
@@ -10020,6 +10307,152 @@ class DistributedTest:
 
         @skip_if_lt_x_gpu(2)
         @skip_but_pass_in_sandcastle_if(
+            BACKEND not in DistTestCases.backend_feature["ddp"],
+            f"The {BACKEND} backend does not support DistributedDataParallel",
+        )
+        def test_ddp_join_respects_forward_sync_buffers_false(self):
+            rank = self.rank
+            torch.accelerator.set_device_index(rank)
+            torch.manual_seed(rank + 42)
+            torch.get_device_module(device_type).manual_seed(rank + 42)
+
+            class NetWithBuffers(nn.Module):
+                def __init__(self):
+                    super().__init__()
+                    self.fc = nn.Linear(10, 10, bias=False)
+                    self.register_buffer("rank_local", torch.randn(10))
+
+                def forward(self, x):
+                    return self.fc(x) + self.rank_local
+
+            model = NetWithBuffers().to(f"{device_type}:{rank}")
+            ddp = torch.nn.parallel.DistributedDataParallel(
+                model,
+                device_ids=[rank],
+                forward_sync_buffers=False,
+            )
+
+            buf_before = ddp.module.rank_local.detach().clone()
+
+            # Uneven inputs: rank 0 finishes first.
+            num_iters = rank + 1
+            with ddp.join():
+                for _ in range(num_iters):
+                    inp = torch.randn(2, 10, device=f"{device_type}:{rank}")
+                    ddp(inp).sum().backward()
+
+            buf_after = ddp.module.rank_local.detach().clone()
+            # _sync_final_model must respect forward_sync_buffers=False.
+            self.assertEqual(buf_before, buf_after)
+
+        @skip_if_lt_x_gpu(2)
+        @skip_but_pass_in_sandcastle_if(
+            BACKEND not in DistTestCases.backend_feature["ddp"],
+            f"The {BACKEND} backend does not support DistributedDataParallel",
+        )
+        def test_ddp_init_sync_buffers_with_forward_sync_buffers_false(self):
+            rank = self.rank
+            torch.accelerator.set_device_index(rank)
+            torch.manual_seed(rank)
+            torch.get_device_module(device_type).manual_seed(rank)
+
+            class NetWithBuffers(nn.Module):
+                def __init__(self):
+                    super().__init__()
+                    self.a = nn.Linear(10, 10, bias=False)
+                    self.register_buffer("frozen_coeff", torch.randn(10))
+
+                def forward(self, x):
+                    return self.a(x) + self.frozen_coeff
+
+            model = NetWithBuffers().to(f"{device_type}:{rank}")
+            model_ddp = torch.nn.parallel.DistributedDataParallel(
+                model,
+                device_ids=[rank],
+                forward_sync_buffers=False,
+            )
+            self.assertFalse(model_ddp.forward_sync_buffers)
+
+            bufs = [
+                torch.empty_like(model_ddp.module.frozen_coeff)
+                for _ in range(dist.get_world_size())
+            ]
+            dist.all_gather(bufs, model_ddp.module.frozen_coeff)
+            for buf in bufs[1:]:
+                self.assertEqual(bufs[0], buf)
+
+            if rank == 0:
+                model_ddp.module.frozen_coeff += 1
+            inp = torch.randn(2, 10, device=f"{device_type}:{rank}")
+            model_ddp(inp).sum().backward()
+
+            bufs = [
+                torch.empty_like(model_ddp.module.frozen_coeff)
+                for _ in range(dist.get_world_size())
+            ]
+            dist.all_gather(bufs, model_ddp.module.frozen_coeff)
+            if dist.get_world_size() > 1:
+                self.assertNotEqual(bufs[0], bufs[1])
+
+        @skip_if_lt_x_gpu(2)
+        @skip_but_pass_in_sandcastle_if(
+            BACKEND not in DistTestCases.backend_feature["ddp"],
+            f"The {BACKEND} backend does not support DistributedDataParallel",
+        )
+        def test_ddp_broadcast_buffers_deprecation_warning(self):
+            rank = self.rank
+            torch.accelerator.set_device_index(rank)
+
+            def _count_broadcast_buffers_warnings(caught):
+                return len(
+                    [
+                        w
+                        for w in caught
+                        if issubclass(w.category, FutureWarning)
+                        and "broadcast_buffers" in str(w.message)
+                    ]
+                )
+
+            # Passing broadcast_buffers (True or False) should warn.
+            for val in (True, False):
+                model = nn.Linear(10, 10).to(f"{device_type}:{rank}")
+                with warnings.catch_warnings(record=True) as caught:
+                    warnings.simplefilter("always")
+                    torch.nn.parallel.DistributedDataParallel(
+                        model,
+                        device_ids=[rank],
+                        broadcast_buffers=val,
+                    )
+                self.assertGreater(_count_broadcast_buffers_warnings(caught), 0)
+
+            # Both specified: forward_sync_buffers takes precedence, warning fires.
+            for bb, fsb in ((False, True), (True, False)):
+                model = nn.Linear(10, 10).to(f"{device_type}:{rank}")
+                with warnings.catch_warnings(record=True) as caught:
+                    warnings.simplefilter("always")
+                    ddp = torch.nn.parallel.DistributedDataParallel(
+                        model,
+                        device_ids=[rank],
+                        broadcast_buffers=bb,
+                        forward_sync_buffers=fsb,
+                    )
+                self.assertGreater(_count_broadcast_buffers_warnings(caught), 0)
+                self.assertEqual(ddp.forward_sync_buffers, fsb)
+
+            # Default (no broadcast_buffers) and forward_sync_buffers only: no warning.
+            for kwargs in ({}, {"forward_sync_buffers": False}):
+                model = nn.Linear(10, 10).to(f"{device_type}:{rank}")
+                with warnings.catch_warnings(record=True) as caught:
+                    warnings.simplefilter("always")
+                    torch.nn.parallel.DistributedDataParallel(
+                        model,
+                        device_ids=[rank],
+                        **kwargs,
+                    )
+                self.assertEqual(_count_broadcast_buffers_warnings(caught), 0)
+
+        @skip_if_lt_x_gpu(2)
+        @skip_but_pass_in_sandcastle_if(
             BACKEND != "nccl" and BACKEND != "gloo",
             "Only Nccl & Gloo backend support DistributedDataParallel",
         )
@@ -10033,14 +10466,14 @@ class DistributedTest:
                 def forward(self, x):
                     return self.relu(self.lin(x))
 
-            torch.cuda.set_device(self.rank)
+            torch.accelerator.set_device_index(self.rank)
             torch.manual_seed(42 << 1337 % (self.rank + 1))
-            model = Net().cuda(self.rank)
+            model = Net().to(self.rank)
             local_model = copy.deepcopy(model)
             model = torch.nn.parallel.DistributedDataParallel(
                 model, device_ids=[self.rank], static_graph=True
             )
-            inp = torch.ones(2, 10, device="cuda")
+            inp = torch.ones(2, 10, device=device_type)
             for _ in range(3):
                 model.zero_grad()
                 local_model.zero_grad()
@@ -10074,14 +10507,14 @@ class DistributedTest:
 
         @skip_if_lt_x_gpu(2)
         @skip_but_pass_in_sandcastle_if(
-            BACKEND != "nccl" and BACKEND != "gloo",
-            "Only Nccl & Gloo backend support DistributedDataParallel",
+            BACKEND != "nccl" and BACKEND != "gloo" and BACKEND != "xccl",
+            "Only Nccl, XCCL & Gloo backend support DistributedDataParallel",
         )
         def test_sync_bn_logged(self):
             model = BatchNormNet()
             rank = self.rank
             # single gpu training setup
-            model_gpu = model.cuda(rank)
+            model_gpu = model.to(rank)
             no_sync_bn = torch.nn.parallel.DistributedDataParallel(
                 copy.deepcopy(model_gpu),
                 device_ids=[self.rank],
@@ -10193,7 +10626,6 @@ class DistributedTest:
         def _test_hook_pickling(self, hook, hook_state):
             torch.manual_seed(0)
             learning_rate = 0.01
-            chkpt_file = tempfile.gettempdir() + "/checkpoint.pt"
             rank = self.rank
 
             input = torch.randn(7, 1, device=rank)
@@ -10220,9 +10652,12 @@ class DistributedTest:
                 "comm_hook_state": hook_state,
             }
 
+            # Broadcast the serialized checkpoint instead of sharing a file, so
+            # that no rank owns a resource whose lifetime the other ranks depend on.
             if rank == 0:
+                buffer = io.BytesIO()
                 with self.assertLogs("torch.distributed") as captured:
-                    torch.save(state, chkpt_file)
+                    torch.save(state, buffer)
 
                 # Check that the logger has only one entry
                 self.assertEqual(len(captured.records), 1)
@@ -10231,11 +10666,23 @@ class DistributedTest:
                     captured.records[0].getMessage(),
                     "NOTE: Process group is not serializable and excluded from a saved state.",
                 )
+                object_list = [buffer.getvalue()]
+            else:
+                object_list = [None]
+            # This test never calls set_device, so the collective device has to be
+            # named explicitly or every rank would broadcast on device:0.
+            coll_device = torch.device(f"{device_type}:{rank:d}")
+            dist.broadcast_object_list(object_list, device=coll_device)
 
-            dist.barrier()
-            map_location = {"cuda:0": f"cuda:{rank:d}"}
+            map_location = {f"{device_type}:0": f"{device_type}:{rank:d}"}
             with self.assertLogs("torch.distributed") as captured:
-                checkpoint = torch.load(chkpt_file, map_location=map_location)
+                # The checkpoint holds the hook function and its state, not just
+                # tensors, so it cannot be loaded with weights_only.
+                checkpoint = torch.load(
+                    io.BytesIO(object_list[0]),
+                    map_location=map_location,
+                    weights_only=False,
+                )
 
             # Check that the logger has only one entry
             self.assertEqual(len(captured.records), 1)
@@ -10307,16 +10754,11 @@ class DistributedTest:
             ):
                 self.assertEqual(orig_param.grad, dummy_param.grad)
 
-            dist.barrier()
-            if rank == 0:
-                os.remove(chkpt_file)
-
         @skip_but_pass_in_sandcastle_if(
-            BACKEND not in DistTestCases.backend_feature["cuda"],
-            f"The {BACKEND} backend does not support DDP communication hook on CUDA devices",
+            BACKEND not in DistTestCases.backend_feature["gpu"],
+            f"The {BACKEND} backend does not support DDP communication hook on GPU/XPU devices",
         )
         @skip_if_lt_x_gpu(int(os.environ["WORLD_SIZE"]))
-        @skip_but_pass_in_sandcastle_if(True, "Skipped due to flakiness")
         def test_ddp_hook_pickling_powerSGD(self):
             hook = powerSGD.powerSGD_hook
             powersgd_state = powerSGD.PowerSGDState(
@@ -10336,12 +10778,12 @@ class DistributedTest:
 
             from torch.distributed.device_mesh import init_device_mesh
 
-            device_mesh = init_device_mesh("cuda", (world_size,))
+            device_mesh = init_device_mesh(device_type, (world_size,))
 
             pg = _get_default_group()
 
-            torch.cuda.set_device(self.rank)
-            model = TwoLinLayerNet().cuda()
+            torch.accelerator.set_device_index(self.rank)
+            model = TwoLinLayerNet().to(device_type)
             ddp_model = torch.nn.parallel.DistributedDataParallel(
                 model, device_mesh=device_mesh
             )
@@ -10358,7 +10800,7 @@ class DistributedTest:
             with self.assertRaisesRegex(
                 RuntimeError, "Only 1D device mesh is supported,"
             ):
-                device_mesh = init_device_mesh("cuda", (2, world_size // 2))
+                device_mesh = init_device_mesh(device_type, (2, world_size // 2))
                 ddp_model = torch.nn.parallel.DistributedDataParallel(
                     model, device_mesh=device_mesh
                 )
@@ -10371,7 +10813,7 @@ class DistributedTest:
         )
         def test_ddp_compile_static_graph(self):
             "Tests that DDP works with torch compile when static_graph=True"
-            model = torch.nn.Linear(10, 10).cuda(self.rank)
+            model = torch.nn.Linear(10, 10).to(self.rank)
             model_clone = copy.deepcopy(model)
             ddp = torch.nn.parallel.DistributedDataParallel(
                 model,
@@ -10382,7 +10824,7 @@ class DistributedTest:
             )
             ddp = torch.compile(ddp)
             ddp_static = torch.compile(ddp_static)
-            input = torch.rand(10, 10).cuda(self.rank)
+            input = torch.rand(10, 10).to(self.rank)
             # verify output and gradient parity
             for _ in range(6):
                 out_ddp = ddp(input).sum()
@@ -10420,14 +10862,14 @@ class DistributedTest:
                 def forward(self, input):
                     return self.fc(input)
 
-            model = MyModel().cuda(self.rank)
+            model = MyModel().to(self.rank)
             ddp = torch.nn.parallel.DistributedDataParallel(
                 model,
                 device_ids=[self.rank],
                 find_unused_parameters=True,
             )
             ddp._set_ddp_sink_clone(False)
-            input = torch.rand(10, 10).cuda(self.rank)
+            input = torch.rand(10, 10).to(self.rank)
 
             with OpPatcher():
                 ddp(input).sum().backward()
@@ -10450,8 +10892,8 @@ class DistributedTest:
                     return y
 
             torch.manual_seed(31415)
-            torch.cuda.set_device(self.rank)
-            model = LargeNet().cuda(self.rank)
+            torch.accelerator.set_device_index(self.rank)
+            model = LargeNet().to(self.rank)
             ddp_model = torch.nn.parallel.DistributedDataParallel(
                 model,
                 find_unused_parameters=find_unused_parameters,
@@ -10489,6 +10931,335 @@ class DistributedTest:
                 base_model.parameters(), test_model_1.parameters(), strict=True
             ):
                 self.assertEqual(i, j)
+
+
+# =============================================================================
+# Unit tests for _BucketCapacityConfig dataclass
+# These tests verify pure Python logic without requiring multi-process setup.
+# =============================================================================
+class TestBucketCapacityConfig(unittest.TestCase):
+    """Unit tests for _BucketCapacityConfig dataclass."""
+
+    def test_create_with_default_bucket_cap(self):
+        """Test _BucketCapacityConfig.create() with default bucket_cap_mb (None)."""
+        config = _BucketCapacityConfig.create(
+            bucket_cap_mb=None,
+            bucket_cap_mb_list=None,
+            use_python_reducer=False,
+        )
+
+        expected_bytes = _DEFAULT_BUCKET_CAP_MB * _MB_TO_BYTES
+        self.assertEqual(config.bucket_bytes_cap, expected_bytes)
+        self.assertEqual(config.per_bucket_bytes_caps, ())
+        self.assertEqual(
+            config.first_bucket_bytes_cap, dist._DEFAULT_FIRST_BUCKET_BYTES
+        )
+        self.assertEqual(config.bucket_cap_mb, _DEFAULT_BUCKET_CAP_MB)
+
+    def test_create_with_custom_bucket_cap_mb(self):
+        """Test _BucketCapacityConfig.create() with custom bucket_cap_mb."""
+        custom_cap_mb = 100
+        config = _BucketCapacityConfig.create(
+            bucket_cap_mb=custom_cap_mb,
+            bucket_cap_mb_list=None,
+            use_python_reducer=False,
+        )
+
+        expected_bytes = custom_cap_mb * _MB_TO_BYTES
+        self.assertEqual(config.bucket_bytes_cap, expected_bytes)
+        self.assertEqual(config.per_bucket_bytes_caps, ())
+        self.assertEqual(config.first_bucket_bytes_cap, expected_bytes)
+        self.assertEqual(config.bucket_cap_mb, custom_cap_mb)
+
+    def test_create_with_bucket_cap_mb_list(self):
+        """Test _BucketCapacityConfig.create() with bucket_cap_mb_list."""
+        cap_list = [10, 25, 50]
+        config = _BucketCapacityConfig.create(
+            bucket_cap_mb=None,
+            bucket_cap_mb_list=cap_list,
+            use_python_reducer=False,
+        )
+
+        expected_list = tuple(cap * _MB_TO_BYTES for cap in cap_list)
+        self.assertEqual(config.per_bucket_bytes_caps, expected_list)
+        expected_max_bytes = max(cap_list) * _MB_TO_BYTES
+        self.assertEqual(config.bucket_bytes_cap, expected_max_bytes)
+        self.assertEqual(config.first_bucket_bytes_cap, expected_max_bytes)
+        self.assertTrue(config.has_custom_per_bucket_caps)
+
+    def test_create_with_bucket_cap_mb_list_overrides_bucket_cap_mb(self):
+        """Test that bucket_cap_mb_list takes precedence over bucket_cap_mb."""
+        cap_list = [10, 25, 50]
+        config = _BucketCapacityConfig.create(
+            bucket_cap_mb=100,
+            bucket_cap_mb_list=cap_list,
+            use_python_reducer=False,
+        )
+
+        expected_max_bytes = max(cap_list) * _MB_TO_BYTES
+        self.assertEqual(config.bucket_bytes_cap, expected_max_bytes)
+
+    def test_create_raises_for_python_reducer_with_list(self):
+        """Test that AssertionError is raised when using bucket_cap_mb_list with Python reducer."""
+        with self.assertRaises(AssertionError) as context:
+            _BucketCapacityConfig.create(
+                bucket_cap_mb=None,
+                bucket_cap_mb_list=[10, 25, 50],
+                use_python_reducer=True,
+            )
+
+        self.assertIn("python reducer is not supported", str(context.exception))
+
+    def test_has_custom_per_bucket_caps_property(self):
+        """Test has_custom_per_bucket_caps property."""
+        config_no_list = _BucketCapacityConfig.create(
+            bucket_cap_mb=25,
+            bucket_cap_mb_list=None,
+            use_python_reducer=False,
+        )
+        self.assertFalse(config_no_list.has_custom_per_bucket_caps)
+
+        config_with_list = _BucketCapacityConfig.create(
+            bucket_cap_mb=None,
+            bucket_cap_mb_list=[10, 25],
+            use_python_reducer=False,
+        )
+        self.assertTrue(config_with_list.has_custom_per_bucket_caps)
+
+    def test_bucket_cap_mb_property(self):
+        """Test bucket_cap_mb property correctly derives MiB from bytes."""
+        config = _BucketCapacityConfig.create(
+            bucket_cap_mb=100,
+            bucket_cap_mb_list=None,
+            use_python_reducer=False,
+        )
+        self.assertEqual(config.bucket_cap_mb, 100)
+
+        config_default = _BucketCapacityConfig.create(
+            bucket_cap_mb=None,
+            bucket_cap_mb_list=None,
+            use_python_reducer=False,
+        )
+        self.assertEqual(config_default.bucket_cap_mb, _DEFAULT_BUCKET_CAP_MB)
+
+    def test_immutability(self):
+        """Test that _BucketCapacityConfig is immutable (frozen dataclass)."""
+        config = _BucketCapacityConfig.create(
+            bucket_cap_mb=25,
+            bucket_cap_mb_list=None,
+            use_python_reducer=False,
+        )
+
+        with self.assertRaises(AttributeError):
+            config.bucket_bytes_cap = 100
+
+        with self.assertRaises(AttributeError):
+            config.per_bucket_bytes_caps = (100,)
+
+
+class TestBucketCapacityConfigComputeLimits(unittest.TestCase):
+    """Unit tests for _BucketCapacityConfig.compute_bucket_size_limits()."""
+
+    def test_compute_limits_with_custom_per_bucket_caps(self):
+        """Test compute_bucket_size_limits returns custom caps when provided."""
+        cap_list = [10, 25, 50]
+        config = _BucketCapacityConfig.create(
+            bucket_cap_mb=None,
+            bucket_cap_mb_list=cap_list,
+            use_python_reducer=False,
+        )
+
+        limits, rebuild_limits = config.compute_bucket_size_limits(
+            static_graph=False,
+            find_unused_parameters=True,
+        )
+
+        expected_limits = [cap * _MB_TO_BYTES for cap in cap_list]
+        self.assertEqual(limits, expected_limits)
+        self.assertEqual(rebuild_limits, expected_limits)
+
+    def test_compute_limits_static_graph_uses_maxsize(self):
+        """Test that static_graph=True uses sys.maxsize for initial bucketing."""
+        config = _BucketCapacityConfig.create(
+            bucket_cap_mb=25,
+            bucket_cap_mb_list=None,
+            use_python_reducer=False,
+        )
+
+        limits, rebuild_limits = config.compute_bucket_size_limits(
+            static_graph=True,
+            find_unused_parameters=False,
+        )
+
+        self.assertEqual(limits, [sys.maxsize])
+        self.assertEqual(rebuild_limits, [])
+
+    def test_compute_limits_find_unused_false_uses_maxsize(self):
+        """Test that find_unused_parameters=False uses sys.maxsize."""
+        config = _BucketCapacityConfig.create(
+            bucket_cap_mb=25,
+            bucket_cap_mb_list=None,
+            use_python_reducer=False,
+        )
+
+        limits, rebuild_limits = config.compute_bucket_size_limits(
+            static_graph=False,
+            find_unused_parameters=False,
+        )
+
+        self.assertEqual(limits, [sys.maxsize])
+        self.assertEqual(rebuild_limits, [])
+
+    def test_compute_limits_default_with_find_unused_true(self):
+        """Test default config with find_unused_parameters=True uses smaller first bucket."""
+        config = _BucketCapacityConfig.create(
+            bucket_cap_mb=None,
+            bucket_cap_mb_list=None,
+            use_python_reducer=False,
+        )
+
+        limits, rebuild_limits = config.compute_bucket_size_limits(
+            static_graph=False,
+            find_unused_parameters=True,
+        )
+
+        expected_first = dist._DEFAULT_FIRST_BUCKET_BYTES
+        expected_main = _DEFAULT_BUCKET_CAP_MB * _MB_TO_BYTES
+        self.assertEqual(limits, [expected_first, expected_main])
+        self.assertEqual(rebuild_limits, [])
+
+    def test_compute_limits_custom_cap_with_find_unused_true(self):
+        """Test custom bucket_cap_mb with find_unused_parameters=True uses uniform bucket."""
+        config = _BucketCapacityConfig.create(
+            bucket_cap_mb=100,
+            bucket_cap_mb_list=None,
+            use_python_reducer=False,
+        )
+
+        limits, rebuild_limits = config.compute_bucket_size_limits(
+            static_graph=False,
+            find_unused_parameters=True,
+        )
+
+        expected_bytes = 100 * _MB_TO_BYTES
+        self.assertEqual(limits, [expected_bytes])
+        self.assertEqual(rebuild_limits, [])
+
+    def test_compute_limits_empty_rebuild_for_non_list_config(self):
+        """Test that rebuild_limits is empty when not using bucket_cap_mb_list."""
+        config = _BucketCapacityConfig.create(
+            bucket_cap_mb=50,
+            bucket_cap_mb_list=None,
+            use_python_reducer=False,
+        )
+
+        _, rebuild_limits = config.compute_bucket_size_limits(
+            static_graph=False,
+            find_unused_parameters=True,
+        )
+
+        self.assertEqual(rebuild_limits, [])
+
+
+class TestBucketCapacityConfigEdgeCases(unittest.TestCase):
+    """Edge case tests for _BucketCapacityConfig."""
+
+    def test_single_element_bucket_cap_mb_list(self):
+        """Test bucket_cap_mb_list with a single element."""
+        config = _BucketCapacityConfig.create(
+            bucket_cap_mb=None,
+            bucket_cap_mb_list=[50],
+            use_python_reducer=False,
+        )
+
+        self.assertEqual(config.per_bucket_bytes_caps, (50 * _MB_TO_BYTES,))
+        self.assertEqual(config.bucket_bytes_cap, 50 * _MB_TO_BYTES)
+        self.assertTrue(config.has_custom_per_bucket_caps)
+
+    def test_large_bucket_cap_mb(self):
+        """Test with large bucket_cap_mb value."""
+        large_cap = 1000
+        config = _BucketCapacityConfig.create(
+            bucket_cap_mb=large_cap,
+            bucket_cap_mb_list=None,
+            use_python_reducer=False,
+        )
+
+        expected_bytes = large_cap * _MB_TO_BYTES
+        self.assertEqual(config.bucket_bytes_cap, expected_bytes)
+        self.assertEqual(config.first_bucket_bytes_cap, expected_bytes)
+
+    def test_small_bucket_cap_mb(self):
+        """Test with small bucket_cap_mb value."""
+        small_cap = 1
+        config = _BucketCapacityConfig.create(
+            bucket_cap_mb=small_cap,
+            bucket_cap_mb_list=None,
+            use_python_reducer=False,
+        )
+
+        expected_bytes = small_cap * _MB_TO_BYTES
+        self.assertEqual(config.bucket_bytes_cap, expected_bytes)
+
+    def test_empty_bucket_cap_mb_list(self):
+        """Test with empty bucket_cap_mb_list (should use default)."""
+        config = _BucketCapacityConfig.create(
+            bucket_cap_mb=None,
+            bucket_cap_mb_list=[],
+            use_python_reducer=False,
+        )
+
+        expected_bytes = _DEFAULT_BUCKET_CAP_MB * _MB_TO_BYTES
+        self.assertEqual(config.bucket_bytes_cap, expected_bytes)
+        self.assertEqual(config.per_bucket_bytes_caps, ())
+        self.assertFalse(config.has_custom_per_bucket_caps)
+
+    def test_bucket_cap_mb_list_with_duplicates(self):
+        """Test bucket_cap_mb_list with duplicate values."""
+        cap_list = [25, 25, 25]
+        config = _BucketCapacityConfig.create(
+            bucket_cap_mb=None,
+            bucket_cap_mb_list=cap_list,
+            use_python_reducer=False,
+        )
+
+        expected_list = tuple(25 * _MB_TO_BYTES for _ in range(3))
+        self.assertEqual(config.per_bucket_bytes_caps, expected_list)
+        self.assertEqual(config.bucket_bytes_cap, 25 * _MB_TO_BYTES)
+
+    def test_bucket_cap_mb_list_ascending_order(self):
+        """Test bucket_cap_mb_list in ascending order."""
+        cap_list = [5, 10, 15, 20]
+        config = _BucketCapacityConfig.create(
+            bucket_cap_mb=None,
+            bucket_cap_mb_list=cap_list,
+            use_python_reducer=False,
+        )
+
+        self.assertEqual(config.bucket_bytes_cap, 20 * _MB_TO_BYTES)
+
+    def test_bucket_cap_mb_list_descending_order(self):
+        """Test bucket_cap_mb_list in descending order."""
+        cap_list = [100, 50, 25, 10]
+        config = _BucketCapacityConfig.create(
+            bucket_cap_mb=None,
+            bucket_cap_mb_list=cap_list,
+            use_python_reducer=False,
+        )
+
+        self.assertEqual(config.bucket_bytes_cap, 100 * _MB_TO_BYTES)
+
+
+class TestBucketCapacityConfigConstants(unittest.TestCase):
+    """Tests for module-level constants."""
+
+    def test_default_bucket_cap_mb_value(self):
+        """Test that _DEFAULT_BUCKET_CAP_MB is 25."""
+        self.assertEqual(_DEFAULT_BUCKET_CAP_MB, 25)
+
+    def test_mb_to_bytes_value(self):
+        """Test that _MB_TO_BYTES is 1024 * 1024."""
+        self.assertEqual(_MB_TO_BYTES, 1024 * 1024)
 
 
 instantiate_parametrized_tests(DistributedTest._DistTestBase)

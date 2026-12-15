@@ -12,6 +12,7 @@
 #include <ATen/functorch/LegacyVmapTransforms.h>
 #include <ATen/functorch/BatchedFallback.h>
 #include <ATen/functorch/BatchRulesHelper.h>
+#include <ATen/WrapDimUtils.h>
 
 #include <utility>
 
@@ -485,7 +486,7 @@ Tensor as_strided_batching_rule(
 // `xs`'s storage.
 
 template <typename F, F Func, typename... ExtraArgs>
-Tensor unwrap_and_call(const Tensor& input, ExtraArgs... args) {
+[[maybe_unused]] Tensor unwrap_and_call(const Tensor& input, ExtraArgs... args) {
   if (!participatesInCurrentLevel(input)) {
     c10::impl::ExcludeDispatchKeyGuard guard(DispatchKey::FuncTorchBatched);
     return Func(input, args...);
@@ -497,7 +498,7 @@ Tensor unwrap_and_call(const Tensor& input, ExtraArgs... args) {
 }
 
 template <typename F, F Func, typename... ExtraArgs>
-Tensor unwrap_and_call_method(const Tensor& input, ExtraArgs... extra_args) {
+[[maybe_unused]] Tensor unwrap_and_call_method(const Tensor& input, ExtraArgs... extra_args) {
   if (!participatesInCurrentLevel(input)) {
     c10::impl::ExcludeDispatchKeyGuard guard(DispatchKey::FuncTorchBatched);
     return (input.*Func)(extra_args...);
@@ -709,10 +710,12 @@ Tensor nested_cat_batching_rule(const ITensorListRef& tensors, int64_t dim) {
   // Do a cat for each set of zipped unbound components
   const auto num_components = unbound.front().size();
   std::vector<Tensor> outputs;
+  outputs.reserve(num_components);
   for (auto i : c10::irange(num_components)) {
     std::vector<Tensor> arg_list;
-    for (auto j : c10::irange(unbound.size())) {
-      arg_list.push_back(unbound[j][i]);
+    arg_list.reserve(unbound.size());
+    for (const auto& unbound_elem : unbound) {
+      arg_list.push_back(unbound_elem[i]);
     }
     outputs.push_back(at::cat(arg_list, dim));
   }

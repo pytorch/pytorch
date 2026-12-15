@@ -3,6 +3,7 @@ import logging
 
 import torch
 from torch import Tensor
+from torch._dynamo.device_interface import get_interface_for_device
 from torch._dynamo.utils import counters, is_node_meta_valid
 from torch.fx.experimental.symbolic_shapes import (
     statically_known_false,
@@ -11,6 +12,7 @@ from torch.fx.experimental.symbolic_shapes import (
 
 from .. import config
 from ..pattern_matcher import Arg, CallFunction, Match, register_graph_pattern
+from ..utils import is_bf16x9_matmul
 from .split_cat import construct_pattern_matcher_pass
 
 
@@ -18,7 +20,8 @@ aten = torch.ops.aten
 log = logging.getLogger(__name__)
 
 # TODO: need a better strategy for decomposing mm
-# The following two constants are for CUDA device only
+# The following two constants are for devices whose DeviceInterface opts in
+# to this pass via supports_decompose_mm
 MIN_FIRST_DIMENSION_DECOMPOSITION = 10240
 MAX_OTHER_DIMENSION_DECOMPOSITION = 32
 # The following two constants are for CPU device only
@@ -52,6 +55,20 @@ def check_device(a: Tensor, b: Tensor, device="cuda") -> bool:
     return (a.device.type == b.device.type) and (b.device.type == device)
 
 
+def _supports_decompose_mm(a: Tensor, b: Tensor) -> bool:
+    """Whether a and b sit on the same device type whose DeviceInterface
+    opted in to the mm/bmm decomposition via supports_decompose_mm.
+
+    Unregistered device types are conservatively rejected.
+    """
+    if a.device.type != b.device.type:
+        return False
+    try:
+        return get_interface_for_device(a.device).supports_decompose_mm(a.device)
+    except NotImplementedError:
+        return False
+
+
 def realize_inputs(inputs: list[torch.fx.Node]):
     for inp in inputs:
         if isinstance(inp, torch.fx.node.Node):
@@ -64,11 +81,13 @@ def should_decompose_bmm(mat1, mat2) -> bool:
         mat2 = mat2.meta["val"]
     else:
         return False
-    if len(mat1.shape) != 3 or len(mat2.shape) != 3:
-        return False
-    if check_device(mat1, mat2, device="cuda") or check_device(
-        mat1, mat2, device="xpu"
+    if (
+        len(mat1.shape) != 3
+        or len(mat2.shape) != 3
+        or is_bf16x9_matmul(mat1.device.type, mat1.dtype)
     ):
+        return False
+    if _supports_decompose_mm(mat1, mat2):
         if mat1.shape[0] < min_first_dimension_decomposition:
             return False
         # 2 of m, n, k must be <= MAX_OTHER_DIMENSION_DECOMPOSITION
@@ -82,6 +101,20 @@ def should_decompose_bmm(mat1, mat2) -> bool:
             return False
         return True
     elif check_device(mat1, mat2, device="cpu"):
+        if config.post_grad_fusion_options["decompose_mm_pass"].get(
+            "bmm_skip_dynamic_shape_dim_check", False
+        ):
+            return (
+                statically_known_true(
+                    mat1.shape[1] <= cpu_max_other_dimension_decomposition
+                )
+                and statically_known_true(
+                    mat1.shape[2] <= cpu_max_other_dimension_decomposition
+                )
+                and statically_known_true(
+                    mat2.shape[2] <= cpu_max_other_dimension_decomposition
+                )
+            )
         if (
             mat1.shape[0] <= cpu_max_first_dimension_decomposition
             and mat2.shape[0] <= cpu_max_first_dimension_decomposition
@@ -104,8 +137,10 @@ def should_decompose_mm(mat1, mat2) -> bool:
             - Both matrices must be 2-dimensional.
             - If the configuration option `skip_dynamic_shape_dim_check` is False:
                 - Decomposition is only considered for statically-shaped matrices.
-                - For CUDA devices: `mat1.shape[0]` must be at least `min_first_dimension_decomposition`,
-                  and both dimensions of `mat2` must be less than `max_other_dimension_decomposition`.
+                - For GPU devices whose DeviceInterface opts in via
+                  `supports_decompose_mm`: `mat1.shape[0]` must be at least
+                  `min_first_dimension_decomposition`, and both dimensions of
+                  `mat2` must be less than `max_other_dimension_decomposition`.
                 - For CPU devices: All relevant dimensions must be less than or equal to their respective
                   CPU decomposition thresholds.
             - If `skip_dynamic_shape_dim_check` is True:
@@ -114,8 +149,9 @@ def should_decompose_mm(mat1, mat2) -> bool:
                 - The same dimension and device checks apply, but allow for dynamic/static uncertainty.
             - Returns False if any of the above conditions are not met.
     Notes:
-        - Relies on helper functions such as `is_node_meta_valid`, `check_device`, `statically_known_true`,
-          and `statically_known_false`, as well as configuration values like
+        - Relies on helper functions such as `is_node_meta_valid`, `check_device`,
+          `_supports_decompose_mm`, `statically_known_true`, and `statically_known_false`,
+          as well as configuration values like
           `min_first_dimension_decomposition`, `max_other_dimension_decomposition`, etc.
         - Designed for use in graph optimization or fusion passes where decomposing large or dynamic
           matrix multiplications can improve performance or memory usage.
@@ -125,17 +161,18 @@ def should_decompose_mm(mat1, mat2) -> bool:
         mat2 = mat2.meta["val"]
     else:
         return False
-    if len(mat1.shape) != 2 or len(mat2.shape) != 2:
+    if (
+        len(mat1.shape) != 2
+        or len(mat2.shape) != 2
+        or is_bf16x9_matmul(mat1.device.type, mat1.dtype)
+    ):
         return False
     # case 1: we skip decompose mm if the input is dynamic shape
     if not config.post_grad_fusion_options["decompose_mm_pass"].get(
         "skip_dynamic_shape_dim_check", False
     ):
         return (
-            (
-                check_device(mat1, mat2, device="cuda")
-                or check_device(mat1, mat2, device="xpu")
-            )
+            _supports_decompose_mm(mat1, mat2)
             and statically_known_true(
                 mat1.shape[0] >= min_first_dimension_decomposition
             )
@@ -156,10 +193,7 @@ def should_decompose_mm(mat1, mat2) -> bool:
     # case 2: we decompose mm if the input is dynamic shape
     else:
         return (
-            (
-                check_device(mat1, mat2, device="cuda")
-                or check_device(mat1, mat2, device="xpu")
-            )
+            _supports_decompose_mm(mat1, mat2)
             and (
                 statically_known_true(
                     mat1.shape[0] >= min_first_dimension_decomposition
@@ -241,7 +275,8 @@ def decompose_bmm(match: Match, mat1: torch.fx.Node, mat2: torch.fx.Node):
 
 
 @register_graph_pattern(
-    CallFunction(aten.addmm, Arg(), Arg(), Arg()),
+    # The matcher drops kwargs a pattern doesn't declare; pin beta/alpha to what repl computes
+    CallFunction(aten.addmm, Arg(), Arg(), Arg(), beta=1, alpha=1),
     pass_dict=construct_pattern_matcher_pass("decompose_mm_pass"),
 )
 def decompose_addmm(

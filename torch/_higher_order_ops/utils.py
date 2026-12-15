@@ -4,18 +4,28 @@ import functools
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextlib import AbstractContextManager, contextmanager, ExitStack, nullcontext
 from dataclasses import dataclass
-from typing import Any, Optional, overload, TypeVar, Union
+from typing import Any, overload, TypeVar
+from typing_extensions import ParamSpec
 
 import torch
 import torch.fx.traceback as fx_traceback
 import torch.utils._pytree as pytree
 from torch._dispatch.python import suspend_functionalization
+from torch._functorch.vmap import restore_vmap
 from torch._guards import detect_fake_mode
 from torch._higher_order_ops.schema import HopSchema
 from torch._library.fake_class_registry import FakeScriptObject
-from torch._library.opaque_object import is_opaque_type
+from torch._library.opaque_object import is_custom_class
 from torch._ops import HigherOrderOperator, OperatorBase, OpOverload
-from torch._subclasses.fake_tensor import FakeTensor
+from torch._subclasses.fake_tensor import (
+    _validate_and_convert_non_fake_tensors,
+    CppFakeTensorMode,
+    FakeTensor,
+    FakeTensorMode,
+    is_fake_tensor,
+    maybe_get_fake_mode,
+    unset_fake_temporarily,
+)
 from torch._subclasses.functional_tensor import (
     disable_functional_mode,
     FunctionalTensor,
@@ -28,11 +38,46 @@ from torch.fx.experimental.proxy_tensor import (
 from torch.fx.passes.runtime_assert import insert_deferred_runtime_asserts
 from torch.fx.passes.shape_prop import _extract_tensor_metadata, TensorMetadata
 from torch.multiprocessing.reductions import StorageWeakRef
+from torch.utils._python_dispatch import is_traceable_wrapper_subclass
 
 
 @dataclass
 class UnsupportedAliasMutationException(RuntimeError):
     reason: str
+
+
+def _fake_mode_handler(handler):
+    """Adapt a HOP mode handler to DispatchKey.Fake.
+
+    Pass the active mode or the first input's mode with the fake mode slot
+    unset. Input modes are not entered; the handler controls mode entry.
+    Restore an active mode when the handler returns or raises.
+    """
+
+    @torch._disable_dynamo
+    @functools.wraps(handler)
+    def impl(*args, **kwargs):
+        with unset_fake_temporarily() as mode:
+            if mode is None:
+                for arg in pytree.arg_tree_leaves(*args, **kwargs):
+                    mode = maybe_get_fake_mode(arg)
+                    if mode is not None:
+                        break
+            if mode is None:
+                raise AssertionError("No fake mode found for higher-order operator")
+            return handler(mode, *args, **kwargs)
+
+    return impl
+
+
+def _find_or_create_fake_mode() -> FakeTensorMode | CppFakeTensorMode:
+    from torch.fx.experimental.symbolic_shapes import ShapeEnv
+
+    fake_mode = detect_fake_mode()
+    if fake_mode is None:
+        fake_mode = FakeTensorMode(shape_env=ShapeEnv())
+
+    return fake_mode
 
 
 def autograd_not_implemented_inner(
@@ -96,10 +141,128 @@ def _maybe_run_with_interpreter(fn):
     return maybe_interpreted_fn
 
 
+def _move_batch_dims_to_last_for_scan(unbatched_args, in_dims):
+    # Parks the batch dim on the last axis so it never collides with the scan
+    # dim (0). The -1 convention here is a scan/associative_scan contract, not a
+    # general vmap one: both scan batch rules rely on the scan dim being 0.
+    return pytree.tree_map(
+        lambda x, bdim: x.movedim(bdim, -1) if bdim is not None else x,
+        unbatched_args,
+        in_dims,
+    )
+
+
+def _batch_dims_as_last_for_scan(in_dims):
+    # Flat markers matching _move_batch_dims_to_last_for_scan: -1 where batched, else None.
+    # Encodes the same scan-specific last-axis convention described there.
+    return tuple(
+        -1 if bdim is not None else None for bdim in pytree.tree_leaves(in_dims)
+    )
+
+
+class _VmapCombineFnWrapper:
+    """Re-vmaps a scan/associative_scan combine_fn for use inside a scan batch rule.
+
+    The wrapper re-applies vmap to ``combine_fn`` with the batch dim parked on the
+    last axis (the scan-specific convention, see ``_move_batch_dims_to_last_for_scan``) so it
+    cannot collide with the scan dim (0). It is constructed with a fixed ``in_dims``
+    and passed as the combine_fn to the underlying HOP.
+
+    Contract for callers:
+      - ``in_dims`` are the flat, last-axis batch-dim markers for the combine_fn's
+        positional arguments, and are held fixed for the wrapper's lifetime.
+      - ``out_dims`` is ``None`` until ``__call__`` runs at least once, and only then
+        holds the flat per-output markers aligned to the op's flat outputs. Because a
+        scan HOP may not invoke the combine_fn at all (e.g. scan length < 2), a caller
+        MUST check for ``out_dims is None`` and decide the fallback itself:
+        ``associative_scan_batch_rule`` falls back to the xs batch dims (the op is a
+        no-op so outputs alias xs), while ``scan_batch_rule`` asserts the op always
+        runs. The consistency check below guards ``out_dims`` stability across steps,
+        not ``in_dims`` correctness.
+      - ``expected_out_dims`` (optional): the batch-dim markers the caller assumes the
+        combine_fn outputs will carry. ``generic_associative_scan`` feeds combine_fn
+        outputs back as the left-hand arguments on later recursion levels, reusing the
+        fixed ``in_dims``; that is only valid if the outputs keep the same batchedness
+        as those inputs. When the outputs diverge (e.g. batched additional_inputs with
+        unbatched xs), the stale markers would silently reinterpret a batch axis as
+        data. Passing ``expected_out_dims`` makes the wrapper raise a clear error on
+        the first call instead, before the divergence corrupts a later level.
+      - ``__call__`` runs a GraphModule ``combine_fn`` through an interpreter, so
+        re-traced nodes keep their meta (annotate regions, recompute tags).
+        ``create_hop_joint_graph`` relies on this when scan runs under vmap.
+    """
+
+    def __init__(
+        self,
+        combine_fn: Callable[..., Any],
+        in_dims: tuple[Any, ...],
+        batch_size: int,
+        randomness: str,
+        expected_out_dims: tuple[Any, ...] | None = None,
+        op_name: str = "associative_scan",
+    ) -> None:
+        self.combine_fn = combine_fn
+        self.in_dims = in_dims
+        self.batch_size = batch_size
+        self.randomness = randomness
+        self.expected_out_dims = expected_out_dims
+        self.op_name = op_name
+        self.out_dims: tuple[Any, ...] | None = None
+
+    def __call__(self, *args: Any) -> Any:
+        outputs, per_slice_out_dims = restore_vmap(
+            _maybe_run_with_interpreter(self.combine_fn),
+            self.in_dims,
+            self.batch_size,
+            self.randomness,
+        )(*args)
+        outputs = pytree.tree_map(
+            lambda out, bdim: out.movedim(bdim, -1) if bdim is not None else out,
+            outputs,
+            per_slice_out_dims,
+        )
+        out_dims = _batch_dims_as_last_for_scan(per_slice_out_dims)
+        if self.expected_out_dims is not None and out_dims != self.expected_out_dims:
+            raise RuntimeError(
+                f"{self.op_name} under vmap requires the combine_fn outputs to keep "
+                "the same batched arguments as its xs inputs, because the outputs are "
+                "fed back as inputs on later scan levels. Here they diverge (e.g. "
+                "batched additional_inputs with unbatched xs, or a pytree where an "
+                "output leaf becomes batched via another leaf): expected output batch "
+                f"dims {self.expected_out_dims} but got {out_dims}."
+            )
+        if self.out_dims is not None and out_dims != self.out_dims:
+            raise AssertionError(
+                "combine_fn produced inconsistent output batch dims across scan "
+                f"steps: {self.out_dims} then {out_dims}"
+            )
+        self.out_dims = out_dims
+        return outputs
+
+
+def _hop_compile_and_call(fn, args, kwargs=None):
+    """Compile and call fn with fullgraph=True for HOP eager execution.
+
+    Pre-activates the fullgraph counter so that compile_wrapper treats this as
+    a nested compile.  This avoids erroring when a non-infra dispatch mode
+    causes the frame to be skipped — the function still executes eagerly within
+    compile_wrapper and returns normally.
+    """
+    from torch._dynamo.eval_frame import set_fullgraph_compiled_frame_count
+
+    with setup_compilation_env() as backend:
+        old_count = set_fullgraph_compiled_frame_count(0)
+        try:
+            return torch.compile(fn, backend=backend, fullgraph=True)(
+                *args, **(kwargs or {})
+            )
+        finally:
+            set_fullgraph_compiled_frame_count(old_count)
+
+
 def _maybe_compile_and_run_fn(fn, *args):
     if not torch.compiler.is_dynamo_compiling():
-        with setup_compilation_env() as backend:  # type: ignore[attr-defined]
-            return torch.compile(fn, backend=backend, fullgraph=True)(*args)
+        return _hop_compile_and_call(fn, args)
     else:
         return fn(*args)
 
@@ -157,19 +320,19 @@ def _maybe_reenter_make_fx(fn, subgraph_decomp_table=None):
 
 
 def check_meta_consistency(
-    lhs_list: list[Union[torch.Tensor, torch.SymInt, int]],
-    rhs_list: list[Union[torch.Tensor, torch.SymInt, int]],
+    lhs_list: list[torch.Tensor | torch.SymInt | int],
+    rhs_list: list[torch.Tensor | torch.SymInt | int],
     lhs_name: str,
     rhs_name: str,
     include_contiguity: bool = True,
 ) -> None:
     def diff_meta_pairs(
-        lhs_list: list[Union[torch.Tensor, torch.SymInt, int]],
-        rhs_list: list[Union[torch.Tensor, torch.SymInt, int]],
+        lhs_list: list[torch.Tensor | torch.SymInt | int],
+        rhs_list: list[torch.Tensor | torch.SymInt | int],
     ) -> list[str]:
         def diff_meta(
-            lhs: Union[torch.Tensor, torch.SymInt, int],
-            rhs: Union[torch.Tensor, torch.SymInt, int],
+            lhs: torch.Tensor | torch.SymInt | int,
+            rhs: torch.Tensor | torch.SymInt | int,
         ) -> str:
             if isinstance(lhs, torch.Tensor) and isinstance(rhs, torch.Tensor):
                 return ", ".join(
@@ -202,8 +365,8 @@ def check_meta_consistency(
 
         # Manually check the device of lhs and rhs as this field is currently not part of TensorMetadata
         def diff_device(
-            lhs: Union[torch.Tensor, torch.SymInt, int],
-            rhs: Union[torch.Tensor, torch.SymInt, int],
+            lhs: torch.Tensor | torch.SymInt | int,
+            rhs: torch.Tensor | torch.SymInt | int,
         ) -> str:
             if isinstance(lhs, torch.Tensor) and isinstance(rhs, torch.Tensor):
                 if (
@@ -285,34 +448,39 @@ def setup_compilation_env():
 
 @contextmanager
 def _set_compilation_env():
-    _old_is_tracing = torch.fx._symbolic_trace._is_fx_tracing_flag
+    _old_is_tracing = torch.fx._symbolic_trace._get_is_fx_tracing()
     _old_allow_empty_graphs = torch._dynamo.config.allow_empty_graphs
     _old_capture_scalar_outputs = torch._dynamo.config.capture_scalar_outputs
     # The issue is tracked in https://github.com/pytorch/pytorch/issues/144360: when dynamo finds
     # the top-level frame produces no graph, the default behavior is to fallback to eager.
     # Then when it encounters an inner function, it will try to trace that function again, which is unnecessary.
-    # For while_loop, during inspecting the inner call, we trace into the python dispathcer
+    # For while_loop, during inspecting the inner call, we trace into the python dispatcher
     # logic, which is not tracable as of today. So the proper fix can be either 1. allow dispatch
     # logic to be dynamo tracable or 2. fixing https://github.com/pytorch/pytorch/issues/144360.
     # but it exposes some bugs in existing tests so we have to have a temporary flag to control
     # the behavior, which allows dynamo to store an empty graph for a frame without falling back to eager
     try:
-        # We need to turn off the is_fx_tracing_flag. Remove this flag check from dyanmo
+        # We need to turn off the is_fx_tracing_flag. Remove this flag check from dynamo
         # once we are confident fx tracing works with dynamo.
-        torch.fx._symbolic_trace._is_fx_tracing_flag = False
+        torch.fx._symbolic_trace._set_is_fx_tracing(False)
         # pyrefly: ignore [bad-assignment]
         torch._dynamo.config.allow_empty_graphs = True
         torch._dynamo.config.capture_scalar_outputs = True
         yield
     finally:
-        torch.fx._symbolic_trace._is_fx_tracing_flag = _old_is_tracing
+        torch.fx._symbolic_trace._set_is_fx_tracing(_old_is_tracing)
         torch._dynamo.config.allow_empty_graphs = _old_allow_empty_graphs
         torch._dynamo.config.capture_scalar_outputs = _old_capture_scalar_outputs
 
 
 # The invariant here is that we always trace the branch with fake tensor
 def _maybe_fake_tracing(fn, inputs: list[Any], pre_dispatch):
-    fake_mode_det = detect_fake_mode(inputs)
+    fake_mode_det = None
+    for inp in pytree.tree_leaves(inputs):
+        if is_fake_tensor(inp):
+            fake_mode_det = maybe_get_fake_mode(inp)
+            break
+
     fake_mode: AbstractContextManager = nullcontext()
     tracing_mode = "fake"
     if fake_mode_det is not None:
@@ -389,7 +557,9 @@ def _has_potential_branch_input_mutation(gm, inputs, pre_dispatch=False):
     return len(inp_mutation) > 0
 
 
-def has_potential_input_alias_or_mutation(gm, inputs, pre_dispatch=False):
+def has_potential_input_alias_or_mutation(
+    gm, inputs, pre_dispatch=False, *, allow_input_input_aliasing=False
+):
     (
         (
             inp_inp_alias_map,
@@ -401,7 +571,7 @@ def has_potential_input_alias_or_mutation(gm, inputs, pre_dispatch=False):
     return (
         any(
             (
-                len(inp_inp_alias_map) > 0,
+                len(inp_inp_alias_map) > 0 and not allow_input_input_aliasing,
                 len(inp_out_alias_map) > 0,
                 len(out_out_alias_map) > 0,
             )
@@ -414,7 +584,7 @@ def _collect_fake_inputs(inputs):
     from torch._subclasses.fake_tensor import FakeTensor
 
     # Get the example values of the inputs.
-    inputs_fake: list[Union[FakeTensor, torch.Tensor, int]] = []
+    inputs_fake: list[FakeTensor | torch.Tensor | int] = []
     for inp in inputs:
         if isinstance(inp, (torch.fx.proxy.Proxy, torch.fx.node.Node)):
             inp = inp.node if isinstance(inp, torch.fx.proxy.Proxy) else inp
@@ -430,14 +600,24 @@ def _collect_fake_inputs(inputs):
                             val
                         ) or torch._C._functorch.is_functionaltensor(val):
                             val = torch._C._functorch.get_unwrapped(val)
-                        if not isinstance(val, FakeTensor):
+                        if not is_fake_tensor(val):
                             raise AssertionError(
                                 f"Expected FakeTensor after unwrapping, got {type(val)}"
                             )
                         inputs_fake.append(val)
+                    elif is_traceable_wrapper_subclass(val):
+                        for attr_name in val.__tensor_flatten__()[0]:
+                            unwrapped_input = getattr(val, attr_name)
+                            if not isinstance(unwrapped_input, torch.Tensor):
+                                continue
+                            if not is_fake_tensor(unwrapped_input):
+                                raise AssertionError(
+                                    f"Expected FakeTensor after unwrapping, got {type(unwrapped_input)}"
+                                )
+                            inputs_fake.append(unwrapped_input)
                     else:
                         # This is the standard case of a TensorVariable
-                        if not isinstance(val, FakeTensor):
+                        if not is_fake_tensor(val):
                             raise AssertionError(
                                 f"Expected FakeTensor, got {type(val)}"
                             )
@@ -456,14 +636,43 @@ def _collect_fake_inputs(inputs):
     return inputs_fake
 
 
-def _check_alias_and_mutation(graph_module, inputs_fake, name, pre_dispatch):
+def _check_alias(
+    graph_module, inputs_fake, name, pre_dispatch, *, allow_input_input_aliasing=False
+):
+    """Raise for aliasing that auto-functionalization does not repair.
+
+    The aliasing half of :func:`_check_alias_and_mutation`, which that path cannot use
+    because it rejects input mutation as well, minus the one case auto-functionalization
+    makes safe: an output aliasing a *mutated* input aliases the clone functionalization
+    inserts for that base, not the caller's tensor.  An output aliasing an input that is
+    not mutated gets no such clone, so its address stays undefined.
+    """
+    (
+        (inp_inp_alias_map, inp_out_alias_map, out_out_alias_map),
+        inp_mutation,
+    ) = potential_input_alias_or_mutation(graph_module, inputs_fake, pre_dispatch)
+    mutated = set(inp_mutation)
+    if (
+        (len(inp_inp_alias_map) > 0 and not allow_input_input_aliasing)
+        or any(inp not in mutated for inp in inp_out_alias_map)
+        or len(out_out_alias_map) > 0
+    ):
+        raise RuntimeError(f"{name} might be aliasing the input or the output!")
+
+
+def _check_alias_and_mutation(
+    graph_module, inputs_fake, name, pre_dispatch, *, allow_input_input_aliasing=False
+):
     aliases, inp_mutation = has_potential_input_alias_or_mutation(
-        graph_module, inputs_fake, pre_dispatch=pre_dispatch
+        graph_module,
+        inputs_fake,
+        pre_dispatch=pre_dispatch,
+        allow_input_input_aliasing=allow_input_input_aliasing,
     )
     if aliases:
-        raise RuntimeError(f"{name} might be aliasing the input or the output!")  # noqa: F541
+        raise RuntimeError(f"{name} might be aliasing the input or the output!")
     if inp_mutation:
-        raise RuntimeError(f"{name} might be modifying the input!")  # noqa: F541
+        raise RuntimeError(f"{name} might be modifying the input!")
 
 
 def unique_graph_id(proxy_mode, prefix):
@@ -537,11 +746,24 @@ def clone_outputs_aliasing_inputs(args):
     return maybe_clone
 
 
+def query_requires_grad(t: torch.Tensor) -> bool:
+    """requires_grad of ``t``, looking through a functional wrapper.
+
+    A FunctionalTensor does not carry the autograd metadata of the tensor it
+    wraps, so asking it directly reports False for something that does require
+    grad. This matters when the joint is traced with functionalization active.
+    """
+    if torch._is_functional_tensor(t):
+        t = torch._from_functional_tensor(t)
+    return t.requires_grad
+
+
 def prepare_fw_with_masks(fn):
     def fw_with_masks(*args):
         fw_out = fn(*args)
         return fw_out, [
-            bool(isinstance(ret, torch.Tensor) and ret.requires_grad) for ret in fw_out
+            bool(isinstance(ret, torch.Tensor) and query_requires_grad(ret))
+            for ret in fw_out
         ]
 
     return fw_with_masks
@@ -563,12 +785,7 @@ def prepare_fw_with_masks_all_requires_grad(fn):
                 fw_out,
             )
 
-        def _query_requires_grad(t: torch.Tensor) -> bool:
-            if torch._is_functional_tensor(t):
-                t = torch._from_functional_tensor(t)
-            return t.requires_grad
-
-        return fw_out, pytree.tree_map_only(torch.Tensor, _query_requires_grad, fw_out)
+        return fw_out, pytree.tree_map_only(torch.Tensor, query_requires_grad, fw_out)
 
     return fw_with_masks
 
@@ -599,14 +816,20 @@ def unmask_none_gradients(grads, operands):
 
 
 def _maybe_fake_prop_ignore_unbacked(fn, args):
-    with ExitStack() as ctx_stack:
-        if (fake_mode := detect_fake_mode(args)) is not None:
-            ctx_stack.enter_context(fake_mode)
-            if fake_mode.shape_env is not None:
-                ctx_stack.enter_context(
-                    fake_mode.shape_env.ignore_fresh_unbacked_symbols()
-                )
-        return fn(*args)
+    with suspend_functionalization(), disable_functional_mode():
+        with disable_proxy_modes_tracing():
+            unfunc_args = [_from_fun(arg) for arg in args]
+        with ExitStack() as ctx_stack:
+            ctx_stack.enter_context(
+                torch.utils._python_dispatch._disable_current_modes()
+            )
+            if (fake_mode := detect_fake_mode(unfunc_args)) is not None:
+                ctx_stack.enter_context(fake_mode)
+                if fake_mode.shape_env is not None:
+                    ctx_stack.enter_context(
+                        fake_mode.shape_env.ignore_fresh_unbacked_symbols()
+                    )
+            return fn(*unfunc_args)
 
 
 def redirect_to_mode(hop: OperatorBase, mode):
@@ -754,7 +977,7 @@ def _stack_pytree(pytrees):
 def save_values_for_backward(ctx, args):
     if not all(
         isinstance(arg, (torch.Tensor, torch.SymInt, int, type(None), FakeScriptObject))
-        or is_opaque_type(type(arg))
+        or is_custom_class(type(arg))
         for arg in args
     ):
         raise AssertionError(f"Invalid arg types in {args}")
@@ -862,8 +1085,13 @@ def create_bw_fn(
     )
     n_primals = len(args)
 
+    # Interpret graph modules so re-traced nodes keep their meta (e.g. annotate
+    # tags, stack_trace, recompute). A plain function sets its meta again when
+    # re-run. Wrappers that hold a GraphModule must interpret that graph
+    # themselves; this only wraps a GraphModule, it does not look inside them.
     bw_fn = create_joint(
-        prepare_fw_with_masks_all_requires_grad(fn), aot_config=dummy_aot_config
+        prepare_fw_with_masks_all_requires_grad(_maybe_run_with_interpreter(fn)),
+        aot_config=dummy_aot_config,
     )
 
     def flat_fn(*args_and_grad_outs):
@@ -906,8 +1134,15 @@ def get_dummy_aot_autograd_config():
     )
 
 
-# Slices off the first element of a given dimension
+# Slices off the first element of a given dimension. Used to build a
+# representative single slice for subgraph tracing of control-flow ops.
+# When `dim` has size 0 (e.g. a zero-length scan) there is no real slice to
+# take, so return an uninitialized tensor with `dim` removed.
 def first_slice_copy(t: torch.Tensor, dim: int = 0) -> torch.Tensor:
+    if t.shape[dim] == 0:
+        shape = list(t.shape)
+        del shape[dim]
+        return t.new_zeros(shape)
     return torch.select_copy(t, dim, 0)
 
 
@@ -917,7 +1152,7 @@ def get_tensor_mask(tensor_list: Iterable[Any]) -> list[bool]:
 
 
 def mask_list(
-    mask: list[bool], inp: list[Any], other: Optional[list[Any]] = None
+    mask: list[bool], inp: list[Any], other: list[Any] | None = None
 ) -> list[Any]:
     # Masks elements on an `inp` list.
     # If other is None, then the elements of the `inp` list where the mask is False are removed
@@ -977,13 +1212,27 @@ def diff_tensor_meta(
 #      to support int arguments. In the eager run case, we re-trace the subgraph in AutogradKey, so inner
 #      hops may receive int inputs from the shape of outer tensor inputs.
 #      However, CompositeExplicitAutograd won't receive SymInt inputs because it only accepts real tensor inputs.
-def validate_subgraph_args_types(lifted_args: Union[tuple[Any, ...], list[Any]]):
-    allowed_types = (torch.Tensor, int, torch.SymInt)
+def validate_subgraph_args_types(
+    lifted_args: tuple[Any, ...] | list[Any],
+    extra_allowed_types: tuple[type, ...] = (),
+    *,
+    is_allowed: Callable[[Any], bool] | None = None,
+    hop_name: str | None = None,
+):
+    """Check that ``lifted_args`` are of ``allowed_types`` below, or of
+    ``extra_allowed_types``, or pass ``is_allowed``. ``hop_name`` names the HOP
+    in the error."""
+    # Proxy: symbolic re-tracing replays calls with proxies, e.g. when a
+    # cached GraphModule is unpickled (_deserialize_graph_module).
+    allowed_types = (torch.Tensor, int, torch.SymInt, torch.fx.Proxy)
+    allowed_types += extra_allowed_types
     if not all(
-        isinstance(arg, (torch.Tensor, int, torch.SymInt)) for arg in lifted_args
+        isinstance(arg, allowed_types) or (is_allowed is not None and is_allowed(arg))
+        for arg in lifted_args
     ):
+        prefix = f"{hop_name} operands " if hop_name else ""
         raise AssertionError(
-            f"{lifted_args} can only be of {allowed_types} but got {tuple(type(arg) for arg in lifted_args)}"
+            f"{prefix}{lifted_args} can only be of {allowed_types} but got {tuple(type(arg) for arg in lifted_args)}"
         )
 
 
@@ -1007,6 +1256,21 @@ def _tensor_storage(t) -> StorageWeakRef:
     return StorageWeakRef(t._typed_storage())
 
 
+def _get_example_value(n):
+    if not isinstance(n, torch.fx.Node):
+        return n
+    if "val" in n.meta:
+        return n.meta["val"]
+    if "example_value" in n.meta:
+        return n.meta["example_value"]
+    return None
+
+
+def get_graph_output_example_values(gm: torch.fx.GraphModule) -> list[Any]:
+    output_node = gm.graph.find_nodes(op="output")[0]
+    return [_get_example_value(n) for n in pytree.tree_flatten(output_node.args[0])[0]]
+
+
 def check_input_alias_and_mutation_return_outputs(
     gm: torch.fx.GraphModule,
 ) -> tuple[
@@ -1014,23 +1278,14 @@ def check_input_alias_and_mutation_return_outputs(
     dict[int, int],
     dict[int, int],
     list[int],
-    Union[tuple[Any, ...], list[Any]],
+    tuple[Any, ...] | list[Any],
 ]:
-    def _get_example_value(n):
-        if not isinstance(n, torch.fx.Node):
-            return n
-        else:
-            return n.meta["val"] if "val" in n.meta else n.meta["example_value"]
-
     fake_args = [
         _get_example_value(n)
         for n in gm.graph.find_nodes(op="placeholder")
         if isinstance(n, torch.fx.Node) and "val" in n.meta
     ]
-    outputs = [
-        _get_example_value(n)
-        for n in pytree.tree_flatten(gm.graph.find_nodes(op="output")[0].args[0])[0]
-    ]
+    outputs = get_graph_output_example_values(gm)
 
     # We need to analyze the original fake_args to detect
     # inp-inp alias.
@@ -1064,8 +1319,10 @@ def check_input_alias_and_mutation_return_outputs(
         if node.op == "call_function" and isinstance(
             node.target, torch._ops.OpOverload
         ):
-            for arg_node, arg_schema in zip(node.args, node.target._schema.arguments):
-                if arg_schema.is_write:
+            for arg, arg_schema in zip(node.args, node.target._schema.arguments):
+                if not arg_schema.is_write:
+                    continue
+                for arg_node in pytree.tree_leaves(arg):
                     arg_val = _get_example_value(arg_node)
                     if not isinstance(arg_val, torch.Tensor):
                         raise AssertionError(
@@ -1085,23 +1342,37 @@ def check_input_alias_and_mutation_return_outputs(
 
 registered_hop_fake_fns: dict[torch._ops.OpOverload, Callable] = {}
 
+# Set skip_cache=True for HOPs that should not be cached in FakeTensorMode
+# (previously these ops were registered with .py_impl(FakeTensorMode)) and
+# were never cached so we are just preserving original behaviour
+hops_that_skip_faketensor_cache: set[torch._ops.OpOverload] = set()
+
 
 F = TypeVar("F", bound=Callable)
+_P = ParamSpec("_P")
 
 
 @overload
-def register_fake(hop, fn: None = None) -> Callable[[F], F]: ...
+def register_fake(
+    hop, fn: None = None, *, skip_cache: bool = ...
+) -> Callable[[F], F]: ...
 
 
 @overload
-def register_fake(hop, fn: F) -> F: ...
+def register_fake(hop, fn: F, *, skip_cache: bool = ...) -> F: ...
 
 
-def register_fake(hop, fn=None):
+def register_fake(hop, fn=None, *, skip_cache=False):
     """
     Register a fake function for a HOP. This is conceptually equivalent of the
-    register_fake utility for the custom ops. The registered function is called
-    inside the fake_tensor _dispatch_impl.
+    register_fake utility for the custom ops. Install both a FakeTensorMode
+    handler and a DispatchKey.Fake kernel, which call the function with the
+    fake mode active.
+
+    Set skip_cache=True to keep a HOP's fake output out of the FakeTensorMode
+    cache -- either to preserve the historical uncached behavior of
+    py_impl(FakeTensorMode), or because its outputs alias in ways the cache
+    cannot reconstruct (e.g. auto_functionalized).
     """
     if hop in registered_hop_fake_fns:
         raise AssertionError(f"hop {hop} already registered in registered_hop_fake_fns")
@@ -1111,7 +1382,29 @@ def register_fake(hop, fn=None):
 
         redirect_to_mode(hop, FakeTensorMode)
 
+        @hop.py_impl(torch._C.DispatchKey.Fake)
+        @_fake_mode_handler
+        def cpp_fake_tensor_mode(mode, *args, **kwargs):
+            flat_args, args_spec = pytree.tree_flatten((args, kwargs))
+            flat_args, _ = _validate_and_convert_non_fake_tensors(
+                mode,
+                hop,
+                mode.fake_tensor_converter,
+                flat_args,
+                args_spec,
+            )
+            args, kwargs = pytree.tree_unflatten(flat_args, args_spec)
+            ignore_unbacked = (
+                contextlib.nullcontext()
+                if mode.shape_env is None
+                else mode.shape_env.ignore_fresh_unbacked_symbols()
+            )
+            with mode, ignore_unbacked:
+                return func(*args, **kwargs)
+
         registered_hop_fake_fns[hop] = func
+        if skip_cache:
+            hops_that_skip_faketensor_cache.add(hop)
         return func
 
     if fn is None:
@@ -1119,39 +1412,76 @@ def register_fake(hop, fn=None):
     return register(fn)
 
 
-class FunctionalizeCtxWrapper:
+class SubgraphCallableWrapper:
     """
-    This is a dummy wrapper to facilitate fake tensor caching.
+    Wraps a callable while preserving the original subgraph identity for
+    fake tensor caching. Without this, passing a plain closure to
+    invoke_subgraph would bypass the dispatch cache entirely.
+    """
 
-    For AOT Dispatcher metadata collection pass, HOPs go from functionalization
-    key to fake tensor key. The functionalization key wraps the subgraphs in a
-    function, which changes from call to call even though the subgraph might
-    still be same.
+    def __init__(self, fn, subgraph):
+        self.fn = fn
+        self.subgraph = subgraph
+        self._boxed_call = getattr(subgraph, "_boxed_call", False)
 
-    To enable fake tensor caching, we just wrap the ctx and subgraph in this
-    class and then use the subgraph as the hash.
+    def __hash__(self):
+        return id(self.subgraph)
+
+    def __call__(self, *args, **kwargs):
+        return self.fn(*args, **kwargs)
+
+
+class FunctionalizeCtxWrapper(SubgraphCallableWrapper):
+    """Functionalizes a subgraph and optionally returns selected input updates.
+
+    Each update is a new tensor; the original input is not mutated.
     """
 
     # Prevents PYTORCH_TEST_WITH_DYNAMO=1 test failures
     @torch._disable_dynamo
-    def __init__(self, ctx, subgraph):
+    def __init__(self, ctx, subgraph, mutated_input_indices=()):
+        super().__init__(subgraph, subgraph)
         self.ctx = ctx
-        self.subgraph = subgraph
-
-    def __hash__(self):
-        return id(self.subgraph)
+        self.mutated_input_indices = mutated_input_indices
 
     def __repr__(self):
         return f"FunctionalizeCtxWrapper on subgraph {self.subgraph})"
 
     def __call__(self, *args, **kwargs):
+        def append_mutated_inputs(fn):
+            if not self.mutated_input_indices:
+                return fn
+
+            def wrapped(*args, **kwargs):
+                inputs = args[0] if self._boxed_call else args
+                # Snapshot before a boxed GraphModule clears its input list.
+                mutated_inputs = tuple(inputs[i] for i in self.mutated_input_indices)
+                # Dynamo normalizes invoke_subgraph outputs to tuples.
+                return (*fn(*args, **kwargs), *mutated_inputs)
+
+            return wrapped
+
         if isinstance(self.subgraph, torch.fx.GraphModule):
-            # Running graph with interpreter is needed for propagating the stack_trace
-            with fx_traceback.preserve_node_meta():
-                return self.ctx.functionalize(torch.fx.Interpreter(self.subgraph).run)(
-                    *args, **kwargs
+            if self._boxed_call:
+                # Not all callers respect _boxed_call (e.g. reenter_make_fx).
+                functionalized = self.ctx.functionalize(
+                    append_mutated_inputs(self.subgraph)
                 )
-        return self.ctx.functionalize(self.subgraph)(*args, **kwargs)
+                if len(args) == 1 and isinstance(args[0], list):
+                    return functionalized(args[0])
+                return functionalized(list(args))
+            else:
+                # Running graph with interpreter is needed for propagating the stack_trace
+                with fx_traceback.preserve_node_meta():
+                    return self.ctx.functionalize(
+                        append_mutated_inputs(torch.fx.Interpreter(self.subgraph).run)
+                    )(*args, **kwargs)
+        functionalized = self.ctx.functionalize(append_mutated_inputs(self.subgraph))
+        if self._boxed_call:
+            if len(args) == 1 and isinstance(args[0], list):
+                return functionalized(args[0])
+            return functionalized(list(args))
+        return functionalized(*args, **kwargs)
 
 
 # A wrapper over HigherOrderOperator that also carries its schema
@@ -1174,7 +1504,7 @@ class HopInstance:
 # This call_op can be used to call a HopInstance with
 # flat args and kwargs. We need to make use of the hop's schema's tree_spec
 # to unflatten the args and kwargs before calling the hop.
-def call_op(op: Union[OpOverload, HopInstance], args, kwargs):
+def call_op(op: OpOverload | HopInstance, args, kwargs):
     if isinstance(op, OpOverload):
         return op(*args, **kwargs)
 
@@ -1212,10 +1542,10 @@ def call_op(op: Union[OpOverload, HopInstance], args, kwargs):
 def materialize_as_graph(
     fn: Callable,
     args: tuple[Any, ...],
-    include_key_set: Optional[torch._C.DispatchKeySet] = None,
-    exclude_key_set: Optional[torch._C.DispatchKeySet] = None,
+    include_key_set: torch._C.DispatchKeySet | None = None,
+    exclude_key_set: torch._C.DispatchKeySet | None = None,
     force_enable_grad=False,
-    subgraph_decomp_table: Optional[Mapping[OpOverload, Callable]] = None,
+    subgraph_decomp_table: Mapping[OpOverload, Callable] | None = None,
 ) -> torch.fx.GraphModule:
     if include_key_set is None:
         include_key_set = torch._C._dispatch_tls_local_include_set()
@@ -1224,25 +1554,31 @@ def materialize_as_graph(
 
     @torch._dynamo.disable(recursive=True, reason=None)
     def _materialize_as_graph_inner():
+        from torch._guards import active_fake_mode
+        from torch.fx.experimental.proxy_tensor import _CURRENT_MAKE_FX_TRACER
+
         with suspend_functionalization(), disable_functional_mode():
-            with disable_proxy_modes_tracing():
-                unfunc_t = [_from_fun(arg) for arg in args]
+            fake_mode = None
+            if _CURRENT_MAKE_FX_TRACER is not None:
+                fake_mode = _CURRENT_MAKE_FX_TRACER.fake_tensor_mode
+            if fake_mode is None:
+                fake_mode = active_fake_mode()
 
             with contextlib.ExitStack() as stack:
                 stack.enter_context(
                     torch.utils._python_dispatch._disable_current_modes()
                 )
+                if fake_mode is not None:
+                    stack.enter_context(fake_mode)
+
+                with disable_proxy_modes_tracing():
+                    unfunc_t = [_from_fun(arg) for arg in args]
+
                 stack.enter_context(
                     torch._C._ForceDispatchKeyGuard(include_key_set, exclude_key_set),
                 )
                 if force_enable_grad:
                     stack.enter_context(torch.enable_grad())
-                # fake_mode is needed because parent tracer's fake_mode might
-                # be None but the associated inputs have fake mode or there
-                # is a global tracing context with fake mode. We nneed to
-                # make sure the fake mode when tracing subgraph is consistent.
-                if fake_mode := detect_fake_mode(unfunc_t):
-                    stack.enter_context(fake_mode)
                 return _maybe_reenter_make_fx(
                     fn, subgraph_decomp_table=subgraph_decomp_table
                 )(*unfunc_t)
@@ -1326,7 +1662,7 @@ def _has_gen_schema(op: HigherOrderOperator):
     )
 
 
-def filter_with_masks(data: list[Optional[torch.Tensor]], masks: list[bool]):
+def filter_with_masks(data: list[torch.Tensor | None], masks: list[bool]):
     if len(data) != len(masks):
         raise AssertionError(
             f"data length ({len(data)}) != masks length ({len(masks)})"
@@ -1334,6 +1670,40 @@ def filter_with_masks(data: list[Optional[torch.Tensor]], masks: list[bool]):
     return [item for item, keep in zip(data, masks) if keep]
 
 
-def fill_none_with_masks(data: list[Optional[torch.Tensor]], masks: list[bool]):
+def fill_none_with_masks(data: list[torch.Tensor | None], masks: list[bool]):
     data_iter = iter(data)
     return [next(data_iter) if kept else None for kept in masks]
+
+
+def create_fn_remove_none(
+    fn: Callable[_P, Any],
+) -> tuple[Callable[_P, list[torch.Tensor]], list[bool]]:
+    """Wrap ``fn`` so its non-Tensor output leaves are dropped, and expose the
+    mask of which leaves survived.
+
+    Returns ``(wrapped, mask)``:
+      - ``wrapped(*args)`` calls ``fn(*args)``, flattens the pytree result and
+        returns only its Tensor leaves as a list.
+      - ``mask`` is a list populated whenever ``wrapped`` runs -- one bool per
+        leaf, ``True`` where the leaf is a Tensor. Callers should read it
+        AFTER invoking ``wrapped`` (typically indirectly via
+        ``materialize_as_graph``), then pass it to ``fill_none_with_masks``
+        to reconstruct the full output with ``None`` at the dropped slots.
+
+    Used in HOP autograd impls in two places:
+      - Around a forward branch that may return non-Tensor leaves (None,
+        int/SymInt), so ``create_bw_fn``'s joint sees a tensor-only signature.
+      - Around the resulting backward joint whose grad list contains ``None``
+        at non-differentiable input slots, so the materialized ``GraphModule``
+        returns a uniform Tensor list.
+    """
+    mask: list[bool] = []
+
+    @functools.wraps(fn)
+    def wrapped(*args, **kwargs):
+        leaves = pytree.tree_leaves(fn(*args, **kwargs))
+        mask.clear()
+        mask.extend(isinstance(o, torch.Tensor) for o in leaves)
+        return filter_with_masks(leaves, mask)
+
+    return wrapped, mask

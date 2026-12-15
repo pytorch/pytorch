@@ -8,10 +8,13 @@ compiled backends to get the best of both worlds: usability and performance. Thi
 seamlessly optimize PyTorch programs, including those using modern Python features.
 """
 
+import sys
+
 import torch
 
 from . import (
     aot_compile,
+    bytecode_debugger,
     config,
     convert_frame,
     eval_frame,
@@ -23,6 +26,7 @@ from .callback import callback_handler, on_compile_end, on_compile_start
 from .code_context import code_context
 from .convert_frame import replay
 from .decorators import (
+    allow_c_slot,
     allow_in_graph,
     assume_constant_result,
     disable,
@@ -38,6 +42,8 @@ from .decorators import (
     mark_static_address,
     maybe_mark_dynamic,
     nonstrict_trace,
+    override_cudagraphs,
+    override_optimization_hint,
     patch_dynamo_config,
     run,
     set_stance,
@@ -73,12 +79,14 @@ from .utils import (
 
 
 # Register polyfill functions
-from .polyfills import loader as _  # usort: skip # noqa: F401
+from .polyfills import loader as _  # usort: skip
 
 
 __all__ = [
+    "allow_c_slot",
     "allow_in_graph",
     "assume_constant_result",
+    "bytecode_debugger",
     "config",
     "disable",
     "disable_nested_graph_breaks",
@@ -97,6 +105,7 @@ __all__ = [
     "mark_static",
     "mark_static_address",
     "nonstrict_trace",
+    "override_optimization_hint",
     "optimize",
     "optimize_assert",
     "OptimizedModule",
@@ -106,6 +115,7 @@ __all__ = [
     "reset",
     "reset_recompile_user_contexts",
     "run",
+    "override_cudagraphs",
     "error_on_graph_break",
     "set_recursion_limit",
     "set_stance",
@@ -164,10 +174,39 @@ def reset() -> None:
 
         # Reset cudagraph trees unconditionally since they are global state
         # not tied to a specific backend instance
-        if torch.cuda.is_available():
-            from torch._inductor.cudagraph_trees import reset_cudagraph_trees
+        from torch._higher_order_ops.triton_kernel_wrap import kernel_side_table
+        from torch._higher_order_ops.wrap import inductor_code_side_table
 
-            reset_cudagraph_trees()
+        kernel_side_table.reset_table()
+        inductor_code_side_table.reset_table()
+        # CuTeDSL's table too, as Triton's, if anything has loaded it: importing it
+        # here would register the cutedsl user-kernel DSL.
+        cutedsl = sys.modules.get("torch._higher_order_ops.cutedsl_kernel_wrap")
+        if cutedsl is not None:
+            cutedsl.cutedsl_kernel_side_table.reset_table()
+        # TODO: a graph or exported program captured before this reset still holds
+        # indices into these tables, which now name nothing or whatever is added
+        # next, so it can launch another kernel without an error. Strict export
+        # resets Dynamo itself (_dynamo_graph_capture_for_export), so exporting one
+        # program breaks programs exported earlier. And two programs captured after
+        # separate resets can have the same graph code, which names AOTInductor's
+        # default output directory (code_hash), so packaging one can overwrite the
+        # other. Keep the tables across export's reset, and never reuse an index.
+
+        # The fake tensor dispatch cache is process-global (shared across
+        # FakeTensorMode instances), so it survives into later compiles. That
+        # is normally fine since it caches pure metadata propagation, but if a
+        # meta kernel errantly mutates input metadata (a bug, e.g. #191283),
+        # the mutation happens only on cache miss: a compile that failed cold
+        # can then "succeed" when retried in the same process, which test
+        # harness reruns misclassify as flakiness.
+        from torch._subclasses.fake_tensor import FakeTensorMode
+
+        FakeTensorMode.cache_clear()
+
+        cudagraph_trees = sys.modules.get("torch._inductor.cudagraph_trees")
+        if cudagraph_trees is not None:
+            cudagraph_trees.reset_cudagraph_trees()
 
 
 def reset_code_caches() -> None:

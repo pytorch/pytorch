@@ -19,6 +19,7 @@ logger = logging.getLogger(__name__)
 
 _init_counter = 0
 _init_counter_lock = threading.Lock()
+_deprecation_warned = False
 
 
 def is_available() -> bool:
@@ -38,7 +39,7 @@ if is_available():
 
     import torch.distributed.autograd as dist_autograd
     from torch._C._distributed_c10d import Store
-    from torch._C._distributed_rpc import (  # noqa: F401
+    from torch._C._distributed_rpc import (
         _cleanup_python_rpc_handler,
         _DEFAULT_INIT_METHOD,
         _DEFAULT_RPC_TIMEOUT_SEC,
@@ -72,22 +73,23 @@ if is_available():
     )
 
     if _is_tensorpipe_available:
-        from torch._C._distributed_rpc import (  # noqa: F401
+        from torch._C._distributed_rpc import (
             _DEFAULT_NUM_WORKER_THREADS,
             _TensorPipeRpcBackendOptionsBase,
             TensorPipeAgent,
         )
 
     from . import api, backend_registry, functions
-    from .api import *  # noqa: F401,F403
+    from .api import *  # noqa: F403
     from .backend_registry import BackendType
-    from .options import TensorPipeRpcBackendOptions  # noqa: F401
+    from .options import TensorPipeRpcBackendOptions
     from .server_process_global_profiler import _server_process_global_profile
 
     rendezvous_iterator: Generator[tuple[Store, int, int], None, None]
 
     __all__ += ["init_rpc", "BackendType", "TensorPipeRpcBackendOptions"]
-    __all__ = __all__ + api.__all__ + backend_registry.__all__  # noqa: PLE0605
+    # pyrefly: ignore [unresolvable-dunder-all]
+    __all__ = __all__ + api.__all__ + backend_registry.__all__
 
     def init_rpc(
         name,
@@ -100,6 +102,10 @@ if is_available():
         Initializes RPC primitives such as the local RPC agent
         and distributed autograd, which immediately makes the current
         process ready to send and receive RPCs.
+
+        .. deprecated:: 2.16
+            ``torch.distributed.rpc`` is deprecated and will be removed in
+            a future version. See :ref:`distributed-rpc-framework` for alternatives.
 
         Args:
             name (str): a globally unique name of this node. (e.g.,
@@ -125,6 +131,15 @@ if is_available():
                 are available.
         """
         torch._C._log_api_usage_once("torch.distributed.init_rpc")
+        global _deprecation_warned
+        if not _deprecation_warned or torch.is_warn_always_enabled():
+            warnings.warn(
+                "torch.distributed.rpc is deprecated since 2.16 and will be removed in a future version. "
+                "See https://docs.pytorch.org/docs/main/distributed/rpc.html for alternatives.",
+                FutureWarning,
+                stacklevel=2,
+            )
+            _deprecation_warned = True
         if backend is not None and not isinstance(
             backend, backend_registry.BackendType
         ):

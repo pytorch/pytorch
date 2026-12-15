@@ -14,28 +14,34 @@
 #include <ATen/CachedTensorUtils.h>
 #include <ATen/DLConvertor.h>
 #include <ATen/ExpandUtils.h>
+#include <ATen/FakeTensor.h>
+#include <ATen/FakeTensorDispatchTables.h>
 #include <ATen/LegacyVmapMode.h>
 #include <ATen/LinalgBackend.h>
 
 #include <ATen/Parallel.h>
 #include <ATen/Utils.h>
-#include <ATen/core/Vitals.h>
+#include <ATen/core/dispatch/Dispatcher.h>
 #include <ATen/dlpack.h>
 #include <ATen/native/ConvUtils.h>
 #include <ATen/native/ForeachUtils.h>
 #include <ATen/native/Normalization.h>
+#include <c10/core/Contiguity.h>
 #include <c10/core/Device.h>
 #include <c10/core/DispatchKeySet.h>
+#include <c10/core/impl/COW.h>
 #include <c10/core/impl/DeviceGuardImplInterface.h>
+#include <c10/core/impl/FakeTensorModeTLS.h>
+#include <c10/core/impl/PythonDispatcherTLS.h>
 #include <c10/util/AbortHandler.h>
 #include <c10/util/Backtrace.h>
 #include <c10/util/Logging.h>
+#include <c10/util/env.h>
 #include <c10/util/irange.h>
-#include <c10/util/thread_name.h>
 #include <libshm.h>
+#include <pybind11/options.h>
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
-#include <torch/csrc/THConcat.h>
 #include <torch/csrc/utils/pybind.h>
 #include <cstdlib>
 #include <iostream>
@@ -49,12 +55,14 @@
 #include <torch/csrc/DynamicTypes.h>
 #include <torch/csrc/Event.h>
 #include <torch/csrc/Export.h>
+#include <torch/csrc/FakeTensorMode.h>
 #include <torch/csrc/Generator.h>
 #include <torch/csrc/Layout.h>
 #include <torch/csrc/MemoryFormat.h>
 #include <torch/csrc/QScheme.h>
 #include <torch/csrc/Stream.h>
 #include <torch/csrc/THP.h>
+#include <torch/csrc/TensorIterator.h>
 #include <torch/csrc/TypeInfo.h>
 #include <torch/csrc/acc/Module.h>
 #include <torch/csrc/api/include/torch/python/init.h>
@@ -92,18 +100,20 @@
 #include <torch/csrc/onnx/init.h>
 #include <torch/csrc/profiler/python/init.h>
 #include <torch/csrc/tensor/python_tensor.h>
+#include <torch/csrc/utils/cpp_stacktraces.h>
 #include <torch/csrc/utils/disable_torch_function.h>
 #include <torch/csrc/utils/init.h>
 #include <torch/csrc/utils/pycfunction_helpers.h>
 #include <torch/csrc/utils/python_arg_parser.h>
-#include <torch/csrc/utils/python_compat.h>
 #include <torch/csrc/utils/python_dispatch.h>
+#include <torch/csrc/utils/python_raii.h>
 #include <torch/csrc/utils/python_strings.h>
+#include <torch/csrc/utils/python_symnode.h>
 #include <torch/csrc/utils/tensor_dtypes.h>
 #include <torch/csrc/utils/tensor_layouts.h>
+#include <torch/csrc/utils/tensor_list.h>
 #include <torch/csrc/utils/tensor_memoryformats.h>
 #include <torch/csrc/utils/tensor_new.h>
-#include <torch/csrc/utils/tensor_numpy.h>
 #include <torch/csrc/utils/tensor_qschemes.h>
 #include <torch/csrc/utils/verbose.h>
 
@@ -115,7 +125,6 @@
 #ifdef USE_CUDA
 #include <ATen/ROCmFABackend.h>
 #include <ATen/cuda/CUDABlas.h>
-#include <ATen/cuda/CUDAConfig.h>
 #include <ATen/native/transformers/cuda/sdp_utils.h>
 #include <torch/csrc/inductor/static_launcher/cuda.h>
 #ifdef __HIP_PLATFORM_AMD__
@@ -171,7 +180,7 @@ static PyObject* THPModule_initNames(PyObject* self, PyObject* arg) {
   // NOLINTNEXTLINE(bugprone-branch-clone)
   auto num_classes = PySequence_Fast_GET_SIZE(types.get());
   names.reserve(names.size() + num_classes);
-  for (Py_ssize_t i = 0; i < num_classes; i++) {
+  for (const auto i : c10::irange(num_classes)) {
     PyObject* obj = PySequence_Fast_GET_ITEM(types.get(), i);
     TORCH_CHECK(PyType_Check(obj), "expected a PyTypeObject");
     PyTypeObject* type = reinterpret_cast<PyTypeObject*>(obj);
@@ -222,7 +231,7 @@ static PyObject* THPModule_initExtension(
         oss << '#' << idx << ' ' << frame.funcname << " from " << frame.filename
             << ':' << frame.lineno << '\n';
       }
-      return oss.str();
+      return std::move(oss).str();
     });
   }
 #endif
@@ -240,8 +249,7 @@ static PyObject* THPModule_initExtension(
   libshm_init(path.c_str());
 
   auto module = THPObjectPtr(PyImport_ImportModule("torch"));
-  if (!module)
-    throw python_error();
+  TORCH_CHECK_PYTHON(module);
 
   THPStorage_postInit(module);
   THPAutograd_initFunctions();
@@ -262,6 +270,7 @@ static PyObject* THPModule_crashIfCsrcASAN(PyObject* module, PyObject* arg) {
       THPUtils_typename(arg));
   // NOLINTNEXTLINE(cppcoreguidelines-avoid-c-arrays, modernize-avoid-c-arrays)
   volatile char x[3];
+  // NOLINTNEXTLINE(clang-analyzer-security.ArrayBound)
   x[THPUtils_unpackInt(arg)] = 0;
   // NOLINTNEXTLINE(clang-analyzer-core.CallAndMessage)
   return THPUtils_packInt32(x[0]);
@@ -420,8 +429,11 @@ static PyObject* THPModule_swap_tensor_impl(PyObject* _unused, PyObject* args) {
   at::Tensor tmp_b = b->cdata;
 
   // Swap the Tensor Impl
+  // NOLINTBEGIN(performance-use-std-move): the extra refcount from copying
+  // (rather than moving) tmp_a/tmp_b is load-bearing, see NB comment above.
   a->cdata = tmp_b;
   b->cdata = tmp_a;
+  // NOLINTEND(performance-use-std-move)
 
   // Fix up the PyObjects associated with each TensorImpl
   a->cdata.unsafeGetTensorImpl()->pyobj_slot()->store_pyobj(a_);
@@ -473,7 +485,7 @@ static PyObject* THPModule_addDocStr(PyObject* _unused, PyObject* args) {
           m->d_getset->name);
     }
     m->d_getset->doc = doc_str;
-  } else if (Py_TYPE(obj) == &PyType_Type) {
+  } else if (PyType_Check(obj)) {
     PyTypeObject* t = reinterpret_cast<PyTypeObject*>(obj);
     if (t->tp_doc) {
       return PyErr_Format(
@@ -487,8 +499,7 @@ static PyObject* THPModule_addDocStr(PyObject* _unused, PyObject* args) {
         Py_TYPE(obj)->tp_name);
   }
 
-  Py_INCREF(obj);
-  return obj;
+  return Py_NewRef(obj);
 }
 
 static PyObject* THPModule_inferSize(PyObject* _unused, PyObject* args) {
@@ -516,7 +527,7 @@ static PyObject* THPModule_setBackcompatBroadcastWarn(
       "set_backcompat_broadcast_warn expects a bool, "
       "but got ",
       THPUtils_typename(arg));
-  setBackCompatBroadcastWarn(arg == Py_True);
+  setBackCompatBroadcastWarn(Py_IsTrue(arg));
   Py_RETURN_NONE;
   END_HANDLE_TH_ERRORS
 }
@@ -539,7 +550,7 @@ static PyObject* THPModule_setBackcompatKeepdimWarn(
       "set_backcompat_keepdim_warn expects a bool, "
       "but got ",
       THPUtils_typename(arg));
-  setBackCompatKeepdimWarn(arg == Py_True);
+  setBackCompatKeepdimWarn(Py_IsTrue(arg));
   Py_RETURN_NONE;
   END_HANDLE_TH_ERRORS
 }
@@ -573,6 +584,17 @@ static PyObject* THPModule_cxxFlags(PyObject* module, PyObject* noargs) {
   END_HANDLE_TH_ERRORS
 }
 
+static PyObject* THPModule_cxxCompiler(PyObject* module, PyObject* noargs) {
+  HANDLE_TH_ERRORS
+  auto [name, version] = at::get_cxx_compiler();
+  auto tuple = PyTuple_New(2);
+  TORCH_CHECK_PYTHON(tuple);
+  PyTuple_SET_ITEM(tuple, 0, THPUtils_packString(name));
+  PyTuple_SET_ITEM(tuple, 1, THPUtils_packString(version));
+  return tuple;
+  END_HANDLE_TH_ERRORS
+}
+
 static PyObject* THPModule_parallelInfo(PyObject* module, PyObject* noargs) {
   HANDLE_TH_ERRORS
   return THPUtils_packString(at::get_parallel_info());
@@ -591,7 +613,7 @@ namespace {
 
 template <class T>
 void DLPack_Capsule_Destructor(PyObject* data) {
-  if (C10_LIKELY(!PyCapsule_IsValid(data, at::DLPackTraits<T>::capsule))) {
+  if (!PyCapsule_IsValid(data, at::DLPackTraits<T>::capsule)) [[likely]] {
     // early out, see DLPack spec: if a consuming library sets the capsule
     // name to something else, they own it and we don't need to do anything
     return;
@@ -616,8 +638,8 @@ PyObject* THPModule_toDLPackImpl(
     PyObject* kwargs) {
   HANDLE_TH_ERRORS
   static torch::PythonArgParser parser(
-      {"_to_dlpack(Tensor data, *, IntArrayRef? dl_device=None, bool? copy=None)"});
-  torch::ParsedArgs<3> parsed_args{};
+      {"_to_dlpack(Tensor data, *, IntArrayRef? dl_device=None, bool? copy=None, bool read_only=False)"});
+  torch::ParsedArgs<4> parsed_args{};
   auto r = parser.parse(args, kwargs, parsed_args);
 
   TORCH_INTERNAL_ASSERT(r.idx == 0);
@@ -625,6 +647,7 @@ PyObject* THPModule_toDLPackImpl(
   auto data = r.tensor(0);
   auto dl_device = r.intlist(1);
   auto copy = r.toBoolOptional(2);
+  auto read_only = r.toBool(3);
 
   // Parse the int list into a tuple.
   std::optional<DLDevice> optional_dl_device;
@@ -638,8 +661,22 @@ PyObject* THPModule_toDLPackImpl(
         static_cast<int32_t>(dl_device[1])};
   }
 
-  auto tensor = at::DLPackTraits<T>::toDLPack(
-      at::maybeCopyTensor(data, optional_dl_device, copy));
+  auto src = at::maybeCopyTensor(data, optional_dl_device, copy);
+  T* tensor = nullptr;
+  if (read_only) {
+    // read_only is only representable on the versioned struct, which carries a
+    // flags field. The legacy DLManagedTensor cannot express it.
+    if constexpr (std::is_same_v<T, DLManagedTensorVersioned>) {
+      tensor = at::toDLPackVersionedReadOnly(src);
+    } else {
+      TORCH_CHECK(
+          false,
+          "read_only DLPack export requires the versioned DLPack protocol "
+          "(max_version >= 1)");
+    }
+  } else {
+    tensor = at::DLPackTraits<T>::toDLPack(src);
+  }
   return PyCapsule_New(
       tensor, at::DLPackTraits<T>::capsule, DLPack_Capsule_Destructor<T>);
 
@@ -681,9 +718,7 @@ static PyObject* THPModule_torchDeviceToDLDevice(
   auto dl_device = at::torchDeviceToDLDevice(device);
 
   auto tuple = PyTuple_New(2);
-  if (!tuple) {
-    throw python_error();
-  }
+  TORCH_CHECK_PYTHON(tuple);
 
   PyTuple_SET_ITEM(tuple, 0, THPUtils_packInt64(dl_device.device_type));
   PyTuple_SET_ITEM(tuple, 1, THPUtils_packInt64(dl_device.device_id));
@@ -693,7 +728,7 @@ static PyObject* THPModule_torchDeviceToDLDevice(
 }
 
 struct TorchDLPackExchangeAPI : public DLPackExchangeAPI {
-  TorchDLPackExchangeAPI() {
+  TorchDLPackExchangeAPI() : DLPackExchangeAPI{} {
     header.version.major = DLPACK_MAJOR_VERSION;
     header.version.minor = DLPACK_MINOR_VERSION;
     header.prev_api = nullptr;
@@ -704,7 +739,7 @@ struct TorchDLPackExchangeAPI : public DLPackExchangeAPI {
     current_work_stream = CurrentWorkStream;
   }
 
-  static const DLPackExchangeAPI* Global() {
+  static DLPackExchangeAPI* Global() {
     static TorchDLPackExchangeAPI inst;
     return &inst;
   }
@@ -767,7 +802,10 @@ struct TorchDLPackExchangeAPI : public DLPackExchangeAPI {
           at::TensorOptions()
               .dtype(at::toScalarType(prototype->dtype))
               .device(at::dlDeviceToTorchDevice(
-                  prototype->device.device_type, prototype->device.device_id));
+                  prototype->device.device_type,
+                  static_cast<c10::DeviceIndex>(prototype->device.device_id),
+                  prototype->data));
+
       at::Tensor tensor = at::empty(shape, options);
       *out = at::toDLPackVersioned(tensor);
       return 0;
@@ -777,20 +815,22 @@ struct TorchDLPackExchangeAPI : public DLPackExchangeAPI {
     }
   }
 
-  // Get current CUDA/ROCm work stream
+  // Get current CUDA/ROCm or XPU work stream
   static int CurrentWorkStream(
       DLDeviceType device_type,
       int32_t device_id,
       void** out_stream) {
     try {
-#ifdef USE_CUDA
-      if (device_type == kDLCUDA || device_type == kDLROCM) {
-        *out_stream = at::cuda::getCurrentCUDAStream(device_id).stream();
+      *out_stream = nullptr;
+      const auto acc_type = at::accelerator::getAccelerator(false);
+      if (!acc_type) {
         return 0;
       }
-#endif
-      // For CPU and other devices, return NULL (no stream concept)
-      *out_stream = nullptr;
+      if (at::torchDeviceToDLDevice(*acc_type).device_type == device_type) {
+        *out_stream = at::accelerator::getCurrentStream(
+                          static_cast<c10::DeviceIndex>(device_id))
+                          .native_handle();
+      }
       return 0;
     } catch (const std::exception& e) {
       PyErr_SetString(PyExc_RuntimeError, e.what());
@@ -804,9 +844,60 @@ static PyObject* THPModule_DLPackExchangeAPI(
     PyObject* noargs) {
   HANDLE_TH_ERRORS
   return PyCapsule_New(
-      const_cast<DLPackExchangeAPI*>(TorchDLPackExchangeAPI::Global()),
-      "dlpack_exchange_api",
-      nullptr);
+      TorchDLPackExchangeAPI::Global(), "dlpack_exchange_api", nullptr);
+  END_HANDLE_TH_ERRORS
+}
+
+// Read-only exchange API: identical to TorchDLPackExchangeAPI except the two
+// export slots advertise the tensor as read-only
+// (DLPACK_FLAG_BITMASK_READ_ONLY) and export through const_data_ptr(). The
+// import, allocator (which produces a fresh writable output) and stream slots
+// are inherited unchanged.
+struct TorchConstDLPackExchangeAPI : public TorchDLPackExchangeAPI {
+  TorchConstDLPackExchangeAPI() {
+    managed_tensor_from_py_object_no_sync = ManagedTensorFromPyObjectNoSync;
+    dltensor_from_py_object_no_sync = DLTensorFromPyObjectNoSync;
+  }
+
+  static DLPackExchangeAPI* Global() {
+    static TorchConstDLPackExchangeAPI inst;
+    return &inst;
+  }
+
+ private:
+  static int DLTensorFromPyObjectNoSync(void* py_obj, DLTensor* out) {
+    try {
+      py::handle handle(static_cast<PyObject*>(py_obj));
+      at::Tensor tensor = handle.cast<at::Tensor>();
+      at::toDLPackNonOwning(tensor, out, /*read_only=*/true);
+      return 0;
+    } catch (const std::exception& e) {
+      PyErr_SetString(PyExc_RuntimeError, e.what());
+      return -1;
+    }
+  }
+
+  static int ManagedTensorFromPyObjectNoSync(
+      void* py_obj,
+      DLManagedTensorVersioned** out) {
+    try {
+      py::handle handle(static_cast<PyObject*>(py_obj));
+      at::Tensor tensor = handle.cast<at::Tensor>();
+      *out = at::toDLPackVersionedReadOnly(tensor);
+      return 0;
+    } catch (const std::exception& e) {
+      PyErr_SetString(PyExc_RuntimeError, e.what());
+      return -1;
+    }
+  }
+};
+
+static PyObject* THPModule_ConstDLPackExchangeAPI(
+    PyObject* _unused,
+    PyObject* noargs) {
+  HANDLE_TH_ERRORS
+  return PyCapsule_New(
+      TorchConstDLPackExchangeAPI::Global(), "dlpack_exchange_api", nullptr);
   END_HANDLE_TH_ERRORS
 }
 
@@ -820,6 +911,22 @@ static PyObject* THModule_getCppBacktrace(PyObject* _unused, PyObject* args) {
   }
   return THPUtils_packString(
       c10::get_backtrace(frames_to_skip, maximum_number_of_frames, true));
+  END_HANDLE_TH_ERRORS
+}
+
+static PyObject* THModule_getSymbolizeMode(
+    PyObject* _unused,
+    PyObject* noargs) {
+  HANDLE_TH_ERRORS
+  switch (torch::get_symbolize_mode()) {
+    case torch::unwind::Mode::addr2line:
+      return THPUtils_packString("addr2line");
+    case torch::unwind::Mode::fast:
+      return THPUtils_packString("fast");
+    case torch::unwind::Mode::dladdr:
+      return THPUtils_packString("dladdr");
+  }
+  TORCH_INTERNAL_ASSERT(false, "Unknown symbolize mode");
   END_HANDLE_TH_ERRORS
 }
 
@@ -852,7 +959,7 @@ static PyObject* THPModule_setAllowTF32CuDNN(PyObject* _unused, PyObject* arg) {
       "set_allow_tf32_cublas expects a bool, "
       "but got ",
       THPUtils_typename(arg));
-  at::globalContext().setAllowTF32CuDNN(arg == Py_True);
+  at::globalContext().setAllowTF32CuDNN(Py_IsTrue(arg));
   Py_RETURN_NONE;
   END_HANDLE_TH_ERRORS
 }
@@ -925,7 +1032,7 @@ static PyObject* THPModule_setSDPUseFlash(PyObject* _unused, PyObject* arg) {
       "set_sdp_use_math expects a bool, "
       "but got ",
       THPUtils_typename(arg));
-  at::globalContext().setSDPUseFlash(arg == Py_True);
+  at::globalContext().setSDPUseFlash(Py_IsTrue(arg));
   Py_RETURN_NONE;
   END_HANDLE_TH_ERRORS
 }
@@ -944,7 +1051,7 @@ static PyObject* THPModule_setSDPUseFA3(PyObject* _unused, PyObject* arg) {
       "set_sdp_use_fa3 expects a bool, "
       "but got ",
       THPUtils_typename(arg));
-  at::globalContext().setSDPUseFA3(arg == Py_True);
+  at::globalContext().setSDPUseFA3(Py_IsTrue(arg));
   Py_RETURN_NONE;
   END_HANDLE_TH_ERRORS
 }
@@ -952,6 +1059,25 @@ static PyObject* THPModule_userEnabledFA3SDP(
     PyObject* _unused,
     PyObject* noargs) {
   if (at::globalContext().userEnabledFA3SDP())
+    Py_RETURN_TRUE;
+  else
+    Py_RETURN_FALSE;
+}
+static PyObject* THPModule_setSDPUseFA4(PyObject* _unused, PyObject* arg) {
+  HANDLE_TH_ERRORS
+  TORCH_CHECK(
+      PyBool_Check(arg),
+      "set_sdp_use_fa4 expects a bool, "
+      "but got ",
+      THPUtils_typename(arg));
+  at::globalContext().setSDPUseFA4(Py_IsTrue(arg));
+  Py_RETURN_NONE;
+  END_HANDLE_TH_ERRORS
+}
+static PyObject* THPModule_userEnabledFA4SDP(
+    PyObject* _unused,
+    PyObject* noargs) {
+  if (at::globalContext().userEnabledFA4SDP())
     Py_RETURN_TRUE;
   else
     Py_RETURN_FALSE;
@@ -965,7 +1091,7 @@ static PyObject* THPModule_setSDPUseMemEfficient(
       "set_sdp_use_math expects a bool, "
       "but got ",
       THPUtils_typename(arg));
-  at::globalContext().setSDPUseMemEfficient(arg == Py_True);
+  at::globalContext().setSDPUseMemEfficient(Py_IsTrue(arg));
   Py_RETURN_NONE;
   END_HANDLE_TH_ERRORS
 }
@@ -984,7 +1110,7 @@ static PyObject* THPModule_setSDPUseMath(PyObject* _unused, PyObject* arg) {
       "set_sdp_use_math expects a bool, "
       "but got ",
       THPUtils_typename(arg));
-  at::globalContext().setSDPUseMath(arg == Py_True);
+  at::globalContext().setSDPUseMath(Py_IsTrue(arg));
   Py_RETURN_NONE;
   END_HANDLE_TH_ERRORS
 }
@@ -1005,7 +1131,7 @@ static PyObject* THPModule_setAllowFP16BF16ReductionMathSDP(
       "set_sdp_use_math expects a bool, "
       "but got ",
       THPUtils_typename(arg));
-  at::globalContext().setAllowFP16BF16ReductionMathSDP(arg == Py_True);
+  at::globalContext().setAllowFP16BF16ReductionMathSDP(Py_IsTrue(arg));
   Py_RETURN_NONE;
   END_HANDLE_TH_ERRORS
 }
@@ -1026,7 +1152,7 @@ static PyObject* THPModule_setSDPUseOverrideable(
       "set_sdp_use_overrideable expects a bool, "
       "but got ",
       THPUtils_typename(arg));
-  at::globalContext().setSDPUseOverrideable(arg == Py_True);
+  at::globalContext().setSDPUseOverrideable(Py_IsTrue(arg));
   Py_RETURN_NONE;
   END_HANDLE_TH_ERRORS
 }
@@ -1042,10 +1168,9 @@ static PyObject* THPModule_setSDPUseCuDNN(PyObject* _unused, PyObject* arg) {
   HANDLE_TH_ERRORS
   TORCH_CHECK(
       PyBool_Check(arg),
-      "set_sdp_use_cudnn expects a bool, "
-      "but got %s",
+      "set_sdp_use_cudnn expects a bool, but got ",
       THPUtils_typename(arg));
-  at::globalContext().setSDPUseCuDNN(arg == Py_True);
+  at::globalContext().setSDPUseCuDNN(Py_IsTrue(arg));
   Py_RETURN_NONE;
   END_HANDLE_TH_ERRORS
 }
@@ -1067,7 +1192,7 @@ static PyObject* THPModule_setUserEnabledCuDNN(
       "set_enabled_cudnn expects a bool, "
       "but got ",
       THPUtils_typename(arg));
-  at::globalContext().setUserEnabledCuDNN(arg == Py_True);
+  at::globalContext().setUserEnabledCuDNN(Py_IsTrue(arg));
   Py_RETURN_NONE;
   END_HANDLE_TH_ERRORS
 }
@@ -1090,7 +1215,7 @@ static PyObject* THPModule_setUserEnabledMkldnn(
       "set_enabled_mkldnn expects a bool, "
       "but got ",
       THPUtils_typename(arg));
-  at::globalContext().setUserEnabledMkldnn(arg == Py_True);
+  at::globalContext().setUserEnabledMkldnn(Py_IsTrue(arg));
   Py_RETURN_NONE;
   END_HANDLE_TH_ERRORS
 }
@@ -1113,7 +1238,7 @@ static PyObject* THPModule_setDeterministicCuDNN(
       "set_deterministic_cudnn expects a bool, "
       "but got ",
       THPUtils_typename(arg));
-  at::globalContext().setDeterministicCuDNN(arg == Py_True);
+  at::globalContext().setDeterministicCuDNN(Py_IsTrue(arg));
   Py_RETURN_NONE;
   END_HANDLE_TH_ERRORS
 }
@@ -1136,7 +1261,7 @@ static PyObject* THPModule_setDeterministicMkldnn(
       "set_deterministic_mkldnn expects a bool, "
       "but got ",
       THPUtils_typename(arg));
-  at::globalContext().setDeterministicMkldnn(arg == Py_True);
+  at::globalContext().setDeterministicMkldnn(Py_IsTrue(arg));
   Py_RETURN_NONE;
   END_HANDLE_TH_ERRORS
 }
@@ -1166,6 +1291,59 @@ static PyObject* THPModule_setDeterministicAlgorithms(
   END_HANDLE_TH_ERRORS
 }
 
+static PyObject* packDeterministicAlgorithmsSetting(
+    bool enabled,
+    bool warn_only) {
+  return Py_BuildValue(
+      "(NN)", PyBool_FromLong(enabled), PyBool_FromLong(warn_only));
+}
+
+static PyObject* THPModule_deterministicAlgorithmsDefault(
+    PyObject* _unused,
+    PyObject* noargs) {
+  HANDLE_TH_ERRORS
+  auto& ctx = at::globalContext();
+  return packDeterministicAlgorithmsSetting(
+      ctx.deterministicAlgorithmsDefault(),
+      ctx.deterministicAlgorithmsWarnOnlyDefault());
+  END_HANDLE_TH_ERRORS
+}
+
+static PyObject* THPModule_deterministicAlgorithmsOverride(
+    PyObject* _unused,
+    PyObject* noargs) {
+  HANDLE_TH_ERRORS
+  auto setting = at::getDeterministicAlgorithmsOverride();
+  if (!setting) {
+    Py_RETURN_NONE;
+  }
+  return packDeterministicAlgorithmsSetting(
+      setting->enabled, setting->warn_only);
+  END_HANDLE_TH_ERRORS
+}
+
+static PyObject* THPModule_setDeterministicAlgorithmsOverride(
+    PyObject* _unused,
+    PyObject* arg) {
+  HANDLE_TH_ERRORS
+  if (arg == Py_None) {
+    at::setDeterministicAlgorithmsOverride(std::nullopt);
+    Py_RETURN_NONE;
+  }
+  TORCH_CHECK(
+      PyTuple_Check(arg) && PyTuple_GET_SIZE(arg) == 2 &&
+          PyBool_Check(PyTuple_GET_ITEM(arg, 0)) &&
+          PyBool_Check(PyTuple_GET_ITEM(arg, 1)),
+      "_set_deterministic_algorithms_override expects None or a "
+      "(mode, warn_only) tuple of bools, but got ",
+      THPUtils_typename(arg));
+  at::setDeterministicAlgorithmsOverride(at::DeterministicAlgorithmsSetting{
+      Py_IsTrue(PyTuple_GET_ITEM(arg, 0)),
+      Py_IsTrue(PyTuple_GET_ITEM(arg, 1))});
+  Py_RETURN_NONE;
+  END_HANDLE_TH_ERRORS
+}
+
 static PyObject* THPModule_setAllowTF32OneDNN(
     PyObject* _unsued,
     PyObject* arg) {
@@ -1175,7 +1353,7 @@ static PyObject* THPModule_setAllowTF32OneDNN(
       "_set_onednn_allow_tf32 expects a bool, "
       "but got ",
       THPUtils_typename(arg));
-  at::globalContext().setAllowTF32OneDNN(arg == Py_True);
+  at::globalContext().setAllowTF32OneDNN(Py_IsTrue(arg));
   Py_RETURN_NONE;
   END_HANDLE_TH_ERRORS
 }
@@ -1217,7 +1395,7 @@ static PyObject* THPModule_setDeterministicFillUninitializedMemory(
   HANDLE_TH_ERRORS
   TORCH_CHECK(
       PyBool_Check(arg), "expected a bool, but got ", THPUtils_typename(arg));
-  at::globalContext().setDeterministicFillUninitializedMemory(arg == Py_True);
+  at::globalContext().setDeterministicFillUninitializedMemory(Py_IsTrue(arg));
   Py_RETURN_NONE;
   END_HANDLE_TH_ERRORS
 }
@@ -1240,7 +1418,7 @@ static PyObject* THPModule_setUserEnabledNNPACK(
       "set_enabled_NNPACK expects a bool, "
       "but got ",
       THPUtils_typename(arg));
-  at::globalContext().setUserEnabledNNPACK(arg == Py_True);
+  at::globalContext().setUserEnabledNNPACK(Py_IsTrue(arg));
   Py_RETURN_NONE;
   END_HANDLE_TH_ERRORS
 }
@@ -1261,7 +1439,7 @@ static PyObject* THPModule_setWarnAlways(PyObject* _unused, PyObject* arg) {
       "setWarnOnlyOnce expects a bool, "
       "but got ",
       THPUtils_typename(arg));
-  c10::WarningUtils::set_warnAlways(arg == Py_True);
+  c10::WarningUtils::set_warnAlways(Py_IsTrue(arg));
   Py_RETURN_NONE;
   END_HANDLE_TH_ERRORS
 }
@@ -1298,7 +1476,7 @@ static PyObject* THPModule_setBenchmarkCuDNN(PyObject* _unused, PyObject* arg) {
       "set_benchmark_cudnn expects a bool, "
       "but got ",
       THPUtils_typename(arg));
-  at::globalContext().setBenchmarkCuDNN(arg == Py_True);
+  at::globalContext().setBenchmarkCuDNN(Py_IsTrue(arg));
   Py_RETURN_NONE;
   END_HANDLE_TH_ERRORS
 }
@@ -1310,6 +1488,31 @@ static PyObject* THPModule_benchmarkCuDNN(PyObject* _unused, PyObject* noargs) {
   Py_RETURN_FALSE;
 }
 
+static PyObject* THPModule_setCuDNNDepthwiseKernel(
+    PyObject* _unused,
+    PyObject* arg) {
+  HANDLE_TH_ERRORS
+  TORCH_CHECK(
+      THPUtils_checkString(arg),
+      "set_cudnn_depthwise_kernel expects a string, "
+      "but got ",
+      THPUtils_typename(arg));
+  std::string mode = THPUtils_unpackString(arg);
+  at::globalContext().setCuDNNDepthwiseKernel(at::str2cudnn_depthwise(mode));
+  Py_RETURN_NONE;
+  END_HANDLE_TH_ERRORS
+}
+
+static PyObject* THPModule_getCuDNNDepthwiseKernel(
+    PyObject* _unused,
+    PyObject* noargs) {
+  HANDLE_TH_ERRORS
+  auto mode =
+      at::cudnn_depthwise2str(at::globalContext().cudnnDepthwiseKernel());
+  return THPUtils_packString(mode);
+  END_HANDLE_TH_ERRORS
+}
+
 static PyObject* THPModule_setImmediateMiopen(
     PyObject* _unused,
     PyObject* arg) {
@@ -1319,7 +1522,7 @@ static PyObject* THPModule_setImmediateMiopen(
       "set_immediate_miopen expects a bool, "
       "but got ",
       THPUtils_typename(arg));
-  at::globalContext().setImmediateMiopen(arg == Py_True);
+  at::globalContext().setImmediateMiopen(Py_IsTrue(arg));
   Py_RETURN_NONE;
   END_HANDLE_TH_ERRORS
 }
@@ -1342,7 +1545,7 @@ static PyObject* THPModule_setAllowTF32CuBLAS(
       "set_allow_tf32_cublas expects a bool, "
       "but got ",
       THPUtils_typename(arg));
-  at::globalContext().setAllowTF32CuBLAS(arg == Py_True);
+  at::globalContext().setAllowTF32CuBLAS(Py_IsTrue(arg));
   Py_RETURN_NONE;
   END_HANDLE_TH_ERRORS
 }
@@ -1352,6 +1555,31 @@ static PyObject* THPModule_allowTF32CuBLAS(
     PyObject* noargs) {
   HANDLE_TH_ERRORS
   if (at::globalContext().allowTF32CuBLAS()) {
+    Py_RETURN_TRUE;
+  }
+  Py_RETURN_FALSE;
+  END_HANDLE_TH_ERRORS
+}
+
+static PyObject* THPModule_setPreferCublasltGroupedGemm(
+    PyObject* _unused,
+    PyObject* arg) {
+  HANDLE_TH_ERRORS
+  TORCH_CHECK(
+      PyBool_Check(arg),
+      "set_prefer_cublaslt_grouped_gemm expects a bool, "
+      "but got ",
+      THPUtils_typename(arg));
+  at::globalContext().setPreferCublasltGroupedGemm(Py_IsTrue(arg));
+  Py_RETURN_NONE;
+  END_HANDLE_TH_ERRORS
+}
+
+static PyObject* THPModule_preferCublasltGroupedGemm(
+    PyObject* _unused,
+    PyObject* noargs) {
+  HANDLE_TH_ERRORS
+  if (at::globalContext().preferCublasltGroupedGemm()) {
     Py_RETURN_TRUE;
   }
   Py_RETURN_FALSE;
@@ -1372,15 +1600,15 @@ static PyObject* THPModule_setAllowFP16ReductionCuBLAS(
       "set_allow_fp16_reduction_cublas expects a bool for allow_reduced_precision, "
       "but got ",
       THPUtils_typename(allow_reduction_obj));
-  bool allow_reduction = allow_reduction_obj == Py_True;
+  bool allow_reduction = Py_IsTrue(allow_reduction_obj);
   bool allow_splitk = true;
-  if (allow_splitk_obj != Py_None) {
+  if (!Py_IsNone(allow_splitk_obj)) {
     TORCH_CHECK(
         PyBool_Check(allow_splitk_obj),
         "set_allow_fp16_reduction_cublas expects a bool for allow_splitk, "
         "but got ",
         THPUtils_typename(allow_splitk_obj));
-    allow_splitk = allow_splitk_obj == Py_True;
+    allow_splitk = Py_IsTrue(allow_splitk_obj);
   }
   at::globalContext().setAllowFP16ReductionCuBLAS(
       allow_reduction, allow_splitk);
@@ -1416,15 +1644,15 @@ static PyObject* THPModule_setAllowBF16ReductionCuBLAS(
       "set_allow_bf16_reduction_cublas expects a bool for allow_reduced_precision, "
       "but got ",
       THPUtils_typename(allow_reduction_obj));
-  bool allow_reduction = allow_reduction_obj == Py_True;
+  bool allow_reduction = Py_IsTrue(allow_reduction_obj);
   bool allow_splitk = true;
-  if (allow_splitk_obj != Py_None) {
+  if (!Py_IsNone(allow_splitk_obj)) {
     TORCH_CHECK(
         PyBool_Check(allow_splitk_obj),
         "set_allow_bf16_reduction_cublas expects a bool for allow_splitk, "
         "but got ",
         THPUtils_typename(allow_splitk_obj));
-    allow_splitk = allow_splitk_obj == Py_True;
+    allow_splitk = Py_IsTrue(allow_splitk_obj);
   }
   at::globalContext().setAllowBF16ReductionCuBLAS(
       allow_reduction, allow_splitk);
@@ -1455,7 +1683,7 @@ static PyObject* THPModule_setAllowFP16AccumulationCuBLAS(
       "set_allow_fp16_accumulation_cublas expects a bool, "
       "but got ",
       THPUtils_typename(arg));
-  at::globalContext().setAllowFP16AccumulationCuBLAS(arg == Py_True);
+  at::globalContext().setAllowFP16AccumulationCuBLAS(Py_IsTrue(arg));
   Py_RETURN_NONE;
   END_HANDLE_TH_ERRORS
 }
@@ -1478,7 +1706,7 @@ static PyObject* THPModule_setAllowFP16ReductionCPU(
       "set_allow_fp16_reduction_cpu expects a bool, "
       "but got ",
       THPUtils_typename(arg));
-  at::globalContext().setAllowFP16ReductionCPU(arg == Py_True);
+  at::globalContext().setAllowFP16ReductionCPU(Py_IsTrue(arg));
   Py_RETURN_NONE;
   END_HANDLE_TH_ERRORS
 }
@@ -1499,7 +1727,7 @@ static PyObject* THPModule_setFlushDenormal(PyObject* _unused, PyObject* arg) {
       "flush_denormal expects a bool, "
       "but got ",
       THPUtils_typename(arg));
-  if (!at::globalContext().setFlushDenormal(arg == Py_True)) {
+  if (!at::globalContext().setFlushDenormal(Py_IsTrue(arg))) {
     Py_RETURN_FALSE;
   };
   Py_RETURN_TRUE;
@@ -1510,6 +1738,30 @@ static PyObject* THPModule_getDefaultDtype(PyObject* _unused, PyObject* arg) {
   HANDLE_TH_ERRORS
   auto scalar_type = torch::tensors::get_default_scalar_type();
   return Py_NewRef(torch::getTHPDtype(scalar_type));
+  END_HANDLE_TH_ERRORS
+}
+
+// Returns the set of dtypes that are fully realized Python singletons: all
+// floating/complex/integer/bool/float8/float4/bits types. Excludes quantized
+// dtypes and the placeholder sub-byte int/uint types, matching the dtypes
+// tracked in torch.utils._dtype_abbrs.
+static PyObject* THPModule_getAllDtypes(PyObject* _unused, PyObject* noargs) {
+  HANDLE_TH_ERRORS
+#define DEFINE_SCALAR_TYPE(_1, n) at::ScalarType::n,
+  auto all_scalar_types = {
+      AT_FORALL_SCALAR_TYPES_WITH_COMPLEX_AND_QINTS(DEFINE_SCALAR_TYPE)};
+#undef DEFINE_SCALAR_TYPE
+
+  THPObjectPtr result(PyList_New(0));
+  TORCH_CHECK_PYTHON(result);
+  for (auto scalar_type : all_scalar_types) {
+    if (c10::isQIntType(scalar_type) || c10::isSubByteIntType(scalar_type)) {
+      continue;
+    }
+    auto* dtype = reinterpret_cast<PyObject*>(torch::getTHPDtype(scalar_type));
+    TORCH_CHECK_PYTHON(PyList_Append(result.get(), dtype) >= 0);
+  }
+  return result.release();
   END_HANDLE_TH_ERRORS
 }
 
@@ -1570,7 +1822,7 @@ static PyObject* THPModule_setCheckSparseTensorInvariants(
     PyObject* _unused,
     PyObject* arg) {
   HANDLE_TH_ERRORS
-  if (arg == Py_None) {
+  if (Py_IsNone(arg)) {
     at::globalContext().setCheckSparseTensorInvariants(std::nullopt);
   } else {
     TORCH_CHECK(
@@ -1578,7 +1830,7 @@ static PyObject* THPModule_setCheckSparseTensorInvariants(
         "set_check_sparse_tensor_invariants expects a bool or None, "
         "but got ",
         THPUtils_typename(arg));
-    at::globalContext().setCheckSparseTensorInvariants(arg == Py_True);
+    at::globalContext().setCheckSparseTensorInvariants(Py_IsTrue(arg));
   }
   Py_RETURN_NONE;
   END_HANDLE_TH_ERRORS
@@ -1609,9 +1861,9 @@ static PyObject* THPModule_willEngineExecuteNode(
       exec_info,
       "_get_should_execute_nodes should only be called during the backward pass");
   torch::autograd::Node* node = nullptr;
-  std::shared_ptr<torch::autograd::Node> node_sp;
+  c10::intrusive_ptr<torch::autograd::Node> node_sp;
   if (isTHPFunction) {
-    node_sp = (reinterpret_cast<THPFunction*>(arg))->cdata.lock();
+    node_sp = (reinterpret_cast<THPFunction*>(arg))->cdata;
     node = node_sp.get();
   } else {
     node =
@@ -1619,7 +1871,7 @@ static PyObject* THPModule_willEngineExecuteNode(
   }
   const auto nodes_in_graph =
       torch::autograd::get_current_graph_task_nodes_in_graph();
-  bool ret = nodes_in_graph->find(node) != nodes_in_graph->end();
+  bool ret = nodes_in_graph->contains(node);
   if (ret && !exec_info->empty()) {
     auto it = exec_info->find(node);
     if (it == exec_info->end() || !it->second.should_execute()) {
@@ -1727,7 +1979,7 @@ static PyObject* THPModule_set_display_vmap_fallback_warnings_mode(
       "enabled must be a bool, "
       "but got ",
       THPUtils_typename(arg));
-  at::globalContext().setDisplayVmapFallbackWarnings(arg == Py_True);
+  at::globalContext().setDisplayVmapFallbackWarnings(Py_IsTrue(arg));
   Py_RETURN_NONE;
   END_HANDLE_TH_ERRORS
 }
@@ -1753,7 +2005,7 @@ static PyObject* THPModule_set_warn_on_accumulate_grad_stream_mismatch(
       "enabled must be a bool, "
       "but got ",
       THPUtils_typename(arg));
-  at::globalContext().setWarnOnAccumulateGradStreamMismatch(arg == Py_True);
+  at::globalContext().setWarnOnAccumulateGradStreamMismatch(Py_IsTrue(arg));
   Py_RETURN_NONE;
   END_HANDLE_TH_ERRORS
 }
@@ -1770,16 +2022,82 @@ static PyObject* THPModule_warn_on_accumulate_grad_stream_mismatch(
   END_HANDLE_TH_ERRORS
 }
 
-static PyObject* THCPModule_ensureCUDADeviceGuardSet(
-    PyObject* self,
-    PyObject* noargs) {
+static PyObject* THPModule_set_override_stale_capture_stream(
+    PyObject* _unused,
+    PyObject* arg) {
   HANDLE_TH_ERRORS
-  c10::impl::ensureCUDADeviceGuardSet();
+  TORCH_CHECK(
+      PyBool_Check(arg),
+      "enabled must be a bool, "
+      "but got ",
+      THPUtils_typename(arg));
+  at::globalContext().setOverrideStaleCaptureStream(Py_IsTrue(arg));
   Py_RETURN_NONE;
   END_HANDLE_TH_ERRORS
 }
 
+static PyObject* THPModule_override_stale_capture_stream(
+    PyObject* _unused,
+    PyObject* noargs) {
+  HANDLE_TH_ERRORS
+  if (at::globalContext().overrideStaleCaptureStream()) {
+    Py_RETURN_TRUE;
+  } else {
+    Py_RETURN_FALSE;
+  }
+  END_HANDLE_TH_ERRORS
+}
+
+struct TorchModuleState {
+  PyObject* log_api_usage_seen; // dict used by _log_api_usage_once
+};
+
+static int torchmodule_traverse(PyObject* mod, visitproc visit, void* arg) {
+  auto* state = static_cast<TorchModuleState*>(PyModule_GetState(mod));
+  Py_VISIT(state->log_api_usage_seen);
+  return 0;
+}
+
+static int torchmodule_clear(PyObject* mod) {
+  auto* state = static_cast<TorchModuleState*>(PyModule_GetState(mod));
+  Py_CLEAR(state->log_api_usage_seen);
+  return 0;
+}
+
+static void torchmodule_free(void* mod) {
+  torchmodule_clear((PyObject*)mod);
+}
+
+// Thread-safe in free-threaded Python.
+static PyObject* LogAPIUsageOnceFromPython(PyObject* self, PyObject* event) {
+  auto* state = static_cast<TorchModuleState*>(PyModule_GetState(self));
+  PyObject* api_usage_seen = state->log_api_usage_seen;
+
+  int found = PyDict_Contains(api_usage_seen, event);
+  if (found < 0) {
+    return nullptr;
+  } else if (found != 0) {
+    Py_RETURN_NONE;
+  }
+
+  const char* event_str = PyUnicode_AsUTF8(event);
+  if (!event_str) {
+    return nullptr;
+  }
+
+  // Returns 0 if we inserted, 1 if already present, -1 on error.
+  int rc = PyDict_SetDefaultRef(api_usage_seen, event, Py_None, nullptr);
+  if (rc < 0) {
+    return nullptr;
+  }
+  if (rc == 0) {
+    c10::LogAPIUsage(event_str);
+  }
+  Py_RETURN_NONE;
+}
+
 static std::initializer_list<PyMethodDef> TorchMethods = {
+    {"_log_api_usage_once", LogAPIUsageOnceFromPython, METH_O, nullptr},
     {"_initExtension", THPModule_initExtension, METH_O, nullptr},
     {"_autograd_init", THPAutograd_initExtension, METH_NOARGS, nullptr},
     {"_add_docstr", THPModule_addDocStr, METH_VARARGS, nullptr},
@@ -1803,6 +2121,7 @@ static std::initializer_list<PyMethodDef> TorchMethods = {
      nullptr},
     {"_show_config", THPModule_showConfig, METH_NOARGS, nullptr},
     {"_cxx_flags", THPModule_cxxFlags, METH_NOARGS, nullptr},
+    {"_cxx_compiler", THPModule_cxxCompiler, METH_NOARGS, nullptr},
     {"_parallel_info", THPModule_parallelInfo, METH_NOARGS, nullptr},
     {"_get_cpu_capability", THPModule_getCpuCapability, METH_NOARGS, nullptr},
     {"_set_backcompat_broadcast_warn",
@@ -1843,6 +2162,8 @@ static std::initializer_list<PyMethodDef> TorchMethods = {
     {"_set_sdp_use_flash", THPModule_setSDPUseFlash, METH_O, nullptr},
     {"_get_fa3_sdp_enabled", THPModule_userEnabledFA3SDP, METH_NOARGS, nullptr},
     {"_set_sdp_use_fa3", THPModule_setSDPUseFA3, METH_O, nullptr},
+    {"_get_fa4_sdp_enabled", THPModule_userEnabledFA4SDP, METH_NOARGS, nullptr},
+    {"_set_sdp_use_fa4", THPModule_setSDPUseFA4, METH_O, nullptr},
     {"_get_mem_efficient_sdp_enabled",
      userEnabledMemEfficientSDP,
      METH_NOARGS,
@@ -1887,6 +2208,14 @@ static std::initializer_list<PyMethodDef> TorchMethods = {
     {"_set_onednn_allow_tf32", THPModule_setAllowTF32OneDNN, METH_O, nullptr},
     {"_get_cudnn_benchmark", THPModule_benchmarkCuDNN, METH_NOARGS, nullptr},
     {"_set_cudnn_benchmark", THPModule_setBenchmarkCuDNN, METH_O, nullptr},
+    {"_get_cudnn_depthwise_kernel",
+     THPModule_getCuDNNDepthwiseKernel,
+     METH_NOARGS,
+     nullptr},
+    {"_set_cudnn_depthwise_kernel",
+     THPModule_setCuDNNDepthwiseKernel,
+     METH_O,
+     nullptr},
     {"_get_miopen_immediate", THPModule_immediateMiopen, METH_NOARGS, nullptr},
     {"_set_miopen_immediate", THPModule_setImmediateMiopen, METH_O, nullptr},
     {"_get_cudnn_deterministic",
@@ -1917,6 +2246,18 @@ static std::initializer_list<PyMethodDef> TorchMethods = {
      castPyCFunctionWithKeywords(THPModule_setDeterministicAlgorithms),
      METH_VARARGS | METH_KEYWORDS,
      nullptr},
+    {"_get_deterministic_algorithms_default",
+     THPModule_deterministicAlgorithmsDefault,
+     METH_NOARGS,
+     nullptr},
+    {"_get_deterministic_algorithms_override",
+     THPModule_deterministicAlgorithmsOverride,
+     METH_NOARGS,
+     nullptr},
+    {"_set_deterministic_algorithms_override",
+     THPModule_setDeterministicAlgorithmsOverride,
+     METH_O,
+     nullptr},
     {"_get_deterministic_fill_uninitialized_memory",
      THPModule_deterministicFillUninitializedMemory,
      METH_NOARGS,
@@ -1933,6 +2274,14 @@ static std::initializer_list<PyMethodDef> TorchMethods = {
     {"_warn_deprecation", THPModule_warnDeprecation, METH_NOARGS, nullptr},
     {"_get_cublas_allow_tf32", THPModule_allowTF32CuBLAS, METH_NOARGS, nullptr},
     {"_set_cublas_allow_tf32", THPModule_setAllowTF32CuBLAS, METH_O, nullptr},
+    {"_get_cublaslt_prefer_grouped_gemm",
+     THPModule_preferCublasltGroupedGemm,
+     METH_NOARGS,
+     nullptr},
+    {"_set_cublaslt_prefer_grouped_gemm",
+     THPModule_setPreferCublasltGroupedGemm,
+     METH_O,
+     nullptr},
     {"_get_float32_matmul_precision",
      THPModule_float32MatmulPrecision,
      METH_NOARGS,
@@ -1997,6 +2346,14 @@ static std::initializer_list<PyMethodDef> TorchMethods = {
      THPModule_warn_on_accumulate_grad_stream_mismatch,
      METH_NOARGS,
      nullptr},
+    {"_set_override_stale_capture_stream",
+     THPModule_set_override_stale_capture_stream,
+     METH_O,
+     nullptr},
+    {"_override_stale_capture_stream",
+     THPModule_override_stale_capture_stream,
+     METH_NOARGS,
+     nullptr},
     {"_to_dlpack",
      castPyCFunctionWithKeywords(THPModule_toDLPack),
      METH_VARARGS | METH_KEYWORDS,
@@ -2011,7 +2368,12 @@ static std::initializer_list<PyMethodDef> TorchMethods = {
      METH_O,
      nullptr},
     {"_dlpack_exchange_api", THPModule_DLPackExchangeAPI, METH_NOARGS, nullptr},
+    {"_const_dlpack_exchange_api",
+     THPModule_ConstDLPackExchangeAPI,
+     METH_NOARGS,
+     nullptr},
     {"_get_cpp_backtrace", THModule_getCppBacktrace, METH_VARARGS, nullptr},
+    {"_get_symbolize_mode", THModule_getSymbolizeMode, METH_NOARGS, nullptr},
     {"_rename_privateuse1_backend",
      THModule_rename_privateuse1_backend,
      METH_O,
@@ -2022,6 +2384,7 @@ static std::initializer_list<PyMethodDef> TorchMethods = {
      nullptr},
     {"set_flush_denormal", THPModule_setFlushDenormal, METH_O, nullptr},
     {"get_default_dtype", THPModule_getDefaultDtype, METH_NOARGS, nullptr},
+    {"_get_all_dtypes", THPModule_getAllDtypes, METH_NOARGS, nullptr},
     {"_get_default_device", THPModule_getDefaultDevice, METH_NOARGS, nullptr},
     {"_get_qengine", THPModule_qEngine, METH_NOARGS, nullptr},
     {"_set_qengine", THPModule_setQEngine, METH_O, nullptr},
@@ -2076,6 +2439,18 @@ static std::initializer_list<PyMethodDef> TorchMethods = {
      THPModule_disable_torch_dispatch,
      METH_VARARGS,
      nullptr},
+    {"_skip_one_hop_torch_function",
+     THPModule_skip_one_hop_torch_function,
+     METH_VARARGS,
+     nullptr},
+    {"_peek_should_skip_torch_function",
+     THPModule_peek_should_skip_torch_function,
+     METH_NOARGS,
+     nullptr},
+    {"_set_skip_next_torch_function",
+     THPModule_set_skip_next_torch_function,
+     METH_O,
+     nullptr},
     {"_has_torch_function", THPModule_has_torch_function, METH_O, nullptr},
     {"_has_torch_function_unary",
      THPModule_has_torch_function_unary,
@@ -2085,10 +2460,6 @@ static std::initializer_list<PyMethodDef> TorchMethods = {
      reinterpret_cast<PyCFunction>(
          reinterpret_cast<void (*)()>(THPModule_has_torch_function_variadic)),
      METH_FASTCALL,
-     nullptr},
-    {"_ensureCUDADeviceGuardSet",
-     THCPModule_ensureCUDADeviceGuardSet,
-     METH_NOARGS,
      nullptr},
     {nullptr, nullptr, 0, nullptr}
 
@@ -2100,7 +2471,6 @@ void THCPStream_init(PyObject* module);
 void THCPEvent_init(PyObject* module);
 void THCPGraph_init(PyObject* module);
 void THCPMemPool_init(PyObject* module);
-void THCPGreenContext_init(PyObject* module);
 PyMethodDef* THCPModule_methods();
 namespace torch::cuda {
 void initModule(PyObject* module);
@@ -2119,17 +2489,12 @@ void initModule(PyObject* module);
 } // namespace torch::xpu
 #endif
 
-static std::vector<PyMethodDef> methods;
+#ifdef USE_MPS
+// NOLINTNEXTLINE(misc-use-internal-linkage)
+void THPMPSStream_init(PyObject* module);
+#endif
 
-// In Python we can't use the trick of C10_LOG_API_USAGE_ONCE
-// Guaranteed to be invoked from Python under GIL, no locking on map needed
-static void LogAPIUsageOnceFromPython(const std::string& event) {
-  static std::unordered_set<std::string> seen;
-  if (!seen.count(event)) {
-    seen.insert(event);
-    c10::LogAPIUsage(event);
-  }
-}
+static std::vector<PyMethodDef> methods;
 
 static void LogAPIUsageMetadataFromPython(
     const std::string& event,
@@ -2142,7 +2507,8 @@ class WeakTensorRef {
   c10::weak_intrusive_ptr<c10::TensorImpl> weakref_;
 
  public:
-  WeakTensorRef(const at::Tensor& t) : weakref_(t.getIntrusivePtr()) {}
+  // NOLINTNEXTLINE(cppcoreguidelines-pro-type-member-init)
+  explicit WeakTensorRef(const at::Tensor& t) : weakref_{t.getIntrusivePtr()} {}
 
   bool expired() {
     return weakref_.expired();
@@ -2249,9 +2615,22 @@ PyObject* initModule() {
 #endif
 
   static struct PyModuleDef torchmodule = {
-      PyModuleDef_HEAD_INIT, "torch._C", nullptr, -1, methods.data()};
+      PyModuleDef_HEAD_INIT,
+      "torch._C",
+      nullptr,
+      sizeof(TorchModuleState),
+      methods.data(),
+      nullptr, // m_slots
+      torchmodule_traverse,
+      torchmodule_clear,
+      torchmodule_free};
   module = PyModule_Create(&torchmodule);
   ASSERT_TRUE(module);
+
+  auto* mod_state = static_cast<TorchModuleState*>(PyModule_GetState(module));
+  mod_state->log_api_usage_seen = PyDict_New();
+  ASSERT_TRUE(mod_state->log_api_usage_seen);
+
 #ifdef Py_GIL_DISABLED
   PyUnstable_Module_SetGIL(module, Py_MOD_GIL_NOT_USED);
 #endif
@@ -2305,12 +2684,15 @@ PyObject* initModule() {
 #endif
 #if defined(USE_CUDA)
   ASSERT_TRUE(StaticCudaLauncher_init(module));
+  ASSERT_TRUE(FastCudaLauncher_init(module));
 #endif
 #if defined(USE_XPU) && !defined(_WIN32)
   ASSERT_TRUE(StaticXpuLauncher_init(module));
+  ASSERT_TRUE(FastXpuLauncher_init(module));
 #endif
 #ifdef USE_MPS
   torch::mps::initModule(module);
+  THPMPSStream_init(module);
 #endif
 #ifdef USE_XPU
   torch::xpu::initModule(module);
@@ -2333,7 +2715,6 @@ PyObject* initModule() {
   THCPEvent_init(module);
   THCPGraph_init(module);
   THCPMemPool_init(module);
-  THCPGreenContext_init(module);
 #endif
 
 #ifdef USE_XPU
@@ -2344,6 +2725,8 @@ PyObject* initModule() {
 #endif
 
   torch::distributed::initPlacementBindings(module);
+
+  torch::initTensorIteratorBindings(module);
 
   auto set_module_attr =
       [&](const char* name, PyObject* v, bool incref = true) {
@@ -2367,12 +2750,19 @@ PyObject* initModule() {
 #endif
   ASSERT_TRUE(set_module_attr("_has_cudnn", has_cudnn));
 
-#if defined(USE_CUSPARSELT)
+#if defined(USE_CUSPARSELT) || defined(USE_HIPSPARSELT)
   PyObject* has_cusparselt = Py_True;
 #else
   PyObject* has_cusparselt = Py_False;
 #endif
   ASSERT_TRUE(set_module_attr("_has_cusparselt", has_cusparselt));
+
+#if defined(USE_CUFILE)
+  PyObject* has_gds = Py_True;
+#else
+  PyObject* has_gds = Py_False;
+#endif
+  ASSERT_TRUE(set_module_attr("_has_gds", has_gds));
 
 #if AT_MKL_ENABLED() || AT_POCKETFFT_ENABLED()
   PyObject* has_spectral = Py_True;
@@ -2399,19 +2789,106 @@ PyObject* initModule() {
   auto py_module = py::reinterpret_borrow<py::module>(module);
   py_module.def("_initCrashHandler", &_initCrashHandler);
   py_module.def("_demangle", &c10::demangle);
-  py_module.def("_log_api_usage_once", &LogAPIUsageOnceFromPython);
-  py_module.def("_log_api_usage_metadata", &LogAPIUsageMetadataFromPython);
+  py_module.def("_is_pybind11_type", [](py::handle cls) {
+    if (!PyType_Check(cls.ptr())) {
+      return false;
+    }
+    auto* type = reinterpret_cast<PyTypeObject*>(cls.ptr());
+    return !py::detail::all_type_info(type).empty();
+  });
 
-  py_module.def("vitals_enabled", &at::vitals::torchVitalEnabled);
+  // Serialized access to the process environment. Prefer these over Python's
+  // os.environ/os.getenv when torch is loaded: they share c10's env mutex, so
+  // reads and writes are consistent with C++ code that also goes through
+  // c10::utils::{get,set}_env.
+  py_module.def("_getenv", &c10::utils::get_env);
   py_module.def(
-      "set_vital",
-      [](const std::string& vital,
-         const std::string& attr,
-         const std::string& value) {
-        return at::vitals::VitalsAPI.setVital(vital, attr, value);
-      });
-  py_module.def(
-      "read_vitals", []() { return at::vitals::VitalsAPI.readVitals(); });
+      "_setenv",
+      &c10::utils::set_env,
+      py::arg("name"),
+      py::arg("value"),
+      py::arg("overwrite") = true);
+  py_module.def("_unsetenv", &c10::utils::unset_env);
+
+  {
+    using at::impl::FakeDispatchCategory;
+    auto add_for = [](FakeDispatchCategory category) {
+      return [category](const std::string& name, const std::string& overload) {
+        at::impl::fakeDispatchTableAdd(
+            category, c10::OperatorName(name, overload));
+      };
+    };
+    py_module.def(
+        "_fake_dispatch_register_decomp",
+        add_for(FakeDispatchCategory::Decomp));
+    py_module.def(
+        "_fake_dispatch_register_meta", add_for(FakeDispatchCategory::Meta));
+    py_module.def(
+        "_fake_dispatch_register_op_impl",
+        add_for(FakeDispatchCategory::OpImpl));
+    py_module.def(
+        "_fake_dispatch_register_prim_meta",
+        add_for(FakeDispatchCategory::PrimMeta));
+    py_module.def(
+        "_fake_dispatch_register_python_cia",
+        add_for(FakeDispatchCategory::PythonCIA));
+    py_module.def(
+        "_fake_dispatch_deregister_python_cia",
+        [](const std::string& name, const std::string& overload) {
+          at::impl::fakeDispatchTableRemove(
+              FakeDispatchCategory::PythonCIA,
+              c10::OperatorName(name, overload));
+        });
+    py_module.def(
+        "_fake_dispatch_register_custom_op_impl",
+        add_for(FakeDispatchCategory::CustomOpImpl));
+    py_module.def(
+        "_fake_dispatch_register_static_shape_decomp",
+        add_for(FakeDispatchCategory::StaticShapeDecomp));
+    py_module.def(
+        "_fake_dispatch_register_cpp_meta_supports_symint",
+        add_for(FakeDispatchCategory::CppMetaSupportsSymint));
+    py_module.def(
+        "_fake_dispatch_deregister_decomp",
+        [](const std::string& name, const std::string& overload) {
+          const c10::OperatorName op_name(name, overload);
+          at::impl::fakeDispatchTableRemove(
+              FakeDispatchCategory::Decomp, op_name);
+          at::impl::fakeDispatchTableRemove(
+              FakeDispatchCategory::StaticShapeDecomp, op_name);
+        });
+    py_module.def(
+        "_fake_dispatch_deregister_meta",
+        [](const std::string& name, const std::string& overload) {
+          at::impl::fakeDispatchTableRemove(
+              FakeDispatchCategory::Meta, c10::OperatorName(name, overload));
+        });
+    py_module.def(
+        "_fake_dispatch_contains_static_shape_decomp",
+        [](const std::string& name, const std::string& overload) {
+          return at::impl::fakeDispatchTableContains(
+              FakeDispatchCategory::StaticShapeDecomp,
+              c10::OperatorName(name, overload));
+        });
+    py_module.def(
+        "_fake_dispatch_deregister_op_impl",
+        [](const std::string& name, const std::string& overload) {
+          at::impl::fakeDispatchTableRemove(
+              FakeDispatchCategory::OpImpl, c10::OperatorName(name, overload));
+        });
+    py_module.def(
+        "_fake_dispatch_deregister_custom_op_impl",
+        [](const std::string& name, const std::string& overload) {
+          at::impl::fakeDispatchTableRemove(
+              FakeDispatchCategory::CustomOpImpl,
+              c10::OperatorName(name, overload));
+        });
+  }
+  py_module.def("_ensureDeviceGuardSet", [](std::string& device_type) {
+    c10::impl::ensureDeviceGuardSet(c10::Device(device_type).type());
+  });
+
+  py_module.def("_log_api_usage_metadata", &LogAPIUsageMetadataFromPython);
 
   py_module.def(
       "init_num_threads",
@@ -2429,6 +2906,25 @@ Call this whenever a new thread is created in order to propagate values from
     at::caching::set_cached_tensors_enabled(enabled);
   });
 
+  py_module.def("_set_native_aot_enabled", [](bool enabled) {
+    at::globalContext().setAllowNativeAot(enabled);
+  });
+
+  py_module.def("_get_native_aot_enabled", []() {
+    return at::globalContext().allowNativeAot();
+  });
+
+  // Not a user-facing switch, unlike _set_native_aot_enabled: it masks ops
+  // whose AOT kernels ARE the implementation, changing what the op computes.
+  // Called only by torch._native._unconditional_masked().
+  py_module.def("_set_native_aot_unconditional_masked", [](bool masked) {
+    at::globalContext().setMaskUnconditionalNativeAot(masked);
+  });
+
+  py_module.def("_get_native_aot_unconditional_masked", []() {
+    return at::globalContext().maskUnconditionalNativeAot();
+  });
+
   py_module.def("_add_cached_tensor", [](const at::Tensor& t) {
     at::caching::add_cached_tensor(t);
   });
@@ -2441,11 +2937,346 @@ Call this whenever a new thread is created in order to propagate values from
     return at::caching::is_cached_tensor(t);
   });
 
+  py_module.def("_is_fake_tensor", [](const at::Tensor& t) -> bool {
+    return t.is_fake();
+  });
+
+  py_module.def("_enable_fake_tensor_custom_op_profiles", []() {
+    torch::fake_tensor::custom_op_profiles_ever_enabled.store(
+        true, std::memory_order_relaxed);
+  });
+
+  py_module.def("_fake_device", [](const at::Tensor& t) -> c10::Device {
+    auto fd = t.unsafeGetTensorImpl()->fake_device();
+    TORCH_CHECK(fd.has_value(), "Tensor does not have a fake device");
+    return *fd;
+  });
+
+  py_module.def(
+      "_set_fake_device",
+      [](const at::Tensor& t, c10::Device device) {
+        at::set_and_normalize_fake_device(t.unsafeGetTensorImpl(), device);
+      },
+      py::arg("t"),
+      py::arg("device"));
+
+  py_module.def(
+      "_set_real_tensor",
+      [](const at::Tensor& fake, const at::Tensor& real) {
+        fake.unsafeGetTensorImpl()->set_real_tensor(real.getIntrusivePtr());
+      },
+      py::arg("fake"),
+      py::arg("real"));
+
+  py_module.def("_get_real_tensor", [](const at::Tensor& fake) -> py::object {
+    auto real = fake.unsafeGetTensorImpl()->real_tensor();
+    if (!real) {
+      return py::none();
+    }
+    return py::cast(at::Tensor(std::move(real)));
+  });
+
+  py_module.def("_clear_fake_real_tensor", [](const at::Tensor& fake) {
+    fake.unsafeGetTensorImpl()->set_real_tensor(nullptr);
+  });
+
+  // See Note [C++ fake dispatch keys]
+  py_module.def(
+      "_set_fake_dispatch_keys",
+      [](const at::Tensor& fake, std::optional<c10::DispatchKeySet> keys) {
+        TORCH_CHECK(fake.defined(), "Expected a defined tensor");
+        TORCH_CHECK(fake.is_fake(), "Expected a fake tensor");
+        fake.unsafeGetTensorImpl()->set_fake_dispatch_keys(keys);
+      },
+      py::arg("fake"),
+      py::arg("keys"));
+
+  py_module.def(
+      "_get_fake_dispatch_keys",
+      [](const at::Tensor& fake) {
+        TORCH_CHECK(fake.defined(), "Expected a defined tensor");
+        TORCH_CHECK(fake.is_fake(), "Expected a fake tensor");
+        return fake.unsafeGetTensorImpl()->fake_dispatch_keys();
+      },
+      py::arg("fake"));
+
+  // The memo bindings read the epoch from the fake's mode, so callers need not
+  // reach its Python object. They take a C++ fake: the setters raise for any
+  // other tensor and the getters return None. A fake without a mode has no
+  // memos: the getters return None and the setters store nothing.
+  py_module.def(
+      "_set_fake_sym_memo",
+      [](const at::Tensor& fake, const std::string& name, c10::SymInt memo) {
+        TORCH_CHECK(fake.defined(), "Expected a defined tensor");
+        TORCH_CHECK(fake.is_fake(), "Expected a fake tensor");
+        auto* impl = fake.unsafeGetTensorImpl();
+        if (auto mode = impl->fake_tensor_mode()) {
+          impl->set_fake_sym_memo(name, std::move(memo), mode->epoch_);
+        }
+      },
+      py::arg("fake"),
+      py::arg("name"),
+      py::arg("memo"));
+
+  py_module.def(
+      "_get_fake_sym_memo",
+      [](const at::Tensor& fake,
+         const std::string& name) -> std::optional<c10::SymInt> {
+        if (!fake.defined() || !fake.is_fake()) {
+          return std::nullopt;
+        }
+        auto* impl = fake.unsafeGetTensorImpl();
+        auto mode = impl->fake_tensor_mode();
+        if (!mode) {
+          return std::nullopt;
+        }
+        return impl->fake_sym_memo(name, mode->epoch_);
+      },
+      py::arg("fake"),
+      py::arg("name"));
+
+  py_module.def(
+      "_set_fake_item_memo",
+      [](const at::Tensor& fake,
+         const py::object& memo,
+         bool keep_across_epochs) {
+        TORCH_CHECK(fake.defined(), "Expected a defined tensor");
+        TORCH_CHECK(fake.is_fake(), "Expected a fake tensor");
+        // The types an item memo holds. This rules out tensors and containers,
+        // which could hold a reference back to the tensor in a cycle the GC
+        // cannot see, as it does not traverse ExtraMeta; it is best effort, as
+        // an attribute set on a SymInt still could.
+        auto* obj = memo.ptr();
+        TORCH_CHECK_TYPE(
+            PyBool_Check(obj) || PyLong_CheckExact(obj) ||
+                PyFloat_CheckExact(obj) || torch::is_symint(memo) ||
+                torch::is_symfloat(memo) || torch::is_symbool(memo),
+            "Expected an int, float, bool, SymInt, SymFloat or SymBool memo, got ",
+            THPUtils_typename(obj));
+        auto* impl = fake.unsafeGetTensorImpl();
+        auto mode = impl->fake_tensor_mode();
+        if (!mode) {
+          return;
+        }
+        impl->set_fake_item_memo(
+            std::make_shared<c10::SafePyObject>(
+                memo.inc_ref().ptr(), getPyInterpreter()),
+            keep_across_epochs ? std::nullopt
+                               : std::optional<uint64_t>(mode->epoch_));
+      },
+      py::arg("fake"),
+      py::arg("memo"),
+      py::kw_only(),
+      py::arg("keep_across_epochs"));
+
+  py_module.def(
+      "_get_fake_item_memo",
+      [](const at::Tensor& fake) -> py::object {
+        if (!fake.defined() || !fake.is_fake()) {
+          return py::none();
+        }
+        auto* impl = fake.unsafeGetTensorImpl();
+        auto mode = impl->fake_tensor_mode();
+        if (!mode) {
+          return py::none();
+        }
+        auto memo = impl->fake_item_memo(mode->epoch_);
+        if (!memo) {
+          return py::none();
+        }
+        return py::reinterpret_borrow<py::object>(
+            memo->ptr(getPyInterpreter()));
+      },
+      py::arg("fake"));
+
+  py_module.def("_get_fake_constant", [](const at::Tensor& t) -> py::object {
+    TORCH_CHECK(t.defined(), "Expected a defined tensor");
+    TORCH_CHECK(t.is_fake(), "Expected a fake tensor");
+    auto mode = t.unsafeGetTensorImpl()->fake_tensor_mode();
+    TORCH_CHECK(mode, "Fake tensor has no associated FakeTensorMode");
+    const auto& constant = mode->get_constant(t.unsafeGetTensorImpl());
+    if (!constant) {
+      return py::none();
+    }
+    return py::cast(at::Tensor(constant));
+  });
+
+  py_module.def(
+      "_set_fake_constant",
+      [](const at::Tensor& fake, const std::optional<at::Tensor>& constant) {
+        TORCH_CHECK(fake.defined(), "Expected a defined tensor");
+        TORCH_CHECK(fake.is_fake(), "Expected a fake tensor");
+        if (constant) {
+          TORCH_CHECK(
+              constant->defined(), "Expected a defined constant tensor");
+          TORCH_CHECK(
+              !constant->is_fake(), "Expected a non-fake constant tensor");
+        }
+        auto mode = fake.unsafeGetTensorImpl()->fake_tensor_mode();
+        TORCH_CHECK(mode, "Fake tensor has no associated FakeTensorMode");
+        mode->set_constant(
+            fake.unsafeGetTensorImpl(),
+            constant ? constant->getIntrusivePtr() : nullptr);
+      },
+      py::arg("fake"),
+      py::arg("constant"));
+
+  py_module.def(
+      "_invalidate_fake_constant_aliases",
+      [](py::object mode, const at::Tensor& tensor) {
+        TORCH_CHECK(tensor.defined(), "Expected a defined tensor");
+        auto fake_mode = torch::fake_tensor::getCppFakeTensorMode(mode.ptr());
+        fake_mode->invalidate_constant_aliases(
+            tensor.storage().unsafeGetStorageImpl());
+      },
+      py::arg("mode"),
+      py::arg("tensor"));
+
+  py_module.def("_fake_tensor_to_list", [](const at::Tensor& t) {
+    return py::reinterpret_steal<py::object>(
+        torch::utils::fake_tensor_to_list(t));
+  });
+
+  TORCH_CHECK_PYTHON(
+      PyModule_AddType(module, &torch::fake_tensor::PyCppFakeTensorModeType) >=
+      0);
+
+  // The C++ counterpart of Python's FakeTensorConverter.from_meta_and_device.
+  // It takes no pytype or dispatch_keys: a C++ fake is always a plain Tensor,
+  // and callers record other metadata on the result. It does not memoize;
+  // callers such as the converter do. It rejects the inputs Python's does,
+  // raising TypeError, ValueError or, for a disallowed meta device,
+  // RuntimeError, where Python raises AssertionError. Unlike Python's, it also
+  // rejects every tensor subclass with __torch_dispatch__ (Python's accepts one
+  // whose dispatched detach returns a plain tensor) and functional and
+  // functorch wrappers, and it takes device as a torch.device, not a string.
+  py_module.def(
+      "_from_meta_and_device",
+      [](const at::Tensor& meta,
+         c10::Device device,
+         const py::object& py_mode) {
+        auto mode = torch::fake_tensor::getCppFakeTensorMode(py_mode);
+        // A functional or functorch wrapper would be copied as a wrapper whose
+        // inner tensor is not fake. Checked first, as reading a subclass's
+        // device can run its __torch_dispatch__.
+        constexpr auto wrapper_ks = c10::python_ks |
+            c10::DispatchKeySet(c10::DispatchKey::Functionalize) |
+            c10::functorch_transforms_ks |
+            c10::DispatchKeySet(c10::DispatchKey::BatchedNestedTensor);
+        TORCH_CHECK_TYPE(
+            !meta.key_set().has_any(wrapper_ks),
+            "_from_meta_and_device does not accept tensor subclasses with "
+            "__torch_dispatch__ or functional or functorch wrappers, got "
+            "dispatch keys ",
+            meta.key_set());
+        TORCH_CHECK_VALUE(
+            meta.is_meta(),
+            "_from_meta_and_device: tensor's device must be 'meta', got ",
+            meta.device().type());
+        auto* impl = meta.unsafeGetTensorImpl();
+        // A fake also reads as meta on the meta device or inside a kernel
+        TORCH_CHECK_VALUE(
+            !impl->is_fake(),
+            "_from_meta_and_device: expected a plain meta tensor that is not "
+            "fake; use an existing fake directly");
+        // Like Python's FakeTensor(mode, meta, device), which goes through
+        // _make_subclass: a new detached fake sharing meta's storage (or, for a
+        // sparse meta, its indices and values). meta keeps its own device and
+        // autograd state. As in Python, the shared storage is marked as a
+        // fake's; a sparse meta has no storage to mark. This call marks only
+        // the outer sparse TensorImpl fake. The C++ fake fallback later marks
+        // retained COO _indices/_values outputs fake in place. The
+        // caller's shared components then acquire that mode/device too; reusing
+        // the outer meta tensor with another mode/device can fail on access.
+        // See Note [In-place conversion of Meta outputs].
+        c10::intrusive_ptr<c10::TensorImpl> out_impl;
+        {
+          // As in no_dispatch(). Otherwise an active dispatch mode would run
+          // the detach, and an active C++ mode or the Python dispatcher would
+          // see the placeholder indices and values that the sparse impls'
+          // copies allocate with at::empty. _make_subclass disables the Python
+          // dispatcher too.
+          torch::DisableTorchDispatch no_dispatch;
+          c10::impl::DisablePythonDispatcher no_python_dispatcher;
+          out_impl = meta.detach().getIntrusivePtr();
+          out_impl->set_allow_tensor_metadata_change(true);
+        }
+        // Before marking the shared storage, as this can throw
+        out_impl->set_requires_grad(meta.requires_grad());
+        at::init_cpp_fake(out_impl.get(), device, mode);
+        return at::Tensor(std::move(out_impl));
+      },
+      py::arg("meta"),
+      py::arg("device"),
+      py::arg("mode"));
+
+  // The Python object (a CppFakeTensorMode) of a C++ fake's mode, or None for
+  // any other tensor, including a Python FakeTensor (maybe_get_fake_mode
+  // handles those) and a tensor with the Fake key but no mode (see
+  // _set_fake_device). Unlike maybe_get_fake_mode, it does not look inside
+  // functional, functorch or traceable wrapper tensors. A missing Python
+  // wrapper is created, including for modes made in C++.
+  py_module.def("_maybe_get_fake_mode", [](const at::Tensor& t) -> py::object {
+    if (!t.defined() || !t.is_fake()) {
+      return py::none();
+    }
+    return torch::fake_tensor::getCppFakeTensorModePyObj(
+        t.unsafeGetTensorImpl()->fake_tensor_mode());
+  });
+
   py_module.def("_storage_Use_Count", [](size_t storage_impl_ptr) {
     // NOLINTNEXTLINE(performance-no-int-to-ptr)
     c10::StorageImpl* storage_impl = (c10::StorageImpl*)storage_impl_ptr;
     return c10::raw::intrusive_ptr::use_count(storage_impl);
   });
+
+  py_module.def(
+      "_storage_throw_on_immutable_data_ptr", [](size_t storage_impl_ptr) {
+        // NOLINTNEXTLINE(performance-no-int-to-ptr)
+        c10::StorageImpl* storage_impl = (c10::StorageImpl*)storage_impl_ptr;
+        return storage_impl->throw_on_immutable_data_ptr();
+      });
+
+  py_module.def(
+      "_storage_throw_on_mutable_data_ptr", [](size_t storage_impl_ptr) {
+        // NOLINTNEXTLINE(performance-no-int-to-ptr)
+        c10::StorageImpl* storage_impl = (c10::StorageImpl*)storage_impl_ptr;
+        return storage_impl->throw_on_mutable_data_ptr();
+      });
+
+  py_module.def(
+      "_set_storage_access_error_msg", [](const at::Tensor& t, std::string s) {
+        t.unsafeGetTensorImpl()
+            ->release_storage_and_set_meta_custom_data_ptr_error_msg_(s);
+      });
+
+  py_module.def(
+      "_set_storage_data_ptr_access_error_msg",
+      [](size_t storage_impl_ptr, std::string s) {
+        // NOLINTNEXTLINE(performance-no-int-to-ptr)
+        c10::StorageImpl* storage_impl = (c10::StorageImpl*)storage_impl_ptr;
+        storage_impl->release_data_and_set_meta_custom_data_ptr_error_msg_(s);
+      });
+
+  py_module.def(
+      "_clear_storage_data_ptr_access_error_msg", [](size_t storage_impl_ptr) {
+        // NOLINTNEXTLINE(performance-no-int-to-ptr)
+        c10::StorageImpl* storage_impl = (c10::StorageImpl*)storage_impl_ptr;
+        storage_impl->clear_data_ptr_access_error_msg_();
+      });
+
+  py_module.def(
+      "_tensors_data_ptrs_at_indices_equal",
+      [](py::list& tensors, py::list& data_ptrs, py::list& indices) {
+        for (auto index : indices) {
+          auto t = tensors[index].cast<at::Tensor>();
+          auto data_ptr = data_ptrs[index].cast<uintptr_t>();
+          if (reinterpret_cast<uintptr_t>(t.data_ptr()) != data_ptr) {
+            return false;
+          }
+        }
+        return true;
+      });
 
   ASSERT_TRUE(
       set_module_attr("has_openmp", at::hasOpenMP() ? Py_True : Py_False));
@@ -2485,8 +3316,61 @@ Call this whenever a new thread is created in order to propagate values from
 #endif
   });
 
+  py_module.def(
+      "_is_contiguous_or_false",
+      [](c10::SymIntArrayRef sizes, c10::SymIntArrayRef strides) {
+        TORCH_CHECK(
+            sizes.size() == strides.size(),
+            "sizes and strides must have the same length");
+        return c10::_is_contiguous_or_false(sizes, strides);
+      });
+  py_module.def(
+      "_is_channels_last_contiguous_2d_or_false",
+      [](c10::SymIntArrayRef sizes, c10::SymIntArrayRef strides) {
+        TORCH_CHECK(
+            sizes.size() == strides.size(),
+            "sizes and strides must have the same length");
+        return c10::_is_channels_last_contiguous_2d_or_false(sizes, strides);
+      });
+  py_module.def(
+      "_is_channels_last_contiguous_3d_or_false",
+      [](c10::SymIntArrayRef sizes, c10::SymIntArrayRef strides) {
+        TORCH_CHECK(
+            sizes.size() == strides.size(),
+            "sizes and strides must have the same length");
+        return c10::_is_channels_last_contiguous_3d_or_false(sizes, strides);
+      });
+  py_module.def(
+      "_is_contiguous",
+      [](c10::SymIntArrayRef sizes,
+         c10::SymIntArrayRef strides,
+         const c10::SymInt& numel) {
+        TORCH_CHECK(
+            sizes.size() == strides.size(),
+            "sizes and strides must have the same length");
+        return c10::_compute_contiguous<c10::SymInt>(sizes, strides, numel);
+      });
+  py_module.def(
+      "_is_channels_last_contiguous_2d",
+      [](c10::SymIntArrayRef sizes, c10::SymIntArrayRef strides) {
+        TORCH_CHECK(
+            sizes.size() == strides.size(),
+            "sizes and strides must have the same length");
+        return c10::_compute_channels_last_contiguous_2d<c10::SymInt>(
+            sizes, strides);
+      });
+  py_module.def(
+      "_is_channels_last_contiguous_3d",
+      [](c10::SymIntArrayRef sizes, c10::SymIntArrayRef strides) {
+        TORCH_CHECK(
+            sizes.size() == strides.size(),
+            "sizes and strides must have the same length");
+        return c10::_compute_channels_last_contiguous_3d<c10::SymInt>(
+            sizes, strides);
+      });
+
   py::class_<WeakTensorRef>(py_module, "_WeakTensorRef")
-      .def(py::init([](py::object tensor) {
+      .def(py::init([](const py::object& tensor) {
         return WeakTensorRef(THPVariable_Unpack(tensor.ptr()));
       }))
       .def("expired", &WeakTensorRef::expired);
@@ -2526,7 +3410,7 @@ Call this whenever a new thread is created in order to propagate values from
          at::SymIntArrayRef dilation_,
          bool transposed_,
          at::SymIntArrayRef output_padding_,
-         c10::SymInt groups_) {
+         const c10::SymInt& groups_) {
         return at::native::select_conv_backend(
             input,
             weight,
@@ -2536,7 +3420,7 @@ Call this whenever a new thread is created in order to propagate values from
             dilation_,
             transposed_,
             output_padding_,
-            std::move(groups_),
+            groups_,
             std::nullopt);
       },
       py::arg("input"),
@@ -2560,7 +3444,7 @@ Call this whenever a new thread is created in order to propagate values from
          at::SymIntArrayRef dilation_,
          bool transposed_,
          at::SymIntArrayRef output_padding_,
-         c10::SymInt groups_,
+         const c10::SymInt& groups_,
          std::optional<std::vector<c10::SymInt>> bias_sizes_opt) {
         c10::OptionalArrayRef<c10::SymInt> ref = std::nullopt;
         if (bias_sizes_opt) {
@@ -2575,7 +3459,7 @@ Call this whenever a new thread is created in order to propagate values from
             dilation_,
             transposed_,
             output_padding_,
-            std::move(groups_),
+            groups_,
             ref);
       },
       py::arg("input"),
@@ -2621,18 +3505,37 @@ Call this whenever a new thread is created in order to propagate values from
       .def_readonly("is_causal", &sdp::sdp_params::is_causal)
       .def_readonly("enable_gqa", &sdp::sdp_params::enable_gqa);
 
-  py::enum_<sdp::SDPBackend>(
-      py_module,
-      "_SDPBackend",
-      "An enum-like class that contains the different backends for scaled dot product attention.\n\n... warning:: This class is in beta and subject to change.\n\n"
-      "This backend class is designed to be used with the sdpa_kernel context manager."
-      "See :func: torch.nn.attention.sdpa_kernel for more details.")
-      .value("ERROR", sdp::SDPBackend::error)
-      .value("MATH", sdp::SDPBackend::math)
-      .value("FLASH_ATTENTION", sdp::SDPBackend::flash_attention)
-      .value("EFFICIENT_ATTENTION", sdp::SDPBackend::efficient_attention)
-      .value("CUDNN_ATTENTION", sdp::SDPBackend::cudnn_attention)
-      .value("OVERRIDEABLE", sdp::SDPBackend::overrideable);
+  {
+    py::options options;
+    options.disable_enum_members_docstring();
+
+    py::enum_<sdp::SDPBackend>(
+        py_module,
+        "_SDPBackend",
+        "An enum-like class that contains the different backends for scaled dot product attention.\n\n"
+        ".. warning:: This class is in beta and subject to change.\n\n"
+        "This backend class is designed to be used with the sdpa_kernel context manager. "
+        "See :func:`torch.nn.attention.sdpa_kernel` for more details.\n\n"
+        "The following members are available:\n\n"
+        "- ``ERROR``: Represents an error while determining the backend.\n"
+        "- ``MATH``: Selects the PyTorch implementation defined in C++ that "
+        "matches the formulation in "
+        ":func:`torch.nn.functional.scaled_dot_product_attention`.\n"
+        "- ``FLASH_ATTENTION``: Selects the FlashAttention backend. The default "
+        "CUDA implementation uses `FlashAttention-2`_: Faster Attention with "
+        "Better Parallelism and Work Partitioning.\n"
+        "- ``EFFICIENT_ATTENTION``: Selects `Memory-Efficient Attention`_.\n"
+        "- ``CUDNN_ATTENTION``: Selects the cuDNN scaled dot product attention implementation.\n"
+        "- ``OVERRIDEABLE``: Selects an overrideable backend provided by an extension.\n\n"
+        ".. _FlashAttention-2: https://arxiv.org/abs/2307.08691\n"
+        ".. _Memory-Efficient Attention: https://github.com/facebookresearch/xformers")
+        .value("ERROR", sdp::SDPBackend::error)
+        .value("MATH", sdp::SDPBackend::math)
+        .value("FLASH_ATTENTION", sdp::SDPBackend::flash_attention)
+        .value("EFFICIENT_ATTENTION", sdp::SDPBackend::efficient_attention)
+        .value("CUDNN_ATTENTION", sdp::SDPBackend::cudnn_attention)
+        .value("OVERRIDEABLE", sdp::SDPBackend::overrideable);
+  }
 
   py_module.def("_is_flash_attention_available", []() {
 #if defined(USE_CUDA) || defined(USE_XPU)
@@ -2668,6 +3571,13 @@ Call this whenever a new thread is created in order to propagate values from
         return false;
 #endif
       });
+  py_module.def("_is_cudnn_attention_decode_disabled", []() {
+#ifdef USE_CUDA
+    return sdp::is_cudnn_attention_decode_disabled();
+#else
+    return false;
+#endif
+  });
 
   py::enum_<at::LinalgBackend>(py_module, "_LinalgBackend")
       .value("Default", at::LinalgBackend::Default)
@@ -2693,13 +3603,16 @@ Call this whenever a new thread is created in order to propagate values from
   py_module.def("_get_blas_preferred_backend", []() {
     return at::globalContext().blasPreferredBackend();
   });
+  py_module.def("_get_blas_default_backend", []() {
+    return at::globalContext().blasDefaultBackend();
+  });
 
   py::enum_<at::blas::ScalingType>(
       py_module, "_ScalingType", "Supported Tensor scaling types")
       .value(
           "TensorWise",
           at::blas::ScalingType::TensorWise,
-          "Single scale per-tensor")
+          "Single scale per tensor or per group for grouped GEMM")
       .value(
           "RowWise", at::blas::ScalingType::RowWise, "Scale per-row of tensor")
       .value(
@@ -2725,7 +3638,19 @@ Call this whenever a new thread is created in order to propagate values from
       .value(
           "SWIZZLE_32_4_4",
           at::blas::SwizzleType::SWIZZLE_32_4_4,
-          "Blackwell-stype 32x4x4 swizzle");
+          "Blackwell-style 32x4x4 swizzle")
+      .value(
+          "SWIZZLE_32_8",
+          at::blas::SwizzleType::SWIZZLE_32_8,
+          "gfx950 32x8 tile")
+      .value(
+          "SWIZZLE_MN_K4",
+          at::blas::SwizzleType::SWIZZLE_MN_K4,
+          "MN-major scales with four values packed along K")
+      .value(
+          "SWIZZLE_128",
+          at::blas::SwizzleType::SWIZZLE_128,
+          "gfx1250 scales grouped by 128 along K");
 
   py::enum_<at::ROCmFABackend>(py_module, "_ROCmFABackend")
       .value("Default", at::ROCmFABackend::Default)
@@ -2739,6 +3664,15 @@ Call this whenever a new thread is created in order to propagate values from
     return at::globalContext().getROCmFAPreferredBackend();
   });
 
+  py_module.def("_is_ck_sdpa_available", []() {
+#ifdef USE_ROCM
+    return at::globalContext().ckSDPASupported() &&
+        at::globalContext().hasCKSDPA();
+#else
+    return false;
+#endif
+  });
+
   py_module.def(
       "_set_sm_carveout_experimental", [](std::optional<int32_t> val) {
         at::globalContext()._setSMCarveout_EXPERIMENTAL(val);
@@ -2749,7 +3683,7 @@ Call this whenever a new thread is created in order to propagate values from
 
   py_module.def(
       "_construct_storage_from_data_pointer",
-      [](int64_t data_ptr, c10::Device device, size_t size_bytes) {
+      [](uintptr_t data_ptr, c10::Device device, size_t size_bytes) {
         return c10::Storage(
             c10::Storage::use_byte_size_t(),
             size_bytes,
@@ -2757,27 +3691,48 @@ Call this whenever a new thread is created in order to propagate values from
             at::DataPtr(reinterpret_cast<void*>(data_ptr), device));
       });
 
+  // raw=True reads and writes the setting as stored, before inheritance is
+  // resolved: "none", or "default" for the initial state of cuda conv/rnn,
+  // where it inherits. It lets code save and restore a setting exactly;
+  // writing back a resolved value would pin a setting that was inheriting.
   py_module.def(
       "_get_fp32_precision_getter",
-      [](const std::string& backend, const std::string& op) {
-        return at::precision2str(at::globalContext().float32Precision(
-            at::str2backend(backend), at::str2op(op)));
-      });
+      [](const std::string& backend, const std::string& op, bool raw) {
+        auto& ctx = at::globalContext();
+        const auto b = at::str2backend(backend);
+        const auto o = at::str2op(op);
+        if (!raw) {
+          return at::precision2str(ctx.float32Precision(b, o));
+        }
+        const auto p = ctx.rawFloat32Precision(b, o);
+        return p == at::Float32Precision::DEFAULT ? std::string("default")
+                                                  : at::precision2str(p);
+      },
+      py::arg("backend"),
+      py::arg("op"),
+      py::arg("raw") = false);
 
   py_module.def(
       "_set_fp32_precision_setter",
       [](const std::string& backend,
          const std::string& op,
-         const std::string& precision) {
+         const std::string& precision,
+         bool raw) {
         at::globalContext().setFloat32Precision(
             at::str2backend(backend),
             at::str2op(op),
-            at::str2precision(precision));
+            raw && precision == "default" ? at::Float32Precision::DEFAULT
+                                          : at::str2precision(precision));
         return precision;
-      });
+      },
+      py::arg("backend"),
+      py::arg("op"),
+      py::arg("precision"),
+      py::arg("raw") = false);
 
   py_module.def(
       "_stash_obj_in_tls", [](const std::string& key, py::handle arg) {
+        Py_INCREF(arg.ptr());
         at::impl::ThreadLocalPythonObjects::get_state().set(
             key,
             std::make_shared<c10::SafePyObject>(arg.ptr(), getPyInterpreter()));
@@ -2792,6 +3747,10 @@ Call this whenever a new thread is created in order to propagate values from
 
   py_module.def("_is_key_in_tls", [](const std::string& key) -> bool {
     return at::impl::ThreadLocalPythonObjects::get_state().contains(key);
+  });
+
+  py_module.def("_remove_obj_from_tls", [](const std::string& key) {
+    at::impl::ThreadLocalPythonObjects::erase(key);
   });
 
   py_module.def("_accelerator_hooks_device_count", []() {
@@ -2905,11 +3864,40 @@ Call this whenever a new thread is created in order to propagate values from
       static_cast<void (*)(
           const at::Tensor&, std::unordered_map<std::string, bool>)>(
           torch::jit::setTensorMetadata));
+  py_module.def(
+      "_copy_backend_meta",
+      &torch::jit::copyBackendMeta,
+      py::arg("src"),
+      py::arg("dst"),
+      py::arg("for_fake") = false);
   py_module.def("_dispatch_key_set", [](const at::Tensor& x) {
     return toString(x.key_set());
   });
   py_module.def(
       "_has_storage", [](const at::Tensor& x) { return x.has_storage(); });
+  // True iff x has a storage with a non-null data pointer, i.e. False for
+  // wrapper subclasses at any storage offset. Never raises and never
+  // materializes COW storages. See Note [Invalid Python Storages].
+  py_module.def("_has_storage_data", [](const at::Tensor& x) {
+    if (!x.has_storage()) {
+      return false;
+    }
+    auto* storage =
+        x.unsafeGetTensorImpl()->unsafe_storage().unsafeGetStorageImpl();
+    // Nothing is mutated here: the pointer is only read. Unlike the checked
+    // accessors, _mutable_data_ptr_no_checks() neither materializes a COW
+    // storage nor raises for storages whose data access is forbidden (e.g.
+    // FakeTensor storages).
+    return storage->_mutable_data_ptr_no_checks().get() != nullptr;
+  });
+
+  // See Note [C++ in_kernel_invocation].
+  torch::impl::py_context_manager<c10::impl::InKernelInvocationGuard>(
+      py_module, "_InKernelInvocation");
+
+  py_module.def("_in_kernel_invocation", []() {
+    return c10::impl::FakeTensorModeTLS::in_kernel_invocation();
+  });
 
   py_module.def("_set_meta_in_tls_dispatch_include", [](bool meta_in_tls) {
     auto local_keyset = c10::impl::tls_local_dispatch_key_set();
@@ -2936,7 +3924,7 @@ Call this whenever a new thread is created in order to propagate values from
 
   py_module.def(
       "_should_allow_numbers_as_tensors", [](const std::string& name) {
-        return torch::should_allow_numbers_as_tensors(name);
+        return at::should_allow_numbers_as_tensors(name);
       });
 
   py_module.def(
@@ -2966,9 +3954,59 @@ Call this whenever a new thread is created in order to propagate values from
   py_module.def(
       "_is_cow_tensor",
       [](const at::Tensor& tensor) {
-        return c10::impl::cow::is_cow_data_ptr(tensor.storage().data_ptr());
+        TORCH_CHECK(
+            !tensor.is_fake() &&
+                !tensor.key_set().has(c10::DispatchKey::Python),
+            "_is_cow_tensor is not defined for Python tensor subclasses or FakeTensors");
+        auto* storage = tensor.storage().unsafeGetStorageImpl();
+        return c10::impl::cow::is_cow_data_ptr(
+            storage->_mutable_data_ptr_no_checks());
       },
       "Checks if a tensor's data pointer is COW");
+
+  py_module.def(
+      "_cow_record_done",
+      [](const at::Tensor& tensor) {
+        TORCH_CHECK(
+            !tensor.is_fake() &&
+                !tensor.key_set().has(c10::DispatchKey::Python),
+            "_cow_record_done is not defined for Python tensor subclasses or FakeTensors");
+        c10::impl::cow::record_done(*tensor.storage().unsafeGetStorageImpl());
+      },
+      py::arg("tensor"),
+      R"doc(
+Record completion of earlier CUDA COW uses on the current stream without blocking the CPU.
+
+First join all earlier uses through this tensor, storage aliases (including views),
+and saved pointers onto the current stream. Include uses before the first lazy clone
+and materializing copies. Serialize this call with all host accesses to that storage;
+GPU waits do not serialize host threads. Missing a use can cause data corruption.
+
+Completion releases the old reference retained after materialization, allowing siblings
+to steal it. The materialized tensor remains usable on its new allocation.
+
+Completion is final for each reference; repeated calls are no-ops. If the current
+reference is COW, later data access (including ``const_data_ptr()``) or lazy cloning
+raises, including through storage aliases. Do not submit further work through saved
+pointers to that reference. Independent lazy clones have separate completion state.
+
+Completion must stay within the context's capture, or outside capture for an eager
+context. It has no effect on CPU storage or storage without COW references.
+
+Args:
+    tensor (Tensor): Tensor whose storage's earlier COW uses are complete on
+      the current stream.
+
+Example::
+
+    >>> # xdoctest: +REQUIRES(env:TORCH_DOCTEST_CUDA)
+    >>> import torch
+    >>> x = torch.ones(1024, device="cuda")
+    >>> y = x._lazy_clone()
+    >>> x.add_(1)  # Materializes x; its storage retains the old allocation.
+    >>> torch._C._cow_record_done(x)
+    >>> y.add_(2)  # Can now steal the original allocation without copying.
+)doc");
 
   py_module.def(
       "_get_cudnn_batch_norm_reserve_space_size",

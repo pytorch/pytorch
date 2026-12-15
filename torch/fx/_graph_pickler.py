@@ -1,25 +1,36 @@
+import contextlib
 import dataclasses
 import importlib
 import io
 import itertools
 import pickle
+import weakref
 from abc import abstractmethod
-from collections.abc import Callable
-from typing import Any, NewType, Optional, TypeVar, Union
-from typing_extensions import override, Self
+from collections.abc import Callable, Generator
+from typing import Any, NewType, Self, TypeVar
+from typing_extensions import override
 
 from torch.utils._import_utils import import_dill
 
 
 dill = import_dill()
+stdlib_pickle = pickle
 if dill is not None:
-    pickle = dill  # noqa: F811
+    pickle = dill
 
 import torch
 import torch.utils._pytree as pytree
 from torch._guards import TracingContext
 from torch._inductor.standalone_compile import AOTCompiledArtifact
-from torch._subclasses.fake_tensor import FakeTensor, FakeTensorMode, Tensor
+from torch._library.fake_class_registry import FakeScriptObject
+from torch._subclasses.fake_tensor import (
+    CppFakeTensorMode,
+    FakeTensor,
+    FakeTensorMode,
+    is_fake_tensor,
+    Tensor,
+    unset_fake_temporarily,
+)
 from torch._subclasses.meta_utils import (
     MetaConverter,
     MetaTensorDesc,
@@ -59,10 +70,47 @@ def _node_metadata_key_filter_safe(key: str) -> bool:
 class Options:
     # A filter for which ops will cause the pickler to raise a
     # BypassFxGraphCache exception. If None then all ops are allowed.
-    ops_filter: Optional[Callable[[str], bool]] = _ops_filter_safe
-    node_metadata_key_filter: Optional[Callable[[str], bool]] = (
+    ops_filter: Callable[[str], bool] | None = _ops_filter_safe
+    node_metadata_key_filter: Callable[[str], bool] | None = (
         _node_metadata_key_filter_safe
     )
+    # If True, raw torch.fx.Node objects encountered during pickling will be
+    # silently replaced with None instead of raising an AssertionError.
+    ignore_raw_node: bool = False
+    # If True, an op the pickler has no name to save under is pickled as itself:
+    # one outside SUPPORTED_ROOTS, or one its printed name does not lead back to.
+    pickle_unnamed_ops: bool = False
+    # If False, pickle with the standard library's pickler even where dill is
+    # installed, so that the result loads where it is not.
+    use_dill: bool = True
+
+
+def _unpickle_as_none() -> None:
+    return None
+
+
+def _unpickle_as_weakref(referent: object) -> weakref.ref[object]:
+    return weakref.ref(referent)
+
+
+def _unpickle_as_dead_weakref() -> Callable[[], None]:
+    return lambda: None
+
+
+@contextlib.contextmanager
+def patch_pytree_map_over_slice() -> Generator[None]:
+    if slice in pytree.SUPPORTED_NODES:
+        yield
+        return
+
+    pytree._private_register_pytree_node(
+        slice, lambda x: ([x.start, x.stop, x.step], None), lambda x, c: slice(*x)
+    )
+
+    try:
+        yield
+    finally:
+        pytree._deregister_pytree_node(slice)
 
 
 # pyrefly: ignore [invalid-inheritance]
@@ -72,7 +120,7 @@ class GraphPickler(pickle.Pickler):
     GraphModule.
     """
 
-    def __init__(self, file: io.BytesIO, options: Optional[Options] = None) -> None:
+    def __init__(self, file: io.BytesIO, options: Options | None = None) -> None:
         if dill is not None:
             super().__init__(file, byref=True)
         else:
@@ -88,6 +136,8 @@ class GraphPickler(pickle.Pickler):
         # This is used to describe tensors. It needs to be common across the
         # pickle so that duplicates and views are properly handled.
         self._meta_tensor_describer = MetaTensorDescriber(copy_data=False)
+
+    _PASSTHROUGH_TYPES = frozenset({int, float, str, bytes, bool, type(None)})
 
     @override
     # pyrefly: ignore [bad-override]
@@ -111,7 +161,10 @@ class GraphPickler(pickle.Pickler):
 
         # These are the types that need special handling. See the individual
         # *PickleData classes for details on pickling that particular type.
-        if isinstance(obj, FakeTensor):
+        if type(obj) in self._PASSTHROUGH_TYPES:
+            return NotImplemented
+
+        if is_fake_tensor(obj):
             return _TensorPickleData.reduce_helper(self, obj)
         elif isinstance(obj, torch.fx.GraphModule):
             return _GraphModulePickleData.reduce_helper(self, obj)
@@ -123,9 +176,31 @@ class GraphPickler(pickle.Pickler):
             return _SymNodePickleData.reduce_helper(self, obj)
         elif isinstance(obj, torch._guards.TracingContext):
             return _TracingContextPickleData.reduce_helper(self, obj)
+        elif isinstance(obj, CppFakeTensorMode):
+            return (_unpickle_as_none, ())
+        elif isinstance(obj, FakeScriptObject):
+            from torch._library.opaque_object import is_opaque_constant_type
+
+            real_obj = object.__getattribute__(obj, "real_obj")
+            if real_obj is not None and is_opaque_constant_type(type(real_obj)):
+                # Use default pickling; value-type opaques are picklable.
+                return NotImplemented
+            # Reference-type FakeScriptObjects can't be default-pickled.
+            return (_unpickle_as_none, ())
+        elif isinstance(obj, weakref.ref):
+            # Serialize weakrefs properly: if the referent is alive,
+            # serialize it and reconstruct the weakref on unpickle.
+            # If the referent is dead, unpickle as a dead-weakref-like callable.
+            referent = obj()
+            if referent is not None:
+                return (_unpickle_as_weakref, (referent,))
+            else:
+                return (_unpickle_as_dead_weakref, ())
         else:
             # We should never get a raw Node!
             if isinstance(obj, torch.fx.Node):
+                if self.options.ignore_raw_node:
+                    return (_unpickle_as_none, ())
                 raise AssertionError("Unexpected raw Node during pickling")
             if reduce := _TorchNumpyPickleData.reduce_helper(self, obj):
                 return reduce
@@ -136,31 +211,37 @@ class GraphPickler(pickle.Pickler):
 
     @override
     # pyrefly: ignore [bad-override]
-    def persistent_id(self, obj: object) -> Optional[str]:
+    def persistent_id(self, obj: object) -> str | None:
         if obj is self._unpickle_state:
             return "unpickle_state"
         else:
             return None
 
     @classmethod
-    def dumps(cls, obj: object, options: Optional[Options] = None) -> bytes:
+    def dumps(cls, obj: object, options: Options | None = None) -> bytes:
         """
         Pickle an object.
         """
-        with io.BytesIO() as stream:
+        with patch_pytree_map_over_slice(), io.BytesIO() as stream:
             pickler = cls(stream, options)
-            pickler.dump(obj)
+            if pickler.options.use_dill:
+                pickler.dump(obj)
+            else:
+                _StdlibGraphPickler(stream, pickler).dump(obj)
             return stream.getvalue()
 
     @staticmethod
-    def loads(data: bytes, fake_mode: FakeTensorMode) -> object:
+    def loads(data: bytes, fake_mode: FakeTensorMode | CppFakeTensorMode) -> object:
         """
         Unpickle an object.
         """
-        state = _UnpickleState(fake_mode)
-        with io.BytesIO(data) as stream:
-            unpickler = _GraphUnpickler(stream, state)
-            return unpickler.load()
+        from torch._dynamo.utils import dynamo_timed
+
+        with patch_pytree_map_over_slice(), dynamo_timed("GraphPickler.loads"):
+            state = _UnpickleState(fake_mode)
+            with io.BytesIO(data) as stream:
+                unpickler = _GraphUnpickler(stream, state)
+                return unpickler.load()
 
     @classmethod
     def debug_dumps(
@@ -171,7 +252,7 @@ class GraphPickler(pickle.Pickler):
         max_depth: int = 80,
         max_iter_items: int = 50,
         verbose: bool = True,
-    ) -> Optional[str]:
+    ) -> str | None:
         """
         Find the first leaf that GraphPickler.dumps cannot serialize and return its path.
 
@@ -201,14 +282,14 @@ class GraphPickler(pickle.Pickler):
             if verbose:
                 print(msg)
 
-        def fail_exc(o: Any) -> Optional[BaseException]:
+        def fail_exc(o: Any) -> BaseException | None:
             try:
                 cls.dumps(o, options)
                 return None
             except Exception as e:
                 return e
 
-        def walk(o: Any, path: str, depth: int) -> Optional[str]:
+        def walk(o: Any, path: str, depth: int) -> str | None:
             if depth > max_depth:
                 log(f"{'  ' * depth}Depth limit at {path} ({type(o)})")
                 return path + " (depth_limit)"
@@ -351,10 +432,30 @@ class GraphPickler(pickle.Pickler):
         return bad
 
 
+class _StdlibGraphPickler(stdlib_pickle.Pickler):
+    """The standard library's pickler with the reducers of a GraphPickler."""
+
+    def __init__(self, file: io.BytesIO, reducers: GraphPickler) -> None:
+        super().__init__(file)
+        self._reducers = reducers
+
+    @override
+    # pyrefly: ignore [bad-override]
+    def reducer_override(
+        self, obj: object
+    ) -> tuple[Callable[..., Any], tuple[Any, ...]]:
+        return self._reducers.reducer_override(obj)
+
+    @override
+    # pyrefly: ignore [bad-override]
+    def persistent_id(self, obj: object) -> str | None:
+        return self._reducers.persistent_id(obj)
+
+
 class _UnpickleState:
-    def __init__(self, fake_mode: FakeTensorMode) -> None:
+    def __init__(self, fake_mode: FakeTensorMode | CppFakeTensorMode) -> None:
         self.fake_mode = fake_mode
-        self.meta_converter: MetaConverter[FakeTensor] = MetaConverter()
+        self.meta_converter: MetaConverter[Tensor] = MetaConverter()
 
 
 # This token is passed when pickling to indicate that we want to use the
@@ -447,9 +548,9 @@ class _TensorPickleData:
 
     @classmethod
     def reduce_helper(
-        cls, pickler: GraphPickler, obj: FakeTensor
+        cls, pickler: GraphPickler, obj: Tensor
     ) -> tuple[
-        Callable[[Self, _UnpickleState], FakeTensor], tuple[Self, _UnpickleStateToken]
+        Callable[[Self, _UnpickleState], Tensor], tuple[Self, _UnpickleStateToken]
     ]:
         return cls.unpickle, (
             cls(pickler._meta_tensor_describer, obj),
@@ -474,6 +575,16 @@ class _TensorPickleData:
             )
         self.metadata = dataclasses.replace(metadata, fake_mode=None)
 
+        # A view's base carries its own fake_mode, which drags in the whole
+        # FakeTensorMode -> FakeTensorConverter -> MetaConverter.storage_memo
+        # graph and dies on a meta storage's data_ptr(). unpickle() restores
+        # fake_mode on the base, so clearing it here keeps the two symmetric.
+        if self.metadata.is_view and self.metadata.base is not None:
+            self.metadata = dataclasses.replace(
+                self.metadata,
+                base=dataclasses.replace(self.metadata.base, fake_mode=None),
+            )
+
         # Some debugging/verification
         for k in MetaTensorDesc._UNSERIALIZABLE:
             if k in ("fake_mode", "view_func"):
@@ -481,7 +592,7 @@ class _TensorPickleData:
             if getattr(self.metadata, k) is not None:
                 raise AssertionError(f"not None: {k}: {getattr(self.metadata, k)}")
 
-    def unpickle(self, unpickle_state: _UnpickleState) -> FakeTensor:
+    def unpickle(self, unpickle_state: _UnpickleState) -> Tensor:
         # TODO: make common w/ _output_from_cache_entry() in fake_tensor.py?
         metadata = dataclasses.replace(
             self.metadata,
@@ -497,14 +608,15 @@ class _TensorPickleData:
             metadata = dataclasses.replace(metadata, base=new_base)
 
         def with_fake(
-            make_meta_t: Callable[[], torch.Tensor], device: Union[torch.device, str]
-        ) -> FakeTensor:
-            with no_dispatch():
-                return FakeTensor(
-                    unpickle_state.fake_mode,
-                    make_meta_t(),
-                    # pyrefly: ignore [bad-argument-type]
-                    device,
+            make_meta_t: Callable[[], torch.Tensor], device: torch.device | str
+        ) -> Tensor:
+            with no_dispatch(), unset_fake_temporarily():
+                return (
+                    unpickle_state.fake_mode.fake_tensor_converter.from_meta_and_device(
+                        unpickle_state.fake_mode,
+                        make_meta_t(),
+                        torch.device(device),
+                    )
                 )
 
         return unpickle_state.meta_converter.meta_tensor(
@@ -520,11 +632,12 @@ class _TorchNumpyPickleData:
     @classmethod
     def reduce_helper(
         cls, pickler: GraphPickler, obj: object
-    ) -> Optional[
+    ) -> (
         tuple[
             Callable[[Self, _UnpickleState], object], tuple[Self, _UnpickleStateToken]
         ]
-    ]:
+        | None
+    ):
         if data := cls.from_object(obj):
             return (cls.unpickle, (data, pickler._unpickle_state))
         else:
@@ -539,7 +652,7 @@ class _TorchNumpyPickleData:
         return torch._dynamo.variables.misc.get_np_to_tnp_map()[np]
 
     @classmethod
-    def from_object(cls, tnp: object) -> Optional[Self]:
+    def from_object(cls, tnp: object) -> Self | None:
         if not callable(tnp):
             return None
 
@@ -675,25 +788,27 @@ class _OpPickleData:
             return cls._pickle_op(name, _OpOverloadPickleData, options)
         elif isinstance(op, torch._ops.OpOverloadPacket):
             return cls._pickle_op(name, _OpOverloadPacketPickleData, options)
-        elif name.startswith(_OpFunctionPickleData.SUPPORTED_ROOTS):
+        by_name = None
+        if name.startswith(_OpFunctionPickleData.SUPPORTED_ROOTS):
             root, detail = name.split(".", 1)
-            return _OpFunctionPickleData(root, detail)
-        else:
+            by_name = _OpFunctionPickleData(root, detail)
+        if options.pickle_unnamed_ops and (by_name is None or not by_name.finds(op)):
+            return _OpObjectPickleData(op)
+        if by_name is None:
             # TODO: raise a BypassFxGraphCache so we will just bypass this one...
             raise NotImplementedError(f"TARGET: {type(op)} {op} {name}")
+        return by_name
 
     @staticmethod
     def _pickle_op(
         name: str,
-        datacls: Union[
-            type["_OpOverloadPickleData"], type["_OpOverloadPacketPickleData"]
-        ],
+        datacls: type["_OpOverloadPickleData"] | type["_OpOverloadPacketPickleData"],
         options: Options,
     ) -> "_OpPickleData":
         if (ops_filter := options.ops_filter) and not ops_filter(name):
-            from torch._inductor.codecache import BypassFxGraphCache
+            from torch._inductor.codecache import CacheabilityValidator
 
-            raise BypassFxGraphCache(f"Unable to pickle non-standard op: {name}")
+            CacheabilityValidator.bypass(f"Unable to pickle non-standard op: {name}")
         return datacls(name)
 
     @abstractmethod
@@ -782,7 +897,16 @@ class _OpFunctionPickleData(_OpPickleData):
         self.root = root
         self.name = name
 
+    def finds(self, op: object) -> bool:
+        try:
+            return self._lookup() is op
+        except (AttributeError, ImportError):
+            return False
+
     def unpickle(self, unpickle_state: _UnpickleState) -> object:
+        return self._lookup()
+
+    def _lookup(self) -> object:
         if self.root == "builtins":
             return __builtins__.get(self.name)  # type: ignore[attr-defined]
         elif self.root == "math":
@@ -801,6 +925,16 @@ class _OpFunctionPickleData(_OpPickleData):
             return self._getattr_by_name(einops, self.name)
         else:
             raise NotImplementedError
+
+
+class _OpObjectPickleData(_OpPickleData):
+    """An op saved as itself (Options.pickle_unnamed_ops): a function by reference."""
+
+    def __init__(self, op: object) -> None:
+        self.op = op
+
+    def unpickle(self, unpickle_state: _UnpickleState) -> object:
+        return self.op
 
 
 class _GraphPickleData:

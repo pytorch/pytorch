@@ -10,7 +10,9 @@ from torch.backends import (
     __allow_nonbracketed_mutation,
     _FP32Precision,
     _get_fp32_precision_getter,
+    _get_fp32_precision_state,
     _set_fp32_precision_setter,
+    _set_fp32_precision_state,
     ContextProp,
     PropModule,
 )
@@ -29,7 +31,7 @@ except ImportError:
 #
 # to globally disable CuDNN/MIOpen
 
-__cudnn_version: Optional[int] = None
+__cudnn_version: int | None = None
 
 if _cudnn is not None:
 
@@ -151,6 +153,12 @@ def is_acceptable(tensor):
     return True
 
 
+# The fp32 precision state that set_flags writes. set_flags returns resolved
+# values, so restoring through it pins settings that were inheriting; flags()
+# and torch.export restore these keys exactly instead.
+_FP32_PRECISION_STATE_KEYS = ("cuda.all", "cuda.conv", "cuda.rnn", "cudnn_allow_tf32")
+
+
 def set_flags(
     _enabled=None,
     _benchmark=None,
@@ -158,6 +166,7 @@ def set_flags(
     _deterministic=None,
     _allow_tf32=None,
     _fp32_precision="none",
+    _depthwise_kernel=None,
 ):
     orig_flags = (
         torch._C._get_cudnn_enabled(),
@@ -166,6 +175,7 @@ def set_flags(
         torch._C._get_cudnn_deterministic(),
         torch._C._get_cudnn_allow_tf32(),
         torch._C._get_fp32_precision_getter("cuda", "all"),
+        torch._C._get_cudnn_depthwise_kernel(),
     )
     if _enabled is not None:
         torch._C._set_cudnn_enabled(_enabled)
@@ -179,6 +189,8 @@ def set_flags(
         torch._C._set_cudnn_allow_tf32(_allow_tf32)
     if _fp32_precision is not None:
         torch._C._set_fp32_precision_setter("cuda", "all", _fp32_precision)
+    if _depthwise_kernel is not None:
+        torch._C._set_cudnn_depthwise_kernel(_depthwise_kernel)
     return orig_flags
 
 
@@ -190,8 +202,10 @@ def flags(
     deterministic=False,
     allow_tf32=True,
     fp32_precision="none",
+    depthwise_kernel="auto",
 ):
     with __allow_nonbracketed_mutation():
+        orig_precision = _get_fp32_precision_state(*_FP32_PRECISION_STATE_KEYS)
         orig_flags = set_flags(
             enabled,
             benchmark,
@@ -199,6 +213,7 @@ def flags(
             deterministic,
             allow_tf32,
             fp32_precision,
+            depthwise_kernel,
         )
     try:
         yield
@@ -206,6 +221,7 @@ def flags(
         # recover the previous values
         with __allow_nonbracketed_mutation():
             set_flags(*orig_flags)
+            _set_fp32_precision_state(orig_precision)
 
 
 # The magic here is to allow us to intercept code like this:
@@ -235,6 +251,10 @@ class CudnnModule(PropModule):
         _get_fp32_precision_getter("cuda", "all"),
         _set_fp32_precision_setter("cuda", "all"),
     )
+    depthwise_kernel = ContextProp(
+        torch._C._get_cudnn_depthwise_kernel,
+        torch._C._set_cudnn_depthwise_kernel,
+    )
 
 
 # This is the sys.modules replacement trick, see
@@ -248,3 +268,4 @@ benchmark: bool
 allow_tf32: bool
 fp32_precision: str
 benchmark_limit: int
+depthwise_kernel: str

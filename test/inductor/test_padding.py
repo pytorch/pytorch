@@ -14,6 +14,8 @@ from torch._inductor.fx_passes import pad_mm as pad_mm_pass
 from torch._inductor.runtime.benchmarking import benchmarker
 from torch._inductor.test_case import run_tests, TestCase
 from torch._inductor.utils import ceildiv, run_and_get_code
+from torch._prims_common import compute_required_storage_length
+from torch.testing._internal.common_device_type import instantiate_device_type_tests
 from torch.testing._internal.common_utils import (
     instantiate_parametrized_tests,
     parametrize,
@@ -59,6 +61,32 @@ def get_padded_stride(shape, alignment_bytes, pad_output, itemsize):
             stride = (stride + align - 1) // align * align
         new_strides[i - 1] = stride
     return tuple(new_strides)
+
+
+class PaddingAlignmentTest(TestCase):
+    @parametrize(
+        "dtype,alignment_bytes",
+        [
+            (torch.float16, 1),
+            (torch.float32, 1),
+            (torch.float32, 2),
+            (torch.float64, 1),
+            (torch.float64, 4),
+            (torch.complex128, 1),
+            (torch.complex128, 8),
+        ],
+    )
+    def test_sub_element_alignment_preserves_strides(self, dtype, alignment_bytes):
+        strides = [7, 1]
+        with config.patch(
+            padding_alignment_bytes=alignment_bytes, padding_stride_threshold=0
+        ):
+            padded = list(ir.Layout._pad_strides(strides, [3, 7], dtype))
+            self.assertEqual(strides, padded)
+            self.assertEqual(config.padding_alignment_bytes, alignment_bytes)
+
+
+instantiate_parametrized_tests(PaddingAlignmentTest)
 
 
 class LinearAndSoftmax(nn.Module):
@@ -135,7 +163,8 @@ class TestCaseBase(TestCase):
             ref = ref["loss"]
             act = act["loss"]
         self.assertTrue(
-            torch.allclose(ref, act, atol=tol, rtol=tol), f"ref:\n{ref}\nact:\n{act}"
+            torch.allclose(ref, act, atol=tol, rtol=tol),
+            lambda msg: f"{msg}\nref:\n{ref}\nact:\n{act}",
         )
 
     def common_numeric_check(self, f, *args, tol=1e-3, **kwargs):
@@ -502,7 +531,7 @@ class PaddingTest(TestCaseBase):
         # make sure the load for softmax is aligned
         self.assertTrue(
             "tl.load(in_ptr0 + (r0_1 + 30528*x0)" in forward_wrapper,
-            f"forward_wrapper: {forward_wrapper}",
+            lambda msg: f"{msg}\nforward_wrapper: {forward_wrapper}",
         )
 
         if DO_PERF_TEST:
@@ -564,7 +593,9 @@ class PaddingTest(TestCaseBase):
         out_strides = list(ir.Layout._pad_strides(in_strides, sizes, torch.float32))
         expected_strides = [2048 * 16, 2048, 1]
         self.assertEqual(
-            expected_strides, out_strides, f"{expected_strides} v.s. {out_strides}"
+            expected_strides,
+            out_strides,
+            lambda msg: f"{msg}\n{expected_strides} v.s. {out_strides}",
         )
 
     def test_pad_strides_skip(self):
@@ -576,7 +607,9 @@ class PaddingTest(TestCaseBase):
         out_strides = list(ir.Layout._pad_strides(in_strides, sizes, torch.float32))
         expected_strides = [4064, 127, 1]
         self.assertEqual(
-            expected_strides, out_strides, f"{expected_strides} v.s. {out_strides}"
+            expected_strides,
+            out_strides,
+            lambda msg: f"{msg}\n{expected_strides} v.s. {out_strides}",
         )
 
     def test_pad_3d_tensor(self):
@@ -778,6 +811,52 @@ class PaddingTest(TestCaseBase):
         output_line = f"buf12 = empty_strided_{GPU_TYPE}({output_shape}, {output_stride}, torch.float32)"
         self.assertTrue(output_line in code[0])
 
+    @requires_gpu()
+    def test_concat_output_no_redundant_copy_with_padding(self):
+        """
+        When comprehensive_padding is enabled, ConcatKernel pads its output
+        buffer strides. The graph output should accept the padded strides
+        directly instead of generating a redundant copy kernel.
+        """
+
+        def f(x):
+            a = x + 1
+            # a has two consumers (mul and cat), which forces ConcatKernel
+            # over pointwise_cat. Both inputs are Pointwise with
+            # FlexibleLayout so they realize directly into concat slices.
+            b = a * 2
+            return torch.cat([a, b], dim=1)
+
+        # Use dim=131 so concat output dim (262) is not aligned to
+        # padding_alignment_bytes/4=32, triggering stride padding.
+        x = torch.randn(128, 131, device=GPU_TYPE)
+
+        with config.patch(
+            {
+                "comprehensive_padding": True,
+                "pad_outputs": True,
+                "padding_stride_threshold": 0,
+                "inplace_buffers": False,
+            }
+        ):
+            result, code = run_and_get_code(torch.compile(f), x)
+
+        ref = f(x)
+        self.assertTrue(torch.allclose(ref, result, atol=1e-3, rtol=1e-3))
+        # Only one output buffer should be allocated for the concat result.
+        # Without the fix, a second empty_strided is allocated and a copy
+        # kernel is generated to copy from the padded concat buffer to it.
+        # Count actual buffer allocations (not import lines) by matching
+        # "= empty_strided_<device>(" pattern.
+        import re
+
+        num_allocs = len(re.findall(rf"= empty_strided_{GPU_TYPE}\(", code[0]))
+        self.assertEqual(
+            num_allocs,
+            1,
+            "Expected exactly one buffer allocation for concat output (no redundant copy)",
+        )
+
     @parametrize(
         "shape,alignment_bytes,enable_pad",
         [
@@ -907,6 +986,113 @@ class PaddingTest(TestCaseBase):
             result.shape, alignment_bytes, enable_pad, result.dtype.itemsize
         )
         self.assertEqual(result.stride(), expected_stride)
+
+    def test_reduction_comprehensive_padding_stride(self):
+        """Comprehensive padding should not cause stride mismatches for
+        user-visible reductions.
+
+        Regression test for https://github.com/pytorch/pytorch/issues/179931
+        """
+
+        def program(x):
+            y = torch.nn.functional.adaptive_avg_pool2d(x, 7)
+            return y.flatten(1).sum(dim=-1)
+
+        x = torch.randn(4, 2049, 8, 8, dtype=torch.float32, device=GPU_TYPE)
+        eager = program(x.clone())
+
+        with config.patch({"comprehensive_padding": True}):
+            compiled = torch.compile(program, backend="inductor")(x.clone())
+
+        # Each output sums ~100k fp32 values and eager and inductor accumulate
+        # in different orders; on MI200 the gap is input dependent and can
+        # exceed the default fp32 tolerance. The bug this guards (#179931)
+        # read the wrong elements and is off by far more than this tolerance.
+        self.assertEqual(eager, compiled, atol=1e-3, rtol=1e-4)
+
+
+class NestedCatPaddingTest(TestCase):
+    """Regression tests for https://github.com/pytorch/pytorch/issues/204346.
+
+    Before pytorch#192575, a noncontiguous reshape of a nested cat could record
+    its index map before comprehensive padding changed the backing layout, so
+    returned views read past their storage and chunks read wrong values.
+    """
+
+    def _compile_with_padding(self, fn, *args):
+        metrics.reset()
+        # The bug depends on the traced output order, which the Dynamo test
+        # harness would otherwise canonicalize.
+        with (
+            torch._dynamo.config.patch(canonicalize_output_graph_node_order=False),
+            config.patch(
+                {
+                    "comprehensive_padding": True,
+                    "force_disable_caches": True,
+                    "triton.cudagraphs": False,
+                }
+            ),
+            torch.no_grad(),
+        ):
+            actual = torch.compile(fn, fullgraph=True)(*args)
+        self.assertGreater(metrics.num_comprehensive_padding, 0)
+        # Check bounds before reading any output: an out-of-bounds view reads
+        # unrelated memory.
+        for value in actual:
+            geometry = f"size={value.size()} stride={value.stride()} offset={value.storage_offset()}"
+            self.assertTrue(all(stride >= 0 for stride in value.stride()), msg=geometry)
+            required = compute_required_storage_length(
+                value.shape, value.stride(), value.storage_offset()
+            )
+            self.assertLessEqual(
+                required * value.element_size(),
+                value.untyped_storage().nbytes(),
+                msg=geometry,
+            )
+        return actual
+
+    def test_nested_cat_returned_expand(self, device):
+        def fn(x, scale):
+            values = torch.relu(x) * scale
+            values = values[:, :, 0, 0, :].transpose(1, 0).unsqueeze(0)
+            for _ in range(2):
+                values = torch.cat((values, values), dim=0)
+            first_copy = torch.relu(values[:1])
+            softmax = torch.softmax(first_copy.reshape(-1), dim=0)
+            view = first_copy.squeeze(0).expand(1, 48, 49, 27)
+            return softmax, view
+
+        torch.manual_seed(0)
+        x = torch.randn(49, 48, 1, 1, 1, device=device)
+        scale = torch.randn(1, 27, device=device)
+        actual = self._compile_with_padding(fn, x, scale)
+        self.assertEqual(fn(x, scale), actual)
+
+    def test_nested_cat_chunk_values(self, device):
+        def fn(x0, x4):
+            v3 = torch.softmax(x0.transpose(0, 2)[..., 0:1:60], dim=0)
+            v6 = x4.max(dim=2).values + v3
+            v9 = torch.relu(v6.max(dim=3).values.max(dim=0).values)
+            v10 = torch.cat((v9, v9), dim=0)
+            v20 = torch.cat((v6, v6), dim=0)
+            v25_0, v25_1 = torch.chunk(torch.cat((v20, v20), dim=0), 2, dim=0)
+            _, v26_1 = torch.chunk(v25_0, 2, dim=0)
+            v35_0, v35_1 = torch.chunk(torch.cat((v10, v10), dim=0), 2, dim=0)
+            v36_0, v36_1 = torch.chunk(v35_0, 2, dim=0)
+            v37 = v26_1.max(dim=3).values
+            return v25_1, v26_1, v35_1, v36_1, v37 * v36_0
+
+        torch.manual_seed(0)
+        x = torch.randn(1, 34, 4, 60, device=device)
+        other = torch.randn(60, 1, 136, device=device)
+        actual = self._compile_with_padding(fn, x, other)
+        self.assertEqual(fn(x, other), actual)
+
+
+if HAS_GPU:
+    instantiate_device_type_tests(
+        NestedCatPaddingTest, globals(), only_for=GPU_TYPE, allow_xpu=True
+    )
 
 
 if __name__ == "__main__":

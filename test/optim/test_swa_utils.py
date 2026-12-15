@@ -6,133 +6,66 @@ import pickle
 import torch
 from torch.optim.swa_utils import (
     AveragedModel,
+    get_ema_avg_fn,
     get_ema_multi_avg_fn,
     get_swa_multi_avg_fn,
     update_bn,
 )
+from torch.testing._internal.common_device_type import (
+    instantiate_device_type_tests,
+    onlyAccelerator,
+)
 from torch.testing._internal.common_utils import (
+    HardwareClassification,
     instantiate_parametrized_tests,
-    load_tests,
     parametrize,
+    run_tests,
     TestCase,
 )
 
 
-# load_tests from common_utils is used to automatically filter tests for
-# sharding on sandcastle. This line silences flake warnings
-load_tests = load_tests  # noqa: PLW0127
+class SWATestDNN(torch.nn.Module):
+    def __init__(self, input_features):
+        super().__init__()
+        self.n_features = 100
+        self.fc1 = torch.nn.Linear(input_features, self.n_features)
+        self.bn = torch.nn.BatchNorm1d(self.n_features)
+
+    def compute_preactivation(self, x):
+        return self.fc1(x)
+
+    def forward(self, x):
+        x = self.fc1(x)
+        x = self.bn(x)
+        return x
 
 
-class TestSWAUtils(TestCase):
-    class SWATestDNN(torch.nn.Module):
-        def __init__(self, input_features):
-            super().__init__()
-            self.n_features = 100
-            self.fc1 = torch.nn.Linear(input_features, self.n_features)
-            self.bn = torch.nn.BatchNorm1d(self.n_features)
-
-        def compute_preactivation(self, x):
-            return self.fc1(x)
-
-        def forward(self, x):
-            x = self.fc1(x)
-            x = self.bn(x)
-            return x
-
-    class SWATestCNN(torch.nn.Module):
-        def __init__(self, input_channels):
-            super().__init__()
-            self.n_features = 10
-            self.conv1 = torch.nn.Conv2d(
-                input_channels, self.n_features, kernel_size=3, padding=1
-            )
-            self.bn = torch.nn.BatchNorm2d(self.n_features, momentum=0.3)
-
-        def compute_preactivation(self, x):
-            return self.conv1(x)
-
-        def forward(self, x):
-            x = self.conv1(x)
-            x = self.bn(x)
-            return x
-
-    def _test_averaged_model(self, net_device, swa_device, ema):
-        dnn = torch.nn.Sequential(
-            torch.nn.Conv2d(1, 5, kernel_size=3),
-            torch.nn.ReLU(),
-            torch.nn.MaxPool2d(kernel_size=2),
-            torch.nn.BatchNorm2d(5, momentum=0.3),
-            torch.nn.Conv2d(5, 2, kernel_size=3),
-            torch.nn.ReLU(),
-            torch.nn.Linear(5, 5),
-            torch.nn.ReLU(),
-            torch.nn.Linear(5, 10),
-        ).to(net_device)
-
-        averaged_params, averaged_dnn = self._run_averaged_steps(dnn, swa_device, ema)
-
-        for p_avg, p_swa in zip(averaged_params, averaged_dnn.parameters()):
-            self.assertEqual(p_avg, p_swa)
-            # Check that AveragedModel is on the correct device
-            self.assertTrue(p_swa.device == swa_device)
-            self.assertTrue(p_avg.device == net_device)
-        self.assertTrue(averaged_dnn.n_averaged.device == swa_device)
-
-    def _run_averaged_steps(self, dnn, swa_device, ema):
-        ema_decay = 0.999
-        if ema:
-            averaged_dnn = AveragedModel(
-                dnn, device=swa_device, multi_avg_fn=get_ema_multi_avg_fn(ema_decay)
-            )
-        else:
-            averaged_dnn = AveragedModel(
-                dnn, device=swa_device, multi_avg_fn=get_swa_multi_avg_fn()
-            )
-
-        averaged_params = [torch.zeros_like(param) for param in dnn.parameters()]
-
-        n_updates = 10
-        for i in range(n_updates):
-            for p, p_avg in zip(dnn.parameters(), averaged_params):
-                p.detach().add_(torch.randn_like(p))
-                if ema:
-                    p_avg += (
-                        p.detach()
-                        * ema_decay ** (n_updates - i - 1)
-                        * ((1 - ema_decay) if i > 0 else 1.0)
-                    )
-                else:
-                    p_avg += p.detach() / n_updates
-            averaged_dnn.update_parameters(dnn)
-
-        return averaged_params, averaged_dnn
-
-    @parametrize("ema", [True, False])
-    def test_averaged_model_all_devices(self, ema):
-        cpu = torch.device("cpu")
-        self._test_averaged_model(cpu, cpu, ema)
-        if torch.cuda.is_available():
-            cuda = torch.device(0)
-            self._test_averaged_model(cuda, cpu, ema)
-            self._test_averaged_model(cpu, cuda, ema)
-            self._test_averaged_model(cuda, cuda, ema)
-
-    @parametrize("ema", [True, False])
-    def test_averaged_model_mixed_device(self, ema):
-        if not torch.cuda.is_available():
-            return
-        dnn = torch.nn.Sequential(
-            torch.nn.Conv2d(1, 5, kernel_size=3), torch.nn.Linear(5, 10)
+class SWATestCNN(torch.nn.Module):
+    def __init__(self, input_channels):
+        super().__init__()
+        self.n_features = 10
+        self.conv1 = torch.nn.Conv2d(
+            input_channels, self.n_features, kernel_size=3, padding=1
         )
-        dnn[0].cuda()
-        dnn[1].cpu()
+        self.bn = torch.nn.BatchNorm2d(self.n_features, momentum=0.3)
 
-        averaged_params, averaged_dnn = self._run_averaged_steps(dnn, None, ema)
+    def compute_preactivation(self, x):
+        return self.conv1(x)
 
-        for p_avg, p_swa in zip(averaged_params, averaged_dnn.parameters()):
-            self.assertEqual(p_avg, p_swa)
-            # Check that AveragedModel is on the correct device
-            self.assertTrue(p_avg.device == p_swa.device)
+    def forward(self, x):
+        x = self.conv1(x)
+        x = self.bn(x)
+        return x
+
+
+class TestSWAUtilsGeneric(TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
+    @parametrize("avg_fn", [get_ema_avg_fn, get_ema_multi_avg_fn])
+    @parametrize("decay", [-0.1, 1.5, float("nan")])
+    def test_ema_invalid_decay(self, avg_fn, decay):
+        with self.assertRaisesRegex(ValueError, "Invalid decay value"):
+            avg_fn(decay)
 
     def test_averaged_model_state_dict(self):
         dnn = torch.nn.Sequential(
@@ -162,7 +95,6 @@ class TestSWAUtils(TestCase):
     @parametrize("use_multi_avg_fn", [True, False])
     @parametrize("use_buffers", [True, False])
     def test_averaged_model_exponential(self, use_multi_avg_fn, use_buffers):
-        # Test AveragedModel with EMA as avg_fn and use_buffers as True.
         dnn = torch.nn.Sequential(
             torch.nn.Conv2d(1, 5, kernel_size=3),
             torch.nn.BatchNorm2d(5, momentum=0.3),
@@ -222,17 +154,198 @@ class TestSWAUtils(TestCase):
             for b_avg, b_swa in zip(dnn.buffers(), averaged_dnn.module.buffers()):
                 self.assertEqual(b_avg, b_swa)
 
-    def _test_update_bn(self, dnn, dl_x, dl_xy, cuda):
-        preactivation_sum = torch.zeros(dnn.n_features)
-        preactivation_squared_sum = torch.zeros(dnn.n_features)
-        if cuda:
-            preactivation_sum = preactivation_sum.cuda()
-            preactivation_squared_sum = preactivation_squared_sum.cuda()
+    def test_bn_update_eval_momentum(self):
+        objects = 100
+        input_channels = 3
+        height, width = 5, 5
+        x = torch.rand(objects, input_channels, height, width)
+        ds_x = torch.utils.data.TensorDataset(x)
+        dl_x = torch.utils.data.DataLoader(ds_x, batch_size=5, shuffle=True)
+        cnn = SWATestCNN(input_channels=input_channels)
+        cnn.eval()
+        update_bn(dl_x, cnn)
+        self.assertFalse(cnn.training)
+
+        self.assertEqual(cnn.bn.momentum, 0.3)
+
+    def test_bn_update_restores_submodule_modes(self):
+        # Submodules in eval mode stay in eval mode
+        x = torch.rand(20, 4)
+        dl_x = torch.utils.data.DataLoader(x, batch_size=5)
+        model = torch.nn.Sequential(
+            torch.nn.Linear(4, 4),
+            torch.nn.BatchNorm1d(4),
+            torch.nn.Dropout(0.5),
+            torch.nn.BatchNorm1d(4),
+        )
+        model.train()
+        model[2].eval()
+        model[3].eval()
+        update_bn(dl_x, model)
+        self.assertEqual(
+            [m.training for m in model.modules()], [True, True, True, False, False]
+        )
+
+    def test_bn_update_calls_overridden_train(self):
+        # A module that overrides train() gets train(False) called on it
+        class Net(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.bn = torch.nn.BatchNorm1d(4)
+                self.modes = []
+
+            def forward(self, x):
+                return self.bn(x)
+
+            def train(self, mode=True):
+                self.modes.append(mode)
+                return super().train(mode)
+
+        dl_x = torch.utils.data.DataLoader(torch.rand(20, 4), batch_size=5)
+        model = torch.nn.Sequential(Net())
+        model.train()
+        model[0].eval()
+        model[0].modes.clear()
+        update_bn(dl_x, model)
+        self.assertFalse(model[0].modes[-1])
+        self.assertFalse(model[0].training)
+        self.assertTrue(model.training)
+
+    def test_bn_update_restores_shared_submodule_mode(self):
+        # A module with two parents keeps its own mode
+        dl_x = torch.utils.data.DataLoader(torch.rand(20, 4), batch_size=5)
+        shared = torch.nn.Dropout()
+        a = torch.nn.Sequential(shared)
+        b = torch.nn.Sequential(shared)
+        model = torch.nn.Sequential(torch.nn.BatchNorm1d(4), a, b)
+        model.train()
+        b.eval()
+        shared.train()
+        update_bn(dl_x, model)
+        self.assertFalse(b.training)
+        self.assertTrue(shared.training)
+
+    def test_bn_update_submodule_created_in_forward(self):
+        # A module created in forward() takes its parent's mode
+        class Net(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.bn = torch.nn.BatchNorm1d(4)
+
+            def forward(self, x):
+                if not hasattr(self, "head"):
+                    self.head = torch.nn.Linear(4, 4)
+                return self.head(self.bn(x))
+
+        dl_x = torch.utils.data.DataLoader(torch.rand(20, 4), batch_size=5)
+        model = Net()
+        model.eval()
+        update_bn(dl_x, model)
+        self.assertFalse(model.training)
+        self.assertFalse(model.head.training)
+
+    def test_bn_update_restores_train_submodule_in_eval_model(self):
+        # Dropout left in train mode in an eval model (MC dropout) stays on
+        dl_x = torch.utils.data.DataLoader(torch.rand(20, 4), batch_size=5)
+        model = torch.nn.Sequential(torch.nn.BatchNorm1d(4), torch.nn.Dropout())
+        model.eval()
+        model[1].train()
+        update_bn(dl_x, model)
+        self.assertEqual([m.training for m in model.modules()], [False, False, True])
+
+
+instantiate_parametrized_tests(TestSWAUtilsGeneric)
+
+
+class TestSWAUtils(TestCase):
+    hw_classification = HardwareClassification.ACCELERATOR
+
+    def _test_averaged_model(self, net_device, swa_device, ema):
+        net_device = torch.device(net_device)
+        swa_device = torch.device(swa_device)
+        dnn = torch.nn.Sequential(
+            torch.nn.Conv2d(1, 5, kernel_size=3),
+            torch.nn.ReLU(),
+            torch.nn.MaxPool2d(kernel_size=2),
+            torch.nn.BatchNorm2d(5, momentum=0.3),
+            torch.nn.Conv2d(5, 2, kernel_size=3),
+            torch.nn.ReLU(),
+            torch.nn.Linear(5, 5),
+            torch.nn.ReLU(),
+            torch.nn.Linear(5, 10),
+        ).to(net_device)
+
+        averaged_params, averaged_dnn = self._run_averaged_steps(dnn, swa_device, ema)
+
+        for p_avg, p_swa in zip(averaged_params, averaged_dnn.parameters()):
+            self.assertEqual(p_avg, p_swa)
+            # Check that AveragedModel is on the correct device
+            self.assertTrue(p_swa.device == swa_device)
+            self.assertTrue(p_avg.device == net_device)
+        self.assertTrue(averaged_dnn.n_averaged.device == swa_device)
+
+    def _run_averaged_steps(self, dnn, swa_device, ema):
+        ema_decay = 0.999
+        if ema:
+            averaged_dnn = AveragedModel(
+                dnn, device=swa_device, multi_avg_fn=get_ema_multi_avg_fn(ema_decay)
+            )
+        else:
+            averaged_dnn = AveragedModel(
+                dnn, device=swa_device, multi_avg_fn=get_swa_multi_avg_fn()
+            )
+
+        averaged_params = [torch.zeros_like(param) for param in dnn.parameters()]
+
+        n_updates = 10
+        for i in range(n_updates):
+            for p, p_avg in zip(dnn.parameters(), averaged_params):
+                p.detach().add_(torch.randn_like(p))
+                if ema:
+                    p_avg += (
+                        p.detach()
+                        * ema_decay ** (n_updates - i - 1)
+                        * ((1 - ema_decay) if i > 0 else 1.0)
+                    )
+                else:
+                    p_avg += p.detach() / n_updates
+            averaged_dnn.update_parameters(dnn)
+
+        return averaged_params, averaged_dnn
+
+    @parametrize("ema", [True, False])
+    def test_averaged_model_same_device(self, device, ema):
+        self._test_averaged_model(device, device, ema)
+
+    @onlyAccelerator
+    @parametrize("ema", [True, False])
+    def test_averaged_model_cross_device(self, device, ema):
+        cpu = torch.device("cpu")
+        self._test_averaged_model(device, cpu, ema)
+        self._test_averaged_model(cpu, device, ema)
+
+    @onlyAccelerator
+    @parametrize("ema", [True, False])
+    def test_averaged_model_mixed_device(self, device, ema):
+        dnn = torch.nn.Sequential(
+            torch.nn.Conv2d(1, 5, kernel_size=3), torch.nn.Linear(5, 10)
+        )
+        dnn[0].to(device)
+        dnn[1].cpu()
+
+        averaged_params, averaged_dnn = self._run_averaged_steps(dnn, None, ema)
+
+        for p_avg, p_swa in zip(averaged_params, averaged_dnn.parameters()):
+            self.assertEqual(p_avg, p_swa)
+            # Check that AveragedModel is on the correct device
+            self.assertTrue(p_avg.device == p_swa.device)
+
+    def _test_update_bn(self, dnn, dl_x, dl_xy, device):
+        preactivation_sum = torch.zeros(dnn.n_features, device=device)
+        preactivation_squared_sum = torch.zeros(dnn.n_features, device=device)
         total_num = 0
         for x in dl_x:
-            x = x[0]
-            if cuda:
-                x = x.cuda()
+            x = x[0].to(device)
 
             dnn.forward(x)
             preactivations = dnn.compute_preactivation(x)
@@ -248,7 +361,7 @@ class TestSWAUtils(TestCase):
         preactivation_var = preactivation_squared_sum / total_num
         preactivation_var = preactivation_var - preactivation_mean**2
 
-        update_bn(dl_xy, dnn, device=x.device)
+        update_bn(dl_xy, dnn, device=device)
         self.assertEqual(preactivation_mean, dnn.bn.running_mean)
         self.assertEqual(preactivation_var, dnn.bn.running_var, atol=1e-1, rtol=0)
 
@@ -259,16 +372,16 @@ class TestSWAUtils(TestCase):
 
         # reset batch norm and run update_bn again
         dnn.apply(_reset_bn)
-        update_bn(dl_xy, dnn, device=x.device)
+        update_bn(dl_xy, dnn, device=device)
         self.assertEqual(preactivation_mean, dnn.bn.running_mean)
         self.assertEqual(preactivation_var, dnn.bn.running_var, atol=1e-1, rtol=0)
         # using the dl_x loader instead of dl_xy
         dnn.apply(_reset_bn)
-        update_bn(dl_x, dnn, device=x.device)
+        update_bn(dl_x, dnn, device=device)
         self.assertEqual(preactivation_mean, dnn.bn.running_mean)
         self.assertEqual(preactivation_var, dnn.bn.running_var, atol=1e-1, rtol=0)
 
-    def test_update_bn_dnn(self):
+    def test_update_bn_dnn(self, device):
         # Test update_bn for a fully-connected network with BatchNorm1d
         objects, input_features = 100, 5
         x = torch.rand(objects, input_features)
@@ -277,16 +390,12 @@ class TestSWAUtils(TestCase):
         ds_xy = torch.utils.data.TensorDataset(x, y)
         dl_x = torch.utils.data.DataLoader(ds_x, batch_size=5, shuffle=True)
         dl_xy = torch.utils.data.DataLoader(ds_xy, batch_size=5, shuffle=True)
-        dnn = self.SWATestDNN(input_features=input_features)
+        dnn = SWATestDNN(input_features=input_features).to(device)
         dnn.train()
-        self._test_update_bn(dnn, dl_x, dl_xy, False)
-        if torch.cuda.is_available():
-            dnn = self.SWATestDNN(input_features=input_features)
-            dnn.train()
-            self._test_update_bn(dnn.cuda(), dl_x, dl_xy, True)
+        self._test_update_bn(dnn, dl_x, dl_xy, device)
         self.assertTrue(dnn.training)
 
-    def test_update_bn_cnn(self):
+    def test_update_bn_cnn(self, device):
         # Test update_bn for convolutional network and BatchNorm2d
         objects = 100
         input_channels = 3
@@ -297,34 +406,14 @@ class TestSWAUtils(TestCase):
         ds_xy = torch.utils.data.TensorDataset(x, y)
         dl_x = torch.utils.data.DataLoader(ds_x, batch_size=5, shuffle=True)
         dl_xy = torch.utils.data.DataLoader(ds_xy, batch_size=5, shuffle=True)
-        cnn = self.SWATestCNN(input_channels=input_channels)
+        cnn = SWATestCNN(input_channels=input_channels).to(device)
         cnn.train()
-        self._test_update_bn(cnn, dl_x, dl_xy, False)
-        if torch.cuda.is_available():
-            cnn = self.SWATestCNN(input_channels=input_channels)
-            cnn.train()
-            self._test_update_bn(cnn.cuda(), dl_x, dl_xy, True)
+        self._test_update_bn(cnn, dl_x, dl_xy, device)
         self.assertTrue(cnn.training)
 
-    def test_bn_update_eval_momentum(self):
-        # check that update_bn preserves eval mode
-        objects = 100
-        input_channels = 3
-        height, width = 5, 5
-        x = torch.rand(objects, input_channels, height, width)
-        ds_x = torch.utils.data.TensorDataset(x)
-        dl_x = torch.utils.data.DataLoader(ds_x, batch_size=5, shuffle=True)
-        cnn = self.SWATestCNN(input_channels=input_channels)
-        cnn.eval()
-        update_bn(dl_x, cnn)
-        self.assertFalse(cnn.training)
 
-        # check that momentum is preserved
-        self.assertEqual(cnn.bn.momentum, 0.3)
-
-
-instantiate_parametrized_tests(TestSWAUtils)
+instantiate_device_type_tests(TestSWAUtils, globals(), allow_mps=True)
 
 
 if __name__ == "__main__":
-    print("These tests should be run through test/test_optim.py instead")
+    run_tests()

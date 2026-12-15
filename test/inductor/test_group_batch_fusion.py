@@ -1,14 +1,39 @@
 # Owner(s): ["module: inductor"]
 
 import collections
+import contextlib
+import copy
+import operator
 import unittest
+from unittest.mock import patch
 
 import torch
+import torch._dynamo
 import torch._inductor
 import torch._inductor.fx_passes.group_batch_fusion
 from torch._dynamo.utils import counters
+from torch._inductor import config
+from torch._inductor.fx_passes.group_batch_fusion import (
+    _option_matches_graph_devices,
+    apply_group_batch_fusion,
+    BatchLinearLHSFusion,
+    BatchSubPostGradFusion,
+    default_graph_search_options,
+)
 from torch._inductor.test_case import run_tests, TestCase
-from torch.testing._internal.inductor_utils import GPU_TYPE, requires_gpu
+from torch._subclasses.fake_tensor import FakeTensorMode
+from torch.fx.experimental.proxy_tensor import make_fx
+from torch.testing._internal.common_cuda import BF16X9_SUPPORTED
+from torch.testing._internal.common_utils import (
+    instantiate_parametrized_tests,
+    parametrize,
+    recover_orig_fp32_precision,
+)
+from torch.testing._internal.inductor_utils import (
+    GPU_TYPE,
+    HAS_XPU_AND_TRITON,
+    requires_gpu,
+)
 
 
 try:
@@ -20,7 +45,65 @@ except Exception:
     has_fbgemm = False
 
 
-class TestHighwaySelfGating(torch.nn.Module):
+@torch.library.custom_op("_batch_linear_lhs_test::require_contiguous", mutates_args=())
+def _require_contiguous(x: torch.Tensor) -> torch.Tensor:
+    if not x.is_contiguous():
+        raise RuntimeError(f"expected contiguous input, got stride={x.stride()}")
+    return x.clone()
+
+
+@_require_contiguous.register_fake
+def _(x: torch.Tensor) -> torch.Tensor:
+    return torch.empty_like(x)
+
+
+@torch.library.custom_op("_batch_linear_lhs_test::same_ptr", mutates_args=())
+def _same_ptr(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+    return torch.tensor([float(x.data_ptr() == y.data_ptr())])
+
+
+@_same_ptr.register_fake
+def _(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+    return torch.empty(1)
+
+
+@torch.library.custom_op("_batch_linear_lhs_test::same_ptr_out", mutates_args=("out",))
+def _same_ptr_out(x: torch.Tensor, y: torch.Tensor, out: torch.Tensor) -> None:
+    out.copy_(torch.tensor([float(x.data_ptr() == y.data_ptr())]))
+
+
+@_same_ptr_out.register_fake
+def _(x: torch.Tensor, y: torch.Tensor, out: torch.Tensor) -> None:
+    pass
+
+
+@torch.library.custom_op("_batch_linear_lhs_test::mutate_input", mutates_args=("x",))
+def _mutate_input(x: torch.Tensor) -> None:
+    x.add_(1)
+
+
+@_mutate_input.register_fake
+def _(x: torch.Tensor) -> None:
+    pass
+
+
+@contextlib.contextmanager
+def _record_fusion_subsets():
+    from unittest import mock
+
+    rule_cls = torch._inductor.fx_passes.group_batch_fusion.BatchLinearLHSFusion
+    recorded: list[int] = []
+    original_fuse = rule_cls.fuse
+
+    def spy(self, graph, subset):
+        recorded.append(len(subset))
+        return original_fuse(self, graph, subset)
+
+    with mock.patch.object(rule_cls, "fuse", new=spy):
+        yield recorded
+
+
+class _TestHighwaySelfGating(torch.nn.Module):
     def __init__(
         self,
         d_model: int,
@@ -57,15 +140,15 @@ class MyModule(torch.nn.Module):
         self.z = z
         self.device = device
         self.seq_len = 10
-        self.seq1 = [
-            torch.nn.Linear(z, z, has_bias).to(self.device) for _ in range(self.seq_len)
-        ]
-        self.seq2 = [
-            torch.nn.Linear(z, z, has_bias).to(self.device) for _ in range(self.seq_len)
-        ]
-        self.seq3 = [
-            torch.nn.Linear(z, z, has_bias).to(self.device) for _ in range(self.seq_len)
-        ]
+        self.seq1 = torch.nn.ModuleList(
+            [torch.nn.Linear(z, z, has_bias) for _ in range(self.seq_len)]
+        ).to(self.device)
+        self.seq2 = torch.nn.ModuleList(
+            [torch.nn.Linear(z, z, has_bias) for _ in range(self.seq_len)]
+        ).to(self.device)
+        self.seq3 = torch.nn.ModuleList(
+            [torch.nn.Linear(z, z, has_bias) for _ in range(self.seq_len)]
+        ).to(self.device)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         x1 = [x + 0.1 * i for i in range(self.seq_len)]
@@ -163,24 +246,32 @@ class MyModule4(torch.nn.Module):
         self.device = device
         self.has_bias = has_bias
         self.seq_len = 10
-        self.weights1 = [
-            torch.nn.Parameter(torch.randn(z - i % 5, z)).to(self.device)
-            for i in range(self.seq_len)
-        ]
-        self.weights2 = [
-            torch.nn.Parameter(torch.randn(z - i % 5, z)).to(self.device)
-            for i in range(self.seq_len)
-        ]
+        self.weights1 = torch.nn.ParameterList(
+            [
+                torch.nn.Parameter(torch.randn(z - i % 5, z, device=device))
+                for i in range(self.seq_len)
+            ]
+        )
+        self.weights2 = torch.nn.ParameterList(
+            [
+                torch.nn.Parameter(torch.randn(z - i % 5, z, device=device))
+                for i in range(self.seq_len)
+            ]
+        )
 
         if has_bias:
-            self.biases1 = [
-                torch.nn.Parameter(torch.randn(z - i % 5)).to(self.device)
-                for i in range(self.seq_len)
-            ]
-            self.biases2 = [
-                torch.nn.Parameter(torch.randn(z - i % 5)).to(self.device)
-                for i in range(self.seq_len)
-            ]
+            self.biases1 = torch.nn.ParameterList(
+                [
+                    torch.nn.Parameter(torch.randn(z - i % 5, device=device))
+                    for i in range(self.seq_len)
+                ]
+            )
+            self.biases2 = torch.nn.ParameterList(
+                [
+                    torch.nn.Parameter(torch.randn(z - i % 5, device=device))
+                    for i in range(self.seq_len)
+                ]
+            )
 
     def forward(self, x):
         x = x + 1.2
@@ -209,11 +300,13 @@ class MyModule5(torch.nn.Module):
         self.device = device
 
         self.weights = torch.nn.ParameterList(
-            [torch.nn.Parameter(torch.randn(50, 100)).to(self.device) for _ in range(5)]
+            [torch.nn.Parameter(torch.randn(50, 100, device=device)) for _ in range(5)]
         )
 
         self.biases = (
-            ([torch.nn.Parameter(torch.randn(50)).to(self.device) for _ in range(5)])
+            torch.nn.ParameterList(
+                [torch.nn.Parameter(torch.randn(50, device=device)) for _ in range(5)]
+            )
             if has_bias
             else [None for _ in range(5)]
         )
@@ -228,7 +321,7 @@ class MyModule5(torch.nn.Module):
         return torch.sin(l1_out)
 
 
-class TestPoitwiseOps(torch.nn.Module):
+class _TestPointwiseOps(torch.nn.Module):
     def __init__(self, device, has_bias=True):
         super().__init__()
         self.device = device
@@ -243,12 +336,28 @@ class TestPoitwiseOps(torch.nn.Module):
         relu_2 = [torch.nn.functional.relu(sigmoid_2[i]) for i in range(len(sigmoid_2))]
         add = [torch.add(relu_1[i], relu_2[i]) for i in range(len(relu_1))]
         mul = [torch.mul(add[i], add[i]) for i in range(len(add))]
-        sub = [torch.sub(mul[i], mul[i]) for i in range(len(mul))]
-        div = [torch.div(sub[i], sub[i]) for i in range(len(sub))]
+        sub = [torch.sub(mul[i], add[i]) for i in range(len(mul))]
+        div = [torch.div(sub[i], add[i]) for i in range(len(sub))]
         return torch.cat(div, dim=1)
 
 
-class TestPoitwiseOpsPostGrad(torch.nn.Module):
+class _TestPointwiseOpsWithAlpha(torch.nn.Module):
+    def __init__(self, device):
+        super().__init__()
+        self.device = device
+
+    def forward(self, x):
+        inputs = torch.split(x.to(self.device), 500, dim=1)
+        x_split = torch.split(inputs[0], 50, dim=1)
+        y_split = torch.split(inputs[1], 50, dim=1)
+        add = [
+            torch.add(x_split[i], y_split[i], alpha=3.0) for i in range(len(x_split))
+        ]
+        sub = [torch.sub(add[i], y_split[i], alpha=2.0) for i in range(len(add))]
+        return torch.cat(sub, dim=1)
+
+
+class _TestPointwiseOpsPostGrad(torch.nn.Module):
     def __init__(self, device):
         super().__init__()
         self.device = device
@@ -267,7 +376,7 @@ class TestPoitwiseOpsPostGrad(torch.nn.Module):
         return torch.cat(add, dim=1)
 
 
-class TestMathOps(torch.nn.Module):
+class _TestMathOps(torch.nn.Module):
     def __init__(self, device):
         super().__init__()
         self.device = device
@@ -277,8 +386,8 @@ class TestMathOps(torch.nn.Module):
         others = [x.to(self.device) for i in range(10)]
         clamp_input = [x.clamp(min=-1000.1, max=1000.1) for x in inputs]
         clamp_other = [x.clamp(min=-1000.1, max=1000.1) for x in others]
-        nan_to_num_input = [torch.nan_to_num(x, 0.0) for x in clamp_input]
-        nan_to_num_other = [torch.nan_to_num(x, 0.0) for x in clamp_other]
+        nan_to_num_input = [torch.nan_to_num(x, 7.0) for x in clamp_input]
+        nan_to_num_other = [torch.nan_to_num(x, 7.0) for x in clamp_other]
         detach_input = [x.detach() for x in nan_to_num_input]
         detach_other = [x.detach() for x in nan_to_num_other]
         stack_input = torch.stack(detach_input, dim=0)
@@ -286,14 +395,12 @@ class TestMathOps(torch.nn.Module):
         return torch.stack((stack_input, stack_other), dim=0)
 
 
-class TestDropout(torch.nn.Module):
+class _TestDropout(torch.nn.Module):
     def __init__(self, device):
         super().__init__()
         self.device = device
 
-    def forward(
-        self, x: torch.Tensor
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, ...]:
         split = x.split([20, 20, 20, 20, 20], 1)
         getitem_1 = split[0]
         getitem_2 = split[1]
@@ -318,33 +425,57 @@ class TestDropout(torch.nn.Module):
         return (dropout, dropout_1, dropout_2, dropout_3, dropout_4)
 
 
-class TestGroupBatchFusion(TestCase):
-    def compare_dict_tensors(self, ref_dict, res_dict, rtol=1e-3, atol=1e-3):
-        if len(set(ref_dict.keys())) != len(set(res_dict.keys())):
-            return False
-        for key1 in ref_dict:
-            key2 = "_orig_mod." + key1
-            assert key2 in res_dict, f"{key1} does not exist in traced module"
-            if not torch.allclose(ref_dict[key1], res_dict[key2], rtol=rtol, atol=atol):
-                return False
-        return True
+class _TestDropoutMixedArgs(torch.nn.Module):
+    def __init__(self, device):
+        super().__init__()
+        self.device = device
 
+    def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, ...]:
+        split = x.split([20, 20, 20, 20, 20], 1)
+        dropout = torch.nn.functional.dropout(split[0], 0.05, True, False)
+        dropout_1 = torch.nn.functional.dropout(split[1], 0.05, True, False)
+        dropout_2 = torch.nn.functional.dropout(
+            split[2], p=0.05, training=True, inplace=False
+        )
+        dropout_3 = torch.nn.functional.dropout(
+            split[3], p=0.05, training=True, inplace=False
+        )
+        dropout_4 = torch.nn.functional.dropout(split[4], 0.05)
+        return (dropout, dropout_1, dropout_2, dropout_3, dropout_4)
+
+
+@instantiate_parametrized_tests
+class TestGroupBatchFusion(TestCase):
     def compare_pred(self, module, traced, input, rtol=1e-3, atol=1e-3):
         ref = module(*input)
         res = traced(*input)
         self.assertEqual(ref, res, rtol=rtol, atol=atol)
 
-    def compare_parameters(self, module, traced, rtol=1e-3, atol=1e-3):
+    def compare_parameters(self, module, traced):
         ref_params = dict(module.named_parameters())
         res_params = dict(traced.named_parameters())
-        self.assertTrue(self.compare_dict_tensors(ref_params, res_params, rtol, atol))
+        self.assertEqual(set(res_params), {"_orig_mod." + key for key in ref_params})
+        for key, ref_param in ref_params.items():
+            self.assertEqual(
+                res_params["_orig_mod." + key],
+                ref_param,
+                rtol=0,
+                atol=0,
+                msg=key,
+            )
 
     def compare_gradients(self, module, traced, rtol=1e-3, atol=1e-3):
         ref_grad = {key: param.grad for key, param in module.named_parameters()}
         res_grad = {key: param.grad for key, param in traced.named_parameters()}
-        self.assertTrue(
-            self.compare_dict_tensors(ref_grad, res_grad, rtol=rtol, atol=atol)
-        )
+        self.assertEqual(set(res_grad), {"_orig_mod." + key for key in ref_grad})
+        for key, ref_value in ref_grad.items():
+            self.assertEqual(
+                res_grad["_orig_mod." + key],
+                ref_value,
+                rtol=rtol,
+                atol=atol,
+                msg=key,
+            )
 
     @requires_gpu()
     @unittest.skipIf(not has_fbgemm, "requires fbgemm")
@@ -359,24 +490,49 @@ class TestGroupBatchFusion(TestCase):
         for has_bias in [True, False]:
             counters.clear()
             module = MyModule(z, has_bias).to(GPU_TYPE)
+            ref_module = copy.deepcopy(module)
             input = [torch.randn(z, z, device=GPU_TYPE)]
             traced = torch.compile(module)
-            ref = module(*input)
+            ref = ref_module(*input)
             res = traced(*input)
-            self.compare_pred(module, traced, input)
+            self.compare_pred(ref_module, traced, input)
             self.assertEqual(
                 counters["inductor"]["group_linear"],
                 2,
             )
             ref.sum().backward()
             res.sum().backward()
-            self.compare_parameters(module, traced)
-            self.compare_gradients(module, traced)
+            self.compare_parameters(ref_module, traced)
+            # Fused fbgemm GMM gradients use a different accumulation order
+            # than eager FP32 mm. Measured max abs diff is 1.4e-3 on
+            # seq1.6.weight; a real grouping bug would be O(1).
+            self.compare_gradients(ref_module, traced, rtol=1e-2, atol=1e-2)
             self.assertEqual(
                 counters["inductor"]["group_linear"],
                 4,
             )
             counters.clear()
+
+    @requires_gpu()
+    @unittest.skipUnless(
+        BF16X9_SUPPORTED, "requires CUDA 12.9+ and compute capability 10.0 or 10.3"
+    )
+    @recover_orig_fp32_precision
+    @torch._inductor.config.patch(
+        pre_grad_fusion_options={},
+        post_grad_fusion_options={"group_linear": {"require_fbgemm": False}},
+    )
+    def test_bfx9_skips_group_linear_fusion(self):
+        torch.backends.cuda.matmul.fp32_precision = "bfx9"
+        inputs = (torch.randn(10, 10, device=GPU_TYPE),)
+        for has_bias in (False, True):
+            with self.subTest(has_bias=has_bias):
+                counters.clear()
+                module = MyModule(10, has_bias).to(GPU_TYPE)
+                expected = module(*inputs)
+                actual = torch.compile(module)(*inputs)
+                self.assertEqual(actual, expected)
+                self.assertEqual(counters["inductor"]["group_linear"], 0)
 
     @requires_gpu()
     @unittest.skipIf(not has_fbgemm, "requires fbgemm")
@@ -389,11 +545,12 @@ class TestGroupBatchFusion(TestCase):
     def test_group_linear_fusion_different_shapes(self):
         counters.clear()
         module = MyModule2().eval().to(GPU_TYPE)
+        ref_module = copy.deepcopy(module)
         input = [torch.rand(4, 24, device=GPU_TYPE)]
         traced = torch.compile(module)
-        ref = module(*input)
+        ref = ref_module(*input)
         res = traced(*input)
-        self.compare_pred(module, traced, input)
+        self.compare_pred(ref_module, traced, input)
         self.assertEqual(
             counters["inductor"]["group_linear"],
             1,
@@ -404,8 +561,8 @@ class TestGroupBatchFusion(TestCase):
         )
         ref.sum().backward()
         res.sum().backward()
-        self.compare_parameters(module, traced)
-        self.compare_gradients(module, traced)
+        self.compare_parameters(ref_module, traced)
+        self.compare_gradients(ref_module, traced)
         self.assertEqual(
             counters["inductor"]["group_linear"],
             2,
@@ -423,38 +580,1631 @@ class TestGroupBatchFusion(TestCase):
             for has_bias in [True, False]:
                 counters.clear()
                 module = MyModule3(GPU_TYPE, has_weight, has_bias).to(GPU_TYPE)
+                ref_module = copy.deepcopy(module)
                 input = [torch.randn(2, 5, 50, device=GPU_TYPE)]
                 traced = torch.compile(module)
-                ref = module(*input)
+                ref = ref_module(*input)
                 res = traced(*input)
-                self.compare_pred(module, traced, input)
+                self.compare_pred(ref_module, traced, input)
                 self.assertEqual(counters["inductor"]["batch_layernorm"], 2)
                 ref.sum().backward()
                 res.sum().backward()
-                self.compare_parameters(module, traced, rtol=1e-8, atol=1e-8)
-                self.compare_gradients(module, traced, rtol=1e-8, atol=1e-8)
+                self.compare_parameters(ref_module, traced)
+                # Fused FP32 reductions differ by up to 5.4e-7 locally.
+                self.compare_gradients(ref_module, traced, rtol=1e-5, atol=1e-5)
                 counters.clear()
 
     @requires_gpu()
     @torch._inductor.config.patch(
-        pre_grad_fusion_options={"batch_linear_lhs": {}},
-        post_grad_fusion_options={},
+        post_grad_fusion_options={"batch_linear_lhs": {}},
     )
     def test_batch_linear_lhs_fusion(self):
         z = 10
         for has_bias in [True, False]:
             counters.clear()
             module = MyModule4(z, GPU_TYPE, has_bias)
+            ref_module = copy.deepcopy(module)
             input = [torch.randn(20, z, device=GPU_TYPE)]
             traced = torch.compile(module)
-            ref = module(*input)
+            ref = ref_module(*input)
             res = traced(*input)
-            self.compare_pred(module, traced, input)
+            self.compare_pred(ref_module, traced, input)
             self.assertEqual(counters["inductor"]["batch_linear_lhs"], 2)
             ref.sum().backward()
             res.sum().backward()
-            self.compare_parameters(module, traced, rtol=1e-8, atol=1e-8)
-            self.compare_gradients(module, traced, rtol=1e-8, atol=1e-8)
+            self.compare_parameters(ref_module, traced)
+            # Fused FP32 gradients differ by up to 4.8e-6 locally.
+            self.compare_gradients(ref_module, traced, rtol=1e-5, atol=1e-5)
+            counters.clear()
+
+    @unittest.skipUnless(HAS_XPU_AND_TRITON, "requires XPU and Triton")
+    def test_xpu_auto_enable_batch_linear_lhs(self):
+        z = 10
+        for has_bias in [True, False]:
+            counters.clear()
+            module = MyModule4(z, "xpu", has_bias)
+            ref_module = copy.deepcopy(module)
+            input = [torch.randn(20, z, device="xpu")]
+            traced = torch.compile(module)
+            ref = ref_module(*input)
+            res = traced(*input)
+            self.compare_pred(ref_module, traced, input)
+            self.assertEqual(counters["inductor"]["batch_linear_lhs"], 2)
+            self.assertEqual(ref, res)
+            ref.sum().backward()
+            res.sum().backward()
+            self.compare_parameters(ref_module, traced)
+            self.compare_gradients(ref_module, traced, rtol=1e-5, atol=1e-5)
+            counters.clear()
+
+    def test_batch_linear_lhs_default_is_xpu_only(self):
+        default = config.post_grad_fusion_options["batch_linear_lhs"]
+        self.assertEqual(default["devices"], ("xpu",))
+        self.assertEqual(default["min_fuse_set_size"], 2)
+        self.assertTrue(default["static_widths_only"])
+        self.assertEqual(default["max_fuse_tensor_bytes_batch_linear_lhs"], 4 << 20)
+        self.assertTrue(default["skip_user_visible"])
+
+        class M(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.a = torch.nn.Linear(64, 16, bias=False)
+                self.b = torch.nn.Linear(64, 16, bias=False)
+
+            def forward(self, x):
+                return torch.sin(self.a(x)), torch.cos(self.b(x))
+
+        module = M().eval()
+        x = torch.randn(32, 64)
+        counters.clear()
+        with torch.no_grad():
+            expected = module(x)
+            actual = torch.compile(module, fullgraph=True)(x)
+        self.assertEqual(actual, expected)
+        self.assertEqual(counters["inductor"]["batch_linear_lhs"], 0)
+
+    def test_option_matches_graph_devices(self):
+        self.assertTrue(_option_matches_graph_devices({}, {"cpu"}))
+        self.assertTrue(
+            _option_matches_graph_devices({"devices": ("xpu",)}, {"cpu", "xpu"})
+        )
+        self.assertFalse(_option_matches_graph_devices({"devices": ("xpu",)}, {"cuda"}))
+        # A bare string is a single device, not a substring to search for.
+        self.assertTrue(_option_matches_graph_devices({"devices": "xpu"}, {"xpu"}))
+        self.assertFalse(_option_matches_graph_devices({"devices": "xpu"}, {"xp"}))
+        self.assertTrue(_option_matches_graph_devices({"devices": "cpu,xpu"}, {"xpu"}))
+        self.assertTrue(_option_matches_graph_devices({"devices": "xpu:0"}, {"xpu"}))
+        self.assertTrue(
+            _option_matches_graph_devices({"devices": torch.device("xpu")}, {"xpu"})
+        )
+        # A torch.device with an index selects the device type.
+        self.assertTrue(
+            _option_matches_graph_devices({"devices": torch.device("xpu:0")}, {"xpu"})
+        )
+        self.assertTrue(_option_matches_graph_devices({"devices": {"xpu"}}, {"xpu"}))
+        # Explicit None keeps the option on; invalid values are rejected.
+        self.assertTrue(_option_matches_graph_devices({"devices": None}, {"cuda"}))
+        with self.assertRaisesRegex(ValueError, "invalid devices 7"):
+            _option_matches_graph_devices({"devices": 7}, {"cuda"})
+        with self.assertRaisesRegex(ValueError, "batch_linear_lhs: invalid devices 7"):
+            _option_matches_graph_devices({"devices": 7}, {"cuda"}, "batch_linear_lhs")
+        with self.assertRaisesRegex(ValueError, "invalid devices entry"):
+            _option_matches_graph_devices({"devices": ("xpu", 7)}, {"cuda"})
+
+    @torch._inductor.config.patch(
+        post_grad_fusion_options={
+            "batch_linear_lhs": {"devices": ("cpu",), "min_fuse_set_size": 2},
+        },
+    )
+    def test_batch_linear_lhs_leaves_cat_of_mm_alone(self):
+        # cat over mm outputs with no other consumers keeps the zero-copy
+        # cat-mm buffer reuse, so the fusion must not match.
+        class M(torch.nn.Module):
+            def forward(self, a, b, c):
+                return torch.cat([torch.mm(a, b), torch.mm(a, c)], dim=1)
+
+        module = M().eval()
+        ref_module = copy.deepcopy(module)
+        inputs = [
+            torch.randn(32, 64),
+            torch.randn(64, 16),
+            torch.randn(64, 16),
+        ]
+        counters.clear()
+        with torch.no_grad():
+            expected = ref_module(*inputs)
+            actual = torch.compile(module)(*inputs)
+        self.assertEqual(counters["inductor"]["batch_linear_lhs"], 0)
+        self.assertEqual(actual, expected)
+        counters.clear()
+
+    @torch._inductor.config.patch(
+        post_grad_fusion_options={
+            "batch_linear_lhs": {"devices": ("cpu",), "min_fuse_set_size": 2},
+        },
+    )
+    def test_batch_linear_lhs_leaves_add_mm_for_addmm(self):
+        # Any add user blocks the fusion; the addmm pattern matcher owns
+        # add(mm, bias), and scalar adds stay as written.
+        class M(torch.nn.Module):
+            def forward(self, a, b, c):
+                return torch.mm(a, b) + 1.0, torch.mm(a, c) + 2.0
+
+        module = M().eval()
+        ref_module = copy.deepcopy(module)
+        inputs = [
+            torch.randn(32, 64),
+            torch.randn(64, 16),
+            torch.randn(64, 32),
+        ]
+        counters.clear()
+        with torch.no_grad():
+            expected = ref_module(*inputs)
+            actual = torch.compile(module)(*inputs)
+        self.assertEqual(counters["inductor"]["batch_linear_lhs"], 0)
+        self.assertEqual(actual, expected)
+        counters.clear()
+
+        # add(mm, tensor bias) is the addmm pattern; it must stay unfused too.
+        class Bias(torch.nn.Module):
+            def forward(self, a, b, c, bias):
+                return torch.mm(a, b) + bias, torch.mm(a, c) + bias
+
+        module = Bias().eval()
+        ref_module = copy.deepcopy(module)
+        inputs = [
+            torch.randn(32, 64),
+            torch.randn(64, 16),
+            torch.randn(64, 16),
+            torch.randn(32, 16),
+        ]
+        counters.clear()
+        with torch.no_grad():
+            expected = ref_module(*inputs)
+            actual = torch.compile(module)(*inputs)
+        self.assertEqual(counters["inductor"]["batch_linear_lhs"], 0)
+        self.assertEqual(actual, expected)
+        counters.clear()
+
+    @parametrize("static_widths_only,expected_count", [(False, 1), (True, 0)])
+    def test_batch_linear_lhs_static_widths_only(
+        self, static_widths_only, expected_count
+    ):
+        class M(torch.nn.Module):
+            def forward(self, x, w1, w2):
+                return torch.mm(x, w1.t()), torch.mm(x, w2.t())
+
+        module = M().eval()
+        x = torch.randn(32, 64)
+        with torch._inductor.config.patch(
+            post_grad_fusion_options={
+                "batch_linear_lhs": {
+                    "devices": ("cpu",),
+                    "min_fuse_set_size": 2,
+                    "static_widths_only": static_widths_only,
+                }
+            },
+        ):
+            w1 = torch.randn(16, 64)
+            w2 = torch.randn(32, 64)
+            torch._dynamo.mark_dynamic(w1, 0)
+            torch._dynamo.mark_dynamic(w2, 0)
+            counters.clear()
+            with torch.no_grad():
+                expected = module(x, w1, w2)
+                actual = torch.compile(module, fullgraph=True)(x, w1, w2)
+            self.assertEqual(actual, expected)
+            self.assertEqual(counters["inductor"]["batch_linear_lhs"], expected_count)
+        counters.clear()
+
+    # Weights sum to 12288 bytes and the returned [32, 16] and [32, 32]
+    # outputs each add a contiguous copy of 2048 and 4096 bytes, so the
+    # fused total is 18432 bytes.
+    @parametrize("max_fuse_tensor_bytes,expected_count", [(18431, 0), (18432, 1)])
+    def test_batch_linear_lhs_respects_max_fuse_tensor_bytes(
+        self, max_fuse_tensor_bytes, expected_count
+    ):
+        class M(torch.nn.Module):
+            def forward(self, x, w1, w2):
+                return torch.mm(x, w1.t()), torch.mm(x, w2.t())
+
+        module = M().eval()
+        x = torch.randn(32, 64)
+        w1 = torch.randn(16, 64)
+        w2 = torch.randn(32, 64)
+        with torch._inductor.config.patch(
+            post_grad_fusion_options={
+                "batch_linear_lhs": {
+                    "devices": ("cpu",),
+                    "min_fuse_set_size": 2,
+                    "max_fuse_tensor_bytes_batch_linear_lhs": max_fuse_tensor_bytes,
+                }
+            },
+        ):
+            counters.clear()
+            with torch.no_grad():
+                expected = module(x, w1, w2)
+                actual = torch.compile(module, fullgraph=True)(x, w1, w2)
+            self.assertEqual(actual, expected)
+            self.assertEqual(counters["inductor"]["batch_linear_lhs"], expected_count)
+        counters.clear()
+
+    @torch._inductor.config.patch(
+        post_grad_fusion_options={
+            "batch_linear_lhs": {
+                "devices": ("cpu",),
+                "min_fuse_set_size": 2,
+                "max_fuse_tensor_bytes_batch_linear_lhs": 12288,
+            }
+        },
+    )
+    def test_batch_linear_lhs_declined_subset_not_retried(self):
+        # Each 5KB weight passes the per-node cap check, but the fused
+        # subset of all three is over the 12KB cap. The decline must be
+        # remembered so the same subset is not walked and declined again.
+        class M(torch.nn.Module):
+            def forward(self, x, w1, w2, w3):
+                outs = (
+                    torch.mm(x, w1.t()),
+                    torch.mm(x, w2.t()),
+                    torch.mm(x, w3.t()),
+                )
+                return (*outs, torch.stack(outs).sum(0))
+
+        module = M().eval()
+        x = torch.randn(32, 64)
+        weights = [torch.randn(20, 64) for _ in range(3)]
+        counters.clear()
+        with torch.no_grad():
+            with _record_fusion_subsets() as subsets:
+                expected = module(x, *weights)
+                actual = torch.compile(module, fullgraph=True)(x, *weights)
+        self.assertEqual(actual, expected)
+        self.assertEqual(counters["inductor"]["batch_linear_lhs"], 0)
+        self.assertEqual(counters["inductor"]["batch_linear_lhs_declined"], 1)
+        self.assertEqual(subsets, [3])
+        counters.clear()
+
+    def test_batch_linear_lhs_explicit_post_grad_options_win(self):
+        # An explicit post_grad_fusion_options entry that differs from the
+        # shipped default wins over the legacy pre_grad_fusion_options key,
+        # so min_fuse_set_size: 3 leaves the pair unfused.
+        class M(torch.nn.Module):
+            def forward(self, x, w1, w2):
+                return torch.mm(x, w1.t()), torch.mm(x, w2.t())
+
+        module = M().eval()
+        x = torch.randn(32, 64)
+        w1 = torch.randn(16, 64)
+        w2 = torch.randn(32, 64)
+        with torch._inductor.config.patch(
+            pre_grad_fusion_options={
+                "batch_linear_lhs": {"min_fuse_set_size": 2},
+            },
+            post_grad_fusion_options={
+                "batch_linear_lhs": {"devices": ("cpu",), "min_fuse_set_size": 3},
+            },
+        ):
+            counters.clear()
+            with torch.no_grad():
+                expected = module(x, w1, w2)
+                actual = torch.compile(module, fullgraph=True)(x, w1, w2)
+            self.assertEqual(actual, expected)
+            self.assertEqual(counters["inductor"]["batch_linear_lhs"], 0)
+        counters.clear()
+
+    def test_batch_linear_lhs_explicit_post_grad_options_fuse(self):
+        # The explicit post-grad entry wins and is the one that fuses: a pair
+        # fuses with min_fuse_set_size: 2 while the legacy pre-grad key asks 3.
+        class M(torch.nn.Module):
+            def forward(self, x, w1, w2):
+                return torch.mm(x, w1.t()), torch.mm(x, w2.t())
+
+        module = M().eval()
+        x = torch.randn(32, 64)
+        w1 = torch.randn(16, 64)
+        w2 = torch.randn(32, 64)
+        with torch._inductor.config.patch(
+            pre_grad_fusion_options={
+                "batch_linear_lhs": {"min_fuse_set_size": 3},
+            },
+            post_grad_fusion_options={
+                "batch_linear_lhs": {"min_fuse_set_size": 2},
+            },
+        ):
+            counters.clear()
+            with torch.no_grad():
+                expected = module(x, w1, w2)
+                actual = torch.compile(module, fullgraph=True)(x, w1, w2)
+            self.assertEqual(actual, expected)
+            self.assertEqual(counters["inductor"]["batch_linear_lhs"], 1)
+        counters.clear()
+
+    def test_batch_linear_lhs_default_options_fuse_fake_xpu_graph(self):
+        # Pin the shipped post_grad_fusion_options against the pass without
+        # an XPU device: a fake-xpu graph with pointwise-consumed projections
+        # must fuse under the defaults. The next test pins the user-visible
+        # exclusion.
+        def f(x, w1, w2):
+            return torch.sigmoid(torch.mm(x, w1.t())), torch.sigmoid(
+                torch.mm(x, w2.t())
+            )
+
+        with FakeTensorMode():
+            fake_inputs = [
+                torch.randn(32, 64, device="xpu"),
+                torch.randn(16, 64, device="xpu"),
+                torch.randn(32, 64, device="xpu"),
+            ]
+            gm = make_fx(f)(*fake_inputs)
+
+        counters.clear()
+        opts = default_graph_search_options.copy()
+        opts.update(config.post_grad_fusion_options["batch_linear_lhs"])
+        rule = BatchLinearLHSFusion(graph_search_options=opts)
+        apply_group_batch_fusion(gm.graph, rule)
+        self.assertEqual(counters["inductor"]["batch_linear_lhs"], 1)
+        counters.clear()
+
+    def test_batch_linear_lhs_default_options_skip_fake_xpu_user_visible(self):
+        # The shipped default leaves returned projections unfused so their
+        # contiguous output copies stay off the default path.
+        def f(x, w1, w2):
+            return torch.mm(x, w1.t()), torch.mm(x, w2.t())
+
+        with FakeTensorMode():
+            fake_inputs = [
+                torch.randn(32, 64, device="xpu"),
+                torch.randn(16, 64, device="xpu"),
+                torch.randn(32, 64, device="xpu"),
+            ]
+            gm = make_fx(f)(*fake_inputs)
+
+        counters.clear()
+        opts = default_graph_search_options.copy()
+        opts.update(config.post_grad_fusion_options["batch_linear_lhs"])
+        rule = BatchLinearLHSFusion(graph_search_options=opts)
+        apply_group_batch_fusion(gm.graph, rule)
+        self.assertEqual(counters["inductor"]["batch_linear_lhs"], 0)
+        counters.clear()
+
+    def test_batch_linear_lhs_default_graph_device_filter_fake_graphs(self):
+        def f(x, w1, w2):
+            return torch.sigmoid(torch.mm(x, w1.t())), torch.sigmoid(
+                torch.mm(x, w2.t())
+            )
+
+        def build(device):
+            with FakeTensorMode():
+                fake_inputs = [
+                    torch.randn(32, 64, device=device),
+                    torch.randn(16, 64, device=device),
+                    torch.randn(32, 64, device=device),
+                ]
+                return make_fx(f)(*fake_inputs)
+
+        for device, expected in (("cpu", 0), ("xpu", 1)):
+            gm = build(device)
+            counters.clear()
+            torch._inductor.fx_passes.group_batch_fusion.group_batch_fusion_passes(
+                gm.graph, pre_grad=False
+            )
+            self.assertEqual(counters["inductor"]["batch_linear_lhs"], expected)
+            counters.clear()
+
+    def test_batch_linear_lhs_default_drops_graph_without_matmul(self):
+        def f(x):
+            return torch.sigmoid(x)
+
+        with FakeTensorMode():
+            gm = make_fx(f)(torch.randn(32, 64, device="xpu"))
+
+        counters.clear()
+        with patch.object(
+            torch._inductor.fx_passes.group_batch_fusion,
+            "apply_group_batch_fusion",
+        ) as apply:
+            torch._inductor.fx_passes.group_batch_fusion.group_batch_fusion_passes(
+                gm.graph, pre_grad=False
+            )
+        apply.assert_not_called()
+        counters.clear()
+
+    @parametrize("dynamic", [False, True])
+    @torch._inductor.config.patch(
+        post_grad_fusion_options={
+            "batch_linear_lhs": {"devices": ("cpu",), "min_fuse_set_size": 2},
+        },
+    )
+    def test_batch_linear_lhs_cpu_silu_modules_fuse(self, dynamic):
+        class M(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.gate = torch.nn.Linear(64, 16, bias=False)
+                self.up = torch.nn.Linear(64, 16, bias=False)
+                self.act = torch.nn.SiLU()
+
+            def forward(self, x):
+                gate = self.gate(x)
+                up = self.up(x)
+                out = self.act(gate) * up
+                # Exercise the symbolic batch-size output without preventing
+                # fusion of the two pointwise-consumed projections.
+                return (out, gate.shape[0]) if dynamic else out
+
+        module = M().eval()
+        x = torch.randn(32, 64)
+        if dynamic:
+            torch._dynamo.mark_dynamic(x, 0)
+        counters.clear()
+        with torch.no_grad():
+            expected = module(x)
+            actual = torch.compile(module, fullgraph=True)(x)
+        self.assertEqual(actual, expected)
+        self.assertEqual(counters["inductor"]["batch_linear_lhs"], 1)
+
+    @parametrize("consumer", ["softmax", "layer_norm"])
+    @torch._inductor.config.patch(
+        post_grad_fusion_options={
+            "batch_linear_lhs": {"devices": ("cpu",), "min_fuse_set_size": 2},
+        },
+    )
+    def test_batch_linear_lhs_cpu_functional_consumers_fuse(self, consumer):
+        class M(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.a = torch.nn.Linear(64, 16, bias=False)
+                self.b = torch.nn.Linear(64, 16, bias=False)
+
+            def forward(self, x):
+                a = self.a(x)
+                b = self.b(x)
+                if consumer == "softmax":
+                    return torch.nn.functional.softmax(
+                        a, dim=-1
+                    ) * torch.nn.functional.softmax(b, dim=-1)
+                return torch.nn.functional.layer_norm(
+                    a, (16,)
+                ) * torch.nn.functional.layer_norm(b, (16,))
+
+        module = M().eval()
+        x = torch.randn(32, 64)
+        counters.clear()
+        with torch.no_grad():
+            expected = module(x)
+            actual = torch.compile(module, fullgraph=True)(x)
+        self.assertEqual(actual, expected)
+        self.assertEqual(counters["inductor"]["batch_linear_lhs"], 1)
+
+    @parametrize("invalid_projection", ["bias_width", "bias_rank"])
+    @torch._inductor.config.patch(
+        post_grad_fusion_options={
+            "batch_linear_lhs": {"devices": ("cpu",), "min_fuse_set_size": 2},
+        },
+    )
+    def test_batch_linear_lhs_invalid_projection_keeps_valid_subset(
+        self, invalid_projection
+    ):
+        class M(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.a = torch.nn.Linear(8, 4, bias=False)
+                self.b = torch.nn.Linear(8, 4, bias=False)
+                self.bad_weights = torch.nn.ParameterList(
+                    [
+                        torch.nn.Parameter(torch.randn(6, 8)),
+                        torch.nn.Parameter(torch.randn(6, 8)),
+                    ]
+                )
+                if invalid_projection == "bias_width":
+                    shape = (1,)
+                else:
+                    shape = (1, 6)
+                self.bad_biases = torch.nn.ParameterList(
+                    [
+                        torch.nn.Parameter(torch.randn(shape)),
+                        torch.nn.Parameter(torch.randn(shape)),
+                    ]
+                )
+
+            def forward(self, x):
+                bad = tuple(
+                    torch.nn.functional.linear(x, weight, bias)
+                    for weight, bias in zip(self.bad_weights, self.bad_biases)
+                )
+                return torch.sin(self.a(x)), torch.cos(self.b(x)), *bad
+
+        module = M().eval()
+        x = torch.randn(4, 8)
+        counters.clear()
+        with torch.no_grad():
+            expected = module(x)
+            with _record_fusion_subsets() as subsets:
+                actual = torch.compile(module, fullgraph=True)(x)
+        self.assertEqual(actual, expected)
+        self.assertEqual(counters["inductor"]["batch_linear_lhs"], 1)
+        self.assertEqual(subsets, [2])
+
+    @torch._inductor.config.patch(
+        post_grad_fusion_options={
+            "batch_linear_lhs": {"devices": ("cpu",), "min_fuse_set_size": 2},
+        },
+    )
+    def test_batch_linear_lhs_zero_width_preserves_stride(self):
+        class M(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.valid_weights = torch.nn.ParameterList(
+                    [
+                        torch.nn.Parameter(torch.randn(4, 8)),
+                        torch.nn.Parameter(torch.randn(4, 8)),
+                    ]
+                )
+                self.empty_weights = torch.nn.ParameterList(
+                    [
+                        torch.nn.Parameter(torch.randn(0, 8)),
+                        torch.nn.Parameter(torch.randn(0, 8)),
+                    ]
+                )
+
+            def forward(self, x):
+                valid = tuple(
+                    torch.sin(torch.nn.functional.linear(x, w))
+                    for w in self.valid_weights
+                )
+                empty = tuple(
+                    torch.nn.functional.linear(x, w) for w in self.empty_weights
+                )
+                return *valid, *empty
+
+        module = M().eval()
+        x = torch.randn(4, 8)
+        counters.clear()
+        with torch.no_grad():
+            expected = module(x)
+            with _record_fusion_subsets() as subsets:
+                actual = torch.compile(module, fullgraph=True)(x)
+        self.assertEqual(actual, expected)
+        self.assertEqual([t.stride() for t in actual], [t.stride() for t in expected])
+        self.assertEqual(counters["inductor"]["batch_linear_lhs"], 1)
+        self.assertEqual(subsets, [2])
+
+    @torch._inductor.config.patch(
+        post_grad_fusion_options={
+            "batch_linear_lhs": {"devices": ("cpu",), "min_fuse_set_size": 2},
+        },
+    )
+    def test_batch_linear_lhs_different_width_pointwise_consumers_fuse(self):
+        class M(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.proj_large = torch.nn.Linear(64, 192, bias=False)
+                self.proj_small = torch.nn.Linear(64, 16, bias=False)
+
+            def forward(self, x):
+                return torch.sin(self.proj_large(x)), torch.cos(self.proj_small(x))
+
+        counters.clear()
+        module = M().eval()
+        x = torch.randn(32, 64)
+        with torch.no_grad():
+            expected = module(x)
+            with _record_fusion_subsets() as subsets:
+                actual = torch.compile(module, fullgraph=True)(x)
+
+        self.assertEqual(actual, expected)
+        self.assertEqual(counters["inductor"]["batch_linear_lhs"], 1)
+        self.assertEqual(subsets, [2])
+
+    @torch._inductor.config.patch(
+        post_grad_fusion_options={
+            "batch_linear_lhs": {"devices": ("cpu",), "min_fuse_set_size": 2},
+        },
+    )
+    def test_batch_linear_lhs_symbolic_projection_width_fuses(self):
+        # Weights and biases are graph inputs so Dynamo keeps their leading
+        # dimension symbolic; the matcher must still prove the width check.
+        def fn(x, w1, w2, b1, b2):
+            return (
+                torch.sin(torch.nn.functional.linear(x, w1, b1)),
+                torch.cos(torch.nn.functional.linear(x, w2, b2)),
+            )
+
+        x = torch.randn(4, 8)
+        w1 = torch.randn(6, 8)
+        w2 = torch.randn(6, 8)
+        b1 = torch.randn(6)
+        b2 = torch.randn(6)
+        for tensor in (w1, w2, b1, b2):
+            torch._dynamo.mark_dynamic(tensor, 0)
+        counters.clear()
+        with torch.no_grad():
+            expected = fn(x, w1, w2, b1, b2)
+            actual = torch.compile(fn, fullgraph=True)(x, w1, w2, b1, b2)
+        self.assertEqual(actual, expected)
+        self.assertEqual(counters["inductor"]["batch_linear_lhs"], 1)
+
+    @torch._inductor.config.patch(
+        post_grad_fusion_options={
+            "batch_linear_lhs": {"devices": ("cpu",), "min_fuse_set_size": 2},
+        },
+    )
+    def test_batch_linear_lhs_keeps_contiguous_fusion(self):
+        class M(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.proj_large = torch.nn.Linear(64, 192, bias=False)
+                self.proj_a = torch.nn.Linear(64, 16, bias=False)
+                self.proj_b = torch.nn.Linear(64, 16, bias=False)
+
+            def forward(self, x):
+                large = _require_contiguous(self.proj_large(x).contiguous())
+                a = _require_contiguous(self.proj_a(x).contiguous())
+                b = _require_contiguous(self.proj_b(x).contiguous())
+                return torch.cat((large, a, b), dim=1)
+
+        counters.clear()
+        module = M().eval()
+        x = torch.randn(32, 64)
+        with torch.no_grad():
+            expected = module(x)
+            with _record_fusion_subsets() as subsets:
+                actual = torch.compile(module, fullgraph=True)(x)
+
+        self.assertEqual(actual, expected)
+        self.assertEqual(counters["inductor"]["batch_linear_lhs"], 1)
+        self.assertEqual(subsets, [3])
+
+    @torch._inductor.config.patch(
+        post_grad_fusion_options={
+            "batch_linear_lhs": {"devices": ("cpu",), "min_fuse_set_size": 2},
+        },
+    )
+    def test_batch_linear_lhs_materializes_output_users(self):
+        class M(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.large = torch.nn.Linear(64, 48, bias=False)
+                self.a = torch.nn.Linear(64, 16, bias=False)
+                self.b = torch.nn.Linear(64, 16, bias=False)
+
+            def forward(self, x):
+                return (
+                    self.large(x),
+                    torch.sin(self.a(x)),
+                    torch.cos(self.b(x)),
+                )
+
+        counters.clear()
+        module = M().eval()
+        x = torch.randn(32, 64)
+        with torch.no_grad():
+            expected = module(x)
+            with _record_fusion_subsets() as subsets:
+                actual = torch.compile(module, fullgraph=True)(x)
+        self.assertEqual(actual, expected)
+        # A direct graph output must keep eager strides and own storage.
+        self.assertEqual(actual[0].stride(), expected[0].stride())
+        self.assertEqual(actual[0].view(-1), expected[0].view(-1))
+        self.assertEqual(counters["inductor"]["batch_linear_lhs"], 1)
+        self.assertEqual(subsets, [3])
+
+    @parametrize("view", ["unsqueeze", "split"])
+    @torch._inductor.config.patch(
+        post_grad_fusion_options={
+            "batch_linear_lhs": {"devices": ("cpu",), "min_fuse_set_size": 2},
+        },
+    )
+    def test_batch_linear_lhs_materializes_output_views(self, view):
+        class M(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.large = torch.nn.Linear(64, 48, bias=False)
+                self.a = torch.nn.Linear(64, 16, bias=False)
+                self.b = torch.nn.Linear(64, 16, bias=False)
+
+            def forward(self, x):
+                large = self.large(x)
+                large = (
+                    large.unsqueeze(0)
+                    if view == "unsqueeze"
+                    else large.split(16, dim=0)[0]
+                )
+                return large, torch.sin(self.a(x)), torch.cos(self.b(x))
+
+        counters.clear()
+        module = M().eval()
+        x = torch.randn(32, 64)
+        with torch.no_grad():
+            expected = module(x)
+            with _record_fusion_subsets() as subsets:
+                actual = torch.compile(module, fullgraph=True)(x)
+        self.assertEqual(actual, expected)
+        # A view of the projection returned as output must still be contiguous.
+        self.assertEqual(actual[0].stride(), expected[0].stride())
+        self.assertEqual(actual[0].view(-1), expected[0].view(-1))
+        self.assertEqual(counters["inductor"]["batch_linear_lhs"], 1)
+        self.assertEqual(subsets, [3])
+
+    def test_batch_linear_lhs_post_grad_strided_meta(self):
+        from torch._inductor.fx_passes.group_batch_fusion import BatchLinearLHSFusion
+
+        graph = torch.fx.Graph()
+        input = graph.placeholder("input")
+        input.meta["val"] = torch.randn(4, 8)
+        weights = []
+        for i in range(3):
+            weight = graph.placeholder(f"weight_{i}")
+            weight.meta["val"] = torch.randn(8, 6)
+            weights.append(weight)
+        mms = []
+        for weight in weights:
+            mm = graph.call_function(torch.ops.aten.mm.default, args=(input, weight))
+            mm.meta["val"] = torch.ops.aten.mm(input.meta["val"], weight.meta["val"])
+            mms.append(mm)
+        graph.output(tuple(mms))
+
+        BatchLinearLHSFusion().fuse(graph, mms)
+
+        getitems = [node for node in graph.nodes if node.target is operator.getitem]
+        self.assertEqual(len(getitems), 3)
+        for getitem in getitems:
+            self.assertEqual(getitem.meta["val"].shape, torch.Size([4, 6]))
+            # The slice keeps the wide GEMM row stride, not the eager (6, 1).
+            self.assertEqual(getitem.meta["val"].stride(), (18, 1))
+        # Direct graph outputs are materialized to eager contiguous slices;
+        # internal consumers keep the honest strided getitem.
+        output = next(node for node in graph.nodes if node.op == "output")
+        clones = [
+            arg for arg in output.args[0] if arg.target is torch.ops.aten.clone.default
+        ]
+        self.assertEqual(len(clones), 3)
+        for clone in clones:
+            self.assertIs(clone.args[0].target, operator.getitem)
+            self.assertEqual(clone.meta["val"].shape, torch.Size([4, 6]))
+            self.assertEqual(clone.meta["val"].stride(), (6, 1))
+        graph.lint()
+
+    @torch._inductor.config.patch(
+        post_grad_fusion_options={
+            "batch_linear_lhs": {"devices": ("cpu",), "min_fuse_set_size": 2},
+        },
+    )
+    def test_batch_linear_lhs_post_grad_view_stride(self):
+        class M(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.q = torch.nn.Linear(64, 16, bias=False)
+                self.k = torch.nn.Linear(64, 16, bias=False)
+                self.v = torch.nn.Linear(64, 16, bias=False)
+
+            def forward(self, x):
+                return (
+                    torch.sin(self.q(x).flatten()),
+                    torch.cos(self.k(x)),
+                    self.v(x),
+                )
+
+        counters.clear()
+        module = M().eval()
+        x = torch.randn(32, 64)
+        with torch.no_grad():
+            expected = module(x)
+            actual = torch.compile(module, fullgraph=True)(x)
+        self.assertEqual(actual, expected)
+        self.assertEqual(actual[0].stride(), expected[0].stride())
+        self.assertEqual(actual[0].stride(), (1,))
+        # self.v(x) is returned directly, so it must keep eager strides.
+        self.assertEqual(actual[2].stride(), expected[2].stride())
+        self.assertEqual(counters["inductor"]["batch_linear_lhs"], 1)
+
+    @torch._inductor.config.patch(
+        strict_output_strides=True,
+        post_grad_fusion_options={
+            "batch_linear_lhs": {"devices": ("cpu",), "min_fuse_set_size": 2},
+        },
+    )
+    def test_batch_linear_lhs_post_grad_strict_output_strides(self):
+        class M(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.q = torch.nn.Linear(64, 16, bias=False)
+                self.a = torch.nn.Linear(64, 16, bias=False)
+
+            def forward(self, x):
+                return self.q(x).t(), torch.sin(self.a(x))
+
+        counters.clear()
+        module = M().eval()
+        x = torch.randn(32, 64)
+        with torch.no_grad():
+            expected = module(x)
+            actual = torch.compile(module, fullgraph=True)(x)
+        self.assertEqual(actual, expected)
+        self.assertEqual(actual[0].stride(), expected[0].stride())
+        self.assertEqual(actual[0].stride(), (1, 16))
+        self.assertEqual(counters["inductor"]["batch_linear_lhs"], 1)
+
+    @torch._inductor.config.patch(
+        post_grad_fusion_options={
+            "batch_linear_lhs": {"devices": ("cpu",), "min_fuse_set_size": 2},
+        },
+    )
+    def test_batch_linear_lhs_post_grad_as_strided(self):
+        class M(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.q = torch.nn.Linear(64, 16, bias=False)
+                self.a = torch.nn.Linear(64, 16, bias=False)
+
+            def forward(self, x):
+                return (
+                    torch.sin(self.q(x).as_strided((32, 16), (16, 1))),
+                    torch.cos(self.a(x)),
+                )
+
+        counters.clear()
+        module = M().eval()
+        x = torch.randn(32, 64)
+        with torch.no_grad():
+            expected = module(x)
+            with _record_fusion_subsets() as subsets:
+                actual = torch.compile(module, fullgraph=True)(x)
+        self.assertEqual(actual, expected)
+        # as_strided observes the raw storage, so lowering cannot materialize
+        # the wide GEMM row stride away. The pass must skip this fusion.
+        self.assertEqual(subsets, [])
+        self.assertEqual(counters["inductor"]["batch_linear_lhs"], 0)
+
+    @parametrize("consumer", ["as_strided", "as_strided_copy"])
+    @torch._inductor.config.patch(
+        post_grad_fusion_options={
+            "batch_linear_lhs": {"devices": ("cpu",), "min_fuse_set_size": 2},
+        },
+    )
+    def test_batch_linear_lhs_post_grad_aliased_as_strided(self, consumer):
+        class M(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.a = torch.nn.Linear(64, 48, bias=False)
+                self.b = torch.nn.Linear(64, 48, bias=False)
+                self.c = torch.nn.Linear(64, 48, bias=False)
+                self.d = torch.nn.Linear(64, 48, bias=False)
+
+            def forward(self, x):
+                a = self.a(x)
+                if consumer == "as_strided":
+                    out = a.t().as_strided((48, 32), (32, 1))
+                else:
+                    out = torch.as_strided_copy(a.t(), (48, 32), (32, 1))
+                return (
+                    torch.sin(out),
+                    torch.cos(self.b(x)),
+                    self.c(x),
+                    self.d(x),
+                )
+
+        counters.clear()
+        module = M().eval()
+        x = torch.randn(32, 64)
+        with torch.no_grad():
+            expected = module(x)
+            with _record_fusion_subsets() as subsets:
+                actual = torch.compile(module, fullgraph=True)(x)
+        self.assertEqual(actual, expected)
+        # The view chain leading to the raw-storage consumer blocks a, while
+        # the unrelated b/c/d projections still fuse.
+        self.assertEqual(subsets, [3])
+        self.assertEqual(counters["inductor"]["batch_linear_lhs"], 1)
+
+    @parametrize("view", ["split", "unbind"])
+    @torch._inductor.config.patch(
+        post_grad_fusion_options={
+            "batch_linear_lhs": {"devices": ("cpu",), "min_fuse_set_size": 2},
+        },
+    )
+    def test_batch_linear_lhs_post_grad_getitem_as_strided(self, view):
+        class M(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.a = torch.nn.Linear(64, 48, bias=False)
+                self.b = torch.nn.Linear(64, 48, bias=False)
+
+            def forward(self, x):
+                large = self.a(x)
+                if view == "split":
+                    piece = large.split(16, dim=0)[0]
+                    out = piece.as_strided((16, 48), (48, 1))
+                else:
+                    piece = large.unbind(1)[0]
+                    out = piece.as_strided((32,), (1,))
+                return torch.sin(out), torch.cos(self.b(x))
+
+        counters.clear()
+        module = M().eval()
+        x = torch.randn(32, 64)
+        with torch.no_grad():
+            expected = module(x)
+            with _record_fusion_subsets() as subsets:
+                actual = torch.compile(module, fullgraph=True)(x)
+        self.assertEqual(actual, expected)
+        # as_strided behind a multi-output view still observes raw storage.
+        self.assertEqual(subsets, [])
+        self.assertEqual(counters["inductor"]["batch_linear_lhs"], 0)
+
+    @parametrize("view", ["split", "unbind"])
+    @torch._inductor.config.patch(
+        post_grad_fusion_options={
+            "batch_linear_lhs": {"devices": ("cpu",), "min_fuse_set_size": 2},
+        },
+    )
+    def test_batch_linear_lhs_post_grad_multi_output_view_fuses(self, view):
+        class M(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.a = torch.nn.Linear(64, 48, bias=False)
+                self.b = torch.nn.Linear(64, 48, bias=False)
+
+            def forward(self, x):
+                large = self.a(x)
+                piece = (
+                    large.split(16, dim=0)[0] if view == "split" else large.unbind(1)[0]
+                )
+                return torch.sin(piece), torch.cos(self.b(x))
+
+        counters.clear()
+        module = M().eval()
+        x = torch.randn(32, 64)
+        with torch.no_grad():
+            expected = module(x)
+            with _record_fusion_subsets() as subsets:
+                actual = torch.compile(module, fullgraph=True)(x)
+        self.assertEqual(actual, expected)
+        self.assertEqual(subsets, [2])
+        self.assertEqual(counters["inductor"]["batch_linear_lhs"], 1)
+
+    @parametrize(
+        "consumer",
+        [
+            "unsafe_view",
+            "unsafe_view_pointwise",
+            "channels_last",
+            "broadcast",
+            "setitem",
+            "transpose_mutation",
+        ],
+    )
+    @torch._inductor.config.patch(
+        post_grad_fusion_options={
+            "batch_linear_lhs": {"devices": ("cpu",), "min_fuse_set_size": 2},
+        },
+    )
+    def test_batch_linear_lhs_alias_consumers_keep_numerics(self, consumer):
+        class M(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.a = torch.nn.Linear(64, 48, bias=False)
+                self.b = torch.nn.Linear(64, 48, bias=False)
+
+            def forward(self, x):
+                large = self.a(x)
+                if consumer == "unsafe_view":
+                    out = torch.ops.aten._unsafe_view.default(large, [4, 384])
+                elif consumer == "unsafe_view_pointwise":
+                    out = torch.sin(
+                        torch.ops.aten._unsafe_view.default(large, [4, 384])
+                    )
+                elif consumer == "channels_last":
+                    out = large.view(32, 4, 1, 12).to(memory_format=torch.channels_last)
+                elif consumer == "broadcast":
+                    out = torch.broadcast_to(large, (4, 32, 48))
+                elif consumer == "setitem":
+                    large[0] = 0
+                    out = large
+                else:
+                    large.t().mul_(2)
+                    out = large
+                return out, torch.cos(self.b(x))
+
+        counters.clear()
+        module = M().eval()
+        x = torch.randn(32, 64)
+        with torch.no_grad():
+            expected = module(x)
+            with _record_fusion_subsets() as subsets:
+                actual = torch.compile(module, fullgraph=True)(x)
+        self.assertEqual(actual, expected)
+        self.assertEqual([t.stride() for t in actual], [t.stride() for t in expected])
+        self.assertEqual(subsets, [2])
+        self.assertEqual(counters["inductor"]["batch_linear_lhs"], 1)
+
+    @parametrize("alias", ["self", "transpose", "view"])
+    @torch._inductor.config.patch(
+        post_grad_fusion_options={
+            "batch_linear_lhs": {"devices": ("cpu",), "min_fuse_set_size": 2},
+        },
+    )
+    def test_batch_linear_lhs_preserves_alias_observation(self, alias):
+        class M(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.a = torch.nn.Linear(64, 48, bias=False)
+                self.b = torch.nn.Linear(64, 48, bias=False)
+
+            def forward(self, x):
+                large = self.a(x)
+                if alias == "self":
+                    other = large
+                elif alias == "transpose":
+                    other = large.t()
+                else:
+                    other = large.view(32, 4, 12)
+                return _same_ptr(large, other), torch.sin(self.b(x))
+
+        counters.clear()
+        module = M().eval()
+        x = torch.randn(32, 64)
+        with torch.no_grad():
+            expected = module(x)
+            with _record_fusion_subsets() as subsets:
+                actual = torch.compile(module, fullgraph=True)(x)
+        self.assertEqual(actual, expected)
+        # The pass refuses to fuse when a consumer observes two aliases, so
+        # eager aliasing (and this data_ptr comparison) is preserved.
+        self.assertEqual(actual[0].item(), 1.0)
+        self.assertEqual(subsets, [])
+        self.assertEqual(counters["inductor"]["batch_linear_lhs"], 0)
+
+    @torch._inductor.config.patch(
+        post_grad_fusion_options={
+            "batch_linear_lhs": {"devices": ("cpu",), "min_fuse_set_size": 2},
+        },
+    )
+    def test_batch_linear_lhs_preserves_alias_observation_kwargs(self):
+        class M(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.a = torch.nn.Linear(64, 48, bias=False)
+                self.b = torch.nn.Linear(64, 48, bias=False)
+
+            def forward(self, x):
+                large = self.a(x)
+                out = torch.empty(1)
+                _same_ptr_out(large, large.t(), out)
+                return out, torch.sin(self.b(x))
+
+        counters.clear()
+        module = M().eval()
+        x = torch.randn(32, 64)
+        with torch.no_grad():
+            expected = module(x)
+            with _record_fusion_subsets() as subsets:
+                actual = torch.compile(module, fullgraph=True)(x)
+        self.assertEqual(actual, expected)
+        # auto_functionalized keeps the aliases in kwargs; the guard must
+        # still see them and refuse the fusion.
+        self.assertEqual(actual[0].item(), 1.0)
+        self.assertEqual(subsets, [])
+        self.assertEqual(counters["inductor"]["batch_linear_lhs"], 0)
+
+    @torch._inductor.config.patch(
+        post_grad_fusion_options={
+            "batch_linear_lhs": {"devices": ("cpu",), "min_fuse_set_size": 2},
+        },
+    )
+    def test_batch_linear_lhs_preserves_mutated_view(self):
+        class M(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.a = torch.nn.Linear(64, 48, bias=False)
+                self.b = torch.nn.Linear(64, 48, bias=False)
+
+            def forward(self, x):
+                large = self.a(x)
+                _mutate_input(large.t())
+                return large, torch.sin(self.b(x))
+
+        counters.clear()
+        module = M().eval()
+        x = torch.randn(32, 64)
+        with torch.no_grad():
+            expected = module(x)
+            with _record_fusion_subsets() as subsets:
+                actual = torch.compile(module, fullgraph=True)(x)
+        self.assertEqual(actual, expected)
+        # auto_functionalized_v2 rebuilds the mutated view from the base, so
+        # fusing would let it write into sibling columns.
+        self.assertEqual(subsets, [])
+        self.assertEqual(counters["inductor"]["batch_linear_lhs"], 0)
+
+    @torch._inductor.config.patch(
+        post_grad_fusion_options={
+            "batch_linear_lhs": {"devices": ("cpu",), "min_fuse_set_size": 2},
+        },
+    )
+    def test_batch_linear_lhs_single_alias_consumer_fuses(self):
+        class M(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.a = torch.nn.Linear(64, 48, bias=False)
+                self.b = torch.nn.Linear(64, 48, bias=False)
+
+            def forward(self, x):
+                large = self.a(x)
+                return _same_ptr(large, x), torch.sin(self.b(x))
+
+        counters.clear()
+        module = M().eval()
+        x = torch.randn(32, 64)
+        with torch.no_grad():
+            expected = module(x)
+            with _record_fusion_subsets() as subsets:
+                actual = torch.compile(module, fullgraph=True)(x)
+        self.assertEqual(actual, expected)
+        # A consumer with one aliased input does not observe alias identity.
+        self.assertEqual(actual[0].item(), 0.0)
+        self.assertEqual(subsets, [2])
+        self.assertEqual(counters["inductor"]["batch_linear_lhs"], 1)
+
+    def test_batch_linear_lhs_alias_guard_read_only_hop(self):
+        from torch._inductor.fx_passes.group_batch_fusion import BatchLinearLHSFusion
+
+        def build(hop):
+            graph = torch.fx.Graph()
+            x = graph.placeholder("x")
+            x.meta["val"] = torch.randn(32, 64)
+            w = graph.placeholder("w")
+            w.meta["val"] = torch.randn(48, 64)
+            mm = graph.call_function(torch.ops.aten.mm.default, args=(x, w))
+            mm.meta["val"] = torch.randn(32, 48)
+            view = graph.call_function(torch.ops.aten.t.default, args=(mm,))
+            view.meta["val"] = torch.randn(48, 32)
+            graph.call_function(hop, args=(view,))
+            return mm
+
+        # A read-only HOP with one aliased input reads the slice with its real
+        # strides, so it must not block fusion.
+        self.assertFalse(
+            BatchLinearLHSFusion._consumes_multiple_aliases(
+                build(torch.ops.higher_order.flex_attention)
+            )
+        )
+        # auto_functionalized rebuilds the mutated view from the base.
+        self.assertTrue(
+            BatchLinearLHSFusion._consumes_multiple_aliases(
+                build(torch.ops.higher_order.auto_functionalized)
+            )
+        )
+
+    def test_batch_linear_lhs_match_ignores_mm_dtype(self):
+        from torch._inductor.fx_passes.group_batch_fusion import BatchLinearLHSFusion
+
+        graph = torch.fx.Graph()
+        input = graph.placeholder("input")
+        weight = graph.placeholder("weight")
+        input.meta["val"] = torch.randn(4, 8)
+        weight.meta["val"] = torch.randn(8, 6)
+        mm = graph.call_function(
+            torch.ops.aten.mm.dtype,
+            args=(input, weight),
+            kwargs={"out_dtype": torch.float32},
+        )
+        mm.meta["val"] = torch.randn(4, 6)
+        self.assertIsNone(BatchLinearLHSFusion().match(mm))
+
+    def test_batch_linear_lhs_reaches_user_visible_output_static_call(self):
+        gm = torch.fx.symbolic_trace(lambda x: x + 1)
+        add = next(node for node in gm.graph.nodes if node.op == "call_function")
+        self.assertTrue(
+            BatchLinearLHSFusion._reaches_user_visible_output(add, gm.graph)
+        )
+        visible = BatchLinearLHSFusion._user_visible_outputs(gm.graph)
+        self.assertTrue(
+            BatchLinearLHSFusion._reaches_user_visible_output(add, gm.graph, visible)
+        )
+
+    def test_batch_linear_lhs_stage_config_migration(self):
+        from torch._inductor.fx_passes.group_batch_fusion import (
+            generate_fusion_from_config,
+        )
+
+        # batch_linear_lhs is registered post grad. The old pre-grad key is
+        # forwarded by group_batch_fusion_passes; the E2E test above covers it.
+        self.assertEqual(
+            len(generate_fusion_from_config({"batch_linear_lhs": {}}, pre_grad=False)),
+            1,
+        )
+        # Other cross-stage fusion options still fail loudly.
+        with self.assertRaises(KeyError):
+            generate_fusion_from_config({"group_linear": {}}, pre_grad=True)
+
+    @torch._inductor.config.patch(
+        pre_grad_fusion_options={
+            "batch_linear_lhs": {"devices": ("cpu",), "min_fuse_set_size": 2}
+        },
+    )
+    def test_batch_linear_lhs_pre_grad_option_runs_post_grad(self):
+        class M(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.a = torch.nn.Linear(64, 16, bias=False)
+                self.b = torch.nn.Linear(64, 16, bias=False)
+
+            def forward(self, x):
+                return torch.sin(self.a(x)), torch.cos(self.b(x))
+
+        counters.clear()
+        module = M().eval()
+        x = torch.randn(32, 64)
+        with torch.no_grad():
+            expected = module(x)
+            actual = torch.compile(module, fullgraph=True)(x)
+        self.assertEqual(actual, expected)
+        # Existing configs still enable the fusion through the pre-grad option;
+        # it now runs in the post-grad pass.
+        self.assertEqual(counters["inductor"]["batch_linear_lhs"], 1)
+
+    @torch._inductor.config.patch(
+        pre_grad_fusion_options={
+            "batch_linear_lhs": {"devices": ("xpu",), "min_fuse_set_size": 2}
+        },
+    )
+    def test_batch_linear_lhs_pre_grad_option_respects_devices(self):
+        class M(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.a = torch.nn.Linear(64, 16, bias=False)
+                self.b = torch.nn.Linear(64, 16, bias=False)
+
+            def forward(self, x):
+                return torch.sin(self.a(x)), torch.cos(self.b(x))
+
+        counters.clear()
+        module = M().eval()
+        x = torch.randn(32, 64)
+        with torch.no_grad():
+            expected = module(x)
+            actual = torch.compile(module, fullgraph=True)(x)
+        self.assertEqual(actual, expected)
+        # The forwarded pre-grad option keeps its device restriction; this is a
+        # CPU graph, so the XPU-only option must not fuse.
+        self.assertEqual(counters["inductor"]["batch_linear_lhs"], 0)
+
+    @parametrize(
+        "consumer",
+        [
+            "clone",
+            "contiguous",
+            "to_float64",
+            "zero_pad",
+            "nonzero_pad",
+            "two_contiguous",
+        ],
+    )
+    @parametrize("m", [1, 32])
+    @torch._inductor.config.patch(
+        post_grad_fusion_options={
+            "batch_linear_lhs": {"devices": ("cpu",), "min_fuse_set_size": 2},
+        },
+    )
+    def test_batch_linear_lhs_copy_consumers_keep_numerics(self, consumer, m):
+        class M(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.a = torch.nn.Linear(64, 48, bias=False)
+                self.b = torch.nn.Linear(64, 48, bias=False)
+                self.c = torch.nn.Linear(64, 48, bias=False)
+
+            def forward(self, x):
+                large = self.a(x)
+                if consumer == "clone":
+                    out = large.clone()
+                elif consumer == "contiguous":
+                    out = large.contiguous()
+                elif consumer == "to_float64":
+                    out = large.to(torch.float64)
+                elif consumer == "zero_pad":
+                    out = torch.nn.functional.pad(large, (0, 0))
+                elif consumer == "nonzero_pad":
+                    out = torch.nn.functional.pad(large, (0, 2))
+                else:
+                    return (
+                        large.contiguous(),
+                        large.contiguous(),
+                        torch.sin(self.b(x)),
+                        self.c(x),
+                    )
+                return out, torch.sin(self.b(x)), self.c(x)
+
+        counters.clear()
+        module = M().eval()
+        x = torch.randn(m, 64)
+        with torch.no_grad():
+            expected = module(x)
+            with _record_fusion_subsets() as subsets:
+                actual = torch.compile(module, fullgraph=True)(x)
+        if consumer == "to_float64":
+            # The inputs are float32 GEMMs; compare at float32 precision.
+            self.assertEqual(actual[0].float(), expected[0].float())
+            self.assertEqual(actual[1:], expected[1:])
+        else:
+            self.assertEqual(actual, expected)
+        self.assertEqual([t.stride() for t in actual], [t.stride() for t in expected])
+        self.assertEqual(subsets, [3])
+        self.assertEqual(counters["inductor"]["batch_linear_lhs"], 1)
+        if consumer == "two_contiguous":
+            self.assertEqual(actual[0].data_ptr(), actual[1].data_ptr())
+
+    @parametrize("p,inplace", [(0.5, False), (0.0, False), (0.5, True)])
+    @parametrize("m", [1, 32])
+    @torch._inductor.config.patch(
+        fallback_random=True,
+        post_grad_fusion_options={
+            "batch_linear_lhs": {"devices": ("cpu",), "min_fuse_set_size": 2},
+        },
+    )
+    def test_batch_linear_lhs_dropout_keeps_numerics(self, p, inplace, m):
+        class M(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.a = torch.nn.Linear(64, 48, bias=False)
+                self.b = torch.nn.Linear(64, 48, bias=False)
+                self.c = torch.nn.Linear(64, 48, bias=False)
+
+            def forward(self, x):
+                dropped = torch.nn.functional.dropout(
+                    self.a(x), p, True, inplace=inplace
+                )
+                return dropped, torch.sin(self.b(x)), self.c(x)
+
+        counters.clear()
+        module = M().eval()
+        x = torch.randn(m, 64)
+        with torch.no_grad():
+            torch.manual_seed(1234)
+            expected = module(x)
+            with _record_fusion_subsets() as subsets:
+                torch.manual_seed(1234)
+                actual = torch.compile(module, fullgraph=True)(x)
+        self.assertEqual(actual, expected)
+        self.assertEqual([t.stride() for t in actual], [t.stride() for t in expected])
+        self.assertEqual(subsets, [3])
+        self.assertEqual(counters["inductor"]["batch_linear_lhs"], 1)
+
+    @parametrize("consumer", ["custom_contiguous", "merge_view"])
+    @torch._inductor.config.patch(
+        post_grad_fusion_options={
+            "batch_linear_lhs": {"devices": ("cpu",), "min_fuse_set_size": 2},
+        },
+    )
+    def test_batch_linear_lhs_materializes_layout_consumers(self, consumer):
+        class M(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.large = torch.nn.Linear(64, 48, bias=False)
+                self.a = torch.nn.Linear(64, 16, bias=False)
+                self.b = torch.nn.Linear(64, 16, bias=False)
+
+            def forward(self, x):
+                large = self.large(x)
+                if consumer == "custom_contiguous":
+                    large = _require_contiguous(large)
+                else:
+                    large = large.view(-1)
+                return large, torch.sin(self.a(x)), torch.cos(self.b(x))
+
+        counters.clear()
+        module = M().eval()
+        x = torch.randn(32, 64)
+        with torch.no_grad():
+            expected = module(x)
+            with _record_fusion_subsets() as subsets:
+                actual = torch.compile(module, fullgraph=True)(x)
+        self.assertEqual(actual, expected)
+        self.assertEqual(actual[0].stride(), expected[0].stride())
+        self.assertEqual(counters["inductor"]["batch_linear_lhs"], 1)
+        self.assertEqual(subsets, [3])
+
+    @torch._inductor.config.patch(
+        post_grad_fusion_options={
+            "batch_linear_lhs": {"devices": ("cpu",), "min_fuse_set_size": 2},
+        },
+    )
+    def test_batch_linear_lhs_materializes_dropout(self):
+        class M(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.large = torch.nn.Linear(64, 48, bias=False)
+                self.a = torch.nn.Linear(64, 16, bias=False)
+                self.b = torch.nn.Linear(64, 16, bias=False)
+
+            def forward(self, x):
+                return (
+                    torch.ops.aten.dropout.default(self.large(x), 0.0, True),
+                    torch.sin(self.a(x)),
+                    torch.cos(self.b(x)),
+                )
+
+        counters.clear()
+        module = M().eval()
+        x = torch.randn(32, 64)
+        with torch.no_grad():
+            expected = module(x)
+            actual = torch.compile(module, fullgraph=True)(x)
+        self.assertEqual(actual, expected)
+        self.assertEqual(counters["inductor"]["batch_linear_lhs"], 1)
+
+    @torch._inductor.config.patch(
+        post_grad_fusion_options={
+            "batch_linear_lhs": {"devices": ("cpu",), "min_fuse_set_size": 2},
+        },
+    )
+    def test_batch_linear_lhs_materializes_inplace_view(self):
+        class M(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.large = torch.nn.Linear(64, 48, bias=False)
+                self.a = torch.nn.Linear(64, 16, bias=False)
+                self.b = torch.nn.Linear(64, 16, bias=False)
+
+            def forward(self, x):
+                return (
+                    torch.relu_(self.large(x)).view(-1),
+                    torch.sin(self.a(x)),
+                    torch.cos(self.b(x)),
+                )
+
+        counters.clear()
+        module = M().eval()
+        x = torch.randn(32, 64)
+        with torch.no_grad():
+            expected = module(x)
+            actual = torch.compile(module, fullgraph=True)(x)
+        self.assertEqual(actual, expected)
+        self.assertEqual(actual[0].stride(), expected[0].stride())
+        self.assertEqual(counters["inductor"]["batch_linear_lhs"], 1)
+
+    @requires_gpu()
+    def test_as_strided_storage_offset_after_mm_fusion(self):
+        """
+        Post-grad batch linear fusion rewrites parallel mm nodes into a
+        batched bmm followed by select views. The select outputs preserve the
+        original row stride, but they inherit a non-zero storage offset.
+        Downstream as_strided must inherit that offset instead of resetting to
+        the base storage offset.
+        """
+        import copy
+
+        from torch._dynamo.backends.common import aot_autograd
+        from torch._inductor.compile_fx import compile_fx_inner
+        from torch._inductor.decomposition import select_decomp_table
+        from torch._inductor.fx_passes.group_batch_fusion import (
+            graph_search_options,
+            PostGradBatchLinearFusion,
+        )
+        from torch._inductor.pattern_matcher import stable_topological_sort
+
+        fused_counts = []
+
+        def fusing_compiler(gm, example_inputs):
+            opts = graph_search_options.copy()
+            opts["min_fuse_set_size"] = 3
+            rule = PostGradBatchLinearFusion(graph_search_options=opts)
+            mm_nodes = [n for n in gm.graph.nodes if rule.match(n) is not None]
+            fused_counts.append(len(mm_nodes))
+            if len(mm_nodes) >= 3:
+                rule.fuse(gm.graph, mm_nodes[:3])
+                stable_topological_sort(gm.graph)
+                gm.graph.lint()
+                gm.recompile()
+            return compile_fx_inner(gm, example_inputs)
+
+        fusing_backend = aot_autograd(
+            fw_compiler=fusing_compiler,
+            decompositions=select_decomp_table(),
+        )
+
+        class QKVModel(torch.nn.Module):
+            def __init__(self, hidden_size=64, num_heads=4):
+                super().__init__()
+                self.hidden_size = hidden_size
+                self.num_heads = num_heads
+                self.head_dim = hidden_size // num_heads
+                self.q_proj = torch.nn.Linear(hidden_size, hidden_size, bias=False)
+                self.k_proj = torch.nn.Linear(hidden_size, hidden_size, bias=False)
+                self.v_proj = torch.nn.Linear(hidden_size, hidden_size, bias=False)
+                self.scale = self.head_dim**0.5
+
+            def forward(self, x):
+                # Reduced-size version of the issue author's QKV repro.
+                x = x.permute(1, 0, 2)
+                q = self.q_proj(x)
+                k = self.k_proj(x)
+                v = self.v_proj(x)
+                seq_len, batch_size, _ = q.shape
+
+                q = q / self.scale
+                q = q.view(seq_len, batch_size, self.num_heads, self.head_dim)
+                q = q.permute(2, 1, 0, 3)
+                q = q.reshape(self.num_heads, batch_size * seq_len, self.head_dim)
+                q = q.as_strided(
+                    (self.num_heads, batch_size * seq_len, self.head_dim),
+                    (self.head_dim, self.num_heads * self.head_dim, 1),
+                )
+
+                k = k.view(seq_len, batch_size, self.num_heads, self.head_dim)
+                k = k.permute(2, 1, 0, 3)
+                k = k.reshape(self.num_heads, batch_size * seq_len, self.head_dim)
+                k = k.as_strided(
+                    (self.num_heads, batch_size * seq_len, self.head_dim),
+                    (self.head_dim, self.num_heads * self.head_dim, 1),
+                )
+                k = k.permute(0, 2, 1)
+
+                v = v.view(seq_len, batch_size, self.num_heads, self.head_dim)
+                v = v.permute(2, 1, 0, 3)
+                v = v.reshape(self.num_heads, batch_size * seq_len, self.head_dim)
+                v = v.as_strided(
+                    (self.num_heads, batch_size * seq_len, self.head_dim),
+                    (self.head_dim, self.num_heads * self.head_dim, 1),
+                )
+                v = v.permute(0, 2, 1)
+
+                return torch.bmm(q, k), k, v
+
+        torch.manual_seed(42)
+        model = QKVModel().to(GPU_TYPE).eval()
+        x = torch.randn(1, 8, 64, device=GPU_TYPE)
+
+        torch._dynamo.reset()
+        with torch.no_grad():
+            ref = model(x)
+
+        torch._dynamo.reset()
+        compiled = torch.compile(copy.deepcopy(model), backend=fusing_backend)
+        with torch.no_grad():
+            res = compiled(x)
+
+        self.assertEqual(fused_counts, [3])
+        for ref_t, res_t in zip(ref, res):
+            self.assertEqual(ref_t, res_t, rtol=1e-3, atol=1e-3)
+
+    @requires_gpu()
+    @torch._inductor.config.patch(
+        post_grad_fusion_options={"batch_linear_lhs": {}},
+    )
+    def test_batch_linear_lhs_fusion_nn_linear_inlined(self):
+        # Same shape pattern as test_batch_linear_lhs_fusion, but the linears
+        # are produced through nn.Linear modules. Dynamo inlines those to
+        # torch._C._nn.linear, which the upstream matcher used to miss.
+        class M(torch.nn.Module):
+            def __init__(self, z, n, has_bias):
+                super().__init__()
+                self.linears = torch.nn.ModuleList(
+                    [torch.nn.Linear(z, z - i % 5, bias=has_bias) for i in range(n)]
+                )
+
+            def forward(self, x):
+                x = x + 1.2
+                outs = [lin(x) for lin in self.linears]
+                return torch.sigmoid(torch.cat(outs, dim=1))
+
+        z, n = 10, 10
+        for has_bias in [True, False]:
+            counters.clear()
+            module = M(z, n, has_bias).to(GPU_TYPE)
+            ref_module = copy.deepcopy(module)
+            input = [torch.randn(20, z, device=GPU_TYPE)]
+            traced = torch.compile(module)
+            ref = ref_module(*input)
+            res = traced(*input)
+            self.compare_pred(ref_module, traced, input)
+            self.assertEqual(counters["inductor"]["batch_linear_lhs"], 1)
+            ref.sum().backward()
+            res.sum().backward()
+            self.compare_parameters(ref_module, traced)
+            # Fused FP32 gradients differ by up to 4.8e-7 locally.
+            self.compare_gradients(ref_module, traced, rtol=1e-5, atol=1e-5)
             counters.clear()
 
     @requires_gpu()
@@ -466,16 +2216,20 @@ class TestGroupBatchFusion(TestCase):
         for has_bias in [True, False]:
             counters.clear()
             module = MyModule5(GPU_TYPE, has_bias)
+            ref_module = copy.deepcopy(module)
             input = [torch.randn(50, 500, device=GPU_TYPE)]
             traced = torch.compile(module)
-            ref = module(*input)
+            ref = ref_module(*input)
             res = traced(*input)
-            self.compare_pred(module, traced, input)
+            self.compare_pred(ref_module, traced, input)
             self.assertEqual(counters["inductor"]["batch_linear"], 1)
             ref.sum().backward()
             res.sum().backward()
-            self.compare_parameters(module, traced, rtol=1e-8, atol=1e-8)
-            self.compare_gradients(module, traced, rtol=1e-8, atol=1e-8)
+            self.compare_parameters(ref_module, traced)
+            # Independent fused/eager FP32 GEMM reductions differ by up to
+            # 5e-5 on ROCm and 5.7e-6 on CPU; gradients reach ~2e1, and a
+            # dropped projection would differ by O(1).
+            self.compare_gradients(ref_module, traced, rtol=1e-4, atol=1e-4)
             counters.clear()
 
     @requires_gpu()
@@ -493,12 +2247,13 @@ class TestGroupBatchFusion(TestCase):
     )
     def test_pointwise_op_fusion(self):
         counters.clear()
-        module = TestPoitwiseOps(GPU_TYPE)
-        input = [torch.randn(50, 1000, requires_grad=True, device=GPU_TYPE)]
+        module = _TestPointwiseOps(GPU_TYPE)
+        ref_input = torch.randn(50, 1000, requires_grad=True, device=GPU_TYPE)
+        res_input = ref_input.detach().clone().requires_grad_(True)
         traced = torch.compile(module)
-        ref = module(*input)
-        res = traced(*input)
-        self.compare_pred(module, traced, input)
+        ref = module(ref_input)
+        res = traced(res_input)
+        self.assertEqual(ref, res)
         self.assertEqual(counters["inductor"]["batch_relu"], 1)
         self.assertEqual(counters["inductor"]["batch_sigmoid"], 1)
         self.assertEqual(counters["inductor"]["batch_aten_add"], 1)
@@ -507,9 +2262,104 @@ class TestGroupBatchFusion(TestCase):
         self.assertEqual(counters["inductor"]["batch_aten_div"], 1)
         ref.sum().backward()
         res.sum().backward()
-        self.compare_parameters(module, traced, rtol=1e-8, atol=1e-8)
-        self.compare_gradients(module, traced, rtol=1e-8, atol=1e-8)
+        # Fused FP32 pointwise gradients differ by up to 1.2e-7 locally.
+        self.assertEqual(ref_input.grad, res_input.grad, rtol=1e-5, atol=1e-5)
         counters.clear()
+
+    @requires_gpu()
+    @torch._inductor.config.patch(
+        pre_grad_fusion_options={},
+        post_grad_fusion_options={
+            "batch_aten_add": {},
+            "batch_aten_sub": {},
+        },
+    )
+    def test_pointwise_math_ops_with_alpha_fusion(self):
+        counters.clear()
+        module = _TestPointwiseOpsWithAlpha(GPU_TYPE)
+        input_ref = [torch.randn(50, 1000, requires_grad=True, device=GPU_TYPE)]
+        input_res = [input_ref[0].detach().clone().requires_grad_(True)]
+        traced = torch.compile(module)
+        ref = module(*input_ref)
+        res = traced(*input_res)
+        self.assertEqual(ref, res, rtol=1e-5, atol=1e-5)
+        self.assertEqual(counters["inductor"]["batch_aten_add"], 1)
+        self.assertEqual(counters["inductor"]["batch_aten_sub"], 1)
+        ref.sum().backward()
+        res.sum().backward()
+        self.assertEqual(input_ref[0].grad, input_res[0].grad, rtol=1e-5, atol=1e-5)
+        counters.clear()
+
+    def test_batch_aten_sub_preserves_alpha(self):
+        class Model(torch.nn.Module):
+            def forward(self, *args):
+                # Two fusion groups: five subs with alpha=2.0, five with
+                # alpha=3.5.
+                alphas = [2.0] * 5 + [3.5] * 5
+                return tuple(
+                    torch.ops.aten.sub.Tensor(
+                        args[2 * i], args[2 * i + 1], alpha=alphas[i]
+                    )
+                    for i in range(10)
+                )
+
+        inputs = [torch.randn(16, 16) for _ in range(20)]
+        model = Model()
+        with FakeTensorMode() as fake_mode:
+            fake_inputs = [fake_mode.from_tensor(t) for t in inputs]
+            gm = make_fx(model)(*fake_inputs)
+            apply_group_batch_fusion(gm.graph, BatchSubPostGradFusion())
+
+        fused_sub_nodes = [
+            n
+            for n in gm.graph.nodes
+            if n.op == "call_function" and n.target == torch.ops.aten.sub.Tensor
+        ]
+        self.assertEqual(len(fused_sub_nodes), 2)
+        alphas = {n.kwargs.get("alpha") for n in fused_sub_nodes}
+        self.assertEqual(alphas, {2.0, 3.5})
+
+        res = gm(*inputs)
+        ref = model(*inputs)
+        self.assertEqual(res, ref)
+
+    def test_batch_aten_sub_normalizes_default_alpha(self):
+        # The dispatcher elides kwargs equal to their schema defaults, so
+        # sub(x, y) and sub(x, y, alpha=1) trace to identical nodes and
+        # fuse into a single group: keying on node.kwargs loses no fusion
+        # opportunity for default-valued kwargs.
+        class Model(torch.nn.Module):
+            def forward(self, *args):
+                bare = [
+                    torch.ops.aten.sub.Tensor(args[2 * i], args[2 * i + 1])
+                    for i in range(5)
+                ]
+                explicit = [
+                    torch.ops.aten.sub.Tensor(
+                        args[10 + 2 * i], args[11 + 2 * i], alpha=1
+                    )
+                    for i in range(5)
+                ]
+                return tuple(bare + explicit)
+
+        inputs = [torch.randn(16, 16) for _ in range(20)]
+        model = Model()
+        with FakeTensorMode() as fake_mode:
+            fake_inputs = [fake_mode.from_tensor(t) for t in inputs]
+            gm = make_fx(model)(*fake_inputs)
+            apply_group_batch_fusion(gm.graph, BatchSubPostGradFusion())
+
+        fused_sub_nodes = [
+            n
+            for n in gm.graph.nodes
+            if n.op == "call_function" and n.target == torch.ops.aten.sub.Tensor
+        ]
+        self.assertEqual(len(fused_sub_nodes), 1)
+        self.assertEqual(dict(fused_sub_nodes[0].kwargs), {})
+
+        res = gm(*inputs)
+        ref = model(*inputs)
+        self.assertEqual(res, ref)
 
     @requires_gpu()
     @torch._inductor.config.patch(
@@ -523,23 +2373,25 @@ class TestGroupBatchFusion(TestCase):
     )
     def test_pointwise_op_fusion_post_grad(self):
         counters.clear()
-        module = TestPoitwiseOpsPostGrad(GPU_TYPE)
-        input = [torch.randn(50, 1000, requires_grad=True, device=GPU_TYPE)]
+        module = _TestPointwiseOpsPostGrad(GPU_TYPE)
+        ref_input = torch.randn(50, 1000, requires_grad=True, device=GPU_TYPE)
+        res_input = ref_input.detach().clone().requires_grad_(True)
         traced = torch.compile(module)
-        ref = module(*input)
-        res = traced(*input)
-        self.compare_pred(module, traced, input)
+        ref = module(ref_input)
+        res = traced(res_input)
+        self.assertEqual(ref, res)
         self.assertEqual(counters["inductor"]["batch_aten_tanh"], 1)
         self.assertEqual(counters["inductor"]["batch_aten_relu"], 1)
         self.assertEqual(counters["inductor"]["batch_aten_sigmoid"], 1)
         self.assertEqual(counters["inductor"]["unbind_stack_aten_pass"], 2)
         ref.sum().backward()
         res.sum().backward()
-        self.compare_parameters(module, traced, rtol=1e-8, atol=1e-8)
-        self.compare_gradients(module, traced, rtol=1e-8, atol=1e-8)
+        # Fused FP32 pointwise gradients differ by up to 6.0e-8 locally.
+        self.assertEqual(ref_input.grad, res_input.grad, rtol=1e-5, atol=1e-5)
         counters.clear()
 
     @requires_gpu()
+    @torch._dynamo.config.patch(canonicalize_output_graph_node_order=False)
     @torch._inductor.config.patch(
         pre_grad_fusion_options={},
         post_grad_fusion_options={
@@ -557,7 +2409,8 @@ class TestGroupBatchFusion(TestCase):
     def test_gate_fusion_post_grad(self):
         counters.clear()
         size = 20
-        module = TestHighwaySelfGating(d_model=10, size=size, device=GPU_TYPE)
+        module = _TestHighwaySelfGating(d_model=10, size=size, device=GPU_TYPE)
+        ref_module = copy.deepcopy(module)
         input = [
             [
                 torch.randn(10, 10, requires_grad=True, device=GPU_TYPE)
@@ -565,9 +2418,9 @@ class TestGroupBatchFusion(TestCase):
             ]
         ]
         traced = torch.compile(module)
-        ref = module(*input)
+        ref = ref_module(*input)
         res = traced(*input)
-        self.compare_pred(module, traced, input)
+        self.compare_pred(ref_module, traced, input)
         self.assertEqual(counters["inductor"]["batch_linear_post_grad"], 2)
         self.assertEqual(counters["inductor"]["batch_aten_sigmoid"], 1)
         self.assertEqual(counters["inductor"]["batch_aten_mul"], 1)
@@ -576,8 +2429,9 @@ class TestGroupBatchFusion(TestCase):
         self.assertEqual(counters["inductor"]["unbind_stack_aten_pass"], 5)
         ref.sum().backward()
         res.sum().backward()
-        self.compare_parameters(module, traced, rtol=1e-8, atol=1e-8)
-        self.compare_gradients(module, traced, rtol=1e-8, atol=1e-8)
+        self.compare_parameters(ref_module, traced)
+        # Fused FP32 reductions differ by up to 2.9e-6 locally.
+        self.compare_gradients(ref_module, traced, rtol=1e-5, atol=1e-5)
         counters.clear()
 
     @requires_gpu()
@@ -590,11 +2444,10 @@ class TestGroupBatchFusion(TestCase):
             "unbind_stack_pass": {},
             "unbind_stack_to_slices_pass": {},
         },
-        post_grad_fusion_options={},
     )
     def test_math_op_fusion(self):
         counters.clear()
-        module = TestMathOps(GPU_TYPE)
+        module = _TestMathOps(GPU_TYPE)
         input = [
             torch.tensor(
                 [float("nan"), float("inf"), -float("inf"), 3.14], device=GPU_TYPE
@@ -613,6 +2466,74 @@ class TestGroupBatchFusion(TestCase):
         self.assertTrue(torch.allclose(ref, res))
         counters.clear()
 
+    @config.patch(
+        is_predispatch=True,
+        pre_grad_fusion_options={"batch_clamp": {}},
+    )
+    def test_math_op_fusion_predispatch_positional_args(self):
+        counters.clear()
+
+        def fn(x):
+            return torch.stack(
+                [torch.clamp(x + i, -1.0, 1.0) for i in range(5)]
+                + [torch.clamp(x + i, 0.0, 2.0) for i in range(5, 10)]
+            )
+
+        x = torch.randn(8)
+        self.assertEqual(fn(x), torch.compile(fn, fullgraph=True)(x))
+        self.assertEqual(counters["inductor"]["batch_clamp"], 2)
+        counters.clear()
+
+    @config.patch(
+        is_predispatch=True,
+        pre_grad_fusion_options={"batch_clamp": {}},
+    )
+    def test_math_op_fusion_predispatch_keyword_input(self):
+        counters.clear()
+
+        def fn(x):
+            return torch.stack(
+                [torch.clamp(input=x, min=-1.0, max=1.0) for _ in range(5)]
+            )
+
+        x = torch.randn(8)
+        self.assertEqual(fn(x), torch.compile(fn, fullgraph=True)(x))
+        self.assertEqual(counters["inductor"]["batch_clamp"], 1)
+        counters.clear()
+
+    @config.patch(
+        is_predispatch=True,
+        pre_grad_fusion_options={"batch_clamp": {}},
+    )
+    def test_math_op_fusion_predispatch_normalizes_args(self):
+        counters.clear()
+
+        def fn(x):
+            return torch.stack(
+                [torch.clamp(x + i, -1.0) for i in range(3)]
+                + [torch.clamp(input=x + i, min=-1.0, max=None) for i in range(3, 6)]
+            )
+
+        x = torch.randn(8)
+        self.assertEqual(fn(x), torch.compile(fn, fullgraph=True)(x))
+        self.assertEqual(counters["inductor"]["batch_clamp"], 1)
+        counters.clear()
+
+    @config.patch(
+        is_predispatch=True,
+        pre_grad_fusion_options={"batch_clamp": {}},
+    )
+    def test_math_op_fusion_predispatch_skips_tensor_bounds(self):
+        counters.clear()
+
+        def fn(x, bound):
+            return torch.stack([torch.clamp(x + i, min=bound) for i in range(5)])
+
+        x, bound = torch.randn(8), torch.randn(8)
+        self.assertEqual(fn(x, bound), torch.compile(fn, fullgraph=True)(x, bound))
+        self.assertEqual(counters["inductor"]["batch_clamp"], 0)
+        counters.clear()
+
     @requires_gpu()
     @torch._inductor.config.patch(
         pre_grad_fusion_options={
@@ -622,7 +2543,7 @@ class TestGroupBatchFusion(TestCase):
     )
     def test_batch_dropout_pre_grad_fusion(self):
         counters.clear()
-        module = TestDropout(GPU_TYPE)
+        module = _TestDropout(GPU_TYPE)
         input = [torch.randn(10, 100, requires_grad=True, device=GPU_TYPE)]
         traced = torch.compile(module)
         module(*input)
@@ -631,8 +2552,40 @@ class TestGroupBatchFusion(TestCase):
         self.assertEqual(counters["inductor"]["batch_dropout"], 1)
         counters.clear()
 
+    @requires_gpu()
+    @torch._inductor.config.patch(
+        pre_grad_fusion_options={
+            "normalization_pass": {},
+            "batch_dropout": {},
+        }
+    )
+    def test_batch_dropout_pre_grad_fusion_mixed_args(self):
+        counters.clear()
+        module = _TestDropoutMixedArgs(GPU_TYPE)
+        input = [torch.randn(10, 100, requires_grad=True, device=GPU_TYPE)]
+        traced = torch.compile(module)
+        module(*input)
+        traced(*input)
+        self.assertEqual(counters["inductor"]["normalization_pass"], 1)
+        self.assertEqual(counters["inductor"]["batch_dropout"], 1)
+        counters.clear()
 
-class TestBMMFusionModule(torch.nn.Module):
+    @config.patch(pre_grad_fusion_options={"batch_dropout": {}})
+    def test_batch_dropout_pre_grad_fusion_skips_inplace(self):
+        counters.clear()
+
+        def fn(x):
+            return [
+                torch.nn.functional.dropout(s, p=0.05, training=True, inplace=True)
+                for s in (x + 1).split([20, 20, 20, 20, 20], 1)
+            ]
+
+        torch.compile(fn)(torch.randn(10, 100))
+        self.assertEqual(counters["inductor"]["batch_dropout"], 0)
+        counters.clear()
+
+
+class _TestBMMFusionModule(torch.nn.Module):
     def __init__(self) -> None:
         super().__init__()
         self.my_modules = torch.nn.ModuleList()
@@ -649,13 +2602,59 @@ class TestBMMFusionModule(torch.nn.Module):
         return output
 
 
+class _TestMixedDtypeBMMFusionModule(torch.nn.Module):
+    """Same-shape linears split across two dtypes, as autocast-exempt layers produce."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        # Each dtype needs its own fusable group, so >= MIN_FUSE_SET_SIZE of each.
+        self.fp32_modules = torch.nn.ModuleList(
+            [torch.nn.Linear(10, 10) for _ in range(5)]
+        )
+        self.bf16_modules = torch.nn.ModuleList(
+            [torch.nn.Linear(10, 10).to(torch.bfloat16) for _ in range(5)]
+        )
+
+    def forward(self, fp32_inputs, bf16_inputs):
+        fp32_output = None
+        for linear, input in zip(self.fp32_modules, fp32_inputs):
+            fp32_output = (
+                linear(input) if fp32_output is None else fp32_output + linear(input)
+            )
+        bf16_output = None
+        for linear, input in zip(self.bf16_modules, bf16_inputs):
+            bf16_output = (
+                linear(input) if bf16_output is None else bf16_output + linear(input)
+            )
+        return fp32_output, bf16_output
+
+
 @requires_gpu()
 @torch._inductor.config.patch(
     post_grad_fusion_options={"batch_linear_post_grad": {"require_fbgemm": False}}
 )
 class TestPostGradBatchLinearFusion(TestCase):
+    def test_batch_linear_post_grad_fusion_mixed_dtype(self):
+        # Grouping only on shape would batch the fp32 and bf16 addmms together;
+        # the stack lowers to aten.cat, which type-promotes instead of erroring,
+        # and the promoted operand then fails a downstream mm/addmm.
+        counters.clear()
+        pt1_module = _TestMixedDtypeBMMFusionModule().to(GPU_TYPE)
+        fp32_inputs = [torch.randn(10, 10, device=GPU_TYPE) for _ in range(5)]
+        bf16_inputs = [
+            torch.randn(10, 10, device=GPU_TYPE, dtype=torch.bfloat16) for _ in range(5)
+        ]
+        eager_fp32, eager_bf16 = pt1_module(fp32_inputs, bf16_inputs)
+        pt2_module = torch.compile(pt1_module)
+        compiled_fp32, compiled_bf16 = pt2_module(fp32_inputs, bf16_inputs)
+        self.assertTrue(torch.allclose(eager_fp32, compiled_fp32))
+        # bmm reassociates the sum, which bf16 cannot represent exactly.
+        self.assertTrue(torch.allclose(eager_bf16, compiled_bf16, rtol=1e-2, atol=1e-2))
+        # Each dtype still forms its own batch, so fusion is not merely disabled.
+        self.assertEqual(counters["inductor"]["batch_linear_post_grad"], 2)
+
     def test_batch_linear_post_grad_fusion(self):
-        pt1_module = TestBMMFusionModule().to(GPU_TYPE)
+        pt1_module = _TestBMMFusionModule().to(GPU_TYPE)
         inputs = []
         for _ in range(10):
             inputs.append(torch.randn(10, 10).to(GPU_TYPE))
@@ -684,7 +2683,8 @@ class TestFindIndependentSubsetGreedy(TestCase):
         unsatisfied = 0
         while desc:
             unsatisfied += 1
-            assert unsatisfied <= len(desc)  # cycle or bad input?
+            if unsatisfied > len(desc):
+                raise AssertionError("cycle or bad input?")
             name, v = desc.popleft()
             args = tuple(lookup.get(n) for n in v)
             if None in args:
@@ -1291,6 +3291,301 @@ class TestFindIndependentSubsetGreedy(TestCase):
         self.assertEqual(next(i), [lookup[n] for n in ["n4"]])
         self.assertEqual(next(i), [lookup[n] for n in ["n0", "n1"]])
         self.assertRaises(StopIteration, lambda: next(i))
+
+
+class CatLinearMod(torch.nn.Module):
+    # linear(cat(parts, dim=cat_dim)). cat_dim=-1 is the matchable shape.
+    def __init__(self, widths, out_features, has_bias=True, cat_dim=-1, device="cpu"):
+        super().__init__()
+        self.cat_dim = cat_dim
+        # when the cat is not on the last dim the feature width is unchanged,
+        # so the linear contracts a single part's width
+        in_features = sum(widths) if cat_dim == -1 else widths[0]
+        self.lin = torch.nn.Linear(in_features, out_features, bias=has_bias).to(device)
+
+    def forward(self, parts):
+        x = torch.cat(parts, dim=self.cat_dim)
+        return self.lin(x)
+
+
+class CatLinearTwoUserMod(torch.nn.Module):
+    # the cat feeds the linear *and* a second consumer, so it can't be erased.
+    def __init__(self, widths, out_features, device="cpu"):
+        super().__init__()
+        self.lin = torch.nn.Linear(sum(widths), out_features).to(device)
+
+    def forward(self, parts):
+        x = torch.cat(parts, dim=-1)
+        return self.lin(x), x.sum()
+
+
+@torch._inductor.config.patch(
+    pre_grad_fusion_options={"cat_linear": {}},
+    post_grad_fusion_options={},
+)
+class TestCatLinearFusion(TestCase):
+    def _fires(self, module, parts, traffic_floor=0):
+        # unit-test tensors never reach the real 512 MiB floor, so unless a test
+        # is exercising the floor, drop it to 0 and let the shape gates decide.
+        from unittest import mock
+
+        from torch._inductor.fx_passes import group_batch_fusion as gbf
+
+        counters.clear()
+        torch._dynamo.reset()
+        with mock.patch.object(
+            gbf, "CAT_LINEAR_CAT_TRAFFIC_FLOOR_BYTES", traffic_floor
+        ):
+            torch.compile(module)(parts)
+        n = counters["inductor"]["cat_linear"]
+        counters.clear()
+        return n
+
+    def _fuse_and_get_graph(self, module, parts):
+        # run the pre-grad pass on the dynamo graph and hand the rewritten
+        # GraphModule back so we can check the cat is really gone, not just that
+        # the counter bumped (the counter increments inside fuse, before DCE).
+        from unittest import mock
+
+        from torch._inductor.fx_passes import group_batch_fusion as gbf
+        from torch._inductor.fx_passes.group_batch_fusion import (
+            group_batch_fusion_passes,
+        )
+
+        captured = {}
+
+        def backend(gm, example_inputs):
+            group_batch_fusion_passes(gm.graph, pre_grad=True)
+            # the rewrite drops the linear's only use of the cat; DCE is what
+            # actually deletes the now-dead cat, same as the real pre-grad path.
+            gm.graph.eliminate_dead_code()
+            gm.graph.lint()
+            gm.recompile()
+            captured["gm"] = gm
+            return gm.forward
+
+        counters.clear()
+        torch._dynamo.reset()
+        with mock.patch.object(gbf, "CAT_LINEAR_CAT_TRAFFIC_FLOOR_BYTES", 0):
+            torch.compile(module, backend=backend)(parts)
+        return captured["gm"]
+
+    def _node_counts(self, gm):
+        cats = linears = adds = 0
+        for n in gm.graph.nodes:
+            if n.op != "call_function":
+                continue
+            if n.target is torch.cat:
+                cats += 1
+            elif n.target in (torch.nn.functional.linear, torch._C._nn.linear):
+                linears += 1
+            elif n.target is operator.add:
+                adds += 1
+        return cats, linears, adds
+
+    def test_cat_linear_removes_cat_two_part(self):
+        m = CatLinearMod([16, 16], 32)
+        parts = [torch.randn(4, 16), torch.randn(4, 16)]
+        gm = self._fuse_and_get_graph(m, parts)
+        self.assertEqual(counters["inductor"]["cat_linear"], 1)
+        cats, linears, adds = self._node_counts(gm)
+        self.assertEqual(cats, 0)
+        self.assertEqual(linears, 2)
+        self.assertEqual(adds, 1)
+        counters.clear()
+
+    def test_cat_linear_removes_cat_three_part(self):
+        m = CatLinearMod([16, 16, 16], 32)
+        parts = [torch.randn(4, 16) for _ in range(3)]
+        gm = self._fuse_and_get_graph(m, parts)
+        self.assertEqual(counters["inductor"]["cat_linear"], 1)
+        cats, linears, adds = self._node_counts(gm)
+        self.assertEqual(cats, 0)
+        self.assertEqual(linears, 3)
+        self.assertEqual(adds, 2)
+        counters.clear()
+
+    def test_cat_linear_keeps_cat_when_rejected(self):
+        # a rejected case (too many parts) must leave the cat untouched
+        m = CatLinearMod([16, 16, 16, 16], 32)
+        parts = [torch.randn(4, 16) for _ in range(4)]
+        gm = self._fuse_and_get_graph(m, parts)
+        self.assertEqual(counters["inductor"]["cat_linear"], 0)
+        cats, _, _ = self._node_counts(gm)
+        self.assertEqual(cats, 1)
+        counters.clear()
+
+    def test_cat_linear_two_part(self):
+        m = CatLinearMod([16, 16], 32)
+        parts = [torch.randn(4, 16), torch.randn(4, 16)]
+        self.assertEqual(self._fires(m, parts), 1)
+
+    def test_cat_linear_three_part(self):
+        m = CatLinearMod([16, 16, 16], 32)
+        parts = [torch.randn(4, 16) for _ in range(3)]
+        self.assertEqual(self._fires(m, parts), 1)
+
+    def test_cat_linear_rejects_non_last_dim(self):
+        m = CatLinearMod([16, 16], 16, cat_dim=0)
+        parts = [torch.randn(4, 16), torch.randn(4, 16)]
+        self.assertEqual(self._fires(m, parts), 0)
+
+    def test_cat_linear_rejects_too_many_parts(self):
+        m = CatLinearMod([16, 16, 16, 16], 32)
+        parts = [torch.randn(4, 16) for _ in range(4)]
+        self.assertEqual(self._fires(m, parts), 0)
+
+    def test_cat_linear_rejects_wide_output(self):
+        # N=128 is past the N<=96 ceiling; a wide output is compute-bound.
+        m = CatLinearMod([64, 64], 128)
+        parts = [torch.randn(4, 64), torch.randn(4, 64)]
+        self.assertEqual(self._fires(m, parts), 0)
+
+    def test_cat_linear_rejects_small_traffic(self):
+        # all shape gates pass; at the real 512 MiB floor this concat is too small.
+        from torch._inductor.fx_passes import group_batch_fusion as gbf
+
+        m = CatLinearMod([16, 16], 32)
+        parts = [torch.randn(4, 16), torch.randn(4, 16)]
+        self.assertEqual(
+            self._fires(m, parts, traffic_floor=gbf.CAT_LINEAR_CAT_TRAFFIC_FLOOR_BYTES),
+            0,
+        )
+
+    def test_cat_linear_rejects_thin_piece(self):
+        m = CatLinearMod([4, 16], 32)
+        parts = [torch.randn(4, 4), torch.randn(4, 16)]
+        self.assertEqual(self._fires(m, parts), 0)
+
+    def test_cat_linear_rejects_multi_user_cat(self):
+        m = CatLinearTwoUserMod([16, 16], 32)
+        parts = [torch.randn(4, 16), torch.randn(4, 16)]
+        self.assertEqual(self._fires(m, parts), 0)
+
+    @requires_gpu()
+    def test_cat_linear_numerics(self):
+        from unittest import mock
+
+        from torch._inductor.fx_passes import group_batch_fusion as gbf
+
+        for has_bias in [True, False]:
+            counters.clear()
+            torch._dynamo.reset()
+            module = CatLinearMod(
+                [176, 176], 64, has_bias=has_bias, device=GPU_TYPE
+            ).to(torch.bfloat16)
+            parts = [
+                torch.randn(64, 176, device=GPU_TYPE, dtype=torch.bfloat16),
+                torch.randn(64, 176, device=GPU_TYPE, dtype=torch.bfloat16),
+            ]
+            ref = module(parts)
+            with mock.patch.object(gbf, "CAT_LINEAR_CAT_TRAFFIC_FLOOR_BYTES", 0):
+                res = torch.compile(module)(parts)
+            self.assertEqual(counters["inductor"]["cat_linear"], 1)
+            self.assertEqual(ref, res, rtol=1.6e-2, atol=1e-2)
+            counters.clear()
+
+    @requires_gpu()
+    def test_cat_linear_numerics_backward(self):
+        # forward is not enough: the rewrite has to keep the backward correct too.
+        # grads reach the shared weight through the differentiable slices (one
+        # slice per piece), and the bias grad flows only through out_0 since bias
+        # rides on the first piece. Compare W.grad, bias.grad, and the per-part
+        # input grads eager-vs-compiled at the same bf16 tol as the fwd test.
+        from unittest import mock
+
+        from torch._inductor.fx_passes import group_batch_fusion as gbf
+
+        for has_bias in [True, False]:
+            counters.clear()
+            torch._dynamo.reset()
+            module = CatLinearMod(
+                [176, 176], 64, has_bias=has_bias, device=GPU_TYPE
+            ).to(torch.bfloat16)
+            base = [
+                torch.randn(64, 176, device=GPU_TYPE, dtype=torch.bfloat16),
+                torch.randn(64, 176, device=GPU_TYPE, dtype=torch.bfloat16),
+            ]
+
+            def run(compiled):
+                module.zero_grad(set_to_none=True)
+                parts = [p.detach().clone().requires_grad_(True) for p in base]
+                fn = torch.compile(module) if compiled else module
+                fn(parts).sum().backward()
+                return (
+                    module.lin.weight.grad.detach().clone(),
+                    module.lin.bias.grad.detach().clone() if has_bias else None,
+                    [p.grad.detach().clone() for p in parts],
+                )
+
+            w_ref, b_ref, in_ref = run(False)
+            with mock.patch.object(gbf, "CAT_LINEAR_CAT_TRAFFIC_FLOOR_BYTES", 0):
+                w_res, b_res, in_res = run(True)
+
+            self.assertEqual(counters["inductor"]["cat_linear"], 1)
+            self.assertEqual(w_ref, w_res, rtol=1.6e-2, atol=1e-2)
+            if has_bias:
+                self.assertEqual(b_ref, b_res, rtol=1.6e-2, atol=1e-2)
+            for gr, gs in zip(in_ref, in_res):
+                self.assertEqual(gr, gs, rtol=1.6e-2, atol=1e-2)
+            counters.clear()
+
+    def test_cat_linear_numerics_cpu(self):
+        from unittest import mock
+
+        from torch._inductor.fx_passes import group_batch_fusion as gbf
+
+        for has_bias in [True, False]:
+            counters.clear()
+            torch._dynamo.reset()
+            module = CatLinearMod([24, 24], 32, has_bias=has_bias)
+            parts = [torch.randn(8, 24), torch.randn(8, 24)]
+            ref = module(parts)
+            with mock.patch.object(gbf, "CAT_LINEAR_CAT_TRAFFIC_FLOOR_BYTES", 0):
+                res = torch.compile(module)(parts)
+            self.assertEqual(counters["inductor"]["cat_linear"], 1)
+            self.assertEqual(ref, res)
+            counters.clear()
+
+    def test_cat_linear_numerics_backward_cpu(self):
+        # fp32 pin for the backward. forward alone can't catch a wrong weight
+        # column offset or a misplaced bias, both only show up in the grads:
+        # the shared weight grad comes through the differentiable slices (one
+        # per piece) and the bias grad flows only through out_0 since the bias
+        # rides the first piece. fp32 at the default (tight) tol so a subtle
+        # slice/bias error can't hide under a loose bf16 tolerance.
+        from unittest import mock
+
+        from torch._inductor.fx_passes import group_batch_fusion as gbf
+
+        for has_bias in [True, False]:
+            counters.clear()
+            torch._dynamo.reset()
+            module = CatLinearMod([24, 24], 32, has_bias=has_bias)
+            base = [torch.randn(8, 24), torch.randn(8, 24)]
+
+            def run(compiled):
+                module.zero_grad(set_to_none=True)
+                parts = [p.detach().clone().requires_grad_(True) for p in base]
+                fn = torch.compile(module) if compiled else module
+                fn(parts).sum().backward()
+                return (
+                    module.lin.weight.grad.detach().clone(),
+                    module.lin.bias.grad.detach().clone() if has_bias else None,
+                    [p.grad.detach().clone() for p in parts],
+                )
+
+            w_ref, b_ref, in_ref = run(False)
+            with mock.patch.object(gbf, "CAT_LINEAR_CAT_TRAFFIC_FLOOR_BYTES", 0):
+                w_res, b_res, in_res = run(True)
+
+            self.assertEqual(counters["inductor"]["cat_linear"], 1)
+            self.assertEqual(w_ref, w_res)
+            if has_bias:
+                self.assertEqual(b_ref, b_res)
+            for gr, gs in zip(in_ref, in_res):
+                self.assertEqual(gr, gs)
+            counters.clear()
 
 
 if __name__ == "__main__":

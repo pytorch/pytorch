@@ -7,10 +7,32 @@ import torch
 import torch._dynamo.test_case
 import torch._dynamo.testing
 from torch._dynamo.testing import same, skipIfNotPy312
+from torch.testing._internal.common_utils import (
+    HardwareClassification,
+    instantiate_parametrized_tests,
+    parametrize,
+)
+
+
+_MIXIN_ENUM_CASES = [
+    ((enum.IntEnum,), int, (0, 1)),
+    ((enum.IntFlag,), int, (1, 2)),
+    ((float, enum.Enum), float, (0.5, 1.5)),
+]
+_MIXIN_ENUM_CASES.append(((enum.StrEnum,), str, ("a", "b")))
+
+_COMPARISON_OPS = {
+    "==": lambda a, b: a == b,
+    "!=": lambda a, b: a != b,
+    "<": lambda a, b: a < b,
+    ">=": lambda a, b: a >= b,
+}
 
 
 class EnumTests(torch._dynamo.test_case.TestCase):
     """Tests for enum support in torch.compile."""
+
+    hw_classification = HardwareClassification.GENERIC
 
     def test_enum_as_dict_key(self):
         class MyEnum(enum.Enum):
@@ -192,7 +214,7 @@ class EnumTests(torch._dynamo.test_case.TestCase):
             else:
                 return y - 2
 
-        opt_f = torch.compile(fullgraph=True)(f)
+        opt_f = torch.compile(fullgraph=True, backend="eager")(f)
         args = [torch.zeros(1), Bool.TRUE]
         ref_out = f(*args)
         opt_out = opt_f(*args)
@@ -268,7 +290,7 @@ class EnumTests(torch._dynamo.test_case.TestCase):
         x = torch.randn(4)
         # With custom metaclass, membership should always be False
         ref = fn(x, MyEnum.A)
-        opt_fn = torch.compile(fn, backend="eager")
+        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
         res = opt_fn(x, MyEnum.A)
         self.assertEqual(ref, res)
         # Should return x - 1 since custom __contains__ returns False
@@ -291,7 +313,22 @@ class EnumTests(torch._dynamo.test_case.TestCase):
         res = opt_fn(x)
         self.assertEqual(ref, res)
 
-    @unittest.expectedFailure  # TODO: Support Enum.__iter__
+    def test_enum_len_with_member_named_name(self):
+        """Test len() on Enum class that has a member called `name`."""
+
+        class Color(enum.Enum):
+            name = 1
+            GREEN = 2
+
+        def fn(x):
+            return x + len(Color)
+
+        x = torch.randn(4)
+        ref = fn(x)
+        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
+        res = opt_fn(x)
+        self.assertEqual(ref, res)
+
     def test_enum_iter(self):
         """Test iterating over Enum class."""
 
@@ -304,6 +341,8 @@ class EnumTests(torch._dynamo.test_case.TestCase):
             total = 0
             for color in Color:
                 total += color.value
+            for color in Color.__iter__():
+                total += color.value
             return x + total
 
         x = torch.randn(4)
@@ -312,7 +351,6 @@ class EnumTests(torch._dynamo.test_case.TestCase):
         res = opt_fn(x)
         self.assertEqual(ref, res)
 
-    @unittest.expectedFailure  # TODO: Support Enum.__iter__ (list uses iter)
     def test_enum_list(self):
         """Test list(Enum) to get all members."""
 
@@ -351,7 +389,6 @@ class EnumTests(torch._dynamo.test_case.TestCase):
         res = opt_fn(x)
         self.assertEqual(ref, res)
 
-    @unittest.expectedFailure  # TODO: Support Enum.__reversed__
     def test_enum_reversed(self):
         """Test reversed() on Enum class."""
 
@@ -412,6 +449,31 @@ class EnumTests(torch._dynamo.test_case.TestCase):
         res = opt_fn(x, Color.RED)
         self.assertEqual(ref, res)
 
+    @skipIfNotPy312
+    def test_enum_member_shadows_property(self):
+        class Base(enum.Enum):
+            @enum.property
+            def first(self):
+                return self.name.upper()
+
+        class Shadow(Base):
+            first = 1
+            second = 2
+
+        def fn(x):
+            members = list(Shadow)
+            return (
+                x + Shadow.first.value,
+                members[0] is Shadow.first,
+                members == [Shadow.first, Shadow.second],
+                Shadow.second.first,
+            )
+
+        x = torch.randn(4)
+        ref = fn(x)
+        res = torch.compile(fn, backend="eager", fullgraph=True)(x)
+        self.assertEqual(ref, res)
+
     def test_int_enum_arithmetic(self):
         """Test IntEnum arithmetic operations."""
 
@@ -429,7 +491,99 @@ class EnumTests(torch._dynamo.test_case.TestCase):
         res = opt_fn(x, Priority.HIGH)
         self.assertEqual(ref, res)
 
-    @unittest.expectedFailure  # TODO: Support Flag enum membership check
+    @parametrize(
+        "bases,mixin,values",
+        [case for case in _MIXIN_ENUM_CASES if case[1] is not str],
+        name_fn=lambda bases, mixin, values: "_".join(b.__name__ for b in bases),
+    )
+    @parametrize("op", list(_COMPARISON_OPS))
+    def test_tensor_compare_with_numeric_enum(self, bases, mixin, values, op):
+        # https://github.com/pytorch/pytorch/issues/204353
+        class Mode(*bases):
+            A = values[0]
+            B = values[1]
+
+        cmp = _COMPARISON_OPS[op]
+
+        def fn(x, mask):
+            return cmp(x, Mode.A) | mask, cmp(Mode.B, x) | mask
+
+        x = torch.tensor([values[0], values[1], values[0]])
+        mask = torch.tensor([False, True, False])
+        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
+        self.assertEqual(fn(x, mask), opt_fn(x, mask))
+
+    @parametrize("op", list(_COMPARISON_OPS))
+    def test_symint_compare_with_int_enum(self, op):
+        class Size(enum.IntEnum):
+            THREE = 3
+
+        cmp = _COMPARISON_OPS[op]
+
+        def fn(x):
+            return x + cmp(x.size(0), Size.THREE), x + cmp([x.size(0)], [Size.THREE])
+
+        opt_fn = torch.compile(fn, backend="eager", dynamic=True, fullgraph=True)
+        for n in (3, 4):
+            x = torch.arange(n)
+            self.assertEqual(fn(x), opt_fn(x))
+
+    @parametrize(
+        "bases,mixin,values",
+        _MIXIN_ENUM_CASES,
+        name_fn=lambda bases, mixin, values: "_".join(b.__name__ for b in bases),
+    )
+    def test_enum_explicit_mixin_dunder_comparison(self, bases, mixin, values):
+        # https://github.com/NVIDIA/TransformerEngine/issues/3716
+        class Backend(*bases):
+            NO = values[0]
+            YES = values[1]
+
+            def __eq__(self, other):
+                return mixin.__eq__(self, other)
+
+            def __ne__(self, other):
+                result = self.__eq__(other)
+                return result if result is NotImplemented else not result
+
+        def fn(x, backend):
+            if mixin.__lt__(backend, Backend.YES):
+                x = x * 2
+            return x + 1 if backend != Backend.NO else x - 1
+
+        x = torch.randn(4)
+        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
+        for backend in Backend:
+            self.assertEqual(fn(x, backend), opt_fn(x, backend))
+
+    @parametrize("op", ["__eq__", "__ne__", "__lt__", "__ge__"])
+    def test_unbound_int_comparison_ignores_enum_overrides(self, op):
+        # int.__eq__(member, x) calls int's slot, not the member's overrides.
+        class Mode(enum.IntEnum):
+            A = 0
+            B = 1
+
+            def __eq__(self, other):
+                return True
+
+            def __ne__(self, other):
+                return True
+
+            def __lt__(self, other):
+                return False
+
+            def __ge__(self, other):
+                return False
+
+            __hash__ = enum.IntEnum.__hash__
+
+        def fn(x):
+            return x + (1 if getattr(int, op)(Mode.A, Mode.B) else 2)
+
+        x = torch.zeros(())
+        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
+        self.assertEqual(fn(x), opt_fn(x))
+
     def test_flag_enum(self):
         """Test Flag enum operations."""
 
@@ -452,6 +606,25 @@ class EnumTests(torch._dynamo.test_case.TestCase):
         opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
         res = opt_fn(x, combined)
         self.assertEqual(ref, res)
+
+    def test_flag_enum_membership_combined(self):
+        """Test Flag enum membership check with combined flags."""
+
+        class LocalReduction(enum.Flag):
+            MEAN = enum.auto()
+            SUM = enum.auto()
+            MAX = enum.auto()
+
+        @torch.compile(backend="eager", fullgraph=True)
+        def fn(x, local_reduction):
+            if LocalReduction.MEAN in local_reduction:
+                return x.mean()
+            return x.sum()
+
+        x = torch.tensor([1.0, 2.0, 3.0])
+        self.assertEqual(fn(x, LocalReduction.MEAN | LocalReduction.SUM), x.mean())
+        torch._dynamo.reset()
+        self.assertEqual(fn(x, LocalReduction.SUM | LocalReduction.MAX), x.sum())
 
     def test_enum_comparison(self):
         """Test enum comparison operations."""
@@ -483,6 +656,200 @@ class EnumTests(torch._dynamo.test_case.TestCase):
         opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
         res = opt_fn(x, Priority.LOW, Priority.HIGH)
         self.assertEqual(ref, res)
+
+    @unittest.expectedFailure
+    def test_metaclass_custom_call(self):
+        # When a class has a metaclass that overrides __call__, Python invokes
+        # the metaclass's __call__ instead of the default type.__call__
+        # (which does __new__ + __init__). Dynamo currently bypasses the
+        # metaclass __call__ and uses instantiate_user_defined_class_object
+        # (which mimics type.__call__), producing wrong results.
+        class ScalingMeta(type):
+            def __call__(cls, val):
+                obj = cls.__new__(cls)
+                obj.scaled = val * cls.scale_factor
+                return obj
+
+        class Scaled(metaclass=ScalingMeta):
+            scale_factor = 10
+
+            def __init__(self, val):
+                # type.__call__ would call this, but ScalingMeta.__call__
+                # deliberately skips it and sets scaled directly.
+                self.scaled = val
+
+        def fn(x, val):
+            obj = Scaled(val)
+            return x * obj.scaled
+
+        x = torch.tensor([1.0, 2.0])
+        # Python: ScalingMeta.__call__ sets scaled = 3 * 10 = 30
+        ref = fn(x, 3)
+        compiled_fn = torch.compile(fn, backend="eager")
+        res = compiled_fn(x, 3)
+        self.assertEqual(ref, res)
+
+    def test_enum_construction_no_extra_init(self):
+        # Real-world instance of the metaclass __call__ issue above.
+        # EnumMeta.__call__ only calls __new__ (value lookup), NOT __init__.
+        # Dynamo's instantiate_user_defined_class_object calls both, so the
+        # extra __init__ call produces wrong results.
+        init_count = [0]
+
+        class MyEnum(enum.Enum):
+            def __new__(cls, val):
+                obj = object.__new__(cls)
+                obj._value_ = val
+                return obj
+
+            def __init__(self, val):
+                init_count[0] += 1
+
+            A = 1
+            B = 2
+
+        init_count[0] = 0
+
+        def fn(x, val):
+            MyEnum(val)
+            return x * (1 + init_count[0])
+
+        x = torch.tensor([1.0, 2.0])
+        # Python: MyEnum(1) is a value lookup via EnumMeta.__call__, which
+        # only calls Enum.__new__ (lookup) — __init__ is NOT called.
+        # So init_count stays 0 and fn returns x * 1.
+        ref = fn(x, 1)
+        init_count[0] = 0
+
+        compiled_fn = torch.compile(fn, backend="eager")
+        res = compiled_fn(x, 1)
+        self.assertEqual(ref, res)
+
+    @unittest.skipIf(
+        not torch.distributed.is_available(),
+        "torch.distributed not available",
+    )
+    def test_pybind11_enum_as_dict_key(self):
+        """Test pybind11 enum (RedOpType) works as dict key without graph break."""
+        import torch.distributed as dist
+
+        op_mapping = {
+            dist.ReduceOp.SUM: 0,
+            dist.ReduceOp.MAX: 1,
+            dist.ReduceOp.AVG: 2,
+        }
+
+        def fn(x, op):
+            return x + op_mapping[op]
+
+        x = torch.randn(4)
+        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
+        for op in (dist.ReduceOp.SUM, dist.ReduceOp.MAX, dist.ReduceOp.AVG):
+            torch._dynamo.reset()
+            ref = fn(x, op)
+            res = opt_fn(x, op)
+            self.assertEqual(ref, res)
+
+    @unittest.skipIf(
+        not torch.distributed.is_available(),
+        "torch.distributed not available",
+    )
+    def test_pybind11_enum_equality(self):
+        """Test pybind11 enum comparison without graph break."""
+        import torch.distributed as dist
+
+        def fn(x, op):
+            if op == dist.ReduceOp.PREMUL_SUM:
+                return x + 2
+            return x + 1
+
+        x = torch.randn(4)
+        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
+
+        ref = fn(x, dist.ReduceOp.SUM)
+        res = opt_fn(x, dist.ReduceOp.SUM)
+        self.assertEqual(ref, res)
+
+        torch._dynamo.reset()
+        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
+        ref = fn(x, dist.ReduceOp.PREMUL_SUM)
+        res = opt_fn(x, dist.ReduceOp.PREMUL_SUM)
+        self.assertEqual(ref, res)
+
+    @unittest.skipIf(
+        not torch.distributed.is_available(),
+        "torch.distributed not available",
+    )
+    def test_pybind11_enum_identity(self):
+        """Test pybind11 enum identity check without graph break."""
+        import torch.distributed as dist
+
+        def fn(x, op):
+            if op is dist.ReduceOp.SUM:
+                return x * 2
+            return x + 1
+
+        x = torch.randn(4)
+        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
+        ref = fn(x, dist.ReduceOp.SUM)
+        res = opt_fn(x, dist.ReduceOp.SUM)
+        self.assertEqual(ref, res)
+
+    def test_flag_enum_invert(self):
+        class Permission(enum.Flag):
+            READ = 1
+            WRITE = 2
+            EXECUTE = 4
+
+        def fn(x, perm):
+            inverted = ~perm
+            if Permission.WRITE in inverted:
+                return x + 1
+            return x - 1
+
+        x = torch.randn(4)
+        ref = fn(x, Permission.READ)
+        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
+        res = opt_fn(x, Permission.READ)
+        self.assertEqual(ref, res)
+
+    def test_dispatch_key_as_dict_key(self):
+        """Test DispatchKey (also a pybind11 enum) works as dict key."""
+        d = {
+            torch.DispatchKey.CPU: 0,
+            torch.DispatchKey.CUDA: 1,
+        }
+
+        def fn(x, key):
+            return x + d[key]
+
+        x = torch.randn(4)
+        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
+        ref = fn(x, torch.DispatchKey.CPU)
+        res = opt_fn(x, torch.DispatchKey.CPU)
+        self.assertEqual(ref, res)
+
+    def test_dispatch_key_sourceless(self):
+        """Test DispatchKey used as a literal inside the compiled function."""
+
+        def fn(x):
+            if x.device.type == "cpu":
+                key = torch.DispatchKey.CPU
+            else:
+                key = torch.DispatchKey.CUDA
+            # Use the key in a branch to ensure it's traced, not eliminated.
+            if key == torch.DispatchKey.CPU:
+                return x + 1
+            return x - 1
+
+        x = torch.randn(4)
+        ref = fn(x)
+        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
+        res = opt_fn(x)
+        self.assertEqual(ref, res)
+
+
+instantiate_parametrized_tests(EnumTests)
 
 
 if __name__ == "__main__":

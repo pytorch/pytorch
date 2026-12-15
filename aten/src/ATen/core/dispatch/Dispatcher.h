@@ -17,6 +17,7 @@
 
 #include <ATen/core/enum_tag.h>
 #include <ATen/core/grad_mode.h>
+#include <c10/util/irange.h>
 
 #ifndef NDEBUG
 #include <iostream>
@@ -215,11 +216,13 @@ class TORCH_API Dispatcher final {
       DispatchKeySet dispatchKeySet,
       Stack* stack) const;
 
-  bool hasBackendFallbackForDispatchKey(DispatchKey dk) {
+  bool hasBackendFallbackForDispatchKey(DispatchKey dk) const {
     auto dispatch_ix = getDispatchTableIndexForDispatchKey(dk);
-    if (dispatch_ix < 0)
+    if (dispatch_ix < 0) {
       return false;
-    return backendFallbackKernels_[dispatch_ix].kernel.isValid();
+    }
+    const auto& kernel = backendFallbackKernels_[dispatch_ix].kernel;
+    return kernel.isValid();
   }
 
   // Used by torchdeploy/multipy for multiple  // codespell:ignore: multipy
@@ -398,13 +401,8 @@ class TORCH_API Dispatcher final {
       const std::string& debug);
 
   std::list<OperatorDef> operators_;
-#if !defined(C10_MOBILE)
   LeftRight<ska::flat_hash_map<OperatorName, OperatorHandle>>
       operatorLookupTable_;
-#else
-  RWSafeLeftRightWrapper<ska::flat_hash_map<OperatorName, OperatorHandle>>
-      operatorLookupTable_;
-#endif
   // Map from namespace to debug string (saying, e.g., where the library was
   // defined)
   ska::flat_hash_map<std::string, std::string> libraries_;
@@ -492,8 +490,16 @@ class TORCH_API OperatorHandle {
     return operatorDef_->op.getComputedKernelForDispatchKey(k);
   }
 
+  const KernelFunction& lookup(DispatchKeySet ks) const {
+    return operatorDef_->op.lookup(ks);
+  }
+
   std::string dumpComputedTable() const {
     return operatorDef_->op.dumpComputedTable();
+  }
+
+  const DispatchKeyExtractor& dispatchKeyExtractor() const {
+    return operatorDef_->op.dispatchKeyExtractor();
   }
 
   void checkInvariants() const {
@@ -552,10 +558,8 @@ class TORCH_API OperatorHandle {
   }
 
   template <typename F>
-  PyObject* getPythonOp(
-      c10::impl::PyInterpreter* self_interpreter,
-      F slow_accessor) const {
-    return operatorDef_->op.getPythonOp(self_interpreter, slow_accessor);
+  PyObject* getPythonOp(F slow_accessor) const {
+    return operatorDef_->op.getPythonOp(slow_accessor);
   }
 
   bool operator==(const OperatorHandle& other) const {
@@ -746,7 +750,7 @@ inline Return Dispatcher::callWithDispatchKeySlowPath(
           c10::ArrayRef<const c10::IValue>(
               reinterpret_cast<IValue*>(boxedArgs), num_boxed_args));
       boxedArgsPtr = reinterpret_cast<IValue*>(boxedArgs);
-      for (size_t ii = 0; ii < num_boxed_args; ++ii) {
+      for (const auto ii : c10::irange(num_boxed_args)) {
         (boxedArgsPtr + ii)->~IValue();
       }
     } else {
@@ -756,7 +760,7 @@ inline Return Dispatcher::callWithDispatchKeySlowPath(
     runRecordFunction(guard, schema_ref, dispatchKey, dispatchKeySet);
   }
 
-  if (C10_UNLIKELY(guard.needsOutputs())) {
+  if (guard.needsOutputs()) [[unlikely]] {
     // Calls the kernel and capture the output temporarily to pass to
     // RecordFunction.
     detail::CaptureKernelCall<Return> captureKernelCall(
@@ -789,9 +793,9 @@ C10_ALWAYS_INLINE_UNLESS_MOBILE Return Dispatcher::call(
   const KernelFunction& kernel = op.operatorDef_->op.lookup(dispatchKeySet);
 #ifndef PYTORCH_DISABLE_PER_OP_PROFILING
   auto step_callbacks =
-      at::getStepCallbacksUnlessEmpty(at::RecordScope::FUNCTION);
-  if (C10_UNLIKELY(
-          step_callbacks.has_value() && op.operatorDef_->op.isObserved())) {
+      at::getStepCallbacksUnlessEmptyInline(at::RecordScope::FUNCTION);
+  if (step_callbacks.has_value() && op.operatorDef_->op.isObserved())
+      [[unlikely]] {
     return callWithDispatchKeySlowPath<Return, Args...>(
         op,
         *step_callbacks,
@@ -867,8 +871,8 @@ inline void Dispatcher::callBoxed(const OperatorHandle& op, Stack* stack)
   const auto& kernel = entry.lookup(dispatchKeySet);
 #ifndef PYTORCH_DISABLE_PER_OP_PROFILING
   auto step_callbacks =
-      at::getStepCallbacksUnlessEmpty(at::RecordScope::FUNCTION);
-  if (C10_UNLIKELY(step_callbacks.has_value() && entry.isObserved())) {
+      at::getStepCallbacksUnlessEmptyInline(at::RecordScope::FUNCTION);
+  if (step_callbacks.has_value() && entry.isObserved()) [[unlikely]] {
     at::RecordFunction guard(std::move(*step_callbacks));
     auto dispatchKey = dispatchKeySet.highestPriorityTypeId();
     auto& schema = op.schema();
@@ -885,7 +889,7 @@ inline void Dispatcher::callBoxed(const OperatorHandle& op, Stack* stack)
     // keeping the guard alive while executing the kernel
     kernel.callBoxed(op, dispatchKeySet, stack);
 
-    if (C10_UNLIKELY(guard.needsOutputs())) {
+    if (guard.needsOutputs()) [[unlikely]] {
       guard.setOutputs(*stack);
     }
     return;

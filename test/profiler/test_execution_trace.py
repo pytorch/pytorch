@@ -6,12 +6,14 @@ import sys
 import tempfile
 import unittest
 from typing import Any
+from unittest.mock import patch
 
 import numpy as np
 
 import torch
 import torch.nn as nn
 from torch import _dynamo as torchdynamo
+from torch._inductor.utils import fresh_cache
 from torch.autograd import (
     _record_function_with_args_enter,
     _record_function_with_args_exit,
@@ -29,12 +31,13 @@ from torch.testing._internal.common_device_type import (
     skipCPUIf,
 )
 from torch.testing._internal.common_utils import (
+    HardwareClassification,
     IS_WINDOWS,
     run_tests,
+    skipIfCppFakeTensor,
     skipIfHpu,
     skipIfTorchDynamo,
     TemporaryFileName,
-    TEST_HPU,
     TEST_XPU,
     TestCase,
 )
@@ -57,7 +60,26 @@ except ImportError:
 Json = dict[str, Any]
 
 
-class TestExecutionTrace(TestCase):
+class _TestExecutionTraceBase(TestCase):
+    def get_execution_trace_root(self, output_file_name) -> Json:
+        import gzip
+
+        nodes = []
+        with (
+            gzip.open(output_file_name)
+            if output_file_name.endswith(".gz")
+            else open(output_file_name)
+        ) as f:
+            et_graph = json.load(f)
+            if "nodes" not in et_graph:
+                raise AssertionError(f"Expected 'nodes' in execution trace: {et_graph}")
+            nodes = et_graph["nodes"]
+        return nodes
+
+
+class TestExecutionTrace(_TestExecutionTraceBase):
+    hw_classification = HardwareClassification.ACCELERATOR
+
     def payload(self, device, use_device=False):
         u = torch.randn(3, 4, 5, requires_grad=True)
         with record_function("## TEST 1 ##", "1, 2, 3"):
@@ -92,21 +114,6 @@ class TestExecutionTrace(TestCase):
                 z = z.cpu()
             _record_function_with_args_exit(rf_handle)
 
-    def get_execution_trace_root(self, output_file_name) -> Json:
-        import gzip
-
-        nodes = []
-        with (
-            gzip.open(output_file_name)
-            if output_file_name.endswith(".gz")
-            else open(output_file_name)
-        ) as f:
-            et_graph = json.load(f)
-            if "nodes" not in et_graph:
-                raise AssertionError(f"Expected 'nodes' in execution trace: {et_graph}")
-            nodes = et_graph["nodes"]
-        return nodes
-
     def get_execution_trace_rf_ids(self, nodes: list[Json]) -> list[int]:
         """Returns a sorted list of rf_id (record function ids) in execution trace"""
 
@@ -134,6 +141,7 @@ class TestExecutionTrace(TestCase):
             e.get("args", {}).get("Record function id", -1) for e in ops_and_annotations
         )
 
+    @skipIfTorchDynamo(msg="https://github.com/pytorch/pytorch/issues/123536")
     @unittest.skipIf(not kineto_available(), "Kineto is required")
     @skipIfHpu
     @skipIfTorchDynamo("profiler gets ignored if dynamo activated")
@@ -144,11 +152,7 @@ class TestExecutionTrace(TestCase):
             nonlocal trace_called_num
             trace_called_num += 1
 
-        use_device = (
-            torch.profiler.ProfilerActivity.CUDA
-            or torch.profiler.ProfilerActivity.XPU in supported_activities()
-            or torch.profiler.ProfilerActivity.HPU in supported_activities()
-        )
+        use_device = device != "cpu"
         # Create a temp file to save execution trace and kineto data.
 
         with (
@@ -222,22 +226,21 @@ class TestExecutionTrace(TestCase):
     @unittest.skipIf(not kineto_available(), "Kineto is required")
     @skipIfHpu
     @skipIfTorchDynamo("profiler gets ignored if dynamo activated")
+    @patch.dict(
+        os.environ,
+        {
+            "ENABLE_PYTORCH_EXECUTION_TRACE": "1",
+            "ENABLE_PYTORCH_EXECUTION_TRACE_EXTRAS": "1",
+        },
+    )
     def test_execution_trace_env_enabled_with_kineto(self, device):
-        import os
-
-        os.environ["ENABLE_PYTORCH_EXECUTION_TRACE"] = "1"
-        os.environ["ENABLE_PYTORCH_EXECUTION_TRACE_EXTRAS"] = "1"
         trace_called_num = 0
 
         def trace_handler(p):
             nonlocal trace_called_num
             trace_called_num += 1
 
-        use_device = (
-            torch.profiler.ProfilerActivity.CUDA
-            or torch.profiler.ProfilerActivity.XPU in supported_activities()
-            or torch.profiler.ProfilerActivity.HPU in supported_activities()
-        )
+        use_device = device != "cpu"
         # Create a temp file to save kineto data.
 
         with (
@@ -311,11 +314,7 @@ class TestExecutionTrace(TestCase):
         )
 
     def test_execution_trace_alone(self, device):
-        use_device = (
-            torch.profiler.ProfilerActivity.CUDA
-            or torch.profiler.ProfilerActivity.HPU in supported_activities()
-            or torch.profiler.ProfilerActivity.XPU in supported_activities()
-        )
+        use_device = device != "cpu"
         # Create a temp file to save execution trace data.
         # Use a gzip file to test compression codepath
         with tempfile.NamedTemporaryFile("w", suffix=".et.json.gz", delete=False) as fp:
@@ -364,16 +363,15 @@ class TestExecutionTrace(TestCase):
                 f"Expected {expected_loop_events} loop events, got {loop_count}"
             )
 
+    @patch.dict(
+        os.environ,
+        {
+            "ENABLE_PYTORCH_EXECUTION_TRACE": "0",
+            "ENABLE_PYTORCH_EXECUTION_TRACE_EXTRAS": "0",
+        },
+    )
     def test_execution_trace_env_disabled(self, device):
-        import os
-
-        os.environ["ENABLE_PYTORCH_EXECUTION_TRACE"] = "0"
-        os.environ["ENABLE_PYTORCH_EXECUTION_TRACE_EXTRAS"] = "0"
-        use_device = (
-            torch.profiler.ProfilerActivity.CUDA
-            or torch.profiler.ProfilerActivity.HPU in supported_activities()
-            or torch.profiler.ProfilerActivity.XPU in supported_activities()
-        )
+        use_device = device != "cpu"
 
         with profile(
             activities=torch.profiler.supported_activities(),
@@ -398,6 +396,7 @@ class TestExecutionTrace(TestCase):
         "need triton and device(CUDA or XPU) availability to run",
     )
     @skipCPUIf(True, "skip CPU device for testing profiling triton")
+    @fresh_cache()
     def test_execution_trace_with_pt2(self, device):
         @torchdynamo.optimize("inductor")
         def fn(a, b, c):
@@ -466,17 +465,15 @@ class TestExecutionTrace(TestCase):
         "need triton and device(CUDA or XPU) availability to run",
     )
     @skipCPUIf(True, "skip CPU device for testing profiling triton")
+    @patch.dict(
+        os.environ,
+        {
+            "ENABLE_PYTORCH_EXECUTION_TRACE": "1",
+            "ENABLE_PYTORCH_EXECUTION_TRACE_EXTRAS": "1",
+        },
+    )
+    @fresh_cache()
     def test_execution_trace_env_enabled_with_pt2(self, device):
-        # clean up the local cache for triton kernel
-        from torch._inductor.codecache import PyCodeCache
-
-        PyCodeCache.cache_clear(purge=True)
-
-        import os
-
-        os.environ["ENABLE_PYTORCH_EXECUTION_TRACE"] = "1"
-        os.environ["ENABLE_PYTORCH_EXECUTION_TRACE_EXTRAS"] = "1"
-
         @torchdynamo.optimize("inductor")
         def fn(a, b, c):
             x = torch.nn.functional.linear(a, b)
@@ -536,12 +533,8 @@ class TestExecutionTrace(TestCase):
         "need triton and device(CUDA or XPU) availability to run",
     )
     @skipCPUIf(True, "skip CPU device for testing profiling triton")
+    @fresh_cache()
     def test_triton_fx_graph_with_et(self, device):
-        # clean up the local cache for triton kernel
-        from torch._inductor.codecache import PyCodeCache
-
-        PyCodeCache.cache_clear(purge=True)
-
         @torchdynamo.optimize("inductor")
         def fn(a, b, c):
             x = torch.nn.functional.linear(a, b)
@@ -606,11 +599,11 @@ class TestExecutionTrace(TestCase):
                         expected_graph = [
                             f'#   %mm : Tensor "f32[4, 4][4, 1]{device}" = PlaceHolder[target=mm]',
                             f'#   %arg2_1 : Tensor "f32[4, 4][4, 1]{device}" = PlaceHolder[target=arg2_1]',
-                            f'#   %sin : Tensor "f32[4, 4][4, 1]{device}"[num_users=1] = call_function[target=torch.ops.aten.sin.default](args = (%mm,), kwargs = {{}})',  # noqa: B950
-                            f'#   %permute_1 : Tensor "f32[4, 4][1, 4]{device}"[num_users=1] = call_function[target=torch.ops.aten.permute.default](args = (%sin, [1, 0]), kwargs = {{}})',  # noqa: B950
-                            f'#   %mul : Tensor "f32[4, 4][4, 1]{device}"[num_users=1] = call_function[target=torch.ops.aten.mul.Tensor](args = (%arg2_1, 1111), kwargs = {{}})',  # noqa: B950
-                            f'#   %add : Tensor "f32[4, 4][1, 4]{device}"[num_users=1] = call_function[target=torch.ops.aten.add.Tensor](args = (%permute_1, %mul), kwargs = {{}})',  # noqa: B950
-                            f'#   %cos : Tensor "f32[4, 4][1, 4]{device}"[num_users=1] = call_function[target=torch.ops.aten.cos.default](args = (%add,), kwargs = {{}})',  # noqa: B950
+                            f'#   %sin : Tensor "f32[4, 4][4, 1]{device}"[num_users=1] = call_function[target=torch.ops.aten.sin.default](args = (%mm,), kwargs = {{}})',
+                            f'#   %permute_1 : Tensor "f32[4, 4][1, 4]{device}"[num_users=1] = call_function[target=torch.ops.aten.permute.default](args = (%sin, [1, 0]), kwargs = {{}})',
+                            f'#   %mul : Tensor "f32[4, 4][4, 1]{device}"[num_users=1] = call_function[target=torch.ops.aten.mul.Tensor](args = (%arg2_1, 1111), kwargs = {{}})',
+                            f'#   %add : Tensor "f32[4, 4][1, 4]{device}"[num_users=1] = call_function[target=torch.ops.aten.add.Tensor](args = (%permute_1, %mul), kwargs = {{}})',
+                            f'#   %cos : Tensor "f32[4, 4][1, 4]{device}"[num_users=1] = call_function[target=torch.ops.aten.cos.default](args = (%add,), kwargs = {{}})',
                             "#   return %cos",
                         ]
                         if len(fx_graph) < len(expected_graph):
@@ -626,11 +619,7 @@ class TestExecutionTrace(TestCase):
                 os.remove(file_path)
 
     def test_execution_trace_start_stop(self, device):
-        use_device = (
-            torch.profiler.ProfilerActivity.CUDA
-            or torch.profiler.ProfilerActivity.XPU in supported_activities()
-            or torch.profiler.ProfilerActivity.HPU in supported_activities()
-        )
+        use_device = device != "cpu"
         # Create a temp file to save execution trace data.
         with tempfile.NamedTemporaryFile("w+t", suffix=".et.json", delete=False) as fp:
             filename = fp.name
@@ -674,11 +663,7 @@ class TestExecutionTrace(TestCase):
             )
 
     def test_execution_trace_repeat_in_loop(self, device):
-        use_device = (
-            torch.profiler.ProfilerActivity.CUDA
-            or torch.profiler.ProfilerActivity.XPU in supported_activities()
-            or torch.profiler.ProfilerActivity.HPU in supported_activities()
-        )
+        use_device = device != "cpu"
         iter_list = {3, 4, 6, 8}
         expected_loop_events = len(iter_list)
         output_files = []
@@ -717,59 +702,13 @@ class TestExecutionTrace(TestCase):
                 f"Expected {expected_loop_events} loop events, got {event_count}"
             )
 
-    def test_execution_trace_no_capture(self):
-        with TemporaryFileName("w+t", suffix=".et.json") as file_name:
-            et = ExecutionTraceObserver().register_callback(file_name)
-
-            if file_name != et.get_output_file_path():
-                raise AssertionError(
-                    f"Expected output file path {file_name}, got {et.get_output_file_path()}"
-                )
-            et.unregister_callback()
-            nodes = self.get_execution_trace_root(file_name)
-            found_root_node = False
-            for n in nodes:
-                if "name" not in n:
-                    raise AssertionError(f"Expected node to have 'name': {n}")
-                if "[pytorch|profiler|execution_trace|process]" in n["name"]:
-                    found_root_node = True
-            if not found_root_node:
-                raise AssertionError("Expected to find root node")
-
-    @skipIfTorchDynamo("https://github.com/pytorch/pytorch/issues/124500")
-    def test_execution_trace_nested_tensor(self):
-        def fn(nt):
-            return nt.sin().cos()
-
-        with tempfile.NamedTemporaryFile("w+t", suffix=".et.json", delete=False) as fp:
-            observer = ExecutionTraceObserver().register_callback(fp.name)
-            filename = fp.name
-        with torch.profiler.profile(execution_trace_observer=observer):
-            for i in range(3):
-                values = torch.rand((8 + i, 4 + i))
-                offsets = torch.tensor([0, 2, 4, 6, 8 + i])
-                nt = torch.nested.nested_tensor_from_jagged(values, offsets)
-                fn(nt)
-
-        nodes = self.get_execution_trace_root(filename)
-        os.remove(filename)
-        found_cos = False
-        for n in nodes:
-            if "name" not in n:
-                raise AssertionError(f"Expected node to have 'name': {n}")
-            if "cos" in n["name"]:
-                found_cos = True
-        if not found_cos:
-            raise AssertionError("Expected to find cos node")
-
-    @unittest.skipIf(
-        not TEST_CUDA,
-        "need CUDA device availability to run",
+    @skipCPUIf(True, "accelerator required for integral tensor range profiling")
+    @patch.dict(
+        os.environ, {"ENABLE_PYTORCH_EXECUTION_TRACE_SAVE_INTEGRAL_TENSOR_RANGE": "1"}
     )
-    def test_execution_trace_record_integral_tensor_range(self):
-        os.environ["ENABLE_PYTORCH_EXECUTION_TRACE_SAVE_INTEGRAL_TENSOR_RANGE"] = "1"
-        t1 = torch.tensor([[1, 2], [3, 4]]).cuda()
-        t2 = torch.tensor([[0, 0], [1, 0]]).cuda()
+    def test_execution_trace_record_integral_tensor_range(self, device):
+        t1 = torch.tensor([[1, 2], [3, 4]], device=device)
+        t2 = torch.tensor([[0, 0], [1, 0]], device=device)
         with (
             tempfile.NamedTemporaryFile("w+t", suffix=".et.json", delete=False) as fp,
             profile(
@@ -801,23 +740,20 @@ class TestExecutionTrace(TestCase):
                                 '{"0":[1,4],"1":[0,1]}'
                             )
 
-    @unittest.skipIf(
-        not TEST_CUDA,
-        "need CUDA device availability to run",
+    @skipCPUIf(True, "accelerator required for integral tensor data profiling")
+    @patch.dict(
+        os.environ,
+        {"ENABLE_PYTORCH_EXECUTION_TRACE_SAVE_INTEGRAL_TENSOR_DATA": "aten::gather"},
     )
-    def test_execution_trace_record_integral_tensor_data(self):
+    def test_execution_trace_record_integral_tensor_data(self, device):
         with tempfile.TemporaryDirectory() as temp_dir:
             fp_name = os.path.join(temp_dir, "test.et.json")
-
-            os.environ["ENABLE_PYTORCH_EXECUTION_TRACE_SAVE_INTEGRAL_TENSOR_DATA"] = (
-                "aten::gather"
-            )
             et = ExecutionTraceObserver()
             et.register_callback(fp_name)
             et.set_extra_resource_collection(True)
 
-            t1 = torch.tensor([[1, 2], [3, 4]]).cuda()
-            t2 = torch.tensor([[0, 0], [1, 0]]).cuda()
+            t1 = torch.tensor([[1, 2], [3, 4]], device=device)
+            t2 = torch.tensor([[0, 0], [1, 0]], device=device)
             with profile(
                 activities=supported_activities(),
                 schedule=torch.profiler.schedule(
@@ -843,14 +779,57 @@ class TestExecutionTrace(TestCase):
                 raise AssertionError("Expected t2 contents to match [0, 0, 1, 0]")
 
 
-devices = ["cpu", "cuda"]
-if TEST_XPU:
-    devices.append("xpu")
-if TEST_HPU:
-    devices.append("hpu")
-instantiate_device_type_tests(
-    TestExecutionTrace, globals(), allow_xpu="xpu" in devices, only_for=devices
-)
+class TestExecutionTraceGeneric(_TestExecutionTraceBase):
+    hw_classification = HardwareClassification.GENERIC
+
+    def test_execution_trace_no_capture(self):
+        with TemporaryFileName("w+t", suffix=".et.json") as file_name:
+            et = ExecutionTraceObserver().register_callback(file_name)
+
+            if file_name != et.get_output_file_path():
+                raise AssertionError(
+                    f"Expected output file path {file_name}, got {et.get_output_file_path()}"
+                )
+            et.unregister_callback()
+            nodes = self.get_execution_trace_root(file_name)
+            found_root_node = False
+            for n in nodes:
+                if "name" not in n:
+                    raise AssertionError(f"Expected node to have 'name': {n}")
+                if "[pytorch|profiler|execution_trace|process]" in n["name"]:
+                    found_root_node = True
+            if not found_root_node:
+                raise AssertionError("Expected to find root node")
+
+    @skipIfCppFakeTensor("no nested tensor support")
+    @skipIfTorchDynamo("https://github.com/pytorch/pytorch/issues/124500")
+    def test_execution_trace_nested_tensor(self):
+        def fn(nt):
+            return nt.sin().cos()
+
+        with tempfile.NamedTemporaryFile("w+t", suffix=".et.json", delete=False) as fp:
+            observer = ExecutionTraceObserver().register_callback(fp.name)
+            filename = fp.name
+        with torch.profiler.profile(execution_trace_observer=observer):
+            for i in range(3):
+                values = torch.rand((8 + i, 4 + i))
+                offsets = torch.tensor([0, 2, 4, 6, 8 + i])
+                nt = torch.nested.nested_tensor_from_jagged(values, offsets)
+                fn(nt)
+
+        nodes = self.get_execution_trace_root(filename)
+        os.remove(filename)
+        found_cos = False
+        for n in nodes:
+            if "name" not in n:
+                raise AssertionError(f"Expected node to have 'name': {n}")
+            if "cos" in n["name"]:
+                found_cos = True
+        if not found_cos:
+            raise AssertionError("Expected to find cos node")
+
+
+instantiate_device_type_tests(TestExecutionTrace, globals(), allow_xpu=True)
 
 if __name__ == "__main__":
     run_tests()

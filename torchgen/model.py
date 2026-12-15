@@ -5,8 +5,7 @@ import itertools
 import re
 from dataclasses import dataclass
 from enum import auto, Enum
-from typing import TYPE_CHECKING
-from typing_extensions import assert_never
+from typing import assert_never, TYPE_CHECKING
 
 from torchgen.utils import NamespaceHelper, OrderedSet
 
@@ -120,6 +119,7 @@ class DispatchKey(Enum):
     PreDispatch = auto()
     PythonDispatcher = auto()
     Python = auto()
+    Fake = auto()
     FuncTorchDynamicLayerBackMode = auto()
     ZeroTensor = auto()
     Conjugate = auto()
@@ -133,6 +133,8 @@ class DispatchKey(Enum):
     Autocast = auto()
     AutocastCPU = auto()
     AutocastCUDA = auto()
+    AutocastXPU = auto()
+    AutocastPrivateUse1 = auto()
     Batched = auto()
     VmapMode = auto()
     FuncTorchGradWrapper = auto()
@@ -363,6 +365,17 @@ def is_xpu_dispatch_key(dk: DispatchKey) -> bool:
     }
 
 
+def is_mps_dispatch_key(dk: DispatchKey) -> bool:
+    return dk in {
+        DispatchKey.MPS,
+        DispatchKey.QuantizedMPS,
+        DispatchKey.SparseMPS,
+        DispatchKey.SparseCsrMPS,
+        DispatchKey.NestedTensorMPS,
+        DispatchKey.AutogradMPS,
+    }
+
+
 # Structured kernel generation is only supported for certain key types;
 # otherwise use old-style
 def is_structured_dispatch_key(dk: DispatchKey) -> bool:
@@ -397,6 +410,7 @@ class ScalarType(Enum):
     Float8_e4m3fn = auto()
     Float8_e4m3fnuz = auto()
     Float8_e8m0fnu = auto()
+    Float8_e5m3fnu = auto()
 
     def __str__(self) -> str:
         return self.name
@@ -755,6 +769,14 @@ class NativeFunction:
         if namespace == "aten" and "pt2_compliant_tag" in valid_tags:
             tags_inp.append("pt2_compliant_tag")
 
+        # All out= ops receive the "out" tag.
+        if func.is_out_fn() and "out" in valid_tags:
+            tags_inp.append("out")
+
+        # All inplace ops receive the "inplace" tag.
+        if func.name.name.inplace and "inplace" in valid_tags:
+            tags_inp.append("inplace")
+
         tags: set[str] = set()
         for t in tags_inp:
             if len(valid_tags) == 0:
@@ -1097,9 +1119,11 @@ class NativeFunction:
                 )
 
         # NB: if your function accidentally has rand/dropout/... in its name
-        # but is not actually random, feel free to amend this to special case
+        # but is not actually random, feel free to amend this to special case.
+        # The stateless _philox_* ops are fully determined by their key input
+        # (e.g. _philox_randint_), so they are intentionally not tagged.
         if (
-            "rand" in str(self.func.name)
+            ("rand" in str(self.func.name) and "_philox_" not in str(self.func.name))
             or (
                 (
                     "dropout" in str(self.func.name)
@@ -2035,7 +2059,6 @@ class BaseTy(Enum):
     ScalarType = auto()
     Tensor = auto()
     int = auto()
-    Dimname = auto()
     DimVector = auto()
     float = auto()
     str = auto()
@@ -2851,6 +2874,24 @@ def gets_generated_out_inplace_wrapper(
         f.func.kind() is not SchemaKind.functional
         and not b.has_kernel(f)
         and b.has_kernel(g.functional)
+    )
+
+
+def gets_generated_inplace_meta_kernel(
+    f: NativeFunction | NativeFunctionsGroup, b: BackendIndex
+) -> bool:
+    if isinstance(f, NativeFunctionsGroup):
+        if f.inplace is None:
+            return False
+        f = f.inplace
+    return (
+        b.dispatch_key == DispatchKey.Meta
+        and f.func.kind() is SchemaKind.inplace
+        and not b.has_kernel(f)
+        # Defer to composites for meta implementation
+        and not f.has_composite_kernel
+        # Inplace list operations are not supported
+        and len(f.func.returns) == 1
     )
 
 

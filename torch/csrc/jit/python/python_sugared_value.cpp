@@ -1,6 +1,7 @@
 #include <torch/csrc/jit/python/python_sugared_value.h>
 
 #include <ATen/core/interned_strings.h>
+#include <c10/util/irange.h>
 #include <pybind11/pytypes.h>
 #include <torch/csrc/Dtype.h>
 #include <torch/csrc/Layout.h>
@@ -127,7 +128,7 @@ std::shared_ptr<SugaredValue> PythonValue::call(
   MatchedSchema matched_schema =
       matchSchema(schema, loc, *m.graph(), argsWithSelf, kwargs);
 
-  // If if a function is marked as dropped,
+  // If a function is marked as dropped,
   // we throw an exception if it is invoked.
   if (py::cast<bool>(py::module::import("torch._jit_internal")
                          .attr("should_drop")(self))) {
@@ -159,8 +160,8 @@ std::shared_ptr<SugaredValue> PythonValue::call(
 
 std::string PythonValue::kind() const {
   std::stringstream ss;
-  ss << "python value of type '" << typeString(self) << "'";
-  return ss.str();
+  ss << "python value of type '" << typeString(self) << '\'';
+  return std::move(ss).str();
 }
 
 std::vector<std::shared_ptr<SugaredValue>> PythonValue::asTuple(
@@ -170,7 +171,7 @@ std::vector<std::shared_ptr<SugaredValue>> PythonValue::asTuple(
   std::stringstream ss;
   ss << kind() << " cannot be used as a tuple";
   checkForAddToConstantsError(ss);
-  throw(ErrorReport(loc) << ss.str());
+  throw(ErrorReport(loc) << std::move(ss).str());
 }
 
 std::shared_ptr<SugaredValue> PythonValue::attr(
@@ -180,7 +181,7 @@ std::shared_ptr<SugaredValue> PythonValue::attr(
   std::stringstream ss;
   ss << "attribute lookup is not defined on " << kind();
   checkForAddToConstantsError(ss);
-  throw(ErrorReport(loc) << ss.str());
+  throw(ErrorReport(loc) << std::move(ss).str());
 }
 
 py::object PythonValue::getattr(
@@ -229,7 +230,7 @@ std::shared_ptr<SugaredValue> CUDAPythonModuleValue::attr(
       "set_stream",
       "synchronize"};
 
-  if (cuda_ops.find(field) != cuda_ops.end()) {
+  if (cuda_ops.contains(field)) {
     // Both current_device and set_device API's are a part of c10::cuda
     // namespace. Hence, to resolve the conflict for jit, we append _ to both
     // these APIs.
@@ -283,7 +284,7 @@ bool ModuleValue::areAllSubmodulesSubtypeOf(
         if (why_not) {
           *why_not << "Attribute " << self_type->getAttributeName(i)
                    << " is not of annotated type " << ty->annotation_str()
-                   << ": " << ss.str();
+                   << ": " << std::move(ss).str();
         }
 
         return false;
@@ -304,7 +305,7 @@ SugaredValuePtr ModuleValue::getitem(
       // Check that all submodules comply with the type hint.
       std::stringstream ss;
       if (!areAllSubmodulesSubtypeOf(type_hint, &ss)) {
-        throw(ErrorReport(loc) << ss.str());
+        throw(ErrorReport(loc) << std::move(ss).str());
       }
 
       // Emit a prim::ModuleContainerIndex operator. This is needed because
@@ -339,7 +340,7 @@ SugaredValuePtr ModuleValue::getitem(
       auto idx_str = ivalue->toStringRef();
       auto keys_iter = sd->keys_;
       auto module_values_iter = sd->modules_;
-      for (size_t i = 0; i < keys_iter->tup_.size(); ++i) {
+      for (const auto i : c10::irange(keys_iter->tup_.size())) {
         auto key = keys_iter->tup_.at(i);
         auto key_str = toIValue(key->asValue(loc, m))->toStringRef();
         if (key_str == idx_str) {
@@ -351,7 +352,7 @@ SugaredValuePtr ModuleValue::getitem(
       // Check that all submodules comply with the type hint.
       std::stringstream ss;
       if (!areAllSubmodulesSubtypeOf(type_hint, &ss)) {
-        throw(ErrorReport(loc) << ss.str());
+        throw(ErrorReport(loc) << std::move(ss).str());
       }
 
       // Emit a prim::ModuleContainerIndex operator. This is needed because
@@ -408,7 +409,7 @@ void recurseThroughNestedModules(
   auto module_dict = self->getSugaredDict(loc, m);
   auto keys_iter = module_dict->keys_;
   auto module_values_iter = module_dict->modules_;
-  for (size_t i = 0; i < keys_iter->tup_.size(); ++i) {
+  for (const auto i : c10::irange(keys_iter->tup_.size())) {
     std::shared_ptr<SugaredValue> module_sugared_value =
         module_values_iter->tup_.at(i);
     auto module_value =
@@ -856,8 +857,7 @@ std::shared_ptr<SugaredValue> ModuleValue::attr(
       ErrorReport(loc)
       << "Module '"
       << concreteType_->getJitType()->expectRef<ClassType>().name()->name()
-      << "'"
-      << " has no attribute '" << field << "' " << hint);
+      << '\'' << " has no attribute '" << field << "' " << hint);
 }
 
 SugaredValuePtr ModuleValue::iter(const SourceRange& loc, GraphFunction& m) {
@@ -1205,9 +1205,7 @@ std::shared_ptr<SugaredValue> toSugaredValue(
       return std::make_shared<CUDAPythonModuleValue>(obj);
     }
     return std::make_shared<PythonModuleValue>(obj);
-  } else if (
-      obj.ptr() == py::module::import("torch.jit").attr("_fork").ptr() ||
-      obj.ptr() == py::module::import("torch.jit").attr("fork").ptr()) {
+  } else if (obj.ptr() == py::module::import("torch.jit").attr("_fork").ptr()) {
     return SpecialFormValue::create(prim::fork);
   } else if (
       obj.ptr() == py::module::import("torch.jit").attr("_awaitable").ptr()) {

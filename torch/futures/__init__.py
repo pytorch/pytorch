@@ -2,7 +2,7 @@
 # pylint: disable=useless-parent-delegation
 from __future__ import annotations
 
-from typing import cast, Generic, Optional, TYPE_CHECKING, TypeVar, Union
+from typing import cast, Generic, TYPE_CHECKING, TypeVar
 
 import torch
 
@@ -27,9 +27,7 @@ class Future(torch._C.Future, Generic[T]):
     .. warning:: GPU support is a beta feature, subject to changes.
     """
 
-    def __init__(
-        self, *, devices: Optional[list[Union[int, str, torch.device]]] = None
-    ):
+    def __init__(self, *, devices: list[int | str | torch.device] | None = None):
         r"""
         Create an empty unset ``Future``. If the future is intended to hold
         values containing CUDA tensors, (a superset of) their CUDA devices must
@@ -277,18 +275,15 @@ class Future(torch._C.Future, Generic[T]):
                 f"{result} is of type {type(result)}, not an Exception."
             )
 
-        def raise_error(fut_result):
-            raise fut_result
-
-        super()._set_unwrap_func(raise_error)
-        self.set_result(result)  # type: ignore[arg-type]
+        super()._set_exception(result)
 
 
 def collect_all(futures: list[Future]) -> Future[list[Future]]:
     r"""
     Collects the provided :class:`~torch.futures.Future` objects into a single
     combined :class:`~torch.futures.Future` that is completed when all of the
-    sub-futures are completed.
+    sub-futures are completed, or with the error of the first sub-future that
+    fails.
 
     Args:
         futures (list): a list of :class:`~torch.futures.Future` objects.

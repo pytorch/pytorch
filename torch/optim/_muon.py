@@ -4,12 +4,14 @@
 
 import math
 from collections.abc import MutableMapping
+from typing import cast
 
 import torch
 from torch import Tensor
 
 from .optimizer import (
     _disable_dynamo_if_unsupported,
+    _functional_api_doc,
     _params_doc,
     _to_scalar,
     Optimizer,
@@ -17,7 +19,7 @@ from .optimizer import (
 )
 
 
-__all__ = ["Muon"]
+__all__ = ["Muon", "muon"]
 
 # Constants from Keller Jordan's Muon post: https://kellerjordan.github.io/posts/muon/
 # github permlink: https://github.com/KellerJordan/Muon/blob/f90a42b28e00b8d9d2d05865fe90d9f39abcbcbd/muon.py#L16
@@ -28,8 +30,27 @@ DEFAULT_C = 2.0315
 DEFAULT_NS_STEPS = 5
 
 
+def _newtonschulz_iterations(
+    ortho_update: Tensor, ns_coefficients: tuple[float, float, float], ns_steps: int
+) -> Tensor:
+    a, b, c = ns_coefficients
+    tall = ortho_update.size(0) > ortho_update.size(1)
+    if tall:
+        ortho_update = ortho_update.T
+    for _ in range(ns_steps):
+        gram_matrix = ortho_update @ ortho_update.T
+        gram_update = torch.addmm(
+            gram_matrix, gram_matrix, gram_matrix, beta=b, alpha=c
+        )
+        ortho_update = torch.addmm(ortho_update, gram_update, ortho_update, beta=a)
+    return ortho_update.T if tall else ortho_update
+
+
 def _zeropower_via_newtonschulz(
-    grad: Tensor, ns_coefficients: tuple[float, float, float], ns_steps: int, eps: float
+    update: Tensor,
+    ns_coefficients: tuple[float, float, float],
+    ns_steps: int,
+    eps: float,
 ) -> Tensor:
     """
     Newton-Schulz iteration to compute the zeroth power / orthogonalization of G. We opt to use a
@@ -43,31 +64,36 @@ def _zeropower_via_newtonschulz(
     Implementation reference: https://github.com/KellerJordan/Muon/blob/master/muon.py
     with suggestions by @jxbz, @leloykun, and @YouJiacheng.
     """
-    if ns_steps >= 100:
-        raise ValueError(
-            "Number of steps must be less than 100 for computational efficiency"
-        )
-    if len(grad.shape) != 2:
-        raise ValueError("Input tensor gradient must be a 2D matrix")
-    if len(ns_coefficients) != 3:
-        raise ValueError("Coefficients must be a tuple of exactly 3 values")
-    a, b, c = ns_coefficients
-    ortho_grad = grad.bfloat16()
-    if grad.size(0) > grad.size(1):
-        ortho_grad = ortho_grad.T
+    ortho_update = update.to(dtype=torch.bfloat16, copy=True)
     # Ensure spectral norm is at most 1
-    ortho_grad.div_(ortho_grad.norm().clamp(min=eps))
-    # Perform the NS iterations
-    for _ in range(ns_steps):
-        gram_matrix = ortho_grad @ ortho_grad.T
-        gram_update = torch.addmm(
-            gram_matrix, gram_matrix, gram_matrix, beta=b, alpha=c
-        )
-        ortho_grad = torch.addmm(ortho_grad, gram_update, ortho_grad, beta=a)
+    ortho_update.div_(ortho_update.norm().clamp(min=eps))
+    return _newtonschulz_iterations(ortho_update, ns_coefficients, ns_steps)
 
-    if grad.size(0) > grad.size(1):
-        ortho_grad = ortho_grad.T
-    return ortho_grad
+
+def _multi_tensor_zeropower_via_newtonschulz(
+    updates: list[Tensor],
+    ns_coefficients: tuple[float, float, float],
+    ns_steps: int,
+    eps: float,
+) -> list[Tensor]:
+    """
+    Multi-tensor version of :func:`_zeropower_via_newtonschulz`.
+
+    Some operations (e.g. the norm computation) are fused across tensors, but the
+    Newton-Schulz iterations run in a for loop: they are built on matmuls
+    (``mm`` / ``addmm``), which have no ``_foreach_*`` counterpart.
+
+    To keep the peak memory low, each entry of ``updates`` is replaced in place as
+    soon as its successor is computed, so that it can be freed.
+    """
+    for i, u in enumerate(updates):
+        updates[i] = u.to(torch.bfloat16, copy=True)
+    norms = torch._foreach_clamp_min(torch._foreach_norm(updates), eps)
+    torch._foreach_div_(updates, norms)
+    del norms
+    for i, u in enumerate(updates):
+        updates[i] = _newtonschulz_iterations(u, ns_coefficients, ns_steps)
+    return updates
 
 
 def _adjust_lr(lr: float, adjust_lr_fn: str | None, param_shape: torch.Size) -> float:
@@ -79,6 +105,8 @@ def _adjust_lr(lr: float, adjust_lr_fn: str | None, param_shape: torch.Size) -> 
         adjusted_ratio = math.sqrt(max(1, A / B))
     elif adjust_lr_fn == "match_rms_adamw":
         adjusted_ratio = 0.2 * math.sqrt(max(A, B))
+    elif adjust_lr_fn == "spectral_unclamped":
+        adjusted_ratio = math.sqrt(A / B)
     else:
         adjusted_ratio = 1.0
     return lr * adjusted_ratio
@@ -96,6 +124,8 @@ class Muon(Optimizer):
         eps: float = EPS,
         ns_steps: int = DEFAULT_NS_STEPS,
         adjust_lr_fn: str | None = None,
+        *,
+        foreach: bool | None = None,
     ) -> None:
         if isinstance(lr, Tensor) and lr.numel() != 1:
             raise ValueError("Tensor lr must be 1-element")
@@ -108,6 +138,7 @@ class Muon(Optimizer):
         if adjust_lr_fn is not None and adjust_lr_fn not in [
             "original",
             "match_rms_adamw",
+            "spectral_unclamped",
         ]:
             raise ValueError(
                 f"Adjust learning rate function {adjust_lr_fn} is not supported"
@@ -122,6 +153,7 @@ class Muon(Optimizer):
             "eps": eps,
             "ns_steps": ns_steps,
             "adjust_lr_fn": adjust_lr_fn,
+            "foreach": foreach,
         }
         super().__init__(params, defaults)
 
@@ -131,6 +163,13 @@ class Muon(Optimizer):
                     raise ValueError(
                         f"Muon only supports 2D parameters whereas we found a parameter with size: {p.size()}"
                     )
+
+    def __setstate__(self, state):
+        super().__setstate__(state)
+        # Backfill defaults for flags introduced after the original release so
+        # that state dicts saved by older versions of Muon load cleanly.
+        for group in self.param_groups:
+            group.setdefault("foreach", None)
 
     def _init_group(
         self,
@@ -189,6 +228,7 @@ class Muon(Optimizer):
                 params_with_grad,
                 grads,
                 muon_momentum_bufs,
+                foreach=group["foreach"],
                 lr=lr,
                 weight_decay=weight_decay,
                 momentum=momentum,
@@ -239,23 +279,28 @@ Muon.__doc__ = (
     with numerical stabilization :math:`\varepsilon`.
 
     The purpose for :math:`\mathrm{AdjustLR}\!\big(\gamma;\ \mathrm{shape}\!\big(\theta_t \big) \big)`
-    is to make the orthogonalized update have a consistent :math:`RMS` across rectangular matrices.
+    is to make the orthogonalized update scale consistently across rectangular matrices.
 
     Keller's original implementation scales the update by :math:`\sqrt{\max\!\left(1, \frac{A}{B}\right)}`,
-    where :math:`A` and :math:`B` are dimension of the matrix being optimized.
+    where :math:`A` and :math:`B` are dimensions of the matrix being optimized, which represent fan-out
+    and fan-in for a Linear weight matrix.
 
-    Moonshot's implementation also focuses on matching :math:`RMS` of AdamW. The adjustment is computed as:
+    Moonshot's implementation focuses on matching :math:`RMS` of AdamW. The adjustment is computed as:
     :math:`\gamma \leftarrow {0.2}\gamma\,\sqrt{\max\!\left({A}, {B}\right)}`
     The method is adopted from `Muon is Scalable for LLM Training`_. Research
     results show that with this adjustment Muon can directly reuse the learning rate
     and weight decay tuned for AdamW.
 
-    We provide two options for the learning rate adjustment: "original", which follows Keller's
-    implementation, and "match_rms_adamw", which refers to Moonshot's implementation. This gives users the
-    flexibility to choose between the two. If `adjust_lr_fn` is not specified, the default is "original".
+    Jeremy Bernstein in `Deriving Muon`_ proposes a scaling condition on the spectral norm, which
+    scales the update by :math:`\sqrt{\frac{A}{B}}`. This is similar to the Keller's "original"
+    implementation but removes clamping down to 1.
 
-    For further details regarding the algorithm we refer to `Muon: An optimizer for hidden layers in neural networks`_
-    and `Muon is Scalable for LLM Training`_.
+    We provide these options for the learning rate adjustment: "original", which follows Keller's
+    implementation, "match_rms_adamw", which refers to Moonshot's implementation, and "spectral_unclamped",
+    which matches Bernstein's implementation. If `adjust_lr_fn` is not specified, the default is "original".
+
+    For further details regarding the algorithm we refer to `Muon: An optimizer for hidden layers in neural networks`_,
+    `Muon is Scalable for LLM Training`_, and `Deriving Muon`_.
     """
     + rf"""
     Args:
@@ -270,13 +315,43 @@ Muon.__doc__ = (
             Newton–Schulz orthogonalization polynomial (default: ({DEFAULT_A}, {DEFAULT_B}, {DEFAULT_C}))
         eps (float, optional): term added to the denominator for numerical stability. (default: {EPS})
         ns_steps (int, optional): number of Newton–Schulz iteration steps. (default: {DEFAULT_NS_STEPS})
-        adjust_lr_fn (str, optional): function to adjust learning rate. One of "original" and "match_rms_adamw".
+        adjust_lr_fn (str, optional): function to adjust learning rate. One of "original", "match_rms_adamw", and "spectral_unclamped".
             If not specified, we will default to use "original". (default: None)
+        foreach (bool, optional): whether foreach implementation of optimizer is used. Note
+            that the foreach implementation uses ~ sizeof(params) more peak memory than the
+            for-loop version due to the intermediates being a tensorlist vs just one tensor.
+            Muon will default to the for-loop implementation unless this flag is explicitly
+            True. The Newton-Schulz iterations still run per parameter. (default: None)
+
+    Example:
+        >>> # xdoctest: +SKIP
+        >>> # Muon only supports 2D params; use a standard optimizer
+        >>> # such as AdamW for biases, embeddings, and other non-2D
+        >>> # parameters.
+        >>> muon_params = [
+        ...     p for p in model.parameters() if p.ndim == 2
+        ... ]
+        >>> other_params = [
+        ...     p for p in model.parameters() if p.ndim != 2
+        ... ]
+        >>> optim_muon = torch.optim.Muon(
+        ...     muon_params, lr=0.02, momentum=0.95
+        ... )
+        >>> optim_adamw = torch.optim.AdamW(
+        ...     other_params, lr=3e-4, weight_decay=0.01
+        ... )
+        >>> optim_muon.zero_grad()
+        >>> optim_adamw.zero_grad()
+        >>> loss_fn(model(input), target).backward()
+        >>> optim_muon.step()
+        >>> optim_adamw.step()
 
     .. _Muon\: An optimizer for hidden layers in neural networks:
         https://kellerjordan.github.io/posts/muon/
     .. _Muon is Scalable for LLM Training:
         https://arxiv.org/pdf/2502.16982
+    .. _Deriving Muon:
+        https://jeremybernste.in/writing/deriving-muon
 
     """
 )
@@ -309,6 +384,8 @@ def _single_tensor_muon(
         buf = muon_momentum_bufs[i]
         buf.lerp_(grad, 1 - momentum)
         update = grad.lerp(buf, momentum) if nesterov else buf
+        if update.ndim != 2:
+            raise ValueError("Muon update must be a 2D matrix")
 
         update = _zeropower_via_newtonschulz(update, ns_coefficients, ns_steps, eps)
 
@@ -316,6 +393,62 @@ def _single_tensor_muon(
 
         param.mul_(1 - lr * weight_decay)
         param.add_(update, alpha=-adjusted_lr)
+
+
+def _multi_tensor_muon(
+    params: list[Tensor],
+    grads: list[Tensor],
+    muon_momentum_bufs: list[Tensor],
+    *,
+    lr: float,
+    weight_decay: float,
+    momentum: float,
+    nesterov: bool,
+    ns_coefficients: tuple[float, float, float],
+    ns_steps: int,
+    eps: float,
+    adjust_lr_fn: str | None,
+    has_complex: bool,
+) -> None:
+    lr = _to_scalar(lr)
+    if has_complex:
+        raise ValueError("Complex parameters are not supported")
+    if not params:
+        return
+    for g in grads:
+        if g.ndim != 2:
+            raise ValueError("Param gradient must be a 2D matrix")
+
+    grouped_tensors = Optimizer._group_tensors_by_device_and_dtype(
+        [params, grads, muon_momentum_bufs]  # type: ignore[list-item]
+    )
+    for (device_params_, device_grads_, device_bufs_), _ in grouped_tensors.values():
+        device_params = cast(list[Tensor], device_params_)
+        device_grads = cast(list[Tensor], device_grads_)
+        device_bufs = cast(list[Tensor], device_bufs_)
+
+        torch._foreach_lerp_(device_bufs, device_grads, 1 - momentum)
+        if nesterov:
+            updates = list(torch._foreach_lerp(device_grads, device_bufs, momentum))
+        else:
+            updates = list(device_bufs)
+
+        updates = _multi_tensor_zeropower_via_newtonschulz(
+            updates, ns_coefficients, ns_steps, eps
+        )
+
+        torch._foreach_mul_(device_params, 1 - lr * weight_decay)
+
+        # Group the add by shape: the adjusted lr depends on the shape, and
+        # _foreach_add_ takes a single alpha per call.
+        add_groups: dict[tuple[int, int], list[int]] = {}
+        for i, p in enumerate(device_params):
+            add_groups.setdefault((p.size(0), p.size(1)), []).append(i)
+        for indices in add_groups.values():
+            group_params = [device_params[i] for i in indices]
+            group_updates = [updates[i] for i in indices]
+            adjusted_lr = _adjust_lr(lr, adjust_lr_fn, group_params[0].shape)
+            torch._foreach_add_(group_params, group_updates, alpha=-adjusted_lr)
 
 
 @_disable_dynamo_if_unsupported(single_tensor_fn=_single_tensor_muon)
@@ -335,14 +468,17 @@ def muon(
     adjust_lr_fn: str | None,
     has_complex: bool,
 ) -> None:
-    r"""Functional API that performs Muon algorithm computation.
+    if ns_steps >= 100:
+        raise ValueError(
+            "Number of steps must be less than 100 for computational efficiency"
+        )
+    if len(ns_coefficients) != 3:
+        raise ValueError("Coefficients must be a tuple of exactly 3 values")
 
-    See :class:`~torch.optim.Muon` for details.
-    """
-    if foreach is not None and foreach:
-        raise RuntimeError("Foreach is not supported for Muon yet")
+    if foreach and torch.jit.is_scripting():
+        raise RuntimeError("torch.jit.script not supported with foreach optimizers")
 
-    func = _single_tensor_muon
+    func = _multi_tensor_muon if foreach else _single_tensor_muon
 
     func(
         params,
@@ -358,3 +494,6 @@ def muon(
         adjust_lr_fn=adjust_lr_fn,
         has_complex=has_complex,
     )
+
+
+muon.__doc__ = _functional_api_doc.format(optimizer="Muon")
