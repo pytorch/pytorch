@@ -4715,9 +4715,8 @@ class SchedulerNode(BaseSchedulerNode):
             return self.node.simplify_and_reorder()[1]
 
     def unsplit_reduction(self) -> SchedulerNode:
-        """For the first stage of a split reduction, a copy that computes the
-        whole reduction; this node is left unchanged. Returns self when self
-        isn't a split first stage, or when its split can't be cancelled."""
+        """For a split first stage, a copy computing the whole reduction; else self
+        (also when the split can't be cancelled)."""
         if (
             not MixOrderReduction.is_split_reduction(self)
             or self._cancelled_split_layout() is None
@@ -11758,9 +11757,8 @@ class Scheduler:
             if self._fusion_blocked_by_placement(node1, node2):
                 return False
             return node1.can_fuse_with(node2)
-        # Only a Triton template epilogue can generate both reductions of a
-        # mix-order pair, as a row pass and a transposed column pass over the
-        # output tile; nothing else can fuse with the pair.
+        # Only a Triton template epilogue (row pass plus transposed column pass)
+        # can generate both reductions of a mix-order pair.
         if isinstance(node2, FusedMixOrderReductions) and not (
             config.triton.template_reduction_epilogue
             and isinstance(node1.get_template_node(), ir.TritonTemplateBuffer)
@@ -12271,11 +12269,9 @@ class Scheduler:
     def _template_reduction_epilogue_matches(
         self, node1: BaseSchedulerNode, node2: BaseSchedulerNode
     ) -> tuple[MemoryDepMatch, ...]:
-        """Matches of template node1's writes to the reads of node2's
-        reductions. Reductions in a template epilogue read the output tile from
-        registers, so they may traverse it in any loop order. A split reduction
-        is generated whole, so its stage-1 reads match only if the unsplit
-        reduction reads the whole write."""
+        """Matches of template node1's writes to node2's reduction reads. Epilogue
+        reductions read the tile from registers in any loop order; a split
+        reduction's stage-1 reads match only if the unsplit one reads it all."""
         matches = []
         for snode in node2.get_nodes():
             if not snode.is_reduction():
@@ -14787,10 +14783,7 @@ class BaseScheduling:  # noqa: docstring_linter
     def benchmark_mix_order_reduction(
         self, node: FusedMixOrderReductions
     ) -> tuple[float, str] | None:
-        """
-        Benchmark the kernel codegen_mix_order_reduction would emit for node,
-        or return None if the backend can't.
-        """
+        """Time the kernel codegen_mix_order_reduction would emit, or None."""
         return None
 
     def get_fusion_pair_priority(
