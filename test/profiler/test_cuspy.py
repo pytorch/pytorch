@@ -2787,9 +2787,7 @@ class TestCuspyRecordsCUDA(TestCase):
                         (tv for tfn, twt, tv in tf if tfn == 4 and twt == 2), None
                     )
                     if proc is not None:
-                        pid = next(
-                            pv for pfn, pwt, pv in _pb_fields(proc) if pfn == 1
-                        )
+                        pid = next(pv for pfn, pwt, pv in _pb_fields(proc) if pfn == 1)
                         proc_tracks[uuid] = pid
                     elif thr is None:
                         tname = next(
