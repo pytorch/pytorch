@@ -646,10 +646,12 @@ class CeilDiv(sympy.Function):
     def __new__(cls, base: sympy.Expr, divisor: sympy.Expr) -> sympy.Basic:
         base = sympy.sympify(base)
         divisor = sympy.sympify(divisor)
-        if sympy.gcd(base, divisor) == divisor:
-            return CleanDiv(base, divisor)
-        else:
-            return FloorDiv(base + (divisor - 1), divisor)
+        try:
+            if sympy.gcd(base, divisor) == divisor:
+                return CleanDiv(base, divisor)
+        except sympy.PolynomialError:
+            pass  # https://github.com/pytorch/pytorch/issues/108276
+        return FloorDiv(base + (divisor - 1), divisor)
 
 
 class LShift(sympy.Function):

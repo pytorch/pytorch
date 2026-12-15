@@ -25,6 +25,7 @@ from torch.testing._internal.common_utils import (
     TestCase,
 )
 from torch.utils._sympy.functions import (
+    CeilDiv,
     CeilToInt,
     FloorDiv,
     FloorToInt,
@@ -1207,6 +1208,13 @@ class TestSympyFunctions(TestCase):
         for rounding in (CeilToInt, FloorToInt, TruncToInt):
             with self.subTest(rounding=rounding):
                 self.assertIs(rounding(integer_symbol), integer_symbol)
+
+    def test_ceil_div_piecewise(self):
+        s = sympy.Symbol("s", integer=True, positive=True)
+        base = sympy.Piecewise((s, s < 10), (s + 1, True))
+        expr = CeilDiv(base, 16)
+        for n in (7, 9, 10, 16, 31, 40):
+            self.assertEqual(expr.subs(s, n), math.ceil(base.subs(s, n) / 16))
 
     def test_trunc_to_int_preserves_integer_composite_canonicalization(self):
         integer_symbol = sympy.Symbol("integer_symbol", integer=True)

@@ -179,6 +179,16 @@ class CPUReproTests(TestCase):
         with self.assertRaisesRegex(RuntimeError, "to be True"):
             compiled(torch.rand(101, 101))
 
+    def test_piecewise_loop_size(self):
+        def fn(x):
+            n = torch.sym_ite(x.shape[0] < 10, x.shape[0], x.shape[0] + 1)
+            return x.new_ones(n)
+
+        compiled = torch.compile(fn, backend="inductor", fullgraph=True, dynamic=True)
+        for n in (7, 12):
+            x = torch.randn(n, 5)
+            self.assertEqual(compiled(x), fn(x))
+
     @torch._dynamo.config.patch(prefer_deferred_runtime_asserts_over_guards=True)
     def test_prefer_deferred_runtime_asserts_compound_backed_symint_compile(self):
         def fn(x):
