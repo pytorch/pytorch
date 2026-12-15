@@ -45,6 +45,7 @@ except ImportError:
 
 from torch._inductor import config
 from torch._inductor.heuristics.triton_codegen.reduction import (
+    _match_target_block_product,
     ROCmReductionHeuristic,
     XPUReductionHeuristic,
 )
@@ -880,6 +881,44 @@ class TestTritonHeuristics(TestCase):
             cfgs[0].kwargs,
             {"XBLOCK": 128, "YBLOCK": 8, "R0_BLOCK": 32},
         )
+
+    def test_tiled_outer_reduction_grows_r0_block_once_coalesced(self):
+        # Scores of (x * y * rsqrt(s)).sum(0) on bf16 [5247, 96, 128]: the
+        # outer reduction dim scores 0, which used to pin R0_BLOCK at 4.
+        self.assertEqual(
+            _match_target_block_product(
+                {"y": 128, "x": 128, "r0_": 8192},
+                {"y": 2014848, "x": 257998848, "r0_": 0},
+                4096,
+            ),
+            {"y": 1, "x": 32, "r0_": 128},
+        )
+        # A reduction already coalesced along r keeps its blocks.
+        self.assertEqual(
+            _match_target_block_product(
+                {"y": 64, "x": 64, "r0_": 4096}, {"y": 1, "x": 1, "r0_": 100}, 4096
+            ),
+            {"y": 2, "x": 2, "r0_": 1024},
+        )
+
+        # 2D (x, r) reductions don't use tiling scores, so they are unchanged.
+        def configs(ptr_dtype):
+            return [
+                c.kwargs
+                for c in _reduction_configs(
+                    size_hints={"x": 32768, "r0_": 8192},
+                    inductor_meta={
+                        "max_autotune": True,
+                        "reduction_hint": ReductionHint.OUTER,
+                    },
+                    triton_meta={
+                        "device": self._fake_cuda_device_properties(),
+                        "signature": {"in_ptr0": ptr_dtype},
+                    },
+                )
+            ]
+
+        self.assertEqual(configs("*bf16"), configs("*fp32"))
 
     def test_reduction_min_block_preserves_tile_product(self):
         cfg = _enforce_reduction_config_block_minimums(
@@ -2366,6 +2405,70 @@ class TestRecheckAutotuneCache(TestCase):
             [{"backend_option": 2}, {"backend_option": 4}],
         )
         reload_source.assert_not_called()
+
+    def test_static_restore_reads_local_cache_dir(self):
+        from torch._inductor.runtime.autotune_cache import AutotuneCache
+        from torch._inductor.runtime.hints import DeviceProperties, HeuristicType
+        from torch._inductor.runtime.runtime_utils import cache_dir
+        from torch._inductor.runtime.triton_heuristics import hash_configs
+
+        @triton.jit
+        def kernel(XBLOCK: tl.constexpr):
+            pass
+
+        configs = [
+            triton.Config({"XBLOCK": xblock}, num_warps=4, num_stages=1)
+            for xblock in (64, 128)
+        ]
+        inductor_meta = {
+            "autotune_local_cache": True,
+            "autotune_remote_cache": False,
+            "coordinate_descent_tuning": False,
+            "is_fbcode": False,
+        }
+        # Pickled on a host whose cache dir does not exist on this one.
+        with tempfile.TemporaryDirectory() as other_cache_dir:
+            tuner = CachingAutotuner(
+                fn=kernel,
+                triton_meta={
+                    "device": DeviceProperties(
+                        type="cuda",
+                        index=0,
+                        multi_processor_count=1,
+                        cc=80,
+                        warp_size=32,
+                        max_threads_per_block=1024,
+                    ),
+                    "signature": {},
+                    "constants": {},
+                },
+                configs=configs,
+                save_cache_hook=None,
+                mutated_arg_names=[],
+                optimize_mem=True,
+                heuristic_type=HeuristicType.POINTWISE,
+                inductor_meta=inductor_meta,
+                filename=os.path.join(other_cache_dir, "aa", "kernel.py"),
+            )
+            tuner.prepare_for_pickle()
+            payload = pickle.dumps(tuner)
+
+        # The best config this host saved for the same kernel.
+        filename = os.path.join(cache_dir(), "aa", "kernel.py")
+        cache = AutotuneCache.create(inductor_meta, filename, hash_configs(configs))
+        self.assertIsNotNone(cache)
+        cache.save(configs[1], 1000)
+
+        restored = pickle.loads(payload)
+        restored.restore_after_unpickle(old_values=None)
+        results = [self._make_compile_result(cfg) for cfg in configs]
+        restored.compile_results = results
+        restored.recheck_autotune_cache(
+            MagicMock(side_effect=AssertionError("unexpected compilation"))
+        )
+        self.assertEqual(restored.filename, filename)
+        self.assertEqual(restored.autotune_cache_info["autotune_cache_state"], "hit")
+        self.assertEqual(restored.compile_results, [results[1]])
 
     @staticmethod
     def _make_compile_result(cfg):

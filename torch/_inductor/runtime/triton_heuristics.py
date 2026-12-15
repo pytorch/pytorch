@@ -87,6 +87,7 @@ from .runtime_utils import (
     get_max_y_grid,
     get_num_bytes,
     next_power_of_2,
+    relocate_to_cache_dir,
     triton_cache_dir,
     triton_config_to_hashable,
     triton_hash_to_path_key,
@@ -670,7 +671,9 @@ class CachingAutotunerPlugin:
 
         A kernel ``torch.compiler.precompile`` froze with several candidates
         keeps them all when it loads under such a plugin, and only the first
-        otherwise; ``holds_candidates`` is what made the capture freeze them.
+        otherwise. The capture asks too, of a kernel no captured call launched:
+        it freezes every candidate of one such a plugin tunes, as
+        ``holds_candidates`` makes it do for a kernel the plugin is timing.
         A plugin that returns True must then resolve ``autotuner.launchers``
         itself, in ``pre_dispatch`` or ``pre_autotune``: deferring leaves
         ``run()`` to ``autotune_to_one_config``, which ``no_compilation()``
@@ -689,13 +692,18 @@ def get_caching_autotuner_plugins(
     """
     plugins: list[CachingAutotunerPlugin] = []
     if autotuner.inductor_meta.get("incremental_autotune", False):
-        try:
-            from .fb.incremental import IncrementalAutotunePlugin
-
-            plugins.append(IncrementalAutotunePlugin())
-        except ImportError:
-            pass
+        if (plugin := incremental_autotune_plugin()) is not None:
+            plugins.append(plugin())
     return plugins
+
+
+def incremental_autotune_plugin() -> type[CachingAutotunerPlugin] | None:
+    """The incremental autotuning plugin, or None in a build without one."""
+    try:
+        from .fb.incremental import IncrementalAutotunePlugin
+    except ImportError:
+        return None
+    return IncrementalAutotunePlugin
 
 
 def _resolve_load_device(device: int | None, device_type: str) -> int | None:
@@ -1444,6 +1452,8 @@ class CachingAutotuner(KernelInterface):
     def __setstate__(self, state: dict[str, Any]) -> None:
         config_attrs = state.pop("_inductor_config_attrs", {})
         self.__dict__.update(state)
+        if (filename := state.get("filename")) is not None:
+            self.filename = relocate_to_cache_dir(filename)
         self._restore_inductor_config_attrs(config_attrs)
         self.lock = threading.Lock()
         self._plugins = get_caching_autotuner_plugins(self)
