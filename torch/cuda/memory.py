@@ -1686,6 +1686,10 @@ class MemPool(_MemPool):
     r"""MemPool represents a pool of memory in a caching allocator. Currently,
     it's just the ID of the pool object maintained in the CUDACachingAllocator.
 
+    The pool belongs to the device that is current when the pool is created. A
+    pool with an :attr:`allocator` can route allocations only on that device,
+    given by :attr:`allocator_device`.
+
     Args:
         allocator(torch._C._cuda_CUDAAllocator, optional): a
             torch._C._cuda_CUDAAllocator object that can be used to
@@ -1747,6 +1751,12 @@ class MemPool(_MemPool):
     def id(self) -> tuple[int, int]:
         r"""Returns the ID of this pool as a tuple of two ints."""
         return super().id
+
+    @property
+    def allocator_device(self) -> int | None:
+        r"""Returns the device of the custom allocator of this pool, or ``None``
+        if the pool has no custom allocator."""
+        return super().allocator_device
 
     def use_count(self) -> int:  # pylint: disable=useless-parent-delegation
         r"""Returns the reference count of this pool."""
@@ -1836,8 +1846,9 @@ class HostMemPool(_HostMemPool):
     Pinned allocations of a thread inside ``use_mem_pool(host_pool)`` come from
     this pool, and blocks freed by any thread return to it. The pool keeps its
     cached blocks apart from other pools; it does not choose where memory is
-    placed. A typical use is one pool per NUMA node, entered by the loader
-    threads bound to that node; see :ref:`cuda-pinned-host-memory-pools`.
+    placed, unless :meth:`from_py_allocator` created it. A typical use is one
+    pool per NUMA node, entered by the loader threads bound to that node; see
+    :ref:`cuda-pinned-host-memory-pools`.
 
     Creating a pool allocates no memory. A HostMemPool cannot be a CUDA graph's
     ``pool``, but a graph keeps the pool until it is reset if the pool's
@@ -1846,6 +1857,36 @@ class HostMemPool(_HostMemPool):
     the reset of the last such graph does; what remains is freed by a later
     :func:`torch.accelerator.empty_host_cache`.
     """
+
+    def __init__(self) -> None:
+        super().__init__()
+
+    @classmethod
+    def from_py_allocator(
+        cls,
+        alloc_fn: Callable[[int], int | None],
+        free_fn: Callable[[int, int], None],
+    ) -> "HostMemPool":
+        r"""Create a HostMemPool whose blocks Python callbacks allocate and free.
+
+        ``alloc_fn(size)`` allocates ``size`` bytes of pinned host memory, such
+        as memory from ``cudaHostAlloc``, memory registered with
+        ``cudaHostRegister``, or memory from a CUDA memory pool on a host NUMA
+        node. It returns the address as an integer, or ``None`` or zero on
+        failure. ``free_fn(ptr, size)`` frees the memory, possibly later and on
+        another thread.
+
+        Memory that is not pinned host memory is given back to ``free_fn``, and
+        the allocation raises an error. The pool's blocks never come from the
+        pinned reserve segment, and ``pinned_use_cuda_host_register`` does not
+        apply to them. During a CUDA graph capture the callbacks run in relaxed
+        capture mode.
+
+        See :ref:`cuda-host-mem-pool-allocators` for an example.
+        """
+        pool = cls.__new__(cls)
+        _HostMemPool.__init__(pool, alloc_fn, free_fn)
+        return pool
 
     @property
     def id(self) -> tuple[int, int]:
@@ -1866,6 +1907,16 @@ class _PinnedRoutes(threading.local):
 
 
 _pinned_routes = _PinnedRoutes()
+
+
+def _check_mem_pool_device(pool: _MemPool, device: int) -> None:
+    allocator_device = pool.allocator_device
+    if allocator_device is not None and allocator_device != device:
+        raise RuntimeError(
+            f"This memory pool has a custom allocator on device {allocator_device} and "
+            f"cannot route allocations on device {device}. Create the pool while "
+            f"device {device} is the current device."
+        )
 
 
 class use_mem_pool(contextlib.ContextDecorator):
@@ -1923,6 +1974,7 @@ class use_mem_pool(contextlib.ContextDecorator):
             if device is None:
                 device = torch.cuda.current_device()
             device_index = _get_device_index(device)
+            _check_mem_pool_device(self._pool, device_index)
             _cuda_beginAllocateCurrentThreadToPool(device_index, self._pool.id)
             self._device_indices.append(device_index)
         if torch.cuda.is_current_stream_capturing():
@@ -2083,6 +2135,7 @@ def _use_uvm(device: "Device" = None):
     .. note::
         Requires the ``cuda-python`` package (``cuda.bindings``).
     """
-    pool = _make_uvm_pool()
+    with torch.cuda.device(device):
+        pool = _make_uvm_pool()
     with use_mem_pool(pool, device=device):
         yield pool
