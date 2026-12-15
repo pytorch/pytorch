@@ -62,7 +62,6 @@ from ...utils import (
     mfma_supported,
     rocm_gfx_arch,
     strict_constraint_symbols,
-    tdm_bmm_descriptor_row_major,
     tdm_descriptor_row_major,
     TMA_ALIGNMENT,
     TMA_DESCRIPTOR_SIZE,
@@ -5268,8 +5267,8 @@ def _xpu_bmm_descriptor_row_major(
     ):
         return None
     return {
-        "A_ROW_MAJOR": bool(tdm_bmm_descriptor_row_major(mat1)),
-        "B_ROW_MAJOR": bool(tdm_bmm_descriptor_row_major(mat2)),
+        "A_ROW_MAJOR": bool(tdm_descriptor_row_major(mat1, rank=3)),
+        "B_ROW_MAJOR": bool(tdm_descriptor_row_major(mat2, rank=3)),
     }
 
 
@@ -5316,6 +5315,8 @@ class XPUDescriptorBMMTemplateConfigMixin(MMTemplateConfigMixin):
         # Only pure bmm pre-casts acc before the rank-3 reshape (needed for XPU
         # 2D block stores); baddbmm runs addmm_epilogue in fp32 so pre-casting
         # would double-round without unlocking block stores anyway.
+        # TODO(intel/intel-xpu-backend-for-triton#9293): drop the pre-cast once
+        # the Triton pin sinks the unit-dim reshape through the cast.
         pre_cast_acc = op_name == "bmm"
         for template_kwargs in super()._get_template_configs_impl(
             kernel_inputs, op_name, **kwargs

@@ -2846,28 +2846,16 @@ def _tdm_row_major_from_strides(strides_i: Sequence[sympy.Expr | int]) -> bool |
     return inner_idx == 1
 
 
-def tdm_descriptor_row_major(mat: IRNode) -> bool | None:
-    """Classify a 2D operand by its single statically unit-stride dimension."""
+def tdm_descriptor_row_major(mat: IRNode, rank: int = 2) -> bool | None:
+    """Classify a rank-`rank` operand by the single statically unit-stride
+    dimension of its trailing 2D slice."""
     from .virtualized import V
 
     strides = mat.get_stride()
-    if len(strides) != 2:
+    if len(strides) != rank:
         return None
     strides_i = [
-        V.graph.sizevars.replace_backed_symbols_with_hints(st) for st in strides
-    ]
-    return _tdm_row_major_from_strides(strides_i)
-
-
-def tdm_bmm_descriptor_row_major(mat: IRNode) -> bool | None:
-    """Classify a rank-3 bmm operand by the unit-stride dimension of its 2D slice."""
-    from .virtualized import V
-
-    strides = mat.get_stride()
-    if len(strides) != 3:
-        return None
-    strides_i = [
-        V.graph.sizevars.replace_backed_symbols_with_hints(st) for st in strides[1:]
+        V.graph.sizevars.replace_backed_symbols_with_hints(st) for st in strides[-2:]
     ]
     return _tdm_row_major_from_strides(strides_i)
 
@@ -3159,12 +3147,17 @@ def _tma_descriptor_max_offset_fits_in_int32(
     )
 
 
-def _xpu_descriptor_operands_compatible(matrices: Sequence[IRNode]) -> bool:
-    """Whether each 2D operand can be loaded through a tensor descriptor with a
-    literal unit inner stride, in either orientation.
+def _xpu_descriptor_operands_compatible(
+    matrices: Sequence[IRNode], rank: int = 2
+) -> bool:
+    """Whether each operand can be loaded through a rank-2 tensor descriptor over
+    its trailing 2D slice with a literal unit inner stride, in either orientation.
+
+    For rank 3 (bmm) each batch gets its own descriptor whose base is offset by
+    the batch stride, so every leading stride must be aligned like the row pitch.
 
     Decided guard-free on hints; only on acceptance are the facts the descriptor
-    relies on (unit inner stride, 16-byte aligned outer stride and offset, int32
+    relies on (unit inner stride, 16-byte aligned leading strides and offset, int32
     sizes) installed as guards, so a rejection leaves the graph unconstrained.
     Under AOTI, where those guards are not checked at runtime, they must instead
     be statically provable.
@@ -3176,21 +3169,37 @@ def _xpu_descriptor_operands_compatible(matrices: Sequence[IRNode]) -> bool:
     conditions = []
     for mat in matrices:
         strides = mat.get_stride()
-        if len(strides) != 2 or mat.get_name() in V.graph.unaligned_buffers:
+        if len(strides) != rank or mat.get_name() in V.graph.unaligned_buffers:
             return False
-        row_major = tdm_descriptor_row_major(mat)
+        row_major = tdm_descriptor_row_major(mat, rank)
         if row_major is None:
             return False
-        inner, outer = (strides[1], strides[0]) if row_major else strides
+        inner, outer = (
+            (strides[-1], strides[-2]) if row_major else (strides[-2], strides[-1])
+        )
         conditions.append(sympy.Eq(inner, 1))
         itemsize = mat.get_dtype().itemsize
-        for nbytes in (outer * itemsize, mat.get_layout().offset * itemsize):
+        if rank == 3:
+            # Xe2 2D block loads need a 4-byte aligned surface width; the mm
+            # template trims odd K itself (K_MAIN), the bmm template does not.
+            inner_size = mat.get_size()[-1] if row_major else mat.get_size()[-2]
+            inner_bytes = inner_size * itemsize
+            if not _bytes_aligned(
+                sizevars.replace_backed_symbols_with_hints(inner_bytes), alignment=4
+            ):
+                return False
+            conditions.append(sympy.Eq(Mod(inner_bytes, 4), 0))
+        for nbytes in (
+            outer * itemsize,
+            *(stride * itemsize for stride in strides[:-2]),
+            mat.get_layout().offset * itemsize,
+        ):
             if not _bytes_aligned(sizevars.replace_backed_symbols_with_hints(nbytes)):
                 return False
             conditions.append(sympy.Eq(Mod(nbytes, TMA_ALIGNMENT), 0))
 
     if not _descriptor_shapes_fit_in_int32(
-        [mat.get_size() for mat in matrices], add_guards=not aot_mode
+        [mat.get_size()[-2:] for mat in matrices], add_guards=not aot_mode
     ):
         return False
     condition = sympy.And(*conditions)
@@ -3224,63 +3233,11 @@ def use_triton_xpu_template(*matrices: IRNode, layout: Layout) -> bool:
     return _xpu_descriptor_operands_compatible(matrices)
 
 
-def _xpu_bmm_descriptor_operands_compatible(matrices: Sequence[IRNode]) -> bool:
-    """Rank-3 analogue of _xpu_descriptor_operands_compatible: each batch is loaded
-    through a rank-2 descriptor whose base is offset by the batch stride."""
-    from .virtualized import V
-
-    sizevars = V.graph.sizevars
-    aot_mode = V.graph.aot_mode
-    conditions = []
-    for mat in matrices:
-        strides = mat.get_stride()
-        if len(strides) != 3 or mat.get_name() in V.graph.unaligned_buffers:
-            return False
-        row_major = tdm_bmm_descriptor_row_major(mat)
-        if row_major is None:
-            return False
-        inner, outer = (
-            (strides[2], strides[1]) if row_major else (strides[1], strides[2])
-        )
-        conditions.append(sympy.Eq(inner, 1))
-        itemsize = mat.get_dtype().itemsize
-        # Xe2 2D block loads require a 4-byte aligned surface width along the
-        # contiguous dim; a sliced tensor can have a 16-byte aligned outer
-        # stride while its logical inner dim (e.g. odd K for bf16/fp16) is not.
-        inner_size = mat.get_size()[2] if row_major else mat.get_size()[1]
-        inner_bytes = inner_size * itemsize
-        if not _bytes_aligned(
-            sizevars.replace_backed_symbols_with_hints(inner_bytes), alignment=4
-        ):
-            return False
-        conditions.append(sympy.Eq(Mod(inner_bytes, 4), 0))
-        # The batch stride moves each batch's descriptor base, which must stay
-        # 16-byte aligned like the row pitch and the offset.
-        for nbytes in (
-            outer * itemsize,
-            strides[0] * itemsize,
-            mat.get_layout().offset * itemsize,
-        ):
-            if not _bytes_aligned(sizevars.replace_backed_symbols_with_hints(nbytes)):
-                return False
-            conditions.append(sympy.Eq(Mod(nbytes, TMA_ALIGNMENT), 0))
-
-    if not _descriptor_shapes_fit_in_int32(
-        [mat.get_size()[1:] for mat in matrices], add_guards=not aot_mode
-    ):
-        return False
-    condition = sympy.And(*conditions)
-    if sizevars.statically_known_true(condition):
-        return True
-    # AOTI does not check Inductor's guards at runtime.
-    return not aot_mode and sizevars.guard_or_false(condition)
-
-
 def use_triton_xpu_bmm_template(mat1: IRNode, mat2: IRNode, *, layout: Layout) -> bool:
     """Whether the XPU bmm templates may take this BF16/FP16 bmm (Xe2+)."""
     if not _use_xpu_descriptor_template_for_layout(layout):
         return False
-    return _xpu_bmm_descriptor_operands_compatible((mat1, mat2))
+    return _xpu_descriptor_operands_compatible((mat1, mat2), rank=3)
 
 
 def xpu_descriptor_store_compatible(layout: Layout) -> bool:
