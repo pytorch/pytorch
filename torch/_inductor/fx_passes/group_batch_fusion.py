@@ -32,6 +32,7 @@ from ..pattern_matcher import (
     stable_topological_sort,
 )
 from ..utils import get_dtype_size, is_bf16x9_matmul, OPTIMUS_EXCLUDE_POST_GRAD
+from .pad_mm import _pad_pass_measured, get_alignment_size_dtype
 
 
 try:
@@ -882,11 +883,43 @@ class BatchLinearLHSFusion(BatchFusion):
         )
         return group_key
 
+    @staticmethod
+    def _feeds_single_dim1_cat(batch_nodes: list[torch.fx.Node]) -> bool:
+        """True when all nodes only feed one shared dim=1 cat in their current order."""
+        shared_cat: torch.fx.Node | None = None
+        for node in batch_nodes:
+            if len(node.users) != 1:
+                return False
+            user = next(iter(node.users))
+            if user.target is not aten.cat.default:
+                return False
+            if shared_cat is None:
+                shared_cat = user
+            elif user is not shared_cat:
+                return False
+
+        if shared_cat is None:
+            return False
+
+        cat_dim = (
+            shared_cat.args[1]
+            if len(shared_cat.args) > 1
+            else shared_cat.kwargs.get("dim", 0)
+        )
+        if cat_dim not in (1, -1):
+            return False
+
+        cat_inputs = shared_cat.args[0]
+        return list(cat_inputs) == batch_nodes  # type: ignore[arg-type]
+
     def fuse(self, graph: torch.fx.Graph, subset: list[torch.fx.Node]):
         """
-        Fuse linear nodes into one wide GEMM and split the result. Returns
-        False to decline the subset when its fused weights plus the copies
-        added for returned outputs exceed the byte cap.
+        Fuse linear nodes into one wide GEMM and split the result. On backends
+        that opt in to pad_mm, aligned slices go first and the fused width is
+        padded to 16 bytes when config.shape_padding is set (skipped when all
+        nodes feed one dim=1 cat).
+        Returns False to decline the subset when its fused weights plus the
+        copies added for returned outputs exceed the byte cap.
         """
         batch_nodes = []
         batch_input = None
@@ -910,6 +943,36 @@ class BatchLinearLHSFusion(BatchFusion):
             batch_biases.append(bias)
             split_sections.append(weight.meta["val"].shape[1])  # type: ignore[union-attr]
 
+        first_weight_val = batch_weights[0].meta["val"]  # type: ignore[union-attr]
+        # Group key fixes device, dtype, and bias presence across batch_nodes.
+        # Only reorder/pad on backends where 16B GEMM padding is measured to help
+        # (supports_pad_mm), and skip when all slices feed one dim=1 cat so
+        # split_with_sizes + cat still cancels.
+        align = (
+            get_alignment_size_dtype(first_weight_val.dtype)
+            if _pad_pass_measured(first_weight_val.device)
+            and all(isinstance(s, int) for s in split_sections)
+            and not self._feeds_single_dim1_cat(batch_nodes)
+            else 0
+        )
+
+        # Put aligned slices first so they start at aligned storage offsets.
+        if align > 1:
+            order = sorted(
+                range(len(batch_nodes)),
+                key=lambda i: (split_sections[i] % align != 0, i),
+            )
+            batch_nodes = [batch_nodes[i] for i in order]
+            batch_weights = [batch_weights[i] for i in order]
+            batch_biases = [batch_biases[i] for i in order]
+            split_sections = [split_sections[i] for i in order]
+
+        pad = 0
+        if align > 1 and config.shape_padding:
+            # Avoid bloating tiny unaligned sums (e.g. 1 + 1 -> 8).
+            total_n = sum(split_sections)
+            pad = (-total_n) % align if total_n >= align else 0
+
         visible_outputs = self._cached_user_visible_outputs(graph)
         visible_flags = [
             self._reaches_user_visible_output(node, graph, visible_outputs)
@@ -919,18 +982,20 @@ class BatchLinearLHSFusion(BatchFusion):
             "max_fuse_tensor_bytes_batch_linear_lhs"
         )
         if max_bytes is not None:
-            # The fused form pays for the concatenated weights plus one
-            # contiguous copy of every split section that reaches a
-            # user-visible output; count both against the cap.
+            # Count concatenated weights plus one contiguous copy of each
+            # user-visible split section. Under batch_invariant, omit the
+            # batch-dependent copy bytes so neither fusion nor padding flips
+            # with batch size.
             total_bytes = 0
             for node, weight, visible in zip(batch_nodes, batch_weights, visible_flags):
                 weight_val = weight.meta["val"]  # type: ignore[union-attr]
                 total_bytes += weight_val.numel() * weight_val.element_size()
-                if visible:
+                if visible and not config.batch_invariant:
                     input_val = batch_input.meta["val"]  # type: ignore[union-attr]
                     out_dtype = torch.promote_types(input_val.dtype, weight_val.dtype)
                     out_elem = get_dtype_size(out_dtype)
                     total_bytes += input_val.shape[0] * weight_val.shape[1] * out_elem
+
             if not statically_known_true(total_bytes <= max_bytes):
                 counters["inductor"]["batch_linear_lhs_declined"] += 1
                 log.debug(
@@ -940,26 +1005,63 @@ class BatchLinearLHSFusion(BatchFusion):
                 )
                 return False
 
+            if pad > 0:
+                pad_bytes = (
+                    first_weight_val.shape[0] * pad * first_weight_val.element_size()
+                )
+                if batch_biases[0] is not None:
+                    pad_bytes += pad * batch_biases[0].meta["val"].element_size()  # type: ignore[union-attr]
+                if not statically_known_true(total_bytes + pad_bytes <= max_bytes):
+                    counters["inductor"]["batch_linear_lhs_pad_declined"] += 1
+                    log.debug(
+                        "batch_linear_lhs pad declined: %s + %s bytes exceed cap %s",
+                        total_bytes,
+                        pad_bytes,
+                        max_bytes,
+                    )
+                    pad = 0
+
         custom_context = _common_custom_context(batch_nodes)
 
         def _copy_custom(new_node: torch.fx.Node) -> None:
             _merge_custom_context(new_node.meta, custom_context)
 
+        def _pad_last(nodes: list[Any]) -> list[Any]:
+            # Pad only the last (unaligned) slice before cat so we avoid copying
+            # the entire fused tensor a second time.
+            if pad == 0:
+                return nodes
+            last = graph.call_function(  # type: ignore[operator]
+                aten.constant_pad_nd.default,
+                args=(nodes[-1], [0, pad]),
+            )
+            _copy_custom(last)
+            last.meta["val"] = aten.constant_pad_nd(
+                nodes[-1].meta["val"],
+                [0, pad],
+            )
+            return nodes[:-1] + [last]
+
         with graph.inserting_before(max(subset)):  # type: ignore[operator]
+            cat_weight_inputs = _pad_last(batch_weights)
+
             cat_weights = graph.call_function(  # type: ignore[operator]
-                aten.cat.default, args=(batch_weights,), kwargs={"dim": 1}
+                aten.cat.default, args=(cat_weight_inputs,), kwargs={"dim": 1}
             )
             _copy_custom(cat_weights)
             cat_weights.meta["val"] = aten.cat(
-                [weight.meta["val"] for weight in batch_weights], dim=1
+                [weight.meta["val"] for weight in cat_weight_inputs], dim=1
             )
+
             if batch_biases[0] is not None:
+                cat_bias_inputs = _pad_last(batch_biases)
+
                 cat_biases = graph.call_function(  # type: ignore[operator]
-                    aten.cat.default, args=(batch_biases,), kwargs={"dim": 0}
+                    aten.cat.default, args=(cat_bias_inputs,), kwargs={"dim": 0}
                 )
                 _copy_custom(cat_biases)
                 cat_biases.meta["val"] = aten.cat(
-                    [bias.meta["val"] for bias in batch_biases], dim=0
+                    [bias.meta["val"] for bias in cat_bias_inputs], dim=0
                 )
                 fused_lhs = graph.call_function(  # type: ignore[operator]
                     aten.addmm.default,
@@ -984,14 +1086,13 @@ class BatchLinearLHSFusion(BatchFusion):
             # Do not re-match the wide GEMM this pass created into another
             # group; that would build nested cats.
             fused_lhs.meta["from_batch_linear_lhs"] = True
+            split_sizes = split_sections + ([pad] if pad > 0 else [])
             fused_lhs_list = graph.call_function(  # type: ignore[operator]
                 aten.split_with_sizes.default,
-                args=(fused_lhs, split_sections, 1),
+                args=(fused_lhs, split_sizes, 1),
             )
             _copy_custom(fused_lhs_list)
-            split_values = aten.split_with_sizes(
-                fused_lhs.meta["val"], split_sections, 1
-            )
+            split_values = aten.split_with_sizes(fused_lhs.meta["val"], split_sizes, 1)
             fused_lhs_list.meta["val"] = split_values
 
         for i, node in enumerate(batch_nodes):
