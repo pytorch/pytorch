@@ -87,6 +87,22 @@ class GemvPolicy {
   uint32_t cores_; // scales the occupancy targets with device size
 };
 
+// The tiling knobs of the MPP GEMM kernels (kernels/MppGemm.h) that differ by
+// GPU generation or dtype: the gemm entries of mps_tuning.json.
+struct MppGemmTuning {
+  int tile_simdgroups; // simdgroups of a tile along M and N
+  int long_step; // K per step of a long split
+  int cache_bytes_per_core; // operand bytes per core taken as cached
+  int full_grid_per_core; // tiles per core of a grid that fills the GPU
+  int latency_simdgroups_per_core; // simdgroups per core that hide memory
+                                   // latency
+  int ultra_max_splits; // threadgroups an Ultra splits one K across at most
+};
+
+// The gemm entry for a dtype, read like gemv_tuning; the first call for a
+// dtype with an overridden field warns.
+const MppGemmTuning& mpp_gemm_tuning(c10::ScalarType dt);
+
 // Kernel function constants (MppGemmConstant order).
 struct MppGemmSpecialization {
   int simd_m = 1, simd_n = 1; // simdgroups along M and N

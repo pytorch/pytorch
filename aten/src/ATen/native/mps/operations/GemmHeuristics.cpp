@@ -35,11 +35,20 @@ GemvConfig t2d(int nsimd, int kq) {
 }
 
 using nlohmann::json;
-using GemvTunings = std::array<GemvTuning, 3>;
-using Generations = std::map<int, GemvTunings, std::greater<>>;
 
 constexpr size_t kTuningMaxBytes = 1 << 20;
-constexpr std::array<const char*, 3> kGemvDtypes = {"float32", "float16", "bfloat16"};
+struct TuningDtype {
+  const char* name;
+  c10::ScalarType type;
+};
+constexpr auto kTuningDtypes =
+    std::to_array<TuningDtype>({{"float32", at::kFloat}, {"float16", at::kHalf}, {"bfloat16", at::kBFloat16}});
+
+struct Tunings {
+  std::array<GemvTuning, kTuningDtypes.size()> gemv;
+  std::array<MppGemmTuning, kTuningDtypes.size()> gemm;
+};
+using Generations = std::map<int, Tunings, std::greater<>>;
 
 // The bounds keep the policy's int64 products in range for any core count.
 struct GemvField {
@@ -71,16 +80,41 @@ constexpr auto kGemvFields = std::to_array<GemvField>({
     {"rows_sk_min_k", &GemvTuning::rows_sk_min_k, 0, 1 << 30, true},
 });
 
-GemvTuning parse_gemv(const json& entry, bool fp32, const std::string& where) {
-  TORCH_CHECK(entry.size() == kGemvFields.size(), where, " must hold exactly ", kGemvFields.size(), " keys");
-  GemvTuning t{};
-  for (const auto& f : kGemvFields) {
-    const auto value = entry.find(f.key);
-    const bool valid = value != entry.end() && value->is_number_integer() && value->get<uint64_t>() >= f.min &&
-        value->get<uint64_t>() <= f.max;
-    TORCH_CHECK(valid, where, ".", f.key, " must be an integer in [", f.min, ", ", f.max, "]");
-    t.*f.member = value->get<int>();
+struct MppGemmField {
+  const char* key;
+  int MppGemmTuning::* member;
+  uint32_t min, max;
+};
+
+constexpr auto kMppGemmFields = std::to_array<MppGemmField>({
+    {"tile_simdgroups", &MppGemmTuning::tile_simdgroups, 1, 4},
+    {"long_step", &MppGemmTuning::long_step, 32, 64},
+    {"cache_bytes_per_core", &MppGemmTuning::cache_bytes_per_core, 0, 1 << 30},
+    {"full_grid_per_core", &MppGemmTuning::full_grid_per_core, 0, 1 << 20},
+    {"latency_simdgroups_per_core", &MppGemmTuning::latency_simdgroups_per_core, 0, 1 << 20},
+    {"ultra_max_splits", &MppGemmTuning::ultra_max_splits, 1, 8},
+});
+
+int parse_field(const json& entry, const char* key, uint32_t min, uint32_t max, const std::string& where) {
+  const auto value = entry.find(key);
+  const bool valid = value != entry.end() && value->is_number_integer() && value->get<uint64_t>() >= min &&
+      value->get<uint64_t>() <= max;
+  TORCH_CHECK(valid, where, ".", key, " must be an integer in [", min, ", ", max, "]");
+  return value->get<int>();
+}
+
+template <typename Tuning>
+Tuning parse_fields(const json& entry, const auto& fields, const std::string& where) {
+  TORCH_CHECK(entry.size() == fields.size(), where, " must hold exactly ", fields.size(), " keys");
+  Tuning t{};
+  for (const auto& f : fields) {
+    t.*f.member = parse_field(entry, f.key, f.min, f.max, where);
   }
+  return t;
+}
+
+GemvTuning parse_gemv(const json& entry, bool fp32, const std::string& where) {
+  const auto t = parse_fields<GemvTuning>(entry, kGemvFields, where);
   // Gemv.h builds fp32 gemv_t from nsimd 4, gemv_nt at nsimd 4 up to vec 4 and
   // t2d at kq 8; half and bfloat from 16, at 4 and 8 up to 8, at kq 4 and 8.
   const int t_min = fp32 ? 4 : 16, nt_alt = fp32 ? 4 : 8, nt_vec_max = fp32 ? 4 : 8, kq_alt = fp32 ? 8 : 4;
@@ -94,6 +128,15 @@ GemvTuning parse_gemv(const json& entry, bool fp32, const std::string& where) {
   return t;
 }
 
+MppGemmTuning parse_gemm(const json& entry, const std::string& where) {
+  const auto t = parse_fields<MppGemmTuning>(entry, kMppGemmFields, where);
+  // The tiling halves and doubles these, and MppGemm.h builds K steps of powers of two.
+  const auto pow2 = [](int v) { return std::has_single_bit(static_cast<unsigned>(v)); };
+  const bool built = pow2(t.tile_simdgroups) && pow2(t.long_step) && pow2(t.ultra_max_splits);
+  TORCH_CHECK(built, where, " needs powers of two for tile_simdgroups, long_step and ultra_max_splits");
+  return t;
+}
+
 Generations parse_tuning(const json& root) {
   Generations generations;
   for (const auto& [key, block] : root.items()) {
@@ -103,14 +146,18 @@ Generations parse_tuning(const json& root) {
     const bool named = key.starts_with("apple") && parsed.ec == std::errc() &&
         parsed.ptr == digits.data() + digits.size() && generation > 0 && generation < 100;
     TORCH_CHECK(named, "unknown key ", key, ", expected apple<N>");
-    const auto gemv = block.find("gemv");
-    const bool shaped = block.size() == 1 && gemv != block.end() && gemv->size() == kGemvDtypes.size();
-    TORCH_CHECK(shaped, key, " must hold exactly gemv with one entry per dtype");
-    GemvTunings tunings;
-    for (size_t i = 0; i < kGemvDtypes.size(); ++i) {
-      const auto entry = gemv->find(kGemvDtypes[i]);
-      TORCH_CHECK(entry != gemv->end(), key, ".gemv.", kGemvDtypes[i], " is missing");
-      tunings[i] = parse_gemv(*entry, i == 0, key + ".gemv." + kGemvDtypes[i]);
+    const auto gemv = block.find("gemv"), gemm = block.find("gemm");
+    const bool shaped = block.size() == 2 && gemv != block.end() && gemm != block.end() &&
+        gemv->size() == kTuningDtypes.size() && gemm->size() == kTuningDtypes.size();
+    TORCH_CHECK(shaped, key, " must hold exactly gemv and gemm with one entry per dtype");
+    Tunings tunings;
+    for (size_t i = 0; i < kTuningDtypes.size(); ++i) {
+      const auto [name, type] = kTuningDtypes[i];
+      const auto entry = gemv->find(name), gemm_entry = gemm->find(name);
+      TORCH_CHECK(entry != gemv->end(), key, ".gemv.", name, " is missing");
+      TORCH_CHECK(gemm_entry != gemm->end(), key, ".gemm.", name, " is missing");
+      tunings.gemv[i] = parse_gemv(*entry, type == at::kFloat, key + ".gemv." + name);
+      tunings.gemm[i] = parse_gemm(*gemm_entry, key + ".gemm." + name);
     }
     TORCH_CHECK(generations.emplace(generation, tunings).second, key, " repeats a generation");
   }
@@ -151,8 +198,8 @@ const char* reason(const std::exception& e) {
 }
 
 struct LoadedTuning {
-  GemvTunings gemv;
-  std::array<std::string, kGemvDtypes.size()> t_overrides, nt_overrides;
+  Tunings tunings;
+  std::array<std::string, kTuningDtypes.size()> t_overrides, nt_overrides, gemm_overrides;
   std::string path;
 };
 
@@ -182,18 +229,35 @@ LoadedTuning load_tuning() {
   if (chosen == generations.end()) {
     --chosen;
   }
-  LoadedTuning loaded{.gemv = chosen->second, .path = std::move(path)};
+  LoadedTuning loaded{.tunings = chosen->second, .path = std::move(path)};
   const auto generation = "apple" + std::to_string(chosen->first);
-  for (size_t i = 0; i < kGemvDtypes.size(); ++i) {
+  const auto note = [&](std::string& overrides, const std::string& kind, size_t i, const char* field, int value) {
+    const std::string dtype = kTuningDtypes[i].name;
+    if (user.contains(json::json_pointer('/' + generation + '/' + kind + '/' + dtype + '/' + field))) {
+      const auto entry = generation + '.' + kind + '.' + dtype + '.' + field;
+      overrides += (overrides.empty() ? "" : ", ") + entry + '=' + std::to_string(value);
+    }
+  };
+  for (size_t i = 0; i < kTuningDtypes.size(); ++i) {
     for (const auto& f : kGemvFields) {
-      if (user.contains(json::json_pointer('/' + generation + "/gemv/" + kGemvDtypes[i] + '/' + f.key))) {
-        auto& overrides = (f.nt ? loaded.nt_overrides : loaded.t_overrides)[i];
-        const auto entry = generation + ".gemv." + kGemvDtypes[i] + '.' + f.key;
-        overrides += (overrides.empty() ? "" : ", ") + entry + '=' + std::to_string(loaded.gemv[i].*f.member);
-      }
+      note((f.nt ? loaded.nt_overrides : loaded.t_overrides)[i], "gemv", i, f.key, loaded.tunings.gemv[i].*f.member);
+    }
+    for (const auto& f : kMppGemmFields) {
+      note(loaded.gemm_overrides[i], "gemm", i, f.key, loaded.tunings.gemm[i].*f.member);
     }
   }
   return loaded;
+}
+
+const LoadedTuning& loaded_tuning() {
+  static const LoadedTuning loaded = load_tuning();
+  return loaded;
+}
+
+size_t dtype_index(c10::ScalarType dt) {
+  const auto found = std::ranges::find(kTuningDtypes, dt, &TuningDtype::type);
+  TORCH_INTERNAL_ASSERT(found != kTuningDtypes.end(), "no MPS tuning for ", dt);
+  return found - kTuningDtypes.begin();
 }
 
 } // namespace
@@ -210,13 +274,24 @@ LoadedTuning load_tuning() {
 // saturates the bus with far fewer waves and rewards backing off the K-split
 // on wide outputs.
 const GemvTuning& gemv_tuning(c10::ScalarType dt, bool nt) {
-  static const LoadedTuning loaded = load_tuning();
-  const size_t i = dt == at::kFloat ? 0 : dt == at::kHalf ? 1 : 2;
+  const auto& loaded = loaded_tuning();
+  const size_t i = dtype_index(dt);
   const auto& overrides = (nt ? loaded.nt_overrides : loaded.t_overrides)[i];
   if (!overrides.empty()) {
     TORCH_WARN_ONCE("Using MPS tuning override ", overrides, " from ", loaded.path);
   }
-  return loaded.gemv[i];
+  return loaded.tunings.gemv[i];
+}
+
+// The gemm defaults were fitted per generation on an M1 Pro (apple7), an M4 and an M3 Ultra (apple9) and an M5 Pro
+// (apple10); apple8 takes apple7's.
+const MppGemmTuning& mpp_gemm_tuning(c10::ScalarType dt) {
+  const auto& loaded = loaded_tuning();
+  const size_t i = dtype_index(dt);
+  if (!loaded.gemm_overrides[i].empty()) {
+    TORCH_WARN_ONCE("Using MPS tuning override ", loaded.gemm_overrides[i], " from ", loaded.path);
+  }
+  return loaded.tunings.gemm[i];
 }
 
 void validate_builtin_tuning() {
@@ -347,11 +422,13 @@ Tiling apple10_tiling(const MppGemmShape& s, int64_t elem_size, const Gpu& gpu) 
   const int64_t M = s.M, N = s.N, K = s.K;
   const bool ta = s.trans_a, tb = s.trans_b;
   const bool fp32 = elem_size == sizeof(float);
+  const MppGemmTuning& t = mpp_gemm_tuning(s.dtype);
   const int64_t unit = kMppGemmUnit;
-  const int64_t slc = kMppGemmCacheBytesPerCore * gpu.cores;
+  const int64_t slc = int64_t{t.cache_bytes_per_core} * gpu.cores;
+  const int64_t full_grid = int64_t{t.full_grid_per_core} * gpu.cores;
   Tiling p;
   p.tm = kMppGemmBlock, p.tn = kMppGemmBlock;
-  p.spec.simd_m = 1, p.spec.simd_n = kMppGemmTileSimdgroups;
+  p.spec.simd_m = 1, p.spec.simd_n = t.tile_simdgroups;
   p.raster_m = M <= N || !ta;
 
   auto tiles = [&] {
@@ -388,11 +465,11 @@ Tiling apple10_tiling(const MppGemmShape& s, int64_t elem_size, const Gpu& gpu) 
       p.spec.k_groups = static_cast<int>(std::min<int64_t>(long_product ? 2 : 1, ceil_div(K, k_step)));
       if (M < N) {
         p.spec.simd_m = 1;
-        p.spec.simd_n = static_cast<int>(std::clamp<int64_t>(ceil_div(N, unit), 1, kMppGemmTileSimdgroups));
+        p.spec.simd_n = static_cast<int>(std::clamp<int64_t>(ceil_div(N, unit), 1, t.tile_simdgroups));
         p.tn = ceil_div(N, unit * p.spec.simd_n) > 1 ? kMppGemmBlock : kMppGemmUnit;
       } else {
         p.spec.simd_n = 1;
-        p.spec.simd_m = static_cast<int>(std::clamp<int64_t>(ceil_div(M, unit), 1, kMppGemmTileSimdgroups));
+        p.spec.simd_m = static_cast<int>(std::clamp<int64_t>(ceil_div(M, unit), 1, t.tile_simdgroups));
         p.tm = ceil_div(M, unit * p.spec.simd_m) > 1 ? kMppGemmBlock : kMppGemmUnit;
       }
     } else {
@@ -404,9 +481,8 @@ Tiling apple10_tiling(const MppGemmShape& s, int64_t elem_size, const Gpu& gpu) 
     fill_gpu();
   } else {
     if (gpu.cores >= kMppGemmUltraCores) {
-      p.spec.simd_n = kMppGemmTileSimdgroups / 2;
-      const int64_t full_grid = int64_t{kMppGemmFullGridPerCore} * gpu.cores;
-      while (tiles() > full_grid && 2 * p.spec.simd_m * p.spec.simd_n <= kMppGemmTileSimdgroups) {
+      p.spec.simd_n = std::max(1, t.tile_simdgroups / 2);
+      while (tiles() > full_grid && 2 * p.spec.simd_m * p.spec.simd_n <= t.tile_simdgroups) {
         const int64_t tm_cnt = ceil_div(M, int64_t{p.tm} * p.spec.simd_m);
         const int64_t tn_cnt = ceil_div(N, int64_t{p.tn} * p.spec.simd_n);
         const bool along_m = tn_cnt < tm_cnt;
@@ -416,7 +492,7 @@ Tiling apple10_tiling(const MppGemmShape& s, int64_t elem_size, const Gpu& gpu) 
         (along_m ? p.spec.simd_m : p.spec.simd_n) *= 2;
       }
       const int64_t k_max = ta ? kMppGemmUltraMaxKTransA : kMppGemmUltraMaxK;
-      while (p.splits < kMppGemmMaxSplits &&
+      while (p.splits < t.ultra_max_splits &&
              (ceil_div(K, int64_t{p.splits}) > k_max ||
               (tiles() < gpu.cores && ceil_div(K, int64_t{2} * p.splits) >= kMppGemmUltraMinK))) {
         p.splits *= 2;
@@ -426,7 +502,7 @@ Tiling apple10_tiling(const MppGemmShape& s, int64_t elem_size, const Gpu& gpu) 
     while (p.spec.simd_n > 1 && int64_t{p.tn} * (p.spec.simd_n - 1) >= N) {
       --p.spec.simd_n;
     }
-    if (fp32 && p.spec.simd_n < kMppGemmTileSimdgroups && p.spec.simd_m == 1 && p.tm == kMppGemmBlock) {
+    if (fp32 && p.spec.simd_n < t.tile_simdgroups && p.spec.simd_m == 1 && p.tm == kMppGemmBlock) {
       p.tm = kMppGemmUnit, p.spec.simd_m = kMppGemmBlock / kMppGemmUnit;
     }
     // Split long K across threadgroups so an uber tile's operand panels fit in SLC.
@@ -446,13 +522,11 @@ Tiling apple10_tiling(const MppGemmShape& s, int64_t elem_size, const Gpu& gpu) 
     fill_gpu();
   }
 
-  const bool long_steps = ceil_div(k_split, unit) >= kMppGemmLongStepUnits;
-  const int64_t step_bytes = long_steps ? kMppGemmLongStepBytes : kMppGemmStepBytes;
-  p.kc = static_cast<int>(std::max<int64_t>(kMppGemmMinStep, step_bytes / elem_size));
+  p.kc = ceil_div(k_split, unit) >= kMppGemmLongStepUnits ? t.long_step : kMppGemmMinStep;
   p.k_chunk = ceil_div(ceil_div(K, int64_t{p.splits}), int64_t{p.kc}) * p.kc;
   p.splits = static_cast<int>(ceil_div(K, p.k_chunk));
 
-  const bool few = tiles() < int64_t{kMppGemmFullGridPerCore} * gpu.cores;
+  const bool few = tiles() < full_grid;
   const int64_t side_m = block_side(M), side_n = block_side(N);
   if (p.spec.simd_m == 1 && M < p.tm && (side_m >= kMppGemmUnit || p.tn == kMppGemmUnit) && mpp_block(side_m, p.tn)) {
     p.tm = static_cast<int>(side_m);
@@ -464,8 +538,7 @@ Tiling apple10_tiling(const MppGemmShape& s, int64_t elem_size, const Gpu& gpu) 
     p.tn = static_cast<int>(side_n);
   }
 
-  const int64_t latency_scale = fp32 ? kMppGemmFp32LatencyScale : 1;
-  const int64_t latency_sgs = kMppGemmLatencySimdgroupsPerCore * latency_scale * gpu.cores;
+  const int64_t latency_sgs = int64_t{t.latency_simdgroups_per_core} * gpu.cores;
   const bool b_panel_cached = tiles() < gpu.cores || N * K * elem_size <= slc;
   if (fp32 && tiles() * p.spec.simd_m * p.spec.simd_n < latency_sgs && b_panel_cached) {
     p.tm = std::min(p.tm, kMppGemmUnit);
@@ -482,17 +555,17 @@ Tiling apple10_tiling(const MppGemmShape& s, int64_t elem_size, const Gpu& gpu) 
       const int max_groups = std::max(1, kMppGemmMaxSimdgroups / (p.spec.simd_m * p.spec.simd_n));
       p.spec.k_groups = static_cast<int>(std::min<int64_t>(ceil_div(K, int64_t{p.kc}), max_groups));
     } else if (sgs >= kMppGemmThinBusySimdgroupsPerCore * gpu.cores &&
-               sgs <= kMppGemmLatencySimdgroupsPerCore * gpu.cores) {
+               sgs <= kMppGemmThinCappedSimdgroupsPerCore * gpu.cores) {
       p.spec.k_groups = std::min(p.spec.k_groups, kMppGemmLatencyGroups);
     }
   }
   while (p.splits == 1 && 2 * p.spec.k_groups <= kMppGemmLatencyGroups && sgs * p.spec.k_groups < latency_sgs &&
-         sgs <= (streamed ? int64_t{kMppGemmFullGridPerCore} * gpu.cores : latency_sgs) &&
+         sgs <= (streamed ? full_grid : latency_sgs) &&
          p.spec.simd_m * p.spec.simd_n * p.spec.k_groups < kMppGemmMaxGroupsPerTile &&
          ceil_div(K, int64_t{p.kc}) >= 2 * p.spec.k_groups) {
     p.spec.k_groups *= 2;
   }
-  if (p.spec.simd_m * p.spec.simd_n * p.spec.k_groups > 1 && tiles() >= int64_t{kMppGemmFullGridPerCore} * gpu.cores) {
+  if (p.spec.simd_m * p.spec.simd_n * p.spec.k_groups > 1 && tiles() >= full_grid) {
     const bool barrier = !tb && p.spec.simd_n > 1 && M <= kMppGemmBarrierPaceMaxM;
     p.spec.pace = barrier ? MppGemmPace::Barrier : MppGemmPace::Lead;
     p.spec.pace_every = kMppGemmPaceEvery;

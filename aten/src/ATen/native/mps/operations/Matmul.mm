@@ -659,11 +659,16 @@ std::tuple<MPSGraphTensor*, MPSGraphTensor*, MPSGraphTensor*> do_mm(MPSGraph* gr
   return {selfTensor_, otherTensor_, output};
 }
 
+// Also opts mm, addmm, bmm, baddbmm and addbmm into the MPP GEMM kernels.
+bool prefer_metal() {
+  static const bool prefer = c10::utils::has_env("PYTORCH_MPS_PREFER_METAL");
+  return prefer;
+}
+
 bool use_metal_mm(const Tensor& self, const Tensor& other, const Tensor& output) {
-  static bool always_use_metal = c10::utils::has_env("PYTORCH_MPS_PREFER_METAL");
   constexpr auto max_stride_size = 32768;
   constexpr auto max_complex_inner_size = 2048;
-  if (always_use_metal || c10::isIntegralType(self.scalar_type(), true)) {
+  if (prefer_metal() || c10::isIntegralType(self.scalar_type(), true)) {
     return true;
   }
   // MPSGraph mis-writes a non-contiguous output before macOS 26; the metal
@@ -1020,6 +1025,9 @@ static Tensor& mm_out_mps_impl(const Tensor& self, const Tensor& other, Tensor& 
   if (try_mps_gemv(self, other, output, std::nullopt, 1, 0, GemmEpilogue::None)) {
     return output;
   }
+  if (prefer_metal() && try_mpp_gemm(self, other, output)) {
+    return output;
+  }
 
   // MPS matmul returns silently incorrect results if one of the matrix dimensions is greater than 2**15
   // And crashes if its a view of matrix with dimensions larger than 2**15
@@ -1137,6 +1145,9 @@ static Tensor& addbmm_or_baddbmm_out_mps_impl(const Tensor& input,
     return result;
   }
   check_matmul_dtype(batch1.scalar_type(), opType == ADDBMM_OP_TYPE ? "addbmm" : "baddbmm");
+  if (prefer_metal() && try_mpp_gemm(batch1, batch2, result, input, alpha, beta)) {
+    return result;
+  }
 
   // Use Metal kernels for integer and complex types
   if (c10::isIntegralType(batch1.scalar_type(), true) || c10::isComplexType(batch1.scalar_type())) {
@@ -1264,6 +1275,9 @@ static Tensor& addmm_out_mps_impl(const Tensor& bias,
 
   // Rank-1 (M==1 xor N==1) and few-row shapes: route addmm/addmv to the metal GEMV kernels.
   if (try_mps_gemv(self, other, output, *bias_, alpha, beta, GemmEpilogue::Bias)) {
+    return output;
+  }
+  if (prefer_metal() && try_mpp_gemm(self, other, output, *bias_, alpha, beta)) {
     return output;
   }
 
@@ -1482,6 +1496,9 @@ static Tensor& bmm_out_mps_impl(const Tensor& batch1, const Tensor& batch2, Tens
     return result;
   }
   check_matmul_dtype(batch1.scalar_type(), "bmm");
+  if (prefer_metal() && try_mpp_gemm(batch1, batch2, result)) {
+    return result;
+  }
 
   if (c10::isIntegralType(batch1.scalar_type(), true)) {
     return do_metal_bmm(batch1, batch2, result);

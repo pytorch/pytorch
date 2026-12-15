@@ -59,27 +59,17 @@ C10_METAL_CONSTEXPR int32_t kMppGemmMaxOvershoot =
 // Tiling knobs of operations/GemmHeuristics.cpp.
 // The smallest Ultra GPU.
 C10_METAL_CONSTEXPR int32_t kMppGemmUltraCores = 60;
-// System-level cache scales roughly at 1 MB per GPU core.
-C10_METAL_CONSTEXPR int64_t kMppGemmCacheBytesPerCore = 1 << 20;
 // Side of a tensor unit's block and MPP's shortest K step.
 C10_METAL_CONSTEXPR int32_t kMppGemmUnit = 16;
 // MPP blocks have sides of half units.
 C10_METAL_CONSTEXPR int32_t kMppGemmHalfUnit = kMppGemmUnit / 2;
 // Longest side of a simdgroup's block.
 C10_METAL_CONSTEXPR int32_t kMppGemmBlock = 2 * kMppGemmUnit;
-// Simdgroups of a tile along M and N.
-C10_METAL_CONSTEXPR int32_t kMppGemmTileSimdgroups = 4;
 // Tiles along a side of an uber tile.
 C10_METAL_CONSTEXPR int32_t kMppGemmUberTile = 2;
 // Threadgroups one K is split across at most.
 C10_METAL_CONSTEXPR int32_t kMppGemmMaxSplits = 8;
-// Tiles per core of a grid that fills the GPU.
-C10_METAL_CONSTEXPR int32_t kMppGemmFullGridPerCore = 4;
-// Simdgroups per core that hide memory latency.
-C10_METAL_CONSTEXPR int32_t kMppGemmLatencySimdgroupsPerCore = 8;
-// fp32 takes this many times more of them.
-C10_METAL_CONSTEXPR int32_t kMppGemmFp32LatencyScale = 4;
-// K groups a tile doubles up to to reach them.
+// K groups a tile doubles up to to hide memory latency.
 C10_METAL_CONSTEXPR int32_t kMppGemmLatencyGroups = 4;
 // Simdgroups of a tile that doubling stops at.
 C10_METAL_CONSTEXPR int32_t kMppGemmMaxGroupsPerTile = 8;
@@ -87,11 +77,8 @@ C10_METAL_CONSTEXPR int32_t kMppGemmMaxGroupsPerTile = 8;
 C10_METAL_CONSTEXPR int32_t kMppGemmPaceEvery = 4;
 // Tallest C whose row-major B tiles pace with barriers.
 C10_METAL_CONSTEXPR int32_t kMppGemmBarrierPaceMaxM = 128;
-// Shortest K step the stepped kernels are built with.
+// Shortest K step the stepped kernels are built with, which short splits take.
 C10_METAL_CONSTEXPR int32_t kMppGemmMinStep = 32;
-// Operand bytes along K of a step, and of a long one.
-C10_METAL_CONSTEXPR int32_t kMppGemmStepBytes = 64;
-C10_METAL_CONSTEXPR int32_t kMppGemmLongStepBytes = 128;
 // Units of K from which a split takes long steps.
 C10_METAL_CONSTEXPR int32_t kMppGemmLongStepUnits = 4;
 // Most units of K a K group of a thin product steps by.
@@ -104,6 +91,8 @@ C10_METAL_CONSTEXPR int32_t kMppGemmThinLongSide = 16384;
 C10_METAL_CONSTEXPR int32_t kMppGemmThinSimdgroups = 2;
 // Simdgroups per core from which a thin grid caps its K groups.
 C10_METAL_CONSTEXPR int32_t kMppGemmThinBusySimdgroupsPerCore = 2;
+// And up to which it does.
+C10_METAL_CONSTEXPR int32_t kMppGemmThinCappedSimdgroupsPerCore = 64;
 // Tiles along a side an Ultra keeps when it widens tiles.
 C10_METAL_CONSTEXPR int32_t kMppGemmUltraMinTiles = 64;
 // Longest K of a threadgroup on an Ultra, and with a column-major A.
