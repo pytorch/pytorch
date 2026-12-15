@@ -2175,6 +2175,27 @@ class TestBlackwellAutoWSConfigs(TestCase):
                                 + heuristic.blackwell_persistent_addmm_configs,
                             )
 
+    @parametrize(
+        "heuristic_cls",
+        (
+            CUDABlackwellPersistentTMATemplateConfigHeuristic,
+            CUDABlackwellAddmmPersistentTMATemplateConfigHeuristic,
+        ),
+    )
+    def test_autows_configs_use_separate_epilogue_store(self, heuristic_cls):
+        # Only the 256x256 ES8 DP2 addmm config keeps SES off (pending Triton fix).
+        configs = heuristic_cls()._generate_autows_configs()
+        without_ses = [
+            (cfg.block_m, cfg.block_n, cfg.epilogue_subtile, cfg.data_partition_factor)
+            for cfg in configs
+            if not cfg.separate_epilogue_store
+        ]
+        if heuristic_cls is CUDABlackwellAddmmPersistentTMATemplateConfigHeuristic:
+            self.assertEqual(without_ses, [(256, 256, 8, 2)])
+        else:
+            self.assertEqual(without_ses, [])
+        self.assertEqual(len(configs), len({repr(cfg) for cfg in configs}))
+
     @parametrize("global_meta_ws", (False, True))
     def test_global_meta_ws_disables_flatten(self, global_meta_ws):
         # Triton's Meta WS knob rewrites every WS kernel, so configs with
