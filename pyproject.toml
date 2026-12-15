@@ -427,8 +427,6 @@ license-files = [
     "third_party/mslk/external/composable_kernel/LICENSE",
     "third_party/mslk/external/cutlass/LICENSE.txt",
     "third_party/mslk/mslk/attention/flash_attn/LICENSE",
-    "third_party/nccl_ep/LICENSE.txt",
-    "third_party/nccl_ep/ThirdPartyNotices.txt",
     "third_party/nlohmann/LICENSE.MIT",
     "third_party/oneDNN/LICENSE",
     "third_party/oneDNN/third_party/ittnotify/LICENSE.BSD",
