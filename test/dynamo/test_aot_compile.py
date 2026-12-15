@@ -902,29 +902,6 @@ def _set_pooling(mode):
         GLOBAL_POOLING_CONFIG["pooling"] = old
 
 
-class CountedKey:
-    # Hashes into `name`'s slot and answers False to the first `misses`
-    # comparisons a lookup of `name` makes against it, so a guard on `name`
-    # misses the global that many times and finds it after: one way a live guard
-    # tree can reject a call in the dispatch scan and accept it on the re-check.
-    # Which operand the dict puts on the left does not matter: str.__eq__
-    # returns NotImplemented for a non-str, so this __eq__ runs either way. A
-    # lookup that misses fails the tree wherever it sits, so each check() the
-    # tree makes consumes exactly one miss however many guards read `name`.
-    def __init__(self, name, misses):
-        self.name = name
-        self.compares, self.misses = 0, misses
-
-    def __hash__(self):
-        return hash(self.name)
-
-    def __eq__(self, other):
-        if other is self:
-            return True
-        self.compares += 1
-        return self.compares > self.misses
-
-
 AOT_BRANCH_SCALE = 3.0
 
 _ACCEPTED_IN_THE_REPORT = "<guards did not accept this call in dispatch and accepted it here: a guard that does not answer consistently, or guarded state that changed between those evaluations>"
@@ -3319,22 +3296,6 @@ from user code:
         self.assertIn("[0]'s guard check raised while checking this call", lines[4])
         self.assertIn("Add a ModelInput covering this call", lines[5])
 
-    def _install_global_probe(self, name, misses):
-        # Re-keys this module's global `name` under a CountedKey. Both cleanups
-        # are registered before the dict is touched, so an interrupt anywhere
-        # leaves the name restored. addCleanup is LIFO, so the probe is popped
-        # first and the name re-inserted second; reversed, the re-insert would
-        # find the probe by __eq__ and store under it, and the pop would then
-        # drop the name for good. Call _hide_leaked_dynamo_globals before this,
-        # never after: its sweep calls str methods on every key of this dict.
-        g = globals()
-        probe, saved = CountedKey(name, misses), g[name]
-        self.addCleanup(g.__setitem__, name, saved)
-        self.addCleanup(g.pop, probe, None)
-        del g[name]
-        g[probe] = saved
-        return probe, saved
-
     def test_module_dispatch_evaluates_a_matching_tree_once(self):
         # The scan calls the matching result's _serve rather than the result,
         # whose __call__ would evaluate the guards that just passed a second time.
@@ -3656,15 +3617,22 @@ from user code:
         return model, x
 
     def _rescued_by_the_recheck(self, model, x):
-        # [1]'s guard on AOT_BRANCH_SCALE misses the global once and finds it on
-        # the next lookup, so the scan rejects [1] and the re-check accepts it:
-        # the call is served [1]'s graph at the cost of one more check() of its
-        # tree.
-        _, saved = self._install_global_probe("AOT_BRANCH_SCALE", misses=1)
+        # [1]'s first check() answers False without running the tree, as the
+        # dict-tag fast path does, and every later one runs the real tree, so
+        # the scan rejects [1] and the re-check accepts it: the call is served
+        # [1]'s graph at the cost of one more check() of its tree. Stubbed
+        # rather than forced through this module's globals, where any other
+        # reader of the name could absorb the forced miss before the scan.
         manager = model.forward.compiled_results[1]._artifacts.guard_manager
-        with patch.object(manager, "check", wraps=manager.check) as check:
+        real_check, answers = manager.check, []
+
+        def rejects_the_scan(*args, **kwargs):
+            answers.append(None)
+            return len(answers) > 1 and real_check(*args, **kwargs)
+
+        with patch.object(manager, "check", side_effect=rejects_the_scan) as check:
             out = model(x, 1)
-        self.assertEqual(out, x * saved)
+        self.assertEqual(out, x * AOT_BRANCH_SCALE)
         self.assertEqual(check.call_count, 2)
 
     def test_module_dispatch_serves_a_call_the_guard_tree_accepts(self):
@@ -3905,23 +3873,19 @@ from user code:
             self.assertEqual(loaded(x), x * 3)
 
     def test_no_match_message_when_a_guard_answers_inconsistently(self):
-        # Both dispatch passes ran [1]'s whole tree and both rejected the call,
-        # so an accept while the report asks why contradicts them rather than
-        # correcting them. The guards the tree just passed cannot be quoted as
-        # the reason the call was refused, so GuardDebugInfo.result decides what
-        # the entry says.
+        # Both dispatch passes rejected [1], so an accept while the report asks
+        # why contradicts them rather than correcting them. The guards the tree
+        # just passed cannot be quoted as the reason the call was refused, so
+        # GuardDebugInfo.result decides what the entry says. Both rejections are
+        # stubbed (see _rescued_by_the_recheck); the report's check_verbose runs
+        # the real tree, which accepts.
         model, x = self._aot_compile_mode_branches()
-        probe, _ = self._install_global_probe("AOT_BRANCH_SCALE", misses=2)
-        with self.assertRaises(RuntimeError) as ctx:
-            model(x, 1)
+        manager = model.forward.compiled_results[1]._artifacts.guard_manager
+        with patch.object(manager, "check", return_value=False) as check:
+            with self.assertRaises(RuntimeError) as ctx:
+                model(x, 1)
         message = str(ctx.exception)
-        # Two rejections in dispatch, then the report's accept: one lookup per
-        # evaluation, since one DictGetItemGuardAccessor is rooted at the global.
-        # That accessor skips the lookup on a check() whose manager's dict tag
-        # matches (matches_dict_tag in guards.cpp, under any config); the probe's
-        # pop/insert bumped this module dict's version past the tag the manager
-        # holds, so no evaluation skips it.
-        self.assertEqual(probe.compares, 3)
+        self.assertEqual(check.call_count, 2)
         self.assertIn(f"  [1] {_ACCEPTED_IN_THE_REPORT}", message)
         # One entry line per result: the explanation is all [1] contributes, so
         # no blank "  [1] " line follows it from an accept's empty verbose parts.
@@ -7606,11 +7570,11 @@ from user code:
         def rejects_the_scan(*args, **kwargs):
             # False without running the tree, which is what the fast path this
             # covers answers; every check() after the scan's runs the real tree,
-            # which the rebind above passes. Stubbed rather than forced with
-            # _install_global_probe, whose one miss is a budget ANY reader of the
-            # name spends: in whole-file order a reader that got there first left
-            # the scan accepting and the re-check pass, the thing under test,
-            # unexercised.
+            # which the rebind above passes. Stubbed rather than forced through
+            # this module's globals, where a forced miss is a budget ANY reader
+            # of the name spends: in whole-file order a reader that got there
+            # first left the scan accepting and the re-check pass, the thing
+            # under test, unexercised.
             answers.append(None)
             return len(answers) > 1 and real_check(*args, **kwargs)
 
