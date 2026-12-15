@@ -145,9 +145,8 @@ def blackwell_bmm_grid(*args, cdiv, max, min):
     # of inferring it from the output layout passed before ``meta``.
     # Flatten logical batches and matrix tiles into one global persistent queue.
     meta = args[-1]
-    # A dynamic batch or M has no constexpr; it is the rank-3 output's dim.
-    b = meta["BATCH_SIZE"] if "BATCH_SIZE" in meta else args[0]
-    m = meta["LOGICAL_M"] if "LOGICAL_M" in meta else args[1]
+    b = meta["BATCH_SIZE"]
+    m = meta["LOGICAL_M"]
     n = meta["LOGICAL_N"]
     grid_m = cdiv(m, meta["BLOCK_M"])
     if meta["TWO_CTAS"]:
@@ -209,9 +208,6 @@ BLACKWELL_BMM_MAX_AUTOTUNE_CONFIGS = (
     BlackwellBMMConfig(64, 64, 128, 5, 4),
     BlackwellBMMConfig(128, 128, 128, 3, 8),
     BlackwellBMMConfig(128, 256, 64, 4, 8),
-    # Offered only where paired CTAs run (Meta autoWS and a safe output).
-    BlackwellBMMConfig(128, 256, 64, 5, 8, two_ctas=True),
-    BlackwellBMMConfig(128, 128, 128, 4, 4, two_ctas=True),
 )
 
 

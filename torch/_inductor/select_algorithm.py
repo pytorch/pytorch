@@ -44,7 +44,7 @@ from torch.fx.experimental.symbolic_shapes import free_unbacked_symbols
 from torch.utils._filelock import FileLock
 from torch.utils._ordered_set import OrderedSet
 
-from ..utils._sympy.functions import CeilDiv, FloorDiv, Max, Min, ModularIndexing
+from ..utils._sympy.functions import CeilDiv, FloorDiv, Max, Min
 from ..utils._sympy.symbol import symbol_is_type, SymT
 from . import config, ir
 from .autotune_process import (
@@ -69,17 +69,13 @@ from .codegen.common import (
 from .codegen.simd import (
     BATCH_AXIS,
     BATCH_COLUMN_AXIS,
-    BATCH_MATRIX_AXIS,
-    batch_matrix_tiles,
     batch_reduction_partials,
     codegen_reduced_buffer,
     DerivedIterationRangesRoot,
     finished_after_kernel,
-    matrix_dependents,
     PARTIAL_REDUCTION_OPS,
     reduction_output_name,
     template_output_matrix,
-    template_output_size,
     template_reduction_axis,
 )
 from .codegen.simd_kernel_features import SIMDKernelFeatures
@@ -636,34 +632,6 @@ def tma_store_outputs_within_budget(
     return kept
 
 
-# The (batch, row, col) element of a batched template output, for comparing
-# loads generated over different index spaces.
-_TEMPLATE_ELEMENT = sympy.symbols(
-    "element_batch element_row element_col", integer=True, nonnegative=True
-)
-
-
-def row_tile_element(
-    index: sympy.Expr, tile_syms: Sequence[sympy.Symbol], rows_per_batch: int
-) -> sympy.Expr | None:
-    """index, over a row pass's (B * M rows, N cols) tile roots tile_syms, as
-    a function of the batched output element, or None if it isn't one."""
-    batch, row, col = _TEMPLATE_ELEMENT
-    element = index.xreplace(
-        {tile_syms[0]: batch * rows_per_batch + row, tile_syms[1]: col}
-    )
-    return element if element.free_symbols <= OrderedSet(_TEMPLATE_ELEMENT) else None
-
-
-def same_template_element(
-    a: sympy.Expr, b: sympy.Expr, sizes: Sequence[sympy.Expr]
-) -> bool:
-    """Whether element indices a and b agree on every element of a batched
-    output of shape sizes."""
-    ranges = dict(zip(_TEMPLATE_ELEMENT, sizes))
-    return V.graph.sizevars.simplify_with_ranges(a - b, ranges) == 0
-
-
 class TritonTemplateKernel(TritonKernel):
     """
     A specialized kernel class for Triton templates that handles code generation
@@ -856,9 +824,6 @@ class TritonTemplateKernel(TritonKernel):
         # codegen_batch_reduction_epilogue.
         self.batch_loops: dict[int, tuple[tuple[str, str], tuple[str, ...]]] = {}
         self.output_index_symbols: dict[int, list[sympy.Symbol]] = {}
-        # Loads of the current subgraph's epilogue nodes over the template's
-        # own indices: buffer -> [(output element index, value)].
-        self._template_loads: dict[str, list[tuple[sympy.Expr, CSEVariable]]] = {}
         # Lines emitted before the template's persistent loop.
         self.epilogue_loop_init_lines = IndentedBuffer()
         # Reductions fused into the epilogue as per-tile partials, which the
@@ -870,21 +835,6 @@ class TritonTemplateKernel(TritonKernel):
         # store. See _tile_tma_store.
         self._tile_tma_store_ctx: (
             tuple[list[sympy.Symbol], list[sympy.Expr], tuple[int, int], int | None]
-            | None
-        ) = None
-        # In a row reduction pass with tma_load_epilogue_inputs: the tile's
-        # index symbols, origin in the [B * M, N] view of the output, origin
-        # within a batch (None unless batched), rows per batch and tile shape.
-        # Unlike stores, loads also cover batched and partial tiles, as rows a
-        # tile doesn't own are masked out. See _tile_tma_load.
-        self._tile_tma_load_ctx: (
-            tuple[
-                list[sympy.Symbol],
-                tuple[sympy.Expr, sympy.Expr],
-                tuple[sympy.Expr, sympy.Expr] | None,
-                int | None,
-                tuple[int, int],
-            ]
             | None
         ) = None
         # Epilogue nodes codegen'd after the kernel call instead of fused into it.
@@ -1972,13 +1922,10 @@ class TritonTemplateKernel(TritonKernel):
     def _config_supports_reduction_epilogue(self) -> bool:
         """Whether this config may host a reduction epilogue."""
         return not (
-            # Automatic warp specialization's data partitioning is untested
-            # with reduction epilogues.
+            # Automatic warp specialization's data partitioning and 2CTA are
+            # untested with reduction epilogues.
             self.meta.get("DATA_PARTITION_FACTOR", 1) > 1
-            # 2CTA is supported by the bmm template (the only one that sets
-            # LOGICAL_N): the phantom row tile a cluster adds stores no result
-            # or partial. The persistent TMA mm template hangs with one.
-            or (self.meta.get("TWO_CTAS", False) and "LOGICAL_N" not in self.meta)
+            or self.meta.get("TWO_CTAS", False)
             # The bmm template's rank-2 output path; untested.
             or self.meta.get("FLATTEN_OUTPUT", False)
         )
@@ -2700,80 +2647,20 @@ class TritonTemplateKernel(TritonKernel):
         full-tile outputs. Returns None to fall back to tl.load."""
         if name not in self.tma_load_epilogue_inputs:
             return None
-        access = self._tile_tma_load_descriptor(name, index, self.args.input(name))
-        ctx = self._tile_tma_load_ctx
+        access = self._tile_tma_descriptor(name, index, self.args.input(name))
+        ctx = self._tile_tma_store_ctx
         if access is None or ctx is None:
             return None
-        desc, offsets = access
+        desc, offsets, block = access
         line, dtype = f"{desc}.load([{offsets}])", V.graph.get_buffer(name).get_dtype()
+        if len(block) == 3:
+            line = f"tl.reshape({line}, [{ctx[2][0]}, {ctx[2][1]}])"
         if (
             dtype in (torch.float16, torch.bfloat16)
             and config.triton.codegen_upcast_to_fp32
         ):
             line, dtype = f"{line}.to(tl.float32)", torch.float32
-        return self.cse.generate(self.loads, line, dtype=dtype, shape=ctx[4])
-
-    def _tile_tma_load_descriptor(
-        self, name: str, index: sympy.Expr, var: str
-    ) -> tuple[str, str] | None:
-        """The rank-2 tensor descriptor of input name (kernel arg var) over the
-        row pass's tile, and its offsets. An input the size of the output is
-        read as its [B * M, N] view at the tile's flat origin: rows past a
-        batch's M read the next batch's, or TMA's zeros past the end, which the
-        row pass masks out. A row-major [M, N] input broadcast over the batches
-        is read at the tile's origin within its batch. None if index is
-        neither."""
-        ctx = self._tile_tma_load_ctx
-        if ctx is None:
-            return None
-        (x, r), flat, within, rows_per_batch, (rows, cols) = ctx
-        layout = V.graph.get_buffer(name).get_layout()
-        tile_index = index.xreplace(
-            {s: e.expr for s, e in self.range_tree_nodes.items()}
-        )
-        shape = [sympy_product(layout.size[:-1]), layout.size[-1]]
-        strides = [layout.stride[-2], layout.stride[-1]]
-        # A [B, M, N] input indexed by batch and row within it, e.g.
-        # 12288 * (x // 96) + 128 * ModularIndexing(x, 1, 96), is row-major in x.
-        flat_index = sympy.expand(
-            tile_index.replace(
-                lambda e: isinstance(e, ModularIndexing) and e.args[1] == 1,
-                lambda e: e.args[0] - e.args[2] * FloorDiv(e.args[0], e.args[2]),
-            )
-        )
-        if flat_index == sympy.expand(strides[0] * x + r):
-            origin = flat
-        elif (
-            within is not None
-            and len(layout.size) == 2
-            and V.graph.sizevars.statically_known_equals(layout.size[0], rows_per_batch)
-            and tile_index == strides[0] * ModularIndexing(x, 1, rows_per_batch) + r
-        ):
-            origin = within
-        else:
-            return None
-        if not all(self._tma_dim_fits_int32(name, size) for size in shape):
-            return None
-        offsets = ", ".join(
-            texpr(o) if self.index_dtype == "tl.int32" else f"({texpr(o)}).to(tl.int32)"
-            for o in origin
-        )
-        # Keyed apart from a template descriptor of the same arg, e.g. rank 3.
-        key = f"{var}:tile"
-        desc = self.prologue_cache.get(key)
-        if desc is None:
-            desc = f"tma_descriptor{next(self.block_ptr_id)}"
-            self.prologue.writeline(
-                DeferredLine(
-                    name,
-                    f"{desc} = tl.make_tensor_descriptor({var}, "
-                    f"shape={self.index_to_str(shape)}, strides={strides}, "
-                    f"block_shape=[{rows}, {cols}])",
-                )
-            )
-            self.prologue_cache[key] = desc
-        self._device_tma_buffers.add(name)
-        return desc, offsets
+        return self.cse.generate(self.loads, line, dtype=dtype, shape=ctx[2])
 
     def _tile_tma_descriptor(
         self, name: str, index: sympy.Expr, var: str
@@ -2802,8 +2689,8 @@ class TritonTemplateKernel(TritonKernel):
         if len(origin) == 3:
             # A batched tile is one batch's rows, which may end past the
             # batch's M. View the buffer as [B, M, N] with a (1, rows, cols)
-            # block, so TMA clips those rows at the batch boundary instead of
-            # writing the next batch's.
+            # block, so TMA clips (store) or zero-fills (load) those rows at
+            # the batch boundary instead of touching the next batch's.
             if rows_per_batch is None:
                 raise AssertionError("a batched tile origin needs rows_per_batch")
             sizevars = V.graph.sizevars
@@ -3067,7 +2954,7 @@ class TritonTemplateKernel(TritonKernel):
         epilogue's own, that a TMA load can read whole, with the bytes of their
         staged tile. Smaller inputs, e.g. a norm weight, keep tl.load."""
         staged = self._staged_tile_elems()
-        if staged is None:
+        if staged is None or self.meta.get("EPILOGUE_SUBTILE", 1) != 1:
             return []
         produced = OrderedSet(
             [self.output_node.get_name(), *template_node.get_buffer_names()]
@@ -3083,33 +2970,12 @@ class TritonTemplateKernel(TritonKernel):
                 if (
                     buf is not None
                     and not ir.is_unaligned(buf)
-                    and (
-                        self._is_full_tile_tma_layout(
-                            dep.name, layout := buf.get_layout()
-                        )
-                        or self._is_batch_broadcast_tma_layout(layout)
+                    and self._is_full_tile_tma_layout(
+                        dep.name, layout := buf.get_layout()
                     )
                 ):
                     inputs[dep.name] = staged * layout.dtype.itemsize
         return list(inputs.items())
-
-    def _is_batch_broadcast_tma_layout(self, layout: ir.Layout) -> bool:
-        """Whether layout is a static row-major [M, N] input broadcast over the
-        batches of a [B, M, N] output, which a rank-2 descriptor reads."""
-        size = self.output_node.get_size()
-        return (
-            len(size) == 3
-            and len(layout.size) == 2
-            and all(
-                isinstance(x, (int, sympy.Integer))
-                for x in (*size[1:], *layout.size, *layout.stride, layout.offset)
-            )
-            and list(layout.size) == list(size[1:])
-            and layout.offset == 0
-            and layout.stride[-1] == 1
-            and layout.stride[0] == layout.size[1]
-            and can_use_tma(output_layout=layout)
-        )
 
     def _is_full_tile_tma_layout(self, name: str, layout: ir.Layout) -> bool:
         """Whether a TMA descriptor can cover the buffer with this layout in
@@ -3231,9 +3097,8 @@ class TritonTemplateKernel(TritonKernel):
                 subgraph_name = self._get_store_output_subgraph_name(i)
                 with self.set_subgraph_body(subgraph_name):
                     nodes = self._epilogue_nodes_by_subgraph[i]
-                    partials = []
                     if any(node.is_reduction() for node in nodes):
-                        partials, after = finished_after_kernel(
+                        _, after = finished_after_kernel(
                             self.output_tiles[i][1], template_node.node, nodes
                         )
                         # Keep the nodes deferred from earlier subgraphs.
@@ -3254,14 +3119,8 @@ class TritonTemplateKernel(TritonKernel):
                     batch_columns = [
                         n for n in nodes if axes.get(n) == BATCH_COLUMN_AXIS
                     ]
-                    matrices = [n for n in nodes if axes.get(n) == BATCH_MATRIX_AXIS]
-                    matrices_in_tile = bool(matrices) and not any(
-                        n in partials for n in matrices
-                    )
                     nodes = [
-                        n
-                        for n in nodes
-                        if n not in columns + batches + batch_columns + matrices
+                        n for n in nodes if n not in columns + batches + batch_columns
                     ]
                     first_red = next(
                         (j for j, n in enumerate(nodes) if n.is_reduction()), len(nodes)
@@ -3276,33 +3135,13 @@ class TritonTemplateKernel(TritonKernel):
                             for j, n in enumerate(nodes)
                             if n.is_reduction() or n.group[1] == rows
                         )
-                    # Readers of matrix reductions finished in the tile run
-                    # after them.
-                    matrix_readers = (
-                        matrix_dependents(nodes[:first_red], matrices)
-                        if matrices_in_tile
-                        else []
-                    )
-                    self._template_loads = {}
-                    with self._recording_template_loads(i):
-                        for node in nodes[:first_red]:
-                            if node not in matrix_readers:
-                                node.codegen(
-                                    self.split_and_set_ranges(node.get_ranges())
-                                )
+                    for node in nodes[:first_red]:
+                        node.codegen(self.split_and_set_ranges(node.get_ranges()))
                     if batches:
                         self.codegen_batch_reduction_epilogue(batches, i)
                         # Its values have the template's symbolic shape, which
                         # the passes below restate as the concrete tile.
                         self.cse.invalidate(OrderedSet(self.cse.store_cache.values()))
-                    if matrices:
-                        self.codegen_batch_matrix_reduction_epilogue(
-                            matrices, i, matrices_in_tile
-                        )
-                        self.cse.invalidate(OrderedSet(self.cse.store_cache.values()))
-                        for node in matrix_readers:
-                            # pyrefly: ignore [missing-attribute]
-                            node.codegen(self.split_and_set_ranges(node.get_ranges()))
                     row_loads = {}
                     if first_red < len(nodes):
                         # Values the nodes before it computed from the stored
@@ -3404,19 +3243,18 @@ class TritonTemplateKernel(TritonKernel):
         partials after the kernel. Nodes run over the stored value with the
         template's own indices and mask, like pointwise epilogues."""
         (slot, last), val_shape = self.batch_loops[subgraph_idx]
-        origin, tile, _ = self.output_tiles[subgraph_idx]
-        two_ctas = bool(self.meta.get("TWO_CTAS", False))
-        partials = batch_reduction_partials(tile, self.output_node, two_ctas)
+        tile = self.output_tiles[subgraph_idx][1]
+        partials = batch_reduction_partials(tile, self.output_node)
         if partials is None:
             raise AssertionError(
                 f"batch sums have no partials layout for template tile {tile}"
             )
-        if self.meta.get("NUM_SMS") != get_num_sms(two_ctas=two_ctas):
+        if self.meta.get("NUM_SMS") != get_num_sms():
             raise AssertionError(
                 f"batch sums need the template's NUM_SMS ({self.meta.get('NUM_SMS')}) "
-                f"to match the device's SM count ({get_num_sms(two_ctas=two_ctas)})"
+                f"to match the device's SM count ({get_num_sms()})"
             )
-        m, n = map(int, self.output_node.get_size()[1:])
+        _, m, n = map(int, self.output_node.get_size())
         batch, row, col = self.output_index_symbols[subgraph_idx]
         stored: list[str] = []
         for node in nodes:
@@ -3450,14 +3288,11 @@ class TritonTemplateKernel(TritonKernel):
                     )
                 )
                 indexing = self.indexing(index, block_ptr=False)
-                # The phantom row tile a 2-CTA cluster adds to an odd count
-                # shares its partner's slot; it holds none of the batch.
-                mask = f"({last}) & ({origin[1]} < {m})"
+                mask = f"({last})"
                 if indexing.mask_str != "None":
                     mask = f"{indexing.mask_str} & {mask}"
                 self.stores.writeline(
-                    f"tl.store(({ws_ptr} + {self.index_to_str(offset)})"
-                    f".to(tl.pointer_type(tl.float32)) + "
+                    f"tl.store(({ws_ptr} + {offset}).to(tl.pointer_type(tl.float32)) + "
                     f"{m * n} * ({slot}) + {indexing.index_str}, {acc}, {mask})"
                 )
 
@@ -3466,175 +3301,6 @@ class TritonTemplateKernel(TritonKernel):
             ):
                 unsplit.codegen([index_vars, [batch]])
         # The sums are only complete after the kernel.
-        for name in stored:
-            self.cse.store_cache.pop(name, None)
-
-    def _template_element_index(
-        self, index: sympy.Expr, subgraph_idx: int
-    ) -> sympy.Expr | None:
-        """index, over the template's own range trees, as a function of the
-        batched output element (_TEMPLATE_ELEMENT), or None if it isn't one."""
-        if (out_syms := self.output_index_symbols.get(subgraph_idx)) is None:
-            return None
-
-        def to_roots(expr):
-            for _ in range(4):
-                exprs = {
-                    sym: entry.expr
-                    for sym in expr.free_symbols
-                    if (entry := self.range_tree_nodes.get(sym)) is not None
-                    and entry.expr != sym
-                }
-                if not exprs:
-                    break
-                expr = expr.xreplace(exprs)
-            return expr
-
-        dims = [to_roots(sym) for sym in out_syms]
-        if (
-            all(isinstance(d, sympy.Symbol) for d in dims)
-            and len(OrderedSet(dims)) == 3
-            and self.range_trees[0].index_sym() in dims
-        ):
-            # One range tree per output dim, as for TMA stores.
-            subs = dict(zip(dims, _TEMPLATE_ELEMENT))
-        else:
-            # One range tree over the contiguous output (xindex); the output
-            # symbols are then the template's own index variables.
-            strides = ir.FlexibleLayout.contiguous_strides(self.output_node.get_size())
-            subs = {
-                self.range_trees[0].index_sym(): sympy_dot(_TEMPLATE_ELEMENT, strides)
-            }
-        expr = to_roots(index).xreplace(subs)
-        return expr if expr.free_symbols <= OrderedSet(_TEMPLATE_ELEMENT) else None
-
-    @contextlib.contextmanager
-    def _recording_template_loads(self, subgraph_idx: int):
-        """Record the loads of the epilogue nodes generated over the template's
-        own indices by the output element they load, so the tile reduction pass
-        can reuse them. See codegen_tile_reduction_epilogue."""
-        load = self.load
-
-        def recording_load(name, index):
-            var = load(name, index)
-            # A load under a mask (e.g. one branch of a cat) is only valid
-            # where that mask holds, so don't record it.
-            if self._load_mask is not None:
-                return var
-            element = self._template_element_index(index, subgraph_idx)
-            if element is not None and var.shape is not None:
-                self._template_loads.setdefault(name, []).append((element, var))
-            return var
-
-        with patch.object(self, "load", recording_load):
-            yield
-
-    def codegen_batch_matrix_reduction_epilogue(
-        self, nodes, subgraph_idx: int, in_tile: bool
-    ) -> None:
-        """Codegen reductions over the M and N dims of a (B, M, N) output, one
-        result per batch. Each (sub)tile reduces its in-range elements to one
-        fp32 value. When in_tile (a tile holds a batch's whole matrix, see
-        finished_after_kernel), that is the result: it is stored, and nodes
-        generated after it (e.g. RMSNorm's normalize) read it in place.
-        Otherwise it is a partial, stored at its tile index within the batch,
-        which the wrapper reduces after the kernel.
-        Nodes run over the stored value with the template's own indices and
-        mask, like pointwise epilogues."""
-        origin, tile_shape, _ = self.output_tiles[subgraph_idx]
-        rows, cols, _ = tile_shape
-        b, *mn = template_output_size(self.output_node)
-        m, n = map(int, mn)
-        tiles = batch_matrix_tiles(tile_shape, self.output_node)
-        batch_origin, row_origin, col_origin = origin
-        tile_index = (
-            f"(({row_origin} // {rows}) * {ceildiv(n, cols)} + {col_origin} // {cols})"
-        )
-        # Subtiles past N, and the phantom row tile a 2-CTA cluster adds when a
-        # batch has an odd number of row tiles, hold none of the matrix: their
-        # value is the identity, and their slot isn't theirs.
-        in_matrix = f"({col_origin} < {n}) & ({row_origin} < {m})"
-        batch, row, col = self.output_index_symbols[subgraph_idx]
-        stored: list[str] = []
-        for node in nodes:
-            unsplit = node.unsplit_reduction()
-            _, reduced = unsplit.get_ranges()
-            index_vars = [row * n + col] if len(reduced) == 1 else [row, col]
-
-            def reduction(dtype, src_dtype, reduction_type, value):
-                # Rows past the batch's M and columns past N aren't its elements.
-                tile = self.cse.generate(
-                    self.compute,
-                    f"tl.reshape({value}.to(tl.float32), ({rows}, {cols}))",
-                    dtype=torch.float32,
-                    shape=(str(rows), str(cols)),
-                )
-                in_range = (
-                    f"(({row_origin} + tl.arange(0, {rows}))[:, None] < {m}) & "
-                    f"(({col_origin} + tl.arange(0, {cols}))[None, :] < {n})"
-                )
-                identity, combine = {
-                    "sum": ("0.0", "tl.sum"),
-                    "max": ('float("-inf")', "tl.max"),
-                    "min": ('float("inf")', "tl.min"),
-                }[reduction_type]
-                return self.cse.generate(
-                    self.compute,
-                    f"{combine}(tl.where({in_range}, {tile}, {identity}))",
-                    dtype=torch.float32,
-                    shape=(),
-                )
-
-            def store_reduction(name, index, value, node=node, unsplit=unsplit):
-                if in_tile:
-                    name = reduction_output_name(node)
-                    buffer = V.graph.get_buffer(name)
-                    dtype = buffer.get_dtype()
-                    result = self.cse.generate(
-                        self.compute,
-                        f"{value}.to({triton_type(dtype)})",
-                        dtype=dtype,
-                        shape=(),
-                    )
-                    size = buffer.get_size()
-                    offset = buffer.get_layout().make_indexer()(
-                        [batch_origin, *[sympy.S.Zero] * (len(size) - 1)]
-                    )
-                    self.stores.writeline(
-                        DeferredLine(
-                            name,
-                            f"tl.store({self.args.output(name)} + {texpr(offset)}, "
-                            f"{result}, {in_matrix})",
-                        )
-                    )
-                    self.cse.store_cache[name] = result
-                    return
-                stored.append(name)
-                ws_ptr, offset = self._reduction_workspace(
-                    tiles * b * torch.float32.itemsize
-                )
-                self.partial_reductions.append(
-                    _PartialReduction(
-                        node,
-                        reduction_output_name(node),
-                        PARTIAL_REDUCTION_OPS[unsplit.node.get_reduction_type()],
-                        offset,
-                        tiles,
-                        b,
-                    )
-                )
-                self.stores.writeline(
-                    f"tl.store(({ws_ptr} + {self.index_to_str(offset)})"
-                    f".to(tl.pointer_type(tl.float32)) + "
-                    f"{self.index_to_str(b)} * {tile_index} + {batch_origin}, "
-                    f"{value}, {in_matrix})"
-                )
-
-            with patch.multiple(
-                self, reduction=reduction, store_reduction=store_reduction
-            ):
-                unsplit.codegen([[batch], index_vars])
-        # The results are only complete after the kernel.
         for name in stored:
             self.cse.store_cache.pop(name, None)
 
@@ -3676,8 +3342,7 @@ class TritonTemplateKernel(TritonKernel):
             # rows, so rows past M are masked rather than read as the next
             # batch's, and a row tile's partial index counts tiles per batch.
             batch, row = origin[:2]
-            batches, rows_per_batch = template_output_size(self.output_node)[:2]
-            rows_per_batch = int(rows_per_batch)
+            batches, rows_per_batch = map(int, self.output_node.get_size()[:2])
             row_tiles = ceildiv(rows_per_batch, rows)
             row = batch * rows_per_batch + row
             row_bound = (batch + 1) * rows_per_batch
@@ -3697,8 +3362,7 @@ class TritonTemplateKernel(TritonKernel):
             sizes, offsets, bounds = (cols, rows), (col, row), (n, row_bound)
         if per_batch:
             batch, row = origin[:2]
-            batches, rows_per_batch = template_output_size(self.output_node)[:2]
-            rows_per_batch = int(rows_per_batch)
+            batches, rows_per_batch = map(int, self.output_node.get_size()[:2])
             numels = {"x": batches * n, "r0_": rows_per_batch}
             offsets = (batch * n + col, row)
             bounds = ((batch + 1) * n, rows_per_batch)
@@ -3797,35 +3461,6 @@ class TritonTemplateKernel(TritonKernel):
         tile_loads: dict[tuple[str, sympy.Expr], CSEVariable] = {}
         load = self.load
 
-        def reuse_template_load(name, key):
-            # The row pass of a batched output reloads elements that epilogue
-            # nodes before it loaded over the template's own indices; reuse
-            # those, restated as the tile, rather than hold both in registers.
-            # Masked-out lanes may differ, but reductions and stores mask them.
-            if columns or per_batch or len(origin) != 3:
-                return None
-            element = row_tile_element(key, tile_syms, rows_per_batch)
-            if element is None:
-                return None
-            sizes = template_output_size(self.output_node)
-            for recorded, var in self._template_loads.get(name, ()):
-                if var.shape is None or not same_template_element(
-                    element, recorded, sizes
-                ):
-                    continue
-                shape = tuple(
-                    "1" if str(d) == "1" else str(size)
-                    for d, size in zip(var.shape[-2:], (rows, cols))
-                )
-                return self.cse.generate(
-                    self.loads,
-                    f"tl.reshape({var}, ({', '.join(shape)}))",
-                    bounds=var.bounds,
-                    dtype=var.dtype,
-                    shape=shape,
-                )
-            return None
-
         def tile_load(record, name, index):
             # A load under a mask (e.g. one branch of a cat) is only valid
             # where that mask holds, so neither record nor reuse it.
@@ -3843,10 +3478,8 @@ class TritonTemplateKernel(TritonKernel):
                         dtype=v.dtype,
                         shape=shape,
                     )
-            var = (
-                reuse_template_load(name, key)
-                or (None if columns else self._tile_tma_load(name, index))
-                or load(name, index)
+            var = (None if columns else self._tile_tma_load(name, index)) or load(
+                name, index
             )
             if record:
                 tile_loads[(name, key)] = var
@@ -3863,19 +3496,11 @@ class TritonTemplateKernel(TritonKernel):
                 (rows, cols),
                 rows_per_batch,
             )
-            if self.tma_store and not partial and subtiles == 1
+            if (self.tma_store or self.tma_load_epilogue_inputs)
+            and not partial
+            and subtiles == 1
             else None
         )
-        tile_tma_load_ctx = None
-        if self.tma_load_epilogue_inputs and not (columns or per_batch):
-            within = origin[1:] if len(origin) == 3 else None
-            tile_tma_load_ctx = (
-                tile_syms,
-                offsets,
-                within,
-                rows_per_batch,
-                (rows, cols),
-            )
         with (
             self.use_range_trees(range_trees),
             patch.object(self.cse, "store_cache", store_cache),
@@ -3892,7 +3517,6 @@ class TritonTemplateKernel(TritonKernel):
                 tma_store=False,
                 tma_load_for_template_epilogue=False,
                 _tile_tma_store_ctx=tile_tma_store_ctx,
-                _tile_tma_load_ctx=tile_tma_load_ctx,
             ),
         ):
             for tree in range_trees:
@@ -4533,6 +4157,7 @@ class GeneratedCodeCache:
         num_consumer_groups: int,
         num_buffers_warp_spec: int,
         kwargs: dict[str, Any],
+        index_dtype: str,
         hint_override: int | None = None,
         triton_meta: TritonMeta | None = None,
     ) -> str | None:
@@ -4609,6 +4234,8 @@ class GeneratedCodeCache:
                 "tma_load_for_template_epilogue": tma_load_for_template_epilogue,
                 "transpose_discontiguous_tensor_descriptors_override": transpose_discontiguous_tensor_descriptors_override,
                 "kwargs": kwargs,
+                # Chosen from size hints, which the symbolic layouts above do not capture.
+                "index_dtype": index_dtype,
                 "hint_override": hint_override,
                 "emulate_precision_casts": config.emulate_precision_casts,
                 "triton_meta": triton_meta,
@@ -4748,6 +4375,21 @@ class TritonTemplate(KernelTemplate):
             and torch._inductor.config.enable_caching_generated_triton_templates
         )
 
+        fake_out = ir.Buffer(name="buf_out", layout=layout)
+        kernel_name = f"triton_{self.name}"
+
+        numel = sympy_product(layout.size)
+        buffers = itertools.chain(
+            input_nodes,
+            template_subgraph_index_dtype_nodes(subgraphs),
+            (fake_out,),
+        )
+
+        if TritonScheduling.can_use_32bit_indexing(numel, buffers):
+            index_dtype = "tl.int32"
+        else:
+            index_dtype = "tl.int64"
+
         cache_key = None
         if caching_enabled:
             cache_key = self._generated_code_cache.make_key(
@@ -4768,6 +4410,7 @@ class TritonTemplate(KernelTemplate):
                 num_consumer_groups,
                 num_buffers_warp_spec,
                 kwargs,
+                index_dtype,
                 hint_override,
                 triton_meta,
             )
@@ -4778,21 +4421,6 @@ class TritonTemplate(KernelTemplate):
 
         for name, val in kwargs.items():
             defines.write(f"{name} : tl.constexpr = {val}\n")
-
-        fake_out = ir.Buffer(name="buf_out", layout=layout)
-        kernel_name = f"triton_{self.name}"
-
-        numel = sympy_product(layout.size)
-        buffers = itertools.chain(
-            input_nodes,
-            template_subgraph_index_dtype_nodes(subgraphs),
-            (fake_out,),
-        )
-
-        if TritonScheduling.can_use_32bit_indexing(numel, buffers):
-            index_dtype = "tl.int32"
-        else:
-            index_dtype = "tl.int64"
 
         # Add index dtype to defines so it's available in the template
         defines.write(f"INDEX_DTYPE : tl.constexpr = {index_dtype}\n")
@@ -5221,7 +4849,6 @@ class TritonTemplate(KernelTemplate):
             ),
             hint_override=hint_override,
             output_tile=result.output_tile,
-            output_two_ctas=bool(result.kernel_options["meta"].get("TWO_CTAS", False)),
         )
 
 
@@ -5368,7 +4995,6 @@ class TritonTemplateCaller(ir.TritonTemplateCallerBase):
         store_output_fusion_allowed_inputs: OrderedSet[str] | None = None,
         hint_override: int | None = None,
         output_tile: tuple[int, int, int] | None = None,
-        output_two_ctas: bool = False,
     ) -> None:
         super().__init__(name, input_nodes, layout, description)
         self.make_kernel_render = make_kernel_render
@@ -5397,7 +5023,6 @@ class TritonTemplateCaller(ir.TritonTemplateCallerBase):
         )
         self.hint_override = hint_override
         self.output_tile = output_tile
-        self.output_two_ctas = output_two_ctas
 
         self.n_regs = None
 
@@ -5446,7 +5071,6 @@ class TritonTemplateCaller(ir.TritonTemplateCallerBase):
                 self.store_output_fusion_allowed_inputs
             ),
             output_tile=self.output_tile,
-            output_two_ctas=self.output_two_ctas,
         )
         # Pass KTC annotation to the buffer for encoding
         if "ktc" in self.annotations:
@@ -7233,14 +6857,14 @@ class AlgorithmSelectorCache(PersistentCache):
                 current_size = base.untyped_storage().size() // base.element_size()
                 if needed_size > current_size:
                     # Create a new base tensor with sufficient storage
-                    if base.dtype == torch.float4_e2m1fn_x2:
+                    if base.dtype in (torch.float4_e2m1fn_x2, torch.float6_e2m3fn_x4):
                         new_base = torch.randint(
                             0,
                             256,
-                            (needed_size,),
+                            (needed_size * base.element_size(),),
                             dtype=torch.uint8,
                             device=base.device,
-                        ).view(torch.float4_e2m1fn_x2)
+                        ).view(base.dtype)
                     else:
                         new_base = torch.randn(
                             needed_size,
@@ -7275,14 +6899,14 @@ class AlgorithmSelectorCache(PersistentCache):
 
         if needed_out_size > current_out_size:
             # Create a new base tensor with sufficient storage
-            if out_base.dtype == torch.float4_e2m1fn_x2:
+            if out_base.dtype in (torch.float4_e2m1fn_x2, torch.float6_e2m3fn_x4):
                 new_out_base = torch.randint(
                     0,
                     256,
-                    (needed_out_size,),
+                    (needed_out_size * out_base.element_size(),),
                     dtype=torch.uint8,
                     device=out_base.device,
-                ).view(torch.float4_e2m1fn_x2)
+                ).view(out_base.dtype)
             else:
                 new_out_base = torch.randn(
                     needed_out_size,

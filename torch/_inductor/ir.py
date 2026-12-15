@@ -149,6 +149,7 @@ if TYPE_CHECKING:
     from torch.fx.node import Argument
     from torch.types import IntLikeType
 
+    from .codegen.cpp_template import CppTemplate
     from .codegen.cutlass.template import CUTLASSTemplate
     from .codegen.wrapper import PythonWrapperCodegen
     from .graph import GraphLowering
@@ -1746,19 +1747,26 @@ class Reduction(Loops):
             if split == 1:
                 # No need to split.
                 return ReductionHint.INNER, split
-            if input_node is not None and isinstance(input_node, TensorBox):
+            # The reuse loader requires statically proven unit output ranges,
+            # not merely an optimization hint of 1.
+            if (
+                input_node is not None
+                and isinstance(input_node, TensorBox)
+                and all(V.graph.sizevars.statically_known_equals(r, 1) for r in ranges)
+            ):
                 with patch.object(FlexibleLayout, "allow_indexing", True):
                     (
                         new_ranges,
                         new_reduction_ranges,
                     ) = extract_input_node_reduction_ranges(input_node)
                 if new_ranges is not None and new_reduction_ranges is not None:
-                    extracted_numel_hint = (
-                        V.graph.sizevars.replace_backed_symbols_with_hints(
-                            sympy_product(new_ranges + new_reduction_ranges)
-                        )
-                    )
-                    if reduction_numel_hint == extracted_numel_hint:
+                    extracted_numel = sympy_product(new_ranges + new_reduction_ranges)
+                    # Reuse changes iteration-space indexing; equal optimization
+                    # hints cannot prove equal extents. A hint-only choice would
+                    # need a guard, so require static equality to keep reuse guardless.
+                    if V.graph.sizevars.statically_known_equals(
+                        reduction_numel, extracted_numel
+                    ):
                         log.debug(
                             "Use previous IRNode's range and reduction_ranges instead of split. "
                             "current ranges: %s, current reduction ranges: %s, current split: %d, "
@@ -2559,9 +2567,11 @@ class Reduction(Loops):
         new_ranges: Sequence[Integer],
         new_reduction_ranges: Sequence[Integer],
     ) -> Callable[[Sequence[Expr], Sequence[Expr]], OpsValue]:
-        if not all(r == 1 for r in original_ranges):
+        if not all(
+            V.graph.sizevars.statically_known_equals(r, 1) for r in original_ranges
+        ):
             raise AssertionError(
-                f"Only enabled for numel_hint == 1, found {original_ranges=}"
+                f"Only enabled for statically unit output ranges, found {original_ranges=}"
             )
         reindex = View.dynamic_reshape_indexer(
             original_reduction_ranges, tuple(new_ranges) + tuple(new_reduction_ranges)
@@ -5399,10 +5409,14 @@ class Layout(OutputSpec):
         return True
 
     @staticmethod
-    def _stride_expr_ge_or_false(left: _IntLike, right: _IntLike) -> bool:
+    def _stride_expr_ge_or_false(
+        left: _IntLike, right: _IntLike, *, layout_sizes: Sequence[_IntLike] = ()
+    ) -> bool:
         """
         Returns true if left is symbolically greater than or equal to right,
-        assuming both expressions are tensor strides.
+        assuming both expressions are tensor strides. layout_sizes must describe
+        this same layout; the ordering need only hold for its nonempty instances,
+        whose dimensions are positive.
         """
         sizevars = V.graph.sizevars
         if sizevars.guard_or_false(sympy.Eq(right, 0)):
@@ -5411,10 +5425,23 @@ class Layout(OutputSpec):
             return False
         # Prove unbacked divisibility structurally, and keep SymPy from
         # introducing reciprocal powers into any backed-symbol guard.
-        return (
-            sizevars.guard_or_false(sympy.Ge(left, right))
-            or sizevars.statically_known_multiple_of(left, right)
-            or sizevars.guard_or_false(sympy.Eq(Mod(left, right), 0))
+        if sizevars.guard_or_false(sympy.Ge(left, right)):
+            return True
+        if sizevars.statically_known_multiple_of(left, right):
+            quotient = FloorDiv(left, right)
+            # Stronger divisibility proofs must not imply stronger ordering facts.
+            # For left=256*u0 and right=256, divisibility holds even when u0=0,
+            # but left >= right does not. Require a positive quotient unless it
+            # equals a dimension of this same tensor. Then u0=0 makes it empty,
+            # where stride ordering is irrelevant: there are no elements to access.
+            # Every nonempty instance has u0>=1, so left >= right holds.
+            if sizevars.statically_known_gt(quotient, 0) or any(
+                sizevars.statically_known_equals(quotient, size)
+                for size in layout_sizes
+            ):
+                return True
+        return sizevars.statically_known_gt(left, 0) and sizevars.guard_or_false(
+            sympy.Eq(Mod(left, right), 0)
         )
 
     def is_stride_ordered(self, order: Sequence[int]) -> bool:
@@ -5448,9 +5475,9 @@ class Layout(OutputSpec):
             right = stride_ordered[i + 1]
             if V.graph.sizevars.guard_or_false(sympy.Eq(left, right)):
                 continue
-            if self._stride_expr_ge_or_false(left, right):
+            if self._stride_expr_ge_or_false(left, right, layout_sizes=self.size):
                 return False
-            if not self._stride_expr_ge_or_false(right, left):
+            if not self._stride_expr_ge_or_false(right, left, layout_sizes=self.size):
                 return False
         return True
 
@@ -7065,7 +7092,6 @@ class TritonTemplateBuffer(TemplateBuffer):
         load_input_fusion_allowed_inputs: OrderedSet[str] | None = None,
         store_output_fusion_allowed_inputs: OrderedSet[str] | None = None,
         output_tile: tuple[int, int, int] | None = None,
-        output_two_ctas: bool = False,
     ) -> None:
         """
         NOTE:[TritonTemplates with multiple outputs]
@@ -7088,7 +7114,6 @@ class TritonTemplateBuffer(TemplateBuffer):
             raise AssertionError("Expected self.name is not None")
         self.epilogue_fusable_outputs = {self.name: self.name}
         self._output_tile = output_tile
-        self._output_two_ctas = output_two_ctas
 
         self.subgraph_inps: list[IRNode | Expr | None] | None = None
         self.subgraph_outs: list[IRNode | None] | None = None
@@ -7124,11 +7149,6 @@ class TritonTemplateBuffer(TemplateBuffer):
         """See TritonTemplateCallerBase.output_tile."""
         return self._output_tile
 
-    @property
-    def output_two_ctas(self) -> bool:
-        """See TritonTemplateCallerBase.output_two_ctas."""
-        return self._output_two_ctas
-
     def get_outputs(self) -> list[Buffer]:
         return [self, *self.mutation_outputs]
 
@@ -7158,9 +7178,7 @@ class ReductionEpilogue:
         if template is None:
             raise AssertionError("expected a template node")
         self.template: TemplateBuffer = template
-        self._triton_tile_fits: dict[
-            tuple[tuple[int, int, int] | None, bool], bool
-        ] = {}
+        self._triton_tile_fits: dict[tuple[int, int, int] | None, bool] = {}
 
     @functools.cached_property
     def triton_supported(self) -> bool:
@@ -7170,16 +7188,14 @@ class ReductionEpilogue:
 
         return template_reduction_epilogue_supported(self.template, self.nodes)
 
-    def triton_tile_fits(
-        self, tile: tuple[int, int, int] | None, two_ctas: bool = False
-    ) -> bool:
-        if (tile, two_ctas) not in self._triton_tile_fits:
+    def triton_tile_fits(self, tile: tuple[int, int, int] | None) -> bool:
+        if tile not in self._triton_tile_fits:
             from .codegen.simd import tile_fits_reduction_epilogue
 
-            self._triton_tile_fits[tile, two_ctas] = tile_fits_reduction_epilogue(
-                tile, self.template, self.nodes, two_ctas
+            self._triton_tile_fits[tile] = tile_fits_reduction_epilogue(
+                tile, self.template, self.nodes
             )
-        return self._triton_tile_fits[tile, two_ctas]
+        return self._triton_tile_fits[tile]
 
     @functools.cached_property
     def nvgemm_min_tile_shape(self) -> tuple[int, int] | None:
@@ -7280,17 +7296,12 @@ class TritonTemplateCallerBase(ChoiceCaller):
     # when the template stores through scalar tile offsets. A tile spans
     # cols * subtiles columns, split into subtiles stored by an unrolled loop.
     output_tile: tuple[int, int, int] | None = None
-    # Whether 2-CTA clusters store those tiles: the grid then rounds each
-    # batch's row tiles up to even, adding a phantom row tile when odd.
-    output_two_ctas: bool = False
 
     def get_make_kernel_render(self) -> Any:
         raise NotImplementedError
 
     def supports_reduction_epilogue(self, epilogue: ReductionEpilogue) -> bool:
-        return epilogue.triton_supported and epilogue.triton_tile_fits(
-            self.output_tile, self.output_two_ctas
-        )
+        return epilogue.triton_supported and epilogue.triton_tile_fits(self.output_tile)
 
 
 _NVUniversalGemmCallerClass: type | None = None
@@ -7367,11 +7378,6 @@ class MultiTemplateBuffer(TritonTemplateBuffer):
         if isinstance(caller, TritonTemplateCallerBase):
             return caller.output_tile
         return None
-
-    @property
-    def output_two_ctas(self) -> bool:
-        caller = self._render_caller
-        return isinstance(caller, TritonTemplateCallerBase) and caller.output_two_ctas
 
     def choice_timings(
         self, hint_override: int | None = None
@@ -7505,13 +7511,15 @@ class CppTemplateBuffer(TemplateBuffer):
         layout: Layout,
         inputs: Sequence[IRNode],
         make_kernel_render: Callable[_P, _T],
-        template: CUTLASSTemplate,
+        template: CppTemplate,
         choice: Any,
     ) -> None:
         super().__init__(layout, inputs, make_kernel_render)
         self.template = template
         self.choice = choice
         self.outputs: list[Buffer] | None = None
+        if not template.supports_epilogue_fusion:
+            self.allow_epilogue_fusion = False
 
     def get_layout(self) -> Layout:
         if isinstance(self.layout, MultiOutputLayout):

@@ -26,7 +26,7 @@ from torch._inductor.ir import MultiTemplateBuffer
 from torch.fx.experimental.symbolic_shapes import free_unbacked_symbols
 from torch.fx.immutable_collections import immutable_dict
 from torch.utils._ordered_set import OrderedSet
-from torch.utils._sympy.functions import FloorDiv, Identity, Min, ModularIndexing
+from torch.utils._sympy.functions import FloorDiv, Identity, ModularIndexing
 from torch.utils._sympy.numbers import is_infinite
 from torch.utils._sympy.symbol import free_symbol_is_type, symbol_is_type, SymT
 
@@ -92,9 +92,10 @@ from .common import (
     PythonPrinter,
 )
 from .multi_kernel import (
+    BenchmarkedMultiKernel,
     ConditionalMultiKernel,
     leaf_kernels,
-    MultiKernel,
+    merge_launch_workspaces,
     MultiKernelBase,
     SizeHintMultiKernel,
 )
@@ -125,6 +126,14 @@ fusion_log = torch._logging.getArtifactLogger(__name__, "fusion")
 
 
 pexpr = PythonPrinter().doprint
+
+
+def _is_prefix_size_symbol(symbol: sympy.Symbol) -> bool:
+    if symbol_is_type(symbol, SymT.SIZE):
+        return True
+    if not symbol_is_type(symbol, SymT.UNBACKED_INT):
+        return False
+    return symbol in V.graph.input_symbols
 
 
 def get_max_tiles(default: int = 2) -> int:
@@ -427,9 +436,7 @@ class IterationRangesEntry(IterationRanges):
         for arg in self.expr.args[1:]:
             if not isinstance(arg, (sympy.Integer, sympy.Symbol)):
                 symbols = arg.free_symbols
-                if len(symbols) > 0 and all(
-                    symbol_is_type(s, SymT.SIZE) for s in symbols
-                ):
+                if len(symbols) > 0 and all(_is_prefix_size_symbol(s) for s in symbols):
                     precomputed_args.append(arg)
         return precomputed_args
 
@@ -515,64 +522,28 @@ BATCH_AXIS = 2
 # template_reduction_axis of a reduction over the M dim of a (B, M, N) template
 # output, i.e. each batch's columns.
 BATCH_COLUMN_AXIS = 3
-# template_reduction_axis of a reduction over the M and N dims of a (B, M, N)
-# template output, i.e. each batch's matrix. See
-# TritonTemplateKernel.codegen_batch_matrix_reduction_epilogue.
-BATCH_MATRIX_AXIS = 4
-
-
-def template_output_size(template: ir.Buffer) -> list[sympy.Expr]:
-    """The template output's size, simplified: the layout keeps the symbols the
-    template was lowered with, while epilogue nodes use their replacements (e.g.
-    one input's dynamic batch for another's, once broadcasting equates them)."""
-    return [V.graph.sizevars.simplify(s) for s in template.get_size()]
 
 
 def template_output_matrix(template: ir.Buffer) -> tuple[sympy.Expr, sympy.Expr]:
     """The row-major template output as an (M, N) matrix, with any batch dim
     folded into M."""
-    *batch, n = template_output_size(template)
+    *batch, n = template.get_size()
     return sympy_product(batch), n
 
 
-def batch_matrix_tiles(tile: tuple[int, int, int], template: ir.Buffer) -> int:
-    """The number of (sub)tiles of shape tile that cover one batch's (M, N)
-    matrix of a (B, M, N) template output. A reduction over each matrix finishes
-    in the tile when this is 1, and from per-tile partials otherwise."""
-    _, m, n = template.get_size()
-    m, n = int(m), int(n)
-    return ceildiv(m, tile[0]) * ceildiv(n, tile[1])
-
-
 def batch_reduction_partials(
-    tile: tuple[int, int, int], template: ir.Buffer, two_ctas: bool = False
-) -> int | sympy.Expr | None:
+    tile: tuple[int, int, int], template: ir.Buffer
+) -> int | None:
     """The number of partial sums a batch reduction over template output tiles
     of shape tile stores, or None if it can't. Each program of the persistent
     batched template must see the same (row, col) tile on every iteration, so
-    the program count, min(SMs, B * tiles per batch), must be a multiple of the
-    tiles per batch. Under 2-CTA, each batch's row tiles round up to even and
-    the SM count is the even 2-CTA worker count."""
-    b, *mn = template_output_size(template)
-    m, n = map(int, mn)
-    row_tiles = ceildiv(m, tile[0])
-    if two_ctas:
-        row_tiles = ceildiv(row_tiles, 2) * 2
-    tiles_per_batch = row_tiles * ceildiv(n, tile[1] * tile[2])
-    num_sms = get_num_sms(two_ctas=two_ctas)
-    if tile[2] != 1:
+    the program count must be a multiple of the tiles per batch."""
+    b, m, n = map(int, template.get_size())
+    tiles_per_batch = ceildiv(m, tile[0]) * ceildiv(n, tile[1] * tile[2])
+    programs = min(get_num_sms(), b * tiles_per_batch)
+    if tile[2] != 1 or programs % tiles_per_batch:
         return None
-    if isinstance(b, sympy.Integer):
-        programs = min(num_sms, int(b) * tiles_per_batch)
-        if programs % tiles_per_batch:
-            return None
-        return programs // tiles_per_batch
-    # A dynamic batch can launch either B * T programs (small B) or one per SM
-    # (large B), so T must divide the SM count too, and there are
-    # min(B, SMs // T) partials.
-    if num_sms % tiles_per_batch:
-        return None
-    return Min(b, num_sms // tiles_per_batch)
+    return programs // tiles_per_batch
 
 
 def reduction_output_name(node: scheduler.BaseSchedulerNode) -> str:
@@ -657,9 +628,8 @@ def template_reduction_axis(
     """The dim of the row-major (M, N) template output that reduction node
     keeps: 0 for a row reduction, 1 for a column reduction (possibly split), or
     None. A batched (B, M, N) output is the (B * M, N) matrix here; a sum over
-    just its batch dim is BATCH_AXIS, a reduction over just its M dim is
-    BATCH_COLUMN_AXIS, and one over its M and N dims is BATCH_MATRIX_AXIS.
-    produced are the template and epilogue buffers, which
+    just its batch dim is BATCH_AXIS, and a reduction over just its M dim is
+    BATCH_COLUMN_AXIS. produced are the template and epilogue buffers, which
     node must read in place. See
     TritonTemplateKernel.codegen_tile_reduction_epilogue."""
     m, n = template_output_matrix(template)
@@ -760,7 +730,7 @@ def template_reduction_axis(
         and reads(unsplit, col_major)
     ):
         return 1
-    size = template_output_size(template)
+    size = template.get_size()
     if len(size) != 3:
         return None
     batch, rows = size[0], size[1]
@@ -787,20 +757,7 @@ def template_reduction_axis(
             and dep.index == sympy_dot((*strides, rows * n), dep.var_names)
         )
 
-    # Ranges keep the symbols the node was lowered with; see template_output_size.
-    pointwise, reduced = (
-        [V.graph.sizevars.simplify(s) for s in ranges]
-        for ranges in unsplit.get_ranges()
-    )
-    if (
-        unsplit.group[1] == (batch, rows * n)
-        and list(pointwise) == [batch]
-        and list(reduced) in ([rows * n], [rows, n])
-        and finishes_from_partials(unsplit, m, n)
-        and reads(unsplit, functools.partial(is_row_major_read, numel=m * n))
-    ):
-        return BATCH_MATRIX_AXIS
-
+    pointwise, reduced = unsplit.get_ranges()
     if (
         unsplit.group[1] == (rows * n, batch)
         and list(pointwise) in ([rows * n], [rows, n])
@@ -821,110 +778,28 @@ def finished_after_kernel(
 ) -> tuple[list[scheduler.BaseSchedulerNode], list[scheduler.BaseSchedulerNode]]:
     """The epilogue reductions that store per-tile partials, which the wrapper
     finishes after the kernel: column reductions, and row reductions when tile
-    doesn't span the output's columns, and batch reductions. Per-batch matrix
-    reductions too, unless one tile holds the matrix and their readers fit
-    there (see matrix_results_fit). Also the epilogue nodes that read their
-    results, which run after that as separate kernels."""
+    doesn't span the output's columns, and batch reductions. Also the epilogue
+    nodes that read their results, which run after that as separate kernels."""
     m, n = template_output_matrix(template)
     produced = OrderedSet([template.get_name()]).union(
         *(node.get_buffer_names() for node in epilogue_nodes)
     )
-    axis_of = {
-        node: template_reduction_axis(node, template, produced)
-        for node in epilogue_nodes
-        if node.is_reduction()
-    }
-
-    def split(axes):
-        partials, after = [], []
-        results: OrderedSet[str] = OrderedSet()
-        for node in epilogue_nodes:
-            # A reduction reading another's partials runs after the kernel too.
-            if any(dep.name in results for dep in node.read_writes.reads):
-                after.append(node)
-            elif axis_of.get(node) in axes:
-                partials.append(node)
-            else:
-                continue
-            results |= node.get_buffer_names()
-        return partials, after
-
     axes: tuple[int, ...] = (1, BATCH_AXIS, BATCH_COLUMN_AXIS)
     if not V.graph.sizevars.statically_known_geq(tile[1] * tile[2], n):
         axes = (0, *axes)
-    partials, after = split(axes)
-    matrices = [node for node, axis in axis_of.items() if axis == BATCH_MATRIX_AXIS]
-    if matrices and (
-        batch_matrix_tiles(tile, template) > 1
-        # Only the partials path removes a split reduction's second stage.
-        or any(scheduler.MixOrderReduction.is_split_reduction(n) for n in matrices)
-        # Readers that don't fit the tile, e.g. a matrix mean's division over
-        # the batches only. With subtiles, they stay unfused.
-        or (
-            tile[2] == 1
-            and not matrix_results_fit(
-                [node for node in epilogue_nodes if node not in after],
-                axis_of,
-                tile,
-                m,
-                n,
-            )
-        )
-    ):
-        partials, after = split((*axes, BATCH_MATRIX_AXIS))
-    return partials, after
-
-
-def matrix_dependents(
-    epilogue_nodes: Sequence[scheduler.BaseSchedulerNode],
-    matrices: Sequence[scheduler.BaseSchedulerNode],
-) -> list[scheduler.BaseSchedulerNode]:
-    """The epilogue nodes that read, directly or through each other, the
-    results of matrices."""
-    results = OrderedSet().union(*(node.get_buffer_names() for node in matrices))
-    dependents = []
-    for node in epilogue_nodes:
-        if node not in matrices and any(
-            dep.name in results for dep in node.read_writes.reads
-        ):
-            dependents.append(node)
-            results |= node.get_buffer_names()
-    return dependents
-
-
-def matrix_results_fit(
-    epilogue_nodes: Sequence[scheduler.BaseSchedulerNode],
-    axis_of: dict[scheduler.BaseSchedulerNode, int | None],
-    tile: tuple[int, int, int],
-    m: sympy.Expr,
-    n: sympy.Expr,
-) -> bool:
-    """Whether per-batch matrix reductions that finish in the tile, and the
-    nodes reading their results (e.g. RMSNorm's normalize), can be generated:
-    the matrices before the row pass and their readers right after them, over
-    the template's own indices. See
-    TritonTemplateKernel.codegen_batch_matrix_reduction_epilogue."""
-    matrices = [
-        node for node in epilogue_nodes if axis_of.get(node) == BATCH_MATRIX_AXIS
+    partials = [
+        node
+        for node in epilogue_nodes
+        if node.is_reduction()
+        and template_reduction_axis(node, template, produced) in axes
     ]
-    dependents = matrix_dependents(epilogue_nodes, matrices)
-    results = OrderedSet().union(
-        *(node.get_buffer_names() for node in (*matrices, *dependents))
-    )
-    return (
-        tile[2] == 1
-        # All matrices are generated together, before any reader.
-        and not any(
-            dep.name in results for node in matrices for dep in node.read_writes.reads
-        )
-        and all(
-            # Row reductions run after the readers and may read them.
-            axis_of.get(node) == 0
-            if node.is_reduction()
-            else node.group[1] == (m * n, sympy.S.One)
-            for node in dependents
-        )
-    )
+    results = OrderedSet().union(*(node.get_buffer_names() for node in partials))
+    after = []
+    for node in epilogue_nodes:
+        if any(dep.name in results for dep in node.read_writes.reads):
+            after.append(node)
+            results |= node.get_buffer_names()
+    return partials, after
 
 
 def epilogue_needs_static_tile_order(
@@ -949,7 +824,6 @@ def tile_fits_reduction_epilogue(
     tile: tuple[int, int, int] | None,
     template: ir.Buffer,
     epilogue_nodes: Sequence[scheduler.BaseSchedulerNode],
-    two_ctas: bool = False,
 ) -> bool:
     """Whether epilogue_nodes, including row or column reductions, can be
     generated over template output tiles of shape tile (rows, cols, subtiles).
@@ -962,15 +836,9 @@ def tile_fits_reduction_epilogue(
         produced |= node.get_buffer_names()
     reductions = [node for node in epilogue_nodes if node.is_reduction()]
     axes = [template_reduction_axis(node, template, produced) for node in reductions]
-    if any(
-        axis not in (0, 1, BATCH_AXIS, BATCH_COLUMN_AXIS, BATCH_MATRIX_AXIS)
-        for axis in axes
-    ):
+    if any(axis not in (0, 1, BATCH_AXIS, BATCH_COLUMN_AXIS) for axis in axes):
         return False
-    if (
-        BATCH_AXIS in axes
-        and batch_reduction_partials(tile, template, two_ctas) is None
-    ):
+    if BATCH_AXIS in axes and batch_reduction_partials(tile, template) is None:
         return False
     partials, after = finished_after_kernel(tile, template, epilogue_nodes)
     if any(node.is_reduction() for node in after) or not all(
@@ -978,18 +846,12 @@ def tile_fits_reduction_epilogue(
     ):
         return False
     epilogue_nodes = [node for node in epilogue_nodes if node not in after]
-    axis_of = dict(zip(reductions, axes))
-    if any(
-        axis == BATCH_MATRIX_AXIS and node not in partials
-        for node, axis in axis_of.items()
-    ) and not matrix_results_fit(epilogue_nodes, axis_of, tile, m, n):
-        return False
     columns = [node for node, axis in zip(reductions, axes) if axis != 0]
     if columns:
         epilogue_nodes = [node for node in epilogue_nodes if node not in columns]
-        # Column reductions run after the row ones, and batch and per-batch
-        # matrix reductions before them, so all read only the template output
-        # and the nodes before the first row reduction.
+        # Column reductions run after the row ones, and batch reductions before
+        # them, so both read only the template output and the nodes before the
+        # first row reduction.
         first_row = next(
             (i for i, node in enumerate(epilogue_nodes) if node.is_reduction()),
             len(epilogue_nodes),
@@ -1917,7 +1779,8 @@ class SIMDKernel(Kernel[CSEVariableType], Generic[CSEVariableType]):
                 # so if everything goes fine, lower level replacements will come up empty
                 symbols = a.free_symbols
                 if len(symbols) > 0 and all(
-                    symbol_is_type(s, (SymT.SIZE, SymT.PRECOMPUTED_SIZE))
+                    _is_prefix_size_symbol(s)
+                    or symbol_is_type(s, SymT.PRECOMPUTED_SIZE)
                     for s in symbols
                 ):
                     sizevars = V.graph.sizevars
@@ -3852,7 +3715,7 @@ class SIMDScheduling(BaseScheduling):
             if any(
                 node.is_reduction()
                 and template_reduction_axis(node, template, produced)
-                in (1, BATCH_AXIS, BATCH_COLUMN_AXIS, BATCH_MATRIX_AXIS)
+                in (1, BATCH_AXIS, BATCH_COLUMN_AXIS)
                 for node in nodes
             ) and self.can_fuse_template_reduction_epilogue(node1, node2):
                 return True
@@ -5037,8 +4900,8 @@ class SIMDScheduling(BaseScheduling):
         combined_schedule,
         nodes_to_mark,
         config_patch_schedule=None,
-    ) -> SIMDKernel | MultiKernel:
-        MultiKernel.merge_workspaces_inplace(kernels)
+    ) -> SIMDKernel | BenchmarkedMultiKernel:
+        BenchmarkedMultiKernel.merge_workspaces_inplace(kernels)
         config_patches = self._collect_config_patches(
             config_patch_schedule or combined_schedule
         )
@@ -5052,8 +4915,8 @@ class SIMDScheduling(BaseScheduling):
             )
             kernel.code_hash = code_hash(src_code)
 
-        final_kernel: SIMDKernel | MultiKernel = (
-            MultiKernel(kernels) if len(kernels) > 1 else kernels[0]
+        final_kernel: SIMDKernel | BenchmarkedMultiKernel = (
+            BenchmarkedMultiKernel(kernels) if len(kernels) > 1 else kernels[0]
         )
         with V.set_kernel_handler(final_kernel):
             for sn in nodes_to_mark:
@@ -5679,32 +5542,27 @@ class SIMDScheduling(BaseScheduling):
         return merged_patches
 
     @staticmethod
-    def _union_must_keep_buffers(kernels: list[Any]) -> OrderedSet[str] | None:
-        """Versions of a kernel built under different hints can make different
-        persistent or cooperative reduction choices, and so keep different stored
-        buffers (must_keep_buffers) and remove the others. Every version must write
-        the same buffers. If they remove different ones, return every buffer some
-        version keeps, to rebuild the versions that remove one of them; else None."""
-        first = kernels[0]
-        if all(
-            k.removed_buffers == first.removed_buffers
-            and k.inplaced_to_remove == first.inplaced_to_remove
-            for k in kernels[1:]
-        ):
-            return None
-        return OrderedSet(
-            name
-            for kernel in kernels
-            for leaf in leaf_kernels(kernel)
-            for name in leaf.must_keep_buffers
-        )
+    def _name_index_dtype_versions(int32_kernel: Any, int64_kernel: Any) -> None:
+        """Mark the leaf kernels of the int32 and the int64 version of one kernel, so
+        that their names say which version they are, e.g. `triton_red_fused_sum_i32_0`
+        and `triton_red_fused_sum_i64_1`."""
+        for kernel, version in ((int32_kernel, "i32"), (int64_kernel, "i64")):
+            for leaf in leaf_kernels(kernel):
+                leaf.dual_index_dtype_version = version
 
     @staticmethod
-    def _keeps_all(kernel: Any, buffers: OrderedSet[str]) -> bool:
-        kept = OrderedSet(
-            name for leaf in leaf_kernels(kernel) for name in leaf.must_keep_buffers
+    def _same_inplace_updates(kernels: list[Any]) -> bool:
+        """Whether the versions make the same in-place updates, i.e. write the same
+        outputs into the storage of an input that is dead after the kernel: one reuse
+        line before the `if` (`buf1 = buf0; del buf0  # reuse`) serves both. They are
+        expected to always agree, since decide_inplace_update does not read size hints,
+        the index dtype or the reduction choices; the fallback for when they do not is
+        only a safety net."""
+        first = kernels[0]
+        return all(
+            k.inplace_update_buffers == first.inplace_update_buffers
+            for k in kernels[1:]
         )
-        return all(name in kept for name in buffers)
 
     @staticmethod
     def _check_same_graph_effects(kernels: list[Any]) -> None:
@@ -5717,12 +5575,10 @@ class SIMDScheduling(BaseScheduling):
                 if getattr(kernel, attr) != getattr(kernels[0], attr):
                     raise AssertionError(f"kernel versions differ in {attr}")
 
-    def _should_build_int32_and_int64(
-        self, kernel_features: SIMDKernelFeatures
-    ) -> bool:
-        """Whether config.dual_index_dtype_kernels applies to this kernel: build an
-        int32 and an int64 variant and launch the int32 one only when the sizes fit,
-        instead of a single kernel with a size guard."""
+    def _should_build_int32_and_int64(self) -> bool:
+        """Whether config.dual_index_dtype_kernels applies to this backend's kernels in
+        this graph: build an int32 and an int64 variant of each and launch the int32
+        one only when the sizes fit, instead of a single kernel with a size guard."""
         from .triton import TritonScheduling
 
         if not config.dual_index_dtype_kernels:
@@ -5731,9 +5587,6 @@ class SIMDScheduling(BaseScheduling):
             # ConditionalMultiKernel emits Triton launches.
             "a non-Triton backend"
             if not isinstance(self, TritonScheduling)
-            # TODO: remove to cover all kernels, with tests for them.
-            else "a non-reduction kernel"
-            if not kernel_features.is_reduction()
             # TODO: support the cpp and FX wrappers (they cannot emit the conditional
             # launch yet).
             else "the cpp wrapper"
@@ -5768,11 +5621,14 @@ class SIMDScheduling(BaseScheduling):
            builds an int32 and an int64 kernel, the int64 one with hints past int32,
            and wraps them in a ConditionalMultiKernel.
         2. Define (_define_node_schedule_kernels), on the leaf kernels from step 1:
-           merge their workspaces, then turn each leaf into its complete Triton source
-           (decorator with size_hints, signature, setup lines, body) and write its
-           definition (`name = async_compile.triton(...)`) into the output module,
-           which sets its kernel_name. This runs once, after every leaf exists,
-           because the merged workspace size is part of each source.
+           turn each leaf into its complete Triton source (decorator with size_hints,
+           signature, setup lines, body) and write its definition
+           (`name = async_compile.triton(...)`) into the output module, which sets its
+           kernel_name. Each source includes the size of the leaf's workspace, so
+           this runs once, after step 1 has built every leaf and
+           merge_launch_workspaces has set every workspace size: the leaves of a
+           BenchmarkedMultiKernel share one workspace, and each choice of a
+           ConditionalMultiKernel has its own.
         3. Emit: allocate the nodes' output buffers in the wrapper (mark_run) and
            write the launch of the kernel from step 1.
         """
@@ -5780,7 +5636,7 @@ class SIMDScheduling(BaseScheduling):
         final_kernel: SIMDKernel | MultiKernelBase
         # Empty or None conditions: select_index_dtype picks int32 or int64 without a
         # guard, so a single kernel suffices.
-        if self._should_build_int32_and_int64(kernel_features) and (
+        if self._should_build_int32_and_int64() and (
             int32_conditions := kernel_features.int32_index_conditions()
         ):
             int64_hints = _int64_kernel_hint_overrides(int32_conditions)
@@ -5789,24 +5645,18 @@ class SIMDScheduling(BaseScheduling):
             )
             int32_kernel = build(torch.int32)
             int64_kernel = build(torch.int64, optimization_hint_overrides=int64_hints)
-            keep = self._union_must_keep_buffers([int32_kernel, int64_kernel])
-            if keep is not None:
-                # Rebuild only the kernels that remove a buffer in keep; a discarded
-                # build is not a generated kernel.
-                discarded = 0
-                if not self._keeps_all(int32_kernel, keep):
-                    discarded += len(leaf_kernels(int32_kernel))
-                    int32_kernel = build(torch.int32, must_keep_buffers=keep)
-                if not self._keeps_all(int64_kernel, keep):
-                    discarded += len(leaf_kernels(int64_kernel))
-                    int64_kernel = build(
-                        torch.int64,
-                        optimization_hint_overrides=int64_hints,
-                        must_keep_buffers=keep,
-                    )
+            if not self._same_inplace_updates([int32_kernel, int64_kernel]):
+                # Not expected to happen, see _same_inplace_updates; kept as a safety
+                # net. Rebuild the int64 version from the example's hints, like the
+                # int32 version. A discarded build is not a generated kernel.
                 # pyrefly: ignore [bad-assignment]
-                metrics.generated_kernel_count -= discarded
-            self._check_same_graph_effects([int32_kernel, int64_kernel])
+                metrics.generated_kernel_count -= len(leaf_kernels(int64_kernel))
+                int64_kernel = build(torch.int64)
+                self._check_same_graph_effects([int32_kernel, int64_kernel])
+            # The int64 version is valid for every size, so it goes last. The int32
+            # version, the common path, goes first: its memory is planned as with the flag
+            # off; see ConditionalMultiKernel.
+            self._name_index_dtype_versions(int32_kernel, int64_kernel)
             final_kernel = ConditionalMultiKernel(
                 [
                     (sympy.And(*int32_conditions), int32_kernel),
@@ -5815,6 +5665,7 @@ class SIMDScheduling(BaseScheduling):
             )
         else:
             final_kernel = self._create_node_schedule_kernel(kernel_features)
+        merge_launch_workspaces(final_kernel)
         kernels = leaf_kernels(final_kernel)
         num_leaves = len(kernels)
         self._define_node_schedule_kernels(kernels, node_schedule)
@@ -5822,7 +5673,7 @@ class SIMDScheduling(BaseScheduling):
             # _define_node_schedule_kernels dropped optional choices (TMA variants) that
             # repeat another; only a single-version kernel has them.
             if len(kernels) > 1:
-                final_kernel = MultiKernel(kernels)
+                final_kernel = BenchmarkedMultiKernel(kernels)
             else:
                 (final_kernel,) = kernels
 
@@ -5869,8 +5720,7 @@ class SIMDScheduling(BaseScheduling):
         index_dtype: torch.dtype | None = None,
         *,
         optimization_hint_overrides: dict[sympy.Symbol, int] | None = None,
-        must_keep_buffers: OrderedSet[str] | None = None,
-    ) -> SIMDKernel | MultiKernel:
+    ) -> SIMDKernel | BenchmarkedMultiKernel:
         """Build step of codegen_node_schedule: pick the tiling, create the kernel
         objects (one kernel, or a multi-kernel over several leaf kernels) and generate
         each leaf's body: the Triton source lines for the nodes' loads, compute and
@@ -5884,8 +5734,7 @@ class SIMDScheduling(BaseScheduling):
         from the sizes. optimization_hint_overrides replaces the hints that the
         heuristics read, here and when _define_node_schedule_kernels renders the
         kernels: tiling scores included, but not the memory-coalescing analysis, which
-        is computed before codegen. must_keep_buffers are buffers the kernels must
-        write even if they could remove them (_union_must_keep_buffers).
+        is computed before codegen.
         """
         with V.graph.sizevars.optimization_hint_overrides(optimization_hint_overrides):
             tiling, tiling_score = self.get_tiling_and_scores(
@@ -5918,28 +5767,26 @@ class SIMDScheduling(BaseScheduling):
                     kernel_features, [tiling], kernel_kwargs
                 )
             for kernel in kernels:
-                if must_keep_buffers is not None:
-                    kernel.must_keep_buffers.update(must_keep_buffers)
                 self.codegen_node_schedule_with_kernel(
                     kernel_features.node_schedule, kernel
                 )
-        return MultiKernel(kernels) if len(kernels) > 1 else kernels[0]
+        return BenchmarkedMultiKernel(kernels) if len(kernels) > 1 else kernels[0]
 
     def _define_node_schedule_kernels(
         self, kernels: list[SIMDKernel], node_schedule: list[NodeScheduleEntry]
     ) -> None:
         """Define step of codegen_node_schedule, on every leaf kernel built by
-        _create_node_schedule_kernel for one launch: merge their workspaces, then
-        turn each leaf into its complete Triton source (codegen_kernel adds the
-        decorator with size_hints, the signature and the setup lines around the
-        body) and write its definition (`name = async_compile.triton(...)`) into the
-        output module, setting its kernel_name and code_hash.
+        _create_node_schedule_kernel for one launch: turn each leaf into its complete
+        Triton source (codegen_kernel adds the decorator with size_hints, the
+        signature and the setup lines around the body) and write its definition
+        (`name = async_compile.triton(...)`) into the output module, setting its
+        kernel_name and code_hash.
 
-        Runs once, after all the leaves exist: the merged workspace size is part of
-        each source.
+        Each source includes the size of the leaf's workspace, so this runs once,
+        after all the leaves are built and merge_launch_workspaces has set every
+        workspace size.
         """
         num_choices = len(kernels)
-        MultiKernel.merge_workspaces_inplace(kernels)
 
         # Collect config_patches from operations (e.g., decomposition ops with
         # coordinate_descent_tuning) and apply during kernel codegen
@@ -5957,7 +5804,7 @@ class SIMDScheduling(BaseScheduling):
         for kernel in list(kernels):
             if has_optional and kernel.optional:
                 _, call_args, _, arg_types = kernel.args.python_argdefs()
-                # MultiKernel.call_kernel passes one set of call args to every choice.
+                # BenchmarkedMultiKernel.call_kernel passes one set of call args to every choice.
                 if baseline_sig is None or (call_args, arg_types) != baseline_sig:
                     raise AssertionError(
                         f"optional kernel takes {call_args}, baseline takes {baseline_sig}"
@@ -6140,13 +5987,7 @@ class SIMDScheduling(BaseScheduling):
                 if isinstance(template, ir.TritonTemplateBuffer)
                 else None
             )
-            two_ctas = (
-                isinstance(template, ir.TritonTemplateBuffer)
-                and template.output_two_ctas
-            )
-            if not tile_fits_reduction_epilogue(
-                tile, template, epilogue_nodes, two_ctas
-            ):
+            if not tile_fits_reduction_epilogue(tile, template, epilogue_nodes):
                 raise AssertionError(
                     f"output tile {tile} can't hold the reduction epilogue of "
                     f"{template.get_name()} (size {template.get_size()}); the "
@@ -6371,7 +6212,7 @@ class SIMDScheduling(BaseScheduling):
             if only_gen_src_code:
                 return "\n\n".join(src_codes)
 
-            MultiKernel.merge_workspaces_inplace(list(kernels.values()))
+            BenchmarkedMultiKernel.merge_workspaces_inplace(list(kernels.values()))
             multi_kernel = SizeHintMultiKernel(kernels)
             node_schedule = [*prologue_nodes, template_node, *epilogue_nodes]
             self.codegen_comment(node_schedule, multi_kernel.kernel_name)
@@ -7163,10 +7004,14 @@ class SIMDScheduling(BaseScheduling):
             return tilings
 
         pointwise_ranges, reduction_ranges = node.get_ranges()
-        if (
-            len(pointwise_ranges) <= 1
-            and len(reduction_ranges) <= 1
-            or free_unbacked_symbols(pointwise_ranges + reduction_ranges)
+        if len(pointwise_ranges) <= 1 and len(reduction_ranges) <= 1:
+            return []
+
+        # Hint availability only gates profitability; it does not prove that
+        # a tiling is valid. Compatibility checks validate the symbolic ranges
+        # separately, so this hint check needs no guards.
+        if not V.graph.sizevars.all_unbacked_explicitly_hinted(
+            pointwise_ranges + reduction_ranges
         ):
             return []
 
@@ -7257,6 +7102,9 @@ class SIMDScheduling(BaseScheduling):
         Creates N-dimensional tiling candidates, attempting to simplify loads/stores
         by tiling the kernel into higher dimensions.
 
+        Mod/div periods suggest coordinate splits, including for coupled axes.
+        These matches only propose candidates; codegen retains the full indices.
+
         Returns a list of tilings ranked by dimensionality.
         """
 
@@ -7275,37 +7123,10 @@ class SIMDScheduling(BaseScheduling):
             collapsed_leading_dim = sympy_product(dims[:first_trailing_dim])
             return (collapsed_leading_dim,) + tuple(dims[first_trailing_dim:])
 
-        def tile_var_ranges(
-            var_ranges, ranges_to_tile, total_numel
-        ) -> tuple[sympy.Expr, ...]:
-            # Pattern match the subexpression pertaining to each index variable.
+        def tile_var_ranges(var_ranges, total_numel) -> tuple[sympy.Expr, ...]:
             tiling = []
             for var, numel in var_ranges:
-                index = BlockPatternMatcher.get_subexpr_involving_symbol(dep.index, var)
-
-                # Modular matching would keep the full range for an affine fragment.
-                factored_index = BlockPatternMatcher.factor_index_expr(index, var)
-                if (
-                    BlockPatternMatcher.match_affine_block_expr(factored_index, var)
-                    is not None
-                ):
-                    tiling.append(numel)
-                    continue
-
-                # Heuristic to bound the maximum dimensionality of the block.
-                num_dims = max(
-                    2,
-                    index.count(FloorDiv) + index.count(ModularIndexing),
-                    len(ranges_to_tile),
-                )
-
-                # Attempt to pattern match the index expr.
-                # Failed matches default to the full range.
-                match_result = BlockPatternMatcher.match_mod_div_block_expr(
-                    index, var, numel, num_dims
-                )
-                dims = match_result[0] if match_result is not None else [numel]
-                tiling.extend(dims)
+                tiling.extend(block_dims[var] if block_dims is not None else [numel])
 
             # Prune dimensions of size 1.
             tiling = [
@@ -7369,15 +7190,24 @@ class SIMDScheduling(BaseScheduling):
                 reduction_var_ranges = (
                     None if is_pointwise else all_var_ranges[reduction_start_idx:]
                 )
+                has_periodic_coordinate = any(
+                    term.free_symbols.intersection(dep.ranges)
+                    for term in dep.index.atoms(FloorDiv, ModularIndexing)
+                )
+                match = (
+                    BlockPatternMatcher.match_mod_div_block_expr(dep.index, dep.ranges)
+                    if has_periodic_coordinate
+                    else None
+                )
+                block_dims = match.dims if match is not None else None
                 pointwise_tiling = tile_var_ranges(
-                    pointwise_var_ranges, node_ranges[0], pointwise_numel
+                    pointwise_var_ranges, pointwise_numel
                 )
                 reduction_tiling = (
                     (sympy.S.One,)
                     if is_pointwise
                     else tile_var_ranges(
                         reduction_var_ranges,
-                        node_ranges[1],
                         reduction_numel,
                     )
                 )
@@ -7885,24 +7715,16 @@ class SIMDScheduling(BaseScheduling):
                 a0, a1 = tiling0["x"], tiling0.get("y", 1)
                 b0, b1 = tiling1["x"], tiling1.get("y", 1)
 
-                # TODO: These tiling decisions (equality, ordering, divisibility)
-                # are structural — they determine the kernel's iteration space
-                # decomposition — but are NOT guarded here. If the relationship
-                # between a1 and b1 changes across dynamic shape inputs, the
-                # compiled kernel could be wrong. Seems scary, unless there is a reason
-                # this is safe in that case probably we need better comment here !
-                hint = V.graph.sizevars.guarding_hint_or_throw
-                if hint(a1 - b1) == 0:
+                sizevars = V.graph.sizevars
+                # Hints only orient or decline a candidate combination; they do
+                # not assume runtime ordering and need no guards. Static divisibility
+                # and get_first_compatible_tiling validate the symbolic iteration-space split.
+                hint_diff = sizevars.optimization_hint(a1 - b1)
+                if hint_diff == 0:
                     return None
-                if hint(a1 - b1) < 0:
-                    # swap so a0 is bigger
+                if hint_diff < 0:
                     (a0, a1), (b0, b1) = (b0, b1), (a0, a1)
-
-                if not (hint(a1 - b1) > 0):
-                    raise AssertionError(
-                        f"expected hint(a1 - b1) > 0, got {hint(a1 - b1)}"
-                    )
-                if not V.graph.sizevars.statically_known_multiple_of(a1, b1):
+                if not sizevars.statically_known_multiple_of(a1, b1):
                     return None
 
                 new_tiling = {
