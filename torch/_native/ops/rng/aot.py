@@ -35,6 +35,7 @@ class Distribution(NativeCoverage):
     def cpp_includes(self) -> str:
         return "\n".join(
             (
+                "#include <cstdlib>",
                 "#include <ATen/cuda/CUDAGeneratorImpl.h>",
                 "#include <ATen/MemoryOverlap.h>",
                 "#include <ATen/TensorIterator.h>",

@@ -42,6 +42,12 @@ class _Arithmetic:
 
 
 class _HostScalarArithmetic(_Arithmetic):
+    def __init__(
+        self, op: _ElementwiseVec, scalar_type: NumericType, host_index: int
+    ) -> None:
+        super().__init__(op, scalar_type)
+        self.host_index: int = host_index
+
     @cute.jit
     def __call__(
         self,
@@ -54,8 +60,10 @@ class _HostScalarArithmetic(_Arithmetic):
         stream: cuda.CUstream,
     ) -> None:
         op = self.op
+        inputs = [x0, x1, x2][: op.nin]
+        inputs[self.host_index] = op.input_types[self.host_index](c1)
         op(
-            [x0, self.scalar_type(c1)],
+            inputs,
             [y],
             (self.scalar_type(c0),)[: op.nconsts],
             stream,
@@ -234,7 +242,7 @@ def build(spec: dict[str, Any]) -> dict[str, Any]:
                     storage, (1,), stride=(1,), assumed_align=storage.width // 8
                 )
         fn = (
-            _HostScalarArithmetic(op, scalar_type)
+            _HostScalarArithmetic(op, scalar_type, host_index)
             if host_index is not None and not cpu_divisor
             else _Arithmetic(op, scalar_type)
         )
@@ -287,6 +295,58 @@ def build(spec: dict[str, Any]) -> dict[str, Any]:
     )
 
 
+class _DenseCopy:
+    def __init__(self, word: int, work_per_thread: int, vectorized: bool) -> None:
+        storage = _CUTE_WORD[word]
+        self.vector: int = 16 // word if vectorized else 1
+        self.op, self.tail = [
+            _ElementwiseVec(
+                ops.get_fn("_copy_bits"),
+                1,
+                1,
+                1,
+                storage,
+                [storage],
+                (storage,),
+                result_types=(storage,),
+                vector=vector,
+                vectors_per_thread=work_per_thread if vector == self.vector else 1,
+            )
+            for vector in (self.vector, 1)
+        ]
+        self.storage: NumericType = storage
+
+    @cute.jit
+    def __call__(
+        self,
+        src: cute.Tensor,
+        dst: cute.Tensor,
+        count: cutlass.Int32,
+        mask: cutlass.Float32,
+        stream: cuda.CUstream,
+    ) -> None:
+        vectors = count // self.vector
+        if vectors:
+            layout = cute.make_layout((vectors, self.vector), stride=(self.vector, 1))
+            self.op(
+                [cute.make_tensor(src.iterator, layout)],
+                [cute.make_tensor(dst.iterator, layout)],
+                (self.storage(mask),),
+                stream,
+            )
+        if cutlass.const_expr(self.vector > 1):
+            tail = count % self.vector
+            if tail:
+                layout = cute.make_layout((tail, 1), stride=(1, 1))
+                offset = vectors * self.vector
+                self.tail(
+                    [cute.make_tensor(src.iterator + offset, layout)],
+                    [cute.make_tensor(dst.iterator + offset, layout)],
+                    (self.storage(mask),),
+                    stream,
+                )
+
+
 class _RuntimeCopy:
     @cute.jit
     def __call__(
@@ -316,6 +376,17 @@ def _build_copy(spec: dict[str, Any]) -> dict[str, Any]:
     if spec["layout"] not in COPY_LAYOUTS:
         raise ValueError(f"unknown transpose AOT layout: {spec['layout']}")
     width = spec["word"]
+    if spec["layout"] == "dense":
+        storage = _CUTE_WORD[width]
+        return export_args(
+            _DenseCopy(width, spec["work_per_thread"], spec["full"]),
+            *[
+                launch.fake_compact(storage, (1,), align=16 if spec["full"] else width)
+                for _ in range(2)
+            ],
+            prefix=f"copy_dense_w{width}_e{spec['work_per_thread']}_v{int(spec['full'])}",
+            read_only=("src",),
+        )
     if spec["layout"] == "generic":
         storage = _CUTE_WORD[width] if width else cutlass.Float32
         operator = _ElementwiseStrided if width else _RuntimeStrided

@@ -123,7 +123,7 @@ class Arithmetic(NativeCoverage):
         return grid
 
     def cpp_includes(self) -> str:
-        return "#include <ATen/MemoryOverlap.h>\n#include <cmath>\n#include <initializer_list>\n#include <vector>\n#include <optional>\n#include <c10/core/impl/COW.h>\n#include <ATen/TensorIterator.h>\n#include <ATen/native/CanUse32BitIndexMath.h>\n#include <ATen/native/TypeProperties.h>\n#include <ATen/ops/empty_strided.h>"
+        return "#include <cstdlib>\n#include <ATen/MemoryOverlap.h>\n#include <cmath>\n#include <initializer_list>\n#include <vector>\n#include <optional>\n#include <c10/core/impl/COW.h>\n#include <ATen/TensorIterator.h>\n#include <ATen/native/CanUse32BitIndexMath.h>\n#include <ATen/native/TypeProperties.h>\n#include <ATen/ops/empty_strided.h>"
 
     def cpp_helpers(self) -> str:
         shapes = "\n".join(
@@ -353,8 +353,14 @@ inline std::vector<PointwiseAotChunk> pointwise_aot_generic_chunks(
         if (tensor.is_cpu() && tensor.dim() == 0) return tensor;
         at::DimVector strides;
         for (const auto stride : sub.strides(operand)) strides.push_back(stride / tensor.element_size());
-        const auto offset = (reinterpret_cast<intptr_t>(sub.data_ptr(operand)) -
-            reinterpret_cast<intptr_t>(sub.tensor(operand).const_data_ptr())) / tensor.element_size();
+        int64_t offset = 0;
+        if (sub.is_meta()) {{
+          for (const auto d : c10::irange(sub.ndim())) offset += sub.view_offsets()[d] * sub.strides(operand)[d];
+        }} else {{
+          offset = reinterpret_cast<intptr_t>(sub.data_ptr(operand)) -
+              reinterpret_cast<intptr_t>(sub.tensor(operand).const_data_ptr());
+        }}
+        offset /= tensor.element_size();
         return tensor.as_strided(shape, strides, tensor.storage_offset() + offset).squeeze();
       }};
       PointwiseAotChunk chunk;
@@ -482,7 +488,7 @@ inline std::vector<PointwiseAotChunk> pointwise_aot_generic_chunks(
         if not self.STRUCTURED:
             order = list(reversed(names)) if self.ATEN_OP == "rsub.Tensor" else names
             owned = "".join(f".add_const_input({n})" for n in order)
-            prelude += f"at::Tensor out;\nout = at::TensorIteratorConfig().add_output(out){owned}.check_all_same_dtype(false).declare_static_dtype(common_dtype).build().output();\n"
+            prelude += f"at::Tensor out;\nout = at::TensorIteratorConfig().add_output(out){owned}.check_all_same_dtype(false).allow_cpu_scalars(true).declare_static_dtype(common_dtype).build().output();\n"
         return (
             prelude
             + f"auto plan = {self._plan_call('&out')};\nauto match = plan.match;\n"

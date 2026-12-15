@@ -6,10 +6,13 @@ import os
 import sys
 import unittest
 
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
 from python_native.test_pointwise_kernel import SCALAR_CAPTURE_CASES
 
 import torch
-from torch._native.cutedsl.config import POINTWISE_OVERRIDE_CAPABILITIES
+from torch._native.cutedsl import config as _CFG
 from torch.testing._internal.common_cuda import TEST_CUDA
 from torch.testing._internal.common_device_type import (
     instantiate_device_type_tests,
@@ -23,6 +26,7 @@ from torch.testing._internal.common_utils import (
     skipIfNoCuteDSL,
     TestCase,
 )
+from torch.testing._internal.cutedsl_utils import enable_pointwise_test_device
 
 
 def _probe(
@@ -34,6 +38,21 @@ def _probe(
 
     check = TestCase()
     disabled = torch.backends.python_native.cutedsl.disabled
+    if case.startswith("zero_copy_"):
+        from torch.profiler import profile, ProfilerActivity
+
+        with disabled():
+            target = torch.full((3,), 7.0, device=device)
+            if case == "zero_copy_overlap":
+                target = torch.full((1,), 7.0, device=device).expand(4)
+            source = torch._efficientzerotensor((4,), device=device)
+            expected = torch.zeros_like(target)
+        with profile(activities=[ProfilerActivity.CUDA]) as prof:
+            check.assertIs(target.copy_(source), target)
+            torch.cuda.synchronize()
+        check.assertEqual(target, expected, atol=0, rtol=0)
+        check.assertTrue(any("RuntimeStrided" in e.name for e in prof.events()))
+        return
     with disabled():
         if case.startswith(("dense", "tma_arithmetic")):
             dtype = (
@@ -88,7 +107,24 @@ def _probe(
                 )
 
         elif case.startswith("copy"):
-            if case == "copy_tma":
+            if case.startswith("copy_dense_"):
+                _, _, layout, dtype_name = case.split("_", 3)
+                dtype = getattr(torch, dtype_name)
+                x = torch.randn(4096, device=device, dtype=dtype)
+                x[:4] = torch.tensor(
+                    [0.0, -0.0, float("inf"), float("nan")], device=device, dtype=dtype
+                )
+                if layout == "tail":
+                    x = x[:-1]
+                elif layout == "offset":
+                    x = x[1:]
+                elif layout == "channels":
+                    x = x.reshape(1, 16, 16, 16).to(memory_format=torch.channels_last)
+                elif layout == "negative":
+                    x = x._neg_view()
+                target = torch.full_like(x, 7)
+                expected = x.clone()
+            elif case == "copy_tma":
                 base = torch.randn(2, 2048, 1024, device=device, dtype=torch.bfloat16)
                 x = base.transpose(1, 2)
             elif case == "copy_payload":
@@ -110,8 +146,9 @@ def _probe(
                 x = torch.randn(
                     *shape, device=device, dtype=getattr(torch, dtype_name)
                 ).t()
-            target = torch.full(x.shape, 7, device=device, dtype=x.dtype)
-            expected = x.contiguous()
+            if not case.startswith("copy_dense_"):
+                target = torch.full(x.shape, 7, device=device, dtype=x.dtype)
+                expected = x.contiguous()
 
             def fn() -> torch.Tensor:
                 return target.copy_(x)
@@ -144,12 +181,21 @@ def _probe(
             if name == "cutlass" or name.startswith("cutlass."):
                 del sys.modules[name]
         sys.meta_path.insert(0, NoCuTeRuntime())
-    actual = fn()
-    torch.cuda.synchronize()
+    if case.startswith("copy_dense_"):
+        from torch.profiler import profile, ProfilerActivity
+
+        with profile(activities=[ProfilerActivity.CUDA]) as prof:
+            actual = fn()
+            torch.cuda.synchronize()
+        check.assertTrue(any("ElementwiseVec" in e.name for e in prof.events()))
+    else:
+        actual = fn()
+        torch.cuda.synchronize()
     with disabled():
         check.assertIs(actual, target)
         check.assertEqual(actual, expected)
-        if case.startswith("copy"):
+        # Native negation may canonicalize NaNs; ordinary copies preserve every bit.
+        if case.startswith("copy") and not case.startswith("copy_dense_negative"):
             check.assertEqual(_storage_bytes(actual), _storage_bytes(expected))
 
 
@@ -169,8 +215,13 @@ def _chunk_probe(case: str, device: str, dtype_name: str, variant: str) -> None:
     with disabled():
         if case in ("dense", "generic_count"):
             source = torch.full((2**31 + 16,), 1.25, dtype=dtype, device=device)
+            boundary = (
+                (torch.iinfo(torch.int32).max // 16) * (16 // dtype.itemsize)
+                if variant == "copy"
+                else 2**31
+            )
             indices = torch.tensor(
-                [0, 2**31 - 1, 2**31, source.numel() - 1], device=device
+                [0, boundary - 1, boundary, source.numel() - 1], device=device
             )
             source[indices] = torch.tensor(
                 [2.0, 3.0, 4.0, 5.0], dtype=dtype, device=device
@@ -191,16 +242,28 @@ def _chunk_probe(case: str, device: str, dtype_name: str, variant: str) -> None:
             if case == "generic_count"
             else source
         )
-        expected = (source[indices] + rhs[indices]).to(dtype)
+        expected = (
+            source[indices]
+            if variant == "copy"
+            else (source[indices] + rhs[indices]).to(dtype)
+        )
         target = (
             source
             if variant == "inplace"
             else torch.full_like(source, -127, memory_format=torch.contiguous_format)
         )
-    covered = aot_manifest.covers("add.Tensor", "CUDA", (source, rhs), {"out": target})
+    covered = (
+        aot_manifest.covers("copy_", "CUDA", (target, source), {})
+        if variant == "copy"
+        else aot_manifest.covers("add.Tensor", "CUDA", (source, rhs), {"out": target})
+    )
     check.assertTrue(covered)
     with profile(activities=[ProfilerActivity.CUDA]) as prof:
-        actual = torch.add(source, rhs, out=target)
+        actual = (
+            target.copy_(source)
+            if variant == "copy"
+            else torch.add(source, rhs, out=target)
+        )
         torch.cuda.synchronize()
     kernels = [e.name for e in prof.events() if e.device_type.name == "CUDA"]
     expected_kernel = (
@@ -329,12 +392,16 @@ def _rng_state(
 class TestPointwiseAot(TestCase):
     hw_classification = HardwareClassification.CUDA
 
+    def setUp(self) -> None:
+        super().setUp()
+        enable_pointwise_test_device(self)
+
     def _require_coverage(self, op: str, device: str) -> None:
         from torch._native import aot_manifest
 
         if (
             torch.cuda.get_device_capability(device)
-            not in POINTWISE_OVERRIDE_CAPABILITIES
+            not in _CFG.POINTWISE_OVERRIDE_CAPABILITIES
         ):
             self.skipTest("pointwise AOT overrides require a supported architecture")
         coverage = aot_manifest.get_coverage(op, "CUDA")
@@ -388,6 +455,12 @@ class TestPointwiseAot(TestCase):
         ]
         + [("copy_payload", True, "copy_")]
         + [
+            (f"copy_dense_{layout}_{dtype}", False, "copy_")
+            for layout in ("aligned", "tail", "offset", "channels", "negative")
+            for dtype in ("float32", "bfloat16")
+        ]
+        + [(case, False, "copy_") for case in ("zero_copy_shape", "zero_copy_overlap")]
+        + [
             (case, False, "pow.Tensor_Tensor")
             for case in (
                 "dense_bfloat16",
@@ -404,9 +477,16 @@ class TestPointwiseAot(TestCase):
             "_probe", case, device, op, jit_enabled=without_dsl, without_dsl=without_dsl
         )
 
-    @parametrize("op", ("add.Tensor", "div.Tensor"))
+    @parametrize(
+        "op,kind,case",
+        [
+            (op, kind, case)
+            for op in ("add.Tensor", "div.Tensor")
+            for kind, case in SCALAR_CAPTURE_CASES
+        ]
+        + [("rsub.Tensor", "cpu", "dense")],
+    )
     @parametrize("dtype_name", ("float32", "bfloat16"))
-    @parametrize("kind,case", SCALAR_CAPTURE_CASES)
     def test_scalar_values_and_capture(
         self, device: str, op: str, dtype_name: str, kind: str, case: str
     ) -> None:
@@ -429,6 +509,7 @@ class TestPointwiseAot(TestCase):
         (
             ("dense", "out"),
             ("dense", "inplace"),
+            ("dense", "copy"),
             ("strided", "out"),
             ("generic", "out"),
             ("generic", "inplace"),
@@ -439,7 +520,7 @@ class TestPointwiseAot(TestCase):
     def test_large_chunks(
         self, device: str, dtype_name: str, case: str, variant: str
     ) -> None:
-        self._require_coverage("add.Tensor", device)
+        self._require_coverage("copy_" if variant == "copy" else "add.Tensor", device)
         self._run_probe("_chunk_probe", case, device, dtype_name, variant)
 
     @parametrize("distribution", ("uniform_", "normal_"))

@@ -25,31 +25,47 @@ class Copy(NativeCoverage):
     LAYOUT_IDS: dict[str, int] = {name: i + 1 for i, name in enumerate(LAYOUTS)}
 
     def kernel_precompile_grid(self) -> list[dict[str, Any]]:
-        return [
-            dict(
-                op=self.ATEN_OP,
-                word=word,
-                layout=layout,
-                full=full,
-                two_d=two_d,
-                eligible=True,
-            )
-            for word in dict.fromkeys(
-                size for _, size in _CFG.POINTWISE_AOT_DTYPES.values()
-            )
-            for layout, full, two_d in (
-                ("matrix", [False, True], False),
-                ("payload", False, False),
-                ("vector", [False, True], [False, True]),
-                ("tma", True, False),
-            )
-        ] + [
-            dict(op=self.ATEN_OP, word=word, layout="generic", eligible=True)
-            for word in (0, 2, 4)
-        ]
+        return (
+            [
+                dict(
+                    op=self.ATEN_OP,
+                    word=word,
+                    layout=layout,
+                    full=full,
+                    two_d=two_d,
+                    eligible=True,
+                )
+                for word in dict.fromkeys(
+                    size for _, size in _CFG.POINTWISE_AOT_DTYPES.values()
+                )
+                for layout, full, two_d in (
+                    ("matrix", [False, True], False),
+                    ("payload", False, False),
+                    ("vector", [False, True], [False, True]),
+                    ("tma", True, False),
+                )
+            ]
+            + [
+                dict(op=self.ATEN_OP, word=word, layout="generic", eligible=True)
+                for word in (0, 2, 4)
+            ]
+            + [
+                dict(
+                    op=self.ATEN_OP,
+                    word=word,
+                    layout="dense",
+                    full=full,
+                    work_per_thread=work,
+                    eligible=True,
+                )
+                for word in (2, 4)
+                for full in (False, True)
+                for work in (1, 8)
+            ]
+        )
 
     def cpp_includes(self) -> str:
-        return "#include <c10/core/impl/COW.h>\n#include <ATen/MemoryOverlap.h>\n#include <ATen/ExpandUtils.h>\n#include <ATen/TensorIterator.h>\n#include <vector>\n#include <array>\n#include <tuple>"
+        return "#include <cstdlib>\n#include <c10/core/impl/COW.h>\n#include <ATen/MemoryOverlap.h>\n#include <ATen/ExpandUtils.h>\n#include <ATen/TensorIterator.h>\n#include <vector>\n#include <array>\n#include <tuple>"
 
     def cpp_helpers(self) -> str:
         vector = _CFG.TRANSPOSE_VECTOR_MIN_BYTES
@@ -61,7 +77,7 @@ class Copy(NativeCoverage):
         )
         return f"""
 struct TransposeAotMatch {{
-  int layout=0, word=1;
+  int layout=0, word=1, work_per_thread=1;
   bool full=false;
   int64_t outer=1, b=0, middle=1, a=0, inner=1;
 }};
@@ -141,8 +157,10 @@ if (!self.is_cuda() || src.device() != self.device() || self.layout() != at::kSt
 const bool same_data = self.is_alias_of(src) && self.storage_offset() == src.storage_offset() &&
     self.sizes() == src.sizes() && self.strides() == src.strides() && self.scalar_type() == src.scalar_type() &&
     self.is_neg() == src.is_neg() && self.is_conj() == src.is_conj();
-if (!same_data) {{ at::assert_no_internal_overlap(self); at::assert_no_partial_overlap(self, src); }}
-if (at::IntArrayRef(at::infer_size(self.sizes(), src.sizes())) != self.sizes()) return false;
+if (!src._is_zerotensor()) {{
+  if (!same_data) {{ at::assert_no_internal_overlap(self); at::assert_no_partial_overlap(self, src); }}
+  if (at::IntArrayRef(at::infer_size(self.sizes(), src.sizes())) != self.sizes()) return false;
+}}
 """
         )
 
@@ -155,9 +173,21 @@ if (at::IntArrayRef(at::infer_size(self.sizes(), src.sizes())) != self.sizes()) 
             + f"""
 if (same_data || !self.numel()) {{ aot_result = self; return true; }}
 auto p = transpose_aot_match(self, src, _naot_props);
-if (!p.layout) {{ p.layout = {self.LAYOUT_IDS["generic"]}; p.word = !src._is_zerotensor() && src.scalar_type() == self.scalar_type() ? self.element_size() : 0; }}
-auto iterator = at::TensorIteratorConfig().add_output(self).add_const_input(src._is_zerotensor() ? self : src)
-    .resize_outputs(false).check_all_same_dtype(false).build();
+at::TensorIterator iterator;
+if (!p.layout) {{
+  p.word = !src._is_zerotensor() && src.scalar_type() == self.scalar_type() ? self.element_size() : 0;
+  p.layout = {self.LAYOUT_IDS["generic"]};
+  const bool dense = p.word && self.is_contiguous() && src.is_contiguous() && self.numel() == src.numel();
+  if (!dense) {{
+    iterator = at::TensorIteratorConfig().add_output(self).add_const_input(src._is_zerotensor() ? self : src)
+        .resize_outputs(false).check_all_same_dtype(false).set_check_mem_overlap(!src._is_zerotensor()).build();
+  }}
+  if (p.word && (dense || iterator.is_contiguous())) {{
+    p.layout = {self.LAYOUT_IDS["dense"]};
+    p.full = (reinterpret_cast<uintptr_t>(src.const_data_ptr()) | reinterpret_cast<uintptr_t>(self.const_data_ptr())) % 16 == 0;
+    p.work_per_thread = self.nbytes() >= 64 * 1024 * 1024 ? 8 : 1;
+  }}
+}}
 """
         )
 
@@ -165,12 +195,31 @@ auto iterator = at::TensorIteratorConfig().add_output(self).add_const_input(src.
         mode = self.LAYOUT_IDS[spec["layout"]]
         if spec["layout"] == "generic":
             return f"p.layout == {mode} && p.word == {spec['word']}"
+        if spec["layout"] == "dense":
+            return f"p.layout == {mode} && p.word == {spec['word']} && p.full == {str(spec['full']).lower()} && p.work_per_thread == {spec['work_per_thread']}"
         match = f"p.layout == {mode} && p.word == {spec['word']} && p.full == {str(spec['full']).lower()}"
         if spec["layout"] == "vector":
             match += f" && ((p.outer == 1 && p.middle == 1) == {str(spec.get('two_d', False)).lower()})"
         return match
 
     def cpp_launch(self, spec: dict[str, Any], launch_fn: str) -> str:
+        if spec["layout"] == "dense":
+            word = spec["word"]
+            return f"""
+const float mask = float((src.is_neg() != self.is_neg()) ? uint64_t(1) << {word * 8 - 1} : 0);
+const int64_t chunk_size = (int64_t(INT32_MAX) / 16) * (16 / {word});
+if (self.numel() <= chunk_size) {{
+  {launch_fn}(src, self, int32_t(self.numel()), mask, at::cuda::getCurrentCUDAStream());
+}} else {{
+  for (int64_t offset = 0; offset < self.numel(); offset += chunk_size) {{
+    const int64_t count = std::min(chunk_size, self.numel() - offset);
+    {launch_fn}(src.as_strided({{count}}, {{1}}, src.storage_offset() + offset),
+        self.as_strided({{count}}, {{1}}, self.storage_offset() + offset),
+        int32_t(count), mask, at::cuda::getCurrentCUDAStream());
+  }}
+}}
+aot_result = self;
+"""
         if spec["layout"] == "generic":
             word = spec["word"]
             dtype = (
