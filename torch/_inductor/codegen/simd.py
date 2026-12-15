@@ -40,6 +40,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
     from ..ir import IRNode
+    from ..runtime.hints import InductorMeta
 
 from ..ops_handler import registered_pointwise_ops, WrapperHandler
 from ..optimize_indexing import (
@@ -47,7 +48,6 @@ from ..optimize_indexing import (
     indexing_dtype_strength_reduction,
 )
 from ..runtime.coordinate_descent_tuner import CoordescTuner
-from ..runtime.hints import DeviceProperties, InductorMeta
 from ..runtime.runtime_utils import (
     ceildiv,
     green_text,
@@ -709,6 +709,8 @@ class SIMDKernel(Kernel[CSEVariableType], Generic[CSEVariableType]):
         self.min_xblock: int | None = None
         self.min_rblock: int | None = None
         self.saved_partial_accumulate: list[PartialAccumulate] = []
+        # Set when graph buffers, not a workspace, take the partial sums.
+        self.mix_order_partials_in_buffers = False
         self._index_dtype = (
             override_index_dtype
             if override_index_dtype is not None
@@ -3807,7 +3809,9 @@ class SIMDScheduling(BaseScheduling):
         if scheduler.MixOrderReduction.has_mixed_split_origins(node2):
             raise AssertionError("the reductions in node2 must not mix split origins")
 
-        self._codegen_mix_order_reduction(node1, node2, row_groups=node.row_groups)
+        self._codegen_mix_order_reduction(
+            node1, node2, node.mix_order_split_size, row_groups=node.row_groups
+        )
 
     @staticmethod
     def _mix_order_partial_layout(
@@ -3907,17 +3911,19 @@ class SIMDScheduling(BaseScheduling):
         node_schedule = kernel.features.node_schedule
         self.codegen_node_schedule_with_kernel(node_schedule, kernel)
 
-        # allocate workspace for this kernel
-        _, ws_name, ws_off = kernel.args.workspace(
-            len(kernel.saved_partial_accumulate)
-            * kernel.numels["r0_"]
-            * kernel.mix_order_row_groups
-            * kernel.mix_order_splits(),
-            False,
-            dtype=torch.float,
-        )
-        if ws_off != 0:
-            raise AssertionError(f"{ws_off=}")
+        ws_name = None
+        if not kernel.mix_order_partials_in_buffers:
+            # allocate workspace for this kernel
+            _, ws_name, ws_off = kernel.args.workspace(
+                len(kernel.saved_partial_accumulate)
+                * kernel.numels["r0_"]
+                * kernel.mix_order_row_groups
+                * kernel.mix_order_splits(),
+                False,
+                dtype=torch.float,
+            )
+            if ws_off != 0:
+                raise AssertionError(f"{ws_off=}")
         with kernel:
             kernel.codegen_body()
 
@@ -3962,26 +3968,18 @@ class SIMDScheduling(BaseScheduling):
             split_size = max(split_size, group_split)
         return min(split_size, max_split)
 
-    def _codegen_mix_order_reduction(self, node1, node2, *, row_groups: int = 1):
+    def _codegen_mix_order_reduction(
+        self, node1, node2, scheduled_split_size=None, *, row_groups: int = 1
+    ):
         numel, rnumel = scheduler.MixOrderReduction.get_numel_rnumel(node1)
-
-        def _pick_split_size():
-            # the overridden has highest priority
-            if config.triton.mix_order_reduction_split_size is not None:
-                return config.triton.mix_order_reduction_split_size
-
-            # heuristics based on number of SMs
-            device_prop = DeviceProperties.create(node1.get_device())
-            # split_size is decided based on hint.
-            # optimization_hint is fine here: the result is clamped to [16, 128],
-            # so any fallback value still produces a valid split size.
-            return self._mix_order_split_size(
-                V.graph.sizevars.optimization_hint(numel),
-                device_prop.multi_processor_count,
-                row_groups,
-            )
-
-        initial_split_size = _pick_split_size()
+        # A split size from the scheduler means that the second stages are regular
+        # scheduler nodes, which read the partial sums from graph buffers.
+        partials_in_buffers = scheduled_split_size is not None
+        initial_split_size = (
+            scheduled_split_size
+            if partials_in_buffers
+            else scheduler.MixOrderReduction.pick_split_size(node1, row_groups)
+        )
 
         # pyrefly: ignore [bad-assignment]
         metrics.codegen_mix_order_reduction += 1
@@ -3995,7 +3993,7 @@ class SIMDScheduling(BaseScheduling):
         # output
         is_split_reduction = bool(node2_reductions[0].node._split_size)
         rename = {}
-        if is_split_reduction:
+        if is_split_reduction and not partials_in_buffers:
             for subnode in node2_reductions:
                 bufname = subnode.get_outputs()[0].node.get_name()
                 rename[bufname] = subnode.split_second_stage_buffer().get_name()
@@ -4006,10 +4004,11 @@ class SIMDScheduling(BaseScheduling):
         partial_layouts = {}
         for subnode in node2_reductions:
             subnode.cancel_reduction_split()
-            bufname = subnode.node.get_name()
-            partial_layouts[rename.get(bufname, bufname)] = (
-                self._mix_order_partial_layout(subnode)
-            )
+            if not partials_in_buffers:
+                bufname = subnode.node.get_name()
+                partial_layouts[rename.get(bufname, bufname)] = (
+                    self._mix_order_partial_layout(subnode)
+                )
             converted = subnode.extract_pw_from_reduction()
             converted.swap_pw_red_dimension()
             if row_groups > 1:
@@ -4023,10 +4022,12 @@ class SIMDScheduling(BaseScheduling):
         kernel = self._create_kernel_for_mix_order_reduction(
             kernel_features, initial_split_size, row_groups=row_groups
         )
+        kernel.mix_order_partials_in_buffers = partials_in_buffers
 
         # The autotuning is skipped in deterministic mode
         if (
-            not torch._inductor.config.deterministic_mode_enabled()
+            not partials_in_buffers
+            and not torch._inductor.config.deterministic_mode_enabled()
             and config.triton.mix_order_reduction_split_size is None
             and not kernel.fixed_config
             and (
@@ -4060,7 +4061,7 @@ class SIMDScheduling(BaseScheduling):
             for_benchmark=False,
         )
 
-        if is_split_reduction:
+        if is_split_reduction and not partials_in_buffers:
             for subnode in node2_reductions:
                 if not self.scheduler:
                     raise AssertionError("expected self.scheduler to be set")
@@ -4088,6 +4089,21 @@ class SIMDScheduling(BaseScheduling):
         kernel.call_kernel(kernel.kernel_name, deallocate_ws=False)
         V.graph.removed_buffers |= kernel.removed_buffers
         V.graph.inplaced_to_remove |= kernel.inplaced_to_remove
+
+        if partials_in_buffers:
+            if not self.scheduler:
+                raise AssertionError("expected self.scheduler to be set")
+            node2_epilogue = [
+                node
+                for node in node2_epilogue
+                if node.get_name() not in self.scheduler.removed_ops
+            ]
+            if node2_epilogue:
+                self._codegen_nodes(
+                    node2_epilogue, self._kernel_group(node2_epilogue, fused_group)
+                )
+            self.free_buffers_in_scheduler()
+            return
 
         # an extra round of reduction
         if len(converted_nodes) != len(kernel.saved_partial_accumulate):
