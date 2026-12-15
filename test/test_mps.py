@@ -3857,9 +3857,11 @@ class TestMPS(TestCaseMPS):
         for dtype, exp_dtype in product([torch.float, torch.half, torch.bfloat16], int_dtypes):
             x = torch.rand(32, 33, device="mps", dtype=dtype) + 0.5
             e = torch.randint(-3, 4, (33, 32), device="mps", dtype=exp_dtype)
-            for ev in [e.t().contiguous(), e.t(), e[:1].t().expand(32, 33)]:
+            ea = e.abs()
+            for ev, base in [(e.t().contiguous(), ea.t().contiguous()), (e.t(), ea.t()),
+                             (e[:1].t().expand(32, 33), ea[:1].t().expand(32, 33))]:
                 self.assertEqual(torch.pow(x, ev), torch.pow(x.cpu(), ev.cpu()))
-                self.assertEqual(torch.pow(ev.abs(), x), torch.pow(ev.cpu().abs(), x.cpu()))
+                self.assertEqual(torch.pow(base, x), torch.pow(base.cpu(), x.cpu()))
 
     # Test addcmul
     def test_addcmul(self):
