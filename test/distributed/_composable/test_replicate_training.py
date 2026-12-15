@@ -74,13 +74,26 @@ class _SkipIfAcceleratorBackendMismatch:
     """
 
     def setUp(self):
-        # Skip before FSDPTest.setUp() (re)spawns any workers. The variant's
-        # primary device is resolved by the device-type base's setUpClass.
-        if torch.device(self.primary_device).type != DEVICE_TYPE:
+        # Skip before FSDPTest.setUp() (re)spawns any workers. Variant classes
+        # carry device_type as a plain string from the device base; the CPU
+        # variant skips here so CPU-only hosts keep a discoverable variant
+        # without spawning, and accelerator variants are gated on the backend
+        # mismatch below via the primary device resolved by the base's
+        # setUpClass.
+        device_type = type(self).device_type
+        if isinstance(device_type, property):
+            device_type = device_type.fget(type(self))
+        if device_type == "cpu":
+            self.skipTest(
+                "accelerator distributed tests skip the CPU variant; "
+                "the accelerator variants keep their own coverage"
+            )
+        primary = getattr(self, "primary_device", None)
+        if primary is not None and torch.device(primary).type != DEVICE_TYPE:
             self.skipTest(
                 f"worker infrastructure follows the {DEVICE_TYPE!r} accelerator "
                 f"selected in this process; skipping the "
-                f"{torch.device(self.primary_device).type!r} variant"
+                f"{torch.device(primary).type!r} variant"
             )
         super().setUp()
 
