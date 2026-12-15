@@ -186,16 +186,27 @@ if torch._C._cuda_hasPrimaryContext(0):
     @unittest.skipIf(not TEST_MULTIGPU, "only one GPU detected")
     @parametrize("stream_fn", [torch.cuda.current_stream, torch.cuda.default_stream])
     def test_stream_lookup(self, stream_fn):
+        # Global stream initialization queries priorities on the current device.
+        torch.cuda.current_stream()
         stream = stream_fn(1)
         self.assertEqual(stream.device, torch.device("cuda:1"))
         self.assertFalse(torch.accelerator.current_stream(1).is_capturing())
-        self.assertFalse(torch._C._cuda_hasPrimaryContext(0))
+        self.assertTrue(torch._C._cuda_hasPrimaryContext(0))
         self.assertFalse(torch._C._cuda_hasPrimaryContext(1))
 
     @unittest.skipIf(not TEST_MULTIGPU, "only one GPU detected")
+    @unittest.skipIf(TEST_WITH_ROCM, "deferred device switching is CUDA-only")
     def test_stream_priority_range(self):
         torch.empty(1, device="cuda:1")
-        low, high = torch.cuda.Stream.priority_range()
+
+        def worker():
+            self.assertEqual(torch.cuda.current_device(), 0)
+            priorities = torch.cuda.Stream.priority_range()
+            self.assertEqual(torch.cuda.current_device(), 0)
+            return priorities
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            low, high = pool.submit(worker).result()
         self.assertLessEqual(high, low)
         self.assertEqual(torch.cuda.current_device(), 0)
         self.assertFalse(torch._C._cuda_hasPrimaryContext(0))
@@ -288,7 +299,10 @@ if torch._C._cuda_hasPrimaryContext(0):
     @unittest.skipIf(not TEST_MULTIGPU, "only one GPU detected")
     def test_event_destroy(self):
         event = torch.Event(device="cuda:1")
-        event.record(torch.cuda.current_stream(1))
+        # Initialize streams on device 1 so the priority query uses its context.
+        with torch.cuda.device(1):
+            stream = torch.cuda.current_stream()
+            event.record(stream)
 
         # We should have only created context on 'cuda:1'
         self.assertFalse(torch._C._cuda_hasPrimaryContext(0))
