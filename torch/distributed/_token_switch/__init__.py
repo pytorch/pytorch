@@ -397,6 +397,15 @@ class TokenSwitchNCCL(TokenSwitch):
     dependencies and keep their storage alive until all uses finish. Before
     replacing or releasing storage, synchronize back to its allocation stream
     or use :meth:`~torch.Tensor.record_stream` to protect its lifetime.
+
+    Keep this switch and its routing handles alive until every CUDA Graph
+    that uses them has been destroyed. When they are dropped, NCCL EP
+    resources are reclaimed on later creation calls or process group shutdown.
+    If the process group is aborted, its remaining NCCL EP resources and
+    the tensor storage they reference remain allocated until process exit.
+    Run group and routing creation, explicit close, and process group shutdown
+    outside CUDA Graph capture. Serialize process group shutdown or abort with
+    group and routing creation and with explicit close.
     """
 
     def __init__(
@@ -427,7 +436,9 @@ class TokenSwitchNCCL(TokenSwitch):
     def close(self) -> None:
         """Release EP resources before destroying the process group.
 
-        Tear down captured graphs first. Closing synchronizes the CUDA device,
+        Tear down captured graphs first. Closing is collective and must be
+        called in the same order on all participating ranks. It waits for
+        each rank's CUDA device to finish before releasing shared buffers,
         invalidates routing handles, and is idempotent.
         """
         self._group.close()

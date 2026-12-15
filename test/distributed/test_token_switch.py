@@ -138,10 +138,12 @@ TOP_K = 1
 HIDDEN = 64
 TOKEN_SIZE_BYTES = HIDDEN * 2
 NUM_MULTI_ROUND_DISPATCH_COMBINE = 3
+# Four experts per rank keep the HT dispatch layout aligned on any local team.
+NCCL_EXPERTS_PER_RANK = 4
 
 
-def _generate_topk(rank, world_size, num_tokens, top_k, device):
-    remote_expert = (rank + 1) % world_size
+def _generate_topk(rank, world_size, num_tokens, top_k, device, *, experts_per_rank=1):
+    remote_expert = (rank + 1) % world_size * experts_per_rank
     topk_idx = torch.full(
         (num_tokens, top_k), remote_expert, dtype=torch.int64, device=device
     )
@@ -1292,6 +1294,10 @@ class _TokenSwitchNCCLSymmMemTests:
 
 
 @requires_nccl_ep()
+@unittest.skipIf(
+    torch.cuda.device_count() % 2 != 0,
+    "Two experts per rank require an even number of GPUs",
+)
 class TokenSwitchNCCLTest(
     _TokenSwitchNCCLSymmMemTests,
     _TokenSwitchFlatTests,
@@ -1322,6 +1328,10 @@ class TokenSwitchNCCLTest(
             pg = dist.distributed_c10d._get_default_group()
             rank = dist.get_rank(pg)
             world_size = dist.get_world_size(pg)
+            if world_size % 4 != 0:
+                raise unittest.SkipTest(
+                    "One expert per rank requires a multiple of four GPUs"
+                )
             print(f"rank {rank} creating token switch")
             dist.barrier(pg)
             cls._cached_token_switch = TokenSwitchNCCL(
@@ -1448,7 +1458,7 @@ class TokenSwitchRoutingDtypeTest(MultiProcContinuousTest):
             dist.barrier(pg)
             cls._cached_token_switch = TokenSwitchNCCL(
                 pg,
-                self.world_size,
+                self.world_size * NCCL_EXPERTS_PER_RANK,
                 NUM_TOKENS,
                 self.world_size * NUM_TOKENS,
                 TOKEN_SIZE_BYTES,
@@ -1467,7 +1477,12 @@ class TokenSwitchRoutingDtypeTest(MultiProcContinuousTest):
         torch.cuda.set_device(device)
         ts = self._get_token_switch()
         topk_idx, topk_weights = _generate_topk(
-            self.rank, self.world_size, NUM_TOKENS, TOP_K, device
+            self.rank,
+            self.world_size,
+            NUM_TOKENS,
+            TOP_K,
+            device,
+            experts_per_rank=NCCL_EXPERTS_PER_RANK,
         )
         topk_idx = topk_idx.to(dtype)
         routing = ts.create_routing(topk_idx, layout=layout)
@@ -1506,7 +1521,12 @@ class TokenSwitchRoutingDtypeTest(MultiProcContinuousTest):
         torch.cuda.set_device(device)
         ts = self._get_token_switch()
         topk_idx, topk_weights = _generate_topk(
-            self.rank, self.world_size, NUM_TOKENS, TOP_K, device
+            self.rank,
+            self.world_size,
+            NUM_TOKENS,
+            TOP_K,
+            device,
+            experts_per_rank=NCCL_EXPERTS_PER_RANK,
         )
         routing = ts.create_routing(topk_idx, layout=layout)
         num_recv = routing.handle.get_num_recv_tokens()
@@ -1733,7 +1753,7 @@ class TokenSwitchLifecycleTest(MultiProcContinuousTest):
         dist.barrier()
         switch = TokenSwitchNCCL(
             dist.distributed_c10d._get_default_group(),
-            self.world_size,
+            self.world_size * NCCL_EXPERTS_PER_RANK,
             16,
             self.world_size * 16,
             128,
@@ -1744,7 +1764,9 @@ class TokenSwitchLifecycleTest(MultiProcContinuousTest):
 
     def _ids(self, shift=1, dtype=torch.int64):
         dst = (self.rank + shift) % self.world_size
-        return torch.full((16, 1), dst, device="cuda", dtype=dtype)
+        return torch.full(
+            (16, 1), dst * NCCL_EXPERTS_PER_RANK, device="cuda", dtype=dtype
+        )
 
     def _inputs(self, close_on_cleanup=True):
         switch = self._switch(close_on_cleanup)
@@ -1768,19 +1790,139 @@ class TokenSwitchLifecycleTest(MultiProcContinuousTest):
     def test_close_with_retained_routing(self):
         switch, routing = self._inputs()
         tokens, weights, received, scores, ids = self._buffers(self.rank)
+        pg = dist.distributed_c10d._get_default_group()
+        hook_counts = []
+        closing = False
+
+        def read_routing(_, handle=routing.handle):
+            # Fail before trying to reacquire the native mutex during close.
+            self.assertFalse(closing, "TokenSwitch close invoked a process group hook")
+            hook_counts.append(handle.get_num_recv_tokens())
+
+        pg.register_pre_hook(0, read_routing)
+        pg.register_post_hook(0, read_routing)
         other_device = (self.rank + 1) % self.world_size
-        with torch.cuda.device(other_device):
-            switch.close()
-            switch.close()
-            self.assertEqual(torch.cuda.current_device(), other_device)
+        try:
+            dist.barrier()
+            self.assertEqual(hook_counts, [16, 16])
+            closing = True
+            with torch.cuda.device(other_device):
+                switch.close()
+                switch.close()
+                self.assertEqual(torch.cuda.current_device(), other_device)
+        finally:
+            pg.unregister_pre_hook(0)
+            pg.unregister_post_hook(0)
         with self.assertRaisesRegex(ValueError, "group is closed"):
             switch.dispatch(routing, tokens, weights, out=(received, scores, ids))
         with self.assertRaisesRegex(ValueError, "group is closed"):
             routing.handle.get_num_recv_tokens()
         with self.assertRaisesRegex(ValueError, "group is closed"):
             switch.create_routing(routing.topk_idx, layout="flat")
-        del routing, switch
+        del read_routing, routing, switch
         gc.collect()
+
+    @skip_if_lt_x_gpu(2)
+    def test_release_routing_during_graph_capture(self):
+        switch, routing = self._inputs()
+        graph = torch.cuda.CUDAGraph()
+        value = torch.zeros((), device="cuda")
+        with torch.cuda.graph(graph):
+            value.add_(1)
+            del routing
+        graph.replay()
+        self.assertEqual(value.item(), 1)
+        del graph
+        replacement = switch.create_routing(self._ids(), layout="flat")
+        self.assertEqual(replacement.handle.get_num_recv_tokens(), 16)
+
+    @skip_if_lt_x_gpu(2)
+    def test_release_group_during_capture_on_another_stream(self):
+        switch, routing = self._inputs(close_on_cleanup=False)
+        original_stream = torch.cuda.current_stream()
+        graph = torch.cuda.CUDAGraph()
+        value = torch.zeros((), device="cuda")
+        with torch.cuda.graph(graph):
+            value.add_(1)
+            with torch.cuda.stream(original_stream):
+                if self.rank == 0:
+                    del routing, switch
+        graph.replay()
+        self.assertEqual(value.item(), 1)
+        del graph
+
+        # Rank zero is done with the first group, but its peers still use it.
+        self._switch()
+        if self.rank != 0:
+            self.assertEqual(routing.handle.get_num_recv_tokens(), 16)
+            del routing, switch
+        self._switch()
+
+    @skip_if_lt_x_gpu(2)
+    def test_destroy_process_group_with_live_routing(self):
+        torch.cuda.set_device(self.rank)
+        options = dist.ProcessGroupNCCL2.Options()
+        options.lazy_init = True
+        group = dist.new_group(
+            backend="nccl2",
+            pg_options=options,
+            device_id=torch.device("cuda", self.rank),
+        )
+        switch = TokenSwitchNCCL(
+            group,
+            self.world_size * NCCL_EXPERTS_PER_RANK,
+            16,
+            self.world_size * 16,
+            128,
+        )
+        routing = switch.create_routing(self._ids(), layout="flat")
+        dist.destroy_process_group(group)
+        with self.assertRaisesRegex(ValueError, "group is closed"):
+            routing.handle.get_num_recv_tokens()
+        switch.close()
+
+    @skip_if_lt_x_gpu(2)
+    def test_shutdown_aborts_when_ep_cleanup_fails(self):
+        device = torch.device("cuda", self.rank)
+        torch.cuda.set_device(device)
+        group = dist.new_group(backend="nccl2", device_id=device)
+        self.addCleanup(dist.destroy_process_group, group)
+        switch = TokenSwitchNCCL(
+            group,
+            self.world_size * NCCL_EXPERTS_PER_RANK,
+            16,
+            self.world_size * 16,
+            128,
+        )
+        routing = switch.create_routing(self._ids(), layout="flat")
+        self.assertEqual(routing.handle.get_num_recv_tokens(), 16)
+        torch.cuda.synchronize(device)
+        dist.barrier(group)
+        backend = group._get_backend(device)
+        self.assertNotEqual(backend.comm_ptr, 0)
+        release = switch._ep._release_process_group
+
+        def fail_graceful_release(process_group, abort):
+            if not abort:
+                raise RuntimeError("injected NCCL EP cleanup error")
+            release(process_group, abort)
+
+        with patch.object(switch._ep, "_release_process_group", fail_graceful_release):
+            with self.assertRaisesRegex(RuntimeError, "injected NCCL EP cleanup error"):
+                group.shutdown()
+        self.assertEqual(backend.comm_ptr, 0)
+        with self.assertRaisesRegex(ValueError, "group is closed"):
+            routing.handle.get_num_recv_tokens()
+        switch.close()
+
+    @skip_if_lt_x_gpu(2)
+    def test_rejects_insufficient_experts_per_local_team(self):
+        torch.cuda.set_device(self.rank)
+        group = dist.new_group(ranks=[0], backend="nccl")
+        if self.rank == 0:
+            self.addCleanup(dist.destroy_process_group, group)
+            with self.assertRaisesRegex(ValueError, "experts per local NCCL team"):
+                TokenSwitchNCCL(group, 1, 16, 16, 128)
 
     @skip_if_lt_x_gpu(2)
     def test_handle_retains_group(self):
@@ -1807,9 +1949,12 @@ class TokenSwitchLifecycleTest(MultiProcContinuousTest):
         tokens, weights, received, scores, ids = self._buffers(self.rank)
         wide = tokens.new_zeros(16, 65)
         wide_received = received.new_zeros(received.shape[0], 65)
+        unaligned = tokens.new_zeros(16, 60)
+        unaligned_received = received.new_zeros(received.shape[0], 60)
         dispatch_cases = [
             ("tokens must have one row", tokens[:8], weights[:8], received, ids),
             ("above max_token_bytes", wide, weights, wide_received, ids),
+            ("multiple of 16 bytes", unaligned, weights, unaligned_received, ids),
             ("topk_weights must be float32", tokens, weights.double(), received, ids),
             ("out_tokens must have at least", tokens, weights, received[:8], ids),
             ("out_topk_idx must be", tokens, weights, received, ids[:8]),
@@ -1821,6 +1966,8 @@ class TokenSwitchLifecycleTest(MultiProcContinuousTest):
             ep._nccl_ep_combine(handle, received, tokens[:8].clone())
         with self.assertRaisesRegex(ValueError, "topk_idx must be"):
             switch.create_routing(self._ids()[:, 0], layout="flat")
+        with self.assertRaisesRegex(ValueError, "positive power of two"):
+            switch.create_routing(self._ids(), layout="expert_major", alignment=3)
 
     @skip_if_lt_x_gpu(2)
     def test_sync_roundtrip_and_backward_on_caller_stream(self):
