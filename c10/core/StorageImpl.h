@@ -296,8 +296,9 @@ struct C10_API StorageImpl : public c10::intrusive_ptr_target {
     resizable_ = false;
   }
 
-  // This method can be used only after storage construction and cannot be used
-  // to modify storage status
+  // Marks a device (non-CPU) storage received from another process via IPC,
+  // which doesn't own a process-local device allocation. CPU storages shared
+  // via file descriptor or filename never set this flag.
   void set_received_ipc(bool received_ipc) {
     received_ipc_ = received_ipc;
   }
@@ -433,8 +434,6 @@ struct C10_API StorageImpl : public c10::intrusive_ptr_target {
   SymInt size_bytes_;
   bool size_bytes_is_heap_allocated_;
   bool resizable_;
-  // Identifies that Storage was received from another process via IPC and
-  // doesn't own a process-local device allocation
   bool received_ipc_;
   // Keep the common data access paths behind one branch each.
   bool has_immutable_data_ptr_check_ = false;
