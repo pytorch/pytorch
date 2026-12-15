@@ -2000,7 +2000,7 @@ def _window_to_pftrace(
     def add_track(uuid, parent, is_proc, pid, tid, name):
         tracks.append((uuid, parent, is_proc, pid_int(pid), pid_int(tid), str(name)))
 
-    def track_for(pid, tid, proc_label="", thr_label=""):
+    def ensure_process_track(pid, proc_label=""):
         if ("p", pid) not in uuids:
             uuids[("p", pid)] = len(uuids) + 1
             add_track(
@@ -2011,18 +2011,55 @@ def _window_to_pftrace(
                 0,
                 str(proc_name.get(pid) or proc_label or pid),
             )
+        return uuids[("p", pid)]
+
+    def track_for(pid, tid, proc_label="", thr_label=""):
+        parent_uuid = ensure_process_track(pid, proc_label)
         key = ("t", pid, tid)
         if key not in uuids:
             uuids[key] = len(uuids) + 1
             add_track(
                 uuids[key],
-                uuids[("p", pid)],
+                parent_uuid,
                 False,
                 pid,
                 tid,
                 str(thr_name.get(key) or thr_label or tid),
             )
         return uuids[key]
+
+    def named_track_for(parent_uuid, name, slot_key, sibling_merge_key=""):
+        key = ("n", parent_uuid, name, slot_key)
+        if key not in uuids:
+            uuids[key] = len(uuids) + 1
+            tracks.append(
+                (
+                    uuids[key],
+                    parent_uuid,
+                    False,
+                    0,
+                    0,
+                    str(name),
+                    True,
+                    sibling_merge_key,
+                )
+            )
+        return uuids[key]
+
+    def profiler_child_track(name, slot_key, sibling_merge_key=""):
+        # Group profiler-owned tracks ("Spans", "Overhead") under one named
+        # "PyTorch Profiler" track parented to the main CPU process, matching
+        # Kineto's PerfettoTraceLogger.
+        main_pid = next(
+            (k[1] for k in uuids if isinstance(k, tuple) and k[0] == "p"),
+            next(
+                (p for p in proc_name if isinstance(p, int)),
+                os.getpid(),
+            ),
+        )
+        proc_uuid = ensure_process_track(main_pid, "python")
+        prof_uuid = named_track_for(proc_uuid, "PyTorch Profiler", "root")
+        return named_track_for(prof_uuid, name, slot_key, sibling_merge_key)
 
     def gpu_uuids(pid_arr, tid_arr, proc_fmt, thr_fmt, is_gpu=True):
         # (pid, tid) -> uuid for whole columns: unique pairs (packed into one int64 key) each
@@ -2134,15 +2171,30 @@ def _window_to_pftrace(
     cpu_cats: list = []
     cpu_args: list = []
     has_args = False
+    span_ts_raw: list = []
+    span_dur_raw: list = []
+    span_names: list = []
+    span_args: list = []
+    span_has_args = False
     for e in cpu_data.get("traceEvents", []):
-        if (
-            not isinstance(e, dict)
-            or e.get("ph") != "X"
-            or e.get("cat") in _NON_CPU_CATS
-        ):
+        if not isinstance(e, dict) or e.get("ph") != "X":
             continue
+        cat = e.get("cat")
         a = e.get("args") if isinstance(e.get("args"), dict) else {}
-        if e.get("cat") in ("cpu_op", "user_annotation") and "External id" in a:
+        if cat == "Trace":
+            span_ts_raw.append(e.get("ts", 0.0))
+            span_dur_raw.append(e.get("dur", 0.0))
+            span_names.append(str(e.get("name", "")))
+            span_args.append(
+                (_orjson.dumps(a) if _orjson is not None else json.dumps(a))
+                if a
+                else None
+            )
+            span_has_args = span_has_args or bool(a)
+            continue
+        if cat in _NON_CPU_CATS:
+            continue
+        if cat in ("cpu_op", "user_annotation") and "External id" in a:
             try:
                 cpu_thread_by_external_id[int(a["External id"])] = (
                     e.get("pid"),
@@ -2154,7 +2206,7 @@ def _window_to_pftrace(
         cpu_dur_raw.append(e.get("dur", 0.0))
         cpu_uuid.append(track_for(e.get("pid"), e.get("tid")))
         cpu_names.append(str(e.get("name", "")))
-        cpu_cats.append(str(e.get("cat", "")))
+        cpu_cats.append(str(cat or ""))
         # orjson (when present) emits bytes ~5x faster than stdlib json; json_anno takes
         # either. The native side parses the blob, so this avoids a slow per-event dumps.
         cpu_args.append(
@@ -2267,7 +2319,31 @@ def _window_to_pftrace(
             cats=[ks] * len(keep),
         )
 
-    # --- overhead (own lane), dropping the trailing buffer-request artifact ---
+    # --- profiler spans under process -> "PyTorch Profiler" -> "Spans" ---
+    if span_ts_raw:
+        ts_arr = base_ns + np.round(
+            np.asarray(span_ts_raw, dtype=np.float64) * 1000.0
+        ).astype(np.int64)
+        dur_arr = np.maximum(
+            np.round(np.asarray(span_dur_raw, dtype=np.float64) * 1000.0).astype(
+                np.int64
+            ),
+            0,
+        )
+        # One merged source track per span so overlapping spans never nest
+        # incorrectly, matching Kineto's PerfettoTraceLogger.
+        span_uu = np.asarray(
+            [
+                profiler_child_track("Spans", idx, "kineto.spans")
+                for idx in range(len(span_ts_raw))
+            ],
+            dtype=np.uint64,
+        )
+        jsons = [json_anno(span_args)] if span_has_args else ()
+        add_group(ts_arr, ts_arr + dur_arr, span_uu, span_names, jsons=jsons)
+
+    # --- overhead under process -> "PyTorch Profiler" -> "Overhead", dropping
+    #     the trailing buffer-request artifact ---
     c = _col("overhead")
     if c is not None:
         max_non_overhead_end = 0
@@ -2293,10 +2369,20 @@ def _window_to_pftrace(
         )
         idx = np.nonzero(keep)[0]
         if len(idx):
-            u = track_for(_OVERHEAD_PID, 0, "Overhead", "Overhead")
-            uu = np.full(len(idx), u, dtype=np.uint64)
+            oh_names = [name_l[i] for i in idx.tolist()]
+            uu = np.asarray(
+                [
+                    profiler_child_track("Overhead", nm, "kineto.overhead")
+                    for nm in oh_names
+                ],
+                dtype=np.uint64,
+            )
             add_group(
-                starts[idx], c["end_ns"][idx], uu, [name_l[i] for i in idx.tolist()]
+                starts[idx],
+                c["end_ns"][idx],
+                uu,
+                oh_names,
+                cats=["overhead"] * len(idx),
             )
 
     # --- cuda_sync: device via context, stream via the sync record, wait_on join ---

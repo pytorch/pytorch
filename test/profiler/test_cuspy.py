@@ -2701,6 +2701,197 @@ class TestCuspyRecordsCUDA(TestCase):
             },
         )
 
+    def test_pftrace_profiler_spans_and_overhead_tracks(self):
+        # Verify "Trace" spans and CUPTI overhead live under a process-parented
+        # "PyTorch Profiler" track ("Spans" and "Overhead" merged children),
+        # matching Kineto's PerfettoTraceLogger rather than dropping spans or
+        # creating a standalone Overhead process. Runs the real native encoder.
+        # Field numbers: TrackDescriptor.uuid=1, name=2, process=3, thread=4,
+        # parent_uuid=5, sibling_merge_behavior=15, sibling_merge_key=16;
+        # TrackEvent.type=9, track_uuid=11, name_iid=10, category_iids=3.
+        import tempfile
+
+        import numpy as np
+
+        from torch.profiler._cuspy.trace import merge_trace_window_into_chrome_trace
+
+        def i64(*vals):
+            return np.array(vals, dtype=np.int64)
+
+        cpu = {
+            "baseTimeNanoseconds": 1_000_000,
+            "traceEvents": [
+                {
+                    "ph": "M",
+                    "name": "process_name",
+                    "pid": 4242,
+                    "tid": 0,
+                    "args": {"name": "python"},
+                },
+                {
+                    "ph": "X",
+                    "cat": "cpu_op",
+                    "name": "aten::add",
+                    "pid": 4242,
+                    "tid": 4242,
+                    "ts": 10.0,
+                    "dur": 5.0,
+                },
+                {
+                    "ph": "X",
+                    "cat": "Trace",
+                    "name": "PyTorch Profiler (0)",
+                    "pid": "Spans",
+                    "tid": "PyTorch Profiler",
+                    "ts": 0.0,
+                    "dur": 100.0,
+                    "args": {"Op count": 1},
+                },
+            ],
+        }
+        columns = {
+            "overhead": {
+                "start_ns": i64(1_020_000, 1_025_000),
+                "end_ns": i64(1_030_000, 1_035_000),
+                "name": np.array(["CUPTI Resource", "Buffer Flush"], dtype=object),
+            }
+        }
+        window = {"columns": columns, "user_annotations": {}}
+
+        with tempfile.TemporaryDirectory() as d:
+            cpu_path = os.path.join(d, "cpu.json")
+            with open(cpu_path, "wb") as f:
+                f.write(json.dumps(cpu).encode())
+            out_path = os.path.join(d, "out.pftrace")
+            merge_trace_window_into_chrome_trace(cpu_path, out_path, window)
+            packets = _pftrace_packets(out_path)
+
+        proc_tracks: dict[int, int] = {}  # uuid -> pid
+        named_tracks: dict[int, dict[str, object]] = {}
+        event_names: dict[int, str] = {}
+        event_cats: dict[int, str] = {}
+        begins: list[tuple[int, str, list[str]]] = []
+
+        for pkt in packets:
+            for fn, wt, v in _pb_fields(pkt):
+                if fn == 60 and wt == 2:
+                    tf = _pb_fields(v)
+                    uuid = next(tv for tfn, twt, tv in tf if tfn == 1 and twt == 0)
+                    parent = next(
+                        (tv for tfn, twt, tv in tf if tfn == 5 and twt == 0), 0
+                    )
+                    proc = next(
+                        (tv for tfn, twt, tv in tf if tfn == 3 and twt == 2), None
+                    )
+                    thr = next(
+                        (tv for tfn, twt, tv in tf if tfn == 4 and twt == 2), None
+                    )
+                    if proc is not None:
+                        pid = next(pv for pfn, pwt, pv in _pb_fields(proc) if pfn == 1)
+                        proc_tracks[uuid] = pid
+                    elif thr is None:
+                        tname = next(
+                            (
+                                bytes(tv).decode()
+                                for tfn, twt, tv in tf
+                                if tfn == 2 and twt == 2
+                            ),
+                            "",
+                        )
+                        merge_beh = next(
+                            (tv for tfn, twt, tv in tf if tfn == 15 and twt == 0), 0
+                        )
+                        merge_key = next(
+                            (
+                                bytes(tv).decode()
+                                for tfn, twt, tv in tf
+                                if tfn == 16 and twt == 2
+                            ),
+                            "",
+                        )
+                        named_tracks[uuid] = {
+                            "parent": parent,
+                            "name": tname,
+                            "merge_beh": merge_beh,
+                            "merge_key": merge_key,
+                        }
+                elif fn == 12 and wt == 2:
+                    for ifn, iwt, iv in _pb_fields(v):
+                        if ifn == 2 and iwt == 2:
+                            en = _pb_fields(iv)
+                            iid = next(x for k, w, x in en if k == 1 and w == 0)
+                            nm = next(
+                                bytes(x).decode() for k, w, x in en if k == 2 and w == 2
+                            )
+                            event_names[iid] = nm
+                        elif ifn == 1 and iwt == 2:
+                            ec = _pb_fields(iv)
+                            iid = next(x for k, w, x in ec if k == 1 and w == 0)
+                            nm = next(
+                                bytes(x).decode() for k, w, x in ec if k == 2 and w == 2
+                            )
+                            event_cats[iid] = nm
+                elif fn == 11 and wt == 2:
+                    te = _pb_fields(v)
+                    ev_type = next(
+                        (tv for tfn, twt, tv in te if tfn == 9 and twt == 0), 0
+                    )
+                    if ev_type != 1:  # TYPE_SLICE_BEGIN
+                        continue
+                    tu = next(tv for tfn, twt, tv in te if tfn == 11 and twt == 0)
+                    niid = next(
+                        (tv for tfn, twt, tv in te if tfn == 10 and twt == 0), 0
+                    )
+                    ciids = [tv for tfn, twt, tv in te if tfn == 3 and twt == 0]
+                    begins.append(
+                        (
+                            tu,
+                            event_names.get(niid, ""),
+                            [event_cats.get(c, "") for c in ciids],
+                        )
+                    )
+
+        # Exactly one process track (4242) -- no fake "Spans" or Overhead pid.
+        self.assertEqual(list(proc_tracks.values()), [4242])
+        proc_uuid = next(iter(proc_tracks))
+
+        prof_uuids = [
+            u
+            for u, info in named_tracks.items()
+            if info["name"] == "PyTorch Profiler" and info["parent"] == proc_uuid
+        ]
+        self.assertEqual(len(prof_uuids), 1)
+        prof_uuid = prof_uuids[0]
+
+        span_tracks = {
+            u: info
+            for u, info in named_tracks.items()
+            if info["name"] == "Spans" and info["parent"] == prof_uuid
+        }
+        self.assertEqual(len(span_tracks), 1)
+        for info in span_tracks.values():
+            self.assertEqual(info["merge_beh"], 3)
+            self.assertEqual(info["merge_key"], "kineto.spans")
+
+        oh_tracks = {
+            u: info
+            for u, info in named_tracks.items()
+            if info["name"] == "Overhead" and info["parent"] == prof_uuid
+        }
+        self.assertEqual(len(oh_tracks), 2)
+        for info in oh_tracks.values():
+            self.assertEqual(info["merge_beh"], 3)
+            self.assertEqual(info["merge_key"], "kineto.overhead")
+
+        span_slices = [nm for u, nm, _ in begins if u in span_tracks]
+        self.assertEqual(span_slices, ["PyTorch Profiler (0)"])
+
+        oh_slices = [(nm, cats) for u, nm, cats in begins if u in oh_tracks]
+        self.assertEqual(
+            oh_slices,
+            [("CUPTI Resource", ["overhead"]), ("Buffer Flush", ["overhead"])],
+        )
+
     def test_pftrace_render_stage_spreads_graph_annotation(self):
         # A graph-node annotation (mark_kernels region -- e.g. a collective's process-group
         # name recorded at capture via annotate_barrier) is spread onto the GPU render stage as
