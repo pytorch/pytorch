@@ -641,8 +641,9 @@ Start with `reduce="microbatch"`, which frees the gradient accumulators. Add
 `reshard="layer"` for the lowest parameter memory. Non-default policies require
 one full backward per stage and microbatch. Schedules that split the backward
 into input and weight passes (`ScheduleInterleavedZeroBubble`,
-`ScheduleZBVZeroBubble`, and `ScheduleDualPipeV`) and stages with a
-`dw_builder` accept only the default and raise `ValueError` for other policies.
+`ScheduleZBVZeroBubble`, and `ScheduleDualPipeV`), stages with a `dw_builder`,
+and the compute-only executor of `PipelineScheduleMulti` itself accept only the
+default and raise `ValueError` for other policies.
 `reshard="layer"` also requires sharded parameters, so groups that only
 replicate them, such as `replicate()` modules, raise `ValueError`. Non-default
 policies apply through the stage module's FSDP state, so the stage module must
@@ -667,12 +668,15 @@ same groups in the same order. Each reduce-scatter includes only the parameters
 that received a gradient, so a parameter that some ranks do not use in a
 microbatch, such as an MoE expert that receives no tokens, needs
 `set_reduce_scatter_unused_params(True)` on its FSDP module. A group that some
-ranks do not use in a microbatch is not supported. Each stage's final gradient
-reduction checks that the data-parallel ranks reduced the same groups and
-parameters in the same order, with one small all-gather per reduction process
-group and a host synchronization, and raises `RuntimeError` otherwise. The
-default policy reduces all groups in a fixed order at the end of the step
-instead.
+ranks do not use in a microbatch is not supported. At each stage's final
+gradient reduction, the data-parallel ranks all-gather a hash of the groups and
+parameters they reduced, one small all-gather per reduction process group, and
+at the end of `step()` every rank raises `RuntimeError` on a mismatch, with one
+host synchronization. This catches mismatched reductions that complete; a
+mismatch that changes the number or size of the reductions can instead hang or
+fail in the collective. The check does not run during graph capture, e.g. with
+CUDA graphs, so captured steps and their replays are not checked. The default
+policy reduces all groups in a fixed order at the end of the step instead.
 
 ## Logging
 

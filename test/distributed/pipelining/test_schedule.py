@@ -462,6 +462,7 @@ class MockPipelineStage(_PipelineStageBase):
         self.group_rank = kwargs.get("group_rank", 0)
         self.group = kwargs.get("group")
         self.p2p_per_edge = False
+        self._gathered_gradient_reductions = []
 
     def _create_grad_recv_info(self, *args, **kwargs):
         return None
@@ -4047,16 +4048,11 @@ class TestFSDPPolicy(TestCase):
                     prepare(actions, policy)
 
     def test_compute_only_executor_rejects_policy(self):
-        stage = _make_adjacency_stage(0, 1, 0, {0: tuple()}, {0: []})
-        stage.dw_builder = None
-        stage.submod = torch.nn.Linear(1, 1)
-        schedule = PipelineScheduleMulti(
-            [stage], n_microbatches=1, fsdp_policy=FSDPPolicy(reduce="microbatch")
-        )
-        schedule.pipeline_order = {0: [None]}
+        stage = MockPipelineStage(num_stages=1)
+        policy = FSDPPolicy(reduce="microbatch")
         with self.assertRaisesRegex(ValueError, "without FSDP gradient finalization"):
-            schedule.step()
-        self.assertEqual(stage._fsdp_policy, FSDPPolicy())
+            PipelineScheduleMulti([stage], n_microbatches=1, fsdp_policy=policy)
+        PipelineScheduleMulti([stage], n_microbatches=1)
 
     def test_stage_rejects_split_backward_and_dw_builder(self):
         stage = MockPipelineStage(num_stages=1)

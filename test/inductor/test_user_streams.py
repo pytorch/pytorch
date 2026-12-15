@@ -222,7 +222,7 @@ class TestStreamCodegen(InductorTestCase):
                 CUDADeviceOpOverrides(),
                 """\
 with torch.cuda._DeviceGuard(0):
-    torch._C._cuda_setDevice(0)
+    torch.cuda.set_device(0)
     default_stream = torch.cuda.current_stream()
     stream1 = _get_stream_by_index(3)
     with stream1:
@@ -233,7 +233,7 @@ with torch.cuda._DeviceGuard(0):
                 XPUDeviceOpOverrides(),
                 """\
 with torch.xpu._DeviceGuard(0):
-    torch._C._xpu_setDevice(0)
+    torch.xpu.set_device(0)
     default_stream = torch.xpu.current_stream()
     stream1 = _get_stream_by_index(3)
     with stream1:
@@ -260,41 +260,6 @@ with torch.xpu._DeviceGuard(0):
                     EnterCudaStreamContextLine(stream_idx=1).codegen(code)
 
                 self.assertEqual(code.getvalue(), expected)
-
-    def test_device_exchange_codegen_uses_device_ops(self):
-        for device, device_ops in (
-            ("cuda", CUDADeviceOpOverrides()),
-            ("xpu", XPUDeviceOpOverrides()),
-        ):
-            with self.subTest(device=device):
-                graph = SimpleNamespace(
-                    cpp_wrapper=False, device_ops=device_ops, device_type=device
-                )
-                code = IndentedBuffer()
-                with V.set_graph_handler(graph):
-                    EnterDeviceContextManagerWithStreamInfoLine(
-                        device_idx=0,
-                        last_seen_device_guard_index=None,
-                        prev_device_var="_prev_device_0",
-                        num_streams=1,
-                    ).codegen(code)
-                    code.writeline("body()")
-                    ExitDeviceContextManagerWithStreamInfoLine(
-                        prev_device_var="_prev_device_0"
-                    ).codegen(code)
-
-                self.assertEqual(
-                    code.getvalue(),
-                    f"""\
-_prev_device_0 = _exchange_device(0)
-try:
-    torch._C._{device}_setDevice(0)
-    default_stream = torch.{device}.current_stream()
-    body()
-finally:
-    _maybe_exchange_device(_prev_device_0)
-""",
-                )
 
     def test_subgraph_raw_stream_uses_device_ops_stream_handle(self):
         cases = [

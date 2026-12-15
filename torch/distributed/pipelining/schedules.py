@@ -1305,6 +1305,7 @@ class PipelineScheduleSingle(_PipelineSchedule):
                 )
         finally:
             self._loss_kwarg_mbs = None
+        self._stage._check_gradient_reductions()
 
         # Return merged results per original format
         if self._stage.is_last and return_outputs:
@@ -2785,7 +2786,9 @@ class PipelineScheduleMulti(_PipelineSchedule):
 
     ``fsdp_policy`` sets when FSDP-wrapped stages reshard their parameters and
     reduce-scatter their gradients. See :class:`~torch.distributed.pipelining.FSDPPolicy`. Defaults to
-    ``FSDPPolicy()``.
+    ``FSDPPolicy()``. This class's own compute-only executor raises ``ValueError``
+    at construction for a non-default policy; runtime schedules such as
+    ``ScheduleInterleaved1F1B`` support it.
     """
 
     def __init__(
@@ -2812,6 +2815,19 @@ class PipelineScheduleMulti(_PipelineSchedule):
             scale_grads=scale_grads,
             fsdp_policy=fsdp_policy,
         )
+        # The compute-only executor scales gradients without finalizing FSDP's
+        # backward, so it cannot complete the reductions that a non-default
+        # policy starts.
+        if (
+            self._fsdp_policy._requires_full_backward
+            and type(self)._step_microbatches is PipelineScheduleMulti._step_microbatches
+        ):
+            raise ValueError(
+                f"{type(self).__name__} runs a compute-only schedule without FSDP "
+                f"gradient finalization, so it does not support {self._fsdp_policy}. "
+                "Use a runtime schedule such as ScheduleInterleaved1F1B or "
+                "ScheduleLoopedBFS."
+            )
         # Self attributes
         self._stages = stages
         self._num_stages = stages[0].num_stages
@@ -3109,6 +3125,10 @@ class PipelineScheduleMulti(_PipelineSchedule):
                 )
         finally:
             self._loss_kwarg_mbs = None
+        # After every stage has gathered, so that the check's host sync does
+        # not stall the schedule and no rank raises before all gathers.
+        for stage in self._stages:
+            stage._check_gradient_reductions()
 
         # Return merged results per original format
         for stage in self._stages:
@@ -3132,15 +3152,6 @@ class PipelineScheduleMulti(_PipelineSchedule):
         TODO: Does not use sorted_batch_isend_irecv(). As a result, this schedule does
         not support models with skip connections.
         """
-        # This executor scales gradients without finalizing FSDP's backward, so
-        # it cannot complete the reductions that a non-default policy starts.
-        if self._fsdp_policy._requires_full_backward:
-            raise ValueError(
-                f"{type(self).__name__} runs a compute-only schedule without FSDP "
-                f"gradient finalization, so it does not support {self._fsdp_policy}. "
-                "Use a runtime schedule such as ScheduleInterleaved1F1B or "
-                "ScheduleLoopedBFS, or _PipelineScheduleRuntime for a custom order."
-            )
         arg_mbs, kwarg_mbs = self._check_inputs(arg_mbs, kwarg_mbs, target_mbs, losses)
         maybe_first_target = target_mbs[0] if target_mbs is not None else None
         self._initialize_stages(

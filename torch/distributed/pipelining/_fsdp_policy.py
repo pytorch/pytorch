@@ -28,7 +28,9 @@ class FSDPPolicy:
     :class:`~torch.distributed.pipelining.schedules.ScheduleLoopedBFS`.
     Schedules that split the backward into input and weight passes raise
     ``ValueError``, and so do stages with a ``dw_builder``, whose weight pass
-    runs after FSDP's backward hooks.
+    runs after FSDP's backward hooks, and the compute-only executor of
+    :class:`~torch.distributed.pipelining.schedules.PipelineScheduleMulti`
+    itself, which does not finalize FSDP's backward.
 
     Pass the policy to a schedule as ``fsdp_policy``. Each FSDP parameter group
     is one unit of the policy. A ``fully_shard`` call creates one group, or one
@@ -83,13 +85,17 @@ class FSDPPolicy:
               in a microbatch, such as an MoE expert that receives no tokens,
               needs ``set_reduce_scatter_unused_params(True)`` on its FSDP
               module. A group that some ranks do not use in a microbatch is
-              not supported. The final gradient reduction of each stage checks
-              that the data-parallel ranks reduced the same groups and
-              parameters in the same order, with one small all-gather per
-              reduction process group and a host synchronization, and raises
-              ``RuntimeError`` otherwise.
-              The default policy reduces all groups in a fixed order at the end
-              of the step instead.
+              not supported. At each stage's final gradient reduction, the
+              data-parallel ranks all-gather a hash of the groups and
+              parameters they reduced, one small all-gather per reduction
+              process group, and at the end of ``step()`` every rank raises
+              ``RuntimeError`` on a mismatch, with one host synchronization.
+              This catches mismatched reductions that complete; a mismatch
+              that changes the number or size of the reductions can instead
+              hang or fail in the collective. The check does not run during
+              graph capture, e.g. with CUDA graphs, so captured steps and their
+              replays are not checked. The default policy reduces all groups in
+              a fixed order at the end of the step instead.
     """
 
     reshard: Literal["schedule", "layer"] = "schedule"
