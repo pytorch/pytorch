@@ -4117,6 +4117,139 @@ def triton_poi_fused_add_reflection_pad2d_0(in_ptr0, in_ptr1, out_ptr0, xnumel, 
             exact_stride=True,
         )
 
+    @config.patch(
+        {
+            "eager_numerics.division_rounding": False,
+            "eager_numerics.division_rounding_for_integer_uses": True,
+        }
+    )
+    def test_div_feeding_floor_or_int_cast_matches_eager(self):
+        # Triton's fp32 division can be up to 2 ulp off eager's correctly
+        # rounded division, which changes the result once it is floored or cast
+        # to an integer.
+        def floor_div(x, y):
+            return torch.floor(x / (y + 1e-6) * 100.0)
+
+        def int_div(x, y):
+            return (x / y * 100.0).to(torch.int64)
+
+        def view_then_floor(x, y):
+            return torch.floor((x / y).view(-1, 1) * 100.0)
+
+        def bucketize_div(x, y, boundaries):
+            return torch.bucketize(x / y, boundaries)
+
+        def plain_div(x, y):
+            return x / y * 2.0
+
+        xs = torch.arange(0, 2001, device=self.device, dtype=torch.float32)
+        xs = xs.repeat_interleave(400)
+        ys = torch.arange(1, 401, device=self.device, dtype=torch.float32).repeat(2001)
+        boundaries = torch.arange(0, 2000, device=self.device) / 100.0
+
+        cases = [
+            (floor_div, False, (xs, ys)),
+            (int_div, False, (xs, ys)),
+            (floor_div, True, (xs, ys)),
+            (view_then_floor, False, (xs, ys)),
+            (bucketize_div, False, (xs, ys, boundaries)),
+        ]
+        for fn, dynamic, args in cases:
+            torch._dynamo.reset()
+            out, (code,) = run_and_get_code(torch.compile(fn, dynamic=dynamic), *args)
+            self.assertEqual(out, fn(*args), atol=0, rtol=0)
+            self.assertIn("div_rn", code)
+        # A division that is not rounded afterwards keeps the fast path.
+        torch._dynamo.reset()
+        _, (code,) = run_and_get_code(torch.compile(plain_div), xs, ys)
+        self.assertNotIn("div_rn", code)
+
+    @config.patch(
+        {
+            "eager_numerics.division_rounding": False,
+            "eager_numerics.division_rounding_for_integer_uses": True,
+        }
+    )
+    def test_div_rn_same_quotient_takes_one_value(self):
+        # Without CSE (no-grad graphs), a quotient written twice is two FX
+        # divisions. Both must agree when one of them is floored, and also when
+        # the rounded one is a floor division of the same operands.
+        def frac(x, y):
+            return x / y - torch.floor(x / y)
+
+        def frac_floordiv(x, y):
+            return x / y - x // y
+
+        def frac_trunc_mode(x, y):
+            return x / y - torch.div(x, y, rounding_mode="trunc")
+
+        def frac_none_mode(x, y):
+            return torch.div(x, y, rounding_mode=None) - torch.floor(x / y)
+
+        xs = torch.arange(0, 2001, device=self.device, dtype=torch.float32)
+        xs = xs.repeat_interleave(400)
+        ys = torch.arange(1, 401, device=self.device, dtype=torch.float32).repeat(2001)
+        for fn in (frac, frac_floordiv, frac_trunc_mode, frac_none_mode):
+            torch._dynamo.reset()
+            out, (code,) = run_and_get_code(torch.compile(fn), xs, ys)
+            self.assertEqual(out, fn(xs, ys), atol=0, rtol=0)
+            # Every division of the pair is div_rn; none is an approximate `/`.
+            self.assertIn("div_rn", code)
+            self.assertFalse(
+                any(" / tmp" in line for line in code.splitlines()), msg=fn.__name__
+            )
+
+    def test_div_rn_pairs_cache_does_not_keep_graphs(self):
+        import weakref
+
+        from torch._inductor import lowering
+
+        gm = make_fx(lambda x, y: torch.floor(x / y))(torch.randn(4), torch.rand(4) + 1)
+        self.assertTrue(lowering._div_rn_operand_pairs(gm.graph))
+        graph = weakref.ref(gm.graph)
+        del gm
+        gc.collect()
+        self.assertIsNone(graph())
+
+    @config.patch(
+        {
+            "eager_numerics.division_rounding": False,
+            "eager_numerics.division_rounding_for_integer_uses": True,
+        }
+    )
+    def test_div_rn_skips_scalar_divisors(self):
+        # Eager multiplies by the reciprocal of a CPU-scalar divisor, so a size
+        # or a 0-d CPU tensor divisor keeps the approximate division. A scalar
+        # dividend must still compile.
+        x = torch.arange(1, 4097, device=self.device, dtype=torch.float32)
+        torch._dynamo.reset()
+        out = torch.compile(lambda x: torch.ops.prims.div(2.0, x))(x)
+        self.assertEqual(out, 2.0 / x)
+        torch._dynamo.reset()
+        _, (code,) = run_and_get_code(
+            torch.compile(lambda x: torch.floor(x / x.shape[0]), dynamic=True), x
+        )
+        self.assertNotIn("div_rn", code)
+        torch._dynamo.reset()
+        s = torch.tensor(41.0)
+        _, (code,) = run_and_get_code(
+            torch.compile(lambda x, s: torch.floor(x / s)), x, s
+        )
+        self.assertNotIn("div_rn", code)
+
+    @config.patch(
+        {
+            "eager_numerics.division_rounding": False,
+            "eager_numerics.division_rounding_for_integer_uses": False,
+        }
+    )
+    def test_div_rn_for_integer_uses_can_be_disabled(self):
+        xs = torch.arange(1, 4097, device=self.device, dtype=torch.float32)
+        _, (code,) = run_and_get_code(
+            torch.compile(lambda x, y: torch.floor(x / y)), xs, xs.flip(0)
+        )
+        self.assertNotIn("div_rn", code)
+
 
 if __name__ == "__main__":
     from torch._inductor.test_case import run_tests
