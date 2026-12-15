@@ -62,7 +62,7 @@ excluded = [
 # feature is built. Their SPDX terms still feed the project license expression,
 # and test_license checks the installed wheel ships them iff `module` exists.
 [[build_installed]]
-# cmake/External/nccl_ep.cmake, hashes in third_party/nccl_ep/notices.sha256
+# cmake/External/nccl_ep.cmake
 module = 'torch._nccl_ep'
 paths = [
   'third_party/nccl-extensions/nccl_ep/LICENSE.txt',

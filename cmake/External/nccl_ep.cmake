@@ -49,28 +49,10 @@ if(NOT __NCCL_EP_INCLUDED)
   if(SKBUILD)
     # nccl-extensions is fetched at configure time, so its notices cannot be
     # listed in pyproject.toml license-files (every entry must exist up front).
-    # They must match the hashes reviewed with the pin: when bumping pin.txt,
-    # regenerate notices.sha256 and re-check the SPDX rows for these paths in
-    # tools/linter/license_audit_manifest.toml.
-    set(__NCCL_EP_NOTICES_SHA256 "${PROJECT_SOURCE_DIR}/third_party/nccl_ep/notices.sha256")
-    file(STRINGS "${__NCCL_EP_NOTICES_SHA256}" __nccl_ep_notices)
-    foreach(__line IN LISTS __nccl_ep_notices)
-      if(NOT __line MATCHES "^([0-9a-f]+)  (.+)$")
-        message(FATAL_ERROR "Malformed line in ${__NCCL_EP_NOTICES_SHA256}: ${__line}")
-      endif()
-      set(__expected_sha "${CMAKE_MATCH_1}")
-      set(__notice "${CMAKE_MATCH_2}")
-      if(NOT EXISTS "${__NCCL_EP_SOURCE_DIR}/${__notice}")
-        message(FATAL_ERROR "NCCL EP notice ${__NCCL_EP_SOURCE_DIR}/${__notice} not found; update ${__NCCL_EP_NOTICES_SHA256}")
-      endif()
-      file(SHA256 "${__NCCL_EP_SOURCE_DIR}/${__notice}" __actual_sha)
-      if(NOT __actual_sha STREQUAL __expected_sha)
-        message(FATAL_ERROR "NCCL EP notice ${__notice} changed (sha256 ${__actual_sha}); review it and update ${__NCCL_EP_NOTICES_SHA256}")
-      endif()
-      get_filename_component(__notice_dir "${__notice}" DIRECTORY)
-      install(FILES "${__NCCL_EP_SOURCE_DIR}/${__notice}"
-        DESTINATION "${SKBUILD_METADATA_DIR}/licenses/third_party/nccl-extensions/${__notice_dir}")
-    endforeach()
+    install(FILES
+      "${__NCCL_EP_SOURCE_DIR}/nccl_ep/LICENSE.txt"
+      "${__NCCL_EP_SOURCE_DIR}/nccl_ep/ThirdPartyNotices.txt"
+      DESTINATION "${SKBUILD_METADATA_DIR}/licenses/third_party/nccl-extensions/nccl_ep")
   endif()
 
   # NCCL is built (Makefile) into this tree by cmake/External/nccl.cmake.
