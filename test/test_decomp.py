@@ -1385,20 +1385,23 @@ class DecompOneOffTests(TestCase):
         "mode",
         ["nearest", "nearest-exact", "linear", "bilinear", "bicubic", "trilinear"],
     )
-    def test_upsample_vec_autocast(self, device, mode):
+    @parametrize("dtype", [torch.bfloat16, torch.float16])
+    def test_upsample_vec_autocast(self, device, mode, dtype):
         # CUDA autocast runs upsampling in float32 but is registered only for the
         # .default overloads, which F.interpolate reaches through .vec.
         spatial_dims = {"linear": 1, "trilinear": 3}.get(mode, 2)
         x = torch.randn(
-            2, 3, *[4] * spatial_dims, device=device, dtype=torch.bfloat16
+            2, 3, *[4] * spatial_dims, device=device, dtype=dtype
         ).requires_grad_()
 
         def fn(t):
             return torch.nn.functional.interpolate(t, scale_factor=0.5, mode=mode)
 
         torch._dynamo.reset()
-        compiled = torch.compile(fn, backend="aot_eager_decomp_partition")
-        with torch.autocast(device, dtype=torch.bfloat16):
+        compiled = torch.compile(
+            fn, backend="aot_eager_decomp_partition", fullgraph=True
+        )
+        with torch.autocast(device, dtype=dtype):
             expected = fn(x)
             actual = compiled(x)
         self.assertEqual(expected.dtype, torch.float32)
