@@ -226,6 +226,12 @@ if [[ -d "${HF_CACHE}" ]]; then
   export HF_HOME="${HF_CACHE}"
 fi
 
+if [[ "$TEST_CONFIG" == 'inductor' && "$BUILD_ENVIRONMENT" == *aarch64* && "$BUILD_ENVIRONMENT" == *cuda* ]]; then
+  # Same cap as the aarch64 CUDA (GB300) default jobs below: the nested test container
+  # sees 140 CPUs on a 16-core pod, so uncapped Inductor compile pools oversubscribe it.
+  export TORCHINDUCTOR_COMPILE_THREADS=16
+fi
+
 if [[ "$TEST_CONFIG" == 'default' ]]; then
   if [[ "$BUILD_ENVIRONMENT" == *aarch64* && "$BUILD_ENVIRONMENT" == *cuda* ]]; then
     # Cap Inductor compile-worker fan-out on the aarch64 CUDA (GB300) default jobs to
@@ -2099,6 +2105,9 @@ test_libtorch_profiler() {
 
   # Tests for MTIA profiler activity filtering.
   python test/run_test.py --cpp --verbose -i cpp/test_mtia_activity_filter
+
+  # Tests for XPU profiler activity filtering.
+  python test/run_test.py --cpp --verbose -i cpp/test_xpu_activity_filter
 
   # Tests for torch/csrc/profiler/util.h GlobalStateManager.
   python test/run_test.py --cpp --verbose -i cpp/test_global_state_manager
