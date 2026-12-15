@@ -1,6 +1,8 @@
 # Owner(s): ["module: dynamo"]
 
+import contextlib
 import itertools
+from types import SimpleNamespace
 
 import torch
 import torch._dynamo
@@ -2141,87 +2143,102 @@ class TestUnbackedConstraintViolationAttribution(TestCase):
         if not HAS_CPU:
             self.skipTest("C++ compiler required for C++ symbolic shape guards")
 
-    @parametrize("backend", ("eager", "aot_eager"))
-    @parametrize("cpp_guards", (False, True))
-    def test_shapes_spec_out_of_range_jit_backends(self, backend, cpp_guards):
+    @contextlib.contextmanager
+    def _watch_shape_guard_checks(self, cpp_guards, *, patch_config=True):
         from unittest.mock import patch
 
         import torch._dynamo.guards as dynamo_guards
+        from torch._dynamo._guard_manager_wrapper import GuardManagerWrapper
+        from torch._dynamo.guards import CheckFunctionManager
 
+        orig_maybe_raise = (
+            CheckFunctionManager._maybe_raise_unbacked_constraint_violation
+        )
+        orig_check_verbose = GuardManagerWrapper.check_verbose
+        config_cm = (
+            torch._dynamo.config.patch(enable_cpp_symbolic_shape_guards=cpp_guards)
+            if patch_config
+            else contextlib.nullcontext()
+        )
+        with (
+            config_cm,
+            patch(
+                "torch._dynamo.guards.install_symbolic_shape_guard",
+                wraps=dynamo_guards.install_symbolic_shape_guard,
+            ) as mock_install_cpp,
+            patch.object(
+                CheckFunctionManager,
+                "_maybe_raise_unbacked_constraint_violation",
+                autospec=True,
+                side_effect=orig_maybe_raise,
+            ) as mock_maybe_raise,
+            patch.object(
+                GuardManagerWrapper,
+                "check_verbose",
+                autospec=True,
+                side_effect=orig_check_verbose,
+            ) as mock_check_verbose,
+        ):
+            yield SimpleNamespace(
+                install_cpp=mock_install_cpp,
+                maybe_raise=mock_maybe_raise,
+                check_verbose=mock_check_verbose,
+            )
+
+    def _assert_cpp_guard_mode(self, mock_install_cpp, cpp_guards):
+        if cpp_guards:
+            self.assertGreater(mock_install_cpp.call_count, 0)
+        else:
+            self.assertEqual(mock_install_cpp.call_count, 0)
+
+    @parametrize("backend", ("eager", "aot_eager"))
+    @parametrize("cpp_guards", (False, True))
+    def test_shapes_spec_out_of_range_jit_backends(self, backend, cpp_guards):
         if cpp_guards:
             self._skip_if_no_cpp_compiler()
 
         def fn(x):
             return x.sum(0)
 
-        with (
-            torch._dynamo.config.patch(enable_cpp_symbolic_shape_guards=cpp_guards),
-            patch(
-                "torch._dynamo.guards.install_symbolic_shape_guard",
-                wraps=dynamo_guards.install_symbolic_shape_guard,
-            ) as mock_install_cpp,
-        ):
+        with self._watch_shape_guard_checks(cpp_guards) as watched:
             spec = {"x": TensorSpec([ShapeVar("batch", min=2, max=8), 3])}
             compiled = torch.compile(fn, backend=backend, dynamic_shapes=spec)
             compiled(torch.randn(4, 3))
-            mock_install_cpp.reset_mock()
+            watched.install_cpp.reset_mock()
             with self.assertRaises(ConstraintViolationError) as cm:
                 compiled(torch.randn(10, 3))
 
-        if cpp_guards:
-            self.assertGreater(mock_install_cpp.call_count, 0)
-        else:
-            self.assertEqual(mock_install_cpp.call_count, 0)
+        self._assert_cpp_guard_mode(watched.install_cpp, cpp_guards)
 
         msg = str(cm.exception)
         self.assertIn("Input violates a constraint on its dynamic shapes:", msg)
         self.assertIn("2 <= x.size()[0] <= 8", msg)
+        self.assertIn("  # ", msg)
         self.assertIn("x.size()[0] (batch) = 10", msg)
         self.assertIn('TORCH_LOGS="+dynamic"', msg)
         self.assertNotRegex(msg, r":\s*\d+/\d+:")
 
     @parametrize("cpp_guards", (False, True))
     def test_shapes_spec_first_call_bounds_and_scalar_intvar(self, cpp_guards):
-        from unittest.mock import patch
-
-        import torch._dynamo.guards as dynamo_guards
-        from torch._dynamo._guard_manager_wrapper import GuardManagerWrapper
-
         if cpp_guards:
             self._skip_if_no_cpp_compiler()
 
         def fn(x):
             return x.sum(0)
 
-        orig_check_verbose = GuardManagerWrapper.check_verbose
         for size in (1, 10):
             with self.subTest(size=size):
                 torch._dynamo.reset()
                 spec = {"x": TensorSpec([ShapeVar("batch", min=2, max=8), 3])}
                 compiled = torch.compile(fn, backend="eager", dynamic_shapes=spec)
                 with (
-                    torch._dynamo.config.patch(
-                        enable_cpp_symbolic_shape_guards=cpp_guards
-                    ),
-                    patch(
-                        "torch._dynamo.guards.install_symbolic_shape_guard",
-                        wraps=dynamo_guards.install_symbolic_shape_guard,
-                    ) as mock_install_cpp,
-                    patch.object(
-                        GuardManagerWrapper,
-                        "check_verbose",
-                        autospec=True,
-                        side_effect=orig_check_verbose,
-                    ) as mock_check_verbose,
+                    self._watch_shape_guard_checks(cpp_guards) as watched,
                     self.assertRaises(ConstraintViolationError) as cm,
                 ):
                     compiled(torch.randn(size, 3))
 
-                self.assertEqual(mock_check_verbose.call_count, 1)
-                if cpp_guards:
-                    self.assertGreater(mock_install_cpp.call_count, 0)
-                else:
-                    self.assertEqual(mock_install_cpp.call_count, 0)
+                self.assertEqual(watched.check_verbose.call_count, 1)
+                self._assert_cpp_guard_mode(watched.install_cpp, cpp_guards)
                 msg = str(cm.exception)
                 self.assertIn(f"x.size()[0] (batch) = {size}", msg)
                 self.assertNotRegex(msg, r":\s*\d+/\d+:")
@@ -2240,17 +2257,12 @@ class TestUnbackedConstraintViolationAttribution(TestCase):
             },
         )
         with (
-            torch._dynamo.config.patch(enable_cpp_symbolic_shape_guards=cpp_guards),
-            patch.object(
-                GuardManagerWrapper,
-                "check_verbose",
-                autospec=True,
-                side_effect=orig_check_verbose,
-            ) as mock_check_verbose,
+            self._watch_shape_guard_checks(cpp_guards) as watched,
             self.assertRaises(ConstraintViolationError) as cm,
         ):
             compiled_s(torch.randn(4, 3), 10)
-        self.assertEqual(mock_check_verbose.call_count, 1)
+        self.assertEqual(watched.check_verbose.call_count, 1)
+        self._assert_cpp_guard_mode(watched.install_cpp, cpp_guards)
         msg = str(cm.exception)
         self.assertIn("2 <= n <= 8", msg)
         self.assertIn("n = 10", msg)
@@ -2272,6 +2284,7 @@ class TestUnbackedConstraintViolationAttribution(TestCase):
         msg = str(cm.exception)
         self.assertIn("Input violates a constraint on its dynamic shapes:", msg)
         self.assertIn("y.size()[0] == x.size()[0]", msg)
+        self.assertNotIn("please file a bug", msg)
         self.assertIn("y.size()[0] = 5", msg)
         self.assertIn("x.size()[0] (batch) = 4", msg)
         self.assertIn('TORCH_LOGS="+dynamic"', msg)
@@ -2340,6 +2353,7 @@ class TestUnbackedConstraintViolationAttribution(TestCase):
         msg = str(cm.exception)
         self.assertIn("Input violates a constraint on its dynamic shapes:", msg)
         self.assertIn("b.size()[0] == a.size()[0]", msg)
+        self.assertNotIn("please file a bug", msg)
         self.assertIn("b.size()[0] = 5", msg)
         self.assertIn("a.size()[0] (shape_id='batch') = 4", msg)
         self.assertIn('TORCH_LOGS="+dynamic"', msg)
@@ -2355,10 +2369,7 @@ class TestUnbackedConstraintViolationAttribution(TestCase):
 
         import sympy
 
-        import torch._dynamo.guards as dynamo_guards
-        from torch._dynamo._guard_manager_wrapper import GuardManagerWrapper
         from torch._dynamo.decorators import mark_dynamic, mark_unbacked
-        from torch._dynamo.guards import CheckFunctionManager
         from torch._guards import ShapeGuard
         from torch.fx.experimental.symbolic_shapes import ShapeEnv
 
@@ -2366,10 +2377,6 @@ class TestUnbackedConstraintViolationAttribution(TestCase):
             self._skip_if_no_cpp_compiler()
 
         orig_produce = ShapeEnv.produce_guards_verbose
-        orig_maybe_raise = (
-            CheckFunctionManager._maybe_raise_unbacked_constraint_violation
-        )
-        orig_check_verbose = GuardManagerWrapper.check_verbose
         injected = False
 
         def inject_bogus_backed_guard(shape_env, *args, **kwargs):
@@ -2411,30 +2418,12 @@ class TestUnbackedConstraintViolationAttribution(TestCase):
                 mark_unbacked(x, 0, min=2, max=8)
                 mark_dynamic(y, 0)
                 with (
-                    torch._dynamo.config.patch(
-                        enable_cpp_symbolic_shape_guards=cpp_guards
-                    ),
+                    self._watch_shape_guard_checks(cpp_guards) as watched,
                     patch.object(
                         ShapeEnv,
                         "produce_guards_verbose",
                         inject_bogus_backed_guard,
                     ),
-                    patch(
-                        "torch._dynamo.guards.install_symbolic_shape_guard",
-                        wraps=dynamo_guards.install_symbolic_shape_guard,
-                    ) as mock_install_cpp,
-                    patch.object(
-                        CheckFunctionManager,
-                        "_maybe_raise_unbacked_constraint_violation",
-                        autospec=True,
-                        side_effect=orig_maybe_raise,
-                    ) as mock_maybe_raise,
-                    patch.object(
-                        GuardManagerWrapper,
-                        "check_verbose",
-                        autospec=True,
-                        side_effect=orig_check_verbose,
-                    ) as mock_check_verbose,
                     self.assertRaisesRegex(
                         AssertionError,
                         r"Guard failed on the same frame it was created",
@@ -2443,12 +2432,9 @@ class TestUnbackedConstraintViolationAttribution(TestCase):
                     torch.compile(fn, backend="eager")(x, y)
 
                 self.assertTrue(injected)
-                self.assertEqual(mock_maybe_raise.call_count, 1)
-                self.assertEqual(mock_check_verbose.call_count, 1)
-                if cpp_guards:
-                    self.assertGreater(mock_install_cpp.call_count, 0)
-                else:
-                    self.assertEqual(mock_install_cpp.call_count, 0)
+                self.assertEqual(watched.maybe_raise.call_count, 1)
+                self.assertEqual(watched.check_verbose.call_count, 1)
+                self._assert_cpp_guard_mode(watched.install_cpp, cpp_guards)
 
     @parametrize("cpp_guards", (False, True))
     def test_non_shape_guard_failure_still_raises_assertion_error(self, cpp_guards):
@@ -2457,18 +2443,12 @@ class TestUnbackedConstraintViolationAttribution(TestCase):
         ConstraintViolationError."""
         from unittest.mock import patch
 
-        import torch._dynamo.guards as dynamo_guards
-        from torch._dynamo._guard_manager_wrapper import GuardManagerWrapper
         from torch._dynamo.guards import CheckFunctionManager
 
         if cpp_guards:
             self._skip_if_no_cpp_compiler()
 
         orig_compile_check_fn = CheckFunctionManager.compile_check_fn
-        orig_maybe_raise = (
-            CheckFunctionManager._maybe_raise_unbacked_constraint_violation
-        )
-        orig_check_verbose = GuardManagerWrapper.check_verbose
 
         def inject_failing_non_shape_guard(self, builder, guards, guard_fail_fn):
             orig_compile_check_fn(self, builder, guards, guard_fail_fn)
@@ -2497,30 +2477,12 @@ class TestUnbackedConstraintViolationAttribution(TestCase):
                 spec = {"x": TensorSpec([ShapeVar("batch", min=2, max=8), 3])}
                 compiled = torch.compile(fn, backend="eager", dynamic_shapes=spec)
                 with (
-                    torch._dynamo.config.patch(
-                        enable_cpp_symbolic_shape_guards=cpp_guards
-                    ),
+                    self._watch_shape_guard_checks(cpp_guards) as watched,
                     patch.object(
                         CheckFunctionManager,
                         "compile_check_fn",
                         inject_failing_non_shape_guard,
                     ),
-                    patch(
-                        "torch._dynamo.guards.install_symbolic_shape_guard",
-                        wraps=dynamo_guards.install_symbolic_shape_guard,
-                    ) as mock_install_cpp,
-                    patch.object(
-                        CheckFunctionManager,
-                        "_maybe_raise_unbacked_constraint_violation",
-                        autospec=True,
-                        side_effect=orig_maybe_raise,
-                    ) as mock_maybe_raise,
-                    patch.object(
-                        GuardManagerWrapper,
-                        "check_verbose",
-                        autospec=True,
-                        side_effect=orig_check_verbose,
-                    ) as mock_check_verbose,
                     self.assertRaisesRegex(
                         AssertionError,
                         r"Guard failed on the same frame it was created",
@@ -2528,32 +2490,19 @@ class TestUnbackedConstraintViolationAttribution(TestCase):
                 ):
                     compiled(torch.randn(x_size, 3))
 
-                self.assertEqual(mock_maybe_raise.call_count, 1)
-                self.assertEqual(mock_check_verbose.call_count, 1)
-                if cpp_guards:
-                    self.assertGreater(mock_install_cpp.call_count, 0)
-                else:
-                    self.assertEqual(mock_install_cpp.call_count, 0)
+                self.assertEqual(watched.maybe_raise.call_count, 1)
+                self.assertEqual(watched.check_verbose.call_count, 1)
+                self._assert_cpp_guard_mode(watched.install_cpp, cpp_guards)
 
     @parametrize("cpp_guards", (False, True))
     def test_automatic_dynamic_exclusion_guard_raises_assertion_error(self, cpp_guards):
         """A Dynamo-internal automatic-dynamic exclusion guard referencing an
         unbacked symbol is not a user constraint and must still raise
         AssertionError if it fails on the creating frame."""
-        from unittest.mock import patch
-
-        import torch._dynamo.guards as dynamo_guards
-        from torch._dynamo._guard_manager_wrapper import GuardManagerWrapper
         from torch._dynamo.decorators import mark_unbacked
-        from torch._dynamo.guards import CheckFunctionManager
 
         if cpp_guards:
             self._skip_if_no_cpp_compiler()
-
-        orig_maybe_raise = (
-            CheckFunctionManager._maybe_raise_unbacked_constraint_violation
-        )
-        orig_check_verbose = GuardManagerWrapper.check_verbose
 
         def fn(x):
             return x.sum()
@@ -2569,23 +2518,14 @@ class TestUnbackedConstraintViolationAttribution(TestCase):
 
             x = torch.randn(1, 3)
             mark_unbacked(x, 1)
+            # Intentionally pins current Dynamo behavior where an exclusion
+            # guard referencing an unbacked symbol fails on the creating frame
+            # (backed_var_to_val is unset for unbacked symbols) so we can verify
+            # it is not misclassified as ConstraintViolationError.
             with (
-                patch(
-                    "torch._dynamo.guards.install_symbolic_shape_guard",
-                    wraps=dynamo_guards.install_symbolic_shape_guard,
-                ) as mock_install_cpp,
-                patch.object(
-                    CheckFunctionManager,
-                    "_maybe_raise_unbacked_constraint_violation",
-                    autospec=True,
-                    side_effect=orig_maybe_raise,
-                ) as mock_maybe_raise,
-                patch.object(
-                    GuardManagerWrapper,
-                    "check_verbose",
-                    autospec=True,
-                    side_effect=orig_check_verbose,
-                ) as mock_check_verbose,
+                self._watch_shape_guard_checks(
+                    cpp_guards, patch_config=False
+                ) as watched,
                 self.assertRaisesRegex(
                     AssertionError,
                     r"Guard failed on the same frame it was created",
@@ -2594,19 +2534,16 @@ class TestUnbackedConstraintViolationAttribution(TestCase):
                 compiled(x)
 
         self.assertIn("exclusion guard for automatic dynamic", str(cm.exception))
-        self.assertEqual(mock_maybe_raise.call_count, 1)
+        self.assertEqual(watched.maybe_raise.call_count, 1)
         # Frame 2's GuardManager must call check_verbose only once on its
         # same-frame failure path (frame 1's GuardManager may also call
         # check_verbose once to report the recompile reason).
-        failing_gm = mock_maybe_raise.call_args.args[0].guard_manager
+        failing_gm = watched.maybe_raise.call_args.args[0].guard_manager
         failing_gm_calls = sum(
-            call.args[0] is failing_gm for call in mock_check_verbose.call_args_list
+            call.args[0] is failing_gm for call in watched.check_verbose.call_args_list
         )
         self.assertEqual(failing_gm_calls, 1)
-        if cpp_guards:
-            self.assertGreater(mock_install_cpp.call_count, 0)
-        else:
-            self.assertEqual(mock_install_cpp.call_count, 0)
+        self._assert_cpp_guard_mode(watched.install_cpp, cpp_guards)
 
 
 if __name__ == "__main__":

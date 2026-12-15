@@ -31,6 +31,7 @@ from torch.fx.experimental.symbolic_shapes import (
     _constrain_range_for_size,
     _iterate_exprs,
     canonicalize_bool_expr,
+    ConstraintViolationError,
     DimConstraints,
     DimDynamic,
     expect_true,
@@ -6619,8 +6620,9 @@ def forward(self, arg0_1: "i64[1][1]cpu", arg1_1: "Sym(u1)", arg2_1: "i64[u1][1]
     def test_shape_id_runtime_assertion_on_mismatch(self):
         """
         Test that shape_id with different actual sizes at runtime
-        raises an assertion error during tracing. This ensures that duck shaping
-        violations are caught rather than silently producing incorrect results.
+        raises a ConstraintViolationError during guard checking. This ensures
+        that duck shaping violations are caught rather than silently producing
+        incorrect results.
         """
 
         def func(x, y):
@@ -6638,15 +6640,15 @@ def forward(self, arg0_1: "i64[1][1]cpu", arg1_1: "Sym(u1)", arg2_1: "i64[u1][1]
         self.assertTrue(torch.allclose(result, x1 + y1))
 
         # Now pass tensors with different batch sizes but same shape_id
-        # This triggers recompilation, and during tracing the torch._check
-        # equality assertion will fail because the sizes don't match
+        # This triggers recompilation, and the resulting unbacked shape_id
+        # equality guard fails on the creating frame because the sizes don't match
         x2 = torch.rand(4, 3)
         y2 = torch.rand(5, 3)  # Different batch size!
         torch._dynamo.decorators.mark_unbacked(x2, 0, shape_id="batch")
         torch._dynamo.decorators.mark_unbacked(y2, 0, shape_id="batch")
 
-        # Should raise an AssertionError during guard building because batch sizes don't match
-        with self.assertRaises(AssertionError):
+        # Should raise ConstraintViolationError during guard checking because batch sizes don't match
+        with self.assertRaises(ConstraintViolationError):
             compiled_func(x2, y2)
 
     @skipIfTorchDynamo("mark_unbacked is not traceable")

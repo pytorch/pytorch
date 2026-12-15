@@ -6271,6 +6271,13 @@ class ShapeEnv:
 
         Returns guards in python and python with verbose comments (verbose) by
         default.
+
+        If ``_unbacked_guard_sources`` is provided, it is cleared on entry on
+        every call (so callers retrying on ``OverflowError`` start fresh) and,
+        when ``self.unbacked_inputs`` is non-empty, populated as an out-mapping
+        from 0-based guard indices in each language's ``exprs`` list to tuples
+        of ``(source, unbacked_symbol_or_None)`` for every non-exclusion guard
+        referencing an unbacked input symbol (with the guarded source first).
         """
         self.log.info("produce_guards")
 

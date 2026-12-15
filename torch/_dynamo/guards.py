@@ -5315,10 +5315,14 @@ class CheckFunctionManager:
     ) -> None:
         """Raise ConstraintViolationError when a same-frame guard failure is
         caused solely by SHAPE_ENV guard expression(s) referencing unbacked
-        inputs (e.g. ShapesSpec bounds/equalities or mark_unbacked constraints).
+        inputs (e.g. ShapesSpec bounds/equalities, mark_unbacked constraints,
+        or in-graph torch._check assertions on unbacked inputs).
 
-        Non-SHAPE_ENV failures and backed shape-guard failures remain internal
-        Dynamo bugs and return without raising so the caller emits AssertionError.
+        Evaluating this after guard compilation (rather than eagerly in
+        ShapeEnv.create_symbol) uniformly covers in-graph torch._check
+        constraints alongside declarative input constraints. Non-SHAPE_ENV
+        failures and backed shape-guard failures remain internal Dynamo bugs
+        and return without raising so the caller emits AssertionError.
         """
         shape_env = output_graph.shape_env
         shape_guards = builder.shape_env_verbose_code_parts
@@ -5368,10 +5372,15 @@ class CheckFunctionManager:
         ):
             return
 
-        violated_exprs = [
-            strip_local_scope(shape_guards[i].split("  #", 1)[0])
-            for i in failing_indices
-        ]
+        violated_exprs: list[str] = []
+        for i in failing_indices:
+            code, sep, comment = shape_guards[i].partition("  #")
+            comment = comment.strip()
+            if sep and comment and not comment.startswith("(unknown "):
+                expr_str = f"{code}  # {comment.lstrip('# ')}"
+            else:
+                expr_str = code
+            violated_exprs.append(strip_local_scope(expr_str))
         sym_to_label = shape_env._unbacked_symbol_labels()
         observed_values: list[str] = []
         seen_display_sources: set[str] = set()
