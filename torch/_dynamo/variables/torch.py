@@ -2568,7 +2568,7 @@ class TorchInGraphFunctionVariable(BaseTorchVariable):
         def handle_has_free_unbacked_symbols(
             self, tx: "InstructionTranslatorBase", x: VariableTracker
         ) -> VariableTracker | None:
-            from .tensor import TensorVariable
+            from .tensor import SymNodeVariable, TensorVariable
 
             if isinstance(x, TensorVariable):
                 example_value = x.as_proxy().node.meta.get("example_value")
@@ -2578,6 +2578,14 @@ class TorchInGraphFunctionVariable(BaseTorchVariable):
                             example_value
                         )
                     )
+            elif isinstance(x, SymNodeVariable):
+                return variables.ConstantVariable.create(
+                    torch.fx.experimental.symbolic_shapes.has_free_unbacked_symbols(
+                        x.sym_num
+                    )
+                )
+            elif x.is_python_constant() and isinstance(x.as_python_constant(), int):
+                return variables.ConstantVariable.create(False)
             return None
 
         @register(torch.fx.experimental.symbolic_shapes.guard_scalar)

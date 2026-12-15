@@ -2375,7 +2375,6 @@ def _check_traced_kv_batch(
     bk: int | torch.SymInt,
     bv: int | torch.SymInt,
     bm_b: int | torch.SymInt | None,
-    key_unbacked: bool,
 ) -> None:
     """flex_attention's batch-size checks under torch.compile / torch.export.
 
@@ -2425,9 +2424,12 @@ def _check_traced_kv_batch(
             torch._check_value((bq == bkv) | (bkv == 1), _bm_mismatch_msg)
             torch._check_value((bq == bkv) | (bm_b == bq), _bm_mismatch_msg)
 
+    # Read before _check_kv_batch, whose asserts can replace an unbacked bq or bk with
+    # a constant.
+    unbacked_qk = has_free_unbacked_symbols(bq) or has_free_unbacked_symbols(bk)
     _check_kv_batch(bk)
     if not statically_known_true(bk == bv) and (
-        key_unbacked or not statically_known_true(bk != bv)
+        unbacked_qk or not statically_known_true(bk != bv)
     ):
         torch._check_value(
             bk == bv, lambda: "Expect key and value to have the same batch size."
@@ -2622,7 +2624,7 @@ def flex_attention(
     # isinstance(size, torch.SymInt) is False for sizes Dynamo traces, so gate on
     # compiling instead.
     if torch.compiler.is_compiling():
-        _check_traced_kv_batch(bq, bk, bv, bm_b, has_free_unbacked_symbols(key))
+        _check_traced_kv_batch(bq, bk, bv, bm_b)
     elif query.size(0) != key.size(0):
         if block_mask is None:
             raise ValueError(
