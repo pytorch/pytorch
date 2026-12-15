@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import math
+import sys
 import threading
 import warnings
 from typing import Any, get_args, TYPE_CHECKING
@@ -12,7 +13,6 @@ from torch._prims_common import (
     is_non_overlapping_and_dense_or_false,
     make_contiguous_strides_for,
 )
-from torch._prims_common.wrappers import _maybe_resize_out
 from torch._tensor_iterator import TensorIterator
 
 from ... import cutedsl_utils as cu
@@ -54,6 +54,17 @@ else:
 
 _SUPPORTED = (torch.float16, torch.bfloat16, torch.float32, torch.float64)
 _COMPLEX_CAST_WARNED = False
+
+
+def _warn_native(message: str) -> None:
+    stacklevel = 1
+    frame = sys._getframe()
+    package = torch.__path__[0]
+    while frame is not None and frame.f_code.co_filename.startswith(package):
+        stacklevel += 1
+        frame = frame.f_back
+    del frame
+    warnings.warn(message, stacklevel=stacklevel)
 
 
 # Float8 conversions use ATen.
@@ -378,7 +389,16 @@ def _make_impl(
             out = kwargs["out"]
             outputs = list(out) if isinstance(out, (tuple, list)) else [out]
             shape = torch.broadcast_shapes(*(t.shape for t in ins))
-            return [_maybe_resize_out(target, shape) for target in outputs]
+            if any(target.shape != shape for target in outputs):
+                TensorIterator(
+                    outputs=outputs,
+                    const_inputs=list(ins),
+                    check_all_same_dtype=False,
+                    check_all_same_device=False,
+                    allow_cpu_scalars=True,
+                    check_mem_overlap=False,
+                )
+            return outputs
         return [args[0]]
 
     def impl(*args: Any, **kwargs: Any) -> OperatorResult:
@@ -468,7 +488,7 @@ def _run_conversion(
     global _COMPLEX_CAST_WARNED
 
     original = target
-    if src.shape != target.shape:
+    if not src._is_zerotensor() and src.shape != target.shape:
         src = src.expand(target.shape)
     zero = src._is_zerotensor()
     negative_in, negative_out = int(src.is_neg() and not zero), int(target.is_neg())
@@ -476,14 +496,14 @@ def _run_conversion(
     source_bool = src.dtype is torch.bool
     target.data_ptr()
     if (
-        src.dtype.is_complex
+        src.numel() != 0
+        and not zero
+        and src.dtype.is_complex
         and not (target.dtype.is_complex or target.dtype is torch.bool)
         and (not _COMPLEX_CAST_WARNED or torch.is_warn_always_enabled())
     ):
         _COMPLEX_CAST_WARNED = True
-        warnings.warn(
-            "Casting complex values to real discards the imaginary part", stacklevel=2
-        )
+        _warn_native("Casting complex values to real discards the imaginary part")
     same_bool = source_bool and target.dtype is torch.bool
     linear_bool = (
         same_bool
@@ -809,10 +829,10 @@ def _copy_cond(
     same = src.dtype == self.dtype and src.dtype in _TRANSPOSE_DTYPES
     if not (same or _conv_serveable(src, self.dtype)):
         return False
-    if _same_copy_data(self, src):
-        return True
     if self._is_zerotensor():
         return False
+    if src._is_zerotensor() or _same_copy_data(self, src):
+        return True
     try:
         shape = torch.broadcast_shapes(self.shape, src.shape)
     except RuntimeError:
@@ -827,6 +847,11 @@ def _copy_impl(
     self: torch.Tensor, src: torch.Tensor, non_blocking: bool = False
 ) -> torch.Tensor:
     with torch.cuda.device(self.device):
+        if self._is_zerotensor():
+            raise RuntimeError(
+                "ZeroTensors are immutable. Please materialize the tensor using `.clone()`, "
+                "if you want a mutable zero tensor."
+            )
         if _same_copy_data(self, src):
             return self
         planned = _transpose_copy_plan(self, src)
@@ -1021,7 +1046,13 @@ def _arange_out_impl(
         raise AssertionError("arange.start_out requires an out tensor")
     count = _arange_count(start, end, step, out.dtype)
     if out.numel() != count:
-        _maybe_resize_out(out, (count,))
+        _warn_native(
+            f"The number of elements in the out tensor of shape {list(out.shape)} is "
+            f"{out.numel()} which does not match the computed number of elements {count}. "
+            "Note that this may occur as a result of rounding error. "
+            f"The out tensor will be resized to a tensor of shape ({count},)."
+        )
+        out.resize_((count,))
     compute = _range_compute(out.dtype)
     ct = dt.torch2cute[compute]
     target = torch.empty_like(out) if out.is_neg() or out.is_conj() else out
@@ -1081,7 +1112,7 @@ def _linspace_out_impl(
     if out is None:
         raise AssertionError("linspace.out requires an out tensor")
     if out.numel() != steps:
-        _maybe_resize_out(out, (steps,))
+        out.resize_((steps,))
     if steps == 0:
         return out
     if steps == 1:

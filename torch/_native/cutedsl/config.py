@@ -1,7 +1,15 @@
 # Shared with declarations loaded before torch is built.
 # Kernel support is broader than override admission.
+import os
+
+
 POINTWISE_ARCH_MAJORS: tuple[int, ...] = (10,)
-POINTWISE_OVERRIDE_CAPABILITIES: tuple[tuple[int, int], ...] = ((10, 7),)
+_POINTWISE_PRODUCTION_CAPABILITIES = ((10, 7),)
+POINTWISE_OVERRIDE_CAPABILITIES: tuple[tuple[int, int], ...] = (
+    ((10, 0), (10, 3), (10, 7))
+    if os.getenv("TORCH_NATIVE_POINTWISE_TESTING") == "1"
+    else _POINTWISE_PRODUCTION_CAPABILITIES
+)
 POINTWISE_AOT_DTYPES = {"float32": ("at::kFloat", 4), "bfloat16": ("at::kBFloat16", 2)}
 POINTWISE_HOST_CACHE_LIMIT = 256
 POINTWISE_REFERENCE_LANES = 148 * 2048
@@ -27,9 +35,14 @@ def pointwise_aot_archs() -> tuple[str, ...]:
 def pointwise_aot_arch_check() -> str:
     allowed = " || ".join(
         f"_naot_props->major == {major} && _naot_props->minor == {minor}"
-        for major, minor in POINTWISE_OVERRIDE_CAPABILITIES
+        for major, minor in _POINTWISE_PRODUCTION_CAPABILITIES
     )
-    return f"if (!({allowed})) return false;\n"
+    return f"""if (!({allowed})) {{
+  if (_naot_props->major != 10) return false;
+  const auto* enabled = std::getenv("TORCH_NATIVE_POINTWISE_TESTING");
+  if (!enabled || enabled[0] != '1' || enabled[1] != '\\0') return false;
+}}
+"""
 
 
 # B200 graph measurements retain the smallest set within 1% of existing presets.

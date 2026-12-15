@@ -13,7 +13,7 @@ import unittest
 from contextlib import nullcontext
 
 import torch
-from torch._native.cutedsl.config import POINTWISE_OVERRIDE_CAPABILITIES
+from torch._native.cutedsl import config as _CFG
 from torch.testing._internal.common_cuda import TEST_CUDA
 from torch.testing._internal.common_device_type import (
     instantiate_device_type_tests,
@@ -26,6 +26,7 @@ from torch.testing._internal.common_utils import (
     skipIfNoCuteDSL,
     TestCase,
 )
+from torch.testing._internal.cutedsl_utils import enable_pointwise_test_device
 
 
 # Exact values and generator advancement detect draw-order and reservation errors.
@@ -58,10 +59,14 @@ class TestCuTeDSLRng(TestCase):
 
     def setUp(self) -> None:
         super().setUp()
+        enable_pointwise_test_device(self)
         torch.cuda.init()
         if torch.version.hip is not None:
             self.skipTest("RNG overrides require CUDA")
-        if torch.cuda.get_device_capability() not in POINTWISE_OVERRIDE_CAPABILITIES:
+        if (
+            torch.cuda.get_device_capability()
+            not in _CFG.POINTWISE_OVERRIDE_CAPABILITIES
+        ):
             self.skipTest("RNG overrides require a supported architecture")
         self.gen = torch.cuda.default_generators[torch.cuda.current_device()]
 
@@ -191,9 +196,13 @@ class TestCuTeDSLRng(TestCase):
             self._check_draws(device, n, case)
 
     def _check_draws(self, device: str, n: int, case: _DrawCase) -> None:
+        default = torch.cuda.default_generators[torch.cuda.current_device()]
+        default_state = default.get_state() if case.explicit_generator else None
         if case.explicit_generator:
             self.gen = torch.Generator(device=device)
         actual, state = self._draw_sequence(device, n, case, False)
+        if default_state is not None:
+            self.assertEqual(default.get_state(), default_state)
         expected, native_state = self._draw_sequence(device, n, case, True)
         self.assertEqual(actual, expected, atol=0, rtol=0)
         self.assertEqual(state, native_state)

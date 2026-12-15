@@ -840,10 +840,12 @@ void TensorIteratorBase::narrow(int dim, int64_t start, int64_t size) {
   TORCH_INTERNAL_ASSERT(dim < ndim() && size >= 1);
   shape_[dim] = size;
   view_offsets_[dim] += start;
-  for (auto& op : operands_) {
-    op.data = (static_cast<char*>(op.data)) + op.stride_bytes[dim] * start;
+  if (!is_meta_) {
+    for (auto& op : operands_) {
+      op.data = (static_cast<char*>(op.data)) + op.stride_bytes[dim] * start;
+    }
   }
-  if (size == 1 && !is_reduction_) {
+  if (size == 1 && !is_reduction_ && !is_meta_) {
     coalesce_dimensions();
   }
 }

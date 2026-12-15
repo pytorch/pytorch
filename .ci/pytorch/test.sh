@@ -721,7 +721,7 @@ selected.update(('arange', 'linspace', 'full', 'fill', 'zero', 'copy', 'to'))
 print(' or '.join([f'_{name}_' for name in sorted(selected)] + ['test_copy', 'test_to']))
 PY
 )"
-  time env TORCH_DISABLE_NATIVE_JIT=0 TORCH_DISABLE_NATIVE_AOT=1 PYTORCH_TESTING_DEVICE_ONLY_FOR=cuda python test/run_test.py \
+  time env TORCH_NATIVE_POINTWISE_TESTING=1 TORCH_DISABLE_NATIVE_JIT=0 TORCH_DISABLE_NATIVE_AOT=1 PYTORCH_TESTING_DEVICE_ONLY_FOR=cuda python test/run_test.py \
     --include test_ops test_ops_gradients test_unary_ufuncs test_binary_ufuncs test_tensor_creation_ops test_torch \
     -k "$pointwise_opinfo_filter" $PYTHON_TEST_EXTRA_OPTION --upload-artifacts-while-running
   # The linear_cross_entropy variants' expectations live outside test_ops too:
@@ -742,7 +742,7 @@ PY
   # Dynamically discover the DSL override tests so new ones are picked up. This
   # is the only job with CuTeDSL installed, so they skip everywhere else.
   # shellcheck disable=SC2046
-  time python test/run_test.py \
+  time env TORCH_NATIVE_POINTWISE_TESTING=1 python test/run_test.py \
     --include $(find test/python_native -name 'test_*.py' -printf '%P\n' | sed 's|\.py$||; s|^|python_native/|' | sort | tr '\n' ' ') \
     --verbose $PYTHON_TEST_EXTRA_OPTION --upload-artifacts-while-running
   assert_git_not_dirty
