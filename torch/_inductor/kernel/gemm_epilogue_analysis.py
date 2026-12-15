@@ -588,8 +588,8 @@ class GemmLocalReduceAnalysis:
             for arg in iter_fx_node_inputs((node.args, node.kwargs))
             if arg in self.grouped_tensors
         ]
-        if grouped_layouts:
-            grouped_layout = grouped_layouts[0]
+        grouped_layout = grouped_layouts[0] if grouped_layouts else None
+        if grouped_layout is not None:
             if any(layout != grouped_layout for layout in grouped_layouts):
                 raise NotImplementedError(LOCAL_REDUCE_MIXED_GROUPED_LAYOUT_ERROR)
             self.grouped_tensors[node] = grouped_layout
@@ -616,6 +616,23 @@ class GemmLocalReduceAnalysis:
             ],
             mixed_match_error,
         )
+        if (grouped_layout is not None and grouped_layout.axis == 1) or (
+            match is not None and match.geometry.axis == 1
+        ):
+            # An un-viewed [M, 1] column capture right-aligns to [1, M, 1] on a
+            # 3-D [M, N/g, g] N-grouped tensor when M == N/g, indexing N-groups
+            # in eager while FlexGEMM loads it along M.
+            for arg in iter_fx_node_inputs((node.args, node.kwargs)):
+                if arg in self.grouped_tensors or arg in self.matches:
+                    continue
+                val = arg.meta.get("val")
+                if (
+                    isinstance(val, torch.Tensor)
+                    and len(val.shape) == 2
+                    and not statically_known_equal(val.shape[0], 1)
+                    and statically_known_equal(val.shape[1], 1)
+                ):
+                    raise NotImplementedError(LOCAL_REDUCE_MIXED_GROUPED_LAYOUT_ERROR)
         if match is None:
             return False
         self.matches[node] = dataclasses.replace(match, value_node=node)
@@ -825,9 +842,9 @@ class GemmLocalReduceAnalysis:
         if grouped_source is None:
             return None
         layout = self.grouped_tensors[grouped_source]
+        if not self.feed_main_grouped_reduction(value, grouped_source, layout):
+            return None
         if layout.axis != 0:
-            if not self.feed_main_grouped_reduction(value, grouped_source, layout):
-                return None
             if layout.group <= LOCAL_REDUCE_FRAGMENT_WIDTH:
                 return self.match_feed_value(value, grouped_source, layout)
             raise NotImplementedError(LOCAL_REDUCE_FEED_MAIN_AXIS1_FRAGMENT_ERROR)
