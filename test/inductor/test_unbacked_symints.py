@@ -1815,6 +1815,22 @@ class TestUnbackedSymints(InductorTestCase):
         static_fn = torch.compile(fn_shared_qk, backend="eager", dynamic=False)
         self.assertEqual(static_fn(q, v), expected)
 
+        # Static batches broadcast too when only the KV sequence length is unbacked.
+        k7, v7 = q.clone(), v.clone()
+        torch._dynamo.decorators.mark_unbacked(k7, 2)
+        torch._dynamo.decorators.mark_unbacked(v7, 2)
+        out7 = torch.compile(fn, backend="eager", fullgraph=True)(q, k7, v7)
+        self.assertEqual(out7, expected)
+
+        # An unbacked query batch pinned to key's static batch still needs value to match key.
+        q8 = q.clone()
+        torch._dynamo.decorators.mark_unbacked(q8, 0)
+        with self.assertRaisesRegex(RuntimeError, msg):
+            torch.compile(fn, backend="eager", fullgraph=True)(q8, q, v)
+        # Same for an unbacked key batch pinned to query's static batch.
+        with self.assertRaisesRegex(RuntimeError, msg):
+            torch.compile(fn, backend="eager", fullgraph=True)(q, q8, v)
+
     def test_reshape_indexer_fallback(self, device):
         # Reshape [6, 4] -> [8, 3]
         def fn(x):
