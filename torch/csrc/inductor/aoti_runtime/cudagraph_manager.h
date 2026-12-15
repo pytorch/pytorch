@@ -19,7 +19,6 @@
 #include <limits>
 #include <map>
 #include <memory>
-#include <mutex>
 #include <optional>
 #include <set>
 #include <string>
@@ -56,6 +55,9 @@ struct CudaGraphOptions {
 // (backend:cudaMallocAsync in PYTORCH_ALLOC_CONF or PYTORCH_CUDA_ALLOC_CONF),
 // which the shim's memory pools don't support, every capture fails, so each
 // key's calls throw after warm-up; use max_graphs=0 there.
+//
+// Not thread-safe: like the model instance that owns it, a manager serves one
+// call at a time. Threads may take turns.
 class CudaGraphManager {
  public:
   explicit CudaGraphManager(int32_t device_index, CudaGraphOptions options = {})
@@ -101,9 +103,7 @@ class CudaGraphManager {
   //   between them (aot_inductor.cudagraphs rejects models that would).
   // - fn doesn't use random numbers: graphs have no RNG state, so its capture
   //   fails.
-  // - fn is safe to call from several threads at once, including while another
-  //   thread captures it, and doesn't call back into the manager, since
-  //   captures hold the manager's lock.
+  // - fn doesn't call back into the manager.
   // - A graph keeps reading everything else fn read at capture, e.g.
   //   constants, at the same addresses: call reset() before replacing or
   //   freeing any of it, with no run() in flight until that's done.
@@ -134,42 +134,27 @@ class CudaGraphManager {
     check_not_capturing(stream);
 
     auto key = make_key(inputs, num_inputs);
-    std::unique_lock<std::mutex> lock(mutex_);
     auto it = graphs_.find(key);
     if (it == graphs_.end()) {
-      bool eager = false;
       if (graphs_.size() >= static_cast<size_t>(options_.max_graphs)) {
         warn_max_graphs();
-        eager = true;
-      }
-      bool warming_up = false;
-      if (!eager) {
-        if (warmups_.size() >= kMaxWarmupEntries && warmups_.count(key) == 0) {
-          warmups_.clear();
-        }
-        auto& warmup = warmups_[key];
-        warming_up = warmup.calls < options_.warmup_calls ||
-            (options_.warmup_calls > 0 &&
-             warmup.threads.count(thread_token()) == 0);
-        eager = warming_up;
-      }
-      if (eager) {
-        lock.unlock();
         run_eagerly(fn, inputs, outputs, num_outputs, stream);
-        if (warming_up) {
-          // Only a call that succeeded did the thread's lazy setup. The entry
-          // is gone if the key was captured or forgotten meanwhile.
-          lock.lock();
-          auto found = warmups_.find(key);
-          if (found != warmups_.end()) {
-            auto& threads = found->second.threads;
-            ++found->second.calls;
-            if (threads.size() >= kMaxWarmupEntries) {
-              threads.clear();
-            }
-            threads.insert(thread_token());
-          }
+        return;
+      }
+      if (warmups_.size() >= kMaxWarmupEntries && warmups_.count(key) == 0) {
+        warmups_.clear();
+      }
+      auto& warmup = warmups_[key];
+      if (warmup.calls < options_.warmup_calls ||
+          (options_.warmup_calls > 0 &&
+           warmup.threads.count(thread_token()) == 0)) {
+        run_eagerly(fn, inputs, outputs, num_outputs, stream);
+        // Only a call that succeeded did the thread's lazy setup.
+        ++warmup.calls;
+        if (warmup.threads.size() >= kMaxWarmupEntries) {
+          warmup.threads.clear();
         }
+        warmup.threads.insert(thread_token());
         return;
       }
       auto graph = capture(fn, inputs, num_inputs, num_outputs, stream);
@@ -197,7 +182,6 @@ class CudaGraphManager {
     AOTICudaGuard device_guard(device_index_);
     check_not_capturing(stream);
     auto key = make_key(inputs, num_inputs);
-    std::lock_guard<std::mutex> lock(mutex_);
     AOTI_RUNTIME_CHECK(
         graphs_.count(key) == 0,
         std::string(kStaticInputsError) +
@@ -214,7 +198,6 @@ class CudaGraphManager {
   // Drops all graphs and returns the pool's memory, including any a failed
   // capture left; the next capture starts a new pool.
   void reset() {
-    std::lock_guard<std::mutex> lock(mutex_);
     AOTICudaGuard device_guard(device_index_);
     // The last replay may still be using the graphs' buffers.
     AOTI_RUNTIME_CUDA_CHECK(cudaEventSynchronize(last_replay_.get()));
@@ -224,8 +207,7 @@ class CudaGraphManager {
     warned_max_graphs_ = false;
   }
 
-  size_t num_graphs() {
-    std::lock_guard<std::mutex> lock(mutex_);
+  size_t num_graphs() const {
     return graphs_.size();
   }
 
@@ -794,7 +776,6 @@ class CudaGraphManager {
   AOTICudaEventDisableTiming last_replay_;
   // Shared by all graphs, created with the first one.
   std::optional<AOTICudaMemPool> pool_;
-  std::mutex mutex_;
   bool warned_max_graphs_ = false;
   // Eager calls of each key not yet captured, and the threads that made them.
   struct Warmup {
