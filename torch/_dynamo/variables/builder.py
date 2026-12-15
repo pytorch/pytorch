@@ -797,11 +797,26 @@ class VariableBuilder:
             raise AssertionError(f"Expected callable, got {type(value)}")
         if inspect.isclass(value):
             guard_type = GuardBuilder.CLASS_MATCH
+            recompile_hint = (
+                f"Dynamo traced `{self.source.name}` as the polyfilled class "
+                f"`{value.__name__}`. A different class changes which "
+                "replacement implementation the compiled graph uses."
+            )
         elif inspect.ismodule(value):
             guard_type = GuardBuilder.MODULE_MATCH
+            recompile_hint = (
+                f"Dynamo traced `{self.source.name}` as the polyfilled module "
+                f"`{value.__name__}`. A different module changes which functions "
+                "or constants the compiled graph uses."
+            )
         else:
             guard_type = GuardBuilder.ID_MATCH
-        guards = self.install_guards(guard_type)
+            recompile_hint = (
+                f"Dynamo traced `{self.source.name}` as the polyfilled callable "
+                f"`{value!r}`. Replacing it changes which replacement "
+                "implementation the compiled graph uses."
+            )
+        guards = self.install_guards(guard_type, recompile_hint=recompile_hint)
         if guards is None:
             raise AssertionError("install_guards returned None")
         return PolyfilledFunctionVariable(value, source=self.source, **guards)
@@ -1233,7 +1248,15 @@ class VariableBuilder:
                 lambda self, value: LambdaVariable(
                     _dataclasses_fields_lambda,
                     source=self.source,
-                    **self.install_guards(GuardBuilder.CLOSURE_MATCH),
+                    **self.install_guards(
+                        GuardBuilder.CLOSURE_MATCH,
+                        recompile_hint=(
+                            f"Dynamo traced `{self.source.name}` as "
+                            "`dataclasses.fields`. Replacing it with another "
+                            "function changes which fields the compiled graph "
+                            "reads."
+                        ),
+                    ),
                 ),
             ),
         ]
@@ -1555,13 +1578,27 @@ class VariableBuilder:
         elif DebuggingVariable.is_reorderable_logging_function(value):
             # Put this above builtin_callable so that print() can be handled
             # along with other builtin debugging functions
-            self.install_guards(GuardBuilder.BUILTIN_MATCH)
+            self.install_guards(
+                GuardBuilder.BUILTIN_MATCH,
+                recompile_hint=(
+                    f"Dynamo traced `{self.source.name}` as the builtin "
+                    f"`{value!r}`. Using a different builtin changes the traced "
+                    "operation or output."
+                ),
+            )
             return DebuggingVariable.create_reorderable(value, self.source)
         elif callable(value) and any(
             value is fn for fn in torch._dynamo.config.ignore_logging_functions
         ):
             # Treat ignored functions as full no-ops
-            self.install_guards(GuardBuilder.ID_MATCH)
+            self.install_guards(
+                GuardBuilder.ID_MATCH,
+                recompile_hint=(
+                    f"Dynamo traced `{self.source.name}` as the ignored "
+                    f"function `{value!r}`. Replacing it changes which function "
+                    "Dynamo skips during tracing."
+                ),
+            )
             return IgnoredFunctionVariable(value, source=self.source)
         elif isinstance(value, logging.Logger):
             self.install_guards(GuardBuilder.TYPE_MATCH)
@@ -1601,6 +1638,14 @@ class VariableBuilder:
                 self.get_source().make_guard(GuardBuilder.TYPE_MATCH),
                 keywords_source.make_guard(GuardBuilder.DICT_KEYS_MATCH),
                 args_source.make_guard(GuardBuilder.SEQUENCE_LENGTH),
+                recompile_hint=(
+                    f"Dynamo traced `{self.source.name}` as "
+                    "`functools.partial` with "
+                    f"{len(value.args)} positional argument(s) and keyword keys "
+                    f"`{list(value.keywords)}`. Changing the partial's type, "
+                    "argument count, or keyword set changes how the compiled "
+                    "call is constructed."
+                ),
             )
             # Preserve cache_hash for SAC context_fn caching
             original_cache_hash = getattr(value, "cache_hash", None)
@@ -1666,7 +1711,12 @@ class VariableBuilder:
                     install_guard(
                         AttrSource(self.source, "__func__").make_guard(
                             GuardBuilder.CLOSURE_MATCH
-                        )
+                        ),
+                        recompile_hint=(
+                            f"Dynamo traced `{self.source.name}` as the NumPy "
+                            f"method `{value!r}`. Rebinding it to another NumPy "
+                            "operation changes the compiled graph."
+                        ),
                     )
             elif inspect.isclass(value):
                 self.install_guards(
@@ -1678,26 +1728,85 @@ class VariableBuilder:
                     ),
                 )
             elif inspect.isfunction(value):
-                self.install_guards(GuardBuilder.CLOSURE_MATCH)
+                self.install_guards(
+                    GuardBuilder.CLOSURE_MATCH,
+                    recompile_hint=(
+                        f"Dynamo traced `{self.source.name}` as the NumPy "
+                        f"function `{value.__name__}`. Replacing it with a "
+                        "different function changes which operation the "
+                        "compiled graph runs."
+                    ),
+                )
             elif callable(value):
-                self.install_guards(GuardBuilder.ID_MATCH)
+                self.install_guards(
+                    GuardBuilder.ID_MATCH,
+                    recompile_hint=(
+                        f"Dynamo traced `{self.source.name}` as the NumPy "
+                        f"callable `{value!r}`. Replacing it with a different "
+                        "callable changes which operation the compiled graph "
+                        "runs."
+                    ),
+                )
             else:
-                self.install_guards(GuardBuilder.TYPE_MATCH)
+                self.install_guards(
+                    GuardBuilder.TYPE_MATCH,
+                    recompile_hint=(
+                        f"Dynamo traced `{self.source.name}` as a "
+                        f"`{type(value).__name__}`. Passing a different NumPy "
+                        "type changes how the value is interpreted."
+                    ),
+                )
             return NumpyVariable(value, source=self.source)
         elif trace_rules.is_numpy_dtype(value):
-            self.install_guards(GuardBuilder.ID_MATCH)
+            self.install_guards(
+                GuardBuilder.ID_MATCH,
+                recompile_hint=(
+                    f"Dynamo traced `{self.source.name}` as the NumPy dtype "
+                    f"`{value!r}`. Passing a different dtype changes the traced "
+                    "operation and result."
+                ),
+            )
             return NumpyDTypeVariable(value, source=self.source)
         elif trace_rules.is_numpy_type_info(value):
             if isinstance(value, np.iinfo):
-                self.install_guards(GuardBuilder.TYPE_MATCH)
+                self.install_guards(
+                    GuardBuilder.TYPE_MATCH,
+                    recompile_hint=(
+                        f"Dynamo traced `{self.source.name}` as a NumPy "
+                        f"`{type(value).__name__}`. Passing a different "
+                        "type-info object changes how NumPy type metadata are read."
+                    ),
+                )
                 dt_source = AttrSource(self.source, "dtype")
-                install_guard(dt_source.make_guard(GuardBuilder.ID_MATCH))
+                install_guard(
+                    dt_source.make_guard(GuardBuilder.ID_MATCH),
+                    recompile_hint=(
+                        f"Dynamo traced the dtype of `{self.source.name}` as "
+                        f"`{value.dtype!r}`. A different dtype changes the "
+                        "type metadata used by the compiled graph."
+                    ),
+                )
             else:
-                self.install_guards(GuardBuilder.ID_MATCH)
+                self.install_guards(
+                    GuardBuilder.ID_MATCH,
+                    recompile_hint=(
+                        f"Dynamo traced `{self.source.name}` as the NumPy "
+                        f"type-info object `{value!r}`. Replacing it changes "
+                        "the metadata and limits available to the compiled "
+                        "graph."
+                    ),
+                )
             return ConstantLikeVariable(value, source=self.source)
         # NB: These can't be put in type_dispatch, they have to run later
         elif CollectiveFunctionRewriteVariable.can_rewrite(value):
-            self.install_guards(GuardBuilder.CLOSURE_MATCH)
+            self.install_guards(
+                GuardBuilder.CLOSURE_MATCH,
+                recompile_hint=(
+                    f"Dynamo traced `{self.source.name}` as the collective "
+                    f"function `{value!r}`. Replacing it changes the rewritten "
+                    "collective operation."
+                ),
+            )
             return CollectiveFunctionRewriteVariable.create(
                 self.tx,
                 value,
@@ -1759,7 +1868,12 @@ class VariableBuilder:
             install_guard(
                 AttrSource(self.get_source(), "__func__").make_guard(
                     GuardBuilder.CLOSURE_MATCH
-                )
+                ),
+                recompile_hint=(
+                    f"Dynamo traced `{self.source.name}` as the autograd "
+                    f"`apply` method `{value!r}`. Rebinding it to another "
+                    "autograd function changes forward/backward behavior."
+                ),
             )
             return GetAttrVariable(
                 AutogradFunctionVariable(
@@ -1797,16 +1911,38 @@ class VariableBuilder:
             # uniform, which are Python-level methods). Route it through
             # UserDefinedObjectVariable so its call_random_fn / RandomValueSource
             # path models the RNG value instead of skipping into the C builtin.
-            self.install_guards(GuardBuilder.FUNCTION_MATCH)
+            self.install_guards(
+                GuardBuilder.FUNCTION_MATCH,
+                recompile_hint=(
+                    f"Dynamo traced `{self.source.name}` as the random method "
+                    f"`{value!r}`. Replacing it changes random-number "
+                    "generation."
+                ),
+            )
             return UserDefinedObjectVariable(value, source=self.source)
         elif isinstance(value, torch._C._ImperativeEngine):
-            self.install_guards(GuardBuilder.ID_MATCH)
+            self.install_guards(
+                GuardBuilder.ID_MATCH,
+                recompile_hint=(
+                    f"Dynamo traced `{self.source.name}` as the autograd engine "
+                    f"object `{value!r}`. A different engine object changes "
+                    "gradient execution."
+                ),
+            )
             return AutogradEngineVariable(value, source=self.source)
         elif (
             value
             is torch._dynamo.external_utils.FakeCompiledAutogradEngine._exec_final_callbacks_stub
         ):
-            self.install_guards(GuardBuilder.CLOSURE_MATCH)
+            self.install_guards(
+                GuardBuilder.CLOSURE_MATCH,
+                recompile_hint=(
+                    f"Dynamo traced `{self.source.name}` as the "
+                    "compiled-autograd callback "
+                    f"`{value!r}`. Replacing it changes when compiled-autograd "
+                    "callbacks run."
+                ),
+            )
             return LambdaVariable(
                 lambda: UserFunctionVariable(
                     torch._dynamo.external_utils.FakeCompiledAutogradEngine.exec_final_callbacks,
@@ -2064,7 +2200,14 @@ class VariableBuilder:
             return SymNodeVariable(sym_node_proxy, tracing_symint)
 
         elif isinstance(value, (JITFunction, Autotuner)):
-            self.install_guards(GuardBuilder.ID_MATCH)
+            self.install_guards(
+                GuardBuilder.ID_MATCH,
+                recompile_hint=(
+                    f"Dynamo traced `{self.source.name}` as the Triton JIT "
+                    f"function `{value!r}`. A different kernel changes the "
+                    "compiled graph."
+                ),
+            )
             return TritonKernelVariable(
                 value,
                 None,  # No kernel idx provided
@@ -2076,7 +2219,13 @@ class VariableBuilder:
         elif value is create_2d_tma_descriptor:
             return CreateTMADescriptorExperimentalVariable(rank=2)
         elif value is TensorDescriptor.from_tensor:
-            self.install_guards(GuardBuilder.FUNCTION_MATCH)
+            self.install_guards(
+                GuardBuilder.FUNCTION_MATCH,
+                recompile_hint=(
+                    f"Dynamo traced `{self.source.name}` as `{value!r}`. "
+                    "Replacing it changes how tensor descriptors are created."
+                ),
+            )
             return CreateTMADescriptorStableVariable(
                 descriptor_type=TensorDescriptor, factory=value
             )
@@ -2087,17 +2236,36 @@ class VariableBuilder:
                 install_guard(
                     AttrSource(self.source, "__func__").make_guard(
                         GuardBuilder.FUNCTION_MATCH
-                    )
+                    ),
+                    recompile_hint=(
+                        f"Dynamo traced `{self.source.name}` as the "
+                        f"tensor-descriptor method `{value!r}`. Replacing it "
+                        "changes descriptor creation."
+                    ),
                 )
                 owner_source = AttrSource(self.source, "__self__")
-                install_guard(owner_source.make_guard(GuardBuilder.ID_MATCH))
+                install_guard(
+                    owner_source.make_guard(GuardBuilder.ID_MATCH),
+                    recompile_hint=(
+                        f"Dynamo traced the receiver of `{self.source.name}` as "
+                        f"`{value.__self__!r}`. Replacing the receiver changes "
+                        "which object the method operates on."
+                    ),
+                )
                 VariableTracker.build(
                     self.tx,
                     value.__self__,
                     owner_source,
                 ).realize()
             else:
-                self.install_guards(GuardBuilder.FUNCTION_MATCH)
+                self.install_guards(
+                    GuardBuilder.FUNCTION_MATCH,
+                    recompile_hint=(
+                        f"Dynamo traced `{self.source.name}` as the descriptor "
+                        f"factory `{value!r}`. Replacing it changes descriptor "
+                        "creation."
+                    ),
+                )
             return CreateTMADescriptorStableVariable(
                 descriptor_type=descriptor_class,
                 factory=value,
@@ -2128,18 +2296,46 @@ class VariableBuilder:
                 )
         elif TorchCtxManagerClassVariable.is_matching_cls(value):
             if inspect.isclass(value):
-                self.install_guards(GuardBuilder.CLASS_MATCH)
+                self.install_guards(
+                    GuardBuilder.CLASS_MATCH,
+                    recompile_hint=(
+                        f"Dynamo traced `{self.source.name}` as the "
+                        f"context-manager class `{value.__name__}`. A different "
+                        "class changes enter/exit behavior."
+                    ),
+                )
             elif inspect.isfunction(value):
-                self.install_guards(GuardBuilder.CLOSURE_MATCH)
+                self.install_guards(
+                    GuardBuilder.CLOSURE_MATCH,
+                    recompile_hint=(
+                        f"Dynamo traced `{self.source.name}` as the "
+                        f"context-manager function `{value.__name__}`. "
+                        "Replacing it changes enter/exit behavior."
+                    ),
+                )
             return TorchCtxManagerClassVariable(value, source=self.source)
         elif isinstance(value, types.FunctionType) and value.__dict__.get(
             "__script_if_tracing_wrapper", False
         ):
-            self.install_guards(GuardBuilder.TYPE_MATCH)
+            self.install_guards(
+                GuardBuilder.TYPE_MATCH,
+                recompile_hint=(
+                    f"Dynamo traced `{self.source.name}` as a "
+                    f"`{type(value).__name__}`. Passing a different wrapper type "
+                    "changes how the wrapped function is invoked."
+                ),
+            )
             result = FunctionWrapperVariable(value, "__original_fn", source=self.source)
             return self.tx.output.side_effects.track_object_existing(value, result)
         elif is_lru_cache_wrapped_function(value):
-            self.install_guards(GuardBuilder.TYPE_MATCH)
+            self.install_guards(
+                GuardBuilder.TYPE_MATCH,
+                recompile_hint=(
+                    f"Dynamo traced `{self.source.name}` as an `lru_cache`-"
+                    f"wrapped function of type `{type(value).__name__}`. A "
+                    "different wrapper type changes how the function is called."
+                ),
+            )
             result = LruCacheWrapperVariable(value, "__wrapped__", source=self.source)
             return self.tx.output.side_effects.track_object_existing(value, result)
         elif value is sys.exc_info or value is sys.exception:
@@ -2147,7 +2343,14 @@ class VariableBuilder:
         elif is_function_or_wrapper(value) and inspect.getattr_static(
             value, "_torchdynamo_inline", False
         ):
-            self.install_guards(GuardBuilder.TYPE_MATCH)
+            self.install_guards(
+                GuardBuilder.TYPE_MATCH,
+                recompile_hint=(
+                    f"Dynamo traced `{self.source.name}` as a "
+                    f"`{type(value).__name__}`. Passing a different inline-"
+                    "wrapper type changes how the wrapped function is invoked."
+                ),
+            )
             wrapper_cls = (
                 FunctionWrapperVariable
                 if isinstance(value, types.FunctionType)
@@ -2160,7 +2363,14 @@ class VariableBuilder:
                 mutation_type=AttributeMutationExisting(),
             )
         elif value is collections.namedtuple:
-            self.install_guards(GuardBuilder.ID_MATCH)
+            self.install_guards(
+                GuardBuilder.ID_MATCH,
+                recompile_hint=(
+                    f"Dynamo traced `{self.source.name}` as "
+                    "`collections.namedtuple`. Replacing it changes how "
+                    "namedtuples are constructed."
+                ),
+            )
             return CollectionsNamedTupleFunction(value, source=self.source)
         elif (descriptor := bound_builtin_method_descriptor(value)) is not None:
             method_self = value.__self__
@@ -2174,7 +2384,16 @@ class VariableBuilder:
                         explanation="Dynamo cannot safely wrap the class receiver without invoking metaclass hooks.",
                         hints=[*graph_break_hints.SUPPORTABLE],
                     )
-            self.install_guards(GuardBuilder.ID_MATCH)
+            self.install_guards(
+                GuardBuilder.ID_MATCH,
+                recompile_hint=(
+                    f"Dynamo traced `{self.source.name}` as the bound builtin "
+                        f"method `{value!r}`. Replacing it or its receiver makes "
+                        "the runtime call disagree with the operation Dynamo "
+                        "traced, so the compiled graph would no longer match the "
+                        "original traced code."
+                ),
+            )
             obj_source = self.source and AttrSource(self.source, "__self__")
             obj_vt = VariableTracker.build(self.tx, method_self, obj_source)
             return BoundBuiltinMethodVariable(
@@ -2186,12 +2405,27 @@ class VariableBuilder:
             # Torch method descriptors (e.g. torch.Tensor.add) keep their
             # trace-rule path below.
             source = normalize_descriptor_source(self.tx, self.get_source(), value)
-            install_guard(source.make_guard(GuardBuilder.BUILTIN_MATCH))
+            install_guard(
+                source.make_guard(GuardBuilder.BUILTIN_MATCH),
+                recompile_hint=(
+                    f"Dynamo traced `{self.source.name}` as the non-Torch builtin "
+                    f"method descriptor `{value!r}`. Replacing it makes the "
+                    "runtime call use a different builtin method than the one "
+                    "Dynamo traced."
+                ),
+            )
             owner_source = source and AttrSource(source, "__objclass__")
             owner = VariableTracker.build(self.tx, value.__objclass__, owner_source)
             return MethodDescriptorVariable(value, owner=owner, source=source)
         elif is_function(value) and value in (float.fromhex, float.hex):
-            self.install_guards(GuardBuilder.ID_MATCH)
+            self.install_guards(
+                GuardBuilder.ID_MATCH,
+                recompile_hint=(
+                    f"Dynamo traced `{self.source.name}` as `{value!r}`. "
+                    "Replacing it makes the runtime call use a different float "
+                    "conversion than the one Dynamo traced."
+                ),
+            )
             return GetAttrVariable(
                 FloatBuiltinVariable(source=self.source),
                 value.__name__,
@@ -2212,8 +2446,9 @@ class VariableBuilder:
                 GuardBuilder.CLASS_MATCH,
                 recompile_hint=(
                     f"Dynamo traced `{self.source.name}` as the exact "
-                    "`random.Random` class. A different class changes "
-                    "random-number generation."
+                    "`random.Random` class. A different class makes the runtime "
+                    "call use a different random-number implementation than the "
+                    "one Dynamo traced."
                 ),
             )
             return RandomClassVariable(source=self.source)
@@ -2239,9 +2474,25 @@ class VariableBuilder:
             from torch.utils import _config_module
 
             if isinstance(value, _config_module.ConfigModule):
-                self.install_guards(GuardBuilder.MODULE_MATCH)
+                self.install_guards(
+                    GuardBuilder.MODULE_MATCH,
+                    recompile_hint=(
+                        f"Dynamo traced `{self.source.name}` as the module "
+                        f"`{value.__name__}`. Replacing it with another module "
+                        "makes runtime attribute lookups resolve in a different "
+                        "namespace than the one Dynamo traced."
+                    ),
+                )
                 return UserDefinedObjectVariable(value, source=self.source)
-            self.install_guards(GuardBuilder.MODULE_MATCH)
+            self.install_guards(
+                GuardBuilder.MODULE_MATCH,
+                recompile_hint=(
+                    f"Dynamo traced `{self.source.name}` as the module "
+                    f"`{value.__name__}`. Replacing it with another module "
+                    "makes runtime attribute lookups resolve in a different "
+                    "namespace than the one Dynamo traced."
+                ),
+            )
             result = PythonModuleVariable(value, source=self.source)
             self.tx.output.side_effects.track_object_existing(value, result)
             return result
@@ -2275,7 +2526,14 @@ class VariableBuilder:
             )
         elif isinstance(value, types.ClassMethodDescriptorType):
             source = normalize_descriptor_source(self.tx, self.get_source(), value)
-            install_guard(source.make_guard(GuardBuilder.BUILTIN_MATCH))
+            install_guard(
+                source.make_guard(GuardBuilder.BUILTIN_MATCH),
+                recompile_hint=(
+                    f"Dynamo traced `{self.source.name}` as the classmethod "
+                    f"descriptor `{value!r}`. Replacing it makes the runtime "
+                    "call use a different classmethod than the one Dynamo traced."
+                ),
+            )
             return ClassMethodDescriptorVariable(value, source=source)
         elif isinstance(value, types.GetSetDescriptorType):
             # GetSet descriptors are C functions attached to an attribute lookup
@@ -2308,13 +2566,36 @@ class VariableBuilder:
                     (types.GetSetDescriptorType, types.MemberDescriptorType),
                 )
             ):
-                self.install_guards(GuardBuilder.TYPE_MATCH)
+                self.install_guards(
+                    GuardBuilder.TYPE_MATCH,
+                    recompile_hint=(
+                        f"Dynamo traced `{self.source.name}` as a "
+                        f"`{type(value).__name__}`. Passing a different "
+                        "method-wrapper type makes the runtime call dispatch "
+                        "through a different CPython slot than the one Dynamo "
+                        "traced."
+                    ),
+                )
                 install_guard(
                     AttrSource(self.source, "__name__").make_guard(
                         GuardBuilder.EQUALS_MATCH
-                    )
+                    ),
+                    recompile_hint=(
+                        f"Dynamo traced the operation name of "
+                        f"`{self.source.name}` as `{value.__name__!r}`. Changing "
+                        "the method name makes the runtime call dispatch to a "
+                        "different operation than the one Dynamo traced."
+                    ),
                 )
-                install_guard(obj_source.make_guard(GuardBuilder.ID_MATCH))
+                install_guard(
+                    obj_source.make_guard(GuardBuilder.ID_MATCH),
+                    recompile_hint=(
+                        f"Dynamo traced the receiver of `{self.source.name}` as "
+                        f"`{value.__self__!r}`. Replacing the receiver makes "
+                        "the runtime call operate on a different object than "
+                        "the one Dynamo traced."
+                    ),
+                )
             obj_vt = VariableTracker.build(self.tx, value.__self__, obj_source)
             return MethodWrapperVariable(descriptor, obj_vt)
         elif issubclass(type(value), type) and issubclass(value, BaseException):
