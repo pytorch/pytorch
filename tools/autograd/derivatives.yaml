@@ -1350,6 +1350,9 @@
   other: zeros_like(other)
   result: at::where(self_p != other_p, self_t, 0)
 
+- name: ulp_diff(Tensor self, Tensor other) -> Tensor
+  output_differentiability: [False]
+
 - name: norm.Scalar(Tensor self, Scalar p=2) -> Tensor
   self: norm_backward(grad, self, p, result)
   result: norm_jvp(self_p, self_t, p, result)

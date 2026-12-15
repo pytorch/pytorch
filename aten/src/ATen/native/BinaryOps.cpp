@@ -10,6 +10,7 @@
 #include <ATen/TensorOperators.h>
 #include <ATen/TensorMeta.h>
 #include <ATen/native/ElementwiseRefMeta.h>
+#include <ATen/native/Resize.h>
 
 #ifndef AT_PER_OPERATOR_HEADERS
 #include <ATen/Functions.h>
@@ -142,6 +143,9 @@
 #include <ATen/ops/subtract_native.h>
 #include <ATen/ops/tanh_backward_native.h>
 #include <ATen/ops/true_divide_native.h>
+#include <ATen/ops/ulp_diff.h>
+#include <ATen/ops/ulp_diff_native.h>
+#include <ATen/ops/where.h>
 #include <ATen/ops/xlogy.h>
 #include <ATen/ops/xlogy_native.h>
 #include <ATen/ops/xor_native.h>
@@ -415,6 +419,7 @@ DEFINE_DISPATCH(igammac_stub);
 DEFINE_DISPATCH(nextafter_stub);
 DEFINE_DISPATCH(heaviside_stub);
 DEFINE_DISPATCH(copysign_stub);
+DEFINE_DISPATCH(ulp_diff_stub);
 DEFINE_DISPATCH(xlogy_stub);
 DEFINE_DISPATCH(xlog1py_stub);
 DEFINE_DISPATCH(zeta_stub);
@@ -871,6 +876,88 @@ TORCH_IMPL_FUNC(copysign_out) (
   const Tensor& self, const Tensor& other, const Tensor& result
 ) {
   copysign_stub(device_type(), *this);
+}
+
+static void check_ulp_diff_inputs(const Tensor& self, const Tensor& other) {
+  const auto dtype = self.scalar_type();
+  TORCH_CHECK_TYPE(
+      isFloatingType(dtype) && dtype != kFloat4_e2m1fn_x2,
+      "ulp_diff: expected a floating-point tensor, but got ", dtype);
+  TORCH_CHECK_TYPE(
+      other.scalar_type() == dtype,
+      "ulp_diff: expected both tensors to have the same dtype, but got ",
+      dtype, " and ", other.scalar_type());
+}
+
+static void check_ulp_diff_out(const Tensor& out) {
+  TORCH_CHECK(
+      out.scalar_type() == kLong,
+      "ulp_diff: expected out to have dtype long, but got ", out.scalar_type());
+}
+
+static TensorIterator make_ulp_diff_iter(
+    const Tensor& out, const Tensor& self, const Tensor& other) {
+  check_ulp_diff_inputs(self, other);
+  return TensorIteratorConfig()
+      .set_check_mem_overlap(true)
+      .allow_cpu_scalars(true)
+      .check_all_same_dtype(false)
+      .declare_static_dtype(kLong)
+      .add_owned_output(out)
+      .add_owned_const_input(self)
+      .add_owned_const_input(other)
+      .build();
+}
+
+Tensor ulp_diff(const Tensor& self, const Tensor& other) {
+  auto iter = make_ulp_diff_iter(Tensor(), self, other);
+  ulp_diff_stub(iter.device_type(), iter);
+  return iter.output();
+}
+
+Tensor& ulp_diff_out(const Tensor& self, const Tensor& other, Tensor& out) {
+  check_ulp_diff_out(out);
+  auto iter = make_ulp_diff_iter(out, self, other);
+  ulp_diff_stub(iter.device_type(), iter);
+  return out;
+}
+
+// Maps each non-NaN element onto a signed number line on which neighboring
+// representable values are neighboring integers. Mirrors
+// torch::headeronly::ulp_difference for backends without a ulp_diff kernel.
+static Tensor ulp_ordered_bits(const Tensor& x) {
+  const auto width = x.element_size();
+  if (!isSignedType(x.scalar_type())) {
+    TORCH_INTERNAL_ASSERT(width == 1);
+    return x.view(kByte).to(kLong);
+  }
+  const auto int_dtype =
+      width == 1 ? kChar : width == 2 ? kShort : width == 4 ? kInt : kLong;
+  const auto bits = x.view(int_dtype).to(kLong);
+  const auto magnitude = bits.bitwise_and(
+      static_cast<int64_t>((uint64_t{1} << (8 * width - 1)) - 1));
+  return at::where(bits.lt(0), magnitude.neg(), magnitude);
+}
+
+Tensor math_ulp_diff(const Tensor& self, const Tensor& other) {
+  check_ulp_diff_inputs(self, other);
+  constexpr auto max_distance = std::numeric_limits<int64_t>::max();
+  const auto ordered_self = ulp_ordered_bits(self);
+  const auto ordered_other = ulp_ordered_bits(other);
+  const auto lo = at::minimum(ordered_self, ordered_other);
+  const auto hi = at::maximum(ordered_self, ordered_other);
+  // hi - lo saturated at max_distance, computed without signed overflow.
+  const auto limit = lo.clamp_max(0).add(max_distance);
+  auto distance = at::minimum(hi, limit).sub(lo);
+  return distance.masked_fill_(
+      self.isnan().logical_or(other.isnan()), max_distance);
+}
+
+Tensor& math_ulp_diff_out(const Tensor& self, const Tensor& other, Tensor& out) {
+  check_ulp_diff_out(out);
+  const auto result = at::ulp_diff(self, other);
+  at::native::resize_output(out, result.sizes());
+  return out.copy_(result);
 }
 
 Tensor copysign(const Tensor& self, const Scalar& other) {

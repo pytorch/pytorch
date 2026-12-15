@@ -40,6 +40,7 @@ from torch.testing._internal.common_dtype import (
     all_types_and,
     all_types_and_complex_and,
     complex_types,
+    float8_types,
     floating_and_complex_types,
     floating_types_and,
     get_all_int_dtypes,
@@ -3105,6 +3106,92 @@ class TestBinaryUfuncsDevice(TestCase):
         out.sum().backward()
         self.assertEqual(x.grad.tolist(), [1.0, 0.0, -1.0])
         self.assertEqual(y.grad.tolist(), [0.0] * 3)
+
+    @dtypes(torch.float, torch.double, torch.half, torch.bfloat16)
+    def test_ulp_diff(self, device, dtype):
+        finfo = torch.finfo(dtype)
+        # [1, 2) holds 1 / eps representable values, as does [0, tiny).
+        binade = round(1 / finfo.eps)
+        tiny = finfo.smallest_normal
+        subnormal = tiny * finfo.eps
+        int64_max = torch.iinfo(torch.int64).max
+        cases = [
+            (1.0, 1.0, 0),
+            (0.0, -0.0, 0),
+            (1.0, 2.0, binade),
+            (-2.0, -1.0, binade),
+            (-subnormal, subnormal, 2),
+            (0.0, tiny, binade),
+            (finfo.max, inf, 1),
+            (-inf, finfo.min, 1),
+            (nan, 1.0, int64_max),
+            (nan, nan, int64_max),
+        ]
+        a, b, expected = zip(*cases)
+        a = torch.tensor(a, dtype=dtype, device=device)
+        b = torch.tensor(b, dtype=dtype, device=device)
+        expected = torch.tensor(expected, device=device)
+        self.assertEqual(torch.ulp_diff(a, b), expected, exact_dtype=True)
+        self.assertEqual(torch.ulp_diff(b, a), expected, exact_dtype=True)
+
+        out = torch.empty(len(cases), dtype=torch.int64, device=device)
+        torch.ulp_diff(a, b, out=out)
+        self.assertEqual(out, expected)
+
+    @dtypes(*float8_types())
+    def test_ulp_diff_float8(self, device, dtype):
+        finfo = torch.finfo(dtype)
+        binade = round(1 / finfo.eps)
+        tiny = finfo.smallest_normal
+        int64_max = torch.iinfo(torch.int64).max
+        # The fnuz formats store NaN where the others keep -0, so NaN vs 0
+        # checks that NaN is detected before the sign bit is read.
+        a, b, expected = zip(
+            (1.0, 2.0, binade),
+            (-tiny, tiny, 2 * binade),
+            (nan, 0.0, int64_max),
+        )
+        a = torch.tensor(a, device=device).to(dtype)
+        b = torch.tensor(b, device=device).to(dtype)
+        expected = torch.tensor(expected, device=device)
+        self.assertEqual(torch.ulp_diff(a, b), expected)
+
+    def test_ulp_diff_unsigned_float8(self, device):
+        # float8_e8m0fnu has no sign bit and holds only powers of two.
+        a = torch.tensor([1.0, 1.0], device=device).to(torch.float8_e8m0fnu)
+        b = torch.tensor([8.0, nan], device=device).to(torch.float8_e8m0fnu)
+        expected = torch.tensor([3, torch.iinfo(torch.int64).max], device=device)
+        self.assertEqual(torch.ulp_diff(a, b), expected)
+
+    def test_ulp_diff_broadcasts(self, device):
+        a = torch.tensor([[1.0], [2.0]], device=device)
+        b = torch.nextafter(a, torch.tensor(inf, device=device)).view(1, 2)
+        expected = torch.tensor([[1, 8388609], [8388607, 1]], device=device)
+        self.assertEqual(torch.ulp_diff(a, b), expected)
+        self.assertEqual(a.ulp_diff(b), expected)
+
+        cpu_scalar = torch.tensor(1.0)
+        expected = torch.tensor([[0], [8388608]], device=device)
+        self.assertEqual(torch.ulp_diff(a, cpu_scalar), expected)
+        cpu_scalars = torch.tensor([1.0, 2.0])
+        actual = torch.vmap(lambda s: torch.ulp_diff(a[0], s))(cpu_scalars)
+        self.assertEqual(actual, expected)
+
+    def test_ulp_diff_saturates(self, device):
+        a = torch.tensor(-inf, dtype=torch.double, device=device)
+        b = torch.tensor(inf, dtype=torch.double, device=device)
+        self.assertEqual(torch.ulp_diff(a, b).item(), torch.iinfo(torch.int64).max)
+
+    def test_ulp_diff_errors(self, device):
+        x = torch.ones(3, device=device)
+        with self.assertRaisesRegex(TypeError, "same dtype"):
+            torch.ulp_diff(x, x.double())
+        with self.assertRaisesRegex(TypeError, "same dtype"):
+            torch.vmap(torch.ulp_diff, in_dims=(0, None))(x, x[0].double())
+        with self.assertRaisesRegex(TypeError, "expected a floating-point"):
+            torch.ulp_diff(x.long(), x.long())
+        with self.assertRaisesRegex(RuntimeError, "dtype long"):
+            torch.ulp_diff(x, x, out=torch.empty_like(x))
 
     @dtypes(torch.bfloat16, torch.float)
     def test_div(self, device, dtype):

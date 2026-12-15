@@ -6526,6 +6526,15 @@ See :func:`torch.slogdet`
 )
 
 add_docstr_all(
+    "ulp_diff",
+    r"""
+ulp_diff(other) -> Tensor
+
+See :func:`torch.ulp_diff`
+""",
+)
+
+add_docstr_all(
     "unbind",
     r"""
 unbind(dim=0) -> seq

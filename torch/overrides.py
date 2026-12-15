@@ -1272,6 +1272,7 @@ def get_testing_overrides() -> dict[Callable, Callable]:
         torch.triu: lambda input, diagonal=0, out=None: -1,
         torch.true_divide: lambda input, other: -1,
         torch.trunc: lambda input, out=None: -1,
+        torch.ulp_diff: lambda input, other, out=None: -1,
         torch.unbind: lambda input, dim=0: -1,
         torch.unflatten: lambda input, dim, sizes: -1,
         torch.unique: lambda input, sorted=True, return_inverse=False, return_counts=False, dim=None: -1,
