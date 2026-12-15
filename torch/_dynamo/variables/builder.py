@@ -359,6 +359,7 @@ from .user_defined import (
     is_generic_ctx_manager_cls,
     is_reconstructable_decorator_ctx_manager_clone,
     KeyedJaggedTensorVariable,
+    ProtobufDescriptorMapVariable,
     SimpleNamespaceVariable,
     SourcelessGraphModuleVariable,
     UserDefinedClassVariable,
@@ -1803,6 +1804,9 @@ class VariableBuilder:
             result = KeyedJaggedTensorVariable(value, source=self.source)
             # TODO: this doing it manually is bad
             return self.tx.output.side_effects.track_object_existing(value, result)
+        elif ProtobufDescriptorMapVariable.is_matching_object(value):
+            self.install_guards(GuardBuilder.TYPE_MATCH)
+            return ProtobufDescriptorMapVariable(value, source=self.source)
         elif isinstance(value, torch.optim.Optimizer):
             self.install_guards(GuardBuilder.ID_MATCH)
             self.source = OptimizerSource(self.source)
@@ -2327,6 +2331,29 @@ class VariableBuilder:
                 # AOTAutograd tracing) or the underlying real opaque object.
                 self.install_guards(GuardBuilder.FAKE_SCRIPT_TYPE_MATCH)
                 self.install_guards(GuardBuilder.OPAQUE_OBJ_GUARD_FN_MATCH)
+                if (
+                    not self.tx.output.compile_on_one_rank
+                    and not is_constant_source(self.source)
+                    and torch.distributed.is_available()
+                    and isinstance(value, torch.distributed.DeviceMesh)
+                    and hasattr(value, "_coordinate_on_dim")
+                ):
+                    # Without compile_on_one_rank, tracing bakes this rank's
+                    # coordinate into the graph (DeviceMesh._sym_get_coordinate),
+                    # but the mesh's guard_fn is the same on every rank, so a
+                    # graph serialized on one rank (e.g. by caching_precompile)
+                    # would be served on another.
+                    install_guard(
+                        AttrSource(self.source, "_coordinate_on_dim").make_guard(
+                            GuardBuilder.EQUALS_MATCH
+                        ),
+                        recompile_hint=(
+                            "Graph was traced without "
+                            "torch.compiler.config.compile_on_one_rank, so it "
+                            "is specific to this rank's DeviceMesh coordinate. "
+                            "Enable compile_on_one_rank to share it across ranks."
+                        ),
+                    )
             elif not hasattr(value, "__obj_flatten__"):
                 # This exists to allow a smoother transition.
                 # The implications are:
@@ -5836,6 +5863,14 @@ class SourcelessBuilder:
             and type(value) is builtins.sentinel  # pyrefly: ignore [missing-attribute]
         ):
             return SentinelVariable(value)
+        elif (
+            config.enable_trace_load_build_class
+            and SideEffects.cls_supports_mutation_side_effects(value_type)
+        ):
+            # E.g. an object made by a class body that __build_class__ ran
+            # during the trace. With no source, model it as read-only:
+            # mutating or returning it graph breaks.
+            return UserDefinedObjectVariable(value)
         unimplemented(
             gb_type="Unexpected type in sourceless builder",
             context=f"{value_type.__module__}.{value_type.__qualname__}",
