@@ -121,6 +121,8 @@ _copy = CallFunction(
 )
 def strided_mm_to_bmm(match: Match, *, src, w):
     R = _batch_rows(src.meta["val"])
+    if R is None:
+        raise AssertionError("should_rewrite accepted a copy with no batch/row split")
     batched = _is_batched(src.meta["val"], R)
 
     def repl(src, w):
@@ -140,6 +142,8 @@ def strided_mm_to_bmm(match: Match, *, src, w):
 )
 def strided_addmm_to_baddbmm(match: Match, *, bias, src, w):
     R = _batch_rows(src.meta["val"])
+    if R is None:
+        raise AssertionError("should_rewrite accepted a copy with no batch/row split")
     batched = _is_batched(src.meta["val"], R)
 
     def repl(bias, src, w):
