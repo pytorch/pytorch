@@ -665,8 +665,8 @@ def _oneshot_ok(x: torch.Tensor) -> bool:
 # start at N = 1023. Whole widths at a pitch that is not whole vectors have only the
 # general kernel to fall back to, which ran them 1.8-2.1x slower (16384 rows of 1024 at
 # pitch 1025).
-# Ragged rows give up batch invariance: identical rows in one call can differ in the
-# last bits.
+# Ragged rows give up batch invariance: a row's scalar prefix depends on its row index
+# and pitch, so identical rows can differ in the last bits, within or across calls.
 _RAGGED_ROW_MIN_N = 255
 _RAGGED_ROW_LATE_MIN_N = 1023
 _RAGGED_ROW_WELFORD_MIN_N = 1025
