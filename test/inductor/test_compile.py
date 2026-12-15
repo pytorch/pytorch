@@ -523,6 +523,69 @@ class TestStandaloneInductor(TestCase):
         # clang defaults to -O0; match the level Triton uses for single-arch kernels.
         self.assertIn("-O3", run.call_args.args[0])
 
+    def _bundle_for_gfx90a_and_gfx942(self, failing_archs, kernels=("kernel",)):
+        # The compiler, the bundler and subprocess.run are mocked; clang fails for
+        # failing_archs with a message that repeats a line.
+        from torch._inductor import rocm_multiarch_utils
+
+        def run(cmd, **kwargs):
+            if any(f"-mcpu={arch}" in cmd for arch in failing_archs):
+                stderr = "bad operand\n" * 3 + "fatal error: Broken module found\n"
+                raise subprocess.CalledProcessError(1, cmd, stderr=stderr)
+            # clang ends with the output path, the bundler with --output=<path>
+            with open(cmd[-1].removeprefix("--output="), "w"):
+                pass
+
+        torch._logging.warning_once.cache_clear()
+        self.addCleanup(torch._logging.warning_once.cache_clear)
+        bundled = []
+        with (
+            tempfile.TemporaryDirectory() as tmp_dir,
+            mock.patch.object(
+                rocm_multiarch_utils, "get_rocm_compiler", return_value="clang"
+            ),
+            mock.patch.object(
+                rocm_multiarch_utils, "get_rocm_bundler", return_value="bundler"
+            ),
+            mock.patch.object(rocm_multiarch_utils.subprocess, "run", side_effect=run),
+            self.assertLogs(rocm_multiarch_utils.log, "DEBUG") as logs,
+        ):
+            for kernel in kernels:
+                llvm_ir_path = os.path.join(tmp_dir, f"{kernel}.ll")
+                with open(llvm_ir_path, "w"):
+                    pass
+                bundled.append(
+                    rocm_multiarch_utils.compile_multiarch_bundle_from_llvm_ir(
+                        llvm_ir_path,
+                        os.path.join(tmp_dir, f"{kernel}.hsaco"),
+                        ["gfx90a", "gfx942"],
+                    )
+                )
+        return bundled, logs.output
+
+    def test_rocm_multiarch_warns_once_for_archs_left_out(self):
+        bundled, logs = self._bundle_for_gfx90a_and_gfx942(["gfx942"], ("k1", "k2"))
+
+        self.assertEqual(bundled, [True, True])
+        (warning,) = [out for out in logs if out.startswith("WARNING:")]
+        self.assertIn("could not be compiled for gfx942,", warning)
+        self.assertIn("aot_inductor.multi_arch_kernel_targets", warning)
+        clang_outputs = [out for out in logs if "-mcpu=gfx942" in out]
+        self.assertEqual(len(clang_outputs), 2)
+        for clang_output in clang_outputs:
+            self.assertTrue(clang_output.startswith("DEBUG:"))
+            self.assertEqual(clang_output.count("bad operand"), 1)
+
+    def test_rocm_multiarch_logs_clang_error_if_no_arch_compiles(self):
+        bundled, logs = self._bundle_for_gfx90a_and_gfx942(["gfx90a", "gfx942"])
+
+        self.assertEqual(bundled, [False])
+        (error,) = [out for out in logs if out.startswith("ERROR:")]
+        self.assertIn("-mcpu=gfx90a", error)
+        self.assertEqual(error.count("bad operand"), 1)
+        self.assertIn("fatal error: Broken module found", error)
+        self.assertFalse([out for out in logs if out.startswith("WARNING:")])
+
     @mock.patch.dict(os.environ, {"PYTORCH_ROCM_ARCH": "gfx900,gfx90a,gfx942"})
     # Keeps get_rocm_target_archs() from appending the live GPU arch.
     @mock.patch("torch.cuda.is_available", return_value=False)
