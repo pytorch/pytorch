@@ -117,10 +117,14 @@ class GroupedMainStore(TileStore):
             # WGMMA fragments keep adjacent N columns in one thread, so a pair
             # contracts in registers; TileStore(gated=True) owns the SM90 STSM
             # register permute and its tile_n % 32 contract.
+            sm90_split_n = not config.pingpong and (
+                config.tile_m == 320 or (config.tile_m == 192 and config.tile_n > 128)
+            )
             return (
                 self.group == 2
                 and self.min_fragment_n is None
                 and config.tile_n % 32 == 0
+                and not sm90_split_n
             )
         # Feed-main fragment reductions need this even without a partial-output sink.
         if self.min_fragment_n is not None and not grouped_reduce_supports_config(
@@ -189,7 +193,7 @@ class GroupedMainStore(TileStore):
     def _make_tiled_copy_r2s(self, gemm, params, tiled_copy_r2s, tiled_copy_t2r):
         tiler_m, tiler_n = tiled_copy_r2s.tiler_mn
         tile_m = cute.size(tiler_m)
-        if gemm.cta_tile_shape_mnk[0] != 64 or gemm.use_2cta_instrs:
+        if gemm.arch == 90 or gemm.cta_tile_shape_mnk[0] != 64 or gemm.use_2cta_instrs:
             return super()._make_tiled_copy_r2s(
                 gemm, params, tiled_copy_r2s, tiled_copy_t2r
             )
