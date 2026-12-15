@@ -17,6 +17,13 @@ from torch.testing._internal.distributed._tensor.common_dtensor import (
 class TestSACEstimator(TestCase):
     hw_classification = HardwareClassification.ACCELERATOR
 
+    def setUp(self):
+        # The estimator benchmarks run real kernels on an accelerator. Keep the
+        # CPU variant in discovery and skip it explicitly.
+        if getattr(self, "device_type", None) == "cpu":
+            self.skipTest("SAC estimator tests need an accelerator backend")
+        super().setUp()
+
     def _sac_estimation(
         self,
         estimate_mode: str,
@@ -84,9 +91,7 @@ class TestSACEstimator(TestCase):
             )
 
 
-instantiate_device_type_tests(
-    TestSACEstimator, globals(), except_for="cpu", allow_xpu=True
-)
+instantiate_device_type_tests(TestSACEstimator, globals(), allow_xpu=True)
 
 
 if __name__ == "__main__":
