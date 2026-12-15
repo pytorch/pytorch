@@ -103,7 +103,7 @@ from .pre_grad import is_same_dict, save_inductor_dict
 from .reduced_atomic_contention import partitioned_scatter_optimization_pass
 from .reinplace import reinplace_inplaceable_ops
 from .slice_scatter_chunking import slice_scatter_chunking_pass
-from .split_cat import POST_GRAD_PATTERNS
+from .split_cat import POST_GRAD_PATTERNS, simplify_uniform_split_cat_pass
 
 
 if TYPE_CHECKING:
@@ -533,6 +533,11 @@ def post_grad_passes(gm: torch.fx.GraphModule, is_inference: bool):
     GraphTransformObserver(gm, "move_constructors_to_cuda").apply_graph_pass(
         move_constructors_to_gpu
     )
+
+    if config.pattern_matcher and config.simplify_uniform_split_cat:
+        GraphTransformObserver(gm, "simplify_uniform_split_cat").apply_graph_pass(
+            simplify_uniform_split_cat_pass
+        )
 
     fake_tensor_updater.incremental_update()
 
