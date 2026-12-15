@@ -17,6 +17,8 @@ namespace py = pybind11;
 
 PYBIND11_MODULE(_nccl_ep, m) {
   using namespace c10d::nccl_ep;
+  // Locked native teardown can drop the last reference to Python tensors.
+  using ReleaseGil = py::call_guard<py::gil_scoped_release>;
 
 #ifdef NCCL_EP_JIT_HOME
   // Point nccl-ep's runtime JIT at the in-tree headers baked at build time
@@ -37,7 +39,7 @@ PYBIND11_MODULE(_nccl_ep, m) {
       .value("PULL_PUSH", NcclEpHtFlow::PullPush);
 
   py::class_<NcclEpGroup, c10::intrusive_ptr<NcclEpGroup>>(m, "_NcclEpGroup")
-      .def("close", &NcclEpGroup::close)
+      .def("close", &NcclEpGroup::close, ReleaseGil())
       .def_static(
           "create",
           &nccl_ep_create_group,
@@ -46,7 +48,8 @@ PYBIND11_MODULE(_nccl_ep, m) {
           py::arg("max_dispatch_tokens_per_rank"),
           py::arg("max_recv_tokens_per_rank"),
           py::arg("max_token_bytes"),
-          py::arg("ht_flow") = NcclEpHtFlow::Auto);
+          py::arg("ht_flow") = NcclEpHtFlow::Auto,
+          ReleaseGil());
 
   py::class_<NcclEpHandle, c10::intrusive_ptr<NcclEpHandle>>(m, "_NcclEpHandle")
       .def_static(
@@ -56,15 +59,27 @@ PYBIND11_MODULE(_nccl_ep, m) {
           py::arg("topk_idx"),
           py::arg("recv_expert_counter") = py::none(),
           py::arg("layout"),
-          py::arg("alignment") = 1)
-      .def("get_num_recv_tokens", &nccl_ep_handle_get_num_recv_tokens);
+          py::arg("alignment") = 1,
+          ReleaseGil())
+      .def(
+          "get_num_recv_tokens",
+          &nccl_ep_handle_get_num_recv_tokens,
+          ReleaseGil());
+
+  m.def(
+      "_release_process_group",
+      &nccl_ep_release_process_group,
+      py::arg("pg"),
+      py::arg("abort"),
+      ReleaseGil());
 
   m.def(
       "_nccl_ep_update_handle",
       &nccl_ep_update_handle,
       py::arg("handle"),
       py::arg("topk_idx"),
-      py::arg("recv_expert_counter") = py::none());
+      py::arg("recv_expert_counter") = py::none(),
+      ReleaseGil());
 
   m.def(
       "_nccl_ep_dispatch",
@@ -74,21 +89,24 @@ PYBIND11_MODULE(_nccl_ep, m) {
       py::arg("topk_weights"),
       py::arg("out_tokens"),
       py::arg("out_topk_weights"),
-      py::arg("out_topk_idx"));
+      py::arg("out_topk_idx"),
+      ReleaseGil());
 
   m.def(
       "_nccl_ep_dispatch_backward",
       &nccl_ep_dispatch_backward,
       py::arg("handle"),
       py::arg("grad_tokens"),
-      py::arg("out_tokens"));
+      py::arg("out_tokens"),
+      ReleaseGil());
 
   m.def(
       "_nccl_ep_combine",
       &nccl_ep_combine,
       py::arg("handle"),
       py::arg("expert_tokens"),
-      py::arg("out_tokens"));
+      py::arg("out_tokens"),
+      ReleaseGil());
 
   m.def(
       "_nccl_ep_combine_backward",
@@ -97,5 +115,6 @@ PYBIND11_MODULE(_nccl_ep, m) {
       py::arg("grad_tokens"),
       py::arg("grad_topk_weights"),
       py::arg("out_tokens"),
-      py::arg("out_topk_weights"));
+      py::arg("out_topk_weights"),
+      ReleaseGil());
 }
