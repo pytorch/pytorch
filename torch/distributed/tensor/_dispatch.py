@@ -655,7 +655,30 @@ class OpDispatcher:
     ) -> None:
         debug_mode = get_active_debug_mode()
 
-        # NOTE: it's very rare that we need to reshard kwargs so we intentionally skip it
+        def reshard(
+            key: int | str,
+            local_tensor: torch.Tensor,
+            spec: DTensorSpec,
+            reshard_spec: DTensorSpec,
+        ) -> torch.Tensor:
+            redistribute_context = (
+                debug_mode.record_redistribute_calls(  # type: ignore[union-attr]
+                    key, spec, reshard_spec
+                )
+                if debug_mode is not None
+                else contextlib.nullcontext()
+            )
+            ExplicitRedistributionContext.observe_redistribution(
+                spec,
+                reshard_spec,
+                LazyString(
+                    _format_implicit_redistribution_msg,
+                    op_info.schema or suggested_input_schema.op,
+                ),
+            )
+            with redistribute_context:
+                return redistribute_local_tensor(local_tensor, spec, reshard_spec)
+
         if op_info.args_tree_spec is not None:
             flatten_args_schema_to_reshard = tuple(
                 pytree.tree_leaves(suggested_input_schema.args_schema)
@@ -669,31 +692,14 @@ class OpDispatcher:
             if isinstance(arg_spec, DTensorSpec):
                 local_tensor = cast(torch.Tensor, op_info.local_args[i])
                 if arg_spec != reshard_arg_spec:
-                    redistribute_context = (
-                        debug_mode.record_redistribute_calls(  # type: ignore[union-attr]
-                            i, arg_spec, reshard_arg_spec
-                        )
-                        if debug_mode is not None
-                        else contextlib.nullcontext()
-                    )
-
-                    ExplicitRedistributionContext.observe_redistribution(
-                        arg_spec,
-                        # pyrefly: ignore [bad-argument-type]
-                        reshard_arg_spec,
-                        LazyString(
-                            _format_implicit_redistribution_msg,
-                            op_info.schema or suggested_input_schema.op,
-                        ),
-                    )
-                    with redistribute_context:
-                        resharded_local_tensor = redistribute_local_tensor(
+                    new_local_args.append(
+                        reshard(
+                            i,
                             local_tensor,
                             arg_spec,
-                            # pyrefly: ignore [bad-argument-type]
-                            reshard_arg_spec,
+                            cast(DTensorSpec, reshard_arg_spec),
                         )
-                    new_local_args.append(resharded_local_tensor)
+                    )
                 else:
                     new_local_args.append(local_tensor)
             else:
@@ -712,6 +718,22 @@ class OpDispatcher:
                 new_local_args.append(flatten_args_schema_to_reshard[i])
 
         op_info.local_args = tuple(new_local_args)
+
+        # Tensor kwargs the op reads, e.g. linalg_pinv's atol/rtol. Sharding
+        # propagation never suggests a new spec for out= args.
+        for name, reshard_spec in suggested_input_schema.kwargs_schema.items():
+            spec = op_info.kwargs_schema.get(name)
+            if (
+                isinstance(spec, DTensorSpec)
+                and isinstance(reshard_spec, DTensorSpec)
+                and spec != reshard_spec
+            ):
+                op_info.local_kwargs[name] = reshard(
+                    name,
+                    cast(torch.Tensor, op_info.local_kwargs[name]),
+                    spec,
+                    reshard_spec,
+                )
 
     def unwrap_to_op_info(
         self,
@@ -829,6 +851,7 @@ class OpDispatcher:
             tuple(local_args),
             local_kwargs,
             args_spec,
+            kwargs_schema=kwargs_schema,
         )
         return op_info
 
