@@ -1132,6 +1132,93 @@ torch.save(optimized(*torch.load({inputs_path!r})), {output_path!r})
         ):
             self.check_model(Model(self.device), example_inputs)
 
+    def test_cpp_gemm_template_runtime_folded_weight(self):
+        # The CPP GEMM template packs a constant weight at compile time, which
+        # must not happen to a weight that runtime constant folding computes.
+        if self.device != "cpu":
+            raise unittest.SkipTest("CPP GEMM template is CPU only")
+        from torch._inductor import select_algorithm
+
+        class Model(torch.nn.Module):
+            def __init__(self, device):
+                super().__init__()
+                self.w_pre = torch.randn(16, 16, device=device)
+                self.b = torch.randn(16, device=device)
+
+            def forward(self, x):
+                w = torch.transpose(self.w_pre, 0, 1).relu() + self.b
+                return torch.matmul(x, w)
+
+        def slow_aten(self, choices, name, key, benchmark, hint_override=None):
+            timings = benchmark(choices) if benchmark is not None else {}
+            return {
+                choice: timing * 1e6
+                if isinstance(choice, select_algorithm.ExternKernelCaller)
+                else timing
+                for choice, timing in timings.items()
+            }
+
+        example_inputs = (torch.randn(16, 16, device=self.device),)
+        with (
+            config.patch(
+                {
+                    "max_autotune": True,
+                    "max_autotune_gemm_backends": "CPP,ATEN",
+                    "aot_inductor.use_runtime_constant_folding": True,
+                }
+            ),
+            patch.object(select_algorithm.AlgorithmSelectorCache, "lookup", slow_aten),
+        ):
+            self.check_model(Model(self.device), example_inputs)
+
+    def test_const_graph_autotune_opt_in(self):
+        # The constant-folding graph runs once at model load, so by default
+        # it must not inherit the slow global tuning passes (max-autotune,
+        # combo-kernel benchmarking), while the main graph keeps them and
+        # default autotuning stays on for both. Setting
+        # `aot_inductor.autotune_const_graph` opts back into tuning it.
+        from torch._inductor.graph import GraphLowering
+
+        class Model(torch.nn.Module):
+            def __init__(self, device):
+                super().__init__()
+                self.w_pre = torch.randn(16, 16, device=device)
+                self.b = torch.randn(16, device=device)
+
+            def forward(self, x):
+                w = torch.transpose(self.w_pre, 0, 1).relu() + self.b
+                return torch.matmul(x, w)
+
+        example_inputs = (torch.randn(16, 16, device=self.device),)
+        tuning_seen = {}
+        orig_codegen = GraphLowering.codegen_with_cpp_wrapper
+
+        def spy(graph, *args, **kwargs):
+            tuning_seen["const" if graph.is_const_graph else "main"] = (
+                config.max_autotune,
+                config.combo_kernels_autotune,
+            )
+            return orig_codegen(graph, *args, **kwargs)
+
+        autotune_patch = {
+            "max_autotune": True,
+            "coordinate_descent_tuning": True,
+            "aot_inductor.use_runtime_constant_folding": True,
+        }
+        with patch.object(GraphLowering, "codegen_with_cpp_wrapper", spy):
+            with config.patch(autotune_patch):
+                self.check_model(Model(self.device), example_inputs)
+            self.assertEqual(tuning_seen["const"], (False, 0))
+            self.assertEqual(tuning_seen["main"], (True, 1))
+
+            tuning_seen.clear()
+            with config.patch(
+                {**autotune_patch, "aot_inductor.autotune_const_graph": True}
+            ):
+                self.check_model(Model(self.device), example_inputs)
+            self.assertEqual(tuning_seen["const"], (True, 1))
+            self.assertEqual(tuning_seen["main"], (True, 1))
+
     def test_constant_folding_with_update(self):
         class Model(torch.nn.Module):
             def __init__(self, device):
@@ -11099,6 +11186,29 @@ torch.save(optimized(*torch.load({inputs_path!r})), {output_path!r})
                 rtol=1e-3,
                 dynamic_shapes=dynamic_shapes,
             )
+
+    def test_conv1x1_max_autotune(self):
+        # conv1x1_via_mm has no C++ kernel, so the C++ wrapper cannot emit it
+        # (#204342). Deterministic mode picks the first extern choice instead
+        # of the fastest one, which would select conv1x1_via_mm if offered.
+        if self.device != GPU_TYPE or not is_big_gpu():
+            raise unittest.SkipTest("requires modern GPU to run max-autotune")
+
+        model = torch.nn.Conv2d(512, 32, kernel_size=1).to(self.device)
+        example_inputs = (torch.randn(5, 512, 3, 3, device=self.device),)
+        # The Triton conv template follows the cuDNN TF32 setting.
+        with (
+            torch.backends.cudnn.flags(enabled=True, allow_tf32=False),
+            config.patch(
+                {
+                    "max_autotune": True,
+                    "max_autotune_conv_backends": "TRITON",
+                    "layout_optimization": False,
+                    "deterministic": True,
+                }
+            ),
+        ):
+            self.check_model(model, example_inputs)
 
     def test__int_mm(self):
         class Model(torch.nn.Module):

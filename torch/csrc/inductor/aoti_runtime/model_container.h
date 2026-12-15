@@ -304,17 +304,16 @@ class AOTInductorModelContainer {
                           // borrowed
       DeviceStreamType stream,
       AOTIProxyExecutorHandle proxy_executor) {
-    std::shared_lock io_mode_lock(cuda_graph_io_mode_mutex_);
     AOTI_RUNTIME_CHECK(max_graphs_env_.error.empty(), max_graphs_env_.error);
-    AOTI_RUNTIME_CHECK(
-        !static_inputs_,
-        "In the static-inputs CUDA graph I/O mode, the model runs as CUDA "
-        "graphs only on a given instance");
     // The checkout and its completion event can't be captured.
     AOTI_RUNTIME_CHECK(
         !is_stream_capturing(stream),
         "run_with_lazy_cuda_graphs can't run inside a CUDA graph capture");
     run_on_available_model(stream, proxy_executor, [&](const auto& lease) {
+      AOTI_RUNTIME_CHECK(
+          !static_inputs_,
+          "In the static-inputs CUDA graph I/O mode, the model runs as CUDA "
+          "graphs only on a given instance");
       track_cuda_graph_capture(lease, [&] {
         lease->run_with_lazy_cuda_graphs(
             input_handles,
@@ -328,7 +327,9 @@ class AOTInductorModelContainer {
 
   // See AOTInductorModelContainerSetCudaGraphIOMode.
   void set_cuda_graph_io_mode(int32_t io_mode) {
-    std::unique_lock io_mode_lock(cuda_graph_io_mode_mutex_);
+    // Exclusive, so that no capture runs between its mode check and installing
+    // its graph.
+    std::lock_guard unique_lk(model_exec_mutex_);
     AOTI_RUNTIME_CHECK(
         io_mode == AOTI_CUDA_GRAPH_IO_COPY ||
             io_mode == AOTI_CUDA_GRAPH_IO_STATIC_INPUTS,
@@ -347,7 +348,6 @@ class AOTInductorModelContainer {
                                        // is borrowed
       DeviceStreamType stream,
       AOTIProxyExecutorHandle proxy_executor) {
-    std::shared_lock io_mode_lock(cuda_graph_io_mode_mutex_);
     // The caller's stream may belong to a different device than the current
     // one. Make the model's device current for the stream check and event.
     AOTICudaGuard device_guard(pool_.primary_model().get_device_idx());
@@ -356,6 +356,10 @@ class AOTInductorModelContainer {
         stream,
         proxy_executor,
         [&](const auto& lease) {
+          AOTI_RUNTIME_CHECK(
+              static_inputs_,
+              "CUDA graphs on a given instance require the static-inputs CUDA "
+              "graph I/O mode; see AOTInductorModelContainerSetCudaGraphIOMode");
           track_cuda_graph_capture(lease, [&] {
             lease->capture_cuda_graphs_with_static_inputs(
                 input_handles, stream, proxy_executor);
@@ -1103,8 +1107,9 @@ class AOTInductorModelContainer {
   std::atomic<bool> captured_cuda_graphs_{false};
 
 #ifdef USE_CUDA
-  // Keep the mode stable from the admission check through graph installation.
-  WritePrioritySharedMutex cuda_graph_io_mode_mutex_;
+  // Set holding model_exec_mutex_ exclusively and read holding it shared, so
+  // the mode stays the same from a run's mode check through installing its
+  // graph.
   bool static_inputs_{false};
 
   template <typename Fn>
@@ -1127,10 +1132,6 @@ class AOTInductorModelContainer {
   }
 
   void check_static_inputs_call(size_t instance, DeviceStreamType stream) {
-    AOTI_RUNTIME_CHECK(
-        static_inputs_,
-        "CUDA graphs on a given instance require the static-inputs CUDA graph "
-        "I/O mode; see AOTInductorModelContainerSetCudaGraphIOMode");
     AOTI_RUNTIME_CHECK(
         instance < pool_.size(),
         "Model instance " + std::to_string(instance) +

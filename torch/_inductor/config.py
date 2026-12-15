@@ -349,12 +349,6 @@ pattern_matcher = True
 # set to True to enable the back-to-back GEMM pass
 b2b_gemm_pass = False
 
-# Rewrite mm(view(clone(T)), w), the copy of a strided activation T (e.g. a token-axis linear on
-# x.transpose(1, 2)) folded into one GEMM, into a bmm with a broadcast weight that reads T in place and
-# keeps the mm's output layout. See fx_passes/strided_mm_to_bmm.py. It only fires on CUDA (and ROCm)
-# tensors and with numerics="default".
-strided_mm_to_bmm = True
-
 # fuse shared var/std reduction computations in the post-grad pattern matcher.
 # opt-in until scheduler-level dedup is implemented.
 var_std_reduction_dedup = False
@@ -3114,6 +3108,14 @@ class aot_inductor:
 
     # flag to decide whether to create a submodule for constant graph.
     use_runtime_constant_folding: bool = False
+
+    # Whether to run the slow max-autotune passes and combo-kernel
+    # benchmarking for the constant-folding graph. That graph runs once at
+    # model load to pre-transform weights, so benchmarking many kernel
+    # configs for it spends compile time on kernels whose runtime does not
+    # recur. When False (the default), the constant graph is compiled with
+    # only default autotuning; set to True to tune it like the main graph.
+    autotune_const_graph: bool = False
 
     # Fail the compile unless AOTI's CUDA graph runtime can capture and correctly
     # replay the whole model, so it can run through
