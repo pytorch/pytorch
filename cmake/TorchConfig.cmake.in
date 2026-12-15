@@ -13,6 +13,10 @@
 # and the following imported targets:
 #
 #   torch
+#
+# On Windows, set TORCH_DEBUG_INSTALL_PREFIX to a matching Debug LibTorch
+# installation before finding the Release package to use both configurations.
+
 macro(append_torchlib_if_found)
   foreach (_arg ${ARGN})
     find_library(${_arg}_LIBRARY ${_arg} PATHS "${TORCH_INSTALL_PREFIX}/lib")
@@ -135,6 +139,49 @@ endif()
 
 if(@USE_XPU@ AND @BUILD_SHARED_LIBS@)
     append_torchlib_if_found(c10_xpu torch_xpu)
+endif()
+
+if(WIN32 AND @BUILD_SHARED_LIBS@ AND TORCH_DEBUG_INSTALL_PREFIX)
+  function(_torch_import_debug_libraries)
+    get_filename_component(_IMPORT_PREFIX "${TORCH_DEBUG_INSTALL_PREFIX}" ABSOLUTE)
+    set(_cmake_dir "${_IMPORT_PREFIX}/share/cmake")
+    set(PACKAGE_FIND_VERSION "@TORCH_VERSION@")
+    include("${_cmake_dir}/Torch/TorchConfigVersion.cmake")
+    if(NOT PACKAGE_VERSION STREQUAL "@TORCH_VERSION@")
+      message(FATAL_ERROR "Expected Debug LibTorch @TORCH_VERSION@, found ${PACKAGE_VERSION} in ${_IMPORT_PREFIX}")
+    endif()
+
+    # Caffe2Targets.cmake would return early because the targets already exist.
+    # Load only the configuration-specific export with its own install prefix.
+    include("${_cmake_dir}/Caffe2/Caffe2Targets-debug.cmake")
+    foreach(_target torch torch_cpu c10 torch_cuda c10_cuda torch_xpu c10_xpu)
+      if(TARGET ${_target})
+        foreach(_property IMPORTED_IMPLIB_DEBUG IMPORTED_LOCATION_DEBUG)
+          get_target_property(_file ${_target} ${_property})
+          if(NOT EXISTS "${_file}")
+            message(FATAL_ERROR "Missing ${_property} for ${_target} in ${_IMPORT_PREFIX}: ${_file}")
+          endif()
+        endforeach()
+      endif()
+    endforeach()
+
+    # Libraries found by path (including caffe2_nvrtc) bypass imported targets.
+    set(_libraries "")
+    foreach(_lib IN LISTS TORCH_LIBRARIES)
+      get_filename_component(_dir "${_lib}" DIRECTORY)
+      if(_dir STREQUAL "${TORCH_INSTALL_PREFIX}/lib")
+        get_filename_component(_name "${_lib}" NAME)
+        set(_debug_lib "${_IMPORT_PREFIX}/lib/${_name}")
+        if(NOT EXISTS "${_debug_lib}")
+          message(FATAL_ERROR "Missing Debug LibTorch library: ${_debug_lib}")
+        endif()
+        set(_lib "$<IF:$<CONFIG:Debug>,${_debug_lib},${_lib}>")
+      endif()
+      list(APPEND _libraries "${_lib}")
+    endforeach()
+    set(TORCH_LIBRARIES "${_libraries}" PARENT_SCOPE)
+  endfunction()
+  _torch_import_debug_libraries()
 endif()
 
 find_library(TORCH_LIBRARY torch PATHS "${TORCH_INSTALL_PREFIX}/lib")

@@ -7,6 +7,13 @@ set CWD=%cd%
 set CPP_TESTS_DIR=%TMP_DIR_WIN%\build\torch\bin
 set PATH=%TMP_DIR_WIN%\build\torch\lib;%PATH%
 
+cmake -S test\cpp\torch_config -B "%TMP_DIR_WIN%\torch_config" -G "Ninja Multi-Config"
+if errorlevel 1 exit /b 1
+for %%c in (Debug Release RelWithDebInfo) do (
+    ctest --test-dir "%TMP_DIR_WIN%\torch_config" -C %%c --output-on-failure --no-tests=error
+    if errorlevel 1 exit /b 1
+)
+
 set TORCH_CPP_TEST_MNIST_PATH=%CWD%\test\cpp\api\mnist
 python tools\download_mnist.py --quiet -d %TORCH_CPP_TEST_MNIST_PATH%
 

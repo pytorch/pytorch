@@ -51,11 +51,16 @@ target_link_libraries(example-app "${TORCH_LIBRARIES}")
 # the DLLs need to be copied to avoid memory errors.
 if (MSVC)
   file(GLOB TORCH_DLLS "${TORCH_INSTALL_PREFIX}/lib/*.dll")
+  if(TORCH_DEBUG_INSTALL_PREFIX)
+    file(GLOB TORCH_DEBUG_DLLS "${TORCH_DEBUG_INSTALL_PREFIX}/lib/*.dll")
+    set(TORCH_DLLS "$<IF:$<CONFIG:Debug>,${TORCH_DEBUG_DLLS},${TORCH_DLLS}>")
+  endif()
   add_custom_command(TARGET example-app
                      POST_BUILD
                      COMMAND ${CMAKE_COMMAND} -E copy_if_different
-                     ${TORCH_DLLS}
-                     $<TARGET_FILE_DIR:example-app>)
+                     "${TORCH_DLLS}"
+                     "$<TARGET_FILE_DIR:example-app>"
+                     COMMAND_EXPAND_LISTS VERBATIM)
 endif (MSVC)
 ```
 
@@ -152,13 +157,25 @@ root@4b5a67132e81:/example-app/build# ./example-app
 [ Variable[CPUFloatType]{2,3} ]
 ```
 
-```{tip}
+## Switching between Debug and Release on Windows
 
-On Windows, debug and release builds are not ABI-compatible. If you plan to
-build your project in debug mode, please try the debug version of LibTorch.
-Also, make sure you specify the correct configuration in the `cmake --build .`
-line above.
+On Windows, Debug and Release builds are not ABI-compatible. For a Debug-only
+project, point `CMAKE_PREFIX_PATH` at the Debug distribution.
+
+To switch configurations in one Visual Studio solution, extract the Release and
+Debug shared LibTorch packages into separate directories. Use matching versions,
+architectures, and accelerator variants. Point `CMAKE_PREFIX_PATH` at the Release
+package and `TORCH_DEBUG_INSTALL_PREFIX` at the root of the Debug package:
+
+```powershell
+cmake -S . -B build -DCMAKE_PREFIX_PATH=C:/libtorch/release -DTORCH_DEBUG_INSTALL_PREFIX=C:/libtorch/debug
+cmake --build build --config Debug
+cmake --build build --config Release
 ```
+
+Only `Debug` uses the second package. Other configurations, including
+`RelWithDebInfo`, use the Release libraries. The post-build command above
+copies the matching DLLs next to the executable for each configuration.
 
 ## System Requirements
 
