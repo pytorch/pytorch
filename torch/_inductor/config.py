@@ -3888,6 +3888,16 @@ class eager_numerics:
     division_rounding: bool = (
         os.environ.get("TORCHINDUCTOR_EMULATE_DIVISION_ROUNDING", "0") == "1"
     )
+    # With division_rounding off, still lower (on Triton) a true division by a
+    # device tensor to div_rn when its quotient is floored, ceiled, truncated,
+    # rounded, bucketized, searchsorted or cast to an integer, and a float
+    # div(..., rounding_mode="trunc"): the approximate division changes those
+    # integer results. Off by default: div_rn makes a kernel with eight chained
+    # floored divisions per element ~2.5x slower, and the cost grows with the
+    # number of divisions.
+    division_rounding_for_integer_uses: bool = (
+        os.environ.get("TORCHINDUCTOR_DIVISION_ROUNDING_FOR_INTEGER_USES", "0") == "1"
+    )
 
     disable_ftz: bool = False
 

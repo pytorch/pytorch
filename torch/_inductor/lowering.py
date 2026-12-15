@@ -10,6 +10,7 @@ import operator
 import os
 import sys
 import warnings
+import weakref
 from collections import Counter, defaultdict
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from typing import Any, cast, Literal, TYPE_CHECKING, TypeGuard, TypeVar
@@ -8420,6 +8421,153 @@ def get_constant_value(x: ir.IRNode) -> ir.Constant | None:
     return None
 
 
+_TRUE_DIV_TARGETS = OrderedSet(
+    [aten.div.Tensor, aten.true_divide.Tensor, prims.div.default]
+)
+# Ops that carry a quotient's rounding error forward to a rounding op.
+_ROUNDING_PASSTHROUGH = OrderedSet(
+    [
+        aten.div.Tensor,
+        aten.mul.Tensor,
+        aten.add.Tensor,
+        aten.sub.Tensor,
+        aten.neg.default,
+        aten.clamp.default,
+        aten.clamp_min.default,
+        aten.clamp_max.default,
+        aten.maximum.default,
+        aten.minimum.default,
+        aten.where.self,
+        aten.abs.default,
+    ]
+)
+_ROUNDING_OPS = OrderedSet(
+    [
+        aten.floor.default,
+        aten.ceil.default,
+        aten.trunc.default,
+        aten.round.default,
+        aten.bucketize.Tensor,
+        aten.searchsorted.Tensor,
+    ]
+)
+
+
+def _is_int_cast(node: torch.fx.Node) -> bool:
+    if node.target is not prims.convert_element_type.default:
+        return False
+    dtype = node.args[1]
+    return isinstance(dtype, torch.dtype) and is_integer_dtype(dtype)
+
+
+def _feeds_rounding(node: torch.fx.Node) -> bool:
+    """True if the true division `node` reaches a rounding op
+    (_ROUNDING_OPS) or an integer cast, through views and the pointwise ops in
+    _ROUNDING_PASSTHROUGH, within 8 hops."""
+    seen = OrderedSet([node])
+    frontier = list(node.users)
+    for _ in range(8):
+        nxt = []
+        for user in frontier:
+            if user in seen or user.op != "call_function":
+                continue
+            seen.add(user)
+            if user.target in _ROUNDING_OPS or _is_int_cast(user):
+                return True
+            if user.target in _ROUNDING_PASSTHROUGH or (
+                isinstance(user.target, torch._ops.OpOverload) and is_view(user.target)
+            ):
+                nxt.extend(user.users)
+        if not nxt:
+            return False
+        frontier = nxt
+    return False
+
+
+def _div_mode(node: torch.fx.Node) -> str | None:
+    """Return "true" for a true division (including div.Tensor_mode with
+    rounding_mode=None), "floor" or "trunc" for a rounding division, and None
+    for anything else."""
+    if node.target in _TRUE_DIV_TARGETS:
+        return "true"
+    if node.target is aten.div.Tensor_mode:
+        mode = node.kwargs.get(
+            "rounding_mode", node.args[2] if len(node.args) > 2 else None
+        )
+        if mode is None:
+            return "true"
+        return mode if isinstance(mode, str) else None
+    return None
+
+
+def _div_operands(node: torch.fx.Node) -> tuple[object, object] | None:
+    """The division's (dividend, divisor), with FX nodes replaced by their
+    names so that a cached pair does not keep its graph alive."""
+    if len(node.args) < 2:
+        return None
+    key = []
+    for arg in node.args[:2]:
+        if isinstance(arg, torch.fx.Node):
+            arg = arg.name
+        try:
+            hash(arg)
+        except TypeError:
+            return None
+        key.append(arg)
+    return (key[0], key[1])
+
+
+# fx.Graph -> operand pairs whose true divisions lower to div_rn. The values hold
+# node names, not nodes, so an entry is dropped with its graph.
+_div_rn_pairs_cache: weakref.WeakKeyDictionary[
+    torch.fx.Graph, OrderedSet[tuple[object, object]]
+] = weakref.WeakKeyDictionary()
+
+
+def _div_rn_operand_pairs(graph: torch.fx.Graph) -> OrderedSet[tuple[object, object]]:
+    """Operand pairs (dividend, divisor) with at least one division whose
+    quotient is rounded: a true division that feeds a rounding op, a floor
+    division, or a float trunc division. Every true division of such a pair uses
+    div_rn, so divisions of the same operand nodes take one value. Pairs are
+    keyed by FX node and no-grad graphs are not CSE'd, so equal operands built
+    by different nodes are not paired."""
+    if (pairs := _div_rn_pairs_cache.get(graph)) is not None:
+        return pairs
+    pairs = OrderedSet()
+    for node in graph.nodes:
+        if node.op != "call_function" or (mode := _div_mode(node)) is None:
+            continue
+        rounds = _feeds_rounding(node) if mode == "true" else True
+        if rounds and (key := _div_operands(node)) is not None:
+            pairs.add(key)
+    _div_rn_pairs_cache[graph] = pairs
+    return pairs
+
+
+def _use_div_rn(a, b) -> bool:
+    """Whether div_prim lowers a / b to div_rn: the quotient is rounded or cast
+    to an integer (here or by another division of the same operands) and the
+    divisor is a device tensor. Eager divides tensor by tensor with a correctly
+    rounded division but multiplies by the reciprocal when the divisor is a CPU
+    scalar, and symbolic sizes or 0-d CPU tensors are such scalars here."""
+    if config.eager_numerics.division_rounding:
+        return False  # ops.truediv already emits div_rn
+    if not config.eager_numerics.division_rounding_for_integer_uses:
+        return False
+    if not isinstance(b, TensorBox) or not is_triton(b):
+        return False
+    node = getattr(V.graph, "current_node", None)
+    # div.Tensor_mode lowers its float "trunc" and None modes through here too.
+    if node is None or (mode := _div_mode(node)) not in ("true", "trunc"):
+        return False
+    if mode == "trunc":
+        return True
+    key = _div_operands(node)
+    if key is None:
+        return _feeds_rounding(node)
+    return key in _div_rn_operand_pairs(node.graph)
+
+
 # NOTE: prims.div maps to a / b in C, so performs truncation division on
 #   integer inputs and true division for floating and complex inputs.
 @register_lowering([prims.div], broadcast=True)
@@ -8439,6 +8587,13 @@ def div_prim(a, b):
         else:
             reciprocal = 1.0 / divisor.value
         return mul(a, reciprocal)
+
+    # Triton's fp32 division is approximate (up to 2 ulp). Eager's tensor
+    # division is correctly rounded, and the difference changes the result once
+    # the quotient is rounded (floor, ceil, trunc, round, bucketize, searchsorted)
+    # or cast to an integer, so use div_rn there.
+    if _use_div_rn(a, b):
+        return _div_rn(a, b)
 
     def fn(*args):
         return ops.truediv(*args)
