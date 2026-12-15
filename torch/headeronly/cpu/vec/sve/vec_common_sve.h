@@ -3,17 +3,16 @@
 // DO NOT DEFINE STATIC DATA IN THIS HEADER!
 // See Note [Do not compile initializers with SVE]
 
-#include <ATen/cpu/vec/intrinsics.h>
+#include <torch/headeronly/cpu/vec/intrinsics.h>
 
-#include <ATen/cpu/vec/sve/sve_helper.h>
-#include <ATen/cpu/vec/vec_base.h>
+#include <torch/headeronly/cpu/vec/sve/sve_helper.h>
+#include <torch/headeronly/cpu/vec/vec_base.h>
 
 #if defined(CPU_CAPABILITY_SVE256)
-#include <ATen/cpu/vec/sve/vec_bfloat16.h>
-#include <ATen/cpu/vec/sve/vec_double.h>
-#include <ATen/cpu/vec/sve/vec_float.h>
-#include <ATen/cpu/vec/sve/vec_int.h>
-#include <ATen/cpu/vec/sve/vec_qint.h>
+#include <torch/headeronly/cpu/vec/sve/vec_bfloat16.h>
+#include <torch/headeronly/cpu/vec/sve/vec_double.h>
+#include <torch/headeronly/cpu/vec/sve/vec_float.h>
+#include <torch/headeronly/cpu/vec/sve/vec_int.h>
 #endif
 
 namespace at::vec {
@@ -49,9 +48,9 @@ DEFINE_SVE_CAST(int16_t, s16, float, f32)
 DEFINE_SVE_CAST(float, f32, double, f64)
 
 #ifdef __ARM_FEATURE_BF16
-DEFINE_SVE_CAST(int64_t, s64, c10::BFloat16, bf16)
-DEFINE_SVE_CAST(int32_t, s32, c10::BFloat16, bf16)
-DEFINE_SVE_CAST(int16_t, s16, c10::BFloat16, bf16)
+DEFINE_SVE_CAST(int64_t, s64, torch::headeronly::BFloat16, bf16)
+DEFINE_SVE_CAST(int32_t, s32, torch::headeronly::BFloat16, bf16)
+DEFINE_SVE_CAST(int16_t, s16, torch::headeronly::BFloat16, bf16)
 #endif // __ARM_FEATURE_BF16
 
 template <typename T>
@@ -189,11 +188,10 @@ std::pair<Vectorized<float>, Vectorized<float>> inline interleave2<float>(
 #ifdef __ARM_FEATURE_BF16
 template <>
 std::pair<
-    Vectorized<c10::BFloat16>,
-    Vectorized<c10::BFloat16>> inline interleave2<c10::
-                                                      BFloat16>(
-    const Vectorized<c10::BFloat16>& a,
-    const Vectorized<c10::BFloat16>& b) {
+    Vectorized<torch::headeronly::BFloat16>,
+    Vectorized<torch::headeronly::BFloat16>> inline interleave2<torch::headeronly::BFloat16>(
+    const Vectorized<torch::headeronly::BFloat16>& a,
+    const Vectorized<torch::headeronly::BFloat16>& b) {
   // inputs:
   //   a = {a0, a1, a2, a3, a4, a5, a6, a7}
   //   b = {b0, b1, b2, b3, b4, b5, b6, b7}
@@ -201,8 +199,8 @@ std::pair<
   //   return {a0, b0, a1, b1, a2, b2, a3, b3}
   //          {a4, b4, a5, b5, a6, b6, a7, b7}
   return std::make_pair(
-      Vectorized<c10::BFloat16>(svzip1_bf16(a, b)),
-      Vectorized<c10::BFloat16>(svzip2_bf16(a, b)));
+      Vectorized<torch::headeronly::BFloat16>(svzip1_bf16(a, b)),
+      Vectorized<torch::headeronly::BFloat16>(svzip2_bf16(a, b)));
 }
 #endif // __ARM_FEATURE_BF16
 
@@ -240,11 +238,10 @@ std::pair<Vectorized<float>, Vectorized<float>> inline deinterleave2<float>(
 #ifdef __ARM_FEATURE_BF16
 template <>
 std::pair<
-    Vectorized<c10::BFloat16>,
-    Vectorized<c10::BFloat16>> inline deinterleave2<c10::
-                                                        BFloat16>(
-    const Vectorized<c10::BFloat16>& a,
-    const Vectorized<c10::BFloat16>& b) {
+    Vectorized<torch::headeronly::BFloat16>,
+    Vectorized<torch::headeronly::BFloat16>> inline deinterleave2<torch::headeronly::BFloat16>(
+    const Vectorized<torch::headeronly::BFloat16>& a,
+    const Vectorized<torch::headeronly::BFloat16>& b) {
   // inputs:
   //   a = {a0, b0, a1, b1, a2, b2, a3, b3}
   //   b = {a4, b4, a5, b5, a6, b6, a7, b7}
@@ -252,8 +249,8 @@ std::pair<
   //   return {a0, a1, a2, a3, a4, a5, a6, a7}
   //          {b0, b1, b2, b3, b4, b5, b6, b7}
   return std::make_pair(
-      Vectorized<c10::BFloat16>(svuzp1_bf16((svbfloat16_t)a, (svbfloat16_t)b)),
-      Vectorized<c10::BFloat16>(svuzp2_bf16((svbfloat16_t)a, (svbfloat16_t)b)));
+      Vectorized<torch::headeronly::BFloat16>(svuzp1_bf16((svbfloat16_t)a, (svbfloat16_t)b)),
+      Vectorized<torch::headeronly::BFloat16>(svuzp2_bf16((svbfloat16_t)a, (svbfloat16_t)b)));
 }
 #endif // __ARM_FEATURE_BF16
 

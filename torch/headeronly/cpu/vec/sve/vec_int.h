@@ -1,8 +1,8 @@
 #pragma once
 
-#include <ATen/cpu/vec/intrinsics.h>
-#include <ATen/cpu/vec/sve/sve_helper.h>
-#include <ATen/cpu/vec/vec_base.h>
+#include <torch/headeronly/cpu/vec/intrinsics.h>
+#include <torch/headeronly/cpu/vec/sve/sve_helper.h>
+#include <torch/headeronly/cpu/vec/vec_base.h>
 
 namespace at::vec {
 // Note [CPU_CAPABILITY namespace]
@@ -45,6 +45,7 @@ inline namespace CPU_CAPABILITY {
     vls_int##bit##_t values;                                                  \
                                                                               \
    public:                                                                    \
+    using headeronly_vector_tag = std::true_type;                             \
     using value_type = int##bit##_t;                                          \
     using size_type = int;                                                    \
     static constexpr size_type size() {                                       \

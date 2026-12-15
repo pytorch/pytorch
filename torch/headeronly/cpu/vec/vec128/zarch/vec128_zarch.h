@@ -1,3 +1,5 @@
+#pragma once
+
 #include <cmath>
 #include <cstring>
 #include <limits>
@@ -9,9 +11,13 @@
 #include <sleef.h>
 #include <vecintrin.h>
 #endif
-#include <ATen/cpu/vec/intrinsics.h>
-#include <ATen/cpu/vec/vec_base.h>
-#include <c10/util/complex.h>
+#include <torch/headeronly/cpu/vec/intrinsics.h>
+#include <torch/headeronly/cpu/vec/vec_base.h>
+#include <torch/headeronly/util/complex.h>
+#include <torch/headeronly/util/irange.h>
+#include <torch/headeronly/util/qint32.h>
+#include <torch/headeronly/util/qint8.h>
+#include <torch/headeronly/util/quint8.h>
 
 namespace at {
 namespace vec {
@@ -32,14 +38,14 @@ constexpr bool is_zarch_implemented() {
 template <typename T>
 constexpr bool is_zarch_implemented_quant() {
   return (
-      std::is_same_v<T, c10::qint32> || std::is_same_v<T, c10::qint8> ||
-      std::is_same_v<T, c10::quint8>);
+      std::is_same_v<T, torch::headeronly::qint32> || std::is_same_v<T, torch::headeronly::qint8> ||
+      std::is_same_v<T, torch::headeronly::quint8>);
 }
 
 template <typename T>
 constexpr bool is_zarch_implemented_complex() {
-  return std::is_same_v<T, c10::complex<float>> ||
-      std::is_same_v<T, c10::complex<double>>;
+  return std::is_same_v<T, torch::headeronly::complex<float>> ||
+      std::is_same_v<T, torch::headeronly::complex<double>>;
 }
 
 template <int N>
@@ -221,13 +227,13 @@ constexpr int maskForComplex<16>(uint32_t mask) {
   return complex_mask;
 }
 
-template <typename T = c10::complex<float>>
+template <typename T = torch::headeronly::complex<float>>
 constexpr int blend_choice() {
   return 0xAA;
 }
 
 template <>
-constexpr int blend_choice<c10::complex<double>>() {
+constexpr int blend_choice<torch::headeronly::complex<double>>() {
   return 0x0A;
 }
 
@@ -320,6 +326,7 @@ struct is_vec_specialized_for<T, std::enable_if_t<is_zarch_implemented<T>()>>
 template <typename T>
 struct Vectorized<T, std::enable_if_t<is_zarch_implemented<T>()>> {
  public:
+  using headeronly_vector_tag = std::true_type;
   using value_type = T;
   using vtype = ZSimdVect<T>;
   using vmaskType = ZSimdVectBinary<T>;
@@ -659,8 +666,8 @@ struct Vectorized<T, std::enable_if_t<is_zarch_implemented<T>()>> {
   }
 
   bool has_inf_nan() const {
-    for (const auto i : c10::irange(size())) {
-      if (_isnan(_vec[i]) || _isinf(_vec[i])) {
+    for (const auto i : torch::headeronly::irange(size())) {
+      if (torch::headeronly::_isnan(_vec[i]) || torch::headeronly::_isinf(_vec[i])) {
         return true;
       }
     }
@@ -673,8 +680,8 @@ struct Vectorized<T, std::enable_if_t<is_zarch_implemented<T>()>> {
   Vectorized<U> angle() const {
     auto tmp = blendv(
         Vectorized<U>(0),
-        Vectorized<U>(c10::pi<U>),
-        Vectorized<U>(c10::pi<U>).copysign(*this) < Vectorized<U>(0));
+        Vectorized<U>(torch::headeronly::pi<U>),
+        Vectorized<U>(torch::headeronly::pi<U>).copysign(*this) < Vectorized<U>(0));
     return blendv(tmp, *this, isnan());
   }
 
@@ -683,7 +690,7 @@ struct Vectorized<T, std::enable_if_t<is_zarch_implemented<T>()>> {
       std::enable_if_t<!std::is_floating_point_v<U>, int> = 0>
   Vectorized<U> angle() const {
     return blendv(
-        Vectorized<U>(0), Vectorized<U>(c10::pi<U>), *this < Vectorized<U>(0));
+        Vectorized<U>(0), Vectorized<U>(torch::headeronly::pi<U>), *this < Vectorized<U>(0));
   }
 
   Vectorized<T> real() const {
@@ -922,27 +929,27 @@ struct Vectorized<T, std::enable_if_t<is_zarch_implemented<T>()>> {
   }
 
   Vectorized<T> erfinv() const {
-    return mapOrdinary(calc_erfinv);
+    return mapOrdinary(torch::headeronly::calc_erfinv);
   }
 
   Vectorized<T> digamma() const {
-    return mapOrdinary(calc_digamma);
+    return mapOrdinary(torch::headeronly::calc_digamma);
   }
 
   Vectorized<T> igamma(const Vectorized<T>& x) const {
-    return mapOrdinary(calc_igamma, x);
+    return mapOrdinary(torch::headeronly::calc_igamma, x);
   }
 
   Vectorized<T> igammac(const Vectorized<T>& x) const {
-    return mapOrdinary(calc_igammac, x);
+    return mapOrdinary(torch::headeronly::calc_igammac, x);
   }
 
   Vectorized<T> i0() const {
-    return mapOrdinary(calc_i0);
+    return mapOrdinary(torch::headeronly::calc_i0);
   }
 
   Vectorized<T> i0e() const {
-    return mapOrdinary(calc_i0e);
+    return mapOrdinary(torch::headeronly::calc_i0e);
   }
 
   template <
@@ -1471,6 +1478,7 @@ struct is_vec_specialized_for<
 template <typename T>
 struct Vectorized<T, std::enable_if_t<is_zarch_implemented_quant<T>()>> {
  public:
+  using headeronly_vector_tag = std::true_type;
   using value_type = typename T::underlying;
   using vtype = ZSimdVect<value_type>;
   using vmaskType = ZSimdVectBinary<value_type>;
@@ -1489,7 +1497,7 @@ struct Vectorized<T, std::enable_if_t<is_zarch_implemented_quant<T>()>> {
   }
   using float_vec_return_type = std::array<Vectorized<float>, float_num_vecs()>;
   using int_vec_return_type =
-      std::array<Vectorized<c10::qint32>, int_num_vecs()>;
+      std::array<Vectorized<torch::headeronly::qint32>, int_num_vecs()>;
 
  private:
   vinner_type _vec;
@@ -1601,10 +1609,10 @@ struct Vectorized<T, std::enable_if_t<is_zarch_implemented_quant<T>()>> {
     auto ret32B_1 = unpack(ret16B.second);
 
     return {
-        Vectorized<c10::qint32>(ret32_0.first - ret32B_0.first),
-        Vectorized<c10::qint32>(ret32_0.second - ret32B_0.second),
-        Vectorized<c10::qint32>(ret32_1.first - ret32B_1.first),
-        Vectorized<c10::qint32>(ret32_1.second - ret32B_1.second)};
+        Vectorized<torch::headeronly::qint32>(ret32_0.first - ret32B_0.first),
+        Vectorized<torch::headeronly::qint32>(ret32_0.second - ret32B_0.second),
+        Vectorized<torch::headeronly::qint32>(ret32_1.first - ret32B_1.first),
+        Vectorized<torch::headeronly::qint32>(ret32_1.second - ret32B_1.second)};
   }
 
   template <
@@ -1703,10 +1711,10 @@ struct Vectorized<T, std::enable_if_t<is_zarch_implemented_quant<T>()>> {
     Vectorized<float> vec_multiplier = Vectorized<float>(multiplier);
     Vectorized<int32_t> vec_zero_point = Vectorized<int32_t>(zero_point);
 
-    Vectorized<c10::qint32> vi0 = inp[0];
-    Vectorized<c10::qint32> vi1 = inp[1];
-    Vectorized<c10::qint32> vi2 = inp[2];
-    Vectorized<c10::qint32> vi3 = inp[3];
+    Vectorized<torch::headeronly::qint32> vi0 = inp[0];
+    Vectorized<torch::headeronly::qint32> vi1 = inp[1];
+    Vectorized<torch::headeronly::qint32> vi2 = inp[2];
+    Vectorized<torch::headeronly::qint32> vi3 = inp[3];
 
     auto vecf0 = zvec_convert_to_float(vi0.vec());
     auto vecf2 = zvec_convert_to_float(vi1.vec());
@@ -1847,15 +1855,15 @@ struct Vectorized<T, std::enable_if_t<is_zarch_implemented_quant<T>()>> {
     return Vectorized<typex>{a.vec() ^ b.vec()};                \
   }
 
-ZVECTOR_OPERATORS(c10::qint32)
-ZVECTOR_OPERATORS(c10::qint8)
-ZVECTOR_OPERATORS(c10::quint8)
+ZVECTOR_OPERATORS(torch::headeronly::qint32)
+ZVECTOR_OPERATORS(torch::headeronly::qint8)
+ZVECTOR_OPERATORS(torch::headeronly::quint8)
 
 #undef ZVECTOR_OPERATORS
 
-DEFINE_CLAMP_MAXMIN_FUNCS(c10::quint8)
-DEFINE_CLAMP_MAXMIN_FUNCS(c10::qint8)
-DEFINE_CLAMP_MAXMIN_FUNCS(c10::qint32)
+DEFINE_CLAMP_MAXMIN_FUNCS(torch::headeronly::quint8)
+DEFINE_CLAMP_MAXMIN_FUNCS(torch::headeronly::qint8)
+DEFINE_CLAMP_MAXMIN_FUNCS(torch::headeronly::qint32)
 
 template <typename U = float>
 constexpr auto real_mask() {
@@ -1946,6 +1954,7 @@ struct is_vec_specialized_for<
 template <typename T>
 struct Vectorized<T, std::enable_if_t<is_zarch_implemented_complex<T>()>> {
  public:
+  using headeronly_vector_tag = std::true_type;
   using underline_type = decltype(std::declval<T>().imag());
   using value_type = T;
   using vtype = ZSimdVect<underline_type>;
@@ -2063,7 +2072,7 @@ struct Vectorized<T, std::enable_if_t<is_zarch_implemented_complex<T>()>> {
 
   template <
       typename U = T,
-      std::enable_if_t<std::is_same<U, c10::complex<float>>::value, int> = 0>
+      std::enable_if_t<std::is_same<U, torch::headeronly::complex<float>>::value, int> = 0>
   Vectorized<T> mapOrdinary(T (*const f)(const T&)) const {
     auto v0 = _vec.vec();
     return Vectorized<T>{f(T(v0[0], v0[1])), f(T(v0[2], v0[3]))};
@@ -2071,7 +2080,7 @@ struct Vectorized<T, std::enable_if_t<is_zarch_implemented_complex<T>()>> {
 
   template <
       typename U = T,
-      std::enable_if_t<std::is_same<U, c10::complex<double>>::value, int> = 0>
+      std::enable_if_t<std::is_same<U, torch::headeronly::complex<double>>::value, int> = 0>
   Vectorized<U> mapOrdinary(T (*const f)(const T&)) const {
     auto v0 = _vec.vec();
     return Vectorized<T>{f(T(v0[0], v0[1]))};
@@ -2079,7 +2088,7 @@ struct Vectorized<T, std::enable_if_t<is_zarch_implemented_complex<T>()>> {
 
   template <
       typename U = T,
-      std::enable_if_t<std::is_same<U, c10::complex<float>>::value, int> = 0>
+      std::enable_if_t<std::is_same<U, torch::headeronly::complex<float>>::value, int> = 0>
   Vectorized<T> mapOrdinary(T (*const f)(T)) const {
     auto v0 = _vec.vec();
     return Vectorized<T>{f(T(v0[0], v0[1])), f(T(v0[2], v0[3]))};
@@ -2087,7 +2096,7 @@ struct Vectorized<T, std::enable_if_t<is_zarch_implemented_complex<T>()>> {
 
   template <
       typename U = T,
-      std::enable_if_t<std::is_same<U, c10::complex<double>>::value, int> = 0>
+      std::enable_if_t<std::is_same<U, torch::headeronly::complex<double>>::value, int> = 0>
   Vectorized<T> mapOrdinary(T (*const f)(T)) const {
     auto v0 = _vec.vec();
     return Vectorized<T>{f(T(v0[0], v0[1]))};
@@ -2095,7 +2104,7 @@ struct Vectorized<T, std::enable_if_t<is_zarch_implemented_complex<T>()>> {
 
   template <
       typename U = T,
-      std::enable_if_t<std::is_same<U, c10::complex<float>>::value, int> = 0>
+      std::enable_if_t<std::is_same<U, torch::headeronly::complex<float>>::value, int> = 0>
   inline Vectorized<T> mapOrdinary(
       T (*const f)(const T&, const T&),
       const Vectorized<T>& b) const {
@@ -2109,7 +2118,7 @@ struct Vectorized<T, std::enable_if_t<is_zarch_implemented_complex<T>()>> {
 
   template <
       typename U = T,
-      std::enable_if_t<std::is_same<U, c10::complex<double>>::value, int> = 0>
+      std::enable_if_t<std::is_same<U, torch::headeronly::complex<double>>::value, int> = 0>
   inline Vectorized<T> mapOrdinary(
       T (*const f)(const T&, const T&),
       const Vectorized<T>& b) const {
@@ -2122,7 +2131,7 @@ struct Vectorized<T, std::enable_if_t<is_zarch_implemented_complex<T>()>> {
 
   template <
       typename U = T,
-      std::enable_if_t<std::is_same<U, c10::complex<float>>::value, int> = 0>
+      std::enable_if_t<std::is_same<U, torch::headeronly::complex<float>>::value, int> = 0>
   static typename Vectorized<T>::vinner_type real_neg(
       const typename Vectorized<T>::vinner_type& a) {
     const auto swap_mask = ZSimdVectBinary<uint8_t>{
@@ -2135,7 +2144,7 @@ struct Vectorized<T, std::enable_if_t<is_zarch_implemented_complex<T>()>> {
 
   template <
       typename U = T,
-      std::enable_if_t<std::is_same<U, c10::complex<double>>::value, int> = 0>
+      std::enable_if_t<std::is_same<U, torch::headeronly::complex<double>>::value, int> = 0>
   static typename Vectorized<T>::vinner_type real_neg(
       const typename Vectorized<T>::vinner_type& a) {
     auto a_neg = a.neg();
@@ -2297,7 +2306,7 @@ struct Vectorized<T, std::enable_if_t<is_zarch_implemented_complex<T>()>> {
   }
 
   Vectorized<T> exp2() const {
-    return mapOrdinary(exp2_impl);
+    return mapOrdinary(torch::headeronly::exp2_impl);
   }
 
   Vectorized<T> expm1() const {
@@ -2324,7 +2333,7 @@ struct Vectorized<T, std::enable_if_t<is_zarch_implemented_complex<T>()>> {
   }
 
   Vectorized<T> sgn() const {
-    return mapOrdinary(at::native::sgn_impl);
+    return mapOrdinary(torch::headeronly::native::sgn_impl);
   }
 
   Vectorized<T> pow(const Vectorized<T>& exp) const {
@@ -2348,7 +2357,7 @@ struct Vectorized<T, std::enable_if_t<is_zarch_implemented_complex<T>()>> {
 #else
     __at_align__ T tmp[size()];
     store(tmp);
-    for (const auto i : c10::irange(size())) {
+    for (const auto i : torch::headeronly::irange(size())) {
       tmp[i] = T(1) / tmp[i];
     }
     return loadu(tmp);
@@ -2418,7 +2427,7 @@ struct Vectorized<T, std::enable_if_t<is_zarch_implemented_complex<T>()>> {
     __at_align__ typex out[Vectorized<typex>::size()];                      \
     a.store(tmp1);                                                          \
     b.store(tmp2);                                                          \
-    for (const auto i : c10::irange(Vectorized<typex>::size())) {           \
+    for (const auto i : torch::headeronly::irange(Vectorized<typex>::size())) {           \
       out[i] = tmp1[i] / tmp2[i];                                           \
     }                                                                       \
     return Vectorized<typex>::loadu(out);                                   \
@@ -2442,8 +2451,8 @@ struct Vectorized<T, std::enable_if_t<is_zarch_implemented_complex<T>()>> {
     return Vectorized<typex>{a.vec() ^ b.vec()};                            \
   }
 
-ZVECTOR_OPERATORS(c10::complex<float>)
-ZVECTOR_OPERATORS(c10::complex<double>)
+ZVECTOR_OPERATORS(torch::headeronly::complex<float>)
+ZVECTOR_OPERATORS(torch::headeronly::complex<double>)
 
 #undef ZVECTOR_OPERATORS
 
@@ -2576,7 +2585,7 @@ std::pair<Vectorized<int64_t>, Vectorized<int64_t>> inline deinterleave2<
 template <typename T>
 std::enable_if_t<
     std::is_same_v<T, uint8_t>,
-    at::vec::Vectorized<
+    Vectorized<
         float>> inline convert_int8_to_float(const Vectorized<T>& src) {
   // Note: this function only convert inputs number of elements equal to
   // at::vec::Vectorized<float>.size() Only handle first 64 bits
@@ -2588,7 +2597,7 @@ std::enable_if_t<
 template <typename T>
 std::enable_if_t<
     std::is_same_v<T, uint8_t>,
-    at::vec::Vectorized<
+    Vectorized<
         T>> inline convert_float_to_int8(const Vectorized<float>& src) {
   constexpr auto min_val = std::numeric_limits<T>::min();
   constexpr auto max_val = std::numeric_limits<T>::max();

@@ -36,7 +36,7 @@ struct Vectorized16 {
     static_cast<const Derived*>(this)->store(
         tmp_first); // store this to tmp_first
     second.store(tmp_second);
-    for (const auto i : c10::irange(size())) {
+    for (const auto i : torch::headeronly::irange(size())) {
       tmp_first[i] = f(tmp_first[i], tmp_second[i]);
     }
     return Derived::loadu(tmp_first);
@@ -117,7 +117,7 @@ struct Vectorized16 {
   Derived map(value_type (*const f)(value_type)) const {
     __at_align__ value_type tmp[size()];
     static_cast<const Derived*>(this)->store(tmp);
-    for (const auto i : c10::irange(size())) {
+    for (const auto i : torch::headeronly::irange(size())) {
       tmp[i] = f(tmp[i]);
     }
     return Derived::loadu(tmp);
@@ -125,7 +125,7 @@ struct Vectorized16 {
 
   Derived angle() const {
     auto zero = Derived(0);
-    auto pi = Derived(c10::pi<value_type>);
+    auto pi = Derived(torch::headeronly::pi<value_type>);
     auto tmp = Derived::blendv(
         zero, pi, pi.copysign(*static_cast<const Derived*>(this)) < zero);
     return Derived::blendv(
@@ -276,15 +276,15 @@ struct Vectorized16 {
   }
   Derived ceil() const {
     // This function is questionable with a conversion, so we use map
-    return map(at::native::ceil_impl);
+    return map(torch::headeronly::native::ceil_impl);
   }
   Derived floor() const {
     // This function is questionable with a conversion, so we use map
-    return map(at::native::floor_impl);
+    return map(torch::headeronly::native::floor_impl);
   }
   Derived round() const {
     // This function is questionable with a conversion, so we use map
-    return map(at::native::round_impl);
+    return map(torch::headeronly::native::round_impl);
   }
   Derived tan() const {
     return static_cast<const Derived*>(this)->map_with_vec_float_method(

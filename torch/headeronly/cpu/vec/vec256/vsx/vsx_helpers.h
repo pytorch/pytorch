@@ -1,7 +1,7 @@
 #pragma once
-#include <ATen/cpu/vec/intrinsics.h>
-#include <ATen/cpu/vec/vec_base.h>
-#include <c10/macros/Macros.h>
+#include <torch/headeronly/cpu/vec/intrinsics.h>
+#include <torch/headeronly/cpu/vec/vec_base.h>
+#include <torch/headeronly/macros/Macros.h>
 #include <cstdint>
 
 #if defined(__clang__)

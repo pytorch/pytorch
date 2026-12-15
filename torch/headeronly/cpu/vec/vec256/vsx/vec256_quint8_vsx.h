@@ -1,11 +1,11 @@
 #pragma once
 
-#include <ATen/cpu/vec/intrinsics.h>
-#include <ATen/cpu/vec/vec256/vsx/vsx_helpers.h>
-#include <ATen/cpu/vec/vec_base.h>
+#include <torch/headeronly/cpu/vec/intrinsics.h>
+#include <torch/headeronly/cpu/vec/vec256/vsx/vsx_helpers.h>
+#include <torch/headeronly/cpu/vec/vec_base.h>
 
-#include <c10/util/irange.h>
-#include <c10/util/quint8.h>
+#include <torch/headeronly/util/irange.h>
+#include <torch/headeronly/util/quint8.h>
 #include <array>
 
 // This file defines Vectorized<> for the quantized types.
@@ -34,11 +34,11 @@ namespace vec {
 inline namespace CPU_CAPABILITY {
 
 template <>
-struct is_vec_specialized_for<c10::quint8> : std::bool_constant<true> {};
+struct is_vec_specialized_for<torch::headeronly::quint8> : std::bool_constant<true> {};
 
 const vint16 mask_unsigned = vec_splats((short int)0xFF);
 template <>
-struct Vectorized<c10::quint8> {
+struct Vectorized<torch::headeronly::quint8> {
  private:
   union {
     struct {
@@ -53,6 +53,7 @@ struct Vectorized<c10::quint8> {
   } __attribute__((__may_alias__));
 
  public:
+  using headeronly_vector_tag = std::true_type;
   Vectorized() = default;
   using size_type = int;
   static constexpr size_type size() {
@@ -66,15 +67,15 @@ struct Vectorized<c10::quint8> {
     return 4;
   }
   using float_vec_return_type = std::array<Vectorized<float>, 4>;
-  using int_vec_return_type = std::array<Vectorized<c10::qint32>, 4>;
-  using value_type = typename c10::quint8::underlying;
+  using int_vec_return_type = std::array<Vectorized<torch::headeronly::qint32>, 4>;
+  using value_type = typename torch::headeronly::quint8::underlying;
   using vec_internal_type = vuint8;
   using vec_internal_mask_type = vbool8;
   // Broadcast constructor
-  C10_ALWAYS_INLINE Vectorized(const c10::quint8& val)
+  C10_ALWAYS_INLINE Vectorized(const torch::headeronly::quint8& val)
       : _vec0(vec_splats(val.val_)), _vec1(vec_splats(val.val_)) {}
 
-  C10_ALWAYS_INLINE Vectorized(const Vectorized<c10::quint8>& other)
+  C10_ALWAYS_INLINE Vectorized(const Vectorized<torch::headeronly::quint8>& other)
       : _vec0{other._vec0}, _vec1(other._vec1) {}
 
   C10_ALWAYS_INLINE Vectorized(vuint8 v) : _vec0{v}, _vec1{v} {}
@@ -89,7 +90,7 @@ struct Vectorized<c10::quint8> {
     return _vec1;
   }
 
-  static C10_ALWAYS_INLINE Vectorized<c10::quint8> loadu(
+  static C10_ALWAYS_INLINE Vectorized<torch::headeronly::quint8> loadu(
       const void* ptr,
       int count = size()) {
     if (count == size()) {
@@ -248,7 +249,7 @@ struct Vectorized<c10::quint8> {
             (vecf1_3 - zero_point1) * scale_vec1}};
   }
 
-  static Vectorized<c10::quint8> quantize(
+  static Vectorized<torch::headeronly::quint8> quantize(
       const float_vec_return_type& rhs,
       float scale,
       int32_t zero_point,
@@ -315,20 +316,20 @@ struct Vectorized<c10::quint8> {
     return {vec0, vec1};
   }
 
-  Vectorized<c10::quint8> C10_ALWAYS_INLINE
-  relu(Vectorized<c10::quint8> zero_point) const {
+  Vectorized<torch::headeronly::quint8> C10_ALWAYS_INLINE
+  relu(Vectorized<torch::headeronly::quint8> zero_point) const {
     return {vec_max(_vec0, zero_point._vec0), vec_max(_vec1, zero_point._vec1)};
   }
 
-  Vectorized<c10::quint8> C10_ALWAYS_INLINE relu6(
-      Vectorized<c10::quint8> zero_point,
-      Vectorized<c10::quint8> q_six) const {
+  Vectorized<torch::headeronly::quint8> C10_ALWAYS_INLINE relu6(
+      Vectorized<torch::headeronly::quint8> zero_point,
+      Vectorized<torch::headeronly::quint8> q_six) const {
     vuint8 max0 = vec_max(_vec0, zero_point._vec0);
     vuint8 max1 = vec_max(_vec1, zero_point._vec1);
     return {vec_min(max0, q_six._vec0), vec_min(max1, q_six._vec1)};
   }
 
-  int_vec_return_type widening_subtract(Vectorized<c10::quint8> b) const {
+  int_vec_return_type widening_subtract(Vectorized<torch::headeronly::quint8> b) const {
     vint16 vecshi0 = vec_unpackh((vint8)_vec0);
     vint16 vecBshi0 = vec_unpackh((vint8)b._vec0);
     vint16 vecshi1 = vec_unpackl((vint8)_vec0);
@@ -370,23 +371,23 @@ struct Vectorized<c10::quint8> {
     vint32 vecBi7 = vec_unpackl(vecBshi3);
 
     return {
-        Vectorized<c10::qint32>(veci0 - vecBi0, veci1 - vecBi1),
-        Vectorized<c10::qint32>(veci2 - vecBi2, veci3 - vecBi3),
-        Vectorized<c10::qint32>(veci4 - vecBi4, veci5 - vecBi5),
-        Vectorized<c10::qint32>(veci6 - vecBi6, veci7 - vecBi7)};
+        Vectorized<torch::headeronly::qint32>(veci0 - vecBi0, veci1 - vecBi1),
+        Vectorized<torch::headeronly::qint32>(veci2 - vecBi2, veci3 - vecBi3),
+        Vectorized<torch::headeronly::qint32>(veci4 - vecBi4, veci5 - vecBi5),
+        Vectorized<torch::headeronly::qint32>(veci6 - vecBi6, veci7 - vecBi7)};
   }
 
-  static Vectorized<c10::quint8> requantize_from_int(
+  static Vectorized<torch::headeronly::quint8> requantize_from_int(
       const int_vec_return_type& inp,
       float multiplier,
       int32_t zero_point) {
     vfloat32 vec_multiplier = vec_splats(multiplier);
     vint32 vec_zero_point = vec_splats(zero_point);
 
-    Vectorized<c10::qint32> vi0 = inp[0];
-    Vectorized<c10::qint32> vi1 = inp[1];
-    Vectorized<c10::qint32> vi2 = inp[2];
-    Vectorized<c10::qint32> vi3 = inp[3];
+    Vectorized<torch::headeronly::qint32> vi0 = inp[0];
+    Vectorized<torch::headeronly::qint32> vi1 = inp[1];
+    Vectorized<torch::headeronly::qint32> vi2 = inp[2];
+    Vectorized<torch::headeronly::qint32> vi3 = inp[3];
 
     vfloat32 vecf0 = vec_float(vi0.vec0());
     vfloat32 vecf1 = vec_float(vi0.vec1());
@@ -449,82 +450,82 @@ struct Vectorized<c10::quint8> {
     return {vec0, vec1};
   }
 
-  DEFINE_MEMBER_OP(operator==, c10::quint8, vec_cmpeq)
-  DEFINE_MEMBER_OP(operator!=, c10::quint8, vec_cmpne)
-  DEFINE_MEMBER_OP(operator<, c10::quint8, vec_cmplt)
-  DEFINE_MEMBER_OP(operator<=, c10::quint8, vec_cmple)
-  DEFINE_MEMBER_OP(operator>, c10::quint8, vec_cmpgt)
-  DEFINE_MEMBER_OP(operator>=, c10::quint8, vec_cmpge)
-  DEFINE_MEMBER_OP(operator+, c10::quint8, vec_add)
-  DEFINE_MEMBER_OP(operator-, c10::quint8, vec_sub)
-  DEFINE_MEMBER_OP(operator*, c10::quint8, vec_mul)
-  DEFINE_MEMBER_EMULATE_BINARY_OP(operator/, c10::quint8, /)
-  DEFINE_MEMBER_OP(maximum, c10::quint8, vec_max)
-  DEFINE_MEMBER_OP(minimum, c10::quint8, vec_min)
-  DEFINE_MEMBER_OP(operator&, c10::quint8, vec_and)
-  DEFINE_MEMBER_OP(operator|, c10::quint8, vec_or)
-  DEFINE_MEMBER_OP(operator^, c10::quint8, vec_xor)
+  DEFINE_MEMBER_OP(operator==, torch::headeronly::quint8, vec_cmpeq)
+  DEFINE_MEMBER_OP(operator!=, torch::headeronly::quint8, vec_cmpne)
+  DEFINE_MEMBER_OP(operator<, torch::headeronly::quint8, vec_cmplt)
+  DEFINE_MEMBER_OP(operator<=, torch::headeronly::quint8, vec_cmple)
+  DEFINE_MEMBER_OP(operator>, torch::headeronly::quint8, vec_cmpgt)
+  DEFINE_MEMBER_OP(operator>=, torch::headeronly::quint8, vec_cmpge)
+  DEFINE_MEMBER_OP(operator+, torch::headeronly::quint8, vec_add)
+  DEFINE_MEMBER_OP(operator-, torch::headeronly::quint8, vec_sub)
+  DEFINE_MEMBER_OP(operator*, torch::headeronly::quint8, vec_mul)
+  DEFINE_MEMBER_EMULATE_BINARY_OP(operator/, torch::headeronly::quint8, /)
+  DEFINE_MEMBER_OP(maximum, torch::headeronly::quint8, vec_max)
+  DEFINE_MEMBER_OP(minimum, torch::headeronly::quint8, vec_min)
+  DEFINE_MEMBER_OP(operator&, torch::headeronly::quint8, vec_and)
+  DEFINE_MEMBER_OP(operator|, torch::headeronly::quint8, vec_or)
+  DEFINE_MEMBER_OP(operator^, torch::headeronly::quint8, vec_xor)
 };
 
 template <>
-Vectorized<c10::quint8> inline maximum(
-    const Vectorized<c10::quint8>& a,
-    const Vectorized<c10::quint8>& b) {
+Vectorized<torch::headeronly::quint8> inline maximum(
+    const Vectorized<torch::headeronly::quint8>& a,
+    const Vectorized<torch::headeronly::quint8>& b) {
   return a.maximum(b);
 }
 
 template <>
-Vectorized<c10::quint8> inline minimum(
-    const Vectorized<c10::quint8>& a,
-    const Vectorized<c10::quint8>& b) {
+Vectorized<torch::headeronly::quint8> inline minimum(
+    const Vectorized<torch::headeronly::quint8>& a,
+    const Vectorized<torch::headeronly::quint8>& b) {
   return a.minimum(b);
 }
 
 template <>
-Vectorized<c10::quint8> C10_ALWAYS_INLINE
-operator+(const Vectorized<c10::quint8>& a, const Vectorized<c10::quint8>& b) {
-  return Vectorized<c10::quint8>{
+Vectorized<torch::headeronly::quint8> C10_ALWAYS_INLINE
+operator+(const Vectorized<torch::headeronly::quint8>& a, const Vectorized<torch::headeronly::quint8>& b) {
+  return Vectorized<torch::headeronly::quint8>{
       vec_add(a.vec0(), b.vec0()), vec_add(a.vec1(), b.vec1())};
 }
 
 template <>
-Vectorized<c10::quint8> C10_ALWAYS_INLINE
-operator-(const Vectorized<c10::quint8>& a, const Vectorized<c10::quint8>& b) {
-  return Vectorized<c10::quint8>{
+Vectorized<torch::headeronly::quint8> C10_ALWAYS_INLINE
+operator-(const Vectorized<torch::headeronly::quint8>& a, const Vectorized<torch::headeronly::quint8>& b) {
+  return Vectorized<torch::headeronly::quint8>{
       vec_sub(a.vec0(), b.vec0()), vec_sub(a.vec1(), b.vec1())};
 }
 
 template <>
-Vectorized<c10::quint8> C10_ALWAYS_INLINE
-operator*(const Vectorized<c10::quint8>& a, const Vectorized<c10::quint8>& b) {
-  return Vectorized<c10::quint8>{
+Vectorized<torch::headeronly::quint8> C10_ALWAYS_INLINE
+operator*(const Vectorized<torch::headeronly::quint8>& a, const Vectorized<torch::headeronly::quint8>& b) {
+  return Vectorized<torch::headeronly::quint8>{
       vec_mul(a.vec0(), b.vec0()), vec_mul(a.vec1(), b.vec1())};
 }
 
 template <>
-Vectorized<c10::quint8> C10_ALWAYS_INLINE
-operator/(const Vectorized<c10::quint8>& a, const Vectorized<c10::quint8>& b) {
-  return Vectorized<c10::quint8>{a.vec0() / b.vec0(), a.vec1() / b.vec1()};
+Vectorized<torch::headeronly::quint8> C10_ALWAYS_INLINE
+operator/(const Vectorized<torch::headeronly::quint8>& a, const Vectorized<torch::headeronly::quint8>& b) {
+  return Vectorized<torch::headeronly::quint8>{a.vec0() / b.vec0(), a.vec1() / b.vec1()};
 }
 
 template <>
-Vectorized<c10::quint8> C10_ALWAYS_INLINE
-operator&(const Vectorized<c10::quint8>& a, const Vectorized<c10::quint8>& b) {
-  return Vectorized<c10::quint8>{
+Vectorized<torch::headeronly::quint8> C10_ALWAYS_INLINE
+operator&(const Vectorized<torch::headeronly::quint8>& a, const Vectorized<torch::headeronly::quint8>& b) {
+  return Vectorized<torch::headeronly::quint8>{
       vec_and(a.vec0(), b.vec0()), vec_and(a.vec1(), b.vec1())};
 }
 
 template <>
-Vectorized<c10::quint8> C10_ALWAYS_INLINE
-operator|(const Vectorized<c10::quint8>& a, const Vectorized<c10::quint8>& b) {
-  return Vectorized<c10::quint8>{
+Vectorized<torch::headeronly::quint8> C10_ALWAYS_INLINE
+operator|(const Vectorized<torch::headeronly::quint8>& a, const Vectorized<torch::headeronly::quint8>& b) {
+  return Vectorized<torch::headeronly::quint8>{
       vec_or(a.vec0(), b.vec0()), vec_or(a.vec1(), b.vec1())};
 }
 
 template <>
-Vectorized<c10::quint8> C10_ALWAYS_INLINE
-operator^(const Vectorized<c10::quint8>& a, const Vectorized<c10::quint8>& b) {
-  return Vectorized<c10::quint8>{
+Vectorized<torch::headeronly::quint8> C10_ALWAYS_INLINE
+operator^(const Vectorized<torch::headeronly::quint8>& a, const Vectorized<torch::headeronly::quint8>& b) {
+  return Vectorized<torch::headeronly::quint8>{
       vec_xor(a.vec0(), b.vec0()), vec_xor(a.vec1(), b.vec1())};
 }
 

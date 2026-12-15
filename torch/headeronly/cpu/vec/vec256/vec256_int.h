@@ -3,10 +3,10 @@
 // DO NOT DEFINE STATIC DATA IN THIS HEADER!
 // See Note [Do not compile initializers with AVX]
 
-#include <ATen/cpu/vec/intrinsics.h>
-#include <ATen/cpu/vec/vec_base.h>
-#include <c10/macros/Macros.h>
-#include <c10/util/irange.h>
+#include <torch/headeronly/cpu/vec/intrinsics.h>
+#include <torch/headeronly/cpu/vec/vec_base.h>
+#include <torch/headeronly/macros/Macros.h>
+#include <torch/headeronly/util/irange.h>
 
 namespace at::vec {
 inline namespace CPU_CAPABILITY {
@@ -49,6 +49,7 @@ class Vectorized<int64_t> : public Vectorizedi {
   static const Vectorized<int64_t> ones;
 
  public:
+  using headeronly_vector_tag = std::true_type;
   using value_type = int64_t;
   using size_type = int;
   static constexpr size_type size() {
@@ -115,7 +116,7 @@ class Vectorized<int64_t> : public Vectorizedi {
   static Vectorized<int64_t> loadu(const void* ptr, int64_t count) {
     __at_align__ int64_t tmp_values[size()];
     // Fill tail with 1; loop for GCC 11 auto-vec.
-    for (const auto i : c10::irange(size())) {
+    for (const auto i : torch::headeronly::irange(size())) {
       tmp_values[i] = 1;
     }
     std::memcpy(
@@ -188,6 +189,7 @@ class Vectorized<int32_t> : public Vectorizedi {
   static const Vectorized<int32_t> ones;
 
  public:
+  using headeronly_vector_tag = std::true_type;
   using value_type = int32_t;
   static constexpr int size() {
     return 8;
@@ -264,7 +266,7 @@ class Vectorized<int32_t> : public Vectorizedi {
   static Vectorized<int32_t> loadu(const void* ptr, int32_t count) {
     __at_align__ int32_t tmp_values[size()];
     // Fill tail with 1; loop for GCC 11 auto-vec.
-    for (const auto i : c10::irange(size())) {
+    for (const auto i : torch::headeronly::irange(size())) {
       tmp_values[i] = 1;
     }
     std::memcpy(
@@ -405,6 +407,7 @@ class Vectorized<int16_t> : public Vectorizedi {
   static const Vectorized<int16_t> ones;
 
  public:
+  using headeronly_vector_tag = std::true_type;
   using value_type = int16_t;
   static constexpr int size() {
     return 16;
@@ -563,7 +566,7 @@ class Vectorized<int16_t> : public Vectorizedi {
   static Vectorized<int16_t> loadu(const void* ptr, int16_t count) {
     __at_align__ int16_t tmp_values[size()];
     // Fill tail with 1; loop for GCC 11 auto-vec.
-    for (const auto i : c10::irange(size())) {
+    for (const auto i : torch::headeronly::irange(size())) {
       tmp_values[i] = 1;
     }
     std::memcpy(
@@ -910,7 +913,7 @@ class Vectorized8 : public Vectorizedi {
   static Vectorized<T> loadu(const void* ptr, T count) {
     __at_align__ T tmp_values[size()];
     // Fill tail with 1; loop for GCC 11 auto-vec.
-    for (const auto i : c10::irange(size())) {
+    for (const auto i : torch::headeronly::irange(size())) {
       tmp_values[i] = 1;
     }
     std::memcpy(tmp_values, ptr, std::min<int64_t>(count, size()) * sizeof(T));
@@ -953,6 +956,7 @@ struct is_vec_specialized_for<int8_t> : std::bool_constant<true> {};
 template <>
 class Vectorized<int8_t> : public Vectorized8<int8_t> {
  public:
+  using headeronly_vector_tag = std::true_type;
   using Vectorized8::Vectorized8;
 
   Vectorized<int8_t> neg() const;
@@ -994,6 +998,7 @@ struct is_vec_specialized_for<uint8_t> : std::bool_constant<true> {};
 template <>
 class Vectorized<uint8_t> : public Vectorized8<uint8_t> {
  public:
+  using headeronly_vector_tag = std::true_type;
   using Vectorized8::Vectorized8;
 
   Vectorized<uint8_t> neg() const;
