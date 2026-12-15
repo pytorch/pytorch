@@ -380,14 +380,7 @@ std::shared_ptr<c10::cuda::CUDACachingAllocator::CUDAAllocator>
 
 std::shared_ptr<c10::cuda::CUDACachingAllocator::CUDAAllocator>
 getCurrentAllocator() {
-  auto* current = c10::cuda::CUDACachingAllocator::allocator.load();
-  if (current_custom_allocator && current_custom_allocator.get() == current) {
-    return current_custom_allocator;
-  }
-  // e.g. the native caching allocator, which is never destroyed: a handle
-  // that does not own it, so that it can be made current again
-  return std::shared_ptr<c10::cuda::CUDACachingAllocator::CUDAAllocator>(
-      current, [](c10::cuda::CUDACachingAllocator::CUDAAllocator*) {});
+  return current_custom_allocator;
 }
 
 // TODO: add more functions in the argument
@@ -401,14 +394,19 @@ createCustomAllocator(
   return allocator;
 }
 
-// See change_current_allocator's docstring for the hazards of swapping after
-// initialization.
 void changeCurrentAllocator(
     const std::shared_ptr<c10::cuda::CUDACachingAllocator::CUDAAllocator>&
         allocator) {
-  TORCH_CHECK(allocator, "change_current_allocator needs an allocator");
+  TORCH_CHECK(
+      !c10::cuda::CUDACachingAllocator::allocator.load()->initialized(),
+      "Can't swap an already initialized allocator");
   c10::cuda::CUDACachingAllocator::allocator.store(allocator.get());
   current_custom_allocator = allocator;
+}
+
+c10::cuda::CUDACachingAllocator::CUDAAllocator* swapCurrentAllocator(
+    c10::cuda::CUDACachingAllocator::CUDAAllocator* allocator) {
+  return c10::cuda::CUDACachingAllocator::allocator.exchange(allocator);
 }
 
 void custom_raw_deleter(void* ptr) {
@@ -433,11 +431,6 @@ void deleteOwned(void* ctx) {
   owned->allocator->raw_delete(owned->ptr);
 }
 
-std::shared_ptr<CCA::CUDAAllocator> notOwned(CCA::CUDAAllocator* allocator) {
-  return std::shared_ptr<CCA::CUDAAllocator>(
-      allocator, [](CCA::CUDAAllocator*) {});
-}
-
 // The current allocator between beginCaptureRouting and endCaptureRouting. A
 // tensor allocation that the caching allocator would place into the routed
 // pool goes to the routed allocator at its exact size; the calls below are
@@ -448,30 +441,43 @@ class CaptureRouter final : public CUDAPluggableAllocator {
   CaptureRouter() : CUDAPluggableAllocator(nullptr, nullptr) {}
 
   void begin(std::shared_ptr<CCA::CUDAAllocator> allocator, MempoolId_t pool) {
-    {
-      std::lock_guard<std::mutex> lock(mutex_);
-      auto* current = CCA::allocator.load();
-      TORCH_CHECK(
-          current != this && current->name() == "native",
-          "routing a CUDA graph capture's allocations requires the native CUDA "
-          "caching allocator to be current (one routing at a time), but the "
-          "current allocator is '",
-          current == this ? "the capture router" : current->name(),
-          "'");
-      native_.store(current);
-      route_ = Route{std::move(allocator), pool};
-    }
-    // (not under mutex_: replacing the previous handle may run Python)
-    changeCurrentAllocator(notOwned(this));
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto* current = CCA::allocator.load();
+    TORCH_CHECK(
+        current != this && current->name() == "native",
+        "routing a CUDA graph capture's allocations requires the native CUDA "
+        "caching allocator to be current (one routing at a time), but the "
+        "current allocator is '",
+        current == this ? "the capture router" : current->name(),
+        "'");
+    // (otherwise the router would report it uninitialized, and the public
+    // changeCurrentAllocator could replace the router while routing)
+    TORCH_CHECK(
+        current->initialized(),
+        "routing a CUDA graph capture's allocations requires CUDA to be "
+        "initialized");
+    // (does not create a CUDA context)
+    TORCH_CHECK(
+        !c10::cuda::hasPrimaryContext(c10::cuda::current_device()) ||
+            c10::cuda::currentStreamCaptureStatusMayInitCtx() ==
+                c10::cuda::CaptureStatus::None,
+        "routing a CUDA graph capture's allocations must begin before the "
+        "capture begins, not during a CUDA graph capture");
+    native_.store(current);
+    route_ = Route{std::move(allocator), pool};
+    // (under mutex_: two begins can't both swap)
+    swapCurrentAllocator(this);
   }
   // Idempotent. Returns whether a conditional node began while routing.
+  // Always makes the caching allocator current again, also mid-capture on an
+  // error path.
   bool end() {
-    if (CCA::allocator.load() == this) {
-      changeCurrentAllocator(notOwned(native()));
-    }
     std::optional<Route> released; // dropped after the lock: may run Python
     {
       std::lock_guard<std::mutex> lock(mutex_);
+      if (CCA::allocator.load() == this) {
+        swapCurrentAllocator(native());
+      }
       released = std::move(route_);
       route_.reset();
     }
@@ -587,6 +593,10 @@ class CaptureRouter final : public CUDAPluggableAllocator {
       (c10::DeviceIndex device),
       (device))
   TO_NATIVE(std::string, name, (), ())
+  // (the public changeCurrentAllocator refuses while the caching allocator is
+  // initialized, and CUDA's lazy init may run while routing)
+  TO_NATIVE(bool, initialized, (), ())
+  TO_NATIVE(void, init, (int devices), (devices))
 #undef TO_NATIVE
 
  private:

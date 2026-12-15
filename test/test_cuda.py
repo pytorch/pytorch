@@ -11743,56 +11743,14 @@ for args in ((a, b), (a, b, False)):
             )
 
     @unittest.skipIf(TEST_CUDAMALLOCASYNC, "requires the native caching allocator")
-    def test_change_current_allocator_after_initialization(self):
-        # the current allocator can be changed after memory has been allocated,
-        # and changed back. An empty storage whose allocator is no longer the
-        # current one allocates from the current one when it is resized.
-        arena = torch.empty(1 << 20, dtype=torch.uint8, device="cuda")
-        top = [arena.data_ptr()]
-        live = {}
-
-        def alloc(size, device, stream):
-            ptr = top[0]
-            top[0] += (size + 511) // 512 * 512
-            live[ptr] = size
-            return ptr
-
-        def free(ptr, size, device, stream):
-            del live[ptr]
-
-        before = torch.empty(0, device="cuda").untyped_storage()
-        holding = torch.empty(16, device="cuda").untyped_storage()
-        previous = torch.cuda.memory._get_current_allocator()
-        pluggable = torch.cuda.memory._CUDAAllocator(
-            torch._C._cuda_createPythonAllocator(alloc, free)
-        )
-        torch.cuda.memory.change_current_allocator(pluggable)
-        try:
-            self.assertEqual(torch.cuda.memory.get_allocator_backend(), "pluggable")
-            t = torch.empty(1024, device="cuda")
-            self.assertIn(t.data_ptr(), live)
-            before.resize_(4096)  # empty, made by the caching allocator
-            self.assertIn(before.data_ptr(), live)
-            holding.resize_(4096)  # holds memory: keeps the caching allocator
-            self.assertNotIn(holding.data_ptr(), live)
-            # (a plain pluggable allocator's memory is freed through the
-            # current pluggable allocator: free it before swapping away)
-            before.resize_(0)
-            del t
-            self.assertEqual(live, {})
-        finally:
-            torch.cuda.memory.change_current_allocator(previous)
-        self.assertEqual(torch.cuda.memory.get_allocator_backend(), "native")
-        u = torch.empty(1024, device="cuda")
-        self.assertNotIn(u.data_ptr(), live)
-        before.resize_(4096)  # its allocator is pluggable, no longer current
-        self.assertNotIn(before.data_ptr(), live)
-        self.assertEqual(live, {})
-
-    @unittest.skipIf(TEST_CUDAMALLOCASYNC, "requires the native caching allocator")
+    @unittest.skipIf(
+        not TEST_CUDA_GRAPH, "CUDA >= 11.0 or ROCM >= 5.3 required for graphs"
+    )
+    @unittest.skipIf(TEST_WITH_ROCM, "graph allocators are not tested on ROCm")
     def test_python_allocator_free_keeps_pending_exception(self):
         # a free through a Python allocator while an exception propagates
-        # keeps the exception
+        # keeps the exception (the allocator is made current by routing a
+        # capture's allocations to it)
         arena = torch.empty(1 << 20, dtype=torch.uint8, device="cuda")
         top = [arena.data_ptr()]
         live = {}
@@ -11807,25 +11765,25 @@ for args in ((a, b), (a, b, False)):
             del live[ptr]
 
         x = torch.ones(1024, device="cuda")
-        previous = torch.cuda.memory._get_current_allocator()
-        pluggable = torch.cuda.memory._CUDAAllocator(
-            torch._C._cuda_createPythonAllocator(alloc, free)
-        )
-        torch.cuda.memory.change_current_allocator(pluggable)
-        try:
-            # x * 2 is freed while the exception propagates
+        allocator = torch._C._cuda_createPythonAllocator(alloc, free)
+        pool = torch.cuda.graph_pool_handle()
+        with (
+            torch.cuda.memory._route_capture_allocations(allocator, pool),
+            torch.cuda.graph(torch.cuda.CUDAGraph(), pool=pool),
+        ):
+            # x * 2, made by the Python allocator, is freed while the
+            # exception propagates
             with self.assertRaisesRegex(RuntimeError, "must match the size"):
                 (x * 2) + torch.ones(3, device="cuda")
             self.assertEqual(live, {})
-        finally:
-            torch.cuda.memory.change_current_allocator(previous)
 
     @unittest.skipIf(TEST_WITH_ROCM, "requires CUDA runtime bindings")
     @unittest.skipIf(TEST_CUDAMALLOCASYNC, "requires the native caching allocator")
     @requires_cuda_python_bindings
     @serialTest()
     def test_python_allocator_supports_process_wide_installation(self):
-        # Install it before anything is allocated, in a fresh process. Leave one
+        # changeCurrentAllocator must run before the caching allocator is
+        # initialized, so exercise this path in a fresh process. Leave one
         # tensor alive at process exit to also cover interpreter teardown.
         script = r"""
 import gc
@@ -16819,8 +16777,12 @@ class TestGraphAllocators(TestCase):
         # FSDP2-style: a storage created eagerly and resized inside the capture
         bump = self.Bump()
         param = torch.empty(0, device="cuda").untyped_storage()
+        holding = torch.empty(16, device="cuda").untyped_storage()
         g = torch.cuda.CUDAGraph()
         with _routed_capture(g, bump.allocator):
+            # a storage that holds memory keeps the caching allocator
+            holding.resize_(4096)
+            self.assertFalse(bump.owns(holding.data_ptr()))
             param.resize_(4096)
             self.assertTrue(bump.owns(param.data_ptr()))
             self.assertEqual(bump.events[-1], ("alloc", param.data_ptr(), 4096))
@@ -16836,6 +16798,22 @@ class TestGraphAllocators(TestCase):
         self.assertEqual(bump.events[-1], ("free", ptr, 2048, True))
         self.assertEqual(bump.live, {})
 
+    def test_requires_cuda_initialized(self):
+        # in a fresh process, before CUDA is initialized
+        script = r"""
+import torch
+allocator = torch._C._cuda_createPythonAllocator(lambda *a: None, lambda *a: None)
+try:
+    torch._C._cuda_beginCaptureRouting(allocator, (0, 1))
+    raise AssertionError("routing began")
+except RuntimeError as e:
+    assert "requires CUDA to be initialized" in str(e), e
+assert not torch.cuda.is_initialized()
+assert torch.cuda.memory.get_allocator_backend() == "native"
+"""
+        proc = subprocess.run([sys.executable, "-c", script], capture_output=True)
+        self.assertEqual(proc.returncode, 0, proc.stderr.decode())
+
     def test_errors(self):
         bump = self.Bump()
         with self.assertRaises(torch.OutOfMemoryError):
@@ -16843,15 +16821,25 @@ class TestGraphAllocators(TestCase):
                 torch.cuda.CUDAGraph(), self._python_allocator(lambda *a: None)
             ):
                 torch.empty(1024, device="cuda")
+        # a capture that fails ends routing
+        with self.assertRaises(RuntimeError):
+            with _routed_capture(torch.cuda.CUDAGraph(), bump.allocator):
+                torch.cuda.synchronize()  # not allowed: invalidates the capture
+        self.assertEqual(torch.cuda.memory.get_allocator_backend(), "native")
         pool = torch.cuda.graph_pool_handle()
-        previous = torch.cuda.memory._get_current_allocator()
-        torch.cuda.memory.change_current_allocator(bump.allocator)
-        try:
-            with self.assertRaisesRegex(RuntimeError, "requires the native"):
+        with _route_capture_allocations(bump.allocator, pool):
+            with self.assertRaisesRegex(RuntimeError, "one routing at a time"):
                 with _route_capture_allocations(bump.allocator, pool):
                     pass
-        finally:
-            torch.cuda.memory.change_current_allocator(previous)
+            # the router reports the caching allocator as initialized
+            with self.assertRaisesRegex(RuntimeError, "already initialized"):
+                torch.cuda.memory.change_current_allocator(bump.allocator)
+        # routing begins outside the capture
+        with torch.cuda.graph(torch.cuda.CUDAGraph()):
+            with self.assertRaisesRegex(RuntimeError, "during a CUDA graph capture"):
+                with _route_capture_allocations(bump.allocator, pool):
+                    pass
+        self.assertEqual(torch.cuda.memory.get_allocator_backend(), "native")
         g = torch.cuda.CUDAGraph()
         with _routed_capture(g, bump.allocator, pool):
             t = torch.empty(1024, device="cuda")
