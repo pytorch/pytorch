@@ -349,6 +349,12 @@ pattern_matcher = True
 # set to True to enable the back-to-back GEMM pass
 b2b_gemm_pass = False
 
+# Rewrite mm(view(clone(T)), w), the copy of a strided activation T (e.g. a token-axis linear on
+# x.transpose(1, 2)) folded into one GEMM, into a bmm with a broadcast weight that reads T in place and
+# keeps the mm's output layout. See fx_passes/strided_mm_to_bmm.py. It only fires on CUDA (and ROCm)
+# tensors and with numerics="default".
+strided_mm_to_bmm = True
+
 # fuse shared var/std reduction computations in the post-grad pattern matcher.
 # opt-in until scheduler-level dedup is implemented.
 var_std_reduction_dedup = False
@@ -2507,6 +2513,26 @@ class triton:
     # large contiguous segment for later recordings to carve up, rather than
     # growing the pool a segment at a time, which reduces fragmentation.
     cudagraph_initial_mempool_allocation_gb: float | None = None
+
+    # Let a graph that runs outside CUDA graphs, while a cudagraph tree is running
+    # on its device, allocate its intermediate buffers in the dead memory of the
+    # tree's pool between replays, instead of growing the eager pool. Outputs, and
+    # buffers they alias, are allocated normally. See
+    # cudagraph_pool_borrow.borrowing_graph_pool.
+    borrow_cudagraph_pool = os.environ.get("TORCHINDUCTOR_BORROW_CUDAGRAPH_POOL") == "1"
+
+    # Record Python allocation stacks, so an escape error from borrowing the
+    # cudagraph pool (cudagraph_pool_borrow.borrowing_graph_pool) shows
+    # where each escaped block was allocated. Costs host time on every allocation.
+    borrow_cudagraph_pool_debug = (
+        os.environ.get("TORCHINDUCTOR_BORROW_CUDAGRAPH_POOL_DEBUG") == "1"
+    )
+
+    # Check every call of a graph borrowing the cudagraph pool for borrowed
+    # memory outliving it, not only the first calls at each input shapes.
+    borrow_cudagraph_pool_always_check = (
+        os.environ.get("TORCHINDUCTOR_BORROW_CUDAGRAPH_POOL_ALWAYS_CHECK") == "1"
+    )
 
     # Warn loudly when the number of cudagraphs due to dynamic shape
     # exceeds this limit
