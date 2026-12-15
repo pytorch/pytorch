@@ -17,7 +17,6 @@ from torch._prims_common import (
     is_non_overlapping_and_dense_or_false,
     make_contiguous_strides_for,
 )
-from torch._tensor_iterator import iteration_view
 
 from ...cutedsl import hw_caps as _hw, launch as _L, math as _math
 from ...cutedsl.config import (
@@ -28,8 +27,12 @@ from ...cutedsl.config import (
     POINTWISE_REFERENCE_LANES as _B200_DEVICE_LANES,
     POINTWISE_TMA_SHAPES,
 )
-from ...cutedsl.dtypes import cpu_scalar_arg, cute2torch, torch2cute
-from ...cutedsl.iteration import ITERATION_DIMS as _ITERATION_DIMS, iteration_offsets
+from ...cutedsl.dtypes import cpu_scalar_arg, cpu_scalar_value, cute2torch, torch2cute
+from ...cutedsl.iteration import (
+    ITERATION_DIMS as _ITERATION_DIMS,
+    iteration_offsets,
+    iteration_view,
+)
 from ...cutedsl.plan_cache import cached_plan
 from ...cutedsl.types import Index, MathFn, MathResult, NumericType, Scalar
 from ...utils.capability import is_traced
@@ -154,9 +157,11 @@ class _PointwiseOp:
         return self.fn(*vals, *consts[: self.nconsts])
 
     @cute.jit
-    def _convert(self, k: int, value: Scalar) -> Scalar:
+    def _convert(self, k: int, value: Any) -> Scalar:
         expected = self.argument_types[k]
         storage = self.input_types[k]
+        if const_expr(isinstance(value, tuple)):
+            value = cpu_scalar_value(value[0], value[1], storage)
         if const_expr(value.__class__ is not storage):
             value = _math.storage_cast(value, storage)
         return (
@@ -386,7 +391,6 @@ _VEC_OUT_DTYPES = (
     torch.uint64,
 )
 
-# The count limit permits at most 30 non-singleton dimensions after TI coalescing.
 _INDEX_DIMS = 64
 
 
@@ -726,7 +730,9 @@ def _build_plan(
     common_dtype = compute_dtype
     if inputs and input_casts is None:
         common_dtype = _native_dtypes(
-            tuple((t.dtype, t.dim() == 0) for t in inputs),
+            tuple(
+                (t.dtype, t.dim() == 0, torch._C._is_wrapped_number(t)) for t in inputs
+            ),
             PromotionKind.DEFAULT,
             torch.get_default_dtype(),
         )[0]
@@ -1093,9 +1099,9 @@ def run(
             )
             launch_consts.append(
                 (
-                    cutlass.Int64(origin),
-                    tuple(map(cutlass.Int64, strides)),
-                    tuple(map(cutlass.Int64, logical_strides)),
+                    origin,
+                    strides,
+                    logical_strides,
                 )
             )
         plan.fn(

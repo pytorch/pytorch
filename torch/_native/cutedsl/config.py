@@ -5,8 +5,9 @@ import os
 
 POINTWISE_ARCH_MAJORS: tuple[int, ...] = (10,)
 _POINTWISE_PRODUCTION_CAPABILITIES = ((10, 7),)
+_POINTWISE_TEST_CAPABILITIES = ((10, 0), (10, 3), (10, 7))
 POINTWISE_OVERRIDE_CAPABILITIES: tuple[tuple[int, int], ...] = (
-    ((10, 0), (10, 3), (10, 7))
+    _POINTWISE_TEST_CAPABILITIES
     if os.getenv("TORCH_NATIVE_POINTWISE_TESTING") == "1"
     else _POINTWISE_PRODUCTION_CAPABILITIES
 )
@@ -21,6 +22,7 @@ TMA_STAGES = 6
 TMA_THREADS = 128
 TMA_SMEM_ALIGNMENT = 1024
 RNG_BLOCK = 256
+ITERATION_DIMS = 32
 TRANSPOSE_VECTOR_MIN_BYTES = {1: 256 * 1024, 2: 256 * 1024, 4: 4 * 1024 * 1024}
 TRANSPOSE_TMA_MIN_ELEMS = {1: 4 * 1024 * 1024, 2: 4 * 1024 * 1024, 4: 32 * 1024 * 1024}
 
@@ -30,19 +32,6 @@ def pointwise_aot_archs() -> tuple[str, ...]:
         f"sm_{major * 10}{'f' if major >= 10 else ''}"
         for major in POINTWISE_ARCH_MAJORS
     )
-
-
-def pointwise_aot_arch_check() -> str:
-    allowed = " || ".join(
-        f"_naot_props->major == {major} && _naot_props->minor == {minor}"
-        for major, minor in _POINTWISE_PRODUCTION_CAPABILITIES
-    )
-    return f"""if (!({allowed})) {{
-  if (_naot_props->major != 10) return false;
-  const auto* enabled = std::getenv("TORCH_NATIVE_POINTWISE_TESTING");
-  if (!enabled || enabled[0] != '1' || enabled[1] != '\\0') return false;
-}}
-"""
 
 
 # B200 graph measurements retain the smallest set within 1% of existing presets.

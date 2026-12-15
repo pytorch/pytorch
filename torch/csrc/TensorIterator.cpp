@@ -12,6 +12,7 @@
 #include <pybind11/stl.h>
 
 #include <c10/util/irange.h>
+#include <algorithm>
 #include <vector>
 
 namespace torch {
@@ -23,6 +24,45 @@ using at::TensorBase;
 using at::TensorIterator;
 using at::TensorIteratorBase;
 using at::TensorIteratorConfig;
+
+class CallerWarningHandler final : public c10::WarningHandler {
+ public:
+  void process(const c10::Warning& warning) override {
+    py::gil_scoped_acquire gil;
+    const auto torch_paths = py::module_::import("torch")
+                                 .attr("__path__")
+                                 .cast<std::vector<std::string>>();
+    const auto separator =
+        py::module_::import("os").attr("sep").cast<std::string>();
+    auto frame = py::reinterpret_borrow<py::object>(
+        reinterpret_cast<PyObject*>(PyEval_GetFrame()));
+    int stacklevel = 1;
+    while (frame && !frame.is_none()) {
+      const auto filename =
+          frame.attr("f_code").attr("co_filename").cast<std::string>();
+      if (!std::any_of(
+              torch_paths.begin(), torch_paths.end(), [&](const auto& path) {
+                return filename.rfind(path + separator, 0) == 0;
+              }))
+        break;
+      ++stacklevel;
+      frame = frame.attr("f_back");
+    }
+    const auto& source = warning.source_location();
+    const auto message = warning.verbatim()
+        ? warning.msg()
+        : fmt::format(
+              "{} (Triggered internally at {}:{}.)",
+              warning.msg(),
+              source.file,
+              source.line);
+    auto* category = std::holds_alternative<c10::UserWarning>(warning.type())
+        ? PyExc_UserWarning
+        : PyExc_DeprecationWarning;
+    TORCH_CHECK_PYTHON(
+        PyErr_WarnEx(category, message.c_str(), stacklevel) >= 0);
+  }
+};
 
 // One-shot description of every TensorIteratorConfig knob, marshaled from the
 // Python ConfigSpec dataclass. Every field is optional in the sense that the
@@ -166,6 +206,8 @@ TensorIterator build_from_spec(const PySpec& spec) {
           at::IntArrayRef(spec.squash_dims));
     }
   }
+  CallerWarningHandler warnings;
+  c10::WarningUtils::WarningHandlerGuard guard(&warnings);
   return cfg.build();
 }
 
@@ -174,7 +216,7 @@ TensorIterator build_from_spec(const PySpec& spec) {
 void initTensorIteratorBindings(PyObject* module) {
   auto m = py::handle(module).cast<py::module>();
   m.def(
-      "_assert_tensor_overlap",
+      "_assert_no_tensor_overlap",
       [](const Tensor& out, const std::vector<Tensor>& inputs) {
         at::assert_no_internal_overlap(out);
         for (const auto& input : inputs) {
@@ -186,6 +228,10 @@ void initTensorIteratorBindings(PyObject* module) {
     ParsedArgs<1> parsed;
     auto result = parser.parse(args.ptr(), kwargs.ptr(), parsed);
     return at::native::wrapped_scalar_tensor(result.scalar(0));
+  });
+  m.def("_is_wrapped_number", [](const Tensor& tensor) {
+    return tensor.defined() &&
+        tensor.unsafeGetTensorImpl()->is_wrapped_number();
   });
 
   // Single dataclass-shaped entry point. The Python ``ConfigSpec`` builds
@@ -262,6 +308,9 @@ void initTensorIteratorBindings(PyObject* module) {
               return offset / it.element_size(i);
             }
             const auto& tensor = it.tensor(i);
+            TORCH_CHECK(
+                tensor.has_storage(),
+                "TensorIterator data_offset requires storage or a meta iterator");
             const auto base =
                 reinterpret_cast<uintptr_t>(tensor.const_data_ptr());
             return static_cast<int64_t>(
