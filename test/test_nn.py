@@ -100,11 +100,12 @@ def _graph_node_names(grad_fn):
 # CI.
 
 class TestNN(NNTestCase):
-    # No hw_classification: add_test() generates the module tests' *_cuda and
-    # *_xpu variants into this class, and several tests compare against CUDA
-    # when it's available, so it can't be GENERIC until those are split out.
-    # Its tests take no device parameter and the class doesn't use
-    # instantiate_device_type_tests, so it isn't ACCELERATOR either.
+    hw_classification = HardwareClassification.GENERIC
+
+    # add_test() generates the module tests' *_cuda and *_xpu variants into this
+    # class when an accelerator is present; those variants SkipTest on a machine
+    # without one. Tests that compare against the accelerator live in
+    # TestNNAccelerator.
 
     _do_cuda_memory_leak_check = True
     _do_cuda_non_default_stream = True
@@ -3146,179 +3147,6 @@ tensor(..., device='meta', size=(1,), requires_grad=True)""")
             with self.assertRaisesRegex(ValueError, error_msg):
                 rnn = getattr(nn, mode)(30, 20, 2, proj_size=10)
 
-    @unittest.skipIf(not TEST_CUDNN, "needs cudnn")
-    @set_default_dtype(torch.double)
-    def test_RNN_dropout(self):
-        # checking the assumption that cuDNN sticks dropout in between
-        # RNN layers
-        for p in (0, 0.276, 0.731, 1):
-            for train in (True, False):
-                for cuda in (True, False):
-                    rnn = nn.RNN(10, 1000, 2, bias=False, dropout=p, nonlinearity='relu')
-                    if cuda:
-                        rnn.cuda()
-
-                    if train:
-                        rnn.train()
-                    else:
-                        rnn.eval()
-                    rnn.weight_ih_l0.data.fill_(1)
-                    rnn.weight_hh_l0.data.fill_(1)
-                    rnn.weight_ih_l1.data.fill_(1)
-                    rnn.weight_hh_l1.data.fill_(1)
-                    input = torch.ones(1, 1, 10)
-                    hx = torch.zeros(2, 1, 1000)
-                    if cuda:
-                        input = input.cuda()
-                        hx = hx.cuda()
-
-                    output, hy = rnn(input, hx)
-                    self.assertEqual(output.data.min(), output.data.max())
-                    output_val = output.data[0][0][0]
-                    if p == 0 or not train:
-                        self.assertEqual(output_val, 10000)
-                    elif p == 1:
-                        self.assertEqual(output_val, 0)
-                    else:
-                        self.assertGreater(output_val, 8000)
-                        self.assertLess(output_val, 12000)
-                        denorm_mod = (output_val * (1 - p)) % 10
-                        self.assertLess(min(denorm_mod, 10 - denorm_mod), 1e-2)
-
-                    self.assertEqual(hy[0].data.min(), hy[0].data.max())
-                    self.assertEqual(hy[1].data.min(), hy[1].data.max())
-                    self.assertEqual(hy.data[0][0][0], 10)
-                    self.assertEqual(hy.data[1][0][0], output_val)
-
-    @unittest.skipIf(not TEST_CUDNN, "needs cudnn")
-    @set_default_dtype(torch.double)
-    def test_error_RNN_seq_len_zero(self):
-        # checking error message when RNN has seq_len = 0
-        for module in (nn.RNN, nn.LSTM, nn.GRU):
-            for bidirectional in [True, False]:
-                for device in get_all_device_types():
-                    input = torch.ones(0, 10, 5)
-                    rnn = module(5, 6, bidirectional=bidirectional)
-                    if device == 'cuda':
-                        rnn.cuda()
-                        input = input.cuda()
-
-                    with self.assertRaisesRegex(RuntimeError, "Expected sequence length to be larger than 0 in RNN"):
-                        rnn(input)
-
-    @unittest.skipIf(not TEST_CUDNN, "needs cudnn")
-    def test_RNN_dropout_state(self):
-        for p in (0, 0.1234):
-            for train in (True, False):
-                for cuda in (True, False):
-                    rnn = nn.RNN(100, 100, 2, bias=False, dropout=p, nonlinearity='relu')
-                    if cuda:
-                        rnn.cuda()
-
-                    if train:
-                        rnn.train()
-                    else:
-                        rnn.eval()
-                    input = torch.rand(1, 1, 100)
-                    hx = torch.rand(2, 1, 100)
-                    if cuda:
-                        input = input.cuda()
-                        hx = hx.cuda()
-
-                    output1, hy1 = rnn(input, hx)
-                    output2, hy2 = rnn(input, hx)
-
-                    buf = io.BytesIO()
-                    rnn_pickle = torch.save(rnn, buf)
-                    buf.seek(0)
-                    # weights_only=False as this is legacy code that saves the model
-                    rnn2 = torch.load(buf, weights_only=False)
-                    rnn2.flatten_parameters()
-                    output3, hy3 = rnn2(input, hx)
-
-                    if p == 0 or not train:
-                        self.assertEqual(output1, output2)
-                        self.assertEqual(output1, output3)
-                        self.assertEqual(hy1, hy2)
-                        self.assertEqual(hy1, hy3)
-                    else:
-                        self.assertNotEqual(output1, output2)
-                        self.assertNotEqual(output1, output3)
-                        self.assertNotEqual(hy1, hy2)
-                        self.assertNotEqual(hy1, hy3)
-
-    @unittest.skipIf(not TEST_CUDNN, "needs cudnn")
-    @set_default_dtype(torch.double)
-    def test_RNN_change_dropout(self):
-        for train, cuda in product((True, False), repeat=2):
-            rnn = nn.RNN(100, 100, 2, dropout=0, nonlinearity='relu')
-            input = torch.rand(3, 2, 100)
-            if cuda:
-                input.data = input.data.cuda()
-                rnn.cuda()
-
-            if train:
-                rnn.train()
-            else:
-                rnn.eval()
-
-            prev_output = None
-            for p in (0, 0.5, 0, 0.7, 0.2, 1, 0.2, 0):
-                rnn.dropout = p
-                output1, hy1 = rnn(input)
-                output2, hy2 = rnn(input)
-
-                if p == 0 or p == 1 or not train:
-                    self.assertEqual(output1, output2)
-                    self.assertEqual(hy1, hy2)
-                else:
-                    self.assertNotEqual(output1, output2)
-                    self.assertNotEqual(hy1, hy2)
-
-                if prev_output is not None:
-                    if not train:
-                        self.assertEqual(output1.data, prev_output)
-                        self.assertEqual(output2.data, prev_output)
-                    else:
-                        self.assertNotEqual(output1.data, prev_output)
-                        self.assertNotEqual(output2.data, prev_output)
-                prev_output = output1.data
-
-    @unittest.skipIf(not TEST_CUDA, "CUDA not available")
-    def test_RNN_dropout_gradients(self):
-        # Regression test for ROCm/ROCm#6339: a multi-layer GRU with dropout set
-        # via the module parameter (which routes through the fused cuDNN/MIOpen
-        # dropout path) must produce a fresh mask each training step and must not
-        # zero the input-to-hidden gradients. A prior MIOpen bug reused a single
-        # all-drop mask, which zeroed weight_ih_l* gradients and stalled training.
-        torch.manual_seed(0)
-        rnn = nn.GRU(16, 32, num_layers=2, dropout=0.5).cuda()
-        rnn.train()
-        input = torch.randn(7, 4, 16, device="cuda")
-        target = torch.randn(7, 4, 32, device="cuda")
-
-        # Consecutive training forwards on the same input must differ (dropout is
-        # actually stochastic across steps, not a fixed mask). Compare multiple
-        # consecutive pairs: under the original bug the first forward generated a
-        # real mask and only later steps repeated the fixed all-drop mask, so
-        # out1 != out2 held even on broken code while out2 == out3 exposed it.
-        out1, _ = rnn(input)
-        out2, _ = rnn(input)
-        out3, _ = rnn(input)
-        self.assertNotEqual(out1, out2)
-        self.assertNotEqual(out2, out3)
-        self.assertNotEqual(out1, out3)
-
-        # After a backward, the input-to-hidden gradients of the dropped layer
-        # must not be entirely zero.
-        rnn.zero_grad()
-        out, _ = rnn(input)
-        (out - target).pow(2).mean().backward()
-        for name, param in rnn.named_parameters():
-            if name.startswith("weight_ih"):
-                self.assertIsNotNone(param.grad)
-                self.assertGreater(param.grad.abs().sum().item(), 0.0)
-
     def test_inplace_thnn(self):
         modules = [nn.ReLU, nn.ELU, nn.SELU, nn.CELU, nn.RReLU]
         for mod in modules:
@@ -3931,63 +3759,6 @@ tensor(..., device='meta', size=(1,), requires_grad=True)""")
         helper(self, torch.bfloat16)
         helper(self, torch.float16)
 
-    @unittest.skipIf(not TEST_CUDA, "CUDA unavailable")
-    @unittest.skipIf(not TEST_CUDNN, "needs cudnn")
-    def test_batchnorm_cudnn_nhwc(self):
-        def run_test(input, grad_output):
-            c = input.size(1)
-            mod = nn.BatchNorm2d(c).cuda().float()
-            mod.weight.data.uniform_()
-            mod.bias.data.uniform_()
-            ref_input = input.detach().clone().contiguous().requires_grad_(True)
-            ref_grad = grad.detach().clone().contiguous()
-            ref_mod = nn.BatchNorm2d(c).cuda().float()
-            ref_mod.load_state_dict(mod.state_dict())
-            out = mod(input)
-            out.backward(grad_output)
-            ref_out = ref_mod(ref_input)
-            ref_out.backward(ref_grad)
-            self.assertTrue(out.is_contiguous(memory_format=torch.channels_last))
-            self.assertTrue(ref_out.is_contiguous())
-            self.assertEqual(out, ref_out)
-            self.assertEqual(mod.weight.grad, ref_mod.weight.grad)
-            self.assertEqual(mod.bias.grad, ref_mod.bias.grad)
-            self.assertEqual(input.grad, ref_input.grad)
-
-        input = torch.randint(1, 10, (4, 8, 2, 2), dtype=torch.float32, device="cuda")
-        input = input.contiguous(memory_format=torch.channels_last).detach().requires_grad_()
-
-        grad = torch.randint(1, 10, (4, 8, 2, 2), dtype=torch.float32, device="cuda")
-        grad = grad.contiguous(memory_format=torch.channels_last)
-        run_test(input, grad)
-        # see #42588, grad is channels_last contiguous, but grad.suggest_memory_format (rightly) return "contiguous"
-        # not channels_last
-        input = torch.randint(1, 10, (2, 8, 8, 1), dtype=torch.float32, device="cuda")
-        input = input.contiguous(memory_format=torch.channels_last).detach().requires_grad_()
-        grad = torch.randint(1, 10, (2, 8, 8, 1), dtype=torch.float32, device="cuda")
-        grad = grad.permute(0, 2, 1, 3)
-        run_test(input, grad)
-
-    @unittest.skipIf(not TEST_CUDA, "CUDA unavailable")
-    def test_batchnorm_cudnn_half(self):
-        # THNN
-        input = torch.randint(1, 10, (2, 3, 2, 2), dtype=torch.half, device="cuda", requires_grad=True)
-        m = nn.BatchNorm2d(3).half().cuda()
-        thnn_output = m(input)
-        thnn_output.sum().backward()
-        thnn_input_grad = input.grad.data.clone()
-        self.assertEqualTypeString(thnn_output, input)
-        # cuDNN
-        if TEST_CUDNN:
-            input.grad = None
-            m = m.float()
-            cudnn_output = m(input)
-            cudnn_output.sum().backward()
-            cudnn_input_grad = input.grad.data.clone()
-            self.assertEqualTypeString(cudnn_output, input)
-            self.assertEqual(cudnn_output, thnn_output)
-            self.assertEqual(cudnn_input_grad, thnn_input_grad, atol=1e-3, rtol=0)
-
     def test_batchnorm_raises_error_if_less_than_one_value_per_channel(self):
         x = torch.rand(10)[None, :, None]
         with self.assertRaises(ValueError):
@@ -4375,369 +4146,6 @@ tensor(..., device='meta', size=(1,), requires_grad=True)""")
             F.affine_grid(theta, torch.Size([1, 1, 2, 2, 2, 2]), align_corners=False)
 
     @set_default_dtype(torch.double)
-    def test_grid_sample(self):
-        # Backward pass of native C++ and CUDA kernels branch depending on whether input requires gradient,
-        # so we test both cases.
-        def test(N, C, H, W, mode, padding_mode, align_corners, input_requires_grad):
-            def test_shape(N, C, IH, IW, H, W, mode, padding_mode, align_corners):
-                for grid_dim_contig_order in [(0, 1, 2, 3), (0, 3, 1, 2), (3, 0, 1, 2), (0, 2, 1, 3)]:
-                    # grid_dim_contig_order specifies the dimension order that can
-                    # make grid to be contiguous.
-                    # i.e., grid.permute(grid_dim_contig_order) is contiguous.
-                    # e.g., with grid_dim_contig_order=[0, 3, 1, 2], grid should be
-                    #       initialized with contiguous tensor of shape [N, 2, H, W]
-                    #       and permuted to [N, H, W, 2] afterwards.
-                    grid_shape = [N, H, W, 2]
-                    grid_init_shape = [grid_shape[d] for d in grid_dim_contig_order]
-                    grid_fwd_permute = [None, None, None, None]
-                    for i, d in enumerate(grid_dim_contig_order):
-                        grid_fwd_permute[d] = i
-
-                    def get_grid(device='cpu', data=None):
-                        if data is not None:
-                            if list(data.shape) != grid_shape:
-                                raise AssertionError(f"data.shape mismatch: {list(data.shape)} != {grid_shape}")
-                            data = data.permute(grid_dim_contig_order).to(device)
-                        else:
-                            data = torch.randn(grid_init_shape, device=device)
-                        grid = data.permute(grid_fwd_permute)
-                        if not grid.permute(grid_dim_contig_order).is_contiguous():
-                            raise AssertionError("expected grid to be contiguous after permute")
-                        return grid
-
-                    input_cpu = torch.randn(C, N, IH, IW).transpose(0, 1).requires_grad_(input_requires_grad)
-                    grid_cpu = get_grid().requires_grad_()
-                    out_cpu = F.grid_sample(input_cpu, grid_cpu, mode=mode, padding_mode=padding_mode,
-                                            align_corners=align_corners)
-                    self.assertTrue(out_cpu.size() == torch.Size([N, C, H, W]))
-
-                    gradients = torch.randn_like(out_cpu)
-                    out_cpu.backward(gradients)
-
-
-                    # Compare against unvectorized CPU fallback
-
-                    # NOTE [ grid_sample CPU fallback ]
-                    # grid_sample uses AVX for 2d images, but that requires 32-bit indexing for
-                    # 32-bit floats. So we also have a fallback that is used only for float tensors
-                    # requiring 64-bit indexing. That requires too much memory to run on CI, so we
-                    # also export the fallback and test it here to ensure feature parity with
-                    # the vectorized version.
-                    input_fallback = input_cpu.float().detach_().requires_grad_()
-                    grid_fallback = grid_cpu.float().detach_().requires_grad_()
-                    out_fallback = torch._grid_sampler_2d_cpu_fallback(
-                        input_fallback, grid_fallback,
-                        F.GRID_SAMPLE_INTERPOLATION_MODES[mode],
-                        F.GRID_SAMPLE_PADDING_MODES[padding_mode],
-                        align_corners)
-                    self.assertEqual(out_fallback, out_cpu.float(), atol=1e-5, rtol=5e-5)
-
-                    out_fallback.backward(gradients.float())
-                    if input_requires_grad:
-                        self.assertEqual(input_fallback.grad, input_cpu.grad.float(), atol=1e-4, rtol=5e-5)
-                    self.assertEqual(grid_fallback.grad, grid_cpu.grad.float(), atol=1e-4, rtol=5e-5)
-
-                    if TEST_CUDA:
-                        input_cuda = input_cpu.detach().transpose(0, 1).cuda().transpose(0, 1).requires_grad_(input_requires_grad)
-                        grid_cuda = get_grid('cuda', grid_cpu.detach()).requires_grad_()
-                        out_cuda = F.grid_sample(input_cuda, grid_cuda, mode=mode, padding_mode=padding_mode,
-                                                 align_corners=align_corners)
-                        self.assertEqual(out_cpu, out_cuda)
-
-                        out_cuda.backward(gradients.cuda())
-                        if input_requires_grad:
-                            self.assertEqual(input_cpu.grad, input_cuda.grad)
-                        self.assertEqual(grid_cpu.grad, grid_cuda.grad, atol=5e-5, rtol=0)
-
-                        # check that zero-dimensional input strides don't error out
-                        base_input = torch.randn(N, C, 1, IW)
-                        input_cpu = base_input.expand_as(input_cuda).requires_grad_(input_requires_grad)
-                        out_cpu = F.grid_sample(input_cpu, grid_cpu, mode=mode, padding_mode=padding_mode,
-                                                align_corners=align_corners)
-
-                        input_cuda = base_input.cuda().expand_as(input_cuda).requires_grad_(input_requires_grad)
-                        out_cuda = F.grid_sample(input_cuda, grid_cuda, mode=mode, padding_mode=padding_mode,
-                                                 align_corners=align_corners)
-                        self.assertEqual(out_cpu, out_cuda)
-
-            # test same size output
-            test_shape(N, C, H, W, H, W, mode, padding_mode, align_corners)
-
-            # test larger output
-            N = random.randint(2, 8)
-            C = random.randint(2, 8)
-            IH = random.randint(2, 8)
-            IW = random.randint(2, 8)
-            H = random.randint(IH + 1, 12)
-            W = random.randint(IW + 1, 12)
-            test_shape(N, C, IH, IW, H, W, mode, padding_mode, align_corners)
-
-            # test smaller output
-            N = random.randint(2, 8)
-            C = random.randint(2, 8)
-            IH = random.randint(2, 8)
-            IW = random.randint(2, 8)
-            H = random.randint(2, IH)
-            W = random.randint(2, IW)
-            test_shape(N, C, IH, IW, H, W, mode, padding_mode, align_corners)
-
-            # test 1x1 inpput
-            N = random.randint(2, 8)
-            C = random.randint(2, 8)
-            IH = 1
-            IW = 1
-            H = random.randint(2, 5)
-            W = random.randint(2, 5)
-            test_shape(N, C, IH, IW, H, W, mode, padding_mode, align_corners)
-
-            # testing empty grid
-            N = random.randint(2, 8)
-            C = random.randint(2, 8)
-            IH = random.randint(2, 8)
-            IW = random.randint(2, 8)
-            W = random.randint(3, IW + 2)
-            test_shape(N, C, IH, IW, 0, W, mode, padding_mode, align_corners)
-
-            # testing empty channel
-            N = random.randint(2, 8)
-            IH = random.randint(2, 8)
-            IW = random.randint(2, 8)
-            H = random.randint(3, IH + 2)
-            W = random.randint(3, IW + 2)
-            test_shape(N, 0, IH, IW, H, W, mode, padding_mode, align_corners)
-
-            # testing empty batch
-            C = random.randint(2, 8)
-            IH = random.randint(2, 8)
-            IW = random.randint(2, 8)
-            H = random.randint(3, IH + 2)
-            W = random.randint(3, IW + 2)
-            test_shape(0, C, IH, IW, H, W, mode, padding_mode, align_corners)
-
-        for mode in ('bilinear', 'nearest', 'bicubic'):
-            for padding_mode in ('zeros', 'border', 'reflection'):
-                for align_corners in (True, False):
-                    # test known input on CPU
-                    input = torch.arange(1., 11).view(1, 1, 2, 5)
-                    grid = torch.tensor(
-                        [[[-0.9, -4.1], [0, 0.2000], [1, -1], [-0.333, 1e-6], [0.5, 1.0]],
-                         [[-1.0, -0.5], [0, 0.3333], [1, -1], [-0.200, 1e-6], [1.5, 0.5]]]).view(1, 2, 5, 2)
-                    if mode == 'bilinear':
-                        if padding_mode == 'zeros':
-                            if align_corners:
-                                groundtruth = torch.tensor(
-                                    [[0.0000, 6.0000000000, 5.0000, 4.8340, 9.0000],
-                                     [2.2500, 6.3332500450, 5.0000, 5.1000, 0.0000]]).view(1, 1, 2, 5)
-                            else:
-                                groundtruth = torch.tensor(
-                                    [[0.0000, 6.5000000000, 1.2500, 4.6675000191, 4.6250],
-                                     [0.5000, 7.1665000916, 1.2500, 5.0000000000, 0.0000]]).view(1, 1, 2, 5)
-                        elif padding_mode == 'border':
-                            if align_corners:
-                                groundtruth = torch.tensor(
-                                    [[1.2000, 6.0000000000, 5.0000, 4.8340, 9.0000],
-                                     [2.2500, 6.3332500450, 5.0000, 5.1000, 8.7500]]).view(1, 1, 2, 5)
-                            else:
-                                groundtruth = torch.tensor(
-                                    [[1.0000, 6.5000000000, 5.0000, 4.6675000191, 9.2500],
-                                     [1.0000, 7.1665000916, 5.0000, 5.0000000000, 10.0000]]).view(1, 1, 2, 5)
-                        elif padding_mode == 'reflection':
-                            if align_corners:
-                                groundtruth = torch.tensor(
-                                    [[3.4500, 6.0000000000, 5.0000, 4.8340, 9.0000],
-                                     [2.2500, 6.3332500450, 5.0000, 5.1000, 7.7500]]).view(1, 1, 2, 5)
-                            else:
-                                groundtruth = torch.tensor(
-                                    [[3.0000004768, 6.5000000000, 5.0000, 4.6675000191, 9.2500],
-                                     [1.0000000000, 7.1665000916, 5.0000, 5.0000000000, 9.2500]]).view(1, 1, 2, 5)
-                        else:
-                            raise AssertionError(f"missing groundtruth test for padding mode '{padding_mode}'")
-                    elif mode == 'nearest':
-                        if padding_mode == 'zeros':
-                            if align_corners:
-                                groundtruth = torch.tensor(
-                                    [[0., 8., 5., 7., 9.],
-                                     [1., 8., 5., 8., 0.]]).view(1, 1, 2, 5)
-                            else:
-                                groundtruth = torch.tensor(
-                                    [[0., 8., 5., 7., 0.],
-                                     [1., 8., 5., 8., 0.]]).view(1, 1, 2, 5)
-                        elif padding_mode == 'border':
-                            if align_corners:
-                                groundtruth = torch.tensor(
-                                    [[1., 8., 5., 7., 9.],
-                                     [1., 8., 5., 8., 10.]]).view(1, 1, 2, 5)
-                            else:
-                                groundtruth = torch.tensor(
-                                    [[1., 8., 5., 7., 9.],
-                                     [1., 8., 5., 8., 10.]]).view(1, 1, 2, 5)
-                        elif padding_mode == 'reflection':
-                            if align_corners:
-                                groundtruth = torch.tensor(
-                                    [[1., 8., 5., 7., 9.],
-                                     [1., 8., 5., 8., 9.]]).view(1, 1, 2, 5)
-                            else:
-                                groundtruth = torch.tensor(
-                                    [[1., 8., 5., 7., 9.],
-                                     [1., 8., 5., 8., 9.]]).view(1, 1, 2, 5)
-                        else:
-                            raise AssertionError(f"missing groundtruth test for padding mode '{padding_mode}'")
-                    elif mode == 'bicubic':
-                        if padding_mode == 'zeros':
-                            if align_corners:
-                                groundtruth = torch.tensor(
-                                    [[-0.10424726, 7.1400003, 5.0000, 5.7842274, 9.0000],
-                                     [2.4492188, 7.4814040, 5.0000, 6.0277520, 0.0000]]).view(1, 1, 2, 5)
-                            else:
-                                groundtruth = torch.tensor(
-                                    [[0.00000, 7.6287503, 1.0625, 5.5977230, 5.3270264],
-                                     [0.40625, 8.0288770, 1.0625, 5.9375067, -0.3515625]]).view(1, 1, 2, 5)
-                        elif padding_mode == 'border':
-                            if align_corners:
-                                groundtruth = torch.tensor(
-                                    [[1.1520010, 6.0599990, 5.0000, 4.870930, 9.0000000],
-                                     [2.1328125, 6.4258375, 5.0000, 5.076003, 8.8671875]]).view(1, 1, 2, 5)
-                            else:
-                                groundtruth = torch.tensor(
-                                    [[0.894531, 6.6050020, 4.625, 4.7138715, 9.800781],
-                                     [0.906250, 7.2822485, 4.625, 5.0000052, 10.00000]]).view(1, 1, 2, 5)
-                        elif padding_mode == 'reflection':
-                            if align_corners:
-                                groundtruth = torch.tensor(
-                                    [[3.1822524, 6.239998, 5.0000, 4.8709273, 9.00000],
-                                     [1.7812500, 6.703594, 5.0000, 5.0760007, 8.21875]]).view(1, 1, 2, 5)
-                            else:
-                                groundtruth = torch.tensor(
-                                    [[2.7993753, 6.6050020, 4.25, 4.7138715, 10.269531],
-                                     [0.8125000, 7.2822485, 4.25, 5.0000052, 9.332031]]).view(1, 1, 2, 5)
-                        else:
-                            raise AssertionError(f"missing groundtruth test for padding mode '{padding_mode}'")
-
-                    else:
-                        raise AssertionError(f"missing groundtruth test for interpolation mode '{mode}'")
-                    output = F.grid_sample(input, grid, mode=mode, padding_mode=padding_mode,
-                                           align_corners=align_corners)
-                    self.assertEqual(output, groundtruth, atol=1e-5, rtol=0,
-                                     msg=lambda msg: f"{msg}\ngroundtruth comparison failed for mode={mode}, "
-                                     f"padding_mode={padding_mode}")
-
-                    # See NOTE [ grid_sample CPU fallback ]
-                    output = torch._grid_sampler_2d_cpu_fallback(
-                        input.float(), grid.float(),
-                        F.GRID_SAMPLE_INTERPOLATION_MODES[mode],
-                        F.GRID_SAMPLE_PADDING_MODES[padding_mode],
-                        align_corners)
-                    self.assertEqual(output, groundtruth.float(), atol=1e-5, rtol=0)
-
-                    # explicit check for gradient edge cases
-                    input = torch.arange(0., 5).expand((1, 1, 5, 5))
-                    grid = torch.tensor(
-                        [[[1.0, 1.0], [1.0, -1.0], [0.8, 0.8], [0.8, -0.8]],
-                         [[-1.0, -1.0], [-1.0, 1.0], [-0.8, -0.8], [-0.8, 0.8]]]).view(1, 2, 4, 2).requires_grad_()
-                    if mode == 'bilinear':
-                        if padding_mode == 'zeros':
-                            if align_corners:
-                                groundtruth = torch.tensor(
-                                    [[[[-8., -8.], [-8., 0.], [2., 0.], [2., 0.]],
-                                      [[2., 0.], [2., 0.], [2., 0.], [2., 0.]]]]).view(1, 2, 4, 2)
-                            else:
-                                groundtruth = torch.tensor(
-                                    [[[[-5., -5.], [-5., 5.], [-10., -10.], [-10., 10.]],
-                                      [[0., 0.], [0., 0.], [0., 0.], [0., 0.]]]]).view(1, 2, 4, 2)
-                        elif padding_mode == 'border':
-                            if align_corners:
-                                groundtruth = torch.tensor(
-                                    [[[[-0., -0.], [-0., 0.], [2., 0.], [2., 0.]],
-                                      [[0., 0.], [0., 0.], [2., 0.], [2., 0.]]]]).view(1, 2, 4, 2)
-                            else:
-                                groundtruth = torch.tensor(
-                                    [[[[-0., -0.], [-0., 0.], [-0., -0.], [-0., 0.]],
-                                      [[0., 0.], [0., 0.], [0., 0.], [0., 0.]]]]).view(1, 2, 4, 2)
-                        elif padding_mode == 'reflection':
-                            if align_corners:
-                                groundtruth = torch.tensor(
-                                    [[[[-0., -0.], [-0., 0.], [2., 0.], [2., 0.]],
-                                      [[0., 0.], [0., 0.], [2., 0.], [2., 0.]]]]).view(1, 2, 4, 2)
-                            else:
-                                groundtruth = torch.tensor(
-                                    [[[[-0., -0.], [-0., 0.], [-0., -0.], [-0., 0.]],
-                                      [[0., 0.], [0., 0.], [0., 0.], [0., 0.]]]]).view(1, 2, 4, 2)
-                        else:
-                            raise AssertionError(f"missing gradient groundtruth test for padding mode '{padding_mode}'")
-                    elif mode == 'nearest':
-                        groundtruth = torch.tensor(
-                            [[[[-0., -0.], [-0., 0.], [-0., -0.], [-0., 0.]],
-                              [[0., 0.], [0., 0.], [0., 0.], [0., 0.]]]]).view(1, 2, 4, 2)
-                    elif mode == 'bicubic':
-                        if padding_mode == 'zeros':
-                            if align_corners:
-                                groundtruth = torch.tensor(
-                                    [[[[-4.5, -6.], [-4.5, 6.], [2.725679, 0.740878], [2.725679, -0.740878]],
-                                      [[1.5, 0.], [1.5, 0.], [1.927921, -0.05688], [1.927921, 0.05688]]]]).view(1, 2, 4, 2)
-                            else:
-                                groundtruth = torch.tensor(
-                                    [[[[-5.859375, -5.888672], [-5.859375, 5.888672], [-5.6250, -7.5000], [-5.6250, 7.5000]],
-                                      [[-0.234375, -0.263672], [-0.234375, 0.263672], [1.8750, 0.], [1.8750, 0.]]]]
-                                ).view(1, 2, 4, 2)
-                        elif padding_mode == 'border':
-                            if align_corners:
-                                groundtruth = torch.tensor(
-                                    [[[[1.5, 0.], [1.5, 0.], [1.74, 0.], [1.74, 0.]],
-                                      [[1.5, 0.], [1.5, 0.], [1.74, 0.], [1.74, 0.]]]]).view(1, 2, 4, 2)
-                            else:
-                                groundtruth = torch.tensor(
-                                    [[[[-0.46875, 0.], [-0.46875, 0.], [1.8750, 0.], [1.8750, 0.]],
-                                      [[-0.46875, 0.], [-0.46875, 0.], [1.8750, 0.], [1.8750, 0.]]]]).view(1, 2, 4, 2)
-                        elif padding_mode == 'reflection':
-                            if align_corners:
-                                groundtruth = torch.tensor(
-                                    [[[[0., 0.], [0., 0.], [1.92, 0.], [1.92, 0.]],
-                                      [[0., 0.], [0., 0.], [1.92, 0.], [1.92, 0.]]]]).view(1, 2, 4, 2)
-                            else:
-                                groundtruth = torch.tensor(
-                                    [[[[0., 0.], [0., 0.], [1.875, 0.], [1.875, 0.]],
-                                      [[0., 0.], [0., 0.], [1.875, 0.], [1.875, 0.]]]]).view(1, 2, 4, 2)
-                        else:
-                            raise AssertionError(f"missing gradient groundtruth test for padding mode '{padding_mode}'")
-                    else:
-                        raise AssertionError(f"missing gradient groundtruth test for interpolation mode '{mode}'")
-                    for input_requires_grad in [False, True]:
-                        input = input.requires_grad_(input_requires_grad)
-                        F.grid_sample(input, grid, mode=mode, padding_mode=padding_mode,
-                                      align_corners=align_corners).sum().backward()
-                        self.assertEqual(grid.grad, groundtruth, atol=1e-5, rtol=0,
-                                         msg=lambda msg: f"{msg}\ngradient groundtruth comparison failed for mode={mode}, "
-                                         f"padding_mode={padding_mode}, input_requires_grad={input_requires_grad}")
-                        grid.grad.zero_()
-
-                    # See NOTE [ grid_sample CPU fallback ]
-                    torch._grid_sampler_2d_cpu_fallback(
-                        input.float(), grid.float(),
-                        F.GRID_SAMPLE_INTERPOLATION_MODES[mode],
-                        F.GRID_SAMPLE_PADDING_MODES[padding_mode],
-                        align_corners).sum().backward()
-                    self.assertEqual(grid.grad, groundtruth, atol=1e-5, rtol=0)
-
-                    # do gradcheck
-                    N = random.randint(2, 8)
-                    C = random.randint(2, 6)
-                    H = random.randint(2, 8)
-                    W = random.randint(2, 8)
-                    input = torch.randn(N, C, H, W, requires_grad=True)
-                    grid = torch.randn(N, H, W, 2, requires_grad=True)
-
-                    for input_requires_grad in [False, True]:
-                        input.requires_grad_(input_requires_grad)
-                        self.assertTrue(gradcheck(
-                            lambda inp, grd: F.grid_sample(inp, grd, mode=mode, padding_mode=padding_mode,
-                                                           align_corners=align_corners),
-                            (input, grid)))
-                        test(N, C, H, W, mode, padding_mode, align_corners, input_requires_grad)
-                        if TEST_CUDNN:
-                            with cudnn.flags(enabled=False):
-                                test(N, C, H, W, mode, padding_mode, align_corners, input_requires_grad)
-
-    @set_default_dtype(torch.double)
     def test_grid_sample_3d_gradcheck(self):
         for mode in ('bilinear', 'nearest', 'bicubic'):
             for padding_mode in ('zeros', 'border', 'reflection'):
@@ -4759,108 +4167,6 @@ tensor(..., device='meta', size=(1,), requires_grad=True)""")
                         lambda grid: F.grid_sample(input, grid, mode=mode, padding_mode=padding_mode,
                                                    align_corners=align_corners),
                         (grid,)))
-
-    @set_default_dtype(torch.double)
-    def test_affine_grid(self):
-        # test known input on CPU
-        input = torch.arange(1., 7).view(1, 2, 3)
-        output = F.affine_grid(input, torch.Size([1, 1, 2, 2]), align_corners=True)
-        groundtruth = torch.tensor(
-            [[[0., -3.], [2., 5.]], [[4., 7.], [6., 15.]]]).view(1, 2, 2, 2)
-        self.assertEqual(output, groundtruth)
-        output = F.affine_grid(input, torch.Size([1, 1, 2, 2]), align_corners=False)
-        groundtruth = torch.tensor(
-            [[[1.5, 1.5], [2.5, 5.5]], [[3.5, 6.5], [4.5, 10.5]]]).view(1, 2, 2, 2)
-        self.assertEqual(output, groundtruth)
-
-        for align_corners in (True, False):
-            # do gradcheck
-            N = random.randint(1, 8)
-            C = random.randint(1, 8)
-            H = random.randint(1, 8)
-            W = random.randint(1, 8)
-            sz = torch.Size([N, C, H, W])
-            inp = torch.randn(N, 2, 3, requires_grad=True)
-            with warnings.catch_warnings(record=True):
-                warnings.simplefilter("always")  # python2 requires this so other tests can trigger
-                self.assertTrue(gradcheck(
-                    lambda inp: F.affine_grid(inp, sz, align_corners=align_corners),
-                    (inp,), check_forward_ad=True))
-
-        # test CPU against CUDA
-        if TEST_CUDA:
-            N = random.randint(1, 8)
-            C = random.randint(1, 8)
-            H = random.randint(1, 8)
-            W = random.randint(1, 8)
-            sz = torch.Size([N, C, H, W])
-            for align_corners in (True, False):
-                input_cpu = torch.randn(N, 2, 3, requires_grad=True)
-                with warnings.catch_warnings(record=True):
-                    warnings.simplefilter("always")  # python2 requires this so other tests can trigger
-                    out_cpu = F.affine_grid(input_cpu, sz, align_corners=align_corners)
-                gradients = torch.randn(out_cpu.size())
-                out_cpu.backward(gradients)
-                input_gpu = input_cpu.detach().cuda().requires_grad_()
-                with warnings.catch_warnings(record=True):
-                    warnings.simplefilter("always")  # python2 requires this so other tests can trigger
-                    out_cuda = F.affine_grid(input_gpu, sz, align_corners=align_corners)
-                out_cuda.backward(gradients.cuda())
-                self.assertEqual(out_cpu, out_cuda)
-                self.assertEqual(input_cpu.grad, input_gpu.grad)
-
-    @set_default_dtype(torch.double)
-    def test_affine_grid_3d(self):
-        # test known input on CPU
-        input = torch.arange(1., 13).view(1, 3, 4)
-        output = F.affine_grid(input, torch.Size([1, 1, 2, 2, 2]), align_corners=True)
-        groundtruth = torch.tensor(
-            [[[[[-2., -10., -18.], [0., 0., 0.]], [[2., 2., 2.], [4., 12., 20.]]],
-              [[[4., 4., 4.], [6., 14., 22.]], [[8., 16., 24.], [10., 26., 42.]]]]]).view(1, 2, 2, 2, 3)
-        self.assertEqual(output, groundtruth)
-        output = F.affine_grid(input, torch.Size([1, 1, 2, 2, 2]), align_corners=False)
-        groundtruth = torch.tensor(
-            [[[[[1., -1., -3.], [2., 4., 6.]], [[3., 5., 7.], [4., 10., 16.]]],
-              [[[4., 6., 8.], [5., 11., 17.]], [[6., 12., 18.], [7., 17., 27.]]]]]).view(1, 2, 2, 2, 3)
-        self.assertEqual(output, groundtruth)
-
-        for align_corners in (True, False):
-            # do gradcheck
-            N = random.randint(1, 8)
-            C = random.randint(1, 8)
-            D = random.randint(1, 8)
-            H = random.randint(1, 8)
-            W = random.randint(1, 8)
-            sz = torch.Size([N, C, D, H, W])
-            inp = torch.randn(N, 3, 4, requires_grad=True)
-            with warnings.catch_warnings(record=True):
-                warnings.simplefilter("always")  # python2 requires this so other tests can trigger
-                self.assertTrue(gradcheck(
-                    lambda inp: F.affine_grid(inp, sz, align_corners=align_corners),
-                    (inp,), check_forward_ad=True))
-
-        # test CPU against CUDA
-        if TEST_CUDA:
-            N = random.randint(1, 8)
-            C = random.randint(1, 8)
-            D = random.randint(1, 8)
-            H = random.randint(1, 8)
-            W = random.randint(1, 8)
-            sz = torch.Size([N, C, D, H, W])
-            for align_corners in (True, False):
-                input_cpu = torch.randn(N, 3, 4, requires_grad=True)
-                with warnings.catch_warnings(record=True):
-                    warnings.simplefilter("always")  # python2 requires this so other tests can trigger
-                    out_cpu = F.affine_grid(input_cpu, sz, align_corners=align_corners)
-                gradients = torch.randn(out_cpu.size())
-                out_cpu.backward(gradients)
-                input_gpu = input_cpu.detach().cuda().requires_grad_()
-                with warnings.catch_warnings(record=True):
-                    warnings.simplefilter("always")  # python2 requires this so other tests can trigger
-                    out_cuda = F.affine_grid(input_gpu, sz, align_corners=align_corners)
-                out_cuda.backward(gradients.cuda())
-                self.assertEqual(out_cpu, out_cuda)
-                self.assertEqual(input_cpu.grad, input_gpu.grad)
 
     def test_channel_shuffle_return_alias_of_self(self):
         # gh-76616: nn.ChannelShuffle will return alias of self with an empty input tensor
@@ -4939,53 +4245,6 @@ tensor(..., device='meta', size=(1,), requires_grad=True)""")
             out_t_9 = m(in_t_9)
             out_t_5 = m(in_t_9[:, :, :5])
         self.assertEqual(out_t_9[:, :, :15], out_t_5)
-
-    @set_default_dtype(torch.double)
-    def test_upsampling_not_recompute_scale_factor(self):
-        # test output against known input: result must match opencv
-        in_t = torch.arange(8.).view(1, 2, 2, 2)
-        expected_out_t = torch.tensor(
-            [[[[-0.32725, -0.08843, 0.37933, 0.79744],
-              [0.15039, 0.38921, 0.85697, 1.27508],
-              [1.08591, 1.32473, 1.79249, 2.21060],
-              [1.92213, 2.16095, 2.62871, 3.04682]],
-
-             [[3.67275, 3.91157, 4.37933, 4.79744],
-              [4.15039, 4.38921, 4.85697, 5.27508],
-              [5.08591, 5.32473, 5.79249, 6.21060],
-              [5.92213, 6.16095, 6.62871, 7.04682]]]])
-        if IS_PPC:
-            # Both OpenCV and PyTorch give a slightly different result on PPC
-            expected_out_t = torch.tensor(
-                [[[[-0.32725, -0.08843, 0.37933, 0.79744],
-                  [0.15039, 0.38921, 0.85697, 1.27508],
-                  [1.08591, 1.32473, 1.79249, 2.21060],
-                  [1.92212, 2.16094, 2.62870, 3.04681]],
-
-                 [[3.67275, 3.91157, 4.37933, 4.79743],
-                  [4.15039, 4.38921, 4.85697, 5.27508],
-                  [5.08591, 5.32473, 5.79249, 6.21059],
-                  [5.92212, 6.16094, 6.62870, 7.04680]]]])
-        out_t = F.interpolate(in_t, scale_factor=2.3, mode='bicubic', align_corners=False, recompute_scale_factor=False)
-        torch.set_printoptions(precision=5)
-        self.assertEqual(out_t, expected_out_t, atol=1e-4, rtol=0)
-
-        device_list = ['cpu']
-        if TEST_CUDA:
-            device_list.append('cuda')
-
-        for align_corners in [True, False]:
-            kwargs = dict(mode='bicubic', align_corners=align_corners)
-            # test float scale factor up & downsampling
-            for device in device_list:
-                for scale_factor in [0.6, 1.6, 2.3]:
-                    in_t = torch.ones(2, 2, 2, 2).to(device)
-                    out_t = F.interpolate(in_t, scale_factor=scale_factor, **kwargs)
-                    out_size = int(math.floor(in_t.shape[-1] * scale_factor))
-                    self.assertEqual(torch.ones(2, 2, out_size, out_size), out_t.data, atol=1e-5, rtol=0)
-
-                    input = torch.randn(2, 2, 2, 2, requires_grad=True)
-                    gradcheck(lambda x: F.interpolate(x, out_size, **kwargs), [input])
 
     def test_upsamplingBilinear2d_spatial_invariance(self):
         m = nn.Upsample(scale_factor=3, mode='bilinear', align_corners=False)
@@ -5195,67 +4454,6 @@ tensor(..., device='meta', size=(1,), requires_grad=True)""")
                         )
 
                         libc.munmap(addr, total_size)
-
-    @set_default_dtype(torch.double)
-    def test_interpolate(self):
-        def _test_interpolate_non_integer_size_warning(in_t, out_size, dim, **kwargs):
-            test_sizes = [float(out_size),
-                          torch.tensor(out_size, dtype=torch.float)]
-            for size in test_sizes:
-                self.assertRaisesRegex(TypeError,
-                                       "(expected size to be one of int or).*",
-                                       F.interpolate, in_t, size=(size,) * dim, **kwargs)
-
-        def _test_interpolate_helper(in_t, scale_factor, layer):
-            out_size = int(math.floor(in_t.shape[-1] * scale_factor))
-            dim = len(in_t.shape) - 2
-            out_shape = [1, 1] + [out_size] * dim
-            with warnings.catch_warnings(record=True) as w:
-                out_t = layer(in_t)
-            self.assertEqual(torch.ones(out_shape), out_t)
-
-            self.assertEqual(
-                F.interpolate(in_t, (out_size,) * dim, **kwargs),
-                F.interpolate(in_t, scale_factor=scale_factor, **kwargs))
-            gradcheck(lambda x: F.interpolate(x, out_size, **kwargs), [in_t], nondet_tol=GRADCHECK_NONDET_TOL)
-            gradgradcheck(lambda x: F.interpolate(x, out_size, **kwargs), [in_t], nondet_tol=GRADCHECK_NONDET_TOL)
-            _test_interpolate_non_integer_size_warning(in_t, out_size, dim, **kwargs)
-
-        def _make_input(dim, device):
-            size = [1, 1]
-            size += [2] * dim
-            return torch.ones(size, requires_grad=True, device=device)
-
-        device_list = ['cpu']
-        if TEST_CUDA:
-            device_list.append('cuda')
-
-        for device in device_list:
-            for scale_factor in [0.5, 1.5, 2]:
-                for mode in ['nearest', 'area']:
-                    kwargs = dict(mode=mode)
-                    m = nn.Upsample(scale_factor=scale_factor, **kwargs).to(device)
-                    for input in [_make_input(1, device), _make_input(2, device), _make_input(3, device)]:
-                        _test_interpolate_helper(input, scale_factor, m)
-
-                for align_corners in [True, False]:
-                    kwargs = dict(mode='linear', align_corners=align_corners)
-                    m = nn.Upsample(scale_factor=scale_factor, **kwargs).to(device)
-                    _test_interpolate_helper(_make_input(1, device), scale_factor, m)
-
-                    kwargs = dict(mode='bilinear', align_corners=align_corners)
-                    m = nn.Upsample(scale_factor=scale_factor, **kwargs).to(device)
-                    _test_interpolate_helper(_make_input(2, device), scale_factor, m)
-
-                    kwargs = dict(mode='bicubic', align_corners=align_corners)
-
-                    def m(t):
-                        return F.interpolate(t, scale_factor=scale_factor, **kwargs).to(device)
-                    _test_interpolate_helper(_make_input(2, device), scale_factor, m)
-
-                    kwargs = dict(mode='trilinear', align_corners=align_corners)
-                    m = nn.Upsample(scale_factor=scale_factor, **kwargs).to(device)
-                    _test_interpolate_helper(_make_input(3, device), scale_factor, m)
 
     def test_linear_broadcasting(self):
         m = nn.Linear(5, 8)
@@ -5921,6 +5119,817 @@ tensor(..., device='meta', size=(1,), requires_grad=True)""")
             weights_channels_last,
             msg="Conv3d initialization is inconsistent between memory formats"
         )
+
+class TestNNAccelerator(NNTestCase):
+    hw_classification = HardwareClassification.CUDA
+
+    _do_cuda_memory_leak_check = True
+    _do_cuda_non_default_stream = True
+
+    @unittest.skipIf(not TEST_CUDNN, "needs cudnn")
+    @set_default_dtype(torch.double)
+    def test_RNN_dropout(self):
+        # checking the assumption that cuDNN sticks dropout in between
+        # RNN layers
+        for p in (0, 0.276, 0.731, 1):
+            for train in (True, False):
+                for cuda in (True, False):
+                    rnn = nn.RNN(10, 1000, 2, bias=False, dropout=p, nonlinearity='relu')
+                    if cuda:
+                        rnn.cuda()
+
+                    if train:
+                        rnn.train()
+                    else:
+                        rnn.eval()
+                    rnn.weight_ih_l0.data.fill_(1)
+                    rnn.weight_hh_l0.data.fill_(1)
+                    rnn.weight_ih_l1.data.fill_(1)
+                    rnn.weight_hh_l1.data.fill_(1)
+                    input = torch.ones(1, 1, 10)
+                    hx = torch.zeros(2, 1, 1000)
+                    if cuda:
+                        input = input.cuda()
+                        hx = hx.cuda()
+
+                    output, hy = rnn(input, hx)
+                    self.assertEqual(output.data.min(), output.data.max())
+                    output_val = output.data[0][0][0]
+                    if p == 0 or not train:
+                        self.assertEqual(output_val, 10000)
+                    elif p == 1:
+                        self.assertEqual(output_val, 0)
+                    else:
+                        self.assertGreater(output_val, 8000)
+                        self.assertLess(output_val, 12000)
+                        denorm_mod = (output_val * (1 - p)) % 10
+                        self.assertLess(min(denorm_mod, 10 - denorm_mod), 1e-2)
+
+                    self.assertEqual(hy[0].data.min(), hy[0].data.max())
+                    self.assertEqual(hy[1].data.min(), hy[1].data.max())
+                    self.assertEqual(hy.data[0][0][0], 10)
+                    self.assertEqual(hy.data[1][0][0], output_val)
+
+    @unittest.skipIf(not TEST_CUDNN, "needs cudnn")
+    @set_default_dtype(torch.double)
+    def test_error_RNN_seq_len_zero(self):
+        # checking error message when RNN has seq_len = 0
+        for module in (nn.RNN, nn.LSTM, nn.GRU):
+            for bidirectional in [True, False]:
+                for device in get_all_device_types():
+                    input = torch.ones(0, 10, 5)
+                    rnn = module(5, 6, bidirectional=bidirectional)
+                    if device == 'cuda':
+                        rnn.cuda()
+                        input = input.cuda()
+
+                    with self.assertRaisesRegex(RuntimeError, "Expected sequence length to be larger than 0 in RNN"):
+                        rnn(input)
+
+    @unittest.skipIf(not TEST_CUDNN, "needs cudnn")
+    def test_RNN_dropout_state(self):
+        for p in (0, 0.1234):
+            for train in (True, False):
+                for cuda in (True, False):
+                    rnn = nn.RNN(100, 100, 2, bias=False, dropout=p, nonlinearity='relu')
+                    if cuda:
+                        rnn.cuda()
+
+                    if train:
+                        rnn.train()
+                    else:
+                        rnn.eval()
+                    input = torch.rand(1, 1, 100)
+                    hx = torch.rand(2, 1, 100)
+                    if cuda:
+                        input = input.cuda()
+                        hx = hx.cuda()
+
+                    output1, hy1 = rnn(input, hx)
+                    output2, hy2 = rnn(input, hx)
+
+                    buf = io.BytesIO()
+                    rnn_pickle = torch.save(rnn, buf)
+                    buf.seek(0)
+                    # weights_only=False as this is legacy code that saves the model
+                    rnn2 = torch.load(buf, weights_only=False)
+                    rnn2.flatten_parameters()
+                    output3, hy3 = rnn2(input, hx)
+
+                    if p == 0 or not train:
+                        self.assertEqual(output1, output2)
+                        self.assertEqual(output1, output3)
+                        self.assertEqual(hy1, hy2)
+                        self.assertEqual(hy1, hy3)
+                    else:
+                        self.assertNotEqual(output1, output2)
+                        self.assertNotEqual(output1, output3)
+                        self.assertNotEqual(hy1, hy2)
+                        self.assertNotEqual(hy1, hy3)
+
+    @unittest.skipIf(not TEST_CUDNN, "needs cudnn")
+    @set_default_dtype(torch.double)
+    def test_RNN_change_dropout(self):
+        for train, cuda in product((True, False), repeat=2):
+            rnn = nn.RNN(100, 100, 2, dropout=0, nonlinearity='relu')
+            input = torch.rand(3, 2, 100)
+            if cuda:
+                input.data = input.data.cuda()
+                rnn.cuda()
+
+            if train:
+                rnn.train()
+            else:
+                rnn.eval()
+
+            prev_output = None
+            for p in (0, 0.5, 0, 0.7, 0.2, 1, 0.2, 0):
+                rnn.dropout = p
+                output1, hy1 = rnn(input)
+                output2, hy2 = rnn(input)
+
+                if p == 0 or p == 1 or not train:
+                    self.assertEqual(output1, output2)
+                    self.assertEqual(hy1, hy2)
+                else:
+                    self.assertNotEqual(output1, output2)
+                    self.assertNotEqual(hy1, hy2)
+
+                if prev_output is not None:
+                    if not train:
+                        self.assertEqual(output1.data, prev_output)
+                        self.assertEqual(output2.data, prev_output)
+                    else:
+                        self.assertNotEqual(output1.data, prev_output)
+                        self.assertNotEqual(output2.data, prev_output)
+                prev_output = output1.data
+
+    @unittest.skipIf(not TEST_CUDA, "CUDA not available")
+    def test_RNN_dropout_gradients(self):
+        # Regression test for ROCm/ROCm#6339: a multi-layer GRU with dropout set
+        # via the module parameter (which routes through the fused cuDNN/MIOpen
+        # dropout path) must produce a fresh mask each training step and must not
+        # zero the input-to-hidden gradients. A prior MIOpen bug reused a single
+        # all-drop mask, which zeroed weight_ih_l* gradients and stalled training.
+        torch.manual_seed(0)
+        rnn = nn.GRU(16, 32, num_layers=2, dropout=0.5).cuda()
+        rnn.train()
+        input = torch.randn(7, 4, 16, device="cuda")
+        target = torch.randn(7, 4, 32, device="cuda")
+
+        # Consecutive training forwards on the same input must differ (dropout is
+        # actually stochastic across steps, not a fixed mask). Compare multiple
+        # consecutive pairs: under the original bug the first forward generated a
+        # real mask and only later steps repeated the fixed all-drop mask, so
+        # out1 != out2 held even on broken code while out2 == out3 exposed it.
+        out1, _ = rnn(input)
+        out2, _ = rnn(input)
+        out3, _ = rnn(input)
+        self.assertNotEqual(out1, out2)
+        self.assertNotEqual(out2, out3)
+        self.assertNotEqual(out1, out3)
+
+        # After a backward, the input-to-hidden gradients of the dropped layer
+        # must not be entirely zero.
+        rnn.zero_grad()
+        out, _ = rnn(input)
+        (out - target).pow(2).mean().backward()
+        for name, param in rnn.named_parameters():
+            if name.startswith("weight_ih"):
+                self.assertIsNotNone(param.grad)
+                self.assertGreater(param.grad.abs().sum().item(), 0.0)
+
+    @unittest.skipIf(not TEST_CUDA, "CUDA unavailable")
+    @unittest.skipIf(not TEST_CUDNN, "needs cudnn")
+    def test_batchnorm_cudnn_nhwc(self):
+        def run_test(input, grad_output):
+            c = input.size(1)
+            mod = nn.BatchNorm2d(c).cuda().float()
+            mod.weight.data.uniform_()
+            mod.bias.data.uniform_()
+            ref_input = input.detach().clone().contiguous().requires_grad_(True)
+            ref_grad = grad.detach().clone().contiguous()
+            ref_mod = nn.BatchNorm2d(c).cuda().float()
+            ref_mod.load_state_dict(mod.state_dict())
+            out = mod(input)
+            out.backward(grad_output)
+            ref_out = ref_mod(ref_input)
+            ref_out.backward(ref_grad)
+            self.assertTrue(out.is_contiguous(memory_format=torch.channels_last))
+            self.assertTrue(ref_out.is_contiguous())
+            self.assertEqual(out, ref_out)
+            self.assertEqual(mod.weight.grad, ref_mod.weight.grad)
+            self.assertEqual(mod.bias.grad, ref_mod.bias.grad)
+            self.assertEqual(input.grad, ref_input.grad)
+
+        input = torch.randint(1, 10, (4, 8, 2, 2), dtype=torch.float32, device="cuda")
+        input = input.contiguous(memory_format=torch.channels_last).detach().requires_grad_()
+
+        grad = torch.randint(1, 10, (4, 8, 2, 2), dtype=torch.float32, device="cuda")
+        grad = grad.contiguous(memory_format=torch.channels_last)
+        run_test(input, grad)
+        # see #42588, grad is channels_last contiguous, but grad.suggest_memory_format (rightly) return "contiguous"
+        # not channels_last
+        input = torch.randint(1, 10, (2, 8, 8, 1), dtype=torch.float32, device="cuda")
+        input = input.contiguous(memory_format=torch.channels_last).detach().requires_grad_()
+        grad = torch.randint(1, 10, (2, 8, 8, 1), dtype=torch.float32, device="cuda")
+        grad = grad.permute(0, 2, 1, 3)
+        run_test(input, grad)
+
+    @unittest.skipIf(not TEST_CUDA, "CUDA unavailable")
+    def test_batchnorm_cudnn_half(self):
+        # THNN
+        input = torch.randint(1, 10, (2, 3, 2, 2), dtype=torch.half, device="cuda", requires_grad=True)
+        m = nn.BatchNorm2d(3).half().cuda()
+        thnn_output = m(input)
+        thnn_output.sum().backward()
+        thnn_input_grad = input.grad.data.clone()
+        self.assertEqualTypeString(thnn_output, input)
+        # cuDNN
+        if TEST_CUDNN:
+            input.grad = None
+            m = m.float()
+            cudnn_output = m(input)
+            cudnn_output.sum().backward()
+            cudnn_input_grad = input.grad.data.clone()
+            self.assertEqualTypeString(cudnn_output, input)
+            self.assertEqual(cudnn_output, thnn_output)
+            self.assertEqual(cudnn_input_grad, thnn_input_grad, atol=1e-3, rtol=0)
+
+    @set_default_dtype(torch.double)
+    def test_grid_sample(self):
+        # Backward pass of native C++ and CUDA kernels branch depending on whether input requires gradient,
+        # so we test both cases.
+        def test(N, C, H, W, mode, padding_mode, align_corners, input_requires_grad):
+            def test_shape(N, C, IH, IW, H, W, mode, padding_mode, align_corners):
+                for grid_dim_contig_order in [(0, 1, 2, 3), (0, 3, 1, 2), (3, 0, 1, 2), (0, 2, 1, 3)]:
+                    # grid_dim_contig_order specifies the dimension order that can
+                    # make grid to be contiguous.
+                    # i.e., grid.permute(grid_dim_contig_order) is contiguous.
+                    # e.g., with grid_dim_contig_order=[0, 3, 1, 2], grid should be
+                    #       initialized with contiguous tensor of shape [N, 2, H, W]
+                    #       and permuted to [N, H, W, 2] afterwards.
+                    grid_shape = [N, H, W, 2]
+                    grid_init_shape = [grid_shape[d] for d in grid_dim_contig_order]
+                    grid_fwd_permute = [None, None, None, None]
+                    for i, d in enumerate(grid_dim_contig_order):
+                        grid_fwd_permute[d] = i
+
+                    def get_grid(device='cpu', data=None):
+                        if data is not None:
+                            if list(data.shape) != grid_shape:
+                                raise AssertionError(f"data.shape mismatch: {list(data.shape)} != {grid_shape}")
+                            data = data.permute(grid_dim_contig_order).to(device)
+                        else:
+                            data = torch.randn(grid_init_shape, device=device)
+                        grid = data.permute(grid_fwd_permute)
+                        if not grid.permute(grid_dim_contig_order).is_contiguous():
+                            raise AssertionError("expected grid to be contiguous after permute")
+                        return grid
+
+                    input_cpu = torch.randn(C, N, IH, IW).transpose(0, 1).requires_grad_(input_requires_grad)
+                    grid_cpu = get_grid().requires_grad_()
+                    out_cpu = F.grid_sample(input_cpu, grid_cpu, mode=mode, padding_mode=padding_mode,
+                                            align_corners=align_corners)
+                    self.assertTrue(out_cpu.size() == torch.Size([N, C, H, W]))
+
+                    gradients = torch.randn_like(out_cpu)
+                    out_cpu.backward(gradients)
+
+
+                    # Compare against unvectorized CPU fallback
+
+                    # NOTE [ grid_sample CPU fallback ]
+                    # grid_sample uses AVX for 2d images, but that requires 32-bit indexing for
+                    # 32-bit floats. So we also have a fallback that is used only for float tensors
+                    # requiring 64-bit indexing. That requires too much memory to run on CI, so we
+                    # also export the fallback and test it here to ensure feature parity with
+                    # the vectorized version.
+                    input_fallback = input_cpu.float().detach_().requires_grad_()
+                    grid_fallback = grid_cpu.float().detach_().requires_grad_()
+                    out_fallback = torch._grid_sampler_2d_cpu_fallback(
+                        input_fallback, grid_fallback,
+                        F.GRID_SAMPLE_INTERPOLATION_MODES[mode],
+                        F.GRID_SAMPLE_PADDING_MODES[padding_mode],
+                        align_corners)
+                    self.assertEqual(out_fallback, out_cpu.float(), atol=1e-5, rtol=5e-5)
+
+                    out_fallback.backward(gradients.float())
+                    if input_requires_grad:
+                        self.assertEqual(input_fallback.grad, input_cpu.grad.float(), atol=1e-4, rtol=5e-5)
+                    self.assertEqual(grid_fallback.grad, grid_cpu.grad.float(), atol=1e-4, rtol=5e-5)
+
+                    if TEST_CUDA:
+                        input_cuda = input_cpu.detach().transpose(0, 1).cuda().transpose(0, 1).requires_grad_(input_requires_grad)
+                        grid_cuda = get_grid('cuda', grid_cpu.detach()).requires_grad_()
+                        out_cuda = F.grid_sample(input_cuda, grid_cuda, mode=mode, padding_mode=padding_mode,
+                                                 align_corners=align_corners)
+                        self.assertEqual(out_cpu, out_cuda)
+
+                        out_cuda.backward(gradients.cuda())
+                        if input_requires_grad:
+                            self.assertEqual(input_cpu.grad, input_cuda.grad)
+                        self.assertEqual(grid_cpu.grad, grid_cuda.grad, atol=5e-5, rtol=0)
+
+                        # check that zero-dimensional input strides don't error out
+                        base_input = torch.randn(N, C, 1, IW)
+                        input_cpu = base_input.expand_as(input_cuda).requires_grad_(input_requires_grad)
+                        out_cpu = F.grid_sample(input_cpu, grid_cpu, mode=mode, padding_mode=padding_mode,
+                                                align_corners=align_corners)
+
+                        input_cuda = base_input.cuda().expand_as(input_cuda).requires_grad_(input_requires_grad)
+                        out_cuda = F.grid_sample(input_cuda, grid_cuda, mode=mode, padding_mode=padding_mode,
+                                                 align_corners=align_corners)
+                        self.assertEqual(out_cpu, out_cuda)
+
+            # test same size output
+            test_shape(N, C, H, W, H, W, mode, padding_mode, align_corners)
+
+            # test larger output
+            N = random.randint(2, 8)
+            C = random.randint(2, 8)
+            IH = random.randint(2, 8)
+            IW = random.randint(2, 8)
+            H = random.randint(IH + 1, 12)
+            W = random.randint(IW + 1, 12)
+            test_shape(N, C, IH, IW, H, W, mode, padding_mode, align_corners)
+
+            # test smaller output
+            N = random.randint(2, 8)
+            C = random.randint(2, 8)
+            IH = random.randint(2, 8)
+            IW = random.randint(2, 8)
+            H = random.randint(2, IH)
+            W = random.randint(2, IW)
+            test_shape(N, C, IH, IW, H, W, mode, padding_mode, align_corners)
+
+            # test 1x1 inpput
+            N = random.randint(2, 8)
+            C = random.randint(2, 8)
+            IH = 1
+            IW = 1
+            H = random.randint(2, 5)
+            W = random.randint(2, 5)
+            test_shape(N, C, IH, IW, H, W, mode, padding_mode, align_corners)
+
+            # testing empty grid
+            N = random.randint(2, 8)
+            C = random.randint(2, 8)
+            IH = random.randint(2, 8)
+            IW = random.randint(2, 8)
+            W = random.randint(3, IW + 2)
+            test_shape(N, C, IH, IW, 0, W, mode, padding_mode, align_corners)
+
+            # testing empty channel
+            N = random.randint(2, 8)
+            IH = random.randint(2, 8)
+            IW = random.randint(2, 8)
+            H = random.randint(3, IH + 2)
+            W = random.randint(3, IW + 2)
+            test_shape(N, 0, IH, IW, H, W, mode, padding_mode, align_corners)
+
+            # testing empty batch
+            C = random.randint(2, 8)
+            IH = random.randint(2, 8)
+            IW = random.randint(2, 8)
+            H = random.randint(3, IH + 2)
+            W = random.randint(3, IW + 2)
+            test_shape(0, C, IH, IW, H, W, mode, padding_mode, align_corners)
+
+        for mode in ('bilinear', 'nearest', 'bicubic'):
+            for padding_mode in ('zeros', 'border', 'reflection'):
+                for align_corners in (True, False):
+                    # test known input on CPU
+                    input = torch.arange(1., 11).view(1, 1, 2, 5)
+                    grid = torch.tensor(
+                        [[[-0.9, -4.1], [0, 0.2000], [1, -1], [-0.333, 1e-6], [0.5, 1.0]],
+                         [[-1.0, -0.5], [0, 0.3333], [1, -1], [-0.200, 1e-6], [1.5, 0.5]]]).view(1, 2, 5, 2)
+                    if mode == 'bilinear':
+                        if padding_mode == 'zeros':
+                            if align_corners:
+                                groundtruth = torch.tensor(
+                                    [[0.0000, 6.0000000000, 5.0000, 4.8340, 9.0000],
+                                     [2.2500, 6.3332500450, 5.0000, 5.1000, 0.0000]]).view(1, 1, 2, 5)
+                            else:
+                                groundtruth = torch.tensor(
+                                    [[0.0000, 6.5000000000, 1.2500, 4.6675000191, 4.6250],
+                                     [0.5000, 7.1665000916, 1.2500, 5.0000000000, 0.0000]]).view(1, 1, 2, 5)
+                        elif padding_mode == 'border':
+                            if align_corners:
+                                groundtruth = torch.tensor(
+                                    [[1.2000, 6.0000000000, 5.0000, 4.8340, 9.0000],
+                                     [2.2500, 6.3332500450, 5.0000, 5.1000, 8.7500]]).view(1, 1, 2, 5)
+                            else:
+                                groundtruth = torch.tensor(
+                                    [[1.0000, 6.5000000000, 5.0000, 4.6675000191, 9.2500],
+                                     [1.0000, 7.1665000916, 5.0000, 5.0000000000, 10.0000]]).view(1, 1, 2, 5)
+                        elif padding_mode == 'reflection':
+                            if align_corners:
+                                groundtruth = torch.tensor(
+                                    [[3.4500, 6.0000000000, 5.0000, 4.8340, 9.0000],
+                                     [2.2500, 6.3332500450, 5.0000, 5.1000, 7.7500]]).view(1, 1, 2, 5)
+                            else:
+                                groundtruth = torch.tensor(
+                                    [[3.0000004768, 6.5000000000, 5.0000, 4.6675000191, 9.2500],
+                                     [1.0000000000, 7.1665000916, 5.0000, 5.0000000000, 9.2500]]).view(1, 1, 2, 5)
+                        else:
+                            raise AssertionError(f"missing groundtruth test for padding mode '{padding_mode}'")
+                    elif mode == 'nearest':
+                        if padding_mode == 'zeros':
+                            if align_corners:
+                                groundtruth = torch.tensor(
+                                    [[0., 8., 5., 7., 9.],
+                                     [1., 8., 5., 8., 0.]]).view(1, 1, 2, 5)
+                            else:
+                                groundtruth = torch.tensor(
+                                    [[0., 8., 5., 7., 0.],
+                                     [1., 8., 5., 8., 0.]]).view(1, 1, 2, 5)
+                        elif padding_mode == 'border':
+                            if align_corners:
+                                groundtruth = torch.tensor(
+                                    [[1., 8., 5., 7., 9.],
+                                     [1., 8., 5., 8., 10.]]).view(1, 1, 2, 5)
+                            else:
+                                groundtruth = torch.tensor(
+                                    [[1., 8., 5., 7., 9.],
+                                     [1., 8., 5., 8., 10.]]).view(1, 1, 2, 5)
+                        elif padding_mode == 'reflection':
+                            if align_corners:
+                                groundtruth = torch.tensor(
+                                    [[1., 8., 5., 7., 9.],
+                                     [1., 8., 5., 8., 9.]]).view(1, 1, 2, 5)
+                            else:
+                                groundtruth = torch.tensor(
+                                    [[1., 8., 5., 7., 9.],
+                                     [1., 8., 5., 8., 9.]]).view(1, 1, 2, 5)
+                        else:
+                            raise AssertionError(f"missing groundtruth test for padding mode '{padding_mode}'")
+                    elif mode == 'bicubic':
+                        if padding_mode == 'zeros':
+                            if align_corners:
+                                groundtruth = torch.tensor(
+                                    [[-0.10424726, 7.1400003, 5.0000, 5.7842274, 9.0000],
+                                     [2.4492188, 7.4814040, 5.0000, 6.0277520, 0.0000]]).view(1, 1, 2, 5)
+                            else:
+                                groundtruth = torch.tensor(
+                                    [[0.00000, 7.6287503, 1.0625, 5.5977230, 5.3270264],
+                                     [0.40625, 8.0288770, 1.0625, 5.9375067, -0.3515625]]).view(1, 1, 2, 5)
+                        elif padding_mode == 'border':
+                            if align_corners:
+                                groundtruth = torch.tensor(
+                                    [[1.1520010, 6.0599990, 5.0000, 4.870930, 9.0000000],
+                                     [2.1328125, 6.4258375, 5.0000, 5.076003, 8.8671875]]).view(1, 1, 2, 5)
+                            else:
+                                groundtruth = torch.tensor(
+                                    [[0.894531, 6.6050020, 4.625, 4.7138715, 9.800781],
+                                     [0.906250, 7.2822485, 4.625, 5.0000052, 10.00000]]).view(1, 1, 2, 5)
+                        elif padding_mode == 'reflection':
+                            if align_corners:
+                                groundtruth = torch.tensor(
+                                    [[3.1822524, 6.239998, 5.0000, 4.8709273, 9.00000],
+                                     [1.7812500, 6.703594, 5.0000, 5.0760007, 8.21875]]).view(1, 1, 2, 5)
+                            else:
+                                groundtruth = torch.tensor(
+                                    [[2.7993753, 6.6050020, 4.25, 4.7138715, 10.269531],
+                                     [0.8125000, 7.2822485, 4.25, 5.0000052, 9.332031]]).view(1, 1, 2, 5)
+                        else:
+                            raise AssertionError(f"missing groundtruth test for padding mode '{padding_mode}'")
+
+                    else:
+                        raise AssertionError(f"missing groundtruth test for interpolation mode '{mode}'")
+                    output = F.grid_sample(input, grid, mode=mode, padding_mode=padding_mode,
+                                           align_corners=align_corners)
+                    self.assertEqual(output, groundtruth, atol=1e-5, rtol=0,
+                                     msg=lambda msg: f"{msg}\ngroundtruth comparison failed for mode={mode}, "
+                                     f"padding_mode={padding_mode}")
+
+                    # See NOTE [ grid_sample CPU fallback ]
+                    output = torch._grid_sampler_2d_cpu_fallback(
+                        input.float(), grid.float(),
+                        F.GRID_SAMPLE_INTERPOLATION_MODES[mode],
+                        F.GRID_SAMPLE_PADDING_MODES[padding_mode],
+                        align_corners)
+                    self.assertEqual(output, groundtruth.float(), atol=1e-5, rtol=0)
+
+                    # explicit check for gradient edge cases
+                    input = torch.arange(0., 5).expand((1, 1, 5, 5))
+                    grid = torch.tensor(
+                        [[[1.0, 1.0], [1.0, -1.0], [0.8, 0.8], [0.8, -0.8]],
+                         [[-1.0, -1.0], [-1.0, 1.0], [-0.8, -0.8], [-0.8, 0.8]]]).view(1, 2, 4, 2).requires_grad_()
+                    if mode == 'bilinear':
+                        if padding_mode == 'zeros':
+                            if align_corners:
+                                groundtruth = torch.tensor(
+                                    [[[[-8., -8.], [-8., 0.], [2., 0.], [2., 0.]],
+                                      [[2., 0.], [2., 0.], [2., 0.], [2., 0.]]]]).view(1, 2, 4, 2)
+                            else:
+                                groundtruth = torch.tensor(
+                                    [[[[-5., -5.], [-5., 5.], [-10., -10.], [-10., 10.]],
+                                      [[0., 0.], [0., 0.], [0., 0.], [0., 0.]]]]).view(1, 2, 4, 2)
+                        elif padding_mode == 'border':
+                            if align_corners:
+                                groundtruth = torch.tensor(
+                                    [[[[-0., -0.], [-0., 0.], [2., 0.], [2., 0.]],
+                                      [[0., 0.], [0., 0.], [2., 0.], [2., 0.]]]]).view(1, 2, 4, 2)
+                            else:
+                                groundtruth = torch.tensor(
+                                    [[[[-0., -0.], [-0., 0.], [-0., -0.], [-0., 0.]],
+                                      [[0., 0.], [0., 0.], [0., 0.], [0., 0.]]]]).view(1, 2, 4, 2)
+                        elif padding_mode == 'reflection':
+                            if align_corners:
+                                groundtruth = torch.tensor(
+                                    [[[[-0., -0.], [-0., 0.], [2., 0.], [2., 0.]],
+                                      [[0., 0.], [0., 0.], [2., 0.], [2., 0.]]]]).view(1, 2, 4, 2)
+                            else:
+                                groundtruth = torch.tensor(
+                                    [[[[-0., -0.], [-0., 0.], [-0., -0.], [-0., 0.]],
+                                      [[0., 0.], [0., 0.], [0., 0.], [0., 0.]]]]).view(1, 2, 4, 2)
+                        else:
+                            raise AssertionError(f"missing gradient groundtruth test for padding mode '{padding_mode}'")
+                    elif mode == 'nearest':
+                        groundtruth = torch.tensor(
+                            [[[[-0., -0.], [-0., 0.], [-0., -0.], [-0., 0.]],
+                              [[0., 0.], [0., 0.], [0., 0.], [0., 0.]]]]).view(1, 2, 4, 2)
+                    elif mode == 'bicubic':
+                        if padding_mode == 'zeros':
+                            if align_corners:
+                                groundtruth = torch.tensor(
+                                    [[[[-4.5, -6.], [-4.5, 6.], [2.725679, 0.740878], [2.725679, -0.740878]],
+                                      [[1.5, 0.], [1.5, 0.], [1.927921, -0.05688], [1.927921, 0.05688]]]]).view(1, 2, 4, 2)
+                            else:
+                                groundtruth = torch.tensor(
+                                    [[[[-5.859375, -5.888672], [-5.859375, 5.888672], [-5.6250, -7.5000], [-5.6250, 7.5000]],
+                                      [[-0.234375, -0.263672], [-0.234375, 0.263672], [1.8750, 0.], [1.8750, 0.]]]]
+                                ).view(1, 2, 4, 2)
+                        elif padding_mode == 'border':
+                            if align_corners:
+                                groundtruth = torch.tensor(
+                                    [[[[1.5, 0.], [1.5, 0.], [1.74, 0.], [1.74, 0.]],
+                                      [[1.5, 0.], [1.5, 0.], [1.74, 0.], [1.74, 0.]]]]).view(1, 2, 4, 2)
+                            else:
+                                groundtruth = torch.tensor(
+                                    [[[[-0.46875, 0.], [-0.46875, 0.], [1.8750, 0.], [1.8750, 0.]],
+                                      [[-0.46875, 0.], [-0.46875, 0.], [1.8750, 0.], [1.8750, 0.]]]]).view(1, 2, 4, 2)
+                        elif padding_mode == 'reflection':
+                            if align_corners:
+                                groundtruth = torch.tensor(
+                                    [[[[0., 0.], [0., 0.], [1.92, 0.], [1.92, 0.]],
+                                      [[0., 0.], [0., 0.], [1.92, 0.], [1.92, 0.]]]]).view(1, 2, 4, 2)
+                            else:
+                                groundtruth = torch.tensor(
+                                    [[[[0., 0.], [0., 0.], [1.875, 0.], [1.875, 0.]],
+                                      [[0., 0.], [0., 0.], [1.875, 0.], [1.875, 0.]]]]).view(1, 2, 4, 2)
+                        else:
+                            raise AssertionError(f"missing gradient groundtruth test for padding mode '{padding_mode}'")
+                    else:
+                        raise AssertionError(f"missing gradient groundtruth test for interpolation mode '{mode}'")
+                    for input_requires_grad in [False, True]:
+                        input = input.requires_grad_(input_requires_grad)
+                        F.grid_sample(input, grid, mode=mode, padding_mode=padding_mode,
+                                      align_corners=align_corners).sum().backward()
+                        self.assertEqual(grid.grad, groundtruth, atol=1e-5, rtol=0,
+                                         msg=lambda msg: f"{msg}\ngradient groundtruth comparison failed for mode={mode}, "
+                                         f"padding_mode={padding_mode}, input_requires_grad={input_requires_grad}")
+                        grid.grad.zero_()
+
+                    # See NOTE [ grid_sample CPU fallback ]
+                    torch._grid_sampler_2d_cpu_fallback(
+                        input.float(), grid.float(),
+                        F.GRID_SAMPLE_INTERPOLATION_MODES[mode],
+                        F.GRID_SAMPLE_PADDING_MODES[padding_mode],
+                        align_corners).sum().backward()
+                    self.assertEqual(grid.grad, groundtruth, atol=1e-5, rtol=0)
+
+                    # do gradcheck
+                    N = random.randint(2, 8)
+                    C = random.randint(2, 6)
+                    H = random.randint(2, 8)
+                    W = random.randint(2, 8)
+                    input = torch.randn(N, C, H, W, requires_grad=True)
+                    grid = torch.randn(N, H, W, 2, requires_grad=True)
+
+                    for input_requires_grad in [False, True]:
+                        input.requires_grad_(input_requires_grad)
+                        self.assertTrue(gradcheck(
+                            lambda inp, grd: F.grid_sample(inp, grd, mode=mode, padding_mode=padding_mode,
+                                                           align_corners=align_corners),
+                            (input, grid)))
+                        test(N, C, H, W, mode, padding_mode, align_corners, input_requires_grad)
+                        if TEST_CUDNN:
+                            with cudnn.flags(enabled=False):
+                                test(N, C, H, W, mode, padding_mode, align_corners, input_requires_grad)
+
+    @set_default_dtype(torch.double)
+    def test_affine_grid(self):
+        # test known input on CPU
+        input = torch.arange(1., 7).view(1, 2, 3)
+        output = F.affine_grid(input, torch.Size([1, 1, 2, 2]), align_corners=True)
+        groundtruth = torch.tensor(
+            [[[0., -3.], [2., 5.]], [[4., 7.], [6., 15.]]]).view(1, 2, 2, 2)
+        self.assertEqual(output, groundtruth)
+        output = F.affine_grid(input, torch.Size([1, 1, 2, 2]), align_corners=False)
+        groundtruth = torch.tensor(
+            [[[1.5, 1.5], [2.5, 5.5]], [[3.5, 6.5], [4.5, 10.5]]]).view(1, 2, 2, 2)
+        self.assertEqual(output, groundtruth)
+
+        for align_corners in (True, False):
+            # do gradcheck
+            N = random.randint(1, 8)
+            C = random.randint(1, 8)
+            H = random.randint(1, 8)
+            W = random.randint(1, 8)
+            sz = torch.Size([N, C, H, W])
+            inp = torch.randn(N, 2, 3, requires_grad=True)
+            with warnings.catch_warnings(record=True):
+                warnings.simplefilter("always")  # python2 requires this so other tests can trigger
+                self.assertTrue(gradcheck(
+                    lambda inp: F.affine_grid(inp, sz, align_corners=align_corners),
+                    (inp,), check_forward_ad=True))
+
+        # test CPU against CUDA
+        if TEST_CUDA:
+            N = random.randint(1, 8)
+            C = random.randint(1, 8)
+            H = random.randint(1, 8)
+            W = random.randint(1, 8)
+            sz = torch.Size([N, C, H, W])
+            for align_corners in (True, False):
+                input_cpu = torch.randn(N, 2, 3, requires_grad=True)
+                with warnings.catch_warnings(record=True):
+                    warnings.simplefilter("always")  # python2 requires this so other tests can trigger
+                    out_cpu = F.affine_grid(input_cpu, sz, align_corners=align_corners)
+                gradients = torch.randn(out_cpu.size())
+                out_cpu.backward(gradients)
+                input_gpu = input_cpu.detach().cuda().requires_grad_()
+                with warnings.catch_warnings(record=True):
+                    warnings.simplefilter("always")  # python2 requires this so other tests can trigger
+                    out_cuda = F.affine_grid(input_gpu, sz, align_corners=align_corners)
+                out_cuda.backward(gradients.cuda())
+                self.assertEqual(out_cpu, out_cuda)
+                self.assertEqual(input_cpu.grad, input_gpu.grad)
+
+    @set_default_dtype(torch.double)
+    def test_affine_grid_3d(self):
+        # test known input on CPU
+        input = torch.arange(1., 13).view(1, 3, 4)
+        output = F.affine_grid(input, torch.Size([1, 1, 2, 2, 2]), align_corners=True)
+        groundtruth = torch.tensor(
+            [[[[[-2., -10., -18.], [0., 0., 0.]], [[2., 2., 2.], [4., 12., 20.]]],
+              [[[4., 4., 4.], [6., 14., 22.]], [[8., 16., 24.], [10., 26., 42.]]]]]).view(1, 2, 2, 2, 3)
+        self.assertEqual(output, groundtruth)
+        output = F.affine_grid(input, torch.Size([1, 1, 2, 2, 2]), align_corners=False)
+        groundtruth = torch.tensor(
+            [[[[[1., -1., -3.], [2., 4., 6.]], [[3., 5., 7.], [4., 10., 16.]]],
+              [[[4., 6., 8.], [5., 11., 17.]], [[6., 12., 18.], [7., 17., 27.]]]]]).view(1, 2, 2, 2, 3)
+        self.assertEqual(output, groundtruth)
+
+        for align_corners in (True, False):
+            # do gradcheck
+            N = random.randint(1, 8)
+            C = random.randint(1, 8)
+            D = random.randint(1, 8)
+            H = random.randint(1, 8)
+            W = random.randint(1, 8)
+            sz = torch.Size([N, C, D, H, W])
+            inp = torch.randn(N, 3, 4, requires_grad=True)
+            with warnings.catch_warnings(record=True):
+                warnings.simplefilter("always")  # python2 requires this so other tests can trigger
+                self.assertTrue(gradcheck(
+                    lambda inp: F.affine_grid(inp, sz, align_corners=align_corners),
+                    (inp,), check_forward_ad=True))
+
+        # test CPU against CUDA
+        if TEST_CUDA:
+            N = random.randint(1, 8)
+            C = random.randint(1, 8)
+            D = random.randint(1, 8)
+            H = random.randint(1, 8)
+            W = random.randint(1, 8)
+            sz = torch.Size([N, C, D, H, W])
+            for align_corners in (True, False):
+                input_cpu = torch.randn(N, 3, 4, requires_grad=True)
+                with warnings.catch_warnings(record=True):
+                    warnings.simplefilter("always")  # python2 requires this so other tests can trigger
+                    out_cpu = F.affine_grid(input_cpu, sz, align_corners=align_corners)
+                gradients = torch.randn(out_cpu.size())
+                out_cpu.backward(gradients)
+                input_gpu = input_cpu.detach().cuda().requires_grad_()
+                with warnings.catch_warnings(record=True):
+                    warnings.simplefilter("always")  # python2 requires this so other tests can trigger
+                    out_cuda = F.affine_grid(input_gpu, sz, align_corners=align_corners)
+                out_cuda.backward(gradients.cuda())
+                self.assertEqual(out_cpu, out_cuda)
+                self.assertEqual(input_cpu.grad, input_gpu.grad)
+
+    @set_default_dtype(torch.double)
+    def test_upsampling_not_recompute_scale_factor(self):
+        # test output against known input: result must match opencv
+        in_t = torch.arange(8.).view(1, 2, 2, 2)
+        expected_out_t = torch.tensor(
+            [[[[-0.32725, -0.08843, 0.37933, 0.79744],
+              [0.15039, 0.38921, 0.85697, 1.27508],
+              [1.08591, 1.32473, 1.79249, 2.21060],
+              [1.92213, 2.16095, 2.62871, 3.04682]],
+
+             [[3.67275, 3.91157, 4.37933, 4.79744],
+              [4.15039, 4.38921, 4.85697, 5.27508],
+              [5.08591, 5.32473, 5.79249, 6.21060],
+              [5.92213, 6.16095, 6.62871, 7.04682]]]])
+        if IS_PPC:
+            # Both OpenCV and PyTorch give a slightly different result on PPC
+            expected_out_t = torch.tensor(
+                [[[[-0.32725, -0.08843, 0.37933, 0.79744],
+                  [0.15039, 0.38921, 0.85697, 1.27508],
+                  [1.08591, 1.32473, 1.79249, 2.21060],
+                  [1.92212, 2.16094, 2.62870, 3.04681]],
+
+                 [[3.67275, 3.91157, 4.37933, 4.79743],
+                  [4.15039, 4.38921, 4.85697, 5.27508],
+                  [5.08591, 5.32473, 5.79249, 6.21059],
+                  [5.92212, 6.16094, 6.62870, 7.04680]]]])
+        out_t = F.interpolate(in_t, scale_factor=2.3, mode='bicubic', align_corners=False, recompute_scale_factor=False)
+        torch.set_printoptions(precision=5)
+        self.assertEqual(out_t, expected_out_t, atol=1e-4, rtol=0)
+
+        device_list = ['cpu']
+        if TEST_CUDA:
+            device_list.append('cuda')
+
+        for align_corners in [True, False]:
+            kwargs = dict(mode='bicubic', align_corners=align_corners)
+            # test float scale factor up & downsampling
+            for device in device_list:
+                for scale_factor in [0.6, 1.6, 2.3]:
+                    in_t = torch.ones(2, 2, 2, 2).to(device)
+                    out_t = F.interpolate(in_t, scale_factor=scale_factor, **kwargs)
+                    out_size = int(math.floor(in_t.shape[-1] * scale_factor))
+                    self.assertEqual(torch.ones(2, 2, out_size, out_size), out_t.data, atol=1e-5, rtol=0)
+
+                    input = torch.randn(2, 2, 2, 2, requires_grad=True)
+                    gradcheck(lambda x: F.interpolate(x, out_size, **kwargs), [input])
+
+    @set_default_dtype(torch.double)
+    def test_interpolate(self):
+        def _test_interpolate_non_integer_size_warning(in_t, out_size, dim, **kwargs):
+            test_sizes = [float(out_size),
+                          torch.tensor(out_size, dtype=torch.float)]
+            for size in test_sizes:
+                self.assertRaisesRegex(TypeError,
+                                       "(expected size to be one of int or).*",
+                                       F.interpolate, in_t, size=(size,) * dim, **kwargs)
+
+        def _test_interpolate_helper(in_t, scale_factor, layer):
+            out_size = int(math.floor(in_t.shape[-1] * scale_factor))
+            dim = len(in_t.shape) - 2
+            out_shape = [1, 1] + [out_size] * dim
+            with warnings.catch_warnings(record=True) as w:
+                out_t = layer(in_t)
+            self.assertEqual(torch.ones(out_shape), out_t)
+
+            self.assertEqual(
+                F.interpolate(in_t, (out_size,) * dim, **kwargs),
+                F.interpolate(in_t, scale_factor=scale_factor, **kwargs))
+            gradcheck(lambda x: F.interpolate(x, out_size, **kwargs), [in_t], nondet_tol=GRADCHECK_NONDET_TOL)
+            gradgradcheck(lambda x: F.interpolate(x, out_size, **kwargs), [in_t], nondet_tol=GRADCHECK_NONDET_TOL)
+            _test_interpolate_non_integer_size_warning(in_t, out_size, dim, **kwargs)
+
+        def _make_input(dim, device):
+            size = [1, 1]
+            size += [2] * dim
+            return torch.ones(size, requires_grad=True, device=device)
+
+        device_list = ['cpu']
+        if TEST_CUDA:
+            device_list.append('cuda')
+
+        for device in device_list:
+            for scale_factor in [0.5, 1.5, 2]:
+                for mode in ['nearest', 'area']:
+                    kwargs = dict(mode=mode)
+                    m = nn.Upsample(scale_factor=scale_factor, **kwargs).to(device)
+                    for input in [_make_input(1, device), _make_input(2, device), _make_input(3, device)]:
+                        _test_interpolate_helper(input, scale_factor, m)
+
+                for align_corners in [True, False]:
+                    kwargs = dict(mode='linear', align_corners=align_corners)
+                    m = nn.Upsample(scale_factor=scale_factor, **kwargs).to(device)
+                    _test_interpolate_helper(_make_input(1, device), scale_factor, m)
+
+                    kwargs = dict(mode='bilinear', align_corners=align_corners)
+                    m = nn.Upsample(scale_factor=scale_factor, **kwargs).to(device)
+                    _test_interpolate_helper(_make_input(2, device), scale_factor, m)
+
+                    kwargs = dict(mode='bicubic', align_corners=align_corners)
+
+                    def m(t):
+                        return F.interpolate(t, scale_factor=scale_factor, **kwargs).to(device)
+                    _test_interpolate_helper(_make_input(2, device), scale_factor, m)
+
+                    kwargs = dict(mode='trilinear', align_corners=align_corners)
+                    m = nn.Upsample(scale_factor=scale_factor, **kwargs).to(device)
+                    _test_interpolate_helper(_make_input(3, device), scale_factor, m)
+
+
 class TestFusionEval(TestCase):
     hw_classification = HardwareClassification.GENERIC
 
