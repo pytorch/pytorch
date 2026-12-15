@@ -38,7 +38,7 @@ sudo apt-get install -y libpango-1.0-0 libpangocairo-1.0-0
 # component libraries in site-packages that torch preloads ahead of
 # /usr/local/cuda, which breaks symbol resolution. Prefer nightly so new CUDA
 # minors work before their stable wheel index is published.
-# DESIRED_CUDA is set as ENV in the Dockerfile (e.g., "13.0.3", "12.8.1")
+# DESIRED_CUDA is set as ENV in the Dockerfile (e.g., "13.2.2")
 if [[ "${DESIRED_CUDA}" =~ ^[0-9]+\.[0-9]+ ]]; then
   CUDA_SHORT=$(echo "${DESIRED_CUDA}" | cut -f1-2 -d'.' | tr -d '.')
   CUDA_INDEX_URL="https://download.pytorch.org/whl/nightly/cu${CUDA_SHORT}"
@@ -46,7 +46,7 @@ if [[ "${DESIRED_CUDA}" =~ ^[0-9]+\.[0-9]+ ]]; then
     CUDA_INDEX_URL="https://download.pytorch.org/whl/cu${CUDA_SHORT}"
   fi
 else
-  CUDA_INDEX_URL="https://download.pytorch.org/whl/cu128"
+  CUDA_INDEX_URL="https://download.pytorch.org/whl/cu132"
 fi
 echo "DESIRED_CUDA=${DESIRED_CUDA}, using ${CUDA_INDEX_URL}"
 
