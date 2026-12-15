@@ -39,8 +39,10 @@ def store_timeout(store, timeout: float):
 
     old_timeout = store.timeout
     store.set_timeout(timedelta(seconds=timeout))
-    yield
-    store.set_timeout(old_timeout)
+    try:
+        yield
+    finally:
+        store.set_timeout(old_timeout)
 
 
 def get_all(store, rank: int, prefix: str, world_size: int):
