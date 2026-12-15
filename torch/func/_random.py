@@ -802,7 +802,7 @@ def dropout(
         >>> x = torch.randn(8, 1024, device="cuda")  # doctest: +SKIP
         >>> torch.func._random.dropout(key, x, p=0.1)  # doctest: +SKIP
     """
-    if p < 0.0 or p > 1.0:
+    if not 0.0 <= p <= 1.0:
         raise ValueError(f"dropout probability has to be between 0 and 1, but got {p}")
     if not training:
         return input
