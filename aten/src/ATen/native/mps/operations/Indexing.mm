@@ -952,17 +952,16 @@ Tensor& masked_fill__mps(Tensor& self, const Tensor& mask, const Scalar& value) 
               " and self on ",
               self.device());
   TORCH_CHECK(mask.scalar_type() == kBool, "expected mask dtype to be Bool but got ", mask.scalar_type());
-  TORCH_CHECK(std::in_range<uint32_t>(self.numel()),
-              "masked_fill not supported for tensors of more than 2**32 elements");
   c10::MaybeOwned<Tensor> b_mask = expand_inplace(self, mask, "masked_fill_");
   auto stream = getCurrentMPSStream();
   const bool is_dense = self.is_contiguous() && b_mask->is_contiguous();
-  const bool is_dense_broadcast = is_dense_broadcastable(mask, self);
+  // The broadcast kernel wraps a 32-bit thread index around the mask
+  const bool is_dense_broadcast = is_dense_broadcastable(mask, self) && std::in_range<uint32_t>(mask.numel());
   const auto flavor = is_dense ? "dense" : is_dense_broadcast ? "broadcast" : "strided";
-  TORCH_CHECK(is_dense || is_dense_broadcast || offsetsFitIn<int32_t>(self, *b_mask),
-              "masked_fill: non-contiguous tensors whose offsets exceed 2**31 are not supported on MPS");
+  // The strided kernel takes 64-bit positions and offsets, with slower div/mod, where 32 bits cannot address them
+  const auto idx_suffix = is_dense || is_dense_broadcast ? "" : mtlIdxSuffix(offsetsFitIn<int32_t>(self, *b_mask));
   auto fillPSO = lib.getPipelineStateForFunc(
-      fmt::format("masked_fill_scalar_{}_{}", flavor, getBitSizeString(self.scalar_type())));
+      fmt::format("masked_fill_scalar_{}_{}{}", flavor, getBitSizeString(self.scalar_type()), idx_suffix));
   dispatch_sync_with_rethrow(stream->queue(), ^() {
     @autoreleasepool {
       auto computeEncoder = stream->commandEncoder();
@@ -982,7 +981,19 @@ Tensor& masked_fill__mps(Tensor& self, const Tensor& mask, const Scalar& value) 
                     b_mask->strides(),
                     self.ndimension());
       }
-      mtl_dispatch1DJob(computeEncoder, fillPSO, self.numel());
+      // Each chunk hands the strided kernel its first thread index, or else rebinds self, and a dense mask, at its
+      // first element. It holds whole mask periods, so the broadcast kernel's wrapped mask index needs no offset
+      const int64_t period = is_dense_broadcast ? mask.numel() : 1;
+      const auto set_offset = [&](int64_t offset) {
+        if (!is_dense && !is_dense_broadcast) {
+          return mtl_setArgs<7>(computeEncoder, offset);
+        }
+        [computeEncoder setBufferOffset:(self.storage_offset() + offset) * self.element_size() atIndex:0];
+        if (is_dense) {
+          [computeEncoder setBufferOffset:b_mask->storage_offset() + offset atIndex:1];
+        }
+      };
+      mtl_dispatch1DJobChunked(computeEncoder, fillPSO, self.numel(), set_offset, UINT32_MAX / period * period);
     }
   });
 

@@ -270,7 +270,9 @@ class OpNamespace:
             name = "CppNode" + name
             count = self.custom_function_name_counter[name]
             self.custom_function_name_counter[name] += 1
-            name = f"{name}{count}"
+            # The separator keeps names unique: without it, the 21st "Foo" and
+            # the first "Foo2" would both be named "Foo20".
+            name = f"{name}_{count}"
 
         if hasattr(self, name):
             raise AssertionError(f"Op with name '{name}' already exists")
@@ -322,6 +324,18 @@ _impure_targets = OrderedSet(
 )
 
 COMPILE_COUNTER = itertools.count()
+
+
+def _accumulate_gradients(
+    old_grad: torch.Tensor | None, new_grad: torch.Tensor | None
+) -> torch.Tensor | None:
+    # Undefined gradient contributions are skipped, but a defined contribution
+    # is preserved and accumulated. Returning None indicates no gradient contribution.
+    if old_grad is None:
+        return new_grad
+    if new_grad is None:
+        return old_grad
+    return torch.add(old_grad, new_grad)
 
 
 def make_compile_context(compiled_autograd_id: int) -> Any:
@@ -877,11 +891,14 @@ class AutogradCompilerInstance:
         self.bind_objects_to_proxies(outputs, new_proxy_outputs)
         return outputs
 
-    def accumulate(self, old_var: Any, new_var: Any) -> torch.Tensor:
+    def accumulate(self, old_var: Any, new_var: Any) -> torch.Tensor | None:
         old_var_proxy = self.to_proxy(old_var)
         new_var_proxy = self.to_proxy(new_var)
         proxy_out = self.fx_tracer.create_proxy(
-            "call_function", torch.add, args=(old_var_proxy, new_var_proxy), kwargs={}
+            "call_function",
+            _accumulate_gradients,
+            args=(old_var_proxy, new_var_proxy),
+            kwargs={},
         )
         result = self.allocate_dummy()
         self.bind_objects_to_proxies([result], [proxy_out])

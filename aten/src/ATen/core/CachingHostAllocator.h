@@ -12,6 +12,7 @@
 #include <iostream>
 #include <optional>
 
+#include <algorithm>
 #include <atomic>
 #include <condition_variable>
 #include <deque>
@@ -25,6 +26,16 @@ namespace at {
 
 using c10::CachingAllocator::Stat;
 using c10::CachingAllocator::DurationStat;
+
+// Allocates and frees the memory of a host mem pool's blocks in place of the
+// backend's default (HostAllocator::create_pool).
+struct HostMemPoolAllocator {
+  virtual ~HostMemPoolAllocator() = default;
+  // Returns nullptr on failure.
+  virtual void* allocate(size_t size) = 0;
+  // size is the size that allocate got.
+  virtual void free(void* ptr, size_t size) = 0;
+};
 
 /**
  * HostBlock is typically a fundamental memory block used in pinned memory. It
@@ -55,6 +66,11 @@ struct HostBlock {
   // The HostBlockPool of owning_pool_, also fixed at construction. A pool is
   // erased only once it has no blocks, so it outlives the block.
   void* owning_block_pool_{nullptr};
+  // The allocator of owning_pool_ (HostBlockPool::allocator_), if it has one.
+  // free_block frees the block through it. Kept in the block because
+  // free_block runs once the block is detached (PendingHostFrees), when its
+  // pool may already be erased.
+  std::shared_ptr<HostMemPoolAllocator> allocator_;
   // Pool of the capture during which this block was allocated, or (0, 0). If a
   // stream used the block, it is not reused until that pool loses its last
   // reference (reclaim_capture_blocks_under_lock).
@@ -266,10 +282,11 @@ using c10::CachingDeviceAllocator::HostSegmentInfo;
  * allocations of its streams to a pool (begin_allocate_to_pool). A thread
  * routes its own allocations to a host mem pool, one that create_pool made
  * (begin_allocate_current_thread_to_pool); a host mem pool is never a
- * capture's pool. When a capture and a route both match, the newest wins, as
- * in the device allocator. A block allocated on a capturing stream and then
- * used by any stream is not reused until the capture's pool loses its last
- * reference (reclaim_capture_blocks_under_lock).
+ * capture's pool. A host mem pool may have its own allocator (create_pool),
+ * which then provides the memory of all its blocks. When a capture and a route
+ * both match, the newest wins, as in the device allocator. A block allocated on
+ * a capturing stream and then used by any stream is not reused until the
+ * capture's pool loses its last reference (reclaim_capture_blocks_under_lock).
  * Once a pool has no owner left (release_pool) and no thread is routed to it,
  * it becomes freeable: empty_cache() frees its cached blocks, and erases it
  * once it has no blocks. A host mem pool has its cached blocks freed and is
@@ -314,6 +331,11 @@ struct HostBlockPool {
   // Events pending for blocks in this pool.
   alignas(hardware_destructive_interference_size) std::mutex events_mutex_;
   std::deque<std::pair<E_, B_*>> events_;
+
+  // If set, allocates the memory of this pool's blocks in place of the
+  // backend's default (create_pool). Set at creation; moved out only when the
+  // pool is erased.
+  std::shared_ptr<HostMemPoolAllocator> allocator_;
 };
 
 // The HostBlockPool owned by one HostPrivatePool cannot share blocks
@@ -331,7 +353,8 @@ struct HostPrivatePool {
   // the HostMemPool that made it routable.
   int use_count{1};
   // Made by create_pool: threads route to it, and it is never a capture's
-  // pool. Its new blocks come from allocate_host_mem_pool_memory.
+  // pool. Its new blocks come from blocks.allocator_ if set, otherwise from
+  // allocate_host_mem_pool_memory.
   bool is_host_mem_pool{false};
   // Open thread routes to this pool, over all threads.
   int route_count{0};
@@ -364,7 +387,8 @@ struct CachingHostAllocatorImpl {
     PendingHostFrees& operator=(const PendingHostFrees&) = delete;
     PendingHostFrees(PendingHostFrees&& other) noexcept
         : allocator_(other.allocator_),
-          blocks_(std::exchange(other.blocks_, {})) {}
+          blocks_(std::exchange(other.blocks_, {})),
+          allocators_to_release_(std::exchange(other.allocators_to_release_, {})) {}
     PendingHostFrees& operator=(PendingHostFrees&&) = delete;
     ~PendingHostFrees() {
       free_blocks();
@@ -372,12 +396,24 @@ struct CachingHostAllocatorImpl {
 
     void add(B* block) {
       blocks_.push_back(block);
-      allocator_->frees_started_++;
+      if (retry_waits_for(block)) {
+        allocator_->frees_started_++;
+      }
     }
 
     void add(const std::deque<B*>& blocks) {
       blocks_.insert(blocks_.end(), blocks.begin(), blocks.end());
-      allocator_->frees_started_ += blocks.size();
+      allocator_->frees_started_ +=
+          static_cast<size_t>(std::count_if(blocks.begin(), blocks.end(), retry_waits_for));
+    }
+
+    // Keeps the allocator of an erased pool until the blocks are freed. Its
+    // last reference must not go under an allocator lock: destroying a Python
+    // allocator takes the GIL.
+    void release_after_frees(std::shared_ptr<HostMemPoolAllocator> allocator) {
+      if (allocator) {
+        allocators_to_release_.push_back(std::move(allocator));
+      }
     }
 
     // Frees every block, then rethrows the first error.
@@ -388,12 +424,24 @@ struct CachingHostAllocatorImpl {
     }
 
    private:
+    // Whether a failed allocation waits for the free of block before it
+    // retries (frees_started_, frees_finished_). Not for a block of a pool
+    // with its own allocator: its free can block on a lock that the waiting
+    // thread holds (the GIL, for Python callbacks). Such frees run after the
+    // others of the same batch.
+    static bool retry_waits_for(B* block) {
+      return !block->allocator_;
+    }
+
     std::exception_ptr free_blocks() {
       if (blocks_.empty()) {
+        allocators_to_release_.clear();
         return nullptr;
       }
+      auto blocks = std::exchange(blocks_, {});
+      auto waited_end = std::partition(blocks.begin(), blocks.end(), retry_waits_for);
       std::exception_ptr error;
-      for (auto* block : std::exchange(blocks_, {})) {
+      auto free_one = [&](B* block) {
         // Separate tries: a failed trace must not skip the free.
         try {
           // Before free_block(), after which the address can be allocated again.
@@ -417,17 +465,25 @@ struct CachingHostAllocatorImpl {
           }
         }
         delete block;
+      };
+      std::for_each(blocks.begin(), waited_end, [&](B* block) {
+        free_one(block);
         allocator_->frees_finished_++;
+      });
+      {
+        // Under the mutex, so that an allocation between checking
+        // frees_finished_ and waiting does not miss it.
+        std::lock_guard<std::mutex> g(allocator_->frees_mutex_);
+        allocator_->frees_finished_cv_.notify_all();
       }
-      // Under the mutex, so that an allocation between checking frees_finished_
-      // and waiting does not miss it.
-      std::lock_guard<std::mutex> g(allocator_->frees_mutex_);
-      allocator_->frees_finished_cv_.notify_all();
+      std::for_each(waited_end, blocks.end(), free_one);
+      allocators_to_release_.clear();
       return error;
     }
 
     CachingHostAllocatorImpl* allocator_;
     std::vector<B*> blocks_;
+    std::vector<std::shared_ptr<HostMemPoolAllocator>> allocators_to_release_;
   };
 
   // A route of a thread to a host mem pool, see thread_routes_.
@@ -541,7 +597,9 @@ struct CachingHostAllocatorImpl {
     // to create a new block.
     void* ptr = nullptr;
     auto allocate_memory = [&] {
-      if (host_mem_pool) {
+      if (pool.allocator_) {
+        allocate_host_memory_with_allocator(*pool.allocator_, roundSize, &ptr);
+      } else if (host_mem_pool) {
         allocate_host_mem_pool_memory(roundSize, &ptr);
       } else {
         allocate_host_memory(roundSize, &ptr);
@@ -553,9 +611,10 @@ struct CachingHostAllocatorImpl {
     } catch (const c10::Error&) {
       // Other threads free blocks with no allocator lock held, so the memory
       // this needs may still be on its way back. Wait until as many frees have
-      // finished as had started, then retry once.
+      // finished as had started, then retry once. None of these frees returns
+      // memory to a pool's own allocator.
       auto frees_started = frees_started_.load();
-      if (frees_started == frees_finished) {
+      if (pool.allocator_ || frees_started == frees_finished) {
         throw;
       }
       {
@@ -580,6 +639,7 @@ struct CachingHostAllocatorImpl {
     block->requested_size_.store(size, std::memory_order_relaxed);
     block->owning_pool_ = mempool_id;
     block->owning_block_pool_ = &pool;
+    block->allocator_ = pool.allocator_;
     block->was_allocated_during_stream_capture_ = current_stream_is_capturing_fast_path();
     block->capture_owner_ = block->was_allocated_during_stream_capture_
         ? capture_owner : c10::MempoolId_t{0, 0};
@@ -1167,6 +1227,7 @@ struct CachingHostAllocatorImpl {
       add_stats(dst.allocation_bucket_stats[i], pool.allocation_bucket_stats[i]);
       add_stats(dst.allocated_bytes_bucket_stats[i], pool.allocated_bytes_bucket_stats[i]);
     }
+    frees.release_after_frees(std::move(pool.allocator_));
     auto id = pp.id; // erasing destroys pp
     auto erase_count = graph_pools_.erase(id);
     TORCH_INTERNAL_ASSERT(erase_count == 1);
@@ -1260,13 +1321,16 @@ struct CachingHostAllocatorImpl {
     return true;
   }
 
-  void create_pool(c10::MempoolId_t pool_id) {
+  void create_pool(
+      c10::MempoolId_t pool_id,
+      std::shared_ptr<HostMemPoolAllocator> allocator = nullptr) {
     TORCH_CHECK(
         pool_id != c10::MempoolId_t({0, 0}),
         "create_pool: (0, 0) is the default pool");
     std::unique_lock<std::shared_mutex> lg(instance_mutex_);
     auto pp = std::make_unique<PrivatePool>(pool_id);
     pp->is_host_mem_pool = true;
+    pp->blocks.allocator_ = std::move(allocator);
     bool inserted = graph_pools_.emplace(pool_id, std::move(pp)).second;
     TORCH_CHECK(
         inserted, "create_pool: pool (", pool_id.first, ", ", pool_id.second,
@@ -1505,6 +1569,15 @@ private:
   // memory comes from the calling thread.
   virtual void allocate_host_mem_pool_memory(size_t size, void** ptr) {
     allocate_host_memory(size, ptr);
+  }
+
+  // Allocates the memory of a new block of a pool that has its own allocator
+  // (create_pool). free_block must free such a block through
+  // block->allocator_.
+  virtual void allocate_host_memory_with_allocator(
+      HostMemPoolAllocator& allocator, size_t size, void** ptr) {
+    TORCH_CHECK_NOT_IMPLEMENTED(
+        false, "Not implemented for allocate_host_memory_with_allocator");
   }
 
   // Free block and release the pointer contained in block.
@@ -1790,7 +1863,9 @@ private:
   BlockPool default_pool_;
 
   // Blocks added to a PendingHostFrees, and blocks whose free was attempted,
-  // so that a failed allocation can wait for the frees in flight.
+  // so that a failed allocation can wait for the frees in flight. Frees
+  // through a pool's own allocator are not counted
+  // (PendingHostFrees::retry_waits_for).
   std::atomic<size_t> frees_started_{0};
   std::atomic<size_t> frees_finished_{0};
   std::mutex frees_mutex_;
@@ -1862,7 +1937,12 @@ struct TORCH_API HostAllocator : public at::Allocator {
   // (release_pool or end_allocate_current_thread_to_pool) frees its cached
   // blocks, with no allocator lock held. Blocks still in use or waiting for
   // events are freed by a later empty_cache().
-  virtual void create_pool(c10::MempoolId_t /*pool_id*/) {
+  // If allocator is set, the memory of the pool's blocks comes from it, and
+  // goes back to it, instead of the backend's default. For CUDA, it must
+  // return pinned host memory.
+  virtual void create_pool(
+      c10::MempoolId_t /*pool_id*/,
+      std::shared_ptr<HostMemPoolAllocator> /*allocator*/ = nullptr) {
     TORCH_CHECK_NOT_IMPLEMENTED(false, "Not implemented for create_pool");
   }
 
@@ -1984,8 +2064,10 @@ struct CachingHostAllocatorInterface : public HostAllocator {
     impl_->release_pool(pool_id);
   }
 
-  void create_pool(c10::MempoolId_t pool_id) override {
-    impl_->create_pool(pool_id);
+  void create_pool(
+      c10::MempoolId_t pool_id,
+      std::shared_ptr<HostMemPoolAllocator> allocator = nullptr) override {
+    impl_->create_pool(pool_id, std::move(allocator));
   }
 
   void begin_allocate_current_thread_to_pool(c10::MempoolId_t pool_id) override {

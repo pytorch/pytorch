@@ -897,25 +897,28 @@ void sigmoid_backward_kernel(TensorIteratorBase& iter) {
             return a * ((one_vec - b) * b).conj();
           });
     });
-  } else if (iter.dtype() == kBFloat16) {
-    auto one_vec = Vectorized<float>((float)1);
-    cpu_kernel_vec(
-        iter,
-        [=](BFloat16 a, BFloat16 b) -> BFloat16 {
-          float a0 = static_cast<float>(a);
-          float b0 = static_cast<float>(b);
-          return a0 * (float(1) - b0) * b0;
-        },
-        [=](Vectorized<BFloat16> a, Vectorized<BFloat16> b) {
-          auto [a0, a1] = convert_bfloat16_float(a);
-          auto [b0, b1] = convert_bfloat16_float(b);
-          a0 = a0 * (one_vec - b0) * b0;
-          a1 = a1 * (one_vec - b1) * b1;
-          return convert_float_bfloat16(a0, a1);
+  } else if (at::isReducedFloatingType(iter.dtype())) {
+    AT_DISPATCH_REDUCED_FLOATING_TYPES(
+        iter.dtype(), "sigmoid_backward_cpu", [&]() {
+          auto one_vec = Vectorized<float>(float{1});
+          cpu_kernel_vec(
+              iter,
+              [=](scalar_t a, scalar_t b) -> scalar_t {
+                float a0 = float(a);
+                float b0 = float(b);
+                return a0 * (float{1} - b0) * b0;
+              },
+              [=](Vectorized<scalar_t> a, Vectorized<scalar_t> b) {
+                auto [a0, a1] = convert_to_float<scalar_t>(a);
+                auto [b0, b1] = convert_to_float<scalar_t>(b);
+                a0 = a0 * (one_vec - b0) * b0;
+                a1 = a1 * (one_vec - b1) * b1;
+                return convert_from_float<scalar_t>(a0, a1);
+              });
         });
   } else {
-    AT_DISPATCH_FLOATING_TYPES_AND(
-        kHalf, iter.dtype(), "sigmoid_backward_cpu", [&]() {
+    AT_DISPATCH_FLOATING_TYPES(
+        iter.dtype(), "sigmoid_backward_cpu", [&]() {
           auto one_vec = Vectorized<scalar_t>((scalar_t)(1));
           cpu_kernel_vec(
               iter,
