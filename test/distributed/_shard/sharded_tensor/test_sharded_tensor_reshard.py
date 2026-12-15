@@ -33,6 +33,13 @@ if TEST_WITH_DEV_DBG_ASAN:
 class TestReshard(ShardedTensorTestBase):
     hw_classification = HardwareClassification.ACCELERATOR
 
+    def setUp(self):
+        # Each rank needs its own accelerator device. Keep the CPU variant in
+        # discovery and skip it before the workers spawn.
+        if getattr(self, "device_type", None) == "cpu":
+            self.skipTest("reshard tests need per-rank accelerator devices")
+        super().setUp()
+
     def _run_sharded_tensor_reshard(
         self, sharding_spec, reshard_spec, input_size, device_type
     ):
@@ -103,12 +110,7 @@ class TestReshard(ShardedTensorTestBase):
             st.reshard(reshard_spec)
 
 
-instantiate_device_type_tests(
-    TestReshard,
-    globals(),
-    except_for=["cpu"],
-    allow_xpu=True,
-)
+instantiate_device_type_tests(TestReshard, globals(), allow_xpu=True)
 
 if __name__ == "__main__":
     run_tests()
