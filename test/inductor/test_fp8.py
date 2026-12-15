@@ -3018,7 +3018,5 @@ instantiate_device_type_tests(TestE8M0ToFloat, globals(), allow_mps=True)
 
 
 if __name__ == "__main__":
-    from torch.utils._triton import has_triton
-
-    if HAS_CPU or has_triton():
+    if HAS_CPU or HAS_TRITON:
         run_tests()
