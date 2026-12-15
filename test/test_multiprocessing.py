@@ -1,6 +1,7 @@
 # Owner(s): ["module: multiprocessing"]
 import contextlib
 import copy
+import errno
 import gc
 import importlib
 import os
@@ -24,13 +25,16 @@ from torch.testing._internal.common_device_type import (
     skipXPUIf,
 )
 from torch.testing._internal.common_utils import (
+    getRocmVersion,
     HardwareClassification,
     IS_LINUX,
     IS_MACOS,
     IS_WINDOWS,
     load_tests,
     parametrize,
+    pidfd_getfd_errno,
     run_tests,
+    skipIfRocmVersionLessThan,
     set_warn_always_context,
     slowTest,
     subtest,
@@ -56,8 +60,7 @@ TEST_CUDA_IPC = (
     and sys.platform != "darwin"
     and sys.platform != "win32"
     and not IS_JETSON
-    and not TEST_WITH_ROCM
-)  # https://github.com/pytorch/pytorch/issues/90940
+)
 
 
 class SubProcess(mp.Process):
@@ -1064,6 +1067,8 @@ class TestMultiprocessingAccelerator(_MultiprocessingTestMixin, TestCase):
     @parametrize("expandable", [False, True])
     @parametrize("peer", [False, True])
     def test_rebuild_device_tensor(self, device, expandable, peer):
+        if expandable and TEST_WITH_ROCM and getRocmVersion() < (10, 2):
+            self.skipTest("expandable-segment IPC import fails before ROCm 10.2")
         device_type = torch.device(device).type
         if peer and (
             not TEST_MULTIACCELERATOR
@@ -1100,6 +1105,17 @@ class TestMultiprocessingAccelerator(_MultiprocessingTestMixin, TestCase):
                     mp.reductions._rebuild_device_tensor(
                         **dict(specs[0], storage_handle=bytes(wrong_handle))
                     )
+            if expandable and IS_LINUX and handle_type != 2:
+                # POSIX-fd handles are imported by duplicating the exporter's fds with
+                # pidfd_getfd, which sandboxed containers (e.g. the GB300 CI pods) may
+                # deny. Fabric handles never call it, and neither does the wrong-handle
+                # check above, so only the real import below is guarded. Probe by errno
+                # so only a denied syscall skips the test and a real import failure
+                # still fails. fd 0 exists in the child; EBADF would still mean the
+                # permission check passed.
+                err = pidfd_getfd_errno(proc.pid, 0)
+                if err in (errno.EPERM, errno.EACCES, errno.ENOSYS):
+                    self.skipTest(f"pidfd_getfd is denied here: {os.strerror(err)}")
             for dev in range(2 if peer else 1):
                 start = 3 * dev
                 tensors.extend(
@@ -1129,6 +1145,8 @@ class TestMultiprocessingAccelerator(_MultiprocessingTestMixin, TestCase):
                 proc.join()
         self.assertEqual(proc.exitcode, 0)
 
+    # recording an IPC-imported event hangs before ROCm 10.2
+    @skipIfRocmVersionLessThan((10, 2))
     @parametrize(
         "event_cls",
         [
@@ -1247,6 +1265,8 @@ class TestMultiprocessingAccelerator(_MultiprocessingTestMixin, TestCase):
         p2c.put(1)  # notify child that parent is done
         p.join()
 
+    # recording an IPC-imported event hangs before ROCm 10.2
+    @skipIfRocmVersionLessThan((10, 2))
     @parametrize(
         "event_cls",
         [

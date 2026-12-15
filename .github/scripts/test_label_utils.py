@@ -1,10 +1,14 @@
 from typing import Any
 from unittest import main, mock, TestCase
 
+from github_utils import GitHubComment
 from label_utils import (
+    BOT_AUTHORS,
     get_last_page_num_from_header,
     gh_get_labels,
     has_required_labels,
+    is_label_err_comment,
+    LABEL_ERR_MSG_TITLE,
 )
 from test_trymerge import mocked_gh_graphql
 from trymerge import GitHubPR
@@ -89,6 +93,36 @@ class TestLabelUtils(TestCase):
         "Test PR with 'topic: not user facing' label"
         pr = GitHubPR("pytorch", "pytorch", 75095)
         self.assertTrue(has_required_labels(pr))
+
+
+def comment_with(body_text: str | None, author_login: str) -> GitHubComment:
+    return GitHubComment(
+        body_text=body_text,
+        created_at="2026-12-04T00:00:00Z",
+        author_login=author_login,
+        author_url=None,
+        author_association="NONE",
+        editor_login=None,
+        database_id=1,
+        url="https://github.com/pytorch/pytorch/pull/1#issuecomment-1",
+    )
+
+
+class TestIsLabelErrComment(TestCase):
+    TITLE = LABEL_ERR_MSG_TITLE.replace("`", "")
+
+    def test_bot_label_error_comment(self) -> None:
+        comment = comment_with(f"# {self.TITLE}\nmore", BOT_AUTHORS[0])
+        self.assertTrue(is_label_err_comment(comment))
+
+    def test_other_author_or_text(self) -> None:
+        self.assertFalse(is_label_err_comment(comment_with(self.TITLE, "someone")))
+        self.assertFalse(
+            is_label_err_comment(comment_with("unrelated", BOT_AUTHORS[0]))
+        )
+
+    def test_comment_without_body(self) -> None:
+        self.assertFalse(is_label_err_comment(comment_with(None, BOT_AUTHORS[0])))
 
 
 if __name__ == "__main__":
