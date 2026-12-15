@@ -1719,6 +1719,32 @@ class TestDeserialize(_DeserializeGraphMixin, TestCase):
 
         self.check_graph(M(), (torch.tensor(1.0),))
 
+    @parametrize("op", ["abs", "floordiv", "floor", "ceil", "round"])
+    def test_sym_float_ops(self, op):
+        fn = {
+            "abs": abs,
+            "floordiv": lambda v: v // 2.0,
+            "floor": math.floor,
+            "ceil": math.ceil,
+            "round": lambda v: round(v, 1),
+        }[op]
+
+        class M(torch.nn.Module):
+            def forward(self, x):
+                return x * fn(x.sum().item())
+
+        self.check_graph(M(), (torch.tensor([1.5, -4.25]),))
+
+    def test_sym_int_ops(self):
+        class M(torch.nn.Module):
+            def forward(self, x):
+                n = x.shape[0]
+                return x.new_zeros(torch.sym_sum([math.floor(n / 2.0), abs(n - 100)]))
+
+        self.check_graph(
+            M(), (torch.rand(8),), dynamic_shapes={"x": {0: Dim("d", min=5, max=64)}}
+        )
+
     def test_arg_from(self):
         class M(torch.nn.Module):
             def __init__(self):

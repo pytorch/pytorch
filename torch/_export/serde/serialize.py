@@ -1,5 +1,6 @@
 # mypy: allow-untyped-defs
 import base64
+import builtins
 import copy
 import copyreg
 import dataclasses
@@ -196,7 +197,11 @@ _SYM_OPS = {
     operator.gt,
     operator.neg,
     operator.pos,
+    operator.abs,
     math.trunc,
+    math.floor,
+    math.ceil,
+    builtins.round,
     torch.sym_not,
     operator.mul,
     operator.add,
@@ -210,6 +215,7 @@ _SYM_OPS = {
     torch.sym_max,
     torch.sym_min,
     torch.sym_sqrt,
+    torch.sym_sum,
     operator.truediv,
     operator.and_,
     operator.or_,
@@ -2389,6 +2395,9 @@ class GraphModuleDeserializer(metaclass=Final):
             serialized_target_names = serialized_target.split(".")[1:]
         elif serialized_target.startswith("math"):
             module = math  # type: ignore[misc]
+            serialized_target_names = serialized_target.split(".")[1:]
+        elif serialized_target.startswith("builtins"):
+            module = builtins  # type: ignore[misc]
             serialized_target_names = serialized_target.split(".")[1:]
         elif serialized_target.startswith("#"):
             return self.deserialize_extension_operator(serialized_target)

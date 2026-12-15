@@ -18755,8 +18755,6 @@ def forward(self, x):
             state_dict.keys(),
         )
 
-    @testing.expectedFailureSerDer  # T202237665
-    @testing.expectedFailureSerDerNonStrict
     def test_dynamic_sym_round(self):
         class ModuleWithSymRound(torch.nn.Module):
             def forward(self, x):
