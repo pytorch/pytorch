@@ -22,6 +22,14 @@ createCustomAllocator(
 TORCH_CUDA_CPP_API void changeCurrentAllocator(
     const std::shared_ptr<c10::cuda::CUDACachingAllocator::CUDAAllocator>&
         allocator);
+// Internal (not public Python API): makes `allocator` current, also after
+// initialization, and returns the previous current allocator. Nothing else:
+// the caller keeps both alive (storages keep a raw pointer to the allocator
+// that made them) and inits `allocator` if needed. getCurrentAllocator() is
+// not changed, and a plain CUDAPluggableAllocator's deleter frees through it:
+// the memory of an allocator made current this way needs its own deleter.
+TORCH_CUDA_CPP_API c10::cuda::CUDACachingAllocator::CUDAAllocator*
+swapCurrentAllocator(c10::cuda::CUDACachingAllocator::CUDAAllocator* allocator);
 // torch.cuda.memory._route_capture_allocations. Begin, before a capture into
 // `pool` begins, makes a router current that sends the tensor allocations the
 // caching allocator would place into `pool` to `allocator`; end, after the
