@@ -241,8 +241,8 @@ class TestMultiProcessorCount(TestCase):
             XpuInterface,
             "get_device_properties",
             side_effect=[
-                SimpleNamespace(multi_processor_count=16, gpu_subslice_count=32),
-                SimpleNamespace(gpu_subslice_count=32),
+                SimpleNamespace(multi_processor_count=16, xe_core_count=32),
+                SimpleNamespace(xe_core_count=32),
             ],
         ):
             self.assertEqual(XpuInterface.get_multi_processor_count(), 16)

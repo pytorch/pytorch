@@ -2885,6 +2885,7 @@ class GraphLowering(torch.fx.Interpreter):
                         raise RuntimeError(
                             "When autotune_at_compile_time is False, AOTInductor generates "
                             "both JIT code and AOT code. The JIT code failed to run."
+                            "\n" + str(exc)
                         ) from exc
 
                 # Prepend config header with kernel compile results
@@ -3371,6 +3372,20 @@ class GraphLowering(torch.fx.Interpreter):
         return (
             name in self.graph_inputs and self.is_zero_dim_cpu_buffer(name)
         ) or name in self.zero_dim_cpu_tensor_list
+
+    @functools.cached_property
+    def input_symbols(self) -> OrderedSet[sympy.Symbol]:
+        symbols = OrderedSet[sympy.Symbol]()
+        for name, value in self.graph_inputs.items():
+            if isinstance(value, ir.TensorBox):
+                layout = self.graph_inputs_original[name].get_layout()
+                expressions = (*layout.size, *layout.stride)
+            else:
+                expressions = (value,)
+            for expr in expressions:
+                if isinstance(expr, sympy.Symbol):
+                    symbols.add(expr)
+        return symbols
 
 
 class SubgraphLowering(GraphLowering):
