@@ -2,6 +2,7 @@
 
 
 from collections.abc import Callable
+import unittest
 
 import torch
 from torch._dynamo.testing import rand_strided
@@ -16,6 +17,7 @@ from torch._inductor.utils import (
 )
 from torch._inductor.virtualized import V
 from torch.testing import FileCheck
+from torch.testing._internal.common_cuda import SM90OrLater
 from torch.testing._internal.common_device_type import (
     instantiate_device_type_tests,
     largeTensorTest,
@@ -26,6 +28,7 @@ from torch.testing._internal.common_utils import (
     TEST_WITH_ROCM,
 )
 from torch.testing._internal.inductor_utils import GPU_TYPE, HAS_GPU
+from torch.utils._triton import has_triton_stable_tma_api
 
 
 aten = torch.ops.aten
@@ -125,6 +128,30 @@ class TestTritonDotReduction(TestCase):
 
         self._check_equal(f, (x, y))
         self._check_code(f, (x, y), 1, 1)
+
+    def test_upcast_operands_skip_k_mask(self):
+        # Loads with other=0.0 already zero the K tail, through the bf16 -> fp32 ->
+        # bf16 casts around tl.dot. Small integers keep the dot exact.
+        x = torch.randint(-3, 4, (128, 100), device=GPU_TYPE).to(torch.bfloat16)
+        y = torch.randint(-3, 4, (100, 128), device=GPU_TYPE).to(torch.bfloat16)
+        with inductor_config.patch({"triton.codegen_upcast_to_fp32": True}):
+            actual, (code,) = run_and_get_code(torch.compile(torch.mm), x, y)
+        self.assertEqual(actual, x @ y)
+        self.assertNotIn("tl.where(", code)
+
+    @unittest.skipIf(
+        not (SM90OrLater and has_triton_stable_tma_api()) or torch.version.hip,
+        "requires NVIDIA sm90+ with Triton tensor descriptors",
+    )
+    @inductor_config.patch("triton.use_tensor_descriptor", True)
+    @inductor_config.patch(assume_aligned_inputs=True)
+    def test_tensor_descriptor_operands_skip_k_mask(self):
+        x = torch.randint(-3, 4, (128, 96), device=GPU_TYPE).to(torch.bfloat16)
+        y = torch.randint(-3, 4, (96, 128), device=GPU_TYPE).to(torch.bfloat16)
+        actual, (code,) = run_and_get_code(torch.compile(torch.mm), x, y)
+        self.assertEqual(actual, x @ y)
+        self.assertIn("tl.make_tensor_descriptor", code)
+        self.assertNotIn("tl.where(", code)
 
     # force_filter_reduction_configs compiles one config, XBLOCK=64, YBLOCK=128,
     # R0_BLOCK=64. On MI350 this kernel's second K loop,
