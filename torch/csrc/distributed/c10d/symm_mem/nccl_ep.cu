@@ -10,10 +10,12 @@
 #include <torch/csrc/distributed/c10d/symm_mem/nccl_devcomm_manager.hpp>
 #include <nccl_ep.h>
 
+#include <atomic>
 #include <mutex>
 #include <string_view>
-#include <unordered_set>
+#include <unordered_map>
 #include <utility>
+#include <vector>
 
 namespace c10d::nccl_ep {
 
@@ -22,16 +24,61 @@ static_assert(
     static_cast<int>(NcclEpHtFlow::PushPull) == NCCL_EP_HT_FLOW_PUSH_PULL &&
     static_cast<int>(NcclEpHtFlow::PullPush) == NCCL_EP_HT_FLOW_PULL_PUSH);
 
-struct NcclEpCommState {
-    std::mutex mutex;
-    std::unordered_set<void*> handles;
+struct NcclEpHandleState {
+    ncclEpHandle_t native_handle = nullptr;
+    // The native handle keeps device pointers to these tensors.
+    at::Tensor topk_idx;
+    at::Tensor recv_total_counter;
+    at::Tensor recv_expert_counter;
+    std::atomic<bool> retired{false};
 };
+
+enum class ProcessGroupStatus : uint8_t { Open, Closing, Closed, Aborted };
+
+struct NcclEpCommState {
+    NcclEpCommState(
+        c10::DeviceIndex device,
+        const c10::intrusive_ptr<::c10d::ProcessGroup>& pg)
+        : device(device), owner(pg) {}
+
+    std::mutex mutex;
+    const c10::DeviceIndex device;
+    const c10::weak_intrusive_ptr<::c10d::ProcessGroup> owner;
+    std::shared_ptr<std::atomic<ProcessGroupStatus>> pg_status;
+    ncclEpGroup_t native_group = nullptr;
+    bool closing = false;
+    std::vector<std::shared_ptr<NcclEpHandleState>> handles;
+    std::atomic<bool> retired{false};
+};
+
+struct NcclEpProcessGroupState {
+    explicit NcclEpProcessGroupState(const c10::intrusive_ptr<::c10d::ProcessGroup>& pg)
+        : owner(pg) {}
+
+    c10::weak_intrusive_ptr<::c10d::ProcessGroup> owner;
+    std::mutex mutex;
+    std::shared_ptr<std::atomic<ProcessGroupStatus>> status =
+        std::make_shared<std::atomic<ProcessGroupStatus>>(ProcessGroupStatus::Open);
+    std::vector<std::shared_ptr<NcclEpCommState>> groups;
+};
+
+static std::mutex pg_states_mutex;
+
+static auto& pg_states() {
+    // Destroying the registry at interpreter exit could release live CUDA storage.
+    static auto* states = new std::unordered_map<
+        const ::c10d::ProcessGroup*, std::shared_ptr<NcclEpProcessGroupState>>;
+    return *states;
+}
 
 class NcclEpOperation {
  public:
     explicit NcclEpOperation(const c10::intrusive_ptr<NcclEpGroup>& group)
-        : lock_(group->comm_state->mutex), guard_(group->device_index) {
-        TORCH_CHECK_VALUE(group->group != nullptr, "NCCL EP group is closed");
+        : lock_(group->comm_state->mutex), guard_(group->comm_state->device) {
+        TORCH_CHECK_VALUE(
+            group->comm_state->native_group && !group->comm_state->closing &&
+                group->comm_state->pg_status->load() == ProcessGroupStatus::Open,
+            "NCCL EP group is closed");
     }
 
     void check_device(const at::Tensor& tensor) const {
@@ -141,48 +188,205 @@ static ncclComm_t get_nccl_comm(
         pg->getGroupName());
 }
 
-// Destructors are noexcept; a throwing CHECK would std::terminate. Warn
-// instead of throwing as a defensive fallback.
-static void warn_destroy_result(ncclResult_t r, const char* what) {
-    if (r != ncclSuccess) {
-        TORCH_WARN(what, " ignoring ", ncclGetErrorString(r));
+static void destroy_handle(NcclEpHandleState& handle) {
+    NCCL_EP_CHECK(ncclEpHandleDestroy(std::exchange(handle.native_handle, nullptr)));
+    handle.topk_idx.reset();
+    handle.recv_total_counter.reset();
+    handle.recv_expert_counter.reset();
+}
+
+static void wait_for_ranks(
+    const c10::intrusive_ptr<::c10d::ProcessGroup>& pg,
+    c10::DeviceIndex device) {
+    const auto device_type = pg->hasBackendForDeviceType(at::kCUDA) ? at::kCUDA : at::kCPU;
+    ::c10d::BarrierOptions barrier;
+    if (device_type == at::kCUDA) {
+        barrier.device = c10::Device(at::kCUDA, device);
+        barrier.device_ids = {device};
+    }
+    // Native teardown runs on the host after the barrier has completed.
+    barrier.asyncOp = false;
+    // Keep internal EP fences out of ProcessGroup collective hooks.
+    auto work = pg->hasBackendForDeviceType(device_type)
+        ? pg->getBackend(device_type)->barrier(barrier)
+        : pg->barrier(barrier);
+    if (work) {
+        work->wait();
     }
 }
 
-NcclEpGroup::NcclEpGroup(c10::DeviceIndex device)
-    : device_index(device), comm_state(std::make_shared<NcclEpCommState>()) {}
+static void close_group(NcclEpCommState& state, bool drain_peers = false) {
+    c10::intrusive_ptr<::c10d::ProcessGroup> pg;
+    std::unique_lock<std::mutex> lock(state.mutex);
+    if (!state.native_group || state.closing ||
+        state.pg_status->load() == ProcessGroupStatus::Aborted) {
+        return;
+    }
+    c10::cuda::CUDAGuard guard(state.device);
+    if (drain_peers) {
+        pg = state.owner.lock();
+        TORCH_CHECK_VALUE(pg, "NCCL EP process group is closed");
+        // A backend callback can try to use this group during the fence.
+        state.closing = true;
+        lock.unlock();
+        try {
+            C10_CUDA_CHECK(cudaDeviceSynchronize());
+            wait_for_ranks(pg, state.device);
+        } catch (...) {
+            lock.lock();
+            state.closing = false;
+            throw;
+        }
+        lock.lock();
+        state.closing = false;
+        if (state.pg_status->load() == ProcessGroupStatus::Aborted) {
+            return;
+        }
+    }
+    auto native_group = std::exchange(state.native_group, nullptr);
+    const auto handles = std::exchange(state.handles, {});
+    for (const auto& handle : handles) {
+        destroy_handle(*handle);
+    }
+    NCCL_EP_CHECK(ncclEpGroupDestroy(native_group));
+}
+
+NcclEpGroup::NcclEpGroup(
+    c10::DeviceIndex device, const c10::intrusive_ptr<::c10d::ProcessGroup>& pg)
+    : comm_state(std::make_shared<NcclEpCommState>(device, pg)) {}
 
 NcclEpGroup::~NcclEpGroup() {
-    try {
-        close();
-    } catch (const std::exception& error) {
-        TORCH_WARN("Failed to close NCCL EP group: ", error.what());
-    }
+    comm_state->retired.store(true);
 }
 
 void NcclEpGroup::close() {
-    std::lock_guard<std::mutex> lock(comm_state->mutex);
-    if (!group) return;
-    c10::cuda::CUDAGuard guard(device_index);
-    C10_CUDA_CHECK(cudaDeviceSynchronize());
-    // Mark the group and every handle closed before destroying anything, so a
-    // failure below leaks native objects instead of leaving dangling pointers.
-    auto ep_group = reinterpret_cast<ncclEpGroup_t>(std::exchange(group, nullptr));
-    auto handles = std::exchange(comm_state->handles, {});
-    for (void* handle : handles) {
-        NCCL_EP_CHECK(ncclEpHandleDestroy(reinterpret_cast<ncclEpHandle_t>(handle)));
-    }
-    NCCL_EP_CHECK(ncclEpGroupDestroy(ep_group));
+    close_group(*comm_state, /*drain_peers=*/true);
 }
 
 NcclEpHandle::~NcclEpHandle() {
-    std::lock_guard<std::mutex> lock(group->comm_state->mutex);
-    if (handle && group->comm_state->handles.erase(handle)) {
-        c10::cuda::CUDAGuard guard(group->device_index);
-        warn_destroy_result(
-            ncclEpHandleDestroy(reinterpret_cast<ncclEpHandle_t>(handle)),
-            "NcclEpHandle::~NcclEpHandle()");
-        handle = nullptr;
+    state->retired.store(true);
+}
+
+static std::shared_ptr<NcclEpProcessGroupState> get_pg_state(
+    const c10::intrusive_ptr<::c10d::ProcessGroup>& pg) {
+    std::lock_guard<std::mutex> lock(pg_states_mutex);
+    auto& states = pg_states();
+    std::erase_if(states, [](const auto& entry) {
+        return entry.second->owner.expired() && entry.second->groups.empty();
+    });
+    auto it = states.find(pg.get());
+    if (it != states.end()) {
+        return it->second;
+    }
+    return states.emplace(pg.get(), std::make_shared<NcclEpProcessGroupState>(pg)).first->second;
+}
+
+enum class GroupStatus : uint8_t { Live, Retired, Closed };
+
+static void close_reclaimable_groups(
+    const c10::intrusive_ptr<::c10d::ProcessGroup>& pg,
+    c10::DeviceIndex device,
+    std::vector<std::shared_ptr<NcclEpCommState>>& groups) {
+    if (groups.empty()) {
+        return;
+    }
+    auto options = at::TensorOptions().dtype(at::kByte);
+    auto flags = at::empty({static_cast<int64_t>(groups.size())}, options);
+    auto* status = flags.data_ptr<uint8_t>();
+    for (size_t i = 0; i < groups.size(); ++i) {
+        std::lock_guard<std::mutex> lock(groups[i]->mutex);
+        status[i] = static_cast<uint8_t>(
+            !groups[i]->native_group ? GroupStatus::Closed :
+            groups[i]->retired.load() ? GroupStatus::Retired : GroupStatus::Live);
+    }
+    auto input = flags.to(c10::Device(at::kCUDA, device));
+    auto output = at::empty({static_cast<int64_t>(groups.size()) * pg->getSize()}, input.options());
+    ::c10d::AllgatherOptions opts;
+    opts.asyncOp = false;
+    if (auto work = pg->all_gather_single(output, input, opts)) {
+        work->wait();
+    }
+    auto votes = output.cpu();
+    const auto* all_flags = votes.const_data_ptr<uint8_t>();
+    std::vector<bool> destroy(groups.size(), false);
+    std::vector<bool> forget(groups.size(), false);
+    bool drain = false;
+    for (size_t i = 0; i < groups.size(); ++i) {
+        destroy[i] = true;
+        forget[i] = true;
+        for (int rank = 0; rank < pg->getSize(); ++rank) {
+            auto value = static_cast<GroupStatus>(all_flags[rank * groups.size() + i]);
+            destroy[i] = destroy[i] && value == GroupStatus::Retired;
+            forget[i] = forget[i] && value == GroupStatus::Closed;
+        }
+        if (destroy[i]) {
+            c10::cuda::CUDAGuard guard(groups[i]->device);
+            C10_CUDA_CHECK(cudaDeviceSynchronize());
+            drain = true;
+        }
+    }
+    if (drain) {
+        wait_for_ranks(pg, device);
+    }
+    for (size_t i = 0; i < groups.size(); ++i) {
+        if (destroy[i]) {
+            close_group(*groups[i]);
+        }
+    }
+    size_t kept = 0;
+    for (size_t i = 0; i < groups.size(); ++i) {
+        if (!destroy[i] && !forget[i]) {
+            if (kept != i) {
+                groups[kept] = std::move(groups[i]);
+            }
+            ++kept;
+        }
+    }
+    groups.resize(kept);
+}
+
+void nccl_ep_release_process_group(
+    const c10::intrusive_ptr<::c10d::ProcessGroup>& pg,
+    bool abort) {
+    std::shared_ptr<NcclEpProcessGroupState> state;
+    {
+        std::lock_guard<std::mutex> lock(pg_states_mutex);
+        auto it = pg_states().find(pg.get());
+        if (it == pg_states().end()) {
+            return;
+        }
+        state = it->second;
+    }
+    if (abort) {
+        // No safe local native destroy API exists after a failed peer. Leave
+        // the resources for process exit and never wait for a cleanup lock.
+        state->status->store(ProcessGroupStatus::Aborted);
+        return;
+    }
+    auto open = ProcessGroupStatus::Open;
+    state->status->compare_exchange_strong(open, ProcessGroupStatus::Closing);
+    std::lock_guard<std::mutex> lock(state->mutex);
+    if (state->status->load() != ProcessGroupStatus::Closing) {
+        return;
+    }
+    std::optional<c10::DeviceIndex> drained_device;
+    for (const auto& group : state->groups) {
+        std::lock_guard<std::mutex> group_lock(group->mutex);
+        if (group->native_group) {
+            c10::cuda::CUDAGuard guard(group->device);
+            C10_CUDA_CHECK(cudaDeviceSynchronize());
+            drained_device = group->device;
+        }
+    }
+    if (drained_device) {
+        wait_for_ranks(pg, *drained_device);
+    }
+    for (const auto& group : state->groups) {
+        close_group(*group);
+    }
+    auto closing = ProcessGroupStatus::Closing;
+    if (state->status->compare_exchange_strong(closing, ProcessGroupStatus::Closed)) {
+        state->groups.clear();
     }
 }
 
@@ -193,16 +397,35 @@ c10::intrusive_ptr<NcclEpGroup> nccl_ep_create_group(
     int64_t max_recv_tokens_per_rank,
     int64_t max_token_bytes, NcclEpHtFlow ht_flow) {
     const int64_t world_size = pg->getSize();
-    TORCH_CHECK(
-        world_size > 0 && num_experts % world_size == 0,
+    TORCH_CHECK_VALUE(
+        world_size > 0 && num_experts > 0 && num_experts % world_size == 0,
         "nccl_ep: num_experts (",
         num_experts,
-        ") must be divisible by world size (",
+        ") must be positive and divisible by world size (",
         world_size,
         ")");
     const auto device_index = at::cuda::current_device();
+    auto pg_state = get_pg_state(pg);
+    std::lock_guard<std::mutex> lock(pg_state->mutex);
+    TORCH_CHECK_VALUE(pg_state->status->load() == ProcessGroupStatus::Open, "NCCL EP process group is closed");
+    if (pg_state->groups.empty() && pg->hasBackendForDeviceType(at::kCUDA)) {
+        const auto backend = pg->getBackend(at::kCUDA)->getBackendName();
+        if (backend == "nccl" || backend == "nccl2" || backend == "nccl-lazy") {
+            // A lazy communicator must be initialized and published before
+            // lookup, including when this process group reuses a name.
+            wait_for_ranks(pg, device_index);
+        }
+    }
+    close_reclaimable_groups(pg, device_index, pg_state->groups);
     ncclComm_t comm = get_nccl_comm(pg);
+    const auto num_local_experts = num_experts / world_size;
+    const auto experts_per_lsa_team = ncclTeamLsa(comm).nRanks * num_local_experts;
+    TORCH_CHECK_VALUE(
+        experts_per_lsa_team % 4 == 0,
+        "NCCL EP requires a multiple of four experts per local NCCL team, got ",
+        experts_per_lsa_team);
 
+    pg_state->groups.reserve(pg_state->groups.size() + 1);
     ncclEpGroupConfig_t config = NCCL_EP_GROUP_CONFIG_INIT;
     config.algorithm = NCCL_EP_ALGO_HIGH_THROUGHPUT;
     config.num_experts = static_cast<unsigned int>(num_experts);
@@ -215,15 +438,15 @@ c10::intrusive_ptr<NcclEpGroup> nccl_ep_create_group(
     config.num_qp_per_rank = NCCL_EP_AUTO;
     config.num_channels = NCCL_EP_AUTO;
     config.ht_flow = static_cast<ncclEpHtFlow_t>(ht_flow);
-    auto result = c10::make_intrusive<NcclEpGroup>(device_index);
+    auto result = c10::make_intrusive<NcclEpGroup>(device_index, pg);
     result->group_name = pg->getGroupName();
-    result->num_local_experts = num_experts / pg->getSize();
+    result->num_local_experts = num_local_experts;
     result->max_dispatch_tokens_per_rank = max_dispatch_tokens_per_rank;
     result->max_recv_tokens_per_rank = max_recv_tokens_per_rank;
     result->max_token_bytes = max_token_bytes;
-    ncclEpGroup_t ep_group = nullptr;
-    NCCL_EP_CHECK(ncclEpCreateGroup(&ep_group, comm, &config));
-    result->group = ep_group;
+    result->comm_state->pg_status = pg_state->status;
+    pg_state->groups.push_back(result->comm_state);
+    NCCL_EP_CHECK(ncclEpCreateGroup(&result->comm_state->native_group, comm, &config));
     return result;
 }
 
@@ -242,7 +465,9 @@ c10::intrusive_ptr<NcclEpHandle> nccl_ep_create_handle(
         group->max_dispatch_tokens_per_rank,
         " tokens (max_dispatch_tokens_per_rank), got ",
         topk_idx.sizes());
-    TORCH_CHECK_VALUE(alignment > 0, "expert alignment must be positive");
+    TORCH_CHECK_VALUE(
+        alignment > 0 && (alignment & (alignment - 1)) == 0,
+        "expert alignment must be a positive power of two");
     TORCH_CHECK_VALUE(layout == NcclEpLayout::ExpertMajor || alignment == 1,
         "expert alignment is only supported for expert_major routing");
     // Release the operation lock before handle cleanup on an exception.
@@ -250,7 +475,15 @@ c10::intrusive_ptr<NcclEpHandle> nccl_ep_create_handle(
     NcclEpOperation operation(group);
     operation.check_device(topk_idx);
     auto stream = at::cuda::getCurrentCUDAStream();
-    auto ep_group = reinterpret_cast<ncclEpGroup_t>(group->group);
+    auto& state = *group->comm_state;
+    std::erase_if(state.handles, [](const auto& handle) {
+        if (!handle->retired.load()) {
+            return false;
+        }
+        destroy_handle(*handle);
+        return true;
+    });
+    state.handles.reserve(state.handles.size() + 1);
 
     auto recv_total_counter = at::empty(
         {1}, topk_idx.options().dtype(at::kInt));
@@ -301,30 +534,19 @@ c10::intrusive_ptr<NcclEpHandle> nccl_ep_create_handle(
 
     ncclEpHandleConfig_t handle_config = NCCL_EP_HANDLE_CONFIG_INIT;
     handle_config.dispatch_output_per_expert_alignment = static_cast<size_t>(alignment);
-    ncclEpHandle_t ep_handle = nullptr;
+    auto resources = std::make_shared<NcclEpHandleState>();
+    handle = c10::make_intrusive<NcclEpHandle>(group, resources, layout, group->group_name);
+    resources->topk_idx = std::move(topk.t);
+    resources->recv_total_counter = std::move(recv_total_counter);
+    resources->recv_expert_counter = std::move(expert_counter);
+    state.handles.push_back(resources);
     NCCL_EP_CHECK(ncclEpCreateHandle(
-        &ep_handle, ep_group,
+        &resources->native_handle, state.native_group,
         to_nccl_layout(layout),
         &topk.desc,
         &layout_info,
         &handle_config,
         stream));
-
-    handle = c10::make_intrusive<NcclEpHandle>(
-        group,
-        ep_handle,
-        layout,
-        group->group_name,
-        std::move(topk.t),
-        std::move(recv_total_counter),
-        std::move(expert_counter));
-    try {
-        group->comm_state->handles.insert(ep_handle);
-    } catch (...) {
-        ncclEpHandleDestroy(ep_handle);
-        handle->handle = nullptr;
-        throw;
-    }
     return handle;
 }
 
@@ -338,17 +560,17 @@ void nccl_ep_update_handle(
         topk_idx.scalar_type());
     NcclEpOperation operation(handle->group);
     TORCH_CHECK_VALUE(
-        topk_idx.sizes() == handle->topk_idx.sizes(),
+        topk_idx.sizes() == handle->state->topk_idx.sizes(),
         "Routing updates must preserve the original top-k shape");
     TORCH_CHECK_VALUE(
-        topk_idx.device() == handle->topk_idx.device(),
+        topk_idx.device() == handle->state->topk_idx.device(),
         "Routing updates must preserve the original device");
     TORCH_CHECK_VALUE(
         handle->layout != NcclEpLayout::ExpertMajor || recv_expert_counter.has_value(),
         "expert_major routing updates require per-expert token counts");
     operation.check_device(topk_idx);
-    if (handle->recv_total_counter.defined()) operation.check_device(handle->recv_total_counter);
-    at::Tensor expert_counter = recv_expert_counter.value_or(handle->recv_expert_counter);
+    if (handle->state->recv_total_counter.defined()) operation.check_device(handle->state->recv_total_counter);
+    at::Tensor expert_counter = recv_expert_counter.value_or(handle->state->recv_expert_counter);
     if (expert_counter.defined()) {
         TORCH_CHECK_VALUE(
             expert_counter.dim() == 1 && expert_counter.scalar_type() == at::kInt &&
@@ -359,7 +581,7 @@ void nccl_ep_update_handle(
     }
     EpTensor topk(topk_idx.to(at::kLong));
     std::optional<EpTensor> total;
-    if (handle->recv_total_counter.defined()) total.emplace(handle->recv_total_counter);
+    if (handle->state->recv_total_counter.defined()) total.emplace(handle->state->recv_total_counter);
     std::optional<EpTensor> counter;
     if (expert_counter.defined()) counter.emplace(expert_counter);
     ncclEpLayoutInfo_t layout_info = NCCL_EP_LAYOUT_INFO_INIT;
@@ -367,28 +589,28 @@ void nccl_ep_update_handle(
     layout_info.expert_counters = counter ? &counter->desc : nullptr;
     auto stream = at::cuda::getCurrentCUDAStream();
     NCCL_EP_CHECK(ncclEpUpdateHandle(
-        reinterpret_cast<ncclEpHandle_t>(handle->handle),
+        handle->state->native_handle,
         &topk.desc,
         &layout_info,
         stream));
-    handle->topk_idx = std::move(topk.t);
-    handle->recv_expert_counter = std::move(expert_counter);
+    handle->state->topk_idx = std::move(topk.t);
+    handle->state->recv_expert_counter = std::move(expert_counter);
 }
 
 int64_t nccl_ep_handle_get_num_recv_tokens(
     const c10::intrusive_ptr<NcclEpHandle>& handle) {
     NcclEpOperation operation(handle->group);
     TORCH_CHECK(
-        handle->recv_total_counter.defined(),
+        handle->state->recv_total_counter.defined(),
         "nccl_ep_handle_get_num_recv_tokens: handle has no recv_total_counter");
-    return handle->recv_total_counter.item<int32_t>();
+    return handle->state->recv_total_counter.item<int32_t>();
 }
 
 // libnccl_ep checks these shapes only with assert(), which Release builds
 // compile out, so mismatches would become out-of-bounds device accesses.
 // Combine inputs are not bounded here: they may be sliced to the device-side
 // receive count.
-static void check_rows(
+static int64_t check_rows(
     const NcclEpHandle& handle,
     const at::Tensor& tokens,
     const char* name,
@@ -411,6 +633,7 @@ static void check_rows(
         row_bytes <= handle.group->max_token_bytes,
         name, " rows are ", row_bytes, " bytes, above max_token_bytes (",
         handle.group->max_token_bytes, ")");
+    return row_bytes;
 }
 
 static void check_weights(
@@ -430,9 +653,13 @@ static void check_dispatch_shapes(
     const at::Tensor& out_tokens,
     const std::optional<at::Tensor>& out_topk_weights,
     const std::optional<at::Tensor>& out_topk_idx) {
-    const auto& topk = handle.topk_idx;
+    const auto& topk = handle.state->topk_idx;
     const int64_t capacity = handle.group->max_recv_tokens_per_rank;
-    check_rows(handle, tokens, "tokens");
+    const auto row_bytes = check_rows(handle, tokens, "tokens");
+    TORCH_CHECK_VALUE(
+        row_bytes > 0 && row_bytes % 16 == 0,
+        "NCCL EP dispatch token rows must be a positive multiple of 16 bytes, got ",
+        row_bytes);
     TORCH_CHECK_VALUE(
         tokens.size(0) == topk.size(0),
         "tokens must have one row per routed token (", topk.size(0), "), got ",
@@ -475,7 +702,7 @@ static void check_combine_shapes(
     const std::optional<at::Tensor>& topk_weights,
     const std::optional<at::Tensor>& out_topk_weights,
     bool mxfp8) {
-    const auto& topk = handle.topk_idx;
+    const auto& topk = handle.state->topk_idx;
     check_rows(handle, expert_tokens, "expert_tokens", mxfp8);
     TORCH_CHECK_VALUE(
         out_tokens.dim() == 2 && out_tokens.size(0) == topk.size(0) &&
@@ -533,7 +760,7 @@ static void nccl_ep_dispatch_impl(
         }
     }
     auto stream = at::cuda::getCurrentCUDAStream();
-    auto ep_handle = reinterpret_cast<ncclEpHandle_t>(handle->handle);
+    auto ep_handle = handle->state->native_handle;
 
     // topk_idx is bound to the handle at nccl_ep_create_handle time; the new
     // ncclEpDispatch API doesn't take it as a per-call input.
@@ -611,7 +838,7 @@ static void nccl_ep_combine_impl(
         *handle, expert_tokens, out_tokens, topk_weights, out_topk_weights,
         quant_recipe == NCCL_EP_COMB_QUANT_MXFP8);
     auto stream = at::cuda::getCurrentCUDAStream();
-    auto ep_handle = reinterpret_cast<ncclEpHandle_t>(handle->handle);
+    auto ep_handle = handle->state->native_handle;
 
     operation.check_device(expert_tokens);
     operation.check_device(out_tokens);
@@ -707,7 +934,8 @@ void nccl_ep_combine_backward_quantized(
 
 namespace c10d::nccl_ep {
 
-NcclEpGroup::NcclEpGroup(c10::DeviceIndex device) : device_index(device) {}
+NcclEpGroup::NcclEpGroup(
+    c10::DeviceIndex, const c10::intrusive_ptr<::c10d::ProcessGroup>&) {}
 NcclEpGroup::~NcclEpGroup() = default;
 NcclEpHandle::~NcclEpHandle() = default;
 
@@ -716,6 +944,12 @@ NcclEpHandle::~NcclEpHandle() = default;
 }
 
 void NcclEpGroup::close() {
+    not_supported();
+}
+
+void nccl_ep_release_process_group(
+    const c10::intrusive_ptr<::c10d::ProcessGroup>&,
+    bool) {
     not_supported();
 }
 
