@@ -3394,14 +3394,14 @@ class TestShardedTensorFromLocalShards(ShardedTensorTestBase):
                 wrong_pin_memory_shards, sharded_tensor_metadata
             )
 
-
-class TestShardedTensorPinMemoryHost(ShardedTensorTestBase):
-    hw_classification = HardwareClassification.GENERIC
-
     @with_comms(init_rpc=False, backend="gloo")
+    @skip_if_lt_x_gpu(4)
     def test_init_from_local_shards_invalid_pin_memory(self):
-        # pin memory can only be on dense cpu; an explicit backend keeps this
-        # CPU-shard case on Gloo instead of the variant's accelerator backend.
+        # The shards are CPU tensors, but pin_memory=True still uses the active
+        # accelerator's pinned-memory allocator, so this cannot run on a
+        # CPU-only host: it stays on the ACCELERATOR class even though it does
+        # not take the injected device. An explicit backend keeps the case on
+        # Gloo instead of the variant's accelerator backend.
         self.assertEqual(dist.get_backend(), "gloo")
         local_shard_metadata = ShardMetadata(
             shard_offsets=[(self.rank // 2) * 5, (self.rank % 2) * 5],
