@@ -19605,6 +19605,31 @@ def forward(self, x):
         self.assertEqual(ep.constants["nested.constant"], m.nested.constant)
         self.assertEqual(ep.module()(torch.ones(2, 3)), m(torch.ones(2, 3)))
 
+    def test_lifted_constant_bound_forward(self):
+        class Leaf(torch.nn.Module):
+            def forward(self, x):
+                return x + torch.tensor(2.0)
+
+        class Block(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.leaf = Leaf()
+
+            def forward(self, x):
+                return self.leaf(x)
+
+        wrapper = torch.nn.Module()
+        wrapper.block = Block()
+        wrapper.forward = wrapper.block.forward
+        model = torch.nn.Sequential(Block(), wrapper)
+        x = torch.ones(3)
+        ep = export(model, (x,), strict=True)
+        self.assertEqual(ep.module()(x), model(x))
+        self.assertEqual(
+            ep.graph_signature.lifted_tensor_constants,
+            ["0.leaf.lifted_tensor_0", "1.lifted_tensor_1"],
+        )
+
     def test_constant_name(self):
         class Nested(torch.nn.Module):
             def __init__(self) -> None:
