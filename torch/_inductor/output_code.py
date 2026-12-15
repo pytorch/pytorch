@@ -338,7 +338,6 @@ def cudagraph_post_compile(
     # Check if bisector wants to disable cudagraphs for this graph
     if CompilerBisector.disable_subsystem("inductor", "cudagraphs"):
         BoxedBool.disable(cudagraphs)
-        maybe_handle_backward_generation(compiled_graph, boxed_forward_device_index)
         log_cudagraph_skip_and_bump_counter("skipping cudagraphs due to bisector")
         return
 
@@ -401,7 +400,6 @@ def cudagraph_post_compile(
 
     else:
         BoxedBool.disable(cudagraphs)
-        maybe_handle_backward_generation(compiled_graph, boxed_forward_device_index)
 
         if any(is_gpu(device) for device in compiled_graph.device_types):
             # prefer better disable_cudagraphs_reason bc stack trace
@@ -434,7 +432,6 @@ def cudagraph_partition_post_compile(
 
     if CompilerBisector.disable_subsystem("inductor", "cudagraphs"):
         BoxedBool.disable(cudagraphs)
-        maybe_handle_backward_generation(compiled_graph, boxed_forward_device_index)
         log_cudagraph_skip_and_bump_counter("skipping cudagraphs due to bisector")
         return
 
@@ -452,7 +449,6 @@ def cudagraph_partition_post_compile(
     ):
         # cudagraphify is not called if there are no partitions
         BoxedBool.disable(cudagraphs)
-        maybe_handle_backward_generation(compiled_graph, boxed_forward_device_index)
         if runtime_reason:
             log_cudagraph_skip_and_bump_counter(runtime_reason)
         return
@@ -648,6 +644,7 @@ class CompiledFxGraph(OutputCode):
     kernel_free_cudagraph: bool
 
     cudagraph_info: CudagraphCachedInfo | None
+    cudagraphs_requested: bool
     partition_maps: list[GraphPartitionMap] | None
     partition_plan: GraphPartitionPlan
     has_uncaptured_partition: bool
@@ -757,6 +754,10 @@ class CompiledFxGraph(OutputCode):
         self.inputs_to_check = ()
 
         cudagraph_info = None
+        # Whether the graph compiled with CUDA graphs asked for. Lowering can
+        # still keep it out of them (disabled_cudagraphs_reason), which leaves
+        # no cudagraph_info, as when they were not asked for.
+        self.cudagraphs_requested = bool(cudagraphs)
         if cudagraphs:
             # check cudagraph disabling reasons from inductor lowering
             if self.disabled_cudagraphs_reason:
@@ -996,6 +997,10 @@ class CompiledFxGraph(OutputCode):
             raise AssertionError("graph_kwargs['is_backward'] must not be None")
         is_backward = graph_kwargs["is_backward"]
         cudagraphs: BoxedBool = graph_kwargs["cudagraphs"]
+        was_cudagraphs = bool(cudagraphs)
+        boxed_forward_device_index = graph_kwargs.get(
+            "boxed_forward_device_index", None
+        )
 
         # When a CUDAGraphPolicy is set and it says not to wrap this
         # inner CompiledFxGraph (e.g. because wrapping happens at the
@@ -1038,19 +1043,9 @@ class CompiledFxGraph(OutputCode):
                     counters["inductor"]["cudagraph_skips"] += 1
                 BoxedBool.disable(cudagraphs)
             else:
-                if is_backward:
-                    if "boxed_forward_device_index" not in graph_kwargs:
-                        raise AssertionError(
-                            "Expected 'boxed_forward_device_index' in graph_kwargs"
-                        )
-                    boxed_forward_device_index = graph_kwargs[
-                        "boxed_forward_device_index"
-                    ]
-                else:
-                    # On the forward we don't know whether or not
-                    # boxed_forward_device_index is set yet
-                    boxed_forward_device_index = graph_kwargs.get(
-                        "boxed_forward_device_index", None
+                if is_backward and "boxed_forward_device_index" not in graph_kwargs:
+                    raise AssertionError(
+                        "Expected 'boxed_forward_device_index' in graph_kwargs"
                     )
 
                 if self.partition_plan.cudagraphs_per_partition and policy is None:
@@ -1074,6 +1069,16 @@ class CompiledFxGraph(OutputCode):
                         constants.unwrap(self),
                         boxed_forward_device_index,
                     )
+
+        # See [Backward Generation Handling]: if the forward was cudagraphed
+        # and this backward is not (skipped above, during lowering, or by
+        # override_cudagraphs), mark the manager when the backward runs.
+        if is_backward and not cudagraphs:
+            if was_cudagraphs or (
+                boxed_forward_device_index is not None
+                and boxed_forward_device_index.value is not None
+            ):
+                maybe_handle_backward_generation(self, boxed_forward_device_index)
         inputs_to_check = self.inputs_to_check
         # cudagraphs could have been disabled from the earlier conditions
         # so we still need to realign inputs if that happens
@@ -1215,9 +1220,8 @@ class CompiledAOTI(OutputCode):
         if not config.aot_inductor.link_libtorch:
             return
 
-        if (
-            torch._inductor.cpp_builder._IS_MACOS
-            or torch._inductor.cpp_builder._IS_WINDOWS
+        if torch._inductor.cpp_builder._IS_MACOS or (
+            torch._inductor.cpp_builder._IS_WINDOWS and torch.version.hip is None
         ):
             return
 
@@ -1231,8 +1235,11 @@ class CompiledAOTI(OutputCode):
             return
 
         if isinstance(self.filename, list):
+            lib_ext = ".pyd" if torch._inductor.cpp_builder._IS_WINDOWS else ".so"
             current_callable = next(
-                fn for fn in self.filename if isinstance(fn, str) and fn.endswith(".so")
+                fn
+                for fn in self.filename
+                if isinstance(fn, str) and fn.endswith(lib_ext)
             )
         else:
             current_callable = self.filename

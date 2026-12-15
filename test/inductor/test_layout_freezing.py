@@ -369,6 +369,26 @@ class TestLayoutFreezingDevice(TestCase):
         self.assertEqual(actual, expected)
 
     @onlyAccelerator
+    @torch._dynamo.config.patch(capture_scalar_outputs=True)
+    def test_unbacked_slice_of_padded_cat(self, device):
+        # https://github.com/pytorch/pytorch/issues/207451
+        def fn(x1, x2, size_t):
+            v1 = torch.cat([x1, x2], dim=1)
+            return torch.cat([v1, v1[:, 0 : size_t.item()]], dim=1)
+
+        x1 = torch.randn(4, 20, 5, 7, device=device)
+        x2 = torch.randn(4, 19, 5, 7, device=device)
+        size_t = torch.tensor(39, device=device)
+        with inductor_config.patch(
+            comprehensive_padding=True, padding_stride_threshold=0
+        ):
+            metrics.reset()
+            expected = fn(x1, x2, size_t)
+            actual = torch.compile(fn, fullgraph=True)(x1, x2, size_t)
+        self.assertTrue(metrics.num_comprehensive_padding > 0)
+        self.assertEqual(actual, expected)
+
+    @onlyAccelerator
     def test_sdpa_computed_bias_with_reuse(self, device):
         # A realized-but-flexible bias (realized by a second consumer) must
         # take the require_* path, which freezes it into the wanted order in
