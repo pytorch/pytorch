@@ -1,4 +1,5 @@
 import math
+import threading
 import weakref
 from collections.abc import Callable, Sequence
 from itertools import chain, groupby
@@ -1120,18 +1121,20 @@ def _is_capturing(stream: torch.Stream) -> bool:
 
 
 # One guard per storage, created when FSDP allocates the buffer; each stream
-# the storage is handed to (again) adds a consumer. No lock: a thread notes or
-# hands over a storage only while it holds it, the finalizer runs once no thread
-# does, and each shared access is a single dict operation.
+# the storage is handed to (again) adds a consumer
 _grad_free_guards: weakref.WeakKeyDictionary[torch.UntypedStorage, _GradFreeGuard] = (
     weakref.WeakKeyDictionary()
 )
 # Errors of finalizers that could not order a free, by allocation stream
 _grad_free_errors: dict[torch.Stream, str] = {}
+# Autograd runs post-backward on several threads and finalizers run on any
+# thread; reentrant since a finalizer can run while its thread holds the lock
+_guard_lock = threading.RLock()
 
 
 def _record_grad_free_error(allocation_stream: torch.Stream, error: str) -> None:
-    _grad_free_errors.setdefault(allocation_stream, error)
+    with _guard_lock:
+        _grad_free_errors.setdefault(allocation_stream, error)
 
 
 def _raise_if_grad_free_failed(*streams: torch.Stream) -> None:
@@ -1140,9 +1143,12 @@ def _raise_if_grad_free_failed(*streams: torch.Stream) -> None:
     on."""
     if not _grad_free_errors:
         return
-    errors = [
-        error for stream in streams if (error := _grad_free_errors.pop(stream, None))
-    ]
+    with _guard_lock:
+        errors = [
+            error
+            for stream in streams
+            if (error := _grad_free_errors.pop(stream, None))
+        ]
     if errors:
         raise RuntimeError(errors[0])
 
@@ -1155,8 +1161,9 @@ def _note_grad_allocation(
     if buffer.is_cpu:
         return
     storage = buffer.untyped_storage()
-    if storage not in _grad_free_guards:
-        _grad_free_guards[storage] = _GradFreeGuard(allocation_stream)
+    with _guard_lock:
+        if storage not in _grad_free_guards:
+            _grad_free_guards[storage] = _GradFreeGuard(allocation_stream)
 
 
 def _hand_off_grad_output(
@@ -1184,12 +1191,13 @@ def _hand_over_grad(
     if grad.is_cpu:
         return
     storage = grad.untyped_storage()
-    guard = _grad_free_guards.get(storage)
-    if guard is None:
-        if hook_stream is None:
-            return
-        guard = _grad_free_guards[storage] = _GradFreeGuard(hook_stream)
-    guard.add_consumer(storage, consumer_stream)
+    with _guard_lock:
+        guard = _grad_free_guards.get(storage)
+        if guard is None:
+            if hook_stream is None:
+                return
+            guard = _grad_free_guards[storage] = _GradFreeGuard(hook_stream)
+        guard.add_consumer(storage, consumer_stream)
 
 
 def _accumulate_sharded_grad(
