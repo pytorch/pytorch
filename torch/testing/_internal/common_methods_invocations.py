@@ -14967,6 +14967,11 @@ op_db: list[OpInfo] = [
                DecorateInfo(toleranceOverride({torch.float32: tol(atol=0, rtol=1e-5)}),
                             'TestCommon', 'test_noncontiguous_samples',
                             device_type='cpu'),
+               # With a strided out=, CPU bmm for the sample with shapes (S, S, M, M), (S, S, M, S)
+               # runs one gemm per matrix instead of one batched gemm, so float32 results can
+               # differ in the last bits (one element by 1.05e-5 on x86 with MKL)
+               DecorateInfo(toleranceOverride({torch.float32: tol(atol=1e-4, rtol=0)}),
+                            'TestCommon', 'test_out', device_type='cpu'),
                DecorateInfo(
                    toleranceOverride({
                        torch.float32: tol(atol=1e-5, rtol=1e-5),
