@@ -1931,14 +1931,82 @@ else:
                     self._assert_dual_launch(compiled, fn, (y,), largest)
 
     @onlyAccelerator
-    @parametrize("check", ["op_outside_allowlist", "index_dtype_read"])
+    @parametrize(
+        "op",
+        [
+            "pointwise",
+            "transposed",
+            "softmax",
+            "index_select",
+            "embedding",
+            "layer_norm",
+        ],
+    )
+    def test_dual_index_dtype_shared_body_matches_separate(self, device, op):
+        """The int64 version that reuses the int32 version's body is the kernel that
+        generating the int64 version from the nodes gives, when both are generated
+        with the same hints (so that they make the same choices): the same code, up to
+        the names of temporaries."""
+        import torch._inductor.codegen.simd as simd
+
+        fn = {
+            "pointwise": lambda x: (x * 1.5 + 1).sin(),
+            "transposed": lambda x: x.t().contiguous() + 1,
+            "softmax": lambda x: torch.softmax(x, -1),
+            "index_select": lambda x: x.index_select(
+                0, torch.arange(x.shape[0] - 1, -1, -1, device=x.device)
+            ),
+            "embedding": lambda x: torch.nn.functional.embedding(
+                torch.arange(x.shape[0], device=x.device) % 7, x
+            ),
+            "layer_norm": lambda x: torch.nn.functional.layer_norm(x, (x.shape[-1],)),
+        }[op]
+
+        def int64_sources(shared):
+            torch._dynamo.reset()
+            with (
+                config.patch(
+                    dual_index_dtype_kernels=True, dual_index_dtype_shared_body=shared
+                ),
+                _lowered_int32_limit(),
+                # Generate the int64 version with the example's hints, like the int32
+                # version, so that a separately generated one makes the same choices.
+                unittest.mock.patch.object(
+                    simd, "_int64_kernel_hint_overrides", lambda conditions: None
+                ),
+            ):
+                x = torch.randn(64, 64, device=device)
+                _, (code, *_) = run_and_get_code(torch.compile(fn, dynamic=True), x)
+            sources = re.findall(
+                r"def triton_\w+_i64_\d+\(.*?(?=\n\n)", code, flags=re.DOTALL
+            )
+            names: dict[str, str] = {}
+            return [
+                re.sub(
+                    r"\btmp\d+\b", lambda m: names.setdefault(m[0], f"t{len(names)}"), s
+                )
+                for s in sources
+            ]
+
+        shared = int64_sources(True)
+        self.assertTrue(shared)
+        self.assertEqual(shared, int64_sources(False))
+
+    @onlyAccelerator
+    @parametrize(
+        "check", ["op_outside_allowlist", "index_dtype_read", "index_and_int32_value"]
+    )
     def test_dual_index_dtype_shared_body_fails_closed(self, device, check):
         """A body that depends on the index dtype beyond the placeholders is not
         shared: an op outside _INDEX_DTYPE_AGNOSTIC_OPS on a value computed from the
         index arithmetic (here a cat's >=, with >= taken off the list), or a read of
         the index dtype outside the placeholders (here an argmax's index dtype, with
-        argmax let through to body generation). The int64 version then builds its own
-        body, and both versions are right on their side of the lowered int32 limit."""
+        argmax let through to body generation). Or an index used both as an index and
+        as an explicit int32 value, which the flag-off kernel writes as one variable
+        and a shared body as two: the int32 version is then generated again without
+        placeholders, so that it stays the flag-off kernel. The int64 version builds
+        its own body, and both versions are right on their side of the lowered int32
+        limit."""
         import torch._inductor.codegen.common as common
         from torch._inductor.codegen.simd import SIMDScheduling
         from torch.utils._ordered_set import OrderedSet
@@ -1954,7 +2022,7 @@ else:
                 "_INDEX_DTYPE_AGNOSTIC_OPS",
                 common._INDEX_DTYPE_AGNOSTIC_OPS - OrderedSet(["ge"]),
             )
-        else:
+        elif check == "index_dtype_read":
 
             def fn(x):
                 return x.argmax(-1)
@@ -1965,14 +2033,37 @@ else:
                 "_can_share_index_dtype_body",
                 staticmethod(lambda kernel_features: True),
             )
+        else:
+
+            def fn(x):
+                rows = torch.arange(2 * x.shape[0], device=x.device, dtype=torch.int32)
+                return torch.cat([x, x * 2], 0).to(torch.int32) + rows[:, None]
+
+            largest = 2
+            patch = contextlib.nullcontext()
+
+        def int32_kernels(code):
+            defs = re.findall(r"@triton_heuristics\..*?(?=\n\n)", code, flags=re.DOTALL)
+            defs = [
+                re.sub(r"filename=[^\n]*\n", "", d) for d in defs if "_i64_" not in d
+            ]
+            return sorted(re.sub(r"triton_\w+", "KERNEL", d) for d in defs)
+
+        x = torch.randn(64, 64, device=device)
+        torch._dynamo.reset()
+        with config.patch(dual_index_dtype_kernels=False), patch:
+            _, (flag_off, *_) = run_and_get_code(torch.compile(fn, dynamic=True), x)
+        torch._dynamo.reset()
         counters.clear()
         compiled = torch.compile(fn, dynamic=True)
         with config.patch(dual_index_dtype_kernels=True), _lowered_int32_limit(), patch:
-            x = torch.randn(64, 64, device=device)
-            self.assertEqual(compiled(x), fn(x))
+            actual, (code, *_) = run_and_get_code(compiled, x)
+            self.assertEqual(actual, fn(x))
             self.assertGreater(
                 counters["inductor"]["dual_index_dtype_separate_body"], 0
             )
+            if check == "index_and_int32_value":
+                self.assertEqual(int32_kernels(code), int32_kernels(flag_off))
             for rows in [512, 3]:
                 y = torch.randn(rows, 512, device=device)
                 self._assert_dual_launch(compiled, fn, (y,), largest * y.numel())
@@ -2058,10 +2149,75 @@ else:
         self.assertIn("libdevice", calls)
 
     @onlyAccelerator
+    def test_dual_index_dtype_int64_compile_info(self, device):
+        """The int64 version records the compile it belongs to, and whether it is in a
+        backward graph, like the graph's other kernels, although it is compiled only by
+        its first launch: its compile and tuning there are reported under that
+        compile."""
+        from torch._inductor.runtime.triton_heuristics import CachingAutotuner
+
+        launched = []
+        run = CachingAutotuner.run
+
+        def record(kernel, *args, **kwargs):
+            launched.append(kernel)
+            return run(kernel, *args, **kwargs)
+
+        def fn(x):
+            return (x.sin() * 2).sum()
+
+        compiled = torch.compile(fn, dynamic=True)
+        with config.patch(dual_index_dtype_kernels=True), _lowered_int32_limit():
+            x = torch.randn(64, 512, device=device, requires_grad=True)
+            compiled(x).backward()
+            with unittest.mock.patch.object(CachingAutotuner, "run", record):
+                y = torch.randn(256, 512, device=device, requires_grad=True)
+                compiled(y).backward()
+        int64 = [k for k in launched if "_i64_" in k.inductor_meta["kernel_name"]]
+        self.assertTrue(int64)
+        self.assertTrue(all(k.compile_id is not None for k in int64))
+        self.assertTrue(any(k.is_backward for k in int64))
+        self.assertTrue(any(not k.is_backward for k in int64))
+
+    @onlyAccelerator
+    def test_dual_index_dtype_int64_compiled_with_graph_for_artifacts(self, device):
+        """A compile saved into an artifact (bundled_autograd_cache: precompile
+        capture, AOT compile) compiles the int64 version with the graph's other
+        kernels, not on its first launch: the artifact ships only the kernels its
+        compile compiled."""
+        from torch._inductor.runtime.triton_heuristics import CachingAutotuner
+
+        compiled_kernels = []
+        precompile = CachingAutotuner.precompile
+
+        def record_compile(self, warm_cache_only=False, *args, **kwargs):
+            if not warm_cache_only:
+                compiled_kernels.append(self.inductor_meta.get("kernel_name", ""))
+            return precompile(self, warm_cache_only, *args, **kwargs)
+
+        def fn(x):
+            return (x.sin() + 1).sum(-1)
+
+        with (
+            config.patch(dual_index_dtype_kernels=True),
+            torch._functorch.config.patch(bundled_autograd_cache=True),
+            _lowered_int32_limit(),
+            unittest.mock.patch.object(CachingAutotuner, "precompile", record_compile),
+        ):
+            x = torch.randn(64, 512, device=device)
+            actual, (code, *_) = run_and_get_code(torch.compile(fn, dynamic=True), x)
+        self.assertEqual(actual, fn(x))
+        self.assertIn("_i64_", code)
+        self.assertNotIn("compile_on_first_launch", code)
+        self.assertTrue(any("_i64_" in name for name in compiled_kernels))
+
+    @onlyAccelerator
     def test_dual_index_dtype_int64_compile_forbidden(self, device):
         """Under torch.compiler.precompile.no_compilation(), the int64 version, which
         was never compiled, raises only when it is launched: inputs that fit int32
-        still run."""
+        still run. It raises before setting the process-wide ptxas and libdevice
+        paths that its compile would use."""
+        import torch._inductor.runtime.compile_tasks as compile_tasks
         from torch._precompile import PrecompileError
 
         def fn(x):
@@ -2071,12 +2227,22 @@ else:
         with config.patch(dual_index_dtype_kernels=True), _lowered_int32_limit():
             x = torch.randn(64, 512, device=device)
             self.assertEqual(compiled(x), fn(x))
-            with torch.compiler.precompile.no_compilation():
+            with (
+                torch.compiler.precompile.no_compilation(),
+                unittest.mock.patch.object(
+                    compile_tasks, "_set_triton_ptxas_path"
+                ) as set_ptxas,
+                unittest.mock.patch.object(
+                    compile_tasks, "_set_triton_libdevice_path"
+                ) as set_libdevice,
+            ):
                 self.assertEqual(compiled(x), fn(x))
                 with self.assertRaisesRegex(
                     PrecompileError, "Triton kernel compilation"
                 ):
                     compiled(torch.randn(256, 512, device=device))
+            set_ptxas.assert_not_called()
+            set_libdevice.assert_not_called()
 
     @onlyAccelerator
     @config.patch(benchmark_fusion=True)

@@ -7328,6 +7328,10 @@ def _no_compilation_inductor_graph(x):
     return x * 2 + 1
 
 
+def _dual_index_dtype_pointwise_graph(x):
+    return x * 2 + 1
+
+
 def _dual_index_dtype_graph(x):
     return (x * 2 + 1).sum(-1)
 
@@ -8145,6 +8149,77 @@ class TestPrecompileNoCompilation(TestCase):
                 for a in call.args[1].artifacts
             )
         )
+
+    @unittest.skipUnless(TEST_CUDA and HAS_TRITON, "requires CUDA and Triton")
+    def test_strict_load_runs_dual_index_dtype_int64_version_tuned_at_replay(self):
+        """A DynamoTracer capture that leaves tuning to the replay (incremental
+        autotuning: _tunes_at_replay) does not pin triton.autotune_at_compile_time on,
+        so with dual_index_dtype_kernels it builds an int32 and an int64 version of a
+        kernel. The int64 version is compiled during the capture, not on its first
+        launch, so the artifact holds it: served under no_compilation(), an input past
+        int32 runs it without compiling. The int32 limit is lowered to 64K elements so
+        that a small input passes it. The kernel is pointwise with one config, so the
+        int64 version, which no captured call launches, needs no tuning at replay:
+        this build has no incremental autotuner to tune it there."""
+        import sympy
+
+        import torch._dynamo._capture_patches as capture_patches
+        import torch._dynamo.precompile_package as precompile_package
+        import torch._inductor.config as ind_config
+        from torch._inductor.codegen.simd_kernel_features import SIMDKernelFeatures
+        from torch._inductor.runtime.triton_heuristics import CachingAutotuner
+        from torch._inductor.utils import fresh_cache
+
+        int32_index_conditions = SIMDKernelFeatures.int32_index_conditions
+
+        def lowered(self):
+            conds = int32_index_conditions(self)
+            return conds and [sympy.Le(cond.lhs, 64 * 1024) for cond in conds]
+
+        x = torch.ones(64, 512, device="cuda")
+        with (
+            fresh_cache(),
+            ind_config.patch(
+                {"triton.autotune_pointwise": False, "dual_index_dtype_kernels": True}
+            ),
+            mock.patch.object(SIMDKernelFeatures, "int32_index_conditions", lowered),
+            # Without an incremental autotuner in this build, act as if the capture
+            # tuned at replay.
+            mock.patch.object(
+                capture_patches, "_tunes_at_replay", lambda options: True
+            ),
+            mock.patch.object(
+                precompile_package, "_tunes_at_replay", lambda options: True
+            ),
+        ):
+            artifact, cache = _capture_files(
+                self,
+                _dual_index_dtype_pointwise_graph,
+                [(x,)],
+                backend="inductor",
+                dynamic=True,
+            )
+        launched = []
+        run = CachingAutotuner.run
+
+        def record(kernel, *args, **kwargs):
+            launched.append(kernel.inductor_meta["kernel_name"])
+            return run(kernel, *args, **kwargs)
+
+        with (
+            fresh_cache(),
+            mock.patch.object(CachingAutotuner, "run", record),
+            torch.compiler.precompile.no_compilation(),
+            torch.no_grad(),
+        ):
+            loaded = load(artifact, cache)
+            # 64 rows fit the lowered limit; 256 * 512 elements pass it.
+            for rows, version in ((64, "_i32_"), (256, "_i64_")):
+                launched.clear()
+                y = torch.ones(rows, 512, device="cuda")
+                self.assertEqual(loaded(y), _dual_index_dtype_pointwise_graph(y))
+                self.assertEqual(len(launched), 1)
+                self.assertIn(version, launched[0])
 
     @unittest.skipUnless(TEST_CUDA and HAS_TRITON, "requires CUDA and Triton")
     def test_strict_load_runs_both_dual_index_dtype_versions(self):
