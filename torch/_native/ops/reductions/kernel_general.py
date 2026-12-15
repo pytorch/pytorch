@@ -947,8 +947,9 @@ def _reduce_all(
     *,
     order: Literal["unordered", "inner_tree"] | None = None,
 ) -> tuple[torch.Tensor, ...]:
-    # Try the one-shot row kernel, fused cross-CTA split, then grid-striding fallback.
-    # All preserve view-relative indices because reduce-all is a single row.
+    # Noncontiguous inputs go back through _reduce, except index traits, which reduce a
+    # contiguous copy so indices stay view-relative. The inner-tree order takes the row
+    # tile; otherwise try the one-shot row kernel, fused cross-CTA split, then grid-striding.
     if not x.is_cuda:
         raise AssertionError(f"reduce-all needs a CUDA input, got {x.device}")
     check_current(x.get_device())
@@ -1058,8 +1059,6 @@ def _reduce_all(
         final=True,
         block=block,
     )
-    # Key on the PARTIAL dtypes too: for an index trait out_dtypes is the index dtype and does
-    # not track the value accumulator, so fp32 and fp64 argmax would share one cached kernel.
     part_dtypes = tuple(p.dtype for p in parts)
     s2_key = ("all2", trait_key, tuple(out_dtypes), part_dtypes) + s2.cache_sig
     _launch(s2, s2_key, parts, _flat_outs(outs))
