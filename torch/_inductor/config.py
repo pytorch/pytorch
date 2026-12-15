@@ -2514,6 +2514,13 @@ class triton:
     # growing the pool a segment at a time, which reduces fragmentation.
     cudagraph_initial_mempool_allocation_gb: float | None = None
 
+    # Let a graph that runs outside CUDA graphs, while a cudagraph tree is running
+    # on its device, allocate its intermediate buffers in the dead memory of the
+    # tree's pool between replays, instead of growing the eager pool. Outputs, and
+    # buffers they alias, are allocated normally. See
+    # cudagraph_pool_borrow.borrowing_graph_pool.
+    borrow_cudagraph_pool = os.environ.get("TORCHINDUCTOR_BORROW_CUDAGRAPH_POOL") == "1"
+
     # Record Python allocation stacks, so an escape error from borrowing the
     # cudagraph pool (cudagraph_pool_borrow.borrowing_graph_pool) shows
     # where each escaped block was allocated. Costs host time on every allocation.
