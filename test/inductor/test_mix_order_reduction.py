@@ -24,11 +24,13 @@ from torch._inductor.codegen.triton import (
     FixedTritonConfig,
     TritonScheduling,
 )
+from torch._inductor.dependencies import WeakDep
 from torch._inductor.runtime.coordinate_descent_tuner import CoordescTuner
 from torch._inductor.runtime.hints import DeviceProperties, TRITON_MAX_MIX_ORDER_XBLOCK
 from torch._inductor.runtime.triton_heuristics import persistent_reduction
 from torch._inductor.scheduler import (
     BaseScheduling,
+    ExternKernelSchedulerNode,
     FusedMixOrderReductions,
     MixOrderReduction,
     Scheduler,
@@ -83,6 +85,16 @@ def _supports_tensor_descriptors(device):
         device_type == "xpu"
         or (device_type == "cuda" and torch.cuda.get_device_capability()[0] >= 9)
     )
+
+
+def _mix_order_kernel(code):
+    """Source of the only mix-order reduction kernel in a compiled module."""
+    (kernel,) = (
+        chunk.split("async_compile.wait(")[0]
+        for chunk in code.split("# kernel path:")
+        if "'MixOrderReductionGrid'" in chunk
+    )
+    return kernel
 
 
 def _aten_finalize(enabled=True):
@@ -1173,7 +1185,7 @@ class MixOrderReductionTest(TestBase):
         self.assertEqual(metrics.codegen_mix_order_reduction, 1)
         # the slice grads alias the shared cat buffer: the final reduction
         # must be written through the view, never bound to a fresh tensor
-        if aten_finalize or not split_reductions:
+        if aten_finalize:
             FileCheck().check(".copy_(workspace_").run(wrapper)
         else:
             self.assertNotIn("workspace_", wrapper)
@@ -1994,7 +2006,8 @@ class MixOrderReductionTest(TestBase):
         def f(x):
             return x.sum(-1), x.sum(), x.sum(0)
 
-        with V.set_choices_handler(SplitFullSum()):
+        # The kernel count is that of the ATen finalize.
+        with V.set_choices_handler(SplitFullSum()), _aten_finalize():
             x = torch.randint(-4, 5, (M, N), device=GPU_TYPE, dtype=torch.float)
             self.check_numeric(f, (x,))
         self.assertEqual(1, metrics.codegen_mix_order_reduction)
@@ -2024,8 +2037,12 @@ class MixOrderReductionTest(TestBase):
             torch.randint(-4, 5, (N, D), device=GPU_TYPE, dtype=torch.float),
             torch.randint(-4, 5, (N, D), device=GPU_TYPE, dtype=torch.float),
         )
-        with inductor_config.patch(
-            loop_ordering_after_fusion=loop_ordering_after_fusion
+        # The kernel count is that of the ATen finalize.
+        with (
+            inductor_config.patch(
+                loop_ordering_after_fusion=loop_ordering_after_fusion
+            ),
+            _aten_finalize(),
         ):
             self.check_numeric(f, args)
         self.assertEqual(1, metrics.codegen_mix_order_reduction)
@@ -2048,7 +2065,9 @@ class MixOrderReductionTest(TestBase):
 
         x = torch.randn((32768, 768), device=GPU_TYPE)
         w = torch.randn(768, device=GPU_TYPE)
-        self.check_numeric(f, (x, w))
+        # The kernel count is that of the ATen finalize.
+        with _aten_finalize():
+            self.check_numeric(f, (x, w))
         self.assertEqual(1, metrics.codegen_mix_order_reduction)
         self.assertEqual(2, metrics.generated_kernel_count)
 
@@ -3086,16 +3105,17 @@ class MixOrderReductionNumericTest(TestBase):
 
         self.assertEqual(actual, expected)
         self.assertEqual(metrics.codegen_mix_order_reduction, 1)
+        kernel = _mix_order_kernel(wrapper)
         if enable_host_side_tma:
-            self.assertIn("host_tma_descriptor_args", wrapper)
+            self.assertIn("host_tma_descriptor_args", kernel)
             if num_stages == 1:
-                self.assertIn("'uses_device_tma': True", wrapper)
+                self.assertIn("'uses_device_tma': True", kernel)
             else:
-                self.assertNotIn("'uses_device_tma': True", wrapper)
+                self.assertNotIn("'uses_device_tma': True", kernel)
         elif num_stages == 1:
-            FileCheck().check("'uses_device_tma': True").run(wrapper)
+            FileCheck().check("'uses_device_tma': True").run(kernel)
         else:
-            FileCheck().check_not("'uses_tma': True").run(wrapper)
+            FileCheck().check_not("'uses_tma': True").run(kernel)
 
     @inductor_config.patch(
         {
@@ -3126,9 +3146,10 @@ class MixOrderReductionNumericTest(TestBase):
 
         self.assertEqual(actual, expected)
         self.assertEqual(metrics.codegen_mix_order_reduction, 1)
-        self.assertIn("host_tma_descriptor_args", wrapper)
-        self.assertNotIn("tl.make_tensor_descriptor", wrapper)
-        self.assertNotIn("'uses_device_tma': True", wrapper)
+        kernel = _mix_order_kernel(wrapper)
+        self.assertIn("host_tma_descriptor_args", kernel)
+        self.assertNotIn("tl.make_tensor_descriptor", kernel)
+        self.assertNotIn("'uses_device_tma': True", kernel)
 
     @inductor_config.patch(
         {
@@ -3158,10 +3179,11 @@ class MixOrderReductionNumericTest(TestBase):
 
         self.assertEqual(actual, expected)
         self.assertEqual(metrics.codegen_mix_order_reduction, 1)
-        self.assertNotIn("tl.make_tensor_descriptor", wrapper)
-        self.assertNotIn("'uses_tma': True", wrapper)
-        self.assertNotIn("'tma_min_block_sizes':", wrapper)
-        self.assertNotIn("host_tma_descriptor_args", wrapper)
+        kernel = _mix_order_kernel(wrapper)
+        self.assertNotIn("tl.make_tensor_descriptor", kernel)
+        self.assertNotIn("'uses_tma': True", kernel)
+        self.assertNotIn("'tma_min_block_sizes':", kernel)
+        self.assertNotIn("host_tma_descriptor_args", kernel)
 
 
 instantiate_device_type_tests(
@@ -3346,7 +3368,7 @@ class MixOrderReductionFinalizeTest(TestBase):
         )
         # The partial sums are graph buffers; there is no workspace to finalize.
         self.assertNotIn("workspace_", codes[-1])
-        return codes[-1]
+        return counters["inductor"]["mix_order_sched_finalize_new_stage"], codes[-1]
 
     def _check_grads(self, f, args, dynamic=False):
         """Check the gradients of compiled ``f`` against float64 eager.
@@ -3376,12 +3398,77 @@ class MixOrderReductionFinalizeTest(TestBase):
             self.assertLess(err.item(), 2e-2 if a.element_size() == 2 else 1e-4)
 
     @parametrize("kind", ["rms", "modulated_ln"])
+    @parametrize("split_reductions", [True, False])
     @parametrize("dynamic", [False, True])
     # Graph partition reads the IR of the partials buffers, whose layouts the pass
     # changes to [nsplit, ...].
     @inductor_config.patch("graph_partition", True)
-    def test_norm_bwd(self, kind, dynamic):
-        self._check_norm_bwd(kind, 16384, 512, True, dynamic)
+    def test_norm_bwd(self, kind, split_reductions, dynamic):
+        new_stages, _ = self._check_norm_bwd(
+            kind, 16384, 512, split_reductions, dynamic
+        )
+        # Without split reductions, the pass adds the second stages itself.
+        self.assertEqual(new_stages > 0, not split_reductions)
+
+    def test_wide_norm_bwd(self):
+        # Inductor does not split reductions with at least num_SMs * 64 outputs, so
+        # these column sums reach mix-order unsplit even with split_reductions.
+        # Mix-order reduction takes at most 16384 columns.
+        cols = max(12288, self._num_sm() * 64)
+        if cols > 16384:
+            self.skipTest(f"Inductor splits column sums narrower than {cols}")
+        new_stages, _ = self._check_norm_bwd("modulated_ln", 16384, cols, True, False)
+        self.assertEqual(new_stages, _NORM_ACCUMULATORS["modulated_ln"])
+
+    @inductor_config.patch(split_reductions=False, fx_graph_cache=False)
+    def test_finalize_first_stage_keeps_control_deps(self):
+        # Only the column reduction has a control dependency. The pass moves its
+        # input reads into a new first stage in the mix-order kernel, so the
+        # mix-order kernel must keep the dependency.
+        def f(x, a, b):
+            return x.sum(dim=1), x.sum(dim=0), a @ b
+
+        cols = 512
+        control_deps = []
+        mix_deps = []
+        finalize = Scheduler.finalize_mix_order_reductions
+
+        def add_control_dep(nodes):
+            mm = next(n for n in nodes if isinstance(n, ExternKernelSchedulerNode))
+            (col,) = (
+                n
+                for n in nodes
+                if n.is_reduction() and list(n.node.get_size()) == [cols]
+            )
+            (mm_buf,) = mm.get_buffer_names()
+            (col_buf,) = col.get_buffer_names()
+            col.add_fake_dep(WeakDep(mm_buf, col_buf, is_fake=True))
+            control_deps.append(mm_buf)
+            return nodes
+
+        def record(scheduler):
+            finalize(scheduler)
+            mix_deps.extend(
+                {dep.name for dep in node.unmet_dependencies}
+                for node in scheduler.nodes
+                if isinstance(node, FusedMixOrderReductions)
+            )
+
+        args = [
+            torch.randn(*shape, device=GPU_TYPE)
+            for shape in [(32768, cols), (64, 64), (64, 64)]
+        ]
+        counters.clear()
+        with (
+            inductor_config.patch(_pre_fusion_custom_pass=add_control_dep),
+            patch.object(Scheduler, "finalize_mix_order_reductions", record),
+        ):
+            act = torch.compile(f)(*args)
+        torch.testing.assert_close(act, f(*args), atol=1e-2, rtol=1e-3)
+        self.assertEqual(counters["inductor"]["mix_order_sched_finalize_new_stage"], 1)
+        self.assertEqual(len(control_deps), 1)
+        self.assertEqual(len(mix_deps), 1)
+        self.assertIn(control_deps[0], mix_deps[0])
 
     # In the tests below, fusion puts a split column sum's second stage in one
     # kernel with nodes that iterate its old reduction size, and the pass changes
@@ -3519,7 +3606,8 @@ class MixOrderReductionFinalizeTest(TestBase):
         self.assertEqual(metrics.codegen_mix_order_reduction, 1)
         self.assertEqual(counters["inductor"]["mix_order_sched_finalize"], 0)
 
-    def test_finalize_prod(self):
+    @parametrize("split_reductions", [True, False])
+    def test_finalize_prod(self, split_reductions):
         # Products of values near 1 over all rows neither underflow nor overflow, and
         # a lost partial product changes the result by about 5%.
         def f(x):
@@ -3527,7 +3615,7 @@ class MixOrderReductionFinalizeTest(TestBase):
 
         x = torch.empty(16384, 512, device=GPU_TYPE).uniform_(-0.01, 0.01).exp()
         counters.clear()
-        act = torch.compile(f)(x)
+        act = torch.compile(f, options={"split_reductions": split_reductions})(x)
         for a, r in zip(act, f(x.double())):
             torch.testing.assert_close(a, r.float(), atol=1e-3, rtol=1e-4)
         self.assertEqual(metrics.codegen_mix_order_reduction, 1)
@@ -3590,8 +3678,9 @@ class MixOrderReductionFinalizeTest(TestBase):
                 mix_node(64).fuse_with(mix_node(32))
 
     @inductor_config.patch(force_disable_caches=True)
+    @parametrize("split", (False, True))
     @parametrize("graph", ("plain", "permuted_view", "cat_dim_0", "cat_dim_1"))
-    def test_finalize_partials_order(self, graph):
+    def test_finalize_partials_order(self, graph, split):
         """The finalize reads the partials of column sums whose loops do not run in
         the row-major order of the output in loop order."""
 
@@ -3608,7 +3697,9 @@ class MixOrderReductionFinalizeTest(TestBase):
         shape = (16384, 4, 8, 2, 8) if graph == "permuted_view" else (16384, 16, 32)
         args = [_small_ints(shape) for _ in range(2)]
         counters.clear()
-        with V.set_choices_handler(_SplitOuterReductionChoices(512, 32)):
+        with V.set_choices_handler(
+            _SplitOuterReductionChoices(512, 32 if split else 1)
+        ):
             act = torch.compile(f)(*args)
         self.assertEqual(act, f(*args))
         self.assertEqual(metrics.codegen_mix_order_reduction, 1)
