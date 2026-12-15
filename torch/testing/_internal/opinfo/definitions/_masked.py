@@ -246,15 +246,15 @@ def sample_inputs_masked_norm(op_info, device, dtype, requires_grad, **kwargs):
     """Sample inputs for masked norm."""
     # Every ord takes a distinct path, but the masks and dims do not interact with it:
     # run half of the masked reduction samples for ord=2 and a rotating ninth for the others.
-    for k, (ord, stride) in enumerate(
-        [(2.0, 2), (1, 9), (float("inf"), 9), (float("-inf"), 9), (0, 9)]
+    ords = [(2.0, 2), (1, 9), (float("inf"), 9), (float("-inf"), 9), (0, 9)]
+    for i, sample_input in enumerate(
+        sample_inputs_masked_reduction(op_info, device, dtype, requires_grad, **kwargs)
     ):
-        for i, sample_input in enumerate(
-            sample_inputs_masked_reduction(
-                op_info, device, dtype, requires_grad, **kwargs
-            )
-        ):
-            if i % stride != k % stride:
+        for k, (ord, stride) in enumerate(ords):
+            # ord=inf reduces 0-d inputs through a distinct path: run it on all of them
+            if i % stride != k % stride and not (
+                ord == float("inf") and sample_input.input.ndim == 0
+            ):
                 continue
             sample_input_args, sample_input_kwargs = (
                 (ord,) + sample_input.args,
