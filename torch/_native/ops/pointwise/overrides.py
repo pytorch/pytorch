@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import math
+import os
 import sys
 import threading
 import warnings
@@ -27,7 +28,7 @@ from ...utils.lazy import LazyModule
 from ...utils.operator import variant_aten_name
 from ...utils.scalar import check_scalar, f32, round_float
 from .layout import output_strides
-from .signature import Functor, inspect_functor, specialize
+from .signature import _native_dtypes, Functor, inspect_functor, specialize
 from .table import (
     _INT_DTYPES,
     POINTWISE_DEF_TABLE,
@@ -59,7 +60,7 @@ _COMPLEX_CAST_WARNED = False
 def _warn_native(message: str) -> None:
     stacklevel = 1
     frame = sys._getframe()
-    package = torch.__path__[0]
+    package = tuple(path + os.sep for path in torch.__path__)
     while frame is not None and frame.f_code.co_filename.startswith(package):
         stacklevel += 1
         frame = frame.f_back
@@ -149,10 +150,6 @@ def _functor_and_promotion(
         mode = _mode_of(row, args, kwargs)
         fn = (row.mode_fns or {}).get(mode)
         promotion = (row.mode_promotion or {}).get(mode, row.promotion)
-    if fn is not None and fn.name in ("_floor_divide_int", "_div_trunc_int"):
-        if any(t.dtype.is_floating_point for t in args[: row.nin]):
-            name = "_floor_divide" if fn.name == "_floor_divide_int" else "_div_trunc"
-            fn = Functor(name + "_cpu" if _is_wrapped_scalar(args[1]) else name)
     if fn is not None and fn.name == "_div" and _is_wrapped_scalar(args[1]):
         fn = Functor("_mul")
     return fn, promotion
@@ -174,23 +171,18 @@ def _signature(
         for value, annotation in zip(scalars, annotations[row.nin :])
         if value is not None and get_args(annotation)[1:] == ("storage",)
     ]
-    iterator = TensorIterator(
-        outputs=[None],
-        const_inputs=[*inputs, *scalar_inputs],
-        check_all_same_device=False,
-        promote_inputs_to_common_dtype=True,
-        promote_integer_inputs_to_float=promotion is PromotionKind.INT_TO_FLOAT,
-        cast_common_dtype_to_outputs=promotion is not PromotionKind.ALWAYS_BOOL,
-        static_dtype=torch.bool if promotion is PromotionKind.ALWAYS_BOOL else None,
-        static_device=torch.device("meta"),
+    common, native_result = _native_dtypes(
+        tuple(
+            (t.dtype, t.dim() == 0, torch._C._is_wrapped_number(t))
+            for t in [*inputs, *scalar_inputs]
+        ),
+        promotion,
+        torch.get_default_dtype(),
     )
-    common = iterator.common_dtype
-    if common is None:
-        raise RuntimeError("pointwise inputs have no common dtype")
     result = (
         out.dtype
         if out is not None and any(get_args(a)[1:] == ("output",) for a in annotations)
-        else iterator.output().dtype
+        else native_result
     )
     return specialize(function, common, result, row.nout)
 
@@ -274,6 +266,10 @@ def _make_cond(row: PointwiseDef, variant: PointwiseVariant) -> Callable[..., bo
             t.device != ref.device and i not in cpu_inputs for i, t in enumerate(ins)
         ):
             return False
+        if row.aten in ("sub.Tensor", "rsub.Tensor") and any(
+            t.dtype is torch.bool for t in ins
+        ):
+            return False
         scalars = _scalars(row, args, kwargs)
         if any(isinstance(s, complex) for s in scalars):
             return False
@@ -325,7 +321,7 @@ def _make_cond(row: PointwiseDef, variant: PointwiseVariant) -> Callable[..., bo
             if variant == "inplace" and tuple(tgt.shape) != tuple(bshape):
                 return False
             if row.aten != "threshold":
-                torch._C._assert_tensor_overlap(tgt, list(ins))
+                torch._C._assert_no_tensor_overlap(tgt, list(ins))
         return True
 
     return cond
@@ -507,6 +503,7 @@ def _run_conversion(
     same_bool = source_bool and target.dtype is torch.bool
     linear_bool = (
         same_bool
+        and not zero
         and TensorIterator(
             outputs=[target], const_inputs=[src], resize_outputs=False
         ).is_contiguous
@@ -839,7 +836,7 @@ def _copy_cond(
         return False
     if tuple(shape) != tuple(self.shape):
         return False
-    torch._C._assert_tensor_overlap(self, [src])
+    torch._C._assert_no_tensor_overlap(self, [src])
     return True
 
 
@@ -848,10 +845,7 @@ def _copy_impl(
 ) -> torch.Tensor:
     with torch.cuda.device(self.device):
         if self._is_zerotensor():
-            raise RuntimeError(
-                "ZeroTensors are immutable. Please materialize the tensor using `.clone()`, "
-                "if you want a mutable zero tensor."
-            )
+            raise AssertionError("copy_ executor requires a mutable output")
         if _same_copy_data(self, src):
             return self
         planned = _transpose_copy_plan(self, src)
@@ -1046,12 +1040,13 @@ def _arange_out_impl(
         raise AssertionError("arange.start_out requires an out tensor")
     count = _arange_count(start, end, step, out.dtype)
     if out.numel() != count:
-        _warn_native(
-            f"The number of elements in the out tensor of shape {list(out.shape)} is "
-            f"{out.numel()} which does not match the computed number of elements {count}. "
-            "Note that this may occur as a result of rounding error. "
-            f"The out tensor will be resized to a tensor of shape ({count},)."
-        )
+        if out.numel():
+            _warn_native(
+                f"The number of elements in the out tensor of shape {list(out.shape)} is "
+                f"{out.numel()} which does not match the computed number of elements {count}. "
+                "Note that this may occur as a result of rounding error. "
+                f"The out tensor will be resized to a tensor of shape ({count},)."
+            )
         out.resize_((count,))
     compute = _range_compute(out.dtype)
     ct = dt.torch2cute[compute]

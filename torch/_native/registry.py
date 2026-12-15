@@ -546,6 +546,8 @@ _CoercedScalars = tuple[tuple[Any, ...], torch.dtype | None] | None
 
 def _scalar_arg_coercer(
     overload: "torch._ops.OpOverload | None",
+    *,
+    compute_dtype: bool = True,
 ) -> Callable[[tuple[Any, ...]], _CoercedScalars] | None:
     r"""Wrap known pointwise scalars; unknown promotion policies require native dispatch."""
     if overload is None:
@@ -570,12 +572,16 @@ def _scalar_arg_coercer(
             return args, None
         if not weak_scalars:
             return None
-        operands = [
-            a for a in args if isinstance(a, (torch.Tensor, bool, int, float, complex))
-        ]
-        _, cast_dtype = elementwise_dtypes(
-            *operands, type_promotion_kind=ELEMENTWISE_TYPE_PROMOTION_KIND.DEFAULT
-        )
+        cast_dtype: torch.dtype | None = None
+        if compute_dtype:
+            operands = [
+                a
+                for a in args
+                if isinstance(a, (torch.Tensor, bool, int, float, complex))
+            ]
+            _, cast_dtype = elementwise_dtypes(
+                *operands, type_promotion_kind=ELEMENTWISE_TYPE_PROMOTION_KIND.DEFAULT
+            )
         out = list(args)
         for i in scalar_slots:
             out[i] = torch._C._wrapped_scalar_tensor(args[i])
@@ -638,7 +644,9 @@ def _register_node_impl(
             f"(dsl_name={node.dsl_name!r}, op_symbol={node.op_symbol!r})"
         )
     _define_native_op_once(node.node_id, node.lib_symbol, node.op_symbol)
-    coerce = _scalar_arg_coercer(_resolve_overload(node.lib_symbol, node.op_symbol))
+    coerce = _scalar_arg_coercer(
+        _resolve_overload(node.lib_symbol, node.op_symbol), compute_dtype=False
+    )
 
     def tensor_impl(*args: Any, **kwargs: Any) -> Any:
         # Dispatcher callbacks unwrap CPU wrapped numbers; restore Tensor-slot operands.
@@ -647,7 +655,9 @@ def _register_node_impl(
 
     lib.impl(
         node.node_id,
-        update_wrapper(tensor_impl, node.impl_fn),
+        update_wrapper(tensor_impl, node.impl_fn)
+        if coerce is not None
+        else node.impl_fn,
         dispatch_key,
         with_keyset=False,
         allow_override=True,
@@ -1187,7 +1197,7 @@ def _register_overrides_from_graph(
     fallback_kernel = torch.library.get_kernel(
         f"{lib_symbol}::{op_symbol}", dispatch_key
     )
-    # Candidate overrides receive ordinary CPU tensors for Python scalar inputs.
+    # Candidate overrides receive CPU wrapped-number tensors for Python scalars.
     _coerce_scalars = _scalar_arg_coercer(overload)
 
     # Eager routing propagates predicate errors and initializes matching runtimes.

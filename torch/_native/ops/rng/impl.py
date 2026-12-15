@@ -7,10 +7,8 @@ from typing import TYPE_CHECKING
 import torch
 
 from ... import cutedsl_utils as cu
-from ...cutedsl.config import (
-    POINTWISE_ARCH_MAJORS as _ARCH_MAJORS,
-    POINTWISE_OVERRIDE_CAPABILITIES as _CAPABILITIES,
-)
+from ...cutedsl import config as _CFG
+from ...cutedsl.config import POINTWISE_ARCH_MAJORS as _ARCH_MAJORS
 from ...utils import capability as cap
 from ...utils.lazy import LazyModule
 from ...utils.scalar import f32
@@ -33,7 +31,9 @@ def _serveable(self: torch.Tensor, generator: torch.Generator | None) -> bool:
         and self.layout is torch.strided
         and not self._is_zerotensor()
         and not cap.is_traced(self)
-        and cap.device_ok(self, _ARCH_MAJORS, capabilities=_CAPABILITIES)
+        and cap.device_ok(
+            self, _ARCH_MAJORS, capabilities=_CFG.POINTWISE_OVERRIDE_CAPABILITIES
+        )
     )
 
 

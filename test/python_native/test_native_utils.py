@@ -128,7 +128,6 @@ class TestNativeUtils(TestCase):
         # particular, (9, 10, 12) must reject Thor (SM 11.0).
         from unittest.mock import patch
 
-        from torch._native.cutedsl.config import POINTWISE_OVERRIDE_CAPABILITIES
         from torch._native.utils import capability as cap
 
         self.addCleanup(cap._arch_ok.cache_clear)
@@ -139,7 +138,7 @@ class TestNativeUtils(TestCase):
             self.assertEqual(cap.device_ok(x, (9, 10, 12)), capability[0] == 10)
             self.assertTrue(cap.device_ok(x, (capability[0],)))
             self.assertEqual(
-                cap.device_ok(x, (10,), capabilities=POINTWISE_OVERRIDE_CAPABILITIES),
+                cap.device_ok(x, (10,), capabilities=((10, 7),)),
                 capability == (10, 7),
             )
             self.assertFalse(cap.device_ok(x, (10,), capabilities=()))

@@ -82,6 +82,10 @@ class TestCuTeDSLRng(TestCase):
                 out = torch.empty(n * 2, device=device)[::2]
             elif case.layout == "transpose":
                 out = out.reshape(2, -1).t()
+            elif case.layout == "channels_last":
+                out = torch.empty(
+                    (2, 2, 2, n // 8), device=device, memory_format=torch.channels_last
+                )
             elif case.layout == "negative":
                 out = torch._neg_view(out)
             elif case.layout == "cow":
@@ -185,7 +189,7 @@ class TestCuTeDSLRng(TestCase):
         + [
             _DrawCase(kind, sizes=(64,), layout=layout, capture=capture, draws=2)
             for kind in ("uniform", "normal")
-            for layout in ("sliced", "transpose", "negative", "cow")
+            for layout in ("sliced", "transpose", "negative", "cow", "channels_last")
             for capture in (False, True)
         ],
     )
