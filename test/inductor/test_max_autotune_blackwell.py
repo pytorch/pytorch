@@ -9,7 +9,7 @@ import torch
 from torch._dynamo.exc import BackendCompilerFailed
 from torch._inductor import config
 from torch._inductor.async_compile import AsyncCompile
-from torch._inductor.autows_utils import has_meta_ws, has_two_ctas, meta_ws_enabled
+from torch._inductor.autows_utils import has_two_ctas, meta_ws_enabled
 from torch._inductor.codegen import simd
 from torch._inductor.heuristics.registry import (
     _HEURISTIC_CACHE,
@@ -220,7 +220,7 @@ class TestMaxAutotuneBlackwell(TestCase):
         not has_datacenter_blackwell_tma_device(),
         "Need Blackwell with device-side TMA support in Triton",
     )
-    @unittest.skipIf(not has_meta_ws(), "Needs Meta Triton autoWS")
+    @unittest.skipIf(not meta_ws_enabled(), "Needs Meta Triton autoWS")
     @parametrize(
         "two_ctas,tma_store,op_name",
         (
