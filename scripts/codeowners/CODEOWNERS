@@ -1044,7 +1044,6 @@
 /.ci/docker/manywheel/ @atalman @huydhn @malfet @zklaus
 /.ci/flash-attention/ @atalman @huydhn @malfet @zklaus
 /.ci/libtorch/ @atalman @huydhn @malfet @zklaus
-/.ci/magma/ @atalman @huydhn @malfet @zklaus
 /.ci/pytorch/binary_* @atalman @huydhn @malfet @zklaus
 /.ci/pytorch/check_binary.sh @atalman @huydhn @malfet @zklaus
 /.ci/pytorch/check_wheel_soabi.py @atalman @huydhn @malfet @zklaus
@@ -1064,7 +1063,6 @@
 /.github/workflows/_build-triton-wheel-linux.yml @atalman @huydhn @malfet @zklaus
 /.github/workflows/_upload-triton-wheel.yml @atalman @huydhn @malfet @zklaus
 /.github/workflows/build-almalinux-images.yml @atalman @huydhn @malfet @zklaus
-/.github/workflows/build-magma-* @atalman @huydhn @malfet @zklaus
 /.github/workflows/build-manywheel-images* @atalman @huydhn @malfet @zklaus
 /.github/workflows/build-triton-wheel.yml @atalman @huydhn @malfet @zklaus
 /.github/workflows/create_release.yml @atalman @huydhn @malfet @zklaus
