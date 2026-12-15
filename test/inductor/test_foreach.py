@@ -1639,6 +1639,7 @@ class ForeachTestsCpu(TestCase):
                 actual = torch._inductor.aoti_load_package(package)(x)
             self.assertEqual(actual, x.clamp(min=0.0, max=upper))
 
+    @unittest.skipIf(not HAS_CPU, "requires CPU compiler")
     @torch._dynamo.config.patch("capture_scalar_outputs", True)
     def test_foreach_clamp(self):
         @torch.compile(fullgraph=True)
