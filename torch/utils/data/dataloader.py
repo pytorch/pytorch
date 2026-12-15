@@ -186,7 +186,10 @@ class DataLoader(Generic[_T_co]):
             from workers. Should always be non-negative. (default: ``0``)
         worker_init_fn (Callable, optional): If not ``None``, this will be called on each
             worker subprocess with the worker id (an int in ``[0, num_workers - 1]``) as
-            input, after seeding and before data loading. (default: ``None``)
+            input, after seeding and before data loading. If it installs a ``SIGTERM``
+            handler, that handler should make the worker exit quickly: at shutdown, a
+            worker that is still alive about 5 seconds after ``SIGTERM`` is killed.
+            (default: ``None``)
         multiprocessing_context (str or multiprocessing.context.BaseContext, optional): If
             ``None``, the default
             `multiprocessing context <https://docs.python.org/3/library/multiprocessing.html#contexts-and-start-methods>`_ # noqa: D401
@@ -1080,6 +1083,9 @@ class _MultiProcessingDataLoaderIter(_BaseDataLoaderIter):
     #          ii.  Put `None` in each worker's `index_queue`.
     #          iii. Join the workers.
     #          iv.  Call `.cancel_join_thread()` on each worker's `index_queue`.
+    #          v.   Terminate any worker that is still alive, and kill it if it
+    #               survives `terminate()` (e.g., `worker_init_fn` replaced its
+    #               SIGTERM handler).
     #
     #        NOTE: (c) is better placed after (b) because it may leave corrupted
     #              data in `worker_result_queue`, which `pin_memory_thread`
@@ -1675,7 +1681,7 @@ class _MultiProcessingDataLoaderIter(_BaseDataLoaderIter):
                         # Existing mechanisms try to make the workers exit
                         # peacefully, but in case that we unfortunately reach
                         # here, which we shouldn't, (e.g., pytorch/pytorch#39570),
-                        # we kill the worker.
+                        # we terminate the worker, and kill it if needed.
                         w.terminate()
                         w.join(timeout=_utils.MP_STATUS_CHECK_INTERVAL)
                         if w.is_alive():

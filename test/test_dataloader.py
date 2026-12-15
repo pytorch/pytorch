@@ -3698,6 +3698,10 @@ class TestDataLoaderMultiProcessing(TestCase):
                 # sent the signal, and a forkserver worker's parent is the server.
                 self.assertIn(worker.exitcode, (0, -signal.SIGTERM))
         finally:
+            # Stop SIGCHLD tracking first, so a fallback kill is not reported
+            # as a worker failure.
+            with mock.patch.object(_utils, "MP_STATUS_CHECK_INTERVAL", 1.0):
+                it._shutdown_workers()
             if worker.is_alive():
                 worker.kill()
                 worker.join(JOIN_TIMEOUT)
@@ -3719,6 +3723,7 @@ class TestDataLoaderMultiProcessing(TestCase):
                 if early_exit and i == 2:
                     break
         finally:
+            it._shutdown_workers()
             del it, loader
         for w in workers:
             w.join(JOIN_TIMEOUT)
