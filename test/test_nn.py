@@ -50,7 +50,7 @@ from torch._native.utils.capability import _arch_ok as _cutedsl_arch_ok
 from torch.testing._internal.common_nn import NNTestCase, NewModuleTest, CriterionTest, \
     module_tests, criterion_tests, loss_reference_fns, _create_basic_net, \
     ctcloss_reference, get_new_module_tests, single_batch_reference_fn, _test_bfloat16_ops, _test_module_empty_input
-from torch.testing._internal.common_device_type import dtypesIfMPS, instantiate_device_type_tests, dtypes, \
+from torch.testing._internal.common_device_type import dtypesIfMPS, dtypesIfXPU, instantiate_device_type_tests, dtypes, \
     dtypesIfCUDA, precisionOverride, onlyCUDA, onlyCPU, onlyAccelerator, onlyOn, \
     skipCUDAIf, skipCUDAIfMiopen, skipCUDAIfNoCudnn, skipCUDAIfNotRocm, largeMPSBufferTest, skipMPS, \
     onlyNativeDeviceTypes, deviceCountAtLeast, largeTensorTest, expectedFailureMeta, \
@@ -11442,6 +11442,7 @@ class TestNNDeviceType(NNTestCase):
     @onlyAccelerator
     @dtypes(torch.half)
     @dtypesIfCUDA(torch.half, torch.bfloat16)
+    @dtypesIfXPU(torch.half, torch.bfloat16)
     def test_softmax_half_to_float_matches_half(self, device, dtype):
         input = torch.randn((4, 1025), generator=torch.Generator().manual_seed(10), dtype=torch.float32)
         input = (input * 4).to(device=device, dtype=dtype)
@@ -13120,7 +13121,7 @@ class TestNNDeviceType(NNTestCase):
                 self.assertTrue(bool(d_input.isfinite().all()))
                 self.assertEqual(d_input, reference[0])
 
-    @onlyCUDA
+    @onlyOn(["cuda", "xpu"])
     @dtypes(torch.float, torch.double)
     def test_grid_sample_expanded_axis_beyond_int_range(self, device, dtype):
         # A size-1 input expanded along one spatial axis to 2**31 + 1 elements
@@ -14762,7 +14763,7 @@ class TestNNDeviceType(NNTestCase):
 
         atol = 1e-5
         rtol = 1e-7
-        if torch.device(device).type == "cuda":
+        if torch.device(device).type in ("cuda", "xpu"):
             atol = 1e-3
             rtol = 1e-2
 
@@ -14883,7 +14884,7 @@ class TestNNDeviceType(NNTestCase):
             # NestedTensor is only supported for the fast path
             # currently, which won't be used if training.
             if (batch_first and not training and
-                    ('cuda' in str(device) or 'cpu' in str(device)) and not TEST_WITH_CROSSREF):
+                    torch.device(device).type in ("cuda", "xpu", "cpu") and not TEST_WITH_CROSSREF):
                 @skipIfCppFakeTensor("no nested tensor support")
                 def _test_nested():
                     encoder_input[0][-1] = torch.zeros_like(encoder_input[0][1])
@@ -14919,7 +14920,7 @@ class TestNNDeviceType(NNTestCase):
                         result[0][-1], device=device, dtype=dtype
                     )
                     self.assertEqual(tuple(result.shape), tuple(ref_output.shape))
-                    if 'cuda' in device:
+                    if torch.device(device).type in ("cuda", "xpu"):
                         if dtype == torch.float:
                             atol = 2e-4
                             rtol = 4e-3
