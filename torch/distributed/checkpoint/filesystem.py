@@ -7,6 +7,7 @@ import operator
 import os
 import pickle
 import queue
+import re
 import threading
 import uuid
 import warnings
@@ -95,6 +96,8 @@ class SerializationFormat(Enum):
 
 
 DEFAULT_SUFFIX = ".distcp"
+_ATTEMPT_SHARD = re.compile(r"__(?P<rank>[0-9]+)_[0-9]+\.[0-9a-f]{32}\.distcp")
+_LEGACY_SHARD = re.compile(r"__(?P<rank>[0-9]+)_[0-9]+\.distcp")
 
 
 def _generate_uuid() -> str:
@@ -633,11 +636,13 @@ class _FileSystemWriter(StorageWriter):
         self.serialization_format = serialization_format
         self.rank: int | None = None
         self.use_collectives: bool = True
+        self._is_overwrite_attempt: bool = False
 
     def reset(self, checkpoint_id: str | os.PathLike | None = None) -> None:
         if checkpoint_id:
             self.path = self.fs.init_path(checkpoint_id)
         self.save_id = _generate_uuid()
+        self._is_overwrite_attempt = False
 
     def set_up_storage_writer(
         self, is_coordinator: bool, *args: Any, **kwargs: Any
@@ -645,20 +650,26 @@ class _FileSystemWriter(StorageWriter):
         self.rank = kwargs.get("rank")
         self.use_collectives = kwargs.get("use_collectives", True)
 
+    def _uses_atomic_publication(self) -> bool:
+        return os.name == "posix" and type(self.fs) is FileSystem
+
     def _metadata_exists(self) -> bool:
         if self.use_collectives:
             # A global checkpoint metadata file
             metadata_path = self._get_metadata_path(rank=None)
         else:
-            # A rank 0 specific metadata file if every rank has written its own metadata
-            # Just looking for lowest rank metadata file is sufficient
-            metadata_path = self._get_metadata_path(rank=0)
+            # Each rank commits its own metadata file independently; whether this
+            # rank's attempt is an overwrite depends only on that rank's own file.
+            metadata_path = self._get_metadata_path(
+                rank=self.rank if self.rank is not None else 0
+            )
 
         return self.fs.exists(metadata_path)
 
     def prepare_local_plan(self, plan: SavePlan) -> SavePlan:
         self.fs.mkdir(self.path)
-        if self._metadata_exists():
+        self._is_overwrite_attempt = self._metadata_exists()
+        if self._is_overwrite_attempt:
             if self.overwrite:
                 warnings.warn(
                     f"Detected an existing checkpoint in {self.path}, overwriting since {self.overwrite=}."
@@ -692,10 +703,19 @@ class _FileSystemWriter(StorageWriter):
     ) -> Future[list[WriteResult]]:
         storage_plan: _StoragePrefix = plan.storage_data
         file_count = 0
+        # Only tag filenames with an attempt id when this save is actually an
+        # overwrite: a fresh save to an empty directory has nothing to protect,
+        # and keeping its filenames in the stable, untagged form avoids breaking
+        # callers that read shard filenames directly instead of via `.metadata`.
+        attempt = (
+            f".{uuid.uuid4().hex}"
+            if self._uses_atomic_publication() and self._is_overwrite_attempt
+            else ""
+        )
 
         def gen_file():
             nonlocal file_count
-            file_name = f"{storage_plan.prefix}{file_count}{DEFAULT_SUFFIX}"
+            file_name = f"{storage_plan.prefix}{file_count}{attempt}{DEFAULT_SUFFIX}"
             file_count += 1
             return file_name
 
@@ -789,16 +809,61 @@ class _FileSystemWriter(StorageWriter):
                         f"fsync not supported for this stream, relying on flush(): {e}"
                     )
 
-        # delete in-case other checkpoints were present.
         if not self.use_collectives and self.rank is not None:
             metadata_path = self._get_metadata_path(self.rank)
         else:
             metadata_path = self._get_metadata_path()
 
-        if self.fs.exists(metadata_path):
-            self.fs.rm_file(metadata_path)
+        if self._uses_atomic_publication():
+            directory = Path(self.path)
+            previous_files = set()
+            if self.fs.exists(metadata_path):
+                rank = None if self.use_collectives else self.rank
+                try:
+                    previous = FileSystemReader(self.path).read_metadata(rank=rank)
+                    previous_files = {
+                        info.relative_path
+                        for info in (previous.storage_data or {}).values()
+                    }
+                except Exception as error:
+                    warnings.warn(
+                        f"Could not read previous checkpoint metadata at {metadata_path}: {error}. "
+                        "Legacy shard files will be retained; remove unused files manually.",
+                        stacklevel=2,
+                    )
+            if self.sync_files:
+                fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+                try:
+                    # Persist the new shard names before publishing a reference to them.
+                    os.fsync(fd)
+                    os.replace(tmp_path, metadata_path)
+                    # Keep the previous shards until the rename is durable.
+                    os.fsync(fd)
+                finally:
+                    os.close(fd)
+            else:
+                os.replace(tmp_path, metadata_path)
 
-        self.fs.rename(tmp_path, metadata_path)
+            # Each rank commits its own metadata independently when collectives
+            # aren't used, so `storage_md` here only covers this rank's shards.
+            # Scope the sweep to this rank's own filenames; otherwise a rank
+            # could delete another rank's still-live shards it knows nothing about.
+            own_rank = None if self.use_collectives else str(self.rank)
+            live = {info.relative_path for info in storage_md.values()}
+            for shard in directory.iterdir():
+                match = _ATTEMPT_SHARD.fullmatch(shard.name)
+                if match is None and shard.name in previous_files:
+                    match = _LEGACY_SHARD.fullmatch(shard.name)
+                if not match or shard.name in live:
+                    continue
+                if own_rank is not None and match.group("rank") != own_rank:
+                    continue
+                if not shard.is_symlink() and shard.is_file():
+                    shard.unlink()
+        else:
+            if self.fs.exists(metadata_path):
+                self.fs.rm_file(metadata_path)
+            self.fs.rename(tmp_path, metadata_path)
 
     def storage_meta(self) -> StorageMeta | None:
         return StorageMeta(checkpoint_id=self.checkpoint_id, save_id=self.save_id)
@@ -998,6 +1063,22 @@ class FileSystemWriter(_FileSystemWriter, BlockingAsyncStager):
     The checkpoint consist of one file per write request plus
     a global `.metadata` file with the serialized metadata if rank coordination is enabled.
     a rank local `__{rank}.metadata` file with the serialized metadata if rank coordination is NOT enabled.
+
+    On local POSIX filesystems, all ranks must have exclusive access to the checkpoint
+    directory for the duration of a save. Overwrites write new shards rather than
+    modifying the previous ones. With rank coordination, the writer replaces the global
+    metadata after every rank finishes writing. Without rank coordination, each rank
+    replaces its own metadata independently and only cleans up its own shards. A failed
+    overwrite before metadata replacement preserves the previous checkpoint for that
+    metadata file; different ranks can still commit different checkpoint generations.
+
+    After publishing the new metadata, the writer removes shards left over from the
+    attempt it just superseded, including shards abandoned by an interrupted save.
+    This cleanup is best effort: if the attempt that left shards behind is never
+    retried, or the process is interrupted again before cleanup runs, shards can remain
+    on disk. Legacy shard files are reclaimed only when referenced by the metadata
+    being replaced. Unrelated files are left untouched. Cleanup errors propagate even
+    if the new checkpoint has already been committed.
 
     """
 
