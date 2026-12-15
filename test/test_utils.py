@@ -670,6 +670,7 @@ test_dir = os.path.abspath(os.path.dirname(str(__file__)))
 
 from torch.utils.collect_env import (
     _decode_output,
+    get_intel_gpu_driver_version,
     get_intel_gpu_onboard,
     get_pretty_env_info,
     get_windows_version,
@@ -699,6 +700,15 @@ class TestCollectEnv(TestCase):
     def test_get_windows_version_when_powershell_fails(self):
         run_lambda = mock.Mock(return_value=(1, "", "PowerShell failed"))
         self.assertIsNone(get_windows_version(run_lambda))
+
+    def test_get_windows_version_when_powershell_output_is_empty(self):
+        run_lambda = mock.Mock(return_value=(0, "", ""))
+        self.assertIsNone(get_windows_version(run_lambda))
+
+    def test_get_intel_gpu_driver_version_when_powershell_fails(self):
+        run_lambda = mock.Mock(return_value=(1, "", "PowerShell failed"))
+        with mock.patch("torch.utils.collect_env.get_platform", return_value="win32"):
+            self.assertEqual(get_intel_gpu_driver_version(run_lambda), "")
 
     # Issue 203948: powershell.exe can write UTF-8 while the OEM code page is a
     # multi-byte one, which used to raise UnicodeDecodeError.

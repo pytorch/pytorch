@@ -375,6 +375,8 @@ def get_intel_gpu_driver_version(run_lambda):
             -and $_.Manufacturer -match \\"Intel\\"} | Select-Object -Property DeviceName,DriverVersion,DriverDate\
             | ConvertTo-Json"',
         )
+        if not txt:
+            return ""
         try:
             obj = json.loads(txt)
             if type(obj) is list:
@@ -592,7 +594,7 @@ def get_windows_version(run_lambda):
         'powershell.exe "gwmi -Class Win32_OperatingSystem | Select-Object -Property Caption,\
         OSArchitecture,Version | ConvertTo-Json"',
     )
-    if ret is None:
+    if not ret:
         return None
     try:
         obj = json.loads(ret)
