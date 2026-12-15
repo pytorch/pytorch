@@ -2280,21 +2280,12 @@ def get_selected_tests(options) -> list[str]:
                     # Windows fatal exception / access violation
                     "functorch/test_aotdispatch",
                     "functorch/test_control_flow",
-                    "nn/test_convolution",
                     "profiler/test_profiler",
-                    "test_modules",
-                    "test_expanded_weights",
-                    "test_jit",
-                    "test_nested_tensor",
                     "test_nestedtensor",
+                    # Passes, then crashes at process exit (0xC0000409)
                     "test_nn",
-                    # DLL load failed errors, missing dependencies
-                    "test_custom_ops",
-                    "test_testing",
                     # Features not supported on Windows ( e.g. rowwise scaling)
-                    "test_decomp",
                     "test_transformers",
-                    "test_ops",
                     # Output mismatch errors and long running tests
                     "test_linalg",
                     "functorch/test_ops",
@@ -2310,14 +2301,6 @@ def get_selected_tests(options) -> list[str]:
                     "cpp/test_api",
                 ]
             )
-
-        target_arch = os.environ.get("VSCMD_ARG_TGT_ARCH")
-        if target_arch != "x64":
-            WINDOWS_BLOCKLIST.append("cpp_extensions_aot_no_ninja")
-            WINDOWS_BLOCKLIST.append("cpp_extensions_aot_ninja")
-            WINDOWS_BLOCKLIST.append("cpp_extensions_jit")
-            WINDOWS_BLOCKLIST.append("jit")
-            WINDOWS_BLOCKLIST.append("jit_fuser")
 
         selected_tests = exclude_tests(WINDOWS_BLOCKLIST, selected_tests, "on Windows")
 
