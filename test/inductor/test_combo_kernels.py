@@ -925,9 +925,10 @@ class ComboKernelTests(TestCase):
         out_compiled, code = run_and_get_code(fn_c, *inps)
         self.assertEqual(out_eager, out_compiled)
         # [row_sum, col_sum] will became 1 kernel MixOrderReductionGrid
+        # [col_sum] a second-stage kernel finalizes its partial sums
         # [row_sum_reduced] will become a separate kernel due to the consumer
         # [y_sum, z_sum] will become a combo kernel
-        self.assertEqual(torch._inductor.metrics.generated_kernel_count, 3)
+        self.assertEqual(torch._inductor.metrics.generated_kernel_count, 4)
 
     @requires_gpu_and_triton
     def test_combo_kernel_scalar_store_broadcast(self):
