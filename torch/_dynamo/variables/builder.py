@@ -37,7 +37,6 @@ import operator
 import random
 import re
 import sys
-import time
 import types
 import weakref
 from collections.abc import Callable
@@ -87,16 +86,7 @@ from torch._subclasses.fake_tensor import (
 from torch._subclasses.meta_utils import is_sparse_any, safe_grad
 from torch.fx.experimental._backward_state import BackwardState
 from torch.fx.experimental._dynamism import normalize_source_name
-from torch.fx.experimental.dynamic_spec import (
-    DictSpec,
-    IntermediateSpec,
-    IntVar,
-    LeafSpec,
-    ObjectSpec,
-    SeqSpec,
-    ShapesSpec,
-    TensorSpec,
-)
+from torch.fx.experimental.dynamic_spec import IntVar, TensorSpec
 from torch.fx.experimental.sym_node import _DynamicScalar, DynamicInt
 from torch.fx.experimental.symbolic_shapes import (
     _constrain_range_for_size,
@@ -167,7 +157,6 @@ from ..source import (
     ListReverseIteratorBackingListSource,
     LocalSource,
     MappingProxyMappingSource,
-    NNModuleSource,
     NonSerializableSetGetItemSource,
     NumpyTensorSource,
     OptimizerSource,
@@ -180,13 +169,13 @@ from ..source import (
     TypeMROSource,
     UnspecializedBuiltinNNModuleSource,
     UnspecializedNNModuleSource,
-    UnspecializedParamBufferSource,
     UnwrapCollectiveTensorSource,
 )
 from ..utils import (
     _extract_tensor_dict,
     build_checkpoint_variable,
     build_invoke_subgraph_variable,
+    bytecode_tracing_timed,
     clone_input,
     common_constant_types,
     dict_keys,
@@ -228,6 +217,7 @@ from ..utils import (
     unwrap_with_attr_name_if_wrapper,
     wrap_fake_exception,
 )
+from ._shapes_spec_lookup import lookup_spec_from_dynamo_source
 from .base import (
     AttributeMutationExisting,
     AttributeMutationNew,
@@ -377,6 +367,7 @@ from .user_defined import (
     is_generic_ctx_manager_cls,
     is_reconstructable_decorator_ctx_manager_clone,
     KeyedJaggedTensorVariable,
+    ProtobufDescriptorMapVariable,
     SimpleNamespaceVariable,
     SourcelessGraphModuleVariable,
     UserDefinedClassVariable,
@@ -424,254 +415,6 @@ DimList = list
 def safe_has_grad(t: object) -> bool:
     with torch._logging.hide_warnings(torch._logging._internal.safe_grad_filter):
         return hasattr(t, "grad")
-
-
-@dataclasses.dataclass(frozen=True)
-class _LocalToken:
-    """Root token: a top-level function-argument access."""
-
-    name: str
-    is_varargs: bool = False
-    is_varkw: bool = False
-
-
-@dataclasses.dataclass(frozen=True)
-class _AttrToken:
-    """Attribute access (``obj.name``)."""
-
-    name: str
-
-
-@dataclasses.dataclass(frozen=True)
-class _SubscriptToken:
-    """Subscript access (``obj[key]``).
-
-    Emitted for ``dict`` key lookups (matched against ``DictSpec`` entries).
-    The key may be ``int`` or ``str`` — both are valid dict keys.
-    """
-
-    key: int | str
-
-
-_AccessToken = _LocalToken | _AttrToken | _SubscriptToken
-_AccessPath = list[_AccessToken]
-
-
-def _format_access_path(tokens: _AccessPath) -> str:
-    """Format an access path as a Python source-like string for error messages.
-
-    Examples:
-        [_LocalToken("xs")]                              -> "xs"
-        [_LocalToken("cfg"), _SubscriptToken("x")]       -> "cfg['x']"
-        [_LocalToken("m"), _AttrToken("weight")]         -> "m.weight"
-        [_SubscriptToken(0)]                             -> "[0]"
-        [_AttrToken("weight")]                           -> ".weight"
-    """
-    parts: list[str] = []
-    for tok in tokens:
-        match tok:
-            case _LocalToken(name=name):
-                parts.append(name)
-            case _AttrToken(name=name):
-                parts.append(f".{name}")
-            case _SubscriptToken(key=key):
-                parts.append(f"[{key!r}]")
-            case _:
-                raise RuntimeError(
-                    f"_format_access_path: unexpected token {tok!r} "
-                    f"of type {type(tok).__name__}"
-                )
-    return "".join(parts) if parts else "<empty path>"
-
-
-def _source_to_access_path(source: Source) -> _AccessPath | None:
-    """Translate a dynamo ``Source`` chain into a flat ``_AccessPath``.
-
-    Walks ``source.base`` from leaf to root, then reverses so the path
-    reads root-first. The returned path always starts with a single
-    ``_LocalToken`` (the input arg) followed by zero or more access
-    tokens, each of which is either an ``_AttrToken`` (attribute
-    access) or a ``_SubscriptToken`` (``dict[key]`` access with an
-    ``int`` or ``str`` key).
-
-    Returns ``None`` for sources that we know we can't represent them
-    in shapes specs.
-    """
-    path: list[_AccessToken] = []
-    cur: Source = source
-    while not isinstance(cur, LocalSource):
-        if isinstance(cur, NNModuleSource):
-            # ``NNModuleSource`` is a guard-semantics marker, not an
-            # access step — transparently unwrap.
-            cur = cur.base
-            continue
-        # ``self.weight`` → dynamo emits
-        # ``DictGetItemSource(UnspecializedParamBufferSource(_,
-        # '_parameters'), 'weight')``. Collapse that pair into a single
-        # attr token.
-        if (
-            isinstance(cur, DictGetItemSource)
-            and isinstance(cur.base, UnspecializedParamBufferSource)
-            and isinstance(cur.index, str)
-        ):
-            path.append(_AttrToken(cur.index))
-            cur = cur.base.base
-            continue
-        # Plain ``dict[key]`` access.
-        if isinstance(cur, DictGetItemSource) and isinstance(cur.index, (int, str)):
-            path.append(_SubscriptToken(cur.index))
-            cur = cur.base
-            continue
-        # Integer subscript (e.g. *args[i] or list[i]).
-        if isinstance(cur, GetItemSource) and type(cur.index) is int:
-            path.append(_SubscriptToken(cur.index))
-            cur = cur.base
-            continue
-        if isinstance(cur, AttrSource):
-            path.append(_AttrToken(cur.member))
-            cur = cur.base
-            continue
-        return None
-    if not cur.is_input:
-        return None
-    path.append(
-        _LocalToken(cur.local_name, is_varargs=cur.is_varargs, is_varkw=cur.is_varkw)
-    )
-    path.reverse()
-    return path
-
-
-def _walk_spec(
-    current_spec: IntermediateSpec,
-    full_path: _AccessPath,
-    start_index: int,
-) -> LeafSpec:
-    """Walk down a spec tree starting at ``current_spec``, consuming each
-    token in ``full_path[start_index:]`` in order. Returns the leaf spec at
-    the end of the walk, or ``None`` if a key/field along the way wasn't
-    specified by the user. Raises on type-mismatch.
-
-    ``full_path`` is the original access path (including any prefix already
-    consumed by the caller before reaching ``current_spec``); ``start_index``
-    is the offset in ``full_path`` where the walk begins.
-    """
-
-    def _mismatch_error(
-        at_idx: int, spec: IntermediateSpec, suffix: str = ""
-    ) -> RuntimeError:
-        return RuntimeError(
-            f"shapes_spec walk: while processing source "
-            f"{_format_access_path(full_path)!r}, at "
-            f"{_format_access_path(full_path[:at_idx])!r} "
-            f"the spec is {type(spec).__name__}{suffix}"
-        )
-
-    for idx in range(start_index, len(full_path)):
-        token = full_path[idx]
-        if current_spec is None:
-            # Under-specified: a previous descent (DictSpec key lookup or
-            # ObjectSpec field lookup) returned None because the user didn't
-            # provide a spec for this entry. Treat as static.
-            return None
-        match current_spec:
-            case ObjectSpec():
-                if not isinstance(token, _AttrToken):
-                    raise _mismatch_error(idx, current_spec)
-                current_spec = current_spec._fields.get(token.name)
-            case DictSpec():
-                if not isinstance(token, _SubscriptToken):
-                    raise _mismatch_error(idx, current_spec)
-                current_spec = current_spec._entries.get(token.key)
-            case SeqSpec():
-                if not isinstance(token, _SubscriptToken) or not isinstance(
-                    token.key, int
-                ):
-                    raise _mismatch_error(idx, current_spec)
-
-                if token.key < 0:
-                    raise RuntimeError(
-                        "dynamo should have normalized the index to be non-negative"
-                    )
-                # Out-of-range index: unspecified -> treat as static (None),
-                if token.key < len(current_spec):
-                    current_spec = current_spec._entries[token.key]
-                else:
-                    current_spec = None
-            case _:
-                # leaf spec (TensorSpec / IntVar / int / None) but path still
-                # has tokens.
-                raise _mismatch_error(
-                    idx,
-                    current_spec,
-                    ", but the source has further access past it",
-                )
-    if not isinstance(current_spec, LeafSpec):
-        # The walk consumed all source tokens but landed on a container
-        # in the source.
-        raise _mismatch_error(
-            len(full_path),
-            current_spec,
-            ", but the source has no further access past it",
-        )
-    return current_spec
-
-
-def lookup_spec_from_dynamo_source(
-    source: Source, shapes_spec: ShapesSpec | None
-) -> LeafSpec:
-    """Look up the LeafSpec at the access path derived from ``source`` in ``params``.
-    Returns ``None`` if the source isn't covered.
-    """
-    if shapes_spec is None or shapes_spec._params is None:
-        return None
-    path = _source_to_access_path(source)
-    if not path or not isinstance(path[0], _LocalToken):
-        return None
-    params = shapes_spec._params
-    root = path[0]
-    if root.is_varargs:
-        # ``*args`` element access: root is the varargs local, next token must
-        # be an int subscript. A varargs local is always followed by a
-        # subscript token in ``_source_to_access_path``; anything else means
-        # the chain was mis-tokenized.
-        if not isinstance(path[1], _SubscriptToken):
-            raise RuntimeError(
-                f"Expected _SubscriptToken after *args local at path "
-                f"{path!r}, got {type(path[1]).__name__}"
-            )
-        key = path[1].key
-        if type(key) is not int:
-            raise RuntimeError(
-                f"Unexpected non-int subscript for *args access at path "
-                f"{path!r}: {type(key).__name__}({key!r})"
-            )
-        if params._varargs is None or not (0 <= key < len(params._varargs)):
-            return None
-        return _walk_spec(params._varargs[key], full_path=path, start_index=2)
-    if root.is_varkw:
-        # ``**kwargs`` element access: root is the varkw local, next token must
-        # be a str subscript. A varkw local is always followed by a subscript
-        # token in ``_source_to_access_path``; anything else means the chain
-        # was mis-tokenized.
-        if not isinstance(path[1], _SubscriptToken):
-            raise RuntimeError(
-                f"Expected _SubscriptToken after **kwargs local at path "
-                f"{path!r}, got {type(path[1]).__name__}"
-            )
-        key = path[1].key
-        if not isinstance(key, str):
-            raise RuntimeError(
-                f"Unexpected non-str subscript for **kwargs access at path "
-                f"{path!r}: {type(key).__name__}({key!r})"
-            )
-        if params._varkw is None or key not in params._varkw:
-            return None
-
-        return _walk_spec(params._varkw[key], full_path=path, start_index=2)
-    # Regular named arg: seed at the named-arg root and descend the rest.
-
-    current_spec: IntermediateSpec = params._named_args.get(root.name)
-    return _walk_spec(current_spec, full_path=path, start_index=1)
 
 
 def bound_builtin_method_descriptor(value: Any) -> Any | None:
@@ -1213,16 +956,8 @@ class VariableBuilder:
         # to prevent double-wrapping (LazyVariableTracker containing LazyConstantVariable).
         self.allow_lazy_constant = allow_lazy_constant
 
+    @bytecode_tracing_timed("variable_builder_call")
     def __call__(self, value: object) -> VariableTracker:
-        _t0 = time.time_ns()
-        try:
-            return self._call_impl(value)
-        finally:
-            self.tx.output.bytecode_tracing_timings.variable_builder_call_ns += (
-                time.time_ns() - _t0
-            )
-
-    def _call_impl(self, value: object) -> VariableTracker:
         self.tx.output.current_tracer.traced_sources.add(self.source)
         if (result := self._reuse_tracked_variable(value)) is not None:
             return result
@@ -1753,7 +1488,7 @@ class VariableBuilder:
             (enum.Enum, torch.DispatchKey, torch._C._functorch.TransformType),
         ) or is_pybind11_enum_member(value):
             self.install_guards(GuardBuilder.ID_MATCH)
-            # _call_impl registers this object with SideEffects after _wrap returns,
+            # __call__ registers this object with SideEffects after _wrap returns,
             # so sourced enum members support attribute mutation.
             return UserDefinedObjectVariable(value, source=self.source)
         elif DebuggingVariable.is_reorderable_logging_function(value):
@@ -2096,6 +1831,9 @@ class VariableBuilder:
             result = KeyedJaggedTensorVariable(value, source=self.source)
             # TODO: this doing it manually is bad
             return self.tx.output.side_effects.track_object_existing(value, result)
+        elif ProtobufDescriptorMapVariable.is_matching_object(value):
+            self.install_guards(GuardBuilder.TYPE_MATCH)
+            return ProtobufDescriptorMapVariable(value, source=self.source)
         elif isinstance(value, torch.optim.Optimizer):
             self.install_guards(GuardBuilder.ID_MATCH)
             self.source = OptimizerSource(self.source)
@@ -2620,6 +2358,29 @@ class VariableBuilder:
                 # AOTAutograd tracing) or the underlying real opaque object.
                 self.install_guards(GuardBuilder.FAKE_SCRIPT_TYPE_MATCH)
                 self.install_guards(GuardBuilder.OPAQUE_OBJ_GUARD_FN_MATCH)
+                if (
+                    not self.tx.output.compile_on_one_rank
+                    and not is_constant_source(self.source)
+                    and torch.distributed.is_available()
+                    and isinstance(value, torch.distributed.DeviceMesh)
+                    and hasattr(value, "_coordinate_on_dim")
+                ):
+                    # Without compile_on_one_rank, tracing bakes this rank's
+                    # coordinate into the graph (DeviceMesh._sym_get_coordinate),
+                    # but the mesh's guard_fn is the same on every rank, so a
+                    # graph serialized on one rank (e.g. by caching_precompile)
+                    # would be served on another.
+                    install_guard(
+                        AttrSource(self.source, "_coordinate_on_dim").make_guard(
+                            GuardBuilder.EQUALS_MATCH
+                        ),
+                        recompile_hint=(
+                            "Graph was traced without "
+                            "torch.compiler.config.compile_on_one_rank, so it "
+                            "is specific to this rank's DeviceMesh coordinate. "
+                            "Enable compile_on_one_rank to share it across ranks."
+                        ),
+                    )
             elif not hasattr(value, "__obj_flatten__"):
                 # This exists to allow a smoother transition.
                 # The implications are:
@@ -3259,7 +3020,7 @@ class VariableBuilder:
                 # type: ignore[attr-defined]
                 value = value.get_base()
                 self.source = AttrProxySource(self.source)
-                # _call_impl checked the AttrProxy identity, while side effects
+                # __call__ checked the AttrProxy identity, while side effects
                 # track the unwrapped module. Check again after normalization.
                 if (result := self._reuse_tracked_variable(value)) is not None:
                     return result
@@ -3773,12 +3534,12 @@ class VariableBuilder:
                 if not (
                     len(flattening_ctx) == 4
                     and flattening_ctx[0] == value._spec.placements
-                    and flattening_ctx[1] == value._spec.tensor_meta
+                    and flattening_ctx[1] == value.dtype
                     and flattening_ctx[2] == value._spec.shard_order
                     and flattening_ctx[3] == value.requires_grad
                 ):
                     raise RuntimeError(
-                        "Expecting DTensor flattening ctx to be (placements, tensor_meta, shard_order, requires_grad)"
+                        "Expecting DTensor flattening ctx to be (placements, dtype, shard_order, requires_grad)"
                     )
                 # Guard on the dtensor spec
                 install_guard(
@@ -5653,32 +5414,6 @@ def _automatic_dynamic(
     )
 
 
-# See note [Tensor Fakification and Symbol Caching]
-def wrap_to_fake_tensor_and_record(
-    e: Any,
-    tx: "InstructionTranslatorBase",
-    *,
-    source: Source | None,
-    is_tensor: bool,
-    parent_context: Any | None = None,
-    tensor_spec: TensorSpec | None = None,
-) -> Any:
-    _t0 = time.time_ns()
-    try:
-        return _wrap_to_fake_tensor_and_record_impl(
-            e,
-            tx,
-            source=source,
-            is_tensor=is_tensor,
-            parent_context=parent_context,
-            tensor_spec=tensor_spec,
-        )
-    finally:
-        tx.output.bytecode_tracing_timings.wrap_to_fake_tensor_and_record_ns += (
-            time.time_ns() - _t0
-        )
-
-
 def _coor_check_tensor_device(
     e: torch.Tensor | TraceableWrapperSubclass, source: Source
 ) -> None:
@@ -5712,7 +5447,9 @@ def _coor_check_tensor_device(
     )
 
 
-def _wrap_to_fake_tensor_and_record_impl(
+# See note [Tensor Fakification and Symbol Caching]
+@bytecode_tracing_timed("wrap_to_fake_tensor_and_record")
+def wrap_to_fake_tensor_and_record(
     e: Any,
     tx: "InstructionTranslatorBase",
     *,
@@ -6169,6 +5906,14 @@ class SourcelessBuilder:
             and type(value) is builtins.sentinel  # pyrefly: ignore [missing-attribute]
         ):
             return SentinelVariable(value)
+        elif (
+            config.enable_trace_load_build_class
+            and SideEffects.cls_supports_mutation_side_effects(value_type)
+        ):
+            # E.g. an object made by a class body that __build_class__ ran
+            # during the trace. With no source, model it as read-only:
+            # mutating or returning it graph breaks.
+            return UserDefinedObjectVariable(value)
         unimplemented(
             gb_type="Unexpected type in sourceless builder",
             context=f"{value_type.__module__}.{value_type.__qualname__}",
