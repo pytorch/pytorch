@@ -559,6 +559,7 @@ class FSDPState(_State):
         self._comm_ctx._last_post_reduce_events.clear()
         for state in self._state_ctx.all_states:
             for fsdp_param_group in state._fsdp_param_groups:
+                fsdp_param_group._hand_over_grads(current_stream)
                 fsdp_param_group.finalize_backward()
         self._comm_ctx.release_all_gather_state_on_current_stream()
         self._comm_ctx.clear_post_forward_order()
