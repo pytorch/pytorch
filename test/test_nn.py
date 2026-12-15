@@ -7834,7 +7834,12 @@ class TestNNDeviceType(NNTestCase):
             Y_cpu = layer_norm(X.cpu())
             self.assertEqual(Y_cpu, Y, rtol=0, atol=1e-5)
 
-    @onlyCUDA
+    @onlyOn(["cuda", "xpu"])
+    # https://github.com/intel/torch-xpu-ops/issues/5535
+    @decorateIf(
+        unittest.expectedFailure,
+        lambda p: 'xpu' in p['device'] and p['dtype'] == torch.float32 and p['width'] == 244,
+    )
     @dtypes(torch.float32, torch.bfloat16, torch.float16)
     @parametrize_test("width", [11, 12, 16, 24, 244, 384, 1536])
     def test_LayerNorm_constant_input_is_exactly_zero(self, device, dtype, width):
@@ -11938,7 +11943,12 @@ class TestNNDeviceType(NNTestCase):
         else:
             self.assertIsNone(grad_input)
 
-    @onlyCUDA
+    @onlyOn(["cuda", "xpu"])
+    # https://github.com/intel/torch-xpu-ops/issues/6162
+    @decorateIf(
+        unittest.expectedFailure,
+        lambda p: 'xpu' in p['device'] and p['dtype'] in (torch.half, torch.bfloat16),
+    )
     @dtypes(torch.half, torch.bfloat16, torch.float, torch.double)
     @parametrize_test("input_requires_grad", [False, True])
     @parametrize_test("axis", [0, 1])
@@ -17352,7 +17362,8 @@ class TestNNDeviceType(NNTestCase):
         res_cpu = torch.nn.functional.ctc_loss(inp.cpu(), target, input_lengths, target_lengths, reduction='none')
         self.assertEqual(res_cpu, res_gpu, atol=1e-3, rtol=0)
 
-    @onlyCUDA
+    @onlyOn(["cuda", "xpu"])
+    @skipIfXpu(msg="https://github.com/intel/torch-xpu-ops/issues/6259")
     @dtypes(torch.float, torch.double)
     @parametrize_test("case", [
         subtest(((40, 5, 4), [5, 8, 16, 12, 12], [40] * 5, False, False, False), name="small_path"),
