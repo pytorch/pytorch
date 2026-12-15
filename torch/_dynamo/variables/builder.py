@@ -2811,7 +2811,7 @@ class VariableBuilder:
             return self.wrap_user_defined(value)
 
         from ..dsa import DSA, DSAGeneratorVariable
-        from ..polyfills.itertools import count
+        from ..dsa.itertools import count
 
         self.install_guards(GuardBuilder.COUNT_ITERATOR_MATCH)
         args = [ConstantVariable.create(current_item), ConstantVariable.create(step)]

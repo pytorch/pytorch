@@ -1,5 +1,5 @@
 """
-Python polyfills for itertools, written with DSA (torch/_dynamo/dsa).
+itertools builtins written with DSA.
 
 Each iterator is a host generator: the code before the bare `yield` is the eager part
 of the CPython constructor; the rest is __next__. The order of iter()/next() calls and
@@ -10,10 +10,7 @@ import itertools
 import sys
 from types import SimpleNamespace
 
-from torch._dynamo.variables import SymNodeVariable, TupleVariable
-
-from ..decorators import substitute_in_graph
-from ..dsa import Call, dsa_polyfill, DSAGeneratorVariable
+from . import Call, dsa_builtin, Value
 
 
 __all__ = [
@@ -47,10 +44,7 @@ _GROUPER_TYPE = type(next(itertools.groupby([0]))[1])
 _TEE_TYPE = type(itertools.tee(())[0])
 
 
-@dsa_polyfill
-@substitute_in_graph(
-    itertools.accumulate, is_embedded_type=True, skip_signature_check=True
-)  # type: ignore[arg-type]
+@dsa_builtin(itertools.accumulate)
 def accumulate(dsa, iterable, func=None, *, initial=None):
     it = dsa.iter(iterable)
     func = None if dsa.is_none(func) else func
@@ -70,19 +64,16 @@ def accumulate(dsa, iterable, func=None, *, initial=None):
 
 if sys.version_info >= (3, 12):
 
-    @dsa_polyfill
-    @substitute_in_graph(
-        itertools.batched, is_embedded_type=True, skip_signature_check=True
-    )  # type: ignore[arg-type]
+    @dsa_builtin(itertools.batched)
     def batched(dsa, iterable, n, *, strict=False):
         n = dsa.index(n)
-        strict = strict is not False and dsa.truthy(strict)
+        strict = dsa.truthy(strict)
         if n < 1:
             dsa.raise_(ValueError, "n must be at least one")
         it = dsa.iter(iterable)
         yield
         while True:
-            items = []
+            items: list[Value] = []
             try:
                 for _ in range(n):
                     items.append(dsa.next(it))
@@ -103,16 +94,14 @@ def _chain(dsa, src):
         yield from dsa.iterate(dsa.iter(iterable))
 
 
-@dsa_polyfill
-@substitute_in_graph(itertools.chain, is_embedded_type=True, skip_signature_check=True)  # type: ignore[arg-type]
+@dsa_builtin(itertools.chain)
 def chain(dsa, *iterables):
     src = dsa.iter(dsa.tuple(iterables))
     yield
     yield from _chain(dsa, src)
 
 
-@dsa_polyfill
-@substitute_in_graph(itertools.chain.from_iterable, skip_signature_check=True)  # type: ignore[arg-type]
+@dsa_builtin(itertools.chain.from_iterable)
 def chain_from_iterable(dsa, iterable, /):
     src = dsa.iter(iterable)
     yield
@@ -128,10 +117,7 @@ def _pool_rebuild(fn):
     return rebuild
 
 
-@dsa_polyfill(rebuild=_pool_rebuild(itertools.combinations))
-@substitute_in_graph(
-    itertools.combinations, is_embedded_type=True, skip_signature_check=True
-)  # type: ignore[arg-type]
+@dsa_builtin(itertools.combinations, rebuild=_pool_rebuild(itertools.combinations))
 def combinations(dsa, iterable, r):
     r = dsa.index(r)
     pool = dsa.unpack(iterable)
@@ -155,12 +141,10 @@ def combinations(dsa, iterable, r):
         yield dsa.tuple(pool[i] for i in indices)
 
 
-@dsa_polyfill(rebuild=_pool_rebuild(itertools.combinations_with_replacement))
-@substitute_in_graph(
+@dsa_builtin(
     itertools.combinations_with_replacement,
-    is_embedded_type=True,
-    skip_signature_check=True,
-)  # type: ignore[arg-type]
+    rebuild=_pool_rebuild(itertools.combinations_with_replacement),
+)
 def combinations_with_replacement(dsa, iterable, r):
     r = dsa.index(r)
     pool = dsa.unpack(iterable)
@@ -182,10 +166,7 @@ def combinations_with_replacement(dsa, iterable, r):
         yield dsa.tuple(pool[i] for i in indices)
 
 
-@dsa_polyfill
-@substitute_in_graph(
-    itertools.compress, is_embedded_type=True, skip_signature_check=True
-)  # type: ignore[arg-type]
+@dsa_builtin(itertools.compress)
 def compress(dsa, data, selectors):
     data, selectors = dsa.iter(data), dsa.iter(selectors)
     yield
@@ -199,34 +180,21 @@ def compress(dsa, data, selectors):
             yield datum
 
 
-def _number_check(dsa, x):
-    """PyNumber_Check(x): nb_index / nb_int / nb_float or complex."""
-    if isinstance(x, SymNodeVariable) or x.is_tensor():
-        return True
-    t = dsa.type(x)
-    return any(
-        hasattr(t, m) for m in ("__index__", "__int__", "__float__")
-    ) or issubclass(t, complex)
-
-
 def _count_repr(dsa, state):
-    step = state.step.as_python_constant() if state.step.is_python_constant() else None
+    step = dsa.static(state.step) if dsa.is_static(state.step) else None
     if isinstance(step, int) and step == 1:
         return f"count({dsa.repr(state.item)})"
     return f"count({dsa.repr(state.item)}, {dsa.repr(state.step)})"
 
 
-@dsa_polyfill(repr=_count_repr)
-@substitute_in_graph(itertools.count, is_embedded_type=True, skip_signature_check=True)  # type: ignore[arg-type]
-def count(dsa, start=None, step=None):
-    for x in (start, step):
-        if x is not None and not _number_check(dsa, x):
-            dsa.raise_(TypeError, "a number is required")
-    item = dsa.const(0) if start is None else start
-    step = dsa.const(1) if step is None else step
+@dsa_builtin(itertools.count, repr=_count_repr)
+def count(dsa, start=0, step=1):
+    item, step = dsa.value(start), dsa.value(step)
+    if not (dsa.is_number(item) and dsa.is_number(step)):
+        dsa.raise_(TypeError, "a number is required")
     # fast mode (int start fitting Py_ssize_t, int step == 1) yields exact ints
-    v = item.as_python_constant() if item.is_python_constant() else None
-    s = step.as_python_constant() if step.is_python_constant() else None
+    v = dsa.static(item) if dsa.is_static(item) else None
+    s = dsa.static(step) if dsa.is_static(step) else None
     if (
         isinstance(s, int)
         and s == 1
@@ -243,12 +211,11 @@ def count(dsa, start=None, step=None):
         yield item
 
 
-@dsa_polyfill
-@substitute_in_graph(itertools.cycle, is_embedded_type=True, skip_signature_check=True)  # type: ignore[arg-type]
+@dsa_builtin(itertools.cycle)
 def cycle(dsa, iterable, /):
     it = dsa.iter(iterable)
     yield
-    saved = []
+    saved: list[Value] = []
     for item in dsa.iterate(it):
         saved.append(item)
         yield item
@@ -256,10 +223,7 @@ def cycle(dsa, iterable, /):
         yield from saved
 
 
-@dsa_polyfill
-@substitute_in_graph(
-    itertools.dropwhile, is_embedded_type=True, skip_signature_check=True
-)  # type: ignore[arg-type]
+@dsa_builtin(itertools.dropwhile)
 def dropwhile(dsa, predicate, iterable, /):
     it = dsa.iter(iterable)
     yield
@@ -272,10 +236,7 @@ def dropwhile(dsa, predicate, iterable, /):
     yield from dsa.iterate(it)
 
 
-@dsa_polyfill
-@substitute_in_graph(
-    itertools.takewhile, is_embedded_type=True, skip_signature_check=True
-)  # type: ignore[arg-type]
+@dsa_builtin(itertools.takewhile)
 def takewhile(dsa, predicate, iterable, /):
     it = dsa.iter(iterable)
     yield
@@ -285,10 +246,7 @@ def takewhile(dsa, predicate, iterable, /):
         yield item
 
 
-@dsa_polyfill
-@substitute_in_graph(
-    itertools.filterfalse, is_embedded_type=True, skip_signature_check=True
-)  # type: ignore[arg-type]
+@dsa_builtin(itertools.filterfalse)
 def filterfalse(dsa, function, iterable, /):
     func = None if dsa.is_none(function) else function
     it = dsa.iter(iterable)
@@ -299,22 +257,15 @@ def filterfalse(dsa, function, iterable, /):
             yield item
 
 
-@dsa_polyfill
-@substitute_in_graph(
-    itertools.starmap, is_embedded_type=True, skip_signature_check=True
-)  # type: ignore[arg-type]
+@dsa_builtin(itertools.starmap)
 def starmap(dsa, function, iterable, /):
     it = dsa.iter(iterable)
     yield
     for args in dsa.iterate(it):
-        items = args.items if type(args) is TupleVariable else dsa.unpack(args)
-        yield dsa.call_checked(function, *items)
+        yield dsa.call_checked(function, *dsa.unpack(args))
 
 
-@dsa_polyfill
-@substitute_in_graph(
-    itertools.groupby, is_embedded_type=True, skip_signature_check=True
-)  # type: ignore[arg-type]
+@dsa_builtin(itertools.groupby)
 def groupby(dsa, iterable, key=None):
     it = dsa.iter(iterable)
     keyfunc = None if dsa.is_none(key) else key
@@ -349,7 +300,7 @@ def groupby(dsa, iterable, key=None):
                 return
         tgtkey = currkey
         token = currgrouper = object()
-        group = DSAGeneratorVariable(grouper(tgtkey, token), dsa, _GROUPER_TYPE)
+        group = dsa.iterator(grouper(tgtkey, token), _GROUPER_TYPE)
         yield dsa.tuple((currkey, group))
 
 
@@ -361,8 +312,7 @@ def _as_ssize(dsa, x):
     return v if -sys.maxsize - 1 <= v <= sys.maxsize else -1
 
 
-@dsa_polyfill
-@substitute_in_graph(itertools.islice, is_embedded_type=True, skip_signature_check=True)  # type: ignore[arg-type]
+@dsa_builtin(itertools.islice)
 def islice(dsa, iterable, /, *args):
     if not 1 <= len(args) <= 3:
         bound = "at least 2" if not args else "at most 4"
@@ -405,10 +355,7 @@ def islice(dsa, iterable, /, *args):
         yield item
 
 
-@dsa_polyfill
-@substitute_in_graph(
-    itertools.pairwise, is_embedded_type=True, skip_signature_check=True
-)  # type: ignore[arg-type]
+@dsa_builtin(itertools.pairwise)
 def pairwise(dsa, iterable, /):
     it = dsa.iter(iterable)
     yield
@@ -421,18 +368,15 @@ def pairwise(dsa, iterable, /):
         old = new
 
 
-@dsa_polyfill(rebuild=_pool_rebuild(itertools.permutations))
-@substitute_in_graph(
-    itertools.permutations, is_embedded_type=True, skip_signature_check=True
-)  # type: ignore[arg-type]
+@dsa_builtin(itertools.permutations, rebuild=_pool_rebuild(itertools.permutations))
 def permutations(dsa, iterable, r=None):
     pool = dsa.unpack(iterable)
     n = len(pool)
     if dsa.is_none(r):
         r = n
-    elif not issubclass(dsa.type(r), int):
-        dsa.raise_(TypeError, "Expected int as r")
     else:
+        if not issubclass(dsa.type(r), int):
+            dsa.raise_(TypeError, "Expected int as r")
         r = dsa.index(r)
     if r < 0:
         dsa.raise_(ValueError, "r must be non-negative")
@@ -464,24 +408,19 @@ def _product_rebuild(dsa, state, steps):
     return Call(itertools.product, pools, {"repeat": dsa.const(state.r)})
 
 
-@dsa_polyfill(rebuild=_product_rebuild)
-@substitute_in_graph(
-    itertools.product, is_embedded_type=True, skip_signature_check=True
-)  # type: ignore[arg-type]
-def product(dsa, *iterables, repeat=None):
-    r = 1
-    if repeat is not None:
-        if repeat.is_python_constant():
-            v = repeat.as_python_constant()
-            try:
-                itertools.product(repeat=v)  # CPython's own conversion / range errors
-            except (TypeError, OverflowError, ValueError) as e:
-                dsa.raise_(type(e), str(e))
-            r = v.__index__()
-        else:
-            r = dsa.index(repeat)
-            if r < 0:
-                dsa.raise_(ValueError, "repeat argument cannot be negative")
+@dsa_builtin(itertools.product, rebuild=_product_rebuild)
+def product(dsa, *iterables, repeat=1):
+    if dsa.is_static(repeat):
+        v = dsa.static(repeat)
+        try:
+            itertools.product(repeat=v)  # CPython's own conversion / range errors
+        except (TypeError, OverflowError, ValueError) as e:
+            dsa.raise_(type(e), str(e))
+        r = v.__index__()
+    else:
+        r = dsa.index(repeat)
+        if r < 0:
+            dsa.raise_(ValueError, "repeat argument cannot be negative")
     base = [dsa.unpack(x) for x in (iterables if r else ())]
     pools = base * r
     yield SimpleNamespace(base=base, r=r)
@@ -512,12 +451,11 @@ def _repeat_repr(dsa, state):
     return f"repeat({dsa.repr(state.object)}, {state.cnt})"
 
 
-@dsa_polyfill(length_hint=_repeat_length_hint, repr=_repeat_repr)
-@substitute_in_graph(itertools.repeat, is_embedded_type=True, skip_signature_check=True)  # type: ignore[arg-type]
+@dsa_builtin(itertools.repeat, length_hint=_repeat_length_hint, repr=_repeat_repr)
 def repeat(dsa, object, times=None):
     cnt = -1  # unbounded
-    if times is not None and times.is_python_constant():
-        v = times.as_python_constant()
+    if times is not None and dsa.is_static(times):
+        v = dsa.static(times)
         try:
             itertools.repeat(None, v)  # CPython's own "n" conversion errors
         except (TypeError, OverflowError) as e:
@@ -533,14 +471,13 @@ def repeat(dsa, object, times=None):
         yield state.object
 
 
-@dsa_polyfill
-@substitute_in_graph(itertools.tee, skip_signature_check=True)  # type: ignore[arg-type]
+@dsa_builtin(itertools.tee)
 def tee(dsa, iterable, n=2, /):
     n = dsa.index(n)
     if n < 0:
         dsa.raise_(ValueError, "n must be >= 0")
     it = dsa.iter(iterable) if n else None
-    values = []  # shared buffer of the n iterators
+    values: list[Value] = []  # shared buffer of the n iterators
 
     def gen():
         i = 0
@@ -553,16 +490,13 @@ def tee(dsa, iterable, n=2, /):
             i += 1
             yield values[i - 1]
 
-    return dsa.tuple([DSAGeneratorVariable(gen(), dsa, _TEE_TYPE) for _ in range(n)])
+    return dsa.tuple([dsa.iterator(gen(), _TEE_TYPE) for _ in range(n)])
 
 
-@dsa_polyfill
-@substitute_in_graph(
-    itertools.zip_longest, is_embedded_type=True, skip_signature_check=True
-)  # type: ignore[arg-type]
+@dsa_builtin(itertools.zip_longest)
 def zip_longest(dsa, *iterables, fillvalue=None):
     iters = [dsa.iter(x) for x in iterables]
-    fillvalue = dsa.const(None) if fillvalue is None else fillvalue
+    fillvalue = dsa.value(fillvalue)
     yield
     numactive = len(iters)
     if not numactive:

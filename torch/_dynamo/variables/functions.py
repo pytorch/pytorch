@@ -4150,7 +4150,7 @@ class PolyfilledFunctionVariable(VariableTracker):
         args: list[VariableTracker],
         kwargs: dict[str, VariableTracker],
     ) -> VariableTracker:
-        # polyfill written with DSA (torch/_dynamo/dsa): run it in host Python
+        # builtin written with DSA (torch/_dynamo/dsa): run it, do not trace it
         dsa_call = getattr(self.traceable_fn, "__dsa_call__", None)
         if dsa_call is not None:
             return dsa_call(tx, args, kwargs)

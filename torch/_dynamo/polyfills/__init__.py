@@ -40,7 +40,6 @@ if TYPE_CHECKING:
         functools as functools,
         heapq as heapq,
         io as io,
-        itertools as itertools,
         operator as operator,
         os as os,
         pytree as pytree,

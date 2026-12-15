@@ -22,7 +22,6 @@ POLYFILLED_MODULE_NAMES: tuple[str, ...] = (
     "functools",
     "heapq",
     "io",
-    "itertools",
     "operator",
     "os",
     "struct",
@@ -39,6 +38,8 @@ POLYFILLED_MODULES: tuple["ModuleType", ...] = tuple(
     importlib.import_module(f".{submodule}", package=polyfills.__name__)
     for submodule in POLYFILLED_MODULE_NAMES
 )
+# builtins that Dynamo runs instead of tracing (torch/_dynamo/dsa)
+POLYFILLED_MODULES += (importlib.import_module("torch._dynamo.dsa.itertools"),)
 
 
 # Unregister the builtin functions from _builtin_function_ids to let them to be

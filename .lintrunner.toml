@@ -384,6 +384,25 @@ command = [
 ]
 
 [[linter]]
+code = 'DSA_IMPORTS'
+include_patterns = ['torch/_dynamo/dsa/*.py']
+exclude_patterns = ['torch/_dynamo/dsa/__init__.py']
+command = [
+    'python3',
+    'tools/linter/adapters/grep_linter.py',
+    '--pattern=^\s*(from\s+(torch|\.\.)|import\s+torch)',
+    '--linter-name=DSA_IMPORTS',
+    '--error-name=DSA builtin imports torch',
+    """--error-description=\
+        DSA builtins see user values only as opaque handles, through `dsa.*` ops \
+        that install guards. Import from `torch._dynamo.dsa` (`from . import ...`) \
+        and add a `dsa` op instead of using Dynamo internals directly.\
+    """,
+    '--',
+    '@{{PATHSFILE}}'
+]
+
+[[linter]]
 code = 'TYPENOSKIP'
 include_patterns = ['mypy.ini']
 command = [
