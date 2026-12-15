@@ -22,14 +22,7 @@
     num_tiles = BATCH * tiles_per_batch
     width = GROUP_M * grid_n
 
-    # NUM_SMS only caps the launch grid: persistent_bmm_grid launches
-    # min(NUM_SMS, num_tiles) work-groups. Using NUM_SMS raw as the loop stride
-    # breaks grid==stride whenever num_tiles < NUM_SMS (as in the non-persistent
-    # variant, NUM_SMS = 2**30), where a pipeliner-peeled next-tile prefetch
-    # would compute tile_id + 2**30 and overflow batch * stride_ab. Clamping the
-    # stride to min(NUM_SMS, num_tiles) matches the host grid (and folds to a
-    # constant for static shapes); load_batch below still clamps the peeled
-    # prefetch on the last real tile when tile_id + loop_step >= num_tiles.
+    # NUM_SMS may be 2**30; a pipeliner-peeled next iteration must stay in range.
     loop_step = min(NUM_SMS, num_tiles)
 
     for tile_id in tl.range(start_pid, num_tiles, loop_step):
@@ -89,31 +82,11 @@
 
         {%- if TMA_STORE | default(False) %}
 
-        # Rank-3 descriptor store: the batch block is 1, so a work-group writes
-        # its whole [BLOCK_M, BLOCK_N] tile of one batch plane with block stores.
-        # A pointer store of the same accumulator degenerates into one scatter
-        # store per element, which costs ~4x the scalar ALU ops and L3 write
-        # requests and starves the DPAS engine, so prefer this whenever the
-        # output layout admits a descriptor.
-        # Block indexing takes tile offsets, not element vectors.
+        # Rank-3 descriptor store with a batch block of 1; block indexing takes tile offsets.
         rm = pid_m * BLOCK_M
         rn = pid_n * BLOCK_N
-        # The descriptor has a rank-3 block [1, BLOCK_M, BLOCK_N], so the
-        # accumulator has to be rank-promoted before the store. Three details
-        # are load-bearing for the XPU block-store lowering on pure bmm
-        # (verified on 80x381x640@80x640x1280 at 128,256,64):
-        #   - when there is no manual epilogue (PRE_CAST_ACC=True, i.e. pure
-        #     bmm), cast to OUT_DTYPE *before* reshaping (using OUT_DTYPE rather
-        #     than out_ptr0.dtype.element_ty, which fails when a fused epilogue
-        #     renames or retypes the output; fused epilogues truncate to
-        #     OUT_DTYPE first anyway). reshape-then-cast drops from 4 block
-        #     stores to scatter stores + SLM staging (+9%).
-        #   - when a manual epilogue runs in fp32 (PRE_CAST_ACC=False, e.g.
-        #     baddbmm's alpha * acc + beta * inp), keep acc in fp32 to avoid
-        #     double rounding; the post-epilogue cast prevents block stores
-        #     either way.
-        #   - use reshape, never acc[None, :, :] or tl.broadcast_to; expand_dims
-        #     and broadcast values are not recognized either (+10%).
+        # Cast before reshape so XPU emits block stores; baddbmm keeps fp32 to
+        # avoid double rounding; use reshape, not broadcast.
         {%- if PRE_CAST_ACC | default(False) %}
         acc = acc.to(OUT_DTYPE).reshape(1, BLOCK_M, BLOCK_N)
         {%- else %}
