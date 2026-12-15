@@ -73,6 +73,13 @@ def _memcpy_name(copy_kind: int, src_kind: int, dst_kind: int) -> str:
     return f"Memcpy {direction} ({src} -> {dst})"
 
 
+def _memory_bandwidth_args(num_bytes: int, duration_ns: int) -> dict[str, float]:
+    if duration_ns <= 0:
+        return {}
+    # Bytes per nanosecond is equivalent to decimal GB/s.
+    return {"memory bandwidth (GB/s)": num_bytes / duration_ns}
+
+
 def _intern_memcpy_names(columns: list[np.ndarray], iid_of: dict, name_table: list):
     name_columns = columns
     first = inverse = None
@@ -558,6 +565,7 @@ def _trace_window_entries(
                         "stream": str_l[i],
                         "correlation": corr_l[i],
                         "bytes": bytes_l[i],
+                        **_memory_bandwidth_args(bytes_l[i], end_l[i] - start_l[i]),
                         "copy kind": _MEMCPY_KIND_NAMES.get(ck_l[i], ck_l[i]),
                         "src kind": _MEMORY_KIND_NAMES.get(sk_l[i], sk_l[i]),
                         "dst kind": _MEMORY_KIND_NAMES.get(dk_l[i], dk_l[i]),
@@ -694,6 +702,7 @@ def _trace_window_entries(
             display_tid_l = list(tid_l)
             excluded_keys = (
                 tuple(key for key, _col, _names in _MEMCPY_EXTRA)
+                + ("memory bandwidth (GB/s)",)
                 if ks == "gpu_memcpy"
                 else ()
             )
@@ -1432,6 +1441,7 @@ def _build_render_stages(
     ts_p, dur_p, gpu_p, stage_p, kname_p = [], [], [], [], []
     copy_names: list = []
     copy_extra: list = []
+    memcpy_rows: tuple[int, int] | None = None
     row_offset = 0
     dim_p: dict[str, list] = {k: [] for k in _LAUNCH_DIMS}
     arg_p: dict[int, list] = {iid: [] for iid, _n, _g in _COMPUTE_ARGS}
@@ -1496,6 +1506,9 @@ def _build_render_stages(
                 for key, column, _names in _MEMCPY_EXTRA
                 if c.get(column) is not None
             )
+            if c.get("bytes") is not None:
+                memcpy_rows = (row_offset, n)
+                copy_keys += ("memory bandwidth (GB/s)",)
             for (key, column, value_names), values in zip(_MEMCPY_EXTRA, kind_cols):
                 if c.get(column) is not None:
                     copy_extra.append((key, row_offset, values, value_names))
@@ -1642,6 +1655,7 @@ def _build_render_stages(
         _gpu_panel_const_extra(gpu),
         (meta_offsets, b"".join(meta_enc)),
         copy_extra,
+        memcpy_rows,
     )
 
 

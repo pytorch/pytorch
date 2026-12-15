@@ -4693,6 +4693,103 @@ cuspy_core.enable_hes_early()
 class TestCuspyPftrace(TestCase):
     hw_classification = HardwareClassification.GENERIC
 
+    @unittest.skipIf(not TEST_CUPTI_PYTHON, "requires cupti-python")
+    @unittest.skipIf(
+        try_import("torch.profiler._cuspy._cupti_stubs") is None,
+        "requires native .pftrace support",
+    )
+    @parametrize(
+        "annotation",
+        [
+            None,
+            {
+                "record_function": "copy_region",
+                "memory bandwidth (GB/s)": "annotation",
+            },
+        ],
+    )
+    @parametrize(
+        "suffix, include_copy_kinds",
+        [("json", True), ("pftrace.gz", True), ("pftrace.gz", False)],
+    )
+    @parametrize(
+        "copy_bytes, durations_ns, expected",
+        [
+            ([4096, 1024], [2000, 2000], [2.048, 0.512]),
+            ([1, 1], [3, 10**12], [1 / 3, 1e-12]),
+            ([0], [1000], [0.0]),
+            ([4096], [0], [None]),
+            ([1024, 4096, 4096], [2000, 0, -1000], [0.512, None, None]),
+        ],
+    )
+    def test_pftrace_memcpy_bandwidth(
+        self, annotation, suffix, include_copy_kinds, copy_bytes, durations_ns, expected
+    ):
+        import tempfile
+
+        import numpy as np
+
+        from torch.profiler._cuspy.trace import merge_trace_window_into_chrome_trace
+
+        n = len(copy_bytes)
+        starts = np.arange(n, dtype=np.int64) * 10000 + 1000
+        columns = {
+            key: np.full(n, value, dtype=np.int64)
+            for key, value in {
+                "device_id": 0,
+                "context_id": 1,
+                "stream_id": 7,
+                "correlation_id": 50,
+                "graph_id": 0,
+                "graph_node_id": 0,
+                "copy_kind": 1,
+                "src_kind": 2,
+                "dst_kind": 3,
+                "flags": 0,
+                "channel": 0,
+                "channel_type": 0,
+            }.items()
+        }
+        columns.update(
+            {
+                "start_ns": starts,
+                "end_ns": starts + np.array(durations_ns, dtype=np.int64),
+                "bytes": np.array(copy_bytes, dtype=np.int64),
+                "annotation": np.array([annotation] * n, dtype=object),
+            }
+        )
+        if not include_copy_kinds:
+            for key in ("copy_kind", "src_kind", "dst_kind"):
+                columns.pop(key)
+        window = {"columns": {"gpu_memcpy": columns}, "user_annotations": {}}
+        key = "memory bandwidth (GB/s)"
+        with tempfile.TemporaryDirectory() as directory:
+            cpu_path = os.path.join(directory, "cpu.json")
+            with open(cpu_path, "w") as f:
+                json.dump({"baseTimeNanoseconds": 0, "traceEvents": []}, f)
+            output_path = os.path.join(directory, "out." + suffix)
+            merge_trace_window_into_chrome_trace(cpu_path, output_path, window)
+            if suffix == "json":
+                with open(output_path) as f:
+                    events = json.load(f)["traceEvents"]
+                extras = [e["args"] for e in events if e.get("cat") == "gpu_memcpy"]
+            else:
+                extras = list(
+                    _pftrace_render_stage_extra(_pftrace_packets(output_path)).values()
+                )
+
+        self.assertEqual(len(extras), n)
+        for args, num_bytes, bandwidth in zip(extras, copy_bytes, expected):
+            self.assertEqual(int(args["bytes"]), num_bytes)
+            if bandwidth is None:
+                self.assertNotIn(key, args)
+            else:
+                self.assertEqual(float(args[key]), bandwidth)
+                if suffix == "json":
+                    self.assertIsInstance(args[key], float)
+            if annotation is not None:
+                self.assertEqual(args["record_function"], "copy_region")
+
     @staticmethod
     def _copy_render_columns():
         import numpy as np
@@ -4740,6 +4837,81 @@ class TestCuspyPftrace(TestCase):
             (np.zeros(n + 1, dtype=np.int64), np.empty(0, dtype=np.uint64)),
         )
         return names, render
+
+    @unittest.skipIf(not TEST_CUPTI_PYTHON, "requires cupti-python")
+    @unittest.skipIf(
+        try_import("torch.profiler._cuspy._cupti_stubs") is None,
+        "requires native .pftrace support",
+    )
+    @parametrize("bytes_mode", ["present", "missing", "none"])
+    @parametrize("annotated", [False, True])
+    def test_pftrace_copy_bandwidth_native(self, bytes_mode, annotated):
+        import numpy as np
+
+        from torch._C._profiler import _cuspy as native
+        from torch.profiler._cuspy import trace
+
+        columns = self._copy_render_columns()
+        copies = columns["gpu_memcpy"]
+        copies["bytes"] = np.array([1, 1, 0, 4096], dtype=np.int64)
+        copies["end_ns"] = copies["start_ns"] + np.array(
+            [3, 10**12, 100, 0], dtype=np.int64
+        )
+        include_bytes = bytes_mode == "present"
+        if bytes_mode == "missing":
+            copies.pop("bytes")
+        elif bytes_mode == "none":
+            copies["bytes"] = None
+        if annotated:
+            copies["annotation"] = np.array(
+                [{"record_function": "copy_region"}] * 4, dtype=object
+            )
+        with patch.object(
+            trace,
+            "_memory_bandwidth_args",
+            side_effect=AssertionError("Python bandwidth"),
+        ):
+            names, render = self._copy_render_payload(columns)
+        self.assertEqual(render[9], (2, 4) if include_bytes else None)
+        if not annotated:
+            self.assertEqual(render[7][1], b"")
+        raw = gzip.decompress(native.encode_pftrace(0, [], names, [], [], render))
+        packets = [v for fn, _wt, v in _pb_fields(raw) if fn == 1]
+        extras = _pftrace_render_stage_extra(packets)
+        self.assertEqual(set(extras), set(range(1, 8)))
+        expected = {3: 1 / 3, 4: 1e-12, 5: 0.0} if include_bytes else {}
+        for event_id, args in extras.items():
+            key = "memory bandwidth (GB/s)"
+            if event_id in expected:
+                self.assertEqual(float(args[key]), expected[event_id])
+            else:
+                self.assertNotIn(key, args)
+        if include_bytes:
+            self.assertEqual(extras[5]["bytes"], "0")
+
+    @unittest.skipIf(not TEST_CUPTI_PYTHON, "requires cupti-python")
+    @unittest.skipIf(
+        try_import("torch.profiler._cuspy._cupti_stubs") is None,
+        "requires native .pftrace support",
+    )
+    @parametrize(
+        "rows, message",
+        [
+            ((0,), "2-tuple"),
+            ((0, 1, 2), "2-tuple"),
+            ((-1, 1), "nonnegative"),
+            ((0, -1), "nonnegative"),
+            ((8, 0), "exceeds"),
+            ((6, 2), "exceeds"),
+        ],
+    )
+    def test_pftrace_copy_bandwidth_invalid_range(self, rows, message):
+        from torch._C._profiler import _cuspy as native
+
+        names, render = self._copy_render_payload(self._copy_render_columns())
+        render = (*render[:9], rows)
+        with self.assertRaisesRegex(ValueError, message):
+            native.encode_pftrace(0, [], names, [], [], render)
 
     @unittest.skipIf(not TEST_CUPTI_PYTHON, "requires cupti-python")
     @parametrize("include_copies", [False, True])

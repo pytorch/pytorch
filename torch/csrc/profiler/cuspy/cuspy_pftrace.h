@@ -180,6 +180,9 @@ struct PftraceRenderStages {
   std::vector<PftraceComputeArg> launch_args; // -> ComputeKernelLaunch.args
   std::vector<PftraceRenderExtra> extra; // -> GpuRenderStageEvent.extra_data
   std::vector<PftraceRenderEnumExtra> enum_extra;
+  // Contiguous memcpy rows with recorded bytes; count == 0 disables bandwidth.
+  size_t memcpy_offset = 0;
+  size_t memcpy_count = 0;
   std::vector<PftraceConstExtra> const_extra; // trace-wide string extra_data
   std::vector<PftraceComputeName> compute_kernels; // -> InternedData field 1000
   std::vector<PftraceComputeName>
