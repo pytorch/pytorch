@@ -6,10 +6,8 @@ from contextlib import nullcontext
 from typing import Annotated, Any, TYPE_CHECKING
 
 import torch
-from torch._native.cutedsl.config import (
-    POINTWISE_HOST_CACHE_LIMIT,
-    POINTWISE_OVERRIDE_CAPABILITIES,
-)
+from torch._native.cutedsl import config as _CFG
+from torch._native.cutedsl.config import POINTWISE_HOST_CACHE_LIMIT
 from torch.testing._internal.common_device_type import (
     dtypes,
     instantiate_device_type_tests,
@@ -25,6 +23,7 @@ from torch.testing._internal.common_utils import (
     subtest,
     TestCase,
 )
+from torch.testing._internal.cutedsl_utils import enable_pointwise_test_device
 
 
 if TYPE_CHECKING:
@@ -101,6 +100,10 @@ class TestPointwiseIndexing(TestCase):
 
 class TestPointwiseKernel(TestCase):
     hw_classification = HardwareClassification.CUDA
+
+    def setUp(self) -> None:
+        super().setUp()
+        enable_pointwise_test_device(self)
 
     def _run_kernel(
         self,
@@ -215,7 +218,8 @@ class TestPointwiseKernel(TestCase):
         self.assertEqual(policy(inputs, result.dtype, wide), allowed)
         self.assertTrue(policy(inputs, result.dtype, torch.empty_like(result)))
         supported = (
-            torch.cuda.get_device_capability(device) in POINTWISE_OVERRIDE_CAPABILITIES
+            torch.cuda.get_device_capability(device)
+            in _CFG.POINTWISE_OVERRIDE_CAPABILITIES
         )
         self.assertEqual(
             overrides._make_cond(row, "out")(*inputs, out=wide, **kwargs),
@@ -238,12 +242,42 @@ class TestPointwiseKernel(TestCase):
         self.assertTrue(torch._C._is_cow_tensor(out))
         self.assertEqual(
             _copy_cond(out, src),
-            torch.cuda.get_device_capability(device) in POINTWISE_OVERRIDE_CAPABILITIES,
+            torch.cuda.get_device_capability(device)
+            in _CFG.POINTWISE_OVERRIDE_CAPABILITIES,
         )
         self.assertTrue(torch._C._is_cow_tensor(out))
         _copy_impl(out, src)
         self.assertEqual(out, src)
         self.assertEqual(base, torch.full_like(base, 7))
+
+    @onlyCUDA
+    @skipIfNoCuteDSL
+    @parametrize(
+        "case",
+        ("empty_complex", "zero_complex", "zero_self", "zero_shape", "zero_overlap"),
+    )
+    def test_copy_special_inputs(self, device: str, case: str) -> None:
+        from torch._native.ops.pointwise import overrides
+
+        with torch.backends.python_native.cutedsl.disabled():
+            size = 0 if case == "empty_complex" else 4
+            out = torch.full((3 if case == "zero_shape" else size,), 7.0, device=device)
+            if case == "zero_overlap":
+                out = torch.full((1,), 7.0, device=device).expand(4)
+            dtype = torch.complex64 if "complex" in case else out.dtype
+            src = (
+                torch.empty(0, dtype=dtype, device=device)
+                if not size
+                else torch._efficientzerotensor((4,), dtype=dtype, device=device)
+            )
+            if case == "zero_self":
+                out = src
+        if case == "zero_self":
+            with self.assertRaisesRegex(RuntimeError, "ZeroTensors are immutable"):
+                overrides._copy_impl(out, src)
+        else:
+            self.assertNotWarn(lambda: overrides._copy_impl(out, src))
+            self.assertEqual(out, torch.zeros_like(out), atol=0, rtol=0)
 
     @onlyCUDA
     @skipIfNoCuteDSL
@@ -265,7 +299,7 @@ class TestPointwiseKernel(TestCase):
 
         if (
             torch.cuda.get_device_capability(device)
-            not in POINTWISE_OVERRIDE_CAPABILITIES
+            not in _CFG.POINTWISE_OVERRIDE_CAPABILITIES
         ):
             self.skipTest("pointwise overrides require a supported architecture")
         row = next(r for r in table.POINTWISE_DEF_TABLE if r.aten == operation)
@@ -297,7 +331,7 @@ class TestPointwiseKernel(TestCase):
 
         if (
             torch.cuda.get_device_capability(device)
-            not in POINTWISE_OVERRIDE_CAPABILITIES
+            not in _CFG.POINTWISE_OVERRIDE_CAPABILITIES
         ):
             self.skipTest("pointwise overrides require a supported architecture")
         row = next(r for r in table.POINTWISE_DEF_TABLE if r.aten == "add.Tensor")
