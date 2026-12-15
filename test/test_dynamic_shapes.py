@@ -4688,6 +4688,22 @@ class TestUnbacked(TestCase):
         func(torch.tensor([5]), torch.tensor([100]))
         func(torch.tensor([100]), torch.tensor([5]))
 
+    @skipIfTorchDynamo("https://github.com/pytorch/pytorch/issues/156135")
+    @torch._dynamo.config.patch("capture_scalar_outputs", True)
+    @parametrize("backend", ["inductor", "eager"])
+    def test_deferred_sym_and_assert(self, backend):
+        # Each conjunct is asserted on its own, so code after the check can use it.
+        @torch.compile(fullgraph=True, backend=backend)
+        def func(a, b):
+            u0, u1, u2, u3 = a.tolist()
+            torch._check(operator.and_(u0 == u1, u2 == u3))
+            return b * 2 if u0 == u1 and u2 == u3 else b
+
+        b = torch.ones(2)
+        self.assertEqual(func(torch.tensor([1, 1, 2, 2]), b), b * 2)
+        with self.assertRaises(RuntimeError):
+            func(torch.tensor([1, 2, 3, 3]), b)
+
     def test_has_free_symbols(self):
         self.assertFalse(has_free_symbols(sympy.S.true))
         self.assertFalse(has_free_symbols(sympy.Max(1, 10, evaluate=False)))
