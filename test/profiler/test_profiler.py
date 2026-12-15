@@ -2411,12 +2411,14 @@ torch.ones(10) * 2
             ]
         )
 
-    def _prepare_with_metrics(self, p, device_module):
+    def _prepare_with_metrics(self, p, device_module, side_effect=None):
         """Prepare ``p`` with Kineto and the device modules mocked; return the
         get_device_module mock, the profiler extensions and the warnings."""
         with (
             patch(
-                "torch.get_device_module", return_value=device_module
+                "torch.get_device_module",
+                return_value=device_module,
+                side_effect=side_effect,
             ) as get_device_module,
             patch("torch.profiler.profiler._WARNINGS_SHOWN", set()),
             patch("torch.profiler.profiler.prof.profile") as kineto_profile,
@@ -2439,8 +2441,8 @@ torch.ones(10) * 2
         ],
         name_fn=lambda activity, device_type: device_type or "privateuse1",
     )
-    def test_performance_metrics_device_from_group(self, activity, device_type):
-        """The metrics device is the current device of the group's backend; a
+    def test_performance_metrics_device_of_traced_backend(self, activity, device_type):
+        """The metrics device is the current device of the traced backend; a
         backend without an in-tree sampler gets the config, and a warning."""
         device_type = device_type or torch._C._get_privateuse1_backend_name()
         p = self._profile_with_metrics(activity)
@@ -2454,38 +2456,31 @@ torch.ones(10) * 2
             extensions,
             {"PERFORMANCE_METRICS": "metric_a", "PERFORMANCE_METRICS_DEVICE_ID": "2"},
         )
-        unsampled = [m for m in caught if "no in-tree profiler samples" in m]
+        unsampled = [m for m in caught if "time-based sampling" in m]
         self.assertEqual(len(unsampled), 0 if device_type == "cuda" else 1)
 
     @parametrize(
         "unavailable",
-        ["no_device", "no_module"],
+        ["no_device", "no_module", "no_current_device"],
         name_fn=lambda unavailable: unavailable,
     )
     def test_performance_metrics_device_unavailable(self, unavailable):
         """A backend without a usable device samples nothing, and a warning
         says so instead of profiling failing."""
         p = self._profile_with_metrics(ProfilerActivity.CUDA)
-        device_module = MagicMock()
-        device_module.is_available.return_value = False
-        with (
-            patch(
-                "torch.get_device_module",
-                return_value=device_module,
-                side_effect=None if unavailable == "no_device" else RuntimeError,
-            ),
-            patch("torch.profiler.profiler._WARNINGS_SHOWN", set()),
-            patch("torch.profiler.profiler.prof.profile") as kineto_profile,
-            warnings.catch_warnings(record=True) as caught,
-        ):
-            warnings.simplefilter("always")
-            p.prepare_trace()
-        self.assertEqual(
-            kineto_profile.call_args.kwargs["_profiler_extensions"],
-            {"PERFORMANCE_METRICS": "metric_a"},
+        if unavailable == "no_current_device":
+            device_module = MagicMock(spec=["is_available"])
+        else:
+            device_module = MagicMock()
+            device_module.is_available.return_value = False
+        get_device_module, extensions, caught = self._prepare_with_metrics(
+            p,
+            device_module,
+            side_effect=RuntimeError if unavailable == "no_module" else None,
         )
-        device_module.current_device.assert_not_called()
-        self.assertTrue(any("cuda is not available" in str(w.message) for w in caught))
+        get_device_module.assert_called_once_with("cuda")
+        self.assertEqual(extensions, {"PERFORMANCE_METRICS": "metric_a"})
+        self.assertTrue(any("cuda is not available" in m for m in caught))
 
     def test_performance_metrics_device_module_without_is_available(self):
         """An out-of-tree device module need not have is_available."""
@@ -2496,22 +2491,34 @@ torch.ones(10) * 2
         self.assertEqual(extensions["PERFORMANCE_METRICS_DEVICE_ID"], "1")
 
     @parametrize(
-        "metrics_activity,other_activities",
+        "metrics_activity,traced_activity,traced,available",
         [
-            (ProfilerActivity.XPU, (ProfilerActivity.CUDA,)),
-            (ProfilerActivity.CPU, (ProfilerActivity.XPU, ProfilerActivity.CUDA)),
+            (ProfilerActivity.XPU, ProfilerActivity.CUDA, "cuda", True),
+            (ProfilerActivity.MTIA, ProfilerActivity.XPU, "xpu", True),
+            (ProfilerActivity.XPU, ProfilerActivity.CUDA, "cuda", False),
         ],
-        name_fn=lambda metrics_activity, other_activities: (
-            "device_group" if metrics_activity != ProfilerActivity.CPU else "cpu_group"
+        name_fn=lambda metrics_activity, traced_activity, traced, available: (
+            f"{traced}_traced" + ("" if available else "_unavailable")
         ),
     )
-    def test_performance_metrics_need_one_device_backend(
-        self, metrics_activity, other_activities
+    def test_performance_metrics_sampled_on_traced_backend(
+        self, metrics_activity, traced_activity, traced, available
     ):
-        """Every backend's sampler reads the same device index, so a config in a
-        trace of two device backends would be read for the wrong device."""
-        with self.assertRaisesRegex(ValueError, "one device backend"):
-            self._profile_with_metrics(metrics_activity, *other_activities)
+        """Kineto traces only the first device backend, so metrics are sampled on
+        it; a config in another backend's group gets a warning."""
+        p = self._profile_with_metrics(metrics_activity, traced_activity)
+        device_module = MagicMock()
+        device_module.is_available.return_value = available
+        device_module.current_device.return_value = 1
+        get_device_module, extensions, caught = self._prepare_with_metrics(
+            p, device_module
+        )
+        get_device_module.assert_called_once_with(traced)
+        self.assertEqual(
+            extensions.get("PERFORMANCE_METRICS_DEVICE_ID"), "1" if available else None
+        )
+        untraced = [m for m in caught if f"only {traced} is traced" in m]
+        self.assertEqual(len(untraced), 1)
 
     @parametrize(
         "other_activities,expected",
@@ -2575,7 +2582,8 @@ torch.ones(10) * 2
             ]
         )
         observer_module = types.ModuleType("torch.profiler._cuspy.observers.profiler")
-        observer_module.ProfilerObserver = MagicMock(return_value=object())
+        observer = MagicMock(return_value=object())
+        observer_module.ProfilerObserver = observer
         with (
             patch("torch.profiler.profiler.prof.profile"),
             patch.dict(
@@ -2589,8 +2597,9 @@ torch.ones(10) * 2
             warnings.simplefilter("always")
             p.prepare_trace()
         self.assertTrue(
-            any("only from the CUDA activity group" in str(w.message) for w in caught)
+            any("move it to the CUDA group" in str(w.message) for w in caught)
         )
+        self.assertEqual(observer.call_args.kwargs["pm_metrics"], [])
 
     def test_cuspy_config_routes_performance_metrics(self):
         performance_metrics = PerformanceMetricsConfig(

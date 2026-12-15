@@ -172,6 +172,11 @@ class PerformanceMetricsConfig(_ProfilerExtensionConfig):
 
     This configuration collects hardware counters.
 
+    .. versionchanged:: 2.17
+        Metrics are sampled on the traced device backend instead of always on
+        CUDA, and giving the config to more than one activity group raises
+        ``ValueError``.
+
     Args:
         metric_names (list[str]): Backend-specific hardware metric names to collect.
         sampling_interval_ms (float, optional): CUDA PM-sampling interval in
@@ -181,13 +186,19 @@ class PerformanceMetricsConfig(_ProfilerExtensionConfig):
             decoding; the capacity is the look-back window divided by the
             sampling interval. Defaults to 10 seconds.
 
-    Metrics are sampled on the current device of the backend that the config's
-    activity group profiles; a CPU group takes the device activity profiled
-    next to it. Only one activity group can carry the config, and the trace
-    can profile only one device backend with it. CUDA is the only backend with
-    an in-tree sampler: for another backend the config is passed on to Kineto,
-    but nothing in-tree samples it, and a warning says so, as it does when only
-    CPU activity is profiled or the backend is not available.
+    Metrics are sampled on the current device of the device backend the trace
+    profiles, which is the first of CUDA, XPU, MTIA, HPU and PrivateUse1 among
+    the activities. Attach the config to that backend's group or to the CPU
+    group; only one group can carry it. The in-tree sampler is CUPTI's, on
+    CUDA; for another backend the config is passed on to Kineto. A warning is
+    issued when:
+
+    * no in-tree sampler serves the backend,
+    * only CPU activity is profiled,
+    * the backend is not available, or
+    * the config is in the group of a backend that is not traced.
+
+    With a ``CuspyConfig``, only the CUDA group's config is used.
     """
 
     metric_names: list[str]
@@ -258,13 +269,16 @@ def _activity_device_type(activity: ProfilerActivity) -> str | None:
 
 
 def _available_device_module(device_type: str) -> Any | None:
-    """Return the device module of ``device_type`` unless it reports no device.
+    """Return the device module of ``device_type`` unless it has no current
+    device.
 
     An out-of-tree module need not have ``is_available``.
     """
     try:
         device_module = torch.get_device_module(device_type)
     except RuntimeError:
+        return None
+    if not hasattr(device_module, "current_device"):
         return None
     is_available = getattr(device_module, "is_available", None)
     return device_module if is_available is None or is_available() else None
@@ -319,33 +333,10 @@ def _parse_activities(
     if len(with_metrics) > 1:
         raise ValueError(
             "PerformanceMetricsConfig given for more than one activity "
-            f"({', '.join(str(a) for a in with_metrics)}); metrics are sampled "
-            "on one device"
+            f"({', '.join(sorted(str(a) for a in with_metrics))}); metrics are "
+            "sampled on one device, so attach it to one group"
         )
     return parsed_activities, activity_configs
-
-
-def _check_metrics_device_backends(
-    activities: set[ProfilerActivity],
-    activity_configs: dict[ProfilerActivity, ProfilerActivityConfig],
-) -> None:
-    """Reject a PerformanceMetricsConfig in a trace of several device backends.
-
-    Every backend's Kineto sampler reads the same device index.
-    """
-    if not any(
-        config._get_profiler_config(PerformanceMetricsConfig) is not None
-        for config in activity_configs.values()
-    ):
-        return
-    device_activities = sorted(
-        (a for a in activities if a != ProfilerActivity.CPU), key=str
-    )
-    if len(device_activities) > 1:
-        raise ValueError(
-            "PerformanceMetricsConfig needs a trace of one device backend, but "
-            f"{', '.join(str(a) for a in device_activities)} are profiled"
-        )
 
 
 class _KinetoProfile:
@@ -499,9 +490,6 @@ class _KinetoProfile:
             self._custom_profiler_config.get("backend") == "cuspy"
             or bool(self._custom_profiler_config.get("cuspy"))
         )
-        # Cuspy does not pass the config to Kineto.
-        if not self._use_cuspy:
-            _check_metrics_device_backends(self.activities, self.activity_configs)
         # The ProfilerObserver driving the shared Cuspy singleton this session; window opened
         # at start, closed at stop (_cuspy_window_id), exported by export_chrome_trace.
         self._cuspy_profiler_observer: Any = None
@@ -586,8 +574,8 @@ class _KinetoProfile:
             if self._use_cuspy:
                 if metrics_activity not in (None, ProfilerActivity.CUDA):
                     _warn_once(
-                        "Cuspy reads PerformanceMetricsConfig only from the CUDA "
-                        "activity group"
+                        "Cuspy ignores the PerformanceMetricsConfig in the "
+                        f"{metrics_activity} group; move it to the CUDA group"
                     )
                 profiler_configs = [
                     config
@@ -599,20 +587,26 @@ class _KinetoProfile:
                 metrics_activity is not None
                 and "PERFORMANCE_METRICS" in profiler_extensions
             ):
-                device_type = (
-                    self.use_device
-                    if metrics_activity == ProfilerActivity.CPU
-                    else _activity_device_type(metrics_activity)
-                )
+                # Kineto traces only this backend next to CPU.
+                device_type = self.use_device
+                group_device_type = _activity_device_type(metrics_activity)
                 device_module = (
                     None
                     if device_type is None
                     else _available_device_module(device_type)
                 )
+                if group_device_type not in (None, device_type):
+                    _warn_once(
+                        f"PerformanceMetricsConfig is in the {metrics_activity} "
+                        f"group, but only {device_type} is traced, so metrics "
+                        f"are sampled on {device_type}; move the config to "
+                        "that backend's group or to the CPU group"
+                    )
                 if device_type is None:
                     _warn_once(
                         "PerformanceMetricsConfig samples nothing when only CPU "
-                        "activity is profiled"
+                        "activity is profiled; add a device activity such as "
+                        "ProfilerActivity.CUDA"
                     )
                 elif device_module is None:
                     _warn_once(
@@ -622,9 +616,9 @@ class _KinetoProfile:
                 else:
                     if device_type not in _PERFORMANCE_METRICS_DEVICE_TYPES:
                         _warn_once(
-                            "PerformanceMetricsConfig: no in-tree profiler samples "
-                            f"hardware metrics on {device_type}; the config is "
-                            "passed on to Kineto"
+                            "PerformanceMetricsConfig: no in-tree Kineto plugin "
+                            f"does time-based sampling on {device_type}; the "
+                            "config is passed on for an out-of-tree plugin"
                         )
                     profiler_extensions["PERFORMANCE_METRICS_DEVICE_ID"] = str(
                         device_module.current_device()
