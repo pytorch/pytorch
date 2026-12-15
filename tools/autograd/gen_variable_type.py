@@ -1248,14 +1248,28 @@ def emit_body(
         and (not returns_void)
     )
 
+    has_tensorlist_arg = any(
+        is_tensor_list_type(arg.type) for arg in args_with_derivatives
+    )
+
+    def can_guard_save(arg: SavedAttribute, *, is_output: bool) -> bool:
+        # TensorLists obscure edge offsets. In-place foreach derivatives operate
+        # on individual elements, so their input guards can still use fixed offsets.
+        if has_tensorlist_arg and (is_output or not is_inplace_foreach):
+            return False
+        # Single derivatives already have a requires_grad check. Guards on
+        # backward operators rarely avoid saving any additional tensors.
+        return (
+            info is not None
+            and "backward" not in info.name
+            and len(args_with_derivatives) > 1
+            and arg.nctype.type == BaseCType(tensorT)
+        )
+
     def emit_save_inputs() -> list[str]:
         setup: list[str] = []
         if info is None or not info.has_derivatives:
             return setup
-
-        has_tensorlist_arg = any(
-            is_tensor_list_type(arg.type) for arg in args_with_derivatives
-        )
 
         # We don't want to save tensors if we know that they will never be used
         # when computing the derivative, so we add guards to those statements
@@ -1263,28 +1277,7 @@ def emit_body(
             if info is None:
                 raise AssertionError("info is None in guard_for")
 
-            # It's hard to determine the edge offset if we have TensorLists
-            # NOTE(crcrpar): in-place foreach functions' arguments include tensorlist
-            # but their derivatives don't use it, so let them bypass this check.
-            if has_tensorlist_arg and (not is_inplace_foreach):
-                return None
-
-            # Empirical evaluation of the cases where we insert those guards in
-            # backward show that they are somewhat useless. E.g. there's no need
-            # to guard on some values captured from forward, because they had to
-            # require_grad if the backward function even gets executed. I don't
-            # have any good ideas for detecting those cases, so I simply disabled the
-            # checks.
-            if "backward" in info.name:
-                return None
-
-            # If there's a single derivative we could compute, we already have
-            # a requires_grad check that is sufficient
-            if len(args_with_derivatives) <= 1:
-                return None
-
-            # We really only care about trimming down the amount of tensors we save
-            if arg.nctype.type != BaseCType(tensorT):
+            if not can_guard_save(arg, is_output=False):
                 return None
 
             # We want to emit simple guards, so we only allow that if checking one
@@ -1867,33 +1860,35 @@ def emit_body(
             )
 
     def guard_for_output(arg: SavedAttribute) -> str | None:
+        if info is None:
+            raise AssertionError("info is None in guard_for_output")
+
         # See the conditional saved output convention in derivatives.yaml.
-        if (
-            info is None
-            or "backward" in info.name
-            or len(args_with_derivatives) <= 1
-            or arg.nctype.type != BaseCType(tensorT)
-            or any(is_tensor_list_type(a.type) for a in args_with_derivatives)
-        ):
-            return None
-
-        uses = [d for d in info.derivatives if arg in d.saved_outputs]
-        if len(uses) != 1:
-            return None
-        derivative = uses[0]
-        # The mask index must also be the corresponding autograd edge index.
-        if derivative.var_names != tuple(a.name for a in args_with_derivatives):
-            return None
-
         name = re.escape(str(arg.nctype.name))
-        if len(re.findall(rf"\b{name}\b", derivative.formula)) != 1:
+        marker = rf"\?\s*{name}\s*:\s*(?:at::)?Tensor(?:\(\)|\{{\}})"
+        uses = [d for d in info.derivatives if arg in d.saved_outputs]
+        if not any(re.search(marker, d.formula) for d in uses):
             return None
+
+        # Reject ambiguous markers rather than silently saving unconditionally.
+        # The mask index must correspond to the same autograd edge.
+        derivative = uses[0]
         match = re.search(
-            rf"[(,]\s*grad_input_mask\[(\d+)\]\s*\?\s*{name}\s*:\s*Tensor\(\)\s*[,)]",
+            rf"[(,]\s*grad_input_mask\[(\d+)\]\s*{marker}\s*[,)]",
             derivative.formula,
         )
-        if match is None or int(match.group(1)) >= len(derivative.var_names):
-            return None
+        if (
+            not can_guard_save(arg, is_output=True)
+            or len(uses) != 1
+            or derivative.var_names != tuple(a.name for a in args_with_derivatives)
+            or len(re.findall(rf"\b{name}\b", derivative.formula)) != 1
+            or match is None
+            or int(match.group(1)) >= len(derivative.var_names)
+        ):
+            raise RuntimeError(
+                f"{info.name}: cannot guard the save of {arg.nctype.name}. "
+                "See the conditional saved output requirements in derivatives.yaml."
+            )
         return f"grad_fn->should_compute_output({match.group(1)})"
 
     def emit_save_outputs() -> str:

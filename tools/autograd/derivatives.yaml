@@ -130,11 +130,12 @@
 #   - Conditional saved outputs: use `grad_input_mask[i] ? result : Tensor()`
 #     as a standalone argument to a backward function that accepts an undefined
 #     Tensor when gradient i is not needed. Unlike `wrap_opt_if` for inputs,
-#     this keeps the argument a Tensor. Codegen recognizes this exact form
+#     this keeps the argument a Tensor. Codegen supports this marker
 #     only for a Tensor output used once in a single derivative formula.
 #     The formula must list all differentiable inputs in order (at least two),
 #     with no TensorList among them. Operators containing "backward" in their
-#     name are excluded. Other forms fall back to saving the output.
+#     name are excluded. Tensor{}, at::Tensor() and at::Tensor{} are also
+#     accepted. A recognized marker that cannot be guarded is a codegen error.
 #
 # If you need a complex expression, e.g., with local variables,
 # write a _backward function in torch/csrc/autograd/FunctionsManual.cpp
@@ -1857,9 +1858,8 @@
 
 - name: linalg_solve_triangular(Tensor self, Tensor B, *, bool upper, bool left=True, bool unitriangular=False) -> Tensor
   # This ternary tells codegen to save the solution only for the gradient of self.
-  self, B: >-
-    linalg_solve_triangular_backward(grad, self, grad_input_mask[0] ? result : Tensor(),
-                                     upper, left, unitriangular, grad_input_mask)
+  self, B: "linalg_solve_triangular_backward(grad, self, grad_input_mask[0] ? result : Tensor(),
+                                             upper, left, unitriangular, grad_input_mask)"
   result: linalg_solve_triangular_forward_AD(self_t, B_t, self_p, result, upper, left, unitriangular)
 
 - name: tril(Tensor self, SymInt diagonal=0) -> Tensor
