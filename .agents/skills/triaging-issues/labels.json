@@ -691,7 +691,7 @@
       "description": "No-op removal pass: ops removed as no-ops (e.g. identity views, x + 0) and resulting aliasing issues."
     },
     {
-      "name": "inductor: pattern matcher",
+      "name": "inductor_pattern_match",
       "description": "Inductor pattern matcher engine (pattern_matcher.py): pattern tracing, serialization, replacement failures."
     },
     {

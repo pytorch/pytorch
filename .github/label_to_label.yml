@@ -101,7 +101,7 @@
   - "inductor: memory planning"
   - "inductor: micro pipeline tp"
   - "inductor: noop removal"
-  - "inductor: pattern matcher"
+  - "inductor_pattern_match"
   - "inductor: post grad passes"
   - "inductor: pre grad passes"
   - "inductor: python wrapper"

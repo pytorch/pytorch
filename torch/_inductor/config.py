@@ -1335,10 +1335,8 @@ conv_1x1_as_mm = False
 split_reductions = os.getenv("TORCHINDUCTOR_SPLIT_REDUCTIONS", "1") == "1"
 
 # A deterministic mode that skips any on device benchmarking in Inductor
-# if we know they affect numerics, and by default turns off Triton's FMA
-# contraction (see triton.enable_fp_fusion). False does not opt out when
-# deterministic algorithms are enabled for this thread. WARNING: Expect perf hit
-# in this mode.
+# if we know they affect numerics. False does not opt out when deterministic
+# algorithms are enabled for this thread. WARNING: Expect perf hit in this mode.
 deterministic = os.getenv("TORCHINDUCTOR_DETERMINISTIC") == "1"
 
 
@@ -2590,19 +2588,10 @@ class triton:
     autotune_pointwise = True
 
     # Let Triton contract multiply-adds in Inductor's generated kernels into FMAs.
-    # Which multiply-adds become FMAs can depend on the block size, so results can
-    # depend on the configs autotuning picks.
-    #   None (default): contract, except in deterministic and batch-invariant mode.
-    #   True: contract, even in deterministic and batch-invariant mode. For
-    #     workloads whose numerics baselines predate deterministic mode turning
-    #     contraction off.
-    #   False: never contract.
-    # emulate_precision_casts turns contraction off regardless. Explicit FMAs
-    # (tl.fma, e.g. in triton_helpers) are kept either way.
-    # fbcode defaults to True until internal deterministic-mode baselines move.
-    enable_fp_fusion: bool | None = get_tristate_env(
-        "TORCHINDUCTOR_ENABLE_FP_FUSION", True if is_fbcode() else None
-    )
+    # Which multiply-adds become FMAs can depend on the block size, so disable this
+    # for results that do not depend on the configs autotuning picks.
+    # emulate_precision_casts also disables it.
+    enable_fp_fusion = os.environ.get("TORCHINDUCTOR_ENABLE_FP_FUSION", "1") == "1"
 
     # max autotune gemm with cublasLt
     autotune_cublasLt = True
@@ -3439,18 +3428,22 @@ class cuda(cutlass):
 
     # Compile-time TunableOp integration for GEMMs, on both backends TunableOp
     # supports: hipBLASLt on ROCm and cuBLASLt on CUDA. "tune" tunes GEMMs during
-    # autotuning and records the solutions; with autotune_tunableop_ladder it
-    # also tunes a range of sizes of each GEMM's dynamic dim, the traced shape
-    # among them. A GEMM it skips (ladder off, static, several dynamic symbols,
-    # dynamic K, a non-dense operand, an operand still flexible at lowering, an
-    # unsupported choice, a CPU winner, an unbacked dim with no user hint, the
-    # layout-conflict fallback) is covered only with PYTORCH_TUNABLEOP_ENABLED
-    # set, by max-autotune benchmarking the aten choice here or a later run.
-    # Tuning happens while lowering, so a warm FxGraphCache or AOTAutogradCache
-    # hit tunes nothing at all: a tune pass needs a cold cache, or
-    # force_disable_caches. "reuse" instead borrows the nearest
-    # recorded shape, benchmarks it against the default, and records the
-    # winner. Run as separate passes: "tune" writes, "reuse" reads.
+    # autotuning and records the solutions; with autotune_tunableop_ladder it also
+    # tunes a range of sizes of each GEMM's dynamic dim, the traced shape among
+    # them. A GEMM the ladder skips -- maybe_range_pretune has the full list,
+    # which includes a static shape, a dynamic K, a CPU winner, a choice it
+    # cannot rebuild metas for, and an operand still flexible after finalize()
+    # -- has its traced shape tuned only where autotune leaves it more than one
+    # choice, so the aten candidate is benchmarked and routed through the
+    # worker. With max-autotune off there is only the aten choice,
+    # autotune returns without benchmarking, and the shape is covered only with
+    # PYTORCH_TUNABLEOP_ENABLED set on a later run. Tuning happens while
+    # lowering, so a warm FxGraphCache or AOTAutogradCache hit tunes nothing at
+    # all: a tune pass needs a cold cache, or force_disable_caches. "reuse"
+    # instead borrows the nearest recorded shape, benchmarks it against the
+    # default kernel, and records the winner. Run as separate passes: "tune"
+    # builds the results file, "reuse" borrows from it and appends its own
+    # verdicts to the same file, so copy it first to keep the two apart.
     # Taken as given: tunableop._mode() normalizes the value and warns on
     # unknown values, for env and patched values alike.
     autotune_tunableop_mode: Literal["off", "tune", "reuse"] = cast(
@@ -3466,10 +3459,11 @@ class cuda(cutlass):
         os.environ.get("TORCHINDUCTOR_AUTOTUNE_TUNABLEOP_TIMEOUT", "900")
     )
 
-    # Whether "tune" mode also tunes a ladder of sizes of each GEMM's dynamic
-    # dim. It gives runtime a chance of an exact hit on a size the compile never
-    # saw, and is nearly all of the tuning cost. Off, Inductor submits nothing:
-    # only PYTORCH_TUNABLEOP_ENABLED covers it, via max-autotune or a later run.
+    # Whether "tune" mode also tunes a ladder of sizes of each GEMM's dynamic dim.
+    # The ladder is what gives runtime a chance of an exact hit on a size the
+    # compile never saw, and is also nearly all of the tuning cost. With it off,
+    # the most that is tuned is the traced shape of each GEMM, and only where
+    # autotune benchmarks the aten choice at all -- see autotune_tunableop_mode.
     autotune_tunableop_ladder: bool = (
         os.environ.get("TORCHINDUCTOR_AUTOTUNE_TUNABLEOP_LADDER", "1") == "1"
     )
