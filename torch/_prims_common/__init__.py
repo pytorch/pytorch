@@ -898,17 +898,11 @@ def check_same_shape(*args, allow_cpu_scalar_tensors: bool):
 
             if shape is None:
                 shape = arg.shape
-                continue
 
-            if len(shape) != len(arg.shape):
-                msg = f"Shape {arg.shape} is not the expected shape {shape}!"
-                raise RuntimeError(msg)
-
-            for s_exp, s_got in zip(shape, arg.shape):
-                torch._check(
-                    s_exp == s_got,
-                    lambda: f"Shape {arg.shape} is not the expected shape {shape}!",
-                )
+            torch._check(
+                is_same_shape(shape, arg.shape),
+                lambda: f"Shape {arg.shape} is not the expected shape {shape}!",
+            )
         else:
             msg = (
                 "Unexpected type when checking for same shape, " + str(type(arg)) + "!"

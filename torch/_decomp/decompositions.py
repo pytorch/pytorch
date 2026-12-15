@@ -3382,16 +3382,15 @@ def max_unpool2d(
             f"but got a tensor with {self.ndim} dimensions."
         ),
     )
+    from torch.fx.experimental.symbolic_shapes import sym_eq
 
-    def _indices_shape_msg():
-        return (
+    torch._check(
+        sym_eq(self.shape, indices.shape),
+        lambda: (
             f"Expected shape of indices to be same as that of the input tensor ({self.shape}) "
             f"but got indices tensor with shape: {indices.shape}"
-        )
-
-    torch._check(len(self.shape) == len(indices.shape), _indices_shape_msg)
-    for s_in, s_idx in zip(self.shape, indices.shape):
-        torch._check(s_in == s_idx, _indices_shape_msg)
+        ),
+    )
 
     for i in range(1, self.ndim):
         torch._check(
@@ -3437,16 +3436,15 @@ def max_unpool3d(
         len(padding) == 3,
         lambda: f"There should be exactly three elements (depth, height, width) in padding, but got: {len(padding)} elements.",
     )
+    from torch.fx.experimental.symbolic_shapes import sym_eq
 
-    def _indices_shape_msg():
-        return (
+    torch._check(
+        sym_eq(input.shape, indices.shape),
+        lambda: (
             f"Expected shape of indices to be same as that of the input tensor ({input.shape}) "
             f"but got indices tensor with shape: {indices.shape}"
-        )
-
-    torch._check(len(input.shape) == len(indices.shape), _indices_shape_msg)
-    for s_in, s_idx in zip(input.shape, indices.shape):
-        torch._check(s_in == s_idx, _indices_shape_msg)
+        ),
+    )
 
     for i in range(1, input.ndim):
         torch._check(

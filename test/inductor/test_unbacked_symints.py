@@ -1728,8 +1728,8 @@ class TestUnbackedSymints(InductorTestCase):
 
     @torch._dynamo.config.patch(capture_scalar_outputs=True)
     def test_unbacked_shape_checks_keep_per_dim_facts(self, device):
-        # One torch._check per dim: ShapeEnv keeps a checked And of Eqs as a single
-        # fact, so code after the check could not use either equality.
+        # The shape checks assert an And of per-dim Eqs; ShapeEnv must keep each
+        # equality so code after the op can branch on it.
         def baddbmm_fn(n):
             k1, k2, k3, k4 = n.tolist()
             for k in (k1, k2, k3, k4):
