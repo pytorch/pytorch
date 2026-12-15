@@ -9,13 +9,15 @@ if not dist.is_available():
     print("Distributed not available, skipping tests", file=sys.stderr)
     sys.exit(0)
 
-from torch.testing._internal.common_device_type import instantiate_device_type_tests
+from torch.testing._internal.common_device_type import (
+    instantiate_device_type_tests,
+    skipHPU,
+)
 from torch.testing._internal.common_distributed import DistributedTestBase, with_comms
 from torch.testing._internal.common_utils import (
     HardwareClassification,
     parametrize,
     run_tests,
-    skipIfHpu,
     TEST_WITH_DEV_DBG_ASAN,
 )
 
@@ -59,7 +61,7 @@ class TestObjectCollectives(DistributedTestBase):
             for i, v in enumerate(output):
                 self.assertEqual(i, v, lambda msg: f"{msg}\nrank: {self.rank}")
 
-    @skipIfHpu
+    @skipHPU
     @parametrize("weights_only", [True, False])
     @with_comms()
     def test_send_recv_object_list(self, device, weights_only):
@@ -122,7 +124,7 @@ class TestObjectCollectives(DistributedTestBase):
     def setup_sub_pg(self):
         rank = dist.get_rank()
         base_rank = rank - (rank % 2)
-        ranks = [base_rank, base_rank + 1]
+        ranks = list(range(base_rank, min(base_rank + 2, dist.get_world_size())))
         my_pg = dist.new_group(ranks, use_local_synchronization=True)
         return rank, ranks, my_pg
 
