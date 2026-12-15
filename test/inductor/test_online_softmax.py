@@ -1,5 +1,6 @@
 # Owner(s): ["module: inductor"]
 
+import contextlib
 import math
 import os
 import unittest
@@ -42,6 +43,51 @@ def _prepare_softmax(x, dim):
     return xmax, xsum
 
 
+class _OnlineSoftmaxScheduling(TritonScheduling):
+    """A Triton-like out-of-tree backend that declares online-softmax support."""
+
+    backend_features = OrderedSet(
+        [*TritonScheduling.backend_features, BackendFeature.ONLINE_SOFTMAX]
+    )
+
+
+class _NoOnlineSoftmaxScheduling(TritonScheduling):
+    """A Triton-like out-of-tree backend that does not declare the feature."""
+
+
+@contextlib.contextmanager
+def _registered_backend(device_type, scheduling_cls):
+    """Register ``scheduling_cls`` for ``device_type`` for the scope of a test.
+
+    This simulates an out-of-tree backend (e.g. privateuseone standing in for an
+    NPU). device_codegens and the companion registries are patched so the
+    registration is torn down afterwards and cannot leak into other tests.
+    """
+    from torch._inductor.codegen.common import (
+        custom_backend_codegen_configs,
+        custom_backend_passes,
+        device_codegens,
+        init_backend_registration,
+        register_backend_for_device,
+    )
+
+    init_backend_registration()
+    cpu_codegen = device_codegens["cpu"]
+    with (
+        mock.patch.dict(device_codegens),
+        mock.patch.dict(custom_backend_codegen_configs),
+        mock.patch.dict(custom_backend_passes),
+    ):
+        register_backend_for_device(
+            device_type,
+            scheduling_cls,
+            cpu_codegen.wrapper_codegen,
+            cpu_codegen.cpp_wrapper_codegen,
+            cpu_codegen.fx_wrapper_codegen,
+        )
+        yield
+
+
 class TestOnlineSoftmaxBackendFeature(TestCase):
     """Online-softmax support is opt-in per backend, never inherited.
 
@@ -52,6 +98,41 @@ class TestOnlineSoftmaxBackendFeature(TestCase):
     ``get_backend_features``, and the post-grad gate checks only that feature.
     """
 
+    # device_type -> (scheduling_with_feature, expected). cuda/xpu get the
+    # feature from the hardcoded branch in get_backend_features; the external
+    # backend gets it from its scheduling class attribute; meta has no
+    # scheduler so it must claim nothing. None means "do not register".
+    @parametrize(
+        "device_type,scheduling_cls,expected",
+        [
+            ("cuda", None, True),
+            ("xpu", None, True),
+            ("meta", None, False),
+            ("cpu", None, False),
+            ("privateuseone", _OnlineSoftmaxScheduling, True),
+            ("privateuseone", _NoOnlineSoftmaxScheduling, False),
+        ],
+    )
+    def test_feature_by_device(self, device_type, scheduling_cls, expected):
+        from torch._inductor.codegen.common import (
+            get_backend_features,
+            has_backend_feature,
+        )
+
+        registration = (
+            _registered_backend(device_type, scheduling_cls)
+            if scheduling_cls is not None
+            else contextlib.nullcontext()
+        )
+        with registration:
+            device = torch.device(device_type)
+            features = get_backend_features(device)
+            self.assertEqual(BackendFeature.ONLINE_SOFTMAX in features, expected)
+            self.assertEqual(
+                has_backend_feature(device, BackendFeature.ONLINE_SOFTMAX),
+                expected,
+            )
+
     def test_feature_not_declared_on_triton_base(self):
         class InheritingScheduling(TritonScheduling):
             pass
@@ -61,43 +142,31 @@ class TestOnlineSoftmaxBackendFeature(TestCase):
                 BackendFeature.ONLINE_SOFTMAX, scheduling.backend_features
             )
 
-    def test_cuda_and_xpu_declare_feature(self):
-        from torch._inductor.codegen.common import get_backend_features
+    @parametrize("declares_feature", [True, False])
+    def test_gate_checks_feature_not_device_whitelist(self, declares_feature):
+        """The gate must follow the real feature query, not the device name.
 
-        for device_type in ("cuda", "xpu"):
-            features = get_backend_features(torch.device(device_type))
-            self.assertIn(BackendFeature.ONLINE_SOFTMAX, features)
-
-    def test_unregistered_device_has_no_feature(self):
-        from torch._inductor.codegen.common import get_backend_features
-
-        # meta has no scheduler, so it must not claim any kernel feature.
-        self.assertNotIn(
-            BackendFeature.ONLINE_SOFTMAX, get_backend_features(torch.device("meta"))
-        )
-
-    def test_gate_checks_feature_not_device_whitelist(self):
+        privateuseone is outside the removed cuda/xpu whitelist. Registering a
+        backend that does / does not declare the feature drives
+        prepare_softmax_extra_check through the real has_backend_feature path.
+        """
         from types import SimpleNamespace
 
         from torch._inductor.fx_passes import post_grad
 
-        # A device outside cuda/xpu: previously rejected outright by the
-        # hardcoded whitelist even if its scheduler declared the feature.
-        meta_val = SimpleNamespace(
-            dtype=torch.float32, device=torch.device("privateuseone")
+        scheduling_cls = (
+            _OnlineSoftmaxScheduling if declares_feature else _NoOnlineSoftmaxScheduling
         )
-        match = SimpleNamespace(
-            kwargs={"x": SimpleNamespace(meta={"val": meta_val})}
-        )
-
-        with mock.patch.object(
-            post_grad, "has_backend_feature", return_value=True
-        ):
-            self.assertTrue(post_grad.prepare_softmax_extra_check(match))
-        with mock.patch.object(
-            post_grad, "has_backend_feature", return_value=False
-        ):
-            self.assertFalse(post_grad.prepare_softmax_extra_check(match))
+        with _registered_backend("privateuseone", scheduling_cls):
+            meta_val = SimpleNamespace(
+                dtype=torch.float32, device=torch.device("privateuseone")
+            )
+            match = SimpleNamespace(
+                kwargs={"x": SimpleNamespace(meta={"val": meta_val})}
+            )
+            self.assertEqual(
+                post_grad.prepare_softmax_extra_check(match), declares_feature
+            )
 
 
 class TestOnlineSoftmax(TestCase):
@@ -909,6 +978,7 @@ class TestOnlineSoftmaxDevice(TestCase):
 instantiate_device_type_tests(
     TestOnlineSoftmaxDevice, globals(), only_for=GPU_TYPE, allow_xpu=True
 )
+instantiate_parametrized_tests(TestOnlineSoftmaxBackendFeature)
 instantiate_parametrized_tests(TestOnlineSoftmax)
 
 if __name__ == "__main__":
