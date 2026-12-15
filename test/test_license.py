@@ -168,6 +168,25 @@ class TestLicense(TestCase):
             any("does not match SPDX manifest" in e for e in errors), msg=errors
         )
 
+    def test_audit_build_installed(self) -> None:
+        """build_installed paths need not exist but feed the license expression."""
+        manifest = (
+            'excluded = []\nbuild_installed = ["third_party/fetched/LICENSE"]\n\n'
+            '[[spdx]]\nexpression = "MIT"\npaths = ["third_party/shipped/LICENSE"]\n\n'
+            '[[spdx]]\nexpression = "Apache-2.0"\npaths = ["third_party/fetched/LICENSE"]'
+        )
+        files = [("third_party/shipped/LICENSE", "MIT\n")]
+        license_files = 'license-files = ["third_party/shipped/LICENSE"]'
+        errors, skip_reason = _audit_fixture(
+            f'license = "Apache-2.0 AND MIT"\n{license_files}', manifest, files
+        )
+        self.assertIsNone(skip_reason)
+        self.assertEqual(errors, [])
+        errors, _ = _audit_fixture(f'license = "MIT"\n{license_files}', manifest, files)
+        self.assertTrue(
+            any("does not match SPDX manifest" in e for e in errors), msg=errors
+        )
+
     def test_audit_not_discoverable(self) -> None:
         """inc - discovered: path in license-files not returned by git ls-files."""
         # Need >=90% of inc on disk so _checkout_looks_populated lets the check run.

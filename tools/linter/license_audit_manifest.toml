@@ -57,6 +57,15 @@ excluded = [
   'third_party/tensorpipe/third_party/pybind11/tools/clang/LICENSE.TXT',
 ]
 
+# build_installed: not in git or pyproject license-files; CMake installs them
+# into the wheel's .dist-info/licenses/ at the same relative path. Listed here
+# so their SPDX terms still feed the project license expression.
+build_installed = [
+  # cmake/External/nccl_ep.cmake (USE_NCCL_EP builds only)
+  'third_party/nccl-extensions/nccl_ep/LICENSE.txt',
+  'third_party/nccl-extensions/nccl_ep/ThirdPartyNotices.txt',
+]
+
 [[spdx]]
 expression = 'Apache-2.0'
 paths = [
@@ -64,7 +73,7 @@ paths = [
   'third_party/gemmlowp/gemmlowp/LICENSE',
   'third_party/cudnn_frontend/LICENSE.txt',
   'third_party/cudnn_frontend/python/cudnn/moe_ep/_megamoe_backend/cutedsl_src/LICENSE.Apache-2.0',
-  'third_party/nccl_ep/LICENSE.txt',
+  'third_party/nccl-extensions/nccl_ep/LICENSE.txt',
   'third_party/oneDNN/LICENSE',
   'third_party/oneDNN/third_party/opencl/LICENSE',
   'third_party/onnx/LICENSE',
@@ -166,5 +175,5 @@ paths = [
 [[spdx]]
 expression = 'Apache-2.0 WITH LLVM-exception AND MIT'
 paths = [
-  'third_party/nccl_ep/ThirdPartyNotices.txt',
+  'third_party/nccl-extensions/nccl_ep/ThirdPartyNotices.txt',
 ]
