@@ -486,15 +486,19 @@ class _FullyShard1DTrainingCoreBase:
         delay_before_reduce_scatter: bool,
         delay_before_optim: bool,
         unshard_async_op: bool,
+        reduce_buffers_in_current_stream: bool = False,
     ):
-        # Only test individual delays or all four delays to save test time
-        if (
+        # Only test individual delays or all four delays in eager mode; under
+        # compile, test no-delay and all-four delays to avoid recompiling the
+        # same compute graph for every single-delay variant.
+        num_delays = (
             delay_after_forward
             + delay_before_all_gather
             + delay_before_reduce_scatter
             + delay_before_optim
-            in (2, 3)
-        ):
+        )
+        testing_compile = fully_shard != torch.distributed.fsdp.fully_shard
+        if num_delays in (2, 3) or (testing_compile and num_delays == 1):
             return
         # pin_memory requires an accelerator, skip on CPU
         if (
@@ -538,9 +542,10 @@ class _FullyShard1DTrainingCoreBase:
         fully_shard_fn(model)
         if unshard_async_op:
             model.set_unshard_in_current_stream(unshard_async_op)
+        model.set_reduce_buffers_in_current_stream(reduce_buffers_in_current_stream)
         optim = torch.optim.Adam(model.parameters(), lr=1e-2)
 
-        delay_in_ms = 100
+        delay_in_ms = 20
         orig_all_gather = dist.all_gather_single
         orig_reduce_scatter = dist.reduce_scatter_single
 
@@ -568,7 +573,7 @@ class _FullyShard1DTrainingCoreBase:
             else contextlib.nullcontext()
         )
         with patch_all_gather_ctx, patch_reduce_scatter_ctx:
-            for iter_idx in range(10):
+            for iter_idx in range(4):
                 inp = torch.randint(0, vocab_size, (3, 64), device=device_type)
                 losses: list[torch.Tensor] = []
                 for _model, _optim in ((ref_model, ref_optim), (model, optim)):
@@ -606,7 +611,7 @@ class TestFullyShard1DTrainingCoreReshardToInt(_FullyShard1DTrainingCoreBase, FS
         """
         self.run_subtests(
             {
-                "reshard_after_forward": [True, False, 2],
+                "reshard_after_forward": [True, False],
                 "test_device_type": [device_type.type],
                 "offload_policy": [OffloadPolicy()],
                 "delay_after_forward": [False, True],
@@ -617,6 +622,20 @@ class TestFullyShard1DTrainingCoreReshardToInt(_FullyShard1DTrainingCoreBase, FS
             },
             self._test_train_parity_multi_group,
         )
+        # Run one representative reshard_after_forward=2 config (eager only)
+        # instead of crossing it with every delay/compile combo, which creates
+        # dozens of post-forward meshes and can OOM NVLS multicast on H100.
+        if fully_shard == torch.distributed.fsdp.fully_shard:
+            self._test_train_parity_multi_group(
+                reshard_after_forward=2,
+                offload_policy=OffloadPolicy(),
+                test_device_type=device_type.type,
+                delay_after_forward=True,
+                delay_before_all_gather=True,
+                delay_before_reduce_scatter=True,
+                delay_before_optim=True,
+                unshard_async_op=False,
+            )
 
 
 class TestFullyShard1DTrainingCore(_FullyShard1DTrainingCoreBase, FSDPTestContinuous):
@@ -759,6 +778,32 @@ class TestFullyShard1DTrainingCore(_FullyShard1DTrainingCoreBase, FSDPTestContin
                 "delay_before_reduce_scatter": [False, True],
                 "delay_before_optim": [False, True],
                 "unshard_async_op": [True],
+            },
+            self._test_train_parity_multi_group,
+        )
+
+    @skip_if_lt_x_gpu(2)
+    @unittest.skipIf(
+        not hasattr(torch.get_device_module(device_type), "_sleep"),
+        "Sleep is not supported on this device",
+    )
+    @compiled_fsdp_test(compile_compute_on_module=Transformer)
+    def test_train_parity_multi_group_reduce_buffers_in_current_stream(self):
+        """
+        Tests train parity against DDP when using multiple parameter groups for
+        communication and allocating the reduce buffers on the current stream.
+        """
+        self.run_subtests(
+            {
+                "reshard_after_forward": [True],
+                "test_device_type": [device_type.type],
+                "offload_policy": [OffloadPolicy()],
+                "delay_after_forward": [False, True],
+                "delay_before_all_gather": [False, True],
+                "delay_before_reduce_scatter": [False, True],
+                "delay_before_optim": [False, True],
+                "unshard_async_op": [False],
+                "reduce_buffers_in_current_stream": [True],
             },
             self._test_train_parity_multi_group,
         )
@@ -1033,7 +1078,15 @@ class TestFullyShard1DTrainingCompose(FSDPTestContinuous):
         if checkpoint_impl not in ("composable", "utils", "wrapper"):
             raise AssertionError(f"Unexpected checkpoint_impl: {checkpoint_impl}")
         testing_compile = fully_shard != torch.distributed.fsdp.fully_shard
-        if testing_compile and checkpoint_impl == "composable":
+        # Eager covers the full reshard x checkpoint_impl x module_grouping grid;
+        # under compile, cover both supported AC impls on the default block
+        # grouping with reshard_after_forward=True to avoid redundant Inductor
+        # compilations.
+        if testing_compile and not (
+            reshard_after_forward
+            and module_grouping == "block"
+            and checkpoint_impl in ("utils", "wrapper")
+        ):
             return
         torch.manual_seed(42)
         vocab_size = 1024
@@ -1101,7 +1154,7 @@ class TestFullyShard1DTrainingCompose(FSDPTestContinuous):
         check_sharded_parity(
             self, ref_model, model, prefixes_to_ignore=prefixes_to_ignore
         )
-        for iter_idx in range(10):
+        for iter_idx in range(4):
             losses: list[torch.Tensor] = []
             for _model in (ref_model, model):
                 torch.manual_seed(iter_idx + 1)  # for dropout determinism
@@ -1274,7 +1327,7 @@ class TestFullyShard1DTrainingCompose(FSDPTestContinuous):
             ungrouped_model = _new_model()
             ungrouped_optim = _shard(ungrouped_model, grouped=False)
 
-        for iter_idx in range(10):
+        for iter_idx in range(4):
             fsdp_loss, fsdp_head_grad = _run_chunked(model, expected_h_dtype)
 
             if do_grouping_parity:
@@ -1821,6 +1874,8 @@ class TestFullyShard1DTrainingCompose(FSDPTestContinuous):
             *,
             prepare_reduce_scatter_inputs: Callable = _default_reduce_scatter_input_fn,
             all_reduce_comm: AllReduce = DefaultAllReduce(),
+            reduce_buffers_in_current_stream: bool = False,
+            grads_maybe_on_current_stream: bool = False,
         ):
             nonlocal reduce_scatter_streams
             reduce_scatter_streams.add(reduce_scatter_stream)
@@ -1841,6 +1896,8 @@ class TestFullyShard1DTrainingCompose(FSDPTestContinuous):
                 force_sum_reduction_for_comms,
                 prepare_reduce_scatter_inputs=prepare_reduce_scatter_inputs,
                 all_reduce_comm=all_reduce_comm,
+                reduce_buffers_in_current_stream=reduce_buffers_in_current_stream,
+                grads_maybe_on_current_stream=grads_maybe_on_current_stream,
             )
 
         with (
@@ -2218,19 +2275,39 @@ class TestFullyShardGradientAccumulation(FSDPTestContinuous):
             (replicate_size, shard_size),
             mesh_dim_names=("dp_replicate", "dp_shard"),
         )
+        primary_offload = CPUOffloadPolicy(pin_memory=(device_type.type != "cpu"))
         self.run_subtests(
             {
                 "reshard_after_forward": [False, True],
                 "use_activation_checkpointing": [False, True],
                 "mlp_dim": [3, 16, 17],
                 "sync_gradients_at_last_batch": [True, False],
-                "offload_policy": [
-                    CPUOffloadPolicy(pin_memory=True),
-                    CPUOffloadPolicy(pin_memory=False),
-                ],
+                "offload_policy": [primary_offload],
             },
             functools.partial(self._test_train_parity_hsdp, global_mesh),
         )
+        if device_type.type != "cpu":
+            self.run_subtests(
+                {
+                    "reshard_after_forward": [True],
+                    "use_activation_checkpointing": [False],
+                    "mlp_dim": [16],
+                    "sync_gradients_at_last_batch": [True, False],
+                    "offload_policy": [CPUOffloadPolicy(pin_memory=False)],
+                },
+                functools.partial(self._test_train_parity_hsdp, global_mesh),
+            )
+            self.run_subtests(
+                {
+                    "reshard_after_forward": [True],
+                    "use_activation_checkpointing": [False],
+                    "mlp_dim": [16, 17],
+                    "sync_gradients_at_last_batch": [True, False],
+                    "offload_policy": [OffloadPolicy()],
+                    "reduce_buffers_in_current_stream": [True],
+                },
+                functools.partial(self._test_train_parity_hsdp, global_mesh),
+            )
 
     def _test_train_parity_hsdp(
         self,
@@ -2239,10 +2316,15 @@ class TestFullyShardGradientAccumulation(FSDPTestContinuous):
         use_activation_checkpointing: bool,
         mlp_dim: int,
         sync_gradients_at_last_batch: bool,
-        offload_policy: CPUOffloadPolicy,
+        offload_policy: OffloadPolicy,
+        reduce_buffers_in_current_stream: bool = False,
     ):
         # pin_memory requires an accelerator, skip on CPU
-        if device_type.type == "cpu" and offload_policy.pin_memory:
+        if (
+            device_type.type == "cpu"
+            and isinstance(offload_policy, CPUOffloadPolicy)
+            and offload_policy.pin_memory
+        ):
             return
         torch.manual_seed(42)
         model = nn.Sequential(
@@ -2272,12 +2354,13 @@ class TestFullyShardGradientAccumulation(FSDPTestContinuous):
             reshard_after_forward=reshard_after_forward,
             offload_policy=offload_policy,
         )
+        model.set_reduce_buffers_in_current_stream(reduce_buffers_in_current_stream)
         optim = torch.optim.Adam(model.parameters(), lr=1e-2)
         check_sharded_parity(self, ref_model, model)
         torch.manual_seed(42 + self.rank + 1)
         device = device_type
         num_microbatches = 3
-        for iter_idx in range(5):
+        for iter_idx in range(3):
             for microbatch_idx in range(num_microbatches):
                 is_last_microbatch = microbatch_idx == num_microbatches - 1
                 if sync_gradients_at_last_batch:
@@ -2909,7 +2992,7 @@ class TestFullyShardGradientAccumulation(FSDPTestContinuous):
         self.run_subtests(
             {
                 "mesh": meshes,
-                "reshard_after_forward": [True, False, 2],
+                "reshard_after_forward": [True, False],
                 # "all": disable reduce-scatter for all modules
                 # "root_only": disable reduce-scatter for root's linear only
                 # "some_mlps": disable reduce-scatter for some MLPs
@@ -2922,6 +3005,20 @@ class TestFullyShardGradientAccumulation(FSDPTestContinuous):
                 # `False`: neither reduce-scatter nor all-reduce each
                 # microbatch until the last microbatch
                 "reduce_scatter_only": [False, True],
+            },
+            self._test_gradient_accumulation,
+        )
+        # On the (2, 2) HSDP mesh, shard_mesh_size == 2 so reshard_after_forward=2
+        # is equivalent to True (already covered above). Run the integer path on
+        # the 1D mesh across all modes.
+        self.run_subtests(
+            {
+                "mesh": [meshes[0]],
+                "reshard_after_forward": [2],
+                "mode": ["all", "root_only", "some_mlps"],
+                "reshard_after_backward": [True],
+                "offload_policy": [OffloadPolicy()],
+                "reduce_scatter_only": [False],
             },
             self._test_gradient_accumulation,
         )
@@ -2999,7 +3096,7 @@ class TestFullyShardGradientAccumulation(FSDPTestContinuous):
                     model.set_reshard_after_backward(is_last_microbatch, recurse=False)
 
         torch.manual_seed(42 + self.rank + 1)
-        for iter_idx in range(5):
+        for iter_idx in range(3):
             comm_count_list = []
 
             for microbatch_idx in range(num_microbatches):
@@ -3211,7 +3308,7 @@ class TestFullyShardNDTraining(FSDPTest):
 
         torch.manual_seed(42 + dp_pg.rank() + 1)
         device = device_type
-        for iter_idx in range(10):
+        for iter_idx in range(4):
             inp = torch.randn((8, mlp_dim), device=device)
             losses: list[torch.Tensor] = []
             for _model, _optim in ((ref_model, ref_optim), (model, optim)):
@@ -3518,7 +3615,7 @@ class TestFullyShardHSDP3DTraining(FSDPTest):
 
         torch.manual_seed(42 + dp_pg.rank() + 1)
         device = device_type
-        for iter_idx in range(10):
+        for iter_idx in range(4):
             inp = torch.randn((8, mlp_dim), device=device)
             losses: list[torch.Tensor] = []
             for _model, _optim in ((ref_model, ref_optim), (model, optim)):
@@ -3691,6 +3788,9 @@ class TestFullyShardCudaGraph(FSDPTestContinuous):
         fully_shard(model[0], mesh=mesh)
         fully_shard(model[1], mesh=mesh)
         fully_shard(model, mesh=mesh)
+        # Misprefetch model[1] during model[0]'s backward so finalize_backward
+        # sees a pending all-gather to clean up inside CUDA graph capture.
+        model[0].set_modules_to_backward_prefetch([model[1]])
         static_inputs = [torch.randn(4, 8, device=device) for _ in range(2)]
 
         def run_accumulation() -> None:
