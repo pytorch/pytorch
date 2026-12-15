@@ -12,6 +12,7 @@ from torch.testing._internal.common_device_type import (
     dtypes,
     instantiate_device_type_tests,
     onlyAccelerator,
+    onlyCPU,
     onlyCUDA,
 )
 from torch.testing._internal.common_dtype import floating_types_and
@@ -601,6 +602,29 @@ class TestStatelessRNGDistribution(TestCase):
 
     @parametrize("gen_fn_name", ["normal", "uniform"])
     @dtypes(*all_floating_dtypes)
+    def test_like(self, device, dtype, gen_fn_name):
+        key = random.key(42, device=device)
+        like_fn = getattr(random, gen_fn_name + "_like")
+        b1, b2 = bound_test_values[gen_fn_name][0]
+        kw = {b1: 1.0, b2: 2.0}
+        expected = self._gen(gen_fn_name, key, (2, 3, 4, 5), dtype=dtype, **kw)
+        x = torch.empty(2, 3, 4, 5, dtype=dtype, device=device)
+        cl = x.to(memory_format=torch.channels_last)
+        for inp in (x, cl, x.mT):
+            out = like_fn(key, inp, **kw)
+            self.assertEqual(out.stride(), inp.stride())
+            ref = self._gen(gen_fn_name, key, inp.shape, dtype=dtype, **kw)
+            self.assertEqual(out, ref)
+        out = like_fn(key, cl, memory_format=torch.contiguous_format, **kw)
+        self.assertTrue(out.is_contiguous())
+        self.assertEqual(out, expected)
+        out = like_fn(key, x.int(), dtype=dtype, **kw)
+        self.assertEqual(out, expected)
+        out = like_fn(key, x.to("meta"), device=device, **kw)
+        self.assertEqual(out, expected)
+
+    @parametrize("gen_fn_name", ["normal", "uniform"])
+    @dtypes(*all_floating_dtypes)
     def test_empty_output(self, device, dtype, gen_fn_name):
         key = random.key(42, device=device)
         result = self._gen(gen_fn_name, key, (0,), dtype=dtype)
@@ -609,6 +633,134 @@ class TestStatelessRNGDistribution(TestCase):
         result = self._gen(gen_fn_name, key, (3, 0), dtype=dtype)
         self.assertEqual(result.shape, (3, 0))
         self.assertEqual(result.dtype, dtype)
+
+    @parametrize("gen_fn_name", ["normal", "uniform"])
+    @parametrize("key_offset", [0, (1 << 64) - 3])
+    @dtypes(*all_floating_dtypes)
+    def test_shard_matches_global(self, device, dtype, gen_fn_name, key_offset):
+        # Every shard of an uneven split along each dim, plus a box in every dim,
+        # matches the corresponding region of the global tensor. Odd sizes put
+        # run starts at every position within a Philox call.
+        key = torch.tensor([42, key_offset], dtype=torch.uint64, device=device)
+        shard_ = getattr(random, f"shard_{gen_fn_name}_")
+        names = ("mean", "std") if gen_fn_name == "normal" else ("low", "high")
+        params = dict(zip(names, (-2.0, 3.0)))
+        for global_shape in [(101,), (37, 29), (6, 5, 7), (4, 3, 5, 6)]:
+            full = self._gen(gen_fn_name, key, global_shape, dtype=dtype, **params)
+            regions = []
+            for dim, size in enumerate(global_shape):
+                for start in range(0, size, -(-size // 3)):
+                    offset = [0] * len(global_shape)
+                    offset[dim] = start
+                    shape = list(global_shape)
+                    shape[dim] = min(-(-size // 3), size - start)
+                    regions.append((shape, offset))
+            regions.append(([s - 2 for s in global_shape], [1] * len(global_shape)))
+            for shape, offset in regions:
+                region = tuple(slice(o, o + s) for s, o in zip(shape, offset))
+                shard = torch.empty(shape, dtype=dtype, device=device)
+                shard_(key, shard, global_shape, offset, **params)
+                self.assertEqual(shard, full[region], atol=0, rtol=0)
+
+    @parametrize("gen_fn_name", ["normal", "uniform"])
+    @dtypes(*all_floating_dtypes)
+    def test_shard_noncontiguous_and_empty(self, device, dtype, gen_fn_name):
+        key = random.key(42, device=device)
+        inplace = getattr(random, f"shard_{gen_fn_name}_")
+        full = self._gen(gen_fn_name, key, (13, 11), dtype=dtype)
+        shard = torch.empty(8, 5, dtype=dtype, device=device).t()
+        inplace(key, shard, (13, 11), (2, 3))
+        self.assertEqual(shard, full[2:7, 3:11], atol=0, rtol=0)
+        # Check strided views with dense rows get correct values and no writes happen outside the view.
+        full3 = self._gen(gen_fn_name, key, (4, 5, 11), dtype=dtype)
+        for buf_shape, view, region, expected in [
+            ((7, 13), lambda b: b[1:6, 2:10], ((13, 11), (2, 3)), full[2:7, 3:11]),
+            ((2, 10, 11), lambda b: b[:, :5], ((4, 5, 11), (1, 0, 0)), full3[1:3]),
+            ((41,), lambda b: b[1:].view(5, 8), ((13, 11), (2, 3)), full[2:7, 3:11]),
+        ]:
+            buf = torch.full(buf_shape, float("nan"), dtype=dtype, device=device)
+            out = view(buf)
+            inplace(key, out, *region)
+            self.assertEqual(out, expected, atol=0, rtol=0)
+            self.assertEqual(int(buf.isnan().sum()), buf.numel() - out.numel())
+        empty = torch.empty(0, 11, dtype=dtype, device=device)
+        inplace(key, empty, (13, 11), (13, 0))
+        scalar = torch.empty((), dtype=dtype, device=device)
+        inplace(key, scalar, (), ())
+        self.assertEqual(scalar, self._gen(gen_fn_name, key, (), dtype=dtype))
+        # An 8-byte-aligned key must give the same values as an aligned copy.
+        misaligned = random.split(key, 2).view(-1)[1:3]
+        opts, region = {"dtype": dtype, "device": device}, ((13, 11), (2, 3))
+        expected = inplace(misaligned.clone(), torch.empty(5, 8, **opts), *region)
+        actual = inplace(misaligned, torch.empty(5, 8, **opts), *region)
+        self.assertEqual(actual, expected, atol=0, rtol=0)
+
+    @onlyCPU
+    @parametrize("gen_fn_name", ["normal", "uniform"])
+    @dtypes(torch.float32, torch.float64)
+    def test_shard_parallel_matches_serial(self, device, dtype, gen_fn_name):
+        # Large enough to split across threads, with odd sizes so thread ranges
+        # start mid-run and mid-Philox-call.
+        key = random.key(42, device=device)
+        shard_ = getattr(random, f"shard_{gen_fn_name}_")
+
+        def draw(num_threads):
+            prev = torch.get_num_threads()
+            torch.set_num_threads(num_threads)
+            try:
+                out = torch.empty(150, 999, dtype=dtype)
+                return shard_(key, out, (301, 1001), (75, 1))
+            finally:
+                torch.set_num_threads(prev)
+
+        self.assertEqual(draw(4), draw(1), atol=0, rtol=0)
+
+    @parametrize("gen_fn_name", ["normal", "uniform"])
+    def test_shard_errors(self, device, gen_fn_name):
+        inplace = getattr(random, f"shard_{gen_fn_name}_")
+        for mode in (contextlib.nullcontext(), FakeTensorMode()):
+            with mode:
+                key = random.key(42, device=device)
+                out = torch.empty(4, 5, device=device)
+                for bad_key in (key.expand(4, 1, 2), random.split(key, 3)):
+                    with self.assertRaisesRegex(RuntimeError, r"shape \(2,\)"):
+                        inplace(bad_key, out, (8, 5), (0, 0))
+                with self.assertRaisesRegex(RuntimeError, "one entry per output dim"):
+                    inplace(key, out, (8, 5), (0,))
+                # The last offset would overflow int64 if added to the size.
+                for offset in ((5, 0), (-1, 0), (2**63 - 1, 0)):
+                    with self.assertRaisesRegex(RuntimeError, "does not fit"):
+                        inplace(key, out, (8, 5), offset)
+                overlapping = torch.empty(1, 5, device=device).expand(4, 5)
+                with self.assertRaisesRegex(RuntimeError, "single memory location"):
+                    inplace(key, overlapping, (8, 5), (0, 0))
+
+    @parametrize("gen_fn_name", ["normal", "uniform"])
+    def test_shard_opcheck(self, device, gen_fn_name):
+        op = getattr(torch.ops.aten, f"_philox_{gen_fn_name}_shard_").default
+        out, key = torch.empty(4, 7, device=device), random.key(42, device=device)
+        torch.library.opcheck(op, (out, key, [13, 7], [2, 0]))
+
+    @onlyCPU
+    @parametrize("gen_fn_name", ["normal", "uniform"])
+    @dtypes(torch.float32, torch.float64)
+    def test_parallel_matches_serial(self, device, dtype, gen_fn_name):
+        # Large enough to split across threads, with odd sizes so thread ranges
+        # start mid-key and mid-Philox-call.
+        key = random.key(42, device=device)
+        keys = random.split(key, 3).unsqueeze(1)
+
+        def draw(num_threads):
+            prev = torch.get_num_threads()
+            torch.set_num_threads(num_threads)
+            try:
+                full = self._gen(gen_fn_name, key, (301, 1001), dtype=dtype)
+                batched = self._gen(gen_fn_name, keys, (3, 50001), dtype=dtype)
+                return full, batched
+            finally:
+                torch.set_num_threads(prev)
+
+        self.assertEqual(draw(4), draw(1), atol=0, rtol=0)
 
     # Distribution-specific tests
 
@@ -1020,6 +1172,23 @@ class TestStatelessRNGCompile(TestCase):
 
         self.assertEqual(f(key), random.uniform(random.fold_in(key, 3), (100,)))
 
+    @parametrize("gen_fn_name", ["normal", "uniform"])
+    @parametrize("dynamic", [False, True])
+    def test_shard_fullgraph(self, device, gen_fn_name, dynamic):
+        # In-place init of a shard; dynamic makes the sizes and offsets symbolic.
+        shard_ = getattr(random, f"shard_{gen_fn_name}_")
+        key = random.key(42, device=device)
+
+        @torch.compile(backend="aot_eager", fullgraph=True, dynamic=dynamic)
+        def f(key, out, global_shape, global_offset):
+            return shard_(key, out, global_shape, global_offset)
+
+        for rows, start in ((4, 2), (6, 5)):
+            region = ((13, 7), (start, 0))
+            actual = f(key, torch.empty(rows, 7, device=device), *region)
+            expected = shard_(key, torch.empty(rows, 7, device=device), *region)
+            self.assertEqual(actual, expected, atol=0, rtol=0)
+
     def test_randint_fullgraph(self, device):
         key = random.key(42, device=device)
 
@@ -1042,8 +1211,9 @@ class TestStatelessRNGCompile(TestCase):
 
     @onlyAccelerator
     @parametrize("tensor_bounds", [False, True])
+    @parametrize("shard", [False, True])
     @parametrize("op", ["uniform", "normal", "randint"])
-    def test_generation_no_extra_clone(self, device, op, tensor_bounds):
+    def test_generation_no_extra_clone(self, device, op, tensor_bounds, shard):
         # Out-of-place generation fully overwrites its output; ensure generation
         # in torch.compile doesn't allocate an extra full-size buffer (i.e.
         # ensure peak ~= output size).
@@ -1051,8 +1221,21 @@ class TestStatelessRNGCompile(TestCase):
             self.skipTest("CUDA inductor codegen requires triton")
         if tensor_bounds and op not in ("uniform", "normal"):
             self.skipTest(f"{op} doesn't support tensor bounds yet")
+        if shard and (tensor_bounds or op == "randint"):
+            self.skipTest("shard ops only cover uniform/normal with scalar bounds")
         shape = (2048, 2048)  # 16 MiB fp32; an extra clone would ~double peak
-        gen_fn = getattr(random, op)
+        if shard:
+            # Filling a fresh buffer exercises reinplacing the shard op.
+            shard_ = getattr(random, f"shard_{op}_")
+
+            def gen_fn(key, shape, **bounds):
+                # The bottom half of a global tensor with twice as many rows.
+                rows, cols = shape
+                out = torch.empty(shape, device=device)
+                return shard_(key, out, (2 * rows, cols), (rows, 0), **bounds)
+
+        else:
+            gen_fn = getattr(random, op)
         bounds = {
             "uniform": {"low": 0.0, "high": 1.0},
             "normal": {"mean": 0.0, "std": 1.0},
@@ -1177,6 +1360,23 @@ class TestStatelessRNGCompile(TestCase):
         actual = torch.compile(f, fullgraph=True)(key, p0, p1)
         self.assertEqual(actual, expected, atol=0, rtol=0)
 
+    def test_dropout_backward(self, device):
+        if torch.device(device).type == "cuda" and not HAS_TRITON:
+            self.skipTest("CUDA inductor codegen requires triton")
+
+        def f(key, x):
+            return random.dropout(key, x, p=0.3)
+
+        key = random.key(42, device=device)
+        x0, grad = torch.randn(2, 8, 33, device=device)
+        results = []
+        for fn in (f, torch.compile(f, fullgraph=True)):
+            x = x0.clone().requires_grad_()
+            out = fn(key, x)
+            out.backward(grad)
+            results.append((out, x.grad))
+        self.assertEqual(results[1], results[0], atol=0, rtol=0)
+
 
 class TestStatelessRNGInteger(TestCase):
     @parametrize("dtype", all_int_dtypes)
@@ -1186,6 +1386,23 @@ class TestStatelessRNGInteger(TestCase):
         self.assertEqual(result.shape, (100,))
         self.assertEqual(result.dtype, dtype)
         self.assertEqual(result.device, torch.device(device))
+
+    @parametrize("dtype", all_int_dtypes)
+    def test_like(self, device, dtype):
+        key = random.key(42, device=device)
+        x = torch.empty(2, 3, 4, 5, dtype=dtype, device=device)
+        for inp in (x, x.to(memory_format=torch.channels_last), x.mT):
+            out = random.randint_like(key, inp, low=1, high=10)
+            self.assertEqual(out.stride(), inp.stride())
+            expected = random.randint(key, inp.shape, low=1, high=10, dtype=dtype)
+            self.assertEqual(out, expected)
+        expected = random.randint(key, x.shape, low=None, high=None, dtype=dtype)
+        out = random.randint_like(key, x.float(), low=None, high=None, dtype=dtype)
+        self.assertEqual(out, expected)
+        expected = random.bits(key, x.mT.shape, dtype=dtype)
+        self.assertEqual(random.bits_like(key, x.mT), expected)
+        with self.assertRaisesRegex(RuntimeError, "_philox_randint_"):
+            random.randint_like(key, x.float(), high=10)
 
     def test_shape_forms_and_kw_only_bounds(self, device):
         # Shape may be splatted or passed as a sequence; bounds are keyword-only
@@ -1529,6 +1746,135 @@ class TestStatelessRNGInteger(TestCase):
         )
 
 
+class TestStatelessRNGDropout(TestCase):
+    @parametrize("keys", ["single", "batched"])
+    @parametrize("cols", [subtest(36, name="aligned"), subtest(37, name="unaligned")])
+    @dtypes(*all_floating_dtypes)
+    def test_matches_uniform_mask(self, device, dtype, keys, cols):
+        key = random.key(42, device=device)
+        if keys == "batched":
+            key = random.split(key, 3).unsqueeze(-2)
+        x = torch.randn(3, cols, dtype=dtype, device=device)
+        p = 0.3
+        actual = random.dropout(key, x, p=p)
+        u_dtype = torch.float64 if dtype == torch.float64 else torch.float32
+        keep = random.uniform(key, x.shape, dtype=u_dtype) >= p
+        expected = (x.to(u_dtype) * keep * (1 / (1 - p))).to(dtype)
+        self.assertEqual(actual, expected, atol=0, rtol=0)
+
+    def test_statistics(self, device):
+        key = random.key(42, device=device)
+        x = torch.ones(100000, device=device)
+        for p in (0.1, 0.5, 0.9):
+            out = random.dropout(key, x, p=p)
+            self.assertEqual((out == 0).float().mean().item(), p, atol=0.01, rtol=0)
+            self.assertEqual(out.mean().item(), 1.0, atol=0.05, rtol=0)
+
+    @dtypes(*all_floating_dtypes)
+    def test_p_zero_and_one(self, device, dtype):
+        key = random.key(42, device=device)
+        vals = [1.0, -2.0, float("inf"), float("nan")]
+        x = torch.tensor(vals, dtype=dtype, device=device)
+        self.assertEqual(random.dropout(key, x, p=0.0), x, atol=0, rtol=0)
+        self.assertEqual(random.dropout(key, x, p=1.0), x * 0, atol=0, rtol=0)
+
+    def test_not_training(self, device):
+        key = random.key(42, device=device)
+        x = torch.randn(4, 3, device=device)
+        out = random.dropout(key, x, p=0.5, training=False)
+        self.assertIs(out, x)
+        self.assertEqual(out, random.dropout(key, x, p=0.0), atol=0, rtol=0)
+
+    def test_nonfinite_propagates(self, device):
+        key = random.key(42, device=device)
+        keep = random.uniform(key, (1000,)) >= 0.5
+        for v in (float("nan"), float("inf"), float("-inf")):
+            out = random.dropout(key, torch.full((1000,), v, device=device), p=0.5)
+            self.assertEqual(out, torch.where(keep, v, float("nan")), atol=0, rtol=0)
+
+    @dtypes(*all_floating_dtypes)
+    def test_noncontig_input(self, device, dtype):
+        key = random.key(42, device=device)
+        opts = {"dtype": dtype, "device": device}
+        x = torch.randn(2, 3, 4, 10, **opts)
+        offset = torch.empty(x.numel() + 1, **opts)[1:].view(x.shape)
+        inputs = (
+            x.transpose(0, 3),
+            x.contiguous(memory_format=torch.channels_last),
+            x[..., ::2],
+            x[:1].expand(x.shape),
+            offset.copy_(x),
+        )
+        to_fake = FakeTensorMode().from_tensor
+        for inp in inputs:
+            out = random.dropout(key, inp, p=0.3)
+            dense = inp.clone(memory_format=torch.contiguous_format)
+            self.assertEqual(out, random.dropout(key, dense, p=0.3), atol=0, rtol=0)
+            self.assertEqual(out.stride(), torch.empty_like(inp).stride())
+            fake_out = random.dropout(to_fake(key), to_fake(inp), p=0.3)
+            self.assertEqual(fake_out.stride(), out.stride())
+
+    def test_empty(self, device):
+        key = random.key(42, device=device)
+        for shape in ((0, 3), (3, 0)):
+            x = torch.empty(shape, device=device)
+            self.assertEqual(random.dropout(key, x, p=0.5).shape, shape)
+
+    def test_grad(self, device):
+        key = random.key(42, device=device)
+        x = torch.randn(8, 33, device=device, requires_grad=True)
+        grad = torch.randn(8, 33, device=device)
+        random.dropout(key, x, p=0.3).backward(grad)
+        self.assertEqual(x.grad, random.dropout(key, grad, p=0.3), atol=0, rtol=0)
+
+        def f(x):
+            return random.dropout(key, x, p=0.3)
+
+        x64 = torch.randn(8, 5, dtype=torch.float64, device=device, requires_grad=True)
+        self.assertTrue(gradcheck(f, (x64,), check_forward_ad=True))
+        self.assertTrue(gradgradcheck(f, (x64,)))
+
+    @parametrize("requires_grad", [False, True])
+    def test_opcheck(self, device, requires_grad):
+        key = random.key(42, device=device)
+        x = torch.randn(4, 6, device=device, requires_grad=requires_grad)
+        for k, inp in ((key, x), (random.split(key, 4).unsqueeze(-2), x), (key, x.t())):
+            torch.library.opcheck(torch.ops.aten._philox_dropout.default, (inp, k, 0.3))
+
+    def test_errors(self, device):
+        for mode in (contextlib.nullcontext(), FakeTensorMode()):
+            with mode:
+                key = random.key(42, device=device)
+                x = torch.randn(4, 3, device=device)
+                for p in (-0.1, 1.1, float("nan")):
+                    for training in (True, False):
+                        with self.assertRaisesRegex(ValueError, "between 0 and 1"):
+                            random.dropout(key, x, p=p, training=training)
+                    with self.assertRaisesRegex(RuntimeError, "p must be in"):
+                        torch.ops.aten._philox_dropout(x, key, p)
+                with self.assertRaisesRegex(RuntimeError, "must be a floating"):
+                    random.dropout(key, x.to(torch.int64))
+                with self.assertRaisesRegex(RuntimeError, "key must have dtype uint64"):
+                    random.dropout(key.to(torch.int64), x)
+                with self.assertRaisesRegex(RuntimeError, "batched key"):
+                    random.dropout(random.split(key, 4), x)
+                if torch.device(device).type != "cpu":
+                    with self.assertRaisesRegex(RuntimeError, "same device"):
+                        random.dropout(random.key(42), x)
+
+    @dtypes(*all_floating_dtypes)
+    @parametrize("batched", [False, True])
+    @onlyAccelerator
+    def test_cross_device_consistency(self, device, dtype, batched):
+        key = random.key(42)
+        if batched:
+            key = random.split(key, 4).unsqueeze(-2)
+        x = torch.randn(4, 101, dtype=dtype)
+        expected = random.dropout(key, x, p=0.3)
+        actual = random.dropout(key.to(device), x.to(device), p=0.3)
+        self.assertEqual(actual.cpu(), expected, atol=0, rtol=0)
+
+
 instantiate_device_type_tests(TestStatelessRNGKey, globals(), only_for=("cpu", "cuda"))
 instantiate_device_type_tests(
     TestStatelessRNGKeySplit, globals(), only_for=("cpu", "cuda")
@@ -1546,6 +1892,9 @@ instantiate_device_type_tests(
     TestStatelessRNGInteger, globals(), only_for=("cpu", "cuda")
 )
 
+instantiate_device_type_tests(
+    TestStatelessRNGDropout, globals(), only_for=("cpu", "cuda")
+)
 
 if __name__ == "__main__":
     run_tests()

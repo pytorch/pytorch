@@ -30,10 +30,16 @@ keys with shape ``(*batch, K)`` (e.g. from {func}`split`) instead.
      fold_in
      uniform
      uniform_
+     uniform_like
      normal
      normal_
+     normal_like
+     shard_uniform_
+     shard_normal_
      randint
      randint_
+     randint_like
      bits
      bits_
+     bits_like
 ```
