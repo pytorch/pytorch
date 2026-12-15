@@ -825,83 +825,6 @@ class AbstractFlightRecorderHookTest:
         self.assertIn(self._name("all_reduce"), names)
         hook.remove()
 
-    def test_restart_dumps_to_its_own_file(self):
-        # A torchelastic restart must not overwrite the first attempt's dump.
-        pg = self._init_pg()
-        hook = self._fr_hook(pg)
-        dist.all_reduce(torch.ones(4, device=self.device))
-        if self.device_type == "cuda":
-            torch.cuda.synchronize()
-        with mock.patch.dict(os.environ, {"TORCHELASTIC_RESTART_COUNT": "2"}):
-            torch._C._distributed_c10d._dump_fr_trace_file(
-                self.rank, backend=self.backend_name
-            )
-        prefix = os.environ["TORCH_FR_DUMP_TEMP_FILE"]
-        restart_file = os.path.join(
-            os.path.dirname(prefix),
-            f"restart2.{os.path.basename(prefix)}{self.rank}",
-        )
-        with open(restart_file, "rb") as f:
-            self.assertIn("entries", pickle.load(f))
-        self.assertFalse(os.path.exists(self._dump_file_name()))
-        hook.remove()
-
-    def test_dump_replaces_the_file_whole(self):
-        pg = self._init_pg()
-        hook = self._fr_hook(pg)
-        t = torch.ones(4, device=self.device)
-        dist.all_reduce(t)
-        if self.device_type == "cuda":
-            torch.cuda.synchronize()
-        dump = torch._C._distributed_c10d._dump_fr_trace_file
-        dump(self.rank, backend=self.backend_name)
-        dist.broadcast(t, src=0)
-        if self.device_type == "cuda":
-            torch.cuda.synchronize()
-        dump(self.rank, backend=self.backend_name)
-        with open(self._dump_file_name(), "rb") as f:
-            names = [e["profiling_name"] for e in pickle.load(f)["entries"]]
-        self.assertIn(self._name("broadcast"), names)
-        dirname, basename = os.path.split(self._dump_file_name())
-        self.assertEqual(
-            [n for n in os.listdir(dirname) if n.startswith(f".{basename}.")], []
-        )
-        hook.remove()
-
-    def test_failed_dump_keeps_the_previous_one(self):
-        pg = self._init_pg()
-        hook = self._fr_hook(pg)
-        dist.all_reduce(torch.ones(4, device=self.device))
-        if self.device_type == "cuda":
-            torch.cuda.synchronize()
-        with open(self._dump_file_name(), "wb") as f:
-            f.write(b"previous")
-        dirname, basename = os.path.split(self._dump_file_name())
-        os.mkdir(os.path.join(dirname, f".{basename}.0.tmp"))
-        torch._C._distributed_c10d._dump_fr_trace_file(
-            self.rank, backend=self.backend_name
-        )
-        with open(self._dump_file_name(), "rb") as f:
-            self.assertEqual(f.read(), b"previous")
-        hook.remove()
-
-    def test_dump_through_a_symlink_keeps_it(self):
-        pg = self._init_pg()
-        hook = self._fr_hook(pg)
-        dist.all_reduce(torch.ones(4, device=self.device))
-        if self.device_type == "cuda":
-            torch.cuda.synchronize()
-        real = self._dump_file_name() + ".real"
-        open(real, "wb").close()
-        os.symlink(real, self._dump_file_name())
-        torch._C._distributed_c10d._dump_fr_trace_file(
-            self.rank, backend=self.backend_name
-        )
-        self.assertTrue(os.path.islink(self._dump_file_name()))
-        with open(real, "rb") as f:
-            self.assertIn("entries", pickle.load(f))
-        hook.remove()
-
     def test_control_plane_dump_file(self):
         # Over the real control plane rather than _get_handler, because the
         # backend to dump arrives as a query parameter and Python cannot
@@ -1361,6 +1284,109 @@ for backend_name, device_type in FR_HOOK_BACKENDS:
     globals()[f"{backend_name.capitalize()}FlightRecorderHookTest"] = (
         _make_fr_hook_test_class(backend_name, device_type)
     )
+
+
+class DebugInfoWriterFileTest(MultiProcessTestCase):
+    """Filesystem behavior of DebugInfoWriter; each test runs in an isolated process
+    because DebugInfoWriter caches a process-global writer singleton."""
+
+    @property
+    def world_size(self):
+        return 1
+
+    def setUp(self):
+        super().setUp()
+        os.environ["TORCH_FR_BUFFER_SIZE"] = "2000"
+        self.tempdir = tempfile.TemporaryDirectory()
+        os.environ["TORCH_FR_DUMP_TEMP_FILE"] = os.path.join(
+            self.tempdir.name, "trace_"
+        )
+        self._spawn_processes()
+
+    def tearDown(self):
+        if dist.is_initialized():
+            dist.destroy_process_group()
+        os.environ.pop("TORCH_FR_DUMP_TEMP_FILE", None)
+        super().tearDown()
+        try:
+            os.remove(self.file_name)
+        except OSError:
+            pass
+
+    def _dump_file_name(self):
+        return os.environ["TORCH_FR_DUMP_TEMP_FILE"] + str(self.rank)
+
+    def _init_fake_hook(self):
+        dist.init_process_group(
+            "fake",
+            world_size=1,
+            rank=0,
+            store=FakeStore(),
+            timeout=timedelta(seconds=60),
+        )
+        pg = dist.group.WORLD
+        return FlightRecorderHook.attach(pg, [0])
+
+    def test_restart_dumps_to_its_own_file(self):
+        # A torchelastic restart must not overwrite the first attempt's dump.
+        hook = self._init_fake_hook()
+        dist.all_reduce(torch.ones(4))
+        with mock.patch.dict(os.environ, {"TORCHELASTIC_RESTART_COUNT": "2"}):
+            torch._C._distributed_c10d._dump_fr_trace_file(0, backend="fake")
+        prefix = os.environ["TORCH_FR_DUMP_TEMP_FILE"]
+        restart_file = os.path.join(
+            os.path.dirname(prefix),
+            f"restart2.{os.path.basename(prefix)}0",
+        )
+        with open(restart_file, "rb") as f:
+            self.assertIn("entries", pickle.load(f))
+        self.assertFalse(os.path.exists(self._dump_file_name()))
+        hook.remove()
+
+    def test_dump_replaces_the_file_whole(self):
+        hook = self._init_fake_hook()
+        t = torch.ones(4)
+        dist.all_reduce(t)
+        dump = torch._C._distributed_c10d._dump_fr_trace_file
+        dump(0, backend="fake")
+        dist.broadcast(t, src=0)
+        dump(0, backend="fake")
+        with open(self._dump_file_name(), "rb") as f:
+            names = [e["profiling_name"] for e in pickle.load(f)["entries"]]
+        self.assertIn("fake:broadcast", names)
+        dirname, basename = os.path.split(self._dump_file_name())
+        self.assertEqual(
+            [n for n in os.listdir(dirname) if n.startswith(f".{basename}.")], []
+        )
+        hook.remove()
+
+    def test_failed_dump_keeps_the_previous_one(self):
+        hook = self._init_fake_hook()
+        dist.all_reduce(torch.ones(4))
+        with open(self._dump_file_name(), "wb") as f:
+            f.write(b"previous")
+        dirname, basename = os.path.split(self._dump_file_name())
+        os.mkdir(os.path.join(dirname, f".{basename}.{os.getpid()}.0.tmp"))
+        torch._C._distributed_c10d._dump_fr_trace_file(0, backend="fake")
+        with open(self._dump_file_name(), "rb") as f:
+            self.assertEqual(f.read(), b"previous")
+        hook.remove()
+
+    def test_dump_through_a_symlink_keeps_it(self):
+        hook = self._init_fake_hook()
+        dist.all_reduce(torch.ones(4))
+        real = self._dump_file_name() + ".real"
+        with open(real, "wb"):
+            pass
+        try:
+            os.symlink(real, self._dump_file_name())
+        except (OSError, NotImplementedError):
+            self.skipTest("symlinks unavailable")
+        torch._C._distributed_c10d._dump_fr_trace_file(0, backend="fake")
+        self.assertTrue(os.path.islink(self._dump_file_name()))
+        with open(real, "rb") as f:
+            self.assertIn("entries", pickle.load(f))
+        hook.remove()
 
 
 class _NoResultWork(dist.Work):
