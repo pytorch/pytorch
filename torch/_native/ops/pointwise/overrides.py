@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import math
+import sys
 import threading
 import warnings
 from typing import Any, get_args, TYPE_CHECKING
@@ -54,6 +55,17 @@ else:
 
 _SUPPORTED = (torch.float16, torch.bfloat16, torch.float32, torch.float64)
 _COMPLEX_CAST_WARNED = False
+
+
+def _warn_native(message: str) -> None:
+    stacklevel = 1
+    frame = sys._getframe()
+    package = torch.__path__[0]
+    while frame is not None and frame.f_code.co_filename.startswith(package):
+        stacklevel += 1
+        frame = frame.f_back
+    del frame
+    warnings.warn(message, stacklevel=stacklevel)
 
 
 # Complex and float8 conversions use ATen.
@@ -524,7 +536,7 @@ def _run_conversion(
     global _COMPLEX_CAST_WARNED
 
     original = target
-    if src.shape != target.shape:
+    if not src._is_zerotensor() and src.shape != target.shape:
         src = src.expand(target.shape)
     zero = src._is_zerotensor()
     negative_in, negative_out = int(src.is_neg() and not zero), int(target.is_neg())
@@ -532,14 +544,14 @@ def _run_conversion(
     source_bool = src.dtype is torch.bool
     target.data_ptr()
     if (
-        src.dtype.is_complex
+        src.numel() != 0
+        and not zero
+        and src.dtype.is_complex
         and not (target.dtype.is_complex or target.dtype is torch.bool)
         and (not _COMPLEX_CAST_WARNED or torch.is_warn_always_enabled())
     ):
         _COMPLEX_CAST_WARNED = True
-        warnings.warn(
-            "Casting complex values to real discards the imaginary part", stacklevel=2
-        )
+        _warn_native("Casting complex values to real discards the imaginary part")
     same_bool = source_bool and target.dtype is torch.bool
     linear_bool = (
         same_bool
@@ -865,10 +877,10 @@ def _copy_cond(
     same = src.dtype == self.dtype and src.dtype in _TRANSPOSE_DTYPES
     if not (same or _conv_serveable(src, self.dtype)):
         return False
-    if _same_copy_data(self, src):
-        return True
     if self._is_zerotensor():
         return False
+    if src._is_zerotensor() or _same_copy_data(self, src):
+        return True
     try:
         shape = torch.broadcast_shapes(self.shape, src.shape)
     except RuntimeError:
@@ -883,6 +895,11 @@ def _copy_impl(
     self: torch.Tensor, src: torch.Tensor, non_blocking: bool = False
 ) -> torch.Tensor:
     with torch.cuda.device(self.device):
+        if self._is_zerotensor():
+            raise RuntimeError(
+                "ZeroTensors are immutable. Please materialize the tensor using `.clone()`, "
+                "if you want a mutable zero tensor."
+            )
         if _same_copy_data(self, src):
             return self
         planned = _transpose_copy_plan(self, src)

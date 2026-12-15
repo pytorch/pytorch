@@ -42,6 +42,12 @@ class _Arithmetic:
 
 
 class _HostScalarArithmetic(_Arithmetic):
+    def __init__(
+        self, op: _ElementwiseVec, scalar_type: NumericType, host_index: int
+    ) -> None:
+        super().__init__(op, scalar_type)
+        self.host_index: int = host_index
+
     @cute.jit
     def __call__(
         self,
@@ -54,8 +60,10 @@ class _HostScalarArithmetic(_Arithmetic):
         stream: cuda.CUstream,
     ) -> None:
         op = self.op
+        inputs = [x0, x1, x2][: op.nin]
+        inputs[self.host_index] = op.input_types[self.host_index](c1)
         op(
-            [x0, self.scalar_type(c1)],
+            inputs,
             [y],
             (self.scalar_type(c0),)[: op.nconsts],
             stream,
@@ -234,7 +242,7 @@ def build(spec: dict[str, Any]) -> dict[str, Any]:
                     storage, (1,), stride=(1,), assumed_align=storage.width // 8
                 )
         fn = (
-            _HostScalarArithmetic(op, scalar_type)
+            _HostScalarArithmetic(op, scalar_type, host_index)
             if host_index is not None and not cpu_divisor
             else _Arithmetic(op, scalar_type)
         )

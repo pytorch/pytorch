@@ -33,15 +33,26 @@ class TestTensorIteratorBuild(TestCase):
     hw_classification = HardwareClassification.GENERIC
 
     @parametrize(
-        "shape,strides",
-        (((2**31 + 17,), (1,)), ((2**31 + 17,), (0,)), ((3, 7), (2**31 + 16, 2))),
+        "shape,strides,source_meta",
+        (
+            ((2**31 + 17,), (1,), True),
+            ((2**31 + 17,), (0,), True),
+            ((3, 7), (2**31 + 16, 2), True),
+            ((2**31 + 17,), (0,), False),
+        ),
     )
     def test_32bit_subiterators(
-        self, shape: tuple[int, ...], strides: tuple[int, ...]
+        self, shape: tuple[int, ...], strides: tuple[int, ...], source_meta: bool
     ) -> None:
-        value = torch.empty_strided(shape, strides, dtype=torch.uint8, device="meta")
+        value = (
+            torch.empty_strided(shape, strides, dtype=torch.uint8, device="meta")
+            if source_meta
+            else torch.zeros((), dtype=torch.uint8).expand(shape)
+        )
         out = torch.empty(shape, dtype=value.dtype, device="meta")
-        iterator = TensorIterator(outputs=[out], const_inputs=[value])
+        iterator = TensorIterator(
+            outputs=[out], const_inputs=[value], check_all_same_device=False
+        )
         original_shape = tuple(iterator.shape)
         self.assertFalse(iterator.can_use_32bit_indexing)
         chunks = iterator.with_32bit_indexing()
