@@ -2852,22 +2852,18 @@ class triton:
     # (Cluster Launch Control) instead of a static per-CTA tile list. CLC keeps
     # the persistent kernel's speed but lets a pending higher-priority kernel
     # (e.g. a high-priority NCCL collective) take SMs between tiles. Applied to
-    # 1-CTA and 2-CTA configs (2-CTA per blackwell_persistent_clc_two_ctas)
-    # whose K loop has more than one tile and that have more tiles than SMs,
-    # when Meta Triton autoWS loops accept tile_prefetch_depth; otherwise the
-    # static schedule is kept. Needs facebookexperimental/triton#5514, #5691,
-    # #5549 and #5550.
+    # 1-CTA and 2-CTA autoWS configs whose K loop has more than one tile and
+    # that have more tiles than SMs; otherwise the static schedule is kept.
+    # Needs facebookexperimental/triton#5514, #5691, #5549 and #5550, and
+    # #5876 for 2-CTA configs.
     blackwell_persistent_clc = (
         os.environ.get("TORCHINDUCTOR_BLACKWELL_PERSISTENT_CLC", "1") == "1"
     )
-    # Also schedule 2-CTA configs with CLC. None (the default) turns this on when
-    # Triton has facebookexperimental/triton#5876
-    # (triton.language.clc.CLUSTER_BARRIERS_INIT_AT_ENTRY) and off otherwise:
-    # without that fix, a 2-CTA CLC kernel whose loop follows an early return
-    # (e.g. a dynamic M) initializes its cross-CTA barriers after the cluster
-    # rendezvous and can deadlock. True or False forces it on or off.
-    blackwell_persistent_clc_two_ctas: bool | None = get_tristate_env(
-        "TORCHINDUCTOR_BLACKWELL_PERSISTENT_CLC_TWO_CTAS"
+    # Also schedule 2-CTA configs with CLC. On by default; set
+    # TORCHINDUCTOR_BLACKWELL_PERSISTENT_CLC_TWO_CTAS=0 to keep 2-CTA configs on
+    # the static schedule.
+    blackwell_persistent_clc_two_ctas = (
+        os.environ.get("TORCHINDUCTOR_BLACKWELL_PERSISTENT_CLC_TWO_CTAS", "1") == "1"
     )
     # Tile ids the CLC loop's owner partition may publish ahead of the others,
     # which hides the per-tile CLC cost. Triton accepts 1..64.

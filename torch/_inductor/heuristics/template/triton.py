@@ -24,13 +24,7 @@ from torch.utils._sympy.numbers import int_oo
 from torch.utils._triton import has_triton_stable_tma_api
 
 from ... import config
-from ...autows_utils import (
-    has_cluster_barriers_init_at_entry,
-    has_smem_operand_ring_first,
-    has_tile_prefetch_depth,
-    has_two_ctas,
-    meta_ws_enabled,
-)
+from ...autows_utils import has_two_ctas, meta_ws_enabled
 from ...kernel.bmm import bmm_template
 from ...kernel.mm import (
     blackwell_ws_persistent_tma_mm_template,
@@ -3635,28 +3629,6 @@ class TMATemplateConfigMixin(TMAWorkspaceMixin, MMTemplateConfigMixin):
 
 
 # TMA mixins for Blackwell templates
-def _two_cta_clc_enabled() -> bool:
-    """config.triton.blackwell_persistent_clc_two_ctas, where None (the default)
-    means on only when Triton has facebookexperimental/triton#5876."""
-    flag = config.triton.blackwell_persistent_clc_two_ctas
-    if flag is not None:
-        return flag
-    if has_cluster_barriers_init_at_entry():
-        return True
-    _log_two_cta_clc_off()
-    return False
-
-
-@cache
-def _log_two_cta_clc_off() -> None:
-    log.info(
-        "2-CTA autoWS configs keep the static tile schedule: this Triton lacks "
-        "facebookexperimental/triton#5876 "
-        "(triton.language.clc.CLUSTER_BARRIERS_INIT_AT_ENTRY), without which a "
-        "2-CTA CLC kernel can deadlock"
-    )
-
-
 class BlackwellTMATemplateConfigMixin(TMATemplateConfigMixin):
     """Config mixin for the Blackwell persistent-TMA GEMM template.
 
@@ -3734,9 +3706,6 @@ class BlackwellTMATemplateConfigMixin(TMATemplateConfigMixin):
                 "WARP_SPECIALIZE": ws,
                 "FLATTEN": flatten,
                 "HOST_SIDE_TMA": config.triton.enable_host_side_tma,
-                "SMEM_OPERAND_RING_FIRST": bool(
-                    use_meta_ws and ws and has_smem_operand_ring_first()
-                ),
                 "USE_CLC": self._use_clc(
                     kernel_inputs, op_name, template_kwargs, use_meta_ws and ws
                 ),
@@ -3761,11 +3730,9 @@ class BlackwellTMATemplateConfigMixin(TMATemplateConfigMixin):
         autows: bool,
     ) -> bool:
         """Whether to schedule this autoWS config's tiles with CLC
-        (config.triton.blackwell_persistent_clc; 2-CTA configs also follow
-        config.triton.blackwell_persistent_clc_two_ctas, see
-        _two_cta_clc_enabled). The CLC loop needs the
-        autoWS while loop and a Triton whose autoWS loops take a tile-id
-        prefetch depth; only mm/addmm are
+        (config.triton.blackwell_persistent_clc; 2-CTA configs also need
+        config.triton.blackwell_persistent_clc_two_ctas, on by default). The CLC
+        loop needs the autoWS while loop; only mm/addmm are
         validated; a single K tile has no K loop to pipeline under it; and with
         at most one tile per CTA (one wave) the static schedule is the same
         schedule, since no CTA has a second tile to take over or to hold its SM
@@ -3774,11 +3741,10 @@ class BlackwellTMATemplateConfigMixin(TMATemplateConfigMixin):
         two_ctas = template_kwargs.get("TWO_CTAS", False)
         if not (
             config.triton.blackwell_persistent_clc
-            and (not two_ctas or _two_cta_clc_enabled())
+            and (config.triton.blackwell_persistent_clc_two_ctas or not two_ctas)
             and autows
             and op_name in ("mm", "addmm")
             and isinstance(kernel_inputs, MMKernelInputs)
-            and has_tile_prefetch_depth()
             # CLC's grid covers every tile, so it would also take carved-out SMs.
             and not torch._C._get_sm_carveout_experimental()
         ):
