@@ -296,6 +296,60 @@ class TestCutlassSubprocessRouting(TestCase):
         self.assertEqual(result, float("inf"))
         mock_process.restart.assert_called_once()
 
+    def _run_target_with_error(self, error, warning_regex="illegal instruction"):
+        from torch._inductor.autotune_process import TuningProcessPool
+
+        mock_process = mock.MagicMock()
+        mock_process.get.side_effect = error
+
+        mock_queue = mock.MagicMock()
+        mock_queue.get.return_value = mock_process
+
+        pool = TuningProcessPool.__new__(TuningProcessPool)
+        pool.process_queue = mock_queue
+
+        mock_choice = mock.MagicMock()
+        mock_choice.bmreq = mock.MagicMock()
+
+        with self.assertWarnsRegex(UserWarning, warning_regex):
+            result = pool.target(mock_choice)
+        self.assertEqual(result, float("inf"))
+        return mock_process
+
+    def test_subprocess_restart_on_illegal_instruction(self):
+        """TuningProcessPool restarts subprocess on cudaErrorIllegalInstruction."""
+        mock_process = self._run_target_with_error(
+            RuntimeError(
+                "CUDA error: an illegal instruction was encountered\n"
+                "Search for `cudaErrorIllegalInstruction' in https://docs.nvidia.com/"
+            )
+        )
+        mock_process.restart.assert_called_once()
+
+    def test_subprocess_restart_on_cuda_driver_error(self):
+        """TuningProcessPool restarts subprocess on a sticky error from a CUDA driver call."""
+        mock_process = self._run_target_with_error(
+            RuntimeError(
+                "CUDA driver error: an illegal instruction was encountered\n"
+                "Returning 715 (CUDA_ERROR_ILLEGAL_INSTRUCTION) from cuModuleUnload"
+            )
+        )
+        mock_process.restart.assert_called_once()
+
+    def test_subprocess_restart_on_triton_launch_error(self):
+        """TuningProcessPool restarts subprocess on a sticky error from Triton's launcher."""
+        mock_process = self._run_target_with_error(
+            RuntimeError("Triton Error [CUDA]: an illegal instruction was encountered")
+        )
+        mock_process.restart.assert_called_once()
+
+    def test_subprocess_whitespace_error_message(self):
+        """A whitespace-only error message still yields inf without a restart."""
+        mock_process = self._run_target_with_error(
+            RuntimeError("\n"), warning_regex="Failed to benchmark"
+        )
+        mock_process.restart.assert_not_called()
+
     def test_subprocess_no_restart_on_other_errors(self):
         """TuningProcessPool does not restart on non-sticky CUDA errors."""
         from torch._inductor.autotune_process import TuningProcessPool
