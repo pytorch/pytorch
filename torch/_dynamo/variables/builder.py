@@ -3477,12 +3477,12 @@ class VariableBuilder:
                 if not (
                     len(flattening_ctx) == 4
                     and flattening_ctx[0] == value._spec.placements
-                    and flattening_ctx[1] == value._spec.tensor_meta
+                    and flattening_ctx[1] == value.dtype
                     and flattening_ctx[2] == value._spec.shard_order
                     and flattening_ctx[3] == value.requires_grad
                 ):
                     raise RuntimeError(
-                        "Expecting DTensor flattening ctx to be (placements, tensor_meta, shard_order, requires_grad)"
+                        "Expecting DTensor flattening ctx to be (placements, dtype, shard_order, requires_grad)"
                     )
                 # Guard on the dtensor spec
                 install_guard(
@@ -5836,6 +5836,14 @@ class SourcelessBuilder:
             and type(value) is builtins.sentinel  # pyrefly: ignore [missing-attribute]
         ):
             return SentinelVariable(value)
+        elif (
+            config.enable_trace_load_build_class
+            and SideEffects.cls_supports_mutation_side_effects(value_type)
+        ):
+            # E.g. an object made by a class body that __build_class__ ran
+            # during the trace. With no source, model it as read-only:
+            # mutating or returning it graph breaks.
+            return UserDefinedObjectVariable(value)
         unimplemented(
             gb_type="Unexpected type in sourceless builder",
             context=f"{value_type.__module__}.{value_type.__qualname__}",
