@@ -7,7 +7,7 @@ from unittest import mock
 import torch
 import torch._inductor.config as inductor_config
 import torch.distributed as dist
-import torch.func._random as random
+import torch.func.random as random
 from functorch import make_fx
 from torch import Tensor
 from torch._dynamo.utils import counters, ReinplaceCounters
