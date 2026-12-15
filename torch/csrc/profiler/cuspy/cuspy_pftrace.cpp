@@ -20,6 +20,7 @@
 #include <cstring>
 #include <ctime>
 #include <fstream>
+#include <functional>
 #include <iterator>
 #include <map>
 #include <optional>
@@ -670,35 +671,64 @@ std::string cuspyEncodePftrace(
   }
 
   // Remap sequential per-trace track UUIDs (1, 2, ...) to collision-free
-  // 64-bit UUIDs scoped by machineId, pid/tid, and distributed rank so
+  // 64-bit UUIDs scoped by machineId, pid/tid/name, and distributed rank so
   // co-located ranks loaded into one Perfetto trace_processor never merge
-  // tracks.
+  // tracks. Resolve parents on demand to support multi-level named track
+  // hierarchies (e.g. process -> "PyTorch Profiler" -> "Spans"/"Overhead").
+  std::unordered_map<uint64_t, const PftraceTrack*> trackByRawUuid;
+  trackByRawUuid.reserve(tracks.size());
+  for (const auto& tr : tracks) {
+    trackByRawUuid.emplace(tr.uuid, &tr);
+  }
   std::unordered_map<uint64_t, uint64_t> trackUuidMap;
   trackUuidMap.reserve(tracks.size());
   const int64_t rankKey = distId.isDistributed ? distId.rank : -1;
-  for (const auto& tr : tracks) {
+  std::function<uint64_t(uint64_t, int)> resolveTrackUuid =
+      [&](uint64_t rawUuid, int depth) -> uint64_t {
+    if (auto it = trackUuidMap.find(rawUuid); it != trackUuidMap.end()) {
+      return it->second;
+    }
+    auto trIt = trackByRawUuid.find(rawUuid);
+    if (trIt == trackByRawUuid.end() || depth > 16) {
+      return rawUuid;
+    }
+    const PftraceTrack& tr = *trIt->second;
+    uint64_t mapped = 0;
     if (tr.is_process) {
-      trackUuidMap[tr.uuid] = (1ULL << 63) |
+      mapped = (1ULL << 63) |
           fnv1a64(fmt::format(
               "cuspy.proc:{}:{}:{}:{}", machineId, tr.pid, rankKey, tr.uuid));
+    } else {
+      const uint64_t parentUuid =
+          tr.parent ? resolveTrackUuid(tr.parent, depth + 1) : 0;
+      if (tr.is_named) {
+        mapped = (1ULL << 63) |
+            fnv1a64(fmt::format(
+                "cuspy.named:{}:{}:{}:{}",
+                parentUuid,
+                tr.name,
+                rankKey,
+                tr.uuid));
+      } else {
+        mapped = (1ULL << 63) |
+            fnv1a64(fmt::format(
+                "cuspy.thread:{}:{}:{}:{}",
+                parentUuid,
+                tr.tid,
+                rankKey,
+                tr.uuid));
+      }
     }
+    trackUuidMap[rawUuid] = mapped;
+    return mapped;
+  };
+  for (const auto& tr : tracks) {
+    resolveTrackUuid(tr.uuid, 0);
   }
   const auto mapTrackUuid = [&](uint64_t rawUuid) -> uint64_t {
     auto it = trackUuidMap.find(rawUuid);
     return it != trackUuidMap.end() ? it->second : rawUuid;
   };
-  for (const auto& tr : tracks) {
-    if (!tr.is_process) {
-      const uint64_t parentUuid = tr.parent ? mapTrackUuid(tr.parent) : 0;
-      trackUuidMap[tr.uuid] = (1ULL << 63) |
-          fnv1a64(fmt::format(
-              "cuspy.thread:{}:{}:{}:{}",
-              parentUuid,
-              tr.tid,
-              rankKey,
-              tr.uuid));
-    }
-  }
 
   for (const auto& tr : tracks) {
     auto* pkt = addPacket(*trace.get(), kProducerPacketSequenceId, machineId);
@@ -715,6 +745,13 @@ std::string cuspyEncodePftrace(
         auto* dim = td->add_dimensions();
         dim->set_name("rank");
         dim->set_int_value(distId.rank);
+      }
+    } else if (tr.is_named) {
+      td->set_name(tr.name);
+      if (!tr.sibling_merge_key.empty()) {
+        td->set_sibling_merge_behavior(
+            pbz::TrackDescriptor::SIBLING_MERGE_BEHAVIOR_BY_SIBLING_MERGE_KEY);
+        td->set_sibling_merge_key(tr.sibling_merge_key);
       }
     } else {
       auto* th = td->set_thread();

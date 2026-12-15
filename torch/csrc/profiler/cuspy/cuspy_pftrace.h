@@ -23,9 +23,13 @@
 
 namespace torch::profiler::impl {
 
-// A trace track: a process track (is_process) carries pid + name; a thread
-// track carries pid + tid + name under parent (its process track's uuid, 0 if
-// none).
+// A trace track:
+// - process track (is_process): carries pid + process_name
+// - named track (is_named): plain named child track (TrackDescriptor.name, no
+//   process/thread descriptor), with optional sibling_merge_key for
+//   SIBLING_MERGE_BEHAVIOR_BY_SIBLING_MERGE_KEY
+// - thread track (neither): carries pid + tid + thread_name under parent (its
+//   process track's uuid, 0 if none)
 struct PftraceTrack {
   uint64_t uuid;
   uint64_t parent;
@@ -33,6 +37,8 @@ struct PftraceTrack {
   int32_t pid;
   int32_t tid;
   std::string name;
+  bool is_named = false;
+  std::string sibling_merge_key;
 };
 
 // One int debug-annotation column: int_value = vals[i]. Skipped for slice i
