@@ -218,7 +218,9 @@ def grouped_reduce_supports_config(config, axis: int, group: int) -> bool:
     if config.device_capacity == 9:
         return _sm90_grouped_reduce_supported(config, axis, group)
     if config.device_capacity == 12:
-        if axis == 1 or group > 64:
+        # SM120 pingpong warps hold disjoint 16-row bands ({0..15, 32..47} vs
+        # {16..31, 48..63}), so group 32 splits across warps without stitching.
+        if axis == 1 or group > 64 or (config.pingpong and group == 32):
             return False
 
     fragment_width = GROUPED_FRAGMENT_WIDTH
@@ -503,8 +505,15 @@ def _fragment_geometry(gemm, epi_tile, tiled_copy, tidx, reference_src, axis, gr
     run_n, fragments_per_group, group_warps = cols, 1, 1
     if axis == 1:
         lanes_n = cute.size(lane_layout_MN, mode=[1])
+        warps_n = cute.size(warp_layout_MN, mode=[1])
+        epi_tile_n = cute.size(epi_tile[1])
+        if epi_tile_n % warps_n:
+            raise NotImplementedError(
+                f"grouped N reduce needs {warps_n} N warps to divide the "
+                f"{epi_tile_n}-column epi subtile"
+            )
         run_n, chunk, chunks, lanes_per_group = _row_chunks(
-            by_row, cols, lanes_n, cute.size(epi_tile[1]), group
+            by_row, cols, lanes_n, epi_tile_n // warps_n, group
         )
         if group > run_n:
             n_step = cute.crd2idx((0, 0, 0, 0, 1), frags[1].layout) if epi_n > 1 else 0
@@ -541,6 +550,11 @@ def _fragment_geometry(gemm, epi_tile, tiled_copy, tidx, reference_src, axis, gr
         )
         chunk = max((len(c) for c in chunks), default=1)
         rows_per_warp = lanes_m * rows
+        if chunk * lanes_per_group != min(group, rows_per_warp):
+            raise NotImplementedError(
+                f"grouped M reduce: group {group} is split across non-contiguous warp rows "
+                f"({chunk * lanes_per_group} rows per warp, expected {min(group, rows_per_warp)})"
+            )
         if group > rows_per_warp:
             group_warps = group // rows_per_warp
             if group % rows_per_warp or group_warps > warps_m:

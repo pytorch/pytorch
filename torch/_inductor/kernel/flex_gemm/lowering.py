@@ -603,33 +603,27 @@ def _capture_view_preserves_axes(
     source_shape: Sequence[Any], result_shape: Sequence[Any], *, bmm_captures: bool
 ) -> bool:
     """Whether an aliased view preserves broadcast axes (and grouped/interleaved splits)."""
-    shapes = [list(source_shape), list(result_shape)]
-    for shape in shapes:
+    src, dst = list(source_shape), list(result_shape)
+    for shape in (src, dst):
         while shape and statically_known_equal(shape[0], 1):
             shape.pop(0)
-    if statically_known_shape_equal(shapes[0], shapes[1]):
+    if statically_known_shape_equal(src, dst):
         return True
-    if (
-        bmm_captures
-        or len(source_shape) < 2
-        or len(result_shape) != len(source_shape) + 1
-    ):
+    if bmm_captures or not src or len(dst) != len(src) + 1:
         return False
     # Allow N-D captures split along the row or column axis for grouped
-    # reductions or interleaved loads (e.g. [1, N] -> [1, N/g, g], [E, M, 2N] -> [E, M, N, 2]).
-    if statically_known_shape_equal(
-        source_shape[:-1], result_shape[:-2]
-    ) and statically_known_equal(result_shape[-2] * result_shape[-1], source_shape[-1]):
-        return not (
-            statically_known_equal(source_shape[-2], 1)
-            and statically_known_equal(result_shape[-1], 1)
+    # reductions or interleaved loads (e.g. [1, N] -> [N/g, g], [E, M, 2N] -> [E, M, N, 2]).
+    if statically_known_shape_equal(src[:-1], dst[:-2]) and statically_known_equal(
+        dst[-2] * dst[-1], src[-1]
+    ):
+        return statically_known_equal(src[-1], 1) or not statically_known_equal(
+            dst[-1], 1
         )
     return (
-        statically_known_shape_equal(source_shape[:-2], result_shape[:-3])
-        and statically_known_equal(result_shape[-1], source_shape[-1])
-        and statically_known_equal(
-            result_shape[-3] * result_shape[-2], source_shape[-2]
-        )
+        len(src) >= 2
+        and statically_known_shape_equal(src[:-2], dst[:-3])
+        and statically_known_equal(dst[-1], src[-1])
+        and statically_known_equal(dst[-3] * dst[-2], src[-2])
     )
 
 
