@@ -19,7 +19,7 @@
 
 #include <torch/headeronly/cpu/vec/vec256/vsx/vec256_bfloat16_vsx.h>
 #include <torch/headeronly/cpu/vec/vec256/vsx/vec256_mask_vsx.h>
-// clang-format off
+// clang-format on
 
 namespace at {
 namespace vec {
