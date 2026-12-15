@@ -11,8 +11,11 @@ from torch.testing import make_tensor
 from torch.testing._internal.common_device_type import (
     dtypes,
     dtypesIfMPS,
+    expectedFailureCUDA,
     expectedFailureMPS,
+    expectedFailureXPU,
     instantiate_device_type_tests,
+    onlyAccelerator,
     skipLazy,
     skipMeta,
     skipXLA,
@@ -516,6 +519,51 @@ class TestViewOps(TestCase):
             self.assertTrue(self.is_view_of(t, v_imag))
             self.assertEqual(v_imag, t_numpy_conj.imag)
             self.assertTrue(v_imag.is_neg())
+
+    @skipLazy
+    @parametrize(
+        "src_dtype,dst_dtype,neg,raw,expected",
+        [
+            (torch.uint8, torch.float, "src", [1, 200], [-1, -200]),
+            (torch.int8, torch.float, "src", [-128, 127], [128, -127]),
+            (torch.bool, torch.float, "src", [True, False], [-1, 0]),
+            (torch.float, torch.uint8, "src", [-200, -1], [200, 1]),
+            (torch.cfloat, torch.uint8, "dst", [1 + 3j, 200 + 1j], [1, 200]),
+            (torch.uint8, torch.float, "both", [1, 200], [-1, -200]),
+        ],
+    )
+    def test_copy_neg_view_cast(self, device, src_dtype, dst_dtype, neg, raw, expected):
+        src = torch.tensor(raw, dtype=src_dtype, device=device)
+        src = src.repeat_interleave(2)[::2]
+        dst = torch.zeros(4, dtype=dst_dtype, device=device)[::2]
+        if src_dtype.is_complex:
+            src = src.conj()
+        if neg in ("src", "both"):
+            src = src._neg_view()
+        if neg in ("dst", "both"):
+            dst = dst._neg_view()
+        dst.copy_(src)
+        self.assertEqual(dst, expected)
+
+    # CUDA and XPU get the sign wrong or raise an error when copying these neg views to CPU
+    @skipLazy
+    @onlyAccelerator
+    @expectedFailureCUDA
+    @expectedFailureXPU
+    @parametrize(
+        "src_dtype,raw,expected",
+        [
+            (torch.uint8, [1, 200], [-1, -200]),
+            (torch.int8, [-128, 127], [128, -127]),
+            (torch.bool, [True, False], [-1, 0]),
+        ],
+    )
+    def test_copy_neg_view_cast_to_cpu(self, device, src_dtype, raw, expected):
+        src = torch.tensor(raw, dtype=src_dtype, device=device)
+        src = src.repeat_interleave(2)[::2]._neg_view()
+        dst = torch.zeros(4)[::2]
+        dst.copy_(src)
+        self.assertEqual(dst, expected)
 
     @skipLazy
     def test_conj_view_with_shared_memory(self, device) -> None:

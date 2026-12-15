@@ -25,8 +25,8 @@ static auto& lib = mps::MetalShaderLibrary::getBundledLibrary();
 namespace mps {
 
 // MPS->MPS dtype-and/or-conj/neg-bit copy via the unary-kernel cast path. One kernel per output dtype handles every
-// input dtype the runtime switch covers; the (needs_conj, needs_neg) pair selects the functor. Conj+neg uses a fused
-// copy_conj_neg functor for complex (the only case where it differs from neg); real types route through copy_neg.
+// input dtype the runtime switch covers; needs_conj, needs_neg and neg_after_cast select the functor. Conj+neg uses a
+// fused copy_conj_neg functor for complex (the only case where it differs from neg); real types route through copy_neg.
 // Strided iterators get the `_strided_castout_<in>` template; contiguous get `_dense_castout_*`.
 void copy_cast_kernel_mps(at::Tensor& dst, const at::Tensor& src) {
   // float4_e2m1fn_x2 has no Metal type and copy_ rejects casts to or from it, so move its packed bytes.
@@ -35,8 +35,16 @@ void copy_cast_kernel_mps(at::Tensor& dst, const at::Tensor& src) {
     copy_cast_kernel_mps(dst_bytes, src.view(kByte));
     return;
   }
+
   const bool needs_conj = src.is_conj() != dst.is_conj();
   const bool needs_neg = src.is_neg() != dst.is_neg();
+  const bool needs_cast = src.scalar_type() != dst.scalar_type();
+  const bool is_integral_src = isIntegralType(src.scalar_type(), /*includeBool=*/true);
+  const bool is_integral_dst = isIntegralType(dst.scalar_type(), /*includeBool=*/true);
+  // Negating an integer can wrap (uint8 1 becomes 255, int8 -128 stays -128), so integral sources are cast first.
+  // Integral neg destinations also negate last, because Metal clamps floats that don't fit in the destination
+  // dtype (-1 becomes 0 for uint8), which would lose the value.
+  const bool neg_after_cast = needs_neg && needs_cast && (is_integral_src || (dst.is_neg() && is_integral_dst));
 
   // Strip conj/neg bits via aliases so TensorIterator reads/writes raw storage; the functor materializes the requested
   // bit flips. alias() gives a fresh TensorImpl over the same storage so we don't mutate the caller's tensors.
@@ -58,15 +66,21 @@ void copy_cast_kernel_mps(at::Tensor& dst, const at::Tensor& src) {
   };
 
   // conj is identity on real types, so conj+neg degenerates to plain neg; only complex needs the fused functor.
-  const bool fused_conj_neg = needs_conj && needs_neg && c10::isComplexType(src_view.scalar_type());
+  const bool fused_conj_neg = needs_conj && needs_neg && !neg_after_cast && c10::isComplexType(src_view.scalar_type());
   const std::string_view name = fused_conj_neg ? "copy_conj_neg"
-      : needs_neg                              ? "copy_neg"
+      : needs_neg && !neg_after_cast           ? "copy_neg"
       : needs_conj                             ? "copy_conj"
                                                : "copy_identity";
   auto iter = build_iter(dst_view);
   // ILP castout only wins past ~128K elements; smaller copies underfill the GPU and
   // run faster through the plain (non-ILP) castout kernel.
-  lib.exec_unary_kernel(iter, std::string(name), std::nullopt, std::nullopt, /*ilp_threshold=*/131072u);
+  constexpr uint32_t ilp_threshold = 131072;
+  lib.exec_unary_kernel(iter, std::string(name), std::nullopt, std::nullopt, ilp_threshold);
+
+  if (neg_after_cast) {
+    auto neg_iter = TensorIterator::unary_op(dst_view, dst_view);
+    lib.exec_unary_kernel(neg_iter, "copy_neg", std::nullopt, std::nullopt, ilp_threshold);
+  }
 }
 
 // Byte-erased compute copy, not a blit: faster at small sizes and avoids the encoder switch.
@@ -231,6 +245,13 @@ static at::Tensor& copy_from_mps_(at::Tensor& dst_, const at::Tensor& src_, bool
   // so a conj/neg difference between the two sides has to be resolved by the gather instead.
   const bool sameBits = src_.is_conj() == dst_.is_conj() && src_.is_neg() == dst_.is_neg();
   const bool direct_copy = dst_.strides() == src_.strides() && is_dense_in_storage(src_) && sameBits;
+
+  if (src_.dtype() != dst_.dtype()) {
+    // Metal doesn't support some CPU dtypes (e.g. double) and the kernel would silently skip writing them.
+    // This call raises an error for those dtypes instead.
+    scalarToMetalTypeString(dst_.scalar_type());
+  }
+
   if (!direct_copy) {
     dst = at::empty_like(dst_, LEGACY_CONTIGUOUS_MEMORY_FORMAT);
     // The host-side copy out of the temporary at the end reads it on the CPU right away, so the GPU
@@ -242,7 +263,8 @@ static at::Tensor& copy_from_mps_(at::Tensor& dst_, const at::Tensor& src_, bool
   if (!direct_copy) {
     // Materialize the view into a flat run, resolving src_'s conj/neg bits into the data: `dst` carries
     // no bits of its own, and dst_'s are applied by the host-side copy at the end.
-    Tensor gathered = at::empty(src_.sizes(), src_.options());
+    const auto gathered_dtype = src_.is_neg() ? dst_.dtype() : src_.dtype();
+    Tensor gathered = at::empty(src_.sizes(), src_.options().dtype(gathered_dtype));
     copy_cast_kernel_mps(gathered, src_);
     src = gathered;
     storage_byte_offset = 0;
@@ -258,12 +280,7 @@ static at::Tensor& copy_from_mps_(at::Tensor& dst_, const at::Tensor& src_, bool
     Tensor blitSource = src;
     NSUInteger blitSourceOffset = storage_byte_offset;
     bool needsBlit = true;
-    if (src_.dtype() != dst.dtype()) {
-      // The castout kernel picks the store type from a runtime switch over the
-      // dtypes Metal can represent. A CPU destination can have any other dtype
-      // (Double, ComplexDouble, ...), for which the store would be silently
-      // skipped, so raise for those here.
-      scalarToMetalTypeString(dst.scalar_type());
+    if (src.dtype() != dst.dtype()) {
       // Unified memory: cast straight from the MPS source into the CPU-wrapped
       // destination buffer at the requested offsets. This avoids the temporary
       // that used to alias the live source buffer and blitting from it (see
@@ -374,8 +391,8 @@ static at::Tensor& copy_kernel_mps(at::Tensor& dst_, const at::Tensor& src_, boo
       src_.dtype() == dst_.dtype() && src_.is_conj() == dst_.is_conj() && src_.is_neg() == dst_.is_neg();
 
   // Unless both sides are the same flat run, hand the whole copy to the strided cast kernel: it resolves
-  // strides, dtype and conj/neg bits in one dispatch. Gathering into a contiguous temporary first would
-  // cost a second pass and lose the bits the fast paths below still reason about.
+  // strides, dtype and conj/neg bits directly. Gathering into a contiguous temporary first would
+  // cost an extra pass and lose the bits the fast paths below still reason about.
   // (the copy_cast path also requires storage_offset to be applied before casting)
   if (!sameMemFormat || (src_.storage_offset() && !sameDataType)) {
     copy_cast_kernel_mps(dst_, src_);
