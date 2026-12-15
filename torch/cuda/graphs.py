@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import ctypes
 import gc
+import os
 import threading
 import typing
 import warnings
@@ -49,6 +50,7 @@ __all__ = [
     "export_dot",
     "export_graph_data",
     "rewrite_small_memsets",
+    "rewrite_d2d_memcpys",
     "register_graph_capture_start_hook",
     "register_graph_capture_end_hook",
     "register_graph_instantiate_hook",
@@ -129,6 +131,14 @@ def _require_cuda_bindings() -> None:
 # ---------------------------------------------------------------------------
 _graph_fill_kernel_cache: dict[int, int] = {}
 _graph_fill_kernel_lock = threading.Lock()
+# device -> (memcpy_small, memcpy_aligned, memcpy_misaligned) CUfunction ints
+_graph_memcpy_kernels_cache: dict[int, tuple[int, int, int]] = {}
+_graph_memcpy_kernels_lock = threading.Lock()
+
+# Raw driver function pointers resolved via cuGetProcAddress (avoids missing
+# CUDA 13.x attrs and DEVICE_ORDINAL bugs in cuda-bindings wrappers).
+_driver_raw_fns_lock = threading.Lock()
+_raw_driver_attr_fns: tuple[Any, Any] | None = None
 
 
 def _get_graph_fill_kernel(device: int) -> int:
@@ -139,6 +149,57 @@ def _get_graph_fill_kernel(device: int) -> int:
             func = torch._C._cuda_get_graph_fill_kernel(device)
             _graph_fill_kernel_cache[device] = func
         return func
+
+
+def _get_graph_memcpy_kernels(device: int) -> tuple[int, int, int]:
+    """Return cached (small, aligned, misaligned) CUfunction handles for ``device``."""
+    with _graph_memcpy_kernels_lock:
+        kernels = _graph_memcpy_kernels_cache.get(device)
+        if kernels is None:
+            kernels = torch._C._cuda_get_graph_memcpy_kernels(device)
+            _graph_memcpy_kernels_cache[device] = kernels
+        return kernels
+
+
+def _get_raw_driver_attr_fns() -> tuple[Any, Any]:
+    global _raw_driver_attr_fns
+    fns = _raw_driver_attr_fns
+    if fns is not None:
+        return fns
+    with _driver_raw_fns_lock:
+        if _raw_driver_attr_fns is None:
+            drv: Any = _cuda_driver
+            flags = drv.CUdriverProcAddress_flags.CU_GET_PROC_ADDRESS_DEFAULT
+            cu_ok = drv.CUresult.CUDA_SUCCESS
+            err_p, fn_p, _ = drv.cuGetProcAddress(
+                b"cuPointerGetAttribute", 13000, flags
+            )
+            ptr_fn: Any = (
+                ctypes.CFUNCTYPE(
+                    ctypes.c_int, ctypes.c_void_p, ctypes.c_int, ctypes.c_uint64
+                )(int(fn_p))
+                if err_p == cu_ok and fn_p
+                else False
+            )
+            err_m, fn_m, _ = drv.cuGetProcAddress(
+                b"cuMemPoolGetAttribute", 13000, flags
+            )
+            mp_fn: Any = (
+                ctypes.CFUNCTYPE(
+                    ctypes.c_int, ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p
+                )(int(fn_m))
+                if err_m == cu_ok and fn_m
+                else False
+            )
+            _raw_driver_attr_fns = (ptr_fn, mp_fn)
+        return _raw_driver_attr_fns
+
+
+def _query_ptr_attr(raw_ptr_fn: Any, attr: Any, ptr: int, ctype: Any) -> int | None:
+    out = ctype(0)
+    if raw_ptr_fn(ctypes.byref(out), int(attr), ptr) != 0:
+        return None
+    return int(out.value or 0)
 
 
 def _replace_node_with_kernel(
@@ -292,6 +353,310 @@ def rewrite_small_memsets(*, max_bytes: int = 8192) -> Callable[[CUDAGraph], Non
 
     def _hook(cuda_graph: CUDAGraph) -> None:
         _rewrite_small_memset_nodes(cuda_graph, max_bytes)
+
+    return _hook
+
+
+def _is_local_gpu_segment(
+    cur: int, device: int, page_size: int, cache: dict[tuple[int, int], bool]
+) -> tuple[bool, int]:
+    """Return ``(is_local, segment_end)`` for the backing mapping at ``cur`` on
+    ``device`` (includes self-imported FABRIC VMM/mempool handles; rejects peer
+    GPUs, cross-host MNNVL GPU-0 imports, and multicast mappings)."""
+    raw_ptr_fn, raw_mp_fn = _get_raw_driver_attr_fns()
+    if not raw_ptr_fn:
+        return False, 0
+
+    drv: Any = _cuda_driver
+    cu_ok = drv.CUresult.CUDA_SUCCESS
+    pa = drv.CUpointer_attribute
+    loc_dev = drv.CUmemLocationType.CU_MEM_LOCATION_TYPE_DEVICE
+
+    if _query_ptr_attr(
+        raw_ptr_fn, pa.CU_POINTER_ATTRIBUTE_MEMORY_TYPE, cur, ctypes.c_uint32
+    ) != int(drv.CUmemorytype.CU_MEMORYTYPE_DEVICE):
+        return False, 0
+    if (
+        _query_ptr_attr(
+            raw_ptr_fn, pa.CU_POINTER_ATTRIBUTE_DEVICE_ORDINAL, cur, ctypes.c_int
+        )
+        != device
+    ):
+        return False, 0
+
+    # Resolve the individual VMM mapping segment first so mixed-device VMM
+    # reservations and expandable segments are checked per segment.
+    mbase = _query_ptr_attr(
+        raw_ptr_fn, pa.CU_POINTER_ATTRIBUTE_MAPPING_BASE_ADDR, cur, ctypes.c_uint64
+    )
+    msize = _query_ptr_attr(
+        raw_ptr_fn, pa.CU_POINTER_ATTRIBUTE_MAPPING_SIZE, cur, ctypes.c_uint64
+    )
+    if mbase is not None and msize:
+        seg_base, seg_end = mbase, mbase + msize
+    else:
+        rstart = _query_ptr_attr(
+            raw_ptr_fn, pa.CU_POINTER_ATTRIBUTE_RANGE_START_ADDR, cur, ctypes.c_uint64
+        )
+        rsize = _query_ptr_attr(
+            raw_ptr_fn, pa.CU_POINTER_ATTRIBUTE_RANGE_SIZE, cur, ctypes.c_uint64
+        )
+        if rstart is None or not rsize:
+            return False, 0
+        seg_base, seg_end = rstart, rstart + rsize
+    if seg_end <= cur:
+        return False, 0
+
+    cache_key = (device, seg_base)
+    if cache_key in cache:
+        return cache[cache_key], seg_end
+
+    # Verify VMM allocation location (DEVICE_ORDINAL can report the reservation's
+    # device for a same-host peer chunk mapped into the same reservation).
+    hrc, hdl = drv.cuMemRetainAllocationHandle(cur)
+    if hrc == cu_ok:
+        try:
+            prc, prop = drv.cuMemGetAllocationPropertiesFromHandle(hdl)
+            if (
+                prc != cu_ok
+                or prop.location.type != loc_dev
+                or int(prop.location.id) != device
+            ):
+                cache[cache_key] = False
+                return False, seg_end
+        finally:
+            drv.cuMemRelease(hdl)
+
+    # Fast path: locally created exportable VMM/mempool (e.g. expandable_segments).
+    if _query_ptr_attr(
+        raw_ptr_fn, pa.CU_POINTER_ATTRIBUTE_ALLOWED_HANDLE_TYPES, cur, ctypes.c_uint64
+    ):
+        cache[cache_key] = True
+        return True, seg_end
+
+    # Mempool allocations (cudaMallocAsync, local/self-imported vs remote pools).
+    mp = _query_ptr_attr(
+        raw_ptr_fn, pa.CU_POINTER_ATTRIBUTE_MEMPOOL_HANDLE, cur, ctypes.c_void_p
+    )
+    if mp:
+        is_local = False
+        if raw_mp_fn:
+            ma = drv.CUmemPool_attribute
+            lt, li = ctypes.c_int(-1), ctypes.c_int(-1)
+            r_lt = raw_mp_fn(
+                mp, int(ma.CU_MEMPOOL_ATTR_LOCATION_TYPE), ctypes.byref(lt)
+            )
+            r_li = raw_mp_fn(mp, int(ma.CU_MEMPOOL_ATTR_LOCATION_ID), ctypes.byref(li))
+            is_local = (
+                r_lt == 0
+                and r_li == 0
+                and lt.value == int(loc_dev)
+                and li.value == device
+            )
+        cache[cache_key] = is_local
+        return is_local, seg_end
+
+    # Remaining ALLOWED_HANDLE_TYPES == 0 pointers: 1-page DMA_BUF_FD succeeds
+    # for local physical pages (including self-imported FABRIC VMM) and fails
+    # for cross-host MNNVL GPU-0 imports and multicast mappings.
+    err, fd = drv.cuMemGetHandleForAddressRange(
+        cur & ~(page_size - 1),
+        page_size,
+        drv.CUmemRangeHandleType.CU_MEM_RANGE_HANDLE_TYPE_DMA_BUF_FD,
+        0,
+    )
+    if err == cu_ok:
+        if int(fd) >= 0:
+            os.close(int(fd))
+        cache[cache_key] = True
+        return True, seg_end
+    cache[cache_key] = False
+    return False, seg_end
+
+
+def _is_local_gpu_range(
+    ptr: int,
+    nbytes: int,
+    device: int,
+    page_size: int,
+    cache: dict[tuple[int, int], bool],
+) -> bool:
+    cur, end = ptr, ptr + nbytes
+    while cur < end:
+        ok, seg_end = _is_local_gpu_segment(cur, device, page_size, cache)
+        if not ok or seg_end <= cur:
+            return False
+        cur = seg_end
+    return True
+
+
+def _rewrite_d2d_memcpy_nodes(graph: CUDAGraph) -> int:
+    """Replace intra-device 1-D D2D memcpy nodes in ``graph``'s captured
+    ``cudaGraph_t`` with single-kernel copy nodes; returns the count rewritten."""
+    from torch.cuda import _graph_annotations
+    from torch.cuda._graph_annotations import (
+        _get_graph_nodes,
+        _get_node_type,
+        _is_tools_id_unavailable,
+    )
+
+    drv: Any = _cuda_driver
+    rt: Any = _cuda_runtime
+    raw_ptr_fn, _ = _get_raw_driver_attr_fns()
+    if not raw_ptr_fn:
+        return 0
+    raw = graph.raw_cuda_graph()
+    memcpy_type = drv.CUgraphNodeType.CU_GRAPH_NODE_TYPE_MEMCPY
+    d2d_kinds = (
+        rt.cudaMemcpyKind.cudaMemcpyDeviceToDevice,
+        rt.cudaMemcpyKind.cudaMemcpyDefault,
+    )
+    ord_attr = drv.CUpointer_attribute.CU_POINTER_ATTRIBUTE_DEVICE_ORDINAL
+    carry_annotations = (
+        _graph_annotations._annotations_enabled and not _is_tools_id_unavailable()
+    )
+    page_size = os.sysconf("SC_PAGESIZE") if hasattr(os, "sysconf") else 4096
+    seg_cache: dict[tuple[int, int], bool] = {}
+
+    rewritten = 0
+    for node in _get_graph_nodes(raw):
+        if _get_node_type(node) != memcpy_type:
+            continue
+        p = _check_cuda_bindings(rt.cudaGraphMemcpyNodeGetParams(node))
+        if p.kind not in d2d_kinds or int(p.srcArray) != 0 or int(p.dstArray) != 0:
+            continue
+        if int(p.extent.height) != 1 or int(p.extent.depth) != 1:
+            continue
+        if any(
+            int(v) != 0
+            for v in (
+                p.srcPos.x,
+                p.srcPos.y,
+                p.srcPos.z,
+                p.dstPos.x,
+                p.dstPos.y,
+                p.dstPos.z,
+            )
+        ):
+            continue
+        nbytes, src, dst = int(p.extent.width), int(p.srcPtr.ptr), int(p.dstPtr.ptr)
+        if nbytes == 0 or src == 0 or dst == 0:
+            continue
+        # Leave overlapping ranges (including src == dst) on the original node.
+        if src < dst + nbytes and dst < src + nbytes:
+            continue
+
+        device = _query_ptr_attr(raw_ptr_fn, ord_attr, dst, ctypes.c_int)
+        if device is None:
+            continue
+        with torch.cuda.device(device):
+            if not _is_local_gpu_range(dst, nbytes, device, page_size, seg_cache):
+                continue
+            if not _is_local_gpu_range(src, nbytes, device, page_size, seg_cache):
+                continue
+
+        small_func, aligned_func, misaligned_func = _get_graph_memcpy_kernels(device)
+        arg_bufs: list[ctypes._SimpleCData]
+        if nbytes <= (2 << 20):
+            if nbytes >= (256 << 10) and ((dst - src) & 15) == 0:
+                vs = 4
+            elif ((dst - src) & 3) == 0:
+                vs = 2
+            else:
+                vs = 0
+            block_bytes = 256 << vs
+            grid_x = (nbytes + block_bytes - 1) // block_bytes
+            func = small_func
+            arg_bufs = [
+                ctypes.c_uint64(dst),
+                ctypes.c_uint64(src),
+                ctypes.c_uint64(nbytes),
+                ctypes.c_uint32(vs),
+            ]
+        elif ((dst - src) & 15) == 0:
+            prefix = (32 - (dst & 31)) & 31
+            body = nbytes - prefix
+            full_blocks = body >> 15
+            tail = body - (full_blocks << 15)
+            edge_blocks = max(1, (tail + 4095) >> 12) if (prefix or tail) else 0
+            grid_x, func = full_blocks + edge_blocks, aligned_func
+            arg_bufs = [
+                ctypes.c_uint64(dst),
+                ctypes.c_uint64(src),
+                ctypes.c_uint64(nbytes),
+                ctypes.c_uint64(full_blocks),
+                ctypes.c_uint32(edge_blocks),
+            ]
+        else:
+            prefix = (16 - (dst & 15)) & 15
+            body = nbytes - prefix
+            full_blocks = body >> 15
+            if (body & 32767) < 16 and full_blocks > 0:
+                full_blocks -= 1
+            tail = body - (full_blocks << 15)
+            edge_blocks = max(1, (tail + 4095) >> 12)
+            grid_x, func = full_blocks + edge_blocks, misaligned_func
+            arg_bufs = [
+                ctypes.c_uint64(dst),
+                ctypes.c_uint64(src),
+                ctypes.c_uint64(nbytes),
+                ctypes.c_uint64(full_blocks),
+                ctypes.c_uint32(edge_blocks),
+            ]
+
+        if grid_x > 0x7FFFFFFF:
+            continue
+        _replace_node_with_kernel(
+            raw, node, func, grid_x, 256, arg_bufs, carry_annotations
+        )
+        rewritten += 1
+    return rewritten
+
+
+def rewrite_d2d_memcpys() -> Callable[[CUDAGraph], None]:
+    r"""Return a capture-end hook that replaces intra-device 1-D device-to-device
+    memcpy nodes in the captured graph with single-kernel copy nodes, keeping their
+    dependencies, edge data and ``mark_kernels`` annotations.
+
+    CUDA graph instantiation normally lowers each intra-device D2D memcpy node to two
+    executable compute-kernel nodes (marking the second inactive when unused, which
+    still adds launch overhead and breaks 1-to-1 CUPTI attribution). Replacing local
+    D2D memcpy nodes with a single copy kernel avoids the 2-node expansion while
+    leaving host transfers, peer-to-peer transfers (including cross-host MNNVL peer
+    GPU-0 imports), multicast mappings, overlapping ranges, and 2-D/3-D copies on the
+    original memcpy nodes.
+
+    Nothing registers this hook by default. Register it on the graphs that should be
+    rewritten with :meth:`CUDAGraph.register_capture_end_hook`, or for every graph of
+    the process with :func:`register_graph_capture_end_hook`::
+
+        g = torch.cuda.CUDAGraph()
+        g.register_capture_end_hook(torch.cuda.graphs.rewrite_d2d_memcpys())
+
+    Nodes inside child or conditional graphs are left alone. A node that cannot be
+    rewritten raises (for example, a graph holding memory allocation or free nodes
+    forbids node destruction). Annotations are carried over when captured with
+    ``enable_annotations=True``. Memcpy nodes captured on a green-context stream are
+    neither detected nor supported.
+
+    Requires the cuda-bindings package (13.2 or newer) and a CUDA 13.2 or newer driver;
+    raises :class:`RuntimeError` otherwise.
+
+    .. warning::
+        This API is in beta and may change in future releases.
+    """
+    if torch.version.cuda is None or torch.version.hip is not None:
+        raise RuntimeError("rewrite_d2d_memcpys is only supported on Nvidia CUDA")
+    _require_cuda_bindings()
+    from torch.cuda._utils import _ensure_cuda_version
+
+    _ensure_cuda_version(
+        13020,
+        "rewrite_d2d_memcpys requires a CUDA 13.2+ driver and cuda-bindings 13.2+",
+    )
+
+    def _hook(cuda_graph: CUDAGraph) -> None:
+        _rewrite_d2d_memcpy_nodes(cuda_graph)
 
     return _hook
 

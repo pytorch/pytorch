@@ -38,6 +38,17 @@ TORCH_CUDA_CPP_API MempoolId_t graph_pool_handle();
 // primary context, resolved via cudaGetFuncBySymbol.
 TORCH_CUDA_CPP_API uintptr_t get_graph_fill_kernel(c10::DeviceIndex device);
 
+// Raw CUfunction handles (as uintptr_t) for the intra-device D2D graph memcpy
+// kernels in `device`'s primary context, resolved via cudaGetFuncBySymbol.
+struct TORCH_CUDA_CPP_API CUDAGraphMemcpyKernels {
+  uintptr_t small = 0;
+  uintptr_t aligned = 0;
+  uintptr_t misaligned = 0;
+};
+
+TORCH_CUDA_CPP_API CUDAGraphMemcpyKernels
+get_graph_memcpy_kernels(c10::DeviceIndex device);
+
 // Returns true if any CUDAGraph capture is currently active in this process.
 // Used by ProcessGroupNCCL's ROCm watchdog workaround to avoid calling
 // hipEventQuery during active capture on HIP runtimes without the
