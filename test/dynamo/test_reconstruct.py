@@ -22,11 +22,12 @@ from torch._dynamo.variables.tensor import TensorVariable
 from torch._guards import ReconstructionStatus
 from torch.testing._internal.common_device_type import instantiate_device_type_tests
 from torch.testing._internal.common_utils import (
+    HardwareClassification,
     instantiate_parametrized_tests,
     IS_FBCODE,
     parametrize,
 )
-from torch.testing._internal.inductor_utils import GPU_TYPE, HAS_GPU
+from torch.testing._internal.inductor_utils import HAS_TRITON
 from torch.utils._triton import (
     has_triton_experimental_host_tma,
     has_triton_package,
@@ -54,6 +55,8 @@ def _force_tensor_descriptor_support():
 
 @instantiate_parametrized_tests
 class ReconstructTest(torch._dynamo.test_case.TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
     @parametrize("pending_attr", [False, True])
     def test_plain_tensor_continuation_reconstruction(self, pending_attr):
         proofs = []
@@ -682,33 +685,6 @@ class ReconstructTest(torch._dynamo.test_case.TestCase):
 
         inp = torch.randn(3)
         self.assertEqual(gn(inp), inp + 3)
-
-    @unittest.skipIf(not HAS_GPU, "requires GPU and Triton")
-    @unittest.skipIf(
-        not has_triton_experimental_host_tma(),
-        "Test requires triton.tools.experimental_descriptor API",
-    )
-    def test_tma_experimental_reconstruct(self):
-        import triton
-
-        def create_tma(tensor):
-            tma = triton.tools.experimental_descriptor.create_2d_tma_descriptor(
-                tensor.data_ptr(),
-                tensor.size(0),
-                tensor.size(1),
-                32,
-                32,
-                tensor.element_size(),
-            )
-            return tensor + 1, tma
-
-        x = torch.randn(128, 128, device=GPU_TYPE)
-        backend = torch._dynamo.testing.EagerAndRecordGraphs()
-
-        ref = create_tma(x)
-        res = torch.compile(create_tma, backend=backend)(x)
-        self.assertEqual(len(backend.graphs), 1)
-        self.assertEqual(ref[1].desc, res[1].desc)
 
     @unittest.skipIf(not has_triton_package(), "requires Triton")
     @_force_tensor_descriptor_support()
@@ -1949,7 +1925,41 @@ class ReconstructTest(torch._dynamo.test_case.TestCase):
         self.assertIs(holder.obj, obj)
 
 
+class ReconstructTestCUDA(torch._dynamo.test_case.TestCase):
+    hw_classification = HardwareClassification.CUDA
+
+    @unittest.skipIf(not torch.cuda.is_available(), "CUDA not available")
+    @unittest.skipIf(not HAS_TRITON, "requires triton")
+    @unittest.skipIf(
+        not has_triton_experimental_host_tma(),
+        "Test requires triton.tools.experimental_descriptor API",
+    )
+    def test_tma_experimental_reconstruct(self):
+        import triton
+
+        def create_tma(tensor):
+            tma = triton.tools.experimental_descriptor.create_2d_tma_descriptor(
+                tensor.data_ptr(),
+                tensor.size(0),
+                tensor.size(1),
+                32,
+                32,
+                tensor.element_size(),
+            )
+            return tensor + 1, tma
+
+        x = torch.randn(128, 128, device="cuda")
+        backend = torch._dynamo.testing.EagerAndRecordGraphs()
+
+        ref = create_tma(x)
+        res = torch.compile(create_tma, backend=backend)(x)
+        self.assertEqual(len(backend.graphs), 1)
+        self.assertEqual(ref[1].desc, res[1].desc)
+
+
 class ReconstructDeviceTest(torch._dynamo.test_case.TestCase):
+    hw_classification = HardwareClassification.ACCELERATOR
+
     @parametrize("kind", ["size", "slice", "tensor_method"])
     def test_graph_output_reconstruction_proof(self, device, kind):
         proofs = []

@@ -701,13 +701,51 @@ class AnnotateTests(torch._dynamo.test_case.TestCase):
             },
         )
 
+    def test_while_loop_forward_subgraph_annotations(self):
+        def fn(x):
+            def cond_fn(i, x):
+                with fx_traceback.annotate({"stage": 0}):
+                    return i < 2
+
+            def body_fn(i, x):
+                with fx_traceback.annotate({"stage": 1}):
+                    return i + 1, x.sin()
+
+            return torch.while_loop(cond_fn, body_fn, (torch.tensor(0), x))[1]
+
+        backend = AotEagerAndRecordGraphs()
+        x = torch.ones(3, requires_grad=True)
+        torch.compile(fn, backend=backend, fullgraph=True)(x).sum().backward()
+        self.assertEqual(len(backend.fw_graphs), 1)
+        fw = backend.fw_graphs[0]
+        (loop,) = fw.graph.find_nodes(
+            op="call_function", target=torch.ops.higher_order.while_loop_stack_output
+        )
+        for subgraph, target, stage in (
+            (loop.args[0], torch.ops.aten.lt.Scalar, 0),
+            (loop.args[1], torch.ops.aten.sin.default, 1),
+        ):
+            if not isinstance(subgraph, torch.fx.Node) or not isinstance(
+                subgraph.target, str
+            ):
+                raise AssertionError("expected a reference to a forward subgraph")
+            gm = fw.get_submodule(subgraph.target)
+            if not isinstance(gm, torch.fx.GraphModule):
+                raise AssertionError("expected a forward GraphModule")
+            (node,) = gm.graph.find_nodes(op="call_function", target=target)
+            self.assertEqual(node.meta.get("custom"), {"stage": stage})
+
     def test_while_loop_backward_subgraph_partial_annotations(self):
         x = torch.randn(3, 4, requires_grad=True)
         tags = bw_subgraph_tags(self, while_loop_fn_of(partially_annotated), x)
         self.assertEqual(
             tags,
             {
-                "while_loop_cond_graph_1": {"sym_size_int_1": None, "lt": None},
+                "while_loop_cond_graph_1": {
+                    "sym_size_int_1": None,
+                    "lt": None,
+                    "bitwise_and": None,
+                },
                 "while_loop_body_graph_1": {
                     "sym_size_int_1": None,
                     "rsub": None,
@@ -728,7 +766,11 @@ class AnnotateTests(torch._dynamo.test_case.TestCase):
         self.assertEqual(
             tags,
             {
-                "while_loop_cond_graph_1": {"sym_size_int_1": None, "lt": None},
+                "while_loop_cond_graph_1": {
+                    "sym_size_int_1": None,
+                    "lt": None,
+                    "bitwise_and": None,
+                },
                 "while_loop_body_graph_1": {
                     "sym_size_int_1": None,
                     "rsub": None,
