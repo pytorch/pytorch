@@ -66,6 +66,15 @@ void AOTIModelContainerRunnerCuda::capture_cuda_graphs_on_instance_impl(
       instance, input_handles, stream_or_current(stream_handle));
 }
 
+std::vector<at::Tensor> AOTIModelContainerRunnerCuda::
+    run_with_cuda_graphs_on_instance_impl(
+        size_t instance,
+        std::vector<AtenTensorHandle>& input_handles,
+        void* stream_handle) {
+  return AOTIModelContainerRunner::run_with_cuda_graphs_on_instance_impl(
+      instance, input_handles, stream_or_current(stream_handle));
+}
+
 std::vector<at::Tensor> AOTIModelContainerRunnerCuda::run_with_cuda_stream(
     const std::vector<at::Tensor>& inputs,
     const at::cuda::CUDAStream& cuda_stream) {

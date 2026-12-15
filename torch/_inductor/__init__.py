@@ -261,6 +261,7 @@ def aoti_load_package(
     *,
     num_runners: int = 1,
     use_stream_affinity: bool = False,
+    static_inputs: bool = False,
 ) -> AOTICompiledModel:
     """
     Loads a model from a PT2 package or an extracted PT2 package directory.
@@ -290,6 +291,11 @@ def aoti_load_package(
         use_stream_affinity (bool): Whether each non-null device stream should
             retain a stable model instance. Intended for controlled
             multi-stream benchmarking; this may reduce host-side pipelining.
+        static_inputs (bool): Whether the model runs as CUDA graphs on static
+            inputs, through ``capture_cuda_graphs_on_instance`` and
+            ``run_with_cuda_graphs_on_instance``; see those methods of the
+            returned model for the contract. Requires a CUDA model compiled
+            with ``aot_inductor.cudagraphs=True``.
     """
     from torch._inductor.package import load_package
 
@@ -299,6 +305,7 @@ def aoti_load_package(
         num_runners=num_runners,
         device_index=device_index,
         use_stream_affinity=use_stream_affinity,
+        static_inputs=static_inputs,
     )
 
 

@@ -356,14 +356,35 @@ class AOTInductorModelContainer {
         stream,
         proxy_executor,
         [&](const auto& lease) {
-          AOTI_RUNTIME_CHECK(
-              static_inputs_,
-              "CUDA graphs on a given instance require the static-inputs CUDA "
-              "graph I/O mode; see AOTInductorModelContainerSetCudaGraphIOMode");
+          check_static_inputs_mode();
           track_cuda_graph_capture(lease, [&] {
             lease->capture_cuda_graphs_with_static_inputs(
                 input_handles, stream, proxy_executor);
           });
+        },
+        instance);
+  }
+
+  // See AOTInductorModelContainerRunWithCudaGraphsOnInstance.
+  void run_with_cuda_graphs_on_instance(
+      size_t instance,
+      AtenTensorHandle* input_handles, // array of input AtenTensorHandle;
+                                       // handles are stolen; the array itself
+                                       // is borrowed
+      AtenTensorHandle* output_handles, // array for writing output
+                                        // AtenTensorHandle; handles will be
+                                        // stolen by the caller; the array
+                                        // itself is borrowed
+      DeviceStreamType stream,
+      AOTIProxyExecutorHandle proxy_executor) {
+    check_static_inputs_call(instance, stream);
+    run_on_available_model(
+        stream,
+        proxy_executor,
+        [&](const auto& lease) {
+          check_static_inputs_mode();
+          lease->run_with_static_input_cuda_graphs(
+              input_handles, output_handles, stream);
         },
         instance);
   }
@@ -1129,6 +1150,14 @@ class AOTInductorModelContainer {
       throw;
     }
     mark_captured();
+  }
+
+  // Call holding model_exec_mutex_.
+  void check_static_inputs_mode() const {
+    AOTI_RUNTIME_CHECK(
+        static_inputs_,
+        "CUDA graphs on a given instance require the static-inputs CUDA "
+        "graph I/O mode; see AOTInductorModelContainerSetCudaGraphIOMode");
   }
 
   void check_static_inputs_call(size_t instance, DeviceStreamType stream) {
