@@ -5659,6 +5659,7 @@ with sdpa_kernel([SDPBackend.CUDNN_ATTENTION]):
         out.sum().backward()
 
     @unittest.skipIf(not PLATFORM_SUPPORTS_MEM_EFF_ATTENTION, "Fused SDPA was not built for this system")
+    # XPU: no fused EFFICIENT_ATTENTION kernel (math fallback): https://github.com/intel/torch-xpu-ops/issues/6282
     def test_mem_eff_attention_non_contig_mask_bug(self, device):
         # Without the fix this produces `AssertionError: assert 0.07352933287620544 < 1e-07`
         # Shapes taken from repro
@@ -5692,6 +5693,7 @@ with sdpa_kernel([SDPBackend.CUDNN_ATTENTION]):
 
     @unittest.skipIf(not PLATFORM_FUSED_ATTENTION_SUPPORTS_HDIM512, "hdim=512 fused attention is unsupported.")
     @unittest.skipIf(not PLATFORM_SUPPORTS_MEM_EFF_ATTENTION, "Fused SDPA was not built for this system")
+    # XPU: no fused EFFICIENT_ATTENTION kernel (math fallback): https://github.com/intel/torch-xpu-ops/issues/6282
     def test_mem_eff_attention_single_query_tail_mask(self, device):
         seq_len, num_heads, head_dim = 289, 16, 512
         make_tensor = partial(torch.randn, device=device, dtype=torch.bfloat16)
@@ -5766,6 +5768,7 @@ with sdpa_kernel([SDPBackend.CUDNN_ATTENTION]):
         self.assertFalse(torch.equal(tail_row, head_one_rows))
 
     @unittest.skipIf(not PLATFORM_SUPPORTS_MEM_EFF_ATTENTION, "Fused SDPA was not built for this system")
+    # XPU: no fused EFFICIENT_ATTENTION kernel (math fallback): https://github.com/intel/torch-xpu-ops/issues/6282
     def test_mem_eff_attention_save_on_cpu_unaligned_bias_stride(self, device):
         dtype = torch.float16
         make_tensor = partial(torch.rand, device=device, dtype=dtype, requires_grad=True)
