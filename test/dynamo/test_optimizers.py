@@ -69,7 +69,7 @@ class End2EndTests(torch._dynamo.test_case.TestCase):
             opt_training_iter_fn(batch, net, optimizer)
         self.assertEqual(cnts.frame_count, 2)
 
-    def test_optimizer_step_with_grad_enabled_in_fullgraph(self):
+    def test_optim_step_does_not_mess_with_grad_mode(self):
         param = Parameter(torch.ones(4))
         param.grad = torch.ones_like(param)
         optimizer = torch.optim.SGD([param], lr=0.1, foreach=True)
