@@ -8819,7 +8819,7 @@ class DistributedTest:
             f"The {BACKEND} backend does not support DistributedDataParallel",
         )
         @skip_if_lt_x_gpu(2)
-        def test_output_unused_in_loss_tuple_module(self):
+        def test_output_unused_in_loss_tuple_module(self, device):
             module_cls = UnusedParamTwoLinLayerNet
             for grad_as_bucket_view in [True, False]:
                 self._test_output_unused_in_loss(module_cls, grad_as_bucket_view)
@@ -8829,7 +8829,7 @@ class DistributedTest:
             f"The {BACKEND} backend does not support DistributedDataParallel",
         )
         @skip_if_lt_x_gpu(2)
-        def test_output_unused_in_loss_dict_module(self):
+        def test_output_unused_in_loss_dict_module(self, device):
             module_cls = DictOutputModule
             for grad_as_bucket_view in [True, False]:
                 self._test_output_unused_in_loss(module_cls, grad_as_bucket_view)
@@ -8839,7 +8839,7 @@ class DistributedTest:
             f"The {BACKEND} backend does not support DistributedDataParallel",
         )
         @skip_if_lt_x_gpu(2)
-        def test_undefined_grad_parity_unused_parameters(self):
+        def test_undefined_grad_parity_unused_parameters(self, device):
             # TODO: enable this for general training use cases:
             # https://github.com/pytorch/pytorch/issues/58511.
             x = torch.ones(1, 2).to(self.rank)
@@ -8870,7 +8870,7 @@ class DistributedTest:
 
         @require_backend_is_available(DistTestCases.backend_feature["gpu"])
         @skip_if_lt_x_gpu(2)
-        def test_different_graph_across_ranks(self):
+        def test_different_graph_across_ranks(self, device):
             base_model = self._test_different_graph_across_ranks(
                 find_unused_parameters=True
             )
@@ -8889,7 +8889,7 @@ class DistributedTest:
         @require_backend_is_available(DistTestCases.backend_feature["gpu"])
         @with_dist_debug_levels(levels=["INFO"])
         @skip_if_lt_x_gpu(2)
-        def test_ddp_build_debug_param_to_name_mapping(self):
+        def test_ddp_build_debug_param_to_name_mapping(self, device):
             model = TwoLinLayerNet()
             net = torch.nn.parallel.DistributedDataParallel(
                 model.to(self.rank),
@@ -8955,7 +8955,7 @@ class DistributedTest:
         )
         @with_dist_debug_levels(levels=["INFO"])
         @skip_if_lt_x_gpu(2)
-        def test_ddp_build_debug_param_to_name_mapping_requires_grad(self):
+        def test_ddp_build_debug_param_to_name_mapping_requires_grad(self, device):
             class Net(nn.Module):
                 def __init__(self) -> None:
                     super().__init__()
@@ -8981,13 +8981,13 @@ class DistributedTest:
         @with_dist_debug_levels(levels=["OFF", "INFO", "DETAIL"])
         @require_backend_is_available(DistTestCases.backend_feature["gpu"])
         @skip_if_lt_x_gpu(2)
-        def test_ddp_multiple_nested_unused_params_error(self):
+        def test_ddp_multiple_nested_unused_params_error(self, device):
             self._test_ddp_multiple_nested_unused_params_error(ignore_sparse=False)
 
         @with_dist_debug_levels(levels=["OFF", "INFO", "DETAIL"])
         @require_backend_is_available(DistTestCases.backend_feature["gpu"])
         @skip_if_lt_x_gpu(2)
-        def test_ddp_multiple_nested_unused_params_err_ignore_params(self):
+        def test_ddp_multiple_nested_unused_params_err_ignore_params(self, device):
             # Tests unused parameter reporting when DDP is configured to ignore
             # certain parameters.
             self._test_ddp_multiple_nested_unused_params_error(ignore_sparse=True)
@@ -8997,12 +8997,12 @@ class DistributedTest:
             f"The {BACKEND} backend does not support DistributedDataParallel",
         )
         @skip_if_lt_x_gpu(2)
-        def test_ddp_inference(self):
+        def test_ddp_inference(self, device):
             # tests that DDP module can be run on a single node with no_grad
             # or eval setting and there is no hang.
             rank = self.rank
             torch.accelerator.set_device_index(rank)
-            model = Net().to(device_type)
+            model = Net().to()
             local_model = copy.deepcopy(model)
             model = torch.nn.parallel.DistributedDataParallel(
                 model,
@@ -9010,7 +9010,7 @@ class DistributedTest:
             )
             syncbn_model = nn.SyncBatchNorm(
                 2, momentum=0.99, track_running_stats=False
-            ).to(device_type)
+            ).to()
             local_syncbn_model = copy.deepcopy(syncbn_model)
             syncbn_model = torch.nn.parallel.DistributedDataParallel(
                 syncbn_model, device_ids=[rank]
@@ -9044,10 +9044,9 @@ class DistributedTest:
         @unittest.skip(
             "Test is failing, see https://github.com/pytorch/pytorch/pull/113620"
         )
-        def test_ddp_sync_bn_training_vs_eval(self):
+        def test_ddp_sync_bn_training_vs_eval(self, device):
             rank = self.rank
             torch.accelerator.set_device_index(rank)
-
             # Need to set track_running_stats=False, when track_running_stats=True,
             # bn_training is False and sync could not occur in eval model.
             model = nn.SyncBatchNorm(2, momentum=0.99, track_running_stats=False).to(
@@ -9095,7 +9094,7 @@ class DistributedTest:
             BACKEND not in DistTestCases.backend_feature["ddp"],
             f"The {BACKEND} backend does not support DistributedDataParallel",
         )
-        def test_ddp_python_error_logged(self):
+        def test_ddp_python_error_logged(self, device):
             # Most python exceptions in DDP are raised during init before
             # reducer is constructed, so we don't have a logger in those cases.
             # However, the below is one example where a python error is thrown
@@ -9116,7 +9115,7 @@ class DistributedTest:
             BACKEND not in DistTestCases.backend_feature["ddp"],
             f"The {BACKEND} backend does not support DistributedDataParallel",
         )
-        def test_ddp_static_graph_nested_types(self):
+        def test_ddp_static_graph_nested_types(self, device):
             # Tests for static graph training when outputs are not just tensors
             # but can be (nested) tuple, list, dict, etc.
             rank = self.rank
@@ -9204,7 +9203,7 @@ class DistributedTest:
             BACKEND not in DistTestCases.backend_feature["ddp"],
             f"The {BACKEND} backend does not support DistributedDataParallel",
         )
-        def test_ddp_returns_tensor_with_no_grad(self):
+        def test_ddp_returns_tensor_with_no_grad(self, device):
             # Tests case where module returns tensor that does not require grad.
             torch.accelerator.set_device_index(self.rank)
 
@@ -9245,7 +9244,7 @@ class DistributedTest:
             BACKEND not in DistTestCases.backend_feature["ddp"],
             f"The {BACKEND} backend does not support DistributedDataParallel",
         )
-        def test_detect_ddp_is_actually_static(self):
+        def test_detect_ddp_is_actually_static(self, device):
             class ToyModel(nn.Module):
                 def __init__(self) -> None:
                     super().__init__()
@@ -9263,14 +9262,14 @@ class DistributedTest:
 
             # Set of unused parameters don't change across iterations
             torch.accelerator.set_device_index(self.rank)
-            model = ToyModel().to(device_type)
+            model = ToyModel().to()
             for find_unused in [True, False]:
                 ddp = torch.nn.parallel.DistributedDataParallel(
                     model,
                     device_ids=[self.rank],
                     find_unused_parameters=find_unused,
                 )
-                inp = torch.randn(1, 10, device=device_type)
+                inp = torch.randn(1, 10, device=self.rank_to_device(self._acc_type))
                 for _ in range(6):
                     out = ddp(inp, find_unused=find_unused, dynamic=False)
                     loss = out.sum()
@@ -9283,7 +9282,7 @@ class DistributedTest:
                 device_ids=[self.rank],
                 find_unused_parameters=True,
             )
-            inp = torch.randn(1, 10, device=device_type)
+            inp = torch.randn(1, 10, device=self.rank_to_device(self._acc_type))
             for i in range(6):
                 out = ddp(inp, find_unused=True, dynamic=i % 2 == 0)
                 loss = out.sum()
@@ -9296,7 +9295,7 @@ class DistributedTest:
             BACKEND not in DistTestCases.backend_feature["ddp"],
             f"The {BACKEND} backend does not support DistributedDataParallel",
         )
-        def test_ddp_new_tensor_in_fwd(self):
+        def test_ddp_new_tensor_in_fwd(self, device):
             return self._test_ddp_new_tensor_in_fwd(static_graph=False)
 
         @skip_if_lt_x_gpu(2)
@@ -9304,7 +9303,7 @@ class DistributedTest:
             BACKEND not in DistTestCases.backend_feature["ddp"],
             f"The {BACKEND} backend does not support DistributedDataParallel",
         )
-        def test_ddp_new_tensor_in_fwd_static_graph(self):
+        def test_ddp_new_tensor_in_fwd_static_graph(self, device):
             return self._test_ddp_new_tensor_in_fwd(static_graph=True)
 
         @skip_if_lt_x_gpu(2)
@@ -9312,7 +9311,7 @@ class DistributedTest:
             BACKEND not in DistTestCases.backend_feature["ddp"],
             f"The {BACKEND} backend does not support DistributedDataParallel",
         )
-        def test_ddp_buffer_hook_allreduce_return_future(self):
+        def test_ddp_buffer_hook_allreduce_return_future(self, device):
             self._test_ddp_buffer_hook_allreduce(return_futures=True)
 
         @skip_if_lt_x_gpu(2)
@@ -9320,7 +9319,7 @@ class DistributedTest:
             BACKEND not in DistTestCases.backend_feature["ddp"],
             f"The {BACKEND} backend does not support DistributedDataParallel",
         )
-        def test_ddp_buffer_hook_allreduce(self):
+        def test_ddp_buffer_hook_allreduce(self, device):
             self._test_ddp_buffer_hook_allreduce(return_futures=False)
 
         @skip_if_lt_x_gpu(2)
@@ -9328,12 +9327,13 @@ class DistributedTest:
             BACKEND not in DistTestCases.backend_feature["ddp"],
             f"The {BACKEND} backend does not support DistributedDataParallel",
         )
-        def test_ddp_broadcast_buffer_via_hook(self):
+        def test_ddp_broadcast_buffer_via_hook(self, device):
             # test that _distributed_broadcast_coalesced via registered hook is
             # equivalent to DDP's default broadcast coalesced.
             rank = self.rank
             torch.accelerator.set_device_index(rank)
             torch.manual_seed(rank)
+            self._acc_mod.manual_seed(rank)
 
             def buffer_comm_hook(ddp, named_buffers):
                 # named_buffers is a Dict[str, Tensor] representing a mapping
@@ -9365,7 +9365,7 @@ class DistributedTest:
             BACKEND not in DistTestCases.backend_feature["ddp"],
             f"The {BACKEND} backend does not support DistributedDataParallel",
         )
-        def test_ddp_remove_autograd_hooks(self):
+        def test_ddp_remove_autograd_hooks(self, device):
             class SimulateError(torch.autograd.Function):
                 @staticmethod
                 def forward(ctx, input):
@@ -9423,7 +9423,7 @@ class DistributedTest:
         @unittest.skip(
             "Test is failing, tracking issue at https://github.com/pytorch/pytorch/issues/102751"
         )
-        def test_ddp_has_finalized(self):
+        def test_ddp_has_finalized(self, device):
             @dataclass
             class MyClass:
                 obj: torch.Tensor
@@ -9670,10 +9670,11 @@ class DistributedTest:
             BACKEND not in DistTestCases.backend_feature["ddp"],
             f"The {BACKEND} backend does not support DistributedDataParallel",
         )
-        def test_ddp_broadcast_buffer(self):
+        def test_ddp_broadcast_buffer(self, device):
             rank = self.rank
             torch.accelerator.set_device_index(rank)
             torch.manual_seed(rank)
+            self._acc_mod.manual_seed(rank)
 
             class NetWithBuffers(nn.Module):
                 def __init__(self) -> None:
@@ -9712,11 +9713,11 @@ class DistributedTest:
             BACKEND not in DistTestCases.backend_feature["ddp"],
             f"The {BACKEND} backend does not support DistributedDataParallel",
         )
-        def test_ddp_join_respects_forward_sync_buffers_false(self):
+        def test_ddp_join_respects_forward_sync_buffers_false(self, device):
             rank = self.rank
             torch.accelerator.set_device_index(rank)
             torch.manual_seed(rank + 42)
-            torch.get_device_module(device_type).manual_seed(rank + 42)
+            self._acc_mod.manual_seed(rank + 42)
 
             class NetWithBuffers(nn.Module):
                 def __init__(self):
@@ -9727,7 +9728,7 @@ class DistributedTest:
                 def forward(self, x):
                     return self.fc(x) + self.rank_local
 
-            model = NetWithBuffers().to(f"{device_type}:{rank}")
+            model = NetWithBuffers().to(rank)
             ddp = torch.nn.parallel.DistributedDataParallel(
                 model,
                 device_ids=[rank],
@@ -9740,7 +9741,7 @@ class DistributedTest:
             num_iters = rank + 1
             with ddp.join():
                 for _ in range(num_iters):
-                    inp = torch.randn(2, 10, device=f"{device_type}:{rank}")
+                    inp = torch.randn(2, 10, device=self.rank_to_device(self._acc_type))
                     ddp(inp).sum().backward()
 
             buf_after = ddp.module.rank_local.detach().clone()
@@ -9753,11 +9754,11 @@ class DistributedTest:
             BACKEND not in DistTestCases.backend_feature["ddp"],
             f"The {BACKEND} backend does not support DistributedDataParallel",
         )
-        def test_ddp_init_sync_buffers_with_forward_sync_buffers_false(self):
+        def test_ddp_init_sync_buffers_with_forward_sync_buffers_false(self, device):
             rank = self.rank
             torch.accelerator.set_device_index(rank)
             torch.manual_seed(rank)
-            torch.get_device_module(device_type).manual_seed(rank)
+            self._acc_mod.manual_seed(rank)
 
             class NetWithBuffers(nn.Module):
                 def __init__(self):
@@ -9768,7 +9769,7 @@ class DistributedTest:
                 def forward(self, x):
                     return self.a(x) + self.frozen_coeff
 
-            model = NetWithBuffers().to(f"{device_type}:{rank}")
+            model = NetWithBuffers().to(rank)
             model_ddp = torch.nn.parallel.DistributedDataParallel(
                 model,
                 device_ids=[rank],
@@ -9786,7 +9787,7 @@ class DistributedTest:
 
             if rank == 0:
                 model_ddp.module.frozen_coeff += 1
-            inp = torch.randn(2, 10, device=f"{device_type}:{rank}")
+            inp = torch.randn(2, 10, device=self.rank_to_device(self._acc_type))
             model_ddp(inp).sum().backward()
 
             bufs = [
@@ -9803,7 +9804,7 @@ class DistributedTest:
             BACKEND not in DistTestCases.backend_feature["ddp"],
             f"The {BACKEND} backend does not support DistributedDataParallel",
         )
-        def test_ddp_broadcast_buffers_deprecation_warning(self):
+        def test_ddp_broadcast_buffers_deprecation_warning(self, device):
             rank = self.rank
             torch.accelerator.set_device_index(rank)
 
@@ -9819,7 +9820,7 @@ class DistributedTest:
 
             # Passing broadcast_buffers (True or False) should warn.
             for val in (True, False):
-                model = nn.Linear(10, 10).to(f"{device_type}:{rank}")
+                model = nn.Linear(10, 10).to(rank)
                 with warnings.catch_warnings(record=True) as caught:
                     warnings.simplefilter("always")
                     torch.nn.parallel.DistributedDataParallel(
@@ -9831,7 +9832,7 @@ class DistributedTest:
 
             # Both specified: forward_sync_buffers takes precedence, warning fires.
             for bb, fsb in ((False, True), (True, False)):
-                model = nn.Linear(10, 10).to(f"{device_type}:{rank}")
+                model = nn.Linear(10, 10).to(rank)
                 with warnings.catch_warnings(record=True) as caught:
                     warnings.simplefilter("always")
                     ddp = torch.nn.parallel.DistributedDataParallel(
@@ -9845,7 +9846,7 @@ class DistributedTest:
 
             # Default (no broadcast_buffers) and forward_sync_buffers only: no warning.
             for kwargs in ({}, {"forward_sync_buffers": False}):
-                model = nn.Linear(10, 10).to(f"{device_type}:{rank}")
+                model = nn.Linear(10, 10).to(rank)
                 with warnings.catch_warnings(record=True) as caught:
                     warnings.simplefilter("always")
                     torch.nn.parallel.DistributedDataParallel(
@@ -9861,7 +9862,7 @@ class DistributedTest:
             BACKEND != "nccl" and BACKEND != "gloo",
             "Only Nccl & Gloo backend support DistributedDataParallel",
         )
-        def test_static_graph_multi_forward(self):
+        def test_static_graph_multi_forward(self, device):
             class Net(nn.Module):
                 def __init__(self) -> None:
                     super().__init__()
@@ -9878,7 +9879,7 @@ class DistributedTest:
             model = torch.nn.parallel.DistributedDataParallel(
                 model, device_ids=[self.rank], static_graph=True
             )
-            inp = torch.ones(2, 10, device=device_type)
+            inp = torch.ones(2, 10, device=self.rank_to_device(self._acc_type))
             for _ in range(3):
                 model.zero_grad()
                 local_model.zero_grad()
@@ -9916,7 +9917,7 @@ class DistributedTest:
             BACKEND != "nccl" and BACKEND != "gloo" and BACKEND != "xccl",
             "Only Nccl, XCCL & Gloo backend support DistributedDataParallel",
         )
-        def test_sync_bn_logged(self):
+        def test_sync_bn_logged(self, device):
             model = BatchNormNet()
             rank = self.rank
             # single gpu training setup
@@ -9942,7 +9943,7 @@ class DistributedTest:
             BACKEND not in DistTestCases.backend_feature["ddp"],
             f"The {BACKEND} backend does not support DistributedDataParallel",
         )
-        def test_stateless_api_with_ddp(self):
+        def test_stateless_api_with_ddp(self, device):
             class MockModule(torch.nn.Module):
                 def __init__(self) -> None:
                     super().__init__()
@@ -9989,7 +9990,7 @@ class DistributedTest:
 
         @require_backend_is_available(DistTestCases.backend_feature["gpu"])
         @skip_if_lt_x_gpu(2)
-        def test_ddp_forward_backward_hook(self):
+        def test_ddp_forward_backward_hook(self, device):
             class DummyTestModel(nn.Module):
                 def __init__(self) -> None:
                     super().__init__()
@@ -10034,7 +10035,7 @@ class DistributedTest:
             f"The {BACKEND} backend does not support DDP communication hook on GPU/XPU devices",
         )
         @skip_if_lt_x_gpu(int(os.environ["WORLD_SIZE"]))
-        def test_ddp_hook_pickling_powerSGD(self):
+        def test_ddp_hook_pickling_powerSGD(self, device):
             hook = powerSGD.powerSGD_hook
             powersgd_state = powerSGD.PowerSGDState(
                 process_group=None,
@@ -10045,7 +10046,7 @@ class DistributedTest:
 
         @require_backend_is_available(DistTestCases.backend_feature["gpu"])
         @skip_if_lt_x_gpu(2)
-        def test_ddp_device_mesh_initialization(self):
+        def test_ddp_device_mesh_initialization(self, device):
             """
             Test DDP with device_mesh initialization.
             """
@@ -10053,12 +10054,12 @@ class DistributedTest:
 
             from torch.distributed.device_mesh import init_device_mesh
 
-            device_mesh = init_device_mesh(device_type, (world_size,))
+            device_mesh = init_device_mesh(self._acc_type, (world_size,))
 
             pg = _get_default_group()
 
             torch.accelerator.set_device_index(self.rank)
-            model = TwoLinLayerNet().to(device_type)
+            model = TwoLinLayerNet().to()
             ddp_model = torch.nn.parallel.DistributedDataParallel(
                 model, device_mesh=device_mesh
             )
@@ -10075,7 +10076,7 @@ class DistributedTest:
             with self.assertRaisesRegex(
                 RuntimeError, "Only 1D device mesh is supported,"
             ):
-                device_mesh = init_device_mesh(device_type, (2, world_size // 2))
+                device_mesh = init_device_mesh(self._acc_type, (2, world_size // 2))
                 ddp_model = torch.nn.parallel.DistributedDataParallel(
                     model, device_mesh=device_mesh
                 )
@@ -10087,7 +10088,7 @@ class DistributedTest:
             BACKEND not in DistTestCases.backend_feature["ddp"],
             f"The {BACKEND} backend does not support DistributedDataParallel",
         )
-        def test_ddp_compile_static_graph(self):
+        def test_ddp_compile_static_graph(self, device):
             "Tests that DDP works with torch compile when static_graph=True"
             model = torch.nn.Linear(10, 10).to(self.rank)
             model_clone = copy.deepcopy(model)
@@ -10119,7 +10120,7 @@ class DistributedTest:
             BACKEND not in DistTestCases.backend_feature["ddp"],
             f"The {BACKEND} backend does not support DistributedDataParallel",
         )
-        def test_ddp_sink_noclone(self):
+        def test_ddp_sink_noclone(self, device):
             "Tests that we can configure DDP to avoid clone"
 
             class OpPatcher(TorchDispatchMode):
@@ -10127,7 +10128,7 @@ class DistributedTest:
                     func_packet = func._overloadpacket
                     if func_packet == torch.ops.aten.clone:
                         raise RuntimeError("clone encountered!")
-                    kwargs = kwargs if kwargs else {}
+                    kwargs = kwargs or {}
                     return func(*args, **kwargs)
 
             class MyModel(torch.nn.Module):
@@ -10152,7 +10153,7 @@ class DistributedTest:
 
         @require_backend_is_available(DistTestCases.backend_feature["gpu"])
         @skip_if_lt_x_gpu(2)
-        def test_skip_all_reduce_unused_parameters(self):
+        def test_skip_all_reduce_unused_parameters(self, device):
             base_model = self._test_skip_all_reduce_unused_parameters(
                 find_unused_parameters=True, static_graph=False
             )
