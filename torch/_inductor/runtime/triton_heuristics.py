@@ -986,17 +986,6 @@ class CachingAutotuner(KernelInterface):
         reload_kernel: Callable[[], CachingAutotuner] | None = None,
         static_triton_bundle_key: str | None = None,
     ):
-        if self.inductor_meta.get("compile_on_first_launch", False):
-            # The int64 version of a dual kernel compiles here, in this process, on
-            # its first launch, not in a compile worker: point Triton at the ptxas
-            # and libdevice the workers use.
-            from .compile_tasks import (
-                _set_triton_libdevice_path,
-                _set_triton_ptxas_path,
-            )
-
-            _set_triton_ptxas_path()
-            _set_triton_libdevice_path()
         if warm_cache_only:
             try:
                 self._precompile_worker()
@@ -1063,6 +1052,22 @@ class CachingAutotuner(KernelInterface):
             raise AssertionError("launchers already populated before precompile")
         if not self.configs:
             raise NoTritonConfigsError("No triton configs are available")
+        if self.inductor_meta.get("compile_on_first_launch", False):
+            # The int64 version of a dual kernel compiles here, in this process, on
+            # its first launch, not in a compile worker: point Triton at the ptxas and
+            # libdevice the workers use. Only once compiling is allowed, since this sets
+            # process-wide environment variables, and under the kernel's lock (taken by
+            # precompile, which is the only caller for such a kernel).
+            from torch.compiler._no_compile import check_compilation_allowed
+
+            from .compile_tasks import (
+                _set_triton_libdevice_path,
+                _set_triton_ptxas_path,
+            )
+
+            check_compilation_allowed("Triton kernel compilation")
+            _set_triton_ptxas_path()
+            _set_triton_libdevice_path()
 
         compile_results = []
         exc_msg = ""

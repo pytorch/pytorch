@@ -2595,12 +2595,25 @@ class Kernel(CodeGen, Generic[CSEVariableType]):
         """Whether the Triton backend compiles this kernel on its first launch rather
         than with the rest of the graph's kernels. True for the int64 version of a
         dual kernel: it only runs once a size passes int32, which most graphs never
-        see, so compiling it up front would only add compile time. Not with
-        triton.autotune_at_compile_time (precompile capture, AOTInductor): that
-        output is meant to need no compilation when it runs."""
+        see, so compiling it up front would only add compile time.
+
+        Not when the output is meant to need no compilation when it runs:
+        - a compile saved into an artifact (torch._functorch.config.
+          bundled_autograd_cache: precompile capture, torch.compile's AOT compile,
+          standalone_compile with aot). The artifact ships the kernels its compile
+          compiled, and a kernel compiled on its first launch, even during the
+          capture, is not one of them. That config is part of the FX graph cache key
+          (FxGraphHashDetails.precompile_enabled), so a cached compile whose int64
+          version was left for its first launch is not reused for an artifact.
+          Precompile capture can leave triton.autotune_at_compile_time off (when
+          incremental autotuning tunes kernels at replay), so the check below does
+          not cover it.
+        - triton.autotune_at_compile_time (AOTInductor, precompile capture), which
+          compiles every kernel with the graph."""
         return (
             self.dual_index_dtype_version == "i64"
             and not config.triton.autotune_at_compile_time
+            and not torch._functorch.config.bundled_autograd_cache
         )
 
     @contextlib.contextmanager
