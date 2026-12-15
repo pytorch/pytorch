@@ -41,6 +41,7 @@ from torch.testing._internal.common_utils import (
     skipIfTorchDynamo,
 )
 from torch.testing._internal.common_device_type import (
+    _has_sufficient_memory,
     expectedFailureMeta, instantiate_device_type_tests, deviceCountAtLeast,
     largeTensorTest, precisionOverride, dtypes, skipCPUIf, skipCUDAIf, skipXPU, dtypesIfCUDA,
     dtypesIfCPU, skipMeta, onlyAccelerator, expectedFailureXLA
@@ -2617,9 +2618,14 @@ class TestTensorCreation(TestCase):
         # values wrap mod 2**32. N = 2**32 + 3 is used so that the expected
         # tail [0, 1, 2] differs from unwritten (zero) memory.
         for bigint in (2 ** 32 + 3, 2 ** 33 + 1):
-            torch.accelerator.empty_cache()
-            free, _ = torch.accelerator.get_memory_info(device)
-            if free < bigint * 4 + (3 << 30):
+            required_memory = bigint * 4 + (3 << 30)
+            if self.device_type == 'cuda':
+                has_memory = _has_sufficient_memory(device, required_memory)
+            else:
+                torch.accelerator.empty_cache()
+                free, _ = torch.accelerator.get_memory_info(device)
+                has_memory = free >= required_memory
+            if not has_memory:
                 continue
             t = torch.arange(bigint, dtype=torch.int32, device=device)
             self.assertEqual(t.numel(), bigint)
