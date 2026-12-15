@@ -1313,8 +1313,7 @@ for backend_name, device_type in FR_HOOK_BACKENDS:
 
 
 class DebugInfoWriterFileTest(MultiProcessTestCase):
-    """Filesystem behavior of DebugInfoWriter; each test runs in an isolated process
-    because DebugInfoWriter caches a process-global writer singleton."""
+    """Isolated-process filesystem tests for the process-global DebugInfoWriter."""
 
     @property
     def world_size(self):
@@ -1339,77 +1338,66 @@ class DebugInfoWriterFileTest(MultiProcessTestCase):
         except OSError:
             pass
 
-    def _dump_file_name(self):
-        return os.environ["TORCH_FR_DUMP_TEMP_FILE"] + str(self.rank)
-
     def _init_fake_hook(self):
-        dist.init_process_group(
-            "fake",
-            world_size=1,
-            rank=0,
-            store=FakeStore(),
-            timeout=timedelta(seconds=60),
-        )
-        pg = dist.group.WORLD
-        return FlightRecorderHook.attach(pg, [0])
+        dist.init_process_group("fake", world_size=1, rank=0, store=FakeStore())
+        return FlightRecorderHook.attach(dist.group.WORLD, [0])
 
     def test_restart_dumps_to_its_own_file(self):
-        # A torchelastic restart must not overwrite the first attempt's dump.
         hook = self._init_fake_hook()
         dist.all_reduce(torch.ones(4))
         with mock.patch.dict(os.environ, {"TORCHELASTIC_RESTART_COUNT": "2"}):
             torch._C._distributed_c10d._dump_fr_trace_file(0, backend="fake")
         prefix = os.environ["TORCH_FR_DUMP_TEMP_FILE"]
         restart_file = os.path.join(
-            os.path.dirname(prefix),
-            f"restart2.{os.path.basename(prefix)}0",
+            os.path.dirname(prefix), f"restart2.{os.path.basename(prefix)}0"
         )
         with open(restart_file, "rb") as f:
             self.assertIn("entries", pickle.load(f))
-        self.assertFalse(os.path.exists(self._dump_file_name()))
+        self.assertFalse(os.path.exists(prefix + "0"))
         hook.remove()
 
-    def test_dump_replaces_the_file_whole(self):
+    def test_atomic_replace_failure_and_symlink_writes(self):
         hook = self._init_fake_hook()
         t = torch.ones(4)
         dist.all_reduce(t)
         dump = torch._C._distributed_c10d._dump_fr_trace_file
+        path = os.environ["TORCH_FR_DUMP_TEMP_FILE"] + "0"
+        dirname, basename = os.path.split(path)
+
+        # Failed temp-file write preserves the previous dump intact.
+        with open(path, "wb") as f:
+            f.write(b"previous")
+        blocker = os.path.join(dirname, f".{basename}.{os.getpid()}.0.tmp")
+        os.mkdir(blocker)
+        dump(0, backend="fake")
+        with open(path, "rb") as f:
+            self.assertEqual(f.read(), b"previous")
+        if os.path.isdir(blocker):
+            os.rmdir(blocker)
+
+        # Successful dumps atomically replace the target and leave no .tmp files.
         dump(0, backend="fake")
         dist.broadcast(t, src=0)
         dump(0, backend="fake")
-        with open(self._dump_file_name(), "rb") as f:
+        with open(path, "rb") as f:
             names = [e["profiling_name"] for e in pickle.load(f)["entries"]]
         self.assertIn("fake:broadcast", names)
-        dirname, basename = os.path.split(self._dump_file_name())
         self.assertEqual(
             [n for n in os.listdir(dirname) if n.startswith(f".{basename}.")], []
         )
-        hook.remove()
 
-    def test_failed_dump_keeps_the_previous_one(self):
-        hook = self._init_fake_hook()
-        dist.all_reduce(torch.ones(4))
-        with open(self._dump_file_name(), "wb") as f:
-            f.write(b"previous")
-        dirname, basename = os.path.split(self._dump_file_name())
-        os.mkdir(os.path.join(dirname, f".{basename}.{os.getpid()}.0.tmp"))
-        torch._C._distributed_c10d._dump_fr_trace_file(0, backend="fake")
-        with open(self._dump_file_name(), "rb") as f:
-            self.assertEqual(f.read(), b"previous")
-        hook.remove()
-
-    def test_dump_through_a_symlink_keeps_it(self):
-        hook = self._init_fake_hook()
-        dist.all_reduce(torch.ones(4))
-        real = self._dump_file_name() + ".real"
+        # Writing through a symlink updates the target while keeping the symlink.
+        os.remove(path)
+        real = path + ".real"
         with open(real, "wb"):
             pass
         try:
-            os.symlink(real, self._dump_file_name())
+            os.symlink(real, path)
         except (OSError, NotImplementedError):
+            hook.remove()
             self.skipTest("symlinks unavailable")
-        torch._C._distributed_c10d._dump_fr_trace_file(0, backend="fake")
-        self.assertTrue(os.path.islink(self._dump_file_name()))
+        dump(0, backend="fake")
+        self.assertTrue(os.path.islink(path))
         with open(real, "rb") as f:
             self.assertIn("entries", pickle.load(f))
         hook.remove()
