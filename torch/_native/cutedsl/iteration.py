@@ -1,10 +1,24 @@
+from collections.abc import Sequence
 from typing import Any
 
 import cutlass
 import cutlass.cute as cute
 
+import torch
 
-ITERATION_DIMS = 32
+from .config import ITERATION_DIMS
+
+
+def iteration_view(
+    tensor: torch.Tensor, shape: Sequence[int], strides: Sequence[int], dimensions: int
+) -> torch.Tensor:
+    """Pad a TI operand's fastest-dimension-first geometry for a kernel descriptor."""
+    padding = dimensions - len(shape)
+    if padding < 0:
+        raise ValueError(f"iterator has {len(shape)} dimensions, limit is {dimensions}")
+    return tensor.as_strided(
+        tuple(shape) + (1,) * padding, tuple(strides) + (0,) * padding
+    )
 
 
 @cute.jit
@@ -16,6 +30,7 @@ def iteration_offsets(
     offsets: list[cutlass.Int32],
     axis: cutlass.Constexpr = 0,
 ) -> list[cutlass.Int32]:
+    # Native TI chunks bound element offsets to signed 32 bits.
     if axis < rank:
         coord = index
         if cutlass.const_expr(axis + 1 < ITERATION_DIMS):

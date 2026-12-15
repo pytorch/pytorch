@@ -381,3 +381,6 @@ OPINFO_RESTRICT_TO_DSL=triton pytest -sv test/test_binary_ufuncs.py
 ```
 
 This will test all triton-based binary operators.
+
+The private `TORCH_NATIVE_POINTWISE_TESTING=1` switch enables SM100/SM103 pointwise
+JIT/AOT testing. Set it before importing PyTorch; production admission remains SM107.

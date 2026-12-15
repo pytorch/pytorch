@@ -27,6 +27,7 @@ from torch.testing._internal.common_device_type import (
     expectedFailureMeta,
     instantiate_device_type_tests,
     onlyAccelerator,
+    onlyCUDA,
     OpDTypes,
     ops,
     precisionOverride,
@@ -69,6 +70,7 @@ from torch.testing._internal.common_utils import (
     set_default_dtype,
     skipIfTorchDynamo,
     slowTest,
+    subtest,
     TEST_SCIPY,
     TEST_WITH_TORCHDYNAMO,
     TestCase,
@@ -1517,18 +1519,21 @@ class TestBinaryUfuncsDevice(TestCase):
     @onlyAccelerator
     @dtypes(torch.float, torch.bfloat16)
     @dtypesIfCUDA(torch.float16, torch.bfloat16, torch.float32, torch.float64)
-    @parametrize("host", (False, True))
+    @parametrize("host", (False, subtest(True, decorators=[onlyCUDA])))
     @parametrize("explicit_mode", (False, True))
+    @parametrize("edges", (False, subtest(True, decorators=[onlyCUDA])))
     def test_division_by_scalar(
-        self, device: str, dtype: torch.dtype, host: bool, explicit_mode: bool
+        self,
+        device: str,
+        dtype: torch.dtype,
+        host: bool,
+        explicit_mode: bool,
+        edges: bool,
     ) -> None:
-        cuda = torch.device(device).type == "cuda"
-        if host and not cuda:
-            self.skipTest("CPU scalar reciprocal optimization is CUDA-specific")
         num = torch.rand(1024, device=device, dtype=dtype)
         denom = [d.item() for d in torch.logspace(-4, 4, steps=20)]
-        if cuda:
-            denom += [1.0001234, 16777217, 0.0, -0.0, math.inf, -math.inf, math.nan]
+        if edges:
+            denom = [1.0001234, 16777217, 0.0, -0.0, math.inf, -math.inf, math.nan]
         divide = (
             partial(torch.div, rounding_mode=None)
             if explicit_mode

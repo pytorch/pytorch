@@ -9,6 +9,10 @@ CuTeDSL pointwise, copy/factory and RNG JIT overrides register at import with
 supported dependencies and versions. Eligible Rubin (SM107) calls use them by default;
 floating-point results may differ from ATen within operator tolerances.
 
+When embedded, pointwise AOT serves FP32/BF16 arithmetic and copies, and FP32 RNG,
+on Rubin without the CuTeDSL runtime. Scalar math matches JIT.
+The private process-start TORCH_NATIVE_POINTWISE_TESTING=1 switch also admits SM100/SM103.
+
 DSL, operation and dispatch-key controls filter conditional registered overrides,
 including native implementations; embedded AOT and unconditional implementations
 are unaffected.
@@ -186,7 +190,7 @@ class DSLController:
     @contextmanager
     def disabled(self):
         r"""Temporarily disable this DSL's conditional overrides
-        and all optional native AOT."""
+        and all optional native AOT; unconditional implementations stay active."""
         from torch import _native
 
         original_state = self.enabled
@@ -252,7 +256,7 @@ class PythonNativeModule(PropModule):
         """Disable specific operations across all DSLs.
 
         Args:
-            *op_symbols (str): Names of operations to disable.
+            *op_symbols (str): Exact overload-qualified symbols, such as ``add.Tensor``.
 
         Example::
 
@@ -268,7 +272,7 @@ class PythonNativeModule(PropModule):
         """Re-enable specific operations across all DSLs.
 
         Args:
-            *op_symbols (str): Names of operations to re-enable.
+            *op_symbols (str): Exact overload-qualified symbols, such as ``add.Tensor``.
 
         Example::
 
@@ -313,7 +317,7 @@ class PythonNativeModule(PropModule):
         """Context manager to temporarily disable operations.
 
         Args:
-            *op_symbols (str): Names of operations to temporarily disable.
+            *op_symbols (str): Exact overload-qualified symbols, such as ``add.Tensor``.
 
         Example::
 

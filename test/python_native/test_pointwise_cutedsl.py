@@ -6,11 +6,9 @@ from typing import Any, TYPE_CHECKING
 
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
     from contextlib import AbstractContextManager
 
 import math
-import re
 import unittest
 
 import torch
@@ -82,6 +80,15 @@ def _packed_transpose_reference(
 @skipIfNoCuteDSL
 class TestCuTeDSLTranspose(TestCase):
     hw_classification = HardwareClassification.CUDA
+
+    def setUp(self) -> None:
+        super().setUp()
+        enable_pointwise_test_device(self)
+        if (
+            torch.cuda.get_device_capability()
+            not in _CFG.POINTWISE_OVERRIDE_CAPABILITIES
+        ):
+            self.skipTest("pointwise kernels require a supported architecture")
 
     @parametrize("normalize", (False, True))
     def test_transpose_payload_block_ownership(
@@ -178,11 +185,6 @@ class TestCuTeDSLPointwise(TestCase):
             not in _CFG.POINTWISE_OVERRIDE_CAPABILITIES
         ):
             self.skipTest("pointwise overrides require a supported architecture")
-
-    def _check_transpose_shell_error(self, device: str, dtype: torch.dtype) -> None:
-        src = _random_bits((5, 3), dtype, device=device).t()
-        target = torch.empty(src.shape, dtype=dtype, device=device)
-        self._assert_native_error(lambda: target.copy_(src))
 
     def test_transpose_metadata_cache_is_bounded(self, device: str) -> None:
         from torch._native.cutedsl.config import POINTWISE_HOST_CACHE_LIMIT
@@ -284,13 +286,6 @@ class TestCuTeDSLPointwise(TestCase):
                 actual[-1] &= mask
                 ref[-1] &= mask
             self.assertEqual(actual, ref)
-
-    def _assert_native_error(self, call: Callable[[], torch.Tensor]) -> None:
-        with _disabled(), self.assertRaises(RuntimeError) as native_error:
-            call()
-        message = str(native_error.exception).split("\nException raised from ", 1)[0]
-        with self.assertRaisesRegex(RuntimeError, re.escape(message)):
-            call()
 
 
 instantiate_device_type_tests(TestCuTeDSLTranspose, globals(), only_for=("cuda",))
