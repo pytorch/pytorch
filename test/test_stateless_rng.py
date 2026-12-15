@@ -602,6 +602,29 @@ class TestStatelessRNGDistribution(TestCase):
 
     @parametrize("gen_fn_name", ["normal", "uniform"])
     @dtypes(*all_floating_dtypes)
+    def test_like(self, device, dtype, gen_fn_name):
+        key = random.key(42, device=device)
+        like_fn = getattr(random, gen_fn_name + "_like")
+        b1, b2 = bound_test_values[gen_fn_name][0]
+        kw = {b1: 1.0, b2: 2.0}
+        expected = self._gen(gen_fn_name, key, (2, 3, 4, 5), dtype=dtype, **kw)
+        x = torch.empty(2, 3, 4, 5, dtype=dtype, device=device)
+        cl = x.to(memory_format=torch.channels_last)
+        for inp in (x, cl, x.mT):
+            out = like_fn(key, inp, **kw)
+            self.assertEqual(out.stride(), inp.stride())
+            ref = self._gen(gen_fn_name, key, inp.shape, dtype=dtype, **kw)
+            self.assertEqual(out, ref)
+        out = like_fn(key, cl, memory_format=torch.contiguous_format, **kw)
+        self.assertTrue(out.is_contiguous())
+        self.assertEqual(out, expected)
+        out = like_fn(key, x.int(), dtype=dtype, **kw)
+        self.assertEqual(out, expected)
+        out = like_fn(key, x.to("meta"), device=device, **kw)
+        self.assertEqual(out, expected)
+
+    @parametrize("gen_fn_name", ["normal", "uniform"])
+    @dtypes(*all_floating_dtypes)
     def test_empty_output(self, device, dtype, gen_fn_name):
         key = random.key(42, device=device)
         result = self._gen(gen_fn_name, key, (0,), dtype=dtype)
@@ -1363,6 +1386,23 @@ class TestStatelessRNGInteger(TestCase):
         self.assertEqual(result.shape, (100,))
         self.assertEqual(result.dtype, dtype)
         self.assertEqual(result.device, torch.device(device))
+
+    @parametrize("dtype", all_int_dtypes)
+    def test_like(self, device, dtype):
+        key = random.key(42, device=device)
+        x = torch.empty(2, 3, 4, 5, dtype=dtype, device=device)
+        for inp in (x, x.to(memory_format=torch.channels_last), x.mT):
+            out = random.randint_like(key, inp, low=1, high=10)
+            self.assertEqual(out.stride(), inp.stride())
+            expected = random.randint(key, inp.shape, low=1, high=10, dtype=dtype)
+            self.assertEqual(out, expected)
+        expected = random.randint(key, x.shape, low=None, high=None, dtype=dtype)
+        out = random.randint_like(key, x.float(), low=None, high=None, dtype=dtype)
+        self.assertEqual(out, expected)
+        expected = random.bits(key, x.mT.shape, dtype=dtype)
+        self.assertEqual(random.bits_like(key, x.mT), expected)
+        with self.assertRaisesRegex(RuntimeError, "_philox_randint_"):
+            random.randint_like(key, x.float(), high=10)
 
     def test_shape_forms_and_kw_only_bounds(self, device):
         # Shape may be splatted or passed as a sequence; bounds are keyword-only
