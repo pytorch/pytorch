@@ -15207,6 +15207,7 @@ def forward(self, x, b_t, y):
 
     def test_export_autocast_casts_inputs(self):
         _check_export_autocast_casts_inputs(self, "cpu")
+
     def test_export_nested_autocast_dtypes(self):
         class Model(torch.nn.Module):
             def __init__(self):
@@ -20167,6 +20168,8 @@ class TestExportAssociativeScan(TorchTestCase):
 
     @testing.expectedFailureCppRuntime
     def test_export_associative_scan_symbol_dim(self, device):
+        if not has_triton_for_device(device):
+            self.skipTest(f"requires Triton on {device}")
         combine_mode = "pointwise"
 
         dim1 = torch.export.Dim("dim0", min=5, max=15)
@@ -20190,6 +20193,8 @@ class TestExportAssociativeScan(TorchTestCase):
 
     @testing.expectedFailureCppRuntime
     def test_export_associative_scan_symbol_scandim(self, device):
+        if not has_triton_for_device(device):
+            self.skipTest(f"requires Triton on {device}")
         combine_mode = "pointwise"
 
         dim1 = torch.export.Dim("dim0", min=5, max=15)
@@ -20212,6 +20217,8 @@ class TestExportAssociativeScan(TorchTestCase):
         self.assertTrue(torch.allclose(ep.module()(xs), module_out))
 
     def test_export_associative_scan_lifted_buffers(self, device):
+        if not has_triton_for_device(device):
+            self.skipTest(f"requires Triton on {device}")
         if "cpp_runtime_nonstrict" in self.id():
             self.skipTest("TODO Unexpected success in OSS but not in fbcode.")
 
