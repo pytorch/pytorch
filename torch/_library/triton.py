@@ -4,8 +4,9 @@ import functools
 import inspect
 import logging
 import threading
-from collections.abc import Callable, Generator, Iterable
-from typing import Any
+from collections.abc import Callable, Generator, Iterable, Mapping
+from types import MappingProxyType
+from typing import Any, NamedTuple
 
 from torch.utils._exposed_in import exposed_in
 
@@ -20,6 +21,89 @@ triton_ops_to_kernels: dict[str, list[object]] = {}
 
 def get_triton_kernels_for_op(name: str) -> list[object]:
     return triton_ops_to_kernels.get(name, [])
+
+
+class _TritonKernelReferences(ast.NodeVisitor):
+    def __init__(self) -> None:
+        self.triton_kernels: list[Any] = []
+        # track local variable assignments: var_name -> list of RHS expressions
+        self.assignments: dict[str, list[ast.expr]] = {}
+        # track function calls
+        self.called_functions: list[str] = []
+        # track return statement expressions
+        self.return_exprs: list[ast.expr] = []
+
+    def visit_Assign(self, node: ast.Assign) -> None:
+        for target in node.targets:
+            if isinstance(target, ast.Name):
+                self.assignments.setdefault(target.id, []).append(node.value)
+        self.generic_visit(node)
+
+    def visit_Return(self, node: ast.Return) -> None:
+        if node.value is not None:
+            self.return_exprs.append(node.value)
+        self.generic_visit(node)
+
+    def visit_Call(self, node: ast.Call) -> None:
+        triton_func_names = ("capture_triton", "wrap_triton")
+        if isinstance(node.func, ast.Attribute):
+            attr = node.func
+            if isinstance(attr.value, ast.Attribute):
+                if (
+                    isinstance(attr.value.value, ast.Name)
+                    and attr.value.value.id == "torch"
+                    and attr.value.attr == "_library"
+                    and attr.attr in triton_func_names
+                ):
+                    if node.args and isinstance(node.args[0], ast.Name):
+                        self.triton_kernels.append(node.args[0].id)
+                elif (
+                    isinstance(attr.value.value, ast.Attribute)
+                    and isinstance(attr.value.value.value, ast.Name)
+                    and attr.value.value.value.id == "torch"
+                    and attr.value.value.attr == "ops"
+                ):
+                    self.called_functions.append(f"{attr.value.attr}::{attr.attr}")
+        # Catch capture_triton, wrap_triton that's been
+        # imported directly
+        elif isinstance(node.func, ast.Name):
+            if node.func.id in triton_func_names:
+                if node.args and isinstance(node.args[0], ast.Name):
+                    self.triton_kernels.append(node.args[0].id)
+            else:
+                # track regular function calls for recursive analysis
+                self.called_functions.append(node.func.id)
+
+        self.generic_visit(node)
+
+
+class _CollectedTritonKernelReferences(NamedTuple):
+    triton_kernels: tuple[Any, ...]
+    assignments: Mapping[str, tuple[ast.expr, ...]]
+    called_functions: tuple[str, ...]
+    return_exprs: tuple[ast.expr, ...]
+
+
+def _collect_triton_kernel_references(source: str) -> _CollectedTritonKernelReferences:
+    from torch._inductor.utils import IndentedBuffer
+
+    buffer = IndentedBuffer()
+    buffer.splice(source, strip=True)
+    collector = _TritonKernelReferences()
+    collector.visit(ast.parse(buffer.getrawvalue()))
+    return _CollectedTritonKernelReferences(
+        triton_kernels=tuple(collector.triton_kernels),
+        assignments=MappingProxyType(
+            {k: tuple(v) for k, v in collector.assignments.items()}
+        ),
+        called_functions=tuple(collector.called_functions),
+        return_exprs=tuple(collector.return_exprs),
+    )
+
+
+_cached_triton_kernel_references = functools.lru_cache(maxsize=512)(
+    _collect_triton_kernel_references
+)
 
 
 def get_inner_triton_kernels(fn: Callable[..., Any]) -> list[object]:
@@ -78,70 +162,10 @@ def get_inner_triton_kernels(fn: Callable[..., Any]) -> list[object]:
         except (OSError, TypeError):
             return []  # Source code not available
 
-        from torch._inductor.utils import IndentedBuffer
-
-        buffer = IndentedBuffer()
-        buffer.splice(source, strip=True)
-        tree = ast.parse(buffer.getrawvalue())
-
-        # Visitor to collect function calls, assignments, and triton kernels
-        class Visitor(ast.NodeVisitor):
-            def __init__(self) -> None:
-                self.triton_kernels: list[Any] = []
-                # track local variable assignments: var_name -> list of RHS expressions
-                self.assignments: dict[str, list[ast.expr]] = {}
-                # track function calls
-                self.called_functions: list[str] = []
-                # track return statement expressions
-                self.return_exprs: list[ast.expr] = []
-
-            def visit_Assign(self, node: ast.Assign) -> None:
-                for target in node.targets:
-                    if isinstance(target, ast.Name):
-                        self.assignments.setdefault(target.id, []).append(node.value)
-                self.generic_visit(node)
-
-            def visit_Return(self, node: ast.Return) -> None:
-                if node.value is not None:
-                    self.return_exprs.append(node.value)
-                self.generic_visit(node)
-
-            def visit_Call(self, node: ast.Call) -> None:
-                triton_func_names = ("capture_triton", "wrap_triton")
-                if isinstance(node.func, ast.Attribute):
-                    attr = node.func
-                    if isinstance(attr.value, ast.Attribute):
-                        if (
-                            isinstance(attr.value.value, ast.Name)
-                            and attr.value.value.id == "torch"
-                            and attr.value.attr == "_library"
-                            and attr.attr in triton_func_names
-                        ):
-                            if node.args and isinstance(node.args[0], ast.Name):
-                                self.triton_kernels.append(node.args[0].id)
-                        elif (
-                            isinstance(attr.value.value, ast.Attribute)
-                            and isinstance(attr.value.value.value, ast.Name)
-                            and attr.value.value.value.id == "torch"
-                            and attr.value.value.attr == "ops"
-                        ):
-                            self.called_functions.append(
-                                f"{attr.value.attr}::{attr.attr}"
-                            )
-                # Catch capture_triton, wrap_triton that's been
-                # imported directly
-                elif isinstance(node.func, ast.Name):
-                    if node.func.id in triton_func_names:
-                        if node.args and isinstance(node.args[0], ast.Name):
-                            self.triton_kernels.append(node.args[0].id)
-                    else:
-                        # track regular function calls for recursive analysis
-                        self.called_functions.append(node.func.id)
-
-                self.generic_visit(node)
-
-        collector = Visitor()
-        collector.visit(tree)
+        if len(source) <= 8192:
+            collector = _cached_triton_kernel_references(source)
+        else:
+            collector = _collect_triton_kernel_references(source)
 
         def extract_names_from_expr(expr: ast.expr) -> list[str]:
             """Extract all Name references from an AST expression."""

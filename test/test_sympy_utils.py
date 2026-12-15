@@ -1540,6 +1540,40 @@ class TestCCodePrinting(TestCase):
         self.assertIn("floor", result)
         self.assertIn("double", result)
 
+    def test_ceildiv_integer_polynomial_content_fastpath(self):
+        from torch.utils._sympy.functions import CeilDiv, FloorDiv
+
+        s0, s1 = sympy.symbols("s0 s1", integer=True, positive=True)
+        # Divisible ZZ polynomials simplify exactly.
+        self.assertEqual(CeilDiv(4 * s0 + 8, 4), s0 + 2)
+        self.assertEqual(CeilDiv(6 * s0 + 9 * s1, 3), 2 * s0 + 3 * s1)
+        # Non-divisible ZZ polynomial lowers via FloorDiv rather than exact division.
+        self.assertEqual(CeilDiv(2 * s0 + 3, 4), FloorDiv(s0 + 3, 2))
+        # Non-ZZ (QQ rational) falls back safely without mis-simplifying.
+        self.assertEqual(
+            CeilDiv(sympy.Rational(3, 2) * s0 + 3, 3),
+            FloorDiv(sympy.Rational(3, 2) * s0 + 5, 3),
+        )
+        # Non-polynomial (FloorDiv) falls back safely.
+        self.assertEqual(CeilDiv(4 * FloorDiv(s0, 2) + 8, 4), FloorDiv(s0, 2) + 2)
+        # Wide Add (>20 symbols, D103876454) bypasses multivariate poly construction.
+        wide_syms = sympy.symbols("w0:30", integer=True, positive=True)
+        wide_expr = sympy.Add(*(4 * s for s in wide_syms))
+        self.assertEqual(CeilDiv(wide_expr, 4), sympy.Add(*wide_syms))
+
+    def test_triton_kernel_references_cache_is_immutable_and_source_keyed(self):
+        from torch._library.triton import _cached_triton_kernel_references
+
+        src_a = "def op_fn(x):\n    k = my_kernel\n    wrap_triton(k)[(1,)](x)\n"
+        src_b = "def op_fn(x):\n    k = other_kernel\n    wrap_triton(k)[(1,)](x)\n"
+        ref_a = _cached_triton_kernel_references(src_a)
+        ref_b = _cached_triton_kernel_references(src_b)
+
+        self.assertIsNot(ref_a, ref_b)
+        self.assertEqual(ref_a.triton_kernels, ("k",))
+        with self.assertRaises(TypeError):
+            ref_a.assignments["k"] = ()  # type: ignore[index]
+
 
 instantiate_parametrized_tests(TestValueRanges)
 instantiate_parametrized_tests(TestSympyInterp)
