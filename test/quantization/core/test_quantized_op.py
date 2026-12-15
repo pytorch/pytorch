@@ -8879,8 +8879,9 @@ class TestQuantizedConv(TestCase):
         # Quantize reference results for comparison
         if qconv_output_dtype is None:
             result_ref = _quantize_fp8e4m3(result_ref, False, Y_scale)[0]
-        else:
-            result_ref = result_ref.to(qconv_output_dtype)
+        # Keep the FP32 reference until after applying the tolerance for BF16.
+        elif fp32_output:
+            result_ref = result_ref.float()
 
         # Calculate the result for PT2E path
         if weight_in_channel_last_format:
@@ -8955,7 +8956,15 @@ class TestQuantizedConv(TestCase):
         if fp32_output or bfloat16_output:
             self.assertTrue(result.dtype == qconv_output_dtype)
 
-        self.assertEqual(result.float(), result_ref.float(), atol=1e-6, rtol=1e-5)
+        if bfloat16_output:
+            # Tiny FP32 accumulation differences can straddle a BF16 midpoint.
+            # Only accept BF16 values reachable within the FP32 tolerance.
+            tol = 1e-6 + 1e-5 * result_ref.abs()
+            lower = (result_ref - tol).bfloat16()
+            upper = (result_ref + tol).bfloat16()
+            self.assertEqual(result, result.clamp(lower, upper), atol=0, rtol=0)
+        else:
+            self.assertEqual(result.float(), result_ref.float(), atol=1e-6, rtol=1e-5)
         if torch.isnan(result).any():
             raise AssertionError("Output result contains NaN values")
 
