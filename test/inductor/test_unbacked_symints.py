@@ -1789,6 +1789,23 @@ class TestUnbackedSymints(InductorTestCase):
         with self.assertRaisesRegex(AssertionError, guard_pat):
             compiled_bm(q4, v4)
 
+        # With unbacked query and key batches, key's batch must match query's unless it
+        # is statically 1: the usual unbacked broadcasting policy, which the backward
+        # also assumes.
+        q9, kv9 = (torch.randn(4, 2, 128, 16, device=device) for _ in range(2))
+        kv1 = torch.randn(1, 2, 128, 16, device=device)
+        for t in (q9, kv9, kv1):
+            torch._dynamo.decorators.mark_unbacked(t, 0, min=1)
+        compiled_kv = torch.compile(
+            lambda x, y: flex_attention(x, y, y, block_mask=bm),
+            backend=make_backend(),
+            fullgraph=True,
+        )
+        expected9 = flex_attention(q9, kv9, kv9, block_mask=bm)
+        self.assertEqual(compiled_kv(q9, kv9), expected9)
+        with self.assertRaisesRegex(AssertionError, guard_pat):
+            compiled_kv(q9, kv1)
+
         # An unbacked key batch that cannot be 1 still has to match a batch-1 value.
         q5, k5 = (torch.randn(4, 2, 16, 16, device=device) for _ in range(2))
         torch._dynamo.decorators.mark_unbacked(q5, 0, min=1)
