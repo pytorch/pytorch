@@ -308,6 +308,101 @@ def is_tensor_partial(spec: DTensorSpec) -> bool:
     return any(p.is_partial() for p in spec.placements)
 
 
+def partial_needs_reduce_for_dtype_cast(
+    reduce_op: str,
+    src_dtype: torch.dtype,
+    target_dtype: torch.dtype | None,
+) -> bool:
+    """Return True when the pending reduce_op must run before the dtype cast.
+
+    That is for any cast to bool, for max/min when a real dtype becomes
+    complex (complex numbers are unordered, so c10d cannot reduce them), for
+    sum/avg when a floating-point dtype becomes a non-floating-point one, and
+    for an integer sum when the target is floating-point, complex or a wider
+    integer (the pieces wrap in the source dtype).
+    """
+    if target_dtype is None or src_dtype == target_dtype:
+        return False
+    if target_dtype == torch.bool:
+        return True
+    if reduce_op in ("max", "min"):
+        return target_dtype.is_complex and not src_dtype.is_complex
+    if src_dtype.is_floating_point:
+        return not target_dtype.is_floating_point
+    if reduce_op != "sum" or src_dtype.is_complex:
+        return False
+    # Integer pieces wrap in src_dtype; only a not-wider integer target wraps alike.
+    return (
+        target_dtype.is_floating_point
+        or target_dtype.is_complex
+        or target_dtype.itemsize > src_dtype.itemsize
+    )
+
+
+def partial_sum_needs_reduce(src_dtype: torch.dtype, dtype: torch.dtype | None) -> bool:
+    """Return True when sum/cumsum(dtype=dtype) must reduce a Partial("sum") input first."""
+    if dtype is None:
+        # Integral inputs are promoted to int64.
+        is_float = src_dtype.is_floating_point or src_dtype.is_complex
+        dtype = src_dtype if is_float else torch.int64
+    return partial_needs_reduce_for_dtype_cast("sum", src_dtype, dtype)
+
+
+def has_empty_shard(spec: DTensorSpec, /, dims: Iterable[int] | None = None) -> bool:
+    """Return True if sharding leaves some rank no elements of a dim in ``dims``.
+
+    Sharding splits a dim like ``torch.chunk``, which can leave trailing ranks
+    empty even when the dim has at least as many elements as there are shards:
+    4 rows on 3 ranks are split 2, 2, 0. Only sharded dims are checked, so an
+    unsharded dim of size 0 does not count. Mesh dims that shard the same tensor
+    dim are applied in the spec's ``shard_order``. Dims that a ``_StridedShard``
+    shards are never reported: for uneven sizes their layout depends on how the
+    DTensor was built, and redistributing them is not reliable. ``dims`` defaults
+    to every dim and may be negative. A size that is not a constant counts as
+    non-empty, so no guard is installed.
+    """
+    shard_order = spec.shard_order
+    if spec.use_strided_shard_as_shard_order:
+        shard_order = DTensorSpec.compute_default_shard_order(spec.placements)
+    dim_set = None if dims is None else set(normalize_dims(list(dims), spec.ndim))
+    for entry in shard_order:
+        size = spec.shape[entry.tensor_dim]
+        static_size = (
+            size.node.maybe_as_int() if isinstance(size, torch.SymInt) else size
+        )
+        if (
+            static_size is None
+            or (dim_set is not None and entry.tensor_dim not in dim_set)
+            or any(
+                isinstance(spec.placements[m], _StridedShard) for m in entry.mesh_dims
+            )
+        ):
+            continue
+        # The sizes the ranks' shards of the dim can have, one mesh dim at a time.
+        # Shard sizes never grow with the rank: if the last rank's shard is
+        # non-empty, all other ranks have the first rank's size, so ranks 0 and
+        # n - 1 have every size; if it is empty, the answer is already known.
+        sizes = {static_size}
+        for mesh_dim in entry.mesh_dims:
+            n = spec.mesh.size(mesh_dim)
+            sizes = {_shard_size(s, n, r) for s in sizes for r in (0, n - 1)}
+            if 0 in sizes:
+                return True
+    return False
+
+
+def _shard_size(size: int, num_shards: int, rank: int) -> int:
+    """The number of elements ``rank`` holds when ``size`` elements are sharded.
+
+    DTensor pads ``size`` to ``num_shards`` chunks of ``ceil(size / num_shards)``
+    elements and drops the padding, so the trailing ranks can get fewer elements
+    or none. Same as ``Shard.local_shard_size_and_offset`` for an int size,
+    without its symbolic-shape handling, which costs more than this whole check.
+    """
+    full = -(-size // num_shards)
+    return max(0, min(full, size - rank * full))
+
+
 def infer_broadcast_dims_map(
     common_shape: torch.Size, input_shape: torch.Size
 ) -> list[int]:
@@ -389,6 +484,16 @@ def generate_redistribute_costs(
     return redistribute_costs
 
 
+def _out_arg_strategies(op_schema: OpSchema) -> list[OpStrategy | None]:
+    """The strategy of each out arg of an out= op, in output order (None if not a DTensor)."""
+    out_args: list[OpStrategy | None] = []
+    for argument in op_schema.op._schema.arguments:
+        if argument.is_out:
+            out_arg = op_schema.kwargs_schema.get(argument.name)
+            out_args.append(out_arg if isinstance(out_arg, OpStrategy) else None)
+    return out_args
+
+
 def expand_to_full_mesh_op_strategy(
     mesh: DeviceMesh,
     op_schema: OpSchema,
@@ -440,7 +545,19 @@ def expand_to_full_mesh_op_strategy(
 
     args_strategy = op_schema.args_strategy
     kwargs_strategy = op_schema.kwargs_strategy
-    input_args_strategy = args_strategy + kwargs_strategy
+    out_args = _out_arg_strategies(op_schema)
+    # An out arg whose output is None in every rule is neither read nor written,
+    # so it is not an input of the strategy.
+    masked_out_args = {
+        id(out_arg)
+        for out_idx, out_arg in enumerate(out_args)
+        if out_arg is not None
+        and single_mesh_dim_strategies
+        and all(rule[out_idx] is None for rule in single_mesh_dim_strategies)
+    }
+    input_args_strategy = args_strategy + tuple(
+        s for s in kwargs_strategy if id(s) not in masked_out_args
+    )
 
     # Propagate use_strided_shard_as_shard_order from inputs so that
     # strategy specs with _StridedShard get the correct flag (and thus
@@ -542,7 +659,8 @@ def expand_to_full_mesh_op_strategy(
         if len(input_specs) != len(input_args_strategy):
             raise AssertionError(
                 f"input_specs({len(input_specs)}) != strategies({len(input_args_strategy)}: "
-                f"{len(args_strategy)} args + {len(kwargs_strategy)} kwargs)"
+                f"{len(args_strategy)} args + {len(kwargs_strategy)} kwargs "
+                f"- {len(masked_out_args)} masked out args)"
             )
 
         # Note [Multi-mesh args]
@@ -606,25 +724,20 @@ def expand_to_full_mesh_op_strategy(
 
         # For out= variant ops, output placement must match each out kwarg's
         # placement. Kwargs are intentionally not redistributed in dispatch.
-        if op_schema.is_out_variant_op():
-            out_arg_idx = 0
-            mismatched_out_arg = False
-            for argument in op_schema.op._schema.arguments:
-                if not argument.is_out:
-                    continue
-                out_arg = op_schema.kwargs_schema.get(argument.name)
-                if isinstance(out_arg, OpStrategy):
-                    output_spec = spec_list[out_arg_idx]
-                    out_arg_spec = out_arg.strategies[0].output_spec
-                    if (
-                        output_spec is None
-                        or output_spec.placements != out_arg_spec.placements
-                    ):
-                        mismatched_out_arg = True
-                        break
-                out_arg_idx += 1
-            if mismatched_out_arg:
+        mismatched_out_arg = False
+        for out_idx, out_arg in enumerate(out_args):
+            if out_arg is None:
                 continue
+            output_spec = spec_list[out_idx]
+            out_arg_spec = out_arg.strategies[0].output_spec
+            if output_spec is None:
+                # A masked output leaves its out arg as is.
+                spec_list[out_idx] = out_arg_spec
+            elif output_spec.placements != out_arg_spec.placements:
+                mismatched_out_arg = True
+                break
+        if mismatched_out_arg:
+            continue
 
         output_specs: tuple[DTensorSpec | None, ...] | DTensorSpec | None
         has_container_output_meta = isinstance(
