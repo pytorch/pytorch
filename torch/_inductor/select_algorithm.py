@@ -4267,12 +4267,9 @@ def rebenchmark_near_ties(
     benchmark_fn: Callable[[list[ChoiceCaller]], dict[ChoiceCaller, float]],
     timings: dict[ChoiceCaller, float],
 ) -> dict[ChoiceCaller, float]:
-    """Re-benchmark the comparison ``prefer_extern_choice`` makes, the fastest
-    ExternKernelCaller against the fastest other choice, when the two are within
-    ``V.choices.extern_choice_preference`` of each other: both run
-    ``config.max_autotune_near_tie_rebenchmark_reps`` more times in alternating
-    order and their timings become the minimum, so one noisy timing doesn't decide
-    the tie."""
+    """Re-benchmark ``prefer_extern_choice``'s comparison (best extern vs best
+    other) when it is within ``V.choices.extern_choice_preference``, keeping each
+    one's min."""
     reps = config.max_autotune_near_tie_rebenchmark_reps
     pref = V.choices.extern_choice_preference(timings)
     if reps <= 0 or not pref > 1.0:

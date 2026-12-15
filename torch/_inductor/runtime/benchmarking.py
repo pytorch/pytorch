@@ -756,8 +756,7 @@ def _rocm_read_flush(buffer: torch.Tensor, passes: int) -> Callable[[], None]:
 
 @functools.cache
 def _sm_clock_khz(device_index: int) -> int:
-    """Peak SM clock of a CUDA device in kHz. torch.cuda._sleep counts cycles and
-    the SM never runs faster than this, so the sleep is at least as long as asked."""
+    """Peak SM clock (kHz), so a torch.cuda._sleep in cycles is never too short."""
     return torch.cuda.get_device_properties(device_index).clock_rate
 
 
@@ -800,9 +799,7 @@ class InductorBenchmarker(TritonBenchmarker):  # noqa: docstring_linter
         return cache_size + _rocm_mall_size(torch.cuda.current_device())
 
     def _pre_start_sleep_ms(self: Self, device_type: str, estimated_ms: float) -> float:
-        """Length of the device-side sleep enqueued between the L2 flush and the start
-        event; see config.benchmark_pre_start_sleep_us. 0 when disabled. Only CUDA,
-        where it is validated; ROCm has torch.cuda._sleep too but is untested."""
+        """See config.benchmark_pre_start_sleep_us; CUDA only (untested on ROCm)."""
         sleep_us = inductor_config.benchmark_pre_start_sleep_us
         if (
             sleep_us <= 0
@@ -989,8 +986,7 @@ class InductorBenchmarker(TritonBenchmarker):  # noqa: docstring_linter
         device_interface.synchronize()
         estimated_timing = self.get_event_pairs_min_timing(event_pairs)
 
-        # adjust `benchmark_iters` to fit in the maximum benchmarking duration,
-        # counting the pre-start sleep
+        # adjust `benchmark_iters` to fit in the maximum benchmarking duration
         benchmark_sleep_ms = self._pre_start_sleep_ms(device_type, estimated_timing)
         if estimated_timing + benchmark_sleep_ms > 0:
             benchmark_iters = max(
