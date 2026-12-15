@@ -683,6 +683,190 @@ class RecompileUxTests(torch._dynamo.test_case.TestCase):
         self.assertIn("Even empty views can have different offsets", reasons[0])
 
     @torch._dynamo.config.patch(recompile_limit=1)
+    def test_bytes_constant_recompile_hint(self):
+        reasons = []
+
+        def fn(x, tag):
+            return x + len(tag)
+
+        compiled = torch._dynamo.optimize(
+            "eager", guard_fail_fn=lambda failure: reasons.append(failure.reason)
+        )(fn)
+        x = torch.randn(3)
+        compiled(x, b"ab")
+        compiled(x, b"abc")
+
+        self.assertEqual(len(reasons), 1)
+        self.assertIn("tag == b'ab'", reasons[0])
+        self.assertIn(
+            "Dynamo baked the exact value `b'ab'` from `tag` into the graph",
+            reasons[0],
+        )
+        self.assertIn(
+            "Changing any part of it changes the traced computation",
+            reasons[0],
+        )
+
+    @torch._dynamo.config.patch(recompile_limit=1)
+    def test_autograd_function_class_recompile_hint(self):
+        reasons = []
+
+        class AddOne(torch.autograd.Function):
+            @staticmethod
+            def forward(ctx, x):
+                return x + 1
+
+        class AddTwo(torch.autograd.Function):
+            @staticmethod
+            def forward(ctx, x):
+                return x + 2
+
+        def fn(x, cls):
+            return cls.apply(x)
+
+        compiled = torch._dynamo.optimize(
+            "eager", guard_fail_fn=lambda failure: reasons.append(failure.reason)
+        )(fn)
+        x = torch.randn(3)
+        compiled(x, AddOne)
+        compiled(x, AddTwo)
+
+        self.assertEqual(len(reasons), 1)
+        self.assertIn("___check_obj_id(cls", reasons[0])
+        self.assertIn(
+            "Dynamo traced `cls` as the exact autograd.Function class `AddOne`",
+            reasons[0],
+        )
+        self.assertIn(
+            "A different class changes forward/backward behavior",
+            reasons[0],
+        )
+
+    @torch._dynamo.config.patch(specialize_int=True)
+    def test_dynamic_sources_override_int_specialization(self):
+        from torch._dynamo.variables import builder
+
+        builder._DYNAMIC_SOURCES = None
+        counter = torch._dynamo.testing.CompileCounter()
+
+        def fn(x, n):
+            return x + n
+
+        with torch.compiler.config.patch(dynamic_sources="L['n']"):
+            compiled = torch._dynamo.optimize(backend=counter)(fn)
+            x = torch.randn(3)
+            for n in (1, 2, 3):
+                compiled(x, n)
+
+        self.assertEqual(counter.frame_count, 1)
+
+    @torch._dynamo.config.patch(specialize_int=True)
+    def test_dynamic_shapes_intvar_overrides_int_specialization(self):
+        from torch.fx.experimental.dynamic_spec import (
+            IntVar,
+            ShapeVar,
+            STATIC,
+            TensorSpec,
+        )
+
+        counter = torch._dynamo.testing.CompileCounter()
+
+        def fn(x, n):
+            return x + n
+
+        compiled = torch._dynamo.optimize(
+            backend=counter,
+            dynamic_shapes={
+                "x": TensorSpec([ShapeVar("batch"), STATIC]),
+                "n": IntVar("size"),
+            },
+        )(fn)
+        x = torch.randn(4, 3)
+        for n in (1, 2, 3):
+            compiled(x, n)
+
+        self.assertEqual(counter.frame_count, 1)
+
+    @torch._dynamo.config.patch(specialize_int=True)
+    def test_tensor_scalar_avoids_int_specialization(self):
+        counter = torch._dynamo.testing.CompileCounter()
+
+        def fn(x, n):
+            return x + n
+
+        compiled = torch._dynamo.optimize(backend=counter)(fn)
+        x = torch.randn(3)
+        for n in (torch.tensor(1), torch.tensor(2), torch.tensor(3)):
+            compiled(x, n)
+
+        self.assertEqual(counter.frame_count, 1)
+
+    def test_dynamic_true_avoids_float_specialization(self):
+        counter = torch._dynamo.testing.CompileCounter()
+
+        def fn(x, scale):
+            return x * scale
+
+        compiled = torch._dynamo.optimize(backend=counter, dynamic=True)(fn)
+        x = torch.randn(3)
+        for scale in (1.0, 2.0, 3.0):
+            compiled(x, scale)
+
+        self.assertEqual(counter.frame_count, 1)
+
+    @torch._dynamo.config.patch(specialize_float=True, recompile_limit=8)
+    def test_specialize_float_overrides_dynamic_true(self):
+        counter = torch._dynamo.testing.CompileCounter()
+
+        def fn(x, scale):
+            return x * scale
+
+        compiled = torch._dynamo.optimize(backend=counter, dynamic=True)(fn)
+        x = torch.randn(3)
+        for scale in (1.0, 2.0, 3.0):
+            compiled(x, scale)
+
+        self.assertEqual(counter.frame_count, 3)
+
+    @torch._dynamo.config.patch(specialize_float=True)
+    def test_tensor_spec_avoids_float_specialization(self):
+        from torch.fx.experimental.dynamic_spec import TensorSpec
+
+        counter = torch._dynamo.testing.CompileCounter()
+
+        def fn(x, scale):
+            return x * scale
+
+        compiled = torch._dynamo.optimize(
+            backend=counter,
+            dynamic_shapes={"scale": TensorSpec([])},
+        )(fn)
+        x = torch.randn(3)
+        for scale in (1.0, 2.0, 3.0):
+            compiled(x, torch.tensor(scale))
+
+        self.assertEqual(counter.frame_count, 1)
+
+    @torch._dynamo.config.patch(specialize_float=True)
+    def test_nonfinite_tensor_scalar_avoids_float_specialization(self):
+        from torch.fx.experimental.dynamic_spec import TensorSpec
+
+        counter = torch._dynamo.testing.CompileCounter()
+
+        def fn(x, scale):
+            return x * scale
+
+        compiled = torch._dynamo.optimize(
+            backend=counter,
+            dynamic_shapes={"scale": TensorSpec([])},
+        )(fn)
+        x = torch.randn(3)
+        for scale in (float("nan"), float("inf")):
+            compiled(x, torch.tensor(scale))
+
+        self.assertEqual(counter.frame_count, 1)
+
+    @torch._dynamo.config.patch(recompile_limit=1)
     def test_recompile_child_run_only(self):
         def f(x, n):
             if torch.compiler.is_compiling():
