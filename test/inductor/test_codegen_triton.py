@@ -23,6 +23,7 @@ from torch._inductor.codegen.simd_kernel_features import SIMDKernelFeatures
 from torch._inductor.codegen.triton import (
     _materialize_trunc_to_float_expr,
     BlockParameters,
+    BlockPtrOptions,
     FixedTritonConfig,
     get_triton_reduction_function,
     IndexingOptions,
@@ -975,6 +976,31 @@ def helper(x):
 
         self.assertFalse(kernel.no_x_dim)
         self.assertEqual(kernel.fixed_config["RSPLIT_SIZE"], 18)
+
+    @parametrize("base_offset", [0, 16])
+    def test_mod_div_block_indexing_with_constant_residual(self, base_offset):
+        self._stack.enter_context(self._graph.set_current_device(torch.device("cpu")))
+        xnumel = sympy.Integer(16)
+        kernel = TritonKernel(
+            {"x": xnumel},
+            features=SIMDKernelFeatures([], xnumel, sympy.S.One),
+            override_index_dtype=torch.int32,
+        )
+        with (
+            V.set_kernel_handler(kernel),
+            patch(
+                "torch._inductor.codegen.triton.use_block_ptr_enabled",
+                return_value=True,
+            ),
+        ):
+            x = kernel.range_trees[0].full_range().symbol()
+            index = 128 * FloorDiv(x, 4) + ModularIndexing(16 * x + 8, 1, 64)
+            options = kernel.indexing(index + base_offset, block_ptr=True)
+
+        self.assertIsInstance(options, BlockPtrOptions)
+        self.assertEqual(options.params.shape, [4, 4])
+        self.assertEqual(options.params.strides, [128, 16])
+        self.assertEqual(options.constant_offset, base_offset + 8)
 
     def test_reduction_invariant_load_indexing(self):
         self._stack.enter_context(self._graph.set_current_device(torch.device("cuda")))
