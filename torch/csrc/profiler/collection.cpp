@@ -537,10 +537,20 @@ void ThreadLocalSubqueue::TorchOpStorage::materialize(
         allow_tf32_cublas_,
         std::move(event->counters_)};
 
-    out.emplace_back(Result::create(
-        time_converter(event->start_time_), tid, kineto_info, std::move(e)));
+    auto start = event->start_time_;
+    const auto body = record_function_bodies_.find(e.record_function_id_);
+    if (body != record_function_bodies_.end() &&
+        e.scope_ == at::RecordScope::USER_SCOPE && !e.is_async_ &&
+        e.end_tid_ == tid && start <= body->second.first &&
+        body->second.second <= event->end_time_) {
+      start = body->second.first;
+      e.end_time_ns_ = time_converter(body->second.second);
+    }
+    out.emplace_back(
+        Result::create(time_converter(start), tid, kineto_info, std::move(e)));
   }
 
+  record_function_bodies_.clear();
   op_events_.clear();
   inputs_outputs_.clear();
 }
@@ -1753,7 +1763,17 @@ RecordQueue::getRecords(
       torch::profiler::impl::kineto::stopTrace();
       throw;
     }
+    const bool aligned =
+        python_tracer_->applyRecordFunctionBoundaries(converter, out);
     out.insert(out.end(), ev.begin(), ev.end());
+    if (aligned) {
+      // At a shared boundary, transmit the earlier slice first, so its end
+      // precedes the next slice's start without changing either timestamp.
+      std::stable_sort(
+          out.begin(), out.end(), [](const auto& a, const auto& b) {
+            return a->start_time_ns_ < b->start_time_ns_;
+          });
+    }
     python_tracer_.reset();
   }
 

@@ -3,6 +3,8 @@
 #include <string>
 #include <vector>
 
+#include <ATen/record_function.h>
+#include <c10/util/ApproximateClock.h>
 #include <torch/csrc/profiler/api.h>
 #include <torch/csrc/profiler/events.h>
 #include <torch/csrc/profiler/stubs/base.h>
@@ -25,6 +27,11 @@ namespace autograd::profiler {
 using experimental_event_t = std::shared_ptr<torch::profiler::impl::Result>;
 using extra_meta_t = std::unordered_map<std::string, std::string>;
 using typed_metadata_t = std::unordered_map<std::string, c10::IValue>;
+
+TORCH_API void reportRecordFunctionBody(
+    const at::RecordFunction& scope,
+    c10::approx_time_t start,
+    c10::approx_time_t end);
 
 struct TORCH_API KinetoEvent {
   KinetoEvent(
