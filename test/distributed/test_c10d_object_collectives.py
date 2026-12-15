@@ -31,6 +31,11 @@ if TEST_WITH_DEV_DBG_ASAN:
 class TestObjectCollectives(DistributedTestBase):
     hw_classification = HardwareClassification.ACCELERATOR
 
+    def setUp(self):
+        if self.device_type == "cpu" and not dist.is_gloo_available():
+            self.skipTest("Gloo is unavailable for CPU object collectives")
+        super().setUp()
+
     @parametrize("weights_only", [True, False])
     @with_comms()
     def test_all_gather_object(self, device, weights_only):
