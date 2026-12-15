@@ -217,6 +217,7 @@ class MemoryFormatTestHelpers:
 
 
 class TestTorchDeviceType(MemoryFormatTestHelpers, TestCase):
+    hw_classification = HardwareClassification.ACCELERATOR
     exact_dtype = True
     if TEST_WITH_TORCHINDUCTOR:
         setUp = preserves_device_selection(TestCase.setUp)
@@ -8493,6 +8494,7 @@ class TestTorchCUDA(MemoryFormatTestHelpers, TestCase):
 
 # Tests that compare a device's computation with the (gold-standard) CPU's.
 class TestDevicePrecision(TestCase):
+    hw_classification = HardwareClassification.ACCELERATOR
     exact_dtype = True
 
     # FIXME: move to indexing test suite
@@ -8727,6 +8729,7 @@ def disable_gc():
         yield
 
 class TestTorch(TestCase):
+    hw_classification = HardwareClassification.GENERIC
     exact_dtype = True
 
     def test_dir(self):
