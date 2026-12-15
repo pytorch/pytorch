@@ -15,7 +15,11 @@ import torch.distributed.tensor._random as random
 import torch.nn as nn
 from torch._export.wrappers import mark_subclass_constructor_exportable_experimental
 from torch._logging import LazyString
-from torch.distributed._local_tensor import maybe_run_for_local_tensor
+from torch.distributed._local_tensor import (
+    enabled_local_tensor_mode,
+    LocalTensor,
+    maybe_run_for_local_tensor,
+)
 from torch.distributed.device_mesh import (
     _mesh_resources,
     _register_distributed_opaque_types,
@@ -1089,6 +1093,11 @@ def distribute_tensor(
 
     if local_tensor is None:
         raise AssertionError("distributing a tensor should not be None")
+    if not isinstance(local_tensor, LocalTensor):
+        if (mode := enabled_local_tensor_mode()) is not None:
+            # Each rank needs independent storage, so plain inputs cannot be aliased.
+            plain_tensor = local_tensor
+            local_tensor = mode.rank_map(lambda _: plain_tensor.clone())
     # detach the local tensor passed to DTensor since after the construction
     # of DTensor, autograd would work on top of DTensor instead of local tensor
     spec = DTensorSpec(

@@ -344,7 +344,16 @@ def _bind_args_with_spec(
                 install_guard(
                     AttrSource(fn_source, "__defaults__").make_guard(
                         GuardBuilder.SEQUENCE_LENGTH
-                    )
+                    ),
+                    recompile_hint=(
+                        "Dynamo used a positional default while tracing this "
+                        "function call. It guards the number of defaults because "
+                        "that count determines which parameter receives each value; "
+                        "a different count could change how the compiled call assigns "
+                        "arguments. Adding a default for an argument this call already "
+                        "supplies can trigger recompilation even if its result stays the "
+                        "same. Pass omitted arguments explicitly to avoid this guard."
+                    ),
                 )
                 guarded_pos_defaults_len = True
             default_source = None
@@ -725,15 +734,22 @@ class UserFunctionVariable(BaseUserFunctionVariable):
         return self.fn.__globals__
 
     def should_allow_nested_graph_breaks(self) -> bool:
-        from torch._dynamo.trace_rules import (
-            BUILTIN_INLINE_WHEN_CALLED,
-            is_ngb_suppressed_inline,
-        )
+        trace_rules = torch._dynamo.trace_rules
+        BUILTIN_INLINE_WHEN_CALLED = trace_rules.BUILTIN_INLINE_WHEN_CALLED
+        is_ngb_suppressed_module = trace_rules.is_ngb_suppressed_module
 
         filename = self.get_filename()
         if any(filename.startswith(d) for d in BUILTIN_INLINE_WHEN_CALLED):
             return False
-        if is_ngb_suppressed_inline(filename):
+        if is_ngb_suppressed_module(filename):
+            return False
+        module = self.fn.__module__
+        qualname = self.fn.__qualname__
+        if (
+            type(module) is str
+            and type(qualname) is str
+            and qualname in trace_rules.NGB_SUPPRESS_FUNCTION_NAMES.get(module, ())
+        ):
             return False
         return True
 
@@ -2114,6 +2130,17 @@ class UserMethodVariable(BaseUserFunctionVariable):  # noqa: RVT001
             )
             if reconstructed is not None:
                 return reconstructed
+        if isinstance(self.im_func, FunctionWrapperVariable):
+            # E.g. a classmethod over a torch.compile-wrapped function: binding
+            # it puts the wrapper here, and the inlining below needs has_self,
+            # which FunctionWrapperVariable does not implement. Graph break
+            # instead of failing inside Dynamo.
+            unimplemented(
+                gb_type="Call to a wrapped bound method",
+                context=f"{self.im_func}",
+                explanation="Dynamo does not support calling this wrapped bound method.",
+                hints=[*graph_break_hints.SUPPORTABLE],
+            )
         # method_call calls im_func with im_self prepended. Inline this VT
         # rather than im_func so a nested graph break resumes the bound method;
         # self_args() supplies im_self.
@@ -2882,7 +2909,13 @@ class SkipFunctionVariable(VariableTracker):
         source = self.get_source()
         if source is not None:
             install_guard(
-                source.make_guard(functools.partial(GuardBuilder.HASATTR, attr=name))
+                source.make_guard(functools.partial(GuardBuilder.HASATTR, attr=name)),
+                recompile_hint=(
+                    f"Dynamo traced a lookup for attribute {name!r} on function "
+                    f"{self.value.__qualname__!r} while that attribute was missing. "
+                    "The compiled trace assumes this attribute remains absent; "
+                    "adding it could change the lookup's result."
+                ),
             )
         msg = f"'{type(self.value).__name__}' object has no attribute '{name}'"
         raise_observed_exception(
@@ -4011,6 +4044,8 @@ class FunctoolsPartialVariable(VariableTracker):
 
     _nonvar_fields = {
         "original_cache_hash",
+        "flattenable",
+        "dict_state_source",
         *VariableTracker._nonvar_fields,
     }
 
@@ -4020,6 +4055,12 @@ class FunctoolsPartialVariable(VariableTracker):
         args: list[VariableTracker],
         keywords: dict[str, VariableTracker],
         original_cache_hash: Any = None,
+        flattenable: bool = False,
+        dict_state_source: Source | None = None,
+        native_fields: tuple[
+            VariableTracker, list[VariableTracker], dict[str, VariableTracker]
+        ]
+        | None = None,
         **kwargs: Any,
     ) -> None:
         super().__init__(**kwargs)
@@ -4032,6 +4073,15 @@ class FunctoolsPartialVariable(VariableTracker):
         self.keywords = keywords
         # Store cache_hash from the original partial for SAC context_fn caching
         self.original_cache_hash = original_cache_hash
+        # Whether functools.partial(self, ...) unwraps self, as CPython's
+        # partial_new does for a partial whose instance dict was never created.
+        # Callers opt in only when they know the dict is unset.
+        self.flattenable = flattenable
+        # For a partial built from a real object, the source of its dict state
+        # (None while unset), which flattenable was computed from.
+        self.dict_state_source = dict_state_source
+        # Public member projections can differ from the fields partial_new merges.
+        self.native_fields = native_fields
 
     def python_type(self) -> type:
         return functools.partial
@@ -4068,6 +4118,13 @@ class FunctoolsPartialVariable(VariableTracker):
         self, tx: "InstructionTranslatorBase", name: str
     ) -> ConstantVariable:
         # functools.partial uses slots, so attributes are constant
+        if name == "__dict__":
+            unimplemented(
+                gb_type="functools.partial instance dictionary",
+                context="partial.__dict__",
+                explanation="Accessing functools.partial.__dict__ can create the instance dictionary, which torch.compile cannot replay.",
+                hints=[*graph_break_hints.SUPPORTABLE],
+            )
         return VariableTracker.build(tx, hasattr(functools.partial(identity), name))
 
     # func / args / keywords are read-only members on partial objects.
@@ -4093,6 +4150,13 @@ class FunctoolsPartialVariable(VariableTracker):
     def tp_getattro_impl(
         self, tx: "InstructionTranslatorBase", name: str
     ) -> VariableTracker:
+        if name == "__dict__":
+            unimplemented(
+                gb_type="functools.partial instance dictionary",
+                context="partial.__dict__",
+                explanation="Accessing functools.partial.__dict__ can create the instance dictionary, which torch.compile cannot replay.",
+                hints=[*graph_break_hints.SUPPORTABLE],
+            )
         try:
             return super().tp_getattro_impl(tx, name)
         except NotImplementedError:

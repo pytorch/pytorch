@@ -513,7 +513,13 @@ namespace {
   }
 
   template <typename scalar_t, typename index_t>
+#ifdef USE_ROCM
   C10_LAUNCH_BOUNDS_1(256)
+#else
+  // Half/BFloat16 accumulate grad_grid in float; 5 blocks/SM (48 registers) keeps their occupancy.
+  // A minimum of 0 means no minimum, so float/double compile as with C10_LAUNCH_BOUNDS_1(256).
+  C10_LAUNCH_BOUNDS_2(256, sizeof(scalar_t) == 2 ? 5 : 0)
+#endif
   __global__ void grid_sampler_2d_backward_kernel(
       const index_t nthreads,
       TensorInfo<const scalar_t, index_t> grad_output,
@@ -526,6 +532,12 @@ namespace {
       bool align_corners,
       const index_t grad_input_memory_span,
       const bool input_requires_grad) {
+
+#ifdef USE_ROCM
+    using acc_t = scalar_t;
+#else
+    using acc_t = at::opmath_type<scalar_t>;
+#endif
 
     index_t C = input.sizes[1];
     index_t inp_H = input.sizes[2];
@@ -589,12 +601,17 @@ namespace {
         scalar_t sw = (ix_ne - ix)    * (iy    - iy_ne);
         scalar_t se = (ix    - ix_nw) * (iy    - iy_nw);
 
-        scalar_t gix = static_cast<scalar_t>(0), giy = static_cast<scalar_t>(0);
+        // distances to the neighbors, for grad_grid
+        const acc_t dy_s = iy_se - iy, dy_n = iy - iy_nw;
+        const acc_t dx_e = ix_se - ix, dx_w = ix - ix_nw;
+
+        acc_t gix = static_cast<acc_t>(0), giy = static_cast<acc_t>(0);
         const scalar_t *gOut_ptr_NCHW = grad_output.data + n * gOut_sN + h * gOut_sH + w * gOut_sW;
         index_t NC_offset = n * gInp_sN;
         const scalar_t *inp_ptr_NC = input.data + n * inp_sN;
         for (index_t c = 0; c < C; ++c, inp_ptr_NC += inp_sC, NC_offset += gInp_sC, gOut_ptr_NCHW += gOut_sC) {
           const scalar_t gOut = *gOut_ptr_NCHW;
+          const acc_t gOut_acc = gOut;
 
           if (input_requires_grad) {
             // calculate and set grad_input. See Note [Passing pointer and offset to fastAtomicAdd].
@@ -606,24 +623,24 @@ namespace {
 
           // calculate grad_grid
           if (within_bounds_2d(iy_nw, ix_nw, inp_H, inp_W)) {
-            scalar_t nw_val = inp_ptr_NC[iy_nw * inp_sH + ix_nw * inp_sW];
-            gix -= nw_val * (iy_se - iy) * gOut;
-            giy -= nw_val * (ix_se - ix) * gOut;
+            acc_t nw_val = inp_ptr_NC[iy_nw * inp_sH + ix_nw * inp_sW];
+            gix -= nw_val * dy_s * gOut_acc;
+            giy -= nw_val * dx_e * gOut_acc;
           }
           if (within_bounds_2d(iy_ne, ix_ne, inp_H, inp_W)) {
-            scalar_t ne_val = inp_ptr_NC[iy_ne * inp_sH + ix_ne * inp_sW];
-            gix += ne_val * (iy_sw - iy) * gOut;
-            giy -= ne_val * (ix - ix_sw) * gOut;
+            acc_t ne_val = inp_ptr_NC[iy_ne * inp_sH + ix_ne * inp_sW];
+            gix += ne_val * dy_s * gOut_acc;
+            giy -= ne_val * dx_w * gOut_acc;
           }
           if (within_bounds_2d(iy_sw, ix_sw, inp_H, inp_W)) {
-            scalar_t sw_val = inp_ptr_NC[iy_sw * inp_sH + ix_sw * inp_sW];
-            gix -= sw_val * (iy - iy_ne) * gOut;
-            giy += sw_val * (ix_ne - ix) * gOut;
+            acc_t sw_val = inp_ptr_NC[iy_sw * inp_sH + ix_sw * inp_sW];
+            gix -= sw_val * dy_n * gOut_acc;
+            giy += sw_val * dx_e * gOut_acc;
           }
           if (within_bounds_2d(iy_se, ix_se, inp_H, inp_W)) {
-            scalar_t se_val = inp_ptr_NC[iy_se * inp_sH + ix_se * inp_sW];
-            gix += se_val * (iy - iy_nw) * gOut;
-            giy += se_val * (ix - ix_nw) * gOut;
+            acc_t se_val = inp_ptr_NC[iy_se * inp_sH + ix_se * inp_sW];
+            gix += se_val * dy_n * gOut_acc;
+            giy += se_val * dx_w * gOut_acc;
           }
         }
 
@@ -632,8 +649,8 @@ namespace {
         //   1. use index with gGrid_sW to directly compute gGrid_ptr_NHW
         //   2. directly assign to gGrid_ptr_NHW[0], gGrid_ptr_NHW[1]
         scalar_t *gGrid_ptr_NHW = grad_grid.data + index * gGrid_sW;
-        gGrid_ptr_NHW[0] = gix_mult * gix;
-        gGrid_ptr_NHW[1] = giy_mult * giy;
+        gGrid_ptr_NHW[0] = static_cast<scalar_t>(static_cast<acc_t>(gix_mult) * gix);
+        gGrid_ptr_NHW[1] = static_cast<scalar_t>(static_cast<acc_t>(giy_mult) * giy);
       } else if (interpolation_mode == GridSamplerInterpolation::Nearest) {
         if (input_requires_grad) {
           index_t ix_nearest = static_cast<index_t>(std::nearbyint(ix));
@@ -676,8 +693,8 @@ namespace {
         get_cubic_coefficients_grad<scalar_t>(x_coeffs_grad, tx);
         get_cubic_coefficients_grad<scalar_t>(y_coeffs_grad, ty);
 
-        scalar_t gix = static_cast<scalar_t>(0);
-        scalar_t giy = static_cast<scalar_t>(0);
+        acc_t gix = static_cast<acc_t>(0);
+        acc_t giy = static_cast<acc_t>(0);
 
         const scalar_t *gOut_ptr_NCHW = grad_output.data + n * gOut_sN + h * gOut_sH + w * gOut_sW;
         index_t NC_offset = n * gInp_sN;
@@ -685,6 +702,7 @@ namespace {
 
         for (index_t c = 0; c < C; ++c, gOut_ptr_NCHW += gOut_sC, NC_offset += gInp_sC, inp_ptr_NC+= inp_sC) {
           const scalar_t gOut = *gOut_ptr_NCHW;
+          const acc_t gOut_acc = gOut;
 
           #pragma unroll 4
           for (index_t i = 0; i < 4; ++i) {
@@ -702,18 +720,18 @@ namespace {
               }
 
               // set grid gradient
-              scalar_t val = get_value_bounded<scalar_t>(inp_ptr_NC, ix_nw - 1 + i, iy_nw - 1 + j,
+              acc_t val = get_value_bounded<scalar_t>(inp_ptr_NC, ix_nw - 1 + i, iy_nw - 1 + j,
                 inp_W, inp_H, inp_sW, inp_sH, padding_mode, align_corners);
 
-              gix -= val * x_coeffs_grad[i] * y_coeffs[j] * gOut;
-              giy -= val * y_coeffs_grad[j] * x_coeffs[i] * gOut;
+              gix -= val * x_coeffs_grad[i] * y_coeffs[j] * gOut_acc;
+              giy -= val * y_coeffs_grad[j] * x_coeffs[i] * gOut_acc;
             }
           }
         }
 
         scalar_t *gGrid_ptr_NHW = grad_grid.data + index * gGrid_sW;
-        gGrid_ptr_NHW[0] = gix_mult * gix;
-        gGrid_ptr_NHW[1] = giy_mult * giy;
+        gGrid_ptr_NHW[0] = static_cast<scalar_t>(static_cast<acc_t>(gix_mult) * gix);
+        gGrid_ptr_NHW[1] = static_cast<scalar_t>(static_cast<acc_t>(giy_mult) * giy);
       }
     }
   }
