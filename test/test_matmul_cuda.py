@@ -1314,8 +1314,8 @@ print("DONE", flush=True)
     @parametrize("b_row_major", [False, True])
     @parametrize("max_autotune", [False, True])
     def test_grouped_gemm_compiled(self, device, op, a_row_major, b_row_major, max_autotune):
-        if max_autotune and torch.device(device).type == "xpu":
-            self.skipTest("XPU has no Triton grouped_mm template, only the ATEN kernel")
+        if max_autotune and not has_grouped_mm_triton_support(torch.device(device)):
+            self.skipTest("No Triton grouped_mm template on this device")
         dtype_AB = torch.bfloat16
         dtype_offset = torch.int32
 

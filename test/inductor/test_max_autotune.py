@@ -587,6 +587,82 @@ class TestMaxAutotune(TestCase):
         # Without them, the default pool is untouched and strictly larger.
         self.assertTrue(companion_configs < triton_mm_configs[False])
 
+    @fresh_cache()
+    @unittest.skipIf(GPU_TYPE != "xpu", "XPU grouped_mm template")
+    @unittest.skipIf(not has_triton_stable_tma_api(), "Need tensor descriptors")
+    @parametrize("b_k_major", (False, True))
+    @parametrize("relu", (False, True))
+    def test_max_autotune_xpu_grouped_mm_descriptor_store(
+        self, b_k_major: bool, relu: bool
+    ):
+        from torch.xpu._utils import XPUArch
+
+        def grouped_mm(a, b, offs):
+            out = torch._grouped_mm(a, b, offs=offs)
+            return out.relu() if relu else out
+
+        # Ragged M with an empty group and groups ending mid-tile, K not a tile multiple.
+        sizes = torch.tensor([100, 0, 257, 3, 300], dtype=torch.int32, device=GPU_TYPE)
+        offs = sizes.cumsum(0, dtype=torch.int32)
+        G, M, N, K = len(sizes), int(offs[-1]), 256, 520
+        a = torch.randn(M, K, dtype=torch.bfloat16, device=GPU_TYPE)
+        if b_k_major:
+            b = torch.randn(G, N, K, dtype=torch.bfloat16, device=GPU_TYPE).mT
+        else:
+            b = torch.randn(G, K, N, dtype=torch.bfloat16, device=GPU_TYPE)
+
+        # The template is gated to Xe2 or later; force it so CI on PVC runs it.
+        with (
+            mock.patch("torch.xpu._utils.get_xpu_arch", return_value=XPUArch.Xe2),
+            config.patch(
+                {
+                    "max_autotune": True,
+                    "max_autotune_gemm_backends": "TRITON",
+                    "test_configs.autotune_choice_desc_regex": "USE_DESC_STORE=True",
+                }
+            ),
+        ):
+            out, code = run_and_get_code(torch.compile(grouped_mm), a, b, offs)
+
+        # A fused epilogue also stores through the descriptor ending at the group's
+        # last row.
+        FileCheck().check("make_tensor_descriptor(out_ptr").check(
+            "shape=[m_end_offset, N]"
+        ).check(".store(").run(code[0])
+        self.assertEqual(out, grouped_mm(a, b, offs), atol=2e-1, rtol=2e-2)
+
+    @fresh_cache()
+    @unittest.skipIf(GPU_TYPE != "xpu", "XPU grouped_mm template")
+    @unittest.skipIf(not has_triton_stable_tma_api(), "Need tensor descriptors")
+    def test_max_autotune_xpu_grouped_mm_misaligned_output(self):
+        from torch.xpu._utils import XPUArch
+
+        # The output row pitch of 14 bytes rules out the descriptor store.
+        offs = torch.tensor([100, 100, 357], dtype=torch.int32, device=GPU_TYPE)
+        a = torch.randn(357, 64, dtype=torch.bfloat16, device=GPU_TYPE)
+        b = torch.randn(3, 64, 8, dtype=torch.bfloat16, device=GPU_TYPE)[..., :7]
+        descriptions: list[str] = []
+
+        def record_choices(choices):
+            descriptions.extend(choice.description for choice in choices)
+            return choices
+
+        add_preprocessing_fn(record_choices)
+        try:
+            with (
+                mock.patch("torch.xpu._utils.get_xpu_arch", return_value=XPUArch.Xe2),
+                config.patch(
+                    {"max_autotune": True, "max_autotune_gemm_backends": "TRITON"}
+                ),
+            ):
+                out = torch.compile(torch._grouped_mm)(a, b, offs=offs)
+        finally:
+            clear_preprocessing_fns(clear_defaults=False)
+
+        self.assertTrue(descriptions)
+        self.assertFalse([d for d in descriptions if "USE_DESC_STORE=True" in d])
+        self.assertEqual(out, torch._grouped_mm(a, b, offs=offs), atol=2e-1, rtol=2e-2)
+
     def test_use_triton_tma_template_rejects_descriptor_shapes_exceeding_int32(self):
         from torch._inductor.utils import use_triton_tma_template
 
