@@ -1076,10 +1076,9 @@ c10::intrusive_ptr<::c10d::Work> ProcessGroupNCCL::all_gather(
     if (output.device() == device_) {
       local_outputs.push_back(output);
     } else {
-      local_outputs.push_back(
-          at::empty(
-              output.sizes(),
-              tensor.options().memory_format(at::MemoryFormat::Contiguous)));
+      local_outputs.push_back(at::empty(
+          output.sizes(),
+          tensor.options().memory_format(at::MemoryFormat::Contiguous)));
       needs_staging = true;
     }
   }
@@ -1116,13 +1115,12 @@ c10::intrusive_ptr<::c10d::Work> ProcessGroupNCCL::all_gather(
     bcasts.reserve(comm_size_);
     for (int i = 0; i < comm_size_; ++i) {
       const auto& input = i == rank_ ? tensor : local_outputs[i];
-      bcasts.push_back(
-          BroadcastOp{
-              input.data_ptr(),
-              local_outputs[i].data_ptr(),
-              static_cast<size_t>(local_outputs[i].numel()),
-              getNcclDataType(local_outputs[i]),
-              i});
+      bcasts.push_back(BroadcastOp{
+          input.data_ptr(),
+          local_outputs[i].data_ptr(),
+          static_cast<size_t>(local_outputs[i].numel()),
+          getNcclDataType(local_outputs[i]),
+          i});
     }
     auto launch = [bcasts = std::move(bcasts), native_config](
                       NcclApi& api, ncclComm_t comm, cudaStream_t s) {
@@ -1341,13 +1339,12 @@ c10::intrusive_ptr<::c10d::Work> ProcessGroupNCCL::reduce_scatter(
     std::vector<ReduceItem> items;
     items.reserve(comm_size_);
     for (int i = 0; i < comm_size_; ++i) {
-      items.push_back(
-          ReduceItem{
-              input_list[i].data_ptr(),
-              i == rank_ ? output.data_ptr() : nullptr,
-              static_cast<size_t>(
-                  i == rank_ ? output.numel() : input_list[i].numel()),
-              i});
+      items.push_back(ReduceItem{
+          input_list[i].data_ptr(),
+          i == rank_ ? output.data_ptr() : nullptr,
+          static_cast<size_t>(
+              i == rank_ ? output.numel() : input_list[i].numel()),
+          i});
     }
     return issueOp(
         "reduce_scatter",
@@ -1767,15 +1764,14 @@ c10::intrusive_ptr<::c10d::Work> ProcessGroupNCCL::all_to_all(
     std::vector<P2PPair> pairs;
     pairs.reserve(comm_size_);
     for (int i = 0; i < comm_size_; ++i) {
-      pairs.push_back(
-          P2PPair{
-              input_tensor_list[i].data_ptr(),
-              static_cast<size_t>(input_tensor_list[i].numel()),
-              getNcclDataType(input_tensor_list[i]),
-              output_tensor_list[i].data_ptr(),
-              static_cast<size_t>(output_tensor_list[i].numel()),
-              getNcclDataType(output_tensor_list[i]),
-              i});
+      pairs.push_back(P2PPair{
+          input_tensor_list[i].data_ptr(),
+          static_cast<size_t>(input_tensor_list[i].numel()),
+          getNcclDataType(input_tensor_list[i]),
+          output_tensor_list[i].data_ptr(),
+          static_cast<size_t>(output_tensor_list[i].numel()),
+          getNcclDataType(output_tensor_list[i]),
+          i});
     }
     return issueOp(
         "all_to_all",
@@ -1934,12 +1930,11 @@ c10::intrusive_ptr<::c10d::Work> ProcessGroupNCCL::scatterImpl(
       sends.reserve(comm_size_ > 0 ? comm_size_ - 1 : 0);
       for (int i = 0; i < comm_size_; ++i) {
         if (i != root) {
-          sends.push_back(
-              SendItem{
-                  input_tensor_list[i].data_ptr(),
-                  static_cast<size_t>(input_tensor_list[i].numel()),
-                  getNcclDataType(input_tensor_list[i]),
-                  i});
+          sends.push_back(SendItem{
+              input_tensor_list[i].data_ptr(),
+              static_cast<size_t>(input_tensor_list[i].numel()),
+              getNcclDataType(input_tensor_list[i]),
+              i});
         }
       }
       return issueOp(
@@ -2108,12 +2103,11 @@ c10::intrusive_ptr<::c10d::Work> ProcessGroupNCCL::gatherImpl(
       recvs.reserve(comm_size_ > 0 ? comm_size_ - 1 : 0);
       for (int i = 0; i < comm_size_; ++i) {
         if (i != root) {
-          recvs.push_back(
-              RecvItem{
-                  output_tensor_list[i].data_ptr(),
-                  static_cast<size_t>(output_tensor_list[i].numel()),
-                  getNcclDataType(output_tensor_list[i]),
-                  i});
+          recvs.push_back(RecvItem{
+              output_tensor_list[i].data_ptr(),
+              static_cast<size_t>(output_tensor_list[i].numel()),
+              getNcclDataType(output_tensor_list[i]),
+              i});
         }
       }
       return issueOp(
@@ -2204,12 +2198,11 @@ NCCLException::NCCLException(
     const std::string& message,
     ncclResult_t result,
     ncclComm_t comm)
-    : message_(
-          fmt::format(
-              "{}: {} \nNCCL Last Error: {}",
-              message,
-              nccl_api.getErrorString(result),
-              nccl_api.getLastError(comm))),
+    : message_(fmt::format(
+          "{}: {} \nNCCL Last Error: {}",
+          message,
+          nccl_api.getErrorString(result),
+          nccl_api.getLastError(comm))),
       result_(result) {}
 
 const char* NCCLException::what() const noexcept {

@@ -145,15 +145,13 @@ ProcessGroupNCCL::ProcessGroupNCCL(
     : Backend(rank, size),
       device_(at::kCUDA),
       store_(std::move(store)),
-      event_pool_(
-          std::make_shared<NCCLEventPool>(
-              getCvarBool(::c10d::TORCH_NCCL_CUDA_EVENT_CACHE, true),
-              getCvarBool(::c10d::TORCH_NCCL_ENABLE_TIMING, false),
-              kDefaultMaxEventPoolSize)),
-      async_error_handling_(
-          static_cast<::c10d::ErrorHandlingMode>(getCvarInt(
-              ::c10d::TORCH_NCCL_ASYNC_ERROR_HANDLING,
-              ::c10d::SkipCleanUp))),
+      event_pool_(std::make_shared<NCCLEventPool>(
+          getCvarBool(::c10d::TORCH_NCCL_CUDA_EVENT_CACHE, true),
+          getCvarBool(::c10d::TORCH_NCCL_ENABLE_TIMING, false),
+          kDefaultMaxEventPoolSize)),
+      async_error_handling_(static_cast<::c10d::ErrorHandlingMode>(getCvarInt(
+          ::c10d::TORCH_NCCL_ASYNC_ERROR_HANDLING,
+          ::c10d::SkipCleanUp))),
       blocking_wait_(getCvarBool(::c10d::TORCH_NCCL_BLOCKING_WAIT, false)),
       options_c10d_(options ? std::move(options) : Options::create()) {
   name_ = options_c10d_->group_name.empty() ? std::string(kBackendName)

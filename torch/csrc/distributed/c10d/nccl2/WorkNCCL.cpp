@@ -131,9 +131,8 @@ WorkNCCL::WorkNCCL(
     std::chrono::milliseconds timeout_ms,
     at::Tensor inputTensor)
     : state_(std::make_shared<State>(comm, stream, timeout_ms)),
-      inputTensors_(
-          std::make_shared<InputTensorShelf>(
-              std::vector<at::Tensor>{std::move(inputTensor)})) {}
+      inputTensors_(std::make_shared<InputTensorShelf>(
+          std::vector<at::Tensor>{std::move(inputTensor)})) {}
 
 WorkNCCL::~WorkNCCL() = default;
 
