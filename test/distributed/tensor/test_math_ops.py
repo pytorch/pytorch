@@ -1735,6 +1735,73 @@ class DistMathOpsTest(DTensorContinuousTestBase):
         self.assertEqual(len(comm_counts), 1)
         self.assertEqual(comm_counts[funcol.all_gather_into_tensor], 1)
 
+    def _pinv_inputs(self, batch):
+        # Matrices with singular values [3, 2, 1, 0.5, 0.05], and per-matrix
+        # tolerances that cut a different number of them in each batch entry.
+        torch.manual_seed(0)
+        q1, _ = torch.linalg.qr(torch.randn(batch, 5, 5, device=self.device_type))
+        q2, _ = torch.linalg.qr(torch.randn(batch, 5, 5, device=self.device_type))
+        s = torch.tensor([3.0, 2.0, 1.0, 0.5, 0.05], device=self.device_type)
+        A = (q1 * s) @ q2.mT
+        tols = {
+            "atol": torch.linspace(0.0, 1.5, batch, device=self.device_type),
+            "rtol": torch.linspace(0.0, 0.5, batch, device=self.device_type),
+        }
+        return A, tols
+
+    @with_comms
+    def test_linalg_pinv_batched_tolerance(self):
+        # atol/rtol broadcast against A's batch dims, so they shard along with it.
+        mesh = self.build_device_mesh()
+        A, tols = self._pinv_inputs(2 * self.world_size)
+        for name, tol in tols.items():
+            # The second case takes its output batch dim from the tolerance alone.
+            for a, a_placement in ((A, Shard(0)), (A[0], Replicate())):
+                ref = torch.linalg.pinv(a, **{name: tol})
+                da = distribute_tensor(a, mesh, [a_placement])
+                dtol = distribute_tensor(tol, mesh, [Shard(0)])
+                with CommDebugMode() as comm_mode:
+                    out = torch.linalg.pinv(da, **{name: dtol})
+                self.assertEqual(comm_mode.get_total_counts(), 0)
+                self.assertEqual(out.placements, (Shard(0),))
+                self.assertEqual(out.full_tensor(), ref)
+
+    @with_comms
+    def test_linalg_pinv_redistributes_tolerance(self):
+        # atol/rtol are keyword-only inputs: they must be redistributed to the
+        # placements the strategy picks, like positional args.
+        mesh = self.build_device_mesh()
+        A, tols = self._pinv_inputs(2 * self.world_size)
+
+        def partial(t):
+            # The pieces sum to t, but each one alone gives a different cutoff.
+            local = map_local_for_rank(
+                self.rank,
+                lambda r: t / self.world_size + (r - (self.world_size - 1) / 2),
+            )
+            return DTensor.from_local(local, mesh, [Partial()], run_check=False)
+
+        def replicate(t):
+            return distribute_tensor(t, mesh, [Replicate()])
+
+        for name, tol in tols.items():
+            scalar = tol[len(tol) // 2]
+            cases = [
+                (A[0], Replicate(), scalar, partial),
+                (A, Shard(0), scalar, partial),
+                (A, Shard(0), tol, partial),
+                (A, Shard(0), tol, replicate),
+            ]
+            for a, a_placement, t, make_tol in cases:
+                ref = torch.linalg.pinv(a, **{name: t})
+                da = distribute_tensor(a, mesh, [a_placement])
+                # The second call hits the sharding cache, which skips building
+                # the full OpSchema.
+                for _ in range(2):
+                    out = torch.linalg.pinv(da, **{name: make_tol(t)})
+                    self.assertEqual(out.placements, (a_placement,))
+                    self.assertEqual(out.full_tensor(), ref)
+
     @with_comms
     def test_vector_norm(self):
         device_mesh = self.build_device_mesh()
