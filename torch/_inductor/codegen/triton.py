@@ -28,6 +28,7 @@ import torch.utils._pytree as pytree
 from torch._dynamo.device_interface import get_interface_for_device
 from torch._dynamo.utils import identity, preserve_rng_state
 from torch._prims_common import is_integer_dtype, type_to_dtype
+from torch.fx.experimental.symbolic_shapes import free_unbacked_symbols
 from torch.utils._ordered_set import OrderedSet
 from torch.utils._sympy.functions import (
     CeilDiv,
@@ -631,8 +632,17 @@ class BlockDescriptorOptions:
 
         sizevars = V.graph.sizevars
 
+        input_symbols = V.graph.input_symbols
+
         def lookup_size(exprs: Iterable[sympy.Expr]) -> list[sympy.Expr]:
-            return [sizevars.lookup_precomputed_size(expr) for expr in exprs]
+            # Template-fusion benchmarking renders before scheduler codegen; a psN
+            # over a graph-op unbacked symbol would be emitted before its uN.
+            return [
+                expr
+                if any(s not in input_symbols for s in free_unbacked_symbols(expr))
+                else sizevars.lookup_precomputed_size(expr)
+                for expr in exprs
+            ]
 
         # Look up precomputed sizes
         params.shape = lookup_size(params.shape)
