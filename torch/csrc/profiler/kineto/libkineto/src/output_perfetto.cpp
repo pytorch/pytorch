@@ -88,6 +88,7 @@
 #include "protos/kineto_track_event.pbzero.h"
 #endif
 
+#include "ActivityBuffers.h"
 #include "Config.h"
 #include "EnvMetadata.h"
 #include "MetadataFieldCatalog.h"
