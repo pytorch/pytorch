@@ -680,7 +680,7 @@ Tensor linalg_solve_triangular_forward_AD(
 std::tuple<Tensor, Tensor> linalg_solve_triangular_backward(
     const Tensor& grad,
     const Tensor& A,
-    const std::optional<Tensor>& X,
+    const Tensor& X,
     const bool upper,
     const bool left,
     const bool unitriangular,

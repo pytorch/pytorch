@@ -5005,7 +5005,7 @@ Tensor linalg_solve_triangular_forward_AD(
 std::tuple<Tensor, Tensor> linalg_solve_triangular_backward(
     const Tensor& grad,
     const Tensor& A,
-    const std::optional<Tensor>& X,
+    const Tensor& X,
     const bool upper,
     const bool left,
     const bool unitriangular,
@@ -5050,7 +5050,7 @@ std::tuple<Tensor, Tensor> linalg_solve_triangular_backward(
       at::linalg_solve_triangular(A_H, grad, !upper, left, unitriangular);
 
   if (A_requires_grad) {
-    const Tensor X_H = X.value().mH();
+    const Tensor X_H = X.mH();
     Tensor G_A = left ? -at::matmul(G_B, X_H) : -at::matmul(X_H, G_B);
     G_A = upper ? G_A.triu(static_cast<int>(unitriangular))
                 : G_A.tril(-static_cast<int>(unitriangular));

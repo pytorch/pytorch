@@ -1300,11 +1300,27 @@ def emit_body(
                 return None
             derivative = used_in[0]
 
+            if is_output:
+                # A skipped SavedVariable unpacks to an undefined Tensor. Only
+                # skip saving if the conditional is the output's sole use.
+                name = re.escape(str(arg.nctype.name))
+                if derivative.var_names != tuple(a.name for a in args_with_derivatives):
+                    return None
+                if len(re.findall(rf"\b{name}\b", derivative.formula)) != 1:
+                    return None
+                match = re.search(
+                    rf"[(,]\s*grad_input_mask\[(\d+)\]\s*\?\s*{name}\s*:\s*Tensor\(\)\s*[,)]",
+                    derivative.formula,
+                )
+                if match is None:
+                    return None
+                return f"grad_fn->should_compute_output({match.group(1)})"
+
             # Case with multioutput formulas
             # TODO: process all derivative formulas!!!
             if len(derivative.var_names) != 1:
                 wrap_opt_if_start = derivative.formula.find(
-                    f"wrap_opt_if({arg.nctype.name},"
+                    f"wrap_opt_if({arg.nctype.name}"
                 )
                 if wrap_opt_if_start == -1:
                     return None
@@ -1330,10 +1346,6 @@ def emit_body(
                     wrap_opt_if_condition,
                 )
                 return f"{wrap_opt_if_condition}"
-
-            # Only guard saved outputs explicitly annotated with wrap_opt_if.
-            if is_output:
-                return None
 
             # Figure out the offset of the edge that uses this variable
             derivative_var_name = derivative.var_names[0]
