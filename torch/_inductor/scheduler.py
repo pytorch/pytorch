@@ -90,6 +90,7 @@ from .utils import (
     collective_config_value_key,
     decompose_index,
     device_need_guard,
+    dtype_from_size,
     fx_node_crosses_devices,
     get_current_backend,
     get_device_tflops,
@@ -105,10 +106,11 @@ from .utils import (
     is_multi_outputs_template,
     is_output_of_multi_outputs_template,
     is_wait,
+    sympy_dot,
     sympy_product,
     sympy_subs,
 )
-from .virtualized import V
+from .virtualized import ops, V
 
 
 log = logging.getLogger(__name__)
@@ -423,6 +425,22 @@ class MixOrderReduction:
             in {torch.float16, torch.bfloat16, torch.float32}
             for subnode in node.get_nodes()
             if subnode.is_reduction()
+        )
+
+    @classmethod
+    def pick_split_size(cls, node: BaseSchedulerNode, row_groups: int = 1) -> int:
+        """Rows per program of the mix-order kernel for ``node``, from the row hint."""
+        if config.triton.mix_order_reduction_split_size is not None:
+            return config.triton.mix_order_reduction_split_size
+        from .codegen.simd import SIMDScheduling
+
+        numel, _ = cls.get_numel_rnumel(node)
+        # optimization_hint is fine here: the result is clamped to [16, 128], so
+        # any fallback value still produces a valid split size.
+        return SIMDScheduling._mix_order_split_size(
+            V.graph.sizevars.optimization_hint(numel),
+            DeviceProperties.create(node.get_device()).multi_processor_count,
+            row_groups,
         )
 
     @classmethod
@@ -5260,6 +5278,9 @@ class FusedSchedulerNode(BaseSchedulerNode):
 class FusedMixOrderReductions(FusedSchedulerNode):
     """Fused node for a row reduction (node1) and an outer reduction (node2)."""
 
+    # Set by Scheduler.finalize_mix_order_reductions, which keeps the second stages.
+    mix_order_split_size: int | None = None
+
     def __init__(
         self,
         node1: BaseSchedulerNode,
@@ -5427,24 +5448,30 @@ class FusedMixOrderReductions(FusedSchedulerNode):
         if isinstance(other, FusedMixOrderReductions):
             if other.row_groups != self.row_groups:
                 raise AssertionError("expected pairs over the same row groups")
+            # The partials buffers are sized for the split size of each node.
+            if other.mix_order_split_size != self.mix_order_split_size:
+                raise AssertionError(
+                    "mix-order reductions with different finalize split sizes"
+                )
             fused_node1 = backend.fuse(self.node1, other.node1)
             fused_node2 = backend.fuse(self.node2, other.node2)
-            return FusedMixOrderReductions(
+            fused = FusedMixOrderReductions(
                 fused_node1, fused_node2, row_groups=self.row_groups
             )
+        elif self._can_join(self.node1, other, self.node2):
+            fused_node = backend.fuse(self.node1, other)
+            fused = FusedMixOrderReductions(
+                fused_node, self.node2, row_groups=self.row_groups
+            )
         else:
-            if self._can_join(self.node1, other, self.node2):
-                fused_node = backend.fuse(self.node1, other)
-                return FusedMixOrderReductions(
-                    fused_node, self.node2, row_groups=self.row_groups
-                )
-            else:
-                # The row side rejected other, so can_fuse_with accepted it for the
-                # outer side. Checking again would only cost compile time.
-                fused_node = backend.fuse(self.node2, other)
-                return FusedMixOrderReductions(
-                    self.node1, fused_node, row_groups=self.row_groups
-                )
+            # The row side rejected other, so can_fuse_with accepted it for the
+            # outer side. Checking again would only cost compile time.
+            fused_node = backend.fuse(self.node2, other)
+            fused = FusedMixOrderReductions(
+                self.node1, fused_node, row_groups=self.row_groups
+            )
+        fused.mix_order_split_size = self.mix_order_split_size
+        return fused
 
 
 class FusedStagedReduction(FusedSchedulerNode):
@@ -6936,6 +6963,7 @@ class Scheduler:
 
         self.merge_loops()
         self.finalize_multi_template_buffers()
+        self.finalize_mix_order_reductions()
         if (
             config.max_autotune_gemm or config.max_autotune
         ) and use_pipelined_autotuning():
@@ -8235,6 +8263,313 @@ class Scheduler:
 
                 out_buffer.layout = multi_node.layout
                 self._replace_node(out_buffer, multi_node, i, node)
+
+    def finalize_mix_order_reductions(self) -> None:
+        """Finalize the column sums of mix-order reductions with regular reductions.
+
+        The mix-order kernel writes the partial sums of each column reduction to an
+        ``[nsplit, d]`` buffer, which a regular second-stage reduction then reduces.
+        ``nsplit`` fixes the split size, so codegen autotunes it only for the
+        reductions skipped here, which keep the ATen finalize.
+        """
+        nodes = OrderedSet(self.nodes)
+        finalized: list[list[SchedulerNode]] = []
+        for node in list(nodes):
+            if isinstance(node, FusedMixOrderReductions):
+                finalizes = self._finalize_mix_order_reduction(node)
+                if finalizes is not None:
+                    finalized.append(finalizes)
+        if not finalized:
+            return
+        # Fusion waits until all second stages have their new sizes, because the
+        # second stages of different mix-order reductions can share a fused node.
+        self._redo_fusion([f for finalizes in finalized for f in finalizes], nodes)
+        # Old positions, not min_order: fusion (with the fusion memory timeline)
+        # and _post_fusion_custom_pass can reorder the nodes.
+        position = {
+            leaf: i for i, node in enumerate(self.nodes) for leaf in node.get_nodes()
+        }
+        self.nodes = self.topological_sort_schedule(
+            sorted(
+                nodes,
+                key=lambda n: min(
+                    (position[leaf] for leaf in n.get_nodes() if leaf in position),
+                    default=len(self.nodes),
+                ),
+            )
+        )
+        self.prune_redundant_deps(self.nodes)
+
+    def _finalize_mix_order_reduction(
+        self, node: FusedMixOrderReductions
+    ) -> list[SchedulerNode] | None:
+        """Give one mix-order reduction second stages that read its partial sums.
+
+        Returns the second stages, or None if the reduction keeps the ATen
+        finalize.
+        """
+        reductions = [n for n in node.node2.get_nodes() if n.is_reduction()]
+        if not reductions or node.row_groups > 1:
+            return None
+        if not all(MixOrderReduction.is_split_reduction(n) for n in reductions):
+            return None
+        numel, rnumel = MixOrderReduction.get_numel_rnumel(node.node1)
+        split_size = MixOrderReduction.pick_split_size(node.node1)
+        nsplit = (numel + split_size - 1) // split_size
+        if V.graph.sizevars.statically_known_leq(nsplit, 1):
+            return None
+        finalizes = self._retarget_split_second_stages(
+            reductions, nsplit, rnumel, split_size
+        )
+        if finalizes is None:
+            return None
+        node.mix_order_split_size = split_size
+        counters["inductor"]["mix_order_sched_finalize"] += len(finalizes)
+        counters["inductor"]["mix_order_sched_finalize_nodes"] += 1
+        return finalizes
+
+    @staticmethod
+    def _mix_order_finalize_data(
+        data: ir.Reduction,
+        partials_name: str,
+        size: list[sympy.Expr],
+        nsplit: sympy.Expr,
+        rnumel: sympy.Expr,
+        strides: Sequence[sympy.Expr],
+    ) -> ir.Reduction:
+        """A reduction over the ``nsplit`` rows of a ``[nsplit, rnumel]`` partials buffer.
+
+        In each row, dim ``i`` of the output ``size`` has stride ``strides[i]``.
+        """
+
+        def inner_fn(index, rindex):
+            return ops.load(
+                partials_name, rindex[0] * rnumel + sympy_dot(index, strides)
+            )
+
+        return ir.Reduction(
+            device=data.device,
+            dtype=data.dtype,
+            inner_fn=inner_fn,
+            ranges=size,
+            reduction_ranges=[nsplit],
+            reduction_type=data.reduction_type,
+            src_dtype=torch.float32,
+            reduction_hint=ReductionHint.DEFAULT,
+        )
+
+    @staticmethod
+    def _mix_order_partials_data(
+        data: ir.Reduction,
+        inner_fn: Callable[..., Any],
+        ranges: Sequence[sympy.Expr],
+        reduction_ranges: Sequence[sympy.Expr],
+        size: list[sympy.Expr],
+        split_size: int,
+    ) -> ir.Reduction:
+        """The partial sums the mix-order kernel writes, as IR of the partials layout.
+
+        Row ``s`` of the ``[nsplit, ...]`` buffer of ``size`` reduces rows
+        ``[s * split_size, (s + 1) * split_size)`` of the reduction given by
+        ``inner_fn``, ``ranges`` and ``reduction_ranges``. Codegen keeps the body
+        that the scheduler node was built with; this data keeps IR queries such as
+        ``get_read_writes`` consistent with the layout.
+        """
+        rows = sympy_product(reduction_ranges)
+        reindex = ir.View.dynamic_reshape_indexer(list(ranges), size[1:])
+        reindex_rows = ir.View.dynamic_reshape_indexer(list(reduction_ranges), [rows])
+        default = ir.Reduction.default_value(data.reduction_type, data.src_dtype)
+        index_dtype = dtype_from_size(rows)
+
+        def inner(index, rindex):
+            row = index[0] * split_size + rindex[0]
+            mask = ops.lt(
+                ops.index_expr(row, index_dtype), ops.index_expr(rows, index_dtype)
+            )
+            return ops.masked(
+                mask,
+                lambda: inner_fn(reindex(index[1:]), reindex_rows([row])),
+                default,
+            )
+
+        return ir.Reduction(
+            device=data.device,
+            dtype=torch.float32,
+            inner_fn=inner,
+            ranges=size,
+            reduction_ranges=[split_size],
+            reduction_type=data.reduction_type,
+            src_dtype=data.src_dtype,
+            reduction_hint=data.reduction_hint,
+            strict_reduction_multirow=data.strict_reduction_multirow,
+            strict_reduction_rblock=data.strict_reduction_rblock,
+        )
+
+    @staticmethod
+    def _mix_order_partials_strides(
+        body: LoopBody, name: str, layout: ir.Layout
+    ) -> list[sympy.Expr] | None:
+        """Return the strides of the dims of ``layout`` in the partial sums of column
+        reduction ``name``, or None if they are not known.
+
+        The mix-order kernel writes the partial sums dense in the loop order of
+        ``body``. Each loop is one output dim, or adjacent output dims merged, so
+        the stride of each output dim falls in the address span of one loop.
+        """
+        sizevars = V.graph.sizevars
+        index = sizevars.simplify_with_ranges(
+            body.get_write_expr(name), body.var_ranges
+        )
+        loops = [
+            (size, stride, dense)
+            for size, stride, dense in zip(
+                body.sizes[0],
+                sizevars.stride_vars(index, body.iter_vars),
+                ir.FlexibleLayout.contiguous_strides(body.sizes[0]),
+            )
+            if not sizevars.statically_known_equals(size, 1)
+        ]
+        strides: list[sympy.Expr] = []
+        for size, stride in zip(layout.size, layout.stride):
+            if sizevars.statically_known_equals(size, 1):
+                strides.append(sympy.S.Zero)
+                continue
+            matches = [
+                dense * FloorDiv(stride, loop_stride)
+                for loop_size, loop_stride, dense in loops
+                if sizevars.statically_known_multiple_of(stride, loop_stride)
+                and sizevars.statically_known_lt(stride, loop_size * loop_stride)
+            ]
+            if len(matches) != 1:
+                return None
+            strides.append(matches[0])
+        return strides
+
+    def _retarget_split_second_stages(
+        self,
+        first_stages: list[BaseSchedulerNode],
+        nsplit: sympy.Expr,
+        rnumel: sympy.Expr,
+        split_size: int,
+    ) -> list[SchedulerNode] | None:
+        """Point the existing second stages at the mix-order partial sums.
+
+        This changes the reduction size of nodes that fusion already placed, so
+        ``_redo_fusion`` fuses the fused nodes that hold them again.
+        """
+        stages: list[
+            tuple[ComputedBuffer, SchedulerNode, ComputedBuffer, list[sympy.Expr]]
+        ] = []
+        for first in first_stages:
+            outputs = first.get_outputs()
+            if not (
+                isinstance(first, SchedulerNode)
+                and isinstance(first.node, ComputedBuffer)
+                and len(outputs) == 1
+                and len(outputs[0].users) == 1
+            ):
+                return None
+            second = outputs[0].users[0].node
+            if not (
+                isinstance(second, SchedulerNode)
+                and isinstance(second.node, ComputedBuffer)
+                and isinstance(second.node.data, ir.Reduction)
+                and second.node.data.reduction_type in ("sum", "prod")
+                and V.graph.sizevars.statically_known_equals(
+                    sympy_product(second.node.get_size()), rnumel
+                )
+            ):
+                return None
+            body = first.cancelled_split_body()
+            layout = first._cancelled_split_layout()
+            strides = (
+                None
+                if body is None or layout is None
+                else self._mix_order_partials_strides(
+                    body, outputs[0].get_name(), layout
+                )
+            )
+            if strides is None:
+                return None
+            # Fused nodes with fusion-time state of their own, such as combo
+            # kernels and staged reductions, keep the ATen finalize. So do fused
+            # nodes with an ordering-only user: fusion prunes such dependencies on
+            # fused nodes (_prune_redundant_deps), and fusing the members again
+            # does not restore them.
+            container = self.name_to_fused_node[second.get_name()]
+            if container is not second and (
+                type(container) is not FusedSchedulerNode
+                or any(
+                    user.is_weak
+                    for n in container.get_nodes()
+                    for buf in n.get_outputs()
+                    for user in buf.users
+                )
+            ):
+                return None
+            stages.append((first.node, second, second.node, strides))
+
+        for partials, second, finalize, strides in stages:
+            if not isinstance(finalize.data, ir.Reduction):
+                raise AssertionError(type(finalize.data))
+            if not (
+                isinstance(partials.data, ir.Reduction)
+                and partials._original_inner_fn is not None
+                and partials._original_ranges is not None
+                and partials._original_reduction_ranges is not None
+            ):
+                raise AssertionError(partials.get_name())
+            partials.layout = ir.FixedLayout(
+                partials.get_device_or_error(), torch.float32, [nsplit, rnumel]
+            )
+            partials.data = self._mix_order_partials_data(
+                partials.data,
+                partials._original_inner_fn,
+                partials._original_ranges,
+                partials._original_reduction_ranges,
+                [nsplit, rnumel],
+                split_size,
+            )
+            finalize.data = self._mix_order_finalize_data(
+                finalize.data,
+                partials.get_name(),
+                list(finalize.get_size()),
+                nsplit,
+                rnumel,
+                strides,
+            )
+            finalize.get_default_sizes_body.clear_cache(finalize)
+            second.recompute_size_and_body()
+            if config.loop_ordering_after_fusion:
+                second.merge_loops()
+        return [second for _, second, _, _ in stages]
+
+    def _redo_fusion(
+        self, resized: list[SchedulerNode], nodes: OrderedSet[BaseSchedulerNode]
+    ) -> None:
+        """Fuse the members of the fused nodes that hold resized nodes again.
+
+        Fusion chose the other members for the old loop sizes. As in
+        ``GroupedSchedulerNode.unpack``, ``fuse_nodes`` decides again with the new
+        sizes, for the members of all those fused nodes together.
+        """
+        containers = OrderedSet[FusedSchedulerNode]()
+        for n in resized:
+            container = self.name_to_fused_node[n.get_name()]
+            if isinstance(container, FusedSchedulerNode):
+                containers.add(container)
+        if not containers:
+            return
+        members = [n for c in containers for n in c.get_nodes()]
+        for n in members:
+            self.name_to_fused_node[n.get_name()] = n
+        for c in containers:
+            nodes.discard(c)
+        nodes.update(self.fuse_nodes(members))
+        for c in containers:
+            fused = OrderedSet(self.name_to_fused_node[n.get_name()] for n in c.snodes)
+            if len(fused) > 1:
+                counters["inductor"]["mix_order_sched_finalize_fusions_undone"] += 1
 
     def _replace_node(
         self,
