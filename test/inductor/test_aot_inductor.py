@@ -753,7 +753,8 @@ class AOTInductorTestsTemplate:
         )
         # ROCm's clang has more to accept in the IR of a matmul template than
         # in a pointwise kernel's, such as the alias scopes of its LDS loads.
-        self.check_model(
+        _, code = run_and_get_cpp_code(
+            self.check_model,
             Model(),
             example_inputs,
             options={
@@ -764,6 +765,8 @@ class AOTInductorTestsTemplate:
             atol=1e-3,
             rtol=1e-3,
         )
+        # A single-arch kernel is a .hsaco file too.
+        FileCheck().check("_multiarch.hsaco").run(code)
 
     def test_small_constant(self):
         class Model(torch.nn.Module):
