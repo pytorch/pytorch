@@ -37,11 +37,12 @@ from torch._C._dynamo import (
 )
 
 from .. import graph_break_hints, variables
+from .._source_range_format import format_source_range
 from ..current_scope_id import current_scope_id
 from ..exc import raise_attribute_error, raise_type_error, unimplemented
 from ..guards import GuardBuilder, install_guard
 from ..source import AttrSource, Source
-from ..utils import check_num_args, check_positional, format_source_range, istype
+from ..utils import check_num_args, check_positional, istype
 
 
 # Stands in for the %p address object_repr/slot_tp_repr print: the real address
