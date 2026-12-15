@@ -1017,6 +1017,7 @@ class CompilePackage:
             guard_manager = load_guard_manager(
                 guards_state, target_code, runtime_global_scope
             )
+            guard_manager.add_shapes_spec_guard(None)
         _load_precompile_entry(
             target_code,
             guard_manager,

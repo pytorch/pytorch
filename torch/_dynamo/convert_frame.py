@@ -507,6 +507,9 @@ class ConvertFrameAssert:
 
         try:
             compile_ctx = compile_context(CompileContext(compile_id))
+            # A ShapesSpec identity is process-local. Keep these entries in the
+            # frame cache instead of persisting them in a compile package.
+            package = self._package if config._dynamic_shapes_spec is None else None
             # When recompile_limit is set, temporarily override the global
             # config so the existing exceeds_recompile_limit check uses it.
             recompile_ctx = (
@@ -534,18 +537,18 @@ class ConvertFrameAssert:
                     frame_state=frame_state,
                     compile_id=compile_id,
                     skip=skip + 1,
-                    package=self._package,
+                    package=package,
                     convert_frame_box=self._box,
                 )
         finally:
             # Restore the previous initial_global_state for nested compilation handling
             initial_global_state = prev_initial_global_state
 
-        if config.caching_precompile and self._package is not None:
+        if config.caching_precompile and package is not None:
             from .package import DynamoCache
 
             # Record that the dynamo package has changed
-            DynamoCache.record_package(self._package)
+            DynamoCache.record_package(package)
         return result
 
 
@@ -1474,6 +1477,7 @@ def _compile(
     )
 
     check_compilation_allowed("Dynamo graph compilation")
+    shapes_spec = config._dynamic_shapes_spec
 
     # Only nonlocal defs here please!
     # Time spent compiling this frame before restarting or failing analysis
@@ -1746,6 +1750,7 @@ def _compile(
 
         compile_id_str = str(compile_id) if compile_id is not None else "Unknown"
         annotation_str = "Torch-Compiled Region: " + compile_id_str
+        check_fn.guard_manager.add_shapes_spec_guard(shapes_spec)
         guarded_code = GuardedCode(
             out_code,
             check_fn.guard_manager,  # type: ignore[arg-type]

@@ -23,7 +23,11 @@ from torch.fx.experimental.symbolic_shapes import (
     free_unbacked_symbols,
     GuardOnDataDependentSymNode,
 )
-from torch.testing._internal.common_utils import HardwareClassification
+from torch.testing._internal.common_utils import (
+    HardwareClassification,
+    instantiate_parametrized_tests,
+    parametrize,
+)
 
 
 def _reset_uid_counter():
@@ -484,10 +488,42 @@ x:
             ParamsSpec({"**kwargs": [TensorSpec([ShapeVar("a")])]})  # not a dict
 
 
+@instantiate_parametrized_tests
 class TestShapeVarCompile(TestCase):
     """ShapeVar + torch.compile integration."""
 
     hw_classification = HardwareClassification.GENERIC
+
+    @parametrize("isolate_recompiles", [False, True])
+    @parametrize("warm_with_spec", [False, True])
+    def test_frame_cache_respects_shape_spec(self, isolate_recompiles, warm_with_spec):
+        def fn(x):
+            return x.relu() + 0.25
+
+        wide_spec = ShapesSpec({"x": TensorSpec([4, ShapeVar("F", min=64, max=70)])})
+        narrow_spec = ShapesSpec({"x": TensorSpec([4, ShapeVar("F", min=64, max=69)])})
+        wide = torch.compile(
+            fn,
+            fullgraph=True,
+            backend="eager",
+            dynamic_shapes=wide_spec if warm_with_spec else None,
+        )
+        narrow = torch.compile(
+            fn,
+            fullgraph=True,
+            backend="eager",
+            dynamic_shapes=narrow_spec,
+            isolate_recompiles=isolate_recompiles,
+        )
+
+        x = torch.randn(4, 70)
+        self.assertEqual(wide(x), fn(x))
+        with self.assertRaisesRegex(AssertionError, r"64 <= x.size\(\)\[1\] <= 69"):
+            narrow(x)
+
+        y = x[:, :69].contiguous()
+        self.assertEqual(narrow(y), fn(y))
+        self.assertEqual(wide(x), fn(x))
 
     def test_static_int_spec_mismatch_raises(self):
         """If shapes_spec declares a scalar int as static=10, passing 42 should error."""
@@ -1247,6 +1283,29 @@ class TestAssumptionsSpec(TestCase):
     def setUp(self):
         super().setUp()
         _reset_uid_counter()
+
+    def test_frame_cache_respects_shape_spec_assumptions(self):
+        def fn(x):
+            return x + 1
+
+        width = ShapeVar("F", min=64, max=70)
+        params = {"x": TensorSpec([4, width])}
+        wide = torch.compile(
+            fn, fullgraph=True, backend="eager", dynamic_shapes=ShapesSpec(params)
+        )
+        even = torch.compile(
+            fn,
+            fullgraph=True,
+            backend="eager",
+            dynamic_shapes=ShapesSpec(params, assumptions=[width % 2 == 0]),
+        )
+
+        odd = torch.randn(4, 69)
+        self.assertEqual(wide(odd), fn(odd))
+        x = torch.randn(4, 68)
+        self.assertEqual(even(x), fn(x))
+        with self.assertRaisesRegex(RuntimeError, "Runtime assertion failed"):
+            even(odd)
 
     def test_simple_assumption(self):
         """Assumption ``A > B`` enables ``if x.shape[0] > y.shape[0]`` to
