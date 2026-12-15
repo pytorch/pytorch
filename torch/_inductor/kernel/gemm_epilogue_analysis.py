@@ -321,6 +321,9 @@ class GemmLocalReduceAnalysis:
     grouped_tensors: dict[torch.fx.Node, GemmReductionGeometry] = dataclasses.field(
         default_factory=dict
     )
+    grouped_views: dict[torch.fx.Node, torch.fx.Node] = dataclasses.field(
+        default_factory=dict
+    )
     grouped_structural_values: dict[
         torch.fx.Node, tuple[FlexGemmStructuralInt, ...]
     ] = dataclasses.field(default_factory=dict)
@@ -497,6 +500,7 @@ class GemmLocalReduceAnalysis:
         if layout is None or not isinstance(source, torch.fx.Node):
             return False
         self.grouped_tensors[node] = layout
+        self.grouped_views[node] = node
         shape_values = shape
         if (
             isinstance(shape_values, (list, tuple, torch.Size))
@@ -584,11 +588,19 @@ class GemmLocalReduceAnalysis:
             for arg in iter_fx_node_inputs((node.args, node.kwargs))
             if arg in self.grouped_tensors
         ]
-        if grouped_layouts:
-            grouped_layout = grouped_layouts[0]
+        grouped_layout = grouped_layouts[0] if grouped_layouts else None
+        if grouped_layout is not None:
             if any(layout != grouped_layout for layout in grouped_layouts):
                 raise NotImplementedError(LOCAL_REDUCE_MIXED_GROUPED_LAYOUT_ERROR)
             self.grouped_tensors[node] = grouped_layout
+            if self.gemm is not None:
+                views = OrderedSet(
+                    self.grouped_views.get(arg)
+                    for arg in iter_fx_node_inputs((node.args, node.kwargs))
+                    if self.graph.depends_on(arg, self.gemm)
+                )
+                if len(views) == 1 and (view := next(iter(views))) is not None:
+                    self.grouped_views[node] = view
             structural_values = tuple(
                 structural
                 for arg in iter_fx_node_inputs((node.args, node.kwargs))
@@ -604,6 +616,29 @@ class GemmLocalReduceAnalysis:
             ],
             mixed_match_error,
         )
+        node_val = node.meta.get("val")
+        if (
+            isinstance(node_val, torch.Tensor)
+            and len(node_val.shape) == 3
+            and (
+                (grouped_layout is not None and grouped_layout.axis == 1)
+                or (match is not None and match.geometry.axis == 1)
+            )
+        ):
+            # An un-viewed [M, 1] column capture right-aligns to [1, M, 1] on a
+            # 3-D [M, N/g, g] N-grouped tensor when M == N/g, indexing N-groups
+            # in eager while FlexGEMM loads it along M.
+            for arg in iter_fx_node_inputs((node.args, node.kwargs)):
+                if arg in self.grouped_tensors or arg in self.matches:
+                    continue
+                val = arg.meta.get("val")
+                if (
+                    isinstance(val, torch.Tensor)
+                    and len(val.shape) == 2
+                    and not statically_known_equal(val.shape[0], 1)
+                    and statically_known_equal(val.shape[1], 1)
+                ):
+                    raise NotImplementedError(LOCAL_REDUCE_MIXED_GROUPED_LAYOUT_ERROR)
         if match is None:
             return False
         self.matches[node] = dataclasses.replace(match, value_node=node)
@@ -809,21 +844,19 @@ class GemmLocalReduceAnalysis:
             value, torch.fx.Node
         ):
             return None
-        layout = self.grouped_tensors.get(grouped_source)
-        if layout is None:
+        grouped_source = self.grouped_views.get(grouped_source)
+        if grouped_source is None:
+            return None
+        layout = self.grouped_tensors[grouped_source]
+        if not self.feed_main_grouped_reduction(value, grouped_source, layout):
             return None
         if layout.axis != 0:
-            if not self.feed_main_grouped_reduction(value, grouped_source, layout):
-                return None
             if layout.group <= LOCAL_REDUCE_FRAGMENT_WIDTH:
                 return self.match_feed_value(value, grouped_source, layout)
             raise NotImplementedError(LOCAL_REDUCE_FEED_MAIN_AXIS1_FRAGMENT_ERROR)
-        normalized = self.graph.normalized_nodes.get(grouped_source)
-        if not isinstance(normalized, NormalizedView):
-            return None
         if layout.group > LOCAL_REDUCE_FRAGMENT_WIDTH:
             raise NotImplementedError(LOCAL_REDUCE_FEED_MAIN_SAME_WARP_ERROR)
-        source_meta = normalized.source.meta.get("val")
+        source_meta = self.graph.normalized_nodes[grouped_source].source.meta.get("val")
         if (
             output_meta is not None
             and source_meta is not None
