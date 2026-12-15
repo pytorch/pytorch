@@ -1145,6 +1145,31 @@ class TestStateDict(DTensorContinuousTestBase, VerifyStateDictMixin):
             _test_multi,
         )
 
+    @with_comms
+    @skip_if_lt_x_gpu(2)
+    def test_stateless_optimizer_full_state_dict(self) -> None:
+        # SGD without momentum has no per-parameter state.
+        model = nn.Linear(4, 4, device=device_type)
+
+        def _test_stateless(broadcast_from_rank0):
+            optim = torch.optim.SGD(model.parameters(), lr=0.1)
+            options = StateDictOptions(
+                full_state_dict=True, broadcast_from_rank0=broadcast_from_rank0
+            )
+            optim_state_dict = get_optimizer_state_dict(model, optim, options=options)
+
+            new_optim = torch.optim.SGD(model.parameters(), lr=0.2)
+            set_optimizer_state_dict(
+                model, new_optim, optim_state_dict, options=options
+            )
+            self.assertEqual(optim.param_groups, new_optim.param_groups)
+            self.assertEqual(optim.state, new_optim.state)
+
+        self.run_subtests(
+            {"broadcast_from_rank0": [False, True]},
+            _test_stateless,
+        )
+
 
 class TestNoComm(MultiProcessTestCase):
     def setUp(self) -> None:
@@ -1190,6 +1215,38 @@ class TestInitOptimState(TestCase):
 
         osd = get_optimizer_state_dict(model, optim)
         self.assertEqual(sorted(osd["state"].keys()), ["bias", "weight"])
+
+
+class TestFlattenOptimNestedState(TestCase):
+    def test_nested_int_keys(self) -> None:
+        # Shampoo-like state with int keys at nested levels.
+        class NestedStateOptimizer(Optimizer):
+            def step(self, closure=None) -> None:
+                for group in self.param_groups:
+                    for param in group["params"]:
+                        state = self.state[param]
+                        if not state:
+                            state["factors"] = {
+                                0: torch.zeros_like(param),
+                                1: {"inner": {7: torch.zeros_like(param)}},
+                            }
+                        state["factors"][0].add_(param.grad)
+                        state["factors"][1]["inner"][7].add_(param.grad)
+
+        model = nn.Linear(2, 2, bias=False)
+        optim = NestedStateOptimizer(model.parameters(), {"lr": 0.1})
+        model(torch.rand(2)).sum().backward()
+        optim.step()
+        optim.zero_grad()
+
+        options = StateDictOptions(flatten_optimizer_state_dict=True)
+        osd = get_optimizer_state_dict(model, optim, options=options)
+        new_optim = NestedStateOptimizer(model.parameters(), {"lr": 0.1})
+        set_optimizer_state_dict(model, new_optim, osd, options=options)
+        self.assertEqual(new_optim.state_dict(), optim.state_dict())
+        # step() looks up the nested state by its original int keys.
+        model(torch.rand(2)).sum().backward()
+        new_optim.step()
 
 
 if __name__ == "__main__":
