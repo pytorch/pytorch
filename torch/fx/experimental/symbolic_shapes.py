@@ -3159,11 +3159,6 @@ class _SymExprLocals(dict):  # type: ignore[type-arg]
 @dataclass(frozen=True, slots=True)
 class _ShapeGuardsHelper:
     exprs: list[str]
-    # Maps guard expression index -> tuple of (source_expr, optional_label) pairs
-    # for guard expressions whose symbols intersect shape_env.unbacked_inputs.
-    unbacked_expr_sources: dict[int, tuple[tuple[str, str | None], ...]] = field(
-        default_factory=dict, kw_only=True
-    )
 
 
 # A dataclass for storing C++ expressions and helper variables
@@ -6208,6 +6203,28 @@ class ShapeEnv:
             return c_render
         return c.render(source)
 
+    def _unbacked_symbol_labels(self) -> dict[sympy.Symbol, str]:
+        """Build human-readable labels for unbacked symbols (ShapesSpec IntVar
+        names and mark_unbacked shape_ids). Called lazily on error paths only."""
+        sym_to_label: dict[sympy.Symbol, str] = {}
+        for spec_sym, compile_expr in self._spec_symbol_to_compile_symbol.items():
+            if isinstance(compile_expr, sympy.Symbol):
+                base, sep, _ = spec_sym.name.rpartition("#")
+                label = base if sep else spec_sym.name
+                if label and label != "anon":
+                    sym_to_label[compile_expr] = label
+                    resolved = self.replacements.get(compile_expr)
+                    if isinstance(resolved, sympy.Symbol):
+                        sym_to_label.setdefault(resolved, label)
+        for shape_id, compile_sym in self._shape_id_to_unbacked_symbol.items():
+            if isinstance(compile_sym, sympy.Symbol):
+                label = f"shape_id={shape_id!r}"
+                sym_to_label.setdefault(compile_sym, label)
+                resolved = self.replacements.get(compile_sym)
+                if isinstance(resolved, sympy.Symbol):
+                    sym_to_label.setdefault(resolved, label)
+        return sym_to_label
+
     def produce_guards(self, *args: Any, **kwargs: Any) -> list[str]:
         """
         Like produce_guards_verbose, but only returns the non-verbose python guard expressions
@@ -6230,6 +6247,10 @@ class ShapeEnv:
         # Indicates if we should produce guards for known static values.
         ignore_static: bool = True,
         langs: tuple[str, ...] = ("python", "verbose_python"),
+        _unbacked_guard_sources: dict[
+            int, tuple[tuple[Source, sympy.Symbol | None], ...]
+        ]
+        | None = None,
     ) -> list[_ShapeGuardsHelper]:
         """
         Generates a list of guards strings which, when evaluated in a context that
@@ -6378,63 +6399,58 @@ class ShapeEnv:
             collections.defaultdict(set)
         )
         constraint_violations: list[tuple[bool, str, Callable[[], str]]] = []
-        unbacked_source_to_symbol: dict[str, sympy.Symbol] = {}
-        unbacked_expr_sources: dict[int, tuple[tuple[str, str | None], ...]] = {}
-        unbacked_sym_to_label: dict[sympy.Symbol, str] = {}
-        if self.unbacked_inputs:
-            for spec_sym, compile_expr in self._spec_symbol_to_compile_symbol.items():
-                if isinstance(compile_expr, sympy.Symbol):
-                    label = re.sub(r"#\d+", "", spec_sym.name)
-                    unbacked_sym_to_label[compile_expr] = label
-                    resolved = self.replacements.get(compile_expr)
-                    if isinstance(resolved, sympy.Symbol):
-                        unbacked_sym_to_label.setdefault(resolved, label)
-            for shape_id, compile_sym in self._shape_id_to_unbacked_symbol.items():
-                label = f"shape_id={shape_id!r}"
-                unbacked_sym_to_label.setdefault(compile_sym, label)
-                resolved = self.replacements.get(compile_sym)
-                if isinstance(resolved, sympy.Symbol):
-                    unbacked_sym_to_label.setdefault(resolved, label)
+        if _unbacked_guard_sources is not None:
+            _unbacked_guard_sources.clear()
+        unbacked_guard_sources = (
+            _unbacked_guard_sources if self.unbacked_inputs else None
+        )
+        unbacked_source_to_symbol: dict[Source, sympy.Symbol] = {}
 
         def record_unbacked_expr(
             expr_idx: int,
             syms: Iterable[sympy.Basic],
-            extra_sources: Sequence[tuple[Source, sympy.Symbol | None]] = (),
+            extra_source: tuple[Source, sympy.Symbol | None] | None = None,
         ) -> None:
-            if not self.unbacked_inputs:
+            if unbacked_guard_sources is None:
                 return
-            sym_set = {s for s in syms if isinstance(s, sympy.Symbol)}
-            unbacked_syms = [s for s in self.unbacked_inputs if s in sym_set]
-            has_unbacked_extra = any(
-                s is not None and s in self.unbacked_inputs for _, s in extra_sources
+            unbacked_syms: list[sympy.Symbol] = []
+            backed_syms: list[sympy.Symbol] = []
+            for s in syms:
+                if isinstance(s, sympy.Symbol):
+                    if s in self.unbacked_inputs:
+                        unbacked_syms.append(s)
+                    else:
+                        backed_syms.append(s)
+            has_unbacked_extra = (
+                extra_source is not None
+                and extra_source[1] is not None
+                and extra_source[1] in self.unbacked_inputs
             )
             if not unbacked_syms and not has_unbacked_extra:
                 return
-            entries: list[tuple[str, str | None]] = []
-            seen_refs: set[str] = set()
+
+            entries: list[tuple[Source, sympy.Symbol | None]] = []
+            seen_sources: set[Source] = set()
 
             def _add_entry(src: Source, sym: sympy.Symbol | None) -> None:
-                ref = source_ref(src)
-                if ref in seen_refs:
+                if src in seen_sources:
                     return
-                seen_refs.add(ref)
-                label = unbacked_sym_to_label.get(sym) if sym is not None else None
-                entries.append((ref, label))
+                seen_sources.add(src)
+                entries.append((src, sym))
 
-            for src, sym in extra_sources:
-                _add_entry(src, sym)
-            for sym in unbacked_syms:
+            if extra_source is not None:
+                _add_entry(*extra_source)
+            for sym in sorted(unbacked_syms, key=str):
                 srcs = symbol_to_source.get(sym) or self.var_to_sources.get(sym)
                 if srcs:
                     _add_entry(srcs[0], sym)
             # Also capture backed symbols participating in mixed guards (e.g.
             # u0 == s0) so diagnostics show all values involved.
-            for sym in sorted(sym_set, key=str):
-                if sym not in self.unbacked_inputs:
-                    srcs = symbol_to_source.get(sym) or self.var_to_sources.get(sym)
-                    if srcs:
-                        _add_entry(srcs[0], None)
-            unbacked_expr_sources[expr_idx] = tuple(entries)
+            for sym in sorted(backed_syms, key=str):
+                srcs = symbol_to_source.get(sym) or self.var_to_sources.get(sym)
+                if srcs:
+                    _add_entry(srcs[0], None)
+            unbacked_guard_sources[expr_idx] = tuple(entries)
 
         printers: list[_ShapeGuardPrinter] = []
         py_printer = ShapeGuardPythonPrinter(
@@ -6550,13 +6566,13 @@ class ShapeEnv:
             if isinstance(val, SymInt) and not is_symbolic(val):
                 raise AssertionError("val must be symbolic if it is a SymInt")
 
-            if self.unbacked_inputs and isinstance(val, SymInt):
+            if unbacked_guard_sources is not None and isinstance(val, SymInt):
                 raw_expr = getattr(val.node, "_expr", None)
                 if (
                     isinstance(raw_expr, sympy.Symbol)
                     and raw_expr in self.unbacked_inputs
                 ):
-                    unbacked_source_to_symbol[source.name] = raw_expr
+                    unbacked_source_to_symbol[source] = raw_expr
 
             if isinstance(val, SymInt) and (i := val.node.maybe_as_int()) is not None:
                 val = i
@@ -6842,8 +6858,8 @@ class ShapeEnv:
                         else:
                             res = f"{res}  # (unknown source {srcname}, please file a bug)"
                     exprs.append(res)
-                if all_exprs:
-                    src_unbacked = unbacked_source_to_symbol.get(srcname)
+                if unbacked_guard_sources is not None and all_exprs:
+                    src_unbacked = unbacked_source_to_symbol.get(source)
                     if src_unbacked is None:
                         s0 = self.source_to_var.get(srcname)
                         if s0 is not None and s0 in self.unbacked_inputs:
@@ -6851,7 +6867,7 @@ class ShapeEnv:
                     record_unbacked_expr(
                         len(all_exprs[0]) - 1,
                         expr.free_symbols,
-                        extra_sources=((source, src_unbacked),),
+                        extra_source=(source, src_unbacked),
                     )
 
                 if (
@@ -6931,7 +6947,7 @@ class ShapeEnv:
                     if lang == "verbose_python":
                         guard_expr = f"{guard_expr}  # {guard.sloc}"
                     exprs.append(guard_expr)
-                if all_exprs:
+                if unbacked_guard_sources is not None and all_exprs:
                     record_unbacked_expr(
                         len(all_exprs[0]) - 1,
                         expr.free_symbols | guard.expr.free_symbols,
@@ -7034,8 +7050,14 @@ class ShapeEnv:
                         exprs.append(verbose_expr)
                     else:
                         exprs.append(printer.doprint(bound))
-                if all_exprs:
-                    record_unbacked_expr(len(all_exprs[0]) - 1, (symbol,))
+                if (
+                    unbacked_guard_sources is not None
+                    and symbol in self.unbacked_inputs
+                    and all_exprs
+                ):
+                    unbacked_guard_sources[len(all_exprs[0]) - 1] = (
+                        (sources[0], symbol),
+                    )
                 # NB: verbose_exprs are done above
 
                 # Check constraints
@@ -7077,8 +7099,6 @@ class ShapeEnv:
                         exprs.append(f"~std::isnan({printer.print_source(sources[0])})")
                     else:
                         raise NotImplementedError(f"Unimplemented for lang: {lang}")
-                if all_exprs:
-                    record_unbacked_expr(len(all_exprs[0]) - 1, (symbol,))
 
         # Exclusion guard for stable graph selection with automatic dynamic.
         #
@@ -7166,8 +7186,8 @@ class ShapeEnv:
                             f"{guard_expr}  # exclusion guard for automatic dynamic"
                         )
                     exprs.append(guard_expr)
-                if all_exprs:
-                    record_unbacked_expr(len(all_exprs[0]) - 1, excl_expr.free_symbols)
+                # NB: Do not record exclusion guards in unbacked_guard_sources;
+                # they are Dynamo-internal, not user constraints.
 
         if constraint_violations:
             warn_msgs: list[str] = []
@@ -7244,20 +7264,9 @@ class ShapeEnv:
                     raise AssertionError(
                         f"Expected _ShapeGuardCppPrinter, got {type(printer)}"
                     )
-                helpers.append(
-                    _CppShapeGuardsHelper(
-                        exprs,
-                        printer.source_to_symbol,
-                        unbacked_expr_sources=dict(unbacked_expr_sources),
-                    )
-                )
+                helpers.append(_CppShapeGuardsHelper(exprs, printer.source_to_symbol))
             else:
-                helpers.append(
-                    _ShapeGuardsHelper(
-                        exprs,
-                        unbacked_expr_sources=dict(unbacked_expr_sources),
-                    )
-                )
+                helpers.append(_ShapeGuardsHelper(exprs))
         return helpers
 
     def produce_guards_expression(

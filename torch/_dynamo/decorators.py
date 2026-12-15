@@ -1163,16 +1163,17 @@ def mark_unbacked(
         shape_id (Optional[str], default=None): An optional identifier to group unbacked dimensions together.
             All unbacked dimensions with the same shape_id will share the same unbacked symbol. This is useful when multiple tensors
             are known to have the same batch size at runtime. A runtime assertion is added
-            to ensure this property at runtime; inputs violating it at compile time raise
+            to ensure this property at runtime. Under ``torch.compile``, when Dynamo compiles
+            a frame for an input violating it, it raises
             :exc:`~torch.fx.experimental.symbolic_shapes.ConstraintViolationError`.
         min (Optional[int], default=None): Minimum value constraint for this dimension.
-            If provided, a runtime check will be added to ensure the dimension is >= min;
-            inputs violating it at compile time raise
-            :exc:`~torch.fx.experimental.symbolic_shapes.ConstraintViolationError`.
+            If provided, a runtime check will be added to ensure the dimension is >= min.
+            Under ``torch.compile``, when Dynamo compiles a frame for an input violating it,
+            it raises :exc:`~torch.fx.experimental.symbolic_shapes.ConstraintViolationError`.
         max (Optional[int], default=None): Maximum value constraint for this dimension.
-            If provided, a runtime check will be added to ensure the dimension is <= max;
-            inputs violating it at compile time raise
-            :exc:`~torch.fx.experimental.symbolic_shapes.ConstraintViolationError`.
+            If provided, a runtime check will be added to ensure the dimension is <= max.
+            Under ``torch.compile``, when Dynamo compiles a frame for an input violating it,
+            it raises :exc:`~torch.fx.experimental.symbolic_shapes.ConstraintViolationError`.
     """
     if torch.distributed.is_available() and isinstance(
         t, torch.distributed.tensor.DTensor

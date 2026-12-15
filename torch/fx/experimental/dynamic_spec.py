@@ -151,8 +151,9 @@ class IntVar(SymInt):
     Such derived ``SymInt`` values may be used directly as leaf specs in
     ``TensorSpec`` / ``ParamsSpec``.
 
-    Inputs that violate ``min``/``max`` bounds, shared-variable equality, or
-    derived-dimension constraints at compile time raise
+    Under ``torch.compile``, when Dynamo compiles a frame for an input that
+    violates ``min``/``max`` bounds, shared-variable equality, or
+    derived-dimension constraints, it raises
     :exc:`~torch.fx.experimental.symbolic_shapes.ConstraintViolationError`.
 
     Repr always includes a per-instance uid so two IntVars with the same name
@@ -252,9 +253,10 @@ def _validate_spec_sym(v: Any, *, where: str) -> None:
 class ShapeVar(IntVar):
     """Indicates that a dimension size is dynamic and is >= 0.
 
-    Subclass of `IntVar` with ``min=0`` by default. Inputs violating ``min``/``max``
-    bounds, shared-variable equality, or derived-dimension constraints at compile
-    time raise :exc:`~torch.fx.experimental.symbolic_shapes.ConstraintViolationError`.
+    Subclass of `IntVar` with ``min=0`` by default. Under ``torch.compile``,
+    when Dynamo compiles a frame for an input violating ``min``/``max`` bounds,
+    shared-variable equality, or derived-dimension constraints, it raises
+    :exc:`~torch.fx.experimental.symbolic_shapes.ConstraintViolationError`.
 
     Example::
 

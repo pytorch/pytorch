@@ -31,8 +31,9 @@ from .utils import guard_failures, orig_code_map
 if TYPE_CHECKING:
     import traceback
     import types
-    from collections.abc import Callable
+    from collections.abc import Callable, Mapping
 
+    from torch._C._dynamo.guards import GuardDebugInfo
     from torch._guards import CompileId, Source
 
     from .types import CacheEntry, DynamoFrameType
@@ -184,13 +185,38 @@ def describe_backend(backend: Callable[..., object] | None) -> str:
     return f"{prefix}{name}{location} (id={id(backend):#x})"
 
 
+def build_guard_eval_scope(
+    guard_manager: GuardManagerWrapper,
+    f_locals: Mapping[str, object],
+) -> tuple[dict[str, Any], Scope]:
+    """Build ``(global_scope, local_scope)`` for evaluating guard expressions."""
+    if guard_manager.global_scope is None:
+        raise AssertionError("guard_manager.global_scope must not be None")
+    if guard_manager.closure_vars is None:
+        raise AssertionError("guard_manager.closure_vars must not be None")
+    scope: Scope = {"L": f_locals, "G": guard_manager.global_scope["G"]}
+    scope.update(guard_manager.closure_vars)
+    return guard_manager.global_scope, scope
+
+
+def eval_guard_expr(
+    expr: str,
+    global_scope: Mapping[str, Any],
+    scope: Scope,
+) -> Any:
+    """Evaluate a single guard expression in the scope from ``build_guard_eval_scope``."""
+    eval_globals = dict(global_scope)
+    eval_globals["__compile_source__"] = expr
+    return eval(expr, eval_globals, scope)
+
+
 def get_guard_fail_reason_helper(
     guard_manager: GuardManagerWrapper,
     f_locals: dict[str, object],
     compile_id: CompileId | None,
     backend: Callable[..., object] | None,
     cache_entry_backend: Callable[..., object] | None = None,
-    guard_debug_info: Any = None,
+    guard_debug_info: GuardDebugInfo | None = None,
 ) -> str:
     """
     Return the reason why `guard_manager` failed.
@@ -198,12 +224,7 @@ def get_guard_fail_reason_helper(
     Only the first failed check of guard_manager is reported.
     """
 
-    if guard_manager.global_scope is None:
-        raise AssertionError("guard_manager.global_scope must not be None")
-    if guard_manager.closure_vars is None:
-        raise AssertionError("guard_manager.closure_vars must not be None")
-    scope = {"L": f_locals, "G": guard_manager.global_scope["G"]}
-    scope.update(guard_manager.closure_vars)
+    global_scope, scope = build_guard_eval_scope(guard_manager, f_locals)
     reasons: list[str] = []
 
     no_tensor_aliasing_check_failed = False
@@ -264,11 +285,9 @@ def get_guard_fail_reason_helper(
         )
     else:
         for part in verbose_code_parts:
-            global_scope = dict(guard_manager.global_scope)
-            global_scope["__compile_source__"] = part
             with report_compile_source_on_error():
                 try:
-                    fail_reason = eval(part, global_scope, scope)
+                    fail_reason = eval_guard_expr(part, global_scope, scope)
                 except Exception:
                     if is_recompiles_verbose_enabled():
                         continue
