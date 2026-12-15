@@ -222,9 +222,7 @@ class TestMaxAutotuneBlackwell(TestCase):
     )
     @unittest.skipIf(not meta_ws_enabled(), "Needs Meta Triton autoWS")
     def test_blackwell_persistent_tma_smem_operand_ring_first(self):
-        # The autoWS template asks the memory planner to grow the MMA operand
-        # ring before the epilogue staging ring; the fp32 output is the case
-        # that needs it.
+        # fp32 output: the wide epilogue is the case that needs operand-ring-first.
         M, N, K = 2048, 2048, 2048
         a = torch.randint(-1, 2, (M, K), device=GPU_TYPE).to(torch.bfloat16)
         b = torch.randint(-1, 2, (K, N), device=GPU_TYPE).to(torch.bfloat16)
