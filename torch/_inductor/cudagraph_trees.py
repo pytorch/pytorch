@@ -64,6 +64,7 @@ from torch._dynamo.graph_bytecode_inputs import (
 )
 from torch._dynamo.mutation_guard import GenerationTracker
 from torch._dynamo.utils import counters, dynamo_timed, preserve_rng_state
+from torch._inductor import cudagraph_pool_borrow
 from torch._inductor.compile_fx import (
     align_inputs_from_check_idxs,
     copy_misaligned_inputs,
@@ -270,11 +271,14 @@ def _initialize_tls(local: threading.local) -> None:
     # one tree manager per device
     local.tree_manager_containers = {}
     local.tree_manager_locks = defaultdict(threading.Lock)
+    # one stream per device, kept across reset_cudagraph_trees
+    local.tree_manager_streams = {}
 
     # We need to register this as an object that will be copied over as TLS when new
     # threads are created in autograd
     torch._C._stash_obj_in_tls("tree_manager_containers", local.tree_manager_containers)
     torch._C._stash_obj_in_tls("tree_manager_locks", local.tree_manager_locks)
+    torch._C._stash_obj_in_tls("tree_manager_streams", local.tree_manager_streams)
 
 
 local = threading.local()
@@ -375,6 +379,20 @@ def get_container(device_index: int) -> TreeManagerContainer:
             container_dict[device_index] = TreeManagerContainer(device_index)
 
         return container_dict[device_index]
+
+
+def get_cudagraph_tree_stream(device_index: int | None = None) -> torch.Stream:
+    """The stream this thread's cudagraph trees on the device warm up and record
+    on; their pool's blocks are allocated on it. Compiled regions that aren't
+    cudagraphed borrow the pool's dead memory only when they run on it."""
+    if device_index is None:
+        device_index = torch.accelerator.current_device_index()
+    streams = get_obj(local, "tree_manager_streams")
+    if device_index not in streams:
+        streams[device_index] = tree_backend.get_graph_interface().create_stream(
+            device_index
+        )
+    return streams[device_index]
 
 
 def get_manager(
@@ -986,6 +1004,7 @@ class CUDAGraphNode:
         mode: CompilationMode | None,
         compile_id: CompileId | None,
         liveness_check_state: _LivenessCheckState,
+        borrow_state: cudagraph_pool_borrow.PoolBorrower,
         copy_cudagraph_managed_idxs: Sequence[int] = (),
     ) -> None:
         if not isinstance(inputs, (list, tuple)):
@@ -994,6 +1013,7 @@ class CUDAGraphNode:
             )
 
         self.liveness_check_state = liveness_check_state
+        self.borrow_state = borrow_state
         self.wrapped_function = wrapped_function
         self.user_visible_output_idxs = wrapped_function.user_visible_output_idxs
         self.id = id
@@ -1205,6 +1225,8 @@ class CUDAGraphNode:
         # initialized below in _record
 
         self.checkpointed_caching_state: tree_backend.AllocatorState | None = None
+        # set only while borrowing is in use; see cudagraph_pool_borrow
+        self.borrow_checkpoint: cudagraph_pool_borrow.NodeCheckpoint | None = None
 
         # Output Storage Alias information, can be:
         # - A new, unaliased storage, or the output is None
@@ -1251,6 +1273,7 @@ class CUDAGraphNode:
                 self.outputs_metadata.append(out)
 
         if self.graph is not None:
+            self.borrow_state.before_replay()
             self.graph.replay()
 
     @functools.cached_property
@@ -1455,9 +1478,12 @@ class CUDAGraphNode:
 
     def run_graph(self) -> None:
         if self.wrapped_function.kernel_free_cudagraph:
+            # Its outputs are still reconstructed at their pool blocks.
+            self.borrow_state.on_outputs_revived()
             return
         if self.graph is None:
             raise AssertionError("expected graph to not be None")
+        self.borrow_state.before_replay()
         self.graph.replay()
 
     def all_outputs_are_dead(self) -> bool:
@@ -1678,6 +1704,7 @@ class CUDAGraphNode:
                 self.device, self.cuda_graphs_pool
             )
         )
+        self.borrow_state.on_checkpoint(self)
 
         # now, get liveness with outputs added
         for depth in range(len(self.path_weakrefs)):
@@ -2467,7 +2494,7 @@ class CUDAGraphTreeManager:
         graph_interface = tree_backend.get_graph_interface()
         with graph_capture_lock, torch.accelerator.device_index(device_index):
             torch.accelerator.synchronize()
-            self.stream = graph_interface.create_stream(device_index)
+            self.stream = get_cudagraph_tree_stream(device_index)
             self.stream.wait_stream(torch.accelerator.current_stream())
 
             # Keeps Memory Pool Alive
@@ -2475,6 +2502,8 @@ class CUDAGraphTreeManager:
                 graph_interface.create_graph()
             )
             self.cuda_graphs_thread_pool = graph_interface.create_pool()
+            # shared by all this manager's nodes
+            self.borrow_state = cudagraph_pool_borrow.PoolBorrower(self, device_index)
 
             with (
                 warnings.catch_warnings(record=True),
@@ -2572,6 +2601,7 @@ class CUDAGraphTreeManager:
     def run(self, new_inputs: list[InputType], function_id: FunctionID) -> OutputType:
         if self.graph is None:
             raise AssertionError("Running CUDAGraph after shutdown")
+        self.borrow_state.before_tree_run()
         self.mode = self.id_to_mode[function_id]
         self.compile_id = self.id_to_compile_id[function_id]
         out = self._run(new_inputs, function_id)
@@ -2874,6 +2904,7 @@ class CUDAGraphTreeManager:
         might reference a backward which invokes a CUDA Graph Node, we have to manually clear them on shutdown
         to avoid a reference cycle.
         """
+        self.borrow_state.release()
         nodes = []
         for roots in self.roots.values():
             nodes.extend(roots)
@@ -2892,6 +2923,7 @@ class CUDAGraphTreeManager:
     def record_function(
         self, new_inputs: list[InputType], function_id: FunctionID
     ) -> OutputType:
+        self.borrow_state.undo_view()
         if isinstance(self.current_node, CUDAWarmupNode):
             raise AssertionError("expected current_node to not be a CUDAWarmupNode")
         with torch._dynamo.callback_handler.install_callbacks(
@@ -2919,6 +2951,7 @@ class CUDAGraphTreeManager:
                 self.mode,
                 self.compile_id,
                 self.liveness_check_state,
+                self.borrow_state,
                 self._get_demoted_cudagraph_managed_idxs(function_id),
             )
             if self.current_node is None:
@@ -2942,6 +2975,7 @@ class CUDAGraphTreeManager:
     def run_eager(
         self, new_inputs: list[InputType], function_id: FunctionID
     ) -> OutputType:
+        self.borrow_state.undo_view()
         # this is only stored on current node, because when we start a new path,
         # we will deallocate it
         already_warm = function_id in self.warmed_up_functions
@@ -3432,6 +3466,7 @@ class CUDAGraphTreeManager:
         Checkpoint the current execution state in the caching allocator so that
         additional cudagraph recordings can be made respecting existent live storages.
         """
+        self.borrow_state.undo_view()
         if not isinstance(self.current_node, CUDAGraphNode):
             raise AssertionError(
                 f"expected current_node to be a CUDAGraphNode, got {type(self.current_node)}"
