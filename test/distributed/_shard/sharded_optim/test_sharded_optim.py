@@ -83,6 +83,13 @@ class TestShardedOptimizer(ShardedTensorTestBase):
     world_size = 4
     hw_classification = HardwareClassification.ACCELERATOR
 
+    def setUp(self):
+        # Each rank needs its own accelerator device. Keep the CPU variant in
+        # discovery and skip it before the parent setUp spawns the workers.
+        if getattr(self, "device_type", None) == "cpu":
+            self.skipTest("sharded optimizer tests need per-rank accelerator devices")
+        super().setUp()
+
     @with_comms(init_rpc=False)
     @skip_if_lt_x_gpu(4)
     def test_sharded_optim(self, device):
@@ -176,12 +183,7 @@ class TestShardedOptimizer(ShardedTensorTestBase):
         self.assertFalse("bias" in param_keys)
 
 
-instantiate_device_type_tests(
-    TestShardedOptimizer,
-    globals(),
-    except_for=["cpu"],
-    allow_xpu=True,
-)
+instantiate_device_type_tests(TestShardedOptimizer, globals(), allow_xpu=True)
 
 
 if __name__ == "__main__":
