@@ -2263,6 +2263,21 @@ class CudaReproTests(TestCase):
         self.assertEqual(expected, actual)
         self.assertIn(".to(tl.float16)", code)
 
+    @unittest.skipIf(not TEST_CUDA, "requires CUDA")
+    @parametrize("lowp_dtype", [torch.bfloat16, torch.float16])
+    @torch._inductor.config.patch(emulate_precision_casts=True)
+    def test_emulate_precision_casts_add_alpha_output(self, lowp_dtype):
+        x = torch.linspace(-4, 4, 4096, device=device_type).to(lowp_dtype)
+        y = torch.linspace(3, -5, 4096, device=device_type).to(lowp_dtype)
+
+        def fn(x, y):
+            added_twice = torch.add(torch.add(x, y, alpha=0.25), y, alpha=0.25)
+            lerped_twice = torch.lerp(torch.lerp(x, y, 0.25), y, 0.25)
+            return added_twice, lerped_twice
+
+        actual = torch.compile(fn, fullgraph=True)(x, y)
+        self.assertEqual(actual, fn(x, y), atol=0, rtol=0)
+
     @torch._inductor.config.patch(emulate_precision_casts=True)
     def test_emulate_precision_casts_norm_rounding(self):
         torch.manual_seed(0)
