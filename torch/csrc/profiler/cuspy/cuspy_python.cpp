@@ -359,13 +359,20 @@ void initCuspyBindings(py::module& m) {
         track_vec.reserve(tracks.size());
         for (const auto& item : tracks) {
           auto t = item.cast<py::tuple>();
-          track_vec.push_back(
-              {t[0].cast<uint64_t>(),
-               t[1].cast<uint64_t>(),
-               t[2].cast<bool>(),
-               t[3].cast<int32_t>(),
-               t[4].cast<int32_t>(),
-               t[5].cast<std::string>()});
+          PftraceTrack tr{
+              t[0].cast<uint64_t>(),
+              t[1].cast<uint64_t>(),
+              t[2].cast<bool>(),
+              t[3].cast<int32_t>(),
+              t[4].cast<int32_t>(),
+              t[5].cast<std::string>()};
+          if (t.size() >= 7) {
+            tr.is_named = t[6].cast<bool>();
+          }
+          if (t.size() >= 8) {
+            tr.sibling_merge_key = t[7].cast<std::string>();
+          }
+          track_vec.push_back(std::move(tr));
         }
         std::vector<std::string> name_vec;
         name_vec.reserve(name_table.size());

@@ -323,7 +323,11 @@ class _CuspyModule:
     @staticmethod
     def encode_pftrace(
         base_ns: int,
-        tracks: list[tuple[int, int, bool, int, int, str]],
+        tracks: list[
+            tuple[int, int, bool, int, int, str]
+            | tuple[int, int, bool, int, int, str, bool]
+            | tuple[int, int, bool, int, int, str, bool, str]
+        ],
         name_table: list[str],
         category_table: list[str],
         groups: list[tuple],
