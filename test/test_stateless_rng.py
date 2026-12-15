@@ -12,6 +12,7 @@ from torch.testing._internal.common_device_type import (
     dtypes,
     instantiate_device_type_tests,
     onlyAccelerator,
+    onlyCPU,
     onlyCUDA,
 )
 from torch.testing._internal.common_dtype import floating_types_and
@@ -609,6 +610,27 @@ class TestStatelessRNGDistribution(TestCase):
         result = self._gen(gen_fn_name, key, (3, 0), dtype=dtype)
         self.assertEqual(result.shape, (3, 0))
         self.assertEqual(result.dtype, dtype)
+
+    @onlyCPU
+    @parametrize("gen_fn_name", ["normal", "uniform"])
+    @dtypes(torch.float32, torch.float64)
+    def test_parallel_matches_serial(self, device, dtype, gen_fn_name):
+        # Large enough to split across threads, with odd sizes so thread ranges
+        # start mid-key and mid-Philox-call.
+        key = random.key(42, device=device)
+        keys = random.split(key, 3).unsqueeze(1)
+
+        def draw(num_threads):
+            prev = torch.get_num_threads()
+            torch.set_num_threads(num_threads)
+            try:
+                full = self._gen(gen_fn_name, key, (301, 1001), dtype=dtype)
+                batched = self._gen(gen_fn_name, keys, (3, 50001), dtype=dtype)
+                return full, batched
+            finally:
+                torch.set_num_threads(prev)
+
+        self.assertEqual(draw(4), draw(1), atol=0, rtol=0)
 
     # Distribution-specific tests
 
