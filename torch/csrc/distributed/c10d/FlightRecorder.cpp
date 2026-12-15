@@ -1,16 +1,19 @@
 #include <c10/util/FileSystem.h>
+#include <c10/util/env.h>
 #include <torch/csrc/distributed/c10d/FlightRecorderDetail.hpp>
 #include <atomic>
 #include <filesystem>
 #include <fstream>
+#ifdef _WIN32
+#include <process.h>
+#else
+#include <unistd.h>
+#endif
 
 namespace c10d {
 
 namespace {
-bool writeTraceFile(
-    const std::string& path,
-    const std::string& trace,
-    bool created) {
+bool writeTraceFile(const std::string& path, const std::string& trace) {
   std::ofstream file(path, std::ios::binary);
   if (!file.is_open()) {
     LOG(ERROR) << "Error opening file for writing Flight Recorder debug info: "
@@ -21,10 +24,6 @@ bool writeTraceFile(
   file.close();
   if (file.fail()) {
     LOG(ERROR) << "Error writing Flight Recorder debug info to file: " << path;
-    if (created) {
-      std::error_code ec;
-      std::filesystem::remove(path, ec);
-    }
     return false;
   }
   return true;
@@ -39,6 +38,11 @@ void DebugInfoWriter::write(const std::string& trace) {
   } else {
     LOG(INFO) << "Writing Flight Recorder debug info to a static file name";
   }
+  if (filename.empty()) {
+    LOG(ERROR)
+        << "Error opening file for writing Flight Recorder debug info: empty filename";
+    return;
+  }
   // Atomic temp+rename for regular files; write FIFOs, devices, symlinks
   // directly.
   const std::filesystem::path target(filename);
@@ -46,24 +50,33 @@ void DebugInfoWriter::write(const std::string& trace) {
   const auto status = std::filesystem::symlink_status(target, ec);
   if (std::filesystem::exists(status) &&
       !std::filesystem::is_regular_file(status)) {
-    if (writeTraceFile(filename, trace, /*created=*/false)) {
+    if (writeTraceFile(filename, trace)) {
       LOG(INFO) << "Finished writing Flight Recorder debug info to "
                 << filename;
     }
     return;
   }
   static std::atomic<uint64_t> tmp_count{0};
+#ifdef _WIN32
+  const auto pid = _getpid();
+#else
+  const auto pid = ::getpid();
+#endif
   const std::string tmp =
       (target.parent_path() /
-       c10::str(".", target.filename().string(), ".", tmp_count++, ".tmp"))
+       c10::str(
+           ".", target.filename().string(), ".", pid, ".", tmp_count++, ".tmp"))
           .string();
-  if (!writeTraceFile(tmp, trace, /*created=*/true)) {
-    return;
+  bool ok = writeTraceFile(tmp, trace);
+  if (ok) {
+    std::filesystem::rename(tmp, target, ec);
+    if (ec) {
+      LOG(ERROR) << "Error renaming Flight Recorder debug info " << tmp
+                 << " to " << filename << ": " << ec.message();
+      ok = false;
+    }
   }
-  std::filesystem::rename(tmp, target, ec);
-  if (ec) {
-    LOG(ERROR) << "Error renaming Flight Recorder debug info " << tmp << " to "
-               << filename << ": " << ec.message();
+  if (!ok) {
     std::filesystem::remove(tmp, ec);
     return;
   }
@@ -98,13 +111,21 @@ DebugInfoWriter& DebugInfoWriter::getWriter(int rank) {
         defaultLocation.string().c_str());
     // Prefix restarted attempts (restart<n>.) so they do not overwrite attempt
     // 0.
-    const auto attempt = c10::utils::get_env("TORCHELASTIC_RESTART_COUNT");
-    if (attempt && !attempt->empty() && *attempt != "0" &&
-        attempt->find_first_not_of("0123456789") == std::string::npos) {
+    const auto attempt_env = c10::utils::get_env("TORCHELASTIC_RESTART_COUNT");
+    int64_t attempt = 0;
+    if (attempt_env && !attempt_env->empty() &&
+        attempt_env->find_first_not_of("0123456789") == std::string::npos) {
+      try {
+        attempt = std::stoll(*attempt_env);
+      } catch (const std::exception&) {
+        attempt = 0;
+      }
+    }
+    if (attempt > 0) {
       const std::filesystem::path path(fileNamePrefix);
       fileNamePrefix =
           (path.parent_path() /
-           c10::str("restart", *attempt, ".", path.filename().string()))
+           c10::str("restart", attempt, ".", path.filename().string()))
               .string();
     }
     bool useDynamicFileName =
@@ -202,7 +223,9 @@ void dump_fr_trace_file(
   // Serialize writes so concurrent dumps cannot interleave into the same
   // file, but take the trace before locking: dump() can block on device APIs
   // and must not hold up an unrelated caller.
-  static std::mutex writeDebugInfoMutex;
+  // Intentionally leaked: background dump threads may run into static
+  // teardown.
+  static auto& writeDebugInfoMutex = *new std::mutex();
   auto trace = dump_fr_trace(
       includeCollectives, includeStackTraces, onlyActive, backend);
   std::lock_guard<std::mutex> lock(writeDebugInfoMutex);
