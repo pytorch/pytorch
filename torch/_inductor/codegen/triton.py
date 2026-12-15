@@ -2746,6 +2746,25 @@ class TritonKernelOverrides(TritonOverrides):
             if not cast.endswith(written):
                 raise AssertionError(f"unexpected index_expr cast {cast}")
             cast = cast[: -len(written)] + f".to({V.kernel.index_dtype})"
+        if dtype in (torch.int32, torch.int64) and (
+            derived or cast_dtype == torch.int32
+        ):
+            # With the flag off, this index written with the placeholder and the same
+            # index written as an explicit int32 value (value_expr) are the same text,
+            # so they are one CSE variable; in a shared body they are two. Keep the
+            # int32 source the flag-off kernel by not sharing such a body.
+            # The index as the int32 version writes it.
+            index_str = V.kernel.render_index_dtype(indexing.index_str)
+            if derived:
+                V.kernel.placeholder_index_strs.add(index_str)
+                both = index_str in V.kernel.int32_index_strs
+            else:
+                V.kernel.int32_index_strs.add(index_str)
+                both = index_str in V.kernel.placeholder_index_strs
+            if both:
+                V.kernel.set_index_dtype_separate_body_reason(
+                    "an index used both as an index and as an explicit int32 value"
+                )
         # to_dtype(..., use_compute_types=True) emits the Triton compute type
         # for cast_dtype, so the CSE metadata must be derived from that same
         # dtype.  For example, float16 requests emit tl.float32 when compute
