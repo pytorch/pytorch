@@ -133,6 +133,9 @@ class TestKernelGeneral(TestCase):
         self.assertTrue(keys)
         self.assertEqual({k[0] for k in keys}, {1})
 
+    @unittest.skipIf(
+        rt.inner_tree_order_enabled(), "requires unordered reduction order"
+    )
     def test_reduce_dim_general_path(self):
         # Non-adjacent reduced axes have no column view, so the general kernel serves them.
         x = torch.randn(8, 16, 16, device="cuda")
@@ -374,6 +377,9 @@ class TestKernelGeneral(TestCase):
         )
         self.assertEqual(out, 1)
 
+    @unittest.skipIf(
+        rt.inner_tree_order_enabled(), "requires unordered reduction order"
+    )
     def test_ti_row_and_column_views_take_the_fast_kernels(self):
         """TI views pitched, offset and channels-last layouts as rows or columns at a
         runtime pitch, so they run the row and column kernels, not the general decode."""
