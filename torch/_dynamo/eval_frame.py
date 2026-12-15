@@ -44,13 +44,23 @@ from collections.abc import Generator, Sized
 from dataclasses import dataclass
 from enum import Enum
 from os.path import dirname, join
-from typing import Any, cast, Literal, NamedTuple, ParamSpec, TYPE_CHECKING, TypeVar
+from typing import (
+    Any,
+    cast,
+    Literal,
+    NamedTuple,
+    ParamSpec,
+    Protocol,
+    TYPE_CHECKING,
+    TypeVar,
+)
 from unittest.mock import patch
 
 import sympy
 
 import torch
 import torch.fx
+import torch.fx.traceback as fx_traceback  # noqa: F401 (used by _DISABLE_WRAPPER_TEMPLATE)
 import torch.utils._pytree as pytree
 import torch.utils.checkpoint
 from torch import _guards
@@ -92,7 +102,7 @@ from torch.export.dynamic_shapes import (
     _RelaxedConstraint,
     Constraint,
 )
-from torch.fx import GraphModule, traceback as fx_traceback
+from torch.fx import GraphModule
 from torch.fx.experimental._dynamism import (
     clone_and_convert_to_meta,
     track_dynamism_across_examples,
@@ -1629,50 +1639,181 @@ class DisableContext(_TorchDynamoContext):
         return (self.__class__, ())
 
 
-_P = ParamSpec("_P")
-_R = TypeVar("_R")
-
-
-def _disabled_wrapper(
-    fn: Callable[_P, _R], *, msg: str | None = None, wrapping: bool = True
-) -> Callable[_P, _R]:
-    """Returns a wrapper that runs fn with Dynamo disabled (see DisableContext,
-    which unwraps fn first; this doesn't)."""
-
-    def _fn(*args: _P.args, **kwargs: _P.kwargs) -> _R:
+# The wrapper that runs fn with Dynamo disabled. It's generated from source so
+# that a hot callee such as a custom op kernel can get one that takes fn's own
+# parameters instead of forwarding *args, **kwargs (see _disabled_wrapper).
+# Internal names are prefixed so they can't collide with fn's parameters.
+# The generated code is compiled as this file at the template's line, so its
+# frames look like the rest of this module's: Dynamo skips them (code from
+# "<string>" is user code, which Dynamo would try to compile), stack-trace
+# filters that drop this module's frames drop them too, and tracebacks show the
+# template's lines.
+_DISABLE_WRAPPER_TEMPLATE_LINE = sys._getframe().f_lineno + 2
+_DISABLE_WRAPPER_TEMPLATE = """\
+def _make(_dynamo_fn, _dynamo_fn_name{default_params}):
+    def _fn({params}):
         # Hot path (e.g. around custom operators); keep it minimal.
-        prior = set_eval_frame(None)
+        _dynamo_prior = set_eval_frame(None)
         try:
             # disable => no callback; _callback_from_stance(None) is None ("off")
             # for most stances but False (run-only) for eager_on_recompile.
             # Install only when non-None (skips the justknob-guarded
             # _maybe_set_eval_frame on the common path).
-            callback = _callback_from_stance(None)
-            if callback is not None:
-                _maybe_set_eval_frame(callback)
+            _dynamo_callback = _callback_from_stance(None)
+            if _dynamo_callback is not None:
+                _maybe_set_eval_frame(_dynamo_callback)
             try:
-                # Only export needs the annotation work.
-                if torch.compiler.is_exporting():
-                    fn_name = getattr(fn, "__name__", type(fn).__name__)
-                    # Skip annotation for __torch_dispatch__ (internal detail).
-                    if fn_name != "__torch_dispatch__":
-                        with fx_traceback.annotate(
-                            {
-                                "_torchdynamo_disable": True,
-                                "_torchdynamo_disable_recursive": True,
-                                "_torchdynamo_disable_method": fn_name,
-                            }
-                        ):
-                            return fn(*args, **kwargs)
-                return fn(*args, **kwargs)
+                # Only export needs the annotation work. Skip annotation for
+                # __torch_dispatch__ (internal detail).
+                if (
+                    torch.compiler.is_exporting()
+                    and _dynamo_fn_name != "__torch_dispatch__"
+                ):
+                    with fx_traceback.annotate(
+                        {{
+                            "_torchdynamo_disable": True,
+                            "_torchdynamo_disable_recursive": True,
+                            "_torchdynamo_disable_method": _dynamo_fn_name,
+                        }}
+                    ):
+                        return _dynamo_fn({call_args})
+                return _dynamo_fn({call_args})
             finally:
-                if callback is not None:
+                if _dynamo_callback is not None:
                     set_eval_frame(None)
         finally:
             # Restore via _maybe_set_eval_frame so re-installing honors the
             # enable_compiler_set_eval_frame killswitch; skip when prior None.
-            if prior is not None:
-                _maybe_set_eval_frame(prior)
+            if _dynamo_prior is not None:
+                _maybe_set_eval_frame(_dynamo_prior)
+
+    return _fn
+"""
+
+
+def _function_forwarding_code(
+    fn: types.FunctionType, prefix: str, forbidden: frozenset[str]
+) -> tuple[str, str, dict[str, object]] | None:
+    """Source for a function that takes fn's parameters and passes them on,
+    avoiding the cost of forwarding ``*args, **kwargs``.
+
+    Reads ``fn.__code__`` and ``fn.__defaults__`` / ``fn.__kwdefaults__``
+    directly so annotations are never evaluated.
+
+    Returns ``(params, call_args, env)``: ``params`` declares fn's parameters,
+    with defaults bound to names in ``env``, and ``call_args`` passes them on,
+    positionally except for keyword-only ones. Names starting with ``prefix``
+    are left to the caller, except ``{prefix}default_*``, which ``env`` uses.
+    Returns None if fn has ``*args``, ``**kwargs``, positional-only
+    parameters, or a parameter named with ``prefix`` or in ``forbidden``.
+    """
+    co = fn.__code__
+    if co.co_posonlyargcount or (
+        co.co_flags & (inspect.CO_VARARGS | inspect.CO_VARKEYWORDS)
+    ):
+        return None
+    pos_names = co.co_varnames[: co.co_argcount]
+    kw_names = co.co_varnames[co.co_argcount : co.co_argcount + co.co_kwonlyargcount]
+    all_names = pos_names + kw_names
+    if any(
+        name.startswith(prefix) or name in forbidden or not name.isidentifier()
+        for name in all_names
+    ):
+        return None
+    pos_defaults = fn.__defaults__ or ()
+    if len(pos_defaults) > len(pos_names):
+        return None
+    kw_defaults = fn.__kwdefaults__ or {}
+    first_default = len(pos_names) - len(pos_defaults)
+    params: list[str] = []
+    call_args: list[str] = []
+    env: dict[str, object] = {}
+    for i, name in enumerate(pos_names):
+        if i < first_default:
+            params.append(name)
+        else:
+            env[f"{prefix}default_{name}"] = pos_defaults[i - first_default]
+            params.append(f"{name}={prefix}default_{name}")
+        call_args.append(name)
+    if kw_names:
+        params.append("*")
+        for name in kw_names:
+            if name in kw_defaults:
+                env[f"{prefix}default_{name}"] = kw_defaults[name]
+                params.append(f"{name}={prefix}default_{name}")
+            else:
+                params.append(name)
+            call_args.append(f"{name}={name}")
+    return ", ".join(params), ", ".join(call_args), env
+
+
+_P = ParamSpec("_P")
+_R = TypeVar("_R")
+
+
+class _DisableWrapperMaker(Protocol):
+    """The template's _make: returns a wrapper with fn's calling contract."""
+
+    def __call__(
+        self, fn: Callable[_P, _R], fn_name: str, /, *defaults: object
+    ) -> Callable[_P, _R]: ...
+
+
+@functools.cache
+def _disable_wrapper_factory(
+    params: str, call_args: str, default_names: tuple[str, ...]
+) -> _DisableWrapperMaker:
+    src = _DISABLE_WRAPPER_TEMPLATE.format(
+        params=params,
+        call_args=call_args,
+        default_params="".join(f", {name}" for name in default_names),
+    )
+    padded = "\n" * (_DISABLE_WRAPPER_TEMPLATE_LINE - 1) + src
+    namespace: dict[str, object] = {}
+    exec(compile(padded, __file__, "exec", dont_inherit=True), globals(), namespace)
+    return cast(_DisableWrapperMaker, namespace["_make"])
+
+
+@functools.cache
+def _disable_wrapper_names() -> frozenset[str]:
+    """The names the template's wrapper looks up, which fn's parameters can't
+    shadow: this module's globals (looked up at call time, so they can be
+    patched) and attribute names, which are harmless to include."""
+    make = _disable_wrapper_factory("*args, **kwargs", "*args, **kwargs", ())
+    consts = cast(types.FunctionType, make).__code__.co_consts
+    (code,) = [c for c in consts if isinstance(c, types.CodeType)]
+    return frozenset(code.co_names)
+
+
+def _disabled_wrapper(
+    fn: Callable[_P, _R],
+    *,
+    msg: str | None = None,
+    wrapping: bool = True,
+    explicit_signature: bool = False,
+) -> Callable[_P, _R]:
+    """Returns a wrapper that runs fn with Dynamo disabled (see DisableContext,
+    which unwraps fn first; this doesn't). With explicit_signature, the wrapper
+    takes fn's own parameters when it can instead of forwarding
+    ``*args, **kwargs``, which saves ~100ns per call on a hot callee.
+    """
+    params = call_args = "*args, **kwargs"
+    defaults: dict[str, object] = {}
+    explicit = False
+    # Only a plain function's signature is what it accepts, rather than what it
+    # wraps (__wrapped__) or claims (__signature__).
+    if (
+        explicit_signature
+        and isinstance(fn, types.FunctionType)
+        and not hasattr(fn, "__signature__")
+    ):
+        code = _function_forwarding_code(fn, "_dynamo_", _disable_wrapper_names())
+        if code is not None:
+            params, call_args, defaults = code
+            explicit = True
+    make = _disable_wrapper_factory(params, call_args, tuple(defaults))
+    fn_name = getattr(fn, "__name__", type(fn).__name__)
+    _fn = make(fn, fn_name, *defaults.values())
 
     # Under some circumstances (e.g. precompile) we can end up calling @disable
     # decorator in generated bytecode and trigger recompile. This is due to the
@@ -1681,6 +1822,10 @@ def _disabled_wrapper(
     # Therefore we want to skip calling into any frame in this case.
     if wrapping:
         _fn = functools.wraps(fn)(_fn)
+    elif explicit:
+        # Argument errors are raised by the wrapper, so it needs fn's name.
+        _fn.__name__ = fn_name
+        _fn.__qualname__ = getattr(fn, "__qualname__", fn_name)
 
     _fn._torchdynamo_disable = True  # type: ignore[attr-defined]
     _fn._torchdynamo_disable_msg = msg  # type: ignore[attr-defined]
