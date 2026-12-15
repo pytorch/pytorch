@@ -8,6 +8,7 @@
 import copy
 import os
 import sys
+import unittest
 from contextlib import contextmanager, nullcontext
 from typing import Any, cast
 
@@ -173,6 +174,26 @@ class TestZeroRedundancyOptimizerSingleRank(TestZeroRedundancyOptimizerContinuou
 
         # Check that the exposed `param_groups`` are on the proper device
         self.assertEqual(o.param_groups[0]["params"][0].device, x.device)
+
+    @unittest.skipUnless(device_type == "cuda", "Requires CUDA or ROCm")
+    def test_consolidated_state_ready_on_cpu(self):
+        """Consolidated state must be readable immediately, without a device sync."""
+        param = torch.nn.Parameter(torch.zeros(1024 * 1024, device=self.device))
+        optim = ZeroRedundancyOptimizer([param], optimizer_class=AdamW, lr=0.01)
+        param.grad = torch.randn_like(param)
+        optim.step()
+        expected = optim.optim.state[param]["exp_avg"].cpu()
+
+        # Delay the copy after consolidation creates its device-side messenger,
+        # since creating that tensor can synchronize the stream.
+        def delay_copy(optimizer, state_dict):
+            torch.cuda._sleep(100_000_000)
+
+        optim.optim.register_state_dict_post_hook(delay_copy)
+        optim.consolidate_state_dict(to=0)
+        # Snapshot on CPU before any further GPU operation can mask the race.
+        actual = optim.state_dict()["state"][0]["exp_avg"].clone()
+        self.assertEqual(actual, expected)
 
     def test_lr_scheduler(self):
         """Check that a normal PyTorch ``lr_scheduler`` is usable with
