@@ -380,6 +380,20 @@ class TestCOWDevice(TestCase):
                     self.assertEqual(y, torch.full_like(y, i + 11))
                     self.assertEqual(z, torch.full_like(z, i + 21))
 
+    @unittest.skipUnless(has_triton(), "requires Triton")
+    def test_compile_reduce_overhead(self, device):
+        def fn(x):
+            y = x + 1
+            z = y._lazy_clone()
+            return y.sin() + z.cos()
+
+        compiled = torch.compile(fn, fullgraph=True, mode="reduce-overhead")
+        x = torch.ones(1024, device=device)
+        for value in [1, 3, 7, 11]:
+            torch.compiler.cudagraph_mark_step_begin()
+            x.fill_(value)
+            self.assertEqual(compiled(x), fn(x))
+
 
 @unittest.skipUnless(TEST_CUDA_GRAPH, "requires CUDA graph support")
 @unittest.skipIf(TEST_CUDAMALLOCASYNC, "requires native allocator stream metadata")
@@ -577,20 +591,6 @@ class TestCOWCudaOnly(TestCase):
             graph.replay()
             self.assertEqual(snapshot, torch.full_like(snapshot, 2))
             self.assertEqual(out, torch.full_like(out, 6))
-
-    @unittest.skipUnless(has_triton(), "requires Triton")
-    def test_compile_reduce_overhead(self, device):
-        def fn(x):
-            y = x + 1
-            z = y._lazy_clone()
-            return y.sin() + z.cos()
-
-        compiled = torch.compile(fn, fullgraph=True, mode="reduce-overhead")
-        x = torch.ones(1024, device=device)
-        for value in [1, 3, 7, 11]:
-            torch.compiler.cudagraph_mark_step_begin()
-            x.fill_(value)
-            self.assertEqual(compiled(x), fn(x))
 
 
 class TestCOWFallbackDevice(TestCase):
