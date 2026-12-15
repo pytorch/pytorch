@@ -1,15 +1,16 @@
 #pragma once
 
 #include <atomic>
+#include <condition_variable>
+#include <deque>
 #include <memory>
+#include <mutex>
 
 #include <c10/util/FbcodeMaps.h>
 #include <c10/util/Logging.h>
-#include <c10/util/Semaphore.h>
 #include <c10/util/Synchronized.h>
 
 #include <torch/nativert/detail/ITree.h>
-#include <torch/nativert/detail/MPMCQueue.h>
 #include <torch/nativert/executor/ConstantFolder.h>
 #include <torch/nativert/executor/DelegateExecutor.h>
 #include <torch/nativert/executor/ExecutionPlanner.h>
@@ -148,6 +149,12 @@ class Executor {
   // Clears stale execution frames from the pool
   void clearStaleExecutionFrames();
 
+  // For tests.
+  size_t getNumWaitingThreads() const {
+    std::lock_guard<std::mutex> lock(poolMutex_);
+    return waitingThreads_;
+  }
+
  private:
   void maybeRunConstantFolding(const std::shared_ptr<Weights>& weights);
   void validateInputs(const std::vector<c10::IValue>& inputs) const;
@@ -156,6 +163,18 @@ class Executor {
   int64_t getCurrentTimestampSeconds() const;
 
   void initWeights(const std::shared_ptr<Weights>& weights);
+
+  struct CleanupResult {
+    std::deque<std::unique_ptr<ExecutionFrame>> framesToDestroy;
+    size_t totalBeforeCleanup{0};
+  };
+
+  // Must be called with poolMutex_ held. The returned frames keep their slots
+  // in numExecutionFrames_ until destroyStaleFrames() destroys them.
+  CleanupResult clearStaleExecutionFramesLocked(int64_t now);
+  // Must be called without poolMutex_ held.
+  void destroyStaleFrames(CleanupResult&& cleanup);
+  void releaseFrameSlotLocked();
 
   std::unique_ptr<GraphExecutorBase> graphExecutor_;
 
@@ -166,17 +185,19 @@ class Executor {
 
   std::optional<ConstantFolder> constantFolder_;
 
-  c10::Semaphore sem_;
-  torch::nativert::detail::MPMCQueue<std::unique_ptr<ExecutionFrame>>
-      executionFrames_;
-  torch::nativert::detail::MPMCQueue<std::unique_ptr<ExecutionFrame>>
-      inactiveExecutionFrames_;
-  std::atomic_int64_t numExecutionFrames_;
-
+  // NOTE: Declared before frame pools so pooled ExecutionFrames are destroyed
+  // while layoutPlanner_ is still alive.
   std::unique_ptr<LayoutPlanner> layoutPlanner_;
-  std::atomic_int64_t lastClearedTimestamp_;
-  std::mutex cleanupLock_;
-  std::atomic_bool clearingInProgress_{false};
+
+  // Guards the frame lists, waitingThreads_, lastClearedTimestamp_ and all
+  // writes to numExecutionFrames_ (atomic only for getNumExecutionFrames()).
+  mutable std::mutex poolMutex_;
+  std::condition_variable poolCv_;
+  std::deque<std::unique_ptr<ExecutionFrame>> executionFrames_;
+  std::deque<std::unique_ptr<ExecutionFrame>> inactiveExecutionFrames_;
+  std::atomic_int64_t numExecutionFrames_{0};
+  size_t waitingThreads_{0};
+  int64_t lastClearedTimestamp_;
 };
 
 } // namespace torch::nativert
