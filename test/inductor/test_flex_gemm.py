@@ -2759,8 +2759,18 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
                 (6, 72, 192), (6, 72, 96, 2), bmm_captures=True
             )
         )
+        # Normalized 1-D [N] captures have [1, N] metadata before w.view(N/g, g).
+        self.assertTrue(
+            _capture_view_preserves_axes((1, 64), (8, 8), bmm_captures=False)
+        )
         self.assertFalse(
             _capture_view_preserves_axes((1, 8), (8, 1), bmm_captures=False)
+        )
+        self.assertFalse(
+            _capture_view_preserves_axes((1, 8), (1, 8, 1), bmm_captures=False)
+        )
+        self.assertFalse(
+            _capture_view_preserves_axes((4, 4), (4, 4, 1), bmm_captures=False)
         )
 
     @skipIfNoCuteDSL
