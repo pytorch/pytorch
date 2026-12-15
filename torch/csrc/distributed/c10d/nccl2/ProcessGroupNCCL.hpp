@@ -16,6 +16,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <functional>
 #include <list>
 #include <map>
 #include <memory>
@@ -26,6 +27,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <type_traits>
 #include <unordered_map>
 #include <vector>
 
@@ -36,6 +38,7 @@
 #include <c10/cuda/CUDACachingAllocator.h>
 #include <c10/cuda/CUDAGuard.h>
 #include <c10/cuda/CUDAStream.h>
+#include <c10/util/FunctionRef.h>
 #include <cuda_runtime.h>
 #include <nccl.h>
 
@@ -44,7 +47,6 @@
 #include <torch/csrc/distributed/c10d/Store.hpp>
 #include <torch/csrc/distributed/c10d/Work.hpp>
 
-#include <torch/csrc/distributed/c10d/nccl2/Batch.hpp>
 #include <torch/csrc/distributed/c10d/nccl2/NcclApi.hpp>
 #include <torch/csrc/distributed/c10d/nccl2/WorkNCCL.hpp>
 
@@ -84,8 +86,9 @@ TORCH_API void waitForNcclChildComm(
     std::chrono::milliseconds timeout,
     std::string_view operation);
 
-// A coalescing window's batch result; defined in ProcessGroupNCCLBackend.cpp.
-struct CoalescedBatchResult;
+// Single batch work object accumulating pending NCCL ops during a coalescing
+// window or *_coalesced call; defined in CoalescingNCCL.cpp.
+class CoalescedBatch;
 
 // Custom exception class for better error handling
 class NCCLException : public std::exception {
@@ -269,6 +272,7 @@ class TORCH_API ProcessGroupNCCL : public ::c10d::Backend {
 #endif
   }
   void startCoalescing() override;
+  bool cancelCoalescing() noexcept override;
   c10::intrusive_ptr<::c10d::Work> endCoalescing() override;
   void startTimeEstimate() override;
   float endTimeEstimate() override;
@@ -408,6 +412,8 @@ class TORCH_API ProcessGroupNCCL : public ::c10d::Backend {
 
   friend class WorkNCCL;
   friend class WindowNCCL;
+  friend class CoalescedBatch;
+  friend class CoalescedOpWork;
 
  protected:
   void waitForNcclOperation(
@@ -477,7 +483,8 @@ class TORCH_API ProcessGroupNCCL : public ::c10d::Backend {
     RedOpRAII(RedOpRAII&& other) noexcept
         : ncclRedOp_(other.ncclRedOp_),
           comm_(other.comm_),
-          nccl_api_(std::move(other.nccl_api_)) {
+          nccl_api_(std::move(other.nccl_api_)),
+          factor_(std::move(other.factor_)) {
       other.comm_ = nullptr;
     }
     RedOpRAII& operator=(RedOpRAII&& other) noexcept {
@@ -491,11 +498,18 @@ class TORCH_API ProcessGroupNCCL : public ::c10d::Backend {
         ncclRedOp_ = other.ncclRedOp_;
         comm_ = other.comm_;
         nccl_api_ = std::move(other.nccl_api_);
+        factor_ = std::move(other.factor_);
         other.comm_ = nullptr;
       }
       return *this;
     }
     ~RedOpRAII();
+
+    // Detach without calling ncclRedOpDestroy (used when tearing down a
+    // cancelled batch whose communicator is already failed/aborted).
+    void release() noexcept {
+      comm_ = nullptr;
+    }
 
     operator ncclRedOp_t() const {
       return ncclRedOp_;
@@ -504,7 +518,171 @@ class TORCH_API ProcessGroupNCCL : public ::c10d::Backend {
     ncclRedOp_t ncclRedOp_{ncclMaxRedOp};
     ncclComm_t comm_{nullptr};
     std::shared_ptr<NcclApi> nccl_api_;
+    // Keeps a tensor PREMUL_SUM factor alive until NCCL finishes reading it.
+    at::Tensor factor_;
   };
+
+  using NcclLaunchFn = std::function<void(NcclApi&, ncclComm_t, cudaStream_t)>;
+  using PostCopyFn = std::function<void(at::cuda::CUDAStream)>;
+
+  // Coalescing helpers (CoalescingNCCL.cpp).
+  bool isCoalescing() const noexcept {
+    return coalescing_batch_ != nullptr;
+  }
+  void closeCoalescing(bool touch_comm = false) noexcept;
+  c10::intrusive_ptr<::c10d::Work> queueCoalescedOp(
+      std::string_view coll_name,
+      cudaStream_t stream,
+      std::chrono::milliseconds timeout,
+      std::vector<at::Tensor> retained_tensors,
+      bool host_blocking,
+      bool flush_after,
+      NcclLaunchFn launch,
+      PostCopyFn post_copy);
+  void addCoalescedPostCopy(
+      std::vector<at::Tensor> write_tensors,
+      PostCopyFn post_copy);
+  ncclRedOp_t retainCoalescedRedOp(RedOpRAII&& op);
+  void setWorkOutputs(
+      const c10::intrusive_ptr<::c10d::Work>& work,
+      std::vector<at::Tensor> outputs);
+  c10::intrusive_ptr<::c10d::Work> runCoalescedOp(
+      std::string_view coll_name,
+      std::vector<at::Tensor> outputs,
+      c10::function_ref<void()> issue_ops);
+
+  template <typename T>
+  static std::vector<at::Tensor> toTensorVec(const T& tensors) {
+    using D = std::decay_t<T>;
+    if constexpr (std::is_same_v<D, std::nullopt_t>) {
+      return {};
+    } else if constexpr (std::is_same_v<D, at::Tensor>) {
+      return tensors.defined() ? std::vector<at::Tensor>{tensors}
+                               : std::vector<at::Tensor>{};
+    } else {
+      return tensors;
+    }
+  }
+
+  // Issue an NCCL operation immediately (fast path) or append it to the active
+  // coalescing batch so endCoalescing() launches all ops in one NCCL group
+  // backed by a single WorkNCCL.
+  template <
+      typename Inputs,
+      typename Outputs,
+      typename LaunchFn,
+      typename PostCopy = std::nullptr_t>
+  c10::intrusive_ptr<::c10d::Work> issueOp(
+      std::string_view coll_name,
+      const char* err_str,
+      cudaStream_t stream,
+      std::chrono::milliseconds timeout,
+      bool async_op,
+      const Inputs& inputs,
+      const Outputs& outputs,
+      at::ArrayRef<at::Tensor> record_inputs,
+      bool needs_group,
+      bool host_blocking,
+      LaunchFn&& launch,
+      PostCopy&& post_copy = nullptr,
+      bool flush_after = false) {
+    using Ret =
+        std::invoke_result_t<LaunchFn&, NcclApi&, ncclComm_t, cudaStream_t>;
+    static_assert(
+        std::is_same_v<Ret, ncclResult_t> || std::is_void_v<Ret>,
+        "issueOp launch callable must return ncclResult_t or void");
+
+    if (C10_UNLIKELY(coalescing_batch_ != nullptr)) {
+      NcclLaunchFn wrapped_launch;
+      if constexpr (std::is_same_v<Ret, ncclResult_t>) {
+        wrapped_launch = [fn = std::forward<LaunchFn>(launch), err_str](
+                             NcclApi& api, ncclComm_t comm, cudaStream_t s) {
+          NCCL_CHECK_NONBLOCKING(&api, comm, fn(api, comm, s), err_str);
+        };
+      } else {
+        wrapped_launch = std::forward<LaunchFn>(launch);
+      }
+      PostCopyFn wrapped_copy;
+      if constexpr (!std::is_same_v<std::decay_t<PostCopy>, std::nullptr_t>) {
+        wrapped_copy = std::forward<PostCopy>(post_copy);
+      }
+      auto retained = toTensorVec(inputs);
+      auto out_vec = toTensorVec(outputs);
+      if (!out_vec.empty()) {
+        retained.insert(
+            retained.end(),
+            std::make_move_iterator(out_vec.begin()),
+            std::make_move_iterator(out_vec.end()));
+      }
+      return queueCoalescedOp(
+          coll_name,
+          stream,
+          timeout,
+          std::move(retained),
+          host_blocking,
+          flush_after,
+          std::move(wrapped_launch),
+          std::move(wrapped_copy));
+    }
+
+    c10::intrusive_ptr<WorkNCCL> work;
+    if constexpr (std::is_same_v<std::decay_t<Inputs>, std::nullopt_t>) {
+      work = createWork(stream, timeout);
+    } else {
+      work = async_op ? createWork(stream, timeout, inputs)
+                      : createWork(stream, timeout);
+    }
+    if (host_blocking) {
+      work->setHostBlocking(true);
+    }
+    work->recordStart(coll_name, record_inputs);
+
+    if (needs_group) {
+      NCCL_CHECK(
+          nccl_api_,
+          nccl_comm_,
+          nccl_api_->groupStart(),
+          "NCCL GroupStart failed");
+      try {
+        if constexpr (std::is_same_v<Ret, ncclResult_t>) {
+          NCCL_CHECK_NONBLOCKING(
+              nccl_api_,
+              nccl_comm_,
+              launch(*nccl_api_, nccl_comm_, stream),
+              err_str);
+        } else {
+          launch(*nccl_api_, nccl_comm_, stream);
+        }
+      } catch (...) {
+        NCCL_CHECK_IGNORE(
+            nccl_api_, nccl_api_->groupEnd(), "NCCL GroupEnd failed");
+        throw;
+      }
+      waitForNcclOperation(
+          nccl_api_->groupEnd(), timeout, "NCCL GroupEnd failed");
+    } else {
+      if constexpr (std::is_same_v<Ret, ncclResult_t>) {
+        waitForNcclOperation(
+            launch(*nccl_api_, nccl_comm_, stream), timeout, err_str);
+      } else {
+        launch(*nccl_api_, nccl_comm_, stream);
+      }
+    }
+
+    if constexpr (!std::is_same_v<std::decay_t<PostCopy>, std::nullptr_t>) {
+      if constexpr (std::is_same_v<std::decay_t<PostCopy>, PostCopyFn>) {
+        if (post_copy) {
+          post_copy(at::cuda::getStreamFromExternal(stream, device_.index()));
+        }
+      } else {
+        post_copy(at::cuda::getStreamFromExternal(stream, device_.index()));
+      }
+    }
+
+    work->recordEnd();
+    enqueueWork(work, stream);
+    return work;
+  }
 
   // One-time bootstrap of the NCCL communicator on `device`. Subsequent calls
   // validate the same device.
@@ -524,95 +702,91 @@ class TORCH_API ProcessGroupNCCL : public ::c10d::Backend {
   // Internal NCCL engine helpers (port of TorchCommNCCL). These take c10d
   // option fields directly (c10d::ReduceOp + resolved timeout/root/async),
   // not torchcomms-specific option objects.
-  c10::intrusive_ptr<WorkNCCL> sendImpl(
+  c10::intrusive_ptr<::c10d::Work> sendImpl(
       const at::Tensor& tensor,
       int dst,
       bool async_op,
       std::chrono::milliseconds timeout);
-  c10::intrusive_ptr<WorkNCCL> recvImpl(
+  c10::intrusive_ptr<::c10d::Work> recvImpl(
       at::Tensor& tensor,
       int src,
       bool async_op,
       std::chrono::milliseconds timeout);
-  c10::intrusive_ptr<WorkNCCL> batch_op_issue(
-      const std::vector<BatchSendRecv::P2POp>& ops,
-      bool async_op,
-      std::chrono::milliseconds timeout);
   MaterializedCollectiveConfig materializeConfig(
       const OptionalCollectiveConfig& config);
-  c10::intrusive_ptr<WorkNCCL> broadcastImpl(
+  c10::intrusive_ptr<::c10d::Work> broadcastImpl(
       at::Tensor& tensor,
       int root,
       bool async_op,
       std::chrono::milliseconds timeout,
       const MaterializedCollectiveConfig& config = {});
-  c10::intrusive_ptr<WorkNCCL> all_reduce(
+  c10::intrusive_ptr<::c10d::Work> all_reduce(
       at::Tensor& tensor,
       const ::c10d::ReduceOp& op,
       bool async_op,
       std::chrono::milliseconds timeout,
       const MaterializedCollectiveConfig& config = {});
-  c10::intrusive_ptr<WorkNCCL> reduceImpl(
+  c10::intrusive_ptr<::c10d::Work> reduceImpl(
       const at::Tensor& tensor,
       int root,
       const ::c10d::ReduceOp& op,
       bool async_op,
       std::chrono::milliseconds timeout,
       const MaterializedCollectiveConfig& config = {});
-  c10::intrusive_ptr<WorkNCCL> all_gather(
+  c10::intrusive_ptr<::c10d::Work> all_gather(
       const std::vector<at::Tensor>& tensor_list,
       const at::Tensor& tensor,
       bool async_op,
       std::chrono::milliseconds timeout,
       const MaterializedCollectiveConfig& config = {});
-  c10::intrusive_ptr<WorkNCCL> allGatherSingleImpl(
+  c10::intrusive_ptr<::c10d::Work> allGatherSingleImpl(
       at::Tensor& output,
       const at::Tensor& input,
       bool async_op,
       std::chrono::milliseconds timeout,
       const MaterializedCollectiveConfig& config = {});
-  c10::intrusive_ptr<WorkNCCL> reduce_scatter(
+  c10::intrusive_ptr<::c10d::Work> reduce_scatter(
       at::Tensor& output,
       const std::vector<at::Tensor>& input_list,
       const ::c10d::ReduceOp& op,
       bool async_op,
       std::chrono::milliseconds timeout,
       const MaterializedCollectiveConfig& config = {});
-  c10::intrusive_ptr<WorkNCCL> reduceScatterSingleImpl(
+  c10::intrusive_ptr<::c10d::Work> reduceScatterSingleImpl(
       at::Tensor& output,
       const at::Tensor& input,
       const ::c10d::ReduceOp& op,
       bool async_op,
       std::chrono::milliseconds timeout,
       const MaterializedCollectiveConfig& config = {});
-  c10::intrusive_ptr<WorkNCCL> allToAllSingleImpl(
+  c10::intrusive_ptr<::c10d::Work> allToAllSingleImpl(
       at::Tensor& output,
       const at::Tensor& input,
       bool async_op,
       std::chrono::milliseconds timeout,
       const MaterializedCollectiveConfig& config = {});
-  c10::intrusive_ptr<WorkNCCL> all_to_all_v_single(
+  c10::intrusive_ptr<::c10d::Work> all_to_all_v_single(
       at::Tensor& output,
       const at::Tensor& input,
       const std::vector<uint64_t>& output_split_sizes,
       const std::vector<uint64_t>& input_split_sizes,
       bool async_op,
       std::chrono::milliseconds timeout);
-  c10::intrusive_ptr<WorkNCCL> all_to_all(
+  c10::intrusive_ptr<::c10d::Work> all_to_all(
       const std::vector<at::Tensor>& output_tensor_list,
       const std::vector<at::Tensor>& input_tensor_list,
       bool async_op,
       std::chrono::milliseconds timeout);
-  c10::intrusive_ptr<WorkNCCL> barrierImpl(
+  c10::intrusive_ptr<::c10d::Work> barrierImpl(
       bool async_op,
       std::chrono::milliseconds timeout);
-  c10::intrusive_ptr<WorkNCCL> scatterImpl(
+  c10::intrusive_ptr<::c10d::Work> scatterImpl(
       at::Tensor& output_tensor,
       const std::vector<at::Tensor>& input_tensor_list,
       int root,
       bool async_op,
       std::chrono::milliseconds timeout);
-  c10::intrusive_ptr<WorkNCCL> gatherImpl(
+  c10::intrusive_ptr<::c10d::Work> gatherImpl(
       const std::vector<at::Tensor>& output_tensor_list,
       const at::Tensor& input_tensor,
       int root,
@@ -642,10 +816,6 @@ class TORCH_API ProcessGroupNCCL : public ::c10d::Backend {
   void enqueueWork(
       const c10::intrusive_ptr<WorkNCCL>& work,
       cudaStream_t stream);
-  // Folds a *_coalesced op's per-tensor works into the last one.
-  c10::intrusive_ptr<WorkNCCL> coalesceWorks(
-      std::vector<c10::intrusive_ptr<WorkNCCL>> works,
-      std::vector<at::Tensor> outputs);
   bool getGraphCaptureMode();
   cudaStream_t getOperationStream(bool async_op);
   void ensureTensorContiguous(const at::Tensor& tensor);
@@ -767,14 +937,13 @@ class TORCH_API ProcessGroupNCCL : public ::c10d::Backend {
   std::unordered_map<int64_t, ::c10d::AbortHook> abortHooks_;
   std::mutex abort_hooks_mutex_;
 
-  // Active coalescing batch (port of BackendWrapper). Engaged between
-  // startCoalescing() and endCoalescing(); send()/recv() append into it.
-  std::optional<BatchSendRecv> coalescing_batch_;
-  // Works enqueued while coalescing_batch_ is engaged; endCoalescing()
-  // returns a work covering all of them.
-  std::vector<c10::intrusive_ptr<WorkNCCL>> coalescing_works_;
-  // Shared by the batch's send()/recv() sentinels; filled in endCoalescing().
-  std::shared_ptr<CoalescedBatchResult> coalescing_result_;
+  // Active coalescing batch. Created by startCoalescing() (or a standalone
+  // *_coalesced call), holds all pending NCCL launches, and issues them in one
+  // ncclGroupStart/End backed by a single WorkNCCL when the window closes.
+  // coalescing_mutex_ serializes window open/close/cancel ownership transfer
+  // (e.g. concurrent cancelCoalescing() calls with the GIL released).
+  std::mutex coalescing_mutex_;
+  std::shared_ptr<CoalescedBatch> coalescing_batch_;
 
   // Configs issued between startTimeEstimate() and endTimeEstimate().
   bool time_estimate_active_ = false;

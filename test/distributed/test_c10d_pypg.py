@@ -436,6 +436,41 @@ class TestPyProcessGroup(TestCase):
         self.assertEqual(pg.end_coalescing_count, 1)
         self.assertEqual(len(cm.works), 1)
 
+    def test_coalescing_manager_cancel_on_error(self):
+        pg = CoalescingProcessGroup(0, 1)
+        device = torch.device("cpu")
+        with self.assertRaisesRegex(RuntimeError, "boom"):
+            with _coalescing_manager(pg, device):
+                raise RuntimeError("boom")
+        self.assertEqual(pg.start_coalescing_count, 1)
+        self.assertEqual(pg.end_coalescing_count, 1)
+
+        # Calling _cancel_coalescing when no window is open is a no-op.
+        pg._cancel_coalescing(device)
+        self.assertEqual(pg.end_coalescing_count, 1)
+
+    def test_coalescing_manager_start_failure_leaves_no_op_list(self):
+        class FailingStartPG(CoalescingProcessGroup):
+            def start_coalescing(self, device):
+                raise RuntimeError("start failed")
+
+        pg = FailingStartPG(0, 1)
+        device = torch.device("cpu")
+        with self.assertRaisesRegex(RuntimeError, "start failed"):
+            with _coalescing_manager(pg, device):
+                pass
+        self.assertNotIn(pg, dist.distributed_c10d._world.pg_coalesce_state)
+
+    def test_coalescing_manager_config_mismatch_ends_window_once(self):
+        pg = CoalescingProcessGroup(0, 1)
+        device = torch.device("cpu")
+        with self.assertRaisesRegex(RuntimeError, "same config"):
+            with _coalescing_manager(pg, device):
+                dist.all_reduce(torch.ones(2), group=pg)
+                dist.all_reduce(torch.ones(2), group=pg, config={"k": 1})
+        self.assertEqual(pg.start_coalescing_count, 1)
+        self.assertEqual(pg.end_coalescing_count, 1)
+
     def test_abort_shutdown(self) -> None:
         # verify this are noops
         pg = DummyAttrProcessGroup(0, 1)

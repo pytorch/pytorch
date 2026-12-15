@@ -3303,6 +3303,14 @@ This API is experimental and subject to change.)")
               py::arg("device_type"),
               py::call_guard<py::gil_scoped_release>())
           .def(
+              "_cancel_coalescing",
+              [](const c10::intrusive_ptr<::c10d::ProcessGroup>& self,
+                 const c10::Device& device) {
+                self->cancelCoalescing(device.type());
+              },
+              py::arg("device_type"),
+              py::call_guard<py::gil_scoped_release>())
+          .def(
               "_register_backend",
               [](const c10::intrusive_ptr<::c10d::ProcessGroup>& self,
                  const c10::Device& device,
@@ -4086,6 +4094,10 @@ Args:
           .def(
               "_end_coalescing",
               &::c10d::Backend::endCoalescing,
+              py::call_guard<py::gil_scoped_release>())
+          .def(
+              "_cancel_coalescing",
+              [](::c10d::Backend& self) { self.cancelCoalescing(); },
               py::call_guard<py::gil_scoped_release>())
           .def(
               "supports_tensor_alloc",

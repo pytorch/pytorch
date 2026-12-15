@@ -5,6 +5,7 @@
 #include <torch/csrc/distributed/c10d/ProcessGroup.hpp>
 #include <torch/csrc/jit/python/pybind_utils.h>
 #include <torch/csrc/utils/pybind.h>
+#include <atomic>
 
 namespace c10d {
 
@@ -581,6 +582,7 @@ class PyProcessGroup : public ProcessGroup {
         static_cast<const ProcessGroup*>(this), "start_coalescing");
     if (override) {
       override(c10::Device(deviceType));
+      window_open_.store(true, std::memory_order_release);
       return;
     }
     return ProcessGroup::startCoalescing(deviceType);
@@ -588,6 +590,7 @@ class PyProcessGroup : public ProcessGroup {
 
   c10::intrusive_ptr<Work> endCoalescing(c10::DeviceType deviceType) override {
     pybind11::gil_scoped_acquire gil;
+    window_open_.store(false, std::memory_order_release);
     pybind11::function override = pybind11::get_override(
         static_cast<const ProcessGroup*>(this), "end_coalescing");
     if (override) {
@@ -596,6 +599,21 @@ class PyProcessGroup : public ProcessGroup {
     }
     return ProcessGroup::endCoalescing(deviceType);
   }
+
+  // Python has no hook to discard a window, so a cancelled one is ended once.
+  void cancelCoalescing(c10::DeviceType deviceType) noexcept override {
+    if (!window_open_.exchange(false, std::memory_order_acq_rel)) {
+      return ProcessGroup::cancelCoalescing(deviceType);
+    }
+    try {
+      endCoalescing(deviceType);
+    } catch (const std::exception& e) {
+      TORCH_WARN("Failed to end a cancelled coalescing window: ", e.what());
+    }
+  }
+
+ private:
+  std::atomic<bool> window_open_{false};
 };
 
 class TORCH_PYTHON_API PythonOnCompletionHook {
