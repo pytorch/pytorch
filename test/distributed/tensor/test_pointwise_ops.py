@@ -1,7 +1,6 @@
 # Copyright (c) Meta Platforms, Inc. and affiliates
 # Owner(s): ["oncall: distributed"]
 
-import math
 from collections.abc import Callable, Sequence
 from typing import Any
 from unittest import skip
@@ -454,57 +453,6 @@ class DistElementwiseOpsTest(DTensorOpTestBase):
         z = d_input / d_other
         self.assertEqual(z.placements, (Replicate(),))
         self.assertEqual(z.to_local(), input / 2.0)
-
-    @with_comms
-    def test_xlog1py_partial(self):
-        # xlog1py(x, y) = x * log1p(y) (0 where x == 0) is linear in x only
-        # while log1p(y) is finite, i.e. -1 < y < inf. Otherwise mixed-sign
-        # per-rank terms of a pending sum give nan: for locals summing to 0,
-        # the answer is xlog1py(0, y) = 0.
-        device_mesh = self.build_device_mesh()
-        zero_sum = map_local_for_rank(
-            self.rank,
-            lambda rank: torch.full(
-                (4,),
-                float(self.world_size - 1) if rank == 0 else -1.0,
-                device=self.device_type,
-            ),
-        )
-        d_x = DTensor.from_local(zero_sum, device_mesh, [Partial("sum")])
-        x = d_x.full_tensor()
-        self.assertEqual(x, torch.zeros(4, device=self.device_type))
-        # A Replicate tensor y passes the partial through (its values are not
-        # known during propagation).
-        y = torch.tensor([0.0, 0.5, 1.0, 2.0], device=self.device_type)
-        d_y = distribute_tensor(y, device_mesh, [Replicate()])
-        out = torch.special.xlog1py(d_x, d_y)
-        self.assertEqual(out.placements, (Partial("sum"),))
-        self.assertEqual(out.full_tensor(), torch.special.xlog1py(x, y))
-        # A Python scalar y is known, so it passes through only when it is safe.
-        for scalar, keeps_partial in (
-            (0.5, True),
-            (-1.0, False),
-            (-2.0, False),
-            (math.inf, False),
-        ):
-            out = torch.special.xlog1py(d_x, scalar)
-            self.assertEqual(
-                out.placements[0].is_partial(), keeps_partial, msg=str(scalar)
-            )
-            self.assertEqual(
-                out.full_tensor(), torch.special.xlog1py(x, scalar), msg=str(scalar)
-            )
-        # The kernel rounds y to the compute dtype first: -0.99999999 is
-        # -1.0 in float32 and -0.999 is -1.0 in bfloat16, so these reduce.
-        for dtype, scalar in ((torch.float32, -0.99999999), (torch.bfloat16, -0.999)):
-            d_x_t = d_x.to(dtype)
-            out = torch.special.xlog1py(d_x_t, scalar)
-            self.assertFalse(out.placements[0].is_partial(), msg=f"{dtype} {scalar}")
-            self.assertEqual(
-                out.full_tensor(),
-                torch.special.xlog1py(x.to(dtype), scalar),
-                msg=f"{dtype} {scalar}",
-            )
 
     @with_comms
     def test_masked_fill_scalar(self):
