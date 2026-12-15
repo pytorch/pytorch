@@ -348,16 +348,16 @@ XPU_BLOCKLIST = [
 XPU_DISTRIBUTED_BLOCKLIST = [
     # Not applicable to XPU, tracked by
     # https://github.com/intel/torch-xpu-ops/issues/5205
-    "distributed/rpc/cuda/test_tensorpipe_agent", #no plan to support rpc
-    "distributed/rpc/test_faulty_agent", #no plan to support rpc
-    "distributed/rpc/test_share_memory", #no plan to support rpc
-    "distributed/rpc/test_tensorpipe_agent", #no plan to support rpc
+    "distributed/rpc/cuda/test_tensorpipe_agent",  # no plan to support rpc
+    "distributed/rpc/test_faulty_agent",  # no plan to support rpc
+    "distributed/rpc/test_share_memory",  # no plan to support rpc
+    "distributed/rpc/test_tensorpipe_agent",  # no plan to support rpc
     "distributed/test_c10d_fault_tolerance",
-    "distributed/test_c10d_gloo", #no plan to support gloo
+    "distributed/test_c10d_gloo",  # no plan to support gloo
     "distributed/test_c10d_nccl2",
-    "distributed/test_c10d_spawn_gloo", #no plan to support gloo
-    "distributed/test_c10d_spawn_ucc", #no plan to support gloo
-    "distributed/test_c10d_window", 
+    "distributed/test_c10d_spawn_gloo",  # no plan to support gloo
+    "distributed/test_c10d_spawn_ucc",  # no plan to support gloo
+    "distributed/test_c10d_window",
     "distributed/test_ce_colls",
     "distributed/test_cupy_as_tensor",
     "distributed/test_nccl",
@@ -390,6 +390,8 @@ XPU_DISTRIBUTED_BLOCKLIST = [
     "distributed/optim/test_zero_redundancy_optimizer",
     "distributed/tensor/test_math_ops",
     "distributed/tensor/test_matrix_ops",
+    # int8/uint8 Partial(max/min) casts added in #207901
+    "distributed/tensor/test_pointwise_ops",
     # checkpoint background process dies
     "distributed/checkpoint/test_async_process_executor",
 ]
