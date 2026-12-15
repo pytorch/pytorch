@@ -1348,6 +1348,55 @@ class TestFlexGemmRuntimeHelpers(TestCase):
         self.assertTrue(local_reduce.feeds_main)
         self.assertEqual(local_reduce.match.geometry.axis, axis)
 
+    def test_m_axis_pointwise_main_with_large_group_aux_not_rejected_as_feed_main(self):
+        from torch._inductor.kernel.flex_gemm.fx_cutedsl_codegen import (
+            analyze_flex_gemm_epilogue,
+            gemm_node,
+        )
+        from torch.fx.experimental.proxy_tensor import make_fx
+
+        def body(a, b):
+            acc = torch.mm(a, b)
+            x = acc.view(2, 64, 16)
+            return (x.exp() * x.sigmoid()).view(128, 16), x.abs().amax(1)
+
+        graph_module = make_fx(body)(torch.randn(128, 8), torch.randn(8, 16))
+        analysis = analyze_flex_gemm_epilogue(
+            graph_module, gemm_node(graph_module, torch.ops.aten.mm.default)
+        )
+        local_reduce = analysis.outputs.local_reduce
+        self.assertIsNotNone(local_reduce)
+        self.assertFalse(local_reduce.feeds_main)
+        self.assertEqual(local_reduce.match.geometry.axis, 0)
+        self.assertEqual(local_reduce.match.geometry.group, 64)
+
+    def test_n_axis_grouped_rejects_unviewed_col_capture_when_m_equals_n_groups(self):
+        from torch._inductor.kernel.flex_gemm.fx_cutedsl_codegen import (
+            analyze_flex_gemm_epilogue,
+            gemm_node,
+        )
+        from torch.fx.experimental.proxy_tensor import make_fx
+
+        for expr in (
+            lambda x, r, col: (r - x * col).view(8, 16),
+            lambda x, r, col: (x - r * col).view(8, 16),
+        ):
+
+            def body(a, b, col):
+                acc = torch.mm(a, b)
+                x = acc.view(8, 8, 2)
+                return expr(x, x.sum(-1, keepdim=True), col)
+
+            graph_module = make_fx(body)(
+                torch.randn(8, 8), torch.randn(8, 16), torch.randn(8, 1)
+            )
+            with self.assertRaisesRegex(
+                NotImplementedError, "different grouped layouts"
+            ):
+                analyze_flex_gemm_epilogue(
+                    graph_module, gemm_node(graph_module, torch.ops.aten.mm.default)
+                )
+
     def test_output_contraction_does_not_contract_other_axes(self):
         from torch._inductor.kernel.flex_gemm.fx_cutedsl_codegen import (
             analyze_flex_gemm_epilogue,
@@ -2820,8 +2869,18 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
                 (6, 72, 192), (6, 72, 96, 2), bmm_captures=True
             )
         )
+        # Normalized 1-D [N] captures have [1, N] metadata before w.view(N/g, g).
+        self.assertTrue(
+            _capture_view_preserves_axes((1, 64), (8, 8), bmm_captures=False)
+        )
         self.assertFalse(
             _capture_view_preserves_axes((1, 8), (8, 1), bmm_captures=False)
+        )
+        self.assertFalse(
+            _capture_view_preserves_axes((1, 8), (1, 8, 1), bmm_captures=False)
+        )
+        self.assertFalse(
+            _capture_view_preserves_axes((4, 4), (4, 4, 1), bmm_captures=False)
         )
 
     @skipIfNoCuteDSL
