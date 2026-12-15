@@ -15,6 +15,10 @@ import torch
 import torch.nn as nn
 import torch.utils._pytree as pytree
 from torch._inductor.utils import GPU_ALIGN_BYTES, is_gpu, tensor_is_aligned
+from torch._prims_common import (
+    make_channels_last_strides_for,
+    make_contiguous_strides_for,
+)
 from torch.export.dynamic_shapes import _tree_map_with_path
 from torch.fx.immutable_collections import immutable_dict, immutable_list
 from torch.jit import ScriptModule
@@ -771,11 +775,16 @@ def capture_region_inputs(
 
     All captured calls of a region must be able to share one artifact, which
     is compiled from the first call. Calls are compared as ``forward`` binds
-    them: defaults filled in, and an argument passed by position or by keyword
-    counts the same. Each later call must have the same pytree structure, the
-    same tensors repeated at the same positions, and for each tensor the same
-    dtype, device, ``requires_grad``, rank and layout (memory format, or exact
-    strides); on GPU it must be 16-byte aligned if the first call is. Sizes
+    them: defaults filled in, an argument passed by position or by keyword
+    counts the same, and keyword-only arguments may come in any order.
+    Arguments collected by ``**kwargs`` keep their call order, which
+    ``forward`` can observe, so it must be the same in every call. Each later
+    call must have the same pytree structure, the same tensors repeated at
+    the same positions, and for each tensor the same dtype, device,
+    ``requires_grad``, rank and strides: the canonical strides of the same
+    memory format for its sizes (contiguous or channels-last, including the
+    strides of size-1 dims), or else exactly the strides of call 1. On GPU it
+    must be 16-byte aligned if the first call is. Sizes
     and non-tensor values are left to ``torch.export``'s input guards when the
     region is exported. A region that breaks this falls back (``status`` FALLBACK,
     ``failure_stage`` CAPTURE, ``error`` says which call and input differ)
@@ -899,12 +908,13 @@ def _call_inputs(
     """``(args, kwargs)`` of one call in a canonical form.
 
     Defaults are filled in, arguments passed by keyword to positional
-    parameters move to ``args``, and ``kwargs`` are in name order. Calls that
-    ``forward`` sees the same way get the same form, and the compiled package
-    receives its inputs in the order it was exported with.
+    parameters move to ``args``, keyword-only arguments are in signature
+    order, and arguments collected by ``**kwargs`` keep their call order,
+    which ``forward`` can observe. Calls that ``forward`` sees the same way
+    get the same form.
     """
     bound = _bind_call(module, args, kwargs)
-    return bound.args, dict(sorted(bound.kwargs.items()))
+    return bound.args, bound.kwargs
 
 
 def _leaves_with_paths(args, kwargs) -> list[tuple[str, Any]]:
@@ -931,14 +941,21 @@ def _leaves_with_paths(args, kwargs) -> list[tuple[str, Any]]:
 
 
 def _layout(tensor: torch.Tensor) -> str | tuple[int, ...]:
-    """Memory format of ``tensor``, or its exact strides if it has none."""
-    if tensor.is_contiguous():
+    """Memory format whose canonical strides ``tensor`` has, or its exact strides.
+
+    Unlike ``is_contiguous``, this compares the strides of size-1 dims too:
+    ``forward`` can read them.
+    """
+    shape, strides = tensor.shape, tuple(tensor.stride())
+    if strides == tuple(make_contiguous_strides_for(shape)):
         return "contiguous"
-    if tensor.dim() == 4 and tensor.is_contiguous(memory_format=torch.channels_last):
+    # pyrefly: ignore [bad-specialization]
+    if tensor.dim() == 4 and strides == tuple(make_channels_last_strides_for(shape)):
         return "channels_last"
-    if tensor.dim() == 5 and tensor.is_contiguous(memory_format=torch.channels_last_3d):
+    # pyrefly: ignore [bad-specialization]
+    if tensor.dim() == 5 and strides == tuple(make_channels_last_strides_for(shape)):
         return "channels_last_3d"
-    return tuple(tensor.stride())
+    return strides
 
 
 def _tensor_mismatch(expected: torch.Tensor, actual: torch.Tensor) -> str | None:
@@ -996,9 +1013,26 @@ def _validate_captured_calls(region: RegionResult) -> None:
         _, spec = pytree.tree_flatten((args, kwargs), is_leaf=_is_input_leaf)
         return spec, _leaves_with_paths(args, kwargs)
 
+    def variadic_keywords(args, kwargs) -> list[str]:
+        bound = _bind_call(region.module, args, kwargs)
+        return [
+            name
+            for param in bound.signature.parameters.values()
+            if param.kind is param.VAR_KEYWORD
+            for name in bound.arguments.get(param.name, {})
+        ]
+
     first_spec, first_pairs = flatten(*region.captured_calls[0])
     first_identities = _tensor_identity_pattern([leaf for _, leaf in first_pairs])
+    first_keywords = variadic_keywords(*region.captured_calls[0])
     for call_index, (args, kwargs) in enumerate(region.captured_calls[1:], 2):
+        keywords = variadic_keywords(args, kwargs)
+        if keywords != first_keywords and sorted(keywords) == sorted(first_keywords):
+            fail(
+                call_index,
+                f"passes **kwargs in the order {keywords}, but call 1 passes "
+                f"{first_keywords} (forward can observe the order)",
+            )
         spec, pairs = flatten(args, kwargs)
         if spec != first_spec:
             fail(call_index, "has a different argument pytree from call 1")
