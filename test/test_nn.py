@@ -13156,9 +13156,9 @@ class TestNNDeviceType(NNTestCase):
                     actual_grid = bw(grad_output_cpu.to(device), inp, grid_cpu.to(device), *tail)[1]
                     self.assertEqual(actual_grid.cpu(), expected_grid)
 
-    @onlyCUDA
+    @onlyOn(["cuda", "xpu"])
     @largeTensorTest(lambda self, device, mode, input_requires_grad:
-                     (20 if input_requires_grad else 10) * 1024**3, device="cuda")
+                     (20 if input_requires_grad else 10) * 1024**3)
     # Nearest grid-gradient-only calls are left out: their grid gradient is
     # zero and the kernel reads no input, so no large offset is exercised.
     @parametrize_test("mode,input_requires_grad", [(0, False), (0, True), (1, True)])
@@ -13203,9 +13203,9 @@ class TestNNDeviceType(NNTestCase):
         expected[1][..., 2] *= (depth - 1) / 4
         self.assertEqual(actual[1].cpu(), expected[1])
 
-    @onlyCUDA
+    @onlyOn(["cuda", "xpu"])
     @largeTensorTest(lambda self, device, mode, input_requires_grad:
-                     (20 if input_requires_grad else 10) * 1024**3, device="cuda")
+                     (20 if input_requires_grad else 10) * 1024**3)
     # Nearest grid-gradient-only calls are left out: their grid gradient is
     # zero and the kernel reads no input, so no large offset is exercised.
     @parametrize_test("mode,input_requires_grad",
@@ -14040,7 +14040,7 @@ class TestNNDeviceType(NNTestCase):
         if reduction != "none":
             self.assertTrue(torch.allclose(logits.grad.cpu(), logits_cpu.grad, rtol=rtol, atol=atol))
 
-    @onlyCUDA
+    @onlyOn(["cuda", "xpu"])
     @dtypes(torch.half, torch.bfloat16)
     def test_cross_entropy_autocast_computes_in_float(self, device, dtype):
         x = (torch.randn(64, 1000, device=device) * 4).to(dtype).requires_grad_()
