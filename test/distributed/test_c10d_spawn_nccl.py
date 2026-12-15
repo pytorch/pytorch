@@ -37,7 +37,7 @@ if not TEST_WITH_DEV_DBG_ASAN:
             not _torch_dist_nn_available, "torch.distributed.nn is not available"
         )
         def test_broadcast(self):
-            self._test_broadcast(backend)
+            self._test_broadcast(self._rank_device, backend)
 
         @requires_accelerator_dist_backend(["nccl", "xccl"])
         @skip_if_lt_x_gpu(2)
@@ -45,7 +45,7 @@ if not TEST_WITH_DEV_DBG_ASAN:
             not _torch_dist_nn_available, "torch.distributed.nn is not available"
         )
         def test_reduce(self):
-            self._test_reduce(backend)
+            self._test_reduce(self._rank_device, backend)
 
         @requires_accelerator_dist_backend(["nccl", "xccl"])
         @skip_if_lt_x_gpu(2)
@@ -53,7 +53,7 @@ if not TEST_WITH_DEV_DBG_ASAN:
             not _torch_dist_nn_available, "torch.distributed.nn is not available"
         )
         def test_allreduce(self):
-            self._test_allreduce(backend)
+            self._test_allreduce(self._rank_device, backend)
 
         @requires_accelerator_dist_backend(["nccl", "xccl"])
         @skip_if_lt_x_gpu(2)
@@ -61,7 +61,7 @@ if not TEST_WITH_DEV_DBG_ASAN:
             not _torch_dist_nn_available, "torch.distributed.nn is not available"
         )
         def test_all_gather(self):
-            self._test_all_gather(backend)
+            self._test_all_gather(self._rank_device, backend)
 
         @requires_accelerator_dist_backend(["nccl", "xccl"])
         @skip_if_lt_x_gpu(2)
@@ -69,7 +69,7 @@ if not TEST_WITH_DEV_DBG_ASAN:
             not _torch_dist_nn_available, "torch.distributed.nn is not available"
         )
         def test_all_to_all(self):
-            self._test_all_to_all(backend)
+            self._test_all_to_all(self._rank_device, backend)
 
         @requires_accelerator_dist_backend(["nccl", "xccl"])
         @skip_if_lt_x_gpu(2)
@@ -77,7 +77,7 @@ if not TEST_WITH_DEV_DBG_ASAN:
             not _torch_dist_nn_available, "torch.distributed.nn is not available"
         )
         def test_all_to_all_single(self):
-            self._test_all_to_all_single(backend)
+            self._test_all_to_all_single(self._rank_device, backend)
 
         # Test Ops only supported in NCCL and XCCL.
         @requires_accelerator_dist_backend(["nccl", "xccl"])
