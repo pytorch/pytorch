@@ -1891,6 +1891,7 @@ class TestSDPAFailureModes(NNTestCase):
     @onlyAccelerator
     @unittest.skipIf(not PLATFORM_SUPPORTS_FUSED_ATTENTION, "Does not support fused scaled dot product attention")
     @parametrize("kernel", PLATFORM_SPECIFIC_SDPA)
+    # XPU: no fused EFFICIENT_ATTENTION kernel (math fallback): https://github.com/intel/torch-xpu-ops/issues/6282
     def test_invalid_last_dim_stride(self, device, kernel: SDPBackend):
         with sdpa_kernel(backends=[kernel]):
             # Passing in a q,k,v with last dim stride not equal to 1 will error
@@ -1932,7 +1933,7 @@ class TestSDPAFailureModes(NNTestCase):
                 )
 
     @onlyAccelerator
-    @unittest.skipIf(not PLATFORM_SUPPORTS_MEM_EFF_ATTENTION, "Does not support SDPA or pre-SM80 hardware")
+    @unittest.skipIf(not (PLATFORM_SUPPORTS_MEM_EFF_ATTENTION or TEST_XPU), "Does not support SDPA or pre-SM80 hardware")
     @parametrize("fused_kernel", [SDPBackend.EFFICIENT_ATTENTION])
     def test_invalid_sdpa_kernel_grouped_query_attention_cuda(self, device, fused_kernel):
         rand_query = torch.rand(8, 8, 64, 64, device=device, dtype=torch.float16, requires_grad=True)
@@ -2566,7 +2567,7 @@ class TestSDPAFailureModes(NNTestCase):
         self.assertNotEqual(replay_offsets[0], replay_offsets[1])
 
     @onlyAccelerator
-    @unittest.skipIf(not PLATFORM_SUPPORTS_MEM_EFF_ATTENTION, "Does not support Efficient Attention")
+    @unittest.skipIf(not (PLATFORM_SUPPORTS_MEM_EFF_ATTENTION or TEST_XPU), "Does not support Efficient Attention")
     def test_mem_eff_attention_backward_requires_bias_when_bias_grad(self, device):
         q = torch.rand(2, 8, 256, 64, device=device, dtype=torch.float16, requires_grad=True)
         k = torch.rand(2, 8, 256, 64, device=device, dtype=torch.float16, requires_grad=True)
@@ -5479,6 +5480,7 @@ with sdpa_kernel([SDPBackend.CUDNN_ATTENTION]):
 
     @unittest.skipIf(not PLATFORM_SUPPORTS_MEM_EFF_ATTENTION, "Fused SDPA was not built for this system")
     @parametrize("mask_dim", [1, 2, 3, 4])
+    # XPU: no fused EFFICIENT_ATTENTION kernel (math fallback): https://github.com/intel/torch-xpu-ops/issues/6282
     def test_mem_efficient_attention_mask_variants(self, device, mask_dim: list[int]):
         dtype = torch.float16
         make_tensor = partial(torch.rand, device=device, dtype=dtype, requires_grad=True)
@@ -5812,6 +5814,7 @@ with sdpa_kernel([SDPBackend.CUDNN_ATTENTION]):
         unittest.skip('https://github.com/intel/torch-xpu-ops/issues/3133'),
         lambda p: torch.device(p['device']).type == 'xpu' and p['type'] == 'nested' and (not p['is_contiguous']),
     )
+    # XPU: no fused EFFICIENT_ATTENTION kernel (math fallback): https://github.com/intel/torch-xpu-ops/issues/6282
     def test_scaled_dot_product_attention_fused_kernels_packed(self, device, type: str, is_contiguous: bool):
         if torch.device(device).type == "xpu" and type == "nested" and not is_contiguous:
             self.skipTest("https://github.com/intel/torch-xpu-ops/issues/3133")
@@ -5949,6 +5952,7 @@ with sdpa_kernel([SDPBackend.CUDNN_ATTENTION]):
     @unittest.skipIf(not PLATFORM_SUPPORTS_MEM_EFF_ATTENTION, "Efficient Attention was not built for this system")
     @parametrize("contiguous_inputs", [True, False])
     @parametrize("is_causal", [True, False])
+    # XPU: no fused EFFICIENT_ATTENTION kernel (math fallback): https://github.com/intel/torch-xpu-ops/issues/6282
     def test_sdp_mem_efficient_grad_against_math(self, device, contiguous_inputs: bool, is_causal: bool):
         batch_size, seq_len, num_heads, head_dim = 4, 4, 2, 16
         make_tensor = partial(rand_sdpa_tensor, type="dense", device=device,
