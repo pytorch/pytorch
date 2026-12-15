@@ -403,6 +403,10 @@ class InductorMeta(typing.TypedDict, total=False):
     # Triton kwargs from InductorChoices.extra_kernel_configs, read by the
     # runtime heuristics.
     extra_autotune_configs: list[dict[str, int]]
+    # Leave out the heuristics' device-specific extra autotuning configs. Set by
+    # the combo kernel no-bench check, which fuses a sub-kernel only if its
+    # heuristic returns at most 2 configs.
+    skip_extra_autotune_configs: bool
     # Compile the kernel on its first launch, not with the graph's other kernels
     # (Kernel.compile_on_first_launch), with these settings from the compile that
     # generated it.
