@@ -461,6 +461,27 @@ std::string cuspyEncodePftrace(
             gse, stages.meta_buffer + off, static_cast<size_t>(len));
       }
     }
+    for (const auto& e : stages.enum_extra) {
+      if (i < e.offset || i - e.offset >= e.count) {
+        continue;
+      }
+      const auto value = e.vals[i - e.offset];
+      auto* ed = gse->add_extra_data();
+      ed->set_name(e.key);
+      if (value >= 0 && static_cast<size_t>(value) < e.dense_names.size() &&
+          !e.dense_names[static_cast<size_t>(value)].empty()) {
+        ed->set_value(e.dense_names[static_cast<size_t>(value)]);
+      } else if (!e.sparse_names.empty()) {
+        const auto name = e.sparse_names.find(value);
+        if (name != e.sparse_names.end()) {
+          ed->set_value(name->second);
+        } else {
+          ed->set_value(std::to_string(value));
+        }
+      } else {
+        ed->set_value(std::to_string(value));
+      }
+    }
   }
 
   // GPU counters (power / temperature / clocks from sampled environment
