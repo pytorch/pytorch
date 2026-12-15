@@ -4,7 +4,6 @@
 
 #include <c10/core/Stream.h>
 #include <c10/core/impl/DeviceGuardImplInterface.h>
-#include <c10/util/CallOnce.h>
 #include <c10/util/Exception.h>
 #include <c10/util/ScopeExit.h>
 #include <c10/util/env.h>
@@ -13,7 +12,6 @@
 #include <torch/csrc/distributed/c10d/TCPStore.hpp>
 
 #include <algorithm>
-#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -22,6 +20,7 @@
 #include <set>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -30,8 +29,10 @@
 #endif
 
 #ifndef _WIN32
+#include <c10/util/CallOnce.h>
 #include <fcntl.h>
 #include <unistd.h>
+#include <array>
 #include <cerrno>
 #include <csignal>
 #endif
@@ -239,76 +240,123 @@ std::string answeredKey(int64_t n) {
   return c10::str("fr_hook_dump_answered/", n);
 }
 
-constexpr const char* kJobAttemptKey = "fr_hook_job_attempt";
-
-std::string rankAttemptKey(int global_rank) {
-  return c10::str("fr_hook_rank_attempt/", global_rank);
+std::string jobAttemptKey(const std::string& run_id) {
+  return c10::str("fr_hook_job_attempt/", run_id);
 }
 
-std::mutex dump_mutex;
-bool dumped = false;
-std::atomic<uint64_t> arm_generation{0};
-bool dump_signal_sent = false;
-// arm_generation + 1 of the last written dump (0 = none).
-std::atomic<uint64_t> written_generation{0};
-std::atomic<uint64_t> armed_dump_written_generation{0};
-std::optional<std::chrono::steady_clock::time_point> local_dumped_at;
-constexpr std::chrono::milliseconds kLocalDumpWindow{10000};
-
-bool recentLocalDump() {
-  return local_dumped_at &&
-      std::chrono::steady_clock::now() - *local_dumped_at < kLocalDumpWindow;
+std::string rankAttemptKey(const std::string& run_id, int global_rank) {
+  return c10::str("fr_hook_rank_attempt/", run_id, "/", global_rank);
 }
 
-void raiseTo(std::atomic<uint64_t>& value, uint64_t to) {
+struct DumpCandidate {
+  int64_t hook_id;
+  std::string backend;
+  bool has_abort_hook;
+};
+
+std::string selectCandidateBackend(
+    const std::vector<DumpCandidate>& candidates) {
+  for (auto it = candidates.rbegin(); it != candidates.rend(); ++it) {
+    if (it->has_abort_hook) {
+      return it->backend;
+    }
+  }
+  return candidates.empty() ? std::string{} : candidates.back().backend;
+}
+
+void eraseCandidate(std::vector<DumpCandidate>& candidates, int64_t hook_id) {
+  candidates.erase(
+      std::remove_if(
+          candidates.begin(),
+          candidates.end(),
+          [hook_id](const DumpCandidate& candidate) {
+            return candidate.hook_id == hook_id;
+          }),
+      candidates.end());
+}
+
+// Guards against dumping into destroyed statics during process teardown.
+std::atomic<bool> process_exiting{false};
+// Skip GIL-taking stack symbolization once Python finalization begins.
+std::atomic<bool> interpreter_exiting{false};
+// Fast path for atInterpreterExit() when no hook was ever attached.
+std::atomic<bool> hook_attached{false};
+
+// Detached on stop: remove() holds the GIL, which a dumping poller may need.
+struct DumpSignalPoller {
+  DumpSignalPoller(
+      c10::intrusive_ptr<Store> store,
+      std::chrono::milliseconds interval)
+      : store(std::move(store)), interval(interval) {}
+
+  bool stoppedLocked() const {
+    return stop || process_exiting.load() || interpreter_exiting.load();
+  }
+
+  bool stopped() {
+    std::lock_guard<std::mutex> lock(mutex);
+    return stoppedLocked();
+  }
+
+  c10::intrusive_ptr<Store> store;
+  std::chrono::milliseconds interval;
+  std::mutex mutex;
+  std::condition_variable cv;
+  bool stop = false;
+  std::vector<DumpCandidate> candidates;
+  std::optional<int64_t> seen;
+  uint64_t generation = 0;
+};
+
+// Intentionally leaked so detached poller / abandoned dump threads cannot hit
+// destroyed synchronization primitives during process exit.
+struct HookState {
+  std::mutex dump_mutex;
+  bool dumped = false;
+  std::atomic<uint64_t> arm_generation{0};
+  bool dump_signal_sent = false;
+  // arm_generation + 1 of the last written dump (0 = none).
+  std::atomic<uint64_t> written_generation{0};
+  // arm_generation + 1 when a failure/consumed hook dump landed (0 = none).
+  std::atomic<uint64_t> hook_dump_kept_generation{0};
+  size_t broadcasts_in_flight = 0;
+  std::condition_variable broadcast_done;
+  std::optional<std::chrono::steady_clock::time_point> signal_sent_at;
+  int64_t signal_sent = 0;
+  std::unordered_set<int64_t> acked_signals;
+  std::unordered_map<const Backend*, uint64_t> backend_armed;
+  std::atomic<int> dump_wait_ms{15 * 1000};
+
+  // Leaf lock: timed-out futures parked here so ~future() does not block.
+  std::mutex abandoned_mutex;
+  std::vector<std::future<void>> abandoned_dumps;
+
+  std::mutex poller_mutex;
+  std::shared_ptr<DumpSignalPoller> poller;
+
+  struct {
+    std::mutex mutex;
+    std::condition_variable done;
+    int count = 0;
+  } dumps_in_progress;
+
+  std::mutex attempt_sync_mutex;
+  std::string recorded_run_id;
+  int recorded_attempt_rank = -1;
+  std::atomic<int64_t> cached_restart_attempt{0};
+};
+
+HookState& hookState() {
+  static auto* state = new HookState();
+  return *state;
+}
+
+template <typename T>
+void raiseTo(std::atomic<T>& value, T to) {
   auto current = value.load();
   while (current < to && !value.compare_exchange_weak(current, to)) {
   }
 }
-size_t broadcasts_in_flight = 0;
-std::condition_variable broadcast_done;
-std::optional<std::chrono::steady_clock::time_point> signal_sent_at;
-int64_t signal_sent = 0;
-std::atomic<int64_t> self_answered_signal{0};
-std::unordered_map<const Backend*, uint64_t> backend_armed;
-uint64_t all_armed = 0;
-std::atomic<int> rearm_wait_ms{15 * 1000};
-
-// Guards against dumping into destroyed statics during process teardown.
-std::atomic<bool> process_exiting{false};
-
-// Constructed after the recorder registry so it is destroyed before it.
-struct ProcessExitMark {
-  ProcessExitMark() = default;
-  ProcessExitMark(const ProcessExitMark&) = delete;
-  ProcessExitMark& operator=(const ProcessExitMark&) = delete;
-  ProcessExitMark(ProcessExitMark&&) = delete;
-  ProcessExitMark& operator=(ProcessExitMark&&) = delete;
-  ~ProcessExitMark() {
-    process_exiting = true;
-  }
-};
-
-// Intentionally leaked: a dump may still run during static destruction.
-struct DumpsInProgress {
-  std::mutex mutex;
-  std::condition_variable done;
-  int count = 0;
-};
-DumpsInProgress& dumps_in_progress = *new DumpsInProgress();
-
-bool rearmedSince(const Backend* backend, uint64_t generation) {
-  if (all_armed > generation) {
-    return true;
-  }
-  auto it = backend_armed.find(backend);
-  return it != backend_armed.end() && it->second > generation;
-}
-
-constexpr std::chrono::milliseconds kSigtermStackTraceWait{5000};
-std::atomic<bool> sigterm_ends_process{true};
-// Skip GIL-taking stack symbolization once Python finalization begins.
-std::atomic<bool> interpreter_exiting{false};
 
 bool dumpOnTimeout() {
   static const bool enabled = getCvarBool(TORCH_FR_DUMP_ON_TIMEOUT, true);
@@ -319,81 +367,93 @@ enum class DumpTrigger {
   Failure,
   PeerSignal,
   Sigterm,
+  SigtermNonFatal,
 };
 
-void dumpTraceOnce(
+bool rearmedSince(const Backend* backend, uint64_t generation) {
+  auto& hs = hookState();
+  auto it = hs.backend_armed.find(backend);
+  return it != hs.backend_armed.end() && it->second > generation;
+}
+
+constexpr std::chrono::milliseconds kSigtermStackTraceWait{5000};
+
+bool dumpTraceOnce(
     const std::string& backend,
     const std::string& reason,
     uint64_t generation,
     DumpTrigger trigger) {
-  const bool consume = trigger == DumpTrigger::Failure ||
-      trigger == DumpTrigger::PeerSignal ||
-      (trigger == DumpTrigger::Sigterm && sigterm_ends_process.load());
-  const bool signalled =
-      trigger == DumpTrigger::PeerSignal || trigger == DumpTrigger::Sigterm;
+  const bool consume = trigger != DumpTrigger::SigtermNonFatal;
+  const bool is_sigterm = trigger == DumpTrigger::Sigterm ||
+      trigger == DumpTrigger::SigtermNonFatal;
+  const bool signalled = trigger == DumpTrigger::PeerSignal || is_sigterm;
   if (process_exiting.load()) {
-    return;
+    return false;
   }
+  auto& hs = hookState();
   // Serialize so an aborting thread waits for any in-flight dump to finish.
-  std::lock_guard<std::mutex> lock(dump_mutex);
-  if (dumped || generation != arm_generation ||
-      (!consume && recentLocalDump())) {
-    return;
+  std::lock_guard<std::mutex> lock(hs.dump_mutex);
+  if (generation != hs.arm_generation) {
+    return false;
   }
-  if (signalled && recentLocalDump() && written_generation == generation + 1) {
-    return;
+  if (hs.dumped) {
+    return signalled && hs.written_generation.load() == generation + 1;
   }
 
   bool include_stack_traces = getCvarBool(TORCH_INCLUDE_STACK_TRACE, true) &&
       !interpreter_exiting.load();
   const auto only_active = getCvarBool(TORCH_INCLUDE_ONLY_ACTIVE, false);
-  const std::chrono::milliseconds wait{
-      getCvarInt(TORCH_FR_WAIT_TIMEOUT_DUMP_MILSEC, 15 * 1000)};
-  auto attempt_wait = include_stack_traces && trigger == DumpTrigger::Sigterm
+  const std::chrono::milliseconds wait{hs.dump_wait_ms.load()};
+  auto attempt_wait = include_stack_traces && is_sigterm
       ? std::min(wait, kSigtermStackTraceWait)
       : wait;
 
   if (consume) {
-    dumped = true;
-  } else {
-    local_dumped_at = std::chrono::steady_clock::now();
-  }
-  if (signalled && consume) {
-    dump_signal_sent = true;
+    hs.dumped = true;
+    if (signalled) {
+      hs.dump_signal_sent = true;
+    }
   }
   LOG(ERROR) << "FlightRecorderHook: dumping trace on " << reason;
-  {
-    std::lock_guard<std::mutex> progress_lock(dumps_in_progress.mutex);
-    ++dumps_in_progress.count;
-  }
-  auto in_progress = c10::make_scope_exit([]() noexcept {
-    {
-      std::lock_guard<std::mutex> progress_lock(dumps_in_progress.mutex);
-      --dumps_in_progress.count;
-    }
-    dumps_in_progress.done.notify_all();
-  });
-  const bool kept = consume || trigger == DumpTrigger::Sigterm;
-  // Leak timed-out futures so ~future() does not block joining.
-  static auto* abandoned = new std::vector<std::future<void>>();
   while (true) {
+    {
+      std::lock_guard<std::mutex> progress_lock(hs.dumps_in_progress.mutex);
+      ++hs.dumps_in_progress.count;
+      include_stack_traces =
+          include_stack_traces && !interpreter_exiting.load();
+    }
     std::future<void> dump;
     try {
       dump = std::async(
           std::launch::async,
-          [include_stack_traces, only_active, backend, generation, kept]() {
+          [include_stack_traces,
+           only_active,
+           backend,
+           generation,
+           consume,
+           &hs]() {
+            auto in_progress = c10::make_scope_exit([&hs]() noexcept {
+              {
+                std::lock_guard<std::mutex> progress_lock(
+                    hs.dumps_in_progress.mutex);
+                --hs.dumps_in_progress.count;
+              }
+              hs.dumps_in_progress.done.notify_all();
+            });
             try {
+              auto on_written = [generation, consume, &hs]() {
+                raiseTo(hs.written_generation, generation + 1);
+                if (consume) {
+                  raiseTo(hs.hook_dump_kept_generation, generation + 1);
+                }
+              };
               if (!try_dump_fr_trace_file(
                       /*includeCollectives=*/true,
                       include_stack_traces,
                       only_active,
-                      backend)) {
+                      backend,
+                      on_written)) {
                 LOG(ERROR) << "FlightRecorderHook: no trace to dump.";
-              } else {
-                raiseTo(written_generation, generation + 1);
-                if (kept) {
-                  raiseTo(armed_dump_written_generation, generation + 1);
-                }
               }
 #if defined(__GLIBCXX__)
             } catch (abi::__forced_unwind&) {
@@ -408,29 +468,37 @@ void dumpTraceOnce(
             }
           });
     } catch (const std::exception& e) {
+      {
+        std::lock_guard<std::mutex> progress_lock(hs.dumps_in_progress.mutex);
+        --hs.dumps_in_progress.count;
+      }
+      hs.dumps_in_progress.done.notify_all();
       LOG(ERROR) << "FlightRecorderHook: cannot start trace dump: " << e.what();
-      return;
+      return false;
     }
     if (dump.wait_for(attempt_wait) == std::future_status::ready) {
       try {
         dump.get();
-        return;
+        return true;
       } catch (const std::future_error&) {
         // The attempt's thread was ended (see __forced_unwind above).
         if (!include_stack_traces) {
           LOG(ERROR) << "FlightRecorderHook: trace dump was ended before it "
                         "finished, giving up.";
-          return;
+          return false;
         }
         LOG(ERROR) << "FlightRecorderHook: trace dump was ended before it "
                       "finished, retrying without stack traces.";
       }
     } else {
-      abandoned->push_back(std::move(dump));
+      {
+        std::lock_guard<std::mutex> abandoned_lock(hs.abandoned_mutex);
+        hs.abandoned_dumps.push_back(std::move(dump));
+      }
       if (!include_stack_traces) {
         LOG(ERROR) << "FlightRecorderHook: trace dump did not finish within "
                    << attempt_wait.count() << " ms, giving up.";
-        return;
+        return false;
       }
       LOG(ERROR) << "FlightRecorderHook: trace dump did not finish within "
                  << attempt_wait.count()
@@ -442,75 +510,58 @@ void dumpTraceOnce(
   }
 }
 
+bool claimSignalAck(int64_t signal) {
+  auto& hs = hookState();
+  std::lock_guard<std::mutex> lock(hs.dump_mutex);
+  return hs.acked_signals.insert(signal).second;
+}
+
 void broadcastDumpSignal(
     const c10::intrusive_ptr<Store>& store,
     int rank,
     uint64_t generation) {
+  if (!store) {
+    return;
+  }
+  auto& hs = hookState();
   {
-    std::lock_guard<std::mutex> lock(dump_mutex);
-    if (!store || dump_signal_sent || generation != arm_generation) {
+    std::lock_guard<std::mutex> lock(hs.dump_mutex);
+    if (hs.dump_signal_sent || generation != hs.arm_generation) {
       return;
     }
-    dump_signal_sent = true;
-    ++broadcasts_in_flight;
+    hs.dump_signal_sent = true;
+    ++hs.broadcasts_in_flight;
   }
-  std::optional<std::string> error;
   std::optional<int64_t> signals;
-  {
-    auto done = c10::make_scope_exit([&]() noexcept {
-      {
-        std::lock_guard<std::mutex> lock(dump_mutex);
-        if (generation == arm_generation) {
-          if (signals) {
-            signal_sent_at = std::chrono::steady_clock::now();
-            signal_sent = *signals;
-          } else {
-            dump_signal_sent = false;
-          }
+  auto done = c10::make_scope_exit([&]() noexcept {
+    {
+      std::lock_guard<std::mutex> lock(hs.dump_mutex);
+      if (generation == hs.arm_generation) {
+        if (signals) {
+          hs.signal_sent_at = std::chrono::steady_clock::now();
+          hs.signal_sent = *signals;
+        } else {
+          hs.dump_signal_sent = false;
         }
-        --broadcasts_in_flight;
       }
-      broadcast_done.notify_all();
-    });
-    try {
-      signals = store->add(kDumpSignalKey, 1);
-      self_answered_signal.store(*signals);
-      store->add(answeredKey(*signals), 1);
-      store->set(signalKey(*signals), "");
-    } catch (const std::exception& e) {
-      error = e.what();
-    } catch (...) {
-      error = "unknown exception";
+      --hs.broadcasts_in_flight;
     }
-  }
-  if (error) {
+    hs.broadcast_done.notify_all();
+  });
+  try {
+    signals = store->add(kDumpSignalKey, 1);
+    if (claimSignalAck(*signals)) {
+      store->add(answeredKey(*signals), 1);
+    }
+    store->set(signalKey(*signals), "");
+  } catch (const std::exception& e) {
     LOG(ERROR) << "FlightRecorderHook: rank " << rank
-               << " cannot broadcast dump signal: " << *error;
+               << " cannot broadcast dump signal: " << e.what();
+  } catch (...) {
+    LOG(ERROR) << "FlightRecorderHook: rank " << rank
+               << " cannot broadcast dump signal: unknown exception";
   }
 }
-
-// Detached on stop: remove() holds the GIL, which a dumping poller may need.
-struct DumpSignalPoller {
-  DumpSignalPoller(
-      c10::intrusive_ptr<Store> store,
-      std::string backend,
-      std::chrono::milliseconds interval)
-      : store(std::move(store)),
-        backend(std::move(backend)),
-        interval(interval) {}
-  const c10::intrusive_ptr<Store> store;
-  const std::string backend;
-  const std::chrono::milliseconds interval;
-  std::mutex mutex;
-  std::condition_variable cv;
-  bool stop = false;
-  std::optional<int64_t> seen;
-  uint64_t generation = 0;
-};
-
-std::mutex poller_mutex;
-size_t poller_refs = 0;
-std::shared_ptr<DumpSignalPoller> poller;
 
 // Not add(key, 0): on FileStore that appends to the file on every poll.
 int64_t readCounter(Store& store, const std::string& key) {
@@ -518,6 +569,9 @@ int64_t readCounter(Store& store, const std::string& key) {
     return 0;
   }
   const auto value = store.get(key);
+  if (value.empty()) {
+    return 0;
+  }
   return std::stoll(std::string(value.begin(), value.end()));
 }
 
@@ -538,46 +592,81 @@ int64_t parseEnvAttempt() {
   }
 }
 
-std::mutex attempt_mutex;
-std::string recorded_run_id;
-int recorded_attempt_rank = -1;
-std::atomic<int64_t> cached_restart_attempt{0};
-c10::intrusive_ptr<Store> attempt_store;
+void refreshRestartAttemptFromStore(Store& store) {
+  const auto run_id = c10::utils::get_env("TORCHELASTIC_RUN_ID");
+  if (!run_id || run_id->empty()) {
+    return;
+  }
+  try {
+    const auto job_attempt = readCounter(store, jobAttemptKey(*run_id));
+    raiseTo(hookState().cached_restart_attempt, job_attempt);
+  } catch (const std::exception& e) {
+    VLOG(1) << "FlightRecorderHook: cannot read restart attempt: " << e.what();
+  }
+}
 
 void recordProcessAttempt(
     const c10::intrusive_ptr<Store>& store,
     int global_rank) {
+  if (!dumpOnTimeout()) {
+    return;
+  }
   const auto run_id = c10::utils::get_env("TORCHELASTIC_RUN_ID");
   if (!run_id || run_id->empty() || !store || global_rank < 0) {
     return;
   }
-  {
-    std::lock_guard<std::mutex> lock(attempt_mutex);
-    if (recorded_run_id == *run_id && recorded_attempt_rank == global_rank) {
-      return;
-    }
-    recorded_run_id = *run_id;
-    recorded_attempt_rank = global_rank;
-    attempt_store = store;
+  auto& hs = hookState();
+  std::lock_guard<std::mutex> sync_lock(hs.attempt_sync_mutex);
+  if (hs.recorded_run_id == *run_id &&
+      hs.recorded_attempt_rank == global_rank) {
+    return;
   }
   int64_t attempt = parseEnvAttempt();
+  bool synced = false;
   try {
-    const auto rank_attempt = store->add(rankAttemptKey(global_rank), 1) - 1;
+    const auto rank_attempt =
+        store->add(rankAttemptKey(*run_id, global_rank), 1) - 1;
     attempt = std::max(attempt, rank_attempt);
-    const auto job_attempt = readCounter(*store, kJobAttemptKey);
-    if (attempt > job_attempt) {
-      store->set(kJobAttemptKey, std::to_string(attempt));
-    } else {
-      attempt = job_attempt;
+    const auto job_key = jobAttemptKey(*run_id);
+    std::string expected;
+    if (store->check({job_key})) {
+      const auto value = store->get(job_key);
+      expected.assign(value.begin(), value.end());
     }
+    for (int iter = 0; iter < 64; ++iter) {
+      int64_t job_attempt = 0;
+      if (!expected.empty()) {
+        try {
+          job_attempt = std::stoll(expected);
+        } catch (const std::exception&) {
+          job_attempt = 0;
+        }
+      }
+      if (attempt <= job_attempt) {
+        attempt = job_attempt;
+        break;
+      }
+      const auto desired = std::to_string(attempt);
+      const auto actual = store->compareSet(job_key, expected, desired);
+      if (actual == desired) {
+        break;
+      }
+      expected = actual;
+    }
+    synced = true;
   } catch (const std::exception& e) {
     LOG(WARNING) << "FlightRecorderHook: cannot sync restart attempt: "
                  << e.what();
   }
-  cached_restart_attempt.store(attempt);
+  raiseTo(hs.cached_restart_attempt, attempt);
+  if (synced) {
+    hs.recorded_run_id = *run_id;
+    hs.recorded_attempt_rank = global_rank;
+  }
 }
 
-// Run outside poller_mutex: Python stores need the GIL, which remove() holds.
+// Run on an unpublished poller outside poller_mutex: Python stores need the
+// GIL, which remove() holds.
 void takeBaseline(DumpSignalPoller& state, uint64_t generation) {
   std::optional<int64_t> signals;
   try {
@@ -586,37 +675,47 @@ void takeBaseline(DumpSignalPoller& state, uint64_t generation) {
     LOG(WARNING) << "FlightRecorderHook: cannot read dump signal count: "
                  << e.what();
   }
-  std::lock_guard<std::mutex> lock(state.mutex);
-  if (generation < state.generation) {
-    return;
-  }
   state.seen = signals;
   state.generation = generation;
 }
 
 void onSignalCount(DumpSignalPoller& state, int64_t signals) {
   bool signaled = false;
+  int64_t prev_seen = 0;
   uint64_t generation = 0;
+  std::string backend;
   {
     std::lock_guard<std::mutex> lock(state.mutex);
     generation = state.generation;
     signaled = state.seen && signals > *state.seen;
+    if (signaled) {
+      prev_seen = *state.seen;
+    }
     if (!state.seen || signaled) {
       state.seen = signals;
     }
+    if (signaled) {
+      backend = selectCandidateBackend(state.candidates);
+    }
   }
-  if (signaled) {
-    dumpTraceOnce(
-        state.backend,
+  if (signaled && !backend.empty()) {
+    const bool ran_for_generation = dumpTraceOnce(
+        backend,
         "dump signal from another rank",
         generation,
         DumpTrigger::PeerSignal);
-    if (signals != self_answered_signal.load()) {
-      try {
-        state.store->add(answeredKey(signals), 1);
-      } catch (const std::exception& e) {
-        LOG(WARNING) << "FlightRecorderHook: cannot acknowledge dump signal: "
-                     << e.what();
+    if (ran_for_generation) {
+      const int64_t first = std::max(prev_seen + 1, signals - 63);
+      for (int64_t s = first; s <= signals; ++s) {
+        if (!claimSignalAck(s)) {
+          continue;
+        }
+        try {
+          state.store->add(answeredKey(s), 1);
+        } catch (const std::exception& e) {
+          LOG(WARNING) << "FlightRecorderHook: cannot acknowledge dump signal: "
+                       << e.what();
+        }
       }
     }
   }
@@ -638,14 +737,13 @@ c10::intrusive_ptr<Store> waitingStore(Store& store) {
 
 // Returns false when stopped; returns true to fall back to polling on error.
 bool waitForDumpSignals(DumpSignalPoller& state, Store& store) {
-  const auto timeout = store.getTimeout() == Store::kNoTimeout
-      ? std::chrono::milliseconds(-1) // forever
-      : store.getTimeout();
-  auto stopped = [&] {
-    std::lock_guard<std::mutex> lock(state.mutex);
-    return state.stop || process_exiting.load() || interpreter_exiting.load();
-  };
-  while (!stopped()) {
+  const auto store_timeout = store.getTimeout();
+  const auto max_slice =
+      std::max(state.interval, std::chrono::milliseconds(5000));
+  const auto timeout = store_timeout == Store::kNoTimeout
+      ? max_slice
+      : std::min(store_timeout, max_slice);
+  while (!state.stopped()) {
     try {
       std::optional<int64_t> next;
       {
@@ -662,18 +760,20 @@ bool waitForDumpSignals(DumpSignalPoller& state, Store& store) {
         } catch (const c10::DistStoreError&) {
           // Timed out (or interrupted): check the count, and wait again. Not
           // at once if it returned early, which would spin.
-          if (std::chrono::steady_clock::now() - start < state.interval) {
+          const auto min_wait = std::min(state.interval, timeout);
+          if (std::chrono::steady_clock::now() - start < min_wait) {
             std::unique_lock<std::mutex> lock(state.mutex);
-            state.cv.wait_for(lock, state.interval, [&] { return state.stop; });
+            state.cv.wait_for(
+                lock, min_wait, [&] { return state.stoppedLocked(); });
           }
         }
-        if (stopped()) {
+        if (state.stopped()) {
           break;
         }
       }
       onSignalCount(state, readSignals(store));
     } catch (const std::exception& e) {
-      if (stopped()) {
+      if (state.stopped()) {
         break;
       }
       LOG(WARNING) << "FlightRecorderHook: cannot wait for dump signals, "
@@ -692,7 +792,7 @@ void pollDumpSignal(std::shared_ptr<DumpSignalPoller> state) {
     }
   }
   bool failing = false;
-  while (true) {
+  while (!state->stopped()) {
     try {
       const auto signals = readSignals(*state->store);
       if (failing) {
@@ -709,53 +809,70 @@ void pollDumpSignal(std::shared_ptr<DumpSignalPoller> state) {
       }
     }
     std::unique_lock<std::mutex> lock(state->mutex);
-    if (state->cv.wait_for(
-            lock, state->interval, [&] { return state->stop; })) {
-      return;
-    }
+    state->cv.wait_for(
+        lock, state->interval, [&] { return state->stoppedLocked(); });
   }
 }
 
 void startDumpSignalPoller(
+    int64_t hook_id,
     c10::intrusive_ptr<Store> store,
     std::string backend,
+    bool has_abort_hook,
     std::chrono::milliseconds interval) {
-  std::shared_ptr<DumpSignalPoller> state;
+  auto& hs = hookState();
+  auto attachToExistingLocked = [&]() {
+    if (!hs.poller) {
+      return false;
+    }
+    std::lock_guard<std::mutex> state_lock(hs.poller->mutex);
+    hs.poller->candidates.push_back(
+        {hook_id, std::move(backend), has_abort_hook});
+    return true;
+  };
   {
-    std::lock_guard<std::mutex> lock(poller_mutex);
-    if (poller_refs > 0) {
-      ++poller_refs;
+    std::lock_guard<std::mutex> lock(hs.poller_mutex);
+    if (attachToExistingLocked()) {
       return;
     }
-    poller = state = std::make_shared<DumpSignalPoller>(
-        std::move(store), std::move(backend), interval);
-    poller_refs = 1;
   }
-  // Only this hook's remove() can drop the count to zero, so the poller
-  // cannot be stopped before it starts.
-  takeBaseline(*state, arm_generation);
-  try {
-    std::thread(pollDumpSignal, std::move(state)).detach();
-  } catch (...) {
-    std::lock_guard<std::mutex> lock(poller_mutex);
-    --poller_refs;
-    poller = nullptr;
-    throw;
+  auto state = std::make_shared<DumpSignalPoller>(std::move(store), interval);
+  while (true) {
+    const uint64_t base_gen = hs.arm_generation.load();
+    takeBaseline(*state, base_gen);
+    std::scoped_lock lock(hs.poller_mutex, hs.dump_mutex);
+    if (attachToExistingLocked()) {
+      return;
+    }
+    if (hs.arm_generation.load() != base_gen) {
+      continue;
+    }
+    hs.acked_signals.clear();
+    state->candidates.push_back({hook_id, std::move(backend), has_abort_hook});
+    std::thread(pollDumpSignal, state).detach();
+    hs.poller = std::move(state);
+    return;
   }
 }
 
-void stopDumpSignalPoller() {
+void stopDumpSignalPoller(int64_t hook_id) {
+  auto& hs = hookState();
   std::shared_ptr<DumpSignalPoller> state;
   {
-    std::lock_guard<std::mutex> lock(poller_mutex);
-    if (--poller_refs > 0) {
+    std::lock_guard<std::mutex> lock(hs.poller_mutex);
+    if (!hs.poller) {
       return;
     }
-    state = std::exchange(poller, nullptr);
-  }
-  // Null if starting the thread failed while another hook was attaching.
-  if (!state) {
-    return;
+    bool empty = false;
+    {
+      std::lock_guard<std::mutex> state_lock(hs.poller->mutex);
+      eraseCandidate(hs.poller->candidates, hook_id);
+      empty = hs.poller->candidates.empty();
+    }
+    if (!empty) {
+      return;
+    }
+    state = std::exchange(hs.poller, nullptr);
   }
   {
     std::lock_guard<std::mutex> lock(state->mutex);
@@ -771,23 +888,23 @@ struct SigtermDump {
   struct sigaction previous{};
   int wake_fd = -1;
   pid_t owner = 0;
-  struct Candidate {
-    int64_t hook_id;
-    std::string backend;
-    bool has_abort_hook;
-  };
-  std::vector<Candidate> candidates;
-  std::string last_backend;
+  bool installed = false;
+  bool ends_process = true;
+  std::vector<DumpCandidate> candidates;
   std::atomic<bool> received{false};
   std::mutex mutex;
   std::condition_variable cv;
   bool done = false;
-  std::chrono::milliseconds exit_wait{0};
 };
 static_assert(std::atomic<bool>::is_always_lock_free);
 // Intentionally leaked so SIGTERM during static destruction is safe.
 SigtermDump& sigterm_dump = *new SigtermDump();
 c10::once_flag sigterm_dump_once;
+
+std::chrono::milliseconds sigtermExitWait() {
+  const std::chrono::milliseconds wait{hookState().dump_wait_ms.load()};
+  return wait + kSigtermStackTraceWait;
+}
 
 void onSigterm(int sig) {
   const int saved_errno = errno;
@@ -804,20 +921,13 @@ void onSigterm(int sig) {
 
 std::string sigtermDumpBackend() {
   std::lock_guard<std::mutex> lock(sigterm_dump.mutex);
-  const auto& candidates = sigterm_dump.candidates;
-  const auto it = std::find_if(
-      candidates.rbegin(), candidates.rend(), [](const auto& candidate) {
-        return candidate.has_abort_hook;
-      });
-  if (it != candidates.rend()) {
-    return it->backend;
-  }
-  return candidates.empty() ? sigterm_dump.last_backend
-                            : candidates.back().backend;
+  return selectCandidateBackend(sigterm_dump.candidates);
 }
 
 void sigtermDumpThread(int wait_fd) {
   c10::setThreadName("pt_fr_sigterm");
+  auto close_fd =
+      c10::make_scope_exit([wait_fd]() noexcept { ::close(wait_fd); });
   char byte = 0;
   ssize_t n = 0;
   while ((n = ::read(wait_fd, &byte, 1)) != 1) {
@@ -827,14 +937,22 @@ void sigtermDumpThread(int wait_fd) {
     return;
   }
   try {
-    dumpTraceOnce(
-        sigtermDumpBackend(), "SIGTERM", arm_generation, DumpTrigger::Sigterm);
+    const auto backend = sigtermDumpBackend();
+    if (!backend.empty()) {
+      dumpTraceOnce(
+          backend,
+          "SIGTERM",
+          hookState().arm_generation.load(),
+          sigterm_dump.ends_process ? DumpTrigger::Sigterm
+                                    : DumpTrigger::SigtermNonFatal);
+    }
   } catch (const std::exception& e) {
     LOG(ERROR) << "FlightRecorderHook: no dump on SIGTERM: " << e.what();
   } catch (...) {
     LOG(ERROR) << "FlightRecorderHook: no dump on SIGTERM.";
   }
-  // Restore after dumping so a second SIGTERM cannot interrupt mid-write.
+  // Restore and re-raise before waking atInterpreterExit() so a SIG_DFL
+  // process terminates with -SIGTERM instead of finishing shutdown with 0.
   ::sigaction(SIGTERM, &sigterm_dump.previous, nullptr);
   ::kill(::getpid(), SIGTERM);
   {
@@ -844,15 +962,10 @@ void sigtermDumpThread(int wait_fd) {
   sigterm_dump.cv.notify_all();
 }
 
-void installSigtermDump(
+bool installSigtermDump(
     int64_t hook_id,
     const std::string& backend,
     bool has_abort_hook) {
-  {
-    std::lock_guard<std::mutex> lock(sigterm_dump.mutex);
-    sigterm_dump.candidates.push_back({hook_id, backend, has_abort_hook});
-    sigterm_dump.last_backend = backend;
-  }
   c10::call_once(sigterm_dump_once, [&] {
     struct sigaction previous{};
     if (::sigaction(SIGTERM, nullptr, &previous) != 0) {
@@ -873,15 +986,14 @@ void installSigtermDump(
     sigterm_dump.previous = previous;
     sigterm_dump.wake_fd = fds[1];
     sigterm_dump.owner = ::getpid();
-    sigterm_ends_process =
+    sigterm_dump.ends_process =
         !(previous.sa_flags & SA_SIGINFO) && previous.sa_handler == SIG_DFL;
-    // A dump waits for one in progress, then makes two attempts.
-    const std::chrono::milliseconds wait{rearm_wait_ms.load()};
-    sigterm_dump.exit_wait = 3 * wait + kSigtermStackTraceWait;
     try {
       std::thread(sigtermDumpThread, fds[0]).detach();
     } catch (const std::exception& e) {
       LOG(WARNING) << "FlightRecorderHook: no dump on SIGTERM: " << e.what();
+      sigterm_dump.wake_fd = -1;
+      sigterm_dump.owner = 0;
       ::close(fds[0]);
       ::close(fds[1]);
       return;
@@ -893,67 +1005,130 @@ void installSigtermDump(
     if (::sigaction(SIGTERM, &action, nullptr) != 0) {
       LOG(WARNING) << "FlightRecorderHook: no dump on SIGTERM: sigaction "
                    << "failed";
+      sigterm_dump.wake_fd = -1;
+      sigterm_dump.owner = 0;
+      ::close(fds[1]);
+      return;
     }
+    sigterm_dump.installed = true;
   });
+  if (!sigterm_dump.installed) {
+    return false;
+  }
+  std::lock_guard<std::mutex> lock(sigterm_dump.mutex);
+  sigterm_dump.candidates.push_back({hook_id, backend, has_abort_hook});
+  return true;
 }
 
 void uninstallSigtermDump(int64_t hook_id) {
   std::lock_guard<std::mutex> lock(sigterm_dump.mutex);
-  auto& candidates = sigterm_dump.candidates;
-  candidates.erase(
-      std::remove_if(
-          candidates.begin(),
-          candidates.end(),
-          [hook_id](const auto& c) { return c.hook_id == hook_id; }),
-      candidates.end());
+  // Keep candidates if SIGTERM already arrived so sigtermDumpThread still
+  // selects the preferred backend even when racing with destroy_process_group.
+  if (sigterm_dump.received.load()) {
+    return;
+  }
+  eraseCandidate(sigterm_dump.candidates, hook_id);
 }
 #endif
 } // namespace
+
+void FlightRecorderHook::refreshRestartAttempt() {
+  if (process_exiting.load() || interpreter_exiting.load()) {
+    return;
+  }
+  const auto run_id = c10::utils::get_env("TORCHELASTIC_RUN_ID");
+  if (!run_id || run_id->empty()) {
+    return;
+  }
+  auto& hs = hookState();
+  c10::intrusive_ptr<Store> store;
+  {
+    std::lock_guard<std::mutex> lock(hs.poller_mutex);
+    if (hs.poller) {
+      store = hs.poller->store;
+    }
+  }
+  if (!store) {
+    return;
+  }
+  std::future<void> fut;
+  try {
+    fut = std::async(std::launch::async, [store = std::move(store)]() {
+      refreshRestartAttemptFromStore(*store);
+    });
+  } catch (const std::exception&) {
+    return;
+  }
+  if (fut.wait_for(std::chrono::milliseconds(500)) ==
+      std::future_status::ready) {
+    try {
+      fut.get();
+    } catch (const std::exception& e) {
+      VLOG(1) << "FlightRecorderHook: restart attempt refresh failed: "
+              << e.what();
+    }
+  } else {
+    std::lock_guard<std::mutex> lock(hs.abandoned_mutex);
+    hs.abandoned_dumps.push_back(std::move(fut));
+  }
+}
 
 void FlightRecorderHook::atInterpreterExit() {
+  if (!hook_attached.load()) {
+    return;
+  }
+  auto& hs = hookState();
+  const auto now = std::chrono::steady_clock::now();
+  const auto dump_deadline =
+      now + 2 * std::chrono::milliseconds(hs.dump_wait_ms.load());
+  auto wait_dumps = [&hs, dump_deadline] {
+    std::unique_lock<std::mutex> lock(hs.dumps_in_progress.mutex);
+    hs.dumps_in_progress.done.wait_until(
+        lock, dump_deadline, [&hs] { return hs.dumps_in_progress.count == 0; });
+  };
 #ifndef _WIN32
-  if (sigterm_dump.received.load() && ::getpid() == sigterm_dump.owner) {
-    std::unique_lock<std::mutex> lock(sigterm_dump.mutex);
-    sigterm_dump.cv.wait_for(
-        lock, sigterm_dump.exit_wait, [] { return sigterm_dump.done; });
-  }
+  const auto sigterm_deadline = now + sigtermExitWait();
 #endif
+  auto wait_sigterm = [
+#ifndef _WIN32
+                          sigterm_deadline
+#endif
+  ] {
+#ifndef _WIN32
+    if (sigterm_dump.received.load() && ::getpid() == sigterm_dump.owner) {
+      std::unique_lock<std::mutex> lock(sigterm_dump.mutex);
+      sigterm_dump.cv.wait_until(
+          lock, sigterm_deadline, [] { return sigterm_dump.done; });
+    }
+#endif
+  };
+  wait_dumps();
+  wait_sigterm();
   {
-    const std::chrono::milliseconds wait{rearm_wait_ms.load()};
-    std::unique_lock<std::mutex> lock(dumps_in_progress.mutex);
-    dumps_in_progress.done.wait_for(
-        lock, 2 * wait, [] { return dumps_in_progress.count == 0; });
+    std::lock_guard<std::mutex> lock(hs.dumps_in_progress.mutex);
+    interpreter_exiting = true;
   }
-  interpreter_exiting = true;
+  std::shared_ptr<DumpSignalPoller> poller;
+  {
+    std::lock_guard<std::mutex> lock(hs.poller_mutex);
+    poller = hs.poller;
+  }
+  if (poller) {
+    // Barrier so the poller cannot miss interpreter_exiting before wait_for.
+    {
+      std::lock_guard<std::mutex> state_lock(poller->mutex);
+    }
+    poller->cv.notify_all();
+  }
+  // Wait for any dump or SIGTERM that raced in right before
+  // interpreter_exiting.
+  wait_dumps();
+  wait_sigterm();
 }
-
-namespace {
-bool hookDumpedLockFree() {
-  return armed_dump_written_generation.load() == arm_generation.load() + 1;
-}
-} // namespace
 
 bool flightRecorderHookDumped() {
-  return hookDumpedLockFree();
-}
-
-bool runUnlessFlightRecorderHookDumped(const std::function<void()>& write) {
-  std::lock_guard<std::mutex> lock(dump_mutex);
-  if (hookDumpedLockFree()) {
-    return false;
-  }
-  // Bound the on-demand write so it cannot stall a failure dump on dump_mutex.
-  static auto* abandoned = new std::vector<std::future<void>>();
-  auto attempt = std::async(std::launch::async, [write]() { write(); });
-  const std::chrono::milliseconds wait{rearm_wait_ms.load()};
-  if (attempt.wait_for(wait) == std::future_status::ready) {
-    attempt.get();
-  } else {
-    LOG(ERROR) << "FlightRecorderHook: on-demand trace dump did not finish "
-               << "within " << wait.count() << " ms; not waiting for it.";
-    abandoned->push_back(std::move(attempt));
-  }
-  return true;
+  auto& hs = hookState();
+  return hs.hook_dump_kept_generation.load() == hs.arm_generation.load() + 1;
 }
 
 std::shared_ptr<FlightRecorderHook> FlightRecorderHook::attach(
@@ -962,13 +1137,18 @@ std::shared_ptr<FlightRecorderHook> FlightRecorderHook::attach(
   // Validate env vars eagerly so malformed values fail attach().
   const std::chrono::milliseconds poll_interval{
       std::max(getCvarInt(TORCH_FR_COORD_CHECK_MILSEC, 1000), 1)};
-  rearm_wait_ms = getCvarInt(TORCH_FR_WAIT_TIMEOUT_DUMP_MILSEC, 15 * 1000);
+  hookState().dump_wait_ms =
+      std::max(getCvarInt(TORCH_FR_WAIT_TIMEOUT_DUMP_MILSEC, 15 * 1000), 0);
   getCvarBool(TORCH_INCLUDE_STACK_TRACE, true);
   getCvarBool(TORCH_INCLUDE_ONLY_ACTIVE, false);
   const bool dump_on_sigterm = getCvarBool(TORCH_FR_DUMP_ON_SIGTERM, false);
+  getCvarBool(TORCH_FR_DUMP_ON_FATAL_ERROR, false);
   auto hook = std::shared_ptr<FlightRecorderHook>(
       new FlightRecorderHook(std::move(pg), std::move(global_ranks)));
-  static ProcessExitMark process_exit_mark;
+  hook_attached = true;
+  // Constructed after the recorder registry so it runs before it tears down.
+  static auto process_exit_mark =
+      c10::make_scope_exit([] { process_exiting = true; });
   // Registration is deferred out of the constructor (shared_from_this is
   // invalid in a ctor). The lambdas hold a weak_ptr so the hook -> pg -> hook
   // cycle is broken: when the caller drops the returned handle, the hook
@@ -989,7 +1169,6 @@ std::shared_ptr<FlightRecorderHook> FlightRecorderHook::attach(
   // way, so ask before registering rather than swallowing the exception, which
   // would also hide a registration that failed for a real reason.
   if (hook->pg_->supportsAbortHooks()) {
-    hook->abort_backend_ = hook->pg_->getDefaultBackend().get();
     hook->pg_->registerAbortHook(hook->hook_id_, [weak]() {
       if (auto self = weak.lock()) {
         self->onAbort();
@@ -1000,17 +1179,20 @@ std::shared_ptr<FlightRecorderHook> FlightRecorderHook::attach(
   if (dumpOnTimeout() && hook->global_store_ &&
       hook->default_target_.recorder != nullptr) {
     startDumpSignalPoller(
-        hook->global_store_, hook->default_target_.name, poll_interval);
+        hook->hook_id_,
+        hook->global_store_,
+        hook->default_target_.name,
+        hook->abort_hook_registered_,
+        poll_interval);
     hook->polls_dump_signal_ = true;
   }
 #ifndef _WIN32
   if (dumpOnTimeout() && dump_on_sigterm &&
       hook->default_target_.recorder != nullptr) {
-    installSigtermDump(
+    hook->sigterm_candidate_ = installSigtermDump(
         hook->hook_id_,
         hook->default_target_.name,
         hook->abort_hook_registered_);
-    hook->sigterm_candidate_ = true;
   }
 #else
   (void)dump_on_sigterm;
@@ -1183,7 +1365,7 @@ void FlightRecorderHook::remove() {
     had_sigterm_candidate = std::exchange(sigterm_candidate_, false);
   }
   if (had_poller) {
-    stopDumpSignalPoller();
+    stopDumpSignalPoller(hook_id_);
   }
 #ifndef _WIN32
   if (had_sigterm_candidate) {
@@ -1290,7 +1472,6 @@ void FlightRecorderHook::onPre(const PreHookArgs& args) {
   }
   InflightOp op;
   op.recorder = recorder;
-  op.target = &target;
   op.name = args.name;
   op.timed = target.backend && target.backend->collectivesTimingEnabled();
 
@@ -1378,16 +1559,20 @@ void FlightRecorderHook::onAbort() {
   // recorder's; keeping this path off mutex_ leaves that order intact.
   //
   // Dump before broadcasting: the broadcast can block until the store timeout.
+  auto& hs = hookState();
   uint64_t generation = 0;
   {
-    std::lock_guard<std::mutex> lock(dump_mutex);
-    generation = arm_generation;
+    std::lock_guard<std::mutex> lock(hs.dump_mutex);
+    generation = hs.arm_generation;
     // Ignore repeated ticks from a backend not rearmed since failing.
     if (failed_generation_ && *failed_generation_ != generation &&
-        !rearmedSince(abort_backend_, *failed_generation_)) {
+        !rearmedSince(default_target_.backend, *failed_generation_)) {
       return;
     }
     failed_generation_ = generation;
+    if (hs.dumped && (!global_store_ || hs.dump_signal_sent)) {
+      return;
+    }
   }
   dumpTraceOnce(
       default_target_.name,
@@ -1398,11 +1583,23 @@ void FlightRecorderHook::onAbort() {
       global_store_, default_target_.recorder->getRank(), generation);
 }
 
-bool FlightRecorderHook::onFatalError(const std::string& reason) {
-  if (!dumpOnTimeout() || default_target_.recorder == nullptr) {
+bool FlightRecorderHook::onFatalError(
+    const std::string& reason,
+    int64_t expected_ranks) {
+  c10::intrusive_ptr<ProcessGroup> pg;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    pg = pg_;
+  }
+  if (!pg || !dumpOnTimeout() ||
+      !getCvarBool(TORCH_FR_DUMP_ON_FATAL_ERROR, false) ||
+      default_target_.recorder == nullptr ||
+      !default_target_.recorder->enabled_ ||
+      default_target_.recorder->getRank() < 0) {
     return false;
   }
-  const uint64_t generation = arm_generation;
+  auto& hs = hookState();
+  const uint64_t generation = hs.arm_generation.load();
   dumpTraceOnce(default_target_.name, reason, generation, DumpTrigger::Failure);
   broadcastDumpSignal(
       global_store_, default_target_.recorder->getRank(), generation);
@@ -1411,33 +1608,38 @@ bool FlightRecorderHook::onFatalError(const std::string& reason) {
   std::optional<std::chrono::steady_clock::time_point> until;
   int64_t signal = 0;
   {
-    std::lock_guard<std::mutex> lock(dump_mutex);
-    if (signal_sent_at && generation == arm_generation) {
-      until = *signal_sent_at + std::chrono::milliseconds(rearm_wait_ms.load());
-      signal = signal_sent;
+    std::unique_lock<std::mutex> lock(hs.dump_mutex);
+    const std::chrono::milliseconds bound{hs.dump_wait_ms.load()};
+    hs.broadcast_done.wait_for(lock, bound, [&hs, generation] {
+      return hs.broadcasts_in_flight == 0 || generation != hs.arm_generation;
+    });
+    if (hs.signal_sent_at && generation == hs.arm_generation) {
+      until = *hs.signal_sent_at +
+          std::chrono::milliseconds(hs.dump_wait_ms.load());
+      signal = hs.signal_sent;
     }
   }
-  if (until && *until > std::chrono::steady_clock::now()) {
-    LOG(WARNING) << "FlightRecorderHook: waiting up to "
-                 << std::chrono::duration_cast<std::chrono::milliseconds>(
-                        *until - std::chrono::steady_clock::now())
-                        .count()
-                 << " ms for the other ranks to dump their traces "
-                    "(TORCH_FR_WAIT_TIMEOUT_DUMP_MILSEC).";
-    const int64_t ranks = pg_ ? pg_->getSize() : 0;
-    if (global_store_ && ranks > 0 && signal > 0) {
+  const int64_t ranks = std::max<int64_t>(pg->getSize(), expected_ranks);
+  if (until && ranks > 1 && global_store_ && signal > 0) {
+    const auto now = std::chrono::steady_clock::now();
+    if (*until > now) {
       try {
-        while (std::chrono::steady_clock::now() < *until &&
-               readCounter(*global_store_, answeredKey(signal)) < ranks) {
-          std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        if (readCounter(*global_store_, answeredKey(signal)) < ranks) {
+          LOG(WARNING) << "FlightRecorderHook: waiting up to "
+                       << std::chrono::duration_cast<std::chrono::milliseconds>(
+                              *until - now)
+                              .count()
+                       << " ms for the other ranks to dump their traces "
+                          "(TORCH_FR_WAIT_TIMEOUT_DUMP_MILSEC).";
+          while (std::chrono::steady_clock::now() < *until &&
+                 readCounter(*global_store_, answeredKey(signal)) < ranks) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+          }
         }
       } catch (const std::exception& e) {
         LOG(WARNING) << "FlightRecorderHook: cannot read dump answers: "
                      << e.what();
-        std::this_thread::sleep_until(*until);
       }
-    } else {
-      std::this_thread::sleep_until(*until);
     }
   }
   return true;
@@ -1445,66 +1647,62 @@ bool FlightRecorderHook::onFatalError(const std::string& reason) {
 
 int64_t FlightRecorderHook::restartAttempt() {
   int64_t attempt = parseEnvAttempt();
-  if (!c10::utils::get_env("TORCHELASTIC_RUN_ID")) {
+  const auto run_id = c10::utils::get_env("TORCHELASTIC_RUN_ID");
+  if (!run_id || run_id->empty()) {
     return attempt;
   }
-  attempt = std::max(attempt, cached_restart_attempt.load());
-  c10::intrusive_ptr<Store> store;
-  {
-    std::lock_guard<std::mutex> lock(attempt_mutex);
-    store = attempt_store;
-  }
-  if (store) {
-    try {
-      attempt = std::max(attempt, readCounter(*store, kJobAttemptKey));
-    } catch (const std::exception&) {
-    }
-  }
-  return attempt;
-}
-
-void FlightRecorderHook::rearm() {
-  rearm(nullptr);
+  return std::max(attempt, hookState().cached_restart_attempt.load());
 }
 
 void FlightRecorderHook::rearm(const Backend& backend) {
-  rearm(&backend);
-}
-
-void FlightRecorderHook::rearm(const Backend* backend) {
-  // Bump generation before refreshing the poller baseline so stale signals
-  // drop.
-  uint64_t generation = 0;
+  auto& hs = hookState();
   {
-    std::unique_lock<std::mutex> lock(dump_mutex);
-    dumped = false;
-    local_dumped_at.reset();
-    generation = ++arm_generation;
-    dump_signal_sent = false;
-    signal_sent_at.reset();
-    if (backend) {
-      backend_armed[backend] = generation;
-    } else {
-      all_armed = generation;
-    }
+    std::unique_lock<std::mutex> lock(hs.dump_mutex);
     // An in-flight broadcast landing after the baseline would read as a new
     // signal. Bounded: the caller may hold backend locks.
-    const std::chrono::milliseconds bound{rearm_wait_ms.load()};
-    if (!broadcast_done.wait_for(
-            lock, bound, [] { return broadcasts_in_flight == 0; })) {
+    const std::chrono::milliseconds bound{hs.dump_wait_ms.load()};
+    if (!hs.broadcast_done.wait_for(
+            lock, bound, [&hs] { return hs.broadcasts_in_flight == 0; })) {
       LOG(WARNING) << "FlightRecorderHook: dump signal broadcast still in "
                    << "flight after " << bound.count()
                    << " ms; this process may dump again when it lands.";
     }
   }
-  std::shared_ptr<DumpSignalPoller> state;
-  {
-    std::lock_guard<std::mutex> lock(poller_mutex);
-    state = poller;
-  }
-  if (state) {
-    // This call's generation: a later concurrent rearm() must win.
-    takeBaseline(*state, generation);
+  while (true) {
+    std::shared_ptr<DumpSignalPoller> state;
+    {
+      std::lock_guard<std::mutex> lock(hs.poller_mutex);
+      state = hs.poller;
+    }
+    std::optional<int64_t> baseline;
+    if (state) {
+      try {
+        baseline = readSignals(*state->store);
+      } catch (const std::exception& e) {
+        LOG(WARNING) << "FlightRecorderHook: cannot read dump signal count: "
+                     << e.what();
+      }
+      refreshRestartAttemptFromStore(*state->store);
+    }
+    // Update arm_generation and the poller baseline under the same lock step so
+    // no poll can read the new generation with an unrefreshed baseline.
+    std::scoped_lock lock(hs.poller_mutex, hs.dump_mutex);
+    if (hs.poller != state) {
+      continue;
+    }
+    hs.dumped = false;
+    const uint64_t generation = ++hs.arm_generation;
+    hs.dump_signal_sent = false;
+    hs.signal_sent_at.reset();
+    hs.backend_armed[&backend] = generation;
+    if (state) {
+      std::lock_guard<std::mutex> state_lock(state->mutex);
+      if (baseline && (!state->seen || *baseline > *state->seen)) {
+        state->seen = baseline;
+      }
+      state->generation = generation;
+    }
+    return;
   }
 }
 

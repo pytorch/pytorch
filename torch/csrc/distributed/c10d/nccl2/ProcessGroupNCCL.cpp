@@ -21,6 +21,7 @@
 #include <fmt/core.h>
 #include <nccl.h>
 #include <torch/csrc/cuda/CUDAPluggableAllocator.h>
+#include <torch/csrc/distributed/c10d/FlightRecorder.hpp>
 #include <torch/csrc/distributed/c10d/NCCLCommRegistrationHook.hpp>
 #include <torch/csrc/distributed/c10d/nccl2/Logging.hpp>
 #include <torch/csrc/distributed/c10d/nccl2/NCCLBootstrap.hpp>
@@ -706,7 +707,7 @@ void ProcessGroupNCCL::abortProcess(const std::string& reason) {
                       << reason;
   runAbortHooks();
   const auto waitMs =
-      getCvarInt(::c10d::TORCH_NCCL_WAIT_TIMEOUT_DUMP_MILSEC, 15 * 1000);
+      getCvarInt(::c10d::TORCH_FR_WAIT_TIMEOUT_DUMP_MILSEC, 15 * 1000);
   TC_LOG(ERROR, this)
       << "Waiting " << waitMs
       << "ms for health check and flight recorder dump before aborting";

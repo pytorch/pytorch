@@ -4,14 +4,17 @@
 #include <atomic>
 #include <filesystem>
 #include <fstream>
+#include <vector>
+#ifdef _WIN32
+#include <process.h>
+#else
+#include <unistd.h>
+#endif
 
 namespace c10d {
 
 namespace {
-bool writeTraceFile(
-    const std::string& path,
-    const std::string& trace,
-    bool created) {
+bool writeTraceFile(const std::string& path, const std::string& trace) {
   std::ofstream file(path, std::ios::binary);
   if (!file.is_open()) {
     LOG(ERROR) << "Error opening file for writing Flight Recorder debug info: "
@@ -22,13 +25,25 @@ bool writeTraceFile(
   file.close();
   if (file.fail()) {
     LOG(ERROR) << "Error writing Flight Recorder debug info to file: " << path;
-    if (created) {
-      std::error_code ec;
-      std::filesystem::remove(path, ec);
-    }
     return false;
   }
   return true;
+}
+
+// Intentionally leaked so background dump threads cannot UAF a writer during
+// static teardown or concurrent restart-attempt rotation.
+struct DefaultWriterState {
+  std::mutex mutex;
+  DebugInfoWriter* active = nullptr;
+  std::vector<std::unique_ptr<DebugInfoWriter>> retired;
+  bool auto_registered = false;
+  bool dynamic = false;
+  int64_t attempt = 0;
+};
+
+DefaultWriterState& defaultWriterState() {
+  static auto& state = *new DefaultWriterState();
+  return state;
 }
 } // namespace
 
@@ -40,6 +55,11 @@ void DebugInfoWriter::write(const std::string& trace) {
   } else {
     LOG(INFO) << "Writing Flight Recorder debug info to a static file name";
   }
+  if (filename.empty()) {
+    LOG(ERROR)
+        << "Error opening file for writing Flight Recorder debug info: empty filename";
+    return;
+  }
   // Atomic temp+rename for regular files; write FIFOs, devices, symlinks
   // directly.
   const std::filesystem::path target(filename);
@@ -47,24 +67,33 @@ void DebugInfoWriter::write(const std::string& trace) {
   const auto status = std::filesystem::symlink_status(target, ec);
   if (std::filesystem::exists(status) &&
       !std::filesystem::is_regular_file(status)) {
-    if (writeTraceFile(filename, trace, /*created=*/false)) {
+    if (writeTraceFile(filename, trace)) {
       LOG(INFO) << "Finished writing Flight Recorder debug info to "
                 << filename;
     }
     return;
   }
   static std::atomic<uint64_t> tmp_count{0};
+#ifdef _WIN32
+  const auto pid = _getpid();
+#else
+  const auto pid = ::getpid();
+#endif
   const std::string tmp =
       (target.parent_path() /
-       c10::str(".", target.filename().string(), ".", tmp_count++, ".tmp"))
+       c10::str(
+           ".", target.filename().string(), ".", pid, ".", tmp_count++, ".tmp"))
           .string();
-  if (!writeTraceFile(tmp, trace, /*created=*/true)) {
-    return;
+  bool ok = writeTraceFile(tmp, trace);
+  if (ok) {
+    std::filesystem::rename(tmp, target, ec);
+    if (ec) {
+      LOG(ERROR) << "Error renaming Flight Recorder debug info " << tmp
+                 << " to " << filename << ": " << ec.message();
+      ok = false;
+    }
   }
-  std::filesystem::rename(tmp, target, ec);
-  if (ec) {
-    LOG(ERROR) << "Error renaming Flight Recorder debug info " << tmp << " to "
-               << filename << ": " << ec.message();
+  if (!ok) {
     std::filesystem::remove(tmp, ec);
     return;
   }
@@ -73,7 +102,11 @@ void DebugInfoWriter::write(const std::string& trace) {
 }
 
 DebugInfoWriter& DebugInfoWriter::getWriter(int rank) {
-  if (writer_ == nullptr) {
+  auto& state = defaultWriterState();
+  std::lock_guard<std::mutex> lock(state.mutex);
+  const auto attempt = FlightRecorderHook::restartAttempt();
+  if (state.active == nullptr ||
+      (state.auto_registered && !state.dynamic && attempt != state.attempt)) {
 // Attempt to write to running user's HOME directory cache folder - if it
 // exists.
 #ifdef _WIN32
@@ -99,7 +132,6 @@ DebugInfoWriter& DebugInfoWriter::getWriter(int rank) {
         defaultLocation.string().c_str());
     // Prefix restarted attempts (restart<n>.) so they do not overwrite attempt
     // 0.
-    const auto attempt = FlightRecorderHook::restartAttempt();
     if (attempt > 0) {
       const std::filesystem::path path(fileNamePrefix);
       fileNamePrefix =
@@ -109,16 +141,22 @@ DebugInfoWriter& DebugInfoWriter::getWriter(int rank) {
     }
     bool useDynamicFileName =
         getCvarBool({"TORCH_FR_DUMP_DYNAMIC_FILE_NAME"}, false);
-    // Using std::unique_ptr here to auto-delete the writer object
-    // when the pointer itself is destroyed.
-    std::unique_ptr<DebugInfoWriter> writerPtr(
-        new DebugInfoWriter(fileNamePrefix, rank, useDynamicFileName));
-    DebugInfoWriter::registerWriter(std::move(writerPtr));
+    if (state.active != nullptr) {
+      state.retired.emplace_back(state.active);
+    }
+    state.active =
+        new DebugInfoWriter(fileNamePrefix, rank, useDynamicFileName);
+    hasWriterRegistered_.store(true);
+    state.auto_registered = true;
+    state.dynamic = useDynamicFileName;
+    state.attempt = attempt;
   }
-  return *writer_;
+  return *state.active;
 }
 
 void DebugInfoWriter::registerWriter(std::unique_ptr<DebugInfoWriter> writer) {
+  auto& state = defaultWriterState();
+  std::lock_guard<std::mutex> lock(state.mutex);
   if (hasWriterRegistered_.load()) {
     TORCH_WARN_ONCE(
         "DebugInfoWriter has already been registered, and since we need the writer to stay "
@@ -126,10 +164,14 @@ void DebugInfoWriter::registerWriter(std::unique_ptr<DebugInfoWriter> writer) {
         "And we will only use the last registered writer.");
   }
   hasWriterRegistered_.store(true);
-  writer_ = std::move(writer);
+  state.auto_registered = false;
+  state.dynamic = false;
+  if (state.active != nullptr) {
+    state.retired.emplace_back(state.active);
+  }
+  state.active = writer.release();
 }
 
-std::unique_ptr<DebugInfoWriter> DebugInfoWriter::writer_ = nullptr;
 std::atomic<bool> DebugInfoWriter::hasWriterRegistered_(false);
 
 template <>
@@ -151,8 +193,9 @@ FlightRecorder<c10::Event>* getFlightRecorder(const std::string& backend) {
   if (backend.empty() || backend == kDefaultFRBackend) {
     return FlightRecorder<c10::Event>::get();
   }
-  static std::mutex mutex;
-  static std::unordered_map<std::string, FlightRecorder<c10::Event>*> registry;
+  static auto& mutex = *new std::mutex();
+  static auto& registry =
+      *new std::unordered_map<std::string, FlightRecorder<c10::Event>*>();
   std::lock_guard<std::mutex> lock(mutex);
   auto& instance = registry[backend];
   if (instance == nullptr) {
@@ -198,31 +241,56 @@ void dump_fr_trace_file(
     bool includeCollectives,
     bool includeStackTraces,
     bool onlyActive,
-    const std::string& backend) {
+    const std::string& backend,
+    bool skipIfHookDumped,
+    const std::function<void()>& onWritten) {
   // Serialize writes so concurrent dumps cannot interleave into the same
   // file, but take the trace before locking: dump() can block on device APIs
   // and must not hold up an unrelated caller.
-  static std::mutex writeDebugInfoMutex;
+  // Intentionally leaked: background dump threads may run into static
+  // teardown.
+  static auto& writeDebugInfoMutex = *new std::mutex();
+  if (skipIfHookDumped && flightRecorderHookDumped()) {
+    LOG(INFO) << "dump_fr_trace_file: FlightRecorderHook dumped backend "
+              << backend << " meanwhile; kept that dump";
+    return;
+  }
+  FlightRecorderHook::refreshRestartAttempt();
   auto trace = dump_fr_trace(
       includeCollectives, includeStackTraces, onlyActive, backend);
   std::lock_guard<std::mutex> lock(writeDebugInfoMutex);
+  if (skipIfHookDumped && flightRecorderHookDumped()) {
+    LOG(INFO) << "dump_fr_trace_file: FlightRecorderHook dumped backend "
+              << backend << " meanwhile; kept that dump";
+    return;
+  }
   DebugInfoWriter& writer = DebugInfoWriter::getWriter(rank);
   LOG(INFO) << "Dumping Flight Recorder trace to " << writer.getWriterTarget();
   writer.write(trace);
+  if (onWritten) {
+    onWritten();
+  }
 }
 
 bool try_dump_fr_trace_file(
     bool includeCollectives,
     bool includeStackTraces,
     bool onlyActive,
-    const std::string& backend) {
+    const std::string& backend,
+    const std::function<void()>& onWritten) {
   auto* recorder = getFlightRecorder(backend);
   int rank = recorder->getRank();
   if (!recorder->enabled_ || rank < 0) {
     return false;
   }
   dump_fr_trace_file(
-      rank, includeCollectives, includeStackTraces, onlyActive, backend);
+      rank,
+      includeCollectives,
+      includeStackTraces,
+      onlyActive,
+      backend,
+      /*skipIfHookDumped=*/false,
+      onWritten);
   return true;
 }
 

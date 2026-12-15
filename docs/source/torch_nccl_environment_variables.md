@@ -55,11 +55,13 @@ These variables configure the `nccl`, `nccl-lazy` and `nccl-legacy` backends. Ea
 * - ``TORCH_FR_COORD_CHECK_MILSEC``
   - **`nccl`, `nccl-lazy` and other hooked backends.** Interval in milliseconds at which each process polls the store for a flight recorder dump signal from another rank. On a ``TCPStore`` each process instead waits for the signal, on a store connection of its own. No polling or waiting when ``TORCH_FR_DUMP_ON_TIMEOUT=0``. Falls back to ``TORCH_NCCL_COORD_CHECK_MILSEC``. Default: ``1000``.
 * - ``TORCH_NCCL_WAIT_TIMEOUT_DUMP_MILSEC``
-  - **All NCCL backends.** Control how much extra time we will wait for dumping the debugging info before we exit and throws timeout exception. ``nccl`` waits this long before aborting the process; its flight recorder dump reads ``TORCH_FR_WAIT_TIMEOUT_DUMP_MILSEC`` first. Default: ``15000``.
+  - **All NCCL backends.** Control how much extra time we will wait for dumping the debugging info before we exit and throws timeout exception. ``nccl-legacy`` reads only this name; ``nccl`` and ``nccl-lazy`` read ``TORCH_FR_WAIT_TIMEOUT_DUMP_MILSEC`` first for both the abort wait and the flight recorder dump. Default: ``15000``.
 * - ``TORCH_FR_WAIT_TIMEOUT_DUMP_MILSEC``
-  - **`nccl`, `nccl-lazy` and other hooked backends.** Time limit in milliseconds for a flight recorder dump on failure, and for a re-arm to wait for an in-flight dump signal. Falls back to ``TORCH_NCCL_WAIT_TIMEOUT_DUMP_MILSEC``. Default: ``15000``.
+  - **`nccl`, `nccl-lazy` and other hooked backends.** Time limit in milliseconds for a flight recorder dump on failure, for ``nccl``/``nccl-lazy`` to wait before aborting after timeout, for opt-in ``@record`` fatal-error exit to wait for peer dump acknowledgments, and for a re-arm to wait for an in-flight dump signal. Falls back to ``TORCH_NCCL_WAIT_TIMEOUT_DUMP_MILSEC``. Default: ``15000``.
 * - ``TORCH_FR_DUMP_ON_TIMEOUT``
   - **`nccl`, `nccl-lazy` and other hooked backends.** Whether to dump the flight recorder trace when a collective times out or fails, broadcast a dump signal to the other ranks, and dump on theirs. Falls back to ``TORCH_NCCL_DUMP_ON_TIMEOUT``. Default: ``1``.
+* - ``TORCH_FR_DUMP_ON_FATAL_ERROR``
+  - **`nccl`, `nccl-lazy` and other hooked backends.** Whether ``@record`` dumps the flight recorder trace, signals peer ranks, and waits for peer acknowledgments when an uncaught Python exception ends the process. No effect when ``TORCH_FR_DUMP_ON_TIMEOUT=0``. Default: ``0``.
 * - ``TORCH_FR_DUMP_ON_SIGTERM``
   - **`nccl`, `nccl-lazy` and other hooked backends.** Whether to dump the flight recorder trace when the process gets SIGTERM, unless this process already dumped. The signal then takes its previous course. torchrun and ``torch.multiprocessing`` SIGTERM the other workers when one fails, or when a node is lost; turn this on to keep their traces then. No effect when ``TORCH_FR_DUMP_ON_TIMEOUT=0``, on Windows, in a process that ignores SIGTERM, or once a SIGTERM handler is installed after the process group. The dump takes up to 5 s plus ``TORCH_FR_WAIT_TIMEOUT_DUMP_MILSEC``, which must stay within the launcher's grace period before SIGKILL (30 s). Default: ``0``.
 * - ``TORCH_NCCL_DUMP_ON_TIMEOUT``
@@ -69,7 +71,7 @@ These variables configure the `nccl`, `nccl-lazy` and `nccl-legacy` backends. Ea
 * - ``TORCH_FR_CPP_STACK``, ``TORCH_NCCL_TRACE_CPP_STACK``
   - **All NCCL backends.** Whether to collect cpp stack traces for flight recorder. Default: ``0``.
 * - ``TORCH_FR_DUMP_TEMP_FILE``, ``TORCH_NCCL_DEBUG_INFO_TEMP_FILE``
-  - **All NCCL backends.** Prefix of the file into which the debugging info is dumped; the rank is appended. In a torchelastic restart (``TORCHELASTIC_RESTART_COUNT`` = n > 0) the file name is prefixed with ``restart<n>.``, so the attempts do not overwrite each other's dumps; ``fr_trace`` analyzes one attempt, the one with the most dumps unless ``--restart`` picks another. Default: ``$XDG_CACHE_HOME/torch/comm_lib_trace_rank_`` (``XDG_CACHE_HOME`` defaults to ``~/.cache``).
+  - **All NCCL backends.** Prefix of the file into which the debugging info is dumped; the rank is appended. In a torchelastic restart (``TORCHELASTIC_RESTART_COUNT`` = n > 0, or a membership restart with ``TORCHELASTIC_RUN_ID`` synced through the store) the file name is prefixed with ``restart<n>.`` (ignored when ``TORCH_FR_DUMP_DYNAMIC_FILE_NAME=1``), so attempts do not overwrite each other's dumps; ``fr_trace`` analyzes one attempt, the one with the most dumps unless ``--restart`` picks another. Default: ``$XDG_CACHE_HOME/torch/comm_lib_trace_rank_`` (``XDG_CACHE_HOME`` defaults to ``~/.cache``).
 * - ``TORCH_FR_DUMP_DYNAMIC_FILE_NAME``
   - **All NCCL backends.** If set to ``1``, reread ``TORCH_FR_DUMP_TEMP_FILE`` at each dump and use its value as the full file path, without appending the rank. The ``TORCH_NCCL_DEBUG_INFO_TEMP_FILE`` alias is not reread. Default: ``0``.
 * - ``TORCH_INCLUDE_STACK_TRACE``

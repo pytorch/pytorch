@@ -259,6 +259,7 @@ class _AsyncCheckpointProcess:
             # Shares the trainer's rank, so its Flight Recorder dump would
             # overwrite the trainer's.
             os.environ["TORCH_FR_DUMP_ON_TIMEOUT"] = "0"
+            os.environ["TORCH_FR_BUFFER_SIZE"] = "0"
 
             logger.info(
                 "Initializing dist.ProcessGroup in checkpoint background process on port %s",

@@ -2,7 +2,6 @@
 
 #include <c10/core/Event.h>
 #include <c10/util/Exception.h>
-#include <c10/util/Logging.h>
 #include <torch/csrc/distributed/c10d/FlightRecorder.hpp>
 #include <torch/csrc/distributed/c10d/hooks/FlightRecorderHook.hpp>
 
@@ -118,8 +117,11 @@ RegisterHandler frDumpFileHandler(
       // The previous future's state is the signal - once wait_for(0) reports
       // ready the worker has exited, so reassigning cannot block on a join;
       // otherwise a dump is still running and we coalesce into it.
-      static std::mutex dumpFutureMutex;
-      static std::unordered_map<std::string, std::future<void>> dumpFutures;
+      // Intentionally leaked: detached health-check futures may outlive static
+      // teardown.
+      static auto& dumpFutureMutex = *new std::mutex();
+      static auto& dumpFutures =
+          *new std::unordered_map<std::string, std::future<void>>();
 
       {
         std::lock_guard<std::mutex> lock(dumpFutureMutex);
@@ -134,20 +136,16 @@ RegisterHandler frDumpFileHandler(
               "text/plain");
           return;
         }
-        // std::launch::async so the future's destructor joins the worker
-        // rather than leaking a detached thread.
+        // std::launch::async so health checks can poll wait_for(0); dumpFutures
+        // is leaked above so static teardown does not block on it.
         dumpFuture = std::async(std::launch::async, [rank, backend]() {
-          if (!::c10d::runUnlessFlightRecorderHookDumped([rank, backend]() {
-                ::c10d::dump_fr_trace_file(
-                    rank,
-                    /*includeCollectives=*/true,
-                    /*includeStackTraces=*/false,
-                    /*onlyActive=*/false,
-                    backend);
-              })) {
-            LOG(INFO) << "fr_dump_file: FlightRecorderHook dumped rank " << rank
-                      << " meanwhile; kept that dump";
-          }
+          ::c10d::dump_fr_trace_file(
+              rank,
+              /*includeCollectives=*/true,
+              /*includeStackTraces=*/false,
+              /*onlyActive=*/false,
+              backend,
+              /*skipIfHookDumped=*/true);
         });
       }
 

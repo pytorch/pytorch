@@ -7,8 +7,10 @@ import os
 import shutil
 import signal
 import tempfile
+import unittest
 from unittest import mock
 
+import torch.distributed as dist
 from torch.distributed.elastic.multiprocessing.errors import (
     ChildFailedError,
     ProcessFailure,
@@ -453,6 +455,7 @@ class ApiTest(TestCase):
         self.assertEqual("ok", result)
         self.assertEqual("return_ok_fn", error_handler.record_success_fn_name)
 
+    @unittest.skipIf(not dist.is_available(), "requires torch.distributed")
     def test_record_dumps_flight_recorder_once_and_reraises(self):
         dump = "torch.distributed.distributed_c10d._flight_recorder_on_fatal_error"
         with mock.patch(dump) as on_fatal_error:
@@ -462,6 +465,7 @@ class ApiTest(TestCase):
                 raise_exception_fn()
             on_fatal_error.assert_called_once_with(raised.exception)
 
+    @unittest.skipIf(not dist.is_available(), "requires torch.distributed")
     def test_record_flight_recorder_failure_does_not_mask_the_error(self):
         dump = "torch.distributed.distributed_c10d._flight_recorder_on_fatal_error"
         with mock.patch(dump, side_effect=RuntimeError("dump failed")):

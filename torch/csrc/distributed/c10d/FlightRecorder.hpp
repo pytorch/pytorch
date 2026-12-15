@@ -2,6 +2,7 @@
 #include <cstdio>
 #include <cstdlib>
 
+#include <functional>
 #include <memory>
 #include <mutex>
 
@@ -89,7 +90,6 @@ class TORCH_API DebugInfoWriter {
   bool enable_dynamic_filename_;
 
  private:
-  static std::unique_ptr<DebugInfoWriter> writer_;
   static std::atomic<bool> hasWriterRegistered_;
 };
 
@@ -367,6 +367,11 @@ static std::vector<std::string> TORCH_FR_COORD_CHECK_MILSEC = {
 static std::vector<std::string> TORCH_FR_DUMP_ON_SIGTERM = {
     "TORCH_FR_DUMP_ON_SIGTERM"};
 
+// Whether @record dumps and signals peers when an uncaught Python exception
+// ends the process.
+static std::vector<std::string> TORCH_FR_DUMP_ON_FATAL_ERROR = {
+    "TORCH_FR_DUMP_ON_FATAL_ERROR"};
+
 // Backend name of the default FlightRecorder<c10::Event> instance, i.e. the
 // process-wide singleton FlightRecorder<c10::Event>::get() returns. That is
 // the instance gloo's ops are recorded into, so leaving the backend unnamed
@@ -412,13 +417,18 @@ TORCH_API std::string dump_fr_trace_json(
 // Dumps the fr traces to the file the registered DebugInfoWriter points at
 // (<TORCH_FR_DUMP_TEMP_FILE><rank> by default), in the same pickled format as
 // dump_fr_trace. This is the backend-agnostic counterpart of
-// ProcessGroupNCCL::dumpDebuggingInfo.
+// ProcessGroupNCCL::dumpDebuggingInfo. If skipIfHookDumped is true and
+// FlightRecorderHook already wrote a failure dump during the current arming,
+// keeps that dump intact. When written, `onWritten` runs while holding the
+// writer mutex.
 TORCH_API void dump_fr_trace_file(
     int rank,
     bool includeCollectives,
     bool includeStackTraces,
     bool onlyActive,
-    const std::string& backend = kDefaultFRBackend);
+    const std::string& backend = kDefaultFRBackend,
+    bool skipIfHookDumped = false,
+    const std::function<void()>& onWritten = {});
 
 // dump_fr_trace_file for the rank the recorder was told about at hook attach.
 // Returns false without writing anything if the recorder is off or no rank was
@@ -436,7 +446,8 @@ TORCH_API bool try_dump_fr_trace_file(
     bool includeCollectives,
     bool includeStackTraces,
     bool onlyActive,
-    const std::string& backend = kDefaultFRBackend);
+    const std::string& backend = kDefaultFRBackend,
+    const std::function<void()>& onWritten = {});
 
 // Drops everything recorded so far, so a subsequent dump only shows what came
 // after. Backend-agnostic counterpart of reset_nccl_trace. Same cross-DSO

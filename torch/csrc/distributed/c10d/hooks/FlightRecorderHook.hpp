@@ -63,8 +63,6 @@
 #pragma once
 
 #include <atomic>
-#include <chrono>
-#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -108,14 +106,17 @@ class TORCH_API FlightRecorderHook
   // Re-enables dumping/signaling after recovery (e.g. nccl2 reconfigure).
   // Call without the GIL; may wait up to TORCH_FR_WAIT_TIMEOUT_DUMP_MILSEC.
   static void rearm(const Backend& backend);
-  static void rearm();
 
   // Wait (bounded) for in-flight dumps and disable stack traces during exit.
   static void atInterpreterExit();
 
+  // Best-effort bounded refresh of the cluster-wide restart attempt before
+  // naming a dump file.
+  static void refreshRestartAttempt();
+
   // Called by @record before exiting: dumps, signals peers, and waits for acks
   // (bounded by TORCH_FR_WAIT_TIMEOUT_DUMP_MILSEC). Call without the GIL.
-  bool onFatalError(const std::string& reason);
+  bool onFatalError(const std::string& reason, int64_t expected_ranks = 0);
 
   // Effective torchelastic restart attempt (>= 0), synced across nodes via
   // store.
@@ -145,8 +146,6 @@ class TORCH_API FlightRecorderHook
   struct InflightOp {
     FlightRecorder<c10::Event>::TraceIdentifier trace_id;
     FlightRecorder<c10::Event>* recorder = nullptr;
-    // Points into targets_ or default_target_, which outlive the op.
-    const BackendTarget* target = nullptr;
     HookOpName name = HookOpName::UNKNOWN;
     bool timed = false;
     c10::intrusive_ptr<Work> work;
@@ -175,8 +174,6 @@ class TORCH_API FlightRecorderHook
   // Dumps the trace to disk, at most once per arming (see rearm()).
   // Deliberately takes no hook lock; see the definition.
   void onAbort();
-  // Null: every backend.
-  static void rearm(const Backend* backend);
 
   c10::intrusive_ptr<ProcessGroup> pg_;
   int64_t hook_id_;
@@ -186,7 +183,6 @@ class TORCH_API FlightRecorderHook
   // have none (gloo), whose unregister call would throw just as loudly.
   bool abort_hook_registered_{false};
   // Guarded by dump_mutex.
-  const Backend* abort_backend_{nullptr};
   std::optional<uint64_t> failed_generation_;
   size_t pg_id_;
   // Cap on inflight_, see onPre.
@@ -226,12 +222,7 @@ class TORCH_API FlightRecorderHook
   std::atomic<bool> warned_future_result_{false};
 };
 
-// Whether a hook dump already landed for the current arming.
+// Whether a hook failure dump already landed in the current arming.
 TORCH_API bool flightRecorderHookDumped();
-
-// Runs `write` on a bounded worker thread unless flightRecorderHookDumped().
-// `write` must not capture caller locals since it may outlive a timeout.
-TORCH_API bool runUnlessFlightRecorderHookDumped(
-    const std::function<void()>& write);
 
 } // namespace c10d

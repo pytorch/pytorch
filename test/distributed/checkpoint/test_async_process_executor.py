@@ -469,6 +469,36 @@ class TestProcessGroupInitInfo(DTensorContinuousTestBase):
             self.assertFalse(pg_init_info.disable_manual_gc)
 
 
+class TestAsyncCheckpointProcessEnv(TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
+    def test_async_checkpoint_subprocess_disables_fr_env(self) -> None:
+        from types import SimpleNamespace
+
+        pg_info = SimpleNamespace(
+            global_rank=0,
+            local_rank=0,
+            world_size=1,
+            tcp_store_master_addr="127.0.0.1",
+            tcp_store_master_port=0,
+            use_prefix_store=False,
+        )
+        parent_conn = Mock()
+        sentinel = RuntimeError("stop after env setup")
+        with (
+            patch.dict(os.environ, {}, clear=False),
+            patch.object(dist, "init_process_group", side_effect=sentinel),
+            patch("torch.distributed.checkpoint._async_process_executor._init_logger"),
+        ):
+            _AsyncCheckpointProcess._checkpointing_subprocess(
+                pg_info,  # type: ignore[arg-type]
+                parent_conn,  # type: ignore[arg-type]
+            )
+            parent_conn.send.assert_called_once_with(sentinel)
+            self.assertEqual(os.environ.get("TORCH_FR_DUMP_ON_TIMEOUT"), "0")
+            self.assertEqual(os.environ.get("TORCH_FR_BUFFER_SIZE"), "0")
+
+
 instantiate_device_type_tests(
     TestAsyncProcessExecutor, globals(), except_for="cpu", allow_xpu=True
 )
