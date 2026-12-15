@@ -291,6 +291,30 @@ class TestCppPrinter(TestCase):
         self.assertIn("std::max", printed)
         self.assertIn("static_cast<int64_t>", printed)
 
+    def test_pow_non_integer_exponent_prints_base(self):
+        printer = CppPrinter()
+        x = sympy.Symbol("x", integer=True)
+
+        base_div = FloorDiv(x, 2)
+        printed = printer.doprint(sympy.Pow(base_div, sympy.Rational(1, 3)))
+        self.assertEqual(
+            printed,
+            f"std::pow({printer.doprint(base_div)}, {float(sympy.Rational(1, 3))})",
+        )
+        self.assertIn("c10::div_floor_integer", printed)
+        self.assertNotIn("//", printed)
+
+        base_mod = ModularIndexing(x, 2, 3)
+        printed_mod = printer.doprint(sympy.Pow(base_mod, sympy.Float(0.25)))
+        self.assertEqual(
+            printed_mod,
+            f"std::pow({printer.doprint(base_mod)}, 0.25)",
+        )
+        self.assertIn("c10::div_floor_integer", printed_mod)
+
+        printed_sym = printer.doprint(sympy.Pow(x, sympy.Rational(1, 3)))
+        self.assertEqual(printed_sym, f"std::pow(x, {float(sympy.Rational(1, 3))})")
+
 
 class TestValueRanges(TestCase):
     hw_classification = HardwareClassification.GENERIC
