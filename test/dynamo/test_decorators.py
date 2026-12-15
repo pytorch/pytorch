@@ -204,21 +204,20 @@ class DecoratorTests(PytreeRegisteringTestCase):
         source = linecache.getline(wrapper_frame.filename, wrapper_frame.lineno)
         self.assertEqual(source.rstrip("\n"), lines[call])
 
-    def test_disable_installs_stance_callback(self):
+    @parametrize("stance", typing.get_args(torch._dynamo.eval_frame.StanceStr))
+    def test_disable_installs_stance_callback(self, stance):
         # A disabled function runs with no callback (None), except under
         # eager_on_recompile, which runs cached compiled code (False).
         from torch._C._dynamo.eval_frame import get_eval_frame_callback
-        from torch._dynamo.eval_frame import StanceStr
 
         @torch._dynamo.disable
         def callback_inside():
             return get_eval_frame_callback()
 
-        for stance in typing.get_args(StanceStr):
-            with torch.compiler.set_stance(stance):
-                expected = False if stance == "eager_on_recompile" else None
-                self.assertIs(callback_inside(), expected, msg=stance)
-            self.assertIsNone(callback_inside(), msg=f"after {stance}")
+        with torch.compiler.set_stance(stance):
+            expected = False if stance == "eager_on_recompile" else None
+            self.assertIs(callback_inside(), expected)
+        self.assertIsNone(callback_inside())
 
     def test_set_stance_rejects_invalid_stance(self):
         from torch._C._dynamo.eval_frame import get_eval_frame_callback
