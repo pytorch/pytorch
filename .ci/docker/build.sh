@@ -134,7 +134,7 @@ case "$tag" in
     INSTALL_MINGW=yes
     ;;
   pytorch-linux-jammy-cuda13.5-cudnn9-py3-gcc11)
-    CUDA_VERSION=13.5.0
+    CUDA_VERSION=13.5.1
     ANACONDA_PYTHON_VERSION=3.11
     GCC_VERSION=11
     KATEX=yes
