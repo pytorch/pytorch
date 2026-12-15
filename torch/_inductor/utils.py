@@ -5368,7 +5368,7 @@ def is_strict_cuda_triton(device: torch.device) -> bool:
 
 
 def is_strict_float_dtype(dtype: torch.dtype) -> bool:
-    return dtype in (torch.bfloat16, torch.float16, torch.float32, torch.float64)
+    return dtype in (torch.bfloat16, torch.float32, torch.float64)
 
 
 def device_supports_fp64(device: torch.device | None) -> bool:
