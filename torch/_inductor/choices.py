@@ -816,7 +816,10 @@ class InductorChoices:
 
     @staticmethod
     def can_use_welford_reduction(device: torch.device) -> bool:
-        """Allow Welford variance lowering, subject to existing heuristics."""
+        """Whether to allow Welford reductions for variance lowering.
+        Returning True leaves algorithm selection to the existing heuristics.
+        Returning False selects two-pass variance.
+        """
         return True
 
 
