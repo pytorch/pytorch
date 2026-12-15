@@ -3180,3 +3180,14 @@ Example::
     tensor(3.7417)
 """,
 )
+
+
+# The public functions above are builtin functions from torch._C, so their
+# __module__ points at the private submodule that defines them. Point it at
+# this public module instead, as required by the public API guidelines.
+for _name, _obj in list(globals().items()):
+    if not _name.startswith("_") and getattr(_obj, "__module__", "").startswith(
+        "torch._C"
+    ):
+        _obj.__module__ = __name__
+del _name, _obj
