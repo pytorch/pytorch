@@ -8494,7 +8494,9 @@ def _div_mode(node: torch.fx.Node) -> str | None:
         mode = node.kwargs.get(
             "rounding_mode", node.args[2] if len(node.args) > 2 else None
         )
-        return "true" if mode is None else mode
+        if mode is None:
+            return "true"
+        return mode if isinstance(mode, str) else None
     return None
 
 
@@ -8524,10 +8526,11 @@ _div_rn_pairs_cache: weakref.WeakKeyDictionary[
 
 def _div_rn_operand_pairs(graph: torch.fx.Graph) -> OrderedSet[tuple[object, object]]:
     """Operand pairs (dividend, divisor) with at least one division whose
-    quotient is rounded: a true division that feeds a rounding op, or a floor or
-    trunc division (all lowered with div_rn). Every true division of such a pair
-    uses div_rn, so a graph never holds two values of one quotient; no-grad
-    graphs are not CSE'd."""
+    quotient is rounded: a true division that feeds a rounding op, a floor
+    division, or a float trunc division. Every true division of such a pair uses
+    div_rn, so divisions of the same operand nodes take one value. Pairs are
+    keyed by FX node and no-grad graphs are not CSE'd, so equal operands built
+    by different nodes are not paired."""
     if (pairs := _div_rn_pairs_cache.get(graph)) is not None:
         return pairs
     pairs = OrderedSet()
