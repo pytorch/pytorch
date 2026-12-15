@@ -3315,7 +3315,7 @@ class TestTorchDeviceType(TestCase):
         self.assertFalse(y.is_contiguous())
         self.assertEqual(out, y, atol=0., rtol=0.)
 
-    @onlyCUDA
+    @onlyAccelerator
     @dtypes(*all_types_and_complex_and(torch.half, torch.bfloat16))
     def test_cumsum_cumprod_last_dim(self, device, dtype):
         # On MI350 and MI450 these rows and 1-D lines cover each ROCm row-scan strategy: a group of
@@ -3376,7 +3376,7 @@ class TestTorchDeviceType(TestCase):
                 x = torch.randint(0, 5, shape, dtype=dtype) * 2 + 1
             expected = op(x, dim, dtype=dtype)
             if x.nbytes >= 10 * 2**20:
-                torch.cuda.empty_cache()
+                torch.accelerator.empty_cache()
             x = x.to(device)
             self.assertEqual(op(x, dim, dtype=dtype), expected, atol=0, rtol=0)
             # A one-element storage offset misaligns 16-byte vector accesses.
