@@ -2118,7 +2118,7 @@ else:
         calls = []
 
         def recording(name):
-            def record():
+            def record(*args):
                 calls.append(name)
 
             return record
@@ -2178,6 +2178,85 @@ else:
         self.assertTrue(all(k.compile_id is not None for k in int64))
         self.assertTrue(any(k.is_backward for k in int64))
         self.assertTrue(any(not k.is_backward for k in int64))
+
+    @onlyAccelerator
+    def test_dual_index_dtype_int64_compile_uses_compile_options(self, device):
+        """The int64 version's first launch compiles it after torch.compile's options=
+        have stopped applying, with the settings of the compile that generated it: here
+        no static launcher, and the CUDA toolkit's libdevice, like its int32 version."""
+        import torch._inductor.runtime.compile_tasks as compile_tasks
+        from torch._inductor.runtime.triton_heuristics import (
+            CachingAutotuner,
+            StaticTritonCompileResult,
+        )
+
+        launched = []
+        run = CachingAutotuner.run
+
+        def record(kernel, *args, **kwargs):
+            launched.append(kernel)
+            return run(kernel, *args, **kwargs)
+
+        def fn(x):
+            return (x.sin() + 1).sum(-1)
+
+        options = {
+            "dual_index_dtype_kernels": True,
+            "use_static_triton_launcher": False,
+            "eager_numerics.use_pytorch_libdevice": True,
+        }
+        compiled = torch.compile(fn, dynamic=True, options=options)
+        with _lowered_int32_limit():
+            x = torch.randn(64, 512, device=device)
+            self.assertEqual(compiled(x), fn(x))
+            with (
+                unittest.mock.patch.object(CachingAutotuner, "run", record),
+                unittest.mock.patch.object(
+                    compile_tasks, "_set_triton_libdevice_path_impl"
+                ) as set_libdevice,
+            ):
+                y = torch.randn(256, 512, device=device)
+                self._assert_dual_launch(compiled, fn, (y,), y.numel())
+        (int64,) = [k for k in launched if "_i64_" in k.inductor_meta["kernel_name"]]
+        self.assertFalse(
+            any(isinstance(r, StaticTritonCompileResult) for r in int64.compile_results)
+        )
+        if torch.version.cuda is not None:
+            set_libdevice.assert_called()
+
+    @onlyAccelerator
+    @parametrize("form", ["def", "string"])
+    def test_dual_index_dtype_int64_kernels_in_both_forms(self, device, form):
+        """run_and_get_kernels returns the int64 versions as well as the int32 ones, in
+        both forms of the kernels, and with benchmark_kernel each one's module, which
+        benchmark_all_kernels runs, is written."""
+        from torch._inductor.codecache import get_path
+        from torch._inductor.codegen.wrapper import PythonWrapperCodegen
+        from torch._inductor.utils import run_and_get_kernels
+
+        def fn(x):
+            return (x.sin() + 1).sum(-1)
+
+        with (
+            config.patch(dual_index_dtype_kernels=True, benchmark_kernel=True),
+            _lowered_int32_limit(),
+            unittest.mock.patch.object(
+                PythonWrapperCodegen,
+                "defines_triton_kernels_as_code",
+                return_value=form == "def",
+            ),
+        ):
+            x = torch.randn(64, 512, device=device)
+            _, kernels = run_and_get_kernels(torch.compile(fn, dynamic=True), x)
+            _, (code, *_) = run_and_get_code(torch.compile(fn, dynamic=True), x)
+        names = [n for k in kernels for n in re.findall(r"def (triton_\w+)\(", k)]
+        self.assertTrue(any("_i32_" in n for n in names))
+        self.assertTrue(any("_i64_" in n for n in names))
+        if form == "def":
+            keys = re.search(r"kernel_modules=\[(.*?)\]", code)
+            self.assertIsNotNone(keys)
+            for key in re.findall(r"'(\w+)'", keys[1]):
+                self.assertTrue(os.path.exists(get_path(key, "py")[2]), key)
 
     @onlyAccelerator
     def test_dual_index_dtype_int64_compiled_with_graph_for_artifacts(self, device):
