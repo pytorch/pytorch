@@ -1,7 +1,7 @@
 from typing import Literal, NamedTuple
 
 
-COPY_LAYOUTS = ("matrix", "vector", "tma", "payload", "generic")
+COPY_LAYOUTS = ("matrix", "vector", "tma", "payload", "generic", "dense")
 
 
 CPU_SCALAR_INPUTS = {
