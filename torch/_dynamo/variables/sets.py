@@ -20,14 +20,13 @@ import operator
 import types
 from collections.abc import Iterable, Iterator
 from typing import Any, TYPE_CHECKING
-from typing_extensions import TypeIs
 
 from torch.utils._ordered_set import OrderedSet
 
 from .. import variables
 from ..bytecode_transformation import create_call_function, create_instruction
 from ..exc import raise_observed_exception, raise_type_error
-from ..guards import GuardBuilder, install_guard
+from ..guards import GuardBuilder, install_guard, strip_local_scope
 from ..source import is_constant_source, is_from_local_source
 from ..utils import (
     _item_debug_repr,
@@ -44,7 +43,7 @@ from ..utils import (
 from .base import Member, Method, readonly_setter, ValueMutationNew, VariableTracker
 from .constant import ConstantVariable
 from .hashable import HashableTracker, is_hashable
-from .object_protocol import repr_guard
+from .object_protocol import pyanyset_check, pyset_check, repr_guard
 
 
 if TYPE_CHECKING:
@@ -54,20 +53,6 @@ if TYPE_CHECKING:
 
 # [Adding a new supported class within the keys of SetVariable]
 # see steps outlined for ConstDictVariable
-
-
-def pyanyset_check(obj: VariableTracker) -> TypeIs["BaseSetVariable"]:
-    return issubclass(obj.python_type(), (set, frozenset))
-
-
-def pyanyset_checkexact(obj: VariableTracker) -> TypeIs["BaseSetVariable"]:
-    # ref: https://github.com/python/cpython/blob/v3.13.0/Include/setobject.h#L28-L29
-    return obj.python_type() in (set, frozenset)
-
-
-def pyset_check(obj: VariableTracker) -> TypeIs["SetVariable"]:
-    # ref: https://github.com/python/cpython/blob/v3.13.0/Include/setobject.h#L36-L38
-    return issubclass(obj.python_type(), set)
 
 
 def set_copy(obj: VariableTracker) -> VariableTracker:
@@ -190,18 +175,20 @@ class BaseSetVariable(VariableTracker):
         return key in self.items
 
     def has_new_items(self) -> bool:
-        return self.should_reconstruct_all or any(
-            # pyrefly: ignore [bad-argument-type]
-            self.is_new_item(self.original_items.get(key.vt), value)
-            for key, value in self.items.items()
+        return self.should_clear_before_replay() or len(self.items) != len(
+            self.original_items
         )
 
-    def is_new_item(
-        self, value: VariableTracker | None, other: VariableTracker
-    ) -> bool:
-        if value and value.is_realized() and other.is_realized():
-            return id(value.realize()) != id(other.realize())
-        return id(value) != id(other)
+    def should_clear_before_replay(self) -> bool:
+        # The mutation replay calls update() on the original set, which can only
+        # append elements, so any other change (a removal, or a reorder for
+        # OrderedSet) needs a clear() first. Compare by identity because
+        # HashableTracker.__eq__ can run a user-defined __eq__.
+        return (
+            self.should_reconstruct_all
+            or len(self.items) < len(self.original_items)
+            or any(a is not b for a, b in zip(self.items, self.original_items))
+        )
 
     def unpack_var_sequence(
         self, tx: "InstructionTranslatorBase"
@@ -269,7 +256,16 @@ class BaseSetVariable(VariableTracker):
         from .dicts import ConstDictVariable
 
         if isinstance(other, ConstDictVariable):
-            other.install_dict_order_guard(tx)
+            name = strip_local_scope(other.source.name) if other.source else "dict"
+            other.install_dict_order_guard(
+                tx,
+                recompile_hint=(
+                    f"`{name}` supplied dictionary keys to `set.isdisjoint()`; "
+                    "to match python, dynamo must trace until the first key match. "
+                    "To match potential generator side effects, the key order replay "
+                    "must exactly match. Keep the key set and order stable."
+                ),
+            )
         if isinstance(other, (BaseSetVariable, ConstDictVariable)):
             yield from other.items.keys()
             return
@@ -285,7 +281,17 @@ class BaseSetVariable(VariableTracker):
         from .dicts import ConstDictVariable
 
         if isinstance(other, ConstDictVariable):
-            other.install_dict_order_guard(tx)
+            name = strip_local_scope(other.source.name) if other.source else "dict"
+            other.install_dict_order_guard(
+                tx,
+                recompile_hint=(
+                    f"`{name}` supplied dictionary keys as a set-operation operand "
+                    "during tracing. Reloading the old elements cannot discover a "
+                    "new key, so the operand must be rebuilt when the key set "
+                    "changes. The order check is conservative for a mathematical "
+                    "set result. Keep the key set and order stable."
+                ),
+            )
         if isinstance(other, (BaseSetVariable, ConstDictVariable)):
             return list(other.items.keys())
         return [HashableTracker(x) for x in unpack_iterable(tx, other)]
@@ -654,15 +660,14 @@ class SetVariable(BaseSetVariable):  # noqa: RVT001
         args: list[VariableTracker],
         kwargs: dict[str, VariableTracker],
     ) -> VariableTracker:
-        # Choose an item at random and pop it
         try:
-            result: VariableTracker = self.set_items.pop().vt  # type: ignore[assignment]
+            key = self.set_items.pop()
         except KeyError as e:
             raise_observed_exception(KeyError, tx, args=list(e.args))
-        self.should_reconstruct_all = True
         tx.output.side_effects.mutation(self)
-        self.items.pop(HashableTracker(result))
-        return result
+        # Reuse the selected key's cached hash for deletion.
+        self.items.pop(key)
+        return key.vt
 
     def intersection_update(
         self,
@@ -675,7 +680,6 @@ class SetVariable(BaseSetVariable):  # noqa: RVT001
             other_keys = set(self._operand_keys(tx, other))
             kept = {k: v for k, v in kept.items() if k in other_keys}
         tx.output.side_effects.mutation(self)
-        self.should_reconstruct_all = True
         self.items.clear()
         self.items.update(kept)
         return ConstantVariable.create(None)
@@ -687,7 +691,6 @@ class SetVariable(BaseSetVariable):  # noqa: RVT001
         kwargs: dict[str, VariableTracker],
     ) -> VariableTracker:
         tx.output.side_effects.mutation(self)
-        self.should_reconstruct_all = True
         for other in args:
             for key in self._operand_keys(tx, other):
                 self.items.pop(key, None)
@@ -705,7 +708,6 @@ class SetVariable(BaseSetVariable):  # noqa: RVT001
         new_items = {k: v for k, v in self.items.items() if k not in other}
         new_items.update({k: v for k, v in other.items() if k not in self.items})
         tx.output.side_effects.mutation(self)
-        self.should_reconstruct_all = True
         self.items.clear()
         self.items.update(new_items)
         return ConstantVariable.create(None)
@@ -733,7 +735,6 @@ class SetVariable(BaseSetVariable):  # noqa: RVT001
         # Explicit unbound dispatch
         if not BaseSetVariable.sq_contains_impl(self, tx, args[0]).as_python_constant():
             raise_observed_exception(KeyError, tx, args=[args[0]])
-        self.should_reconstruct_all = True
         tx.output.side_effects.mutation(self)
         # sq_contains validated/normalized args[0]; a set key was coerced to
         # a frozenset, so pop that same normalized key.
@@ -748,7 +749,6 @@ class SetVariable(BaseSetVariable):  # noqa: RVT001
         kwargs: dict[str, VariableTracker],
     ) -> VariableTracker:
         if BaseSetVariable.sq_contains_impl(self, tx, args[0]).as_python_constant():
-            self.should_reconstruct_all = True
             tx.output.side_effects.mutation(self)
             # sq_contains validated/normalized args[0]; a set key was coerced
             # to a frozenset, so pop that same normalized key.
@@ -764,7 +764,6 @@ class SetVariable(BaseSetVariable):  # noqa: RVT001
         args: list[VariableTracker],
         kwargs: dict[str, VariableTracker],
     ) -> VariableTracker:
-        self.should_reconstruct_all = True
         tx.output.side_effects.mutation(self)
         self.items.clear()
         return ConstantVariable.create(None)
@@ -802,9 +801,6 @@ class SetVariable(BaseSetVariable):  # noqa: RVT001
             return ConstantVariable.create(NotImplemented)
 
         tx.output.side_effects.mutation(self)
-        # Removal-only, so has_new_items() alone would miss it and the
-        # mutation replay would be skipped (difference_update sets this too).
-        self.should_reconstruct_all = True
         for k in list(other.items.keys()):  # type: ignore[missing-attribute]
             self.items.pop(k, None)
         return self
@@ -1026,7 +1022,6 @@ class OrderedSetVariable(BaseSetVariable):  # noqa: RVT001
         # not the arbitrary one set.pop returns.
         if not self.items:
             raise_observed_exception(KeyError, tx, args=["pop from an empty set"])
-        self.should_reconstruct_all = True
         tx.output.side_effects.mutation(self)
         key, _ = self.items.popitem()
         return key.vt
@@ -1150,7 +1145,6 @@ class OrderedSetVariable(BaseSetVariable):  # noqa: RVT001
                 BaseSetVariable._default_value()
             )
         tx.output.side_effects.mutation(self)
-        self.should_reconstruct_all = True
         self.items.clear()
         self.items.update(new_items)
         return ConstantVariable.create(None)
