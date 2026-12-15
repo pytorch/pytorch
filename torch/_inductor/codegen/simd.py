@@ -5176,7 +5176,8 @@ class SIMDScheduling(BaseScheduling):
         shapes = self._launch_tensor_sizes(kernel)
         # Dims that also depend on another symbol keep the example's hint in every key,
         # so the launch only compares dims that the marked symbol alone sets.
-        own = [[free_symbols(s) <= {symbol} for s in shape] for shape in shapes]
+        only_symbol = OrderedSet([symbol])
+        own = [[free_symbols(s) <= only_symbol for s in shape] for shape in shapes]
         example = [[sizevars.optimization_hint(s) for s in shape] for shape in shapes]
         # Skip hints that empty a numel (s0 - 1024) or overflow int32 (s0**4).
         limits = [max(2**31 - 1, sizevars.optimization_hint(n)) for n in numels]
