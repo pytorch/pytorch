@@ -600,7 +600,10 @@ class TestDistBackend(MultiProcessTestCase):
         Barrier.init()
         # Skip return code checking for following tests as they are expected to
         # crash a process due to TORCH_NCCL_ASYNC_ERROR_HANDLING.
-        self.skip_return_code_checks = [self.test_ddp_has_finalized.__wrapped__]
+        # ``test_ddp_has_finalized`` lives on ``_CudaDistTestBase``, so classes
+        # that only inherit ``_DistTestBase`` do not have it.
+        finalized = getattr(self, "test_ddp_has_finalized", None)
+        self.skip_return_code_checks = [finalized.__wrapped__] if finalized else []
 
     @classmethod
     def mark_statically_skipped(cls):
@@ -4471,47 +4474,6 @@ class DistributedTest:
             f"The {BACKEND} backend does not support creating subgroups on accelerator devices",
         )
         @skip_if_lt_x_gpu(2)
-        def test_average_parameters(self):
-            rank = dist.get_rank()
-            rank_to_GPU = init_multigpu_helper(dist.get_world_size(), BACKEND)
-            device_id = rank_to_GPU[rank][0]
-
-            model = nn.Sequential(
-                nn.Conv2d(3, 3, kernel_size=3, padding=1),
-                nn.ReLU(),
-                nn.Linear(1, 5, bias=False),
-            ).to(device_id)
-            # Test global model averaging
-            for p in model.parameters():
-                p.data = torch.ones_like(p.data)
-            model_averaging_utils.average_parameters(
-                params=model.parameters(), process_group=None
-            )
-            # Every element will be the same as the input.
-            for p in model.parameters():
-                self.assertEqual(p.data, torch.ones_like(p.data))
-
-            # Test partial model averaging
-            for p in model.parameters():
-                p.data = torch.ones_like(p.data) * rank
-            group_nccl = dist.new_group(ranks=[0, 1], backend=BACKEND)
-            model_averaging_utils.average_parameters(
-                params=model.parameters(), process_group=group_nccl
-            )
-            if not dist._rank_not_in_group(group_nccl):
-                # Every element on device 0 or 1 should be the average of 0 and 1, i.e., 0.5.
-                for p in model.parameters():
-                    self.assertEqual(p.data, torch.ones_like(p.data) * 0.5)
-            else:
-                # Every element on device not in the subgroup should remain the same.
-                for p in model.parameters():
-                    self.assertEqual(p.data, torch.ones_like(p.data) * rank)
-
-        @skip_but_pass_in_sandcastle_if(
-            BACKEND not in DistTestCases.backend_feature["subgroup"],
-            f"The {BACKEND} backend does not support creating subgroups on accelerator devices",
-        )
-        @skip_if_lt_x_gpu(2)
         def test_periodic_model_averager(self):
             rank = dist.get_rank()
             world_size = dist.get_world_size()
@@ -4719,218 +4681,6 @@ class DistributedTest:
                     # No model averaging, so the parameters are not updated.
                     self.assertEqual(param.data, tensor)
 
-        # Coalescing manager (sync mode)
-        @skip_if_no_gpu
-        @skip_but_pass_in_sandcastle_if(
-            not IS_ACCEL_BACKEND or IS_FBCODE or IS_SANDCASTLE,
-            "Coalescing manager currently tests with NCCL or XCCL only; internal test flaky",
-        )
-        def test_coalescing_manager(self):
-            self._barrier()
-            rank = dist.get_rank()
-            world_size = dist.get_world_size()
-            rank_to_GPU = init_multigpu_helper(world_size, BACKEND)
-            device_id = rank_to_GPU[rank][0]
-            torch.accelerator.set_device_index(device_id)
-            num_colls = 2
-            size_per_coll = 8
-            small_tensors = [
-                torch.ones(size_per_coll, device=device_id) for _ in range(num_colls)
-            ]
-
-            with dist._coalescing_manager():
-                for i in range(num_colls):
-                    dist.all_reduce(small_tensors[i])
-
-            big_tensor = torch.ones(num_colls * size_per_coll, device=device_id)
-            dist.all_reduce(big_tensor)
-
-            for i in range(num_colls):
-                self.assertEqual(
-                    small_tensors[i],
-                    big_tensor[i * size_per_coll : (i + 1) * size_per_coll],
-                )
-
-            self._barrier()
-
-        # Coalescing manager (async mode)
-        @skip_if_no_gpu
-        @skip_but_pass_in_sandcastle_if(
-            not IS_ACCEL_BACKEND or IS_FBCODE or IS_SANDCASTLE,
-            "Coalescing manager currently tests with NCCL or XCCL only; internal test flaky",
-        )
-        def test_coalescing_manager_async(self):
-            self._barrier()
-            rank = dist.get_rank()
-            world_size = dist.get_world_size()
-            rank_to_GPU = init_multigpu_helper(world_size, BACKEND)
-            device_id = rank_to_GPU[rank][0]
-            torch.accelerator.set_device_index(device_id)
-            num_colls = 2
-            size_per_coll = 8
-            small_tensors = [
-                torch.ones(size_per_coll, device=device_id) for _ in range(num_colls)
-            ]
-
-            with dist._coalescing_manager(async_ops=True) as cm:
-                for i in range(num_colls):
-                    dist.all_reduce(small_tensors[i])
-            cm.wait()
-
-            big_tensor = torch.ones(num_colls * size_per_coll, device=device_id)
-            dist.all_reduce(big_tensor)
-
-            for i in range(num_colls):
-                self.assertEqual(
-                    small_tensors[i],
-                    big_tensor[i * size_per_coll : (i + 1) * size_per_coll],
-                )
-
-            self._barrier()
-
-        # NCCL Batch SEND RECV
-        @skip_if_no_gpu
-        @skip_but_pass_in_sandcastle_if(
-            not IS_ACCEL_BACKEND,
-            "NCCL or XCCL Batch Send Recv Only",
-        )
-        @requires_nccl_version((2, 7, 0), "Need NCCL 2.7+ for send/recv")
-        @skipIfXpu(
-            msg="batch_isend_irecv hangs on XCCL: https://github.com/intel/torch-xpu-ops/issues/2700"
-        )
-        def test_batch_isend_irecv_nccl(self):
-            self._barrier()
-            rank = dist.get_rank()
-            world_size = dist.get_world_size()
-            rank_to_GPU = init_multigpu_helper(world_size, BACKEND)
-            device_id = rank_to_GPU[rank][0]
-            torch.accelerator.set_device_index(device_id)
-            p2p_op_list = []
-            recv_tensors = [None for _ in range(world_size)]
-            expected_tensors = [None for _ in range(world_size)]
-
-            for val in ["1", "0"]:
-                os.environ[self.blocking_str] = val
-                for src in range(world_size):
-                    send_tensor = _build_tensor(rank + 1, device_id=device_id).fill_(
-                        src
-                    )
-                    recv_tensors[src] = _build_tensor(
-                        src + 1, value=-1, device_id=device_id
-                    ).fill_(-1)
-                    expected_tensors[src] = _build_tensor(
-                        src + 1, value=-1, device_id=device_id
-                    ).fill_(rank)
-                    recv_op = dist.P2POp(dist.irecv, recv_tensors[src], src)
-                    p2p_op_list.append(recv_op)
-                    send_op = dist.P2POp(dist.isend, send_tensor, src)
-                    p2p_op_list.append(send_op)
-
-                reqs = dist.batch_isend_irecv(p2p_op_list)
-                for req in reqs:
-                    req.wait()
-
-                for src in range(world_size):
-                    self.assertEqual(recv_tensors[src], expected_tensors[src])
-
-            self._barrier()
-
-        @skip_if_no_gpu
-        @skip_but_pass_in_sandcastle_if(
-            not IS_ACCEL_BACKEND,
-            "NCCL or XCCL Batch Send Recv Only",
-        )
-        @requires_nccl_version((2, 7, 0), "Need NCCL 2.7+ for send/recv")
-        def test_batch_isend_irecv_ring_exchange_nccl(self):
-            self._barrier()
-            rank = dist.get_rank()
-            world_size = dist.get_world_size()
-            rank_to_GPU = init_multigpu_helper(world_size, BACKEND)
-            device_id = rank_to_GPU[rank][0]
-            torch.accelerator.set_device_index(device_id)
-
-            send_tensor = _build_tensor(world_size, device_id=device_id)
-            recv_tensor = _build_tensor(world_size, value=-1, device_id=device_id)
-            send_op = dist.P2POp(dist.isend, send_tensor, (rank + 1) % world_size)
-            recv_op = dist.P2POp(
-                dist.irecv, recv_tensor, (rank - 1 + world_size) % world_size
-            )
-            reqs = dist.batch_isend_irecv([send_op, recv_op])
-            for req in reqs:
-                req.wait()
-
-            self._barrier()
-
-        @skip_if_no_gpu
-        @skip_but_pass_in_sandcastle_if(
-            not IS_ACCEL_BACKEND,
-            "NCCL or XCCL Batch Send Recv Only",
-        )
-        @requires_nccl_version((2, 7, 0), "Need NCCL 2.7+ for send/recv")
-        @skipIfXpu(
-            msg="batch_isend_irecv hangs on XCCL: https://github.com/intel/torch-xpu-ops/issues/2700"
-        )
-        def test_batch_isend_irecv_self_nccl(self):
-            self._barrier()
-            # Ensure the process group has been fully initialized (needed by
-            # the first sub-group batch_isend_irecv call)
-            dist.barrier()
-            rank = dist.get_rank()
-            rank_to_GPU = init_multigpu_helper(dist.get_world_size(), BACKEND)
-            device_id = rank_to_GPU[rank][0]
-            p2p_op_list = []
-
-            if rank == 0:
-                send_tensor = _build_tensor(rank + 1, device_id=device_id)
-                recv_tensor = _build_tensor(rank + 1, value=-1, device_id=device_id)
-                recv_op = dist.P2POp(dist.irecv, recv_tensor, 0)
-                p2p_op_list.append(recv_op)
-                send_op = dist.P2POp(dist.isend, send_tensor, 0)
-                p2p_op_list.append(send_op)
-
-                reqs = dist.batch_isend_irecv(p2p_op_list)
-                for req in reqs:
-                    req.wait()
-
-            self._barrier()
-
-        @skip_if_no_gpu
-        @skip_if_small_worldsize
-        @skip_but_pass_in_sandcastle_if(
-            not IS_ACCEL_BACKEND,
-            "NCCL or XCCL Batch Send Recv Only",
-        )
-        @requires_nccl_version((2, 7, 0), "Need NCCL 2.7+ for send/recv")
-        def test_batch_isend_irecv_no_rank_zero_nccl(self):
-            self._barrier()
-            # Ensure the process group has been fully initialized (needed by
-            # the first sub-group batch_isend_irecv call)
-            dist.barrier()
-            rank = dist.get_rank()
-            rank_to_GPU = init_multigpu_helper(dist.get_world_size(), BACKEND)
-            device_id = rank_to_GPU[rank][0]
-            torch.accelerator.set_device_index(device_id)
-            p2p_op_list = []
-
-            if rank == 1:
-                peer = 2
-            elif rank == 2:
-                peer = 1
-
-            if rank in [1, 2]:
-                send_tensor = _build_tensor(rank + 1, device_id=device_id)
-                recv_tensor = _build_tensor(peer + 1, value=-1, device_id=device_id)
-                recv_op = dist.P2POp(dist.irecv, recv_tensor, peer)
-                p2p_op_list.append(recv_op)
-                send_op = dist.P2POp(dist.isend, send_tensor, peer)
-                p2p_op_list.append(send_op)
-
-                reqs = dist.batch_isend_irecv(p2p_op_list)
-                for req in reqs:
-                    req.wait()
-
-            self._barrier()
-
         # GLOO Batch SEND RECV CPU
         @skip_but_pass_in_sandcastle_if(BACKEND != "gloo", "GLOO Batch Send Recv CPU")
         def test_batch_isend_irecv_gloo(self):
@@ -4976,95 +4726,6 @@ class DistributedTest:
                 req.wait()
 
             self._barrier()
-
-        # NCCL Batch SEND RECV Op Error
-        @skip_but_pass_in_sandcastle_if(
-            not IS_ACCEL_BACKEND,
-            "NCCL or XCCL Batch Send Recv Only",
-        )
-        @requires_nccl_version((2, 7, 0), "Need NCCL 2.7+ for send/recv")
-        def test_batch_isend_irecv_op_err(self):
-            self._barrier()
-            rank = dist.get_rank()
-            if rank == 0:
-                rank_to_GPU = init_multigpu_helper(dist.get_world_size(), BACKEND)
-                device_id = rank_to_GPU[rank][0]
-                with self.assertRaisesRegex(ValueError, "^Invalid ``op``"):
-                    send_tensor = _build_tensor(rank + 1, device_id=device_id)
-                    send_op = dist.P2POp(dist.broadcast, send_tensor, 1)
-                    dist.batch_isend_irecv([send_op])
-
-        # NCCL Batch SEND RECV p2p_op_list Error
-        @skip_but_pass_in_sandcastle_if(
-            not IS_ACCEL_BACKEND,
-            "NCCL or XCCL Batch Send Recv Only",
-        )
-        @requires_nccl_version((2, 7, 0), "Need NCCL 2.7+ for send/recv")
-        def test_batch_isend_irecv_op_list_err(self):
-            self._barrier()
-            rank = dist.get_rank()
-            if rank == 0:
-                with self.assertRaisesRegex(ValueError, "^Invalid ``p2p_op_list``"):
-                    dist.batch_isend_irecv([1, 2])
-
-        # NCCL Batch SEND RECV Mixed Backend Error
-        @skip_but_pass_in_sandcastle_if(
-            not IS_ACCEL_BACKEND,
-            "NCCL or XCCL Batch Send Recv Only",
-        )
-        @requires_nccl_version((2, 7, 0), "Need NCCL 2.7+ for send/recv")
-        def test_batch_isend_irecv_mixed_backend_err(self):
-            self._barrier()
-            rank = dist.get_rank()
-            init_multigpu_helper(dist.get_world_size(), BACKEND)
-            group_gloo = dist.new_group(ranks=[0, 1], backend="gloo")
-            group = dist.new_group(ranks=[0, 1], backend=BACKEND)  # nccl or xccl
-            if rank == 0:
-                with self.assertRaisesRegex(
-                    ValueError, "All ops need to use the same group"
-                ):
-                    send_tensor = _build_tensor(rank + 1)
-                    send_op_gloo = dist.P2POp(dist.isend, send_tensor, 1, group_gloo)
-                    send_op = dist.P2POp(dist.isend, send_tensor, 1, group)
-                    dist.batch_isend_irecv([send_op_gloo, send_op])
-
-        @skip_if_no_gpu
-        @skip_but_pass_in_sandcastle_if(
-            not IS_ACCEL_BACKEND,
-            "NCCL or XCCL Send Recv Only",
-        )
-        @requires_nccl_version((2, 7, 0), "Need NCCL 2.7+ for send/recv")
-        def test_send_recv_nccl(self):
-            self._test_send_recv_nccl()
-
-        @skip_if_no_gpu
-        @skip_but_pass_in_sandcastle_if(
-            not IS_ACCEL_BACKEND,
-            "NCCL or XCCL Send Recv Only",
-        )
-        @requires_nccl_version((2, 7, 0), "Need NCCL 2.7+ for send/recv")
-        def test_send_recv_nccl_autograd_profiler(self):
-            profiler_ctx = torch.autograd.profiler.profile(record_shapes=True)
-            self._test_send_recv_nccl(profiler_ctx)
-
-        @skip_if_no_gpu
-        @skip_but_pass_in_sandcastle_if(
-            not IS_ACCEL_BACKEND,
-            "NCCL or XCCL Send Recv Only",
-        )
-        @requires_nccl_version((2, 7, 0), "Need NCCL 2.7+ for send/recv")
-        @skip_but_pass_in_sandcastle_if(IS_FBCODE, "Kineto in fbcode causes hang")
-        @skip_but_pass_in_sandcastle_if(
-            IS_MACOS or IS_WINDOWS,
-            "torch.profiler not enabled for mac/windows: https://github.com/pytorch/pytorch/pull/56124",
-        )
-        def test_send_recv_nccl_torch_profiler(self):
-            cpu_act = torch.profiler.ProfilerActivity.CPU
-            gpu_act = getattr(torch.profiler.ProfilerActivity, device_type.upper())
-            profiler_ctx = torch.profiler.profile(
-                activities=[cpu_act, gpu_act], record_shapes=True
-            )
-            self._test_send_recv_nccl(profiler_ctx)
 
         @skip_but_pass_in_sandcastle_if(
             (IS_ACCEL_BACKEND),
@@ -5244,32 +4905,6 @@ class DistributedTest:
             self._test_broadcast_helper(group, group_id, rank)
 
         @skip_but_pass_in_sandcastle_if(
-            not IS_ACCEL_BACKEND,
-            "Only NCCL and XCCL backend supports high priority stream",
-        )
-        @skip_if_no_gpu
-        def test_nccl_high_priority_stream(self):
-            group, _, rank = self._init_global_test()
-            rank_to_GPU = init_multigpu_helper(dist.get_world_size(), BACKEND)
-            device_id = rank_to_GPU[rank][0]
-            torch.accelerator.set_device_index(device_id)
-
-            new_port = str(MASTER_PORT + 1)
-            os.environ["MASTER_PORT"] = new_port
-            gen_iterator = dist.rendezvous("env://", rank, dist.get_world_size())
-            store, rank, size = next(gen_iterator)
-            store = dist.PrefixStore(new_port, store)
-
-            pg_cls = (
-                dist.ProcessGroupXCCL if BACKEND == "xccl" else dist.ProcessGroupNCCL
-            )
-            opts = pg_cls.Options()
-            opts.is_high_priority_stream = False
-            group_id = pg_cls(store, rank, size, opts)
-
-            self._test_broadcast_helper(group, group_id, rank, True, rank_to_GPU, True)
-
-        @skip_but_pass_in_sandcastle_if(
             (IS_ACCEL_BACKEND),
             "NCCL or XCCL does not support CPU tensors",
         )
@@ -5287,32 +4922,6 @@ class DistributedTest:
                 2,
                 10,
                 2 + (10 * (len(group) - 1)),
-            )
-
-        @skip_but_pass_in_sandcastle_if(
-            not IS_ACCEL_BACKEND,
-            "Only NCCL and XCCL support accelerator reduce",
-        )
-        @skip_but_pass_in_sandcastle_if(
-            BACKEND in DistTestCases.skip_collective["reduce"],
-            f"{BACKEND} does not support reduce",
-        )
-        @skip_if_no_gpu
-        def test_reduce_sum_cuda(self):
-            group, group_id, rank = self._init_global_test()
-            rank_to_GPU = init_multigpu_helper(dist.get_world_size(), BACKEND)
-            device_id = rank_to_GPU[rank][0]
-            torch.accelerator.set_device_index(device_id)
-            self._test_reduce_helper(
-                group,
-                group_id,
-                rank,
-                dist.ReduceOp.SUM,
-                2,
-                10,
-                2 + 10 * (len(group) - 1),
-                True,
-                rank_to_GPU,
             )
 
         @skip_but_pass_in_sandcastle_if(
@@ -5523,115 +5132,6 @@ class DistributedTest:
                 10,
                 2 + (10 * (len(group) - 1)),
             )
-
-        @skip_but_pass_in_sandcastle_if(
-            not IS_ACCEL_BACKEND,
-            "Only NCCL and XCCL support accelerator reduce",
-        )
-        @skip_but_pass_in_sandcastle_if(
-            BACKEND in DistTestCases.skip_collective["reduce"],
-            f"{BACKEND} does not support reduce",
-        )
-        @skip_if_no_gpu
-        def test_reduce_sum_cuda_twice(self):
-            group, group_id, rank = self._init_global_test()
-            rank_to_GPU = init_multigpu_helper(dist.get_world_size(), BACKEND)
-            device_id = rank_to_GPU[rank][0]
-            torch.accelerator.set_device_index(device_id)
-            self._test_reduce_twice_helper(
-                group,
-                group_id,
-                rank,
-                dist.ReduceOp.SUM,
-                2,
-                10,
-                2 + 10 * (len(group) - 1),
-                True,
-                rank_to_GPU,
-            )
-
-        @skip_but_pass_in_sandcastle_if(
-            not IS_ACCEL_BACKEND,
-            "Only NCCL or XCCL supports reduce_scatter_v",
-        )
-        @skip_but_pass_in_sandcastle_if(
-            BACKEND in DistTestCases.skip_collective["reduce"],
-            f"{BACKEND} does not support reduce",
-        )
-        @skip_if_no_gpu
-        def test_reduce_scatter_v_cuda(self):
-            self._barrier()
-            group, group_id, rank = self._init_global_test()
-            rank_to_GPU = init_multigpu_helper(dist.get_world_size(), BACKEND)
-            device_id = rank_to_GPU[rank][0]
-
-            input_split_sizes = [src + 1 for src in group]
-            start_len = sum(input_split_sizes[:rank])
-            end_len = start_len + input_split_sizes[rank]
-            sum_len = sum(input_split_sizes)
-            master_value = 2
-            worker_value = 10
-
-            for async_val in [True, False]:
-                tensor = _build_tensor(sum_len, worker_value, device_id=device_id)
-                tensor[start_len:end_len].fill_(master_value)
-                out_tensor = (
-                    torch.empty(
-                        input_split_sizes[rank], sum_len, sum_len, dtype=torch.float
-                    )
-                    .fill_(-1)
-                    .to(device_id)
-                )
-
-                req = dist.reduce_scatter(
-                    out_tensor,
-                    list(torch.split(tensor, input_split_sizes)),
-                    dist.ReduceOp.SUM,
-                    group_id,
-                    async_val,
-                )
-                if async_val:
-                    req.wait()
-
-                expected_value = 2 + (10 * (len(group) - 1))
-                expected_tensor = torch.empty(
-                    input_split_sizes[rank], sum_len, sum_len, dtype=torch.float
-                )
-                expected_tensor = expected_tensor.fill_(expected_value).to(device_id)
-
-                self.assertEqual(out_tensor, expected_tensor)
-            self._barrier()
-
-        @skip_but_pass_in_sandcastle_if(
-            not IS_ACCEL_BACKEND,
-            "Only NCCL or XCCL supports reduce_scatter_tensor",
-        )
-        @skip_if_no_gpu
-        def test_reduce_scatter_tensor_cuda(self):
-            group, group_id, rank = self._init_global_test()
-            rank_to_GPU = init_multigpu_helper(dist.get_world_size(), BACKEND)
-            size = 2
-            tensor_out = torch.zeros(size, dtype=torch.int64)
-
-            # Concatenated input
-            tensor_in = torch.arange(len(group) * size)
-            tensor_out = self._reduce_scatter_tensor_helper(
-                tensor_out, tensor_in, group_id, rank, True, rank_to_GPU
-            )
-            # Check result
-            expected_tensor = torch.arange(rank * size, (rank + 1) * size) * len(group)
-            self.assertEqual(tensor_out, expected_tensor)
-            self._barrier()
-
-            # Stacked input
-            tensor_in = torch.reshape(tensor_in, (len(group), size))
-            tensor_out = self._reduce_scatter_tensor_helper(
-                tensor_out, tensor_in, group_id, rank, True, rank_to_GPU
-            )
-            # Check result
-            # Should be the same as the result in concatenated case
-            self.assertEqual(tensor_out, expected_tensor)
-            self._barrier()
 
         @skip_but_pass_in_sandcastle_if(
             IS_ACCEL_BACKEND,
@@ -6098,15 +5598,6 @@ class DistributedTest:
             self._test_scatter_helper(group, group_id, rank)
 
         @skip_but_pass_in_sandcastle_if(
-            not IS_ACCEL_BACKEND, "Only NCCL and XCCL support accelerator scatter"
-        )
-        @skip_if_no_gpu
-        def test_scatter_cuda(self):
-            group, group_id, rank = self._init_global_test()
-            rank_to_GPU = init_multigpu_helper(dist.get_world_size(), BACKEND)
-            self._test_scatter_helper(group, group_id, rank, True, rank_to_GPU)
-
-        @skip_but_pass_in_sandcastle_if(
             IS_ACCEL_BACKEND,
             "NCCL or XCCL does not support CPU tensors",
         )
@@ -6116,17 +5607,6 @@ class DistributedTest:
         def test_scatter_complex(self):
             group, group_id, rank = self._init_global_test()
             self._test_scatter_helper(group, group_id, rank, dtype=torch.cfloat)
-
-        @skip_but_pass_in_sandcastle_if(
-            not IS_ACCEL_BACKEND, "Only NCCL and XCCL support accelerator scatter"
-        )
-        @skip_if_no_gpu
-        def test_scatter_cuda_complex(self):
-            group, group_id, rank = self._init_global_test()
-            rank_to_GPU = init_multigpu_helper(dist.get_world_size(), BACKEND)
-            self._test_scatter_helper(
-                group, group_id, rank, True, rank_to_GPU, dtype=torch.cfloat
-            )
 
         @skip_but_pass_in_sandcastle_if(
             IS_ACCEL_BACKEND,
@@ -6192,16 +5672,6 @@ class DistributedTest:
             self._test_gather_helper(group, group_id, rank)
 
         @skip_but_pass_in_sandcastle_if(
-            not IS_ACCEL_BACKEND,
-            "Only NCCL and XCCL support gather",
-        )
-        @skip_if_no_gpu
-        def test_gather_cuda(self):
-            group, group_id, rank = self._init_global_test()
-            rank_to_GPU = init_multigpu_helper(dist.get_world_size(), BACKEND)
-            self._test_gather_helper(group, group_id, rank, True, rank_to_GPU)
-
-        @skip_but_pass_in_sandcastle_if(
             IS_ACCEL_BACKEND,
             "NCCL or XCCL does not support CPU tensors",
         )
@@ -6233,34 +5703,12 @@ class DistributedTest:
             self._test_all_gather_helper(group, group_id, rank)
 
         @skip_but_pass_in_sandcastle_if(
-            not IS_ACCEL_BACKEND,
-            "Only NCCL and XCCL support accelerator all gather",
-        )
-        @skip_if_no_gpu
-        def test_all_gather_cuda(self):
-            group, group_id, rank = self._init_global_test()
-            rank_to_GPU = init_multigpu_helper(dist.get_world_size(), BACKEND)
-            self._test_all_gather_helper(group, group_id, rank, True, rank_to_GPU)
-
-        @skip_but_pass_in_sandcastle_if(
             IS_ACCEL_BACKEND,
             "NCCL or XCCL does not support CPU tensors",
         )
         def test_all_gather_complex(self):
             group, group_id, rank = self._init_global_test()
             self._test_all_gather_helper(group, group_id, rank, dtype=torch.cfloat)
-
-        @skip_but_pass_in_sandcastle_if(
-            not IS_ACCEL_BACKEND,
-            "Only NCCL and XCCL support accelerator all gather",
-        )
-        @skip_if_no_gpu
-        def test_all_gather_cuda_complex(self):
-            group, group_id, rank = self._init_global_test()
-            rank_to_GPU = init_multigpu_helper(dist.get_world_size(), BACKEND)
-            self._test_all_gather_helper(
-                group, group_id, rank, True, rank_to_GPU, dtype=torch.cfloat
-            )
 
         @skip_if_small_worldsize
         @skip_but_pass_in_sandcastle_if(
@@ -6278,92 +5726,6 @@ class DistributedTest:
         def test_all_gather_full_group(self):
             group, group_id, rank = self._init_full_group_test()
             self._test_all_gather_helper(group, group_id, rank)
-
-        @skip_but_pass_in_sandcastle_if(
-            not IS_ACCEL_BACKEND,
-            "Only NCCL and XCCL support all_gather_v",
-        )
-        @skip_if_no_gpu
-        def test_all_gather_v_cuda(self):
-            self._barrier()
-            group, group_id, rank = self._init_global_test()
-            rank_to_GPU = init_multigpu_helper(dist.get_world_size(), BACKEND)
-            device_id = rank_to_GPU[rank][0]
-
-            output_split_sizes = [dst + 1 for dst in group]
-            sum_len = sum(output_split_sizes)
-            value = 2
-
-            for async_val in [True, False]:
-                tensor = (
-                    torch.empty(
-                        output_split_sizes[rank], sum_len, sum_len, dtype=torch.float
-                    )
-                    .fill_(value)
-                    .to(device_id)
-                )
-                out_tensor = _build_tensor(sum_len, -1, device_id=device_id)
-
-                req = dist.all_gather(
-                    list(torch.split(out_tensor, output_split_sizes)),
-                    tensor,
-                    group_id,
-                    async_val,
-                )
-                if async_val:
-                    req.wait()
-
-                expected_value = value
-                expected_tensor = _build_tensor(
-                    sum_len, expected_value, device_id=device_id
-                )
-
-                self.assertEqual(out_tensor, expected_tensor)
-            self._barrier()
-
-        @skip_but_pass_in_sandcastle_if(
-            not IS_ACCEL_BACKEND,
-            "Only NCCL and XCCL support all_gather_into_tensor",
-        )
-        @skip_if_no_gpu
-        def test_all_gather_into_cat_tensor_cuda(self):
-            group, group_id, rank = self._init_global_test()
-            rank_to_GPU = init_multigpu_helper(dist.get_world_size(), BACKEND)
-            size = 2
-            tensor_in = torch.ones([size, size]) * rank
-            # Concatenated output
-            tensor_out = torch.ones([len(group) * size, size]) * (-1)
-            tensor_out = self._all_gather_into_tensor_helper(
-                tensor_out, tensor_in, group_id, rank, True, rank_to_GPU
-            )
-
-            # Check result
-            # Concatenate all blocks into a bigger tensor
-            expected_tensor = torch.cat([torch.ones([size, size]) * i for i in group])
-            self.assertEqual(tensor_out, expected_tensor)
-            self._barrier()
-
-        @skip_but_pass_in_sandcastle_if(
-            not IS_ACCEL_BACKEND,
-            "Only NCCL and XCCL support all_gather_into_tensor",
-        )
-        @skip_if_no_gpu
-        def test_all_gather_into_stack_tensor_cuda(self):
-            group, group_id, rank = self._init_global_test()
-            rank_to_GPU = init_multigpu_helper(dist.get_world_size(), BACKEND)
-            size = 2
-            tensor_in = torch.ones([size, size]) * rank
-            # Stacked output
-            tensor_out = torch.ones([len(group), size, size]) * (-1)
-            tensor_out = self._all_gather_into_tensor_helper(
-                tensor_out, tensor_in, group_id, rank, True, rank_to_GPU
-            )
-
-            # Check result
-            # Stack all blocks into a bigger tensor
-            expected_tensor = torch.stack([torch.ones([size, size]) * i for i in group])
-            self.assertEqual(tensor_out, expected_tensor)
-            self._barrier()
 
         @skip_but_pass_in_sandcastle_if(
             BACKEND in DistTestCases.skip_collective["allgather_coalesced"],
@@ -6447,22 +5809,6 @@ class DistributedTest:
             self._test_all_to_all_single_equal_split_helper(group, group_id, rank)
 
         @skip_but_pass_in_sandcastle_if(
-            not IS_ACCEL_BACKEND,
-            "Only NCCL and XCCL support all_to_all_single",
-        )
-        @skip_if_no_gpu
-        def test_all_to_all_single_equal_split_cuda(self):
-            group, group_id, rank = self._init_global_test()
-            rank_to_GPU = init_multigpu_helper(dist.get_world_size(), BACKEND)
-            self._test_all_to_all_single_equal_split_helper(
-                group,
-                group_id,
-                rank,
-                True,
-                rank_to_GPU,
-            )
-
-        @skip_but_pass_in_sandcastle_if(
             BACKEND != "mpi", "Only MPI supports CPU all_to_all_single"
         )
         def test_all_to_all_single_equal_split_complex(self):
@@ -6472,39 +5818,11 @@ class DistributedTest:
             )
 
         @skip_but_pass_in_sandcastle_if(
-            not IS_ACCEL_BACKEND,
-            "Only NCCL and XCCL support all_to_all_single",
-        )
-        @skip_if_no_gpu
-        def test_all_to_all_single_equal_split_cuda_complex(self):
-            group, group_id, rank = self._init_global_test()
-            rank_to_GPU = init_multigpu_helper(dist.get_world_size(), BACKEND)
-            self._test_all_to_all_single_equal_split_helper(
-                group, group_id, rank, True, rank_to_GPU, dtype=torch.cfloat
-            )
-
-        @skip_but_pass_in_sandcastle_if(
             BACKEND != "mpi", "Only MPI supports CPU all_to_all_single"
         )
         def test_all_to_all_single_unequal_split(self):
             group, group_id, rank = self._init_global_test()
             self._test_all_to_all_single_unequal_split_helper(group, group_id, rank)
-
-        @skip_but_pass_in_sandcastle_if(
-            not IS_ACCEL_BACKEND,
-            "Only NCCL and XCCL support all_to_all_single",
-        )
-        @skip_if_no_gpu
-        def test_all_to_all_single_unequal_split_cuda(self):
-            group, group_id, rank = self._init_global_test()
-            rank_to_GPU = init_multigpu_helper(dist.get_world_size(), BACKEND)
-            self._test_all_to_all_single_unequal_split_helper(
-                group,
-                group_id,
-                rank,
-                True,
-                rank_to_GPU,
-            )
 
         @skip_but_pass_in_sandcastle_if(
             BACKEND != "mpi", "Only MPI supports CPU all_to_all_single"
@@ -6516,23 +5834,6 @@ class DistributedTest:
             )
 
         @skip_but_pass_in_sandcastle_if(
-            not IS_ACCEL_BACKEND,
-            "Only NCCL and XCCL support all_to_all_single",
-        )
-        @skip_if_no_gpu
-        def test_all_to_all_single_unequal_split_cuda_complex(self):
-            group, group_id, rank = self._init_global_test()
-            rank_to_GPU = init_multigpu_helper(dist.get_world_size(), BACKEND)
-            self._test_all_to_all_single_unequal_split_helper(
-                group,
-                group_id,
-                rank,
-                True,
-                rank_to_GPU,
-                dtype=torch.cfloat,
-            )
-
-        @skip_but_pass_in_sandcastle_if(
             BACKEND != "mpi", "Only MPI supports all_to_all"
         )
         def test_all_to_all(self):
@@ -6540,33 +5841,11 @@ class DistributedTest:
             self._test_all_to_all_helper(group, group_id, rank)
 
         @skip_but_pass_in_sandcastle_if(
-            not IS_ACCEL_BACKEND,
-            "Only NCCL and XCCL support all_to_all",
-        )
-        @skip_if_rocm_multiprocess
-        def test_all_to_all_cuda(self):
-            group, group_id, rank = self._init_global_test()
-            rank_to_GPU = init_multigpu_helper(dist.get_world_size(), BACKEND)
-            self._test_all_to_all_helper(group, group_id, rank, True, rank_to_GPU)
-
-        @skip_but_pass_in_sandcastle_if(
             BACKEND != "mpi", "Only MPI supports all_to_all"
         )
         def test_all_to_all_complex(self):
             group, group_id, rank = self._init_global_test()
             self._test_all_to_all_helper(group, group_id, rank, dtype=torch.cfloat)
-
-        @skip_but_pass_in_sandcastle_if(
-            not IS_ACCEL_BACKEND,
-            "Only NCCL and XCCL support all_to_all",
-        )
-        @skip_if_rocm_multiprocess
-        def test_all_to_all_cuda_complex(self):
-            group, group_id, rank = self._init_global_test()
-            rank_to_GPU = init_multigpu_helper(dist.get_world_size(), BACKEND)
-            self._test_all_to_all_helper(
-                group, group_id, rank, True, rank_to_GPU, dtype=torch.cfloat
-            )
 
         @skip_but_pass_in_sandcastle_if(
             BACKEND != "mpi", "Only MPI supports CPU all_to_all_single"
@@ -6577,46 +5856,12 @@ class DistributedTest:
             self._test_all_to_all_single_equal_split_helper(group, group_id, rank)
 
         @skip_but_pass_in_sandcastle_if(
-            not IS_ACCEL_BACKEND,
-            "Only NCCL and XCCL support all_to_all_single",
-        )
-        @skip_if_no_gpu
-        @skip_if_small_worldsize
-        def test_all_to_all_single_equal_split_group_cuda(self):
-            group, group_id, rank = self._init_group_test()
-            rank_to_GPU = init_multigpu_helper(dist.get_world_size(), BACKEND)
-            self._test_all_to_all_single_equal_split_helper(
-                group,
-                group_id,
-                rank,
-                True,
-                rank_to_GPU,
-            )
-
-        @skip_but_pass_in_sandcastle_if(
             BACKEND != "mpi", "Only MPI supports CPU all_to_all_single"
         )
         @skip_if_small_worldsize
         def test_all_to_all_single_unequal_split_group(self):
             group, group_id, rank = self._init_group_test()
             self._test_all_to_all_single_unequal_split_helper(group, group_id, rank)
-
-        @skip_but_pass_in_sandcastle_if(
-            not IS_ACCEL_BACKEND,
-            "Only NCCL and XCCL support all_to_all_single",
-        )
-        @skip_if_no_gpu
-        @skip_if_small_worldsize
-        def test_all_to_all_single_unequal_split_group_cuda(self):
-            group, group_id, rank = self._init_global_test()
-            rank_to_GPU = init_multigpu_helper(dist.get_world_size(), BACKEND)
-            self._test_all_to_all_single_unequal_split_helper(
-                group,
-                group_id,
-                rank,
-                True,
-                rank_to_GPU,
-            )
 
         @skip_but_pass_in_sandcastle_if(
             BACKEND != "mpi", "Only MPI supports all_to_all"
@@ -6627,38 +5872,11 @@ class DistributedTest:
             self._test_all_to_all_helper(group, group_id, rank)
 
         @skip_but_pass_in_sandcastle_if(
-            not IS_ACCEL_BACKEND,
-            "Only NCCL and XCCL support all_to_all",
-        )
-        @skip_if_small_worldsize
-        @skip_if_rocm_multiprocess
-        def test_all_to_all_group_cuda(self):
-            group, group_id, rank = self._init_group_test()
-            rank_to_GPU = init_multigpu_helper(dist.get_world_size(), BACKEND)
-            self._test_all_to_all_helper(group, group_id, rank, True, rank_to_GPU)
-
-        @skip_but_pass_in_sandcastle_if(
             BACKEND != "mpi", "Only MPI supports CPU all_to_all_single"
         )
         def test_all_to_all_single_equal_split_full_group(self):
             group, group_id, rank = self._init_full_group_test()
             self._test_all_to_all_single_equal_split_helper(group, group_id, rank)
-
-        @skip_but_pass_in_sandcastle_if(
-            not IS_ACCEL_BACKEND,
-            "Only NCCL and XCCL support all_to_all_single",
-        )
-        @skip_if_no_gpu
-        def test_all_to_all_single_equal_split_full_group_cuda(self):
-            group, group_id, rank = self._init_full_group_test()
-            rank_to_GPU = init_multigpu_helper(dist.get_world_size(), BACKEND)
-            self._test_all_to_all_single_equal_split_helper(
-                group,
-                group_id,
-                rank,
-                True,
-                rank_to_GPU,
-            )
 
         @skip_but_pass_in_sandcastle_if(
             BACKEND != "mpi", "Only MPI supports CPU all_to_all_single"
@@ -6668,37 +5886,11 @@ class DistributedTest:
             self._test_all_to_all_single_unequal_split_helper(group, group_id, rank)
 
         @skip_but_pass_in_sandcastle_if(
-            not IS_ACCEL_BACKEND,
-            "Only NCCL and XCCL support all_to_all_single",
-        )
-        @skip_if_no_gpu
-        def test_all_to_all_single_unequal_split_full_group_cuda(self):
-            group, group_id, rank = self._init_full_group_test()
-            rank_to_GPU = init_multigpu_helper(dist.get_world_size(), BACKEND)
-            self._test_all_to_all_single_unequal_split_helper(
-                group,
-                group_id,
-                rank,
-                True,
-                rank_to_GPU,
-            )
-
-        @skip_but_pass_in_sandcastle_if(
             BACKEND != "mpi", "Only MPI supports all_to_all"
         )
         def test_all_to_all_full_group(self):
             group, group_id, rank = self._init_full_group_test()
             self._test_all_to_all_helper(group, group_id, rank)
-
-        @skip_but_pass_in_sandcastle_if(
-            not IS_ACCEL_BACKEND,
-            "Only NCCL and XCCL support all_to_all",
-        )
-        @skip_if_rocm_multiprocess
-        def test_all_to_all_full_group_cuda(self):
-            group, group_id, rank = self._init_full_group_test()
-            rank_to_GPU = init_multigpu_helper(dist.get_world_size(), BACKEND)
-            self._test_all_to_all_helper(group, group_id, rank, True, rank_to_GPU)
 
         @skip_if_no_gpu
         @skip_but_pass_in_sandcastle_if(
@@ -8387,41 +7579,6 @@ class DistributedTest:
             self.assertEqual(a1["Out msg nelems"], 1, msg=f"{a1}")
             self.assertEqual(a1["dtype"], "Int", msg=f"{a1}")
 
-        @unittest.skip("https://github.com/pytorch/pytorch/issues/137765")
-        @require_backend_is_available(DistTestCases.backend_feature["gpu"])
-        @skip_if_lt_x_gpu(2)
-        @skip_but_pass_in_sandcastle_if(IS_FBCODE, "Kineto in fbcode code causes hang")
-        @skip_but_pass_in_sandcastle_if(
-            IS_MACOS or IS_WINDOWS,
-            "torch.profiler not enabled for mac/windows: https://github.com/pytorch/pytorch/pull/56124",
-        )
-        @unittest.skipIf(
-            not IS_ACCEL_BACKEND,
-            "Tests nccl/xccl metadata primarily.",
-        )
-        def test_ddp_profiling_execution_trace(self):
-            self.assertIn(dist.get_backend(), ["nccl", "xccl"])
-            # Create a temp file to save execution trace data
-            with TemporaryFileName("w+t", suffix=".et.json") as et_file:
-                et = ExecutionTraceObserver().register_callback(et_file)
-
-                # first profiler context need not have ET
-                torch_profiler_ctx1 = torch.profiler.profile(
-                    activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA],
-                )
-                # collect ET in second profiler pass
-                torch_profiler_ctx2 = torch.profiler.profile(
-                    activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA],
-                    execution_trace_observer=et,
-                )
-                self._test_ddp_profiling(
-                    profiler_ctx=torch_profiler_ctx1,
-                    profiler_ctx2=torch_profiler_ctx2,
-                )
-
-                print(f"Execution trace saved at {et_file}")
-                self._validate_execution_trace_nccl(et_file)
-
         @skip_if_lt_x_gpu(2)
         @skip_but_pass_in_sandcastle_if(
             BACKEND not in DistTestCases.backend_feature["ddp"],
@@ -9587,24 +8744,6 @@ class DistributedTest:
                 # noop because they are not part of the subgroup. Verify that
                 # there are no errors here.
                 dist.monitored_barrier(subgroup, timeout)
-
-        @with_nccl_blocking_wait
-        @require_backend_is_available(DistTestCases.backend_feature["gpu"])
-        @skip_if_lt_x_gpu(int(os.environ["WORLD_SIZE"]))
-        def test_monitored_barrier_allreduce_hang(self):
-            # tests expected behavior when nonzero rank hangs and we want to
-            # report first timed out rank.
-            self._test_monitored_barrier_allreduce_hang(wait_all_ranks=False)
-
-        @with_nccl_blocking_wait
-        @require_backend_is_available(DistTestCases.backend_feature["gpu"])
-        @skip_if_lt_x_gpu(int(os.environ["WORLD_SIZE"]))
-        def test_monitored_barrier_allreduce_hang_wait_all_ranks(self):
-            # Need to disable TORCH_NCCL_DUMP_ON_TIMEOUT otherwise this test times out
-            os.environ["TORCH_NCCL_DUMP_ON_TIMEOUT"] = "0"
-            # tests expected behavior when nonzero rank hangs and we want to
-            # report all timed out ranks.
-            self._test_monitored_barrier_allreduce_hang(wait_all_ranks=True)
 
         @require_backend_is_available({"gloo"})
         def test_monitored_barrier_gloo_rank_0_timeout(self):
@@ -10933,6 +10072,872 @@ class DistributedTest:
                 base_model.parameters(), test_model_1.parameters(), strict=True
             ):
                 self.assertEqual(i, j)
+
+    class _NcclDistTestBase(_DistTestMixin):
+
+        @skip_but_pass_in_sandcastle_if(
+            BACKEND not in DistTestCases.backend_feature["subgroup"],
+            f"The {BACKEND} backend does not support creating subgroups on accelerator devices",
+        )
+        @skip_if_lt_x_gpu(2)
+        def test_average_parameters(self):
+            rank = dist.get_rank()
+            rank_to_GPU = init_multigpu_helper(dist.get_world_size(), BACKEND)
+            device_id = rank_to_GPU[rank][0]
+
+            model = nn.Sequential(
+                nn.Conv2d(3, 3, kernel_size=3, padding=1),
+                nn.ReLU(),
+                nn.Linear(1, 5, bias=False),
+            ).to(device_id)
+            # Test global model averaging
+            for p in model.parameters():
+                p.data = torch.ones_like(p.data)
+            model_averaging_utils.average_parameters(
+                params=model.parameters(), process_group=None
+            )
+            # Every element will be the same as the input.
+            for p in model.parameters():
+                self.assertEqual(p.data, torch.ones_like(p.data))
+
+            # Test partial model averaging
+            for p in model.parameters():
+                p.data = torch.ones_like(p.data) * rank
+            group_nccl = dist.new_group(ranks=[0, 1], backend=BACKEND)
+            model_averaging_utils.average_parameters(
+                params=model.parameters(), process_group=group_nccl
+            )
+            if not dist._rank_not_in_group(group_nccl):
+                # Every element on device 0 or 1 should be the average of 0 and 1, i.e., 0.5.
+                for p in model.parameters():
+                    self.assertEqual(p.data, torch.ones_like(p.data) * 0.5)
+            else:
+                # Every element on device not in the subgroup should remain the same.
+                for p in model.parameters():
+                    self.assertEqual(p.data, torch.ones_like(p.data) * rank)
+
+        # Coalescing manager (sync mode)
+        @skip_if_no_gpu
+        @skip_but_pass_in_sandcastle_if(
+            not IS_ACCEL_BACKEND or IS_FBCODE or IS_SANDCASTLE,
+            "Coalescing manager currently tests with NCCL or XCCL only; internal test flaky",
+        )
+        def test_coalescing_manager(self):
+            self._barrier()
+            rank = dist.get_rank()
+            world_size = dist.get_world_size()
+            rank_to_GPU = init_multigpu_helper(world_size, BACKEND)
+            device_id = rank_to_GPU[rank][0]
+            torch.accelerator.set_device_index(device_id)
+            num_colls = 2
+            size_per_coll = 8
+            small_tensors = [
+                torch.ones(size_per_coll, device=device_id) for _ in range(num_colls)
+            ]
+
+            with dist._coalescing_manager():
+                for i in range(num_colls):
+                    dist.all_reduce(small_tensors[i])
+
+            big_tensor = torch.ones(num_colls * size_per_coll, device=device_id)
+            dist.all_reduce(big_tensor)
+
+            for i in range(num_colls):
+                self.assertEqual(
+                    small_tensors[i],
+                    big_tensor[i * size_per_coll : (i + 1) * size_per_coll],
+                )
+
+            self._barrier()
+
+        # Coalescing manager (async mode)
+        @skip_if_no_gpu
+        @skip_but_pass_in_sandcastle_if(
+            not IS_ACCEL_BACKEND or IS_FBCODE or IS_SANDCASTLE,
+            "Coalescing manager currently tests with NCCL or XCCL only; internal test flaky",
+        )
+        def test_coalescing_manager_async(self):
+            self._barrier()
+            rank = dist.get_rank()
+            world_size = dist.get_world_size()
+            rank_to_GPU = init_multigpu_helper(world_size, BACKEND)
+            device_id = rank_to_GPU[rank][0]
+            torch.accelerator.set_device_index(device_id)
+            num_colls = 2
+            size_per_coll = 8
+            small_tensors = [
+                torch.ones(size_per_coll, device=device_id) for _ in range(num_colls)
+            ]
+
+            with dist._coalescing_manager(async_ops=True) as cm:
+                for i in range(num_colls):
+                    dist.all_reduce(small_tensors[i])
+            cm.wait()
+
+            big_tensor = torch.ones(num_colls * size_per_coll, device=device_id)
+            dist.all_reduce(big_tensor)
+
+            for i in range(num_colls):
+                self.assertEqual(
+                    small_tensors[i],
+                    big_tensor[i * size_per_coll : (i + 1) * size_per_coll],
+                )
+
+            self._barrier()
+
+        # NCCL Batch SEND RECV
+        @skip_if_no_gpu
+        @skip_but_pass_in_sandcastle_if(
+            not IS_ACCEL_BACKEND,
+            "NCCL or XCCL Batch Send Recv Only",
+        )
+        @requires_nccl_version((2, 7, 0), "Need NCCL 2.7+ for send/recv")
+        @skipIfXpu(
+            msg="batch_isend_irecv hangs on XCCL: https://github.com/intel/torch-xpu-ops/issues/2700"
+        )
+        def test_batch_isend_irecv_nccl(self):
+            self._barrier()
+            rank = dist.get_rank()
+            world_size = dist.get_world_size()
+            rank_to_GPU = init_multigpu_helper(world_size, BACKEND)
+            device_id = rank_to_GPU[rank][0]
+            torch.accelerator.set_device_index(device_id)
+            p2p_op_list = []
+            recv_tensors = [None for _ in range(world_size)]
+            expected_tensors = [None for _ in range(world_size)]
+
+            for val in ["1", "0"]:
+                os.environ[self.blocking_str] = val
+                for src in range(world_size):
+                    send_tensor = _build_tensor(rank + 1, device_id=device_id).fill_(
+                        src
+                    )
+                    recv_tensors[src] = _build_tensor(
+                        src + 1, value=-1, device_id=device_id
+                    ).fill_(-1)
+                    expected_tensors[src] = _build_tensor(
+                        src + 1, value=-1, device_id=device_id
+                    ).fill_(rank)
+                    recv_op = dist.P2POp(dist.irecv, recv_tensors[src], src)
+                    p2p_op_list.append(recv_op)
+                    send_op = dist.P2POp(dist.isend, send_tensor, src)
+                    p2p_op_list.append(send_op)
+
+                reqs = dist.batch_isend_irecv(p2p_op_list)
+                for req in reqs:
+                    req.wait()
+
+                for src in range(world_size):
+                    self.assertEqual(recv_tensors[src], expected_tensors[src])
+
+            self._barrier()
+
+        @skip_if_no_gpu
+        @skip_but_pass_in_sandcastle_if(
+            not IS_ACCEL_BACKEND,
+            "NCCL or XCCL Batch Send Recv Only",
+        )
+        @requires_nccl_version((2, 7, 0), "Need NCCL 2.7+ for send/recv")
+        def test_batch_isend_irecv_ring_exchange_nccl(self):
+            self._barrier()
+            rank = dist.get_rank()
+            world_size = dist.get_world_size()
+            rank_to_GPU = init_multigpu_helper(world_size, BACKEND)
+            device_id = rank_to_GPU[rank][0]
+            torch.accelerator.set_device_index(device_id)
+
+            send_tensor = _build_tensor(world_size, device_id=device_id)
+            recv_tensor = _build_tensor(world_size, value=-1, device_id=device_id)
+            send_op = dist.P2POp(dist.isend, send_tensor, (rank + 1) % world_size)
+            recv_op = dist.P2POp(
+                dist.irecv, recv_tensor, (rank - 1 + world_size) % world_size
+            )
+            reqs = dist.batch_isend_irecv([send_op, recv_op])
+            for req in reqs:
+                req.wait()
+
+            self._barrier()
+
+        @skip_if_no_gpu
+        @skip_but_pass_in_sandcastle_if(
+            not IS_ACCEL_BACKEND,
+            "NCCL or XCCL Batch Send Recv Only",
+        )
+        @requires_nccl_version((2, 7, 0), "Need NCCL 2.7+ for send/recv")
+        @skipIfXpu(
+            msg="batch_isend_irecv hangs on XCCL: https://github.com/intel/torch-xpu-ops/issues/2700"
+        )
+        def test_batch_isend_irecv_self_nccl(self):
+            self._barrier()
+            # Ensure the process group has been fully initialized (needed by
+            # the first sub-group batch_isend_irecv call)
+            dist.barrier()
+            rank = dist.get_rank()
+            rank_to_GPU = init_multigpu_helper(dist.get_world_size(), BACKEND)
+            device_id = rank_to_GPU[rank][0]
+            p2p_op_list = []
+
+            if rank == 0:
+                send_tensor = _build_tensor(rank + 1, device_id=device_id)
+                recv_tensor = _build_tensor(rank + 1, value=-1, device_id=device_id)
+                recv_op = dist.P2POp(dist.irecv, recv_tensor, 0)
+                p2p_op_list.append(recv_op)
+                send_op = dist.P2POp(dist.isend, send_tensor, 0)
+                p2p_op_list.append(send_op)
+
+                reqs = dist.batch_isend_irecv(p2p_op_list)
+                for req in reqs:
+                    req.wait()
+
+            self._barrier()
+
+        @skip_if_no_gpu
+        @skip_if_small_worldsize
+        @skip_but_pass_in_sandcastle_if(
+            not IS_ACCEL_BACKEND,
+            "NCCL or XCCL Batch Send Recv Only",
+        )
+        @requires_nccl_version((2, 7, 0), "Need NCCL 2.7+ for send/recv")
+        def test_batch_isend_irecv_no_rank_zero_nccl(self):
+            self._barrier()
+            # Ensure the process group has been fully initialized (needed by
+            # the first sub-group batch_isend_irecv call)
+            dist.barrier()
+            rank = dist.get_rank()
+            rank_to_GPU = init_multigpu_helper(dist.get_world_size(), BACKEND)
+            device_id = rank_to_GPU[rank][0]
+            torch.accelerator.set_device_index(device_id)
+            p2p_op_list = []
+
+            if rank == 1:
+                peer = 2
+            elif rank == 2:
+                peer = 1
+
+            if rank in [1, 2]:
+                send_tensor = _build_tensor(rank + 1, device_id=device_id)
+                recv_tensor = _build_tensor(peer + 1, value=-1, device_id=device_id)
+                recv_op = dist.P2POp(dist.irecv, recv_tensor, peer)
+                p2p_op_list.append(recv_op)
+                send_op = dist.P2POp(dist.isend, send_tensor, peer)
+                p2p_op_list.append(send_op)
+
+                reqs = dist.batch_isend_irecv(p2p_op_list)
+                for req in reqs:
+                    req.wait()
+
+            self._barrier()
+
+        # NCCL Batch SEND RECV Op Error
+        @skip_but_pass_in_sandcastle_if(
+            not IS_ACCEL_BACKEND,
+            "NCCL or XCCL Batch Send Recv Only",
+        )
+        @requires_nccl_version((2, 7, 0), "Need NCCL 2.7+ for send/recv")
+        def test_batch_isend_irecv_op_err(self):
+            self._barrier()
+            rank = dist.get_rank()
+            if rank == 0:
+                rank_to_GPU = init_multigpu_helper(dist.get_world_size(), BACKEND)
+                device_id = rank_to_GPU[rank][0]
+                with self.assertRaisesRegex(ValueError, "^Invalid ``op``"):
+                    send_tensor = _build_tensor(rank + 1, device_id=device_id)
+                    send_op = dist.P2POp(dist.broadcast, send_tensor, 1)
+                    dist.batch_isend_irecv([send_op])
+
+        # NCCL Batch SEND RECV p2p_op_list Error
+        @skip_but_pass_in_sandcastle_if(
+            not IS_ACCEL_BACKEND,
+            "NCCL or XCCL Batch Send Recv Only",
+        )
+        @requires_nccl_version((2, 7, 0), "Need NCCL 2.7+ for send/recv")
+        def test_batch_isend_irecv_op_list_err(self):
+            self._barrier()
+            rank = dist.get_rank()
+            if rank == 0:
+                with self.assertRaisesRegex(ValueError, "^Invalid ``p2p_op_list``"):
+                    dist.batch_isend_irecv([1, 2])
+
+        # NCCL Batch SEND RECV Mixed Backend Error
+        @skip_but_pass_in_sandcastle_if(
+            not IS_ACCEL_BACKEND,
+            "NCCL or XCCL Batch Send Recv Only",
+        )
+        @requires_nccl_version((2, 7, 0), "Need NCCL 2.7+ for send/recv")
+        def test_batch_isend_irecv_mixed_backend_err(self):
+            self._barrier()
+            rank = dist.get_rank()
+            init_multigpu_helper(dist.get_world_size(), BACKEND)
+            group_gloo = dist.new_group(ranks=[0, 1], backend="gloo")
+            group = dist.new_group(ranks=[0, 1], backend=BACKEND)  # nccl or xccl
+            if rank == 0:
+                with self.assertRaisesRegex(
+                    ValueError, "All ops need to use the same group"
+                ):
+                    send_tensor = _build_tensor(rank + 1)
+                    send_op_gloo = dist.P2POp(dist.isend, send_tensor, 1, group_gloo)
+                    send_op = dist.P2POp(dist.isend, send_tensor, 1, group)
+                    dist.batch_isend_irecv([send_op_gloo, send_op])
+
+        @skip_if_no_gpu
+        @skip_but_pass_in_sandcastle_if(
+            not IS_ACCEL_BACKEND,
+            "NCCL or XCCL Send Recv Only",
+        )
+        @requires_nccl_version((2, 7, 0), "Need NCCL 2.7+ for send/recv")
+        def test_send_recv_nccl(self):
+            self._test_send_recv_nccl()
+
+        @skip_if_no_gpu
+        @skip_but_pass_in_sandcastle_if(
+            not IS_ACCEL_BACKEND,
+            "NCCL or XCCL Send Recv Only",
+        )
+        @requires_nccl_version((2, 7, 0), "Need NCCL 2.7+ for send/recv")
+        def test_send_recv_nccl_autograd_profiler(self):
+            profiler_ctx = torch.autograd.profiler.profile(record_shapes=True)
+            self._test_send_recv_nccl(profiler_ctx)
+
+        @skip_if_no_gpu
+        @skip_but_pass_in_sandcastle_if(
+            not IS_ACCEL_BACKEND,
+            "NCCL or XCCL Send Recv Only",
+        )
+        @requires_nccl_version((2, 7, 0), "Need NCCL 2.7+ for send/recv")
+        @skip_but_pass_in_sandcastle_if(IS_FBCODE, "Kineto in fbcode causes hang")
+        @skip_but_pass_in_sandcastle_if(
+            IS_MACOS or IS_WINDOWS,
+            "torch.profiler not enabled for mac/windows: https://github.com/pytorch/pytorch/pull/56124",
+        )
+        def test_send_recv_nccl_torch_profiler(self):
+            cpu_act = torch.profiler.ProfilerActivity.CPU
+            gpu_act = getattr(torch.profiler.ProfilerActivity, device_type.upper())
+            profiler_ctx = torch.profiler.profile(
+                activities=[cpu_act, gpu_act], record_shapes=True
+            )
+            self._test_send_recv_nccl(profiler_ctx)
+
+        @skip_but_pass_in_sandcastle_if(
+            not IS_ACCEL_BACKEND,
+            "Only NCCL and XCCL backend supports high priority stream",
+        )
+        @skip_if_no_gpu
+        def test_nccl_high_priority_stream(self):
+            group, _, rank = self._init_global_test()
+            rank_to_GPU = init_multigpu_helper(dist.get_world_size(), BACKEND)
+            device_id = rank_to_GPU[rank][0]
+            torch.accelerator.set_device_index(device_id)
+
+            new_port = str(MASTER_PORT + 1)
+            os.environ["MASTER_PORT"] = new_port
+            gen_iterator = dist.rendezvous("env://", rank, dist.get_world_size())
+            store, rank, size = next(gen_iterator)
+            store = dist.PrefixStore(new_port, store)
+
+            pg_cls = (
+                dist.ProcessGroupXCCL if BACKEND == "xccl" else dist.ProcessGroupNCCL
+            )
+            opts = pg_cls.Options()
+            opts.is_high_priority_stream = False
+            group_id = pg_cls(store, rank, size, opts)
+
+            self._test_broadcast_helper(group, group_id, rank, True, rank_to_GPU, True)
+
+        @skip_but_pass_in_sandcastle_if(
+            not IS_ACCEL_BACKEND,
+            "Only NCCL and XCCL support accelerator reduce",
+        )
+        @skip_but_pass_in_sandcastle_if(
+            BACKEND in DistTestCases.skip_collective["reduce"],
+            f"{BACKEND} does not support reduce",
+        )
+        @skip_if_no_gpu
+        def test_reduce_sum_cuda(self):
+            group, group_id, rank = self._init_global_test()
+            rank_to_GPU = init_multigpu_helper(dist.get_world_size(), BACKEND)
+            device_id = rank_to_GPU[rank][0]
+            torch.accelerator.set_device_index(device_id)
+            self._test_reduce_helper(
+                group,
+                group_id,
+                rank,
+                dist.ReduceOp.SUM,
+                2,
+                10,
+                2 + 10 * (len(group) - 1),
+                True,
+                rank_to_GPU,
+            )
+
+        @skip_but_pass_in_sandcastle_if(
+            not IS_ACCEL_BACKEND,
+            "Only NCCL and XCCL support accelerator reduce",
+        )
+        @skip_but_pass_in_sandcastle_if(
+            BACKEND in DistTestCases.skip_collective["reduce"],
+            f"{BACKEND} does not support reduce",
+        )
+        @skip_if_no_gpu
+        def test_reduce_sum_cuda_twice(self):
+            group, group_id, rank = self._init_global_test()
+            rank_to_GPU = init_multigpu_helper(dist.get_world_size(), BACKEND)
+            device_id = rank_to_GPU[rank][0]
+            torch.accelerator.set_device_index(device_id)
+            self._test_reduce_twice_helper(
+                group,
+                group_id,
+                rank,
+                dist.ReduceOp.SUM,
+                2,
+                10,
+                2 + 10 * (len(group) - 1),
+                True,
+                rank_to_GPU,
+            )
+
+        @skip_but_pass_in_sandcastle_if(
+            not IS_ACCEL_BACKEND,
+            "Only NCCL or XCCL supports reduce_scatter_v",
+        )
+        @skip_but_pass_in_sandcastle_if(
+            BACKEND in DistTestCases.skip_collective["reduce"],
+            f"{BACKEND} does not support reduce",
+        )
+        @skip_if_no_gpu
+        def test_reduce_scatter_v_cuda(self):
+            self._barrier()
+            group, group_id, rank = self._init_global_test()
+            rank_to_GPU = init_multigpu_helper(dist.get_world_size(), BACKEND)
+            device_id = rank_to_GPU[rank][0]
+
+            input_split_sizes = [src + 1 for src in group]
+            start_len = sum(input_split_sizes[:rank])
+            end_len = start_len + input_split_sizes[rank]
+            sum_len = sum(input_split_sizes)
+            master_value = 2
+            worker_value = 10
+
+            for async_val in [True, False]:
+                tensor = _build_tensor(sum_len, worker_value, device_id=device_id)
+                tensor[start_len:end_len].fill_(master_value)
+                out_tensor = (
+                    torch.empty(
+                        input_split_sizes[rank], sum_len, sum_len, dtype=torch.float
+                    )
+                    .fill_(-1)
+                    .to(device_id)
+                )
+
+                req = dist.reduce_scatter(
+                    out_tensor,
+                    list(torch.split(tensor, input_split_sizes)),
+                    dist.ReduceOp.SUM,
+                    group_id,
+                    async_val,
+                )
+                if async_val:
+                    req.wait()
+
+                expected_value = 2 + (10 * (len(group) - 1))
+                expected_tensor = torch.empty(
+                    input_split_sizes[rank], sum_len, sum_len, dtype=torch.float
+                )
+                expected_tensor = expected_tensor.fill_(expected_value).to(device_id)
+
+                self.assertEqual(out_tensor, expected_tensor)
+            self._barrier()
+
+        @skip_but_pass_in_sandcastle_if(
+            not IS_ACCEL_BACKEND,
+            "Only NCCL or XCCL supports reduce_scatter_tensor",
+        )
+        @skip_if_no_gpu
+        def test_reduce_scatter_tensor_cuda(self):
+            group, group_id, rank = self._init_global_test()
+            rank_to_GPU = init_multigpu_helper(dist.get_world_size(), BACKEND)
+            size = 2
+            tensor_out = torch.zeros(size, dtype=torch.int64)
+
+            # Concatenated input
+            tensor_in = torch.arange(len(group) * size)
+            tensor_out = self._reduce_scatter_tensor_helper(
+                tensor_out, tensor_in, group_id, rank, True, rank_to_GPU
+            )
+            # Check result
+            expected_tensor = torch.arange(rank * size, (rank + 1) * size) * len(group)
+            self.assertEqual(tensor_out, expected_tensor)
+            self._barrier()
+
+            # Stacked input
+            tensor_in = torch.reshape(tensor_in, (len(group), size))
+            tensor_out = self._reduce_scatter_tensor_helper(
+                tensor_out, tensor_in, group_id, rank, True, rank_to_GPU
+            )
+            # Check result
+            # Should be the same as the result in concatenated case
+            self.assertEqual(tensor_out, expected_tensor)
+            self._barrier()
+
+        @skip_but_pass_in_sandcastle_if(
+            not IS_ACCEL_BACKEND, "Only NCCL and XCCL support accelerator scatter"
+        )
+        @skip_if_no_gpu
+        def test_scatter_cuda(self):
+            group, group_id, rank = self._init_global_test()
+            rank_to_GPU = init_multigpu_helper(dist.get_world_size(), BACKEND)
+            self._test_scatter_helper(group, group_id, rank, True, rank_to_GPU)
+
+        @skip_but_pass_in_sandcastle_if(
+            not IS_ACCEL_BACKEND, "Only NCCL and XCCL support accelerator scatter"
+        )
+        @skip_if_no_gpu
+        def test_scatter_cuda_complex(self):
+            group, group_id, rank = self._init_global_test()
+            rank_to_GPU = init_multigpu_helper(dist.get_world_size(), BACKEND)
+            self._test_scatter_helper(
+                group, group_id, rank, True, rank_to_GPU, dtype=torch.cfloat
+            )
+
+        @skip_but_pass_in_sandcastle_if(
+            not IS_ACCEL_BACKEND,
+            "Only NCCL and XCCL support gather",
+        )
+        @skip_if_no_gpu
+        def test_gather_cuda(self):
+            group, group_id, rank = self._init_global_test()
+            rank_to_GPU = init_multigpu_helper(dist.get_world_size(), BACKEND)
+            self._test_gather_helper(group, group_id, rank, True, rank_to_GPU)
+
+        @skip_but_pass_in_sandcastle_if(
+            not IS_ACCEL_BACKEND,
+            "Only NCCL and XCCL support accelerator all gather",
+        )
+        @skip_if_no_gpu
+        def test_all_gather_cuda(self):
+            group, group_id, rank = self._init_global_test()
+            rank_to_GPU = init_multigpu_helper(dist.get_world_size(), BACKEND)
+            self._test_all_gather_helper(group, group_id, rank, True, rank_to_GPU)
+
+        @skip_but_pass_in_sandcastle_if(
+            not IS_ACCEL_BACKEND,
+            "Only NCCL and XCCL support accelerator all gather",
+        )
+        @skip_if_no_gpu
+        def test_all_gather_cuda_complex(self):
+            group, group_id, rank = self._init_global_test()
+            rank_to_GPU = init_multigpu_helper(dist.get_world_size(), BACKEND)
+            self._test_all_gather_helper(
+                group, group_id, rank, True, rank_to_GPU, dtype=torch.cfloat
+            )
+
+        @skip_but_pass_in_sandcastle_if(
+            not IS_ACCEL_BACKEND,
+            "Only NCCL and XCCL support all_gather_v",
+        )
+        @skip_if_no_gpu
+        def test_all_gather_v_cuda(self):
+            self._barrier()
+            group, group_id, rank = self._init_global_test()
+            rank_to_GPU = init_multigpu_helper(dist.get_world_size(), BACKEND)
+            device_id = rank_to_GPU[rank][0]
+
+            output_split_sizes = [dst + 1 for dst in group]
+            sum_len = sum(output_split_sizes)
+            value = 2
+
+            for async_val in [True, False]:
+                tensor = (
+                    torch.empty(
+                        output_split_sizes[rank], sum_len, sum_len, dtype=torch.float
+                    )
+                    .fill_(value)
+                    .to(device_id)
+                )
+                out_tensor = _build_tensor(sum_len, -1, device_id=device_id)
+
+                req = dist.all_gather(
+                    list(torch.split(out_tensor, output_split_sizes)),
+                    tensor,
+                    group_id,
+                    async_val,
+                )
+                if async_val:
+                    req.wait()
+
+                expected_value = value
+                expected_tensor = _build_tensor(
+                    sum_len, expected_value, device_id=device_id
+                )
+
+                self.assertEqual(out_tensor, expected_tensor)
+            self._barrier()
+
+        @skip_but_pass_in_sandcastle_if(
+            not IS_ACCEL_BACKEND,
+            "Only NCCL and XCCL support all_gather_into_tensor",
+        )
+        @skip_if_no_gpu
+        def test_all_gather_into_cat_tensor_cuda(self):
+            group, group_id, rank = self._init_global_test()
+            rank_to_GPU = init_multigpu_helper(dist.get_world_size(), BACKEND)
+            size = 2
+            tensor_in = torch.ones([size, size]) * rank
+            # Concatenated output
+            tensor_out = torch.ones([len(group) * size, size]) * (-1)
+            tensor_out = self._all_gather_into_tensor_helper(
+                tensor_out, tensor_in, group_id, rank, True, rank_to_GPU
+            )
+
+            # Check result
+            # Concatenate all blocks into a bigger tensor
+            expected_tensor = torch.cat([torch.ones([size, size]) * i for i in group])
+            self.assertEqual(tensor_out, expected_tensor)
+            self._barrier()
+
+        @skip_but_pass_in_sandcastle_if(
+            not IS_ACCEL_BACKEND,
+            "Only NCCL and XCCL support all_gather_into_tensor",
+        )
+        @skip_if_no_gpu
+        def test_all_gather_into_stack_tensor_cuda(self):
+            group, group_id, rank = self._init_global_test()
+            rank_to_GPU = init_multigpu_helper(dist.get_world_size(), BACKEND)
+            size = 2
+            tensor_in = torch.ones([size, size]) * rank
+            # Stacked output
+            tensor_out = torch.ones([len(group), size, size]) * (-1)
+            tensor_out = self._all_gather_into_tensor_helper(
+                tensor_out, tensor_in, group_id, rank, True, rank_to_GPU
+            )
+
+            # Check result
+            # Stack all blocks into a bigger tensor
+            expected_tensor = torch.stack([torch.ones([size, size]) * i for i in group])
+            self.assertEqual(tensor_out, expected_tensor)
+            self._barrier()
+
+        @skip_but_pass_in_sandcastle_if(
+            not IS_ACCEL_BACKEND,
+            "Only NCCL and XCCL support all_to_all_single",
+        )
+        @skip_if_no_gpu
+        def test_all_to_all_single_equal_split_cuda(self):
+            group, group_id, rank = self._init_global_test()
+            rank_to_GPU = init_multigpu_helper(dist.get_world_size(), BACKEND)
+            self._test_all_to_all_single_equal_split_helper(
+                group,
+                group_id,
+                rank,
+                True,
+                rank_to_GPU,
+            )
+
+        @skip_but_pass_in_sandcastle_if(
+            not IS_ACCEL_BACKEND,
+            "Only NCCL and XCCL support all_to_all_single",
+        )
+        @skip_if_no_gpu
+        def test_all_to_all_single_equal_split_cuda_complex(self):
+            group, group_id, rank = self._init_global_test()
+            rank_to_GPU = init_multigpu_helper(dist.get_world_size(), BACKEND)
+            self._test_all_to_all_single_equal_split_helper(
+                group, group_id, rank, True, rank_to_GPU, dtype=torch.cfloat
+            )
+
+        @skip_but_pass_in_sandcastle_if(
+            not IS_ACCEL_BACKEND,
+            "Only NCCL and XCCL support all_to_all_single",
+        )
+        @skip_if_no_gpu
+        def test_all_to_all_single_unequal_split_cuda(self):
+            group, group_id, rank = self._init_global_test()
+            rank_to_GPU = init_multigpu_helper(dist.get_world_size(), BACKEND)
+            self._test_all_to_all_single_unequal_split_helper(
+                group,
+                group_id,
+                rank,
+                True,
+                rank_to_GPU,
+            )
+
+        @skip_but_pass_in_sandcastle_if(
+            not IS_ACCEL_BACKEND,
+            "Only NCCL and XCCL support all_to_all_single",
+        )
+        @skip_if_no_gpu
+        def test_all_to_all_single_unequal_split_cuda_complex(self):
+            group, group_id, rank = self._init_global_test()
+            rank_to_GPU = init_multigpu_helper(dist.get_world_size(), BACKEND)
+            self._test_all_to_all_single_unequal_split_helper(
+                group,
+                group_id,
+                rank,
+                True,
+                rank_to_GPU,
+                dtype=torch.cfloat,
+            )
+
+        @skip_but_pass_in_sandcastle_if(
+            not IS_ACCEL_BACKEND,
+            "Only NCCL and XCCL support all_to_all",
+        )
+        @skip_if_rocm_multiprocess
+        def test_all_to_all_cuda(self):
+            group, group_id, rank = self._init_global_test()
+            rank_to_GPU = init_multigpu_helper(dist.get_world_size(), BACKEND)
+            self._test_all_to_all_helper(group, group_id, rank, True, rank_to_GPU)
+
+        @skip_but_pass_in_sandcastle_if(
+            not IS_ACCEL_BACKEND,
+            "Only NCCL and XCCL support all_to_all",
+        )
+        @skip_if_rocm_multiprocess
+        def test_all_to_all_cuda_complex(self):
+            group, group_id, rank = self._init_global_test()
+            rank_to_GPU = init_multigpu_helper(dist.get_world_size(), BACKEND)
+            self._test_all_to_all_helper(
+                group, group_id, rank, True, rank_to_GPU, dtype=torch.cfloat
+            )
+
+        @skip_but_pass_in_sandcastle_if(
+            not IS_ACCEL_BACKEND,
+            "Only NCCL and XCCL support all_to_all_single",
+        )
+        @skip_if_no_gpu
+        @skip_if_small_worldsize
+        def test_all_to_all_single_equal_split_group_cuda(self):
+            group, group_id, rank = self._init_group_test()
+            rank_to_GPU = init_multigpu_helper(dist.get_world_size(), BACKEND)
+            self._test_all_to_all_single_equal_split_helper(
+                group,
+                group_id,
+                rank,
+                True,
+                rank_to_GPU,
+            )
+
+        @skip_but_pass_in_sandcastle_if(
+            not IS_ACCEL_BACKEND,
+            "Only NCCL and XCCL support all_to_all_single",
+        )
+        @skip_if_no_gpu
+        @skip_if_small_worldsize
+        def test_all_to_all_single_unequal_split_group_cuda(self):
+            group, group_id, rank = self._init_global_test()
+            rank_to_GPU = init_multigpu_helper(dist.get_world_size(), BACKEND)
+            self._test_all_to_all_single_unequal_split_helper(
+                group,
+                group_id,
+                rank,
+                True,
+                rank_to_GPU,
+            )
+
+        @skip_but_pass_in_sandcastle_if(
+            not IS_ACCEL_BACKEND,
+            "Only NCCL and XCCL support all_to_all",
+        )
+        @skip_if_small_worldsize
+        @skip_if_rocm_multiprocess
+        def test_all_to_all_group_cuda(self):
+            group, group_id, rank = self._init_group_test()
+            rank_to_GPU = init_multigpu_helper(dist.get_world_size(), BACKEND)
+            self._test_all_to_all_helper(group, group_id, rank, True, rank_to_GPU)
+
+        @skip_but_pass_in_sandcastle_if(
+            not IS_ACCEL_BACKEND,
+            "Only NCCL and XCCL support all_to_all_single",
+        )
+        @skip_if_no_gpu
+        def test_all_to_all_single_equal_split_full_group_cuda(self):
+            group, group_id, rank = self._init_full_group_test()
+            rank_to_GPU = init_multigpu_helper(dist.get_world_size(), BACKEND)
+            self._test_all_to_all_single_equal_split_helper(
+                group,
+                group_id,
+                rank,
+                True,
+                rank_to_GPU,
+            )
+
+        @skip_but_pass_in_sandcastle_if(
+            not IS_ACCEL_BACKEND,
+            "Only NCCL and XCCL support all_to_all_single",
+        )
+        @skip_if_no_gpu
+        def test_all_to_all_single_unequal_split_full_group_cuda(self):
+            group, group_id, rank = self._init_full_group_test()
+            rank_to_GPU = init_multigpu_helper(dist.get_world_size(), BACKEND)
+            self._test_all_to_all_single_unequal_split_helper(
+                group,
+                group_id,
+                rank,
+                True,
+                rank_to_GPU,
+            )
+
+        @skip_but_pass_in_sandcastle_if(
+            not IS_ACCEL_BACKEND,
+            "Only NCCL and XCCL support all_to_all",
+        )
+        @skip_if_rocm_multiprocess
+        def test_all_to_all_full_group_cuda(self):
+            group, group_id, rank = self._init_full_group_test()
+            rank_to_GPU = init_multigpu_helper(dist.get_world_size(), BACKEND)
+            self._test_all_to_all_helper(group, group_id, rank, True, rank_to_GPU)
+
+        @unittest.skip("https://github.com/pytorch/pytorch/issues/137765")
+        @require_backend_is_available(DistTestCases.backend_feature["gpu"])
+        @skip_if_lt_x_gpu(2)
+        @skip_but_pass_in_sandcastle_if(IS_FBCODE, "Kineto in fbcode code causes hang")
+        @skip_but_pass_in_sandcastle_if(
+            IS_MACOS or IS_WINDOWS,
+            "torch.profiler not enabled for mac/windows: https://github.com/pytorch/pytorch/pull/56124",
+        )
+        @unittest.skipIf(
+            not IS_ACCEL_BACKEND,
+            "Tests nccl/xccl metadata primarily.",
+        )
+        def test_ddp_profiling_execution_trace(self):
+            self.assertIn(dist.get_backend(), ["nccl", "xccl"])
+            # Create a temp file to save execution trace data
+            with TemporaryFileName("w+t", suffix=".et.json") as et_file:
+                et = ExecutionTraceObserver().register_callback(et_file)
+
+                # first profiler context need not have ET
+                torch_profiler_ctx1 = torch.profiler.profile(
+                    activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA],
+                )
+                # collect ET in second profiler pass
+                torch_profiler_ctx2 = torch.profiler.profile(
+                    activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA],
+                    execution_trace_observer=et,
+                )
+                self._test_ddp_profiling(
+                    profiler_ctx=torch_profiler_ctx1,
+                    profiler_ctx2=torch_profiler_ctx2,
+                )
+
+                print(f"Execution trace saved at {et_file}")
+                self._validate_execution_trace_nccl(et_file)
+
+        @with_nccl_blocking_wait
+        @require_backend_is_available(DistTestCases.backend_feature["gpu"])
+        @skip_if_lt_x_gpu(int(os.environ["WORLD_SIZE"]))
+        def test_monitored_barrier_allreduce_hang(self):
+            # tests expected behavior when nonzero rank hangs and we want to
+            # report first timed out rank.
+            self._test_monitored_barrier_allreduce_hang(wait_all_ranks=False)
+
+        @with_nccl_blocking_wait
+        @require_backend_is_available(DistTestCases.backend_feature["gpu"])
+        @skip_if_lt_x_gpu(int(os.environ["WORLD_SIZE"]))
+        def test_monitored_barrier_allreduce_hang_wait_all_ranks(self):
+            # Need to disable TORCH_NCCL_DUMP_ON_TIMEOUT otherwise this test times out
+            os.environ["TORCH_NCCL_DUMP_ON_TIMEOUT"] = "0"
+            # tests expected behavior when nonzero rank hangs and we want to
+            # report all timed out ranks.
+            self._test_monitored_barrier_allreduce_hang(wait_all_ranks=True)
 
 
 # =============================================================================
