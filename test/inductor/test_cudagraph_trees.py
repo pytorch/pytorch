@@ -559,7 +559,10 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
                 # Checking an output in the managed pool takes the GC slow path.
                 if asserts:
                     self.assertEqual(graph_gc.collect.called, return_pool_tensor)
-            self.assertIn(pool.cudagraph_pool.id, self.get_manager().external_pools)
+            self.assertIs(
+                self.get_manager().external_pools[None],
+                pool.cudagraph_pool,
+            )
 
         @onlyCUDA
         @parametrize("asserts", (False, True))
@@ -635,8 +638,52 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
                             b, a = g(pool, x), f(x)
                         self.assertEqual(a, x.sin())
                         self.assertEqual(b, x + 1)
-            self.assertIn(pool.cudagraph_pool.id, manager.external_pools)
+            self.assertIn(pool.cudagraph_pool, manager.external_pools.values())
             self.assertGreater(baseline_restores, 0)
+
+        @onlyCUDA
+        @parametrize("skip_warmup", (False, True))
+        def test_managed_mempool_replay_skips_binding(self, skip_warmup):
+            pool = _LocalizationMemPool()
+            x = torch.ones(16, device="cuda")
+            with config.patch({"triton.skip_cudagraph_warmup": skip_warmup}):
+                f = torch.compile(self._add_one_in_pool, mode="reduce-overhead")
+                for _ in range(2 if skip_warmup else 3):
+                    torch.compiler.cudagraph_mark_step_begin()
+                    self.assertEqual(f(pool, x), x + 1)
+                manager = self.get_manager()
+                self.assertEqual(manager.path_state, ExecutionState.EXECUTION)
+                self.assertIn(
+                    pool.cudagraph_pool.id, manager.current_node.managed_pools
+                )
+                with mock.patch.object(
+                    _LocalizationMemPool, "_bind_to_manager"
+                ) as bind:
+                    torch.compiler.cudagraph_mark_step_begin()
+                    self.assertEqual(f(pool, x + 1), x + 2)
+                    self.assertEqual(manager.path_state, ExecutionState.EXECUTION)
+                    bind.assert_not_called()
+
+        @onlyCUDA
+        def test_managed_mempool_shared_domain_live_output(self):
+            a, b = _LocalizationMemPool(), _LocalizationMemPool()
+            f = torch.compile(self._add_one_in_pool, mode="reduce-overhead")
+            x = torch.ones(16, device="cuda")
+            y = torch.zeros_like(x)
+            with self._cudagraph_asserts(True):
+                for _ in range(4):
+                    torch.compiler.cudagraph_mark_step_begin()
+                    first = f(a, x)
+                    second = f(b, y)
+                    self.assertEqual(first, x + 1)
+                    self.assertEqual(second, y + 1)
+                    del first, second
+            self.assertIs(a.cudagraph_pool, b.cudagraph_pool)
+            self.assertEqual(self.get_manager().path_state, ExecutionState.EXECUTION)
+            graph_pool = weakref.ref(a.cudagraph_pool)
+            torch._inductor.cudagraph_trees.reset_cudagraph_trees()
+            gc.collect()
+            self.assertIsNone(graph_pool())
 
         @onlyCUDA
         def test_managed_mempool_outlives_manager(self):
@@ -734,7 +781,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
                 manager = self.get_manager()
                 if managed:
                     self.assertIsNotNone(manager)
-                    self.assertIn(pool.cudagraph_pool.id, manager.external_pools)
+                    self.assertIn(pool.cudagraph_pool, manager.external_pools.values())
                     self.assertEqual(manager.path_state, ExecutionState.EXECUTION)
                 else:
                     self.assertIsNone(manager)
@@ -769,7 +816,9 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
             self.assertEqual(other_pools, [{}])
             self.assertEqual(len(errors), 1)
             self.assertIn("from a single thread only", errors[0])
-            self.assertIn(pool.cudagraph_pool.id, self.get_manager().external_pools)
+            self.assertIn(
+                pool.cudagraph_pool, self.get_manager().external_pools.values()
+            )
 
         def test_run_simple(self, device):
             def foo(x):

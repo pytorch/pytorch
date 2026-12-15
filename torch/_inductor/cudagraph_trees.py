@@ -513,14 +513,13 @@ def cudagraphify_impl(
         new_static_input_idxs = remove_unaligned_input_idxs(inputs, static_input_idxs)
         copy_misaligned_inputs(inputs, check_input_idxs)
 
-        # Post-compile only keeps cudagraphs for localization pools, and Dynamo
-        # guards on the pool types.
-        mempools = [
-            cast(_LocalizationMemPool, get_external_object_by_index(i))
-            for i in mempool_indices
-        ]
         fn, out = cudagraphify(
-            model, inputs, new_static_input_idxs, *args, mempools=mempools, **kwargs
+            model,
+            inputs,
+            new_static_input_idxs,
+            *args,
+            mempool_indices=mempool_indices,
+            **kwargs,
         )
         # cudagraph will already clones input locally, no need to copy back
         mutated_input_idxs: OrderedSet[int] = OrderedSet()
@@ -575,7 +574,7 @@ def cudagraphify(
     cudagraph_managed_input_rerecord_action: Literal["copy", "skip"] | None = None,
     cudagraph_initial_mempool_allocation_gb: float | None = None,
     compile_id: CompileId | None = None,
-    mempools: Sequence[_LocalizationMemPool] = (),
+    mempool_indices: Sequence[int] = (),
 ) -> tuple[ModelType, OutputType]:
     if is_backward and is_inference:
         raise AssertionError("expected not (is_backward and is_inference)")
@@ -612,7 +611,7 @@ def cudagraphify(
         compile_id,
         cudagraph_managed_input_rerecord_limit,
         cudagraph_managed_input_rerecord_action,
-        mempools,
+        mempool_indices,
     )
 
 
@@ -741,7 +740,9 @@ def _use_cuda_memory_pool_manager(
 
 
 @contextlib.contextmanager
-def _update_current_stream_external_object() -> Generator[None, None, None]:
+def _update_current_stream_external_object(
+    mempool_indices: Sequence[int],
+) -> Generator[None, None, None]:
     """Update the external object registry so custom ops see the capture stream.
 
     During cudagraph recording/warmup the current stream differs from the
@@ -756,11 +757,7 @@ def _update_current_stream_external_object() -> Generator[None, None, None]:
     set_external_object_by_index(
         CURRENT_STREAM_INDEX, torch.accelerator.current_stream()
     )
-    swapped = [
-        (i, ref)
-        for i, ref in enumerate(index_to_external_object_weakref)
-        if isinstance(ref(), _LocalizationMemPool)
-    ]
+    swapped = [(i, index_to_external_object_weakref[i]) for i in mempool_indices]
     for i, ref in swapped:
         pool = cast(_LocalizationMemPool, ref())
         index_to_external_object_weakref[i] = weakref.ref[object](pool.cudagraph_pool)
@@ -852,6 +849,7 @@ class CUDAWarmupNode:
         return collect_path_user_visible_storage_groups(tuple(self._path_from_root))
 
     def run(self, new_inputs: Any) -> OutputType:
+        """Run warmup once and track outputs allocated in the managed pools."""
         if self.has_run:
             raise AssertionError("Wrapped function should never be run twice")
 
@@ -884,7 +882,9 @@ class CUDAWarmupNode:
                 self.device_index, self.cuda_graphs_pool, self.stream
             ),
             # NB: must go after _use_cuda_memory_pool_manager which switches the stream
-            _update_current_stream_external_object(),
+            _update_current_stream_external_object(
+                self.wrapped_function.mempool_indices
+            ),
             graph_interface.warmup_execution_context(),
             get_history_recording(),
         ):
@@ -1588,7 +1588,9 @@ class CUDAGraphNode:
                     self.device, self.cuda_graphs_pool, self.stream
                 ),
                 # NB: must go after _use_cuda_memory_pool_manager which switches the stream
-                _update_current_stream_external_object(),
+                _update_current_stream_external_object(
+                    self.wrapped_function.mempool_indices
+                ),
                 graph_interface.warmup_execution_context(),
                 get_history_recording(),
             ):
@@ -1637,7 +1639,9 @@ class CUDAGraphNode:
                 mode=tree_backend.GraphTreeCaptureMode.MODEL,
             ),
             # NB: must go after graph capture switches the stream
-            _update_current_stream_external_object(),
+            _update_current_stream_external_object(
+                self.wrapped_function.mempool_indices
+            ),
             graph_interface.capture_execution_context(),
             get_history_recording(),
         ):
@@ -2539,9 +2543,8 @@ class CUDAGraphTreeManager:
         # shared by all this manager's nodes; see _LivenessCheckState
         self.liveness_check_state = _LivenessCheckState()
 
-        # The localization pool of each cudagraph_pool id the graphs of this manager
-        # allocate from. Holding the pool keeps it alive while nodes reference the id.
-        self.external_pools: dict[tuple[int, int], _LocalizationMemPool] = {}
+        # One graph pool per locality domain, independent of eager scratch pools.
+        self.external_pools: dict[int | None, torch.cuda.MemPool] = {}
 
         # NB: cuda caching allocator will remember the stream a segment is allocated to
         # and only allocate that segment to the same stream. we need to use a single stream
@@ -2824,6 +2827,7 @@ class CUDAGraphTreeManager:
             or self.in_warmup
             or config.triton.force_cudagraphs_warmup
         ):
+            self._bind_mempools(function_id)
             # If we are in the middle of executing cuda graphs, then we need to checkpoint memory state.
             # Both Recording and Warmup will be reflected in the allocator and don't need changes
             if self.path_state == ExecutionState.EXECUTION:
@@ -2948,6 +2952,8 @@ class CUDAGraphTreeManager:
             # at this point, we necessarily will do a new recording
             self.debug_fail_counter += 1
 
+        self._bind_mempools(function_id)
+        if not self.in_recording:
             self.try_end_curr_execution()
             if self.current_node is not None:
                 self.apply_checkpoint_execution_state_in_allocator()
@@ -2955,6 +2961,16 @@ class CUDAGraphTreeManager:
         # now, we are in a recording state !
         with graph_capture_lock:
             return self.record_function(new_inputs, function_id)
+
+    def _bind_mempools(self, function_id: FunctionID) -> None:
+        # Warmup and recording may see different models. Bind before restoring
+        # the allocator checkpoint. Replay only uses recorded addresses.
+        for i in self.ids_to_funcs[function_id].mempool_indices:
+            pool = cast(_LocalizationMemPool, get_external_object_by_index(i))
+            pool._bind_to_manager(self)
+
+    def _external_pool_ids(self) -> list[tuple[int, int]]:
+        return [pool.id for pool in self.external_pools.values()]
 
     def shutdown(self) -> None:
         """
@@ -3012,7 +3028,7 @@ class CUDAGraphTreeManager:
                 self.liveness_check_state,
                 self.borrow_state,
                 self._get_demoted_cudagraph_managed_idxs(function_id),
-                list(self.external_pools),
+                self._external_pool_ids(),
             )
             if self.current_node is None:
                 self.roots[function_id].append(node)
@@ -3064,7 +3080,7 @@ class CUDAGraphTreeManager:
             self.stream,
             already_warm,
             self.new_warmup_node_id(),
-            list(self.external_pools),
+            self._external_pool_ids(),
         )
         self.current_node = node
         self.path_state = ExecutionState.WARMUP
@@ -3102,30 +3118,11 @@ class CUDAGraphTreeManager:
         compile_id: CompileId | None,
         cudagraph_managed_input_rerecord_limit: int,
         cudagraph_managed_input_rerecord_action: Literal["copy", "skip"],
-        mempools: Sequence[_LocalizationMemPool],
+        mempool_indices: Sequence[int],
     ) -> tuple[
         ModelType,
         OutputType,
     ]:
-        for pool in mempools:
-            pool_id = pool.cudagraph_pool.id
-            if pool_id in self.external_pools:
-                continue
-            previous = pool.tree_manager
-            owner = previous() if previous is not None else None
-            if owner is not None and owner is not self and owner.graph is not None:
-                raise RuntimeError(
-                    "A localization MemPool is already used by the CUDA graphs of "
-                    "another thread. torch.cuda.localize supports running a "
-                    "localized model's CUDA graphs from a single thread only."
-                )
-            if previous is not None:
-                # Live outputs of a previous manager stay in the old pool, which the
-                # allocator frees once they die; this manager records into a new one.
-                pool._renew_cudagraph_pool()
-                pool_id = pool.cudagraph_pool.id
-            pool.tree_manager = weakref.ref(self)
-            self.external_pools[pool_id] = pool
         id = self.new_func_id()
         if mode == CompilationMode.BACKWARD:
             user_visible_output_idxs = ()
@@ -3149,6 +3146,7 @@ class CUDAGraphTreeManager:
             cudagraph_managed_input_rerecord_action,
             kernel_free_cudagraph,
             user_visible_output_idxs_set,
+            mempool_indices,
         )
         self.id_to_mode[id] = mode
         self.id_to_compile_id[id] = compile_id
@@ -3598,7 +3596,7 @@ class CUDAGraphTreeManager:
         if config.triton.slow_path_cudagraph_asserts:
             check_memory_pool(
                 self.device_index,
-                [self.cuda_graphs_thread_pool, *self.external_pools],
+                [self.cuda_graphs_thread_pool, *self._external_pool_ids()],
                 live_storages_wrappers,
             )
             for wrapper in live_storages_wrappers:

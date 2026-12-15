@@ -138,11 +138,7 @@ class _LocalizationPools:
         # Native pools bind to the current device, independently of the allocator.
         with torch.cuda.device(ctx.device):
             self.mempools = tuple(
-                _LocalizationMemPool(
-                    LocalizedAllocator(i, device=ctx.device).allocator(),
-                    LocalizedAllocator(i, device=ctx.device).allocator(),
-                )
-                for i in range(ctx.num_partitions)
+                _LocalizationMemPool(i) for i in range(ctx.num_partitions)
             )
             self.weight_pools = tuple(
                 MemPool(LocalizedAllocator(i, device=ctx.device).allocator())

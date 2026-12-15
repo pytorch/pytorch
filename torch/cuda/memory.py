@@ -10,6 +10,7 @@ import pickle
 import sys
 import threading
 import warnings
+import weakref
 from collections.abc import Callable
 from inspect import signature
 from typing import Any, Literal, TYPE_CHECKING
@@ -32,8 +33,7 @@ from .green_contexts import get_num_locality_domains, is_localization_supported
 
 
 if TYPE_CHECKING:
-    import weakref
-
+    from torch._inductor.cudagraph_trees import CUDAGraphTreeManager
     from torch.types import Device
 
 
@@ -1844,32 +1844,44 @@ class LocalizedAllocator(_CUDAAllocator):
 class _LocalizationMemPool(MemPool):
     r"""Pool for the branch outputs of :func:`torch.cuda.localize` code.
 
-    A plain MemPool in a compiled region disables CUDA graphs. For this pool,
-    CUDA Graph Trees instead route the allocations of their warmups and
-    recordings to ``cudagraph_pool`` and manage it like their private pool. A
-    replay writes to the blocks a recording allocated while the allocator holds
-    them as free, so nothing else may allocate from ``cudagraph_pool``; every
-    other execution, eager or compiled, uses this pool itself.
-
-    ``tree_manager`` is the one tree manager that manages ``cudagraph_pool``. A
-    manager that takes over a pool replaces ``cudagraph_pool`` with a fresh one,
-    so it never holds blocks of an earlier manager.
+    Outside CUDA Graph Trees, each localization uses its own scratch pool.
+    During warmup and recording, all scratch pools in one locality domain
+    resolve to the same graph pool owned by the device's tree manager.
+    Replay uses the recorded addresses without allocating from either pool.
     """
 
-    def __init__(
-        self,
-        allocator: _cuda_CUDAAllocator | None = None,
-        cudagraph_allocator: _cuda_CUDAAllocator | None = None,
-    ) -> None:
-        super().__init__(allocator)
+    def __init__(self, domain: int | None = None) -> None:
         self._device = torch.cuda.current_device()
-        self._cudagraph_allocator = cudagraph_allocator
-        self.cudagraph_pool = MemPool(cudagraph_allocator)
-        self.tree_manager: weakref.ReferenceType[Any] | None = None
+        self._domain = domain
+        self._domain_allocator = (
+            LocalizedAllocator(domain).allocator() if domain is not None else None
+        )
+        super().__init__(self._domain_allocator)
+        self.tree_manager: weakref.ReferenceType[CUDAGraphTreeManager] | None = None
 
-    def _renew_cudagraph_pool(self) -> None:
-        with torch.cuda.device(self._device):
-            self.cudagraph_pool = MemPool(self._cudagraph_allocator)
+    def _bind_to_manager(self, manager: "CUDAGraphTreeManager") -> None:
+        owner = self.tree_manager() if self.tree_manager is not None else None
+        if owner is manager:
+            return
+        if owner is not None and owner.graph is not None:
+            raise RuntimeError(
+                "A localization MemPool is already used by the CUDA graphs of "
+                "another thread. torch.cuda.localize supports running a "
+                "localized model's CUDA graphs from a single thread only."
+            )
+        if manager.device_index != self._device:
+            raise RuntimeError("Localization pool and CUDA graph devices must match")
+        if self._domain not in manager.external_pools:
+            with torch.cuda.device(self._device):
+                manager.external_pools[self._domain] = MemPool(self._domain_allocator)
+        self.tree_manager = weakref.ref(manager)
+
+    @property
+    def cudagraph_pool(self) -> MemPool:
+        owner = self.tree_manager() if self.tree_manager is not None else None
+        if owner is None:
+            raise RuntimeError("No CUDA graph manager for localization pool")
+        return owner.external_pools[self._domain]
 
 
 class HostMemPool(_HostMemPool):

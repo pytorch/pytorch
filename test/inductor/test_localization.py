@@ -1306,6 +1306,53 @@ class TestLocalizationCudagraphs(TestCase):
 
     @_requires_green_contexts
     @torch.inference_mode()
+    @inductor_config.patch({"triton.slow_path_cudagraph_asserts": True})
+    @parametrize("out_features", (128, 256))
+    def test_models_share_graph_pools_by_domain(self, device, out_features):
+        from torch._inductor.cudagraph_trees import get_manager
+
+        a = nn.Linear(128, 128, device=device)
+        b = nn.Linear(128, out_features, device=device)
+        inputs = [torch.randn(8, 128, device=device) for _ in range(8)]
+        refs = [(a if i % 2 == 0 else b)(x) for i, x in enumerate(inputs)]
+        torch.cuda.localize(a)
+        torch.cuda.localize(b)
+        fa = torch.compile(a, mode="reduce-overhead", fullgraph=True)
+        fb = torch.compile(b, mode="reduce-overhead", fullgraph=True)
+        # With matching shapes, the first capture can use a different model
+        # from warmup even though they share the compiled callable.
+        for i, (x, ref) in enumerate(zip(inputs, refs)):
+            torch.compiler.cudagraph_mark_step_begin()
+            fn = fa if i % 2 == 0 else fb
+            self.assertEqual(fn(x), ref, rtol=1e-4, atol=1e-5)
+        index = inputs[0].device.index
+        self._assert_localized_replay(index)
+        manager = get_manager(index, create_if_none_exists=False)
+        self.assertEqual(set(manager.external_pools), {0, 1})
+        for domain, pool in manager.external_pools.items():
+            pa = a.weight._pools.mempools[domain]
+            pb = b.weight._pools.mempools[domain]
+            self.assertIsNot(pa, pb)
+            self.assertIs(pa.cudagraph_pool, pool)
+            self.assertIs(pb.cudagraph_pool, pool)
+
+    @_requires_green_contexts
+    @torch.inference_mode()
+    def test_localized_non_current_device(self, device):
+        if torch.cuda.device_count() < 2:
+            self.skipTest("requires a second CUDA device")
+        model = nn.Linear(128, 128, device=device)
+        inputs = [torch.randn(8, 128, device=device) for _ in range(4)]
+        refs = [model(x) for x in inputs]
+        torch.cuda.localize(model)
+        with torch.cuda.device(1 if inputs[0].device.index == 0 else 0):
+            compiled = torch.compile(model, mode="reduce-overhead", fullgraph=True)
+            for x, ref in zip(inputs, refs):
+                torch.compiler.cudagraph_mark_step_begin()
+                self.assertEqual(compiled(x), ref, rtol=1e-4, atol=1e-5)
+
+    @_requires_green_contexts
+    @torch.inference_mode()
     @parametrize("compiled", (False, True))
     def test_different_caller_streams(self, device, compiled):
         model = nn.Linear(8, 8, bias=False, device=device)

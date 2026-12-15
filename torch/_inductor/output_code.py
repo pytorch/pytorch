@@ -297,6 +297,12 @@ def _get_mempool_cudagraph_fail_reason(compiled_graph: CompiledFxGraph) -> str |
             # Not compiled within its trace, e.g. a lazily compiled backward.
             pools = []
         if pools and all(isinstance(p, _LocalizationMemPool) for p in pools):
+            # Capture replaces only CURRENT_STREAM_INDEX. A non-current device's
+            # caller stream has a separate binding, leaving branch work uncaptured.
+            if compiled_graph.device_index() != torch.cuda.current_device():
+                return format_default_skip_message(
+                    "localization on a non-current CUDA device"
+                )
             return None
     return format_default_skip_message(
         "user CUDA MemPool contexts are not compatible with CUDA graphs"
