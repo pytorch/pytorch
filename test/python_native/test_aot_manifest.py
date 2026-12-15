@@ -1,9 +1,12 @@
 # Owner(s): ["module: dsl-native-ops"]
-"""Tests for the native-AOT runtime layer in torch/_native: coverage checks
-(aot_manifest.covers/get_coverage), the Context switch and its interaction with
-python_native.<dsl>.disabled(), and _native_aot_embedded() with its env opt-out.
+"""Tests for native-AOT runtime support in torch._native: manifest coverage and
+routing, embedded-architecture availability, the AOT Context switch and its
+interaction with python_native.<dsl>.disabled(), and _native_aot_embedded() with
+its environment opt-out.
 
-None of these need the AOT kernel library or a GPU.
+These tests do not require the AOT kernel library. Most run without an accelerator;
+the lazy-import check is accelerator-gated and verifies that importing torch does
+not initialize the device.
 """
 
 import os
@@ -15,8 +18,12 @@ import unittest.mock as mock
 
 import torch
 from torch._native import aot_manifest
+from torch.testing._internal.common_device_type import (
+    instantiate_device_type_tests,
+    onlyAccelerator,
+)
 from torch.testing._internal.common_utils import (
-    add_skip_condition,
+    HardwareClassification,
     instantiate_parametrized_tests,
     parametrize,
     run_tests,
@@ -389,11 +396,17 @@ class TestEmbedDetection(TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertIn("OPT_OUT_OK", proc.stdout)
 
-    def test_import_does_not_initialize_cuda(self):
-        if not torch.cuda.is_available():
-            self.skipTest("CUDA required")
+
+class TestEmbedDetectionDevice(TestCase):
+    hw_classification = HardwareClassification.ACCELERATOR
+
+    @onlyAccelerator
+    def test_import_does_not_initialize(self, device):
+        device_type = torch.device(device).type
         code = (
-            "import torch\nassert not torch.cuda.is_initialized()\nprint('LAZY_OK')\n"
+            "import torch\n"
+            f"assert not torch.{device_type}.is_initialized()\n"
+            "print('LAZY_OK')\n"
         )
         proc = subprocess.run(
             [sys.executable, "-c", code], capture_output=True, text=True, timeout=600
@@ -401,15 +414,9 @@ class TestEmbedDetection(TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertIn("LAZY_OK", proc.stdout)
 
-    add_skip_condition(
-        test_import_does_not_initialize_cuda,
-        lambda cls: not torch.cuda.is_available(),
-        "CUDA required",
-    )
-
 
 instantiate_parametrized_tests(TestEmbeddedCoverage)
-
+instantiate_device_type_tests(TestEmbedDetectionDevice, globals(), allow_xpu=True)
 
 if __name__ == "__main__":
     run_tests()

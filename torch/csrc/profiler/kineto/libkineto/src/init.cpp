@@ -55,7 +55,7 @@ static bool shouldPreloadCuptiInstrumentation() {
 using namespace KINETO_NAMESPACE;
 extern "C" {
 
-void libkineto_init(bool cpuOnly, [[maybe_unused]] bool logOnError) {
+void libkineto_register(bool cpuOnly) {
   // Start with initializing the log level
   const char* logLevelEnv = getenv("KINETO_LOG_LEVEL");
   if (logLevelEnv) {
@@ -118,10 +118,13 @@ void libkineto_init(bool cpuOnly, [[maybe_unused]] bool logOnError) {
     }
 #endif // HAS_XPUPTI
   }
+}
 
+void libkineto_init(bool cpuOnly, [[maybe_unused]] bool logOnError) {
+  libkineto_register(cpuOnly);
 #if __linux__
   if (libkineto::isDaemonEnvVarSet()) {
-    api.initProfilerIfRegistered();
+    libkineto::api().initProfilerIfRegistered();
     VLOG(0) << "libkineto profilers activated";
   }
 #endif
