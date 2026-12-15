@@ -477,6 +477,63 @@ class TestFakeDistributedSingleProc(torch._dynamo.test_case.TestCase):
             DDP._active_ddp_module = None
 
     @patch.object(config, "optimize_ddp", True)
+    @torch._functorch.config.patch(donated_buffer=True)
+    def test_ddp_optimizer_donated_buffer_mixed_eager_lazy(self):
+        # A backward that saves symints is compiled eagerly at forward-compile time
+        # and never joins the lazy reverse-order countdown used to select fw_metadata.
+        # A later lazy backward must still bind its OWN forward's metadata; otherwise it
+        # picks up another subgraph's bw_donated_idxs, marks parameters as donated buffers,
+        # and overwrites them in place during backward (before any optimizer step).
+        from torch._inductor.compile_fx import compile_fx
+
+        class Model(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.b0 = nn.Sequential(
+                    *[nn.Linear(64, 64, bias=False) for _ in range(3)]
+                )
+                self.lin = nn.Sequential(
+                    *[nn.Linear(64, 64, bias=False) for _ in range(2)]
+                )
+                self.P1 = nn.Parameter(torch.randn(64, 64))
+                self.P2 = nn.Parameter(torch.randn(64, 64))
+                self.P3 = nn.Parameter(torch.randn(64, 64))
+                self.b2 = nn.Linear(64, 64, bias=False)
+
+            def forward(self, x, sizes):
+                n = sizes.size(0)
+                for m in self.b0:
+                    x = m(x).relu()
+                for m in self.lin:
+                    x = m(x).relu()
+                x = x * self.P1 + self.P2
+                x = x.relu() * self.P3
+                x = x[:n]  # saves a symint: last bucket backward compiles eagerly
+                x = self.b2(x).relu()
+                return x
+
+        model = Model()
+        ddp = FakeDDP(model)
+        opt = DDPOptimizer(
+            bucket_bytes_cap=90000,
+            backend_compile_fn=compile_fx,
+            first_bucket_cap=17000,
+        )
+
+        @torch.compile(backend=opt.compile_fn)
+        def f(x, sizes):
+            return ddp(x, sizes)
+
+        x = torch.randn(64, 64)
+        sizes = torch.empty(64)
+        torch._dynamo.mark_dynamic(sizes, 0)
+        before = {n: p.detach().clone() for n, p in model.named_parameters()}
+        out = f(x, sizes)
+        out.backward(torch.ones_like(out))
+        for n, p in model.named_parameters():
+            self.assertEqual(before[n], p.detach())
+
+    @patch.object(config, "optimize_ddp", True)
     def test_ddp_optimizer_fakify_first_call_scoping(self):
         import gc
         import inspect
