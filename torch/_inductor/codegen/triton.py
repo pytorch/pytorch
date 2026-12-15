@@ -8951,6 +8951,17 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         }
         if self.compile_on_first_launch:
             inductor_meta["compile_on_first_launch"] = True
+            # Its first launch compiles it after torch.compile's options= have stopped
+            # applying, so record the settings that compile reads from the config, as
+            # they are now: those AsyncCompile.triton passes to a compile worker, and
+            # whether to use the CUDA toolkit's libdevice.
+            inductor_meta["first_launch_config"] = {
+                "use_static_triton_launcher": config.use_static_triton_launcher,
+                "use_pytorch_libdevice": (
+                    config.eager_numerics.use_pytorch_libdevice
+                    or config.emulate_precision_casts
+                ),
+            }
 
         # Triton compiler includes equal_to_1 args into constants even
         # when they are not constexpr. otherwise there may be a segfault

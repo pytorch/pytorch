@@ -2558,9 +2558,10 @@ class PythonWrapperCodegen(CodeGen):
         self.kernel_autotune_defs = IndentedBuffer()
         self.kernel_autotune_calls = IndentedBuffer()
         self.subgraph_definitions = IndentedBuffer()
-        # Each module-level Triton kernel's (name in source, source), which
-        # AsyncCompile compiles it from; see PyCodeCache.load_by_key_path.
-        self.kernel_sources: dict[str, tuple[str, str]] = {}
+        # Each module-level Triton kernel's (name in source, source,
+        # compile_on_first_launch), which AsyncCompile builds it from; see
+        # PyCodeCache.load_by_key_path.
+        self.kernel_sources: dict[str, tuple[str, str, bool]] = {}
         # Cache keys of the kernel modules whose benchmark harness
         # emit_triton_kernel_definition cut from the module-level kernel.
         self.kernel_harness_modules: list[str] = []
@@ -4953,11 +4954,14 @@ class PythonWrapperCodegen(CodeGen):
         # can start on it now, as it does for a string kernel. It gets the source the
         # string form would have compiled, so both forms share every compile cache.
         # The int64 version of a dual kernel (compile_on_first_launch) is not sent to
-        # the compile pool and gets no kernel_sources entry, which would make its def use
-        # the pool's compiled kernel when the module loads. Its def builds the kernel
-        # uncompiled, and its first launch compiles it.
-        if not compile_on_first_launch:
-            self.kernel_sources[kernel_name] = (subs_name, src_code)
+        # the compile pool: when the module loads, AsyncCompile builds it uncompiled
+        # from its kernel_sources entry, as in the string form, and its first launch
+        # compiles it.
+        self.kernel_sources[kernel_name] = (
+            subs_name,
+            src_code,
+            compile_on_first_launch,
+        )
         kernel_key = get_hash(src_code.strip())
         kernel_file = f"{kernel_key}.py"
         if (
