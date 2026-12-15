@@ -45,8 +45,10 @@ from __future__ import annotations
 import gzip
 import importlib.metadata
 import json
+import pickle
 import threading
 import warnings
+from collections import defaultdict
 from collections.abc import Mapping
 from contextlib import contextmanager
 from logging import getLogger
@@ -56,13 +58,10 @@ from typing_extensions import deprecated
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Iterator
+    from pathlib import Path
 
 import torch
-from torch.cuda._utils import (
-    _check_cuda_bindings,
-    _check_cuda_bindings_driver,
-    _HAS_CUDA_BINDINGS,
-)
+from torch.cuda._utils import _check_cuda_bindings, _HAS_CUDA_BINDINGS
 
 
 try:
@@ -290,6 +289,9 @@ def _probe_tools_id() -> bool:
     err, *_ = _cuda_runtime.cudaGraphNodeGetToolsId(
         0
     )  # pyrefly: ignore[missing-attribute]
+    # The failed call is also left as the last error of the libcudart PyTorch shares,
+    # where PyTorch's next error check would report it as its own.
+    _cuda_runtime.cudaGetLastError()  # pyrefly: ignore[missing-attribute]
     if (
         err
         not in (
@@ -394,6 +396,21 @@ def _get_capture_state(stream: Any) -> _CaptureState | None:
     return graph, list(_deps[:_num_deps])
 
 
+def _get_graph_nodes(graph: Any) -> list[Any]:
+    """Return all nodes of the graph (not those of child or conditional graphs)."""
+    _, num_nodes = _check_cuda_bindings(
+        _cuda_runtime.cudaGraphGetNodes(  # pyrefly: ignore[missing-attribute]
+            graph, numNodes=0
+        )
+    )
+    nodes, _ = _check_cuda_bindings(
+        _cuda_runtime.cudaGraphGetNodes(  # pyrefly: ignore[missing-attribute]
+            graph, numNodes=num_nodes
+        )
+    )
+    return nodes
+
+
 def _get_root_nodes(graph: Any) -> list[Any]:
     """Return the current root nodes for the graph."""
     _, num_roots = _check_cuda_bindings(
@@ -435,7 +452,7 @@ def _get_node_type(node: Any) -> Any:
     for valid nodes whose driver type is ``CU_GRAPH_NODE_TYPE_BATCH_MEM_OP``.
     Query via the driver API instead.
     """
-    return _check_cuda_bindings_driver(
+    return _check_cuda_bindings(
         _cuda_driver.cuGraphNodeGetType(node)  # pyrefly: ignore[missing-attribute]
     )
 
@@ -491,11 +508,9 @@ _GRAPH_ANNOTATIONS: dict[int, _GraphAnnotations] = {}
 _REGISTRY_LOCK = threading.RLock()
 
 
-def note_sourceless_node(tools_id: int) -> None:
-    """Record that this node's type carries no source node id, so a source-keyed capture
-    still aliases it into exec space. Called by whichever backend discovered the node (it
-    has the node type in hand; the registry does not). Not a public API."""
-    if not source_keyed():
+def note_sourceless_node(tools_id: int, node_type: Any) -> None:
+    """Record an exec-alias candidate for a source-keyed capture."""
+    if not source_keyed() or node_type_has_source_id(node_type):
         return
     with _REGISTRY_LOCK:
         graph = _GRAPH_ANNOTATIONS.setdefault(tools_id >> 32, _GraphAnnotations())
@@ -538,6 +553,27 @@ def annotation_for(tools_id: int) -> dict[str, Any] | None:
         return None if graph is None else graph.annotations.get(tools_id & 0xFFFFFFFF)
 
 
+def transfer_node_annotation(old_tools_id: int, new_tools_id: int) -> None:
+    """Move what is recorded for one capture-graph node to another node of the same
+    graph. Used when a capture-end hook replaces a node (``rewrite_small_memsets`` in
+    ``torch.cuda.graphs``) so a ``mark_kernels`` annotation follows the work. Pending
+    scope ids are rewritten too, for captures that resolve after the pass. Not a public
+    API."""
+    with _REGISTRY_LOCK:
+        for _annotation, tools_ids in _pending_scopes:
+            for i, tools_id in enumerate(tools_ids):
+                if tools_id == old_tools_id:
+                    tools_ids[i] = new_tools_id
+        graph = _GRAPH_ANNOTATIONS.get(old_tools_id >> 32)
+        if graph is None:
+            return
+        old_node, new_node = old_tools_id & 0xFFFFFFFF, new_tools_id & 0xFFFFFFFF
+        if old_node in graph.annotations:
+            graph.annotations[new_node] = graph.annotations.pop(old_node)
+        if old_node in graph.py_stacks:
+            graph.py_stacks[new_node] = graph.py_stacks.pop(old_node)
+
+
 # Node types we annotate (kernels, memcpys, memcpy batches, memsets, batch mem ops, event
 # record/wait nodes, and host nodes), as driver node-type enums. Event and host
 # nodes are stream-ordered but do not occupy the device; annotating them lets the
@@ -578,37 +614,33 @@ def _get_annotatable_types() -> set[Any]:
 # absent, so reading the enum at import time would break `import torch`.
 _NESTED_GRAPH_TYPES: set[Any] | None = None
 
-# Node types CUPTI reports with no sourceGraphNodeId, so a consumer can only ever name them
-# by their exec node id (see records.SOURCE_GRAPH_NODE_FIELD). MEMCPY is here because a
-# graph memcpy node surfaces as either the MEMCPY or the MEMCPY2 (peer-to-peer) activity
-# kind depending on where its endpoints live, and only MEMCPY2 lacks the field -- the graph
-# node type cannot tell the two apart, so both get the alias and the non-P2P case just
-# carries a duplicate key. Memcpy batches can also emit MEMCPY2 records.
-# Lazily initialized like the sets above.
-_SOURCELESS_NODE_TYPES: set[Any] | None = None
-
-
-def _get_sourceless_node_types() -> set[Any]:
-    global _SOURCELESS_NODE_TYPES
-    if _SOURCELESS_NODE_TYPES is None:
-        node_types = _cuda_driver.CUgraphNodeType  # pyrefly: ignore[missing-attribute]
-        sourceless = {
-            node_types.CU_GRAPH_NODE_TYPE_HOST,
-            node_types.CU_GRAPH_NODE_TYPE_MEMCPY,
-        }
-        memcpy_batch = getattr(node_types, "CU_GRAPH_NODE_TYPE_MEMCPY_BATCH", None)
-        if memcpy_batch is not None:
-            sourceless.add(memcpy_batch)
-        _SOURCELESS_NODE_TYPES = sourceless
-    return _SOURCELESS_NODE_TYPES
-
 
 def node_type_has_source_id(node_type: Any) -> bool:
-    """Whether CUPTI reports a source (capture-graph) node id for this node type, i.e.
-    whether an annotation kept on the capture graph can name it. The driver enums are int
-    subclasses, so this takes the runtime enum the walk has or the plain int CUPTI reports
-    just as well. Not a public API."""
-    return node_type not in _get_sourceless_node_types()
+    """Whether all activity kinds a node can emit carry a capture-graph node ID."""
+    node_types = _cuda_driver.CUgraphNodeType  # pyrefly: ignore[missing-attribute]
+    is_memcpy = node_type in (
+        node_types.CU_GRAPH_NODE_TYPE_MEMCPY,
+        getattr(node_types, "CU_GRAPH_NODE_TYPE_MEMCPY_BATCH", None),
+    )
+    if not is_memcpy and node_type != node_types.CU_GRAPH_NODE_TYPE_HOST:
+        return True
+
+    try:
+        from cupti.cupti import ActivityKind  # pyrefly: ignore[missing-import]
+
+        from torch.profiler._cuspy.records import SOURCE_GRAPH_NODE_FIELD
+    except ImportError:
+        # The edge-walk backend also works without the CUPTI field catalog.
+        return False
+
+    # A copy node can emit either MEMCPY or MEMCPY2. Keep the exec alias
+    # if either kind lacks the field. CUPTI 13.5.1 adds it to MEMCPY2.
+    if is_memcpy:
+        return (
+            ActivityKind.MEMCPY in SOURCE_GRAPH_NODE_FIELD
+            and ActivityKind.MEMCPY2 in SOURCE_GRAPH_NODE_FIELD
+        )
+    return ActivityKind.GRAPH_HOST_NODE in SOURCE_GRAPH_NODE_FIELD
 
 
 def _get_nested_graph_types() -> set[Any]:
@@ -745,8 +777,7 @@ def _end_kernel_scope(scope: _KernelScope) -> list[int]:
                 node
             )
         )
-        if not node_type_has_source_id(node_type):
-            note_sourceless_node(tools_id)
+        note_sourceless_node(tools_id, node_type)
         tools_ids.append(tools_id)
 
     if nested_seen:
@@ -1145,10 +1176,9 @@ def alias_sourceless_to_exec_graph(
 
     The counterpart of :func:`remap_to_exec_graph` for a capture that chose
     ``annotation_config={"key_by": "source"}``: its annotations stay on the capture graph,
-    but host and (peer-to-peer) memcpy nodes are reported by CUPTI without a source node
-    id, so a consumer can only name them by their exec node id. Those entries -- and only
-    those -- are copied to the exec key, leaving the capture key in place: the two keys
-    share one annotation dict, so a later merge into either is seen through both.
+    but activity kinds without a source node ID need an exec key. This includes host nodes
+    and, before CUPTI 13.5.1, peer-to-peer copies. The copy shares the annotation dict with
+    the capture key, so a later merge into either is seen through both.
 
     Each instantiate() mints a fresh exec id, so the previous instantiate's aliases are
     dropped first rather than left behind. Returns the exec graph id the aliases are under
@@ -1361,6 +1391,16 @@ def _reset_kernel_annotations() -> None:
     _pending_scopes.clear()
 
 
+def save_kernel_annotations(path: str | Path) -> None:
+    """Save the current kernel annotations to a pickle file.
+
+    Load it with ``pickle.load`` and pass the result to
+    ``prof.export_chrome_trace(path, cuda_graph_annotations=...)``.
+    """
+    with open(path, "wb") as f:
+        pickle.dump(dict(get_kernel_annotations()), f)
+
+
 @deprecated(
     "`torch.cuda.graph_annotations.clear_kernel_annotations` is deprecated. The registry "
     "bounds itself: annotations are rekeyed to the exec graph on instantiate and dropped "
@@ -1398,6 +1438,69 @@ def remove_kernel_annotations(graph_ids: Iterable[int]) -> None:
     with _REGISTRY_LOCK:
         for graph_id in graph_ids:
             _GRAPH_ANNOTATIONS.pop(graph_id, None)
+
+
+def register_fqn_annotation_hooks(
+    model: torch.nn.Module,
+) -> list[Any]:
+    """Register forward hooks that annotate CUDA graph kernels with module FQNs.
+
+    For use with standalone CUDA graphs (without Inductor).  Each module's
+    forward pass is wrapped with ``mark_kernels({"module_name": fqn})`` during
+    graph capture so that kernel nodes are annotated with their layer name.
+    The FQN is stored under ``"module_name"`` rather than ``"name"`` so that a
+    user's own ``mark_kernels("...")`` scope nested inside a module does not
+    overwrite it.  Nested modules produce overlapping scopes;
+    ``resolve_pending_annotations`` picks the innermost annotation for each
+    kernel node.
+
+    The FQN format matches the Inductor convention: ``L.<module_path>`` where
+    the root module is ``L`` and submodules use dotted paths, e.g.
+    ``L.networks.0.conv``.
+
+    Must be called before ``torch.cuda.graph()`` capture.  Remove the returned
+    hook handles after capture.
+
+    Args:
+        model: The ``nn.Module`` to annotate.
+
+    Returns:
+        The hook handles; call ``h.remove()`` on each after capture.
+
+    Example::
+
+        from torch.cuda._graph_annotations import register_fqn_annotation_hooks
+
+        handles = register_fqn_annotation_hooks(model)
+
+        g = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(g, enable_annotations=True):
+            output = model(x)
+
+        for h in handles:
+            h.remove()
+    """
+    # Stack per module to handle re-entrant calls (e.g. same module used twice).
+    active_cms: dict[int, list[Any]] = defaultdict(list)
+    handles: list[Any] = []
+
+    for name, module in model.named_modules():
+        fqn = f"L.{name}" if name else "L"
+
+        def pre_hook(mod: Any, _input: Any, fqn: str = fqn) -> None:
+            cm = mark_kernels({"module_name": fqn})
+            active_cms[id(mod)].append(cm)
+            cm.__enter__()
+
+        def post_hook(mod: Any, _input: Any, _output: Any) -> None:
+            stack = active_cms.get(id(mod))
+            if stack:
+                cm = stack.pop()
+                cm.__exit__(None, None, None)
+
+        handles.append(module.register_forward_pre_hook(pre_hook))
+        handles.append(module.register_forward_hook(post_hook, always_call=True))
+    return handles
 
 
 # Counter-based stream ID registry. IDs start at 60 (above the highest
