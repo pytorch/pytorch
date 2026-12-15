@@ -80,6 +80,7 @@ from torch.testing._internal.common_utils import (
     TestCase,
     xfailIfNoAcceleratorTriton,
 )
+from torch.testing._internal.triton_utils import requires_gpu_and_triton
 
 
 if TYPE_CHECKING:
@@ -399,61 +400,171 @@ with profile(activities=[ProfilerActivity.CUDA]):
                 self.payload(device="cuda", tensor_size=256)
             validate_json(prof, disable_external_correlation)
 
+    # HIP runtime APIs that launch a single named kernel. The multi-device
+    # launch APIs take an array of kernels and are not expected to be named.
+    _HIP_LAUNCH_APIS = frozenset(
+        {
+            "hipLaunchKernel",
+            "hipExtLaunchKernel",
+            "hipLaunchCooperativeKernel",
+            "hipModuleLaunchKernel",
+            "hipExtModuleLaunchKernel",
+            "hipHccModuleLaunchKernel",
+            "hipModuleLaunchCooperativeKernel",
+        }
+    )
+    # Launch APIs that take a hipFunction_t (from a loaded module) instead of
+    # a host function pointer.
+    _HIP_MODULE_LAUNCH_APIS = frozenset(
+        {
+            "hipModuleLaunchKernel",
+            "hipExtModuleLaunchKernel",
+            "hipHccModuleLaunchKernel",
+            "hipModuleLaunchCooperativeKernel",
+        }
+    )
+
+    @staticmethod
+    def _strip_kd_suffix(name):
+        # GPU kernel events are named after the code object's kernel
+        # descriptor symbol, which carries a ".kd" suffix (shown as
+        # " [clone .kd]" once demangled). The launch event's name does not.
+        return re.sub(r"(?: \[clone \.kd\]|\.kd)$", "", name)
+
+    def _profile_hip_launches(self, fn):
+        """Profile ``fn`` and return (launch events, correlation -> GPU kernel
+        names with the descriptor suffix stripped)."""
+        with profile(activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA]) as prof:
+            fn()
+            torch.cuda.synchronize()
+        with TemporaryFileName(mode="w+") as fname:
+            prof.export_chrome_trace(fname)
+            with open(fname) as f:
+                events = json.load(f)["traceEvents"]
+        launches = [
+            e
+            for e in events
+            if e.get("cat") == "cuda_runtime" and e["name"] in self._HIP_LAUNCH_APIS
+        ]
+        gpu_names = collections.defaultdict(list)
+        for e in events:
+            if e.get("cat") == "kernel":
+                gpu_names[e["args"]["correlation"]].append(
+                    self._strip_kd_suffix(e["name"])
+                )
+        return launches, gpu_names
+
+    def _check_launches_named_like_gpu_kernels(self, launches, gpu_names):
+        for launch in launches:
+            corr = launch["args"]["correlation"]
+            name = launch["args"].get("kernel")
+            self.assertTrue(name, f"{launch['name']} has no kernel name")
+            self.assertIn(
+                corr,
+                gpu_names,
+                f"no GPU kernel event for {launch['name']} correlation {corr}",
+            )
+            # Equal, not a prefix: a prefix would also accept a truncated name
+            # or the wrong template instantiation.
+            self.assertIn(name, gpu_names[corr])
+
     @unittest.skipIf(not TEST_WITH_ROCM, "HIP launch kernel names are ROCm-only")
     @unittest.skipIf(not kineto_available(), "Kineto is required")
     def test_hip_launch_events_have_kernel_name(self):
-        """HIP launch runtime events carry the launched kernel's name, including
-        during CUDA graph capture, where no GPU kernel record names the launch."""
-        launch_apis = {
-            "hipLaunchKernel",
-            "hipModuleLaunchKernel",
-            "hipExtModuleLaunchKernel",
-        }
-        activities = [ProfilerActivity.CPU, ProfilerActivity.CUDA]
-
-        def trace_events(prof):
-            with TemporaryFileName(mode="w+") as fname:
-                prof.export_chrome_trace(fname)
-                with open(fname) as f:
-                    events = json.load(f)["traceEvents"]
-            launches = [
-                e
-                for e in events
-                if e.get("cat") == "cuda_runtime" and e["name"] in launch_apis
-            ]
-            self.assertGreater(len(launches), 0)
-            return events, launches
-
+        """HIP launch runtime events carry the name of the kernel they launched,
+        which equals the name of the corresponding GPU kernel event."""
         x = torch.randn(256, 256, device="cuda")
-        _ = torch.mm(x, x) + x
+        _ = torch.mm(x, x) + x  # warm up outside the profiler
         torch.cuda.synchronize()
 
-        with profile(activities=activities) as prof:
+        launches, gpu_names = self._profile_hip_launches(lambda: torch.mm(x, x) + x)
+        self.assertGreater(len(launches), 0)
+        self._check_launches_named_like_gpu_kernels(launches, gpu_names)
+
+    @requires_gpu_and_triton
+    @unittest.skipIf(not TEST_WITH_ROCM, "HIP launch kernel names are ROCm-only")
+    @unittest.skipIf(not kineto_available(), "Kineto is required")
+    def test_hip_module_launch_events_have_kernel_name(self):
+        """Triton launches kernels through hipModuleLaunchKernel, which names the
+        kernel with a hipFunction_t instead of a host function pointer."""
+        from torch.testing._internal.triton_utils import add_kernel
+
+        n = 4096
+        x = torch.randn(n, device="cuda")
+        y = torch.randn(n, device="cuda")
+        out = torch.empty_like(x)
+
+        def run():
+            add_kernel[(n // 1024,)](x, y, out, n, BLOCK_SIZE=1024)
+
+        run()  # compile outside the profiler
+        torch.cuda.synchronize()
+
+        launches, gpu_names = self._profile_hip_launches(run)
+        module_launches = [
+            e for e in launches if e["name"] in self._HIP_MODULE_LAUNCH_APIS
+        ]
+        self.assertGreater(len(module_launches), 0, "no module launch recorded")
+        self._check_launches_named_like_gpu_kernels(module_launches, gpu_names)
+        self.assertTrue(
+            any("add_kernel" in e["args"]["kernel"] for e in module_launches)
+        )
+
+    @requires_gpu_and_triton
+    @unittest.skipIf(not TEST_WITH_ROCM, "HIP launch kernel names are ROCm-only")
+    @unittest.skipIf(not kineto_available(), "Kineto is required")
+    def test_hip_launch_kernel_names_in_graph_capture(self):
+        """During CUDA graph capture no GPU kernel event names a launch, so the
+        launch event's name is the only record of what was captured. It must
+        equal the name of the GPU kernel that runs when the graph is replayed,
+        for both host-pointer and module launches."""
+        from torch.testing._internal.triton_utils import add_kernel
+
+        n = 4096
+        x = torch.randn(256, 256, device="cuda")
+        a = torch.randn(n, device="cuda")
+        b = torch.randn(n, device="cuda")
+        out = torch.empty_like(a)
+
+        def work():
             _ = torch.mm(x, x) + x
-            torch.cuda.synchronize()
-        events, launches = trace_events(prof)
-        kernels = {
-            e["args"]["correlation"]: e["name"]
-            for e in events
-            if e.get("cat") == "kernel"
-        }
-        for launch in launches:
-            self.assertIn("kernel", launch["args"])
-            # GPU kernel records use the code-object descriptor symbol, which
-            # can append a ".kd" or " [clone .kd]" suffix to the same name.
-            self.assertTrue(
-                kernels[launch["args"]["correlation"]].startswith(
-                    launch["args"]["kernel"]
-                )
-            )
+            add_kernel[(n // 1024,)](a, b, out, n, BLOCK_SIZE=1024)
+
+        # Warm up on a side stream so BLAS handles and the Triton kernel are
+        # initialized before capture.
+        side = torch.cuda.Stream()
+        side.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(side):
+            work()
+        torch.cuda.current_stream().wait_stream(side)
+        torch.cuda.synchronize()
 
         graph = torch.cuda.CUDAGraph()
-        with profile(activities=activities) as prof:
+
+        def capture():
             with torch.cuda.graph(graph):
-                _ = torch.mm(x, x) + x
-        _, launches = trace_events(prof)
-        for launch in launches:
-            self.assertTrue(launch["args"].get("kernel"))
+                work()
+
+        capture_launches, _ = self._profile_hip_launches(capture)
+        self.assertGreater(len(capture_launches), 0)
+        self.assertTrue(
+            any(e["name"] in self._HIP_MODULE_LAUNCH_APIS for e in capture_launches),
+            "no module launch captured",
+        )
+        captured = set()
+        for launch in capture_launches:
+            name = launch["args"].get("kernel")
+            self.assertTrue(name, f"captured {launch['name']} has no kernel name")
+            captured.add(name)
+
+        _, replay_gpu_names = self._profile_hip_launches(graph.replay)
+        replayed = {n for names in replay_gpu_names.values() for n in names}
+        self.assertTrue(replayed)
+        self.assertLessEqual(
+            captured,
+            replayed,
+            f"captured kernels not seen on replay: {sorted(captured - replayed)}",
+        )
 
     @unittest.skipIf(not kineto_available(), "Kineto is required")
     def test_activity_filter_mixed_syntax(self):

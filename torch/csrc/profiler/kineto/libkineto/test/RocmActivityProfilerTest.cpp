@@ -130,7 +130,8 @@ struct MockRocLogger {
       int64_t start_ns,
       int64_t end_ns,
       int64_t correlation,
-      uint64_t stream = 0) {
+      uint64_t stream = 0,
+      const std::string* kernelName = nullptr) {
     rocprofKernelRow* row = new rocprofKernelRow(
         correlation,
         RUNTIME_DOMAIN,
@@ -139,8 +140,7 @@ struct MockRocLogger {
         systemThreadId(),
         start_ns,
         end_ns,
-        nullptr,
-        nullptr,
+        kernelName,
         0,
         0,
         0,
@@ -449,6 +449,56 @@ TEST_F(RocmActivityProfilerTest, SyncTrace) {
   trace.save(tmpTrace.path());
   checkTracefile(tmpTrace.c_str());
 #endif
+}
+
+// A launch event reports the kernel name that was recorded with it, and
+// omits "kernel" when none could be resolved.
+TEST_F(RocmActivityProfilerTest, RuntimeLaunchReportsRecordedKernelName) {
+  RocmActivityProfiler profiler(rocActivities_, /*hasDeviceToTrace=*/true);
+  int64_t start_time_ns =
+      libkineto::timeSinceEpoch(std::chrono::system_clock::now());
+  int64_t duration_ns = 300;
+  auto start_time = timePointFromNs(start_time_ns);
+  profiler.configure(*cfg_, start_time);
+  profiler.startTrace(start_time);
+  profiler.stopTrace(timePointFromNs(start_time_ns + duration_ns));
+  profiler.recordThreadInfo();
+
+  const std::string kernelName = "my_kernel(float*, int)";
+  auto gpuOps = std::make_unique<MockRocLogger>();
+  gpuOps->addRuntimeKernelActivity(
+      HIP_LAUNCH_KERNEL,
+      start_time_ns + 10,
+      start_time_ns + 20,
+      1,
+      /*stream=*/0,
+      &kernelName);
+  gpuOps->addRuntimeKernelActivity(
+      HIP_LAUNCH_KERNEL, start_time_ns + 30, start_time_ns + 40, 2);
+  rocActivities_.activityLogger = std::move(gpuOps);
+
+  auto logger = std::make_unique<MemoryTraceLogger>(*cfg_);
+  profiler.processTrace(*logger);
+  profiler.reset();
+
+  ActivityTrace trace(std::move(logger), loggerFactory);
+  int named = 0;
+  int unnamed = 0;
+  for (auto& activity : *trace.activities()) {
+    if (activity->name() != "hipLaunchKernel") {
+      continue;
+    }
+    const auto metadata = activity->metadataJson();
+    if (metadata.find("\"kernel\"") != std::string::npos) {
+      EXPECT_NE(metadata.find("my_kernel(float*, int)"), std::string::npos)
+          << metadata;
+      ++named;
+    } else {
+      ++unnamed;
+    }
+  }
+  EXPECT_EQ(named, 1);
+  EXPECT_EQ(unnamed, 1);
 }
 
 TEST_F(RocmActivityProfilerTest, GpuTypedMetadataMatchesLegacyStreamMetadata) {
