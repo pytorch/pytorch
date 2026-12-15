@@ -44,6 +44,11 @@ class C10dErrorLoggerTest(TestCase):
 class C10dErrorLoggerTestDevice(DistributedTestBase):
     hw_classification = HardwareClassification.ACCELERATOR
 
+    def setUp(self) -> None:
+        if self.device_type == "cpu" and not dist.is_gloo_available():
+            self.skipTest("Gloo is unavailable for the CPU logger test")
+        super().setUp()
+
     @property
     def world_size(self):
         # Concurrency budget of the current environment, not a per-variant
