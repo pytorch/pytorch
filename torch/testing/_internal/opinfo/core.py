@@ -1399,13 +1399,20 @@ def test_foo(self, device, dtype, op):
             tensor = tensor.conj()
             return tensor.requires_grad_(_requires_grad)
 
-        for i, sample in enumerate(samples):
-            sample = conj_samples[i]
-            # Note: it is assumed that the input here is either a tensor or tensorlist
+        for sample in conj_samples:
+            # Only tensors and sequences of tensors are conjugated: other inputs (e.g. the int in eye) are left as is
             if isinstance(sample.input, torch.Tensor):
                 sample.input = conjugate(sample.input)
-            else:
+            elif isinstance(sample.input, tuple):
+                sample.input = (conjugate(sample.input[0]), *sample.input[1:])
+            elif isinstance(sample.input, list):
                 sample.input[0] = conjugate(sample.input[0])
+            elif not isinstance(
+                sample.input, (bool, int, float, complex, str, type(None))
+            ):
+                raise AssertionError(
+                    f"unexpected sample input type {type(sample.input)}"
+                )
 
         return TrackedInputIter(
             iter(conj_samples),
