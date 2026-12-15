@@ -1138,6 +1138,8 @@ def mark_unbacked(
     shape_id: str | None = None,
     min: int | None = None,
     max: int | None = None,
+    *,
+    multi_kernel_hints: list[int] | None = None,
 ) -> None:
     """
     Mark a tensor as having an unbacked dimension. This changes the semantics of operations:
@@ -1168,12 +1170,20 @@ def mark_unbacked(
             If provided, a runtime check will be added to ensure the dimension is >= min.
         max (Optional[int], default=None): Maximum value constraint for this dimension.
             If provided, a runtime check will be added to ensure the dimension is <= max.
+        multi_kernel_hints (Optional[list[int]], default=None): Sizes of this dimension to
+            specialize Inductor's Triton pointwise and reduction kernels for, as in
+            mark_dynamic. For a DTensor they apply to the local shard's size.
     """
     if torch.distributed.is_available() and isinstance(
         t, torch.distributed.tensor.DTensor
     ):
         # apply on inner tensor sizes/strides
-        mark_unbacked(t._local_tensor, index, shape_id=shape_id)
+        mark_unbacked(
+            t._local_tensor,
+            index,
+            shape_id=shape_id,
+            multi_kernel_hints=multi_kernel_hints,
+        )
     else:
         # You could have copied the mark_dynamic behavior but I'm not convinced
         # it's what you want
@@ -1181,6 +1191,9 @@ def mark_unbacked(
             raise AssertionError("not implemented yet")
 
     if isinstance(index, int):
+        if multi_kernel_hints is not None:
+            _set_multi_kernel_hints(t, index, multi_kernel_hints)
+
         if strict:
             if not hasattr(t, "_dynamo_strict_unbacked_indices"):
                 t._dynamo_strict_unbacked_indices = set()
@@ -1230,7 +1243,29 @@ def mark_unbacked(
             f"Expected index to be int, list, or tuple, got {type(index)}"
         )
     for i in index:
-        mark_unbacked(t, i, shape_id=shape_id, min=min, max=max)
+        mark_unbacked(
+            t,
+            i,
+            shape_id=shape_id,
+            min=min,
+            max=max,
+            multi_kernel_hints=multi_kernel_hints,
+        )
+
+
+def _set_multi_kernel_hints(t: Any, index: int, hints: list[int]) -> None:
+    if not (
+        isinstance(hints, (list, tuple))
+        and len(hints) >= 2
+        and all(isinstance(h, int) and not isinstance(h, bool) and h > 0 for h in hints)
+    ):
+        raise ValueError(
+            f"multi_kernel_hints must be a list of at least two positive ints, got {hints!r}"
+        )
+    if not hasattr(t, "_dynamo_multi_kernel_hints"):
+        # pyrefly: ignore [implicit-any]
+        t._dynamo_multi_kernel_hints = {}
+    t._dynamo_multi_kernel_hints[index] = tuple(hints)
 
 
 @forbid_in_graph
@@ -1242,6 +1277,7 @@ def mark_dynamic(
     min: int | None = None,
     max: int | None = None,
     specialize_on: list[Any] | None = None,
+    multi_kernel_hints: list[int] | None = None,
 ) -> None:
     """
     Mark a tensor as having a dynamic dim and set corresponding min and max range for the dim.
@@ -1285,6 +1321,14 @@ def mark_dynamic(
     maybe_mark_dynamic on the same dim: marking a dim that maybe_mark_dynamic already
     marked takes over, and a later maybe_mark_dynamic on that dim is ignored, so the dim
     is always enforced with the stronger mark_dynamic semantics.
+
+    7) If multi_kernel_hints is passed, e.g. [16, 128, 1024, 8192], Inductor compiles each Triton
+    pointwise or reduction kernel whose size depends on this dimension, and on no other marked one,
+    once per hint, tuned as if the dimension had that size, and launches the one whose hint is
+    nearest (in log2) the runtime size. This adds no guards or recompiles; each hint costs one more
+    kernel compile. One kernel is kept under cpp_wrapper/AOTInductor, the FX wrapper,
+    triton.autotune_at_compile_time, batch_invariant and dual_index_dtype_kernels. Like
+    hint_override, the hints are part of the FxGraphCache key.
     """
     if isinstance(t, torch.fx.Proxy):
         # FX tracers ignore @forbid_in_graph and pass a Proxy in place of the tensor.
@@ -1297,7 +1341,12 @@ def mark_dynamic(
         # default behavior: mirror mark_dynamic() on all inner tensors with same dim as t
         # TODO: Make this configurable via a supported public API
         _apply_func_to_inner_tensors_of_same_dim(
-            mark_dynamic, t, index, min=min, max=max
+            mark_dynamic,
+            t,
+            index,
+            min=min,
+            max=max,
+            multi_kernel_hints=multi_kernel_hints,
         )
 
     if isinstance(index, int):
@@ -1313,6 +1362,8 @@ def mark_dynamic(
 
         if hint_override:
             t._dynamo_hint_overrides[index] = hint_override
+        if multi_kernel_hints is not None:
+            _set_multi_kernel_hints(t, index, multi_kernel_hints)
         # TODO(voz): Should we bounds check?
 
         weak_indices = getattr(t, "_dynamo_weak_dynamic_indices", None)
@@ -1340,7 +1391,14 @@ def mark_dynamic(
             f"Expected index to be int, list, or tuple, got {type(index)}"
         )
     for i in index:
-        mark_dynamic(t, i, min=min, max=max, specialize_on=specialize_on)
+        mark_dynamic(
+            t,
+            i,
+            min=min,
+            max=max,
+            specialize_on=specialize_on,
+            multi_kernel_hints=multi_kernel_hints,
+        )
 
 
 @forbid_in_graph

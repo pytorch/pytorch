@@ -761,13 +761,8 @@ cudagraph_unsafe_unbacked_ops: list[str] = []
 # whether template autotuning should allow flexible layouts if possible (e.g. only extern choices)
 max_autotune_allow_flexible_layouts: bool = False
 
-# Size hints for multi-kernel dispatch: one kernel per hint, picked by input shape at
-# launch. Triton templates use them; so do Triton pointwise/reduction kernels whose sizes
-# depend on one dynamic symbol, when at least two hints give distinct kernels and the
-# kernel has a single version (no triton.multi_kernel, TMA-variant or
-# dual_index_dtype_kernels choices). Those keep one kernel under cpp_wrapper, fx_wrapper,
-# triton.autotune_at_compile_time, or batch_invariant. Each further hint costs one more
-# codegen and Triton compile per such kernel.
+# Size hints for multi-kernel dispatch of Triton templates. Pointwise and reduction
+# kernels take theirs per input dim: mark_dynamic(x, dim, multi_kernel_hints=[...]).
 # A reasonable default value of this config would be [64, 256, 4096]
 # TODO: @bobrenjc93 to roll this out to a few internal models to ensure this works
 # as expected before turning it on for everyone.

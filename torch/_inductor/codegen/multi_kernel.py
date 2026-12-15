@@ -821,14 +821,22 @@ class SizeHintMultiKernelCall(MultiKernelCall):
             runs = tuple(k.run for k in self.kernels)
             tensor_pos = [i for i, a in enumerate(args) if hasattr(a, "shape")]
             keys = self._kernel_hints
+            ranks = [len(args[p].shape) for p in tensor_pos]
+            # Keys omit trailing workspace tensors, so only the leading tensors must match.
+            if ranks[: len(keys[0])] != [len(shape) for shape in keys[0]]:
+                log.debug(
+                    "%s: runtime tensor ranks %s do not match its shape keys %s; "
+                    "comparing the dims they share",
+                    self.multi_kernel_name,
+                    ranks,
+                    keys[0],
+                )
             # Clip to runtime tensor ranks so a key that disagrees with the args misdispatches
             # instead of raising; hint_logs is built from the same coords to stay aligned.
             coords = tuple(
                 (t, d)
                 for t in range(min(len(tensor_pos), *(len(k) for k in keys)))
-                for d in range(
-                    min(len(args[tensor_pos[t]].shape), *(len(k[t]) for k in keys))
-                )
+                for d in range(min(ranks[t], *(len(k[t]) for k in keys)))
                 if any(k[t][d] != keys[0][t][d] for k in keys[1:])
             )
             self._varying_arg_dims = tuple((tensor_pos[t], d) for t, d in coords)
@@ -849,6 +857,8 @@ class SizeHintMultiKernelCall(MultiKernelCall):
 
             self._pick = pick
             n = len(args)
+            # The compile-time autotune block runs this during codegen, so V.graph is set,
+            # and under cpp_wrapper it passes one set of args (see _get_filtered_args).
             self._identity_args = (
                 hasattr(V.graph, "cpp_wrapper") and V.graph.cpp_wrapper
             ) or all(

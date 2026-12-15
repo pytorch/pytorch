@@ -448,7 +448,7 @@ class MultiKernelTest(TestCase):
         # hipblasLt at K=4096; measured and derived in issue #196494.
         rocm_tol = {"atol": 2e-3, "rtol": 1e-3} if TEST_WITH_ROCM else {}
         self.assertEqual(ref, act, **rocm_tol)
-        # Only the template's keys hold y; an unfused relu would key on (mm out, out).
+        # Template keys cover every tensor arg, including the static y.
         FileCheck().check("size_hint_multi_kernel(").check(
             "((64, 4096), (4096, 4096), (64, 4096)):"
         ).run(wrapper_code)
@@ -456,7 +456,12 @@ class MultiKernelTest(TestCase):
     @requires_triton()
     @config.patch("triton.multi_kernel", 0)
     @parametrize("reduction", (False, True))
-    def test_size_hint_multi_kernel_pointwise_reduction(self, reduction):
+    @parametrize("unbacked", (False, True))
+    def test_size_hint_multi_kernel_pointwise_reduction(self, reduction, unbacked):
+        hints = [64, 256, 4096]
+        decorators = torch._dynamo.decorators
+        mark = decorators.mark_unbacked if unbacked else decorators.mark_dynamic
+
         # Include a 0-d CPU unspec scalar on reduction so shapes omit it as runtime does.
         def f(s, x):
             if reduction:
@@ -475,13 +480,11 @@ class MultiKernelTest(TestCase):
         with unittest.mock.patch.object(SizeHintMultiKernelCall, "run", recording_run):
             compiled_fn = torch.compile(f)
             x = torch.randn(4096, 1024, device=GPU_TYPE)
-            torch._dynamo.mark_dynamic(x, 0)
+            mark(x, 0, multi_kernel_hints=hints)
             metrics.reset()
             act, (wrapper_code,) = run_and_get_code(compiled_fn, s, x)
             self.assertEqual(f(s, x), act)
-            self.assertEqual(
-                metrics.generated_kernel_count, len(config.multi_kernel_hints)
-            )
+            self.assertEqual(metrics.generated_kernel_count, len(hints))
             mid = torch.randn(256, 1024, device=GPU_TYPE)
             self.assertEqual(f(s, mid), compiled_fn(s, mid))
             small = torch.randn(64, 1024, device=GPU_TYPE)
@@ -490,7 +493,7 @@ class MultiKernelTest(TestCase):
             # A warm start rebuilds the dispatch from the FX graph cache.
             torch._dynamo.reset()
             counters.clear()
-            torch._dynamo.mark_dynamic(small, 0)
+            mark(small, 0, multi_kernel_hints=hints)
             self.assertEqual(f(s, small), torch.compile(f)(s, small))
             self.assertEqual(counters["inductor"]["fxgraph_cache_hit"], 1)
 
@@ -498,7 +501,7 @@ class MultiKernelTest(TestCase):
 
         # Each hint's kernel is tuned and keyed at the shapes with that many rows.
         tuned, keyed = FileCheck(), FileCheck().check("size_hint_multi_kernel(")
-        for rows in config.multi_kernel_hints:
+        for rows in hints:
             if reduction:
                 size_hints, out_shape = {"x": rows, "r0_": 1024}, (rows,)
             else:
@@ -510,38 +513,40 @@ class MultiKernelTest(TestCase):
 
     @requires_triton()
     @config.patch("triton.multi_kernel", 0)
-    def test_size_hint_multi_kernel_skips(self):
-        # Two dynamic symbols: s0*s1 stays positive at every hint, so only the one-symbol check skips it.
+    def test_size_hint_multi_kernel_gating(self):
+        hints = [64, 256, 4096]
+
+        def built(fn, *args):
+            act, (code,) = run_and_get_code(torch.compile(fn), *args)
+            self.assertEqual(fn(*args), act)
+            return _contains_size_hint_multi_kernel_code(code)
+
+        # Only x's dim is marked: s0*s1 gets copies, dispatched on x's dim alone.
         x = torch.randn(4096, device=GPU_TYPE)
         y = torch.randn(1024, device=GPU_TYPE)
-        torch._dynamo.mark_dynamic(x, 0)
+        torch._dynamo.mark_dynamic(x, 0, multi_kernel_hints=hints)
         torch._dynamo.mark_dynamic(y, 0)
-        act, (code,) = run_and_get_code(
-            torch.compile(lambda a, b: a[:, None] + b), x, y
-        )
-        self.assertEqual(x[:, None] + y, act)
-        self.assertFalse(_contains_size_hint_multi_kernel_code(code))
+        self.assertTrue(built(lambda a, b: a[:, None] + b, x, y))
+
+        # Two marked symbols in one kernel: no copies.
+        x2 = torch.randn(4096, device=GPU_TYPE)
+        y2 = torch.randn(1024, device=GPU_TYPE)
+        torch._dynamo.mark_dynamic(x2, 0, multi_kernel_hints=hints)
+        torch._dynamo.mark_dynamic(y2, 0, multi_kernel_hints=hints)
+        self.assertFalse(built(lambda a, b: a[:, None] * b, x2, y2))
 
         # Lone surviving hint (s0 - 1024 > 0 only at 4096): keeps one kernel.
         z = torch.randn(4096, 1024, device=GPU_TYPE)
-        torch._dynamo.mark_dynamic(z, 0)
-        act, (code,) = run_and_get_code(torch.compile(lambda a: a[1024:].relu() + 1), z)
-        self.assertEqual(z[1024:].relu() + 1, act)
-        self.assertFalse(_contains_size_hint_multi_kernel_code(code))
+        torch._dynamo.mark_dynamic(z, 0, multi_kernel_hints=hints)
+        self.assertFalse(built(lambda a: a[1024:].relu() + 1, z))
 
         # Compile-time autotuning (precompile / standalone_compile) skips multi-kernel dispatch.
         with config.patch("triton.autotune_at_compile_time", True):
-            act, (code,) = run_and_get_code(torch.compile(lambda a: a.relu() + 1), z)
-            self.assertEqual(z.relu() + 1, act)
-            self.assertFalse(_contains_size_hint_multi_kernel_code(code))
+            self.assertFalse(built(lambda a: a.relu() + 1, z))
 
         # batch_invariant keeps one kernel so results don't depend on the batch size.
         with config.patch("batch_invariant", True):
-            bx = torch.randn(4096, 100, 64, device=GPU_TYPE)
-            torch._dynamo.mark_dynamic(bx, 0)
-            act, (code,) = run_and_get_code(torch.compile(lambda a: a.sum(1)), bx)
-            self.assertEqual(bx.sum(1), act)
-            self.assertFalse(_contains_size_hint_multi_kernel_code(code))
+            self.assertFalse(built(lambda a: a.relu() + 1, z))
 
     @parametrize("force_kernel", (0, 1))
     @unittest.mock.patch.dict(

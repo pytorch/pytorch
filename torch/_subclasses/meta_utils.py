@@ -469,6 +469,7 @@ class MetaTensorDescriber:
             storage_offset=storage_offset,
             dynamo_dynamic_indices=list(getattr(t, "_dynamo_dynamic_indices", ())),
             dynamo_hint_overrides=getattr(t, "_dynamo_hint_overrides", {}),
+            dynamo_multi_kernel_hints=getattr(t, "_dynamo_multi_kernel_hints", {}),
             sparse_dim=(
                 t.sparse_dim() if t.is_sparse or is_sparse_compressed(t) else None
             ),
@@ -685,6 +686,7 @@ class MetaTensorDesc(Generic[_TensorT]):
     size: tuple[int, ...]
     dynamo_dynamic_indices: list[int]
     dynamo_hint_overrides: dict[int, int]
+    dynamo_multi_kernel_hints: dict[int, tuple[int, ...]]
 
     layout: torch.layout = torch.strided
     is_inference: bool = False
@@ -800,15 +802,14 @@ class MetaTensorDesc(Generic[_TensorT]):
                 return {k1: v1.id for k1, v1 in v.items()}
             return v
 
+        # Empty marks are left out so describe_tensor lines stay unchanged without them.
+        unmarked = ("dynamo_dynamic_indices", "dynamo_multi_kernel_hints")
         r = {
             field.name: json(field.name, getattr(self, field.name))
             for field in dataclasses.fields(self)
             if not (
                 getattr(self, field.name) is field.default
-                or (
-                    field.name == "dynamo_dynamic_indices"
-                    and not getattr(self, field.name)
-                )
+                or (field.name in unmarked and not getattr(self, field.name))
             )
         }
         r.update({"describer_id": describer_id})
@@ -1195,6 +1196,7 @@ class MetaConverter(Generic[_TensorT]):
                         src,
                         symbolic_context=symbolic_context,
                         hint_overrides=t.dynamo_hint_overrides,
+                        multi_kernel_hints=t.dynamo_multi_kernel_hints,
                     )
                 else:
                     # FakeTensor from a different ShapeEnv.  Transfer symbols.

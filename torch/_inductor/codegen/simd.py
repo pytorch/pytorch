@@ -631,11 +631,8 @@ class SIMDKernel(Kernel[CSEVariableType], Generic[CSEVariableType]):
         # forcing it adds no guard, so the caller has to check the sizes before
         # launching the kernel (ConditionalMultiKernel does).
         override_index_dtype: torch.dtype | None = None,
-        # Optimization hints to render the kernel with instead of the example inputs'
-        # (see SizeVarAllocator.optimization_hint_overrides): the int64 kernel of
-        # config.dual_index_dtype_kernels, also generated with them, which only runs on
-        # sizes past int32 (_int64_kernel_hint_overrides), and the sub-kernels of a
-        # SizeHintMultiKernel, generated with the example's (_create_size_hint_kernel).
+        # Hints to render the kernel with instead of the example inputs' (see
+        # SizeVarAllocator.optimization_hint_overrides): dual int64 and size-hint kernels.
         optimization_hint_overrides: dict[sympy.Symbol, int] | None = None,
     ) -> None:
         if pid_cache is None:
@@ -5127,10 +5124,13 @@ class SIMDScheduling(BaseScheduling):
         return skipped_for is None
 
     def _should_build_size_hint_kernels(self) -> bool:
-        """Whether config.multi_kernel_hints applies to this backend's pointwise and
-        reduction kernels in this graph: build one kernel per hint and pick one by the
-        input shapes at launch (SizeHintMultiKernel)."""
-        if not (self.supports_multi_kernel_hints and config.multi_kernel_hints):
+        """Whether multi_kernel_hints marked on input dims (mark_dynamic, mark_unbacked)
+        apply to this backend's pointwise and reduction kernels in this graph: build one
+        kernel per hint and pick one by the input shapes at launch (SizeHintMultiKernel)."""
+        if not (
+            self.supports_multi_kernel_hints
+            and V.graph.sizevars.shape_env.var_to_multi_kernel_hints
+        ):
             return False
         skipped_for = (
             # The second pass launches the sub-kernel the first pass picked.
@@ -5153,25 +5153,37 @@ class SIMDScheduling(BaseScheduling):
     def _create_size_hint_kernel(
         self, kernel_features: SIMDKernelFeatures, kernel: SIMDKernel
     ) -> SIMDKernel | SizeHintMultiKernel:
-        """Build step for config.multi_kernel_hints: the kernel from
-        _create_node_schedule_kernel plus one copy per further hint. All are generated
-        with the example's hints; each is rendered with its dynamic symbol set to its
-        hint (optimization_hint_overrides, applied by _define_node_schedule_kernels)
-        and keyed by its tensor arguments' shapes at that hint. Returns the kernel
-        unchanged unless at least two hints give distinct keys and size_hints."""
+        """Build step for multi_kernel_hints: if the kernel's sizes depend on exactly one
+        symbol that has them, the kernel from _create_node_schedule_kernel plus one copy
+        per further hint. All are generated with the example's hints; each is rendered
+        with that symbol set to its hint (optimization_hint_overrides, applied by
+        _define_node_schedule_kernels) and keyed by its tensor arguments' shapes at that
+        hint. Returns the kernel unchanged unless two hints give distinct keys and
+        size_hints."""
         sizevars = V.graph.sizevars
-        shapes = self._launch_tensor_sizes(kernel)
         numels = (kernel_features.numel, kernel_features.reduction_numel)
-        symbols = free_symbols(numels)
-        if len(symbols) != 1 or free_symbols(shapes) != symbols:
+        all_hints = {
+            symbol: hints
+            for s, hints in sizevars.shape_env.var_to_multi_kernel_hints.items()
+            # A later replacement (e.g. a torch._check(s1 == s0)) renames the symbol.
+            if isinstance(symbol := sizevars.simplify(s), sympy.Symbol)
+        }
+        marked = [s for s in free_symbols(numels) if s in all_hints]
+        if len(marked) != 1:
             log.debug("multi_kernel_hints: single kernel for sizes %s", numels)
             return kernel
+        (symbol,) = marked
+        shapes = self._launch_tensor_sizes(kernel)
+        # Dims that also depend on another symbol keep the example's hint in every key,
+        # so the launch only compares dims that the marked symbol alone sets.
+        own = [[free_symbols(s) <= {symbol} for s in shape] for shape in shapes]
+        example = [[sizevars.optimization_hint(s) for s in shape] for shape in shapes]
         # Skip hints that empty a numel (s0 - 1024) or overflow int32 (s0**4).
         limits = [max(2**31 - 1, sizevars.optimization_hint(n)) for n in numels]
         hint_by_key: dict[tuple[tuple[int, ...], ...], int] = {}
         seen_size_hints: OrderedSet[tuple[int, ...]] = OrderedSet()
-        for hint in config.multi_kernel_hints:
-            with sizevars.optimization_hint_overrides(dict.fromkeys(symbols, hint)):
+        for hint in all_hints[symbol]:
+            with sizevars.optimization_hint_overrides({symbol: hint}):
                 if not all(
                     0 < sizevars.optimization_hint(n) <= limit
                     for n, limit in zip(numels, limits)
@@ -5179,8 +5191,11 @@ class SIMDScheduling(BaseScheduling):
                     continue
                 size_hints = tuple(kernel.get_size_hints().values())
                 key = tuple(
-                    tuple(sizevars.optimization_hint(s) for s in shape)
-                    for shape in shapes
+                    tuple(
+                        sizevars.optimization_hint(s) if is_own else e
+                        for s, is_own, e in zip(shape, own_dims, example_shape)
+                    )
+                    for shape, own_dims, example_shape in zip(shapes, own, example)
                 )
             if key in hint_by_key or size_hints in seen_size_hints:
                 continue
@@ -5195,9 +5210,8 @@ class SIMDScheduling(BaseScheduling):
         node_schedule = kernel_features.node_schedule
         kernels_by_shape: dict[tuple[tuple[int, ...], ...], SIMDKernel] = {}
         for key, hint in hint_by_key.items():
-            overrides = dict.fromkeys(symbols, hint)
             if not kernels_by_shape:
-                kernel.optimization_hint_overrides = overrides
+                kernel.optimization_hint_overrides = {symbol: hint}
                 kernels_by_shape[key] = kernel
                 continue
             (hinted,) = self.create_kernel_choices(
@@ -5206,7 +5220,7 @@ class SIMDScheduling(BaseScheduling):
                 {
                     "features": kernel_features,
                     "tiling_scores": kernel.tiling_scores,
-                    "optimization_hint_overrides": overrides,
+                    "optimization_hint_overrides": {symbol: hint},
                 },
             )
             self.codegen_node_schedule_with_kernel(node_schedule, hinted)

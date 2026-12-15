@@ -1904,6 +1904,16 @@ class FxGraphHashDetails:
                     shape_env.var_to_hint_override.items(), key=lambda x: str(x[0])
                 )
             }
+        # The same for per-symbol multi_kernel_hints, which decide the kernels built.
+        self.var_to_multi_kernel_hints: dict[str, tuple[int, ...]] = {}
+        if shape_env is not None and shape_env.var_to_multi_kernel_hints:
+            self.var_to_multi_kernel_hints = {
+                str(sym): hints
+                for sym, hints in sorted(
+                    shape_env.var_to_multi_kernel_hints.items(),
+                    key=lambda x: str(x[0]),
+                )
+            }
 
     # This is mainly added to handle these two inductor configs, which are (unfortunately)
     # sometimes cache safe:
