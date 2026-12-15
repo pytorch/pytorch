@@ -91,7 +91,7 @@ def _test_cuda_ipc_collect_during_export():
     import torch.cuda._gpu_trace as gpu_trace
 
     test_case = TestCase()
-    # Match IPC_REF_COUNTER_FILE_SIZE in torch/csrc/IPCTypes.h.
+    # Match IPC_REF_COUNTER_FILE_SIZE in aten/src/ATen/DeviceIPC.h.
     # This must exceed IPC_MAXIMUM_EVENTS_TO_USE to force stream synchronization.
     counter_file_size = 10000
     tensors = [
