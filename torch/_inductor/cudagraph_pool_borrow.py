@@ -576,7 +576,7 @@ class _GraphPoolBorrow:
         __exit__ = staticmethod(torch._C._cuda_borrowExit)
 
 
-# Entered by Inductor-generated code; see PythonWrapperCodegen.borrow_prefix.
+# Entered by Inductor-generated code; see PythonWrapperCodegen.borrows.
 GRAPH_POOL_BORROW = (
     _GraphPoolBorrow() if hasattr(torch._C, "_cuda_borrowEnter") else None
 )
