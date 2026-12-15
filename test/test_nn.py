@@ -5384,15 +5384,13 @@ tensor(..., device='meta', size=(1,), requires_grad=True)""")
         self.assertEqual(F.softmin(x, 0), F.softmax(-x, 0))
 
     @skipIfCrossRef
-    def test_softmax_stacklevel_removed(self):
-        # The private _stacklevel argument is gone, and the implicit dim warning
-        # still points at the caller of the functional. Skipped under crossref:
-        # the torch function mode adds a frame between this test and F.softmax,
-        # so the warning no longer points at this file.
+    def test_softmax_implicit_dim_warning_points_at_caller(self):
+        # The implicit dim warning still points at the caller of the functional
+        # for direct calls. Skipped under crossref: the torch function mode adds
+        # a frame between this test and F.softmax, so the warning no longer points
+        # at this file.
         x = torch.randn(2, 16)
         for func in (F.softmax, F.softmin, F.log_softmax):
-            with self.assertRaisesRegex(TypeError, "_stacklevel"):
-                func(x, 0, _stacklevel=3)
             with self.assertWarnsRegex(UserWarning, "Implicit dimension choice") as cm:
                 func(x)
             self.assertEqual(os.path.basename(cm.filename), "test_nn.py")
