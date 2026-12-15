@@ -1801,10 +1801,75 @@ else:
         self.assertIn("libdevice", calls)
 
     @onlyAccelerator
+    def test_dual_index_dtype_int64_compile_info(self, device):
+        """The int64 version records the compile it belongs to, and whether it is in a
+        backward graph, like the graph's other kernels, although it is compiled only by
+        its first launch: its compile and tuning there are reported under that
+        compile."""
+        from torch._inductor.runtime.triton_heuristics import CachingAutotuner
+
+        launched = []
+        run = CachingAutotuner.run
+
+        def record(kernel, *args, **kwargs):
+            launched.append(kernel)
+            return run(kernel, *args, **kwargs)
+
+        def fn(x):
+            return (x.sin() * 2).sum()
+
+        compiled = torch.compile(fn, dynamic=True)
+        with config.patch(dual_index_dtype_kernels=True), _lowered_int32_limit():
+            x = torch.randn(64, 512, device=device, requires_grad=True)
+            compiled(x).backward()
+            with unittest.mock.patch.object(CachingAutotuner, "run", record):
+                y = torch.randn(256, 512, device=device, requires_grad=True)
+                compiled(y).backward()
+        int64 = [k for k in launched if "_i64_" in k.inductor_meta["kernel_name"]]
+        self.assertTrue(int64)
+        self.assertTrue(all(k.compile_id is not None for k in int64))
+        self.assertTrue(any(k.is_backward for k in int64))
+        self.assertTrue(any(not k.is_backward for k in int64))
+
+    @onlyAccelerator
+    def test_dual_index_dtype_int64_compiled_with_graph_for_artifacts(self, device):
+        """A compile saved into an artifact (bundled_autograd_cache: precompile
+        capture, AOT compile) compiles the int64 version with the graph's other
+        kernels, not on its first launch: the artifact ships only the kernels its
+        compile compiled."""
+        from torch._inductor.runtime.triton_heuristics import CachingAutotuner
+
+        compiled_kernels = []
+        precompile = CachingAutotuner.precompile
+
+        def record_compile(self, warm_cache_only=False, *args, **kwargs):
+            if not warm_cache_only:
+                compiled_kernels.append(self.inductor_meta.get("kernel_name", ""))
+            return precompile(self, warm_cache_only, *args, **kwargs)
+
+        def fn(x):
+            return (x.sin() + 1).sum(-1)
+
+        with (
+            config.patch(dual_index_dtype_kernels=True),
+            torch._functorch.config.patch(bundled_autograd_cache=True),
+            _lowered_int32_limit(),
+            unittest.mock.patch.object(CachingAutotuner, "precompile", record_compile),
+        ):
+            x = torch.randn(64, 512, device=device)
+            actual, (code, *_) = run_and_get_code(torch.compile(fn, dynamic=True), x)
+        self.assertEqual(actual, fn(x))
+        self.assertIn("_i64_", code)
+        self.assertNotIn("compile_on_first_launch", code)
+        self.assertTrue(any("_i64_" in name for name in compiled_kernels))
+
+    @onlyAccelerator
     def test_dual_index_dtype_int64_compile_forbidden(self, device):
         """Under torch.compiler.precompile.no_compilation(), the int64 version, which
         was never compiled, raises only when it is launched: inputs that fit int32
-        still run."""
+        still run. It raises before setting the process-wide ptxas and libdevice
+        paths that its compile would use."""
+        import torch._inductor.runtime.compile_tasks as compile_tasks
         from torch._precompile import PrecompileError
 
         def fn(x):
@@ -1814,12 +1879,22 @@ else:
         with config.patch(dual_index_dtype_kernels=True), _lowered_int32_limit():
             x = torch.randn(64, 512, device=device)
             self.assertEqual(compiled(x), fn(x))
-            with torch.compiler.precompile.no_compilation():
+            with (
+                torch.compiler.precompile.no_compilation(),
+                unittest.mock.patch.object(
+                    compile_tasks, "_set_triton_ptxas_path"
+                ) as set_ptxas,
+                unittest.mock.patch.object(
+                    compile_tasks, "_set_triton_libdevice_path"
+                ) as set_libdevice,
+            ):
                 self.assertEqual(compiled(x), fn(x))
                 with self.assertRaisesRegex(
                     PrecompileError, "Triton kernel compilation"
                 ):
                     compiled(torch.randn(256, 512, device=device))
+            set_ptxas.assert_not_called()
+            set_libdevice.assert_not_called()
 
     @onlyAccelerator
     def test_dual_index_dtype_multi_kernel(self, device):
