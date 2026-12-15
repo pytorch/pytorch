@@ -136,6 +136,7 @@ from ..source import (
     DynamicScalarSource,
     FloatTensorSource,
     FunctoolsPartialStateSource,
+    get_local_source_name,
     GetItemSource,
     GlobalSource,
     GradSource,
@@ -146,15 +147,14 @@ from ..source import (
     is_from_nonlocal_source,
     is_from_optimizer_source,
     is_from_unspecialized_nn_module_source,
+    is_from_unspecialized_param_buffer_source,
     ListGetItemSource,
     ListReverseIteratorBackingListSource,
     LocalSource,
     MappingProxyMappingSource,
-    NNModuleSource,
     NonSerializableSetGetItemSource,
     NumpyTensorSource,
     OptimizerSource,
-    ParamBufferSource,
     RandomValueSource,
     SkipGuardSource,
     Source,
@@ -164,7 +164,6 @@ from ..source import (
     TypeMROSource,
     UnspecializedBuiltinNNModuleSource,
     UnspecializedNNModuleSource,
-    UnspecializedParamBufferSource,
     UnwrapCollectiveTensorSource,
 )
 from ..utils import (
@@ -4959,33 +4958,26 @@ def is_dynamic_value(value: int) -> bool:
 def _is_batch_invariant_auto_target_source(
     source: Source, tx: "InstructionTranslatorBase"
 ) -> bool:
-    """True when `source` is a forward input (local arg/container) rather than
-    an nn.Module attribute/buffer/parameter, global, closure, or view base."""
+    """True when `source` is a forward input (a local argument or an element of
+    one) rather than an nn.Module attribute, parameter or buffer, a global, a
+    closure, or a view base."""
     if isinstance(source, AttrSource) and source.member == "_base":
         return False
-    saw_attr = False
-    cur: Source = source
-    while isinstance(cur, ChainedSource):
-        if isinstance(
-            cur,
-            (
-                NNModuleSource,
-                UnspecializedNNModuleSource,
-                ParamBufferSource,
-                UnspecializedParamBufferSource,
-            ),
-        ):
-            return False
-        if isinstance(cur, AttrSource):
-            saw_attr = True
-        cur = cur.base
-    if not isinstance(cur, LocalSource) or not cur.is_input:
+    local_name = get_local_source_name(source, only_allow_input=True)
+    if local_name is None:
         return False
-    # Reject plain tensor attributes attached to an nn.Module instance (e.g.
-    # `self.scale = torch.ones(1, 64)` when not registered as a buffer).
-    if saw_attr and isinstance(tx.f_locals.get(cur.local_name), torch.nn.Module):
+    guard_source = source.guard_source
+    if (
+        guard_source.is_specialized_nn_module()
+        or guard_source.is_unspecialized_nn_module()
+        or guard_source.is_fsdp_module()
+        or is_from_unspecialized_param_buffer_source(source)
+    ):
         return False
-    return True
+    # An FSDP-managed module keeps its own LOCAL source, so reads such as
+    # type(m).x or m.__dict__[k] on it carry no module guard source.
+    root = tx.output.root_tx.f_locals.get(local_name)
+    return not isinstance(root, torch.nn.Module)
 
 
 # Performs automatic dynamic dim determination.
