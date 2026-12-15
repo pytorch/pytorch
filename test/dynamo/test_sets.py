@@ -9,7 +9,6 @@ from collections.abc import Iterable
 
 import torch
 import torch._dynamo.test_case
-from torch._dynamo.eval_frame import _debug_get_cache_entry_list
 from torch._dynamo.exc import Unsupported
 from torch._dynamo.testing import CompileCounter
 from torch.testing._internal.common_utils import (
@@ -182,23 +181,6 @@ class MiscTests(torch._dynamo.test_case.TestCase):
         y, results = fn(x)
         self.assertEqual(y, x.sin())
         self.assertEqual(results, [3, 2, 2, 1, 1, 0, 0])
-
-    def test_hash_table_iterator_types(self):
-        from torch.utils._ordered_set import OrderedSet
-
-        def fn(x, input_keys):
-            d = {"a": 1}
-            od = OrderedDict(a=1)
-            iterables = [
-                *(d, d.keys(), d.values(), d.items()),
-                *(od, od.keys(), od.values(), od.items()),
-                *({1}, frozenset({1}), OrderedSet([1]), input_keys),
-            ]
-            return x + 1, [type(iter(obj)).__name__ for obj in iterables]
-
-        args = (torch.zeros(1), {"a": 1}.keys())
-        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
-        self.assertEqual(fn(*args), opt_fn(*args))
 
     def test_id_arithmetic_in_custom_hash_fullgraph(self):
         # id() of an object created inside the compiled region is a fake,
@@ -2163,57 +2145,6 @@ class SetSubclassSideEffectTests(torch._dynamo.test_case.TestCase):
         torch.compile(fn, backend="eager", fullgraph=True)(res, x)
         self.assertEqual(sorted(res), [1, 2, 9])
         self.assertEqual(calls, [])
-
-
-_REMOVAL_ONLY_MUTATIONS = {
-    "discard": lambda s: s.discard(2),
-    "remove": lambda s: s.remove(2),
-    "pop": lambda s: s.pop(),
-    "clear": lambda s: s.clear(),
-    "difference_update": lambda s: s.difference_update([2]),
-    "intersection_update": lambda s: s.intersection_update([1]),
-    "isub": lambda s: s.__isub__({2}),
-}
-
-
-@instantiate_parametrized_tests
-class SetInputMutationReplayTests(torch._dynamo.test_case.TestCase):
-    def _check(self, make, mutate):
-        def fn(s, x):
-            mutate(s)
-            return x + 1
-
-        ref, res = make(), make()
-        fn(ref, torch.ones(1))
-        torch.compile(fn, backend="eager", fullgraph=True)(res, torch.ones(1))
-        self.assertEqual(list(ref), list(res))
-
-    def test_explicit_init_removes_elements(self):
-        self._check(lambda: {1, 2, 3}, lambda s: s.__init__([1]))
-
-    @parametrize("op", sorted(_REMOVAL_ONLY_MUTATIONS))
-    def test_removal_only_mutations(self, op):
-        self._check(lambda: {1, 2, 3}, _REMOVAL_ONLY_MUTATIONS[op])
-
-    def test_ordered_set_reinsert_moves_to_end(self):
-        def mutate(s):
-            s.discard(1)
-            s.add(1)
-
-        from torch.utils._ordered_set import OrderedSet
-
-        self._check(lambda: OrderedSet([1, 2, 3]), mutate)
-
-    def test_unchanged_contents_skip_replay(self):
-        def fn(s, x):
-            s.add(1)
-            return x + 1
-
-        s = {1, 2}
-        torch.compile(fn, backend="eager", fullgraph=True)(s, torch.ones(1))
-        self.assertEqual(s, {1, 2})
-        (entry,) = _debug_get_cache_entry_list(fn.__code__)
-        self.assertNotIn("update", entry.code.co_names)
 
 
 if __name__ == "__main__":

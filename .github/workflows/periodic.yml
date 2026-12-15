@@ -58,7 +58,6 @@ jobs:
       build-environment: linux-jammy-cuda13.4-py3.11-gcc11
       docker-image-name: ci-image:pytorch-linux-jammy-cuda13.4-cudnn9-py3-gcc11
       ci-docker-hash: ${{ needs.get-label-type.outputs.ci-docker-hash }}
-      ci-docker-prefix: ${{ needs.get-label-type.outputs.ci-docker-prefix }}
       cuda-arch-list: '7.5 8.9'
       test-matrix: |
         { include: [
@@ -119,7 +118,6 @@ jobs:
       build-environment: linux-jammy-cuda13.5-py3.11-gcc11
       docker-image-name: ci-image:pytorch-linux-jammy-cuda13.5-cudnn9-py3-gcc11
       ci-docker-hash: ${{ needs.get-label-type.outputs.ci-docker-hash }}
-      ci-docker-prefix: ${{ needs.get-label-type.outputs.ci-docker-prefix }}
       cuda-arch-list: '7.5 8.9'
       test-matrix: |
         { include: [
@@ -178,7 +176,6 @@ jobs:
       build-environment: libtorch-linux-jammy-cuda13.4-py3.11-gcc11
       docker-image-name: ci-image:pytorch-linux-jammy-cuda13.4-cudnn9-py3-gcc11
       ci-docker-hash: ${{ needs.get-label-type.outputs.ci-docker-hash }}
-      ci-docker-prefix: ${{ needs.get-label-type.outputs.ci-docker-prefix }}
       build-generates-artifacts: false
       runner_prefix: "${{ needs.get-label-type.outputs.label-type }}"
       test-matrix: |
@@ -201,7 +198,6 @@ jobs:
       cuda-arch-list: '7.5 8.9'
       docker-image-name: ci-image:pytorch-linux-jammy-cuda13.4-cudnn9-py3-gcc11
       ci-docker-hash: ${{ needs.get-label-type.outputs.ci-docker-hash }}
-      ci-docker-prefix: ${{ needs.get-label-type.outputs.ci-docker-prefix }}
       test-matrix: |
         { include: [
           { config: "default", shard: 1, num_shards: 1 },
@@ -220,7 +216,6 @@ jobs:
       build-environment: linux-jammy-cuda13.4-cudnn9-py3.11-clang20
       docker-image-name: ci-image:pytorch-linux-jammy-cuda13.4-cudnn9-py3.11-clang20
       ci-docker-hash: ${{ needs.get-label-type.outputs.ci-docker-hash }}
-      ci-docker-prefix: ${{ needs.get-label-type.outputs.ci-docker-prefix }}
       test-matrix: |
         { include: [
           { config: "default", shard: 1, num_shards: 1 },
@@ -240,7 +235,6 @@ jobs:
       build-environment: linux-jammy-py3.11-gcc11-debug
       docker-image-name: ci-image:pytorch-linux-jammy-py3.11-clang21
       ci-docker-hash: ${{ needs.get-label-type.outputs.ci-docker-hash }}
-      ci-docker-prefix: ${{ needs.get-label-type.outputs.ci-docker-prefix }}
       test-matrix: |
         { include: [
           { config: "distributed", shard: 1, num_shards: 8, runner: "${{ needs.get-label-type.outputs.label-type }}l-x86iamx-8-64", owners: ["oncall:distributed", "oncall:debug-build"] },
@@ -281,7 +275,6 @@ jobs:
       build-environment: linux-jammy-py3.11-clang21
       docker-image-name: ci-image:pytorch-linux-jammy-py3.11-clang21
       ci-docker-hash: ${{ needs.get-label-type.outputs.ci-docker-hash }}
-      ci-docker-prefix: ${{ needs.get-label-type.outputs.ci-docker-prefix }}
       test-matrix: |
         { include: [
           { config: "crossref", shard: 1, num_shards: 5, runner: "${{ needs.get-label-type.outputs.label-type }}l-x86iavx512-8-64" },
@@ -320,7 +313,6 @@ jobs:
       build-environment: linux-jammy-cuda13.2-py3.11-gcc11
       docker-image-name: ci-image:pytorch-linux-jammy-cuda13.2-cudnn9-py3-gcc11
       ci-docker-hash: ${{ needs.get-label-type.outputs.ci-docker-hash }}
-      ci-docker-prefix: ${{ needs.get-label-type.outputs.ci-docker-prefix }}
       cuda-arch-list: '7.5 8.6 8.9'
       test-matrix: |
         { include: [
@@ -371,7 +363,6 @@ jobs:
       build-environment: linux-jammy-cuda13.2-py3.11-gcc11-debug
       docker-image-name: ci-image:pytorch-linux-jammy-cuda13.2-cudnn9-py3-gcc11
       ci-docker-hash: ${{ needs.get-label-type.outputs.ci-docker-hash }}
-      ci-docker-prefix: ${{ needs.get-label-type.outputs.ci-docker-prefix }}
       cuda-arch-list: 8.9
       test-matrix: |
         { include: [
@@ -414,7 +405,6 @@ jobs:
       build-environment: linux-jammy-cuda13.2-py3-gcc11-slow-gradcheck
       docker-image-name: ci-image:pytorch-linux-jammy-cuda13.2-cudnn9-py3-gcc11
       ci-docker-hash: ${{ needs.get-label-type.outputs.ci-docker-hash }}
-      ci-docker-prefix: ${{ needs.get-label-type.outputs.ci-docker-prefix }}
       cuda-arch-list: 8.6
       test-matrix: |
         { include: [

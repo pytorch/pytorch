@@ -24,9 +24,6 @@ BFloat16
 # torch/headeronly/util/Float4_e2m1fn_x2.h
 Float4_e2m1fn_x2
 
-# torch/headeronly/util/Float6_e2m3fn_x4.h
-Float6_e2m3fn_x4
-
 # torch/headeronly/util/Float8_e4m3fn.h
 Float8_e4m3fn
 
@@ -44,10 +41,6 @@ Float8_e5m3fnu
 
 # torch/headeronly/util/Float8_e8m0fnu.h
 Float8_e8m0fnu
-
-# torch/headeronly/util/FloatRounding.h
-FloatRoundingMode
-convert_with_rounding
 
 # torch/headeronly/util/Half.h
 Half

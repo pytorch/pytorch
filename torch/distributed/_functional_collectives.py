@@ -168,12 +168,12 @@ def broadcast(self: torch.Tensor, src: int, group: RANK_TYPES, tag: str = ""):
 
 
 def reduce(
-    tensor: torch.Tensor,
-    /,
+    self: torch.Tensor,
     dst: int,
     reduceOp: str | dist.ReduceOp,
     group: RANK_TYPES,
-) -> torch.Tensor:
+    tag: str = "",
+):
     """
     Reduces the tensor data across all processes onto ``dst``.
 
@@ -182,22 +182,20 @@ def reduce(
     Backward is a collective: every rank must run backward through the output.
 
     Args:
-        tensor (Tensor): Input tensor.
-        dst (int): Destination rank within the group (group-local rank).
-        reduceOp (str or ReduceOp): The reduction operation.
-        group (ProcessGroup, DeviceMesh, tuple[DeviceMesh, int], or str): The process
-            group to work on: a ``ProcessGroup``, 1D ``DeviceMesh``,
-            ``(DeviceMesh, dim)``, or group name.
+        dst (int): Destination rank within the group
+        reduceOp (str or ReduceOp): The reduction operation
+        group (ProcessGroup or List[int]): The process group to work on.
+        tag (str, optional): A unique identifier for the collective. Default: empty string
     """
-    group = _resolve_group(group)
+    group = _resolve_group(group, tag)
     reduce_op = reduceOp.lower() if isinstance(reduceOp, str) else reduceOp
-    out = torch.ops._c10d_functional.reduce(
-        tensor, dst, reduce_op, _group_or_group_name(group)
+    tensor = torch.ops._c10d_functional.reduce(
+        self, dst, reduce_op, _group_or_group_name(group)
     )
-    return _maybe_wrap_tensor(out)
+    return _maybe_wrap_tensor(tensor)
 
 
-def gather_single(tensor: torch.Tensor, /, dst: int, group: RANK_TYPES) -> torch.Tensor:
+def gather(self: torch.Tensor, dst: int, group: RANK_TYPES, tag: str = ""):
     """
     Gathers tensors from all processes onto ``dst``, concatenated along dim 0.
 
@@ -206,38 +204,31 @@ def gather_single(tensor: torch.Tensor, /, dst: int, group: RANK_TYPES) -> torch
     Backward is a collective: every rank must run backward through the output.
 
     Args:
-        tensor (Tensor): Input tensor.
-        dst (int): Destination rank within the group (group-local rank).
-        group (ProcessGroup, DeviceMesh, tuple[DeviceMesh, int], or str): The process
-            group to work on: a ``ProcessGroup``, 1D ``DeviceMesh``,
-            ``(DeviceMesh, dim)``, or group name.
+        dst (int): Destination rank within the group
+        group (ProcessGroup or List[int]): The process group to work on.
+        tag (str, optional): A unique identifier for the collective. Default: empty string
     """
-    group = _resolve_group(group)
-    out = torch.ops._c10d_functional.gather(tensor, dst, _group_or_group_name(group))
-    return _maybe_wrap_tensor(out)
+    group = _resolve_group(group, tag)
+    tensor = torch.ops._c10d_functional.gather(self, dst, _group_or_group_name(group))
+    return _maybe_wrap_tensor(tensor)
 
 
-def scatter_single(
-    tensor: torch.Tensor, /, src: int, group: RANK_TYPES
-) -> torch.Tensor:
+def scatter(self: torch.Tensor, src: int, group: RANK_TYPES, tag: str = ""):
     """
     Splits the tensor on ``src`` along dim 0 and sends one chunk to each process.
 
-    Every rank must pass a tensor of the same shape, whose dim 0 is divisible by the
-    group size; its data is ignored on ranks other than ``src``.
+    Every rank must pass a tensor of the same shape; its data is ignored on ranks other than ``src``.
 
     Backward is a collective: every rank must run backward through the output.
 
     Args:
-        tensor (Tensor): Input tensor to scatter on ``src``.
-        src (int): Source rank within the group (group-local rank).
-        group (ProcessGroup, DeviceMesh, tuple[DeviceMesh, int], or str): The process
-            group to work on: a ``ProcessGroup``, 1D ``DeviceMesh``,
-            ``(DeviceMesh, dim)``, or group name.
+        src (int): Source rank within the group
+        group (ProcessGroup or List[int]): The process group to work on.
+        tag (str, optional): A unique identifier for the collective. Default: empty string
     """
-    group = _resolve_group(group)
-    out = torch.ops._c10d_functional.scatter(tensor, src, _group_or_group_name(group))
-    return _maybe_wrap_tensor(out)
+    group = _resolve_group(group, tag)
+    tensor = torch.ops._c10d_functional.scatter(self, src, _group_or_group_name(group))
+    return _maybe_wrap_tensor(tensor)
 
 
 def all_reduce(

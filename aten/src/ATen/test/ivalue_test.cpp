@@ -710,7 +710,8 @@ TEST(IValueTest, IdentityComparisonAndHashing) {
 
   ASSERT_EQ(sampleIValues.size(), moreSampleIValues.size());
   for (const auto ii : c10::irange(sampleIValues.size())) {
-    if (sampleIValues[ii].isBlob() ||
+    if (sampleIValues[ii].isComplexDouble() ||
+        sampleIValues[ii].isBlob() ||
         sampleIValues[ii].isList() ||
         sampleIValues[ii].isFuture() ||
         sampleIValues[ii].isStream() ||
@@ -721,10 +722,8 @@ TEST(IValueTest, IdentityComparisonAndHashing) {
     }
     // Tuples may or may not have the same hash across instantiations.
     if (!sampleIValues[ii].isTuple()) {
-      // Constant strings will have the same pointer value, and complex
-      // numbers hash by value.
-      if (sampleIValues[ii].isPtrType() && !sampleIValues[ii].isString() &&
-          !sampleIValues[ii].isComplexDouble()) {
+      // Constant strings will have the same pointer value.
+      if (sampleIValues[ii].isPtrType() && !sampleIValues[ii].isString()) {
         EXPECT_NE(sampleIValues[ii].hash(), sampleIValues2[ii].hash())
           << " at index " << ii;
       } else {

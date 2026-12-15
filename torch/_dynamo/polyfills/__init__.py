@@ -25,7 +25,6 @@ C = TypeVar("C")
 
 
 if TYPE_CHECKING:
-    import re
     from types import ModuleType
 
     from ..utils import dict_keys
@@ -35,7 +34,6 @@ if TYPE_CHECKING:
     # Put the submodules here to avoid circular imports
     from . import (
         _collections as _collections,
-        _string as _string,
         builtins as builtins,
         functools as functools,
         heapq as heapq,
@@ -79,38 +77,6 @@ class NoEnterTorchFunctionMode(BaseTorchFunctionMode):
 def _fn_with_ctx(ctx: Any, fn: Callable[..., T], *args: Any, **kwargs: Any) -> T:
     with ctx:
         return fn(*args, **kwargs)
-
-
-# Pattern.sub/subn with a callable repl: the C regex engine cannot call a
-# traced function, so rebuild the result from finditer like pattern_subx in
-# Modules/_sre/sre.c.
-def pattern_subn(
-    pattern: re.Pattern[Any], repl: Any, string: Any, count: int = 0
-) -> tuple[Any, int]:
-    count = _operator_index(count)
-    pieces = []
-    last = n = 0
-    for m in pattern.finditer(string):
-        if count and n >= count:
-            break
-        start, end = m.span()
-        if last < start:
-            pieces.append(string[last:start])
-        item = repl(m)
-        if item is not None:
-            pieces.append(item)
-        last = end
-        n += 1
-    if last < len(string):
-        pieces.append(string[last:])
-    joiner = "" if isinstance(string, str) else b""
-    return joiner.join(pieces), n
-
-
-def pattern_sub(
-    pattern: re.Pattern[Any], repl: Any, string: Any, count: int = 0
-) -> Any:
-    return pattern_subn(pattern, repl, string, count)[0]
 
 
 def index(
@@ -460,50 +426,6 @@ def dictview_richcompare(
     if len_self < len_other:
         return False
     return all(item in self for item in other)
-
-
-_dict_view_set_types = (type({}.keys()), type({}.items()))
-
-
-# The dict view number slots are called with the operands in source order, so
-# `left` is the left operand even when only the right one is a dict view.
-# https://github.com/python/cpython/blob/v3.13.0/Objects/dictobject.c#L5995-L6260
-def dictview_or(left: Iterable[T], right: Iterable[T]) -> set[T]:
-    result = set(left)
-    result.update(right)
-    return result
-
-
-def dictview_sub(left: Iterable[T], right: Iterable[T]) -> set[T]:
-    result = set(left)
-    result.difference_update(right)
-    return result
-
-
-def dictview_xor(left: Iterable[T], right: Iterable[T]) -> set[T]:
-    # Skips dictitems_xor, CPython's items ^ items path, which compares values
-    # instead of hashing pairs. The results differ only when a value is
-    # unhashable: CPython can cancel such a pair, set(left) raises TypeError.
-    result = set(left)
-    result.symmetric_difference_update(right)
-    return result
-
-
-def dictview_and(left: Iterable[T], right: Iterable[T]) -> set[T]:
-    """Mirrors _PyDictView_Intersect, which picks the operand to iterate.
-
-    The result holds the iterated operand's elements, so which side wins
-    decides e.g. whether `{True: 0}.keys() & [1]` is `{1}` or `{True}`.
-    """
-    view, other = (
-        (left, right) if isinstance(left, _dict_view_set_types) else (right, left)
-    )
-    if type(other) is set and len(view) <= len(other):  # type: ignore[arg-type]
-        # CPython returns other.intersection(view), which iterates view.
-        return {item for item in view if item in other}
-    if isinstance(other, _dict_view_set_types) and len(other) > len(view):  # type: ignore[arg-type]
-        view, other = other, view
-    return {item for item in other if item in view}
 
 
 def dictview_isdisjoint(self: Iterable[T], other: Iterable[T]) -> bool:

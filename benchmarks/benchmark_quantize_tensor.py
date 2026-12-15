@@ -16,13 +16,8 @@ _KERNELS = {
     "mxfp8_dim_k_swizzle": ((-2, -1), False, True),
     "mxfp8_dim_m_swizzle": ((-1, -2), False, True),
     "mxfp8_dim_km_swizzle": ("dual", False, True),
-    "mxfp8_dim_km_32x32_swizzle": ("dual", True, True),
     "mxfp8_dim_k_32x32_swizzle": ((-2, -1), True, True),
     "mxfp8_dim_k": ((-2, -1), False, False),
-    "mxfp4_dim_k_swizzle": ((-2, -1), False, True),
-    "mxfp4_dim_m_swizzle": ((-1, -2), False, True),
-    "mxfp4_dim_km_swizzle": ("dual", False, True),
-    "mxfp4_dim_k": ((-2, -1), False, False),
 }
 _DTYPES = {
     "bfloat16": torch.bfloat16,
@@ -49,34 +44,30 @@ def _parse_sizes(value, name):
     return sizes
 
 
-def _reference_dim_k(input, square, swizzled, qformat):
+def _reference_dim_k(input, square, swizzled):
     if square:
         return mxfp8_32x32_swizzle_f(input)
     swizzle_type = SwizzleType.SWIZZLE_32_4_4 if swizzled else SwizzleType.NO_SWIZZLE
-    scales, qdata = to_mxfp(input, format=qformat, swizzle_type=swizzle_type)
+    scales, qdata = to_mxfp(input, format="mxfp8", swizzle_type=swizzle_type)
     return qdata, scales
 
 
-def _reference(input, dim: int, square, swizzled, qformat):
+def _reference(input, dim: int, square, swizzled):
     if input.ndim != 2 or dim not in (-2, -1, 0, 1):
         raise ValueError(f"unsupported quantization dim: {dim}")
     dim %= 2
     if dim == 0:
-        if not swizzled:
-            raise ValueError("dim-m benchmark reference requires swizzled scales")
-        qdata, scales = _reference_dim_k(
-            input.t().contiguous(), square, swizzled, qformat
-        )
+        if square or not swizzled:
+            raise ValueError("dim-m benchmark reference requires swizzled 1x32 scales")
+        qdata, scales = _reference_dim_k(input.t().contiguous(), square, swizzled)
         return qdata.t(), scales.t()
-    return _reference_dim_k(input, square, swizzled, qformat)
+    return _reference_dim_k(input, square, swizzled)
 
 
-def _benchmark_one(kernel, M, K, dtype, warmup, rep):
+def _benchmark_one(kernel, M, K, dtype):
     torch.manual_seed(0)
     input = torch.randn(M, K, dtype=dtype, device="cuda")
     selection, square, swizzled = _KERNELS[kernel]
-    qformat = kernel.split("_", 1)[0]
-    qdata_dtype = torch.float4_e2m1fn_x2 if qformat == "mxfp4" else torch.float8_e4m3fn
     swizzle_type = SwizzleType.SWIZZLE_32_4_4 if swizzled else SwizzleType.NO_SWIZZLE
     quantize = F.quantize_tensor_dual if selection == "dual" else F.quantize_tensor
 
@@ -84,7 +75,7 @@ def _benchmark_one(kernel, M, K, dtype, warmup, rep):
         return quantize(
             input,
             dim=(-2, -1) if selection == "dual" else selection,
-            qdata_dtype=qdata_dtype,
+            qdata_dtype=torch.float8_e4m3fn,
             scaling_algorithm=F.ScalingAlgorithm.MXFP_E8M0_RU,
             scaling_type=F.ScalingType.BlockWise1x32,
             swizzle_type=swizzle_type,
@@ -95,11 +86,11 @@ def _benchmark_one(kernel, M, K, dtype, warmup, rep):
     torch.cuda.synchronize()
     if selection == "dual":
         expected = (
-            *_reference(input, -1, square, swizzled, qformat),
-            *_reference(input, -2, square, swizzled, qformat),
+            *_reference(input, -1, square, swizzled),
+            *_reference(input, -2, square, swizzled),
         )
     else:
-        expected = _reference(input, selection[-1], square, swizzled, qformat)
+        expected = _reference(input, selection[-1], square, swizzled)
     if len(outputs) != len(expected):
         raise AssertionError(f"expected {len(expected)} outputs, got {len(outputs)}")
     for index, (output, reference) in enumerate(zip(outputs, expected)):
@@ -113,7 +104,7 @@ def _benchmark_one(kernel, M, K, dtype, warmup, rep):
         run()
     torch.cuda.synchronize()
 
-    gpu_time_ms = do_bench_using_profiling(run, warmup=warmup, rep=rep)
+    gpu_time_ms = do_bench_using_profiling(run)
     gbps = bytes_per_iter / (gpu_time_ms * 1e6)
     return gpu_time_ms, gbps
 
@@ -142,7 +133,7 @@ def _print_table(headers, rows):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Benchmark CUDA MXFP quantization")
+    parser = argparse.ArgumentParser(description="Benchmark CUDA MXFP8 quantization")
     parser.add_argument(
         "--kernel",
         default="mxfp8_dim_k_swizzle",
@@ -157,23 +148,9 @@ def main():
         help="comma-separated gpu_time_ms,tb_s",
     )
     parser.add_argument("--dtype", choices=tuple(_DTYPES), default="bfloat16")
-    parser.add_argument(
-        "--warmup",
-        type=int,
-        default=25,
-        help="profiling warmup budget in ms (default: 25)",
-    )
-    parser.add_argument(
-        "--rep",
-        type=int,
-        default=100,
-        help="profiling measurement budget in ms (default: 100)",
-    )
     args = parser.parse_args()
 
     try:
-        if args.warmup < 0 or args.rep <= 0:
-            raise ValueError("warmup must be nonnegative and rep must be positive")
         kernels = _parse_names(args.kernel, _KERNELS, "kernel")
         metrics = _parse_names(args.output_metrics, _OUTPUT_METRICS, "output_metrics")
         m_values = _parse_sizes(args.M if args.M is not None else "16384", "M")
@@ -203,16 +180,12 @@ def main():
 
     for index, kernel in enumerate(kernels):
         results = {
-            (m, k): _benchmark_one(
-                kernel, m, k, _DTYPES[args.dtype], args.warmup, args.rep
-            )
-            for m, k in shapes
+            (m, k): _benchmark_one(kernel, m, k, _DTYPES[args.dtype]) for m, k in shapes
         }
         if index:
             print()
         print(f"kernel: {kernel}  dtype: {args.dtype}")
         print(f"device: {device}")
-        print(f"profiling: warmup={args.warmup} ms, rep={args.rep} ms")
         if mk_mode == "pair":
             headers = ["(M, K)", *metrics]
             rows = [

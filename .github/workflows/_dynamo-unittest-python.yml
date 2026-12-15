@@ -23,10 +23,6 @@ on:
         required: false
         type: string
         default: ""
-      ci-docker-prefix:
-        required: false
-        type: string
-        default: ""
 
 jobs:
   dynamo-build:
@@ -38,7 +34,6 @@ jobs:
       build-environment: linux-jammy-py${{ inputs.python-version }}-clang21
       docker-image-name: ci-image:pytorch-linux-jammy-py${{ inputs.python-version }}-clang21
       ci-docker-hash: ${{ inputs.ci-docker-hash }}
-      ci-docker-prefix: ${{ inputs.ci-docker-prefix }}
       test-matrix: |
         { include: [
           { config: "dynamo_core", shard: 1, num_shards: 1, runner: "${{ inputs.label-type }}${{ inputs.runner }}" },

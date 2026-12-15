@@ -544,11 +544,6 @@ class HuggingfaceRunner(BenchmarkRunner):
                 return 1e-2, cosine
         else:
             if (
-                self.args.bfloat16
-                and name in self._config["tolerance"]["higher_inference_bf16"]
-            ):
-                return 8e-2, cosine
-            if (
                 current_device == "cpu"
                 and name in self._config["tolerance"]["higher_inference_cpu"]
             ):

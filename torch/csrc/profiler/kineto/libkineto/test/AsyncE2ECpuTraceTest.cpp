@@ -45,7 +45,7 @@ namespace {
 //
 // Note that this test is CPU-only.
 TEST(AsyncE2ECpuTraceTest, OnDemandConfigCollectsCpuOpIntoTraceFile) {
-  GenericActivityProfiler profiler(/*hasDeviceToTrace=*/false);
+  GenericActivityProfiler profiler(/*cpuOnly=*/true);
   AsyncActivityProfilerHandler handler(profiler);
 
   const TempTraceFile traceFile =

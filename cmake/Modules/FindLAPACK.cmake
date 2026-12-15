@@ -230,8 +230,8 @@ if(BLAS_FOUND)
     endif()
   endif()
 
-  # BLIS doesn't provide LAPACK, so channel it through the generic path as well
-  IF((NOT LAPACK_INFO) AND (BLAS_INFO STREQUAL "generic" OR BLAS_INFO STREQUAL "blis"))
+  # Generic LAPACK library?
+  IF((NOT LAPACK_INFO) AND (BLAS_INFO STREQUAL "generic"))
     check_lapack_libraries(
       LAPACK_LIBRARIES
       LAPACK

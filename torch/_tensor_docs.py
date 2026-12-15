@@ -2521,7 +2521,7 @@ add_docstr_all(
     r"""
 index_put(indices, values, accumulate=False) -> Tensor
 
-Out-of-place version of :meth:`~Tensor.index_put_`.
+Out-place version of :meth:`~Tensor.index_put_`.
 """,
 )
 
@@ -3069,7 +3069,7 @@ add_docstr_all(
     r"""
 log_normal_(mean=1, std=2, *, generator=None)
 
-Fills :attr:`self` tensor with numbers sampled from the log-normal distribution
+Fills :attr:`self` tensor with numbers samples from the log-normal distribution
 parameterized by the given mean :math:`\mu` and standard deviation
 :math:`\sigma`. Note that :attr:`mean` and :attr:`std` are the mean and
 standard deviation of the underlying normal distribution, and not of the
@@ -3658,7 +3658,7 @@ add_docstr_all(
     r"""
 normal_(mean=0, std=1, *, generator=None) -> Tensor
 
-Fills :attr:`self` tensor with elements sampled from the normal distribution
+Fills :attr:`self` tensor with elements samples from the normal distribution
 parameterized by :attr:`mean` and :attr:`std`.
 """,
 )
@@ -5185,17 +5185,13 @@ transfers and reusing CPU buffers.
 
 Here are the ways to call ``to``:
 
-.. method:: to(dtype, non_blocking=False, copy=False, *, memory_format=torch.preserve_format, round=None) -> Tensor
+.. method:: to(dtype, non_blocking=False, copy=False, memory_format=torch.preserve_format) -> Tensor
    :noindex:
 
     Returns a Tensor with the specified :attr:`dtype`
 
     Args:
         {memory_format}
-
-        round (str, optional): if given, the direction in which to round
-        values that :attr:`dtype` cannot represent; see the note on
-        :attr:`round` below.
 
 .. note::
 
@@ -5204,7 +5200,7 @@ Here are the ways to call ``to``:
     If the truncated value cannot fit into the target type (e.g., casting ``torch.inf`` to ``torch.long``),
     the behavior is undefined and the result may vary across platforms.
 
-.. method:: to(device=None, dtype=None, non_blocking=False, copy=False, *, memory_format=torch.preserve_format, round=None) -> Tensor
+.. method:: to(device=None, dtype=None, non_blocking=False, copy=False, memory_format=torch.preserve_format) -> Tensor
    :noindex:
 
     Returns a Tensor with the specified :attr:`device` and (optional)
@@ -5220,11 +5216,7 @@ Here are the ways to call ``to``:
     Args:
         {memory_format}
 
-        round (str, optional): if given, the direction in which to round
-        values that :attr:`dtype` cannot represent; see the note on
-        :attr:`round` below.
-
-.. method:: to(other, non_blocking=False, copy=False, *, memory_format=torch.preserve_format, round=None) -> Tensor
+.. method:: to(other, non_blocking=False, copy=False) -> Tensor
    :noindex:
 
     Returns a Tensor with same :class:`torch.dtype` and :class:`torch.device` as
@@ -5237,46 +5229,12 @@ Here are the ways to call ``to``:
     When :attr:`copy` is set, a new Tensor is created even when the Tensor
     already matches the desired conversion.
 
-    Args:
-        {memory_format}
-
-        round (str, optional): if given, the direction in which to round
-        values that the dtype of :attr:`other` cannot represent; see the
-        note on :attr:`round` below.
-
 .. note::
 
     When :attr:`non_blocking` is ``True`` and the conversion is issued on
     a non-default CUDA stream, the caller is responsible for proper
     cross-stream synchronization. See :ref:`cuda-stream-semantics` for
     the required pattern.
-
-.. note::
-
-    :attr:`round` rounds the values that the dtype cannot represent, in an
-    IEEE 754 direction: ``"to_nearest_even"`` (as without :attr:`round`),
-    ``"toward_zero"``, ``"toward_positive"`` or ``"toward_negative"``. The exact
-    value is rounded once, also from ``float64``. It needs a strided, non-nested
-    floating-point tensor and a dtype that cannot represent every value of the
-    tensor's dtype, runs on the CPU or a CUDA device (tensors on other devices
-    only while moving to or from one), and is only available in Python.
-
-    Values whose magnitude is rounded down saturate at the largest finite
-    value; other overflows give infinity or, for dtypes without infinity, what a
-    conversion without :attr:`round` gives (the largest finite value for
-    ``torch.float8_e4m3fn`` and ``torch.float8_e5m3fnu``, NaN otherwise). The
-    unsigned ``torch.float8_e8m0fnu`` and ``torch.float8_e5m3fnu`` round the
-    magnitude, so ``"toward_negative"`` behaves like ``"toward_zero"``;
-    ``torch.float8_e8m0fnu`` clamps below :math:`2^{{-127}}` and rounds ties up.
-    Infinities and NaN convert as without :attr:`round`, in every mode (NaN's
-    sign and payload may differ).
-
-    A device change is a separate transfer, blocking (even with
-    :attr:`non_blocking`) when the conversion then runs on the CPU, and the
-    result is never ``self``. The gradient is the identity, as for a plain
-    conversion. On a DTensor with a ``Partial`` sum or average placement (or
-    max or min, when converting to a float8 dtype), the input is reduced before
-    it is rounded (a conversion without :attr:`round` keeps the placement).
 
 Example::
 
@@ -5298,12 +5256,6 @@ Example::
     >>> tensor.to(other, non_blocking=True)
     tensor([[-0.5044,  0.0005],
             [ 0.3310, -0.0584]], dtype=torch.float64, device='cuda:0')
-
-    >>> x = torch.tensor([0.1, -0.1])
-    >>> x.to(torch.bfloat16)
-    tensor([ 0.1001, -0.1001], dtype=torch.bfloat16)
-    >>> x.to(torch.bfloat16, round="toward_zero")
-    tensor([ 0.0996, -0.0996], dtype=torch.bfloat16)
 """.format(**common_args),
 )
 
@@ -6205,9 +6157,6 @@ must be true:
 
     * ``self.dim()`` must be greater than 0.
     * ``self.stride(-1)`` must be 1.
-    * One of the two element sizes must divide the other (for example, the
-      3-byte ``torch.float6_e2m3fn_x4`` can be viewed as ``torch.uint8`` but
-      not as ``torch.int16``).
 
 Additionally, if the element size of :attr:`dtype` is greater than that of
 ``self.dtype``, the following conditions must be true as well:

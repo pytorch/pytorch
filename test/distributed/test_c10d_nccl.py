@@ -76,6 +76,7 @@ from torch.testing._internal.common_distributed import (
     core_dumps_disabled,
     get_required_world_size,
     get_timeout,
+    init_multigpu_helper,
     MultiProcContinuousTest,
     MultiProcessTestCase,
     PLATFORM_SUPPORTS_SYMM_MEM,
@@ -84,7 +85,6 @@ from torch.testing._internal.common_distributed import (
     requires_nccl,
     requires_nccl_shrink,
     requires_nccl_version,
-    requires_single_node,
     requires_world_size,
     skip_if_lt_x_gpu,
     skip_if_rocm_ver_atleast_multiprocess,
@@ -416,7 +416,7 @@ class ProcessGroupNCCLInitTest(MultiProcessTestCase):
 
     @property
     def device(self):
-        return torch.device(device_type, self.local_rank)
+        return torch.device(device_type, self.rank % self.world_size)
 
     # A helper with the must-needed init args for test infra.
     # kwargs can be filled in by individual init tests.
@@ -511,6 +511,11 @@ class ProcessGroupNCCLGroupTest(MultiProcessTestCase):
         return get_required_world_size(self, 2)
 
     @property
+    def rank_to_GPU(self):
+        # return rank to GPU map
+        return init_multigpu_helper(self.world_size, NCCL_BACKEND)
+
+    @property
     def destroy_pg_upon_exit(self) -> bool:
         # This TestCase focuses on creation, destroy and abort of PG's. So it
         # does not need auto-destroy upon exit.
@@ -541,7 +546,7 @@ class ProcessGroupNCCLGroupTest(MultiProcessTestCase):
 
         store = c10d.FileStore(self.file_name, self.world_size)
         self._create_process_group_nccl(store, self.opts())
-        device = self.local_rank
+        device = self.rank_to_GPU[self.rank][0]
 
         t = torch.rand(10, 10, device=device)
         # First allreduce to initialize state.
@@ -583,7 +588,7 @@ class ProcessGroupNCCLGroupTest(MultiProcessTestCase):
 
         store = c10d.FileStore(self.file_name, self.world_size)
         device = torch.device(
-            f"{device_type}:{self.local_rank % device_module.device_count()}"
+            f"{device_type}:{self.rank % device_module.device_count()}"
         )
         c10d.init_process_group(
             NCCL_BACKEND,
@@ -609,7 +614,7 @@ class ProcessGroupNCCLGroupTest(MultiProcessTestCase):
         # TODO: expand this test to non-blocking mode
         store = c10d.FileStore(self.file_name, self.world_size)
         device = torch.device(
-            f"{device_type}:{self.local_rank % device_module.device_count()}"
+            f"{device_type}:{self.rank % device_module.device_count()}"
         )
 
         # initialize pg for the first time
@@ -660,8 +665,9 @@ class ProcessGroupNCCLGroupTest(MultiProcessTestCase):
         os.environ[EVENT_CACHE_ENV] = "1"
         store = c10d.FileStore(self.file_name, self.world_size)
         self._create_process_group_nccl(store, self.opts())
+        device = self.rank_to_GPU[self.rank][0]
 
-        t = torch.rand(10, 10, device=self.local_rank)
+        t = torch.rand(10, 10, device=device)
         # First allreduce to initialize state.
         dist.all_reduce(t)
         dist.all_reduce(t)
@@ -703,7 +709,7 @@ class ProcessGroupNCCLGroupTest(MultiProcessTestCase):
         pg = self._create_process_group_nccl(store, self.opts())
         backend = pg._get_backend(torch.device(device_type))
 
-        device = self.local_rank
+        device = self.rank_to_GPU[self.rank][0]
         # Cover different buffer sizes
         if type == torch.float64:
             size = (1024,)  # 1K elements
@@ -757,7 +763,7 @@ class ProcessGroupNCCLGroupTest(MultiProcessTestCase):
         # should not check on receive buffer
         os.environ[f"{BACKEND_ENV_PREFIX}_NAN_CHECK"] = "1"
         store = c10d.FileStore(self.file_name, self.world_size)
-        device = torch.device(f"{device_type}:{self.local_rank:d}")
+        device = torch.device(f"{device_type}:{self.rank:d}")
         c10d.init_process_group(
             backend=NCCL_BACKEND,
             store=store,
@@ -783,7 +789,7 @@ class ProcessGroupNCCLGroupTest(MultiProcessTestCase):
     @skip_if_lt_x_gpu(2)
     def test_nan_check(self):
         # Not expecting an error, NaN check should not make legit code fail
-        device = torch.device(f"{device_type}:{self.local_rank:d}")
+        device = torch.device(f"{device_type}:{self.rank:d}")
         os.environ[f"{BACKEND_ENV_PREFIX}_NAN_CHECK"] = "1"
         store = c10d.FileStore(self.file_name, self.world_size)
         c10d.init_process_group(
@@ -812,7 +818,7 @@ class ProcessGroupNCCLGroupTest(MultiProcessTestCase):
             rank=self.rank,
             world_size=self.world_size,
         )
-        device = torch.device(f"{device_type}:{self.local_rank:d}")
+        device = torch.device(f"{device_type}:{self.rank:d}")
         device_module.set_device(device)
         world_size = self.world_size
 
@@ -885,14 +891,14 @@ class ProcessGroupNCCLGroupTest(MultiProcessTestCase):
         """
         if torch.version.hip:
             # Raises ModuleNotFoundError if amdsmi is not available.
-            handle = torch.cuda._get_amdsmi_handler(self.local_rank)
+            handle = torch.cuda._get_amdsmi_handler(self.rank)
             import amdsmi
         else:
             import pynvml
 
             pynvml.nvmlInit()
 
-        device = torch.device(f"{device_type}:{self.local_rank:d}")
+        device = torch.device(f"{device_type}:{self.rank:d}")
         x = torch.empty((1,), device=device)
         work = c10d.all_reduce(x, async_op=True)
 
@@ -903,7 +909,7 @@ class ProcessGroupNCCLGroupTest(MultiProcessTestCase):
         if torch.version.hip:
             processes = amdsmi.amdsmi_get_gpu_process_list(handle)
         else:
-            handle = pynvml.nvmlDeviceGetHandleByIndex(self.local_rank)
+            handle = pynvml.nvmlDeviceGetHandleByIndex(self.rank)
             processes = pynvml.nvmlDeviceGetComputeRunningProcesses(handle)
         nprocs = len(processes)
 
@@ -928,7 +934,7 @@ class ProcessGroupNCCLGroupTest(MultiProcessTestCase):
                 "memory, while the first RCCL kernel launch allocates ~1 GB of scratch "
                 "on the rank's own device, so memory growth cannot detect it."
             )
-        device = torch.device(f"{device_type}:{self.local_rank:d}")
+        device = torch.device(f"{device_type}:{self.rank:d}")
         x = torch.empty((1,), device=device)
         # Rank 0 takes a snapshot before collective -- this snapshot should have
         # included rank 0's own context.
@@ -968,7 +974,7 @@ class ProcessGroupNCCLGroupTest(MultiProcessTestCase):
     def test_extra_cuda_context(self):
         # Check if non-0 ranks would create extra CUDA/XPU context on device 0
         store = c10d.FileStore(self.file_name, self.world_size)
-        device = torch.device(f"{device_type}:{self.local_rank:d}")
+        device = torch.device(f"{device_type}:{self.rank:d}")
         c10d.init_process_group(
             backend=NCCL_BACKEND,
             store=store,
@@ -995,7 +1001,7 @@ class ProcessGroupNCCLGroupTest(MultiProcessTestCase):
 
         # Check if non-0 ranks would create extra CUDA/XPU context on device 0
         store = c10d.FileStore(self.file_name, self.world_size)
-        device = torch.device(f"{device_type}:{self.local_rank:d}")
+        device = torch.device(f"{device_type}:{self.rank:d}")
         c10d.init_process_group(
             backend=NCCL_BACKEND,
             store=store,
@@ -1017,7 +1023,7 @@ class ProcessGroupNCCLGroupTest(MultiProcessTestCase):
         # Wait for every rank to finish the operations without touching CUDA/XPU.
         store.barrier("sync_ops_done", self.world_size)
 
-        handle = pynvml.nvmlDeviceGetHandleByIndex(self.local_rank)
+        handle = pynvml.nvmlDeviceGetHandleByIndex(self.rank)
         processes = pynvml.nvmlDeviceGetComputeRunningProcesses(handle)
         nprocs = len(processes)
 
@@ -1038,8 +1044,9 @@ class ProcessGroupNCCLGroupTest(MultiProcessTestCase):
         os.environ["TORCH_NCCL_ASYNC_ERROR_HANDLING"] = "0"
         store = c10d.FileStore(self.file_name, self.world_size)
         pg = self._create_process_group_nccl(store, self.opts())
+        device = self.rank_to_GPU[self.rank][0]
 
-        t = torch.rand(10, 10, device=self.local_rank)
+        t = torch.rand(10, 10, device=device)
         # First allreduce to initialize state.
         pg.allreduce(t)
         # force destruction before terminating comms, destructor would terminate comms
@@ -1055,8 +1062,9 @@ class ProcessGroupNCCLGroupTest(MultiProcessTestCase):
 
         store = c10d.FileStore(self.file_name, self.world_size)
         pg = self._create_process_group_nccl(store, self.opts())
+        device = self.rank_to_GPU[self.rank][0]
 
-        t = torch.rand(10, 10, device=self.local_rank)
+        t = torch.rand(10, 10, device=device)
         # First allreduce to initialize state.
         pg.allreduce(t)
 
@@ -1074,7 +1082,7 @@ class ProcessGroupNCCLGroupTest(MultiProcessTestCase):
     def test_abort_in_destroy_multi_pgs(self):
         store = c10d.FileStore(self.file_name, self.world_size)
         pg = self._create_process_group_nccl(store, self.opts())
-        device = self.local_rank
+        device = self.rank_to_GPU[self.rank][0]
         t = torch.rand(10, 10, device=device)
         # First allreduce to initialize default PG's communicator.
         pg.allreduce(t).wait()
@@ -1099,7 +1107,7 @@ class ProcessGroupNCCLGroupTest(MultiProcessTestCase):
     def test_abort_in_destroy_mixed_empty_pgs(self):
         store = c10d.FileStore(self.file_name, self.world_size)
         pg = self._create_process_group_nccl(store, self.opts())
-        device = self.local_rank
+        device = self.rank_to_GPU[self.rank][0]
         t = torch.rand(10, 10, device=device)
         # First allreduce to initialize default PG's communicator.
         pg.allreduce(t).wait()
@@ -1144,9 +1152,7 @@ class ProcessGroupNCCLGroupTest(MultiProcessTestCase):
 
     def _check_nccl_timeout(self, expected_timeout):
         pg = dist.distributed_c10d._get_default_group()
-        options = pg._get_backend(
-            torch.device(f"{device_type}:{self.local_rank}")
-        ).options
+        options = pg._get_backend(torch.device(f"{device_type}:{self.rank}")).options
         self.assertEqual(options._timeout, expected_timeout)
 
     @requires_accelerator_dist_backend(["nccl", "xccl"])
@@ -1213,11 +1219,11 @@ class ProcessGroupNCCLGroupTest(MultiProcessTestCase):
         )
         dist.init_process_group(**opts)
         pg = dist.distributed_c10d._get_default_group()
-        pg.allreduce(torch.rand(10).to(f"{device_type}:{self.local_rank}"))
+        pg.allreduce(torch.rand(10).to(f"{device_type}:{self.rank}"))
         self._check_nccl_timeout(timedelta(seconds=123))
         dist.set_timeout(timedelta(seconds=23), pg)
         self._check_nccl_timeout(timedelta(seconds=23))
-        pg.allreduce(torch.rand(10).to(f"{device_type}:{self.local_rank}"))
+        pg.allreduce(torch.rand(10).to(f"{device_type}:{self.rank}"))
         dist.set_timeout(timedelta(seconds=252), pg)
         self._check_nccl_timeout(timedelta(seconds=252))
         # the deprecated `_set_pg_timeout` alias still works
@@ -1233,7 +1239,7 @@ class ProcessGroupNCCLGroupTest(MultiProcessTestCase):
     @parametrize("backend", [None, NCCL_BACKEND])
     @xfailIf(TEST_XPU)  # XCCL Work does not support getTimeout: #torch-xpu-ops/5385
     def test_extend_nccl_pg_timeout(self, backend):
-        device_module.set_device(self.local_rank)
+        device_module.set_device(self.rank)
         store = c10d.FileStore(self.file_name, self.world_size)
         opts = dict(
             backend=backend,
@@ -1244,7 +1250,7 @@ class ProcessGroupNCCLGroupTest(MultiProcessTestCase):
         )
         dist.init_process_group(**opts)
         pg = dist.distributed_c10d._get_default_group()
-        w = pg.allreduce(torch.rand(10).to(f"{device_type}:{self.local_rank}"))
+        w = pg.allreduce(torch.rand(10).to(f"{device_type}:{self.rank}"))
         self.assertEqual(w.timeout, timedelta(seconds=123))
         w.wait()
         dist.set_timeout(timedelta(seconds=3), pg)
@@ -1256,18 +1262,18 @@ class ProcessGroupNCCLGroupTest(MultiProcessTestCase):
             # w1 completing earlier releases its extension before w2 exists.
             store.wait(["extend_timeout_issued"])
             time.sleep(5)
-            pg.allreduce(torch.rand(10).to(f"{device_type}:{self.local_rank}"))
+            pg.allreduce(torch.rand(10).to(f"{device_type}:{self.rank}"))
             time.sleep(5)
-            pg.allreduce(torch.rand(5).to(f"{device_type}:{self.local_rank}"))
-            w = pg.allreduce(torch.rand(10).to(f"{device_type}:{self.local_rank}"))
+            pg.allreduce(torch.rand(5).to(f"{device_type}:{self.rank}"))
+            w = pg.allreduce(torch.rand(10).to(f"{device_type}:{self.rank}"))
             self.assertEqual(w.timeout, timedelta(seconds=3))
             w.wait()
         else:
             dist.distributed_c10d._add_ephemeral_timeout_for_all_pgs(
                 timedelta(seconds=10)
             )
-            w1 = pg.allreduce(torch.rand(10).to(f"{device_type}:{self.local_rank}"))
-            w2 = pg.allreduce(torch.rand(5).to(f"{device_type}:{self.local_rank}"))
+            w1 = pg.allreduce(torch.rand(10).to(f"{device_type}:{self.rank}"))
+            w2 = pg.allreduce(torch.rand(5).to(f"{device_type}:{self.rank}"))
             store.set("extend_timeout_issued", "1")
             self.assertEqual(w1.timeout, timedelta(seconds=13))
             self.assertEqual(w2.timeout, timedelta(seconds=13))
@@ -1277,8 +1283,8 @@ class ProcessGroupNCCLGroupTest(MultiProcessTestCase):
             )
             # Since we are not block wait so use a sync here to leave enough time
             # for watchdog to reset first timeout extension.
-            device_module.synchronize(torch.device(f"{device_type}:{self.local_rank}"))
-            w = pg.allreduce(torch.rand(10).to(f"{device_type}:{self.local_rank}"))
+            device_module.synchronize(torch.device(f"{device_type}:{self.rank}"))
+            w = pg.allreduce(torch.rand(10).to(f"{device_type}:{self.rank}"))
             self.assertEqual(w.timeout, timedelta(seconds=8))
             w.wait()
         # Tear down explicitly so the nccl2 watchdog is stopped before
@@ -1293,7 +1299,7 @@ class ProcessGroupNCCLGroupTest(MultiProcessTestCase):
         # ranks use the "transparent" `ncclCommSplit` optimization.
         store = c10d.FileStore(self.file_name, self.world_size)
         device = torch.device(
-            f"{device_type}:{self.local_rank % device_module.device_count()}"
+            f"{device_type}:{self.rank % device_module.device_count()}"
         )
         c10d.init_process_group(
             NCCL_BACKEND,
@@ -1316,7 +1322,7 @@ class ProcessGroupNCCLGroupTest(MultiProcessTestCase):
         # Test `ncclCommSplit` for smaller subgroups of the world when
         # we've passed a specific device_id to init_process_group.
         store = c10d.FileStore(self.file_name, self.world_size)
-        device = torch.device(f"{device_type}:{self.local_rank}")
+        device = torch.device(f"{device_type}:{self.rank}")
         pg = self._create_process_group_nccl(store, self.opts(), device_id=device)
         backend = pg._get_backend(torch.device(device))
 
@@ -1340,7 +1346,7 @@ class ProcessGroupNCCLGroupTest(MultiProcessTestCase):
         # Test `ncclCommSplit` for smaller subgroups of the world when
         # we've passed a specific device_id to init_process_group.
         store = c10d.FileStore(self.file_name, self.world_size)
-        device = torch.device(f"{device_type}:{self.local_rank}")
+        device = torch.device(f"{device_type}:{self.rank}")
         # default PG comm is not initialized yet
         pg = self._create_process_group_nccl(store, self.opts())
         backend = pg._get_backend(torch.device(device))
@@ -1361,7 +1367,7 @@ class ProcessGroupNCCLGroupTest(MultiProcessTestCase):
         # The parent has no communicator yet, so the member creates the child
         # via a fresh init and non-members have no nocolor split to join.
         store = c10d.FileStore(self.file_name, self.world_size)
-        device = torch.device(f"cuda:{self.local_rank}")
+        device = torch.device(f"cuda:{self.rank}")
         pg = self._create_process_group_nccl(store, self.opts())
         backend = pg._get_backend(device)
         opts = self.opts()
@@ -1383,7 +1389,7 @@ class ProcessGroupNCCLGroupTest(MultiProcessTestCase):
         # Test `ncclCommSplit` for smaller subgroups of the world when
         # we've passed a specific device_id to init_process_group.
         store = c10d.FileStore(self.file_name, self.world_size)
-        device = torch.device(f"{device_type}:{self.local_rank}")
+        device = torch.device(f"{device_type}:{self.rank}")
         pg = self._create_process_group_nccl(store, self.opts(), device_id=device)
         backend = pg._get_backend(torch.device(device))
 
@@ -1425,7 +1431,7 @@ class ProcessGroupNCCLGroupTest(MultiProcessTestCase):
     @xfailIf(TEST_XPU)  # XCCL does not support splitting: #torch-xpu-ops/5385
     def test_comm_split_initialized_parent_with_lazy_default(self):
         store = c10d.FileStore(self.file_name, self.world_size)
-        device = torch.device(f"{device_type}:{self.local_rank}")
+        device = torch.device(f"{device_type}:{self.rank}")
         default_pg = self._create_process_group_nccl(store, self.opts())
         default_backend = default_pg._get_backend(device)
         self.assertFalse(default_backend._is_initialized())
@@ -1463,7 +1469,7 @@ class ProcessGroupNCCLGroupTest(MultiProcessTestCase):
         # global_ranks_in_group, and split() then indexed that empty vector and
         # segfaulted on a null data pointer.
         store = c10d.FileStore(self.file_name, self.world_size)
-        device = torch.device(f"{device_type}:{self.local_rank}")
+        device = torch.device(f"{device_type}:{self.rank}")
         # (1) burn local_id_ == 0 on an unrelated nccl pg.
         c10d.init_process_group(
             NCCL_BACKEND,
@@ -1502,7 +1508,7 @@ class ProcessGroupNCCLGroupTest(MultiProcessTestCase):
         # Test `ncclCommSplit` for smaller subgroups of the world when
         # we've passed a specific device_id to init_process_group.
         store = c10d.FileStore(self.file_name, self.world_size)
-        device = torch.device(f"{device_type}:{self.local_rank}")
+        device = torch.device(f"{device_type}:{self.rank}")
         # pg = self._create_process_group_nccl(store, self.opts(), device_id=device)
         # create nccl processgroup with opts
         c10d.init_process_group(
@@ -1559,7 +1565,7 @@ class ProcessGroupNCCLGroupTest(MultiProcessTestCase):
         # Out-of-order ranks are preserved: position in the list determines
         # group rank, so group rank 0 is the highest parent rank.
         store = c10d.FileStore(self.file_name, self.world_size)
-        device = torch.device(f"{device_type}:{self.local_rank}")
+        device = torch.device(f"{device_type}:{self.rank}")
         pg = self._create_process_group_nccl(store, self.opts(), device_id=device)
 
         subg_ranks = list(range(self.world_size - 1, -1, -1))
@@ -1584,7 +1590,7 @@ class ProcessGroupNCCLGroupTest(MultiProcessTestCase):
         # child via the new `backend` arg. The child should only have the cuda
         # backend, and the gloo backend should not be split.
         store = c10d.FileStore(self.file_name, self.world_size)
-        device = torch.device(f"{device_type}:{self.local_rank}")
+        device = torch.device(f"{device_type}:{self.rank}")
         c10d.init_process_group(
             f"cpu:gloo,{device_type}:{NCCL_BACKEND}",
             world_size=self.world_size,
@@ -1638,7 +1644,7 @@ class ProcessGroupNCCLGroupTest(MultiProcessTestCase):
     @xfailIf(TEST_XPU)  # XCCL does not support splitting: #torch-xpu-ops/5385
     def test_comm_split_group_backend_validation(self):
         store = c10d.FileStore(self.file_name, self.world_size)
-        device = torch.device(f"{device_type}:{self.local_rank}")
+        device = torch.device(f"{device_type}:{self.rank}")
         c10d.init_process_group(
             f"cpu:gloo,{device_type}:{NCCL_BACKEND}",
             world_size=self.world_size,
@@ -1671,7 +1677,7 @@ class ProcessGroupNCCLGroupTest(MultiProcessTestCase):
         os.environ["TORCH_NCCL_USE_COMM_NONBLOCKING"] = "1"
         os.environ["TORCH_NCCL_NONBLOCKING_TIMEOUT"] = "100"
         store = c10d.FileStore(self.file_name, self.world_size)
-        device = self.local_rank
+        device = self.rank_to_GPU[self.rank][0]
         pg = self._create_process_group_nccl(store, self.opts())
         backend = pg._get_backend(torch.device(device))
         self.assertEqual(backend.comm_split_count(), 0)
@@ -1695,7 +1701,7 @@ class ProcessGroupNCCLGroupTest(MultiProcessTestCase):
         os.environ["TORCH_NCCL_USE_COMM_NONBLOCKING"] = "1"
         os.environ["TORCH_NCCL_NONBLOCKING_TIMEOUT"] = "100"
         store = c10d.FileStore(self.file_name, self.world_size)
-        device = torch.device(f"{device_type}:{self.local_rank}")
+        device = torch.device(f"{device_type}:{self.rank}")
         # bound device to trigger eager init mode
         pg = self._create_process_group_nccl(store, self.opts(), device_id=device)
         backend = pg._get_backend(torch.device(device))
@@ -1718,7 +1724,7 @@ class ProcessGroupNCCLGroupTest(MultiProcessTestCase):
         os.environ["TORCH_NCCL_USE_COMM_NONBLOCKING"] = "1"
         os.environ["TORCH_NCCL_NONBLOCKING_TIMEOUT"] = "100"
         store = c10d.FileStore(self.file_name, self.world_size)
-        device = self.local_rank
+        device = self.rank_to_GPU[self.rank][0]
         self._create_process_group_nccl(store, self.opts())
         # Generate the same tensor
         send_tensor = torch.ones(10, 10, device=device)
@@ -1735,7 +1741,7 @@ class ProcessGroupNCCLGroupTest(MultiProcessTestCase):
     def test_subgroup_p2p(self, eager_init: bool):
         store = c10d.FileStore(self.file_name, self.world_size)
         device = torch.device(
-            f"{device_type}:{self.local_rank % device_module.device_count()}"
+            f"{device_type}:{self.rank % device_module.device_count()}"
         )
         c10d.init_process_group(
             NCCL_BACKEND,
@@ -1759,7 +1765,7 @@ class ProcessGroupNCCLGroupTest(MultiProcessTestCase):
     @xfailIf(TEST_XPU)  # _get_process_group_uid is NCCL-only: #torch-xpu-ops/5385
     def test_get_uid(self):
         store = c10d.FileStore(self.file_name, self.world_size)
-        device = torch.device(f"{device_type}:{self.local_rank}")
+        device = torch.device(f"{device_type}:{self.rank}")
         pg = self._create_process_group_nccl(store, self.opts(), device_id=device)
         from torch.distributed.distributed_c10d import _get_process_group_uid
 
@@ -1771,7 +1777,7 @@ class ProcessGroupNCCLGroupTest(MultiProcessTestCase):
     @skip_but_pass_in_sandcastle_if(not TEST_MULTIACCELERATOR, "Need 2+ accelerators")
     def test_set_process_group_desc(self):
         store = c10d.FileStore(self.file_name, self.world_size)
-        device = torch.device(f"{device_type}:{self.local_rank}")
+        device = torch.device(f"{device_type}:{self.rank}")
         pg_default = self._create_process_group_nccl(
             store, self.opts(), device_id=device
         )
@@ -2068,7 +2074,7 @@ class ProcessGroupNCCLGroupTest(MultiProcessTestCase):
         )
 
         store = c10d.FileStore(self.file_name, self.world_size)
-        device = torch.device(f"{device_type}:{self.local_rank}")
+        device = torch.device(f"{device_type}:{self.rank}")
         _ = self._create_process_group_nccl(store, self.opts(), device_id=device)
 
         # Track current effective world size throughout shrinking operations
@@ -2170,7 +2176,7 @@ class ProcessGroupNCCLGroupTest(MultiProcessTestCase):
         os.environ["TORCH_NCCL_USE_COMM_NONBLOCKING"] = "1"
         world_size = world_size or self.world_size
         store = c10d.FileStore(self.file_name + f"_{test_suffix}", world_size)
-        device = torch.device(f"{device_type}:{self.local_rank}")
+        device = torch.device(f"{device_type}:{self.rank}")
         c10d.init_process_group(
             NCCL_BACKEND,
             world_size=world_size,
@@ -2382,7 +2388,7 @@ class ProcessGroupNCCLGroupTest(MultiProcessTestCase):
     def test_deterministic_mode_no_break(self):
         torch.use_deterministic_algorithms(True)
         store = c10d.FileStore(self.file_name, self.world_size)
-        device = torch.device(f"{device_type}:{self.local_rank}")
+        device = torch.device(f"{device_type}:{self.rank}")
         self._create_process_group_nccl(store, self.opts(), device_id=device)
         tensor = torch.empty(10, 10, device=device)
         dist.all_reduce(tensor)
@@ -2391,7 +2397,7 @@ class ProcessGroupNCCLGroupTest(MultiProcessTestCase):
     @skip_but_pass_in_sandcastle_if(not TEST_MULTIACCELERATOR, "Need 2+ accelerators")
     def test_init_with_idx(self):
         store = c10d.FileStore(self.file_name, self.world_size)
-        device_idx = self.local_rank
+        device_idx = self.rank
         dist.init_process_group(
             world_size=self.world_size,
             rank=self.rank,
@@ -2407,7 +2413,7 @@ class ProcessGroupNCCLGroupTest(MultiProcessTestCase):
     @skip_but_pass_in_sandcastle_if(not TEST_MULTIACCELERATOR, "Need 2+ accelerators")
     def test_block_current_stream(self):
         store = c10d.FileStore(self.file_name, self.world_size)
-        device = torch.device(f"{device_type}:{self.local_rank}")
+        device = torch.device(f"{device_type}:{self.rank}")
         pg = self._create_process_group_nccl(store, self.opts(), device_id=device)
 
         t = torch.rand(10, device=device)
@@ -2426,7 +2432,7 @@ class ProcessGroupNCCLGroupTest(MultiProcessTestCase):
     def test_suspend(self):
         """Test that suspend can be called on the NCCL backend."""
         store = c10d.FileStore(self.file_name, self.world_size)
-        device = torch.device(f"{device_type}:{self.local_rank}")
+        device = torch.device(f"{device_type}:{self.rank}")
         pg = self._create_process_group_nccl(store, self.opts(), device_id=device)
 
         # Run a large collective to cause NCCL to allocate internal memory
@@ -2446,7 +2452,7 @@ class ProcessGroupNCCLGroupTest(MultiProcessTestCase):
     def test_get_memory_stats(self):
         """Test that get_memory_stats returns a dict of memory stats."""
         store = c10d.FileStore(self.file_name, self.world_size)
-        device = torch.device(f"{device_type}:{self.local_rank}")
+        device = torch.device(f"{device_type}:{self.rank}")
         pg = self._create_process_group_nccl(store, self.opts(), device_id=device)
 
         # Run a large collective to cause NCCL to allocate internal memory
@@ -2468,7 +2474,7 @@ class ProcessGroupNCCLGroupTest(MultiProcessTestCase):
     def test_resume(self):
         """Test the full suspend/resume cycle with collectives."""
         store = c10d.FileStore(self.file_name, self.world_size)
-        device = torch.device(f"{device_type}:{self.local_rank}")
+        device = torch.device(f"{device_type}:{self.rank}")
         pg = self._create_process_group_nccl(store, self.opts(), device_id=device)
         backend = pg._get_backend(device)
 
@@ -2524,7 +2530,7 @@ class DistributedDataParallelTest(
     def test_ddp_complex_params_and_grads(self):
         # test ddp with complex parameters and gradients
         process_group = self._get_process_group()
-        device_id = gpus_for_rank(self.local_world_size)[self.local_rank][0]
+        device_id = gpus_for_rank(self.world_size)[self.rank][0]
         device = torch.device(f"{device_type}:{device_id}")
 
         torch.manual_seed(42 + self.rank)
@@ -2641,7 +2647,7 @@ class DistributedDataParallelTest(
     def test_ddp_mixed_real_and_complex_params(self):
         # test ddp with mixed real and complex parameters and gradients
         process_group = self._get_process_group()
-        device_id = gpus_for_rank(self.local_world_size)[self.local_rank][0]
+        device_id = gpus_for_rank(self.world_size)[self.rank][0]
         device = torch.device(f"{device_type}:{device_id}")
 
         class MixedModule(nn.Module):
@@ -2761,7 +2767,7 @@ class DistributedDataParallelTest(
         # Simulate stuckness in rank 0.
         if self.rank == 0:
             pg_gloo.barrier().wait()
-        inp = torch.ones(1).to(f"{device_type}:{self.local_rank}")
+        inp = torch.ones(1).to(f"{device_type}:{self.rank}")
 
         if self.rank != 0:
             # Time out due to rank 0 not calling into allreduce.
@@ -2770,9 +2776,7 @@ class DistributedDataParallelTest(
 
             # Now when nonzero rank attempts to use communicator, original failure reason should be logged.
             try:
-                pg.allreduce(
-                    [torch.ones(2).to(f"{device_type}:{self.local_rank}")]
-                ).wait()
+                pg.allreduce([torch.ones(2).to(f"{device_type}:{self.rank}")]).wait()
             except dist.DistBackendError as e:
                 self.assertTrue("aborted" in str(e))
             else:
@@ -2813,42 +2817,42 @@ class DistributedDataParallelTest(
     @requires_accelerator_dist_backend(["nccl", "xccl"])
     @skip_if_lt_x_gpu(4)
     def test_nccl_backend_multi_device_module_device_ids_None(self):
-        int_devices = gpus_for_rank(self.local_world_size)[self.local_rank][:2]
+        int_devices = gpus_for_rank(self.world_size)[self.rank][:2]
         devices = [torch.device(device_type + ":" + str(i)) for i in int_devices]
         self._test_nccl_backend(devices, None, multi_device=True)
 
     @requires_accelerator_dist_backend(["nccl", "xccl"])
     @skip_if_lt_x_gpu(2)
     def test_nccl_backend_1gpu_module_device_ids_integer_list(self):
-        int_devices = gpus_for_rank(self.local_world_size)[self.local_rank][:1]
+        int_devices = gpus_for_rank(self.world_size)[self.rank][:1]
         devices = [torch.device(device_type + ":" + str(i)) for i in int_devices]
         self._test_nccl_backend(devices, int_devices)
 
     @requires_accelerator_dist_backend(["nccl", "xccl"])
     @skip_if_lt_x_gpu(2)
     def test_nccl_backend_1gpu_module_device_ids_torch_device_list(self):
-        int_devices = gpus_for_rank(self.local_world_size)[self.local_rank][:1]
+        int_devices = gpus_for_rank(self.world_size)[self.rank][:1]
         devices = [torch.device(device_type + ":" + str(i)) for i in int_devices]
         self._test_nccl_backend(devices, devices)
 
     @requires_accelerator_dist_backend(["nccl", "xccl"])
     @skip_if_lt_x_gpu(4)
     def test_nccl_backend_2gpu_module(self):
-        int_devices = gpus_for_rank(self.local_world_size)[self.local_rank][:2]
+        int_devices = gpus_for_rank(self.world_size)[self.rank][:2]
         devices = [torch.device(device_type + ":" + str(i)) for i in int_devices]
         self._test_nccl_backend(devices, None, multi_device=True)
 
     @requires_accelerator_dist_backend(["nccl", "xccl"])
     @skip_if_lt_x_gpu(8)
     def test_nccl_backend_4gpu_module(self):
-        int_devices = gpus_for_rank(self.local_world_size)[self.local_rank][:4]
+        int_devices = gpus_for_rank(self.world_size)[self.rank][:4]
         devices = [torch.device(device_type + ":" + str(i)) for i in int_devices]
         self._test_nccl_backend(devices, None, multi_device=True)
 
     @requires_accelerator_dist_backend(["nccl", "xccl"])
     @skip_if_lt_x_gpu(4)
     def test_ddp_multi_device_module_config(self):
-        gpus = gpus_for_rank(self.local_world_size)[self.local_rank]
+        gpus = gpus_for_rank(self.world_size)[self.rank]
 
         self.assertTrue(len(gpus) >= 2, "expecting at least 2 gpus per process")
 
@@ -2886,7 +2890,7 @@ class DistributedDataParallelTest(
     def _test_fp16(self, gradient_as_bucket_view=False):
         process_group = self._get_process_group()
 
-        gpus = gpus_for_rank(self.local_world_size)[self.local_rank]
+        gpus = gpus_for_rank(self.world_size)[self.rank]
         model = nn.Linear(1, 1, bias=False).to(f"{device_type}:{gpus[0]}").half()
         nn.init.constant_(model.weight, 1)
         ddp_model = DistributedDataParallel(
@@ -2950,7 +2954,7 @@ class DistributedDataParallelTest(
                     F.softmax(self.fc3(x), dim=1),
                 )
 
-        device_id = gpus_for_rank(self.local_world_size)[self.local_rank][0]
+        device_id = gpus_for_rank(self.world_size)[self.rank][0]
         model = DistributedDataParallel(
             ForwardReturnValueModule().float().to(device_id),
             device_ids=[device_id],
@@ -3036,7 +3040,7 @@ class DistributedDataParallelTest(
         Note: this test can be sped up by only running it on a CPU module
         once DistributedDataParallel supports them.
         """
-        device_module.set_device(self.local_rank)
+        device_module.set_device(self.rank)
         dist.init_process_group(
             backend=NCCL_BACKEND,
             world_size=self.world_size,
@@ -3061,7 +3065,7 @@ class DistributedDataParallelTest(
                 # we can use it to trigger a reducer error.
                 return (F.softmax(x, dim=1), self.fc3)
 
-        device_id = gpus_for_rank(self.local_world_size)[self.local_rank][0]
+        device_id = gpus_for_rank(self.world_size)[self.rank][0]
         batch_size = 4
         criterion = nn.CrossEntropyLoss()
         input = torch.rand([batch_size, 2], dtype=torch.float)
@@ -3212,7 +3216,7 @@ class DistributedDataParallelTest(
                     F.softmax(self.module1(x), dim=1),
                 )
 
-        device_id = gpus_for_rank(self.local_world_size)[self.local_rank][0]
+        device_id = gpus_for_rank(self.world_size)[self.rank][0]
         model = DistributedDataParallel(
             MultipleOutputModule().float().to(device_id),
             device_ids=[device_id],
@@ -3265,7 +3269,7 @@ class DistributedDataParallelTest(
                 x = self.relu(self.fc2(x))
                 return F.softmax(x, dim=1)
 
-        device_id = gpus_for_rank(self.local_world_size)[self.local_rank][0]
+        device_id = gpus_for_rank(self.world_size)[self.rank][0]
         model = DistributedDataParallel(
             NoGradModule().float().to(device_id),
             device_ids=[device_id],
@@ -3295,7 +3299,7 @@ class DistributedDataParallelTest(
         # This is NOT the recommended way to implement accumulating grads, but
         # we would like to make sure DDP does not mess up with the underlying
         # module.
-        int_devices = gpus_for_rank(self.local_world_size)[self.local_rank][:1]
+        int_devices = gpus_for_rank(self.world_size)[self.rank][:1]
         devices = [torch.device(device_type + ":" + str(i)) for i in int_devices]
         process_group = self._get_process_group()
         global_batch_size = self.world_size
@@ -3380,7 +3384,7 @@ class DistributedDataParallelTest(
                 x = self.relu(self.fc2(x))
                 return F.softmax(x, dim=1)
 
-        device_id = gpus_for_rank(self.local_world_size)[self.local_rank][0]
+        device_id = gpus_for_rank(self.world_size)[self.rank][0]
         model = TestModel().float().to(device_id)
         ddp = DistributedDataParallel(
             model,
@@ -3569,9 +3573,7 @@ class DistributedDataParallelTest(
     @skip_if_lt_x_gpu(2)
     def test_grad_layout_1devicemodule_1replicaperprocess(self):
         dev0 = torch.device(
-            device_type
-            + ":"
-            + str(gpus_for_rank(self.local_world_size)[self.local_rank][0])
+            device_type + ":" + str(gpus_for_rank(self.world_size)[self.rank][0])
         )
         # Tells DDP to use just one device.
         replica_devices = [dev0]
@@ -3583,7 +3585,7 @@ class DistributedDataParallelTest(
     @requires_accelerator_dist_backend(["nccl", "xccl"])
     @skip_if_lt_x_gpu(4)
     def test_grad_layout_2devicemodule(self):
-        int_devices = gpus_for_rank(self.local_world_size)[self.local_rank][:2]
+        int_devices = gpus_for_rank(self.world_size)[self.rank][:2]
         dev0 = torch.device(device_type + ":" + str(int_devices[0]))
         dev1 = torch.device(device_type + ":" + str(int_devices[1]))
         # DDP's default behavior for a multi-device module is "don't replicate."
@@ -3599,9 +3601,7 @@ class DistributedDataParallelTest(
         process_group = self._get_process_group()
 
         dev0 = torch.device(
-            device_type
-            + ":"
-            + str(gpus_for_rank(self.local_world_size)[self.local_rank][0])
+            device_type + ":" + str(gpus_for_rank(self.world_size)[self.rank][0])
         )
         layer_devs = dev0
         layer_formats = (
@@ -3631,7 +3631,7 @@ class DistributedDataParallelTest(
         state=None,
         static_graph=False,
     ):
-        device_id = gpus_for_rank(self.local_world_size)[self.local_rank][0]
+        device_id = gpus_for_rank(self.world_size)[self.rank][0]
         gpu_model = DistributedDataParallel(
             ModuleForDdpCommHook().to(device_id),
             device_ids=[device_id],
@@ -3999,12 +3999,10 @@ class DistributedDataParallelTest(
         # across ranks since DDP broadcasts parameters from rank 0)
         torch.manual_seed(0)
         embed = nn.Embedding(len(vocab), 4)  # keep on CPU
-        lstm = nn.LSTM(input_size=4, hidden_size=2, batch_first=True).to(
-            self.local_rank
-        )
+        lstm = nn.LSTM(input_size=4, hidden_size=2, batch_first=True).to(self.rank)
         lstm_ddp = DistributedDataParallel(
             copy.deepcopy(lstm),
-            device_ids=[self.local_rank],
+            device_ids=[self.rank],
             process_group=process_group,
         )
         for p1, p2 in zip(lstm.parameters(), lstm_ddp.module.parameters()):
@@ -4029,7 +4027,7 @@ class DistributedDataParallelTest(
             batch_first=True,
         )
         # Move the input to GPU explicitly for the local model
-        packed_output, (ht, ct) = lstm(packed_input.to(self.local_rank))
+        packed_output, (ht, ct) = lstm(packed_input.to(self.rank))
         # Let DDP move the input to GPU internally
         packed_output_ddp, (ht_ddp, ct_ddp) = lstm_ddp(packed_input_ddp)
         self.assertEqual(packed_output.data, packed_output_ddp.data)
@@ -4044,7 +4042,7 @@ class DistributedDataParallelTest(
     @skip_if_lt_x_gpu(2)
     def test_channels_last_contig(self):
         process_group = self._get_process_group()
-        device = torch.device(f"{device_type}:{self.local_rank}")
+        device = torch.device(f"{device_type}:{self.rank}")
         tensor = torch.ones((2, 16, 768, 1152), dtype=torch.float32, device=device).to(
             memory_format=torch.channels_last
         )
@@ -4054,7 +4052,7 @@ class DistributedDataParallelTest(
     @skip_if_lt_x_gpu(2)
     def test_ddp_complex_params(self):
         process_group = self._get_process_group()
-        device_id = gpus_for_rank(self.local_world_size)[self.local_rank][0]
+        device_id = gpus_for_rank(self.world_size)[self.rank][0]
         N, C, H, W = 1, 16, 64, 64
         ddp_model = DistributedDataParallel(
             FFTModel(hin=H, win=W, n_features=C).to(device_id),
@@ -4078,7 +4076,7 @@ class DistributedDataParallelTest(
     def test_bucket_cap_mb_list_initialization(self):
         """Test that bucket_cap_mb_list is properly converted to bucket_bytes_cap_list"""
         process_group = self._get_process_group()
-        device_id = gpus_for_rank(self.local_world_size)[self.local_rank][0]
+        device_id = gpus_for_rank(self.world_size)[self.rank][0]
 
         # Create a simple model for testing
         model = nn.Sequential(
@@ -4119,7 +4117,7 @@ class DistributedDataParallelTest(
     def test_bucket_cap_mb_list_default_behavior(self):
         """Test that default bucket_cap_mb is used when neither parameter is provided"""
         process_group = self._get_process_group()
-        device_id = gpus_for_rank(self.local_world_size)[self.local_rank][0]
+        device_id = gpus_for_rank(self.world_size)[self.rank][0]
 
         model = nn.Sequential(
             nn.Linear(10, 20),
@@ -4154,7 +4152,7 @@ class DistributedDataParallelTest(
     def test_bucket_cap_mb_alone(self):
         """Test that bucket_cap_mb works correctly when provided alone"""
         process_group = self._get_process_group()
-        device_id = gpus_for_rank(self.local_world_size)[self.local_rank][0]
+        device_id = gpus_for_rank(self.world_size)[self.rank][0]
 
         model = nn.Sequential(
             nn.Linear(10, 20),
@@ -4233,7 +4231,7 @@ class WorkHookTest(MultiProcessTestCase):
             durations.append(work_info.active_duration.total_seconds())
 
         pg._register_on_completion_hook(hook)
-        tensor = torch.ones([2, 3]).to(f"{device_type}:{self.local_rank}") * self.rank
+        tensor = torch.ones([2, 3]).to(f"{device_type}:{self.rank}") * self.rank
         pg.broadcast([tensor]).wait()
         pg.broadcast([tensor]).wait()
 
@@ -4246,9 +4244,7 @@ class WorkHookTest(MultiProcessTestCase):
         for duration in durations:
             self.assertTrue(duration > 0)
 
-        self.assertEqual(
-            tensor, torch.zeros([2, 3]).to(f"{device_type}:{self.local_rank}")
-        )
+        self.assertEqual(tensor, torch.zeros([2, 3]).to(f"{device_type}:{self.rank}"))
 
     @requires_accelerator_dist_backend(["nccl", "xccl"])
     @skip_if_lt_x_gpu(2)
@@ -4263,7 +4259,7 @@ class WorkHookTest(MultiProcessTestCase):
             durations.append(work_info.active_duration.total_seconds())
 
         pg._register_on_completion_hook(hook)
-        tensor = torch.ones([2, 3]).to(f"{device_type}:{self.local_rank}")
+        tensor = torch.ones([2, 3]).to(f"{device_type}:{self.rank}")
         tensor_list = [torch.empty_like(tensor) for _ in range(self.world_size)]
         # intentionally using async ops.
         pg.allreduce(tensor)
@@ -4281,7 +4277,7 @@ class WorkHookTest(MultiProcessTestCase):
 
         self.assertEqual(
             tensor,
-            torch.ones([2, 3]).to(f"{device_type}:{self.local_rank}")
+            torch.ones([2, 3]).to(f"{device_type}:{self.rank}")
             * self.world_size
             * self.world_size,
         )
@@ -4289,8 +4285,7 @@ class WorkHookTest(MultiProcessTestCase):
         self.assertEqual(
             tensor_list,
             [
-                torch.ones([2, 3]).to(f"{device_type}:{self.local_rank}")
-                * self.world_size
+                torch.ones([2, 3]).to(f"{device_type}:{self.rank}") * self.world_size
                 for _ in range(self.world_size)
             ],
         )
@@ -4316,11 +4311,11 @@ class WorkHookTest(MultiProcessTestCase):
         nlayers = 10
         net = nn.Sequential(
             *[nn.Linear(1000, 1000, bias=False) for _ in range(nlayers)]
-        ).to(self.local_rank)
+        ).to(self.rank)
 
         ddp = DistributedDataParallel(
             net,
-            device_ids=[self.local_rank],
+            device_ids=[self.rank],
             process_group=pg,
             bucket_cap_mb=1,
         )
@@ -4333,7 +4328,7 @@ class WorkHookTest(MultiProcessTestCase):
         self.assertTrue(num_hook_fired[OpType.BROADCAST] > 0)
         ctor_allreduce = num_hook_fired.get(OpType.ALLREDUCE, 0)
 
-        x = torch.zeros(2, 1000).to(f"{device_type}:{self.local_rank}")
+        x = torch.zeros(2, 1000).to(f"{device_type}:{self.rank}")
         ddp(x).sum().backward()
 
         c10d.destroy_process_group(pg)
@@ -4350,7 +4345,7 @@ class WorkHookTest(MultiProcessTestCase):
     @requires_accelerator_dist_backend(["nccl", "xccl"])
     @skip_if_lt_x_gpu(2)
     def test_on_completion_hook_all_gather_object(self):
-        device_module.set_device(self.local_rank)
+        device_module.set_device(self.rank)
 
         pg = self._get_process_group()
         num_hook_fired: dict[int, int] = {}
@@ -4402,7 +4397,7 @@ class WorkHookTest(MultiProcessTestCase):
             seq = work_info.seq
 
         pg._register_on_completion_hook(hook)
-        tensor = torch.ones([2, 3]).to(f"{device_type}:{self.local_rank}") * self.rank
+        tensor = torch.ones([2, 3]).to(f"{device_type}:{self.rank}") * self.rank
         work_count = 3
         for _ in range(work_count):
             work += 1
@@ -4446,7 +4441,7 @@ class NcclErrorHandlingTest(MultiProcessTestCase):
         return "timeout"
 
     def _run_all_reduce(self, pg):
-        pg.allreduce(torch.rand(10).to(f"{device_type}:{self.local_rank}"))
+        pg.allreduce(torch.rand(10).to(f"{device_type}:{self.rank}"))
 
     def _reduce_timeout(self):
         # set heartbeat timeout to a small value so that we don't wait too long
@@ -4459,7 +4454,7 @@ class NcclErrorHandlingTest(MultiProcessTestCase):
     def test_send_recv_non_dense_tensor(self):
         store = c10d.FileStore(self.file_name, self.world_size)
         device = torch.device(
-            f"{device_type}:{self.local_rank % device_module.device_count()}"
+            f"{device_type}:{self.rank % device_module.device_count()}"
         )
         dist.init_process_group(
             rank=self.rank, world_size=self.world_size, store=store, device_id=device
@@ -4490,13 +4485,13 @@ class NcclErrorHandlingTest(MultiProcessTestCase):
         os.environ["TORCH_NCCL_ASYNC_ERROR_HANDLING"] = "0"
         store = c10d.FileStore(self.file_name, self.world_size)
         process_group = c10d.ProcessGroupNCCL(store, self.rank, self.world_size)
-        process_group.allreduce(torch.rand(10).to(f"{device_type}:{self.local_rank}"))
+        process_group.allreduce(torch.rand(10).to(f"{device_type}:{self.rank}"))
         if self.rank == 0:
             # This allreduce does not block Python thread as allreduce enqueues
             # the cuda operation, and then wait only blocks the current cuda
             # stream.
             work = process_group.allreduce(
-                torch.rand(10).to(f"{device_type}:{self.local_rank}")
+                torch.rand(10).to(f"{device_type}:{self.rank}")
             )
             work.wait()
 
@@ -4525,7 +4520,7 @@ class NcclErrorHandlingTest(MultiProcessTestCase):
             self.rank,
             self.world_size,
         )
-        x = torch.rand(1024 * 1024).to(f"{device_type}:{self.local_rank}")
+        x = torch.rand(1024 * 1024).to(f"{device_type}:{self.rank}")
         process_group.allreduce(x)
         if self.rank == 0:
             work = process_group.allreduce(x)
@@ -4608,7 +4603,7 @@ class NcclErrorHandlingTest(MultiProcessTestCase):
         barrier_result = barrier_work.get_future_result().wait()
         self.assertEqual(WorkResult(barrier_result), WorkResult.SUCCESS)
         ar_work = process_group.allreduce(
-            torch.rand(10).to(f"{device_type}:{self.local_rank}")
+            torch.rand(10).to(f"{device_type}:{self.rank}")
         )
         ar_work.wait()
         fut = ar_work.get_future_result()
@@ -4616,7 +4611,7 @@ class NcclErrorHandlingTest(MultiProcessTestCase):
         fut.then(assert_fut_success)
         if self.rank == 0:
             work = process_group.allreduce(
-                torch.rand(10).to(f"{device_type}:{self.local_rank}")
+                torch.rand(10).to(f"{device_type}:{self.rank}")
             )
             work.wait()
             result = work.get_future_result().wait()
@@ -4653,7 +4648,7 @@ class NcclErrorHandlingTest(MultiProcessTestCase):
         os.environ["TORCH_NCCL_PROPAGATE_ERROR"] = "1"
         store = c10d.FileStore(self.file_name, self.world_size)
         device = torch.device(
-            f"{device_type}:{self.local_rank % device_module.device_count()}"
+            f"{device_type}:{self.rank % device_module.device_count()}"
         )
         # initialize pg for the first time
         c10d.init_process_group(
@@ -4673,7 +4668,7 @@ class NcclErrorHandlingTest(MultiProcessTestCase):
         self.assertEqual(nccl_backend.get_error(), ErrorType.SUCCESS)
         if self.rank == 0:
             work = nccl_backend.allreduce(
-                torch.rand(10).to(f"{device_type}:{self.local_rank}")
+                torch.rand(10).to(f"{device_type}:{self.rank}")
             )
             work.wait()
             result = work.get_future_result().wait()
@@ -4782,7 +4777,7 @@ class NcclUserBufferRegistrationTest(MultiProcessTestCase):
     @requires_multicast_support()
     def test_nccl_user_buffer_registration(self):
         store = c10d.FileStore(self.file_name, self.world_size)
-        device = torch.device(f"{device_type}:{self.local_rank}")
+        device = torch.device(f"{device_type}:{self.rank}")
         c10d.init_process_group(
             backend=NCCL_BACKEND,
             rank=self.rank,
@@ -4790,7 +4785,7 @@ class NcclUserBufferRegistrationTest(MultiProcessTestCase):
             store=store,
             device_id=device,
         )
-        device_module.set_device(self.local_rank)
+        device_module.set_device(self.rank)
         pg = c10d.distributed_c10d._get_default_group()
         backend = pg._get_backend(torch.device(device))
 
@@ -4834,7 +4829,7 @@ class NcclUserBufferRegistrationTest(MultiProcessTestCase):
     @requires_multicast_support()
     def test_nccl_window_registration(self):
         store = c10d.FileStore(self.file_name, self.world_size)
-        device = torch.device(f"{device_type}:{self.local_rank}")
+        device = torch.device(f"{device_type}:{self.rank}")
         with device_module.device(device):
             # Eager init the nccl comm so that we don't implicitly create one during register_mem_pool
             c10d.init_process_group(
@@ -4889,7 +4884,7 @@ class CommTest(test_c10d_common.AbstractCommTest, MultiProcessTestCase):
 
     @property
     def device(self):
-        return f"{device_type}:{self.local_rank}"
+        return f"{device_type}:{self.rank}"
 
     def setUp(self):
         super().setUp()
@@ -4977,7 +4972,7 @@ class CommTest(test_c10d_common.AbstractCommTest, MultiProcessTestCase):
             world_size=self.world_size,
         )
         process_group = c10d.distributed_c10d._get_default_group()
-        device = torch.device(f"{device_type}:{self.local_rank:d}")
+        device = torch.device(f"{device_type}:{self.rank:d}")
         ranks = [0, 1]
         for root_rank in ranks:
             self._test_broadcast_coalesced(process_group, device, root_rank)
@@ -4993,7 +4988,7 @@ class CommTest(test_c10d_common.AbstractCommTest, MultiProcessTestCase):
             world_size=self.world_size,
         )
         process_group = c10d.distributed_c10d._get_default_group()
-        device = torch.device(f"{device_type}:{self.local_rank:d}")
+        device = torch.device(f"{device_type}:{self.rank:d}")
         with self.assertRaisesRegex(
             RuntimeError,
             "Coalescing manager requires all collectives to be the same type",
@@ -5020,7 +5015,6 @@ class CommTest(test_c10d_common.AbstractCommTest, MultiProcessTestCase):
         [True, False],
     )
     @xfailIf(TEST_XPU)  # intra-node comm is NCCL-only: #torch-xpu-ops/5385
-    @requires_single_node
     def test_intra_node_comm_all_reduce(self, custom_group_name):
         from torch._C._distributed_c10d import _get_intra_node_comm_usage_counter
         from torch.testing._internal.common_cuda import SM80OrLater
@@ -5028,10 +5022,10 @@ class CommTest(test_c10d_common.AbstractCommTest, MultiProcessTestCase):
         if not PLATFORM_SUPPORTS_SYMM_MEM:
             raise SkipTest("Test requires SymmMem support")
 
-        for peer in range(self.local_world_size):
-            if peer == self.local_rank:
+        for peer in range(self.world_size):
+            if peer == self.rank:
                 continue
-            if not torch._C._cuda_canDeviceAccessPeer(self.local_rank, peer):
+            if not torch._C._cuda_canDeviceAccessPeer(self.rank, peer):
                 raise SkipTest("Test requires p2p access")
 
         if not SM80OrLater and not TEST_WITH_ROCM:
@@ -5044,7 +5038,7 @@ class CommTest(test_c10d_common.AbstractCommTest, MultiProcessTestCase):
         store = c10d.FileStore(self.file_name, self.world_size)
         os.environ["ENABLE_INTRA_NODE_COMM"] = "1"
         os.environ["TEST_INTRA_NODE_COMM"] = "1"
-        device_module.set_device(self.local_rank)
+        device_module.set_device(self.rank)
         c10d.init_process_group(
             backend=NCCL_BACKEND,
             rank=self.rank,
@@ -5107,7 +5101,7 @@ class CommTest(test_c10d_common.AbstractCommTest, MultiProcessTestCase):
     @xfailIf(TEST_XPU)  # XCCL lacks collective time estimation: #torch-xpu-ops/5383
     def test_time_estimate_nccl(self):
         store = c10d.FileStore(self.file_name, self.world_size)
-        device_module.set_device(self.local_rank)
+        device_module.set_device(self.rank)
         c10d.init_process_group(
             backend=NCCL_BACKEND,
             store=store,
@@ -5115,7 +5109,7 @@ class CommTest(test_c10d_common.AbstractCommTest, MultiProcessTestCase):
             world_size=self.world_size,
         )
         process_group = c10d.distributed_c10d._get_default_group()
-        device = torch.device(f"{device_type}:{self.local_rank:d}")
+        device = torch.device(f"{device_type}:{self.rank:d}")
         t = torch.full(
             (1024,),
             self.rank,
@@ -5141,9 +5135,9 @@ class CommTest(test_c10d_common.AbstractCommTest, MultiProcessTestCase):
         # Test with new_group
         pg = c10d.new_group([0, 1], pg_options=pg_opts)
         # test the process group works as expected
-        t = torch.tensor([self.rank + 1] * 10).to(f"{device_type}:{self.local_rank}")
+        t = torch.tensor([self.rank + 1] * 10).to(f"{device_type}:{self.rank}")
         pg.allreduce(t).wait()
-        expected_tensor = torch.tensor([3] * 10).to(f"{device_type}:{self.local_rank}")
+        expected_tensor = torch.tensor([3] * 10).to(f"{device_type}:{self.rank}")
         self.assertEqual(expected_tensor, t)
 
     @requires_accelerator_dist_backend(["nccl", "xccl"])
@@ -5276,9 +5270,7 @@ class CommTest(test_c10d_common.AbstractCommTest, MultiProcessTestCase):
                 NCCL_BACKEND, world_size=self.world_size, rank=self.rank, store=store
             )
             pg = c10d.new_group([0, 1], group_desc="test_desc")
-            t = torch.tensor([self.rank + 1] * 10).to(
-                f"{device_type}:{self.local_rank}"
-            )
+            t = torch.tensor([self.rank + 1] * 10).to(f"{device_type}:{self.rank}")
             pg.allreduce(t).wait()
             dist.barrier()
             nccl_debug_file_content = nccl_debug_file.read()
@@ -5345,41 +5337,31 @@ class CommTest(test_c10d_common.AbstractCommTest, MultiProcessTestCase):
             store=store,
         )
 
-        t = torch.tensor([self.rank + 1] * 10).to(
-            f"{device_type}:{2 * self.local_rank}"
-        )
+        t = torch.tensor([self.rank + 1] * 10).to(f"{device_type}:{2 * self.rank}")
         c10d.all_reduce(t)
-        expected_tensor = torch.tensor([3] * 10).to(
-            f"{device_type}:{2 * self.local_rank}"
-        )
+        expected_tensor = torch.tensor([3] * 10).to(f"{device_type}:{2 * self.rank}")
         self.assertEqual(expected_tensor, t)
 
         # Test with new_group
         pg = c10d.new_group([0, 1])
-        t = torch.tensor([self.rank + 1] * 10).to(
-            f"{device_type}:{2 * self.local_rank}"
-        )
+        t = torch.tensor([self.rank + 1] * 10).to(f"{device_type}:{2 * self.rank}")
         pg.allreduce(t).wait()
         self.assertEqual(expected_tensor, t)
 
         pg = c10d.new_group([0])
         if self.rank == 0:
-            t = torch.tensor([self.rank + 1] * 10).to(
-                f"{device_type}:{2 * self.local_rank}"
-            )
+            t = torch.tensor([self.rank + 1] * 10).to(f"{device_type}:{2 * self.rank}")
             expected_tensor = torch.tensor([self.rank + 1] * 10).to(
-                f"{device_type}:{2 * self.local_rank}"
+                f"{device_type}:{2 * self.rank}"
             )
             pg.allreduce(t).wait()
             self.assertEqual(expected_tensor, t)
 
         pg = c10d.new_group([1])
         if self.rank == 1:
-            t = torch.tensor([self.rank + 1] * 10).to(
-                f"{device_type}:{2 * self.local_rank}"
-            )
+            t = torch.tensor([self.rank + 1] * 10).to(f"{device_type}:{2 * self.rank}")
             expected_tensor = torch.tensor([self.rank + 1] * 10).to(
-                f"{device_type}:{2 * self.local_rank}"
+                f"{device_type}:{2 * self.rank}"
             )
             pg.allreduce(t).wait()
             self.assertEqual(expected_tensor, t)
@@ -5395,7 +5377,7 @@ class CommTest(test_c10d_common.AbstractCommTest, MultiProcessTestCase):
             store=store,
         )
 
-        c10d.barrier(device_ids=[self.local_rank])
+        c10d.barrier(device_ids=[self.rank])
 
     @requires_accelerator_dist_backend(["nccl", "xccl"])
     @skip_if_lt_x_gpu(2)
@@ -5414,9 +5396,7 @@ class CommTest(test_c10d_common.AbstractCommTest, MultiProcessTestCase):
         with _functional_collectives.allow_inflight_collective_as_graph_input_ctx():
             self.assertEqual(torch._C._distributed_c10d._get_work_registry_size(), 0)
             input = torch.full(
-                (10240, 10240),
-                float(self.rank),
-                device=f"{device_type}:{self.local_rank}",
+                (10240, 10240), float(self.rank), device=f"{device_type}:{self.rank}"
             )
             dist.all_reduce(input, op=dist.ReduceOp.SUM, async_op=True)
             # Non-functional collectives run under the context manager is registered in the work registry.
@@ -5430,9 +5410,7 @@ class CommTest(test_c10d_common.AbstractCommTest, MultiProcessTestCase):
         self.assertEqual(torch._C._distributed_c10d._get_work_registry_size(), 2)
         for _ in range(50000):
             input = torch.full(
-                (1024, 1024),
-                float(self.rank),
-                device=f"{device_type}:{self.local_rank}",
+                (1024, 1024), float(self.rank), device=f"{device_type}:{self.rank}"
             )
             dist.all_reduce(input, op=dist.ReduceOp.SUM, async_op=True)
         # Work registry size is unchanged, since non-functional collectives not run under
@@ -5455,7 +5433,7 @@ class CommTest(test_c10d_common.AbstractCommTest, MultiProcessTestCase):
         # Case 1: under context manager (i.e. work is registered in registry)
         with _functional_collectives.allow_inflight_collective_as_graph_input_ctx():
             input1 = torch.full(
-                (10, 10), float(self.rank), device=f"{device_type}:{self.local_rank}"
+                (10, 10), float(self.rank), device=f"{device_type}:{self.rank}"
             )
             self.assertEqual(torch._C._distributed_c10d._get_work_registry_size(), 0)
             dist.all_reduce(input1, op=dist.ReduceOp.SUM, async_op=True)
@@ -5465,7 +5443,7 @@ class CommTest(test_c10d_common.AbstractCommTest, MultiProcessTestCase):
 
         # Case 2: not under context manager (i.e. work is not registered in registry)
         input1 = torch.full(
-            (10, 10), float(self.rank), device=f"{device_type}:{self.local_rank}"
+            (10, 10), float(self.rank), device=f"{device_type}:{self.rank}"
         )
         self.assertEqual(torch._C._distributed_c10d._get_work_registry_size(), 0)
         dist.all_reduce(input1, op=dist.ReduceOp.SUM, async_op=True)
@@ -5476,7 +5454,7 @@ class CommTest(test_c10d_common.AbstractCommTest, MultiProcessTestCase):
         self.assertEqual(torch._C._distributed_c10d._get_work_registry_size(), 0)
 
         input2 = torch.full(
-            (10, 10), float(self.rank), device=f"{device_type}:{self.local_rank}"
+            (10, 10), float(self.rank), device=f"{device_type}:{self.rank}"
         )
         self.assertEqual(torch._C._distributed_c10d._get_work_registry_size(), 0)
         work = dist.all_reduce(input2, op=dist.ReduceOp.SUM, async_op=True)
@@ -5528,9 +5506,9 @@ class CommTest(test_c10d_common.AbstractCommTest, MultiProcessTestCase):
             rank=self.rank,
             store=store,
         )
-        output_tensor = torch.zeros(2, dtype=torch.int64).to(self.local_rank)
+        output_tensor = torch.zeros(2, dtype=torch.int64).to(self.rank)
         input_tensors = torch.arange(self.world_size * 2, dtype=torch.int64).to(
-            self.local_rank
+            self.rank
         )
         input_tensors = torch.reshape(input_tensors, (self.world_size, 2))
         dist.reduce_scatter_single(output_tensor, input_tensors)
@@ -5546,10 +5524,8 @@ class CommTest(test_c10d_common.AbstractCommTest, MultiProcessTestCase):
             rank=self.rank,
             store=store,
         )
-        output_tensors = torch.zeros(2, 2).to(self.local_rank)
-        input_tensors = [
-            torch.ones(2, 2).to(self.local_rank) for _ in range(self.world_size)
-        ]
+        output_tensors = torch.zeros(2, 2).to(self.rank)
+        input_tensors = [torch.ones(2, 2).to(self.rank) for _ in range(self.world_size)]
         with dist._coalescing_manager():
             for i in range(self.world_size):
                 dist.reduce_scatter_single(output_tensors[i], input_tensors[i])
@@ -5567,7 +5543,7 @@ class CommTest(test_c10d_common.AbstractCommTest, MultiProcessTestCase):
             rank=self.rank,
             world_size=self.world_size,
         )
-        device = torch.device(f"{device_type}:{self.local_rank}")
+        device = torch.device(f"{device_type}:{self.rank}")
         device_module.set_device(device)
 
         t = torch.ones(1024, device=device)
@@ -5674,7 +5650,7 @@ class NcclProcessGroupWithDispatchedCollectivesTests(
     @skip_if_lt_x_gpu(1)
     @parametrize("float8_dtype", [torch.float8_e4m3fn, torch.float8_e5m2])
     def test_allgather_float8(self, float8_dtype):
-        device = torch.device(f"{device_type}:{self.local_rank:d}")
+        device = torch.device(f"{device_type}:{self.rank:d}")
         if not sm_is_or_higher_than(device, 9, 0):
             self.skipTest("FP8 reduction support begins with sm90 capable devices")
         store = dist.FileStore(self.file_name, self.world_size)
@@ -5715,7 +5691,7 @@ class LargeCommTest(test_c10d_common.AbstractLargeCommTest, MultiProcessTestCase
 
     @property
     def device(self):
-        return self.local_rank
+        return self.rank
 
     @requires_accelerator_dist_backend(["nccl", "xccl"])
     @skip_if_lt_x_gpu(4)
@@ -5762,7 +5738,7 @@ class LargeCommTest(test_c10d_common.AbstractLargeCommTest, MultiProcessTestCase
             return
 
         subgroup = self._init_two_pg2_subgroups(world_size)
-        device = torch.device(f"{device_type}:{self.local_rank:d}")
+        device = torch.device(f"{device_type}:{self.rank:d}")
         input = torch.ones((10,), device=device) * self.rank
         if self.rank == 0 or self.rank == 2:
             gather_list = [torch.empty_like(input) for _ in range(subgroup.size())]
@@ -5817,7 +5793,7 @@ class LargeCommTest(test_c10d_common.AbstractLargeCommTest, MultiProcessTestCase
 
         # discrepancy #1
         # have to set device or else gather_object gets wrong device from 'current_device = _get_pg_default_device(group)
-        device_module.set_device(self.local_rank)
+        device_module.set_device(self.rank)
 
         input = {"rank": self.rank}
         if self.rank == 0 or self.rank == 2:
@@ -5853,7 +5829,7 @@ class LargeCommTest(test_c10d_common.AbstractLargeCommTest, MultiProcessTestCase
         if self.rank >= world_size:
             return
         subgroup = self._init_two_pg2_subgroups(world_size)
-        device = torch.device(f"{device_type}:{self.local_rank:d}")
+        device = torch.device(f"{device_type}:{self.rank:d}")
         x = torch.ones((10,), device=device) * self.rank
         if self.rank == 0 or self.rank == 2:
             expected = x + torch.ones((10,), device=device) * (self.rank + 1)
@@ -5877,7 +5853,7 @@ class LargeCommTest(test_c10d_common.AbstractLargeCommTest, MultiProcessTestCase
         if self.rank >= world_size:
             return
         subgroup = self._init_two_pg2_subgroups(world_size)
-        device = torch.device(f"{device_type}:{self.local_rank:d}")
+        device = torch.device(f"{device_type}:{self.rank:d}")
         if self.rank == 0 or self.rank == 2:
             x = torch.empty((10,), device=device)
             if async_op:
@@ -5913,7 +5889,7 @@ class LargeCommTest(test_c10d_common.AbstractLargeCommTest, MultiProcessTestCase
         if self.rank >= world_size:
             return
         subgroup = self._init_two_pg2_subgroups(world_size)
-        device = torch.device(f"{device_type}:{self.local_rank:d}")
+        device = torch.device(f"{device_type}:{self.rank:d}")
         ops = []
         if self.rank == 0 or self.rank == 2:
             x = torch.empty((10,), device=device)
@@ -5947,7 +5923,7 @@ class LargeCommTest(test_c10d_common.AbstractLargeCommTest, MultiProcessTestCase
         if self.rank >= world_size:
             return
         subgroup = self._init_two_pg2_subgroups(world_size)
-        device = torch.device(f"{device_type}:{self.local_rank:d}")
+        device = torch.device(f"{device_type}:{self.rank:d}")
         if self.rank == 0 or self.rank == 2:
             x = torch.empty((10,), device=device)
             if group_rank:
@@ -5978,10 +5954,10 @@ class LargeCommTest(test_c10d_common.AbstractLargeCommTest, MultiProcessTestCase
             return
         subgroup = self._init_two_pg2_subgroups(world_size)
         if set_device == SetDeviceMethod.TORCH_CUDA_SET:
-            device_module.set_device(self.local_rank)
+            device_module.set_device(self.rank)
             device = None
         else:
-            device = torch.device(f"{device_type}:{self.local_rank:d}")
+            device = torch.device(f"{device_type}:{self.rank:d}")
         if self.rank == 0 or self.rank == 2:
             x = [{}]
             if group_rank:
@@ -6016,10 +5992,10 @@ class LargeCommTest(test_c10d_common.AbstractLargeCommTest, MultiProcessTestCase
             return
         subgroup = self._init_two_pg2_subgroups(world_size)
         if set_device == SetDeviceMethod.TORCH_CUDA_SET:
-            device_module.set_device(self.local_rank)
+            device_module.set_device(self.rank)
             device = None
         else:
-            device = torch.device(f"{device_type}:{self.local_rank:d}")
+            device = torch.device(f"{device_type}:{self.rank:d}")
         if self.rank == 0 or self.rank == 2:
             x = [{}]
             if group_rank:
@@ -6051,7 +6027,7 @@ class LargeCommTest(test_c10d_common.AbstractLargeCommTest, MultiProcessTestCase
         if self.rank >= world_size:
             return
         subgroup = self._init_two_pg2_subgroups(world_size)
-        device = torch.device(f"{device_type}:{self.local_rank:d}")
+        device = torch.device(f"{device_type}:{self.rank:d}")
         x = torch.empty((10,), device=device)
         expected = torch.ones((10,), device=device) * self.rank
         if self.rank == 0 or self.rank == 2:
@@ -6080,7 +6056,7 @@ class LargeCommTest(test_c10d_common.AbstractLargeCommTest, MultiProcessTestCase
         if self.rank >= world_size:
             return
         subgroup = self._init_two_pg2_subgroups(world_size)
-        device_module.set_device(self.local_rank)
+        device_module.set_device(self.rank)
         scatter_object_output_list = [None]
         expected = [{"rank": self.rank}]
         if self.rank == 0 or self.rank == 2:
@@ -6124,7 +6100,7 @@ class LargeCommTest(test_c10d_common.AbstractLargeCommTest, MultiProcessTestCase
     @skip_if_lt_x_gpu(4)
     @parametrize("float8_dtype", [torch.float8_e4m3fn, torch.float8_e5m2])
     def test_broadcast_float8(self, float8_dtype):
-        device = torch.device(f"{device_type}:{self.local_rank}")
+        device = torch.device(f"{device_type}:{self.rank}")
         if not sm_is_or_higher_than(device, 9, 0):
             self.skipTest("FP8 broadcast natively supported on sm90+")
         store = dist.FileStore(self.file_name, self.world_size)
@@ -6207,7 +6183,7 @@ class SparseCollective(MultiProcessTestCase):
             self.rank, vocab_size=vocab_size, embedding_dim=10
         )
         ddp_model = DistributedDataParallel(model)
-        inputs = torch.tensor([[1, 0, 0], [0, 0, 0], [0, 0, 0]]).to(self.local_rank)
+        inputs = torch.tensor([[1, 0, 0], [0, 0, 0], [0, 0, 0]]).to(self.rank)
         # set sparse metadata on the DDP model
         indices = torch.Tensor(list(range(vocab_size)))
         ddp_model._set_sparse_metadata({"embedding.weight": indices})
@@ -6259,7 +6235,7 @@ class ProcessGroupNCCLOneRankTest(MultiProcessTestCase):
         https://github.com/pytorch/pytorch/issues/168092
         https://github.com/NVIDIA/nccl/issues/1950
         """
-        device = torch.device(f"{device_type}:{self.local_rank:d}")
+        device = torch.device(f"{device_type}:{self.rank:d}")
 
         store = dist.FileStore(self.file_name, self.world_size)
         dist.init_process_group(
@@ -6330,7 +6306,7 @@ class NCCLTraceTestBase(MultiProcessTestCase):
 
     @property
     def local_device(self):
-        return torch.device(device_type, self.local_rank)
+        return torch.device(device_type, self.rank_to_GPU[self.rank][0])
 
     def _join_processes(self, fn):
         # We need to patch sys.exit() as skip_if will use sys.exit() and
@@ -6375,6 +6351,11 @@ class NCCLTraceTestBase(MultiProcessTestCase):
     @property
     def world_size(self):
         return 2
+
+    @property
+    def rank_to_GPU(self):
+        # return rank to GPU map
+        return init_multigpu_helper(self.world_size, NCCL_BACKEND)
 
     def _trace_basename(self):
         # we pass the base to the env, and the dump util will append rank
@@ -7006,7 +6987,7 @@ class NCCLTraceTest(NCCLTraceTestBase):
         if self.rank == self.MAIN_PROCESS_RANK:
             return
         self._create_process_group_nccl()
-        device = torch.device(f"{device_type}:{self.local_rank}")
+        device = torch.device(f"{device_type}:{self.rank}")
 
         @torch.compile(fullgraph=True)
         def fn(x):
@@ -7080,7 +7061,7 @@ class NCCLTraceTest(NCCLTraceTestBase):
         if self.rank == self.MAIN_PROCESS_RANK:
             return
         self._create_process_group_nccl()
-        device = torch.device(f"{device_type}:{self.local_rank}")
+        device = torch.device(f"{device_type}:{self.rank}")
 
         compiled_isend_wait = torch.compile(self._single_isend_with_wait_pattern)
         compiled_irecv_wait = torch.compile(self._single_irecv_with_wait_pattern)
@@ -7102,7 +7083,7 @@ class NCCLTraceTest(NCCLTraceTestBase):
         if self.rank == self.MAIN_PROCESS_RANK:
             return
         self._create_process_group_nccl()
-        device = torch.device(f"{device_type}:{self.local_rank}")
+        device = torch.device(f"{device_type}:{self.rank}")
         peer = 1 - self.rank
 
         def f(tensor):
@@ -7132,7 +7113,7 @@ class NCCLTraceTest(NCCLTraceTestBase):
         if self.rank == self.MAIN_PROCESS_RANK:
             return
         self._create_process_group_nccl()
-        device = torch.device(f"{device_type}:{self.local_rank}")
+        device = torch.device(f"{device_type}:{self.rank}")
 
         compiled_paired_comm = torch.compile(
             self._paired_isend_irecv_with_waits_pattern
@@ -7157,7 +7138,7 @@ class NCCLTraceTest(NCCLTraceTestBase):
         if self.rank == self.MAIN_PROCESS_RANK:
             return
         self._create_process_group_nccl()
-        device = torch.device(f"{device_type}:{self.local_rank}")
+        device = torch.device(f"{device_type}:{self.rank}")
 
         compiled_multi_isend = torch.compile(self._multiple_isend_with_waits_pattern)
         compiled_multi_irecv = torch.compile(self._multiple_irecv_with_waits_pattern)
@@ -7177,7 +7158,7 @@ class NCCLTraceTest(NCCLTraceTestBase):
         device_module.synchronize(device=device)
 
     def _iterative_communication_pattern(self, tensor_size, num_iterations, peer_rank):
-        device = torch.device(f"{device_type}:{self.local_rank}")
+        device = torch.device(f"{device_type}:{self.rank}")
         for i in range(num_iterations):
             if self.rank == 0:
                 tensor = torch.ones(tensor_size, device=device) * i
@@ -7196,7 +7177,7 @@ class NCCLTraceTest(NCCLTraceTestBase):
         if self.rank == self.MAIN_PROCESS_RANK:
             return
         self._create_process_group_nccl()
-        device = torch.device(f"{device_type}:{self.local_rank}")
+        device = torch.device(f"{device_type}:{self.rank}")
 
         compiled_iterative_comm = torch.compile(self._iterative_communication_pattern)
 
@@ -7215,7 +7196,7 @@ class NCCLTraceTest(NCCLTraceTestBase):
             return
         pg = self._create_process_group_nccl()
         pg._enable_collectives_timing()
-        device = torch.device(f"{device_type}:{self.local_rank}")
+        device = torch.device(f"{device_type}:{self.rank}")
 
         compiled_isend_wait = torch.compile(self._single_isend_with_wait_pattern)
         compiled_irecv_wait = torch.compile(self._single_irecv_with_wait_pattern)
@@ -7241,7 +7222,7 @@ class NCCLTraceTest(NCCLTraceTestBase):
         if self.rank == self.MAIN_PROCESS_RANK:
             return
         self._create_process_group_nccl()
-        device_module.set_device(self.local_rank)
+        device_module.set_device(self.rank)
 
         def _kernel(x0, x1, y0, y1):
             r = dist.get_rank()
@@ -7318,7 +7299,7 @@ class NCCLTraceTest(NCCLTraceTestBase):
         if self.rank == self.MAIN_PROCESS_RANK:
             return
         self._create_process_group_nccl()
-        device_module.set_device(self.local_rank)
+        device_module.set_device(self.rank)
         device = self.local_device
         N = M
         world = dist.get_world_size()
@@ -7447,14 +7428,14 @@ class NCCLTraceTest(NCCLTraceTestBase):
 
         output_split_sizes = [i + 1 for i in range(self.world_size)]
         sum_len = sum(output_split_sizes)
-        output_tensor = torch.zeros(sum_len, 2).to(self.local_rank)
-        expected_tensor = torch.ones(sum_len, 2).to(self.local_rank)
-        input_tensor = torch.ones(output_split_sizes[self.rank], 2).to(self.local_rank)
+        output_tensor = torch.zeros(sum_len, 2).to(self.rank)
+        expected_tensor = torch.ones(sum_len, 2).to(self.rank)
+        input_tensor = torch.ones(output_split_sizes[self.rank], 2).to(self.rank)
 
         dist.all_gather(
             list(torch.split(output_tensor, output_split_sizes)), input_tensor
         )
-        device_module.synchronize(device=self.local_rank)
+        device_module.synchronize(device=self.rank)
         self.assertEqual(output_tensor, expected_tensor)
         if timing_enabled:
             # wait for watchdog thread to process the queue of works
@@ -7502,10 +7483,8 @@ class NCCLTraceTest(NCCLTraceTestBase):
         if timing_enabled:
             pg._enable_collectives_timing()
 
-        output_tensors = torch.zeros(2, 2).to(self.local_rank)
-        input_tensors = [
-            torch.ones(2, 2).to(self.local_rank) for _ in range(self.world_size)
-        ]
+        output_tensors = torch.zeros(2, 2).to(self.rank)
+        input_tensors = [torch.ones(2, 2).to(self.rank) for _ in range(self.world_size)]
 
         # TODO(whc) make this work with bigger world or something
         self.assertEqual(self.world_size, 2, self.world_size)
@@ -7515,7 +7494,7 @@ class NCCLTraceTest(NCCLTraceTestBase):
                 dist.reduce_scatter_single(output_tensors[i], input_tensors[i])
         self.assertEqual(output_tensors, input_tensors[self.rank] * self.world_size)
 
-        device_module.synchronize(device=self.local_rank)
+        device_module.synchronize(device=self.rank)
 
         if timing_enabled:
             # wait for watchdog thread to process the queue of works
@@ -7973,17 +7952,17 @@ class NcclErrorDumpTest(NCCLTraceTestBase):
             self.world_size,
             timeout=timedelta(seconds=10),
         )
-        process_group.allreduce(torch.rand(10).to(f"{device_type}:{self.local_rank}"))
+        process_group.allreduce(torch.rand(10).to(f"{device_type}:{self.rank}"))
         if self.rank == 0:
             work = process_group.allreduce(
-                torch.rand(10).to(f"{device_type}:{self.local_rank}")
+                torch.rand(10).to(f"{device_type}:{self.rank}")
             )
             # expect an error to be raised
             with self.assertRaisesRegex(dist.DistBackendError, ""):
                 # Block the current stream on the NCCL stream
                 work.wait()
                 # Run some GPU operations
-                torch.rand(10).to(f"{device_type}:{self.local_rank}")
+                torch.rand(10).to(f"{device_type}:{self.rank}")
         elif self.rank == 1:
             # Clean up structures (ex: files for FileStore before going down)
             del process_group
@@ -8031,11 +8010,16 @@ class ProcessGroupNCCLLargerScaleTest(MultiProcessTestCase):
     def world_size(self):
         return 8
 
+    @property
+    def rank_to_GPU(self):
+        # return rank to GPU map
+        return init_multigpu_helper(self.world_size, NCCL_BACKEND)
+
     @requires_nccl_version((2, 18), "Need NCCL 2.18+ for ncclCommSplit")
     @skip_if_lt_x_gpu(8)
     def test_comm_split_group_larger_scale(self):
         store = c10d.FileStore(self.file_name, self.world_size)
-        device = torch.device(f"{device_type}:{self.local_rank}")
+        device = torch.device(f"{device_type}:{self.rank}")
         pg = self._create_process_group_nccl(store, self.opts(), device_id=device)
         backend = pg._get_backend(torch.device(device))
 
@@ -8071,7 +8055,7 @@ class ProcessGroupNCCLLargerScaleTest(MultiProcessTestCase):
     @skip_if_lt_x_gpu(8)
     def test_comm_recursive_split_group(self):
         store = c10d.FileStore(self.file_name, self.world_size)
-        device = torch.device(f"{device_type}:{self.local_rank}")
+        device = torch.device(f"{device_type}:{self.rank}")
         pg = self._create_process_group_nccl(store, self.opts(), device_id=device)
         backend = pg._get_backend(torch.device(device))
 
@@ -8139,7 +8123,7 @@ class ProcessGroupNCCLLargerScaleTest(MultiProcessTestCase):
         # communicator then computed different PG names, causing inconsistent
         # teardown ordering and circular ncclCommFinalize waits.
         store = c10d.FileStore(self.file_name, self.world_size)
-        device = torch.device(f"{device_type}:{self.local_rank}")
+        device = torch.device(f"{device_type}:{self.rank}")
         pg = self._create_process_group_nccl(store, self.opts(), device_id=device)
 
         # Partial 5-rank group: ranks 5,6,7 are non-members.
@@ -8174,7 +8158,7 @@ class CollectiveAnnotationTest(MultiProcContinuousTest):
 
     @property
     def device(self) -> torch.device:
-        return torch.device("cuda", self.local_rank)
+        return torch.device("cuda", self.rank)
 
     @skipIfRocm
     def test_captured_collective_is_annotated(self):
