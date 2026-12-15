@@ -11,6 +11,7 @@ class XPUAllocator : public DeviceAllocator {
  public:
   virtual void init(c10::DeviceIndex device_count) = 0;
   virtual void* raw_alloc(size_t size) = 0;
+  virtual void* raw_alloc_with_stream(size_t size, sycl::queue* queue) = 0;
   virtual void raw_delete(void* ptr) = 0;
   std::pair<size_t, size_t> getMemoryInfo(
       c10::DeviceIndex device_index) override {
@@ -112,6 +113,11 @@ inline c10::CachingDeviceAllocator::DeviceStats getDeviceStats(
 
 inline void* raw_alloc(size_t size) {
   return get()->raw_alloc(size);
+}
+
+// It is the user's responsibility to keep the referenced queue alive.
+inline void* raw_alloc_with_stream(size_t size, sycl::queue* queue) {
+  return get()->raw_alloc_with_stream(size, queue);
 }
 
 inline void raw_delete(void* ptr) {

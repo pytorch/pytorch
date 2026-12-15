@@ -51,11 +51,14 @@ def freezing_passes(gm: torch.fx.GraphModule, aot_example_inputs):
     torch._inductor.fx_passes.binary_folding.mark_mixed_dtype_allowed_computation_ops(
         gm
     )
+    keep_cheap_widenings = not config.aot_inductor.use_runtime_constant_folding
     for _ in range(4):
-        constant_fold(gm)
+        constant_nodes = constant_fold(gm, keep_cheap_widenings=keep_cheap_widenings)
         # Make sure meta['val'] is properly set for all nodes
         fake_tensor_prop(gm, aot_example_inputs, True)
-        binary_folding_pass.apply(gm.graph)  # type: ignore[arg-type]
+        torch._inductor.fx_passes.binary_folding.apply_binary_folding(
+            gm, constant_nodes
+        )
         # If we don't have binary folding, we don't need to run the pass again.
         # TODO: remove the need to run fake_tensor_prop on the whole model.
         if counters["inductor"]["binary_folding"] == binary_folding:
@@ -66,7 +69,7 @@ def freezing_passes(gm: torch.fx.GraphModule, aot_example_inputs):
         gm
     )
 
-    constant_fold(gm)
+    constant_fold(gm, keep_cheap_widenings=keep_cheap_widenings)
     fake_tensor_prop(gm, aot_example_inputs, True)
 
     for pattern in pass_patterns:
