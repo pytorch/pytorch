@@ -1328,6 +1328,47 @@ class TestSympyFunctions(TestCase):
             base = (s + 1) ** 2 * (x + 1) + (s + 1) * (x + 1)
             self.assertEqual(ModularIndexing(base, s + 1, s + 2), 0)
 
+    def test_gcd_cancellation_padding_avoids_simplify(self):
+        s, b = sympy.symbols("s b", integer=True, positive=True)
+
+        sympy.core.cache.clear_cache()
+        with mock.patch.object(sympy, "simplify", side_effect=AssertionError):
+            size = FloorDiv(s, 4)
+            padded_sizes = []
+            for _ in range(4):
+                padded = size + PythonMod(7 - PythonMod(size, 7), 7)
+                padded_sizes.append(padded)
+                size = FloorDiv(padded + 1, 2)
+
+            first, last = padded_sizes[0], padded_sizes[-1]
+            numel = b * last**2
+            self.assertEqual(FloorDiv(96 * numel, 96 * first).args, (numel, first))
+            self.assertEqual(ModularIndexing(96 * numel, 96 * first, 7).args, (numel, first, 7))
+
+    def test_floordiv_gcd_cancellation(self):
+        x, y, z = sympy.symbols("x y z", integer=True, positive=True)
+        self.assertEqual(FloorDiv(6 * x * y + 3 * x, 9 * x), FloorDiv(2 * y + 1, 3))
+        self.assertEqual(FloorDiv(12 * x * y * z, 8 * y * z), FloorDiv(3 * x, 2))
+        self.assertEqual(FloorDiv(x * (y + 1), y + 1), x)
+        self.assertEqual(FloorDiv(2 * x * (y + 1), 2 * y + 2), x)
+        self.assertEqual(FloorDiv(x * (2 * y + 2), 2 * y + 2), x)
+        self.assertEqual(FloorDiv(4 * x * (y + 1) * (z + 1), 2 * (y + 1) * (z + 1)), 2 * x)
+        self.assertEqual(FloorDiv(x * (y + 1) + z * (y + 1), y + 1), x + z)
+        self.assertEqual(FloorDiv(x * y + x + y + 1, x + 1), y + 1)
+        self.assertEqual(FloorDiv(x**2 + 2 * x + 1, x + 1), x + 1)
+        self.assertEqual(FloorDiv(2 * x * (y + 1), x * (y + 1)), 2)
+        self.assertEqual(FloorDiv(4 * x * (y + 1), 2 * x * (y + 1)), 2)
+        self.assertEqual(FloorDiv(4, x * (2 * y + 2) + 4), FloorDiv(2, x * y + x + 2))
+
+    def test_modular_indexing_gcd_cancellation(self):
+        x, y, z = sympy.symbols("x y z", integer=True, positive=True)
+        self.assertEqual(ModularIndexing(2 * z * (x + 1) * (y + 1), 2 * z, 7).args, ((x + 1) * (y + 1), 1, 7))
+        self.assertEqual(ModularIndexing(4 * x * (y + 1), 2 * y + 2, 5).args, (2 * x, 1, 5))
+        self.assertEqual(ModularIndexing(x * (2 * y + 2), 2 * y + 2, 5).args, (x, 1, 5))
+        self.assertEqual(ModularIndexing(x * y + x + y + 1, x + 1, 7).args, (y + 1, 1, 7))
+        self.assertEqual(ModularIndexing(2 * x * (y + 1), x * (y + 1), 7), 2)
+        self.assertEqual(ModularIndexing(x * (2 * y + 2), 4, 8).args, (x * (y + 1), 2, 8))
+
     def test_modular_indexing_does_not_strip_unproven_nonnegative_term(self):
         q0 = sympy.Symbol("q0", integer=True, nonnegative=True)
         n = sympy.Symbol("n", integer=True, positive=True)

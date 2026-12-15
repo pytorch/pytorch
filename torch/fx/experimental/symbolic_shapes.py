@@ -2569,6 +2569,15 @@ def safe_expand(r: _SympyT) -> _SympyT:
         return r
 
 
+# sympy doesn't cache free_symbols and axioms can be deep FloorDiv/Mod trees, so
+# recomputing them on every _maybe_evaluate_static call dominates compile time
+@lru_cache(256)
+def _axioms_free_symbols(
+    axioms: tuple[SympyBoolean, ...],
+) -> tuple[tuple[SympyBoolean, frozenset[sympy.Symbol]], ...]:
+    return tuple((e, frozenset(e.free_symbols)) for e in axioms)
+
+
 class _SymbolInfo(NamedTuple):
     k: sympy.Symbol
     vr: ValueRanges[sympy.Expr] | None
@@ -7530,8 +7539,8 @@ class ShapeEnv:
         else:
             subst = {}
             expr_free_symbols = expr.free_symbols
-            for e in axioms:
-                if e.free_symbols.issubset(expr_free_symbols):
+            for e, e_free_symbols in _axioms_free_symbols(axioms):
+                if e_free_symbols.issubset(expr_free_symbols):
                     subst.update(dict(self.get_implications(self.simplify(e))))
 
             if self._resimplify_floor_div_axioms:
