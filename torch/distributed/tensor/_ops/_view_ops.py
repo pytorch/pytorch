@@ -1068,8 +1068,9 @@ class _ViewShardingPropagator:
             return self._analyze_flatten(cmd)
         elif isinstance(cmd, Split):
             return self._analyze_split(cmd)
-        elif isinstance(cmd, Repeat):
-            in_dims = self._analyze_dim(cmd.input_dim)
+        elif isinstance(cmd, (Repeat, Broadcast)):
+            # Every rank needs the whole input dim, so it cannot stay sharded.
+            in_dims = self._analyze_dim(*cmd.inputs())
             for d in in_dims:
                 self.shard_allowed[d.input_dim] = [False] * self.mesh_ndim
             return []
