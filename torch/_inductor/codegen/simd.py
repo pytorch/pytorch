@@ -444,12 +444,8 @@ class IterationRangesEntry(IterationRanges):
 
 
 def finishes_in_place(node: scheduler.BaseSchedulerNode) -> bool:
-    """Whether the per-tile partials of reduction node, which a template stores
-    at the index of node's output, land in that output's row-major order, so
-    codegen_reduced_buffer can rebind the output to the finished partials: the
-    output must own a contiguous layout at offset 0. For the first stage of a
-    split reduction, the output is its second stage's, whose layout the whole
-    reduction stores with."""
+    """Whether node's per-tile partials land in its output's row-major order:
+    the output (a split's second stage) must be contiguous at offset 0."""
     buffer = node.node
     if isinstance(buffer, ir.ComputedBuffer) and buffer._split_size is not None:
         users = node.get_outputs()[0].users
@@ -470,9 +466,7 @@ def finishes_in_place(node: scheduler.BaseSchedulerNode) -> bool:
 
 
 def codegen_reduced_buffer(buffer_name: str, reduced: str) -> None:
-    """Rebind buffer_name, whose kernel left it unwritten, to the wrapper
-    expression reduced: the finished fp32 partials, in row-major order. See
-    finishes_in_place."""
+    """Rebind buffer_name, left unwritten by its kernel, to the finished partials."""
     buffer = V.graph.get_buffer(buffer_name)
     if not isinstance(buffer, ir.Buffer):
         raise AssertionError(type(buffer))
@@ -483,9 +477,7 @@ def codegen_reduced_buffer(buffer_name: str, reduced: str) -> None:
         and layout.is_contiguous()
         and V.graph.sizevars.statically_known_equals(layout.offset, 0)
     ):
-        # The partials are in the order of the output's index, so any other
-        # layout would read them in the wrong order. Fail loudly rather than
-        # producing wrong results.
+        # Partials follow the output's index order; any other layout is wrong.
         raise AssertionError(
             f"reduction partials can't finish into {type(layout).__name__} "
             f"{layout} of {buffer_name}"
@@ -506,8 +498,7 @@ def codegen_reduced_buffer(buffer_name: str, reduced: str) -> None:
     V.graph.wrapper_code.allocated.add(buffer_name)
 
 
-# Column reductions finish in the wrapper by reducing per-tile partials with
-# these torch ops.
+# Torch ops that finish column-reduction partials in the wrapper.
 COLUMN_REDUCTION_OPS = {"sum": "sum", "max": "amax", "min": "amin"}
 
 
@@ -536,12 +527,9 @@ def linear_loop_body(
 
 
 def epilogue_writes_in_place(node: scheduler.BaseSchedulerNode, name: str) -> bool:
-    """Whether the epilogue node that writes buffer name, which reduction node
-    reads, stores each element at its own index. A reduction in the epilogue
-    gets the value from registers, as computed at the tile element in flight,
-    whatever index it loads, so a writer storing elsewhere (e.g. transposed,
-    which normalized dependencies can't tell apart when M == N) would hand it
-    the wrong element."""
+    """Whether the epilogue writer of buffer name stores each element at its
+    own index. Epilogue reductions read the tile element in flight from
+    registers, so e.g. a transposed writer would hand them the wrong element."""
     buf = node.scheduler.name_to_buf.get(name)
     writer = buf.defining_op if buf is not None else None
     if not isinstance(writer, scheduler.SchedulerNode) or writer.is_template():
@@ -560,9 +548,7 @@ def template_reduction_axis(
     produced: OrderedSet[str],
 ) -> int | None:
     """The dim of the row-major (M, N) template output that reduction node
-    keeps: 0 for a row reduction, 1 for a column reduction (possibly split), or
-    None. produced are the template and epilogue buffers, which node must read
-    in place. See TritonTemplateKernel.codegen_tile_reduction_epilogue."""
+    keeps (0 row, 1 column, else None); node must read produced in place."""
     m, n = template.get_size()
 
     # The template writes its output in place; see epilogue_writes_in_place.
@@ -618,9 +604,8 @@ def tile_fits_reduction_epilogue(
     template: ir.Buffer,
     epilogue_nodes: Sequence[scheduler.BaseSchedulerNode],
 ) -> bool:
-    """Whether epilogue_nodes, including row or column reductions, can be
-    generated over template output tiles of shape tile (rows, cols, subtiles).
-    See TritonTemplateKernel.codegen_tile_reduction_epilogue."""
+    """Whether epilogue_nodes, including reductions, can be generated over
+    template output tiles of shape tile (rows, cols, subtiles)."""
     # Reducing across epilogue subtiles isn't supported yet.
     if tile is None or tile[2] > 1:
         return False
@@ -633,9 +618,8 @@ def tile_fits_reduction_epilogue(
         template_reduction_axis(node, template, produced) for node in reductions
     )
     if axes == OrderedSet([1]):
-        # Column results are only complete after the wrapper reduces the
-        # partials, so no epilogue node may read them. The column pass
-        # transposes the stored tile, so the others must read in place.
+        # Column results are complete only after the wrapper's finish, and the
+        # column pass transposes the tile, so other nodes must read in place.
         results = OrderedSet().union(*(node.get_buffer_names() for node in reductions))
         return all(
             node.is_reduction()

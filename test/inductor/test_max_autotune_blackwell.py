@@ -1386,9 +1386,8 @@ class TestBlackwellTMALoadFusion(TestCase):
 
     @staticmethod
     def _with_kernel_harnesses(code: str) -> str:
-        """The wrapper code plus the source of each kernel module whose
-        benchmark harness (``get_args``/``call``) the module-level wrapper
-        cut and moved there."""
+        """The wrapper code plus each kernel module source holding its moved
+        benchmark harness (``get_args``/``call``)."""
         from torch._inductor.codecache import get_path
 
         keys = re.search(r"kernel_modules=(\[.*?\])", code)
@@ -1655,10 +1654,8 @@ class TestBlackwellTMALoadFusion(TestCase):
         "Need Blackwell with device-side TMA support in Triton",
     )
     def test_blackwell_mm_col_reduction_epilogue_partials_skip_rows_past_m(self):
-        """Each tile stores its column partial at its row tile's slot. A 2-CTA
-        cluster rounds the row tile count up to even, so the store is masked
-        to tiles that start before M; otherwise the phantom last tile writes
-        into the next partial's region."""
+        """A 2-CTA phantom last row tile must not store its column partial into
+        the next partial's region."""
         _, code = self._run_reduction(
             self.COL_OPS["sum"],
             1000,
@@ -1684,10 +1681,8 @@ class TestBlackwellTMALoadFusion(TestCase):
     def test_blackwell_mm_reduction_epilogue_permuted_writer(
         self, writer: str, dim: int
     ):
-        """A reduction of an epilogue result that an epilogue node stores
-        permuted stays unfused: in the epilogue it would get the value at the
-        tile element in flight, not the permuted element it loads. A transpose
-        with M == N even has the normalized dependencies of an in-place write."""
+        """A reduction of an epilogue result stored permuted stays unfused; an
+        M == N transpose looks in place to normalized dependencies."""
         M, N = (128, 128) if writer == "transpose" else (256, 128)
         d = torch.randint(-1, 2, (M, N), device=GPU_TYPE).float()
         w = torch.randint(-2, 3, (M, N), device=GPU_TYPE).float()
@@ -1718,8 +1713,7 @@ class TestBlackwellTMALoadFusion(TestCase):
         "Need Blackwell with device-side TMA support in Triton",
     )
     def test_blackwell_mm_col_reduction_epilogue_split_without_mix_order(self):
-        """A split column reduction fuses whole with mix-order reduction off,
-        since the split is recorded whenever reduction epilogues are on."""
+        """A split column reduction fuses whole even with mix-order reduction off."""
         kernels, _ = self._run_reduction(
             self.COL_OPS["sum"],
             4096,
@@ -1789,11 +1783,8 @@ class TestBlackwellTMALoadFusion(TestCase):
     def test_blackwell_mm_col_reduction_epilogue_output_layout(
         self, case: str, split: bool
     ):
-        """The template stores column partials at the index of the reduction's
-        output, and the wrapper finishes them in row-major order. A reduction
-        whose output is transposed in memory, or is a region of a cat, must not
-        fuse: its partials would land out of order or past their slots. A split
-        reduction stores with its second stage's layout."""
+        """A column reduction whose output is transposed in memory or is a cat
+        region must not fuse: its row-major partials would land out of place."""
         fn = {
             "transposed": lambda a, b: (
                 (a @ b).float().view(-1, 20, 10).transpose(1, 2).sum(0) + 1
@@ -1825,10 +1816,8 @@ class TestBlackwellTMALoadFusion(TestCase):
         "case", ("disabled", "argmax", "fp64", "dynamic", "subtile", "data_partition")
     )
     def test_blackwell_mm_col_reduction_epilogue_not_fused(self, case: str):
-        """The column reduction stays unfused when the flag is off, it is an
-        arg reduction, its fp32 partials would lose precision, the shape is
-        dynamic, or the config can't host it (EPILOGUE_SUBTILE > 1, data
-        partitioning)."""
+        """The column reduction stays unfused with the flag off, for arg reductions,
+        lossy fp32 partials, dynamic shapes, or configs that can't host it."""
         fn = {
             "argmax": lambda a, b: (a @ b).float().argmax(0),
             "fp64": lambda a, b: (a @ b).double().sum(0),
@@ -1880,8 +1869,7 @@ class TestBlackwellTMALoadFusion(TestCase):
         "Need Blackwell with device-side TMA support in Triton",
     )
     def test_blackwell_mm_reduction_epilogue_benchmark_times_finish(self):
-        """The benchmark harness of a kernel with column reduction partials also
-        runs the wrapper's finish, so epilogue benchmarking pays for it."""
+        """The benchmark harness also runs the wrapper's finish of column partials."""
         _, code = self._run_reduction(
             self.COL_OPS["sum"],
             1024,
@@ -1902,8 +1890,7 @@ class TestBlackwellTMALoadFusion(TestCase):
         "Need Blackwell with device-side TMA support in Triton",
     )
     def test_blackwell_mm_reduction_epilogue_benchmark_casts_finish(self):
-        """For a bf16 column reduction, the benchmark's finish also pays for the
-        wrapper's cast to the output dtype, as the unfused side does."""
+        """For bf16, the benchmark's finish also pays for the output-dtype cast."""
         _, code = self._run_reduction(
             self.COL_OPS["sum_bf16"],
             1024,
