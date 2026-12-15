@@ -6,6 +6,7 @@ Compile LLVM IR to multi-arch bundles that HIP can load automatically.
 import logging
 import os
 import re
+import shlex
 import subprocess
 
 import torch
@@ -143,7 +144,7 @@ def _sanitize_llvm_ir_for_rocm(llvm_ir_path: str) -> str:
 
 
 def compile_llvm_ir_to_code_object(
-    llvm_ir_path: str, output_path: str, target_arch: str
+    llvm_ir_path: str, output_path: str, target_arch: str, check: bool = False
 ) -> bool:
     """
     Compile unbundled LLVM IR to a single-arch code object.
@@ -152,6 +153,8 @@ def compile_llvm_ir_to_code_object(
         llvm_ir_path: Path to .ll file
         output_path: Where to write .hsaco file
         target_arch: Target architecture (e.g., 'gfx90a')
+        check: Raise subprocess.CalledProcessError if clang fails, instead of
+            returning False
 
     Returns:
         True if successful
@@ -191,6 +194,8 @@ def compile_llvm_ir_to_code_object(
         return True
 
     except subprocess.CalledProcessError:
+        if check:
+            raise
         return False
 
 
@@ -284,6 +289,7 @@ def compile_multiarch_bundle_from_llvm_ir(
 
     # Step 1: Compile LLVM IR to code object for each architecture
     code_objects = {}
+    clang_errors = []
     temp_dir = os.path.dirname(output_bundle_path)
     kernel_name = os.path.splitext(os.path.basename(llvm_ir_path))[0]
 
@@ -293,11 +299,34 @@ def compile_multiarch_bundle_from_llvm_ir(
         co_path = os.path.join(temp_dir, f"{kernel_name}_{arch}.co")
 
         # Compile with clang backend: LLVM IR → GPU machine code
-        if compile_llvm_ir_to_code_object(llvm_ir_path, co_path, arch):
-            code_objects[arch] = co_path
+        try:
+            if compile_llvm_ir_to_code_object(llvm_ir_path, co_path, arch, check=True):
+                code_objects[arch] = co_path
+        except subprocess.CalledProcessError as e:
+            # The IR verifier repeats its message for every use: keep each line once.
+            stderr = "\n".join(dict.fromkeys(e.stderr.splitlines()))
+            clang_errors.append(f"{shlex.join(e.cmd)} failed:\n{stderr}")
+            log.debug("%s", clang_errors[-1])
 
     if not code_objects:
+        if clang_errors:
+            log.error(
+                "Kernel %s could not be compiled for any target. %s",
+                kernel_name,
+                clang_errors[0],
+            )
         return False
+
+    if left_out := [arch for arch in target_archs if arch not in code_objects]:
+        log.debug("Kernel %s was not compiled for %s", kernel_name, ", ".join(left_out))
+        torch._logging.warning_once(
+            log,
+            "Some Triton kernels could not be compiled for %s, so the AOTInductor "
+            "package has no code for them on those GPUs. To build only for the GPUs "
+            "you need, set aot_inductor.multi_arch_kernel_targets. Run with "
+            "TORCH_LOGS=+torch._inductor.rocm_multiarch_utils for details.",
+            ", ".join(left_out),
+        )
 
     # Step 2: Bundle all code objects together
     # Uses clang-offload-bundler to create fat binary
