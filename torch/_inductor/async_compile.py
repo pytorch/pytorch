@@ -1199,7 +1199,6 @@ class AsyncCompile:
         self._metal_sources.append((kernel_name, source, headers))
 
     def wait(self, scope: dict[str, Any]) -> None:
-        self._set_first_launch_compile_info(scope)
         if get_compile_threads() > 1:
             with dynamo_timed(
                 "async_compile.wait",
@@ -1218,26 +1217,6 @@ class AsyncCompile:
             self._metal_sources.clear()
 
         _compile_end()
-
-    @staticmethod
-    def _set_first_launch_compile_info(scope: dict[str, Any]) -> None:
-        # A module-level kernel def compiled on its first launch (the int64 version of a
-        # dual kernel, Kernel.compile_on_first_launch) has no kernel_sources entry, so
-        # AsyncCompile.triton never records which compile it belongs to, as it does for
-        # the module's other kernels. Record it here, so that the kernel's compile and
-        # tuning at its first launch are reported under that compile (and as backward in
-        # a backward graph).
-        from torch._inductor.runtime.triton_heuristics import CachingAutotuner
-
-        compile_id = torch._guards.CompileContext.current_compile_id()
-        is_backward = getattr(V.graph, "is_backward", False)
-        for value in scope.values():
-            if (
-                isinstance(value, CachingAutotuner)
-                and value.compile_id is None
-                and value.inductor_meta.get("compile_on_first_launch", False)
-            ):
-                value.set_compile_info(compile_id, is_backward)
 
     def _precompile_module_level_kernels(self, scope: dict[str, Any]) -> None:
         # A module-level kernel def builds an uncompiled CachingAutotuner when the wrapper
