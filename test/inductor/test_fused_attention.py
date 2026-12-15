@@ -2224,12 +2224,12 @@ class TestSDPAPatternRewriterTemplate(TestCase):
                 )
 
     def _test_sdpa_rewriter_32(self):
-        def sink_attention(query, key, value, drop_first=False):
+        def sink_attention(query, key, value, drop_first=False, sink_width=1):
             """Input tensors assumed to have shape (batch_size, n_head, seq_len, embed_dim)"""
             S, L = query.size(-2), key.size(-2)
             # per-query position bias and sink logits computed from the inputs
             bias = query[..., :1] * key[..., :1].transpose(-2, -1)
-            sinks = query.mean(dim=-1, keepdim=True)
+            sinks = query[..., :sink_width]
             causal = torch.ones(S, L, dtype=torch.bool, device=query.device).tril()
             attn_mask = torch.zeros(S, L, dtype=query.dtype, device=query.device)
             attn_mask = attn_mask.masked_fill(~causal, float("-inf"))
@@ -2265,6 +2265,18 @@ class TestSDPAPatternRewriterTemplate(TestCase):
         self._check_common(
             functools.partial(sink_attention, drop_first=True),
             args1=args,
+            contains=False,
+            has_fuse_pattern=False,
+            check_train=False,
+        )
+        self.assertEqual(counters["inductor"]["fuse_attention"], 0)
+
+        # a sink wider than one column, with value covering the extra column
+        q, k = (torch.randn((2, 4, 8, 16), device=self.device) for _ in range(2))
+        v = torch.randn((2, 4, 9, 16), device=self.device)
+        self._check_common(
+            functools.partial(sink_attention, sink_width=2),
+            args1=[q, k, v],
             contains=False,
             has_fuse_pattern=False,
             check_train=False,

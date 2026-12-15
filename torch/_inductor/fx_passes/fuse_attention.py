@@ -985,7 +985,7 @@ _SINK_KV_PAD = 8
 
 def _sfdp_replacement_32(query, key, value, attn_bias, attn_mask, sinks, scale_factor):
     counters["inductor"]["fuse_attention"] += 1
-    mask = (attn_bias.to(dtype=query.dtype) + attn_mask).to(dtype=query.dtype)
+    mask = attn_bias.to(dtype=query.dtype) + attn_mask.to(dtype=query.dtype)
     mask = mask.expand(*sinks.shape[:-1], key.size(-2))
     pad_shape = (*sinks.shape[:-1], _SINK_KV_PAD - 1)
     pad = sinks.new_full(pad_shape, float("-inf"), dtype=query.dtype)
@@ -1125,6 +1125,13 @@ def _sfdp_extra_check(
         return _sfdp_params_check(match, reject_zero_scale=reject_zero_scale)
 
     return fn
+
+
+def _sfdp_sink_check(match):
+    # the serialized pattern leaves the sink's shape Ignored(), and the
+    # replacement handles a single sink column only
+    sinks = match.kwargs["sinks"].meta["val"]
+    return sinks.size(-1) == 1 and _sfdp_extra_check(aten.mul.Tensor)(match)
 
 
 def partialize_and_update_signature(func, **kwargs):
@@ -1529,9 +1536,10 @@ def _get_sfdp_patterns(device: str):
                 _sfdp_replacement_32,
                 [g(), g(), g(), pb(), b(), sink(), c()],
                 {},
-                # not gated by fp32_upcast_softmax: that gate covers the
-                # T5-style (scale=1.0) numerics of patterns 25-27
-                _sfdp_extra_check(aten.mul.Tensor),
+                # not gated by fp32_upcast_softmax: that hook is scoped to the
+                # tight-tolerance checks of patterns 25-27, and this pattern
+                # passes _test_sdpa_rewriter_32 on CUDA with the gate off
+                _sfdp_sink_check,
             ),
         ]
         mask_fp32_patterns = ["pattern_16"]
