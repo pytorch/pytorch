@@ -3647,6 +3647,23 @@ class TestSDPACPU(NNTestCase):
         out.sum().backward()
         self.assertTrue(torch.isnan(query.grad).any())
 
+    @parametrize("q_len,kv_len", [(1, 512), (192, 512), (193, 513)])
+    def test_cpu_flash_attn_bf16_strided_gqa(self, device, q_len, kv_len):
+        def make_input(length, heads):
+            return torch.randn(1, length, heads, 256, device=device, dtype=torch.bfloat16).transpose(1, 2)
+
+        q = make_input(q_len, 4)
+        k = make_input(kv_len, 2)
+        v = make_input(kv_len, 2)
+        mask = torch.ones(q_len, kv_len, device=device, dtype=torch.bool).tril(kv_len - q_len)
+        if q_len > 1:
+            mask[0] = False
+        with sdpa_kernel(SDPBackend.MATH):
+            expected = F.scaled_dot_product_attention(q, k, v, attn_mask=mask, enable_gqa=True)
+        with sdpa_kernel(SDPBackend.FLASH_ATTENTION):
+            actual = F.scaled_dot_product_attention(q, k, v, attn_mask=mask, enable_gqa=True)
+        self.assertEqual(actual, expected, atol=5e-3, rtol=1e-2)
+
     @parametrize("dtype", [torch.float32, torch.float16])
     def test_cpu_flash_attn_nan_propagation(self, dtype):
         # Setup tensors

@@ -1,6 +1,7 @@
 #define TORCH_ASSERT_ONLY_METHOD_OPERATORS
 #include <ATen/core/Tensor.h>
 
+#include <ATen/Config.h>
 #include <ATen/Dispatch.h>
 #include <ATen/Parallel.h>
 #include <ATen/cpu/vec/vec.h>
@@ -12,6 +13,13 @@
 #include <ATen/native/transformers/sdp_utils_cpp.h>
 #include <c10/util/irange.h>
 
+#include <algorithm>
+#include <string_view>
+
+#if defined(BLAS_HAS_OPENBLAS_GET_CORENAME)
+extern "C" char* openblas_get_corename();
+#endif
+
 #ifndef AT_PER_OPERATOR_HEADERS
 #include <ATen/Functions.h>
 #else
@@ -20,6 +28,19 @@
 namespace at::native {
 
 namespace {
+
+inline bool use_fp32_for_bf16_gemm() {
+#if !defined(__aarch64__) || !AT_BUILD_WITH_BLAS() || defined(MKL_HAS_SBGEMM)
+  return false;
+#elif defined(BLAS_HAS_OPENBLAS_GET_CORENAME)
+  // OpenBLAS can select its N1 fallback even on a BF16-capable host.
+  return std::string_view(openblas_get_corename()) == "neoversen1";
+#elif defined(BLAS_HAS_SBGEMM) || AT_MKLDNN_ACL_ENABLED()
+  return false;
+#else
+  return true;
+#endif
+}
 
 // out = val * a + b
 // is_b_stride_zero: If the stride of b is 0 (mask broadcasting case),
@@ -452,12 +473,19 @@ void cpu_flash_attention(
   int64_t ekvSplitSize = need_pack && (kvSplitSize % 2 != 0) ? kvSplitSize + 1 : kvSplitSize;
   int64_t ekvTail = need_pack && (kvTail % 2 != 0) ? kvTail + 1 : kvTail;
 
+  // Skip small GEMMs and cap the extra Q and shared K/V scratch at 768 KiB per thread.
+  const bool use_fp32_gemm = std::is_same_v<scalar_t, at::BFloat16> &&
+      !need_pack && std::min({qSize, kvSize, headSize}) >= 32 && headSize <= 256 &&
+      qStrideM >= headSize && kStrideN >= headSize && vStrideN >= headSize &&
+      use_fp32_for_bf16_gemm();
+
   // Allocate per thread temp buf (accumulate type)
   int64_t size_per_thread =
       /* qk     */ qSplitSize * kvSplitSize +
       /* qk_max */ qSplitSize +
       /* qk_sum */ qSplitSize +
-      /* dst    */ qSplitSize * headSize;
+      /* dst    */ qSplitSize * headSize +
+      /* Q, K/V */ (use_fp32_gemm ? (qSplitSize + kvSplitSize) * headSize : 0);
 
   at::Tensor buf = at::empty({num_thread, size_per_thread}, query.options().dtype(accumulate_dtype));
   at::Tensor buf_reduced = at::empty(
@@ -563,6 +591,14 @@ void cpu_flash_attention(
     accum_t* qk_max_data = qk_data + qSplitSize * kvSplitSize;
     accum_t* qk_sum_data = qk_max_data + qSplitSize;
     accum_t* dst_data = qk_sum_data + qSplitSize;
+    accum_t* q_fp32 = dst_data + qSplitSize * headSize;
+    accum_t* kv_fp32 = use_fp32_gemm ? q_fp32 + qSplitSize * headSize : nullptr;
+    auto convert_tile = [headSize](const scalar_t* src, int64_t stride,
+                                   int64_t rows, accum_t* dst) {
+      for (const auto row : c10::irange(rows)) {
+        vec::convert(src + row * stride, dst + row * headSize, headSize);
+      }
+    };
     scalar_t* qk_reduced_data = is_reduced_type ? buf_reduced_data + ompIdx * qSplitSize * ekvSplitSize : nullptr;
     scalar_t* query_t_padding_ptr = (!headSize_even && need_pack)
             ? query_padding_ptr + ompIdx * qSplitSize * eheadSize
@@ -578,6 +614,10 @@ void cpu_flash_attention(
       fill_stub(qk_sum_data,
           static_cast<accum_t>(0), qBlockSize);
       int64_t num_keys = is_causal ? std::min(m + qBlockSize, kvSize) : kvSize;
+      if (use_fp32_gemm) {
+        convert_tile(q_data + i * qStrideB + j * qStrideH + m * qStrideM,
+                     qStrideM, qBlockSize, q_fp32);
+      }
       if (!headSize_even && need_pack) {
         // Pad query if headSize is not even
         // [qBlockSize, headSize] -> [qBlockSize, eheadSize]
@@ -612,6 +652,13 @@ void cpu_flash_attention(
                     kv_j * eheadSize * kvSize + n * eheadSize,
                 qk_data);
           }
+        } else if (use_fp32_gemm) {
+          convert_tile(k_data + i * kStrideB + kv_j * kStrideH + n * kStrideN,
+                       kStrideN, kvBlockSize, kv_fp32);
+          cpublas::gemm(
+              TransposeType::Transpose, TransposeType::NoTranspose,
+              kvBlockSize, qBlockSize, headSize, 1, kv_fp32, headSize,
+              q_fp32, headSize, 0, qk_data, kvBlockSize);
         } else {
           cpublas::gemm(
             TransposeType::Transpose,
@@ -743,6 +790,15 @@ void cpu_flash_attention(
                       kv_j * kv_padding_size * headSize + psize * headSize,
                   dst_data);
           }
+        } else if (use_fp32_gemm) {
+          convert_tile(v_data + i * vStrideB + kv_j * vStrideH + n * vStrideN,
+                       vStrideN, kvBlockSize, kv_fp32);
+          // Reuse the scores buffer after rounding probabilities to BF16.
+          vec::convert(qk_reduced_data, qk_data, qBlockSize * kvBlockSize);
+          cpublas::gemm(
+              TransposeType::NoTranspose, TransposeType::NoTranspose,
+              headSize, qBlockSize, kvBlockSize, 1, kv_fp32, headSize,
+              qk_data, kvBlockSize, n == 0 ? 0 : 1, dst_data, headSize);
         } else {
           cpublas::gemm(
             TransposeType::NoTranspose,
