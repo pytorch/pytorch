@@ -17,7 +17,6 @@ from torch._prims_common import (
     is_non_overlapping_and_dense_or_false,
     make_contiguous_strides_for,
 )
-from torch._tensor_iterator import iteration_view
 
 from ...cutedsl import hw_caps as _hw, launch as _L
 from ...cutedsl.config import (
@@ -28,7 +27,7 @@ from ...cutedsl.config import (
     POINTWISE_REFERENCE_LANES as _B200_DEVICE_LANES,
 )
 from ...cutedsl.dtypes import cute2torch, scalar_arg, torch2cute
-from ...cutedsl.iteration import ITERATION_DIMS as _ITERATION_DIMS, iteration_offsets
+from ...cutedsl.iteration import ITERATION_DIMS as _ITERATION_DIMS, iteration_offsets, iteration_view
 from ...cutedsl.plan_cache import cached_plan
 from ...cutedsl.types import Index, MathFn, MathResult, NumericType, Scalar
 from ...utils.capability import is_traced

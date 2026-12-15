@@ -8,6 +8,8 @@ from torch.testing._internal.common_utils import (
     instantiate_parametrized_tests,
     parametrize,
     run_tests,
+    skipIfNoCuteDSL,
+    subtest,
     TestCase,
 )
 
@@ -48,6 +50,8 @@ class TestNativeScalarCoercion(TestCase):
             (torch.empty(3, dtype=torch.uint16), value)
         )
         self.assertEqual(args[1].item(), value)
+        self.assertTrue(torch._C._is_wrapped_number(args[1]))
+        self.assertFalse(torch._C._is_wrapped_number(torch.tensor(value)))
         self.assertEqual(torch.result_type(*args), torch.uint16)
 
     @parametrize(
@@ -59,12 +63,31 @@ class TestNativeScalarCoercion(TestCase):
             for offset in (-1, 0, 1)
         ],
     )
-    def test_fp32_rounding_matches_direct_tensor_cast(self, value: int | float) -> None:
+    @parametrize(
+        "route",
+        (
+            "native",
+            subtest("scalar", decorators=[skipIfNoCuteDSL]),
+            subtest("cpu", decorators=[skipIfNoCuteDSL]),
+        ),
+    )
+    def test_fp32_rounding_matches_direct_tensor_cast(
+        self, value: int | float, route: str
+    ) -> None:
         from torch._native.utils.scalar import f32
 
         dtype = torch.int64 if isinstance(value, int) else torch.float64
         expected = torch.tensor(value, dtype=dtype).float().item()
-        self.assertEqual(f32(value), expected, atol=0, rtol=0)
+        actual = f32(value)
+        if route != "native":
+            from torch._native.cutedsl.dtypes import cpu_scalar_arg, scalar_arg
+
+            actual = float(
+                scalar_arg(value, torch.float32)
+                if route == "scalar"
+                else cpu_scalar_arg(torch.tensor(value, dtype=dtype), torch.float32)
+            )
+        self.assertEqual(actual, expected, atol=0, rtol=0)
 
     def test_integer_scalar_accepts_fraction_below_overflow(self) -> None:
         from torch._native.utils.scalar import check_scalar
