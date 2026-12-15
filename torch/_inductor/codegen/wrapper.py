@@ -5043,9 +5043,9 @@ class PythonWrapperCodegen(CodeGen):
             <src_code>
             ''', device_str='<device_type>')
 
-        with `, optional=True` and `, compile_on_first_launch=True` added to the call
-        when those are set. Running that line in the module returns the kernel's
-        CachingAutotuner (AsyncCompile.triton)."""
+        with `, optional=True` or `, compile_on_first_launch=True` added to the call
+        when one is set (AsyncCompile.triton rejects both). Running that line in the
+        module returns the kernel's CachingAutotuner (AsyncCompile.triton)."""
         compile_wrapper = IndentedBuffer()
         compile_wrapper.writeline(f"async_compile.triton({subs_name!r}, '''")
         compile_wrapper.splice(src_code, strip=True)
