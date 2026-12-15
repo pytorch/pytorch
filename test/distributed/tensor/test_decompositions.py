@@ -108,6 +108,39 @@ class TestDecompSharding(TestCase):
                     else:
                         self.assertIsNone(o)
 
+    def test_candidate_placements_skip_missing_dims(self):
+        # Candidates are the product over all inputs of the placements seen on
+        # any input, with Shard expanded to every dim of each input. A Shard of
+        # a dim an input does not have cannot be traced, and including e.g.
+        # Shard(3) from a 4-D input on every 1-D input made the product (and the
+        # cold propagation of batch_norm_backward) grow with the input rank.
+        from torch.distributed.tensor._decompositions import DecompShardingStrategy
+        from torch.distributed.tensor._dtensor_spec import DTensorSpec, TensorMeta
+        from torch.distributed.tensor._op_schema import OpSchema
+
+        mesh = DeviceMesh("cpu", torch.arange(self.world_size))
+
+        def spec(shape, placement):
+            t = torch.empty(shape)
+            meta = TensorMeta(t.shape, t.stride(), t.dtype)
+            return DTensorSpec(mesh, (placement,), tensor_meta=meta)
+
+        specs = [
+            spec((4, 8, 3, 3), Shard(1)),
+            spec((8,), Shard(0)),
+            spec((8,), Replicate()),
+            spec((), Replicate()),
+        ]
+        op_schema = OpSchema(torch.ops.aten.add.Tensor, (*specs, 1e-5), {})
+        candidates = DecompShardingStrategy._get_candidate_placements(op_schema)
+        # Replicate or a Shard of one of its dims for each input, None for 1e-5.
+        self.assertEqual(len(candidates), 5 * 2 * 2 * 1)
+        for candidate in candidates:
+            self.assertIsNone(candidate[-1])
+            for s, p in zip(specs, candidate[:-1], strict=True):
+                if isinstance(p, Shard):
+                    self.assertLess(p.dim, s.ndim)
+
     def test_custom_recursive_decomp(self):
         """
         op1 decomps -> op2, which decomps -> mm
