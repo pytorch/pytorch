@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import glob
 import importlib.metadata
+import importlib.util
 import os
 import subprocess
 import sys
@@ -21,6 +22,7 @@ sys.path.insert(0, str(REPO_ROOT))
 from tools.linter.license_files_audit import (
     audit_repo_license_files,
     expected_project_license_expression,
+    load_build_installed,
     load_project,
 )
 
@@ -171,7 +173,8 @@ class TestLicense(TestCase):
     def test_audit_build_installed(self) -> None:
         """build_installed paths need not exist but feed the license expression."""
         manifest = (
-            'excluded = []\nbuild_installed = ["third_party/fetched/LICENSE"]\n\n'
+            'excluded = []\n\n[[build_installed]]\nmodule = "torch._fetched"\n'
+            'paths = ["third_party/fetched/LICENSE"]\n\n'
             '[[spdx]]\nexpression = "MIT"\npaths = ["third_party/shipped/LICENSE"]\n\n'
             '[[spdx]]\nexpression = "Apache-2.0"\npaths = ["third_party/fetched/LICENSE"]'
         )
@@ -186,6 +189,13 @@ class TestLicense(TestCase):
         self.assertTrue(
             any("does not match SPDX manifest" in e for e in errors), msg=errors
         )
+        both = 'license-files = ["third_party/shipped/LICENSE", "third_party/fetched/LICENSE"]'
+        errors, _ = _audit_fixture(
+            f'license = "Apache-2.0 AND MIT"\n{both}',
+            manifest,
+            files + [("third_party/fetched/LICENSE", "Apache\n")],
+        )
+        self.assertTrue(any("build_installed list" in e for e in errors), msg=errors)
 
     def test_audit_not_discoverable(self) -> None:
         """inc - discovered: path in license-files not returned by git ls-files."""
@@ -273,7 +283,15 @@ class TestLicense(TestCase):
             license_files = load_project(REPO_ROOT)["license-files"]
         except (KeyError, OSError) as e:
             self.fail(f"Could not read [project] from pyproject.toml: {e}")
-        self.assertLessEqual(found, set(license_files))
+        # Build-installed notices must ship iff their feature was built.
+        conditional: set[str] = set()
+        enabled: set[str] = set()
+        for module, paths in load_build_installed().items():
+            conditional |= paths
+            if importlib.util.find_spec(module) is not None:
+                enabled |= paths
+        self.assertEqual(found & conditional, enabled)
+        self.assertLessEqual(found - conditional, set(license_files))
 
 
 if __name__ == "__main__":

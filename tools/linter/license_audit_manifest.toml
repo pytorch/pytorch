@@ -58,10 +58,13 @@ excluded = [
 ]
 
 # build_installed: not in git or pyproject license-files; CMake installs them
-# into the wheel's .dist-info/licenses/ at the same relative path. Listed here
-# so their SPDX terms still feed the project license expression.
-build_installed = [
-  # cmake/External/nccl_ep.cmake (USE_NCCL_EP builds only)
+# into the wheel's .dist-info/licenses/ at the same relative path, only when the
+# feature is built. Their SPDX terms still feed the project license expression,
+# and test_license checks the installed wheel ships them iff `module` exists.
+[[build_installed]]
+# cmake/External/nccl_ep.cmake, hashes in third_party/nccl_ep/notices.sha256
+module = 'torch._nccl_ep'
+paths = [
   'third_party/nccl-extensions/nccl_ep/LICENSE.txt',
   'third_party/nccl-extensions/nccl_ep/ThirdPartyNotices.txt',
 ]
