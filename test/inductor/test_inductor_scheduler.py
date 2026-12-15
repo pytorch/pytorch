@@ -1988,9 +1988,8 @@ class TestScheduler(TestCase):
         mean = node("buf1", [("buf0", N * x + r)], True)
         center = node("buf2", [("buf0", N * x + r), ("buf1", x)], False)
         sq_sum = node("buf3", [("buf2", N * x + r)], True)
-        # Row reductions of tiles narrower than N store partials. center reads
-        # mean's finished result, so it runs after the kernel, and so must
-        # sq_sum, which reads center.
+        # Row reductions of tiles narrower than N store partials, so center (reading
+        # mean's result) and sq_sum (reading center) run after the kernel.
         tile = (128, 32, 1)
         with (
             V.set_graph_handler(Mock(sizevars=SizeVarAllocator())),
@@ -4499,9 +4498,8 @@ class TestScoreFusionMemory(TestCase):
 
 class TestExtractPointwiseFromReduction(TestCase):
     def test_leaves_original_body(self):
-        """Mix-order benchmarking converts a reduction's body to a partial
-        accumulate and restores the old body from a snapshot afterwards, so
-        the conversion must not mutate it."""
+        """Mix-order benchmarking must not mutate the body it converts to a
+        partial accumulate."""
         x, r = sympy.symbols("x r", integer=True, nonnegative=True)
 
         def fn(index, rindex):

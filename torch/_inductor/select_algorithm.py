@@ -583,10 +583,8 @@ RecordedEventsType = list[tuple[str, list[Any], dict[str, Any]]]
 
 
 class _PartialReduction(NamedTuple):
-    """A reduction fused into a template epilogue as per-tile partials. Each
-    tile along the reduced dim stores size fp32 partials to the workspace at
-    byte offset; the wrapper reduces them with the torch op after the kernel
-    and writes buffer."""
+    """A reduction fused into a template epilogue as per-tile fp32 partials at
+    workspace offset, finished by the wrapper into buffer."""
 
     node: Any
     buffer: str
@@ -776,8 +774,7 @@ class TritonTemplateKernel(TritonKernel):
         self.output_tiles: dict[
             int, tuple[list[sympy.Symbol], tuple[int, int, int]]
         ] = {}
-        # Reductions fused into the epilogue as per-tile partials, which the
-        # wrapper reduces after the kernel.
+        # Reductions whose per-tile partials the wrapper finishes after the kernel.
         self.partial_reductions: list[_PartialReduction] = []
         # Epilogue nodes codegen'd after the kernel call instead of fused into it.
         self._unfused_epilogues: list[Any] = []
@@ -2619,11 +2616,9 @@ class TritonTemplateKernel(TritonKernel):
         r0_ its columns, so loads of the output buffer resolve to the
         in-register tile.
 
-        Column reductions swap the roles (x spans columns, r0_ rows) and store
-        fp32 partials per row tile to the workspace, which the wrapper reduces
-        after the kernel (see _emit_post_kernel_code). Split column reductions
-        are generated whole. Row reductions store partials per column tile
-        when the tile doesn't span the output's columns.
+        Column reductions swap x and r0_ and store fp32 partials per row tile,
+        which the wrapper finishes (see _emit_post_kernel_code). Row reductions
+        store partials per column tile when the tile is narrower than the output.
 
         A row pass returns its loads keyed by buffer and tile position; the
         column pass takes them as row_loads and reuses them transposed."""
@@ -2712,9 +2707,7 @@ class TritonTemplateKernel(TritonKernel):
             indexing = self.indexing(index, block_ptr=False)
             mask = indexing.mask_str
             if columns:
-                # A column partial's slot is its row tile. A 2-CTA cluster
-                # rounds the row tile count up to even, so a phantom tile past
-                # the last row must not store into the next region's first slot.
+                # Mask the 2-CTA phantom row tile so it skips the next region's slot.
                 in_rows = f"({origin[0]} < {m})"
                 mask = in_rows if mask == "None" else f"{mask} & {in_rows}"
             self.post_loop_store.writeline(
