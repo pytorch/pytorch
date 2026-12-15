@@ -108,7 +108,10 @@ static bool any_requires_grad(c10::ArrayRef<c10::IValue> arguments) {
       if (ivalue.toTensor().requires_grad()) {
         return true;
       }
-    } else if (ivalue.isTensorList() || ivalue.isOptionalTensorList()) {
+    } else if (
+        ivalue.isList() && !ivalue.isIntList() && !ivalue.isDoubleList() &&
+        !ivalue.isBoolList() && !ivalue.isComplexDoubleList() &&
+        !ivalue.isSymIntList()) {
       for (const auto& elem : ivalue.toListRef()) {
         if (elem.isTensor() && elem.toTensor().requires_grad()) {
           return true;
@@ -131,7 +134,10 @@ class PythonKernelHolder : public c10::OperatorKernel {
   // grad mode is off or no input requires grad, all it does is redispatch
   // below Autograd: keyset & after_autograd_keyset, under
   // AutoDispatchBelowAutograd. Both entry points then do that themselves,
-  // without calling into Python: operator() below and the PyObject fast path.
+  // without calling into Python: operator() below and the PyObject fast path
+  // (except when the one-hop skip_torch_function flag is set on the fast path,
+  // which must still invoke the Python kernel so the flag is consumed before
+  // any Python runs).
   // So in that case the kernel must have no other effect, and their checks
   // (any_requires_grad, pyobject_dispatch_any_requires_grad) must be at least
   // as strict as its own. The one such kernel is torch.library.custom_op's
@@ -1520,6 +1526,9 @@ static PyObject* pyobject_dispatch_with_keyset(
         kwnames,
         op_args_start);
   }
+  // When skip_torch_function is set, fall through to the Python kernel call
+  // below so consume_should_skip_torch_function() runs before any Python
+  // executes (recursing into a C++ kernel / redispatch_boxed wouldn't).
   if (holder->skip_if_no_grad() && !skip_torch_function &&
       !pyobject_dispatch_any_requires_grad(
           args + op_args_start, nargs - op_args_start + nkwargs)) {
@@ -2156,11 +2165,18 @@ void initDispatchBindings(PyObject* module) {
                     (!c10::isAliasDispatchKey(dispatch) &&
                      c10::isIncludedInAlias(
                          dispatch, c10::DispatchKey::Autograd)),
-                "skip_if_no_grad needs an Autograd dispatch key, got ",
+                "skip_if_no_grad for '",
+                name,
+                "' needs an Autograd dispatch key, got ",
                 dispatch);
             auto& lib = self.cast<torch::Library&>();
             if (func.is(py::module::import("torch.library")
                             .attr("fallthrough_kernel"))) {
+              TORCH_CHECK_VALUE(
+                  !skip_if_no_grad,
+                  "skip_if_no_grad is not supported with fallthrough_kernel for '",
+                  name,
+                  "'");
               lib.impl(
                   name,
                   torch::dispatch(dispatch, CppFunction::makeFallthrough()),
