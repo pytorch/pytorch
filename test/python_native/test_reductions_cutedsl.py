@@ -122,7 +122,10 @@ with torch.backends.python_native.cutedsl.disabled():
 # The routed call, not the print below, ran the check.
 print(torch.equal(got, want), ov._runtime_ok.cache_info().misses, ov._runtime_ok())
 """
-        env = {**os.environ, "TORCH_DISABLE_NATIVE_AOT": "1"}
+        # PYTORCH_SUM_INNER_TREE registers without the runtime hook; keep both gates off.
+        skip = ("PYTORCH_SUM_INNER_TREE", "PYTORCH_NATIVE_INNER_TREE")
+        env = {k: v for k, v in os.environ.items() if k not in skip}
+        env["TORCH_DISABLE_NATIVE_AOT"] = "1"
         cmd = [sys.executable, "-c", script]
         proc = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=600)
         self.assertEqual(proc.returncode, 0, proc.stderr)
