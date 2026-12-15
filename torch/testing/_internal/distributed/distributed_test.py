@@ -4318,369 +4318,6 @@ class DistributedTest:
 
             dist.destroy_process_group(pg)
 
-        @unittest.skipIf(IS_LINUX, "https://github.com/pytorch/pytorch/issues/164195")
-        @skip_but_pass_in_sandcastle_if(
-            BACKEND not in DistTestCases.backend_feature["subgroup"],
-            f"The {BACKEND} backend does not support creating subgroups on accelerator devices",
-        )
-        @require_world_size(4)
-        @skip_if_lt_x_gpu(2)
-        def test_new_subgroups(self):
-            subgroup_size = 2
-            cur_subgroup, subgroups = dist.new_subgroups(subgroup_size)
-
-            world_size = dist.get_world_size()
-            self.assertEqual(cur_subgroup.size(), subgroup_size)
-            self.assertEqual(len(subgroups), world_size / subgroup_size)
-            self.assertFalse(dist._rank_not_in_group(cur_subgroup))
-
-            for subgroup in subgroups:
-                dist.destroy_process_group(subgroup)
-
-        @skip_but_pass_in_sandcastle_if(
-            BACKEND not in DistTestCases.backend_feature["subgroup"],
-            f"The {BACKEND} backend does not support creating subgroups on accelerator devices",
-        )
-        @require_exact_world_size(4)
-        def test_new_subgroups_with_group_param(self):
-            # Initialize global test environment
-            self._init_global_test()
-            # Set up GPU devices for each rank
-            init_multigpu_helper(dist.get_world_size(), BACKEND)
-            # Create two subgroups: one with ranks [0,2] and another with ranks [1,3]
-            cur_subgroup, subgroups = dist.new_subgroups_by_enumeration(
-                ranks_per_subgroup_list=[[0, 2], [1, 3]]
-            )
-
-            # Further divide the current subgroup into sub-subgroups of size 1
-            cur_sub_subgroup, sub_subgroups = dist.new_subgroups(
-                group_size=1, group=cur_subgroup
-            )
-            # Verify we have 2 sub-subgroups (one for each rank in the original subgroup)
-            self.assertEqual(len(sub_subgroups), 2)
-            # Verify the current process's sub-subgroup has size 1
-            self.assertEqual(cur_sub_subgroup.size(), 1)
-            # Verify the current process is in its assigned sub-subgroup
-            self.assertFalse(dist._rank_not_in_group(group=cur_sub_subgroup))
-
-            # Clean up by destroying all created process groups
-            for sub_subgroup in sub_subgroups:
-                dist.destroy_process_group(sub_subgroup)
-
-            for subgroup in subgroups:
-                dist.destroy_process_group(subgroup)
-
-        @skip_but_pass_in_sandcastle_if(
-            BACKEND not in DistTestCases.backend_feature["subgroup"],
-            f"The {BACKEND} backend does not support creating subgroups on CUDA devices",
-        )
-        @skip_if_no_gpu
-        def test_new_subgroups_group_size_exceeds_world_size(self):
-            with self.assertRaisesRegex(ValueError, "must not exceed"):
-                dist.new_subgroups(100)
-
-        @skip_but_pass_in_sandcastle_if(
-            BACKEND not in DistTestCases.backend_feature["subgroup"],
-            f"The {BACKEND} backend does not support creating subgroups on accelerator devices",
-        )
-        @require_world_size(4)
-        @skip_if_lt_x_gpu(4)
-        def test_new_subgroups_world_size_not_divisible_by_group_size(self):
-            expected_msg = f"The world size ({dist.get_world_size()}) must be divisible by 'group_size=3'"
-            with self.assertRaisesRegex(
-                ValueError,
-                re.escape(expected_msg),
-            ):
-                dist.new_subgroups(3)
-
-        @unittest.skipIf(IS_LINUX, "https://github.com/pytorch/pytorch/issues/162584")
-        @skip_but_pass_in_sandcastle_if(
-            BACKEND not in DistTestCases.backend_feature["subgroup"],
-            f"The {BACKEND} backend does not support creating subgroups on accelerator devices",
-        )
-        @require_world_size(4)
-        @skip_if_lt_x_gpu(4)
-        def test_new_subgroups_by_enumeration(self):
-            _group, _group_id, rank = self._init_global_test()
-            rank_to_GPU = init_multigpu_helper(dist.get_world_size(), BACKEND)
-            device_id = rank_to_GPU[rank][0]
-            cur_subgroup, subgroups = dist.new_subgroups_by_enumeration(
-                ranks_per_subgroup_list=[[0, 2], [1, 3]]
-            )
-            if device_id >= 4:
-                self.assertIsNone(cur_subgroup)
-            else:
-                self.assertEqual(cur_subgroup.size(), 2)
-                self.assertEqual(len(subgroups), 2)
-                if device_id == 0 or device_id == 2:
-                    self.assertEqual(cur_subgroup, subgroups[0])
-                else:
-                    self.assertEqual(cur_subgroup, subgroups[1])
-
-            for subgroup in subgroups:
-                dist.destroy_process_group(subgroup)
-
-        @skip_but_pass_in_sandcastle_if(
-            BACKEND not in DistTestCases.backend_feature["subgroup"],
-            f"The {BACKEND} backend does not support creating subgroups on accelerator devices",
-        )
-        @require_world_size(4)
-        @skip_if_lt_x_gpu(4)
-        def test_new_subgroups_by_enumeration_input_rank_exceeds_world_size(self):
-            _group, group_id, _rank = self._init_global_test()
-            init_multigpu_helper(dist.get_world_size(), BACKEND)
-            world_size = get_world_size(group_id)
-
-            with self.assertRaisesRegex(
-                ValueError,
-                f"Rank {world_size} is out of range",
-            ):
-                dist.new_subgroups_by_enumeration(
-                    ranks_per_subgroup_list=[[0, 1], [world_size, 2]]
-                )
-
-        @skip_but_pass_in_sandcastle_if(
-            BACKEND not in DistTestCases.backend_feature["subgroup"],
-            f"The {BACKEND} backend does not support creating subgroups on accelerator devices",
-        )
-        @skip_if_no_gpu
-        def test_new_subgroups_by_enumeration_negative_input_rank(self):
-            self._init_global_test()
-
-            with self.assertRaisesRegex(
-                ValueError,
-                r"Rank -\d+ is out of range",
-            ):
-                dist.new_subgroups_by_enumeration(
-                    ranks_per_subgroup_list=[[-1, -2], [-3, -4]]
-                )
-
-        @skip_but_pass_in_sandcastle_if(
-            BACKEND not in DistTestCases.backend_feature["subgroup"],
-            f"The {BACKEND} backend does not support creating subgroups on accelerator devices",
-        )
-        @require_world_size(4)
-        @skip_if_lt_x_gpu(4)
-        def test_new_subgroups_overlap_not_allowed(self):
-            with self.assertRaisesRegex(
-                ValueError, "Rank 1 has appeared in both subgroup"
-            ):
-                dist.new_subgroups_by_enumeration(
-                    ranks_per_subgroup_list=[[0], [1, 2], [1, 3]]
-                )
-
-        @skip_but_pass_in_sandcastle_if(
-            BACKEND not in DistTestCases.backend_feature["subgroup"],
-            f"The {BACKEND} backend does not support creating subgroups on accelerator devices",
-        )
-        @skip_if_lt_x_gpu(2)
-        def test_periodic_model_averager(self):
-            rank = dist.get_rank()
-            world_size = dist.get_world_size()
-            rank_to_GPU = init_multigpu_helper(world_size, BACKEND)
-            device_id = rank_to_GPU[rank][0]
-
-            model = nn.Linear(1, 5, bias=False).to(device_id)
-            param = next(model.parameters())
-            tensor = torch.ones_like(param.data) * rank
-            expected_avg_tensor = (
-                torch.ones_like(param.data) * sum(range(world_size)) / world_size
-            )
-            period = 4
-            for warmup_steps in [12, 13, 14, 15]:
-                averager = averagers.PeriodicModelAverager(
-                    period=period, warmup_steps=warmup_steps
-                )
-                for step in range(20):
-                    # Reset the parameters at every step.
-                    param.data = copy.deepcopy(tensor)
-                    for params in model.parameters():
-                        # mock grad
-                        params.grad = torch.ones_like(param.data)
-                    averager.average_parameters(model.parameters())
-                    if step >= warmup_steps and (step - warmup_steps) % period == 0:
-                        self.assertEqual(param.data, expected_avg_tensor)
-                    else:
-                        # No model averaging, so the parameters are not updated.
-                        self.assertEqual(param.data, tensor)
-
-        @skip_if_lt_x_gpu(2)
-        def test_periodic_model_averager_param_group(self):
-            rank = dist.get_rank()
-            world_size = dist.get_world_size()
-            rank_to_GPU = init_multigpu_helper(world_size, BACKEND)
-            device_id = rank_to_GPU[rank][0]
-
-            model = nn.Linear(1, 5, bias=False).to(device_id)
-            param = next(model.parameters())
-            opt = torch.optim.SGD(model.parameters(), lr=0.1)
-
-            period = 4
-            for warmup_steps in [12, 13, 14, 15]:
-                averager = averagers.PeriodicModelAverager(
-                    period=period, warmup_steps=warmup_steps
-                )
-                for step in range(20):
-                    # Reset the parameters at every step.
-                    for param_group in opt.param_groups:
-                        for params in param_group["params"]:
-                            # mock grad
-                            params.grad = torch.ones_like(param.data) * rank
-                            params.data = torch.ones_like(param.data) * rank
-                    averager.average_parameters(opt.param_groups)
-                    if step >= warmup_steps and (step - warmup_steps) % period == 0:
-                        for param_group in opt.param_groups:
-                            for params in param_group["params"]:
-                                if params.grad is None:
-                                    continue
-                                self.assertEqual(
-                                    param.data,
-                                    torch.ones_like(param.data)
-                                    * sum(range(world_size))
-                                    / world_size,
-                                )
-                    else:
-                        # No model averaging, so the parameters are not updated.
-                        for param_group in opt.param_groups:
-                            for params in param_group["params"]:
-                                if params.grad is None:
-                                    continue
-                                self.assertEqual(
-                                    param.data, torch.ones_like(param.data) * rank
-                                )
-
-        @skip_but_pass_in_sandcastle_if(
-            BACKEND not in DistTestCases.backend_feature["subgroup"],
-            f"The {BACKEND} backend does not support creating subgroups on accelerator devices",
-        )
-        @skip_if_lt_x_gpu(2)
-        def test_1_level_hierarchical_model_averager_equivalent_to_periodic_model_averager(
-            self,
-        ):
-            rank = dist.get_rank()
-            world_size = dist.get_world_size()
-            rank_to_GPU = init_multigpu_helper(world_size, BACKEND)
-            device_id = rank_to_GPU[rank][0]
-
-            model = nn.Linear(1, 5, bias=False).to(device_id)
-            param = next(model.parameters())
-            tensor = torch.ones_like(param.data) * rank
-            expected_avg_tensor = (
-                torch.ones_like(param.data) * sum(range(world_size)) / world_size
-            )
-            period = 4
-            for warmup_steps in [12, 13, 14, 15]:
-                averager = hierarchicalSGD.HierarchicalModelAverager(
-                    # Run the global averaging at a period of 4,
-                    # which is equivalent to the above periodic model averaging test case.
-                    period_group_size_dict=OrderedDict([(period, world_size)]),
-                    warmup_steps=warmup_steps,
-                )
-
-                averager = averagers.PeriodicModelAverager(
-                    period=period, warmup_steps=warmup_steps
-                )
-                for step in range(20):
-                    # Reset the parameters at every step.
-                    param.data = copy.deepcopy(tensor)
-                    for params in model.parameters():
-                        # mock grad
-                        params.grad = torch.ones_like(param.data)
-                    averager.average_parameters(model.parameters())
-                    if step >= warmup_steps and (step - warmup_steps) % period == 0:
-                        self.assertEqual(param.data, expected_avg_tensor)
-                    else:
-                        # No model averaging, so the parameters are not updated.
-                        self.assertEqual(param.data, tensor)
-
-        @skip_but_pass_in_sandcastle_if(
-            BACKEND not in DistTestCases.backend_feature["subgroup"],
-            f"The {BACKEND} backend does not support creating subgroups on accelerator devices",
-        )
-        @require_exact_world_size(4)
-        @skip_if_lt_x_gpu(4)
-        def test_3_level_hierarchical_model_averager(self):
-            rank = dist.get_rank()
-            world_size = dist.get_world_size()
-            rank_to_GPU = init_multigpu_helper(world_size, BACKEND)
-            device_id = rank_to_GPU[rank][0]
-
-            model = nn.Linear(1, 5, bias=False).to(device_id)
-            param = next(model.parameters())
-            tensor = torch.ones_like(param.data) * rank
-            # Set up such a hierarchical model averaging as follows:
-            # after the first 10 warmup steps,
-            # run model averaging every 2 steps within each subgroup of size 2,
-            # run model averaging every 4 steps within each subgroup of size 3,
-            # and run the global model averaging every 8 steps.
-            # If there is a conflict in model averaging at a step, only run the highest-level model averaging.
-            warmup_steps = 10
-            subgroup_size1 = 2
-            subgroup_avg_period1 = 2
-            subgroup_size2 = 4
-            subgroup_avg_period2 = 4
-            global_avg_period = 8
-            period_group_size_dict = OrderedDict(
-                [
-                    (subgroup_avg_period1, subgroup_size1),
-                    (subgroup_avg_period2, subgroup_size2),
-                    (global_avg_period, world_size),
-                ]
-            )
-            averager = hierarchicalSGD.HierarchicalModelAverager(
-                period_group_size_dict=period_group_size_dict, warmup_steps=warmup_steps
-            )
-            self.assertEqual(dist.get_pg_count(), len(period_group_size_dict))
-
-            subgroup1 = averager.period_process_group_dict[subgroup_avg_period1]
-            subgroup2 = averager.period_process_group_dict[subgroup_avg_period2]
-            real_group_ranks_res1 = _get_pg_config(subgroup1)["ranks"]
-            real_group_ranks_res2 = _get_pg_config(subgroup2)["ranks"]
-
-            expect_group_ranks_res1 = (
-                rank // subgroup_size1 * subgroup_size1
-                + np.array(list(range(subgroup_size1)))
-            ).tolist()
-            expect_group_ranks_res2 = (
-                rank // subgroup_size2 * subgroup_size2
-                + np.array(list(range(subgroup_size2)))
-            ).tolist()
-            self.assertEqual(real_group_ranks_res1, expect_group_ranks_res1)
-            self.assertEqual(real_group_ranks_res2, expect_group_ranks_res2)
-
-            expected_avg_tensor_within_subgroup1 = (
-                torch.ones_like(param.data)
-                * sum(real_group_ranks_res1)
-                / subgroup_size1
-            )
-            expected_avg_tensor_within_subgroup2 = (
-                torch.ones_like(param.data)
-                * sum(real_group_ranks_res2)
-                / subgroup_size2
-            )
-            expected_global_avg_tensor = (
-                torch.ones_like(param.data) * sum(range(world_size)) / world_size
-            )
-            for step in range(25):
-                # Reset the parameters at every step.
-                param.data = copy.deepcopy(tensor)
-                for params in model.parameters():
-                    # mock grad
-                    params.grad = torch.ones_like(param.data)
-                averager.average_parameters(model.parameters())
-                if step == 16 or step == 24:
-                    # Run global model averaging when `step` can be divided by 8.
-                    self.assertEqual(param.data, expected_global_avg_tensor)
-                elif step == 12 or step == 20:
-                    # Run model averaging within subgroup when `step` can be divided by 4 but not by 8.
-                    self.assertEqual(param.data, expected_avg_tensor_within_subgroup2)
-                elif step == 10 or step == 14 or step == 18 or step == 22:
-                    # Run model averaging within subgroup when `step` can be divided by 2 but not by 4 or 8.
-                    self.assertEqual(param.data, expected_avg_tensor_within_subgroup1)
-                else:
-                    # No model averaging, so the parameters are not updated.
-                    self.assertEqual(param.data, tensor)
-
         # GLOO Batch SEND RECV CPU
         @skip_but_pass_in_sandcastle_if(BACKEND != "gloo", "GLOO Batch Send Recv CPU")
         def test_batch_isend_irecv_gloo(self):
@@ -4874,18 +4511,6 @@ class DistributedTest:
         def test_broadcast(self):
             group, group_id, rank = self._init_global_test()
             self._test_broadcast_helper(group, group_id, rank)
-
-        @skip_but_pass_in_sandcastle_if(
-            BACKEND != "gloo" and not IS_ACCEL_BACKEND,
-            "Only Gloo, NCCL and XCCL backends support allReduce",
-        )
-        @skip_if_no_gpu
-        def test_broadcast_cuda(self):
-            group, group_id, rank = self._init_global_test()
-            rank_to_GPU = init_multigpu_helper(dist.get_world_size(), BACKEND)
-            device_id = rank_to_GPU[rank][0]
-            torch.accelerator.set_device_index(device_id)
-            self._test_broadcast_helper(group, group_id, rank, True, rank_to_GPU)
 
         @skip_if_small_worldsize
         @skip_but_pass_in_sandcastle_if(
@@ -5167,50 +4792,6 @@ class DistributedTest:
             )
 
         @skip_but_pass_in_sandcastle_if(
-            BACKEND != "gloo" and not IS_ACCEL_BACKEND,
-            "Only Gloo, NCCL and XCCL backends will have allReduce tested",
-        )
-        @skip_if_no_gpu
-        def test_all_reduce_sum_cuda(self):
-            torch.accelerator.set_device_index(self.rank)
-
-            group, group_id, rank = self._init_global_test()
-            rank_to_GPU = init_multigpu_helper(dist.get_world_size(), BACKEND)
-            self._test_all_reduce_helper(
-                group,
-                group_id,
-                rank,
-                dist.ReduceOp.SUM,
-                2,
-                10,
-                2 + (10 * (len(group) - 1)),
-                True,
-                rank_to_GPU,
-            )
-
-        @skip_but_pass_in_sandcastle_if(
-            BACKEND != "gloo" and not IS_ACCEL_BACKEND,
-            "Only Gloo, NCCL and XCCL backends will have allReduce tested",
-        )
-        @skip_if_no_gpu
-        def test_all_reduce_sum_cuda_async(self):
-            torch.accelerator.set_device_index(self.rank)
-            group, group_id, rank = self._init_global_test()
-            rank_to_GPU = init_multigpu_helper(dist.get_world_size(), BACKEND)
-            self._test_all_reduce_helper(
-                group,
-                group_id,
-                rank,
-                dist.ReduceOp.SUM,
-                2,
-                10,
-                2 + (10 * (len(group) - 1)),
-                True,
-                rank_to_GPU,
-                async_op=True,
-            )
-
-        @skip_but_pass_in_sandcastle_if(
             IS_ACCEL_BACKEND,
             "NCCL or XCCL does not support CPU tensors",
         )
@@ -5246,29 +4827,6 @@ class DistributedTest:
                     dist.all_reduce(
                         _build_tensor(1, dtype=torch.cfloat), unsupported_op, group_id
                     )
-
-        @skip_but_pass_in_sandcastle_if(
-            BACKEND != "gloo" and not IS_ACCEL_BACKEND,
-            "Only Gloo, NCCL and XCCL backends will have allReduce tested",
-        )
-        @skip_if_no_gpu
-        def test_all_reduce_sum_cuda_complex(self):
-            torch.accelerator.set_device_index(self.rank)
-
-            group, group_id, rank = self._init_global_test()
-            rank_to_GPU = init_multigpu_helper(dist.get_world_size(), BACKEND)
-            self._test_all_reduce_helper(
-                group,
-                group_id,
-                rank,
-                dist.ReduceOp.SUM,
-                complex(2, 3),
-                complex(10, 11),
-                complex(2, 3) + (complex(10, 11) * (len(group) - 1)),
-                True,
-                rank_to_GPU,
-                dtype=torch.cfloat,
-            )
 
         @skip_but_pass_in_sandcastle_if(
             IS_ACCEL_BACKEND,
@@ -5419,13 +4977,6 @@ class DistributedTest:
         )
         def test_sparse_all_reduce_sum(self):
             self._test_sparse_all_reduce_sum(lambda t: t)
-
-        @skip_but_pass_in_sandcastle_if(
-            BACKEND != "gloo", "Only Gloo backend supports sparse all reduce"
-        )
-        @skip_if_no_gpu
-        def test_sparse_all_reduce_sum_cuda(self):
-            self._test_sparse_all_reduce_sum(lambda t: t.clone().to(device_type))
 
         @skip_but_pass_in_sandcastle_if(
             IS_ACCEL_BACKEND,
@@ -5892,38 +5443,6 @@ class DistributedTest:
             group, group_id, rank = self._init_full_group_test()
             self._test_all_to_all_helper(group, group_id, rank)
 
-        @skip_if_no_gpu
-        @skip_but_pass_in_sandcastle_if(
-            BACKEND == "mpi", "MPI doesn't support GPU barrier"
-        )
-        @skip_but_pass_in_sandcastle_if(
-            BACKEND == "ucc" and IS_SANDCASTLE, "Skipped internally"
-        )
-        def test_barrier_cuda(self):
-            group, group_id, rank = self._init_global_test()
-            rank_to_GPU = init_multigpu_helper(dist.get_world_size(), BACKEND)
-            self._test_barrier_helper(group, group_id, rank, True, rank_to_GPU)
-
-        @skip_if_small_worldsize
-        @skip_if_no_gpu
-        @skip_but_pass_in_sandcastle_if(
-            BACKEND == "mpi", "MPI doesn't support GPU barrier"
-        )
-        def test_barrier_group_cuda(self):
-            group, group_id, rank = self._init_group_test()
-            rank_to_GPU = init_multigpu_helper(dist.get_world_size(), BACKEND)
-            self._test_barrier_helper(group, group_id, rank, True, rank_to_GPU)
-
-        @skip_if_small_worldsize
-        @skip_if_no_gpu
-        @skip_but_pass_in_sandcastle_if(
-            BACKEND == "mpi", "MPI doesn't support GPU barrier"
-        )
-        def test_barrier_full_group_cuda(self):
-            group, group_id, rank = self._init_full_group_test()
-            rank_to_GPU = init_multigpu_helper(dist.get_world_size(), BACKEND)
-            self._test_barrier_helper(group, group_id, rank, True, rank_to_GPU)
-
         @skip_but_pass_in_sandcastle_if(
             BACKEND in DistTestCases.skip_collective["cpu barrier"],
             f"{BACKEND} does not support CPU barrier",
@@ -5974,22 +5493,6 @@ class DistributedTest:
             )
             self._barrier()
 
-        @skip_but_pass_in_sandcastle_if(
-            BACKEND not in DistTestCases.backend_feature["ddp"],
-            f"The {BACKEND} backend does not support DistributedDataParallel",
-        )
-        @skip_if_lt_x_gpu(int(os.environ["WORLD_SIZE"]))
-        def test_ddp_zero_output_features(self):
-            class ToyModel(nn.Module):
-                def __init__(self) -> None:
-                    super().__init__()
-                    self.net1 = nn.Linear(10, 10)
-                    self.relu = nn.ReLU()
-                    self.net2 = nn.Linear(10, 0)
-
-            model = ToyModel().to(self.rank)
-            nn.parallel.DistributedDataParallel(model, device_ids=[self.rank])
-
         @skip_but_pass_in_sandcastle_if(IS_ACCEL_BACKEND, "Gloo-only test")
         def test_ddp_create_graph(self):
             class Model(nn.Module):
@@ -6011,6 +5514,938 @@ class DistributedTest:
                 self.assertTrue(
                     all(param.requires_grad for param in ddp_model.parameters())
                 )
+
+        @skip_but_pass_in_sandcastle_if(
+            IS_ACCEL_BACKEND,
+            "NCCL and XCCL do not support DDP on CPU models",
+        )
+        def test_ddp_logging_data_cpu(self):
+            def parse_env(var):
+                return os.environ.get(var, "N/A")
+
+            dist.set_debug_level(dist.DebugLevel.INFO)
+            _, group_id, _ = self._init_global_test()
+            model_DDP = self._test_ddp_logging_data(is_gpu=False)
+
+            ddp_logging_data = model_DDP._get_ddp_logging_data()
+            self.assertEqual(ddp_logging_data.get("world_size"), dist.get_world_size())
+            self.assertEqual(ddp_logging_data.get("rank"), dist.get_rank())
+            self.assertEqual(ddp_logging_data.get("module_name"), "Net")
+            self.assertEqual(ddp_logging_data.get("device_ids"), "")
+            # output_device is -1 in default if it is not set, e.g.
+            # output_device of CPU training is -1.
+            self.assertEqual(ddp_logging_data.get("output_device"), -1)
+            self.assertEqual(ddp_logging_data.get("broadcast_buffers"), 1)
+            self.assertEqual(ddp_logging_data.get("bucket_cap_bytes"), 25 * 1024 * 1024)
+            self.assertEqual(ddp_logging_data.get("find_unused_parameters"), 0)
+            self.assertEqual(ddp_logging_data.get("gradient_as_bucket_view"), 0)
+            self.assertEqual(
+                ddp_logging_data.get("backend_name"), dist.get_backend(group_id)
+            )
+            self.assertEqual(ddp_logging_data.get("iteration"), 18)
+            params = list(model_DDP.parameters())
+            num_params = 0
+            param_size = 0
+            params = list(filter(lambda parameter: parameter.requires_grad, params))
+            for p in params:
+                num_params += 1
+                param_size += p.numel() * p.element_size()
+            self.assertEqual(ddp_logging_data.get("dtypes"), "float")
+            self.assertEqual(
+                ddp_logging_data.get("total_parameter_size_bytes"), param_size
+            )
+            self.assertEqual(ddp_logging_data.get("num_parameter_tensors"), num_params)
+            self.assertEqual(ddp_logging_data.get("bucket_sizes"), str(param_size))
+            self.assertEqual(
+                ddp_logging_data.get("master_port"), parse_env("MASTER_PORT")
+            )
+            self.assertEqual(
+                ddp_logging_data.get("master_addr"), parse_env("MASTER_ADDR")
+            )
+            self.assertEqual(
+                ddp_logging_data.get("torch_distributed_debug"),
+                parse_env("TORCH_DISTRIBUTED_DEBUG"),
+            )
+            self.assertEqual(
+                ddp_logging_data.get("cuda_visible_devices"),
+                parse_env("CUDA_VISIBLE_DEVICES"),
+            )
+            if ddp_logging_data.get("backend_name") == "gloo":
+                self.assertEqual(
+                    ddp_logging_data.get("gloo_socket_ifname"),
+                    parse_env("GLOO_SOCKET_IFNAME"),
+                )
+                self.assertEqual(
+                    ddp_logging_data.get("gloo_device_transport"),
+                    parse_env("GLOO_DEVICE_TRANSPORT"),
+                )
+                default_gloo_threads = 2
+                self.assertEqual(
+                    ddp_logging_data.get("gloo_num_threads"),
+                    default_gloo_threads,
+                )
+
+            self.assertEqual(ddp_logging_data.get("nccl_socket_ifname"), None)
+            self.assertEqual(ddp_logging_data.get("nccl_blocking_wait"), None)
+            self.assertEqual(ddp_logging_data.get("nccl_async_error_handling"), None)
+            self.assertEqual(ddp_logging_data.get("nccl_debug"), None)
+            self.assertEqual(ddp_logging_data.get("nccl_nthreads"), None)
+            self.assertEqual(ddp_logging_data.get("nccl_ib_timeout"), None)
+            # test runtime logging fields
+            # Note: DETAIL debug mode logs DDP logging data to stdout and
+            # thus accesses std::map, which fills in a default value for the
+            # type if it didn't exist.
+            self.assertEqual(ddp_logging_data.get("unused_parameter_size", 0), 0)
+            self.assertEqual(ddp_logging_data.get("has_rebuilt_buckets"), 1)
+            self.assertEqual(
+                ddp_logging_data.get("rebuilt_bucket_sizes"), str(param_size)
+            )
+            grad_ready_order = ddp_logging_data.get(
+                "prev_iteration_grad_ready_order_indices"
+            )
+            expected_order = list(reversed([str(x) for x in range(3)]))
+            self.assertEqual(grad_ready_order, ", ".join(expected_order))
+            bucket_indices = ddp_logging_data.get("rebuilt_per_bucket_param_indices")
+            self.assertEqual(bucket_indices, " ".join(expected_order))
+            # It is hard to test accurate latency, but it can test whether the latency is
+            # a valid value and in the expected range.
+            self.assertGreaterEqual(ddp_logging_data.get("avg_forward_compute_time"), 1)
+            self.assertGreaterEqual(
+                ddp_logging_data.get("avg_backward_compute_time"), 1
+            )
+            self.assertGreaterEqual(ddp_logging_data.get("avg_backward_comm_time"), 1)
+            self.assertGreaterEqual(
+                ddp_logging_data.get("avg_backward_compute_time"),
+                ddp_logging_data.get("avg_backward_compute_comm_overlap_time"),
+            )
+            self.assertGreaterEqual(
+                ddp_logging_data.get("avg_backward_comm_time"),
+                ddp_logging_data.get("avg_backward_compute_comm_overlap_time"),
+            )
+            # Test host-side times are roughly in the order that we expect
+            fwd_host_side_time = ddp_logging_data.get("forward_compute_time_start")
+            bwd_comp_start_host_side_time = ddp_logging_data.get(
+                "backward_compute_time_start"
+            )
+            bwd_comp_end_host_side_time = ddp_logging_data.get(
+                "backward_compute_time_end"
+            )
+            bwd_comm_start_host_side_time = ddp_logging_data.get(
+                "backward_comm_time_start"
+            )
+            bwd_comm_end_host_side_time = ddp_logging_data.get("backward_comm_time_end")
+            self.assertGreaterEqual(
+                bwd_comm_end_host_side_time, bwd_comm_start_host_side_time
+            )
+            self.assertGreaterEqual(
+                bwd_comm_start_host_side_time, bwd_comp_start_host_side_time
+            )
+            self.assertGreaterEqual(
+                bwd_comp_end_host_side_time, bwd_comp_start_host_side_time
+            )
+            self.assertGreaterEqual(bwd_comp_start_host_side_time, fwd_host_side_time)
+
+            # test larger net with mixed data types, verify multiple bucket sizes
+            model = LargeNet()
+            model.float()
+            model.fc1.double()
+            model_DDP = nn.parallel.DistributedDataParallel(model, bucket_cap_mb=1.5)
+            ddp_logging_data = model_DDP._get_ddp_logging_data()
+            params = list(model_DDP.parameters())
+            self.assertEqual(
+                ddp_logging_data.get("bucket_cap_bytes"), int(1.5 * 1024 * 1024)
+            )
+            bucket_sizes = [
+                params[1].numel() * params[1].element_size(),
+                params[0].numel() * params[0].element_size(),
+            ]
+            self.assertEqual(
+                ddp_logging_data.get("bucket_sizes"),
+                ", ".join(str(x) for x in bucket_sizes),
+            )
+            self.assertEqual(ddp_logging_data.get("dtypes"), "double, float")
+
+        @skip_but_pass_in_sandcastle_if(
+            IS_ACCEL_BACKEND,
+            "NCCL and XCCL do not support DDP on CPU models",
+        )
+        def test_static_graph_api_cpu(self):
+            model_DDP = nn.parallel.DistributedDataParallel(Net())
+            expected_err = "should be called before training loop starts"
+            with self.assertRaisesRegex(RuntimeError, expected_err):
+                local_bs = 2
+                _batch_size, input, target, loss = self._prepare_dummy_data(local_bs)
+                offset = dist.get_rank() * local_bs
+
+                # DDP training, DDP scatters subsets of input to nodes/GPUs
+                self._test_DDP_helper(
+                    model_DDP,
+                    input[offset : offset + local_bs],
+                    target[offset : offset + local_bs],
+                    loss,
+                    1,
+                )
+                model_DDP._set_static_graph()
+
+            # Verify error was logged in ddp_logging_data.
+            verify_ddp_error_logged(model_DDP, expected_err)
+
+        @skipIfNoTorchVision
+        def test_SyncBatchNorm_process_group(self):
+            # When adopting `convert_sync_batchnorm` to convert a `nn.modules`,
+            # it needs to recursively pass the `process_group` in the module when the `SyncBatchNorm`
+            # is nested in a sub-module or sub-sub-module (e.g. resnet50 in torchvision.models).
+
+            process_ids = 0
+            process_group = torch.distributed.new_group([process_ids])
+            res50_model = torchvision.models.resnet50()
+            res50_model_sync = nn.SyncBatchNorm.convert_sync_batchnorm(
+                copy.deepcopy(res50_model), process_group
+            )
+            process_group_sync = res50_model_sync.layer1[0].bn1.process_group
+            self.assertEqual(process_group_sync, process_group)
+
+        @skip_but_pass_in_sandcastle_if(
+            BACKEND == "ucc", "CPU tensor ops not supported by UCP TL"
+        )
+        @require_backend_is_available(DistTestCases.backend_feature["gpu"])
+        @with_dist_debug_levels(levels=["DETAIL", "OFF", "INFO"])
+        @require_exact_world_size(4)
+        def test_gather_object(self):
+            return self._test_gather_object()
+
+        @skip_but_pass_in_sandcastle_if(
+            BACKEND == "ucc", "CPU tensor ops not supported by UCP TL"
+        )
+        @require_backend_is_available(DistTestCases.backend_feature["gpu"])
+        @with_dist_debug_levels(levels=["DETAIL", "OFF", "INFO"])
+        @require_exact_world_size(4)
+        def test_gather_object_subgroup(self):
+            default = _get_default_group()
+            backend = dist.get_backend(default)
+            subgroup = dist.new_group(backend=backend)
+            return self._test_gather_object(subgroup)
+
+        @require_backend_is_available({"gloo"})
+        def test_grads_same_across_ranks_with_no_sync(self):
+            _group, _group_id, rank = self._init_global_test()
+            world_size = dist.get_world_size()
+            if world_size < 2:
+                self.skipTest("This test requires at least two ranks.")
+
+            class SimpleConditionalModel(nn.Module):
+                # if rank is 0, uses nn1 on the first pass and nn2 on the second pass.
+                # else, uses nn3 on the first pass and nn4 on the second pass.
+
+                def __init__(self, rank):
+                    super().__init__()
+
+                    self.rank = rank
+                    self.nn1 = nn.Linear(1, 1)
+                    self.nn2 = nn.Linear(1, 1)
+                    self.nn3 = nn.Linear(1, 1)
+                    self.nn4 = nn.Linear(1, 1)
+                    self.state = 0
+
+                def forward(self, input):
+                    if self.state == 0:
+                        self.state = 1
+                        if self.rank == 0:
+                            return self.nn1(input)
+                        else:
+                            return self.nn3(input)
+                    else:
+                        self.state = 0
+                        if self.rank == 0:
+                            return self.nn2(input)
+                        else:
+                            return self.nn4(input)
+
+            model = torch.nn.parallel.DistributedDataParallel(
+                SimpleConditionalModel(rank), find_unused_parameters=True
+            )
+            mse_loss = nn.MSELoss()
+            grad_accumulation = 2
+
+            for microbatch_idx in range(grad_accumulation):
+                if microbatch_idx < grad_accumulation - 1:
+                    context = model.no_sync
+                else:
+                    context = nullcontext
+
+                with context():
+                    input = torch.rand((1,))
+                    output = model.forward(input)
+                    target = torch.rand((1,))
+
+                    loss = mse_loss(output, target)
+                    loss.backward()
+
+            self.assertTrue(
+                not any(p.grad is None for p in model.parameters()),
+                "Gradients can't be None for any model parameter.",
+            )
+            grads = torch.cat([p.grad.view(-1) for p in model.parameters()])
+
+            # Gather all gradients to rank 0.
+            if rank == 0:
+                gathered_grads = [torch.zeros_like(grads) for _ in range(world_size)]
+            else:
+                gathered_grads = []
+
+            dist.gather(grads, gather_list=gathered_grads, dst=0)
+            if rank == 0:
+                for g in gathered_grads[1:]:
+                    self.assertTrue(
+                        torch.allclose(gathered_grads[0], g),
+                        "Gradients are not the same for all ranks.",
+                    )
+
+        @require_backend_is_available({"gloo"})
+        def test_scatter_object_list(self):
+            src_rank = 0
+            collectives_object_test_list = create_collectives_object_test_list()
+            scatter_list = (
+                collectives_object_test_list
+                if self.rank == src_rank
+                else [None for _ in collectives_object_test_list]
+            )
+            world_size = dist.get_world_size()
+            scatter_list = scatter_list[:world_size]
+            i = 0
+            while len(scatter_list) < world_size:
+                scatter_list.append(scatter_list[i])
+                i += 1
+
+            output_obj_list = [None]
+            dist.scatter_object_list(output_obj_list, scatter_list, src=src_rank)
+            self.assertEqual(
+                output_obj_list[0],
+                collectives_object_test_list[
+                    self.rank % len(collectives_object_test_list)
+                ],
+            )
+            # Ensure errors are raised upon incorrect arguments.
+            with self.assertRaisesRegex(
+                ValueError,
+                "Expected argument scatter_object_output_list to be a list of size at least 1.",
+            ):
+                dist.scatter_object_list([], scatter_list, src=src_rank)
+
+        @require_backend_is_available({"gloo"})
+        @skip_but_pass_in_sandcastle_if(
+            IS_MACOS or IS_WINDOWS,
+            "MacOS uses uv transport which does not have as robust error handling as tcp transport",
+        )
+        def test_monitored_barrier_gloo(self):
+            tensors = [torch.ones(10) * self.rank]
+            # Kick off some allreduce work on all ranks
+            for _ in range(10):
+                dist.all_reduce(torch.cat(tensors))
+            # Run monitored barrier and ensure it passes
+            timeout = timedelta(seconds=2)
+            dist.monitored_barrier(timeout=timeout)
+            # Check monitored_barrier success with wait_all_ranks=True
+            for _ in range(10):
+                dist.all_reduce(torch.cat(tensors))
+            dist.monitored_barrier(timeout=timeout, wait_all_ranks=True)
+            # All ranks besides 1 call into barrier, rank 0 should report failure
+            # while others report gloo error.
+            failed_rank = 1
+            src_rank = 0
+            if self.rank == src_rank:
+                with self.assertRaisesRegex(
+                    RuntimeError, f"Rank {failed_rank} failed to pass monitoredBarrier"
+                ):
+                    dist.monitored_barrier(timeout=timeout)
+            elif self.rank != failed_rank:
+                # Other ranks should not pass barrier since rank 0 failed.
+                err_regex = (
+                    f"Rank {self.rank} successfully reached monitoredBarrier,"
+                    f" but received errors while waiting for send/recv from rank"
+                    f" {src_rank}"
+                )
+                with self.assertRaisesRegex(RuntimeError, err_regex):
+                    dist.monitored_barrier(timeout=timeout)
+
+            # We need a barrier since otherwise failed_rank exits too early
+            # and cause a timeout.
+            self._barrier(timeout=30)
+
+        @require_backend_is_available({"gloo"})
+        def test_monitored_barrier_gloo_subgroup(self):
+            # Tests that monitored_barrier works as expected on non-default
+            # process groups.
+            failed_rank = 1
+            timeout = 0.1
+            subgroup = dist.new_group(ranks=[0, 1])
+
+            if self.rank == failed_rank:
+                return
+
+            if self.rank == 0:
+                with self.assertRaisesRegex(
+                    RuntimeError, f"Rank {failed_rank} failed to pass monitoredBarrier"
+                ):
+                    dist.monitored_barrier(subgroup, timeout)
+            else:
+                # Other ranks call into monitored_barrier, but this should be a
+                # noop because they are not part of the subgroup. Verify that
+                # there are no errors here.
+                dist.monitored_barrier(subgroup, timeout)
+
+        @require_backend_is_available({"gloo"})
+        def test_monitored_barrier_gloo_rank_0_timeout(self):
+            # tests error when rank 0 exhausts its given timeout.
+            process_group = dist.new_group(ranks=list(range(int(self.world_size))))
+            timeout = timedelta(seconds=0)
+            if self.rank == 0:
+                with self.assertRaisesRegex(
+                    RuntimeError, f"Rank {self.rank} timed out in monitoredBarrier"
+                ):
+                    process_group.monitored_barrier(timeout)
+
+        @require_backend_is_available({"gloo"})
+        @skip_if_small_worldsize
+        @skip_but_pass_in_sandcastle_if(
+            IS_MACOS or IS_WINDOWS,
+            "MacOS uses uv transport which does not have as robust error handling as tcp transport",
+        )
+        def test_monitored_barrier_failure_order(self):
+            # Ensure that the first (in sorted order) rank is reported when
+            # multiple ranks fail to pass the monitored_barrier.
+            # TODO(#54879): Provide ability to wait and report all failed ranks
+            expected_first_failed_rank = 2
+            timeout = timedelta(seconds=2)
+            src_rank = 0
+            if self.rank == src_rank:
+                with self.assertRaisesRegex(
+                    RuntimeError, f"Rank {expected_first_failed_rank}"
+                ):
+                    dist.monitored_barrier(timeout=timeout)
+            elif self.rank == 1:
+                err_regex = (
+                    f"Rank {self.rank} successfully reached monitoredBarrier,"
+                    f" but received errors while waiting for send/recv from rank"
+                    f" {src_rank}"
+                )
+                with self.assertRaisesRegex(RuntimeError, err_regex):
+                    dist.monitored_barrier(timeout=timeout)
+
+        @require_backend_is_available({"gloo"})
+        @skip_if_small_worldsize
+        def test_monitored_barrier_wait_all_ranks(self):
+            # Tests simple case where > 1 rank does not call into monitored
+            # barrier and verifies all ranks are reported by rank 0.
+            if self.rank == 0:
+                timeout = timedelta(seconds=0.1)
+                rank_str = ", ".join([str(i) for i in range(1, int(self.world_size))])
+                err_regex = f"Ranks {rank_str} failed to pass monitoredBarrier"
+                with self.assertRaisesRegex(RuntimeError, err_regex):
+                    dist.monitored_barrier(timeout=timeout, wait_all_ranks=True)
+
+    class _AcceleratorDistTestBase(_DistTestMixin):
+
+        @unittest.skipIf(IS_LINUX, "https://github.com/pytorch/pytorch/issues/164195")
+        @skip_but_pass_in_sandcastle_if(
+            BACKEND not in DistTestCases.backend_feature["subgroup"],
+            f"The {BACKEND} backend does not support creating subgroups on accelerator devices",
+        )
+        @require_world_size(4)
+        @skip_if_lt_x_gpu(2)
+        def test_new_subgroups(self):
+            subgroup_size = 2
+            cur_subgroup, subgroups = dist.new_subgroups(subgroup_size)
+
+            world_size = dist.get_world_size()
+            self.assertEqual(cur_subgroup.size(), subgroup_size)
+            self.assertEqual(len(subgroups), world_size / subgroup_size)
+            self.assertFalse(dist._rank_not_in_group(cur_subgroup))
+
+            for subgroup in subgroups:
+                dist.destroy_process_group(subgroup)
+
+        @skip_but_pass_in_sandcastle_if(
+            BACKEND not in DistTestCases.backend_feature["subgroup"],
+            f"The {BACKEND} backend does not support creating subgroups on accelerator devices",
+        )
+        @require_exact_world_size(4)
+        def test_new_subgroups_with_group_param(self):
+            # Initialize global test environment
+            self._init_global_test()
+            # Set up GPU devices for each rank
+            init_multigpu_helper(dist.get_world_size(), BACKEND)
+            # Create two subgroups: one with ranks [0,2] and another with ranks [1,3]
+            cur_subgroup, subgroups = dist.new_subgroups_by_enumeration(
+                ranks_per_subgroup_list=[[0, 2], [1, 3]]
+            )
+
+            # Further divide the current subgroup into sub-subgroups of size 1
+            cur_sub_subgroup, sub_subgroups = dist.new_subgroups(
+                group_size=1, group=cur_subgroup
+            )
+            # Verify we have 2 sub-subgroups (one for each rank in the original subgroup)
+            self.assertEqual(len(sub_subgroups), 2)
+            # Verify the current process's sub-subgroup has size 1
+            self.assertEqual(cur_sub_subgroup.size(), 1)
+            # Verify the current process is in its assigned sub-subgroup
+            self.assertFalse(dist._rank_not_in_group(group=cur_sub_subgroup))
+
+            # Clean up by destroying all created process groups
+            for sub_subgroup in sub_subgroups:
+                dist.destroy_process_group(sub_subgroup)
+
+            for subgroup in subgroups:
+                dist.destroy_process_group(subgroup)
+
+        @skip_but_pass_in_sandcastle_if(
+            BACKEND not in DistTestCases.backend_feature["subgroup"],
+            f"The {BACKEND} backend does not support creating subgroups on CUDA devices",
+        )
+        @skip_if_no_gpu
+        def test_new_subgroups_group_size_exceeds_world_size(self):
+            with self.assertRaisesRegex(ValueError, "must not exceed"):
+                dist.new_subgroups(100)
+
+        @skip_but_pass_in_sandcastle_if(
+            BACKEND not in DistTestCases.backend_feature["subgroup"],
+            f"The {BACKEND} backend does not support creating subgroups on accelerator devices",
+        )
+        @require_world_size(4)
+        @skip_if_lt_x_gpu(4)
+        def test_new_subgroups_world_size_not_divisible_by_group_size(self):
+            expected_msg = f"The world size ({dist.get_world_size()}) must be divisible by 'group_size=3'"
+            with self.assertRaisesRegex(
+                ValueError,
+                re.escape(expected_msg),
+            ):
+                dist.new_subgroups(3)
+
+        @unittest.skipIf(IS_LINUX, "https://github.com/pytorch/pytorch/issues/162584")
+        @skip_but_pass_in_sandcastle_if(
+            BACKEND not in DistTestCases.backend_feature["subgroup"],
+            f"The {BACKEND} backend does not support creating subgroups on accelerator devices",
+        )
+        @require_world_size(4)
+        @skip_if_lt_x_gpu(4)
+        def test_new_subgroups_by_enumeration(self):
+            _group, _group_id, rank = self._init_global_test()
+            rank_to_GPU = init_multigpu_helper(dist.get_world_size(), BACKEND)
+            device_id = rank_to_GPU[rank][0]
+            cur_subgroup, subgroups = dist.new_subgroups_by_enumeration(
+                ranks_per_subgroup_list=[[0, 2], [1, 3]]
+            )
+            if device_id >= 4:
+                self.assertIsNone(cur_subgroup)
+            else:
+                self.assertEqual(cur_subgroup.size(), 2)
+                self.assertEqual(len(subgroups), 2)
+                if device_id == 0 or device_id == 2:
+                    self.assertEqual(cur_subgroup, subgroups[0])
+                else:
+                    self.assertEqual(cur_subgroup, subgroups[1])
+
+            for subgroup in subgroups:
+                dist.destroy_process_group(subgroup)
+
+        @skip_but_pass_in_sandcastle_if(
+            BACKEND not in DistTestCases.backend_feature["subgroup"],
+            f"The {BACKEND} backend does not support creating subgroups on accelerator devices",
+        )
+        @require_world_size(4)
+        @skip_if_lt_x_gpu(4)
+        def test_new_subgroups_by_enumeration_input_rank_exceeds_world_size(self):
+            _group, group_id, _rank = self._init_global_test()
+            init_multigpu_helper(dist.get_world_size(), BACKEND)
+            world_size = get_world_size(group_id)
+
+            with self.assertRaisesRegex(
+                ValueError,
+                f"Rank {world_size} is out of range",
+            ):
+                dist.new_subgroups_by_enumeration(
+                    ranks_per_subgroup_list=[[0, 1], [world_size, 2]]
+                )
+
+        @skip_but_pass_in_sandcastle_if(
+            BACKEND not in DistTestCases.backend_feature["subgroup"],
+            f"The {BACKEND} backend does not support creating subgroups on accelerator devices",
+        )
+        @skip_if_no_gpu
+        def test_new_subgroups_by_enumeration_negative_input_rank(self):
+            self._init_global_test()
+
+            with self.assertRaisesRegex(
+                ValueError,
+                r"Rank -\d+ is out of range",
+            ):
+                dist.new_subgroups_by_enumeration(
+                    ranks_per_subgroup_list=[[-1, -2], [-3, -4]]
+                )
+
+        @skip_but_pass_in_sandcastle_if(
+            BACKEND not in DistTestCases.backend_feature["subgroup"],
+            f"The {BACKEND} backend does not support creating subgroups on accelerator devices",
+        )
+        @require_world_size(4)
+        @skip_if_lt_x_gpu(4)
+        def test_new_subgroups_overlap_not_allowed(self):
+            with self.assertRaisesRegex(
+                ValueError, "Rank 1 has appeared in both subgroup"
+            ):
+                dist.new_subgroups_by_enumeration(
+                    ranks_per_subgroup_list=[[0], [1, 2], [1, 3]]
+                )
+
+        @skip_but_pass_in_sandcastle_if(
+            BACKEND not in DistTestCases.backend_feature["subgroup"],
+            f"The {BACKEND} backend does not support creating subgroups on accelerator devices",
+        )
+        @skip_if_lt_x_gpu(2)
+        def test_periodic_model_averager(self):
+            rank = dist.get_rank()
+            world_size = dist.get_world_size()
+            rank_to_GPU = init_multigpu_helper(world_size, BACKEND)
+            device_id = rank_to_GPU[rank][0]
+
+            model = nn.Linear(1, 5, bias=False).to(device_id)
+            param = next(model.parameters())
+            tensor = torch.ones_like(param.data) * rank
+            expected_avg_tensor = (
+                torch.ones_like(param.data) * sum(range(world_size)) / world_size
+            )
+            period = 4
+            for warmup_steps in [12, 13, 14, 15]:
+                averager = averagers.PeriodicModelAverager(
+                    period=period, warmup_steps=warmup_steps
+                )
+                for step in range(20):
+                    # Reset the parameters at every step.
+                    param.data = copy.deepcopy(tensor)
+                    for params in model.parameters():
+                        # mock grad
+                        params.grad = torch.ones_like(param.data)
+                    averager.average_parameters(model.parameters())
+                    if step >= warmup_steps and (step - warmup_steps) % period == 0:
+                        self.assertEqual(param.data, expected_avg_tensor)
+                    else:
+                        # No model averaging, so the parameters are not updated.
+                        self.assertEqual(param.data, tensor)
+
+        @skip_if_lt_x_gpu(2)
+        def test_periodic_model_averager_param_group(self):
+            rank = dist.get_rank()
+            world_size = dist.get_world_size()
+            rank_to_GPU = init_multigpu_helper(world_size, BACKEND)
+            device_id = rank_to_GPU[rank][0]
+
+            model = nn.Linear(1, 5, bias=False).to(device_id)
+            param = next(model.parameters())
+            opt = torch.optim.SGD(model.parameters(), lr=0.1)
+
+            period = 4
+            for warmup_steps in [12, 13, 14, 15]:
+                averager = averagers.PeriodicModelAverager(
+                    period=period, warmup_steps=warmup_steps
+                )
+                for step in range(20):
+                    # Reset the parameters at every step.
+                    for param_group in opt.param_groups:
+                        for params in param_group["params"]:
+                            # mock grad
+                            params.grad = torch.ones_like(param.data) * rank
+                            params.data = torch.ones_like(param.data) * rank
+                    averager.average_parameters(opt.param_groups)
+                    if step >= warmup_steps and (step - warmup_steps) % period == 0:
+                        for param_group in opt.param_groups:
+                            for params in param_group["params"]:
+                                if params.grad is None:
+                                    continue
+                                self.assertEqual(
+                                    param.data,
+                                    torch.ones_like(param.data)
+                                    * sum(range(world_size))
+                                    / world_size,
+                                )
+                    else:
+                        # No model averaging, so the parameters are not updated.
+                        for param_group in opt.param_groups:
+                            for params in param_group["params"]:
+                                if params.grad is None:
+                                    continue
+                                self.assertEqual(
+                                    param.data, torch.ones_like(param.data) * rank
+                                )
+
+        @skip_but_pass_in_sandcastle_if(
+            BACKEND not in DistTestCases.backend_feature["subgroup"],
+            f"The {BACKEND} backend does not support creating subgroups on accelerator devices",
+        )
+        @skip_if_lt_x_gpu(2)
+        def test_1_level_hierarchical_model_averager_equivalent_to_periodic_model_averager(
+            self,
+        ):
+            rank = dist.get_rank()
+            world_size = dist.get_world_size()
+            rank_to_GPU = init_multigpu_helper(world_size, BACKEND)
+            device_id = rank_to_GPU[rank][0]
+
+            model = nn.Linear(1, 5, bias=False).to(device_id)
+            param = next(model.parameters())
+            tensor = torch.ones_like(param.data) * rank
+            expected_avg_tensor = (
+                torch.ones_like(param.data) * sum(range(world_size)) / world_size
+            )
+            period = 4
+            for warmup_steps in [12, 13, 14, 15]:
+                averager = hierarchicalSGD.HierarchicalModelAverager(
+                    # Run the global averaging at a period of 4,
+                    # which is equivalent to the above periodic model averaging test case.
+                    period_group_size_dict=OrderedDict([(period, world_size)]),
+                    warmup_steps=warmup_steps,
+                )
+
+                averager = averagers.PeriodicModelAverager(
+                    period=period, warmup_steps=warmup_steps
+                )
+                for step in range(20):
+                    # Reset the parameters at every step.
+                    param.data = copy.deepcopy(tensor)
+                    for params in model.parameters():
+                        # mock grad
+                        params.grad = torch.ones_like(param.data)
+                    averager.average_parameters(model.parameters())
+                    if step >= warmup_steps and (step - warmup_steps) % period == 0:
+                        self.assertEqual(param.data, expected_avg_tensor)
+                    else:
+                        # No model averaging, so the parameters are not updated.
+                        self.assertEqual(param.data, tensor)
+
+        @skip_but_pass_in_sandcastle_if(
+            BACKEND not in DistTestCases.backend_feature["subgroup"],
+            f"The {BACKEND} backend does not support creating subgroups on accelerator devices",
+        )
+        @require_exact_world_size(4)
+        @skip_if_lt_x_gpu(4)
+        def test_3_level_hierarchical_model_averager(self):
+            rank = dist.get_rank()
+            world_size = dist.get_world_size()
+            rank_to_GPU = init_multigpu_helper(world_size, BACKEND)
+            device_id = rank_to_GPU[rank][0]
+
+            model = nn.Linear(1, 5, bias=False).to(device_id)
+            param = next(model.parameters())
+            tensor = torch.ones_like(param.data) * rank
+            # Set up such a hierarchical model averaging as follows:
+            # after the first 10 warmup steps,
+            # run model averaging every 2 steps within each subgroup of size 2,
+            # run model averaging every 4 steps within each subgroup of size 3,
+            # and run the global model averaging every 8 steps.
+            # If there is a conflict in model averaging at a step, only run the highest-level model averaging.
+            warmup_steps = 10
+            subgroup_size1 = 2
+            subgroup_avg_period1 = 2
+            subgroup_size2 = 4
+            subgroup_avg_period2 = 4
+            global_avg_period = 8
+            period_group_size_dict = OrderedDict(
+                [
+                    (subgroup_avg_period1, subgroup_size1),
+                    (subgroup_avg_period2, subgroup_size2),
+                    (global_avg_period, world_size),
+                ]
+            )
+            averager = hierarchicalSGD.HierarchicalModelAverager(
+                period_group_size_dict=period_group_size_dict, warmup_steps=warmup_steps
+            )
+            self.assertEqual(dist.get_pg_count(), len(period_group_size_dict))
+
+            subgroup1 = averager.period_process_group_dict[subgroup_avg_period1]
+            subgroup2 = averager.period_process_group_dict[subgroup_avg_period2]
+            real_group_ranks_res1 = _get_pg_config(subgroup1)["ranks"]
+            real_group_ranks_res2 = _get_pg_config(subgroup2)["ranks"]
+
+            expect_group_ranks_res1 = (
+                rank // subgroup_size1 * subgroup_size1
+                + np.array(list(range(subgroup_size1)))
+            ).tolist()
+            expect_group_ranks_res2 = (
+                rank // subgroup_size2 * subgroup_size2
+                + np.array(list(range(subgroup_size2)))
+            ).tolist()
+            self.assertEqual(real_group_ranks_res1, expect_group_ranks_res1)
+            self.assertEqual(real_group_ranks_res2, expect_group_ranks_res2)
+
+            expected_avg_tensor_within_subgroup1 = (
+                torch.ones_like(param.data)
+                * sum(real_group_ranks_res1)
+                / subgroup_size1
+            )
+            expected_avg_tensor_within_subgroup2 = (
+                torch.ones_like(param.data)
+                * sum(real_group_ranks_res2)
+                / subgroup_size2
+            )
+            expected_global_avg_tensor = (
+                torch.ones_like(param.data) * sum(range(world_size)) / world_size
+            )
+            for step in range(25):
+                # Reset the parameters at every step.
+                param.data = copy.deepcopy(tensor)
+                for params in model.parameters():
+                    # mock grad
+                    params.grad = torch.ones_like(param.data)
+                averager.average_parameters(model.parameters())
+                if step == 16 or step == 24:
+                    # Run global model averaging when `step` can be divided by 8.
+                    self.assertEqual(param.data, expected_global_avg_tensor)
+                elif step == 12 or step == 20:
+                    # Run model averaging within subgroup when `step` can be divided by 4 but not by 8.
+                    self.assertEqual(param.data, expected_avg_tensor_within_subgroup2)
+                elif step == 10 or step == 14 or step == 18 or step == 22:
+                    # Run model averaging within subgroup when `step` can be divided by 2 but not by 4 or 8.
+                    self.assertEqual(param.data, expected_avg_tensor_within_subgroup1)
+                else:
+                    # No model averaging, so the parameters are not updated.
+                    self.assertEqual(param.data, tensor)
+
+        @skip_but_pass_in_sandcastle_if(
+            BACKEND != "gloo" and not IS_ACCEL_BACKEND,
+            "Only Gloo, NCCL and XCCL backends support allReduce",
+        )
+        @skip_if_no_gpu
+        def test_broadcast_cuda(self):
+            group, group_id, rank = self._init_global_test()
+            rank_to_GPU = init_multigpu_helper(dist.get_world_size(), BACKEND)
+            device_id = rank_to_GPU[rank][0]
+            torch.accelerator.set_device_index(device_id)
+            self._test_broadcast_helper(group, group_id, rank, True, rank_to_GPU)
+
+        @skip_but_pass_in_sandcastle_if(
+            BACKEND != "gloo" and not IS_ACCEL_BACKEND,
+            "Only Gloo, NCCL and XCCL backends will have allReduce tested",
+        )
+        @skip_if_no_gpu
+        def test_all_reduce_sum_cuda(self):
+            torch.accelerator.set_device_index(self.rank)
+
+            group, group_id, rank = self._init_global_test()
+            rank_to_GPU = init_multigpu_helper(dist.get_world_size(), BACKEND)
+            self._test_all_reduce_helper(
+                group,
+                group_id,
+                rank,
+                dist.ReduceOp.SUM,
+                2,
+                10,
+                2 + (10 * (len(group) - 1)),
+                True,
+                rank_to_GPU,
+            )
+
+
+        @skip_but_pass_in_sandcastle_if(
+            BACKEND != "gloo" and not IS_ACCEL_BACKEND,
+            "Only Gloo, NCCL and XCCL backends will have allReduce tested",
+        )
+        @skip_if_no_gpu
+        def test_all_reduce_sum_cuda_async(self):
+            torch.accelerator.set_device_index(self.rank)
+            group, group_id, rank = self._init_global_test()
+            rank_to_GPU = init_multigpu_helper(dist.get_world_size(), BACKEND)
+            self._test_all_reduce_helper(
+                group,
+                group_id,
+                rank,
+                dist.ReduceOp.SUM,
+                2,
+                10,
+                2 + (10 * (len(group) - 1)),
+                True,
+                rank_to_GPU,
+                async_op=True,
+            )
+
+
+        @skip_but_pass_in_sandcastle_if(
+            BACKEND != "gloo" and not IS_ACCEL_BACKEND,
+            "Only Gloo, NCCL and XCCL backends will have allReduce tested",
+        )
+        @skip_if_no_gpu
+        def test_all_reduce_sum_cuda_complex(self):
+            torch.accelerator.set_device_index(self.rank)
+
+            group, group_id, rank = self._init_global_test()
+            rank_to_GPU = init_multigpu_helper(dist.get_world_size(), BACKEND)
+            self._test_all_reduce_helper(
+                group,
+                group_id,
+                rank,
+                dist.ReduceOp.SUM,
+                complex(2, 3),
+                complex(10, 11),
+                complex(2, 3) + (complex(10, 11) * (len(group) - 1)),
+                True,
+                rank_to_GPU,
+                dtype=torch.cfloat,
+            )
+
+
+        @skip_but_pass_in_sandcastle_if(
+            BACKEND != "gloo", "Only Gloo backend supports sparse all reduce"
+        )
+        @skip_if_no_gpu
+        def test_sparse_all_reduce_sum_cuda(self):
+            self._test_sparse_all_reduce_sum(lambda t: t.clone().to(device_type))
+
+
+        @skip_if_no_gpu
+        @skip_but_pass_in_sandcastle_if(
+            BACKEND == "mpi", "MPI doesn't support GPU barrier"
+        )
+        @skip_but_pass_in_sandcastle_if(
+            BACKEND == "ucc" and IS_SANDCASTLE, "Skipped internally"
+        )
+        def test_barrier_cuda(self):
+            group, group_id, rank = self._init_global_test()
+            rank_to_GPU = init_multigpu_helper(dist.get_world_size(), BACKEND)
+            self._test_barrier_helper(group, group_id, rank, True, rank_to_GPU)
+
+        @skip_if_small_worldsize
+        @skip_if_no_gpu
+        @skip_but_pass_in_sandcastle_if(
+            BACKEND == "mpi", "MPI doesn't support GPU barrier"
+        )
+        def test_barrier_group_cuda(self):
+            group, group_id, rank = self._init_group_test()
+            rank_to_GPU = init_multigpu_helper(dist.get_world_size(), BACKEND)
+            self._test_barrier_helper(group, group_id, rank, True, rank_to_GPU)
+
+        @skip_if_small_worldsize
+        @skip_if_no_gpu
+        @skip_but_pass_in_sandcastle_if(
+            BACKEND == "mpi", "MPI doesn't support GPU barrier"
+        )
+        def test_barrier_full_group_cuda(self):
+            group, group_id, rank = self._init_full_group_test()
+            rank_to_GPU = init_multigpu_helper(dist.get_world_size(), BACKEND)
+            self._test_barrier_helper(group, group_id, rank, True, rank_to_GPU)
+
+        @skip_but_pass_in_sandcastle_if(
+            BACKEND not in DistTestCases.backend_feature["ddp"],
+            f"The {BACKEND} backend does not support DistributedDataParallel",
+        )
+        @skip_if_lt_x_gpu(int(os.environ["WORLD_SIZE"]))
+        def test_ddp_zero_output_features(self):
+            class ToyModel(nn.Module):
+                def __init__(self) -> None:
+                    super().__init__()
+                    self.net1 = nn.Linear(10, 10)
+                    self.relu = nn.ReLU()
+                    self.net2 = nn.Linear(10, 0)
+
+            model = ToyModel().to(self.rank)
+            nn.parallel.DistributedDataParallel(model, device_ids=[self.rank])
 
         @unittest.skipIf(
             IS_LINUX or TEST_WITH_ROCM,
@@ -6054,6 +6489,7 @@ class DistributedTest:
                         expected_grad,
                         msg=f"Expected gradient of {expected_grad} but got {avg} on rank {self.rank}",
                     )
+
 
         @skip_but_pass_in_sandcastle_if(
             BACKEND not in DistTestCases.backend_feature["gpu"],
@@ -6150,6 +6586,7 @@ class DistributedTest:
                 count += 1
             self.assertEqual(count, num_ddp_params)
 
+
         @skip_if_lt_x_gpu(2)
         def test_ddp_apply_optim_in_backward(self):
             for optim_cls, init_before in itertools.product(
@@ -6216,6 +6653,7 @@ class DistributedTest:
                         )
                         self.assertEqual(rank0_model.a.bias, m.a.bias)
 
+
         @skip_if_lt_x_gpu(2)
         def test_ddp_native_mixed_precision_ignored_params(self):
             rank = self.rank
@@ -6251,6 +6689,7 @@ class DistributedTest:
                     self.assertEqual(torch.float32, p._fp_param.dtype)
 
             self.assertEqual(expected_ignored, n_ignored)
+
 
         @skip_if_lt_x_gpu(2)
         def test_ddp_native_mixed_precision_no_grad_as_bucket_view_no_set_grad_none(
@@ -6543,6 +6982,7 @@ class DistributedTest:
                     static_graph=static_graph,
                 )
 
+
         @skip_but_pass_in_sandcastle_if(
             BACKEND not in DistTestCases.backend_feature["ddp"],
             f"The {BACKEND} backend does not support DistributedDataParallel",
@@ -6564,6 +7004,7 @@ class DistributedTest:
             ):
                 self.assertEqual(i, j)
 
+
         @skip_if_lt_x_gpu(2)
         @skip_but_pass_in_sandcastle_if(
             BACKEND not in DistTestCases.backend_feature["ddp"],
@@ -6575,6 +7016,7 @@ class DistributedTest:
                 self._create_periodic_model_averager,
                 grad_is_view=False,
             )
+
 
         @skip_if_lt_x_gpu(2)
         @skip_but_pass_in_sandcastle_if(
@@ -6588,6 +7030,7 @@ class DistributedTest:
                 grad_is_view=True,
             )
 
+
         @skip_if_lt_x_gpu(4)
         @skip_if_odd_worldsize
         @skip_but_pass_in_sandcastle_if(
@@ -6600,6 +7043,7 @@ class DistributedTest:
                 self._create_hierarchical_model_averager,
                 grad_is_view=False,
             )
+
 
         @skip_if_lt_x_gpu(4)
         @skip_if_odd_worldsize
@@ -6626,6 +7070,7 @@ class DistributedTest:
             self._test_post_localSGD_optimizer_step_reload(
                 self._create_periodic_model_averager
             )
+
 
         @skip_but_pass_in_sandcastle_if(
             BACKEND not in DistTestCases.backend_feature["ddp"],
@@ -6684,6 +7129,7 @@ class DistributedTest:
                 offset=bs_offset,
                 output_device=torch.device(device_type),
             )
+
 
         @skip_but_pass_in_sandcastle_if(
             BACKEND not in DistTestCases.backend_feature["ddp"],
@@ -6894,156 +7340,6 @@ class DistributedTest:
                 self.assertEqual(param.grad.dtype, torch.float16)
 
         @skip_but_pass_in_sandcastle_if(
-            IS_ACCEL_BACKEND,
-            "NCCL and XCCL do not support DDP on CPU models",
-        )
-        def test_ddp_logging_data_cpu(self):
-            def parse_env(var):
-                return os.environ.get(var, "N/A")
-
-            dist.set_debug_level(dist.DebugLevel.INFO)
-            _, group_id, _ = self._init_global_test()
-            model_DDP = self._test_ddp_logging_data(is_gpu=False)
-
-            ddp_logging_data = model_DDP._get_ddp_logging_data()
-            self.assertEqual(ddp_logging_data.get("world_size"), dist.get_world_size())
-            self.assertEqual(ddp_logging_data.get("rank"), dist.get_rank())
-            self.assertEqual(ddp_logging_data.get("module_name"), "Net")
-            self.assertEqual(ddp_logging_data.get("device_ids"), "")
-            # output_device is -1 in default if it is not set, e.g.
-            # output_device of CPU training is -1.
-            self.assertEqual(ddp_logging_data.get("output_device"), -1)
-            self.assertEqual(ddp_logging_data.get("broadcast_buffers"), 1)
-            self.assertEqual(ddp_logging_data.get("bucket_cap_bytes"), 25 * 1024 * 1024)
-            self.assertEqual(ddp_logging_data.get("find_unused_parameters"), 0)
-            self.assertEqual(ddp_logging_data.get("gradient_as_bucket_view"), 0)
-            self.assertEqual(
-                ddp_logging_data.get("backend_name"), dist.get_backend(group_id)
-            )
-            self.assertEqual(ddp_logging_data.get("iteration"), 18)
-            params = list(model_DDP.parameters())
-            num_params = 0
-            param_size = 0
-            params = list(filter(lambda parameter: parameter.requires_grad, params))
-            for p in params:
-                num_params += 1
-                param_size += p.numel() * p.element_size()
-            self.assertEqual(ddp_logging_data.get("dtypes"), "float")
-            self.assertEqual(
-                ddp_logging_data.get("total_parameter_size_bytes"), param_size
-            )
-            self.assertEqual(ddp_logging_data.get("num_parameter_tensors"), num_params)
-            self.assertEqual(ddp_logging_data.get("bucket_sizes"), str(param_size))
-            self.assertEqual(
-                ddp_logging_data.get("master_port"), parse_env("MASTER_PORT")
-            )
-            self.assertEqual(
-                ddp_logging_data.get("master_addr"), parse_env("MASTER_ADDR")
-            )
-            self.assertEqual(
-                ddp_logging_data.get("torch_distributed_debug"),
-                parse_env("TORCH_DISTRIBUTED_DEBUG"),
-            )
-            self.assertEqual(
-                ddp_logging_data.get("cuda_visible_devices"),
-                parse_env("CUDA_VISIBLE_DEVICES"),
-            )
-            if ddp_logging_data.get("backend_name") == "gloo":
-                self.assertEqual(
-                    ddp_logging_data.get("gloo_socket_ifname"),
-                    parse_env("GLOO_SOCKET_IFNAME"),
-                )
-                self.assertEqual(
-                    ddp_logging_data.get("gloo_device_transport"),
-                    parse_env("GLOO_DEVICE_TRANSPORT"),
-                )
-                default_gloo_threads = 2
-                self.assertEqual(
-                    ddp_logging_data.get("gloo_num_threads"),
-                    default_gloo_threads,
-                )
-
-            self.assertEqual(ddp_logging_data.get("nccl_socket_ifname"), None)
-            self.assertEqual(ddp_logging_data.get("nccl_blocking_wait"), None)
-            self.assertEqual(ddp_logging_data.get("nccl_async_error_handling"), None)
-            self.assertEqual(ddp_logging_data.get("nccl_debug"), None)
-            self.assertEqual(ddp_logging_data.get("nccl_nthreads"), None)
-            self.assertEqual(ddp_logging_data.get("nccl_ib_timeout"), None)
-            # test runtime logging fields
-            # Note: DETAIL debug mode logs DDP logging data to stdout and
-            # thus accesses std::map, which fills in a default value for the
-            # type if it didn't exist.
-            self.assertEqual(ddp_logging_data.get("unused_parameter_size", 0), 0)
-            self.assertEqual(ddp_logging_data.get("has_rebuilt_buckets"), 1)
-            self.assertEqual(
-                ddp_logging_data.get("rebuilt_bucket_sizes"), str(param_size)
-            )
-            grad_ready_order = ddp_logging_data.get(
-                "prev_iteration_grad_ready_order_indices"
-            )
-            expected_order = list(reversed([str(x) for x in range(3)]))
-            self.assertEqual(grad_ready_order, ", ".join(expected_order))
-            bucket_indices = ddp_logging_data.get("rebuilt_per_bucket_param_indices")
-            self.assertEqual(bucket_indices, " ".join(expected_order))
-            # It is hard to test accurate latency, but it can test whether the latency is
-            # a valid value and in the expected range.
-            self.assertGreaterEqual(ddp_logging_data.get("avg_forward_compute_time"), 1)
-            self.assertGreaterEqual(
-                ddp_logging_data.get("avg_backward_compute_time"), 1
-            )
-            self.assertGreaterEqual(ddp_logging_data.get("avg_backward_comm_time"), 1)
-            self.assertGreaterEqual(
-                ddp_logging_data.get("avg_backward_compute_time"),
-                ddp_logging_data.get("avg_backward_compute_comm_overlap_time"),
-            )
-            self.assertGreaterEqual(
-                ddp_logging_data.get("avg_backward_comm_time"),
-                ddp_logging_data.get("avg_backward_compute_comm_overlap_time"),
-            )
-            # Test host-side times are roughly in the order that we expect
-            fwd_host_side_time = ddp_logging_data.get("forward_compute_time_start")
-            bwd_comp_start_host_side_time = ddp_logging_data.get(
-                "backward_compute_time_start"
-            )
-            bwd_comp_end_host_side_time = ddp_logging_data.get(
-                "backward_compute_time_end"
-            )
-            bwd_comm_start_host_side_time = ddp_logging_data.get(
-                "backward_comm_time_start"
-            )
-            bwd_comm_end_host_side_time = ddp_logging_data.get("backward_comm_time_end")
-            self.assertGreaterEqual(
-                bwd_comm_end_host_side_time, bwd_comm_start_host_side_time
-            )
-            self.assertGreaterEqual(
-                bwd_comm_start_host_side_time, bwd_comp_start_host_side_time
-            )
-            self.assertGreaterEqual(
-                bwd_comp_end_host_side_time, bwd_comp_start_host_side_time
-            )
-            self.assertGreaterEqual(bwd_comp_start_host_side_time, fwd_host_side_time)
-
-            # test larger net with mixed data types, verify multiple bucket sizes
-            model = LargeNet()
-            model.float()
-            model.fc1.double()
-            model_DDP = nn.parallel.DistributedDataParallel(model, bucket_cap_mb=1.5)
-            ddp_logging_data = model_DDP._get_ddp_logging_data()
-            params = list(model_DDP.parameters())
-            self.assertEqual(
-                ddp_logging_data.get("bucket_cap_bytes"), int(1.5 * 1024 * 1024)
-            )
-            bucket_sizes = [
-                params[1].numel() * params[1].element_size(),
-                params[0].numel() * params[0].element_size(),
-            ]
-            self.assertEqual(
-                ddp_logging_data.get("bucket_sizes"),
-                ", ".join(str(x) for x in bucket_sizes),
-            )
-            self.assertEqual(ddp_logging_data.get("dtypes"), "double, float")
-
-        @skip_but_pass_in_sandcastle_if(
             BACKEND not in DistTestCases.backend_feature["ddp"],
             f"The {BACKEND} backend does not support DistributedDataParallel",
         )
@@ -7162,46 +7458,6 @@ class DistributedTest:
             # and bucket_bytes_cap_list should be empty (using original logic)
             self.assertEqual(ddp_without_list.bucket_bytes_cap_list, [])
 
-        @skip_but_pass_in_sandcastle_if(
-            IS_ACCEL_BACKEND,
-            "NCCL and XCCL do not support DDP on CPU models",
-        )
-        def test_static_graph_api_cpu(self):
-            model_DDP = nn.parallel.DistributedDataParallel(Net())
-            expected_err = "should be called before training loop starts"
-            with self.assertRaisesRegex(RuntimeError, expected_err):
-                local_bs = 2
-                _batch_size, input, target, loss = self._prepare_dummy_data(local_bs)
-                offset = dist.get_rank() * local_bs
-
-                # DDP training, DDP scatters subsets of input to nodes/GPUs
-                self._test_DDP_helper(
-                    model_DDP,
-                    input[offset : offset + local_bs],
-                    target[offset : offset + local_bs],
-                    loss,
-                    1,
-                )
-                model_DDP._set_static_graph()
-
-            # Verify error was logged in ddp_logging_data.
-            verify_ddp_error_logged(model_DDP, expected_err)
-
-        @skipIfNoTorchVision
-        def test_SyncBatchNorm_process_group(self):
-            # When adopting `convert_sync_batchnorm` to convert a `nn.modules`,
-            # it needs to recursively pass the `process_group` in the module when the `SyncBatchNorm`
-            # is nested in a sub-module or sub-sub-module (e.g. resnet50 in torchvision.models).
-
-            process_ids = 0
-            process_group = torch.distributed.new_group([process_ids])
-            res50_model = torchvision.models.resnet50()
-            res50_model_sync = nn.SyncBatchNorm.convert_sync_batchnorm(
-                copy.deepcopy(res50_model), process_group
-            )
-            process_group_sync = res50_model_sync.layer1[0].bn1.process_group
-            self.assertEqual(process_group_sync, process_group)
-
         @require_backend_is_available({"nccl", "xccl"})
         @skip_if_lt_x_gpu(2)
         def test_nccl_backend_bool_allreduce(self):
@@ -7225,6 +7481,7 @@ class DistributedTest:
                 self._run_reduction_test(
                     input_tensor, torch.tensor([True, True]).to(self.rank), op
                 )
+
             # TODO: NCCL backend does not work correctly for bitwise reduction ops
             # (see https://github.com/pytorch/pytorch/issues/41362). Add tests for
             # these once it is supported.
@@ -7250,6 +7507,7 @@ class DistributedTest:
             # Ensure that the input tensor is not modified, since this collective
             # does not modify its input.
             self.assertEqual(input_tensor_copy, input_tensor)
+
 
         @require_backend_is_available({"nccl", "xccl"})
         @skip_if_lt_x_gpu(int(os.environ["WORLD_SIZE"]))
@@ -7278,6 +7536,7 @@ class DistributedTest:
                     else input_tensor.clone()
                 )
                 self._run_reduction_test(input_tensor, expected, op, dist.reduce, dst=0)
+
 
         @require_backend_is_available({"nccl", "xccl"})
         @skip_if_lt_x_gpu(2)
@@ -7402,27 +7661,6 @@ class DistributedTest:
             subgroup = dist.new_group(backend=backend)
             return self._test_allgather_object(subgroup=subgroup)
 
-        @skip_but_pass_in_sandcastle_if(
-            BACKEND == "ucc", "CPU tensor ops not supported by UCP TL"
-        )
-        @require_backend_is_available(DistTestCases.backend_feature["gpu"])
-        @with_dist_debug_levels(levels=["DETAIL", "OFF", "INFO"])
-        @require_exact_world_size(4)
-        def test_gather_object(self):
-            return self._test_gather_object()
-
-        @skip_but_pass_in_sandcastle_if(
-            BACKEND == "ucc", "CPU tensor ops not supported by UCP TL"
-        )
-        @require_backend_is_available(DistTestCases.backend_feature["gpu"])
-        @with_dist_debug_levels(levels=["DETAIL", "OFF", "INFO"])
-        @require_exact_world_size(4)
-        def test_gather_object_subgroup(self):
-            default = _get_default_group()
-            backend = dist.get_backend(default)
-            subgroup = dist.new_group(backend=backend)
-            return self._test_gather_object(subgroup)
-
         @skip_if_lt_x_gpu(2)
         @skip_but_pass_in_sandcastle_if(
             BACKEND not in DistTestCases.backend_feature["ddp"],
@@ -7529,6 +7767,7 @@ class DistributedTest:
                     # Avoid accumulating grad so that it's the same every iteration.
                     net.zero_grad()
                     torch.accelerator.synchronize(self.rank)
+
 
         @unittest.skipIf(IS_LINUX, "https://github.com/pytorch/pytorch/issues/77342")
         @require_backend_is_available(DistTestCases.backend_feature["gpu"])
@@ -8055,6 +8294,7 @@ class DistributedTest:
                     loss /= 10
                     loss.backward()
 
+
         @require_backend_is_available(DistTestCases.backend_feature["gpu"])
         @skip_if_lt_x_gpu(2)
         def test_ddp_device(self):
@@ -8193,81 +8433,6 @@ class DistributedTest:
             inp = TestNamedTupleInput_1(a, b)
             model(inp, type(inp))
 
-        @require_backend_is_available({"gloo"})
-        def test_grads_same_across_ranks_with_no_sync(self):
-            _group, _group_id, rank = self._init_global_test()
-            world_size = dist.get_world_size()
-            if world_size < 2:
-                self.skipTest("This test requires at least two ranks.")
-
-            class SimpleConditionalModel(nn.Module):
-                # if rank is 0, uses nn1 on the first pass and nn2 on the second pass.
-                # else, uses nn3 on the first pass and nn4 on the second pass.
-
-                def __init__(self, rank):
-                    super().__init__()
-
-                    self.rank = rank
-                    self.nn1 = nn.Linear(1, 1)
-                    self.nn2 = nn.Linear(1, 1)
-                    self.nn3 = nn.Linear(1, 1)
-                    self.nn4 = nn.Linear(1, 1)
-                    self.state = 0
-
-                def forward(self, input):
-                    if self.state == 0:
-                        self.state = 1
-                        if self.rank == 0:
-                            return self.nn1(input)
-                        else:
-                            return self.nn3(input)
-                    else:
-                        self.state = 0
-                        if self.rank == 0:
-                            return self.nn2(input)
-                        else:
-                            return self.nn4(input)
-
-            model = torch.nn.parallel.DistributedDataParallel(
-                SimpleConditionalModel(rank), find_unused_parameters=True
-            )
-            mse_loss = nn.MSELoss()
-            grad_accumulation = 2
-
-            for microbatch_idx in range(grad_accumulation):
-                if microbatch_idx < grad_accumulation - 1:
-                    context = model.no_sync
-                else:
-                    context = nullcontext
-
-                with context():
-                    input = torch.rand((1,))
-                    output = model.forward(input)
-                    target = torch.rand((1,))
-
-                    loss = mse_loss(output, target)
-                    loss.backward()
-
-            self.assertTrue(
-                not any(p.grad is None for p in model.parameters()),
-                "Gradients can't be None for any model parameter.",
-            )
-            grads = torch.cat([p.grad.view(-1) for p in model.parameters()])
-
-            # Gather all gradients to rank 0.
-            if rank == 0:
-                gathered_grads = [torch.zeros_like(grads) for _ in range(world_size)]
-            else:
-                gathered_grads = []
-
-            dist.gather(grads, gather_list=gathered_grads, dst=0)
-            if rank == 0:
-                for g in gathered_grads[1:]:
-                    self.assertTrue(
-                        torch.allclose(gathered_grads[0], g),
-                        "Gradients are not the same for all ranks.",
-                    )
-
         @with_dist_debug_levels(levels=["OFF", "INFO", "DETAIL"])
         @require_backend_is_available(DistTestCases.backend_feature["gpu"])
         @skip_if_lt_x_gpu(2)
@@ -8352,6 +8517,7 @@ class DistributedTest:
 
             dist.barrier()
 
+
         @require_backend_is_available(DistTestCases.backend_feature["gpu"])
         @skip_if_lt_x_gpu(2)
         def test_invalid_static_graph(self):
@@ -8398,6 +8564,7 @@ class DistributedTest:
                     loss.backward()
 
             verify_ddp_error_logged(model, "Expected to have finished reduction")
+
 
         @with_dist_debug_levels(levels=["OFF", "INFO", "DETAIL"])
         @require_backend_is_available(DistTestCases.backend_feature["gpu"])
@@ -8505,36 +8672,6 @@ class DistributedTest:
 
             dist.barrier()
 
-        @require_backend_is_available({"gloo"})
-        def test_scatter_object_list(self):
-            src_rank = 0
-            collectives_object_test_list = create_collectives_object_test_list()
-            scatter_list = (
-                collectives_object_test_list
-                if self.rank == src_rank
-                else [None for _ in collectives_object_test_list]
-            )
-            world_size = dist.get_world_size()
-            scatter_list = scatter_list[:world_size]
-            i = 0
-            while len(scatter_list) < world_size:
-                scatter_list.append(scatter_list[i])
-                i += 1
-
-            output_obj_list = [None]
-            dist.scatter_object_list(output_obj_list, scatter_list, src=src_rank)
-            self.assertEqual(
-                output_obj_list[0],
-                collectives_object_test_list[
-                    self.rank % len(collectives_object_test_list)
-                ],
-            )
-            # Ensure errors are raised upon incorrect arguments.
-            with self.assertRaisesRegex(
-                ValueError,
-                "Expected argument scatter_object_output_list to be a list of size at least 1.",
-            ):
-                dist.scatter_object_list([], scatter_list, src=src_rank)
 
         @require_backend_is_available(DistTestCases.backend_feature["gpu"])
         @skip_if_lt_x_gpu(2)
@@ -8682,118 +8819,6 @@ class DistributedTest:
                 base_model.parameters(), static_model.parameters(), strict=True
             ):
                 self.assertEqual(i, j)
-
-        @require_backend_is_available({"gloo"})
-        @skip_but_pass_in_sandcastle_if(
-            IS_MACOS or IS_WINDOWS,
-            "MacOS uses uv transport which does not have as robust error handling as tcp transport",
-        )
-        def test_monitored_barrier_gloo(self):
-            tensors = [torch.ones(10) * self.rank]
-            # Kick off some allreduce work on all ranks
-            for _ in range(10):
-                dist.all_reduce(torch.cat(tensors))
-            # Run monitored barrier and ensure it passes
-            timeout = timedelta(seconds=2)
-            dist.monitored_barrier(timeout=timeout)
-            # Check monitored_barrier success with wait_all_ranks=True
-            for _ in range(10):
-                dist.all_reduce(torch.cat(tensors))
-            dist.monitored_barrier(timeout=timeout, wait_all_ranks=True)
-            # All ranks besides 1 call into barrier, rank 0 should report failure
-            # while others report gloo error.
-            failed_rank = 1
-            src_rank = 0
-            if self.rank == src_rank:
-                with self.assertRaisesRegex(
-                    RuntimeError, f"Rank {failed_rank} failed to pass monitoredBarrier"
-                ):
-                    dist.monitored_barrier(timeout=timeout)
-            elif self.rank != failed_rank:
-                # Other ranks should not pass barrier since rank 0 failed.
-                err_regex = (
-                    f"Rank {self.rank} successfully reached monitoredBarrier,"
-                    f" but received errors while waiting for send/recv from rank"
-                    f" {src_rank}"
-                )
-                with self.assertRaisesRegex(RuntimeError, err_regex):
-                    dist.monitored_barrier(timeout=timeout)
-
-            # We need a barrier since otherwise failed_rank exits too early
-            # and cause a timeout.
-            self._barrier(timeout=30)
-
-        @require_backend_is_available({"gloo"})
-        def test_monitored_barrier_gloo_subgroup(self):
-            # Tests that monitored_barrier works as expected on non-default
-            # process groups.
-            failed_rank = 1
-            timeout = 0.1
-            subgroup = dist.new_group(ranks=[0, 1])
-
-            if self.rank == failed_rank:
-                return
-
-            if self.rank == 0:
-                with self.assertRaisesRegex(
-                    RuntimeError, f"Rank {failed_rank} failed to pass monitoredBarrier"
-                ):
-                    dist.monitored_barrier(subgroup, timeout)
-            else:
-                # Other ranks call into monitored_barrier, but this should be a
-                # noop because they are not part of the subgroup. Verify that
-                # there are no errors here.
-                dist.monitored_barrier(subgroup, timeout)
-
-        @require_backend_is_available({"gloo"})
-        def test_monitored_barrier_gloo_rank_0_timeout(self):
-            # tests error when rank 0 exhausts its given timeout.
-            process_group = dist.new_group(ranks=list(range(int(self.world_size))))
-            timeout = timedelta(seconds=0)
-            if self.rank == 0:
-                with self.assertRaisesRegex(
-                    RuntimeError, f"Rank {self.rank} timed out in monitoredBarrier"
-                ):
-                    process_group.monitored_barrier(timeout)
-
-        @require_backend_is_available({"gloo"})
-        @skip_if_small_worldsize
-        @skip_but_pass_in_sandcastle_if(
-            IS_MACOS or IS_WINDOWS,
-            "MacOS uses uv transport which does not have as robust error handling as tcp transport",
-        )
-        def test_monitored_barrier_failure_order(self):
-            # Ensure that the first (in sorted order) rank is reported when
-            # multiple ranks fail to pass the monitored_barrier.
-            # TODO(#54879): Provide ability to wait and report all failed ranks
-            expected_first_failed_rank = 2
-            timeout = timedelta(seconds=2)
-            src_rank = 0
-            if self.rank == src_rank:
-                with self.assertRaisesRegex(
-                    RuntimeError, f"Rank {expected_first_failed_rank}"
-                ):
-                    dist.monitored_barrier(timeout=timeout)
-            elif self.rank == 1:
-                err_regex = (
-                    f"Rank {self.rank} successfully reached monitoredBarrier,"
-                    f" but received errors while waiting for send/recv from rank"
-                    f" {src_rank}"
-                )
-                with self.assertRaisesRegex(RuntimeError, err_regex):
-                    dist.monitored_barrier(timeout=timeout)
-
-        @require_backend_is_available({"gloo"})
-        @skip_if_small_worldsize
-        def test_monitored_barrier_wait_all_ranks(self):
-            # Tests simple case where > 1 rank does not call into monitored
-            # barrier and verifies all ranks are reported by rank 0.
-            if self.rank == 0:
-                timeout = timedelta(seconds=0.1)
-                rank_str = ", ".join([str(i) for i in range(1, int(self.world_size))])
-                err_regex = f"Ranks {rank_str} failed to pass monitoredBarrier"
-                with self.assertRaisesRegex(RuntimeError, err_regex):
-                    dist.monitored_barrier(timeout=timeout, wait_all_ranks=True)
 
         @require_backend_is_available(DistTestCases.backend_feature["gpu"])
         @with_dist_debug_levels(levels=["INFO"])
@@ -8944,6 +8969,7 @@ class DistributedTest:
             # much faster than 30s, but this is to avoid flakiness.
             self._barrier(timeout=30)
 
+
         @skip_but_pass_in_sandcastle_if(
             BACKEND not in DistTestCases.backend_feature["ddp"],
             f"The {BACKEND} backend does not support DistributedDataParallel",
@@ -8996,6 +9022,7 @@ class DistributedTest:
                 else:
                     all_gather_calls = get_profiling_event("all_gather", prof)
                 self.assertEqual([], all_gather_calls)
+
 
         @skip_if_lt_x_gpu(2)
         @skip_but_pass_in_sandcastle_if(
@@ -9197,6 +9224,7 @@ class DistributedTest:
                 loss.backward()
             self.assertFalse(ddp.reducer._ddp_graph_static())
 
+
         @skip_if_lt_x_gpu(2)
         @skip_but_pass_in_sandcastle_if(
             BACKEND not in DistTestCases.backend_feature["ddp"],
@@ -9264,6 +9292,7 @@ class DistributedTest:
                 self._verify_buffers_equal(model_ddp, model_ddp_no_hook)
                 loss_hook.backward()
                 loss_no_hook.backward()
+
 
         @skip_if_lt_x_gpu(2)
         @skip_but_pass_in_sandcastle_if(
@@ -9493,7 +9522,7 @@ class DistributedTest:
             BACKEND not in DistTestCases.backend_feature["ddp"],
             f"The {BACKEND} backend does not support DistributedDataParallel",
         )
-        def test_ddp_update_process_group_new_group(self):
+        def test_ddp_update_process_group_new_group(self, device):
             self._run_ddp_update_process_group(new_pg=True)
 
         @skip_if_lt_x_gpu(4)
@@ -9502,7 +9531,7 @@ class DistributedTest:
             BACKEND not in DistTestCases.backend_feature["ddp"],
             f"The {BACKEND} backend does not support DistributedDataParallel",
         )
-        def test_ddp_update_process_group_default_group(self):
+        def test_ddp_update_process_group_default_group(self, device):
             self._run_ddp_update_process_group(new_pg=False)
 
         @skip_if_lt_x_gpu(4)
@@ -9511,7 +9540,7 @@ class DistributedTest:
             BACKEND not in DistTestCases.backend_feature["ddp"],
             f"The {BACKEND} backend does not support DistributedDataParallel",
         )
-        def test_ddp_update_process_group_grad_undefined(self):
+        def test_ddp_update_process_group_grad_undefined(self, device):
             class SimulateError(torch.autograd.Function):
                 @staticmethod
                 def forward(ctx, input):
@@ -9561,7 +9590,7 @@ class DistributedTest:
             BACKEND not in DistTestCases.backend_feature["ddp"],
             f"The {BACKEND} backend does not support DistributedDataParallel",
         )
-        def test_ddp_update_process_group_no_find_unused(self):
+        def test_ddp_update_process_group_no_find_unused(self, device):
             ddp = torch.nn.parallel.DistributedDataParallel(
                 torch.nn.Linear(10, 10).to(self.rank),
                 device_ids=[self.rank],
@@ -9611,6 +9640,7 @@ class DistributedTest:
                 for buf in bufs[1:]:
                     self.assertEqual(rank_0_buf, buf)
 
+
         @skip_if_lt_x_gpu(2)
         @skip_but_pass_in_sandcastle_if(
             BACKEND not in DistTestCases.backend_feature["ddp"],
@@ -9650,6 +9680,7 @@ class DistributedTest:
             buf_after = ddp.module.rank_local.detach().clone()
             # _sync_final_model must respect forward_sync_buffers=False.
             self.assertEqual(buf_before, buf_after)
+
 
         @skip_if_lt_x_gpu(2)
         @skip_but_pass_in_sandcastle_if(
@@ -9699,6 +9730,7 @@ class DistributedTest:
             dist.all_gather(bufs, model_ddp.module.frozen_coeff)
             if dist.get_world_size() > 1:
                 self.assertNotEqual(bufs[0], bufs[1])
+
 
         @skip_if_lt_x_gpu(2)
         @skip_but_pass_in_sandcastle_if(
@@ -9757,6 +9789,7 @@ class DistributedTest:
                     )
                 self.assertEqual(_count_broadcast_buffers_warnings(caught), 0)
 
+
         @skip_if_lt_x_gpu(2)
         @skip_but_pass_in_sandcastle_if(
             BACKEND != "nccl" and BACKEND != "gloo",
@@ -9810,6 +9843,7 @@ class DistributedTest:
                         )
 
             dist.barrier()
+
 
         @skip_if_lt_x_gpu(2)
         @skip_but_pass_in_sandcastle_if(
@@ -9979,6 +10013,7 @@ class DistributedTest:
                 ddp_model = torch.nn.parallel.DistributedDataParallel(
                     model, device_mesh=device_mesh
                 )
+
 
         @skip_if_lt_x_gpu(2)
         @require_world_size(2)
