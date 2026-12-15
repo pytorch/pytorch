@@ -13,7 +13,7 @@
 #  MKL_CDFT_LIBRARIES - list of libraries to add for the solvers
 
 # Do nothing if on ARM
-IF (CMAKE_SYSTEM_PROCESSOR STREQUAL "arm64")
+IF (CPU_AARCH64)
 RETURN()
 ENDIF()
 
