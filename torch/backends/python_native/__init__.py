@@ -279,6 +279,8 @@ class PythonNativeModule(PropModule):
     def enable_operations(self, *op_symbols: str):
         """Re-enable specific operations across all DSLs.
 
+        Names match registered op symbols exactly, as in ``disable_operations``.
+
         Args:
             *op_symbols (str): Names of operations to re-enable.
 
