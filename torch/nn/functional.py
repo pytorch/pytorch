@@ -40,6 +40,7 @@ from torch.overrides import (
     has_torch_function_unary,
     has_torch_function_variadic,
 )
+from torch.types import IntLikeType as _IntLikeType
 
 
 # Set visibility of the bound enums to this module
@@ -2922,20 +2923,23 @@ def _verify_batch_size(size: list[int]) -> None:
 
 
 @_jit_unused
-def _sizes_differ_for_warning(
-    target_size: _Sequence[int], input_size: _Sequence[int]
+def _symbolic_sizes_differ(
+    target_size: _Sequence[_IntLikeType], input_size: _Sequence[_IntLikeType]
 ) -> bool:
-    # Eager calls and FX tracing compare as on main; only compiling can see
-    # unbacked sizes.
-    if not torch.compiler.is_compiling() or not any(
-        isinstance(s, torch.SymInt) for s in (*target_size, *input_size)
-    ):
-        return target_size != input_size
-    if len(target_size) != len(input_size):
-        return True
+    # An unbacked dimension that can't be resolved doesn't trigger a warning,
+    # and doesn't stop the other dimensions from being checked.
     from torch.fx.experimental.symbolic_shapes import guard_or_false
 
-    return any(guard_or_false(s_t != s_i) for s_t, s_i in zip(target_size, input_size))
+    return len(target_size) != len(input_size) or any(
+        guard_or_false(s_t != s_i) for s_t, s_i in zip(target_size, input_size)
+    )
+
+
+def _sizes_differ_for_warning(target: Tensor, input: Tensor) -> bool:
+    if torch.jit.is_scripting():
+        return target.size() != input.size()
+    else:
+        return _symbolic_sizes_differ(target.size(), input.size())
 
 
 def batch_norm(
@@ -4183,11 +4187,7 @@ def smooth_l1_loss(
             reduction=reduction,
             beta=beta,
         )
-    if (
-        _sizes_differ_for_warning(target.size(), input.size())
-        if not torch.jit.is_scripting()
-        else target.size() != input.size()
-    ):
+    if _sizes_differ_for_warning(target, input):
         warnings.warn(
             f"Using a target size ({target.size()}) that is different to the input size ({input.size()}). "
             "This will likely lead to incorrect results due to broadcasting. "
@@ -4257,11 +4257,7 @@ def huber_loss(
             weight=weight,
         )
 
-    if (
-        _sizes_differ_for_warning(target.size(), input.size())
-        if not torch.jit.is_scripting()
-        else target.size() != input.size()
-    ):
+    if _sizes_differ_for_warning(target, input):
         warnings.warn(
             f"Using a target size ({target.size()}) that is different to the input size ({input.size()}). "
             "This will likely lead to incorrect results due to broadcasting. "
@@ -4347,11 +4343,7 @@ def l1_loss(
             reduction=reduction,
             weight=weight,
         )
-    if (
-        _sizes_differ_for_warning(target.size(), input.size())
-        if not torch.jit.is_scripting()
-        else target.size() != input.size()
-    ):
+    if _sizes_differ_for_warning(target, input):
         warnings.warn(
             f"Using a target size ({target.size()}) that is different to the input size ({input.size()}). "
             "This will likely lead to incorrect results due to broadcasting. "
@@ -4427,11 +4419,7 @@ def mse_loss(
             weight=weight,
         )
 
-    if (
-        _sizes_differ_for_warning(target.size(), input.size())
-        if not torch.jit.is_scripting()
-        else target.size() != input.size()
-    ):
+    if _sizes_differ_for_warning(target, input):
         warnings.warn(
             f"Using a target size ({target.size()}) that is different to the input size ({input.size()}). "
             "This will likely lead to incorrect results due to broadcasting. "

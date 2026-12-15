@@ -76,12 +76,7 @@ def _validate_and_get_batch_size(
             f"dimension, got sizes {batch_sizes} for the mapped dimension"
         )
 
-    if not torch.compiler.is_compiling():
-        if any(size != batch_sizes[0] for size in batch_sizes):
-            raise ValueError(mismatch_msg())
-        return batch_sizes[0]
-
-    # Traced sizes may be unbacked: defer what cannot be decided now.
+    # Sizes that decide the comparison raise the full message; unbacked ones defer.
     from torch.fx.experimental.symbolic_shapes import guard_or_true
 
     for size in batch_sizes[1:]:
