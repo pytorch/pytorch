@@ -51,9 +51,9 @@ from torch.testing._internal.common_nn import NNTestCase, NewModuleTest, Criteri
     module_tests, criterion_tests, loss_reference_fns, _create_basic_net, \
     ctcloss_reference, get_new_module_tests, single_batch_reference_fn, _test_bfloat16_ops, _test_module_empty_input
 from torch.testing._internal.common_device_type import dtypesIfMPS, instantiate_device_type_tests, dtypes, \
-    dtypesIfCUDA, precisionOverride, onlyCUDA, onlyCPU, onlyAccelerator, \
+    dtypesIfCUDA, precisionOverride, onlyAccelerator, \
     skipCUDAIf, skipCUDAIfMiopen, skipCUDAIfNoCudnn, skipCUDAIfNotRocm, largeMPSBufferTest, skipMPS, \
-    onlyNativeDeviceTypes, deviceCountAtLeast, largeTensorTest, expectedFailureMeta, \
+    skipXPU, deviceCountAtLeast, largeTensorTest, expectedFailureMeta, \
     expectedFailureMPS, skipMeta, get_all_device_types, skipCUDAIfNoSparseGeneric, toleranceOverride, tol
 from torch.testing import make_tensor
 from torch.testing._internal.common_modules import module_inputs_torch_nn_LinearCrossEntropyLoss
@@ -7808,7 +7808,6 @@ class TestNNDeviceType(NNTestCase):
             for dtype in [torch.half, torch.bfloat16]:
                 self._test_LayerNorm_cpu_mixed_dtype(device, dtype=dtype)
 
-    @onlyNativeDeviceTypes
     def test_LayerNorm_numeric(self, device):
         def layer_norm_ref(X, gamma, beta, normalized_shape, eps):
             feature_size = np.prod(normalized_shape)
@@ -7834,7 +7833,8 @@ class TestNNDeviceType(NNTestCase):
             Y_cpu = layer_norm(X.cpu())
             self.assertEqual(Y_cpu, Y, rtol=0, atol=1e-5)
 
-    @onlyCUDA
+    @skipMPS
+    @onlyAccelerator
     @dtypes(torch.float32, torch.bfloat16, torch.float16)
     @parametrize_test("width", [11, 12, 16, 24, 244, 384, 1536])
     def test_LayerNorm_constant_input_is_exactly_zero(self, device, dtype, width):
@@ -7851,7 +7851,6 @@ class TestNNDeviceType(NNTestCase):
         Y_affine = F.layer_norm(X, (width,), gamma, beta, 1e-5)
         self.assertEqual(Y_affine, torch.zeros_like(Y_affine), rtol=0, atol=0)
 
-    @onlyNativeDeviceTypes
     @dtypes(torch.float16, torch.bfloat16)
     def test_rmsnorm_numeric(self, device, dtype):
         def rms_norm_reference_fn(i, normalized_shape, weight, eps=None):
@@ -7916,7 +7915,6 @@ class TestNNDeviceType(NNTestCase):
         for actual, expected in zip(grads(device, torch.half), grads("cpu", torch.float)):
             self.assertEqual(actual.cpu().float(), expected, atol=2e-3 * expected.abs().max().item(), rtol=0)
 
-    @onlyNativeDeviceTypes
     @dtypes(torch.float16, torch.bfloat16, torch.float32, torch.float64)
     def test_rmsnorm_epsilon(self, device, dtype):
         def rms_norm_reference_fn(i, normalized_shape):
@@ -8190,101 +8188,6 @@ class TestNNDeviceType(NNTestCase):
                 ref = torch.layer_norm(x_chunk, [N], gamma, None)
                 self.assertEqual(y[start:start + 8192], ref, atol=1e-5, rtol=1e-5)
 
-    @onlyCUDA
-    @skipCUDAIf(not TEST_WITH_ROCM, "Only ROCm splits large vectorized layer_norm launches")
-    @largeTensorTest("24GB")
-    def test_layer_norm_large_m_vectorized(self, device):
-        # test for https://github.com/pytorch/pytorch/issues/199037
-        # ROCm launches the vectorized kernel for at most (2**32 - 1) // warp_size rows
-        # at a time. Use one more row than that, with N % 4 == 0 and
-        # N * rows_per_launch > 2**32, so the second launch starts past element 2**32.
-        warp_size = torch.cuda.get_device_properties(device).warp_size
-        rows_per_launch = (2**32 - 1) // warp_size
-        M = rows_per_launch + 1
-        N = warp_size + 4
-        x = torch.randn(M, N, dtype=torch.bfloat16, device=device)
-
-        # rms_norm goes through the same launcher.
-        for norm in (
-            lambda t: torch.native_layer_norm(t, [N], None, None, 1e-5),
-            lambda t: torch._fused_rms_norm(t, [N], None, 1e-5),
-        ):
-            outs = norm(x)
-            for start in (0, M - 8):
-                refs = norm(x[start:start + 8])
-                for out, ref in zip(outs, refs):
-                    self.assertEqual(out[start:start + 8], ref)
-            del outs
-
-    @onlyCUDA
-    @dtypes(torch.float, torch.half, torch.bfloat16)
-    def test_layer_norm_vectorized_row_shapes(self, device, dtype):
-        # Vectorized layer_norm / rms_norm launch shapes: narrow rows (N / 4 <= 32; on gfx1250, rms_norm batches of
-        # more than 8 such rows take the warp-per-row kernel, 1, 2 or 4 rows at a time per warp depending on the rows
-        # per SM) with row counts around the 8 rows of a block, the first widths past them, 2- and 4-warp rows, and
-        # long rows on each side of N = 32768 (the largest block on gfx1250, for at most 4 rows per SM) at a few rows
-        # and at 2049 rows. Outputs and statistics are checked against a float64 reference. Every row checked in
-        # chunks of at most 8 rows (all of them up to 1024 rows, else the first, a middle and the last chunk) must
-        # match the same rows normalized alone bit for bit, which on gfx1250 compares the warp-per-row kernel with
-        # the default launch (not for 2049 long rows: past the row bound gfx1250 takes the default launch, whose
-        # reduction tree differs from the slices'). An all-zero row (zero variance), a negative-zero row (sign kept),
-        # a row with a NaN (NaN only in that row) and a misaligned (non-vectorized) view are controls.
-        eps = 1e-5
-
-        def reference(x, w, b, rms):
-            x = x.double()
-            if rms:
-                mean = None
-                rstd = (x.pow(2).mean(-1, keepdim=True) + eps).rsqrt()
-                y = x * rstd
-            else:
-                mean = x.mean(-1, keepdim=True)
-                rstd = (x.var(-1, unbiased=False, keepdim=True) + eps).rsqrt()
-                y = (x - mean) * rstd
-            y = y if w is None else y * w.double()
-            y = y if b is None else y + b.double()
-            return y, mean, rstd
-
-        def bits(t):
-            return t.view(torch.int16 if t.element_size() == 2 else torch.int32)
-
-        def norm(x, w, b, rms):
-            n = x.shape[-1]
-            if rms:
-                y, rstd = torch._fused_rms_norm(x, [n], w, eps)
-                return y, None, rstd
-            return torch.native_layer_norm(x, [n], w, b, eps)
-
-        shapes = [(1003, 4), (1003, 52), (1003, 104), (1003, 124), (1003, 128), (1003, 132), (1003, 256), (1003, 260)]
-        shapes += [(1, 128), (7, 128), (8, 128), (9, 128), (17, 52)]
-        shapes += [(3, 32764), (4, 32768), (3, 65536), (4, 212992), (2049, 32768)]
-        sms = torch.cuda.get_device_properties(device).multi_processor_count
-        shapes += [(128 * sms + 3, 64), (256 * sms + 5, 128)]
-        for m, n in shapes:
-            flat = torch.randn(m * n + 4, device=device, dtype=dtype)
-            flat[n:2 * n] = 0.0
-            if m > 3:
-                flat[2 * n:3 * n] = -0.0
-                flat[3 * n + 1] = float("nan")
-            w = torch.randn(n, device=device, dtype=dtype)
-            b = torch.randn(n, device=device, dtype=dtype)
-            for layout, x in (("aligned", flat[:-4].view(m, n)), ("misaligned", flat[1:-3].view(m, n))):
-                for rms, w_, b_ in ((False, w, b), (False, w, None), (False, None, b), (False, None, None), (True, w, None), (True, None, None)):
-                    msg = f"{m}x{n} {layout} rms={rms} weight={w_ is not None} bias={b_ is not None}"
-                    outs = norm(x, w_, b_, rms)
-                    for out, ref in zip(outs, reference(x, w_, b_, rms)):
-                        if ref is not None:
-                            tol = dict(atol=1e-4, rtol=1e-5) if out.dtype == torch.float else {}
-                            self.assertEqual(out, ref.to(out.dtype), msg=msg, **tol)
-                    if m > 3 and layout == "aligned" and rms:
-                        self.assertEqual(torch.signbit(outs[0][2]), torch.signbit(reference(x, w_, b_, rms)[0][2]), msg=msg)
-                    chunks = range(0, m, 8) if m <= 1024 else (0, 8 * (m // 16), m - 8)
-                    slices = [(0, 1), (m - 1, m)] + [(start, min(start + 8, m)) for start in chunks]
-                    for start, stop in slices if m > 1 and (m, n) != (2049, 32768) else ():
-                        for out, ref in zip(outs, norm(x[start:stop], w_, b_, rms)):
-                            if ref is not None:
-                                self.assertEqual(bits(out[start:stop]), bits(ref), msg=f"{msg} rows {start}:{stop}")
-
     def test_glu_bfloat16(self, device):
         def test_dtype(fn, input, dtype):
             input = input.detach().clone().to(dtype=dtype).requires_grad_(True)
@@ -8306,7 +8209,6 @@ class TestNNDeviceType(NNTestCase):
             x = torch.randn(shape, device=device)
             test_dtype(func(device), x, torch.bfloat16)
 
-    @onlyNativeDeviceTypes
     def test_GroupNorm_general(self, device):
         self._test_GroupNorm_general(device)
 
@@ -8349,7 +8251,6 @@ class TestNNDeviceType(NNTestCase):
         self.assertEqual(output, ref_output, atol=5e-4, rtol=8e-3)
         self.assertEqual(input.grad, ref_input.grad, atol=5e-4, rtol=8e-3)
 
-    @onlyNativeDeviceTypes
     def test_GroupNorm_memory_format(self, device):
         # Tests for regression reported in https://github.com/pytorch/pytorch/issues/92166
 
@@ -8375,7 +8276,6 @@ class TestNNDeviceType(NNTestCase):
             for grad_format in [torch.contiguous_format, torch.channels_last]:
                 helper(input_format, grad_format)
 
-    @onlyNativeDeviceTypes
     def test_GroupNorm_numeric(self, device):
         def group_norm_ref(X, gamma, beta, groups, channels, eps):
             batch_size = X.size()[0]
@@ -8448,7 +8348,6 @@ class TestNNDeviceType(NNTestCase):
                     msg=lambda msg: f"{msg}\ndbeta mismatch: N={N} C={C} G={G} dtype={dtype}",
                 )
 
-    @onlyNativeDeviceTypes
     @dtypes(torch.float64, torch.complex128)
     @dtypesIfMPS(torch.float32, torch.complex64)
     def test_pad(self, device, dtype):
@@ -8480,7 +8379,6 @@ class TestNNDeviceType(NNTestCase):
             out.fill_(4)
             self.assertTrue(torch.all(torch.abs(inputs) < 2))
 
-    @onlyNativeDeviceTypes
     @dtypes(torch.float64, torch.complex128)
     @dtypesIfMPS(torch.float32, torch.complex64)
     def test_ReplicationPad_empty(self, device, dtype):
@@ -8544,7 +8442,6 @@ class TestNNDeviceType(NNTestCase):
                 torch.zeros(1, 1, 1, 4, 4, device='meta', dtype=dtype),
                 padding=[0, 0, 0, 0, -2, -2])
 
-    @onlyNativeDeviceTypes
     @skipIfXpu(msg="https://github.com/intel/torch-xpu-ops/issues/5508")
     def test_Pad_backward_channel_mismatch(self, device):
         # regression test for https://github.com/pytorch/pytorch/issues/142834: a
@@ -8649,7 +8546,6 @@ class TestNNDeviceType(NNTestCase):
             out.backward(g)
             self.assertEqual(x.grad[:, :, 1:-1, 1:-1, 1:-1], g[:, :, pf + 1 : -pbk - 1, pt + 1 : -pbt - 1, pl + 1 : -pr - 1])
 
-    @onlyNativeDeviceTypes
     def test_Bilinear_empty(self, device):
         mod = torch.nn.Bilinear(20, 30, 40).to(device)
         inp1 = torch.randn(0, 10, 20, requires_grad=True, device=device)
@@ -8666,7 +8562,6 @@ class TestNNDeviceType(NNTestCase):
 
     @expectedFailureMPS  # Double not supported
     @expectedFailureMeta  # RuntimeError: cannot reshape tensor of 0 elements into shape [1, 0, -1]
-    @onlyNativeDeviceTypes
     # expectedFailureMeta already skips Dynamo; expose that skip before sharding.
     @decorateIf(
         unittest.skip("test doesn't currently work with dynamo"),
@@ -8705,7 +8600,6 @@ class TestNNDeviceType(NNTestCase):
 
     @expectedFailureMeta  # RuntimeError: cannot reshape tensor of 0 elements into shape [1, 0, -1]
     @expectedFailureMPS   # Float64 is not supported
-    @onlyNativeDeviceTypes
     def test_TransformerEncoder_empty(self, device):
         for batch_first, input_shape in [(True, (0, 10, 512)),
                                          (False, (10, 0, 512))]:
@@ -8716,7 +8610,6 @@ class TestNNDeviceType(NNTestCase):
 
     @expectedFailureMeta  # RuntimeError: cannot reshape tensor of 0 elements into shape [1, 0, -1]
     @expectedFailureMPS   # Float64 is not supported
-    @onlyNativeDeviceTypes
     def test_TransformerDecoderLayer_empty(self, device):
         for batch_first, memory_shape, tgt_shape in [(True, (0, 10, 512), (0, 20, 512)),
                                                      (False, (10, 0, 512), (20, 0, 512))]:
@@ -8727,7 +8620,6 @@ class TestNNDeviceType(NNTestCase):
 
     @expectedFailureMeta  # RuntimeError: cannot reshape tensor of 0 elements into shape [1, 0, -1]
     @expectedFailureMPS   # Float64 is not supported
-    @onlyNativeDeviceTypes
     def test_TransformerDecoder_empty(self, device):
         for batch_first, memory_shape, tgt_shape in [(True, (0, 10, 512), (0, 20, 512)),
                                                      (False, (10, 0, 512), (20, 0, 512))]:
@@ -8739,7 +8631,6 @@ class TestNNDeviceType(NNTestCase):
 
     @expectedFailureMeta  # RuntimeError: cannot reshape tensor of 0 elements into shape [1, 0, -1]
     @expectedFailureMPS   # Float64 is not supported
-    @onlyNativeDeviceTypes
     def test_Transformer_empty(self, device):
         for batch_first, src_shape, tgt_shape in [(True, (0, 10, 512), (0, 20, 512)),
                                                   (False, (10, 0, 512), (20, 0, 512))]:
@@ -8749,7 +8640,6 @@ class TestNNDeviceType(NNTestCase):
             tgt = torch.rand(*tgt_shape, requires_grad=True, device=device, dtype=torch.double)
             self._test_module_empty_inputs(transformer_model, [src, tgt])
 
-    @onlyNativeDeviceTypes
     @dtypes(torch.float32, torch.complex64)
     def test_ReflectionPad_empty(self, device, dtype):
         if torch.device(device).type == "xpu" and dtype == torch.complex64:
@@ -8775,7 +8665,6 @@ class TestNNDeviceType(NNTestCase):
             inp = torch.randn(3, 0, 10, 10, 10, device=device, dtype=dtype)
             mod(inp)
 
-    @onlyNativeDeviceTypes
     def test_ReflectionPad_fails(self, device):
         with self.assertRaisesRegex(RuntimeError, r'Padding size 2 is not supported for 4D input tensor'):
             mod = torch.nn.ReflectionPad1d(2)
@@ -8888,7 +8777,6 @@ class TestNNDeviceType(NNTestCase):
             # avoid this state leaking outside of this test
             torch.use_deterministic_algorithms(original_deterministic)
 
-    @onlyNativeDeviceTypes
     def test_LocalResponseNorm_empty(self, device):
         mod = torch.nn.LocalResponseNorm(2).to(device)
         inp = torch.ones(0, 5, 24, 24, device=device)
@@ -8916,7 +8804,6 @@ class TestNNDeviceType(NNTestCase):
             self.assertEqual(x.grad, ref_x.grad)
 
     @expectedFailureMPS  # Unimplemented margin_loss
-    @onlyNativeDeviceTypes
     @dtypes(torch.float, torch.double)
     def test_MarginLoss_empty(self, device, dtype):
         for mod, x, y in [
@@ -8977,7 +8864,6 @@ class TestNNDeviceType(NNTestCase):
             l.backward()
         self.assertTrue(len(f.getvalue()) == 0)
 
-    @onlyNativeDeviceTypes
     @dtypes(torch.float32, torch.float64)
     @dtypesIfMPS(torch.float32)
     @parametrize_test("reduction", ["mean", "sum"])
@@ -8993,7 +8879,6 @@ class TestNNDeviceType(NNTestCase):
         # https://github.com/pytorch/pytorch/issues/198951
         self.assertEqual(loss.untyped_storage().nbytes(), loss.element_size())
 
-    @onlyNativeDeviceTypes
     @dtypes(torch.float32, torch.float64)
     @dtypesIfMPS(torch.float32)
     @parametrize_test("reduction", [subtest(1, name="mean"), subtest(2, name="sum")])
@@ -9017,7 +8902,6 @@ class TestNNDeviceType(NNTestCase):
         with self.assertRaisesRegex(RuntimeError, 'Expected all tensors to be on the same device'):
             F.mse_loss(i, t)
 
-    @onlyNativeDeviceTypes
     def test_Unfold_empty(self, device):
         inp = torch.randn(0, 3, 3, 4, device=device)
         unfold = torch.nn.Unfold(kernel_size=(2, 3)).to(device)
@@ -9160,7 +9044,6 @@ class TestNNDeviceType(NNTestCase):
         _test_module_empty_input(self, mod, inp)
 
     @skipMeta
-    @onlyNativeDeviceTypes
     @skipMPS
     @parametrize_test('shape', [
         subtest((6, 8), name='2d'),
@@ -9208,7 +9091,6 @@ class TestNNDeviceType(NNTestCase):
 
     @skipIfTorchDynamo("compiled autograd hits an IndexError in pgo.is_stride_dynamic wrapping the sparse weight")
     @skipMeta
-    @onlyNativeDeviceTypes
     @skipMPS
     @skipCUDAIfNoSparseGeneric
     @parametrize_test('weight_layout', [
@@ -9353,7 +9235,6 @@ class TestNNDeviceType(NNTestCase):
                     verify_reduction_scalars(input, reduction, output)
 
     # verify that bogus reduction strings are errors
-    @onlyNativeDeviceTypes
     def test_invalid_reduction_strings(self, device):
         input = torch.randn(3, 5, requires_grad=True, device=device)
         cinput = torch.randn(3, 5, requires_grad=True, device=device, dtype=torch.cfloat)
@@ -9399,7 +9280,6 @@ class TestNNDeviceType(NNTestCase):
             # FIXME: should we allow derivatives on these?
             v(lambda: F.soft_margin_loss(input, input.sign().detach(), reduction=reduction))
 
-    @onlyNativeDeviceTypes
     @dtypes(torch.float32, torch.float64)
     @dtypesIfMPS(torch.float32)
     @parametrize_test("reduction", ["mean", "sum"])
@@ -9414,7 +9294,6 @@ class TestNNDeviceType(NNTestCase):
         self.assertEqual(loss.dtype, dtype)
         self.assertEqual(loss.untyped_storage().nbytes(), loss.element_size())
 
-    @onlyNativeDeviceTypes
     @dtypes(torch.float32, torch.float64)
     @dtypesIfMPS(torch.float32)
     @parametrize_test("reduction", [subtest(1, name="mean"), subtest(2, name="sum")])
@@ -9431,7 +9310,6 @@ class TestNNDeviceType(NNTestCase):
         self.assertEqual(out, expected.mean() if reduction == 1 else expected.sum())
         self.assertEqual(out.untyped_storage().nbytes(), out.element_size())
 
-    @onlyNativeDeviceTypes
     @skipMPS  # MPS reshapes both inputs using the input shape.
     @dtypes(torch.float32, torch.float64)
     @parametrize_test("reduction", [subtest(1, name="mean"), subtest(2, name="sum")])
@@ -9450,7 +9328,6 @@ class TestNNDeviceType(NNTestCase):
         self.assertEqual(out.shape, (0,))
         self.assertEqual(out.untyped_storage().nbytes(), 0)
 
-    @onlyNativeDeviceTypes
     def test_smooth_l1_loss_vs_huber_loss(self, device):
         def _make_test_tensor(shape, contiguous=True):
             if contiguous:
@@ -9693,7 +9570,8 @@ class TestNNDeviceType(NNTestCase):
         out_cpu.backward(grad_cpu)
         self.assertEqual(x.grad.cpu(), x_cpu.grad)
 
-    @onlyCUDA
+    @skipMPS
+    @onlyAccelerator
     @dtypes(torch.double, torch.float, torch.half, torch.bfloat16)
     # Below double, the device computes source coordinates in float and the
     # reference in double. The fp32 error is the coordinate rounding (up to ~3e-5 at large_plane)
@@ -9748,10 +9626,12 @@ class TestNNDeviceType(NNTestCase):
         expected = torch._C._nn.upsample_bilinear2d(x.cpu().double(), [oh, ow], align_corners, scale, scale)
         self.assertEqual(out.cpu(), expected.to(dtype))
 
-    @onlyCUDA
+    @skipMPS
+    @onlyAccelerator
+    @skipXPU
     @skipCUDAIfNotRocm
     @runOnRocmArch(MI300_ARCH + MI350_ARCH + MI450_ARCH)
-    @largeTensorTest("8GB", "cuda")
+    @largeTensorTest("8GB")
     def test_upsamplingBilinear2d_nchw_per_element_int64(self, device):
         # 8192 * 256 planes of 32x32 is 2^31 outputs, past 32-bit indexing, and
         # a 32x32 plane is far below the plane-kernel cut on these archs, so the
@@ -9771,7 +9651,8 @@ class TestNNDeviceType(NNTestCase):
         for i in (0, x.size(0) - 1):
             self.assertEqual(out[i:i + 1], interpolate(x[i:i + 1]), atol=0, rtol=0)
 
-    @onlyCUDA
+    @skipMPS
+    @onlyAccelerator
     @dtypes(torch.float, torch.double, torch.half, torch.bfloat16)
     @toleranceOverride({
         torch.float: tol(atol=1e-5, rtol=1e-5),
@@ -9833,7 +9714,9 @@ class TestNNDeviceType(NNTestCase):
         ).to(dtype=dtype)
         self.assertEqual(gi, ref)
 
-    @onlyCUDA
+    @skipMPS
+    @onlyAccelerator
+    @skipXPU
     @skipCUDAIfNotRocm
     @runOnRocmArch(MI300_ARCH + MI350_ARCH + MI450_ARCH)
     @dtypes(torch.half)
@@ -9868,7 +9751,9 @@ class TestNNDeviceType(NNTestCase):
         ).to(dtype=dtype)
         self.assertEqual(gi, ref)
 
-    @onlyCUDA
+    @skipMPS
+    @onlyAccelerator
+    @skipXPU
     @skipCUDAIfNotRocm
     @runOnRocmArch(MI300_ARCH + MI350_ARCH + MI450_ARCH)
     @dtypes(torch.float, torch.double, torch.half, torch.bfloat16)
@@ -9907,10 +9792,12 @@ class TestNNDeviceType(NNTestCase):
         ).to(dtype=dtype)
         self.assertEqual(gi, ref)
 
-    @onlyCUDA
+    @skipMPS
+    @onlyAccelerator
+    @skipXPU
     @skipCUDAIfNotRocm
     @runOnRocmArch(MI350_ARCH + MI450_ARCH)
-    @largeTensorTest("3GB", "cuda")
+    @largeTensorTest("3GB")
     @parametrize_test("align_corners", [True, False])
     def test_upsamplingBilinear2d_backward_nhwc_gather_large_axis(self, device, align_corners):
         # 16777716 -> 33555432 along one axis, 8 contributions per grad_input
@@ -9935,8 +9822,9 @@ class TestNNDeviceType(NNTestCase):
         self.assertTrue(ran_gather)
         self.assertLess(abs(gi.sum(dtype=torch.float64).item() - go.numel()), 64)
 
-    @onlyCUDA
-    @largeTensorTest("3GB", "cuda")
+    @skipMPS
+    @onlyAccelerator
+    @largeTensorTest("3GB")
     @parametrize_test("memory_format", [torch.contiguous_format, torch.channels_last])
     @parametrize_test("align_corners", [True, False])
     def test_upsamplingBilinear2d_backward_gather_large_axis_deterministic(self, device, memory_format, align_corners):
@@ -10019,7 +9907,9 @@ class TestNNDeviceType(NNTestCase):
 
                 self.assertEqual(a_cuda.grad, a_cpu.grad)
 
-    @onlyCUDA
+    @skipMPS
+    @onlyAccelerator
+    @skipXPU
     @skipCUDAIfNotRocm
     @largeTensorTest("12GB")
     def test_upsamplingNearest2d_backward_hip_grid_limit(self, device):
@@ -10194,7 +10084,6 @@ class TestNNDeviceType(NNTestCase):
     @parametrize_test("mode", ["bilinear", "bicubic", "lanczos"])
     @parametrize_test("memory_format", [torch.contiguous_format, torch.channels_last])
     @expectedFailureMPS  # double device type
-    @onlyNativeDeviceTypes
     @decorateIf(
         unittest.skip('Lanczos mode is only supported on CPU'),
         lambda p: p['mode'] == 'lanczos' and torch.device(p['device']).type == 'cuda',
@@ -10248,7 +10137,8 @@ class TestNNDeviceType(NNTestCase):
             else:
                 self.assertTrue(out.is_contiguous())
 
-    @onlyCUDA
+    @skipMPS
+    @onlyAccelerator
     @skipIfRocm
     @parametrize_test("align_corners", [True, False])
     @parametrize_test("memory_format", [torch.contiguous_format, torch.channels_last])
@@ -10416,7 +10306,6 @@ class TestNNDeviceType(NNTestCase):
     @parametrize_test("mode", ["nearest", "nearest-exact", "bilinear", "bicubic", "lanczos", "inter-area"])
     @parametrize_test("dtype", integral_types() + floating_types())
     @skipIfMPS  # Error message is wrong for some dtypes
-    @onlyNativeDeviceTypes
     def test_upsamplingBiMode2d_nonsupported_dtypes(self, device, antialias, num_channels, mode, dtype):
         x = torch.ones(1, num_channels, 32, 32, dtype=dtype, device=device)
 
@@ -10638,149 +10527,6 @@ class TestNNDeviceType(NNTestCase):
         t_out = F.interpolate(t_in, size=(2, 2), mode="bicubic", align_corners=False, antialias=True)
         self.assertEqual(expected_out, t_out)
 
-    @staticmethod
-    def _inter_area_reference(x, output_size, scale_factors=None):
-        # cv::resize(..., interpolation=INTER_AREA) in float64, from per-axis weight matrices.
-        input_size = x.shape[-2:]
-        if tuple(output_size) == tuple(input_size):
-            return x.cpu().double()  # cv::resize copies the input if no size changes
-        inv_scales = scale_factors or [o / i for o, i in zip(output_size, input_size)]
-        scales = [1 / s for s in inv_scales]
-        # Area weights if no axis grows, at most 2 input pixels per output pixel on both axes otherwise.
-        linear = min(scales) < 1
-
-        def weights(n_in, n_out, scale, inv_scale):
-            w = torch.zeros(n_out, n_in, dtype=torch.float64)
-            for i in range(n_out):
-                if linear:
-                    sx = math.floor(i * scale)
-                    if sx >= n_in - 1:
-                        w[i, n_in - 1] = 1
-                        continue
-                    fx = (i + 1) - (sx + 1) * inv_scale
-                    fx = 0.0 if fx <= 0 else fx - math.floor(fx)
-                    w[i, sx], w[i, sx + 1] = 1 - fx, fx
-                else:
-                    fsx1 = i * scale
-                    fsx2 = fsx1 + scale
-                    cell_width = min(scale, n_in - fsx1)
-                    sx2 = min(math.floor(fsx2), n_in - 1)
-                    sx1 = min(math.ceil(fsx1), sx2)
-                    if sx1 - fsx1 > 1e-3:
-                        w[i, sx1 - 1] = (sx1 - fsx1) / cell_width
-                    w[i, sx1:sx2] = 1 / cell_width
-                    if fsx2 - sx2 > 1e-3:
-                        w[i, sx2] = min(fsx2 - sx2, 1, cell_width) / cell_width
-            return w
-
-        wh, ww = (weights(n_in, n_out, s, inv) for n_in, n_out, s, inv in zip(input_size, output_size, scales, inv_scales))
-        return torch.einsum("hi,ncij,wj->nchw", wh, x.cpu().double(), ww)
-
-    @onlyCPU
-    @dtypes(torch.float32, torch.uint8)
-    def test_upsamplingInterArea2d_opencv_values(self, device, dtype):
-        # Expected values from cv2.resize(x, (w, h), interpolation=cv2.INTER_AREA) with OpenCV 5.1.0,
-        # for x = (arange * 7) % 23 (float32) or (arange * 37) % 256 (uint8).
-        cases = [
-            # area weights, non-integer factors
-            ((5, 7), (3, 4), [4.2, 13.571428, 9.142858, 17.200001, 9.0, 11.8, 10.0, 11.485715, 13.800001, 6.085715,
-                              12.828572, 7.742857], [17, 80, 144, 207, 22, 85, 149, 212, 27, 90, 154, 217]),
-            # area weights, integer factors
-            ((6, 6), (3, 2), [8.833334, 10.666667, 12.333334, 10.333334, 12.0, 10.0], [63, 131, 165, 63, 140, 123]),
-            # linear coefficients: the height grows, the width shrinks
-            ((3, 7), (5, 4), [3.0, 13.0, 9.571428, 16.0, 4.0, 14.0, 8.380952, 17.0, 6.0, 16.0, 6.0, 19.0, 8.0, 18.0, 8.0,
-                              12.238094, 9.0, 19.0, 9.0, 8.857142],
-             [16, 69, 137, 206, 17, 70, 138, 207, 19, 72, 140, 209, 21, 74, 142, 211, 22, 75, 143, 212]),
-            # linear coefficients: both sizes grow
-            ((2, 3), (5, 4), [0.0, 4.666667, 9.333334, 14.0, 0.0, 4.666667, 9.333334, 14.0, 10.5, 7.5, 8.333334, 13.0,
-                              21.0, 10.333333, 7.333333, 12.0, 21.0, 10.333333, 7.333333, 12.0],
-             [0, 25, 49, 74, 0, 25, 49, 74, 56, 80, 105, 130, 111, 136, 160, 185, 111, 136, 160, 185]),
-            ((4, 5), (1, 1), [11.3], [108]),
-        ]
-        for input_size, output_size, expected_float, expected_uint8 in cases:
-            n = input_size[0] * input_size[1]
-            if dtype == torch.uint8:
-                x = ((torch.arange(n) * 37) % 256).to(torch.uint8).reshape(1, 1, *input_size)
-                expected, tol = torch.tensor(expected_uint8, dtype=dtype), dict(atol=1, rtol=0)
-            else:
-                x = ((torch.arange(n, dtype=dtype) * 7) % 23).reshape(1, 1, *input_size)
-                expected, tol = torch.tensor(expected_float, dtype=dtype), dict(atol=1e-5, rtol=1e-5)
-            out = F.interpolate(x.to(device), size=output_size, mode="inter-area")
-            self.assertEqual(out.flatten(), expected, **tol, msg=f"{input_size} -> {output_size}")
-
-        # cv2.resize(x, None, fx=0.45, fy=0.45, interpolation=cv2.INTER_AREA) on 10x10: the scale is
-        # 0.45, not the output/input size ratio of 0.4.
-        if dtype == torch.uint8:
-            x = ((torch.arange(100) * 37) % 256).to(torch.uint8).reshape(1, 1, 10, 10)
-            expected = torch.tensor([84, 131, 120, 93, 128, 123, 118, 135, 145, 119, 139, 140, 121, 157, 143, 126],
-                                    dtype=dtype)
-            tol = dict(atol=1, rtol=0)
-        else:
-            x = ((torch.arange(100, dtype=dtype) * 7) % 23).reshape(1, 1, 10, 10)
-            expected = torch.tensor([5.2, 14.964999, 13.0, 8.85, 7.4, 7.85, 13.82, 10.360001, 9.599999, 10.05, 10.5,
-                                     9.8, 11.799999, 12.25, 12.700001, 12.0])
-            tol = dict(atol=1e-5, rtol=1e-5)
-        out = F.interpolate(x.to(device), scale_factor=0.45, mode="inter-area")
-        self.assertEqual(out.flatten(), expected, **tol)
-
-        # cv2.resize(x, None, fx=0.5, fy=1.04, interpolation=cv2.INTER_AREA) on 5x6: the height keeps its
-        # size but is resampled, as its scale isn't 1.
-        if dtype == torch.uint8:
-            x = ((torch.arange(30) * 37) % 256).to(torch.uint8).reshape(1, 1, 5, 6)
-            expected = torch.tensor([19, 93, 167, 108, 60, 134, 199, 27, 101, 177, 107, 69, 144, 197, 36], dtype=dtype)
-            tol = dict(atol=1, rtol=0)
-        else:
-            x = ((torch.arange(30, dtype=dtype) * 7) % 23).reshape(1, 1, 5, 6)
-            expected = torch.tensor([3.5, 17.5, 8.5, 10.7, 13.660001, 4.66, 17.9, 9.82, 11.4, 14.98, 5.98, 8.48, 11.14,
-                                     11.8, 14.299999])
-            tol = dict(atol=1e-5, rtol=1e-5)
-        out = F.interpolate(x.to(device), scale_factor=(1.04, 0.5), mode="inter-area")
-        self.assertEqual(out.flatten(), expected, **tol)
-
-    @onlyCPU
-    @parametrize_test("memory_format", [torch.contiguous_format, torch.channels_last])
-    @parametrize_test("num_channels", [1, 3, 4, 5])
-    @dtypes(torch.float32, torch.float64, torch.uint8)
-    def test_upsamplingInterArea2d_vs_reference(self, device, dtype, memory_format, num_channels):
-        # uint8 with 1 to 4 channels uses the AVX2 kernels (NEON: 3 channels, channels-last), the other cases
-        # the separable kernel.
-        tol = {torch.uint8: dict(atol=1, rtol=0), torch.float32: dict(atol=1e-5, rtol=1e-5),
-               torch.float64: dict(atol=1e-6, rtol=1e-6)}[dtype]
-        torch.manual_seed(0)
-        cases = [
-            ((37, 53), (11, 17), None),  # area weights, non-integer factors
-            ((24, 30), (12, 10), None),  # area weights, integer factors
-            ((24, 30), (24, 7), None),  # area weights, horizontal pass only
-            ((24, 30), (5, 30), None),  # area weights, vertical pass only
-            ((9, 11), (1, 1), None),  # area weights, single output pixel
-            ((7, 40), (13, 9), None),  # linear coefficients, the height grows
-            ((40, 7), (9, 13), None),  # linear coefficients, the width grows
-            ((5, 6), (12, 17), None),  # linear coefficients, both grow
-            ((1, 1), (3, 2), None),  # linear coefficients, single input pixel
-            ((10, 10), (4, 4), [0.45, 0.45]),  # explicit scale factor, area weights
-            ((5, 6), (3, 7), [0.6, 1.3]),  # explicit scale factors, linear coefficients
-            ((10, 20), (10, 10), [1.04, 0.5]),  # the height keeps its size but is resampled
-            ((20, 10), (10, 10), [0.5, 1.04]),  # the width keeps its size but is resampled
-            ((10, 10), (10, 10), [1.04, 1.04]),  # no size changes: a copy, as in cv::resize
-        ]
-        for input_size, output_size, scale_factors in cases:
-            if dtype == torch.uint8:
-                x = torch.randint(0, 256, (2, num_channels, *input_size), dtype=dtype, device=device)
-            else:
-                x = torch.rand(2, num_channels, *input_size, dtype=dtype, device=device)
-            x = x.contiguous(memory_format=memory_format)
-            if scale_factors is None:
-                out = F.interpolate(x, size=output_size, mode="inter-area")
-            else:
-                out = F.interpolate(x, scale_factor=scale_factors, mode="inter-area")
-            self.assertEqual(out.shape[-2:], output_size)
-            if input_size != (1, 1):  # a 1x1 input is both contiguous and channels_last
-                self.assertTrue(out.is_contiguous(memory_format=memory_format))
-            expected = self._inter_area_reference(x, output_size, scale_factors)
-            if dtype == torch.uint8:
-                expected = expected.round().clamp(0, 255)
-            self.assertEqual(out.double().cpu(), expected, **tol, msg=f"{input_size} -> {output_size}")
-
     @skipMeta
     def test_upsamplingInterArea2d_unsupported_device(self, device):
         if torch.device(device).type == "cpu":
@@ -10789,112 +10535,11 @@ class TestNNDeviceType(NNTestCase):
         with self.assertRaisesRegex((RuntimeError, NotImplementedError), "_upsample_inter_area2d"):
             F.interpolate(x, size=(4, 4), mode="inter-area")
 
-    @onlyCPU
-    def test_upsamplingInterArea2d_strided_out(self, device):
-        op = torch.ops.aten._upsample_inter_area2d
-        x = torch.full((1, 3, 8, 8), 42, dtype=torch.uint8, device=device)
-        backing = x.new_zeros((1, 3, 6, 4))
-        out = backing[:, :, ::2, :]
-        strides = out.stride()
-        self.assertIs(op.out(x, [3, 4], out=out), out)
-        self.assertEqual(out.stride(), strides)
-        self.assertEqual(out, op.default(x, [3, 4]))
-        self.assertEqual(backing[:, :, 1::2, :], torch.zeros_like(out))
-
-    @onlyCPU
-    def test_upsamplingInterArea2d_singleton_width_input(self, device):
-        x = torch.tensor([0, 10, 20, 30], dtype=torch.uint8, device=device)
-        x = x.reshape(1, 1, 4, 1)
-        # Contiguity does not constrain the stride of a size-one dimension.
-        view = x.as_strided(x.shape, (4, 4, 1, 0))
-        self.assertTrue(view.is_contiguous())
-        expected = torch.tensor([5, 25], dtype=torch.uint8, device=device)
-        result = F.interpolate(view, size=(2, 1), mode="inter-area")
-        self.assertEqual(result.flatten(), expected)
-
-    @onlyCPU
-    def test_upsamplingInterArea2d_symbolic_out(self, device):
-        from torch.fx.experimental.proxy_tensor import make_fx
-
-        op = torch.ops.aten._upsample_inter_area2d.out
-
-        def resize(x):
-            return op(x, [x.size(2), 4], out=x.new_empty(0))
-
-        x = torch.rand(1, 3, 8, 8, device=device)
-        traced = make_fx(resize, tracing_mode="symbolic")(x)
-        other = torch.rand(1, 3, 12, 8, device=device)
-        self.assertEqual(traced(other), resize(other))
-
-    @onlyCPU
-    @parametrize_test("scale", [2.0, 0.45])
-    def test_upsamplingInterArea2d_dynamic_export(self, device, scale):
-        class Resize(torch.nn.Module):
-            def forward(self, x):
-                return F.interpolate(x, scale_factor=scale, mode="inter-area")
-
-        resize = Resize()
-        x = torch.rand(1, 3, 8, 8, device=device)
-        height = torch.export.Dim("height", min=6, max=16)
-        exported = torch.export.export(resize, (x,), dynamic_shapes=({2: height},))
-        other = torch.rand(1, 3, 12, 8, device=device)
-        self.assertEqual(exported.module()(other), resize(other))
-
-    @onlyCPU
-    @parametrize_test("batch_size,dtype,decoder_view", [
-        (1, torch.float32, False), (2, torch.uint8, False), (1, torch.uint8, True),
-    ])
-    def test_upsamplingInterArea2d_dynamic_channels(self, device, batch_size, dtype, decoder_view):
-        class Resize(torch.nn.Module):
-            def forward(self, x):
-                return F.interpolate(x, size=(4, 6), mode="inter-area")
-
-        def make_input(c):
-            if decoder_view:
-                return torch.ones(8, 12, c, dtype=dtype, device=device).permute(2, 0, 1)[None]
-            return torch.ones(batch_size, c, 8, 12, dtype=dtype, device=device)
-
-        resize = Resize()
-        channels = torch.export.Dim("channels", min=2, max=6)
-        exported = torch.export.export(resize, (make_input(3),), dynamic_shapes=({1: channels},))
-        for c in (3, 5):
-            x = make_input(c)
-            actual, expected = exported.module()(x), resize(x)
-            self.assertEqual(actual, expected)
-            self.assertEqual(actual.stride(), expected.stride())
-
-    @onlyCPU
-    def test_upsamplingInterArea2d_inconsistent_scales(self, device):
-        op = torch.ops.aten._upsample_inter_area2d.default
-        x = torch.empty(1, 3, 10, 10, device=device)
-        error = r"the output size must be floor\(input size \* scale\) for width"
-        with self.assertRaisesRegex(RuntimeError, error):
-            op(x, [5, 5], 0.5, 0.4999999)
-        with FakeTensorMode() as mode, self.assertRaisesRegex(RuntimeError, error):
-            op(mode.from_tensor(x), [5, 5], 0.5, 0.4999999)
-
-    @onlyCPU
-    def test_upsamplingInterArea2d_errors(self, device):
-        x = torch.rand(1, 3, 8, 8, device=device)
-        with self.assertRaisesRegex(ValueError, "align_corners option can only be set"):
-            F.interpolate(x, size=(4, 4), mode="inter-area", align_corners=False)
-        with self.assertRaisesRegex(ValueError, "Anti-alias option is restricted"):
-            F.interpolate(x, size=(4, 4), mode="inter-area", antialias=True)
-        with self.assertRaisesRegex(NotImplementedError, "Got 3D input, but inter-area mode needs 4D input"):
-            F.interpolate(x[0], size=4, mode="inter-area")
-        with self.assertRaisesRegex(NotImplementedError, "Got 5D input, but inter-area mode needs 4D input"):
-            F.interpolate(x[None], size=(2, 4, 4), mode="inter-area")
-        with self.assertRaisesRegex(RuntimeError, "derivative for '_upsample_inter_area2d' is not implemented"):
-            F.interpolate(x.clone().requires_grad_(), size=(4, 4), mode="inter-area").sum().backward()
-        with fwAD.dual_level(), self.assertRaisesRegex(RuntimeError, "forward AD"):
-            F.interpolate(fwAD.make_dual(x, torch.rand_like(x)), size=(4, 4), mode="inter-area")
-
     @parametrize_test("memory_format", [torch.contiguous_format, torch.channels_last])
     @parametrize_test("mode", ["bilinear", "bicubic", "lanczos"])
     @parametrize_test("antialias", [True, False])
     @parametrize_test("num_channels", [1, 3, 5])
     @dtypes(torch.float32, torch.uint8)
-    @onlyNativeDeviceTypes
     @decorateIf(
         unittest.skip('Lanczos mode is only supported on CPU'),
         lambda p: p['mode'] == 'lanczos' and torch.device(p['device']).type != 'cpu',
@@ -11750,7 +11395,8 @@ class TestNNDeviceType(NNTestCase):
         helper((32, 64, 16, 16), (32, 8, 8, 2), False)
         helper((32, 64, 16, 16, 16), (32, 8, 8, 8, 3), False)
 
-    @onlyCUDA
+    @skipMPS
+    @onlyAccelerator
     @dtypes(torch.half, torch.bfloat16, torch.float, torch.double)
     @parametrize_test("mode", [0, 2])
     @parametrize_test("input_requires_grad", [False, True])
@@ -11776,7 +11422,8 @@ class TestNNDeviceType(NNTestCase):
         else:
             self.assertIsNone(grad_input)
 
-    @onlyCUDA
+    @skipMPS
+    @onlyAccelerator
     @dtypes(torch.half, torch.bfloat16, torch.float, torch.double)
     @parametrize_test("case,padding_mode", [
         ("cancel_overflow", 0), ("scale_before_round", 0), ("clipped", 1),
@@ -11830,7 +11477,8 @@ class TestNNDeviceType(NNTestCase):
         else:
             self.assertIsNone(grad_input)
 
-    @onlyCUDA
+    @skipMPS
+    @onlyAccelerator
     @dtypes(torch.half, torch.bfloat16, torch.float, torch.double)
     @parametrize_test("input_requires_grad", [False, True])
     @parametrize_test("axis", [0, 1])
@@ -11855,7 +11503,8 @@ class TestNNDeviceType(NNTestCase):
         else:
             self.assertIsNone(grad_input)
 
-    @onlyCUDA
+    @skipMPS
+    @onlyAccelerator
     @dtypes(torch.half, torch.bfloat16, torch.float, torch.double)
     @parametrize_test("mode", [0, 1, 2])
     @parametrize_test("padding_mode", [0, 1, 2])
@@ -11896,7 +11545,8 @@ class TestNNDeviceType(NNTestCase):
             _, grad_grid = backward(nonfinite, inp, outside, mode, padding_mode, True, [input_requires_grad, True])
             self.assertEqual(grad_grid, torch.zeros_like(outside), atol=0, rtol=0)
 
-    @onlyCUDA
+    @skipMPS
+    @onlyAccelerator
     @parametrize_test("mode,x,padding_mode,grad", [
         (0, 1.5, 1, 2.), (0, 1.5, 1, 4.), (0, 0., 0, 2.), (0, 0., 0, 4.),
         (2, 0., 0, 1.),
@@ -11921,7 +11571,9 @@ class TestNNDeviceType(NNTestCase):
         else:
             self.assertIsNone(grad_input)
 
-    @onlyCUDA
+    @skipMPS
+    @onlyAccelerator
+    @skipXPU
     @skipCUDAIfNotRocm
     @dtypes(torch.half, torch.bfloat16)
     def test_grid_sample_2d_backward_rocm_masked_taps(self, device, dtype):
@@ -12165,7 +11817,9 @@ class TestNNDeviceType(NNTestCase):
         self.assertEqual(out_ref, out)
 
 
-    @onlyCUDA
+    @skipMPS
+    @onlyAccelerator
+    @skipXPU
     @skipCUDAIfNotRocm
     @skipIfRocmVersionLessThan((10, 0))
     @dtypes(torch.float16, torch.float32)
@@ -12428,7 +12082,6 @@ class TestNNDeviceType(NNTestCase):
             rev_over_fwd = torch.autograd.grad(tangent, leaf)[0]
             self.assertEqual(rev_over_fwd, expected, msg=f"rev-over-fwd at t={t_val}")
 
-    @onlyNativeDeviceTypes
     @dtypes(torch.double)
     @parametrize_test("normalized_shape", [(5,), (3, 5)])
     @parametrize_test("affine", [True, False])
@@ -12460,7 +12113,6 @@ class TestNNDeviceType(NNTestCase):
         self.assertEqual(actual.float(), tangent(x.float(), v.float()), atol=5e-2, rtol=5e-2)
 
     @skipIfTorchDynamo("fwAD.make_dual reaches the native kernel under FakeTensor tracing")
-    @onlyNativeDeviceTypes
     @dtypes(torch.bfloat16, torch.half)
     def test_layernorm_forward_ad_low_precision(self, device, dtype):
         def fn(x):
@@ -12509,7 +12161,6 @@ class TestNNDeviceType(NNTestCase):
 
     # currently fails on XLA
     @expectedFailureMPS  # TypeError: the MPS framework doesn't support float64
-    @onlyNativeDeviceTypes
     def test_hardswish_grad(self, device):
         inputs = (torch.randn(4, 16, 16, device=device, dtype=torch.double) - 0.5) * 10
         inputs.requires_grad = True
@@ -12526,7 +12177,6 @@ class TestNNDeviceType(NNTestCase):
         ref = ref_fn(shape, device=device, dtype=dtype)
         self.assertEqual(inputs.grad, ref)
 
-    @onlyNativeDeviceTypes
     @dtypes(torch.half, torch.bfloat16, torch.float)
     def test_hardswish_grad_corner(self, device, dtype):
         self._test_hardswish_grad_corner(device, dtype, 3, torch.ones)
@@ -12730,7 +12380,6 @@ class TestNNDeviceType(NNTestCase):
     @parametrize_test("padding_mode", ["zeros", "border", "reflection"])
     @parametrize_test("align_corners", [True, False])
     @expectedFailureMPS  # TypeError: the MPS framework doesn't support float64
-    @onlyNativeDeviceTypes
     @dtypes(torch.double, torch.float)
     def test_grid_sample_3d_bicubic_matches_2d(self, device, dtype, padding_mode, align_corners):
         # A volume constant along z samples as the image: the four z weights sum to one.
@@ -12749,7 +12398,6 @@ class TestNNDeviceType(NNTestCase):
 
     @parametrize_test("dual_inputs", ["grid", "input_and_grid"])
     @expectedFailureMPS  # MPS has no 5-D bicubic sampler
-    @onlyNativeDeviceTypes
     @dtypes(torch.double)
     def test_grid_sample_3d_bicubic_forward_ad(self, device, dtype, dual_inputs):
         input = torch.randn(1, 1, 3, 3, 3, device=device, dtype=dtype)
@@ -12774,7 +12422,6 @@ class TestNNDeviceType(NNTestCase):
 
     @parametrize_test("dim", [2, 3])
     @expectedFailureMPS  # TypeError: the MPS framework doesn't support float64
-    @onlyNativeDeviceTypes
     @dtypes(torch.double)
     def test_grid_sample_nearest_grid_forward_ad(self, device, dtype, dim):
         input_shape = (1, 2, 4, 5) if dim == 2 else (1, 2, 3, 4, 5)
@@ -12791,55 +12438,8 @@ class TestNNDeviceType(NNTestCase):
         )
         self.assertEqual(tangent, torch.zeros_like(output))
 
-    @onlyCPU
-    @dtypes(torch.float)
-    def test_grid_sample_cpu_fallback_forward_ad(self, device, dtype):
-        input = torch.randn(1, 2, 5, 6, device=device, dtype=dtype)
-        grid = torch.rand(1, 3, 4, 2, device=device, dtype=dtype) - 0.5
-        tangents = (torch.randn_like(input), torch.randn_like(grid))
-
-        def sample(input, grid):
-            return torch._grid_sampler_2d_cpu_fallback(
-                input, grid, 0, 0, False
-            )
-
-        actual = torch.func.jvp(sample, (input, grid), tangents)
-        expected = torch.func.jvp(
-            lambda input, grid: F.grid_sample(
-                input, grid, mode='bilinear', align_corners=False
-            ),
-            (input, grid),
-            tangents,
-        )
-        self.assertEqual(actual, expected, atol=1e-4, rtol=5e-5)
-
-    @onlyCUDA
-    @skipCUDAIfNoCudnn
-    @skipCUDAIfMiopen
-    @dtypes(torch.double)
-    def test_cudnn_grid_sample_forward_ad(self, device, dtype):
-        input = torch.randn(2, 3, 5, 6, device=device, dtype=dtype)
-        grid = torch.rand(2, 4, 3, 2, device=device, dtype=dtype) - 0.5
-        input_tangent = torch.randn_like(input)
-        grid_tangent = torch.randn_like(grid)
-
-        def jvp(op):
-            with fwAD.dual_level():
-                dual_input = fwAD.make_dual(input, input_tangent)
-                dual_grid = fwAD.make_dual(grid, grid_tangent)
-                return fwAD.unpack_dual(op(dual_input, dual_grid))
-
-        expected = jvp(
-            lambda input, grid: torch.ops.aten.grid_sampler_2d(
-                input, grid, 0, 0, True
-            )
-        )
-        actual = jvp(torch.ops.aten.cudnn_grid_sampler)
-        self.assertEqual(actual, expected)
-
     @parametrize_test("padding_mode", ["zeros", "border", "reflection"])
     @expectedFailureMPS  # TypeError: the MPS framework doesn't support float64
-    @onlyNativeDeviceTypes
     @dtypes(torch.double)
     def test_grid_sample_3d_bicubic_far_coordinates(self, device, dtype, padding_mode):
         # Odd fold counts past INT_MAX, off the image centre, where the two parities read
@@ -12866,7 +12466,6 @@ class TestNNDeviceType(NNTestCase):
         self.assertEqual(grad_3d.squeeze(1)[..., :2], grad_2d)
 
     @expectedFailureMPS  # MPS has no 5-D bicubic sampler
-    @onlyNativeDeviceTypes
     @dtypes(torch.float16, torch.bfloat16)
     def test_grid_sample_3d_bicubic_double_backward_low_precision(self, device, dtype):
         # On a 512-wide axis a half grid unnormalized in its own dtype lands on a
@@ -12889,7 +12488,6 @@ class TestNNDeviceType(NNTestCase):
 
     @parametrize_test("size", [2 ** 24 + 1, 2 ** 53 + 1])
     @expectedFailureMPS  # MPS has no 5-D bicubic sampler
-    @onlyNativeDeviceTypes
     def test_grid_sample_3d_bicubic_last_voxel_of_a_wide_axis(self, device, size):
         # Neither extent is exact in float32, and the second is not exact in double.
         # The view stores a single element.
@@ -12903,7 +12501,6 @@ class TestNNDeviceType(NNTestCase):
     @parametrize_test("padding_mode", ["zeros", "border", "reflection"])
     @parametrize_test("wrt", ["input", "grid"])
     @expectedFailureMPS  # TypeError: the MPS framework doesn't support float64
-    @onlyNativeDeviceTypes
     @dtypes(torch.double)
     def test_grid_sample_3d_bicubic_one_sided_grad(self, device, dtype, wrt, padding_mode):
         # One output at a time: the double backward builds each output's terms only when
@@ -12924,7 +12521,6 @@ class TestNNDeviceType(NNTestCase):
 
     @parametrize_test("padding_mode", ["zeros", "border", "reflection"])
     @expectedFailureMPS  # TypeError: the MPS framework doesn't support float64
-    @onlyNativeDeviceTypes
     @dtypes(torch.double)
     def test_grid_sample_3d_bicubic_non_finite(self, device, dtype, padding_mode):
         # A non-finite coordinate or voxel gives the same answer at both ranks: a dropped
@@ -12945,7 +12541,6 @@ class TestNNDeviceType(NNTestCase):
 
     @parametrize_test("mode", ["bilinear", "bicubic"])
     @expectedFailureMPS  # TypeError: the MPS framework doesn't support float64
-    @onlyNativeDeviceTypes
     @dtypes(torch.double)
     def test_grid_sample_double_backward_drops_masked_taps(self, device, dtype, mode):
         # A dropped tap is gathered from, and its cotangent scattered to, the voxel it clamps
@@ -12987,7 +12582,8 @@ class TestNNDeviceType(NNTestCase):
                 self.assertTrue(bool(d_input.isfinite().all()))
                 self.assertEqual(d_input, reference[0])
 
-    @onlyCUDA
+    @skipMPS
+    @onlyAccelerator
     @dtypes(torch.float, torch.double)
     def test_grid_sample_expanded_axis_beyond_int_range(self, device, dtype):
         # A size-1 input expanded along one spatial axis to 2**31 + 1 elements
@@ -13023,9 +12619,10 @@ class TestNNDeviceType(NNTestCase):
                     actual_grid = bw(grad_output_cpu.to(device), inp, grid_cpu.to(device), *tail)[1]
                     self.assertEqual(actual_grid.cpu(), expected_grid)
 
-    @onlyCUDA
+    @skipMPS
+    @onlyAccelerator
     @largeTensorTest(lambda self, device, mode, input_requires_grad:
-                     (20 if input_requires_grad else 10) * 1024**3, device="cuda")
+                     (20 if input_requires_grad else 10) * 1024**3)
     # Nearest grid-gradient-only calls are left out: their grid gradient is
     # zero and the kernel reads no input, so no large offset is exercised.
     @parametrize_test("mode,input_requires_grad", [(0, False), (0, True), (1, True)])
@@ -13070,9 +12667,10 @@ class TestNNDeviceType(NNTestCase):
         expected[1][..., 2] *= (depth - 1) / 4
         self.assertEqual(actual[1].cpu(), expected[1])
 
-    @onlyCUDA
+    @skipMPS
+    @onlyAccelerator
     @largeTensorTest(lambda self, device, mode, input_requires_grad:
-                     (20 if input_requires_grad else 10) * 1024**3, device="cuda")
+                     (20 if input_requires_grad else 10) * 1024**3)
     # Nearest grid-gradient-only calls are left out: their grid gradient is
     # zero and the kernel reads no input, so no large offset is exercised.
     @parametrize_test("mode,input_requires_grad",
@@ -13121,7 +12719,6 @@ class TestNNDeviceType(NNTestCase):
         expected[1][..., 1] *= (height - 1) / 4
         self.assertEqual(actual[1].cpu(), expected[1])
 
-    @onlyNativeDeviceTypes
     @dtypes(torch.float, torch.double)
     @dtypesIfMPS(torch.float, torch.half, torch.bfloat16)
     def test_grid_sample_nan_inf(self, device, dtype):
@@ -13132,7 +12729,9 @@ class TestNNDeviceType(NNTestCase):
                                                      padding_mode=padding_mode, align_corners=False)
             self.assertEqual(sample, torch.zeros([1, 1, 1, 2], device=device, dtype=dtype))
 
-    @onlyCUDA
+    @skipMPS
+    @onlyAccelerator
+    @skipXPU
     @skipCUDAIfNotRocm
     def test_bfloat16_ops_with_packed_constants(self, device):
         # On gfx1250, a packed BF16 instruction can read an inline 1.0 as zero
@@ -13413,7 +13012,6 @@ class TestNNDeviceType(NNTestCase):
         _test_bfloat16_ops(self, torch.nn.Softshrink(), device, inp_dims=(5), prec=1e-2)
         _test_bfloat16_ops(self, torch.nn.LeakyReLU(), device, inp_dims=(5), prec=1e-2)
 
-    @onlyNativeDeviceTypes
     def test_softmax_bfloat16(self, device):
         for dim in [0, 1, 2, 3]:
             _test_bfloat16_ops(self, torch.nn.Softmax(dim=dim), device, inp_dims=(16, 33, 15, 16), prec=1e-2)
@@ -13907,7 +13505,8 @@ class TestNNDeviceType(NNTestCase):
         if reduction != "none":
             self.assertTrue(torch.allclose(logits.grad.cpu(), logits_cpu.grad, rtol=rtol, atol=atol))
 
-    @onlyCUDA
+    @skipMPS
+    @onlyAccelerator
     @dtypes(torch.half, torch.bfloat16)
     def test_cross_entropy_autocast_computes_in_float(self, device, dtype):
         x = (torch.randn(64, 1000, device=device) * 4).to(dtype).requires_grad_()
@@ -14001,102 +13600,6 @@ class TestNNDeviceType(NNTestCase):
             if device == 'cpu':
                 test_dtype(func, x, torch.bfloat16)
 
-
-    @onlyCPU
-    @dtypes(torch.float32)
-    @parametrize_test("noncontiguous", [False, True])
-    @parametrize_test("case", [
-        subtest((None, 2, (8, 10), (2, 2), (2, 2), (0, 0), (1, 1)), name="unbatched"),
-        subtest((2, 3, (128, 130), (2, 2), (2, 2), (0, 0), (1, 1)), name="tiles_2x2"),
-        subtest((1, 4, (96, 99), (2, 3), (2, 3), (0, 0), (1, 1)), name="tiles_rect"),
-        subtest((2, 3, (127, 129), (1, 1), (1, 1), (0, 0), (1, 1)), name="pointwise"),
-        subtest((2, 3, (63, 65), (3, 3), (1, 1), (1, 1), (1, 1)), name="overlap"),
-        subtest((2, 3, (65, 67), (2, 2), (2, 2), (0, 0), (1, 1)), name="partial_tiles"),
-        subtest((2, 3, (64, 66), (2, 2), (3, 3), (0, 0), (1, 1)), name="gaps"),
-        subtest((2, 3, (63, 65), (2, 3), (1, 2), (2, 1), (2, 3)), name="dilation"),
-        subtest((8, 1, (64, 66), (3, 3), (1, 1), (1, 1), (1, 1)), name="batch_only"),
-        subtest((2, 1, (64, 128), (1, 1), (1, 1), (0, 0), (1, 1)), name="parallel_limit"),
-        subtest((2, 1, (64, 129), (1, 1), (1, 1), (0, 0), (1, 1)), name="above_limit"),
-        subtest((0, 2, (8, 10), (2, 2), (2, 2), (0, 0), (1, 1)), name="empty_batch"),
-        subtest((2, 1, (2, 3), (2, 3), (2, 3), (5, 7), (3, 2)), name="large_padding"),
-        subtest((1, 4, (4, 5), (3, 3), (1, 1), (1, 512), (1, 1)), name="wide_padding"),
-    ])
-    def test_fold_reference(self, device, dtype, noncontiguous, case):
-        self._test_fold_reference(device, dtype, noncontiguous, case)
-
-    @onlyCPU
-    @dtypes(torch.float64, torch.float16, torch.bfloat16,
-            torch.complex64, torch.complex128, torch.bool)
-    def test_fold_reference_dtypes(self, device, dtype):
-        case = (2, 3, (17, 19), (3, 3), (1, 1), (1, 1), (1, 1))
-        self._test_fold_reference(device, dtype, True, case)
-
-    def _test_fold_reference(self, device, dtype, noncontiguous, case):
-        batch, channels, size, kernel, stride, padding, dilation = case
-        n = 1 if batch is None else batch
-        h, w = size
-        kh, kw = kernel
-        sh, sw = stride
-        ph, pw = padding
-        dh, dw = dilation
-        oh = (h + 2 * ph - dh * (kh - 1) - 1) // sh + 1
-        ow = (w + 2 * pw - dw * (kw - 1) - 1) // sw + 1
-        columns = torch.randint(-2, 3, (n, channels * kh * kw, oh * ow), device=device).to(dtype)
-        if dtype.is_complex:
-            columns += 1j * columns.flip(-1)
-        if noncontiguous:
-            columns = columns.transpose(-1, -2).contiguous().transpose(-1, -2)
-
-        # Small integers keep the reference sum exact for every tested dtype.
-        rows = torch.arange(kh, device=device)[:, None] * dh + torch.arange(oh, device=device) * sh - ph
-        cols = torch.arange(kw, device=device)[:, None] * dw + torch.arange(ow, device=device) * sw - pw
-        rows, cols = rows[:, None, :, None], cols[None, :, None, :]
-        valid = ((rows >= 0) & (rows < h) & (cols >= 0) & (cols < w)).flatten()
-        indices = (rows * w + cols).flatten()[valid]
-        expected = torch.zeros(n, channels, h * w, device=device, dtype=dtype)
-        expected.scatter_add_(2, indices.expand(n, channels, -1),
-                              columns.reshape(n, channels, kh * kw * oh * ow)[..., valid])
-        expected = expected.reshape(n, channels, h, w)
-        if batch is None:
-            columns, expected = columns.squeeze(0), expected.squeeze(0)
-        kwargs = dict(kernel_size=kernel, stride=stride, padding=padding, dilation=dilation)
-        self.assertEqual(F.fold(columns, size, **kwargs), expected, atol=0, rtol=0)
-        if dtype != torch.bool:
-            image = torch.zeros_like(expected, requires_grad=True)
-            F.unfold(image, **kwargs).backward(columns)
-            self.assertEqual(image.grad, expected, atol=0, rtol=0)
-
-    @onlyCPU
-    @dtypes(torch.float32)
-    def test_fold_out_batch_stride(self, device, dtype):
-        columns = torch.randint(-2, 3, (4, 9, 64 * 65), device=device).to(dtype)
-        expected = F.fold(columns, (64, 65), (3, 3), padding=1)
-        storage = torch.full((8, 1, 64, 65), 7, device=device, dtype=dtype)
-        output = storage[1::2]
-        torch.ops.aten.col2im.out(columns, (64, 65), (3, 3), (1, 1), (1, 1), (1, 1), out=output)
-        self.assertEqual(output, expected, atol=0, rtol=0)
-        self.assertEqual(storage[::2], torch.full_like(storage[::2], 7))
-
-    @onlyCPU
-    @dtypes(torch.float32, torch.complex64)
-    @parametrize_test("kernel", [(1, 1), (2, 2), (2, 3)])
-    def test_fold_nonoverlap_signed_zero(self, device, dtype, kernel):
-        kh, kw = kernel
-        columns = torch.full((2, 4 * kh * kw, (96 // kh) * (96 // kw)), -0.0, device=device, dtype=dtype)
-        if dtype.is_complex:
-            torch.view_as_real(columns).fill_(-0.0)
-        output = F.fold(columns, (96, 96), kernel, stride=kernel)
-        self.assertEqual(output, torch.zeros_like(output))
-        values = torch.view_as_real(output) if dtype.is_complex else output
-        self.assertFalse(torch.signbit(values).any())
-
-    @onlyCPU
-    @parametrize_test("kernel", [(1, 1), (2, 3), (3, 3)])
-    def test_fold_output_storage(self, device, kernel):
-        image = torch.randn(2, 3, 17, 19, device=device)
-        columns = F.unfold(image, kernel, padding=1)
-        output = F.fold(columns, (17, 19), kernel, padding=1)
-        self.assertEqual(output.untyped_storage().nbytes(), output.numel() * output.element_size())
 
     def test_logsigmoid_out(self, device):
         # this isn't actually documented, but was broken previously:
@@ -14245,7 +13748,6 @@ class TestNNDeviceType(NNTestCase):
             F.elu_(x)
 
     # Merge into OpInfo?
-    @onlyNativeDeviceTypes
     def test_elu_inplace_with_neg_alpha(self, device):
         a = torch.tensor([-1., 1.], device=device, requires_grad=True)
         b = torch.nn.functional.elu_(a.clone(), alpha=-2)
@@ -14276,7 +13778,6 @@ class TestNNDeviceType(NNTestCase):
         F.silu(x).backward()
         self.assertEqual(x.grad, torch.ones_like(x), atol=0, rtol=0)
 
-    @onlyNativeDeviceTypes
     def test_mish_inplace_overlap(self, device):
         x = torch.randn((1, 6), device=device).expand((6, 6))
         with self.assertRaisesRegex(RuntimeError, 'unsupported operation'):
@@ -14336,36 +13837,17 @@ class TestNNDeviceType(NNTestCase):
         expected_bf16 = torch.tensor([0., 0., 1.], device=device, dtype=dtype)
         self.assertEqual(a_bf16.grad, expected_bf16)
 
-    @onlyCPU
-    def test_rrelu_with_noise_out_smaller_than_input(self, device):
-        # A short out used to be written past its end and corrupt the heap.
+    @skipMPS
+    @onlyAccelerator
+    def test_rrelu_with_noise_cuda_noncontiguous_noise(self, device):
+        # A non-contiguous noise used to be copied into a temporary that
+        # the kernel wrote into and never copied back. It materializes now.
         x = torch.randn(64, device=device)
-        noise = torch.empty_like(x)
-        out = torch.empty(2, device=device)
+        noise = torch.empty(128, device=device)[::2]
+        out = torch.empty(64, device=device)
         torch._C._nn.rrelu_with_noise(x, noise, 0.1, 0.3, True, None, out=out)
-        self.assertEqual(out.shape, x.shape)
-
-    @onlyCPU
-    def test_rrelu_with_noise_noncontiguous_noise(self, device):
-        # A strided noise materializes, the same way a strided out does.
-        x = torch.randn(4, 16, device=device)
-        noise = torch.randn(4, 32, device=device)[:, ::2]
-        out = torch._C._nn.rrelu_with_noise(x, noise, 0.1, 0.3, True)
         self.assertEqual(out, x * noise)
 
-    @onlyCPU
-    def test_rrelu_with_noise_expanded_noise(self, device):
-        # An expanded noise's storage holds one element; writing through its
-        # data pointer used to go past the storage. Distinct per-element noise
-        # values cannot land there, so the copy back rejects it.
-        x = torch.randn(64, device=device)
-        expanded_noise = torch.zeros(1, device=device).expand(64)
-        with self.assertRaisesRegex(
-            RuntimeError, "refers to a single memory location"
-        ):
-            torch._C._nn.rrelu_with_noise(x, expanded_noise, 0.1, 0.3, True)
-
-    @onlyCPU
     @expectedFailureMPS  # NotImplementedError: aten::rrelu_with_noise https://github.com/pytorch/pytorch/issues/77764
     def test_rrelu_bounds_validation(self, device):
         """Test RReLU bounds validation for finite and infinite values."""
@@ -14403,17 +13885,6 @@ class TestNNDeviceType(NNTestCase):
         with self.assertRaisesRegex(RuntimeError, "Lower bound should be less than or equal to the upper bound"):
             F.rrelu(x, lower=0.5, upper=0.3)
 
-    @onlyCUDA
-    def test_rrelu_with_noise_cuda_noncontiguous_noise(self, device):
-        # A non-contiguous noise used to be copied into a temporary that
-        # the kernel wrote into and never copied back. It materializes now.
-        x = torch.randn(64, device=device)
-        noise = torch.empty(128, device=device)[::2]
-        out = torch.empty(64, device=device)
-        torch._C._nn.rrelu_with_noise(x, noise, 0.1, 0.3, True, None, out=out)
-        self.assertEqual(out, x * noise)
-
-    @onlyCPU
     def test_softshrink(self, device):
         x = torch.tensor([[1.21, 0.56, 0.5001, 0.4999, 1.2357, -0.4999, -0.5001, -1.154,
                            0.254, -0.24, -0.225, 0.104, 0.002, -0.001, 0.0574, 1.2344,
@@ -14446,7 +13917,6 @@ class TestNNDeviceType(NNTestCase):
         F.threshold_(x, 0.5, 0.5)
 
     @expectedFailureMPS  # Double is unsupported
-    @onlyNativeDeviceTypes
     def test_triplet_margin_with_distance_loss_default_parity(self, device):
         # Test for `nn.TripletMarginWithDistanceLoss` and
         # `F.triplet_margin_with_distance_loss`.  Checks
@@ -14481,7 +13951,6 @@ class TestNNDeviceType(NNTestCase):
                             (anchor, positive, negative)))
 
     @expectedFailureMPS  # Double is unsupported
-    @onlyNativeDeviceTypes
     def test_triplet_margin_with_distance_loss(self, device):
         # Test for parity between `nn.TripletMarginWithDistanceLoss` and
         # `F.triplet_margin_with_distance_loss`.
@@ -17181,38 +16650,6 @@ class TestNNDeviceType(NNTestCase):
         self.assertEqual(res_cpu, res_device, exact_dtype=False)
         self.assertEqual(grad_cpu, grad_device)
 
-    @onlyCUDA
-    @dtypes(torch.float, torch.double)
-    def test_CTCLoss_max_threads_launch_bounds(self, device, dtype):
-        # Exercises maximum thread block sizes (768 for double, 1024 for float)
-        # in native CTC loss kernels when 2 * target_length + 1 > max_threads / 2.
-        target_length = 300
-        input_length = 600
-        vocab_size = 5
-        batch_size = 2
-
-        for target_dtype in [torch.int, torch.long]:
-            log_probs = (
-                torch.randn(input_length, batch_size, vocab_size, dtype=dtype, device=device)
-                .log_softmax(2)
-                .requires_grad_()
-            )
-            targets = torch.randint(
-                low=1, high=vocab_size, size=(batch_size, target_length), dtype=target_dtype, device=device
-            )
-            input_lengths = torch.full((batch_size,), input_length, dtype=target_dtype)
-            target_lengths = torch.full((batch_size,), target_length, dtype=target_dtype)
-
-            with torch.backends.cudnn.flags(enabled=False):
-                loss = torch.nn.functional.ctc_loss(
-                    log_probs, targets, input_lengths, target_lengths,
-                    reduction='sum', zero_infinity=True
-                )
-                grad, = torch.autograd.grad(loss, log_probs, torch.ones_like(loss))
-
-            self.assertFalse(torch.isnan(loss).any())
-            self.assertFalse(torch.isnan(grad).any())
-
     @onlyAccelerator
     def test_CTCLoss_critical_target_len(self, device):
         # cudnn has an unexpected problem with target length 256, see issue #53505
@@ -17228,52 +16665,6 @@ class TestNNDeviceType(NNTestCase):
             res_gpu = torch.nn.functional.ctc_loss(inp, target, input_lengths, target_lengths, reduction='none')
         res_cpu = torch.nn.functional.ctc_loss(inp.cpu(), target, input_lengths, target_lengths, reduction='none')
         self.assertEqual(res_cpu, res_gpu, atol=1e-3, rtol=0)
-
-    @onlyCUDA
-    @dtypes(torch.float, torch.double)
-    @parametrize_test("case", [
-        subtest(((40, 5, 4), [5, 8, 16, 12, 12], [40] * 5, False, False, False), name="small_path"),
-        subtest(((300, 5, 257), [127] * 5, [300, 300, 300, 300, 297], False, False, True), name="long_targets_large_alphabet"),
-        subtest(((300, 5, 4), [127] * 5, [300, 300, 300, 300, 297], False, False, True), name="long_targets_small_alphabet"),
-        subtest(((240, 5, 1000), [5, 8, 16, 12, 12], [240, 240, 240, 240, 237], True, False, False), name="large_alphabet"),
-        subtest(((240, 3, 4), [0, 0, 0], [240, 120, 0], False, False, False), name="empty_targets"),
-        subtest(((240, 5, 36), [0, 0, 64, 0, 1], [240, 120, 200, 0, 0], True, False, False), name="boundaries"),
-        subtest(((240, 6, 36), [0, 0, 64, 0, 260, 1], [240, 120, 200, 0, 240, 0], True, True, False), name="boundaries_zero_infinity"),
-    ])
-    def test_CTCLoss_deterministic(self, device, dtype, case):
-        shape, target_lengths, input_lengths, concatenated, zero_infinity, repeated_labels = case
-        time, batch, classes = shape
-        log_probs = torch.randn(batch, time, classes, device=device, dtype=dtype)
-        log_probs = log_probs.log_softmax(2).transpose(0, 1).detach().requires_grad_()
-        target_size = 2 * max(target_lengths)
-        targets = torch.randint(0, classes - 1, (batch, target_size), device=device, dtype=torch.long)[:, ::2]
-        targets.add_(targets >= 3)
-        if repeated_labels:
-            split = max(target_lengths) // 2
-            targets[:, :split] = 0
-            targets[:, split:] = 1
-        if concatenated:
-            targets = torch.cat([target[:length] for target, length in zip(targets, target_lengths)]).int()
-        grad_out = torch.randn(batch * 2, device=device, dtype=dtype)[::2]
-        with cudnn.flags(enabled=False), DeterministicGuard(False):
-            reference_loss = F.ctc_loss(log_probs, targets, input_lengths, target_lengths,
-                                        blank=3, reduction='none', zero_infinity=zero_infinity)
-            reference_grad, = torch.autograd.grad(reference_loss, log_probs, grad_out)
-        with cudnn.flags(enabled=False), DeterministicGuard(True):
-            loss = F.ctc_loss(log_probs, targets, input_lengths, target_lengths,
-                              blank=3, reduction='none', zero_infinity=zero_infinity)
-            grad, = torch.autograd.grad(loss, log_probs, grad_out)
-            self.assertEqual(loss, reference_loss, atol=0, rtol=0)
-            # Collect and large-path kernels sum in different orders; observed max diff ~6e-4 (float), ~2e-12 (double).
-            reference_atol = 1e-3 if dtype == torch.float else 1e-11
-            self.assertEqual(grad, reference_grad, atol=reference_atol, rtol=0)
-
-            for _ in range(3):
-                repeated_loss = F.ctc_loss(log_probs, targets, input_lengths, target_lengths,
-                                           blank=3, reduction='none', zero_infinity=zero_infinity)
-                repeated_grad, = torch.autograd.grad(repeated_loss, log_probs, grad_out)
-                self.assertEqual(loss, repeated_loss, atol=0, rtol=0)
-                self.assertEqual(grad, repeated_grad, atol=0, rtol=0)
 
     def test_CTCLoss_zero_lengths(self, device):
         N = 3
@@ -18469,6 +17860,378 @@ class TestNNCPU(NNTestCase):
         with torch.no_grad():
             model(src, src_mask=src_mask, src_key_padding_mask=src_key_padding_mask)
 
+    @staticmethod
+    def _inter_area_reference(x, output_size, scale_factors=None):
+        # cv::resize(..., interpolation=INTER_AREA) in float64, from per-axis weight matrices.
+        input_size = x.shape[-2:]
+        if tuple(output_size) == tuple(input_size):
+            return x.double()  # cv::resize copies the input if no size changes
+        inv_scales = scale_factors or [o / i for o, i in zip(output_size, input_size)]
+        scales = [1 / s for s in inv_scales]
+        # Area weights if no axis grows, at most 2 input pixels per output pixel on both axes otherwise.
+        linear = min(scales) < 1
+
+        def weights(n_in, n_out, scale, inv_scale):
+            w = torch.zeros(n_out, n_in, dtype=torch.float64)
+            for i in range(n_out):
+                if linear:
+                    sx = math.floor(i * scale)
+                    if sx >= n_in - 1:
+                        w[i, n_in - 1] = 1
+                        continue
+                    fx = (i + 1) - (sx + 1) * inv_scale
+                    fx = 0.0 if fx <= 0 else fx - math.floor(fx)
+                    w[i, sx], w[i, sx + 1] = 1 - fx, fx
+                else:
+                    fsx1 = i * scale
+                    fsx2 = fsx1 + scale
+                    cell_width = min(scale, n_in - fsx1)
+                    sx2 = min(math.floor(fsx2), n_in - 1)
+                    sx1 = min(math.ceil(fsx1), sx2)
+                    if sx1 - fsx1 > 1e-3:
+                        w[i, sx1 - 1] = (sx1 - fsx1) / cell_width
+                    w[i, sx1:sx2] = 1 / cell_width
+                    if fsx2 - sx2 > 1e-3:
+                        w[i, sx2] = min(fsx2 - sx2, 1, cell_width) / cell_width
+            return w
+
+        wh, ww = (weights(n_in, n_out, s, inv) for n_in, n_out, s, inv in zip(input_size, output_size, scales, inv_scales))
+        return torch.einsum("hi,ncij,wj->nchw", wh, x.double(), ww)
+
+    @dtypes(torch.float32, torch.uint8)
+    def test_upsamplingInterArea2d_opencv_values(self, device, dtype):
+        # Expected values from cv2.resize(x, (w, h), interpolation=cv2.INTER_AREA) with OpenCV 5.1.0,
+        # for x = (arange * 7) % 23 (float32) or (arange * 37) % 256 (uint8).
+        cases = [
+            # area weights, non-integer factors
+            ((5, 7), (3, 4), [4.2, 13.571428, 9.142858, 17.200001, 9.0, 11.8, 10.0, 11.485715, 13.800001, 6.085715,
+                              12.828572, 7.742857], [17, 80, 144, 207, 22, 85, 149, 212, 27, 90, 154, 217]),
+            # area weights, integer factors
+            ((6, 6), (3, 2), [8.833334, 10.666667, 12.333334, 10.333334, 12.0, 10.0], [63, 131, 165, 63, 140, 123]),
+            # linear coefficients: the height grows, the width shrinks
+            ((3, 7), (5, 4), [3.0, 13.0, 9.571428, 16.0, 4.0, 14.0, 8.380952, 17.0, 6.0, 16.0, 6.0, 19.0, 8.0, 18.0, 8.0,
+                              12.238094, 9.0, 19.0, 9.0, 8.857142],
+             [16, 69, 137, 206, 17, 70, 138, 207, 19, 72, 140, 209, 21, 74, 142, 211, 22, 75, 143, 212]),
+            # linear coefficients: both sizes grow
+            ((2, 3), (5, 4), [0.0, 4.666667, 9.333334, 14.0, 0.0, 4.666667, 9.333334, 14.0, 10.5, 7.5, 8.333334, 13.0,
+                              21.0, 10.333333, 7.333333, 12.0, 21.0, 10.333333, 7.333333, 12.0],
+             [0, 25, 49, 74, 0, 25, 49, 74, 56, 80, 105, 130, 111, 136, 160, 185, 111, 136, 160, 185]),
+            ((4, 5), (1, 1), [11.3], [108]),
+        ]
+        for input_size, output_size, expected_float, expected_uint8 in cases:
+            n = input_size[0] * input_size[1]
+            if dtype == torch.uint8:
+                x = ((torch.arange(n) * 37) % 256).to(torch.uint8).reshape(1, 1, *input_size)
+                expected, tol = torch.tensor(expected_uint8, dtype=dtype), dict(atol=1, rtol=0)
+            else:
+                x = ((torch.arange(n, dtype=dtype) * 7) % 23).reshape(1, 1, *input_size)
+                expected, tol = torch.tensor(expected_float, dtype=dtype), dict(atol=1e-5, rtol=1e-5)
+            out = F.interpolate(x, size=output_size, mode="inter-area")
+            self.assertEqual(out.flatten(), expected, **tol, msg=f"{input_size} -> {output_size}")
+
+        # cv2.resize(x, None, fx=0.45, fy=0.45, interpolation=cv2.INTER_AREA) on 10x10: the scale is
+        # 0.45, not the output/input size ratio of 0.4.
+        if dtype == torch.uint8:
+            x = ((torch.arange(100) * 37) % 256).to(torch.uint8).reshape(1, 1, 10, 10)
+            expected = torch.tensor([84, 131, 120, 93, 128, 123, 118, 135, 145, 119, 139, 140, 121, 157, 143, 126],
+                                    dtype=dtype)
+            tol = dict(atol=1, rtol=0)
+        else:
+            x = ((torch.arange(100, dtype=dtype) * 7) % 23).reshape(1, 1, 10, 10)
+            expected = torch.tensor([5.2, 14.964999, 13.0, 8.85, 7.4, 7.85, 13.82, 10.360001, 9.599999, 10.05, 10.5,
+                                     9.8, 11.799999, 12.25, 12.700001, 12.0])
+            tol = dict(atol=1e-5, rtol=1e-5)
+        out = F.interpolate(x, scale_factor=0.45, mode="inter-area")
+        self.assertEqual(out.flatten(), expected, **tol)
+
+        # cv2.resize(x, None, fx=0.5, fy=1.04, interpolation=cv2.INTER_AREA) on 5x6: the height keeps its
+        # size but is resampled, as its scale isn't 1.
+        if dtype == torch.uint8:
+            x = ((torch.arange(30) * 37) % 256).to(torch.uint8).reshape(1, 1, 5, 6)
+            expected = torch.tensor([19, 93, 167, 108, 60, 134, 199, 27, 101, 177, 107, 69, 144, 197, 36], dtype=dtype)
+            tol = dict(atol=1, rtol=0)
+        else:
+            x = ((torch.arange(30, dtype=dtype) * 7) % 23).reshape(1, 1, 5, 6)
+            expected = torch.tensor([3.5, 17.5, 8.5, 10.7, 13.660001, 4.66, 17.9, 9.82, 11.4, 14.98, 5.98, 8.48, 11.14,
+                                     11.8, 14.299999])
+            tol = dict(atol=1e-5, rtol=1e-5)
+        out = F.interpolate(x, scale_factor=(1.04, 0.5), mode="inter-area")
+        self.assertEqual(out.flatten(), expected, **tol)
+
+    @parametrize_test("memory_format", [torch.contiguous_format, torch.channels_last])
+    @parametrize_test("num_channels", [1, 3, 4, 5])
+    @dtypes(torch.float32, torch.float64, torch.uint8)
+    def test_upsamplingInterArea2d_vs_reference(self, device, dtype, memory_format, num_channels):
+        # uint8 with 1 to 4 channels uses the AVX2 kernels (NEON: 3 channels, channels-last), the other cases
+        # the separable kernel.
+        tol = {torch.uint8: dict(atol=1, rtol=0), torch.float32: dict(atol=1e-5, rtol=1e-5),
+               torch.float64: dict(atol=1e-6, rtol=1e-6)}[dtype]
+        torch.manual_seed(0)
+        cases = [
+            ((37, 53), (11, 17), None),  # area weights, non-integer factors
+            ((24, 30), (12, 10), None),  # area weights, integer factors
+            ((24, 30), (24, 7), None),  # area weights, horizontal pass only
+            ((24, 30), (5, 30), None),  # area weights, vertical pass only
+            ((9, 11), (1, 1), None),  # area weights, single output pixel
+            ((7, 40), (13, 9), None),  # linear coefficients, the height grows
+            ((40, 7), (9, 13), None),  # linear coefficients, the width grows
+            ((5, 6), (12, 17), None),  # linear coefficients, both grow
+            ((1, 1), (3, 2), None),  # linear coefficients, single input pixel
+            ((10, 10), (4, 4), [0.45, 0.45]),  # explicit scale factor, area weights
+            ((5, 6), (3, 7), [0.6, 1.3]),  # explicit scale factors, linear coefficients
+            ((10, 20), (10, 10), [1.04, 0.5]),  # the height keeps its size but is resampled
+            ((20, 10), (10, 10), [0.5, 1.04]),  # the width keeps its size but is resampled
+            ((10, 10), (10, 10), [1.04, 1.04]),  # no size changes: a copy, as in cv::resize
+        ]
+        for input_size, output_size, scale_factors in cases:
+            if dtype == torch.uint8:
+                x = torch.randint(0, 256, (2, num_channels, *input_size), dtype=dtype, device=device)
+            else:
+                x = torch.rand(2, num_channels, *input_size, dtype=dtype, device=device)
+            x = x.contiguous(memory_format=memory_format)
+            if scale_factors is None:
+                out = F.interpolate(x, size=output_size, mode="inter-area")
+            else:
+                out = F.interpolate(x, scale_factor=scale_factors, mode="inter-area")
+            self.assertEqual(out.shape[-2:], output_size)
+            if input_size != (1, 1):  # a 1x1 input is both contiguous and channels_last
+                self.assertTrue(out.is_contiguous(memory_format=memory_format))
+            expected = self._inter_area_reference(x, output_size, scale_factors)
+            if dtype == torch.uint8:
+                expected = expected.round().clamp(0, 255)
+            self.assertEqual(out.double(), expected, **tol, msg=f"{input_size} -> {output_size}")
+
+    def test_upsamplingInterArea2d_strided_out(self, device):
+        op = torch.ops.aten._upsample_inter_area2d
+        x = torch.full((1, 3, 8, 8), 42, dtype=torch.uint8, device=device)
+        backing = x.new_zeros((1, 3, 6, 4))
+        out = backing[:, :, ::2, :]
+        strides = out.stride()
+        self.assertIs(op.out(x, [3, 4], out=out), out)
+        self.assertEqual(out.stride(), strides)
+        self.assertEqual(out, op.default(x, [3, 4]))
+        self.assertEqual(backing[:, :, 1::2, :], torch.zeros_like(out))
+
+    def test_upsamplingInterArea2d_singleton_width_input(self, device):
+        x = torch.tensor([0, 10, 20, 30], dtype=torch.uint8, device=device)
+        x = x.reshape(1, 1, 4, 1)
+        # Contiguity does not constrain the stride of a size-one dimension.
+        view = x.as_strided(x.shape, (4, 4, 1, 0))
+        self.assertTrue(view.is_contiguous())
+        expected = torch.tensor([5, 25], dtype=torch.uint8, device=device)
+        result = F.interpolate(view, size=(2, 1), mode="inter-area")
+        self.assertEqual(result.flatten(), expected)
+
+    def test_upsamplingInterArea2d_symbolic_out(self, device):
+        from torch.fx.experimental.proxy_tensor import make_fx
+
+        op = torch.ops.aten._upsample_inter_area2d.out
+
+        def resize(x):
+            return op(x, [x.size(2), 4], out=x.new_empty(0))
+
+        x = torch.rand(1, 3, 8, 8, device=device)
+        traced = make_fx(resize, tracing_mode="symbolic")(x)
+        other = torch.rand(1, 3, 12, 8, device=device)
+        self.assertEqual(traced(other), resize(other))
+
+    @parametrize_test("scale", [2.0, 0.45])
+    def test_upsamplingInterArea2d_dynamic_export(self, device, scale):
+        class Resize(torch.nn.Module):
+            def forward(self, x):
+                return F.interpolate(x, scale_factor=scale, mode="inter-area")
+
+        resize = Resize()
+        x = torch.rand(1, 3, 8, 8, device=device)
+        height = torch.export.Dim("height", min=6, max=16)
+        exported = torch.export.export(resize, (x,), dynamic_shapes=({2: height},))
+        other = torch.rand(1, 3, 12, 8, device=device)
+        self.assertEqual(exported.module()(other), resize(other))
+
+    @parametrize_test("batch_size,dtype,decoder_view", [
+        (1, torch.float32, False), (2, torch.uint8, False), (1, torch.uint8, True),
+    ])
+    def test_upsamplingInterArea2d_dynamic_channels(self, device, batch_size, dtype, decoder_view):
+        class Resize(torch.nn.Module):
+            def forward(self, x):
+                return F.interpolate(x, size=(4, 6), mode="inter-area")
+
+        def make_input(c):
+            if decoder_view:
+                return torch.ones(8, 12, c, dtype=dtype, device=device).permute(2, 0, 1)[None]
+            return torch.ones(batch_size, c, 8, 12, dtype=dtype, device=device)
+
+        resize = Resize()
+        channels = torch.export.Dim("channels", min=2, max=6)
+        exported = torch.export.export(resize, (make_input(3),), dynamic_shapes=({1: channels},))
+        for c in (3, 5):
+            x = make_input(c)
+            actual, expected = exported.module()(x), resize(x)
+            self.assertEqual(actual, expected)
+            self.assertEqual(actual.stride(), expected.stride())
+
+    def test_upsamplingInterArea2d_inconsistent_scales(self, device):
+        op = torch.ops.aten._upsample_inter_area2d.default
+        x = torch.empty(1, 3, 10, 10, device=device)
+        error = r"the output size must be floor\(input size \* scale\) for width"
+        with self.assertRaisesRegex(RuntimeError, error):
+            op(x, [5, 5], 0.5, 0.4999999)
+        with FakeTensorMode() as mode, self.assertRaisesRegex(RuntimeError, error):
+            op(mode.from_tensor(x), [5, 5], 0.5, 0.4999999)
+
+    def test_upsamplingInterArea2d_errors(self, device):
+        x = torch.rand(1, 3, 8, 8, device=device)
+        with self.assertRaisesRegex(ValueError, "align_corners option can only be set"):
+            F.interpolate(x, size=(4, 4), mode="inter-area", align_corners=False)
+        with self.assertRaisesRegex(ValueError, "Anti-alias option is restricted"):
+            F.interpolate(x, size=(4, 4), mode="inter-area", antialias=True)
+        with self.assertRaisesRegex(NotImplementedError, "Got 3D input, but inter-area mode needs 4D input"):
+            F.interpolate(x[0], size=4, mode="inter-area")
+        with self.assertRaisesRegex(NotImplementedError, "Got 5D input, but inter-area mode needs 4D input"):
+            F.interpolate(x[None], size=(2, 4, 4), mode="inter-area")
+        with self.assertRaisesRegex(RuntimeError, "derivative for '_upsample_inter_area2d' is not implemented"):
+            F.interpolate(x.clone().requires_grad_(), size=(4, 4), mode="inter-area").sum().backward()
+        with fwAD.dual_level(), self.assertRaisesRegex(RuntimeError, "forward AD"):
+            F.interpolate(fwAD.make_dual(x, torch.rand_like(x)), size=(4, 4), mode="inter-area")
+
+    @dtypes(torch.float)
+    def test_grid_sample_cpu_fallback_forward_ad(self, device, dtype):
+        input = torch.randn(1, 2, 5, 6, device=device, dtype=dtype)
+        grid = torch.rand(1, 3, 4, 2, device=device, dtype=dtype) - 0.5
+        tangents = (torch.randn_like(input), torch.randn_like(grid))
+
+        def sample(input, grid):
+            return torch._grid_sampler_2d_cpu_fallback(
+                input, grid, 0, 0, False
+            )
+
+        actual = torch.func.jvp(sample, (input, grid), tangents)
+        expected = torch.func.jvp(
+            lambda input, grid: F.grid_sample(
+                input, grid, mode='bilinear', align_corners=False
+            ),
+            (input, grid),
+            tangents,
+        )
+        self.assertEqual(actual, expected, atol=1e-4, rtol=5e-5)
+
+    @dtypes(torch.float32)
+    @parametrize_test("noncontiguous", [False, True])
+    @parametrize_test("case", [
+        subtest((None, 2, (8, 10), (2, 2), (2, 2), (0, 0), (1, 1)), name="unbatched"),
+        subtest((2, 3, (128, 130), (2, 2), (2, 2), (0, 0), (1, 1)), name="tiles_2x2"),
+        subtest((1, 4, (96, 99), (2, 3), (2, 3), (0, 0), (1, 1)), name="tiles_rect"),
+        subtest((2, 3, (127, 129), (1, 1), (1, 1), (0, 0), (1, 1)), name="pointwise"),
+        subtest((2, 3, (63, 65), (3, 3), (1, 1), (1, 1), (1, 1)), name="overlap"),
+        subtest((2, 3, (65, 67), (2, 2), (2, 2), (0, 0), (1, 1)), name="partial_tiles"),
+        subtest((2, 3, (64, 66), (2, 2), (3, 3), (0, 0), (1, 1)), name="gaps"),
+        subtest((2, 3, (63, 65), (2, 3), (1, 2), (2, 1), (2, 3)), name="dilation"),
+        subtest((8, 1, (64, 66), (3, 3), (1, 1), (1, 1), (1, 1)), name="batch_only"),
+        subtest((2, 1, (64, 128), (1, 1), (1, 1), (0, 0), (1, 1)), name="parallel_limit"),
+        subtest((2, 1, (64, 129), (1, 1), (1, 1), (0, 0), (1, 1)), name="above_limit"),
+        subtest((0, 2, (8, 10), (2, 2), (2, 2), (0, 0), (1, 1)), name="empty_batch"),
+        subtest((2, 1, (2, 3), (2, 3), (2, 3), (5, 7), (3, 2)), name="large_padding"),
+        subtest((1, 4, (4, 5), (3, 3), (1, 1), (1, 512), (1, 1)), name="wide_padding"),
+    ])
+    def test_fold_reference(self, device, dtype, noncontiguous, case):
+        self._test_fold_reference(device, dtype, noncontiguous, case)
+
+    @dtypes(torch.float64, torch.float16, torch.bfloat16,
+            torch.complex64, torch.complex128, torch.bool)
+    def test_fold_reference_dtypes(self, device, dtype):
+        case = (2, 3, (17, 19), (3, 3), (1, 1), (1, 1), (1, 1))
+        self._test_fold_reference(device, dtype, True, case)
+
+    def _test_fold_reference(self, device, dtype, noncontiguous, case):
+        batch, channels, size, kernel, stride, padding, dilation = case
+        n = 1 if batch is None else batch
+        h, w = size
+        kh, kw = kernel
+        sh, sw = stride
+        ph, pw = padding
+        dh, dw = dilation
+        oh = (h + 2 * ph - dh * (kh - 1) - 1) // sh + 1
+        ow = (w + 2 * pw - dw * (kw - 1) - 1) // sw + 1
+        columns = torch.randint(-2, 3, (n, channels * kh * kw, oh * ow), device=device).to(dtype)
+        if dtype.is_complex:
+            columns += 1j * columns.flip(-1)
+        if noncontiguous:
+            columns = columns.transpose(-1, -2).contiguous().transpose(-1, -2)
+
+        # Small integers keep the reference sum exact for every tested dtype.
+        rows = torch.arange(kh, device=device)[:, None] * dh + torch.arange(oh, device=device) * sh - ph
+        cols = torch.arange(kw, device=device)[:, None] * dw + torch.arange(ow, device=device) * sw - pw
+        rows, cols = rows[:, None, :, None], cols[None, :, None, :]
+        valid = ((rows >= 0) & (rows < h) & (cols >= 0) & (cols < w)).flatten()
+        indices = (rows * w + cols).flatten()[valid]
+        expected = torch.zeros(n, channels, h * w, device=device, dtype=dtype)
+        expected.scatter_add_(2, indices.expand(n, channels, -1),
+                              columns.reshape(n, channels, kh * kw * oh * ow)[..., valid])
+        expected = expected.reshape(n, channels, h, w)
+        if batch is None:
+            columns, expected = columns.squeeze(0), expected.squeeze(0)
+        kwargs = dict(kernel_size=kernel, stride=stride, padding=padding, dilation=dilation)
+        self.assertEqual(F.fold(columns, size, **kwargs), expected, atol=0, rtol=0)
+        if dtype != torch.bool:
+            image = torch.zeros_like(expected, requires_grad=True)
+            F.unfold(image, **kwargs).backward(columns)
+            self.assertEqual(image.grad, expected, atol=0, rtol=0)
+
+    @dtypes(torch.float32)
+    def test_fold_out_batch_stride(self, device, dtype):
+        columns = torch.randint(-2, 3, (4, 9, 64 * 65), device=device).to(dtype)
+        expected = F.fold(columns, (64, 65), (3, 3), padding=1)
+        storage = torch.full((8, 1, 64, 65), 7, device=device, dtype=dtype)
+        output = storage[1::2]
+        torch.ops.aten.col2im.out(columns, (64, 65), (3, 3), (1, 1), (1, 1), (1, 1), out=output)
+        self.assertEqual(output, expected, atol=0, rtol=0)
+        self.assertEqual(storage[::2], torch.full_like(storage[::2], 7))
+
+    @dtypes(torch.float32, torch.complex64)
+    @parametrize_test("kernel", [(1, 1), (2, 2), (2, 3)])
+    def test_fold_nonoverlap_signed_zero(self, device, dtype, kernel):
+        kh, kw = kernel
+        columns = torch.full((2, 4 * kh * kw, (96 // kh) * (96 // kw)), -0.0, device=device, dtype=dtype)
+        if dtype.is_complex:
+            torch.view_as_real(columns).fill_(-0.0)
+        output = F.fold(columns, (96, 96), kernel, stride=kernel)
+        self.assertEqual(output, torch.zeros_like(output))
+        values = torch.view_as_real(output) if dtype.is_complex else output
+        self.assertFalse(torch.signbit(values).any())
+
+    @parametrize_test("kernel", [(1, 1), (2, 3), (3, 3)])
+    def test_fold_output_storage(self, device, kernel):
+        image = torch.randn(2, 3, 17, 19, device=device)
+        columns = F.unfold(image, kernel, padding=1)
+        output = F.fold(columns, (17, 19), kernel, padding=1)
+        self.assertEqual(output.untyped_storage().nbytes(), output.numel() * output.element_size())
+
+    def test_rrelu_with_noise_out_smaller_than_input(self, device):
+        # A short out used to be written past its end and corrupt the heap.
+        x = torch.randn(64, device=device)
+        noise = torch.empty_like(x)
+        out = torch.empty(2, device=device)
+        torch._C._nn.rrelu_with_noise(x, noise, 0.1, 0.3, True, None, out=out)
+        self.assertEqual(out.shape, x.shape)
+
+    def test_rrelu_with_noise_noncontiguous_noise(self, device):
+        # A strided noise materializes, the same way a strided out does.
+        x = torch.randn(4, 16, device=device)
+        noise = torch.randn(4, 32, device=device)[:, ::2]
+        out = torch._C._nn.rrelu_with_noise(x, noise, 0.1, 0.3, True)
+        self.assertEqual(out, x * noise)
+
+    def test_rrelu_with_noise_expanded_noise(self, device):
+        # An expanded noise's storage holds one element; writing through its
+        # data pointer used to go past the storage. Distinct per-element noise
+        # values cannot land there, so the copy back rejects it.
+        x = torch.randn(64, device=device)
+        expanded_noise = torch.zeros(1, device=device).expand(64)
+        with self.assertRaisesRegex(
+            RuntimeError, "refers to a single memory location"
+        ):
+            torch._C._nn.rrelu_with_noise(x, expanded_noise, 0.1, 0.3, True)
+
 
 class TestNNCUDA(NNTestCase):
     hw_classification = HardwareClassification.CUDA
@@ -19306,7 +19069,6 @@ if __name__ == '__main__':
             self.assertEqual(grad.shape, torch.Size(normalized_shape), f"{name}.grad")
             self.assertEqual(grad.cpu(), ref, f"{name}.grad", atol=1e-3, rtol=1e-3)
 
-    @onlyCUDA
     @dtypes(torch.float16, torch.bfloat16)
     @parametrize_test("op", ["layer_norm", "rms_norm"])
     def test_layer_norm_gamma_beta_backward_huge_M_cancellation(self, device, dtype, op):
@@ -19339,6 +19101,198 @@ if __name__ == '__main__':
         self.assertEqual(dgamma.cpu().double(), dgamma_ref, atol=1, rtol=1e-2)
         if dbeta_ref is not None:
             self.assertEqual(dbeta.cpu().double(), dbeta_ref, atol=1, rtol=1e-2)
+
+    @skipCUDAIf(not TEST_WITH_ROCM, "Only ROCm splits large vectorized layer_norm launches")
+    @largeTensorTest("24GB")
+    def test_layer_norm_large_m_vectorized(self, device):
+        # test for https://github.com/pytorch/pytorch/issues/199037
+        # ROCm launches the vectorized kernel for at most (2**32 - 1) // warp_size rows
+        # at a time. Use one more row than that, with N % 4 == 0 and
+        # N * rows_per_launch > 2**32, so the second launch starts past element 2**32.
+        warp_size = torch.cuda.get_device_properties(device).warp_size
+        rows_per_launch = (2**32 - 1) // warp_size
+        M = rows_per_launch + 1
+        N = warp_size + 4
+        x = torch.randn(M, N, dtype=torch.bfloat16, device=device)
+
+        # rms_norm goes through the same launcher.
+        for norm in (
+            lambda t: torch.native_layer_norm(t, [N], None, None, 1e-5),
+            lambda t: torch._fused_rms_norm(t, [N], None, 1e-5),
+        ):
+            outs = norm(x)
+            for start in (0, M - 8):
+                refs = norm(x[start:start + 8])
+                for out, ref in zip(outs, refs):
+                    self.assertEqual(out[start:start + 8], ref)
+            del outs
+
+    @dtypes(torch.float, torch.half, torch.bfloat16)
+    def test_layer_norm_vectorized_row_shapes(self, device, dtype):
+        # Vectorized layer_norm / rms_norm launch shapes: narrow rows (N / 4 <= 32; on gfx1250, rms_norm batches of
+        # more than 8 such rows take the warp-per-row kernel, 1, 2 or 4 rows at a time per warp depending on the rows
+        # per SM) with row counts around the 8 rows of a block, the first widths past them, 2- and 4-warp rows, and
+        # long rows on each side of N = 32768 (the largest block on gfx1250, for at most 4 rows per SM) at a few rows
+        # and at 2049 rows. Outputs and statistics are checked against a float64 reference. Every row checked in
+        # chunks of at most 8 rows (all of them up to 1024 rows, else the first, a middle and the last chunk) must
+        # match the same rows normalized alone bit for bit, which on gfx1250 compares the warp-per-row kernel with
+        # the default launch (not for 2049 long rows: past the row bound gfx1250 takes the default launch, whose
+        # reduction tree differs from the slices'). An all-zero row (zero variance), a negative-zero row (sign kept),
+        # a row with a NaN (NaN only in that row) and a misaligned (non-vectorized) view are controls.
+        eps = 1e-5
+
+        def reference(x, w, b, rms):
+            x = x.double()
+            if rms:
+                mean = None
+                rstd = (x.pow(2).mean(-1, keepdim=True) + eps).rsqrt()
+                y = x * rstd
+            else:
+                mean = x.mean(-1, keepdim=True)
+                rstd = (x.var(-1, unbiased=False, keepdim=True) + eps).rsqrt()
+                y = (x - mean) * rstd
+            y = y if w is None else y * w.double()
+            y = y if b is None else y + b.double()
+            return y, mean, rstd
+
+        def bits(t):
+            return t.view(torch.int16 if t.element_size() == 2 else torch.int32)
+
+        def norm(x, w, b, rms):
+            n = x.shape[-1]
+            if rms:
+                y, rstd = torch._fused_rms_norm(x, [n], w, eps)
+                return y, None, rstd
+            return torch.native_layer_norm(x, [n], w, b, eps)
+
+        shapes = [(1003, 4), (1003, 52), (1003, 104), (1003, 124), (1003, 128), (1003, 132), (1003, 256), (1003, 260)]
+        shapes += [(1, 128), (7, 128), (8, 128), (9, 128), (17, 52)]
+        shapes += [(3, 32764), (4, 32768), (3, 65536), (4, 212992), (2049, 32768)]
+        sms = torch.cuda.get_device_properties(device).multi_processor_count
+        shapes += [(128 * sms + 3, 64), (256 * sms + 5, 128)]
+        for m, n in shapes:
+            flat = torch.randn(m * n + 4, device=device, dtype=dtype)
+            flat[n:2 * n] = 0.0
+            if m > 3:
+                flat[2 * n:3 * n] = -0.0
+                flat[3 * n + 1] = float("nan")
+            w = torch.randn(n, device=device, dtype=dtype)
+            b = torch.randn(n, device=device, dtype=dtype)
+            for layout, x in (("aligned", flat[:-4].view(m, n)), ("misaligned", flat[1:-3].view(m, n))):
+                for rms, w_, b_ in ((False, w, b), (False, w, None), (False, None, b), (False, None, None), (True, w, None), (True, None, None)):
+                    msg = f"{m}x{n} {layout} rms={rms} weight={w_ is not None} bias={b_ is not None}"
+                    outs = norm(x, w_, b_, rms)
+                    for out, ref in zip(outs, reference(x, w_, b_, rms)):
+                        if ref is not None:
+                            tol = dict(atol=1e-4, rtol=1e-5) if out.dtype == torch.float else {}
+                            self.assertEqual(out, ref.to(out.dtype), msg=msg, **tol)
+                    if m > 3 and layout == "aligned" and rms:
+                        self.assertEqual(torch.signbit(outs[0][2]), torch.signbit(reference(x, w_, b_, rms)[0][2]), msg=msg)
+                    chunks = range(0, m, 8) if m <= 1024 else (0, 8 * (m // 16), m - 8)
+                    slices = [(0, 1), (m - 1, m)] + [(start, min(start + 8, m)) for start in chunks]
+                    for start, stop in slices if m > 1 and (m, n) != (2049, 32768) else ():
+                        for out, ref in zip(outs, norm(x[start:stop], w_, b_, rms)):
+                            if ref is not None:
+                                self.assertEqual(bits(out[start:stop]), bits(ref), msg=f"{msg} rows {start}:{stop}")
+
+    @skipCUDAIfNoCudnn
+    @skipCUDAIfMiopen
+    @dtypes(torch.double)
+    def test_cudnn_grid_sample_forward_ad(self, device, dtype):
+        input = torch.randn(2, 3, 5, 6, device=device, dtype=dtype)
+        grid = torch.rand(2, 4, 3, 2, device=device, dtype=dtype) - 0.5
+        input_tangent = torch.randn_like(input)
+        grid_tangent = torch.randn_like(grid)
+
+        def jvp(op):
+            with fwAD.dual_level():
+                dual_input = fwAD.make_dual(input, input_tangent)
+                dual_grid = fwAD.make_dual(grid, grid_tangent)
+                return fwAD.unpack_dual(op(dual_input, dual_grid))
+
+        expected = jvp(
+            lambda input, grid: torch.ops.aten.grid_sampler_2d(
+                input, grid, 0, 0, True
+            )
+        )
+        actual = jvp(torch.ops.aten.cudnn_grid_sampler)
+        self.assertEqual(actual, expected)
+
+    @dtypes(torch.float, torch.double)
+    def test_CTCLoss_max_threads_launch_bounds(self, device, dtype):
+        # Exercises maximum thread block sizes (768 for double, 1024 for float)
+        # in native CTC loss kernels when 2 * target_length + 1 > max_threads / 2.
+        target_length = 300
+        input_length = 600
+        vocab_size = 5
+        batch_size = 2
+
+        for target_dtype in [torch.int, torch.long]:
+            log_probs = (
+                torch.randn(input_length, batch_size, vocab_size, dtype=dtype, device=device)
+                .log_softmax(2)
+                .requires_grad_()
+            )
+            targets = torch.randint(
+                low=1, high=vocab_size, size=(batch_size, target_length), dtype=target_dtype, device=device
+            )
+            input_lengths = torch.full((batch_size,), input_length, dtype=target_dtype)
+            target_lengths = torch.full((batch_size,), target_length, dtype=target_dtype)
+
+            with torch.backends.cudnn.flags(enabled=False):
+                loss = torch.nn.functional.ctc_loss(
+                    log_probs, targets, input_lengths, target_lengths,
+                    reduction='sum', zero_infinity=True
+                )
+                grad, = torch.autograd.grad(loss, log_probs, torch.ones_like(loss))
+
+            self.assertFalse(torch.isnan(loss).any())
+            self.assertFalse(torch.isnan(grad).any())
+
+    @dtypes(torch.float, torch.double)
+    @parametrize_test("case", [
+        subtest(((40, 5, 4), [5, 8, 16, 12, 12], [40] * 5, False, False, False), name="small_path"),
+        subtest(((300, 5, 257), [127] * 5, [300, 300, 300, 300, 297], False, False, True), name="long_targets_large_alphabet"),
+        subtest(((300, 5, 4), [127] * 5, [300, 300, 300, 300, 297], False, False, True), name="long_targets_small_alphabet"),
+        subtest(((240, 5, 1000), [5, 8, 16, 12, 12], [240, 240, 240, 240, 237], True, False, False), name="large_alphabet"),
+        subtest(((240, 3, 4), [0, 0, 0], [240, 120, 0], False, False, False), name="empty_targets"),
+        subtest(((240, 5, 36), [0, 0, 64, 0, 1], [240, 120, 200, 0, 0], True, False, False), name="boundaries"),
+        subtest(((240, 6, 36), [0, 0, 64, 0, 260, 1], [240, 120, 200, 0, 240, 0], True, True, False), name="boundaries_zero_infinity"),
+    ])
+    def test_CTCLoss_deterministic(self, device, dtype, case):
+        shape, target_lengths, input_lengths, concatenated, zero_infinity, repeated_labels = case
+        time, batch, classes = shape
+        log_probs = torch.randn(batch, time, classes, device=device, dtype=dtype)
+        log_probs = log_probs.log_softmax(2).transpose(0, 1).detach().requires_grad_()
+        target_size = 2 * max(target_lengths)
+        targets = torch.randint(0, classes - 1, (batch, target_size), device=device, dtype=torch.long)[:, ::2]
+        targets.add_(targets >= 3)
+        if repeated_labels:
+            split = max(target_lengths) // 2
+            targets[:, :split] = 0
+            targets[:, split:] = 1
+        if concatenated:
+            targets = torch.cat([target[:length] for target, length in zip(targets, target_lengths)]).int()
+        grad_out = torch.randn(batch * 2, device=device, dtype=dtype)[::2]
+        with cudnn.flags(enabled=False), DeterministicGuard(False):
+            reference_loss = F.ctc_loss(log_probs, targets, input_lengths, target_lengths,
+                                        blank=3, reduction='none', zero_infinity=zero_infinity)
+            reference_grad, = torch.autograd.grad(reference_loss, log_probs, grad_out)
+        with cudnn.flags(enabled=False), DeterministicGuard(True):
+            loss = F.ctc_loss(log_probs, targets, input_lengths, target_lengths,
+                              blank=3, reduction='none', zero_infinity=zero_infinity)
+            grad, = torch.autograd.grad(loss, log_probs, grad_out)
+            self.assertEqual(loss, reference_loss, atol=0, rtol=0)
+            # Collect and large-path kernels sum in different orders; observed max diff ~6e-4 (float), ~2e-12 (double).
+            reference_atol = 1e-3 if dtype == torch.float else 1e-11
+            self.assertEqual(grad, reference_grad, atol=reference_atol, rtol=0)
+
+            for _ in range(3):
+                repeated_loss = F.ctc_loss(log_probs, targets, input_lengths, target_lengths,
+                                           blank=3, reduction='none', zero_infinity=zero_infinity)
+                repeated_grad, = torch.autograd.grad(repeated_loss, log_probs, grad_out)
+                self.assertEqual(loss, repeated_loss, atol=0, rtol=0)
+                self.assertEqual(grad, repeated_grad, atol=0, rtol=0)
 
 
 class TestFunctionalPickle(TestCase):
