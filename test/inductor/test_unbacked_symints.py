@@ -1726,6 +1726,34 @@ class TestUnbackedSymints(InductorTestCase):
             with self.assertRaisesRegex(RuntimeError, r"u\d+ [<>]= 16|Eq\(u\d+, 16\)"):
                 compiled_bn(xb, *bad)
 
+    @torch._dynamo.config.patch(capture_scalar_outputs=True)
+    def test_unbacked_shape_checks_keep_per_dim_facts(self, device):
+        # One torch._check per dim: ShapeEnv keeps a checked And of Eqs as a single
+        # fact, so code after the check could not use either equality.
+        def baddbmm_fn(n):
+            k1, k2, k3, k4 = n.tolist()
+            for k in (k1, k2, k3, k4):
+                torch._check(k >= 1)
+            b1 = torch.ones(k1, 4, k3, device=device)
+            b2 = torch.ones(k2, k4, 5, device=device)
+            out = torch.baddbmm(torch.zeros(k1, 4, 5, device=device), b1, b2)
+            return out * 2 if b2.size(0) == b1.size(0) else out
+
+        def searchsorted_fn(n):
+            k1, k2, k3, k4 = n.tolist()
+            for k in (k1, k2, k3, k4):
+                torch._check(k >= 1)
+            seq = torch.arange(k1 * k3, device=device).reshape(k1, k3).float()
+            sorter = torch.zeros(k2, k4, dtype=torch.int64, device=device)
+            vals = torch.ones(k1, 2, device=device)
+            out = torch.searchsorted(seq, vals, sorter=sorter)
+            return out * 2 if sorter.size(0) == seq.size(0) else out
+
+        n = torch.tensor([3, 3, 6, 6])
+        for fn in (baddbmm_fn, searchsorted_fn):
+            torch._dynamo.reset()
+            self.assertEqual(torch.compile(fn, fullgraph=True)(n), fn(n))
+
     def test_unbacked_flex_attention_distinct_v_batch(self, device):
         from torch.nn.attention.flex_attention import create_block_mask, flex_attention
         from torch.utils._triton import has_triton
