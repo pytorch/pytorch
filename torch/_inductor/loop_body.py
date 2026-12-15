@@ -160,9 +160,8 @@ class LoopBody:
         return meta["num_reduction_dims"]
 
     def extract_pw_from_reduction(self) -> LoopBody:
-        """A copy of this body whose reduction is a partial accumulate over
-        the reduction vars, now pointwise. This body is left unchanged, so
-        loop state snapshots that hold it can restore it."""
+        """A copy of this body with its reduction turned into a pointwise partial
+        accumulate; self stays unchanged for loop state snapshots."""
         body = copy.copy(self)
         # Drop cache_on_self results, which describe this body's graph.
         for name in [k for k in vars(body) if k.endswith("_cache")]:
