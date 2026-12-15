@@ -1,11 +1,11 @@
+#include <ATen/DeviceIPC.h>
 #include <ATen/MapAllocator.h>
-#include <torch/csrc/IPCTypes.h>
 #include <atomic>
 #include <map>
 #include <mutex>
 #include <string>
 
-namespace torch {
+namespace at {
 
 namespace {
 
@@ -255,4 +255,4 @@ bool IPCCollect() {
   return freed_memory;
 }
 
-} // namespace torch
+} // namespace at
