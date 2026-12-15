@@ -340,6 +340,69 @@ class AbstractWindowTest:
             RuntimeError, "double registration|Double registration"
         ):
             win.tensor_register(win_buf)
+        # Register and deregister are rejected inside a coalescing window.
+        pg = dist.distributed_c10d._get_default_group()
+        other_win = dist._new_window()
+        pg._start_coalescing(self.device)
+        try:
+            with self.assertRaisesRegex(
+                RuntimeError, "cannot register inside a coalescing window"
+            ):
+                other_win.tensor_register(win_buf)
+            with self.assertRaisesRegex(
+                RuntimeError, "cannot deregister inside a coalescing window"
+            ):
+                win.tensor_deregister()
+        finally:
+            pg._cancel_coalescing(self.device)
+        win.tensor_deregister()
+
+    def test_put_signal_coalesced(self):
+        self._init_backend()
+        pool = self._make_pool()
+        self._probe_window_support(pool)
+        with torch.cuda.use_mem_pool(pool):
+            win_buf = torch.zeros(16, dtype=torch.float, device=self.device)
+            src = torch.full(
+                (16,), float(self.rank + 1), dtype=torch.float, device=self.device
+            )
+        win = dist._new_window(win_buf)
+        src_win = dist._new_window(src)
+        dist.barrier()
+        peer = (self.rank + 1) % self.world_size
+        src_peer = (self.rank - 1) % self.world_size
+        pg = dist.distributed_c10d._get_default_group()
+        pg._start_coalescing(self.device)
+        try:
+            win.put(src, peer, 0, True)
+            win.wait_signal(src_peer, True)
+        except BaseException:
+            pg._cancel_coalescing(self.device)
+            raise
+        pg._end_coalescing(self.device).wait()
+        torch.cuda.synchronize(self.device)
+        self.assertEqual(win_buf, torch.full_like(win_buf, float(src_peer + 1)))
+
+        # Capture and replay coalesced put + wait_signal multiple times with
+        # updated payloads on each replay.
+        torch.cuda.set_device(self.device)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            pg._start_coalescing(self.device)
+            win.put(src, peer, 0, True)
+            win.wait_signal(src_peer, True)
+            pg._end_coalescing(self.device).wait()
+        for step in range(2, 5):
+            src.fill_(float(self.rank + step * 10))
+            win_buf.zero_()
+            dist.barrier()
+            graph.replay()
+            torch.cuda.synchronize(self.device)
+            self.assertEqual(
+                win_buf, torch.full_like(win_buf, float(src_peer + step * 10))
+            )
+
+        src_win.tensor_deregister()
         win.tensor_deregister()
 
     def test_put_out_of_bounds(self):

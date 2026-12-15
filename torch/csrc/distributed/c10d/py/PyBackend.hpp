@@ -5,6 +5,7 @@
 #include <torch/csrc/jit/python/pybind_utils.h>
 #include <torch/csrc/utils/pybind.h>
 #include <torch/csrc/utils/pyobject_preservation.h>
+#include <atomic>
 
 #include <optional>
 
@@ -272,6 +273,7 @@ class PyBackend : public Backend {
         static_cast<const Backend*>(this), "start_coalescing");
     if (override) {
       override();
+      window_open_.store(true, std::memory_order_release);
       return;
     }
     return Backend::startCoalescing();
@@ -279,6 +281,7 @@ class PyBackend : public Backend {
 
   c10::intrusive_ptr<Work> endCoalescing() override {
     pybind11::gil_scoped_acquire gil;
+    window_open_.store(false, std::memory_order_release);
     pybind11::function override = pybind11::get_override(
         static_cast<const Backend*>(this), "end_coalescing");
     if (override) {
@@ -289,6 +292,19 @@ class PyBackend : public Backend {
       return c10::make_intrusive<PyProcessGroup::PyWorkHolder>(o);
     }
     return Backend::endCoalescing();
+  }
+
+  // Python has no hook to discard a window, so a cancelled one is ended once.
+  bool cancelCoalescing() noexcept override {
+    if (!window_open_.exchange(false, std::memory_order_acq_rel)) {
+      return true;
+    }
+    try {
+      endCoalescing();
+    } catch (const std::exception& e) {
+      TORCH_WARN("Failed to end a cancelled coalescing window: ", e.what());
+    }
+    return true;
   }
 
   void startTimeEstimate() override {
@@ -639,6 +655,8 @@ class PyBackend : public Backend {
     }
     return defaultValue;
   }
+
+  std::atomic<bool> window_open_{false};
 };
 
 } // namespace c10d

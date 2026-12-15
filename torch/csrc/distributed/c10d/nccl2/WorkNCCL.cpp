@@ -96,20 +96,6 @@ struct WorkNCCL::Events {
 WorkNCCL::InputTensorShelf::InputTensorShelf(std::vector<at::Tensor> tensors)
     : tensors(std::move(tensors)) {}
 
-void WorkNCCL::InputTensorShelf::append(InputTensorShelf& other) {
-  std::scoped_lock lock(mutex, other.mutex);
-  tensors.insert(
-      tensors.end(),
-      std::make_move_iterator(other.tensors.begin()),
-      std::make_move_iterator(other.tensors.end()));
-  other.tensors.clear();
-}
-
-void WorkNCCL::InputTensorShelf::appendCopy(InputTensorShelf& other) {
-  std::scoped_lock lock(mutex, other.mutex);
-  tensors.insert(tensors.end(), other.tensors.begin(), other.tensors.end());
-}
-
 void WorkNCCL::InputTensorShelf::clear() {
   std::lock_guard<std::mutex> lock(mutex);
   tensors.clear();
@@ -128,7 +114,6 @@ WorkNCCL::State::State(
       timeout(timeout),
       timingEnabled(comm->collectivesTimingEnabled()),
       events(std::make_shared<Events>(comm->getEventPool(), timingEnabled)),
-      durationStartEvents(events),
       futureWorkResult(
           c10::make_intrusive<c10::ivalue::Future>(c10::AnyEnumType::get())) {}
 
@@ -268,36 +253,6 @@ std::exception_ptr WorkNCCL::State::exception() const {
 
 std::chrono::milliseconds WorkNCCL::getTimeout() const {
   return state_->timeout;
-}
-
-void WorkNCCL::setDurationStart(const WorkNCCL& first) {
-  std::scoped_lock lock(state_->durationMutex, first.state_->durationMutex);
-  state_->durationStartEvents = first.state_->durationStartEvents;
-}
-
-void WorkNCCL::setChildren(std::vector<c10::intrusive_ptr<WorkNCCL>> children) {
-  if (!children.empty()) {
-    setDurationStart(*children.front());
-  }
-  for (const auto& child : children) {
-    inputTensors_->append(*child->inputTensors_);
-  }
-}
-
-void WorkNCCL::retainInputs(
-    const std::vector<c10::intrusive_ptr<WorkNCCL>>& works) {
-  for (const auto& work : works) {
-    inputTensors_->appendCopy(*work->inputTensors_);
-  }
-}
-
-void WorkNCCL::waitFor(const std::vector<c10::intrusive_ptr<WorkNCCL>>& works) {
-  for (const auto& work : works) {
-    if (work->state_->stream == state_->stream) {
-      continue;
-    }
-    work->state_->events->end->block(state_->stream);
-  }
 }
 
 void WorkNCCL::setSequenceNumber(uint64_t seq) {
@@ -508,12 +463,7 @@ float WorkNCCL::State::getDuration() {
   TORCH_CHECK(
       events->end->isCreated() && events->end->query(),
       "getDuration only works after the work has completed");
-  std::shared_ptr<Events> start_events;
-  {
-    std::lock_guard<std::mutex> lock(durationMutex);
-    start_events = durationStartEvents;
-  }
-  return start_events->start->elapsed_time(*events->end);
+  return events->start->elapsed_time(*events->end);
 }
 
 uint64_t WorkNCCL::getSequencenumber() const {
