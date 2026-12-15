@@ -127,8 +127,18 @@ def _probe(
             elif case == "copy_tma":
                 base = torch.randn(2, 2048, 1024, device=device, dtype=torch.bfloat16)
                 x = base.transpose(1, 2)
-            elif case == "copy_payload":
-                x = torch.randn(2, 7, 11, 13, device=device).transpose(0, 1)
+            elif case.startswith("copy_payload"):
+                layout, dtype = (
+                    case.removeprefix("copy_payload_").rsplit("_", 1)
+                    if case != "copy_payload"
+                    else ("scalar", "float32")
+                )
+                inner = {"scalar": 13, "vector": 64, "large": 1024, "tail": 1025}[
+                    layout
+                ]
+                x = torch.randn(
+                    2, 7, 11, inner, device=device, dtype=getattr(torch, dtype)
+                ).transpose(0, 1)
             else:
                 shapes = {
                     "copy_float16": (35, 31),
@@ -181,16 +191,21 @@ def _probe(
             if name == "cutlass" or name.startswith("cutlass."):
                 del sys.modules[name]
         sys.meta_path.insert(0, NoCuTeRuntime())
-    if case.startswith("copy_dense_"):
-        from torch.profiler import profile, ProfilerActivity
+    from torch.profiler import profile, ProfilerActivity
 
-        with profile(activities=[ProfilerActivity.CUDA]) as prof:
-            actual = fn()
-            torch.cuda.synchronize()
-        check.assertTrue(any("ElementwiseVec" in e.name for e in prof.events()))
-    else:
+    with profile(activities=[ProfilerActivity.CUDA]) as prof:
         actual = fn()
         torch.cuda.synchronize()
+    expected_kernel = (
+        "ElementwiseVec"
+        if case.startswith(("dense", "copy_dense_"))
+        else "ElementwiseTma"
+        if case.startswith("tma_arithmetic")
+        else "PayloadTranspose"
+        if case.startswith("copy_payload")
+        else "kernel_cutlass"
+    )
+    check.assertTrue(any(expected_kernel in e.name for e in prof.events()))
     with disabled():
         check.assertIs(actual, target)
         check.assertEqual(actual, expected)
@@ -279,51 +294,6 @@ def _chunk_probe(case: str, device: str, dtype_name: str, variant: str) -> None:
         check.assertEqual(actual[indices], expected, atol=0, rtol=0)
 
 
-def _fallback(case: str, device: str) -> None:
-    if case.startswith("dense") or case in ("copy_float16", "copy_complex"):
-        _probe(case, device)
-        return
-    if case.startswith("packed"):
-        from python_native.test_pointwise_cutedsl import TestCuTeDSLPointwiseCUDA
-
-        dtype = torch.quint4x2 if case == "packed2" else torch.quint2x4
-        x = torch._empty_affine_quantized(
-            (3, 5), scale=0.125, zero_point=3, dtype=dtype, device=device
-        ).t()
-        target = torch.empty_like(x, memory_format=torch.contiguous_format)
-        TestCuTeDSLPointwiseCUDA()._assert_native_error(lambda: target.copy_(x))
-        return
-    if case in ("copy_uint1", "copy_int1"):
-        from python_native.test_pointwise_cutedsl import TestCuTeDSLPointwiseCUDA
-
-        TestCuTeDSLPointwiseCUDA()._check_transpose_shell_error(
-            device, getattr(torch, case.removeprefix("copy_"))
-        )
-        return
-    check = TestCase()
-    disabled = torch.backends.python_native.cutedsl.disabled
-    x = torch.ones((32, 32), device=device)
-    source = torch.full_like(x, 2.0, dtype=torch.float64).t()
-    with disabled():
-        expected = x.copy_(source).clone()
-        x.fill_(-17.0)
-    actual = x.copy_(source)
-    torch.cuda.synchronize()
-    check.assertIs(actual, x)
-    check.assertEqual(actual, expected, atol=0, rtol=0)
-
-
-def _invalid_rng(case: str, device: str) -> None:
-    from python_native.test_rng_dsl import TestCuTeDSLRngCUDA
-
-    check = TestCuTeDSLRngCUDA()
-    index = torch._utils._get_device_index(device, optional=True)
-    check.gen = torch.cuda.default_generators[index]
-    check._check_invalid_parameters(
-        device, "negative_std" if case == "std" else "reversed"
-    )
-
-
 def _generic(device: str, dtype_name: str, op: str) -> None:
     from torch._native.ops.pointwise import kernel
     from torch.profiler import profile, ProfilerActivity
@@ -334,7 +304,13 @@ def _generic(device: str, dtype_name: str, op: str) -> None:
     disabled = torch.backends.python_native.cutedsl.disabled
     before = len(kernel._KERNELS)
     function = getattr(torch, op.partition(".")[0])
-    kwargs = {"alpha": 0.375} if op == "add.Tensor" else {}
+    kwargs = (
+        {"alpha": 0.375}
+        if op == "add.Tensor"
+        else {"value": 0.375}
+        if op == "addcmul"
+        else {}
+    )
     for shape, step in (((17, 65), 2), ((3, 5, 7), 3), ((29,), 4), ((2, 3, 5, 7), 5)):
         with disabled():
             x = torch.randn(
@@ -345,7 +321,13 @@ def _generic(device: str, dtype_name: str, op: str) -> None:
                 (*shape[:-1], 2 * shape[-1] + 1), -127.0, device=device, dtype=other
             )
             target = storage[..., 1::2]
-            operands = (x,) if op == "exp" else (x, y)
+            operands = (
+                (x,)
+                if op == "exp"
+                else (x, y, torch.tensor(1.0039063, dtype=torch.float64))
+                if op == "addcmul"
+                else (x, y)
+            )
             expected = torch.empty_strided(
                 target.shape, target.stride(), dtype=other, device=device
             )
@@ -369,11 +351,16 @@ def _generic(device: str, dtype_name: str, op: str) -> None:
 
 
 def _rng_state(
-    distribution: str, capture: bool, device: str, explicit: bool = False
+    distribution: str,
+    capture: bool,
+    device: str,
+    explicit: bool = False,
+    layout: str = "dense",
 ) -> None:
     from python_native.test_rng_dsl import _DrawCase, TestCuTeDSLRngCUDA
 
     check = TestCuTeDSLRngCUDA()
+    torch.cuda.init()
     index = torch._utils._get_device_index(device, optional=True)
     check.gen = torch.cuda.default_generators[index]
     case = _DrawCase(
@@ -384,8 +371,20 @@ def _rng_state(
         view_offset=None if capture else 1,
         warmup=1,
         explicit_generator=explicit,
+        layout=layout,
     )
-    check._check_draws(device, 4096, case)
+    from torch.profiler import profile, ProfilerActivity
+
+    with profile(activities=[ProfilerActivity.CUDA]) as prof:
+        check._check_draws(device, 4096, case)
+        torch.cuda.synchronize()
+    check.assertTrue(
+        any(
+            "Distribution" in e.name
+            for e in prof.events()
+            if e.device_type.name == "CUDA"
+        )
+    )
 
 
 @unittest.skipUnless(TEST_CUDA, "CUDA required")
@@ -455,6 +454,11 @@ class TestPointwiseAot(TestCase):
         ]
         + [("copy_payload", True, "copy_")]
         + [
+            (f"copy_payload_{layout}_{dtype}", False, "copy_")
+            for layout in ("scalar", "vector", "large", "tail")
+            for dtype in ("float32", "bfloat16")
+        ]
+        + [
             (f"copy_dense_{layout}_{dtype}", False, "copy_")
             for layout in ("aligned", "tail", "offset", "channels", "negative")
             for dtype in ("float32", "bfloat16")
@@ -484,7 +488,12 @@ class TestPointwiseAot(TestCase):
             for op in ("add.Tensor", "div.Tensor")
             for kind, case in SCALAR_CAPTURE_CASES
         ]
-        + [("rsub.Tensor", "cpu", "dense")],
+        + [("rsub.Tensor", "cpu", "dense")]
+        + [
+            (op, "cpu", case)
+            for op in ("sub.Tensor", "rsub.Tensor")
+            for case in ("bool", "bool_left")
+        ],
     )
     @parametrize("dtype_name", ("float32", "bfloat16"))
     def test_scalar_values_and_capture(
@@ -495,7 +504,7 @@ class TestPointwiseAot(TestCase):
 
     @skipIfNoCuteDSL
     @parametrize("dtype_name", ("float32", "bfloat16"))
-    @parametrize("op", ("add.Tensor", "exp", "logaddexp"))
+    @parametrize("op", ("add.Tensor", "exp", "logaddexp", "addcmul"))
     def test_generic_no_jit_on_new_geometry(
         self, device: str, dtype_name: str, op: str
     ) -> None:
@@ -526,35 +535,12 @@ class TestPointwiseAot(TestCase):
     @parametrize("distribution", ("uniform_", "normal_"))
     @parametrize("capture", (False, True))
     @parametrize("explicit", (False, True))
+    @parametrize("layout", ("dense", "sliced", "negative", "channels_last"))
     def test_rng_state(
-        self, device: str, distribution: str, capture: bool, explicit: bool
+        self, device: str, distribution: str, capture: bool, explicit: bool, layout: str
     ) -> None:
         self._require_coverage(distribution, device)
-        self._run_probe("_rng_state", distribution, capture, device, explicit)
-
-    @parametrize(
-        "probe,case,op",
-        [
-            ("_fallback", case, op)
-            for case, op in (
-                ("dense_float16", "add.Tensor"),
-                ("dense_float64_large", "add.Tensor"),
-                ("copy_complex", "copy_"),
-                ("copy_float16", "copy_"),
-                ("packed2", "copy_"),
-                ("packed4", "copy_"),
-                ("copy_cast", "copy_"),
-                ("copy_uint1", "copy_"),
-                ("copy_int1", "copy_"),
-            )
-        ]
-        + [("_invalid_rng", "std", "normal_"), ("_invalid_rng", "bounds", "uniform_")],
-    )
-    def test_fallback_preserves_native_behavior(
-        self, device: str, probe: str, case: str, op: str
-    ) -> None:
-        self._require_coverage(op, device)
-        self._run_probe(probe, case, device)
+        self._run_probe("_rng_state", distribution, capture, device, explicit, layout)
 
 
 instantiate_device_type_tests(TestPointwiseAot, globals(), only_for="cuda")

@@ -32,49 +32,82 @@ class TestTensorIteratorBuild(TestCase):
 
     hw_classification = HardwareClassification.GENERIC
 
+    @parametrize("dtype", (torch.uint8, torch.float32))
     @parametrize(
-        "shape,strides,source_meta",
+        "shape,strides,source_meta,out_kind",
         (
-            ((2**31 + 17,), (1,), True),
-            ((2**31 + 17,), (0,), True),
-            ((3, 7), (2**31 + 16, 2), True),
-            ((2**31 + 17,), (0,), False),
+            ((2**31 + 17,), (1,), True, "meta"),
+            ((2**31 + 17,), (0,), True, "meta"),
+            ((3, 7), (2**31 + 16, 2), True, "meta"),
+            ((2**31 + 17,), (0,), False, "meta"),
+            ((3, 7), (7, 1), False, "meta_gapped"),
+            ((3, 2**31 + 17), (1, 0), False, "cpu"),
+            ((1, 2**31 + 17), (0, 0), True, "reduction"),
         ),
     )
     def test_32bit_subiterators(
-        self, shape: tuple[int, ...], strides: tuple[int, ...], source_meta: bool
+        self,
+        dtype: torch.dtype,
+        shape: tuple[int, ...],
+        strides: tuple[int, ...],
+        source_meta: bool,
+        out_kind: str,
     ) -> None:
-        value = (
-            torch.empty_strided(shape, strides, dtype=torch.uint8, device="meta")
-            if source_meta
-            else torch.zeros((), dtype=torch.uint8).expand(shape)
-        )
-        out = torch.empty(shape, dtype=value.dtype, device="meta")
+        if source_meta:
+            value = torch.empty_strided(shape, strides, dtype=dtype, device="meta")
+        else:
+            span = sum((size - 1) * stride for size, stride in zip(shape, strides))
+            value = torch.arange(span + 2, dtype=dtype).as_strided(shape, strides, 1)
+        if out_kind == "cpu":
+            out = torch.zeros((3, 1), dtype=dtype).expand(shape)
+        elif out_kind == "meta_gapped":
+            out = torch.empty_strided(
+                shape, (2**31 + 16, 1), dtype=dtype, device="meta"
+            )
+        else:
+            out = torch.empty(
+                (1, 1) if out_kind == "reduction" else shape, dtype=dtype, device="meta"
+            )
         iterator = TensorIterator(
-            outputs=[out], const_inputs=[value], check_all_same_device=False
+            outputs=[out],
+            const_inputs=[value],
+            check_all_same_device=False,
+            check_mem_overlap=False,
+            resize_outputs=False,
+            is_reduction=out_kind == "reduction",
         )
         original_shape = tuple(iterator.shape)
         self.assertFalse(iterator.can_use_32bit_indexing)
         chunks = iterator.with_32bit_indexing()
         self.assertGreater(len(chunks), 1)
-        self.assertEqual(sum(chunk.numel for chunk in chunks), out.numel())
+        self.assertEqual(sum(chunk.numel for chunk in chunks), value.numel())
         end = 0
         for chunk in chunks:
             self.assertTrue(chunk.can_use_32bit_indexing)
-            self.assertEqual(chunk.operand_view(0).numel(), chunk.numel)
-            self.assertEqual(
-                chunk.operand_view(0).storage_offset(), chunk.data_offset(0)
-            )
-            self.assertEqual(chunk.data_offset(0), end)
+            position = end
+            coords = []
+            for size in reversed(shape):
+                position, coordinate = divmod(position, size)
+                coords.insert(0, coordinate)
+            for i, tensor in enumerate((out, value)):
+                effective_strides = (
+                    (0,) * len(shape)
+                    if i == 0 and out_kind == "reduction"
+                    else tensor.stride()
+                )
+                offset = sum(c * s for c, s in zip(coords, effective_strides))
+                view = chunk.operand_view(i)
+                self.assertEqual(chunk.data_offset(i), offset)
+                self.assertEqual(
+                    view.storage_offset(), tensor.storage_offset() + offset
+                )
+                self.assertEqual(view.numel(), chunk.numel)
+                if tensor.device.type == "cpu":
+                    self.assertEqual(
+                        view.as_strided((), (), view.storage_offset()),
+                        tensor[tuple(coords)],
+                    )
             end += chunk.numel
-            if len(shape) == 1:
-                self.assertEqual(
-                    chunk.data_offset(1), chunk.data_offset(0) * strides[0]
-                )
-            else:
-                self.assertEqual(
-                    chunk.data_offset(1), chunk.data_offset(0) // shape[1] * strides[0]
-                )
         self.assertEqual(tuple(iterator.shape), original_shape)
         self.assertEqual(iterator.data_offset(0), 0)
 

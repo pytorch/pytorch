@@ -29,6 +29,11 @@ def _schema(op: str) -> FunctionSchema:
     return cast("NativeFunction", _native_function(op, structured=False)).func
 
 
+_VIEWS = load_by_path(
+    "cutedsl_aot_views", str(Path(__file__).parents[2] / "cutedsl/iteration_spec.py")
+)
+
+
 class Arithmetic(NativeCoverage):
     DISPATCH_KEY = "CUDA"
     KERNEL_MODULE = "aot_kernels.py"
@@ -123,18 +128,29 @@ class Arithmetic(NativeCoverage):
         return grid
 
     def cpp_includes(self) -> str:
-        return "#include <cstdlib>\n#include <ATen/MemoryOverlap.h>\n#include <cmath>\n#include <initializer_list>\n#include <vector>\n#include <optional>\n#include <c10/core/impl/COW.h>\n#include <ATen/TensorIterator.h>\n#include <ATen/native/CanUse32BitIndexMath.h>\n#include <ATen/native/TypeProperties.h>\n#include <ATen/ops/empty_strided.h>"
+        return "#include <c10/util/env.h>\n#include <c10/util/bit_cast.h>\n#include <ATen/MemoryOverlap.h>\n#include <cmath>\n#include <initializer_list>\n#include <vector>\n#include <optional>\n#include <c10/core/impl/COW.h>\n#include <ATen/TensorIterator.h>\n#include <ATen/native/CanUse32BitIndexMath.h>\n#include <ATen/native/TypeProperties.h>\n#include <ATen/ops/empty_strided.h>"
 
     def cpp_helpers(self) -> str:
         shapes = "\n".join(
             f"  if (rows == {r} && cols == {c}) m.shape = {i + 1};"
             for i, (r, c) in enumerate(_CFG.POINTWISE_TMA_SHAPES)
         )
-        return f"""
+        return (
+            _VIEWS.cpp_iterator_view(_CFG.ITERATION_DIMS)
+            + f"""
 struct PointwiseAotMatch {{ int layout=0, work_per_thread=1, vec_bits=128, transpose=0, shape=0, scalar=0; bool host=false; }};
 struct PointwiseAotPreset {{ at::ScalarType dtype; int64_t min_n; int work_per_thread, vec_bits; }};
 template <typename T> inline T pointwise_aot_scalar(const at::Tensor& t) {{
   return c10::fetch_and_cast<T>(t.scalar_type(), t.const_data_ptr());
+}}
+struct PointwiseAotScalar {{ int64_t bits; int32_t kind; }};
+inline PointwiseAotScalar pointwise_aot_scalar_args(const at::Tensor& t, bool reciprocal=false) {{
+  if (reciprocal || at::isFloatingType(t.scalar_type())) {{
+    const double value = reciprocal ? double(float(1.0 / pointwise_aot_scalar<double>(t))) : pointwise_aot_scalar<double>(t);
+    return {{c10::bit_cast<int64_t>(value), 0}};
+  }}
+  if (t.scalar_type() == at::kUInt64) return {{c10::bit_cast<int64_t>(pointwise_aot_scalar<uint64_t>(t)), 2}};
+  return {{pointwise_aot_scalar<int64_t>(t), 1}};
 }}
 inline PointwiseAotMatch pointwise_aot_match(
     std::initializer_list<const at::Tensor*> ins, const at::Tensor* out,
@@ -332,16 +348,6 @@ inline std::optional<at::TensorIterator> pointwise_aot_generic(
     return std::nullopt;
   }}
 }}
-inline at::Tensor pointwise_aot_iteration_view(
-    const at::Tensor& tensor, const at::TensorIterator& iter, int operand) {{
-  at::DimVector shape(32, 1), strides(32, 0);
-  for (const auto d : c10::irange(iter.ndim())) {{
-    shape[d] = iter.shape()[d];
-    strides[d] = iter.strides(operand)[d] / tensor.element_size();
-  }}
-  auto view = at::empty({{0}}, tensor.options());
-  return view.set_(tensor.storage(), tensor.storage_offset(), shape, strides);
-}}
 inline std::vector<PointwiseAotChunk> pointwise_aot_generic_chunks(
     at::TensorIterator& iterator, std::initializer_list<const at::Tensor*> ins,
     const at::Tensor* out) {{
@@ -384,6 +390,7 @@ inline std::vector<PointwiseAotChunk> pointwise_aot_generic_chunks(
   return chunks;
 }}
 """
+        )
 
     def _argument_names(self, kind: Literal["Tensor", "Scalar"]) -> list[str]:
         from torchgen.model import BaseTy, BaseType
@@ -421,6 +428,8 @@ inline std::vector<PointwiseAotChunk> pointwise_aot_generic_chunks(
             f"_naot_ref.scalar_type() == {v}" for v, _ in _DTYPES.values()
         )
         check = _CFG.pointwise_aot_arch_check()
+        if self.ATEN_OP == "rsub.Tensor":
+            check += "if (self.scalar_type() == at::kBool || other.scalar_type() == at::kBool) return false;\n"
         check += f"const auto& _naot_ref = {ref};\nif (!({types})) return false;\n"
         for scalar in self._argument_names("Scalar"):
             check += f"if ({scalar}.isComplex() || (std::isfinite({scalar}.to<double>()) && std::abs({scalar}.to<double>()) > std::numeric_limits<float>::max())) return false;\n"
@@ -561,11 +570,11 @@ inline std::vector<PointwiseAotChunk> pointwise_aot_generic_chunks(
         args = names + [names[0]] * (3 - len(names))
         if spec["layout"] == "generic":
             input_views = [
-                f"pointwise_aot_iteration_view(iter.tensor({names.index(name) + 1}).is_cpu() ? out : iter.tensor({names.index(name) + 1}), iter, {names.index(name) + 1})"
-                for name in names
+                f"cutedsl_aot_iteration_view(iter.tensor({k + 1}).is_cpu() ? out : iter.tensor({k + 1}), iter, iter.tensor({k + 1}).is_cpu() ? 0 : {k + 1}, iter.tensor({k + 1}).is_cpu() ? out.scalar_type() : iter.tensor({k + 1}).scalar_type())"
+                for k, name in enumerate(names)
             ]
             tensors = input_views + [input_views[0]] * (3 - len(names))
-            tensors += ["pointwise_aot_iteration_view(out, iter, 0)"]
+            tensors += ["cutedsl_aot_iteration_view(out, iter, 0, out.scalar_type())"]
             views = ""
         else:
             vector = spec["vec_bits"] // (_DTYPES[spec["dtype"]][1] * 8)
@@ -593,23 +602,19 @@ inline std::vector<PointwiseAotChunk> pointwise_aot_generic_chunks(
                 views += f"const float inverse = static_cast<float>(1.0 / pointwise_aot_scalar<double>({scalar}));\n"
                 scalars = ["inverse"]
             else:
-                scalars += [f"pointwise_aot_scalar<float>({scalar})"]
+                views += f"const auto host = pointwise_aot_scalar_args({scalar});\n"
+                scalars += ["host.bits", "host.kind"]
         prelude = ""
         if spec["layout"] == "generic":
             inputs = "".join(f".add_const_input({n})" for n in names)
             prelude = f"auto iter = plan.chunks.empty() ? *generic : at::TensorIteratorConfig().add_output(out){inputs}.resize_outputs(false).check_all_same_dtype(false).allow_cpu_scalars(true).set_check_mem_overlap(false).build();\nTORCH_INTERNAL_ASSERT(iter.ndim() <= 32 && iter.can_use_32bit_indexing());\n"
-            host_value = "0.0f"
-            for index, name in reversed(list(enumerate(names))):
-                prepared = f"iter.tensor({index + 1})"
-                value = f"pointwise_aot_scalar<float>({prepared})"
-                if self.ATEN_OP == "div.Tensor" and index == 1:
-                    value = f"static_cast<float>(1.0 / pointwise_aot_scalar<double>({prepared}))"
-                host_value = f"{name}.is_cpu() ? {value} : ({host_value})"
-            scalars += [host_value]
-            scalars += [
-                f"int32_t({name}.is_cpu() ? 2 : {name}.scalar_type() == at::kBFloat16)"
-                for name in args
-            ]
+            prelude += "PointwiseAotScalar host{0, 1};\n"
+            for index, name in enumerate(names):
+                reciprocal = str(self.ATEN_OP == "div.Tensor" and index == 1).lower()
+                prelude += f"const int32_t tag{index} = int32_t({name}.is_cpu() ? 2 : {name}.scalar_type() == at::kBFloat16);\n"
+                prelude += f"if (tag{index} == 2) host = pointwise_aot_scalar_args(iter.tensor({index + 1}), {reciprocal});\n"
+            scalars += ["host.bits", "host.kind"]
+            scalars += [f"tag{names.index(name)}" for name in args]
             scalars += [
                 "int32_t(out.scalar_type() == at::kBFloat16) + 2 * int32_t(out.is_neg())",
                 "int32_t(iter.ndim())",

@@ -5,8 +5,9 @@ import os
 
 POINTWISE_ARCH_MAJORS: tuple[int, ...] = (10,)
 _POINTWISE_PRODUCTION_CAPABILITIES = ((10, 7),)
+_POINTWISE_TEST_CAPABILITIES = ((10, 0), (10, 3), (10, 7))
 POINTWISE_OVERRIDE_CAPABILITIES: tuple[tuple[int, int], ...] = (
-    ((10, 0), (10, 3), (10, 7))
+    _POINTWISE_TEST_CAPABILITIES
     if os.getenv("TORCH_NATIVE_POINTWISE_TESTING") == "1"
     else _POINTWISE_PRODUCTION_CAPABILITIES
 )
@@ -21,6 +22,17 @@ TMA_STAGES = 6
 TMA_THREADS = 128
 TMA_SMEM_ALIGNMENT = 1024
 RNG_BLOCK = 256
+ITERATION_DIMS = 32
+TRANSPOSE_TILE = 64
+TRANSPOSE_PACKED_TILE = 32
+TRANSPOSE_GRID_LIMIT = 65535
+COPY_DENSE_MIN_BYTES = 64 * 1024 * 1024
+COPY_DENSE_WORK_PER_THREAD = 8
+TRANSPOSE_PAYLOAD_THREADS = 128
+TRANSPOSE_PAYLOAD_VECTORS_PER_THREAD = 2
+TRANSPOSE_PAYLOAD_CHUNK = (
+    TRANSPOSE_PAYLOAD_THREADS * TRANSPOSE_PAYLOAD_VECTORS_PER_THREAD
+)
 TRANSPOSE_VECTOR_MIN_BYTES = {1: 256 * 1024, 2: 256 * 1024, 4: 4 * 1024 * 1024}
 TRANSPOSE_TMA_MIN_ELEMS = {1: 4 * 1024 * 1024, 2: 4 * 1024 * 1024, 4: 32 * 1024 * 1024}
 
@@ -34,13 +46,17 @@ def pointwise_aot_archs() -> tuple[str, ...]:
 
 def pointwise_aot_arch_check() -> str:
     allowed = " || ".join(
-        f"_naot_props->major == {major} && _naot_props->minor == {minor}"
+        f"(_naot_props->major == {major} && _naot_props->minor == {minor})"
         for major, minor in _POINTWISE_PRODUCTION_CAPABILITIES
     )
+    testing = " || ".join(
+        f"(_naot_props->major == {major} && _naot_props->minor == {minor})"
+        for major, minor in _POINTWISE_TEST_CAPABILITIES
+    )
     return f"""if (!({allowed})) {{
-  if (_naot_props->major != 10) return false;
-  const auto* enabled = std::getenv("TORCH_NATIVE_POINTWISE_TESTING");
-  if (!enabled || enabled[0] != '1' || enabled[1] != '\\0') return false;
+  if (!({testing})) return false;
+  static const bool enabled = c10::utils::check_env("TORCH_NATIVE_POINTWISE_TESTING").value_or(false);
+  if (!enabled) return false;
 }}
 """
 
@@ -100,6 +116,20 @@ def pointwise_presets(
     """Return ascending (minimum elements, work per thread, vector bits) presets."""
     name = op.removeprefix("_").split(".")[0]
     name = _OP_ALIASES.get(name, name)
+    if (
+        name == "identity"
+        and nin == 1
+        and compute_bits <= 32
+        and storage_bits in (16, 32)
+    ):
+        return (
+            (0, 1, 128),
+            (
+                COPY_DENSE_MIN_BYTES // (storage_bits // 8),
+                COPY_DENSE_WORK_PER_THREAD,
+                128,
+            ),
+        )
     if rowgap:
         if (
             name == "add"

@@ -11,6 +11,11 @@ _CFG = load_by_path(
 )
 
 
+_VIEWS = load_by_path(
+    "cutedsl_aot_views", str(Path(__file__).parents[2] / "cutedsl/iteration_spec.py")
+)
+
+
 class Distribution(NativeCoverage):
     DISPATCH_KEY = "CUDA"
     KERNEL_MODULE = "cutedsl_kernels.py"
@@ -35,7 +40,7 @@ class Distribution(NativeCoverage):
     def cpp_includes(self) -> str:
         return "\n".join(
             (
-                "#include <cstdlib>",
+                "#include <c10/util/env.h>",
                 "#include <ATen/cuda/CUDAGeneratorImpl.h>",
                 "#include <ATen/MemoryOverlap.h>",
                 "#include <ATen/TensorIterator.h>",
@@ -46,15 +51,17 @@ class Distribution(NativeCoverage):
             )
         )
 
+    def cpp_helpers(self) -> str:
+        return _VIEWS.cpp_iterator_view(_CFG.ITERATION_DIMS)
+
     def _checks(self) -> str:
         common = (
             _CFG.pointwise_aot_arch_check()
             + """
 if (!self.is_cuda() || self.scalar_type() != at::kFloat || self.layout() != at::kStrided ||
     self._is_zerotensor() ||
-    (generator.has_value() && !generator->device().is_cuda()) ||
+    (generator.has_value() && generator->defined() && !generator->device().is_cuda()) ||
     reinterpret_cast<uintptr_t>(self.const_data_ptr()) % 4) return false;
-at::assert_no_internal_overlap(self);
 """
         )
         if self.kind == "uniform":
@@ -68,14 +75,18 @@ if (!(from >= -limit && from <= to && to <= limit && to - from <= limit)) return
         return common + "if (!(std >= 0.0)) return false;\n"
 
     def cpp_covers(self) -> str:
-        return self._checks() + "return true;"
+        return (
+            self._checks()
+            + "return at::has_internal_overlap(self) != at::MemOverlap::Yes;"
+        )
 
     def cpp_dispatch_prelude(self) -> str:
         return (
             self._checks()
+            + "at::assert_no_internal_overlap(self);\n"
             + "if (!self.numel()) { aot_result = self; return true; }\n"
             + "auto iterator = at::TensorIterator::borrowing_nullary_op(self);\n"
-            + "const bool strided = !iterator.is_contiguous();\n"
+            + "const bool strided = !iterator.is_contiguous() || self.is_neg();\n"
             + "const bool capture = c10::cuda::currentStreamCaptureStatusMayInitCtx() == c10::cuda::CaptureStatus::Active;"
         )
 
@@ -89,10 +100,6 @@ if (!(from >= -limit && from <= to && to <= limit && to - from <= limit)) return
             params = "const float b = float(from), c = float(to), a = c - b;"
         else:
             params = "const float a = float(std), b = float(mean), c = 0;"
-        if spec.get("strided", False):
-            view = "at::DimVector shape(32, 1), strides(32, 0);\nfor (int d = 0; d < sub.ndim(); ++d) { shape[d] = sub.shape()[d]; strides[d] = sub.strides(0)[d] / self.element_size(); }"
-        else:
-            view = "at::DimVector shape{sub.numel()}, strides{1};"
         return f"""
 auto* gen = at::get_generator_or_default<at::CUDAGeneratorImpl>(generator,
     at::cuda::detail::getDefaultCUDAGenerator(self.get_device()));
@@ -105,9 +112,8 @@ if (!iterator.can_use_32bit_indexing()) {{
 }}
 for (auto& sub : iterator.with_32bit_indexing()) {{
 const int64_t n = sub.numel();
-{view}
-const auto offset_bytes = reinterpret_cast<intptr_t>(sub.data_ptr(0)) - reinterpret_cast<intptr_t>(self.const_data_ptr());
-auto target = at::empty({{0}}, self.options()).set_(self.storage(), self.storage_offset() + offset_bytes / self.element_size(), shape, strides);
+auto target = cutedsl_aot_iteration_view(self, sub, 0, self.scalar_type());
+if (!strided) target = target.as_strided({{n}}, {{1}});
 const int32_t grid = std::min<int64_t>((n + {_CFG.RNG_BLOCK - 1}) / {_CFG.RNG_BLOCK},
     _naot_props->multiProcessorCount * (_naot_props->maxThreadsPerMultiProcessor / {_CFG.RNG_BLOCK}));
 const int32_t iterations = (n - 1) / (int64_t(grid) * {_CFG.RNG_BLOCK * 4}) + 1;

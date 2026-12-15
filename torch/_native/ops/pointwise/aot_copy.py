@@ -14,6 +14,11 @@ _META = load_by_path(
 )
 
 
+_VIEWS = load_by_path(
+    "cutedsl_aot_views", str(Path(__file__).parents[2] / "cutedsl/iteration_spec.py")
+)
+
+
 class Copy(NativeCoverage):
     ATEN_OP = "copy_"
     DISPATCH_KEY = "CUDA"
@@ -33,6 +38,7 @@ class Copy(NativeCoverage):
                     layout=layout,
                     full=full,
                     two_d=two_d,
+                    **({"large": [False, True]} if layout == "payload" else {}),
                     eligible=True,
                 )
                 for word in dict.fromkeys(
@@ -40,7 +46,7 @@ class Copy(NativeCoverage):
                 )
                 for layout, full, two_d in (
                     ("matrix", [False, True], False),
-                    ("payload", False, False),
+                    ("payload", [False, True], False),
                     ("vector", [False, True], [False, True]),
                     ("tma", True, False),
                 )
@@ -60,12 +66,12 @@ class Copy(NativeCoverage):
                 )
                 for word in (2, 4)
                 for full in (False, True)
-                for work in (1, 8)
+                for work in (1, _CFG.COPY_DENSE_WORK_PER_THREAD)
             ]
         )
 
     def cpp_includes(self) -> str:
-        return "#include <cstdlib>\n#include <c10/core/impl/COW.h>\n#include <ATen/MemoryOverlap.h>\n#include <ATen/ExpandUtils.h>\n#include <ATen/TensorIterator.h>\n#include <vector>\n#include <array>\n#include <tuple>"
+        return "#include <c10/util/env.h>\n#include <c10/core/impl/COW.h>\n#include <ATen/MemoryOverlap.h>\n#include <ATen/ExpandUtils.h>\n#include <ATen/TensorIterator.h>\n#include <vector>\n#include <array>\n#include <tuple>"
 
     def cpp_helpers(self) -> str:
         vector = _CFG.TRANSPOSE_VECTOR_MIN_BYTES
@@ -75,10 +81,12 @@ class Copy(NativeCoverage):
             f"src.scalar_type() == {ctype}"
             for ctype, _ in _CFG.POINTWISE_AOT_DTYPES.values()
         )
-        return f"""
+        return (
+            _VIEWS.cpp_iterator_view(_CFG.ITERATION_DIMS)
+            + f"""
 struct TransposeAotMatch {{
   int layout=0, word=1, work_per_thread=1;
-  bool full=false;
+  bool full=false, large=false;
   int64_t outer=1, b=0, middle=1, a=0, inner=1;
 }};
 inline TransposeAotMatch transpose_aot_match(const at::Tensor& out, const at::Tensor& src, const cudaDeviceProp* props) {{
@@ -113,9 +121,14 @@ inline TransposeAotMatch transpose_aot_match(const at::Tensor& out, const at::Te
     for (int d = first + 1; d < second; ++d) p.middle *= shape[d];
     for (int d = second + 1; d < iter.ndim(); ++d) p.outer *= shape[d];
   }}
-  if (p.inner != 1) {{ p.layout = {layouts["payload"]}; return p; }}
-  const auto tile = 64;
-  if (p.outer * p.middle > 65535 || (p.a + tile - 1) / tile > 65535 || (p.b + tile - 1) / tile > 65535) return p;
+  if (p.inner != 1) {{
+    p.full = p.inner % (16 / item) == 0 &&
+        (reinterpret_cast<uintptr_t>(out.const_data_ptr()) | reinterpret_cast<uintptr_t>(src.const_data_ptr())) % 16 == 0;
+    p.large = p.inner / (p.full ? 16 / item : 1) > {_CFG.TRANSPOSE_PAYLOAD_CHUNK};
+    p.layout = {layouts["payload"]}; return p;
+  }}
+  const auto tile = {_CFG.TRANSPOSE_TILE};
+  if (p.outer * p.middle > {_CFG.TRANSPOSE_GRID_LIMIT}) return p;
   const bool aligned = reinterpret_cast<uintptr_t>(out.const_data_ptr()) % 16 == 0 &&
       reinterpret_cast<uintptr_t>(src.const_data_ptr()) % 16 == 0;
   const bool tiled = aligned && p.a % (16 / p.word) == 0 && p.b % (16 / p.word) == 0;
@@ -123,10 +136,11 @@ inline TransposeAotMatch transpose_aot_match(const at::Tensor& out, const at::Te
   const bool vec = tiled && bytes >= (p.word == 2 ? {vector[2]} : {vector[4]});
   const bool use_tma = tiled && p.outer * p.middle > 1 && props->major == 10 &&
       p.outer * p.middle * p.a * p.b >= (p.word == 2 ? {tma[2]} : {tma[4]});
+  if (((use_tma ? p.a : p.b) + tile - 1) / tile > {_CFG.TRANSPOSE_GRID_LIMIT}) return p;
   const int view_word = !use_tma && vec ? 4 : p.word;
   if (src.storage_offset() * item % view_word || out.storage_offset() * item % view_word) return p;
   const int pack = vec ? 4 / p.word : 1;
-  const int actual_tile = vec && p.word < 4 ? 32 : tile;
+  const int actual_tile = vec && p.word < 4 ? {_CFG.TRANSPOSE_PACKED_TILE} : tile;
   p.full = aligned && p.a % (actual_tile * pack) == 0 && p.b % (actual_tile * pack) == 0;
   p.layout = use_tma ? {layouts["tma"]} : vec ? {layouts["vector"]} : {layouts["matrix"]};
   if (use_tma) p.full = true;
@@ -139,6 +153,7 @@ inline at::Tensor transpose_aot_words(const at::Tensor& t, int word) {{
       {{t.numel() * t.element_size() / word}}, {{1}});
 }}
 """
+        )
 
     def _checks(self) -> str:
         types = " || ".join(
@@ -165,7 +180,11 @@ if (!src._is_zerotensor()) {{
         )
 
     def cpp_covers(self) -> str:
-        return self._checks() + "return true;"
+        return (
+            "try {\n"
+            + self._checks()
+            + "return true;\n} catch (const c10::Error&) { return false; }"
+        )
 
     def cpp_dispatch_prelude(self) -> str:
         return (
@@ -185,7 +204,8 @@ if (!p.layout) {{
   if (p.word && (dense || iterator.is_contiguous())) {{
     p.layout = {self.LAYOUT_IDS["dense"]};
     p.full = (reinterpret_cast<uintptr_t>(src.const_data_ptr()) | reinterpret_cast<uintptr_t>(self.const_data_ptr())) % 16 == 0;
-    p.work_per_thread = self.nbytes() >= 64 * 1024 * 1024 ? 8 : 1;
+    const double fill = _naot_props->multiProcessorCount * _naot_props->maxThreadsPerMultiProcessor / double({_CFG.POINTWISE_REFERENCE_LANES});
+    p.work_per_thread = self.nbytes() >= {_CFG.COPY_DENSE_MIN_BYTES} * fill ? {_CFG.COPY_DENSE_WORK_PER_THREAD} : 1;
   }}
 }}
 """
@@ -198,6 +218,8 @@ if (!p.layout) {{
         if spec["layout"] == "dense":
             return f"p.layout == {mode} && p.word == {spec['word']} && p.full == {str(spec['full']).lower()} && p.work_per_thread == {spec['work_per_thread']}"
         match = f"p.layout == {mode} && p.word == {spec['word']} && p.full == {str(spec['full']).lower()}"
+        if spec["layout"] == "payload":
+            match += f" && p.large == {str(spec['large']).lower()}"
         if spec["layout"] == "vector":
             match += f" && ((p.outer == 1 && p.middle == 1) == {str(spec.get('two_d', False)).lower()})"
         return match
@@ -237,19 +259,14 @@ aot_result = self;
             return f"""
 std::vector<std::tuple<at::Tensor, at::Tensor, int32_t>> views;
 for (auto& sub : iterator.with_32bit_indexing()) {{
-  TORCH_INTERNAL_ASSERT(sub.ndim() <= 32);
   auto view = [&](const at::Tensor& tensor, int operand) {{
-    at::DimVector shape(32, 1), strides(32, 0);
-    for (int d = 0; d < sub.ndim(); ++d) {{ shape[d] = sub.shape()[d]; strides[d] = sub.strides(operand)[d] / tensor.element_size(); }}
-    const auto delta = reinterpret_cast<intptr_t>(sub.data_ptr(operand)) - reinterpret_cast<intptr_t>(tensor.const_data_ptr());
-    auto raw = at::empty({{0}}, tensor.options().dtype({dtype}));
-    return raw.set_(tensor.storage(), tensor.storage_offset() + delta / tensor.element_size(), shape, strides);
+    return cutedsl_aot_iteration_view(tensor, sub, operand, {dtype});
   }};
   views.push_back({{view(src._is_zerotensor() ? self : src, 1), view(self, 0), int32_t(sub.ndim())}});
 }}
 const bool negate = (src.is_neg() && !src._is_zerotensor()) != self.is_neg();
 for (const auto& view : views) {{
-  {launch_fn}(std::get<0>(view), std::get<0>(view), std::get<0>(view), std::get<1>(view), {mask}, 0.0f,
+  {launch_fn}(std::get<0>(view), std::get<0>(view), std::get<0>(view), std::get<1>(view), {mask}, int64_t(0), int32_t(0),
       int32_t(src._is_zerotensor() ? 2 : src.scalar_type() == at::kBFloat16), 0, 0,
       int32_t(self.scalar_type() == at::kBFloat16), std::get<2>(view), at::cuda::getCurrentCUDAStream());
 }}

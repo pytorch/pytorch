@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 import torch
-from torch._native.cutedsl.config import POINTWISE_ARCH_MAJORS
+from torch._native.cutedsl import config as _CFG
 from torch.testing._internal.common_device_type import (
     dtypes,
     instantiate_device_type_tests,
@@ -18,6 +18,7 @@ from torch.testing._internal.common_utils import (
     skipIfNoCuteDSL,
     TestCase,
 )
+from torch.testing._internal.cutedsl_utils import enable_pointwise_test_device
 
 
 if TYPE_CHECKING:
@@ -29,7 +30,11 @@ class TestPointwiseTma(TestCase):
 
     def setUp(self) -> None:
         super().setUp()
-        if torch.cuda.get_device_capability()[0] not in POINTWISE_ARCH_MAJORS:
+        enable_pointwise_test_device(self)
+        if (
+            torch.cuda.get_device_capability()
+            not in _CFG.POINTWISE_OVERRIDE_CAPABILITIES
+        ):
             self.skipTest("TMA requires a supported CUDA architecture")
 
     def _run(
