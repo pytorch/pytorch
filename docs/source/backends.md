@@ -393,6 +393,35 @@ These backends include:
 .. autoclass::  torch.backends.mkldnn.verbose
 ```
 
+```{eval-rst}
+.. currentmodule:: torch.backends.mkldnn.matmul
+```
+
+```{eval-rst}
+.. attribute::  allow_fp16_accumulation
+
+    A :class:`bool` that controls whether fp16 matrix multiplications that run
+    through oneDNN on the CPU may accumulate in fp16, which may be faster but is
+    less precise. Defaults to ``False``.
+
+    The setting permits fp16 accumulation rather than requiring it: oneDNN uses
+    a kernel that accumulates in fp16 only where it has one, and otherwise keeps
+    accumulating in fp32. It takes effect on x86 CPUs only; other CPUs and XPU
+    devices are not affected.
+
+    It applies to fp16 :func:`torch.nn.functional.linear` and
+    :func:`torch.matmul`, and to the other operators whose fp16 matrix products
+    go to oneDNN, such as :func:`torch.addmm`, :func:`torch.bmm`,
+    :func:`torch.baddbmm` and convolutions computed through a matrix
+    multiplication.
+
+    Linear weights that are packed ahead of time, for example by
+    :func:`torch.compile` with freezing, are packed for the value the setting
+    has at that time. :func:`torch.compile` recompiles when the setting changes.
+    An AOTInductor package keeps the weights as packed when it was compiled, so
+    use the same value when compiling and when running the package.
+```
+
 ## torch.backends.nnpack
 
 ```{eval-rst}

@@ -108,3 +108,25 @@ torch.backends.mkldnn.matmul.fp32_precision = "ieee"
 
 For such case, both `torch.backends.mkldnn.fp32_precision` and `torch.backends.mkldnn.matmul.fp32_precision`
 is overridden to bf16.
+
+(fp16_accumulation_on_mkldnn)=
+
+## FP16 accumulation on MKLDNN backend
+
+By default, oneDNN accumulates the products of FP16 matrix multiplications in FP32. On x86 CPUs, the flag
+below allows it to accumulate them in FP16 where it has a kernel that does so, which may be faster at the
+cost of numerical precision.
+
+```python
+torch.backends.mkldnn.matmul.allow_fp16_accumulation = True
+```
+
+To toggle the flag in C++, you can do
+
+```c++
+at::globalContext().setAllowFP16AccumulationOneDNN(true);
+```
+
+Linear weights that are packed ahead of time, for example by {func}`torch.compile` with freezing or by
+AOTInductor, are packed for the value the flag has at that time, so set it before compiling or exporting
+a model.

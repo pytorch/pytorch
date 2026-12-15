@@ -1,6 +1,7 @@
 #pragma once
 
 #include <ATen/Config.h>
+#include <ATen/Context.h>
 #include <ATen/core/List.h>
 #include <ATen/core/Tensor.h>
 #include <c10/util/ArrayRef.h>
@@ -84,6 +85,21 @@ const std::unordered_map<std::string_view, AttrFunction>& fusion_unary_attr_map(
 const std::unordered_map<std::string_view, dnnl::algorithm>& fusion_unary_alg_map();
 
 const std::unordered_map<std::string_view, dnnl::algorithm>& fusion_binary_alg_map();
+
+// oneDNN accumulates fp16 in f32 unless the attribute allows otherwise, so kernels that
+// accumulate in fp16 are only eligible once the user opts in. x86 only: elsewhere the setting
+// has no effect. A caller that reads the setting for something else in the same call passes
+// that value as `allowed`, so both uses agree if another thread changes it.
+inline void set_onednn_fp16_accumulation(
+    [[maybe_unused]] mkldnn::Attr& attr,
+    [[maybe_unused]] ScalarType dtype,
+    [[maybe_unused]] bool allowed = at::globalContext().allowFP16AccumulationOneDNN()) {
+#if defined(__x86_64__) || (defined(_M_X64) && !defined(_M_ARM64EC))
+  if (dtype == kHalf && allowed) {
+    attr.set_accumulation_mode(dnnl::accumulation_mode::any);
+  }
+#endif
+}
 
 #endif // AT_MKLDNN_ENABLED()
 }

@@ -70,6 +70,25 @@ mkldnn_scaled_mm(const Tensor& mat1, const Tensor& mat2,
 
 namespace at::native {
 
+// A weight prepacked while fp16 accumulation was allowed can be in an opaque layout that only
+// fp16-accumulating kernels accept, so unpack it if accumulation is no longer allowed.
+static mkldnn::MkldnnMemory fp16_weight_for_accumulation_mode(
+    const Tensor& weight,
+    [[maybe_unused]] bool fp16_accumulation_allowed) {
+  mkldnn::MkldnnMemory w = memory_from_const_tensor(weight);
+#if defined(__x86_64__) || (defined(_M_X64) && !defined(_M_ARM64EC))
+  if (weight.scalar_type() == kHalf && weight.is_mkldnn() && !fp16_accumulation_allowed &&
+      w.get_desc().is_opaque()) {
+    TORCH_WARN_ONCE(
+        "An fp16 linear weight packed while torch.backends.mkldnn.matmul.allow_fp16_accumulation "
+        "was True is used with it False, so it is unpacked on every call. Set it to the value "
+        "used when the model was compiled or exported.");
+    return w.to_public(nullptr, w.get_data_type());
+  }
+#endif
+  return w;
+}
+
 static bool use_mkldnn_bf32_linear() {
   return at::globalContext().float32Precision(at::Float32Backend::MKLDNN, at::Float32Op::MATMUL) == at::Float32Precision::BF16 &&
       mkldnn_bf16_device_check();
@@ -115,12 +134,14 @@ Tensor mkldnn_linear(
   const Tensor weight = (weight_t.is_mkldnn() || weight_t.is_contiguous()) ? weight_t : weight_t.contiguous();
   const mkldnn::MkldnnMemory w = memory_from_const_tensor(weight);
 
+  mkldnn::Attr op_attr;
+  set_onednn_fp16_accumulation(op_attr, self.scalar_type());
   mkldnn::MkldnnMemory y;
   if (bias.defined()) {
     const mkldnn::MkldnnMemory b = memory_from_const_tensor(bias);
-    mkldnn::inner_product_forward(x, w, b, y);
+    mkldnn::inner_product_forward(x, w, b, y, op_attr);
   } else {
-    mkldnn::inner_product_forward(x, w, y);
+    mkldnn::inner_product_forward(x, w, y, op_attr);
   }
 
   auto input_size = self.sizes();
@@ -258,7 +279,8 @@ Tensor mkldnn_linear_pointwise(
   if (bias.defined()) {
     mkldnn_bias = memory_from_const_tensor(bias);
   }
-  const mkldnn::MkldnnMemory w = memory_from_const_tensor(weight_t);
+  const bool fp16_acc = at::globalContext().allowFP16AccumulationOneDNN();
+  const mkldnn::MkldnnMemory w = fp16_weight_for_accumulation_mode(weight_t, fp16_acc);
 
   mkldnn::Attr op_attr = mkldnn::Attr();
   if (attr != "none") {
@@ -273,6 +295,7 @@ Tensor mkldnn_linear_pointwise(
   if (use_mkldnn_tf32_linear() && input_t.scalar_type() == at::kFloat){
     op_attr.set_fpmath_mode(dnnl_fpmath_mode_tf32);
   }
+  set_onednn_fp16_accumulation(op_attr, input_t.scalar_type(), fp16_acc);
   if (mkldnn_bias.has_value()) {
     mkldnn::inner_product_forward</*reorder_src=*/false, /*reorder_weight=*/false>(
         mkldnn_input,
@@ -356,7 +379,8 @@ Tensor mkldnn_linear_pointwise_binary(
   if (bias.defined()) {
     mkldnn_bias = memory_from_const_tensor(bias);
   }
-  const mkldnn::MkldnnMemory w = memory_from_const_tensor(weight_t);
+  const bool fp16_acc = at::globalContext().allowFP16AccumulationOneDNN();
+  const mkldnn::MkldnnMemory w = fp16_weight_for_accumulation_mode(weight_t, fp16_acc);
 
   auto other_desc = mkldnn_other.get_desc();
   auto op_attr = mkldnn::Attr::fuse_binary(it_binary->second, other_desc);
@@ -369,6 +393,7 @@ Tensor mkldnn_linear_pointwise_binary(
   if (use_mkldnn_tf32_linear() && input_t.scalar_type() == at::kFloat){
     op_attr.set_fpmath_mode(dnnl_fpmath_mode_tf32);
   }
+  set_onednn_fp16_accumulation(op_attr, input_t.scalar_type(), fp16_acc);
 
   if (mkldnn_bias.has_value()) {
     mkldnn::inner_product_forward_binary</*reorder_src=*/false, /*reorder_weight=*/false>(
