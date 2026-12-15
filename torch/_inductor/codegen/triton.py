@@ -9761,9 +9761,8 @@ def template_reduction_epilogue_supported(
     ):
         return False
     size = template.get_size()
-    # N sets whether a tile spans the rows, so it must be static. A dynamic M
-    # must be backed, so autotuning and the fusion benchmark have a hint.
-    # SizeHintMultiKernel's per-hint kernels are untested with these epilogues.
+    # N sets whether a tile spans the rows, so it must be static; a dynamic M
+    # must be backed for hints. SizeHintMultiKernel is untested here.
     # The batched (bmm) template specializes dynamic sizes.
     if not all(isinstance(s, sympy.Integer) for s in size[1:]) or (
         not isinstance(size[0], sympy.Integer)
