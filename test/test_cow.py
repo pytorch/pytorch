@@ -261,6 +261,61 @@ class TestCOWDevice(TestCase):
                 self.assertEqual(x, inp)
                 self.assertEqual(y, inp + 1)
 
+    @expectedFailureXPU  # https://github.com/intel/torch-xpu-ops/issues/6669
+    @parametrize("captured", [False, True])
+    @parametrize("reuse_on_a", [False, True])
+    def test_materialized_allocation_reuse(self, device, captured, reuse_on_a):
+        mod = torch.get_device_module(device)
+        with _streams(device) as (a, b):
+            with _capture(a, captured) as graph:
+                x = torch.ones(1024, device=device)
+                y = x._lazy_clone()
+                b.wait_stream(a)
+                with mod.stream(b):
+                    device_sleep(device, 10_000_000)
+                    ptr = y.data_ptr()
+                device_sleep(device, 10_000_000)
+                out = y * 2
+                del y
+                with mod.stream(a if reuse_on_a else b):
+                    replacement = torch.empty_like(x)
+                    self.assertEqual(replacement.data_ptr() == ptr, reuse_on_a)
+                    replacement.fill_(99)
+                a.wait_stream(b)
+            if captured:
+                graph.replay()
+            self.assertEqual(out, torch.full_like(out, 2))
+            self.assertEqual(replacement, torch.full_like(replacement, 99))
+            self.assertEqual(x, torch.ones_like(x))
+
+    # https://github.com/intel/torch-xpu-ops/issues/6669
+    @parametrize(
+        "complete",
+        [True, subtest(False, decorators=[expectedFailureXPU])],
+    )
+    def test_retired_allocation_is_bounded_and_released(self, device, complete):
+        mod = torch.get_device_module(device)
+        initial = mod.memory_allocated(device)
+        x = torch.ones(16 * 1024, device=device)
+        nbytes = x.nbytes
+        for _ in range(4):
+            y = x._lazy_clone()
+            x.add_(1)
+            if complete:
+                torch._C._cow_record_done(x)
+            del y
+            self.assertEqual(
+                mod.memory_allocated(device),
+                initial + (1 if complete else 2) * nbytes,
+            )
+        weak_storage = x.untyped_storage()._weak_ref()
+        try:
+            del x
+            self.assertTrue(torch.UntypedStorage._expired(weak_storage))
+            self.assertEqual(mod.memory_allocated(device), initial)
+        finally:
+            torch.UntypedStorage._free_weak_ref(weak_storage)
+
     # COW cross-stream ordering not yet supported on XPU
     @skipXPUIf(True, "https://github.com/intel/torch-xpu-ops/issues/6579")
     @parametrize("captured", [False, True])
@@ -373,61 +428,6 @@ class TestCOWDevice(TestCase):
                 for i, (y, z) in enumerate(snapshots):
                     self.assertEqual(y, torch.full_like(y, i + 11))
                     self.assertEqual(z, torch.full_like(z, i + 21))
-
-    @expectedFailureXPU  # https://github.com/intel/torch-xpu-ops/issues/6669
-    @parametrize("captured", [False, True])
-    @parametrize("reuse_on_a", [False, True])
-    def test_materialized_allocation_reuse(self, device, captured, reuse_on_a):
-        mod = torch.get_device_module(device)
-        with _streams(device) as (a, b):
-            with _capture(a, captured) as graph:
-                x = torch.ones(1024, device=device)
-                y = x._lazy_clone()
-                b.wait_stream(a)
-                with mod.stream(b):
-                    device_sleep(device, 10_000_000)
-                    ptr = y.data_ptr()
-                device_sleep(device, 10_000_000)
-                out = y * 2
-                del y
-                with mod.stream(a if reuse_on_a else b):
-                    replacement = torch.empty_like(x)
-                    self.assertEqual(replacement.data_ptr() == ptr, reuse_on_a)
-                    replacement.fill_(99)
-                a.wait_stream(b)
-            if captured:
-                graph.replay()
-            self.assertEqual(out, torch.full_like(out, 2))
-            self.assertEqual(replacement, torch.full_like(replacement, 99))
-            self.assertEqual(x, torch.ones_like(x))
-
-    # https://github.com/intel/torch-xpu-ops/issues/6669
-    @parametrize(
-        "complete",
-        [True, subtest(False, decorators=[expectedFailureXPU])],
-    )
-    def test_retired_allocation_is_bounded_and_released(self, device, complete):
-        mod = torch.get_device_module(device)
-        initial = mod.memory_allocated(device)
-        x = torch.ones(16 * 1024, device=device)
-        nbytes = x.nbytes
-        for _ in range(4):
-            y = x._lazy_clone()
-            x.add_(1)
-            if complete:
-                torch._C._cow_record_done(x)
-            del y
-            self.assertEqual(
-                mod.memory_allocated(device),
-                initial + (1 if complete else 2) * nbytes,
-            )
-        weak_storage = x.untyped_storage()._weak_ref()
-        try:
-            del x
-            self.assertTrue(torch.UntypedStorage._expired(weak_storage))
-            self.assertEqual(mod.memory_allocated(device), initial)
-        finally:
-            torch.UntypedStorage._free_weak_ref(weak_storage)
 
     @expectedFailureXPU  # https://github.com/intel/torch-xpu-ops/issues/6669
     @parametrize("same_stream", [False, True])
