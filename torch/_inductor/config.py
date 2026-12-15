@@ -3109,6 +3109,14 @@ class aot_inductor:
     # flag to decide whether to create a submodule for constant graph.
     use_runtime_constant_folding: bool = False
 
+    # Whether to run the slow max-autotune passes and combo-kernel
+    # benchmarking for the constant-folding graph. That graph runs once at
+    # model load to pre-transform weights, so benchmarking many kernel
+    # configs for it spends compile time on kernels whose runtime does not
+    # recur. When False (the default), the constant graph is compiled with
+    # only default autotuning; set to True to tune it like the main graph.
+    autotune_const_graph: bool = False
+
     # Fail the compile unless AOTI's CUDA graph runtime can capture and correctly
     # replay the whole model, so it can run through
     # AOTInductorModelContainerRunWithLazyCudaGraphs.

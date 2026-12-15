@@ -150,6 +150,7 @@ from .object_protocol import (
     ternary_iop,
     ternary_op,
     type_init,
+    type_is_immutable,
     vt_identity_compare,
 )
 from .sets import FrozensetVariable, SetVariable
@@ -486,10 +487,24 @@ class TypeVariable(VariableTracker):
     ) -> VariableTracker:
         return ConstDictVariable({}, mutation_type=ValueMutationNew())
 
+    def _type_mro(
+        self,
+        tx: "InstructionTranslatorBase",
+        args: list[VariableTracker],
+        kwargs: dict[str, VariableTracker],
+    ) -> VariableTracker | None:
+        cls = self.as_python_constant()
+        if type(cls) is not type or not type_is_immutable(cls):
+            return None
+        # type_set_bases rejects immutable types, so __mro__ equals type.mro(cls).
+        items = self._type_get_mro(tx).items
+        return variables.ListVariable(list(items), mutation_type=ValueMutationNew())
+
     tp_methods = {
         "__instancecheck__": Method(_type_instancecheck),
         "__subclasscheck__": Method(_type_subclasscheck),
         "__prepare__": Method(_type_prepare),
+        "mro": Method(_type_mro),
     }
 
     def tp_new_impl(
@@ -554,7 +569,7 @@ class TypeVariable(VariableTracker):
         return VariableTracker.build(tx, self.as_python_constant().__flags__, source)
 
     # type_getsets[] type_get_mro (getset)
-    def _type_get_mro(self, tx: "InstructionTranslatorBase") -> VariableTracker:
+    def _type_get_mro(self, tx: "InstructionTranslatorBase") -> TupleVariable:
         source = self.source and TypeMROSource(self.source)
         items = [
             VariableTracker.build(tx, cls, source and GetItemSource(source, i))
@@ -2824,14 +2839,25 @@ class BuiltinVariable(TypeVariable):
         return variables.SuperVariable.create(a, b)
 
     def call_classmethod(
-        self, tx: "InstructionTranslatorBase", func: VariableTracker
+        self,
+        tx: "InstructionTranslatorBase",
+        *args: VariableTracker,
+        **kwargs: VariableTracker,
     ) -> VariableTracker:
-        return variables.ClassMethodVariable.create(func)
+        # cm_init: _PyArg_NoKeywords, then PyArg_UnpackTuple(args, name, 1, 1)
+        no_keywords(tx, "classmethod", kwargs)
+        check_positional(tx, "classmethod", len(args), 1, 1)
+        return variables.ClassMethodVariable.create(args[0])
 
     def call_staticmethod(
-        self, tx: "InstructionTranslatorBase", func: VariableTracker
+        self,
+        tx: "InstructionTranslatorBase",
+        *args: VariableTracker,
+        **kwargs: VariableTracker,
     ) -> VariableTracker:
-        return variables.StaticMethodVariable.create(func)
+        no_keywords(tx, "staticmethod", kwargs)
+        check_positional(tx, "staticmethod", len(args), 1, 1)
+        return variables.StaticMethodVariable.create(args[0])
 
     def call_next(
         self,
@@ -3612,8 +3638,8 @@ class HasAttrBuiltinVariable(BuiltinVariable):
             args = [
                 a.realize() if isinstance(a, LazyVariableTracker) else a for a in args
             ]
-        if len(args) != 2 or kwargs:
-            raise_observed_exception(TypeError, tx)
+        no_keywords(tx, "hasattr", kwargs)
+        check_positional(tx, "hasattr", len(args), 2, 2)
         from .object_protocol import generic_hasattr
 
         obj, attr = args
