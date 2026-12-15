@@ -1799,7 +1799,7 @@ class AOTInductorModelBase {
       DeviceStreamType stream,
       AOTIProxyExecutorHandle proxy_executor,
       std::optional<int64_t> max_graphs) {
-    auto& manager = cuda_graph_manager(max_graphs);
+    auto& manager = cuda_graph_manager(max_graphs, /*static_inputs=*/false);
     auto inputs =
         steal_from_raw_handles_to_raii_handles(input_handles, num_inputs());
     auto borrowed_inputs = borrow_cuda_graph_inputs(inputs);
@@ -1808,6 +1808,24 @@ class AOTInductorModelBase {
         borrowed_inputs.data(),
         borrowed_inputs.size(),
         output_handles,
+        num_outputs(),
+        stream);
+    AOTI_RUNTIME_CUDA_CHECK(cudaEventRecord(*run_finished_, stream));
+  }
+
+  // Runs the model once eagerly, then captures on the caller's inputs.
+  void capture_cuda_graphs_with_static_inputs(
+      AtenTensorHandle* input_handles,
+      DeviceStreamType stream,
+      AOTIProxyExecutorHandle proxy_executor) {
+    auto& manager = cuda_graph_manager(std::nullopt, /*static_inputs=*/true);
+    auto inputs =
+        steal_from_raw_handles_to_raii_handles(input_handles, num_inputs());
+    auto borrowed_inputs = borrow_cuda_graph_inputs(inputs);
+    manager.capture_static(
+        cuda_graph_region(proxy_executor),
+        borrowed_inputs.data(),
+        borrowed_inputs.size(),
         num_outputs(),
         stream);
     AOTI_RUNTIME_CUDA_CHECK(cudaEventRecord(*run_finished_, stream));
@@ -2546,7 +2564,9 @@ class AOTInductorModelBase {
       std::unique_ptr<CudaGraphManager, void (*)(CudaGraphManager*)>;
   CudaGraphManagerPtr cudagraph_manager_{nullptr, nullptr};
 
-  CudaGraphManager& cuda_graph_manager(std::optional<int64_t> max_graphs) {
+  CudaGraphManager& cuda_graph_manager(
+      std::optional<int64_t> max_graphs,
+      bool static_inputs) {
     AOTI_RUNTIME_CHECK(
         cudagraphs_,
         "Running as CUDA graphs requires compiling the model with "
@@ -2557,11 +2577,19 @@ class AOTInductorModelBase {
       AOTI_RUNTIME_CUDA_CHECK(cudaEventCreate(&run_finished));
       run_finished_.emplace(run_finished);
     }
+    if (cudagraph_manager_ &&
+        cudagraph_manager_->static_inputs() != static_inputs) {
+      AOTI_RUNTIME_CHECK(
+          cudagraph_manager_->num_graphs() == 0,
+          "The CUDA graph I/O mode can't change once graphs are captured");
+      cudagraph_manager_.reset();
+    }
     if (!cudagraph_manager_) {
       CudaGraphOptions options;
       if (max_graphs) {
         options.max_graphs = *max_graphs;
       }
+      options.static_inputs = static_inputs;
       // Keep the CUDA graph shim references out of models compiled without
       // aot_inductor.cudagraphs.
       cudagraph_manager_ = CudaGraphManagerPtr(

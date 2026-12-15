@@ -656,10 +656,12 @@ class CppWrapperCpu(PythonWrapperCodegen):
         if config.aot_inductor.dynamic_linkage:
             if config.aot_inductor.cudagraphs:
                 self.header.splice_aot("#define AOTI_CUDA_GRAPHS")
-            with open(
-                os.path.join(os.path.dirname(__file__), "aoti_runtime", "interface.cpp")
-            ) as f:
+            runtime_dir = os.path.join(os.path.dirname(__file__), "aoti_runtime")
+            with open(os.path.join(runtime_dir, "interface.cpp")) as f:
                 self.header.splice_aot(f.read())
+            if config.aot_inductor.cudagraphs:
+                with open(os.path.join(runtime_dir, "cuda_graph_interface.cpp")) as f:
+                    self.header.splice_aot(f.read())
         else:
             # we produce a separate model header for each model in static linkage
             self.header.splice_aot(f"""#include \"{self.model_class_name_suffix}.h\"""")

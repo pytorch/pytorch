@@ -19,7 +19,6 @@
 #include <limits>
 #include <map>
 #include <memory>
-#include <mutex>
 #include <optional>
 #include <set>
 #include <string>
@@ -37,12 +36,17 @@ struct CudaGraphOptions {
   // Calls with new keys run eagerly once this many graphs exist; 0 never
   // captures.
   int64_t max_graphs = 8;
+  // The static-inputs I/O mode (AOTI_CUDA_GRAPH_IO_STATIC_INPUTS): graphs are
+  // captured with capture_static() on the caller's inputs, with no max_graphs
+  // cap.
+  bool static_inputs = false;
 };
 
 // Runs a capturable part of a model instance eagerly or as CUDA graphs, one
 // graph per input layout (dtypes, sizes, strides). The graphs share one
 // memory pool, so replays run one at a time; each copies the inputs in and
-// clones the outputs out. As with torch.cuda.graph, a failed capture's error
+// clones the outputs out; static-inputs graphs read and write the caller's
+// inputs in place instead. As with torch.cuda.graph, a failed capture's error
 // propagates to the caller; the key captures again on its next call. A
 // failed capture's memory stays in the pool until reset(), or until the next
 // capture if no graph exists. Unlike torch.cuda.graph, a capture doesn't
@@ -51,6 +55,9 @@ struct CudaGraphOptions {
 // (backend:cudaMallocAsync in PYTORCH_ALLOC_CONF or PYTORCH_CUDA_ALLOC_CONF),
 // which the shim's memory pools don't support, every capture fails, so each
 // key's calls throw after warm-up; use max_graphs=0 there.
+//
+// Not thread-safe: like the model instance that owns it, a manager serves one
+// call at a time. Threads may take turns.
 class CudaGraphManager {
  public:
   explicit CudaGraphManager(int32_t device_index, CudaGraphOptions options = {})
@@ -96,9 +103,7 @@ class CudaGraphManager {
   //   between them (aot_inductor.cudagraphs rejects models that would).
   // - fn doesn't use random numbers: graphs have no RNG state, so its capture
   //   fails.
-  // - fn is safe to call from several threads at once, including while another
-  //   thread captures it, and doesn't call back into the manager, since
-  //   captures hold the manager's lock.
+  // - fn doesn't call back into the manager.
   // - A graph keeps reading everything else fn read at capture, e.g.
   //   constants, at the same addresses: call reset() before replacing or
   //   freeing any of it, with no run() in flight until that's done.
@@ -121,51 +126,35 @@ class CudaGraphManager {
       size_t num_outputs,
       cudaStream_t stream) {
     std::fill(outputs, outputs + num_outputs, nullptr);
+    AOTI_RUNTIME_CHECK(
+        !options_.static_inputs,
+        std::string(kStaticInputsError) + "run() isn't available");
     // A null stream means the legacy default stream of the current device.
     AOTICudaGuard device_guard(device_index_);
-    cudaStreamCaptureStatus status = cudaStreamCaptureStatusNone;
-    AOTI_RUNTIME_CUDA_CHECK(cudaStreamIsCapturing(stream, &status));
-    AOTI_RUNTIME_CHECK(
-        status == cudaStreamCaptureStatusNone,
-        "CudaGraphManager: can't run inside a CUDA graph capture");
+    check_not_capturing(stream);
 
     auto key = make_key(inputs, num_inputs);
-    std::unique_lock<std::mutex> lock(mutex_);
     auto it = graphs_.find(key);
     if (it == graphs_.end()) {
-      bool eager = false;
       if (graphs_.size() >= static_cast<size_t>(options_.max_graphs)) {
         warn_max_graphs();
-        eager = true;
-      }
-      bool warming_up = false;
-      if (!eager) {
-        if (warmups_.size() >= kMaxWarmupEntries && warmups_.count(key) == 0) {
-          warmups_.clear();
-        }
-        auto& warmup = warmups_[key];
-        warming_up = warmup.calls < options_.warmup_calls ||
-            (options_.warmup_calls > 0 &&
-             warmup.threads.count(thread_token()) == 0);
-        eager = warming_up;
-      }
-      if (eager) {
-        lock.unlock();
         run_eagerly(fn, inputs, outputs, num_outputs, stream);
-        if (warming_up) {
-          // Only a call that succeeded did the thread's lazy setup. The entry
-          // is gone if the key was captured or forgotten meanwhile.
-          lock.lock();
-          auto found = warmups_.find(key);
-          if (found != warmups_.end()) {
-            auto& threads = found->second.threads;
-            ++found->second.calls;
-            if (threads.size() >= kMaxWarmupEntries) {
-              threads.clear();
-            }
-            threads.insert(thread_token());
-          }
+        return;
+      }
+      if (warmups_.size() >= kMaxWarmupEntries && warmups_.count(key) == 0) {
+        warmups_.clear();
+      }
+      auto& warmup = warmups_[key];
+      if (warmup.calls < options_.warmup_calls ||
+          (options_.warmup_calls > 0 &&
+           warmup.threads.count(thread_token()) == 0)) {
+        run_eagerly(fn, inputs, outputs, num_outputs, stream);
+        // Only a call that succeeded did the thread's lazy setup.
+        ++warmup.calls;
+        if (warmup.threads.size() >= kMaxWarmupEntries) {
+          warmup.threads.clear();
         }
+        warmup.threads.insert(thread_token());
         return;
       }
       auto graph = capture(fn, inputs, num_inputs, num_outputs, stream);
@@ -175,10 +164,40 @@ class CudaGraphManager {
     replay(*it->second, inputs, outputs, num_outputs, stream);
   }
 
+  // Static-inputs mode: calls fn eagerly once, then captures it on `inputs`
+  // themselves, without replaying the capture. Fails if a graph for the
+  // inputs' layouts exists. Requirements as for run(), except that the graph
+  // reads and writes `inputs`, which must stay allocated at the same
+  // addresses while the graph exists.
+  template <typename Fn>
+  void capture_static(
+      Fn&& fn,
+      AtenTensorHandle* inputs,
+      size_t num_inputs,
+      size_t num_outputs,
+      cudaStream_t stream) {
+    AOTI_RUNTIME_CHECK(
+        options_.static_inputs,
+        "CudaGraphManager: capture_static() needs the static-inputs mode");
+    AOTICudaGuard device_guard(device_index_);
+    check_not_capturing(stream);
+    auto key = make_key(inputs, num_inputs);
+    AOTI_RUNTIME_CHECK(
+        graphs_.count(key) == 0,
+        std::string(kStaticInputsError) +
+            "this model instance already has a graph for these input layouts");
+    // Loads kernels and sets up libraries such as cuBLAS for this thread
+    // outside the capture.
+    std::vector<AtenTensorHandle> eager_outputs(num_outputs, nullptr);
+    run_eagerly(fn, inputs, eager_outputs.data(), num_outputs, stream);
+    delete_outputs(eager_outputs.data(), num_outputs);
+    graphs_.emplace(
+        std::move(key), capture(fn, inputs, num_inputs, num_outputs, stream));
+  }
+
   // Drops all graphs and returns the pool's memory, including any a failed
   // capture left; the next capture starts a new pool.
   void reset() {
-    std::lock_guard<std::mutex> lock(mutex_);
     AOTICudaGuard device_guard(device_index_);
     // The last replay may still be using the graphs' buffers.
     AOTI_RUNTIME_CUDA_CHECK(cudaEventSynchronize(last_replay_.get()));
@@ -188,9 +207,12 @@ class CudaGraphManager {
     warned_max_graphs_ = false;
   }
 
-  size_t num_graphs() {
-    std::lock_guard<std::mutex> lock(mutex_);
+  size_t num_graphs() const {
     return graphs_.size();
+  }
+
+  bool static_inputs() const {
+    return options_.static_inputs;
   }
 
   // Caps the keys remembered for warm-up, and the threads remembered per key.
@@ -204,6 +226,22 @@ class CudaGraphManager {
 
  private:
   static constexpr size_t kNoOutput = std::numeric_limits<size_t>::max();
+  static constexpr const char* kStaticInputsError =
+      "AOTInductor CUDA graphs (static inputs): ";
+
+  void check_not_capturing(cudaStream_t stream) {
+    cudaStreamCaptureStatus status = cudaStreamCaptureStatusNone;
+    AOTI_RUNTIME_CUDA_CHECK(cudaStreamIsCapturing(stream, &status));
+    AOTI_RUNTIME_CHECK(
+        status == cudaStreamCaptureStatusNone,
+        "CudaGraphManager: can't run inside a CUDA graph capture");
+  }
+
+  static uintptr_t data_address(AtenTensorHandle tensor) {
+    void* data = nullptr;
+    AOTI_TORCH_ERROR_CODE_CHECK(aoti_torch_get_data_ptr(tensor, &data));
+    return reinterpret_cast<uintptr_t>(data);
+  }
 
   static CudaGraphOptions checked(const CudaGraphOptions& options) {
     AOTI_RUNTIME_CHECK(
@@ -256,6 +294,9 @@ class CudaGraphManager {
     std::vector<size_t> separate_outputs;
     // Each output's layout, read once; static outputs are never restrided.
     std::vector<TensorLayout> output_layouts;
+    // Static-inputs mode: each input's address and layout key at capture.
+    std::vector<uintptr_t> input_addresses;
+    std::vector<std::vector<int64_t>> input_layout_keys;
   };
 
   static TensorLayout layout_of(AtenTensorHandle tensor) {
@@ -475,6 +516,16 @@ class CudaGraphManager {
     }
   }
 
+  static void append_layout_key(
+      std::vector<int64_t>& key,
+      AtenTensorHandle input) {
+    auto layout = layout_of(input);
+    key.push_back(layout.dtype);
+    key.push_back(layout.dim);
+    key.insert(key.end(), layout.sizes, layout.sizes + layout.dim);
+    key.insert(key.end(), layout.strides, layout.strides + layout.dim);
+  }
+
   // Keys don't include the device, so every call checks it.
   std::vector<int64_t> make_key(AtenTensorHandle* inputs, size_t num_inputs) {
     std::vector<int64_t> key;
@@ -494,11 +545,7 @@ class CudaGraphManager {
           "CudaGraphManager: input " + std::to_string(i) +
               " is not on the manager's device, cuda:" +
               std::to_string(device_index_));
-      auto layout = layout_of(inputs[i]);
-      key.push_back(layout.dtype);
-      key.push_back(layout.dim);
-      key.insert(key.end(), layout.sizes, layout.sizes + layout.dim);
-      key.insert(key.end(), layout.strides, layout.strides + layout.dim);
+      append_layout_key(key, inputs[i]);
     }
     return key;
   }
@@ -626,11 +673,17 @@ class CudaGraphManager {
     {
       // Allocated outside the capture, for copies outside the graph to write,
       // and on the caller's stream rather than the manager's, which is
-      // destroyed with it.
+      // destroyed with it. Static-inputs graphs read the caller's inputs.
       AOTICudaStreamGuard stream_guard(stream, device_index_);
       std::vector<AtenTensorHandle> input_handles;
       input_handles.reserve(num_inputs);
       for (size_t i = 0; i < num_inputs; ++i) {
+        if (options_.static_inputs) {
+          input_handles.push_back(inputs[i]);
+          graph->input_addresses.push_back(data_address(inputs[i]));
+          append_layout_key(graph->input_layout_keys.emplace_back(), inputs[i]);
+          continue;
+        }
         auto layout = layout_of(inputs[i]);
         int64_t extent = storage_extent(layout);
         int64_t stride = 1;
@@ -652,7 +705,9 @@ class CudaGraphManager {
         graph->input_storage.push_back(storage_of(layout));
         input_handles.push_back(view);
       }
-      group_input_copies(*graph);
+      if (!options_.static_inputs) {
+        group_input_copies(*graph);
+      }
 
       // The region's allocations come from the pool.
       AOTICudaStreamGuard capture_guard(capture_stream_.get(), device_index_);
@@ -675,7 +730,9 @@ class CudaGraphManager {
               device_index == device_index_,
           "CudaGraphManager: an output of fn is not on the manager's device");
     }
-    group_output_copies(*graph);
+    if (!options_.static_inputs) {
+      group_output_copies(*graph);
+    }
     return graph;
   }
 
@@ -719,7 +776,6 @@ class CudaGraphManager {
   AOTICudaEventDisableTiming last_replay_;
   // Shared by all graphs, created with the first one.
   std::optional<AOTICudaMemPool> pool_;
-  std::mutex mutex_;
   bool warned_max_graphs_ = false;
   // Eager calls of each key not yet captured, and the threads that made them.
   struct Warmup {
