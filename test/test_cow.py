@@ -18,6 +18,7 @@ from torch.testing._internal.common_utils import (
     requires_cuda_python_bindings,
     run_tests,
     skipIfRocm,
+    subtest,
     TEST_CUDA,
     TEST_CUDA_GRAPH,
     TEST_XPU,
@@ -380,6 +381,135 @@ class TestCOWDevice(TestCase):
                     self.assertEqual(y, torch.full_like(y, i + 11))
                     self.assertEqual(z, torch.full_like(z, i + 21))
 
+    @expectedFailureXPU  # https://github.com/intel/torch-xpu-ops/issues/6669
+    @parametrize("captured", [False, True])
+    @parametrize("reuse_on_a", [False, True])
+    def test_materialized_allocation_reuse(self, device, captured, reuse_on_a):
+        mod = torch.get_device_module(device)
+        with _streams(device) as (a, b):
+            with _capture(a, captured) as graph:
+                x = torch.ones(1024, device=device)
+                y = x._lazy_clone()
+                b.wait_stream(a)
+                with mod.stream(b):
+                    _device_sleep(device, 10_000_000)
+                    ptr = y.data_ptr()
+                _device_sleep(device, 10_000_000)
+                out = y * 2
+                del y
+                with mod.stream(a if reuse_on_a else b):
+                    replacement = torch.empty_like(x)
+                    self.assertEqual(replacement.data_ptr() == ptr, reuse_on_a)
+                    replacement.fill_(99)
+                a.wait_stream(b)
+            if captured:
+                graph.replay()
+            self.assertEqual(out, torch.full_like(out, 2))
+            self.assertEqual(replacement, torch.full_like(replacement, 99))
+            self.assertEqual(x, torch.ones_like(x))
+
+    # https://github.com/intel/torch-xpu-ops/issues/6669
+    @parametrize(
+        "complete",
+        [True, subtest(False, decorators=[expectedFailureXPU])],
+    )
+    def test_retired_allocation_is_bounded_and_released(self, device, complete):
+        mod = torch.get_device_module(device)
+        initial = mod.memory_allocated(device)
+        x = torch.ones(16 * 1024, device=device)
+        nbytes = x.nbytes
+        for _ in range(4):
+            y = x._lazy_clone()
+            x.add_(1)
+            if complete:
+                torch._C._cow_record_done(x)
+            del y
+            self.assertEqual(
+                mod.memory_allocated(device),
+                initial + (1 if complete else 2) * nbytes,
+            )
+        weak_storage = x.untyped_storage()._weak_ref()
+        try:
+            del x
+            self.assertTrue(torch.UntypedStorage._expired(weak_storage))
+            self.assertEqual(mod.memory_allocated(device), initial)
+        finally:
+            torch.UntypedStorage._free_weak_ref(weak_storage)
+
+    @expectedFailureXPU  # https://github.com/intel/torch-xpu-ops/issues/6669
+    @parametrize("same_stream", [False, True])
+    def test_lazy_clone_graph_input_uses_eager_copy(self, device, same_stream):
+        mod = torch.get_device_module(device)
+        a = mod.Stream(device=device)
+        current = mod.current_stream(device)
+        with mod.stream(a if same_stream else current):
+            inp = torch.ones(1024, device=device)
+        ptr = inp.data_ptr()
+        a.wait_stream(current)
+        with mod.stream(a):
+            with _capture(a) as graph:
+                out = inp._lazy_clone()
+                readonly = out * 2
+                out.add_(1)
+            self.assertFalse(torch._C._is_cow_tensor(inp))
+            self.assertFalse(torch._C._is_cow_tensor(out))
+            self.assertEqual(inp.data_ptr(), ptr)
+            self.assertNotEqual(out.data_ptr(), ptr)
+            for value in [3, 7]:
+                inp.fill_(value)
+                graph.replay()
+                self.assertEqual(readonly, inp * 2)
+                self.assertEqual(out, inp + 1)
+        current.wait_stream(a)
+
+    @expectedFailureXPU  # https://github.com/intel/torch-xpu-ops/issues/6669
+    def test_capture_boundary_errors(self, device):
+        mod = torch.get_device_module(device)
+        a = mod.Stream(device=device)
+        x = torch.ones(1024, device=device)
+        y = x._lazy_clone()
+        with _capture(a) as graph:
+            with self.assertRaisesRegex(RuntimeError, "Materialize COW graph inputs"):
+                y * 2
+            with self.assertRaisesRegex(RuntimeError, "complete COW uses across"):
+                torch._C._cow_record_done(x)
+        self.assertTrue(torch._C._is_cow_tensor(y))
+        del y, graph
+        x.add_(1)
+
+        with _capture(a) as graph:
+            x = torch.ones(1024, device=device)
+            y = x._lazy_clone()
+            x.add_(1)
+        for tensor in [x, y]:
+            with self.assertRaisesRegex(RuntimeError, "complete COW uses across"):
+                torch._C._cow_record_done(tensor)
+        del tensor
+        with self.assertRaisesRegex(
+            RuntimeError, "across CUDA graph capture boundaries"
+        ):
+            y.data_ptr()
+        del x
+        graph.replay()
+        y.add_(1)
+        self.assertEqual(y, torch.full_like(y, 2))
+        graph.replay()
+        self.assertEqual(y, torch.ones_like(y))
+
+    @expectedFailureXPU  # https://github.com/intel/torch-xpu-ops/issues/6670
+    def test_graph_output_snapshot(self, device):
+        with _streams(device, 1) as (a,):
+            inp = torch.ones(1024, device=device)
+            with _capture(a) as graph:
+                out = inp * 2
+            graph.replay()
+            snapshot = out._lazy_clone()
+            self.assertFalse(torch._C._is_cow_tensor(snapshot))
+            inp.fill_(3)
+            graph.replay()
+            self.assertEqual(snapshot, torch.full_like(snapshot, 2))
+            self.assertEqual(out, torch.full_like(out, 6))
+
     @unittest.skipUnless(has_triton(), "requires Triton")
     def test_compile_reduce_overhead(self, device):
         def fn(x):
@@ -438,54 +568,6 @@ class TestCOWCudaOnly(TestCase):
             self.assertEqual(y, x)
             self.assertEqual(late, torch.full_like(late, 3))
 
-    @parametrize("captured", [False, True])
-    @parametrize("reuse_on_a", [False, True])
-    def test_materialized_allocation_reuse(self, device, captured, reuse_on_a):
-        with _streams(device) as (a, b):
-            with _capture(a, captured) as graph:
-                x = torch.ones(1024, device=device)
-                y = x._lazy_clone()
-                b.wait_stream(a)
-                with torch.cuda.stream(b):
-                    torch.cuda._sleep(10_000_000)
-                    ptr = y.data_ptr()
-                torch.cuda._sleep(10_000_000)
-                out = y * 2
-                del y
-                with torch.cuda.stream(a if reuse_on_a else b):
-                    replacement = torch.empty_like(x)
-                    self.assertEqual(replacement.data_ptr() == ptr, reuse_on_a)
-                    replacement.fill_(99)
-                a.wait_stream(b)
-            if captured:
-                graph.replay()
-            self.assertEqual(out, torch.full_like(out, 2))
-            self.assertEqual(replacement, torch.full_like(replacement, 99))
-            self.assertEqual(x, torch.ones_like(x))
-
-    @parametrize("complete", [False, True])
-    def test_retired_allocation_is_bounded_and_released(self, device, complete):
-        initial = torch.cuda.memory_allocated(device)
-        x = torch.ones(16 * 1024, device=device)
-        nbytes = x.nbytes
-        for _ in range(4):
-            y = x._lazy_clone()
-            x.add_(1)
-            if complete:
-                torch._C._cow_record_done(x)
-            del y
-            self.assertEqual(
-                torch.cuda.memory_allocated(device),
-                initial + (1 if complete else 2) * nbytes,
-            )
-        weak_storage = x.untyped_storage()._weak_ref()
-        try:
-            del x
-            self.assertTrue(torch.UntypedStorage._expired(weak_storage))
-            self.assertEqual(torch.cuda.memory_allocated(device), initial)
-        finally:
-            torch.UntypedStorage._free_weak_ref(weak_storage)
-
     @skipIfRocm
     @requires_cuda_python_bindings
     @parametrize("materialize", [False, True])
@@ -522,75 +604,6 @@ class TestCOWCudaOnly(TestCase):
             self.assertEqual(out, torch.full_like(out, 3))
             self.assertEqual(y, torch.full_like(y, 2))
             self.assertEqual(late, torch.ones_like(late))
-
-    @parametrize("same_stream", [False, True])
-    def test_lazy_clone_graph_input_uses_eager_copy(self, device, same_stream):
-        a = torch.cuda.Stream(device=device)
-        current = torch.cuda.current_stream(device)
-        with torch.cuda.stream(a if same_stream else current):
-            inp = torch.ones(1024, device=device)
-        ptr = inp.data_ptr()
-        a.wait_stream(current)
-        with torch.cuda.stream(a):
-            with _capture(a) as graph:
-                out = inp._lazy_clone()
-                readonly = out * 2
-                out.add_(1)
-            self.assertFalse(torch._C._is_cow_tensor(inp))
-            self.assertFalse(torch._C._is_cow_tensor(out))
-            self.assertEqual(inp.data_ptr(), ptr)
-            self.assertNotEqual(out.data_ptr(), ptr)
-            for value in [3, 7]:
-                inp.fill_(value)
-                graph.replay()
-                self.assertEqual(readonly, inp * 2)
-                self.assertEqual(out, inp + 1)
-        current.wait_stream(a)
-
-    def test_capture_boundary_errors(self, device):
-        a = torch.cuda.Stream(device=device)
-        x = torch.ones(1024, device=device)
-        y = x._lazy_clone()
-        with _capture(a) as graph:
-            with self.assertRaisesRegex(RuntimeError, "Materialize COW graph inputs"):
-                y * 2
-            with self.assertRaisesRegex(RuntimeError, "complete COW uses across"):
-                torch._C._cow_record_done(x)
-        self.assertTrue(torch._C._is_cow_tensor(y))
-        del y, graph
-        x.add_(1)
-
-        with _capture(a) as graph:
-            x = torch.ones(1024, device=device)
-            y = x._lazy_clone()
-            x.add_(1)
-        for tensor in [x, y]:
-            with self.assertRaisesRegex(RuntimeError, "complete COW uses across"):
-                torch._C._cow_record_done(tensor)
-        del tensor
-        with self.assertRaisesRegex(
-            RuntimeError, "across CUDA graph capture boundaries"
-        ):
-            y.data_ptr()
-        del x
-        graph.replay()
-        y.add_(1)
-        self.assertEqual(y, torch.full_like(y, 2))
-        graph.replay()
-        self.assertEqual(y, torch.ones_like(y))
-
-    def test_graph_output_snapshot(self, device):
-        with _streams(device, 1) as (a,):
-            inp = torch.ones(1024, device=device)
-            with _capture(a) as graph:
-                out = inp * 2
-            graph.replay()
-            snapshot = out._lazy_clone()
-            self.assertFalse(torch._C._is_cow_tensor(snapshot))
-            inp.fill_(3)
-            graph.replay()
-            self.assertEqual(snapshot, torch.full_like(snapshot, 2))
-            self.assertEqual(out, torch.full_like(out, 6))
 
 
 class TestCOWFallbackDevice(TestCase):
