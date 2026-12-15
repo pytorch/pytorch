@@ -1404,8 +1404,6 @@ ownership:
     owners: []
     section: core_csrc_misc
     paths:
-      - /torch/csrc/IPCTypes.cpp
-      - /torch/csrc/IPCTypes.h
       - /torch/csrc/DataLoader.cpp
       - /torch/csrc/DataLoader.h
       - /torch/csrc/Device.cpp
