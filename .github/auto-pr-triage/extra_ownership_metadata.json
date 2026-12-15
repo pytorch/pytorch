@@ -68,9 +68,6 @@
   "inductor_split_cat_passes": {
     "description": "Owns Inductor PRs for: Inductor split/cat normalization and simplification FX passes (split_cat_fx_passes, on by default)."
   },
-  "inductor_group_and_batch_fusion": {
-    "description": "Owns Inductor PRs for: Inductor group and batch fusion passes (pre_grad_fusion_options / post_grad_fusion_options), batch linear and batch pointwise fusion."
-  },
   "inductor_pdl": {
     "description": "Owns Inductor PRs for: Programmatic dependent launch (PDL) for Inductor-generated Triton kernels (triton.enable_pdl / TORCHINDUCTOR_ENABLE_PDL)."
   },

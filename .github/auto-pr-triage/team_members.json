@@ -68,11 +68,7 @@
     "@jananisriram"
   ],
   "inductor_split_cat_passes": [
-    "@mengluy0125",
     "@devashishshankar"
-  ],
-  "inductor_group_and_batch_fusion": [
-    "@mengluy0125"
   ],
   "inductor_pdl": [
     "@tirthasheshpatel"
@@ -147,19 +143,18 @@
   ],
   "inductor_rocm": [
     "@jataylo",
-    "@naromero77amd",
-    "@nithinsubbiah"
+    "@naromero77amd"
   ],
   "inductor_rocm_ck": [
     "@tenpercent",
     "@jeffdaily"
   ],
   "inductor_amd_tdm": [
-    "@glen-amd"
+    "@jataylo",
+    "@naromero77amd",
+    "@jeffdaily"
   ],
   "inductor_flydsl": [
-    "@XiaobingSuper",
-    "@indianspeedster",
-    "@jiacao-amd"
+    "@XiaobingSuper"
   ]
 }

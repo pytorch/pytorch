@@ -287,6 +287,6 @@ Keep `module: inductor` alongside any `inductor:` label. CPU-only Inductor issue
 | `rand`/`randn`/`dropout` lowerings, Philox seed and offset handling | `inductor: rng` |
 | `sort`, `cumsum`, `searchsorted` and other scans | `inductor: sort and scan` |
 
-Existing labels also cover Inductor topics: `module: cuda graphs`, `module: flex attention`, `module: user triton`, `module: nvgemm`, `module: reinplacing`, `module: compiled streams`, `module: higher order operators` (`torch.cond`, `while_loop`, ...), `module: custom-operators`, `module: dynamic shapes`, `module: rocm` (AMD-specific Inductor issues), `module: decompositions`, `module: determinism`, `module: xpu`, `module: mps`, `module: mtia`, `module: pallas`, `topic: inductor halide backend`, and `module: aotinductor` (routes to `oncall: export`).
+Existing labels also cover Inductor topics: `module: cuda graphs`, `module: flex attention`, `module: user triton`, `module: nvgemm`, `inductor_pattern_match`, `module: reinplacing`, `module: compiled streams`, `module: higher order operators` (`torch.cond`, `while_loop`, ...), `module: custom-operators`, `module: dynamic shapes`, `module: rocm` (AMD-specific Inductor issues), `module: decompositions`, `module: determinism`, `module: xpu`, `module: mps`, `module: mtia`, `module: pallas`, `topic: inductor halide backend`, and `module: aotinductor` (routes to `oncall: export`).
 
 Some topic labels have no owner yet; apply them by the same evidence rule. Issues with them are handled by the general Inductor queue until an owner subscribes.
