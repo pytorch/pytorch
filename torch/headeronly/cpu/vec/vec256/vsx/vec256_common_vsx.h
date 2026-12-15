@@ -1,33 +1,32 @@
 #pragma once
 
-#include <ATen/cpu/vec/intrinsics.h>
-#include <ATen/cpu/vec/vec256/vsx/vsx_helpers.h>
-#include <ATen/cpu/vec/vec_base.h>
+#include <torch/headeronly/cpu/vec/intrinsics.h>
+#include <torch/headeronly/cpu/vec/vec256/vsx/vsx_helpers.h>
+#include <torch/headeronly/cpu/vec/vec_base.h>
 
 // Note: header order is important here
-#include <ATen/cpu/vec/vec256/vsx/vec256_double_vsx.h>
-#include <ATen/cpu/vec/vec256/vsx/vec256_float_vsx.h>
-#include <ATen/cpu/vec/vec256/vsx/vec256_int16_vsx.h>
-#include <ATen/cpu/vec/vec256/vsx/vec256_int32_vsx.h>
-#include <ATen/cpu/vec/vec256/vsx/vec256_int64_vsx.h>
-#include <ATen/cpu/vec/vec256/vsx/vec256_qint32_vsx.h>
-#include <ATen/cpu/vec/vec256/vsx/vec256_qint8_vsx.h>
-#include <ATen/cpu/vec/vec256/vsx/vec256_quint8_vsx.h>
+#include <torch/headeronly/cpu/vec/vec256/vsx/vec256_double_vsx.h>
+#include <torch/headeronly/cpu/vec/vec256/vsx/vec256_float_vsx.h>
+#include <torch/headeronly/cpu/vec/vec256/vsx/vec256_int16_vsx.h>
+#include <torch/headeronly/cpu/vec/vec256/vsx/vec256_int32_vsx.h>
+#include <torch/headeronly/cpu/vec/vec256/vsx/vec256_int64_vsx.h>
+#include <torch/headeronly/cpu/vec/vec256/vsx/vec256_qint32_vsx.h>
+#include <torch/headeronly/cpu/vec/vec256/vsx/vec256_qint8_vsx.h>
+#include <torch/headeronly/cpu/vec/vec256/vsx/vec256_quint8_vsx.h>
+#include <torch/headeronly/cpu/vec/vec256/vsx/vec256_complex_double_vsx.h>
+#include <torch/headeronly/cpu/vec/vec256/vsx/vec256_complex_float_vsx.h>
 
-#include <ATen/cpu/vec/vec256/vsx/vec256_complex_double_vsx.h>
-#include <ATen/cpu/vec/vec256/vsx/vec256_complex_float_vsx.h>
-
-#include <ATen/cpu/vec/vec256/vsx/vec256_bfloat16_vsx.h>
-#include <ATen/cpu/vec/vec256/vsx/vec256_mask_vsx.h>
+#include <torch/headeronly/cpu/vec/vec256/vsx/vec256_bfloat16_vsx.h>
+#include <torch/headeronly/cpu/vec/vec256/vsx/vec256_mask_vsx.h>
 
 namespace at {
 namespace vec {
 
 inline namespace CPU_CAPABILITY {
 
-DEFINE_CLAMP_FUNCS(c10::quint8)
-DEFINE_CLAMP_FUNCS(c10::qint8)
-DEFINE_CLAMP_FUNCS(c10::qint32)
+DEFINE_CLAMP_FUNCS(torch::headeronly::quint8)
+DEFINE_CLAMP_FUNCS(torch::headeronly::qint8)
+DEFINE_CLAMP_FUNCS(torch::headeronly::qint32)
 DEFINE_CLAMP_FUNCS(int16_t)
 DEFINE_CLAMP_FUNCS(int32_t)
 DEFINE_CLAMP_FUNCS(int64_t)
@@ -133,10 +132,10 @@ inline void convert(const int64_t* src, double* dst, int64_t n) {
 // Generic implementation to fix compiler error
 // TO-DO : Add optimized version for ppc64
 inline std::tuple<Vectorized<float>, Vectorized<float>> convert_half_float(
-    const Vectorized<Half>& a) {
-  constexpr int64_t K = Vectorized<Half>::size();
+    const Vectorized<torch::headeronly::Half>& a) {
+  constexpr int64_t K = Vectorized<torch::headeronly::Half>::size();
   __at_align__ float arr[K];
-  __at_align__ Half arr2[K];
+  __at_align__ torch::headeronly::Half arr2[K];
   a.store(arr2);
   convert(arr2, arr, K);
   return std::make_tuple(
@@ -144,16 +143,16 @@ inline std::tuple<Vectorized<float>, Vectorized<float>> convert_half_float(
       Vectorized<float>::loadu(arr + Vectorized<float>::size()));
 }
 
-inline Vectorized<Half> convert_float_half(
+inline Vectorized<torch::headeronly::Half> convert_float_half(
     const Vectorized<float>& a,
     const Vectorized<float>& b) {
-  constexpr int64_t K = Vectorized<Half>::size();
+  constexpr int64_t K = Vectorized<torch::headeronly::Half>::size();
   __at_align__ float arr[K];
-  __at_align__ Half arr2[K];
+  __at_align__ torch::headeronly::Half arr2[K];
   a.store(arr);
   b.store(arr + Vectorized<float>::size());
   convert(arr, arr2, K);
-  return Vectorized<Half>::loadu(arr2);
+  return Vectorized<torch::headeronly::Half>::loadu(arr2);
 };
 
 template <>

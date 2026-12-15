@@ -3,39 +3,38 @@
 // DO NOT DEFINE STATIC DATA IN THIS HEADER!
 // See Note [Do not compile initializers with AVX]
 
-#include <ATen/cpu/vec/intrinsics.h>
+#include <torch/headeronly/cpu/vec/intrinsics.h>
 
-#include <ATen/cpu/vec/vec_base.h>
+#include <torch/headeronly/cpu/vec/vec_base.h>
 #if !(                                                 \
     defined(__VSX__) || defined(CPU_CAPABILITY_VSX) || \
     defined(CPU_CAPABILITY_ZVECTOR))
 #if defined(CPU_CAPABILITY_SVE256)
-#include <ATen/cpu/vec/sve/vec_common_sve.h>
+#include <torch/headeronly/cpu/vec/sve/vec_common_sve.h>
 #else
 // clang-format off
-#include <ATen/cpu/vec/vec256/vec256_float.h>
-#include <ATen/cpu/vec/vec256/vec256_double.h>
-#include <ATen/cpu/vec/vec256/vec256_int.h>
-#include <ATen/cpu/vec/vec256/vec256_qint.h>
+#include <torch/headeronly/cpu/vec/vec256/vec256_float.h>
+#include <torch/headeronly/cpu/vec/vec256/vec256_double.h>
+#include <torch/headeronly/cpu/vec/vec256/vec256_int.h>
 #endif
 #if !defined(CPU_CAPABILITY_SVE256) || !defined(__ARM_FEATURE_BF16)
-#include <ATen/cpu/vec/vec256/vec256_bfloat16.h>
+#include <torch/headeronly/cpu/vec/vec256/vec256_bfloat16.h>
 #endif
-#include <ATen/cpu/vec/vec256/vec256_half.h>
-#include <ATen/cpu/vec/vec256/vec256_complex_float.h>
-#include <ATen/cpu/vec/vec256/vec256_complex_double.h>
+#include <torch/headeronly/cpu/vec/vec256/vec256_half.h>
+#include <torch/headeronly/cpu/vec/vec256/vec256_complex_float.h>
+#include <torch/headeronly/cpu/vec/vec256/vec256_complex_double.h>
 // clang-format on
 #elif defined(__VSX__) || defined(CPU_CAPABILITY_VSX)
-#include <ATen/cpu/vec/vec256/vsx/vec256_common_vsx.h>
+#include <torch/headeronly/cpu/vec/vec256/vsx/vec256_common_vsx.h>
 #else
 // clang-format off
-#include <ATen/cpu/vec/vec256/vec256_bfloat16.h>
-#include <ATen/cpu/vec/vec256/vec256_half.h>
+#include <torch/headeronly/cpu/vec/vec256/vec256_bfloat16.h>
+#include <torch/headeronly/cpu/vec/vec256/vec256_half.h>
 // clang-format on
 #endif
 
-#include <ATen/cpu/vec/vec256/vec256_convert.h>
-#include <ATen/cpu/vec/vec256/vec256_mask.h>
+#include <torch/headeronly/cpu/vec/vec256/vec256_convert.h>
+#include <torch/headeronly/cpu/vec/vec256/vec256_mask.h>
 
 #include <algorithm>
 #include <cstddef>

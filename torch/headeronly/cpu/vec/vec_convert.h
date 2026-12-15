@@ -1,8 +1,8 @@
 #pragma once
 
-#include <ATen/cpu/vec/vec_base.h>
-#include <ATen/cpu/vec/vec_n.h>
-#include <c10/util/irange.h>
+#include <torch/headeronly/cpu/vec/vec_base.h>
+#include <torch/headeronly/cpu/vec/vec_n.h>
+#include <torch/headeronly/util/irange.h>
 
 namespace at::vec {
 inline namespace CPU_CAPABILITY {
@@ -22,11 +22,11 @@ struct VecConvert {
     src.store(src_buf);
     __at_align__ dst_t dst_buf[VectorizedN<dst_t, dst_n>::size()];
     // Keep the `i < count` exit test. With an equality exit test, including
-    // `for (const auto i : c10::irange(count))`, clang 21 crashes building for
+    // `for (const auto i : torch::headeronly::irange(count))`, clang 21 crashes building for
     // aarch64 ("Don't know how to widen the operands for INSERT_SUBVECTOR"),
     // first seen in the BFloat16/double instantiation of cpu_flash_attention.
     for (int i = 0; i < count; i++) {
-      dst_buf[i] = c10::convert<dst_t>(src_buf[i]);
+      dst_buf[i] = torch::headeronly::convert<dst_t>(src_buf[i]);
     }
     return VectorizedN<dst_t, dst_n>::loadu(dst_buf, count);
   }
@@ -54,7 +54,7 @@ struct VecRoundConvert {
         static_cast<src_t>(std::numeric_limits<dst_t>::min());
     constexpr auto max_val =
         static_cast<src_t>(std::numeric_limits<dst_t>::max());
-    for (const auto i : c10::irange(count)) {
+    for (const auto i : torch::headeronly::irange(count)) {
       dst_buf[i] = static_cast<dst_t>(
           std::clamp(std::round(src_buf[i]), min_val, max_val));
     }
@@ -160,3 +160,23 @@ inline Vectorized<scalar_t> convert_from_float(
     const Vectorized<float>&);
 
 } // namespace at::vec
+
+HIDDEN_NAMESPACE_BEGIN(torch, headeronly, vec)
+inline namespace CPU_CAPABILITY {
+
+template <detail::HeaderOnlyVectorScalar To, detail::HeaderOnlyVectorScalar From>
+inline Vectorized<To> convert(const Vectorized<From>& src) {
+  return at::vec::convert<To>(src);
+}
+
+template <
+    detail::HeaderOnlyVectorScalar To,
+    int DstN,
+    detail::HeaderOnlyVectorScalar From,
+    int SrcN>
+inline auto convert(const VectorizedN<From, SrcN>& src) {
+  return at::vec::convert<To, DstN, From, SrcN>(src);
+}
+
+} // namespace CPU_CAPABILITY
+HIDDEN_NAMESPACE_END(torch, headeronly, vec)

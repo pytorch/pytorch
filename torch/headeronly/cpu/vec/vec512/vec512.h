@@ -3,20 +3,19 @@
 // DO NOT DEFINE STATIC DATA IN THIS HEADER!
 // See Note [Do not compile initializers with AVX]
 
-#include <ATen/cpu/vec/intrinsics.h>
+#include <torch/headeronly/cpu/vec/intrinsics.h>
 
 // clang-format off
-#include <ATen/cpu/vec/vec_base.h>
-#include <ATen/cpu/vec/vec512/vec512_float.h>
-#include <ATen/cpu/vec/vec512/vec512_bfloat16.h>
-#include <ATen/cpu/vec/vec512/vec512_float8.h>
-#include <ATen/cpu/vec/vec512/vec512_double.h>
-#include <ATen/cpu/vec/vec512/vec512_int.h>
-#include <ATen/cpu/vec/vec512/vec512_qint.h>
-#include <ATen/cpu/vec/vec512/vec512_complex_float.h>
-#include <ATen/cpu/vec/vec512/vec512_complex_double.h>
-#include <ATen/cpu/vec/vec512/vec512_convert.h>
-#include <ATen/cpu/vec/vec512/vec512_mask.h>
+#include <torch/headeronly/cpu/vec/vec_base.h>
+#include <torch/headeronly/cpu/vec/vec512/vec512_float.h>
+#include <torch/headeronly/cpu/vec/vec512/vec512_bfloat16.h>
+#include <torch/headeronly/cpu/vec/vec512/vec512_float8.h>
+#include <torch/headeronly/cpu/vec/vec512/vec512_double.h>
+#include <torch/headeronly/cpu/vec/vec512/vec512_int.h>
+#include <torch/headeronly/cpu/vec/vec512/vec512_complex_float.h>
+#include <torch/headeronly/cpu/vec/vec512/vec512_complex_double.h>
+#include <torch/headeronly/cpu/vec/vec512/vec512_convert.h>
+#include <torch/headeronly/cpu/vec/vec512/vec512_mask.h>
 // clang-format on
 
 #include <algorithm>

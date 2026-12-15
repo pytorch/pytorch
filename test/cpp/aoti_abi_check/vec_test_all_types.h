@@ -1,10 +1,13 @@
 #pragma once
-#include <ATen/OpMathType.h>
+#if defined(AT_VEC_CUSTOM_MATH)
 #include <ATen/cpu/vec/functional.h>
 #include <ATen/cpu/vec/vec.h>
-#include <ATen/cpu/vec/vec_quant.h>
-#include <c10/util/bit_cast.h>
-#include <c10/util/irange.h>
+#else
+#include <torch/headeronly/cpu/vec/functional.h>
+#include <torch/headeronly/cpu/vec/vec.h>
+#endif
+#include <torch/headeronly/util/bit_cast.h>
+#include <torch/headeronly/util/irange.h>
 #include <gtest/gtest.h>
 #include <chrono>
 #include <exception>
@@ -18,13 +21,16 @@
 #include <float.h>
 #include <algorithm>
 
+#if defined(AT_VEC_CUSTOM_MATH)
+namespace test_vec = at::vec;
+#else
+namespace test_vec = torch::headeronly::vec;
+#endif
+
 #if defined(CPU_CAPABILITY_AVX512)
 #define CACHE_LINE 64
 #else
 #define CACHE_LINE 32
-#endif
-#ifndef _WIN32
-#include <ATen/native/cpu/utils.h>
 #endif
 #if defined(__GNUC__)
 #define CACHE_ALIGN __attribute__((aligned(CACHE_LINE)))
@@ -53,27 +59,11 @@ CACHE_ALIGN #define
     return __VA_ARGS__(std::forward<decltype(args)>(args)...); \
   }
 
-#if defined(CPU_CAPABILITY_ZVECTOR) || defined(CPU_CAPABILITY_VSX) || defined(CPU_CAPABILITY_AVX2) || \
-  defined(CPU_CAPABILITY_AVX512) && (defined(__GNUC__) || defined(__GNUG__))
-#undef CHECK_DEQUANT_WITH_LOW_PRECISION
-#define CHECK_WITH_FMA 1
-#elif defined(CPU_CAPABILITY_SVE256)
-#define CHECK_DEQUANT_WITH_LOW_PRECISION 1
-#define CHECK_WITH_FMA 1
-#elif !defined(CPU_CAPABILITY_VSX) && !defined(CPU_CAPABILITY_AVX2)
-#undef CHECK_DEQUANT_WITH_LOW_PRECISION
-#undef CHECK_WITH_FMA
-#else
-#define CHECK_DEQUANT_WITH_LOW_PRECISION 1
-#undef CHECK_WITH_FMA
-#endif
-
-
 template<typename T>
-using Complex = typename c10::complex<T>;
+using Complex = typename torch::headeronly::complex<T>;
 
 template <typename T>
-using VecType = typename at::vec::Vectorized<T>;
+using VecType = test_vec::Vectorized<T>;
 
 using vfloat = VecType<float>;
 using vdouble = VecType<double>;
@@ -82,11 +72,8 @@ using vcomplexDbl = VecType<Complex<double>>;
 using vlong = VecType<int64_t>;
 using vint = VecType<int32_t>;
 using vshort = VecType<int16_t>;
-using vqint8 = VecType<c10::qint8>;
-using vquint8 = VecType<c10::quint8>;
-using vqint = VecType<c10::qint32>;
-using vBFloat16 = VecType<c10::BFloat16>;
-using vHalf = VecType<c10::Half>;
+using vBFloat16 = VecType<torch::headeronly::BFloat16>;
+using vHalf = VecType<torch::headeronly::Half>;
 
 template <typename T>
 using ValueType = typename T::value_type;
@@ -149,32 +136,8 @@ struct VecTypeHelper<vcomplexDbl> {
 };
 
 template<>
-struct VecTypeHelper<vqint8> {
-    using holdType = c10::qint8;
-    using memStorageType = typename c10::qint8::underlying;
-    static constexpr int holdCount = vqint8::size();
-    static constexpr int unitStorageCount = 1;
-};
-
-template<>
-struct VecTypeHelper<vquint8> {
-    using holdType = c10::quint8;
-    using memStorageType = typename c10::quint8::underlying;
-    static constexpr int holdCount = vquint8::size();
-    static constexpr int unitStorageCount = 1;
-};
-
-template<>
-struct VecTypeHelper<vqint> {
-    using holdType = c10::qint32;
-    using memStorageType = typename c10::qint32::underlying;
-    static constexpr int holdCount = vqint::size();
-    static constexpr int unitStorageCount = 1;
-};
-
-template<>
 struct VecTypeHelper<vBFloat16> {
-    using holdType = c10::BFloat16;
+    using holdType = torch::headeronly::BFloat16;
     using memStorageType = typename vBFloat16::value_type;
     static constexpr int holdCount = vBFloat16::size();
     static constexpr int unitStorageCount = 1;
@@ -182,7 +145,7 @@ struct VecTypeHelper<vBFloat16> {
 
 template<>
 struct VecTypeHelper<vHalf> {
-    using holdType = c10::Half;
+    using holdType = torch::headeronly::Half;
     using memStorageType = typename vHalf::value_type;
     static constexpr int holdCount = vHalf::size();
     static constexpr int unitStorageCount = 1;
@@ -277,7 +240,7 @@ std::ostream& operator<<(std::ostream& stream, const CheckWithinDomains<T>& dmn)
 
 template <typename T>
 bool check_both_nan([[maybe_unused]] T x, [[maybe_unused]] T y) {
-    if constexpr (std::is_floating_point_v<T> || c10::is_reduced_floating_point_v<T>) {
+    if constexpr (std::is_floating_point_v<T> || torch::headeronly::is_reduced_floating_point_v<T>) {
         return std::isnan(x) && std::isnan(y);
     }
     return false;
@@ -427,7 +390,7 @@ std::enable_if_t<std::is_floating_point_v<T>, void> filter_fmod(T& a, T& b) {
 }
 
 template <typename T>
-std::enable_if_t<std::is_floating_point_v<T> || at::vec::is_reduced_floating_point_v<T>, void> filter_fmadd(T& a, T& b, T& c) {
+std::enable_if_t<std::is_floating_point_v<T> || test_vec::is_reduced_floating_point_v<T>, void> filter_fmadd(T& a, T& b, T& c) {
     // This is to setup a limit to make sure fmadd (a * b + c) won't overflow
     T max = std::sqrt(std::numeric_limits<T>::max()) / T(2.0);
     T min = ((T)0 - max);
@@ -585,7 +548,7 @@ private:
     uint64_t seed;
 };
 
-template <typename T, bool is_floating_point = std::is_floating_point_v<T> || c10::is_reduced_floating_point_v<T>, bool is_complex = is_complex<T>::value>
+template <typename T, bool is_floating_point = std::is_floating_point_v<T> || torch::headeronly::is_reduced_floating_point_v<T>, bool is_complex = is_complex<T>::value>
 struct ValueGen
 {
     std::uniform_int_distribution<int64_t> dis;
@@ -608,7 +571,7 @@ struct ValueGen
 };
 
 template <typename T>
-using reduced_fp_to_float_t = std::conditional_t<c10::is_reduced_floating_point_v<T>, float, T>;
+using reduced_fp_to_float_t = std::conditional_t<torch::headeronly::is_reduced_floating_point_v<T>, float, T>;
 
 template <typename T>
 struct ValueGen<T, true, false>
@@ -883,9 +846,9 @@ public:
         act.store(actArr);
         if (bitwise)
         {
-            for (const auto i : c10::irange(sizeX)) {
-                BVT b_exp = c10::bit_cast<BVT>(expArr[i]);
-                BVT b_act = c10::bit_cast<BVT>(actArr[i]);
+            for (const auto i : torch::headeronly::irange(sizeX)) {
+                BVT b_exp = torch::headeronly::bit_cast<BVT>(expArr[i]);
+                BVT b_act = torch::headeronly::bit_cast<BVT>(actArr[i]);
                 EXPECT_EQ(b_exp, b_act) << getDetail(i / unitStorageCount);
                 if (::testing::Test::HasFailure())
                     return true;
@@ -893,7 +856,7 @@ public:
         }
         else if (checkWithTolerance)
         {
-            for (const auto i : c10::irange(sizeX)) {
+            for (const auto i : torch::headeronly::irange(sizeX)) {
                 EXPECT_EQ(nearlyEqual<UVT>(expArr[i], actArr[i], absErr), true) << expArr[i] << "!=" << actArr[i] << '\n' << getDetail(i / unitStorageCount);
                 if (::testing::Test::HasFailure())
                     return true;
@@ -901,7 +864,7 @@ public:
         }
         else
         {
-            for (const auto i : c10::irange(sizeX)) {
+            for (const auto i : torch::headeronly::irange(sizeX)) {
                 if constexpr (std::is_same_v<UVT, float>)
                 {
                     if (!check_both_nan(expArr[i], actArr[i])) {
@@ -963,8 +926,8 @@ void test_unary(
         UVT start = dmn_argc > 0 ? dmn.ArgsDomain[0].start : default_start;
         UVT end = dmn_argc > 0 ? dmn.ArgsDomain[0].end : default_end;
         ValueGen<VT> generator(start, end, seed.add(changeSeedBy));
-        for ([[maybe_unused]] const auto trial : c10::irange(trialCount)) {
-          for (const auto k : c10::irange(el_count)) {
+        for ([[maybe_unused]] const auto trial : torch::headeronly::irange(trialCount)) {
+          for (const auto k : torch::headeronly::irange(el_count)) {
             vals[k] = generator.get();
             call_filter(filter, vals[k]);
             // map operator
@@ -1030,8 +993,8 @@ void test_binary(
         UVT end1 = dmn_argc > 1 ? dmn.ArgsDomain[1].end : default_end;
         ValueGen<VT> generator0(start0, end0, seed.add(changeSeedBy));
         ValueGen<VT> generator1(start1, end1, seed.add(changeSeedBy + 1));
-        for ([[maybe_unused]] const auto trial : c10::irange(trialCount)) {
-          for (const auto k : c10::irange(el_count)) {
+        for ([[maybe_unused]] const auto trial : torch::headeronly::irange(trialCount)) {
+          for (const auto k : torch::headeronly::irange(el_count)) {
             vals0[k] = generator0.get();
             vals1[k] = generator1.get();
             if (k == 0) {
@@ -1044,7 +1007,7 @@ void test_binary(
               call_filter(filter, scalar0, vals1[k]);
             }
           }
-          for (const auto k : c10::irange(el_count)) {
+          for (const auto k : torch::headeronly::irange(el_count)) {
             // map operator
             expected[k] = expectedFunction(vals0[k], vals1[k]);
             if constexpr (kCanUseScalar) {
@@ -1097,66 +1060,87 @@ void test_binary(
     }
 }
 
-template<typename Op1, typename Op2, typename scalar_t, std::enable_if_t<std::is_same_v<scalar_t, c10::Float8_e4m3fn> || std::is_same_v<scalar_t, c10::Float8_e5m2>, int> =0>
+template <
+    typename Op1,
+    typename Op2,
+    typename scalar_t,
+    std::enable_if_t<
+        std::is_same_v<scalar_t, torch::headeronly::Float8_e4m3fn> ||
+            std::is_same_v<scalar_t, torch::headeronly::Float8_e5m2>,
+        int> = 0>
 void test_binary_fp8(
     Op1 ScalarFunction,
     Op2 VecFunction,
     bool is_bit_wise = false) {
-    #if defined(CPU_CAPABILITY_AVX512) && !defined(__APPLE__) && !defined(_MSC_VER)
-    for (const auto i : c10::irange(10)) {
-        float f_val0 = static_cast<float>(i + 0.2);
-        float f_val1 = static_cast<float>(i + 0.3);
-        scalar_t f8_0(f_val0);
-        scalar_t f8_1(f_val1);
-        at::vec::Vectorized<scalar_t> f8_vec_0(f8_0);
-        at::vec::Vectorized<scalar_t> f8_vec_1(f8_1);
-        float ref_res_scalar = ScalarFunction(f8_0, f8_1);
-        __m512 res_fp32_512;
-        at::vec::Vectorized<scalar_t> res = VecFunction(f8_vec_0, f8_vec_1);
+#if defined(CPU_CAPABILITY_AVX512) && !defined(__APPLE__) && !defined(_MSC_VER)
+  for (const auto i : torch::headeronly::irange(10)) {
+    float f_val0 = static_cast<float>(i + 0.2);
+    float f_val1 = static_cast<float>(i + 0.3);
+    scalar_t f8_0(f_val0);
+    scalar_t f8_1(f_val1);
+    test_vec::Vectorized<scalar_t> f8_vec_0(f8_0);
+    test_vec::Vectorized<scalar_t> f8_vec_1(f8_1);
+    float ref_res_scalar = ScalarFunction(f8_0, f8_1);
+    __m512 res_fp32_512;
+    test_vec::Vectorized<scalar_t> res = VecFunction(f8_vec_0, f8_vec_1);
 
-        if constexpr (std::is_same_v<scalar_t, c10::Float8_e4m3fn>) {
-            at::vec::cvtfp8e4m3_fp32(_mm512_castsi512_si128(res), res_fp32_512);
-            float res_scalar = _mm512_cvtss_f32(res_fp32_512);
-            if (is_bit_wise) {
-                EXPECT_EQ(static_cast<bool>(ref_res_scalar), static_cast<bool>(res_scalar))
-                    << "Test failed for input0: " << c10::detail::fp8e4m3fn_to_fp32_value(f8_0.x)
-                    << " input1: " << c10::detail::fp8e4m3fn_to_fp32_value(f8_1.x) << '\n';
-            } else {
-                EXPECT_EQ(ref_res_scalar, res_scalar)
-                    << "Test failed for input0: " << c10::detail::fp8e4m3fn_to_fp32_value(f8_0.x)
-                    << " input1: " << c10::detail::fp8e4m3fn_to_fp32_value(f8_1.x) << '\n';
-            }
-        } else {
-            at::vec::cvtfp8e5m2_fp32(_mm512_castsi512_si128(res), res_fp32_512);
-            float res_scalar = _mm512_cvtss_f32(res_fp32_512);
-            if (is_bit_wise) {
-                EXPECT_EQ(static_cast<bool>(ref_res_scalar), static_cast<bool>(res_scalar))
-                    << "Test failed for input0: " << c10::detail::fp8e5m2_to_fp32_value(f8_0.x)
-                    << " input1: " << c10::detail::fp8e5m2_to_fp32_value(f8_1.x) << '\n';
-            } else {
-                EXPECT_EQ(ref_res_scalar, res_scalar)
-                    << "Test failed for input0: " << c10::detail::fp8e5m2_to_fp32_value(f8_0.x)
-                    << " input1: " << c10::detail::fp8e5m2_to_fp32_value(f8_1.x) << '\n';
-            }
-        }
+    if constexpr (std::is_same_v<scalar_t, torch::headeronly::Float8_e4m3fn>) {
+      test_vec::cvtfp8e4m3_fp32(_mm512_castsi512_si128(res), res_fp32_512);
+      float res_scalar = _mm512_cvtss_f32(res_fp32_512);
+      if (is_bit_wise) {
+        EXPECT_EQ(
+            static_cast<bool>(ref_res_scalar), static_cast<bool>(res_scalar))
+            << "Test failed for input0: "
+            << torch::headeronly::detail::fp8e4m3fn_to_fp32_value(f8_0.x)
+            << " input1: "
+            << torch::headeronly::detail::fp8e4m3fn_to_fp32_value(f8_1.x)
+            << '\n';
+      } else {
+        EXPECT_EQ(ref_res_scalar, res_scalar)
+            << "Test failed for input0: "
+            << torch::headeronly::detail::fp8e4m3fn_to_fp32_value(f8_0.x)
+            << " input1: "
+            << torch::headeronly::detail::fp8e4m3fn_to_fp32_value(f8_1.x)
+            << '\n';
       }
-    #endif
+    } else {
+      test_vec::cvtfp8e5m2_fp32(_mm512_castsi512_si128(res), res_fp32_512);
+      float res_scalar = _mm512_cvtss_f32(res_fp32_512);
+      if (is_bit_wise) {
+        EXPECT_EQ(
+            static_cast<bool>(ref_res_scalar), static_cast<bool>(res_scalar))
+            << "Test failed for input0: "
+            << torch::headeronly::detail::fp8e5m2_to_fp32_value(f8_0.x)
+            << " input1: "
+            << torch::headeronly::detail::fp8e5m2_to_fp32_value(f8_1.x) << '\n';
+      } else {
+        EXPECT_EQ(ref_res_scalar, res_scalar)
+            << "Test failed for input0: "
+            << torch::headeronly::detail::fp8e5m2_to_fp32_value(f8_0.x)
+            << " input1: "
+            << torch::headeronly::detail::fp8e5m2_to_fp32_value(f8_1.x) << '\n';
+      }
+    }
+  }
+#endif
 }
 
-template<typename Op1, typename Op2>
+template <typename Op1, typename Op2>
 void test_binary_fp8_e4m3(
     Op1 ScalarFunction,
     Op2 VecFunction,
     bool is_bit_wise = false) {
-    test_binary_fp8<Op1, Op2, c10::Float8_e4m3fn>(ScalarFunction, VecFunction, is_bit_wise);
+  test_binary_fp8<Op1, Op2, torch::headeronly::Float8_e4m3fn>(
+      ScalarFunction, VecFunction, is_bit_wise);
 }
 
-template<typename Op1, typename Op2>
+template <typename Op1, typename Op2>
 void test_binary_fp8_e5m2(
     Op1 ScalarFunction,
     Op2 VecFunction,
     bool is_bit_wise = false) {
-    test_binary_fp8<Op1, Op2, c10::Float8_e5m2>(ScalarFunction, VecFunction, is_bit_wise);
+  test_binary_fp8<Op1, Op2, torch::headeronly::Float8_e5m2>(
+      ScalarFunction, VecFunction, is_bit_wise);
 }
 
 template< typename T, typename Op1, typename Op2, typename Filter = std::nullptr_t>
@@ -1193,8 +1177,8 @@ void test_ternary(
         ValueGen<VT> generator1(start1, end1, seed.add(changeSeedBy + 1));
         ValueGen<VT> generator2(start2, end2, seed.add(changeSeedBy + 2));
 
-        for ([[maybe_unused]] const auto trial : c10::irange(trialCount)) {
-          for (const auto k : c10::irange(el_count)) {
+        for ([[maybe_unused]] const auto trial : torch::headeronly::irange(trialCount)) {
+          for (const auto k : torch::headeronly::irange(el_count)) {
             vals0[k] = generator0.get();
             vals1[k] = generator1.get();
             vals2[k] = generator2.get();
@@ -1223,7 +1207,7 @@ T func_cmp(Op call, T v0, T v1) {
     using bit_rep = BitType<T>;
     constexpr bit_rep mask = std::numeric_limits<bit_rep>::max();
     bit_rep  ret = call(v0, v1) ? mask : 0;
-    return c10::bit_cast<T>(ret);
+    return torch::headeronly::bit_cast<T>(ret);
 }
 
 struct PreventFma
@@ -1326,7 +1310,7 @@ std::enable_if_t<!is_complex<T>::value, T> local_division(T x, T y) {
 template <typename T>
 std::enable_if_t<is_complex<Complex<T>>::value, Complex<T>> local_division(Complex<T> x, Complex<T> y) {
     // Every CPU capability divides complex vectors element by element with
-    // c10::complex's operator/.
+    // torch::headeronly::complex's operator/.
     return x / y;
 }
 
@@ -1344,22 +1328,22 @@ constexpr bool kNativeHalfFma = false;
 
 template <typename T>
 std::enable_if_t<!is_complex<T>::value, T> local_fmadd(T a, T b, T c) {
-    if constexpr (std::is_same_v<T, c10::Half> && kNativeHalfFma) {
+    if constexpr (std::is_same_v<T, torch::headeronly::Half> && kNativeHalfFma) {
         return static_cast<T>(std::fma(double(a), double(b), double(c)));
     }
     PreventFma noFma;
-    using op_math_t = at::opmath_type<T>;
+    using op_math_t = reduced_fp_to_float_t<T>;
     auto ab = static_cast<op_math_t>(a) * static_cast<op_math_t>(b);
     return static_cast<T>(noFma.add(ab, op_math_t(c)));
 }
 
 template <typename T>
 std::enable_if_t<!is_complex<T>::value, T> local_fmsub(T a, T b, T c) {
-    if constexpr (std::is_same_v<T, c10::Half> && kNativeHalfFma) {
+    if constexpr (std::is_same_v<T, torch::headeronly::Half> && kNativeHalfFma) {
         return static_cast<T>(std::fma(double(a), double(b), -double(c)));
     }
     PreventFma noFma;
-    using op_math_t = at::opmath_type<T>;
+    using op_math_t = reduced_fp_to_float_t<T>;
     auto ab = static_cast<op_math_t>(a) * static_cast<op_math_t>(b);
     return static_cast<T>(noFma.sub(ab, op_math_t(c)));
 }
@@ -1398,8 +1382,8 @@ template<typename T>
 std::enable_if_t<!is_complex<T>::value, T>
 local_and(const T& val0, const T& val1) {
     using bit_rep = BitType<T>;
-    bit_rep ret = c10::bit_cast<bit_rep>(val0) & c10::bit_cast<bit_rep>(val1);
-    return c10::bit_cast<T> (ret);
+    bit_rep ret = torch::headeronly::bit_cast<bit_rep>(val0) & torch::headeronly::bit_cast<bit_rep>(val1);
+    return torch::headeronly::bit_cast<T> (ret);
 }
 
 template <typename T>
@@ -1411,17 +1395,17 @@ local_and(const Complex<T>& val0, const Complex<T>& val1)
     T imag1 = val0.imag();
     T real2 = val1.real();
     T imag2 = val1.imag();
-    bit_rep real_ret = c10::bit_cast<bit_rep>(real1) & c10::bit_cast<bit_rep>(real2);
-    bit_rep imag_ret = c10::bit_cast<bit_rep>(imag1) & c10::bit_cast<bit_rep>(imag2);
-    return Complex<T>(c10::bit_cast<T>(real_ret), c10::bit_cast<T>(imag_ret));
+    bit_rep real_ret = torch::headeronly::bit_cast<bit_rep>(real1) & torch::headeronly::bit_cast<bit_rep>(real2);
+    bit_rep imag_ret = torch::headeronly::bit_cast<bit_rep>(imag1) & torch::headeronly::bit_cast<bit_rep>(imag2);
+    return Complex<T>(torch::headeronly::bit_cast<T>(real_ret), torch::headeronly::bit_cast<T>(imag_ret));
 }
 
 template<typename T>
 std::enable_if_t<!is_complex<T>::value, T>
 local_or(const T& val0, const T& val1) {
     using bit_rep = BitType<T>;
-    bit_rep ret = c10::bit_cast<bit_rep>(val0) | c10::bit_cast<bit_rep>(val1);
-    return c10::bit_cast<T> (ret);
+    bit_rep ret = torch::headeronly::bit_cast<bit_rep>(val0) | torch::headeronly::bit_cast<bit_rep>(val1);
+    return torch::headeronly::bit_cast<T> (ret);
 }
 
 template<typename T>
@@ -1432,17 +1416,17 @@ local_or(const Complex<T>& val0, const Complex<T>& val1) {
     T imag1 = val0.imag();
     T real2 = val1.real();
     T imag2 = val1.imag();
-    bit_rep real_ret = c10::bit_cast<bit_rep>(real1) | c10::bit_cast<bit_rep>(real2);
-    bit_rep imag_ret = c10::bit_cast<bit_rep>(imag1) | c10::bit_cast<bit_rep>(imag2);
-    return Complex<T>(c10::bit_cast<T> (real_ret), c10::bit_cast<T>(imag_ret));
+    bit_rep real_ret = torch::headeronly::bit_cast<bit_rep>(real1) | torch::headeronly::bit_cast<bit_rep>(real2);
+    bit_rep imag_ret = torch::headeronly::bit_cast<bit_rep>(imag1) | torch::headeronly::bit_cast<bit_rep>(imag2);
+    return Complex<T>(torch::headeronly::bit_cast<T> (real_ret), torch::headeronly::bit_cast<T>(imag_ret));
 }
 
 template<typename T>
 std::enable_if_t<!is_complex<T>::value, T>
 local_xor(const T& val0, const T& val1) {
     using bit_rep = BitType<T>;
-    bit_rep ret = c10::bit_cast<bit_rep>(val0) ^ c10::bit_cast<bit_rep>(val1);
-    return c10::bit_cast<T> (ret);
+    bit_rep ret = torch::headeronly::bit_cast<bit_rep>(val0) ^ torch::headeronly::bit_cast<bit_rep>(val1);
+    return torch::headeronly::bit_cast<T> (ret);
 }
 
 template<typename T>
@@ -1453,65 +1437,9 @@ local_xor(const Complex<T>& val0, const Complex<T>& val1) {
     T imag1 = val0.imag();
     T real2 = val1.real();
     T imag2 = val1.imag();
-    bit_rep real_ret = c10::bit_cast<bit_rep>(real1) ^ c10::bit_cast<bit_rep>(real2);
-    bit_rep imag_ret = c10::bit_cast<bit_rep>(imag1) ^ c10::bit_cast<bit_rep>(imag2);
-    return Complex<T>(c10::bit_cast<T> (real_ret), c10::bit_cast<T>(imag_ret));
-}
-
-template <typename T>
-T quantize_val(float scale, int64_t zero_point, float value) {
-    int64_t qvalue;
-    constexpr int64_t qmin = std::numeric_limits<T>::min();
-    constexpr int64_t qmax = std::numeric_limits<T>::max();
-    float inv_scale = 1.0f / scale;
-    qvalue = static_cast<int64_t>(zero_point + at::native::round_impl<float>(value * inv_scale));
-    qvalue = std::max<int64_t>(qvalue, qmin);
-    qvalue = std::min<int64_t>(qvalue, qmax);
-    return static_cast<T>(qvalue);
-}
-
-template <typename T>
-#if defined(TEST_AGAINST_DEFAULT)
-T requantize_from_int(float multiplier, int32_t zero_point, int32_t src) {
-    auto xx = static_cast<float>(src) * multiplier;
-    double xx2 = nearbyint(xx);
-    int32_t quantize_down = xx2 + zero_point;
-#else
-T requantize_from_int(float multiplier, int64_t zero_point, int64_t src) {
-    int64_t quantize_down = static_cast<int64_t>(zero_point + std::lrintf(src * multiplier));
-#endif
-    constexpr int64_t min = std::numeric_limits<T>::min();
-    constexpr int64_t max = std::numeric_limits<T>::max();
-    auto ret = static_cast<T>(std::min<int64_t>(std::max<int64_t>(quantize_down, min), max));
-    return ret;
-}
-
-template <typename T>
-float dequantize_val(float scale, int64_t zero_point, T value) {
-    //when negated scale is used as addition
-#if defined(CHECK_WITH_FMA)
-    float neg_p = -(zero_point * scale);
-    float v = static_cast<float>(value);
-    float ret = fma(v, scale, neg_p);
-#else
-    float ret = (static_cast<float>(value) - zero_point) * scale;
-#endif
-    return ret;
-}
-
-template<typename T>
-T relu(const T & val, const T & zero_point) {
-    return std::max(val, zero_point);
-}
-
-template<typename T>
-T relu6(T val, T zero_point, T q_six) {
-    return std::min<T>(std::max<T>(val, zero_point), q_six);
-}
-
-template<typename T>
-int32_t widening_subtract(T val, T b) {
-    return static_cast<int32_t>(val) - static_cast<int32_t>(b);
+    bit_rep real_ret = torch::headeronly::bit_cast<bit_rep>(real1) ^ torch::headeronly::bit_cast<bit_rep>(real2);
+    bit_rep imag_ret = torch::headeronly::bit_cast<bit_rep>(imag1) ^ torch::headeronly::bit_cast<bit_rep>(imag2);
+    return Complex<T>(torch::headeronly::bit_cast<T> (real_ret), torch::headeronly::bit_cast<T>(imag_ret));
 }
 
 //default testing case
@@ -1531,20 +1459,20 @@ double getDefaultTolerance() {
 }
 
 template<typename T, int N = 1>
-at::vec::VecMask<T, N> create_vec_mask(uint64_t bitmask) {
-  constexpr auto size = at::vec::Vectorized<T>::size();
+test_vec::VecMask<T, N> create_vec_mask(uint64_t bitmask) {
+  constexpr auto size = test_vec::Vectorized<T>::size();
   std::array<int, N * size> mask;
   for (int n = 0; n < N; n++) {
       for (int i = 0; i < size; i++) {
         mask[n * size + i] = (bitmask >> i) & 1;
       }
   }
-  return at::vec::VecMask<T, N>::from(mask.data());
+  return test_vec::VecMask<T, N>::from(mask.data());
 }
 
 template<typename T, int N = 1>
-at::vec::VecMask<T, N> generate_vec_mask(int seed) {
-  constexpr auto size = at::vec::Vectorized<T>::size();
+test_vec::VecMask<T, N> generate_vec_mask(int seed) {
+  constexpr auto size = test_vec::Vectorized<T>::size();
   ValueGen<uint64_t> generator(0, (1ULL << size) - 1, seed);
   auto bitmask = generator.get();
   return create_vec_mask<T, N>(bitmask);

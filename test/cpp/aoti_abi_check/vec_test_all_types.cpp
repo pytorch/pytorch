@@ -1,5 +1,4 @@
-#include <ATen/test/vec_test_all_types.h>
-#include <c10/util/irange.h>
+#include "vec_test_all_types.h"
 namespace {
 #if GTEST_HAS_TYPED_TEST
     template <typename T>
@@ -65,12 +64,6 @@ namespace {
     template <typename T>
     class ComplexTests : public ::testing::Test {};
     template <typename T>
-    class QuantizationTests : public ::testing::Test {};
-    template <typename T>
-    class Quantization8BitTests : public ::testing::Test {};
-    template <typename T>
-    class Quantization8BitWithTailTests : public ::testing::Test {};
-    template <typename T>
     class FunctionalTests : public ::testing::Test {};
     template <typename T>
     class FunctionalTestsReducedFloat : public ::testing::Test {};
@@ -85,13 +78,7 @@ namespace {
     using RealFloatTestedTypes = ::testing::Types<vfloat, vdouble>;
     using RealFloatReducedFloatTestedTypes = ::testing::Types<vfloat, vdouble, vBFloat16, vHalf>;
     using FloatTestedTypes = ::testing::Types<vfloat, vdouble, vcomplex, vcomplexDbl>;
-    using ALLTestedTypes = ::testing::Types<vfloat, vdouble, vcomplex, vlong, vint, vshort, vqint8, vquint8, vqint>;
-    using QuantTestedTypes = ::testing::Types<vqint8, vquint8, vqint>;
-    using Quantization8BitTestedTypes = ::testing::Types<vqint8, vquint8>;
-#if (defined(CPU_CAPABILITY_AVX2) ||  defined(CPU_CAPABILITY_AVX512))  && !defined(_MSC_VER)
-    using Quantization8BitWithTailTestedTypes =
-        ::testing::Types<vqint8, vquint8>;
-#endif
+    using ALLTestedTypes = ::testing::Types<vfloat, vdouble, vcomplex, vlong, vint, vshort>;
     using RealFloatIntTestedTypes = ::testing::Types<vfloat, vdouble, vlong, vint, vshort>;
     using RealFloatIntReducedFloatTestedTypes = ::testing::Types<vfloat, vdouble, vlong, vint, vshort, vBFloat16, vHalf>;
     using FloatIntTestedTypes = ::testing::Types<vfloat, vdouble, vcomplex, vcomplexDbl, vlong, vint, vshort>;
@@ -128,14 +115,7 @@ namespace {
     TYPED_TEST_SUITE(RangeFactories, FloatIntTestedTypes);
     TYPED_TEST_SUITE(BitwiseFloatsAdditional, RealFloatReducedFloatTestedTypes);
     TYPED_TEST_SUITE(BitwiseFloatsAdditional2, FloatTestedTypes);
-    TYPED_TEST_SUITE(QuantizationTests, QuantTestedTypes);
-    TYPED_TEST_SUITE(Quantization8BitTests, Quantization8BitTestedTypes);
     TYPED_TEST_SUITE(InfiniteTests, RealFloatTestedTypes);
-#if (defined(CPU_CAPABILITY_AVX2) ||  defined(CPU_CAPABILITY_AVX512))  && !defined(_MSC_VER)
-    TYPED_TEST_SUITE(
-        Quantization8BitWithTailTests,
-        Quantization8BitWithTailTestedTypes);
-#endif
     TYPED_TEST_SUITE(FunctionalTests, RealFloatIntTestedTypes);
     TYPED_TEST_SUITE(FunctionalTestsReducedFloat, ReducedFloatTestedTypes);
     TYPED_TEST_SUITE(VecConvertTests, RealFloatIntTestedTypes);
@@ -192,8 +172,8 @@ namespace {
     TYPED_TEST(Gather, MaskGatherUsesSignBit) {
         using vec = TypeParam;
         using VT = ValueType<vec>;
-        using int_t = at::vec::int_same_size_t<VT>;
-        using ivec = at::vec::Vectorized<int_t>;
+        using int_t = test_vec::int_same_size_t<VT>;
+        using ivec = test_vec::Vectorized<int_t>;
         constexpr auto size = vec::size();
         CACHE_ALIGN VT base[size];
         CACHE_ALIGN VT actual[size];
@@ -205,20 +185,20 @@ namespace {
             std::numeric_limits<int_t>::min(),
             -1,
         };
-        for (const auto i : c10::irange(size)) {
+        for (const auto i : torch::headeronly::irange(size)) {
             base[i] = static_cast<VT>(i + 1);
             index[i] = static_cast<int_t>(i);
             mask_bits[i] = masks[i % std::size(masks)];
         }
-        auto mask = at::vec::cast<VT>(ivec::loadu(mask_bits));
-        at::vec::mask_gather<sizeof(VT)>(
+        auto mask = test_vec::cast<VT>(ivec::loadu(mask_bits));
+        test_vec::mask_gather<sizeof(VT)>(
             vec(-1), base, ivec::loadu(index), mask).store(actual);
         CACHE_ALIGN VT mask_after[size];
         mask.store(mask_after);
-        for (const auto i : c10::irange(size)) {
+        for (const auto i : torch::headeronly::irange(size)) {
             const VT expected = mask_bits[i] < 0 ? base[i] : VT(-1);
             ASSERT_EQ(expected, actual[i]);
-            ASSERT_EQ(mask_bits[i], c10::bit_cast<int_t>(mask_after[i]));
+            ASSERT_EQ(mask_bits[i], torch::headeronly::bit_cast<int_t>(mask_after[i]));
         }
     }
     TYPED_TEST(SignManipulation, Absolute) {
@@ -277,7 +257,7 @@ namespace {
         CACHE_ALIGN VT x_hp[N] = {};
         auto seed = TestSeed();
         ValueGen<RT> generator(RT(-1), RT(1), seed);
-        for (const auto i : c10::irange(N)) {
+        for (const auto i : torch::headeronly::irange(N)) {
             x_fp[i] = generator.get();
             x_hp[i] = VT(x_fp[i]);
         }
@@ -313,7 +293,7 @@ namespace {
             .setTestSeed(TestSeed());
         test_unary<vec>(
             NAME_INFO(round),
-            RESOLVE_OVERLOAD(at::native::round_impl),
+            RESOLVE_OVERLOAD(torch::headeronly::native::round_impl),
             [](vec v) { return v.round(); },
             test_case);
     }
@@ -665,11 +645,11 @@ namespace {
             CACHE_ALIGN VT in[vec::size()];
             CACHE_ALIGN VT out[vec::size()];
             for (size_t base = 0; base < num_inputs; base += vec::size()) {
-                for (const auto i : c10::irange(vec::size())) {
+                for (const auto i : torch::headeronly::irange(vec::size())) {
                     in[i] = inputs[(base + i) % num_inputs];
                 }
                 vec::loadu(in).exp_u20().store(out);
-                for (const auto i : c10::irange(vec::size())) {
+                for (const auto i : torch::headeronly::irange(vec::size())) {
                     if (std::isnan(in[i])) {
                         EXPECT_TRUE(std::isnan(out[i])) << "x=" << in[i];
                         continue;
@@ -707,7 +687,7 @@ namespace {
         using vec = TypeParam;
         test_unary<vec>(
             NAME_INFO(erfinv),
-            RESOLVE_OVERLOAD(calc_erfinv),
+            RESOLVE_OVERLOAD(torch::headeronly::calc_erfinv),
             [](const vec& v) { return v.erfinv(); },
             createDefaultUnaryTestCase<vec>(TestSeed(), false, true));
     }
@@ -719,12 +699,12 @@ namespace {
         // NOLINTNEXTLINE(cppcoreguidelines-avoid-c-arrays,modernize-avoid-c-arrays)
         CACHE_ALIGN VT expected_vals[vec::size()];
         auto vals = 1 << (vec::size());
-        for (const auto val : c10::irange(vals)) {
+        for (const auto val : torch::headeronly::irange(vals)) {
           for (int i = 0; i < vec::size(); ++i) {
             if (val & (1 << i)) {
               test_vals[i] = std::numeric_limits<VT>::quiet_NaN();
               // All bits are set to 1 if true, otherwise 0.
-              // same rule as at::Vectorized<T>::binary_pred.
+              // same rule as test_vec::Vectorized<T>::binary_pred.
               std::memset(static_cast<void*>(&expected_vals[i]), 0xFF, sizeof(VT));
             } else {
               test_vals[i] = (VT)0.123;
@@ -758,7 +738,7 @@ namespace {
         constexpr int num_specials = sizeof(specials) / sizeof(specials[0]);
         // The mask comes from a comparison so that on SVE it is a predicate.
         auto vals = 1 << (vec::size());
-        for (const auto val : c10::irange(vals)) {
+        for (const auto val : torch::headeronly::irange(vals)) {
           for (int i = 0; i < vec::size(); ++i) {
             test_vals[i] = specials[(i + val) % num_specials];
             select_vals[i] = (val & (1 << i)) ? (VT)1 : (VT)0;
@@ -790,7 +770,7 @@ namespace {
         // displace the true maximum rather than merely drop the NaN. All lanes
         // are negative so that a zero-seeded reduction is caught too.
         auto vals = 1 << (vec::size());
-        for (const auto val : c10::irange(vals)) {
+        for (const auto val : torch::headeronly::irange(vals)) {
           VT expected = -std::numeric_limits<VT>::infinity();
           bool has_nan = false;
           for (int i = 0; i < vec::size(); ++i) {
@@ -815,26 +795,26 @@ namespace {
 #endif
     TEST(NanFloat16, IsNan) {
       for (unsigned int ii = 0; ii < 0xFFFF; ++ii) {
-        c10::Half val(ii, c10::Half::from_bits());
+        torch::headeronly::Half val(ii, torch::headeronly::Half::from_bits());
         bool expected = std::isnan(val);
-        CACHE_ALIGN c10::Half actual_vals[vHalf::size()];
+        CACHE_ALIGN torch::headeronly::Half actual_vals[vHalf::size()];
         vHalf(val).isnan().store(actual_vals);
         for (auto actual_val : actual_vals) {
-          EXPECT_EQ(expected, c10::bit_cast<uint16_t>(actual_val) != 0) << "fp16 isnan failure for bit pattern " << std::hex << ii << std::dec;
+          EXPECT_EQ(expected, torch::headeronly::bit_cast<uint16_t>(actual_val) != 0) << "fp16 isnan failure for bit pattern " << std::hex << ii << std::dec;
         }
       }
     }
 #if defined(CPU_CAPABILITY_SVE256) && defined(__ARM_FEATURE_BF16)
     TEST(NanBfloat16, IsNan) {
       for (unsigned int ii = 0; ii < 0xFFFF; ++ii) {
-        c10::BFloat16 val(ii, c10::BFloat16::from_bits());
+        torch::headeronly::BFloat16 val(ii, torch::headeronly::BFloat16::from_bits());
         bool expected = std::isnan(val);
-        CACHE_ALIGN c10::BFloat16 actual_vals[at::vec::CPU_CAPABILITY::Vectorized<c10::BFloat16>::size()];
-        at::vec::CPU_CAPABILITY::Vectorized<c10::BFloat16>(
-            at::vec::CPU_CAPABILITY::Vectorized<c10::BFloat16>(val).isnan())
+        CACHE_ALIGN torch::headeronly::BFloat16 actual_vals[test_vec::Vectorized<torch::headeronly::BFloat16>::size()];
+        test_vec::Vectorized<torch::headeronly::BFloat16>(
+            test_vec::Vectorized<torch::headeronly::BFloat16>(val).isnan())
             .store(actual_vals);
-        for (int jj = 0; jj < at::vec::CPU_CAPABILITY::Vectorized<c10::BFloat16>::size(); ++jj) {
-          EXPECT_EQ(expected, c10::bit_cast<uint16_t>(actual_vals[jj]) != 0) << "bf16 isnan failure for bit pattern " << std::hex << ii << std::dec;
+        for (int jj = 0; jj < test_vec::Vectorized<torch::headeronly::BFloat16>::size(); ++jj) {
+          EXPECT_EQ(expected, torch::headeronly::bit_cast<uint16_t>(actual_vals[jj]) != 0) << "bf16 isnan failure for bit pattern " << std::hex << ii << std::dec;
         }
       }
     }
@@ -1109,7 +1089,7 @@ namespace {
     }
     TYPED_TEST(MinMax, ClampVecN) {
         using VT = ValueType<TypeParam>;
-        using vec = at::vec::VectorizedN<VT, 1>;
+        using vec = test_vec::VectorizedN<VT, 1>;
         test_ternary<vec>(
             NAME_INFO(clamp), clamp<VT>,
             [](const vec& v0, const vec& v1, const vec& v2) {
@@ -1131,12 +1111,12 @@ namespace {
             return masks;
         }
         masks = {0, all, all & 0x5555555555555555ULL, all & 0xAAAAAAAAAAAAAAAAULL};
-        for (const auto i : c10::irange(lanes)) {
+        for (const auto i : torch::headeronly::irange(lanes)) {
             masks.push_back(1ULL << i);
             masks.push_back(all & ~(1ULL << i));
         }
         std::mt19937_64 gen(0);
-        for ([[maybe_unused]] const auto i : c10::irange(1000)) {
+        for ([[maybe_unused]] const auto i : torch::headeronly::irange(1000)) {
             masks.push_back(gen() & all);
         }
         return masks;
@@ -1172,7 +1152,7 @@ namespace {
     TYPED_TEST(BitwiseFloatsAdditional, Convert) {
         using vec = TypeParam;
         using VT = ValueType<TypeParam>;
-        using IntVT = at::vec::int_same_size_t<VT>;
+        using IntVT = test_vec::int_same_size_t<VT>;
 
         // verify float to int
         // NOLINTNEXTLINE(cppcoreguidelines-avoid-c-arrays,modernize-avoid-c-arrays)
@@ -1185,7 +1165,7 @@ namespace {
             input1[i] = (VT)i * (VT)2.1 + (VT)0.5;
             expected_vals1[i] = static_cast<IntVT>(input1[i]);
         }
-        at::vec::convert(input1, actual_vals1, vec::size());
+        test_vec::convert(input1, actual_vals1, vec::size());
         auto expected1 = VecType<IntVT>::loadu(expected_vals1);
         auto actual1 = VecType<IntVT>::loadu(actual_vals1);
         if (AssertVectorized<VecType<IntVT>>(NAME_INFO(test_convert_to_int), expected1, actual1).check()) {
@@ -1203,7 +1183,7 @@ namespace {
             input2[i] = (IntVT)i * (IntVT)2 + (IntVT)1;
             expected_vals2[i] = (VT)input2[i];
         }
-        at::vec::convert(input2, actual_vals2, vec::size());
+        test_vec::convert(input2, actual_vals2, vec::size());
         auto expected2 = vec::loadu(expected_vals2);
         auto actual2 = vec::loadu(actual_vals2);
         AssertVectorized<vec>(NAME_INFO(test_convert_to_float), expected2, actual2).check();
@@ -1221,7 +1201,7 @@ namespace {
         test_ternary<vec>(
             NAME_INFO(fmadd), RESOLVE_OVERLOAD(local_fmadd),
             [](const vec& v0, const vec& v1, const vec& v2) {
-                return at::vec::fmadd(v0, v1, v2);
+                return test_vec::fmadd(v0, v1, v2);
             },
             test_case,
             RESOLVE_OVERLOAD(filter_fmadd));
@@ -1239,14 +1219,14 @@ namespace {
         test_ternary<vec>(
             NAME_INFO(fmsub), RESOLVE_OVERLOAD(local_fmsub),
             [](const vec& v0, const vec& v1, const vec& v2) {
-                return at::vec::fmsub(v0, v1, v2);
+                return test_vec::fmsub(v0, v1, v2);
             },
             test_case,
             RESOLVE_OVERLOAD(filter_fmadd));
     }
     TYPED_TEST(BitwiseFloatsAdditional, FmaddVecN) {
         using VT = ValueType<TypeParam>;
-        using vec = at::vec::VectorizedN<VT, 1>;
+        using vec = test_vec::VectorizedN<VT, 1>;
 
         auto test_case = TestingCase<vec>::getBuilder()
           .addDomain(CheckWithinDomains<VT>{
@@ -1257,7 +1237,7 @@ namespace {
         test_ternary<vec>(
             NAME_INFO(fmadd), RESOLVE_OVERLOAD(local_fmadd),
             [](const vec& v0, const vec& v1, const vec& v2) {
-                return at::vec::fmadd(v0, v1, v2);
+                return test_vec::fmadd(v0, v1, v2);
             },
             test_case,
             RESOLVE_OVERLOAD(filter_fmadd));
@@ -1277,7 +1257,7 @@ namespace {
             NAME_INFO(half_to_float_fmadd), RESOLVE_OVERLOAD(local_fmadd),
             [](const vec& v0, const vec& v1, const vec& v2) {
               const auto [v2_float0, v2_float1] = convert_half_float(v2);
-              const auto [result_float0, result_float1] = at::vec::fmadd(v0, v1, v2_float0, v2_float1);
+              const auto [result_float0, result_float1] = test_vec::fmadd(v0, v1, v2_float0, v2_float1);
               return convert_float_half(result_float0, result_float1);
             },
             test_case,
@@ -1323,7 +1303,7 @@ namespace {
         // generate expected_val
         for (int64_t i = 0; i < vec::size(); i++) {
             bit_rep hex_mask = 0;
-            hex_mask=c10::bit_cast<bit_rep>(mask[i]);
+            hex_mask=torch::headeronly::bit_cast<bit_rep>(mask[i]);
             expected_val[i] = (hex_mask & 0x01) ? b[i] : a[i];
         }
         // test with blendv
@@ -1346,7 +1326,7 @@ namespace {
     void blend_init(T(&a)[N], T(&b)[N]) {
         a[0] = (T)1.0;
         b[0] = a[0] + (T)N;
-        for (const auto i : c10::irange(1, N)) {
+        for (const auto i : torch::headeronly::irange(1, N)) {
             a[i] = a[i - 1] + (T)(1.0);
             b[i] = b[i - 1] + (T)(1.0);
         }
@@ -1364,7 +1344,7 @@ namespace {
         CACHE_ALIGN VT expected_val[vec::size()];
         blend_init(a, b);
         for (const auto m : test_masks(vec::size())) {
-            for (const auto i : c10::irange(vec::size())) {
+            for (const auto i : torch::headeronly::irange(vec::size())) {
                 uint64_t hex_mask = (m >> i) & 1 ? 0xFFFFFFFFFFFFFFFF : 0;
                 std::memcpy(&mask[i], &hex_mask, sizeof(VT));
             }
@@ -1483,388 +1463,6 @@ namespace {
         auto expected1 = vcomplex(Complex<float>(1.0));
         AssertVectorized<vcomplex>(NAME_INFO(complex constructor), expected1, actual1).check();
     }
-    TYPED_TEST(QuantizationTests, Quantize) {
-        using vec = TypeParam;
-        using underlying = ValueType<vec>;
-        constexpr int trials = 4000;
-        // NOLINTNEXTLINE(bugprone-signed-char-misuse)
-        constexpr int min_val = std::numeric_limits<underlying>::min();
-        constexpr int max_val = std::numeric_limits<underlying>::max();
-        constexpr int el_count = vfloat::size();
-        // NOLINTNEXTLINE(cppcoreguidelines-avoid-c-arrays,modernize-avoid-c-arrays)
-        CACHE_ALIGN float unit_float_vec[el_count];
-        // NOLINTNEXTLINE(cppcoreguidelines-avoid-c-arrays,modernize-avoid-c-arrays)
-        CACHE_ALIGN underlying expected_qint_vals[vec::size()];
-        typename vec::float_vec_return_type  float_ret;
-        auto seed = TestSeed();
-        //zero point
-        ValueGen<int> generator_zp(min_val, max_val, seed);
-        //scale
-        ValueGen<float> generator_sc(1.f, 15.f, seed.add(1));
-        //value
-        float minv = static_cast<float>(static_cast<double>(min_val) * 2.0);
-        float maxv = static_cast<float>(static_cast<double>(max_val) * 2.0);
-        ValueGen<float> gen(minv, maxv, seed.add(2));
-        for ([[maybe_unused]] const auto i : c10::irange(trials)) {
-          float scale = generator_sc.get();
-          float inv_scale = 1.0f / static_cast<float>(scale);
-          auto zero_point_val = generator_zp.get();
-          int index = 0;
-          for (int j = 0; j < vec::float_num_vecs(); j++) {
-            // generate vals
-            for (auto& v : unit_float_vec) {
-              v = gen.get();
-              expected_qint_vals[index] =
-                  quantize_val<underlying>(scale, zero_point_val, v);
-              index++;
-            }
-            float_ret[j] = vfloat::loadu(unit_float_vec);
-          }
-          auto expected = vec::loadu(expected_qint_vals);
-          auto actual =
-              vec::quantize(float_ret, scale, zero_point_val, inv_scale);
-          if (AssertVectorized<vec>(NAME_INFO(Quantize), expected, actual)
-                  .check())
-            return;
-        } // trials;
-    }
-#if (defined(CPU_CAPABILITY_AVX2) ||  defined(CPU_CAPABILITY_AVX512))  && !defined(_MSC_VER)
-    // This test case aims to test at::vec::QuantizeAvx512 and
-    // at::vec::QuantizeAVX2 which do not support CPU_CAPABILITY_DEFAULT case
-    TYPED_TEST(Quantization8BitWithTailTests, QuantizeTile) {
-      using vec = TypeParam;
-      using underlying = ValueType<vec>;
-      constexpr int trials = 4000;
-      // NOLINTNEXTLINE(bugprone-signed-char-misuse)
-      constexpr int min_val = std::numeric_limits<underlying>::min();
-      constexpr int max_val = std::numeric_limits<underlying>::max();
-      constexpr int el_count = vfloat::size();
-      // NOLINTNEXTLINE(cppcoreguidelines-avoid-c-arrays,modernize-avoid-c-arrays)
-      CACHE_ALIGN float unit_float_vec[el_count];
-      // NOLINTNEXTLINE(cppcoreguidelines-avoid-c-arrays,modernize-avoid-c-arrays)
-      CACHE_ALIGN underlying expected_qint_vals[vec::size()];
-      CACHE_ALIGN underlying actual_qint_vals[vec::size()];
-      constexpr int tile_size = vec::size() - 1;
-      typename vec::float_vec_return_type float_ret;
-      auto seed = TestSeed();
-      // zero point
-      ValueGen<int> generator_zp(min_val, max_val, seed);
-      // scale
-      ValueGen<float> generator_sc(1.f, 15.f, seed.add(1));
-      // value
-      float minv = static_cast<float>(static_cast<double>(min_val) * 2.0);
-      float maxv = static_cast<float>(static_cast<double>(max_val) * 2.0);
-      ValueGen<float> gen(minv, maxv, seed.add(2));
-      for ([[maybe_unused]] const auto i : c10::irange(trials)) {
-        float scale = generator_sc.get();
-        float inv_scale = 1.0f / static_cast<float>(scale);
-        auto zero_point_val = generator_zp.get();
-        int index = 0;
-        for (int j = 0; j < vec::float_num_vecs(); j++) {
-          // generate vals
-          for (auto& v : unit_float_vec) {
-            v = gen.get();
-            expected_qint_vals[index] =
-                quantize_val<underlying>(scale, zero_point_val, v);
-            index++;
-          }
-          float_ret[j] = vfloat::loadu(unit_float_vec);
-        }
-#if defined(CPU_CAPABILITY_AVX512)
-        at::vec::QuantizeAvx512(
-            (float*)float_ret.data(),
-            actual_qint_vals,
-            tile_size,
-            inv_scale,
-            zero_point_val);
-#endif
-#if defined(CPU_CAPABILITY_AVX2)
-        at::vec::QuantizeAvx2(
-            (float*)float_ret.data(),
-            actual_qint_vals,
-            tile_size,
-            inv_scale,
-            zero_point_val);
-#endif
-        expected_qint_vals[tile_size] = 0;
-        actual_qint_vals[tile_size] = 0;
-        auto expected = vec::loadu(expected_qint_vals);
-        auto actual = vec::loadu(actual_qint_vals);
-        if (AssertVectorized<vec>(NAME_INFO(QuantizeTile), expected, actual)
-                .check())
-          return;
-      } // trials;
-    }
-#endif
-    TYPED_TEST(QuantizationTests, DeQuantize) {
-        using vec = TypeParam;
-        using underlying = ValueType<vec>;
-        constexpr bool is_large = sizeof(underlying) > 1;
-        constexpr int trials = is_large ? 4000 : std::numeric_limits<underlying>::max() / 2;
-        constexpr int min_val = is_large ? -2190 : std::numeric_limits<underlying>::min();
-        constexpr int max_val = is_large ? 2199 : std::numeric_limits<underlying>::max();
-        // NOLINTNEXTLINE(cppcoreguidelines-avoid-c-arrays,modernize-avoid-c-arrays)
-        CACHE_ALIGN float unit_exp_vals[vfloat::size()];
-        // NOLINTNEXTLINE(cppcoreguidelines-avoid-c-arrays,modernize-avoid-c-arrays)
-        CACHE_ALIGN underlying qint_vals[vec::size()];
-#if  defined(CHECK_DEQUANT_WITH_LOW_PRECISION)
-        std::cout << "Dequant will be tested with relative error " << 1.e-3f << std::endl;
-#endif
-        auto seed = TestSeed();
-        ValueGen<int> generator(min_val, max_val, seed.add(1));
-        //scale
-        ValueGen<float> generator_sc(1.f, 15.f, seed.add(2));
-        for ([[maybe_unused]] const auto i : c10::irange(trials)) {
-          float scale = generator_sc.get();
-          auto zero_point_val = generator.get();
-          float scale_zp_premul = -(scale * static_cast<float>(zero_point_val));
-          vfloat vf_scale = vfloat{scale};
-          vfloat vf_zp = vfloat{static_cast<float>(zero_point_val)};
-          vfloat vf_scale_zp = vfloat{scale_zp_premul};
-          // generate vals
-          for (auto& x : qint_vals) {
-            x = generator.get();
-          }
-          // get expected
-          int index = 0;
-          auto qint_vec = vec::loadu(qint_vals);
-          auto actual_float_ret =
-              qint_vec.dequantize(vf_scale, vf_zp, vf_scale_zp);
-          for (int j = 0; j < vec::float_num_vecs(); j++) {
-            for (auto& v : unit_exp_vals) {
-              v = dequantize_val(scale, zero_point_val, qint_vals[index]);
-              index++;
-            }
-            vfloat expected = vfloat::loadu(unit_exp_vals);
-            const auto& actual = actual_float_ret[j];
-#if  defined(CHECK_DEQUANT_WITH_LOW_PRECISION)
-                if (AssertVectorized<vfloat>(NAME_INFO(DeQuantize), seed, expected, actual).check(false, true, 1.e-3f)) return;
-#else
-                if (AssertVectorized<vfloat>(NAME_INFO(DeQuantize), seed, expected, actual).check()) return;
-#endif
-            }
-        } // trials;
-    }
-    TYPED_TEST(QuantizationTests, ReQuantizeFromInt) {
-        using vec = TypeParam;
-        using underlying = ValueType<vec>;
-        constexpr int trials = 4000;
-        constexpr int min_val = -65535;
-        constexpr int max_val = 65535;
-        constexpr int el_count = vint::size();
-        // NOLINTNEXTLINE(cppcoreguidelines-avoid-c-arrays,modernize-avoid-c-arrays)
-        CACHE_ALIGN c10::qint32 unit_int_vec[el_count];
-        // NOLINTNEXTLINE(cppcoreguidelines-avoid-c-arrays,modernize-avoid-c-arrays)
-        CACHE_ALIGN underlying expected_qint_vals[vec::size()];
-        typename vec::int_vec_return_type  int_ret;
-        auto seed = TestSeed();
-        //zero point and value
-        ValueGen<int32_t> generator(min_val, max_val, seed);
-        //scale
-        ValueGen<float> generator_sc(1.f, 15.f, seed.add(1));
-        for ([[maybe_unused]] const auto i : c10::irange(trials)) {
-          float multiplier = 1.f / (generator_sc.get());
-          auto zero_point_val = generator.get();
-          int index = 0;
-          for (int j = 0; j < vec::float_num_vecs(); j++) {
-            // generate vals
-            for (auto& v : unit_int_vec) {
-              v = c10::qint32(generator.get());
-              expected_qint_vals[index] = requantize_from_int<underlying>(
-                  multiplier, zero_point_val, v.val_);
-              index++;
-            }
-            int_ret[j] = vqint::loadu(unit_int_vec);
-          }
-          auto expected = vec::loadu(expected_qint_vals);
-          auto actual =
-              vec::requantize_from_int(int_ret, multiplier, zero_point_val);
-          if (AssertVectorized<vec>(
-                  NAME_INFO(ReQuantizeFromInt), seed, expected, actual)
-                  .check()) {
-            return;
-          }
-        } // trials;
-    }
-    TYPED_TEST(QuantizationTests, WideningSubtract) {
-        using vec = TypeParam;
-        using underlying = ValueType<vec>;
-        constexpr bool is_large = sizeof(underlying) > 1;
-        constexpr int trials = is_large ? 4000 : std::numeric_limits<underlying>::max() / 2;
-        // NOLINTNEXTLINE(bugprone-signed-char-misuse)
-        constexpr int min_val = std::numeric_limits<underlying>::min();
-        constexpr int max_val = std::numeric_limits<underlying>::max();
-        // NOLINTNEXTLINE(cppcoreguidelines-avoid-c-arrays,modernize-avoid-c-arrays)
-        CACHE_ALIGN int32_t unit_exp_vals[vfloat::size()];
-        // NOLINTNEXTLINE(cppcoreguidelines-avoid-c-arrays,modernize-avoid-c-arrays)
-        CACHE_ALIGN underlying qint_vals[vec::size()];
-        // NOLINTNEXTLINE(cppcoreguidelines-avoid-c-arrays,modernize-avoid-c-arrays)
-        CACHE_ALIGN underlying qint_b[vec::size()];
-        auto seed = TestSeed();
-        ValueGen<underlying> generator(min_val, max_val, seed);
-        for ([[maybe_unused]] const auto i : c10::irange(trials)) {
-          // generate vals
-          for (int j = 0; j < vec::size(); j++) {
-            qint_vals[j] = generator.get();
-            qint_b[j] = generator.get();
-            if constexpr (std::is_same_v<underlying, int>) {
-              // filter overflow cases
-              filter_sub_overflow(qint_vals[j], qint_b[j]);
-            }
-          }
-          int index = 0;
-          auto qint_vec = vec::loadu(qint_vals);
-          auto qint_vec_b = vec::loadu(qint_b);
-          auto actual_int_ret = qint_vec.widening_subtract(qint_vec_b);
-          for (int j = 0; j < vec::float_num_vecs(); j++) {
-            for (auto& v : unit_exp_vals) {
-              v = widening_subtract(qint_vals[index], qint_b[index]);
-              index++;
-            }
-            auto expected = vqint::loadu(unit_exp_vals);
-            const auto& actual = actual_int_ret[j];
-            if (AssertVectorized<vqint>(
-                    NAME_INFO(WideningSubtract), seed, expected, actual)
-                    .check())
-              return;
-          }
-        } // trials;
-    }
-    TYPED_TEST(QuantizationTests, Relu) {
-        using vec = TypeParam;
-        using VT = ValueType<TypeParam>;
-        constexpr VT min_val = std::numeric_limits<VT>::min();
-        constexpr VT max_val = std::numeric_limits<VT>::max();
-        constexpr VT fake_zp = sizeof(VT) > 1 ? static_cast<VT>(65535) : static_cast<VT>(47);
-        auto test_case = TestingCase<vec>::getBuilder()
-            .addDomain(CheckWithinDomains<VT>{ { DomainRange<VT>{min_val, max_val}, DomainRange<VT>{(VT)0, (VT)fake_zp}} })
-            .setTestSeed(TestSeed());
-        test_binary<vec>(
-            NAME_INFO(relu),
-            RESOLVE_OVERLOAD(relu),
-            [](const vec& v0, const vec& v1) {
-                return v0.relu(v1);
-            },
-            test_case);
-    }
-    TYPED_TEST(QuantizationTests, Relu6) {
-        using vec = TypeParam;
-        using VT = ValueType<TypeParam>;
-        constexpr VT min_val = std::numeric_limits<VT>::min();
-        constexpr VT max_val = std::numeric_limits<VT>::max();
-        constexpr VT fake_zp = sizeof(VT) > 1 ? static_cast<VT>(65535) : static_cast<VT>(47);
-        constexpr VT temp = sizeof(VT) > 1 ? static_cast<VT>(12345) : static_cast<VT>(32);
-        constexpr VT fake_qsix = fake_zp + temp;
-        auto test_case = TestingCase<vec>::getBuilder()
-            .addDomain(CheckWithinDomains<VT>{
-                {
-                    DomainRange<VT>{min_val, max_val},
-                        DomainRange<VT>{(VT)0, (VT)fake_zp},
-                        DomainRange<VT>{(VT)fake_zp, (VT)fake_qsix}
-                }})
-            .setTestSeed(TestSeed());
-        test_ternary<vec>(
-            NAME_INFO(relu6),
-            RESOLVE_OVERLOAD(relu6),
-            [](/*const*/ vec& v0, const vec& v1, const vec& v2) {
-                return  v0.relu6(v1, v2);
-            },
-            test_case);
-    }
-#ifndef _WIN32
-    TYPED_TEST(Quantization8BitTests, Transpose) {
-        using VT = ValueType<TypeParam>;
-        constexpr auto M = 4;
-        constexpr auto N = 64;
-        constexpr auto L = M * N;
-        constexpr auto ld_src = N;
-        constexpr auto ld_dst = M;
-        CACHE_ALIGN VT x[L];
-        CACHE_ALIGN VT y[L];
-        CACHE_ALIGN VT ref[L];
-        auto seed = TestSeed();
-        ValueGen<VT> generator(VT(-100), VT(100), seed);
-        for (const auto i : c10::irange(L)) {
-          x[i] = generator.get();
-        }
-        at::native::utils::transpose<uint8_t>(
-            M, N,
-            reinterpret_cast<uint8_t*>(x), ld_src,
-            reinterpret_cast<uint8_t*>(y), ld_dst);
-        for (int64_t j = 0; j < N; j++) {
-          for (int64_t i = 0; i < M; i++) {
-            ref[j * ld_dst + i] = c10::load(&(x[i * ld_src + j]));
-          }
-        }
-        for (const auto i : c10::irange(L)) {
-          ASSERT_EQ(y[i], ref[i])
-              << "Failure Details:\nTest Seed to reproduce: " << seed;
-        }
-    }
-#endif
-#if defined(CPU_CAPABILITY_AVX512)
-    TYPED_TEST(Quantization8BitTests, PackVNNI4) {
-        using VT = ValueType<TypeParam>;
-        constexpr auto K = 8;
-        constexpr auto N = 128;
-        constexpr auto L = K * N;
-        constexpr auto ld_src = N;
-        CACHE_ALIGN VT x[L];
-        CACHE_ALIGN VT y[L];
-        CACHE_ALIGN VT ref[L];
-        auto seed = TestSeed();
-        ValueGen<VT> generator(VT(-100), VT(100), seed);
-        for (const auto i : c10::irange(L)) {
-          x[i] = generator.get();
-        }
-        at::vec::pack_vnni4(x, y, ld_src, K, N);
-        int64_t _K = K / 4;
-        for (int64_t k = 0; k < _K; k++) {
-          for(int64_t n = 0; n < N; n++) {
-            for(int64_t l = 0; l < 4; l++) {
-              ref[k * N * 4 + n * 4 + l] =
-                  c10::load(&(x[k * ld_src * 4 + l * ld_src + n]));
-            }
-          }
-        }
-        for (const auto i : c10::irange(L)) {
-          ASSERT_EQ(y[i], ref[i])
-              << "Failure Details:\nTest Seed to reproduce: " << seed;
-        }
-    }
-#endif
-#if defined(CPU_CAPABILITY_AVX512)
-    TYPED_TEST(Quantization8BitTests, TransposePackVNNI4) {
-        using VT = ValueType<TypeParam>;
-        constexpr auto K = 197;
-        constexpr auto N = 64;
-        constexpr auto L = K * N;
-        constexpr auto ld_src = N;
-        constexpr auto ld_dst = K * 4;
-        CACHE_ALIGN VT x[L];
-        CACHE_ALIGN VT y[L];
-        CACHE_ALIGN VT ref[L];
-        auto seed = TestSeed();
-        ValueGen<VT> generator(VT(-100), VT(100), seed);
-        for (const auto i : c10::irange(L)) {
-          x[i] = generator.get();
-        }
-        at::vec::transpose_pack_vnni4(x, y, ld_src, K, N);
-        int64_t _N = N / 4;
-        for (int64_t k = 0; k < K; k++) {
-          for(int64_t n = 0; n < _N; n++) {
-            for(int64_t l = 0; l < 4; l++) {
-              ref[n * ld_dst + k * 4 + l] =
-                  c10::load(&(x[k * ld_src + n * 4 + l]));
-            }
-          }
-        }
-        for (const auto i : c10::irange(L)) {
-          ASSERT_EQ(y[i], ref[i])
-              << "Failure Details:\nTest Seed to reproduce: " << seed;
-        }
-    }
-#endif
     TYPED_TEST(FunctionalTests, Map) {
         using vec = TypeParam;
         using VT = ValueType<TypeParam>;
@@ -1878,7 +1476,7 @@ namespace {
         CACHE_ALIGN VT ref_y[N];
         auto seed = TestSeed();
         ValueGen<VT> generator(VT(-100), VT(100), seed);
-        for (const auto i : c10::irange(N)) {
+        for (const auto i : torch::headeronly::irange(N)) {
           x1[i] = generator.get();
           x2[i] = generator.get();
           x3[i] = generator.get();
@@ -1889,20 +1487,20 @@ namespace {
           AssertVectorized<vec>(NAME_INFO(Map), vec::loadu(y + vec::size(), R), vec::loadu(ref_y + vec::size(), R)).check(true);
         };
         // test map: y = x1
-        at::vec::map<VT>([](vec x) { return x; }, y, x1, N);
-        for (const auto i : c10::irange(N)) { ref_y[i] = x1[i]; }
+        test_vec::map<VT>([](vec x) { return x; }, y, x1, N);
+        for (const auto i : torch::headeronly::irange(N)) { ref_y[i] = x1[i]; }
         cmp(y, ref_y);
         // test map2: y = x1 + x2
-        at::vec::map2<VT>([](vec x1, vec x2) { return x1 + x2; }, y, x1, x2, N);
-        for (const auto i : c10::irange(N)) { ref_y[i] = x1[i] + x2[i]; }
+        test_vec::map2<VT>([](vec x1, vec x2) { return x1 + x2; }, y, x1, x2, N);
+        for (const auto i : torch::headeronly::irange(N)) { ref_y[i] = x1[i] + x2[i]; }
         cmp(y, ref_y);
         // test map3: y = x1 + x2 + x3
-        at::vec::map3<VT>([](vec x1, vec x2, vec x3) { return x1 + x2 + x3; }, y, x1, x2, x3, N);
-        for (const auto i : c10::irange(N)) { ref_y[i] = x1[i] + x2[i] + x3[i]; }
+        test_vec::map3<VT>([](vec x1, vec x2, vec x3) { return x1 + x2 + x3; }, y, x1, x2, x3, N);
+        for (const auto i : torch::headeronly::irange(N)) { ref_y[i] = x1[i] + x2[i] + x3[i]; }
         cmp(y, ref_y);
         // test map4: y = x1 + x2 + x3 + x4
-        at::vec::map4<VT>([](vec x1, vec x2, vec x3, vec x4) { return x1 + x2 + x3 + x4; }, y, x1, x2, x3, x4, N);
-        for (const auto i : c10::irange(N)) { ref_y[i] = x1[i] + x2[i] + x3[i] + x4[i]; }
+        test_vec::map4<VT>([](vec x1, vec x2, vec x3, vec x4) { return x1 + x2 + x3 + x4; }, y, x1, x2, x3, x4, N);
+        for (const auto i : torch::headeronly::irange(N)) { ref_y[i] = x1[i] + x2[i] + x3[i] + x4[i]; }
         cmp(y, ref_y);
     }
       TYPED_TEST(FunctionalTestsReducedFloat, Reduce) {
@@ -1924,7 +1522,7 @@ namespace {
       // The reduced float reductions compute in float, so build the reference
       // from the rounded inputs; otherwise the input rounding error summed over
       // N terms can exceed the tolerance when the result cancels to near zero.
-      for (const auto i : c10::irange(N)) {
+      for (const auto i : torch::headeronly::irange(N)) {
         x_b1[i] = VT(generator.get());
         x_b2[i] = VT(generator.get());
         x_b3[i] = VT(generator.get());
@@ -1936,40 +1534,40 @@ namespace {
       float rtol = 0.01f;
       auto cmp = [=](RT ref, VT val) { return std::abs(ref - val) <= atol + rtol * std::abs(val); };
       auto sum = [](auto& x, auto& y) { return x + y; };
-      auto max = [](auto& x, auto& y) { return at::vec::maximum(x, y); };
+      auto max = [](auto& x, auto& y) { return test_vec::maximum(x, y); };
       // ReduceAll
       for (int64_t len = 1; len <= N; len++) {
-        auto y1 = at::vec::reduce_all<RT>(sum, x_f1, len);
-        auto y2 = at::vec::reduce_all<VT>(sum, x_b1, len);
+        auto y1 = test_vec::reduce_all<RT>(sum, x_f1, len);
+        auto y2 = test_vec::reduce_all<VT>(sum, x_b1, len);
         ASSERT_TRUE(cmp(y1, y2)) << "Failure Details:\nTest Seed to reproduce: " << seed
             << "\nreduce_all, Length: " << len << "; fp32: " << y1 << "; bf16: " << RT(y2);
       }
       // Reduce2All
       for (int64_t len = 1; len <= N; len++) {
-        auto y1 = at::vec::reduce2_all<RT>(sum, max, x_f1, len);
-        auto y2 = at::vec::reduce2_all<VT>(sum, max, x_b1, len);
+        auto y1 = test_vec::reduce2_all<RT>(sum, max, x_f1, len);
+        auto y2 = test_vec::reduce2_all<VT>(sum, max, x_b1, len);
         ASSERT_TRUE(cmp(y1.first, y2.first) && cmp(y1.second, y2.second)) << "Failure Details:\nTest Seed to reproduce: " << seed
             << "\nreduce2_all, Length: " << len << "; fp32(fun1): " << y1.first << "; bf16(fun1): " << RT(y2.first)
             << "; fp32(fun2): " << y1.second << "; bf16(fun2): " << y2.second;
       }
       // MapReduceAll
       for (int64_t len = 1; len <= N; len++) {
-        auto y1 = at::vec::map_reduce_all<RT>([](auto x) { return x - x.exp(); }, sum, x_f1, len);
-        auto y2 = at::vec::map_reduce_all<VT>([](auto x) { return x - x.exp(); }, sum, x_b1, len);
+        auto y1 = test_vec::map_reduce_all<RT>([](auto x) { return x - x.exp(); }, sum, x_f1, len);
+        auto y2 = test_vec::map_reduce_all<VT>([](auto x) { return x - x.exp(); }, sum, x_b1, len);
         ASSERT_TRUE(cmp(y1, y2)) << "Failure Details:\nTest Seed to reproduce: " << seed
             << "\nmap_reduce_all, Length: " << len << "; fp32: " << y1 << "; bf16: " << RT(y2);
       }
       // Map2ReduceAll
       for (int64_t len = 1; len <= N; len++) {
-        auto y1 = at::vec::map2_reduce_all<RT>([](auto x, auto y) { return x * y; }, sum, x_f1, x_f2, len);
-        auto y2 = at::vec::map2_reduce_all<VT>([](auto x, auto y) { return x * y; }, sum, x_b1, x_b2, len);
+        auto y1 = test_vec::map2_reduce_all<RT>([](auto x, auto y) { return x * y; }, sum, x_f1, x_f2, len);
+        auto y2 = test_vec::map2_reduce_all<VT>([](auto x, auto y) { return x * y; }, sum, x_b1, x_b2, len);
         ASSERT_TRUE(cmp(y1, y2)) << "Failure Details:\nTest Seed to reproduce: " << seed
             << "\nmap2_reduce_all, Length: " << len << "; fp32: " << y1 << "; bf16: " << RT(y2);
       }
       // Map3ReduceAll
       for (int64_t len = 1; len <= N; len++) {
-        auto y1 = at::vec::map3_reduce_all<RT>([](auto x, auto y, auto z) { return x * y + z; }, sum, x_f1, x_f2, x_f3, len);
-        auto y2 = at::vec::map3_reduce_all<VT>([](auto x, auto y, auto z) { return x * y + z; }, sum, x_b1, x_b2, x_b3, len);
+        auto y1 = test_vec::map3_reduce_all<RT>([](auto x, auto y, auto z) { return x * y + z; }, sum, x_f1, x_f2, x_f3, len);
+        auto y2 = test_vec::map3_reduce_all<VT>([](auto x, auto y, auto z) { return x * y + z; }, sum, x_b1, x_b2, x_b3, len);
         ASSERT_TRUE(cmp(y1, y2)) << "Failure Details:\nTest Seed to reproduce: " << seed
             << "\nmap3_reduce_all, Length: " << len << "; fp32: " << y1 << "; bf16: " << RT(y2);
       }
@@ -1992,7 +1590,7 @@ namespace {
       CACHE_ALIGN VT y_b[N];
       auto seed = TestSeed();
       ValueGen<RT> generator(RT(-1), RT(1), seed);
-      for (const auto i : c10::irange(N)) {
+      for (const auto i : torch::headeronly::irange(N)) {
         x_f1[i] = generator.get();
         x_f2[i] = generator.get();
         x_f3[i] = generator.get();
@@ -2007,52 +1605,52 @@ namespace {
       auto cmp = [=](RT ref, VT val) { return std::abs(ref - val) <= atol + rtol * std::abs(val); };
       // Map
       for (int64_t len = 1; len <= N; len++) {
-        at::vec::map<RT>([](auto x) { return x; }, y_f, x_f1, len);
-        at::vec::map<VT>([](auto x) { return x; }, y_b, x_b1, len);
-        for (const auto i : c10::irange(len)) {
+        test_vec::map<RT>([](auto x) { return x; }, y_f, x_f1, len);
+        test_vec::map<VT>([](auto x) { return x; }, y_b, x_b1, len);
+        for (const auto i : torch::headeronly::irange(len)) {
           ASSERT_TRUE(cmp(y_f[i], y_b[i])) << "Failure Details:\nTest Seed to reproduce: " << seed
               << "\nmap, Length: " << len << "; index: " << i << "; fp32 reference: " << y_f[i] << "; bf16 value: " << RT(y_b[i]);
         }
       }
       // Map - For float32 in, reduced floating points out
       for (int64_t len = 1; len <= N; len++) {
-        at::vec::map<RT>([](auto x) { return x; }, y_f, x_f1, len);
-        at::vec::map<VT>([](auto x) { return x; }, y_b, x_f1, len);
-        for (const auto i : c10::irange(len)) {
+        test_vec::map<RT>([](auto x) { return x; }, y_f, x_f1, len);
+        test_vec::map<VT>([](auto x) { return x; }, y_b, x_f1, len);
+        for (const auto i : torch::headeronly::irange(len)) {
           ASSERT_TRUE(cmp(y_f[i], y_b[i])) << "Failure Details:\nTest Seed to reproduce: " << seed
               << "\nmap, Length: " << len << "; index: " << i << "; fp32 reference: " << y_f[i] << "; bf16 value: " << RT(y_b[i]);
         }
       }
       // Map2
       for (int64_t len = 1; len <= N; len++) {
-        at::vec::map2<RT>([](auto x, auto y) { return x + y; }, y_f, x_f1, x_f2, len);
-        at::vec::map2<VT>([](auto x, auto y) { return x + y; }, y_b, x_b1, x_b2, len);
-        for (const auto i : c10::irange(len)) {
+        test_vec::map2<RT>([](auto x, auto y) { return x + y; }, y_f, x_f1, x_f2, len);
+        test_vec::map2<VT>([](auto x, auto y) { return x + y; }, y_b, x_b1, x_b2, len);
+        for (const auto i : torch::headeronly::irange(len)) {
           ASSERT_TRUE(cmp(y_f[i], y_b[i])) << "Failure Details:\nTest Seed to reproduce: " << seed
               << "\nmap2, Length: " << len << "; index: " << i << "; fp32 reference: " << y_f[i] << "; bf16 value: " << RT(y_b[i]);
         }
       }
       // Map3
       for (int64_t len = 1; len <= N; len++) {
-        at::vec::map3<RT>([](auto x, auto y, auto z) { return x + y * z; }, y_f, x_f1, x_f2, x_f3, len);
-        at::vec::map3<VT>([](auto x, auto y, auto z) { return x + y * z; }, y_b, x_b1, x_b2, x_b3, len);
-        for (const auto i : c10::irange(len)) {
+        test_vec::map3<RT>([](auto x, auto y, auto z) { return x + y * z; }, y_f, x_f1, x_f2, x_f3, len);
+        test_vec::map3<VT>([](auto x, auto y, auto z) { return x + y * z; }, y_b, x_b1, x_b2, x_b3, len);
+        for (const auto i : torch::headeronly::irange(len)) {
           ASSERT_TRUE(cmp(y_f[i], y_b[i])) << "Failure Details:\nTest Seed to reproduce: " << seed
               << "\nmap3, Length: " << len << "; index: " << i << "; fp32 reference: " << y_f[i] << "; bf16 value: " << RT(y_b[i]);
         }
       }
       // Map4
       for (int64_t len = 1; len <= N; len++) {
-         at::vec::map4<RT>([](auto x, auto y, auto z, auto w) { return x + y * z - w; }, y_f, x_f1, x_f2, x_f3, x_f4, len);
-         at::vec::map4<VT>([](auto x, auto y, auto z, auto w) { return x + y * z - w; }, y_b, x_b1, x_b2, x_b3, x_b4, len);
-         for (const auto i : c10::irange(len)) {
+         test_vec::map4<RT>([](auto x, auto y, auto z, auto w) { return x + y * z - w; }, y_f, x_f1, x_f2, x_f3, x_f4, len);
+         test_vec::map4<VT>([](auto x, auto y, auto z, auto w) { return x + y * z - w; }, y_b, x_b1, x_b2, x_b3, x_b4, len);
+         for (const auto i : torch::headeronly::irange(len)) {
            ASSERT_TRUE(cmp(y_f[i], y_b[i])) << "Failure Details:\nTest Seed to reproduce: " << seed
                << "\nmap4, Length: " << len << "; index: " << i << "; fp32 reference: " << y_f[i] << "; bf16 value: " << RT(y_b[i]);
          }
       }
     }
     // The pointer convert from double to Half/BFloat16 has vectorized
-    // specializations; c10::convert rounds once.
+    // specializations; torch::headeronly::convert rounds once.
     template <typename T>
     void test_convert_from_double() {
       constexpr double inf = std::numeric_limits<double>::infinity();
@@ -2068,7 +1666,7 @@ namespace {
         return static_cast<double>(
             static_cast<float>(T(static_cast<uint16_t>(bits), T::from_bits())));
       };
-      for (const auto i : c10::irange(0xFFFF)) {
+      for (const auto i : torch::headeronly::irange(0xFFFF)) {
         const double v = value(i);
         if (!std::isfinite(v)) {
           continue;
@@ -2087,9 +1685,9 @@ namespace {
         xs.push_back(1.0 + static_cast<double>(xs.size()) * 0x1p-40);
       }
       std::vector<T> actual(xs.size());
-      at::vec::convert(xs.data(), actual.data(), static_cast<int64_t>(xs.size()));
-      for (const auto i : c10::irange(xs.size())) {
-        const T expected = c10::convert<T>(xs[i]);
+      test_vec::convert(xs.data(), actual.data(), static_cast<int64_t>(xs.size()));
+      for (const auto i : torch::headeronly::irange(xs.size())) {
+        const T expected = torch::headeronly::convert<T>(xs[i]);
         const bool same = std::isnan(static_cast<float>(expected))
             ? std::isnan(static_cast<float>(actual[i]))
             : actual[i].x == expected.x;
@@ -2098,62 +1696,63 @@ namespace {
       }
     }
     TEST(ConvertFromDoubleTest, Half) {
-      test_convert_from_double<c10::Half>();
+      test_convert_from_double<torch::headeronly::Half>();
     }
     TEST(ConvertFromDoubleTest, BFloat16) {
-      test_convert_from_double<c10::BFloat16>();
+      test_convert_from_double<torch::headeronly::BFloat16>();
     }
     TEST(HalfConversionTest, HalfFloat) {
       float f32s[100];
-      for (const auto i : c10::irange(100)) {
+      for (const auto i : torch::headeronly::irange(100)) {
         f32s[i] = static_cast<float>(i + 0.3);
       }
-      for (const auto i : c10::irange(100)) {
+      for (const auto i : torch::headeronly::irange(100)) {
       #if (defined(CPU_CAPABILITY_AVX2) || defined(CPU_CAPABILITY_AVX512)) && \
           !defined(__APPLE__)
-        uint16_t u16 = at::vec::float2half_scalar(f32s[i]);
-        float x = at::vec::half2float_scalar(u16);
+        uint16_t u16 = test_vec::float2half_scalar(f32s[i]);
+        float x = test_vec::half2float_scalar(u16);
       #else
-        uint16_t u16 = c10::detail::fp16_ieee_from_fp32_value(f32s[i]);
-        float x = c10::detail::fp16_ieee_to_fp32_value(u16);
+        uint16_t u16 = torch::headeronly::detail::fp16_ieee_from_fp32_value(f32s[i]);
+        float x = torch::headeronly::detail::fp16_ieee_to_fp32_value(u16);
       #endif
 
-        EXPECT_EQ(u16, c10::detail::fp16_ieee_from_fp32_value(f32s[i]))
+        EXPECT_EQ(u16, torch::headeronly::detail::fp16_ieee_from_fp32_value(f32s[i]))
             << "Test failed for float to uint16 " << f32s[i] << '\n';
-        EXPECT_EQ(x, c10::detail::fp16_ieee_to_fp32_value(u16))
+        EXPECT_EQ(x, torch::headeronly::detail::fp16_ieee_to_fp32_value(u16))
             << "Test failed for uint16 to float " << u16 << '\n';
       }
     }
+
     TEST(FP8E4M3Test, FP8E4M3ConversionFloat) {
       for (uint32_t index = 0; index < 256; ++index) {
         uint8_t input = static_cast<uint8_t>(index);
       #if defined(CPU_CAPABILITY_AVX512) && !defined(__APPLE__) && !defined(_MSC_VER)
-        float f32 = at::vec::fp8e4m3_to_fp32_scalar(input);
-        uint8_t u8 = at::vec::fp32_to_fp8e4m3_scalar(f32);
+        float f32 = test_vec::fp8e4m3_to_fp32_scalar(input);
+        uint8_t u8 = test_vec::fp32_to_fp8e4m3_scalar(f32);
       #else
-        float f32 = c10::detail::fp8e4m3fn_to_fp32_value(input);
-        uint8_t u8 = c10::detail::fp8e4m3fn_from_fp32_value(f32);
+        float f32 = torch::headeronly::detail::fp8e4m3fn_to_fp32_value(input);
+        uint8_t u8 = torch::headeronly::detail::fp8e4m3fn_from_fp32_value(f32);
       #endif
         if (index == 255 || index == 127) {
           // EXPECT_EQ failed to check nan
           EXPECT_TRUE(std::isnan(f32));
         } else {
-          EXPECT_EQ(f32, c10::detail::fp8e4m3fn_to_fp32_value(input))
+          EXPECT_EQ(f32, torch::headeronly::detail::fp8e4m3fn_to_fp32_value(input))
               << "Test failed for u8 to float " << input << '\n';
         }
-        EXPECT_EQ(u8, c10::detail::fp8e4m3fn_from_fp32_value(f32))
+        EXPECT_EQ(u8, torch::headeronly::detail::fp8e4m3fn_from_fp32_value(f32))
             << "Test failed for float to u8 " << f32 << '\n';
       }
     }
     TEST(FP8E4M3Test, FP8E4M3BinaryAdd) {
     #if defined(CPU_CAPABILITY_AVX512) && !defined(__APPLE__) && !defined(_MSC_VER)
       test_binary_fp8_e4m3(
-          [](c10::Float8_e4m3fn f8_e4m3_0, c10::Float8_e4m3fn f8_e4m3_1) {
+          [](torch::headeronly::Float8_e4m3fn f8_e4m3_0, torch::headeronly::Float8_e4m3fn f8_e4m3_1) {
             return f8_e4m3_0 + f8_e4m3_1;
           },
           [](
-            at::vec::Vectorized<c10::Float8_e4m3fn> f8_e4m3_0,
-            at::vec::Vectorized<c10::Float8_e4m3fn> f8_e4m3_1) {
+            test_vec::Vectorized<torch::headeronly::Float8_e4m3fn> f8_e4m3_0,
+            test_vec::Vectorized<torch::headeronly::Float8_e4m3fn> f8_e4m3_1) {
             return f8_e4m3_0 + f8_e4m3_1;
           }
       );
@@ -2162,12 +1761,12 @@ namespace {
     TEST(FP8E4M3Test, FP8E4M3BinarySub) {
     #if defined(CPU_CAPABILITY_AVX512) && !defined(__APPLE__) && !defined(_MSC_VER)
       test_binary_fp8_e4m3(
-          [](c10::Float8_e4m3fn f8_e4m3_0, c10::Float8_e4m3fn f8_e4m3_1) {
+          [](torch::headeronly::Float8_e4m3fn f8_e4m3_0, torch::headeronly::Float8_e4m3fn f8_e4m3_1) {
             return f8_e4m3_0 - f8_e4m3_1;
           },
           [](
-            at::vec::Vectorized<c10::Float8_e4m3fn> f8_e4m3_0,
-            at::vec::Vectorized<c10::Float8_e4m3fn> f8_e4m3_1) {
+            test_vec::Vectorized<torch::headeronly::Float8_e4m3fn> f8_e4m3_0,
+            test_vec::Vectorized<torch::headeronly::Float8_e4m3fn> f8_e4m3_1) {
             return f8_e4m3_0 - f8_e4m3_1;
           }
       );
@@ -2176,12 +1775,12 @@ namespace {
     TEST(FP8E4M3Test, FP8E4M3BinaryMul) {
     #if defined(CPU_CAPABILITY_AVX512) && !defined(__APPLE__) && !defined(_MSC_VER)
       test_binary_fp8_e4m3(
-          [](c10::Float8_e4m3fn f8_e4m3_0, c10::Float8_e4m3fn f8_e4m3_1) {
+          [](torch::headeronly::Float8_e4m3fn f8_e4m3_0, torch::headeronly::Float8_e4m3fn f8_e4m3_1) {
             return f8_e4m3_0 * f8_e4m3_1;
           },
           [](
-            at::vec::Vectorized<c10::Float8_e4m3fn> f8_e4m3_0,
-            at::vec::Vectorized<c10::Float8_e4m3fn> f8_e4m3_1) {
+            test_vec::Vectorized<torch::headeronly::Float8_e4m3fn> f8_e4m3_0,
+            test_vec::Vectorized<torch::headeronly::Float8_e4m3fn> f8_e4m3_1) {
             return f8_e4m3_0 * f8_e4m3_1;
           }
       );
@@ -2190,12 +1789,12 @@ namespace {
     TEST(FP8E4M3Test, FP8E4M3BinaryDiv) {
     #if defined(CPU_CAPABILITY_AVX512) && !defined(__APPLE__) && !defined(_MSC_VER)
       test_binary_fp8_e4m3(
-          [](c10::Float8_e4m3fn f8_e4m3_0, c10::Float8_e4m3fn f8_e4m3_1) {
+          [](torch::headeronly::Float8_e4m3fn f8_e4m3_0, torch::headeronly::Float8_e4m3fn f8_e4m3_1) {
             return f8_e4m3_0 / f8_e4m3_1;
           },
           [](
-            at::vec::Vectorized<c10::Float8_e4m3fn> f8_e4m3_0,
-            at::vec::Vectorized<c10::Float8_e4m3fn> f8_e4m3_1) {
+            test_vec::Vectorized<torch::headeronly::Float8_e4m3fn> f8_e4m3_0,
+            test_vec::Vectorized<torch::headeronly::Float8_e4m3fn> f8_e4m3_1) {
             return f8_e4m3_0 / f8_e4m3_1;
           }
       );
@@ -2204,12 +1803,12 @@ namespace {
     TEST(FP8E4M3Test, FP8E4M3BinaryEQ) {
     #if defined(CPU_CAPABILITY_AVX512) && !defined(__APPLE__) && !defined(_MSC_VER)
       test_binary_fp8_e4m3(
-          [](c10::Float8_e4m3fn f8_e4m3_0, c10::Float8_e4m3fn f8_e4m3_1) {
+          [](torch::headeronly::Float8_e4m3fn f8_e4m3_0, torch::headeronly::Float8_e4m3fn f8_e4m3_1) {
             return f8_e4m3_0 == f8_e4m3_1;
           },
           [](
-            at::vec::Vectorized<c10::Float8_e4m3fn> f8_e4m3_0,
-            at::vec::Vectorized<c10::Float8_e4m3fn> f8_e4m3_1) {
+            test_vec::Vectorized<torch::headeronly::Float8_e4m3fn> f8_e4m3_0,
+            test_vec::Vectorized<torch::headeronly::Float8_e4m3fn> f8_e4m3_1) {
             return f8_e4m3_0 == f8_e4m3_1;
           },
           true
@@ -2219,12 +1818,12 @@ namespace {
     TEST(FP8E4M3Test, FP8E4M3BinaryNE) {
     #if defined(CPU_CAPABILITY_AVX512) && !defined(__APPLE__) && !defined(_MSC_VER)
       test_binary_fp8_e4m3(
-          [](c10::Float8_e4m3fn f8_e4m3_0, c10::Float8_e4m3fn f8_e4m3_1) {
+          [](torch::headeronly::Float8_e4m3fn f8_e4m3_0, torch::headeronly::Float8_e4m3fn f8_e4m3_1) {
             return f8_e4m3_0 != f8_e4m3_1;
           },
           [](
-            at::vec::Vectorized<c10::Float8_e4m3fn> f8_e4m3_0,
-            at::vec::Vectorized<c10::Float8_e4m3fn> f8_e4m3_1) {
+            test_vec::Vectorized<torch::headeronly::Float8_e4m3fn> f8_e4m3_0,
+            test_vec::Vectorized<torch::headeronly::Float8_e4m3fn> f8_e4m3_1) {
             return f8_e4m3_0 != f8_e4m3_1;
           },
           true
@@ -2234,12 +1833,12 @@ namespace {
     TEST(FP8E4M3Test, FP8E4M3BinaryGT) {
     #if defined(CPU_CAPABILITY_AVX512) && !defined(__APPLE__) && !defined(_MSC_VER)
       test_binary_fp8_e4m3(
-          [](c10::Float8_e4m3fn f8_e4m3_0, c10::Float8_e4m3fn f8_e4m3_1) {
+          [](torch::headeronly::Float8_e4m3fn f8_e4m3_0, torch::headeronly::Float8_e4m3fn f8_e4m3_1) {
             return f8_e4m3_0 > f8_e4m3_1;
           },
           [](
-            at::vec::Vectorized<c10::Float8_e4m3fn> f8_e4m3_0,
-            at::vec::Vectorized<c10::Float8_e4m3fn> f8_e4m3_1) {
+            test_vec::Vectorized<torch::headeronly::Float8_e4m3fn> f8_e4m3_0,
+            test_vec::Vectorized<torch::headeronly::Float8_e4m3fn> f8_e4m3_1) {
             return f8_e4m3_0 > f8_e4m3_1;
           },
           true
@@ -2249,12 +1848,12 @@ namespace {
     TEST(FP8E4M3Test, FP8E4M3BinaryGE) {
     #if defined(CPU_CAPABILITY_AVX512) && !defined(__APPLE__) && !defined(_MSC_VER)
       test_binary_fp8_e4m3(
-          [](c10::Float8_e4m3fn f8_e4m3_0, c10::Float8_e4m3fn f8_e4m3_1) {
+          [](torch::headeronly::Float8_e4m3fn f8_e4m3_0, torch::headeronly::Float8_e4m3fn f8_e4m3_1) {
             return f8_e4m3_0 >= f8_e4m3_1;
           },
           [](
-            at::vec::Vectorized<c10::Float8_e4m3fn> f8_e4m3_0,
-            at::vec::Vectorized<c10::Float8_e4m3fn> f8_e4m3_1) {
+            test_vec::Vectorized<torch::headeronly::Float8_e4m3fn> f8_e4m3_0,
+            test_vec::Vectorized<torch::headeronly::Float8_e4m3fn> f8_e4m3_1) {
             return f8_e4m3_0 >= f8_e4m3_1;
           },
           true
@@ -2264,12 +1863,12 @@ namespace {
     TEST(FP8E4M3Test, FP8E4M3BinaryLT) {
     #if defined(CPU_CAPABILITY_AVX512) && !defined(__APPLE__) && !defined(_MSC_VER)
       test_binary_fp8_e4m3(
-          [](c10::Float8_e4m3fn f8_e4m3_0, c10::Float8_e4m3fn f8_e4m3_1) {
+          [](torch::headeronly::Float8_e4m3fn f8_e4m3_0, torch::headeronly::Float8_e4m3fn f8_e4m3_1) {
             return f8_e4m3_0 < f8_e4m3_1;
           },
           [](
-            at::vec::Vectorized<c10::Float8_e4m3fn> f8_e4m3_0,
-            at::vec::Vectorized<c10::Float8_e4m3fn> f8_e4m3_1) {
+            test_vec::Vectorized<torch::headeronly::Float8_e4m3fn> f8_e4m3_0,
+            test_vec::Vectorized<torch::headeronly::Float8_e4m3fn> f8_e4m3_1) {
             return f8_e4m3_0 < f8_e4m3_1;
           },
           true
@@ -2279,12 +1878,12 @@ namespace {
     TEST(FP8E4M3Test, FP8E4M3BinaryLE) {
     #if defined(CPU_CAPABILITY_AVX512) && !defined(__APPLE__) && !defined(_MSC_VER)
       test_binary_fp8_e4m3(
-          [](c10::Float8_e4m3fn f8_e4m3_0, c10::Float8_e4m3fn f8_e4m3_1) {
+          [](torch::headeronly::Float8_e4m3fn f8_e4m3_0, torch::headeronly::Float8_e4m3fn f8_e4m3_1) {
             return f8_e4m3_0 <= f8_e4m3_1;
           },
           [](
-            at::vec::Vectorized<c10::Float8_e4m3fn> f8_e4m3_0,
-            at::vec::Vectorized<c10::Float8_e4m3fn> f8_e4m3_1) {
+            test_vec::Vectorized<torch::headeronly::Float8_e4m3fn> f8_e4m3_0,
+            test_vec::Vectorized<torch::headeronly::Float8_e4m3fn> f8_e4m3_1) {
             return f8_e4m3_0 <= f8_e4m3_1;
           },
           true
@@ -2295,32 +1894,32 @@ namespace {
       for (uint32_t index = 0; index < 256; ++index) {
         uint8_t input = static_cast<uint8_t>(index);
       #if defined(CPU_CAPABILITY_AVX512) && !defined(__APPLE__) && !defined(_MSC_VER)
-        float f32 = at::vec::fp8e5m2_to_fp32_scalar(input);
-        uint8_t u8 = at::vec::fp32_to_fp8e5m2_scalar(f32);
+        float f32 = test_vec::fp8e5m2_to_fp32_scalar(input);
+        uint8_t u8 = test_vec::fp32_to_fp8e5m2_scalar(f32);
       #else
-        float f32 = c10::detail::fp8e5m2_to_fp32_value(input);
-        uint8_t u8 = c10::detail::fp8e5m2_from_fp32_value(f32);
+        float f32 = torch::headeronly::detail::fp8e5m2_to_fp32_value(input);
+        uint8_t u8 = torch::headeronly::detail::fp8e5m2_from_fp32_value(f32);
       #endif
         if (index == 255 || index == 127 || index == 254 || index == 126 || index == 253 || index == 125) {
           // EXPECT_EQ failed to check nan
           EXPECT_TRUE(std::isnan(f32));
         } else {
-          EXPECT_EQ(f32, c10::detail::fp8e5m2_to_fp32_value(input))
+          EXPECT_EQ(f32, torch::headeronly::detail::fp8e5m2_to_fp32_value(input))
               << "Test failed for u8 to float " << input << '\n';
         }
-        EXPECT_EQ(u8, c10::detail::fp8e5m2_from_fp32_value(f32))
+        EXPECT_EQ(u8, torch::headeronly::detail::fp8e5m2_from_fp32_value(f32))
             << "Test failed for float to u8 " << f32 << '\n';
       }
     }
     TEST(FP8E5M2Test, FP8E5M2BinaryAdd) {
     #if defined(CPU_CAPABILITY_AVX512) && !defined(__APPLE__) && !defined(_MSC_VER)
       test_binary_fp8_e5m2(
-          [](c10::Float8_e5m2 f8_e5m2_0, c10::Float8_e5m2 f8_e5m2_1) {
+          [](torch::headeronly::Float8_e5m2 f8_e5m2_0, torch::headeronly::Float8_e5m2 f8_e5m2_1) {
             return f8_e5m2_0 + f8_e5m2_1;
           },
           [](
-            at::vec::Vectorized<c10::Float8_e5m2> f8_e5m2_0,
-            at::vec::Vectorized<c10::Float8_e5m2> f8_e5m2_1) {
+            test_vec::Vectorized<torch::headeronly::Float8_e5m2> f8_e5m2_0,
+            test_vec::Vectorized<torch::headeronly::Float8_e5m2> f8_e5m2_1) {
             return f8_e5m2_0 + f8_e5m2_1;
           }
       );
@@ -2329,12 +1928,12 @@ namespace {
     TEST(FP8E5M2Test, FP8E5M2BinarySub) {
     #if defined(CPU_CAPABILITY_AVX512) && !defined(__APPLE__) && !defined(_MSC_VER)
       test_binary_fp8_e5m2(
-          [](c10::Float8_e5m2 f8_e5m2_0, c10::Float8_e5m2 f8_e5m2_1) {
+          [](torch::headeronly::Float8_e5m2 f8_e5m2_0, torch::headeronly::Float8_e5m2 f8_e5m2_1) {
             return f8_e5m2_0 - f8_e5m2_1;
           },
           [](
-            at::vec::Vectorized<c10::Float8_e5m2> f8_e5m2_0,
-            at::vec::Vectorized<c10::Float8_e5m2> f8_e5m2_1) {
+            test_vec::Vectorized<torch::headeronly::Float8_e5m2> f8_e5m2_0,
+            test_vec::Vectorized<torch::headeronly::Float8_e5m2> f8_e5m2_1) {
             return f8_e5m2_0 - f8_e5m2_1;
           }
       );
@@ -2343,12 +1942,12 @@ namespace {
     TEST(FP8E5M2Test, FP8E5M2BinaryMul) {
     #if defined(CPU_CAPABILITY_AVX512) && !defined(__APPLE__) && !defined(_MSC_VER)
       test_binary_fp8_e5m2(
-          [](c10::Float8_e5m2 f8_e5m2_0, c10::Float8_e5m2 f8_e5m2_1) {
+          [](torch::headeronly::Float8_e5m2 f8_e5m2_0, torch::headeronly::Float8_e5m2 f8_e5m2_1) {
             return f8_e5m2_0 * f8_e5m2_1;
           },
           [](
-            at::vec::Vectorized<c10::Float8_e5m2> f8_e5m2_0,
-            at::vec::Vectorized<c10::Float8_e5m2> f8_e5m2_1) {
+            test_vec::Vectorized<torch::headeronly::Float8_e5m2> f8_e5m2_0,
+            test_vec::Vectorized<torch::headeronly::Float8_e5m2> f8_e5m2_1) {
             return f8_e5m2_0 * f8_e5m2_1;
           }
       );
@@ -2357,12 +1956,12 @@ namespace {
     TEST(FP8E5M2Test, FP8E5M2BinaryDiv) {
     #if defined(CPU_CAPABILITY_AVX512) && !defined(__APPLE__) && !defined(_MSC_VER)
       test_binary_fp8_e5m2(
-          [](c10::Float8_e5m2 f8_e5m2_0, c10::Float8_e5m2 f8_e5m2_1) {
+          [](torch::headeronly::Float8_e5m2 f8_e5m2_0, torch::headeronly::Float8_e5m2 f8_e5m2_1) {
             return f8_e5m2_0 / f8_e5m2_1;
           },
           [](
-            at::vec::Vectorized<c10::Float8_e5m2> f8_e5m2_0,
-            at::vec::Vectorized<c10::Float8_e5m2> f8_e5m2_1) {
+            test_vec::Vectorized<torch::headeronly::Float8_e5m2> f8_e5m2_0,
+            test_vec::Vectorized<torch::headeronly::Float8_e5m2> f8_e5m2_1) {
             return f8_e5m2_0 / f8_e5m2_1;
           }
       );
@@ -2371,12 +1970,12 @@ namespace {
     TEST(FP8E5M2Test, FP8E5M2BinaryEQ) {
     #if defined(CPU_CAPABILITY_AVX512) && !defined(__APPLE__) && !defined(_MSC_VER)
       test_binary_fp8_e5m2(
-          [](c10::Float8_e5m2 f8_e5m2_0, c10::Float8_e5m2 f8_e5m2_1) {
+          [](torch::headeronly::Float8_e5m2 f8_e5m2_0, torch::headeronly::Float8_e5m2 f8_e5m2_1) {
             return f8_e5m2_0 == f8_e5m2_1;
           },
           [](
-            at::vec::Vectorized<c10::Float8_e5m2> f8_e5m2_0,
-            at::vec::Vectorized<c10::Float8_e5m2> f8_e5m2_1) {
+            test_vec::Vectorized<torch::headeronly::Float8_e5m2> f8_e5m2_0,
+            test_vec::Vectorized<torch::headeronly::Float8_e5m2> f8_e5m2_1) {
             return f8_e5m2_0 == f8_e5m2_1;
           },
           true
@@ -2386,12 +1985,12 @@ namespace {
     TEST(FP8E5M2Test, FP8E5M2BinaryNE) {
     #if defined(CPU_CAPABILITY_AVX512) && !defined(__APPLE__) && !defined(_MSC_VER)
       test_binary_fp8_e5m2(
-          [](c10::Float8_e5m2 f8_e5m2_0, c10::Float8_e5m2 f8_e5m2_1) {
+          [](torch::headeronly::Float8_e5m2 f8_e5m2_0, torch::headeronly::Float8_e5m2 f8_e5m2_1) {
             return f8_e5m2_0 != f8_e5m2_1;
           },
           [](
-            at::vec::Vectorized<c10::Float8_e5m2> f8_e5m2_0,
-            at::vec::Vectorized<c10::Float8_e5m2> f8_e5m2_1) {
+            test_vec::Vectorized<torch::headeronly::Float8_e5m2> f8_e5m2_0,
+            test_vec::Vectorized<torch::headeronly::Float8_e5m2> f8_e5m2_1) {
             return f8_e5m2_0 != f8_e5m2_1;
           },
           true
@@ -2401,12 +2000,12 @@ namespace {
     TEST(FP8E5M2Test, FP8E5M2BinaryGT) {
     #if defined(CPU_CAPABILITY_AVX512) && !defined(__APPLE__) && !defined(_MSC_VER)
       test_binary_fp8_e5m2(
-          [](c10::Float8_e5m2 f8_e5m2_0, c10::Float8_e5m2 f8_e5m2_1) {
+          [](torch::headeronly::Float8_e5m2 f8_e5m2_0, torch::headeronly::Float8_e5m2 f8_e5m2_1) {
             return f8_e5m2_0 > f8_e5m2_1;
           },
           [](
-            at::vec::Vectorized<c10::Float8_e5m2> f8_e5m2_0,
-            at::vec::Vectorized<c10::Float8_e5m2> f8_e5m2_1) {
+            test_vec::Vectorized<torch::headeronly::Float8_e5m2> f8_e5m2_0,
+            test_vec::Vectorized<torch::headeronly::Float8_e5m2> f8_e5m2_1) {
             return f8_e5m2_0 > f8_e5m2_1;
           },
           true
@@ -2416,12 +2015,12 @@ namespace {
     TEST(FP8E5M2Test, FP8E5M2BinaryGE) {
     #if defined(CPU_CAPABILITY_AVX512) && !defined(__APPLE__) && !defined(_MSC_VER)
       test_binary_fp8_e5m2(
-          [](c10::Float8_e5m2 f8_e5m2_0, c10::Float8_e5m2 f8_e5m2_1) {
+          [](torch::headeronly::Float8_e5m2 f8_e5m2_0, torch::headeronly::Float8_e5m2 f8_e5m2_1) {
             return f8_e5m2_0 >= f8_e5m2_1;
           },
           [](
-            at::vec::Vectorized<c10::Float8_e5m2> f8_e5m2_0,
-            at::vec::Vectorized<c10::Float8_e5m2> f8_e5m2_1) {
+            test_vec::Vectorized<torch::headeronly::Float8_e5m2> f8_e5m2_0,
+            test_vec::Vectorized<torch::headeronly::Float8_e5m2> f8_e5m2_1) {
             return f8_e5m2_0 >= f8_e5m2_1;
           },
           true
@@ -2431,12 +2030,12 @@ namespace {
     TEST(FP8E5M2Test, FP8E5M2BinaryLT) {
     #if defined(CPU_CAPABILITY_AVX512) && !defined(__APPLE__) && !defined(_MSC_VER)
       test_binary_fp8_e5m2(
-          [](c10::Float8_e5m2 f8_e5m2_0, c10::Float8_e5m2 f8_e5m2_1) {
+          [](torch::headeronly::Float8_e5m2 f8_e5m2_0, torch::headeronly::Float8_e5m2 f8_e5m2_1) {
             return f8_e5m2_0 < f8_e5m2_1;
           },
           [](
-            at::vec::Vectorized<c10::Float8_e5m2> f8_e5m2_0,
-            at::vec::Vectorized<c10::Float8_e5m2> f8_e5m2_1) {
+            test_vec::Vectorized<torch::headeronly::Float8_e5m2> f8_e5m2_0,
+            test_vec::Vectorized<torch::headeronly::Float8_e5m2> f8_e5m2_1) {
             return f8_e5m2_0 < f8_e5m2_1;
           },
           true
@@ -2446,12 +2045,12 @@ namespace {
     TEST(FP8E5M2Test, FP8E5M2BinaryLE) {
     #if defined(CPU_CAPABILITY_AVX512) && !defined(__APPLE__) && !defined(_MSC_VER)
       test_binary_fp8_e5m2(
-          [](c10::Float8_e5m2 f8_e5m2_0, c10::Float8_e5m2 f8_e5m2_1) {
+          [](torch::headeronly::Float8_e5m2 f8_e5m2_0, torch::headeronly::Float8_e5m2 f8_e5m2_1) {
             return f8_e5m2_0 <= f8_e5m2_1;
           },
           [](
-            at::vec::Vectorized<c10::Float8_e5m2> f8_e5m2_0,
-            at::vec::Vectorized<c10::Float8_e5m2> f8_e5m2_1) {
+            test_vec::Vectorized<torch::headeronly::Float8_e5m2> f8_e5m2_0,
+            test_vec::Vectorized<torch::headeronly::Float8_e5m2> f8_e5m2_1) {
             return f8_e5m2_0 <= f8_e5m2_1;
           },
           true
@@ -2463,7 +2062,7 @@ namespace {
       using VT = UholdType<TypeParam>;
       auto vec_size = vec::size();
       VT values[20];
-      for (const auto i : c10::irange(20)) {
+      for (const auto i : torch::headeronly::irange(20)) {
         values[i] = i + 0.3;
       }
       auto vec_val = vec::loadu(values);
@@ -2504,18 +2103,18 @@ namespace {
       auto seed = TestSeed();
       auto low = std::is_signed_v<dst_t> ? src_t(-100) : src_t(0);
       ValueGen<src_t> generator(low, src_t(100), seed);
-      for (const auto i : c10::irange(N)) {
+      for (const auto i : torch::headeronly::irange(N)) {
         x[i] = generator.get();
       }
-      for (const auto i : c10::irange(N)) {
-        ref[i] = c10::convert<dst_t>(x[i]);
+      for (const auto i : torch::headeronly::irange(N)) {
+        ref[i] = torch::headeronly::convert<dst_t>(x[i]);
       }
       auto x_vec = vec::loadu(x);
-      auto y_vec = at::vec::convert<dst_t>(x_vec);
+      auto y_vec = test_vec::convert<dst_t>(x_vec);
       constexpr int num_dst_elements =
-        std::min(N, at::vec::Vectorized<dst_t>::size());
+        std::min(N, test_vec::Vectorized<dst_t>::size());
       y_vec.store(y, num_dst_elements);
-      for (const auto i : c10::irange(num_dst_elements)) {
+      for (const auto i : torch::headeronly::irange(num_dst_elements)) {
         if (check_both_nan(y[i], ref[i])) {
           continue;
         }
@@ -2524,10 +2123,10 @@ namespace {
           << " x[" << i << "]=" << x[i] << " dst_t=" << dst_t_name;
       }
       constexpr int dst_n = N / num_dst_elements;
-      auto y_vec_n = at::vec::convert<dst_t, dst_n, src_t, 1>(
-          at::vec::VectorizedN<src_t, 1>(x_vec));
+      auto y_vec_n = test_vec::convert<dst_t, dst_n, src_t, 1>(
+          test_vec::VectorizedN<src_t, 1>(x_vec));
       y_vec_n.store(y, N);
-      for (const auto i : c10::irange(N)) {
+      for (const auto i : torch::headeronly::irange(N)) {
         if (check_both_nan(y[i], ref[i])) {
           continue;
         }
@@ -2547,8 +2146,8 @@ namespace {
       TEST_CONVERT_TO(uint32_t);
       TEST_CONVERT_TO(int64_t);
       TEST_CONVERT_TO(uint64_t);
-      TEST_CONVERT_TO(c10::BFloat16);
-      TEST_CONVERT_TO(c10::Half);
+      TEST_CONVERT_TO(torch::headeronly::BFloat16);
+      TEST_CONVERT_TO(torch::headeronly::Half);
       TEST_CONVERT_TO(float);
       TEST_CONVERT_TO(double);
     }
@@ -2561,12 +2160,12 @@ namespace {
     }
     TEST(VecConvertBFloat16, ExhaustiveToFloat) {
       for (unsigned int ii = 0; ii < 0xFFFF; ++ii) {
-        c10::BFloat16 val(ii, c10::BFloat16::from_bits());
+        torch::headeronly::BFloat16 val(ii, torch::headeronly::BFloat16::from_bits());
         const auto expected = static_cast<float>(val);
         CACHE_ALIGN float actual_vals[vfloat::size()];
-        at::vec::convert<float>(vBFloat16(val)).store(actual_vals);
+        test_vec::convert<float>(vBFloat16(val)).store(actual_vals);
         for (auto actual_val : actual_vals) {
-          EXPECT_EQ(c10::bit_cast<uint32_t>(expected), c10::bit_cast<uint32_t>(actual_val))
+          EXPECT_EQ(torch::headeronly::bit_cast<uint32_t>(expected), torch::headeronly::bit_cast<uint32_t>(actual_val))
             << "convert-to-float failure for bf16 bit pattern "
             << std::hex << ii << std::dec;
         }
@@ -2576,16 +2175,16 @@ namespace {
     template <typename vec>
     void test_convert_to_int_of_same_size(const std::vector<ValueType<vec>>& inputs) {
       using VT = ValueType<vec>;
-      using IntVT = at::vec::int_same_size_t<VT>;
+      using IntVT = test_vec::int_same_size_t<VT>;
       constexpr auto N = vec::size();
       CACHE_ALIGN VT x[N];
       CACHE_ALIGN IntVT y[N];
       for (size_t base = 0; base < inputs.size(); base += N) {
-        for (const auto i : c10::irange(N)) {
+        for (const auto i : torch::headeronly::irange(N)) {
           x[i] = inputs[std::min(base + static_cast<size_t>(i), inputs.size() - 1)];
         }
-        at::vec::convert_to_int_of_same_size(vec::loadu(x)).store(y);
-        for (const auto i : c10::irange(N)) {
+        test_vec::convert_to_int_of_same_size(vec::loadu(x)).store(y);
+        for (const auto i : torch::headeronly::irange(N)) {
           ASSERT_EQ(y[i], static_cast<IntVT>(x[i]))
             << "Failure Details:\nx[" << i << "]=" << x[i];
         }
@@ -2618,7 +2217,8 @@ namespace {
 
     #define TEST_MASK_LOAD(dst_t, mask_t, mask_n)                           \
       do {                                                                  \
-        constexpr int dst_size = at::vec::Vectorized<dst_t>::size();        \
+        constexpr int dst_size = \
+            test_vec::Vectorized<dst_t>::size(); \
         constexpr int dst_n = mask_n * size / dst_size;                     \
         if constexpr(dst_n * dst_size >= mask_n * size) {                   \
             CACHE_ALIGN dst_t x[mask_n * size];                             \
@@ -2627,21 +2227,21 @@ namespace {
             auto seed = TestSeed();                                         \
             dst_t generator_min = std::numeric_limits<dst_t>::is_signed ? dst_t(-100) : dst_t(0); \
             ValueGen<dst_t> generator(generator_min, dst_t(100), seed);     \
-            for (const auto i : c10::irange(mask_n * size)) {               \
+            for (const auto i : torch::headeronly::irange(mask_n * size)) {               \
               x[i] = generator.get();                                       \
             }                                                               \
             auto vec_mask = generate_vec_mask<mask_t, mask_n>(seed);        \
             constexpr int rnd_n = (mask_n * size + dst_size - 1) / dst_size;\
             auto x_vec = vec_mask.template loadu<dst_t, rnd_n>(x);          \
             x_vec.store(y);                                                 \
-            for (const auto i : c10::irange(mask_n * size)) {               \
+            for (const auto i : torch::headeronly::irange(mask_n * size)) {               \
                 if (vec_mask.is_masked(i)) {                                \
                     ref[i] = x[i];                                          \
                 } else {                                                    \
                     ref[i] = 0;                                             \
                 }                                                           \
             }                                                               \
-            for (const auto i : c10::irange(mask_n * size)) {               \
+            for (const auto i : torch::headeronly::irange(mask_n * size)) {               \
             ASSERT_EQ(y[i], ref[i])                                         \
                 << "Failure Details:\nTest Seed to reproduce: " << seed;    \
             }                                                               \
@@ -2658,8 +2258,8 @@ namespace {
       TEST_MASK_LOAD(uint32_t, src_t, N);                            \
       TEST_MASK_LOAD(int64_t, src_t, N);                             \
       TEST_MASK_LOAD(uint64_t, src_t, N);                            \
-      TEST_MASK_LOAD(c10::BFloat16, src_t, N);                       \
-      TEST_MASK_LOAD(c10::Half, src_t, N);                           \
+      TEST_MASK_LOAD(torch::headeronly::BFloat16, src_t, N);                       \
+      TEST_MASK_LOAD(torch::headeronly::Half, src_t, N);                           \
       TEST_MASK_LOAD(float, src_t, N);                               \
       TEST_MASK_LOAD(double, src_t, N);
 
@@ -2700,23 +2300,23 @@ namespace {
       using vec = TypeParam;
       using VT = ValueType<TypeParam>;
       constexpr auto N = vec::size();
-      auto vec_mask = at::vec::VecMask<VT, 1>::from(1);
+      auto vec_mask = test_vec::VecMask<VT, 1>::from(1);
       ASSERT_TRUE(vec_mask.all_masked()) << "expect all_masked with from(1)";
-      vec_mask = at::vec::VecMask<VT, 1>::from(0);
+      vec_mask = test_vec::VecMask<VT, 1>::from(0);
       ASSERT_TRUE(vec_mask.all_zero()) << "expect all_zero with from(0)";
 
       CACHE_ALIGN VT x[N];
       CACHE_ALIGN VT y[N];
       auto seed = TestSeed();
       ValueGen<VT> generator(VT(0), VT(2), seed);
-      for (const auto i : c10::irange(N)) {
+      for (const auto i : torch::headeronly::irange(N)) {
         x[i] = generator.get();
       }
       auto x_vec = vec::loadu(x);
-      vec_mask = at::vec::VecMask<VT, 1>::template from<VT, 1>(x_vec);
+      vec_mask = test_vec::VecMask<VT, 1>::template from<VT, 1>(x_vec);
       auto y_vec = vec_mask.template to<VT, 1>();
       y_vec.store(y);
-      for (const auto i : c10::irange(N)) {
+      for (const auto i : torch::headeronly::irange(N)) {
         ASSERT_EQ(y[i] != 0, x[i] != 0)
             << "Failure Details:\nTest Seed to reproduce: " << seed;
       }
@@ -2731,16 +2331,18 @@ namespace {
     #define TEST_MASK_CAST(dst_t, mask_t, mask_n)                      \
       do {                                                             \
         constexpr int num_dst_elements =                               \
-            std::min(size, at::vec::Vectorized<dst_t>::size());        \
+            std::min( \
+                size, test_vec::Vectorized<dst_t>::size()); \
         constexpr int dst_n = mask_n * size / num_dst_elements;        \
         CACHE_ALIGN mask_t x[mask_n * size];                           \
-        CACHE_ALIGN dst_t y[at::vec::VectorizedN<dst_t, dst_n>::size()]; \
+        CACHE_ALIGN dst_t y[ \
+            test_vec::VectorizedN<dst_t, dst_n>::size()]; \
         auto seed = TestSeed();                                        \
         auto vec_mask = generate_vec_mask<mask_t, mask_n>(seed);       \
         auto vec_mask_new = vec_mask.template cast<dst_t, dst_n>();    \
         vec_mask.template to<mask_t, mask_n>().store(x);               \
         vec_mask_new.template to<dst_t, dst_n>().store(y);             \
-        for (const auto i : c10::irange(mask_n * size)) {              \
+        for (const auto i : torch::headeronly::irange(mask_n * size)) {              \
           ASSERT_EQ(y[i], x[i])                                        \
               << "Failure Details:\nTest Seed to reproduce: " << seed; \
         }                                                              \
@@ -2755,8 +2357,8 @@ namespace {
       TEST_MASK_CAST(uint32_t, src_t, N);                            \
       TEST_MASK_CAST(int64_t, src_t, N);                             \
       TEST_MASK_CAST(uint64_t, src_t, N);                            \
-      TEST_MASK_CAST(c10::BFloat16, src_t, N);                       \
-      TEST_MASK_CAST(c10::Half, src_t, N);                           \
+      TEST_MASK_CAST(torch::headeronly::BFloat16, src_t, N);                       \
+      TEST_MASK_CAST(torch::headeronly::Half, src_t, N);                           \
       TEST_MASK_CAST(float, src_t, N);                               \
       TEST_MASK_CAST(double, src_t, N);
 

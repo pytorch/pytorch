@@ -1,8 +1,8 @@
 #pragma once
 
-#include <ATen/cpu/vec/intrinsics.h>
-#include <ATen/cpu/vec/vec256/vsx/vsx_helpers.h>
-#include <ATen/cpu/vec/vec_base.h>
+#include <torch/headeronly/cpu/vec/intrinsics.h>
+#include <torch/headeronly/cpu/vec/vec256/vsx/vsx_helpers.h>
+#include <torch/headeronly/cpu/vec/vec_base.h>
 namespace at {
 namespace vec {
 // See Note [CPU_CAPABILITY namespace]
@@ -27,6 +27,7 @@ class Vectorized<int16_t> {
   } __attribute__((__may_alias__));
 
  public:
+  using headeronly_vector_tag = std::true_type;
   using value_type = int16_t;
   using vec_internal_type = vint16;
   using vec_internal_mask_type = vbool16;
@@ -303,7 +304,7 @@ class Vectorized<int16_t> {
   Vectorized<int16_t> angle() const {
     return blendv(
         Vectorized<int16_t>(0),
-        Vectorized<int16_t>(c10::pi<int16_t>),
+        Vectorized<int16_t>(torch::headeronly::pi<int16_t>),
         *this < Vectorized<int16_t>(0));
   }
   Vectorized<int16_t> real() const {

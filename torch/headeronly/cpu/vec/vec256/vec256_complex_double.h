@@ -3,10 +3,10 @@
 // DO NOT DEFINE STATIC DATA IN THIS HEADER!
 // See Note [Do not compile initializers with AVX]
 
-#include <ATen/cpu/vec/intrinsics.h>
-#include <ATen/cpu/vec/vec_base.h>
-#include <c10/util/complex.h>
-#include <c10/util/irange.h>
+#include <torch/headeronly/cpu/vec/intrinsics.h>
+#include <torch/headeronly/cpu/vec/vec_base.h>
+#include <torch/headeronly/util/complex.h>
+#include <torch/headeronly/util/irange.h>
 
 #if defined(CPU_CAPABILITY_AVX2)
 #define SLEEF_STATIC_LIBS
@@ -20,16 +20,17 @@ inline namespace CPU_CAPABILITY {
 #if defined(CPU_CAPABILITY_AVX2)
 
 template <>
-struct is_vec_specialized_for<c10::complex<double>> : std::bool_constant<true> {
+struct is_vec_specialized_for<torch::headeronly::complex<double>> : std::bool_constant<true> {
 };
 
 template <>
-class Vectorized<c10::complex<double>> {
+class Vectorized<torch::headeronly::complex<double>> {
  private:
   __m256d values;
 
  public:
-  using value_type = c10::complex<double>;
+  using headeronly_vector_tag = std::true_type;
+  using value_type = torch::headeronly::complex<double>;
   using size_type = int;
   static constexpr size_type size() {
     return 2;
@@ -38,21 +39,21 @@ class Vectorized<c10::complex<double>> {
     values = _mm256_setzero_pd();
   }
   Vectorized(__m256d v) : values(v) {}
-  Vectorized(c10::complex<double> val) {
+  Vectorized(torch::headeronly::complex<double> val) {
     double real_value = val.real();
     double imag_value = val.imag();
     values = _mm256_setr_pd(real_value, imag_value, real_value, imag_value);
   }
-  Vectorized(c10::complex<double> val1, c10::complex<double> val2) {
+  Vectorized(torch::headeronly::complex<double> val1, torch::headeronly::complex<double> val2) {
     values = _mm256_setr_pd(val1.real(), val1.imag(), val2.real(), val2.imag());
   }
   operator __m256d() const {
     return values;
   }
   template <int64_t mask>
-  static Vectorized<c10::complex<double>> blend(
-      const Vectorized<c10::complex<double>>& a,
-      const Vectorized<c10::complex<double>>& b) {
+  static Vectorized<torch::headeronly::complex<double>> blend(
+      const Vectorized<torch::headeronly::complex<double>>& a,
+      const Vectorized<torch::headeronly::complex<double>>& b) {
     // convert c10::complex<V> index mask to V index mask: xy -> xxyy
     static_assert(mask > -1 && mask < 4, "Unexpected mask value");
     switch (mask) {
@@ -67,23 +68,23 @@ class Vectorized<c10::complex<double>> {
     }
     return b;
   }
-  static Vectorized<c10::complex<double>> blendv(
-      const Vectorized<c10::complex<double>>& a,
-      const Vectorized<c10::complex<double>>& b,
-      const Vectorized<c10::complex<double>>& mask) {
+  static Vectorized<torch::headeronly::complex<double>> blendv(
+      const Vectorized<torch::headeronly::complex<double>>& a,
+      const Vectorized<torch::headeronly::complex<double>>& b,
+      const Vectorized<torch::headeronly::complex<double>>& mask) {
     // convert c10::complex<V> index mask to V index mask: xy -> xxyy
     auto mask_ = _mm256_unpacklo_pd(mask.values, mask.values);
     return _mm256_blendv_pd(a.values, b.values, mask_);
   }
   template <typename step_t>
-  static Vectorized<c10::complex<double>> arange(
-      c10::complex<double> base = 0.,
+  static Vectorized<torch::headeronly::complex<double>> arange(
+      torch::headeronly::complex<double> base = 0.,
       step_t step = static_cast<step_t>(1)) {
-    return Vectorized<c10::complex<double>>(base, base + step);
+    return Vectorized<torch::headeronly::complex<double>>(base, base + step);
   }
-  static Vectorized<c10::complex<double>> set(
-      const Vectorized<c10::complex<double>>& a,
-      const Vectorized<c10::complex<double>>& b,
+  static Vectorized<torch::headeronly::complex<double>> set(
+      const Vectorized<torch::headeronly::complex<double>>& a,
+      const Vectorized<torch::headeronly::complex<double>>& b,
       int64_t count = size()) {
     switch (count) {
       case 0:
@@ -93,7 +94,7 @@ class Vectorized<c10::complex<double>> {
     }
     return b;
   }
-  static Vectorized<c10::complex<double>> loadu(
+  static Vectorized<torch::headeronly::complex<double>> loadu(
       const void* ptr,
       int64_t count = size()) {
     if (count >= size())
@@ -114,13 +115,13 @@ class Vectorized<c10::complex<double>> {
       _mm256_maskstore_pd(reinterpret_cast<double*>(ptr), mask, values);
     }
   }
-  const c10::complex<double>& operator[](int idx) const = delete;
-  c10::complex<double>& operator[](int idx) = delete;
-  Vectorized<c10::complex<double>> map(
-      c10::complex<double> (*const f)(const c10::complex<double>&)) const {
-    __at_align__ c10::complex<double> tmp[size()];
+  const torch::headeronly::complex<double>& operator[](int idx) const = delete;
+  torch::headeronly::complex<double>& operator[](int idx) = delete;
+  Vectorized<torch::headeronly::complex<double>> map(
+      torch::headeronly::complex<double> (*const f)(const torch::headeronly::complex<double>&)) const {
+    __at_align__ torch::headeronly::complex<double> tmp[size()];
     store(tmp);
-    for (const auto i : c10::irange(size())) {
+    for (const auto i : torch::headeronly::irange(size())) {
       tmp[i] = f(tmp[i]);
     }
     return loadu(tmp);
@@ -135,7 +136,7 @@ class Vectorized<c10::complex<double>> {
     auto imag = _mm256_permute_pd(values, 0xf); // imag imag
     return Sleef_hypotd4_u05(real, imag); // abs  abs
   }
-  Vectorized<c10::complex<double>> abs() const {
+  Vectorized<torch::headeronly::complex<double>> abs() const {
     const __m256d real_mask = _mm256_castsi256_pd(_mm256_setr_epi64x(
         0xFFFFFFFFFFFFFFFF,
         0x0000000000000000,
@@ -148,7 +149,7 @@ class Vectorized<c10::complex<double>> {
     auto b_a = _mm256_permute_pd(values, 0x05); // b        a
     return Sleef_atan2d4_u10(values, b_a); // 90-angle angle
   }
-  Vectorized<c10::complex<double>> angle() const {
+  Vectorized<torch::headeronly::complex<double>> angle() const {
     const __m256d real_mask = _mm256_castsi256_pd(_mm256_setr_epi64x(
         0xFFFFFFFFFFFFFFFF,
         0x0000000000000000,
@@ -157,7 +158,7 @@ class Vectorized<c10::complex<double>> {
     auto angle = _mm256_permute_pd(angle_(), 0x05); // angle    90-angle
     return _mm256_and_pd(angle, real_mask); // angle    0
   }
-  Vectorized<c10::complex<double>> sgn() const {
+  Vectorized<torch::headeronly::complex<double>> sgn() const {
     auto abs = abs_();
     auto zero = _mm256_setzero_pd();
     auto mask = _mm256_cmp_pd(abs, zero, _CMP_EQ_OQ);
@@ -172,7 +173,7 @@ class Vectorized<c10::complex<double>> {
         0x0000000000000000));
     return _mm256_and_pd(values, real_mask);
   }
-  Vectorized<c10::complex<double>> real() const {
+  Vectorized<torch::headeronly::complex<double>> real() const {
     return real_();
   }
   __m256d imag_() const {
@@ -183,33 +184,33 @@ class Vectorized<c10::complex<double>> {
         0xFFFFFFFFFFFFFFFF));
     return _mm256_and_pd(values, imag_mask);
   }
-  Vectorized<c10::complex<double>> imag() const {
+  Vectorized<torch::headeronly::complex<double>> imag() const {
     return _mm256_permute_pd(imag_(), 0x05); // b        a
   }
   __m256d conj_() const {
     const __m256d sign_mask = _mm256_setr_pd(0.0, -0.0, 0.0, -0.0);
     return _mm256_xor_pd(values, sign_mask); // a       -b
   }
-  Vectorized<c10::complex<double>> conj() const {
+  Vectorized<torch::headeronly::complex<double>> conj() const {
     return conj_();
   }
-  Vectorized<c10::complex<double>> log() const {
+  Vectorized<torch::headeronly::complex<double>> log() const {
     // Most trigonomic ops use the log() op to improve complex number
     // performance.
     return map(std::log);
   }
-  Vectorized<c10::complex<double>> log2() const {
+  Vectorized<torch::headeronly::complex<double>> log2() const {
     const __m256d log2_ = _mm256_set1_pd(std::log(2));
     return _mm256_div_pd(log(), log2_);
   }
-  Vectorized<c10::complex<double>> log10() const {
+  Vectorized<torch::headeronly::complex<double>> log10() const {
     const __m256d log10_ = _mm256_set1_pd(std::log(10));
     return _mm256_div_pd(log(), log10_);
   }
-  Vectorized<c10::complex<double>> log1p() const {
+  Vectorized<torch::headeronly::complex<double>> log1p() const {
     return map(std::log1p);
   }
-  Vectorized<c10::complex<double>> asin() const {
+  Vectorized<torch::headeronly::complex<double>> asin() const {
     // TODO: The vectorized implementation requires special handling for the
     // case where real number/imag number is 0/Inf/NaN.
     // // asin(x)
@@ -233,17 +234,17 @@ class Vectorized<c10::complex<double>> {
     // //-i*ln()
     return map(std::asin);
   }
-  Vectorized<c10::complex<double>> acos() const {
+  Vectorized<torch::headeronly::complex<double>> acos() const {
     // acos(x) = pi/2 - asin(x)
-    constexpr auto pi_2d = c10::pi<double> / 2;
+    constexpr auto pi_2d = torch::headeronly::pi<double> / 2;
     const __m256d pi_2 = _mm256_setr_pd(pi_2d, 0.0, pi_2d, 0.0);
     return _mm256_sub_pd(pi_2, asin());
   }
-  Vectorized<c10::complex<double>> atan() const;
-  Vectorized<c10::complex<double>> atanh() const {
+  Vectorized<torch::headeronly::complex<double>> atan() const;
+  Vectorized<torch::headeronly::complex<double>> atanh() const {
     return map(std::atanh);
   }
-  Vectorized<c10::complex<double>> exp() const {
+  Vectorized<torch::headeronly::complex<double>> exp() const {
     // TODO: The vectorized implementation requires special handling for the
     // case where real number/imag number is 0/Inf/NaN.
     // //exp(a + bi)
@@ -259,65 +260,65 @@ class Vectorized<c10::complex<double>> {
     // return _mm256_mul_pd(exp, cos_sin);
     return map(std::exp);
   }
-  Vectorized<c10::complex<double>> exp2() const {
+  Vectorized<torch::headeronly::complex<double>> exp2() const {
     // Use identity 2**x = exp(log(2) * x)
-    const __m256d ln_2 = _mm256_set1_pd(c10::ln_2<double>);
-    Vectorized<c10::complex<double>> scaled_values =
+    const __m256d ln_2 = _mm256_set1_pd(torch::headeronly::ln_2<double>);
+    Vectorized<torch::headeronly::complex<double>> scaled_values =
         _mm256_mul_pd(values, ln_2);
     return scaled_values.exp();
   }
-  Vectorized<c10::complex<double>> expm1() const {
+  Vectorized<torch::headeronly::complex<double>> expm1() const {
     return map(std::expm1);
   }
-  Vectorized<c10::complex<double>> sin() const {
+  Vectorized<torch::headeronly::complex<double>> sin() const {
     return map(std::sin);
   }
-  Vectorized<c10::complex<double>> sinh() const {
+  Vectorized<torch::headeronly::complex<double>> sinh() const {
     return map(std::sinh);
   }
-  Vectorized<c10::complex<double>> cos() const {
+  Vectorized<torch::headeronly::complex<double>> cos() const {
     return map(std::cos);
   }
-  Vectorized<c10::complex<double>> cosh() const {
+  Vectorized<torch::headeronly::complex<double>> cosh() const {
     return map(std::cosh);
   }
-  Vectorized<c10::complex<double>> ceil() const {
+  Vectorized<torch::headeronly::complex<double>> ceil() const {
     return _mm256_ceil_pd(values);
   }
-  Vectorized<c10::complex<double>> floor() const {
+  Vectorized<torch::headeronly::complex<double>> floor() const {
     return _mm256_floor_pd(values);
   }
-  Vectorized<c10::complex<double>> neg() const {
+  Vectorized<torch::headeronly::complex<double>> neg() const {
     auto zero = _mm256_setzero_pd();
     return _mm256_sub_pd(zero, values);
   }
-  Vectorized<c10::complex<double>> round() const {
+  Vectorized<torch::headeronly::complex<double>> round() const {
     return _mm256_round_pd(
         values, (_MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
   }
-  Vectorized<c10::complex<double>> tan() const {
+  Vectorized<torch::headeronly::complex<double>> tan() const {
     return map(std::tan);
   }
-  Vectorized<c10::complex<double>> tanh() const {
+  Vectorized<torch::headeronly::complex<double>> tanh() const {
     return map(std::tanh);
   }
-  Vectorized<c10::complex<double>> trunc() const {
+  Vectorized<torch::headeronly::complex<double>> trunc() const {
     return _mm256_round_pd(values, (_MM_FROUND_TO_ZERO | _MM_FROUND_NO_EXC));
   }
-  Vectorized<c10::complex<double>> sqrt() const {
+  Vectorized<torch::headeronly::complex<double>> sqrt() const {
     return map(std::sqrt);
   }
-  Vectorized<c10::complex<double>> reciprocal() const;
-  Vectorized<c10::complex<double>> rsqrt() const {
+  Vectorized<torch::headeronly::complex<double>> reciprocal() const;
+  Vectorized<torch::headeronly::complex<double>> rsqrt() const {
     return sqrt().reciprocal();
   }
-  Vectorized<c10::complex<double>> pow(
-      const Vectorized<c10::complex<double>>& exp) const {
-    __at_align__ c10::complex<double> x_tmp[size()];
-    __at_align__ c10::complex<double> y_tmp[size()];
+  Vectorized<torch::headeronly::complex<double>> pow(
+      const Vectorized<torch::headeronly::complex<double>>& exp) const {
+    __at_align__ torch::headeronly::complex<double> x_tmp[size()];
+    __at_align__ torch::headeronly::complex<double> y_tmp[size()];
     store(x_tmp);
     exp.store(y_tmp);
-    for (const auto i : c10::irange(size())) {
+    for (const auto i : torch::headeronly::irange(size())) {
       x_tmp[i] = std::pow(x_tmp[i], y_tmp[i]);
     }
     return loadu(x_tmp);
@@ -325,47 +326,47 @@ class Vectorized<c10::complex<double>> {
   // Comparison using the _CMP_**_OQ predicate.
   //   `O`: get false if an operand is NaN
   //   `Q`: do not raise if an operand is NaN
-  Vectorized<c10::complex<double>> operator==(
-      const Vectorized<c10::complex<double>>& other) const {
+  Vectorized<torch::headeronly::complex<double>> operator==(
+      const Vectorized<torch::headeronly::complex<double>>& other) const {
     return _mm256_cmp_pd(values, other.values, _CMP_EQ_OQ);
   }
-  Vectorized<c10::complex<double>> operator!=(
-      const Vectorized<c10::complex<double>>& other) const {
+  Vectorized<torch::headeronly::complex<double>> operator!=(
+      const Vectorized<torch::headeronly::complex<double>>& other) const {
     return _mm256_cmp_pd(values, other.values, _CMP_NEQ_UQ);
   }
-  Vectorized<c10::complex<double>> operator<(
-      const Vectorized<c10::complex<double>>&) const = delete;
-  Vectorized<c10::complex<double>> operator<=(
-      const Vectorized<c10::complex<double>>&) const = delete;
-  Vectorized<c10::complex<double>> operator>(
-      const Vectorized<c10::complex<double>>&) const = delete;
-  Vectorized<c10::complex<double>> operator>=(
-      const Vectorized<c10::complex<double>>&) const = delete;
+  Vectorized<torch::headeronly::complex<double>> operator<(
+      const Vectorized<torch::headeronly::complex<double>>&) const = delete;
+  Vectorized<torch::headeronly::complex<double>> operator<=(
+      const Vectorized<torch::headeronly::complex<double>>&) const = delete;
+  Vectorized<torch::headeronly::complex<double>> operator>(
+      const Vectorized<torch::headeronly::complex<double>>&) const = delete;
+  Vectorized<torch::headeronly::complex<double>> operator>=(
+      const Vectorized<torch::headeronly::complex<double>>&) const = delete;
 
-  Vectorized<c10::complex<double>> eq(
-      const Vectorized<c10::complex<double>>& other) const;
-  Vectorized<c10::complex<double>> ne(
-      const Vectorized<c10::complex<double>>& other) const;
+  Vectorized<torch::headeronly::complex<double>> eq(
+      const Vectorized<torch::headeronly::complex<double>>& other) const;
+  Vectorized<torch::headeronly::complex<double>> ne(
+      const Vectorized<torch::headeronly::complex<double>>& other) const;
 };
 
 template <>
-Vectorized<c10::complex<double>> inline operator+(
-    const Vectorized<c10::complex<double>>& a,
-    const Vectorized<c10::complex<double>>& b) {
+Vectorized<torch::headeronly::complex<double>> inline operator+(
+    const Vectorized<torch::headeronly::complex<double>>& a,
+    const Vectorized<torch::headeronly::complex<double>>& b) {
   return _mm256_add_pd(a, b);
 }
 
 template <>
-Vectorized<c10::complex<double>> inline operator-(
-    const Vectorized<c10::complex<double>>& a,
-    const Vectorized<c10::complex<double>>& b) {
+Vectorized<torch::headeronly::complex<double>> inline operator-(
+    const Vectorized<torch::headeronly::complex<double>>& a,
+    const Vectorized<torch::headeronly::complex<double>>& b) {
   return _mm256_sub_pd(a, b);
 }
 
 template <>
-Vectorized<c10::complex<double>> inline operator*(
-    const Vectorized<c10::complex<double>>& a,
-    const Vectorized<c10::complex<double>>& b) {
+Vectorized<torch::headeronly::complex<double>> inline operator*(
+    const Vectorized<torch::headeronly::complex<double>>& a,
+    const Vectorized<torch::headeronly::complex<double>>& b) {
   //(a + bi)  * (c + di) = (ac - bd) + (ad + bc)i
   const __m256d sign_mask = _mm256_setr_pd(0.0, -0.0, 0.0, -0.0);
   auto ac_bd = _mm256_mul_pd(a, b); // ac       bd
@@ -379,9 +380,9 @@ Vectorized<c10::complex<double>> inline operator*(
 }
 
 template <>
-Vectorized<c10::complex<double>> inline operator/(
-    const Vectorized<c10::complex<double>>& a,
-    const Vectorized<c10::complex<double>>& b) {
+Vectorized<torch::headeronly::complex<double>> inline operator/(
+    const Vectorized<torch::headeronly::complex<double>>& a,
+    const Vectorized<torch::headeronly::complex<double>>& b) {
   // TODO: The vectorized implementation requires special handling for the case
   // where real number/imag number is 0/Inf/NaN.
   // //re + im*i = (a + bi)  / (c + di)
@@ -403,23 +404,23 @@ Vectorized<c10::complex<double>> inline operator/(
   // auto denom2 = Vectorized<c10::complex<double>>(b2).abs_2_();  //
   // (c^2+d^2)/sc^2   (c^2+d^2)/sc^2 res2 = _mm256_div_pd(res2, denom2); return
   // res2;
-  __at_align__ c10::complex<double>
-      tmp1[Vectorized<c10::complex<double>>::size()];
-  __at_align__ c10::complex<double>
-      tmp2[Vectorized<c10::complex<double>>::size()];
-  __at_align__ c10::complex<double>
-      out[Vectorized<c10::complex<double>>::size()];
+  __at_align__ torch::headeronly::complex<double>
+      tmp1[Vectorized<torch::headeronly::complex<double>>::size()];
+  __at_align__ torch::headeronly::complex<double>
+      tmp2[Vectorized<torch::headeronly::complex<double>>::size()];
+  __at_align__ torch::headeronly::complex<double>
+      out[Vectorized<torch::headeronly::complex<double>>::size()];
   a.store(tmp1);
   b.store(tmp2);
-  for (const auto i : c10::irange(Vectorized<c10::complex<double>>::size())) {
+  for (const auto i : torch::headeronly::irange(Vectorized<torch::headeronly::complex<double>>::size())) {
     out[i] = tmp1[i] / tmp2[i];
   }
   return _mm256_loadu_pd(reinterpret_cast<const double*>(out));
 }
 
 // reciprocal. Implement this here so we can use multiplication.
-inline Vectorized<c10::complex<double>> Vectorized<
-    c10::complex<double>>::reciprocal() const {
+inline Vectorized<torch::headeronly::complex<double>> Vectorized<
+    torch::headeronly::complex<double>>::reciprocal() const {
   // TODO: The vectorized implementation requires special handling for the case
   // where real number/imag number is 0/Inf/NaN.
   // //re + im*i = (a + bi)  / (c + di)
@@ -428,15 +429,15 @@ inline Vectorized<c10::complex<double>> Vectorized<
   // const __m256d sign_mask = _mm256_setr_pd(0.0, -0.0, 0.0, -0.0);
   // auto c_d = _mm256_xor_pd(sign_mask, values);    //c       -d
   // return _mm256_div_pd(c_d, abs_2_());
-  __at_align__ c10::complex<double> tmp[size()];
+  __at_align__ torch::headeronly::complex<double> tmp[size()];
   store(tmp);
-  for (const auto i : c10::irange(size())) {
-    tmp[i] = c10::complex<double>(1) / tmp[i];
+  for (const auto i : torch::headeronly::irange(size())) {
+    tmp[i] = torch::headeronly::complex<double>(1) / tmp[i];
   }
   return loadu(tmp);
 }
 
-inline Vectorized<c10::complex<double>> Vectorized<c10::complex<double>>::atan()
+inline Vectorized<torch::headeronly::complex<double>> Vectorized<torch::headeronly::complex<double>>::atan()
     const {
   // TODO: The vectorized implementation requires special handling for the case
   // where real number/imag number is 0/Inf/NaN.
@@ -452,9 +453,9 @@ inline Vectorized<c10::complex<double>> Vectorized<c10::complex<double>>::atan()
 }
 
 template <>
-Vectorized<c10::complex<double>> inline maximum(
-    const Vectorized<c10::complex<double>>& a,
-    const Vectorized<c10::complex<double>>& b) {
+Vectorized<torch::headeronly::complex<double>> inline maximum(
+    const Vectorized<torch::headeronly::complex<double>>& a,
+    const Vectorized<torch::headeronly::complex<double>>& b) {
   auto abs_a = a.abs_2_();
   auto abs_b = b.abs_2_();
   auto mask = _mm256_cmp_pd(abs_a, abs_b, _CMP_LT_OQ);
@@ -465,9 +466,9 @@ Vectorized<c10::complex<double>> inline maximum(
 }
 
 template <>
-Vectorized<c10::complex<double>> inline minimum(
-    const Vectorized<c10::complex<double>>& a,
-    const Vectorized<c10::complex<double>>& b) {
+Vectorized<torch::headeronly::complex<double>> inline minimum(
+    const Vectorized<torch::headeronly::complex<double>>& a,
+    const Vectorized<torch::headeronly::complex<double>>& b) {
   auto abs_a = a.abs_2_();
   auto abs_b = b.abs_2_();
   auto mask = _mm256_cmp_pd(abs_a, abs_b, _CMP_GT_OQ);
@@ -478,42 +479,42 @@ Vectorized<c10::complex<double>> inline minimum(
 }
 
 template <>
-Vectorized<c10::complex<double>> inline operator&(
-    const Vectorized<c10::complex<double>>& a,
-    const Vectorized<c10::complex<double>>& b) {
+Vectorized<torch::headeronly::complex<double>> inline operator&(
+    const Vectorized<torch::headeronly::complex<double>>& a,
+    const Vectorized<torch::headeronly::complex<double>>& b) {
   return _mm256_and_pd(a, b);
 }
 
 template <>
-Vectorized<c10::complex<double>> inline operator|(
-    const Vectorized<c10::complex<double>>& a,
-    const Vectorized<c10::complex<double>>& b) {
+Vectorized<torch::headeronly::complex<double>> inline operator|(
+    const Vectorized<torch::headeronly::complex<double>>& a,
+    const Vectorized<torch::headeronly::complex<double>>& b) {
   return _mm256_or_pd(a, b);
 }
 
 template <>
-Vectorized<c10::complex<double>> inline operator^(
-    const Vectorized<c10::complex<double>>& a,
-    const Vectorized<c10::complex<double>>& b) {
+Vectorized<torch::headeronly::complex<double>> inline operator^(
+    const Vectorized<torch::headeronly::complex<double>>& a,
+    const Vectorized<torch::headeronly::complex<double>>& b) {
   return _mm256_xor_pd(a, b);
 }
 
-inline Vectorized<c10::complex<double>> Vectorized<c10::complex<double>>::eq(
-    const Vectorized<c10::complex<double>>& other) const {
+inline Vectorized<torch::headeronly::complex<double>> Vectorized<torch::headeronly::complex<double>>::eq(
+    const Vectorized<torch::headeronly::complex<double>>& other) const {
   auto eq = (*this == other); // compares real and imag individually
   // If both real numbers and imag numbers are equal, then the complex numbers
   // are equal
   return (eq.real() & eq.imag()) &
-      Vectorized<c10::complex<double>>(_mm256_set1_pd(1.0));
+      Vectorized<torch::headeronly::complex<double>>(_mm256_set1_pd(1.0));
 }
 
-inline Vectorized<c10::complex<double>> Vectorized<c10::complex<double>>::ne(
-    const Vectorized<c10::complex<double>>& other) const {
+inline Vectorized<torch::headeronly::complex<double>> Vectorized<torch::headeronly::complex<double>>::ne(
+    const Vectorized<torch::headeronly::complex<double>>& other) const {
   auto ne = (*this != other); // compares real and imag individually
   // If either real numbers or imag numbers are not equal, then the complex
   // numbers are not equal
   return (ne.real() | ne.imag()) &
-      Vectorized<c10::complex<double>>(_mm256_set1_pd(1.0));
+      Vectorized<torch::headeronly::complex<double>>(_mm256_set1_pd(1.0));
 }
 
 #endif

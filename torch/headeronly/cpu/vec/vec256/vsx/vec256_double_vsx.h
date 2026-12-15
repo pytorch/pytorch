@@ -1,9 +1,9 @@
 #pragma once
 
-#include <ATen/cpu/vec/intrinsics.h>
-#include <ATen/cpu/vec/vec256/vsx/vsx_helpers.h>
-#include <ATen/cpu/vec/vec_base.h>
-#include <c10/util/irange.h>
+#include <torch/headeronly/cpu/vec/intrinsics.h>
+#include <torch/headeronly/cpu/vec/vec256/vsx/vsx_helpers.h>
+#include <torch/headeronly/cpu/vec/vec_base.h>
+#include <torch/headeronly/util/irange.h>
 
 #include <sleef.h>
 
@@ -31,6 +31,7 @@ class Vectorized<double> {
   } __attribute__((__may_alias__));
 
  public:
+  using headeronly_vector_tag = std::true_type;
   using value_type = double;
   using vec_internal_type = vfloat64;
   using vec_internal_mask_type = vbool64;
@@ -203,10 +204,10 @@ class Vectorized<double> {
   double& operator[](int idx) = delete;
   Vectorized<double> map(double (*const f)(double)) const {
     Vectorized<double> ret;
-    for (const auto i : c10::irange(size() / 2)) {
+    for (const auto i : torch::headeronly::irange(size() / 2)) {
       ret._vec0[i] = f(_vec0[i]);
     }
-    for (const auto i : c10::irange(size() / 2)) {
+    for (const auto i : torch::headeronly::irange(size() / 2)) {
       ret._vec1[i] = f(_vec1[i]);
     }
     return ret;
@@ -216,10 +217,10 @@ class Vectorized<double> {
       double (*const f)(double, double),
       const Vectorized<double>& other) const {
     Vectorized<double> ret;
-    for (const auto i : c10::irange(size() / 2)) {
+    for (const auto i : torch::headeronly::irange(size() / 2)) {
       ret._vec0[i] = f(_vec0[i], other._vec0[i]);
     }
-    for (const auto i : c10::irange(size() / 2)) {
+    for (const auto i : torch::headeronly::irange(size() / 2)) {
       ret._vec1[i] = f(_vec1[i], other._vec1[i]);
     }
     return ret;
@@ -282,14 +283,14 @@ class Vectorized<double> {
   }
 
   Vectorized<double> erfinv() const {
-    return map(calc_erfinv);
+    return map(torch::headeronly::calc_erfinv);
   }
 
   Vectorized<double> angle() const {
     auto tmp = blendv(
         Vectorized<double>(0),
-        Vectorized<double>(c10::pi<double>),
-        Vectorized<double>(c10::pi<double>).copysign(*this) <
+        Vectorized<double>(torch::headeronly::pi<double>),
+        Vectorized<double>(torch::headeronly::pi<double>).copysign(*this) <
             Vectorized<double>(0));
     return blendv(tmp, *this, isnan());
   }
@@ -383,23 +384,23 @@ class Vectorized<double> {
   }
 
   Vectorized<double> igamma(const Vectorized<double>& x) const {
-    return mapbi(calc_igamma, x);
+    return mapbi(torch::headeronly::calc_igamma, x);
   }
 
   Vectorized<double> igammac(const Vectorized<double>& x) const {
-    return mapbi(calc_igammac, x);
+    return mapbi(torch::headeronly::calc_igammac, x);
   }
 
   Vectorized<double> i0() const {
-    return map(calc_i0);
+    return map(torch::headeronly::calc_i0);
   }
 
   Vectorized<double> i0e() const {
-    return map(calc_i0e);
+    return map(torch::headeronly::calc_i0e);
   }
 
   Vectorized<double> digamma() const {
-    return map(calc_digamma);
+    return map(torch::headeronly::calc_digamma);
   }
 
   Vectorized<double> _nor() const {
@@ -412,13 +413,13 @@ class Vectorized<double> {
     return ret._nor();
   }
   bool has_inf_nan() const {
-    for (const auto i : c10::irange(size() / 2)) {
-      if (_isnan(_vec0[i]) || _isinf(_vec0[i])) {
+    for (const auto i : torch::headeronly::irange(size() / 2)) {
+      if (torch::headeronly::_isnan(_vec0[i]) || torch::headeronly::_isinf(_vec0[i])) {
         return true;
       }
     }
-    for (const auto i : c10::irange(size() / 2)) {
-      if (_isnan(_vec1[i]) || _isinf(_vec1[i])) {
+    for (const auto i : torch::headeronly::irange(size() / 2)) {
+      if (torch::headeronly::_isnan(_vec1[i]) || torch::headeronly::_isinf(_vec1[i])) {
         return true;
       }
     }

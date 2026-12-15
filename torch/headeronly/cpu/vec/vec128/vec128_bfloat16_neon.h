@@ -2,12 +2,12 @@
 
 // DO NOT DEFINE STATIC DATA IN THIS HEADER!
 // See Note [Do not compile initializers with AVX]
-#include <ATen/cpu/vec/vec128/vec128_float_neon.h>
-#include <ATen/cpu/vec/vec128/vec128_reduced_precision_common_neon.h>
-#include <ATen/cpu/vec/vec_base.h>
-#include <c10/util/BFloat16.h>
-#include <c10/util/bit_cast.h>
-#include <c10/util/irange.h>
+#include <torch/headeronly/cpu/vec/vec128/vec128_float_neon.h>
+#include <torch/headeronly/cpu/vec/vec128/vec128_reduced_precision_common_neon.h>
+#include <torch/headeronly/cpu/vec/vec_base.h>
+#include <torch/headeronly/util/BFloat16.h>
+#include <torch/headeronly/util/bit_cast.h>
+#include <torch/headeronly/util/irange.h>
 
 namespace at::vec {
 // See Note [CPU_CAPABILITY namespace]
@@ -136,35 +136,35 @@ struct BlendBFloat16Regs<index, false> {
 };
 
 template <>
-struct is_vec_specialized_for<c10::BFloat16> : std::bool_constant<true> {};
+struct is_vec_specialized_for<torch::headeronly::BFloat16> : std::bool_constant<true> {};
 
 template <>
-class Vectorized<c10::BFloat16> : public Vectorized16<
+class Vectorized<torch::headeronly::BFloat16> : public Vectorized16<
                                       at_bfloat16x8_t,
-                                      c10::BFloat16,
+                                      torch::headeronly::BFloat16,
                                       BlendBFloat16Regs,
-                                      Vectorized<c10::BFloat16>> {
+                                      Vectorized<torch::headeronly::BFloat16>> {
   using Base = Vectorized16<
       at_bfloat16x8_t,
-      c10::BFloat16,
+      torch::headeronly::BFloat16,
       BlendBFloat16Regs,
-      Vectorized<c10::BFloat16>>;
+      Vectorized<torch::headeronly::BFloat16>>;
   friend Base;
   friend std::tuple<Vectorized<float>, Vectorized<float>> convert_bfloat16_float(
-      const Vectorized<c10::BFloat16>& a);
-  friend Vectorized<c10::BFloat16> convert_float_bfloat16(
+      const Vectorized<torch::headeronly::BFloat16>& a);
+  friend Vectorized<torch::headeronly::BFloat16> convert_float_bfloat16(
       const Vectorized<float>& a,
       const Vectorized<float>& b);
 
  private:
-  Vectorized<c10::BFloat16> map2(
-      const Vectorized<c10::BFloat16>& second,
-      c10::BFloat16 (*const f)(c10::BFloat16, c10::BFloat16)) const {
-    __at_align__ c10::BFloat16 tmp_first[size()];
-    __at_align__ c10::BFloat16 tmp_second[size()];
+  Vectorized<torch::headeronly::BFloat16> map2(
+      const Vectorized<torch::headeronly::BFloat16>& second,
+      torch::headeronly::BFloat16 (*const f)(torch::headeronly::BFloat16, torch::headeronly::BFloat16)) const {
+    __at_align__ torch::headeronly::BFloat16 tmp_first[size()];
+    __at_align__ torch::headeronly::BFloat16 tmp_second[size()];
     store(tmp_first); // store this to tmp_first
     second.store(tmp_second);
-    for (const auto i : c10::irange(size())) {
+    for (const auto i : torch::headeronly::irange(size())) {
       tmp_first[i] = f(tmp_first[i], tmp_second[i]);
     }
     return loadu(tmp_first);
@@ -196,7 +196,7 @@ class Vectorized<c10::BFloat16> : public Vectorized16<
 #endif // __ARM_FEATURE_BF16
   }
 
-  Vectorized<c10::BFloat16> map_with_vec_float_method(
+  Vectorized<torch::headeronly::BFloat16> map_with_vec_float_method(
       Vectorized<float> (Vectorized<float>::*m)() const) const {
     float32x4_t v00 = convert_f32_bf16(at_vget_low_bf16(values));
     float32x4_t v01 = convert_f32_bf16(at_vget_high_bf16(values));
@@ -204,11 +204,11 @@ class Vectorized<c10::BFloat16> : public Vectorized16<
     Vectorized<float> mv1 = (Vectorized<float>(v01).*m)();
     at_bfloat16x4_t r00 = convert_bf16_f32(mv0);
     at_bfloat16x4_t r01 = convert_bf16_f32(mv1);
-    return Vectorized<c10::BFloat16>(at_vcombine_bf16(r00, r01));
+    return Vectorized<torch::headeronly::BFloat16>(at_vcombine_bf16(r00, r01));
   }
 
-  Vectorized<c10::BFloat16> map2_with_vec_float_method(
-      const Vectorized<c10::BFloat16>& second,
+  Vectorized<torch::headeronly::BFloat16> map2_with_vec_float_method(
+      const Vectorized<torch::headeronly::BFloat16>& second,
       Vectorized<float> (Vectorized<float>::*m)(const Vectorized<float>&)
           const) const {
     float32x4_t v00 = convert_f32_bf16(at_vget_low_bf16(values));
@@ -219,11 +219,11 @@ class Vectorized<c10::BFloat16> : public Vectorized16<
     Vectorized<float> mv1 = (Vectorized<float>(v01).*m)(second_v01);
     at_bfloat16x4_t r00 = convert_bf16_f32(mv0);
     at_bfloat16x4_t r01 = convert_bf16_f32(mv1);
-    return Vectorized<c10::BFloat16>(at_vcombine_bf16(r00, r01));
+    return Vectorized<torch::headeronly::BFloat16>(at_vcombine_bf16(r00, r01));
   }
 
-  Vectorized<c10::BFloat16> map2_bitmask_with_vec_float_method(
-      const Vectorized<c10::BFloat16>& second,
+  Vectorized<torch::headeronly::BFloat16> map2_bitmask_with_vec_float_method(
+      const Vectorized<torch::headeronly::BFloat16>& second,
       Vectorized<float> (Vectorized<float>::*m)(const Vectorized<float>&)
           const) const {
     float32x4_t v00 = convert_f32_bf16(at_vget_low_bf16(values));
@@ -239,10 +239,11 @@ class Vectorized<c10::BFloat16> : public Vectorized16<
         at_vreinterpret_bf16_u16(vmovn_u32(vreinterpretq_u32_f32(mv0)));
     at_bfloat16x4_t r01 =
         at_vreinterpret_bf16_u16(vmovn_u32(vreinterpretq_u32_f32(mv1)));
-    return Vectorized<c10::BFloat16>(at_vcombine_bf16(r00, r01));
+    return Vectorized<torch::headeronly::BFloat16>(at_vcombine_bf16(r00, r01));
   }
 
  public:
+  using headeronly_vector_tag = std::true_type;
   using Vectorized16::Vectorized16;
 
   Vectorized() = default;
@@ -256,16 +257,16 @@ class Vectorized<c10::BFloat16> : public Vectorized16<
 // barrier to make it opaque to the optimizer. Gated on __ARM_FEATURE_BF16
 // since without it `at_vdupq_n_bf16` is a uint16x8_t broadcast (safe path).
 #if __GNUC__ <= 13 && !defined(__clang__) && defined(__ARM_FEATURE_BF16)
-  Vectorized(c10::BFloat16 val) {
+  Vectorized(torch::headeronly::BFloat16 val) {
     uint16_t bits = val.x;
     asm volatile("" : "+r"(bits));
     values = at_vreinterpretq_bf16_u16(vdupq_n_u16(bits));
   }
 #else
-  Vectorized(c10::BFloat16 val)
-      : Vectorized16(at_vdupq_n_bf16(c10::bit_cast<at_bfloat16_t>(val.x))) {}
+  Vectorized(torch::headeronly::BFloat16 val)
+      : Vectorized16(at_vdupq_n_bf16(torch::headeronly::bit_cast<at_bfloat16_t>(val.x))) {}
 #endif
-  Vectorized(float val) : Vectorized(c10::BFloat16(val)) {}
+  Vectorized(float val) : Vectorized(torch::headeronly::BFloat16(val)) {}
   Vectorized(
       value_type val0,
       value_type val1,
@@ -276,31 +277,31 @@ class Vectorized<c10::BFloat16> : public Vectorized16<
       value_type val6,
       value_type val7)
       : Vectorized16(at_bfloat16x8_t{
-            c10::bit_cast<at_bfloat16_t>(val0.x),
-            c10::bit_cast<at_bfloat16_t>(val1.x),
-            c10::bit_cast<at_bfloat16_t>(val2.x),
-            c10::bit_cast<at_bfloat16_t>(val3.x),
-            c10::bit_cast<at_bfloat16_t>(val4.x),
-            c10::bit_cast<at_bfloat16_t>(val5.x),
-            c10::bit_cast<at_bfloat16_t>(val6.x),
-            c10::bit_cast<at_bfloat16_t>(val7.x)}) {}
+            torch::headeronly::bit_cast<at_bfloat16_t>(val0.x),
+            torch::headeronly::bit_cast<at_bfloat16_t>(val1.x),
+            torch::headeronly::bit_cast<at_bfloat16_t>(val2.x),
+            torch::headeronly::bit_cast<at_bfloat16_t>(val3.x),
+            torch::headeronly::bit_cast<at_bfloat16_t>(val4.x),
+            torch::headeronly::bit_cast<at_bfloat16_t>(val5.x),
+            torch::headeronly::bit_cast<at_bfloat16_t>(val6.x),
+            torch::headeronly::bit_cast<at_bfloat16_t>(val7.x)}) {}
 
-  static Vectorized<c10::BFloat16> blendv(
-      const Vectorized<c10::BFloat16>& a,
-      const Vectorized<c10::BFloat16>& b,
-      const Vectorized<c10::BFloat16>& mask) {
+  static Vectorized<torch::headeronly::BFloat16> blendv(
+      const Vectorized<torch::headeronly::BFloat16>& a,
+      const Vectorized<torch::headeronly::BFloat16>& b,
+      const Vectorized<torch::headeronly::BFloat16>& mask) {
     // NOTE: blendv has the same problems as it does for Half; see comments in
     // vec128_half_neon.h.
-    Vectorized<c10::BFloat16> vec(mask.values);
+    Vectorized<torch::headeronly::BFloat16> vec(mask.values);
     vec.values = at_vreinterpretq_bf16_u16(vbslq_u16(
         at_vreinterpretq_u16_bf16(vec.values),
         at_vreinterpretq_u16_bf16(b.values),
         at_vreinterpretq_u16_bf16(a.values)));
     return vec;
   }
-  static Vectorized<c10::BFloat16> set(
-      const Vectorized<c10::BFloat16>& a,
-      const Vectorized<c10::BFloat16>& b,
+  static Vectorized<torch::headeronly::BFloat16> set(
+      const Vectorized<torch::headeronly::BFloat16>& a,
+      const Vectorized<torch::headeronly::BFloat16>& b,
       int64_t count = size()) {
     uint16_t pre_mask[size()] = {0};
     for (int i = 0; i < count; i++) {
@@ -308,14 +309,14 @@ class Vectorized<c10::BFloat16> : public Vectorized16<
     }
     uint16x8_t mask = vld1q_u16(pre_mask);
 
-    Vectorized<c10::BFloat16> vec(at_vreinterpretq_bf16_u16(vbslq_u16(
+    Vectorized<torch::headeronly::BFloat16> vec(at_vreinterpretq_bf16_u16(vbslq_u16(
         mask,
         at_vreinterpretq_u16_bf16(b.values),
         at_vreinterpretq_u16_bf16(a.values))));
 
     return vec;
   }
-  static Vectorized<c10::BFloat16> loadu(
+  static Vectorized<torch::headeronly::BFloat16> loadu(
       const void* ptr,
       int64_t count = size()) {
     if (count == size()) {
@@ -342,26 +343,26 @@ class Vectorized<c10::BFloat16> : public Vectorized16<
           std::min<int64_t>(count, size()) * sizeof(at_bfloat16_t));
     }
   }
-  Vectorized<c10::BFloat16> isnan() const {
+  Vectorized<torch::headeronly::BFloat16> isnan() const {
     // NOTE: we could make this faster by doing vectorized checks of
     // exponent/payload bits.
-    __at_align__ c10::BFloat16 tmp[size()];
-    __at_align__ c10::BFloat16 res[size()];
+    __at_align__ torch::headeronly::BFloat16 tmp[size()];
+    __at_align__ torch::headeronly::BFloat16 res[size()];
     store(tmp);
-    for (const auto i : c10::irange(size())) {
-      if (_isnan(tmp[i])) {
-        std::memset(static_cast<void*>(&res[i]), 0xFF, sizeof(c10::BFloat16));
+    for (const auto i : torch::headeronly::irange(size())) {
+      if (torch::headeronly::_isnan(tmp[i])) {
+        std::memset(static_cast<void*>(&res[i]), 0xFF, sizeof(torch::headeronly::BFloat16));
       } else {
-        std::memset(static_cast<void*>(&res[i]), 0, sizeof(c10::BFloat16));
+        std::memset(static_cast<void*>(&res[i]), 0, sizeof(torch::headeronly::BFloat16));
       }
     }
     return loadu(res);
   }
   bool has_inf_nan() const {
-    __at_align__ c10::BFloat16 tmp[size()];
+    __at_align__ torch::headeronly::BFloat16 tmp[size()];
     store(tmp);
-    for (const auto i : c10::irange(size())) {
-      if (_isnan(tmp[i]) || _isinf(tmp[i])) {
+    for (const auto i : torch::headeronly::irange(size())) {
+      if (torch::headeronly::_isnan(tmp[i]) || torch::headeronly::_isinf(tmp[i])) {
         return true;
       }
     }
@@ -384,11 +385,11 @@ class Vectorized<c10::BFloat16> : public Vectorized16<
 
 #ifdef __ARM_FEATURE_BF16
   // Flip sign bit
-  Vectorized<c10::BFloat16> neg() const {
+  Vectorized<torch::headeronly::BFloat16> neg() const {
     return vreinterpretq_bf16_s16(vreinterpretq_s16_bf16(values) ^ (-32768));
   }
   // Clearing the sign bit
-  Vectorized<c10::BFloat16> abs() const {
+  Vectorized<torch::headeronly::BFloat16> abs() const {
     return vreinterpretq_bf16_u16(vreinterpretq_u16_bf16(values) & 0x7FFF);
   }
 #else
@@ -399,33 +400,33 @@ class Vectorized<c10::BFloat16> : public Vectorized16<
 
 // These functions are optimized on clang-21+
 #if BF16_ARITHMETIC_SUPPORTED() && (__clang_major__ >= 21)
-  Vectorized<c10::BFloat16> operator==(
-      const Vectorized<c10::BFloat16>& other) const {
+  Vectorized<torch::headeronly::BFloat16> operator==(
+      const Vectorized<torch::headeronly::BFloat16>& other) const {
     return values == other.values;
   }
 
-  Vectorized<c10::BFloat16> operator!=(
-      const Vectorized<c10::BFloat16>& other) const {
+  Vectorized<torch::headeronly::BFloat16> operator!=(
+      const Vectorized<torch::headeronly::BFloat16>& other) const {
     return values != other.values;
   }
 
-  Vectorized<c10::BFloat16> operator<(
-      const Vectorized<c10::BFloat16>& other) const {
+  Vectorized<torch::headeronly::BFloat16> operator<(
+      const Vectorized<torch::headeronly::BFloat16>& other) const {
     return values < other.values;
   }
 
-  Vectorized<c10::BFloat16> operator<=(
-      const Vectorized<c10::BFloat16>& other) const {
+  Vectorized<torch::headeronly::BFloat16> operator<=(
+      const Vectorized<torch::headeronly::BFloat16>& other) const {
     return values <= other.values;
   }
 
-  Vectorized<c10::BFloat16> operator>(
-      const Vectorized<c10::BFloat16>& other) const {
+  Vectorized<torch::headeronly::BFloat16> operator>(
+      const Vectorized<torch::headeronly::BFloat16>& other) const {
     return values > other.values;
   }
 
-  Vectorized<c10::BFloat16> operator>=(
-      const Vectorized<c10::BFloat16>& other) const {
+  Vectorized<torch::headeronly::BFloat16> operator>=(
+      const Vectorized<torch::headeronly::BFloat16>& other) const {
     return values >= other.values;
   }
 #else
@@ -446,34 +447,34 @@ class Vectorized<c10::BFloat16> : public Vectorized16<
   Vectorized ge(const Vectorized& other) const;
   Vectorized lt(const Vectorized& other) const;
   Vectorized le(const Vectorized& other) const;
-}; // Vectorized<c10::BFloat16>
+}; // Vectorized<ctorch::headeronly::BFloat16>
 
 inline std::tuple<Vectorized<float>, Vectorized<float>> convert_bfloat16_float(
-    const Vectorized<c10::BFloat16>& a) {
+    const Vectorized<torch::headeronly::BFloat16>& a) {
   static_assert(
-      Vectorized<c10::BFloat16>::size() == 2 * Vectorized<float>::size());
+      Vectorized<torch::headeronly::BFloat16>::size() == 2 * Vectorized<float>::size());
   at_bfloat16x8_t x = a;
   float32x4_t x1 =
-      Vectorized<c10::BFloat16>::convert_f32_bf16(at_vget_low_bf16(x));
+      Vectorized<torch::headeronly::BFloat16>::convert_f32_bf16(at_vget_low_bf16(x));
   float32x4_t x2 =
-      Vectorized<c10::BFloat16>::convert_f32_bf16(at_vget_high_bf16(x));
+      Vectorized<torch::headeronly::BFloat16>::convert_f32_bf16(at_vget_high_bf16(x));
   return {Vectorized<float>(x1), Vectorized<float>(x2)};
 }
-inline Vectorized<c10::BFloat16> convert_float_bfloat16(
+inline Vectorized<torch::headeronly::BFloat16> convert_float_bfloat16(
     const Vectorized<float>& a,
     const Vectorized<float>& b) {
   static_assert(
-      Vectorized<c10::BFloat16>::size() == 2 * Vectorized<float>::size());
-  at_bfloat16x4_t x1 = Vectorized<c10::BFloat16>::convert_bf16_f32(a);
-  at_bfloat16x4_t x2 = Vectorized<c10::BFloat16>::convert_bf16_f32(b);
-  return Vectorized<c10::BFloat16>(at_vcombine_bf16(x1, x2));
+      Vectorized<torch::headeronly::BFloat16>::size() == 2 * Vectorized<float>::size());
+  at_bfloat16x4_t x1 = Vectorized<torch::headeronly::BFloat16>::convert_bf16_f32(a);
+  at_bfloat16x4_t x2 = Vectorized<torch::headeronly::BFloat16>::convert_bf16_f32(b);
+  return Vectorized<torch::headeronly::BFloat16>(at_vcombine_bf16(x1, x2));
 }
 
 template <typename Op>
-Vectorized<c10::BFloat16> binary_operator_via_float(
+Vectorized<torch::headeronly::BFloat16> binary_operator_via_float(
     Op op,
-    const Vectorized<c10::BFloat16>& a,
-    const Vectorized<c10::BFloat16>& b) {
+    const Vectorized<torch::headeronly::BFloat16>& a,
+    const Vectorized<torch::headeronly::BFloat16>& b) {
   const auto [a_float_low, a_float_high] = convert_bfloat16_float(a);
   const auto [b_float_low, b_float_high] = convert_bfloat16_float(b);
   return convert_float_bfloat16(
@@ -481,9 +482,9 @@ Vectorized<c10::BFloat16> binary_operator_via_float(
 }
 
 template <>
-Vectorized<c10::BFloat16> inline operator+(
-    const Vectorized<c10::BFloat16>& a,
-    const Vectorized<c10::BFloat16>& b) {
+Vectorized<torch::headeronly::BFloat16> inline operator+(
+    const Vectorized<torch::headeronly::BFloat16>& a,
+    const Vectorized<torch::headeronly::BFloat16>& b) {
 #if BF16_ARITHMETIC_SUPPORTED()
   bfloat16x8_t x = a;
   bfloat16x8_t y = b;
@@ -494,9 +495,9 @@ Vectorized<c10::BFloat16> inline operator+(
 }
 
 template <>
-Vectorized<c10::BFloat16> inline operator-(
-    const Vectorized<c10::BFloat16>& a,
-    const Vectorized<c10::BFloat16>& b) {
+Vectorized<torch::headeronly::BFloat16> inline operator-(
+    const Vectorized<torch::headeronly::BFloat16>& a,
+    const Vectorized<torch::headeronly::BFloat16>& b) {
 #if BF16_ARITHMETIC_SUPPORTED()
   bfloat16x8_t x = a;
   bfloat16x8_t y = b;
@@ -507,9 +508,9 @@ Vectorized<c10::BFloat16> inline operator-(
 }
 
 template <>
-Vectorized<c10::BFloat16> inline operator*(
-    const Vectorized<c10::BFloat16>& a,
-    const Vectorized<c10::BFloat16>& b) {
+Vectorized<torch::headeronly::BFloat16> inline operator*(
+    const Vectorized<torch::headeronly::BFloat16>& a,
+    const Vectorized<torch::headeronly::BFloat16>& b) {
 #if BF16_ARITHMETIC_SUPPORTED()
   bfloat16x8_t x = a;
   bfloat16x8_t y = b;
@@ -520,9 +521,9 @@ Vectorized<c10::BFloat16> inline operator*(
 }
 
 template <>
-Vectorized<c10::BFloat16> inline operator/(
-    const Vectorized<c10::BFloat16>& a,
-    const Vectorized<c10::BFloat16>& b) {
+Vectorized<torch::headeronly::BFloat16> inline operator/(
+    const Vectorized<torch::headeronly::BFloat16>& a,
+    const Vectorized<torch::headeronly::BFloat16>& b) {
 #if BF16_ARITHMETIC_SUPPORTED()
   bfloat16x8_t x = a;
   bfloat16x8_t y = b;
@@ -533,14 +534,14 @@ Vectorized<c10::BFloat16> inline operator/(
 }
 
 // frac. Implement this here so we can use subtraction
-inline Vectorized<c10::BFloat16> Vectorized<c10::BFloat16>::frac() const {
+inline Vectorized<torch::headeronly::BFloat16> Vectorized<torch::headeronly::BFloat16>::frac() const {
   return *this - this->trunc();
 }
 
 template <>
-Vectorized<c10::BFloat16> inline maximum(
-    const Vectorized<c10::BFloat16>& a,
-    const Vectorized<c10::BFloat16>& b) {
+Vectorized<torch::headeronly::BFloat16> inline maximum(
+    const Vectorized<torch::headeronly::BFloat16>& a,
+    const Vectorized<torch::headeronly::BFloat16>& b) {
   return binary_operator_via_float(
       static_cast<Vectorized<float> (*)(
           const Vectorized<float>&, const Vectorized<float>&)>(&maximum),
@@ -549,9 +550,9 @@ Vectorized<c10::BFloat16> inline maximum(
 }
 
 template <>
-Vectorized<c10::BFloat16> inline minimum(
-    const Vectorized<c10::BFloat16>& a,
-    const Vectorized<c10::BFloat16>& b) {
+Vectorized<torch::headeronly::BFloat16> inline minimum(
+    const Vectorized<torch::headeronly::BFloat16>& a,
+    const Vectorized<torch::headeronly::BFloat16>& b) {
   return binary_operator_via_float(
       static_cast<Vectorized<float> (*)(
           const Vectorized<float>&, const Vectorized<float>&)>(&minimum),
@@ -560,86 +561,86 @@ Vectorized<c10::BFloat16> inline minimum(
 }
 
 template <>
-Vectorized<c10::BFloat16> inline clamp(
-    const Vectorized<c10::BFloat16>& a,
-    const Vectorized<c10::BFloat16>& min,
-    const Vectorized<c10::BFloat16>& max) {
+Vectorized<torch::headeronly::BFloat16> inline clamp(
+    const Vectorized<torch::headeronly::BFloat16>& a,
+    const Vectorized<torch::headeronly::BFloat16>& min,
+    const Vectorized<torch::headeronly::BFloat16>& max) {
   return minimum(max, maximum(min, a));
 }
 
 template <>
-Vectorized<c10::BFloat16> inline clamp_max(
-    const Vectorized<c10::BFloat16>& a,
-    const Vectorized<c10::BFloat16>& max) {
+Vectorized<torch::headeronly::BFloat16> inline clamp_max(
+    const Vectorized<torch::headeronly::BFloat16>& a,
+    const Vectorized<torch::headeronly::BFloat16>& max) {
   return minimum(max, a);
 }
 
 template <>
-Vectorized<c10::BFloat16> inline clamp_min(
-    const Vectorized<c10::BFloat16>& a,
-    const Vectorized<c10::BFloat16>& min) {
+Vectorized<torch::headeronly::BFloat16> inline clamp_min(
+    const Vectorized<torch::headeronly::BFloat16>& a,
+    const Vectorized<torch::headeronly::BFloat16>& min) {
   return maximum(min, a);
 }
 
 template <>
-Vectorized<c10::BFloat16> inline operator&(
-    const Vectorized<c10::BFloat16>& a,
-    const Vectorized<c10::BFloat16>& b) {
-  return Vectorized<c10::BFloat16>(at_vreinterpretq_bf16_u16(
+Vectorized<torch::headeronly::BFloat16> inline operator&(
+    const Vectorized<torch::headeronly::BFloat16>& a,
+    const Vectorized<torch::headeronly::BFloat16>& b) {
+  return Vectorized<torch::headeronly::BFloat16>(at_vreinterpretq_bf16_u16(
       vandq_u16(at_vreinterpretq_u16_bf16(a), at_vreinterpretq_u16_bf16(b))));
 }
 
 template <>
-Vectorized<c10::BFloat16> inline operator|(
-    const Vectorized<c10::BFloat16>& a,
-    const Vectorized<c10::BFloat16>& b) {
-  return Vectorized<c10::BFloat16>(at_vreinterpretq_bf16_u16(
+Vectorized<torch::headeronly::BFloat16> inline operator|(
+    const Vectorized<torch::headeronly::BFloat16>& a,
+    const Vectorized<torch::headeronly::BFloat16>& b) {
+  return Vectorized<torch::headeronly::BFloat16>(at_vreinterpretq_bf16_u16(
       vorrq_u16(at_vreinterpretq_u16_bf16(a), at_vreinterpretq_u16_bf16(b))));
 }
 
 template <>
-Vectorized<c10::BFloat16> inline operator^(
-    const Vectorized<c10::BFloat16>& a,
-    const Vectorized<c10::BFloat16>& b) {
-  return Vectorized<c10::BFloat16>(at_vreinterpretq_bf16_u16(
+Vectorized<torch::headeronly::BFloat16> inline operator^(
+    const Vectorized<torch::headeronly::BFloat16>& a,
+    const Vectorized<torch::headeronly::BFloat16>& b) {
+  return Vectorized<torch::headeronly::BFloat16>(at_vreinterpretq_bf16_u16(
       veorq_u16(at_vreinterpretq_u16_bf16(a), at_vreinterpretq_u16_bf16(b))));
 }
 
-inline Vectorized<c10::BFloat16> Vectorized<c10::BFloat16>::eq(
-    const Vectorized<c10::BFloat16>& other) const {
-  return (*this == other) & Vectorized<c10::BFloat16>(1);
+inline Vectorized<torch::headeronly::BFloat16> Vectorized<torch::headeronly::BFloat16>::eq(
+    const Vectorized<torch::headeronly::BFloat16>& other) const {
+  return (*this == other) & Vectorized<torch::headeronly::BFloat16>(1);
 }
 
-inline Vectorized<c10::BFloat16> Vectorized<c10::BFloat16>::ne(
-    const Vectorized<c10::BFloat16>& other) const {
-  return (*this != other) & Vectorized<c10::BFloat16>(1);
+inline Vectorized<torch::headeronly::BFloat16> Vectorized<torch::headeronly::BFloat16>::ne(
+    const Vectorized<torch::headeronly::BFloat16>& other) const {
+  return (*this != other) & Vectorized<torch::headeronly::BFloat16>(1);
 }
 
-inline Vectorized<c10::BFloat16> Vectorized<c10::BFloat16>::gt(
-    const Vectorized<c10::BFloat16>& other) const {
-  return (*this > other) & Vectorized<c10::BFloat16>(1);
+inline Vectorized<torch::headeronly::BFloat16> Vectorized<torch::headeronly::BFloat16>::gt(
+    const Vectorized<torch::headeronly::BFloat16>& other) const {
+  return (*this > other) & Vectorized<torch::headeronly::BFloat16>(1);
 }
 
-inline Vectorized<c10::BFloat16> Vectorized<c10::BFloat16>::ge(
-    const Vectorized<c10::BFloat16>& other) const {
-  return (*this >= other) & Vectorized<c10::BFloat16>(1);
+inline Vectorized<torch::headeronly::BFloat16> Vectorized<torch::headeronly::BFloat16>::ge(
+    const Vectorized<torch::headeronly::BFloat16>& other) const {
+  return (*this >= other) & Vectorized<torch::headeronly::BFloat16>(1);
 }
 
-inline Vectorized<c10::BFloat16> Vectorized<c10::BFloat16>::lt(
-    const Vectorized<c10::BFloat16>& other) const {
-  return (*this < other) & Vectorized<c10::BFloat16>(1);
+inline Vectorized<torch::headeronly::BFloat16> Vectorized<torch::headeronly::BFloat16>::lt(
+    const Vectorized<torch::headeronly::BFloat16>& other) const {
+  return (*this < other) & Vectorized<torch::headeronly::BFloat16>(1);
 }
 
-inline Vectorized<c10::BFloat16> Vectorized<c10::BFloat16>::le(
-    const Vectorized<c10::BFloat16>& other) const {
-  return (*this <= other) & Vectorized<c10::BFloat16>(1);
+inline Vectorized<torch::headeronly::BFloat16> Vectorized<torch::headeronly::BFloat16>::le(
+    const Vectorized<torch::headeronly::BFloat16>& other) const {
+  return (*this <= other) & Vectorized<torch::headeronly::BFloat16>(1);
 }
 
 template <>
-Vectorized<c10::BFloat16> inline fmadd(
-    const Vectorized<c10::BFloat16>& a,
-    const Vectorized<c10::BFloat16>& b,
-    const Vectorized<c10::BFloat16>& c) {
+Vectorized<torch::headeronly::BFloat16> inline fmadd(
+    const Vectorized<torch::headeronly::BFloat16>& a,
+    const Vectorized<torch::headeronly::BFloat16>& b,
+    const Vectorized<torch::headeronly::BFloat16>& c) {
   // There is no FMA that accumulates into BF16, and BF16 arithmetic would
   // round the product: compute in float, where the product is exact (unless
   // it overflows or underflows).
