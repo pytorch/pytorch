@@ -33,13 +33,18 @@ const ActivityTypeMap kCpuTypes{
     {libkineto::ActivityType::CPU_INSTANT_EVENT,     "CPU_INSTANT_EVENT"},
     {libkineto::ActivityType::USER_ANNOTATION,       "USER_ANNOTATION"},
     {libkineto::ActivityType::EXTERNAL_CORRELATION,  "EXTERNAL_CORRELATION"},
-    {libkineto::ActivityType::XPU_RUNTIME,           "XPU_RUNTIME"},
-    {libkineto::ActivityType::XPU_DRIVER,            "XPU_DRIVER"},
     {libkineto::ActivityType::CUDA_RUNTIME,          "CUDA_RUNTIME"},
     {libkineto::ActivityType::CUDA_DRIVER,           "CUDA_DRIVER"},
     {libkineto::ActivityType::PYTHON_FUNCTION,       "PYTHON_FUNCTION"},
     {libkineto::ActivityType::PRIVATEUSE1_RUNTIME,   "PRIVATEUSE1_RUNTIME"},
     {libkineto::ActivityType::PRIVATEUSE1_DRIVER,    "PRIVATEUSE1_DRIVER"},
+};
+
+// Host-side XPU types that kCpuTypes listed until 2.16. A CPU filter still
+// accepts them, with a deprecation warning.
+const ActivityTypeMap kDeprecatedCpuTypes{
+    {libkineto::ActivityType::XPU_RUNTIME,           "XPU_RUNTIME"},
+    {libkineto::ActivityType::XPU_DRIVER,            "XPU_DRIVER"},
 };
 
 const ActivityTypeMap kCudaTypes{
@@ -58,7 +63,11 @@ const ActivityTypeMap kXpuTypes{
     {libkineto::ActivityType::GPU_MEMSET,            "GPU_MEMSET"},
     {libkineto::ActivityType::GPU_USER_ANNOTATION,   "GPU_USER_ANNOTATION"},
     {libkineto::ActivityType::CONCURRENT_KERNEL,     "CONCURRENT_KERNEL"},
-    // XPU_RUNTIME and XPU_DRIVER appear in both kCpuTypes and kXpuTypes.
+    // Unlike CUDA's, the host-side XPU types are in this group only. XPUPTI
+    // records the Level Zero calls behind each SYCL runtime call as
+    // XPU_DRIVER, where CUPTI reports only driver calls that bypass the
+    // runtime, so leaving XPU_DRIVER out of an XPU dict is how a trace is
+    // shrunk, and a bare ProfilerActivity.CPU must not add it back.
     {libkineto::ActivityType::XPU_RUNTIME,           "XPU_RUNTIME"},
     {libkineto::ActivityType::XPU_DRIVER,            "XPU_DRIVER"},
     {libkineto::ActivityType::XPU_SYNC,              "XPU_SYNC"},
@@ -106,6 +115,27 @@ std::unordered_set<libkineto::ActivityType> filterActivities(
     TORCH_CHECK(
         found, "Unknown or non-member activity type name: '", name, "'");
   }
+  return result;
+}
+
+// filterActivities over kCpuTypes that also accepts the deprecated names.
+std::unordered_set<libkineto::ActivityType> filterCpuActivities(
+    std::unordered_set<std::string> requested) {
+  std::unordered_set<libkineto::ActivityType> result;
+  for (const auto& [type, name] : kDeprecatedCpuTypes) {
+    if (requested.erase(name) > 0) {
+      result.insert(type);
+    }
+  }
+  if (!result.empty()) {
+    TORCH_WARN_ONCE(
+        "Requesting XPU_RUNTIME or XPU_DRIVER through ProfilerActivity.CPU "
+        "is deprecated since PyTorch 2.17 and will raise an error from 2.19. "
+        "Request them through ProfilerActivity.XPU instead, e.g. "
+        "{ProfilerActivity.XPU: [\"CONCURRENT_KERNEL\", \"XPU_RUNTIME\"]}. "
+        "See https://github.com/pytorch/pytorch/issues/208769.");
+  }
+  result.merge(filterActivities(kCpuTypes, requested));
   return result;
 }
 
@@ -375,7 +405,14 @@ void prepareTrace(
       });
 
   if (has_cpu_activity) {
-    insertActivities(torch::autograd::profiler::ActivityType::CPU, kCpuTypes);
+    const auto filter_it =
+        activity_filter.find(torch::autograd::profiler::ActivityType::CPU);
+    if (filter_it == activity_filter.end()) {
+      insertActivities(torch::autograd::profiler::ActivityType::CPU, kCpuTypes);
+    } else {
+      const auto filtered = filterCpuActivities(filter_it->second);
+      k_activities.insert(filtered.begin(), filtered.end());
+    }
   }
   if (activities.contains(torch::autograd::profiler::ActivityType::XPU)) {
     const auto filter_it =
