@@ -233,12 +233,7 @@ class TestMaxAutotuneBlackwell(TestCase):
     def test_blackwell_persistent_tma_clc_tile_schedule(
         self, two_ctas, tma_store, op_name
     ):
-        # With CLC on, the autoWS template's tile loop is a CLC while loop over
-        # a grid of all tiles (1-CTA and 2-CTA configs alike), with the tile-id
-        # prefetch depth, and the result matches eager, with and without the
-        # TMA store epilogue (only the TMA store offers 2-CTA configs). The
-        # shape has more tiles than SMs for every config (one wave keeps the
-        # static schedule).
+        # More tiles than SMs for every config, so CLC applies.
         if two_ctas and not has_two_ctas():
             self.skipTest("Triton lacks tl.dot(two_ctas=)")
         M, N, K = 4096, 4096, 512
@@ -282,9 +277,7 @@ class TestMaxAutotuneBlackwell(TestCase):
     )
     @unittest.skipIf(not meta_ws_enabled(), "Needs Meta Triton autoWS")
     def test_blackwell_persistent_tma_smem_operand_ring_first(self):
-        # The autoWS template asks the memory planner to grow the MMA operand
-        # ring before the epilogue staging ring; the fp32 output is the case
-        # that needs it.
+        # fp32 output: the wide epilogue is the case that needs operand-ring-first.
         M, N, K = 2048, 2048, 2048
         a = torch.randint(-1, 2, (M, K), device=GPU_TYPE).to(torch.bfloat16)
         b = torch.randint(-1, 2, (K, N), device=GPU_TYPE).to(torch.bfloat16)
@@ -2312,9 +2305,6 @@ class TestBlackwellAutoWSConfigs(TestCase):
     @parametrize("k", (64, 4096))
     @parametrize("op_name", ("mm", "scaled_mm"))
     def test_clc_tile_schedule(self, enabled, two_ctas, two_ctas_flag, k, op_name):
-        # CLC is autoWS-only and mm/addmm-only, applies to 2-CTA configs unless
-        # blackwell_persistent_clc_two_ctas is off, needs a multi-tile K loop,
-        # and its configs get the tile-id prefetch depth.
         mat1, mat2 = mock.Mock(), mock.Mock()
         mat1.get_dtype.return_value = torch.bfloat16
         mat2.get_dtype.return_value = torch.bfloat16
@@ -2379,9 +2369,6 @@ class TestBlackwellAutoWSConfigs(TestCase):
         ),
     )
     def test_clc_tile_schedule_one_wave(self, two_ctas, m, n):
-        # With at most one tile per CTA the static schedule is the same
-        # schedule, so CLC keeps it; tiles are counted like the launch grid
-        # (2-CTA rounds the M tiles up to whole clusters).
         mat1, mat2 = mock.Mock(), mock.Mock()
         mat1.get_dtype.return_value = torch.bfloat16
         mat2.get_dtype.return_value = torch.bfloat16
@@ -2433,8 +2420,6 @@ class TestBlackwellAutoWSConfigs(TestCase):
 
     @parametrize("carveout", (None, 0, 8))
     def test_clc_tile_schedule_sm_carveout(self, carveout):
-        # CLC's grid covers every tile, so an SM carveout keeps the static
-        # schedule, whose grid honors it.
         mat1, mat2 = mock.Mock(), mock.Mock()
         mat1.get_dtype.return_value = torch.bfloat16
         mat2.get_dtype.return_value = torch.bfloat16
