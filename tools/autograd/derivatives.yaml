@@ -127,6 +127,15 @@
 #     See https://github.com/pytorch/pytorch/issues/97575 for more details
 #     on the issue.
 #
+#   - Conditional saved outputs: use `grad_input_mask[i] ? result : Tensor()`
+#     as a standalone argument to a backward function that accepts an undefined
+#     Tensor when gradient i is not needed. Unlike `wrap_opt_if` for inputs,
+#     this keeps the argument a Tensor. Codegen recognizes this exact form
+#     only for a Tensor output used once in a single derivative formula.
+#     The formula must list all differentiable inputs in order (at least two),
+#     with no TensorList among them. Operators containing "backward" in their
+#     name are excluded. Other forms fall back to saving the output.
+#
 # If you need a complex expression, e.g., with local variables,
 # write a _backward function in torch/csrc/autograd/FunctionsManual.cpp
 # and invoke it from here.  By the way, go read
@@ -1847,6 +1856,7 @@
   cloned_coefficient: A_t.expand_as(cloned_coefficient)
 
 - name: linalg_solve_triangular(Tensor self, Tensor B, *, bool upper, bool left=True, bool unitriangular=False) -> Tensor
+  # This ternary tells codegen to save the solution only for the gradient of self.
   self, B: >-
     linalg_solve_triangular_backward(grad, self, grad_input_mask[0] ? result : Tensor(),
                                      upper, left, unitriangular, grad_input_mask)

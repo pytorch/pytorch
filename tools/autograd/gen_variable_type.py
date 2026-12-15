@@ -1248,7 +1248,7 @@ def emit_body(
         and (not returns_void)
     )
 
-    def emit_save_variables(*, is_output: bool) -> Sequence[str]:
+    def emit_save_inputs() -> list[str]:
         setup: list[str] = []
         if info is None or not info.has_derivatives:
             return setup
@@ -1266,7 +1266,7 @@ def emit_body(
             # It's hard to determine the edge offset if we have TensorLists
             # NOTE(crcrpar): in-place foreach functions' arguments include tensorlist
             # but their derivatives don't use it, so let them bypass this check.
-            if has_tensorlist_arg and (is_output or not is_inplace_foreach):
+            if has_tensorlist_arg and (not is_inplace_foreach):
                 return None
 
             # Empirical evaluation of the cases where we insert those guards in
@@ -1289,32 +1289,12 @@ def emit_body(
 
             # We want to emit simple guards, so we only allow that if checking one
             # input is enough to determine whether we need that value
-            used_in = [
-                d
-                for d in info.derivatives
-                if arg in (d.saved_outputs if is_output else d.saved_inputs)
-            ]
+            used_in = [d for d in info.derivatives if arg in d.saved_inputs]
             if len(used_in) == 0:
                 raise AssertionError(f"used_in is empty for arg {arg.nctype.name}")
             if len(used_in) != 1:
                 return None
             derivative = used_in[0]
-
-            if is_output:
-                # A skipped SavedVariable unpacks to an undefined Tensor. Only
-                # skip saving if the conditional is the output's sole use.
-                name = re.escape(str(arg.nctype.name))
-                if derivative.var_names != tuple(a.name for a in args_with_derivatives):
-                    return None
-                if len(re.findall(rf"\b{name}\b", derivative.formula)) != 1:
-                    return None
-                match = re.search(
-                    rf"[(,]\s*grad_input_mask\[(\d+)\]\s*\?\s*{name}\s*:\s*Tensor\(\)\s*[,)]",
-                    derivative.formula,
-                )
-                if match is None or int(match.group(1)) >= len(derivative.var_names):
-                    return None
-                return f"grad_fn->should_compute_output({match.group(1)})"
 
             # Case with multioutput formulas
             # TODO: process all derivative formulas!!!
@@ -1355,9 +1335,6 @@ def emit_body(
             else:
                 raise AssertionError
             return f"grad_fn->should_compute_output({edge_off})"
-
-        if is_output:
-            return save_variables(info.all_saved_outputs, True, guard_for)
 
         if is_inplace_foreach:
             save_input_stmts = save_variables(info.all_saved_inputs, False, guard_for)
@@ -1429,7 +1406,7 @@ def emit_body(
                     irange=f"{list_like_arg}.size()",
                 ).split("\n")
             )
-        setup.extend(emit_save_variables(is_output=False))
+        setup.extend(emit_save_inputs())
 
         body.extend(
             emit_check_no_requires_grad(differentiable_inputs, args_with_derivatives)
@@ -1889,12 +1866,42 @@ def emit_body(
                 "}\n"
             )
 
+    def guard_for_output(arg: SavedAttribute) -> str | None:
+        # See the conditional saved output convention in derivatives.yaml.
+        if (
+            info is None
+            or "backward" in info.name
+            or len(args_with_derivatives) <= 1
+            or arg.nctype.type != BaseCType(tensorT)
+            or any(is_tensor_list_type(a.type) for a in args_with_derivatives)
+        ):
+            return None
+
+        uses = [d for d in info.derivatives if arg in d.saved_outputs]
+        if len(uses) != 1:
+            return None
+        derivative = uses[0]
+        # The mask index must also be the corresponding autograd edge index.
+        if derivative.var_names != tuple(a.name for a in args_with_derivatives):
+            return None
+
+        name = re.escape(str(arg.nctype.name))
+        if len(re.findall(rf"\b{name}\b", derivative.formula)) != 1:
+            return None
+        match = re.search(
+            rf"[(,]\s*grad_input_mask\[(\d+)\]\s*\?\s*{name}\s*:\s*Tensor\(\)\s*[,)]",
+            derivative.formula,
+        )
+        if match is None or int(match.group(1)) >= len(derivative.var_names):
+            return None
+        return f"grad_fn->should_compute_output({match.group(1)})"
+
     def emit_save_outputs() -> str:
         if is_out_fn:
             # out functions don't currently support differentiation
             return ""
         if info is not None and info.has_derivatives:
-            stmts = emit_save_variables(is_output=True)
+            stmts = save_variables(info.all_saved_outputs, True, guard_for_output)
             if len(stmts) == 0:
                 return ""
             if not is_inplace_foreach:

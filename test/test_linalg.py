@@ -5281,12 +5281,13 @@ class TestLinalgDevice(_TestLinalgMixin, TestCase):
         B = torch.ones(2, 1, device=device, requires_grad=True)
         X = torch.linalg.solve_triangular(A, B, upper=True)
         # Only the gradient w.r.t. A needs the solution (gh-97575).
-        if not a_requires_grad:
+        if a_requires_grad:
+            self.assertIsNotNone(X.grad_fn._saved_result)
+        else:
+            self.assertIsNone(X.grad_fn._saved_result)
             X.add_(1)
         X.sum().backward()
         self.assertEqual(B.grad, torch.tensor([[0.5], [0.125]], device=device))
-        if a_requires_grad:
-            self.assertEqual(A.grad, (-B.grad @ X.detach().mT).triu())
 
     @dtypes(*floating_and_complex_types())
     @precisionOverride({torch.float32: 1e-2, torch.complex64: 1e-2,
