@@ -5186,7 +5186,9 @@ with sdpa_kernel([SDPBackend.CUDNN_ATTENTION]):
             fwd_params = SDPAParams(q, k, v, None, 0.0, False, False)
             self.assertFalse(torch.backends.cuda.can_use_cudnn_attention(fwd_params))
 
-        self.assertFalse(torch.backends.cuda.can_use_cudnn_attention(bwd_params))
+        # cuDNN's backward fails for key/value sequence length 1 (#138529); hipDNN's does not.
+        if not TEST_WITH_ROCM:
+            self.assertFalse(torch.backends.cuda.can_use_cudnn_attention(bwd_params))
 
     @unittest.skipIf(not PLATFORM_SUPPORTS_CUDNN_ATTENTION, "cudnn Attention is not supported on this system")
     def test_cudnn_attention_low_dropout(self):

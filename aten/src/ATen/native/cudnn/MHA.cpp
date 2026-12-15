@@ -214,6 +214,17 @@ static bool needs_int64_dropout_state() {
 #endif
 }
 
+// The loaded cuDNN's version, for the runtime checks below. hipDNN has no cuDNN
+// to query (versionRuntimeCuDNN() throws there); its shim's CUDNN_VERSION is
+// the cuDNN feature level it implements.
+static long runtime_cudnn_version() {
+#if AT_HIPDNN_ENABLED()
+  return CUDNN_VERSION;
+#else
+  return at::detail::getCUDAHooks().versionRuntimeCuDNN();
+#endif
+}
+
 static void check_cudnn_sdpa_execution(fe::error_t err) {
   if (C10_LIKELY(err.is_good())) {
     return;
@@ -278,7 +289,7 @@ bool use_ragged_in_dense(
         "Falling back to regular dense case, which may trigger excessive recompilation.");
     return !has_bias;
   }
-  static const auto version = at::detail::getCUDAHooks().versionRuntimeCuDNN();
+  static const auto version = runtime_cudnn_version();
   const auto major = at::cuda::getCurrentDeviceProperties()->major;
   // SM8x and SM12x backward cannot consume packed LSE. Keep training dense.
   if ((return_softmaxstats && (major == 8 || major == 12)) ||
@@ -332,7 +343,7 @@ int roundup_query_length(
     bool return_softmaxstats) {
   // cuDNN before 9.27 produces incorrect ragged GQA gradients for a Q bound
   // of 1. Actual lengths remain unchanged in the device metadata.
-  static const auto version = at::detail::getCUDAHooks().versionRuntimeCuDNN();
+  static const auto version = runtime_cudnn_version();
   return std::max(
       roundup_power2(length),
       return_softmaxstats && q.size(1) != k.size(1) && version < 92700 ? 2 : 1);
@@ -2000,7 +2011,7 @@ void run_cudnn_SDP_fprop_nestedtensor(
                                             : CausalMask::TOP_LEFT;
   if (causal_mask == CausalMask::BOTTOM_RIGHT) {
     TORCH_CHECK(
-        at::detail::getCUDAHooks().versionRuntimeCuDNN() >= 92400,
+        runtime_cudnn_version() >= 92400,
         "cuDNN varlen causal attention with a KV cache requires cuDNN >= 9.24.");
   }
   if (seqused_k.has_value()) {
@@ -2388,8 +2399,7 @@ void run_cudnn_SDP_bprop_nestedtensor(
   // Q must have dQ's layout. Check the loaded cuDNN rather than the pinned
   // one: builds other than the pip wheels may load an older cuDNN.
   Tensor q_ = q;
-  if (q.strides() != dQ.strides() &&
-      at::detail::getCUDAHooks().versionRuntimeCuDNN() < 92900) {
+  if (q.strides() != dQ.strides() && runtime_cudnn_version() < 92900) {
     q_ = at::empty_like(dQ);
     q_.copy_(q);
   }

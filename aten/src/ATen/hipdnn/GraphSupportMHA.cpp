@@ -29,7 +29,9 @@ bool use_ragged_in_dense(
     const Tensor& k,
     const Tensor& v,
     const Tensor& o,
-    bool has_bias);
+    bool has_bias,
+    double dropout_probability,
+    bool return_softmaxstats);
 } // namespace at::native
 
 namespace at::native::hipdnn {
@@ -121,7 +123,8 @@ Graphs describe_mha(
   // run_cudnn_SDP_fprop's softmax stats: BHSD, or BSHD viewed as BHSD when
   // ragged.
   const auto stats_options = q.options().dtype(kFloat);
-  Tensor stats = use_ragged_in_dense(q, k, v, o, bias.has_value())
+  Tensor stats = use_ragged_in_dense(
+                     q, k, v, o, bias.has_value(), dropout_p, requires_grad)
       ? at::empty({b, s_q, h, 1}, stats_options).transpose(1, 2)
       : at::empty({b, h, s_q, 1}, stats_options);
   // The cuDNN ops allocate the philox seed and offset as int64.
