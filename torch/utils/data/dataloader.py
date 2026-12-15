@@ -16,6 +16,7 @@ import multiprocessing as python_multiprocessing
 import os
 import queue
 import threading
+import time
 import warnings
 import weakref
 from collections.abc import Callable
@@ -790,6 +791,13 @@ class _SingleProcessDataLoaderIter(_BaseDataLoaderIter):
         return data
 
 
+def _join_all(processes: list[Any], timeout: float) -> None:
+    # Join all processes within one shared timeout.
+    deadline = time.monotonic() + timeout
+    for p in processes:
+        p.join(timeout=max(0.0, deadline - time.monotonic()))
+
+
 class _MultiProcessingDataLoaderIter(_BaseDataLoaderIter):
     r"""Iterates once over the DataLoader's dataset, as specified by the sampler."""
 
@@ -1081,11 +1089,12 @@ class _MultiProcessingDataLoaderIter(_BaseDataLoaderIter):
     #     c. Exit the workers.
     #          i.   Set `workers_done_event`.
     #          ii.  Put `None` in each worker's `index_queue`.
-    #          iii. Join the workers.
+    #          iii. Join the workers, all within one shared timeout.
     #          iv.  Call `.cancel_join_thread()` on each worker's `index_queue`.
     #          v.   Terminate any worker that is still alive, and kill it if it
     #               survives `terminate()` (e.g., `worker_init_fn` replaced its
-    #               SIGTERM handler).
+    #               SIGTERM handler). Each step signals all workers and then
+    #               waits once, so shutdown time does not grow with their number.
     #
     #        NOTE: (c) is better placed after (b) because it may leave corrupted
     #              data in `worker_result_queue`, which `pin_memory_thread`
@@ -1654,11 +1663,10 @@ class _MultiProcessingDataLoaderIter(_BaseDataLoaderIter):
                     # we have to shut it down because the worker is paused
                     if self._persistent_workers or self._workers_status[worker_id]:
                         self._mark_worker_as_unavailable(worker_id, shutdown=True)
-                for w in self._workers:
-                    # We should be able to join here, but in case anything went
-                    # wrong, we set a timeout and if the workers fail to join,
-                    # they are killed in the `finally` block.
-                    w.join(timeout=_utils.MP_STATUS_CHECK_INTERVAL)
+                # We should be able to join here, but in case anything went
+                # wrong, we set a timeout and if the workers fail to join,
+                # they are killed in the `finally` block.
+                _join_all(self._workers, _utils.MP_STATUS_CHECK_INTERVAL)
                 for q in self._index_queues:
                     q.cancel_join_thread()
                     q.close()
@@ -1676,21 +1684,22 @@ class _MultiProcessingDataLoaderIter(_BaseDataLoaderIter):
                 if self._worker_pids_set:
                     _utils.signal_handling._remove_worker_pids(id(self))
                     self._worker_pids_set = False
-                for w in self._workers:
-                    if w.is_alive():
-                        # Existing mechanisms try to make the workers exit
-                        # peacefully, but in case that we unfortunately reach
-                        # here, which we shouldn't, (e.g., pytorch/pytorch#39570),
-                        # we terminate the worker, and kill it if needed.
-                        w.terminate()
-                        w.join(timeout=_utils.MP_STATUS_CHECK_INTERVAL)
-                        if w.is_alive():
-                            # SIGTERM can be caught or ignored, e.g., by a handler
-                            # installed in `worker_init_fn`. A worker left alive
-                            # here blocks interpreter exit, where multiprocessing
-                            # joins it without a timeout.
-                            w.kill()
-                            w.join(timeout=_utils.MP_STATUS_CHECK_INTERVAL)
+                # Existing mechanisms try to make the workers exit peacefully,
+                # but in case that we unfortunately reach here, which we
+                # shouldn't, (e.g., pytorch/pytorch#39570), we terminate the
+                # workers, and kill them if needed. Signal all of them before
+                # waiting, so the wait does not grow with the number of workers.
+                alive = [w for w in self._workers if w.is_alive()]
+                for w in alive:
+                    w.terminate()
+                _join_all(alive, _utils.MP_STATUS_CHECK_INTERVAL)
+                # SIGTERM can be caught or ignored, e.g., by a handler installed
+                # in `worker_init_fn`. A worker left alive here blocks interpreter
+                # exit, where multiprocessing joins it without a timeout.
+                alive = [w for w in alive if w.is_alive()]
+                for w in alive:
+                    w.kill()
+                _join_all(alive, _utils.MP_STATUS_CHECK_INTERVAL)
 
     @staticmethod
     def _clean_up_persistent_workers_atexit() -> None:
